@@ -66,7 +66,7 @@ const char * const k_ph_name[ph_n] = {"embed", "hc", "gdp", "attn", "dense", "ro
                                       "head", "exp-up", "gdp-mm", "gdp-conv", "gdp-scan"};
 
 constexpr int64_t k_lend_margin = 4096;     // a lent slot is free again when its sequence is this much shorter
-constexpr int64_t k_chunk_def = 1024;      // inputs per step at most (NC_CHUNK)
+constexpr int64_t k_chunk_def = 4096;      // inputs per step at most (NC_CHUNK)
 constexpr int64_t k_isc_floats = 16 << 20;  // the indexer's score rows (64 MiB): the attention's input blocks fit it
 constexpr int64_t k_score_floats = 32 << 20;  // the attention score buffer (128 MiB)
 constexpr int64_t k_head_rows = 32;        // logits rows per output product
@@ -93,6 +93,8 @@ struct dev_rp {
 };
 
 class gpu_backend final : public q4::backend {
+    struct dbufs;  // (below: the device buffers)
+
   public:
     gpu_backend(const model & m, const gpu_options & o) : m_(m), hp_(m.hp()), o_(o) {
         prof_ = std::getenv("NC_PROF") && std::atoi(std::getenv("NC_PROF")) > 0;
@@ -137,21 +139,22 @@ class gpu_backend final : public q4::backend {
             }
         }
         alloc_kv_sets();
+        stream_n_ = std::getenv("NC_STREAM_SLOTS") ? std::max<int64_t>(hp_.n_expert, std::atoll(std::getenv("NC_STREAM_SLOTS")))
+                                                   : hp_.n_expert;
+        alloc_arena();
         const uint64_t seq_bytes = fixed_ * (uint64_t) o.n_seq_max;  // (the K/V sets: made above)
         const uint64_t kv_bytes = per_input_ * (uint64_t) o.n_ctx * (uint64_t) o.n_seq_max;
         const uint64_t rp_bytes = fixed_ * (uint64_t) o.n_rp_max;
         const q4_dev_info d2 = ops_->info(0);
         const uint64_t reserve = o.vram_reserve;
         const uint64_t want = seq_bytes + rp_bytes + reserve;
-        stream_n_ = std::getenv("NC_STREAM_SLOTS") ? std::max<int64_t>(hp_.n_expert, std::atoll(std::getenv("NC_STREAM_SLOTS")))
-                                                   : hp_.n_expert;
-        if (d2.mem_free < want + (uint64_t) stream_n_ * slot_bytes_) {
+        if (d2.mem_free < want + 64ull * slot_bytes_) {
             throw error(strf("nemochonk gpu backend: %.2f GiB free after the weights, %.2f GiB needed for the "
                              "sequences, the reserve and one layer's experts",
-                             d2.mem_free / 1073741824.0, (want + (uint64_t) stream_n_ * slot_bytes_) / 1073741824.0));
+                             d2.mem_free / 1073741824.0, (want + 64ull * slot_bytes_) / 1073741824.0));
         }
         uint64_t n_slots = (d2.mem_free - want) / slot_bytes_;
-        n_slots = std::min<uint64_t>(n_slots, info_.experts_total + (uint64_t) stream_n_ - hp_.n_expert);
+        n_slots = std::min<uint64_t>(n_slots, info_.experts_total);
         if (o.max_slots > 0) {
             n_slots = std::min<uint64_t>(n_slots, (uint64_t) std::max<int64_t>(o.max_slots, hp_.n_expert));
         }
@@ -168,11 +171,13 @@ class gpu_backend final : public q4::backend {
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         info_.description = strf("%s %s, dense weights %.2f GiB in VRAM, %lld of %llu experts cached (%.2f GiB), "
                                  "%s uploads, %s products, FP32 activations, %.1f s to load; %lld more in the K/V's unused tail "
-                                 "(%.2f GiB, lent until a conversation needs it)",
+                                 "(%.2f GiB, lent until a conversation needs it) and %lld in the prompt arena (%.2f GiB, "
+                                 "while no prompt runs)",
                                  di.backend.c_str(), di.name.c_str(), dense_dev_ / 1073741824.0, (long long) n_slots_,
                                  (unsigned long long) info_.experts_total, n_slots * slot_bytes_ / 1073741824.0,
                                  direct_ ? "direct" : "staged", fast_ ? "fast" : "canonical", secs,
-                                 (long long) lent_ptr_.size(), lent_ptr_.size() * slot_bytes_ / 1073741824.0);
+                                 (long long) (lent_ptr_.size() - n_arena_), (lent_ptr_.size() - n_arena_) * slot_bytes_ / 1073741824.0,
+                                 (long long) n_arena_, arena_bytes_ / 1073741824.0);
     }
 
     ~gpu_backend() override {
@@ -652,14 +657,9 @@ class gpu_backend final : public q4::backend {
             v *= 0.995f;
         }
         revive();
-        const int budget = T_dev > 0 ? adapt_ : adapt_pp_;
-        std::vector<int64_t> cand;
-        for (size_t k = 0; k < used_step_.size(); ++k) {
-            if (used_step_[k] == step_ && slot_of_[k] < 0) {
-                cand.push_back((int64_t) k);
-            }
-        }
-        std::sort(cand.begin(), cand.end(), [&](int64_t a, int64_t b) { return score_[a] > score_[b]; });
+        // decode steps move experts in the background: the copies on the copy stream, the table switched to them at a
+        // later step once they are done (the decode never waits for the bus); prompt steps on the compute stream
+        const bool bg = cs_ != nullptr && T_dev > 0 && !std::getenv("NC_NO_BG");
         int n_upd = 0, moved = 0;
         auto set_entry = [&](size_t key, const uint8_t * up, const uint8_t * dn) {
             const uint32_t il = (uint32_t) (key / NE);
@@ -672,6 +672,29 @@ class gpu_backend final : public q4::backend {
             h_.upd_idx[n_upd] = (int32_t) (i0 + NE);
             h_.upd_val[n_upd++] = dn;
         };
+        if (!bg) {
+            pend_resolve();
+        } else if (!pend_.empty()) {
+            if (!kg::event_done(pend_ev_)) {
+                return;  // the last moves are still on the bus: none new this step
+            }
+            for (const auto & [sl, key] : pend_) {
+                slot_of_[(size_t) key] = sl;
+                pend_key_[(size_t) key] = 0;
+                uint8_t * dst = slot_ptr(sl);
+                set_entry((size_t) key, dst, dst + max_up_bytes_);
+            }
+            pend_.clear();
+        }
+        const int budget = T_dev > 0 ? adapt_ : adapt_pp_;
+        std::vector<int64_t> cand;
+        for (size_t k = 0; k < used_step_.size(); ++k) {
+            if (used_step_[k] == step_ && slot_of_[k] < 0 && !pend_key_[k]) {
+                cand.push_back((int64_t) k);
+            }
+        }
+        std::sort(cand.begin(), cand.end(), [&](int64_t a, int64_t b) { return score_[a] > score_[b]; });
+        std::vector<std::pair<int32_t, int64_t>> copies;
         for (int64_t key : cand) {
             if ((moved >= budget && free_slots_.empty()) || n_upd + 4 > k_upd_cap) {
                 break;
@@ -684,7 +707,8 @@ class gpu_backend final : public q4::backend {
                 float best = INFINITY;
                 for (int64_t i = 0; i < slots_total(); ++i) {
                     const int64_t k2 = slot_key_[(size_t) i];
-                    if (k2 >= 0 && used_step_[(size_t) k2] != step_ && score_[(size_t) k2] < best) {
+                    if (k2 >= 0 && slot_of_[(size_t) k2] == (int32_t) i && used_step_[(size_t) k2] != step_ &&
+                        score_[(size_t) k2] < best) {
                         best = score_[(size_t) k2];
                         sl = (int32_t) i;
                     }
@@ -701,13 +725,42 @@ class gpu_backend final : public q4::backend {
             const int32_t e = (int32_t) (key % NE);
             const dlayer & d = dl_[il];
             uint8_t * dst = slot_ptr(sl);
-            kg::copy_h2d(st_, dst, d.up_exps->data + (uint64_t) e * up_bytes(il), up_bytes(il));
-            kg::copy_h2d(st_, dst + max_up_bytes_, d.down_exps->data + (uint64_t) e * down_bytes(il), down_bytes(il));
             slot_key_[(size_t) sl] = key;
-            slot_of_[(size_t) key] = sl;
-            set_entry((size_t) key, dst, dst + max_up_bytes_);
+            if (bg) {
+                copies.push_back({sl, key});
+                pend_.push_back({sl, key});
+                pend_key_[(size_t) key] = 1;
+            } else {
+                kg::copy_h2d(st_, dst, d.up_exps->data + (uint64_t) e * up_bytes(il), up_bytes(il));
+                kg::copy_h2d(st_, dst + max_up_bytes_, d.down_exps->data + (uint64_t) e * down_bytes(il),
+                             down_bytes(il));
+                slot_of_[(size_t) key] = sl;
+                set_entry((size_t) key, dst, dst + max_up_bytes_);
+            }
             ++moved;
             ++uploads_;
+        }
+        if (bg && !copies.empty()) {
+            // the evicted experts' entries go back to the host's rows first (on the compute stream); the copy stream
+            // overwrites their slots only after that
+            if (n_upd > 0) {
+                ops_->copy(L_, b_.upd_idx, h_.upd_idx, 4ull * n_upd);
+                ops_->copy(L_, b_.upd_val, h_.upd_val, 8ull * n_upd);
+                kg::table_set(st_, b_.etab, b_.upd_idx, b_.upd_val, n_upd);
+                n_upd = 0;
+            }
+            kg::event_record(st_, tbl_ev_);
+            kg::stream_wait(cs_, tbl_ev_);
+            for (const auto & [sl, key] : copies) {
+                const uint32_t il = (uint32_t) (key / NE);
+                const int32_t e = (int32_t) (key % NE);
+                const dlayer & d = dl_[il];
+                uint8_t * dst = slot_ptr(sl);
+                kg::copy_h2d(cs_, dst, d.up_exps->data + (uint64_t) e * up_bytes(il), up_bytes(il));
+                kg::copy_h2d(cs_, dst + max_up_bytes_, d.down_exps->data + (uint64_t) e * down_bytes(il),
+                             down_bytes(il));
+            }
+            kg::event_record(cs_, pend_ev_);
         }
         if (n_upd > 0) {
             ops_->copy(L_, b_.upd_idx, h_.upd_idx, 4ull * n_upd);
@@ -718,9 +771,10 @@ class gpu_backend final : public q4::backend {
 
     // ---- buffers
 
-    void alloc_buffers() {
-        k_chunk = std::getenv("NC_CHUNK") ? std::max(1, std::atoi(std::getenv("NC_CHUNK"))) : k_chunk_def;
-        const int64_t T = k_chunk, E = hp_.n_embd, C = hp_.ssm_channels();
+    // The buffers whose size follows a step's inputs: a set for decode steps (permanent, the graphs' addresses) and
+    // one for prompt steps (in the prompt arena: expert slots while no prompt runs). `al` allocates; nullptr: dalloc.
+    template <class A> void alloc_act(dbufs & b, int64_t T, A al) {
+        const int64_t E = hp_.n_embd, C = hp_.ssm_channels();
         const int64_t h = hp_.ssm_heads, v = hp_.ssm_v(), r = hp_.ssm_r;
         const int64_t H = hp_.n_head, D = hp_.head_dim;
         const int64_t NU = hp_.n_expert_used, LD = hp_.n_latent;
@@ -729,38 +783,65 @@ class gpu_backend final : public q4::backend {
             F = std::max<int64_t>(F, hp_.n_ff[il]);
             FX = std::max<int64_t>(FX, hp_.n_ff_exp[il]);
         }
-        b_.S = dfloats(T * hp_.hc * E);
-        b_.cur = dfloats(T * E);
-        b_.shortcut = dfloats(T * E);
-        b_.y = dfloats(T * E);
-        b_.tmp = dfloats(T * E);
-        b_.emb = dfloats(T * E);
-        b_.qkv = dfloats(T * C);
-        b_.mixed = dfloats(T * C);
-        b_.beta = dfloats(T * h * r);
-        b_.alpha = dfloats(T * h);
-        b_.gate = dfloats(T * h * v);
-        b_.gout = dfloats(T * h * v);
-        b_.q = dfloats(T * H * D);
-        b_.aout = dfloats(T * H * D);
-        b_.iq = dfloats(T * hp_.idx_n_head * hp_.idx_dim);
-        b_.kt = dfloats(T * D);
+        auto fl = [&](int64_t n) { return (float *) al(4ull * (uint64_t) n); };
+        b.S = fl(T * hp_.hc * E);
+        b.cur = fl(T * E);
+        b.shortcut = fl(T * E);
+        b.y = fl(T * E);
+        b.tmp = fl(T * E);
+        b.emb = fl(T * E);
+        b.qkv = fl(T * C);
+        b.mixed = fl(T * C);
+        b.beta = fl(T * h * r);
+        b.alpha = fl(T * h);
+        b.gate = fl(T * h * v);
+        b.gout = fl(T * h * v);
+        b.q = fl(T * H * D);
+        b.aout = fl(T * H * D);
+        b.iq = fl(T * hp_.idx_n_head * hp_.idx_dim);
+        b.kt = fl(T * D);
+        b.vt = fl(T * D);
+        b.ikt = fl(T * hp_.idx_dim);
+        b.iw = fl(T * hp_.idx_n_head);
+        b.xn = fl(T * E);
+        b.ffu = fl(T * std::max(F, FX));
+        b.rlog = fl(T * hp_.n_expert);
+        b.lat = fl(T * LD);
+        b.routed = fl(T * LD);
+        b.gath = fl(T * NU * LD);
+        b.eu_rows = (int32_t) std::min<int64_t>(T * NU, std::max<int64_t>(4096, T));
+        b.eu = fl(std::max<int64_t>(b.eu_rows, 8 * NU) * FX);
+        b.eo = fl(T * NU * LD);
+        b.rows = (int32_t *) al(4ull * T * NU);
+        b.pos = (int32_t *) al(4ull * T * NU);
+        b.wts = fl(T * NU);
+        // the attention's scores: a decode step needs one row a head over the context; a prompt step's blocks
+        b.sc_n = std::max<int64_t>(T > 64 ? k_score_floats : 0, H * o_.n_ctx);
+        b.isc_n = std::max<int64_t>(T > 64 ? k_isc_floats : 0, o_.n_ctx);
+        b.sc = fl(b.sc_n);
+        b.isc = fl(b.isc_n);
+        b.keep = (uint8_t *) al((uint64_t) b.isc_n);
+    }
+    uint64_t act_bytes(int64_t T) {
+        uint64_t n = 0;
+        dbufs tmp = b_;
+        alloc_act(tmp, T, [&](uint64_t bytes) -> void * {
+            n += (bytes + 255) & ~(uint64_t) 255;
+            return nullptr;
+        });
+        return n;
+    }
+
+    void alloc_buffers() {
+        k_chunk = std::getenv("NC_CHUNK") ? std::max(1, std::atoi(std::getenv("NC_CHUNK"))) : k_chunk_def;
+        const int64_t T = k_chunk, E = hp_.n_embd;
+        const int64_t NU = hp_.n_expert_used;
+        int64_t FX = 0;
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            FX = std::max<int64_t>(FX, hp_.n_ff_exp[il]);
+        }
+        // the buffers every step shares
         b_.pvpart = dfloats(k_pv_part);
-        b_.vt = dfloats(T * D);
-        b_.ikt = dfloats(T * hp_.idx_dim);
-        b_.iw = dfloats(T * hp_.idx_n_head);
-        b_.xn = dfloats(T * E);
-        b_.ffu = dfloats(T * std::max(F, FX));
-        b_.rlog = dfloats(T * hp_.n_expert);
-        b_.lat = dfloats(T * LD);
-        b_.routed = dfloats(T * LD);
-        b_.gath = dfloats(T * NU * LD);
-        eu_rows_ = (int32_t) std::min<int64_t>(T * NU, std::max<int64_t>(4096, T));
-        b_.eu = dfloats(std::max<int64_t>(eu_rows_, 8 * NU) * FX);
-        b_.eo = dfloats(T * NU * LD);
-        b_.rows = (int32_t *) dalloc(4 * T * NU);
-        b_.pos = (int32_t *) dalloc(4 * T * NU);
-        b_.wts = dfloats(T * NU);
         {
             std::vector<int32_t> id((size_t) (T * NU));
             std::iota(id.begin(), id.end(), 0);
@@ -787,15 +868,33 @@ class gpu_backend final : public q4::backend {
         h_.upd_val = (const uint8_t **) dalloc(8ull * k_upd_cap, q4_mem::host_pinned);
         b_.upd_idx = (int32_t *) dalloc(4ull * k_upd_cap);
         b_.upd_val = (const uint8_t **) dalloc(8ull * k_upd_cap);
-        b_.sc = dfloats(k_score_floats);
-        b_.isc = dfloats(std::max<int64_t>(k_isc_floats, o_.n_ctx));
-        b_.keep = (uint8_t *) dalloc((uint64_t) std::max<int64_t>(k_isc_floats, o_.n_ctx));
         b_.logits = dfloats(k_head_rows * hp_.n_vocab);
         h_.emb = (float *) dalloc(4 * T * E, q4_mem::host_pinned);
         h_.rlog = (float *) dalloc(4 * T * hp_.n_expert, q4_mem::host_pinned);
         h_.idx = (int32_t *) dalloc(4 * 2 * T * NU + 4 * T * NU, q4_mem::host_pinned);
         h_.logits = (float *) dalloc(4ull * k_head_rows * hp_.n_vocab, q4_mem::host_pinned);
+        // the decode steps' own (and, without an arena, every step's)
+        small_T_ = std::max<int64_t>(1, dev_route_max_);
+        b_small_ = b_;
+        alloc_act(b_small_, small_T_, [&](uint64_t n) { return dalloc(n); });
+        b_ = b_small_;
         ops_->sync(L_);
+    }
+    // The prompt arena: the stream ring, then the prompt steps' buffers - while no prompt step runs, expert slots
+    void alloc_arena() {
+        const uint64_t ring = (uint64_t) stream_n_ * slot_bytes_;
+        const uint64_t act = act_bytes(k_chunk);
+        arena_bytes_ = ((ring + act + slot_bytes_ - 1) / slot_bytes_) * slot_bytes_;
+        arena_ = (uint8_t *) dalloc(arena_bytes_);
+        stream_ = arena_;
+        uint64_t off = ring;
+        b_big_ = b_;
+        alloc_act(b_big_, k_chunk, [&](uint64_t n) -> void * {
+            void * p = arena_ + off;
+            off += (n + 255) & ~(uint64_t) 255;
+            return p;
+        });
+        arena_busy_ = true;  // (until the first decode step: plan_lending hands its slots out)
     }
 
     // ---- the expert cache
@@ -804,8 +903,6 @@ class gpu_backend final : public q4::backend {
         // the last n_expert slots are the prompt steps' stream area (direct uploads): a step's experts that are not
         // resident are copied there for the step, and nothing resident is evicted for them
         slots_ = (uint8_t *) dalloc((uint64_t) n * slot_bytes_);
-        stream_ = slots_ + (uint64_t) (n - stream_n_) * slot_bytes_;
-        n -= stream_n_;
         n_slots_ = n;
         slot_key_.assign((size_t) n, -1);
         slot_tick_.assign((size_t) n, 0);
@@ -929,8 +1026,11 @@ class gpu_backend final : public q4::backend {
         lent_ptr_.clear();
         lent_limit_.clear();
         lent_set_.clear();
-        if (!direct_ || fakehit_ || std::getenv("NC_NO_LEND")) {
+        if (!direct_ || fakehit_) {
             return;
+        }
+        if (std::getenv("NC_NO_LEND")) {
+            goto arena;
         }
         for (size_t q = 0; q < kv_sets_.size(); ++q) {
             for (uint32_t il = 0; il < hp_.n_layer; ++il) {
@@ -956,6 +1056,15 @@ class gpu_backend final : public q4::backend {
                 }
             }
         }
+    arena:
+        // the prompt arena's slots (set -1): free while no prompt step runs
+        n_arena_ = (int64_t) (arena_bytes_ / slot_bytes_);
+        for (int64_t j = 0; j < n_arena_; ++j) {
+            lent_ptr_.push_back(arena_ + (uint64_t) j * slot_bytes_);
+            lent_limit_.push_back(INT64_MAX);
+            lent_set_.push_back(-1);
+        }
+        arena_busy_ = false;
         // the slots past the pool: free (dead = false) while their sets are empty
         const size_t n_lent = lent_ptr_.size();
         lent_dead_.assign(n_lent, 0);
@@ -964,6 +1073,7 @@ class gpu_backend final : public q4::backend {
         // the lent slots with the most room are taken last (free_slots_ is a stack): the pool's first
         std::vector<size_t> ord(n_lent);
         std::iota(ord.begin(), ord.end(), 0);
+        // (the arena's first: taken last of all - a prompt empties them)
         std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return lent_limit_[a] > lent_limit_[b]; });
         std::vector<int32_t> pool(free_slots_);
         free_slots_.clear();
@@ -986,11 +1096,31 @@ class gpu_backend final : public q4::backend {
         if (lent_ptr_.empty() || q < 0) {
             return;
         }
+        empty_lent([&](size_t i) { return lent_set_[i] == q && lent_limit_[i] < need; });
+    }
+    // a prompt step: the arena becomes the ring and the step's buffers
+    void arena_claim() {
+        if (arena_busy_ || n_arena_ == 0) {
+            arena_busy_ = true;
+            return;
+        }
+        empty_lent([&](size_t i) { return lent_set_[i] < 0; });
+        arena_busy_ = true;
+    }
+    template <class P> void empty_lent(P pick) {
+        bool hit = false;
+        for (size_t i = 0; i < lent_ptr_.size() && !hit; ++i) {
+            hit = !lent_dead_[i] && pick(i);
+        }
+        if (!hit) {
+            return;
+        }
+        pend_resolve();  // (a background copy may still be writing a lent slot)
         const int64_t NE = hp_.n_expert;
         int n_upd = 0;
         bool any = false;
         for (size_t i = 0; i < lent_ptr_.size(); ++i) {
-            if (lent_set_[i] != q || lent_dead_[i] || lent_limit_[i] >= need) {
+            if (lent_dead_[i] || !pick(i)) {
                 continue;
             }
             any = true;
@@ -1031,6 +1161,34 @@ class gpu_backend final : public q4::backend {
             ops_->sync(L_);  // (the pinned update rows are refilled by the next caller)
         }
     }
+    // the background moves: wait for their copies and switch the table to them
+    void pend_resolve() {
+        if (pend_.empty()) {
+            return;
+        }
+        kg::stream_sync(cs_);
+        const int64_t NE = hp_.n_expert;
+        int n_upd = 0;
+        for (const auto & [sl, key] : pend_) {
+            slot_of_[(size_t) key] = sl;
+            pend_key_[(size_t) key] = 0;
+            uint8_t * dst = slot_ptr(sl);
+            const size_t i0 = (size_t) (key / NE) * 2 * NE + (size_t) (key % NE);
+            htab_[i0] = dst;
+            htab_[i0 + NE] = dst + max_up_bytes_;
+            h_.upd_idx[n_upd] = (int32_t) i0;
+            h_.upd_val[n_upd++] = dst;
+            h_.upd_idx[n_upd] = (int32_t) (i0 + NE);
+            h_.upd_val[n_upd++] = dst + max_up_bytes_;
+            if (n_upd + 2 > k_upd_cap) {
+                flush_upd(n_upd);
+                n_upd = 0;
+            }
+        }
+        pend_.clear();
+        flush_upd(n_upd);
+    }
+
     // ---- the prompt's expert copies ahead of their layers
     //
     // A long step (pf_min_ inputs or more) reads nearly every expert of every layer, so the ones not in VRAM are
@@ -1050,6 +1208,9 @@ class gpu_backend final : public q4::backend {
         pf_addr_.assign((size_t) hp_.n_layer * hp_.n_expert, nullptr);
         ring_owner_.assign((size_t) stream_n_, -1);
         pf_min_ = std::getenv("NC_PF_MIN") ? std::atoll(std::getenv("NC_PF_MIN")) : 512;
+        pend_ev_ = kg::event_new_sync();
+        tbl_ev_ = kg::event_new_sync();
+        pend_key_.assign((size_t) hp_.n_layer * hp_.n_expert, 0);
     }
     void pf_start(int64_t T) {
         pf_on_ = direct_ && !fakehit_ && cs_ && pf_min_ > 0 && T >= pf_min_;
@@ -1117,7 +1278,8 @@ class gpu_backend final : public q4::backend {
     // the dead lent slots whose set's sequence is shorter than their limit by the margin: free again
     void revive() {
         for (size_t i = 0; i < lent_ptr_.size(); ++i) {
-            if (lent_dead_[i] && lent_limit_[i] >= set_len(lent_set_[i]) + k_lend_margin) {
+            if (lent_dead_[i] && (lent_set_[i] < 0 ? !arena_busy_
+                                                   : lent_limit_[i] >= set_len(lent_set_[i]) + k_lend_margin)) {
                 lent_dead_[i] = 0;
                 free_slots_.insert(free_slots_.begin(), (int32_t) (n_slots_ + (int64_t) i));
             }
@@ -1248,8 +1410,7 @@ class gpu_backend final : public q4::backend {
         }
         // the inputs in blocks whose scores (attention and indexer) fit the buffers
         const int64_t per_t = H * n_kv;
-        const int64_t isc_n = std::max<int64_t>(k_isc_floats, o_.n_ctx);
-        const int64_t tb = std::max<int64_t>(1, std::min<int64_t>({T, k_score_floats / per_t, isc_n / n_kv}));
+        const int64_t tb = std::max<int64_t>(1, std::min<int64_t>({T, b_.sc_n / per_t, b_.isc_n / n_kv}));
         const float scale = 1.0f / std::sqrt((float) D);
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t nt = std::min(tb, T - t0);
@@ -1436,7 +1597,7 @@ class gpu_backend final : public q4::backend {
         for (size_t ia = 0; ia < runs.size();) {
             const int32_t g0 = runs[ia].second;
             size_t ib = ia + 1;
-            while (ib < runs.size() && run_end(ib) - g0 <= eu_rows_) {
+            while (ib < runs.size() && run_end(ib) - g0 <= b_.eu_rows) {
                 ++ib;
             }
             const int32_t gn = run_end(ib - 1) - g0;
@@ -1515,6 +1676,16 @@ class gpu_backend final : public q4::backend {
         const uint64_t erb = q4::row_bytes(emb->type, E);
         ops_->sync(L_);  // the pinned embedding rows may still be read by the last call's copy
         reclaim(s.kvset, s.n + T);
+        // the step's buffers: a decode step's own, a prompt step's in the arena (its experts out first)
+        if (direct_ && T <= small_T_) {
+            if (arena_busy_ && n_arena_ > 0) {
+                arena_busy_ = false;  // (manage() hands its slots out again)
+            }
+            b_ = b_small_;
+        } else {
+            arena_claim();
+            b_ = b_big_;
+        }
         ++step_;
         pf_start(T);
         dev_steps_ = 0;
@@ -1684,7 +1855,7 @@ class gpu_backend final : public q4::backend {
 
     struct dbufs {
         float *S, *cur, *shortcut, *y, *tmp, *emb, *qkv, *mixed, *beta, *alpha, *gate, *gout;
-        float *kt, *vt, *ikt, *pvpart, *codes;
+        float *kt = nullptr, *vt = nullptr, *ikt = nullptr, *pvpart = nullptr, *codes = nullptr;
         float *q, *aout, *iq, *iw, *xn, *ffu, *rlog, *lat, *routed, *gath, *eu, *eo, *wts, *sc, *isc, *logits;
         int32_t *rows, *pos, *ident, *tiles, *dsel, *upd_idx, *dpos;
         void * x8 = nullptr;
@@ -1693,6 +1864,8 @@ class gpu_backend final : public q4::backend {
         const uint8_t ** ptab;  // a prompt step's table (the same layout)
         const uint8_t ** etab;  // [layer][up 512 | down 512]: the device address of each cached expert's rows
         uint8_t * keep;
+        int64_t sc_n = 0, isc_n = 0;  // the score buffers' floats
+        int32_t eu_rows = 0;          // the routed experts' intermediate rows a launch
     };
     struct hbufs {
         float *emb, *rlog, *isc, *logits;
@@ -1739,7 +1912,6 @@ class gpu_backend final : public q4::backend {
     int                          adapt_ = 16, adapt_pp_ = 512;
     int64_t                      dev_steps_ = 0;
     int64_t                      k_chunk = k_chunk_def;
-    int32_t                      eu_rows_ = 0;  // the routed experts' intermediate rows a launch
     const int32_t *              dpos_ = nullptr;
     const float *                x8_scope_ = nullptr, * x8_x_ = nullptr;  // x8_shared()
     int64_t                      x8_n_ = 0;
@@ -1750,7 +1922,17 @@ class gpu_backend final : public q4::backend {
     std::vector<int>             lent_set_;
     std::vector<char>            lent_dead_;
     uint64_t                     lent_reclaims_ = 0;
-    int64_t                      stream_n_ = 0;   // the stream ring's slots (NC_STREAM_SLOTS, at least n_expert)
+    int64_t                      stream_n_ = 0;
+    dbufs                     b_small_{}, b_big_{};  // the step buffers: decode, prompt (in the arena)
+    int64_t                      small_T_ = 8;
+    uint8_t *                    arena_ = nullptr;
+    uint64_t                     arena_bytes_ = 0;
+    int64_t                      n_arena_ = 0;
+    bool                         arena_busy_ = true;   // a prompt step holds the arena (its slots dead)
+    // background moves at decode (pend_*): the copies on the copy stream, the table switched when they are done
+    std::vector<std::pair<int32_t, int64_t>> pend_;    // (slot, key)
+    std::vector<char>            pend_key_;
+    void *                       pend_ev_ = nullptr, * tbl_ev_ = nullptr;   // the stream ring's slots (NC_STREAM_SLOTS, at least n_expert)
     void *                       cs_ = nullptr;   // the copy stream (pf_*)
     std::vector<void *>          pf_ready_, pf_done_;
     std::vector<uint64_t>        pf_done_step_, pf_waited_step_;

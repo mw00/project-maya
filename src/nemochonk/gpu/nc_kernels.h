@@ -106,7 +106,9 @@ void table_set(void * st, const uint8_t ** tab, const int32_t * idx, const uint8
 void *  event_new();
 void *  event_new_sync();               // an event for ordering only (no timestamp)
 void *  stream_new();                   // another stream (the prompt's expert copies)
-void    stream_wait(void * st, void * ev);  // the stream waits for the event's last record
+void    stream_wait(void * st, void * ev);
+void    stream_sync(void * st);
+bool    event_done(void * ev);          // the event's last record has completed  // the stream waits for the event's last record
 void    event_record(void * st, void * ev);
 float   event_ms(void * a, void * b);  // the time between two recorded, completed events
 

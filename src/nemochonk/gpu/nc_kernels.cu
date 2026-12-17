@@ -1612,6 +1612,16 @@ void * stream_new() {
     NC_CHECK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
     return (void *) s;
 }
+void stream_sync(void * st) { NC_CHECK(hipStreamSynchronize((hipStream_t) st)); }
+bool event_done(void * ev) {
+    const hipError_t e = hipEventQuery((hipEvent_t) ev);
+    if (e == hipErrorNotReady) {
+        (void) hipGetLastError();
+        return false;
+    }
+    NC_CHECK(e);
+    return true;
+}
 void stream_wait(void * st, void * ev) { NC_CHECK(hipStreamWaitEvent((hipStream_t) st, (hipEvent_t) ev, 0)); }
 void event_record(void * st, void * ev) { NC_CHECK(hipEventRecord((hipEvent_t) ev, (hipStream_t) st)); }
 float event_ms(void * a, void * b) {

@@ -128,7 +128,7 @@ int main(int argc, char ** argv) {
             so.spec = "off";
             so.path = gpu ? "vram+map" : "map";
             so.n_ctx = std::min<int64_t>(ctx, be->info().n_ctx);
-            so.prefill_chunk = 1024;
+            so.prefill_chunk = 4096;
             so.end_ids = ends;
             for (size_t i = 0; i < vf.tokens.size(); ++i) {
                 if (vf.tokens[i] == "[INST]") {
