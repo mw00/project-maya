@@ -8207,8 +8207,8 @@ struct Model::Impl {
     // HY4_ADAPT=1 (opt-in; one GPU, HY4_PSTREAM's pinned copies): the experts in VRAM follow the answer as it goes,
     // without a pause (Strata-EXL3's --expert-adapt, in this engine's form).  Each layer counts its token windows'
     // routes; every HY4_ADAPT_EVERY (4) windows the counts fade by HY4_ADAPT_DECAY (0.7) and, per layer, up to
-    // HY4_ADAPT_LAYER (4) of the hottest experts on the CPU lane - routed HY4_ADAPT_MIN (2) times at least and
-    // HY4_ADAPT_LEAD (1.5) times its count - take the slots of the coldest in VRAM, HY4_ADAPT_MAX (64) a round.  The
+    // HY4_ADAPT_LAYER (8) of the hottest experts on the CPU lane - routed HY4_ADAPT_MIN (2) times at least and
+    // HY4_ADAPT_LEAD (1.5) times its count - take the slots of the coldest in VRAM, HY4_ADAPT_MAX (128) a round.  The
     // leaving expert goes to the lane at once (the tables, on the stream before the next window); the copies run on
     // a stream of their own - the slot's old blob out to a pinned staging blob, the new one in from its pinned copy -
     // and the new expert is the GPU's from the first window that finds them done.  The staging blob then becomes the
@@ -8325,8 +8325,10 @@ struct Model::Impl {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         *(volatile unsigned*) db.flag = j.v;
         ++db.jobs;
+        tk.last_done = now_s();
     }
     void db_push(int li, int T, unsigned v) {
+        if (tk.first_push == 0.0) tk.first_push = now_s();
         std::lock_guard<std::mutex> lk(db.mu);
         db.q.push_back({li, T, v});
         ++db.busy;
@@ -8350,12 +8352,13 @@ struct Model::Impl {
     // (HY4_TOKPROF=1: a token window's wall time split, unsynced: the host waiting for a layer's routes - the GPU's
     //  work before them -, the CPU lane's experts, the rest; printed at the end)
     struct TokProf {
-        double wait_s = 0, lane_s = 0, wall_s = 0;
+        double wait_s = 0, lane_s = 0, wall_s = 0, head_s = 0, tail_s = 0;
         long long windows = 0, lane_calls = 0, rows = 0;
+        double first_push = 0, last_done = 0;   // (HY4_DOORBELL: a window's first lane job queued, its last one done)
     } tk;
     struct Adapt {
         bool asked = false, on = false, ready = false;
-        int every = 4, max_round = 32, per_layer = 4;
+        int every = 4, max_round = 128, per_layer = 8;
         float decay = 0.7f, lead = 1.5f, min_cnt = 2.0f;
         std::vector<float> cnt;   // [n_layer][n_expert]
         int64_t windows = 0;
@@ -8382,8 +8385,8 @@ struct Model::Impl {
             return v && *v ? std::atof(v) : d;
         };
         ad.every = std::max(1, (int) num("HY4_ADAPT_EVERY", 4));
-        ad.max_round = std::clamp((int) num("HY4_ADAPT_MAX", 64), 1, 512);
-        ad.per_layer = std::max(1, (int) num("HY4_ADAPT_LAYER", 4));
+        ad.max_round = std::clamp((int) num("HY4_ADAPT_MAX", 128), 1, 512);
+        ad.per_layer = std::max(1, (int) num("HY4_ADAPT_LAYER", 8));
         ad.decay = (float) num("HY4_ADAPT_DECAY", 0.7);
         ad.lead = (float) num("HY4_ADAPT_LEAD", 1.5);
         ad.min_cnt = (float) num("HY4_ADAPT_MIN", 2);
@@ -12774,6 +12777,9 @@ Model::~Model() {
                      "routes (the GPU) %.2f, the CPU lane %.2f (%lld calls), the rest %.2f\n", m->tk.windows,
                      (double) m->tk.rows / (double) m->tk.windows, m->tk.wall_s * f, m->tk.wait_s * f, m->tk.lane_s * f,
                      m->tk.lane_calls, (m->tk.wall_s - m->tk.wait_s - m->tk.lane_s) * f);
+        if (m->tk.head_s > 0.0)
+            std::fprintf(stderr, "maya-hy4: HY4_TOKPROF a window's start to its first lane job %.2f ms, its last lane job's "
+                         "end to the window's end %.2f ms\n", m->tk.head_s * f, m->tk.tail_s * f);
     }
     if (m) m->tp_report();
     if (m) m->lh_report();
@@ -13597,9 +13603,14 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         int n;
         double t0;
         ~TkGuard() {
-            if (n <= W) t.wall_s += now_s() - t0, ++t.windows, t.rows += n;
+            if (n > W) return;
+            const double t1 = now_s();
+            t.wall_s += t1 - t0, ++t.windows, t.rows += n;
+            if (t.first_push > t0) t.head_s += t.first_push - t0;
+            if (t.first_push > t0 && t.last_done > t.first_push) t.tail_s += t1 - t.last_done;
         }
     } tk_guard{m->tk, n, now_s()};
+    m->tk.first_push = 0.0;
     m->db_quiesce();   // (HY4_DOORBELL: the windows before settled - their routes counted)
     if (n <= 0) {
         err = "an empty forward";
