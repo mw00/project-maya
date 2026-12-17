@@ -54,6 +54,7 @@
 #include "ds4_reader_cpus.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
+#include "ds4_wait.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -707,6 +708,7 @@ struct Dev {
     int id = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr;
+    cudaEvent_t wait_ev = nullptr;   // (a bounded host wait's event on st, made once at load and reused - #1027)
     // a window's hc_mix + hc_split beside the layer (their results are read only at its hc_post; the pre norm takes the
     // lagged pre): their stream, the stream's go (st -> st2) and its done (st2 -> st)
     cudaStream_t st2 = nullptr;
@@ -2461,8 +2463,11 @@ struct Model::Impl {
     // a hand-back that could not finish (a device selection, sync, copy or table write failed): an expert table may
     // name a slot the prompt path's buffers overwrote - no later request runs (forward / forward_chunks refuse)
     bool lend_broken = false;
+    std::atomic<bool> wait_wedged{false};   // (a bounded host wait timed out: that stream still holds work - the engine must end)
     static constexpr const char* kLendBroken =
         "the prompt path's room could not be handed back - the expert tables are unknown; restart the engine";
+    static constexpr const char* kWaitWedged =
+        "a GPU completion never arrived earlier in this request - the GPU's state is unknown; restart the engine";
     // Model::broken: no later request can trust this process's state - the hand-back above failed, or a layer device's
     // context took a fault inside a kernel (an illegal address, a failed launch, ...), after which every call on it
     // returns that error for the rest of the process.  A query of each device's stream returns it at once and never
@@ -2470,7 +2475,7 @@ struct Model::Impl {
     // allocation, a bad argument - is not one.  The helper is not asked: an error there already hands its picks to the
     // CPU lane (helper_dead) and the layer devices go on
     bool broken() {
-        if (lend_broken || front_dead) return true;
+        if (lend_broken || front_dead || wait_wedged.load(std::memory_order_relaxed)) return true;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         // A timed-out peer collective can leave valid GPU streams but invalid model state.
         // Its error stays set for this process, so reset cannot make a later request safe.
@@ -2873,6 +2878,7 @@ struct Model::Impl {
             for (void* p : d.allocs) cudaFree(p);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
+            if (d.wait_ev) cudaEventDestroy(d.wait_ev);
         }
         if (!helper_keep)
             for (void* p : host_allocs) cudaFreeHost(p);
@@ -4155,6 +4161,7 @@ struct Model::Impl {
             }
             CK(cudaStreamCreateWithPriority(&d.st, cudaStreamNonBlocking, greatest));
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.wait_ev, cudaEventDisableTiming));
             CK(cudaStreamCreateWithPriority(&d.st2, cudaStreamNonBlocking, greatest));
             CK(cudaEventCreateWithFlags(&d.hc_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.hc_done, cudaEventDisableTiming));
@@ -7737,7 +7744,8 @@ struct Model::Impl {
                 if (c.n_read > c.n_dma) c.io->wait_any(500);
                 else {
                     const Chunk::Item& it = fit(c, c.n_read);
-                    if (it.stage >= 0) CK(cudaEventSynchronize(c.stage_ev[(size_t) it.stage]));
+                    if (it.stage >= 0 && !event_bounded(c.stage_ev[(size_t) it.stage],
+                                                        "the prompt path's staging copy", err)) return false;
                 }
                 c.wait_ms += now_ms() - tw;
                 continue;
@@ -11547,7 +11555,11 @@ struct Model::Impl {
             }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            std::string e;
+            if (!sync_bounded(d, "the restore's stream", e)) {   // (a completion that never arrives: the engine ends)
+                std::fprintf(stderr, "ds4: %s\n", e.c_str());
+                return false;
+            }
         }
         pos = c.pos;
         toks.resize((size_t) pos);
@@ -14149,11 +14161,13 @@ struct Model::Impl {
                 // rc_drain flushes) - after a window's end, which waited for that stream, a no-op; kept as it was, so
                 // one GPU runs exactly the code it ran before.
                 if ((int) di == head_dev) {
-                    const cudaError_t update_sync = cudaStreamSynchronize(devs[di].st);
-                    if (update_sync != cudaSuccess) {
+                    std::string e;
+                    if (!sync_bounded(devs[di], "the expert tables' stream", e)) {
                         std::fprintf(stderr, "ds4: table-input predecessor sync: %s - the expert tables are unknown\n",
-                                     cudaGetErrorString(update_sync));
-                        std::abort();
+                                     e.c_str());
+                        // (the engine ends after this request, as for a layer device's fault)
+                        wait_wedged.store(true, std::memory_order_relaxed);
+                        return;
                     }
                     std::memcpy(rc_upd[di], u.data() + done * 2, (size_t) n * 16);
                     tab_set(rc_upd[di], n, devs[di].st);
@@ -14164,18 +14178,22 @@ struct Model::Impl {
                 // never got here). An input is overwritten only once the tab_set that last read it is done (its own
                 // event: a tick after a window finds it done; back-to-back drains wait for that one tab_set)
                 cudaError_t te = cudaSuccess;
+                std::string tab_err;
                 cudaEvent_t* ev = &tab_ev[di * kTabIn];
                 const int k = take_table_input(tab_next[di], kTabIn, [&](int i) {
                     te = cudaEventQuery(ev[i]);
                     return te == cudaSuccess ? 0 : te == cudaErrorNotReady ? 1 : -1;
                 }, [&](int i) {
-                    te = cudaEventSynchronize(ev[i]);
-                    return te == cudaSuccess;
+                    const bool ok = event_bounded(ev[i], "the expert tables' event", tab_err);
+                    te = ok ? cudaSuccess : cudaErrorNotReady;
+                    return ok;
                 });
                 if (k < 0) {
                     std::fprintf(stderr, "ds4: table-input predecessor wait: %s - the expert tables are unknown\n",
-                                 cudaGetErrorString(te));
-                    std::abort();
+                                 tab_err.empty() ? cudaGetErrorString(te) : tab_err.c_str());
+                    // (the engine ends after this request, as for a layer device's fault)
+                    wait_wedged.store(true, std::memory_order_relaxed);
+                    return;
                 }
                 unsigned long long* in = rc_upd[di] + (size_t) k * 2 * kRcUpd;
                 std::memcpy(in, u.data() + done * 2, (size_t) n * 16);
@@ -24117,6 +24135,10 @@ struct Model::Impl {
             err = kLendBroken;
             return false;
         }
+        if (wait_wedged.load(std::memory_order_relaxed)) {   // (the tables' tick timed out: no further step runs)
+            err = kWaitWedged;
+            return false;
+        }
         if (n < 1) return true;
         if (pos + n > o.max_context) {
             err = "the context is full";
@@ -24799,6 +24821,64 @@ struct Model::Impl {
         return true;
     }
 
+    // (a host wait on a driver that never completes must fail the request, not wedge the engine: these waits poll an
+    //  event against a deadline.  MAYA_DS4_WAIT_S is opt-in: unset or 0 keeps the old blocking waits; N seconds bounds
+    //  them.  The poll starts from the glm_event_wait pattern (#1696): a few yields, then on Linux a 50 us sleep that
+    //  doubles up to 1 ms (yield-only on Windows), the deadline checked on every pass.  A timed-out step leaves that
+    //  stream holding work, so the process cannot be trusted any more: wait_wedged makes Model::broken report it, the
+    //  request fails at its next step, and the serve loop ends the engine after the request's error (exit 3), as for a
+    //  layer device's fault)
+    int wait_s() const {
+        static const int v = wait_timeout_s(ds4_env("MAYA_DS4_WAIT_S"));
+        return v;
+    }
+    enum class WaitPoll { ready, not_ready, failed };
+    // (both bounded waits: an existing event - the device's wait_ev or a staging/tables event - or a stream's position
+    //  recorded on the device's wait_ev)
+    bool wait_event_bounded(cudaEvent_t ev, const char* what, int secs, std::string& err) {
+        const double t0 = now_ms();
+        int sleep_us = wait_sleep_min_us();
+        const WaitPoll st = poll_event_wait(
+            [&]() -> WaitPoll {
+                const cudaError_t q = cudaEventQuery(ev);
+                if (q == cudaSuccess) return WaitPoll::ready;
+                if (q != cudaErrorNotReady) {
+                    err = std::string(what) + ": " + cudaGetErrorString(q);
+                    (void) cudaGetLastError();
+                    return WaitPoll::failed;
+                }
+                if (!wait_expired(now_ms() - t0, secs)) return WaitPoll::not_ready;
+                err = std::string(what) + " did not complete within " + std::to_string(secs) +
+                      " s - a GPU completion never arrived";
+                wait_wedged.store(true, std::memory_order_relaxed);
+                return WaitPoll::failed;
+            },
+            WaitPoll::not_ready, [] { std::this_thread::yield(); },
+            [&] {
+                std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+                sleep_us = wait_sleep_next_us(sleep_us);
+            },
+            wait_allow_sleep(), wait_spin_iters());
+        return st == WaitPoll::ready;
+    }
+    bool sync_bounded(Dev& d, const char* what, std::string& err) {
+        const int secs = wait_s();
+        if (secs <= 0) { CK(cudaStreamSynchronize(d.st)); return true; }
+        cudaEvent_t ev = d.wait_ev;   // (made at load and reused: no create/destroy on every token)
+        if (ev == nullptr || cudaEventRecord(ev, d.st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            CK(cudaStreamSynchronize(d.st));   // (no event at hand: the old wait, never a refused request)
+            return true;
+        }
+        return wait_event_bounded(ev, what, secs, err);
+    }
+    // (the same bounded wait for an event: flow_layer's staging copy and the expert tables' tick wait on one)
+    bool event_bounded(cudaEvent_t ev, const char* what, std::string& err) {
+        const int secs = wait_s();
+        if (secs <= 0) { CK(cudaEventSynchronize(ev)); return true; }
+        return wait_event_bounded(ev, what, secs, err);
+    }
+
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
@@ -24808,6 +24888,10 @@ struct Model::Impl {
 #endif
         if (lend_broken) {
             err = kLendBroken;
+            return false;
+        }
+        if (wait_wedged.load(std::memory_order_relaxed)) {   // (the tables' tick timed out: no further step runs)
+            err = kWaitWedged;
             return false;
         }
         if (T < 1 || T > kWin) {
@@ -24868,7 +24952,7 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         const double th = now_ms();
-        CK(cudaStreamSynchronize(d.st));
+        if (!sync_bounded(d, "the head's stream", err)) return false;
         st.head_ms += now_ms() - th;
         prof_collect(false);
         pos += T;
@@ -27725,6 +27809,10 @@ struct Model::Impl {
         }
         if (lend_broken) {
             err = kLendBroken;
+            return false;
+        }
+        if (wait_wedged.load(std::memory_order_relaxed)) {   // (the tables' tick timed out: no further step runs)
+            err = kWaitWedged;
             return false;
         }
         int T = 0;

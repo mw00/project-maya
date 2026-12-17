@@ -1542,8 +1542,8 @@ class StrataEngine:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
                         "line: " + line.strip() + " - please report it at github.com/mw00/project-maya/issues.")
             if "a GPU's state is unknown" in line:
-                return ("The engine stopped itself because a GPU took a fault inside a kernel (an illegal address or "
-                        "the like), after which that GPU's state is lost; a fresh engine starts with the next request. "
+                return ("The engine stopped itself because a GPU's state was lost (a fault inside a kernel, or a "
+                        "completion that never arrived); a fresh engine starts with the next request. "
                         "Its log line: " + line.strip() + " - the lines above it name the GPU and the error; please "
                         "report it at github.com/mw00/project-maya/issues.")
         rc = getattr(getattr(self, "proc", None), "returncode", None)
