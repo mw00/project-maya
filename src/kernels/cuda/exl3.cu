@@ -284,6 +284,28 @@ __device__ __forceinline__ void frag8_int(const uint32_t* w, int lane, uint32_t 
     }
     decode_states<cb, Pk>(s, f);
 }
+// frag8_int<3>'s words: the two a lane reads (w[i0], w[i2]) - the same offsets in every tile, so a slice's 8 tiles'
+// words can be loaded at once (recon_rows) - and the fragment from them
+__device__ __forceinline__ void frag8_k3_idx(int lane, int& i0, int& i2, int& s2) {
+    constexpr int NW = 24;
+    const int p = lane * 8;
+    const int b1 = (p + 257) * 3, b0 = b1 - 16, b2 = b1 + 21;
+    i0 = (b0 >> 5) % NW;
+    const int j2 = (b2 - 1) >> 5;
+    i2 = j2 % NW;
+    s2 = ((j2 + 1) << 5) - b2;
+}
+template <int cb>
+__device__ __forceinline__ void frag8_k3_ab(uint32_t a, uint32_t b, int s2, uint32_t (&f)[4]) {
+    uint32_t s[8];
+    const uint32_t hi = fsh32(b, a, s2), lo = fsh32(hi, a >> s2, 12);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s[7 - j] = hi >> (3 * j);
+        s[3 - j] = lo >> (3 * j);
+    }
+    decode_states<cb, false>(s, f);
+}
 // a half-integer K (K2 = 2 KA + 1, mul1): exllamav3's dq8_half.  The lane's steps start even, so their windows end at
 // S(p + 7) = (p / 2 + 4) K2 and then KA + 1, KA, KA + 1, ... bits earlier; four windows span 18 + 3 KA <= 27 bits, one
 // funnel shift of two words each (steps 4..7 from window 7's end, 0..3 from window 3's, 2 K2 bits earlier)
@@ -1722,7 +1744,14 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
                                                               const uint16_t* __restrict__ svh, int k, uint16_t* dst,
                                                               bool bf16) {
     constexpr int W = 4 * K2;
+#if defined(MAYA_IK2_EXL3) && !defined(EXL3_RECON_PAD)
+    // (maya-ik2: 32 KB, two blocks an SM on Turing's 64 KB - the column swizzled instead of padded)
+    constexpr int P = kCols;
+#define RT(r, c) tile[(r) * P + ((c) ^ ((((r) >> 2) & 31) << 1))]
+#else
     constexpr int P = kCols + 2;   // padded row (halves)
+#define RT(r, c) tile[(r) * P + (c)]
+#endif
     __shared__ __half tile[kCols * P];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nb = blockIdx.x, kb = blockIdx.y;
@@ -1731,8 +1760,24 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
         uint32_t w_cur = 0u;
         if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
+#if defined(MAYA_IK2_EXL3)
+        // (K = 3: the slice's 16 words a lane reads loaded first - one memory latency a slice instead of eight)
+        uint32_t wa[8], wb[8];
+        int i0 = 0, i2 = 0, s2 = 0;
+        if constexpr (K2 == 6) {
+            frag8_k3_idx(lane, i0, i2, s2);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) wa[t] = __ldg(src + t * W + i0), wb[t] = __ldg(src + t * W + i2);
+        }
+#endif
+#pragma unroll
         for (int t = 0; t < 8; ++t) {
             uint32_t f[4];
+#if defined(MAYA_IK2_EXL3)
+            if constexpr (K2 == 6) {
+                frag8_k3_ab<cb>(wa[t], wb[t], s2, f);
+            } else
+#endif
             if constexpr (K2 == 8) {
                 const uint32_t w_next = (t + 1 < 8) ? ld_trellis_u32(src + (t + 1) * W + lane) : 0u;
                 const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
@@ -1748,8 +1793,8 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
                 const __half2 h2 = u2h(f[i]);
                 const int r = ks * 16 + (lane & 3) * 2 + 8 * (i & 1);
                 const int c = t * 16 + (lane >> 2) + 8 * (i >> 1);
-                tile[r * P + c] = __low2half(h2);
-                tile[(r + 1) * P + c] = __high2half(h2);
+                RT(r, c) = __low2half(h2);
+                RT(r + 1, c) = __high2half(h2);
             }
         }
     }
@@ -1758,10 +1803,10 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
     for (int r = warp; r < kCols; r += kWarps) {
         float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = __half2float(tile[r * P + lane * 4 + i]);
+        for (int i = 0; i < 4; ++i) v[i] = __half2float(RT(r, lane * 4 + i));
         had128(v, lane);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) tile[r * P + lane * 4 + i] = __float2half_rn(v[i]);
+        for (int i = 0; i < 4; ++i) RT(r, lane * 4 + i) = __float2half_rn(v[i]);
     }
     __syncthreads();
     // H along the inputs, the scales, the transposed store
@@ -1770,7 +1815,7 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
     for (int c = warp; c < kCols; c += kWarps) {
         float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = __half2float(tile[(lane * 4 + i) * P + c]);
+        for (int i = 0; i < 4; ++i) v[i] = __half2float(RT(lane * 4 + i, c));
         had128(v, lane);
         const float sv = h2f(svh[nb * kCols + c]);
         uint16_t* d = dst + (size_t) (nb * kCols + c) * k + kb * kCols + lane * 4;
