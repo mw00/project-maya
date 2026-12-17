@@ -145,6 +145,10 @@ bool attn_wmma_on();
 bool attention_wmma(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring,
                     const int* keys, int ldk, const int* nk, float scale, const float* sinks, float* out,
                     cudaStream_t s, bool q8 = false);
+// (HY4_ATTN_WIN_WMMA=1: a prompt chunk's window attention in one launch on RDNA's matrix cores; false: not taken)
+bool attention_wmma_window(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring,
+                           const int* pos, int window, float scale, const float* sinks, float* out, cudaStream_t s,
+                           bool q8);
 
 /// x *= sigmoid(g), n values
 bool sigmoid_mul(float* x, const float* g, size_t n, cudaStream_t s, Q8Out q8 = {});
