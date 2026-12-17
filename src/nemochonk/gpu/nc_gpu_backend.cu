@@ -1104,62 +1104,95 @@ __global__ void gemm_bf16_wmma_kernel(const uint16_t * __restrict__ W, const __h
                                       const float * __restrict__ x16_scale, float * __restrict__ y, int y_stride,
                                       int n_out, int n_in, int T) {
     using namespace nvcuda;
-    __shared__ __half sm_W[64 * 40];
-    __shared__ __half sm_X[32 * 40];
-    __shared__ float  sm_C[8 * 16 * 16];
+    __shared__ __align__(16) union {
+        struct {
+            __half W[128 * 40];
+            __half X[64 * 40];
+        } ab;
+        float C[8 * 16 * 16];
+    } sm;
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
     const int w_row = warp & 3;
     const int w_col = warp >> 2;
-    const int row0  = (int) blockIdx.x * 64;
-    const int col0  = (int) blockIdx.y * 32;
+    const int row0  = (int) blockIdx.x * 128;
+    const int col0  = (int) blockIdx.y * 64;
     const int nb    = n_in >> 5;
 
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc;
-    wmma::fill_fragment(fc, 0.0f);
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa0, fa1;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc00, fc01, fc10, fc11;
+    wmma::fill_fragment(fc00, 0.0f);
+    wmma::fill_fragment(fc01, 0.0f);
+    wmma::fill_fragment(fc10, 0.0f);
+    wmma::fill_fragment(fc11, 0.0f);
+
+    const int r_base = tid >> 2;
+    const int cc0    = (tid & 3) << 3;
+    const int x_gc   = col0 + r_base;
 
     for (int b = 0; b < nb; ++b) {
-        for (int e = tid; e < 64 * 32; e += 256) {
-            const int rr = e >> 5;
-            const int cc = e & 31;
+        const size_t k_off = (size_t) b * 32u + (size_t) cc0;
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int rr = r_base + s * 64;
             const int gr = row0 + rr;
-            __half h = __float2half_rn(0.0f);
+            __half * dst_w = sm.ab.W + rr * 40 + cc0;
             if (gr < n_out) {
-                const uint16_t u = __ldg(&W[(size_t) gr * n_in + (size_t) b * 32u + cc]);
-                h = __float2half_rn(nc_load_bf16(u));
+                const uint4 wu = __ldg(reinterpret_cast<const uint4 *>(W + (size_t) gr * n_in + k_off));
+                dst_w[0] = __float2half_rn(nc_load_bf16((uint16_t) (wu.x & 0xffffu)));
+                dst_w[1] = __float2half_rn(nc_load_bf16((uint16_t) (wu.x >> 16)));
+                dst_w[2] = __float2half_rn(nc_load_bf16((uint16_t) (wu.y & 0xffffu)));
+                dst_w[3] = __float2half_rn(nc_load_bf16((uint16_t) (wu.y >> 16)));
+                dst_w[4] = __float2half_rn(nc_load_bf16((uint16_t) (wu.z & 0xffffu)));
+                dst_w[5] = __float2half_rn(nc_load_bf16((uint16_t) (wu.z >> 16)));
+                dst_w[6] = __float2half_rn(nc_load_bf16((uint16_t) (wu.w & 0xffffu)));
+                dst_w[7] = __float2half_rn(nc_load_bf16((uint16_t) (wu.w >> 16)));
+            } else {
+                reinterpret_cast<uint4 *>(dst_w)[0] = make_uint4(0u, 0u, 0u, 0u);
             }
-            sm_W[rr * 40 + cc] = h;
         }
-        for (int e = tid; e < 32 * 32; e += 256) {
-            const int tt = e >> 5;
-            const int cc = e & 31;
-            const int gc = col0 + tt;
-            sm_X[tt * 40 + cc] = (gc < T) ? x16[(size_t) gc * n_in + (size_t) b * 32u + cc] : __float2half_rn(0.0f);
+        __half * dst_x = sm.ab.X + r_base * 40 + cc0;
+        if (x_gc < T) {
+            reinterpret_cast<uint4 *>(dst_x)[0] =
+                __ldg(reinterpret_cast<const uint4 *>(x16 + (size_t) x_gc * n_in + k_off));
+        } else {
+            reinterpret_cast<uint4 *>(dst_x)[0] = make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
-        wmma::load_matrix_sync(fa, sm_W + w_row * 16 * 40, 40);
-        wmma::load_matrix_sync(fb, sm_X + w_col * 16 * 40, 40);
-        wmma::mma_sync(fc, fa, fb, fc);
-        wmma::load_matrix_sync(fa, sm_W + w_row * 16 * 40 + 16, 40);
-        wmma::load_matrix_sync(fb, sm_X + w_col * 16 * 40 + 16, 40);
-        wmma::mma_sync(fc, fa, fb, fc);
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            wmma::load_matrix_sync(fa0, sm.ab.W + (w_row * 32) * 40 + kk, 40);
+            wmma::load_matrix_sync(fa1, sm.ab.W + (w_row * 32 + 16) * 40 + kk, 40);
+            wmma::load_matrix_sync(fb0, sm.ab.X + (w_col * 32) * 40 + kk, 40);
+            wmma::load_matrix_sync(fb1, sm.ab.X + (w_col * 32 + 16) * 40 + kk, 40);
+            wmma::mma_sync(fc00, fa0, fb0, fc00);
+            wmma::mma_sync(fc01, fa0, fb1, fc01);
+            wmma::mma_sync(fc10, fa1, fb0, fc10);
+            wmma::mma_sync(fc11, fa1, fb1, fc11);
+        }
         __syncthreads();
     }
-    wmma::store_matrix_sync(sm_C + warp * 256, fc, 16, wmma::mem_row_major);
-    __syncwarp();
-    for (int e = lane; e < 256; e += 32) {
-        const int lr = e >> 4;
-        const int lc = e & 15;
-        const int gr = row0 + w_row * 16 + lr;
-        const int gc = col0 + w_col * 16 + lc;
-        if (gr < n_out && gc < T) {
-            y[(size_t) gc * y_stride + gr] = sm_C[warp * 256 + e] * x16_scale[gc];
+    auto store_tile = [&](const wmma::fragment<wmma::accumulator, 16, 16, 16, float> & fc, int r_off, int c_off) {
+        wmma::store_matrix_sync(sm.C + warp * 256, fc, 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int e = lane; e < 256; e += 32) {
+            const int lr = e >> 4;
+            const int lc = e & 15;
+            const int gr = row0 + w_row * 32 + r_off + lr;
+            const int gc = col0 + w_col * 32 + c_off + lc;
+            if (gr < n_out && gc < T) {
+                y[(size_t) gc * y_stride + gr] = sm.C[warp * 256 + e] * x16_scale[gc];
+            }
         }
-    }
+        __syncwarp();
+    };
+    store_tile(fc00, 0, 0);
+    store_tile(fc01, 0, 16);
+    store_tile(fc10, 16, 0);
+    store_tile(fc11, 16, 16);
 }
 #elif defined(MAYA_USE_HIP)
 // Native RDNA3/3.5/4 BF16 WMMA prefill kernel: 128x64 block tile (8 warps, 2x2 WMMA tiles per warp),
@@ -5320,6 +5353,8 @@ static bool split_aligned(int64_t total, int64_t align, const std::vector<double
 
 struct DevCtx {
     int          runtime = 0;
+    int          cc_major = 0;
+    int          cc_minor = 0;
     bool         integrated = false;
     bool         can_map_host = false;
     bool         uma_direct = false;
@@ -5650,6 +5685,8 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[i].runtime);
             cudaDeviceProp prop;
             NCCK(cudaGetDeviceProperties(&prop, devs_[i].runtime));
+            devs_[i].cc_major = prop.major;
+            devs_[i].cc_minor = prop.minor;
             devs_[i].integrated = query_device_integrated(devs_[i].runtime, prop);
 #if defined(MAYA_USE_SYCL)
             devs_[i].can_map_host = false;
@@ -5792,7 +5829,17 @@ class cuda_backend final : public backend {
         // Workspace + verify-window + CUDA allocator margin per device
         const uint64_t vw_max_bytes = (uint64_t) kVerifyWindow *
                                       ((uint64_t) 32 * (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float));
-        const uint64_t ws_margin_0 = (256ull << 20) + vw_max_bytes;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        bool all_volta = !devs_.empty();
+        for (const auto & d : devs_) {
+            if (d.cc_major != 7 || d.cc_minor != 0) { all_volta = false; break; }
+        }
+        const uint64_t volta_ws_extra =
+            (all_volta && devs_.size() == 1 && devs_[0].budget >= (20ull << 30)) ? (256ull << 20) : 0;
+#else
+        const uint64_t volta_ws_extra = 0;
+#endif
+        const uint64_t ws_margin_0 = (256ull << 20) + vw_max_bytes + volta_ws_extra;
         const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes;
         const uint64_t helper_ws_margin = (256ull << 20);
         uint64_t gpu0_fixed = global_bytes + ws_margin_0 + (mtp_ ? mtp_mand_bytes + kv_state_bytes : 0);
@@ -7571,6 +7618,15 @@ class cuda_backend final : public backend {
 
         // workspaces per device (dynamic batch_max on HIP, sharded to each device's shard in TP mode)
         if (!mixed_helper_) { batch_max_ = kBatchMax; }
+#if !defined(MAYA_USE_SYCL)
+        const uint64_t per_tok_f =
+            (uint64_t) (S_ * E_ + 7 * E_ + (int64_t) qkv_sz + hp.gdp_channels() + (int64_t) buf_sz +
+                        3 * GdpV_ + std::max<int64_t>(G_, 1) + G_ * R_ + E_ + Ih_ * Id_ + 2 * Id_ + Ih_ +
+                        D_ + Vd_ + H_ * Vd_ + 3 * L_ + E_ + (int64_t) n_exp_ +
+                        (int64_t) std::max<uint32_t>(1, k_) * Fx_ + (int64_t) std::max<uint32_t>(1, k_) * 3 +
+                        (int64_t) (q8_max_in / 4u) + (int64_t) (q8_max_in / 32u) +
+                        (int64_t) ((q8_max_in + 1u) / 2u) + 2);
+        const uint64_t per_tok_b = per_tok_f * sizeof(float);
 #if defined(MAYA_USE_HIP)
         if (pre_hip_batch_max > kBatchMax && !tp_ && !mixed_helper_ && !use_vram_stage_) {
             batch_max_ = pre_hip_batch_max;
@@ -7612,6 +7668,41 @@ class cuda_backend final : public backend {
                 }
             }
         }
+#elif !defined(MAYA_USE_SYCL)
+        if (all_volta && !any_ssd && !mixed_helper_ && !use_vram_stage_) {
+            uint64_t min_free = ~uint64_t{0};
+            for (size_t d = 0; d < devs_.size(); ++d) {
+                cudaSetDevice(devs_[d].runtime);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                    if ((uint64_t) fb < min_free) { min_free = (uint64_t) fb; }
+                } else {
+                    min_free = 0;
+                }
+            }
+            const uint64_t ar_per_tok =
+                tp_ ? (uint64_t) (tp_n_ + 1) * (uint64_t) kArSlots *
+                          (uint64_t) std::max<int64_t>({S_ * E_, L_ + E_, 1}) * sizeof(float)
+                    : 0ull;
+            const uint64_t tok_b = per_tok_b + ar_per_tok;
+            const uint64_t base_need = (uint64_t) kBatchMax * tok_b + vw_max_bytes + (384ull << 20);
+            const uint64_t extra_avail = min_free > base_need ? (min_free - base_need) : 0;
+            const int target_cap = std::min<int>(512, std::max<int>(kBatchMax, (int) opt.n_ubatch));
+            if (const char * bm_env = std::getenv("MAYA_NC_BATCH_MAX")) {
+                const int bm = std::atoi(bm_env);
+                if (bm >= kBatchMax && bm <= 512) { batch_max_ = bm; }
+            } else {
+                while (batch_max_ * 2 <= target_cap) {
+                    const int next_b = batch_max_ * 2;
+                    if ((uint64_t) (next_b - kBatchMax) * tok_b <= extra_avail) {
+                        batch_max_ = next_b;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+#endif
 #endif
         if (!h_rids_.empty()) {
             h_rids_.resize((size_t) batch_max_ * std::max<uint32_t>(1, k_));
@@ -7673,7 +7764,7 @@ class cuda_backend final : public backend {
         }
 #endif
         idx_batch_max_ = 1;
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || !defined(MAYA_USE_SYCL)
         if (batch_max_ > kBatchMax && n_ctx_ > 0) {
             const uint64_t row_b = (uint64_t) n_ctx_ * sizeof(float) + (uint64_t) topk_ * sizeof(int32_t);
             const uint64_t cap_b = 32ull << 20;  // cap extra batched-indexer scratch at 32 MiB
@@ -7849,7 +7940,7 @@ class cuda_backend final : public backend {
             ar_p2p_ = p2p_ok;
             ar_f16_ = (env_flag("MAYA_NC_AR_F16") != 0);
 
-            const size_t ar_elems = (size_t) kBatchMax * (size_t) std::max<int64_t>({S_ * E_, L_ + E_, 1});
+            const size_t ar_elems = (size_t) batch_max_ * (size_t) std::max<int64_t>({S_ * E_, L_ + E_, 1});
             const size_t ar_f4    = (ar_elems + 3u) / 4u;
             const size_t rows_b   = (size_t) tp_n_ * (size_t) kArSlots * ar_f4 * sizeof(float4);
             const size_t sums_b   = (size_t) kArSlots * ar_f4 * sizeof(float4);
@@ -9850,7 +9941,7 @@ class cuda_backend final : public backend {
                 gemm_q8_0_wmma_kernel<<<dim3((unsigned) grid_for(n_out, 64), (unsigned) grid_for(T, 32), 1), 256, 0, st>>>(
                     w.d, w.q8_q, w.q8_d, ws.x16, ws.x16_scale, y, y_stride, n_out, n_in, T);
             } else {
-                gemm_bf16_wmma_kernel<<<dim3((unsigned) grid_for(n_out, 64), (unsigned) grid_for(T, 32), 1), 256, 0, st>>>(
+                gemm_bf16_wmma_kernel<<<dim3((unsigned) grid_for(n_out, 128), (unsigned) grid_for(T, 64), 1), 256, 0, st>>>(
                     reinterpret_cast<const uint16_t *>(w.d), ws.x16, ws.x16_scale, y, y_stride, n_out, n_in, T);
             }
             apply_relu2(y, T);
@@ -11396,13 +11487,44 @@ class cuda_backend final : public backend {
             kv.idx_k, w.idx_k_norm, (int) Id_, mode, pos0, d_p);
         NCCK(cudaGetLastError());
 
+        if (!use_d_pos0 && T > 8 && pos0 + (int64_t) T <= (int64_t) topk_ && D_ <= 256 && Vd_ <= 256) {
+            attn_causal_batch_kernel<<<dim3((unsigned) sh.h_n, (unsigned) T, 1), 256, 0, st>>>(
+                w.qkv, kv.k, kv.v, w.attn_out, pos0, (int) sh.h_n, (int) D_, (int) Vd_, attn_scale_, mode);
+            NCCK(cudaGetLastError());
+        } else if (!use_d_pos0 && T > 8 && idx_batch_max_ > 1 && D_ <= 256 && Vd_ <= 256 && Id_ <= 256) {
+            for (int t0 = 0; t0 < T; t0 += idx_batch_max_) {
+                const int B = std::min<int>(idx_batch_max_, T - t0);
+                const int64_t p0 = pos0 + (int64_t) t0;
+                const int max_vis = (int) (p0 + (int64_t) B);
+                if (max_vis > (int) topk_) {
+                    const int idx_blocks = std::min(512, grid_for(max_vis, 8));
+                    indexer_scores_batch_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1), 256, 0, st>>>(
+                        w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
+                        p0, (int) n_ctx_, (int) Ih_, (int) Id_, mode);
+                    NCCK(cudaGetLastError());
+                    indexer_topk_batch_kernel<<<B, 256, 0, st>>>(
+                        w.scores_idx, p0, (int) n_ctx_, (int) topk_, w.sel);
+                    NCCK(cudaGetLastError());
+                    attn_causal_batch_kernel<<<dim3((unsigned) sh.h_n, (unsigned) B, 1), 256, 0, st>>>(
+                        w.qkv + (size_t) t0 * qdim_loc, kv.k, kv.v, w.attn_out + (size_t) t0 * adim_loc,
+                        p0, (int) sh.h_n, (int) D_, (int) Vd_, attn_scale_, mode, w.sel, (int) topk_);
+                } else {
+                    attn_causal_batch_kernel<<<dim3((unsigned) sh.h_n, (unsigned) B, 1), 256, 0, st>>>(
+                        w.qkv + (size_t) t0 * qdim_loc, kv.k, kv.v, w.attn_out + (size_t) t0 * adim_loc,
+                        p0, (int) sh.h_n, (int) D_, (int) Vd_, attn_scale_, mode);
+                }
+                NCCK(cudaGetLastError());
+            }
+        } else {
         for (int t = 0; t < T; ++t) {
             const int64_t n_vis = pos0 + t + 1;
             const int     n_sel = (int) std::min<int64_t>((int64_t) topk_, n_vis);
             const bool    do_sel = use_d_pos0 ? use_sel : (n_vis > (int64_t) topk_);
             const int32_t * sel_d = nullptr;
             if (do_sel) {
-                const int idx_blocks = use_d_pos0 ? 128 : std::min(128, grid_for((int) n_vis, 256));
+                const int idx_blocks = use_d_pos0 ? (Id_ <= 256 ? 512 : 128)
+                                                  : ((Id_ <= 256) ? std::min(512, grid_for((int) n_vis, 8))
+                                                                  : std::min(128, grid_for((int) n_vis, 256)));
                 indexer_scores_kernel<<<idx_blocks, 256, 0, st>>>(
                     w.idx_q + (size_t) t * iqdim, w.idx_w + (size_t) t * Ih_, kv.idx_k, w.scores_idx,
                     (int) n_vis, (int) Ih_, (int) Id_, mode, d_p, t);
@@ -11423,6 +11545,7 @@ class cuda_backend final : public backend {
                 w.scores_attn, kv.v, sel_d, w.attn_out + (size_t) t * adim_loc, n_sel_arg, (int) sh.h_n, (int) Vd_,
                 mode, d_p, t, (int) topk_);
             NCCK(cudaGetLastError());
+        }
         }
         launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);
     }
