@@ -137,12 +137,26 @@ class NamesAndModels(unittest.TestCase):
         self.assertEqual(maya.ds4_gguf_model("gguf-iq1_m")["repo"], "unsloth/DeepSeek-V4.1-Flash-1017-GGUF")
         self.assertEqual(maya.ds4_dir(a, models, {}, "gguf-iq1_m"), models / "DeepSeek-V4.1-Flash-1017-GGUF" / "UD-IQ1_M")
 
-    def test_all_nine_listed_smallest_first(self):
-        """The owner, 15 Dec 2026 08:24: every one of unsloth's 1214 GGUFs in the list, below Maya-XS."""
-        self.assertEqual(set(maya.DS4_1214_UD_LISTED), set(maya.DS4_1214_UD))
+    def test_listed_smallest_first_and_low_bit_unlisted(self):
+        """The owner, 17 Dec 2026: unsloth's low-bit 1214 GGUFs (IQ1/IQ2/Q2_K_XL) are unlisted from pickers while
+        IQ3..Q8 stay listed smallest first; all nine keep pins and work when added by name."""
+        self.assertEqual(maya.DS4_1214_RETIRED,
+                         ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl"))
+        self.assertEqual(maya.DS4_1214_UD_LISTED,
+                         ("1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8"))
+        self.assertEqual(set(maya.DS4_1214_UD_LISTED) | set(maya.DS4_1214_RETIRED), set(maya.DS4_1214_UD))
         self.assertEqual(maya.ds4_1214_ud_offered(), list(maya.DS4_1214_UD_LISTED))
+        self.assertEqual(maya.ds4_1214_ud_span(), "UD-IQ3_XXS to UD-Q8_K_XL")
         mem = [maya.ds4_memory_gb(k) for k in maya.DS4_1214_UD_LISTED]
         self.assertEqual(mem, sorted(mem))   # (a ladder of sizes)
+        man = manifest()["unsloth"]["quants"]
+        for k in maya.DS4_1214_RETIRED:
+            name = maya.DS4_1214_UD[k]
+            self.assertIs(man[name].get("listed"), False, name)
+            self.assertTrue(man[name].get("files"), name)
+        for k in maya.DS4_1214_UD_LISTED:
+            name = maya.DS4_1214_UD[k]
+            self.assertIsNot(man[name].get("listed"), False, name)
         self.assertFalse(set(maya.DS4_BY_HAND) & set(maya.DS4_1214_UD))
         self.assertEqual(maya.DS4_BY_HAND, ("gguf-q4",))   # (1017's UD-Q4_K_XL as before)
 
@@ -162,15 +176,50 @@ class ChooseFiles(unittest.TestCase):
         rows = ch.call_args[0][2]
         self.assertEqual(len(rows), len(maya.DS4_1214_UD_LISTED) + len(own))
         self.assertTrue(all("DeepSeek V4.1 1214" in r[0] for r in rows))
-        self.assertLess(maya.ds4_memory_gb(k), 216)   # (Maya-XS not published: the largest that fits 216 GB as the default)
+        for hidden in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-Q2_K_XL"):
+            self.assertFalse(any(hidden in r[0] for r in rows), (hidden, rows))
+        self.assertLess(maya.ds4_memory_gb(k), 216)
 
     def test_given_quant_and_1017_list_untouched(self):
-        self.assertEqual(maya.choose_ds4_quant(self.a(ds4_quant="1214-gguf-q2_k_xl"), {}), "1214-gguf-q2_k_xl")
+        warns = []
+        with patch.object(maya, "warn", warns.append):
+            self.assertEqual(maya.choose_ds4_quant(self.a(ds4_quant="1214-gguf-q2_k_xl"), {}), "1214-gguf-q2_k_xl")
+        self.assertEqual(len(warns), 1)
+        self.assertIn("not in the picker any more; added because you asked for it by name", warns[0])
         with patch.object(maya, "setup_gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(0.0, 0.0)), \
                 patch.object(maya.S, "gpus", return_value=[]), \
                 patch.object(maya, "choose", side_effect=lambda t, intro, rows, d, yes: d) as ch:
             maya.choose_ds4_quant(self.a(ds4_1214=False), {})
         self.assertFalse(any("1214" in r[0] for r in ch.call_args[0][2]))   # (1017's list: no 1214 files in it)
+
+    def test_unlisted_1214_existing_config_and_manual_paths(self):
+        for k in maya.DS4_1214_RETIRED:
+            # Explicit --model / --ds4-quant accepted with the plain notice
+            ident = Q.setup_id("deepseek", k)
+            a = SimpleNamespace(model=ident, ds4_quant=None, mm3_quant=None)
+            self.assertIsNone(maya.model_option(a), ident)
+            self.assertEqual(a.ds4_quant, k)
+            warns = []
+            with patch.object(maya, "warn", warns.append):
+                self.assertEqual(maya.choose_ds4_quant(self.a(ds4_quant=k), {}), k)
+            self.assertEqual(len(warns), 1)
+            self.assertIn("not in the picker any more; added because you asked for it by name", warns[0])
+            # Existing config stays in the 1214 picker as default
+            with patch.object(maya, "setup_gpus", return_value=[{"index": 0, "vram_gb": 24.0}]), \
+                    patch.object(maya, "mem_gb", return_value=(192.0, 180.0)), \
+                    patch.object(maya, "choose", side_effect=lambda t, intro, rows, d, yes: d) as ch:
+                self.assertEqual(maya.choose_ds4_quant(self.a(), {"installer": {"ds4_quant": k}}), k)
+            self.assertTrue(any(maya.DS4_1214_UD[k] in r[0] for r in ch.call_args[0][2]))
+            # Existing install start notice
+            note = Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": k}})
+            self.assertIsNotNone(note)
+            self.assertIn("no longer listed in the setup picker or the Models page", note)
+        # import_catalog still includes unlisted 1214 variants for --import-model
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        labels = {e["label"] for e in maya.import_catalog(tmp)}
+        for k in maya.DS4_1214_RETIRED:
+            self.assertIn(f"DeepSeek-V4.1-Flash-1214-GGUF/{maya.DS4_1214_UD[k]}", labels)
 
 
 class TablesStep(unittest.TestCase):
@@ -223,15 +272,20 @@ class ModelsPage(unittest.TestCase):
         cat = {r["id"]: r for r in model_pull.catalog(tmp, {}, {"backend": "cuda"}, [86], other_sizes={})}
         rows = [r["id"] for r in cat.values() if r.get("section") == model_pull.DS4_1214_SECTION]
         own = [Q.setup_id("deepseek", k) for k in maya.DS4_1214_MAYA if maya.ds4_maya_published(k)]
-        self.assertEqual(rows, own + [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED])   # (all nine, smallest first)
-        for k in maya.DS4_1214_UD:
+        self.assertEqual(rows, own + [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED])   # (five listed, smallest first)
+        for k in maya.DS4_1214_UD_LISTED:
             ident = Q.setup_id("deepseek", k)
             self.assertEqual((cat[ident]["by"], cat[ident]["group"]), ("unsloth", "other"))
             self.assertTrue(cat[ident]["name"].startswith("DeepSeek V4.1 1214 · unsloth UD-"))
             cmd = model_pull.setup_command(ident, {})
             self.assertEqual(cmd[cmd.index("--model") + 1], Q.setup_id("deepseek", k))
             self.assertNotIn("--ds4-quant", cmd)
-        self.assertGreater(model_pull._other_sizes().get("deepseek-1214-ud-iq1_m", 0), 280)   # (140 + 161 tables)
+        for k in maya.DS4_1214_RETIRED:
+            ident = Q.setup_id("deepseek", k)
+            self.assertNotIn(ident, cat)
+            cmd = model_pull.setup_command(ident, {})
+            self.assertEqual(cmd[cmd.index("--model") + 1], ident)
+        self.assertGreater(model_pull._other_sizes().get("deepseek-1214-ud-iq3_s", 0), 400)   # (263 + 161 tables)
 
 
 if __name__ == "__main__":
@@ -324,7 +378,7 @@ class SideFilesFromMayasRepo(unittest.TestCase):
                 files = {f for g in ours for f in g[4]}
                 self.assertEqual(files, {Path(r).name for part in ("tables", "drafter", "vision")
                                          for r in side[part]["files"]})
-                self.assertIn(k, maya.DS4_1214_UD_LISTED)   # (every variant set up here is one the list shows)
+                self.assertIn(k, maya.DS4_1214_UD_ALL)   # (every variant set up here is a known 1214 unsloth quant)
 
 
 class Maya1214FirstAndRecommended(unittest.TestCase):

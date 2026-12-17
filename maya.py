@@ -616,10 +616,13 @@ DS4_1214_UD = {"1214-gguf-q8": "UD-Q8_K_XL", "1214-gguf-q4": "UD-Q4_K_XL", "1214
                "1214-gguf-iq3_xxs": "UD-IQ3_XXS", "1214-gguf-iq3_s": "UD-IQ3_S", "1214-gguf-q3_k_xl": "UD-Q3_K_XL"}
 DS4_1214_MAYA = ("1214-maya-xs", "1214-maya-s")
 DS4_1214_QUANTS = DS4_1214_MAYA + tuple(DS4_1214_UD)
-# the ones the 1214 list shows, below Maya's Maya-XS: all nine (the owner, 15 Dec 2026 08:24), smallest first - a ladder
-# of sizes by the VRAM + RAM each needs ("memory_gb")
-DS4_1214_UD_LISTED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl", "1214-gguf-iq3_xxs",
-                      "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
+# unsloth's low-bit 1214 GGUFs (IQ1 / IQ2 / Q2_K_XL) are unlisted from pickers (the owner, 17 Dec 2026); they still
+# work when added by name or by hand, and existing installs keep working.  Add IQ3 keys to Q.DS4_1214_RETIRED once
+# Maya-M lands.  Listed unsloth 1214 variants stay ordered smallest first by VRAM + RAM ("memory_gb").
+DS4_1214_RETIRED = Q.DS4_1214_RETIRED
+DS4_1214_UD_ALL = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl", "1214-gguf-iq3_xxs",
+                   "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
+DS4_1214_UD_LISTED = tuple(k for k in DS4_1214_UD_ALL if k not in DS4_1214_RETIRED)
 DS4_1214_MODEL_NAME = "deepseek-v4.1-flash-1214"
 DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
 DS4_MANIFEST = ROOT / "tools" / "ds4" / "download.json"
@@ -661,7 +664,8 @@ DS4_ABL_MODEL_NAME = "deepseek-v4.1-flash-abliterated"
 # when added by name (--ds4-quant) or by hand, and existing installs keep working.  Maya's own 1017 quants and every
 # EXL3 quant stay listed.
 DS4_1017_RETIRED = ("gguf-q8", "gguf-q4") + DS4_UD + DS4_ABL
-DS4_OFFERED_QUANTS = tuple(k for k in DS4_QUANTS if k not in DS4_1017_RETIRED)
+DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
+DS4_OFFERED_QUANTS = tuple(k for k in DS4_QUANTS if k not in DS4_RETIRED)
 DS4_DEFAULT_QUANT = "exl3"
 DS4_GGUF_MIN_CC = 70
 # (the model's own reach, natively: 1M positions - its config's max_position_embeddings, nothing scaled; 512K and 1M
@@ -9765,7 +9769,9 @@ def ds4_1214_ud_offered() -> list:
     side = un.get("side") or {}
     if not _ds4_pin_ready(side.get("revision"), (side.get("tables") or {}).get("files")):
         return []
-    return [k for k in DS4_1214_UD_LISTED if _ds4_pin_ready(un.get("revision"), ds4_1214_ud_entry(k).get("files"))]
+    return [k for k in DS4_1214_UD_LISTED
+            if ds4_1214_ud_entry(k).get("listed", True) is not False
+            and _ds4_pin_ready(un.get("revision"), ds4_1214_ud_entry(k).get("files"))]
 
 
 def ds4_1214_ud_span() -> str:
@@ -10401,7 +10407,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
     third-party 1017 GGUFs are shown only for an existing install, and still accepted when named explicitly)."""
     if getattr(a, "ds4_quant", None):
         q = ds4_abl_recommended(getattr(a, "backend", None) == "hip") if a.ds4_quant == DS4_ABL_ALIAS else a.ds4_quant
-        if q in DS4_1017_RETIRED:
+        if q in DS4_RETIRED:
             note = Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": q}}, manual=True)
             if note:
                 warn(note)
@@ -11268,7 +11274,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
                                                  " (a gated repo: your Hugging Face token)" if quant in DS4_ABL else
                                                  " (unsloth's GGUF)" if gguf else
                                                  f" ({DS4_EXL3[quant]['by']}'s EXL3 quant at {DS4_EXL3[quant]['bits']} bits)"))
-    if quant in DS4_1017_RETIRED and not getattr(a, "ds4_quant", None):
+    if quant in DS4_RETIRED and not getattr(a, "ds4_quant", None):
         note = Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": quant}}, manual=False)
         if note:
             warn(note)
@@ -15911,7 +15917,7 @@ def main() -> int:
                          f"quant (closer to the original; ~280 GB of VRAM + RAM), exl3-2.25 = turboderp's EXL3 quant "
                          f"at 2.25 bits (~{DS4_EXL3['exl3-2.25']['memory_gb']} GB of VRAM + RAM; all three V100 or "
                          "newer, or AMD); a Maya quant also as --model deepseek-maya-s / -maya-m / -maya-xs. "
-                         f"For {DS4_1214}: 1214-maya-xs (recommended), 1214-maya-s, or 1214-gguf-iq1_s .. 1214-gguf-q8 "
+                         f"For {DS4_1214}: 1214-maya-xs (recommended), 1214-maya-s, or 1214-gguf-iq3_xxs .. 1214-gguf-q8 "
                          "(also --model deepseek-1214-maya-xs / -maya-s / deepseek-1214-ud-*)")
     ap.add_argument("--mm3-quant", choices=list(MM3_QUANTS) + list(Q.MM3_QUANT_ALIASES),
                     help=f"{MM3}'s files: exl3 = Mia-AiLab's EXL3 quant at 3.5 bits (NVIDIA; pictures, DSpark), "

@@ -1165,7 +1165,11 @@ class Settings(unittest.TestCase):
                     ("maya-abliterated-128g.json", "abliterated-128g", "orcarouter Abliterated Mix-128G",
                      "DeepSeek V4.1 · orcarouter Abliterated Mix-128G"),
                     ("maya-abliterated-256g.json", "abliterated-256g", "orcarouter Abliterated Mix-256G",
-                     "DeepSeek V4.1 · orcarouter Abliterated Mix-256G")]
+                     "DeepSeek V4.1 · orcarouter Abliterated Mix-256G"),
+                    ("maya-deepseek-1214-ud-iq1_s.json", "1214-gguf-iq1_s", "unsloth UD-IQ1_S",
+                     "DeepSeek V4.1 1214 · unsloth UD-IQ1_S"),
+                    ("maya-deepseek-1214-ud-q2_k_xl.json", "1214-gguf-q2_k_xl", "unsloth UD-Q2_K_XL",
+                     "DeepSeek V4.1 1214 · unsloth UD-Q2_K_XL")]
         ds_paths = [ds4_cfg(self.d, name=n, quant=q) for n, q, _, _ in ds_cases]
         with mock.patch.object(M, "machine_gpus", return_value=[]):
             out = M.listing(self.d, None)

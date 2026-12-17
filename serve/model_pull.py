@@ -27,19 +27,19 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 # The other files the setup offers, each asked for by its own flag (maya.py: --ds4-quant, --mm3-quant, a GLM download
 # by its name): (catalog id, family, the setup's key, who made them).  The Models page lists them under "Other quants".
 # Left out of /api/catalog as the setup's picker leaves them out: other publishers' DeepSeek-V4.1-Flash-1017 GGUFs
-# (maya.DS4_1017_RETIRED: unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G / Mix-256G) and GLM's
+# (maya.DS4_1017_RETIRED), unsloth's low-bit DeepSeek-V4.1-Flash-1214 GGUFs (maya.DS4_1214_RETIRED), and GLM's
 # EXL3-sc_4.10bpw (maya.MODELS_BY_HAND).  /api/pull still accepts DS4_MANUAL when asked for by exact id.
+DS4_1214_UD_ORDER = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
+                     "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
 DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"),
-             # (unsloth's GGUFs of DeepSeek-V4.1-Flash-1214, Maya's n-gram tables, drafter and vision with them:
-             #  maya.DS4_1214_UD - the ids the setup's own, maya_quants.DS4_1214_UD_QUANTS)
-             *((f"1214-gguf-{k}", "unsloth") for k in ("iq1_s", "iq1_m", "iq2_xxs", "q2_k_xl", "iq3_xxs", "iq3_s",
-                                                         "q3_k_xl", "q4", "q8")))   # (all nine, smallest first:
-                                                                                     #  maya.DS4_1214_UD_LISTED)
+             # (unsloth's listed GGUFs of DeepSeek-V4.1-Flash-1214, smallest first: maya.DS4_1214_UD_LISTED)
+             *((k, "unsloth") for k in DS4_1214_UD_ORDER if k not in Q.DS4_1214_RETIRED))
 DS4_MANUAL = (("gguf-q8", "unsloth"), ("gguf-q4", "unsloth"),
               ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"),
               ("gguf-q2_k_xl", "unsloth"), ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"),
               ("gguf-q3_k_xl", "unsloth"),
-              ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"))
+              ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"),
+              *((k, "unsloth") for k in DS4_1214_UD_ORDER if k in Q.DS4_1214_RETIRED))
 GLM_EXL3 = ("EXL3-3.05bpw", "EXL3-4.05bpw")
 # (Qwen3.8-Flash-Next itself: unsloth's UD-IQ2_XS only - its other UD quants run on the same code but are not listed;
 #  the setup id: maya_quants.QWEN_UD_IDS[0])

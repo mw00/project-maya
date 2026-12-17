@@ -304,8 +304,8 @@ class OtherQuantsTest(unittest.TestCase):
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
         ds4 = {k for k, _ in model_pull.DS4_OTHER}
-        self.assertEqual(ds4, set(maya.DS4_QUANTS) - set(maya.DS4_MAYA) - set(maya.DS4_1017_RETIRED))
-        self.assertEqual({k for k, _ in model_pull.DS4_MANUAL}, set(maya.DS4_1017_RETIRED))
+        self.assertEqual(ds4, set(maya.DS4_QUANTS) - set(maya.DS4_MAYA) - set(maya.DS4_RETIRED))
+        self.assertEqual({k for k, _ in model_pull.DS4_MANUAL}, set(maya.DS4_RETIRED))
         self.assertEqual(set(model_pull.GLM_EXL3), {k for k in maya.MODELS if maya.is_exl3(k)} - set(maya.MODELS_BY_HAND))
         self.assertIn("exl3", maya.MM3_QUANTS)
         self.assertEqual(set(model_pull.GATED), set())
@@ -323,7 +323,9 @@ class OtherQuantsTest(unittest.TestCase):
         for hidden in ("deepseek-gguf-q8", "deepseek-gguf-q4", "deepseek-gguf-iq1_s", "deepseek-gguf-iq1_m",
                        "deepseek-gguf-iq2_xxs", "deepseek-gguf-q2_k_xl", "deepseek-gguf-iq3_xxs",
                        "deepseek-gguf-iq3_s", "deepseek-gguf-q3_k_xl",
-                       "deepseek-abliterated-128g", "deepseek-abliterated-256g"):
+                       "deepseek-abliterated-128g", "deepseek-abliterated-256g",
+                       "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
+                       "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl"):
             self.assertNotIn(hidden, c)
         self.assertNotIn("glm-exl3-sc_4.10bpw", c)
         self.assertEqual(c["minimax-exl3"]["name"], "MiniMax M3.1 · EXL3 3.5 bpw")
@@ -432,15 +434,22 @@ class OtherQuantsTest(unittest.TestCase):
         slot = model_pull.Puller(self.root, lambda ident, cfg: [sys.executable, "-c", "print('ok')"])
         p = slot.start("deepseek-exl3", {"backend": "cuda"})
         p.proc.wait(10)
-        # Hidden 1017 third-party GGUFs stay out of /api/catalog, but /api/pull accepts exact manual ids on supported backends.
+        # Hidden 1017 & low-bit 1214 GGUFs stay out of /api/catalog, but /api/pull accepts exact manual ids on supported backends.
         with mock.patch.object(model_pull, "_nvidia_ccs", return_value=[86]):
             for ident in ("deepseek-gguf-q4", "deepseek-gguf-q8", "deepseek-gguf-iq1_m",
-                          "deepseek-abliterated-128g", "deepseek-abliterated-256g"):
+                          "deepseek-abliterated-128g", "deepseek-abliterated-256g",
+                          "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
+                          "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl"):
                 p = slot.start(ident, {"backend": "cuda"})
                 p.proc.wait(10)
+                t0 = time.monotonic()
+                while p.active() and time.monotonic() - t0 < 5.0:
+                    time.sleep(0.02)
                 self.assertEqual(p.snapshot()["state"], "success", ident)
         with self.assertRaises(ValueError):
             model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-q8", {"backend": "metal"})
+        with self.assertRaises(ValueError):
+            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-1214-ud-iq1_s", {"backend": "intel"})
         with self.assertRaises(ValueError):
             model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-nope", None)
 
