@@ -7149,6 +7149,10 @@ struct WorkLendSlot {
 };
 struct WorkLend {
     bool on = false, filled = false, pending = false, check = false;
+    // adaptive (EXL3, IK2_WLEND_ADAPT, default on there): the regions' rows past their kept ones are staging slots
+    // x_base .. x_base + x_n - 1, live from a decode's first token, dead before a prompt chunk (its rows are written)
+    bool adapt = false, x_live = false;
+    int x_base = 0, x_n = 0;
     std::vector<WorkLendRegion> reg;
     std::vector<WorkLendSlot> slots;
     std::vector<const uint8_t*> ptr;   // [n_layer * E] the lent copy (landed) or null
@@ -8134,6 +8138,30 @@ static bool hip_peer_1to0_ok() {
 }
 #endif
 
+// The staging pool's lent slots (KV and work lending, adaptive): ptrs appended to pool 0 as dead slots (used ~0u, tag
+// -1) - the first one's index back.  The tables reallocated (at load: before any graph is captured)
+std::vector<uint8_t*> g_stage_ext;
+int stage_extend(const std::vector<uint8_t*>& ptrs) {
+    k::OffStage& st = g_offs.stage[0];
+    const int n_old = st.n, n_add = (int) ptrs.size(), n_new = n_old + n_add;
+    if (st.ext == nullptr) st.n_base = n_old;
+    int* tag2 = dalloc<int>((size_t) n_new);
+    uint32_t* used2 = dalloc<uint32_t>((size_t) n_new);
+    CU(cudaMemcpyAsync(tag2, st.tag, (size_t) n_old * 4, cudaMemcpyDeviceToDevice, g_s));
+    CU(cudaMemcpyAsync(used2, st.used, (size_t) n_old * 4, cudaMemcpyDeviceToDevice, g_s));
+    CU(cudaMemsetAsync(tag2 + n_old, 0xff, (size_t) n_add * 4, g_s));
+    CU(cudaMemsetAsync(used2 + n_old, 0xff, (size_t) n_add * 4, g_s));   // (dead: ~0u)
+    g_stage_ext.insert(g_stage_ext.end(), ptrs.begin(), ptrs.end());
+    uint8_t** ext = dalloc<uint8_t*>(g_stage_ext.size());
+    CU(cudaMemcpyAsync(ext, g_stage_ext.data(), g_stage_ext.size() * sizeof(void*), cudaMemcpyHostToDevice, g_s));
+    CU(cudaStreamSynchronize(g_s));
+    CU(cudaFree(st.tag));
+    CU(cudaFree(st.used));
+    if (st.ext) CU(cudaFree(st.ext));
+    st.tag = tag2, st.used = used2, st.ext = ext, st.n = n_new;
+    return n_old;
+}
+
 // (at load, after the tier: the buffers that can lend - every full visit's K and V in VRAM, no KV streaming)
 void lend_init(Model& M) {
     const Config& c = M.c;
@@ -8183,23 +8211,11 @@ void lend_init(Model& M) {
                 g_lend.xs.push_back(x);
                 top = lo;
             }
-        const int n_ext = (int) g_lend.xs.size(), n_new = st.n + n_ext;
+        const int n_ext = (int) g_lend.xs.size();
         if (n_ext > 0) {
-            int* tag2 = dalloc<int>((size_t) n_new);
-            uint32_t* used2 = dalloc<uint32_t>((size_t) n_new);
-            CU(cudaMemcpyAsync(tag2, st.tag, (size_t) st.n * 4, cudaMemcpyDeviceToDevice, g_s));
-            CU(cudaMemcpyAsync(used2, st.used, (size_t) st.n * 4, cudaMemcpyDeviceToDevice, g_s));
-            CU(cudaMemsetAsync(tag2 + st.n, 0xff, (size_t) n_ext * 4, g_s));
-            CU(cudaMemsetAsync(used2 + st.n, 0xff, (size_t) n_ext * 4, g_s));   // (dead: ~0u)
             std::vector<uint8_t*> e((size_t) n_ext);
             for (int i = 0; i < n_ext; ++i) e[(size_t) i] = g_lend.buf[(size_t) g_lend.xs[(size_t) i].buf] + g_lend.xs[(size_t) i].lo;
-            uint8_t** ext = dalloc<uint8_t*>((size_t) n_ext);
-            CU(cudaMemcpyAsync(ext, e.data(), e.size() * sizeof(void*), cudaMemcpyHostToDevice, g_s));
-            CU(cudaStreamSynchronize(g_s));
-            CU(cudaFree(st.tag));
-            CU(cudaFree(st.used));
-            st.tag = tag2, st.used = used2, st.ext = ext, st.n_base = st.n, st.n = n_new;
-            g_lend.x_base = st.n_base;
+            g_lend.x_base = stage_extend(e);
             g_lend.adapt = true;
             std::printf("kv lending: adaptive - up to %d staging slots in the unused rows, filled by the decode's LRU "
                         "(IK2_LEND_ADAPT=0: the profile's experts placed)\n", n_ext);
@@ -8563,6 +8579,25 @@ void wl_init(Model& M) {
 #endif
     g_wl.check = getenv("IK2_WLEND_CHECK") && std::atoi(getenv("IK2_WLEND_CHECK"));
     g_wl.on = true;
+    if (g_x3.on && !hr && g_offs.stage.size() == 1 && !(getenv("IK2_WLEND_ADAPT") && !std::atoi(getenv("IK2_WLEND_ADAPT")))) {
+        const size_t sb = g_offs.stage[0].sb;
+        std::vector<uint8_t*> e;
+        for (const auto& R : g_wl.reg) {
+            if (R.own) continue;
+            for (size_t top = R.bytes;;) {
+                if (top < sb) break;
+                const uintptr_t at = ((uintptr_t) R.p + top - sb) & ~(uintptr_t) 255;
+                if (at < (uintptr_t) R.p + R.keep) break;
+                e.push_back((uint8_t*) at);
+                top = (size_t) (at - (uintptr_t) R.p);
+            }
+        }
+        if (!e.empty()) {
+            g_wl.x_base = stage_extend(e), g_wl.x_n = (int) e.size(), g_wl.adapt = true;
+            std::printf("work lending: adaptive - %d staging slots in the prompt's work buffers between prompts "
+                        "(IK2_WLEND_ADAPT=0: the profile's experts placed)\n", g_wl.x_n);
+        }
+    }
     if (!g_wl.reg.empty())
         std::printf("work lending: %zu runs of the prompt's work buffers (%.2f GiB) hold experts between prompts "
                     "(IK2_WLEND=0: off)\n", g_wl.reg.size(), g_wl.room / 1073741824.0);
@@ -8710,6 +8745,16 @@ void hr_check(Model& M, bool first) {
 // a prompt chunk's start: every lent expert given back - the tables first, in stream order, then the rows are the chunk's
 void wl_back(Model& M, int T_chunk = 1 << 30) {
     if (!g_wl.on) return;
+    if (g_wl.adapt) {   // (a prompt chunk: the regions' slots dead before its kernels write the rows)
+        if (g_wl.x_live) {
+            const k::OffStage& st = g_offs.stage[0];
+            CU(cudaMemsetAsync(st.used + g_wl.x_base, 0xff, (size_t) g_wl.x_n * 4, g_s));
+            CU(cudaMemsetAsync(st.tag + g_wl.x_base, 0xff, (size_t) g_wl.x_n * 4, g_s));
+            g_wl.x_live = false;
+        }
+        (void) T_chunk;
+        return;
+    }
     hr_check(M, false);
     if (g_wl.slots.empty()) {
         g_wl.filled = false;
@@ -8774,6 +8819,13 @@ void wl_back(Model& M, int T_chunk = 1 << 30) {
 // K / V rows (placed at once, copied a batch at a time beside the tokens); a batch that landed goes into the tables
 inline void wl_token(Model& M) {
     if (!g_wl.on) return;
+    if (g_wl.adapt) {   // (a decode's token: the regions' slots live, empty - the LRU fills them)
+        if (!g_wl.x_live) {
+            CU(cudaMemsetAsync(g_offs.stage[0].used + g_wl.x_base, 0, (size_t) g_wl.x_n * 4, g_s));
+            g_wl.x_live = true;
+        }
+        return;
+    }
     if (g_wl.pending) wl_land(M, false);
     if (g_wl.hr_on && !g_wl.filled) hr_check(M, true), g_wl.hr_tok = 0;
     else if (g_wl.hr_on && ++g_wl.hr_tok >= 64) hr_check(M, false), g_wl.hr_tok = 0;
