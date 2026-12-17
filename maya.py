@@ -1846,14 +1846,14 @@ INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a downloa
 INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
 INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN}, "
-                     f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS as experiments, only for now (a "
-                     f"discrete Arc card, one GPU): set it up with --model {IK2_MODEL_NAME}, --model "
-                     f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')} "
-                     f"or --model {Q.setup_id('deepseek', '1214-maya-xs')}")
-# DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quant Maya's team has run as a whole model on an Arc card
-# (a B580 12 GB, Windows and WSL2) - the 1214 GGUF Maya-XS.  The EXL3 kernels pass their tests there, but no whole EXL3
-# model has been run yet; the 1017 GGUFs neither.  Other quants: an NVIDIA or AMD GPU for now.
-INTEL_DS4_QUANTS = ("1214-maya-xs",)
+                     f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS / Maya-S as experiments, only for "
+                     f"now (a discrete Arc card, one GPU): set it up with --model {IK2_MODEL_NAME}, --model "
+                     f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')}, "
+                     f"--model {Q.setup_id('deepseek', '1214-maya-xs')} or --model {Q.setup_id('deepseek', '1214-maya-s')}")
+# DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quants Maya's team has run as whole models on an Arc card
+# (a B580 12 GB, Windows and WSL2) - the 1214 GGUFs Maya-XS and Maya-S.  The EXL3 kernels pass their tests there, but
+# no whole EXL3 model has been run yet; the 1017 GGUFs neither.  Other quants: an NVIDIA or AMD GPU for now.
+INTEL_DS4_QUANTS = ("1214-maya-xs", "1214-maya-s")
 INTEL_DS4_AOT_BUILD = "40 minutes"          # (Linux / WSL2: maya-ds4 built ahead of time for the card - a B580 PC)
 INTEL_DS4_FIRST_START = "about 15 minutes"   # (the driver compiling maya-ds4's kernels at its first answer: a B580)
 # (maya-ds4's watchdog on Intel: the first answer after a build waits for that compile, longer than its 600 s)
@@ -1902,9 +1902,9 @@ def choose_intel_model(a, prev: dict) -> str:
                      "yet; the experts that do not fit in VRAM are kept in RAM."))   # --model qwen4-... before that)
         picks.append(QWEN4)
     was = 1 if was_glm else 2 if len(picks) > 2 and config_family(prev) == "qwen4moe" else 0
-    # (DeepSeek-V4.1-Flash Maya-XS: experimental on Intel, last - its files are the largest by far)
-    rows.append((f"{Q.SHOWN['deepseek']} Maya-XS", "experimental on Intel",
-                 "about 280 GB of files (the model and its n-gram tables). The experts that do not fit in the card's "
+    # (DeepSeek-V4.1-Flash Maya-XS / Maya-S: experimental on Intel, last - its files are the largest by far)
+    rows.append((f"{Q.SHOWN['deepseek']} Maya-XS / Maya-S", "experimental on Intel",
+                 "about 283-316 GB of files (the model and its n-gram tables). The experts that do not fit in the card's "
                  "VRAM and this PC's RAM are read from the drive (an NVMe SSD), so it starts with 64 GB of RAM - "
                  "slower with less. One conversation at a time."))
     picks.append(DS4)
@@ -9875,9 +9875,10 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
         keys.append(before)
     if getattr(a, "backend", None) == "intel":         # (an Arc card: the quants run there - INTEL_DS4_QUANTS)
         keys = [k for k in keys if k in INTEL_DS4_QUANTS]
-        if not keys:                                   # (its files not pinned in this copy of Maya yet)
-            fail(f"{Q.shown('deepseek', INTEL_DS4_QUANTS[0])}, the DeepSeek quant Maya runs on Intel, is not ready to "
-                 "download in this version of Maya yet", f"update Maya, then run {ME} --backend intel --setup again")
+        if not keys:                                   # (their files not pinned in this copy of Maya yet)
+            shown = " / ".join(Q.shown("deepseek", k) for k in INTEL_DS4_QUANTS)
+            fail(f"{shown}, the DeepSeek quants Maya runs on Intel, are not ready to download in this version of Maya "
+                 "yet", f"update Maya, then run {ME} --backend intel --setup again")
     if not keys:
         fail(f"{DS4_1214}: no files are pinned yet", f"run the setup with --ds4-quant (one of {', '.join(DS4_1214_UD)})")
     if len(keys) == 1:
@@ -9909,8 +9910,12 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
                      "the SSD")
         rows.append((Q.shown("deepseek", k, gb), "recommended" if k == rec else None, about))
     default = before if before in keys else rec or fits
-    intro = ["The GGUFs run on any NVIDIA GPU from Volta (V100) on and on AMD, whatever the memory: the experts that do "
-             "not fit in VRAM are read from RAM and the SSD."]
+    if getattr(a, "backend", None) == "intel":
+        intro = ["On Intel Arc (experimental), Maya runs the 1214 Maya-XS and Maya-S GGUFs: the experts that do not fit "
+                 "in VRAM are read from RAM and the SSD."]
+    else:
+        intro = ["The GGUFs run on any NVIDIA GPU from Volta (V100) on, AMD, and Intel Arc (experimental, Maya-XS / "
+                 "Maya-S), whatever the memory: the experts that do not fit in VRAM are read from RAM and the SSD."]
     if not maya_1214:
         intro.append("Maya's own Maya-XS (~121 GB in memory) is not published yet: run the setup again once it is.")
     return keys[choose(f"Which files of {DS4_1214}?", intro, rows, keys.index(default), a.yes or a.check)]
@@ -10412,7 +10417,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
             if note:
                 warn(note)
         return q
-    if getattr(a, "backend", None) == "intel":         # (an Arc card runs the 1214 Maya-XS alone: INTEL_DS4_QUANTS)
+    if getattr(a, "backend", None) == "intel":         # (an Arc card runs the 1214 Maya quants: INTEL_DS4_QUANTS)
         a.ds4_1214 = True
     if getattr(a, "ds4_1214", False):
         return choose_ds4_1214_quant(a, prev)          # (DeepSeek-V4.1-Flash-1214's files: its own list)
@@ -10660,18 +10665,29 @@ def ds4_abl_engram_step(a, d: Path, models: Path) -> Path | None:
     return e
 
 
-def ds4_shared_tables(quant: str, d: Path, models: Path, m: dict) -> dict | None:
-    """One copy of the Q6_K n-gram (Engram) tables for unsloth's UD-IQ3_S and Maya's quants, whichever is on the disk
-    first (download_gguf.json: unsloth's table shard holds the same bytes as Maya's pair of shards, compared in full;
-    "tables_as_maya").  Only when the other side's files are whole, by size AND sha256 (never assumed): a UD quant is
-    then set up without its table shard (the Maya pair is read), a Maya quant without its pair (unsloth's shard is
-    read).  None: nothing to share.  Else {"model": m without the files left out, "without": their names, "src":
-    {name: path} of the copy to read, "folder": where the pack reads it from, "what": a sentence for the user}."""
-    man = read_json(DS4_GGUF_MANIFEST)
-    pairs = {t: [Path(n).name for n in names] for t, names in ((man.get("abliterated") or {}).get("engram") or {})
-             .get("from", {}).items()}
-    uds = {k: v for k, v in (man.get("quants") or {}).items() if v.get("tables_as_maya")}
+def ds4_1214_maya_table_files(quant: str) -> dict:
+    """The two Q6_K n-gram (Engram) table shards of a 1214 Maya quant ({filename: [size, sha256]}), identified by their
+    published byte sizes matching download_1214.json's unsloth.side.tables."""
+    if quant not in DS4_1214_MAYA:
+        return {}
+    man = read_json(DS4_1214_MANIFEST)
+    side_files = (((man.get("unsloth") or {}).get("side") or {}).get("tables") or {}).get("files") or {}
+    table_sizes = {v[0] for v in side_files.values() if isinstance(v, (list, tuple)) and len(v) >= 2}
+    if not table_sizes:
+        return {}
+    q_files = (((man.get("quants") or {}).get(DS4_QUANTS.get(quant, "")) or {}).get("files")) or {}
+    return {Path(n).name: v for n, v in q_files.items()
+            if isinstance(v, (list, tuple)) and len(v) >= 2 and v[0] in table_sizes}
 
+
+def ds4_shared_tables(quant: str, d: Path, models: Path, m: dict) -> dict | None:
+    """One copy of the Q6_K n-gram (Engram) tables for unsloth's UD-IQ3_S and Maya's quants (1017), and between
+    1214 Maya-XS and Maya-S, whichever is on the disk first (download_gguf.json: unsloth's table shard holds the same
+    bytes as Maya's pair of shards, compared in full; "tables_as_maya").  Only when the other side's files are whole,
+    by size AND sha256 (never assumed): a UD quant is then set up without its table shard (the Maya pair is read), a
+    Maya quant without its pair (the other quant's pair or unsloth's shard is read).  None: nothing to share.  Else
+    {"model": m without the files left out, "without": their names, "src": {name: path} of the copy to read,
+    "folder": where the pack reads it from, "what": a sentence for the user}."""
     told = []
 
     def whole(path: Path, size: int, sha: str) -> bool:
@@ -10688,6 +10704,33 @@ def ds4_shared_tables(quant: str, d: Path, models: Path, m: dict) -> dict | None
         files = {k: v for k, v in m["files"].items() if k not in names}
         return dict(m, files=files, sha256={k: v for k, v in m["sha256"].items() if k in files},
                     download_gb=sum(files.values()) / 1e9)
+    if quant in DS4_1214_MAYA:
+        mine_tbl = ds4_1214_maya_table_files(quant)
+        if not mine_tbl or not all(n in m["files"] for n in mine_tbl):
+            return None
+        if all(whole(d / n, m["files"][n], m["sha256"][n]) for n in mine_tbl):
+            return None                                      # (its own pair is there already)
+        tier = DS4_QUANTS[quant]
+        names = list(mine_tbl)
+        for other in DS4_1214_MAYA:
+            if other == quant:
+                continue
+            otier = DS4_QUANTS[other]
+            otbl = ds4_1214_maya_table_files(other)
+            if len(otbl) != len(mine_tbl):
+                continue
+            for where in (models / f"{DS4_1214}-Maya-GGUF" / otier, d.parent / "Engram-Q6_K",
+                          models / f"{DS4_1214}-GGUF" / "Engram-Q6_K"):
+                if all(whole(where / n, v[0], v[1]) for n, v in otbl.items()):
+                    return {"model": trimmed(names), "without": names, "src": {n: where / n for n in otbl},
+                            "folder": d.parent / "Engram-Q6_K",
+                            "what": f"Maya's 1214 Q6_K n-gram tables ({otier}'s pair of shards, {where}) are read for "
+                                    f"{tier} too: its own pair is left out"}
+        return None
+    man = read_json(DS4_GGUF_MANIFEST)
+    pairs = {t: [Path(n).name for n in names] for t, names in ((man.get("abliterated") or {}).get("engram") or {})
+             .get("from", {}).items()}
+    uds = {k: v for k, v in (man.get("quants") or {}).items() if v.get("tables_as_maya")}
     mine = DS4_QUANTS[quant]
     if mine in uds:                                      # unsloth's quant, Maya's pair there?
         table = Path(uds[mine]["table"]).name
@@ -11307,6 +11350,21 @@ def set_up_ds4(a, prev: dict) -> Path | None:
                         not ds4_abl_engram_there(d, models):
                     m_pre = dict(m_pre, also_gb=ds4_abl_engram_gb(),
                                  also_what="Maya's Q6_K n-gram tables, downloaded after it")
+                if quant in DS4_1214_MAYA:
+                    mine_tbl = ds4_1214_maya_table_files(quant)
+                    if mine_tbl and all(n in m_pre["files"] for n in mine_tbl) and not all(
+                            (d / n).is_file() and (d / n).stat().st_size == m_pre["files"][n] for n in mine_tbl):
+                        for other in DS4_1214_MAYA:
+                            if other == quant:
+                                continue
+                            otbl = ds4_1214_maya_table_files(other)
+                            if len(otbl) != len(mine_tbl):
+                                continue
+                            if any(all((w / n).is_file() and (w / n).stat().st_size == v[0] for n, v in otbl.items())
+                                   for w in (models / f"{DS4_1214}-Maya-GGUF" / DS4_QUANTS[other],
+                                             d.parent / "Engram-Q6_K", models / f"{DS4_1214}-GGUF" / "Engram-Q6_K")):
+                                m_pre = ds4_trim_files(m_pre, list(mine_tbl))
+                                break
             if not preflight_download(a, Q.shown("deepseek", quant), d, [d / n for n in m_pre["files"]], m_pre):
                 return None
     llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's Engram token map normalizes with it)
@@ -11322,9 +11380,9 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     if upgrade:
         ds4_upgrade_note(m, d)
     shared = None
-    look = gguf and old is None and quant not in DS4_ABL and quant != "maya-xs" and not ds4_is_1214(quant)
+    look = gguf and old is None and quant not in DS4_ABL and quant != "maya-xs" and not ds4_1214_ud(quant)
     if look:                                           # (its checks of the other model's tables print under the heading)
-        step(5, f"the model ({DS4})")
+        step(5, f"the model ({DS4_1214 if ds4_is_1214(quant) else DS4})")
         shared = ds4_shared_tables(quant, d, models, m)
     if shared:                                         # (the same Q6_K tables are there: unsloth's UD-IQ3_S <-> Maya's)
         ok(f"{shared['what']}: {(m['download_gb'] - shared['model']['download_gb']):.0f} GB less to download")

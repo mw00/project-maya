@@ -4,7 +4,7 @@
 > `./maya.sh --backend intel` on Linux through WSL2 (setup picks `--backend intel` automatically on a PC with a
 > discrete Arc A/B-series card and no NVIDIA or supported AMD GPU). Built-in Intel Arc support currently covers
 > **Qwen4-35B-A3B**, **Inkling 2 Mini**, and (experimental) **GLM-5.3-Flash · Maya-XS**, **Hy4-Flash · Maya-XS** and
-> **DeepSeek V4.1 · Maya-XS**. Integrated Intel graphics are not supported. See
+> **DeepSeek V4.1 · Maya-XS / Maya-S**. Integrated Intel graphics are not supported. See
 > [README.md](../README.md#install) and [docs/SETUP.md](SETUP.md).
 
 ## DeepSeek-V4.1-Flash on Intel Arc (experimental)
@@ -12,14 +12,17 @@
 Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card, under Windows and under Linux through WSL2:
 
     START-MAYA.bat --backend intel --model deepseek-1214-maya-xs        (Windows)
+    START-MAYA.bat --backend intel --model deepseek-1214-maya-s         (Windows)
     ./maya.sh --backend intel --model deepseek-1214-maya-xs             (WSL2)
+    ./maya.sh --backend intel --model deepseek-1214-maya-s              (WSL2)
 
-- **Files:** DeepSeek-V4.1-Flash-1214 Maya-XS: the routed experts in about 1.6 bits, the dense weights
-  Q6_K / Q8_0, the n-gram (Engram) tables Q6_K, with the DSpark drafter and the vision tower - about 283 GB on an NVMe SSD.
+- **Files:** DeepSeek-V4.1-Flash-1214 Maya-XS (routed experts in ~1.6 bits, dense weights Q6_K / Q8_0, ~283 GB on an
+  NVMe SSD) and Maya-S (routed experts in ~2.2 bits IQ2_XXS, dense weights Q8_0, ~316 GB on an NVMe SSD), each with the
+  Q6_K n-gram (Engram) tables (shared if both are installed), the DSpark drafter and the vision tower.
   Other quants of DeepSeek (the 1017 Maya sizes and unsloth's included) need an NVIDIA or AMD GPU for now.
-- **Tested:** by us on one Arc B580 12 GB with 64 GB of RAM, with Maya's own 1214 Maya-XS files, under Windows 11 and
-  under WSL2 (Ubuntu 24.04, Intel's GPU runtime 26.40): answers, pictures, tool calls and thinking through Maya's server;
-  the same greedy answers token for token on both. Not yet on other Arc cards.
+- **Tested:** by us on one Arc B580 12 GB with 64 GB of RAM, with Maya's own 1214 Maya-XS (Windows 11 and WSL2 Ubuntu
+  24.04, Intel's GPU runtime 26.40) and 1214 Maya-S (Windows 11): answers, pictures, tool calls and thinking through
+  Maya's server. Not yet on other Arc cards.
 - **What it needs:** a discrete Arc card (A- or B-series), Intel's oneAPI DPC++
   compiler (oneMKL from the same installer is optional), and RAM: the dense weights and the cache sit on the card, the
   experts in RAM as far as it holds them and on the SSD for the rest, so it starts with 64 GB of RAM - slower with less.
@@ -47,7 +50,7 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card, under
 
 ## Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend (external)
 
-**This section is outside Maya.** Maya's own Intel Arc backend runs DeepSeek Maya-XS (above); what follows is
+**This section is outside Maya.** Maya's own Intel Arc backend runs DeepSeek Maya-XS and Maya-S (above); what follows is
 another route, which we have not tested: it is what
 @Jumbomuffin777 reported in [#401](https://github.com/mw00/project-maya/issues/401), written down so others with an
 Intel Arc card can find it. The setup, the dashboard, DSpark drafting and the other Maya features do not run on this

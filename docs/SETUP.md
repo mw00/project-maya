@@ -43,7 +43,8 @@ It first asks which model to set up:
   and orcarouter's abliterated Mix-128G / Mix-256G) are no longer listed in the setup picker or the Models page, though
   they still work when added by name (`--ds4-quant`) or by hand, and existing installs keep working. The same engine
   reads GGUFs in place (the pack is
-  `tools/ds4/pack_gguf.py`'s), from NVIDIA Volta (V100) on and AMD: the most-used experts in VRAM, the others read from
+  `tools/ds4/pack_gguf.py`'s), from NVIDIA Volta (V100) on, AMD, and Intel Arc (experimental, `deepseek-1214-maya-xs`
+  and `deepseek-1214-maya-s`): the most-used experts in VRAM, the others read from
   the GGUF through the OS page cache - from RAM where they fit, from the SSD otherwise - so it runs whatever the memory
   (more VRAM and RAM is faster; keep the files on an NVMe SSD; `--mmap-experts off` copies as many of them into RAM as
   fit instead, on huge pages split across the CPU sockets' memory - measured no faster than the page cache). Prompts
