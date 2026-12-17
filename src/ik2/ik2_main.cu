@@ -29,6 +29,7 @@
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
 #include "ik2_tier.hpp"
+#include "ik2_x3cpu.h"   // (the EXL3 experts on the CPU: IK2_X3_LANE)
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -345,6 +346,55 @@ struct X3Prefill {
     size_t cap = 0;   // halves each
 };
 X3Prefill g_x3pf;
+// The EXL3 CPU lane (IK2_X3_LANE=n, off by default: 0): up to n of a decode visit's missed picks computed on the CPU
+// (ik2_x3cpu.cpp, AVX2: the codebook's values the GPU's to the bit, F32 sums in another order - a rounding apart) from
+// the pinned host copy, instead of copied in; the GPU's experts run meanwhile, the rows taken before the combine.
+struct X3Lane {
+    bool on = false;
+    int max_n = 0, threads = 10;
+    k::X3LaneMail* mail = nullptr;   // host (mapped)
+    k::X3LaneMail* mail_d = nullptr;
+    k::X3LaneDev* dev = nullptr;
+    std::thread th;
+    std::atomic<bool> stop{false};
+    std::vector<const uint8_t*> base;   // [layer] the experts' pinned copy
+    std::vector<size_t> sb, eb0, eb1;
+    int C = 0, F = 0, k2 = 6;
+    float gcap = 0, ucap = 0;
+    unsigned long long jobs = 0, experts = 0;
+};
+X3Lane g_x3lane;
+void x3lane_loop() {
+    X3Lane& L = g_x3lane;
+    x3_set_threads(L.threads);
+    uint32_t last = 0;
+    while (!L.stop.load(std::memory_order_relaxed)) {
+        const uint32_t j = L.mail->job;
+        if (j == last) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+            continue;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const int n = L.mail->n, l = L.mail->layer;
+        const uint8_t* parts[3 * k::kX3LaneMax];
+        const float* xs[k::kX3LaneMax];
+        float* ys[k::kX3LaneMax];
+        float sg[k::kX3LaneMax], su[k::kX3LaneMax];
+        for (int i = 0; i < n; ++i) {
+            const uint8_t* e = L.base[(size_t) l] + (size_t) L.mail->expert[i] * L.sb[(size_t) l];
+            parts[3 * i] = e, parts[3 * i + 1] = e + L.eb0[(size_t) l], parts[3 * i + 2] = e + L.eb0[(size_t) l] + L.eb1[(size_t) l];
+            xs[i] = (const float*) L.mail->x, ys[i] = L.mail->y[i];
+            sg[i] = L.mail->sg[i], su[i] = L.mail->su[i];
+        }
+        x3_experts_forward(n, parts, L.C, L.F, L.k2, xs, sg, su, L.gcap, L.ucap, ys, L.threads);
+        std::atomic_thread_fence(std::memory_order_release);
+        L.mail->done = j;
+        last = j;
+        ++L.jobs, L.experts += (unsigned long long) n;
+    }
+}
 bool x3pf_rows(int n, int C) {
     const size_t need = (size_t) n * (size_t) C;
     if (need <= g_x3pf.cap) return true;
@@ -6787,6 +6837,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             if (!g_offs_all_gpu)
 #endif
             if (x3_ov) {   // (EXL3: the copies beside the resident picks' experts)
+                if (g_x3lane.on)   // (the CPU lane's share of the misses, off the copy list)
+                    k::x3lane_give(W.blob, rtop, c.K, l, g_offs.fl, st, W.sg, W.su, W.xq, C, g_x3lane.mail_d,
+                                   g_x3lane.dev, g_x3lane.max_n, g_s);
                 k::off_split_picks(W.blob, c.K, g_offs.fl, g_x3ov.res, g_x3ov.miss, g_s);
                 CU(cudaEventRecord(g_x3ov.ev_plan, g_s));
                 CU(cudaStreamWaitEvent(g_x3ov.s, g_x3ov.ev_plan, 0));
@@ -6860,6 +6913,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     CU(cudaEventRecord(g_x3ov.ev_copy, g_x3ov.s));
                     CU(cudaStreamWaitEvent(g_s, g_x3ov.ev_copy, 0));
                 }
+                if (g_x3lane.on) k::x3lane_take(g_x3lane.mail_d, g_x3lane.dev, W.y32, C, g_s);
             } else {
             k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
                                       c.gate_cap, c.up_cap, W.h16, g_s);
@@ -16256,6 +16310,28 @@ int main(int argc, char** argv) {
             g_x3ov.on = true;
             std::printf("EXL3 experts: a visit's copies beside its resident picks' experts (%d copy blocks)\n",
                         g_x3ov.blocks);
+        }
+        if (g_x3ov.on && getenv("IK2_X3_LANE") && std::atoi(getenv("IK2_X3_LANE")) > 0 && c.C <= 4096) {
+            X3Lane& L = g_x3lane;
+            L.max_n = std::min(k::kX3LaneMax, std::atoi(getenv("IK2_X3_LANE")));
+            L.threads = getenv("IK2_X3_LANE_THREADS") ? std::max(1, std::atoi(getenv("IK2_X3_LANE_THREADS"))) : 10;
+            CU(cudaHostAlloc((void**) &L.mail, sizeof(k::X3LaneMail), cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset((void*) L.mail, 0, sizeof(k::X3LaneMail));
+            CU(cudaHostGetDevicePointer((void**) &L.mail_d, (void*) L.mail, 0));
+            L.dev = dalloc<k::X3LaneDev>(1);
+            CU(cudaMemset(L.dev, 0, sizeof(k::X3LaneDev)));
+            L.C = c.C, L.F = c.F, L.gcap = c.gate_cap, L.ucap = c.up_cap;
+            for (int l2 = 0; l2 < c.n_layer; ++l2) {
+                const Layer& Lx = M.L[(size_t) l2];
+                L.base.push_back(Lx.host[0]), L.sb.push_back(Lx.slot_bytes), L.eb0.push_back(Lx.eb[0]),
+                    L.eb1.push_back(Lx.eb[1]);
+                L.k2 = k::exl3_k2(Lx.ty[0]);
+            }
+            L.th = std::thread(x3lane_loop);
+            L.th.detach();   // (it spins for the process's life)
+            L.on = true;
+            std::printf("EXL3 experts: the CPU lane takes up to %d of a visit's misses (%d threads)\n", L.max_n,
+                        L.threads);
         }
     }
     mem_log("after the staging");

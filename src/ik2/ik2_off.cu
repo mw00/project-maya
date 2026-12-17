@@ -900,6 +900,82 @@ void off_split_picks(const uint8_t* const* blob, int K, const OffFetch* fl, cons
                      cudaStream_t s) {
     MAYA_LAUNCH(1, 32, s, off_split_picks_kernel)(blob, K, fl, res, miss);
 }
+__global__ void x3lane_give_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int layer, OffFetch* fl,
+                                   OffStage st, const float* __restrict__ sg, const float* __restrict__ su,
+                                   const float* __restrict__ x, int C, X3LaneMail* mail, X3LaneDev* dev, int max_n) {
+    __shared__ int n_sh, picks[kX3LaneMax];
+    const int lane = threadIdx.x;
+    if (lane == 0) {
+        int n = 0;
+        for (int i = 0; i < K && n < max_n; ++i) {
+            const uint8_t* b = blob[i];
+            if (!b) continue;
+            for (int j = 0; j < fl->n; ++j)
+                if (fl->dst[j] == b) {   // (a planned copy: the CPU's instead)
+                    const int last = fl->n - 1;
+                    fl->src[j] = fl->src[last], fl->dst[j] = fl->dst[last];
+                    fl->n = last;
+                    for (int q = 0; q < st.n; ++q)
+                        if (st.data + (size_t) q * st.sb == b) {
+                            st.tag[q] = -1;
+                            break;
+                        }
+                    blob[i] = nullptr;
+                    picks[n++] = i;
+                    break;
+                }
+        }
+        n_sh = n;
+    }
+    __syncthreads();
+    const int n = n_sh;
+    if (n == 0) {
+        if (lane == 0) dev->pending = 0u;
+        return;
+    }
+    for (int c = lane; c < C; c += blockDim.x) mail->x[c] = x[c];
+    if (lane == 0) {
+        mail->n = n, mail->layer = layer;
+        for (int j = 0; j < n; ++j) {
+            const int i = picks[j];
+            mail->pick[j] = i, mail->expert[j] = top[i], mail->sg[j] = sg[i], mail->su[j] = su[i];
+        }
+        __threadfence_system();
+        const uint32_t seq = ++dev->seq;
+        mail->job = seq;
+        __threadfence_system();
+        dev->pending = seq;
+    }
+}
+__global__ void x3lane_take_kernel(X3LaneMail* mail, X3LaneDev* dev, float* y, int C) {
+    __shared__ uint32_t want;
+    if (threadIdx.x == 0) {
+        want = dev->pending;
+        if (want) {
+#if defined(MAYA_USE_HIP)
+            while (mail->done != want) {}
+#else
+            while (mail->done != want) __nanosleep(500);
+#endif
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+    if (!want) return;
+    const int n = mail->n;
+    for (int j = 0; j < n; ++j) {
+        const int i = mail->pick[j];
+        for (int c = threadIdx.x; c < C; c += blockDim.x) y[(size_t) i * C + c] = ((volatile float*) mail->y[j])[c];
+    }
+}
+void x3lane_give(const uint8_t** blob, const int* top, int K, int layer, OffFetch* fl, OffStage st, const float* sg,
+                 const float* su, const float* x, int C, X3LaneMail* mail, X3LaneDev* dev, int max_n, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, x3lane_give_kernel)(blob, top, K, layer, fl, st, sg, su, x, C, mail, dev,
+                                              max_n < kX3LaneMax ? max_n : kX3LaneMax);
+}
+void x3lane_take(X3LaneMail* mail, X3LaneDev* dev, float* y, int C, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, x3lane_take_kernel)(mail, dev, y, C);
+}
 void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s) {
     MAYA_LAUNCH(blocks, 256, s, off_fetch_copy_kernel)(fl, bytes / 16);
 }
