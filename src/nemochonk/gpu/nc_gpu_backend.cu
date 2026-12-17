@@ -4167,7 +4167,6 @@ class cuda_backend final : public backend {
 #endif
                 probed.push_back(std::move(pd));
             }
-            (void) any_discrete;
             if (!arch_filter.empty()) {
                 const std::string needle = str_lower(arch_filter);
                 for (const auto & pd : probed) {
