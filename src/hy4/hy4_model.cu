@@ -5260,31 +5260,37 @@ struct Model::Impl {
             // where it is too small for them (a 24 GB card first, an 8 GB one last), the layers as without the drafter.  A
             // plan with half of all the routed experts is kept without a look at the other
             std::string e1, df_why, mtp_why, last_line;
-            bool ok1 = decide(e1, df_why, mtp_why);
-            // (several chats: only on the layout they run on.  Else the whole choice again for one chat, which then has
-            //  the others' room too)
-            if (const std::string why = o.chats > 1 ? chats_plan_why_not(ok1) : std::string(); !why.empty()) {
-                chats_off = why;   // (chats_why_not: said before READY)
-                o.chats = 1;
-                ok1 = decide(e1, df_why, mtp_why);
-            }
             auto held = [&] {
                 long long n = 0;
                 for (const Layer& l : L) n += l.n_res;
                 return n;
             };
-            const long long n_all = (long long) g.n_expert * (g.n_layer - g.n_dense_lead), n_last = held();
-            if (dfly_rule(n_gpu) && tp <= 1 && !hs_on && !dfly_split_holds(ok1, n_last, true, n_all)) {
-                const bool fits = ok1;
-                df_last = false;
-                ok1 = decide(e1, df_why, mtp_why);
-                df_last = dfly_split_holds(fits, n_last, ok1, held());
-                if (df_last) ok1 = decide(e1, df_why, mtp_why);
-                else
-                    last_line = "INFO the DFly2 drafter's layout (the head and the layers from its first one on on the last "
-                                "GPU) not taken: " + (fits ? "it holds " + std::to_string(n_last) + " routed experts in VRAM, " +
-                                std::to_string(held()) + " without it" : std::string("that GPU is too small for it")) +
-                                " - the larger GPU last in --gpus may hold it";
+            auto start_choice = [&] {
+                df_last = true;
+                last_line.clear();
+                bool ok = decide(e1, df_why, mtp_why);
+                const long long n_all = (long long) g.n_expert * (g.n_layer - g.n_dense_lead), n_last = held();
+                if (dfly_rule(n_gpu) && tp <= 1 && !hs_on && !dfly_split_holds(ok, n_last, true, n_all)) {
+                    const bool fits = ok;
+                    df_last = false;
+                    ok = decide(e1, df_why, mtp_why);
+                    df_last = dfly_split_holds(fits, n_last, ok, held());
+                    if (df_last) ok = decide(e1, df_why, mtp_why);
+                    else
+                        last_line = "INFO the DFly2 drafter's layout (the head and the layers from its first one on on the last "
+                                    "GPU) not taken: " + (fits ? "it holds " + std::to_string(n_last) + " routed experts in VRAM, " +
+                                    std::to_string(held()) + " without it" : std::string("that GPU is too small for it")) +
+                                    " - the larger GPU last in --gpus may hold it";
+                }
+                return ok;
+            };
+            bool ok1 = start_choice();
+            // (several chats: only on the layout they run on, so asked of the one that is taken.  Else the whole choice again
+            //  for one chat, which then has the others' room too)
+            if (const std::string why = o.chats > 1 ? chats_plan_why_not(ok1) : std::string(); !why.empty()) {
+                chats_off = why;   // (chats_why_not: said before READY)
+                o.chats = 1;
+                ok1 = start_choice();
             }
             // --room-report (the server asks at a first start on a PC whose cards it has no such figure for): each GPU's
             // free VRAM as read above, and how much less of it this start's choices hold with - the latent cache's
