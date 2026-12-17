@@ -1,6 +1,7 @@
 // src/hy4/hy4_chats_probe.inc - end of hy4_model.cu: what hy4_chats_probe.hpp declares
 std::vector<uint32_t> ChatsProbe::picks(const Model& m) { return m.m->hot.on ? m.m->hot.win : std::vector<uint32_t>(); }
 int ChatsProbe::layers(const Model& m) { return m.m->g.n_layer; }
+uint64_t ChatsProbe::place(const Model& m) { return m.m->scores_hash(Model::Impl::slots_hash(m.m->L, Model::Impl::kFnv)); }
 bool ChatsProbe::spoil_row(Model& m, int64_t a, int64_t b, std::string& err) {
     Model::Impl& x = *m.m;
     for (auto& l : x.L) {

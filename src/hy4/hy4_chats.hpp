@@ -25,13 +25,15 @@
 
 namespace hy4 {
 
-// HY4_CHATS_BREAK=n (tests): one fault put in on purpose.  A test that passes with it proves nothing.  (6, 7 and 10: not used)
+// HY4_CHATS_BREAK=n (tests): one fault put in on purpose.  A test that passes with it proves nothing.  (10: not used)
 enum ChatFault {
     kFaultCache = 1,       // layer 5's cache is not exchanged: two chats write into the first one's
     kFaultRowCounts = 2,   // a window starts with the row counts of whoever was there last
     kFaultPicks = 3,       // stage 0 takes stage 1's place for HY4_HOT's picks away
     kFaultStart = 4,       // the first run fails before it begins
     kFaultWindow = 5,      // the fifth window fails
+    kFaultMove = 6,        // experts move while a window is between the two GPUs
+    kFaultSlot = 7,        // a move of experts leaves two slots the wrong way round
     kFaultPinned = 8,      // no pinned memory for the windows
     kFaultLoad = 9,        // the first load of a kept conversation stops half way
     kFaultRing = 11,       // the rows that dropped drafts wrote over are forgotten

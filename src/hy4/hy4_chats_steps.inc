@@ -66,6 +66,8 @@
                           std::to_string(w.T) + " at " + std::to_string(w.p0) + "): " + err;
                     return false;
                 }
+                // (kFaultMove)
+                if (chat_break == kFaultMove && step == 0 && runner.broke++ == 4 && !hot_rebalance(hot.max_swaps, err)) return false;
                 at[i] = (step + 1) % 4;
             }
             ++turn;

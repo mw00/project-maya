@@ -8850,6 +8850,28 @@ struct Model::Impl {
         }
         return h;
     }
+    // (tests, kFaultSlot: in the last layer with a CPU lane the two experts in VRAM with the highest scores take each
+    //  other's slot, the bytes stay.  A test of moves that does not find it tests nothing)
+    bool hot_wrong_slot(std::string& err) {
+        for (size_t i = L.size(); i-- > 0;) {
+            Layer& l = L[i];
+            if (!l.partial() || l.il >= g.n_layer) continue;
+            const float* sc = hot.score.data() + (size_t) l.il * g.n_expert;
+            int a = -1, b = -1;
+            for (int e = 0; e < g.n_expert; ++e) {
+                if (l.slot_of[(size_t) e] < 0) continue;
+                if (a < 0 || sc[e] > sc[a]) b = a, a = e;
+                else if (b < 0 || sc[e] > sc[b]) b = e;
+            }
+            if (b < 0) continue;
+            std::swap(l.slot_of[(size_t) a], l.slot_of[(size_t) b]);
+            CK(cudaSetDevice(G[(size_t) l.gpu].dev));
+            CK(cudaMemcpy(l.slot_d, l.slot_of.data(), sizeof(int) * l.slot_of.size(), cudaMemcpyHostToDevice));
+            return true;
+        }
+        err = "HY4_CHATS_BREAK=7: no layer with a CPU lane";
+        return false;
+    }
     bool hot_round(int max_swaps, bool& moving, std::string& err) {
         if (!hot.on) return true;
         const double t0 = now_s();
@@ -15207,7 +15229,7 @@ bool Model::swap_inside(int64_t end, int most, std::string& err) {
     m->ahead_drop();   // (HY4_AHEAD: a start made on the placement before - none is live between two rounds)
     if (!m->ahead_settle(err)) return false;
     m->hot_settle(end);
-    if (m->hot_rebalance(std::min(most, m->hot.max_swaps), err)) return true;
+    if (m->hot_rebalance(std::min(most, m->hot.max_swaps), err)) return m->chat_break != kFaultSlot || m->hot_wrong_slot(err);
     err = "HY4_HOT_INSIDE: " + err;
     return false;
 }

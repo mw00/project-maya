@@ -262,6 +262,61 @@ int run_chats(hy4::Model& m, const std::string& spec, int gen, int n_draft, floa
         std::printf("BACK %s, %d times too far back\n", wrong || found != 2 ? "NOT THE SAME" : "every time the same", far);
         return wrong || found != 2 ? 1 : 0;
     }
+    // (HY4_CHATS_MOVES=n: experts move while the answers are on their way.  Every chat makes n rounds and stands still, at
+    //  most HY4_CHATS_MOVES_MOST swaps, and so on.  HY4_CHATS_MOVES_HOW=0: the rounds one chat after the other by forward,
+    //  1: both at once, 2: by steps on one thread.  A start does one of them, from the list it was given: the lines MOVES of
+    //  two starts have to be equal - tokens, logits, swaps, every expert's slot and score)
+    if (const int every = env("HY4_CHATS_MOVES", 0); every > 0) {
+        const int way = env("HY4_CHATS_MOVES_HOW", 0), most = env("HY4_CHATS_MOVES_MOST", 200);
+        if (!hashed || !m.can_swap()) {
+            err = "HY4_CHATS_MOVES needs HY4_CHATS_HASH=1 and HY4_HOT's swaps";
+            return fail();
+        }
+        (void) m.settle(600.0);
+        std::vector<Live> a((size_t) N);
+        for (int c = 0; c < N; ++c) {
+            if (!start(c, a[(size_t) c])) return fail();
+            m.answered(a[(size_t) c].pos);
+        }
+        const long long before = m.swaps();
+        int points = 0;
+        double longest = 0, all_s = 0;
+        for (;;) {
+            std::vector<hy4::ChatJob> jobs;
+            for (int c = 0; c < N; ++c) {
+                Live& l = a[(size_t) c];
+                if (l.end) continue;
+                if (way == 0) {
+                    if (!m.chat_bind(c, err) || !one_by_one(c, l, every)) return fail();
+                    m.answered(l.pos);
+                } else {
+                    jobs.push_back(job_of(c, l, every));
+                }
+            }
+            if (!jobs.empty() && !m.chats_go(jobs, way == 1 ? hy4::ChatRun::kOverlap : hy4::ChatRun::kSerial, 0, err)) return fail();
+            for (const hy4::ChatJob& j : jobs) {
+                Live& l = a[(size_t) j.chat];
+                l.tok = j.tok, l.pos = j.pos, l.hash = j.hash, l.end = j.ended;
+            }
+            if (std::all_of(a.begin(), a.end(), [](const Live& l) { return l.end; })) break;
+            const double t0 = now();
+            if (!m.swap_inside(-1, most, err)) return fail();
+            const double s = now() - t0;
+            longest = std::max(longest, s), all_s += s;
+            ++points;
+        }
+        std::printf("MOVES");
+        for (int c = 0; c < N; ++c) {
+            uint64_t h = hy4::kRowsHash;
+            for (int t : a[(size_t) c].out) h = (h ^ (uint32_t) t) * 1099511628211ull;
+            std::printf(" chat %d: %zu tokens %016llx logits %016llx,", c, a[(size_t) c].out.size(), (unsigned long long) h,
+                        (unsigned long long) a[(size_t) c].hash);
+        }
+        std::printf(" %lld swaps at %d points, placement and scores %016llx\n", m.swaps() - before, points,
+                    (unsigned long long) hy4::ChatsProbe::place(m));
+        std::printf("MOVED way %d: a point %.1f ms, the longest %.1f ms\n", way, 1e3 * all_s / std::max(1, points), 1e3 * longest);
+        return 0;
+    }
     const std::vector<uint32_t> picks0 = hy4::ChatsProbe::picks(m);
     for (int c = 0; c < N; ++c) {
         if (!today(c, want[(size_t) c])) return fail();

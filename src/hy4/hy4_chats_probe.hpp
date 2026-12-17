@@ -14,6 +14,8 @@ struct ChatsProbe {
     /// HY4_HOT's picks since the last swaps, [layer][expert], of the kept tokens (empty: off)
     static std::vector<uint32_t> picks(const Model& m);
     static int layers(const Model& m);
+    /// a hash of every expert's slot and score: two ways to the same answers end alike
+    static uint64_t place(const Model& m);
     /// in the bound chat's first sliding-window layer the row of position a takes the one of position b
     static bool spoil_row(Model& m, int64_t a, int64_t b, std::string& err);
 };
