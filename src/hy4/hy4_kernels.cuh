@@ -197,7 +197,11 @@ struct FetchLayer {
     uint8_t* vram = nullptr;     // the layer's VRAM slots
     size_t blob = 0;
     int n_res = 0, n_exp = 0;
-};
+    float admit_ratio = 1.0f, admit_margin = 0.0f;   // a miss takes a slot only if sc[miss] > sc[victim]*ratio + margin
+    bool admit_inplace = false;                       // (opt-in) a gated miss reads its expert in place instead of a staging copy
+    const int* own = nullptr;    // (peer: each expert's owner unit; null: every pick this GPU's)
+    int unit = -1;               // (peer: this layer's unit - only its owned picks are its own; the rest are skipped)
+};                                                    // (HY4_FETCH_ADMIT_RATIO/_MARGIN/_INPLACE; 1/0/off = the original sc[miss] > sc[victim])
 struct FetchScratch {
     unsigned long long* eptr = nullptr;   // [n_exp] (out) the window's experts' blobs where this GPU reads them
     int* who = nullptr;                   // [kMaxWin][16] (out) 1: the entry is the CPU lane's
@@ -417,6 +421,8 @@ inline bool rdna_gemm_bf16_tn(const uint16_t*, int, int, int, const uint16_t*, i
 /// brings its largest under 2^15: no overflow), the factor 2^s in sc[row]; unpack16 back (h * sc)
 void pack16_rows(const float* x, int rows, int E, uint16_t* h, float* sc, cudaStream_t s);
 void unpack16_rows(const uint16_t* h, const float* sc, int rows, int E, float* y, cudaStream_t s);
+/// y[r][i] += F32(h[r][i]) * sc[r] - the helper's F16 block added to the member's F32 partial (peer GPU sum)
+void add16_rows(const uint16_t* h, const float* sc, int rows, int E, float* y, cudaStream_t s);
 /// x[t][s] = e[t] for every stream s < hc (the window's embeddings into the hyper-connections' streams)
 void expand_streams(const float* e, int T, int hc, int E, float* x, cudaStream_t s);
 /// The waits that gave up since the start (this device's)

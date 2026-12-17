@@ -131,6 +131,14 @@ struct Options {
     int cpu_threads = -1;         // the CPU lane's workers besides the caller (-1: one a physical core but the first)
     int tp = -1;                  // tensor parallel over tp GPUs of one kind (0 / 1: the layer split; -1: auto -
                                   // the largest group of one kind when it holds everything; hy4_tp.hpp)
+    // (opt-in peer mode) -1: off (the original layer-split / tp choice, byte-identical); >=0: the index into gpus of the
+    // peer card, which holds NO transformer layers but a pool of routed-expert blobs; all layers run on the main card,
+    // and each token's MoE runs as three parallel parts (main-card experts + peer-card experts + CPU lane) summed in a
+    // fixed order.  Mutually exclusive with layer-split / tp / SplitPipe; fetch and HY4_HOT are turned off.  See
+    // project-maya-our/research/PEER_PORT_IMPL_PLAN.md.
+    int peer = -1;
+    double peer_share = 0.5;          // the share of routed experts held by the peer card (the rest on the main card / CPU)
+
     int main_gpu = -1;            // the head's and the drafts' GPU, an index into gpus (-1: the fastest, measured)
     std::string profile;          // an expert profile (uint32 [layers][experts] routings): the most routed in VRAM
     std::string profile_out;      // where save_profile writes it (the read one's counts with this run's)
@@ -429,6 +437,16 @@ public:
     int tensor_parallel() const;
     int eos() const;
     const Stats& stats() const;
+    /// (HY4_HIT_BREAKDOWN, opt-in) the fetch hit classes since load, as [total, real, swapped, mem_gpu, mem_cpu]
+    /// read back from the GPU counters; empty when the switch is off or no fetch is running.
+    std::vector<unsigned long long> fetch_hits() const;
+    /// (HY4_SPLITPIPE_PROF, opt-in) cumulative SplitPipe stage wall time in microseconds, as
+    /// [prologue, stage0, stage1, wait, worker_idle, round, rounds]; empty when off or SplitPipe inactive.
+    std::vector<unsigned long long> splitpipe_prof() const;
+    /// (HY4_SPLITPIPE_PROF) whether stage timing is on, so the caller can skip clock reads entirely when off.
+    bool sp_prof_enabled() const;
+    /// (HY4_SPLITPIPE_PROF) main-thread stage timing: add `us` microseconds to stage 0..5, bump rounds if stage==5.
+    void sp_prof_add(int stage, unsigned long long us) const;
     std::vector<std::string> info_lines() const;
     /// The web app's map of the GPUs: a "VRAM dev=.. total=.. free=.. weights=.. kv=.. pool=.. slots=.. layers=a-b"
     /// line a GPU (serve/gpu_map.py), measured now

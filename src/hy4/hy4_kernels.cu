@@ -4055,9 +4055,9 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
     __shared__ int cnt[1024], miss_e[kMaxWin * 16], vict_e[kMaxWin * 16];
     __shared__ float sc[1024];
     __shared__ unsigned char gpu_e[1024], kind[1024];   // kind: 1 a miss, 2 a victim candidate
-    __shared__ int n_miss, n_vict, n_fetch, n_stage, n_hit, n_lane, n_zc, n_adm;
+    __shared__ int n_miss, n_vict, n_fetch, n_stage, n_hit, n_lane, n_zc, n_adm, n_own;
     const int tid = threadIdx.x, n_ent = T * n_used, n_exp = fl.n_exp;
-    if (tid == 0) n_miss = n_vict = n_fetch = n_stage = n_hit = n_lane = n_zc = n_adm = 0;
+    if (tid == 0) n_miss = n_vict = n_fetch = n_stage = n_hit = n_lane = n_zc = n_adm = n_own = 0;
     for (int i = tid; i < n_ent; i += blockDim.x) ent[i] = ids[i];
     if (tid < n_exp) {
         cnt[tid] = 0;
@@ -4065,20 +4065,22 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
     }
     __syncthreads();
     if (tid < T) {   // (a token's entries in pick order: its VRAM ones, then its first k_gpu others, this GPU's)
-        int g = 0, hit = 0, lane = 0;
+        int g = 0, hit = 0, lane = 0, own_n = 0;
         for (int j = 0; j < n_used; ++j) {
             const int i = tid * n_used + j, e = ent[i];
-            const bool res = fl.slot[e] >= 0;
-            const bool mine = res || k_gpu < 0 || g < k_gpu;
+            const bool here = fl.own == nullptr || fl.own[e] == fl.unit;   // (peer: this unit's expert)
+            const bool res = here && fl.slot[e] >= 0;
+            const bool mine = here && (res || k_gpu < 0 || g < k_gpu);
             if (!res && mine) ++g;
             if (!ahead) fs.who[i] = mine ? 0 : 1;
-            if (mine) gpu_e[e] = 1;
+            if (mine) { gpu_e[e] = 1; ++own_n; }
             hit += res;
-            lane += !mine;
-            atomicAdd(&cnt[e], 1);
+            lane += here && !mine;
+            if (here) atomicAdd(&cnt[e], 1);
         }
         atomicAdd(&n_hit, hit);
         atomicAdd(&n_lane, lane);
+        atomicAdd(&n_own, own_n);
     }
     __syncthreads();
     if (tid < n_exp) {
@@ -4112,14 +4114,19 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
                           //  that does not - the misses' scores fall as the victims' rise)
         const int m = miss_e[tid];
         unsigned long long dst = 0ull;
-        if (cache && tid < n_vict && tid < kMaxWin * 16 && sc[m] > sc[vict_e[tid]]) {
+        // (opt-in admission gate: a miss takes a victim's slot only when it is hotter by ratio/margin.
+        //  ratio=1, margin=0 -> the original sc[m] > sc[victim], byte-identical.)
+        const bool eligible = cache && tid < n_vict && tid < kMaxWin * 16;
+        const bool take = eligible && sc[m] > sc[vict_e[tid]] * fl.admit_ratio + fl.admit_margin;
+        if (take) {
             const int v = vict_e[tid], sl = fl.slot[v];
             fl.slot[v] = -1;
             fl.slot[m] = sl;
             fl.owner[sl] = m;
             dst = (unsigned long long) (fl.vram + (size_t) sl * fl.blob);
             atomicAdd(&n_adm, 1);
-        } else if (!ahead) {   // (a guess the cache does not take: not copied)
+        } else if (!ahead && !(fl.admit_inplace && eligible)) {
+            // (HY4_FETCH_ADMIT_INPLACE: a miss the gate refused reads its expert where it lies, no staging copy)
             const int k = atomicAdd(&n_stage, 1);
             if (k < fs.n_stage) dst = (unsigned long long) (fs.stage + (size_t) k * fl.blob);
         }
@@ -4141,7 +4148,7 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
     if (tid == 0) {
         *fs.nf = (unsigned) n_fetch;
         if (fs.stats) {
-            atomicAdd(&fs.stats[0], (unsigned long long) n_ent);
+            atomicAdd(&fs.stats[0], (unsigned long long) (fl.own ? n_own : n_ent));
             atomicAdd(&fs.stats[1], (unsigned long long) n_hit);
             atomicAdd(&fs.stats[2], (unsigned long long) n_fetch);
             atomicAdd(&fs.stats[3], (unsigned long long) n_zc);
@@ -4776,6 +4783,11 @@ __global__ void unpack16_kernel(const uint16_t* __restrict__ h, const float* __r
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         y[i] = __half2float(__ushort_as_half(h[i])) * sc[i / (size_t) E];
 }
+__global__ void add16_kernel(const uint16_t* __restrict__ h, const float* __restrict__ sc, int E, size_t n,
+                             float* __restrict__ y) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        y[i] += __half2float(__ushort_as_half(h[i])) * sc[i / (size_t) E];
+}
 void pack16_rows(const float* x, int rows, int E, uint16_t* h, float* sc, cudaStream_t s) {
     if (rows <= 0) return;
     pack16_kernel<<<(unsigned) rows, 256, 0, s>>>(x, E, h, sc);
@@ -4786,6 +4798,12 @@ void unpack16_rows(const uint16_t* h, const float* sc, int rows, int E, float* y
     if (n == 0) return;
     unpack16_kernel<<<(unsigned) std::min<size_t>(4096, (n + 255) / 256), 256, 0, s>>>(h, sc, E, n, y);
     check("unpack16_rows");
+}
+void add16_rows(const uint16_t* h, const float* sc, int rows, int E, float* y, cudaStream_t s) {
+    const size_t n = (size_t) rows * E;
+    if (n == 0) return;
+    add16_kernel<<<(unsigned) std::min<size_t>(4096, (n + 255) / 256), 256, 0, s>>>(h, sc, E, n, y);
+    check("add16_rows");
 }
 __global__ void expand_kernel(const float* __restrict__ e, int hc, int E, size_t n, float* __restrict__ x) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {

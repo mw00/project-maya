@@ -1979,14 +1979,33 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         auto stat_line = [&]() {
             const double ms = now() * 1e3 - t1;
             const long long d_ex = (long long) m.stats().experts - ex0;
-            const long long d_cpu = (long long) m.stats().cpu_experts - cpu0;
-            const double d_eg = m.stats().engram_ms - eg0;
+            // (monitor) a global stats counter can be rewound between requests
+            // (SplitPipe fence merge / warmup `x.st = keep` rollback), making the
+            // current value < the request's baseline.  A negative delta is never a
+            // real count - clamp to 0 so the web page never shows negative cpu/engram.
+            const long long d_cpu = std::max<long long>(0, (long long) m.stats().cpu_experts - cpu0);
+            const double d_eg = std::max<double>(0.0, m.stats().engram_ms - eg0);
             std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f", ms > 0 ? 1000.0 * (double) produced / ms : 0.0,
                         produced > 0 ? ms / (double) produced : 0.0,
                         d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
                         produced > 0 ? (double) d_cpu / (double) produced : 0.0);
             if (d_off > 0) std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld", (double) d_acc / (double) d_off, d_acc,
                                        d_off);
+            // (HY4_HIT_BREAKDOWN opt-in) four fetch hit classes as shares of all routed picks.  Empty when off ->
+            // the STAT line stays byte-identical.  Cumulative since load (a stable distribution, no per-request diff).
+            const std::vector<unsigned long long> hb = m.fetch_hits();
+            if (!hb.empty() && hb[0] > 0) {
+                const double hn = (double) hb[0];
+                std::printf(" hit_real=%.4f hit_swap=%.4f hit_mem=%.4f mem_cpu=%.4f",
+                            (double) hb[1] / hn, (double) hb[2] / hn, (double) hb[3] / hn, (double) hb[4] / hn);
+            }
+            const std::vector<unsigned long long> sp = m.splitpipe_prof();
+            if (sp.size() == 7 && sp[6] > 0) {
+                const double nr = (double) sp[6];
+                std::printf(" sp_pro=%.3f sp_s0=%.3f sp_s1=%.3f sp_wait=%.3f sp_round=%.3f sp_rounds=%llu",
+                            sp[0] / nr / 1000, sp[1] / nr / 1000, sp[2] / nr / 1000, sp[3] / nr / 1000,
+                            sp[5] / nr / 1000, (unsigned long long) sp[6]);
+            }
             std::printf(" engram_ms=%.3f\n", produced > 0 ? d_eg / (double) produced : 0.0);
         };
         const bool spec = m.has_draft() && n_draft > 0 && (r.spec < 0 || r.spec != 0);
@@ -2300,8 +2319,11 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     auto stat_line = [&](SlotRun& R) {   // (engine-wide STAT: no rid, as in serve())
         const double ms = now() * 1e3 - R.t1;
         const long long d_ex = (long long) m.stats().experts - R.ex0;
-        const long long d_cpu = (long long) m.stats().cpu_experts - R.cpu0;
-        const double d_eg = m.stats().engram_ms - R.eg0;
+        // (monitor) clamp rewound global counters (SplitPipe fence merge / warmup
+        // rollback): a negative delta is not a real count; keep cpu/engram >= 0
+        // and vram_hit <= 1 on the web page.
+        const long long d_cpu = std::max<long long>(0, (long long) m.stats().cpu_experts - R.cpu0);
+        const double d_eg = std::max<double>(0.0, m.stats().engram_ms - R.eg0);
         std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f", ms > 0 ? 1000.0 * (double) R.produced / ms : 0.0,
                     R.produced > 0 ? ms / (double) R.produced : 0.0,
                     d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
@@ -2309,6 +2331,19 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         if (R.d_off > 0)
             std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld", (double) R.d_acc / (double) R.d_off, R.d_acc,
                         R.d_off);
+        const std::vector<unsigned long long> hb = m.fetch_hits();
+        if (!hb.empty() && hb[0] > 0) {
+            const double hn = (double) hb[0];
+            std::printf(" hit_real=%.4f hit_swap=%.4f hit_mem=%.4f mem_cpu=%.4f",
+                        (double) hb[1] / hn, (double) hb[2] / hn, (double) hb[3] / hn, (double) hb[4] / hn);
+        }
+        const std::vector<unsigned long long> sp = m.splitpipe_prof();
+        if (sp.size() == 7 && sp[6] > 0) {
+            const double nr = (double) sp[6];
+            std::printf(" sp_pro=%.3f sp_s0=%.3f sp_s1=%.3f sp_wait=%.3f sp_round=%.3f sp_rounds=%llu",
+                        sp[0] / nr / 1000, sp[1] / nr / 1000, sp[2] / nr / 1000, sp[3] / nr / 1000,
+                        sp[5] / nr / 1000, (unsigned long long) sp[6]);
+        }
         std::printf(" engram_ms=%.3f\n", R.produced > 0 ? d_eg / (double) R.produced : 0.0);
     };
     auto begin_request = [&](SlotRun& R, int slot) {   // (called with this slot bound)
@@ -2804,11 +2839,19 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             if (!m.sp_start(se)) {   // launch the worker once
                 for (int s : sp_slots) { S[(size_t) s].fail = se; S[(size_t) s].ended = true; }
             } else {
+                // (HY4_SPLITPIPE_PROF) main-thread stage timing.  When the probe is off, sp_on is false and every
+                // clock read below returns 0 without touching steady_clock - so the hot path pays no clock cost.
+                const bool sp_on = m.sp_prof_enabled();
+                auto now_us = [sp_on] { return sp_on ? (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count() / 1000 : 0ULL; };
+                const unsigned long long rnd0 = now_us();
                 // phase A: both prologues (emit tokens, build windows) on the main thread
+                const unsigned long long pro0 = now_us();
                 for (int s : sp_slots) { try { sp_prologue(S[(size_t) s]); }
                     catch (const std::exception& e) { S[(size_t) s].fail = e.what(); S[(size_t) s].ended = true; }
                     catch (...) { S[(size_t) s].fail = "SP: prologue"; S[(size_t) s].ended = true; } }
+                m.sp_prof_add(0, now_us() - pro0);
                 // phase B: bind + submit stage0 for both slots; the worker can start the first as soon as posted
+                const unsigned long long s00 = now_us();
                 for (int s : sp_slots) {
                     SlotRun& R = S[(size_t) s];
                     if (R.ended) continue;
@@ -2817,7 +2860,9 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
                     catch (const std::exception& e) { R.fail = e.what(); R.ended = true; R.drafts_valid = false; }
                     catch (...) { R.fail = "SP: submit"; R.ended = true; R.drafts_valid = false; }
                 }
+                m.sp_prof_add(1, now_us() - s00);
                 // phase C: wait both stage1s, sample, post next drafts (head scratch is serialized by the single worker)
+                const unsigned long long wt0 = now_us();
                 for (int s : sp_slots) {
                     SlotRun& R = S[(size_t) s];
                     if (R.ended) continue;
@@ -2825,6 +2870,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
                     catch (const std::exception& e) { R.fail = e.what(); R.ended = true; R.drafts_valid = false; }
                     catch (...) { R.fail = "SP: sample"; R.ended = true; R.drafts_valid = false; }
                 }
+                m.sp_prof_add(3, now_us() - wt0);
                 // if a slot failed/ended, its posted stage1 job still must be waited so worker/rx state stays clean
                 for (int s : sp_slots) {
                     SlotRun& R = S[(size_t) s];
@@ -2843,6 +2889,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
                 std::string fe;
                 if (!m.sp_round_fence(fe))   // k::errors() single consumption point
                     for (int s : sp_slots) { S[(size_t) s].fail = fe; S[(size_t) s].ended = true; S[(size_t) s].drafts_valid = false; }
+                m.sp_prof_add(5, now_us() - rnd0);   // full round wall + bump round count
                 for (int s : sp_slots) if (S[(size_t) s].ended) done.push_back(s);
             }
         } else {
@@ -3534,6 +3581,11 @@ int main(int argc, char** argv) {
             const std::string v = next();
             o.tp = v == "auto" ? -1 : std::atoi(v.c_str());
         }
+        else if (a == "--peer") {   // (opt-in) peer card index: holds no layers, only a routed-expert pool; -1 off
+            const std::string v = next();
+            o.peer = v == "off" ? -1 : std::atoi(v.c_str());
+        }
+        else if (a == "--peer-share") o.peer_share = std::atof(next().c_str());
         else if (a == "--main-gpu") o.main_gpu = std::atoi(next().c_str());
         else if (a == "--profile-out") o.profile_out = next();
         else if (a == "--kld") kld = next();
