@@ -1412,14 +1412,14 @@ class EngineEndsItself(unittest.TestCase):
             self.assertEqual((out, done["finish"]), ("hi", "length"), finish)   # (no end token: the server's length)
 
     def test_asked_stops_are_not_errors(self):
-        for how in ("stop", "pause", "cancel"):
+        for how in ("cut", "pause", "cancel"):
             eng = self.engine(["T 104\n", "T 105\n", "DONE 2 3 1.0 1.0 cancel 0 0 0 0 0\n"])
             cancel = threading.Event()
             got = []
             for t in eng.generate([1, 2, 3], 16, {}, cancel):
                 got.append(t)
                 if len(got) == 1:
-                    {"stop": eng.stop, "pause": eng.pause, "cancel": cancel.set}[how]()
+                    {"cut": eng.cut, "pause": eng.pause, "cancel": cancel.set}[how]()
             self.assertEqual(eng.last.get("finish") if how != "cancel" else "cancel", "cancel", how)
             # a pause is per request: the next one's own "cancel" is an error again
             if how == "pause":
