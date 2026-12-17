@@ -15113,6 +15113,9 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     m->span_b = told ? m->told_b : pos0 + n;
     const bool ahead = m->ah.live && n == 1 && ids[0] == m->ah.tok && pos0 == m->ah.pos;   // (HY4_AHEAD: begun by the draft)
     if (!ahead) {
+        static const bool lk_log = std::getenv("HY4_LOOKUP_LOG") != nullptr;
+        if (lk_log && m->ah.live && n > 1 && ids[0] == m->ah.tok && pos0 == m->ah.pos)   // (a copy's run, taken after all)
+            std::fprintf(stderr, "maya-hy4: LK start ahead dropped pos %lld window %d\n", (long long) pos0, n);
         m->ahead_drop();
         if (!m->ahead_settle(err)) return false;
         m->fwd_begin(ids, n, pos0);
