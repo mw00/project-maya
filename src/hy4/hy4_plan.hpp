@@ -156,6 +156,10 @@ inline DmaRoom dma_room(double avail, double total, double bytes, double headroo
     return !asked && bytes > 0.5 * total ? DmaRoom::half : DmaRoom::fits;
 }
 
+/// HY4_STREAM_DMA_MB for EXL3 experts where it is not set, from the RAM in all (bytes; 0, not known: none): 30%, down to 100 MB.
+/// Not from the RAM that is free: the limit is part of the prompt route's key, and has to be the same at every start
+inline long long dma_auto_mb(double total) { return total > 0 ? (long long) (0.3 * total / 1e8) * 100 : 0; }
+
 /// HY4_STREAM_DMA's registered page runs [first, second): sorted, none shares a page with another
 using PageRun = std::pair<uintptr_t, uintptr_t>;
 /// `v` sorted, the runs that overlap or touch merged
@@ -194,6 +198,30 @@ inline std::vector<RunStep> run_steps(const std::vector<PageRun>& have, const st
         end = std::max(end, p.second);
     }
     return out;
+}
+
+/// HY4_STREAM_DMA_MB: which experts outside VRAM get their pages registered, where the limit does not take all.  cost: an
+/// expert's bytes with the pages its ends touch (dma_cost); here: registered already, such a one stays (no other is worth
+/// its release); then the ones prompts copied through the bounce most, then the ones the answers use most, then in order.
+/// -> [cands] 1: wanted; the sum of their cost never above `limit`
+struct DmaCand {
+    uint64_t cost = 0;
+    bool here = false;
+    std::pair<int, float> need{0, 0.0f};
+};
+/// A piece of `bytes` at any address pins whole pages: under two more than it has bytes
+inline uint64_t dma_cost(uint64_t bytes) { return bytes + 2 * 4096; }
+inline std::vector<uint8_t> dma_choose(const std::vector<DmaCand>& cands, uint64_t limit) {
+    std::vector<size_t> by(cands.size());
+    for (size_t i = 0; i < by.size(); ++i) by[i] = i;
+    std::stable_sort(by.begin(), by.end(), [&](size_t a, size_t b) {
+        return cands[a].here != cands[b].here ? cands[a].here : cands[a].need > cands[b].need;
+    });
+    std::vector<uint8_t> want(cands.size(), 0);
+    uint64_t sum = 0;
+    for (const size_t i : by)
+        if (cands[i].cost <= limit - sum) want[i] = 1, sum += cands[i].cost;
+    return want;
 }
 
 /// HY4_ROUTE_THREE: a layer's experts outside VRAM, in a prompt's last chunk on the second GPU of a layer split, over three

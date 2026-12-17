@@ -4,6 +4,8 @@
 // text only, 8-bit rows text only; nothing that fits no way.
 #include "../src/hy4/hy4_plan.hpp"
 
+#include <set>
+#include <functional>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -606,6 +608,95 @@ int main() {
         const std::vector<hy4::PageRun> nothing, page(1, hy4::PageRun(4096, 8192));
         CHECK(hy4::run_steps(nothing, nothing).empty() && hy4::run_steps(nothing, page).size() == 1);
     }
+    {   // HY4_STREAM_DMA_MB: experts end to end in files (EXL3 at K 2.5 and K 3: one run of bytes each, at any address), a
+        // part of them outside VRAM, the limit below and above what they take, swaps, the follower's rounds
+        using Runs = std::vector<hy4::PageRun>;
+        using Choose = std::function<std::vector<uint8_t>(const std::vector<hy4::DmaCand>&, uint64_t)>;
+        const uintptr_t pg = 4096;
+        // "" where everything holds, else what did not
+        auto play = [&](size_t bytes, int n, int n_out, uint64_t limit, int rounds, bool refuse, const Choose& choose) -> std::string {
+            uint32_t seed = 11;
+            auto rnd = [&](uint32_t m) { return (seed = seed * 1664525u + 1013904223u, (seed >> 8) % m); };
+            auto at = [&](int e) { return (uintptr_t) 0x10000123 + (uintptr_t) e * (bytes + 32); };
+            std::vector<uint8_t> out((size_t) n, 0);
+            std::vector<float> score((size_t) n);
+            for (float& s : score) s = (float) rnd(100000);
+            for (int k = 0; k < n_out;)
+                if (uint8_t& o = out[rnd((uint32_t) n)]; !o) o = 1, ++k;
+            Runs have;
+            std::set<hy4::PageRun> refused;
+            auto covered = [&](int e) {
+                for (const hy4::PageRun& r : have)
+                    if (at(e) >= r.first && at(e) + bytes <= r.second) return true;
+                return false;
+            };
+            for (int round = 0; round <= rounds; ++round) {
+                for (int k = 0; round > 0 && k < 8; ++k) {   // (a swap: one goes into VRAM, another leaves it)
+                    const int a = (int) rnd((uint32_t) n), b = (int) rnd((uint32_t) n);
+                    if (out[(size_t) a] != out[(size_t) b]) std::swap(out[(size_t) a], out[(size_t) b]);
+                }
+                std::vector<hy4::DmaCand> c;
+                std::vector<int> who;
+                for (int e = 0; e < n; ++e)
+                    if (out[(size_t) e]) c.push_back({hy4::dma_cost(bytes), covered(e), {0, score[(size_t) e]}}), who.push_back(e);
+                const std::vector<uint8_t> want = choose(c, limit);
+                if (want.size() != c.size()) return "size";
+                Runs w;
+                size_t took = 0;
+                float least = 1e30f, left = -1;   // (the new ones' lowest score, the highest of those left out)
+                for (size_t i = 0; i < c.size(); ++i) {
+                    took += want[i];
+                    if (c[i].here && !want[i]) return "one that was registered and is still outside was dropped";
+                    if (!c[i].here) (want[i] ? least : left) = want[i] ? std::min(least, c[i].need.second) : std::max(left, c[i].need.second);
+                    if (want[i]) w.emplace_back(at(who[i]) & ~(pg - 1), (at(who[i]) + bytes + pg - 1) & ~(pg - 1));
+                }
+                if (least < left) return "order";
+                if (took != std::min<size_t>(c.size(), limit / (bytes + 8192))) return "count";
+                w = hy4::merge_runs(w);
+                if (hy4::run_bytes(w) > limit) return "limit";
+                std::vector<hy4::RunStep> steps = hy4::run_steps(have, w);
+                std::stable_sort(steps.begin(), steps.end(), [](const auto& a, const auto& b) { return a.net() < b.net(); });
+                for (const hy4::RunStep& s : steps) {
+                    for (const hy4::PageRun& r : s.release) have.erase(std::find(have.begin(), have.end(), r));
+                    for (const hy4::PageRun& r : s.add) {
+                        if (refuse && (refused.count(r) || rnd(20) == 0)) {   // (the driver says no, the old run is gone already)
+                            refused.insert(r);
+                            continue;
+                        }
+                        have.push_back(r);
+                        if (hy4::run_bytes(have) > limit) return "limit on the way";
+                    }
+                }
+                std::sort(have.begin(), have.end());
+                for (size_t i = 1; i < have.size(); ++i)
+                    if (have[i].first < have[i - 1].second) return "a page twice";
+                for (int e = 0; e < n; ++e)
+                    if (!out[(size_t) e] && covered(e)) return "one in VRAM is still registered";
+                for (size_t i = 0; !refuse && i < c.size(); ++i)
+                    if (covered(who[i]) != (want[i] != 0)) return "one chosen is not covered, or one not chosen is";
+            }
+            return "";
+        };
+        for (const size_t bytes : {(size_t) 2230284, (size_t) 2672652})
+            for (const uint64_t limit : {0ull, 5000000ull, 400000000ull, 10000000000ull})   // (300 outside: 0.67 and 0.80 GB)
+                for (const bool refuse : {false, true}) {
+                    const std::string bad = play(bytes, 900, 300, limit, 125, refuse, hy4::dma_choose);
+                    if (!bad.empty()) std::fprintf(stderr, "dma_choose, %zu bytes, limit %llu, refused runs %d: %s\n", bytes,
+                                                   (unsigned long long) limit, refuse, bad.c_str());
+                    CHECK(bad.empty());
+                }
+        // the faults it has to find
+        const uint64_t lim = 150 * 2672652ull + 1000;   // (150 experts by their bytes, 149 with the pages at their ends)
+        auto found = [&](const Choose& f) { return play(2672652, 900, 300, lim, 20, false, f); };
+        CHECK(!found([](const auto& c, uint64_t) { return hy4::dma_choose(c, UINT64_MAX); }).empty());   // (no limit)
+        CHECK(found([](auto c, uint64_t l) { for (auto& x : c) x.cost -= 8192; return hy4::dma_choose(c, l); }) == "count");
+        CHECK(found([](auto c, uint64_t l) { for (auto& x : c) x.need.second = -x.need.second; return hy4::dma_choose(c, l); }) == "order");
+        CHECK(!found([](auto c, uint64_t l) { for (auto& x : c) x.here = false; return hy4::dma_choose(c, l); }).empty());
+        // the sizes that count: 15,450 MB of K 3 (2,672,652 bytes) and of K 2.5
+        std::vector<hy4::DmaCand> k3(9020, {hy4::dma_cost(2672652), false, {0, 1.0f}}), k25(6642, {hy4::dma_cost(2230284), false, {0, 1.0f}});
+        auto count = [](const std::vector<uint8_t>& v) { return std::count(v.begin(), v.end(), (uint8_t) 1); };
+        CHECK(count(hy4::dma_choose(k3, 15450000000ull)) == 5763 && count(hy4::dma_choose(k25, 15450000000ull)) == 6642);
+    }
     CHECK(hy4::vision_both(nullptr) == hy4::VisionBoth::timed && hy4::vision_both("") == hy4::VisionBoth::timed);
     CHECK(hy4::vision_both("0") == hy4::VisionBoth::off && hy4::vision_both("1") == hy4::VisionBoth::on);
     CHECK(hy4::vision_both("auto") == hy4::VisionBoth::timed && hy4::vision_both("on") == hy4::VisionBoth::on);
@@ -659,6 +750,23 @@ int main() {
     // the RAM for an EXL3 pack's experts outside VRAM: K 2.5 here 13.9 GB, with room 17.3; not known: no warning
     CHECK(hy4::ram_holds_lane(42e9, 13.9e9) && hy4::ram_holds_lane(17.3e9, 13.9e9) && !hy4::ram_holds_lane(17.2e9, 13.9e9));
     CHECK(hy4::ram_holds_lane(0, 13.9e9) && hy4::ram_holds_lane(3e9, 0));
+    {   // HY4_STREAM_DMA_MB not set, EXL3 experts: PCs of 16, 24, 32, 48 and 64 GB (MemTotal), K 2, 2.5 and 3 outside two 24 GB cards
+        struct Pc { double total, avail; long long mb; double locked[3]; };   // (GB locked: 0 none)
+        const double lane[3] = {4.6e9, 13.95e9, 24.2e9};
+        for (const Pc& c : {Pc{16.5e9, 13.4e9, 4900, {4.6, 0, 0}}, Pc{16.5e9, 12.0e9, 4900, {0, 0, 0}}, Pc{25.1e9, 19.0e9, 7500, {4.6, 7.5, 0}},
+                            Pc{33.4e9, 27.0e9, 10000, {4.6, 10.0, 0}}, Pc{49.3e9, 41.0e9, 14700, {4.6, 13.95, 14.7}},
+                            Pc{66.8e9, 58.0e9, 20000, {4.6, 13.95, 20.0}}}) {
+            const long long mb = hy4::dma_auto_mb(c.total);
+            CHECK(mb == c.mb);
+            for (int k = 0; k < 3; ++k) {   // (as the engine asks: the experts in RAM at all, then the headroom)
+                const double want = std::min(lane[k], mb * 1e6);
+                const bool on = hy4::ram_holds_lane(c.avail, lane[k]) &&
+                                hy4::dma_room(c.avail, c.total, want, hy4::ram_headroom(c.total, nullptr), false) == hy4::DmaRoom::fits;
+                CHECK((on ? want : 0) == c.locked[k] * 1e9);
+            }
+        }
+        CHECK(hy4::dma_auto_mb(0) == 0 && hy4::dma_auto_mb(48180940.0 * 1024) == 14800);   // (not known; 48 GB here)
+    }
     std::puts("hy4_plan_test: ok");
     return 0;
 }

@@ -5798,6 +5798,7 @@ struct Model::Impl {
                 // disk (25-36K page faults that read it in 768 tokens), a one-expert lane call 164-197 us against
                 // 98-103 us, 42-45 tok/s against 49.  Asked for elsewhere (HY4_LANE_WARM=1): the thread takes a
                 // minute or two a 40 GB of experts on Windows and slows a decode beside it a little meanwhile
+                if (!dma_limit_read(err)) return false;
                 uint64_t lane_bytes = 0;
                 for (const Layer& l : lane_layers())
                     if (l.partial())
@@ -5819,15 +5820,24 @@ struct Model::Impl {
 #endif
                 if (warm && avail > 0 && (double) avail > 1.1 * (double) lane_bytes + 2e9) {
                     info.push_back("INFO CPU lane: its experts are read into memory in the background");
-                    dma_want = nv_switch("HY4_STREAM_DMA") && tp <= 1 && !pk.exl3.any();   // (EXL3: through the pinned buffer)
+                    dma_want = nv_switch("HY4_STREAM_DMA") && tp <= 1 && dma_mb != 0;
+                    if (dma_want && pk.exl3.any() && dma_mb < 0) {   // (K 3: 24 GB outside VRAM, so never without a limit)
+                        dma_mb = dma_auto_mb((double) ram_total());
+                        dma_want = dma_mb > 0;
+                        info.push_back("INFO CPU lane: at most " + std::to_string(dma_mb) + " MB of its EXL3 experts' pages are locked in "
+                                       "RAM for the GPUs' copies, 30% of the RAM (HY4_STREAM_DMA_MB=N: at most N MB, 0: none)");
+                    }
+                    const uint64_t dma_bytes = dma_mb < 0 ? lane_bytes : std::min(lane_bytes, dma_max());
                     // (looked at here for the prompt route's key, and again when the pages are registered)
-                    const DmaRoom room = dma_room_now((double) avail, (double) lane_bytes);
+                    const DmaRoom room = dma_room_now((double) avail, (double) dma_bytes);
                     if (dma_want && room != DmaRoom::fits) {
                         dma_want = false;
-                        info.push_back(dma_no_room(room, (double) lane_bytes, (double) avail));
+                        info.push_back(dma_no_room(room, (double) dma_bytes, (double) avail));
                     }
+                    LaneLists some;   // (HY4_STREAM_DMA_MB: chosen here, the scores change once answers run)
+                    if (dma_want && dma_mb > 0) some = dma_pick(on_cpu, nullptr);
                     placing.store(true);
-                    placer = std::thread([this, on_cpu = std::move(on_cpu)] {
+                    placer = std::thread([this, on_cpu = std::move(on_cpu), some = std::move(some)] {
 #if defined(__linux__)
                         (void) nice(10);
 #endif
@@ -5835,7 +5845,7 @@ struct Model::Impl {
                             if (l->ex3) warm_experts(l->cx3, cpu, placer_stop);
                             else warm_experts(l->cex, cpu, placer_stop);
                         }
-                        if (dma_want && !placer_stop.load()) dma_register(on_cpu);
+                        if (dma_want && !placer_stop.load()) dma_register(dma_mb > 0 ? some : on_cpu);
                         placing.store(false);
                     });
                 }
@@ -7416,6 +7426,7 @@ struct Model::Impl {
                       std::max(1, tp), (unsigned long long) h, q4x_on ? "on" : "off", fetch_name(fx.mode),
                       dma_want ? "|stream DMA" : "", stream_overlap() ? "|stream overlap" : "");
         d += buf;
+        if (dma_want && dma_mb > 0) d += "|stream DMA up to " + std::to_string(dma_mb) + " MB";
         if (pk.exl3.any()) d += std::string("|EXL3 lane ") + lane_exl3_kernels_id() + " gemm " + std::to_string(exl3_gemm());
         return q4x_memo_key(d, lane->threads() + 1);
     }
@@ -9252,6 +9263,49 @@ struct Model::Impl {
                       "copied through the pinned buffer", bytes / 1e9, w);
         return b;
     }
+    // HY4_STREAM_DMA_MB=N (MB of 10^6 bytes): at most N of the CPU lane's experts' pages registered for the GPUs, 0: none.
+    // Unset: all of them, of EXL3 experts at most 30% of the RAM (dma_auto_mb, set where the pages are asked for)
+    using LaneLists = std::vector<std::pair<const Layer*, std::vector<int>>>;
+    long long dma_mb = -1;   // (-1: unset)
+    uint64_t dma_max() const { return (uint64_t) std::max(0ll, dma_mb) * 1000000; }
+    bool dma_limit_read(std::string& err) {
+        const char* v = std::getenv("HY4_STREAM_DMA_MB");
+        if (!v || !*v) return true;
+        char* end = nullptr;
+        dma_mb = std::strtoll(v, &end, 10);
+        if (*end == 0 && dma_mb >= 0 && dma_mb <= 1000000) return true;
+        err = "HY4_STREAM_DMA_MB: a number of MB, 0 or more, not \"" + std::string(v) + "\"";
+        return false;
+    }
+    // ... the experts of these lists that get their pages registered (dma_choose); have: the runs registered now
+    LaneLists dma_pick(const LaneLists& out, const DmaRuns* have) const {
+        std::vector<DmaCand> c;
+        for (const auto& [l, cpu] : out) {
+            const auto xp = pieces(*l);
+            for (const int e : cpu) {
+                DmaCand d;
+                d.here = have != nullptr;
+                for (int role = 0; role < 3; ++role) {
+                    if (!l->ex3) d.cost += dma_cost(xp.bytes(role));
+                    d.here = d.here && have->covers(xp.from((size_t) e, role), xp.bytes(role));
+                }
+                if (l->ex3) d.cost = dma_cost(l->ex3->bytes);   // (one run of bytes)
+                const size_t k = (size_t) l->il * g.n_expert + (size_t) e;
+                d.need = {(size_t) e < l->bounced.size() ? l->bounced[(size_t) e] : 0, k < hot.score.size() ? hot.score[k] : 0.0f};
+                c.push_back(d);
+            }
+        }
+        const std::vector<uint8_t> want = dma_choose(c, dma_max());
+        LaneLists some;
+        size_t i = 0;
+        for (const auto& [l, cpu] : out) {
+            std::vector<int> v;
+            for (const int e : cpu)
+                if (want[i++]) v.push_back(e);
+            some.emplace_back(l, std::move(v));
+        }
+        return some;
+    }
     // (HY4_STREAM_DMA) the page runs of these experts' matrices in the model's file, merged where they touch
     static std::vector<PageRun> page_runs(const std::vector<std::pair<const Layer*, std::vector<int>>>& on_cpu) {
         const uintptr_t pg = 4096;
@@ -9307,6 +9361,7 @@ struct Model::Impl {
         };
         for (const auto& [a, b] : want) {
             if (placer_stop.load()) break;
+            if (dma_mb > 0 && gb * 1e9 + (double) (b - a) > (double) dma_max()) continue;   // (never reached: dma_choose counts more)
             if (gb >= shown + 1.0) publish();
             if (gb * 1e9 >= next) {
                 const double avail = (double) ram_available();
@@ -9359,7 +9414,7 @@ struct Model::Impl {
         const std::shared_ptr<const DmaRuns> have = dma_get();
         if (!have || (waits && waits())) return;
         const double t0 = now_s();
-        if (dma_limit == 0) dma_limit = run_bytes(have->r);
+        if (dma_limit == 0) dma_limit = dma_mb > 0 ? std::min(dma_max(), run_bytes(have->r)) : run_bytes(have->r);
         std::vector<std::pair<const Layer*, std::vector<int>>> out;
         struct Tensor {
             uintptr_t at;
@@ -9367,18 +9422,30 @@ struct Model::Impl {
             const Layer* l;
         };
         std::vector<Tensor> tensors;
+        struct Run {   // (an EXL3 expert)
+            uintptr_t at;
+            size_t bytes;
+            const Layer* l;
+            int e;
+        };
+        std::vector<Run> runs_of;
         for (const Layer& l : lane_layers()) {
             const CpuExperts& cx = l.cex;
             if (!l.partial() || cx.blobp || cx.step) continue;
             std::vector<int> cpu;
             for (int e = 0; e < (int) l.slot_of.size(); ++e)
                 if (l.on_lane(e)) cpu.push_back(e);
-            for (const uint8_t* t : {cx.gate, cx.up, cx.down})
+            if (l.ex3)
+                for (const int e : cpu) runs_of.push_back({(uintptr_t) l.ex3->at[(size_t) e], l.ex3->bytes, &l, e});
+            else for (const uint8_t* t : {cx.gate, cx.up, cx.down})
                 tensors.push_back({(uintptr_t) t, t == cx.down ? cx.d_stride : cx.g_stride, &l});
             out.emplace_back(&l, std::move(cpu));
         }
         std::sort(tensors.begin(), tensors.end(), [](const Tensor& a, const Tensor& b) { return a.at < b.at; });
-        const std::vector<RunStep> steps = run_steps(have->r, page_runs(out));
+        std::sort(runs_of.begin(), runs_of.end(), [](const Run& a, const Run& b) { return a.at < b.at; });
+        // (HY4_STREAM_DMA_MB: chosen first, then compared - a run that should give one expert back and take several would
+        //  wait for room, and keep the pages of one that is in VRAM now)
+        const std::vector<RunStep> steps = run_steps(have->r, page_runs(dma_mb > 0 ? dma_pick(out, have.get()) : out));
         if (steps.empty()) return;
         struct Todo {
             const RunStep* st;
@@ -9401,16 +9468,20 @@ struct Model::Impl {
             }
             Todo t{&st, st.net()};
             for (const PageRun& r : st.add) {
+                auto need = [&](const Layer& l, size_t e) {
+                    const size_t k = (size_t) l.il * g.n_expert + e;
+                    t.need = std::max(t.need, std::make_pair(e < l.bounced.size() ? l.bounced[e] : 0,
+                                                             k < hot.score.size() ? hot.score[k] : 0.0f));
+                };
+                for (auto x = std::lower_bound(runs_of.begin(), runs_of.end(), r.first, [](const Run& a, uintptr_t p) { return a.at < p; });
+                     x != runs_of.end() && x->at + x->bytes <= r.second; ++x)
+                    need(*x->l, (size_t) x->e);
                 auto it = std::upper_bound(tensors.begin(), tensors.end(), r.first + 4095,
                                            [](uintptr_t p, const Tensor& x) { return p < x.at; });
                 if (it == tensors.begin()) continue;
                 const Tensor& x = *std::prev(it);
                 const size_t e0 = r.first > x.at ? (r.first - x.at + 4095) / x.step : 0;
-                for (size_t e = e0; e < (size_t) g.n_expert && x.at + e * x.step + 4096 < r.second; ++e) {
-                    const size_t k = (size_t) x.l->il * g.n_expert + e;
-                    t.need = std::max(t.need, std::make_pair(e < x.l->bounced.size() ? x.l->bounced[e] : 0,
-                                                             k < hot.score.size() ? hot.score[k] : 0.0f));
-                }
+                for (size_t e = e0; e < (size_t) g.n_expert && x.at + e * x.step + 4096 < r.second; ++e) need(*x.l, e);
             }
             (t.net > 0 ? gain : room).push_back(t);
         }
