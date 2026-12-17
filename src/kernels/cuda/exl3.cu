@@ -2031,6 +2031,45 @@ __global__ void __launch_bounds__(kThreads) rows_rot_swiglu_cap_rot_f16_kernel(
     }
     chunk_store(h, sud, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
 }
+// maya-ik2's prompt experts: an expert's rows gathered from x16 by idx and rotated for gate and up at once
+// (gather_f16_16 + rows_rot_h16 x2's values) ...
+__global__ void __launch_bounds__(kThreads) rows_rot_h16_pair_idx_kernel(
+    const uint16_t* __restrict__ x16, int ldx, const int* __restrict__ idx, int nrows, int ncols,
+    const uint16_t* __restrict__ suh0, const uint16_t* __restrict__ suh1, uint16_t* __restrict__ out0,
+    uint16_t* __restrict__ out1) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    XinHalf xin;
+    xin.h = x16 + (size_t) idx[r] * ldx;
+    float v0[4], s0[4], v1[4], s1[4];
+    chunk_load(xin, suh0, b * kCols, lane, v0, s0);
+    chunk_load(xin, suh1, b * kCols, lane, v1, s1);
+    chunk_store(v0, s0, lane, reinterpret_cast<__half*>(out0) + (size_t) r * ncols + b * kCols);
+    chunk_store(v1, s1, lane, reinterpret_cast<__half*>(out1) + (size_t) r * ncols + b * kCols);
+}
+// ... and the down's rows rotated and added into the tokens' rows with their weights (rows_rot_out +
+// scatter_add_rows' values; each token at most once an expert, so no two rows collide)
+__global__ void __launch_bounds__(kThreads) rows_rot_out_scatter_kernel(
+    const float* __restrict__ y, int ldy, int nrows, int ncols, const uint16_t* __restrict__ svh,
+    const int* __restrict__ idx, const float* __restrict__ wr, float* __restrict__ out, int ldo) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    const int base = b * kCols + lane * 4;
+    const float* p = y + (size_t) r * ldy + base;
+    float v[4], sv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = p[i];
+    had128(v, lane);
+    load_h16_4(svh + base, sv);
+    const float wt = wr[r];
+    float* d = out + (size_t) idx[r] * ldo + base;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d[i] += wt * __fmul_rn(v[i], sv[i]);
+}
 // ... and its output rotation in place (block_out's arithmetic)
 __global__ void __launch_bounds__(kThreads) rows_rot_out_kernel(float* y, int ldy, int nrows, int ncols,
                                                                 const uint16_t* __restrict__ svh) {
@@ -4879,6 +4918,22 @@ void rows_rot_swiglu_cap_rot_f16(const float* gu, int ldg, int nrows, int nff, c
     rows_rot_swiglu_cap_rot_f16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
         gu, ldg, nrows, nff, sv_g, sv_u, su_d, sg, su, gcap, ucap, h16);
     launch_check("rows_rot_swiglu_cap_rot_f16");
+}
+void rows_rot_h16_pair_idx(const uint16_t* x16, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
+                           const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (ncols / kCols);
+    rows_rot_h16_pair_idx_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
+        x16, ldx, idx, nrows, ncols, suh0, suh1, out0, out1);
+    launch_check("rows_rot_h16_pair_idx");
+}
+void rows_rot_out_scatter(const float* y, int ldy, int nrows, int ncols, const uint16_t* svh, const int* idx,
+                          const float* wr, float* out, int ldo, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (ncols / kCols);
+    rows_rot_out_scatter_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
+        y, ldy, nrows, ncols, svh, idx, wr, out, ldo);
+    launch_check("rows_rot_out_scatter");
 }
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s) {
     if (nrows <= 0) return;

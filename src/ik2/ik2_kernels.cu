@@ -9054,6 +9054,20 @@ void exl3_pf_down_out(int ty, const uint8_t* blob, size_t off_down, float* y, in
     const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
     x3::rows_rot_out(y, C, n, C, d.svh, s);
 }
+bool exl3_pf_gu_in_idx(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
+                       int F, uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s) {
+    if (!is_exl3(ty)) return false;
+    const x3::Mat g = exl3_mat(ty, blob, C, F), u = exl3_mat(ty, blob + eb0, C, F);
+    x3::reconstruct_inner_rows(g, w16, s);
+    x3::reconstruct_inner_rows(u, w16 + (size_t) F * C, s);
+    x3::rows_rot_h16_pair_idx(x16, C, idx, n, C, g.suh, u.suh, xg, xu, s);
+    return true;
+}
+void exl3_pf_down_scatter(int ty, const uint8_t* blob, size_t off_down, const float* y, int n, int C, int F,
+                          const int* idx, const float* wr, float* out, cudaStream_t s) {
+    const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
+    x3::rows_rot_out_scatter(y, C, n, C, d.svh, idx, wr, out, C, s);
+}
 bool exl3_pf_gu_in_raw(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F,
                        uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s) {
     return exl3_pf_gu_in(ty, blob, eb0, x16, n, C, F, w16, xg, xu, s);
@@ -9078,6 +9092,10 @@ bool exl3_pf_down_in(int, const uint8_t*, size_t, const uint16_t*, int, int, int
 void exl3_pf_down_out(int, const uint8_t*, size_t, float*, int, int, int, cudaStream_t) {}
 bool exl3_pf_gu_in_raw(int, const uint8_t*, size_t, const uint16_t*, int, int, int, uint16_t*, uint16_t*, uint16_t*,
                        cudaStream_t) { return false; }
+bool exl3_pf_gu_in_idx(int, const uint8_t*, size_t, const uint16_t*, const int*, int, int, int, uint16_t*, uint16_t*,
+                       uint16_t*, cudaStream_t) { return false; }
+void exl3_pf_down_scatter(int, const uint8_t*, size_t, const float*, int, int, int, const int*, const float*, float*,
+                          cudaStream_t) {}
 bool exl3_pf_mid(int, int, const uint8_t*, size_t, size_t, const float*, int, int, int, const float*, const float*,
                  float, float, uint16_t*, uint16_t*, cudaStream_t) { return false; }
 #endif

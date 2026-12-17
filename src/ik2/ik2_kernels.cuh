@@ -736,6 +736,12 @@ void exl3_pf_down_out(int ty_down, const uint8_t* blob, size_t off_down, float* 
 bool exl3_pf_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu, int n,
                  int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* w16, uint16_t* xd,
                  cudaStream_t s);
+/// exl3_pf_gu_in from the rows x16[idx[r]] (the gather and both rotations in one pass)
+bool exl3_pf_gu_in_idx(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
+                       int F, uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s);
+/// exl3_pf_down_out with the rows then added into out[idx[r]] times wr[r]
+void exl3_pf_down_scatter(int ty_down, const uint8_t* blob, size_t off_down, const float* y, int n, int C, int F,
+                          const int* idx, const float* wr, float* out, cudaStream_t s);
 /// exl3_pf_gu_in's GEMMs' output left unrotated (exl3_pf_mid rotates it)
 bool exl3_pf_gu_in_raw(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F,
                        uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s);
