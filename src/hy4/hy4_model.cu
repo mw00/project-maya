@@ -32,6 +32,7 @@
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
 #include "hy4_snap.hpp"
+#include "hy4_chats.hpp"
 #include "hy4_spill.hpp"
 #include "../ds4/ds4_iq.cuh"
 #include "../ds4/ds4_lt.hpp"
@@ -465,7 +466,8 @@ struct Layer {
     std::vector<int> fpos;
     int *fgen = nullptr, *miss = nullptr, *hset = nullptr, *hdrop = nullptr, *hcount = nullptr, *mcount = nullptr;
     float* pooled = nullptr;     // the indexer's pooled keys [max_ctx / kpool][ix_dim]
-    float* ivg = nullptr;        // ... and each position's value | gate [ring][2 ix_dim]
+    float* ivg = nullptr;        // ... and each position's value | gate [ivr][2 ix_dim]
+    int ivr = 0;                 // its rows (the engine's ring; a later chat's: its own, hy4_chats.hpp)
     size_t bytes = 0;            // (the plan: its VRAM)
     // HY4_KV_GROW (Impl::grow_set): the latent cache and the VRAM experts in one allocation, the cache first - its
     // rows past the positions in use lend the room of grow_k more expert slots, just below `experts` (slots 0 ..
@@ -710,6 +712,7 @@ struct Model::Impl {
     // the trunk's final state of each position (ring rows of E: the MTP block's input a position later), and the MTP
     // block (Options::mtp) with its buffers on the head GPU
     float* hring = nullptr;
+    int hring_n = 0;             // (its rows: the bound chat's)
     Layer M;
     Mat out_draft;   // (the output head rounded to Q8_0 for the drafts' top token: half the bytes a draft step reads)
     float *mtp_in = nullptr, *mtp_cur = nullptr, *mtp_hin = nullptr, *mtp_out = nullptr, *mtp_top = nullptr;
@@ -2074,7 +2077,7 @@ struct Model::Impl {
         else
             b += ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
                  (size_t) ring * 2 * g.ix_dim * pool_b();
-        return b;
+        return b + chat_layer_bytes(il);   // (several chats: the later ones' caches of this layer)
     }
     size_t expert_bytes(int il) const {
         if (const Exl3Layer* x = pk.exl3.get(il)) return x->slot();   // (one copy from the slot's start, no padding inside)
@@ -2839,6 +2842,7 @@ struct Model::Impl {
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
                         (double) ring * g.n_embd * 4;   // (the states' ring)
         head_b += draft_plan_bytes();
+        head_b += (double) chat_head_bytes();   // (several chats: the later ones' states and picks)
         L.resize((size_t) g.n_layer);
         free_b[(size_t) main_gi] -= head_b;   // (the head and the MTP block on the main GPU)
         // the layers over the GPUs in order, each with `rho` of its routed experts in VRAM (the others on the CPU
@@ -4362,6 +4366,7 @@ struct Model::Impl {
     }
     bool caches(Layer& l, Gpu& gp, std::string& err) {
         VPart vpart(l.mtp ? kVDrafter : kVKv);
+        l.ivr = ring;
         if (l.swa) {
             l.ring = ring;
             if (!gp.alloc(l.kv, (size_t) ring * kv_rb() / 2, err)) return false;
@@ -4962,6 +4967,7 @@ struct Model::Impl {
             err = "--mtp and --dfly2: one drafter at a time (the MTP block, or the DFly2 drafter)";
             return false;
         }
+        if (err = chats_refused(o.chats); !err.empty()) return false;
         if (!pk.load(o.pack, err)) return false;
         if (pk.exl3_unchecked)
             info.push_back("WARNING - this pack does not know its model files' sizes and times (no sources.json): if one was "
@@ -4973,6 +4979,9 @@ struct Model::Impl {
         g = pk.g;
         if (o.max_ctx <= 0 || o.max_ctx > g.context) o.max_ctx = g.context;
         o.max_ctx = (o.max_ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool;
+        o.chats = std::max(1, o.chats);   // (a later chat's context: never above the first one's, the scratch is that one's)
+        if (o.chat_ctx <= 0 || o.chat_ctx > o.max_ctx) o.chat_ctx = o.max_ctx;
+        o.chat_ctx = std::min(o.max_ctx, (o.chat_ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool);
         if (o.kv_streaming < 0) {
             kv_auto_n = o.kv_resident > 0 ? o.kv_resident : 32768;
             o.kv_resident = 0;
@@ -5247,6 +5256,12 @@ struct Model::Impl {
             // plan with half of all the routed experts is kept without a look at the other
             std::string e1, df_why, mtp_why, last_line;
             bool ok1 = decide(e1, df_why, mtp_why);
+            // (several chats: only on the layout they run on.  Else the whole choice again for one chat, which then has
+            //  the others' room too)
+            if (o.chats > 1 && !chats_plan_why_not(ok1).empty()) {
+                o.chats = 1;
+                ok1 = decide(e1, df_why, mtp_why);
+            }
             auto held = [&] {
                 long long n = 0;
                 for (const Layer& l : L) n += l.n_res;
@@ -5570,6 +5585,7 @@ struct Model::Impl {
             !f32(hg, "output_hc_base.weight", hh_base, err, g.hc) || !f32(hg, "output_hc_scale.weight", hh_scale, err, 1) ||
             !hg.alloc(hg.logits, (size_t) W * g.n_vocab, err) || !hg.alloc(hring, (size_t) ring * g.n_embd, err))
             return false;
+        hring_n = ring;
         if (o.mtp && g.n_mtp > 0) {   // (after the head: its BF16 rounding is the MTP block's alone)
             VPart vpart(kVDrafter);
             const double tm = now_s();
@@ -5626,6 +5642,7 @@ struct Model::Impl {
             info.push_back(mtp_load_info(mtp_q8, mtp_kept, mtp_q4k, mtp_ge ? mtp_ge->type.c_str() : "", now_s() - tm));
         }
         if (o.dfly2 && !dfly_load(err)) return false;
+        if (!chats_alloc(err)) return false;
         if (g.n_mtp == 0 && !o.dfly2)   // (a set without the MTP block - the public release's layout: every token by the model itself)
             info.push_back(std::string("INFO no MTP draft block in this model's files: decoding without drafts") +
                            (o.mtp ? " (--mtp has nothing to load)" : ""));
@@ -6584,10 +6601,10 @@ struct Model::Impl {
                 k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, s);
                 ok2 = ok2 && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}},
                                       gp.ik, D, T);
-                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, s, kv_q8);
+                k::store_rows(gp.ivt, T, 2 * D, l.ivg, l.ivr, gp.pos, s, kv_q8);
                 const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                 if (g1 > g0)
-                    k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                    k::ix_pool(l.ivg, l.ivr, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
                                l.pooled, s, kv_q8, mr_of(gp));
             }
             if (!ok2) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
@@ -6677,11 +6694,11 @@ struct Model::Impl {
                                 D, T, ik_pre);
             dbg("indexer_gate", l.il, gp, gp.ivt, T, 2 * D, D, D);
             dbg("indexer_q", l.il, gp, gp.iq, T, (size_t) IH * D);
-            k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, kv_q8);
+            k::store_rows(gp.ivt, T, 2 * D, l.ivg, l.ivr, gp.pos, si, kv_q8);
             // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
             const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
             if (g1 > g0)
-                k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                k::ix_pool(l.ivg, l.ivr, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
                            l.pooled, si, kv_q8, mr_of(gp));
             ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
             dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
@@ -11540,7 +11557,7 @@ struct Model::Impl {
         conf.clear();
         if (!df.on || n <= 0 || pos < 1) return true;
         n = std::min(n, W - 1);
-        if (pos + n >= o.max_ctx) n = (int) std::max<int64_t>(0, o.max_ctx - pos - 1);
+        if (pos + n >= ctx_bound()) n = (int) std::max<int64_t>(0, ctx_bound() - pos - 1);
         const int64_t row = pos - 1 - df.snap_p0;
         if (n <= 0 || df.snap_p0 < 0 || row < 0 || row >= df.snap_T) return true;   // (no picks of pos - 1: no drafts)
         if (tok < 0 || tok >= g.n_vocab) {
@@ -11588,7 +11605,7 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t) h_pos[t] = (int) (pos + t);
         CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, s));
         // the trunk's state at pos - 1 into the first row
-        const float* hl = hring + (size_t) ((pos - 1) % ring) * E;
+        const float* hl = hring + (size_t) ((pos - 1) % hring_n) * E;
         k::rmsnorm(df.x, E, 1, E, df.enorm, g.eps, df.in, 2 * (size_t) E, s);
         k::rmsnorm(hl, E, 1, E, df.hnorm, g.eps, df.in + E, 2 * (size_t) E, s);
         bool ok = mm(hg, df.eh_proj, df.in, 2 * (size_t) E, 1, df.t, E);
@@ -12681,7 +12698,7 @@ struct Model::Impl {
         dbg("hc_head", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         k::rmsnorm(hg.hcur, E, T, E, out_norm, g.eps, hg.hcur, E, hg.s);
         dbg("result_norm", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
-        k::store_rows(hg.hcur, T, E, hring, ring, hg.pos, hg.s);
+        k::store_rows(hg.hcur, T, E, hring, hring_n, hg.pos, hg.s);
         if (want > 0 && head_tp) {   // (its rows of the head: the members' beside it - member_head)
             const int r0 = tp * head_rows, nr = g.n_vocab - r0;
             if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, (size_t) nr)) {
@@ -12743,6 +12760,8 @@ struct Model::Impl {
         }
         return true;
     }
+
+#include "hy4_chats_state.inc"
 
     // ------------------------------------------------------------ HY4_PP: pipelined prompt chunks
     // (docs/HY4_PP.md) A prompt of two chunks or more on a layer split over exactly two GPUs - the first one's layers
@@ -15094,8 +15113,8 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         err = "position " + std::to_string(pos0) + ": the sliding-window caches no longer hold the window before it";
         return false;
     }
-    if (pos0 + n > m->o.max_ctx) {
-        err = "the context is full (" + std::to_string(m->o.max_ctx) + " tokens)";
+    if (pos0 + n > m->ctx_bound()) {
+        err = "the context is full (" + std::to_string(m->ctx_bound()) + " tokens)";
         return false;
     }
     want = std::max(0, std::min(want, n));
@@ -15206,6 +15225,21 @@ bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d,
                   std::string& err, int base, float sure) {
     return m->df.on ? m->dfly_draft(tok, pos, n, floor, d, c, err) : m->draft(tok, pos, n, floor, d, c, err, base, sure);
 }
+bool Model::chat_bind(int chat, std::string& err) {
+    if (chat < 0 || chat >= std::max(1, m->o.chats)) {
+        err = "no chat " + std::to_string(chat);
+        return false;
+    }
+    m->ahead_drop();
+    if (!m->ahead_settle(err)) return false;
+    if (m->hot.on && !m->hot.quiet) m->hot_settle(m->end);
+    m->rk.p0 = -1;
+    m->chat_bind_all(chat);
+    return true;
+}
+int64_t Model::chat_ctx(int chat) const { return m->chat_ctx(chat); }
+int Model::chat_bound() const { return m->chats.bound[0] == m->chats.bound[1] ? m->chats.bound[0] : -1; }
+int Model::chats_room() const { return std::max(1, m->o.chats); }
 bool Model::has_mtp() const { return m->M.mtp; }
 bool Model::has_dfly2() const { return m->df.on; }
 int Model::pack_drafters() const {
@@ -15266,6 +15300,8 @@ std::string draft_key(const Options& o) {
                   o.kv_streaming, (long long) o.kv_resident, o.vision ? 1 : 0, split.c_str(), o.gpu_fetch.c_str(),
                   hot ? hot : "");
     d += buf;
+    if (o.chats > 1)   // (several chats: the later ones' caches - one chat's key stays as it was)
+        d += "|chats " + std::to_string(o.chats) + " ctx " + std::to_string(o.chat_ctx) + " ring " + std::to_string(o.chat_ring);
     return q4x_memo_key(d, o.cpu_threads);
 }
 int Model::late_check(bool loaded) {

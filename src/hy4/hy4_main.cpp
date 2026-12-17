@@ -107,6 +107,7 @@
 #include <thread>
 
 #include "hy4_answer.hpp"
+#include "hy4_chats.hpp"
 #include "hy4_inside.hpp"
 #include "hy4_free_wait.hpp"
 #include "hy4_kernels.cuh"
@@ -2263,6 +2264,9 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = next();
         else if (a == "--ids") ids_arg = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
+        // (tests: the later chats' room alone - --serve answers one request at a time, on --parallel's placement)
+        else if (a == "--chats") o.chats = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--chat-ctx") o.chat_ctx = std::atoll(next().c_str());
         else if (a == "--gpus") o.gpus = parse_list(next());
         else if (a == "--max-context") o.max_ctx = std::atoll(next().c_str());
         else if (a == "--snap-every") o.snap_every = std::max(0, std::atoi(next().c_str()));   // (restore points)
@@ -2395,6 +2399,10 @@ int main(int argc, char** argv) {
             }
             if (std::find(std::begin(drop1), std::end(drop1), x) == std::end(drop1)) child_args.push_back(x);
         }
+    }
+    if (const std::string why = hy4::chats_refused(o.chats); !why.empty()) {   // (before a drafting trial loads the model)
+        std::fprintf(stderr, "maya-hy4: %s\n", why.c_str());
+        return 2;
     }
     if ((drafting == "auto" || drafting == "on") && kld.empty() &&
         !pick_drafting(o, drafting, argv[0], child_args, err)) {

@@ -1619,6 +1619,8 @@
    "feature": "Several conversations at once (--parallel N, READY multi=, GEN rid=); batched rows per part; the server's MAYA_PAR_MAX; maya.py's parallel checks; INFO / STAT active, parallel",
    "covers": [
     "flag:--parallel",
+    "flag:--chats",
+    "flag:--chat-ctx",
     "key:active",
     "key:parallel",
     "gen:rid",

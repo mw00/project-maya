@@ -897,6 +897,10 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(hy4_answer_test PRIVATE include src/hy4 src/mm3)
   target_link_libraries(hy4_answer_test PRIVATE maya_spec)
   add_test(NAME hy4_answer_test COMMAND hy4_answer_test)
+  # --chats, how many conversations at most: no more than there are sets of Engram rows
+  add_executable(hy4_chats_max_test tests/hy4_chats_max_test.cpp)
+  target_include_directories(hy4_chats_max_test PRIVATE src/hy4)
+  add_test(NAME hy4_chats_max_test COMMAND hy4_chats_max_test)
   # maya-hy4's HY4_TP_FFN0_FAST: mode parsing and shared-expert overlap mutual-exclusion invariants (src/hy4/hy4_tp_ffn0.hpp;
   # no GPU)
   add_executable(hy4_tp_ffn0_test tests/hy4_tp_ffn0_test.cpp)

@@ -52,6 +52,9 @@ struct Options {
                                   // indexer's pool, at least the window) the sliding-window rings' rows before it kept
                                   // in pinned host memory, so a prompt that leaves the sequence where the rings no
                                   // longer reach reads from the last point before the split instead of from 0 (0: none)
+    int chats = 1;                // chats at once (hy4_chats.hpp; 1: one, nothing of it is allocated or used)
+    int64_t chat_ctx = 65536;     // ... the context of each after the first (its caches are VRAM experts have otherwise)
+    int chat_ring = 2048;         // ... and how far back its rings let it go without reading it again (ring_slack's)
     std::vector<int> layer_split; // the first layer of each GPU after the first (empty: fill each GPU in turn)
     int kv = -1;                  // the latent cache's rows: 0 F16, 1 8-bit (the latent int8 in blocks of 32 with F16
                                   // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), -1
@@ -130,6 +133,11 @@ public:
     /// (base >= 0: the drafts after the first `base` only while every draft so far has a probability of at least `sure`)
     bool draft(int tok, int64_t pos, int n, float floor, std::vector<int>& drafts, std::vector<float>& conf,
                std::string& err, int base = -1, float sure = 0.0f);
+    // Options::chats at once (hy4_chats.hpp): the chat every call here works on from now on - nothing in flight
+    bool chat_bind(int chat, std::string& err);
+    int64_t chat_ctx(int chat) const;        // (a chat's context)
+    int chat_bound() const;                  // (the chat whose caches forward() works on; -1: none whole)
+    int chats_room() const;                  // (the chats this load has caches for)
     bool has_mtp() const;
     /// The DFly2 drafter is loaded (Options::dfly2): draft() is then its pass - up to n tokens after `tok` from one
     /// pass over the trunk's caches (nothing to keep in step: a forward leaves it what it needs).  has_draft(): either
