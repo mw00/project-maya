@@ -5,6 +5,7 @@ folder; no GPU, no engine, no network.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
@@ -140,6 +141,24 @@ class Exl3Start(unittest.TestCase):
         cfg_path, = self.start("--experts", d)
         self.assertNotEqual(cfg_path, before)
         self.assertEqual(before.read_bytes(), was)
+
+    def test_the_speed_test(self):
+        """--bench with --experts is refused (it would measure another config), and the result line names the experts."""
+        d = self.put(T.model(lambda il, role: 2 if il == 1 else 2.5))
+        before = sorted(p.name for p in self.root.iterdir())
+        with self.assertRaises(SystemExit), patch("sys.stderr", new_callable=io.StringIO) as err, patch.object(maya, "bench") as bench:
+            self.start("--bench", "--experts", d)
+        bench.assert_not_called()
+        self.assertIn("first --experts FOLDER --no-start, then --bench --config", " ".join(err.getvalue().split()))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), before)
+        cfg = json.loads(self.start("--experts", d)[0].read_text())
+        self.assertEqual(maya.bench_model_name(cfg), f"hy4-flash Maya-S with EXL3 experts {d.name}, K 2 and 2.5")
+        maya.set_arg(cfg["args"], "--pack", self.dir / "gone")
+        self.assertEqual(maya.bench_model_name(cfg), f"hy4-flash Maya-S with EXL3 experts {d.name}")
+        self.assertNotIn("EXL3", maya.bench_model_name(json.loads(self.base.read_text())))
+        with patch.object(maya, "bench", return_value=0) as bench:                  # (the two commands it names)
+            self.start("--bench", "--config", self.start("--experts", d)[0])
+        bench.assert_called_once()
 
     def test_refused_and_nothing_written(self):
         good = self.put(T.model())

@@ -9526,8 +9526,19 @@ def bench_model_name(cfg: dict) -> str:
     """The model + size a result line names: the config's model and its quant (the pack's or file's folder name when
     the config has no installer record)."""
     q = (cfg.get("installer") or {}).get("quant")
+    a = [str(x) for x in cfg.get("args") or []]
+    exl3 = (cfg.get("installer") or {}).get("exl3") if config_family(cfg) == "hy4" else None
+    if exl3:                                           # (--experts: its pack is an index that says nothing of the model)
+        ks = set()
+        try:
+            for ln in (Path(flag_value(a, "--pack") or "") / "tensors.txt").read_text(encoding="utf-8").splitlines():
+                if ln.startswith("x "):                # (a layer's experts: `x <layer> <2 K> ...`)
+                    ks.add(int(ln.split()[2]) / 2)
+        except (OSError, ValueError, IndexError):
+            pass
+        q = f"{Q.tier('hy4', Q.config_key(cfg)) or Q.config_key(cfg) or '?'} with EXL3 experts {Path(str(exl3)).name}" + \
+            (", K " + " and ".join(f"{k:g}" for k in sorted(ks)) if ks else "")
     if not q:
-        a = [str(x) for x in cfg.get("args") or []]
         for k in ("--glm-pack", "--pack", "--model", "--gguf"):
             if k in a[:-1]:
                 p = Path(a[a.index(k) + 1])
@@ -17421,6 +17432,9 @@ def main() -> int:
              "pass a local file or folder path")
     if a.experts and (a.setup or a.check or a.model or a.model_dir or a.gguf_dir or a.rebuild or a.repack or a.download_model):
         ap.error("--experts starts a Hy4-Flash that is set up already: without --setup, --model and the other setup options")
+    if a.experts and a.bench:
+        ap.error("--bench measures a model that is set up: first --experts FOLDER --no-start, then --bench --config "
+                 "maya-hy4-flash-exl3-NAME.json (the config the first one names)")
     if a.config is not None:
         if a.bench_export and MBE.is_remote_path(a.config):
             fail(f"remote network paths are not supported for local benchmark export: {a.config}",
