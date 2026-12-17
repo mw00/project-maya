@@ -20,8 +20,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 # what the loop uses of hy4_main.cpp, taken word for word: a first line, and the line that ends it
 PARTS = [(r"std::vector<int> parse_ids\(", "}"), (r"bool parse_gen\(", "}"), (r"size_t shared_start\(", "}"),
-         (r"bool last_alone\(", "}"), (r"int serve_settings\(", "}")]
+         (r"struct SlotTurn \{", "};"), (r"struct Slots : SlotTurn \{", "};"), (r"bool last_alone\(", "}"),
+         (r"int serve_settings\(", "}")]
 CUDA = "#pragma once\ntypedef struct CUevent_st* cudaEvent_t;\ntypedef struct CUstream_st* cudaStream_t;\n"
+KEPT = {"MAYA_HY4_SLOT_KEEP": "1", "MAYA_HY4_SLOT_DIR": "none", "MAYA_HY4_SLOT_CAP": "8", "MAYA_HY4_SLOT_FREE_GB": "0"}
 WAIT = 60
 
 
@@ -268,17 +270,134 @@ class ServeChats(unittest.TestCase):
         self.assertEqual(e.waits[1], 0)
 
     def test_an_answer_gets_the_room_it_asks_for(self):
-        """The second conversation has 12,000 tokens: a chat in the first one stays there,
-        also where the second one has no room for all of an answer.  A client without a limit of its own (the context less the prompt and 8) goes where it fits."""
+        """The second conversation has 12,000 tokens: 2,000 and an answer of up to 11,000 go into the first one, if that is free
+        and its chat is kept.  A client without a limit of its own (the context less the prompt and 8) goes where it fits."""
         some = random.Random(10)
         a, b = ([some.randrange(8, 300) for _ in range(n)] for n in (3000, 2000))
-        for env, n, at in ({}, 11000, 1), ({}, 9000, 1), ({}, 100000 - 8 - 2000, 1):
-            with self.subTest(n=n):
+        for env, n, at in ((KEPT, 11000, 0), (KEPT, 9000, 1), (KEPT, 100000 - 8 - 2000, 1), ({}, 11000, 1)):
+            with self.subTest(kept=bool(env), n=n):
                 e = Engine(self.exe, env)
                 e.ask(1, a, 5, "temperature=0")
                 e.ask(2, b, n, "temperature=0", stop_after=3)
                 self.ends_well(e)
                 self.assertEqual(e.count(f"request 2 (conversation {at})"), 1)
+
+    # ---- kept conversations
+
+    def fresh(self, ids, n=30, keys="temperature=0"):
+        e = Engine(self.exe)
+        try:
+            return e.ask(1, ids, n, keys)
+        finally:
+            e.close()
+
+    def test_kept_conversations(self):
+        """7 chats of 3 turns for room for two: every answer as from an engine that has read nothing before."""
+        rnd = random.Random(4)
+        some = lambda n: [rnd.randrange(8, 300) for _ in range(n)]
+        start, turns, want = some(700), {}, {}
+        for c in range(7):
+            ids, keys = start + some(rnd.choice([600, 1500, 3000, 5000, 8000, 10500])), rnd.choice(["0", "0.9"])
+            cut = rnd.random() < .3   # (a client that leaves most of the answer out when it comes back)
+            for t in range(3):
+                ids = ids + some(rnd.choice([5, 60, 400]))
+                turns[c, t] = (ids, rnd.choice([3, 40, 120]), f"temperature={keys} seed={c * 100 + t + 1}")
+                want[c, t] = self.fresh(*turns[c, t])
+                ids = ids + (want[c, t][0][-2:] if cut else want[c, t][0])
+        order = [(c, t) for t in range(3) for c in range(7)]
+
+        def run(env, clients, stops=0.0):
+            e, pick = Engine(self.exe, env), random.Random(5)
+            stop = {k: pick.choice([0, 1, 2, 9]) for k in order if pick.random() < stops}
+            done, wrong = {k: threading.Event() for k in order}, []
+
+            def turn(i, k):
+                try:
+                    if k[1]:
+                        done[k[0], k[1] - 1].wait(WAIT)
+                    a = e.ask(1000 + i, *turns[k], stop_after=stop.get(k))
+                    if (a[0] != want[k][0][:len(a[0])]) if k in stop else a != want[k]:
+                        wrong.append((k, a[1:], len(a[0]), len(want[k][0])))
+                finally:
+                    done[k].set()
+
+            raised = side_by_side([lambda i=i, k=k: turn(i, k) for i, k in enumerate(order)], clients)
+            self.ends_well(e, raised)
+            self.assertEqual(wrong, [])
+            return sum(e.read()), e
+
+        unkept, _ = run({}, 1)
+        kept, e = run(KEPT, 1)
+        self.assertLess(kept, unkept * 2 // 3)
+        more = [("three clients", {}, 0), ("stops", {}, .4), ("stops while it saves", {"FAKE_SAVE_US": "20000"}, .5),
+                ("every third load stops half way", {"FAKE_LOADFAIL": "3"}, 0), ("room for 2", {"MAYA_HY4_SLOT_CAP": "2"}, 0)]
+        for name, env, stops in more:
+            with self.subTest(name):
+                _, e = run({**KEPT, **env}, 3, stops)
+                if "FAKE_LOADFAIL" in env:
+                    self.assertEqual(e.count(" 0 failed"), 0)
+        with self.subTest("a folder, and a new start that takes them back"), tempfile.TemporaryDirectory() as d:
+            run({**KEPT, "MAYA_HY4_SLOT_DIR": d, "MAYA_HY4_SLOT_CAP": "2"}, 3)
+            self.assertGreater(len(os.listdir(d)), 0)
+            run({**KEPT, "MAYA_HY4_SLOT_DIR": d}, 3)
+
+    def test_a_request_of_no_chat_takes_the_older_place(self):
+        """A short request that shares its first 100 tokens with a chat: they count as none, so it takes the conversation that
+        ran longest ago, the one of that chat or the other one, however long the chat is."""
+        some = random.Random(12)
+        long, b, c = ([some.randrange(8, 300) for _ in range(n)] for n in (2900, 30, 50))
+        for env, n, at in ((KEPT, 900, 0), (KEPT, 2900, 0), ({}, 2900, 0), (KEPT, 900, 1), (KEPT, 2900, 1), ({}, 2900, 1)):
+            with self.subTest(kept=bool(env), n=n, at=at):
+                a = long[:n]
+                e = Engine(self.exe, env)
+                ra = e.ask(1, a, 5, "temperature=0")
+                e.ask(2, b, 5, "temperature=0")
+                if at:   # (its next turn: now the other one is the older)
+                    e.ask(4, a + ra[0] + [11, 12], 5, "temperature=0")
+                e.ask(3, a[:100] + c, 5, "temperature=0")
+                self.ends_well(e)
+                self.assertEqual(e.count("request 1 (conversation 0)"), 1)
+                self.assertEqual(e.count("request 2 (conversation 1)"), 1)
+                self.assertEqual(e.count(f"request 3 (conversation {at})"), 1)
+
+    def test_a_chat_outgrows_the_second_conversation(self):
+        """It changes over to the first one and reads its new tokens only, with half of its last answer sent back too."""
+        rnd = random.Random(8)
+        some = lambda n: [rnd.randrange(8, 300) for _ in range(n)]
+        for part in (1, 2):
+            with self.subTest(part=part):
+                e = Engine(self.exe, {**KEPT, "FAKE_SAVE_US": "1000"})
+                a, b = some(11000), some(9000)
+                ra, rb = e.ask(1, a, 30, "temperature=0"), e.ask(2, b, 30, "temperature=0")
+                b2 = b + rb[0][:len(rb[0]) // part] + some(3500)
+                rb2 = e.ask(3, b2, 30, "temperature=0")
+                a2 = a + ra[0] + some(50)
+                ra2 = e.ask(4, a2, 30, "temperature=0")
+                self.ends_well(e)
+                self.assertEqual([ra, rb, rb2, ra2], [self.fresh(x) for x in (a, b, b2, a2)])
+                self.assertLess(max(e.read()[2:]), 3600)
+                self.assertEqual(e.count("for the other conversation"), 1)
+
+    def test_a_chat_comes_back_while_it_is_set_aside(self):
+        rnd = random.Random(9)
+        some = lambda n: [rnd.randrange(8, 300) for _ in range(n)]
+        for stop in (None, 0):   # (0: the third chat's STOP falls into that save)
+            with self.subTest(stop=stop):
+                e, out = Engine(self.exe, {**KEPT, "FAKE_SAVE_US": "300000"}), {}
+                a, b, c = some(3000), some(3000), some(3000)
+                ra, rb = e.ask(1, a, 30, "temperature=0"), e.ask(2, b, 30, "temperature=0")
+                a2, b2 = a + ra[0] + some(40), b + rb[0] + some(40)
+                third = threading.Thread(target=lambda: out.update(c=e.ask(3, c, 30, "temperature=0", stop)))
+                third.start()
+                third.join(.1)
+                ra2 = e.ask(4, a2, 30, "temperature=0")
+                third.join(WAIT)
+                rb2 = e.ask(5, b2, 30, "temperature=0")
+                self.ends_well(e)
+                self.assertEqual([ra2, rb2], [self.fresh(a2), self.fresh(b2)])
+                rc = self.fresh(c)
+                self.assertEqual(out["c"] if stop is None else out["c"][0], rc if stop is None else rc[0][:len(out["c"][0])])
+                self.assertLess(sorted(e.read()[2:])[-2], 80)
 
 
 if __name__ == "__main__":

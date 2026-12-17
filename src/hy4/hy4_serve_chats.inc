@@ -8,8 +8,11 @@
 // and not read yet (hy4::Answer::shown).  The windows are cut alike in both, so the same request gives the same tokens
 // either way as long as no expert moves.  Experts move when nobody else writes: after an answer, and inside one that is alone.
 //
-// Not here yet, each said in one line: pictures beside another conversation (the request waits until it is alone), kept
-// conversations (MAYA_HY4_SLOT_KEEP), and everything Model::chats_why_not names (then: one request at a time, serve()).
+// Kept conversations (MAYA_HY4_SLOT_KEEP) are one list for both: a request that does not go on with what its conversation
+// holds sets that aside and takes its own back.  Only a conversation nobody writes in is touched, and no stage runs meanwhile.
+//
+// Not here yet, each said in one line: pictures beside another conversation (the request waits until it is alone), and
+// everything Model::chats_why_not names (then: one request at a time, serve()).
 
 struct ChatGen {
     int rid = -1, chat = -1;
@@ -31,10 +34,11 @@ constexpr long long kCtxSlack = 8;     // (serve/server.py's CTX_SLACK: it asks 
 #define HY4_WAITS_EVERY 60.0
 #endif
 
-int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_chats) {
+int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_chats,
+                const std::string& pack) {
     serve_header(m, n_draft);
-    if (const char* e = std::getenv("MAYA_HY4_SLOT_KEEP"); e && *e && std::atoi(e) != 0)
-        std::printf("NOTE MAYA_HY4_SLOT_KEEP is off with --parallel %d: the conversations in the caches are the ones kept\n", n_chats);
+    Slots slots(m);
+    slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
     std::printf("NOTE --parallel %d: the first conversation may have %lld tokens, the other one %lld\n", n_chats,
                 (long long) m.chat_ctx(0), (long long) m.chat_ctx(1));
     std::printf("READY %lld stop multi=%d\n", (long long) m.max_ctx(), n_chats);
@@ -49,8 +53,9 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
     struct Conv {
         std::vector<int> state;        // the tokens in its caches, positions 0 ..
         std::vector<Held> held;        // the pictures in them
-        bool busy = false;
+        bool busy = false, dirty = false;   // (dirty: changed since it was taken back or set aside, Slots::put)
         unsigned long long used = 0;
+        SlotTurn turn;                 // (what Slots knows of it)
     };
     std::vector<Conv> conv((size_t) n_chats);
     std::vector<std::unique_ptr<ChatGen>> run;
@@ -62,6 +67,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
     std::vector<float> lg(V * (size_t) (n_draft + 1));
     Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
     unsigned long long counter = 0, clock = 0;
+    const int64_t ring0 = m.ring_rows();   // (the first conversation's: it is bound)
 
     // ---- what goes out.  One printf a line: while two write, the token lines come from the second stage's thread
     long long out_n = 0;               // (tokens since the engine was last idle, of all requests)
@@ -133,6 +139,29 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
         const std::vector<int>& ids = g.ans.r.ids;
         return shared_start(C.state, C.held, ids, asked_of(g), std::max<size_t>(1, ids.size()) - 1);
     };
+    // (MAYA_HY4_SLOT_KEEP) Slots set for conversation c: the later ones have shorter rings and no restore points
+    auto slots_of = [&](size_t c) {
+        static_cast<SlotTurn&>(slots) = conv[c].turn;
+        slots.rows = c > 0 ? m.chat_back((int) c) + 512 : ring0;
+        slots.points = c == 0;
+        slots.ctx = c > 0 ? m.chat_ctx((int) c) : 0;
+    };
+    // ... the request's tokens a kept one would bring into conversation c
+    auto kept_for = [&](const ChatGen& g, size_t c) {
+        size_t len = 0;
+        slots_of(c);
+        if (slots.on && g.ans.r.ids.size() > 1) (void) slots.find(g.ans.r.ids, asked_of(g), len);
+        return len;
+    };
+    // ... and those another free conversation would, set aside (a chat that has outgrown the second one's context): all of it, or
+    // all but a part of its last answer - stopped, or sent back otherwise - where the rings of both reach that far back
+    auto moves_to = [&](const ChatGen& g, size_t o, size_t c) -> size_t {
+        const size_t n = conv[o].state.size(), last = conv[o].turn.last;
+        if (!slots.on || o == c || conv[o].busy || n < slots.min_tokens || (int64_t) n > m.chat_ctx((int) c)) return 0;
+        const size_t from = shared(g, conv[o]);
+        const int64_t back = std::min(m.chat_back((int) o), m.chat_back((int) c)) - n_draft - 1;   // (dropped drafts cost rows too)
+        return from == n || (last > 1 && from + 1 >= last && (int64_t) (n - from) <= back) ? from : 0;
+    };
     // the tokens of it that conversation c can go on behind (further back than its rings, and without restore points: none)
     auto usable = [&](const ChatGen& g, size_t c) -> size_t {
         const size_t from = shared(g, conv[c]);
@@ -156,6 +185,10 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
             v[c].from = v[c].free ? usable(g, c) : 0;
             const long long most = (long long) g.ans.r.ids.size() + std::max(0LL, g.ans.r.max_new);
             v[c].whole = most <= m.chat_ctx((int) c) || most + kCtxSlack >= m.max_ctx();   // (no limit of its own: as it fits)
+            if (!v[c].free || !slots.on) continue;
+            v[c].kept = true;
+            v[c].back = kept_for(g, c);
+            for (size_t o = 0; o < conv.size(); ++o) v[c].back = std::max(v[c].back, moves_to(g, o, c));
         }
         return hy4::pick_chat(v);
     };
@@ -177,14 +210,41 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
         };
         size_t from = shared(g, C);
         std::vector<Held> asked = asked_of(g);
+        for (size_t o = 0; o < conv.size(); ++o) {   // (its chat is in the other conversation and goes on in this one)
+            if (const size_t n = moves_to(g, o, (size_t) c); n <= std::max(usable(g, (size_t) c), kept_for(g, (size_t) c)) || !bind((int) o, err)) continue;
+            slots_of(o);
+            slots.moving = true;
+            slots.put(conv[o].state, conv[o].held, conv[o].dirty, " for the other conversation");
+            slots.moving = false;
+            conv[o].turn = slots;
+            if (conv[o].dirty) continue;   // (not saved)
+            conv[o].state.clear();
+            conv[o].held.clear();
+        }
         if (!bind(c, err)) return lost(err);
-        bool moved = false;
+        slots_of((size_t) c);
+        struct Turn {                  // (however this ends)
+            Slots& z;
+            SlotTurn& t;
+            ~Turn() { t = z; }
+        } turn{slots, C.turn};
+        if (slots.on && (C.state.empty() || from < C.state.size() || C.state.size() >= ids.size()))   // (as in serve())
+            slots.leave(C.state, C.held, C.dirty, ids, asked, from);
+        slots.begin();
+        bool moved = false, other = false;   // (other: the caches hold a kept conversation now, or none)
         if (from > 0 && !m.resumable((int64_t) from)) {   // (the windows before it gone: a restore point, else from 0)
             const int64_t at = m.restore(ids.data(), (int64_t) from, asked, err);
             if (at <= 0 && !err.empty()) std::fprintf(stderr, "maya hy4 serve: restore point: %s - read from 0\n", err.c_str());
             moved = at > 0 || !err.empty();
             from = at > 0 ? (size_t) at : 0;
             err.clear();
+        }
+        if (slots.on) {
+            bool none = false;
+            const size_t back = slots.take(ids, asked, from, C.state, C.held, C.dirty, none);
+            other = back > 0 || none;
+            if (other) from = back;
+            moved = moved || other;
         }
         if (moved) {
             C.state.resize(from);
@@ -197,6 +257,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
             if ((g.pics_in && !picture_rows(m, g.pics, ids, from, rows, err, &pic_keep, nullptr, &g.on.stop)) ||
                 !m.set_pictures(spans_of(m, g.pics), err) || g.on.stop.load()) {
                 // (no forward has run: the caches still hold what `state` says)
+                if (!other) slots.stay(C.state.size());
                 if (!err.empty()) say_err(g, err);
                 no_answer(g, now() * 1e3 - g.t0);
                 return false;
@@ -206,6 +267,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
             std::vector<Pic>().swap(g.pics);
             m.set_images(std::move(rows));
             m.snap_pictures(std::move(asked));
+            slots.last = ids.size();
         }
         // (the prompt's chunks as in serve(): all but the last token, pipelined where Model::forward does, then that one)
         const size_t K = (size_t) std::max(1, m.chunk()), body = ids.size() - from > 1 && last_alone() ? ids.size() - 1 : ids.size();
@@ -243,6 +305,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
         }
         m.reading(0, 0);
         if (pp_body) m.watch(nullptr, {});
+        if (!ok || C.state.size() != from) C.dirty = true;
         if (!ok) return lost(err);
         m.set_images({});
         g.t1 = now() * 1e3;
@@ -484,6 +547,16 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
             m.idle([&] { return in.waiting() || !waiting.empty(); });
             end_if_broken();
         }
+    }
+    if (slots.on && slots.files) {     // (QUIT: the conversations to the folder, as in serve())
+        std::string err;
+        for (size_t c = 0; c < conv.size(); ++c)
+            if (bind((int) c, err)) {
+                slots_of(c);
+                slots.put(conv[c].state, conv[c].held, conv[c].dirty, " as the engine ended");
+            }
+        bool none = false;
+        slots.finish({}, {}, none);
     }
     return 0;
 }

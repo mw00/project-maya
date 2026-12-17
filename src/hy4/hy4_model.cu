@@ -14963,13 +14963,15 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         return false;
     }
     const int64_t R = I.ring, back = std::max(I.g.n_swa, I.g.ix_kpool) - 1;
-    if (n == 0 || (int64_t) n > I.o.max_ctx || (int64_t) kp_ > (int64_t) n || (int64_t) kp_ > R ||
+    if (n == 0 || (int64_t) n > I.ctx_bound() || (int64_t) kp_ > (int64_t) n ||
         (int64_t) kp_ < std::min<int64_t>((int64_t) n, back + 1) || md > n) {
         err = "a slot this start's context or rings do not take";
         return false;
     }
-    keep = (int64_t) kp_;
-    if (bytes != slot_bytes((int64_t) n, keep)) {
+    // (its rings' rows: the last ones these rings hold - a later chat's, Options::chat_ring, are shorter)
+    keep = std::min((int64_t) kp_, R);
+    const size_t skip = (size_t) ((int64_t) kp_ - keep);
+    if (keep < std::min<int64_t>((int64_t) n, back + 1) || bytes != slot_bytes((int64_t) n, (int64_t) kp_)) {
         err = "a slot of the wrong size";
         return false;
     }
@@ -15062,14 +15064,14 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             cudaSetDevice(I.G[(size_t) l->gpu].dev);
             size_t src = off;
             if (l->swa) {
-                put_rows(l->kv, kvb, N - keep, keep, l->ring, src);
+                put_rows(l->kv, kvb, N - keep, keep, l->ring, src + skip * kvb);
             } else {
                 if (l->res > 0) stream_rows(l, src);
                 else put_rows(l->kv, kvb, 0, N, 0, src);
                 src += (size_t) N * kvb;
                 put_rows(l->pooled, D * pb, 0, N / (int64_t) kp, 0, src);
                 src += (size_t) (N / (int64_t) kp) * D * pb;
-                put_rows(l->ivg, 2 * D * pb, N - keep, keep, R, src);
+                put_rows(l->ivg, 2 * D * pb, N - keep, keep, R, src + skip * 2 * D * pb);
             }
         }
         off += (size_t) b;
@@ -15081,6 +15083,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         else
             copies.push_back(&I.L[(size_t) il]);
         layer(copies);
+        if (I.chat_break == kFaultLoad && il == I.g.n_layer / 2 && I.runner.broke++ == 0) ok = false;   // (tests: the first load stops half way)
     }
     if (I.M.mtp && ok) layer({&I.M});
     if (I.hring && ok) {
@@ -15088,7 +15091,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         if (!get(b) || off + b > bytes) ok = false;
         else {
             cudaSetDevice(I.G[(size_t) I.head_gpu].dev);
-            put_rows(I.hring, (size_t) I.g.n_embd * 4, N - keep, keep, R, off);
+            put_rows(I.hring, (size_t) I.g.n_embd * 4, N - keep, keep, R, off + skip * (size_t) I.g.n_embd * 4);
             off += (size_t) b;
         }
     }

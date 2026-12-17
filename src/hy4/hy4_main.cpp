@@ -671,7 +671,14 @@ size_t shared_start(const std::vector<int>& a, const std::vector<Held>& pics_a, 
 // MAYA_HY4_SLOT_MIN (1024) tokens on.  A slot keeps its rings' rows of its last MAYA_HY4_SLOT_RING (4096) positions:
 // it is taken back whole, or at a position that far back less the window (a history whose last answer was
 // rendered again).  MAYA_HY4_SLOT_KEEP=1 turns it on (MAYA_HY4_SLOT_DIR=none: in RAM only).
-struct Slots {
+// what Slots knows of the conversation in the caches (--parallel: one each, put in before a request)
+struct SlotTurn {
+    size_t last = 0;          // (the last prompt, when it was read whole; 0: not known ...
+    uint64_t old = 0;         //  ... the slot of an earlier state that it left inside that one's answer)
+    size_t last0 = 0;         // (last and old as they were before the request: Slots::begin(), stay())
+    uint64_t old0 = 0;
+};
+struct Slots : SlotTurn {
     struct Slot {
         std::vector<int> tokens;
         std::string path;                            // (empty: in RAM)
@@ -699,11 +706,12 @@ struct Slots {
     std::vector<Slot> list;
     uint64_t clock = 0, seq = 0;
     std::string id;   // (the model's slot identity, once)
-    size_t last = 0;          // (the caches' conversation: the last prompt, when it was read whole; 0: not known ...
-    uint64_t old = 0, no = 0; //  ... the slot of an earlier state that it left inside that one's answer; the last number)
+    uint64_t no = 0;          // (the last number)
     uint64_t safe = 0;        // (the slot the request goes on with: not dropped for the room of the one set aside)
-    size_t last0 = 0;         // (last and old as they were before the request: begin(), stay())
-    uint64_t old0 = 0;
+    int64_t rows = 0;         // (--parallel, of the conversation in question: its rings' rows, 0: the bound one's ...
+    int64_t ctx = 0;          //  ... its context, 0: the engine's own ...
+    bool points = true;       //  ... and whether it has restore points)
+    bool moving = false;      // (put: take removes a kept one right after, so one more than the cap may stay until then)
 
     explicit Slots(hy4::Model& model) : m(model) {}
 
@@ -870,7 +878,7 @@ struct Slots {
     }
     // the conversations RAM may hold: in RAM only one more while the request goes on with a kept one - that one's place is
     // free once the caches have it (take())
-    size_t places() const { return (size_t) cap + (safe && !files ? 1 : 0); }
+    size_t places() const { return (size_t) cap + ((safe || moving) && !files ? 1 : 0); }
     // (RAM only) whether `need` more bytes fit within MAYA_HY4_SLOT_RAM_GB and beside MAYA_HY4_SLOT_FREE_GB of free RAM,
     // at least once the others are dropped
     bool fits(uint64_t need) const {
@@ -1006,7 +1014,13 @@ struct Slots {
 
     // the conversation in the caches set aside (it is a new state: changed since it was taken or saved)
     void put(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty, const char* why = "") {
-        if (!on || !dirty || state.size() < min_tokens) return;
+        if (!on || state.size() < min_tokens) return;
+        // (unchanged since it was kept, but the other conversation's may have pushed it out of the list since)
+        if (!dirty && std::any_of(list.begin(), list.end(), [&](const Slot& s) {
+                return s.tokens.size() >= state.size() && shared(s, state, held, state.size()) == state.size();
+            }))
+            return;
+        dirty = true;
         const double t0 = now();
         const int64_t n = (int64_t) state.size();
         const uint64_t need = files ? 0 : m.slot_bytes(n, std::min({ring_keep, n, m.ring_rows()})) + m.snap_copies_bytes(n);
@@ -1074,20 +1088,22 @@ struct Slots {
     // states must not push the other conversations out.  One left before its last prompt's end is another branch
     size_t find(const std::vector<int>& ids, const std::vector<Held>& want, size_t& len, uint64_t* parent = nullptr) const {
         const int64_t back = 511;   // (the window a forward reads before it: Model::resumable's)
+        const int64_t ring = rows > 0 ? rows : m.ring_rows();   // (slot_load takes no more of a kept one's)
         size_t best = list.size(), kin = 0;
         for (size_t i = 0; i < list.size(); ++i) {
             const Slot& s = list[i];
             const size_t n = s.tokens.size(), c = shared(s, ids, want, std::min(n, ids.size() - 1));
+            if (ctx > 0 && (int64_t) n > ctx) continue;
             const bool whole = c == n;
             if (parent && c > kin && (whole || (s.last > 0 && c + 1 >= s.last))) {
                 kin = c;
                 *parent = whole ? 0 : s.no;
             }
             size_t at = c;   // (where a forward can go on: c where its rings reach, else its latest restore point before c)
-            if (!whole && std::max<int64_t>(0, (int64_t) c - back) < (int64_t) n - s.keep) {
+            if (!whole && std::max<int64_t>(0, (int64_t) c - back) < (int64_t) n - std::min(s.keep, ring)) {
                 at = 0;
                 for (const hy4::SnapCopy& p : s.points)
-                    if (p.p.at <= (int64_t) c) at = std::max(at, (size_t) p.p.at);
+                    if (points && p.p.at <= (int64_t) c) at = std::max(at, (size_t) p.p.at);
             }
             if (at == 0 || at <= len) continue;
             best = i;
@@ -1172,7 +1188,7 @@ struct Slots {
         state = toks;
         held = s.pics;
         dirty = false;
-        m.snap_put_back(s.points);
+        if (points) m.snap_put_back(s.points);
         if (!m.resumable((int64_t) len) && m.restore(ids.data(), (int64_t) len, want, e) != (int64_t) len) {
             // (never: len is one of its restore points then - but the caches hold the slot now)
             note("a kept conversation's rings did not reach its shared start: read again from the start");
@@ -2444,7 +2460,7 @@ int main(int argc, char** argv) {
         const std::string why = m.chats_why_not();
         if (why.empty() && la.on && la.cap_max > 0)
             std::printf("NOTE --parallel %d: no copy drafts (--lookup), they are for one conversation at a time\n", parallel);
-        if (why.empty()) return serve_chats(m, eos, n_draft, floor, o.chats);
+        if (why.empty()) return serve_chats(m, eos, n_draft, floor, o.chats, o.pack);
         std::printf("NOTE --parallel %d is off, requests are answered one at a time: %s\n", o.chats, why.c_str());
         if (m.chats_room() > 1)   // (found only once the model was loaded: the plan had given it its room)
             std::printf("NOTE the second conversation's VRAM stays taken until a start without --parallel, fewer experts are in VRAM\n");

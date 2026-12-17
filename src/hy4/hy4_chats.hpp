@@ -33,6 +33,7 @@ enum ChatFault {
     kFaultStart = 4,       // the first run fails before it begins
     kFaultWindow = 5,      // the fifth window fails
     kFaultPinned = 8,      // no pinned memory for the windows
+    kFaultLoad = 9,        // the first load of a kept conversation stops half way
     kFaultRing = 11,       // the rows that dropped drafts wrote over are forgotten
 };
 
