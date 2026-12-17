@@ -115,8 +115,8 @@ struct Exl3Experts {
             const std::string w = "layer " + std::to_string(il);
             if (il < first || il >= n_layer) return bad(err, w + " has no routed experts");
             if ((l.k2 != 4 && l.k2 != 5 && l.k2 != 6) || l.cb != 2)
-                return bad(err, w + ": EXL3 at " + std::to_string(l.k2) + " half bits, codebook " + std::to_string(l.cb) +
-                                    " (maya-hy4 runs K 2, 2.5 and 3 with mul1)");
+                return bad(err, w + ": made at K " + std::to_string(l.k2 / 2) + (l.k2 % 2 ? ".5" : "") + ", codebook " +
+                                    std::to_string(l.cb) + ".  maya-hy4 runs EXL3 experts at K 2, 2.5 and 3, codebook 2 (mul1)");
             if (l.n_in != lat || l.n_out != ff || lat % 128 || ff % 128)
                 return bad(err, w + ": experts of " + std::to_string(l.n_in) + " x " + std::to_string(l.n_out) + ", not " +
                                     std::to_string(lat) + " x " + std::to_string(ff));
@@ -139,7 +139,7 @@ struct Exl3Experts {
                 if (f < 0) return bad(err, where(il, (int) e) + " is missing");
                 if ((size_t) f >= file_bytes.size() || l.bytes > file_bytes[(size_t) f] ||
                     l.off[e] > file_bytes[(size_t) f] - l.bytes)
-                    return bad(err, where(il, (int) e) + " is outside its file");
+                    return bad(err, where(il, (int) e) + " is outside its file (cut short, or not the file this pack was made from)");
                 used[f].emplace_back(l.off[e], l.off[e] + l.bytes);
             }
         }

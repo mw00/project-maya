@@ -107,7 +107,7 @@ int main() {
     fault("a file cut short", "outside its file", [](Made& m) { m.files[0] -= 1; });
     fault("an offset that wraps", "outside its file", [&](Made& m) { word(m.lines[1], 4, "18446744073709551615"); });
     fault("two experts at one place", "overlap in file", [&](Made& m) { word(m.lines[2], 4, "1002"); });
-    fault("K 3.5", "half bits", [&](Made& m) { word(m.lines[0], 2, "7"); });
+    fault("K 3.5", "made at K 3.5, codebook 2.", [&](Made& m) { word(m.lines[0], 2, "7"); });
     fault("another codebook", "codebook", [&](Made& m) { word(m.lines[0], 3, "1"); });
     fault("a higher K than the bytes hold", "overlap or leave", [&](Made& m) { word(m.lines[0], 2, "6"); });
     fault("a lower K than the bytes hold", "K too low", [&](Made& m) { word(m.lines[0], 2, "4"); });

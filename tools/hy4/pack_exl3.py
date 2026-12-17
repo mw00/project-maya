@@ -32,6 +32,20 @@ COPIED = ("engram.bin", "hy4.txt")
 SOURCES = "sources.json"         # (maya.py's PACK_SOURCES: the files in tensors.txt's order)
 
 
+def plain(e: R.PackError, experts: pathlib.Path) -> R.PackError:
+    """The reader's list of tensors with one sentence before it that says what is wrong with the model as a whole."""
+    ks = sorted({m[1] for p in e.problems for m in [re.search(r"\.experts\..*\(K ([\d.]+)\), the kernels take", p)] if m}, key=float)
+    gone = sum(p.endswith(": missing") for p in e.problems)
+    if ks:
+        first = "%s: its routed experts are made at K %s. Maya runs K 2, 2.5 and 3" % (experts, ", ".join(ks))
+    elif gone > R.SHOWN:
+        first = ("%s: not a whole EXL3 model of Hy4-Flash, %d of the routed experts' tensors are missing. Another model, or "
+                 "a download that is not complete" % (experts, gone))
+    else:
+        return e
+    return R.PackError([first] + e.problems[:3] + (["... and %d more" % (len(e.problems) - 3)] if len(e.problems) > 3 else []))
+
+
 def expert_lines(m: R.Model, g: dict, first_file: int) -> tuple:
     """(the EXL3 files used, in their lines' order; the x and e lines)"""
     files, lines, bad = {}, [], []
@@ -111,11 +125,19 @@ def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> 
         raise R.PackError(["%s: inside the EXL3 model's folder, where nothing is written" % out])
     if out.exists():
         raise R.PackError(["%s: there already" % out])
+    if not (pack / "hy4.txt").is_file() or not (pack / "tensors.txt").is_file():
+        raise R.PackError(["%s: no Maya pack of Hy4-Flash there. Set the model up with Maya first (Maya-S): its pack is the "
+                           "folder maya-hy4 beside its GGUF files" % pack])
+    if not experts.is_dir():
+        raise R.PackError(["%s: no such folder" % experts])
     g = R.read_geometry(pack / "hy4.txt")
     old = (pack / "tensors.txt").read_text(encoding="utf-8").splitlines()
     stamps = gguf_stamps(pack, old)
     before = {f.name: stamp(f) for f in experts.glob("*.safetensors")}       # (before they are read: a later change shows)
-    m = R.read_experts(pack / "hy4.txt", experts)
+    try:
+        m = R.read_experts(pack / "hy4.txt", experts)
+    except R.PackError as e:
+        raise plain(e, experts) from None
     if any(x.split()[:1] in (["x"], ["e"]) for x in old):
         raise R.PackError(["%s: has EXL3 experts itself, a GGUF pack is expected" % pack])
     dropped, kept = [], []

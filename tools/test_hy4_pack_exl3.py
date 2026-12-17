@@ -103,7 +103,7 @@ class PackExl3(unittest.TestCase):
         self.assertEqual((r["k2"], r["experts"]), ([5], 24))
         self.assertIn("matrices at K 8", r["skipped"])
         self.out = self.out.with_name("other")
-        self.refused(self.put(T.model(lambda il, role: 4, dense=8)), "the kernels take K 2, 2.5, 3 here")
+        self.refused(self.put(T.model(lambda il, role: 4, dense=8)), "its routed experts are made at K 4. Maya runs K 2, 2.5 and 3\n")
 
     def test_lines_that_say_something_else_are_found(self):
         d = self.put(T.model())
@@ -135,6 +135,13 @@ class PackExl3(unittest.TestCase):
         self.refused(d, "has EXL3 experts itself")
         self.tensors()
         self.refused(d.rename(self.dir / "a b"), "a space in the path")
+
+    def test_refusals_in_plain_words(self):
+        t = T.model()
+        self.refused(self.put({k: v for k, v in t.items() if ".experts." not in k}), "not a whole EXL3 model of Hy4-Flash, 288 of")
+        self.refused(self.dir / "nowhere", "nowhere: no such folder")
+        (self.pack / "hy4.txt").unlink()
+        self.refused(self.put(t), "Set the model up with Maya first")
 
     def test_the_files_are_remembered(self):
         d = self.put(T.model())

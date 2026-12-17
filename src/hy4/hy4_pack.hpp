@@ -138,6 +138,7 @@ struct Pack {
             const uint8_t* m = mm3::os::map_file(p, sz, &mtime);
             if (m == nullptr) {
                 err = p + ": cannot open or map";
+                if (exl3.any()) err += ".  If the model was moved, make the pack again with tools/hy4/pack_exl3.py (it copies no weights)";
                 return false;
             }
             map[i] = m;

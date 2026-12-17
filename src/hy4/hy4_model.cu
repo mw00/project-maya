@@ -4217,7 +4217,7 @@ struct Model::Impl {
             }
             if (const Exl3Layer* x = l.mtp ? nullptr : pk.exl3.get(il)) {
                 if (N > 1 || l.hs_peer) {
-                    err = p + ": EXL3 experts run on whole layers only (no --tensor-parallel, no helper split)";
+                    err = p + ": EXL3 experts run on whole layers only: start without --tp (or with --tp 0) and without the helper split";
                     return false;
                 }
 #if HY4_EXL3_GPU
