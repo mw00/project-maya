@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 55 flags here, 54 in the plan.
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
-- docs/SETTINGS.md: 786 rows of its setting tables name a setting (ds4 245, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 679 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (679).
+- docs/SETTINGS.md: 787 rows of its setting tables name a setting (ds4 246, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 680 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (680).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 157, serve/server.py 20, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -659,7 +659,7 @@ Drafters with their own trained weights: DFlash / DFlash2 (maya), DSpark (ds4, m
 - Flags: `--dflash` (maya), `--dfly2` (hy4), `--draft` (ik2), `--dspark` (ds4, mm3), `--dspark-conf` (ds4, mm3), `--dspark-cost` (mm3)
 - INFO / STAT keys: `dflash` (maya), `dfly2` (hy4), `dspark` (mm3, hy4, ik2, ling)
 - GEN keys: `dspark_conf` (ds4, mm3, hy4), `dspark_cum` (ds4)
-- docs/SETTINGS.md: 33 rows: `--dflash`, `--dfly2`, `--dspark`, `--dspark-conf`, `--dspark-cost`, `DS4_DSPARK_LAZY`, `HY4_DRAFT_FILE, HY4_DRAFT_MEASURE`, `HY4_DRAFT_HEAD`, `HY4_DRAFT_PROF`, `HY4_TP_DRAFT_HEAD`, `IK2_DRAFT_COUPLE`, `IK2_DRAFT_CTX`, `IK2_DRAFT_GRAPH, IK2_DRAFT_FOLD, IK2_DRAFT_ATTN`, `IK2_DRAFT_KV`, `IK2_DRAFT_START, IK2_DRAFT_LEARN`, `IK2_DRAFT_VOCAB, IK2_DRAFT_VOCAB_N`, `IK2_SPEC_LOG`, `MAYA_DS4_DRAFT_COST`, `MAYA_DS4_DRAFT_DEV`, `MAYA_DS4_DRAFT_GPU`, `MAYA_DS4_DRAFT_SPREAD`, `MAYA_DS4_DRAFT_VRAM`, `MAYA_DS4_DSPARK_CUM`, `MAYA_DS4_MARKOV_Q8`, `MAYA_GLM_DFLASH_AHEAD`, `MAYA_GLM_DFLASH_FUSED`, `MAYA_GLM_DFLASH_GPU_STAGE`, `MAYA_GLM_DFLASH_GRAPH`, `MAYA_GLM_DFLASH_HEAD_SPLIT`, `MAYA_GLM_DFLASH_INJ_OVERLAP`, `MAYA_GLM_DFLASH_PRIO`, `MAYA_GLM_DFLASH_STATS, MAYA_GLM_DFLASH_PROF`, `MAYA_GLM_DFLASH_TL`
+- docs/SETTINGS.md: 34 rows: `--dflash`, `--dfly2`, `--dspark`, `--dspark-conf`, `--dspark-cost`, `DS4_DSPARK_LAZY`, `HY4_DRAFT_FILE, HY4_DRAFT_MEASURE`, `HY4_DRAFT_HEAD`, `HY4_DRAFT_PROF`, `HY4_TP_DRAFT_HEAD`, `IK2_DRAFT_COUPLE`, `IK2_DRAFT_CTX`, `IK2_DRAFT_GRAPH, IK2_DRAFT_FOLD, IK2_DRAFT_ATTN`, `IK2_DRAFT_KV`, `IK2_DRAFT_START, IK2_DRAFT_LEARN`, `IK2_DRAFT_VOCAB, IK2_DRAFT_VOCAB_N`, `IK2_SPEC_LOG`, `MAYA_DS4_DRAFT_COST`, `MAYA_DS4_DRAFT_DEV`, `MAYA_DS4_DRAFT_GPU`, `MAYA_DS4_DRAFT_MAX`, `MAYA_DS4_DRAFT_SPREAD`, `MAYA_DS4_DRAFT_VRAM`, `MAYA_DS4_DSPARK_CUM`, `MAYA_DS4_MARKOV_Q8`, `MAYA_GLM_DFLASH_AHEAD`, `MAYA_GLM_DFLASH_FUSED`, `MAYA_GLM_DFLASH_GPU_STAGE`, `MAYA_GLM_DFLASH_GRAPH`, `MAYA_GLM_DFLASH_HEAD_SPLIT`, `MAYA_GLM_DFLASH_INJ_OVERLAP`, `MAYA_GLM_DFLASH_PRIO`, `MAYA_GLM_DFLASH_STATS, MAYA_GLM_DFLASH_PROF`, `MAYA_GLM_DFLASH_TL`
 
 ### parallel
 
@@ -1739,6 +1739,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_LOOKUP_TRUST` | ds4 | lookup-drafting |
 | `MAYA_DS4_DRAFT_COST` | ds4 | other-drafters |
 | `DS4_DSPARK_LAZY` | ds4 | other-drafters |
+| `MAYA_DS4_DRAFT_MAX` | ds4 | other-drafters |
 | `--suffix-draft` | ds4 | lookup-drafting |
 
 #### DeepSeek: which way a prompt goes, and its buffers
