@@ -44,21 +44,33 @@ int main(int argc, char ** argv) {
         auto be = nc::make_cpu_backend(*m, co);
         const int32_t s = be->seq_new();
         std::vector<float> lg;
+        // NC_LAST=n: the rows of the last n inputs only (the ones before without logits)
+        const size_t last = std::getenv("NC_LAST") ? std::min(ids.size(), (size_t) std::atoi(std::getenv("NC_LAST")))
+                                                   : ids.size();
+        const size_t first = ids.size() - last;
+        if (first > 0) {
+            q4::append_options a0;
+            a0.logits = q4::logits_mode::none;
+            q4::seq_input i0;
+            i0.n = (int64_t) first;
+            i0.tokens = ids.data();
+            be->append(s, i0, a0);
+        }
         q4::append_options ao;
         ao.logits = q4::logits_mode::all;
         ao.logits_out = &lg;
         q4::seq_input in;
-        in.n = (int64_t) ids.size();
-        in.tokens = ids.data();
+        in.n = (int64_t) last;
+        in.tokens = ids.data() + first;
         be->append(s, in, ao);
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const int64_t nv = hp.n_vocab;
-        for (size_t r = 0; r < ids.size(); ++r) {
+        for (size_t r = 0; r < last; ++r) {
             const float * l = lg.data() + r * nv;
             std::vector<int> o((size_t) nv);
             std::iota(o.begin(), o.end(), 0);
             std::partial_sort(o.begin(), o.begin() + 8, o.end(), [&](int a, int b) { return l[a] > l[b]; });
-            std::printf("row %zu", r);
+            std::printf("row %zu", first + r);
             for (int k = 0; k < 8; ++k) std::printf(" %d:%.4f", o[k], l[o[k]]);
             std::printf("\n");
         }

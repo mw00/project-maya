@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <numeric>
 
@@ -610,6 +611,8 @@ class cpu_backend final : public q4::backend {
         matmul(l.gate_inp, sc.data(), T, logits.data(), NE);
         matmul(l.latent_down, sc.data(), T, lat.data(), D);
         vecf routed((size_t) (T * D), 0.0f);
+        // the routing of every input, then each picked expert once over the inputs that picked it
+        std::vector<std::vector<std::pair<int32_t, float>>> by_e((size_t) NE);  // expert -> (input, weight)
         for (int64_t t = 0; t < T; ++t) {
             vecf p((size_t) NE), sel((size_t) NE);
             for (int64_t e = 0; e < NE; ++e) {
@@ -631,17 +634,34 @@ class cpu_backend final : public q4::backend {
                 if (hp_.expert_norm) {
                     w /= wsum;
                 }
-                w *= hp_.expert_scale;
-                vecf u((size_t) F), o((size_t) D);
-                matmul(l.up_exps, lat.data() + t * D, 1, u.data(), F, e);
-                for (float & a : u) {
-                    a = act(a, hp_.relu_clamp);
-                }
-                matmul(l.down_exps, u.data(), 1, o.data(), D, e);
+                by_e[(size_t) e].push_back({(int32_t) t, w * hp_.expert_scale});
+            }
+        }
+        if (moe_hook_) {
+            moe_hook_(il, by_e);
+        }
+        for (int64_t e = 0; e < NE; ++e) {
+            const auto & us = by_e[(size_t) e];
+            if (us.empty()) {
+                continue;
+            }
+            const int64_t n = (int64_t) us.size();
+            vecf in((size_t) (n * D)), u((size_t) (n * F)), o((size_t) (n * D));
+            for (int64_t i = 0; i < n; ++i) {
+                std::copy(lat.begin() + us[i].first * D, lat.begin() + (us[i].first + 1) * D, in.begin() + i * D);
+            }
+            matmul(l.up_exps, in.data(), n, u.data(), F, e);
+            for (float & a : u) {
+                a = act(a, hp_.relu_clamp);
+            }
+            matmul(l.down_exps, u.data(), n, o.data(), D, e);
+            for (int64_t i = 0; i < n; ++i) {
                 for (int64_t j = 0; j < D; ++j) {
-                    routed[t * D + j] += w * o[j];
+                    routed[us[i].first * D + j] += us[i].second * o[i * D + j];
                 }
             }
+        }
+        for (int64_t t = 0; t < T; ++t) {
             rms_norm(routed.data() + t * D, routed.data() + t * D, D, hp_.rms_eps, sm.routed_norm.data());
         }
         vecf su((size_t) (T * F));
@@ -716,6 +736,7 @@ class cpu_backend final : public q4::backend {
     std::map<int32_t, seq>    seqs_;
     std::map<int32_t, rpoint> rps_;
     uint64_t                 fixed_ = 0, per_input_ = 0;
+    std::function<void(uint32_t, const std::vector<std::vector<std::pair<int32_t, float>>> &)> moe_hook_;
 };
 
 }  // namespace
