@@ -2,7 +2,7 @@
  "_": "DeepSeek-V4.1-Flash-1214 Maya GGUFs for maya-ds4 (peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF): 5-shard split (3 model shards + 2 Q6_K n-gram table shards from Maya's own repo), 2-bit DSpark drafter (IQ2_XXS experts, Q8_0 dense), and BF16 vision tower. Run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload to fill revision, sizes, and sha256.",
  "name": "DeepSeek-V4.1-Flash-1214",
  "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
- "revision": "af3e71e8120a88709a64417421ca52f06da39882",
+ "revision": "44a69fda788a7faacb54b71e49fdbe35244bcbaa",
  "license": "MIT",
  "quants": {
   "Maya-XS": {
@@ -11,7 +11,7 @@
    "files": {
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf": [
      47592530496,
-     "f563b570cbb5d140608b58e0fdcda1c3925c160e898da80ee5ee400e8f1eea76"
+     "ed566685e50f25c854979ef00038eb2759f141a7c9803fbd32d1e3b9d8ace932"
     ],
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00002-of-00005.gguf": [
      47886741408,
@@ -28,6 +28,51 @@
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf": [
      80643503412,
      "f8312f9dbc60ce6442840e0dc6c3bb34c8d57b7d171d5fffc0e68a0a8d81f72c"
+    ]
+   },
+   "drafter": {
+    "about": "DeepSeek-V4.1-Flash-1214's drafter, its experts in IQ2_XXS, its dense weights Q8_0",
+    "json": "dspark-xs2.json",
+    "files": {
+     "dspark/dspark-xs2.bin": [
+      4251725568,
+      "eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b"
+     ],
+     "dspark/dspark-xs2.json": [
+      99146,
+      "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f"
+     ]
+    }
+   }
+  },
+  "Maya-S": {
+   "revision": "318f8d53de5c915e23bdbf1c9cb1d5e7336a256e",
+   "about": "experts in ~2.2 bits (IQ2_XXS), dense weights Q8_0, the Engram tables Q6_K (6-shard split from Maya's repo); with its own 2-bit DSpark drafter and BF16 vision tower",
+   "memory_gb": 154,
+   "files": {
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00006.gguf": [
+     47502366464,
+     "75cd5c01adbb889bb8c47654c4abadfa6db3cf59137e6f1f3a2220379f033b10"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00002-of-00006.gguf": [
+     47964269056,
+     "d02610e6190d5d9c3c5479d39f7d812904a994dd8e3d0d77e0d932f32f565bb0"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00003-of-00006.gguf": [
+     47955645344,
+     "6c7606e90bc4e247f4b432dbda2c15c9fe79d25720e229774e9e9621795708a3"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00004-of-00006.gguf": [
+     5893087808,
+     "3ba2b18527180c9205ef79946f184ad86cd5c3e9c2321e1e3acea43938a36405"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00005-of-00006.gguf": [
+     80641295472,
+     "8eed2ce41ba40ac28459bbecb7973ed6b4fb3973a1900cad31e9baa29eec3e71"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00006-of-00006.gguf": [
+     80643503412,
+     "98b00639b9d132890c37f01d899e9461d1fc5467e42601022d9840c19055ef2d"
     ]
    },
    "drafter": {

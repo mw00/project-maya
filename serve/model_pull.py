@@ -240,10 +240,11 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
         if fam == "deepseek" and key in Q.DS4_1214_QUANTS:
             ds1214 = _ds4_1214_download(key)
             if ds1214 is not None and _offered(fam, key, backend, ccs):
+                note = "reads pictures; ~149 GB of weights in memory" if key == "1214-maya-s" else "reads pictures"
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
-                            "note": "reads pictures", "installed": (fam, key) in have,
+                            "note": note, "installed": (fam, key) in have,
                             "size_gb": round(float(ds1214["download_gb"]), 1), "section": DS4_1214_SECTION,
-                            "recommended": True})   # (Maya's own: first in its section and recommended, always)
+                            "recommended": key == "1214-maya-xs"})
             continue
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                     "note": "experimental on Intel GPUs; text only" if backend == "intel" else "",

@@ -4433,12 +4433,23 @@ int main(int argc, char** argv) {
     if (suffix_draft > 0)
         lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);
     std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
-    if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
-        dc = std::make_unique<DraftCost>(m.verify_max());
-        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (opt-in; the "
-                             "same tokens)\n");
-    } else if (ds4_env("DS4_DRAFT_COST") != nullptr && std::atoi(ds4_env("DS4_DRAFT_COST")) != 0)
-        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
+    {
+        const char* v = ds4_env("DS4_DRAFT_COST");
+#if defined(MAYA_USE_HIP)
+        // Adaptive HIP default: enable when all experts are GPU-resident (ram == 0 && cpu == 0) so draft-length sizing
+        // cannot perturb CPU-lane vs GPU-slot promotions; explicit DS4_DRAFT_COST=0/1 always overrides.
+        const auto t_info = m.tiers();
+        const bool dc_on = v == nullptr || v[0] == '\0' ? (t_info.cpu == 0 && t_info.ram == 0) : (std::atoi(v) != 0);
+#else
+        const bool dc_on = v != nullptr && std::atoi(v) != 0;
+#endif
+        if (dc_on && m.draft_block() > 0) {
+            dc = std::make_unique<DraftCost>(m.verify_max());
+            std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (the "
+                                 "same tokens; DS4_DRAFT_COST=0: off)\n");
+        } else if (v != nullptr && std::atoi(v) != 0)
+            std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
+    }
     if (ds4_env("DS4_RHELPER_SERVE") != nullptr) {   // MAYA_MIXED_HELPER: a lead engine's experts, then the end
         if (!m.rhelper_serve(err)) {
             std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());

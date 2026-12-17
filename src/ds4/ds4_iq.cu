@@ -411,14 +411,28 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         //  starts 2 bytes past a word, inside the matrix's allocation as mv's check of its start - to 2 bytes past its
         //  end (qh's start); qh's to the scales.  The same bytes: the same bits)
         const uint32_t sh = 8u * (uint32_t) ((uintptr_t) ql & 3u);   // (ql and qh: both the block's alignment)
-        const uint32_t* la = (const uint32_t*) ((uintptr_t) ql & ~(uintptr_t) 3);
-        const uint32_t* ha = (const uint32_t*) ((uintptr_t) qh & ~(uintptr_t) 3);
+        const uint32_t* la = (const uint32_t*) (ql - ((uintptr_t) ql & 3u));
+        const uint32_t* ha = (const uint32_t*) (qh - ((uintptr_t) qh & 3u));
         uint32_t lw[9], hw[9];
+#if defined(__HIP_DEVICE_COMPILE__)
+        // On AMDGPU, global_load_b128 requires only 4-byte alignment; two b128 + one b32 per array cuts 18 scalar
+        // loads to 6 instructions while reading the exact same 9 words.
+        using u4_a4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+        const u4_a4 l0 = ((const u4_a4*) la)[0], l1 = ((const u4_a4*) la)[1];
+        const u4_a4 h0 = ((const u4_a4*) ha)[0], h1 = ((const u4_a4*) ha)[1];
+        lw[0] = l0.x; lw[1] = l0.y; lw[2] = l0.z; lw[3] = l0.w;
+        lw[4] = l1.x; lw[5] = l1.y; lw[6] = l1.z; lw[7] = l1.w;
+        lw[8] = la[8];
+        hw[0] = h0.x; hw[1] = h0.y; hw[2] = h0.z; hw[3] = h0.w;
+        hw[4] = h1.x; hw[5] = h1.y; hw[6] = h1.z; hw[7] = h1.w;
+        hw[8] = ha[8];
+#else
 #pragma unroll
         for (int t = 0; t < 9; ++t) {
             lw[t] = la[t];
             hw[t] = ha[t];
         }
+#endif
 #endif
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
@@ -580,6 +594,82 @@ __device__ __forceinline__ float sub_dot(const Sub& s, const int4& xa, const int
         v = fsub_no_fma(v, fadd_no_fma(fmul_no_fma(s.m0, (float) sl), fmul_no_fma(s.m1, (float) sh)));
     }
     return v;
+}
+
+// Q6_K unsigned-weight (0..63) decode + exact offset dot: dot(v - 32, x) = dot(v, x) - 32 * sum(x).
+// Eliminates the per-byte -32 sign extension in decode<kQ6_K> while keeping exact int32/fp32 bits.
+__device__ __forceinline__ void decode_q6k_u6(const uint8_t* __restrict__ row, int kb, Sub& s) {
+    const int ib = kb & 7;
+    const uint8_t* b = row + (size_t) (kb >> 3) * Ty<kQ6_K>::B;
+    const int hf = ib >> 2, qt = ib & 3;
+    const uint8_t* ql = b + 64 * hf + 32 * (qt & 1);
+    const uint8_t* qh = b + 128 + 32 * hf;
+    const int8_t* sc = (const int8_t*) (b + 192 + 8 * hf + 2 * qt);
+#if !defined(DS4_IQ_Q6_LD2)
+    const uint32_t sh = 8u * (uint32_t) ((uintptr_t) ql & 3u);
+    const uint32_t* la = (const uint32_t*) (ql - ((uintptr_t) ql & 3u));
+    const uint32_t* ha = (const uint32_t*) (qh - ((uintptr_t) qh & 3u));
+    const uint32_t lsh = (uint32_t) (4 * (qt >> 1));
+    const uint32_t hsh = (uint32_t) (2 * qt);
+    auto unpack4 = [&](uint32_t w0, uint32_t w1, uint32_t h0, uint32_t h1) -> int {
+        const uint32_t lo = (__funnelshift_r(w0, w1, sh) >> lsh) & 0x0f0f0f0fu;
+        const uint32_t hi = ((__funnelshift_r(h0, h1, sh) >> hsh) & 0x03030303u) << 4;
+        return (int) (lo | hi);
+    };
+#if defined(__HIP_DEVICE_COMPILE__)
+    using u4_a4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+    const u4_a4 l0 = ((const u4_a4*) la)[0], l1 = ((const u4_a4*) la)[1];
+    const u4_a4 h0 = ((const u4_a4*) ha)[0], h1 = ((const u4_a4*) ha)[1];
+    const uint32_t l8 = la[8], h8 = ha[8];
+    s.q[0] = unpack4(l0.x, l0.y, h0.x, h0.y);
+    s.q[1] = unpack4(l0.y, l0.z, h0.y, h0.z);
+    s.q[2] = unpack4(l0.z, l0.w, h0.z, h0.w);
+    s.q[3] = unpack4(l0.w, l1.x, h0.w, h1.x);
+    s.q[4] = unpack4(l1.x, l1.y, h1.x, h1.y);
+    s.q[5] = unpack4(l1.y, l1.z, h1.y, h1.z);
+    s.q[6] = unpack4(l1.z, l1.w, h1.z, h1.w);
+    s.q[7] = unpack4(l1.w, l8,   h1.w, h8);
+#else
+    uint32_t lw[9], hw[9];
+#pragma unroll
+    for (int t = 0; t < 9; ++t) {
+        lw[t] = la[t];
+        hw[t] = ha[t];
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t) s.q[t] = unpack4(lw[t], lw[t + 1], hw[t], hw[t + 1]);
+#endif
+#else
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const uint32_t v = ((ld2(ql + 4 * t) >> (4 * (qt >> 1))) & 0x0f0f0f0fu) |
+                           (((ld2(qh + 4 * t) >> (2 * qt)) & 0x03030303u) << 4);
+        s.q[t] = (int) v;
+    }
+#endif
+    s.s0 = sc[0];
+    s.s1 = sc[1];
+    s.d = h2f(b + 208);
+}
+
+__device__ __forceinline__ int q6k_neg32_sum16(const int4& x) {
+    int s = __dp4a(0x01010101, x.x, 0);
+    s = __dp4a(0x01010101, x.y, s);
+    s = __dp4a(0x01010101, x.z, s);
+    s = __dp4a(0x01010101, x.w, s);
+    return -(s << 5);
+}
+
+__device__ __forceinline__ float sub_dot_q6k_u6(const Sub& s, const int4& xa, const int4& xb, int neg32_lo, int neg32_hi) {
+    int lo = __dp4a(s.q[0], xa.x, neg32_lo);
+    lo = __dp4a(s.q[1], xa.y, lo);
+    lo = __dp4a(s.q[2], xa.z, lo);
+    lo = __dp4a(s.q[3], xa.w, lo);
+    int hi = __dp4a(s.q[4], xb.x, neg32_hi);
+    hi = __dp4a(s.q[5], xb.y, hi);
+    hi = __dp4a(s.q[6], xb.z, hi);
+    hi = __dp4a(s.q[7], xb.w, hi);
+    return fmul_no_fma(s.d, (float) (s.s0 * lo + s.s1 * hi));
 }
 
 // values [8 p, 8 p + 8) of sub-block kb, as F32 (the prompt sets' tiles): ggml's dequantize_row_* values
@@ -903,7 +993,7 @@ struct Ahead {
 // summed in the same order: every output keeps its bits, whatever the grid.  The smaller codebooks keep the full grid (a
 // block there loads little, and one of an empty group leaves at once).  CUDA's maya-ds4 only: HIP and maya-mm3's build
 // of this file (MAYA_DS4_IQ_ONLY) keep the full grids, and so do MiniMax's epilogues (EPI 1..3).
-#if defined(MAYA_USE_HIP) || defined(MAYA_DS4_IQ_ONLY)
+#if defined(MAYA_DS4_IQ_ONLY)
 #define DS4_IQ_PERSIST_BUILD 0
 #else
 #define DS4_IQ_PERSIST_BUILD 1
@@ -1057,7 +1147,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     constexpr int LPR = 32 / RW;
     constexpr bool CT = kCodes<T, PS>;
     static_assert(!PS || RP == 1, "a persistent item: one pass of rows");
-    static_assert(!PAIR || (!PS && RP == 1 && RW == 4), "PAIR runs RW=4 without PS or RP");
+    static_assert(!PAIR || (RP == 1 && RW == 4), "PAIR runs RW=4 without RP");
     __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
     __shared__ int es[NE];
     const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
@@ -1491,6 +1581,7 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
             if (r < nr) {
                 const uint8_t* w = b.w + (size_t) (row0 + r) * b.ld;
                 if constexpr (WIDE) decode_q8_wide(w, kb, sr[r]);
+                else if constexpr (T == kQ6_K) decode_q6k_u6(w, kb, sr[r]);
                 else decode<T>(w, kb, nullptr, sr[r]);
             }
 #pragma unroll
@@ -1499,9 +1590,16 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
                 const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
                 const int4 xa = xp[0], xb = xp[1];
                 const float xd = b.xd[(size_t) c * nsb + kb];
+                if constexpr (T == kQ6_K) {
+                    const int nlo = q6k_neg32_sum16(xa), nhi = q6k_neg32_sum16(xb);
 #pragma unroll
-                for (int r = 0; r < R; ++r)
-                    if (r < nr) acc[r][c] = fmaf(xd, sub_dot<T, kMinMV>(sr[r], xa, xb), acc[r][c]);
+                    for (int r = 0; r < R; ++r)
+                        if (r < nr) acc[r][c] = fmaf(xd, sub_dot_q6k_u6(sr[r], xa, xb, nlo, nhi), acc[r][c]);
+                } else {
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        if (r < nr) acc[r][c] = fmaf(xd, sub_dot<T, kMinMV>(sr[r], xa, xb), acc[r][c]);
+                }
             }
     }
     } else {
@@ -1538,17 +1636,68 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 
                 if (lane == 0) b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
             }
 }
+// 8 lanes/row (4 rows/warp) for Q6_K matrices where nsb = k/32 is divisible by 8 but not 32 (e.g., 40 or 72 sub-blocks,
+// where 32 lanes/row leaves 75% of lanes idle on the final pass). Keeps 4 static phase accumulators so
+// lanes_sum<4>((a0 + a2) + (a1 + a3)) reproduces the exact 32-lane warp_sum reduction tree bit for bit.
+template <int NC>
+__global__ void __launch_bounds__(kThreads, 3) mv_q6k_lpr8_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int lane32 = threadIdx.x & 31, lane = lane32 & 7;
+    const int row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * 4 + (lane32 >> 3);
+    if (row >= b.n) return;
+    const int nsb = b.k / 32;
+    const uint8_t* w = b.w + (size_t) row * b.ld;
+    float a0[NC], a1[NC], a2[NC], a3[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) a0[c] = a1[c] = a2[c] = a3[c] = 0.0f;
+    auto step = [&](int kb, float acc[NC]) {
+        Sub s;
+        decode_q6k_u6(w, kb, s);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                const int4 xa = xp[0], xb = xp[1];
+                acc[c] = fmaf(b.xd[(size_t) c * nsb + kb],
+                              sub_dot_q6k_u6(s, xa, xb, q6k_neg32_sum16(xa), q6k_neg32_sum16(xb)), acc[c]);
+            }
+    };
+    for (int kb0 = lane; kb0 < nsb; kb0 += 32) {
+        step(kb0, a0);
+        if (kb0 + 8 < nsb) step(kb0 + 8, a1);
+        if (kb0 + 16 < nsb) step(kb0 + 16, a2);
+        if (kb0 + 24 < nsb) step(kb0 + 24, a3);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c < b.ncol) {
+            const float v = lanes_sum<4>((a0[c] + a2[c]) + (a1[c] + a3[c]));
+            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+        }
+}
+static int dev_sm_count() {
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int n = known[dev].load(std::memory_order_relaxed);
+    if (n == 0) {
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+            (void) cudaGetLastError();
+            n = -1;
+        }
+        known[dev].store(n, std::memory_order_relaxed);
+    }
+    return n > 0 ? n : 0;
+}
 static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
     static const int env = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
     if (env == 1 || env == 2 || env == 4) return env;
-    static const int sms = [] {
-        int dev = 0, n = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return 0;
-        }
-        return n;
-    }();
+    const int sms = dev_sm_count();
     // (a V100, Hy4's attn_gate / attn_output / attn_q_b: 2 rows a warp 1.4-1.8x faster at 2-4 columns, the same at one,
     //  4 rows slower than 2 - fewer warps to hide the loads with)
     //  Q6_K of one column too where the rows number 8192 or more (mv_rows_kernel's 3 blocks an SM: attn_q_b 1024 -> 16384
@@ -1792,14 +1941,14 @@ constexpr int kLightMaxExp = 512;   // a set's experts at most (the scratch: kLi
 // ldx apart) -> int8 q[e kLightRows + i][k], scales d[..][k / 32]
 __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restrict__ xf, const uint16_t* __restrict__ xh,
                                                            const int* __restrict__ idx, int ldx, int k,
-                                                           const int* __restrict__ bounds, int row0,
+                                                           const int* __restrict__ bounds, int row0, int max_rows,
                                                            int8_t* __restrict__ q, float* __restrict__ d) {
     pdl_wait();
     pdl_trigger();
     const int e = blockIdx.y / kLightRows, i = blockIdx.y % kLightRows;
     const int rows = bounds[e + 1] - bounds[e];
     const int b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (i >= rows || rows > kLightRows || b * 32 >= k) return;
+    if (i >= rows || rows > max_rows || b * 32 >= k) return;
     const int lr = bounds[e] - row0 + i;
     const size_t at = (size_t) b * 32 + lane, qr = (size_t) blockIdx.y;
     const float v = xf != nullptr ? xf[(size_t) idx[lr] * ldx + at] : __half2float(__ushort_as_half(xh[(size_t) lr * ldx + at]));
@@ -2018,16 +2167,35 @@ const Iq1Var& iq1_var() {
 // unset: on for a device of compute capability 8.0 and up (measured about 2% slower on a V100); set_persist over it (tests)
 std::atomic<int> g_persist_set{-1};
 #if DS4_IQ_PERSIST_BUILD
-int persist_env() {   // -1: not set
+int persist_env() {   // -1: not set, -2: auto (per-device integrated / CU count)
     static const int v = [] {
         const char* e = std::getenv("MAYA_DS4_IQ_PERSIST");
         if (e == nullptr) e = std::getenv("DS4_IQ_PERSIST");
-        return e == nullptr ? -1 : (std::atoi(e) != 0 ? 1 : 0);
+        if (e == nullptr) return -1;
+        if (std::strcmp(e, "auto") == 0) return -2;
+        return std::atoi(e) != 0 ? 1 : 0;
     }();
     return v;
 }
-// the current device's default: compute capability 8.0 and up
+bool persist_dev_auto() {
+    static std::atomic<signed char> known[64];   // 0: not asked yet, 1: off, 2: on
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int integ = 0, sms = 0;
+        (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
+        (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        v = (integ != 0 || (sms > 0 && sms <= 60)) ? 2 : 1;
+        known[dev].store((signed char) v, std::memory_order_relaxed);
+    }
+    return v == 2;
+}
+// the current device's default: compute capability 8.0+ on CUDA; per-device integrated/small-CU auto on HIP
 bool persist_dev_default() {
+#if defined(MAYA_USE_HIP)
+    return persist_dev_auto();
+#else
     static std::atomic<signed char> known[64];   // 0: not asked yet, 1: off, 2: on
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
@@ -2042,6 +2210,7 @@ bool persist_dev_default() {
         known[dev].store((signed char) v, std::memory_order_relaxed);
     }
     return v == 2;
+#endif
 }
 #endif
 // the token kernels' persistent form: their plain variant (RP 1, no early loads - DS4_IQ_RP=4 / DS4_IQ_AHEAD=1 keep
@@ -2092,9 +2261,15 @@ static bool gu_pair() {
     static const bool on = !(std::getenv("MAYA_IQ_GU_PAIR") && std::getenv("MAYA_IQ_GU_PAIR")[0] == '0');
     return on;
 }
-// (down_kernel's PAIR form for the token windows' experts - opt-in: MAYA_IQ_DN_PAIR=1; off by default)
+// (down_kernel's PAIR form for the token windows' experts - default on on HIP with MAYA_IQ_DN_PAIR=0 off-switch; opt-in elsewhere)
 static bool dn_pair() {
-    static const bool on = parse_dn_pair_env(std::getenv("MAYA_IQ_DN_PAIR"));
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_IQ_DN_PAIR");
+#if defined(MAYA_USE_HIP)
+        if (v == nullptr || v[0] == '\0') return true;
+#endif
+        return parse_dn_pair_env(v);
+    }();
     return on;
 }
 template <int T, int NE, int EPI = 0>
@@ -2141,6 +2316,14 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, 0>)
         if (persist_plain<T>()) {
+            if constexpr (T == kIQ1_S && NE >= 1 && NE <= 8 && kDnRW == 2) {
+                if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
+                    constexpr auto KP = down_kernel<T, NE, 1, false, 4, true, true>;
+                    pdl_launch(KP, persist_blocks<KP>((long long) (grid.x / 2) * grid.y), kThreads, 0, s, a,
+                               (int) grid.y);
+                    return;
+                }
+            }
             constexpr auto K = down_kernel<T, NE, 1, false, kDnRW, true>;
             pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, (int) grid.y);
             return;
@@ -2158,7 +2341,8 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
     // (PAIR: 4 rows a warp, RW 2's bits - opt-in via MAYA_IQ_DN_PAIR=1 when n_ff's 32-value sub-blocks do not divide
     //  16 evenly, e.g. DS4's 2304 -> 72 sub-blocks: RW 2 ran 5 iterations with lanes 8-15 idle on the last, PAIR's
     //  8 lanes/row runs 9 full iterations)
-    if constexpr (dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S) && !kPersist<T, 0> && kDnRW == 2) {
+    if constexpr ((dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S) ||
+                   ((T == kIQ1_S || T == kIQ2_XXS) && NE > 1 && NE <= 8)) && kDnRW == 2) {
         if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
             pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);
@@ -2230,6 +2414,11 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
 #endif
 }
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+#if !defined(MAYA_DS4_IQ_ONLY)
+const int* mmq_host_bounds_ptr();
+#else
+inline const int* mmq_host_bounds_ptr() { return nullptr; }
+#endif
 #include "ds4_rdna_pf.inc"
 #endif
 
@@ -2298,19 +2487,34 @@ bool light_on() {   // MAYA_DS4_NO_LIGHT=1: every set through the GEMM tiles
     }();
     return on;
 }
+int light_max_rows(int max_rows = 0) {   // DS4_IQ_LIGHT_MAX=0|4|8|16 (default 16; DS4_PROMPT_FAST=1 -> 4 for large prompts)
+    static const int env_v = [] {
+        if (!light_on()) return 0;
+        const char* e = std::getenv("DS4_IQ_LIGHT_MAX");
+        if (e != nullptr && e[0] != '\0') {
+            const int n = std::atoi(e);
+            return n <= 0 ? 0 : n <= 4 ? 4 : n <= 8 ? 8 : kLightRows;
+        }
+        const char* pf = std::getenv("DS4_PROMPT_FAST");
+        return (pf != nullptr && std::atoi(pf) != 0) ? -1 : kLightRows;   // -1: adaptive 4 when max_rows >= 32
+    }();
+    if (env_v >= 0) return env_v;
+    return max_rows >= 32 ? 4 : kLightRows;
+}
 template <int T, bool GU, int EPI = 0>
 void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
+    const int cap = std::min(a.max_rows, light_max_rows(a.max_rows));
     const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + kWarps - 1) / kWarps), (unsigned) a.n_exp);
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
-        if (a.max_rows <= 4 && persist_on()) {   // (experts of a few rows: the codebook a block is then the cost)
+        if (cap <= 4 && persist_on()) {   // (experts of a few rows: the codebook a block is then the cost)
             constexpr auto K = light_kernel<T, 4, GU, EPI, true>;
             pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, b.q, b.d);
             return;
         }
 #endif
-    if (a.max_rows <= 4) pdl_launch(light_kernel<T, 4, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
-    else if (a.max_rows <= 8) pdl_launch(light_kernel<T, 8, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
+    if (cap <= 4) pdl_launch(light_kernel<T, 4, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
+    else if (cap <= 8) pdl_launch(light_kernel<T, 8, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
     else pdl_launch(light_kernel<T, kLightRows, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
 }
 // a set's gate and up of different types (SetArgs::tu): two passes, the gate's sums in graw between them
@@ -2325,9 +2529,31 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     if (gu && split_gu(a) && (a.graw == nullptr || a.tg == kMXFP4 || a.tu == kMXFP4)) return false;
     LightBuf* b = light_buf(s, K);
     if (b == nullptr) return false;
+    const int lmax = light_max_rows(a.max_rows);
+    if (lmax <= 0) return false;
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+    static const bool skip_empty = [] {
+        if (const char* e = std::getenv("DS4_LIGHT_SKIP"); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+        const char* pf = std::getenv("DS4_PROMPT_FAST");
+        return pf != nullptr && std::atoi(pf) != 0;
+    }();
+    if (skip_empty) {
+        if (const int* const hb = mmq_host_bounds_ptr(); hb != nullptr && a.n_exp > 0) {
+            bool any = false;
+            for (int e = 0; e < a.n_exp; ++e) {
+                const int ne = hb[e + 1] - hb[e];
+                if (ne > 0 && ne <= lmax) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) return true;
+        }
+    }
+#endif
     const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), (unsigned) (a.n_exp * kLightRows));
     pdl_launch(light_q8_kernel, gq, kThreads, 0, s, gu ? a.xf : nullptr, gu ? nullptr : a.xh, a.idx, a.ldx, K, a.bounds,
-               a.row0, b->q, b->d);
+               a.row0, lmax, b->q, b->d);
     if (gu && a.act != kActSwiglu) {   // (MiniMax's: one pass, or the gate's then the up's on the same int8 rows)
         if (!split_gu(a)) {
 #define LO_(T) launch_light<T, true, 1>(a, *b, s)
@@ -2493,17 +2719,104 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_k > 2048 && max_k <= 3072 && mv_reg_launch<3>(J, nj, max_c, s)) return;
         }
 #endif
+    if constexpr (T == kQ6_K) {
+        static const bool lpr8_on = [] {
+            const char* v = std::getenv("MAYA_IQ_Q6_LPR8");
+#if defined(MAYA_USE_HIP)
+            if (v == nullptr || v[0] == '\0') return true;   // default on on HIP (MAYA_IQ_Q6_LPR8=0: off)
+#endif
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (lpr8_on && max_c <= 6 && max_n >= kWarps * 4) {
+            bool ok = true;
+            for (int i = 0; ok && i < nj; ++i) {
+                const int nsb = J.j[i].k / 32;
+                ok = nsb >= 8 && (nsb & 7) == 0 && (nsb & 31) != 0;
+            }
+            if (ok) {
+                const dim3 g8((unsigned) ((max_n + kWarps * 4 - 1) / (kWarps * 4)), (unsigned) nj);
+                if (max_c <= 1) pdl_launch(mv_q6k_lpr8_kernel<1>, g8, kThreads, 0, s, J);
+                else if (max_c <= 2) pdl_launch(mv_q6k_lpr8_kernel<2>, g8, kThreads, 0, s, J);
+                else if (max_c <= 3) pdl_launch(mv_q6k_lpr8_kernel<3>, g8, kThreads, 0, s, J);
+                else if (max_c <= 4) pdl_launch(mv_q6k_lpr8_kernel<4>, g8, kThreads, 0, s, J);
+                else pdl_launch(mv_q6k_lpr8_kernel<6>, g8, kThreads, 0, s, J);
+                return;
+            }
+        }
+    }
     if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
         const int R = rows_a_warp(max_n, max_c, T == kQ6_K);
         const bool wd = T == kQ8_0 && wide;
-        bool hold56 = !(std::getenv("MAYA_IQ_MV_HOLD") && std::getenv("MAYA_IQ_MV_HOLD")[0] == '0');
+        static const int hold_mode_env = [] {
+            const char* v = std::getenv("MAYA_IQ_MV_HOLD");
+            if (v == nullptr || v[0] == '\0') return -1;
+            if (std::strcmp(v, "auto") == 0) return 3;
+            return std::atoi(v);
+        }();
+        int hold_mode = hold_mode_env;
+        if (hold_mode < 0) {
+#if defined(MAYA_USE_HIP)
+            // Adaptive HIP default: R=1 HOLD=true (mode 4) on integrated / <=60-CU GPUs; occupancy-checked auto (mode 3) on wider discrete GPUs.
+            static std::atomic<signed char> hm_dev[64];
+            int dev = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                int m = hm_dev[dev].load(std::memory_order_relaxed);
+                if (m == 0) {
+                    int integ = 0, sms = 0;
+                    (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
+                    (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+                    m = (integ != 0 || (sms > 0 && sms <= 60)) ? 4 : 3;
+                    hm_dev[dev].store((signed char) m, std::memory_order_relaxed);
+                }
+                hold_mode = m;
+            } else {
+                hold_mode = 3;
+            }
+#else
+            hold_mode = 1;
+#endif
+        }
+        bool hold56 = hold_mode == 1;
         for (int i = 0; hold56 && i < nj; ++i) hold56 = J.j[i].k > 4096 || J.j[i].k <= 1024;
+        auto hold_occ_wins = [](auto k_hold, auto k_nohold, std::atomic<signed char> (&cache)[64]) -> bool {
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+            int v = cache[dev].load(std::memory_order_relaxed);
+            if (v == 0) {
+                int oh = 0, on = 0;
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&oh, k_hold, kThreads, 0) != cudaSuccess ||
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&on, k_nohold, kThreads, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    v = 1;
+                } else {
+                    v = oh >= on ? 2 : 1;
+                }
+                cache[dev].store((signed char) v, std::memory_order_relaxed);
+            }
+            return v == 2;
+        };
 #define MR_(NC)                                                                                                         \
     {                                                                                                                   \
         const dim3 g2((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);                             \
-        if (R == 2 && T == kQ6_K && (NC == 5 || NC == 6) && hold56) {                                                 \
-            pdl_launch(mv_rows_kernel<T, NC, 2, false, true>, g2, kThreads, 0, s, J);                                  \
-            return;                                                                                                     \
+        if constexpr (T == kQ6_K && NC >= 1 && NC <= 6) {                                                               \
+            if (hold_mode == 4) {                                                                                       \
+                const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);                               \
+                pdl_launch(mv_rows_kernel<T, NC, 1, false, true>, g1, kThreads, 0, s, J);                               \
+                return;                                                                                                 \
+            }                                                                                                           \
+        }                                                                                                               \
+        if constexpr (T == kQ6_K && NC >= 1 && NC <= 6) {                                                               \
+            static std::atomic<signed char> occ_cache[64];                                                              \
+            const bool use_hold = R == 2 &&                                                                             \
+                                  (hold_mode == 2 ||                                                                    \
+                                   (hold_mode == 3 &&                                                                   \
+                                    hold_occ_wins(mv_rows_kernel<T, NC, 2, false, true>,                                \
+                                                  mv_rows_kernel<T, NC, 2, false, false>, occ_cache)) ||                \
+                                   ((NC == 5 || NC == 6) && hold56));                                                   \
+            if (use_hold) {                                                                                             \
+                pdl_launch(mv_rows_kernel<T, NC, 2, false, true>, g2, kThreads, 0, s, J);                               \
+                return;                                                                                                 \
+            }                                                                                                           \
         }                                                                                                               \
         if (R == 4) {                                                                                                   \
             if (wd) pdl_launch(mv_rows_kernel<T, NC, 4, true>, g2, kThreads, 0, s, J);                                 \
@@ -2521,6 +2834,19 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_c <= 4) MR_(4)
             if (max_c <= 6 && mv56()) MR_(6)
             if (max_c <= 8 && mv8()) MR_(8)
+        } else if constexpr (T == kQ6_K) {
+            // Even when a single-job or small-N Q6_K matrix keeps R=1 (e.g., wo_a[0..15], wq_a, wkv),
+            // HOLD=true with decode_q6k_u6 cuts VGPRs from ~110 -> ~49 (higher occupancy) and eliminates
+            // per-weight -32 sign extension with bit-identical results.
+            if ((hold_mode == 2 || hold_mode == 3 || hold_mode == 4) && max_c >= 1 && max_c <= 6) {
+                const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+                if (max_c <= 1) pdl_launch(mv_rows_kernel<T, 1, 1, false, true>, g1, kThreads, 0, s, J);
+                else if (max_c <= 2) pdl_launch(mv_rows_kernel<T, 2, 1, false, true>, g1, kThreads, 0, s, J);
+                else if (max_c <= 3) pdl_launch(mv_rows_kernel<T, 3, 1, false, true>, g1, kThreads, 0, s, J);
+                else if (max_c <= 4) pdl_launch(mv_rows_kernel<T, 4, 1, false, true>, g1, kThreads, 0, s, J);
+                else pdl_launch(mv_rows_kernel<T, 6, 1, false, true>, g1, kThreads, 0, s, J);
+                return;
+            }
         }
 #undef MR_
     }
@@ -2560,7 +2886,7 @@ bool mv_rows() {
     if (dev < 0 || dev >= 64) return false;
     if (known[dev] == 0) {
         cudaDeviceProp p;
-        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx1100", 7) == 0
+        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0
                          ? 1
                          : -1;
     }
@@ -2736,6 +3062,7 @@ bool persist_on() {
     const int t = g_persist_set.load(std::memory_order_relaxed);
     if (t >= 0) return t != 0;
     const int e = persist_env();
+    if (e == -2) return persist_dev_auto();
     return e >= 0 ? e != 0 : persist_dev_default();
 #endif
 }
@@ -2750,6 +3077,9 @@ void set_persist(int on) { g_persist_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, st
 namespace {
 thread_local int mmq_rows = 0;
 thread_local const int* mmq_host_bounds = nullptr;
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+const int* mmq_host_bounds_ptr() { return mmq_host_bounds; }
+#endif
 }
 MmqRowsScope::MmqRowsScope(int rows, const int* bounds)
     : previous_rows_(mmq_rows), previous_bounds_(mmq_host_bounds) {
@@ -3179,9 +3509,10 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s) {
     if (!k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % BN != 0) return false;
     if (split_gu(a) && a.graw == nullptr) return false;
     SetArgs t = a;
-    if (light_gate_up(a, s)) {   // the experts of a few rows; the tiles the others
-        if (a.max_rows <= kLightRows) return true;
-        t.skip_le = kLightRows;
+    const int lmax = light_max_rows(a.max_rows);
+    if (lmax > 0 && light_gate_up(a, s)) {   // the experts of a few rows; the tiles the others
+        if (a.max_rows <= lmax) return true;
+        t.skip_le = lmax;
     }
     const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) (a.n_ff / BN), (unsigned) a.n_exp);
     if (a.act != kActSwiglu) {   // MiniMax's swigluoai: one pass, or the gate's then the up's (graw between them)
@@ -3233,9 +3564,10 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
 #endif
     if (a.n_ff % block_values(a.td) != 0 || a.n_embd % BN != 0) return false;
     SetArgs t = a;
-    if (light_down(a, s)) {
-        if (a.max_rows <= kLightRows) return true;
-        t.skip_le = kLightRows;
+    const int lmax = light_max_rows(a.max_rows);
+    if (lmax > 0 && light_down(a, s)) {
+        if (a.max_rows <= lmax) return true;
+        t.skip_le = lmax;
     }
     const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) (a.n_embd / BN), (unsigned) a.n_exp);
 #define SD_(T) launch_set<T, false>(t, grid, s)

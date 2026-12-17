@@ -1712,10 +1712,11 @@ void test_devices() {
 // --bench-set [rows]: the prompt path's expert sets of the low-bit pairs a GGUF of DeepSeek-V4.1 uses (GSQ-RCO
 // IQ2_XXS: IQ1_M / IQ2_XXS / IQ2_XS) - 64 experts x rows each, random activations - their median time of 7, TFLOP/s and
 // an FNV-1a hash of the FP16 H and the F32 Y (the same hash: the same arithmetic)
-void bench_set(cudaStream_t s, int R) {
+void bench_set(cudaStream_t s, int R, bool iq1s = false) {
     using namespace gg::iq;
     const int D = 5120, F = 2304, NE = 64;
-    const std::pair<int, int> pairs[] = {{kIQ1_M, kIQ1_M}, {kIQ2_XXS, kIQ1_M}, {kIQ2_XXS, kIQ2_XXS}, {kIQ2_XS, kIQ2_XS}};
+    const std::pair<int, int> pairs[] = {{kIQ1_S, kIQ1_S}, {kIQ1_M, kIQ1_M}, {kIQ2_XXS, kIQ1_M},
+                                         {kIQ2_XXS, kIQ2_XXS}, {kIQ2_XS, kIQ2_XS}};
     cudaEvent_t a, b;
     cudaEventCreate(&a);
     cudaEventCreate(&b);
@@ -1730,9 +1731,19 @@ void bench_set(cudaStream_t s, int R) {
     for (int i = 0; i < NE * R; ++i) idx[i] = (int) (((long long) i * 7919) % (NE * R));   // (rows gathered out of order)
     int *db = dev(bounds), *di = dev(idx);
     float* xs = dev(x);
+    uint16_t* x16 = nullptr;
+    if (iq1s) {
+        std::vector<uint16_t> bits(x.size());
+        for (size_t i = 0; i < x.size(); ++i) {
+            const __half h = __float2half_rn(x[i]);
+            std::memcpy(&bits[i], &h, sizeof(h));
+        }
+        x16 = dev(bits);
+    }
     uint16_t* h16 = dev(std::vector<uint16_t>((size_t) NE * R * F));
     float* y = dev(std::vector<float>((size_t) NE * R * D));
     for (const auto& pr : pairs) {
+        if ((pr.first == kIQ1_S) != iq1s) continue;
         QExperts E = make_q(D, F, NE, pr.first, pr.second);
         x3::SetArgs sa;
         sa.wbase = E.dev;
@@ -1747,7 +1758,7 @@ void bench_set(cudaStream_t s, int R) {
         std::vector<float> gu_ms, dn_ms;
         for (int i = 0; i < 8; ++i) {
             cudaEventRecord(a, s);
-            gg::set_gate_up(sa, xs, D, di, h16, F, s);
+            gg::set_gate_up(sa, xs, D, di, h16, F, s, x16);
             cudaEventRecord(b, s);
             CU(cudaEventSynchronize(b));
             float ms = 0;
@@ -1778,6 +1789,7 @@ void bench_set(cudaStream_t s, int R) {
         cudaFree(E.dev);
     }
     cudaFree(db), cudaFree(di), cudaFree(xs), cudaFree(h16), cudaFree(y);
+    if (x16) cudaFree(x16);
 }
 
 void bench_q(cudaStream_t s, const char* only = nullptr) {
@@ -3695,6 +3707,12 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--bench-q") == 0) {   // [a type name's part: those pairs' token experts]
         bench_q(s, argc >= 3 ? argv[2] : nullptr);
         return 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench-iq1s") == 0) {
+        const int rows = argc >= 3 ? std::atoi(argv[2]) : 128;
+        if (rows <= 0 || rows > 4096) return 2;
+        bench_set(s, rows, true);
+        return g_fail ? 1 : 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench-set") == 0) {   // [rows a set expert, 128]
         bench_set(s, argc >= 3 ? std::atoi(argv[2]) : 128);

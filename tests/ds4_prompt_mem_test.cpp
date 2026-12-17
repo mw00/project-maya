@@ -199,6 +199,43 @@ int main() {
         CHECK(d::uma_cap_free_dedicated(10 * GiB, 4 * GiB, 8 * GiB, true, 96 * GiB, 90 * GiB) == 6 * GiB);
         CHECK(d::uma_cap_free_dedicated(3 * GiB, 4 * GiB, 8 * GiB, true, 96 * GiB, 90 * GiB) == 3 * GiB);
     }
+    {   // #918, #1774: copied-expert pin default off on Windows + NVIDIA + >1 GPU; explicit env overrides everywhere
+        using B = d::CopyPinBackend;
+        using R = d::CopyPinReason;
+        // Default (unset / empty): only Windows + NVIDIA + multi-GPU turns the pin off
+        for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+            auto r = d::copy_pin_decision(true, B::Nvidia, 2, unset);
+            CHECK(!r.pin && r.reason == R::DefaultOffWinMulti && d::copy_pin_skip_line(r) != nullptr);
+            r = d::copy_pin_decision(true, B::Nvidia, 4, unset);
+            CHECK(!r.pin && r.reason == R::DefaultOffWinMulti);
+            // Single-GPU Windows NVIDIA stays on
+            r = d::copy_pin_decision(true, B::Nvidia, 1, unset);
+            CHECK(r.pin && r.reason == R::DefaultOn && d::copy_pin_skip_line(r) == nullptr);
+            // Windows AMD and Intel stay on even with multiple GPUs
+            r = d::copy_pin_decision(true, B::Amd, 2, unset);
+            CHECK(r.pin && r.reason == R::DefaultOn);
+            r = d::copy_pin_decision(true, B::Intel, 2, unset);
+            CHECK(r.pin && r.reason == R::DefaultOn);
+            // Linux stays on across all backends and GPU counts
+            for (B be : {B::Nvidia, B::Amd, B::Intel}) {
+                for (int ng : {1, 2, 4, 8}) {
+                    r = d::copy_pin_decision(false, be, ng, unset);
+                    CHECK(r.pin && r.reason == R::DefaultOn && d::copy_pin_skip_line(r) == nullptr);
+                }
+            }
+        }
+        // Explicit DS4_COPY_PIN=1 forces pin ON everywhere, including Windows multi-GPU NVIDIA
+        for (bool win : {false, true}) {
+            for (B be : {B::Nvidia, B::Amd, B::Intel}) {
+                for (int ng : {1, 2, 4}) {
+                    auto on = d::copy_pin_decision(win, be, ng, "1");
+                    CHECK(on.pin && on.reason == R::EnvOn && d::copy_pin_skip_line(on) == nullptr);
+                    auto off = d::copy_pin_decision(win, be, ng, "0");
+                    CHECK(!off.pin && off.reason == R::EnvOff && d::copy_pin_skip_line(off) != nullptr);
+                }
+            }
+        }
+    }
     if (fails == 0) std::printf("ds4 prompt / memory rules: ok\n");
     return fails == 0 ? 0 : 1;
 }

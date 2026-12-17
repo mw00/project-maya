@@ -58,7 +58,7 @@ struct Finish {
     uint16_t* dst = nullptr;
     long long dst_stride = 0;
     int dst_f16 = 0;
-    int pad1_ = 0;
+    int dst_og = 0;   // >0: grouped [dst_og][T][vpp/dst_og] dst layout (f.vpp % dst_og == 0); else flat [T][vpp]
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
     // (DS4_DECODE_TRIM 2) non-null: the values written to x also rounded to int8 as gguf mv rounds a Q8_0 job's input
@@ -71,6 +71,8 @@ static_assert(sizeof(Finish) == 104, "Finish must have no implicit padding bytes
 /// a packed FP4 row's bytes (Finish::pdst): len / 2 of codes, a scale byte a group (quant 2: 16 values, quant 3: 32)
 constexpr size_t fp4_row_bytes(int len, int quant) { return (size_t) len / 2 + (size_t) len / (quant == 2 ? 16 : 32); }
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s);
+/// (DS4_Q_F16) in-place RoPE on the trailing rd FP16 values of each of n_vec vectors (len values apart, vpp per token).
+void rope_f16_inplace(uint16_t* x, int n_vec, int len, int rd, int pos, int vpp, const float* freqs, cudaStream_t s);
 
 /// Hyper-Connections, row t of each [T][..] array: mixes[t][m] = (h_flat . fn[m]) * rsqrt(mean(h_flat^2) + eps), then
 /// pre / post / comb as hc_split_sinkhorn (comb[t][j * hc + k], j the source stream, k the destination).  Strides: mixes
@@ -131,6 +133,9 @@ void project_out(float* y, const float* r, float scale, int dim, int T, cudaStre
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
 /// rsqrt(mean(h_row^2) + eps) - hc_mix's value up to the dots' summation order.
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);
+/// (DS4_HC_MIX_FUSED) fused chunk hc_mix + rms scale in one read of h (hcdim % 256 == 0, 1 <= n_mix <= 32).
+bool hc_mix_scale_chunk(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
+                        cudaStream_t s);
 
 /// y[t][r] = alpha * sum_k W[r][k] x[t][k], W F16 bits [n][k] (the indexer's weights_proj).
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s);
@@ -181,6 +186,10 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);
+/// (DS4_SH_F16) swiglu reading FP16 g/u and writing FP16 h directly (skips widen + rows_f16).
+void swiglu_f16_io(const uint16_t* g, const uint16_t* u, int n, float lim, uint16_t* h, cudaStream_t s);
+/// (DS4_GATE_GEMM) convert n BF16 weights to FP16 in place / staging for chunk GEMM routing.
+void bf16_to_f16(const uint16_t* src, uint16_t* dst, size_t n, cudaStream_t s);
 /// (DS4_DECODE_TRIM 1) swiglu, its stored values also rounded to int8 as gguf mv rounds a Q8_0 job's input: q [n],
 /// qd [n / 32], 32-blocks of the flat array (rows of k values, k % 32 == 0, are rows of q k apart).  n % 32 == 0
 /// (false, nothing launched, otherwise)
@@ -223,11 +232,17 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, bool tc = true);
-/// index_score over the rows of several conversations: the keys a row each (k_row[t], that conversation's own
-/// array; every row's when null), otherwise index_score's - the multi window's per-run chains one launch, each
-/// row's picks the per-run call's, bit for bit.  The tensor cores' kernel takes one base only: false when it is
-/// on (index_rows_ok tells beforehand), the caller its per-run calls
-bool index_score_rows(const float* q, const float* w, const void* const* k_row, int heads, int hd, int T, int n,
+/// index_score_rows' keys a row each: row t's conversation's own array.  Passed by value with the launch, so the
+/// caller may fill the next layer's at once (#1743: a pinned host array uploaded with cudaMemcpyAsync and filled again
+/// for the next layer before the copy ran gave a row another layer's keys)
+struct KeyRows {
+    const void* p[kWin];
+};
+/// index_score over the rows of several conversations: the keys a row each (k_rows.p[t]), otherwise index_score's -
+/// the multi window's per-run chains one launch, each row's picks the per-run call's, bit for bit.  The tensor
+/// cores' kernel takes one base only: false when it is on (index_rows_ok tells beforehand), the caller its per-run
+/// calls
+bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
                       cudaStream_t s, int kfmt = kKvFp4p);
 /// whether index_score_rows serves this device now (the tensor cores' kernel off): false, its caller falls back
@@ -281,7 +296,9 @@ struct AttnRows {
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
-                 const Finish* fin = nullptr, bool* fin_done = nullptr);
+                 const Finish* fin = nullptr, bool* fin_done = nullptr, const uint16_t* q16 = nullptr);
+/// Whether sparse_attn(kKvFp4, kAttnWmma) runs the RDNA WMMA kernel on the current device (accepts q16 and fused fin).
+bool sparse_attn_wmma_ready(int heads, int d);
 /// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets
 /// *fin_done; elsewhere *fin_done stays false and the caller runs finish)
 /// Whether sparse_attn (kKvFp4, heads_per_block 0) takes T queries through the few-queries path: the selected rows
