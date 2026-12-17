@@ -1,40 +1,149 @@
 // Project Maya - nemochonk
 //
-// maya-nemochonk: NemoChonk (Mistral 5 Nano / Flash) on Maya. For now the checks:
+// maya-nemochonk: NemoChonk (Mistral 5 Nano / Flash) on Maya.
+//   maya-nemochonk --serve --model M [--max-context N] [--reserve-gb G] [--cpu]
+//                                          the server's stdio protocol (docs/qwen4moe/PROTOCOL.md, q4_serve)
 //   maya-nemochonk --model M --ids 1,2,3   the top 8 logits of every row, as the llama.cpp oracle prints them
+//   maya-nemochonk --model M --ids ... --gpu --gen N   a speed run: the prompt, then N greedy tokens
 
 #include "nc_backend.h"
 #include "nc_model.h"
+#include "q4_serve.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <numeric>
 #include <string>
 #include <vector>
 
+static const char * k_usage =
+    "maya-nemochonk - the NemoChonk (Mistral 5 Nano) engine of Project Maya\n"
+    "usage: maya-nemochonk --serve --model <file.gguf> [options]   the server's stdio protocol\n"
+    "       maya-nemochonk --model <file.gguf> --ids 1,2,3 [--gpu] [--gen N]   checks and speed runs\n"
+    "  --model F, -m F, --gguf F   the GGUF\n"
+    "  --max-context N, --ctx N    the context (default 32768 with --serve, 8192 otherwise)\n"
+    "  --reserve-gb G              VRAM left free on the card (default 2.5)\n"
+    "  --slots N                   expert slots in VRAM at most (default: what fits)\n"
+    "  --cpu                       the CPU reference instead of the GPU (--serve); --threads N its threads\n"
+    "  --parallel N                accepted, 1 only (one conversation at a time)\n";
+
 int main(int argc, char ** argv) {
     std::string path, ids_s;
     int threads = 0;
-    bool gpu = false;
-    int64_t ctx = 8192, slots = 0, gen = 0;
+    bool gpu = false, serve = false, cpu = false;
+    int64_t ctx = 0, slots = 0, gen = 0;
+    double reserve_gb = -1.0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--model") path = next();
+        if (a == "--model" || a == "-m" || a == "--gguf") path = next();
         else if (a == "--ids") ids_s = next();
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--gpu") gpu = true;
-        else if (a == "--ctx") ctx = std::atoll(next().c_str());
+        else if (a == "--cpu") cpu = true;
+        else if (a == "--serve") serve = true;
+        else if (a == "--ctx" || a == "--max-context") ctx = std::atoll(next().c_str());
         else if (a == "--slots") slots = std::atoll(next().c_str());
         else if (a == "--gen") gen = std::atoll(next().c_str());
-        else { std::fprintf(stderr, "maya-nemochonk: unknown argument %s\n", a.c_str()); return 2; }
+        else if (a == "--reserve-gb") reserve_gb = std::atof(next().c_str());
+        else if (a == "--parallel") {
+            if (std::atoi(next().c_str()) > 1) {
+                std::fprintf(stderr, "maya-nemochonk: --parallel: one conversation at a time for now, 1 used\n");
+            }
+        } else if (a == "--vram-reserve-mib" || a == "--expert-cache" || a == "--kv-streaming" || a == "--kv-resident" ||
+                   a == "--dflash" || a == "--prefill" || a == "--layer-split" || a == "--gpus" || a == "--kv") {
+            // (a GLM engine's flags the Models page may write into a config it has no branch for: PROTOCOL.md 1.1)
+            const std::string v = next();
+            std::fprintf(stderr, "maya-nemochonk: %s %s: not this engine's flag, ignored\n", a.c_str(), v.c_str());
+        } else if (a == "--version") {
+            std::printf("maya-nemochonk %s\n", q4::engine_version());
+            return 0;
+        } else if (a == "--help" || a == "-h") {
+            std::printf("%s", k_usage);
+            return 0;
+        } else {
+            std::fprintf(stderr, "maya-nemochonk: unknown argument %s\n%s", a.c_str(), k_usage);
+            return 2;
+        }
     }
-    if (path.empty() || ids_s.empty()) {
-        std::fprintf(stderr, "usage: maya-nemochonk --model M.gguf --ids 1,2,3 [--threads N] [--gpu [--ctx N] [--slots N]]\n");
+    if (path.empty() || (ids_s.empty() && !serve)) {
+        std::fprintf(stderr, "%s", k_usage);
         return 2;
+    }
+    if (serve) {
+#if defined(NC_WITH_GPU)
+        gpu = !cpu;
+#else
+        gpu = false;
+#endif
+    }
+    if (ctx <= 0) {
+        ctx = serve ? 32768 : 8192;
+    }
+    if (serve) {
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+        try {
+            auto m = nc::model::load(path);
+            const nc::hparams & hp = m->hp();
+            std::fprintf(stderr, "maya-nemochonk: %s - %u layers, %u experts (%u used), vocab %u\n", hp.name.c_str(),
+                         hp.n_layer, hp.n_expert, hp.n_expert_used, hp.n_vocab);
+            std::unique_ptr<q4::backend> be;
+            std::string kv = "f32";
+            if (gpu) {
+#if defined(NC_WITH_GPU)
+                nc::gpu_options go;
+                go.n_ctx = ctx;
+                go.max_slots = slots;
+                if (reserve_gb >= 0.0) {
+                    go.vram_reserve = (uint64_t) (reserve_gb * 1073741824.0);
+                }
+                be = nc::make_gpu_backend(*m, go);
+                kv = "q8";
+#endif
+            } else {
+                nc::cpu_options co;
+                co.n_threads = threads;
+                co.n_ctx = ctx;
+                be = nc::make_cpu_backend(*m, co);
+            }
+            std::fprintf(stderr, "maya-nemochonk: %s\n", be->info().description.c_str());
+            std::vector<std::string> odd;
+            const q4::vocab_facts vf = q4::vocab_facts_of(m->file(), &odd);
+            std::vector<int32_t> ends;
+            for (const int32_t id : q4::default_end_ids(vf, &odd)) {
+                if (id >= 0 && (uint32_t) id < hp.n_vocab) {
+                    ends.push_back(id);
+                }
+            }
+            for (const std::string & n : odd) {
+                std::fprintf(stderr, "maya-nemochonk: %s\n", n.c_str());
+            }
+            q4::serve_options so;
+            so.arch = "mistral5";
+            so.kv = kv;
+            so.spec = "off";
+            so.path = gpu ? "vram+map" : "map";
+            so.n_ctx = std::min<int64_t>(ctx, be->info().n_ctx);
+            so.prefill_chunk = 1024;
+            so.end_ids = ends;
+            for (size_t i = 0; i < vf.tokens.size(); ++i) {
+                if (vf.tokens[i] == "[INST]") {
+                    so.turn_id = (int32_t) i;  // the user turn: restore points at the prompt's turns
+                    break;
+                }
+            }
+            const char * wd = std::getenv("MAYA_Q4_WATCHDOG_S");
+            so.watchdog_s = wd ? std::atof(wd) : 1800.0;
+            q4::serve_session sess(*be, so, std::cin, std::cout, std::cerr);
+            return sess.run();
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "maya-nemochonk: %s\n", e.what());
+            return 1;
+        }
     }
     try {
         const auto t0 = std::chrono::steady_clock::now();

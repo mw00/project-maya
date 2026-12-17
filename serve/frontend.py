@@ -60,6 +60,9 @@ class ChatTemplate:
         # Qwen4 (qwen4moe, tools/qwen4/chat_template.jinja): told apart first - the Qwen3.x heuristics below would claim
         # it, and their <think>\n rules do not hold for it.  Its prompt is its template's own (serve/qwen4moe_chat.py)
         self.qwen4 = qwen4moe_chat.is_qwen4_template(self.source)
+        # Mistral 5 (NemoChonk, maya-nemochonk): [INST] turns and the [MODEL_SETTINGS] effort block; an answer ends with
+        # </s>, its reasoning sits between [THINK] and [/THINK] (the pack's tokenizer reads them as nothing and </think>)
+        self.mistral = "[MODEL_SETTINGS]" in self.source and "[INST]" in self.source
         # GLM-5.x: the template knows reasoning_effort "low" and "high" only - anything else, an absent one included,
         # is "Max", its most verbose - and it always opens <think> (no enable_thinking).  The server's levels are
         # GLM's own (low / high / max, or thinking off: the think block closed the way the template writes a turn

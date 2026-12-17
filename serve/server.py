@@ -3549,7 +3549,10 @@ class Service:
                             # Hy4-flash with <｜hy_end:..｜> (and would start the next turn with <｜hy_start:..｜>)
                             (_special_ids("<｜hy_end%s｜>" % template.hy4_tag) +
                              _special_ids("<｜hy_start%s｜>" % template.hy4_tag)
-                             if getattr(template, "hy4", False) else []))
+                             if getattr(template, "hy4", False) else []) +
+                            # Mistral 5 (NemoChonk) with </s> - a special token in its vocabulary, and in others' too, so
+                            # by the template only
+                            (_special_ids("</s>") if getattr(template, "mistral", False) else []))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
