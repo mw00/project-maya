@@ -16,6 +16,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE), str(HERE / "hy4")]
 import maya  # noqa: E402
 import maya_quants as Q  # noqa: E402
+from serve import models as M  # noqa: E402
 import test_hy4_exl3_read as T  # noqa: E402
 import test_hy4_pack_exl3 as TP  # noqa: E402
 
@@ -59,7 +60,7 @@ class Exl3Start(unittest.TestCase):
     def test_one_command_then_the_usual_start(self):
         d, was = self.put(T.model()), self.base.read_bytes()
         cfg_path, = self.start("--experts", d)
-        cfg, out = json.loads(cfg_path.read_text()), self.dir / f"maya-hy4-exl3-{maya.hy4_exl3_name(self.dir, d)}"
+        cfg, out = json.loads(cfg_path.read_text()), self.root / "data" / "exl3" / f"maya-hy4-exl3-{d.name}"
         self.assertEqual(cfg_path.parent, self.root)
         self.assertEqual(cfg["args"], ["--pack", str(out), "--max-context", "65536", "--dfly2"])
         self.assertEqual((cfg["tokenizer"], cfg["port"], cfg["installer"]["exl3"]), (str(out / "tokenizer"), 8123, str(d)))
@@ -92,12 +93,60 @@ class Exl3Start(unittest.TestCase):
         self.assertEqual(self.start("--experts", a, "--no-start"), [])
         self.assertEqual((one, two, again), ("maya-hy4-flash-exl3-out.json", "maya-hy4-flash-exl3-k3-out.json", one))
 
+        packs = [json.loads((self.root / x).read_text())["args"][1] for x in (one, two)]
+        self.assertEqual([maya.pack_exl3_folder(pathlib.Path(x)) for x in packs], [str(a), str(b)])   # (side by side)
+
+    def test_the_model_folders_are_only_read(self):
+        d = self.put(T.model())
+        def there():
+            return sorted((str(p), p.stat().st_mtime_ns) for x in (self.dir, self.pack, d) for p in [x, *x.iterdir()] if p != self.root)
+        for x in (self.pack, d, self.dir):
+            x.chmod(0o555)
+            self.addCleanup(x.chmod, 0o755)
+        was = there()
+        cfg_path, = self.start("--experts", d)
+        self.assertEqual(there(), was)
+        pack = pathlib.Path(json.loads(cfg_path.read_text())["args"][1])
+        self.assertIsNone(maya.hy4_exl3_why_not(pack))
+        self.assertEqual(M.folder_size(pack), sum((self.dir / f).stat().st_size for f in ("a.gguf", "b.gguf")) +
+                         sum(f.stat().st_size for f in d.glob("*.safetensors")))          # (not the index's own few MB)
+
+    def test_an_index_from_before_beside_the_gguf_pack(self):
+        """It is left alone and its config goes on starting; --experts again: the index in data/exl3, the user's changes
+        kept, the old place told."""
+        d = self.put(T.model())
+        cfg_path, = self.start("--experts", d)
+        new = self.root / "data" / "exl3" / f"maya-hy4-exl3-{d.name}"
+        old = self.dir / new.name
+        new.rename(old)
+        cfg = json.loads(cfg_path.read_text())
+        maya.set_arg(cfg["args"], "--pack", old)
+        cfg["args"] += ["--parallel", "2"]
+        cfg_path.write_text(json.dumps(cfg))
+        self.assertIsNone(maya.hy4_exl3_why_not(old))
+        was = sorted((f.name, f.read_bytes()) for f in old.iterdir() if f.is_file())
+        with patch.object(maya, "ok") as told:
+            self.assertEqual(self.start("--experts", d), [cfg_path])
+        self.assertIn(str(old), " ".join(str(c) for c in told.call_args_list))
+        args = json.loads(cfg_path.read_text())["args"]
+        self.assertEqual((args[1], args[-2:]), (str(new), ["--parallel", "2"]))
+        self.assertEqual(sorted((f.name, f.read_bytes()) for f in old.iterdir() if f.is_file()), was)
+
+    def test_a_config_from_before_keeps_its_name(self):
+        d = self.put(T.model())
+        before = self.root / f"maya-hy4-flash-exl3-{d.name}.json"
+        before.write_text(json.dumps({"args": [], "installer": {"family": "hy4", "exl3": "/elsewhere/" + d.name}}))
+        was = before.read_bytes()
+        cfg_path, = self.start("--experts", d)
+        self.assertNotEqual(cfg_path, before)
+        self.assertEqual(before.read_bytes(), was)
+
     def test_refused_and_nothing_written(self):
         good = self.put(T.model())
         empty = self.dir / "empty"
         empty.mkdir()
         def here():
-            return sorted(p.name for p in [*self.root.iterdir(), *self.dir.glob("maya-hy4*")])
+            return sorted(p.name for p in [*self.root.glob("maya-*"), *self.root.glob("data/exl3/*"), *self.dir.glob("maya-hy4*")])
         before = here()
         with self.assertRaisesRegex(Refused, "no EXL3 model there"):
             self.start("--experts", empty)

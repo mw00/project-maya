@@ -14026,23 +14026,25 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
 
 
 def hy4_exl3_name(d: Path, folder: Path) -> str:
-    """A short name for an EXL3 folder's index in d: the folder's own, with its parent's before it where another EXL3
-    folder of that name has an index there already."""
+    """A short name for an EXL3 folder's index in d and its config: the folder's own, with its parent's before it where
+    another EXL3 folder of that name has an index or a config already."""
     import hashlib
     def word(s: str) -> str:
         return re.sub(r"[^a-z0-9.]+", "-", s.lower()).strip("-.") or "model"
     names = [word(folder.name), word(f"{folder.parent.name}-{folder.name}")]
     for n in names:
-        out = d / f"{HY4_PACK}-exl3-{n}"
-        if not out.exists() or pack_exl3_folder(out) == str(folder):
+        out, cfg = d / f"{HY4_PACK}-exl3-{n}", ROOT / f"maya-hy4-flash-exl3-{n}.json"
+        if (not out.exists() or pack_exl3_folder(out) == str(folder)) and \
+                (not cfg.exists() or (read_json(cfg).get("installer") or {}).get("exl3") == str(folder)):
             return n
     return f"{names[1]}-{hashlib.sha256(str(folder).encode()).hexdigest()[:8]}"
 
 
 def hy4_exl3_step(a, have: list) -> Path:
     """--experts FOLDER: Hy4-Flash with the routed experts of an EXL3 model (K 2, 2.5 or 3), everything else from the Maya
-    size set up here.  The index (tools/hy4/pack_exl3.py: seconds, nothing copied) goes beside that size's pack and is made
-    again every time; its config is that size's under a name of its own, and stays as the user changed it later."""
+    size set up here.  The index (tools/hy4/pack_exl3.py: seconds, nothing copied) goes into data/exl3 of this folder, so
+    both model folders are only read, and is made again every time; its config is that size's under a name of its own, and
+    stays as the user changed it later."""
     folder = Path(a.experts).expanduser().resolve()
     if not folder.is_dir() or not any(folder.glob("*.safetensors")):
         fail(f"--experts {folder}: no EXL3 model there (.safetensors files)", "give the folder that holds them")
@@ -14058,7 +14060,11 @@ def hy4_exl3_step(a, have: list) -> Path:
              f"run {ME} --setup --model {Q.setup_id('hy4', 'maya-s')}, then this again")
     if base.get("backend", "cuda") != "cuda":
         fail("EXL3 experts run on NVIDIA GPUs only (RTX 30 series on)", f"start {HY4} without --experts")
-    d = pack.parent
+    d = ROOT / "data" / "exl3"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass                                           # (said below)
     if not os.access(d, os.W_OK):
         fail(f"{d} is not writable: the index is written there")
     name = hy4_exl3_name(d, folder)
@@ -14096,6 +14102,9 @@ def hy4_exl3_step(a, have: list) -> Path:
         cfg["args"] = args
         cfg["log"] = str(cfg_path.with_suffix(".log"))
         cfg["installer"] = {**(cfg.get("installer") or {}), "exl3": str(folder), "written": time.strftime("%Y-%m-%d %H:%M")}
+    was = flag_value([str(x) for x in cfg["args"]], "--pack")
+    if was and Path(was) not in (out, pack) and pack_exl3_folder(Path(was)) == str(folder):
+        ok(f"the index made earlier is not used any more and can be deleted: {was}")
     set_arg(cfg["args"], "--pack", out)
     cfg["tokenizer"] = str(out / "tokenizer")
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")

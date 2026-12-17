@@ -1419,6 +1419,11 @@ def folder_size(pack: Path | None, cfg: dict | None = None) -> int | None:
     NemoChonk (whose shards live in Maya-L/ and vision/ subfolders), sums its GGUF shards and vision projector."""
     if pack is None and cfg is None:
         return None
+    try:                                               # (Hy4-Flash with EXL3 experts: its files lie in two other folders)
+        if pack is not None and json.loads((pack / "sources.json").read_text(encoding="utf-8")).get("exl3"):
+            return sum(p.stat().st_size for p in pack_reads(pack)) or None
+    except (OSError, ValueError, AttributeError):
+        pass
     total = 0
     seen: set = set()
     if pack is not None:

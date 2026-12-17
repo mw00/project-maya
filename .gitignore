@@ -68,6 +68,8 @@ build-vision.bat
 /data/hy4-cpu-lane.txt
 /data/hy4-cpu-lane.txt.new
 /data/vram-room.json
+# the indexes of --experts (maya.py)
+/data/exl3/
 # the nightly check and the saved answers: each machine's own (tools/maya_nightly.py, tools/maya_golden.py)
 /maya-nightly.json
 /maya-nightly-results.txt
