@@ -25615,31 +25615,99 @@ struct Model::Impl {
             for (size_t di = 0; di < devs.size(); ++di) members.push_back((int) di);
         } else
             members.push_back(head_dev);
+        struct CapRes {
+            cudaError_t begin_rc = cudaSuccess;
+            cudaError_t end_rc = cudaSuccess;
+            cudaGraph_t g = nullptr;
+            bool ran = false;
+        };
+        std::vector<CapRes> capres(devs.size());
+        static const bool fuse_cap = [] {
+            const char* v = ds4_env("MAYA_DS4_GRAPHS_FUSE");
+            return v != nullptr && std::strcmp(v, "capture") == 0;
+        }();
+        auto reset_capture_threads = [&]() {
+            if (par) {
+                for (int di : members) {
+                    workers[(size_t) di]->submit([this, di] {
+                        Dev& md = devs[(size_t) di];
+                        cudaSetDevice(md.id);
+                        (void) cudaGetLastError();
+                        (void) cudaStreamSynchronize(md.st);
+                        if (md.st2 != nullptr) (void) cudaStreamSynchronize(md.st2);
+                        (void) cudaGetLastError();
+                    });
+                }
+                for (auto& wk : workers) wk->wait();
+            } else {
+                Dev& hd = devs[(size_t) head_dev];
+                cudaSetDevice(hd.id);
+                (void) cudaGetLastError();
+                (void) cudaStreamSynchronize(hd.st);
+                if (hd.st2 != nullptr) (void) cudaStreamSynchronize(hd.st2);
+                (void) cudaGetLastError();
+            }
+        };
         // one member's traversal in the given mode, its stream captured or its journal filled.  Serial: this
         // thread.  Threads: the member's worker (its own thread the capture must begin and end on)
         auto traverse = [&](graphs::Mode mode, GraphWin& w, std::vector<std::string>& errs) {
+            if (mode == graphs::Mode::kCapture) capres.assign(devs.size(), CapRes());
             if (!par) {
                 Dev& hd = devs[(size_t) head_dev];
                 if (mode == graphs::Mode::kCapture) {
                     if (cudaStreamSynchronize(hd.st) != cudaSuccess ||
                         (hd.st2 != nullptr && cudaStreamSynchronize(hd.st2) != cudaSuccess)) {
-                        errs[0] = "the streams would not drain before a capture";
+                        errs[(size_t) head_dev] = "the streams would not drain before a capture";
                         return;
                     }
                 }
-                GraphMem& m = w.mem[0];
+                GraphMem& m = w.mem[(size_t) head_dev];
                 m.jr.clear();
                 graphs::t_journal = &m.jr;
                 graphs::t_mode = mode;
                 bool ok = true;
                 cudaGraph_t g = nullptr;
                 if (mode == graphs::Mode::kCapture) {
-                    ok = cudaStreamBeginCapture(hd.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
-                    if (ok) ok = forward_serial(p0, T, errs[0]);
-                    cudaStreamEndCapture(hd.st, &g);   // (unwinds a failed traversal too)
+                    CapRes& cr = capres[(size_t) head_dev];
+                    cr.ran = true;
+                    (void) cudaGetLastError();
+                    cr.begin_rc = cudaStreamBeginCapture(hd.st, cudaStreamCaptureModeThreadLocal);
+                    ok = cr.begin_rc == cudaSuccess;
+                    if (ok) {
+                        ok = forward_serial(p0, T, errs[(size_t) head_dev]);
+                        if (fuse_cap) (void) cudaStreamSynchronize(hd.st);
+                        cr.end_rc = cudaStreamEndCapture(hd.st, &g);   // (unwinds a failed traversal too)
+                        cr.g = g;
+                        if (hd.st2 != nullptr) {
+                            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                            if (cudaStreamIsCapturing(hd.st2, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+                                cudaGraph_t g2 = nullptr;
+                                (void) cudaStreamEndCapture(hd.st2, &g2);
+                                if (g2 != nullptr) cudaGraphDestroy(g2);
+                            }
+                        }
+                        if (cr.end_rc != cudaSuccess || g == nullptr) {
+                            if (errs[(size_t) head_dev].empty())
+                                errs[(size_t) head_dev] =
+                                    cr.end_rc != cudaSuccess
+                                        ? std::string("cudaStreamEndCapture: ") + cudaGetErrorString(cr.end_rc)
+                                        : "cudaStreamEndCapture returned no graph";
+                            ok = false;
+                        }
+                    } else {
+                        errs[(size_t) head_dev] =
+                            std::string("cudaStreamBeginCapture: ") + cudaGetErrorString(cr.begin_rc);
+                    }
+                    if (!ok) {
+                        if (errs[(size_t) head_dev].empty()) errs[(size_t) head_dev] = "capture failed";
+                        (void) cudaGetLastError();
+                        (void) cudaStreamSynchronize(hd.st);
+                        if (hd.st2 != nullptr) (void) cudaStreamSynchronize(hd.st2);
+                        (void) cudaGetLastError();
+                    }
                 } else
-                    ok = forward_serial(p0, T, errs[0]);
-                (void) ok;   // (a failed traversal says so in errs[0]; the callers decide on that)
+                    ok = forward_serial(p0, T, errs[(size_t) head_dev]);
+                (void) ok;   // (a failed traversal says so in errs; the callers decide on that)
                 graphs::t_mode = graphs::Mode::kEager;
                 graphs::t_journal = nullptr;
                 if (mode == graphs::Mode::kCapture) m.g = g;   // (a fill leaves the bucket's graph be)
@@ -25648,7 +25716,7 @@ struct Model::Impl {
             // the threads form: every member's worker traverses its own device
             for (int di : members) {
                 GraphMem& m = w.mem[(size_t) di];
-                workers[(size_t) di]->submit([this, di, p0, T, mode, &m, &errs] {
+                workers[(size_t) di]->submit([this, di, p0, T, mode, &m, &errs, &capres, &members] {
                     Dev& md = devs[(size_t) di];
                     cudaSetDevice(md.id);
                     std::string e;
@@ -25664,11 +25732,41 @@ struct Model::Impl {
                     graphs::t_mode = mode;
                     bool ok = true;
                     if (mode == graphs::Mode::kCapture) {
-                        if (cudaStreamBeginCapture(md.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        CapRes& cr = capres[(size_t) di];
+                        cr.ran = true;
+                        (void) cudaGetLastError();
+                        cr.begin_rc = cudaStreamBeginCapture(md.st, cudaStreamCaptureModeThreadLocal);
+                        if (cr.begin_rc == cudaSuccess) {
                             ok = run_dev(di, p0, T, wplan, e);
-                            cudaStreamEndCapture(md.st, &m.g);
-                        } else
+                            if (fuse_cap && di == members.front()) (void) cudaStreamSynchronize(md.st);
+                            cr.end_rc = cudaStreamEndCapture(md.st, &m.g);
+                            cr.g = m.g;
+                            if (md.st2 != nullptr) {
+                                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                                if (cudaStreamIsCapturing(md.st2, &cs) == cudaSuccess &&
+                                    cs != cudaStreamCaptureStatusNone) {
+                                    cudaGraph_t g2 = nullptr;
+                                    (void) cudaStreamEndCapture(md.st2, &g2);
+                                    if (g2 != nullptr) cudaGraphDestroy(g2);
+                                }
+                            }
+                            if (cr.end_rc != cudaSuccess || m.g == nullptr) {
+                                if (e.empty())
+                                    e = cr.end_rc != cudaSuccess
+                                            ? std::string("cudaStreamEndCapture: ") + cudaGetErrorString(cr.end_rc)
+                                            : "cudaStreamEndCapture returned no graph";
+                                ok = false;
+                            }
+                        } else {
+                            e = std::string("cudaStreamBeginCapture: ") + cudaGetErrorString(cr.begin_rc);
                             ok = false;
+                        }
+                        if (!ok) {
+                            (void) cudaGetLastError();
+                            (void) cudaStreamSynchronize(md.st);
+                            if (md.st2 != nullptr) (void) cudaStreamSynchronize(md.st2);
+                            (void) cudaGetLastError();
+                        }
                     } else
                         ok = run_dev(di, p0, T, wplan, e);
                     graphs::t_mode = graphs::Mode::kEager;
@@ -25755,7 +25853,7 @@ struct Model::Impl {
         // fed to the device, and the bend is un-bent before the recap's audit reads the journal)
         static const int fuse = [] {
             const char* v = ds4_env("MAYA_DS4_GRAPHS_FUSE");
-            return v != nullptr ? std::max(1, std::atoi(v)) : 0;
+            return v != nullptr && std::strcmp(v, "capture") != 0 ? std::max(1, std::atoi(v)) : 0;
         }();
         graphs::Entry* bent = nullptr;
         if (fuse > 0 && ++graphs_fuse_n >= (unsigned) fuse)
@@ -25869,8 +25967,12 @@ struct Model::Impl {
         std::vector<std::string> cerrs(devs.size());
         traverse(graphs::Mode::kCapture, gscratch, cerrs);
         bool cok = true;
-        for (const std::string& e : cerrs)
-            if (!e.empty()) cok = false;
+        for (int di : members) {
+            const CapRes& cr = capres[(size_t) di];
+            if (!cerrs[(size_t) di].empty() || !cr.ran || cr.begin_rc != cudaSuccess || cr.end_rc != cudaSuccess ||
+                cr.g == nullptr)
+                cok = false;
+        }
         auto scrap = [&]() {   // (the capture's graphs die in their member's own context, their journals released)
             for (GraphMem& sm : gscratch.mem) {
                 if (sm.g == nullptr && sm.x == nullptr) continue;
@@ -25880,20 +25982,30 @@ struct Model::Impl {
             }
             gscratch = GraphWin();
         };
+        if (!cok || graphs_debug()) {
+            for (int di : members) {
+                const CapRes& cr = capres[(size_t) di];
+                std::fprintf(stderr,
+                             "ds4: graphs capture: member %d (dev %d): begin=%d (%s) end=%d (%s) graph=%p%s%s\n",
+                             di, devs[(size_t) di].id,
+                             (int) cr.begin_rc, cudaGetErrorString(cr.begin_rc),
+                             (int) cr.end_rc, cudaGetErrorString(cr.end_rc),
+                             (const void*) cr.g,
+                             cerrs[(size_t) di].empty() ? "" : " err=",
+                             cerrs[(size_t) di].c_str());
+            }
+        }
         if (!cok) {
-            // the capture would not take: restore again (a capture that failed midway advanced part of the window
-            // on its way to the refusal), and the eager retry runs it once, whole.  A real error fails the same way
-            // there; a capture-hostile call runs fine, and the capfails budget disarms after a few
-            if (graphs_debug())
-                for (size_t di = 0; di < cerrs.size(); ++di)
-                    if (!cerrs[di].empty())
-                        std::fprintf(stderr, "ds4: graphs: member %zu's capture did not take: %s\n", di,
-                                     cerrs[di].c_str());
+            // Capture failed on at least one member (begin/traversal/EndCapture error or null graph).
+            // Destroy any partial graphs, clear every member thread's CUDA error state and drain streams,
+            // disarm graphs cleanly for the rest of the run, restore window bookkeeping, and run eager.
             scrap();
+            gfill = GraphWin();
+            disarm("a member's capture failed");
+            reset_capture_threads();
             restore();
-            if (!eager()) return false;
-            if (++graphs_capfails >= 3) disarm("a captured window would not run (the debug names the refusal)");
-            return true;
+            cudaSetDevice(d.id);
+            return eager();
         }
         for (int di : members)   // (the audit, every promotion path through here: the fill's journals against the
             if (!graphs_audit(di, gfill.mem[(size_t) di].jr,   //  capture's - a recap, a first window, an eviction
@@ -25927,14 +26039,19 @@ struct Model::Impl {
                                          //  before the instantiate and so always reported the previous call's state)
             const cudaError_t ie = cudaGraphInstantiateWithFlags(&m.x, m.g, 0);
             if (m.g == nullptr || m.jr.bad || ie != cudaSuccess) {
-                if (graphs_debug())
-                    std::fprintf(stderr, "ds4: graphs: member %d's graph would not instantiate: %s\n", di,
-                                 m.g == nullptr ? "the capture returned no graph"
-                                                : m.jr.bad ? "the journal cannot hold the window"
-                                                           : cudaGetErrorString(ie));
+                std::fprintf(stderr,
+                             "ds4: graphs: member %d's graph would not instantiate: %s (end=%d (%s), graph=%p)\n",
+                             di,
+                             m.g == nullptr ? "the capture returned no graph"
+                                            : m.jr.bad ? "the journal cannot hold the window"
+                                                       : cudaGetErrorString(ie),
+                             (int) capres[(size_t) di].end_rc, cudaGetErrorString(capres[(size_t) di].end_rc),
+                             (const void*) m.g);
                 drop(*w);
                 disarm("a member's graph would not instantiate");
+                reset_capture_threads();
                 restore();   // (the capture advanced the window once; the eager retry must run it from its start -
+                cudaSetDevice(d.id);
                 return eager();   //  twice-advanced is the recap hangs' very shape)
             }
             // the capture's journal becomes the bucket's reference; the journal itself goes back to scratch
