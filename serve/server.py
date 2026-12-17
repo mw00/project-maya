@@ -158,7 +158,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
                                   if isinstance(i, dict) and i.get("type") in ("image", "video") else i for i in c]}
         out.append(m)
     return out
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, THINK_AGAIN, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             deepseek_effort_kwargs,
                             deepseek_images,
@@ -4806,6 +4806,8 @@ class Service:
                     # which the model may still go on with in words.  Where the engine reads starts= (maya-ik2), the
                     # message opens with one of the tools' names and the call's segment, as the model picks
                     starts = self._call_openings(tools)
+            elif getattr(self.template, "nemochonk", False):
+                prefill = "[TOOL_CALLS]" + (f"{force}[ARGS]" if force else "")
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
@@ -5020,7 +5022,8 @@ class Service:
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
-                                                 qwen4=getattr(self.template, "qwen4", False))
+                                                 qwen4=getattr(self.template, "qwen4", False),
+                                                 nemochonk=getattr(self.template, "nemochonk", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5406,6 +5409,8 @@ class Service:
             call_end = f"</{dsml_token}{tool_calls_block_name}>"
         elif getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
             call_end = "</tool_calls%s>" % self.template.hy4_tag
+        elif getattr(self.template, "nemochonk", False):
+            call_end = "</s>"
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -5713,15 +5718,19 @@ class Service:
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
         def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
-            # is the answer's, not the reasoning's)
-            return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
+            # is the answer's, not the reasoning's; NemoChonk opens its reasoning itself with [THINK])
+            nemochonk = getattr(self.template, "nemochonk", False)
+            t_init = False if (nemochonk and in_thinking is None) else (
+                thinking if in_thinking is None else thinking and in_thinking)
+            return OutputParser(thinking=t_init, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
                                 token_only_end=(getattr(self.template, "deepseek", False) or
-                                                getattr(self.template, "nemochonk", False)) and self.think_end_id is not None,
+                                                nemochonk) and self.think_end_id is not None,
                                 quoted_think_end=(getattr(self.template, "glm_effort", False)
                                                   or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
+                                nemochonk=nemochonk,
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
@@ -5825,7 +5834,7 @@ class Service:
                 last_print = time.time()
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
-                in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
+                in_think = bool(thinking) and self.think_end_id is not None and not getattr(self.template, "nemochonk", False)   # (tracked with no budget too, #786)
                 budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
                 # Inkling 2 (no think tags): the server closes a thinking segment itself (_sliced: think_close_ids)
                 # (no budget set - Inkling's default - and a tiny output limit: the limit is the budget, lowered below
@@ -6029,7 +6038,9 @@ class Service:
                                 parser.late_close = True
                         text, stopped = detok.push(t), False
                         if getattr(self.template, "nemochonk", False) and t == self.think_open_id:
-                            text = ""
+                            if thinking and self.think_end_id is not None:
+                                in_think = True
+                            text = THINK_AGAIN if parser.state != "reasoning" else ""
                         if t == self.think_end_id and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
                             # (end_think): a model that closes twice - or the answer's continuation, a reasoning that
@@ -7386,7 +7397,8 @@ def make_handler(svc: Service):
             oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -7737,7 +7749,7 @@ def make_handler(svc: Service):
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                     if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                            getattr(svc.template, "qwen4", False):   # (none / high; Qwen4: none / low / high / max)
+                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 # Hy4-flash alone: its two levels (the page offers these and no others)
@@ -8296,7 +8308,8 @@ def make_handler(svc: Service):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -8333,7 +8346,8 @@ def make_handler(svc: Service):
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                     qwen4=getattr(svc.template, "qwen4", False))
+                                                     qwen4=getattr(svc.template, "qwen4", False),
+                                                     nemochonk=getattr(svc.template, "nemochonk", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8445,7 +8459,8 @@ def make_handler(svc: Service):
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
-                                                        qwen4=getattr(svc.template, "qwen4", False))
+                                                        qwen4=getattr(svc.template, "qwen4", False),
+                                                        nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -9256,7 +9271,7 @@ def main() -> int:
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
         if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                getattr(svc.template, "qwen4", False):   # (Hy4-flash, Ling: none / high; Qwen4: none .. max)
+                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
