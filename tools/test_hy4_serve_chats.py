@@ -290,7 +290,12 @@ class ServeChats(unittest.TestCase):
             with self.subTest(env, stops=bool(stops)):
                 got, e, raised = self.run_chats(2, env, stops)
                 self.ends_well(e, raised)
-                self.assertEqual(self.wrong(got, stops), [])
+                if "HY4_HOT_INSIDE" in env:   # (other points cut other windows: held against one at a time with the same ones)
+                    alone, e1, raised = self.run_chats(1, env)
+                    self.ends_well(e1, raised)
+                    self.assertEqual([k for k in got if got[k] != alone[k]], [])
+                else:
+                    self.assertEqual(self.wrong(got, stops), [])
                 said = re.findall(moves, "".join(e.err))
                 on = "0" not in env.values()
                 self.assertEqual(len(said), int(on))
