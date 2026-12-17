@@ -1,5 +1,5 @@
-// maya-hy4's EXL3 experts on the CPU lane (src/hy4/hy4_lane_exl3.cpp; no GPU, no model): made-up experts at K 2, 2.5 and 3 at
-// odd addresses and in a shuffled order.
+// maya-hy4's EXL3 experts on the CPU lane (src/hy4/hy4_lane_exl3.cpp; no GPU, no model): made-up experts at K 1.5, 2, 2.5 and 3
+// at odd addresses and in a shuffled order.
 //  1 one expert, one token, against the format's scalar reference (exl3_ref.hpp) through all three matrices: 0.001 at most
 //  2 whole calls (several experts, shared by several tokens, more entries than one part holds, tokens without any) against
 //    the single experts' outputs added up by hand in the entries' order: the same bits
@@ -8,9 +8,11 @@
 //    for 1 to 16, 40, 127 to 129 and 300 tokens an expert, beside experts with few, on pools of any size
 //  5 as GEMMs over whole inputs (gemm 2): every token against the scalar reference, 0.001 at most and finite; the same bits on
 //    any pool, for a token alone or among others, and whatever else is in the call; below gemm_from the row kernels' bits
+//  6 layers of K 1.5, 2 and 2.5 in turn on one pool, as in a pack with another K by layer: the bits of each alone
 //  7 token windows of 2 to 16 rows, as --parallel and drafts make them, with every gemm: each row the bits of that row alone
 //    (T = 1), where all rows use one expert and where each has 16 of its own; one token more is a prompt and takes gemm 2
-// Faults that have to be seen by 1 or 2: gate and up exchanged, two experts exchanged, a trellis 4 bytes off.
+// Faults that have to be seen by 1 or 2: gate and up exchanged, two experts exchanged, a trellis 4 bytes off.  And by 6: a
+// layer read with the K of its neighbour, or with its experts.
 #include "../src/hy4/hy4_lane_exl3.hpp"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/cpu/exl3_ref.hpp"
@@ -54,6 +56,7 @@ Made make(int E, int F, int k2, unsigned seed) {
     const size_t step = end + 32;
     m.file.resize((size_t) N * step + 64);
     for (uint8_t& b : m.file) b = (uint8_t) rng();
+    m.file.resize(m.file.size() + (size_t) E * (size_t) F);   // (the planted faults read past an expert's end)
     std::vector<int> place((size_t) N);
     for (int e = 0; e < N; ++e) place[(size_t) e] = e;
     std::shuffle(place.begin(), place.end(), rng);
@@ -111,7 +114,7 @@ int main() {
     }
     hy4::Lane one(0), full(15);
     double worst = 0, worst_whole = 0;
-    for (const int k2 : {4, 5, 6}) {
+    for (const int k2 : {3, 4, 5, 6}) {
         const int E = 512, F = 384;
         Made m = make(E, F, k2, 100 + (unsigned) k2);
         CHECK(m.ex.ok(err));
@@ -310,6 +313,46 @@ int main() {
             }
         }
         CHECK(run(one, m.ex, {}, x.data(), 2) == std::vector<float>(2 * (size_t) E, 0.0f));
+    }
+    {   // 6
+        constexpr int E = 512, F = 384, T = 40;
+        std::vector<Made> lay;
+        lay.reserve(3);
+        for (const int k2 : {3, 4, 5}) lay.push_back(make(E, F, k2, 200 + (unsigned) k2));
+        std::mt19937 rng(11);
+        std::normal_distribution<float> nd(0.0f, 0.3f);
+        std::vector<float> x((size_t) T * E);
+        for (float& v : x) v = 0.1f * nd(rng);
+        std::vector<hy4::CpuEntry> en;   // (expert 5 for every token, a GEMM, and five others)
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < 6; ++j) en.push_back({t, j ? 6 + (t * 7 + j * 5) % 18 : 5, nd(rng)});
+        const auto run = [&](hy4::Lane& l, const hy4::CpuExl3& ex, const std::vector<hy4::CpuEntry>& c, int t) {
+            std::vector<float> o((size_t) t * E);
+            hy4::cpu_experts(l, ex, c, x.data(), t, o.data());
+            return o;
+        };
+        const std::vector<hy4::CpuEntry> single{{0, 3, 1.0f}};
+        for (const int gemm : {0, 2}) {
+            std::vector<std::vector<float>> want;
+            for (Made& m : lay) {
+                m.ex.gemm = gemm;
+                hy4::Lane fresh(0);
+                want.push_back(run(fresh, m.ex, en, T));
+            }
+            for (int i = 0; i < 12; ++i) {   // (up, down and back)
+                const size_t il = (size_t) (i * (1 + i / 6)) % 3;
+                for (hy4::Lane* l : {&one, &full}) CHECK(run(*l, lay[il].ex, en, T) == want[il]);
+                CHECK(far(run(full, lay[il].ex, single, 1), ref(lay[il].ex, 3, x.data())) < 0.001);
+            }
+            for (size_t il = 0; il < 3; ++il) {
+                const hy4::CpuExl3& nb = lay[(il + 1) % 3].ex;
+                hy4::CpuExl3 bad = lay[il].ex;
+                bad.k2 = nb.k2;
+                CHECK(far(run(full, bad, en, T), want[il]) > 0.01);
+                bad = lay[il].ex, bad.at = nb.at;
+                CHECK(far(run(full, bad, en, T), want[il]) > 0.01);
+            }
+        }
     }
     for (const char* v : {"0", "1", "2", "", "on", "3", "-1", "22"}) {   // HY4_EXL3_GEMM
         int unset = -1, m = -1;

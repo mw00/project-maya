@@ -1920,7 +1920,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         # maya-hy4's routed experts (no model): the token, window and prompt forms on ds4_iq's kernels against
         # per-matrix GEMVs, in Hy4-flash's types (Q4_K / Q6_K, and the MTP block's Q8_0)
         if(MAYA_ENABLE_CUDA)
-          # ... and in EXL3 form (made-up experts at K 2, 2.5, 3): the window and the prompt form against the CPU lane
+          # ... and in EXL3 form (made-up experts at K 1.5, 2, 2.5, 3): the window and the prompt form against the CPU lane
           add_executable(hy4_exl3_gpu_test tests/hy4_exl3_gpu_test.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
                                            src/hy4/hy4_lane_exl3.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                                            src/ds4/ds4_gguf_cpu.cpp src/kernels/cuda/exl3.cu src/kernels/cuda/exl3_legacy.cu)

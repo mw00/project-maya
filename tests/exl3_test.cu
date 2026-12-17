@@ -2704,6 +2704,7 @@ int main(int argc, char** argv) {
     for (int k2 : {3, 5, 7}) test_win(k2, 2, 7);
     test_win(7, 2, 16, 10);
     test_win(3, 2, 7, 6);
+    for (int T : {1, 2, 16}) test_win(3, 2, T);
     if (cpu_lane) {
         for (int k2 : {3, 5, 7}) test_cpu_n(512, 256, k2);
         for (int k2 : {3, 5, 7}) test_cpu_rows(512, 384, k2);

@@ -1,4 +1,4 @@
-// maya-hy4's CPU lane for routed experts in EXL3 form (the mul1 codebook, K 2, 2.5 and 3 alike: K is a number in the layer,
+// maya-hy4's CPU lane for routed experts in EXL3 form (the mul1 codebook, K 1.5, 2, 2.5 and 3 alike: K is a number in the layer,
 // nothing here asks for it).  The arithmetic is maya-ds4's (src/ds4/ds4_cpu_exl3.hpp) over the same pool of threads as the
 // GGUF experts' (hy4_lane.hpp, untouched: its hash is in the prompt route's key).  x86 with AVX2 and up.
 #pragma once

@@ -1,11 +1,12 @@
 // tests/hy4_exl3_gpu_test.cu - routed experts in EXL3 form on the GPU (src/hy4/hy4_exl3_gpu.hpp) with made-up experts in
-// Hy4-flash's shape (1536 x 1536, 16 picks a token) at K 2, 2.5 and 3, against the CPU lane (hy4_lane_exl3, tested alone
+// Hy4-flash's shape (1536 x 1536, 16 picks a token) at K 1.5, 2, 2.5 and 3, against the CPU lane (hy4_lane_exl3, tested alone
 // against the format's scalar reference):
 //  1 windows of 1 to 16 tokens, all experts in slots: 0.002 at most from the lane
 //  2 a token of a window against the same token alone: the same bits
 //  3 a chunk of 300 tokens by the prompt's kernels: 0.004 at most from the lane
 //  4 a third of the experts without a slot: the GPU's sum and the lane's for the rest together give the whole
-// Faults that have to be seen: gate and up exchanged, picks 8 to 15 left out, a slot 4 bytes off, two experts exchanged.
+// Faults that have to be seen: gate and up exchanged, picks 8 to 15 left out, a slot 4 bytes off, two experts exchanged, the K
+// of a neighbour layer, the slots' step of a layer of larger experts.
 #include "../src/hy4/hy4_exl3_gpu.hpp"
 #include "../src/hy4/hy4_lane_exl3.hpp"
 
@@ -112,13 +113,15 @@ int main() {
     }
     hy4::Lane lane(7);
     double far_win = 0, far_set = 0, far_mix = 0;
-    for (const int k2 : {4, 5, 6}) {
+    for (const int k2 : {3, 4, 5, 6}) {
         Made m;
         make(m, k2, 50 + (unsigned) k2);
         std::string why;
         CHECK(m.cpu.ok(why));
         const size_t blob = m.l.slot();
-        std::vector<uint8_t> all((size_t) N * blob);
+        const size_t larger = blob + 3 * (size_t) (D / 16) * (F / 16) * 16;   // (a slot of half a bit more)
+        size_t step = blob;
+        std::vector<uint8_t> all((size_t) N * larger);   // (room for the faults' reads)
         for (int e = 0; e < N; ++e) std::memcpy(all.data() + (size_t) e * blob, m.l.at[(size_t) e], m.l.bytes);
         Dev<uint8_t> vram(all);
         constexpr int TP = 300;
@@ -162,7 +165,7 @@ int main() {
             dx.put({x.begin() + (long) t0 * D, x.begin() + (long) (t0 + T) * D});
             dids.put({ids.begin() + (long) t0 * U, ids.begin() + (long) (t0 + T) * U});
             hy4::Exl3Window q;
-            q.experts = base, q.blob = blob, q.ids = dids.p, q.slot = slot, q.w = dw.p, q.x = dx.p, q.T = T, q.n_used = U, q.n_exp = N;
+            q.experts = base, q.blob = step, q.ids = dids.p, q.slot = slot, q.w = dw.p, q.x = dx.p, q.T = T, q.n_used = U, q.n_exp = N;
             q.limit = kLimit, q.grp_ptr = gp.p, q.grp_start = gs.p, q.grp_ent = ge.p, q.n_groups = gn.p, q.x2 = x2.p, q.h = h.p, q.part = part.p;
             ran = hy4::exl3_window(l, q, s) && ran;
             hy4::k::moe_sum(part.p, T, U, D, dw.p, out.p, s);
@@ -191,6 +194,11 @@ int main() {
             CHECK(worst_row(win(bad, vram.p, 0, 3, nullptr), want) > 0.01);
             CHECK(worst_row(win(m.l, vram.p, 0, 3, nullptr, 8), want) > 0.01);
             CHECK(worst_row(win(m.l, vram.p + 4, 0, 3, nullptr), want) > 0.01);
+            bad = m.l, bad.k2 = k2 == 3 ? 4 : k2 - 1;
+            CHECK(worst_row(win(bad, vram.p, 0, 3, nullptr), want) > 0.01);
+            step = larger;
+            CHECK(worst_row(win(m.l, vram.p, 0, 3, nullptr), want) > 0.01);
+            step = blob;
             std::vector<int> sl((size_t) N);
             std::iota(sl.begin(), sl.end(), 0);
             std::swap(sl[(size_t) ids[0]], sl[(size_t) ids[1]]);

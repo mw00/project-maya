@@ -1,5 +1,6 @@
 // tests/hy4_exl3_pack_test.cpp - the EXL3 experts' lines of tensors.txt (src/hy4/hy4_exl3_pack.hpp): a good pack at
-// K 2, 2.5 and 3 with its experts in text order (0, 1, 10, 11, 2 ...) on odd addresses, and each fault refused.
+// K 1.5, 2, 2.5 and 3 and one with another K in each layer, the experts in text order (0, 1, 10, 11, 2 ...) on odd
+// addresses, and each fault refused.
 #include "../src/hy4/hy4_exl3_pack.hpp"
 
 #include <cstdio>
@@ -12,28 +13,29 @@ static void ok(bool c, const std::string& what) {
     if (!c) ++fails, std::printf("FAIL %s\n", what.c_str());
 }
 
-static constexpr int kExp = 12, kLat = 256, kFf = 384, kFirst = 1, kLayers = 3;
+static constexpr int kExp = 12, kLat = 256, kFf = 384, kFirst = 1, kLayers = 4;
 
 struct Made {
     std::vector<std::string> lines;
     std::vector<size_t> files;
     std::vector<uint64_t> at;   // [layer - kFirst][expert]
-    size_t bytes = 0;
+    std::vector<size_t> bytes;   // [layer - kFirst]
 };
 
-static Made make(int k2) {
+static Made make(const std::vector<int>& k2s) {   // (the layers' K in turn)
     Made m;
-    const size_t tr = (size_t) (kLat / 16) * (kFf / 16) * 16 * (size_t) k2, v = 2 * (kLat + kFf) + 4, one = v + tr;   // (4 bytes of mark before a trellis, as in the files)
-    m.bytes = 3 * one;
     m.at.assign((size_t) (kLayers - kFirst) * kExp, 0);
     std::vector<std::pair<std::string, int>> order;   // (the files' order: by text)
     for (int e = 0; e < kExp; ++e) order.emplace_back(std::to_string(e), e);
     std::sort(order.begin(), order.end());
     for (int il = kFirst; il < kLayers; ++il) {
+        const int k2 = k2s[(size_t) (il - kFirst) % k2s.size()];
+        const size_t tr = (size_t) (kLat / 16) * (kFf / 16) * 16 * (size_t) k2, v = 2 * (kLat + kFf) + 4, one = v + tr;   // (4 bytes of mark before a trellis, as in the files)
+        m.bytes.push_back(3 * one);
         // (in the file: down, gate, up)
         const size_t first[3] = {one, 2 * one, 0};
         std::string x = "x " + std::to_string(il) + " " + std::to_string(k2) + " 2 " + std::to_string(kLat) + " " +
-                        std::to_string(kFf) + " " + std::to_string(m.bytes);
+                        std::to_string(kFf) + " " + std::to_string(m.bytes.back());
         for (int r = 0; r < 3; ++r) {
             const size_t in = 2 * (size_t) (r == 2 ? kFf : kLat);
             x += " " + std::to_string(first[r]) + " " + std::to_string(first[r] + in) + " " + std::to_string(first[r] + v);
@@ -43,7 +45,7 @@ static Made make(int k2) {
         for (const auto& [s, e] : order) {
             m.lines.push_back("e " + std::to_string(il) + " " + s + " " + std::to_string(il - kFirst) + " " + std::to_string(off));
             m.at[(size_t) (il - kFirst) * kExp + (size_t) e] = off;
-            off += m.bytes;
+            off += m.bytes.back();
         }
         m.files.push_back((size_t) off);
     }
@@ -62,8 +64,8 @@ static bool read(const Made& m, Exl3Experts& x, std::string& err) {
 
 int main() {
     std::string err;
-    for (const int k2 : {4, 5, 6}) {
-        const Made m = make(k2);
+    for (const std::vector<int>& k2s : std::vector<std::vector<int>>{{3}, {4}, {5}, {6}, {3, 4, 5}, {5, 3, 4}, {6, 6, 3}}) {
+        const Made m = make(k2s);
         Exl3Experts x;
         err.clear();
         ok(read(m, x, err), "a good pack: " + err);
@@ -74,17 +76,19 @@ int main() {
         x.bind(map);
         for (int il = kFirst; il < kLayers; ++il) {
             const Exl3Layer* l = x.get(il);
-            ok(l && l->bytes == m.bytes && l->slot() % 256 == 0 && l->slot() >= l->bytes && l->slot() < l->bytes + 256, "slot");
+            ok(l && l->k2 == k2s[(size_t) (il - kFirst) % k2s.size()] && l->bytes == m.bytes[(size_t) (il - kFirst)] && l->slot() % 256 == 0 && l->slot() >= l->bytes && l->slot() < l->bytes + 256, "slot");
             for (int e = 0; l && e < kExp; ++e)
                 ok(l->at[(size_t) e] == map[(size_t) (il - kFirst)] + m.at[(size_t) (il - kFirst) * kExp + (size_t) e],
                    "expert " + std::to_string(e) + " by its number, not by its place");
         }
+        const std::string mix = k2s.size() == 1 ? "" : k2s[0] == 3 ? "1-1:3,2-2:4,3-3:5" : k2s[0] == 5 ? "1-1:5,2-2:3,3-3:4" : "1-2:6,3-3:3";
+        ok(x.k2_mix() == mix, "which layers have which K: " + x.k2_mix());   // (the first two have the same largest expert)
         ok(x.get(0) == nullptr && x.get(kLayers) == nullptr, "layers without experts");
     }
 
     // each fault alone, and the word its message has to hold
     auto fault = [&](const char* what, const char* word, const std::function<void(Made&)>& f) {
-        Made m = make(5);
+        Made m = make({5, 3, 4});
         f(m);
         Exl3Experts x;
         std::string e;
@@ -107,17 +111,22 @@ int main() {
     fault("a file cut short", "outside its file", [](Made& m) { m.files[0] -= 1; });
     fault("an offset that wraps", "outside its file", [&](Made& m) { word(m.lines[1], 4, "18446744073709551615"); });
     fault("two experts at one place", "overlap in file", [&](Made& m) { word(m.lines[2], 4, "1002"); });
-    fault("K 3.5", "made at K 3.5.  maya-hy4 runs EXL3 experts at K 2, 2.5 and 3", [&](Made& m) { word(m.lines[0], 2, "7"); });
+    fault("K 3.5", "made at K 3.5.  maya-hy4 runs EXL3 experts at K 1.5, 2, 2.5 and 3", [&](Made& m) { word(m.lines[0], 2, "7"); });
     fault("another codebook", "made with codebook 1.  maya-hy4 runs EXL3 experts with codebook 2 (mul1)", [&](Made& m) { word(m.lines[0], 3, "1"); });
     fault("a higher K than the bytes hold", "overlap or leave", [&](Made& m) { word(m.lines[0], 2, "6"); });
     fault("a lower K than the bytes hold", "K too low", [&](Made& m) { word(m.lines[0], 2, "4"); });
+    fault("the K of the layer after", "K too low", [&](Made& m) { word(m.lines[0], 2, "3"); });
+    fault("the K of the layer after, a higher one", "overlap or leave", [&](Made& m) { word(m.lines[1 + kExp], 2, "4"); });
+    fault("K 1", "made at K 1.  maya-hy4", [&](Made& m) { word(m.lines[0], 2, "2"); });
     fault("another shape", "experts of", [&](Made& m) { word(m.lines[0], 4, "384"); });
     fault("a trellis on an odd place", "address", [&](Made& m) { word(m.lines[0], 9, "1"); });
     fault("parts over each other", "overlap or leave", [&](Made& m) { word(m.lines[0], 7, "0"); });
     fault("a line cut short", "cut short", [](Made& m) { m.lines[0] = "x 1 5 2 256"; });
 
-    // the two packs' own layout (1536 x 1536, down | gate | up): their numbers, an expert's slot, and one byte too few
-    const size_t real[2][11] = {{5, 2230284, 743428, 746500, 749576, 1486856, 1489928, 1493004, 0, 3072, 6148},
+    // the packs' own layout (1536 x 1536, down | gate | up): their numbers, an expert's slot, and one byte too few
+    const size_t real[4][11] = {{3, 1345548, 448516, 451588, 454664, 897032, 900104, 903180, 0, 3072, 6148},
+                                {4, 1787916, 595972, 599044, 602120, 1191944, 1195016, 1198092, 0, 3072, 6148},
+                                {5, 2230284, 743428, 746500, 749576, 1486856, 1489928, 1493004, 0, 3072, 6148},
                                 {6, 2672652, 890884, 893956, 897032, 1781768, 1784840, 1787916, 0, 3072, 6148}};
     for (const auto& r : real)
         for (const size_t less : {0, 1}) {
@@ -128,7 +137,7 @@ int main() {
             std::string e;
             const bool took = x.line("x", a, 1, e) && x.line("e", b, 1, e) && x.check(0, 1, 1536, 1536, {4000000}, e);
             ok(took == (less == 0), "the packs' layout" + std::string(less ? ", a byte short, was taken" : ": " + e));
-            if (took) ok(x.get(0)->slot() == (r[0] == 5 ? 2230528u : 2672896u), "the packs' slot");
+            if (took) ok(x.get(0)->slot() == (r[0] == 3 ? 1345792u : r[0] == 4 ? 1788160u : r[0] == 5 ? 2230528u : 2672896u), "the packs' slot");
         }
 
     for (const int n : {-1, 0}) {   // (a pack that names no experts: an error, not an allocation of 2^64)

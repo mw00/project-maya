@@ -7428,6 +7428,7 @@ struct Model::Impl {
         d += buf;
         if (dma_want && dma_mb > 0) d += "|stream DMA up to " + std::to_string(dma_mb) + " MB";
         if (pk.exl3.any()) d += std::string("|EXL3 lane ") + lane_exl3_kernels_id() + " gemm " + std::to_string(exl3_gemm());
+        if (const std::string mix = pk.exl3.k2_mix(); !mix.empty()) d += " half bits " + mix;
         return q4x_memo_key(d, lane->threads() + 1);
     }
     // the route's line in route.file for `key` (false: none, or one it cannot read)

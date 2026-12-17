@@ -4,6 +4,7 @@
 //   x <layer> <k2> <cb> <in> <out> <bytes> <gate: suh svh trellis> <up: ...> <down: ...>
 //       k2 = twice the bits a weight, cb = the codebook, in / out = the gate's (the down's are the reverse), bytes = one
 //       expert from its first byte to its last (more than its parts' sum: the files keep 4 bytes before a trellis), the nine numbers = its parts' offsets from that first byte
+//       (each layer has its own k2 and bytes: a pack can have K 1.5, 2 and 2.5 in different layers)
 //   e <layer> <expert> <file> <offset>       the expert's first byte in that file (any address)
 // and the pack's sources.json: the size and time of every `file`, in the same order (tools/hy4/pack_exl3.py).
 // Every expert of a layer has the same inner offsets.  The order of the experts in the file is free.
@@ -77,6 +78,21 @@ struct Exl3Experts {
         return it == layers.end() ? nullptr : &it->second;
     }
 
+    /// Which layers have which K, in half bits, where not all have the same ("1-5:3,6-15:4,16-20:5"; "" for one K): for the key
+    /// of times measured with a pack.  Its largest expert says the K of a pack with one, not that of a mixed one
+    std::string k2_mix() const {
+        std::string s;
+        bool mixed = false;
+        for (auto a = layers.begin(); a != layers.end();) {
+            auto b = a, last = a;
+            while (++b != layers.end() && b->second.k2 == a->second.k2 && b->first == last->first + 1) last = b;
+            mixed = mixed || a->second.k2 != layers.begin()->second.k2;
+            s += (s.empty() ? "" : ",") + std::to_string(a->first) + "-" + std::to_string(last->first) + ":" + std::to_string(a->second.k2);
+            a = b;
+        }
+        return mixed ? s : "";
+    }
+
     /// An `x` or `e` line behind its tag
     bool line(const std::string& tag, std::istringstream& is, int n_expert, std::string& err) {
         int il = -1;
@@ -116,8 +132,8 @@ struct Exl3Experts {
             if (il < first || il >= n_layer) return bad(err, w + " has no routed experts");
             if (l.cb != 2)
                 return bad(err, w + ": made with codebook " + std::to_string(l.cb) + ".  maya-hy4 runs EXL3 experts with codebook 2 (mul1)");
-            if (l.k2 != 4 && l.k2 != 5 && l.k2 != 6)
-                return bad(err, w + ": made at K " + std::to_string(l.k2 / 2) + (l.k2 % 2 ? ".5" : "") + ".  maya-hy4 runs EXL3 experts at K 2, 2.5 and 3");
+            if (l.k2 < 3 || l.k2 > 6)
+                return bad(err, w + ": made at K " + std::to_string(l.k2 / 2) + (l.k2 % 2 ? ".5" : "") + ".  maya-hy4 runs EXL3 experts at K 1.5, 2, 2.5 and 3");
             if (l.n_in != lat || l.n_out != ff || lat % 128 || ff % 128)
                 return bad(err, w + ": experts of " + std::to_string(l.n_in) + " x " + std::to_string(l.n_out) + ", not " +
                                     std::to_string(lat) + " x " + std::to_string(ff));

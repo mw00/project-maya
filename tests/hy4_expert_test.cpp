@@ -1,7 +1,7 @@
 // maya-hy4's copies of an expert (src/hy4/hy4_expert.hpp; no GPU) against three memcpy by hand, as every copy in the engine was
 // written before: gate, up and down of random sizes at padded places, the host's copy as three tensors.  The pieces in any
 // order and on their own threads' turns give the same blob, the padding is left alone, and same() sees one wrong byte anywhere
-// in a matrix, none in the padding.  Then the same at the real size for every pair of types the engine takes.  And an EXL3 expert, one run of bytes at any address, K 2, 2.5 and 3 and small odd sizes:
+// in a matrix, none in the padding.  Then the same at the real size for every pair of types the engine takes.  And an EXL3 expert, one run of bytes at any address, K 1.5, 2, 2.5 and 3 and small odd sizes:
 // the slot holds the run from its start, nothing behind it is written, the three pieces cover it once.
 #include "../src/hy4/hy4_expert.hpp"
 #include "../src/hy4/hy4_lane.hpp"
@@ -146,8 +146,8 @@ int main() {
     }
     for (int run = 0; run < 400; ++run) {
         const Host none;
-        const size_t real[3] = {1787916, 2230284, 2672652};   // (suh, svh: 6,144 bytes a matrix, 12 of padding, 1536 x 1536 at K 2, 2.5 and 3)
-        const size_t n = run < 12 ? real[run % 3] : 1 + rng() % 5000;
+        const size_t real[4] = {1345548, 1787916, 2230284, 2672652};   // (suh, svh: 6,144 bytes a matrix, 12 of padding, 1536 x 1536 at K 1.5, 2, 2.5 and 3)
+        const size_t n = run < 12 ? real[run % 4] : 1 + rng() % 5000;
         constexpr size_t N = 3;
         std::vector<uint8_t> file;
         fill(file, N * (n + 64));
