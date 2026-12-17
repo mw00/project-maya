@@ -22,6 +22,7 @@
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "hy4_expert.hpp"
 #include "hy4_tp.hpp"
 #include "hy4_tp_ffn0.hpp"
 #include "hy4_pack.hpp"
@@ -626,10 +627,10 @@ struct Gpu {
     }
 };
 
-// an expert's matrix in the CPU lane's copy and its bytes: role 0 gate, 1 up, 2 down.  (Here, not in hy4_lane.hpp: that
-// file's hash is in the prompt route's key, a change there has every PC measure its rates again)
-static const uint8_t* cex_at(const CpuExperts& cx, size_t e, int role) { return role == 0 ? cx.G(e) : role == 1 ? cx.U(e) : cx.D(e); }
-static size_t cex_bytes(const CpuExperts& cx, int role) { return role == 2 ? cx.d_stride : cx.g_stride; }
+// the host's copy of layer l's experts and their places in its slots (and in staging blobs)
+static ExpertPieces<CpuExperts> pieces(const Layer& l) {
+    return expert_pieces(l.cex, l.tr);
+}
 
 struct Model::Impl {
     Options o;
@@ -4009,6 +4010,38 @@ struct Model::Impl {
         }
     }
 
+    // the layer's experts that go into VRAM (res, a slot each), its slot table and the memory of the slots (l.blob, l.n_res)
+    bool expert_slots(Layer& l, Gpu& gp, int N, std::vector<int>& res, std::string& err) {
+        const int il = l.il;
+        // the experts in VRAM: the most routed ones by the profile (Options::profile), else the first n_res
+        l.slot_of.assign((size_t) g.n_expert, -1);
+        std::vector<int> order((size_t) g.n_expert);
+        for (int e = 0; e < g.n_expert; ++e) order[(size_t) e] = e;
+        if (!l.mtp && hot.loaded && (size_t) (il + 1) * g.n_expert <= hot.score.size()) {   // (HY4_HOT's file)
+            const float* c = hot.score.data() + (size_t) il * g.n_expert;
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; });
+        } else if (!l.mtp && (size_t) (il + 1) * g.n_expert <= prof_in.size()) {
+            const uint32_t* c = prof_in.data() + (size_t) il * g.n_expert;
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; });
+        }
+        res.assign(order.begin(), order.begin() + l.n_res);
+        std::sort(res.begin(), res.end());
+        for (int s2 = 0; s2 < l.n_res; ++s2) l.slot_of[(size_t) res[(size_t) s2]] = s2;
+        VPart vpool(l.mtp ? kVDrafter : kVPool);
+        if (grow_wanted() && N == 1 && !l.mtp && l.ix && !l.dense && l.n_res < g.n_expert) {
+            // (HY4_KV_GROW: the cache's rows and the experts in one allocation - caches() takes its first part)
+            const size_t kvb = (size_t) o.max_ctx * kv_rb();
+            if (!gp.alloc(l.grow_buf, kvb + l.blob * (size_t) std::max(1, l.n_res), err) ||
+                !gp.alloc(l.slot_d, (size_t) g.n_expert, err))
+                return false;
+            l.experts = l.grow_buf + kvb;
+        } else if (!gp.alloc(l.experts, l.blob * (size_t) std::max(1, l.n_res), err) ||
+                   !gp.alloc(l.slot_d, (size_t) g.n_expert, err)) {
+            return false;
+        }
+        CK(cudaMemcpy(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice));
+        return true;
+    }
     // (m, N: tensor-parallel member m of N's slice - its heads, its share of the dense and shared FFNs' widths, its
     //  slices of the routed experts - the rest whole; N 1: the whole layer)
     bool load_layer(Layer& l, std::string& err, int m = 0, int N = 1, int units = 0) {
@@ -4155,33 +4188,8 @@ struct Model::Impl {
             l.ffe = ff;
             if (l.mtp || round) l.n_res = g.n_expert;   // (the MTP block's: always all in VRAM - rounded from BF16)
             l.n_res = std::max(0, std::min(l.n_res, g.n_expert));
-            // the experts in VRAM: the most routed ones by the profile (Options::profile), else the first n_res
-            l.slot_of.assign((size_t) g.n_expert, -1);
-            std::vector<int> order((size_t) g.n_expert);
-            for (int e = 0; e < g.n_expert; ++e) order[(size_t) e] = e;
-            if (!l.mtp && hot.loaded && (size_t) (il + 1) * g.n_expert <= hot.score.size()) {   // (HY4_HOT's file)
-                const float* c = hot.score.data() + (size_t) il * g.n_expert;
-                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; });
-            } else if (!l.mtp && (size_t) (il + 1) * g.n_expert <= prof_in.size()) {
-                const uint32_t* c = prof_in.data() + (size_t) il * g.n_expert;
-                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; });
-            }
-            std::vector<int> res(order.begin(), order.begin() + l.n_res);
-            std::sort(res.begin(), res.end());
-            for (int s2 = 0; s2 < l.n_res; ++s2) l.slot_of[(size_t) res[(size_t) s2]] = s2;
-            VPart vpool(l.mtp ? kVDrafter : kVPool);
-            if (grow_wanted() && N == 1 && !l.mtp && l.ix && !l.dense && l.n_res < g.n_expert) {
-                // (HY4_KV_GROW: the cache's rows and the experts in one allocation - caches() takes its first part)
-                const size_t kvb = (size_t) o.max_ctx * kv_rb();
-                if (!gp.alloc(l.grow_buf, kvb + l.blob * (size_t) std::max(1, l.n_res), err) ||
-                    !gp.alloc(l.slot_d, (size_t) g.n_expert, err))
-                    return false;
-                l.experts = l.grow_buf + kvb;
-            } else if (!gp.alloc(l.experts, l.blob * (size_t) std::max(1, l.n_res), err) ||
-                       !gp.alloc(l.slot_d, (size_t) g.n_expert, err)) {
-                return false;
-            }
-            CK(cudaMemcpy(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice));
+            std::vector<int> res;
+            if (!expert_slots(l, gp, N, res, err)) return false;
             const uint8_t *sg = pk.data(*tg), *su = pk.data(*tu), *sd = pk.data(*td);
             if (l.partial() || l.hs_peer) {   // (the CPU lane or HY4_HOT swaps read the others where they lie)
                 if (!l.cex.init(l.tg, l.td, lat, ff, err)) {
@@ -5678,7 +5686,7 @@ struct Model::Impl {
                 uint64_t lane_bytes = 0;
                 for (const Layer& l : lane_layers())
                     if (l.partial())
-                        lane_bytes += (uint64_t) l.n_lane() * (2 * l.cex.g_stride + l.cex.d_stride);
+                        lane_bytes += (uint64_t) l.n_lane() * pieces(l).sum();
                 const char* we = std::getenv("HY4_LANE_WARM");
                 const uint64_t avail = ram_available();
 #if defined(__linux__)
@@ -6939,7 +6947,7 @@ struct Model::Impl {
             if (!l.partial()) continue;
             if (!l.cex.q4x_can()) return;   // (every lane layer of the form, or none)
             per = std::max(per, (double) (2 * l.cex.q4x_gu + l.cex.q4x_d));
-            lane_b += (double) (g.n_expert - l.n_res) * (double) (2 * l.cex.g_stride + l.cex.d_stride);
+            lane_b += (double) (g.n_expert - l.n_res) * (double) pieces(l).sum();
             if (probe_l < 0) probe_l = l.il;
         }
         if (probe_l < 0 || per <= 0) return;
@@ -7574,10 +7582,7 @@ struct Model::Impl {
         return true;
     }
     void ps_fill(const Layer& l, int q, int e) {   // expert e's blob into the pinned slot q
-        uint8_t* d = l.ps_mem + (size_t) q * l.blob;
-        std::memcpy(d + l.tr[0], l.cex.G((size_t) e), l.cex.g_stride);
-        std::memcpy(d + l.tr[1], l.cex.U((size_t) e), l.cex.g_stride);
-        std::memcpy(d + l.tr[2], l.cex.D((size_t) e), l.cex.d_stride);
+        pieces(l).put((size_t) e, l.ps_mem + (size_t) q * l.blob);
     }
     bool ps_upload(Layer& l, Gpu& gp, std::string& err) {   // each pass's expert -> slot map
         std::vector<int> h((size_t) g.n_expert);
@@ -7959,14 +7964,8 @@ struct Model::Impl {
             uint8_t* mem = (uint8_t*) ram_alloc(bytes);
             if (mem == nullptr) break;
             const double tf = now_s();
-            const CpuExperts& cx = l.cex;
-            lane->parallel_for(g.n_expert * 3, [&](int it) {
-                const int e = it / 3, r = it % 3;
-                uint8_t* d = mem + (size_t) e * l.blob + l.tr[r];
-                if (r == 0) std::memcpy(d, cx.G((size_t) e), cx.g_stride);
-                else if (r == 1) std::memcpy(d, cx.U((size_t) e), cx.g_stride);
-                else std::memcpy(d, cx.D((size_t) e), cx.d_stride);
-            });
+            const auto xp = pieces(l);
+            lane->parallel_for(g.n_expert * 3, [&](int it) { xp.put((size_t) (it / 3), it % 3, mem + (size_t) (it / 3) * l.blob); });
             fx.fill_s += now_s() - tf;
             const double tq = now_s();
             const bool pinned =
@@ -8335,15 +8334,14 @@ struct Model::Impl {
                     auto gather = [&](int it) {
                         const int i = it / 3, role = it % 3;
                         const size_t e = (size_t) cand[(size_t) (b0 + i)];
-                        uint8_t* dst = sh[0].h_stage + (size_t) i * stage_blob + l.tr[role];
-                        std::memcpy(dst, cex_at(l.cex, e, role), cex_bytes(l.cex, role));
+                        pieces(l).put(e, role, sh[0].h_stage + (size_t) i * stage_blob);
                     };
                     if (lane && nb >= 2) lane->parallel_for(nb * 3, gather);
                     else
                         for (int it = 0; it < nb * 3; ++it) gather(it);
                     for (int i = 0; i < nb; ++i)
                         CK(cudaMemcpyAsync(base + (size_t) (b0 + i) * l.blob, sh[0].h_stage + (size_t) i * stage_blob,
-                                           l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s));
+                                           pieces(l).end(), cudaMemcpyHostToDevice, gp.s));
                     CK(cudaStreamSynchronize(gp.s));   // (the staging blobs taken before they are reused)
                 }
                 for (int e = 0; e < g.n_expert; ++e) {
@@ -8483,14 +8481,12 @@ struct Model::Impl {
         const std::shared_ptr<const DmaRuns> dr = pipe ? dma_get() : nullptr;   // (held until the copies are done)
         tm.n.assign(G.size(), 0);
         tm.gpu_s.assign(G.size(), 0.0);
-        auto src_of = [](const Layer& l, int e, int role) { return cex_at(l.cex, (size_t) e, role); };
-        auto size_of = [](const Layer& l, int role) { return cex_bytes(l.cex, role); };
         std::vector<int> gpu;
         std::vector<char> direct;
         for (const Sw& s : plan) {
             const Layer& l = L[(size_t) s.il];
-            bool in = dr != nullptr;
-            for (int role = 0; in && role < 3; ++role) in = dr->covers(src_of(l, s.in, role), size_of(l, role));
+            bool in = dr != nullptr && hot_check != 3;   // (3: all through the bounce, where the wrong byte goes in)
+            for (int role = 0; in && role < 3; ++role) in = dr->covers(pieces(l).from((size_t) s.in, role), pieces(l).bytes(role));
             gpu.push_back(l.gpu);
             direct.push_back(in ? 1 : 0);
             ++tm.n[(size_t) l.gpu];
@@ -8510,12 +8506,16 @@ struct Model::Impl {
                 auto gather = [&](int it) {
                     const Sw& s = plan[(size_t) b.items[(size_t) (it / 3)]];
                     const Layer& l = L[(size_t) s.il];
-                    const int role = it % 3;
-                    std::memcpy(stage + (size_t) (it / 3) * stage_blob + l.tr[role], src_of(l, s.in, role), size_of(l, role));
+                    pieces(l).put((size_t) s.in, it % 3, stage + (size_t) (it / 3) * stage_blob);
                 };
                 if (lane && n >= 2) lane->parallel_for(n * 3, gather);
                 else
                     for (int it = 0; it < n * 3; ++it) gather(it);
+                if (hot_check == 3) {   // (a wrong byte on the way, inside the up of the batch's first expert, never in a gap
+                    //  between its matrices: the reading back has to find it)
+                    const auto p0 = pieces(L[(size_t) plan[(size_t) b.items[0]].il]);
+                    stage[p0.to(1) + p0.bytes(1) / 2] ^= 1;
+                }
                 tm.gather_s += now_s() - tg;
             }
             CK(cudaSetDevice(gp.dev));
@@ -8537,9 +8537,10 @@ struct Model::Impl {
                 }
                 if (b.direct) {
                     for (int role = 0; role < 3; ++role)
-                        CK(cudaMemcpyAsync(dst + l.tr[role], src_of(l, s.in, role), size_of(l, role), cudaMemcpyHostToDevice, gp.s));
+                        CK(cudaMemcpyAsync(dst + pieces(l).to(role), pieces(l).from((size_t) s.in, role), pieces(l).bytes(role),
+                                           cudaMemcpyHostToDevice, gp.s));
                 } else {
-                    CK(cudaMemcpyAsync(dst, stage + (size_t) i * stage_blob, l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(dst, stage + (size_t) i * stage_blob, pieces(l).end(), cudaMemcpyHostToDevice, gp.s));
                 }
             }
             if (b.direct) continue;
@@ -8605,10 +8606,7 @@ struct Model::Impl {
             h.assign(l.blob, 0);
             CK(cudaSetDevice(G[(size_t) l.gpu].dev));
             CK(cudaMemcpy(h.data(), l.experts + (size_t) slot * l.blob, l.blob, cudaMemcpyDeviceToHost));
-            const CpuExperts& cx = l.cex;
-            bad += std::memcmp(h.data() + l.tr[0], cx.G((size_t) e), cx.g_stride) != 0 ||
-                   std::memcmp(h.data() + l.tr[1], cx.U((size_t) e), cx.g_stride) != 0 ||
-                   std::memcmp(h.data() + l.tr[2], cx.D((size_t) e), cx.d_stride) != 0;
+            bad += !pieces(l).same((size_t) e, h.data());
         }
         std::fprintf(stderr, "maya-hy4: HY4_HOT_CHECK: %zu slots and %zu tables read back, %zu wrong\n", look.size(), tables, bad);
         if (bad == 0) return true;
@@ -8688,14 +8686,11 @@ struct Model::Impl {
                     const int slot = lm.slot_of[(size_t) sw.out_e];
                     if (slot < 0) continue;
                     const size_t e_in = (size_t) sw.in_e;
-                    const CpuExperts& cx = l0.cex;
-                    std::memcpy(sh[0].h_stage + l0.tr[0], cx.G(e_in), cx.g_stride);
-                    std::memcpy(sh[0].h_stage + l0.tr[1], cx.U(e_in), cx.g_stride);
-                    std::memcpy(sh[0].h_stage + l0.tr[2], cx.D(e_in), cx.d_stride);
+                    pieces(l0).put(e_in, sh[0].h_stage);
                     Gpu& gm_gpu = G[(size_t) mem[(size_t) sw.gpu_rank]];
                     CK(cudaSetDevice(gm_gpu.dev));
                     CK(cudaMemcpyAsync(lm.experts + (size_t) slot * lm.blob, sh[0].h_stage,
-                                       l0.tr[2] + cx.d_stride, cudaMemcpyHostToDevice, gm_gpu.s));
+                                       pieces(l0).end(), cudaMemcpyHostToDevice, gm_gpu.s));
                     CK(cudaStreamSynchronize(gm_gpu.s));
                     hy4::apply_tp_hot_layer_swap(sw.out_e, sw.in_e, lm.slot_of, l0.lane_e, lk.stream_e);
                     touched[(size_t) sw.gpu_rank][(size_t) sw.il] = 1;
@@ -8765,13 +8760,8 @@ struct Model::Impl {
                     const size_t nb = std::min<size_t>(scap, mine.size() - b0);
                     auto gather = [&](int it) {
                         const size_t i = (size_t) (it / 3);
-                        const int role = it % 3;
                         const Sw& s = *mine[b0 + i];
-                        const Layer& l = L[(size_t) s.il];
-                        uint8_t* dst = sbuf + i * sblob + l.tr[role];
-                        const size_t e = (size_t) s.in;
-                        const uint8_t* src = role == 0 ? l.cex.G(e) : role == 1 ? l.cex.U(e) : l.cex.D(e);
-                        std::memcpy(dst, src, role == 2 ? l.cex.d_stride : l.cex.g_stride);
+                        pieces(L[(size_t) s.il]).put((size_t) s.in, it % 3, sbuf + i * sblob);
                     };
                     if (lane && nb >= 2) lane->parallel_for((int) (nb * 3), gather);
                     else
@@ -8797,12 +8787,11 @@ struct Model::Impl {
                                     pl.slot_of[(size_t) s.out] = pslot;
                                     // Copy evicted expert s.out to peer slot pslot via host
                                     std::vector<uint8_t> tmp(pl.blob);
-                                    std::memcpy(tmp.data() + pl.tr[0], l.cex.G((size_t) s.out), l.cex.g_stride);
-                                    std::memcpy(tmp.data() + pl.tr[1], l.cex.U((size_t) s.out), l.cex.g_stride);
-                                    std::memcpy(tmp.data() + pl.tr[2], l.cex.D((size_t) s.out), l.cex.d_stride);
+                                    const auto xp = expert_pieces(l.cex, pl.tr);   // (the host's copy, the peer's places)
+                                    xp.put((size_t) s.out, tmp.data());
                                     CK(cudaSetDevice(G[(size_t) hs_peer].dev));
                                     CK(cudaMemcpy(pl.experts + (size_t) pslot * pl.blob, tmp.data(),
-                                                  pl.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice));
+                                                  xp.end(), cudaMemcpyHostToDevice));
                                     CK(cudaSetDevice(gp.dev));
                                 }
                             }
@@ -8815,7 +8804,7 @@ struct Model::Impl {
                             l.ps_ptr[e] = nullptr;
                             l.ps_ptr[(size_t) s.out] = l.ps_mem + (size_t) q * l.blob;
                         }
-                        CK(cudaMemcpyAsync(l.experts + (size_t) slot * l.blob, b, l.tr[2] + l.cex.d_stride,
+                        CK(cudaMemcpyAsync(l.experts + (size_t) slot * l.blob, b, pieces(l).end(),
                                            cudaMemcpyHostToDevice, gp.s));
                         if (std::find(touched.begin(), touched.end(), s.il) == touched.end()) touched.push_back(s.il);
                     }
@@ -9096,7 +9085,7 @@ struct Model::Impl {
             if (cx.blobp || cx.step || cpu.empty()) continue;   // (the file's tensors only)
             for (int role = 0; role < 3; ++role) {
                 const uint8_t* base = role == 0 ? cx.gate : role == 1 ? cx.up : cx.down;
-                const size_t st = cex_bytes(cx, role);
+                const size_t st = pieces(*l).bytes(role);
                 if (!base || !st) continue;
                 for (size_t i = 0; i < cpu.size();) {
                     size_t j = i;
@@ -9338,21 +9327,20 @@ struct Model::Impl {
     //  A caller with a stream other than the Gpu's s, os and cs: add it to Gpu::quiet, HY4_STREAM_DMA_FOLLOW releases pages)
     bool stage_pass(Layer& l, const int* u, int np, uint8_t* bounce, uint8_t* dst, cudaStream_t cs, const DmaRuns* dr,
                     std::string& err) {
-        const CpuExperts& cx = l.cex;
-        auto src_of = [&](int e, int role) { return cex_at(cx, (size_t) e, role); };
+        const auto xp = pieces(l);
         std::vector<int> via;   // (the slots through the bounce)
         via.reserve((size_t) np);
         int direct = 0;
         for (int i = 0; i < np; ++i) {
             const int e = u[i];
             bool in = dr != nullptr;
-            for (int role = 0; in && role < 3; ++role) in = dr->covers(src_of(e, role), cex_bytes(cx, role));
+            for (int role = 0; in && role < 3; ++role) in = dr->covers(xp.from((size_t) e, role), xp.bytes(role));
             if (!in) {
                 via.push_back(i);
                 continue;
             }
             for (int role = 0; role < 3; ++role)
-                CK(cudaMemcpyAsync(dst + (size_t) i * l.blob + l.tr[role], src_of(e, role), cex_bytes(cx, role),
+                CK(cudaMemcpyAsync(dst + (size_t) i * l.blob + xp.to(role), xp.from((size_t) e, role), xp.bytes(role),
                                      cudaMemcpyHostToDevice, cs));
             ++direct;
         }
@@ -9367,8 +9355,8 @@ struct Model::Impl {
             std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
             if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
             lane->parallel_for((int) via.size() * 3, [&](int it) {
-                const int i = via[(size_t) (it / 3)], role = it % 3;
-                std::memcpy(bounce + (size_t) i * l.blob + l.tr[role], src_of(u[i], role), cex_bytes(cx, role));
+                const int i = via[(size_t) (it / 3)];
+                xp.put((size_t) u[i], it % 3, bounce + (size_t) i * l.blob);
             });
         }
         sst().stream_ms += (now_s() - tc) * 1e3;
@@ -9432,7 +9420,6 @@ struct Model::Impl {
             stg_il[m] = -1;
             stg_np[m] = 0;
         }
-        const CpuExperts& cx = l.cex;
         if (!share && stream_pipe() && u.size() > (size_t) sc / 2) return streamed_pipe(l, gp, T, u, err);
         const std::shared_ptr<const DmaRuns> dr = share ? nullptr : dma_get();
         std::vector<int> cuts;   // (HY4_STREAM_OVERLAP's parts of a pass; empty: one)
@@ -9458,9 +9445,8 @@ struct Model::Impl {
             } else if (share) {   // (the lane's pool is one caller's: a member's own threads)
                 const double tc = now_s();
                 auto copy = [&](int it) {
-                    const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
-                    uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
-                    std::memcpy(dst, cex_at(cx, (size_t) e, role), cex_bytes(cx, role));
+                    const int i = it / 3, e = u[p0 + (size_t) i];
+                    pieces(l).put((size_t) e, it % 3, bounce + (size_t) i * l.blob);
                 };
                 std::atomic<int> next{0};
                 std::vector<std::thread> th;

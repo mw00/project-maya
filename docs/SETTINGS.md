@@ -3247,6 +3247,7 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_PROF` | off | debugging: each forward's GPU time by part |
 | `HY4_DUMP` | off | debugging: each layer's sums |
 | `HY4_INJECT`, `HY4_INJECT_FROM`, `HY4_SAVE` | off | debugging: a layer's inputs taken from a reference dump to compare one layer at a time |
+| `HY4_HOT_CHECK` | off | debugging: after each round of `HY4_HOT`'s swaps `1` reads the slots just filled back from VRAM and compares them with the model's file, and every slot table with the host's, `2` every slot of every layer, `3` as `2` with every swap through the pinned buffer and a byte of an expert made wrong there, which has to end the answer with an error |
 | `HY4_VISION_FP16` | on on HIP `gfx906`/`gfx10`, else off | `1`: run `maya-hy4` vision tower GEMMs in IEEE FP16 (`CUDA_R_16F` with NaN-preserving `[-65504, 65504]` clamp and GPU-side BF16->FP16 stage conversion) where hardware BF16 BLAS is unavailable; `0`: keep BF16 (`CUDA_R_16BF`) |
 
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
