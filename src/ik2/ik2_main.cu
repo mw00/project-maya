@@ -16255,6 +16255,17 @@ int main(int argc, char** argv) {
             W.T_sup = std::min(ctx, std::max((int) W.Tm, getenv("IK2_SUP") ? std::atoi(getenv("IK2_SUP")) : 4096));
         // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
         if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
+        if (W.T_sup > W.Tm && c.n_pass > 1) {   // (a looped model's passes: halved until they and the loop's pass state
+                                                //  fit half the room left - a long context's K / V takes the rest)
+            auto loop_bytes = [&](size_t T) {
+                return sup_bytes(T) + T * C * 4 * (5 + (size_t) ((c.core1 - c.core0) / c.block));
+            };
+            const int want = W.T_sup;
+            while (W.T_sup > W.Tm && loop_bytes((size_t) W.T_sup) * 2 > fr_sup) W.T_sup = std::max(W.Tm, W.T_sup / 2);
+            if (W.T_sup != want)
+                std::printf("prompt passes: %d tokens instead of %d (the room left beside the K / V cache)\n", W.T_sup,
+                            want);
+        }
         if (W.T_sup > 0)
             std::printf("prompt passes: %d tokens (scratch %.2f GiB of GPU 0's %.1f GiB free%s)\n", W.T_sup,
                         sup_bytes(W.T_sup) / 1073741824.0, fr_sup / 1073741824.0,
