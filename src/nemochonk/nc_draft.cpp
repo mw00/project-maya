@@ -146,6 +146,38 @@ int32_t spec_residual(const std::vector<std::pair<int32_t, double>> & p, const f
     return last;
 }
 
+double sparse_prob(const std::vector<std::pair<int32_t, double>> & dist, int32_t id) {
+    for (const auto & x : dist) {
+        if (x.first == id) { return x.second; }
+        if (x.first > id) { break; }
+    }
+    return 0.0;
+}
+
+int32_t spec_residual_sparse(const std::vector<std::pair<int32_t, double>> & p,
+                             const std::vector<std::pair<int32_t, double>> & q, double u) {
+    double sum = 0.0;
+    for (const auto & x : p) {
+        const double r = x.second - sparse_prob(q, x.first);
+        if (r > 0.0) { sum += r; }
+    }
+    if (!(sum > 0.0)) {
+        return p.empty() ? -1 : p.back().first;
+    }
+    const double target = u * sum;
+    double       acc    = 0.0;
+    int32_t      last   = p.back().first;
+    for (const auto & x : p) {
+        const double r = x.second - sparse_prob(q, x.first);
+        if (r > 0.0) {
+            last = x.first;
+            acc += r;
+            if (target < acc) { return x.first; }
+        }
+    }
+    return last;
+}
+
 // The row a step reads must be finite: a NaN there is the conversation's state dropped.
 void check_row(const float * row, uint32_t n_vocab, int64_t at) {
     for (uint32_t i = 0; i < n_vocab; ++i) {
@@ -229,6 +261,43 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
     // step at a time so that each row follows the draft drawn before it; the row's distribution is the draft's q
     // and the head's confidence in its top token (what draft() measures p_min against) is the same floor as there.
     if (q.q_smp != nullptr && q.rng != nullptr) {
+        if (q.q_smp->nucleus_eligible()) {
+            std::vector<std::pair<int32_t, double>> dist;
+            int32_t tok = last;
+            float   c   = 1.0f;
+            bool    nuc_ok = true;
+            bool    any_step = false;
+            for (int32_t i = 0; i < q.n_max; ++i) {
+                top_nucleus tn;
+                float       p_top = 0.0f;
+                if (!q.be->draft_nucleus(q.seq, tok, i == 0, tn, p_top)) {
+                    if (!any_step) { nuc_ok = false; }
+                    break;
+                }
+                any_step = true;
+                if (i >= q.n_free && p_top < q.p_min) {
+                    break;
+                }
+                if (!q.q_smp->distribution_nucleus(tn, dist)) {
+                    if (out.tokens.empty()) { nuc_ok = false; }
+                    break;
+                }
+                const int32_t d = spec_draw(dist, q.rng->uniform());
+                if (d < 0) {
+                    break;
+                }
+                const double qd = sparse_prob(dist, d);
+                out.q_sparse.push_back(dist);
+                out.tokens.push_back(d);
+                c *= std::min(1.0f, std::max(0.0f, (float) qd));
+                out.cum.push_back(c);
+                tok = d;
+            }
+            if (nuc_ok && any_step) {
+                return;
+            }
+            out.clear();
+        }
         const uint32_t                         V = q.be->info().n_vocab;
         std::vector<float>                     row;
         std::vector<std::pair<int32_t, double>> dist;
@@ -530,6 +599,9 @@ void spec_decoder::cut(draft_proposal & p, bool trusted) const {
             if (p.q.size() > i * (size_t) n_vocab_) {
                 p.q.resize(i * (size_t) n_vocab_);  // (one row per token still: the verify step reads row j for j)
             }
+            if (p.q_sparse.size() > i) {
+                p.q_sparse.resize(i);
+            }
             return;
         }
     }
@@ -779,6 +851,9 @@ const spec_decoder::plan & spec_decoder::prepare() {
             if (prop_.q.size() > (size_t) n * (size_t) n_vocab_) {
                 prop_.q.resize((size_t) n * (size_t) n_vocab_);  // (the verify step wants one row per draft)
             }
+            if (prop_.q_sparse.size() > (size_t) n) {
+                prop_.q_sparse.resize((size_t) n);
+            }
         }
         st_.draft_ms += ms_since(t);
     }
@@ -839,7 +914,8 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     // A request with a sample and drafts that carry their distributions q is rejection sampling: d stands with
     // probability min(1, p(d)/q(d)) and a reject writes a draw from the normalised max(0, p - q), so the written
     // tokens have the plain draw's distribution whatever the drafts were.
-    const bool            reject = !s_.smp->greedy() && prop_.q.size() >= k * (size_t) n_vocab_;
+    const bool            has_q_sparse = !s_.smp->greedy() && prop_.q_sparse.size() >= k;
+    const bool            reject = !s_.smp->greedy() && (has_q_sparse || prop_.q.size() >= k * (size_t) n_vocab_);
     const size_t          V      = (size_t) n_vocab_;
     size_t                j = 0, kept = 0;
     for (;;) {
@@ -856,20 +932,15 @@ void spec_decoder::finish(const std::vector<float> & rows) {
             // so the LP line of the accepted draft and of the residual's token comes from it too
             const float * sr = s_.shape ? s_.shape(row) : row;
             s_.smp->distribution(sr, pdist_);
-            double pd = 0.0;
-            for (const auto & x : pdist_) {
-                if (x.first == d) {
-                    pd = x.second;
-                    break;
-                }
-            }
-            const float * qr = prop_.q.data() + j * V;
-            const double  qd = (double) qr[(size_t) d];
+            const double pd = sparse_prob(pdist_, d);
+            const double qd = has_q_sparse ? sparse_prob(prop_.q_sparse[j], d)
+                                           : (double) prop_.q[j * V + (size_t) d];
             if (spec_accept(pd, qd, d_rng_.uniform())) {
                 go  = write_token(sr, at, d, /*lp_done=*/false);
                 hit = true;
             } else {
-                const int32_t t = spec_residual(pdist_, qr, d_rng_.uniform());
+                const int32_t t = has_q_sparse ? spec_residual_sparse(pdist_, prop_.q_sparse[j], d_rng_.uniform())
+                                               : spec_residual(pdist_, prop_.q.data() + j * V, d_rng_.uniform());
                 if (t < 0) {
                     throw error("decode: the residual of the target's and the draft's distributions is empty");
                 }
@@ -989,6 +1060,97 @@ void spec_decoder::finish_top(const std::vector<top_logit> & t) {
     finish_known(t.size() / K, "top lists", [&](size_t r, int64_t at) { return consume_top(t.data() + r * K, at); });
 }
 
+void spec_decoder::finish_nucleus(const std::vector<top_nucleus> & nucs) {
+    const size_t k    = prop_.tokens.size();
+    const size_t n_in = plan_.input.size();
+    const size_t want = k > 0 ? n_in : 1;
+    if (nucs.size() != want) {
+        throw error(strf("the backend gave %zu nucleus summaries for %zu rows", nucs.size(), want));
+    }
+    const int64_t len0 = (int64_t) s_.live->size();
+    s_.live->insert(s_.live->end(), plan_.input.begin(), plan_.input.end());
+    ++st_.appends;
+    st_.replayed += base_;
+    auto draw_plain = [&](const top_nucleus & tn, int64_t at) -> bool {
+        if (forced_now()) {
+            return write_token(nullptr, at, s_.think_end, /*lp_done=*/true);
+        }
+        int32_t tok = -1;
+        if (!s_.smp->sample_nucleus(tn, tok) || tok < 0) {
+            throw error("decode: nucleus summary did not cover the target distribution");
+        }
+        return write_token(nullptr, at, tok, /*lp_done=*/true);
+    };
+    if (k == 0) {
+        carry_.clear();
+        rp_drop();
+        if (s_.held) { s_.held(*s_.live); }
+        draw_plain(nucs[0], len0 + (int64_t) n_in);
+        return;
+    }
+    const int si = (int) src_;
+    st_.offered[si] += k;
+    ++st_.rounds[si];
+    for (size_t i = 0; i < k && i < (size_t) SPEC_MAX; ++i) {
+        ++st_.pos_offered[i];
+    }
+    const bool has_q_sparse = !s_.smp->greedy() && prop_.q_sparse.size() >= k;
+    const bool reject       = !s_.smp->greedy() && (has_q_sparse || prop_.q.size() >= k * (size_t) n_vocab_);
+    const size_t V          = (size_t) n_vocab_;
+    size_t j = 0, kept = 0;
+    for (;;) {
+        const top_nucleus & tn = nucs[base_ + j];
+        const int64_t       at = len0 + (int64_t) (base_ + 1 + j);
+        bool go = false, hit = false;
+        if (!reject || j >= k || forced_now()) {
+            go  = draw_plain(tn, at);
+            hit = j < k && last_tok_ == prop_.tokens[j];
+        } else {
+            const int32_t d = prop_.tokens[j];
+            if (!s_.smp->distribution_nucleus(tn, pdist_)) {
+                throw error("decode: nucleus summary did not cover the target distribution");
+            }
+            const double pd = sparse_prob(pdist_, d);
+            const double qd = has_q_sparse ? sparse_prob(prop_.q_sparse[j], d)
+                                           : (double) prop_.q[j * V + (size_t) d];
+            if (spec_accept(pd, qd, d_rng_.uniform())) {
+                go  = write_token(nullptr, at, d, /*lp_done=*/true);
+                hit = true;
+            } else {
+                const int32_t t = has_q_sparse ? spec_residual_sparse(pdist_, prop_.q_sparse[j], d_rng_.uniform())
+                                               : spec_residual(pdist_, prop_.q.data() + j * V, d_rng_.uniform());
+                if (t < 0) {
+                    throw error("decode: the residual of the target's and the draft's distributions is empty");
+                }
+                go = write_token(nullptr, at, t, /*lp_done=*/true);
+            }
+        }
+        if (hit) {
+            ++kept;
+            ++st_.kept[si];
+            if (j < (size_t) SPEC_MAX) { ++st_.pos_kept[j]; }
+        }
+        if (!go || !hit) { break; }
+        ++j;
+    }
+    const size_t keep = base_ + 1 + j;
+    if (plan_.verify_window) {
+        s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
+        s_.live->resize((size_t) (len0 + (int64_t) keep));
+        carry_.clear();
+        if (keep < n_in) { ++st_.rollbacks; }
+    } else if (keep < n_in) {
+        s_.be->seq_restore(s_.seq, rp_.id);
+        s_.live->resize((size_t) rp_.pos);
+        carry_.assign(plan_.input.begin(), plan_.input.begin() + (ptrdiff_t) keep);
+        ++st_.rollbacks;
+    } else {
+        carry_.clear();
+    }
+    if (s_.held) { s_.held(*s_.live); }
+    n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
+}
+
 void spec_decoder::round() {
     const plan &   p = prepare();
     seq_input      in;
@@ -1011,12 +1173,23 @@ void spec_decoder::round() {
         finish_argmax(argmax_rows_);
         return;
     }
+    // Compact GPU nucleus fast path (handles top_k <= 64, top_p, min_p, both plain and MTP sparse rejection sampling).
+    const bool use_nucleus = !s_.want_lp && !s_.shape && s_.smp->nucleus_eligible();
+    if (use_nucleus) {
+        ao.want_nucleus  = true;
+        ao.nucleus_top_k = s_.smp->params().top_k;
+        ao.nucleus_top_p = s_.smp->params().top_p;
+        ao.nucleus_min_p = s_.smp->params().min_p;
+        ao.nucleus_out   = &nuclei_;
+    }
+    nuclei_.clear();
     // A plain draw that reads only the row's top_k best (sampler::top_need) may take each row's top list from the
     // backend instead of the row; the backend gives the rows when it has no lists or a row is not finite.
     const int32_t top_k = s_.smp->top_need();
     // (drafts that carry their distributions q take finish()'s rejection sampling, which reads the rows)
-    const bool use_top = top_k > 0 && !s_.want_lp && !s_.shape &&
-                         (prop_.tokens.empty() || prop_.q.size() < prop_.tokens.size() * (size_t) n_vocab_);
+    const bool use_top = !use_nucleus && top_k > 0 && !s_.want_lp && !s_.shape &&
+                         (prop_.tokens.empty() ||
+                          (prop_.q.size() < prop_.tokens.size() * (size_t) n_vocab_ && prop_.q_sparse.empty()));
     if (use_top) {
         ao.top_k   = top_k;
         ao.top_out = &tops_;
@@ -1027,6 +1200,10 @@ void spec_decoder::round() {
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
     st_.verify_ms += ms_since(t);
+    if (use_nucleus && !nuclei_.empty()) {
+        finish_nucleus(nuclei_);
+        return;
+    }
     if (use_top && !tops_.empty()) {
         finish_top(tops_);
         return;

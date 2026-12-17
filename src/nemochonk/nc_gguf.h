@@ -90,6 +90,7 @@ struct gguf_tensor {
     int64_t                  ne[4]  = {1, 1, 1, 1};  // ggml order: ne[0] is the contiguous dimension
     uint32_t                 type   = 0;             // ggml type id (or T_FITQ / T_FITQ_TABLE)
     uint64_t                 offset = 0;             // offset in its part's data section
+    uint64_t                 file_offset = 0;        // byte offset from the start of its part file
     uint32_t                 part   = 0;             // which file holds it: an index for gguf_model_file::part_path()
     const uint8_t *          data   = nullptr;       // mapped bytes
     uint64_t                 nbytes = 0;

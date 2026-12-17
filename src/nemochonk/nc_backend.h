@@ -159,6 +159,13 @@ struct append_options {
     // emptied. A backend without the lists always does the latter.
     int32_t                     top_k   = 0;
     std::vector<nc::top_logit> * top_out = nullptr;
+    // Compact GPU nucleus summary per requested row (exact for top_k <= 64, top_p, min_p when covered).
+    // When covered and finite, backend fills nucleus_out and leaves logits_out empty; otherwise logits_out gets the rows.
+    bool                          want_nucleus  = false;
+    int32_t                       nucleus_top_k = 0;
+    float                         nucleus_top_p = 1.0f;
+    float                         nucleus_min_p = 0.0f;
+    std::vector<nc::top_nucleus> * nucleus_out  = nullptr;
     int64_t              chunk      = 0;        // inputs per step at most (0: the backend's own); a backend may take
                                                 // smaller steps, never larger ones
     bool                 cvec          = false; // this call's inputs run with the loaded control vector
@@ -347,6 +354,16 @@ class backend {
         (void) first;
         row.clear();
         p_top = 0.0f;
+        return false;
+    }
+    // Compact GPU nucleus summary of one MTP draft row (same contract as draft_row, without copying n_vocab logits).
+    virtual bool draft_nucleus(int32_t seq, int32_t last, bool first, top_nucleus & out, float & p_top) {
+        (void) seq;
+        (void) last;
+        (void) first;
+        out.ok = false;
+        out.n  = 0;
+        p_top  = 0.0f;
         return false;
     }
 
