@@ -9018,6 +9018,51 @@ bool exl3_setup(int C, int F) {
     return false;
 #endif
 }
+#if defined(MAYA_IK2_EXL3)
+static x3::Mat exl3_mat(int type, const uint8_t* p, int kk, int nn) {
+    x3::Mat m;
+    m.suh = (const uint16_t*) p;
+    m.svh = (const uint16_t*) (p + 2 * (size_t) kk);
+    m.trellis = (const uint32_t*) (p + 2 * (size_t) kk + 2 * (size_t) nn);
+    m.k = kk, m.n = nn, m.k2 = exl3_k2(type), m.cb = exl3_cb(type);
+    return m;
+}
+bool exl3_pf_gu_in(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F, uint16_t* w16,
+                   uint16_t* xg, uint16_t* xu, cudaStream_t s) {
+    if (!is_exl3(ty)) return false;
+    const x3::Mat g = exl3_mat(ty, blob, C, F), u = exl3_mat(ty, blob + eb0, C, F);
+    x3::reconstruct_inner_rows(g, w16, s);
+    x3::reconstruct_inner_rows(u, w16 + (size_t) F * C, s);
+    x3::rows_rot_h16(x16, C, n, C, g.suh, xg, s);
+    x3::rows_rot_h16(x16, C, n, C, u.suh, xu, s);
+    return true;
+}
+void exl3_pf_gu_out(int ty, const uint8_t* blob, size_t eb0, float* gu, int n, int C, int F, cudaStream_t s) {
+    const x3::Mat g = exl3_mat(ty, blob, C, F), u = exl3_mat(ty, blob + eb0, C, F);
+    x3::rows_rot_out(gu, 2 * F, n, F, g.svh, s);
+    x3::rows_rot_out(gu + F, 2 * F, n, F, u.svh, s);
+}
+bool exl3_pf_down_in(int ty, const uint8_t* blob, size_t off_down, const uint16_t* h16, int n, int C, int F,
+                     uint16_t* w16, uint16_t* xd, cudaStream_t s) {
+    if (!is_exl3(ty)) return false;
+    const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
+    x3::reconstruct_inner_rows(d, w16, s);
+    x3::rows_rot_h16(h16, F, n, F, d.suh, xd, s);
+    return true;
+}
+void exl3_pf_down_out(int ty, const uint8_t* blob, size_t off_down, float* y, int n, int C, int F, cudaStream_t s) {
+    const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
+    x3::rows_rot_out(y, C, n, C, d.svh, s);
+}
+#else
+bool exl3_pf_gu_in(int, const uint8_t*, size_t, const uint16_t*, int, int, int, uint16_t*, uint16_t*, uint16_t*,
+                   cudaStream_t) { return false; }
+void exl3_pf_gu_out(int, const uint8_t*, size_t, float*, int, int, int, cudaStream_t) {}
+bool exl3_pf_down_in(int, const uint8_t*, size_t, const uint16_t*, int, int, int, uint16_t*, uint16_t*, cudaStream_t) {
+    return false;
+}
+void exl3_pf_down_out(int, const uint8_t*, size_t, float*, int, int, int, cudaStream_t) {}
+#endif
 size_t exl3_part_bytes(int type) {
     if (!is_exl3(type) || g_exl3_C <= 0) return 0;
     const size_t C = (size_t) g_exl3_C, F = (size_t) g_exl3_F;

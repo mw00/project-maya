@@ -215,6 +215,9 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s);
 /// floats a row): an EXL3 matrix's rotated input rows, as the decode kernels rotate theirs.
 void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
                   cudaStream_t s);
+/// rows_rot_f16 from FP16 rows (x[r]: ldx halves apart).
+void rows_rot_h16(const uint16_t* x, int ldx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
+                  cudaStream_t s);
 /// Pair of rotated input rows (gate & up) reading each scattered x[idx[r]] once.
 void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
                        const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s);

@@ -335,6 +335,33 @@ struct X3Overlap {
     const uint8_t** miss = nullptr;
 };
 X3Overlap g_x3ov;
+// The prompt path's EXL3 experts (IK2_X3_PF, default on): W' decoded alone and the activations rotated instead of the
+// full weight's reconstruction (its two 128-point Hadamards over every weight) - x W = H(H(x suh) W') svh.  a / b: the
+// rotated rows of one expert (n x C halves each), grown to the largest n seen (outside any graph: the prompt's
+// launches are not captured).
+struct X3Prefill {
+    bool on = false;
+    uint16_t *a = nullptr, *b = nullptr;
+    size_t cap = 0;   // halves each
+};
+X3Prefill g_x3pf;
+bool x3pf_rows(int n, int C) {
+    const size_t need = (size_t) n * (size_t) C;
+    if (need <= g_x3pf.cap) return true;
+    if (g_x3pf.a) {
+        CU(cudaFree(g_x3pf.a));
+        CU(cudaFree(g_x3pf.b));
+    }
+    const size_t cap = std::max(need, (size_t) 2048 * (size_t) C);
+    if (cudaMalloc(&g_x3pf.a, cap * 2) != cudaSuccess || cudaMalloc(&g_x3pf.b, cap * 2) != cudaSuccess) {
+        cudaGetLastError();
+        if (g_x3pf.a) cudaFree(g_x3pf.a);
+        g_x3pf.a = g_x3pf.b = nullptr, g_x3pf.cap = 0;
+        return false;
+    }
+    g_x3pf.cap = cap;
+    return true;
+}
 
 std::string dir_of(const std::string& p) {
     const size_t s = p.find_last_of('/');
@@ -3134,6 +3161,13 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         // an expert's gate / up ([n][2 F] F32 from n FP16 rows of C) and down ([n][C] from n rows of F)
         auto gate_up = [&](int e, const uint16_t* x16, int n, float* gu) {
             const uint8_t* sl = X.slot_ptrs[e];
+            if (g_x3pf.on && x3pf_rows(n, C) &&
+                k::exl3_pf_gu_in(Ly.ty[0], sl, Ly.eb[0], x16, n, C, F, X.w16, g_x3pf.a, g_x3pf.b, g_s)) {
+                gemm16(X.w16, F, C, g_x3pf.a, n, gu, 2 * F);   // (EXL3: W' alone, the activations rotated)
+                gemm16(X.w16 + (size_t) F * C, F, C, g_x3pf.b, n, gu + F, 2 * F);
+                k::exl3_pf_gu_out(Ly.ty[0], sl, Ly.eb[0], gu, n, C, F, g_s);
+                return;
+            }
             if (Ly.ty[0] == Ly.ty[1]) {
                 k::decode_f16(Ly.ty[0], sl, (size_t) 2 * F * C, X.w16, g_s);
             } else {
@@ -3143,6 +3177,12 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             gemm16(X.w16, 2 * F, C, x16, n, gu, 2 * F);
         };
         auto down = [&](int e, const uint16_t* h16, int n, float* y) {
+            if (g_x3pf.on && x3pf_rows(n, C) &&
+                k::exl3_pf_down_in(Ly.ty[2], X.slot_ptrs[e], Ly.eb[0] + Ly.eb[1], h16, n, C, F, X.w16, g_x3pf.a, g_s)) {
+                gemm16(X.w16, C, F, g_x3pf.a, n, y, C);
+                k::exl3_pf_down_out(Ly.ty[2], X.slot_ptrs[e], Ly.eb[0] + Ly.eb[1], y, n, C, F, g_s);
+                return;
+            }
             k::decode_f16(Ly.ty[2], X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1], (size_t) C * F, X.w16, g_s);
             gemm16(X.w16, C, F, h16, n, y, C);
         };
@@ -14618,6 +14658,7 @@ int main(int argc, char** argv) {
     if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
     exl3_open(S, model, c.C, c.F, c.E, c.n_layer);   // (an EXL3 quant: its experts' tensors, read in place)
     if (g_x3.on && n_gpu != 1) die("an EXL3 quant's experts: one GPU so far (--gpus 1)");
+    g_x3pf.on = g_x3.on && !(getenv("IK2_X3_PF") && !std::atoi(getenv("IK2_X3_PF")));
     const int n_sliding = (int) std::count(c.sliding.begin(), c.sliding.end(), true);
     std::printf("maya-ik2: %d layers (%d sliding), %d experts (%d a token), width %d, vocab %d; %zu shards\n",
                 c.n_layer, n_sliding, c.E, c.K, c.C, c.n_vocab, S.files.size());

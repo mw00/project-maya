@@ -1838,6 +1838,7 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
         }
     }
 }
+#undef RT
 
 // grid (n / 128, k / 16): W' row-major, one tile per warp
 template <int K2, int cb>
@@ -1907,6 +1908,20 @@ __global__ void __launch_bounds__(kThreads) rows_rot_f16_kernel(const float* __r
     const int r = w / nb, b = w % nb;
     Xin xin;
     xin.f = x + (size_t) (idx != nullptr ? idx[r] : r) * ldx;
+    float v[4], sc[4];
+    chunk_load(xin, suh, b * kCols, lane, v, sc);
+    chunk_store(v, sc, lane, reinterpret_cast<__half*>(out) + (size_t) r * ncols + b * kCols);
+}
+// ... the same from FP16 rows (maya-ik2's prompt rows: x[r] ldx halves apart)
+__global__ void __launch_bounds__(kThreads) rows_rot_h16_kernel(const uint16_t* __restrict__ x, int ldx, int nrows,
+                                                                int ncols, const uint16_t* __restrict__ suh,
+                                                                uint16_t* out) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    XinHalf xin;
+    xin.h = x + (size_t) r * ldx;
     float v[4], sc[4];
     chunk_load(xin, suh, b * kCols, lane, v, sc);
     chunk_store(v, sc, lane, reinterpret_cast<__half*>(out) + (size_t) r * ncols + b * kCols);
@@ -4782,6 +4797,14 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s) {
     launch_check("reconstruct_inner_rows");
 }
 
+void rows_rot_h16(const uint16_t* x, int ldx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
+                  cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (ncols / kCols);
+    rows_rot_h16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(x, ldx, nrows, ncols, suh,
+                                                                                         out);
+    launch_check("rows_rot_h16");
+}
 void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
                   cudaStream_t s) {
     if (nrows <= 0) return;

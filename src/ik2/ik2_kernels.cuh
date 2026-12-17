@@ -720,6 +720,17 @@ constexpr int exl3_cb(int type) { return (type - kEXL3) & 3; }
 bool exl3_setup(int C, int F);
 /// One EXL3 part's bytes (suh + svh + trellis; 0: not an EXL3 type, or exl3_setup not called).
 size_t exl3_part_bytes(int type);
+/// The prompt path's EXL3 expert products without the weight's rotations (x W = H(H(x suh) W') svh): the decoded W'
+/// alone (a plain decode) and the activations rotated instead.  _in: the n FP16 rows x16 (ld C) rotated for gate and
+/// up into xg / xu (n x C each), gate's then up's W' into w16 ([2 F][C]); the caller's GEMMs then give gu [n][2 F]
+/// (gate's F columns from xg, up's from xu) and _out rotates them in place.  _down_in / _down_out the same for down
+/// (h16 rows of F -> xd, W' [C][F] into w16; y [n][C]).  false: not EXL3 types (nothing done).
+bool exl3_pf_gu_in(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F,
+                   uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s);
+void exl3_pf_gu_out(int ty_gate, const uint8_t* blob, size_t eb0, float* gu, int n, int C, int F, cudaStream_t s);
+bool exl3_pf_down_in(int ty_down, const uint8_t* blob, size_t off_down, const uint16_t* h16, int n, int C, int F,
+                     uint16_t* w16, uint16_t* xd, cudaStream_t s);
+void exl3_pf_down_out(int ty_down, const uint8_t* blob, size_t off_down, float* y, int n, int C, int F, cudaStream_t s);
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);
