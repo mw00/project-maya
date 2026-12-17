@@ -16281,7 +16281,7 @@ int main(int argc, char** argv) {
         W.lp_pre_s = dalloc<float>(T_buf * C);
         W.lp_bank_s = dalloc<float>((size_t) ((c.core1 - c.core0) / c.block) * T_buf * C);
         W.lp_msg_s = dalloc<float>(4 * T_buf * C);
-        W.lp_sub = dalloc<float>((size_t) 4 * std::min<size_t>(Tm, 512) * C);
+        W.lp_sub = dalloc<float>((size_t) 4 * Tm * C);   // (IK2_SUB: up to Tm)
     }
     if (!getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"))) {
         W.relb_ext = std::max(c.extent, c.extent_swa);
@@ -19221,7 +19221,7 @@ int main(int argc, char** argv) {
             g_lend.want = (int) ids.size();   // (KV lending: at the answer's first token)
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
-                const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
+                const int sub_chunk = std::min(g_dev[0].W.Tm, getenv("IK2_SUB") ? std::max(64, std::atoi(getenv("IK2_SUB"))) : 512);   // (IK2_SUB: a pass's attention sub-chunk)
                 if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
                     BigScratch bs;
                     const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
@@ -19628,7 +19628,7 @@ int main(int argc, char** argv) {
     const bool all = !dump.empty();
     int first_best = -1;
     const int T_sup = g_dev[0].W.T_sup;
-    const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
+    const int sub_chunk = std::min(g_dev[0].W.Tm, getenv("IK2_SUB") ? std::max(64, std::atoi(getenv("IK2_SUB"))) : 512);   // (IK2_SUB: a pass's attention sub-chunk)
     g_lend.want = g_depth + (int) prompt.size();   // (KV lending: at the answer's first token)
     if (T_sup > 0 && (n_gpu == 1 || dual()) && !all && (int) prompt.size() > 64) {   // (the drafter's context: its taps)
         BigScratch bs;
