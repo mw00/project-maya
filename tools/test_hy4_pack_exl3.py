@@ -142,6 +142,18 @@ class PackExl3(unittest.TestCase):
         got = [x.split(None, 2)[2] for x in (self.out / "tensors.txt").read_text().splitlines() if x.startswith("file ")]
         self.assertEqual([x for x in got if "EXL3" in x], [str(f) for f in sorted(d.resolve().glob("*.safetensors"))])
 
+    def test_the_model_s_own_n_gram_tables_are_not_needed(self):
+        d = self.put(T.model())
+        T.write(d / "ngram_embedding.safetensors", {"model.layers.1.engram_layer.multi_head_embedding.embedding.weight": ["I8", [4], bytes(4)]})
+        r = P.write_pack(self.pack, d, self.out)
+        self.assertEqual([f.name for f in r["tables"]], ["ngram_embedding.safetensors"])
+        self.assertNotIn("ngram_embedding", (self.out / "tensors.txt").read_text())
+        said = subprocess.run([sys.executable, P.__file__, "--pack", self.pack, "--experts", d, "--out", self.dir / "o2"], capture_output=True, text=True)
+        self.assertIn("ngram_embedding.safetensors (0.0 GB) is not needed", said.stdout)
+        (d / "ngram_embedding.safetensors").unlink()                 # (and without the file: nothing is said, the same lines)
+        self.assertEqual(P.write_pack(self.pack, d, self.dir / "o3")["tables"], [])
+        self.assertEqual((self.dir / "o3" / "tensors.txt").read_bytes(), (self.out / "tensors.txt").read_bytes())
+
     def test_refusals_in_plain_words(self):
         t = T.model()
         self.refused(self.put({k: v for k, v in t.items() if ".experts." not in k}), "not a whole EXL3 model of Hy4-Flash, 288 of")

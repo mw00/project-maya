@@ -161,7 +161,9 @@ def read_folder(folder: pathlib.Path) -> dict:
     said = json.loads(index.read_text(encoding="utf-8"))["weight_map"] if index.exists() else None
     bad, out = [], {}
     if said is not None:
-        bad += ["%s: in the index, not in the folder" % f for f in sorted(set(said.values()) - set(here))]
+        need = {f for n, f in said.items() if not stays(n)}        # (a file of nothing but the n-gram tables may be left out)
+        bad += ["%s: in the index, not in the folder" % f for f in sorted(need - set(here))]
+        said = {n: f for n, f in said.items() if f in need or f in here}
     for f in here:
         try:
             got = read_file(folder / f)

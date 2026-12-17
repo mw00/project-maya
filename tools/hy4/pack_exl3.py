@@ -121,6 +121,12 @@ def check_lines(text: str, folder: pathlib.Path, g: dict) -> None:
         raise R.PackError(bad)
 
 
+def unused_tables(folder: pathlib.Path, used: list) -> list:
+    """The files of the folder that hold nothing but the model's n-gram tables: the GGUF files' tables are used."""
+    rest = [f for f in sorted(folder.glob("*.safetensors")) if f not in used]
+    return [f for f in rest if all(".engram_layer.multi_head_embedding." in n for n in R.read_file(f))]
+
+
 def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> dict:
     experts, full = experts.resolve(), out.resolve()
     if full == experts or experts in full.parents:
@@ -168,7 +174,7 @@ def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> 
     (out / "tensors.txt").write_text(text, encoding="utf-8")     # (last: the file the engine looks for)
     every = [x for layer in m.layers.values() for x in layer.experts]
     return dict(k2=sorted({x.k2[0] for x in m.layers.values()}), experts=len(every), bytes=sum(x.bytes for x in every),
-                files=len(files), skipped=R.skipped_text(m), size=sum(f.stat().st_size for f in out.rglob("*") if f.is_file()))
+                files=len(files), skipped=R.skipped_text(m), tables=unused_tables(experts, files), size=sum(f.stat().st_size for f in out.rglob("*") if f.is_file()))
 
 
 def main() -> int:
@@ -185,6 +191,9 @@ def main() -> int:
     print("%s: %d experts at K %s, %.2f GB in %d files, not copied. The pack itself: %.1f MB" %
           (a.out, r["experts"], ", ".join(map(R.k_text, r["k2"])), r["bytes"] / 1e9, r["files"], r["size"] / 1e6))
     print(r["skipped"])
+    for f in r["tables"]:
+        print("%s (%.1f GB) is not needed: the n-gram tables come from the GGUF files set up before" %
+              (f.name, f.stat().st_size / 1e9))
     return 0
 
 

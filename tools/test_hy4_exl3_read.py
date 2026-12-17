@@ -389,6 +389,14 @@ class Exl3Read(unittest.TestCase):
                 self.assertIn(n + ": in engram.safetensors, the index says a.safetensors" if said else
                               "engram.safetensors: in the folder, not in the index", str(e.exception))
 
+    def test_the_engram_tables_left_out_though_the_index_names_them(self):
+        n = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
+        want = R.read_model(self.geo, self.put(model()))
+        got = R.read_model(self.geo, self.put(model(), index=lambda x: x.update({n: "engram.safetensors"})))
+        self.assertEqual(sorted(got.left), sorted(want.left))
+        self.refused(model(), "c.safetensors: in the index, not in the folder",         # (one other tensor in it: needed)
+                     index=lambda x: x.update({n: "c.safetensors", "y": "c.safetensors"}))
+
     def test_a_geometry_without_a_number(self):
         for k in GEO:
             self.geo.write_text("".join("%s %s\n" % x for x in GEO.items() if x[0] != k))
