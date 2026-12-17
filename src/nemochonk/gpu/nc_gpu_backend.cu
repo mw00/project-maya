@@ -259,9 +259,15 @@ __global__ void gemm_q8_0_tile_kernel(const uint8_t * __restrict__ W, const floa
 }
 
 __global__ void quant_x_q8_kernel(const float * __restrict__ x, int x_stride, int32_t * __restrict__ xq,
-                                    float * __restrict__ xd, int n_in) {
+                                    float * __restrict__ xd, int n_in,
+                                    const int32_t * __restrict__ router_ids = nullptr,
+                                    const uint8_t * const * __restrict__ owner_table = nullptr) {
     const int b    = (int) blockIdx.x;
     const int t    = (int) blockIdx.y;
+    if (owner_table && router_ids) {
+        const int32_t eid = router_ids[t];
+        if (eid < 0 || owner_table[eid] == nullptr) { return; }
+    }
     const int lane = (int) (threadIdx.x & 31);
     const int nb   = n_in >> 5;
     const float v  = x[(size_t) t * x_stride + (size_t) b * 32u + lane];
@@ -2217,6 +2223,21 @@ __global__ void moe_down_slot_mxfp4_grouped_dp4a_kernel(const uint8_t * __restri
     }
 }
 
+__global__ void pack_helper_req_kernel(const float * __restrict__ latent, const int32_t * __restrict__ ids,
+                                       const float * __restrict__ wts, int n_lat, int n_kw,
+                                       uint32_t * __restrict__ dst_u32) {
+    const int tot = n_lat + 2 * n_kw;
+    for (int i = (int) threadIdx.x; i < tot; i += (int) blockDim.x) {
+        if (i < n_lat) {
+            dst_u32[i] = __float_as_uint(latent[i]);
+        } else if (i < n_lat + n_kw) {
+            dst_u32[i] = static_cast<uint32_t>(ids[i - n_lat]);
+        } else {
+            dst_u32[i] = __float_as_uint(wts[i - n_lat - n_kw]);
+        }
+    }
+}
+
 __global__ void moe_down_reduce_kernel(const float * __restrict__ slot_out, float * __restrict__ out, int n_out,
                                        int k, const int32_t * __restrict__ router_ids = nullptr,
                                        const uint8_t * const * __restrict__ owner_table = nullptr) {
@@ -2675,6 +2696,7 @@ struct Workspace {
     int64_t * d_pos0 = nullptr;
     uint32_t * d_seq = nullptr;
     int32_t * xq = nullptr;
+    uint32_t * helper_req = nullptr;
     int32_t * sel = nullptr;
     int32_t * part_id = nullptr, * id_scalar = nullptr;
     uint8_t * embd_row_d = nullptr;
@@ -2760,7 +2782,7 @@ struct LayerGpu {
     std::vector<uint8_t>  exp_loc;        // 0=Lead VRAM, 1=Helper VRAM, 2=RAM/SSD
     std::vector<uint64_t> mixed_exp_hits; // cumulative hit count per expert (mixed helper)
     std::vector<float>    exp_score;    // decaying score for live hot-expert swapping
-    int32_t *             h_ids_copy = nullptr;
+    int                   exch_idx = -1;
     int                   last_T_recorded = 0;
     bool                  has_ids_pending = false;
 
@@ -3146,6 +3168,14 @@ class cuda_backend final : public backend {
                 mixed_sync_host_     = (sync_ev && std::strcmp(sync_ev, "host") == 0);
                 const int zc_env     = env_flag("MAYA_NC_HELPER_ZEROCOPY");
                 mixed_zerocopy_      = (zc_env >= 0) ? (zc_env == 1) : devs_[(size_t) helper_di_].integrated;
+                const char * reb_ev  = std::getenv("MAYA_NC_REBALANCE_EVERY");
+                if (reb_ev && *reb_ev) {
+                    char * end = nullptr;
+                    const long rv = std::strtol(reb_ev, &end, 10);
+                    if (end == reb_ev + std::strlen(reb_ev) && rv >= 0) {
+                        rebalance_every_ = (uint64_t) rv;
+                    }
+                }
                 init_profile_path();
                 load_expert_profile();
                 init_helper_exchange();
@@ -3772,10 +3802,8 @@ class cuda_backend final : public backend {
                         allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_d)));
                         uploaded_vram += 2u * tbytes;
 
-                        // Tiny pinned router_ids copy buffer for zero-sync host hit tracking
-                        NCCK(cudaHostAlloc(&l.h_ids_copy, (size_t) kBatchMax * (size_t) std::max<uint32_t>(1, k_) * sizeof(int32_t),
-                                           cudaHostAllocPortable));
-                        host_pinned_allocs_.push_back(l.h_ids_copy);
+                        // Per-layer packed exchange slot (single D2H DMA + zero-copy hit tracking)
+                        l.exch_idx = alloc_helper_exch_slot();
                     } else {
                         cudaSetDevice(devs_[(size_t) di].runtime);
                         l.exp_tier.assign(n_exp_, 2);
@@ -4353,6 +4381,8 @@ class cuda_backend final : public backend {
             w.d_pos0 = reinterpret_cast<int64_t *>(w.take_i(2));
             w.d_seq  = reinterpret_cast<uint32_t *>(w.take_i(1));
             w.xq = w.take_i((size_t) kBatchMax * (q8_max_in / 4u));
+            w.helper_req = reinterpret_cast<uint32_t *>(w.take_i(
+                (size_t) kBatchMax * (size_t) std::max<int64_t>(1, L_ + 2 * (int64_t) std::max<uint32_t>(1, k_))));
             w.xd = w.take((size_t) kBatchMax * (q8_max_in / 32u));
             w.x16_scale = w.take((size_t) kBatchMax);
             w.x16 = reinterpret_cast<__half *>(w.take_i((size_t) kBatchMax * ((q8_max_in + 1u) / 2u)));
@@ -4692,6 +4722,9 @@ class cuda_backend final : public backend {
         if (s.last_h) {
             cudaSetDevice(devs_[0].runtime);
             NCCK(cudaMemset(s.last_h, 0, (size_t) E_ * sizeof(float)));
+        }
+        if (mixed_helper_) {
+            process_expert_hits_and_rebalance(0, /*force_boundary=*/true);
         }
     }
     void seq_copy(int32_t src, int32_t dst) override {
@@ -5062,20 +5095,17 @@ class cuda_backend final : public backend {
     int  n_lead_devs_ = 0;
     int  exch_slot_ = 0;
     uint64_t rebalance_tokens_ = 0;
+    uint64_t rebalance_every_ = 512;
     uint64_t rebalance_swaps_ = 0;
     std::string profile_path_;
     std::vector<std::vector<uint64_t>> loaded_profile_hits_;
     struct HelperExchSlot {
-        float *   h_latent = nullptr;
-        int32_t * h_ids = nullptr;
-        float *   h_wts = nullptr;
-        float *   h_out = nullptr;
-        float *   d_helper_latent = nullptr;
-        int32_t * d_helper_ids = nullptr;
-        float *   d_helper_wts = nullptr;
-        float *   d_helper_out = nullptr;
+        uint32_t * h_req = nullptr;  // packed [T*L floats | T*k int32 | T*k floats]
+        float *    h_out = nullptr;  // [T*L floats]
+        uint32_t * d_helper_req = nullptr;
+        float *    d_helper_out = nullptr;
     };
-    HelperExchSlot exch_[2];
+    std::vector<HelperExchSlot> exch_;
 
     void init_profile_path() {
         const char * env = std::getenv("MAYA_NC_PROFILE");
@@ -5151,38 +5181,6 @@ class cuda_backend final : public backend {
     }
 
     void init_helper_exchange() {
-#if defined(MAYA_USE_HIP)
-        const unsigned int exch_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
-#else
-        const unsigned int exch_flags = cudaHostAllocMapped | cudaHostAllocPortable;
-#endif
-        const size_t lat_b = (size_t) kBatchMax * (size_t) std::max<int64_t>(L_, 1) * sizeof(float);
-        const size_t id_b  = (size_t) kBatchMax * (size_t) std::max<uint32_t>(k_, 1) * sizeof(int32_t);
-        const size_t wt_b  = (size_t) kBatchMax * (size_t) std::max<uint32_t>(k_, 1) * sizeof(float);
-        cudaSetDevice(devs_[0].runtime);
-        for (int s = 0; s < 2; ++s) {
-            NCCK(cudaHostAlloc(&exch_[s].h_latent, lat_b, exch_flags));
-            NCCK(cudaHostAlloc(&exch_[s].h_ids,    id_b,  exch_flags));
-            NCCK(cudaHostAlloc(&exch_[s].h_wts,    wt_b,  exch_flags));
-            NCCK(cudaHostAlloc(&exch_[s].h_out,    lat_b, exch_flags));
-            host_pinned_allocs_.push_back(exch_[s].h_latent);
-            host_pinned_allocs_.push_back(exch_[s].h_ids);
-            host_pinned_allocs_.push_back(exch_[s].h_wts);
-            host_pinned_allocs_.push_back(exch_[s].h_out);
-            ram_bytes_ += (uint64_t) (2u * lat_b + id_b + wt_b);
-        }
-        if (mixed_zerocopy_) {
-            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-            for (int s = 0; s < 2; ++s) {
-                if (cudaHostGetDevicePointer(&exch_[s].d_helper_latent, exch_[s].h_latent, 0) != cudaSuccess ||
-                    cudaHostGetDevicePointer(&exch_[s].d_helper_ids,    exch_[s].h_ids,    0) != cudaSuccess ||
-                    cudaHostGetDevicePointer(&exch_[s].d_helper_wts,    exch_[s].h_wts,    0) != cudaSuccess ||
-                    cudaHostGetDevicePointer(&exch_[s].d_helper_out,    exch_[s].h_out,    0) != cudaSuccess) {
-                    mixed_zerocopy_ = false;
-                    break;
-                }
-            }
-        }
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
             for (int s = 0; s < 2; ++s) {
@@ -5195,14 +5193,46 @@ class cuda_backend final : public backend {
         }
     }
 
-    void process_expert_hits_and_rebalance(int T) {
+    int alloc_helper_exch_slot() {
+#if defined(MAYA_USE_HIP)
+        const unsigned int exch_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
+#else
+        const unsigned int exch_flags = cudaHostAllocMapped | cudaHostAllocPortable;
+#endif
+        const size_t req_words = (size_t) kBatchMax * (size_t) std::max<int64_t>(1, L_ + 2 * (int64_t) std::max<uint32_t>(1, k_));
+        const size_t req_b = req_words * sizeof(uint32_t);
+        const size_t out_b = (size_t) kBatchMax * (size_t) std::max<int64_t>(L_, 1) * sizeof(float);
+        HelperExchSlot slot;
+        cudaSetDevice(devs_[0].runtime);
+        NCCK(cudaHostAlloc(&slot.h_req, req_b, exch_flags));
+        NCCK(cudaHostAlloc(&slot.h_out, out_b, exch_flags));
+        host_pinned_allocs_.push_back(slot.h_req);
+        host_pinned_allocs_.push_back(slot.h_out);
+        ram_bytes_ += (uint64_t) (req_b + out_b);
+        if (mixed_zerocopy_) {
+            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+            if (cudaHostGetDevicePointer(&slot.d_helper_req, slot.h_req, 0) != cudaSuccess ||
+                cudaHostGetDevicePointer(&slot.d_helper_out, slot.h_out, 0) != cudaSuccess) {
+                mixed_zerocopy_ = false;
+                slot.d_helper_req = nullptr;
+                slot.d_helper_out = nullptr;
+            }
+        }
+        const int idx = (int) exch_.size();
+        exch_.push_back(slot);
+        return idx;
+    }
+
+    void process_expert_hits_and_rebalance(int T, bool force_boundary = false) {
         if (!mixed_helper_) { return; }
         auto tally_layer = [&](LayerGpu & l) {
-            if (!l.has_helper || !l.has_ids_pending || !l.h_ids_copy) { return; }
+            if (!l.has_helper || !l.has_ids_pending || l.exch_idx < 0) { return; }
             l.has_ids_pending = false;
+            const int32_t * ids = reinterpret_cast<const int32_t *>(
+                exch_[(size_t) l.exch_idx].h_req + (size_t) l.last_T_recorded * (size_t) L_);
             const int n = l.last_T_recorded * (int) k_;
             for (int i = 0; i < n; ++i) {
-                const int32_t eid = l.h_ids_copy[i];
+                const int32_t eid = ids[i];
                 if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
                 ++l.mixed_exp_hits[(size_t) eid];
                 l.exp_score[(size_t) eid] += 1.0f;
@@ -5216,8 +5246,9 @@ class cuda_backend final : public backend {
         if (mtp_) { tally_layer(mtp_layer_); }
 
         rebalance_tokens_ += (uint64_t) std::max(0, T);
-        static constexpr uint64_t kRebalanceInterval = 64;
-        if (rebalance_tokens_ < kRebalanceInterval) { return; }
+        if (rebalance_every_ == 0) { return; }
+        const uint64_t thresh = force_boundary ? std::min<uint64_t>(64, rebalance_every_) : rebalance_every_;
+        if (rebalance_tokens_ < thresh) { return; }
         rebalance_tokens_ = 0;
 
         auto rebalance_layer = [&](LayerGpu & l) {
@@ -5236,7 +5267,7 @@ class cuda_backend final : public backend {
             std::sort(helper_es.begin(), helper_es.end(), [&](uint32_t a, uint32_t b) {
                 return l.exp_score[a] > l.exp_score[b];
             });
-            static constexpr size_t kMaxSwapsPerLayer = 4;
+            static constexpr size_t kMaxSwapsPerLayer = 2;
             const size_t lim = std::min({kMaxSwapsPerLayer, lead_es.size(), helper_es.size()});
             bool swapped = false;
             for (size_t i = 0; i < lim; ++i) {
@@ -6041,7 +6072,7 @@ class cuda_backend final : public backend {
                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.xq, w.xd, w.exp_up);
             NCCK(cudaGetLastError());
             quant_x_q8_kernel<<<dim3((unsigned) (Fx_ >> 5), (unsigned) n_pairs, 1u), 32, 0, st>>>(
-                w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_);
+                w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, up_tbl ? ids_d : nullptr, up_tbl);
             NCCK(cudaGetLastError());
             moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 8), (unsigned) max_u, 1u), 256, 0, st>>>(
                 dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
@@ -6065,7 +6096,7 @@ class cuda_backend final : public backend {
             // Reuse w.buf_a as temporary [T][k][L] slot output (k*L = 7680 <= buf_sz = 12288)
             if ((Fx_ % 256) == 0) {
                 quant_x_q8_kernel<<<dim3((unsigned) (Fx_ >> 5), (unsigned) (T * (int) k_), 1u), 32, 0, st>>>(
-                    w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_);
+                    w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, up_tbl ? ids_d : nullptr, up_tbl);
                 NCCK(cudaGetLastError());
                 const dim3 dn_grid((unsigned) grid_for((int) L_, 8), k_, (unsigned) T);
                 moe_down_slot_mxfp4_dp4a_kernel<<<dn_grid, 256, 0, st>>>(
@@ -6126,7 +6157,7 @@ class cuda_backend final : public backend {
         }
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
-        HelperExchSlot & ex = exch_[slot];
+        HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
 
         // 1. Router + latent_down on Lead (reads ONLY w.shortcut)
         launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
@@ -6143,18 +6174,16 @@ class cuda_backend final : public backend {
         stage_ssd_experts_if_needed(l, w, T, st);
         launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
 
-        // 2. Async D2H of tiny latent + router_ids + router_wts (+ hit tracking copy)
-        const size_t lat_bytes = (size_t) T * (size_t) L_ * sizeof(float);
-        const size_t id_bytes  = (size_t) T * (size_t) k_ * sizeof(int32_t);
-        const size_t wt_bytes  = (size_t) T * (size_t) k_ * sizeof(float);
-        NCCK(cudaMemcpyAsync(ex.h_latent, w.latent, lat_bytes, cudaMemcpyDeviceToHost, st));
-        NCCK(cudaMemcpyAsync(ex.h_ids,    w.router_ids, id_bytes, cudaMemcpyDeviceToHost, st));
-        NCCK(cudaMemcpyAsync(ex.h_wts,    w.router_wts, wt_bytes, cudaMemcpyDeviceToHost, st));
-        if (l.h_ids_copy) {
-            NCCK(cudaMemcpyAsync(l.h_ids_copy, w.router_ids, id_bytes, cudaMemcpyDeviceToHost, st));
-            l.last_T_recorded = T;
-            l.has_ids_pending = true;
-        }
+        // 2. Pack latent + router_ids + router_wts into ONE single contiguous D2H DMA
+        const int n_lat = T * (int) L_;
+        const int n_kw  = T * (int) k_;
+        pack_helper_req_kernel<<<1, 256, 0, st>>>(w.latent, w.router_ids, w.router_wts, n_lat, n_kw, w.helper_req);
+        NCCK(cudaGetLastError());
+        const size_t req_bytes = (size_t) (n_lat + 2 * n_kw) * sizeof(uint32_t);
+        const size_t lat_bytes = (size_t) n_lat * sizeof(float);
+        NCCK(cudaMemcpyAsync(ex.h_req, w.helper_req, req_bytes, cudaMemcpyDeviceToHost, st));
+        l.last_T_recorded = T;
+        l.has_ids_pending = true;
         NCCK(cudaEventRecord(lead.ev_req[slot], st));
 
         // 3. Enqueue Helper's offloaded routed experts on helper.stream
@@ -6170,15 +6199,15 @@ class cuda_backend final : public backend {
         const int32_t * h_ids_d = nullptr;
         const float *   h_wts_d = nullptr;
         float *         h_out_d = nullptr;
-        if (mixed_zerocopy_ && ex.d_helper_latent) {
-            h_lat_d = ex.d_helper_latent;
-            h_ids_d = ex.d_helper_ids;
-            h_wts_d = ex.d_helper_wts;
+        if (mixed_zerocopy_ && ex.d_helper_req) {
+            h_lat_d = reinterpret_cast<const float *>(ex.d_helper_req);
+            h_ids_d = reinterpret_cast<const int32_t *>(ex.d_helper_req + n_lat);
+            h_wts_d = reinterpret_cast<const float *>(ex.d_helper_req + n_lat + n_kw);
             h_out_d = ex.d_helper_out;
         } else {
-            NCCK(cudaMemcpyAsync(hw.latent,     ex.h_latent, lat_bytes, cudaMemcpyHostToDevice, helper.stream));
-            NCCK(cudaMemcpyAsync(hw.router_ids, ex.h_ids,    id_bytes,  cudaMemcpyHostToDevice, helper.stream));
-            NCCK(cudaMemcpyAsync(hw.router_wts, ex.h_wts,    wt_bytes,  cudaMemcpyHostToDevice, helper.stream));
+            NCCK(cudaMemcpyAsync(hw.latent,     ex.h_req,                lat_bytes,                         cudaMemcpyHostToDevice, helper.stream));
+            NCCK(cudaMemcpyAsync(hw.router_ids, ex.h_req + n_lat,        (size_t) n_kw * sizeof(int32_t),   cudaMemcpyHostToDevice, helper.stream));
+            NCCK(cudaMemcpyAsync(hw.router_wts, ex.h_req + n_lat + n_kw, (size_t) n_kw * sizeof(float),     cudaMemcpyHostToDevice, helper.stream));
             h_lat_d = hw.latent;
             h_ids_d = hw.router_ids;
             h_wts_d = hw.router_wts;
@@ -6186,7 +6215,7 @@ class cuda_backend final : public backend {
         }
         launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.helper_up_table_d, l.helper_dn_table_d,
                                 hw, h_lat_d, h_ids_d, h_wts_d, h_out_d, T, helper.stream);
-        if (!(mixed_zerocopy_ && ex.d_helper_latent)) {
+        if (!(mixed_zerocopy_ && ex.d_helper_req)) {
             NCCK(cudaMemcpyAsync(ex.h_out, hw.routed, lat_bytes, cudaMemcpyDeviceToHost, helper.stream));
         }
         NCCK(cudaEventRecord(helper.ev_done[slot], helper.stream));
@@ -6198,7 +6227,7 @@ class cuda_backend final : public backend {
     void finish_helper_moe(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st) {
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
-        HelperExchSlot & ex = exch_[slot];
+        HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
 
         // 1. Run shared expert on Lead (still overlapping Helper)
         launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st);
