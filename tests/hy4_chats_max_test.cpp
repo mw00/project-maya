@@ -1,4 +1,4 @@
-// tests/hy4_chats_max_test.cpp - no more chats at once than there are sets of Engram rows (hy4_chats_max.hpp)
+// tests/hy4_chats_max_test.cpp - no more chats at once than there are sets of Engram rows, and no test's fault in a normal start (hy4_chats_max.hpp)
 #include <cstdio>
 
 #include "hy4_chats_max.hpp"
@@ -17,6 +17,14 @@ int main() {
         for (int a = 0; a < n; ++a) CHECK(chat_set(a) == 0 || chat_set(a) == 1);   // (HY4_PP has the two)
     }
     CHECK(!chats_refused(3).empty());
+    // a start without --chats-test and --chats-fault passes over what the environment asks of them, every fault there is
+    for (int n = 1; n <= 11; ++n) {
+        const std::string v = std::to_string(n);
+        CHECK(chats_test_env(false, v.c_str()) == 0 && chats_test_env(true, v.c_str()) == n);
+        CHECK(chats_fault_line(n).find("HY4_CHATS_BREAK=" + v + " ") != std::string::npos);
+    }
+    CHECK(chats_test_env(true, nullptr) == 0 && chats_test_env(true, "") == 0 && chats_test_env(true, "0") == 0);
+    CHECK(chats_fault_line(0).find("TEST START") == 0 && chats_fault_line(0).find("none is set") != std::string::npos);
     std::puts("hy4_chats_max_test: ok");
     return 0;
 }

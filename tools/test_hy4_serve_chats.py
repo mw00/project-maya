@@ -421,5 +421,20 @@ class ServeChats(unittest.TestCase):
                 self.assertLess(sorted(e.read()[2:])[-2], 80)
 
 
+class Switches(unittest.TestCase):
+    def test_the_tests_switches_are_read_behind_their_argument_only(self):
+        for name in ("HY4_CHATS_BREAK", "HY4_CHATS_HASH"):
+            for f in sorted((ROOT / "src/hy4").iterdir()):
+                if f.name == "hy4_chats_test.inc":   # (--chats-test's own driver)
+                    continue
+                text = f.read_text(encoding="utf-8")
+                reads = re.findall(r'(\S+ ?\S*)getenv\("' + name + '"', text)
+                behind = re.findall(r'chats_test_env\((?:o\.chats_tests|true), std::getenv\("' + name + '"', text)
+                self.assertEqual(len(reads), len(behind), f"{f.name} reads {name} in any start")
+        main = (ROOT / "src/hy4/hy4_main.cpp").read_text(encoding="utf-8")
+        # (and nothing but these two arguments asks for them)
+        self.assertEqual(re.findall(r'a == "([^"]+)"\)[^;]*chats_tests = true', main), ["--chats-test", "--chats-fault"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2262,7 +2262,7 @@ int main(int argc, char** argv) {
     hy4::Options o;
     std::string ids_arg, kld, chats_test;
     int gen = 0, chunks = 0;
-    bool top = false, serving = false;
+    bool top = false, serving = false, chats_fault = false;
     int trace = 0;
     int bench_layer = -1, bench_n = 16, bench_t = 1;
     std::vector<int> eos;
@@ -2294,7 +2294,9 @@ int main(int argc, char** argv) {
         // (tests: the later chats' room alone - --serve answers one request at a time, on --parallel's placement)
         else if (a == "--chats") o.chats = std::max(1, std::atoi(next().c_str()));
         else if (a == "--chat-ctx") o.chat_ctx = std::atoll(next().c_str());
-        else if (a == "--chats-test") chats_test = next();
+        else if (a == "--chats-test") chats_test = next(), o.chats_tests = true;
+        // (tests of the server: HY4_CHATS_BREAK's faults in --serve, said at every start)
+        else if (a == "--chats-fault") chats_fault = o.chats_tests = true;
         else if (a == "--gpus") o.gpus = parse_list(next());
         else if (a == "--max-context") o.max_ctx = std::atoll(next().c_str());
         else if (a == "--snap-every") o.snap_every = std::max(0, std::atoi(next().c_str()));   // (restore points)
@@ -2416,7 +2418,8 @@ int main(int argc, char** argv) {
     if (!draft_trial.empty()) return run_draft_trial(o, draft_trial, DraftArgs{n_draft, floor, n_more, sure, need});
     std::vector<std::string> child_args;   // (a drafting trial's: this start's arguments but its drafting and its mode)
     {
-        static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose"};
+        static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose",
+                                      "--chats-fault"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
                                       "--trace", "--images", "--chats-test", "--kld-save", "--profile-out"};
         for (int i = 1; i < argc; ++i) {
@@ -2446,6 +2449,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     for (const auto& l : m.info_lines()) std::fprintf(stderr, "%s\n", l.c_str());
+    if (chats_fault) {
+        const std::string l = hy4::chats_fault_line(hy4::chats_test_env(true, std::getenv("HY4_CHATS_BREAK")));
+        std::fprintf(stderr, "maya-hy4: %s\n", l.c_str());
+        if (serving) std::printf("NOTE %s\n", l.c_str());
+    }
     if (eos.empty()) eos.push_back(m.eos());
     if (n_draft < 0) n_draft = m.draft_default();
     if (m.has_dfly2()) n_draft = std::min(n_draft, m.draft_max());

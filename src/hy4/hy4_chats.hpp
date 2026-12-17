@@ -25,7 +25,7 @@
 
 namespace hy4 {
 
-// HY4_CHATS_BREAK=n (tests): one fault put in on purpose.  A test that passes with it proves nothing.  (10: not used)
+// HY4_CHATS_BREAK=n (tests: with --chats-test or --chats-fault only): one fault put in on purpose.  A test that passes with it proves nothing.  (10: not used)
 enum ChatFault {
     kFaultCache = 1,       // layer 5's cache is not exchanged: two chats write into the first one's
     kFaultRowCounts = 2,   // a window starts with the row counts of whoever was there last

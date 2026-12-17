@@ -14307,6 +14307,8 @@ Model::~Model() {
 // launch), cuBLAS's start and the buffers made at their first use; then the state as loaded - position 0, no tokens,
 // the MTP cache empty, the counts as they were
 bool Model::load(const Options& o, std::string& err) {
+    m->chat_break = chats_test_env(o.chats_tests, std::getenv("HY4_CHATS_BREAK"));
+    m->chat_hash = chats_test_env(o.chats_tests, std::getenv("HY4_CHATS_HASH")) != 0;
     // (HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)
     if (const char* as = std::getenv("HY4_ATTN_SUB")) {
         m->attn_sub_env = std::max(0, std::atoi(as));

@@ -290,7 +290,7 @@
             runner.cv.notify_all();
         }
     }
-    const bool chat_hash = std::getenv("HY4_CHATS_HASH") && std::atoi(std::getenv("HY4_CHATS_HASH")) != 0;
+    bool chat_hash = false;   // (tests: Model::load)
     // every way out of chats_go, the early ones too: no second stage, no window's picks or Engram set left set, and the
     // first chat bound - the server's loop counts on it, a prompt for it must not go into another chat's caches.  A start
     // made ahead (HY4_AHEAD) belongs to the chat that is bound now, so it goes before the exchange

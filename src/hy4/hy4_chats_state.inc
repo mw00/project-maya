@@ -3,8 +3,7 @@
 // is allocated and chat_bind returns at once
     Chats chats;
     std::string chats_off;   // (why this start went back to one chat)
-    // (tests: ChatFault)
-    const int chat_break = std::getenv("HY4_CHATS_BREAK") ? std::atoi(std::getenv("HY4_CHATS_BREAK")) : 0;
+    int chat_break = 0;   // (tests: ChatFault, Model::load)
     // the rows of a later chat's rings: the engine's rule (set_chunk) with Options::chat_ring for the slack and its own context
     int chat_ring_rows() const {
         return (int) std::min<int64_t>(o.chat_ctx, (int64_t) g.n_swa + std::max(o.chat_ring, Tc));

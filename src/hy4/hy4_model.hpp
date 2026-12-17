@@ -58,6 +58,7 @@ struct Options {
     int chats = 1;                // chats at once (hy4_chats.hpp; 1: one, nothing of it is allocated or used)
     int64_t chat_ctx = 65536;     // ... the context of each after the first (its caches are VRAM experts have otherwise)
     int chat_ring = 2048;         // ... and how far back its rings let it go without reading it again (ring_slack's)
+    bool chats_tests = false;     // ... --chats-test or --chats-fault: HY4_CHATS_BREAK and HY4_CHATS_HASH are read
     std::vector<int> layer_split; // the first layer of each GPU after the first (empty: fill each GPU in turn)
     int kv = -1;                  // the latent cache's rows: 0 F16, 1 8-bit (the latent int8 in blocks of 32 with F16
                                   // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), -1

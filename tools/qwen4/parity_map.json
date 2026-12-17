@@ -1622,6 +1622,7 @@
     "flag:--chats",
     "flag:--chat-ctx",
     "flag:--chats-test",
+    "flag:--chats-fault",
     "key:active",
     "key:parallel",
     "gen:rid",
