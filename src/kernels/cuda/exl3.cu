@@ -3575,6 +3575,123 @@ template <int K2, int cb> struct RunInner {
     }
 };
 
+// ---------------------------------------------------------------- maya-ik2's routed experts (Inkling 2)
+// The engine's own tables: group g's expert blob at blob[g] (the layout's three parts), its members' input rows and
+// output rows by index (ik_index), each member's 128 outputs a block through block_gemv / block_out - the decode GEMV
+// and the output rotation the token path above uses.  gate and up run in the same block (their outputs into shared
+// memory), so the capped SwiGLU needs no second pass and no counters.
+#if !defined(MAYA_USE_HIP)
+struct KIk {
+    const unsigned long long* blob;
+    const int* n;          // [G] members (null: one each)
+    const int* tok;        // input rows (null: the index)
+    const int* row;        // output rows (null: the index)
+    const float* x;        // gate / up input rows (F32)
+    size_t ldx;
+    float* gu;             // raw sums [row][gate | up] (h null)
+    size_t ldgu;
+    uint16_t* h;           // the capped SwiGLU [row] (FP16)
+    size_t ldh;
+    const float* sg;       // (by output row; null: 1)
+    const float* su;
+    float gcap, ucap;
+    const uint16_t* hin;   // down input rows (FP16)
+    size_t ldhin;
+    float* y;              // down's raw sums [row] (F32)
+    size_t ldy;
+    size_t suh[3], svh[3], tr[3];
+    int n_embd, n_ff;
+};
+// member j of group g: its index (into tok / row)
+__device__ __forceinline__ int ik_index(const KIk& a, int g, int j) { return a.n != nullptr ? g * 8 + j : g; }
+__device__ __forceinline__ int ik_members(const KIk& a, int g) { return a.n != nullptr ? min(a.n[g], 8) : 1; }
+__device__ __forceinline__ int ik_tok(const KIk& a, int i) { return a.tok != nullptr ? a.tok[i] : i; }
+__device__ __forceinline__ int ik_row(const KIk& a, int i) { return a.row != nullptr ? a.row[i] : i; }
+// Inkling 2's capped SwiGLU (ik2's swiglu_cap_kernel): gcap tanh(g / gcap) sigmoid(g) ucap tanh(u / ucap)
+__device__ __forceinline__ float ik_act(float g, float u, float gcap, float ucap) {
+    const float ga = gcap > 0.0f ? gcap * tanhf(g / gcap) : g;
+    const float ua = ucap > 0.0f ? ucap * tanhf(u / ucap) : u;
+    return ga * (1.0f / (1.0f + expf(-g))) * ua;
+}
+
+// grid (n_ff / 128, G): group blockIdx.y's gate and up for 128 outputs of each member, then the capped SwiGLU (or the
+// raw sums)
+template <int K2, int cb, int Tok>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_gu_kernel(const KIk a) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    __shared__ __align__(16) float gs[Tok * kCols];
+    __shared__ __align__(16) float us[Tok * kCols];
+    const int grp = blockIdx.y, g = blockIdx.x;
+    const unsigned long long ptr = a.blob[grp];
+    if (ptr <= 1ull) return;   // (none, or ik2's kHeldElsewhere: another GPU's)
+    const int nm = ik_members(a, grp);
+    if (nm <= 0) return;
+    const uint8_t* blob = blob_at(ptr);
+    const int warp = threadIdx.x >> 5;
+#pragma unroll 1
+    for (int r = 0; r < 2; ++r) {
+        Xin x;
+        if (warp < nm) x.f = a.x + (size_t) ik_tok(a, ik_index(a, grp, warp)) * a.ldx;
+        block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+                                        (const uint16_t*) (blob + a.suh[r]), nm, sm);
+        if (warp < nm)
+            block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh[r]) + g * kCols,
+                      (r == 0 ? gs : us) + warp * kCols);
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < nm * kCols; i += kThreads) {
+        const int j = i / kCols, c = i % kCols;
+        const size_t ro = (size_t) ik_row(a, ik_index(a, grp, j));
+        const float gv = gs[i], uv = us[i];
+        if (a.h == nullptr) {
+            a.gu[ro * a.ldgu + g * kCols + c] = gv;
+            a.gu[ro * a.ldgu + a.n_ff + g * kCols + c] = uv;
+        } else {
+            const float gsc = a.sg != nullptr ? a.sg[ro] : 1.0f, usc = a.su != nullptr ? a.su[ro] : 1.0f;
+            a.h[ro * a.ldh + g * kCols + c] = __half_as_ushort(__float2half_rn(ik_act(gv * gsc, uv * usc, a.gcap, a.ucap)));
+        }
+    }
+}
+
+// grid (n_embd / 128, G): group blockIdx.y's down for 128 outputs of each member, from its FP16 h row
+template <int K2, int cb, int Tok>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_down_kernel(const KIk a) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    const int grp = blockIdx.y, g = blockIdx.x;
+    const unsigned long long ptr = a.blob[grp];
+    if (ptr <= 1ull) return;
+    const int nm = ik_members(a, grp);
+    if (nm <= 0) return;
+    const uint8_t* blob = blob_at(ptr);
+    const int warp = threadIdx.x >> 5;
+    XinHalf x;
+    size_t ro = 0;
+    if (warp < nm) {
+        ro = (size_t) ik_row(a, ik_index(a, grp, warp));
+        x.h = a.hin + ro * a.ldhin;
+    }
+    block_gemv<K2, cb, XinHalf, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+                                        (const uint16_t*) (blob + a.suh[2]), nm, sm);
+    if (warp < nm)
+        block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh[2]) + g * kCols, a.y + ro * a.ldy + g * kCols);
+}
+
+template <int K2, int cb> struct RunIkGU {
+    static void run(const KIk& a, int G, bool one, cudaStream_t s) {
+        const dim3 grid((unsigned) (a.n_ff / kCols), (unsigned) G);
+        if (one) ik_gu_kernel<K2, cb, 1><<<grid, kThreads, 0, s>>>(a);
+        else ik_gu_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+template <int K2, int cb> struct RunIkDown {
+    static void run(const KIk& a, int G, bool one, cudaStream_t s) {
+        const dim3 grid((unsigned) (a.n_embd / kCols), (unsigned) G);
+        if (one) ik_down_kernel<K2, cb, 1><<<grid, kThreads, 0, s>>>(a);
+        else ik_down_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+#endif
+
 // ---------------------------------------------------------------- per-stream scratch
 constexpr size_t kPartFloats = (size_t) 2 << 20;   // split partials: 8 MB
 constexpr size_t kCounters = 16384;
@@ -4606,5 +4723,58 @@ void reconstruct_inner(const Mat& m, uint16_t* dst, cudaStream_t s) {
     }
     launch_check("reconstruct_inner");
 }
+
+// ---- maya-ik2's routed experts
+#if !defined(MAYA_USE_HIP)
+static bool ik_args(const IkArgs& a, const char* what, KIk& k) {
+    const bool ok = a.G > 0 && a.blob != nullptr && a.n_embd > 0 && a.n_ff > 0 && a.n_embd % kCols == 0 &&
+                    a.n_ff % kCols == 0 && a.n_embd <= kMaxMoeK && a.n_ff <= kMaxMoeK && a.lay.fmt == 0;
+    if (!ok) {
+        std::fprintf(stderr, "exl3 %s: not covered (G %d n_embd %d n_ff %d fmt %d)\n", what, a.G, a.n_embd, a.n_ff,
+                     a.lay.fmt);
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    k = KIk{};
+    k.blob = a.blob, k.n = a.n, k.tok = a.tok, k.row = a.row;
+    k.n_embd = a.n_embd, k.n_ff = a.n_ff;
+    for (int r = 0; r < 3; ++r) k.suh[r] = a.lay.suh[r], k.svh[r] = a.lay.svh[r], k.tr[r] = a.lay.trellis[r];
+    return true;
+}
+bool ik_gate_up(const IkArgs& a, const float* x, size_t ldx, float* gu, size_t ldgu, uint16_t* h, size_t ldh,
+                const float* sg, const float* su, float gcap, float ucap, cudaStream_t s) {
+    KIk k;
+    if (!ik_args(a, "ik_gate_up", k)) return false;
+    if (a.lay.k2[0] != a.lay.k2[1]) {
+        std::fprintf(stderr, "exl3 ik_gate_up: gate K %g != up K %g\n", a.lay.k2[0] / 2.0, a.lay.k2[1] / 2.0);
+        return false;
+    }
+    k.x = x, k.ldx = ldx, k.gu = gu, k.ldgu = ldgu, k.h = h, k.ldh = ldh, k.sg = sg, k.su = su, k.gcap = gcap,
+    k.ucap = ucap;
+    if (!dispatch<RunIkGU>(a.lay.k2[0], a.lay.cb, k, a.G, a.n == nullptr, s)) {
+        std::fprintf(stderr, "exl3 ik_gate_up: K %g cb %d\n", a.lay.k2[0] / 2.0, a.lay.cb);
+        return false;
+    }
+    launch_check("ik_gate_up");
+    return true;
+}
+bool ik_down(const IkArgs& a, const uint16_t* h, size_t ldh, float* y, size_t ldy, cudaStream_t s) {
+    KIk k;
+    if (!ik_args(a, "ik_down", k)) return false;
+    k.hin = h, k.ldhin = ldh, k.y = y, k.ldy = ldy;
+    if (!dispatch<RunIkDown>(a.lay.k2[2], a.lay.cb, k, a.G, a.n == nullptr, s)) {
+        std::fprintf(stderr, "exl3 ik_down: K %g cb %d\n", a.lay.k2[2] / 2.0, a.lay.cb);
+        return false;
+    }
+    launch_check("ik_down");
+    return true;
+}
+#else
+bool ik_gate_up(const IkArgs&, const float*, size_t, float*, size_t, uint16_t*, size_t, const float*, const float*,
+                float, float, cudaStream_t) {
+    return false;
+}
+bool ik_down(const IkArgs&, const uint16_t*, size_t, float*, size_t, cudaStream_t) { return false; }
+#endif
 
 }  // namespace maya::kernels::exl3

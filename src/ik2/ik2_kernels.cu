@@ -21,6 +21,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(MAYA_IK2_EXL3)
+#include "maya/kernels/exl3.hpp"   // (EXL3 experts: the trellis decode kernels)
+#endif
 
 namespace ik2::k {
 namespace {
@@ -8930,7 +8933,98 @@ void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base,
     check("argmax_gemv_i8_final");
 }
 
+// ---- EXL3 experts (ik2_kernels.cuh: kEXL3)
+namespace {
+int g_exl3_C = 0, g_exl3_F = 0;
+#if defined(MAYA_IK2_EXL3)
+namespace x3 = maya::kernels::exl3;
+// a part's matrix (k inputs, n outputs) by its type
+void exl3_kn(int type, int& kk, int& nn) {
+    kk = exl3_is_down(type) ? g_exl3_F : g_exl3_C;
+    nn = exl3_is_down(type) ? g_exl3_C : g_exl3_F;
+}
+// the layout of an expert whose gate part is at 0, up at eb0 and down at off_down (each [suh | svh | trellis])
+x3::ExpertLayout exl3_layout(int ty_gate, int ty_down, size_t eb0, size_t off_down) {
+    x3::ExpertLayout lay;
+    const size_t C = (size_t) g_exl3_C, F = (size_t) g_exl3_F;
+    const size_t base[3] = {0, eb0, off_down};
+    for (int r = 0; r < 3; ++r) {
+        const size_t kk = r < 2 ? C : F, nn = r < 2 ? F : C;
+        lay.suh[r] = base[r];
+        lay.svh[r] = base[r] + 2 * kk;
+        lay.trellis[r] = base[r] + 2 * kk + 2 * nn;
+    }
+    lay.k2[0] = lay.k2[1] = ty_gate >= 0 ? exl3_k2(ty_gate) : 0;
+    lay.k2[2] = ty_down >= 0 ? exl3_k2(ty_down) : 0;
+    lay.cb = exl3_cb(ty_gate >= 0 ? ty_gate : ty_down);
+    lay.fmt = 0;
+    return lay;
+}
+void exl3_fail(const char* what) {
+    std::fprintf(stderr, "maya-ik2: EXL3 experts: %s failed or is not covered\n", what);
+    std::fflush(stderr);
+    std::abort();
+}
+bool exl3_gu(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
+             int ty_up, size_t eb0, const float* x, int C, int F, float* gu, size_t ldgu, uint16_t* h, size_t ldh,
+             const float* sg, const float* su, float gcap, float ucap, cudaStream_t s) {
+    if (!is_exl3(ty_gate) && !is_exl3(ty_up)) return false;
+    if (ty_gate != ty_up || exl3_is_down(ty_gate) || C != g_exl3_C || F != g_exl3_F) exl3_fail("gate / up");
+    x3::IkArgs a;
+    a.blob = (const unsigned long long*) blob, a.n = n, a.tok = tok, a.row = row, a.G = G;
+    a.lay = exl3_layout(ty_gate, -1, eb0, 0);
+    a.lay.k2[2] = a.lay.k2[0];
+    a.n_embd = C, a.n_ff = F;
+    if (!x3::ik_gate_up(a, x, (size_t) C, gu, ldgu, h, ldh, sg, su, gcap, ucap, s)) exl3_fail("gate / up");
+    return true;
+}
+bool exl3_dn(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
+             const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
+    if (!is_exl3(ty_down)) return false;
+    if (!exl3_is_down(ty_down) || C != g_exl3_C || F != g_exl3_F) exl3_fail("down");
+    x3::IkArgs a;
+    a.blob = (const unsigned long long*) blob, a.n = n, a.tok = nullptr, a.row = row, a.G = G;
+    a.lay = exl3_layout(-1, ty_down, 0, off_down);
+    a.lay.k2[0] = a.lay.k2[1] = a.lay.k2[2];
+    a.n_embd = C, a.n_ff = F;
+    if (!x3::ik_down(a, h, (size_t) F, y, (size_t) C, s)) exl3_fail("down");
+    return true;
+}
+#else
+bool exl3_gu(const uint8_t* const*, const int*, const int*, const int*, int, int ty_gate, int ty_up, size_t,
+             const float*, int, int, float*, size_t, uint16_t*, size_t, const float*, const float*, float, float,
+             cudaStream_t) {
+    if (!is_exl3(ty_gate) && !is_exl3(ty_up)) return false;
+    std::fprintf(stderr, "maya-ik2: EXL3 experts: this build has no EXL3 kernels (NVIDIA builds only)\n");
+    std::abort();
+}
+bool exl3_dn(const uint8_t* const*, const int*, const int*, int, int ty_down, size_t, const uint16_t*, int, int,
+             float*, cudaStream_t) {
+    if (!is_exl3(ty_down)) return false;
+    std::fprintf(stderr, "maya-ik2: EXL3 experts: this build has no EXL3 kernels (NVIDIA builds only)\n");
+    std::abort();
+}
+#endif
+}  // namespace
+
+bool exl3_setup(int C, int F) {
+#if defined(MAYA_IK2_EXL3)
+    if (C <= 0 || F <= 0 || C % 128 || F % 128) return false;
+    g_exl3_C = C, g_exl3_F = F;
+    return true;
+#else
+    (void) C, (void) F;
+    return false;
+#endif
+}
+size_t exl3_part_bytes(int type) {
+    if (!is_exl3(type) || g_exl3_C <= 0) return 0;
+    const size_t C = (size_t) g_exl3_C, F = (size_t) g_exl3_F;
+    return 2 * C + 2 * F + (C / 16) * (F / 16) * 16 * (size_t) exl3_k2(type);
+}
+
 int block_values(int type) {
+    if (is_exl3(type)) return g_exl3_C * g_exl3_F;
     return type == kNVFP4 || type == kQ2_0 ? 64 : type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ? 32
          : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
                   type == kIQ3_XXS || type == kIQ3_S || type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S ||
@@ -8939,6 +9033,7 @@ int block_values(int type) {
              : 0;
 }
 size_t block_bytes(int type) {
+    if (is_exl3(type)) return exl3_part_bytes(type);
     return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kIQ4_NL ? 18 : type == kQ4_K ? 144
          : type == kQ5_K ? 176 : type == kQ6_K ? 210 : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74
          : type == kIQ3_XXS ? 98 : type == kIQ3_S ? 110 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136
@@ -9915,6 +10010,9 @@ void experts_down_mma(const uint8_t* const* blob, int S, size_t off_down, const 
 void experts_gate_up(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
                      const float* x, int C, int F, float* gu, cudaStream_t s) {
     if (S <= 0) return;
+    if (exl3_gu(blob, nullptr, tok, nullptr, S, ty_gate, ty_up, eb0, x, C, F, gu, (size_t) 2 * F, nullptr, 0, nullptr,
+                nullptr, 0.0f, 0.0f, s))
+        return;
     if (S <= 2) launch_experts_gate_up<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, gu, s);
     else launch_experts_gate_up<4, 4>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, gu, s);
     check("experts_gate_up");
@@ -9922,6 +10020,7 @@ void experts_gate_up(const uint8_t* const* blob, const int* tok, int S, int ty_g
 void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
                   float* y, cudaStream_t s) {
     if (S <= 0) return;
+    if (exl3_dn(blob, nullptr, nullptr, S, ty_down, off_down, h, C, F, y, s)) return;
     if (S <= 4) launch_experts_down<4, 2>(blob, S, ty_down, off_down, h, C, F, y, s);
     else launch_experts_down<4, 4>(blob, S, ty_down, off_down, h, C, F, y, s);
     check("experts_down");
@@ -9929,6 +10028,9 @@ void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_dow
 void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
                        int ty_up, size_t eb0, const float* x, int C, int F, float* gu, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, gu, (size_t) 2 * F, nullptr, 0, nullptr, nullptr,
+                0.0f, 0.0f, s))
+        return;
     const dim3 g((unsigned) ((2 * F + kGroupWarps * kGroupRows - 1) / (kGroupWarps * kGroupRows)), (unsigned) G);
     IK2_LAUNCH_QF(g, kGroupWarps * 32, s, qf_type(ty_gate) || qf_type(ty_up), experts_gate_up_g_kernel)(blob, n, tok, row, ty_gate, ty_up, eb0, x, C, F,
                                                             mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), gu);
@@ -9937,6 +10039,7 @@ void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok,
 void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_dn(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
 #ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_rg.inc's kernels for IQ1_S / IQ2_XXS groups, these sums to the bit)
     if (rg_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
 #endif
@@ -10002,6 +10105,13 @@ void experts_gate_up_swiglu_rows(const uint8_t* const* blob, const int* tok, int
                                  size_t eb0, const float* x, int C, int F, const float* sg, const float* su, float gcap,
                                  float ucap, uint16_t* h, const int* orow, int h_ld, cudaStream_t s) {
     if (S <= 0) return;
+    if ((is_exl3(ty_gate) || is_exl3(ty_up)) && orow != nullptr) {
+        std::fprintf(stderr, "maya-ik2: EXL3 experts: a tensor-parallel GPU's rows are not covered\n");
+        std::abort();
+    }
+    if (exl3_gu(blob, nullptr, tok, nullptr, S, ty_gate, ty_up, eb0, x, C, F, nullptr, 0, h,
+                (size_t) (h_ld > 0 ? h_ld : F), sg, su, gcap, ucap, s))
+        return;
     if (S <= 8) launch_experts_gate_up_swiglu<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s, orow, h_ld);
     else launch_experts_gate_up_swiglu<4, 4>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s, orow, h_ld);
     check("experts_gate_up_swiglu_rows");
@@ -10010,6 +10120,9 @@ void experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, int S, i
                             const float* x, int C, int F, const float* sg, const float* su, float gcap, float ucap,
                             uint16_t* h, cudaStream_t s) {
     if (S <= 0) return;
+    if (exl3_gu(blob, nullptr, tok, nullptr, S, ty_gate, ty_up, eb0, x, C, F, nullptr, 0, h, (size_t) F, sg, su, gcap,
+                ucap, s))
+        return;
     if (S <= 8) launch_experts_gate_up_swiglu<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s);
     else launch_experts_gate_up_swiglu<4, 4>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s);
     check("experts_gate_up_swiglu");
@@ -10019,6 +10132,8 @@ void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const in
                               int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                               const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, nullptr, 0, h, (size_t) F, sg, su, gcap, ucap, s))
+        return;
 #ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_rg.inc's kernels for IQ1_S / IQ2_XXS groups, these sums to the bit)
     if (rg_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s)) return;
 #endif
@@ -11136,6 +11251,27 @@ void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, int kv_cap, int 
 
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s) {
     if (!n) return;
+    if (is_exl3(type)) {   // (whole matrices, back to back: each part's rows [n][k] - the GGUF's [out][in])
+#if defined(MAYA_IK2_EXL3)
+        int kk = 0, nn = 0;
+        exl3_kn(type, kk, nn);
+        const size_t per = (size_t) kk * nn, pb = exl3_part_bytes(type);
+        if (!per || n % per) exl3_fail("decode_f16 (not whole matrices)");
+        for (size_t i = 0; i < n / per; ++i) {
+            const uint8_t* p = blocks + i * pb;
+            x3::Mat m;
+            m.suh = (const uint16_t*) p;
+            m.svh = (const uint16_t*) (p + 2 * (size_t) kk);
+            m.trellis = (const uint32_t*) (p + 2 * (size_t) kk + 2 * (size_t) nn);
+            m.k = kk, m.n = nn, m.k2 = exl3_k2(type), m.cb = exl3_cb(type);
+            x3::reconstruct_rows(m, out + i * per, false, s);
+        }
+        return;
+#else
+        exl3_gu(nullptr, nullptr, nullptr, nullptr, 0, type, type, 0, nullptr, 0, 0, nullptr, 0, nullptr, 0, nullptr,
+                nullptr, 0.0f, 0.0f, s);
+#endif
+    }
     if (type == kNVFP4 && n % 16 == 0 && (((uintptr_t) blocks & 3) == 0) && (((uintptr_t) out & 15) == 0)) {
         MAYA_LAUNCH(grid(n / 16), kBlk, s, decode_f16_nvfp4_kernel)(blocks, n / 16, out);
         check("decode_f16_nvfp4");
@@ -11167,6 +11303,10 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
 }
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s) {
     if (!n) return;
+    if (is_exl3(type)) {
+        std::fprintf(stderr, "maya-ik2: EXL3 experts: decode_f32 is not covered\n");
+        std::abort();
+    }
     if (type == kQ2_0 || type == kMXFP4) {
         MAYA_LAUNCH(grid(n), kBlk, s, decode_f32_q2_fp4_kernel)(type, blocks, n, out);
         check("decode_f32_q2_fp4");
@@ -11176,6 +11316,10 @@ void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStrea
     check("decode_f32");
 }
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
+    if (is_exl3(type)) {
+        std::fprintf(stderr, "maya-ik2: EXL3 experts: decode_host is not covered\n");
+        std::abort();
+    }
     if (type == kQ2_0 || type == kMXFP4) {
         for (size_t i = 0; i < n; ++i) out[i] = decode_value_q2_fp4(type, blocks, i);
         return;
@@ -11501,6 +11645,8 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
                                 int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                                 const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, nullptr, 0, h, (size_t) F, sg, su, gcap, ucap, s))
+        return;
 #ifdef MAYA_USE_HIP
     if (rq_gu(blob, n, tok, row, nullptr, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, F, s)) return;
 #endif
@@ -11514,6 +11660,7 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
 void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                       const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_dn(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
 #ifdef MAYA_USE_HIP
     if (rq_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
 #endif

@@ -1665,6 +1665,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # (third_party/ggml: ggml's IQ3_XXS grid and IQ4_XS values, src/ik2/ik2_iq_tables.h)
     target_include_directories(ik2_kernels PUBLIC ${_maya_gpu_include_directories} include src/ik2 third_party/ggml)
     target_link_libraries(ik2_kernels PUBLIC ${_maya_gpu_runtime_target})
+    # (NVIDIA: EXL3 experts - turboderp's exllamav3 quants of Inkling-2-Mini, tools/ik2/exl3_pack.py - on the EXL3
+    #  kernels maya-ds4 runs, src/kernels/cuda/exl3*.cu, compiled into this library: maya-ik2 does not link maya_kernels)
+    if(MAYA_ENABLE_CUDA AND NOT _ik2_hip)
+      target_sources(ik2_kernels PRIVATE src/kernels/cuda/exl3.cu src/kernels/cuda/exl3_legacy.cu)
+      target_compile_definitions(ik2_kernels PRIVATE MAYA_IK2_EXL3=1)
+    endif()
     # the engine: the experts in pinned host memory, a cache of them in VRAM; one GPU, or two (IK2_EP=1 / IK2_TP=1)
     # (the offload path's CPU lane, ik2_lane.cpp: its rows in ik2_exact.h's arithmetic on maya-hy4's lane threads -
     #  hy4_lane.cpp and what it needs from maya-ds4's CPU rows, built here as maya-hy4 builds them)

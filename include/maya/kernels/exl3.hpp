@@ -246,6 +246,27 @@ bool prefer_legacy_f32(int dev);
 /// where it is not built, FP16's).  d_out: device, 131072 floats.  Launch failures count in launch_errors().
 void legacy_decode_table(int cb, bool f32, float* d_out, cudaStream_t s);
 
+/// maya-ik2 (Inkling 2): routed experts on the engine's own tables.  Group g (G of them): its expert's blob at
+/// blob[g] (lay's three parts; 0 or 1 - ik2's "held on another GPU" - skipped), its n[g] <= 8 members (n null: one
+/// each); member j's index i = n ? g * 8 + j : g, its input row tok[i] and output row row[i] (null: i).  Each
+/// member's sums are its own (the weights decoded once for all of a group's members).  NVIDIA only (false on HIP).
+struct IkArgs {
+    const unsigned long long* blob = nullptr;
+    const int* n = nullptr;
+    const int* tok = nullptr;
+    const int* row = nullptr;
+    int G = 0;
+    ExpertLayout lay;
+    int n_embd = 0, n_ff = 0;
+};
+/// gate and up over x (F32 rows ldx floats apart).  h null: the raw sums, gu[row] = [gate | up] (2 n_ff floats, rows
+/// ldgu apart); else h[row] = FP16(gcap tanh(g / gcap) sigmoid(g) ucap tanh(u / ucap)), g = gate sg[row], u = up
+/// su[row] (sg / su null: 1; a cap of 0: none) - Inkling 2's capped SwiGLU, rows ldh apart.
+bool ik_gate_up(const IkArgs& a, const float* x, size_t ldx, float* gu, size_t ldgu, uint16_t* h, size_t ldh,
+                const float* sg, const float* su, float gcap, float ucap, cudaStream_t s);
+/// down over h (FP16 rows, ldh apart; member's row) -> y[row] (F32 rows, ldy apart), the raw sums.
+bool ik_down(const IkArgs& a, const uint16_t* h, size_t ldh, float* y, size_t ldy, cudaStream_t s);
+
 /// Launch failures of this family since the process started (each is also printed).
 int launch_errors();
 
