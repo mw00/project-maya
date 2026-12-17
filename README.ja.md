@@ -68,6 +68,8 @@ Maya の量子化はすべて、モデル名のあとに階層 (XS、S、M、L�
 | **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)**<br><sub>zai-org · [独自ライセンス](https://huggingface.co/zai-org/GLM-5.3) · 744 B、アクティブ 40 B · 最大 1M コンテキスト · テキストのみ</sub> | **Maya-XS** · `glm-5.3-maya-xs` | 170.0 GB | 192 GB のメモリ (VRAM と RAM の合計) にモデル全体が収まる; NVIDIA (V100 以降) と AMD ([詳細](docs/GLM53.md)) |
 | | UD-IQ2_M (unsloth) · `GLM-5.3-UD-IQ2_M` | 238.6 GB | 最大クラスのメモリ; オリジナルにより近い |
 | **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**<br><sub>DeepSeek · MIT · 748 B · 最大 1M コンテキスト · 画像対応</sub> | **[Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (推奨) · `deepseek-1214-maya-xs` | 283 GB | モデル、ドラフター、ビジョンタワーを約 121 GB のメモリに載せる (n-gram テーブルは SSD に置く); Intel Arc でも動作 (実験的) |
+| | **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | 元のモデルにより近い: 重み約 149 GB にドラフターとビジョンタワー (メモリ約 154 GB; n-gram テーブルは SSD に置く); Intel Arc でも動作 (実験的) |
+| | **[Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-m` | 338 GB | 3 つの中でフル精度に最も近い: 重み約 172 GB にドラフターとビジョンタワー (メモリ約 177 GB; n-gram テーブルは SSD に置く) |
 | | unsloth の 2 つの GGUF、UD-Q4_K_XL と UD-Q8_K_XL · `deepseek-1214-ud-q4_k_xl` ... | テーブル込みで 459-467 GB | それぞれに Maya の n-gram テーブル、ドラフター、ビジョンタワー |
 | **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**<br><sub>DeepSeek · MIT · 748 B</sub> | **Maya-S** (デフォルト) · `deepseek-maya-s` | 340 GB | メモリ量を問わず: VRAM と RAM に収まらない分は SSD から読み込む |
 | | Maya-XS (v2) · `deepseek-maya-xs` | 277 GB | 128 GB の PC のメモリにモデル全体を載せる (Engram テーブルは SSD に置く); v2 は v1 より元のモデルに約 12% 近く、書き出しが約 20% 速い - セットアップを再実行すると更新を案内します |

@@ -65,7 +65,7 @@ class Quants(unittest.TestCase):
         check.assert_called_once()
 
     def test_other_quants_refused(self):
-        for bad in ("gguf-q8", "maya-xs", "maya-s", "1214-gguf-iq3_xxs"):
+        for bad in ("gguf-q8", "maya-xs", "maya-s", "1214-maya-m", "1214-gguf-iq3_xxs"):
             with patch.object(maya, "fail", side_effect=Stop) as fail, \
                     patch.object(maya, "choose_ds4_quant", return_value=bad):
                 with self.assertRaises(Stop):

@@ -6,12 +6,17 @@ only what changed and starts; the model is not downloaded again.
 
 ## v1.2.23 - 2026-12-17
 
-Fixes and improvements for **DeepSeek-V4.1-Flash**, **Intel Arc**, and the **Monitor**: accurate memory reporting on
-unified-memory APUs, experimental Intel Arc support for DeepSeek-V4.1-Flash-1214 Maya-S with shared n-gram tables,
-start-up validation for uneven GGUF tensor-parallel splits, accurate model labels for hand-made DeepSeek GGUF packs,
-and an opt-in concurrency drafting gate. Default answers across all backends are unchanged from v1.2.22.
+Fixes and improvements for **DeepSeek-V4.1-Flash**, **Intel Arc**, and the **Monitor**: DeepSeek-V4.1-Flash-1214
+Maya-M in setup and the Models page, accurate memory reporting on unified-memory APUs, experimental Intel Arc support
+for DeepSeek-V4.1-Flash-1214 Maya-S with shared n-gram tables, start-up validation for uneven GGUF tensor-parallel
+splits, accurate model labels for hand-made DeepSeek GGUF packs, and an opt-in concurrency drafting gate. Default
+answers across all backends are unchanged from v1.2.22.
 
 ### Fixes and improvements
+- **Added DeepSeek-V4.1-Flash-1214 Maya-M to setup and the Models page** (`--model deepseek-1214-maya-m`). Six-file
+  IQ3_XXS split (about 172 GB of weights in memory plus the shared 161 GB Q6_K n-gram tables on the SSD, 2-bit DSpark
+  drafter, and BF16 vision tower — about 0.086 KL, closest to full precision of the three), automatically reusing
+  existing 1214 n-gram tables via hard links on NVIDIA and AMD.
 - **Fixed: Monitor memory reporting on unified-memory APUs (`maya-ds4`).** On unified-memory systems (such as AMD Strix
   Halo and Gorgon Halo), the expert read-ahead budget is now re-clamped after GPU memory allocation so `VRAM + RAM`
   cannot exceed physical memory, expert sizes are reported in GiB to match the rest of the dashboard, Linux tracks live

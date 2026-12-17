@@ -614,7 +614,7 @@ DS4_1214_MANIFEST = ROOT / "tools" / "ds4" / "download_1214.json"
 DS4_1214_UD = {"1214-gguf-q8": "UD-Q8_K_XL", "1214-gguf-q4": "UD-Q4_K_XL", "1214-gguf-iq1_s": "UD-IQ1_S",
                "1214-gguf-iq1_m": "UD-IQ1_M", "1214-gguf-iq2_xxs": "UD-IQ2_XXS", "1214-gguf-q2_k_xl": "UD-Q2_K_XL",
                "1214-gguf-iq3_xxs": "UD-IQ3_XXS", "1214-gguf-iq3_s": "UD-IQ3_S", "1214-gguf-q3_k_xl": "UD-Q3_K_XL"}
-DS4_1214_MAYA = ("1214-maya-xs", "1214-maya-s")
+DS4_1214_MAYA = ("1214-maya-xs", "1214-maya-s", "1214-maya-m")
 DS4_1214_QUANTS = DS4_1214_MAYA + tuple(DS4_1214_UD)
 # unsloth's low- and 3-bit 1214 GGUFs (IQ1 / IQ2 / Q2_K_XL / IQ3 / Q3_K_XL) are unlisted from pickers (the owner,
 # 17 Dec 2026); they still work when added by name or by hand, and existing installs keep working.  Listed unsloth 1214
@@ -638,13 +638,13 @@ DS4_MIN_CC = 70                                    # (V100 on: the experts' kern
 # shards + unsloth's MXFP8 shard of the Engram tables in <...-GGUF>/Engram), unsloth's GGUFs before their re-shard.
 DS4_GGUF_MANIFEST = ROOT / "tools" / "ds4" / "download_gguf.json"
 DS4_GGUF_PACK_TOOLS = ("tools/ds4/pack_gguf.py", "tools/ds4/chat_template.jinja")
-DS4_QUANTS = {"gguf-q8": "UD-Q8_K_XL", "gguf-q4": "UD-Q4_K_XL", "1214-maya-xs": "Maya-XS", "1214-maya-s": "Maya-S", "maya-s": "Maya-S", "maya-m": "Maya-M", "maya-xs": "Maya-XS",
+DS4_QUANTS = {"gguf-q8": "UD-Q8_K_XL", "gguf-q4": "UD-Q4_K_XL", "1214-maya-xs": "Maya-XS", "1214-maya-s": "Maya-S", "1214-maya-m": "Maya-M", "maya-s": "Maya-S", "maya-m": "Maya-M", "maya-xs": "Maya-XS",
               "exl3-2.25": "EXL3 2.25bpw", "exl3": "EXL3 2.9bpw", "exl3-3.5": "EXL3 3.5bpw", "abliterated-128g": "Mix-128G",
               "abliterated-256g": "Mix-256G", "gguf-iq1_s": "UD-IQ1_S", "gguf-iq1_m": "UD-IQ1_M",
               "gguf-iq2_xxs": "UD-IQ2_XXS", "gguf-q2_k_xl": "UD-Q2_K_XL", "gguf-iq3_xxs": "UD-IQ3_XXS",
               "gguf-iq3_s": "UD-IQ3_S", "gguf-q3_k_xl": "UD-Q3_K_XL"}
 DS4_QUANTS.update(DS4_1214_UD)
-DS4_MAYA = ("1214-maya-xs", "1214-maya-s", "maya-s", "maya-m", "maya-xs")
+DS4_MAYA = ("1214-maya-xs", "1214-maya-s", "1214-maya-m", "maya-s", "maya-m", "maya-xs")
 # unsloth's UD-Q4_K_XL is no longer in the setup's list (the owner, v1.1.34): --ds4-quant gguf-q4 and an install of it
 # work as before; the list shows it only on a PC that has it set up
 DS4_BY_HAND = ("gguf-q4",)
@@ -3332,11 +3332,15 @@ def choose_family(a, prev: dict) -> str:
     was1214 = default == "deepseek" and bool(prev) and ds4_is_1214(Q.config_key(prev))
     xs1214 = ds4_maya_published("1214-maya-xs")
     s1214 = ds4_maya_published("1214-maya-s")
-    if was1214 or xs1214 or s1214 or ds4_1214_ud_offered():
+    m1214 = ds4_maya_published("1214-maya-m")
+    if was1214 or xs1214 or s1214 or m1214 or ds4_1214_ud_offered():
         at = keys.index("deepseek")
-        own_1214 = ("Maya's own Maya-XS (~121 GB) and Maya-S (~149 GB of weights) GGUF quants" if xs1214 and s1214 else
+        own_parts = ([p for ok, p in ((xs1214, "Maya-XS (~121 GB)"), (s1214, "Maya-S (~149 GB of weights)"),
+                                      (m1214, "Maya-M (~172 GB of weights)")) if ok])
+        own_1214 = (f"Maya's own {', '.join(own_parts[:-1])} and {own_parts[-1]} GGUF quants" if len(own_parts) >= 2 else
                     "Maya's own Maya-XS GGUF quant (recommended; ~121 GB in memory)" if xs1214 else
-                    "Maya's own Maya-S GGUF quant (~149 GB of weights in memory)" if s1214 else "")
+                    "Maya's own Maya-S GGUF quant (~149 GB of weights in memory)" if s1214 else
+                    "Maya's own Maya-M GGUF quant (~172 GB of weights in memory)" if m1214 else "")
         rows.insert(at, (DS4_1214, None,
                          "DeepSeek's DeepSeek-V4.1-Flash-1214 (748B), the newer checkpoint: " +
                          (own_1214 +
@@ -9863,7 +9867,7 @@ def ds4_1214_tables_step(a, d: Path, models: Path) -> Path | None:
 
 
 def choose_ds4_1214_quant(a, prev: dict) -> str:
-    """DeepSeek-V4.1-Flash-1214's files: Maya's own quants first (Maya-XS and Maya-S, fit_recommendation picks the
+    """DeepSeek-V4.1-Flash-1214's files: Maya's own quants first (Maya-XS, Maya-S and Maya-M, fit_recommendation picks the
     largest published Maya quant that fits this PC's VRAM + RAM), then unsloth's GGUFs the list shows
     (DS4_1214_UD_LISTED; one set up before too).  A PC with another 1214 file set up keeps it as the default (the
     fitting Maya quant still marked recommended).  Before any Maya quant is published: unsloth's alone, none marked,
@@ -9875,6 +9879,7 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
         keys.append(before)
     if getattr(a, "backend", None) == "intel":         # (an Arc card: the quants run there - INTEL_DS4_QUANTS)
         keys = [k for k in keys if k in INTEL_DS4_QUANTS]
+        maya_1214 = [k for k in maya_1214 if k in keys]
         if not keys:                                   # (their files not pinned in this copy of Maya yet)
             shown = " / ".join(Q.shown("deepseek", k) for k in INTEL_DS4_QUANTS)
             fail(f"{shown}, the DeepSeek quants Maya runs on Intel, are not ready to download in this version of Maya "
@@ -9902,6 +9907,10 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
             gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~2.2 bits (IQ2_XXS), dense "
                                                             "weights Q8_0, n-gram tables Q6_K, its own 2-bit drafter, "
                                                             "~149 GB of weights in memory (tables on the SSD)")
+        elif k == "1214-maya-m":
+            gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~2.5 bits (IQ3_XXS / IQ2_XXS), "
+                                                            "dense weights Q8_0, n-gram tables Q6_K, its own 2-bit "
+                                                            "drafter, ~172 GB of weights in memory (tables on the SSD)")
         else:
             mk = ds4_gguf_model(k)
             gb = mk["download_gb"] - mk["files"].get(ds4_own_table(k) or "", 0) / 1e9 + tables
@@ -10463,6 +10472,8 @@ def choose_ds4_quant(a, prev: dict) -> str:
                              "(5-shard split), ~121 GB in memory",
              "1214-maya-s": "DeepSeek-V4.1-Flash-1214 Maya-S: experts in ~2.2 bits (IQ2_XXS), dense weights Q8_0, "
                             "n-gram tables Q6_K (6-shard split), ~149 GB of weights in memory (tables on the SSD)",
+             "1214-maya-m": "DeepSeek-V4.1-Flash-1214 Maya-M: experts in ~2.5 bits (IQ3_XXS / IQ2_XXS), dense weights "
+                            "Q8_0, n-gram tables Q6_K (6-shard split), ~172 GB of weights in memory (tables on the SSD)",
              "maya-s": "Maya's quant: experts in 2-3 bits, the most of it in memory",
              "maya-m": "Maya's quant: experts in 3.4 bits, closer to the original",
              "maya-xs": "Maya's smallest quant: experts in ~1.6 bits, the whole model in a 128 GB PC's memory",
@@ -10682,7 +10693,7 @@ def ds4_1214_maya_table_files(quant: str) -> dict:
 
 def ds4_shared_tables(quant: str, d: Path, models: Path, m: dict) -> dict | None:
     """One copy of the Q6_K n-gram (Engram) tables for unsloth's UD-IQ3_S and Maya's quants (1017), and between
-    1214 Maya-XS and Maya-S, whichever is on the disk first (download_gguf.json: unsloth's table shard holds the same
+    1214 Maya-XS, Maya-S and Maya-M, whichever is on the disk first (download_gguf.json: unsloth's table shard holds the same
     bytes as Maya's pair of shards, compared in full; "tables_as_maya").  Only when the other side's files are whole,
     by size AND sha256 (never assumed): a UD quant is then set up without its table shard (the Maya pair is read), a
     Maya quant without its pair (the other quant's pair or unsloth's shard is read).  None: nothing to share.  Else
@@ -15975,8 +15986,8 @@ def main() -> int:
                          f"quant (closer to the original; ~280 GB of VRAM + RAM), exl3-2.25 = turboderp's EXL3 quant "
                          f"at 2.25 bits (~{DS4_EXL3['exl3-2.25']['memory_gb']} GB of VRAM + RAM; all three V100 or "
                          "newer, or AMD); a Maya quant also as --model deepseek-maya-s / -maya-m / -maya-xs. "
-                         f"For {DS4_1214}: 1214-maya-xs (recommended), 1214-maya-s, 1214-gguf-q4, or 1214-gguf-q8 "
-                         "(also --model deepseek-1214-maya-xs / -maya-s / deepseek-1214-ud-*)")
+                         f"For {DS4_1214}: 1214-maya-xs (recommended), 1214-maya-s, 1214-maya-m, 1214-gguf-q4, or 1214-gguf-q8 "
+                         "(also --model deepseek-1214-maya-xs / -maya-s / -maya-m / deepseek-1214-ud-*)")
     ap.add_argument("--mm3-quant", choices=list(MM3_QUANTS) + list(Q.MM3_QUANT_ALIASES),
                     help=f"{MM3}'s files: exl3 = Mia-AiLab's EXL3 quant at 3.5 bits (NVIDIA; pictures, DSpark), "
                          "maya-xs (or gguf-xs) = Maya's MiniMax-M3.1-Flash-Maya-XS (experts ~1.6 bits, ~93 GB: a 128 GB "

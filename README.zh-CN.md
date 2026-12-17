@@ -66,6 +66,8 @@ git clone https://github.com/mw00/project-maya.git && cd project-maya
 | **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)**<br><sub>zai-org · [自有许可证](https://huggingface.co/zai-org/GLM-5.3) · 744 B，激活 40 B · 最高 1M 上下文 · 仅文本</sub> | **Maya-XS** · `glm-5.3-maya-xs` | 170.0 GB | 192 GB 内存池 (VRAM 与 RAM 合计) 即可容纳整个模型；NVIDIA (V100 及更新) 和 AMD ([详情](docs/GLM53.md)) |
 | | UD-IQ2_M (unsloth) · `GLM-5.3-UD-IQ2_M` | 238.6 GB | 最大的内存池；更接近原始模型 |
 | **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**<br><sub>DeepSeek · MIT · 748 B · 最高 1M 上下文 · 可读图片</sub> | **[Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (推荐) · `deepseek-1214-maya-xs` | 283 GB | 模型、草稿模型和视觉塔约占 121 GB 内存 (n-gram 表留在固态硬盘上)；也可在 Intel Arc 上运行 (实验性) |
+| | **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | 更接近原版：约 149 GB 权重加上草稿模型和视觉塔 (约 154 GB 内存；n-gram 表留在固态硬盘上)；也可在 Intel Arc 上运行 (实验性) |
+| | **[Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-m` | 338 GB | 三档中最接近全精度：约 172 GB 权重加上草稿模型和视觉塔 (约 177 GB 内存；n-gram 表留在固态硬盘上) |
 | | unsloth 的 2 个 GGUF，UD-Q4_K_XL 和 UD-Q8_K_XL · `deepseek-1214-ud-q4_k_xl` ... | 含表 459-467 GB | 每个都附带 Maya 的 n-gram 表、草稿模型和视觉塔 |
 | **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**<br><sub>DeepSeek · MIT · 748 B</sub> | **Maya-S** (默认) · `deepseek-maya-s` | 340 GB | 任意内存大小：显存和内存放不下的部分从固态硬盘读取 |
 | | Maya-XS (v2) · `deepseek-maya-xs` | 277 GB | 整个模型装进 128 GB 电脑的内存 (Engram 表留在固态硬盘上)；v2 比 v1 更接近原版约 12%，写作速度快约 20% - 再次运行安装程序会提示更新 |
