@@ -264,6 +264,9 @@ struct IkArgs {
 /// su[row] (sg / su null: 1; a cap of 0: none) - Inkling 2's capped SwiGLU, rows ldh apart.
 bool ik_gate_up(const IkArgs& a, const float* x, size_t ldx, float* gu, size_t ldgu, uint16_t* h, size_t ldh,
                 const float* sg, const float* su, float gcap, float ucap, cudaStream_t s);
+/// The scratch of ik_gate_up's split form (one pick a block: gate and up in blocks of their own) for up to max_picks
+/// picks: call once before any graph capture (false: the fused form only; EXL3_IK_GU_SPLIT=0 leaves it off).
+bool ik_prepare(int max_picks, int n_ff);
 /// down over h (FP16 rows, ldh apart; member's row) -> y[row] (F32 rows, ldy apart), the raw sums.
 bool ik_down(const IkArgs& a, const uint16_t* h, size_t ldh, float* y, size_t ldy, cudaStream_t s);
 

@@ -9011,6 +9011,7 @@ bool exl3_setup(int C, int F) {
 #if defined(MAYA_IK2_EXL3)
     if (C <= 0 || F <= 0 || C % 128 || F % 128) return false;
     g_exl3_C = C, g_exl3_F = F;
+    x3::ik_prepare(512, F);   // (the split gate / up's scratch: a token's picks, a verify window's)
     return true;
 #else
     (void) C, (void) F;

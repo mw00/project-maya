@@ -3601,6 +3601,8 @@ struct KIk {
     size_t ldy;
     size_t suh[3], svh[3], tr[3];
     int n_embd, n_ff;
+    float* part;           // split gate / up (one pick a block): [pick][2][n_ff] raw sums
+    unsigned* cnt;         // [pick][n_ff / 128] pair counters (0 between launches)
 };
 // member j of group g: its index (into tok / row)
 __device__ __forceinline__ int ik_index(const KIk& a, int g, int j) { return a.n != nullptr ? g * 8 + j : g; }
@@ -3653,6 +3655,46 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_gu_kernel(const KIk a) {
     }
 }
 
+// grid (n_ff / 128, S, 2): one pick a block row, gate (z 0) and up (z 1) in blocks of their own - twice the blocks of
+// ik_gu_kernel for a token's 8 picks (72 blocks were a wave and a sliver on a 34-SM card); the pair's second block to
+// finish takes both through the capped SwiGLU (the same values as ik_gu_kernel's: each half's sums are its own)
+template <int K2, int cb>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_gu2_kernel(const KIk a) {
+    __shared__ __align__(16) BlockSmem<K2, 1> sm;
+    __shared__ int last;
+    const int i = blockIdx.y, g = blockIdx.x, r = blockIdx.z;
+    const unsigned long long ptr = a.blob[i];
+    if (ptr <= 1ull) return;
+    const uint8_t* blob = blob_at(ptr);
+    const int warp = threadIdx.x >> 5;
+    Xin x;
+    if (warp < 1) x.f = a.x + (size_t) ik_tok(a, i) * a.ldx;
+    block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+                                  (const uint16_t*) (blob + a.suh[r]), 1, sm);
+    float* gu = a.part + (size_t) i * 2 * a.n_ff + g * kCols;
+    if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[r]) + g * kCols, gu + (size_t) r * a.n_ff);
+    __threadfence();
+    __syncthreads();
+    unsigned* cnt = a.cnt + (size_t) i * (a.n_ff / kCols) + g;
+    if (threadIdx.x == 0) last = atomicAdd(cnt, 1u) == 1u;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < kCols) {
+        const float gv = *(volatile const float*) &gu[threadIdx.x], uv = *(volatile const float*) &gu[a.n_ff + threadIdx.x];
+        const size_t ro = (size_t) ik_row(a, i);
+        if (a.h == nullptr) {
+            a.gu[ro * a.ldgu + g * kCols + threadIdx.x] = gv;
+            a.gu[ro * a.ldgu + a.n_ff + g * kCols + threadIdx.x] = uv;
+        } else {
+            const float gsc = a.sg != nullptr ? a.sg[ro] : 1.0f, usc = a.su != nullptr ? a.su[ro] : 1.0f;
+            a.h[ro * a.ldh + g * kCols + threadIdx.x] =
+                __half_as_ushort(__float2half_rn(ik_act(gv * gsc, uv * usc, a.gcap, a.ucap)));
+        }
+    }
+    if (threadIdx.x == 0) *cnt = 0u;
+}
+
 // grid (n_embd / 128, G): group blockIdx.y's down for 128 outputs of each member, from its FP16 h row
 template <int K2, int cb, int Tok>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_down_kernel(const KIk a) {
@@ -3679,7 +3721,8 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_down_kernel(const KIk a) {
 template <int K2, int cb> struct RunIkGU {
     static void run(const KIk& a, int G, bool one, cudaStream_t s) {
         const dim3 grid((unsigned) (a.n_ff / kCols), (unsigned) G);
-        if (one) ik_gu_kernel<K2, cb, 1><<<grid, kThreads, 0, s>>>(a);
+        if (one && a.part != nullptr) ik_gu2_kernel<K2, cb><<<dim3(grid.x, grid.y, 2), kThreads, 0, s>>>(a);
+        else if (one) ik_gu_kernel<K2, cb, 1><<<grid, kThreads, 0, s>>>(a);
         else ik_gu_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
     }
 };
@@ -4726,6 +4769,22 @@ void reconstruct_inner(const Mat& m, uint16_t* dst, cudaStream_t s) {
 
 // ---- maya-ik2's routed experts
 #if !defined(MAYA_USE_HIP)
+static float* g_ik_part = nullptr;
+static unsigned* g_ik_cnt = nullptr;
+static int g_ik_cap = 0, g_ik_ff = 0;
+bool ik_prepare(int max_picks, int n_ff) {
+    if (getenv("EXL3_IK_GU_SPLIT") && !std::atoi(getenv("EXL3_IK_GU_SPLIT"))) return true;
+    if (g_ik_cap >= max_picks && g_ik_ff == n_ff) return true;
+    if (cudaMalloc(&g_ik_part, (size_t) max_picks * 2 * n_ff * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_ik_cnt, (size_t) max_picks * (n_ff / kCols) * sizeof(unsigned)) != cudaSuccess ||
+        cudaMemset(g_ik_cnt, 0, (size_t) max_picks * (n_ff / kCols) * sizeof(unsigned)) != cudaSuccess) {
+        cudaGetLastError();
+        g_ik_cap = 0;
+        return false;
+    }
+    g_ik_cap = max_picks, g_ik_ff = n_ff;
+    return true;
+}
 static bool ik_args(const IkArgs& a, const char* what, KIk& k) {
     const bool ok = a.G > 0 && a.blob != nullptr && a.n_embd > 0 && a.n_ff > 0 && a.n_embd % kCols == 0 &&
                     a.n_ff % kCols == 0 && a.n_embd <= kMaxMoeK && a.n_ff <= kMaxMoeK && a.lay.fmt == 0;
@@ -4751,6 +4810,7 @@ bool ik_gate_up(const IkArgs& a, const float* x, size_t ldx, float* gu, size_t l
     }
     k.x = x, k.ldx = ldx, k.gu = gu, k.ldgu = ldgu, k.h = h, k.ldh = ldh, k.sg = sg, k.su = su, k.gcap = gcap,
     k.ucap = ucap;
+    if (a.n == nullptr && a.G <= g_ik_cap && a.n_ff == g_ik_ff) k.part = g_ik_part, k.cnt = g_ik_cnt;
     if (!dispatch<RunIkGU>(a.lay.k2[0], a.lay.cb, k, a.G, a.n == nullptr, s)) {
         std::fprintf(stderr, "exl3 ik_gate_up: K %g cb %d\n", a.lay.k2[0] / 2.0, a.lay.cb);
         return false;
@@ -4770,6 +4830,7 @@ bool ik_down(const IkArgs& a, const uint16_t* h, size_t ldh, float* y, size_t ld
     return true;
 }
 #else
+bool ik_prepare(int, int) { return false; }
 bool ik_gate_up(const IkArgs&, const float*, size_t, float*, size_t, uint16_t*, size_t, const float*, const float*,
                 float, float, cudaStream_t) {
     return false;
