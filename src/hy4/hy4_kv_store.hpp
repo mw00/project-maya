@@ -45,6 +45,8 @@
 #include <utility>
 #include <vector>
 
+#include <sys/stat.h>
+
 #include "hy4_kv_codec.hpp"
 #include "hy4_kv_index.hpp"
 
@@ -87,6 +89,8 @@ struct CatalogEntry {
     uint32_t n_tokens = 0;
     std::vector<int32_t> tokens;
     std::vector<Pic> pics;
+    uint32_t format_version = 0;
+    std::string identity;
 };
 
 struct AuxBlob {
@@ -134,6 +138,15 @@ inline uint64_t cap_bytes_from_env(uint64_t def = 0) {
     const long x = std::strtol(v, &end, 10);
     if (end == v || x < 0) return def;
     return (uint64_t) x * (uint64_t) 1024 * 1024 * 1024;
+}
+
+// One process-wide write lock: the async per-slot writers and a main-thread
+// full save all open their own SQLite connection, and cap eviction must not
+// delete a shard another save is about to reuse.  Shard writes are short and
+// already parallel inside one save; serialising saves keeps inflight refs safe.
+inline std::mutex& write_mutex() {
+    static std::mutex m;
+    return m;
 }
 
 // ---- binary helpers --------------------------------------------------------
@@ -394,9 +407,10 @@ inline bool parse_ckpt(const std::vector<uint8_t>& body,
 inline bool reserve_index_cap(kv_index::Db& index, uint64_t cap_bytes, uint64_t reserve,
                               const std::unordered_set<std::string>& inflight_segs,
                               const std::unordered_set<std::string>& inflight_blobs,
-                              const kv_index::RamHolderLedger* holders, std::string& err) {
+                              const kv_index::RamHolderLedger* holders, std::string& err,
+                              const std::string& protect_rid = std::string()) {
     if (cap_bytes == 0 || reserve == 0) return true;
-    return index.evict(cap_bytes, reserve, std::string(), nullptr, err,
+    return index.evict(cap_bytes, reserve, protect_rid, nullptr, err,
                        &inflight_segs, &inflight_blobs, holders);
 }
 
@@ -462,6 +476,7 @@ inline bool save(const std::string& root,
                  size_t seg_tok = 0,
                  uint64_t cap_bytes = 0,
                  const kv_index::RamHolderLedger* holders = nullptr) {
+    std::lock_guard<std::mutex> write_lock(write_mutex());
     err.clear();
     if (rid_out) rid_out->clear();
     if (root.empty()) { err = "kv-store root is empty"; return false; }
@@ -521,21 +536,31 @@ inline bool save(const std::string& root,
     std::mutex err_mu;
     std::string first_err;
     auto worker = [&]() {
-        for (;;) {
-            const size_t k = next.fetch_add(1, std::memory_order_relaxed);
-            if (k >= pending.size() || failed.load(std::memory_order_relaxed)) return;
-            const auto& job = pending[k];
-            std::string perr;
-            // Decide by the file extension: aux files carry .pics/.tokens, shards .seg.
-            const std::string ext = std::filesystem::path(job.path).extension().string();
-            const bool ok = (ext == ".seg") ? write_shard(job.path, job.payload, perr)
-                                            : write_aux(job.path, job.payload, perr);
-            if (!ok) {
-                std::lock_guard<std::mutex> lock(err_mu);
-                if (first_err.empty()) first_err = perr;
-                failed.store(true, std::memory_order_relaxed);
-                return;
+        try {
+            for (;;) {
+                const size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                if (k >= pending.size() || failed.load(std::memory_order_relaxed)) return;
+                const auto& job = pending[k];
+                std::string perr;
+                // Decide by the file extension: aux files carry .pics/.tokens, shards .seg.
+                const std::string ext = std::filesystem::path(job.path).extension().string();
+                const bool ok = (ext == ".seg") ? write_shard(job.path, job.payload, perr)
+                                                : write_aux(job.path, job.payload, perr);
+                if (!ok) {
+                    std::lock_guard<std::mutex> lock(err_mu);
+                    if (first_err.empty()) first_err = perr;
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
             }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(err_mu);
+            if (first_err.empty()) first_err = e.what();
+            failed.store(true, std::memory_order_relaxed);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(err_mu);
+            if (first_err.empty()) first_err = "kv-store shard worker failed";
+            failed.store(true, std::memory_order_relaxed);
         }
     };
     const int nthreads = std::max(1, std::min<int>(threads, (int) pending.size()));
@@ -543,7 +568,13 @@ inline bool save(const std::string& root,
     else {
         std::vector<std::thread> pool;
         pool.reserve((size_t) nthreads);
-        for (int i = 0; i < nthreads; ++i) pool.emplace_back(worker);
+        try {
+            for (int i = 0; i < nthreads; ++i) pool.emplace_back(worker);
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(err_mu);
+            if (first_err.empty()) first_err = e.what();
+            failed.store(true, std::memory_order_relaxed);
+        }
         for (auto& t : pool) t.join();
     }
     if (failed.load()) { err = first_err.empty() ? "kv-store shard write failed" : first_err; return false; }
@@ -579,6 +610,185 @@ inline bool save(const std::string& root,
     if (rid_out) *rid_out = rid;
     return true;
 }
+// Append one new block to a parent checkpoint.  The parent's Lat/Pool shards
+// for blocks before blobs[0].block are reused verbatim by content id; only the
+// new block's shards and the checkpoint file are written.  This is the
+// boundary-save fast path: the model gathers one 16K block instead of the
+// whole conversation.  A missing parent/shard fails before any write; the
+// caller may fall back to save().
+inline bool save_append(const std::string& root,
+                        const kv_codec::Hy4Expect& ex,
+                        const std::vector<int32_t>& tokens,
+                        const std::vector<Pic>& pics,
+                        const Blobs& blobs,
+                        const std::string& parent_rid,
+                        kv_index::Db& index,
+                        const std::string& seg_dir,
+                        const std::string& aux_dir,
+                        int threads,
+                        std::string& err,
+                        std::string* rid_out = nullptr,
+                        size_t seg_tok = 0,
+                        uint64_t cap_bytes = 0,
+                        const kv_index::RamHolderLedger* holders = nullptr) {
+    std::lock_guard<std::mutex> write_lock(write_mutex());
+    (void) aux_dir;
+    err.clear();
+    if (rid_out) rid_out->clear();
+    if (parent_rid.empty()) { err = "kv-store append needs a parent checkpoint"; return false; }
+    if (root.empty() || !index.is_open()) { err = "kv-store root/index is not open"; return false; }
+    if (seg_tok == 0) seg_tok = segment_tokens_from_env();
+    if (seg_tok == 0 || tokens.empty() || tokens.size() % seg_tok != 0) {
+        err = "kv-store snapshot is not at a segment boundary";
+        return false;
+    }
+    if (cap_bytes == 0) cap_bytes = cap_bytes_from_env();
+    if (threads <= 0) threads = write_threads_from_env();
+
+    std::vector<uint8_t> file, body;
+    if (!read_file(ckpt_path(root, parent_rid), file, err)) return false;
+    if (!unseal(file, body, err)) { err = "parent " + parent_rid + ": " + err; return false; }
+    uint32_t fmt = 0;
+    std::string identity;
+    std::vector<int32_t> ptokens;
+    std::vector<Pic> ppics;
+    std::vector<SegEntry> psegs;
+    std::vector<AuxEntry> paux;
+    if (!parse_ckpt(body, fmt, identity, ptokens, ppics, psegs, paux, err)) return false;
+    if (fmt != ex.format_version || identity != ex.identity) {
+        err = "parent checkpoint belongs to a different engine";
+        return false;
+    }
+    if (ptokens.size() >= tokens.size() ||
+        !std::equal(ptokens.begin(), ptokens.end(), tokens.begin())) {
+        err = "parent tokens are not a strict prefix of the new checkpoint (parent=" +
+              std::to_string(ptokens.size()) + " new=" + std::to_string(tokens.size()) + ")";
+        return false;
+    }
+    if (ptokens.size() % seg_tok != 0) { err = "parent is not block aligned"; return false; }
+
+    if (blobs.empty()) { err = "kv-store append has no new blobs"; return false; }
+    const uint32_t nb = blobs[0].block;
+    for (const auto& b : blobs)
+        if (b.block != nb) { err = "kv-store append mixes block numbers"; return false; }
+    if ((size_t) nb * seg_tok != ptokens.size() ||
+        (size_t) (nb + 1) * seg_tok != tokens.size()) {
+        err = "kv-store append block does not follow the parent";
+        return false;
+    }
+
+    std::vector<SegEntry> segs;
+    segs.reserve(psegs.size() + blobs.size());
+    std::unordered_set<std::string> old_hashes;
+    for (const auto& s : psegs) {
+        if (s.block >= nb) continue;
+        if (s.kind != kv_codec::Kind::Lat && s.kind != kv_codec::Kind::Pool) continue;
+        segs.push_back(s);
+        old_hashes.insert(s.hash);
+    }
+    if (segs.size() != (size_t) nb * 2) {
+        err = "parent checkpoint is missing block references";
+        return false;
+    }
+
+    const kv_codec::SegmentCodec codec;
+    struct Pending { std::string path; std::vector<uint8_t> payload; };
+    std::vector<Pending> pending;
+    std::unordered_set<std::string> inflight_segs;
+    std::error_code ec;
+    for (const auto& s : segs) {
+        inflight_segs.insert(s.hash);
+        if (!std::filesystem::exists(seg_path(root, seg_dir, s.hash), ec) || ec) {
+            err = "parent shard " + s.hash + " is missing";
+            return false;
+        }
+    }
+    for (const auto& b : blobs) {
+        if (b.kind == kv_codec::Kind::Pics || b.kind == kv_codec::Kind::Tokens) {
+            err = "kv-store append expects block payloads, not metadata";
+            return false;
+        }
+        const uint32_t cnt = (uint32_t) seg_tok;
+        const std::string h = codec.identity(ex, b.kind, cnt, b.bytes);
+        segs.push_back({b.kind, nb, cnt, h, 8 + b.bytes.size() + kv_codec::kTrailerBytes});
+        inflight_segs.insert(h);
+        const std::string p = seg_path(root, seg_dir, h);
+        if (!std::filesystem::exists(p, ec) || ec) pending.push_back({p, b.bytes});
+    }
+    // Hy4 writes tokens/pics inline in the checkpoint body; no aux blobs exist
+    // today.  If one is ever added, append must merge the parent's aux refs.
+    const std::vector<AuxEntry> aux;
+    const std::unordered_set<std::string> inflight_blobs;
+    const std::string rid = checkpoint_id(ex, tokens, pics, segs, aux);
+    uint64_t reserve = checkpoint_reserve_bytes(ex, tokens, pics, segs, aux);
+    for (const auto& s : segs)
+        if (!old_hashes.count(s.hash)) reserve += s.bytes;
+    if (!reserve_index_cap(index, cap_bytes, reserve, inflight_segs, inflight_blobs, holders, err,
+                           parent_rid))
+        return false;
+
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    std::string first_err;
+    auto worker = [&]() {
+        try {
+            for (;;) {
+                const size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                if (k >= pending.size() || failed.load(std::memory_order_relaxed)) return;
+                std::string perr;
+                if (!write_shard(pending[k].path, pending[k].payload, perr)) {
+                    std::lock_guard<std::mutex> lock(err_mu);
+                    if (first_err.empty()) first_err = perr;
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(err_mu);
+            if (first_err.empty()) first_err = e.what();
+            failed.store(true, std::memory_order_relaxed);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(err_mu);
+            if (first_err.empty()) first_err = "kv-store shard worker failed";
+            failed.store(true, std::memory_order_relaxed);
+        }
+    };
+    const int nthreads = std::max(1, std::min<int>(threads, (int) pending.size()));
+    if (pending.empty() || nthreads == 1) worker();
+    else {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t) nthreads);
+        try {
+            for (int i = 0; i < nthreads; ++i) pool.emplace_back(worker);
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(err_mu);
+            if (first_err.empty()) first_err = e.what();
+            failed.store(true, std::memory_order_relaxed);
+        }
+        for (auto& t : pool) t.join();
+    }
+    if (failed.load()) { err = first_err.empty() ? "kv-store shard write failed" : first_err; return false; }
+
+    std::vector<uint8_t> out;
+    if (!serialize_ckpt(ex, tokens, pics, segs, aux, out)) { err = "kv-store checkpoint serialize failed"; return false; }
+    const std::string cp = ckpt_path(root, rid);
+    if (!atomic_write(cp, kv_codec::seal(std::move(out)), err)) return false;
+    if (!upsert_index(index, root, rid, ex, tokens, segs, aux, cap_bytes, err)) return false;
+    for (const auto& s : segs) {
+        std::error_code sec;
+        if (!std::filesystem::exists(seg_path(root, seg_dir, s.hash), sec) || sec) {
+            err = "kv-store cap is smaller than the snapshot being written";
+            std::error_code rc;
+            std::filesystem::remove(cp, rc);
+            return false;
+        }
+    }
+    if (rid_out) *rid_out = rid;
+    return true;
+}
+
+
 
 // Checkpoint-only variant for a RAM cold flush: the shards already exist on
 // disk; this writes/upserts just the ckpt metadata and its refs, with the same
@@ -597,6 +807,7 @@ inline bool save_checkpoint_refs(const std::string& root,
                                  const std::string& seg_dir = "segments",
                                  const std::string& aux_dir = "aux",
                                  const kv_index::RamHolderLedger* holders = nullptr) {
+    std::lock_guard<std::mutex> write_lock(write_mutex());
     err.clear();
     if (rid_out) rid_out->clear();
     if (root.empty() || !index.is_open()) { err = "kv-store root/index not ready"; return false; }
@@ -730,6 +941,89 @@ private:
     std::list<std::string> lru_;   // front = most recently used
 };
 
+// Process-local catalog cache.  The SQLite count/max stamp changes on insert,
+// delete and expire but NOT on touch() (which only refreshes last_used), so a
+// hit can reuse the already-parsed checkpoint headers instead of re-opening
+// every .ckpt on every request.  External edits that keep the stamp unchanged
+// still require a restart - same limitation as the index writer's long connection.
+struct CatalogCache {
+    std::mutex mu;
+    std::string root;
+    std::string stamp;
+    std::vector<CatalogEntry> entries;
+    bool valid = false;
+};
+inline CatalogCache& catalog_cache() {
+    static CatalogCache c;
+    return c;
+}
+
+// Identity of <root>/index.db: (device, inode).  SQLite connections hold an
+// open file handle, so unlink+recreate of the DB (an external cache clear) keeps
+// a long-lived Db pointing at the orphaned inode.  Remembering the identity at
+// open time lets readers and the boundary writer detect that and reopen.
+// Returns 0 when the file is absent or stat fails.
+inline std::uint64_t index_db_identity(const std::string& root) {
+    if (root.empty()) return 0;
+    const std::string p = (std::filesystem::path(root) / "index.db").string();
+    struct stat st;
+    if (::stat(p.c_str(), &st) != 0) return 0;
+    return (static_cast<std::uint64_t>(static_cast<unsigned long long>(st.st_dev)) << 32) |
+           static_cast<std::uint64_t>(static_cast<unsigned long long>(st.st_ino) & 0xffffffffULL);
+}
+
+// One process-local connection reused by load_catalog() and touch_catalog().
+// CONTRACT: both are called only from the single admit thread (serve /
+// multi-serve choose one main loop; kv_store_restore's fallback is unreachable
+// because callers pass a catalog).  The mutex guards open/reopen; the returned
+// Db must likewise be used on that one admit thread only - do not call these
+// helpers from the BoundaryWriter worker or any other thread.  If the DB's
+// identity changes (external clear) or the root differs, it is reopened, so a
+// recreated index.db self-heals without a restart.
+struct SharedCatalogDb {
+    std::mutex mu;
+    kv_index::Db db;
+    std::string root;
+    std::uint64_t identity = 0;
+};
+inline SharedCatalogDb& shared_catalog_db() {
+    static SharedCatalogDb s;
+    return s;
+}
+// Returns the shared connection for `root`, reopening when needed.  `err` is
+// filled on open failure; nullptr means the DB is unavailable.
+inline kv_index::Db* shared_catalog_conn(const std::string& root, std::string& err) {
+    auto& s = shared_catalog_db();
+    std::lock_guard<std::mutex> lk(s.mu);
+    const std::uint64_t id = index_db_identity(root);
+    if (!id) { err = "index.db missing"; return nullptr; }
+    if (s.db.is_open() && s.root == root && s.identity == id) return &s.db;
+    if (!s.db.open(root, err)) return nullptr;
+    s.root = root;
+    s.identity = id;
+    return &s.db;
+}
+
+inline bool catalog_stamp_from(kv_index::Db& idx, std::string& stamp, std::string& err) {
+    sqlite3_stmt* st = nullptr;
+    if (!idx.prepare_stmt("SELECT COUNT(*), COALESCE(MAX(created_ms),0), COALESCE(MAX(rid),'') "
+                          "FROM kv_ckpt", &st, err)) return false;
+    std::string s;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        s = std::to_string((uint64_t) sqlite3_column_int64(st, 0)) + ":" +
+            std::to_string((uint64_t) sqlite3_column_int64(st, 1)) + ":" +
+            (sqlite3_column_type(st, 2) == SQLITE_NULL ? std::string() :
+             std::string((const char*) sqlite3_column_text(st, 2)));
+    } else {
+        err = "catalog stamp query failed";
+        sqlite3_finalize(st);
+        return false;
+    }
+    sqlite3_finalize(st);
+    stamp = std::move(s);
+    return true;
+}
+
 // ---- catalog / materialize -------------------------------------------------
 
 // Startup catalog: index.db + ckpt headers only.  No payload is read and no
@@ -739,19 +1033,37 @@ inline bool load_catalog(const std::string& root, std::vector<CatalogEntry>& out
                          std::vector<std::string>* logs = nullptr) {
     out.clear();
     if (root.empty()) return false;
-    std::error_code ec;
-    if (!std::filesystem::exists(std::filesystem::path(root) / "index.db", ec) || ec) {
-        if (logs) logs->push_back("hy4 kv-store: index.db missing, catalog empty");
-        return false;
-    }
-    kv_index::Db idx;
+    // Reuse the process-local connection.  Unlike per-call open() this keeps a
+    // single handle (no repeated PRAGMA/schema setup), and self-heals if the DB
+    // was unlinked/recreated between requests (see shared_catalog_conn).
     std::string ierr;
-    if (!idx.open(root, ierr)) {
+    kv_index::Db* idxp = shared_catalog_conn(root, ierr);
+    if (!idxp) {
         if (logs) logs->push_back("hy4 kv-store: index.db unavailable (" + ierr + ")");
         return false;
     }
+    kv_index::Db& idx = *idxp;
+    std::string stamp, serr;
+    if (!catalog_stamp_from(idx, stamp, serr)) {
+        if (logs) logs->push_back("hy4 kv-store: index.db unavailable (" + serr + ")");
+        return false;
+    }
+    auto& cache = catalog_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (cache.valid && cache.root == root && cache.stamp == stamp) {
+            out = cache.entries;
+            return !out.empty();
+        }
+    }
     std::vector<std::string> rids;
-    if (!idx.list_rids(rids, ierr) || rids.empty()) return false;
+    if (!idx.list_rids(rids, ierr) || rids.empty()) {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.valid = true; cache.root = root; cache.stamp = stamp; cache.entries.clear();
+        return false;
+    }
+    std::vector<CatalogEntry> built;
+    built.reserve(rids.size());
     for (const auto& rid : rids) {
         std::vector<uint8_t> file, body;
         std::string err;
@@ -766,8 +1078,14 @@ inline bool load_catalog(const std::string& root, std::vector<CatalogEntry>& out
             if (logs) logs->push_back("hy4 kv-store: skip ckpt " + rid + " (" + err + ")");
             continue;
         }
-        out.push_back({rid, (uint32_t) tokens.size(), std::move(tokens), std::move(pics)});
+        built.push_back({rid, (uint32_t) tokens.size(), std::move(tokens), std::move(pics), fmt,
+                         std::move(identity)});
     }
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.valid = true; cache.root = root; cache.stamp = stamp; cache.entries = built;
+    }
+    out = std::move(built);
     return !out.empty();
 }
 
@@ -780,22 +1098,31 @@ inline bool touch_catalog(const std::string& root, const int32_t* req, size_t n,
     if (root.empty() || n == 0 || !req) return true;
     if (const char* e = std::getenv("MAYA_HY4_KV_TOUCH"))
         if (std::atoi(e) == 0) return true;
-    kv_index::Db idx;
-    std::string ierr;
-    if (!idx.open(root, ierr)) {
-        if (logs) logs->push_back("hy4 kv-store: touch: index unavailable (" + ierr + ")");
+    try {
+        std::string ierr;
+        kv_index::Db* idxp = shared_catalog_conn(root, ierr);
+        if (!idxp) {
+            if (logs) logs->push_back("hy4 kv-store: touch: index unavailable (" + ierr + ")");
+            return false;
+        }
+        kv_index::Db& idx = *idxp;
+        std::string terr;
+        size_t touched = 0;
+        const uint64_t stamp = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if (!idx.touch(std::vector<int32_t>(req, req + n), stamp, &touched, terr)) {
+            if (logs) logs->push_back("hy4 kv-store: touch: " + terr);
+            return false;
+        }
+        if (logs) logs->push_back("hy4 kv-store: touched " + std::to_string(touched) + " checkpoints");
+        return true;
+    } catch (const std::exception& e) {
+        if (logs) logs->push_back(std::string("hy4 kv-store: touch exception: ") + e.what());
+        return false;
+    } catch (...) {
+        if (logs) logs->push_back("hy4 kv-store: touch unknown exception");
         return false;
     }
-    std::string terr;
-    size_t touched = 0;
-    const uint64_t stamp = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    if (!idx.touch(std::vector<int32_t>(req, req + n), stamp, &touched, terr)) {
-        if (logs) logs->push_back("hy4 kv-store: touch: " + terr);
-        return false;
-    }
-    if (logs) logs->push_back("hy4 kv-store: touched " + std::to_string(touched) + " checkpoints");
-    return true;
 }
 
 
@@ -815,6 +1142,7 @@ inline bool materialize(const std::string& root,
                         const std::string& seg_dir = "segments",
                         const std::string& aux_dir = "aux",
                         const kv_index::RamHolderLedger* holders = nullptr) {
+    std::lock_guard<std::mutex> write_lock(write_mutex());
     err.clear();
     out = Materialized{};
     if (root.empty() || rid.empty()) { err = "kv-store catalog entry has no rid"; return false; }

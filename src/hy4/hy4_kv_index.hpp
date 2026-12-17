@@ -236,6 +236,60 @@ public:
         sqlite3_finalize(st);
         return true;
     }
+    // Same rows as load_all() but WITHOUT the tokens BLOB.  evict()/gc() only
+    // need lengths, parents, LRU stamps and ref lists; reading every checkpoint's
+    // token payload on each save was the 120G catalog stall.  Callers that need
+    // the token sequence must keep using load_all().
+    bool load_meta(std::vector<CkptRow>& out, std::string& err) {
+        out.clear();
+        sqlite3_stmt* st = nullptr;
+        if (!prepare("SELECT rid,n_tokens,parent,last_used,ckpt_bytes,created_ms "
+                     "FROM kv_ckpt", &st, err)) return false;
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            CkptRow r;
+            r.rid = text_col(st, 0);
+            r.n_tokens = (uint32_t) sqlite3_column_int(st, 1);
+            r.parent = sqlite3_column_type(st, 2) == SQLITE_NULL ? std::string() : text_col(st, 2);
+            r.last_used_ms = (uint64_t) sqlite3_column_int64(st, 3);
+            r.ckpt_bytes = (uint64_t) sqlite3_column_int64(st, 4);
+            r.created_ms = (uint64_t) sqlite3_column_int64(st, 5);
+            sqlite3_stmt* ss = nullptr;
+            if (sqlite3_prepare_v2(db_,
+                    "SELECT ks.seg_hash, sg.bytes FROM kv_ckpt_seg ks "
+                    "JOIN kv_seg sg ON sg.hash = ks.seg_hash WHERE ks.rid = ?",
+                    -1, &ss, nullptr) == SQLITE_OK) {
+                sqlite3_bind_text(ss, 1, r.rid.c_str(), -1, SQLITE_TRANSIENT);
+                while (sqlite3_step(ss) == SQLITE_ROW) {
+                    SegRef sr;
+                    sr.hash = text_col(ss, 0);
+                    sr.bytes = (uint64_t) sqlite3_column_int64(ss, 1);
+                    r.segs.push_back(std::move(sr));
+                }
+                sqlite3_finalize(ss);
+            }
+            sqlite3_stmt* bs = nullptr;
+            if (sqlite3_prepare_v2(db_,
+                    "SELECT cb.kind, cb.hash, bl.bytes FROM kv_ckpt_blob cb "
+                    "JOIN kv_blob bl ON bl.kind = cb.kind AND bl.hash = cb.hash "
+                    "WHERE cb.rid = ?",
+                    -1, &bs, nullptr) == SQLITE_OK) {
+                sqlite3_bind_text(bs, 1, r.rid.c_str(), -1, SQLITE_TRANSIENT);
+                while (sqlite3_step(bs) == SQLITE_ROW) {
+                    BlobRef br;
+                    br.kind = text_col(bs, 0);
+                    br.hash = text_col(bs, 1);
+                    br.bytes = (uint64_t) sqlite3_column_int64(bs, 2);
+                    r.blobs.push_back(std::move(br));
+                }
+                sqlite3_finalize(bs);
+            }
+            out.push_back(std::move(r));
+        }
+        sqlite3_finalize(st);
+        return true;
+    }
+
+
 
     bool list_rids(std::vector<std::string>& out, std::string& err) {
         out.clear();
@@ -456,7 +510,7 @@ public:
         if (rows_out) *rows_out = 0;
         if (!db_) { err = "index not open"; return false; }
         std::vector<CkptRow> rows;
-        if (!load_all(rows, err)) return false;
+        if (!load_meta(rows, err)) return false;
 
         std::unordered_set<std::string> bad_segs;
         for (const auto& r : rows) {
@@ -638,8 +692,73 @@ public:
         if (max_bytes == 0) return true;
         if (reserve_bytes > max_bytes) { err = "reservation exceeds index cap"; return false; }
         if (!exec("BEGIN IMMEDIATE", err)) return false;
+        // Fast path: when the ledger is comfortably below cap and has no
+        // unprotected orphan rows, skip the row-by-row load + ref accounting.
+        // This removes the per-save full BLOB scan from every prefill boundary.
+        // The slow path below remains authoritative for cap pressure/orphans.
+        {
+            bool ok = true;
+            uint64_t total = 0;
+            sqlite3_stmt* st = nullptr;
+            if (ok) {
+                ok = prepare("SELECT COALESCE((SELECT SUM(bytes) FROM kv_seg),0) + "
+                             "COALESCE((SELECT SUM(bytes) FROM kv_blob),0) + "
+                             "COALESCE((SELECT SUM(ckpt_bytes) FROM kv_ckpt),0)", &st, err);
+                if (ok && sqlite3_step(st) == SQLITE_ROW)
+                    total = (uint64_t) sqlite3_column_int64(st, 0);
+                else if (ok) ok = false;
+                sqlite3_finalize(st); st = nullptr;
+            }
+            bool orphan = false;
+            if (ok) {
+                ok = prepare("SELECT s.hash FROM kv_seg s LEFT JOIN kv_ckpt_seg ks "
+                             "ON ks.seg_hash = s.hash WHERE ks.rid IS NULL", &st, err);
+                while (ok) {
+                    const int rc = sqlite3_step(st);
+                    if (rc == SQLITE_ROW) {
+                        const std::string h = text_col(st, 0);
+                        const bool prot = (inflight_segs && inflight_segs->count(h) > 0) ||
+                                          (holders && holders->seg(h) > 0);
+                        if (!prot) { orphan = true; break; }
+                        continue;
+                    }
+                    if (rc != SQLITE_DONE) ok = false;
+                    break;
+                }
+                sqlite3_finalize(st); st = nullptr;
+            }
+            if (ok && !orphan) {
+                ok = prepare("SELECT b.kind, b.hash FROM kv_blob b LEFT JOIN kv_ckpt_blob cb "
+                             "ON cb.kind = b.kind AND cb.hash = b.hash WHERE cb.rid IS NULL",
+                             &st, err);
+                while (ok) {
+                    const int rc = sqlite3_step(st);
+                    if (rc == SQLITE_ROW) {
+                        const std::string kind = text_col(st, 0);
+                        const std::string hash = text_col(st, 1);
+                        const std::string k = blob_key(kind, hash);
+                        const bool prot = (inflight_blobs && inflight_blobs->count(k) > 0) ||
+                                          (holders && holders->blob(kind, hash) > 0);
+                        if (!prot) { orphan = true; break; }
+                        continue;
+                    }
+                    if (rc != SQLITE_DONE) ok = false;
+                    break;
+                }
+                sqlite3_finalize(st); st = nullptr;
+            }
+            if (ok && !orphan && total + reserve_bytes <= max_bytes) {
+                if (!commit(err)) return false;
+                if (evicted_out) *evicted_out = 0;
+                return true;
+            }
+            // Any fast-path SQL issue is non-fatal: fall through to the
+            // authoritative slow scan, which reports its own errors.
+            err.clear();
+        }
+
         std::vector<CkptRow> rows;
-        if (!load_all(rows, err)) { rollback(); return false; }
+        if (!load_meta(rows, err)) { rollback(); return false; }
 
         std::unordered_map<std::string, std::vector<std::string>> children;
         std::unordered_map<std::string, uint64_t> seg_bytes, blob_bytes;
@@ -847,6 +966,13 @@ public:
         return true;
     }
 
+    // Read-only helper for lightweight callers (catalog stamp): prepare a
+    // statement on this connection without changing the schema or ledger.
+    bool prepare_stmt(const char* sql, sqlite3_stmt** st, std::string& err) {
+        return prepare(sql, st, err);
+    }
+
+
 private:
     bool exec(const char* sql, std::string& err) {
         char* e = nullptr;
@@ -888,20 +1014,24 @@ private:
 
     bool find_parent(CkptRow& row, std::string& err) {
         sqlite3_stmt* st = nullptr;
-        if (!prepare("SELECT rid,tokens FROM kv_ckpt WHERE n_tokens < ? ORDER BY n_tokens DESC", &st, err))
-            return false;
+        // Compare the prefix inside SQLite so no shorter checkpoint's tokens
+        // BLOB is copied into C++ (the same substr trick touch() uses).  The
+        // n_tokens*4 byte prefix, the strict `<`, ORDER BY DESC and LIMIT 1
+        // select exactly the longest checkpoint whose tokens are a strict
+        // prefix of row.tokens - identical to the old read-and-compare loop.
+        // length(tokens)=n_tokens*4 skips a damaged row whose n_tokens column
+        // disagrees with the blob.  Such rows are never a valid prefix; skipping
+        // them matches the old loop, which derived n from the blob itself.
+        const char* sql =
+            "SELECT rid FROM kv_ckpt WHERE n_tokens < ? AND length(tokens)=n_tokens*4 "
+            "AND substr(tokens,1,n_tokens*4) = substr(?,1,n_tokens*4) "
+            "ORDER BY n_tokens DESC LIMIT 1";
+        if (!prepare(sql, &st, err)) return false;
         sqlite3_bind_int(st, 1, (int) row.n_tokens);
-        while (sqlite3_step(st) == SQLITE_ROW) {
-            const void* blob = sqlite3_column_blob(st, 1);
-            const int nb = sqlite3_column_bytes(st, 1);
-            if (!blob || nb <= 0) continue;
-            const int32_t* p = (const int32_t*) blob;
-            const size_t n = (size_t) nb / sizeof(int32_t);
-            if (n < row.tokens.size() && std::equal(p, p + n, row.tokens.begin())) {
-                row.parent = text_col(st, 0);
-                break;
-            }
-        }
+        sqlite3_bind_blob(st, 2, row.tokens.data(),
+                          (int) (row.tokens.size() * sizeof(int32_t)), SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) row.parent = text_col(st, 0);
+        else row.parent.clear();
         sqlite3_finalize(st);
         return true;
     }

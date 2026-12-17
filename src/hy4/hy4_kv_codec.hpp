@@ -415,6 +415,36 @@ struct SegmentCodec {
         return true;
     }
 
+    // Unpack the first `total` bytes of a blob and ignore any trailing bytes.
+    // Used by restore when an appended checkpoint reused the parent's last Lat
+    // shard as a non-last block: that shard still carries the parent's SWA tail.
+    bool unpack_prefix(const Hy4Expect& ex, Kind k, const uint8_t* in, size_t in_size,
+                       LayerViews& v, std::string& err) const {
+        err.clear();
+        if (k == Kind::Pics || k == Kind::Tokens) {
+            err = "hy4 kv codec: metadata has no prefix form";
+            return false;
+        }
+        size_t total = 0;
+        if (!row_layout(ex, k, v, total, err)) return false;
+        if (!in || in_size < total) {
+            err = "hy4 kv codec: blob cut short for the prefix view";
+            return false;
+        }
+        size_t off = 0;
+        const bool ok = walk(k, v, [&](const LayerViews::Run& r) {
+            const size_t b = r.rows * r.rb;
+            std::memcpy(r.data, in + off, b);
+            off += b;
+            return true;
+        });
+        if (!ok || off != total) {
+            err = "hy4 kv codec: prefix unpack did not consume the planned bytes";
+            return false;
+        }
+        return true;
+    }
+
     // Db::gc's SegVerifyFn callback.  Static so it can be passed directly.
     static bool verify_file(const std::string& root, const std::string& hash, std::string& err) {
         err.clear();

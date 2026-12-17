@@ -811,6 +811,26 @@ static std::vector<hy4::admit::PicRef> pic_refs(const std::vector<Pic>& v) {
     return r;
 }
 
+// (B3b opt-in) true when MAYA_HY4_KV_SWA_TAIL=2: disk checkpoints carry no SWA
+// tails, so a restore must re-prefill [N-REPLAY, N) with indexed layers keeping
+// their disk originals.  Mirrors Model::Impl::swa_tail_mode().
+static bool kv_swa_tail_none() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_HY4_KV_SWA_TAIL");
+        return v && *v == '2' && v[1] == '\0';
+    }();
+    return on;
+}
+
+// (B3b) picture (start, hash) pairs for the SWA snapshot vision guard.
+static std::vector<std::pair<int64_t, uint64_t>> pic_pairs(const std::vector<Pic>& pics) {
+    std::vector<std::pair<int64_t, uint64_t>> r;
+    r.reserve(pics.size());
+    for (const Pic& p : pics) r.push_back({p.start, p.hash});
+    return r;
+}
+
+
 // The one place that decides a request's shared start, used by serve() and by the
 // multi loop.  Priority: live current session (including that session's latent-only
 // RAM checkpoints) -> disk store catalog -> hy4_snap restore point.  Picture
@@ -822,7 +842,11 @@ static std::vector<hy4::admit::PicRef> pic_refs(const std::vector<Pic>& v) {
 static size_t admit_prefix(hy4::Model& m, const std::vector<int>& ids,
                            const std::vector<Pic>& pics,
                            const std::vector<int>& state, const std::vector<Held>& held,
-                           const std::string& pack, std::string& err) {
+                           const std::string& pack, std::string& err,
+                           std::string* rid_out = nullptr,
+                           size_t* restored_from = nullptr) {
+    if (rid_out) rid_out->clear();
+    if (restored_from) *restored_from = 0;
     const std::vector<hy4::admit::PicRef> want = pic_refs(pics);
     // 1. the live conversation (the original from scan, picture clamp included)
     size_t from = hy4::admit::prefix_with_pics(ids.data(), ids.size(), state.data(), state.size(),
@@ -837,33 +861,50 @@ static size_t admit_prefix(hy4::Model& m, const std::vector<int>& ids,
         // 2. the disk catalog.  pick_catalog enforces strict prefix, picture clamp
         //    and ring_holds (match == checkpoint length); parent is not an input.
         const std::string root = kv_store_root(pack);
+        const hy4::kv_codec::Hy4Expect ex = m.kv_store_expect();
         std::vector<hy4::kv_store::CatalogEntry> cat;
         std::vector<std::string> logs;
         if (hy4::kv_store::load_catalog(root, cat, &logs)) {
             std::vector<hy4::admit::CatalogCandidate> cands;
             cands.reserve(cat.size());
             for (const auto& c : cat) {
+                // A store may outlive a model/config change; never let a stale
+                // identity shadow a shorter usable checkpoint.
+                if (c.identity != ex.identity || c.format_version != ex.format_version) continue;
                 hy4::admit::CatalogCandidate x;
                 x.rid = c.rid;
                 x.tokens = c.tokens;
                 for (const auto& p : c.pics) x.pics.push_back({p.first, p.second});
                 cands.push_back(std::move(x));
             }
-            const auto pick = hy4::admit::pick_catalog(ids.data(), ids.size(), want, cands);
-            if (pick.index >= 0 && (size_t) pick.len > from) {
+            const auto ranked = hy4::admit::pick_catalog_ranked(ids.data(), ids.size(), want, cands);
+            for (const size_t ci : ranked) {
+                const auto& cand = cands[ci];
+                const size_t len = cand.tokens.size();
+                if (len == from) {
+                    // A weak/live hit already has the rows; the same-length
+                    // content-addressed ckpt still gives the append parent.
+                    if (rid_out) *rid_out = cand.rid;
+                    std::vector<std::string> tlogs;
+                    if (!hy4::kv_store::touch_catalog(root, ids.data(), ids.size(), &tlogs))
+                        for (const auto& tl : tlogs) std::fprintf(stderr, "maya hy4 kv store: %s\n", tl.c_str());
+                    break;
+                }
+                if (len <= from) continue;
                 std::string serr;
-                const hy4::kv_codec::Hy4Expect ex = m.kv_store_expect();
-                if (m.kv_store_restore(root, cands[(size_t) pick.index].rid, ex, serr)) {
-                    from = (size_t) pick.len;
+                if (m.kv_store_restore(root, cand.rid, ex, serr, &cat)) {
+                    from = len;
                     restored = true;
+                    if (rid_out) *rid_out = cand.rid;
+                    if (restored_from) *restored_from = len;   // (B3b mode B) checkpoint length N
                     // refresh LRU so a widely-shared prefix is not evicted by creation time (MAYA_HY4_KV_TOUCH=0 off)
                     std::vector<std::string> tlogs;
                     if (!hy4::kv_store::touch_catalog(root, ids.data(), ids.size(), &tlogs))
                         for (const auto& tl : tlogs) std::fprintf(stderr, "maya hy4 kv store: %s\n", tl.c_str());
-                } else {
-                    std::fprintf(stderr, "maya hy4 kv store: restore %s: %s - ignored\n",
-                                 cands[(size_t) pick.index].rid.c_str(), serr.c_str());
+                    break;
                 }
+                std::fprintf(stderr, "maya hy4 kv store: restore %s: %s - trying next candidate\n",
+                             cand.rid.c_str(), serr.c_str());
             }
         }
     }
@@ -883,23 +924,314 @@ static size_t admit_prefix(hy4::Model& m, const std::vector<int>& ids,
     return from;
 }
 
+// Boundary checkpoints are packed on the prefill thread (it has the live rows)
+// but written to disk on a per-slot worker.  The parent checkpoint's rid is
+// returned by wait(), so a slot's blocks form a chain without blocking prefill
+// on the file/index write of the previous block.
+class BoundaryWriter {
+public:
+    struct Job {
+        std::string root;
+        hy4::kv_codec::Hy4Expect ex;
+        std::vector<int32_t> tokens;
+        std::vector<std::pair<int64_t, uint64_t>> pics;
+        hy4::kv_store::Blobs blobs;
+        std::string parent_rid;
+        size_t block = 0;
+    };
+
+    BoundaryWriter() : th_([this] { run(); }) {}
+    ~BoundaryWriter() { stop(); }
+    BoundaryWriter(const BoundaryWriter&) = delete;
+    BoundaryWriter& operator=(const BoundaryWriter&) = delete;
+
+    bool busy() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return busy_;
+    }
+
+    bool submit(Job job) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (busy_ || stop_) return false;
+        job_ = std::move(job);
+        busy_ = true;
+        have_ = false;
+        ok_ = false;
+        rid_.clear();
+        err_.clear();
+        cv_.notify_all();
+        return true;
+    }
+
+    bool wait(std::string& rid, std::string& err, bool& had) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this] { return !busy_; });
+        rid = rid_;
+        err = err_;
+        had = have_;
+        if (!have_) return true;   // no job yet: nothing to wait for
+        have_ = false;             // consume: the next wait sees the next job
+        return ok_;
+    }
+
+    size_t last_len() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return len_;
+    }
+
+private:
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (th_.joinable()) th_.join();
+    }
+
+    void run() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stop_ || busy_; });
+                if (stop_ && !busy_) return;
+                job = std::move(job_);
+            }
+            bool ok = false;
+            bool stop_now = false;
+            std::string rid, err;
+            try {
+                // Reopen when the root changes or index.db was unlinked/recreated
+                // under us (identity is (dev,ino)); otherwise the long-lived handle
+                // would keep writing into the orphaned inode after an external clear.
+                const std::uint64_t want_id = hy4::kv_store::index_db_identity(job.root);
+                if (!db_ || db_root_ != job.root || !want_id || db_identity_ != want_id) {
+                    auto nd = std::make_unique<hy4::kv_index::Db>();
+                    std::string ierr;
+                    if (!nd->open(job.root, ierr)) {
+                        err = "kv store index: " + ierr;
+                    } else {
+                        db_ = std::move(nd);
+                        db_root_ = job.root;
+                        db_identity_ = hy4::kv_store::index_db_identity(job.root);
+                    }
+                }
+                if (err.empty()) {
+                    hy4::kv_index::Db& index = *db_;
+                    const size_t seg = hy4::kv_store::segment_tokens_from_env();
+                    if (job.parent_rid.empty()) {
+                        if (job.block != 0) {
+                            err = "incremental save has no parent";
+                        } else {
+                            ok = hy4::kv_store::save(job.root, job.ex, job.tokens, job.pics, job.blobs,
+                                                     index, "segments", "aux",
+                                                     hy4::kv_store::write_threads_from_env(), err, &rid,
+                                                     seg, hy4::kv_store::cap_bytes_from_env(), nullptr);
+                        }
+                    } else {
+                        ok = hy4::kv_store::save_append(job.root, job.ex, job.tokens, job.pics,
+                                                        job.blobs, job.parent_rid, index, "segments",
+                                                        "aux", hy4::kv_store::write_threads_from_env(),
+                                                        err, &rid, seg,
+                                                        hy4::kv_store::cap_bytes_from_env(), nullptr);
+                    }
+                }
+            } catch (const std::exception& e) {
+                err = e.what();
+            } catch (...) {
+                err = "unknown failure";
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                busy_ = false;
+                have_ = true;
+                ok_ = ok;
+                len_ = job.tokens.size();
+                rid_ = std::move(rid);
+                err_ = std::move(err);
+                stop_now = stop_;
+            }
+            cv_.notify_all();
+            if (stop_now) return;
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool busy_ = false, stop_ = false, ok_ = false, have_ = false;
+    std::string rid_, err_;
+    size_t len_ = 0;
+    Job job_;
+    std::unique_ptr<hy4::kv_index::Db> db_;   // one connection per slot writer
+    std::string db_root_;
+    std::uint64_t db_identity_ = 0;           // index.db (dev,ino) at open; 0 = not open
+    std::thread th_;   // declared last: run() must see constructed mutex/cv
+};
+
+// Wait for this slot's previous boundary write; on success hand its rid back as
+// the next parent.  A failed write clears the parent so the caller falls back
+// to a full save instead of chaining onto a checkpoint that is not there.
+static bool kv_store_writer_wait(BoundaryWriter* w, std::string& parent_rid, size_t expect = 0) {
+    if (!w) return true;
+    std::string rid, err;
+    bool had = false;
+    if (w->wait(rid, err, had)) {
+        if (!had) return true;   // nothing pending: keep the caller's parent
+        if (expect && w->last_len() != expect) {
+            std::fprintf(stderr, "maya hy4 kv store: stale boundary result %zu (wanted %zu); full save\n",
+                         w->last_len(), expect);
+            parent_rid.clear();
+            return false;
+        }
+        if (!rid.empty()) parent_rid = std::move(rid);
+        return true;
+    }
+    std::fprintf(stderr, "maya hy4 kv store: background boundary save failed: %s\n", err.c_str());
+    parent_rid.clear();
+    return false;
+}
+
+
 // A RAM weak point at the prompt boundary (latent-only: no row copy).
-static void kv_store_prompt_boundary(hy4::Model& m, const std::vector<int>& state,
-                                     const std::vector<Held>& held) {
+static bool kv_store_boundary_save(hy4::Model& m, const std::string& pack,
+                                   const std::vector<int>& state,
+                                   const std::vector<Held>& held, size_t n, size_t parent_len,
+                                   BoundaryWriter* writer, std::string& parent_rid,
+                                   std::string* rid_out) {
+    if (rid_out) rid_out->clear();
+    if (!hy4::Model::kv_store_enabled() || n == 0 || n > state.size()) return false;
+    const size_t seg = hy4::kv_store::segment_tokens_from_env();
+    if (seg == 0 || n % seg != 0) return false;
+    try {
+        std::vector<int32_t> aligned(state.begin(), state.begin() + (long) n);
+        std::vector<std::pair<int64_t, uint64_t>> pics;
+        for (const Held& h : held)
+            if (h.start >= 0 && (size_t) h.start < n) pics.push_back({h.start, h.hash});
+        const hy4::kv_codec::Hy4Expect ex = m.kv_store_expect();
+        const size_t block = n / seg - 1;
+        const size_t expected_parent = block * seg;
+        std::string serr, rid;
+
+        if (writer) {
+            // Pack the one new block on this thread, then let the slot's worker
+            // write it while the next prefill chunk runs.
+            hy4::kv_store::Blobs blobs;
+            if (!m.kv_store_prepare_block(aligned, pics, ex, block, blobs, serr)) {
+                std::fprintf(stderr, "maya hy4 kv store: boundary pack at %zu failed: %s\n",
+                             n, serr.c_str());
+                return false;
+            }
+            kv_store_writer_wait(writer, parent_rid, parent_len);
+            if (block == 0) parent_rid.clear();
+            if (parent_len != expected_parent || (block > 0 && parent_rid.empty())) {
+                // A gap in the chain (decode crossed a boundary, a restored
+                // prefix, or the previous write failed): a full gather is safe.
+                bool ok = m.kv_store_save(kv_store_root(pack), aligned, pics, ex, serr, &rid);
+                if (!ok) {
+                    std::fprintf(stderr, "maya hy4 kv store: boundary save at %zu not written: %s\n",
+                                 n, serr.c_str());
+                    return false;
+                }
+                parent_rid = rid;
+                if (rid_out) *rid_out = rid;
+                return true;
+            }
+            BoundaryWriter::Job job;
+            job.root = kv_store_root(pack);
+            job.ex = ex;
+            job.tokens = aligned;
+            job.pics = pics;
+            job.blobs = std::move(blobs);
+            job.parent_rid = parent_rid;
+            job.block = block;
+            if (!writer->submit(std::move(job))) {
+                std::fprintf(stderr, "maya hy4 kv store: boundary writer busy at %zu\n", n);
+                return false;
+            }
+            // The new rid is known only when the worker finishes; the caller
+            // keeps the parent until the next boundary's wait().
+            if (rid_out) *rid_out = parent_rid;
+            return true;
+        }
+
+        bool ok = false;
+        if (parent_len != expected_parent) {
+            ok = m.kv_store_save(kv_store_root(pack), aligned, pics, ex, serr, &rid);
+        } else if (block == 0) {
+            // The first block is a normal one-block checkpoint.
+            ok = m.kv_store_save_block(kv_store_root(pack), aligned, pics, ex, "", block, serr, &rid);
+        } else if (!parent_rid.empty()) {
+            // Reuse the parent's old-block shards; gather only this 16K block.
+            ok = m.kv_store_save_block(kv_store_root(pack), aligned, pics, ex, parent_rid, block,
+                                       serr, &rid);
+            if (!ok) {
+                std::fprintf(stderr, "maya hy4 kv store: incremental save at %zu failed (%s); full save\n",
+                             n, serr.c_str());
+                ok = m.kv_store_save(kv_store_root(pack), aligned, pics, ex, serr, &rid);
+            }
+        } else {
+            // A restored prefix has no rid in hand; fall back to the full gather.
+            ok = m.kv_store_save(kv_store_root(pack), aligned, pics, ex, serr, &rid);
+        }
+        if (ok) {
+            parent_rid = rid;
+            if (rid_out) *rid_out = rid;
+            return true;
+        }
+        std::fprintf(stderr, "maya hy4 kv store: boundary save at %zu not written: %s\n", n, serr.c_str());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "maya hy4 kv store: boundary save at %zu: %s\n", n, e.what());
+    } catch (...) {
+        std::fprintf(stderr, "maya hy4 kv store: boundary save at %zu: unknown failure\n", n);
+    }
+    return false;
+}
+
+static void kv_store_prompt_boundary(hy4::Model& m, const std::string& pack,
+                                     const std::vector<int>& state,
+                                     const std::vector<Held>& held, size_t& already,
+                                     BoundaryWriter* writer, std::string& parent_rid) {
     if (!hy4::Model::kv_store_enabled() || state.empty()) return;
     std::vector<int32_t> t(state.begin(), state.end());
     std::vector<std::pair<int64_t, uint64_t>> p;
     for (const Held& h : held)
         if (h.start >= 0 && (size_t) h.start < t.size()) p.push_back({h.start, h.hash});
     m.weak_capture(t, p, false);
+    // The design's "prompt boundary" full checkpoint: the largest 16K-aligned prefix of the prompt.  Without
+    // this, the store only has the finish tail (prompt+answer), which is longer than a repeat of the same
+    // prompt and can never be picked (pick_catalog requires a strict, shorter prefix).  A repeat then hits
+    // this boundary instead of re-prefilling the whole prompt.
+    const size_t seg = hy4::kv_store::segment_tokens_from_env();
+    size_t n = t.size() - t.size() % seg;
+    // pick_catalog/weak_admit require a strictly shorter prefix.  For a prompt that is itself 16K-aligned,
+    // step back one segment so a repeat can still hit (re-reads 16K, far better than 0).
+    if (n == t.size() && n >= seg) n -= seg;
+    if (n < seg) return;
+    std::vector<int32_t> aligned(t.begin(), t.begin() + (long) n);
+    std::vector<std::pair<int64_t, uint64_t>> aligned_pics;
+    for (const auto& x : p)
+        if ((size_t) x.first < n) aligned_pics.push_back(x);
+    // The caller may already have saved this boundary during prefill; the ckpt is content-addressed, so only
+    // skip the redundant write, not the weak point.
+    if (n > already) {
+        std::string rid;
+        if (kv_store_boundary_save(m, pack, state, held, n, already, writer, parent_rid, &rid))
+            already = n;
+    }
+    m.weak_capture(aligned, aligned_pics, false);
 }
 
 // At the request's end: a finish-tail weak point and the largest 16K-aligned prefix
 // written to the store (store::save rejects a non-aligned tail, and a conversation
 // shorter than one segment never reaches this call).  `failed` skips a broken answer.
 static void kv_store_finish(hy4::Model& m, const std::string& pack,
-                            const std::vector<int>& state, const std::vector<Held>& held, bool failed) {
+                            const std::vector<int>& state, const std::vector<Held>& held,
+                            bool failed, size_t last_saved, BoundaryWriter* writer,
+                            std::string& parent_rid) {
     if (!hy4::Model::kv_store_enabled() || state.empty()) return;
+    // Flush the last prefill boundary first: its rid is this finish save's parent.
+    const bool boundary_ok = kv_store_writer_wait(writer, parent_rid, last_saved);
     std::vector<int32_t> all(state.begin(), state.end());
     std::vector<std::pair<int64_t, uint64_t>> pics;
     for (const Held& h : held)
@@ -912,12 +1244,69 @@ static void kv_store_finish(hy4::Model& m, const std::string& pack,
     std::vector<std::pair<int64_t, uint64_t>> aligned_pics;
     for (const auto& p : pics)
         if ((size_t) p.first < n) aligned_pics.push_back(p);
-    std::string serr, rid;
-    const hy4::kv_codec::Hy4Expect ex = m.kv_store_expect();
-    if (m.kv_store_save(kv_store_root(pack), aligned, aligned_pics, ex, serr, &rid))
-        m.weak_capture(aligned, aligned_pics, false);   // segment boundary
-    else
-        std::fprintf(stderr, "maya hy4 kv store: save not written: %s\n", serr.c_str());
+    auto full_save = [&]() -> bool {
+        std::string serr, rid;
+        const hy4::kv_codec::Hy4Expect ex = m.kv_store_expect();
+        bool ok = m.kv_store_save(kv_store_root(pack), aligned, aligned_pics, ex, serr, &rid);
+        if (ok) parent_rid = rid;
+        else std::fprintf(stderr, "maya hy4 kv store: finish save not written: %s\n", serr.c_str());
+        return ok;
+    };
+    if (!boundary_ok) {
+        // The last submitted boundary failed after last_saved had been advanced;
+        // write this aligned prefix fully instead of trusting the optimistic value.
+        if (full_save()) m.weak_capture(aligned, aligned_pics, false);
+        return;
+    }
+    // The prefill boundary already wrote this exact prefix; only the weak finish
+    // tail remains.  This is the common case for a prompt that ended on a block.
+    if (n <= last_saved) return;
+    bool saved = false;
+    // A long answer can cross several 16K boundaries.  Write each missing
+    // boundary as an append instead of re-gathering the whole conversation at
+    // finish; the parent chain is continuous when last_saved is block aligned.
+    if (last_saved % seg == 0) {
+        size_t last_ok = last_saved;
+        for (size_t b = last_saved + seg; b <= n; b += seg) {
+            std::string rid;
+            if (kv_store_boundary_save(m, pack, state, held, b, b - seg, writer, parent_rid, &rid)) {
+                last_ok = b;
+                continue;
+            }
+            // A missing/ failed boundary must not abandon the later ones.  The
+            // next boundary_save sees an empty parent_rid and self-heals with a
+            // full save at that boundary (helper's gap path), so only the final
+            // boundary decides whether a full gather is still needed.
+            std::fprintf(stderr, "maya hy4 kv store: finish boundary %zu not written - continuing\n", b);
+            // Discard any pending job without adopting its rid: adopting the
+            // previous boundary's rid here would pair a b-seg parent with the
+            // next append's expected parent length b.
+            if (writer) {
+                std::string dropped, derr;
+                bool had = false;
+                (void) writer->wait(dropped, derr, had);
+            }
+            parent_rid.clear();
+        }
+        if (writer && last_ok == n) {
+            std::string r, e;
+            bool had = false;
+            if (writer->wait(r, e, had)) {
+                if (had) parent_rid = r;
+            } else {
+                std::fprintf(stderr, "maya hy4 kv store: finish save failed: %s\n", e.c_str());
+                parent_rid.clear();
+            }
+        }
+        saved = (last_ok == n) && !parent_rid.empty();
+    }
+    if (!saved) {
+        // A restored non-aligned prefix, a failed block write, or a gap: the
+        // full gather is the safe fallback (still before DONE).
+        kv_store_writer_wait(writer, parent_rid, 0);
+        saved = full_save();
+    }
+    if (saved) m.weak_capture(aligned, aligned_pics, false);   // segment boundary
 }
 
 
@@ -1413,15 +1802,67 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  restore point - is taken back: only its new tokens are read)
         const bool slot_switch =
             slots.on && !(!state.empty() && live_from == state.size() && state.size() < r.ids.size());
-        if (slot_switch) slots.put(state, held, dirty);
-        size_t from = admit_prefix(m, r.ids, pics, state, held, pack, err);
         if (slot_switch) {
-            std::vector<Held> want;
-            for (const Pic& x : pics) want.push_back({x.start, x.hash});
-            bool lost = false;
-            const size_t back = slots.take(r.ids, want, from, state, held, dirty, lost);
-            if (back > 0) from = back;
-            else if (lost) from = 0;
+            try {
+                slots.put(state, held, dirty);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "hy4: slots.put: %s - keeping current state\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "hy4: slots.put: unknown failure - keeping current state\n");
+            }
+        }
+        std::string admitted_rid;
+        size_t from = 0, restored_from = 0;
+        m.set_swa_replay(-1, -1);   // (B3b) drop any previous request's replay window
+        try {
+            from = admit_prefix(m, r.ids, pics, state, held, pack, err, &admitted_rid, &restored_from);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "hy4: admit_prefix: %s - read from 0\n", e.what());
+            admitted_rid.clear();
+            restored_from = 0;
+            from = 0;
+        } catch (...) {
+            std::fprintf(stderr, "hy4: admit_prefix: unknown failure - read from 0\n");
+            admitted_rid.clear();
+            restored_from = 0;
+            from = 0;
+        }
+        const size_t admitted_from = from;
+        if (slot_switch) {
+            try {
+                std::vector<Held> want;
+                for (const Pic& x : pics) want.push_back({x.start, x.hash});
+                bool lost = false;
+                const size_t back = slots.take(r.ids, want, from, state, held, dirty, lost);
+                if (back > 0) from = back;
+                else if (lost) from = 0;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "hy4: slots.take: %s - keeping admitted prefix\n", e.what());
+                from = admitted_from;
+            } catch (...) {
+                std::fprintf(stderr, "hy4: slots.take: unknown failure - keeping admitted prefix\n");
+                from = admitted_from;
+            }
+            if (from != admitted_from) { admitted_rid.clear(); restored_from = 0; }
+        }
+        // (B3b mode B) A tail-less disk restore leaves the SWA rings empty.  Re-prefill
+        // the last REPLAY tokens: indexed layers keep the disk originals (replay gate),
+        // SWA layers write fresh windows.  `swa_hi` (= N) is the save floor so prefill
+        // does not rewrite the just-restored last block into orphan shards.
+        size_t swa_hi = 0;
+        if (kv_swa_tail_none() && restored_from > 0) {
+            swa_hi = restored_from;   // save floor: never rewrite the restored last block
+            // (B3b opt-in) an in-RAM SWA snapshot for this exact (prefix hash, N)
+            // supplies the SWA window directly -> skip the bounded re-prefill.
+            if (m.swa_snap_hit(r.ids.data(), r.ids.size(), (int64_t) restored_from, pic_pairs(pics))) {
+                from = restored_from;   // no replay: SWA rows are real, indexed KV from disk
+                std::fprintf(stderr, "hy4: swa snap hit at %zu (skip re-prefill)\n", restored_from);
+            } else {
+                const size_t replay = (size_t) std::min<int64_t>(hy4::Model::swa_replay_tokens(), (int64_t) restored_from);
+                from = restored_from - replay;
+                m.set_swa_replay((int64_t) from, (int64_t) swa_hi);
+                std::fprintf(stderr, "hy4: swa re-prefill %zu..%zu (checkpoint %zu)\n", from, swa_hi, restored_from);
+            }
         }
         // (B3b) With a live/snap prefix `state` already holds ids[0..from); with a
         // store or weak hit it does not (an empty conversation, or another slot's),
@@ -1443,7 +1884,13 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             m.set_images(std::move(rows));
         }
         bool ok = true, cancel = false;
+        size_t last_saved = swa_hi ? swa_hi : from;   // (B3b) a re-prefill's restored boundary is already on disk
+
+        std::string last_rid = std::move(admitted_rid);   // restored ckpt is the first append parent
+        std::unique_ptr<BoundaryWriter> kv_writer;   // writes each 16K block after prefill packs it
+        if (hy4::Model::kv_store_enabled()) kv_writer = std::make_unique<BoundaryWriter>();
         const int C = std::max(1, m.chunk());
+        const size_t kv_seg = hy4::kv_store::segment_tokens_from_env();
         // (the prompt's last token read alone, on the token path, after the rest: a repeat of this request finds every
         //  token before it in the caches and reads that one alone too - the same row, the same first logits, so the
         //  same answer as the first time.  A chunk's last row is the prompt path's - other kernels and, with tensor
@@ -1461,8 +1908,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (pp_body && in.stop.load()) cancel = true;
         for (size_t a = from; !cancel && a < r.ids.size();) {
-            const int T = pp_body && a == from ? (int) (body - from)
-                                               : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
+            size_t lim = (a < body ? body : r.ids.size()) - a;
+            // (B3b) keep the re-prefill chunk inside [N-REPLAY, N); also disable
+            // pipelining there so pp_body cannot swallow across replay_hi.
+            if (swa_hi && a < swa_hi) lim = std::min(lim, swa_hi - a);
+            const int T = (pp_body && a == from && !swa_hi) ? (int) (body - from)
+                                                           : (int) std::min<size_t>((size_t) C, lim);
             const bool last = a + (size_t) T == r.ids.size();
             if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
                 ok = false;
@@ -1470,6 +1921,17 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
             state.insert(state.end(), r.ids.begin() + (long) a, r.ids.begin() + (long) a + T);
             a += (size_t) T;
+            if (hy4::Model::kv_store_enabled() && kv_seg && a >= kv_seg) {
+                const size_t bmax = (a / kv_seg) * kv_seg;
+                if (bmax > last_saved) {
+                    for (size_t b = (last_saved / kv_seg + 1) * kv_seg; b <= bmax; b += kv_seg) {
+                        std::string rid;
+                        if (!kv_store_boundary_save(m, pack, state, held, b, last_saved, kv_writer.get(), last_rid, &rid)) break;
+                        last_saved = b;
+                        last_rid = std::move(rid);
+                    }
+                }
+            }
             const double ms = now() * 1e3 - t0;
             std::printf("PP %zu %zu %.1f %.1f %zu\n", a, r.ids.size(), ms, ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0,
                         from);
@@ -1480,7 +1942,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
         }
         dirty = true;   // (the caches' conversation is a new one now)
-        kv_store_prompt_boundary(m, state, held);   // (B3b: RAM weak point, opt-in only)
+        if (ok && !cancel) {
+            try { kv_store_prompt_boundary(m, pack, state, held, last_saved, kv_writer.get(), last_rid); }   // (B3b: RAM weak + prompt-boundary disk ckpt)
+            catch (const std::exception& e) { std::fprintf(stderr, "hy4: kv_store_prompt_boundary: %s\n", e.what()); }
+            catch (...) { std::fprintf(stderr, "hy4: kv_store_prompt_boundary: unknown failure\n"); }
+        }
         const double t1 = now() * 1e3;
         if (!ok) {
             std::printf("ERR %s\n", err.c_str());
@@ -1659,7 +2125,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         const long long d_ex = (long long) m.stats().experts - ex0, d_cpu = (long long) m.stats().cpu_experts - cpu0;
         // (B3b: finish-tail weak point + the largest 16K-aligned save; inert with the store off,
         //  and before DONE so a completed request is what gets persisted)
-        kv_store_finish(m, pack, state, held, !fail.empty());
+        try { kv_store_finish(m, pack, state, held, !fail.empty(), last_saved, kv_writer.get(), last_rid); }
+        catch (const std::exception& e) { std::fprintf(stderr, "hy4: kv_store_finish: %s\n", e.what()); }
+        catch (...) { std::fprintf(stderr, "hy4: kv_store_finish: unknown failure\n"); }
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", produced, r.ids.size(), t1 - t0, t2 - t1,
                     finish, d_acc, d_off, from, std::max(0LL, d_ex - d_cpu), std::max(0LL, d_ex));
         std::fflush(stdout);
@@ -1716,6 +2184,10 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         std::vector<Held> held;             // pictures in this slot's caches
         bool dirty = false;
         size_t from = 0, a = 0;             // the prompt's shared start, and the prefill cursor
+        size_t kv_saved = 0;                // last 16K boundary written to the KV store
+        size_t swa_hi = 0;                  // (B3b) replay window end N; prefill chunks below it align to it
+
+        std::string kv_rid;                 // its checkpoint id (incremental parent)
         int phase = 0;                      // 0 prefill, 1 decode
         double t0 = 0, t1 = 0, t2 = 0;
         unsigned long long seq = 0;
@@ -1781,6 +2253,11 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         return !(e && *e && std::atoi(e) == 0);
     }();
     std::vector<SlotRun> S((size_t) N);
+    // Per-slot background writers: a boundary is packed on the prefill thread
+    // and written here, so the next chunk does not wait for the file/index.
+    std::vector<std::unique_ptr<BoundaryWriter>> kw((size_t) N);
+    if (hy4::Model::kv_store_enabled())
+        for (int i = 0; i < N; ++i) kw[(size_t) i] = std::make_unique<BoundaryWriter>();
     for (SlotRun& R : S) {   // (pinned once, at their final address: a resize after pinning would move them)
         R.lg.assign((size_t) V, 0.0f);
         R.lg_pin = hy4::Model::pin(R.lg.data(), R.lg.size() * sizeof(float));
@@ -1815,7 +2292,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         R.r = Req();
         R.pics.clear(); R.state.clear(); R.held.clear(); R.drafts.clear(); R.confs.clear();
         R.drafts_valid = false; R.sp_win.clear(); R.spjob = -1; R.spk = 0; R.spwant = 1; R.sppos = 0;
-        R.dirty = false; R.from = R.a = 0; R.phase = 0; R.t0 = R.t1 = R.t2 = 0;
+        R.dirty = false; R.from = R.a = 0; R.kv_saved = 0; R.swa_hi = 0; R.kv_rid.clear(); R.phase = 0; R.t0 = R.t1 = R.t2 = 0;
         R.rng = std::mt19937_64(); R.produced = 0; R.finish = "length"; R.in_think = false; R.tok = -1;
         R.d_off = R.d_acc = 0; R.ex0 = R.cpu0 = 0; R.eg0 = 0; R.extra = Extra();
         R.err.clear(); R.fail.clear();
@@ -1834,10 +2311,34 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
                         R.d_off);
         std::printf(" engram_ms=%.3f\n", R.produced > 0 ? d_eg / (double) R.produced : 0.0);
     };
-    auto begin_request = [&](SlotRun& R) {   // (called with this slot bound)
+    auto begin_request = [&](SlotRun& R, int slot) {   // (called with this slot bound)
         // (B3b) The same single arbiter as serve().  With the store off this is exactly
         // "from = 0": R.state / R.held are empty at a new request, no restore happens.
-        R.from = admit_prefix(m, R.r.ids, R.pics, R.state, R.held, pack, R.err);
+        if (kw[(size_t) slot]) kv_store_writer_wait(kw[(size_t) slot].get(), R.kv_rid);
+        R.kv_rid.clear();
+        m.set_swa_replay(-1, -1);   // (B3b) drop any previous request's replay window
+        size_t restored_from = 0;
+        R.from = admit_prefix(m, R.r.ids, R.pics, R.state, R.held, pack, R.err, &R.kv_rid, &restored_from);
+        R.kv_saved = R.from;   // earlier boundaries are already in the store (or cannot be rebuilt from the rings)
+        // (B3b mode B) tail-less disk restore: re-prefill the last REPLAY tokens with
+        // indexed layers keeping disk originals.  Keep kv_saved = N (the restored
+        // checkpoint) as the save floor; sp_stage_bind snapshots this slot's window.
+        if (kv_swa_tail_none() && restored_from > 0) {
+            R.kv_saved = restored_from;   // N: do not rewrite the just-restored block
+            R.swa_hi = restored_from;     // (B3b) align re-prefill chunks to N
+            // (B3b opt-in) slot is already bound here (begin_request contract), so an
+            // SWA snapshot hit can put_rows into this slot's live layers directly.
+            if (m.swa_snap_hit(R.r.ids.data(), R.r.ids.size(), (int64_t) restored_from, pic_pairs(R.pics))) {
+                R.from = restored_from;   // no replay
+                std::fprintf(stderr, "hy4: swa snap hit slot %d at %zu (skip re-prefill)\n", slot, restored_from);
+            } else {
+                const size_t replay = (size_t) std::min<int64_t>(hy4::Model::swa_replay_tokens(), (int64_t) restored_from);
+                R.from = restored_from - replay;
+                m.set_swa_replay((int64_t) R.from, (int64_t) restored_from);
+                std::fprintf(stderr, "hy4: swa re-prefill slot %d %zu..%zu (checkpoint %zu)\n",
+                             slot, R.from, restored_from, restored_from);
+            }
+        }
         // (B3b) A store / weak hit gives this fresh slot a shared prefix it has never
         // read in this request.  Seed both the token history and the prefill cursor so
         // step_prefill continues at R.from instead of re-reading (and re-writing) the
@@ -1880,6 +2381,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             return;   // (F: a PAUSE yields this round; the slot keeps R.a / phase for the next one)
         }
         const int C = std::max(1, m.chunk());
+        const size_t kv_seg = hy4::kv_store::segment_tokens_from_env();
         // (F) only multi + env>0 slices.  Every forward below is at most C tokens, so HY4_PP's one-shot full-body
         //  path (which cannot stop mid-way) is never taken.  The store prefix (R.from / R.a), the picture rows and
         //  the last-token-alone body are all per-slot and keep their existing semantics.
@@ -1904,8 +2406,11 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         };
         bool last = false;
         while (R.a < target && !last) {
-            const int T = (int) std::min<size_t>(
-                (size_t) C, std::min((R.a < R.body ? R.body : R.r.ids.size()) - R.a, target - R.a));
+            size_t lim = std::min((R.a < R.body ? R.body : R.r.ids.size()) - R.a, target - R.a);
+            // (B3b) keep the re-prefill chunk inside [N-REPLAY, N) so the replay
+            // gate (p0+T<=replay_hi) holds and indexed originals are not overwritten.
+            if (R.a < R.swa_hi) lim = std::min(lim, R.swa_hi - R.a);
+            const int T = (int) std::min<size_t>((size_t) C, lim);
             last = R.a + (size_t) T == R.r.ids.size();
             if (use_sp) {
                 // stage0 of this chunk runs while the previous chunk's stage1 is still in the worker
@@ -1926,6 +2431,20 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             }
             R.state.insert(R.state.end(), R.r.ids.begin() + (long) R.a, R.r.ids.begin() + (long) R.a + T);
             R.a += (size_t) T;
+            // Every 16K boundary is a resumable checkpoint.  With SplitPipe, wait this chunk's stage1 first:
+            // the boundary's KV is only complete then (accepted cost; prefill overlap resumes after the save).
+            if (hy4::Model::kv_store_enabled() && kv_seg && R.a >= kv_seg) {
+                const size_t bmax = (R.a / kv_seg) * kv_seg;
+                if (bmax > R.kv_saved) {
+                    if (use_sp && !wait_pending()) return;
+                    for (size_t b = (R.kv_saved / kv_seg + 1) * kv_seg; b <= bmax; b += kv_seg) {
+                        std::string rid;
+                        if (!kv_store_boundary_save(m, pack, R.state, R.held, b, R.kv_saved, kw[(size_t) slot].get(), R.kv_rid, &rid)) break;
+                        R.kv_saved = b;
+                        R.kv_rid = std::move(rid);
+                    }
+                }
+            }
             const double ms = now() * 1e3 - R.t0;
             std::printf("PP %d %zu %zu %.1f %.1f %zu\n", R.r.rid, R.a, R.r.ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (R.a - R.from) / ms : 0.0, R.from);
@@ -1946,7 +2465,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             R.fail = R.err; R.ended = true; return;
         }
         if (R.a < R.r.ids.size()) return;   // (F: a slice ended: keep the cursor and phase for the next round)
-        kv_store_prompt_boundary(m, R.state, R.held);   // (B3b: RAM weak point, opt-in only)
+        kv_store_prompt_boundary(m, pack, R.state, R.held, R.kv_saved, kw[(size_t) slot].get(), R.kv_rid);   // (B3b: RAM weak + prompt-boundary disk ckpt)
         R.t1 = now() * 1e3;
         R.ex0 = (long long) m.stats().experts;
         R.cpu0 = (long long) m.stats().cpu_experts;
@@ -2185,7 +2704,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         // (B3b: this slot is bound; finish-tail weak point + largest 16K-aligned save,
         //  before DONE and inert with the store off).  A store/IO failure must never swallow
         //  the request's DONE - otherwise the server's watchdog reads it as a stall.
-        try { kv_store_finish(m, pack, R.state, R.held, !R.fail.empty()); }
+        try { kv_store_finish(m, pack, R.state, R.held, !R.fail.empty(), R.kv_saved, kw[(size_t) s].get(), R.kv_rid); }
         catch (const std::exception& e) { std::fprintf(stderr, "hy4: kv_store_finish: %s\n", e.what()); }
         catch (...) { std::fprintf(stderr, "hy4: kv_store_finish: unknown failure\n"); }
         std::printf("DONE %d %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", R.r.rid, R.produced, R.r.ids.size(),
@@ -2334,7 +2853,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
                 m.sync_all();
                 m.seq_bind(s);
                 if (!R.begun) {
-                    try { begin_request(R); }
+                    try { begin_request(R, s); }
                     catch (const std::exception& e) { R.fail = e.what(); R.ended = true; }
                     catch (...) { R.fail = "an exception in the request's pictures"; R.ended = true; }
                     R.begun = true;

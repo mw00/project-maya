@@ -811,6 +811,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(hy4_kv_store_test tests/hy4_kv_store_test.cpp)
   target_link_libraries(hy4_kv_store_test PRIVATE sqlite3)
   add_test(NAME hy4_kv_store_test COMMAND hy4_kv_store_test)
+  # SharedCatalogDb self-heal: external unlink+recreate of index.db is detected
+  # by (dev,ino) identity and the catalog reopens instead of reading the orphan.
+  add_executable(hy4_kv_selfheal_test tests/hy4_kv_selfheal_test.cpp)
+  target_link_libraries(hy4_kv_selfheal_test PRIVATE sqlite3)
+  add_test(NAME hy4_kv_selfheal_test COMMAND hy4_kv_selfheal_test)
   # B3a payload layer: LayerViews + SegmentCodec::pack/unpack round-trip (CPU-only, header-only codec):
   # all six kinds, 16B alignment, content-id determinism, malformed view rejection.
   add_executable(hy4_kv_codec_test tests/hy4_kv_codec_test.cpp)

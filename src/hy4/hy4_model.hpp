@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "hy4_vision.hpp"
+#include "hy4_kv_store.hpp"
 
 namespace hy4 {
 
@@ -70,6 +71,32 @@ struct CatalogChoice {
     size_t len = 0;
 };
 
+// Ranked form used by admit: longest admissible checkpoint first, ties keep
+// the first candidate.  A failed materialize can then fall through to the next
+// candidate instead of leaving a bad/short-lived checkpoint shadowing a good
+// shorter prefix and forcing a full prefill.
+inline std::vector<size_t> pick_catalog_ranked(const int32_t* ids, size_t n_ids,
+                                               const std::vector<PicRef>& want,
+                                               const std::vector<CatalogCandidate>& cands) {
+    std::vector<std::pair<size_t, size_t>> ok;
+    ok.reserve(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) {
+        const CatalogCandidate& c = cands[i];
+        if (c.tokens.empty() || c.tokens.size() >= n_ids) continue;
+        const size_t m = prefix_with_pics(ids, n_ids, c.tokens.data(), c.tokens.size(), want, c.pics);
+        if (m != c.tokens.size()) continue;   // ring_holds: resume only at the ckpt's end
+        ok.emplace_back(m, i);
+    }
+    std::stable_sort(ok.begin(), ok.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    std::vector<size_t> out;
+    out.reserve(ok.size());
+    for (const auto& x : ok) out.push_back(x.second);
+    return out;
+}
+
+
 // Pick the longest disk checkpoint that is a strict, picture-clamped token prefix and
 // ends exactly at the shared point.  `match == tokens.size()` is the ring_holds rule:
 // kv_store_save writes only at a 16K boundary, with a ring window that makes that end
@@ -78,16 +105,10 @@ struct CatalogChoice {
 inline CatalogChoice pick_catalog(const int32_t* ids, size_t n_ids,
                                   const std::vector<PicRef>& want,
                                   const std::vector<CatalogCandidate>& cands) {
-    CatalogChoice best;
-    for (size_t i = 0; i < cands.size(); ++i) {
-        const CatalogCandidate& c = cands[i];
-        if (c.tokens.empty() || c.tokens.size() >= n_ids) continue;   // strict prefix
-        const size_t m = prefix_with_pics(ids, n_ids, c.tokens.data(), c.tokens.size(), want, c.pics);
-        if (m != c.tokens.size()) continue;   // ring_holds: resume only at the ckpt's end
-        if (m <= best.len) continue;
-        best = {(int) i, m};
-    }
-    return best;
+    const auto ranked = pick_catalog_ranked(ids, n_ids, want, cands);
+    if (ranked.empty()) return CatalogChoice{};
+    const size_t i = ranked.front();
+    return CatalogChoice{(int) i, cands[i].tokens.size()};
 }
 
 }  // namespace admit
@@ -274,12 +295,56 @@ public:
                        const std::vector<std::pair<int64_t, uint64_t>>& pics,
                        const kv_codec::Hy4Expect& ex, std::string& err,
                        std::string* rid_out = nullptr);
+    /// (incremental) Gather and pack only the new 16K block at the end of a
+    /// 16K-aligned prefix.  `parent_rid` is the checkpoint of the prefix one
+    /// block shorter; empty means block 0 (a normal save).  The old blocks'
+    /// shards are reused by content id, so a boundary save no longer re-reads
+    /// the whole conversation.  On a missing parent the caller can fall back
+    /// to kv_store_save.
+    bool kv_store_save_block(const std::string& root, const std::vector<int32_t>& tokens,
+                             const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                             const kv_codec::Hy4Expect& ex, const std::string& parent_rid,
+                             size_t block, std::string& err, std::string* rid_out = nullptr);
+    /// Gather + pack only `block` (the last 16K block of `tokens`) into the
+    /// (lat, pool, ivg, hring) blobs.  No disk access; kv_store_save_block
+    /// hands the blobs to save()/save_append().
+    bool kv_store_prepare_block(const std::vector<int32_t>& tokens,
+                                const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                                const kv_codec::Hy4Expect& ex, size_t block,
+                                kv_store::Blobs& blobs, std::string& err);
     /// Restore a materialized checkpoint into the live caches.  The caller
     /// (admit, next stage) supplies `rid` from a strict-prefix match; this method
     /// re-checks the catalog, verifies every shard, and fails safely (the store
     /// expires a bad blob's checkpoint chain) before writing anything.
+    // `catalog` is optional: admit already loaded it, so restore can skip its
+    // second full catalog read.  A null pointer keeps the standalone path.
     bool kv_store_restore(const std::string& root, const std::string& rid,
-                          const kv_codec::Hy4Expect& ex, std::string& err);
+                          const kv_codec::Hy4Expect& ex, std::string& err,
+                          const std::vector<kv_store::CatalogEntry>* catalog = nullptr);
+    /// (B3b opt-in: MAYA_HY4_KV_SWA_TAIL=2) Re-prefill window after a disk restore.
+    /// On restore the SWA tails are absent, so the caller re-prefills [lo,hi) (hi =
+    /// the checkpoint's own length N, lo = N - MAYA_HY4_SWA_REPLAY).  While a
+    /// forward's absolute positions fall in [lo,hi), indexed layers skip their
+    /// KV / indexer writes and keep the disk-restored originals; SWA layers write
+    /// normally.  [-1,-1] (default) = no gating, byte-identical to the full path.
+    /// The interval is absolute and stays set for the request (never cleared
+    /// mid-flight) so async SplitPipe stage1 jobs decide by their own p0.
+    void set_swa_replay(int64_t lo, int64_t hi);
+    /// The configured re-prefill length (MAYA_HY4_SWA_REPLAY, default 1024).
+    static int64_t swa_replay_tokens();
+    /// (B3b opt-in: MAYA_HY4_SWA_SNAP_N>0) In-RAM ring of N SWA snapshots.  Capture
+    /// at 16K/prompt/finish boundaries gathers the current slot's 30 SWA layers'
+    /// most recent TOK rows into a process-wide pinned block, keyed by the content
+    /// hash of tokens[0..N).  swa_snap_hit() looks up a disk-restored checkpoint's
+    /// (ids prefix hash, N) and scatters the rows back into the live slot, so the
+    /// bounded re-prefill can be skipped on slot churn.  RAM only (cleared on
+    /// restart); default N=0 is byte-identical.  Both methods are inert if off.
+    void swa_snap_capture(const int32_t* toks, int64_t pos,
+                          const std::vector<std::pair<int64_t, uint64_t>>& pics);
+    bool swa_snap_hit(const int* ids, size_t n_ids, int64_t N,
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics);
+
+
     /// (B3b, opt-in: MAYA_HY4_KV_STORE=1) RAM weak ("latent-only") checkpoints, one queue
     /// per conversation slot.  A weak checkpoint records tokens / pictures / lineage
     /// (slot, epoch) / the ring descriptor only - it copies NO latent rows - so it may be

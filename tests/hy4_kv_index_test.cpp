@@ -18,6 +18,7 @@
 #include <fstream>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace hy4::kv_index;
@@ -331,8 +332,55 @@ static void test_lock() {
     std::printf("KV directory lock OK\n");
 }
 
+static void test_load_meta_and_fastpath() {
+    const std::string dir = "/tmp/hy4_kv_index_fastpath_test";
+    fresh(dir);
+    std::string err;
+    Db db;
+    assert(db.open(dir, err));
+    CkptRow A;
+    A.rid = "A"; A.n_tokens = 8; A.ckpt_bytes = 10; A.tokens = range(0, 8);
+    A.segs = {{"s1", 100}};
+    assert(db.upsert_ckpt(A, err));
+
+    auto add_seg = [&](const char* h) {
+        sqlite3_stmt* st = nullptr;
+        assert(db.prepare_stmt("INSERT OR REPLACE INTO kv_seg(hash,bytes) VALUES(?,100)", &st, err));
+        sqlite3_bind_text(st, 1, h, -1, SQLITE_TRANSIENT);
+        assert(sqlite3_step(st) == SQLITE_DONE);
+        sqlite3_finalize(st);
+    };
+    auto has_seg = [&](const char* h) {
+        sqlite3_stmt* st = nullptr;
+        assert(db.prepare_stmt("SELECT 1 FROM kv_seg WHERE hash=?", &st, err));
+        sqlite3_bind_text(st, 1, h, -1, SQLITE_TRANSIENT);
+        const bool yes = sqlite3_step(st) == SQLITE_ROW;
+        sqlite3_finalize(st);
+        return yes;
+    };
+    add_seg("s1"); add_seg("orphan");
+
+    std::vector<CkptRow> meta;
+    assert(db.load_meta(meta, err));
+    assert(meta.size() == 1 && meta[0].rid == "A" && meta[0].tokens.empty());
+    assert(meta[0].segs.size() == 1 && meta[0].segs[0].hash == "s1");
+
+    // Under cap, a protected orphan must be left alone.
+    std::unordered_set<std::string> protected_orphan{"orphan"};
+    size_t evicted = 99;
+    assert(db.evict(1 << 30, 0, "", &evicted, err, &protected_orphan));
+    assert(evicted == 0 && has_seg("orphan") && has_seg("s1"));
+    // An unprotected orphan is reclaimed even though the store is under cap.
+    assert(db.evict(1 << 30, 0, "", &evicted, err));
+    assert(evicted == 0);                          // evicted_out counts ckpt rows only
+    assert(!has_seg("orphan") && has_seg("s1"));
+    std::printf("load_meta + no-op evict fast path: PASS\n");
+}
+
+
 int main() {
     test_tree_touch_evict();
+    test_load_meta_and_fastpath();
     test_expire_and_gc("/tmp/hy4_kv_index_gc_test");
     test_missing_index();
     test_codec();

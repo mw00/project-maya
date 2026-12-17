@@ -75,6 +75,29 @@ int main() {
         assert(pick_catalog(one.data(), one.size(), {}, c).index == -1);
     }
 
+    // --- ranked candidates: a failed restore can fall through ------------------
+    {
+        const auto ids = seq({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+        std::vector<CatalogCandidate> c;
+        c.push_back({"short", seq({1, 2, 3}), {}});
+        c.push_back({"mid", seq({1, 2, 3, 4, 5}), {}});
+        c.push_back({"bad", seq({1, 2, 3, 4, 5, 6, 7}), {{6, 0xFF}}}); // clamped, inadmissible
+        c.push_back({"long", seq({1, 2, 3, 4, 5, 6, 7, 8}), {}});
+        const auto ranked = pick_catalog_ranked(ids.data(), ids.size(), {{9, 0xAA}}, c);
+        assert(ranked.size() == 3);
+        assert(c[ranked[0]].rid == "long" && c[ranked[1]].rid == "mid" &&
+               c[ranked[2]].rid == "short");
+        const auto pick = pick_catalog(ids.data(), ids.size(), {{9, 0xAA}}, c);
+        assert(pick.index == (int) ranked[0] && pick.len == 8);
+        // Ties are stable so a deterministic retry order remains reproducible.
+        std::vector<CatalogCandidate> tie;
+        tie.push_back({"first", seq({1, 2, 3}), {}});
+        tie.push_back({"second", seq({1, 2, 3}), {}});
+        const auto r2 = pick_catalog_ranked(seq({1, 2, 3, 4}).data(), 4, {}, tie);
+        assert(r2.size() == 2 && tie[r2[0]].rid == "first" && tie[r2[1]].rid == "second");
+    }
+
+
     std::printf("hy4_admit_test: PASS\n");
     return 0;
 }

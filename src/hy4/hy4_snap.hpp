@@ -20,6 +20,24 @@ struct SnapPoint {
     uint64_t hash = 0;   // snap_hash of the sequence's tokens [0, at)
 };
 
+// (B3b opt-in) one in-RAM SWA snapshot: the 30 SWA layers' most recent TOK
+// latent rows at position `at`, kept across slot churn so a disk-checkpoint
+// restore can skip the bounded re-prefill.  `rows` points into a process-wide
+// pinned block (see Model::Impl::swa_snap_*); the entry itself owns no memory.
+// The hash is snap_hash(tokens[0,at)) - a content key that survives a slot move
+// and a process restart of *other* slots (the RAM ring itself is per-process).
+struct SwaSnap {
+    uint64_t h = 0;          // snap_hash of tokens [0, at) - strict-prefix content key
+    int64_t at = -1;         // the position N this snapshot was taken at (-1: empty slot)
+    int64_t keep = 0;        // rows actually gathered per SWA layer (<= TOK)
+    uint64_t used = 0;       // last-use clock; eviction overwrites the smallest
+    uint8_t* rows = nullptr; // base + i*stride; n_swa_layers * keep * kv_rb bytes
+    // (vision guard) pictures at positions < at: (start, hash).  Two prompts with
+    // identical token ids but different pictures are NOT the same SWA window.
+    std::vector<std::pair<int64_t, uint64_t>> pics;
+};
+
+
 // FNV-1a of ids [0, n), continued from h: a point's sequence, checked against a prompt's start before it is used
 inline uint64_t snap_hash(const int* ids, int64_t n, uint64_t h = 1469598103934665603ull) {
     for (int64_t i = 0; i < n; ++i) {

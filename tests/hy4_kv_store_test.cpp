@@ -386,6 +386,84 @@ static void test_checkpoint_refs_only() {
     std::printf("save_checkpoint_refs (cold flush, no payload rewrite): PASS\n");
 }
 
+static Blobs make_block(size_t block, uint8_t seed) {
+    Blobs b;
+    std::vector<uint8_t> lat(kSegTok * 16);
+    for (size_t i = 0; i < lat.size(); ++i) lat[i] = (uint8_t) (block * 40 + i + seed);
+    std::vector<uint8_t> pool((kSegTok / 2) * 4 * 2);
+    for (size_t i = 0; i < pool.size(); ++i) pool[i] = (uint8_t) (0x40 + i + seed);
+    std::vector<uint8_t> ivg(4 * 2 * 4 * 2);
+    for (size_t i = 0; i < ivg.size(); ++i) ivg[i] = (uint8_t) (0x80 + i + seed);
+    std::vector<uint8_t> hring(16);
+    for (size_t i = 0; i < hring.size(); ++i) hring[i] = (uint8_t) (0xc0 + i + seed);
+    b.push_back({kv_codec::Kind::Lat, (uint32_t) block, std::move(lat)});
+    b.push_back({kv_codec::Kind::Pool, (uint32_t) block, std::move(pool)});
+    b.push_back({kv_codec::Kind::Ivg, (uint32_t) block, std::move(ivg)});
+    b.push_back({kv_codec::Kind::Hring, (uint32_t) block, std::move(hring)});
+    return b;
+}
+
+static void test_save_append() {
+    const std::string root = kRoot + "-append-chain";
+    fresh(root);
+    const auto ex = make_expect();
+    const auto t1 = range(0, 8);
+    const auto b1 = make_blobs(2);
+    const std::vector<Pic> pics = {{2, 0xabc}};
+    Db idx;
+    std::string err;
+    assert(idx.open(root, err));
+    std::string rid1;
+    assert(save(root, ex, t1, pics, b1, idx, kSeg, kAux, 4, err, &rid1, kSegTok, 0));
+    const size_t segs1 = count_files(fs::path(root) / kSeg, ".seg");
+    assert(segs1 == 8);
+
+    const auto t2 = range(0, 12);
+    const auto b2 = make_block(2, 0x77);
+    std::string rid2;
+    assert(save_append(root, ex, t2, pics, b2, rid1, idx, kSeg, kAux, 4, err,
+                       &rid2, kSegTok, 0));
+    assert(!rid2.empty() && rid2 != rid1);
+    // Old blocks were reused by content id: only the new block's four shards
+    // were written, not a second full copy of the eight earlier shards.
+    assert(count_files(fs::path(root) / kSeg, ".seg") == segs1 + 4);
+    std::vector<CatalogEntry> cat;
+    assert(load_catalog(root, cat, nullptr) && cat.size() == 2);
+    Materialized mat;
+    assert(materialize(root, ex, rid2, idx, mat, err));
+    // save_append reuses only parent Lat/Pool shards; earlier Ivg/Hring rows are
+    // the discarded SWA tail and are not part of an appended indexed prefix.
+    Blobs expected;
+    for (const auto& x : b1)
+        if (x.kind == kv_codec::Kind::Lat || x.kind == kv_codec::Kind::Pool) expected.push_back(x);
+    for (const auto& x : b2) expected.push_back(x);
+    assert(blob_eq(mat.blobs, expected));
+
+    std::string bad;
+    const auto not_prefix = range(1, 12);
+    assert(!save_append(root, ex, not_prefix, pics, b2, rid1, idx, kSeg, kAux, 4, err,
+                        &bad, kSegTok, 0));
+    assert(bad.empty() && !err.empty());
+    // Cheap negative cases: empty parent, wrong new-block number and a parent
+    // written under a different identity must all fail before any write.
+    err.clear();
+    assert(!save_append(root, ex, t2, pics, b2, "", idx, kSeg, kAux, 4, err,
+                        &bad, kSegTok, 0));
+    assert(bad.empty() && !err.empty());
+    err.clear();
+    assert(!save_append(root, ex, t2, pics, make_block(1, 0x77), rid1, idx, kSeg, kAux, 4, err,
+                        &bad, kSegTok, 0));
+    assert(bad.empty() && !err.empty());
+    err.clear();
+    auto ex_other = ex;
+    ex_other.identity = "another-pack";
+    assert(!save_append(root, ex_other, t2, pics, b2, rid1, idx, kSeg, kAux, 4, err,
+                        &bad, kSegTok, 0));
+    assert(bad.empty() && !err.empty());
+    std::printf("save_append chain + content reuse + bad parent: PASS\n");
+}
+
+
 int main() {
     unsetenv("MAYA_HY4_KV_RAM_GB");   // (otherwise the RAM cache skips the disk re-verify the bad-segment test asserts on)
     std::error_code ec;
@@ -393,10 +471,12 @@ int main() {
     test_bad_segment_chain();
     test_missing_index();
     test_reserve_protect_and_cap();
+    test_save_append();
     test_checkpoint_refs_only();
     for (const auto& p : {kRoot, kRoot + "-chain-src", kRoot + "-chain-shared",
                           kRoot + "-chain-unique", kRoot + "-idx-src", kRoot + "-idx-gone",
-                          kRoot + "-cap", kRoot + "-tiny", kRoot + "-refs"})
+                          kRoot + "-cap", kRoot + "-tiny", kRoot + "-refs",
+                          kRoot + "-append-chain"})
         fs::remove_all(p, ec);
     std::printf("hy4_kv_store_test: PASS\n");
     return 0;
