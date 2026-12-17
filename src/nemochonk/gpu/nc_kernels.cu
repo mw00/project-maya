@@ -1321,12 +1321,112 @@ void conv_silu(void * st, const float * x, int T, int C, int K, float * state, c
     }
     NC_LAUNCH(k_conv_silu, dim3(blocks(C, 256)), dim3(256), x, T, C, K, state, w, out);
 }
+
+// The recurrence with the rows of a column split too: G lanes share a column (D/G rows each) and sum their parts by
+// shuffles, so a head's columns take G times the lanes and each lane's chain of products is G times shorter. The
+// keys and queries are normalised in registers (each lane loads its own rows), no LDS.
+template <int D, int G>
+__global__ void __launch_bounds__(32) k_gdp_scan3(const float * mixed, int T, int C, int h, int v, int r,
+                                                  const float * beta_raw, const float * alpha_raw, const float * dt_b,
+                                                  const float * ssm_a, float decay_min, float * S, float * out) {
+    constexpr int RP = D / G, CW = 32 / G;
+    const int hd = blockIdx.x, lane = threadIdx.x, c = lane / G, rg = lane % G;
+    const int j = blockIdx.y * CW + c;
+    const bool live = j < v;
+    float s[RP];
+    float * Sh = S + (size_t) hd * D * D;
+#pragma unroll
+    for (int p = 0; p < RP; ++p) {
+        s[p] = live ? Sh[(size_t) (rg * RP + p) * D + j] : 0.0f;
+    }
+    auto gsum = [](float x) {
+#pragma unroll
+        for (int o = G / 2; o > 0; o >>= 1) {
+            x += __shfl_xor(x, o, 32);
+        }
+        return x;
+    };
+    const int nq = h * D, nk = h * D * r;
+    const float scale = rsqrtf((float) D);
+    const float dtb = dt_b[hd], sa = ssm_a[hd];
+    for (int t = 0; t < T; ++t) {
+        const float * mt = mixed + (size_t) t * C;
+        float g = d_softplus(alpha_raw[(size_t) t * h + hd] + dtb) * sa;
+        if (decay_min < 0.0f) {
+            g = fminf(0.0f, fmaxf(decay_min, g));
+        }
+        for (int st = 0; st < r; ++st) {
+            const float * kp = mt + nq + (st * h + hd) * D + rg * RP;
+            float kv[RP], ss = 0.0f;
+#pragma unroll
+            for (int p = 0; p < RP; ++p) {
+                kv[p] = kp[p];
+                ss += kv[p] * kv[p];
+            }
+            const float kn = rsqrtf(gsum(ss) + 1e-6f);
+            const float vv = live ? mt[nq + nk + (st * h + hd) * v + j] : 0.0f;
+            const float bt = d_sigmoid(beta_raw[(size_t) t * h * r + st * h + hd]);
+            if (st == 0) {
+                const float e = expf(g);
+#pragma unroll
+                for (int p = 0; p < RP; ++p) {
+                    s[p] *= e;
+                }
+            }
+            float a = 0.0f;
+#pragma unroll
+            for (int p = 0; p < RP; ++p) {
+                kv[p] *= kn;
+                a += s[p] * kv[p];
+            }
+            const float delta = (vv - gsum(a)) * bt;
+#pragma unroll
+            for (int p = 0; p < RP; ++p) {
+                s[p] += kv[p] * delta;
+            }
+        }
+        const float * qp = mt + hd * D + rg * RP;
+        float qv[RP], ss = 0.0f, a = 0.0f;
+#pragma unroll
+        for (int p = 0; p < RP; ++p) {
+            qv[p] = qp[p];
+            ss += qv[p] * qv[p];
+            a += s[p] * qv[p];
+        }
+        const float qn = rsqrtf(gsum(ss) + 1e-6f);
+        a = gsum(a);
+        if (live && rg == 0) {
+            out[((size_t) t * h + hd) * v + j] = a * qn * scale;
+        }
+    }
+    if (live) {
+#pragma unroll
+        for (int p = 0; p < RP; ++p) {
+            Sh[(size_t) (rg * RP + p) * D + j] = s[p];
+        }
+    }
+}
+
 void gdp_scan(void * st, const float * mixed, int T, int C, int h, int d, int v, int r, const float * beta_raw,
               const float * alpha_raw, const float * dt_b, const float * ssm_a, float decay_min, float * S, float * out) {
     if (d != 128) {
         throw std::runtime_error("nemochonk gpu: gdp_scan is built for a state of 128");
     }
-    if (!std::getenv("NC_SCAN1")) {
+    static const int scan = std::getenv("NC_SCAN") ? std::atoi(std::getenv("NC_SCAN")) : 3;
+    if (scan == 3 || scan == 4 || scan == 8) {
+        if (scan == 4) {
+            NC_LAUNCH((k_gdp_scan3<128, 4>), dim3(h, (v + 7) / 8), dim3(32), mixed, T, C, h, v, r, beta_raw, alpha_raw,
+                      dt_b, ssm_a, decay_min, S, out);
+        } else if (scan == 8) {
+            NC_LAUNCH((k_gdp_scan3<128, 16>), dim3(h, (v + 1) / 2), dim3(32), mixed, T, C, h, v, r, beta_raw,
+                      alpha_raw, dt_b, ssm_a, decay_min, S, out);
+        } else {
+            NC_LAUNCH((k_gdp_scan3<128, 8>), dim3(h, (v + 3) / 4), dim3(32), mixed, T, C, h, v, r, beta_raw, alpha_raw,
+                      dt_b, ssm_a, decay_min, S, out);
+        }
+        return;
+    }
+    if (scan != 1 && !std::getenv("NC_SCAN1")) {
         NC_LAUNCH(k_gdp_scan2<128>, dim3(h, (v + 31) / 32), dim3(32), mixed, T, C, h, v, r, beta_raw, alpha_raw, dt_b,
                   ssm_a, decay_min, S, out);
         return;
