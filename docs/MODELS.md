@@ -98,23 +98,28 @@ results. See [the prompt format notes](deepseek-prompt-format.md) for API detail
 | LibertAIDAI's [EXL3 3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) + the same Engram tables (`--ds4-quant exl3-3.5`: closer to the original, ~280 GB of VRAM + RAM) | 461 GB | the same |
 | orcarouter's [Abliterated GGUFs](https://huggingface.co/orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF), the model with its refusals removed: Mix-128G (`--ds4-quant abliterated-128g`, ~114 GB of VRAM + RAM) or Mix-256G (`abliterated-256g`, ~236 GB); `abliterated` picks the one your PC holds. Their n-gram table is left out and Maya's Q6_K tables are read instead (once for both). A gated repo: accept its terms, then `HF_TOKEN` or `hf auth login` | 275 / 397 GB, with the 161 GB of n-gram tables shared with Maya's DeepSeek quants (downloaded once) | NVIDIA from Volta (V100) on (AMD not tried yet) |
 
-### DeepSeek-V4.1-Flash-1214 in unsloth's GGUFs
+### DeepSeek-V4.1-Flash-1214 in Mia-AiLab's EXL3 quant and unsloth's GGUFs
 
 The newer checkpoint, [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), runs
 on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS comes first
-and is recommended. Below it are all nine of unsloth's GGUFs from
+and is recommended. Below it are Mia-AiLab's EXL3 quant at 2.9 bits
+([Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw),
+its own DSpark drafter and BF16 vision tower inside its shards, and DeepSeek's Engram tables from DeepSeek's 1214 repo
+beside them, read from the SSD) and all nine of unsloth's GGUFs from
 [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), smallest
-first, every file pinned and checked. For each of them the setup downloads only unsloth's model files: the n-gram
+first, every file pinned and checked. For each of the GGUFs the setup downloads only unsloth's model files: the n-gram
 tables (Q6_K, 161 GB, one copy shared by all of them), the 2-bit DSpark drafter and the BF16 vision tower come from
 [Maya's 1214 repo](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF). Pick
-DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-ud-iq1_m`.
+DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-exl3` or
+`./setup.sh --model deepseek-1214-ud-iq1_m`.
 
 Maya-XS of 1214 answers with the web page's Balanced sampling by default (temperature 0.6, top-p 0.95, top-k 20,
-min-p 0). Unsloth's 1214 files and every other DeepSeek file keep
+min-p 0). Mia-AiLab's EXL3 quant, unsloth's 1214 files and every other DeepSeek file keep
 DeepSeek's own (temperature 1.0, top-p 1.0); a request that names its own values gets those.
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
+| Mia-AiLab's [EXL3 2.9 bpw](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw) (`deepseek-1214-exl3`): its own DSpark drafter and BF16 vision tower inside its shards; DeepSeek's Engram tables beside them, read from the SSD; about 232 GB of VRAM + RAM | 416 GB | NVIDIA from Volta (V100) on; pictures from RTX 30 / A100 on; and AMD |
 | unsloth's UD-IQ1_S (`deepseek-1214-ud-iq1_s`): about 123 GB of VRAM + RAM | 284 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | unsloth's UD-IQ1_M (`deepseek-1214-ud-iq1_m`): about 140 GB of VRAM + RAM | 301 GB, with Maya's n-gram tables | the same |
 | unsloth's UD-IQ2_XXS (`deepseek-1214-ud-iq2_xxs`): about 166 GB of VRAM + RAM | 327 GB, with Maya's n-gram tables | the same |

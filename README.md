@@ -78,6 +78,7 @@ recommends one for your PC; to pick one yourself, give its setup id: `./setup.sh
 | | UD-IQ2_M (unsloth) · `GLM-5.3-UD-IQ2_M` | 238.6 GB | the biggest memory pools; closer to the original |
 | **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**<br><sub>DeepSeek · MIT · 748 B · up to 1M context · reads pictures</sub> | **[Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (recommended) · `deepseek-1214-maya-xs` | 283 GB | the model, drafter and vision tower in about 121 GB of memory (the n-gram tables stay on the SSD); Intel Arc too (experimental) |
 | | **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | closer to the original: about 149 GB of weights plus the drafter and vision tower (~154 GB of memory; the n-gram tables stay on the SSD) |
+| | Mia-AiLab's EXL3 2.9 bpw · `deepseek-1214-exl3` | 416 GB | the whole model in about 232 GB of VRAM + RAM, with its own DSpark drafter and BF16 vision tower (DeepSeek's Engram tables stay on the SSD) |
 | | unsloth's nine GGUFs, UD-IQ1_S to UD-Q8_K_XL · `deepseek-1214-ud-iq1_s` ... | 284-467 GB with the tables | Maya's n-gram tables, drafter and vision tower with each |
 | **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**<br><sub>DeepSeek · MIT · 748 B</sub> | **Maya-S** (default) · `deepseek-maya-s` | 340 GB | any amount of memory: what VRAM and RAM don't hold is read from the SSD |
 | | Maya-XS (v2) · `deepseek-maya-xs` | 277 GB | the whole model in a 128 GB PC's memory (the Engram tables stay on the SSD); v2 is about 12% closer to the original and about 20% faster at writing than v1 - running the setup again offers the update |
@@ -95,7 +96,7 @@ recommends one for your PC; to pick one yourself, give its setup id: `./setup.sh
 **Which model fits your PC?** See [docs/MEMORY.md](docs/MEMORY.md) for each model's recommended memory (VRAM + RAM together).
 
 All of them run on NVIDIA from the V100 / RTX 20 on, and on AMD and Windows (see
-[What you need](#what-you-need)); Hy4-Flash runs on NVIDIA (Linux and Windows) and on AMD on Linux (Strix Halo / Gorgon Halo, Radeon cards) and reads pictures on every card that runs it (8 GB cards included). DeepSeek's sizes include its Engram (n-gram) tables. The setup also offers unsloth's nine GGUFs of DeepSeek-V4.1-Flash-1214 (with Maya's n-gram tables, drafter and vision tower), unsloth's GGUF of 1017 and
+[What you need](#what-you-need)); Hy4-Flash runs on NVIDIA (Linux and Windows) and on AMD on Linux (Strix Halo / Gorgon Halo, Radeon cards) and reads pictures on every card that runs it (8 GB cards included). DeepSeek's sizes include its Engram (n-gram) tables. The setup also offers Mia-AiLab's EXL3 quant of DeepSeek-V4.1-Flash-1214 and unsloth's nine GGUFs of it (with Maya's n-gram tables, drafter and vision tower), unsloth's GGUF of 1017 and
 turboderp's and LibertAIDAI's EXL3 quants of DeepSeek, orcarouter's abliterated DeepSeek, Mia-AiLab's EXL3 quant of MiniMax,
 turboderp's EXL3 quants of GLM, Qwen-3.8-Flash-Next (CYBER-FROST) as its Q5_K_M GGUF and Qwen-3.8-Flash-Next
 itself as unsloth's UD-IQ2_XS GGUF, both with pictures
@@ -408,7 +409,7 @@ slowest while the caches fill with what you use.
 | --- | --- |
 | **GPU** | NVIDIA, compute capability 7.0 or newer (V100, RTX 20 and newer): one, or up to 16 that share the model. More VRAM is faster. Pascal (Tesla P40 / P100, GTX 10) is experimental, not validated yet. **AMD:** RX 7900 XT / XTX, Radeon AI PRO R9700 / RX 9070, Strix Halo and Gorgon Halo (Radeon 8060S / 8065S); RX 9060 XT, RX 6700 XT, RX 6800 / 6900 and Radeon PRO V620 / W6800 not validated yet; GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017 and Qwen4-35B-A3B read pictures there too - [docs/AMD_MAYA.md](docs/AMD_MAYA.md) |
 | **RAM** | 32 GB runs it. More RAM keeps more experts close and is faster |
-| **Disk** | **A fast NVMe SSD** with room for the model (~75 GB for GLM-5.3-Flash · Maya-XS, ~100 GB for GLM-5.3-Flash · Maya-S, ~160 GB for GLM-5.3-Flash · Maya-L, ~283 GB for DeepSeek V4.1 1214 · Maya-XS, ~350 GB for DeepSeek V4.1 1017 · Maya-S, ~470 GB for unsloth's Q8 GGUF of 1017, ~95 GB for MiniMax M3.1 · Maya-XS, ~110 GB for Hy4-Flash · Maya-XS, ~200 GB for MiniMax-M3.1-Flash's EXL3 quant) and its picture encoder (1.1 GB). Not a hard disk |
+| **Disk** | **A fast NVMe SSD** with room for the model (~75 GB for GLM-5.3-Flash · Maya-XS, ~100 GB for GLM-5.3-Flash · Maya-S, ~160 GB for GLM-5.3-Flash · Maya-L, ~283 GB for DeepSeek V4.1 1214 · Maya-XS, ~416 GB for DeepSeek V4.1 1214 · EXL3 2.9 bpw, ~350 GB for DeepSeek V4.1 1017 · Maya-S, ~470 GB for unsloth's Q8 GGUF of 1017, ~95 GB for MiniMax M3.1 · Maya-XS, ~110 GB for Hy4-Flash · Maya-XS, ~200 GB for MiniMax-M3.1-Flash's EXL3 quant) and its picture encoder (1.1 GB). Not a hard disk |
 | **System** | Linux (x86-64; a CPU with AVX2 is best), the NVIDIA driver, CUDA 12.x (CUDA 13 works for RTX 20 and newer, not for the V100 or Pascal), g++, Python 3.10+. Windows 10/11: [docs/WINDOWS.md](docs/WINDOWS.md). Not WSL2 (except Intel Arc). AMD: ROCm 7 |
 
 The setup checks all of this, prints the exact command for anything missing, and installs nothing system-wide.
@@ -522,7 +523,7 @@ Speed reports, bug reports and pull requests are welcome: [CONTRIBUTING.md](CONT
   file are made from inclusionAI's released weights and keep its license.
   [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) by DeepSeek (MIT); Maya's
   quant, its n-gram tables, the drafter and the vision tower are made from DeepSeek's released weights and keep its
-  license; the other 1214 GGUF options are [unsloth's](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF).
+  license; the other 1214 options are [unsloth's GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) and [Mia-AiLab's EXL3 quant](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw).
   [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) by DeepSeek (MIT); Maya's
   quant, its Engram tables and the drafter are made from DeepSeek's released weights and keep its license; the vision
   tower comes from DeepSeek's checkpoint, the GGUF option from

@@ -303,5 +303,117 @@ class DeepSeek1214SetupAndCatalog(unittest.TestCase):
             self.assertEqual(json.loads(old_1017.read_text(encoding="utf-8"))["installer"]["ds4_quant"], "maya-xs")
 
 
+class DeepSeek1214Exl3(unittest.TestCase):
+    """Mia-AiLab's EXL3 quant of DeepSeek-V4.1-Flash-1214 at 2.9 bits (maya.DS4_1214_EXL3): its names, its pinned
+    manifest (its shards, the Engram tables from DeepSeek's own repo), its folder, its config of its own, and its place
+    in the setup's 1214 list and the Models page - never among 1017's files."""
+
+    def test_names_ids_and_aliases(self):
+        self.assertEqual(Q.setup_id("deepseek", "1214-exl3"), "deepseek-1214-exl3")
+        self.assertEqual(Q.full_name("deepseek", "1214-exl3"), "DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw")
+        self.assertEqual(Q.shown("deepseek", "1214-exl3"), "DeepSeek V4.1 1214 · EXL3 2.9 bpw")
+        self.assertEqual(Q.config_stem("deepseek", "1214-exl3"), "maya-deepseek-1214-exl3")
+        for alias in ("deepseek-1214-exl3", "ds1214-exl3", "deepseek-v4.1-flash-1214-exl3",
+                      "DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw"):
+            self.assertEqual(Q.resolve(alias), ("deepseek", "1214-exl3"), alias)
+        self.assertIn("1214-exl3", maya.DS4_1214_QUANTS)
+        self.assertTrue(maya.ds4_is_1214("1214-exl3"))
+        self.assertIn("1214-exl3", maya.DS4_QUANTS)          # (--ds4-quant takes it)
+
+    def test_manifest_pins_and_the_model_entry(self):
+        """The committed manifest: 41 shards and the files the pack reads from Mia-AiLab's repo, every pin whole, and
+        the two Engram tables pinned to DeepSeek's own 1214 repo (the quant leaves them out)."""
+        man = json.loads(maya.DS4_1214_EXL3_MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(man["repo"], "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw")
+        shards = [k for k in man["files"] if k.endswith(".safetensors")]
+        self.assertEqual(len(shards), 41)
+        self.assertEqual({k for k in man["files"] if not k.endswith(".safetensors")},
+                         {"LICENSE", "chat_template.jinja", "config.json", "model.safetensors.index.json",
+                          "tokenizer.json", "tokenizer_config.json"})
+        for v in list(man["files"].values()) + list(man["engram"]["files"].values()):
+            self.assertGreater(v[0], 0)
+            self.assertEqual(len(str(v[1])), 64)
+            int(str(v[1]), 16)
+        self.assertEqual(man["engram"]["repo"], "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+        self.assertEqual(sorted(man["engram"]["files"]), ["model-00047-of-00048.safetensors",
+                                                          "model-00048-of-00048.safetensors"])
+        self.assertTrue(maya.ds4_maya_published("1214-exl3"))
+        m = maya.ds4_model("1214-exl3")
+        self.assertTrue(m["about"].startswith(maya.DS4_1214))     # (step 5 names 1214, not 1017)
+        self.assertEqual(m["repo"], man["repo"])
+        self.assertEqual(set(m["files"]), set(man["files"]) | set(man["engram"]["files"]))
+        self.assertEqual(set(m["sources"]), set(man["engram"]["files"]))
+        self.assertAlmostEqual(m["download_gb"],
+                               (sum(v[0] for v in man["files"].values()) +
+                                sum(v[0] for v in man["engram"]["files"].values())) / 1e9, places=1)
+        self.assertAlmostEqual(maya.ds4_memory_gb("1214-exl3"), 232)
+
+    def test_folder_and_config_of_its_own(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        a = SimpleNamespace(model_dir=None)
+        models = tmp / "models"
+        self.assertEqual(maya.ds4_dir(a, models, {}, "1214-exl3"),
+                         models / "DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw")
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 32}]}
+        with patch.object(maya, "ROOT", tmp):
+            self.assertEqual(maya.ds4_config_path(pc, "1214-exl3"), tmp / "maya-deepseek-1214-exl3.json")
+
+    def test_in_the_1214_list_and_the_catalog_not_among_1017s(self):
+        """The setup's 1214 list shows it below Maya-XS; the Models page lists it in 1214's section; 1017's list keeps
+        its own files only."""
+        rows, chosen = [], []
+
+        def fake_choose(title, subs, rows_, default, yes):
+            rows.append([r[0] for r in rows_])
+            chosen.append(default)
+            return default
+        with patch.object(maya, "choose", side_effect=fake_choose):
+            a = SimpleNamespace(backend="cuda", yes=True, check=False)
+            maya.choose_ds4_1214_quant(a, {})
+        labels = rows[0]
+        self.assertTrue(any(l.startswith("DeepSeek V4.1 1214 · EXL3 2.9 bpw") for l in labels), labels)
+        exl3_at = next(i for i, l in enumerate(labels) if l.startswith("DeepSeek V4.1 1214 · EXL3 2.9 bpw"))
+        xs_at = next(i for i, l in enumerate(labels) if l.startswith("DeepSeek V4.1 1214 · Maya-XS"))
+        self.assertLess(xs_at, exl3_at)
+        from serve import model_pull
+        cat = {r["id"]: r for r in model_pull.catalog(Path(tempfile.mkdtemp()), {}, {"backend": "cuda"}, [86],
+                                                      other_sizes=model_pull._other_sizes())}
+        row = cat.get("deepseek-1214-exl3")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["section"], "deepseek-1214")
+        self.assertEqual(row["by"], "Mia-AiLab")
+        self.assertAlmostEqual(row["size_gb"], 416.0, delta=1.0)
+        self.assertEqual(model_pull.setup_command("deepseek-1214-exl3", {})[3:5], ["--model", "deepseek-1214-exl3"])
+
+    def test_pin_tool_refuses_a_reshard(self):
+        """tools/ds4/pin_1214_exl3.py pins both repos and refuses a different set of shard names (a re-shard)."""
+        import pin_1214_exl3 as P
+        man = json.loads(maya.DS4_1214_EXL3_MANIFEST.read_text(encoding="utf-8"))
+        qsha, esha = "a" * 40, "b" * 40
+
+        def http_get(url, token=None, timeout=30.0):
+            if "/api/models/" in url and "/tree/" in url:
+                repo = url.split("/api/models/")[1].split("?")[0].split("/tree/")[0]
+                if repo == P.QUANT_REPO:
+                    tree = [{"type": "file", "path": p, "size": v[0], "lfs": {"oid": v[1], "size": v[0]}}
+                            for p, v in man["files"].items()]
+                else:
+                    tree = [{"type": "file", "path": p, "size": v[0], "lfs": {"oid": v[1], "size": v[0]}}
+                            for p, v in man["engram"]["files"].items()]
+                return json.dumps(tree).encode("utf-8")
+            if "/api/models/" in url:
+                return json.dumps({"sha": qsha if P.QUANT_REPO in url else esha}).encode("utf-8")
+            raise AssertionError(f"unexpected url: {url}")
+        out, changed = P.pin(man, http_get=http_get)
+        self.assertEqual(changed, [])                        # (the committed manifest is the tree's)
+        self.assertEqual(out["revision"], qsha)
+        self.assertEqual(out["engram"]["revision"], esha)
+        reshaped = json.loads(json.dumps(man))
+        reshaped["files"] = {k: v for k, v in reshaped["files"].items() if not k.endswith(".safetensors")}
+        with self.assertRaisesRegex(RuntimeError, "re-shard"):
+            P.pin(reshaped, http_get=http_get)
+
+
 if __name__ == "__main__":
     unittest.main()
