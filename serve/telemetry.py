@@ -17,6 +17,11 @@ A background thread samples once a second and keeps the last 60 readings of each
   temperature comes from the kernel's hwmon (k10temp, coretemp, zenpower, ...; Linux), from its thermal zone
   (x86_pkg_temp on many Intel servers), or from psutil's sensors when those are the only source (macOS).
   `MAYA_CPU_SENSOR_ROOT` looks in another sensor tree first, for a virtual machine whose host shares or simulates one.
+- NVMe drives' temperatures (the Monitor's hardware card): Linux reads the kernel's sysfs (each controller's hwmon
+  sensor under /class/nvme, else the hwmon chips named nvme); Windows asks WMI which disks are NVMe drives and each
+  one's temperature with the storage stack's own IOCTL, which needs an elevated process - every SMART source on
+  Windows does.  A drive's temperature is a command to the drive, so it is read at most every NVME_EVERY_S seconds,
+  not with the once-a-second readings.
 Anything that cannot be read is None; nothing here can stop the server.
 """
 from __future__ import annotations
@@ -28,6 +33,8 @@ import os
 import platform
 import queue
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -1598,6 +1605,223 @@ def cpu_temp(roots=None):
     return best if best is not None else _cpu_temp_of(CPU_TEMP_FALLBACK, found)
 
 
+# The NVMe drives' temperatures: a drive's temperature is a command to the drive (its SMART health log), so the
+# sampler reads it at most every NVME_EVERY_S seconds, not with the once-a-second readings - the notes above
+# cpu_temp: reads queued up in the kernel once ended a server minutes after SIGTERM (v1.1.82's CI).  Windows reads
+# WMI for the drives' names and the storage stack's IOCTL for their temperatures: the IOCTL's CreateFile on a
+# physical drive is refused to a process that is not elevated - every SMART source on Windows is - so an ordinary
+# user's Maya lists the drives without temperatures and the Monitor says "no NVMe sensor".
+NVME_EVERY_S = 5.0
+NVME_WIN_EVERY_S = 15.0
+NVME_HWMON_CHIP = "nvme"     # (the hwmon chip the nvme driver registers; its temp1 is the drive's composite sensor)
+
+
+def _nvme_temp_of(d):
+    """A drive's temperature in °C from an hwmon folder: the hottest of its sensors (a drive's side sensors run
+    hotter than its composite one, and the hot ones are what matters).  None when the folder has none."""
+    temps = []
+    try:
+        files = sorted(f for f in os.listdir(d) if f.startswith("temp") and f.endswith("_input"))
+    except OSError:
+        return None
+    for name in files:
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                t = int(f.read().strip())
+        except (OSError, ValueError, TypeError):
+            continue
+        if t > 0:
+            temps.append(t / 1000.0)
+    return max(temps) if temps else None
+
+
+def _nvme_hwmon_of(d):
+    """The hwmon folders under a device folder (the nvme driver's are <dev>/hwmonN; older kernels: in device/)."""
+    out = []
+    for base in (d, os.path.join(d, "device")):
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        out = [os.path.join(base, n) for n in names
+               if n.startswith("hwmon") and os.path.isdir(os.path.join(base, n))]
+        if out:
+            break
+    return out
+
+
+def _nvme_sysfs(root):
+    """[(name, temp °C or None)] of a sysfs-like root's NVMe controllers (/class/nvme: each controller's hwmon
+    temperature and the model file's name), or [] when the root has none."""
+    nvme = _cpu_sensor_dir(root, "nvme")
+    if nvme is None:
+        return []
+    try:
+        ctrls = sorted(os.listdir(nvme))
+    except OSError:
+        return []
+    out = []
+    for c in ctrls:
+        d = os.path.join(nvme, c)
+        if not os.path.isdir(d):
+            continue
+        name = None
+        try:
+            with open(os.path.join(d, "model"), encoding="utf-8") as f:
+                name = f.read().strip() or None
+        except (OSError, TypeError):
+            pass
+        temp = None
+        for h in _nvme_hwmon_of(d):
+            temp = _nvme_temp_of(h)
+            if temp is not None:
+                break
+        out.append((name or c, temp))
+    return out
+
+
+def _nvme_hwmon(root):
+    """The fallback for a root whose /class/nvme has none (or no such folder): the hwmon chips named nvme, scanned
+    as _cpu_temp_hwmon scans for the CPU's (only their names are read: their temperatures are commands to the
+    drives, and a chip that is not an NVMe drive's is left alone)."""
+    hwmon = _cpu_sensor_dir(root, "hwmon")
+    if hwmon is None:
+        return []
+    try:
+        dirs = sorted(os.listdir(hwmon))
+    except OSError:
+        return []
+    out = []
+    for n in dirs:
+        for d in (os.path.join(hwmon, n), os.path.join(hwmon, n, "device")):   # (older kernels: in device/)
+            try:
+                with open(os.path.join(d, "name"), encoding="utf-8") as f:
+                    chip = f.read().strip()
+            except (OSError, TypeError):
+                continue
+            if chip == NVME_HWMON_CHIP:
+                out.append((None, _nvme_temp_of(d)))
+            break
+    return out
+
+
+def _nvme_wmi_disks():
+    """[(PhysicalDrive number, name)] of this machine's NVMe disks, from WMI (Root\\Microsoft\\Windows\\Storage's
+    MSFT_PhysicalDisk: BusType 17 is NVMe, and its DeviceId is the PhysicalDrive number - verified against
+    Win32_DiskDrive's Index).  One PowerShell query, readable by any user; a query that fails, times out or answers
+    nothing is []."""
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if ps is None:
+        return []
+    script = ("try { [Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+              " Get-CimInstance -Namespace root\\Microsoft\\Windows\\Storage -ClassName MSFT_PhysicalDisk"
+              " -ErrorAction Stop | Where-Object { $_.BusType -eq 17 } | ForEach-Object"
+              " { '{0};{1}' -f $_.DeviceId, $_.FriendlyName } } catch { }")
+    try:
+        p = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                           text=True, timeout=10.0, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in (p.stdout or "").splitlines():
+        num, _, name = line.partition(";")
+        try:
+            n = int(num.strip())
+        except ValueError:
+            continue
+        out.append((n, name.strip() or None))
+    return out
+
+
+def _parse_temp_descriptor(raw):
+    """(critical °C, warning °C, [(sensor index, temp °C or None)]) from a STORAGE_TEMPERATURE_DATA_DESCRIPTOR's
+    bytes (winioctl.h: two DWORDs, two SHORTs, a WORD count, six reserved bytes, then 16-byte
+    STORAGE_TEMPERATURE_INFOs - index 0 is the drive's composite sensor).  The sentinels the driver writes for
+    "none" (-32768, -274) come back as None."""
+    if len(raw) < 24:
+        return None, None, []
+    crit, warn = struct.unpack_from("<hh", raw, 8)
+    count = struct.unpack_from("<H", raw, 12)[0]
+    ok = lambda v: v if -100 < v < 200 else None   # noqa: E731 - (a reading outside that is a sentinel, not a temperature)
+    infos = []
+    for i in range(count):
+        off = 24 + i * 16
+        if off + 16 > len(raw):
+            break
+        idx, temp = struct.unpack_from("<Hh", raw, off)
+        infos.append((idx, ok(temp)))
+    return ok(crit), ok(warn), infos
+
+
+def _nvme_ioctl_temp(n):
+    """PhysicalDrive n's temperature in °C - the hottest of its sensors (a drive's side sensors run hotter than its
+    composite one) - asked with IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceTemperatureProperty (0x2D1400;
+    winioctl.h).  The CreateFileW on a physical drive is refused to a process that is not elevated - every SMART
+    source on Windows is - so an ordinary user's Maya reads no temperatures.  None whenever the drive does not
+    answer."""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        k32.DeviceIoControl.restype = ctypes.c_int
+        k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                        ctypes.c_void_p, ctypes.c_uint32,
+                                        ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k32.CreateFileW(f"\\\\.\\PhysicalDrive{n}", 0x80000000, 3, None, 3, 0, None)
+        if not h or h == -1:
+            return None
+        try:
+            class _Query(ctypes.Structure):        # (STORAGE_PROPERTY_QUERY: the property id, the query type, parameters)
+                _fields_ = [("PropertyId", ctypes.c_uint32), ("QueryType", ctypes.c_uint32),
+                            ("AdditionalParameters", ctypes.c_byte * 4)]
+            q = _Query(52, 0, (ctypes.c_byte * 4)())   # (StorageDeviceTemperatureProperty, PropertyStandardQuery)
+            buf = ctypes.create_string_buffer(2048)
+            ret = ctypes.c_uint32()
+            ok = k32.DeviceIoControl(h, 0x2D1400, ctypes.byref(q), ctypes.sizeof(q), buf, 2048,
+                                     ctypes.byref(ret), None)
+        finally:
+            k32.CloseHandle(h)
+        if not ok:
+            return None
+        _crit, _warn, infos = _parse_temp_descriptor(buf.raw[: ret.value])
+        temps = [t for _i, t in infos if t is not None]
+        return max(temps) if temps else None
+    except Exception:  # noqa: BLE001 - a drive's temperature is never worth taking the server down
+        return None
+
+
+def _nvme_windows():
+    """[(name, temp °C or None)] of this machine's NVMe drives: WMI says which disks are NVMe drives and what they
+    are called (its reliability counters are empty on many machines - Samsung NVMe drives on the Microsoft driver
+    expose nothing through them), and the storage stack's IOCTL has each one's temperature.  The IOCTL needs the
+    process to be elevated, so an ordinary user's Maya lists the drives without temperatures and the Monitor says
+    "no NVMe sensor".  Nothing here can raise."""
+    return [(name, _nvme_ioctl_temp(n)) for n, name in _nvme_wmi_disks()]
+
+
+def nvme_drives(roots=None):
+    """[(name, temp °C or None)] of this machine's NVMe drives, hottest first: Linux reads the kernel's sysfs
+    (/sys/class/nvme's controllers, else the hwmon chips named nvme); Windows asks WMI for the drives' names and the
+    storage stack's IOCTL for their temperatures.  macOS and the rest read nothing ([]).  Never raises: a drive's
+    temperature is never worth taking the server down."""
+    try:
+        if WINDOWS:
+            out = _nvme_windows()
+        else:
+            if roots is None:
+                roots = [SYSFS]
+            out = []
+            for root in roots:
+                out = _nvme_sysfs(root) or _nvme_hwmon(root)
+                if out:
+                    break
+        return sorted(out, key=lambda d: (d[1] is None, -(d[1] or 0.0)))
+    except Exception:  # noqa: BLE001 - telemetry must never take the server down
+        return []
+
+
 class _CpuRamFallback:
     """CPU load and RAM without psutil."""
 
@@ -1708,6 +1932,9 @@ class Telemetry:
             "psutil": self.ps is not None,
         }
         self._disk_prev = None
+        self._nvme_at = time.monotonic()      # (the drives' temperatures are read at most every few seconds: a
+        self._nvme_every = NVME_WIN_EVERY_S if WINDOWS else NVME_EVERY_S   # drive's temperature is a command to it)
+        self._nvme = []
         if start:
             threading.Thread(target=self._loop, daemon=True).start()
 
@@ -1795,6 +2022,14 @@ class Telemetry:
             s["ram_used"], s["ram_total"] = self.fallback.ram()
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
         s["cpu_temp"] = cpu_temp()
+        now = time.monotonic()
+        if now - self._nvme_at >= self._nvme_every:
+            self._nvme_at = now
+            self._nvme = nvme_drives()
+        hot = next(((n, t) for n, t in self._nvme if t is not None), None)
+        s["nvme_temp"] = hot[1] if hot else None
+        s["nvme_name"] = hot[0] if hot else None
+        s["nvme_count"] = len(self._nvme) or None
         if self.extra:
             try:
                 s.update(self.extra())
@@ -1835,7 +2070,7 @@ class Telemetry:
             with self.lock:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "cpu_temp",
-                          "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                          "nvme_temp", "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
                     for _ in range(held):
                         self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
