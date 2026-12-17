@@ -2538,7 +2538,7 @@ static uint64_t host_mem_available_bytes() {
 
 static uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t c) {
     if (c == 0) { return 0; }
-#if defined(__SIZEOF_INT128__)
+#if !defined(_MSC_VER) && defined(__SIZEOF_INT128__)
     return (uint64_t) ((__uint128_t) a * (uint64_t) b / c);
 #else
     return (uint64_t) ((long double) a * (long double) b / (long double) c);
