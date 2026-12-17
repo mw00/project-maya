@@ -65,7 +65,8 @@ enum { ph_embed, ph_hc, ph_gdp, ph_attn, ph_dense, ph_route, ph_upload, ph_exper
 const char * const k_ph_name[ph_n] = {"embed", "hc", "gdp", "attn", "dense", "route", "upload", "experts", "shared",
                                       "head", "exp-up", "gdp-mm", "gdp-conv", "gdp-scan"};
 
-constexpr int64_t k_chunk = 256;           // inputs per step at most
+constexpr int64_t k_chunk_def = 1024;      // inputs per step at most (NC_CHUNK)
+constexpr int64_t k_isc_floats = 16 << 20;  // the indexer's score rows (64 MiB): the attention's input blocks fit it
 constexpr int64_t k_score_floats = 32 << 20;  // the attention score buffer (128 MiB)
 constexpr int64_t k_head_rows = 32;        // logits rows per output product
 constexpr int     k_upd_cap = 4096;
@@ -685,6 +686,7 @@ class gpu_backend final : public q4::backend {
     // ---- buffers
 
     void alloc_buffers() {
+        k_chunk = std::getenv("NC_CHUNK") ? std::max(1, std::atoi(std::getenv("NC_CHUNK"))) : k_chunk_def;
         const int64_t T = k_chunk, E = hp_.n_embd, C = hp_.ssm_channels();
         const int64_t h = hp_.ssm_heads, v = hp_.ssm_v(), r = hp_.ssm_r;
         const int64_t H = hp_.n_head, D = hp_.head_dim;
@@ -720,7 +722,8 @@ class gpu_backend final : public q4::backend {
         b_.lat = dfloats(T * LD);
         b_.routed = dfloats(T * LD);
         b_.gath = dfloats(T * NU * LD);
-        b_.eu = dfloats(T * NU * FX);
+        eu_rows_ = (int32_t) std::min<int64_t>(T * NU, std::max<int64_t>(4096, T));
+        b_.eu = dfloats(std::max<int64_t>(eu_rows_, 8 * NU) * FX);
         b_.eo = dfloats(T * NU * LD);
         b_.rows = (int32_t *) dalloc(4 * T * NU);
         b_.pos = (int32_t *) dalloc(4 * T * NU);
@@ -751,14 +754,12 @@ class gpu_backend final : public q4::backend {
         b_.upd_idx = (int32_t *) dalloc(4ull * k_upd_cap);
         b_.upd_val = (const uint8_t **) dalloc(8ull * k_upd_cap);
         b_.sc = dfloats(k_score_floats);
-        b_.isc = dfloats(T * o_.n_ctx);
-        b_.keep = (uint8_t *) dalloc((uint64_t) T * o_.n_ctx);
+        b_.isc = dfloats(std::max<int64_t>(k_isc_floats, o_.n_ctx));
+        b_.keep = (uint8_t *) dalloc((uint64_t) std::max<int64_t>(k_isc_floats, o_.n_ctx));
         b_.logits = dfloats(k_head_rows * hp_.n_vocab);
         h_.emb = (float *) dalloc(4 * T * E, q4_mem::host_pinned);
         h_.rlog = (float *) dalloc(4 * T * hp_.n_expert, q4_mem::host_pinned);
         h_.idx = (int32_t *) dalloc(4 * 2 * T * NU + 4 * T * NU, q4_mem::host_pinned);
-        h_.isc = (float *) dalloc(4ull * T * o_.n_ctx, q4_mem::host_pinned);
-        h_.keep = (uint8_t *) dalloc((uint64_t) T * o_.n_ctx, q4_mem::host_pinned);
         h_.logits = (float *) dalloc(4ull * k_head_rows * hp_.n_vocab, q4_mem::host_pinned);
         ops_->sync(L_);
     }
@@ -972,20 +973,23 @@ class gpu_backend final : public q4::backend {
             kg::layer_norm(st_, b_.cur, (int) E, b_.xn, (int) T, (int) E, sm.iqn, sm.iqb, hp_.ln_eps);
             mm(d.idx_q_b, b_.xn, E, T, b_.iq, IH * ID);
             mm(d.idx_proj, b_.cur, E, T, b_.iw, IH);
-            kg::idx_score(st_, b_.iq, b_.iw, (int) T, (int) IH, (int) ID, c.ik, c.iks, (int) n0,
-                          1.0f / std::sqrt((float) (ID * IH)), b_.isc, (int) n_kv, dp, ncap);
-            kg::topk_mask(st_, b_.isc, (int) T, (int) n_kv, (int) n0, (int) top, b_.keep, (int) n_kv, dp);
         }
-        // the inputs in blocks whose scores fit the buffer
+        // the inputs in blocks whose scores (attention and indexer) fit the buffers
         const int64_t per_t = H * n_kv;
-        const int64_t tb = std::max<int64_t>(1, std::min<int64_t>(T, k_score_floats / per_t));
+        const int64_t isc_n = std::max<int64_t>(k_isc_floats, o_.n_ctx);
+        const int64_t tb = std::max<int64_t>(1, std::min<int64_t>({T, k_score_floats / per_t, isc_n / n_kv}));
         const float scale = 1.0f / std::sqrt((float) D);
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t nt = std::min(tb, T - t0);
+            if (sparse) {
+                kg::idx_score(st_, b_.iq + t0 * IH * ID, b_.iw + t0 * IH, (int) nt, (int) IH, (int) ID, c.ik, c.iks,
+                              (int) (n0 + t0), 1.0f / std::sqrt((float) (ID * IH)), b_.isc, (int) n_kv, dp, ncap);
+                kg::topk_mask(st_, b_.isc, (int) nt, (int) n_kv, (int) (n0 + t0), (int) top, b_.keep, (int) n_kv, dp);
+            }
             kg::attn_qk(st_, b_.q + t0 * H * D, (int) nt, (int) H, (int) D, c.k, c.ks, (int) (n0 + t0), b_.sc, (int) n_kv,
                         dp, ncap);
             kg::attn_softmax(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), scale,
-                             sparse ? b_.keep + t0 * n_kv : nullptr, (int) n_kv, dp);
+                             sparse ? b_.keep : nullptr, (int) n_kv, dp);
             kg::attn_pv(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), c.v, c.vs, (int) D,
                         b_.aout + t0 * H * D, b_.pvpart, k_pv_part, dp, ncap);
         }
@@ -1137,57 +1141,72 @@ class gpu_backend final : public q4::backend {
         // the step's table (the grouped launch reads it): its own, so the managed one stays as it is
         ops_->copy(L_, b_.ptab + tab0, h_.etab + tab0, 8ull * 2 * NE);
         mark(ph_upload);
-        if (grouped_) {
-            // one launch a pass: tiles of at most 64 gathered rows of one expert, the expert's rows from the table
-            const size_t tl0 = (size_t) il * 3 * (k_chunk * NU + NE);
-            int32_t * tl = h_.tiles + tl0;
-            int32_t n_tiles = 0;
-            for (size_t i = 0; i < runs.size(); ++i) {
-                const int32_t e = runs[i].first, r0 = runs[i].second;
-                const int32_t rn = (i + 1 < runs.size() ? runs[i + 1].second : n) - r0;
-                for (int32_t c = 0; c < rn; c += 64) {
-                    tl[3 * n_tiles] = e;
-                    tl[3 * n_tiles + 1] = r0 + c;
-                    tl[3 * n_tiles + 2] = std::min(64, rn - c);
-                    ++n_tiles;
+        // the experts in groups whose gathered rows fit the intermediate buffer (eu_rows_ rows): every expert's
+        // weights are read once a step whatever the step's length
+        const size_t tl0 = (size_t) il * 3 * (k_chunk * NU + NE);
+        int32_t * tl = h_.tiles + tl0;
+        int32_t n_tiles_all = 0;
+        auto run_end = [&](size_t i) { return i + 1 < runs.size() ? runs[i + 1].second : n; };
+        for (size_t ia = 0; ia < runs.size();) {
+            const int32_t g0 = runs[ia].second;
+            size_t ib = ia + 1;
+            while (ib < runs.size() && run_end(ib) - g0 <= eu_rows_) {
+                ++ib;
+            }
+            const int32_t gn = run_end(ib - 1) - g0;
+            if (grouped_) {
+                // one launch a pass: tiles of at most 64 gathered rows of one expert, the expert's rows from the table
+                int32_t * gt = tl + 3 * n_tiles_all;
+                int32_t n_tiles = 0;
+                for (size_t i = ia; i < ib; ++i) {
+                    const int32_t e = runs[i].first, r0 = runs[i].second - g0;
+                    const int32_t rn = run_end(i) - runs[i].second;
+                    for (int32_t c = 0; c < rn; c += 64) {
+                        gt[3 * n_tiles] = e;
+                        gt[3 * n_tiles + 1] = r0 + c;
+                        gt[3 * n_tiles + 2] = std::min(64, rn - c);
+                        ++n_tiles;
+                    }
+                }
+                int32_t * dt = b_.tiles + tl0 + 3 * n_tiles_all;
+                n_tiles_all += n_tiles;
+                ops_->copy(L_, dt, gt, 4ull * 3 * n_tiles);
+                q4a_mm a;
+                a.w = slot_w(0, d.up_exps, 0);
+                a.w.data = nullptr;
+                a.w.experts = b_.ptab + tab0;
+                a.x = b_.gath + (int64_t) g0 * LD;
+                a.ldx = (int32_t) LD;
+                a.y = b_.eu;
+                a.ldy = (int32_t) F;
+                a.T = gn;
+                a.cols = b_.ident;
+                a.tiles = dt;
+                a.n_tiles = n_tiles;
+                ops_->mm(L_, a);
+                kg::relu2(st_, b_.eu, (int64_t) gn * F, hp_.relu_clamp);
+                a.w = slot_w(0, d.down_exps, 0);
+                a.w.data = nullptr;
+                a.w.experts = b_.ptab + tab0 + NE;
+                a.x = b_.eu;
+                a.ldx = (int32_t) F;
+                a.y = b_.eo + (int64_t) g0 * LD;
+                a.ldy = (int32_t) LD;
+                ops_->mm(L_, a);
+            } else {
+                for (size_t i = ia; i < ib; ++i) {
+                    const int32_t r0 = runs[i].second;
+                    mm(rows_w(upp[i], d.up_exps), b_.gath + (int64_t) r0 * LD, LD, run_end(i) - r0,
+                       b_.eu + (int64_t) (r0 - g0) * F, F);
+                }
+                kg::relu2(st_, b_.eu, (int64_t) gn * F, hp_.relu_clamp);
+                for (size_t i = ia; i < ib; ++i) {
+                    const int32_t r0 = runs[i].second;
+                    mm(rows_w(dnp[i], d.down_exps), b_.eu + (int64_t) (r0 - g0) * F, F, run_end(i) - r0,
+                       b_.eo + (int64_t) r0 * LD, LD);
                 }
             }
-            ops_->copy(L_, b_.tiles + tl0, tl, 4ull * 3 * n_tiles);
-            q4a_mm a;
-            a.w = slot_w(0, d.up_exps, 0);
-            a.w.data = nullptr;
-            a.w.experts = b_.ptab + tab0;
-            a.x = b_.gath;
-            a.ldx = (int32_t) LD;
-            a.y = b_.eu;
-            a.ldy = (int32_t) F;
-            a.T = n;
-            a.cols = b_.ident;
-            a.tiles = b_.tiles + tl0;
-            a.n_tiles = n_tiles;
-            ops_->mm(L_, a);
-            kg::relu2(st_, b_.eu, (int64_t) n * F, hp_.relu_clamp);
-            a.w = slot_w(0, d.down_exps, 0);
-            a.w.data = nullptr;
-            a.w.experts = b_.ptab + tab0 + NE;
-            a.x = b_.eu;
-            a.ldx = (int32_t) F;
-            a.y = b_.eo;
-            a.ldy = (int32_t) LD;
-            ops_->mm(L_, a);
-        } else {
-            for (size_t i = 0; i < runs.size(); ++i) {
-                const int32_t r0 = runs[i].second;
-                const int32_t rn = (i + 1 < runs.size() ? runs[i + 1].second : n) - r0;
-                mm(rows_w(upp[i], d.up_exps), b_.gath + (int64_t) r0 * LD, LD, rn, b_.eu + (int64_t) r0 * F, F);
-            }
-            kg::relu2(st_, b_.eu, (int64_t) n * F, hp_.relu_clamp);
-            for (size_t i = 0; i < runs.size(); ++i) {
-                const int32_t r0 = runs[i].second;
-                const int32_t rn = (i + 1 < runs.size() ? runs[i + 1].second : n) - r0;
-                mm(rows_w(dnp[i], d.down_exps), b_.eu + (int64_t) r0 * F, F, rn,
-                   b_.eo + (int64_t) r0 * LD, LD);
-            }
+            ia = ib;
         }
         kg::combine_rows(st_, b_.eo, b_.pos, b_.wts, (int) T, (int) NU, (int) LD, b_.routed);
         mark(ph_experts);
@@ -1423,6 +1442,8 @@ class gpu_backend final : public q4::backend {
     uint64_t                     step_ = 0;
     int                          adapt_ = 16, adapt_pp_ = 512;
     int64_t                      dev_steps_ = 0;
+    int64_t                      k_chunk = k_chunk_def;
+    int32_t                      eu_rows_ = 0;  // the routed experts' intermediate rows a launch
     const int32_t *              dpos_ = nullptr;  // a graph capture: the position on the device
     bool                         graphs_ = true;
     std::map<std::pair<const void *, int64_t>, int> graphs_of_;  // (sequence, key bucket) -> captured decode step
