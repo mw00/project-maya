@@ -5424,6 +5424,8 @@ class Service:
             sp = self._special_id_set = {i for i, t in enumerate(types) if t in (3, 4)}
         return sp
 
+    _written_lock = threading.Lock()          # (--parallel: two answers can end at once, _note_written)
+
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
         for _as_written: Qwen3.x always, Hy4 unless MAYA_HY4_OWN_IDS=0 (then with MAYA_HY4_REPLY_REUSE=1),
@@ -5449,17 +5451,18 @@ class Service:
                 not hasattr(self.tok, "token_bytes"):
             return
         seq = list(ids) + list(produced)
-        kept = [w for w in (getattr(self, "_written", None) or []) if w[1] != seq]
-        out = [(len(ids), seq)] + kept[:3]
-        n = 0
-        for w in kept[3:] if hy4 else []:     # (newest first; those from before were held against the others already)
-            if len(w[1]) < 1024 or any(common_prefix(w[1], o[1], 256) >= w[0] for o in out[:4]):
-                continue                      # (its whole prompt in a newer one: the same chat, further on)
-            n += len(w[1])
-            if len(out) == 28 or n > 1_000_000:
-                break
-            out.append(w)
-        self._written = out
+        with self._written_lock:
+            kept = [w for w in (getattr(self, "_written", None) or []) if w[1] != seq]
+            out = [(len(ids), seq)] + kept[:3]
+            n = 0
+            for w in kept[3:] if hy4 else []:     # (newest first; those from before were held against the others already)
+                if len(w[1]) < 1024 or any(common_prefix(w[1], o[1], 256) >= w[0] for o in out[:4]):
+                    continue                      # (its whole prompt in a newer one: the same chat, further on)
+                n += len(w[1])
+                if len(out) == 28 or n > 1_000_000:
+                    break
+                out.append(w)
+            self._written = out
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its
