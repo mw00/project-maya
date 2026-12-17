@@ -6772,8 +6772,17 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #ifdef MAYA_USE_HIP
             if (!hip_skip_plan)
 #endif
-            k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
+            {
+            static const float tail = getenv("IK2_TAIL_SKIP") ? (float) std::atof(getenv("IK2_TAIL_SKIP")) : 0.0f;
+            k::OffStage stv = st;   // (IK2_TAIL_SKIP=f, lossy: a cold pick of at most f of the visit's weight dropped
+                                    //  in the looped core's later passes; IK2_TAIL_SKIP_ALL=1 every visit)
+            static const bool tail_all = getenv("IK2_TAIL_SKIP_ALL") && std::atoi(getenv("IK2_TAIL_SKIP_ALL"));
+            if (tail > 0.0f && x3_ov && (tail_all || M.V[vis].pass > 0)) {
+                stv.skip_on = 1, stv.skip_frac = tail, stv.skip_wt = W.wt, stv.skip_y = W.y32, stv.skip_C = C;
+            }
+            k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, stv, g_offs.fl, g_offs.cnt,
                               g_offs.heat, g_s);
+            }
 #ifdef MAYA_USE_HIP
             if (!g_offs_all_gpu)
 #endif

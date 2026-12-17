@@ -24,6 +24,9 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
     seq = __shfl_sync(0xffffffffu, seq, 0);
     if (heat && lane < K) atomicAdd(heat + key0 + top[lane], 1u);
     int n_fetch = 0, n_tier = 0, n_stage = 0;
+    float wsum = 0.0f;
+    if (st.skip_on && st.skip_wt)
+        for (int i = 0; i < K; ++i) wsum += st.skip_wt[i];
     for (int i = 0; i < K; ++i) {
         if (blob[i]) {   // in the tier
             ++n_tier;
@@ -77,6 +80,13 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
                 if (os >= 0 && (bs < 0 || ob < best || (ob == best && os < bs))) best = ob, bs = os;
             }
             lru_s = bs;
+        }
+        if (found < 0 && st.skip_on && st.skip_wt && st.skip_wt[i] <= st.skip_frac * wsum) {   // (the cold tail)
+            for (int c = lane; c < st.skip_C; c += 32) st.skip_y[(size_t) i * st.skip_C + c] = 0.0f;
+            __syncwarp();
+            if (lane == 0) st.skip_wt[i] = 0.0f, blob[i] = nullptr;
+            __syncwarp();
+            continue;
         }
         if (lane == 0) {
             if (found >= 0) {   // still in staging from an earlier visit
