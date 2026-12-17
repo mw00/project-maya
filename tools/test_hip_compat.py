@@ -44,6 +44,22 @@ class HipCompat(unittest.TestCase):
                 "}\n")
             self.assertEqual([(n, name) for _, n, name in C.unmapped(root)], [(3, "cudaDeviceGetPCIBusId")])
 
+    def test_cuda_only_targets_are_skipped(self):
+        for rel in C.CUDA_ONLY_FILES:
+            self.assertTrue((REPO / rel).is_file(), f"missing CUDA-only entry: {rel}")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            compat = root / "include" / "maya" / "hip_compat"
+            compat.mkdir(parents=True)
+            (compat / "cuda_runtime.h").write_text("#define cudaMalloc hipMalloc\n")
+            cu_only = root / "tests" / "qwen4moe" / "gpu_real" / "q4_real_dec_multi.cu"
+            cu_only.parent.mkdir(parents=True)
+            cu_only.write_text("void f() { cudaFuncAttributes a{}; cudaFuncGetAttributes(&a, k); }\n")
+            other = root / "tests" / "other.cu"
+            other.write_text("void g() { cudaErrorNoDevice; }\n")
+            self.assertEqual([(f.replace("\\", "/"), n, name) for f, n, name in C.unmapped(root)],
+                             [("tests/other.cu", 1, "cudaErrorNoDevice")])
+
     def test_glm_dsa_prompt_gemms_are_mapped(self):
         # the glm-dsa prompt path (src/core/glm_prefill_dsa.cu) builds on HIP: its absorbed MLA products are
         # strided-batched GemmEx calls, mapped like Maya's own GemmEx

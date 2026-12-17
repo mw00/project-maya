@@ -6666,6 +6666,124 @@ def set_arg(args: list, flag: str, value) -> None:
         args += [flag, str(value)]
 
 
+def drop_arg(args: list, flag: str) -> None:
+    """Remove every `flag value` pair from `args` in place."""
+    while flag in args[:-1]:
+        i = args.index(flag)
+        del args[i:i + 2]
+
+
+def set_drafting(cfg: dict, value: str) -> tuple[str | None, str | None]:
+    """--drafting given on a start (without --setup) applied to an existing config in place, matching the other
+    start-time overrides (--vram-reserve-mib, --mmap-experts, --fast-prefill, --mixed-gpus).  Returns
+    (summary_text, None) when applied or (None, warning_text) when the config cannot take that value."""
+    fam = config_family(cfg)
+    backend = cfg.get("backend", "cuda")
+    args = cfg.setdefault("args", [])
+    if backend == "metal":
+        return None, (f"--drafting is a setup setting on Metal: {ME} --setup --draft mtp|dflash2 picks the drafter; "
+                      "this start keeps the config as it is")
+    if fam == "qwen4moe":
+        mode = Q4S.drafting_of(value, [])
+        if backend == "intel" and mode != "off":
+            return None, "--drafting: drafting is not on Intel GPUs yet - this start keeps the config as it is"
+        set_arg(args, "--drafting", mode)
+        if isinstance(cfg.get("installer"), dict):
+            cfg["installer"]["drafting"] = mode
+        return f"{mode} (--drafting {mode})", None
+    if fam == "ling":
+        mode = "off" if value == "off" else "mtp" if value in ("mtp", "on") else "auto"
+        set_arg(args, "--drafting", mode)
+        if isinstance(cfg.get("installer"), dict):
+            cfg["installer"]["drafting"] = mode
+        return f"{mode} (--drafting {mode})", None
+    if fam == "ik2":
+        mode = value if value in ("on", "off") else "auto"
+        if backend == "intel" and mode != "off":
+            return None, "--drafting: drafting is not on Intel GPUs yet - this start keeps the config as it is"
+        set_arg(args, "--drafting", mode)
+        if isinstance(cfg.get("installer"), dict):
+            cfg["installer"]["drafting"] = mode
+        return f"{mode} (--drafting {mode})", None
+    if fam == "hy4":
+        if value == "dfly2" and Q.config_key(cfg) == HY4_Q4:
+            return None, "--drafting dfly2: this model has no DFly2 drafter - this start keeps the config as it is"
+        drop_arg(args, "--drafting")
+        args[:] = [x for x in args if x not in ("--mtp", "--dfly2")]
+        if value == "off":
+            if isinstance(cfg.get("installer"), dict):
+                cfg["installer"]["drafting"] = "off"
+            return "off", None
+        if value == "mtp" or (Q.config_key(cfg) == HY4_Q4 and value in ("on", "measure")):
+            args.append("--mtp")
+            put = "--mtp"
+        elif value == "dfly2":
+            args.append("--dfly2")
+            put = "--dfly2"
+        else:
+            mode = "on" if value == "on" else "auto"
+            args += ["--drafting", mode]
+            put = f"--drafting {mode}"
+        if isinstance(cfg.get("installer"), dict):
+            cfg["installer"]["drafting"] = "on"
+        return f"{value} ({put})", None
+    if fam in ("deepseek", "minimax"):
+        if value == "measure":
+            if isinstance(cfg.get("installer"), dict):
+                cfg["installer"].pop("speed_calibration", None)
+            return "measure (speed calibration)", None
+        on = value != "off"
+        if on:
+            pack = flag_value(args, "--pack")
+            if pack and (Path(pack) / "tensors.txt").is_file() and not CDS.has_drafter(cfg):
+                return None, "--drafting on: this pack has no DSpark drafter - this start keeps the config as it is"
+        mode = "on" if on else ("off" if fam == "minimax" else "none")
+        set_arg(args, "--dspark", mode)
+        cfg.setdefault("installer", {})["speed_calibration"] = {
+            "date": time.strftime("%Y-%m-%d %H:%M"), "version": maya_version(),
+            "skipped": "chosen", "kept": "dspark" if on else "none"}
+        return f"{'on' if on else 'off'} (--dspark {mode})", None
+    if fam == "qwen":
+        if value == "measure":
+            drop_arg(args, "--mtp-max-t")
+            if isinstance(cfg.get("installer"), dict):
+                cfg["installer"].pop("mtp_calibration", None)
+            return "measure (speed calibration)", None
+        on = value != "off"
+        if on:
+            drop_arg(args, "--mtp-max-t")
+            put = "mtp"
+        else:
+            set_arg(args, "--mtp-max-t", "1")
+            put = "--mtp-max-t 1"
+        cfg.setdefault("installer", {})["mtp_calibration"] = {
+            "date": time.strftime("%Y-%m-%d %H:%M"), "version": maya_version(),
+            "skipped": "chosen", "kept": "mtp" if on else "none"}
+        return f"{'on' if on else 'off'} ({put})", None
+    if backend == "intel" and value != "off":
+        return None, "--drafting: drafting is not on Intel GPUs yet - this start keeps the config as it is"
+    if g53_one_gpu_drafting(cfg):
+        if value == "measure":
+            if isinstance(cfg.get("installer"), dict):
+                cfg["installer"].pop("speed_calibration", None)
+            return "measure (speed calibration)", None
+        on = value != "off"
+        cfg.setdefault("env", {})["MAYA_GLM_MTP_DECODE"] = "1" if on else "0"
+        cfg.setdefault("installer", {})["speed_calibration"] = {
+            "date": time.strftime("%Y-%m-%d %H:%M"), "version": maya_version(),
+            "skipped": "chosen", "kept": "mtp" if on else "none"}
+        return f"{'on' if on else 'off'} (MAYA_GLM_MTP_DECODE={'1' if on else '0'})", None
+    if value == "off" and "--dflash" in args[:-1]:
+        drop_arg(args, "--dflash")
+        cfg.setdefault("installer", {})["draft"] = "mtp"
+        cfg.setdefault("installer", {})["speed_calibration"] = {
+            "date": time.strftime("%Y-%m-%d %H:%M"), "version": maya_version(),
+            "skipped": "chosen", "kept": "mtp"}
+        return "off (DFlash2 removed)", None
+    return None, (f"--drafting is a setup setting for this config: {ME} --setup --drafting {value} sets it up; "
+                  "this start keeps the config as it is")
+
+
 def set_vram_reserve(args: list, family: str, mib: int, backend: str | None = None) -> str | None:
     """--vram-reserve-mib N (#1026) as the family's engine takes it, written into its arguments (`args` changed in
     place): GLM-5.3-Flash's and Qwen's `maya` --vram-reserve-mib N (MiB), DeepSeek's maya-ds4 --reserve-mib N (MiB),
@@ -15996,6 +16114,14 @@ def main() -> int:
             pick = have[int(ask("Which one?", [str(i) for i in range(1, len(have) + 1)], "1", a.yes)) - 1]
         picked = read_json(pick)
         check_parallel(a, config_family(picked), picked)
+        if getattr(a, "drafting", None):   # (given on a start too: written into the config, which keeps it)
+            cfg = read_json(pick)
+            put, why = set_drafting(cfg, a.drafting)
+            if put is None:
+                warn(why)
+            else:
+                pick.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+                ok(f"{pick.name}: drafting {put}")
         if getattr(a, "fast_drafting", None):   # (a setup setting: the cache's rows are worked out with the context)
             warn(f"--fast-drafting is a setup setting of Hy4-Flash: {ME} --setup --fast-drafting {a.fast_drafting} "
                  "sets it up; this start keeps the config as it is")
