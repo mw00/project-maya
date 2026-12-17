@@ -3350,8 +3350,9 @@ def setup_title(cfg: dict) -> str:
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
-# parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step)
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe")
+# parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step);
+# and Hy4-Flash's (maya-hy4 --parallel 2: a layer split over two GPUs, each GPU at work for one of two answers)
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "hy4")
 
 
 def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
@@ -3371,9 +3372,11 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else \
             NEMOCHONK_SHOWN if family == "nemochonk" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN} and "
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {HY4}, {IK2_SHOWN} and "
              f"{QWEN4_SHOWN}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
+    if family == "hy4" and (getattr(a, "parallel", None) or 1) > 2:
+        fail(f"{HY4} answers at most two requests at once", "--parallel 2, or remove it")
 
 
 def g53_offered() -> list:
@@ -13977,9 +13980,12 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--vision", "off"]
     standard = fit["layout"] == HY4_STANDARD and (old.get("installer") or {}).get("layout", HY4_STANDARD) == HY4_STANDARD
     kept = keep_args(old.get("args") or [], args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
-                                                   "--draft-floor", "--snap-every") +
+                                                   "--draft-floor", "--snap-every", "--chat-ctx") +
                      (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()) +
-                     hy4_kv_kept(old, ctx, fit))
+                     (() if getattr(a, "parallel", None) else ("--parallel",)) + hy4_kv_kept(old, ctx, fit))
+    if getattr(a, "parallel", None):   # (given now: written, and a later setup keeps it)
+        set_arg(args, "--parallel", a.parallel)
+        ok(f"answers at once: {a.parallel} (--parallel)")
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
         put = set_vram_reserve(args, "hy4", a.vram_reserve_mib)

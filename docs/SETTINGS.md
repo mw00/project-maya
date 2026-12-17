@@ -668,7 +668,7 @@ with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completi
 ## Several requests at once
 
 This is a setting of **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash** ([DeepSeek's below](#deepseek-v41-flash-several-requests-at-once)),
-**MiniMax-M3.1-Flash** and **Inkling 2 Mini** (not of Hy4-Flash or Inkling 2 Small, which answer one request at a time). A saved conversation slot reuses earlier state; it does not decode requests at the same time.
+**MiniMax-M3.1-Flash** and **Inkling 2 Mini**, and of **Hy4-Flash** on two NVIDIA GPUs ([its own section](#hy4-flash-two-requests-at-once)). Inkling 2 Small answers one request at a time. A saved conversation slot reuses earlier state; it does not decode requests at the same time.
 
 **Inkling 2 Mini:** `maya-ik2 --parallel N` (the setup and `./maya.sh --parallel 4` write it into the config) runs
 where every expert stays in VRAM on one GPU: the context is shared out between the N conversations (at least 4,096
@@ -2875,8 +2875,8 @@ together: the engine also says how much less free on every card at once its choi
 is kept for that set of cards (a start on one of them alone is measured on its own). Linux and AMD cards are counted
 as before.
 
-**Not available for Hy4-Flash yet** (the dashboard offers no switch for them): `--parallel` (one request at a time
-for now); Mac, and AMD on Windows.
+**Not available for Hy4-Flash yet**: Mac, and AMD on Windows. `--parallel` runs on two NVIDIA GPUs alone, two requests at
+most ([below](#hy4-flash-two-requests-at-once)).
 
 The rest of this section describes the engine itself, as contributed, and what it does with a GGUF set that carries
 the model's MTP block (Tencent's own Q4_K_M from [AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-GGUF),
@@ -3318,6 +3318,32 @@ the last bits of every answer, slots on or off: the test says so and claims the 
 | `MAYA_HY4_SLOT_DAYS` | 7 | a slot unused for this many days is removed at start, and so is any file not this model's or this engine version's, or incomplete; QUIT writes the conversations in RAM to the folder (the server gives it `MAYA_ENGINE_QUIT_S`) |
 
 The log says what happened (`hy4 slots: saved / took back / wrote ...`, the server's `[maya] sessions: ...`).
+
+### Hy4-Flash: two requests at once
+
+`--parallel 2` (in the config's `"args"`, or `./maya.sh --parallel 2` on a start, which keeps it there) answers two
+requests at once. It is off by default. It needs two NVIDIA GPUs with the layers split between them and the DFly2
+drafter. While the first GPU runs its layers for one answer, the second GPU runs its own for the other one. Two equal GPUs
+that hold the whole model run it with tensor parallel by themselves: add `--tp 0` there.
+
+- **VRAM.** The second conversation has caches of its own, 0.68 GB at 64K tokens, which experts have otherwise: a request
+  alone is a little slower than without `--parallel`, and may be worded differently.
+- **Context.** The first conversation has the whole context, the second one 64K tokens (`--chat-ctx N`). A prompt that
+  needs more waits for the first one. An answer ends at its own conversation's context with `length`. A request that
+  asks for more than the second one can hold gets the first one, if that is free and its chat is not lost for it: empty,
+  or with kept conversations (below) set aside. Otherwise, and where the client names no limit, the answer can end at 64K.
+- **A long prompt** of one request stops the other answer while it is read.
+- **The same request can be worded differently** from one time to the next: where an expert is computed decides its last
+  bits, and the engine moves experts between two answers. While two are written none is moved.
+- **Pictures:** a conversation with pictures runs alone, another request waits for it.
+- **Kept conversations** (`MAYA_HY4_SLOT_KEEP`) work with it, one list for both conversations: a request whose chat is in
+  neither of them sets the one it replaces aside and takes its own back. With more than two chats in turns, or short
+  questions between two, turn them on: else the chat that comes back is read again from its start. A kept chat goes
+  into the second conversation up to its context, with at most 2,048 tokens it can go back there.
+  Once there it comes back without restore points and with 2,560 positions of its rings (4,096 from the first one).
+
+Where the engine cannot run it (tensor parallel, KV streaming, no room for the second conversation) it says why in a
+`NOTE` line at its start and answers one request at a time.
 
 ## Inkling-2-Small
 

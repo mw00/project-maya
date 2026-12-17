@@ -622,7 +622,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.family({"exe": "C:/b/maya-hy4.exe", "args": ["--pack", "/p"]}), "hy4")   # (no installer)
         self.assertEqual(M.settings_of(cfg), {"context": 32768, "gpus": [0, 1], "env": {}, "ablate": False,
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
-                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
+                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto", "parallel": 1})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
                                           "ablate": {"available": False, "why": "not available for this model"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
@@ -659,7 +659,7 @@ class Settings(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "KV cache: auto or 8-bit"):
                 M.apply(cfg, {"kv": bad})
         # what the engine does not have yet: a plain no, nothing written
-        for key, value, why in (("parallel", 2, "one request at a time"), ("draft", "mtp", "this pack has no MTP block"),
+        for key, value, why in (("parallel", 2, "two NVIDIA GPUs and the DFly2"), ("parallel", 3, "Answers at once"), ("draft", "mtp", "this pack has no MTP block"),
                                 ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),
@@ -683,6 +683,27 @@ class Settings(unittest.TestCase):
         # (no VRAM figure: the contexts up to the one the setup wrote - test_hy4_contexts_that_fit)
         self.assertEqual((row["family"], row["quant"], row["contexts"]), ("hy4", "Maya-XS", [4096, 8192, 16384, 32768]))
         self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 32768})
+
+    def test_hy4_two_answers_at_once(self):
+        """--parallel 2: two GPUs and the DFly2 drafter (picked, or auto), written where it changes."""
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": i, "name": "RTX 3090", "vram_gb": 24.0}
+                                                                   for i in range(3)])
+        cards.start()
+        self.addCleanup(cards.stop)
+        picks = mock.patch.object(M, "choices", return_value={"draft": ["auto", "dfly2", "none"], "images": False})
+        picks.start()
+        self.addCleanup(picks.stop)
+        cfg = M.apply(M.read(hy4_cfg(self.d)), {"draft": "dfly2"})
+        two = M.apply(cfg, {"parallel": 2})
+        self.assertEqual((M.flag(two["args"], "--parallel"), M.settings_of(two)["parallel"]), ("2", 2))
+        self.assertEqual(sorted(M.apply(two, {})["args"]), sorted(two["args"]))   # (a save writes the drafter last)
+        self.assertEqual(M.flag(M.apply(two, {"draft": "auto"})["args"], "--parallel"), "2")
+        self.assertEqual(M.flag(M.apply(two, {"parallel": 1})["args"], "--parallel"), "1")
+        for patch in ({"gpus": [0]}, {"gpus": [0, 1, 2]}, {"draft": "none"}):
+            with self.assertRaisesRegex(ValueError, "two NVIDIA GPUs and the DFly2"):
+                M.apply(two, patch)
+        with self.assertRaisesRegex(ValueError, "two NVIDIA GPUs"):
+            M.apply({**cfg, "backend": "hip"}, {"parallel": 2})
 
     def test_hy4_tensor_parallel_auto_round_trip(self):
         """#1249: Hy4-Flash shows tp "auto"; saving it (or going back to it) writes no --tp, a number writes one."""

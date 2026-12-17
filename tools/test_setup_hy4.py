@@ -120,7 +120,7 @@ class Manifest(unittest.TestCase):
         self.assertIn("hy4", maya.FAMILIES)
         self.assertEqual(maya.FAMILY_TITLE["hy4"], "Hy4-Flash")
         self.assertIn("maya-hy4", maya.ENGINE_PROCESSES)
-        self.assertNotIn("hy4", maya.PARALLEL_FAMILIES)
+        self.assertIn("hy4", maya.PARALLEL_FAMILIES)
         for t in maya.HY4_PACK_TOOLS:
             self.assertTrue((ROOT / t).is_file(), t)
 
@@ -450,9 +450,11 @@ class Picker(unittest.TestCase):
         named.assert_called_once_with("Hy4-Flash")
         steps.assert_called_once()
 
-    def test_parallel_is_refused(self):
-        with patch.object(maya, "fail", fail), self.assertRaisesRegex(Failed, "Hy4-Flash serves one request at a time"):
-            maya.check_parallel(args(parallel=2), "hy4")
+    def test_parallel_is_two_at_most(self):
+        with patch.object(maya, "fail", fail), self.assertRaisesRegex(Failed, "Hy4-Flash answers at most two requests"):
+            maya.check_parallel(args(parallel=3), "hy4")
+        for n in (1, 2):
+            maya.check_parallel(args(parallel=n), "hy4")
         maya.check_parallel(args(), "hy4")                            # (not asked: nothing)
 
 
@@ -1230,6 +1232,14 @@ class Config(unittest.TestCase):
                                   self.pack.parent, quant="maya-xs", fit=fit)
         self.assertEqual(p, path)                                     # (maya_quants.config_stem: one config a size)
         return json.loads(p.read_text())
+
+    def test_parallel_is_written_and_kept(self):
+        self.assertNotIn("--parallel", self.write()["args"])
+        two = self.write(args(parallel=2), gpus=(0, 1))
+        self.assertEqual(maya.flag_value(two["args"], "--parallel"), "2")
+        again = self.write(old=two, gpus=(0, 1))["args"]
+        self.assertEqual((again.count("--parallel"), maya.flag_value(again, "--parallel")), (1, "2"))
+        self.assertEqual(maya.flag_value(self.write(args(parallel=1), old=two)["args"], "--parallel"), "1")
 
     def test_a_setup_again_keeps_the_rows_set_by_hand(self):
         # --kv by hand or from the Models page stays; the faster drafting's goes with it (its mark in the installer

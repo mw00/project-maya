@@ -96,7 +96,7 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
-HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
+HY4_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
@@ -107,9 +107,8 @@ HY4_KV_Q8_BYTES = 13 * (512 + 512 // 32 * 2 + 64 * 2 + 128 * 2 // 4)
 HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2)}
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
-HY4_OFF = {"parallel": 1, "kv_streaming": False}
-HY4_NOT_YET = {"parallel": "Answers at once: Hy4-Flash answers one request at a time for now",
-               "kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
+HY4_OFF = {"kv_streaming": False}
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
@@ -791,7 +790,7 @@ def settings_of(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (maya-hy4's own defaults where the config names none)
         tp = flag(args, "--tp", "auto")
         out.update(images=flag(args, "--vision") != "off" and hy4_has_vision(cfg),
-                   draft=hy4_draft_of(args),
+                   draft=hy4_draft_of(args), parallel=_int(flag(args, "--parallel"), 1),
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
@@ -1142,6 +1141,12 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = [x for x in drop_flag(args, "--drafting") if x not in ("--mtp", "--dfly2")] + \
             (["--drafting", "auto"] if s["draft"] == "auto" else ["--mtp"] if s["draft"] == "mtp" else
              ["--dfly2"] if s["draft"] == "dfly2" else [])
+        # (maya-hy4 --parallel 2: two conversations at once, one on each GPU of a layer split, DFly2 drafting for both.
+        #  Where the engine cannot run it at a start - tensor parallel, no room - it says so and answers one at a time)
+        par = _num(s, "parallel", 1, 2, "Answers at once", none_ok=False)
+        if par > 1 and (len(set(gpus)) != 2 or s["draft"] not in ("auto", "dfly2") or cfg.get("backend") in ("hip", "intel")):
+            raise ValueError("Answers at once: 2 needs two NVIDIA GPUs and the DFly2 drafter (Drafting: DFly2 or auto)")
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         # (auto, the engine's default: tensor parallel over the largest group of equal GPUs; 0 splits the layers)
         tp = s.get("tp")
         if tp in (None, "", "auto"):
