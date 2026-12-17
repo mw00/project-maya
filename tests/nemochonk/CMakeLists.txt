@@ -11,6 +11,10 @@ set(NC_STANDALONE ON)
 enable_testing()
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/nemochonk.cmake")
 
+if(TARGET nc_test_uma_plan)
+  add_test(NAME nc_test_uma_plan COMMAND $<TARGET_FILE:nc_test_uma_plan>)
+endif()
+
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME nc_test_engine

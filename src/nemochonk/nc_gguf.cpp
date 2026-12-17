@@ -929,6 +929,14 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
     return f;
 }
 
+const uint8_t * gguf_model_file::part_data(size_t i) const {
+    return (i < parts_.size() && parts_[i]) ? parts_[i]->data() : nullptr;
+}
+
+uint64_t gguf_model_file::part_size(size_t i) const {
+    return (i < parts_.size() && parts_[i]) ? parts_[i]->size() : 0;
+}
+
 const gguf_kv * gguf_model_file::kv(const std::string & key) const {
     auto it = kv_index_.find(key);
     return it == kv_index_.end() ? nullptr : &kvs_[it->second];

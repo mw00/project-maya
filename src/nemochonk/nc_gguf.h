@@ -135,6 +135,9 @@ public:
     const std::string & path() const { return path_; }
     size_t              n_parts() const { return part_paths_.size(); }  // files read (a skipped part is not one)
     const std::string & part_path(size_t i) const { return part_paths_.at(i); }
+    size_t              mapped_part_count() const { return parts_.size(); }
+    const uint8_t *     part_data(size_t i) const;
+    uint64_t            part_size(size_t i) const;
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
     const std::vector<std::string> & notes() const { return notes_; }

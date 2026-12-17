@@ -6,6 +6,7 @@
 // device of the layer they belong to.
 #include "nc_cuda.h"
 #include "nc_model.h"
+#include "nc_uma_plan.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -23,6 +24,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -2452,6 +2454,54 @@ static uint64_t host_mem_available_bytes() {
 #endif
 }
 
+static uint64_t host_mem_total_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return static_cast<uint64_t>(ms.ullTotalPhys);
+    }
+    return 0;
+#else
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t kb = 0;
+    std::string unit;
+    while (f >> key >> kb >> unit) {
+        if (key == "MemTotal:") { return kb * 1024ull; }
+    }
+    return 0;
+#endif
+}
+
+static double env_double(const char * name) {
+    const char * v = std::getenv(name);
+    if (!v || !*v) { return -1.0; }
+    char * end = nullptr;
+    const double x = std::strtod(v, &end);
+    if (end == v + std::strlen(v) && std::isfinite(x) && x >= 0.0) { return x; }
+    return -1.0;
+}
+
+#if !defined(_WIN32) && defined(MAYA_USE_HIP)
+static bool hip_sysfs_vram_info(int runtime_dev, uint64_t * total, uint64_t * used) {
+    char bus[32] = {0};
+    if (cudaDeviceGetPCIBusId(bus, (int) sizeof(bus), runtime_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::string b(bus);
+    for (char & ch : b) { ch = (char) std::tolower((unsigned char) ch); }
+    uint64_t t = 0, u = 0;
+    std::ifstream ft("/sys/bus/pci/devices/" + b + "/mem_info_vram_total");
+    std::ifstream fu("/sys/bus/pci/devices/" + b + "/mem_info_vram_used");
+    if (!(ft >> t) || !(fu >> u) || t == 0) { return false; }
+    *total = t;
+    *used  = u;
+    return true;
+}
+#endif
+
 static int env_pct(const char * name) {
     const char * v = std::getenv(name);
     if (!v || !*v) { return -1; }
@@ -2567,7 +2617,10 @@ struct LayerGpu {
 struct DevCtx {
     int          runtime = 0;
     bool         integrated = false;
+    bool         can_map_host = false;
+    bool         uma_direct = false;
     bool         has_wmma = false;
+    uma_dev_plan uma_plan;
     uint64_t     free_bytes = 0;
     uint64_t     budget = 0;
     cudaStream_t stream = nullptr;
@@ -2737,6 +2790,11 @@ class cuda_backend final : public backend {
         devs_.resize(devs_list.size());
         std::vector<uint64_t> dev_bw(devs_list.size(), 1);
         const int no_wmma_env = env_flag("MAYA_NC_NO_WMMA");
+        const int uma_cap_env = env_flag("MAYA_NC_UMA_CAP");
+        const int uma_direct_env = env_flag("MAYA_NC_UMA_DIRECT");
+        const double uma_headroom_ovr = env_double("MAYA_NC_UMA_HEADROOM_GIB");
+        const uint64_t ram_total = host_mem_total_bytes();
+        const uint64_t ram_avail = host_mem_available_bytes();
         for (size_t i = 0; i < devs_list.size(); ++i) {
             devs_[i].runtime = devs_list[i];
             cudaSetDevice(devs_[i].runtime);
@@ -2748,6 +2806,7 @@ class cuda_backend final : public backend {
             } else {
                 devs_[i].integrated = (prop.integrated != 0);
             }
+            devs_[i].can_map_host = (prop.canMapHostMemory != 0);
 #if defined(MAYA_USE_HIP)
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
             {
@@ -2776,9 +2835,34 @@ class cuda_backend final : public backend {
             NCCK(cudaStreamCreateWithFlags(&devs_[i].stream, cudaStreamNonBlocking));
             size_t free_b = 0, total_b = 0;
             NCCK(cudaMemGetInfo(&free_b, &total_b));
-            devs_[i].free_bytes = free_b;
+            uma_dev_mem udm;
+            udm.integrated   = devs_[i].integrated;
+            udm.driver_free  = free_b;
+            udm.driver_total = total_b;
+#if !defined(_WIN32) && defined(MAYA_USE_HIP)
+            if (udm.integrated) {
+                udm.vram_known = hip_sysfs_vram_info(devs_[i].runtime, &udm.vram_total, &udm.vram_used);
+            }
+            udm.assume_shared_if_unknown = true;
+#elif !defined(_WIN32)
+            udm.assume_shared_if_unknown = true;
+#else
+            udm.assume_shared_if_unknown = false;
+#endif
+            devs_[i].uma_plan = uma_plan_device(udm, ram_total, ram_avail, uma_headroom_ovr, uma_cap_env != 0);
+            devs_[i].free_bytes = devs_[i].uma_plan.effective_free;
             const uint64_t reserve = opt.vram_reserve;
-            devs_[i].budget = free_b > reserve ? free_b - reserve : 0;
+            devs_[i].budget = devs_[i].free_bytes > reserve ? devs_[i].free_bytes - reserve : 0;
+            if (devs_[i].integrated) {
+                const uint64_t head_b = uma_headroom_bytes(ram_total, uma_headroom_ovr);
+                std::fprintf(stderr,
+                             "nemochonk: GPU%zu (%s): unified memory (driver %.1f GiB free, RAM %.1f GiB avail, "
+                             "%.1f GiB headroom -> %.1f GiB budget%s)\n",
+                             i, prop.name, (double) free_b / (double) (1ull << 30),
+                             (double) ram_avail / (double) (1ull << 30), (double) head_b / (double) (1ull << 30),
+                             (double) devs_[i].budget / (double) (1ull << 30),
+                             devs_[i].uma_plan.shares_ram ? ", shared RAM" : ", dedicated carve-out");
+            }
             name_ += (i ? ", " : "") + std::string(prop.name);
         }
         // Workspace + verify-window + CUDA allocator margin per device
@@ -2865,6 +2949,9 @@ class cuda_backend final : public backend {
                 Fx_loc_ = Fx_ / N_dev;
                 n_vocab_loc_ = hp.n_vocab / N_dev;
             }
+        }
+        if (!tp_ && uma_direct_env != 0) {
+            register_uma_direct_files(uma_direct_env == 1);
         }
 
         uint64_t moe_layers = 0;
@@ -3145,63 +3232,84 @@ class cuda_backend final : public backend {
                         l.up_ptrs_h.assign(n_exp_, nullptr);
                         l.dn_ptrs_h.assign(n_exp_, nullptr);
                         l.ssd_gen.assign(n_exp_, 0);
-                        uint8_t * up_vram_d = nullptr;
-                        uint8_t * dn_vram_d = nullptr;
-                        if (n_vram > 0) {
-                            const size_t ub = (size_t) n_vram * l.up_stride;
-                            const size_t db = (size_t) n_vram * l.dn_stride;
-                            NCCK(cudaMalloc(&up_vram_d, ub));
-                            NCCK(cudaMalloc(&dn_vram_d, db));
-                            NCCK(cudaMemcpy(up_vram_d, l.h_up_src, ub, cudaMemcpyHostToDevice));
-                            NCCK(cudaMemcpy(dn_vram_d, l.h_dn_src, db, cudaMemcpyHostToDevice));
-                            allocs_.emplace_back(di, up_vram_d);
-                            allocs_.emplace_back(di, dn_vram_d);
-                            uploaded_vram += ub + db;
-                            for (uint32_t e = 0; e < n_vram; ++e) {
-                                l.exp_tier[e] = 0;
-                                l.up_ptrs_h[e] = up_vram_d + (size_t) e * l.up_stride;
-                                l.dn_ptrs_h[e] = dn_vram_d + (size_t) e * l.dn_stride;
+                        uint8_t * up_direct = devs_[(size_t) di].uma_direct
+                                                  ? lookup_direct_ptr(t.ffn_up_exps->data, t.ffn_up_exps->nbytes)
+                                                  : nullptr;
+                        uint8_t * dn_direct = devs_[(size_t) di].uma_direct
+                                                  ? lookup_direct_ptr(t.ffn_down_exps->data, t.ffn_down_exps->nbytes)
+                                                  : nullptr;
+                        if (up_direct && dn_direct) {
+                            // Direct-reading integrated GPU: no VRAM/RAM/SSD landing copies.
+                            for (uint32_t e = 0; e < n_exp_; ++e) {
+                                l.exp_tier[e]  = (e < n_vram) ? 0 : 1;
+                                l.up_ptrs_h[e] = up_direct + (size_t) e * l.up_stride;
+                                l.dn_ptrs_h[e] = dn_direct + (size_t) e * l.dn_stride;
                             }
-                            if (!t.is_mtp) { exp_vram_cnt += n_vram; }
-                        }
-                        const uint32_t n_rem = n_exp_ - n_vram;
-                        const uint32_t n_ram = (uint32_t) std::min<uint64_t>(n_rem, ram_rem / pair_bytes);
-                        if (n_ram > 0) {
-                            uint8_t * up_ram_h = nullptr, * dn_ram_h = nullptr;
-                            uint8_t * up_ram_d = nullptr, * dn_ram_d = nullptr;
-                            const size_t ub = (size_t) n_ram * l.up_stride;
-                            const size_t db = (size_t) n_ram * l.dn_stride;
-                            if (cudaHostAlloc(&up_ram_h, ub, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-                                cudaHostAlloc(&dn_ram_h, db, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
-                                NCCK(cudaHostGetDevicePointer(&up_ram_d, up_ram_h, 0));
-                                NCCK(cudaHostGetDevicePointer(&dn_ram_d, dn_ram_h, 0));
-                                std::memcpy(up_ram_h, l.h_up_src + (size_t) n_vram * l.up_stride, ub);
-                                std::memcpy(dn_ram_h, l.h_dn_src + (size_t) n_vram * l.dn_stride, db);
-                                host_pinned_allocs_.push_back(up_ram_h);
-                                host_pinned_allocs_.push_back(dn_ram_h);
-                                ram_bytes_pinned += ub + db;
-                                ram_rem -= (uint64_t) n_ram * pair_bytes;
-                                for (uint32_t j = 0; j < n_ram; ++j) {
-                                    const uint32_t e = n_vram + j;
-                                    l.exp_tier[e] = 1;
-                                    l.up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
-                                    l.dn_ptrs_h[e] = dn_ram_d + (size_t) j * l.dn_stride;
+                            uploaded_vram += (uint64_t) n_vram * pair_bytes;
+                            uma_direct_bytes_ += (uint64_t) n_exp_ * pair_bytes;
+                            if (!t.is_mtp) {
+                                exp_vram_cnt += n_vram;
+                                exp_ram_cnt += (n_exp_ - n_vram);
+                            }
+                        } else {
+                            uint8_t * up_vram_d = nullptr;
+                            uint8_t * dn_vram_d = nullptr;
+                            if (n_vram > 0) {
+                                const size_t ub = (size_t) n_vram * l.up_stride;
+                                const size_t db = (size_t) n_vram * l.dn_stride;
+                                NCCK(cudaMalloc(&up_vram_d, ub));
+                                NCCK(cudaMalloc(&dn_vram_d, db));
+                                NCCK(cudaMemcpy(up_vram_d, l.h_up_src, ub, cudaMemcpyHostToDevice));
+                                NCCK(cudaMemcpy(dn_vram_d, l.h_dn_src, db, cudaMemcpyHostToDevice));
+                                allocs_.emplace_back(di, up_vram_d);
+                                allocs_.emplace_back(di, dn_vram_d);
+                                uploaded_vram += ub + db;
+                                for (uint32_t e = 0; e < n_vram; ++e) {
+                                    l.exp_tier[e] = 0;
+                                    l.up_ptrs_h[e] = up_vram_d + (size_t) e * l.up_stride;
+                                    l.dn_ptrs_h[e] = dn_vram_d + (size_t) e * l.dn_stride;
                                 }
-                                if (!t.is_mtp) { exp_ram_cnt += n_ram; }
-                            } else {
-                                if (up_ram_h) { cudaFreeHost(up_ram_h); }
-                                if (dn_ram_h) { cudaFreeHost(dn_ram_h); }
+                                if (!t.is_mtp) { exp_vram_cnt += n_vram; }
                             }
-                        }
-                        uint32_t ssd_here = 0;
-                        for (uint32_t e = 0; e < n_exp_; ++e) {
-                            if (l.exp_tier[e] == 2) { ++ssd_here; }
-                        }
-                        if (ssd_here > 0) {
-                            l.has_ssd = true;
-                            any_ssd = true;
-                            ssd_bytes_total += (uint64_t) ssd_here * pair_bytes;
-                            if (!t.is_mtp) { exp_ssd_cnt += ssd_here; }
+                            const uint32_t n_rem = n_exp_ - n_vram;
+                            const uint32_t n_ram = (uint32_t) std::min<uint64_t>(n_rem, ram_rem / pair_bytes);
+                            if (n_ram > 0) {
+                                uint8_t * up_ram_h = nullptr, * dn_ram_h = nullptr;
+                                uint8_t * up_ram_d = nullptr, * dn_ram_d = nullptr;
+                                const size_t ub = (size_t) n_ram * l.up_stride;
+                                const size_t db = (size_t) n_ram * l.dn_stride;
+                                if (cudaHostAlloc(&up_ram_h, ub, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                                    cudaHostAlloc(&dn_ram_h, db, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                                    NCCK(cudaHostGetDevicePointer(&up_ram_d, up_ram_h, 0));
+                                    NCCK(cudaHostGetDevicePointer(&dn_ram_d, dn_ram_h, 0));
+                                    std::memcpy(up_ram_h, l.h_up_src + (size_t) n_vram * l.up_stride, ub);
+                                    std::memcpy(dn_ram_h, l.h_dn_src + (size_t) n_vram * l.dn_stride, db);
+                                    host_pinned_allocs_.push_back(up_ram_h);
+                                    host_pinned_allocs_.push_back(dn_ram_h);
+                                    ram_bytes_pinned += ub + db;
+                                    ram_rem -= (uint64_t) n_ram * pair_bytes;
+                                    for (uint32_t j = 0; j < n_ram; ++j) {
+                                        const uint32_t e = n_vram + j;
+                                        l.exp_tier[e] = 1;
+                                        l.up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
+                                        l.dn_ptrs_h[e] = dn_ram_d + (size_t) j * l.dn_stride;
+                                    }
+                                    if (!t.is_mtp) { exp_ram_cnt += n_ram; }
+                                } else {
+                                    if (up_ram_h) { cudaFreeHost(up_ram_h); }
+                                    if (dn_ram_h) { cudaFreeHost(dn_ram_h); }
+                                }
+                            }
+                            uint32_t ssd_here = 0;
+                            for (uint32_t e = 0; e < n_exp_; ++e) {
+                                if (l.exp_tier[e] == 2) { ++ssd_here; }
+                            }
+                            if (ssd_here > 0) {
+                                l.has_ssd = true;
+                                any_ssd = true;
+                                ssd_bytes_total += (uint64_t) ssd_here * pair_bytes;
+                                if (!t.is_mtp) { exp_ssd_cnt += ssd_here; }
+                            }
                         }
                         const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
                         NCCK(cudaMalloc(reinterpret_cast<void **>(&l.up_table_d), tbytes));
@@ -3462,15 +3570,18 @@ class cuda_backend final : public backend {
                 }
             }
 
-            // Host pinned RAM budget for offloaded experts
-            uint64_t ram_budget = 0;
-            if (opt.ram_gb >= 0) {
-                ram_budget = (uint64_t) opt.ram_gb << 30;
-            } else {
-                const uint64_t host_avail = host_mem_available_bytes();
-                const uint64_t os_reserve = std::max<uint64_t>(4ull << 30, host_avail / 5);
-                ram_budget = host_avail > os_reserve ? (host_avail - os_reserve) : 0;
+            // Host pinned RAM budget for offloaded experts (no double-counting with shared APU memory)
+            std::vector<uma_dev_plan> uma_plans(devs_.size());
+            std::vector<uint64_t>     dev_planned(devs_.size(), 0);
+            for (size_t d = 0; d < devs_.size(); ++d) {
+                uma_plans[d]   = devs_[d].uma_plan;
+                dev_planned[d] = (d == 0 ? gpu0_fixed : ws_margin_n) + std::min(dev_exp_total[d], vram_exp_rem[d]);
             }
+            for (uint32_t il = 0; il < n_layer_; ++il) {
+                dev_planned[(size_t) layer_dev_[il]] += layer_mand_cost[il];
+            }
+            uint64_t ram_budget =
+                uma_host_ram_budget(ram_total, ram_avail, uma_plans, dev_planned, opt.ram_gb, uma_headroom_ovr);
             if (exp_ram_pct >= 0) {
                 const uint64_t pct_ram = (uint64_t) ((__uint128_t) total_exp_bytes * (uint64_t) exp_ram_pct / 100ull);
                 ram_budget = std::min(ram_budget, pct_ram);
@@ -3711,6 +3822,9 @@ class cuda_backend final : public backend {
                         strf_gib((double) b);
             }
             if (mtp_) { desc += " +MTP"; }
+            if (uma_direct_bytes_ > 0) {
+                desc += " [UMA direct-read " + strf_gib((double) uma_direct_bytes_) + "]";
+            }
             if (exp_ram_cnt > 0 || exp_ssd_cnt > 0) {
                 desc += " [experts: " + std::to_string(exp_vram_cnt) + " VRAM, " +
                         std::to_string(exp_ram_cnt) + " RAM, " +
@@ -3765,6 +3879,7 @@ class cuda_backend final : public backend {
             cudaFreeHost(h_streams_);
             h_streams_ = nullptr;
         }
+        host_regs_.clear();
     }
 
     const backend_info & info() const override { return info_; }
@@ -4155,9 +4270,30 @@ class cuda_backend final : public backend {
     backend_memory mem_;
     backend_counters counters_;
     uint64_t weights_bytes_ = 0;
+    uint64_t uma_direct_bytes_ = 0;
     uint64_t ram_bytes_ = 0;
     uint64_t rp_bytes_ = 0;
     uint64_t ssd_gen_counter_ = 0;
+    struct RegRegion {
+        const uint8_t * host_base = nullptr;
+        uint8_t *       dev_base  = nullptr;
+        uint64_t        size      = 0;
+        int             runtime_dev = 0;
+    };
+    struct HostRegGuard {
+        std::vector<RegRegion> regions;
+        void clear() {
+            for (const auto & r : regions) {
+                if (r.host_base) {
+                    cudaSetDevice(r.runtime_dev);
+                    (void) cudaHostUnregister(const_cast<uint8_t *>(r.host_base));
+                }
+            }
+            regions.clear();
+        }
+        ~HostRegGuard() { clear(); }
+    };
+    HostRegGuard host_regs_;
     std::vector<void *> host_pinned_allocs_;
     std::vector<int32_t> h_rids_;
     int64_t E_ = 0, S_ = 0, H_ = 0, D_ = 0, Vd_ = 0, Id_ = 0, Ih_ = 0, G_ = 0, K_ = 0, Vh_ = 0;
@@ -4219,9 +4355,109 @@ class cuda_backend final : public backend {
     std::vector<float> rows_;
     std::string name_;
 
+    void register_uma_direct_files(bool force_direct) {
+        int reg_dev = -1;
+        uint64_t reg_budget = 0;
+        for (const DevCtx & d : devs_) {
+            if (d.integrated && d.can_map_host) {
+                reg_dev = d.runtime;
+                reg_budget = d.budget;
+                break;
+            }
+        }
+        if (reg_dev < 0) { return; }
+        std::vector<std::pair<const uint8_t *, uint64_t>> parts;
+        uint64_t total_reg_bytes = 0;
+        auto collect = [&](const gguf_model_file * gf) {
+            if (!gf) { return; }
+            for (size_t i = 0; i < gf->mapped_part_count(); ++i) {
+                const uint8_t * p = gf->part_data(i);
+                const uint64_t  s = gf->part_size(i);
+                if (!p || s == 0) { continue; }
+                bool dup = false;
+                for (const auto & e : parts) {
+                    if (e.first == p) { dup = true; break; }
+                }
+                if (!dup) {
+                    parts.emplace_back(p, s);
+                    total_reg_bytes += s;
+                }
+            }
+        };
+        collect(&m_.file());
+        collect(m_.mtp_file());
+        if (parts.empty()) { return; }
+        if (!force_direct && total_reg_bytes > reg_budget) {
+            std::fprintf(stderr,
+                         "nemochonk: skipping whole-file UMA direct-read (files %.1f GiB > budget %.1f GiB); using tiered placement\n",
+                         (double) total_reg_bytes / (double) (1ull << 30),
+                         (double) reg_budget / (double) (1ull << 30));
+            return;
+        }
+
+        cudaSetDevice(reg_dev);
+        for (const auto & part : parts) {
+            void * hp = const_cast<uint8_t *>(part.first);
+            const size_t sz = (size_t) part.second;
+            cudaError_t err = cudaHostRegister(hp, sz, cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = cudaHostRegister(hp, sz, cudaHostRegisterMapped);
+            }
+            if (err != cudaSuccess) {
+                std::fprintf(stderr,
+                             "nemochonk: UMA direct-read registration failed for %.1f GiB shard (%s); falling back to device copy\n",
+                             (double) part.second / (double) (1ull << 30), cudaGetErrorString(err));
+                (void) cudaGetLastError();
+                host_regs_.clear();
+                return;
+            }
+            uint8_t * dp = nullptr;
+            err = cudaHostGetDevicePointer(&dp, hp, 0);
+            if (err != cudaSuccess || !dp) {
+                std::fprintf(stderr,
+                             "nemochonk: UMA direct-read device pointer lookup failed (%s); falling back to device copy\n",
+                             cudaGetErrorString(err));
+                (void) cudaGetLastError();
+                (void) cudaHostUnregister(hp);
+                host_regs_.clear();
+                return;
+            }
+            host_regs_.regions.push_back(RegRegion{part.first, dp, part.second, reg_dev});
+        }
+        for (DevCtx & d : devs_) {
+            if (d.integrated && d.can_map_host && d.runtime == reg_dev) {
+                d.uma_direct = true;
+            }
+        }
+    }
+
+    uint8_t * lookup_direct_ptr(const uint8_t * host_ptr, uint64_t nbytes) const {
+        if (!host_ptr || nbytes == 0) { return nullptr; }
+        const uintptr_t p = reinterpret_cast<uintptr_t>(host_ptr);
+        for (const RegRegion & r : host_regs_.regions) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(r.host_base);
+            if (p >= base && p <= base + (uintptr_t) r.size && nbytes <= (uint64_t) ((base + (uintptr_t) r.size) - p)) {
+                uint8_t * dp = r.dev_base + (p - base);
+                if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0) {
+                    return dp;
+                }
+            }
+        }
+        return nullptr;
+    }
+
     uint8_t * raw_view(const gguf_tensor & t, int di, uint64_t & uploaded) {
         auto it = raw_cache_.find(&t);
         if (it != raw_cache_.end()) { return it->second; }
+        if (devs_[(size_t) di].uma_direct && t.nbytes > 0) {
+            if (uint8_t * dp = lookup_direct_ptr(t.data, t.nbytes)) {
+                raw_cache_[&t] = dp;
+                uploaded += t.nbytes;
+                uma_direct_bytes_ += t.nbytes;
+                return dp;
+            }
+        }
         cudaSetDevice(devs_[(size_t) di].runtime);
         uint8_t * p = nullptr;
         NCCK(cudaMalloc(&p, t.nbytes ? t.nbytes : 1));
