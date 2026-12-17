@@ -801,6 +801,8 @@ struct Dev {
     int mk_v0 = 0, mk_vn = 0;
     uint8_t* hand = nullptr;
     unsigned* hand_flag = nullptr;
+    uint8_t* hand2 = nullptr;       // (DS4_SPLIT_CYCLIC: pass-2 hand-off buffer & flag)
+    unsigned* hand_flag2 = nullptr;
     unsigned long long* grp_ptr = nullptr;
     int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
     // the prompt path's borrowed room (Chunk::borrow): the last tail_k VRAM slots of each of the device's layers, one
@@ -877,6 +879,9 @@ struct Chunk {
     uint8_t* hand[2] = {nullptr, nullptr};
     unsigned* hand_flag[2] = {nullptr, nullptr};
     unsigned* hand_ack = nullptr;
+    uint8_t* hand2[2] = {nullptr, nullptr};       // (DS4_SPLIT_CYCLIC: pass-2 hand-off buffers, flags, acks)
+    unsigned* hand_flag2[2] = {nullptr, nullptr};
+    unsigned* hand_ack2 = nullptr;
     unsigned arb_seq = 0;        // the group's chunk all-reduces
     ArAux ar_aux;                // (allreduce_dma's pieces: its copies out on a stream of their own)
     // the attention's sums slab by slab beside the next slab's compute: a stream of their own (its own ArAux), and
@@ -1130,9 +1135,12 @@ struct Src {
     uint8_t* x_stage1 = nullptr;
     unsigned* x_flag1 = nullptr;
     unsigned* x_ack = nullptr;
+    int n_slots = 2;
+    std::vector<uint8_t*> x_extra;     // (DS4_SPLIT_CYCLIC: slots 2..n_slots-1 so early-pass GPUs don't stall on late src)
+    std::vector<unsigned*> f_extra;
     std::vector<int> readers;
-    uint8_t* stage(int slot) const { return slot ? x_stage1 : x_stage; }
-    unsigned* flag(int slot) const { return slot ? x_flag1 : x_flag; }
+    uint8_t* stage(int slot) const { return slot == 0 ? x_stage : (slot == 1 ? x_stage1 : x_extra[(size_t) slot - 2]); }
+    unsigned* flag(int slot) const { return slot == 0 ? x_flag : (slot == 1 ? x_flag1 : f_extra[(size_t) slot - 2]); }
 };
 
 // a host thread that enqueues one device's work (threads mode)
@@ -1383,7 +1391,7 @@ struct Model::Impl {
                               sr.x_flag ? *sr.x_flag : 0u, sr.x_flag1 ? *sr.x_flag1 : 0u);
                 s += f;
                 if (sr.x_ack != nullptr)
-                    for (size_t sl = 0; sl < 2; ++sl) {   // [slot][device], 32 apart, as the engine writes it
+                    for (size_t sl = 0; sl < (size_t) sr.n_slots; ++sl) {   // [slot][device], 32 apart, as the engine writes it
                         for (size_t r = 0; r < devs.size(); ++r) {
                             std::snprintf(f, sizeof f, " %u", sr.x_ack[(sl * devs.size() + r) * 32]);
                             s += f;
@@ -2413,9 +2421,13 @@ struct Model::Impl {
     // (back_grp: the group that takes the trunk's last layers after another group's, DS4_SPLIT's n@g - the head's
     //  group then, but idle between its two runs of layers, while that other group works: its turn over there)
     int back_grp = -1;
+    std::vector<uint8_t> layer_back_start, layer_in_back, back_grps;
+    bool is_back_grp(int gi) const {
+        return gi == back_grp || (gi >= 0 && (size_t) gi < back_grps.size() && back_grps[(size_t) gi] != 0);
+    }
     bool copy_open(int di, unsigned w) const {
         const int gi = devs[(size_t) di].grp;
-        if (idle_ev.empty() || (gi == devs[(size_t) head_dev].grp && gi != back_grp) ||
+        if (idle_ev.empty() || (gi == devs[(size_t) head_dev].grp && !is_back_grp(gi)) ||
             copy_flush.load(std::memory_order_acquire))
             return true;
         const unsigned iw = idle_win[(size_t) di].load(std::memory_order_acquire);
@@ -5196,6 +5208,8 @@ struct Model::Impl {
                 !hmap(d.hand_flag, 32, err) || !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) ||
                 !dalloc(d, d.grp_ent, P, err) || !dalloc(d, d.n_groups, 4, err))
                 return false;
+            if (!back_grps.empty() && (!hmap(d.hand2, bounce_bytes(), err) || !hmap(d.hand_flag2, 32, err)))
+                return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
             if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
@@ -5222,10 +5236,19 @@ struct Model::Impl {
         for (Src& sr : srcs) {
             if (sr.remote && (!hmap(sr.x_stage, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag, 32, err)))
                 return false;
-            if (sr.remote && chunk > 0 &&
-                (!hmap(sr.x_stage1, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag1, 32, err) ||
-                 !hmap(sr.x_ack, (size_t) 2 * devs.size() * 32, err)))
-                return false;
+            sr.n_slots = !back_grps.empty() ? std::max(8, (int) groups.size() + 4) : 2;
+            if (sr.remote && chunk > 0) {
+                if (!hmap(sr.x_stage1, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag1, 32, err) ||
+                    !hmap(sr.x_ack, (size_t) sr.n_slots * devs.size() * 32, err))
+                    return false;
+                for (int sl = 2; sl < sr.n_slots; ++sl) {
+                    uint8_t* xs = nullptr;
+                    unsigned* xf = nullptr;
+                    if (!hmap(xs, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(xf, 32, err)) return false;
+                    sr.x_extra.push_back(xs);
+                    sr.f_extra.push_back(xf);
+                }
+            }
             const int sg = L[(size_t) sr.layer].grp;
             for (size_t di = 0; di < devs.size(); ++di)
                 if ((sr.ckv[di] != nullptr || sr.ik[di] != nullptr) && devs[di].grp != sg) sr.readers.push_back((int) di);
@@ -6484,12 +6507,16 @@ struct Model::Impl {
             const bool hands = d.mi == 0 && groups.size() > 1;
             for (int sl = 0; sl < 2; ++sl) {
                 if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 32, err))) return false;
+                if (hands && !back_grps.empty() &&
+                    (!hmap(c.hand2[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag2[sl], 32, err)))
+                    return false;
                 if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
                 if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (ehd + ehd / 32), err)) return false;
                 CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&c.eg_ev[sl], cudaEventDisableTiming));
             }
             if (hands && !hmap(c.hand_ack, (size_t) 2 * 8 * 32, err)) return false;
+            if (hands && !back_grps.empty() && !hmap(c.hand_ack2, (size_t) 2 * 8 * 32, err)) return false;
             CK(cudaStreamCreateWithFlags(&c.ar_aux.s2, cudaStreamNonBlocking));
             for (cudaEvent_t& e : c.ar_aux.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
             CK(cudaStreamCreateWithFlags(&c.ar_s, cudaStreamNonBlocking));
@@ -16450,6 +16477,39 @@ struct Model::Impl {
     // last layers go back to an earlier group, and to one that hands on once: a group whose layers are in two runs,
     // the second the trunk's end.  The head goes with the last layer, as ever.
     bool split_back(const std::vector<int>& grp, std::string& err) {
+        const bool cyclic = [] {
+            const char* v = ds4_env("DS4_SPLIT_CYCLIC");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (cyclic) {
+            if (!place::layers_back_multi(grp, (int) groups.size(), layer_back_start, layer_in_back, err)) return false;
+            bool any = false;
+            for (uint8_t b : layer_in_back) any = any || b != 0;
+            if (!any) { layer_back_start.clear(); layer_in_back.clear(); return true; }
+            for (int il = 0; il < g.nl; ++il)
+                if (layer_in_back[(size_t) il] && L[(size_t) il].eg >= 0) {
+                    err = "DS4_SPLIT_CYCLIC: layer " + std::to_string(il) + " reads Engram rows - not allowed in wrap-back runs";
+                    return false;
+                }
+            if (part_srv || part_link()) {
+                err = "DS4_SPLIT_CYCLIC: not for a pool of PCs";
+                return false;
+            }
+            back_grps.assign(groups.size(), 0);
+            std::string desc;
+            for (int il = 0; il < g.nl; ++il) {
+                if (!layer_back_start[(size_t) il]) continue;
+                L[(size_t) il].back = true;
+                back_grps[(size_t) L[(size_t) il].grp] = 1;
+                int end = il;
+                while (end + 1 < g.nl && L[(size_t) end + 1].grp == L[(size_t) il].grp) ++end;
+                if (!desc.empty()) desc += ", ";
+                desc += std::to_string(il) + "-" + std::to_string(end) + "->CUDA" +
+                        std::to_string(devs[(size_t) groups[(size_t) L[(size_t) il].grp].mem[0]].id);
+            }
+            std::fprintf(stderr, "ds4: cyclic wrap-back runs (DS4_SPLIT_CYCLIC=1): %s\n", desc.c_str());
+            return true;
+        }
         int back_at = -1;
         if (!place::layers_back(grp, (int) groups.size(), back_at, err)) return false;
         if (back_at < 0) return true;
@@ -21503,10 +21563,11 @@ struct Model::Impl {
                 fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
                 finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
-                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
-                    const int slot = wp.k % 2;  // they took the chunk before last's)
-                    if (wp.k >= 2)
-                        for (int r : sr.readers) wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
+                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % n_slots, once
+                    const int slot = wp.k % sr.n_slots;   // they took the chunk n_slots back's)
+                    if (wp.k >= sr.n_slots)
+                        for (int r : sr.readers)
+                            wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - sr.n_slots, s);
                     Xfer x;
                     x.src[0] = fc.pdst;
                     x.dst[0] = sr.stage(slot);
@@ -22428,7 +22489,7 @@ struct Model::Impl {
         const auto take_src = [&](int sidx, int kk) {
             Src& sr = srcs[(size_t) sidx];
             const int64_t q0 = run.p0[(size_t) kk];
-            const int sl = kk % 2;
+            const int sl = kk % sr.n_slots;
             const int64_t g_first = q0 / sr.ratio;
             const int ng = (int) std::max<int64_t>(0, (q0 + run.T[(size_t) kk]) / sr.ratio - g_first);
             Xfer x;
@@ -22448,18 +22509,28 @@ struct Model::Impl {
         // DS4_SPLIT's n@g on this device: the layers that went back to its group read a source of the group between
         // (V4.1: the prompt skip's first layer, every position's rows).  A chunk they leave out - a long prompt's
         // chunks before its skip's cut - brings them its rows all the same, written when that group is through with
-        // it: taken here a chunk later, after this device's first layers of the next chunk, which would have waited
-        // behind them on its stream (the two groups one after the other, a chunk at a time)
-        std::vector<int> late;
-        int late_k = -1;
-        const auto take_late = [&] {
-            if (late.empty()) return;
-            for (int sidx : late) take_src(sidx, late_k);
-            late.clear();
-            // (the chunk is through the layers it runs only now: the progress, and the chunks held back for it)
-            if (di == head_dev && (size_t) late_k < chunk_done.size() &&
-                cudaEventRecord(chunk_done[(size_t) late_k], s) == cudaSuccess)
-                chunk_rec[(size_t) late_k].store(1, std::memory_order_release);
+        // it: taken here later, after this device's first layers of subsequent chunks.  With DS4_SPLIT_CYCLIC=1,
+        // keep up to groups.size() chunks deferred in a FIFO (with sr.n_slots >= 8) so early-stage GPUs stay ahead
+        // without stalling on a downstream group's source layer.
+        struct LateItem { int k; std::vector<int> sidxs; };
+        std::vector<LateItem> late_q;
+        const size_t late_max_lag = !back_grps.empty() ? (size_t) std::max(1, (int) groups.size()) : 0;
+        const auto drain_late = [&](size_t keep) {
+            while (late_q.size() > keep) {
+                const LateItem it = std::move(late_q.front());
+                late_q.erase(late_q.begin());
+                for (int sidx : it.sidxs) take_src(sidx, it.k);
+                // (the chunk is through the layers it runs only now: the progress, and the chunks held back for it)
+                if (di == head_dev && (size_t) it.k < chunk_done.size() &&
+                    cudaEventRecord(chunk_done[(size_t) it.k], s) == cudaSuccess)
+                    chunk_rec[(size_t) it.k].store(1, std::memory_order_release);
+            }
+        };
+        const auto take_late = [&] { drain_late(0); };
+        const auto has_late = [&](int kk) {
+            for (const LateItem& it : late_q)
+                if (it.k == kk) return true;
+            return false;
         };
         for (int k = 0; k < nk; ++k) {
             if (run_yields) {
@@ -22511,10 +22582,11 @@ struct Model::Impl {
             run.snaps(p0, T, wp);
             bool started = false, in_back = false;
             std::vector<char> got(srcs.size(), 0);
+            std::vector<int> cur_late;
             // (this device's layers that went back to its group, DS4_SPLIT's n@g: does chunk k run any of them)
             bool back_runs = false;
             for (int il = 0, bk = 0; il < g.nl; ++il) {
-                bk = bk || L[(size_t) il].back;
+                bk = !layer_in_back.empty() ? (layer_in_back[(size_t) il] != 0) : (bk || L[(size_t) il].back);
                 if (!bk || away(il) || !run.runs(k, il)) continue;
                 for (int m = 0; m < L[(size_t) il].nm; ++m) back_runs = back_runs || member(L[(size_t) il], m).dev == di;
             }
@@ -22533,9 +22605,9 @@ struct Model::Impl {
                     if (member(L0, m).dev == di) mi = m;
                 if (mi < 0) continue;
                 c.at_il.store(il, std::memory_order_relaxed);
-                if (L0.back) {   // (from here on: the layers that went back to this group; the chunk before's rows first)
+                if (L0.back) {   // (from here on: the layers that went back to this group; deferred rows first)
                     in_back = true;
-                    take_late();
+                    if (back_runs || late_max_lag == 0) take_late();
                 }
                 // the chunk's input: its embedding rows, or the previous group's hand-off (L0.back: the hand-off of the
                 // group between this group's two runs of layers)
@@ -22554,17 +22626,20 @@ struct Model::Impl {
                         init_pre(c.pre, T, s);
                     } else {
                         Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
-                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
-                        set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
+                        const bool pb = !layer_in_back.empty() && layer_in_back[(size_t) il - 1] != 0;
+                        uint8_t* ah = pb ? a.hand2[slot] : a.hand[slot];
+                        unsigned* af = pb ? a.hand_flag2[slot] : a.hand_flag[slot];
+                        unsigned* aa = pb ? a.hand_ack2 : a.hand_ack;
+                        xfer_get(chunk_xfer(ah, c, T, false), af, wp.win, s);
+                        set_flag(aa + ((size_t) slot * 8 + mi) * 32, wp.win, s);
                     }
                 }
                 for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
                     if (sidx < 0 || got[(size_t) sidx]) continue;
                     got[(size_t) sidx] = 1;
                     if (L[(size_t) srcs[(size_t) sidx].layer].grp == L0.grp) continue;
-                    if (in_back && !back_runs) {   // (a chunk the layers that went back leave out: its rows a chunk later)
-                        late.push_back(sidx);
-                        late_k = k;
+                    if (in_back && !back_runs) {   // (a chunk the layers that went back leave out: its rows later)
+                        cur_late.push_back(sidx);
                         continue;
                     }
                     take_src(sidx, k);
@@ -22590,10 +22665,19 @@ struct Model::Impl {
                 // layer, those from the cut on)
                 if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {
                     const int nnext = L[(size_t) il + 1].nm;
+                    const bool cb = !layer_in_back.empty() && layer_in_back[(size_t) il] != 0;
+                    uint8_t* ch = cb ? c.hand2[slot] : c.hand[slot];
+                    unsigned* cf = cb ? c.hand_flag2[slot] : c.hand_flag[slot];
+                    unsigned* ca = cb ? c.hand_ack2 : c.hand_ack;
                     if (k >= 2 && run.runs(k - 2, il + 1))
-                        wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
-                    xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                        wait_flags(ca + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
+                    xfer_put(chunk_xfer(ch, c, T, true), cf, wp.win, d.xcnt, s);
                 }
+            }
+            if (!cur_late.empty()) {
+                late_q.push_back({k, std::move(cur_late)});
+                cur_late.clear();
+                drain_late(late_max_lag);
             }
             // (a front: chunk k's rows to the part, read back on this stream, sent by the sender thread)
             if (part_link() && L[(size_t) part_hi - 1].dev == di && !part_chunk_out(d, di, c, run, k, s, err))
@@ -22602,7 +22686,7 @@ struct Model::Impl {
             if (eg_late && eg_src == di) eg_next.get();   // (DS4_EG_LATE: the reader done - every table was waited for)
             // (chunk k's copies out of its Engram slot issued, their event recorded: the reader may refill it)
             if (!egs.empty()) c.eg_copied_seq[slot].store(wp.win, std::memory_order_release);
-            if (di == head_dev && (size_t) k < chunk_done.size() && !(late_k == k && !late.empty())) {   // (or take_late)
+            if (di == head_dev && (size_t) k < chunk_done.size() && !has_late(k)) {   // (or drain_late)
                 CK(cudaEventRecord(chunk_done[(size_t) k], s));
                 chunk_rec[(size_t) k].store(1, std::memory_order_release);
             }
@@ -25954,7 +26038,8 @@ struct Model::Impl {
                     init_pre(d.pre, T, s);
                 } else {
                     const Dev& a = devs[(size_t) L[(size_t) il - 1].dev];
-                    xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s);
+                    const bool pb = !layer_in_back.empty() && layer_in_back[(size_t) il - 1] != 0;
+                    xfer_get(hand_xfer(pb ? a.hand2 : a.hand, d, T, false), pb ? a.hand_flag2 : a.hand_flag, wp.win, s);
                 }
             }
             // the compressed KV / index keys another group's source layer wrote this window
@@ -25987,14 +26072,16 @@ struct Model::Impl {
             if (!layer(L0, mi, p0, T, wp, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-            if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
-            if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
+            const bool cb = !layer_in_back.empty() && layer_in_back[(size_t) il] != 0;
+            if (last && mi == 0 && il + 1 < g.nl)
+                xfer_put(hand_xfer(cb ? d.hand2 : d.hand, d, T, true), cb ? d.hand_flag2 : d.hand_flag, wp.win, d.xcnt, s);
+            if (last && il + 1 < g.nl && is_back_grp(d.grp) && !idle_ev.empty()) {   // (idle until the group between is through)
                 CK(cudaEventRecord(idle_ev[(size_t) di], s));
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);
             }
         }
         if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
-        if (!idle_ev.empty() && d.grp != back_grp) {   // (its turn over: the expert cache's copies from here, copy_open)
+        if (!idle_ev.empty() && !is_back_grp(d.grp)) {   // (its turn over: the expert cache's copies from here, copy_open)
             CK(cudaEventRecord(idle_ev[(size_t) di], s));
             idle_win[(size_t) di].store(wp.win, std::memory_order_release);
         }
