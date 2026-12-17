@@ -24,6 +24,22 @@
 .banners { display: flex; flex-direction: column; gap: 8px; }
 .mon__h2 { margin: 8px 0 -4px; font-size: var(--st-fs-base); font-weight: 600; }
 
+/* the page's groups, in an order this browser keeps (monitor.js): drag a group by its title - the title is the
+   handle; "Default" in the page's head puts them back as Maya writes them */
+.mon__panel { display: flex; flex-direction: column; }
+.mon__panel.is-drag { opacity: .55; }
+.mon__panel .card__title, .mon__panel .mon__h2 { cursor: grab; user-select: none; -webkit-user-select: none; touch-action: none; }
+.mon__panel.is-drag .card__title, .mon__panel.is-drag .mon__h2 { cursor: grabbing; }
+
+/* the hardware cards' own order (monitor.js): a small grip in each card's corner - drag it, or focus it and press the
+   arrow keys, to move the card; the page's "Default" puts them back */
+.hw-grip { position: absolute; top: 6px; right: 6px; z-index: 2; display: flex; align-items: center; justify-content: center;
+           width: 24px; height: 18px; padding: 0; border: 0; border-radius: var(--st-r-sm); background: transparent;
+           color: var(--st-ink-muted); opacity: .3; cursor: grab; touch-action: none; }
+.hw__card:hover > .hw-grip, .hw-grip:focus-visible { opacity: 1; background: var(--st-surface-2); }
+.hw-grip:active { cursor: grabbing; }
+.hw__card.is-drag { opacity: .55; }
+
 .card { position: relative; display: flex; flex-direction: column; gap: 16px; padding: 20px 22px; border-radius: var(--st-r-lg);
         background: var(--st-card); min-width: 0; }
 .card.is-stale { opacity: .8; }
