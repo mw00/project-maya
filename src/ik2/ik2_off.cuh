@@ -30,6 +30,7 @@ struct OffStage {
     int* tag = nullptr;
     uint32_t* used = nullptr;
     int* hand = nullptr;
+    int* where = nullptr;   // key -> its slot when this plan last put or found it there (a hint: checked against tag)
     int lru = 0;   // 1: a miss takes the least recently used slot (used[]: the visit it was last read in), not the clock's
 };
 

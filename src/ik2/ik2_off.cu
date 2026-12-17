@@ -31,7 +31,11 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
         }
         const int key = key0 + top[i];
         int found = -1;
-        for (int b = 0; b < st.n; b += 32) {
+        if (st.where) {   // (the hint first: one read where it holds, the scan where it does not)
+            const int h = st.where[key];
+            if (h >= 0 && h < st.n && st.tag[h] == key) found = h;
+        }
+        for (int b = 0; found < 0 && b < st.n; b += 32) {
             const int s = b + lane;
             const unsigned m = __ballot_sync(0xffffffffu, s < st.n && st.tag[s] == key);
             if (m) {
@@ -57,6 +61,7 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
         if (lane == 0) {
             if (found >= 0) {   // still in staging from an earlier visit
                 st.used[found] = seq;
+                if (st.where) st.where[key] = found;
                 blob[i] = st.data + (size_t) found * st.sb;
                 ++n_stage;
             } else {            // the clock's next slot this visit does not use (st.n >= K: there is one)
@@ -71,6 +76,7 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
                 }
                 }
                 *st.hand = h;
+                if (st.where) st.where[key] = s;
                 st.tag[s] = key;
                 st.used[s] = seq;
                 uint8_t* dst = st.data + (size_t) s * st.sb;

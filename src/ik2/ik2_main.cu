@@ -16126,6 +16126,10 @@ int main(int argc, char** argv) {
             st.sb = sb, st.n = n_st;
             // (EXL3 quants: the staging slots by least recent use - IK2_STAGE_LRU=0: the clock; =1 any model)
             st.lru = getenv("IK2_STAGE_LRU") ? std::atoi(getenv("IK2_STAGE_LRU")) : (g_x3.on ? 1 : 0);
+            if (g_x3.on && !(getenv("IK2_STAGE_WHERE") && !std::atoi(getenv("IK2_STAGE_WHERE")))) {
+                st.where = dalloc<int>((size_t) c.n_layer * c.E);   // (the plan's key -> slot hint)
+                CU(cudaMemsetAsync(st.where, 0xff, (size_t) c.n_layer * c.E * 4, g_s));
+            }
 #ifdef MAYA_USE_SYCL
             st.data = st_whole ? st_whole : dalloc<uint8_t>((size_t) n_st * sb);
 #else
