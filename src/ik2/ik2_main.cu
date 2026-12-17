@@ -3276,10 +3276,23 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             if (g_prof) g_pf.lap(g_pf.experts);   // (the wait for the copy before it)
             MAYA_LAUNCH(cnt_e, 256, g_s, gather_f16_16_kernel)(xin, X.gidx + st_e, cnt_e, C, X.ex16);
             g_pf.lap(g_pf.ex[0]);
+            static const bool x3_fuse = !(getenv("IK2_X3_PF_FUSE") && !std::atoi(getenv("IK2_X3_PF_FUSE")));
+            const uint8_t* sl = X.slot_ptrs[e];
+            if (x3_fuse && g_x3pf.on && k::is_exl3(Ly.ty[0]) && k::is_exl3(Ly.ty[2]) && x3pf_rows(cnt_e, C) &&
+                k::exl3_pf_gu_in_raw(Ly.ty[0], sl, Ly.eb[0], X.ex16, cnt_e, C, F, X.w16, g_x3pf.a, g_x3pf.b, g_s)) {
+                // (EXL3: gate / up's output rotations, the SwiGLU and down's input rotation in one pass)
+                gemm16(X.w16, F, C, g_x3pf.a, cnt_e, X.gu32, 2 * F);
+                gemm16(X.w16 + (size_t) F * C, F, C, g_x3pf.b, cnt_e, X.gu32 + F, 2 * F);
+                k::exl3_pf_mid(Ly.ty[0], Ly.ty[2], sl, Ly.eb[0], Ly.eb[0] + Ly.eb[1], X.gu32, cnt_e, C, F, X.sg + st_e,
+                               X.su + st_e, c.gate_cap, c.up_cap, X.w16, g_x3pf.a, g_s);
+                gemm16(X.w16, C, F, g_x3pf.a, cnt_e, X.y32, C);
+                k::exl3_pf_down_out(Ly.ty[2], sl, Ly.eb[0] + Ly.eb[1], X.y32, cnt_e, C, F, g_s);
+            } else {
             gate_up(e, X.ex16, cnt_e, X.gu32);
             g_pf.lap(g_pf.ex[2]);
             k::swiglu_cap_f32(X.gu32, cnt_e, F, X.sg + st_e, X.su + st_e, c.gate_cap, c.up_cap, X.h16, g_s);
             down(e, X.h16, cnt_e, X.y32);
+            }
             g_pf.lap(g_pf.ex[4]);
             MAYA_LAUNCH(cnt_e, 256, g_s, scatter_add_rows_kernel)(X.y32, X.gidx + st_e, X.wtr + st_e, C, xtmp, C);
             g_pf.lap(g_pf.ex[5]);

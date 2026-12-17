@@ -731,6 +731,14 @@ void exl3_pf_gu_out(int ty_gate, const uint8_t* blob, size_t eb0, float* gu, int
 bool exl3_pf_down_in(int ty_down, const uint8_t* blob, size_t off_down, const uint16_t* h16, int n, int C, int F,
                      uint16_t* w16, uint16_t* xd, cudaStream_t s);
 void exl3_pf_down_out(int ty_down, const uint8_t* blob, size_t off_down, float* y, int n, int C, int F, cudaStream_t s);
+/// ... gate / up's output rotations, the capped SwiGLU and down's input rotation in one pass (gu [n][2 F] -> xd [n][F]),
+/// down's W' into w16: then the down GEMM and exl3_pf_down_out.  false: not EXL3 types
+bool exl3_pf_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu, int n,
+                 int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* w16, uint16_t* xd,
+                 cudaStream_t s);
+/// exl3_pf_gu_in's GEMMs' output left unrotated (exl3_pf_mid rotates it)
+bool exl3_pf_gu_in_raw(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F,
+                       uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s);
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);

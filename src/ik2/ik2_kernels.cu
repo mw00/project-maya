@@ -9054,6 +9054,20 @@ void exl3_pf_down_out(int ty, const uint8_t* blob, size_t off_down, float* y, in
     const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
     x3::rows_rot_out(y, C, n, C, d.svh, s);
 }
+bool exl3_pf_gu_in_raw(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F,
+                       uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s) {
+    return exl3_pf_gu_in(ty, blob, eb0, x16, n, C, F, w16, xg, xu, s);
+}
+bool exl3_pf_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu, int n,
+                 int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* w16, uint16_t* xd,
+                 cudaStream_t s) {
+    if (!is_exl3(ty_gate) || !is_exl3(ty_down)) return false;
+    const x3::Mat g = exl3_mat(ty_gate, blob, C, F), u = exl3_mat(ty_gate, blob + eb0, C, F);
+    const x3::Mat d = exl3_mat(ty_down, blob + off_down, F, C);
+    x3::rows_rot_swiglu_cap_rot_f16(gu, 2 * F, n, F, g.svh, u.svh, d.suh, sg, su, gcap, ucap, xd, s);
+    x3::reconstruct_inner_rows(d, w16, s);
+    return true;
+}
 #else
 bool exl3_pf_gu_in(int, const uint8_t*, size_t, const uint16_t*, int, int, int, uint16_t*, uint16_t*, uint16_t*,
                    cudaStream_t) { return false; }
@@ -9062,6 +9076,10 @@ bool exl3_pf_down_in(int, const uint8_t*, size_t, const uint16_t*, int, int, int
     return false;
 }
 void exl3_pf_down_out(int, const uint8_t*, size_t, float*, int, int, int, cudaStream_t) {}
+bool exl3_pf_gu_in_raw(int, const uint8_t*, size_t, const uint16_t*, int, int, int, uint16_t*, uint16_t*, uint16_t*,
+                       cudaStream_t) { return false; }
+bool exl3_pf_mid(int, int, const uint8_t*, size_t, size_t, const float*, int, int, int, const float*, const float*,
+                 float, float, uint16_t*, uint16_t*, cudaStream_t) { return false; }
 #endif
 size_t exl3_part_bytes(int type) {
     if (!is_exl3(type) || g_exl3_C <= 0) return 0;

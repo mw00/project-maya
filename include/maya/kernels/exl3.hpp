@@ -224,6 +224,11 @@ void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int n
 /// Fused rows_rot_out(gate) + rows_rot_out(up) + clamped SwiGLU + rows_rot_f16(down) in one warp-per-128-cols pass.
 void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g, const uint16_t* sv_u,
                              const uint16_t* su_d, float limit, uint16_t* h16, cudaStream_t s);
+/// Inkling 2's (maya-ik2): the capped SwiGLU, g = gate sg[r], u = up su[r] (null: 1), h rounded to FP16 before the down's
+/// rotation - rows_rot_out (gate, up) + swiglu_cap_f32 + rows_rot_h16 (down) in one pass, the same values.
+void rows_rot_swiglu_cap_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g,
+                                 const uint16_t* sv_u, const uint16_t* su_d, const float* sg, const float* su,
+                                 float gcap, float ucap, uint16_t* h16, cudaStream_t s);
 /// y[r][c] = H(y_r)[c] * svh[c] in place for r < nrows, c < ncols (each 128 values one block; ldy floats a row).
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s);
 /// The decoded W' alone, row-major [k][n] F16 bits (tests).

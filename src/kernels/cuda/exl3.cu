@@ -1999,6 +1999,38 @@ __global__ void __launch_bounds__(kThreads) rows_rot_swiglu_rot_f16_kernel(
     }
     chunk_store(h, sud, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
 }
+// ... the same for Inkling 2 (maya-ik2): the capped SwiGLU with each row's scales, h rounded to FP16 before the
+// down's rotation (rows_rot_out x2 + swiglu_cap_f32 + rows_rot_h16's values, in one pass)
+__global__ void __launch_bounds__(kThreads) rows_rot_swiglu_cap_rot_f16_kernel(
+    const float* __restrict__ gu, int ldg, int nrows, int nff, const uint16_t* __restrict__ sv_g,
+    const uint16_t* __restrict__ sv_u, const uint16_t* __restrict__ su_d, const float* __restrict__ sg,
+    const float* __restrict__ su, float gcap, float ucap, uint16_t* __restrict__ h16) {
+    const int lane = threadIdx.x & 31, nb = nff / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    const int base = b * kCols + lane * 4;
+    const float* pg = gu + (size_t) r * ldg + base;
+    const float* pu = gu + (size_t) r * ldg + nff + base;
+    float vg[4], vu[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) vg[i] = pg[i], vu[i] = pu[i];
+    had128(vg, lane);
+    had128(vu, lane);
+    float svg[4], svu[4], sud[4];
+    load_h16_4(sv_g + base, svg);
+    load_h16_4(sv_u + base, svu);
+    load_h16_4(su_d + base, sud);
+    const float gs = sg != nullptr ? sg[r] : 1.0f, us = su != nullptr ? su[r] : 1.0f;
+    float h[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float g = __fmul_rn(vg[i], svg[i]) * gs, u = __fmul_rn(vu[i], svu[i]) * us;
+        const float a = gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap);
+        h[i] = __half2float(__float2half_rn(a));
+    }
+    chunk_store(h, sud, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
+}
 // ... and its output rotation in place (block_out's arithmetic)
 __global__ void __launch_bounds__(kThreads) rows_rot_out_kernel(float* y, int ldy, int nrows, int ncols,
                                                                 const uint16_t* __restrict__ svh) {
@@ -4839,6 +4871,15 @@ void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const
     launch_check("rows_rot_swiglu_rot_f16");
 }
 
+void rows_rot_swiglu_cap_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g,
+                                 const uint16_t* sv_u, const uint16_t* su_d, const float* sg, const float* su,
+                                 float gcap, float ucap, uint16_t* h16, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (nff / kCols);
+    rows_rot_swiglu_cap_rot_f16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
+        gu, ldg, nrows, nff, sv_g, sv_u, su_d, sg, su, gcap, ucap, h16);
+    launch_check("rows_rot_swiglu_cap_rot_f16");
+}
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s) {
     if (nrows <= 0) return;
     const long long warps = (long long) nrows * (ncols / kCols);
