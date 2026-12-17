@@ -31,6 +31,7 @@
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"
 #include "ds4_lane_parity.hpp"
+#include "ds4_lane_quant.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
@@ -12898,16 +12899,10 @@ struct Model::Impl {
         };
         const bool par_q = lane_par_quant() && !pools.empty();
         auto x_act_of = [&](int t) -> uint8_t* { return aq + (size_t) t * E * 4; };   // (a window row's own)
-        // (the window's rows to quantize, each once: the serial loop's own list, and the flow's head
-        //  tickets' - DS4_LANE_XQ, below)
+        // (the window's rows to quantize, each once: parallel blocks, the flow's head tickets, or serial)
         int xq_tok[kWin];
         int nq = 0;
         {
-            struct QaItem {
-                const float* src;
-                uint8_t* dst;
-            };
-            std::vector<QaItem> qa;
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
@@ -12917,21 +12912,6 @@ struct Model::Impl {
                         xq_tok[nq++] = t;
                     }
                 }
-            // (DS4_LANE_PAR_QUANT only: the XQ path has its own quantizer loop further down, and quantizing
-            //  the same rows twice would race the flow's readers - so this block stays empty unless asked)
-            const int nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
-            if (par_q && nb > 0 && nq * nb > 1) {
-                for (int q = 0; q < nq; ++q)
-                    qa.push_back({x + (size_t) xq_tok[q] * ldx, x_act_of(xq_tok[q])});
-                const int nqa = (int) qa.size();
-                const int W = std::max(1, pools[0]->size());
-                const int bpb = std::max(2, (nqa * nb + W - 1) / W), jpt = (nb + bpb - 1) / bpb;
-                pools[0]->run(nqa * jpt, [&](int j) {
-                    const int it = j / jpt, b0 = (j % jpt) * bpb, cnt = std::min(bpb, nb - b0);
-                    gg::iq_cpu_quant(fm.gu_act, qa[(size_t) it].src + (size_t) b0 * fm.gu_blk, cnt * fm.gu_blk,
-                                     qa[(size_t) it].dst + (size_t) b0 * fm.gu_blk_bytes);
-                });
-            }
         }
         // DS4_LANE_XQ / MAYA_DS4_LANE_XQ=1 (off until measured): the rows' quantization as the flow
         //  batch's first tickets, one a row, instead of serial on the caller's thread before the batch
@@ -12949,9 +12929,20 @@ struct Model::Impl {
             return v == nullptr || std::atoi(v) != 0;
         }();
         const bool xq_tickets = xq_on && xq_flow && ne <= kSlots;
+        const int nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
+        const auto qmode = choose_lane_x_quant(par_q, xq_tickets, nb, nq);
+        if (qmode == LaneXQuantMode::kParallel) {
+            const auto qp = lane_par_quant_plan(nq, nb, pools[0]->size());
+            pools[0]->run(qp.jobs, [&](int j) {
+                const auto sl = lane_par_quant_slice(qp, nb, j);
+                const int t = xq_tok[sl.row];
+                gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx + (size_t) sl.b0 * fm.gu_blk, sl.cnt * fm.gu_blk,
+                                 x_act_of(t) + (size_t) sl.b0 * fm.gu_blk_bytes);
+            });
+        }
         alignas(64) std::atomic<int> xq_flag[kWin];
         for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
-        if (!xq_tickets) {
+        if (qmode == LaneXQuantMode::kSerial) {
             for (int q = 0; q < nq; ++q) {
                 const int t = xq_tok[q];
                 gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
