@@ -1870,6 +1870,7 @@ split change does.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_TP_GGUF_UNEVEN` | off | `1`: a GGUF's experts split in whole blocks, as even as they go, so its group can form; with `MAYA_DS4_HELPER`, the helper takes the group's layers too (on its lead). On PCIe without NVLink, compare prompt speed with Maya's automatic layer split before enabling ([#888](https://github.com/mw00/project-maya/issues/888)) |
+| `DS4_TP_EXL3_UNEVEN` | off | `1` (or `MAYA_DS4_TP_EXL3_UNEVEN=1`): an EXL3 pack's tensor-parallel groups split each layer's FFN (including shared experts) in uneven 128-column blocks sized from each member's free VRAM room (or `DS4_TP_SHARES`), trimming each member to its own exact room |
 | `MAYA_DS4_TP_ERROR` | off | `1`: a `--tp` asked for that the pack's shapes do not split in (a GGUF's expert blocks, the heads) stops at start instead of falling back. Off, it warns - naming the reason, the widths that fit and the settings that widen what does - then falls back to the widest that fits, the layer split when nothing fits; that is the default because configs from earlier setups carry such a `--tp` and must keep starting |
 | `MAYA_DS4_TP_CHECK` | off | `1`: each member's parts checked against the whole expert at load |
 | `DS4_TP_SHARES` | from the members' rooms (GGUF packs) | the parts by hand instead, in whole blocks: `w0,w1,..` a member's share of each layer's FFN, `:` between patterns that go round the layers, `/` between groups (`4,5`: the lead 4 of 9 blocks); `off`: the split as before (even, or `MAYA_DS4_TP_GGUF_UNEVEN`'s) |
