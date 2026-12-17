@@ -33,6 +33,7 @@
 #include "ds4_lane_parity.hpp"
 #include "ds4_lane_quant.hpp"
 #include "ds4_lane_wave.hpp"
+#include "ds4_check_policy.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_lt.hpp"
@@ -1618,6 +1619,7 @@ struct Model::Impl {
     // DS4_HC_FUSE=1: a decoded token's (T 1) hc_split and hc_pre_norm in one launch (hc_split_pre_norm), the attention
     // input's int8 rounding there, the layer's copy of the pre slots by its FFN split - checked at load (hc_fuse_check)
     bool hc_fuse = false;
+    bool hc_fuse_explicit = false;
     // DS4_DECODE_TRIM=<bits> (unset / 0: as before) - the decode's last small trims, each exact, checked at load
     // (trim_q8_check, trim_copy_check): 1 the shared expert's swiglu rounds its output to int8 for s2 (swiglu_q8,
     // PreQ8); 2 q's low-rank norm rounds it for wq_b (Finish::q8); 4 a verify window's compressor snapshot (4 copies)
@@ -1625,6 +1627,7 @@ struct Model::Impl {
     // by xfer_put / xfer_get (host-mapped rows and a flag, as the pipeline's groups hand theirs) instead of copies
     // through pinned memory and events
     int decode_trim = 0;
+    bool decode_trim_explicit = false;
     unsigned d_xseq = 0;   // (DS4_DECODE_TRIM 8) the drafter's hand-off sequence (its flags only ever rise)
     size_t dhand_x() const { return (size_t) kWin * ((size_t) g.hc * g.dim * 4 + 8 * 4); }   // (the x rows' offset)
     size_t dhand_bytes() const { return dhand_x() + (size_t) kWin * g.dim * 4; }
@@ -1635,6 +1638,7 @@ struct Model::Impl {
     // DS4_HC_MSN=1 (with DS4_HC_FUSE=2): a decode window's hc_mix and hc_split_pre_norm - the attention's and the
     // FFN's, after their hc_post - in one launch each (hc_msn), the same bits (hc_msn_check compares them at load)
     bool hc_msn_on = false;
+    bool hc_msn_explicit = false;
     // DS4_X_EARLY=1 (opt-in): a decode window's lead copies its rows' x into the request (host memory, for the CPU lane
     // and the helper) in the router GEMV's own launch - extra blocks beside the dots - instead of route_pair_kernel's
     // stores after the routing (333a / 334a: route_pair grows ~3.4 us a row, the x4 link's rate).  336a: a DMA copy on
@@ -1671,6 +1675,7 @@ struct Model::Impl {
     // another (route_pair), publish as before - checked at load (route_fuse_check).  The load refuses it with
     // DS4_AHEAD other than 1; every other case (no guess, the other members, windows, the drafter) keeps the old path
     bool route_fuse = false;
+    bool route_fuse_explicit = false;
     // DS4_ROUTE_FUSE=2: the same for a decode window's rows too (T up to kWin): the two gates' rows in one launch
     // (gemv_f32_pair's rows form), the routing and the guesses a row in another - checked at load on 1, 3 and kWin rows
     bool route_fuse_win = false;
@@ -4227,6 +4232,7 @@ struct Model::Impl {
         }
         {
             const char* v = ds4_env("DS4_HC_FUSE");   // (MAYA_DS4_HC_FUSE)
+            hc_fuse_explicit = v != nullptr;
 #if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
             const bool hip_def = v == nullptr && g.hc == 4 && g.dim % 32 == 0 && g.dim <= 8 * 1024 && g.sinkhorn >= 1;
             if (hip_def) v = "2";   // default on on HIP wave32 (DS4_HC_FUSE=0: off)
@@ -4262,6 +4268,7 @@ struct Model::Impl {
         }
         {
             const char* v = ds4_env("DS4_HC_MSN");   // (MAYA_DS4_HC_MSN)
+            hc_msn_explicit = v != nullptr;
 #if defined(MAYA_USE_HIP)
             if (v == nullptr && hc_fuse_win && (2 + g.hc) * g.hc <= 32) v = "1";   // default on on HIP (DS4_HC_MSN=0: off)
 #endif
@@ -4389,6 +4396,7 @@ struct Model::Impl {
         }
         {
             const char* v = ds4_env("DS4_DECODE_TRIM");   // (MAYA_DS4_DECODE_TRIM)
+            decode_trim_explicit = v != nullptr;
 #if defined(MAYA_USE_HIP)
             if (v == nullptr) {
 #ifdef MAYA_HIP_WAVE64
@@ -4428,6 +4436,7 @@ struct Model::Impl {
             }
         }
         if (const char* v = ds4_env("DS4_ROUTE_FUSE")) {   // (MAYA_DS4_ROUTE_FUSE)
+            route_fuse_explicit = true;
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_ROUTE_FUSE=") + v + ": 2, 1 or 0";
                 return false;
@@ -5845,19 +5854,45 @@ struct Model::Impl {
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
-            if (hc_fuse && !hc_fuse_win && !hc_fuse_check(err)) return false;   // (no request yet)
-            if (hc_fuse_win && !(hc_fuse_check(err, 1, true) && hc_fuse_check(err, kWin, true)))   // (=2: a window too)
-                return false;
-            if (hc_msn_on && !(hc_msn_check(err, 1) && hc_msn_check(err, 3) && hc_msn_check(err, kWin)))
-                return false;   // (DS4_HC_MSN: no request yet)
+            {
+                selfcheck::State sc;
+                sc.hc_fuse = hc_fuse;
+                sc.hc_fuse_win = hc_fuse_win;
+                sc.hc_fuse_explicit = hc_fuse_explicit;
+                sc.hc_msn_on = hc_msn_on;
+                sc.hc_msn_explicit = hc_msn_explicit;
+                sc.decode_trim = decode_trim;
+                sc.decode_trim_explicit = decode_trim_explicit;
+                sc.route_fuse = route_fuse;
+                sc.route_fuse_win = route_fuse_win;
+                sc.route_fuse_explicit = route_fuse_explicit;
+                selfcheck::Hooks sh;
+                sh.hc_fuse_1 = [&](std::string& e) { return hc_fuse_check(e); };
+                sh.hc_fuse_win = [&](std::string& e) {
+                    return hc_fuse_check(e, 1, true) && hc_fuse_check(e, kWin, true);
+                };
+                sh.hc_msn = [&](std::string& e) {
+                    return hc_msn_check(e, 1) && hc_msn_check(e, 3) && hc_msn_check(e, kWin);
+                };
+                sh.trim_q8 = [&](std::string& e) { return trim_q8_check(e); };
+                sh.trim_copy = [&](std::string& e) { return trim_copy_check(e); };
+                sh.route_fuse_1 = [&](std::string& e) { return route_fuse_check(e); };
+                sh.route_fuse_win = [&](std::string& e) {
+                    return route_fuse_check(e, 3) && route_fuse_check(e, kWin);
+                };
+                sh.warn = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
+                sh.fail = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
+                if (!selfcheck::run_optional_checks(sc, sh, err)) return false;
+                hc_fuse = sc.hc_fuse;
+                hc_fuse_win = sc.hc_fuse_win;
+                hc_msn_on = sc.hc_msn_on;
+                decode_trim = sc.decode_trim;
+                route_fuse = sc.route_fuse;
+                route_fuse_win = sc.route_fuse_win;
+            }
             if (attn_pf != 0 && !pf_build(err)) return false;   // (DS4_ATTN_PF)
-            if (route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
             if (ds4_env("DS4_ROUTER_CHECK") != nullptr && std::atoi(ds4_env("DS4_ROUTER_CHECK")) != 0 && !router_check(err))
                 return false;   // (MAYA_DS4_ROUTER_CHECK=1: at load, no request yet)
-            if ((decode_trim & 3) && !trim_q8_check(err)) return false;   // (DS4_DECODE_TRIM: no request yet)
-            if ((decode_trim & 12) && !trim_copy_check(err)) return false;
-            if (route_fuse_win && !(route_fuse_check(err, 3) && route_fuse_check(err, kWin)))   // (=2: windows too)
-                return false;
             if (tp_uneven && (std::getenv("MAYA_DS4_TP_CHECK") != nullptr || std::getenv("DS4_TP_CHECK") != nullptr) &&
                 !tp_check(err))
                 return false;   // (MAYA_DS4_TP_CHECK=1: at load, no request yet)
@@ -15152,6 +15187,11 @@ struct Model::Impl {
     bool hc_msn_check(std::string& err, int T) {
         const int D = g.dim, H = g.hc, NM = (2 + H) * H;
         const std::string rows = " (" + std::to_string(T) + " rows)";
+        if (selfcheck::fail_injected(ds4_env("DS4_CHECK_FAIL"), "hc_msn")) {
+            const int id = devs.empty() ? 0 : devs[0].id;
+            err = "HC msn check" + rows + " on CUDA" + std::to_string(id) + ": injected mismatch (DS4_CHECK_FAIL)";
+            return false;
+        }
         const size_t i_lag = (size_t) T * H * D, n_in = i_lag + 8 * (size_t) T;   // h [T H D] | lag [T 8]
         // a set of outputs (floats, then q's bytes): mixes [T 32] | pre, post [T 8] | comb [T 64] | copy [T 8] |
         // x [T D] | qd [T D/32] | q [T D]
@@ -15177,7 +15217,6 @@ struct Model::Impl {
             if (first == nullptr) continue;
             auto fail_at = [&](const std::string& why) {
                 err = "HC msn check" + rows + " on CUDA" + std::to_string(d.id) + ": " + why;
-                std::fprintf(stderr, "ds4: CUDA%d HC msn check%s FAILED: %s\n", d.id, rows.c_str(), why.c_str());
                 return false;
             };
             if (cudaSetDevice(d.id) != cudaSuccess) {
@@ -15282,6 +15321,12 @@ struct Model::Impl {
         return true;
     }
     bool hc_fuse_check(std::string& err, int T = 1, bool ffn_q8 = false) {
+        if (selfcheck::fail_injected(ds4_env("DS4_CHECK_FAIL"), "hc_fuse")) {
+            const int id = devs.empty() ? 0 : devs[0].id;
+            const std::string rows = T > 1 ? " (" + std::to_string(T) + " rows)" : "";
+            err = "HC fuse check" + rows + " on CUDA" + std::to_string(id) + ": injected mismatch (DS4_CHECK_FAIL)";
+            return false;
+        }
         const int D = g.dim, HD = g.hd, QL = g.q_lora, FF = g.ff;
         constexpr size_t kGuard = 64;
         static constexpr uint32_t kSent[8] = {0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u,
@@ -15325,7 +15370,6 @@ struct Model::Impl {
             if (std::find(ls.begin(), ls.end(), last) == ls.end()) ls.push_back(last);
             auto fail_at = [&](const std::string& why) {
                 err = "HC fuse check" + rows + " on CUDA" + std::to_string(d.id) + ": " + why;
-                std::fprintf(stderr, "ds4: CUDA%d HC fuse check%s FAILED: %s\n", d.id, rows.c_str(), why.c_str());
                 return false;
             };
             if (cudaSetDevice(d.id) != cudaSuccess) {
@@ -15596,6 +15640,11 @@ struct Model::Impl {
     // rounding gguf mv gives the old path) and the layer's s2 / wq_b through mv - the old path's rounding its own, the
     // new one's given (PreQ8): the activations, the int8 rows and scales and the GEMV's rows equal byte for byte
     bool trim_q8_check(std::string& err) {
+        if (selfcheck::fail_injected(ds4_env("DS4_CHECK_FAIL"), "trim_q8")) {
+            const int id = devs.empty() ? 0 : devs[0].id;
+            err = "DS4_DECODE_TRIM check on CUDA" + std::to_string(id) + ": injected mismatch (DS4_CHECK_FAIL)";
+            return false;
+        }
         constexpr size_t kGuard = 64;
         uint32_t st = 0x51ed2701u;
         auto rnd = [&]() {
@@ -15698,8 +15747,6 @@ struct Model::Impl {
                                 (kind ? " rows, edges" : " rows, random");
                             if (!trim_run(d, what, hin, set_bytes, regions, enqueue, why)) {
                                 err = "DS4_DECODE_TRIM check on CUDA" + std::to_string(d.id) + ": " + why;
-                                std::fprintf(stderr, "ds4: CUDA%d DS4_DECODE_TRIM check FAILED: %s\n", d.id,
-                                             why.c_str());
                                 return false;
                             }
                             ++runs;
@@ -15717,6 +15764,11 @@ struct Model::Impl {
     // hand-off path - xfer_put of random rows into a device's host-mapped dhand (both regions: a block's h | pre and
     // the x rows) and xfer_get on every other device - against the rows put, for every ordered pair of devices
     bool trim_copy_check(std::string& err) {
+        if (selfcheck::fail_injected(ds4_env("DS4_CHECK_FAIL"), "trim_copy")) {
+            const int id = devs.empty() ? 0 : devs[0].id;
+            err = "DS4_DECODE_TRIM check on CUDA" + std::to_string(id) + ": injected mismatch (DS4_CHECK_FAIL)";
+            return false;
+        }
         constexpr size_t kGuard = 64;
         uint32_t st = 0x2b7e1516u;
         auto rnd = [&]() {
@@ -15759,7 +15811,6 @@ struct Model::Impl {
                 std::string why;
                 if (!trim_run(d, "copy_regions", hin, set_bytes, regions, enqueue, why)) {
                     err = "DS4_DECODE_TRIM check on CUDA" + std::to_string(d.id) + ": " + why;
-                    std::fprintf(stderr, "ds4: CUDA%d DS4_DECODE_TRIM check FAILED: %s\n", d.id, why.c_str());
                     return false;
                 }
                 std::fprintf(stderr, "ds4: CUDA%d DS4_DECODE_TRIM check: copy_regions (4 regions, 1 .. 4099 floats) "
@@ -15834,7 +15885,6 @@ struct Model::Impl {
                 if (!why.empty()) {
                     err = "DS4_DECODE_TRIM check: the drafter's hand-off CUDA" + std::to_string(a.id) + " -> CUDA" +
                           std::to_string(b.id) + ": " + why;
-                    std::fprintf(stderr, "ds4: DS4_DECODE_TRIM check FAILED: %s\n", err.c_str());
                     return false;
                 }
                 ++pairs;
@@ -15981,6 +16031,12 @@ struct Model::Impl {
         return true;
     }
     bool route_fuse_check(std::string& err, int T = 1) {
+        if (selfcheck::fail_injected(ds4_env("DS4_CHECK_FAIL"), "route_fuse")) {
+            const int id = devs.empty() ? 0 : devs[0].id;
+            const std::string rows = T > 1 ? " (" + std::to_string(T) + " rows)" : "";
+            err = "route fuse check" + rows + " on CUDA" + std::to_string(id) + ": injected mismatch (DS4_CHECK_FAIL)";
+            return false;
+        }
         const int D = g.dim;
         constexpr size_t kGuard = 64;
         // one set of outputs: [guard | region]... | guard, in bytes (T rows each, the decode buffers' strides)
@@ -16025,7 +16081,6 @@ struct Model::Impl {
                 }
             auto fail_at = [&](const std::string& why) {
                 err = "route fuse check" + rows + " on CUDA" + std::to_string(d.id) + ": " + why;
-                std::fprintf(stderr, "ds4: CUDA%d route fuse check%s FAILED: %s\n", d.id, rows.c_str(), why.c_str());
                 return false;
             };
             if (cudaSetDevice(d.id) != cudaSuccess) {
