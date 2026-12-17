@@ -80,7 +80,7 @@ void make(Made& m, int k2, unsigned seed) {
     }
     m.cpu.at = l.at.data();
     for (int r = 0; r < 3; ++r) m.cpu.suh[r] = l.suh[r], m.cpu.svh[r] = l.svh[r], m.cpu.trellis[r] = l.trellis[r];
-    m.cpu.n_embd = D, m.cpu.n_ff = F, m.cpu.k2 = k2, m.cpu.limit = kLimit, m.cpu.bytes = l.bytes;
+    m.cpu.n_embd = D, m.cpu.n_ff = F, m.cpu.k2 = k2, m.cpu.limit = kLimit, m.cpu.bytes = l.bytes, m.cpu.window = hy4::k::kMaxWin;
 }
 
 double far(const float* a, const float* b, size_t n) {

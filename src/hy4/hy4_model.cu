@@ -4063,6 +4063,16 @@ struct Model::Impl {
     // as it does there.  HY4_EXL3_CHECK=1: every slot read back and compared, 2: with one byte made wrong on the way (it has
     // to be found)
     std::atomic<long long> x3_checked{0};   // (two GPUs load at once)
+    static int exl3_gemm() {   // (HY4_EXL3_GEMM: CpuExl3::gemm)
+        static const int mode = [] {
+            const char* v = std::getenv("HY4_EXL3_GEMM");
+            int m = 0;
+            if (!lane_exl3_gemm(v, m))
+                std::fprintf(stderr, "maya-hy4: HY4_EXL3_GEMM=%s is not 0, 1 or 2: taken as %d, the default here\n", v, m);
+            return m;
+        }();
+        return mode;
+    }
     bool load_exl3(Layer& l, Gpu& gp, const Exl3Layer& x, std::string& err) {
         l.ex3 = &x;
         l.ffe = g.n_ff_exp;
@@ -4076,6 +4086,8 @@ struct Model::Impl {
             l.cx3.n_embd = x.n_in, l.cx3.n_ff = x.n_out, l.cx3.k2 = x.k2;
             l.cx3.limit = g.limit[(size_t) l.il];
             l.cx3.bytes = x.bytes;
+            l.cx3.gemm = exl3_gemm();
+            l.cx3.window = W;
             std::string why;
             if (!l.cx3.ok(why)) {
                 err = "blk." + std::to_string(l.il) + ": the CPU lane does not take these experts: " + why;
@@ -7404,7 +7416,7 @@ struct Model::Impl {
                       std::max(1, tp), (unsigned long long) h, q4x_on ? "on" : "off", fetch_name(fx.mode),
                       dma_want ? "|stream DMA" : "", stream_overlap() ? "|stream overlap" : "");
         d += buf;
-        if (pk.exl3.any()) d += std::string("|EXL3 lane ") + lane_exl3_kernels_id();
+        if (pk.exl3.any()) d += std::string("|EXL3 lane ") + lane_exl3_kernels_id() + " gemm " + std::to_string(exl3_gemm());
         return q4x_memo_key(d, lane->threads() + 1);
     }
     // the route's line in route.file for `key` (false: none, or one it cannot read)

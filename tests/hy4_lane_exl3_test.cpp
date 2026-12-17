@@ -4,6 +4,12 @@
 //  2 whole calls (several experts, shared by several tokens, more entries than one part holds, tokens without any) against
 //    the single experts' outputs added up by hand in the entries' order: the same bits
 //  3 the same calls on pools of 0, 1, 7, 11 and 15 workers and with workers parked: the same bits
+//  4 experts with many tokens as GEMMs in pieces (CpuExl3::gemm 1) against the row kernels: the same bits, compared as bytes,
+//    for 1 to 16, 40, 127 to 129 and 300 tokens an expert, beside experts with few, on pools of any size
+//  5 as GEMMs over whole inputs (gemm 2): every token against the scalar reference, 0.001 at most and finite; the same bits on
+//    any pool, for a token alone or among others, and whatever else is in the call; below gemm_from the row kernels' bits
+//  7 token windows of 2 to 16 rows, as --parallel and drafts make them, with every gemm: each row the bits of that row alone
+//    (T = 1), where all rows use one expert and where each has 16 of its own; one token more is a prompt and takes gemm 2
 // Faults that have to be seen by 1 or 2: gate and up exchanged, two experts exchanged, a trellis 4 bytes off.
 #include "../src/hy4/hy4_lane_exl3.hpp"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
@@ -35,6 +41,8 @@ Made make(int E, int F, int k2, unsigned seed) {
     std::mt19937 rng(seed);
     hy4::CpuExl3& x = m.ex;
     x.n_embd = E, x.n_ff = F, x.k2 = k2, x.limit = 2.0f;
+    x.gemm = 0;   // (parts 1 to 3: the row kernels)
+    x.window = 16;   // (k::kMaxWin)
     size_t end = 0;
     for (int r : {2, 0, 1}) {
         const size_t in = (size_t) (r == 2 ? F : E), out = (size_t) (r == 2 ? E : F);
@@ -102,7 +110,7 @@ int main() {
         return 0;
     }
     hy4::Lane one(0), full(15);
-    double worst = 0;
+    double worst = 0, worst_whole = 0;
     for (const int k2 : {4, 5, 6}) {
         const int E = 512, F = 384;
         Made m = make(E, F, k2, 100 + (unsigned) k2);
@@ -183,10 +191,134 @@ int main() {
                 for (int j = 0; j < 6; ++j) en.push_back({i, (i * 7 + j * 5) % N, nd(rng)});   // (240 entries: two parts)
             CHECK(run(l, m.ex, en, x.data(), T) == run(one, m.ex, en, x.data(), T));
         }
+        // 4
+        {
+            constexpr int M = 300;
+            std::vector<float> xm((size_t) M * E);
+            for (float& v : xm) v = 0.1f * nd(rng);
+            hy4::Lane mid(7), two(2);
+            const auto same = [&](hy4::Lane& l, const std::vector<hy4::CpuEntry>& en, int from, bool some) {
+                hy4::CpuExl3 ge = m.ex;
+                ge.gemm = 1, ge.gemm_from = from;
+                const std::vector<float> a = run(one, m.ex, en, xm.data(), M);
+                const uint64_t n0 = hy4::lane_exl3_gemms().load();
+                const std::vector<float> b = run(l, ge, en, xm.data(), M);
+                return (hy4::lane_exl3_gemms().load() > n0) == some && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+            };
+            for (const int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 40, 127, 128, 129, 300}) {
+                std::vector<hy4::CpuEntry> en;
+                for (int i = 0; i < n; ++i) en.push_back({(i * 7) % M, 5, nd(rng)});   // (7 and 300 share no factor: no token twice)
+                for (hy4::Lane* l : {&one, &two, &mid, &full}) CHECK(same(*l, en, 1, true));
+                CHECK(same(full, en, n + 1, false));
+            }
+            for (int call = 0; call < 12; ++call) {   // experts with 1 to 60 tokens in one call, in the tokens' order
+                std::vector<hy4::CpuEntry> en;
+                for (int i = 0; i < M; ++i)
+                    for (int e = 0; e < N; ++e)
+                        if (rng() % 300 < (unsigned) (1 + e * e / 9)) en.push_back({i, (e * 5) % N, nd(rng)});
+                full.set_active(1 + call % 15);
+                for (hy4::Lane* l : {&one, &two, &mid, &full}) CHECK(same(*l, en, 1 + call, true));
+            }
+            full.set_active(15);
+            // 5
+            hy4::CpuExl3 wh = m.ex;
+            wh.gemm = 2;
+            const auto bytes = [](const std::vector<float>& a, const std::vector<float>& b) {
+                return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+            };
+            const auto row = [&](const std::vector<float>& a, int t) { return std::vector<float>(a.begin() + (long) t * E, a.begin() + (long) (t + 1) * E); };
+            std::vector<std::vector<float>> r5((size_t) M);   // (expert 5 by the reference)
+            bool differs = false;
+            for (const int n : {7, 8, 9, 16, 40, 127, 128, 129, 300}) {
+                std::vector<hy4::CpuEntry> en;
+                for (int i = 0; i < n; ++i) en.push_back({(i * 7) % M, 5, 1.0f});
+                const uint64_t n0 = hy4::lane_exl3_gemms().load();
+                const std::vector<float> a = run(one, wh, en, xm.data(), M);
+                CHECK((hy4::lane_exl3_gemms().load() > n0) == (n >= 8));
+                for (hy4::Lane* l : {&two, &mid, &full}) CHECK(bytes(run(*l, wh, en, xm.data(), M), a));
+                const std::vector<float> rows = run(one, m.ex, en, xm.data(), M);
+                if (n < 8) CHECK(bytes(a, rows));
+                else differs = differs || !bytes(a, rows);
+                for (int i = 0; i < n; ++i) {
+                    const int t = (i * 7) % M;
+                    if (n > 40 && i % 16 && i < n - 2) continue;   // (the reference is slow)
+                    if (r5[(size_t) t].empty()) r5[(size_t) t] = ref(m.ex, 5, xm.data() + (size_t) t * E);
+                    worst_whole = std::max(worst_whole, far(row(a, t), r5[(size_t) t]));
+                }
+                // beside two experts with few tokens and one with many, which move the parts' ends: each expert's own sum is the same
+                if (n >= 8) {
+                    std::vector<hy4::CpuEntry> more = en;
+                    for (int i = 0; i < 100; ++i) more.push_back({(i * 7 + 1) % M, 2, 0.0f});
+                    for (int i = 0; i < 3; ++i) more.push_back({(i * 7) % M, 3, 0.0f}), more.push_back({(i * 7) % M, 9, 0.0f});
+                    std::vector<float> b = run(full, wh, more, xm.data(), M);
+                    for (int i = 0; i < n; ++i) CHECK(row(b, (i * 7) % M) == row(a, (i * 7) % M));
+                }
+            }
+            CHECK(differs);   // (else the GEMMs over whole inputs never ran)
+            CHECK(worst_whole < 0.001);
+            for (int call = 0; call < 12; ++call) {   // experts with 1 to 60 tokens in one call: whole, against experts one at a time
+                std::vector<hy4::CpuEntry> en;
+                for (int i = 0; i < M; ++i)
+                    for (int e = 0; e < N; ++e)
+                        if (rng() % 300 < (unsigned) (1 + e * e / 9)) en.push_back({i, (e * 5) % N, nd(rng)});
+                std::vector<std::vector<float>> each((size_t) N);
+                for (int e = 0; e < N; ++e) {
+                    std::vector<hy4::CpuEntry> own;
+                    for (const hy4::CpuEntry& c : en)
+                        if (c.e == e) own.push_back({c.t, e, 1.0f});
+                    each[(size_t) e] = run(one, wh, own, xm.data(), M);
+                }
+                std::vector<float> want((size_t) M * E, 0.0f);
+                for (const hy4::CpuEntry& c : en)
+                    for (int d = 0; d < E; ++d) want[(size_t) c.t * E + (size_t) d] += c.w * each[(size_t) c.e][(size_t) c.t * E + (size_t) d];
+                full.set_active(1 + call % 15);
+                for (hy4::Lane* l : {&one, &two, &mid, &full}) CHECK(run(*l, wh, en, xm.data(), M) == want);
+            }
+            full.set_active(15);
+        }
+        // 7
+        {
+            const int R = m.ex.window;
+            for (const int gemm : {0, 1, 2}) {
+                hy4::CpuExl3 ge = m.ex;
+                ge.gemm = gemm;
+                for (int rows = 2; rows <= R + 1; ++rows) {
+                    std::vector<std::vector<hy4::CpuEntry>> own((size_t) rows);
+                    for (int t = 0; t < rows; ++t) {
+                        own[(size_t) t].push_back({t, 5, nd(rng)});   // (expert 5: every row, so from 8 rows on a GEMM)
+                        for (int j = 1; j < 16; ++j) own[(size_t) t].push_back({t, (5 + j + (t % 3) * (j > 11)) % N, nd(rng)});
+                    }
+                    for (const bool alike : {true, false}) {
+                        std::vector<hy4::CpuEntry> en;
+                        for (const auto& o : own) en.insert(en.end(), o.begin(), alike ? o.begin() + 1 : o.end());
+                        for (hy4::Lane* l : {&one, &full}) {
+                            const uint64_t n0 = hy4::lane_exl3_gemms().load();
+                            const std::vector<float> all = run(*l, ge, en, x.data(), rows);
+                            CHECK(gemm == 0 || rows < 8 || kc::exl3_cpu_tier() != 1 || hy4::lane_exl3_gemms().load() > n0);
+                            bool same = true;
+                            for (int t = 0; t < rows; ++t) {
+                                std::vector<hy4::CpuEntry> single(own[(size_t) t].begin(), alike ? own[(size_t) t].begin() + 1 : own[(size_t) t].end());
+                                for (hy4::CpuEntry& c : single) c.t = 0;
+                                const std::vector<float> a = run(one, ge, single, x.data() + (size_t) t * E, 1);
+                                same = same && std::memcmp(a.data(), all.data() + (size_t) t * E, (size_t) E * sizeof(float)) == 0;
+                            }
+                            if (same != (rows <= R || gemm != 2)) std::fprintf(stderr, "K %.1f, gemm %d, %d rows, %s\n", k2 / 2.0, gemm, rows, alike ? "one expert" : "16 a row");
+                            CHECK(same == (rows <= R || gemm != 2));
+                        }
+                    }
+                }
+            }
+        }
         CHECK(run(one, m.ex, {}, x.data(), 2) == std::vector<float>(2 * (size_t) E, 0.0f));
+    }
+    for (const char* v : {"0", "1", "2", "", "on", "3", "-1", "22"}) {   // HY4_EXL3_GEMM
+        int unset = -1, m = -1;
+        CHECK(hy4::lane_exl3_gemm(nullptr, unset) && unset == (kc::exl3_cpu_tier() == 1 ? 2 : 0));
+        const bool one_of = v[0] >= '0' && v[0] <= '2' && !v[1];
+        CHECK(hy4::lane_exl3_gemm(v, m) == (one_of || !*v) && m == (one_of ? v[0] - '0' : unset));
     }
     hy4::CpuExl3 no;
     CHECK(!no.ok(err) && !err.empty());
-    std::printf("hy4_lane_exl3_test: ok, tier %d, farthest from the reference %.6f\n", kc::exl3_cpu_tier(), worst);
+    std::printf("hy4_lane_exl3_test: ok, tier %d, farthest from the reference %.6f, as GEMMs %.6f\n", kc::exl3_cpu_tier(), worst, worst_whole);
     return 0;
 }

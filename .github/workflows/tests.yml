@@ -264,6 +264,23 @@ jobs:
         timeout-minutes: 10
         run: '"$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/run_parallel_tests.py" tools 4'
 
+  # a job of its own: one file of EXL3 kernels compiles for over a minute, the python job's 20 minutes stay its own
+  hy4-exl3-lane:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # MAYA_FORCE_AVX2: the AVX2 kernels on a runner with AVX-512 too.  A CPU without AVX2: the test says so, nothing run
+      - name: Hy4 EXL3 experts on the CPU lane, a token's bits alone and beside others (CPU only)
+        run: |
+          o="$RUNNER_TEMP/hy4_exl3"; mkdir "$o"; p=()
+          for s in tests/hy4_lane_exl3_test src/hy4/hy4_lane_exl3 src/hy4/hy4_lane src/kernels/cpu/exl3_cpu src/kernels/cpu/exl3_ref src/kernels/cpu/expert_layout src/kernels/cpu/pool src/platform/memory; do
+            c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wno-unused-result -pthread -ffunction-sections -fdata-sections -DMAYA_DS4_IQ_ONLY -DDS4_IQ_MIN_FORMS -Iinclude -Isrc/hy4 -Ithird_party/ggml -c "$s.cpp" -o "$o/$(basename "$s").o" & p+=($!)
+          done
+          for i in "${p[@]}"; do wait "$i"; done
+          c++ -pthread -Wl,--gc-sections "$o"/*.o -o "$o/hy4_lane_exl3_test"
+          MAYA_FORCE_AVX2=1 "$o/hy4_lane_exl3_test"
+
   # The Qwen4 MoE engine (src/qwen4moe) on the CPU: build ONLY the engine and its CPU unit tests
   # (Q4_CI_EMU_TESTS=0 skips compiling the CPU-emulated GPU tests here; they run in qwen4moe-emu below),
   # run CPU ctest in parallel, then the serve contract and the clean-room guard.
