@@ -229,6 +229,103 @@ __global__ void k_gdp_scan(const float * mixed, int T, int C, int h, int v, int 
     }
 }
 
+// The recurrence again, column-parallel: a column j of a head's state (S[:, j]) depends on the keys, its own value
+// and the decay only, and only the columns j < v reach the output (the rest are the value's padding), so a
+// work-group of one wave takes 32 of those columns of one head and computes the normalised q and k itself.
+template <int D>
+__global__ void __launch_bounds__(64) k_gdp_scan2(const float * mixed, int T, int C, int h, int v, int r,
+                                                  const float * beta_raw, const float * alpha_raw, const float * dt_b,
+                                                  const float * ssm_a, float decay_min, float * S, float * out) {
+    const int hd = blockIdx.x, lane = threadIdx.x, j = blockIdx.y * blockDim.x + lane;
+    __shared__ float vec[D];
+    float s[D];
+    float * Sh = S + (size_t) hd * D * D;
+    const bool live = j < v;
+#pragma unroll
+    for (int i = 0; i < D; ++i) {
+        s[i] = live ? Sh[(size_t) i * D + j] : 0.0f;
+    }
+    const int nq = h * D, nk = h * D * r;
+    const float scale = rsqrtf((float) D);
+    constexpr int PER = D / 32;  // key values a lane normalises
+    for (int t = 0; t < T; ++t) {
+        const float * mt = mixed + (size_t) t * C;
+        float g = d_softplus(alpha_raw[(size_t) t * h + hd] + dt_b[hd]) * ssm_a[hd];
+        if (decay_min < 0.0f) {
+            g = fminf(0.0f, fmaxf(decay_min, g));
+        }
+        for (int st = 0; st < r; ++st) {
+            const float * kp = mt + nq + (st * h + hd) * D;
+            float kv[PER], ss = 0.0f;
+#pragma unroll
+            for (int p = 0; p < PER; ++p) {
+                kv[p] = kp[lane + 32 * p];
+                ss += kv[p] * kv[p];
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                ss += __shfl_xor(ss, o, 32);
+            }
+            const float kn = rsqrtf(ss + 1e-6f);
+            __syncthreads();
+#pragma unroll
+            for (int p = 0; p < PER; ++p) {
+                vec[lane + 32 * p] = kv[p] * kn;
+            }
+            __syncthreads();
+            const float vv = live ? mt[nq + nk + (st * h + hd) * v + j] : 0.0f;
+            const float bt = d_sigmoid(beta_raw[(size_t) t * h * r + st * h + hd]);
+            if (st == 0) {
+                const float e = expf(g);
+#pragma unroll
+                for (int i = 0; i < D; ++i) {
+                    s[i] *= e;
+                }
+            }
+            float a = 0.0f;
+#pragma unroll
+            for (int i = 0; i < D; ++i) {
+                a += s[i] * vec[i];
+            }
+            const float delta = (vv - a) * bt;
+#pragma unroll
+            for (int i = 0; i < D; ++i) {
+                s[i] += vec[i] * delta;
+            }
+        }
+        const float * qp = mt + hd * D;
+        float qv[PER], ss = 0.0f;
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            qv[p] = qp[lane + 32 * p];
+            ss += qv[p] * qv[p];
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            ss += __shfl_xor(ss, o, 32);
+        }
+        const float qn = rsqrtf(ss + 1e-6f);
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < PER; ++p) {
+            vec[lane + 32 * p] = qv[p] * qn;
+        }
+        __syncthreads();
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < D; ++i) {
+            a += s[i] * vec[i];
+        }
+        if (live) {
+            out[((size_t) t * h + hd) * v + j] = a * scale;
+        }
+    }
+    if (live) {
+#pragma unroll
+        for (int i = 0; i < D; ++i) {
+            Sh[(size_t) i * D + j] = s[i];
+        }
+    }
+}
+
 __global__ void k_gate_norm(float * o, const float * gate, int h, int v, const float * norm, float eps) {
     const int row = blockIdx.x;  // t * h + head
     const int hd = row % h;
@@ -286,7 +383,10 @@ __global__ void k_add(float * y, const float * a, int64_t n) {
 
 // one work-group per (block of 128 keys, input t): the G query rows of t in group memory, a thread a key
 __global__ void k_attn_qk(const float * q, int G, int Dm, const int8_t * K, const float * ks, int n0, float * sc,
-                          int ldsc) {
+                          int ldsc, const int32_t * dpos) {
+    if (dpos) {
+        n0 = *dpos;
+    }
     extern __shared__ float qs[];
     const int t = blockIdx.y;
     for (int i = threadIdx.x; i < G * Dm; i += blockDim.x) {
@@ -316,7 +416,11 @@ __global__ void k_attn_qk(const float * q, int G, int Dm, const int8_t * K, cons
     }
 }
 
-__global__ void k_attn_softmax(float * sc, int H, int ldsc, int n0, float scale, const uint8_t * keep, int ldk) {
+__global__ void k_attn_softmax(float * sc, int H, int ldsc, int n0, float scale, const uint8_t * keep, int ldk,
+                               const int32_t * dpos) {
+    if (dpos) {
+        n0 = *dpos;
+    }
     const int t = blockIdx.x / H;
     float * row = sc + (size_t) blockIdx.x * ldsc;
     const int nt = n0 + t + 1;
@@ -363,7 +467,10 @@ __global__ void k_attn_softmax(float * sc, int H, int ldsc, int n0, float scale,
 // one work-group per (input t, key split): a thread per value index d (blockDim == D), every head in registers, V
 // read once a split; the splits' sums go to part[t][split][H][D] (out itself when there is one split)
 __global__ void k_attn_pv(const float * p, int H, int ldsc, int n0, const int8_t * V, const float * vs, int D,
-                          int kspl, float * out) {
+                          int kspl, float * out, const int32_t * dpos) {
+    if (dpos) {
+        n0 = *dpos;
+    }
     const int t = blockIdx.x, d = threadIdx.x, sp = blockIdx.y, nsp = gridDim.y;
     const int nt = n0 + t + 1;
     const int j0 = sp * kspl, j1 = min(nt, j0 + kspl);
@@ -398,7 +505,10 @@ __global__ void k_split_sum(const float * part, int nsp, int n, float * out) {
 }
 
 __global__ void k_idx_score(const float * q, const float * w, int IH, int ID, const int8_t * ik, const float * iks,
-                            int n0, float scale, float * sc, int ldsc) {
+                            int n0, float scale, float * sc, int ldsc, const int32_t * dpos) {
+    if (dpos) {
+        n0 = *dpos;
+    }
     extern __shared__ float qs[];
     const int t = blockIdx.y;
     for (int i = threadIdx.x; i < IH * ID; i += blockDim.x) {
@@ -422,8 +532,11 @@ __global__ void k_idx_score(const float * q, const float * w, int IH, int ID, co
     sc[(size_t) t * ldsc + j] = s * scale;
 }
 
-__global__ void k_quant_rows(const float * x, int n, int8_t * q, float * s) {
+__global__ void k_quant_rows(const float * x, int n, int8_t * q, float * s, int n0, const int32_t * dpos) {
     const int t = blockIdx.x;
+    const int row = (dpos ? *dpos : n0) + t;
+    q += (size_t) row * n - (size_t) t * n;  // row t of the call lands at cache row n0 + t
+    s += row - t;
     const float * xr = x + (size_t) t * n;
     float m = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
@@ -450,6 +563,108 @@ __global__ void k_quant_rows(const float * x, int n, int8_t * q, float * s) {
     const float inv = bm > 0.0f ? 127.0f / bm : 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         q[(size_t) t * n + i] = (int8_t) __float2int_rn(xr[i] * inv);
+    }
+}
+
+// The indexer's top-k as a mask: for input t (keys j < nt = n0 + t + 1), keep[t][j] = 1 for the K best scores
+// (every key when nt <= K; ties at the K-th score go to the lower keys), 0 elsewhere up to ld. One work-group of
+// 1024 threads a row: a radix select over the scores' ordered bits (4 passes of 8 bits), then a pass that writes the
+// mask with a prefix count of the ties.
+__device__ __forceinline__ uint32_t f2key(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__global__ void __launch_bounds__(1024) k_topk_mask(const float * sc, int ldsc, int n0, int K, uint8_t * keep, int ldk,
+                                                    const int32_t * dpos) {
+    if (dpos) {
+        n0 = *dpos;
+    }
+    const int t = blockIdx.x, nt = n0 + t + 1;
+    const float * row = sc + (size_t) t * ldsc;
+    uint8_t * kp = keep + (size_t) t * ldk;
+    if (nt <= K) {
+        for (int j = threadIdx.x; j < ldk; j += blockDim.x) {
+            kp[j] = j < nt ? 1 : 0;
+        }
+        return;
+    }
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix, mask_hi, want;
+    __shared__ uint32_t wsums[32];
+    if (threadIdx.x == 0) {
+        prefix = 0;
+        mask_hi = 0;
+        want = (uint32_t) K;  // the rank (from the top) still to find inside the current prefix
+    }
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+            hist[i] = 0;
+        }
+        __syncthreads();
+        const uint32_t pf = prefix, mh = mask_hi;
+        for (int j = threadIdx.x; j < nt; j += blockDim.x) {
+            const uint32_t k = f2key(row[j]);
+            if ((k & mh) == pf) {
+                atomicAdd(&hist[(k >> shift) & 255], 1u);
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t acc = 0, w = want;
+            int b = 255;
+            for (; b > 0; --b) {
+                if (acc + hist[b] >= w) {
+                    break;
+                }
+                acc += hist[b];
+            }
+            want = w - acc;
+            prefix = pf | ((uint32_t) b << shift);
+            mask_hi = mh | (255u << shift);
+        }
+        __syncthreads();
+    }
+    // prefix is the K-th best key; `want` of the keys equal to it are kept, the lowest first
+    const uint32_t thr = prefix, need = want;
+    uint32_t base = 0;
+    const int lane = threadIdx.x % warpSize, wv = threadIdx.x / warpSize, nw = blockDim.x / warpSize;
+    for (int j0 = 0; j0 < ldk; j0 += blockDim.x) {
+        const int j = j0 + threadIdx.x;
+        uint32_t k = 0;
+        bool eq = false, gt = false;
+        if (j < nt) {
+            k = f2key(row[j]);
+            gt = k > thr;
+            eq = k == thr;
+        }
+        // the ties' exclusive prefix count inside this chunk
+        uint32_t c = eq ? 1u : 0u;
+        uint32_t incl = c;
+        for (int o = 1; o < warpSize; o <<= 1) {
+            const uint32_t v = __shfl_up(incl, o);
+            if (lane >= o) {
+                incl += v;
+            }
+        }
+        if (lane == warpSize - 1) {
+            wsums[wv] = incl;
+        }
+        __syncthreads();
+        uint32_t before = 0;
+        for (int w2 = 0; w2 < wv; ++w2) {
+            before += wsums[w2];
+        }
+        uint32_t chunk = 0;
+        for (int w2 = 0; w2 < nw; ++w2) {
+            chunk += wsums[w2];
+        }
+        const uint32_t rank = base + before + incl - c;
+        if (j < ldk) {
+            kp[j] = (gt || (eq && rank < need)) ? 1 : 0;
+        }
+        base += chunk;
+        __syncthreads();
     }
 }
 
@@ -842,6 +1057,115 @@ __global__ void __launch_bounds__(512) k_down_q4k2(const uint8_t * const * tab, 
     }
 }
 
+// 64 values of a Q3_K block (h = 0/1, the 16 positions l0 .. l0 + 15, every k): dot with x (the block's 256 values)
+__device__ __forceinline__ float q3k_item(const uint8_t * b, int item, const float * xb) {
+    const int h = item >> 1, l0 = (item & 1) * 16;
+    const uint4 q = *(const u4a2 *) (b + 32 + 32 * h + l0);
+    const uint4 m = *(const u4a2 *) (b + l0);
+    const uint8_t * s = b + 96;
+    const float d = h2f(*(const uint16_t *) (b + 108));
+    const uint32_t qw[4] = {q.x, q.y, q.z, q.w}, mw[4] = {m.x, m.y, m.z, m.w};
+    float tot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int si = 8 * h + 2 * k + (l0 >> 4);
+        const int lo = si < 8 ? (s[si] & 15) : (s[si - 8] >> 4);
+        const int up = (s[8 + (si & 3)] >> (2 * (si >> 2))) & 3;
+        const float dl = d * (float) ((lo | (up << 4)) - 32);
+        const float4 * x4 = (const float4 *) (xb + 128 * h + 32 * k + l0);
+        float a = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float4 xv = x4[w];
+            const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int q2 = (qw[w] >> (8 * j + 2 * k)) & 3;
+                const int hi = (mw[w] >> (8 * j + 4 * h + k)) & 1;
+                a += (float) (q2 - (hi ? 0 : 4)) * xs[j];
+            }
+        }
+        tot += dl * a;
+    }
+    return tot;
+}
+
+// y = W x, Q3_K rows, x staged in group memory; 8 waves, ROWS rows a wave, (row, item) pairs dealt over the lanes
+template <int ROWS>
+__global__ void __launch_bounds__(256) k_gemv_q3k(const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x,
+                                                  float * y) {
+    extern __shared__ float xs[];
+    for (int i = threadIdx.x; i < n_in; i += blockDim.x) xs[i] = x[i];
+    __syncthreads();
+    const int lane = threadIdx.x % warpSize, wv = threadIdx.x / warpSize;
+    const int r0 = (blockIdx.x * (blockDim.x / warpSize) + wv) * ROWS;
+    if (r0 >= n_out) return;
+    const int NI = (n_in / 256) * 4;  // items a row
+    float acc[ROWS];
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) acc[q] = 0.0f;
+    for (int it = lane; it < ROWS * NI; it += warpSize) {
+        const int r = it / NI, ii = it - r * NI;
+        if (r0 + r >= n_out) break;
+        const int blk = ii >> 2;
+        const float d = q3k_item(w + (uint64_t) (r0 + r) * rb + (uint64_t) blk * 110, ii & 3, xs + 256 * blk);
+#pragma unroll
+        for (int q = 0; q < ROWS; ++q) acc[q] += q == r ? d : 0.0f;
+    }
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) {
+        const float o = wsum(acc[q]);
+        if (lane == 0 && r0 + q < n_out) y[r0 + q] = o;
+    }
+}
+
+// a dense product at one input (decode): y[r] = W[r] . x for Q3_K / Q4_K rows, 8 waves a work-group, ROWS rows a
+// wave with the (row, segment) pairs dealt over the lanes
+template <bool Q3, int ROWS>
+__global__ void __launch_bounds__(256) k_gemv1(const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x,
+                                               float * y) {
+    const int lane = threadIdx.x % warpSize, wv = threadIdx.x / warpSize;
+    const int r0 = (blockIdx.x * (blockDim.x / warpSize) + wv) * ROWS;
+    if (r0 >= n_out) {
+        return;
+    }
+    const int S = n_in / 16;
+    const uint8_t * base = w + (uint64_t) r0 * rb;
+    float acc[ROWS];
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) {
+        acc[q] = 0.0f;
+    }
+    for (int it = lane; it < ROWS * S; it += warpSize) {
+        const int r = it / S, sg = it - r * S;
+        if (r0 + r >= n_out) {
+            break;
+        }
+        const float4 * x4 = (const float4 *) (x + sg * 16);
+        const float4 a0 = x4[0], a1 = x4[1], a2 = x4[2], a3 = x4[3];
+        float v[16];
+        if (Q3) {
+            q3k_16g(base + (uint64_t) r * rb + (sg / 16) * 110, (sg % 16) * 16, v);
+        } else {
+            q4k_16(base + (uint64_t) r * rb + (sg / 16) * 144, (sg % 16) * 16, v);
+        }
+        const float d = v[0] * a0.x + v[1] * a0.y + v[2] * a0.z + v[3] * a0.w + v[4] * a1.x + v[5] * a1.y +
+                        v[6] * a1.z + v[7] * a1.w + v[8] * a2.x + v[9] * a2.y + v[10] * a2.z + v[11] * a2.w +
+                        v[12] * a3.x + v[13] * a3.y + v[14] * a3.z + v[15] * a3.w;
+#pragma unroll
+        for (int q = 0; q < ROWS; ++q) {
+            acc[q] += q == r ? d : 0.0f;
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) {
+        const float o = wsum(acc[q]);
+        if (lane == 0 && r0 + q < n_out) {
+            y[r0 + q] = o;
+        }
+    }
+}
+
 __global__ void k_table_set(const uint8_t ** tab, const int32_t * idx, const uint8_t * const * val, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -876,6 +1200,11 @@ void gdp_scan(void * st, const float * mixed, int T, int C, int h, int d, int v,
     if (d != 128) {
         throw std::runtime_error("nemochonk gpu: gdp_scan is built for a state of 128");
     }
+    if (!std::getenv("NC_SCAN1")) {
+        NC_LAUNCH(k_gdp_scan2<128>, dim3(h, (v + 31) / 32), dim3(32), mixed, T, C, h, v, r, beta_raw, alpha_raw, dt_b,
+                  ssm_a, decay_min, S, out);
+        return;
+    }
     NC_LAUNCH(k_gdp_scan<128>, dim3(h), dim3(128), mixed, T, C, h, v, r, beta_raw, alpha_raw, dt_b, ssm_a, decay_min,
               S, out);
 }
@@ -893,45 +1222,50 @@ void add(void * st, float * y, const float * a, int64_t n) {
     NC_LAUNCH(k_add, dim3(blocks(n, 256)), dim3(256), y, a, n);
 }
 void attn_qk(void * st, const float * q, int T, int G, int Dm, const int8_t * K, const float * ks, int n0, float * sc,
-             int ldsc) {
+             int ldsc, const int32_t * dpos, int n_cap) {
     if (G > 16 || G * Dm > 4096 || Dm % 4 != 0) {
         throw std::runtime_error("nemochonk gpu: attn_qk takes at most 16 heads of 4096 values");
     }
     const int kb = T > 8 ? 128 : 64;  // keys a work-group: fewer at decode, where the keys are all the work
-    hipLaunchKernelGGL(k_attn_qk, dim3(blocks(n0 + T, kb), T), dim3(kb), (size_t) G * Dm * 4, (hipStream_t) st, q, G,
-                       Dm, K, ks, n0, sc, ldsc);
+    hipLaunchKernelGGL(k_attn_qk, dim3(blocks(n_cap > 0 ? n_cap : n0 + T, kb), T), dim3(kb), (size_t) G * Dm * 4, (hipStream_t) st, q, G,
+                       Dm, K, ks, n0, sc, ldsc, dpos);
     NC_CHECK(hipGetLastError());
 }
-void attn_softmax(void * st, float * sc, int T, int H, int ldsc, int n0, float scale, const uint8_t * keep, int ldk) {
-    NC_LAUNCH(k_attn_softmax, dim3(T * H), dim3(256), sc, H, ldsc, n0, scale, keep, ldk);
+void attn_softmax(void * st, float * sc, int T, int H, int ldsc, int n0, float scale, const uint8_t * keep, int ldk,
+                  const int32_t * dpos) {
+    NC_LAUNCH(k_attn_softmax, dim3(T * H), dim3(256), sc, H, ldsc, n0, scale, keep, ldk, dpos);
 }
 void attn_pv(void * st, const float * p, int T, int H, int ldsc, int n0, const int8_t * V, const float * vs, int D,
-             float * out, float * part, int64_t part_floats) {
+             float * out, float * part, int64_t part_floats, const int32_t * dpos, int n_cap) {
     if (H > 16 || D > 1024 || D % 32 != 0) {
         throw std::runtime_error("nemochonk gpu: attn_pv takes at most 16 heads");
     }
     // the keys split so that about 192 work-groups run (2 a compute unit), splits of 64 keys at least
-    const int nmax = n0 + T;
+    const int nmax = n_cap > 0 ? n_cap : n0 + T;
     int nsp = std::max(1, std::min((192 + T - 1) / T, (nmax + 63) / 64));
     while (nsp > 1 && (int64_t) T * nsp * H * D > part_floats) {
         --nsp;
     }
     const int kspl = (nmax + nsp - 1) / nsp;
     if (nsp == 1) {
-        NC_LAUNCH(k_attn_pv, dim3(T, 1), dim3(D), p, H, ldsc, n0, V, vs, D, kspl, out);
+        NC_LAUNCH(k_attn_pv, dim3(T, 1), dim3(D), p, H, ldsc, n0, V, vs, D, kspl, out, dpos);
         return;
     }
-    NC_LAUNCH(k_attn_pv, dim3(T, nsp), dim3(D), p, H, ldsc, n0, V, vs, D, kspl, part);
+    NC_LAUNCH(k_attn_pv, dim3(T, nsp), dim3(D), p, H, ldsc, n0, V, vs, D, kspl, part, dpos);
     NC_LAUNCH(k_split_sum, dim3(blocks(H * D, 256), T), dim3(256), part, nsp, H * D, out);
 }
 void idx_score(void * st, const float * q, const float * w, int T, int IH, int ID, const int8_t * ik,
-               const float * iks, int n0, float scale, float * sc, int ldsc) {
-    hipLaunchKernelGGL(k_idx_score, dim3(blocks(n0 + T, 128), T), dim3(128), (size_t) IH * ID * 4, (hipStream_t) st,
-                       q, w, IH, ID, ik, iks, n0, scale, sc, ldsc);
+               const float * iks, int n0, float scale, float * sc, int ldsc, const int32_t * dpos, int n_cap) {
+    hipLaunchKernelGGL(k_idx_score, dim3(blocks(n_cap > 0 ? n_cap : n0 + T, 128), T), dim3(128), (size_t) IH * ID * 4, (hipStream_t) st,
+                       q, w, IH, ID, ik, iks, n0, scale, sc, ldsc, dpos);
     NC_CHECK(hipGetLastError());
 }
-void quant_rows(void * st, const float * x, int T, int n, int8_t * q, float * s) {
-    NC_LAUNCH(k_quant_rows, dim3(T), dim3(128), x, n, q, s);
+void quant_rows(void * st, const float * x, int T, int n, int8_t * q, float * s, int n0, const int32_t * dpos) {
+    NC_LAUNCH(k_quant_rows, dim3(T), dim3(128), x, n, q, s, n0, dpos);
+}
+void topk_mask(void * st, const float * sc, int T, int ldsc, int n0, int K, uint8_t * keep, int ldk,
+               const int32_t * dpos) {
+    NC_LAUNCH(k_topk_mask, dim3(T), dim3(1024), sc, ldsc, n0, K, keep, ldk, dpos);
 }
 void gather_rows(void * st, const float * x, const int32_t * rows, int n_rows, int n, float * g) {
     if (n_rows > 0) {
@@ -1067,6 +1401,36 @@ void moe_down_fast(void * st, uint32_t type, const uint8_t * const * tab, uint64
     g.y = y;
     g.ldy = n_out;
     q4g_moevf_down((hipStream_t) st, g, P);
+}
+
+bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y) {
+    if ((type != q4::T_Q3_K && type != q4::T_Q4_K) || n_in % 256 != 0 || (((uintptr_t) x) & 15) != 0) {
+        return false;
+    }
+    if (type == q4::T_Q4_K && ((((uintptr_t) w) | rb) & 15) != 0) {
+        return false;
+    }
+    constexpr int ROWS = 2;
+    const unsigned grid = (unsigned) ((n_out + 8 * ROWS - 1) / (8 * ROWS));
+    if (type == q4::T_Q3_K && n_in <= 8192 && (n_out < 256 || n_out >= 6144)) {
+        const int r = n_out < 256 ? 1 : 2;
+        const unsigned g = (unsigned) ((n_out + 8 * r - 1) / (8 * r));
+        if (r == 1) {
+            hipLaunchKernelGGL(k_gemv_q3k<1>, dim3(g), dim3(256), 4 * n_in, (hipStream_t) st, w, rb, n_in, n_out, x, y);
+        } else {
+            hipLaunchKernelGGL(k_gemv_q3k<2>, dim3(g), dim3(256), 4 * n_in, (hipStream_t) st, w, rb, n_in, n_out, x, y);
+        }
+        NC_CHECK(hipGetLastError());
+        return true;
+    }
+    if (type == q4::T_Q3_K) {
+        hipLaunchKernelGGL((k_gemv1<true, ROWS>), dim3(grid), dim3(256), 0, (hipStream_t) st, w, rb, n_in, n_out, x, y);
+    } else {
+        hipLaunchKernelGGL((k_gemv1<false, ROWS>), dim3(grid), dim3(256), 0, (hipStream_t) st, w, rb, n_in, n_out, x,
+                           y);
+    }
+    NC_CHECK(hipGetLastError());
+    return true;
 }
 
 void table_set(void * st, const uint8_t ** tab, const int32_t * idx, const uint8_t * const * val, int n) {

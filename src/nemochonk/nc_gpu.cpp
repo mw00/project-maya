@@ -61,9 +61,9 @@ vecf load_vec(const gguf_tensor * t) {
 
 // NC_PROF=1: the device is waited for at each phase's end and the phases' times are summed, printed at exit
 enum { ph_embed, ph_hc, ph_gdp, ph_attn, ph_dense, ph_route, ph_upload, ph_experts, ph_shared, ph_head, ph_eup,
-       ph_n };
+       ph_gmm, ph_gconv, ph_gscan, ph_n };
 const char * const k_ph_name[ph_n] = {"embed", "hc", "gdp", "attn", "dense", "route", "upload", "experts", "shared",
-                                      "head", "exp-up"};
+                                      "head", "exp-up", "gdp-mm", "gdp-conv", "gdp-scan"};
 
 constexpr int64_t k_chunk = 256;           // inputs per step at most
 constexpr int64_t k_score_floats = 32 << 20;  // the attention score buffer (128 MiB)
@@ -237,6 +237,7 @@ class gpu_backend final : public q4::backend {
     void seq_free(int32_t sid) override {
         dev_seq & s = at(sid);
         ops_->sync(L_);
+        drop_graphs(s);
         free_seq(s);
         seqs_.erase(sid);
     }
@@ -737,6 +738,9 @@ class gpu_backend final : public q4::backend {
         b_.tiles = (int32_t *) dalloc(4ull * 3 * (T * NU + hp_.n_expert) * hp_.n_layer);
         grouped_ = !std::getenv("NC_GROUPED") || std::atoi(std::getenv("NC_GROUPED")) != 0;
         b_.dsel = (int32_t *) dalloc(4 * 8 * NU);
+        b_.dpos = (int32_t *) dalloc(64);
+        h_.pos = (int32_t *) dalloc(64, q4_mem::host_pinned);
+        graphs_ = !std::getenv("NC_GRAPHS") || std::atoi(std::getenv("NC_GRAPHS")) != 0;
         prec_ = std::getenv("NC_PREC") ? std::atoi(std::getenv("NC_PREC")) : 1;
         fast_down_ = !std::getenv("NC_FASTDOWN") || std::atoi(std::getenv("NC_FASTDOWN")) != 0;
         b_.codes = dfloats(8 * NU * kg::moe_codes_floats((int) FX, 2));
@@ -892,6 +896,9 @@ class gpu_backend final : public q4::backend {
     // ---- the forward pass
 
     void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t T, float * y, int64_t ldy) {
+        if (T == 1 && gemv1_ && w.data && kg::gemv1(st_, w.type, w.data, w.row_bytes, w.n_in, w.n_out, x, y)) {
+            return;
+        }
         q4a_mm a;
         a.w = w;
         a.x = x;
@@ -932,55 +939,42 @@ class gpu_backend final : public q4::backend {
         mm(d.beta, b_.cur, E, T, b_.beta, h * r);
         mm(d.alpha, b_.cur, E, T, b_.alpha, h);
         mm(d.wg, b_.cur, E, T, b_.gate, h * v);
+        mark(ph_gmm);
         kg::conv_silu(st_, b_.qkv, (int) T, (int) C, (int) K, st.conv, sm.conv1d, b_.mixed);
+        mark(ph_gconv);
         kg::gdp_scan(st_, b_.mixed, (int) T, (int) C, (int) h, (int) dd, (int) v, (int) r, b_.beta, b_.alpha, sm.dt_b,
                      sm.ssm_a, hp_.ssm_decay_min, st.s, b_.gout);
+        mark(ph_gscan);
         kg::gate_norm(st_, b_.gout, b_.gate, (int) T, (int) h, (int) v, sm.ssm_norm, hp_.rms_eps);
         mm(d.wo, b_.gout, h * v, T, b_.y, E);
     }
 
+    // one attention layer over T inputs at positions n0 .. n0 + T - 1. In a graph capture (dpos_ set) the position is
+    // read on the device and the key count is bounded by cap_ (the grids' and the score rows' size)
     void mqa(uint32_t il, dev_attn & c, int64_t n0, int64_t T) {
         const dlayer & d = dl_[il];
         const dsmall & sm = sm_[il];
         const int64_t E = hp_.n_embd, H = hp_.n_head, D = hp_.head_dim, ID = hp_.idx_dim, IH = hp_.idx_n_head;
+        const int32_t * dp = dpos_;
         mm(d.wq, b_.cur, E, T, b_.q, H * D);
         // K, V and the indexer key in FP32, then into the int8 cache
         mm(d.wk, b_.cur, E, T, b_.kt, D);
         mm(d.wv, b_.cur, E, T, b_.vt, D);
         mm(d.idx_k, b_.cur, E, T, b_.ikt, ID);
         kg::layer_norm(st_, b_.ikt, (int) ID, b_.ikt, (int) T, (int) ID, sm.ikn, sm.ikb, hp_.ln_eps);
-        kg::quant_rows(st_, b_.kt, (int) T, (int) D, c.k + n0 * D, c.ks + n0);
-        kg::quant_rows(st_, b_.vt, (int) T, (int) D, c.v + n0 * D, c.vs + n0);
-        kg::quant_rows(st_, b_.ikt, (int) T, (int) ID, c.ik + n0 * ID, c.iks + n0);
-        const int64_t n_kv = n0 + T, top = hp_.idx_top_k;
-        const bool sparse = n_kv > top;
+        kg::quant_rows(st_, b_.kt, (int) T, (int) D, c.k, c.ks, (int) n0, dp);
+        kg::quant_rows(st_, b_.vt, (int) T, (int) D, c.v, c.vs, (int) n0, dp);
+        kg::quant_rows(st_, b_.ikt, (int) T, (int) ID, c.ik, c.iks, (int) n0, dp);
+        const int64_t n_kv = dp ? cap_ : n0 + T, top = hp_.idx_top_k;
+        const int ncap = dp ? (int) cap_ : 0;
+        const bool sparse = n_kv > top;  // the mask keeps every key of a row with at most top_k of them
         if (sparse) {
             kg::layer_norm(st_, b_.cur, (int) E, b_.xn, (int) T, (int) E, sm.iqn, sm.iqb, hp_.ln_eps);
             mm(d.idx_q_b, b_.xn, E, T, b_.iq, IH * ID);
             mm(d.idx_proj, b_.cur, E, T, b_.iw, IH);
             kg::idx_score(st_, b_.iq, b_.iw, (int) T, (int) IH, (int) ID, c.ik, c.iks, (int) n0,
-                          1.0f / std::sqrt((float) (ID * IH)), b_.isc, (int) n_kv);
-            ops_->copy(L_, h_.isc, b_.isc, 4ull * T * n_kv);
-            ops_->sync(L_);
-            std::vector<int32_t> ord;
-            for (int64_t t = 0; t < T; ++t) {
-                const int64_t nt = n0 + t + 1;
-                uint8_t * kp = h_.keep + t * n_kv;
-                if (nt <= top) {
-                    std::memset(kp, 1, (size_t) n_kv);
-                    continue;
-                }
-                const float * sc = h_.isc + t * n_kv;
-                ord.resize((size_t) nt);
-                std::iota(ord.begin(), ord.end(), 0);
-                std::partial_sort(ord.begin(), ord.begin() + top, ord.end(),
-                                  [&](int32_t p, int32_t q) { return sc[p] > sc[q]; });
-                std::memset(kp, 0, (size_t) n_kv);
-                for (int64_t i = 0; i < top; ++i) {
-                    kp[ord[(size_t) i]] = 1;
-                }
-            }
-            ops_->copy(L_, b_.keep, h_.keep, (uint64_t) T * n_kv);
+                          1.0f / std::sqrt((float) (ID * IH)), b_.isc, (int) n_kv, dp, ncap);
+            kg::topk_mask(st_, b_.isc, (int) T, (int) n_kv, (int) n0, (int) top, b_.keep, (int) n_kv, dp);
         }
         // the inputs in blocks whose scores fit the buffer
         const int64_t per_t = H * n_kv;
@@ -988,11 +982,12 @@ class gpu_backend final : public q4::backend {
         const float scale = 1.0f / std::sqrt((float) D);
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t nt = std::min(tb, T - t0);
-            kg::attn_qk(st_, b_.q + t0 * H * D, (int) nt, (int) H, (int) D, c.k, c.ks, (int) (n0 + t0), b_.sc, (int) n_kv);
+            kg::attn_qk(st_, b_.q + t0 * H * D, (int) nt, (int) H, (int) D, c.k, c.ks, (int) (n0 + t0), b_.sc, (int) n_kv,
+                        dp, ncap);
             kg::attn_softmax(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), scale,
-                             sparse ? b_.keep + t0 * n_kv : nullptr, (int) n_kv);
+                             sparse ? b_.keep + t0 * n_kv : nullptr, (int) n_kv, dp);
             kg::attn_pv(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), c.v, c.vs, (int) D,
-                        b_.aout + t0 * H * D, b_.pvpart, k_pv_part);
+                        b_.aout + t0 * H * D, b_.pvpart, k_pv_part, dp, ncap);
         }
         mm(d.wo, b_.aout, H * D, T, b_.y, E);
     }
@@ -1213,7 +1208,91 @@ class gpu_backend final : public q4::backend {
         for (int64_t t = 0; t < T; ++t) {
             q4::dequantize_row(emb->type, emb->data + (uint64_t) tok[t] * erb, h_.emb + t * E, E);
         }
+        if (T == 1 && logits && use_graph()) {
+            decode_graph(s, lg);
+            return;
+        }
         ops_->copy(L_, b_.emb, h_.emb, 4ull * T * E);
+        trunk(s, T);
+        s.n += T;
+        if (!logits) {
+            if (direct_) {
+                manage(dev_steps_);
+            }
+            return;
+        }
+        const int64_t t0 = logits == 1 ? T - 1 : 0, nr = T - t0;
+        struct head_mark {
+            gpu_backend * b;
+            ~head_mark() { b->mark(ph_head); }
+        } hm{this};
+        kg::hc_read(st_, b_.S + t0 * H * E, (int) nr, (int) H, (int) E, head_read_, out_norm_, hp_.rms_eps, b_.cur);
+        const int64_t nv = hp_.n_vocab;
+        for (int64_t r0 = 0; r0 < nr; r0 += k_head_rows) {
+            const int64_t rn = std::min(k_head_rows, nr - r0);
+            mm(out_, b_.cur + r0 * E, E, rn, b_.logits, nv);
+            ops_->copy(L_, h_.logits, b_.logits, 4ull * rn * nv);
+            ops_->sync(L_);
+            lg.insert(lg.end(), h_.logits, h_.logits + rn * nv);
+        }
+        if (direct_) {
+            manage(dev_steps_);
+        }
+    }
+
+    // A decode step (one input, its logits) as a replayed graph: the whole trunk and the head, captured once per
+    // sequence and key-count bucket (a power of two: the attention grids' size), the position read on the device.
+    // Nothing in it waits for the host: the routing is the device's, the cache moves between steps (manage).
+    bool use_graph() const { return graphs_ && direct_ && dev_route_max_ >= 1 && !prof_; }
+    void decode_graph(dev_seq & s, vecf & lg) {
+        const int64_t E = hp_.n_embd, H = hp_.hc, nv = hp_.n_vocab;
+        *h_.pos = (int32_t) s.n;
+        ops_->copy(L_, b_.emb, h_.emb, 4ull * E);
+        ops_->copy(L_, b_.dpos, h_.pos, 4);
+        int64_t cap = 256;
+        while (cap < s.n + 1) {
+            cap *= 2;
+        }
+        cap = std::min<int64_t>(cap, info_.n_ctx);
+        const auto key = std::make_pair((const void *) &s, cap);
+        auto it = graphs_of_.find(key);
+        if (it == graphs_of_.end()) {
+            dpos_ = b_.dpos;
+            cap_ = cap;
+            ops_->graph_begin(L_);
+            try {
+                trunk(s, 1);
+                kg::hc_read(st_, b_.S, 1, (int) H, (int) E, head_read_, out_norm_, hp_.rms_eps, b_.cur);
+                mm(out_, b_.cur, E, 1, b_.logits, nv);
+            } catch (...) {
+                dpos_ = nullptr;
+                (void) ops_->graph_end(L_);
+                throw;
+            }
+            dpos_ = nullptr;
+            it = graphs_of_.emplace(key, ops_->graph_end(L_)).first;
+        }
+        ops_->graph_launch(L_, it->second);
+        ops_->copy(L_, h_.logits, b_.logits, 4ull * nv);
+        ops_->sync(L_);
+        lg.insert(lg.end(), h_.logits, h_.logits + nv);
+        s.n += 1;
+        manage(1);
+    }
+    void drop_graphs(const dev_seq & s) {
+        for (auto it = graphs_of_.begin(); it != graphs_of_.end();) {
+            if (it->first.first == (const void *) &s) {
+                ops_->graph_free(it->second);
+                it = graphs_of_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // the layers over T inputs whose embedding rows are in b_.emb
+    void trunk(dev_seq & s, int64_t T) {
+        const int64_t E = hp_.n_embd, H = hp_.hc;
         kg::hc_fill(st_, b_.S, (int) T, (int) H, (int) E, b_.emb);
         mark(ph_embed);
         for (uint32_t il = 0; il < hp_.n_layer; ++il) {
@@ -1245,30 +1324,7 @@ class gpu_backend final : public q4::backend {
                 mark(ph_hc);
             }
         }
-        s.n += T;
-        if (!logits) {
-            if (direct_) {
-                manage(dev_steps_);
-            }
-            return;
-        }
-        const int64_t t0 = logits == 1 ? T - 1 : 0, nr = T - t0;
-        struct head_mark {
-            gpu_backend * b;
-            ~head_mark() { b->mark(ph_head); }
-        } hm{this};
-        kg::hc_read(st_, b_.S + t0 * H * E, (int) nr, (int) H, (int) E, head_read_, out_norm_, hp_.rms_eps, b_.cur);
-        const int64_t nv = hp_.n_vocab;
-        for (int64_t r0 = 0; r0 < nr; r0 += k_head_rows) {
-            const int64_t rn = std::min(k_head_rows, nr - r0);
-            mm(out_, b_.cur + r0 * E, E, rn, b_.logits, nv);
-            ops_->copy(L_, h_.logits, b_.logits, 4ull * rn * nv);
-            ops_->sync(L_);
-            lg.insert(lg.end(), h_.logits, h_.logits + rn * nv);
-        }
-        if (direct_) {
-            manage(dev_steps_);
-        }
+        (void) s;
     }
 
     // the phase profile: mark(p) waits for the device and books the time since the last mark to p
@@ -1317,7 +1373,7 @@ class gpu_backend final : public q4::backend {
         float *S, *cur, *shortcut, *y, *tmp, *emb, *qkv, *mixed, *beta, *alpha, *gate, *gout;
         float *kt, *vt, *ikt, *pvpart, *codes;
         float *q, *aout, *iq, *iw, *xn, *ffu, *rlog, *lat, *routed, *gath, *eu, *eo, *wts, *sc, *isc, *logits;
-        int32_t *rows, *pos, *ident, *tiles, *dsel, *upd_idx;
+        int32_t *rows, *pos, *ident, *tiles, *dsel, *upd_idx, *dpos;
         float * dwts;
         const uint8_t ** upd_val;
         const uint8_t ** ptab;  // a prompt step's table (the same layout)
@@ -1326,7 +1382,7 @@ class gpu_backend final : public q4::backend {
     };
     struct hbufs {
         float *emb, *rlog, *isc, *logits;
-        int32_t * idx, * tiles, * selring, * upd_idx;
+        int32_t * idx, * tiles, * selring, * upd_idx, * pos;
         const uint8_t ** etab, ** upd_val;
         uint8_t * keep;
     };
@@ -1367,7 +1423,12 @@ class gpu_backend final : public q4::backend {
     uint64_t                     step_ = 0;
     int                          adapt_ = 16, adapt_pp_ = 512;
     int64_t                      dev_steps_ = 0;
+    const int32_t *              dpos_ = nullptr;  // a graph capture: the position on the device
+    bool                         graphs_ = true;
+    std::map<std::pair<const void *, int64_t>, int> graphs_of_;  // (sequence, key bucket) -> captured decode step
+    int64_t                      cap_ = 0;         // and the key count its grids are sized for
     bool                         fakehit_ = false, fast_down_ = true;
+    bool                         gemv1_ = !std::getenv("NC_GEMV1") || std::atoi(std::getenv("NC_GEMV1")) != 0;
     int                          prec_ = 1;
     int64_t                      dev_route_max_ = std::getenv("NC_DEVROUTE") ? std::atoi(std::getenv("NC_DEVROUTE")) : 8;           // inputs of this step routed on the device (0: the host)
     std::vector<const void *>    registered_;

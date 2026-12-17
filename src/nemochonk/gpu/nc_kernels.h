@@ -41,19 +41,28 @@ void add(void * st, float * y, const float * a, int64_t n);
 
 // attention, MQA. The cache is int8 with an FP32 scale a row (K, V and the indexer key alike). Scores: sc[t][g][j] = q[t][g] . K[j] for the keys j < n0 + t + 1 (G heads of Dm values a query
 // row, G * Dm <= 4096), sc rows ldsc apart
+// dpos (device, may be nullptr): the position n0 read on the device (a replayed graph); n_cap > 0: the grids sized for
+// that many keys (the kernels stop at the real count)
 void attn_qk(void * st, const float * q, int T, int G, int Dm, const int8_t * K, const float * ks, int n0, float * sc,
-             int ldsc);
+             int ldsc, const int32_t * dpos = nullptr, int n_cap = 0);
 // then, in place, softmax(sc * scale) over the causal keys kept by keep [T][ldk] (nullptr: every key)
-void attn_softmax(void * st, float * sc, int T, int H, int ldsc, int n0, float scale, const uint8_t * keep, int ldk);
+void attn_softmax(void * st, float * sc, int T, int H, int ldsc, int n0, float scale, const uint8_t * keep, int ldk,
+                  const int32_t * dpos = nullptr);
 // out[t][h][:] = sum_j p[t][h][j] * V[j][:] over the causal keys (H <= 16)
 // (part: room for the key splits' partial sums, part_floats floats)
 void attn_pv(void * st, const float * p, int T, int H, int ldsc, int n0, const int8_t * V, const float * vs, int D,
-             float * out, float * part, int64_t part_floats);
+             float * out, float * part, int64_t part_floats, const int32_t * dpos = nullptr, int n_cap = 0);
 // the indexer's score: sc[t][j] = scale * sum_h relu(q[t][h] . ik[j]) * w[t][h] for j < n0 + t + 1
 void idx_score(void * st, const float * q, const float * w, int T, int IH, int ID, const int8_t * ik,
-               const float * iks, int n0, float scale, float * sc, int ldsc);
+               const float * iks, int n0, float scale, float * sc, int ldsc, const int32_t * dpos = nullptr,
+               int n_cap = 0);
 // the attention cache's rows (K, V, the indexer key): q[t][:] = round(x[t][:] / s[t]), s[t] = max |x[t]| / 127
-void quant_rows(void * st, const float * x, int T, int n, int8_t * q, float * s);
+// (q, s: the cache's row 0; the call's rows go to rows n0 .. n0 + T - 1, n0 from dpos when it is set)
+void quant_rows(void * st, const float * x, int T, int n, int8_t * q, float * s, int n0 = 0,
+                const int32_t * dpos = nullptr);
+// the indexer's top-K keys of each input as a 0/1 mask [T][ldk] (every key when there are at most K)
+void topk_mask(void * st, const float * sc, int T, int ldsc, int n0, int K, uint8_t * keep, int ldk,
+               const int32_t * dpos = nullptr);
 
 // the routed experts: g[i] = x[rows[i]] (n values a row)
 void gather_rows(void * st, const float * x, const int32_t * rows, int n_rows, int n, float * g);
@@ -80,6 +89,8 @@ int64_t moe_codes_floats(int n_in, int P);
 void    moe_down_fast(void * st, uint32_t type, const uint8_t * const * tab, uint64_t rb, int n_in, int n_out,
                       const float * u, const int32_t * sel, const float * wts, int T, int NU, float * y, float * codes,
                       int P);
+// y = W x at one input for Q3_K / Q4_K rows (false: not taken - another type or an unaligned x - nothing queued)
+bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y);
 // tab[idx[i]] = val[i]
 void table_set(void * st, const uint8_t ** tab, const int32_t * idx, const uint8_t * const * val, int n);
 
