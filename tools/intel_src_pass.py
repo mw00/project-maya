@@ -302,7 +302,7 @@ LINE_PATCH = {
          True),
     ),
     "src/hy4/hy4_tp.cpp": (   # (the CPU's features without compiler-rt: include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
-        (226, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
+        (241, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
          "::maya::sycl_compat::hy4::cpu_f16c_avx2()"),
     ),
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
