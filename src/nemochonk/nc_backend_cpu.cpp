@@ -48,7 +48,7 @@ class cpu_backend final : public backend {
         info_.experts_total = moe_layers * hp.n_expert;
         info_.experts_vram = 0;
         info_.experts_ram = info_.experts_total;
-        info_.embd_input = false;
+        info_.embd_input = true;
         info_.mtp = ref_.mtp_enabled();
         info_.description = strf("CPU, reference forward (nc_ref), %d threads, micro-batches of %u%s",
                                  info_.n_threads, opt.n_ubatch, info_.mtp ? "+MTP" : "");
@@ -98,18 +98,19 @@ class cpu_backend final : public backend {
     append_result append(int32_t seq, const seq_input & in, const append_options & opt) override {
         need(seq);
         if (in.n < 0) { throw error("append: a negative input count"); }
-        if (in.embd) { throw error("append: this backend reads tokens only"); }
-        if (in.n > 0 && !in.tokens) { throw error("append: no tokens"); }
-        if (in.pos) { throw error("append: explicit positions are not supported"); }
+        if (in.tokens && in.embd) { throw error("append: both tokens and embeddings given"); }
+        if (in.n > 0 && !in.tokens && !in.embd) { throw error("append: no tokens or embeddings"); }
         const int64_t len0 = ref_.seq_n_tokens(seq);
         if (len0 + in.n > opt_.n_ctx) {
             throw error(strf("append: the sequence would hold %lld inputs; the context holds %lld",
                              (long long) (len0 + in.n), (long long) opt_.n_ctx));
         }
-        for (int64_t i = 0; i < in.n; ++i) {
-            if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
-                throw error(strf("append: token %d is outside the vocabulary (0..%u)", in.tokens[i],
-                                 info_.n_vocab - 1));
+        if (in.tokens) {
+            for (int64_t i = 0; i < in.n; ++i) {
+                if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
+                    throw error(strf("append: token %d is outside the vocabulary (0..%u)", in.tokens[i],
+                                     info_.n_vocab - 1));
+                }
             }
         }
         int64_t prev = len0;
@@ -142,7 +143,8 @@ class cpu_backend final : public backend {
             ref_span sp;
             sp.seq = seq;
             sp.n = end - done;
-            sp.tokens = in.tokens + done;
+            sp.tokens = in.tokens ? (in.tokens + done) : nullptr;
+            sp.embd   = in.embd ? (in.embd + done * (int64_t) info_.n_embd) : nullptr;
             sp.logits = opt.logits == logits_mode::all ? ref_logits::all
                         : (opt.logits == logits_mode::last && last ? ref_logits::last : ref_logits::none);
             ref_output out;

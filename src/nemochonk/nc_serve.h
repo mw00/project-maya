@@ -143,15 +143,20 @@ struct serve_options {
     // request's MMI1 file, its rows are placed at the image tokens' positions, and the text after it goes on at the
     // position the picture moved to (mtmd's M-RoPE rule, nc_vision.h).
     std::shared_ptr<const mmproj> vision_proj;
-    int32_t vision_patch      = 0;  // INFO vision_patch: a side of the tower's patch grid
-    int32_t vision_merge      = 2;  // INFO vision_merge: the 2x2 spatial merge (a picture's sides are patch x merge)
-    int32_t vision_min_pixels = 0;  // INFO vision_min_pixels / vision_max_pixels: the tower's pixel budget
+    int32_t vision_patch      = 14;   // INFO vision_patch
+    int32_t vision_merge      = 2;    // INFO vision_merge
+    int32_t vision_max_size   = 1540; // INFO vision_max_size
+    int32_t vision_min_pixels = 0;
     int32_t vision_max_pixels = 0;
-    int32_t image_token       = -1;  // INFO image_token / image_start / image_end: what the prompt's ids hold
+    int32_t image_token       = 10;   // INFO image_token ([IMG])
+    int32_t image_break       = 12;   // INFO image_break ([IMG_BREAK])
     int32_t image_start       = -1;
-    int32_t image_end         = -1;
-    std::string vision_off;         // why a --mmproj this start was given leaves pictures off ("" : none was given)
-    int                       vision_threads = 0;  // the tower's threads (0: the backend's)
+    int32_t image_end         = 13;   // INFO image_end ([IMG_END])
+    std::string vision_off;           // why a --mmproj this start was given leaves pictures off
+    int         vision_threads = 0;   // CPU threads for vision tower (0: backend's)
+    int         vision_gpu     = -1;  // >= 0: run vision tower on demand on this GPU
+    std::vector<float> image_break_embd;  // token_embd row for image_break (spliced at row ends)
+    std::vector<float> image_end_embd;    // token_embd row for image_end (spliced at last row end)
 };
 
 // --- what nc_main decides at the start (here, where test_serve reaches it) -----------------------------------------

@@ -23,10 +23,11 @@ struct ref_options {
 };
 
 struct ref_span {
-    int32_t        seq    = 0;
-    int64_t        n      = 0;
+    int32_t         seq    = 0;
+    int64_t         n      = 0;
     const int32_t * tokens = nullptr;
-    ref_logits     logits = ref_logits::last;
+    const float *   embd   = nullptr;  // optional n rows of n_embd floats (in place of tokens)
+    ref_logits      logits = ref_logits::last;
 };
 
 struct ref_output {

@@ -607,6 +607,7 @@ __global__ void scale_y_cols_kernel(float * __restrict__ y, const float * __rest
 }
 #endif
 
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
 __global__ void quant_x_q8_indexed_kernel(const float * __restrict__ x, int x_stride,
                                           const int32_t * __restrict__ pair_ids, int n_pairs,
                                           int32_t * __restrict__ xq, float * __restrict__ xd, int n_in) {
@@ -633,6 +634,7 @@ __global__ void quant_x_q8_indexed_kernel(const float * __restrict__ x, int x_st
         xd[(size_t) t * nb + b] = d;
     }
 }
+#endif
 
 __global__ void gemv_mxfp4_kernel(const uint8_t * __restrict__ W, const float * __restrict__ x,
                                   float * __restrict__ y, int n_out, int n_in) {
@@ -1190,6 +1192,18 @@ __global__ void embed_f32_kernel(const float * __restrict__ row, float * __restr
                                  int n_streams) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_in; i += gridDim.x * blockDim.x) {
         for (int s = 0; s < n_streams; ++s) { streams[(size_t) s * n_in + i] = row[i]; }
+    }
+}
+
+__global__ void embed_f32_rows_kernel(const float * __restrict__ rows, float * __restrict__ streams, int n_in,
+                                      int n_streams) {
+    const int t = (int) blockIdx.y;
+    const float * row = rows + (size_t) t * (size_t) n_in;
+    float *       dst = streams + (size_t) t * (size_t) n_streams * (size_t) n_in;
+    for (int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; i < n_in;
+         i += (int) gridDim.x * (int) blockDim.x) {
+        const float val = row[i];
+        for (int s = 0; s < n_streams; ++s) { dst[(size_t) s * (size_t) n_in + (size_t) i] = val; }
     }
 }
 
@@ -4136,7 +4150,9 @@ class cuda_backend final : public backend {
             };
             std::vector<ProbeDev> probed;
             probed.reserve((size_t) visible);
+#if defined(MAYA_USE_HIP)
             bool any_discrete = false;
+#endif
             for (int i = 0; i < visible; ++i) {
                 cudaDeviceProp prop{};
                 NCCK(cudaGetDeviceProperties(&prop, i));
@@ -4146,7 +4162,9 @@ class cuda_backend final : public backend {
                 pd.arch = hip_arch_short(prop);
                 pd.integrated = query_device_integrated(i, prop);
                 pd.total_mem = (uint64_t) prop.totalGlobalMem;
+#if defined(MAYA_USE_HIP)
                 if (!pd.integrated) { any_discrete = true; }
+#endif
                 probed.push_back(std::move(pd));
             }
             if (!arch_filter.empty()) {
@@ -4427,6 +4445,8 @@ class cuda_backend final : public backend {
         const size_t buf_sz = (size_t) std::max<int64_t>({(int64_t) Fdense_, Fx_, (int64_t) k_ * L_, 1});
         const size_t q8_max_in = (size_t) std::max<int64_t>({2 * E_, H_ * Vd_, (int64_t) Fdense_, Fx_, L_,
                                                             (int64_t) std::max<uint32_t>(1, k_) * Fx_, 128});
+        int pre_hip_batch_max = kBatchMax;
+#if defined(MAYA_USE_HIP)
         const uint64_t per_tok_f =
             (uint64_t) (S_ * E_ + 7 * E_ + (int64_t) qkv_sz + hp.gdp_channels() + (int64_t) buf_sz +
                         3 * GdpV_ + std::max<int64_t>(G_, 1) + G_ * R_ + E_ + Ih_ * Id_ + 2 * Id_ + Ih_ +
@@ -4435,8 +4455,6 @@ class cuda_backend final : public backend {
                         (int64_t) (q8_max_in / 4u) + (int64_t) (q8_max_in / 32u) +
                         (int64_t) ((q8_max_in + 1u) / 2u) + 2);
         const uint64_t per_tok_b = per_tok_f * sizeof(float);
-        int pre_hip_batch_max = kBatchMax;
-#if defined(MAYA_USE_HIP)
         if (devs_.size() == 1 && !devs_[0].integrated && !use_vram_stage_) {
             const uint64_t headroom =
                 devs_[0].budget > gpu0_fixed + total_mand_est ? (devs_[0].budget - gpu0_fixed - total_mand_est) : 0;
@@ -6244,7 +6262,7 @@ class cuda_backend final : public backend {
         info_.experts_total = moe_layers * hp.n_expert;
         info_.experts_vram = exp_vram_cnt;
         info_.experts_ram = exp_helper_cnt + exp_ram_cnt;
-        info_.embd_input = false;
+        info_.embd_input = true;
         info_.mtp = mtp_;
         info_.verify_window = kVerifyWindow;
         info_.fast_greedy_argmax = true;
@@ -6513,18 +6531,19 @@ class cuda_backend final : public backend {
         need(seq);
         SeqGpu & st = *seqs_[(size_t) seq];
         if (in.n < 0) { throw error("append: a negative input count"); }
-        if (in.embd) { throw error("append: this backend reads tokens only"); }
-        if (in.n > 0 && !in.tokens) { throw error("append: no tokens"); }
-        if (in.pos) { throw error("append: explicit positions are not supported"); }
+        if (in.tokens && in.embd) { throw error("append: both tokens and embeddings given"); }
+        if (in.n > 0 && !in.tokens && !in.embd) { throw error("append: no tokens or embeddings"); }
         const int64_t len0 = st.len;
         if (in.n > 0 && len0 + in.n > n_ctx_) {
             throw error(strf_("append: the sequence would hold %lld inputs; the context holds %lld",
                               (long long) (len0 + in.n), (long long) n_ctx_));
         }
-        for (int64_t i = 0; i < in.n; ++i) {
-            if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
-                throw error(strf_("append: token %d is outside the vocabulary (0..%u)", in.tokens[i],
-                                  info_.n_vocab - 1));
+        if (in.tokens) {
+            for (int64_t i = 0; i < in.n; ++i) {
+                if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= info_.n_vocab) {
+                    throw error(strf_("append: token %d is outside the vocabulary (0..%u)", in.tokens[i],
+                                      info_.n_vocab - 1));
+                }
             }
         }
         int64_t prev = len0;
@@ -6570,12 +6589,14 @@ class cuda_backend final : public backend {
                     st.vw_len0 = len0;
                     st.vw_n    = in.n;
                 }
+                const int32_t * sub_tok  = in.tokens ? (in.tokens + cur) : nullptr;
+                const float *   sub_embd = in.embd ? (in.embd + cur * E_) : nullptr;
                 if (want_argmax && sub_mode != logits_mode::none) {
                     std::vector<int32_t> argmax_tmp;
-                    run_tokens_batch(st, in.tokens + cur, (int) tb, sub_mode, logits_tmp_, save_vw, &argmax_tmp);
+                    run_tokens_batch(st, sub_tok, sub_embd, (int) tb, sub_mode, logits_tmp_, save_vw, &argmax_tmp);
                     opt.argmax_out->insert(opt.argmax_out->end(), argmax_tmp.begin(), argmax_tmp.end());
                 } else {
-                    run_tokens_batch(st, in.tokens + cur, (int) tb, sub_mode, logits_tmp_, save_vw, nullptr);
+                    run_tokens_batch(st, sub_tok, sub_embd, (int) tb, sub_mode, logits_tmp_, save_vw, nullptr);
                     if (sub_mode != logits_mode::none && !logits_tmp_.empty()) {
                         rows_.insert(rows_.end(), logits_tmp_.begin(), logits_tmp_.end());
                     }
@@ -8824,33 +8845,37 @@ class cuda_backend final : public backend {
         }
     }
 
-    void run_mtp_batch(SeqGpu & st, const int32_t * tokens, const float * h_in, int T, bool want_h_out,
-                       float * h_out, bool want_logits) {
+    void run_mtp_batch(SeqGpu & st, const int32_t * tokens, const float * embd, const float * h_in, int T,
+                       bool want_h_out, float * h_out, bool want_logits) {
         if (T <= 0) { return; }
         DevCtx & d = devs_[0];
         Workspace & w = d.ws;
         const cudaStream_t st0 = (tp_ || mixed_helper_) ? d.stream : 0;
         cudaSetDevice(d.runtime);
-        for (int t = 0; t < T; ++t) {
-            const uint8_t * row_d = nullptr;
-            if (mtp_token_embd_on_host_) {
-                uint8_t * dst_r = w.embd_row_d + (size_t) t * mtp_token_embd_.rb;
-                const uint8_t * src_r = m_.token_embd->data + (size_t) tokens[t] * mtp_token_embd_.rb;
-                NCCK(cudaMemcpyAsync(dst_r, src_r, mtp_token_embd_.rb, cudaMemcpyHostToDevice, st0));
-                row_d = dst_r;
-            } else {
-                row_d = mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb;
-            }
-            if (mtp_token_embd_.type == T_Q8_0) {
-                embed_row_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, st0>>>(row_d, w.x + (size_t) t * E_, (int) E_);
-            } else if (mtp_token_embd_.type == T_BF16) {
-                const uint16_t * row = reinterpret_cast<const uint16_t *>(row_d);
-                embed_row_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
-            } else if (mtp_token_embd_.type == T_F32) {
-                const float * row = reinterpret_cast<const float *>(row_d);
-                embed_row_f32_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
-            } else {
-                throw error("cuda backend: mtp_token_embd type is not supported");
+        if (embd) {
+            NCCK(cudaMemcpyAsync(w.x, embd, (size_t) T * (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice, st0));
+        } else {
+            for (int t = 0; t < T; ++t) {
+                const uint8_t * row_d = nullptr;
+                if (mtp_token_embd_on_host_) {
+                    uint8_t * dst_r = w.embd_row_d + (size_t) t * mtp_token_embd_.rb;
+                    const uint8_t * src_r = m_.token_embd->data + (size_t) tokens[t] * mtp_token_embd_.rb;
+                    NCCK(cudaMemcpyAsync(dst_r, src_r, mtp_token_embd_.rb, cudaMemcpyHostToDevice, st0));
+                    row_d = dst_r;
+                } else {
+                    row_d = mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb;
+                }
+                if (mtp_token_embd_.type == T_Q8_0) {
+                    embed_row_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, st0>>>(row_d, w.x + (size_t) t * E_, (int) E_);
+                } else if (mtp_token_embd_.type == T_BF16) {
+                    const uint16_t * row = reinterpret_cast<const uint16_t *>(row_d);
+                    embed_row_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
+                } else if (mtp_token_embd_.type == T_F32) {
+                    const float * row = reinterpret_cast<const float *>(row_d);
+                    embed_row_f32_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
+                } else {
+                    throw error("cuda backend: mtp_token_embd type is not supported");
+                }
             }
         }
         NCCK(cudaGetLastError());
@@ -8929,7 +8954,7 @@ class cuda_backend final : public backend {
 
     void run_mtp_step(SeqGpu & st, int32_t token, const float * h_in, bool want_h_out, float * h_out,
                       bool want_logits) {
-        run_mtp_batch(st, &token, h_in, 1, want_h_out, h_out, want_logits);
+        run_mtp_batch(st, &token, nullptr, h_in, 1, want_h_out, h_out, want_logits);
     }
 
     void compute_logits_argmax(const float * logits_d, int32_t & best_id, cudaStream_t st = 0) {
@@ -9154,7 +9179,7 @@ class cuda_backend final : public backend {
         launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) fx_loc, w.ffn_out, (int) E_, T, false, st);
     }
 
-    void run_tokens_batch_tp_impl(SeqGpu & st, const int32_t * tokens, int64_t pos0, int T,
+    void run_tokens_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
                                   logits_mode lmode, bool want_argmax, bool save_vw,
                                   bool use_sel, bool use_d_pos0) {
         const TpReducePtrs rptrs = tp_reduce_ptrs();
@@ -9167,7 +9192,12 @@ class cuda_backend final : public backend {
         {
             DevCtx & d0 = devs_[0];
             cudaSetDevice(d0.runtime);
-            if (use_d_pos0) {
+            if (embd) {
+                NCCK(cudaMemcpyAsync(d0.ws.x, embd, (size_t) T * (size_t) E_ * sizeof(float),
+                                     cudaMemcpyHostToDevice, d0.stream));
+                embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, d0.stream>>>(
+                    d0.ws.x, d0.ws.streams, (int) E_, (int) S_);
+            } else if (use_d_pos0) {
                 if (token_embd_.type == T_Q8_0) {
                     embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
@@ -9348,7 +9378,7 @@ class cuda_backend final : public backend {
         }
     }
 
-    void run_tokens_batch_tp(SeqGpu & st, const int32_t * tokens, int T, logits_mode lmode,
+    void run_tokens_batch_tp(SeqGpu & st, const int32_t * tokens, const float * embd, int T, logits_mode lmode,
                              std::vector<float> & logits_out, bool save_vw,
                              std::vector<int32_t> * argmax_out) {
         const int64_t pos0 = st.len;
@@ -9369,7 +9399,7 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && (T <= kVerifyWindow) &&
+        const bool can_graph = graph_on && (embd == nullptr) && (T <= kVerifyWindow) &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
 #endif
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
@@ -9386,7 +9416,7 @@ class cuda_backend final : public backend {
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaStreamBeginCapture(devs_[(size_t) di].stream, cudaStreamCaptureModeRelaxed));
                 }
-                run_tokens_batch_tp_impl(st, tokens, pos0, T, lmode, want_argmax, save_vw,
+                run_tokens_batch_tp_impl(st, tokens, nullptr, pos0, T, lmode, want_argmax, save_vw,
                                          use_sel != 0, /*use_d_pos0=*/true);
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
@@ -9414,7 +9444,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
             }
         } else {
-            run_tokens_batch_tp_impl(st, tokens, pos0, T, lmode, want_argmax, save_vw,
+            run_tokens_batch_tp_impl(st, tokens, embd, pos0, T, lmode, want_argmax, save_vw,
                                      use_sel != 0, /*use_d_pos0=*/false);
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
@@ -9525,7 +9555,8 @@ class cuda_backend final : public backend {
                 if (T > 1) {
                     NCCK(cudaMemcpyAsync(d0.ws.streams, d0.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d0.stream));
-                    run_mtp_batch(st, tokens + 1, d0.ws.streams, T - 1, false, nullptr, false);
+                    run_mtp_batch(st, tokens ? tokens + 1 : nullptr, embd ? embd + E_ : nullptr,
+                                  d0.ws.streams, T - 1, false, nullptr, false);
                 }
             } else {
                 NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float),
@@ -9534,17 +9565,17 @@ class cuda_backend final : public backend {
                     NCCK(cudaMemcpyAsync(d0.ws.streams + E_, d0.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d0.stream));
                 }
-                run_mtp_batch(st, tokens, d0.ws.streams, T, false, nullptr, false);
+                run_mtp_batch(st, tokens, embd, d0.ws.streams, T, false, nullptr, false);
             }
         }
     }
 
-    void run_tokens_batch(SeqGpu & st, const int32_t * tokens, int T, logits_mode lmode,
+    void run_tokens_batch(SeqGpu & st, const int32_t * tokens, const float * embd, int T, logits_mode lmode,
                           std::vector<float> & logits_out, bool save_vw,
                           std::vector<int32_t> * argmax_out) {
         if (T <= 0) { return; }
         if (tp_) {
-            run_tokens_batch_tp(st, tokens, T, lmode, logits_out, save_vw, argmax_out);
+            run_tokens_batch_tp(st, tokens, embd, T, lmode, logits_out, save_vw, argmax_out);
             return;
         }
         const int64_t pos0 = st.len;
@@ -9559,27 +9590,34 @@ class cuda_backend final : public backend {
         {
             DevCtx & d = devs_[0];
             cudaSetDevice(d.runtime);
-            for (int t = 0; t < T; ++t) {
-                float * dst = d.ws.streams + (size_t) t * S_ * E_;
-                const uint8_t * row_d = nullptr;
-                if (token_embd_on_host_) {
-                    uint8_t * dst_r = d.ws.embd_row_d + (size_t) t * token_embd_.rb;
-                    const uint8_t * src_r = m_.token_embd->data + (size_t) tokens[t] * token_embd_.rb;
-                    NCCK(cudaMemcpyAsync(dst_r, src_r, token_embd_.rb, cudaMemcpyHostToDevice, 0));
-                    row_d = dst_r;
-                } else {
-                    row_d = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
-                }
-                if (token_embd_.type == T_Q8_0) {
-                    embed_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, st0>>>(row_d, dst, (int) E_, (int) S_);
-                } else if (token_embd_.type == T_BF16) {
-                    const uint16_t * row = reinterpret_cast<const uint16_t *>(row_d);
-                    embed_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, dst, (int) E_, (int) S_);
-                } else if (token_embd_.type == T_F32) {
-                    const float * row = reinterpret_cast<const float *>(row_d);
-                    embed_f32_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, dst, (int) E_, (int) S_);
-                } else {
-                    throw error("cuda backend: token_embd type is not supported");
+            if (embd) {
+                NCCK(cudaMemcpyAsync(d.ws.x, embd, (size_t) T * (size_t) E_ * sizeof(float),
+                                     cudaMemcpyHostToDevice, st0));
+                embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    d.ws.x, d.ws.streams, (int) E_, (int) S_);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    float * dst = d.ws.streams + (size_t) t * S_ * E_;
+                    const uint8_t * row_d = nullptr;
+                    if (token_embd_on_host_) {
+                        uint8_t * dst_r = d.ws.embd_row_d + (size_t) t * token_embd_.rb;
+                        const uint8_t * src_r = m_.token_embd->data + (size_t) tokens[t] * token_embd_.rb;
+                        NCCK(cudaMemcpyAsync(dst_r, src_r, token_embd_.rb, cudaMemcpyHostToDevice, st0));
+                        row_d = dst_r;
+                    } else {
+                        row_d = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
+                    }
+                    if (token_embd_.type == T_Q8_0) {
+                        embed_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, st0>>>(row_d, dst, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_BF16) {
+                        const uint16_t * row = reinterpret_cast<const uint16_t *>(row_d);
+                        embed_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, dst, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_F32) {
+                        const float * row = reinterpret_cast<const float *>(row_d);
+                        embed_f32_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, dst, (int) E_, (int) S_);
+                    } else {
+                        throw error("cuda backend: token_embd type is not supported");
+                    }
                 }
             }
             NCCK(cudaGetLastError());
@@ -9665,7 +9703,8 @@ class cuda_backend final : public backend {
                         // so copy hidden[0..T-2] to d.ws.streams first as safe h_in storage.
                         NCCK(cudaMemcpyAsync(d.ws.streams, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, st0));
-                        run_mtp_batch(st, tokens + 1, d.ws.streams, T - 1, false, nullptr, false);
+                        run_mtp_batch(st, tokens ? tokens + 1 : nullptr, embd ? embd + E_ : nullptr,
+                                      d.ws.streams, T - 1, false, nullptr, false);
                     }
                 } else {
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
@@ -9673,7 +9712,7 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemcpyAsync(d.ws.streams + E_, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, st0));
                     }
-                    run_mtp_batch(st, tokens, d.ws.streams, T, false, nullptr, false);
+                    run_mtp_batch(st, tokens, embd, d.ws.streams, T, false, nullptr, false);
                 }
             }
             if (mixed_helper_) {
