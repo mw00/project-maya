@@ -1273,6 +1273,44 @@ __device__ __forceinline__ void fa_load_half(uint16_t* Ts, const uint16_t* src, 
     }
 }
 
+// ... from an int8 cache (IK2_KV=i8; Turing's one-buffer layouts): 8 codes a thread, times their group's scale, into
+// the FP16 tile as it is loaded (the same tile as an FP16 cache's: the kernel then reads it as one)
+__device__ __forceinline__ uint4 fa_i8x8_h8(const int8_t* base, size_t off) {
+    const uint2 w = __ldg((const uint2*) (base + off));
+    const __half2 sc = __float2half2_rn(i8_scale(base, off));
+    __half2 a, b, c, d;
+    i8x4_h4(w.x, a, b);
+    i8x4_h4(w.y, c, d);
+    return make_uint4(h2_u32(__hmul2(a, sc)), h2_u32(__hmul2(b, sc)), h2_u32(__hmul2(c, sc)), h2_u32(__hmul2(d, sc)));
+}
+template <int NT>
+__device__ __forceinline__ void fa_load_tile(uint16_t* Ks, uint16_t* Vs, const int8_t* kc, const int8_t* vc,
+                                             int kv_cap, int KD, int g, int kt, int k_end, int tid) {
+#pragma unroll
+    for (int it = 0; it < (kFaBN * kFaD / 8) / NT; ++it) {
+        const int c = it * NT + tid, row = c >> 4, col = (c & 15) * 8;
+        const int kp = kt + row;
+        const bool ok = kp < k_end;
+        const int pr = ok ? (kv_cap > 0 ? kp % kv_cap : kp) : 0;
+        const size_t off = (size_t) pr * KD + (size_t) g * kFaD + col;
+        *(uint4*) (Ks + row * kFaLd + col) = ok ? fa_i8x8_h8(kc, off) : make_uint4(0, 0, 0, 0);
+        *(uint4*) (Vs + row * kFaLd + col) = ok ? fa_i8x8_h8(vc, off) : make_uint4(0, 0, 0, 0);
+    }
+}
+template <int NT, int BN>
+__device__ __forceinline__ void fa_load_half(uint16_t* Ts, const int8_t* src, int kv_cap, int KD, int g, int kt,
+                                             int k_end, int tid) {
+#pragma unroll
+    for (int it = 0; it < (BN * kFaD / 8) / NT; ++it) {
+        const int c = it * NT + tid, row = c >> 4, col = (c & 15) * 8;
+        const int kp = kt + row;
+        const bool ok = kp < k_end;
+        const int pr = ok ? (kv_cap > 0 ? kp % kv_cap : kp) : 0;
+        *(uint4*) (Ts + row * kFaLd + col) =
+            ok ? fa_i8x8_h8(src, (size_t) pr * KD + (size_t) g * kFaD + col) : make_uint4(0, 0, 0, 0);
+    }
+}
+
 // ... from an FP8 (E4M3) cache: the tile's bytes are copied as they are (cp.async, a tile ahead, as the FP16 tile)
 // and turned into FP16 in shared memory once they have arrived.  (Turning them as they were loaded had every load
 // wait for its bytes - a branch between it and the next - and the kernel ran at a sixth of the memory's speed.)
@@ -1445,7 +1483,8 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
     MAYA_SHARED_DYN(__align__(16) uint16_t, fa_sm);
     constexpr int kBN = TV ? kFaBNv : kFaBN;       // (TV: 32-key tiles, 19 KB a block - two blocks an SM on Turing)
     constexpr int kBld = TV ? kFaBNv + 8 : kFaBld;
-    constexpr bool F8 = sizeof(KVT) == 1;        // (FP8: one FP16 tile, and the bytes of two [2][kFaRaw] after it)
+    constexpr bool F8 = sizeof(KVT) == 1 && !std::is_same_v<KVT, int8_t>;   // (FP8: one FP16 tile, and the bytes of two [2][kFaRaw] after it)
+    static_assert(!std::is_same_v<KVT, int8_t> || TU, "the int8 cache's flash attention: Turing's layouts only");
     uint16_t* Ks = fa_sm;                        // [2][kBN][kFaLd]
     uint16_t* Vs = TV ? fa_sm : fa_sm + (F8 || TU ? 1 : 2) * kBN * kFaLd;   // [2][kBN][kFaLd] ([1] on Turing; TV: V over K)
     uint8_t* Rs = (uint8_t*) (fa_sm + 2 * kBN * kFaLd);
@@ -8403,8 +8442,8 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
                     int D, int Tq, int qpos0, float qk_scale, float v_inv_scale, const float* bias, int extent,
                     int window, const float* sink, float* out, int o_ld, float* scratch, size_t scratch_floats,
                     int n_split, cudaStream_t s) {
-    if (g_kv_i8) {
-        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_flash_fp8 not covered (IK2_KV=fp8)\n");
+    if (g_kv_i8 && arch_class() >= 80) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_flash_fp8 only on Turing so far (IK2_KV=fp8)\n");
         std::abort();
     }
     if (Tq <= 0) return;
@@ -8416,6 +8455,21 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
     n_split = std::max(1, std::min<int>(n_split, (int) (scratch_floats / per_split)));
     float* o_part = scratch;
     float2* ml_part = (float2*) (scratch + (size_t) n_split * Tq * H * kFaD);
+    if (g_kv_i8) {   // (Turing: the int8 tiles made FP16 as they are loaded - IK2_FLASH_TV=0: one block an SM)
+        static const bool tv = !(getenv("IK2_FLASH_TV") && std::atoi(getenv("IK2_FLASH_TV")) == 0);
+        if (tv)
+            attn_flash_launch<kFaNW, false, int8_t, true, true>(q16, q_ld, (const int8_t*) kc, (const int8_t*) vc, kv_cap,
+                                                                H, KV, Tq, qpos0, qk_scale, bias, extent, window,
+                                                                n_split, o_part, ml_part, s);
+        else
+            attn_flash_launch<kFaNW, false, int8_t, true>(q16, q_ld, (const int8_t*) kc, (const int8_t*) vc, kv_cap, H,
+                                                          KV, Tq, qpos0, qk_scale, bias, extent, window, n_split,
+                                                          o_part, ml_part, s);
+        MAYA_LAUNCH(dim3((unsigned) Tq, (unsigned) H), kFaD, s, attn_flash_combine_kernel)(o_part, ml_part, n_split, Tq,
+                                                                                     H, sink, out, o_ld, v_inv_scale);
+        check("attn_flash_combine");
+        return;
+    }
     attn_flash_launch<kFaNW, false, uint8_t>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent, window,
                                              n_split, o_part, ml_part, s);
     MAYA_LAUNCH(dim3((unsigned) Tq, (unsigned) H), kFaD, s, attn_flash_combine_kernel)(o_part, ml_part, n_split, Tq, H, sink,

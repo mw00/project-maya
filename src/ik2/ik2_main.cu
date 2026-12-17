@@ -2581,7 +2581,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         }
         if (pa70) {
         } else
-        if (g_flash && !(g_flash_tu && g_kv_fp8) && c.D == 128 && W.relb && extent <= W.relb_ext) {
+        if (g_flash && !(g_flash_tu && g_kv_fp8 && !k::kv_i8()) && c.D == 128 && W.relb && extent <= W.relb_ext) {
             if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
             for (int ts = 0; ts < T; ts += Work::kRelbRows) {
                 const int Tq = std::min(Work::kRelbRows, T - ts);
