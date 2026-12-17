@@ -1904,6 +1904,9 @@ struct Work {
     // blocks it added after its first, then its final stream); a layer's four messages (q's, k's, v's, the MoE's);
     // its three attention inputs before the messages.
     float *lp_pre = nullptr, *lp_bank = nullptr, *lp_msg = nullptr, *lp_in = nullptr;
+    // a looped core in a layer-major pass (forward_prefill_sup, T_sup tokens): the stream kept, the bank, the messages
+    // [4][T][C] and a sub-chunk's of them [4][512][C] (null where the passes are off)
+    float *lp_pre_s = nullptr, *lp_bank_s = nullptr, *lp_msg_s = nullptr, *lp_sub = nullptr;
     float* lp_msg_all = nullptr;   // a token's messages of a pass, every core layer's ([n_core][4][C]): one launch a pass
     float* lp_g = nullptr;   // the message gates' scratch [3][Tm][2 rank + 2]
     float *lp_a = nullptr, *lp_f = nullptr;   // ... of a chunk's: [3][Tm][rank] and [2][Tm][C]
@@ -8549,6 +8552,11 @@ void wl_init(Model& M) {
         add("lp_msg", W.lp_msg, 4 * Tm * row, 4 * R * row);
         add("lp_in", W.lp_in, 3 * Tm * row, 3 * R * row);
         add("lp_f", W.lp_f, 2 * Tm * row, 2 * R * row);
+        if (W.lp_msg_s) {   // (the layer-major passes' state: nothing a token reads)
+            add("lp_pre_s", W.lp_pre_s, Tb * row, 0);
+            add("lp_bank_s", W.lp_bank_s, (size_t) ((c.core1 - c.core0) / c.block) * Tb * row, 0);
+            add("lp_msg_s", W.lp_msg_s, 4 * Tb * row, 0);
+        }
     }
     // (the attention's scores: a token's over the whole context, the first term of lg_cap)
     add("lg", W.lg, W.lg_cap * 4, ((size_t) 8 * c.H * (size_t) W.ctx + (size_t) 8 * c.H * 128 * 130) * 4);
@@ -12856,7 +12864,11 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     // (enough tokens that a layer uses most of its experts; below, the misses copied after the routing cost less than
     // prefetching experts that turn out unused - a 119-token turn took 3.4 s with 2E, 1.9 s without)
     const bool pf = (size_t) T * c.K >= (size_t) 8 * c.E;
-    EC.scan = pf && !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
+    const bool looped = c.n_pass > 1;
+    if (looped && !W.lp_msg_s) die("forward_prefill_sup: a looped model without its pass state");
+    // (not for a looped model: a pass comes back to the core's layers, and evicting its own experts first could take a
+    //  slot a revisit has just been given as a hit - merbanan/Strata measured KL 0.48 against forward()'s chunks)
+    EC.scan = pf && !looped && !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
     if (dual()) dev_cache(1).scan = EC.scan;
     // (under EP each GPU prefetches the experts it owns, by GPU 0's picks so far)
     // One layer ahead: two or three layers in flight cost more than they hide - their slots squeeze the cache (2x RTX
@@ -13073,12 +13085,40 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     bool prev_deferred = false;
     int prev_l = -1;
 #endif
-    for (int vis = 0; vis < c.n_visit; ++vis) {   // (no loop here: a looped model's prompts go through forward())
+    int nb_pre = 0, n_bank = 0;
+    const size_t TC = (size_t) T * C;
+    for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
         g_pf.start();
+        // a looped core (as forward()): its first pass keeps the stream it is given; a later pass starts again from it
+        // and reads the pass before through messages, from that pass's bank (its blocks after the first, its stream)
+        const float* msg = nullptr;
+        if (looped && l == c.core0) {
+            if (M.V[vis].pass == 0) {
+                nb_pre = nb;
+                CU(cudaMemcpyAsync(W.lp_pre_s, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+            } else {
+                n_bank = 0;
+                for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
+                    CU(cudaMemcpyAsync(W.lp_bank_s + (size_t) n_bank * TC, W.blocks + (size_t) i * W.blk_ld * C, TC * 4,
+                                       cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(W.lp_bank_s + (size_t) n_bank * TC, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+                ++n_bank;
+                CU(cudaMemcpyAsync(W.h, W.lp_pre_s, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+                nb = nb_pre;
+            }
+        }
+        if (looped && M.V[vis].pass > 0) {
+            k::ResStates st{};
+            for (int i = 0; i < n_bank; ++i) st.st[i] = W.lp_bank_s + (size_t) i * TC;
+            k::attn_res(st, n_bank, Ly.lp_query, 2, T, C, 1e-6f, W.lp_msg_s, g_s);
+            k::attn_res(st, n_bank, Ly.lp_query + (size_t) 2 * C, 2, T, C, 1e-6f, W.lp_msg_s + 2 * TC, g_s);
+            msg = W.lp_msg_s;
+        }
 #ifdef MAYA_USE_HIP
         if (pipe_pf1) {
+            if (looped) die("forward_prefill_sup: AMD's pipelined pass without the loop");
             Pf1& P = g_pf1;
             const int tap = taps ? draft_tap(c, l, vis) : -1;
             const int nb_next = nb + (l % c.block == 0 ? 1 : 0);
@@ -13214,11 +13254,30 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         }
         for (int off = 0; off < T; off += sub_chunk) {
             const int ts = std::min(sub_chunk, T - off);
+            const float* msg_s = nullptr;
+            if (msg) {   // (the sub-chunk's messages, [4][ts][C] as run_layer_attn reads them)
+                for (int j = 0; j < 4; ++j)
+                    CU(cudaMemcpyAsync(W.lp_sub + (size_t) j * ts * C, msg + j * TC + (size_t) off * C,
+                                       (size_t) ts * C * 4, cudaMemcpyDeviceToDevice, g_s));
+                msg_s = W.lp_sub;
+            }
             run_layer_attn(M, Ly, l, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
-                           W.r + (size_t) off * C, W);
+                           W.r + (size_t) off * C, W, msg_s);
         }
         if (l % c.block == 0) ++nb;
-        {
+        if (msg) {   // the MoE's input gated by its message before the norm
+            k::ResStates st{};
+            for (int i = 0; i < nb; ++i) st.st[i] = W.blocks + (size_t) i * W.blk_ld * C;
+            st.st[nb] = W.r;
+            k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.tmp, g_s);
+            for (int off = 0; off < T; off += sub_chunk) {
+                const int ts = std::min(sub_chunk, T - off);
+                float* xo = W.tmp + (size_t) off * C;
+                const k::LoopGate gt{xo, msg + 3 * TC + (size_t) off * C, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], xo};
+                loop_gates_chunk(W, &gt, 1, ts, C, c.rank, 1e-6f);
+            }
+            k::rms_f16(W.tmp, Ly.ffn_norm, T, C, c.eps, W.xq16_sup, W.tmp, g_s);
+        } else {
             k::ResStates st{};
             for (int i = 0; i < nb; ++i) st.st[i] = W.blocks + (size_t) i * W.blk_ld * C;
             st.st[nb] = W.r;
@@ -13245,7 +13304,8 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
             std::fwrite(top_h, 4, S, g_trace);
         }
         run_prefill_moe(M, Ly, l, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp);
-        if (pf) prefetch(l + depth, depth);
+        // (the next visit's layer - a looped core comes back to its first layer)
+        if (pf && vis + depth < c.n_visit) prefetch(M.V[vis + depth].l, depth);
         g_pf.lap(g_pf.rest);
     }
 #ifdef MAYA_USE_HIP
@@ -16187,6 +16247,12 @@ int main(int argc, char** argv) {
             if (W.T_sup > 0 && dump.empty()) W.Tm = std::min(W.Tm, 512);
         }
 #endif
+        // a looped model on one GPU (Inkling-2-Mini): layer-major passes too - each visit's experts streamed and decoded
+        // once a pass instead of once a chunk (merbanan/Strata's a2034c67e); their buffers lent to the decode's experts
+        // between prompts (work lending).  IK2_LOOP_SUP=0: off; IK2_SUP=N: the pass size (4096)
+        if (W.T_sup == 0 && c.n_pass > 1 && n_gpu == 1 && draft_path.empty() && !g_fast_want &&
+            !(getenv("IK2_LOOP_SUP") && !std::atoi(getenv("IK2_LOOP_SUP"))))
+            W.T_sup = std::min(ctx, std::max((int) W.Tm, getenv("IK2_SUP") ? std::atoi(getenv("IK2_SUP")) : 4096));
         // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
         if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
         if (W.T_sup > 0)
@@ -16211,6 +16277,12 @@ int main(int argc, char** argv) {
     W.blocks = dalloc<float>((size_t) (c.n_layer / c.block + 1) * T_buf * C);
     W.x16 = dalloc<uint16_t>(Tm * std::max(C, HD)), W.xk16 = dalloc<uint16_t>(Tm * C), W.xv16 = dalloc<uint16_t>(Tm * C);
     if (W.T_sup > 0 || dual()) W.xq16_sup = dalloc<uint16_t>(T_buf * C);
+    if (W.T_sup > 0 && c.n_pass > 1) {   // (a looped core's pass state: Work::lp_pre_s)
+        W.lp_pre_s = dalloc<float>(T_buf * C);
+        W.lp_bank_s = dalloc<float>((size_t) ((c.core1 - c.core0) / c.block) * T_buf * C);
+        W.lp_msg_s = dalloc<float>(4 * T_buf * C);
+        W.lp_sub = dalloc<float>((size_t) 4 * std::min<size_t>(Tm, 512) * C);
+    }
     if (!getenv("IK2_RELB") || std::atoi(getenv("IK2_RELB"))) {
         W.relb_ext = std::max(c.extent, c.extent_swa);
         W.relb = dalloc<float>((size_t) Work::kRelbRows * c.H * W.relb_ext);
