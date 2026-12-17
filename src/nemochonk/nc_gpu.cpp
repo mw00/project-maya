@@ -65,6 +65,7 @@ enum { ph_embed, ph_hc, ph_gdp, ph_attn, ph_dense, ph_route, ph_upload, ph_exper
 const char * const k_ph_name[ph_n] = {"embed", "hc", "gdp", "attn", "dense", "route", "upload", "experts", "shared",
                                       "head", "exp-up", "gdp-mm", "gdp-conv", "gdp-scan"};
 
+constexpr int64_t k_lend_margin = 4096;     // a lent slot is free again when its sequence is this much shorter
 constexpr int64_t k_chunk_def = 1024;      // inputs per step at most (NC_CHUNK)
 constexpr int64_t k_isc_floats = 16 << 20;  // the indexer's score rows (64 MiB): the attention's input blocks fit it
 constexpr int64_t k_score_floats = 32 << 20;  // the attention score buffer (128 MiB)
@@ -82,6 +83,7 @@ struct dev_recr {
 };
 struct dev_seq {
     int64_t               n = 0;
+    int                   kvset = -1;  // its K/V buffers: kv_sets_[kvset]
     std::vector<dev_attn> attn;
     std::vector<dev_recr> recr;
 };
@@ -134,7 +136,9 @@ class gpu_backend final : public q4::backend {
                 per_input_ += 2ull * hp_.head_dim + hp_.idx_dim + 3 * 4;
             }
         }
-        const uint64_t seq_bytes = (fixed_ + per_input_ * (uint64_t) o.n_ctx) * (uint64_t) o.n_seq_max;
+        alloc_kv_sets();
+        const uint64_t seq_bytes = fixed_ * (uint64_t) o.n_seq_max;  // (the K/V sets: made above)
+        const uint64_t kv_bytes = per_input_ * (uint64_t) o.n_ctx * (uint64_t) o.n_seq_max;
         const uint64_t rp_bytes = fixed_ * (uint64_t) o.n_rp_max;
         const q4_dev_info d2 = ops_->info(0);
         const uint64_t reserve = o.vram_reserve;
@@ -150,19 +154,22 @@ class gpu_backend final : public q4::backend {
             n_slots = std::min<uint64_t>(n_slots, (uint64_t) std::max<int64_t>(o.max_slots, hp_.n_expert));
         }
         alloc_slots((int64_t) n_slots);
-        vb_kv_ = seq_bytes + rp_bytes;
+        vb_kv_ = kv_bytes + seq_bytes + rp_bytes;
         vb_pool_ = n_slots * slot_bytes_;
         if (direct_) {
             init_table();
+            plan_lending();
         }
-        info_.experts_vram = (uint64_t) n_slots_;
+        info_.experts_vram = (uint64_t) slots_total();
         info_.experts_ram = 0;
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         info_.description = strf("%s %s, dense weights %.2f GiB in VRAM, %lld of %llu experts cached (%.2f GiB), "
-                                 "%s uploads, %s products, FP32 activations, %.1f s to load",
+                                 "%s uploads, %s products, FP32 activations, %.1f s to load; %lld more in the K/V's unused tail "
+                                 "(%.2f GiB, lent until a conversation needs it)",
                                  di.backend.c_str(), di.name.c_str(), dense_dev_ / 1073741824.0, (long long) n_slots_,
                                  (unsigned long long) info_.experts_total, n_slots * slot_bytes_ / 1073741824.0,
-                                 direct_ ? "direct" : "staged", fast_ ? "fast" : "canonical", secs);
+                                 direct_ ? "direct" : "staged", fast_ ? "fast" : "canonical", secs,
+                                 (long long) lent_ptr_.size(), lent_ptr_.size() * slot_bytes_ / 1073741824.0);
     }
 
     ~gpu_backend() override {
@@ -202,11 +209,12 @@ class gpu_backend final : public q4::backend {
         const q4_dev_info d = ops_->info(0);
         return strf("VRAM dev=%d pci=%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=0 act=%llu drafter=0 window=0 "
                     "pool=%llu helper=0 tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=%lld ctx=%lld "
-                    "layers=0-%u",
+                    "kv_lent=%llu kv_lent_slots=%lld layers=0-%u",
                     o_.device, kg::pci_id(o_.device).c_str(), (unsigned long long) d.mem_total,
                     (unsigned long long) d.mem_free, (unsigned long long) vb_weights_, (unsigned long long) vb_kv_,
                     (unsigned long long) vb_act_, (unsigned long long) vb_pool_, (long long) n_slots_,
-                    (long long) o_.n_ctx, hp_.n_layer - 1);
+                    (long long) o_.n_ctx, (unsigned long long) (lent_ptr_.size() * slot_bytes_),
+                    (long long) lent_ptr_.size(), hp_.n_layer - 1);
     }
     q4::backend_memory memory() const override {
         q4::backend_memory r;
@@ -237,15 +245,20 @@ class gpu_backend final : public q4::backend {
         for (uint32_t il = 0; il < hp_.n_layer; ++il) {
             if (hp_.is_recr(il)) {
                 s.recr[il] = new_recr();
-            } else {
-                dev_attn & a = s.attn[il];
-                a.k = (int8_t *) ops_->alloc(0, (uint64_t) o_.n_ctx * hp_.head_dim, q4_mem::device);
-                a.v = (int8_t *) ops_->alloc(0, (uint64_t) o_.n_ctx * hp_.head_dim, q4_mem::device);
-                a.ik = (int8_t *) ops_->alloc(0, (uint64_t) o_.n_ctx * hp_.idx_dim, q4_mem::device);
-                a.ks = (float *) ops_->alloc(0, 4ull * o_.n_ctx, q4_mem::device);
-                a.vs = (float *) ops_->alloc(0, 4ull * o_.n_ctx, q4_mem::device);
-                a.iks = (float *) ops_->alloc(0, 4ull * o_.n_ctx, q4_mem::device);
             }
+        }
+        // a free K/V set (made at the start: lent to experts while its tail is unused)
+        for (size_t q = 0; q < kv_owner_.size(); ++q) {
+            if (kv_owner_[q] < 0) {
+                kv_owner_[q] = id;
+                s.kvset = (int) q;
+                s.attn = kv_sets_[q];
+                break;
+            }
+        }
+        if (s.kvset < 0) {
+            seqs_.erase(id);
+            throw error("no K/V set free for another sequence");
         }
         clear(s);
         return id;
@@ -264,6 +277,7 @@ class gpu_backend final : public q4::backend {
         }
         const dev_seq & a = at(src);
         dev_seq & b = at(dst);
+        reclaim(b.kvset, a.n);
         for (uint32_t il = 0; il < hp_.n_layer; ++il) {
             if (hp_.is_recr(il)) {
                 copy_recr(a.recr[il], b.recr[il]);
@@ -634,6 +648,7 @@ class gpu_backend final : public q4::backend {
         for (float & v : score_) {
             v *= 0.995f;
         }
+        revive();
         const int budget = T_dev > 0 ? adapt_ : adapt_pp_;
         std::vector<int64_t> cand;
         for (size_t k = 0; k < used_step_.size(); ++k) {
@@ -664,9 +679,9 @@ class gpu_backend final : public q4::backend {
                 free_slots_.pop_back();
             } else {
                 float best = INFINITY;
-                for (int64_t i = 0; i < n_slots_; ++i) {
+                for (int64_t i = 0; i < slots_total(); ++i) {
                     const int64_t k2 = slot_key_[(size_t) i];
-                    if (used_step_[(size_t) k2] != step_ && score_[(size_t) k2] < best) {
+                    if (k2 >= 0 && used_step_[(size_t) k2] != step_ && score_[(size_t) k2] < best) {
                         best = score_[(size_t) k2];
                         sl = (int32_t) i;
                     }
@@ -682,7 +697,7 @@ class gpu_backend final : public q4::backend {
             const uint32_t il = (uint32_t) (key / NE);
             const int32_t e = (int32_t) (key % NE);
             const dlayer & d = dl_[il];
-            uint8_t * dst = slots_ + (uint64_t) sl * slot_bytes_;
+            uint8_t * dst = slot_ptr(sl);
             kg::copy_h2d(st_, dst, d.up_exps->data + (uint64_t) e * up_bytes(il), up_bytes(il));
             kg::copy_h2d(st_, dst + max_up_bytes_, d.down_exps->data + (uint64_t) e * down_bytes(il), down_bytes(il));
             slot_key_[(size_t) sl] = key;
@@ -874,17 +889,153 @@ class gpu_backend final : public q4::backend {
     }
     void free_seq(dev_seq & s) {
         free_recr(s.recr);
-        for (auto & a : s.attn) {
-            if (a.k) {
-                ops_->release(0, a.k, q4_mem::device);
-                ops_->release(0, a.v, q4_mem::device);
-                ops_->release(0, a.ik, q4_mem::device);
-                ops_->release(0, a.ks, q4_mem::device);
-                ops_->release(0, a.vs, q4_mem::device);
-                ops_->release(0, a.iks, q4_mem::device);
-            }
+        if (s.kvset >= 0) {
+            kv_owner_[(size_t) s.kvset] = -1;  // (its buffers stay: the set goes back to the pool)
+            s.kvset = -1;
         }
         s.attn.clear();
+    }
+
+    // ---- the K/V sets and the experts lent their unused tails
+    //
+    // Each sequence's K, V and indexer keys are made at the start (n_seq_max sets of n_ctx positions). Until a
+    // sequence's length reaches it, the end of each of those arrays holds expert slots like the pool's: slot j of an
+    // array (from its end) stays valid while its set's sequence is at most lent_limit_ long. reclaim() empties the
+    // ones a step is about to write (their experts read from the host again), revive() hands them back when the
+    // sequence is shorter again by a margin.
+    void alloc_kv_sets() {
+        kv_sets_.assign((size_t) o_.n_seq_max, {});
+        kv_owner_.assign((size_t) o_.n_seq_max, -1);
+        for (auto & set : kv_sets_) {
+            set.assign(hp_.n_layer, {});
+            for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+                if (hp_.is_recr(il)) {
+                    continue;
+                }
+                dev_attn & a = set[il];
+                a.k = (int8_t *) dalloc((uint64_t) o_.n_ctx * hp_.head_dim);
+                a.v = (int8_t *) dalloc((uint64_t) o_.n_ctx * hp_.head_dim);
+                a.ik = (int8_t *) dalloc((uint64_t) o_.n_ctx * hp_.idx_dim);
+                a.ks = dfloats(o_.n_ctx);
+                a.vs = dfloats(o_.n_ctx);
+                a.iks = dfloats(o_.n_ctx);
+            }
+        }
+    }
+    void plan_lending() {
+        lent_ptr_.clear();
+        lent_limit_.clear();
+        lent_set_.clear();
+        if (!direct_ || fakehit_ || std::getenv("NC_NO_LEND")) {
+            return;
+        }
+        for (size_t q = 0; q < kv_sets_.size(); ++q) {
+            for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+                if (hp_.is_recr(il)) {
+                    continue;
+                }
+                const dev_attn & a = kv_sets_[q][il];
+                const std::pair<uint8_t *, int64_t> arrays[3] = {{(uint8_t *) a.k, (int64_t) hp_.head_dim},
+                                                                 {(uint8_t *) a.v, (int64_t) hp_.head_dim},
+                                                                 {(uint8_t *) a.ik, (int64_t) hp_.idx_dim}};
+                for (const auto & ar : arrays) {
+                    const uint64_t len = (uint64_t) o_.n_ctx * ar.second;
+                    for (uint64_t j = 1; j * slot_bytes_ + 256 <= len; ++j) {
+                        const uint64_t off = (len - j * slot_bytes_) & ~(uint64_t) 255;
+                        const int64_t limit = (int64_t) (off / (uint64_t) ar.second);
+                        if (limit < k_lend_margin) {
+                            break;
+                        }
+                        lent_ptr_.push_back(ar.first + off);
+                        lent_limit_.push_back(limit);
+                        lent_set_.push_back((int) q);
+                    }
+                }
+            }
+        }
+        // the slots past the pool: free (dead = false) while their sets are empty
+        const size_t n_lent = lent_ptr_.size();
+        lent_dead_.assign(n_lent, 0);
+        slot_key_.resize((size_t) n_slots_ + n_lent, -1);
+        slot_tick_.resize((size_t) n_slots_ + n_lent, 0);
+        // the lent slots with the most room are taken last (free_slots_ is a stack): the pool's first
+        std::vector<size_t> ord(n_lent);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return lent_limit_[a] > lent_limit_[b]; });
+        std::vector<int32_t> pool(free_slots_);
+        free_slots_.clear();
+        for (size_t i : ord) {
+            free_slots_.push_back((int32_t) (n_slots_ + (int64_t) i));
+        }
+        free_slots_.insert(free_slots_.end(), pool.begin(), pool.end());
+    }
+    uint8_t * slot_ptr(int32_t sl) const {
+        return sl < n_slots_ ? slots_ + (uint64_t) sl * slot_bytes_ : lent_ptr_[(size_t) (sl - n_slots_)];
+    }
+    int64_t slots_total() const { return n_slots_ + (int64_t) lent_ptr_.size(); }
+    int64_t set_len(int q) const {
+        const int32_t id = kv_owner_[(size_t) q];
+        return id < 0 ? 0 : seqs_.at(id).n;
+    }
+    // Before a step writes positions below `need` in set q: its lent slots below that are emptied (their experts'
+    // table entries back to the host's rows) and left dead.
+    void reclaim(int q, int64_t need) {
+        if (lent_ptr_.empty() || q < 0) {
+            return;
+        }
+        const int64_t NE = hp_.n_expert;
+        int n_upd = 0;
+        bool any = false;
+        for (size_t i = 0; i < lent_ptr_.size(); ++i) {
+            if (lent_set_[i] != q || lent_dead_[i] || lent_limit_[i] >= need) {
+                continue;
+            }
+            any = true;
+            lent_dead_[i] = 1;
+            const int32_t sl = (int32_t) (n_slots_ + (int64_t) i);
+            const int64_t key = slot_key_[(size_t) sl];
+            if (key >= 0) {
+                slot_of_[(size_t) key] = -1;
+                slot_key_[(size_t) sl] = -1;
+                const uint32_t il = (uint32_t) (key / NE);
+                const int32_t e = (int32_t) (key % NE);
+                const size_t i0 = (size_t) il * 2 * NE + e;
+                htab_[i0] = host_rows(il, e, true);
+                htab_[i0 + NE] = host_rows(il, e, false);
+                h_.upd_idx[n_upd] = (int32_t) i0;
+                h_.upd_val[n_upd++] = htab_[i0];
+                h_.upd_idx[n_upd] = (int32_t) (i0 + NE);
+                h_.upd_val[n_upd++] = htab_[i0 + NE];
+                ++lent_reclaims_;
+                if (n_upd + 2 > k_upd_cap) {
+                    flush_upd(n_upd);
+                    n_upd = 0;
+                }
+            }
+        }
+        if (any) {
+            free_slots_.erase(std::remove_if(free_slots_.begin(), free_slots_.end(),
+                                             [&](int32_t sl) { return sl >= n_slots_ && lent_dead_[(size_t) (sl - n_slots_)]; }),
+                              free_slots_.end());
+        }
+        flush_upd(n_upd);
+    }
+    void flush_upd(int n_upd) {
+        if (n_upd > 0) {
+            ops_->copy(L_, b_.upd_idx, h_.upd_idx, 4ull * n_upd);
+            ops_->copy(L_, b_.upd_val, h_.upd_val, 8ull * n_upd);
+            kg::table_set(st_, b_.etab, b_.upd_idx, b_.upd_val, n_upd);
+            ops_->sync(L_);  // (the pinned update rows are refilled by the next caller)
+        }
+    }
+    // the dead lent slots whose set's sequence is shorter than their limit by the margin: free again
+    void revive() {
+        for (size_t i = 0; i < lent_ptr_.size(); ++i) {
+            if (lent_dead_[i] && lent_limit_[i] >= set_len(lent_set_[i]) + k_lend_margin) {
+                lent_dead_[i] = 0;
+                free_slots_.insert(free_slots_.begin(), (int32_t) (n_slots_ + (int64_t) i));
+            }
+        }
     }
     void clear(dev_seq & s) {
         s.n = 0;
@@ -1259,6 +1410,7 @@ class gpu_backend final : public q4::backend {
         const gguf_tensor * emb = m_.tok_embd();
         const uint64_t erb = q4::row_bytes(emb->type, E);
         ops_->sync(L_);  // the pinned embedding rows may still be read by the last call's copy
+        reclaim(s.kvset, s.n + T);
         ++step_;
         dev_steps_ = 0;
         for (int64_t t = 0; t < T; ++t) {
@@ -1485,7 +1637,14 @@ class gpu_backend final : public q4::backend {
     int32_t                      eu_rows_ = 0;  // the routed experts' intermediate rows a launch
     const int32_t *              dpos_ = nullptr;
     const float *                x8_scope_ = nullptr, * x8_x_ = nullptr;  // x8_shared()
-    int64_t                      x8_n_ = 0;  // a graph capture: the position on the device
+    int64_t                      x8_n_ = 0;
+    std::vector<std::vector<dev_attn>> kv_sets_;  // the sequences' K/V buffers (alloc_kv_sets)
+    std::vector<int32_t>         kv_owner_;       // the sequence holding each set (-1: none)
+    std::vector<uint8_t *>       lent_ptr_;       // the lent slots (index n_slots_ + i): where, the longest sequence
+    std::vector<int64_t>         lent_limit_;     // of their set they stay valid with, their set, dead (in K/V use)
+    std::vector<int>             lent_set_;
+    std::vector<char>            lent_dead_;
+    uint64_t                     lent_reclaims_ = 0;  // a graph capture: the position on the device
     bool                         graphs_ = true;
     std::map<std::pair<const void *, int64_t>, int> graphs_of_;  // (sequence, key bucket) -> captured decode step
     int64_t                      cap_ = 0;         // and the key count its grids are sized for

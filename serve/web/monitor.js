@@ -443,7 +443,8 @@ function gpuDetail(g, segs, m) {
   const sub = {
     weights: "attention, shared experts and the other dense tensors",
     kv: (kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
-        (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : ""),
+        (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : "") +
+        (g.kv_lent ? ` · up to ${gb(g.kv_lent)} GB (${fmt(g.kv_lent_slots)} expert slots) lent to experts while unused` : ""),
     act: "one token's working buffers",
     prompt: "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",

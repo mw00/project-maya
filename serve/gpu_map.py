@@ -129,7 +129,8 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
                     "vision_own": inside,
                     "slots": r.get("slots", 0), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
                     "tp_n": r.get("tp_n", 0),
-                    "kv_ram": r.get("kv_ram", 0), "measured": "nvml" if own is not None else "start"})
+                    "kv_ram": r.get("kv_ram", 0), "kv_lent": r.get("kv_lent", 0), "kv_lent_slots": r.get("kv_lent_slots", 0),
+                    "measured": "nvml" if own is not None else "start"})
     return tp_rooms(out)
 
 
