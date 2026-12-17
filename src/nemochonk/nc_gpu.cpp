@@ -143,13 +143,15 @@ class gpu_backend final : public q4::backend {
         const q4_dev_info d2 = ops_->info(0);
         const uint64_t reserve = o.vram_reserve;
         const uint64_t want = seq_bytes + rp_bytes + reserve;
-        if (d2.mem_free < want + 512ull * slot_bytes_) {
+        stream_n_ = std::getenv("NC_STREAM_SLOTS") ? std::max<int64_t>(hp_.n_expert, std::atoll(std::getenv("NC_STREAM_SLOTS")))
+                                                   : hp_.n_expert;
+        if (d2.mem_free < want + (uint64_t) stream_n_ * slot_bytes_) {
             throw error(strf("nemochonk gpu backend: %.2f GiB free after the weights, %.2f GiB needed for the "
                              "sequences, the reserve and one layer's experts",
-                             d2.mem_free / 1073741824.0, (want + 512ull * slot_bytes_) / 1073741824.0));
+                             d2.mem_free / 1073741824.0, (want + (uint64_t) stream_n_ * slot_bytes_) / 1073741824.0));
         }
         uint64_t n_slots = (d2.mem_free - want) / slot_bytes_;
-        n_slots = std::min<uint64_t>(n_slots, info_.experts_total);
+        n_slots = std::min<uint64_t>(n_slots, info_.experts_total + (uint64_t) stream_n_ - hp_.n_expert);
         if (o.max_slots > 0) {
             n_slots = std::min<uint64_t>(n_slots, (uint64_t) std::max<int64_t>(o.max_slots, hp_.n_expert));
         }
@@ -159,6 +161,7 @@ class gpu_backend final : public q4::backend {
         if (direct_) {
             init_table();
             plan_lending();
+            pf_init();
         }
         info_.experts_vram = (uint64_t) slots_total();
         info_.experts_ram = 0;
@@ -801,8 +804,8 @@ class gpu_backend final : public q4::backend {
         // the last n_expert slots are the prompt steps' stream area (direct uploads): a step's experts that are not
         // resident are copied there for the step, and nothing resident is evicted for them
         slots_ = (uint8_t *) dalloc((uint64_t) n * slot_bytes_);
-        stream_ = slots_ + (uint64_t) (n - hp_.n_expert) * slot_bytes_;
-        n -= hp_.n_expert;
+        stream_ = slots_ + (uint64_t) (n - stream_n_) * slot_bytes_;
+        n -= stream_n_;
         n_slots_ = n;
         slot_key_.assign((size_t) n, -1);
         slot_tick_.assign((size_t) n, 0);
@@ -1028,6 +1031,89 @@ class gpu_backend final : public q4::backend {
             ops_->sync(L_);  // (the pinned update rows are refilled by the next caller)
         }
     }
+    // ---- the prompt's expert copies ahead of their layers
+    //
+    // A long step (pf_min_ inputs or more) reads nearly every expert of every layer, so the ones not in VRAM are
+    // copied into the stream ring on a copy stream in layer order, ahead of the products: the copies of the next
+    // layers run while this one computes. A ring slot is taken again only after the layer that read it has recorded
+    // its done event (the copy stream waits for it).
+    void pf_init() {
+        cs_ = kg::stream_new();
+        pf_ready_.assign(hp_.n_layer, nullptr);
+        pf_done_.assign(hp_.n_layer, nullptr);
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            pf_ready_[il] = kg::event_new_sync();
+            pf_done_[il] = kg::event_new_sync();
+        }
+        pf_done_step_.assign(hp_.n_layer, 0);
+        pf_waited_step_.assign(hp_.n_layer, 0);
+        pf_addr_.assign((size_t) hp_.n_layer * hp_.n_expert, nullptr);
+        ring_owner_.assign((size_t) stream_n_, -1);
+        pf_min_ = std::getenv("NC_PF_MIN") ? std::atoll(std::getenv("NC_PF_MIN")) : 512;
+    }
+    void pf_start(int64_t T) {
+        pf_on_ = direct_ && !fakehit_ && cs_ && pf_min_ > 0 && T >= pf_min_;
+        if (!pf_on_) {
+            return;
+        }
+        std::fill(pf_addr_.begin(), pf_addr_.end(), nullptr);
+        std::fill(ring_owner_.begin(), ring_owner_.end(), -1);  // (the last step is done: forward synced)
+        pf_queue_.clear();
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (!hp_.is_moe(il) || !dl_[il].up_exps) {
+                continue;
+            }
+            for (int64_t e = 0; e < hp_.n_expert; ++e) {
+                if (slot_of_[(size_t) il * hp_.n_expert + e] < 0) {
+                    pf_queue_.push_back({il, (int32_t) e});
+                }
+            }
+            pf_queue_.push_back({il, -1});  // the layer's end: its ready event
+        }
+        pf_qi_ = 0;
+        ring_head_ = 0;
+        // the copy stream starts after what the compute stream has queued (the last step's cache moves)
+        kg::event_record(st_, pf_done_[0]);
+        kg::stream_wait(cs_, pf_done_[0]);
+        pf_pump(-1);
+    }
+    // queue the copies the ring has room for, in order; `need` >= 0: every copy of that layer must be queued
+    void pf_pump(int need) {
+        const int64_t NE = hp_.n_expert;
+        while (pf_qi_ < pf_queue_.size()) {
+            const auto [il, e] = pf_queue_[pf_qi_];
+            if (e < 0) {
+                kg::event_record(cs_, pf_ready_[il]);
+                ++pf_qi_;
+                continue;
+            }
+            const int64_t sl = ring_head_;
+            const int owner = ring_owner_[(size_t) sl];
+            if (owner >= 0) {
+                if (pf_done_step_[owner] != step_) {
+                    if (need >= 0 && (int) il <= need) {
+                        throw error(strf("the stream ring (%lld slots) is too small for layer %u's copies",
+                                         (long long) stream_n_, il));
+                    }
+                    return;  // the slot's layer has not run yet: later
+                }
+                if (pf_waited_step_[owner] != step_) {
+                    kg::stream_wait(cs_, pf_done_[owner]);
+                    pf_waited_step_[owner] = step_;
+                }
+            }
+            uint8_t * dst = stream_ + (uint64_t) sl * slot_bytes_;
+            const dlayer & d = dl_[il];
+            kg::copy_h2d(cs_, dst, d.up_exps->data + (uint64_t) e * up_bytes(il), up_bytes(il));
+            kg::copy_h2d(cs_, dst + max_up_bytes_, d.down_exps->data + (uint64_t) e * down_bytes(il), down_bytes(il));
+            pf_addr_[(size_t) il * NE + e] = dst;
+            ring_owner_[(size_t) sl] = (int) il;
+            ring_head_ = (ring_head_ + 1) % stream_n_;
+            ++pf_copies_;
+            ++pf_qi_;
+        }
+    }
+
     // the dead lent slots whose set's sequence is shorter than their limit by the margin: free again
     void revive() {
         for (size_t i = 0; i < lent_ptr_.size(); ++i) {
@@ -1308,6 +1394,14 @@ class gpu_backend final : public q4::backend {
                 if (slot_of_[(size_t) il * NE + e] >= 0) {
                     upp[i] = htab_[tab0 + e];
                     dnp[i] = htab_[tab0 + NE + e];
+                } else if (pf_on_) {
+                    // copied ahead on the copy stream (pf_pump): waited for below
+                    uint8_t * dst = pf_addr_[(size_t) il * NE + e];
+                    if (!dst) {
+                        throw error(strf("layer %u expert %d: not copied ahead", il, e));
+                    }
+                    upp[i] = dst;
+                    dnp[i] = dst + max_up_bytes_;
                 } else {
                     uint8_t * dst = stream_ + (uint64_t) (n_stream++) * slot_bytes_;
                     kg::copy_h2d(st_, dst, d.up_exps->data + (uint64_t) e * up_bytes(il), up_bytes(il));
@@ -1328,6 +1422,10 @@ class gpu_backend final : public q4::backend {
         }
         // the step's table (the grouped launch reads it): its own, so the managed one stays as it is
         ops_->copy(L_, b_.ptab + tab0, h_.etab + tab0, 8ull * 2 * NE);
+        if (pf_on_) {
+            pf_pump(il);  // (every copy of this layer queued, its ready event recorded)
+            kg::stream_wait(st_, pf_ready_[il]);
+        }
         mark(ph_upload);
         // the experts in groups whose gathered rows fit the intermediate buffer (eu_rows_ rows): every expert's
         // weights are read once a step whatever the step's length
@@ -1397,6 +1495,12 @@ class gpu_backend final : public q4::backend {
             ia = ib;
         }
         kg::combine_rows(st_, b_.eo, b_.pos, b_.wts, (int) T, (int) NU, (int) LD, b_.routed);
+        if (pf_on_) {
+            // the layer's copied experts are read: their ring slots may take the next layers' copies
+            kg::event_record(st_, pf_done_[il]);
+            pf_done_step_[il] = step_;
+            pf_pump(-1);
+        }
         mark(ph_experts);
         (void) sm;
         // the staging ring is reused by the next layer: its copies must be done before the host refills it
@@ -1412,6 +1516,7 @@ class gpu_backend final : public q4::backend {
         ops_->sync(L_);  // the pinned embedding rows may still be read by the last call's copy
         reclaim(s.kvset, s.n + T);
         ++step_;
+        pf_start(T);
         dev_steps_ = 0;
         for (int64_t t = 0; t < T; ++t) {
             q4::dequantize_row(emb->type, emb->data + (uint64_t) tok[t] * erb, h_.emb + t * E, E);
@@ -1644,7 +1749,18 @@ class gpu_backend final : public q4::backend {
     std::vector<int64_t>         lent_limit_;     // of their set they stay valid with, their set, dead (in K/V use)
     std::vector<int>             lent_set_;
     std::vector<char>            lent_dead_;
-    uint64_t                     lent_reclaims_ = 0;  // a graph capture: the position on the device
+    uint64_t                     lent_reclaims_ = 0;
+    int64_t                      stream_n_ = 0;   // the stream ring's slots (NC_STREAM_SLOTS, at least n_expert)
+    void *                       cs_ = nullptr;   // the copy stream (pf_*)
+    std::vector<void *>          pf_ready_, pf_done_;
+    std::vector<uint64_t>        pf_done_step_, pf_waited_step_;
+    std::vector<uint8_t *>       pf_addr_;
+    std::vector<int>             ring_owner_;
+    std::vector<std::pair<uint32_t, int32_t>> pf_queue_;
+    size_t                       pf_qi_ = 0;
+    int64_t                      ring_head_ = 0, pf_min_ = 512;
+    uint64_t                     pf_copies_ = 0;
+    bool                         pf_on_ = false;  // a graph capture: the position on the device
     bool                         graphs_ = true;
     std::map<std::pair<const void *, int64_t>, int> graphs_of_;  // (sequence, key bucket) -> captured decode step
     int64_t                      cap_ = 0;         // and the key count its grids are sized for

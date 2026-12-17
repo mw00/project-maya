@@ -1602,6 +1602,17 @@ void * event_new() {
     NC_CHECK(hipEventCreate(&e));
     return (void *) e;
 }
+void * event_new_sync() {
+    hipEvent_t e = nullptr;
+    NC_CHECK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+    return (void *) e;
+}
+void * stream_new() {
+    hipStream_t s = nullptr;
+    NC_CHECK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
+    return (void *) s;
+}
+void stream_wait(void * st, void * ev) { NC_CHECK(hipStreamWaitEvent((hipStream_t) st, (hipEvent_t) ev, 0)); }
 void event_record(void * st, void * ev) { NC_CHECK(hipEventRecord((hipEvent_t) ev, (hipStream_t) st)); }
 float event_ms(void * a, void * b) {
     float ms = 0.0f;
