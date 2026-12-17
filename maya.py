@@ -14052,10 +14052,10 @@ def hy4_exl3_name(d: Path, folder: Path) -> str:
 
 
 def hy4_exl3_step(a, have: list) -> Path:
-    """--experts FOLDER: Hy4-Flash with the routed experts of an EXL3 model (K 2, 2.5 or 3), everything else from the Maya
-    size set up here.  The index (tools/hy4/pack_exl3.py: seconds, nothing copied) goes into data/exl3 of this folder, so
-    both model folders are only read, and is made again every time; its config is that size's under a name of its own, and
-    stays as the user changed it later."""
+    """--experts FOLDER: Hy4-Flash with the routed experts of an EXL3 model (K 1.5, 2, 2.5 or 3, each layer may have its own),
+    everything else from the Maya size set up here.  The index (tools/hy4/pack_exl3.py: seconds, nothing copied) goes
+    into data/exl3 of this folder, so both model folders are only read, and is made again every time; its config is that
+    size's under a name of its own, and stays as the user changed it later."""
     folder = Path(a.experts).expanduser().resolve()
     if not folder.is_dir() or not any(folder.glob("*.safetensors")):
         fail(f"--experts {folder}: no EXL3 model there (.safetensors files)", "give the folder that holds them")
@@ -17223,7 +17223,7 @@ def main() -> int:
                                         "and chat template are used); it must be writable - the pack is written inside "
                                         "it")
     ap.add_argument("--experts", metavar="FOLDER",
-                    help=f"start {HY4} with the routed experts of an EXL3 model of it (K 2, 2.5 or 3; NVIDIA RTX 30 series "
+                    help=f"start {HY4} with the routed experts of an EXL3 model of it (K 1.5, 2, 2.5 or 3; NVIDIA RTX 30 series "
                          "on), all else from the Maya size set up before: writes an index and a config of its own, copies "
                          "nothing, and both folders have to stay. Later starts: ./maya.sh alone")
     ap.add_argument("--ds4-quant", metavar="QUANT",

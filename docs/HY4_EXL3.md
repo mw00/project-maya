@@ -5,12 +5,12 @@ matrices, the n-gram tables, the drafter, pictures) still comes from the Maya si
 folders have to stay.
 
 **Needed:** Hy4-Flash set up once (`./maya.sh --setup --model hy4-flash-maya-s`), an NVIDIA card from the RTX 30 series
-on, and an EXL3 model of Hy4-Flash whose routed experts have 2, 2.5 or 3 bits.
+on, and an EXL3 model of Hy4-Flash whose routed experts have 1.5, 2, 2.5 or 3 bits (each layer may have its own).
 
 ## What it does not run on
 
 - AMD and Intel GPUs, and NVIDIA cards older than the RTX 30 series: the start is refused and says why.
-- Other bitrates than 2, 2.5 and 3, and other codebooks than mul1 (EXL3's default): refused.
+- Other bitrates than 1.5, 2, 2.5 and 3, and other codebooks than mul1 (EXL3's default): refused.
 - Experts that do not fit into VRAM are computed by the CPU, and that needs AVX2, FMA and F16C. Without them such a
   start is refused.
 - RAM: the experts outside VRAM are read from RAM, about 14 GB with K 2.5 on two 24 GB cards. With less RAM it runs, but

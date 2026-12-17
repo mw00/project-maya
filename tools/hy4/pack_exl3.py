@@ -37,7 +37,7 @@ def plain(e: R.PackError, experts: pathlib.Path) -> R.PackError:
     ks = sorted({m[1] for p in e.problems for m in [re.search(r"\.experts\..*\(K ([\d.]+)\), the kernels take", p)] if m}, key=float)
     gone = sum(p.endswith(": missing") for p in e.problems)
     if ks:
-        first = "%s: its routed experts are made at K %s. Maya runs K 2, 2.5 and 3" % (experts, ", ".join(ks))
+        first = "%s: its routed experts are made at K %s. Maya runs K 1.5, 2, 2.5 and 3" % (experts, ", ".join(ks))
     elif gone > R.SHOWN:
         first = ("%s: not a whole EXL3 model of Hy4-Flash, %d of the routed experts' tensors are missing. Another model, or "
                  "a download that is not complete" % (experts, gone))

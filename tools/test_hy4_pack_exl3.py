@@ -49,7 +49,7 @@ class PackExl3(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
     def test_every_expert_is_found_through_the_lines(self):
-        for bits, size in ((2, 4), (2.5, 5), (3, 6)):
+        for bits, size in ((1.5, 3), (2, 4), (2.5, 5), (3, 6)):
             t = T.model(lambda il, role: bits)
             d = self.put(t)
             before = {f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in d.iterdir()}
@@ -98,12 +98,19 @@ class PackExl3(unittest.TestCase):
                         x = "model.layers.%d.mlp.experts.%d.%s_proj.%s" % (il, e, R.ROLES[i // 3], ("suh", "svh", "trellis")[i % 3])
                         self.assertEqual(got[a:a + len(t[x][2])], t[x][2], x)
 
+    def test_each_layer_may_have_its_own_bitrate(self):
+        r = P.write_pack(self.pack, self.put(T.model(lambda il, role: {1: 1.5, 2: 2.5}[il])), self.out)
+        self.assertEqual((r["k2"], r["experts"]), ([3, 5], 24))
+        xs = [x.split() for x in (self.out / "tensors.txt").read_text().splitlines() if x.startswith("x ")]
+        self.assertEqual({int(x[1]): int(x[2]) for x in xs}, {1: 3, 2: 5})
+        self.assertLess(int(xs[0][6]), int(xs[1][6]))      # (an expert's bytes, each layer its own)
+
     def test_matrices_it_does_not_use_may_have_any_bitrate(self):
         r = P.write_pack(self.pack, self.put(T.model(dense=8)), self.out)
         self.assertEqual((r["k2"], r["experts"]), ([5], 24))
         self.assertIn("matrices at K 8", r["skipped"])
         self.out = self.out.with_name("other")
-        self.refused(self.put(T.model(lambda il, role: 4, dense=8)), "its routed experts are made at K 4. Maya runs K 2, 2.5 and 3\n")
+        self.refused(self.put(T.model(lambda il, role: 4, dense=8)), "its routed experts are made at K 4. Maya runs K 1.5, 2, 2.5 and 3\n")
 
     def test_lines_that_say_something_else_are_found(self):
         d = self.put(T.model())

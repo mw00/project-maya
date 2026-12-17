@@ -223,8 +223,8 @@ class Exl3Read(unittest.TestCase):
         m = alone(t)
         self.assertEqual(len(m.layers[1].experts), 12)
         self.assertIn("does not know: model.embed_tokens.signs", R.skipped_text(m))
-        for bits in (3.5, 4, 1.5, 6):            # the experts' own bitrate: what the engine does not take is refused
-            refused(model(lambda il, role: bits), "the kernels take K 2, 2.5, 3 here")
+        for bits in (3.5, 4, 1, 6):              # the experts' own bitrate: what the engine does not take is refused
+            refused(model(lambda il, role: bits), "the kernels take K 1.5, 2, 2.5, 3 here")
         refused(model(lambda il, role: 3.5 if il == 2 else 2.5), "model.layers.2.mlp.experts.0.gate_proj: 56 words a tile")
         t = model(dense=4)
         del t[X5 + "up_proj.svh"]
@@ -330,7 +330,7 @@ class Exl3Read(unittest.TestCase):
             for name, *v in exl3(X5 + role + "_proj", k, n, bits, 1):
                 t[name] = v
             return t
-        self.refused(one(4), X5 + "gate_proj: 64 words a tile (K 4), the kernels take K 2, 2.5, 3 here")
+        self.refused(one(4), X5 + "gate_proj: 64 words a tile (K 4), the kernels take K 1.5, 2, 2.5, 3 here")
         self.refused(one(2.25), X5 + "gate_proj: 36 words a tile (K 2.25), the")
         self.refused(one(3), X5[:-1] + ": K 3 / 2.5 / 2.5, gate and up have to share theirs")
         self.refused(one(3, "down"), X5[:-1] + ": K 2.5 / 2.5 / 3, the layer's first has 2.5 / 2.5 / 2.5")
