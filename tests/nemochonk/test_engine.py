@@ -9,6 +9,7 @@ Builds the tiny GGUF/checkpoint with tools/nemochonk/make_tiny_gguf.py, runs:
 from __future__ import annotations
 
 import argparse
+import gc
 import pathlib
 import struct
 import subprocess
@@ -28,7 +29,7 @@ def run_serve_gen(engine: str, gguf: pathlib.Path, backend: str, mtp_arg: pathli
                   drafting: str, gen_line: str) -> tuple[list[int], str]:
     cmd = [engine, "--serve", "--model", str(gguf), "--backend", backend, "--kv", "f32",
            "--max-context", "64", "--drafting", drafting, "--spec-min-p", "0"]
-    if backend in ("cuda", "hip"):
+    if backend in ("cuda", "hip", "sycl"):
         cmd += ["--gpus", "0"]
     if mtp_arg is not None:
         cmd += ["--mtp", str(mtp_arg)]
@@ -65,7 +66,7 @@ def main() -> int:
     ap.add_argument("--engine", default=str(ROOT / "build" / "maya-nemochonk"))
     ap.add_argument("--mtp-test", default=str(pathlib.Path(ROOT / "build" / "nc_test_mtp")))
     a = ap.parse_args()
-    with tempfile.TemporaryDirectory(prefix="nc-test-") as td:
+    with tempfile.TemporaryDirectory(prefix="nc-test-", ignore_cleanup_errors=True) as td:
         d = pathlib.Path(td)
         gguf, ckpt = d / "tiny.gguf", d / "ckpt"
         make_tiny_gguf.write_tiny_gguf(gguf, seed=0, write_checkpoint=ckpt, mtp=True)
@@ -73,11 +74,11 @@ def main() -> int:
         ref = mref.forward([1, 2, 3, 4, 5]).astype(np.float32)[:, -1]
         backends = subprocess.check_output([a.engine, "--backends"], text=True).split()
         ok = True
-        for backend in [b for b in ("cpu", "cuda", "hip") if b in backends]:
+        for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
             out = d / f"logits-{backend}.bin"
             cmd = [a.engine, "--model", str(gguf), "--ids", "1,2,3,4,5", "-n", "0", "--kv", "f32",
                    "--dump-logits", str(out), "--max-context", "64"]
-            if backend in ("cuda", "hip"):
+            if backend in ("cuda", "hip", "sycl"):
                 cmd += ["--backend", backend, "--gpus", "0"]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             b = out.read_bytes()
@@ -108,7 +109,7 @@ def main() -> int:
             subprocess.run([a.mtp_test, str(trunk_gguf), str(sidecar_gguf)], check=True)
 
         # Serve protocol test with MTP
-        for backend in [b for b in ("cpu", "cuda", "hip") if b in backends]:
+        for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
             plain_toks, _ = run_serve_gen(a.engine, trunk_gguf, backend, sidecar_gguf, "off",
                                           "GEN 10 temperature=0 1,2,3,4,5")
             mtp_toks, dp = run_serve_gen(a.engine, trunk_gguf, backend, None, "mtp",
@@ -116,6 +117,8 @@ def main() -> int:
             print(f"{backend} serve: plain={plain_toks} mtp={mtp_toks} ({dp})")
             ok = ok and len(plain_toks) == 10 and (plain_toks == mtp_toks) and ("ds_offered=" in dp)
 
+        del mref
+        gc.collect()
         return 0 if ok else 1
 
 

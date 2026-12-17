@@ -11,7 +11,7 @@
 #include "nc_model.h"
 #include "nc_sampler.h"
 
-#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
 #include "nc_cuda.h"
 #endif
 
@@ -207,9 +207,11 @@ int main(int argc, char ** argv) {
         std::fclose(f);
     }
 
-#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
 #if defined(NC_WITH_HIP)
     const char * gpu_label = "hip";
+#elif defined(NC_WITH_SYCL)
+    const char * gpu_label = "sycl";
 #else
     const char * gpu_label = "cuda";
 #endif
