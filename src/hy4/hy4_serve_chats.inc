@@ -7,6 +7,8 @@
 // overlaps their rounds.  The change from one to the other is always at one point of an answer: its next token is written
 // and not read yet (hy4::Answer::shown).  The windows are cut alike in both, so the same request gives the same tokens
 // either way as long as no expert moves.  Experts move when nobody else writes: after an answer, and inside one that is alone.
+// HY4_CHATS_MOVE=1: while two write as well - at a point of either one both stop, the experts the two of them used move, both
+// go on.  An answer then depends on what was written beside it and cannot be repeated.
 //
 // Kept conversations (MAYA_HY4_SLOT_KEEP) are one list for both: a request that does not go on with what its conversation
 // holds sets that aside and takes its own back.  Only a conversation nobody writes in is touched, and no stage runs meanwhile.
@@ -63,6 +65,17 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
     PicKeep pic_keep;
     hy4::InsidePoints inside;   // (HY4_HOT_INSIDE: an answer that is alone)
     const int inside_most = serve_settings(pic_keep, inside);
+    const bool move_two = [&] {        // (HY4_CHATS_MOVE)
+        const char* e = std::getenv("HY4_CHATS_MOVE");
+        if (!e || std::atoi(e) == 0) return false;
+        const bool on = inside.on() && inside_most > 0 && m.can_swap();
+        std::printf("NOTE HY4_CHATS_MOVE%s\n", on ? ": experts move while two answers are written, the same request is not repeated word for word"
+                                                  : " is off: it needs HY4_HOT_INSIDE's points and an engine that moves experts");
+        std::fflush(stdout);
+        return on;
+    }();
+    long long two_points = 0, two_moved = 0;
+    double two_ms = 0;                 // (the longest of those pauses)
     const size_t V = (size_t) m.vocab();
     std::vector<float> lg(V * (size_t) (n_draft + 1));
     Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
@@ -399,6 +412,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
         std::vector<hy4::ChatJob> jobs;
         std::vector<ChatGen*> who;
         std::string err;
+        bool move = false;             // (written by the second stage's thread, read when it has ended)
         for (auto& p : run) {
             ChatGen& g = *p;
             hy4::Answer& a = g.ans;
@@ -419,6 +433,10 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
                 kept = (int) (a.state->size() - n0);
                 next = a.tok;
                 if (!more) in.line_waits.store(true);   // (the other one parks too: it is alone from here)
+                if (more && move_two && a.swaps.due(a.produced)) {
+                    move = true;
+                    in.line_waits.store(true);
+                }
                 return more;
             };
             j.drafts = [&a, n = j.n_draft] {
@@ -439,6 +457,18 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
                 C.state.clear();
                 C.held.clear();
             }
+        if (!ok || !move || std::any_of(who.begin(), who.end(), [](const ChatGen* g) { return g->done; })) return;
+        counts();                      // (no stage runs: the STAT lines' shares)
+        const double t0 = now();
+        const long long n0 = m.swaps();
+        const int b = m.chat_bound();  // (the picks of both are counted by now, chats_go did that)
+        if (!m.swap_inside((int64_t) conv[(size_t) std::max(0, b)].state.size(), inside_most, err)) {
+            for (ChatGen* g : who) finish(*g, err);
+            return;
+        }
+        ++two_points;
+        two_moved += m.swaps() - n0;
+        two_ms = std::max(two_ms, (now() - t0) * 1e3);
     };
 
     // a line from the server
@@ -558,5 +588,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
         bool none = false;
         slots.finish({}, {}, none);
     }
+    if (move_two)
+        std::fprintf(stderr, "maya hy4 serve: %lld moves at %lld points while two wrote, the longest pause %.0f ms\n", two_moved, two_points, two_ms);
     return 0;
 }
