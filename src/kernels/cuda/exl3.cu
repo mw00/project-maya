@@ -295,7 +295,7 @@ __device__ __forceinline__ void frag8_k3_idx(int lane, int& i0, int& i2, int& s2
     i2 = j2 % NW;
     s2 = ((j2 + 1) << 5) - b2;
 }
-template <int cb>
+template <int cb, bool Pk = false>
 __device__ __forceinline__ void frag8_k3_ab(uint32_t a, uint32_t b, int s2, uint32_t (&f)[4]) {
     uint32_t s[8];
     const uint32_t hi = fsh32(b, a, s2), lo = fsh32(hi, a >> s2, 12);
@@ -646,6 +646,13 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
         uint32_t s[8];
         states6_shfl(w[0], w[1], lane, s);
         decode_states<cb, Pk>(s, f);
+#endif
+#if defined(MAYA_IK2_EXL3) && !defined(MAYA_USE_HIP) && !defined(EXL3_K3_STAGE)
+    } else if constexpr (K2 == 6) {   // (K = 3: the lane's two words from the lanes holding them - no stage)
+        int i0, i2, s2;
+        frag8_k3_idx(lane, i0, i2, s2);
+        const uint32_t a = __shfl_sync(0xffffffffu, w[0], i0), b = __shfl_sync(0xffffffffu, w[0], i2);
+        frag8_k3_ab<cb, Pk>(a, b, s2, f);
 #endif
     } else {
         constexpr int W = Words<K2>::W, R = Words<K2>::R;
