@@ -182,6 +182,8 @@ class model {
     model() = default;
     std::unique_ptr<gguf_model_file> file_;
     std::unique_ptr<gguf_model_file> mtp_file_;
+    std::vector<std::unique_ptr<gguf_tensor>> synth_tensors_;
+    std::vector<std::vector<uint8_t>>         synth_bufs_;
     std::vector<std::string>         files_;
     uint64_t                         data_bytes_ = 0;
     bool                             mtp_ok_ = false;

@@ -53,6 +53,10 @@ __device__ __forceinline__ float nc_load_f16(const uint8_t * p) {
     return __half2float(*reinterpret_cast<const __half *>(&h));
 }
 
+__device__ __forceinline__ float nc_load_bf16(uint16_t u) {
+    return __uint_as_float((uint32_t) u << 16);
+}
+
 // 2^(c - 128): the MXFP4 E8M0 scale that goes with the doubled E2M1 table
 __device__ __forceinline__ float nc_e8m0_half(uint8_t c) {
     const uint32_t bits = (c >= 2) ? ((uint32_t) (c - 1u) << 23) : (1u << (21u + c));
@@ -416,6 +420,163 @@ __global__ void gemv_mxfp4_kernel(const uint8_t * __restrict__ W, const float * 
     }
     acc = nc_warp_sum(acc);
     if (lane == 0) { y[row] = acc; }
+}
+
+__global__ void gemv_bf16_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x, float * __restrict__ y,
+                                 int n_out, int n_in) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= n_out) { return; }
+    const uint16_t * r = W + (size_t) row * (size_t) n_in;
+    float acc = 0.0f;
+    if ((n_in & 3) == 0) {
+        const int n4 = n_in >> 2;
+        const uint2 *  r4 = reinterpret_cast<const uint2 *>(r);
+        const float4 * x4 = reinterpret_cast<const float4 *>(x);
+        for (int i = lane; i < n4; i += 32) {
+            const uint2  wu = __ldg(&r4[i]);
+            const float4 xv = __ldg(&x4[i]);
+            acc += nc_load_bf16((uint16_t) (wu.x & 0xffffu)) * xv.x +
+                   nc_load_bf16((uint16_t) (wu.x >> 16)) * xv.y +
+                   nc_load_bf16((uint16_t) (wu.y & 0xffffu)) * xv.z +
+                   nc_load_bf16((uint16_t) (wu.y >> 16)) * xv.w;
+        }
+    } else {
+        for (int i = lane; i < n_in; i += 32) { acc += nc_load_bf16(__ldg(&r[i])) * x[i]; }
+    }
+    acc = nc_warp_sum(acc);
+    if (lane == 0) { y[row] = acc; }
+}
+
+template <int NT>
+__global__ void gemm_bf16_tile_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x, int x_stride,
+                                      float * __restrict__ y, int y_stride, int n_out, int n_in, int T) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= n_out) { return; }
+    const uint16_t * r = W + (size_t) row * (size_t) n_in;
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { acc[t] = 0.0f; }
+    if ((n_in & 3) == 0 && (x_stride & 3) == 0) {
+        const int n4  = n_in >> 2;
+        const int xs4 = x_stride >> 2;
+        const uint2 *  r4 = reinterpret_cast<const uint2 *>(r);
+        const float4 * x4 = reinterpret_cast<const float4 *>(x);
+        for (int i = lane; i < n4; i += 32) {
+            const uint2 wu = __ldg(&r4[i]);
+            const float w0 = nc_load_bf16((uint16_t) (wu.x & 0xffffu));
+            const float w1 = nc_load_bf16((uint16_t) (wu.x >> 16));
+            const float w2 = nc_load_bf16((uint16_t) (wu.y & 0xffffu));
+            const float w3 = nc_load_bf16((uint16_t) (wu.y >> 16));
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < T) {
+                    const float4 xv = __ldg(&x4[(size_t) t * xs4 + i]);
+                    acc[t] += w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w;
+                }
+            }
+        }
+    } else {
+        for (int i = lane; i < n_in; i += 32) {
+            const float wv = nc_load_bf16(__ldg(&r[i]));
+            for (int t = 0; t < T; ++t) { acc[t] += wv * x[(size_t) t * x_stride + i]; }
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        const float s = nc_warp_sum(acc[t]);
+        if (lane == 0) { y[(size_t) t * y_stride + row] = s; }
+    }
+}
+
+__global__ void gemm_bf16_wmma_kernel(const uint16_t * __restrict__ W, const __half * __restrict__ x16,
+                                      const float * __restrict__ x16_scale, float * __restrict__ y, int y_stride,
+                                      int n_out, int n_in, int T) {
+    using namespace nvcuda;
+    __shared__ __half sm_W[64 * 40];
+    __shared__ __half sm_X[32 * 40];
+    __shared__ float  sm_C[8 * 16 * 16];
+
+    const int tid   = (int) threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int w_row = warp & 3;
+    const int w_col = warp >> 2;
+    const int row0  = (int) blockIdx.x * 64;
+    const int col0  = (int) blockIdx.y * 32;
+    const int nb    = n_in >> 5;
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc;
+    wmma::fill_fragment(fc, 0.0f);
+
+    for (int b = 0; b < nb; ++b) {
+        for (int e = tid; e < 64 * 32; e += 256) {
+            const int rr = e >> 5;
+            const int cc = e & 31;
+            const int gr = row0 + rr;
+            __half h = __float2half_rn(0.0f);
+            if (gr < n_out) {
+                const uint16_t u = __ldg(&W[(size_t) gr * n_in + (size_t) b * 32u + cc]);
+                h = __float2half_rn(nc_load_bf16(u));
+            }
+            sm_W[rr * 40 + cc] = h;
+        }
+        for (int e = tid; e < 32 * 32; e += 256) {
+            const int tt = e >> 5;
+            const int cc = e & 31;
+            const int gc = col0 + tt;
+            sm_X[tt * 40 + cc] = (gc < T) ? x16[(size_t) gc * n_in + (size_t) b * 32u + cc] : __float2half_rn(0.0f);
+        }
+        __syncthreads();
+        wmma::load_matrix_sync(fa, sm_W + w_row * 16 * 40, 40);
+        wmma::load_matrix_sync(fb, sm_X + w_col * 16 * 40, 40);
+        wmma::mma_sync(fc, fa, fb, fc);
+        wmma::load_matrix_sync(fa, sm_W + w_row * 16 * 40 + 16, 40);
+        wmma::load_matrix_sync(fb, sm_X + w_col * 16 * 40 + 16, 40);
+        wmma::mma_sync(fc, fa, fb, fc);
+        __syncthreads();
+    }
+    wmma::store_matrix_sync(sm_C + warp * 256, fc, 16, wmma::mem_row_major);
+    __syncwarp();
+    for (int e = lane; e < 256; e += 32) {
+        const int lr = e >> 4;
+        const int lc = e & 15;
+        const int gr = row0 + w_row * 16 + lr;
+        const int gc = col0 + w_col * 16 + lc;
+        if (gr < n_out && gc < T) {
+            y[(size_t) gc * y_stride + gr] = sm_C[warp * 256 + e] * x16_scale[gc];
+        }
+    }
+}
+
+__global__ void embed_tokens_bf16_kernel(const uint16_t * __restrict__ table, uint64_t rb,
+                                         const int32_t * __restrict__ tokens, float * __restrict__ streams,
+                                         int n_in, int n_streams) {
+    const int t = (int) blockIdx.y;
+    const uint16_t * row = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(table) +
+                                                              (size_t) tokens[t] * rb);
+    float * dst = streams + (size_t) t * n_streams * n_in;
+    for (int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; i < n_in;
+         i += (int) gridDim.x * (int) blockDim.x) {
+        const float val = nc_load_bf16(row[i]);
+        for (int s = 0; s < n_streams; ++s) { dst[(size_t) s * n_in + i] = val; }
+    }
+}
+
+__global__ void embed_bf16_kernel(const uint16_t * __restrict__ row, float * __restrict__ streams, int n_in,
+                                  int n_streams) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_in; i += gridDim.x * blockDim.x) {
+        const float val = nc_load_bf16(row[i]);
+        for (int s = 0; s < n_streams; ++s) { streams[(size_t) s * n_in + i] = val; }
+    }
+}
+
+__global__ void embed_row_bf16_kernel(const uint16_t * __restrict__ row, float * __restrict__ dst, int n_in) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_in; i += gridDim.x * blockDim.x) {
+        dst[i] = nc_load_bf16(row[i]);
+    }
 }
 
 __global__ void embed_tokens_q8_0_kernel(const uint8_t * __restrict__ table, uint64_t rb,
@@ -2286,38 +2447,70 @@ class cuda_backend final : public backend {
         std::vector<uint64_t> layer_exp_bytes(n_layer_, 0);
         uint64_t              global_bytes = 0;
         uint64_t              mtp_mand_bytes = 0, mtp_exp_bytes = 0;
-        auto is_routed_exp = [](const std::string & nm) {
-            return nm.find("ffn_up_exps.weight") != std::string::npos ||
-                   nm.find("ffn_down_exps.weight") != std::string::npos;
+        auto add_t_bytes = [](const gguf_tensor * t, uint64_t & dst) {
+            if (t) { dst += t->nbytes; }
         };
-        auto add_tensors = [&](const gguf_model_file & gf, bool is_mtp_file) {
-            for (const gguf_tensor & t : gf.tensors()) {
-                if (t.name.rfind("blk.", 0) == 0) {
-                    const size_t dot = t.name.find('.', 4);
-                    if (dot == std::string::npos) { continue; }
-                    const int il = std::atoi(t.name.substr(4, dot - 4).c_str());
-                    const bool rexp = is_routed_exp(t.name);
-                    if (il >= 0 && il < (int) n_layer_) {
-                        if (!is_mtp_file) {
-                            layer_bytes[(size_t) il] += t.nbytes;
-                            if (rexp) { layer_exp_bytes[(size_t) il] += t.nbytes; }
-                            else { layer_mand_bytes[(size_t) il] += t.nbytes; }
-                        }
-                    } else if (il == (int) n_layer_ && mtp_) {
-                        if (rexp) { mtp_exp_bytes += t.nbytes; }
-                        else { mtp_mand_bytes += t.nbytes; }
-                    }
-                } else if (t.name.rfind("mtp_", 0) == 0) {
-                    if (mtp_) { mtp_mand_bytes += t.nbytes; }
-                } else {
-                    global_bytes += t.nbytes;
-                }
-            }
+        auto add_f_bytes = [](const gguf_tensor * t, uint64_t & dst) {
+            if (t) { dst += (uint64_t) t->nelements() * sizeof(float); }
         };
-        add_tensors(m.file(), false);
-        if (m.mtp_file() != nullptr && mtp_) {
-            add_tensors(*m.mtp_file(), true);
+        auto count_layer = [&](const layer_tensors & lt, uint64_t & mand, uint64_t & exp) {
+            add_f_bytes(lt.attn_norm, mand);
+            add_f_bytes(lt.hc_attn_read, mand);
+            add_f_bytes(lt.hc_attn_write, mand);
+            add_f_bytes(lt.hc_attn_mix, mand);
+            add_f_bytes(lt.nextn_enorm, mand);
+            add_f_bytes(lt.nextn_hnorm, mand);
+            add_t_bytes(lt.nextn_eh_proj, mand);
+            add_f_bytes(lt.nextn_norm, mand);
+            add_t_bytes(lt.wq, mand);
+            add_t_bytes(lt.wk, mand);
+            add_t_bytes(lt.wv, mand);
+            add_t_bytes(lt.wo, mand);
+            add_t_bytes(lt.wgate, mand);
+            add_f_bytes(lt.ssm_conv1d, mand);
+            add_t_bytes(lt.ssm_alpha, mand);
+            add_t_bytes(lt.ssm_beta, mand);
+            add_f_bytes(lt.ssm_a, mand);
+            add_f_bytes(lt.ssm_dt, mand);
+            add_f_bytes(lt.ssm_norm, mand);
+            add_f_bytes(lt.idx_q_norm_w, mand);
+            add_f_bytes(lt.idx_q_norm_b, mand);
+            add_f_bytes(lt.idx_k_norm_w, mand);
+            add_f_bytes(lt.idx_k_norm_b, mand);
+            add_t_bytes(lt.idx_q_b, mand);
+            add_t_bytes(lt.idx_k, mand);
+            add_t_bytes(lt.idx_proj, mand);
+            add_f_bytes(lt.ffn_norm, mand);
+            add_f_bytes(lt.hc_ffn_read, mand);
+            add_f_bytes(lt.hc_ffn_write, mand);
+            add_f_bytes(lt.hc_ffn_mix, mand);
+            add_t_bytes(lt.ffn_up, mand);
+            add_t_bytes(lt.ffn_down, mand);
+            add_f_bytes(lt.hc_moe_read, mand);
+            add_f_bytes(lt.ffn_pre_exp_norm, mand);
+            add_t_bytes(lt.ffn_gate_inp, mand);
+            add_f_bytes(lt.ffn_exp_probs_b, mand);
+            add_t_bytes(lt.ffn_latent_down, mand);
+            add_t_bytes(lt.ffn_latent_up, mand);
+            add_f_bytes(lt.ffn_routed_norm, mand);
+            add_t_bytes(lt.ffn_up_shexp, mand);
+            add_t_bytes(lt.ffn_down_shexp, mand);
+            add_t_bytes(lt.ffn_up_exps, exp);
+            add_t_bytes(lt.ffn_down_exps, exp);
+        };
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            count_layer(m.layers[il], layer_mand_bytes[il], layer_exp_bytes[il]);
+            layer_bytes[il] = layer_mand_bytes[il] + layer_exp_bytes[il];
         }
+        if (mtp_) {
+            count_layer(m.layers[n_layer_], mtp_mand_bytes, mtp_exp_bytes);
+            if (m.mtp_token_embd && m.mtp_token_embd != m.token_embd) { mtp_mand_bytes += m.mtp_token_embd->nbytes; }
+            if (m.mtp_output && m.mtp_output != m.output) { mtp_mand_bytes += m.mtp_output->nbytes; }
+        }
+        add_t_bytes(m.token_embd, global_bytes);
+        add_t_bytes(m.output, global_bytes);
+        add_f_bytes(m.output_norm, global_bytes);
+        add_f_bytes(m.hc_head_read, global_bytes);
         const uint64_t gdp_state_bytes = (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) * n_seq_max_;
         const size_t   kv_rb_k = kv_row_bytes(kv_mode_, D_);
         const size_t   kv_rb_v = kv_row_bytes(kv_mode_, Vd_);
@@ -4125,6 +4318,8 @@ class cuda_backend final : public backend {
         const int       blocks = grid_for(n_out, 8);
         if (w.type == T_F32) {
             gemv_f32_kernel<<<blocks, 256, 0, st>>>(reinterpret_cast<const float *>(p), x, y, n_out, n_in);
+        } else if (w.type == T_BF16) {
+            gemv_bf16_kernel<<<blocks, 256, 0, st>>>(reinterpret_cast<const uint16_t *>(p), x, y, n_out, n_in);
         } else if (w.type == T_Q8_0) {
             if (n_in % 32) { throw error("Q8_0 matrix with n_in not a multiple of 32"); }
             if (ws != nullptr && (n_in % 128) == 0) {
@@ -4152,12 +4347,17 @@ class cuda_backend final : public backend {
             return;
         }
         const int n_out = (int) w.n_out, n_in = (int) w.n_in;
-        if (w.type == T_Q8_0 && T > 8 && (n_in % 32) == 0) {
+        if ((w.type == T_Q8_0 || w.type == T_BF16) && T > 8 && (n_in % 32) == 0) {
             if (!reuse_q) {
                 prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
             }
-            gemm_q8_0_wmma_kernel<<<dim3((unsigned) grid_for(n_out, 64), (unsigned) grid_for(T, 32), 1), 256, 0, st>>>(
-                w.d, ws.x16, ws.x16_scale, y, y_stride, n_out, n_in, T);
+            if (w.type == T_Q8_0) {
+                gemm_q8_0_wmma_kernel<<<dim3((unsigned) grid_for(n_out, 64), (unsigned) grid_for(T, 32), 1), 256, 0, st>>>(
+                    w.d, ws.x16, ws.x16_scale, y, y_stride, n_out, n_in, T);
+            } else {
+                gemm_bf16_wmma_kernel<<<dim3((unsigned) grid_for(n_out, 64), (unsigned) grid_for(T, 32), 1), 256, 0, st>>>(
+                    reinterpret_cast<const uint16_t *>(w.d), ws.x16, ws.x16_scale, y, y_stride, n_out, n_in, T);
+            }
             NCCK(cudaGetLastError());
             return;
         }
@@ -4173,6 +4373,13 @@ class cuda_backend final : public backend {
                 else if (b == 3) { gemm_f32_tile_kernel<3><<<blocks, 256, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, 3); }
                 else if (b == 4) { gemm_f32_tile_kernel<4><<<blocks, 256, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, 4); }
                 else             { gemm_f32_tile_kernel<8><<<blocks, 256, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, b); }
+            } else if (w.type == T_BF16) {
+                const uint16_t * wb = reinterpret_cast<const uint16_t *>(w.d);
+                if (b == 1)      { gemv_bf16_kernel<<<blocks, 256, 0, st>>>(wb, xb, yb, n_out, n_in); }
+                else if (b == 2) { gemm_bf16_tile_kernel<2><<<blocks, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in, 2); }
+                else if (b == 3) { gemm_bf16_tile_kernel<3><<<blocks, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in, 3); }
+                else if (b == 4) { gemm_bf16_tile_kernel<4><<<blocks, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in, 4); }
+                else             { gemm_bf16_tile_kernel<8><<<blocks, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in, b); }
             } else if (w.type == T_Q8_0) {
                 if (n_in % 32) { throw error("Q8_0 matrix with n_in not a multiple of 32"); }
                 if ((n_in % 128) == 0 && b <= 8) {
@@ -4540,6 +4747,9 @@ class cuda_backend final : public backend {
             if (mtp_token_embd_.type == T_Q8_0) {
                 const uint8_t * row = mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb;
                 embed_row_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
+            } else if (mtp_token_embd_.type == T_BF16) {
+                const uint16_t * row = reinterpret_cast<const uint16_t *>(mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb);
+                embed_row_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
             } else if (mtp_token_embd_.type == T_F32) {
                 const float * row = reinterpret_cast<const float *>(mtp_token_embd_.d + (size_t) tokens[t] * mtp_token_embd_.rb);
                 embed_row_f32_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
@@ -4836,6 +5046,10 @@ class cuda_backend final : public backend {
                 if (token_embd_.type == T_Q8_0) {
                     embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_BF16) {
+                    embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                        reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
+                        d0.ws.streams, (int) E_, (int) S_);
                 } else {
                     embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
@@ -4847,6 +5061,9 @@ class cuda_backend final : public backend {
                     if (token_embd_.type == T_Q8_0) {
                         const uint8_t * row = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
                         embed_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_BF16) {
+                        const uint16_t * row = reinterpret_cast<const uint16_t *>(token_embd_.d + (size_t) tokens[t] * token_embd_.rb);
+                        embed_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
                     } else {
                         const float * row = reinterpret_cast<const float *>(token_embd_.d + (size_t) tokens[t] * token_embd_.rb);
                         embed_f32_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
@@ -5206,6 +5423,9 @@ class cuda_backend final : public backend {
                 if (token_embd_.type == T_Q8_0) {
                     const uint8_t * row = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
                     embed_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256>>>(row, dst, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_BF16) {
+                    const uint16_t * row = reinterpret_cast<const uint16_t *>(token_embd_.d + (size_t) tokens[t] * token_embd_.rb);
+                    embed_bf16_kernel<<<grid_for((int) E_, 256), 256>>>(row, dst, (int) E_, (int) S_);
                 } else if (token_embd_.type == T_F32) {
                     const float * row = reinterpret_cast<const float *>(token_embd_.d + (size_t) tokens[t] * token_embd_.rb);
                     embed_f32_kernel<<<grid_for((int) E_, 256), 256>>>(row, dst, (int) E_, (int) S_);
