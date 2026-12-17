@@ -155,6 +155,32 @@ inline bool uma_mostly_shared(bool vram_known, uint64_t vram_total, uint64_t dri
     return vram_known && driver_total > 0 && vram_total * 2 < driver_total;
 }
 
+// ---- file-backed expert read-ahead budget after GPU VRAM / copy allocations: bound warm_bytes to the remaining
+// non-VRAM expert bytes (`need`) and to actual post-allocation available RAM less `margin` (`avail == ~0` means
+// unknown).  On unified-memory APUs, VRAM allocations come out of the same physical RAM, so pre-allocation
+// MemAvailable double-counts the GPU pool and would otherwise over-warm and over-report RAM residency.
+inline uint64_t clamp_warm_bytes(uint64_t warm_bytes, uint64_t avail, uint64_t margin, uint64_t need) {
+    uint64_t out = std::min(warm_bytes, need);
+    if (avail != ~uint64_t{0}) {
+        const uint64_t room = avail > margin ? avail - margin : 0;
+        out = std::min(out, room);
+    }
+    return out;
+}
+
+// ---- how many file-backed (OS page cache) CPU-lane experts are currently in RAM for Model::tiers().
+// When `measured_resident >= 0` (Linux live mincore probe), use the measured resident count clamped to [0, cpu_experts].
+// Otherwise (Windows, where QueryWorkingSetEx excludes the Standby List, or unmapped fallback), cap `warm_bytes` by
+// live available physical RAM (`avail_now`, ~0 unknown) so reported RAM never exceeds physical memory.
+inline int page_cache_ram_experts(int cpu_experts, double cpu_blob, uint64_t warm_bytes, uint64_t avail_now,
+                                  int measured_resident) {
+    if (cpu_experts <= 0) return 0;
+    if (measured_resident >= 0) return std::min(cpu_experts, measured_resident);
+    if (cpu_blob <= 0.0) return 0;
+    const uint64_t cap = avail_now == ~uint64_t{0} ? warm_bytes : std::min(warm_bytes, avail_now);
+    return (int) std::min<double>((double) cpu_experts, (double) cap / cpu_blob);
+}
+
 // ---- mid-load expert arena fallback: how many slots of unit_bytes still fit in free_now while keeping reserve_bytes
 // free; always strictly less than planned_slots so a retry after an allocation failure never asks for the same size
 inline int shrink_slots_to_fit(int planned_slots, size_t unit_bytes, uint64_t free_now, uint64_t reserve_bytes) {

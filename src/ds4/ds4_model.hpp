@@ -453,7 +453,8 @@ public:
     struct Tiers {
         int vram = 0, ram = 0, cpu = 0;
         double vram_gb = 0, ram_gb = 0, cpu_blob = 0;
-        double disk_gb = 0;   // the CPU lane's experts neither copied nor read ahead into RAM: on the SSD only
+        double disk_gb = 0;   // the CPU lane's experts neither copied nor cached in RAM: on the SSD only
+        bool ram_cached = false;   // true when `ram` counts evictable OS page-cache experts rather than owned RAM
     };
     Tiers tiers() const;
 

@@ -1597,6 +1597,11 @@ struct Model::Impl {
     // what fits) instead of copied into RAM, and how much of them the load reads ahead (the most-routed first)
     bool file_experts = false;
     uint64_t warm_bytes = 0;
+    // cached live OS page-cache residency probe for Model::tiers() (Linux mincore, refreshed every ~3 s)
+    mutable std::mutex tiers_cache_mu;
+    mutable int tiers_cache_n = -1;
+    mutable double tiers_cache_bytes = 0.0;
+    mutable double tiers_cache_ms = -1e9;
     // DS4_TP_GGUF_UNEVEN=1: a GGUF group's members take its experts' FFN in whole blocks of tp_blk values, as even as
     // they go (splitb, the odd blocks going round the members layer by layer) instead of only even shares
     bool tp_uneven = false;
@@ -5639,6 +5644,13 @@ struct Model::Impl {
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
         if (helper_id >= 0 && !helper_select(err)) return false;
+        if (file_experts) {
+            uint64_t cpu_need = 0;
+            for (const Layer& l : L)
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] < 0 && !helper_owned(l, e)) cpu_need += l.blob;
+            warm_bytes = clamp_warm_bytes(warm_bytes, ram_room(), ram_margin(), cpu_need);
+        }
         if (!load_experts(err)) return false;
         if (!lent_ram_init(err)) return false;
         // (MAYA_MIXED_HELPER: the other engine's experts - after the loads, which would copy a helper's into its pool)
@@ -9552,9 +9564,16 @@ struct Model::Impl {
                 warm.erase(std::remove_if(warm.begin(), warm.end(),
                                           [&](const Warm& w) { return L[(size_t) w.layer].ram[(size_t) w.e] >= 0; }),
                            warm.end());
-                const uint64_t av = ram_room();
-                if (av != ~uint64_t{0}) warm_bytes = av > ram_margin() ? std::min<uint64_t>(warm_bytes, av - ram_margin()) : 0;
             }
+        }
+        // Re-clamp warm_bytes after VRAM uploads and any RAM copies: on unified-memory APUs, VRAM allocations come
+        // from the same physical RAM, so pre-place_experts MemAvailable double-counted the GPU pool.
+        if (!warm.empty()) {
+            uint64_t warm_need = 0;
+            for (const Warm& w : warm) warm_need += L[(size_t) w.layer].blob;
+            warm_bytes = clamp_warm_bytes(warm_bytes, ram_room(), ram_margin(), warm_need);
+        } else {
+            warm_bytes = 0;
         }
         if (store_request() != 0.0) {   // (--ssd-cache: the RAM store in place of the page cache's read-ahead below)
             std::vector<std::pair<int, int>> hot, unseen;
@@ -10768,13 +10787,18 @@ struct Model::Impl {
         uint64_t warm = 0;
         if (file_experts) {
             std::vector<std::pair<double, Job>> cand;
+            uint64_t cand_need = 0;
             for (const Layer& l : L) {
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
                 for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] < 0 && !helper_owned(l, e)) cand.push_back({sum > 0 ? p[e] / sum : 0.0, Job{l.il, e}});
+                    if (l.slot[(size_t) e] < 0 && !helper_owned(l, e)) {
+                        cand.push_back({sum > 0 ? p[e] / sum : 0.0, Job{l.il, e}});
+                        cand_need += l.region_bytes[(size_t) e];
+                    }
             }
+            warm_bytes = clamp_warm_bytes(warm_bytes, ram_room(), ram_margin(), cand_need);
             std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (const auto& c : cand) {
                 const uint64_t b = L[(size_t) c.second.layer].region_bytes[(size_t) c.second.e];
@@ -28231,10 +28255,10 @@ struct Model::Impl {
             char pci[32] = "-";
             if (cudaDeviceGetPCIBusId(pci, sizeof pci, d.id) != cudaSuccess) std::snprintf(pci, sizeof pci, "-");
             std::snprintf(b, sizeof b,
-                          "VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_ram=0 act=%zu drafter=%zu window=0 "
+                          "VRAM dev=%d pci=%s integrated=%d total=%zu free=%zu weights=%zu kv=%zu kv_ram=0 act=%zu drafter=%zu window=0 "
                           "pool=%zu helper=%zu tail=0 borrow=0 vision=0 vision_own=%zu prompt=%zu tp=%zu tp_n=%zu slots=%lld ctx=%lld "
                           "layers=%d-%d",
-                          d.id, pci, tot, fr, d.weights - mtp_dense - tp_w, d.caches - tp_kv, d.scratch, mtp_dense + mtp_exp,
+                          d.id, pci, d.integrated ? 1 : 0, tot, fr, d.weights - mtp_dense - tp_w, d.caches - tp_kv, d.scratch, mtp_dense + mtp_exp,
                           d.experts - mtp_exp - v_pool, d.id == helper_id ? helper_bytes : 0, vis, d.prompt - v_prompt,
                           tp_w + tp_kv, tn, slots,
                           (long long) o.max_context, a, z);
@@ -28250,10 +28274,10 @@ struct Model::Impl {
                 char pci[32] = "-";
                 if (cudaDeviceGetPCIBusId(pci, sizeof pci, helper_id) != cudaSuccess)
                     std::snprintf(pci, sizeof pci, "-");
-                std::snprintf(b, sizeof b, "VRAM dev=%d pci=%s total=%zu free=%zu weights=0 kv=0 kv_ram=0 act=0 drafter=0 "
+                std::snprintf(b, sizeof b, "VRAM dev=%d pci=%s integrated=%d total=%zu free=%zu weights=0 kv=0 kv_ram=0 act=0 drafter=0 "
                                           "window=0 pool=0 helper=%zu tail=0 borrow=0 vision=0 vision_own=0 prompt=0 "
                                           "tp=0 tp_n=1 slots=0 ctx=%lld layers=-1--1",
-                              helper_id, pci, tot, fr, helper_bytes, (long long) o.max_context);
+                              helper_id, pci, helper_integrated ? 1 : 0, tot, fr, helper_bytes, (long long) o.max_context);
                 v.push_back(b);
             }
             cudaSetDevice(previous);
@@ -28740,26 +28764,97 @@ const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }
 Model::Tiers Model::tiers() const {
+    constexpr double kGiB = 1073741824.0;
     const Impl& m = *p_;
     Tiers t;
     double cb = 0;
     for (const Layer& l : m.L) {
         if (l.mtp) continue;
         t.vram += l.n_vram;
-        t.vram_gb += (double) l.n_vram * (double) l.blob / 1e9;
+        t.vram_gb += (double) l.n_vram * (double) l.blob / kGiB;
         t.cpu += l.n_exp - l.n_vram;
         cb += (double) (l.n_exp - l.n_vram) * (double) l.blob;
     }
     t.cpu_blob = t.cpu > 0 ? cb / t.cpu : 0;
-    // in RAM: the copies (copy_experts / the RAM tier); in place, the read-ahead's share of the page cache; not in
-    // place (the experts copied whole into RAM): every CPU-lane expert
-    if (m.ram_held > 0) t.ram = m.ram_held;
-    else if (m.store) t.ram = 0;   // (the RAM store's, below)
-    else if (m.file_experts) t.ram = t.cpu_blob > 0 ? (int) std::min<double>(t.cpu, (double) m.warm_bytes / t.cpu_blob) : 0;
-    else t.ram = t.cpu;
+    // in RAM: the copies (copy_experts / the RAM tier) or the RAM store; in place (file_experts with no copies/store),
+    // live OS page-cache residency (Linux: mincore sampled, refreshed every 3 s; Windows: post-VRAM warm_bytes bounded
+    // by live available physical RAM); not in place: every CPU-lane expert was copied into RAM
+    double measured_bytes = -1.0;
+    if (m.ram_held > 0) {
+        t.ram = m.ram_held;
+    } else if (m.store) {
+        t.ram = 0;   // (the RAM store's, below)
+    } else if (m.file_experts) {
+        t.ram_cached = true;
+        int measured_n = -1;
+#if !defined(_WIN32)
+        if (!m.pk.maps.empty()) {
+            std::lock_guard<std::mutex> lk(m.tiers_cache_mu);
+            const double now = now_ms();
+            if (m.tiers_cache_n < 0 || now - m.tiers_cache_ms >= 3000.0) {
+                int cnt = 0;
+                double bytes = 0.0;
+                bool any_mapped = false;
+                for (const Layer& l : m.L) {
+                    if (l.mtp) continue;
+                    const bool mx = l.lay.fmt == gg::kFmtMXFP4;
+                    for (int e = 0; e < l.n_exp; ++e) {
+                        if (l.slot[(size_t) e] >= 0) continue;
+                        if (mx) {
+                            bool ok = true;
+                            for (int r = 0; r < 3; ++r) {
+                                const int fi = l.mx_file[r];
+                                if (fi < 0 || (size_t) fi >= m.pk.maps.size() || m.pk.maps[(size_t) fi].first == nullptr) {
+                                    ok = false;
+                                    break;
+                                }
+                                any_mapped = true;
+                                const uint8_t* ptr = m.pk.maps[(size_t) fi].first + l.mx_off[r] + (uint64_t) e * l.mx_stride[r];
+                                if (!os::resident_sampled(ptr, m.mx_part_bytes(l, r), 4)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (ok) {
+                                ++cnt;
+                                bytes += (double) l.blob;
+                            }
+                        } else if ((size_t) e < l.region_file.size()) {
+                            const int fi = l.region_file[(size_t) e];
+                            if (fi >= 0 && (size_t) fi < m.pk.maps.size() && m.pk.maps[(size_t) fi].first != nullptr) {
+                                any_mapped = true;
+                                if (os::resident_sampled(m.file_part(l, e), l.blob, 4)) {
+                                    ++cnt;
+                                    bytes += (double) l.blob;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (any_mapped) {
+                    m.tiers_cache_n = cnt;
+                    m.tiers_cache_bytes = bytes;
+                    m.tiers_cache_ms = now;
+                }
+            }
+            if (m.tiers_cache_n >= 0) {
+                measured_n = m.tiers_cache_n;
+                measured_bytes = m.tiers_cache_bytes;
+            }
+        }
+#endif
+        t.ram = page_cache_ram_experts(t.cpu, t.cpu_blob, m.warm_bytes, m.ram_room(), measured_n);
+    } else {
+        t.ram = t.cpu;
+    }
     if (m.store) t.ram = (int) std::min<size_t>((size_t) t.cpu, (size_t) t.ram + m.store->held());
-    t.ram_gb = t.ram * t.cpu_blob / 1e9;
-    t.disk_gb = std::max(0, t.cpu - t.ram) * t.cpu_blob / 1e9;
+    if (measured_bytes >= 0.0) {
+        t.ram_gb = std::min(cb, measured_bytes) / kGiB;
+        t.disk_gb = std::max(0.0, cb - measured_bytes) / kGiB;
+    } else {
+        t.ram_gb = t.ram * t.cpu_blob / kGiB;
+        t.disk_gb = std::max(0, t.cpu - t.ram) * t.cpu_blob / kGiB;
+    }
     return t;
 }
 

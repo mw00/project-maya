@@ -14,7 +14,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | flags (this tool) | 129 | 55 | 57 | 50 | 24 | 63 | 267 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
-| INFO / STAT keys | 46 | 83 | 39 | 42 | 41 | 48 | 137 |
+| INFO / STAT keys | 46 | 84 | 39 | 42 | 41 | 48 | 138 |
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - ds4: 55 flags here, 54 in the plan.
@@ -360,7 +360,7 @@ Experts split across GPUs (maya --expert-cache-device1..3, its placement; ik2 --
 
 The expert tiers per request on STAT and DONE: VRAM hits, RAM fetches, disk reads, promotions, the tiers' use (vram_hit ram_fetch disk promo vram_used ram_used ram_gb vram_gb ...) - PROTOCOL.md 10.3 lists the STAT tier keys
 
-- INFO / STAT keys: `ahead_hit` (ds4), `ahead_pf` (ds4), `disk` (maya, ds4, ik2, ling), `disk_gb` (maya, ds4, mm3), `disk_mb` (ds4), `promo` (maya, ds4, mm3, ik2, ling), `ram` (ds4), `ram_fetch` (maya, ds4, ik2, ling), `ram_gb` (maya, ds4, mm3, ik2, ling), `ram_used` (maya, ds4, mm3, ik2, ling), `ssd_gb` (ling), `ssd_slots` (ling), `vram_gb` (maya, ds4, mm3, hy4, ik2, ling), `vram_hit` (maya, ds4, mm3, hy4, ik2, ling), `vram_used` (maya, ds4, mm3, ik2, ling)
+- INFO / STAT keys: `ahead_hit` (ds4), `ahead_pf` (ds4), `disk` (maya, ds4, ik2, ling), `disk_gb` (maya, ds4, mm3), `disk_mb` (ds4), `promo` (maya, ds4, mm3, ik2, ling), `ram` (ds4), `ram_fetch` (maya, ds4, ik2, ling), `ram_gb` (maya, ds4, mm3, ik2, ling), `ram_kind` (ds4), `ram_used` (maya, ds4, mm3, ik2, ling), `ssd_gb` (ling), `ssd_slots` (ling), `vram_gb` (maya, ds4, mm3, hy4, ik2, ling), `vram_hit` (maya, ds4, mm3, hy4, ik2, ling), `vram_used` (maya, ds4, mm3, ik2, ling)
 
 ### expert-vram-tier
 
@@ -1312,6 +1312,7 @@ A key's kind: INFO or STAT (a line that starts with the word), fragment (a piece
 | `ram_experts` | ds4 (INFO) | expert-ram-tier |
 | `ram_fetch` | maya (STAT), ds4 (fragment), ik2 (fragment), ling (STAT) | expert-tier-stats |
 | `ram_gb` | maya (INFO/STAT), ds4 (fragment), mm3 (STAT), ik2 (fragment), ling (INFO/STAT) | expert-tier-stats |
+| `ram_kind` | ds4 (fragment) | expert-tier-stats |
 | `ram_slots` | maya (INFO/STAT), mm3 (INFO), ling (INFO/STAT) | experts-info |
 | `ram_used` | maya (STAT), ds4 (fragment), mm3 (STAT), ik2 (fragment), ling (STAT) | expert-tier-stats |
 | `reserve_short` | maya (INFO), ds4 (INFO), mm3 (INFO), hy4 (INFO) | late-reserve |
@@ -2743,7 +2744,7 @@ Rows section 3A has in words only - the status names the 3A item, and 3A writes 
 - `expert-hot-cache` (`--adapt-every`, `--adapt-swaps`, `--no-promo`, `--no-promote`, `--promote-lag`): planned: GPU backend (G12), 3A (a hot cache)
 - `expert-skip` (`skip_on`, `skipped`): planned: GPU backend (G12), 3A (GEN keys: the per-request tuning keys miss_skip_w, miss_skip_from)
 - `expert-split-gpus` (`--expert-cache-device1`, `--expert-cache-device2`, `--expert-cache-device3`, `--expert-cache-remote-placement`, `gpus`): planned: GPU backend (G12), 3A (Multi-GPU: experts split across GPUs, as maya-ik2 does with --gpus N)
-- `expert-tier-stats` (`ahead_hit`, `ahead_pf`, `disk`, `disk_gb`, `disk_mb`, `promo`, `ram`, `ram_fetch`, ... (15 in all)): partial: DONE's fields 9 and 10 carry the expert-cache hits and lookups and are tested (tests/qwen4moe/test_serve.cpp); STAT's vram_hit, ram_fetch, disk, promo, vram_used and ram_used come with the expert tiers: GPU backend (G12), 3A
+- `expert-tier-stats` (`ahead_hit`, `ahead_pf`, `disk`, `disk_gb`, `disk_mb`, `promo`, `ram`, `ram_fetch`, ... (16 in all)): partial: DONE's fields 9 and 10 carry the expert-cache hits and lookups and are tested (tests/qwen4moe/test_serve.cpp); STAT's vram_hit, ram_fetch, disk, promo, vram_used and ram_used come with the expert tiers: GPU backend (G12), 3A
 - `gpu-auto-sort` (`--auto-sort-gpus`, `--no-auto-sort-gpus`): planned: GPU backend (G12), 3A (Multi-GPU: GPU auto-sort)
 - `helper-gpu` (`helper`, `helper_allocated_bytes`, `helper_dead`, `helper_fb`, `helper_gpu`, `helper_held`, `helper_ms`, `helper_slots`): planned: GPU backend (G12), 3A (Mixed vendors: a helper GPU for the experts VRAM leaves over); D3 lets it follow the merge as "not yet" in docs/QWEN4.md
 - `kv-streaming` (`--kv-resident`, `--kv-streaming`, `kv_host_gb`, `kv_resident`, `kv_streaming`): planned: GPU backend (G12), 3A (KV streaming for long context); --kv-streaming and --kv-resident are accepted and ignored on the CPU path (q4_main.cpp)

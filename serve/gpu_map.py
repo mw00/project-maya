@@ -127,6 +127,8 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
                     "window": r.get("window", 0), "drafter": r.get("drafter", 0), "tail": r.get("tail", 0),
                     "borrow": r.get("borrow", 0), "lendable": r.get("vision", 0), "vision_lent": lent,
                     "vision_own": inside,
+                    "integrated": bool(r.get("integrated") or (card or {}).get("integrated")),
+                    "vram_dedicated": (card or {}).get("vram_dedicated"),
                     "slots": r.get("slots", 0), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
                     "tp_n": r.get("tp_n", 0),
                     "kv_ram": r.get("kv_ram", 0), "measured": "nvml" if own is not None else "start"})

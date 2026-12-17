@@ -236,6 +236,32 @@ int main() {
             }
         }
     }
+    {   // UMA / post-VRAM warm_bytes clamping and page-cache expert residency reporting
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        // 128 GiB Strix Halo (shared UMA): pre-place_experts warm_bytes was 40.5 GiB, but after allocating ~99 GiB of
+        // GTT VRAM only 15 GiB of MemAvailable remains beside an 8 GiB margin -> warm_bytes clamps to 7 GiB.
+        CHECK(d::clamp_warm_bytes(41 * GiB, 15 * GiB, 8 * GiB, 41 * GiB) == 7 * GiB);
+        // If post-VRAM MemAvailable is at or below the margin, warm_bytes clamps to 0 (never negative / wrap).
+        CHECK(d::clamp_warm_bytes(41 * GiB, 6 * GiB, 8 * GiB, 41 * GiB) == 0);
+        // Discrete GPU with plenty of RAM: bounded only by actual non-VRAM expert need.
+        CHECK(d::clamp_warm_bytes(60 * GiB, 150 * GiB, 8 * GiB, 40 * GiB) == 40 * GiB);
+        // Unknown avail (~0): preserves min(warm_bytes, need).
+        CHECK(d::clamp_warm_bytes(50 * GiB, unknown, 8 * GiB, 40 * GiB) == 40 * GiB);
+        // Page-cache expert count: Linux measured mincore takes precedence and clamps to [0, cpu_experts].
+        const double blob = 9.13 * 1048576.0;   // ~9.13 MiB/expert (DeepSeek)
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 920) == 920);
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 9999) == 4492);
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 0) == 0);
+        // Windows / fallback (measured_resident < 0): capped by min(warm_bytes, avail_now).
+        const int win_n = d::page_cache_ram_experts(4492, blob, 40 * GiB, 7 * GiB, -1);
+        CHECK(win_n > 750 && win_n < 850);
+        // When warm_bytes was already re-clamped to 7 GiB and 12 GiB is free, uses warm_bytes.
+        const int win_n2 = d::page_cache_ram_experts(4492, blob, 7 * GiB, 12 * GiB, -1);
+        CHECK(win_n2 == win_n);
+        // Unknown avail (~0) falls back to warm_bytes; zero cpu_experts or blob returns 0.
+        CHECK(d::page_cache_ram_experts(0, blob, 7 * GiB, 12 * GiB, -1) == 0);
+        CHECK(d::page_cache_ram_experts(4492, 0.0, 7 * GiB, 12 * GiB, -1) == 0);
+    }
     if (fails == 0) std::printf("ds4 prompt / memory rules: ok\n");
     return fails == 0 ? 0 : 1;
 }
