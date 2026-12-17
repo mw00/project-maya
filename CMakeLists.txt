@@ -65,6 +65,7 @@ option(MAYA_ENABLE_HIP "Build the HIP targets for gfx1100 wave32 hardware" OFF)
 option(MAYA_QWEN4MOE_ONLY "Build only maya-qwen4moe (the Qwen4 MoE engine)" OFF)
 if(MAYA_QWEN4MOE_ONLY)
   include(cmake/qwen4moe.cmake)
+  include(cmake/nemochonk.cmake)
   return()
 endif()
 option(MAYA_PREFILL_MMQ "Build the GGML MMQ prompt path for HIP (a HIP build needs it)" OFF)
@@ -2945,6 +2946,8 @@ endif()
 include(cmake/glm_dsa.cmake OPTIONAL)
 # the Qwen4 MoE engine (maya-qwen4moe), kept in its own file
 include(cmake/qwen4moe.cmake)
+# NemoChonk (maya-nemochonk), on the Qwen4 engine's libraries
+include(cmake/nemochonk.cmake)
 if(MAYA_CPU_X86 AND MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Clang")
   # (icx / clang-cl on Windows take MSVC's switches but, as clang, want each instruction set named:
   #  /arch:AVX512 has no VNNI / VBMI / BITALG, /arch:AVX2 has no AVX-VNNI, /arch:AVX has no F16C)
