@@ -2575,6 +2575,125 @@ __global__ void route_warp_kernel(const float* logits, const float* bias, int T,
     }
 }
 
+__device__ __forceinline__ bool cape_better(float va, int ia, float vb, int ib) {
+    if (ia == 0x7fffffff) return false;
+    if (ib == 0x7fffffff) return true;
+    const bool na = (va != va);
+    const bool nb = (vb != vb);
+    if (na != nb) return !na;
+    if (na) return ia < ib;
+    return va > vb || (va == vb && ia < ib);
+}
+
+// CAPE-inspired (arXiv:2612.24005) shared prefill expert pool for E == 128, K == 8: retains anchor row (T - 1)'s
+// top-K experts plus the top (pool_size - K) remaining experts ranked by 0.5 * anchor_score + 0.5 * preceding mean.
+// Uses Neumaier compensated FP32 accumulation (portable without FP64) and a 4-warp parallel deterministic argmax.
+__global__ void cape_pool_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int T, int K,
+                                 int pool_size, uint32_t* __restrict__ pool_mask) {
+    MAYA_SHARED(float, bv, 4);
+    MAYA_SHARED(int, bi, 4);
+    MAYA_SHARED(uint32_t, mask, 4);
+    MAYA_SHARED_VAR(int, win);
+    const int e = threadIdx.x;   // 128 threads, one per expert
+    const int lane = e & 31, warp = e >> 5;
+    float sum_p = 0.0f, comp = 0.0f;
+    for (int t = 0; t < T - 1; ++t) {
+        const float p = 1.0f / (1.0f + expf(-__ldg(logits + (size_t) t * 128 + e)));
+        const float s = sum_p + p;
+        comp += (sum_p >= p) ? ((sum_p - s) + p) : ((p - s) + sum_p);
+        sum_p = s;
+    }
+    const float b = __ldg(bias + e);
+    const float a_prob = 1.0f / (1.0f + expf(-__ldg(logits + (size_t) (T - 1) * 128 + e)));
+    const float anchor_s = a_prob + b;
+    const float prev_mean_s = (sum_p + comp) / (float) (T - 1) + b;
+    const float blend_s = 0.5f * anchor_s + 0.5f * prev_mean_s;
+    if (e == 0) {
+        mask[0] = 0u;
+        mask[1] = 0u;
+        mask[2] = 0u;
+        mask[3] = 0u;
+    }
+    bool picked = false;
+    for (int step = 0; step < pool_size; ++step) {
+        float best = picked ? -INFINITY : (step < K ? anchor_s : blend_s);
+        int idx = picked ? 0x7fffffff : e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (cape_better(ob, oi, best, idx)) best = ob, idx = oi;
+        }
+        if (lane == 0) bv[warp] = best, bi[warp] = idx;
+        __syncthreads();
+        if (e == 0) {
+            float b0 = bv[0];
+            int i0 = bi[0];
+            for (int w = 1; w < 4; ++w)
+                if (cape_better(bv[w], bi[w], b0, i0)) b0 = bv[w], i0 = bi[w];
+            win = i0;
+            if (i0 < 128) mask[i0 >> 5] |= (1u << (i0 & 31));
+        }
+        __syncthreads();
+        if (e == win) picked = true;
+    }
+    if (e < 4) pool_mask[e] = mask[e];
+}
+
+// Single-warp router restricted to caller-owned 128-bit pool_mask (E == 128, K == 8).
+__global__ void route_warp_cape_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int T, int K,
+                                       float scale, const uint32_t* __restrict__ pool_mask, int* __restrict__ top,
+                                       float* __restrict__ w) {
+    const int t = blockIdx.x, lane = threadIdx.x;   // 32 threads
+    const float* l = logits + (size_t) t * 128;
+    const uint32_t pm[4] = {__ldg(pool_mask + 0), __ldg(pool_mask + 1), __ldg(pool_mask + 2), __ldg(pool_mask + 3)};
+    float val[4];
+    bool avail[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int e = lane + m * 32;
+        avail[m] = (pm[m] & (1u << lane)) != 0u;
+        val[m] = avail[m] ? (1.0f / (1.0f + expf(-__ldg(l + e))) + __ldg(bias + e)) : -INFINITY;
+    }
+    int ch[kRouteMax];
+    for (int k = 0; k < K; ++k) {
+        float best = -INFINITY;
+        int idx = 0x7fffffff;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int e = lane + m * 32;
+            if (avail[m] && cape_better(val[m], e, best, idx)) best = val[m], idx = e;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (cape_better(ob, oi, best, idx)) best = ob, idx = oi;
+        }
+        ch[k] = idx;
+        if (idx < 128 && (idx & 31) == lane) avail[idx >> 5] = false;
+    }
+    if (lane == 0) {
+        for (int a = 1; a < K; ++a) {   // ascending expert order
+            const int x = ch[a];
+            int b = a - 1;
+            for (; b >= 0 && ch[b] > x; --b) ch[b + 1] = ch[b];
+            ch[b + 1] = x;
+        }
+        float sc[kRouteMax], sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const float x = __ldg(l + ch[k]);
+            const float s = (x == x) ? (1.0f / (1.0f + expf(-x))) : 0.0f;
+            sc[k] = s;
+            sum += s;
+        }
+        for (int k = 0; k < K; ++k) {
+            top[(size_t) t * K + k] = ch[k];
+            w[(size_t) t * K + k] = sc[k] / (sum + 1e-20f) * scale;
+        }
+    }
+}
+
 // a block a token: the scores in shared memory, then K rounds of the block's argmax (ties: the lower expert)
 __global__ void route_kernel(const float* logits, const float* bias, int T, int E, int K, float scale, int* top,
                              float* w) {
@@ -8411,6 +8530,23 @@ void route(const float* logits, const float* bias, int T, int E, int K, float sc
     }
     MAYA_LAUNCH_DYN(T, 128, (size_t) E * 4, s, route_kernel)(logits, bias, T, E, K, scale, top, w);
     check("route");
+}
+
+void route_cape(const float* logits, const float* bias, int T, int E, int K, float scale, int pool_size,
+                uint32_t* pool_mask, int* top, float* w, cudaStream_t s) {
+    if (T <= 0) return;
+    if (K < 1 || K > kRouteMax) {
+        std::fprintf(stderr, "ik2::k::route_cape: K %d\n", K);
+        std::abort();
+    }
+    if (!pool_mask || E != 128 || K != 8 || T < kCapeMinSeg || T > kCapeMaxSeg || pool_size <= K || pool_size >= E) {
+        route(logits, bias, T, E, K, scale, top, w, s);
+        return;
+    }
+    MAYA_LAUNCH(1, 128, s, cape_pool_kernel)(logits, bias, T, K, pool_size, pool_mask);
+    check("cape_pool");
+    MAYA_LAUNCH(T, 32, s, route_warp_cape_kernel)(logits, bias, T, K, scale, pool_mask, top, w);
+    check("route_warp_cape");
 }
 
 void gather_f16(const float* x, const int* idx, int n, int C, uint16_t* y, cudaStream_t s) {
