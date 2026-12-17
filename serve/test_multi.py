@@ -367,6 +367,26 @@ class AWedgedRequest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5.0)          # not the old wait-for-ever
         self.assertEqual(self.engine._routes, {})                  # its queue is gone: the place went back
 
+    def test_a_request_the_engine_says_is_waiting_goes_on(self):
+        """maya-hy4 --parallel 2: `PP <rid> waits` while it stands behind another request.  A sign of life and no prompt read."""
+        waits = ('        if f and f[0] == "GEN":\n            rid = dict(x.split("=", 1) for x in f[2:-1] if "=" in x)["rid"]\n'
+                 '            for _ in range(10):\n                out("PP %s waits" % rid)\n                time.sleep(0.2)\n'
+                 '            out("T %s 42" % rid)\n            out("DONE %s 1 10 5.0 1.0 eos 0 0 0 0 0" % rid)\n')
+        path = self.path.with_name("waiting-engine.py")
+        path.write_text(SILENT_ENGINE.replace('        if f and f[0] == "GEN":\n', waits + "            continue\n"
+                                              '        if f and f[0] == "GEN":\n'))
+        path.chmod(0o755)
+        engine = StrataEngine(script_exe(path), [])
+        try:
+            self.srv.REQUEST_QUIET_S = 1.0                         # (it waits for 2 s)
+            seen = [(t, engine.own_progress(), engine.progress)
+                    for t in engine.generate(list(range(10)), 10, {}, threading.Event())]
+        finally:
+            engine.close()
+        self.assertEqual([t for t, *_ in seen if t is not None], [42])
+        self.assertGreaterEqual(len(seen), 11)                     # (a heartbeat at each line)
+        self.assertEqual({p for _, *p2 in seen for p in p2}, {None})
+
     def test_a_cancelled_request_is_drained_for_a_bounded_time(self):
         self.srv.REQUEST_QUIET_S = 0
         self.srv.DRAIN_S = 0.3

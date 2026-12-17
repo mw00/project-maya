@@ -93,6 +93,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -117,6 +118,7 @@
 #include "hy4_lines.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
+#include "hy4_pick.hpp"
 #include "hy4_plan.hpp"
 #include "hy4_sample.hpp"
 #include "mm3_os.hpp"
@@ -427,6 +429,7 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
+        else if (k == "rid") r.rid = std::atoi(v.c_str());   // (--parallel)
         // (keys this engine does not use are taken and ignored)
     }
     return !r.ids.empty();
@@ -1634,6 +1637,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     return 0;
 }
 
+#include "hy4_serve_chats.inc"
+
 // --bench-lane (no GPU): the CPU lane's routed experts of one layer, n experts a call for one token, at several thread
 // counts - each call's experts picked at random, every expert read once first (the page cache)
 int bench_lane(const std::string& pack_dir, int il, int n_exp_call, int n_tok) {
@@ -2248,6 +2253,7 @@ int main(int argc, char** argv) {
     std::string drafting, draft_trial;   // (--drafting; --mtp / --dfly2 by name; --draft-trial: a trial's child)
     int n_draft = -1;   // (the loaded drafter's own: 3 with the MTP block, the DFly2 drafter's count)
     float floor = -1.0f;   // (the loaded drafter's own: 0.55 with the MTP block, 0.8 with the DFly2 drafter)
+    int parallel = 1;           // (--parallel: requests at once, o.chats with it)
     int n_more = 1, need = 1;   // (--draft-more / --draft-streak: the MTP block's drafts)
     LookupArgs la;              // (--lookup on|off / --lookup-max N / --lookup-match N: the copy drafts)
     if (const char* e = std::getenv("HY4_LOOKUP")) la.on = std::atoi(e) != 0;
@@ -2268,6 +2274,7 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = next();
         else if (a == "--ids") ids_arg = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
+        else if (a == "--parallel") parallel = std::max(1, std::atoi(next().c_str())), o.chats = std::min(parallel, hy4::kChatsMax);
         // (tests: the later chats' room alone - --serve answers one request at a time, on --parallel's placement)
         else if (a == "--chats") o.chats = std::max(1, std::atoi(next().c_str()));
         else if (a == "--chat-ctx") o.chat_ctx = std::atoll(next().c_str());
@@ -2405,6 +2412,10 @@ int main(int argc, char** argv) {
             if (std::find(std::begin(drop1), std::end(drop1), x) == std::end(drop1)) child_args.push_back(x);
         }
     }
+    if (serving && parallel > hy4::kChatsMax) {
+        std::printf("NOTE --parallel %d: Hy4-Flash answers at most %d requests at once - %d\n", parallel, hy4::kChatsMax, hy4::kChatsMax);
+        parallel = o.chats = hy4::kChatsMax;
+    }
     if (const std::string why = hy4::chats_refused(o.chats); !why.empty()) {   // (before a drafting trial loads the model)
         std::fprintf(stderr, "maya-hy4: %s\n", why.c_str());
         return 2;
@@ -2429,6 +2440,15 @@ int main(int argc, char** argv) {
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
     if (!chats_test.empty()) return run_chats(m, chats_test, gen, n_draft, floor, o.chats);
+    if (serving && parallel > 1) {
+        const std::string why = m.chats_why_not();
+        if (why.empty() && la.on && la.cap_max > 0)
+            std::printf("NOTE --parallel %d: no copy drafts (--lookup), they are for one conversation at a time\n", parallel);
+        if (why.empty()) return serve_chats(m, eos, n_draft, floor, o.chats);
+        std::printf("NOTE --parallel %d is off, requests are answered one at a time: %s\n", o.chats, why.c_str());
+        if (m.chats_room() > 1)   // (found only once the model was loaded: the plan had given it its room)
+            std::printf("NOTE the second conversation's VRAM stays taken until a start without --parallel, fewer experts are in VRAM\n");
+    }
     if (serving) return serve(m, eos, n_draft, floor, n_more, sure, need, o.pack, la);
     if (kld.rfind("topk:", 0) == 0) return run_kld_topk(m, kld.substr(5), chunks, kld_save);
     if (!kld.empty()) return run_kld(m, kld, chunks, kld_save);
