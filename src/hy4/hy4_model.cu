@@ -22,6 +22,7 @@
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "hy4_lane_exl3.hpp"
 #include "hy4_expert.hpp"
 #include "hy4_tp.hpp"
 #include "hy4_tp_ffn0.hpp"
@@ -36,6 +37,13 @@
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
 #include "maya/core/on_device.hpp"
+// routed experts in EXL3 form on the GPU: NVIDIA only so far (AMD, Intel: the load refuses them)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#define HY4_EXL3_GPU 1
+#include "hy4_exl3_gpu.hpp"
+#else
+#define HY4_EXL3_GPU 0
+#endif
 #include "../core/vram_late.hpp"      // (#1026: the reserve held for the whole run)
 #include "maya/platform/memory.hpp"   // (--pin-experts/--pin-engram: lock_resident, the engines' own resident lock)
 
@@ -388,11 +396,13 @@ struct Layer {
     float* router_b = nullptr;
     uint8_t* experts = nullptr;  // the VRAM experts, a blob a slot
     size_t blob = 0, tr[3] = {0, 0, 0};
+    const Exl3Layer* ex3 = nullptr;   // (its experts in EXL3 form: where they lie in the files.  Else tg / td, tr)
     int tg = 0, td = 0;
     int n_res = 0;               // (the plan) experts in VRAM; the others on the CPU lane
     std::vector<int> slot_of;    // each expert's slot (-1: the CPU lane's), and on the device
     int* slot_d = nullptr;
     CpuExperts cex;              // the CPU lane's view of the layer's experts (the file's tensors)
+    CpuExl3 cx3;                 // ... of the ones in EXL3 form (ex3)
     // the GPU fetch (Impl::Fetch): its experts' blobs in pinned RAM as the layer's GPU addresses them, each VRAM slot's
     // expert, the experts' scores (and the start's slots and scores, put back after a trial)
     bool fx_on = false;
@@ -629,7 +639,7 @@ struct Gpu {
 
 // the host's copy of layer l's experts and their places in its slots (and in staging blobs)
 static ExpertPieces<CpuExperts> pieces(const Layer& l) {
-    return expert_pieces(l.cex, l.tr);
+    return l.ex3 ? expert_pieces(l.cex, l.ex3->at, l.ex3->bytes) : expert_pieces(l.cex, l.tr);
 }
 
 struct Model::Impl {
@@ -2067,6 +2077,7 @@ struct Model::Impl {
         return b;
     }
     size_t expert_bytes(int il) const {
+        if (const Exl3Layer* x = pk.exl3.get(il)) return x->slot();   // (one copy from the slot's start, no padding inside)
         size_t b = 0;
         const std::string pre = "blk." + std::to_string(il) + ".";
         for (const auto& [n, t] : pk.t)
@@ -2591,6 +2602,11 @@ struct Model::Impl {
                            "layers split over the GPUs - --tp N asks for it");
         }
 #endif
+        if (o.tp < 0 && devs.size() > 1 && pk.exl3.any()) {   // (load_exl3 refuses them, so auto must not choose it; --tp N: its error)
+            o.tp = 0;
+            info.push_back("INFO tensor parallel and the helper split not taken: EXL3 experts run on whole layers only, the "
+                           "layers split over the GPUs");
+        }
         if (o.tp != 0 && o.tp != 1) {
             int N = o.tp;
             if (N < 0) {
@@ -2795,7 +2811,8 @@ struct Model::Impl {
         }
         const char* hse = std::getenv("HY4_SPLIT_HELPER");
         const int hs_env = hse && *hse ? std::atoi(hse) : -1;
-        if (hs_env != 0 && devs.size() >= 2 && o.layer_split.empty() && o.tp <= 0 &&
+        // (EXL3 experts: whole layers only, not by itself; asked for, load_exl3 says why not)
+        if (hs_env != 0 && (hs_env > 0 || !pk.exl3.any()) && devs.size() >= 2 && o.layer_split.empty() && o.tp <= 0 &&
             helper_split(devs, free_b, err, hs_env > 0)) {
             head_gpu = hs_lead;
             return true;
@@ -4042,6 +4059,53 @@ struct Model::Impl {
         CK(cudaMemcpy(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice));
         return true;
     }
+    // The layer's experts in EXL3 form (hy4_exl3_pack.hpp): an expert is one run of bytes in the file and lies in its slot
+    // as it does there.  HY4_EXL3_CHECK=1: every slot read back and compared, 2: with one byte made wrong on the way (it has
+    // to be found)
+    std::atomic<long long> x3_checked{0};   // (two GPUs load at once)
+    bool load_exl3(Layer& l, Gpu& gp, const Exl3Layer& x, std::string& err) {
+        l.ex3 = &x;
+        l.ffe = g.n_ff_exp;
+        l.blob = x.slot();
+        l.n_res = std::max(0, std::min(l.n_res, g.n_expert));
+        std::vector<int> res;
+        if (!expert_slots(l, gp, 1, res, err)) return false;
+        if (l.partial()) {   // (the CPU lane reads the others where they lie)
+            l.cx3.at = x.at.data();
+            for (int r = 0; r < 3; ++r) l.cx3.suh[r] = x.suh[r], l.cx3.svh[r] = x.svh[r], l.cx3.trellis[r] = x.trellis[r];
+            l.cx3.n_embd = x.n_in, l.cx3.n_ff = x.n_out, l.cx3.k2 = x.k2;
+            l.cx3.limit = g.limit[(size_t) l.il];
+            l.cx3.bytes = x.bytes;
+            std::string why;
+            if (!l.cx3.ok(why)) {
+                err = "blk." + std::to_string(l.il) + ": the CPU lane does not take these experts: " + why;
+                return false;
+            }
+        }
+        static const int check = std::getenv("HY4_EXL3_CHECK") ? std::atoi(std::getenv("HY4_EXL3_CHECK")) : 0;
+        constexpr int kAtOnce = 64;
+        std::vector<uint8_t> host(l.blob * kAtOnce), back(check ? host.size() : 0);
+        for (int s0 = 0; s0 < l.n_res; s0 += kAtOnce) {
+            const int ne = std::min(kAtOnce, l.n_res - s0);
+            const size_t n = l.blob * (size_t) ne;
+            for (int i = 0; i < ne; ++i)
+                std::memcpy(host.data() + (size_t) i * l.blob, x.at[(size_t) res[(size_t) (s0 + i)]], x.bytes);
+            if (check == 2) host[n / 2] ^= 1;
+            CK(cudaMemcpy(l.experts + (size_t) s0 * l.blob, host.data(), n, cudaMemcpyHostToDevice));
+            if (!check) continue;
+            CK(cudaMemcpy(back.data(), l.experts + (size_t) s0 * l.blob, n, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < ne; ++i) {   // (against the file, not against the buffer that was sent)
+                const int e = res[(size_t) (s0 + i)];
+                if (l.slot_of[(size_t) e] != s0 + i || std::memcmp(back.data() + (size_t) i * l.blob, x.at[(size_t) e], x.bytes) != 0) {
+                    err = "HY4_EXL3_CHECK: layer " + std::to_string(l.il) + ", slot " + std::to_string(s0 + i) +
+                          " does not hold expert " + std::to_string(e);
+                    return false;
+                }
+                ++x3_checked;
+            }
+        }
+        return true;
+    }
     // (m, N: tensor-parallel member m of N's slice - its heads, its share of the dense and shared FFNs' widths, its
     //  slices of the routed experts - the rest whole; N 1: the whole layer)
     bool load_layer(Layer& l, std::string& err, int m = 0, int N = 1, int units = 0) {
@@ -4150,6 +4214,32 @@ struct Model::Impl {
             if (l.router.type != kF32 && !l.router.f32_src) {
                 err = p + "ffn_gate_inp: not F32";
                 return false;
+            }
+            if (const Exl3Layer* x = l.mtp ? nullptr : pk.exl3.get(il)) {
+                if (N > 1 || l.hs_peer) {
+                    err = p + ": EXL3 experts run on whole layers only (no --tensor-parallel, no helper split)";
+                    return false;
+                }
+#if HY4_EXL3_GPU
+                if (!maya::kernels::exl3::mma_supported()) {   // (older cards take other kernels, never run with this model)
+                    err = p + ": EXL3 experts need an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series on)";
+                    return false;
+                }
+                if (exl3_old_kernels(std::getenv(("MAYA_GLM_EXL3_DECODE" + std::to_string(gp.dev)).c_str()),
+                                     std::getenv("MAYA_GLM_EXL3_DECODE"))) {
+                    err = p + ": EXL3 experts do not run with MAYA_GLM_EXL3_DECODE=legacy (the kernels of older GPUs)";
+                    return false;
+                }
+                // (the kernels' scratch on this stream, about 10 MB: here, not in the first answer)
+                if (!maya::kernels::exl3::prepare(gp.s)) {
+                    err = p + ": no memory for the EXL3 kernels' scratch";
+                    return false;
+                }
+#else
+                err = p + ": EXL3 experts run on NVIDIA GPUs only";
+                return false;
+#endif
+                return load_exl3(l, gp, *x, err) && caches(l, gp, err);
             }
             const Tensor *tg = need(p + "ffn_gate_exps.weight", err), *tu = tg ? need(p + "ffn_up_exps.weight", err) : nullptr,
                          *td = tu ? need(p + "ffn_down_exps.weight", err) : nullptr;
@@ -4306,6 +4396,10 @@ struct Model::Impl {
         CK(cudaSetDevice(gp.dev));
         const int il = pl.il, lat = g.n_lat, ff = g.n_ff_exp;
         const std::string p = "blk." + std::to_string(il) + ".";
+        if (pk.exl3.any()) {
+            err = p + ": EXL3 experts do not run with the helper split";
+            return false;
+        }
         pl.dense = false;
         pl.mtp = false;
         pl.tpm = -1;
@@ -5341,6 +5435,10 @@ struct Model::Impl {
             // (--pin-experts / HY4_PIN_EXPERTS: the routed experts' mapped pages locked in RAM - the CPU lane reads a
             //  token's experts from them, and a page evicted under pressure is a disk read in the middle of an answer)
             if (const char* e = std::getenv("HY4_PIN_EXPERTS"); e && *e && std::atoi(e) != 0) o.pin_experts = true;
+            if (o.pin_experts && pk.exl3.any()) {
+                err = "--pin-experts / HY4_PIN_EXPERTS does not run with EXL3 experts";
+                return false;
+            }
             if (o.pin_experts) {
                 const double tp0 = now_s();
                 size_t got = 0, want = 0, ranges = 0;
@@ -5547,6 +5645,9 @@ struct Model::Impl {
                 }
                 n_all += g.n_expert;
             }
+        if (x3_checked > 0)
+            info.push_back("INFO HY4_EXL3_CHECK: " + std::to_string(x3_checked.load()) + " slots read back, 0 wrong, of " +
+                           std::to_string(n_res) + " experts in VRAM");
         // HY4_HOT acts where a layer's GPU holds some of its routed experts and the CPU lane or peer GPU the others
         if (hot.on && tp <= 1) {
             bool acts = false;
@@ -5665,7 +5766,7 @@ struct Model::Impl {
                     if (l.on_lane(e)) cpu.push_back(e);
                 on_cpu.emplace_back(&l, std::move(cpu));
             }
-            if (lane->nodes() > 1) {
+            if (lane->nodes() > 1 && !pk.exl3.any()) {   // (EXL3 experts: every node's threads read every expert)
                 const int nodes = lane->nodes();
                 placing.store(true);
                 placer = std::thread([this, nodes, on_cpu = std::move(on_cpu)] {
@@ -5696,7 +5797,7 @@ struct Model::Impl {
 #endif
                 if (warm && avail > 0 && (double) avail > 1.1 * (double) lane_bytes + 2e9) {
                     info.push_back("INFO CPU lane: its experts are read into memory in the background");
-                    dma_want = nv_switch("HY4_STREAM_DMA") && tp <= 1;
+                    dma_want = nv_switch("HY4_STREAM_DMA") && tp <= 1 && !pk.exl3.any();   // (EXL3: through the pinned buffer)
                     // (looked at here for the prompt route's key, and again when the pages are registered)
                     const DmaRoom room = dma_room_now((double) avail, (double) lane_bytes);
                     if (dma_want && room != DmaRoom::fits) {
@@ -5708,7 +5809,10 @@ struct Model::Impl {
 #if defined(__linux__)
                         (void) nice(10);
 #endif
-                        for (const auto& [l, cpu] : on_cpu) warm_experts(l->cex, cpu, placer_stop);
+                        for (const auto& [l, cpu] : on_cpu) {
+                            if (l->ex3) warm_experts(l->cx3, cpu, placer_stop);
+                            else warm_experts(l->cex, cpu, placer_stop);
+                        }
                         if (dma_want && !placer_stop.load()) dma_register(on_cpu);
                         placing.store(false);
                     });
@@ -6840,6 +6944,37 @@ struct Model::Impl {
         return ok;
     }
 
+#if HY4_EXL3_GPU
+    // routed_token for a layer in EXL3 form (hy4_exl3_gpu.hpp): the grouped form for one token too, gp.lat's F32 rows
+    bool routed_token_exl3(Layer& l, Gpu& gp, int T, const int* slot, float* out, bool* out_pre) {
+        // (the doubled rows lie in the buffer of the GGUF form's int8 h rows, not used here)
+        if ((size_t) 2 * T * g.n_lat * sizeof(float) > (size_t) 16 * W * l.ffe * sizeof(*gp.ehq)) return false;
+        Exl3Window q;
+        q.experts = l.experts;
+        q.blob = l.blob;
+        q.ids = gp.ids;
+        q.slot = slot;
+        q.w = gp.rw;
+        q.x = gp.lat;
+        q.T = T;
+        q.n_used = g.n_used;
+        q.n_exp = g.n_expert;
+        q.limit = g.limit[(size_t) l.il];
+        q.grp_ptr = gp.grp_ptr;
+        q.grp_start = gp.grp_start;
+        q.grp_ent = gp.grp_ent;
+        q.n_groups = gp.n_groups;
+        q.x2 = (float*) (void*) gp.ehq;
+        q.h = gp.eh;
+        q.part = gp.part;
+        if (!exl3_window(*l.ex3, q, gp.s)) return false;
+        const bool pre = k::moe_sum(gp.part, T, g.n_used, g.n_lat, gp.rw, out, gp.s,
+                                    q8o(q8f(T) && out_pre != nullptr, gp.xq, gp.xd));
+        if (out_pre != nullptr) *out_pre = pre;
+        return true;
+    }
+#endif
+
     // A window's routed experts on the token path (T <= W): gp.lat's int8 rows through ds4_iq's plan (one token) or
     // grouped (a few) form, each token's weighted sum -> out [T][n_lat]; slot: the GPU's expert set (its weights in
     // gp.rw zeroed for the others)
@@ -6848,6 +6983,9 @@ struct Model::Impl {
     //  lat_made: gp.x2q / gp.x2d hold gp.lat's int8 rows already - one token's row, a window's each twice)
     bool routed_token(Layer& l, Gpu& gp, int T, const int* slot, float* out, const unsigned long long* eptr = nullptr,
                       const int* who = nullptr, bool* out_pre = nullptr, bool lat_made = false) {
+#if HY4_EXL3_GPU
+        if (l.ex3) return eptr == nullptr && routed_token_exl3(l, gp, T, slot, out, out_pre);
+#endif
         const int lat = g.n_lat, ffe = l.ffe, nu = g.n_used;
         cudaStream_t s = gp.s;
         bool ok = true;
@@ -6945,7 +7083,7 @@ struct Model::Impl {
         int probe_l = -1;
         for (Layer& l : L) {
             if (!l.partial()) continue;
-            if (!l.cex.q4x_can()) return;   // (every lane layer of the form, or none)
+            if (l.ex3 || !l.cex.q4x_can()) return;   // (every lane layer of the form, or none)
             per = std::max(per, (double) (2 * l.cex.q4x_gu + l.cex.q4x_d));
             lane_b += (double) (g.n_expert - l.n_res) * (double) pieces(l).sum();
             if (probe_l < 0) probe_l = l.il;
@@ -7256,6 +7394,7 @@ struct Model::Impl {
                       std::max(1, tp), (unsigned long long) h, q4x_on ? "on" : "off", fetch_name(fx.mode),
                       dma_want ? "|stream DMA" : "", stream_overlap() ? "|stream overlap" : "");
         d += buf;
+        if (pk.exl3.any()) d += std::string("|EXL3 lane ") + lane_exl3_kernels_id();
         return q4x_memo_key(d, lane->threads() + 1);
     }
     // the route's line in route.file for `key` (false: none, or one it cannot read)
@@ -7751,8 +7890,8 @@ struct Model::Impl {
         if (!tp_ps_init(err)) return false;
         char buf[300];
         if (!ps_want) return true;
-        if (!lane || tp > 1 || G.size() != 1 || fx.want != 0 || !o.profile_out.empty()) {
-            info.push_back("INFO HY4_PSTREAM: off (one GPU, the CPU lane, no GPU fetch, no expert profile)");
+        if (!lane || tp > 1 || G.size() != 1 || fx.want != 0 || !o.profile_out.empty() || pk.exl3.any()) {
+            info.push_back("INFO HY4_PSTREAM: off (one GPU, the CPU lane, no GPU fetch, no expert profile, no EXL3 experts)");
             return true;
         }
         if (const char* m = std::getenv("HY4_PSTREAM_MIN_T")) ps.min_T = std::max(64, std::atoi(m));
@@ -7894,6 +8033,10 @@ struct Model::Impl {
         fx.want = fetch_parse(v, k);
         if (fx.want < 0) {
             err = "--gpu-fetch / HY4_FETCH " + v + ": not off, auto, gpu, lane or mix:K";
+            return false;
+        }
+        if (fx.want != 0 && pk.exl3.any()) {
+            err = "--gpu-fetch / HY4_FETCH does not run with EXL3 experts";
             return false;
         }
         if (fx.want == 0 || fx.want == 4 || !lane) return true;
@@ -8934,6 +9077,17 @@ struct Model::Impl {
         a0.td = l.td;
         a0.act = iq::kActSwiglu;
         auto run = [&](int e0, int e1) -> bool {   // (the slots e0 .. e1 - 1)
+#if HY4_EXL3_GPU
+            if (l.ex3) {
+                int most = 0;
+                for (int e = e0; e < e1; ++e) most = std::max(most, b[(size_t) e + 1] - b[(size_t) e]);
+                if (exl3_sets(*l.ex3, a0.wbase + (size_t) e0 * a0.stride, a0.stride, e1 - e0, gp.bounds + e0, gp.stok, most,
+                              a0.limit, gp.lat, gp.sh16, gp.sy, s))
+                    return true;
+                err = "layer " + std::to_string(l.il) + ": the EXL3 experts' sets did not run";
+                return false;
+            }
+#endif
             iq::SetArgs a = a0;
             a.bounds = gp.bounds + e0;
             a.wbase = a0.wbase + (size_t) e0 * a0.stride;
@@ -9082,6 +9236,13 @@ struct Model::Impl {
         std::vector<PageRun> want;
         for (const auto& [l, cpu] : on_cpu) {
             const CpuExperts& cx = l->cex;
+            if (l->ex3) {   // (an expert is one run, wherever it lies)
+                for (const int e : cpu) {
+                    const uintptr_t at = (uintptr_t) l->ex3->at[(size_t) e];
+                    want.emplace_back(at & ~(pg - 1), (at + l->ex3->bytes + pg - 1) & ~(pg - 1));
+                }
+                continue;
+            }
             if (cx.blobp || cx.step || cpu.empty()) continue;   // (the file's tensors only)
             for (int role = 0; role < 3; ++role) {
                 const uint8_t* base = role == 0 ? cx.gate : role == 1 ? cx.up : cx.down;
@@ -10159,7 +10320,8 @@ struct Model::Impl {
                     if (!none) {
                         std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
                         if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
-                        cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
+                        if (l.ex3) cpu_experts(*lane, l.cx3, S.lane_entries, S.h_lat, T, S.h_cpu);
+                        else cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
                     }
                     const double ms = (now_s() - tc) * 1e3;
                     if (three.on && (!ok || !three_add(T, S.h_cpu, err))) return false;
