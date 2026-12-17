@@ -87,6 +87,7 @@
 // OUT: this run's own log-probabilities in the same format, a base for another setting's --kld.
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -108,6 +109,7 @@
 
 #include "hy4_answer.hpp"
 #include "hy4_chats.hpp"
+#include "hy4_chats_probe.hpp"
 #include "hy4_inside.hpp"
 #include "hy4_free_wait.hpp"
 #include "hy4_kernels.cuh"
@@ -2233,9 +2235,11 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
     return true;
 }
 
+#include "hy4_chats_test.inc"
+
 int main(int argc, char** argv) {
     hy4::Options o;
-    std::string ids_arg, kld;
+    std::string ids_arg, kld, chats_test;
     int gen = 0, chunks = 0;
     bool top = false, serving = false;
     int trace = 0;
@@ -2267,6 +2271,7 @@ int main(int argc, char** argv) {
         // (tests: the later chats' room alone - --serve answers one request at a time, on --parallel's placement)
         else if (a == "--chats") o.chats = std::max(1, std::atoi(next().c_str()));
         else if (a == "--chat-ctx") o.chat_ctx = std::atoll(next().c_str());
+        else if (a == "--chats-test") chats_test = next();
         else if (a == "--gpus") o.gpus = parse_list(next());
         else if (a == "--max-context") o.max_ctx = std::atoll(next().c_str());
         else if (a == "--snap-every") o.snap_every = std::max(0, std::atoi(next().c_str()));   // (restore points)
@@ -2390,7 +2395,7 @@ int main(int argc, char** argv) {
     {
         static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
-                                      "--trace", "--images", "--kld-save", "--profile-out"};
+                                      "--trace", "--images", "--chats-test", "--kld-save", "--profile-out"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {
@@ -2423,6 +2428,7 @@ int main(int argc, char** argv) {
     // (--draft-more: the MTP block's drafts - the DFly2 drafter's round is one pass of its own count; a step's window,
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
+    if (!chats_test.empty()) return run_chats(m, chats_test, gen, n_draft, floor, o.chats);
     if (serving) return serve(m, eos, n_draft, floor, n_more, sure, need, o.pack, la);
     if (kld.rfind("topk:", 0) == 0) return run_kld_topk(m, kld.substr(5), chunks, kld_save);
     if (!kld.empty()) return run_kld(m, kld, chunks, kld_save);

@@ -150,6 +150,7 @@ public:
     // (pause: set by any thread - every chat parks behind its next accept, then the run is over)
     bool chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std::string& err,
                   const std::atomic<bool>* pause = nullptr);
+    friend struct ChatsProbe;   // (the test driver's looks inside, hy4_chats_probe.hpp)
     bool has_mtp() const;
     /// The DFly2 drafter is loaded (Options::dfly2): draft() is then its pass - up to n tokens after `tok` from one
     /// pass over the trunk's caches (nothing to keep in step: a forward leaves it what it needs).  has_draft(): either

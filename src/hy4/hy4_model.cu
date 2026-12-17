@@ -33,6 +33,7 @@
 #include "hy4_ring.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_chats.hpp"
+#include "hy4_chats_probe.hpp"
 #include "hy4_spill.hpp"
 #include "../ds4/ds4_iq.cuh"
 #include "../ds4/ds4_lt.hpp"
@@ -15425,5 +15426,7 @@ std::vector<std::string> Model::info_lines() const { return m->info; }
 const std::vector<double>& Model::free_seen() const { return m->free_seen; }
 std::vector<std::string> Model::vram_lines() const { return m->vram_lines(); }
 std::string Model::room_report() const { return m->room_out; }
+
+#include "hy4_chats_probe.inc"
 
 }  // namespace hy4
