@@ -413,6 +413,11 @@ struct Layer {
     std::vector<int> ps_of, ps_ex;
     std::vector<int*> ps_map;
     std::vector<const uint8_t*> ps_ptr;   // (each expert's pinned blob, null: in VRAM - the CPU lane's too)
+    // (HY4_ADAPT: slot q's blob where it is, once a round's copies moved it out of ps_mem's order - empty: ps_mem +
+    //  q blobs; ps_scat: some slot moved, a prompt's passes copied a blob at a time)
+    std::vector<uint8_t*> ps_buf;
+    bool ps_scat = false;
+    uint8_t* psb(int q) const { return ps_buf.empty() ? ps_mem + (size_t) q * blob : ps_buf[(size_t) q]; }
     bool hs_peer = false;        // (helper split: cold experts on the peer GPU, not the CPU lane)
     bool partial() const {
         return !dense && !mtp && !hs_peer && (tpm < 0 ? n_res < (int) slot_of.size() : !lane_e.empty());
@@ -7090,8 +7095,19 @@ struct Model::Impl {
             const Layer& l = L[(size_t) li];
             const int b = (int) (ps.issued & 1), n = std::min(l.ps_pass, l.ps_m - p * l.ps_pass);
             if (ps.done_rec[b]) CK(cudaStreamWaitEvent(ps.st, ps.done[b], 0));
-            CK(cudaMemcpyAsync(ps.buf[b], l.ps_mem + (size_t) p * (size_t) l.ps_pass * l.blob, (size_t) n * l.blob,
-                               cudaMemcpyHostToDevice, ps.st));
+            if (!l.ps_scat) {
+                CK(cudaMemcpyAsync(ps.buf[b], l.ps_mem + (size_t) p * (size_t) l.ps_pass * l.blob, (size_t) n * l.blob,
+                                   cudaMemcpyHostToDevice, ps.st));
+            } else {   // (HY4_ADAPT moved some slots' blobs: each copied from where it is, runs of neighbours together)
+                const int q0 = p * l.ps_pass;
+                for (int i = 0; i < n;) {
+                    int j = i + 1;
+                    while (j < n && l.psb(q0 + j) == l.psb(q0 + i) + (size_t) (j - i) * l.blob) ++j;
+                    CK(cudaMemcpyAsync(ps.buf[b] + (size_t) i * l.blob, l.psb(q0 + i), (size_t) (j - i) * l.blob,
+                                       cudaMemcpyHostToDevice, ps.st));
+                    i = j;
+                }
+            }
             CK(cudaEventRecord(ps.dma[b], ps.st));
             ++ps.issued;
         }
@@ -7128,7 +7144,7 @@ struct Model::Impl {
         return true;
     }
     void ps_fill(const Layer& l, int q, int e) {   // expert e's blob into the pinned slot q
-        uint8_t* d = l.ps_mem + (size_t) q * l.blob;
+        uint8_t* d = l.psb(q);
         std::memcpy(d + l.tr[0], l.cex.G((size_t) e), l.cex.g_stride);
         std::memcpy(d + l.tr[1], l.cex.U((size_t) e), l.cex.g_stride);
         std::memcpy(d + l.tr[2], l.cex.D((size_t) e), l.cex.d_stride);
@@ -7179,24 +7195,28 @@ struct Model::Impl {
     }
     // every pinned copy against the model's file (HY4_PSTREAM_VERIFY=1: at the engine's end): the swaps kept them right
     void ps_verify() const {
-        long long n = 0, bad = 0;
+        long long n = 0, bad = 0, b_vram = 0, b_map = 0, b_bytes = 0;
         auto verify_layer = [&](const Layer& l) {
             if (!l.ps_mem || l.ps_m == 0) return;
             const CpuExperts& cx = l.cex;
             const size_t gs = cx.step ? cx.step : cx.g_stride, ds = cx.step ? cx.step : cx.d_stride;
             for (int q = 0; q < l.ps_m; ++q) {
                 const size_t e = (size_t) l.ps_ex[(size_t) q];
-                const uint8_t* b = l.ps_mem + (size_t) q * l.blob;
+                const uint8_t* b = l.psb(q);
                 ++n;
-                if (l.slot_of[e] >= 0 || l.ps_of[e] != q || std::memcmp(b + l.tr[0], cx.gate + e * gs, cx.g_stride) != 0 ||
-                    std::memcmp(b + l.tr[1], cx.up + e * gs, cx.g_stride) != 0 || std::memcmp(b + l.tr[2], cx.down + e * ds, cx.d_stride) != 0)
-                    ++bad;
+                const bool bv = l.slot_of[e] >= 0, bm = l.ps_of[e] != q,
+                           bb = std::memcmp(b + l.tr[0], cx.gate + e * gs, cx.g_stride) != 0 ||
+                                std::memcmp(b + l.tr[1], cx.up + e * gs, cx.g_stride) != 0 ||
+                                std::memcmp(b + l.tr[2], cx.down + e * ds, cx.d_stride) != 0;
+                b_vram += bv, b_map += bm, b_bytes += bb;
+                if (bv || bm || bb) ++bad;
             }
         };
         for (const Layer& l : L) verify_layer(l);
         for (const auto& ml : TL)
             for (const Layer& l : ml) verify_layer(l);
-        std::fprintf(stderr, "maya-hy4: HY4_PSTREAM: %lld pinned copies, %lld wrong, %lld passes run\n", n, bad, ps.passes);
+        std::fprintf(stderr, "maya-hy4: HY4_PSTREAM: %lld pinned copies, %lld wrong (%lld also in VRAM, %lld mapped wrong, "
+                     "%lld bytes wrong), %lld passes run\n", n, bad, b_vram, b_map, b_bytes, ps.passes);
     }
     bool tp_ps_init(std::string& err) {
         (void) err;
@@ -8345,7 +8365,9 @@ struct Model::Impl {
         size_t blob = 0;
         struct P {
             int li, in, out, slot;
+            uint8_t* buf;   // (the pinned blob out's bytes come down into)
         };
+        std::vector<uint8_t*> spare;   // (blob-sized pinned buffers no slot holds: the next round's)
         std::vector<P> pend;
         std::vector<char> ps_dirty;   // [layer index] (its pass maps to upload before a prompt)
         long long fills = 0, rounds = 0, waits = 0;
@@ -8395,6 +8417,13 @@ struct Model::Impl {
         CK(cudaEventCreateWithFlags(&ad.ev_main, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&ad.ev_done, cudaEventDisableTiming));
         CK(cudaHostAlloc((void**) &ad.stage, (size_t) ad.max_round * ad.blob, cudaHostAllocDefault));
+        ad.spare.clear();
+        for (int i = 0; i < ad.max_round; ++i) ad.spare.push_back(ad.stage + (size_t) i * ad.blob);
+        for (Layer& l : L)   // (each slot's blob where it is: a swap hands blobs over instead of copying them)
+            if (l.ps_mem && l.ps_buf.empty()) {
+                l.ps_buf.resize((size_t) l.ps_m);
+                for (int q = 0; q < l.ps_m; ++q) l.ps_buf[(size_t) q] = l.ps_mem + (size_t) q * l.blob;
+            }
         ad.ready = true;
         return true;
     }
@@ -8430,11 +8459,20 @@ struct Model::Impl {
             Layer& l = L[(size_t) p.li];
             l.slot_of[(size_t) p.in] = p.slot;
             const int q = ps_swap(l.ps_of, l.ps_ex, p.out, p.in);
-            if (q >= 0) {
-                uint8_t* d = l.ps_mem + (size_t) q * l.blob;
-                std::memcpy(d, ad.stage + i * ad.blob, l.blob);
-                l.ps_ptr[(size_t) p.out] = d;
+            if (q >= 0 && l.blob != ad.blob) {   // (a layer of another blob size: copied into its slot, as before)
+                std::memcpy(l.psb(q), p.buf, l.blob);
+                l.ps_ptr[(size_t) p.out] = l.psb(q);
+                ad.spare[i] = p.buf;
                 ad.ps_dirty[(size_t) p.li] = 1;
+            } else if (q >= 0) {   // (no copy: out's bytes came down into p.buf, which slot q takes; in's old blob spare)
+                uint8_t* old = l.ps_buf[(size_t) q];
+                l.ps_buf[(size_t) q] = p.buf;
+                l.ps_scat = true;
+                l.ps_ptr[(size_t) p.out] = p.buf;
+                ad.spare[i] = old;
+                ad.ps_dirty[(size_t) p.li] = 1;
+            } else {
+                ad.spare[i] = p.buf;   // (in had no slot: nothing handed over)
             }
             l.ps_ptr[(size_t) p.in] = nullptr;
             touched[(size_t) p.li] = 1;
@@ -8515,7 +8553,7 @@ struct Model::Impl {
             Layer& l = L[(size_t) s.li];
             const int slot = l.slot_of[(size_t) s.out];
             l.slot_of[(size_t) s.out] = -1;   // (the lane's from the next window on)
-            ad.pend.push_back({s.li, s.in, s.out, slot});
+            ad.pend.push_back({s.li, s.in, s.out, slot, nullptr});
             touched[(size_t) s.li] = 1;
         }
         for (size_t li = 0; li < L.size(); ++li)
@@ -8526,7 +8564,9 @@ struct Model::Impl {
             const Adapt::P& p = ad.pend[i];
             Layer& l = L[(size_t) p.li];
             uint8_t* slotp = l.experts + (size_t) p.slot * l.blob;
-            CK(cudaMemcpyAsync(ad.stage + i * ad.blob, slotp, l.blob, cudaMemcpyDeviceToHost, ad.st));
+            Adapt::P& pw = ad.pend[i];
+            pw.buf = ad.spare[i];   // (a buffer no slot holds: out's pinned copy from the round's end on)
+            CK(cudaMemcpyAsync(pw.buf, slotp, l.blob, cudaMemcpyDeviceToHost, ad.st));
             CK(cudaMemcpyAsync(slotp, l.ps_ptr[(size_t) p.in], l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, ad.st));
         }
         CK(cudaEventRecord(ad.ev_done, ad.st));
@@ -8836,10 +8876,10 @@ struct Model::Impl {
                         if (ps.on && l.ps_np > 0 && l.ps_of[e] >= 0) {   // (HY4_PSTREAM: e's pinned slot takes the one leaving VRAM,
                             //  copied back before the stage's blob goes in)
                             const int q = ps_swap(l.ps_of, l.ps_ex, (int) s.out, (int) e);
-                            CK(cudaMemcpyAsync(l.ps_mem + (size_t) q * l.blob, l.experts + (size_t) slot * l.blob, l.blob,
+                            CK(cudaMemcpyAsync(l.psb(q), l.experts + (size_t) slot * l.blob, l.blob,
                                                cudaMemcpyDeviceToHost, gp.s));
                             l.ps_ptr[e] = nullptr;
-                            l.ps_ptr[(size_t) s.out] = l.ps_mem + (size_t) q * l.blob;
+                            l.ps_ptr[(size_t) s.out] = l.psb(q);
                         }
                         CK(cudaMemcpyAsync(l.experts + (size_t) slot * l.blob, b, l.tr[2] + l.cex.d_stride,
                                            cudaMemcpyHostToDevice, gp.s));
