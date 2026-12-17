@@ -70,6 +70,14 @@ struct mixed_plan_result {
     std::string           reason;
 };
 
+// Overflow-safe (a * b) / c for uint64_t without relying on GNU __uint128_t (MSVC-safe).
+inline uint64_t mul_div_u64(uint64_t a, uint64_t b, uint64_t c) {
+    if (c == 0 || a == 0 || b == 0) { return 0; }
+    if (a <= UINT64_MAX / b) { return (a * b) / c; }
+    const double ratio = static_cast<double>(b) / static_cast<double>(c);
+    return static_cast<uint64_t>(static_cast<double>(a) * ratio);
+}
+
 // Safe usable memory budget for a device:
 // - Discrete GPU: dev_free - reserve
 // - Integrated / unified-memory APU: min(dev_free - reserve, host_avail - os_headroom)
@@ -220,7 +228,7 @@ inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc>
                 for (size_t i = 0; i < n_leads; ++i) {
                     if (done[i]) { continue; }
                     const uint64_t bw = std::max<uint64_t>(1, devs[(size_t) leads[i]].bw_score);
-                    const uint64_t share = (uint64_t) ((__uint128_t) rem_cost * bw / sum_bw);
+                    const uint64_t share = mul_div_u64(rem_cost, bw, sum_bw);
                     if (target[i] + share >= lead_avail[i]) {
                         rem_cost -= (lead_avail[i] - target[i]);
                         target[i] = lead_avail[i];
@@ -232,7 +240,7 @@ inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc>
                     for (size_t i = 0; i < n_leads; ++i) {
                         if (!done[i]) {
                             const uint64_t bw = std::max<uint64_t>(1, devs[(size_t) leads[i]].bw_score);
-                            target[i] += (uint64_t) ((__uint128_t) rem_cost * bw / sum_bw);
+                            target[i] += mul_div_u64(rem_cost, bw, sum_bw);
                         }
                     }
                     rem_cost = 0;
@@ -300,7 +308,7 @@ inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc>
         for (uint64_t v : lead_rem) { sum_rem += v; }
         if (cap < sum_rem) {
             for (size_t i = 0; i < n_leads; ++i) {
-                lead_rem[i] = sum_rem > 0 ? (uint64_t) ((__uint128_t) cap * lead_rem[i] / sum_rem) : 0ull;
+                lead_rem[i] = sum_rem > 0 ? mul_div_u64(cap, lead_rem[i], sum_rem) : 0ull;
             }
         }
     }
