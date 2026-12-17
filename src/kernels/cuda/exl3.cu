@@ -304,7 +304,7 @@ __device__ __forceinline__ void frag8_k3_ab(uint32_t a, uint32_t b, int s2, uint
         s[7 - j] = hi >> (3 * j);
         s[3 - j] = lo >> (3 * j);
     }
-    decode_states<cb, false>(s, f);
+    decode_states<cb, Pk>(s, f);
 }
 // a half-integer K (K2 = 2 KA + 1, mul1): exllamav3's dq8_half.  The lane's steps start even, so their windows end at
 // S(p + 7) = (p / 2 + 4) K2 and then KA + 1, KA, KA + 1, ... bits earlier; four windows span 18 + 3 KA <= 27 bits, one

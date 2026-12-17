@@ -41,9 +41,17 @@ struct OffStage {
     int skip_C = 0;
     float skip_frac = 0.0f;
     int skip_on = 0;
+    // the lent slots (IK2_LEND adaptive, EXL3): slots n_base .. n - 1 sit in the K / V cache's unused rows, at ext[s -
+    // n_base] (device); a slot no row lends now is dead - used ~0u, tag -1 - so neither a lookup nor the LRU takes it
+    int n_base = 0;
+    uint8_t** ext = nullptr;
     int lru = 0;   // 1: a miss takes the least recently used slot (used[]: the visit it was last read in), not the clock's
 };
 
+/// slot s's bytes (a lent slot's through ext)
+__host__ __device__ inline uint8_t* stage_ptr(const OffStage& st, int s) {
+    return st.ext != nullptr && s >= st.n_base ? st.ext[s - st.n_base] : st.data + (size_t) s * st.sb;
+}
 /// What one visit copies: the plan writes it, the copy reads it (device memory).
 struct OffFetch {
     int n;

@@ -7107,6 +7107,18 @@ struct LendState {
     bool pending = false;                // a batch's copies in flight on st (the tables take it once it landed)
     uint64_t n_lent = 0, n_back = 0;
     double t_lend = 0;
+    // adaptive (EXL3, IK2_LEND_ADAPT, default on there): the unused rows are staging slots of their own - the decode's
+    // LRU fills them with what the tokens pick, nothing is placed or copied by the profile.  xs: every slot the
+    // buffers could lend (top down), live while no position reaches it; staging slot x_base + i
+    struct XSlot {
+        int buf = 0;
+        size_t lo = 0;
+        int pos_lo = 0;
+        bool live = false;
+    };
+    bool adapt = false;
+    std::vector<XSlot> xs;
+    int x_base = 0, n_live = 0;
 };
 LendState g_lend;
 int kLendRoom = 8192;   // positions kept free above a request's prompt and the latest token (IK2_LEND_ROOM: tests)
@@ -8160,6 +8172,39 @@ void lend_init(Model& M) {
     g_lend.on = true;
     std::printf("kv lending: %zu buffers of %.2f GiB lend their unused rows to experts (given back as the context "
                 "grows)\n", g_lend.buf.size(), g_lend.buf_bytes / 1073741824.0);
+    if (g_x3.on && g_offs.stage.size() == 1 && !(getenv("IK2_LEND_ADAPT") && !std::atoi(getenv("IK2_LEND_ADAPT")))) {
+        k::OffStage& st = g_offs.stage[0];
+        const size_t sb = st.sb;
+        for (size_t b = 0; b < g_lend.buf.size(); ++b)
+            for (size_t top = g_lend.buf_bytes & ~(size_t) 255; top >= sb + 256;) {
+                const size_t lo = (top - sb) & ~(size_t) 255;
+                LendState::XSlot x;
+                x.buf = (int) b, x.lo = lo, x.pos_lo = (int) (lo / g_lend.row_bytes);
+                g_lend.xs.push_back(x);
+                top = lo;
+            }
+        const int n_ext = (int) g_lend.xs.size(), n_new = st.n + n_ext;
+        if (n_ext > 0) {
+            int* tag2 = dalloc<int>((size_t) n_new);
+            uint32_t* used2 = dalloc<uint32_t>((size_t) n_new);
+            CU(cudaMemcpyAsync(tag2, st.tag, (size_t) st.n * 4, cudaMemcpyDeviceToDevice, g_s));
+            CU(cudaMemcpyAsync(used2, st.used, (size_t) st.n * 4, cudaMemcpyDeviceToDevice, g_s));
+            CU(cudaMemsetAsync(tag2 + st.n, 0xff, (size_t) n_ext * 4, g_s));
+            CU(cudaMemsetAsync(used2 + st.n, 0xff, (size_t) n_ext * 4, g_s));   // (dead: ~0u)
+            std::vector<uint8_t*> e((size_t) n_ext);
+            for (int i = 0; i < n_ext; ++i) e[(size_t) i] = g_lend.buf[(size_t) g_lend.xs[(size_t) i].buf] + g_lend.xs[(size_t) i].lo;
+            uint8_t** ext = dalloc<uint8_t*>((size_t) n_ext);
+            CU(cudaMemcpyAsync(ext, e.data(), e.size() * sizeof(void*), cudaMemcpyHostToDevice, g_s));
+            CU(cudaStreamSynchronize(g_s));
+            CU(cudaFree(st.tag));
+            CU(cudaFree(st.used));
+            st.tag = tag2, st.used = used2, st.ext = ext, st.n_base = st.n, st.n = n_new;
+            g_lend.x_base = st.n_base;
+            g_lend.adapt = true;
+            std::printf("kv lending: adaptive - up to %d staging slots in the unused rows, filled by the decode's LRU "
+                        "(IK2_LEND_ADAPT=0: the profile's experts placed)\n", n_ext);
+        }
+    }
 }
 
 // the next batch of placed experts copied in (beside the tokens: one batch in flight, so the bus stays theirs too)
@@ -8213,6 +8258,30 @@ void lend_land(Model& M, bool wait) {
 // every lent expert below position p given back: the tables first (stream order: after whatever read them), then
 // its bytes zeroed (the rows as they were) before a position is written there
 void lend_back(Model& M, int p) {
+    if (g_lend.adapt) {   // (adaptive: the live slots below p dead again - no lookup or LRU takes them - then zeroed)
+        if (g_lend.floor >= p) return;
+        const k::OffStage& st = g_offs.stage[0];
+        int floor = 1 << 30, n_back = 0;
+        for (size_t i = 0; i < g_lend.xs.size(); ++i) {
+            auto& x = g_lend.xs[i];
+            if (!x.live) continue;
+            if (x.pos_lo < p) {
+                const int s = g_lend.x_base + (int) i;
+                CU(cudaMemsetAsync(st.used + s, 0xff, 4, g_s));
+                CU(cudaMemsetAsync(st.tag + s, 0xff, 4, g_s));
+                CU(cudaMemsetAsync(g_lend.buf[(size_t) x.buf] + x.lo, 0, std::min(st.sb, g_lend.buf_bytes - x.lo), g_s));
+                x.live = false, --g_lend.n_live, ++n_back;
+            } else {
+                floor = std::min(floor, x.pos_lo);
+            }
+        }
+        g_lend.floor = floor;
+        g_lend.n_back += (uint64_t) n_back;
+        if (getenv("IK2_LEND_LOG"))
+            std::printf("kv lending: %d slots given back below position %d (%d live, from %d up)\n", n_back, p,
+                        g_lend.n_live, floor);
+        return;
+    }
     if (g_lend.floor >= p) return;
     lend_land(M, true);
     const Config& c = M.c;
@@ -8249,6 +8318,21 @@ void lend_grow(Model& M, int end) {
     const Config& c = M.c;
     const int64_t target = (int64_t) end + kLendRoom;
     lend_back(M, (int) std::min<int64_t>(target, 1 << 30));
+    if (g_lend.adapt) {   // (adaptive: every dead slot above target live, empty - the LRU takes it first)
+        const k::OffStage& st = g_offs.stage[0];
+        int n = 0;
+        for (size_t i = 0; i < g_lend.xs.size(); ++i) {
+            auto& x = g_lend.xs[i];
+            if (x.live || x.pos_lo < target) continue;
+            CU(cudaMemsetAsync(st.used + g_lend.x_base + (int) i, 0, 4, g_s));
+            x.live = true, ++g_lend.n_live, ++n;
+            g_lend.floor = std::min(g_lend.floor, x.pos_lo);
+        }
+        g_lend.n_lent += (uint64_t) n;
+        if (getenv("IK2_LEND_LOG"))
+            std::printf("kv lending: %d slots live (%d in all, from position %d up)\n", n, g_lend.n_live, g_lend.floor);
+        return;
+    }
     const size_t lo_min = (size_t) target * g_lend.row_bytes;
     if (lo_min >= g_lend.buf_bytes) return;
     // (worth it only for a GiB or more of new room - a request that grows the context a little lends nothing)

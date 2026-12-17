@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #if defined(MAYA_IK2_EXL3)
 #include "maya/kernels/exl3.hpp"   // (EXL3 experts: the trellis decode kernels)
 #endif

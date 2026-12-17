@@ -92,7 +92,7 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
             if (found >= 0) {   // still in staging from an earlier visit
                 st.used[found] = seq;
                 if (st.where) st.where[key] = found;
-                blob[i] = st.data + (size_t) found * st.sb;
+                blob[i] = stage_ptr(st, found);
                 ++n_stage;
             } else {            // the clock's next slot this visit does not use (st.n >= K: there is one)
                 int h = *st.hand, s = h;
@@ -109,7 +109,7 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
                 if (st.where) st.where[key] = s;
                 st.tag[s] = key;
                 st.used[s] = seq;
-                uint8_t* dst = st.data + (size_t) s * st.sb;
+                uint8_t* dst = stage_ptr(st, s);
                 blob[i] = dst;
                 fl->src[n_fetch] = off_src(host, hstride, top[i]);
                 fl->dst[n_fetch] = dst;
@@ -164,7 +164,7 @@ __global__ void off_fetch_plan_win_kernel(const uint8_t** blob, const int* __res
         if (lane == 0) {
             if (found >= 0) {
                 st.used[found] = seq;
-                blob[g] = st.data + (size_t) found * st.sb;
+                blob[g] = stage_ptr(st, found);
                 n_stage += ng;
             } else {
                 int h = *st.hand, s = h;
@@ -176,7 +176,7 @@ __global__ void off_fetch_plan_win_kernel(const uint8_t** blob, const int* __res
                 *st.hand = h;
                 st.tag[s] = key;
                 st.used[s] = seq;
-                uint8_t* dst = st.data + (size_t) s * st.sb;
+                uint8_t* dst = stage_ptr(st, s);
                 blob[g] = dst;
                 if (n_fetch < n_fl * kOffMaxK) {
                     fl[n_fetch / kOffMaxK].src[n_fetch % kOffMaxK] = off_src(host, hstride, e);
@@ -244,7 +244,7 @@ __global__ void off_hfetch_plan_kernel(const uint8_t** blob, const int* __restri
         if (lane == 0) {
             if (found >= 0) {
                 st.used[found] = seq;
-                const uint8_t* p = st.data + (size_t) found * st.sb;
+                const uint8_t* p = stage_ptr(st, found);
                 blob[i] = p;
                 held[i] = p;
                 got[i] = nullptr;
@@ -259,7 +259,7 @@ __global__ void off_hfetch_plan_kernel(const uint8_t** blob, const int* __restri
                 *st.hand = h;
                 st.tag[s] = key;
                 st.used[s] = seq;
-                uint8_t* dst = st.data + (size_t) s * st.sb;
+                uint8_t* dst = stage_ptr(st, s);
                 blob[i] = dst;
                 held[i] = nullptr;
                 got[i] = dst;
@@ -341,11 +341,11 @@ __global__ void off_peer_plan_kernel(const uint8_t** blob, const int* __restrict
         if (lane == 0) {
             if (f >= 0) {
                 st.used[f] = seq;
-                blob[i] = st.data + (size_t) f * st.sb;
+                blob[i] = stage_ptr(st, f);
                 ++n_stage;
             } else {
                 const int s = stage_take(st, key0 + top[i], seq);
-                uint8_t* dst = st.data + (size_t) s * st.sb;
+                uint8_t* dst = stage_ptr(st, s);
                 blob[i] = dst;
                 fl->src[n_fetch] = off_src(host, hstride, top[i]);
                 fl->dst[n_fetch] = dst;
@@ -403,10 +403,10 @@ __global__ void off_part_plan_kernel(const uint8_t** blob, const int* __restrict
             } else {
                 s = stage_take(st, key0 + top[i], seq);
                 fl->src[n_fetch] = off_src(host, hstride, top[i]);
-                fl->dst[n_fetch] = st.data + (size_t) s * st.sb;
+                fl->dst[n_fetch] = stage_ptr(st, s);
                 ++n_fetch;
             }
-            pblob[i] = st.data + (size_t) s * st.sb;
+            pblob[i] = stage_ptr(st, s);
             blob[i] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere, ik2_kernels.cuh)
         }
         __syncwarp();
@@ -458,11 +458,11 @@ __global__ void off_part_plan_win_kernel(const uint8_t** blob, const int* __rest
                 s = stage_take(st, key0 + e, seq);
                 if (n_fetch < n_fl * kOffMaxK) {
                     fl[n_fetch / kOffMaxK].src[n_fetch % kOffMaxK] = off_src(host, hstride, e);
-                    fl[n_fetch / kOffMaxK].dst[n_fetch % kOffMaxK] = st.data + (size_t) s * st.sb;
+                    fl[n_fetch / kOffMaxK].dst[n_fetch % kOffMaxK] = stage_ptr(st, s);
                 }
                 ++n_fetch;
             }
-            pblob[g] = st.data + (size_t) s * st.sb;
+            pblob[g] = stage_ptr(st, s);
             blob[g] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere)
         }
         __syncwarp();
@@ -607,7 +607,7 @@ __global__ void off_ahead_plan_kernel(const uint8_t* const* tab, const uint8_t* 
                 st.tag[s] = key0 + e;
                 st.used[s] = nxt;
                 fl->src[n_fetch] = off_src(host, hstride, e);
-                fl->dst[n_fetch] = st.data + (size_t) s * st.sb;
+                fl->dst[n_fetch] = stage_ptr(st, s);
                 ++n_fetch;
             }
         }
@@ -641,7 +641,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         }
         const int f = stage_find(st, key0 + top[i]);
         if (f >= 0) {    // in staging from an earlier visit
-            if (lane == 0) st.used[f] = seq, blob[i] = st.data + (size_t) f * st.sb;
+            if (lane == 0) st.used[f] = seq, blob[i] = stage_ptr(st, f);
             ++n_gpu, ++n_stage;
         } else {
             miss[nm++] = i;
@@ -670,7 +670,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         for (int m = 0; m < nm - n_cpu; ++m) {
             const int i = miss[m];
             const int s = stage_take(st, key0 + top[i], seq);
-            uint8_t* dst = st.data + (size_t) s * st.sb;
+            uint8_t* dst = stage_ptr(st, s);
             blob[i] = dst;
             fl->src[n_fetch] = off_src(host, hstride, top[i]);
             fl->dst[n_fetch] = dst;
@@ -916,7 +916,7 @@ __global__ void x3lane_give_kernel(const uint8_t** blob, const int* __restrict__
                     fl->src[j] = fl->src[last], fl->dst[j] = fl->dst[last];
                     fl->n = last;
                     for (int q = 0; q < st.n; ++q)
-                        if (st.data + (size_t) q * st.sb == b) {
+                        if (stage_ptr(st, q) == b) {
                             st.tag[q] = -1;
                             break;
                         }
