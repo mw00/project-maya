@@ -6845,13 +6845,20 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             if (!hip_mail_q || !k::experts_rdna_iq_fast_gu_preq(W.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F,
                                                                 W.sg, W.su, c.gate_cap, c.up_cap, W.h16, g_s))
 #endif
-            if (x3_ov) {   // (the resident picks while the copies run, then the copied ones)
+            if (x3_ov) {   // (the resident picks while the copies run; the copied ones on the copies' stream after
+                           //  them, beside the resident ones - each pick's rows its own; IK2_X3_MISS_SIDE=0: after)
+                static const bool side = !(getenv("IK2_X3_MISS_SIDE") && !std::atoi(getenv("IK2_X3_MISS_SIDE")));
                 for (int half = 0; half < 2; ++half) {
                     const uint8_t** b = half ? g_x3ov.miss : g_x3ov.res;
-                    if (half) CU(cudaStreamWaitEvent(g_s, g_x3ov.ev_copy, 0));
+                    cudaStream_t hs = half && side ? g_x3ov.s : g_s;
+                    if (half && !side) CU(cudaStreamWaitEvent(g_s, g_x3ov.ev_copy, 0));
                     k::experts_gate_up_swiglu(b, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
-                                              c.gate_cap, c.up_cap, W.h16, g_s);
-                    k::experts_down(b, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                                              c.gate_cap, c.up_cap, W.h16, hs);
+                    k::experts_down(b, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, hs);
+                }
+                if (side) {
+                    CU(cudaEventRecord(g_x3ov.ev_copy, g_x3ov.s));
+                    CU(cudaStreamWaitEvent(g_s, g_x3ov.ev_copy, 0));
                 }
             } else {
             k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
