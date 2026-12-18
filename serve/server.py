@@ -1158,7 +1158,7 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int], window_s: flo
 RESTORE_LEAST = 1024        # no point before this many tokens: such a start is read again in about the time a point costs
 
 
-def restore_point_settings(env=None) -> tuple[bool, int]:
+def restore_point_settings(env=None) -> tuple[bool, int, int]:
     """(on, tail, cap) from MAYA_DS4_RESTORE_POINTS and MAYA_DS4_RESTORE_TAIL (as the code reads them: maya_names)."""
     env = os.environ if env is None else env
 
