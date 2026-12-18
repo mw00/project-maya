@@ -1967,6 +1967,16 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         target_link_libraries(hy4_vision_test PRIVATE ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target})
         add_test(NAME hy4_vision_test COMMAND hy4_vision_test)
         set_tests_properties(hy4_experts_test PROPERTIES TIMEOUT 300)
+        # --parallel N's packed step: a window's rows (other requests' rows beside them) against each row alone, every
+        # bit - the CPU lane's experts and the token path's row kernels (the GPU experts and GEMVs: hy4_experts_test)
+        add_executable(hy4_rows_test tests/hy4_rows_test.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
+                                     src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+        target_include_directories(hy4_rows_test PRIVATE ${_maya_gpu_include_directories} include src/hy4
+                                                        third_party/ggml)
+        target_link_libraries(hy4_rows_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
+        target_compile_definitions(hy4_rows_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+        add_test(NAME hy4_rows_test COMMAND hy4_rows_test)
+        set_tests_properties(hy4_rows_test PROPERTIES TIMEOUT 300)
       endif()
     endif()
     if(MAYA_BUILD_TESTS)
