@@ -33,6 +33,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -7427,6 +7428,38 @@ __global__ void tp_online_local_kernel(const float * __restrict__ part_max, cons
     }
 }
 
+// Packs router_ids + router_wts + latent into one contiguous buffer for a single small D2H DMA (SYCL/fallback)
+// or direct coherent mapped-host write with trailing system-scope sequence flag (zero D2H DMA / zero event wait).
+__global__ void pack_cpu_moe_req_kernel(const int32_t * __restrict__ rids,
+                                        const float * __restrict__ rwts,
+                                        const float * __restrict__ lat,
+                                        uint32_t * __restrict__ out,
+                                        int n_pairs, int n_lat,
+                                        volatile uint32_t * __restrict__ done_flag, uint32_t seq) {
+    const int tid = (int) threadIdx.x;
+    const int total = 2 * n_pairs + n_lat;
+    for (int i = tid; i < total; i += (int) blockDim.x) {
+        uint32_t v = 0;
+        if (i < n_pairs) {
+            v = static_cast<uint32_t>(rids[i]);
+        } else if (i < 2 * n_pairs) {
+            nc_dev_memcpy(&v, rwts + (i - n_pairs), 4);
+        } else {
+            nc_dev_memcpy(&v, lat + (i - 2 * n_pairs), 4);
+        }
+        out[i] = v;
+    }
+    if (done_flag != nullptr) {
+#if !defined(MAYA_USE_SYCL)
+        __threadfence_system();
+#endif
+        __syncthreads();
+        if (tid == 0) {
+            nc_sys_store_u32(done_flag, seq);
+        }
+    }
+}
+
 __global__ void tp_online_draft_final_kernel(TpArgmaxPtrs p, const uint32_t * __restrict__ d_seq, uint32_t seq_off,
                                              volatile int32_t * __restrict__ out_id,
                                              volatile float * __restrict__ out_ptop) {
@@ -7908,6 +7941,7 @@ struct Workspace {
     float * exp_up = nullptr, * router_wts = nullptr;
     float * ov_latent = nullptr, * ov_rwts = nullptr;
     int32_t * ov_rids = nullptr;
+    uint32_t * ov_pack_d = nullptr;
     float * gdp_wy = nullptr;
     size_t  gdp_wy_elems = 0;
     float * xd = nullptr, * lat_xd = nullptr, * x16_scale = nullptr;
@@ -11105,6 +11139,8 @@ class cuda_backend final : public backend {
                 w.ov_latent = w.take((size_t) kVerifyWindow * (size_t) std::max<int64_t>(L_, 1));
                 w.ov_rwts   = w.take((size_t) kVerifyWindow * (size_t) std::max<uint32_t>(1, k_));
                 w.ov_rids   = w.take_i((size_t) kVerifyWindow * (size_t) std::max<uint32_t>(1, k_));
+                const size_t pack_u32 = (size_t) kVerifyWindow * (2u * (size_t) std::max<uint32_t>(1, k_) + (size_t) std::max<int64_t>(L_, 1));
+                w.ov_pack_d = reinterpret_cast<uint32_t *>(w.take_i(pack_u32));
             }
             w.d_tokens = w.take_i((size_t) batch_max_);
             w.argmax_buf = w.take_i((size_t) kVerifyWindow);
@@ -11444,6 +11480,30 @@ class cuda_backend final : public backend {
             host_pinned_allocs_.push_back(h_vram_uniq_);
             host_pinned_allocs_.push_back(h_vram_off_);
             host_pinned_allocs_.push_back(h_vram_pairs_);
+
+            // Single contiguous packed exchange buffer for T<=kVerifyWindow (eliminates 3x D2H DMAs;
+            // on CUDA/HIP with coherent mapped host memory, also eliminates D2H DMA + event wait!).
+            const size_t pack_cap = (size_t) kVerifyWindow * (2u * (size_t) std::max<uint32_t>(1, k_) + (size_t) std::max<int64_t>(L_, 1));
+            const size_t pack_alloc_u32 = pack_cap + 16u;
+#if defined(MAYA_USE_HIP)
+            const unsigned int pack_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
+#else
+            const unsigned int pack_flags = cudaHostAllocMapped | cudaHostAllocPortable;
+#endif
+            if (cudaHostAlloc(&h_moe_pack_, pack_alloc_u32 * sizeof(uint32_t), pack_flags) == cudaSuccess) {
+                host_pinned_allocs_.push_back(h_moe_pack_);
+                h_moe_pack_flag_ = h_moe_pack_ + pack_cap;
+                *h_moe_pack_flag_ = 0u;
+                moe_pack_seq_ = 0u;
+#if !defined(MAYA_USE_SYCL)
+                bool all_map = (env_flag("MAYA_NC_CPU_MAPPED_SYNC") != 0);
+                for (const auto & dv : devs_) { if (!dv.can_map_host) { all_map = false; break; } }
+                if (all_map && cudaHostGetDevicePointer(&d_moe_pack_h_, h_moe_pack_, 0) == cudaSuccess) {
+                    d_moe_pack_flag_h_ = d_moe_pack_h_ + pack_cap;
+                    cpu_moe_mapped_sync_ = true;
+                }
+#endif
+            }
 
 #if !defined(MAYA_USE_SYCL)
             // Optional double-buffered PCIe DMA -> WMMA staging for heavy RAM experts during prefill (T >= 128)
@@ -12827,8 +12887,14 @@ class cuda_backend final : public backend {
     std::vector<std::unique_ptr<tiers::DirectFile>> m_files_, mtp_files_;
     bool any_ssd_ = false, any_ram_ = false, cpu_moe_ = false, cpu_moe_tier2_ = false, direct_io_ok_ = false;
     bool cpu_moe_shortcut_overlap_ = true;
+    bool cpu_moe_mapped_sync_ = false;
     int cpu_moe_max_t_ = 0;
     int last_moe_di_ = -1;
+    uint32_t moe_pack_seq_ = 0;
+    uint32_t * h_moe_pack_ = nullptr;
+    volatile uint32_t * h_moe_pack_flag_ = nullptr;
+    uint32_t * d_moe_pack_h_ = nullptr;
+    volatile uint32_t * d_moe_pack_flag_h_ = nullptr;
     double cpu_probe_gbps_ = 0.0;
     std::vector<uint8_t> cpu_t2_up_, cpu_t2_dn_;
     std::vector<std::unique_ptr<nc::thread_pool>> moe_cpu_pools_;
@@ -14359,13 +14425,30 @@ class cuda_backend final : public backend {
         if (last_moe_di_ >= 0 && last_moe_di_ != l.di) {
             NCCK(cudaEventSynchronize(devs_[(size_t) last_moe_di_].ev_h2d_done));
         }
-        NCCK(cudaMemcpyAsync(h_moe_ids_, w.ov_rids, (size_t) n_pairs * sizeof(int32_t),
-                             cudaMemcpyDeviceToHost, st));
-        NCCK(cudaMemcpyAsync(h_moe_wts_, w.ov_rwts, (size_t) n_pairs * sizeof(float),
-                             cudaMemcpyDeviceToHost, st));
-        NCCK(cudaMemcpyAsync(h_moe_lat_, w.ov_latent, (size_t) T * (size_t) L_ * sizeof(float),
-                             cudaMemcpyDeviceToHost, st));
-        NCCK(cudaEventRecord(d.ev_pack, st));
+        const int n_lat = T * (int) L_;
+        if (cpu_moe_mapped_sync_ && d_moe_pack_h_ && d_moe_pack_flag_h_) {
+            const uint32_t seq = ++moe_pack_seq_;
+            pack_cpu_moe_req_kernel<<<1, 256, 0, st>>>(w.ov_rids, w.ov_rwts, w.ov_latent,
+                                                       d_moe_pack_h_, n_pairs, n_lat,
+                                                       d_moe_pack_flag_h_, seq);
+            NCCK(cudaGetLastError());
+        } else if (h_moe_pack_ && w.ov_pack_d) {
+            const size_t total_u32 = (size_t) (2 * n_pairs + n_lat);
+            pack_cpu_moe_req_kernel<<<1, 256, 0, st>>>(w.ov_rids, w.ov_rwts, w.ov_latent,
+                                                       w.ov_pack_d, n_pairs, n_lat, nullptr, 0u);
+            NCCK(cudaGetLastError());
+            NCCK(cudaMemcpyAsync(h_moe_pack_, w.ov_pack_d, total_u32 * sizeof(uint32_t),
+                                 cudaMemcpyDeviceToHost, st));
+            NCCK(cudaEventRecord(d.ev_pack, st));
+        } else {
+            NCCK(cudaMemcpyAsync(h_moe_ids_, w.ov_rids, (size_t) n_pairs * sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, st));
+            NCCK(cudaMemcpyAsync(h_moe_wts_, w.ov_rwts, (size_t) n_pairs * sizeof(float),
+                                 cudaMemcpyDeviceToHost, st));
+            NCCK(cudaMemcpyAsync(h_moe_lat_, w.ov_latent, (size_t) n_lat * sizeof(float),
+                                 cudaMemcpyDeviceToHost, st));
+            NCCK(cudaEventRecord(d.ev_pack, st));
+        }
     }
 
     // Completes an early-dispatched small-T CPU+GPU MoE layer after run_gdp/run_sparse + ffn_in are enqueued.
@@ -14375,14 +14458,48 @@ class cuda_backend final : public backend {
         const int n_pairs = T * (int) k_;
         const int nh = (l.ram_n_parts > 0) ? l.ram_n_parts : 1;
 
-        // Enqueue shared expert on st BEFORE syncing ev_pack so mixer + shared expert run while CPU executes!
+        // Enqueue shared expert on st BEFORE syncing pack so mixer + shared expert run while CPU executes!
         launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st, /*relu2=*/true);
         launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) Fx_, w.ffn_out, (int) E_, T, false, st);
-#if defined(_WIN32) && !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
-        // Flush WDDM command buffer on Windows CUDA (never on SYCL where cudaStreamQuery blocks!).
-        (void) cudaStreamQuery(st);
+        const int32_t * rids_h = h_moe_ids_;
+        const float   * rwts_h = h_moe_wts_;
+        const float   * lat_h  = h_moe_lat_;
+        if (cpu_moe_mapped_sync_ && h_moe_pack_ && h_moe_pack_flag_) {
+#if !defined(MAYA_USE_SYCL)
+            // Kick command buffer without blocking so GPU executes pack + mixer + shared_expert right away.
+            (void) cudaStreamQuery(st);
 #endif
-        NCCK(cudaEventSynchronize(d.ev_pack));
+            const uint32_t target = moe_pack_seq_;
+            uint32_t spins = 0u;
+            while ((int32_t) (*h_moe_pack_flag_ - target) < 0) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+                __asm__ __volatile__("pause" ::: "memory");
+#endif
+#if !defined(MAYA_USE_SYCL)
+                if ((++spins & 0xFFFFFu) == 0u) {
+                    const cudaError_t qe = cudaStreamQuery(st);
+                    if (qe != cudaSuccess && qe != cudaErrorNotReady) { NCCK(qe); }
+                }
+#else
+                (void) spins;
+#endif
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            rids_h = reinterpret_cast<const int32_t *>(h_moe_pack_);
+            rwts_h = reinterpret_cast<const float *>(h_moe_pack_ + n_pairs);
+            lat_h  = reinterpret_cast<const float *>(h_moe_pack_ + 2 * n_pairs);
+        } else {
+#if defined(_WIN32) && !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+            // Flush WDDM command buffer on Windows CUDA (never on SYCL where cudaStreamQuery blocks!).
+            (void) cudaStreamQuery(st);
+#endif
+            NCCK(cudaEventSynchronize(d.ev_pack));
+            if (h_moe_pack_ && w.ov_pack_d) {
+                rids_h = reinterpret_cast<const int32_t *>(h_moe_pack_);
+                rwts_h = reinterpret_cast<const float *>(h_moe_pack_ + n_pairs);
+                lat_h  = reinterpret_cast<const float *>(h_moe_pack_ + 2 * n_pairs);
+            }
+        }
 
         if (moe_g_cnt_.size() < (size_t) n_exp_) {
             moe_g_cnt_.resize((size_t) n_exp_);
@@ -14397,7 +14514,7 @@ class cuda_backend final : public backend {
             return (tr == 1) || (cpu_moe_tier2_ && tr == 2);
         };
         for (int p = 0; p < n_pairs; ++p) {
-            const int32_t eid = h_moe_ids_[p];
+            const int32_t eid = rids_h[p];
             if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
             if (is_cpu_exp(eid)) { ++moe_c_cnt_[(size_t) eid]; }
             else                 { ++moe_g_cnt_[(size_t) eid]; }
@@ -14482,12 +14599,12 @@ class cuda_backend final : public backend {
             moe_c_wts_.resize((size_t) c_tot);
         }
         for (int p = 0; p < n_pairs; ++p) {
-            const int32_t eid = h_moe_ids_[p];
+            const int32_t eid = rids_h[p];
             if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
             if (is_cpu_exp(eid)) {
                 const int idx = moe_c_pos_[(size_t) eid]++;
                 moe_c_toks_[(size_t) idx] = p / (int) k_;
-                moe_c_wts_[(size_t) idx]  = h_moe_wts_[p];
+                moe_c_wts_[(size_t) idx]  = rwts_h[p];
             } else {
                 h_vram_pairs_[moe_g_pos_[(size_t) eid]++] = p;
             }
@@ -14544,7 +14661,7 @@ class cuda_backend final : public backend {
             nc::mxfp4_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_cpu_scratch_,
                                     n_cpu_u, up_arr, dn_arr,
                                     moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
-                                    h_moe_lat_, h_moe_routed_, T, (int) L_, (int) Fx_);
+                                    lat_h, h_moe_routed_, T, (int) L_, (int) Fx_);
             if (n_gpu_u > 0) {
                 NCCK(cudaMemcpyAsync(w.routed_norm, h_moe_routed_, (size_t) T * (size_t) L_ * sizeof(float),
                                      cudaMemcpyHostToDevice, st));
