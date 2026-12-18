@@ -11030,6 +11030,10 @@ __global__ void moe_group_kernel(const int32_t * __restrict__ router_ids, int n_
             exp_off[h_excl]   = (int32_t) c_excl;
             cur[e]            = c_excl;
         }
+        // Every thread has read s_tot_c / s_tot_h above; without this barrier thread 255 can advance them first
+        // and other warps compute their offsets from the next pass's base (racecheck hazard; wrong expert
+        // offsets with n_exp > 256, seen as garbage output on Tesla P40 with all experts on the GPU).
+        __syncthreads();
         if (tid == 255) {
             s_tot_c = s_tot_c + s_wc[7] + ic;
             s_tot_h = s_tot_h + s_wh[7] + ih;
