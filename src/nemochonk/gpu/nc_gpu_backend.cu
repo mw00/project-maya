@@ -19050,10 +19050,6 @@ class cuda_backend final : public backend {
                    w.streams, update, ret, wfac, (int) E_, (int) S_);
         NCCK(cudaGetLastError());
     }
-    [[maybe_unused]] void launch_clamped_relu2(float * v, int n, cudaStream_t st = 0) {
-        pdl_launch(clamped_relu2_kernel, grid_for(n, 256), 256, 0, st, v, n, 16.0f);
-        NCCK(cudaGetLastError());
-    }
 
     bool try_launch_bf16_fused(Workspace & ws, const Bf16Proj6 & p, const float * x, int x_stride,
                                int n_in, int T, cudaStream_t st) {
@@ -22413,11 +22409,6 @@ class cuda_backend final : public backend {
         }
         st.mtp_pend_toks.clear();
         st.mtp_pend_from_pos0 = false;
-    }
-
-    [[maybe_unused]] void run_mtp_step(SeqGpu & st, int32_t token, const float * h_in, bool want_h_out, float * h_out,
-                      bool want_logits) {
-        run_mtp_batch(st, &token, nullptr, h_in, 1, want_h_out, h_out, want_logits);
     }
 
     void compute_logits_argmax(const float * logits_d, int32_t & best_id, cudaStream_t st = 0) {
