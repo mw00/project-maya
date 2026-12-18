@@ -2257,10 +2257,11 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
 }
 
 #include "hy4_chats_test.inc"
+#include "hy4_rows_check_main.inc"
 
 int main(int argc, char** argv) {
     hy4::Options o;
-    std::string ids_arg, kld, chats_test;
+    std::string ids_arg, kld, chats_test, rows_check;
     int gen = 0, chunks = 0;
     bool top = false, serving = false, chats_fault = false;
     int trace = 0;
@@ -2295,6 +2296,7 @@ int main(int argc, char** argv) {
         else if (a == "--chats") o.chats = std::max(1, std::atoi(next().c_str()));
         else if (a == "--chat-ctx") o.chat_ctx = std::atoll(next().c_str());
         else if (a == "--chats-test") chats_test = next(), o.chats_tests = true;
+        else if (a == "--rows-check") rows_check = next();   // (tests: hy4_rows_check_main.inc)
         // (tests of the server: HY4_CHATS_BREAK's faults in --serve, said at every start)
         else if (a == "--chats-fault") chats_fault = o.chats_tests = true;
         else if (a == "--gpus") o.gpus = parse_list(next());
@@ -2421,7 +2423,7 @@ int main(int argc, char** argv) {
         static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose",
                                       "--chats-fault"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
-                                      "--trace", "--images", "--chats-test", "--kld-save", "--profile-out"};
+                                      "--trace", "--images", "--chats-test", "--rows-check", "--kld-save", "--profile-out"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {
@@ -2464,6 +2466,7 @@ int main(int argc, char** argv) {
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
     if (!chats_test.empty()) return run_chats(m, chats_test, gen, n_draft, floor, m.chats_room());
+    if (!rows_check.empty()) return run_rows_check(m, rows_check);
     if (serving && parallel > 1) {
         const std::string why = m.chats_why_not();
         const std::string note = m.chats_note();   // (fewer than asked for: the plan's word, in the place of the line below

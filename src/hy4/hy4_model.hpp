@@ -152,6 +152,10 @@ public:
     // (pause: set by any thread - every chat parks behind its next accept, then the run is over)
     bool chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std::string& err,
                   const std::atomic<bool>* pause = nullptr);
+    /// --rows-check (tests only, hy4_rows_check.inc): win[i] request i's window (its token, then drafts) at position pos[i]
+    /// of chat i, whose prompt was read before - one Rows of all against each alone, every buffer of every
+    /// layer.  0 the same, 1 not (lines on stdout), -1 err
+    int rows_check(const std::vector<std::vector<int>>& win, const std::vector<int64_t>& pos, std::string& err);
     friend struct ChatsProbe;   // (the test driver's looks inside, hy4_chats_probe.hpp)
     bool has_mtp() const;
     /// The DFly2 drafter is loaded (Options::dfly2): draft() is then its pass - up to n tokens after `tok` from one

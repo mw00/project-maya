@@ -37,6 +37,7 @@ bool attn_rows(Layer& l, Gpu& gp, int T, std::string& err, bool xa_pre) {
               std::to_string(T);
         return false;
     }
+    rc_count();
     part0(gp);
     // the projections of every row at once (attn_core's forms without the side streams: the same GEMVs)
     bool ok = l.ix ? mm_multi(gp, {{&l.q_a, gp.qa, (size_t) g.q_lora}, {&l.kv_a, gp.kvr, (size_t) KR},
@@ -57,6 +58,7 @@ bool attn_rows(Layer& l, Gpu& gp, int T, std::string& err, bool xa_pre) {
     const bool fork8 = l.ix && gp.ixf && gp.s4 != nullptr && gp.xq4 != nullptr && !dump && !inject;
     const bool qr_pre = k::rmsnorm(gp.qa, g.q_lora, T, g.q_lora, l.q_a_norm, g.eps, gp.qr, g.q_lora, s,
                                    q8o(f8, gp.xq, gp.xd, fork8 ? gp.xq4 : nullptr, fork8 ? gp.xd4 : nullptr));
+    if (rc.rows_arm) rc_fault_q8(rw, gp, qr_pre);   // (--rows-check: fault 3)
     ok = ok && mm(gp, l.q_b, gp.qr, g.q_lora, T, gp.q, (size_t) H * g.k_mla, 1.0f, qr_pre);
     // each request's latent rows into its own cache
     for (int si = 0; si < rw.n; ++si) {
@@ -106,7 +108,8 @@ bool attn_rows(Layer& l, Gpu& gp, int T, std::string& err, bool xa_pre) {
                          maxk, gp.knk + sg.first, s);
             // (the drafter's picks of this request's rows into its own snapshot, dfly_snap: rows from sg.first)
             if (dsl >= 0) ok = ok && dfly_snap(dsl, gp, sg.rows, sg.pos, err, sg.place, sg.first);
-            k::attention(gp.qcat + (size_t) sg.first * H * KR, sg.rows, H, KL, R, cr.kv, 0,
+            const ChatRows ca = rc.rows_arm ? place_rows(rw.seg[rc_att_seg(rw, si)].place, l.il) : cr;   // (fault 1)
+            k::attention(gp.qcat + (size_t) sg.first * H * KR, sg.rows, H, KL, R, ca.kv, 0,
                          gp.keys + (size_t) sg.first * maxk, maxk, nullptr, gp.knk + sg.first, maxk, scale, l.sinks,
                          gp.ws, gp.o + (size_t) sg.first * H * KL, s, kv_q8);
         }
@@ -115,7 +118,8 @@ bool attn_rows(Layer& l, Gpu& gp, int T, std::string& err, bool xa_pre) {
         for (int si = 0; si < rw.n; ++si) {
             const RowSeg& sg = rw.seg[si];
             const ChatRows cr = place_rows(sg.place, l.il);
-            k::attention(gp.qcat + (size_t) sg.first * H * KR, sg.rows, H, KL, R, cr.kv, cr.ring, nullptr, 0,
+            const ChatRows ca = rc.rows_arm ? place_rows(rw.seg[rc_att_seg(rw, si)].place, l.il) : cr;   // (fault 1)
+            k::attention(gp.qcat + (size_t) sg.first * H * KR, sg.rows, H, KL, R, ca.kv, ca.ring, nullptr, 0,
                          gp.lo + sg.first, gp.nk + sg.first, g.n_swa, scale, l.sinks, gp.ws,
                          gp.o + (size_t) sg.first * H * KL, s, kv_q8);
         }

@@ -12,13 +12,13 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 | | maya | ds4 | mm3 | hy4 | ik2 | ling | distinct |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| flags (this tool) | 129 | 56 | 57 | 60 | 24 | 63 | 275 |
+| flags (this tool) | 129 | 56 | 57 | 61 | 24 | 63 | 275 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
 | INFO / STAT keys | 46 | 84 | 39 | 43 | 42 | 48 | 139 |
 | GEN keys | 24 | 30 | 18 | 15 | 16 | 18 | 42 |
 
 - ds4: 56 flags here, 54 in the plan.
-- hy4: 60 flags here, 48 in the plan.
+- hy4: 61 flags here, 48 in the plan.
 - distinct flags: 275 here, 264 in the plan.
 - docs/SETTINGS.md: 863 rows of its setting tables name a setting (ds4 273, hy4 167, ik2 83, ling 1, maya 238, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 754 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (754).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 178, serve/server.py 21, serve/models.py 60.
@@ -34,7 +34,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `arena-mib` | INFO arena_mib: the RAM pinned for the GPU, for the server's low-RAM warning | maya | planned: GPU backend (G12), 3A (INFO arena_mib) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `bench-lane` | Benchmarks of the CPU lane and the experts (--bench-lane, hy4 --bench-experts, --bench-tokens) | hy4, ling | planned: 3A (Checks and measurements: --bench-lane); the CPU lane's bench exists as its own program (tests/qwen4moe/bench_cpu_lane.cpp, built by cmake/qwen4moe.cmake, run by hand), not as the engines' switch | `file:tests/qwen4moe/bench_cpu_lane.cpp` | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `calibration` | Calibration: the PCIe/CPU split, CPU threads, the draft floor, drafting on/off and the prompt chunk measured per PC and kept in the cal-file; maya.py --calibrate and --speed-calibration per family | maya, ds4, mm3, hy4, ik2, ling | planned: 3A (Calibration: tools/calibrate_qwen4moe.py, without a restart) and 3B (maya.py: calibration reset, --calibrate and --speed-calibration); --cal-file holds today only the --drafting auto record (each choice measured on --draft-ids requests, PROTOCOL.md 8); nothing else is measured | `--cal-file` | - | planned | planned | planned | planned | planned |
-| `check-modes` | Engine check modes: --multi-check, --parts-check, --marks-check, --rows-check, --spec-eval, GEN cold=1 | ds4, mm3 | partial: --check-file reads a GGUF file set against tools/qwen4/spec_manifest.json (with --ple, --headers-only, --manifest, --template) and is tested (tests/qwen4moe/test_check_file.cpp); --multi-check, --parts-check, --marks-check, --rows-check, --spec-eval and GEN cold=1 are 3A (Checks and measurements, engine modes), GPU backend (G12) where they read the GPU | `--check-file` | `tests/qwen4moe/test_check_file.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
+| `check-modes` | Engine check modes: --multi-check, --parts-check, --marks-check, --rows-check, --spec-eval, GEN cold=1 | ds4, mm3, hy4 | partial: --check-file reads a GGUF file set against tools/qwen4/spec_manifest.json (with --ple, --headers-only, --manifest, --template) and is tested (tests/qwen4moe/test_check_file.cpp); --multi-check, --parts-check, --marks-check, --rows-check, --spec-eval and GEN cold=1 are 3A (Checks and measurements, engine modes), GPU backend (G12) where they read the GPU | `--check-file` | `tests/qwen4moe/test_check_file.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `checkpoints` | Conversation checkpoints of the state, kept with the KV: N kept (--prompt-cache), one every M prompt tokens, one every K written tokens, a root one, the turn token (--turn-token); hy4 --snap-every | maya, hy4 | done | `--prompt-cache`, `env:MAYA_Q4_SNAPSHOTS`, `env:MAYA_Q4_SNAPSHOT_EVERY`, `env:MAYA_Q4_SNAPSHOT_WRITTEN` | `tests/qwen4moe/test_convo.cpp`, `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `control-vectors` | Control vectors on the residual stream, switched per request (--control-vector*, --cvec-*; GEN cvec; INFO cvec) | maya | planned: 3A (control vectors, cvec) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `cpu-lane` | The CPU expert lane: experts the GPUs do not hold computed on the CPU by the engine's own threads (ds4 --threads on\|off, ik2 --threads N, maya's pool); its timings | maya, ds4, mm3, hy4, ik2 | partial: the engine's own CPU compute lane is built (AVX2 / AVX-512 / portable under src/qwen4moe/cpu/, docs/qwen4moe/CPU_LANE.md) and every lane gives the generic lane's bits and q4_ref's, per weight type, for vec_dot, matvec, matmul and the MoE FFN (tests/qwen4moe/test_cpu_lane.cpp, ctest's q4_test_cpu_lane_<type> and its --override runs); experts the GPUs do not hold, computed by the CPU while the GPU runs the rest, and its timings are GPU backend (G12), 3A | `file:src/qwen4moe/q4_backend_cpu.cpp` | `tests/qwen4moe/test_cpu_lane.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
@@ -187,7 +187,7 @@ Calibration: the PCIe/CPU split, CPU threads, the draft floor, drafting on/off a
 
 Engine check modes: --multi-check, --parts-check, --marks-check, --rows-check, --spec-eval, GEN cold=1
 
-- Flags: `--marks-check` (ds4), `--multi-check` (ds4), `--parts-check` (ds4), `--rows-check` (mm3), `--spec-eval` (ds4)
+- Flags: `--marks-check` (ds4), `--multi-check` (ds4), `--parts-check` (ds4), `--rows-check` (mm3, hy4), `--spec-eval` (ds4)
 - GEN keys: `cold` (ds4)
 - docs/SETTINGS.md: 2 rows: `--spec-eval, --n`, `DS4_ROUND_LOG`
 
@@ -1170,7 +1170,7 @@ Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefil
 | `--restore-dir` | ling | kept-conversations |
 | `--restore-dir-max-mb` | ling | kept-conversations |
 | `--room-report` | hy4 | room-report |
-| `--rows-check` | mm3 | check-modes |
+| `--rows-check` | mm3, hy4 | check-modes |
 | `--sampler-test` | ds4 | spec-sampling |
 | `--score` | mm3 | quality-modes |
 | `--seed` | maya, ds4, ling | standalone-run |

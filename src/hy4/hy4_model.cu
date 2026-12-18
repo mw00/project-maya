@@ -6583,6 +6583,7 @@ struct Model::Impl {
         if (inject) ref_cmp("attn_norm", l.il, gp, gp.xa, (size_t) T * E, T);
         // (Rows - the rows of several requests, --parallel: each request's over its own caches, hy4_rows_attn.inc)
         if (rows_attn_on(l, T) ? !attn_rows(l, gp, T, err, xa_pre) : !attn_core(l, gp, T, p0, err, tpm, v, false, xa_pre)) return false;
+        if (rc.on && !rows_check_take(l, gp, T, err)) return false;   // (--rows-check only: hy4_rows_check.inc)
         if (tpm >= 0) {
             mark(tpm, gp, l.il, 1);
             all_reduce(tpm, gp, T, v, &l, 1);
@@ -12892,6 +12893,7 @@ struct Model::Impl {
 #include "hy4_rows_run.inc"
 #include "hy4_rows_draft.inc"
 #include "hy4_rows_attn.inc"
+#include "hy4_rows_check.inc"
 #include "hy4_chats_steps.inc"
 
     // ------------------------------------------------------------ HY4_PP: pipelined prompt chunks
@@ -15387,6 +15389,14 @@ bool Model::chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std
     const bool ok = m->chats_go(jobs, how, seed, err);
     if (!ok) m->name_fault(err);
     return ok;
+}
+int Model::rows_check(const std::vector<std::vector<int>>& win, const std::vector<int64_t>& pos, std::string& err) {
+    struct Home {
+        Impl& x;
+        ~Home() { x.chats_home(); }
+    } home{*m};
+    if (!chats_ready(err)) return -1;
+    return m->rows_check_run(win, pos, err);
 }
 int64_t Model::chat_ctx(int chat) const { return m->chat_ctx(chat); }
 int64_t Model::chat_back(int chat) const {
