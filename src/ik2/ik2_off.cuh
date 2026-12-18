@@ -131,6 +131,10 @@ void off_peer_plan(const uint8_t** blob, const int* top, int K, int key0, const 
 struct OffPart {
     size_t so[3], doff[3], n16[3];
 };
+/// Up to 8 GPUs' OffPart descriptors for reassembling a whole expert from VRAM parts (IK2_SPLIT_TP prefill).
+struct OffParts {
+    OffPart p[8];
+};
 /// off_peer_plan for parts: a pick whose block is `mark` found in staging (by key0 + its expert: a part's own tags)
 /// or listed for its part's copy; pblob [K] its slot (null: not a part pick), its blob set to kHeldElsewhere (1) so
 /// the whole experts' kernels leave it; pbytes: a part's bytes (the counters).  One warp.
@@ -175,6 +179,9 @@ void part_gather_h_win(const OffPtrs& src, int nf, int S, int F, const uint8_t* 
 /// n16 16-byte words from src to dst (a part's rows out to the host memory every GPU maps: whole lines, not a row's
 /// value at a time)
 void part_push(const void* src, void* dst, size_t n16, cudaStream_t s);
+/// Reassemble one whole expert into dst from nf GPUs' resident VRAM parts (src.p[d], parts.p[d]), 16 bytes at a time
+/// (inverse of off_fetch_copy_part; used by IK2_SPLIT_TP prefill when peers are accessible).
+void part_reassemble(const OffPtrs& src, const OffParts& parts, int nf, uint8_t* dst, int blocks, cudaStream_t s);
 /// A verify window's groups (group_route's blob / n / tok / row [S][GM]) a pick at a time: pblob [r], ptok [r] for
 /// each member's pick r - so the one-token expert kernels run the window's picks, each pick's row at its own index
 void group_picks(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int GM, int S,

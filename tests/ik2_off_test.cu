@@ -484,6 +484,58 @@ static void test_parts() {
             bad += yg[(size_t) s * C + i] != want;
         }
     check(bad == 0, "parts: part_take_y, parts of unequal widths and a peer's whole rows; the others' rows left");
+    // part_take_y with blob == nullptr (IK2_SPLIT_TP all_res): every pick taken from parts
+    CK(cudaMemset(y, 0, wh.size() * 4));
+    k::part_take_y(ys, whole, nf, K, C, nullptr, td, hd, mark, y, nullptr);
+    CK(cudaMemcpy(yg.data(), y, yg.size() * 4, cudaMemcpyDeviceToHost));
+    bad = 0;
+    for (int s = 0; s < K; ++s)
+        for (int i = 0; i < C; ++i) {
+            int j = 0;
+            while (j + 1 < nf && i >= co[j + 1]) ++j;
+            bad += yg[(size_t) s * C + i] != yp[j][(size_t) s * (co[j + 1] - co[j]) + i - co[j]];
+        }
+    check(bad == 0, "parts: part_take_y all-resident (blob=null) takes every pick from parts");
+    // part_reassemble: inverse of off_fetch_copy_part across unequal-width parts (IK2_SPLIT_TP prefill)
+    {
+        const size_t rb[3] = {64, 64, 48};   // bytes per row (gate, up, down)
+        const size_t eb[3] = {(size_t) F * rb[0], (size_t) F * rb[1], (size_t) C * rb[2]};
+        const size_t tot = eb[0] + eb[1] + eb[2];
+        std::vector<uint8_t> exp_ref(tot);
+        for (size_t i = 0; i < tot; ++i) exp_ref[i] = (uint8_t) (bits(g) & 0xff);
+        k::OffPtrs rsrc{};
+        k::OffParts rparts{};
+        std::vector<void*> rfrees;
+        for (int j = 0; j < nf; ++j) {
+            const size_t len[3] = {(size_t) (fo[j + 1] - fo[j]) * rb[0], (size_t) (fo[j + 1] - fo[j]) * rb[1],
+                                   (size_t) (co[j + 1] - co[j]) * rb[2]};
+            const size_t so[3] = {(size_t) fo[j] * rb[0], eb[0] + (size_t) fo[j] * rb[1],
+                                  eb[0] + eb[1] + (size_t) co[j] * rb[2]};
+            const size_t doff[3] = {0, len[0], len[0] + len[1]};
+            const size_t pb = len[0] + len[1] + len[2];
+            std::vector<uint8_t> part_h(pb);
+            for (int r = 0; r < 3; ++r) {
+                std::memcpy(part_h.data() + doff[r], exp_ref.data() + so[r], len[r]);
+                rparts.p[j].so[r] = so[r];
+                rparts.p[j].doff[r] = doff[r];
+                rparts.p[j].n16[r] = len[r] / 16;
+            }
+            void* pd = nullptr;
+            CK(cudaMalloc(&pd, pb));
+            CK(cudaMemcpy(pd, part_h.data(), pb, cudaMemcpyHostToDevice));
+            rsrc.p[j] = pd;
+            rfrees.push_back(pd);
+        }
+        uint8_t* rdst = nullptr;
+        CK(cudaMalloc(&rdst, tot));
+        CK(cudaMemset(rdst, 0, tot));
+        k::part_reassemble(rsrc, rparts, nf, rdst, 16, nullptr);
+        std::vector<uint8_t> exp_got(tot);
+        CK(cudaMemcpy(exp_got.data(), rdst, tot, cudaMemcpyDeviceToHost));
+        check(exp_got == exp_ref, "parts: part_reassemble reconstructs whole expert byte-for-byte");
+        cudaFree(rdst);
+        for (void* p : rfrees) cudaFree(p);
+    }
     // part_push: VRAM to host memory the GPU maps, 16 bytes at a time
     uint8_t* pm = nullptr;
     CK(cudaHostAlloc(&pm, (size_t) K * F * 2, cudaHostAllocMapped | cudaHostAllocPortable));

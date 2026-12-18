@@ -948,6 +948,15 @@ __device__ __forceinline__ float lanes_sum(float v) {
     if constexpr (RW <= 16) v += hip_xor1(v);
 #endif
     return v;
+#elif defined(MAYA_USE_SYCL)
+    // Intel IGC rewrites clustered permute_group_by_xor butterflies (RW > 1) into a reversed pairwise tree;
+    // __shfl_down_sync preserves the exact 16..1 reduction order on lane 0 (matching warp_sum bit for bit).
+    if constexpr (RW <= 1) v += __shfl_down_sync(0xffffffffu, v, 16);
+    if constexpr (RW <= 2) v += __shfl_down_sync(0xffffffffu, v, 8);
+    if constexpr (RW <= 4) v += __shfl_down_sync(0xffffffffu, v, 4);
+    if constexpr (RW <= 8) v += __shfl_down_sync(0xffffffffu, v, 2);
+    if constexpr (RW <= 16) v += __shfl_down_sync(0xffffffffu, v, 1);
+    return v;
 #else   // (the shuffle's xor order 16 / RW .. 1, in registers on RDNA: maya_lane_xor)
 #if DS4_IQ_STRICT_FP
     if constexpr (RW <= 1) v = fadd_no_fma(v, maya_lane_xor<16>(v));
