@@ -238,8 +238,9 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
             continue
         if fam == "nemochonk":
             if key in nc:
-                note = ("Intel Arc" if backend == "intel" else "AMD" if backend == "hip" else "NVIDIA") + \
-                    "; lossless MXFP4 + BF16, MTP built in; one answer at a time"
+                hw = "Intel Arc" if backend == "intel" else "AMD" if backend == "hip" else "NVIDIA"
+                kind = {"maya-l": "MXFP4 + BF16", "maya-m": "IQ3_S experts", "maya-s": "IQ2 experts"}.get(key, "GGUF")
+                note = f"{hw}; {kind}, MTP built in; reads pictures; one answer at a time"
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                             "note": note, "installed": (fam, key) in have,
                             "size_gb": round(float(nc[key]["download_gb"]), 1)})

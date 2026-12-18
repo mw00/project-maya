@@ -422,7 +422,10 @@ QUANTS = (
     ("ling", "maya-s", "Maya-S", "ling-3.2-air-maya-s"),
     ("ling", "maya-m", "Maya-M", "ling-3.2-air-maya-m"),
     ("ling", "maya-l", "Maya-L", "ling-3.2-air-maya-l"),
-    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): lossless Maya-L (MXFP4 experts + BF16 dense, MTP built in)
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): Maya-S (IQ2 mix), Maya-M (IQ3_S), Maya-L (MXFP4 + BF16);
+    # a size is offered once tools/nemochonk/download.json lists its files.
+    ("nemochonk", "maya-s", "Maya-S", "nemochonk-maya-s"),
+    ("nemochonk", "maya-m", "Maya-M", "nemochonk-maya-m"),
     ("nemochonk", "maya-l", "Maya-L", "nemochonk-maya-l"),
 )
 # the other files the setup offers, as shown after the model's name (a GLM download not listed: its own name); also
