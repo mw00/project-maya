@@ -987,6 +987,25 @@ console.log(JSON.stringify({glm: sv.tierShares(n, {experts: 2000}), none: sv.tie
         self.assertIsNone(got["none"]["diskGb"])                                   # (an engine that reports no bytes: the count alone)
         self.assertEqual((got["full"]["disk"], got["full"]["diskGb"]), (0, 0))
 
+    def test_qwen4_on_metal_its_experts_from_the_starts_placement(self):
+        # maya-metal-q4's STAT lines have speed and KV alone, every expert resident: the card was hidden (the terminal's
+        # counted 0 in VRAM).  Its counts are the start's (INFO expert_slots / ram_slots), with or without a reading
+        got = self.node("""
+const q = {engine_kind: "qwen4moe", backend: "metal", experts: 10240, expert_slots: 10240, ram_slots: 0, vram_gb: "35.8"};
+const stat = {tok_s: 57, ms_tok: 17.5, kv_used: 12, kv_cap: 5980};
+const live = {...stat, vram_used: 9000, ram_used: 1240, vram_gb: 26, ram_gb: 3.5};
+console.log(JSON.stringify({placed: [sv.tierPlaced(stat, q), sv.tierPlaced(undefined, q), sv.tierPlaced(live, q),
+    sv.tierPlaced(undefined, {...q, backend: "cpu"}), sv.tierPlaced(stat, {experts: 2000, expert_slots: 500}),
+    sv.tierPlaced(undefined, {engine_kind: "qwen4moe", backend: "cuda", experts: 10240})],
+  metal: sv.tierShares(stat, q), start: sv.tierShares({}, q), live: sv.tierShares(live, q)}));""")
+        # (a reading with tier counts, the CPU backend, another engine, a start without the counts: as before)
+        self.assertEqual(got["placed"], [True, True, False, False, False, False])
+        for key in ("metal", "start"):
+            self.assertEqual((got[key]["vu"], got[key]["ru"], got[key]["disk"], got[key]["total"]), (10240, 0, 0, 10240))
+            self.assertIsNone(got[key]["vramGb"])            # (INFO's vram_gb is the whole model's: not the experts')
+        self.assertEqual((got["live"]["vu"], got["live"]["ru"], got["live"]["disk"], got["live"]["vramGb"]),
+                         (9000, 1240, 0, 26))
+
     def test_qwen_file_reads_are_named_for_what_they_count_and_the_ssd_tip_needs_ssd_only_experts(self):
         # Mercury's Monitor, Qwen3.8 UD-IQ2_XS on 1x V100: 13,199 experts in VRAM, 11,377 in pinned RAM, none on the SSD
         # alone - but 8.23 experts a token read from the model file; the card said "From SSD" and advised more RAM

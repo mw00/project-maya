@@ -104,6 +104,10 @@ export function speculationView(m, now = Date.now() / 1000) {
 // "Where the experts live": the experts in VRAM, in RAM and on the SSD only, each with its bytes (the engine's
 // vram_gb / ram_gb / disk_gb; a count alone when an engine reports no bytes)
 export function tierShares(n, eng = {}) {
+  if (tierPlaced(n, eng)) {   // (its start's counts and no bytes: INFO's vram_gb is the whole model's with its state)
+    const vu = +eng.expert_slots || 0, ru = +eng.ram_slots || 0, total = +eng.experts || Math.max(1, vu + ru);
+    return {vu, ru, total, disk: Math.max(0, total - vu - ru), vramGb: null, ramGb: null, diskGb: null};
+  }
   if (eng.engine_kind === "hy4") {   // (maya-hy4's INFO: its routed experts and those in VRAM; the others in RAM, for the CPU)
     const total = Math.max(1, +eng.experts || 0), vu = Math.min(total, +eng.vram_slots || 0);
     return {vu, ru: total - vu, total, disk: 0, vramGb: null, ramGb: null, diskGb: null};
@@ -147,6 +151,11 @@ export const QWEN4MOE_KV_BYTES = {cpu: 47376, f16: 26048, q8: 15488};  // cpu: q
 export const NEMOCHONK_KV_BYTES = {cpu: 23040, f16: 11520, q8: 6120};
 // maya-qwen4moe / maya-nemochonk computing on the CPU: INFO's backend=
 export const qwen4moeOnCpu = (eng) => !!eng && eng.engine_kind === "qwen4moe" && String(eng.backend || "cpu").toLowerCase() === "cpu";
+// maya-qwen4moe on a GPU with no tier counts in its readings (maya-metal-q4's STAT lines: speed and KV alone, every
+// expert resident), or with no reading yet: "Where the experts live" is its start's placement (INFO expert_slots /
+// ram_slots), as tools/setup_dash.py's placed()
+export const tierPlaced = (n, eng) => !!eng && eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng) &&
+  eng.expert_slots != null && Number.isFinite(+eng.expert_slots) && !(n && (n.vram_used != null || n.ram_used != null));
 export const nemochonkOnCpu = (eng) => !!eng && eng.engine_kind === "nemochonk" && String(eng.backend || "cpu").toLowerCase() === "cpu";
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
 export async function loadCtxInfo() {

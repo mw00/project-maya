@@ -97,7 +97,7 @@ class Boxes(unittest.TestCase):
 
     def test_qwen4moe_tiers(self):   # (maya-qwen4moe: its CPU backend sends no STAT; a GPU one GLM's keys, its own names)
         for eng in ({"engine_kind": "qwen4moe"}, {"engine_kind": "qwen4moe", "backend": "CPU"}):
-            out = text(D.tiers({"engine": eng}, 120), 122)
+            out = " ".join(text(D.tiers({"engine": eng}, 120), 122).split())   # (123 letters: its last word wraps)
             self.assertIn("reports no tiers", out)
             self.assertNotIn("while it writes", out)
         gpu = {"engine_kind": "qwen4moe", "backend": "cuda", "experts": 10240}
@@ -108,6 +108,23 @@ class Boxes(unittest.TestCase):
             self.assertIn(want, out)
         for other in ("Pinned RAM", "SSD only", "From SSD"):        # (GLM's names: not this engine's)
             self.assertNotIn(other, out)
+
+    def test_qwen4moe_on_metal_its_starts_placement(self):   # (maya-metal-q4: STAT has speed and KV alone, all resident)
+        eng = {"engine_kind": "qwen4moe", "backend": "metal", "experts": 10240, "expert_slots": 10240, "ram_slots": 0,
+               "vram_gb": "35.8", "path": "resident"}
+        now = {"tok_s": 57.0, "ms_tok": 17.5, "kv_used": 12.0, "kv_cap": 5980.0, "time": time.time() - 700}
+        for m in ({"engine": eng, "tiers": {"now": now, "history": {}}}, {"engine": eng}):   # (and before an answer)
+            legend = [" ".join(line.split()) for line in text(D.tiers(m, 120), 122).split("\n")]
+            self.assertIn("■ VRAM 10,240 experts", legend)                 # (counts from INFO, no bytes beside them)
+            self.assertIn("■ RAM 0 experts", legend)
+            self.assertIn("■ Model file (in place) 0 experts", legend)
+            for other in ("/tok", "GB", "–", "while it writes"):           # (no row or figure its readings lack)
+                self.assertNotIn(other, "\n".join(legend))
+            self.assertEqual(D.tiers_sub(m).plain, "10,240 routed experts")    # (no "last reading ... ago")
+        live = {**now, "vram_used": 9000, "ram_used": 1240, "vram_gb": 26.0, "ram_gb": 3.5, "ram_fetch": 0.4}
+        out = text(D.tiers({"engine": eng, "tiers": {"now": live, "history": {}}}, 120), 122)   # (a reading's counts win)
+        for want in ("9,000", "26.0 GB", "1,240", "From RAM", "0.40"):
+            self.assertIn(want, out)
 
     def test_the_tiers_bar_fits_when_the_tiers_overlap(self):   # (Maya-L on 9 GPUs: 10,813 + 1,571 of 12,096)
         now = {**METRICS["tiers"]["now"], "vram_used": 10813, "ram_used": 1571}

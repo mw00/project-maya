@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierPlaced, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -353,20 +353,23 @@ export function memoryTopology(m = {}) {
   return {mode, carveOut, ramTotal, gpuTotal, vramDed, physicalTotal};
 }
 
+const gbOf = (x) => (x == null ? "" : ` · ${fmt(x, 1)} GB`);   // (a tier's bytes; a count alone where none are reported)
 function Tiers({t, eng, hw, gpuMap}) {
   const hy4 = !!(eng && eng.engine_kind === "hy4");
   // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
   //  an answer's readings; the others' from their STAT lines)
-  if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
+  // (Qwen4 on a GPU with no tier counts in its readings - maya-metal-q4, every expert resident: its start's placement too)
+  const placed = tierPlaced(t && t.now, eng);
+  if (!(t && t.now) && !(hy4 && +eng.experts > 0) && !placed) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (!hy4 && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (!hy4 && !placed && t.now.vram_used == null && t.now.ram_used == null) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
-  const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
+  const set = tierSet(eng).filter((x) => !placed || n[x.key] != null);   // (placed: no tile for a figure it does not send)
   const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0);
   const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || 0;
   const age = n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
-  const stale = age != null && age > 30;               // a reading from the last answer, not live
+  const stale = !placed && age != null && age > 30;    // a reading from the last answer, not live (a placement: neither)
   // VRAM, RAM and the rest on the SSD - DeepSeek's (maya-ds4) the same keys: its RAM the copies or the OS page cache
   const {vu, ru, total, disk, vramGb, ramGb, diskGb} = tierShares(n, eng || {});
   const rKind = ramTierKind(n, eng || {});
@@ -380,6 +383,8 @@ function Tiers({t, eng, hw, gpuMap}) {
     if (topo.carveOut && topo.ramTotal && (topo.vramDed || topo.gpuTotal)) {
       const gpuGiB = (topo.vramDed || topo.gpuTotal) / GIB;
       memNote = `Unified memory (${fmt(topo.physicalTotal / GIB, 0)} GB total: ${fmt(gpuGiB, 0)} GB assigned to GPU, ${fmt(topo.ramTotal / GIB, 0)} GB to system RAM)${cachePart}.`;
+    } else if (topo.ramTotal && placed) {   // (a placement has no bytes to say)
+      memNote = `Unified memory: GPU and RAM share this PC's ${fmt(topo.physicalTotal / GIB, 0)} GB memory.`;
     } else if (topo.ramTotal) {
       memNote = `Unified memory: GPU and RAM share this PC's ${fmt(topo.physicalTotal / GIB, 0)} GB memory (${fmt(inMemGb, 1)} GB held by experts now${cachePart}).`;
     } else {
@@ -395,7 +400,7 @@ function Tiers({t, eng, hw, gpuMap}) {
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
+      <span class="card__sub">${placed ? `${fmt(total)} routed experts` : age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
     <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
       : `${fmt(pc(vu), 0)}% of the experts in ${vramLabel}, ${fmt(pc(ru), 0)}% in ${ramLabel}, ${fmt(pc(disk), 0)}% on the SSD only`}>
@@ -404,10 +409,10 @@ function Tiers({t, eng, hw, gpuMap}) {
     ${hy4 ? html`<div class="legend">
       <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
       <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
-      <span><i class="sw sw--vram"></i>${vramLabel} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
-      <span><i class="sw sw--ram"></i>${ramLabel} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
-      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
-    <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
+      <span><i class="sw sw--vram"></i>${vramLabel} <b class="num">${fmt(vu)}${gbOf(vramGb)}</b></span>
+      <span><i class="sw sw--ram"></i>${ramLabel} <b class="num">${fmt(ru)}${gbOf(ramGb)}</b></span>
+      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${gbOf(diskGb)}</b></span></div>`}
+    ${set.length ? html`<div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {
         const v = n[x.key];
         let sub = x.sub, tip = null;
@@ -426,7 +431,7 @@ function Tiers({t, eng, hw, gpuMap}) {
           <span class="tile__sub">${stale ? "last answer: " : ""}${sub}</span>
           <${Spark} values=${(h[x.key] || []).map((y) => (y == null ? 0 : y))} tone=${x.tone || ""}/></div>`;
       })}
-    </div>
+    </div>` : null}
     ${helper ? html`<p class="card__note">${n.helper_dead ? "Helper unavailable; its selections fall back to the CPU."
       : `Helper GPU: ${fmt(helperHeld)} profiled cached experts${n.helper == null ? "" : ` · ${fmt(n.helper, 2)} selections / evaluated token`}.`}
       The bar shows primary VRAM and RAM backing. The helper pool is separate; CPU backing remains available for fallback.</p>` : null}

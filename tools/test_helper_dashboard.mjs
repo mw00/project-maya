@@ -43,5 +43,17 @@ for(const mode of ['helper','failed','plain']) {
   assert.equal(html.includes('the helper handles some'), mode==='helper');
  }
 }
+// maya-metal-q4: its STAT lines have speed and KV alone, every expert resident - the card is its start's placement
+// (INFO expert_slots / ram_slots), after an answer and before one; no bytes, no tiles, no reading's age
+const q4={engine_kind:'qwen4moe',backend:'metal',experts:10240,expert_slots:10240,ram_slots:0,vram_gb:'35.8'};
+for(const tiers of [{now:{time:Date.now()/1000-700,tok_s:57,ms_tok:17.5,kv_used:12,kv_cap:5980}},null]) {
+ S.metrics={engine:q4,tiers};
+ const [tier]=find(MonitorPage(),'Tiers');assert(tier);
+ const html=render(tier);outputs[tiers?'metal':'metal-start']=html;
+ assert(html.includes('flex-grow:10240') && html.includes('>10,240 routed experts<'));
+ for(const none of ['GB','last reading','class="tile"','is-stale','/tok'])assert(!html.includes(none),none);
+}
+S.metrics={engine:{...q4,backend:'cpu'},tiers:null};
+assert.equal(render(find(MonitorPage(),'Tiers')[0]),''); // its CPU backend: no card, as before
 if(out)writeFileSync(out,JSON.stringify(outputs,null,2)+'\n');
-console.log('PASS: actual Preact tier output, helper/failed/plain states; counts unchanged.');
+console.log('PASS: actual Preact tier output, helper/failed/plain states; counts unchanged; Qwen4 on Metal from its start.');

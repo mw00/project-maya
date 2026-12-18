@@ -195,12 +195,23 @@ def speed(m: dict, width: int):
     return Group(*lines, grid)
 
 
+def placed(n, eng: dict) -> bool:
+    """A Qwen4 engine whose readings carry no tier counts (maya-metal-q4's STAT: speed and KV alone, every expert
+    resident), or with no reading yet: the experts' places are its start's (INFO expert_slots / ram_slots)."""
+    n = n or {}
+    return eng.get("engine_kind") == "qwen4moe" and num(eng.get("expert_slots")) is not None and \
+        n.get("vram_used") is None and n.get("ram_used") is None
+
+
 def tiers(m: dict, width: int):
     """Where the experts live (the GLM engine's STAT lines): the bar, how many each tier holds, what a token takes
     from RAM and the SSD - and the Monitor's advice when the numbers call for it."""
     t, eng = m.get("tiers") or {}, m.get("engine") or {}
     n, h = t.get("now"), t.get("history") or {}
-    if not n:
+    start = placed(n, eng)
+    if not n and start and str(eng.get("backend") or "cpu").lower() != "cpu":
+        n = {}                                          # (no answer yet: the start's placement, no reading's rows)
+    elif not n:
         if eng.get("engine_kind") == "ik2":            # (maya-ik2 writes no STAT lines: nothing comes later)
             return Text("Inkling 2 Mini's engine keeps its experts in VRAM where the card holds them; it reports no "
                         "tiers.", f"italic {MUTED}")
@@ -221,6 +232,10 @@ def tiers(m: dict, width: int):
         ru = int(eng.get("ram_experts") or 0) if tier else int(eng.get("cpu_experts") or 0)
         disk = max(0, int(eng.get("cpu_experts") or 0) - ru) if tier else 0
         total = max(1, vu + ru + disk)
+    elif start:   # (no tier counts in its readings: where its start put the experts)
+        vu, ru = int(num(eng.get("expert_slots")) or 0), int(num(eng.get("ram_slots")) or 0)
+        total = int(num(eng.get("experts")) or 0) or max(1, vu + ru)
+        disk = max(0, total - vu - ru)
     else:
         vu, ru = n.get("vram_used") or 0, n.get("ram_used") or 0
         total = eng.get("experts") or max(1, vu + ru)
@@ -233,8 +248,9 @@ def tiers(m: dict, width: int):
     parts = ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM (run on the CPU)", ru, "")) if hy4 else \
         (((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Pinned RAM", ru, ""), (WARN, "SSD only", disk, "")) if tier else
              ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM cache / SSD (in place)", ru, ""))) if ds4 else \
-        ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
-         (INFO_TEXT, "RAM", ru, f" · {fmt(n.get('ram_gb'), 1)} GB"), (WARN, "Model file (in place)", disk, "")) if q4 else \
+        ((ACCENT, "VRAM", vu, "" if start else f" · {fmt(n.get('vram_gb'), 1)} GB"),   # (the start's: counts, no bytes)
+         (INFO_TEXT, "RAM", ru, "" if start else f" · {fmt(n.get('ram_gb'), 1)} GB"),
+         (WARN, "Model file (in place)", disk, "")) if q4 else \
         ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
          (INFO_TEXT, "Pinned RAM", ru, f" · {fmt(n.get('ram_gb'), 1)} GB"), (WARN, "SSD only", disk, ""))
     for color, what, k, extra in parts:
@@ -243,6 +259,8 @@ def tiers(m: dict, width: int):
     mm3 = eng.get("engine_kind") in ("mm3", "qwen")   # (CYBER-FROST's Qwen path too: the CPU computes the others)
     for key, name, color, unit in TIERS_HY4 if hy4 else TIERS_DS4 if ds4 else TIERS_MM3 if mm3 else \
             TIERS_Q4 if q4 else TIERS:
+        if start and n.get(key) is None:                # (a figure its readings do not carry: no empty row)
+            continue
         rows.add_row(Text(name, MUTED), Text.assemble((fmt(n.get(key), 2), f"bold {INK}"), (unit, MUTED)),
                      spark(h.get(key), max(8, width - 32), color=color))
     stale = time.time() - (n.get("time") or 0) > 30
@@ -258,12 +276,15 @@ def tiers(m: dict, width: int):
         tips = () if stale else TIPS["disk"] if (n.get("disk") or 0) >= 3 else \
             TIPS["ram"] if (n.get("vram_hit") or 1) < 0.85 and (n.get("ram_fetch") or 0) >= 4 else ()
     tip = next((t for t in tips if len(t) <= width), tips[-1] if tips else "")   # (one line: the longest that fits)
-    return Group(line, legend, Text(""), rows,
+    return Group(line, legend, *([Text(""), rows] if rows.row_count else []),
                  *([Text(tip, f"italic {INK_SOFT}", no_wrap=True, overflow="ellipsis")] if tip else []))
 
 
 def tiers_sub(m: dict) -> Text:
     n, eng = (m.get("tiers") or {}).get("now"), m.get("engine") or {}
+    if placed(n, eng):                                  # (its start's placement: no reading to date)
+        on_cpu = not n and str(eng.get("backend") or "cpu").lower() == "cpu"
+        return Text("" if on_cpu else f"{fmt(eng.get('experts'))} routed experts", f"italic {FAINT}")
     if not n:
         return Text("")
     age = time.time() - (n.get("time") or 0)
