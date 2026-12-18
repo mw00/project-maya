@@ -27,8 +27,10 @@
 #include <cuda_bf16.h>
 #include <mma.h>
 #endif
+#if !defined(MAYA_USE_HIP)
+#include <cublas_v2.h>  // (SYCL: its prefill GEMM; CUDA: Q8_0 prefill SGEMM without WMMA)
+#endif
 #if defined(MAYA_USE_SYCL)
-#include <cublas_v2.h>
 #include "gpu/nc_sycl_xmx.h"
 #endif
 #if defined(_WIN32)
@@ -1338,6 +1340,42 @@ __global__ void gemm_f32_tf32_wmma_kernel(const float * __restrict__ W, const fl
     (void) W; (void) x; (void) x_stride; (void) y; (void) y_stride; (void) n_out; (void) n_in; (void) T;
 #endif
 }
+// One thread a value: rows [row0, row0 + rows) of a Q8_0 matrix as row-major FP32 (the CPU reference's values).
+__global__ void dequant_q8_0_to_f32_kernel(const uint8_t * __restrict__ W, float * __restrict__ dst,
+                                           int row0, int rows, int n_in) {
+    const int nb = n_in >> 5;
+    const size_t total = (size_t) rows * (size_t) nb;
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    const size_t blk_i = idx >> 5;
+    const int lane = (int) (idx & 31u);
+    if (blk_i >= total) { return; }
+    const int r = (int) (blk_i / (size_t) nb);
+    const int b = (int) (blk_i - (size_t) r * (size_t) nb);
+    const uint8_t * blk = W + ((size_t) (row0 + r) * (size_t) nb + (size_t) b) * 34u;
+    dst[((size_t) r * (size_t) n_in) + (size_t) b * 32u + (size_t) lane] =
+        nc_load_f16(blk) * (float) reinterpret_cast<const int8_t *>(blk + 2)[lane];
+}
+
+// The same from the packed layout upload_q8_packed writes (int8 values [n_out][n_in], fp16 scales [n_out][n_in / 32]).
+__global__ void dequant_q8_0_packed_to_f32_kernel(const int8_t * __restrict__ q, const __half * __restrict__ d,
+                                                  float * __restrict__ dst, int row0, int rows, int n_in) {
+    const size_t total = (size_t) rows * (size_t) n_in;
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    if (idx >= total) { return; }
+    const size_t r = idx / (size_t) n_in, c = idx - r * (size_t) n_in;
+    const size_t gr = (size_t) row0 + r;
+    dst[idx] = __half2float(d[gr * (size_t) (n_in >> 5) + (c >> 5)]) * (float) q[gr * (size_t) n_in + c];
+}
+
+// One thread a value: rows [row0, row0 + rows) of a BF16 matrix as row-major FP32 (exact).
+__global__ void dequant_bf16_to_f32_kernel(const uint16_t * __restrict__ W, float * __restrict__ dst,
+                                           int row0, int rows, int n_in) {
+    const size_t total = (size_t) rows * (size_t) n_in;
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    if (idx >= total) { return; }
+    dst[idx] = __uint_as_float(((uint32_t) W[(size_t) row0 * (size_t) n_in + idx]) << 16);
+}
+
 #elif defined(MAYA_USE_HIP)
 using nc_hip_h16v  = _Float16 __attribute__((ext_vector_type(16)));
 using nc_hip_bf16v = short __attribute__((ext_vector_type(16)));
@@ -1512,6 +1550,7 @@ __global__ void dequant_q8_0_to_f16_kernel(const uint8_t * __restrict__ W, __hal
     const float v = nc_load_f16(blk) * (float) reinterpret_cast<const int8_t *>(blk + 2)[lane];
     dst[((size_t) r * (size_t) n_in) + (size_t) b * 32u + (size_t) lane] = __float2half_rn(v);
 }
+
 
 __global__ void dequant_q8_0_packed_to_f16_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
                                                   __half * __restrict__ dst, int row0, int rows, int n_in) {
@@ -15909,6 +15948,11 @@ struct Workspace {
     float * d_nuc_thresh = nullptr;
     nc::top_logit * d_nuc_cands = nullptr;
 #endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    cublasHandle_t blas = nullptr;   // CUDA without WMMA: Q8_0 / BF16 prompt reading through cuBLAS SGEMM
+    float *  w32 = nullptr;      // CUDA without WMMA: FP32 strip of dequantised Q8_0 rows for prefill SGEMM
+    size_t   w32_cap = 0;        // (floats)
+#endif
     std::vector<float *>       allocs;
     std::vector<nc_sumexp_t *> allocs_d;
     std::vector<int32_t *>     allocs_i;
@@ -20194,6 +20238,23 @@ class cuda_backend final : public backend {
             w.sycl_xmx_ok = nc_sycl::xmx_moe_supported(::maya::sycl_compat::queue_of(nullptr));
             w.sycl_has_onemkl = ::maya::sycl_compat::nc::onemkl_active();
 #endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            // CUDA without WMMA (Pascal): Q8_0 and BF16 prompt reading through cuBLAS SGEMM (launch_gemm).
+            if (!w.has_wmma) {
+                if (cublasCreate(&w.blas) == CUBLAS_STATUS_SUCCESS) {
+                    w.w32_cap = (size_t) 16u << 20;  // 64 MiB FP32 strip
+                    if (cudaMalloc(&w.w32, w.w32_cap * sizeof(float)) != cudaSuccess) {
+                        cudaGetLastError();
+                        w.w32 = nullptr;
+                        w.w32_cap = 0;
+                        cublasDestroy(w.blas);
+                        w.blas = nullptr;
+                    }
+                } else {
+                    w.blas = nullptr;
+                }
+            }
+#endif
         }
         if (tp_) {
             // Auto-detect full peer-to-peer access across selected GPUs (opt-out via MAYA_NC_AR_P2P=0)
@@ -21595,6 +21656,10 @@ class cuda_backend final : public backend {
             if (d.ev_rids_ready) { cudaEventDestroy(d.ev_rids_ready); d.ev_rids_ready = nullptr; }
             if (d.copy_stream) { cudaStreamDestroy(d.copy_stream); d.copy_stream = nullptr; }
             if (d.ws.w16) { cudaFree(d.ws.w16); d.ws.w16 = nullptr; }
+            if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
+#endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (d.ws.w32) { cudaFree(d.ws.w32); d.ws.w32 = nullptr; }
             if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
 #endif
             d.ws.allocs.clear();
@@ -24450,6 +24515,39 @@ class cuda_backend final : public backend {
             NCCK(cudaGetLastError());
             return;
         }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // CUDA without WMMA (Pascal), prompt reading: the 8-token tiles re-read a Q8_0 or BF16 matrix for every 8
+        // tokens, and Q8_0's quantise the activations to int8 (test_iq_engine maya-m-q8dense: KL 0.18 at 36 tokens).
+        // Here a strip of rows is dequantised to FP32 (the CPU reference's values) and multiplied with cuBLAS SGEMM,
+        // the activations in FP32.  Decode and MTP verify (T <= 8) stay on the tiles, which are batch-invariant.
+        if (T > 8 && (w.type == T_Q8_0 || w.type == T_BF16) && ws.blas != nullptr && ws.w32 != nullptr &&
+            (w.type != T_Q8_0 || (n_in % 32) == 0)) {
+            const int max_rows = (int) std::min<size_t>(ws.w32_cap / (size_t) n_in, (size_t) n_out);
+            if (max_rows > 0 && cublasSetStream(ws.blas, st) == CUBLAS_STATUS_SUCCESS) {
+                const float alpha = 1.0f, beta = 0.0f;
+                for (int r0 = 0; r0 < n_out; r0 += max_rows) {
+                    const int chunk = std::min(max_rows, n_out - r0);
+                    if (w.type == T_Q8_0 && w.q8_q != nullptr) {   // (packed at upload: values and scales apart)
+                        dequant_q8_0_packed_to_f32_kernel<<<grid_for(chunk * n_in, 256), 256, 0, st>>>(
+                            reinterpret_cast<const int8_t *>(w.q8_q), reinterpret_cast<const __half *>(w.q8_d), ws.w32,
+                            r0, chunk, n_in);
+                    } else if (w.type == T_Q8_0) {
+                        dequant_q8_0_to_f32_kernel<<<grid_for(chunk * n_in, 256), 256, 0, st>>>(w.d, ws.w32, r0, chunk, n_in);
+                    } else {
+                        dequant_bf16_to_f32_kernel<<<grid_for(chunk * n_in, 256), 256, 0, st>>>(
+                            reinterpret_cast<const uint16_t *>(w.d), ws.w32, r0, chunk, n_in);
+                    }
+                    if (cublasSgemm(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha, ws.w32, n_in,
+                                    x, x_stride, &beta, y + r0, y_stride) != CUBLAS_STATUS_SUCCESS) {
+                        throw error("cuda backend: cublasSgemm failed");
+                    }
+                }
+                apply_relu2(y, T);
+                NCCK(cudaGetLastError());
+                return;
+            }
+        }
+#endif
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int b = std::min(8, T - t0);
             const float * xb = x + (size_t) t0 * x_stride;
