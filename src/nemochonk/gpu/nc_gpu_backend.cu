@@ -15720,10 +15720,122 @@ class cuda_backend final : public backend {
         if (cpu_moe_ && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
             (L_ % 32) == 0 && (Fx_ % 32) == 0) {
             stage_ssd_experts_if_needed(l, w, T, st);
-            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
+            if (!fused_rl) {
+                const bool reuse_sc = (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+                                       (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+                launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
+            }
             DevCtx & d = devs_[(size_t) l.di];
             const int n_pairs = T * (int) k_;
             const int nh = l.ram_n_parts;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            static const bool cpu_moe_overlap = (env_flag("MAYA_NC_CPU_MOE_OVERLAP") != 0);
+            if (cpu_moe_overlap && T <= 8 && n_pairs <= 64 && !l.has_ssd &&
+                l.up_table_d != nullptr && l.dn_table_d != nullptr) {
+                // Zero-stall T<=8 decode/MTP fast path:
+                // 1. Copy routing + latent D2H and record ev_pack.
+                NCCK(cudaMemcpyAsync(h_moe_ids_, w.router_ids, (size_t) n_pairs * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, st));
+                NCCK(cudaMemcpyAsync(h_moe_wts_, w.router_wts, (size_t) n_pairs * sizeof(float),
+                                     cudaMemcpyDeviceToHost, st));
+                NCCK(cudaMemcpyAsync(h_moe_lat_, w.latent, (size_t) T * (size_t) L_ * sizeof(float),
+                                     cudaMemcpyDeviceToHost, st));
+                NCCK(cudaEventRecord(d.ev_pack, st));
+                // 2. Immediately enqueue BOTH shared expert AND all GPU-resident VRAM experts before waiting!
+                //    up_table_d[eid]==nullptr for RAM experts, so dp4a & reduce kernels skip RAM slots natively
+                //    with zero cudaMemsetAsync and zero 4x H2D bucketing copies.
+                launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st, /*relu2=*/true);
+                launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) Fx_, w.ffn_out, (int) E_, T, false, st);
+                launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
+                                        w, w.latent, w.router_ids, w.router_wts, w.routed, T, st);
+                // 3. Synchronize ONLY the tiny D2H event while GPU executes shared + VRAM experts in parallel.
+                NCCK(cudaEventSynchronize(d.ev_pack));
+                bool any_ram_hit = false;
+                for (int p = 0; p < n_pairs; ++p) {
+                    const int32_t eid = h_moe_ids_[p];
+                    if (eid >= 0 && (uint32_t) eid < n_exp_ && l.exp_tier[(size_t) eid] == 1) {
+                        any_ram_hit = true;
+                        break;
+                    }
+                }
+                if (any_ram_hit) {
+                    // Sparse-bucket only the few touched RAM experts (no O(n_exp) memset/scan).
+                    int32_t ram_eids[64];
+                    int32_t ram_cnt[64];
+                    int32_t n_cpu_u = 0;
+                    int32_t c_tot = 0;
+                    for (int p = 0; p < n_pairs; ++p) {
+                        const int32_t eid = h_moe_ids_[p];
+                        if (eid < 0 || (uint32_t) eid >= n_exp_ || l.exp_tier[(size_t) eid] != 1) { continue; }
+                        int idx = -1;
+                        for (int j = 0; j < n_cpu_u; ++j) {
+                            if (ram_eids[j] == eid) { idx = j; break; }
+                        }
+                        if (idx < 0) {
+                            idx = n_cpu_u++;
+                            ram_eids[idx] = eid;
+                            ram_cnt[idx]  = 0;
+                        }
+                        ++ram_cnt[idx];
+                        ++c_tot;
+                    }
+                    moe_c_off_.clear();
+                    for (int X = 0; X < nh; ++X) {
+                        moe_c_up_ptrs_[X].clear();
+                        moe_c_dn_ptrs_[X].clear();
+                    }
+                    moe_c_off_.push_back(0);
+                    int32_t pos_arr[64];
+                    int32_t cur = 0;
+                    for (int j = 0; j < n_cpu_u; ++j) {
+                        const int32_t e     = ram_eids[j];
+                        const int32_t rslot = l.ram_slot_of[(size_t) e];
+                        for (int X = 0; X < nh; ++X) {
+                            moe_c_up_ptrs_[X].push_back(l.up_ram_parts[X] + (size_t) rslot * (size_t) l.up_part_stride);
+                            moe_c_dn_ptrs_[X].push_back(l.dn_ram_parts[X] + (size_t) rslot * (size_t) l.dn_part_stride);
+                        }
+                        pos_arr[j] = cur;
+                        cur += ram_cnt[j];
+                        moe_c_off_.push_back(cur);
+                    }
+                    if ((int) moe_c_toks_.size() < c_tot) {
+                        moe_c_toks_.resize((size_t) c_tot);
+                        moe_c_wts_.resize((size_t) c_tot);
+                    }
+                    for (int p = 0; p < n_pairs; ++p) {
+                        const int32_t eid = h_moe_ids_[p];
+                        if (eid < 0 || (uint32_t) eid >= n_exp_ || l.exp_tier[(size_t) eid] != 1) { continue; }
+                        for (int j = 0; j < n_cpu_u; ++j) {
+                            if (ram_eids[j] == eid) {
+                                const int idx = pos_arr[j]++;
+                                moe_c_toks_[(size_t) idx] = p / (int) k_;
+                                moe_c_wts_[(size_t) idx]  = h_moe_wts_[p];
+                                break;
+                            }
+                        }
+                    }
+                    const uint8_t * const * up_arr[nc::kMaxNumaPools];
+                    const uint8_t * const * dn_arr[nc::kMaxNumaPools];
+                    for (int X = 0; X < nh; ++X) {
+                        up_arr[X] = moe_c_up_ptrs_[X].data();
+                        dn_arr[X] = moe_c_dn_ptrs_[X].data();
+                    }
+                    nc::mxfp4_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_cpu_scratch_,
+                                            n_cpu_u, up_arr, dn_arr,
+                                            moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
+                                            h_moe_lat_, h_moe_routed_, T, (int) L_, (int) Fx_);
+                    NCCK(cudaMemcpyAsync(w.routed_norm, h_moe_routed_, (size_t) T * (size_t) L_ * sizeof(float),
+                                         cudaMemcpyHostToDevice, st));
+                    add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, w.routed_norm, T * (int) L_);
+                    NCCK(cudaGetLastError());
+                }
+                launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
+                launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
+                add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
+                NCCK(cudaGetLastError());
+                return;
+            }
+#endif
             // 1. Copy tiny routing + latent buffers D2H and record event
             NCCK(cudaMemcpyAsync(h_moe_ids_, w.router_ids, (size_t) n_pairs * sizeof(int32_t),
                                  cudaMemcpyDeviceToHost, st));
@@ -15879,14 +15991,26 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 if (w.has_wmma && T >= 32) {
                     __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
-                    moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
-                        l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
-                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.x16, w.x16_scale, exp_up_h);
-                    NCCK(cudaGetLastError());
-                    moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
-                        l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
-                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
-                        exp_up_h, w.buf_a);
+                    static const bool no_moe_k64 = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
+                    if (!no_moe_k64 && (L_ % 64) == 0 && (Fx_ % 64) == 0) {
+                        moe_up_mxfp4_grouped_wmma_k64_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
+                            l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.x16, w.x16_scale, exp_up_h);
+                        NCCK(cudaGetLastError());
+                        moe_down_slot_mxfp4_grouped_wmma_k64_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
+                            l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                            exp_up_h, w.buf_a);
+                    } else {
+                        moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
+                            l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.x16, w.x16_scale, exp_up_h);
+                        NCCK(cudaGetLastError());
+                        moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
+                            l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                            exp_up_h, w.buf_a);
+                    }
                 } else
 #elif defined(MAYA_USE_HIP)
                 if (w.has_wmma && moe_wmma_enabled_ && T >= 9 && (L_ % 256) == 0 && (Fx_ % 256) == 0) {
@@ -15988,15 +16112,28 @@ class cuda_backend final : public backend {
                     }
 #else
                     __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
-                    moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
-                        d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
-                        d.stage_meta_d[bank], d.stage_meta_d[bank] + 4, w.moe_sorted_pairs + g_tot + base_p,
-                        d.stage_meta_d[bank] + 9, w.x16, w.x16_scale, exp_up_h);
-                    NCCK(cudaGetLastError());
-                    moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
-                        d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
-                        d.stage_meta_d[bank], d.stage_meta_d[bank] + 4, w.moe_sorted_pairs + g_tot + base_p,
-                        d.stage_meta_d[bank] + 9, w.router_wts, exp_up_h, w.buf_a);
+                    static const bool no_moe_k64 = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
+                    if (!no_moe_k64 && (L_ % 64) == 0 && (Fx_ % 64) == 0) {
+                        moe_up_mxfp4_grouped_wmma_k64_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
+                            d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + 4, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + 9, w.x16, w.x16_scale, exp_up_h);
+                        NCCK(cudaGetLastError());
+                        moe_down_slot_mxfp4_grouped_wmma_k64_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
+                            d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + 4, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + 9, w.router_wts, exp_up_h, w.buf_a);
+                    } else {
+                        moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
+                            d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + 4, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + 9, w.x16, w.x16_scale, exp_up_h);
+                        NCCK(cudaGetLastError());
+                        moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) bc, 1u), 256, 0, st>>>(
+                            d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + 4, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + 9, w.router_wts, exp_up_h, w.buf_a);
+                    }
 #endif
                     NCCK(cudaGetLastError());
                     NCCK(cudaEventRecord(d.ev_stage_done[bank], st));
