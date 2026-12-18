@@ -17480,7 +17480,14 @@ class cuda_backend final : public backend {
                                 auto node_cpus = nc::numa_physical_cpus();
                                 int nh = (int) node_cpus.size();
                                 if (nh > nc::kMaxNumaPools) { nh = 1; }
-                                const int req_nt = opt.n_threads > 0 ? opt.n_threads : nc::physical_core_count();
+                                const int phys_cores = nc::physical_core_count();
+                                const int logical_cpus = (int) std::thread::hardware_concurrency();
+                                int default_nt = phys_cores;
+                                if (layer_iq && nh == 1 && phys_cores > 0 && phys_cores <= 8 &&
+                                    logical_cpus >= phys_cores * 2) {
+                                    default_nt = std::max(phys_cores, logical_cpus - 2);
+                                }
+                                const int req_nt = opt.n_threads > 0 ? opt.n_threads : default_nt;
                                 const uint64_t numa_l_align = layer_iq ? 64u : 32u;
                                 // Multi-NUMA row-split writes independent 256-elem (8-block) hq groups per node
                                 if (nh > 1 && ((Fx_ % ((uint64_t) nh * 256u)) != 0 ||
@@ -22494,7 +22501,12 @@ class cuda_backend final : public backend {
             if (n_in % 32) { throw error("Q8_0 matrix with n_in not a multiple of 32"); }
             if (ws != nullptr && w.q8_q != nullptr && expert < 0) {
 #if defined(MAYA_USE_SYCL)
-                if (relu2) {
+                static const int sg16_gemv_env = env_flag("MAYA_NC_SYCL_SG16_GEMV");
+                if (sg16_gemv_env != 0) {
+                    nc_sycl::launch_fp32_gemv_q8_0(::maya::sycl_compat::queue_of(st),
+                        reinterpret_cast<const int32_t *>(w.q8_q), reinterpret_cast<const uint16_t *>(w.q8_d),
+                        x, n_in, y, n_out, n_out, n_in, 1, relu2);
+                } else if (relu2) {
                     gemm_q8_0_packed_f32_kernel<1, true><<<blocks, 256, 0, st>>>(w.q8_q, w.q8_d, x, n_in, y, n_out, n_out, n_in);
                 } else {
                     gemm_q8_0_packed_f32_kernel<1, false><<<blocks, 256, 0, st>>>(w.q8_q, w.q8_d, x, n_in, y, n_out, n_out, n_in);
@@ -22979,7 +22991,12 @@ class cuda_backend final : public backend {
                 if (n_in % 32) { throw error("Q8_0 matrix with n_in not a multiple of 32"); }
                 if (w.q8_q != nullptr && b <= 8) {
 #if defined(MAYA_USE_SYCL)
-                    if (relu2) {
+                    static const int sg16_gemv_env = env_flag("MAYA_NC_SYCL_SG16_GEMV");
+                    if (sg16_gemv_env != 0) {
+                        nc_sycl::launch_fp32_gemv_q8_0(::maya::sycl_compat::queue_of(st),
+                            reinterpret_cast<const int32_t *>(w.q8_q), reinterpret_cast<const uint16_t *>(w.q8_d),
+                            xb, x_stride, yb, y_stride, n_out, n_in, b, relu2);
+                    } else if (relu2) {
                         if (b == 1)      { gemm_q8_0_packed_f32_kernel<1, true><<<blocks, 256, 0, st>>>(w.q8_q, w.q8_d, xb, x_stride, yb, y_stride, n_out, n_in); }
                         else if (b == 2) { gemm_q8_0_packed_f32_kernel<2, true><<<blocks, 256, 0, st>>>(w.q8_q, w.q8_d, xb, x_stride, yb, y_stride, n_out, n_in); }
                         else if (b == 3) { gemm_q8_0_packed_f32_kernel<3, true><<<blocks, 256, 0, st>>>(w.q8_q, w.q8_d, xb, x_stride, yb, y_stride, n_out, n_in); }
@@ -23086,6 +23103,30 @@ class cuda_backend final : public backend {
         }
 #if defined(MAYA_USE_SYCL)
         (void) ws;
+        static const int sg16_gemv_env = env_flag("MAYA_NC_SYCL_SG16_GEMV");
+        if (sg16_gemv_env != 0) {
+            nc_sycl::Q8MultiDesc desc{};
+            desc.n_mats = n_proj;
+            int cum = 0;
+            bool all_even = true;
+            for (int i = 0; i < n_proj; ++i) {
+                const DevMat & w = *mats[i];
+                desc.Wq[i]       = reinterpret_cast<const int32_t *>(w.q8_q);
+                desc.Wd[i]       = reinterpret_cast<const uint16_t *>(w.q8_d);
+                desc.y[i]        = ys[i];
+                desc.n_out[i]    = (int) w.n_out;
+                desc.y_stride[i] = y_strides[i];
+                desc.cum_out[i]  = cum;
+                cum += (int) w.n_out;
+                if ((w.n_out & 1) != 0) { all_even = false; }
+            }
+            desc.cum_out[n_proj] = cum;
+            if (T > 1 || all_even) {
+                nc_sycl::launch_fp32_gemv_q8_0_multi(::maya::sycl_compat::queue_of(st), desc, x, x_stride, n_in, T);
+                NCCK(cudaGetLastError());
+                return true;
+            }
+        }
         if (T == 1)      { gemm_q8_0_packed_multi_f32_kernel<1><<<cur_blk, 256, 0, st>>>(mb, x, x_stride, n_in); }
         else if (T == 2) { gemm_q8_0_packed_multi_f32_kernel<2><<<cur_blk, 256, 0, st>>>(mb, x, x_stride, n_in); }
         else if (T == 3) { gemm_q8_0_packed_multi_f32_kernel<3><<<cur_blk, 256, 0, st>>>(mb, x, x_stride, n_in); }
