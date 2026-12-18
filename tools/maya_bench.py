@@ -5,8 +5,8 @@ answer: the prompt path and the decode path both warm), 3 answers of 256 new tok
 and 8K prompts 3 times each (different openings: nothing reused).  Medians with min-max, what drafting chose, the
 wall time of each phase, and one result line (machine, GPU, driver, model, config, commit, release, date) appended to
 maya-bench-results.txt.  --compare: the same on this build and another one (a folder or a git ref), alternated
-A, B, A, B on the same model files, config and learned files (copied, never learned again): exactness first, then
-the speed medians and the difference.
+A, B | B, A | A, B ... (the build that opens a round alternates: round_order) on the same model files, config and
+learned files (copied, never learned again): exactness first, then the speed medians and the difference.
 
 The pure parts (parsing, medians, the result line, the quiet-machine verdict, the comparison) have no GPU, network or
 engine dependency: tools/test_bench.py tests them.
@@ -60,9 +60,30 @@ def fmt_stats(s, digits=1) -> str:
     return f"{m:.{digits}f} ({lo:.{digits}f}-{hi:.{digits}f})"
 
 
-def gen_line(n_new: int, ids, multi: bool) -> str:
-    """The GEN line: an engine that runs several conversations (READY ... multi=<n>) takes a request with its id."""
-    return f"GEN {n_new} temperature=0{' rid=0' if multi else ''} " + ",".join(map(str, ids)) + "\n"
+# --bench measures cold prompts and must never read back or overwrite a user's kept conversation slots on disk
+# (#1713: MAYA_Q4_SLOT_KEEP=1 took back the previous bench's prompts; the same applies to ds4, GLM and Hy4).
+COLD_ENV = {
+    "MAYA_Q4_SLOT_KEEP": "0",
+    "MAYA_Q4_NO_REUSE": "1",
+    "MAYA_DS4_SLOT_KEEP": "0",
+    "MAYA_GLM_SLOT_KEEP": "0",
+    "MAYA_GLM_SLOTS": "0",
+    "MAYA_GLM_NO_REUSE": "1",
+    "MAYA_HY4_SLOT_KEEP": "0",
+}
+
+
+def cold_env(env: dict | None) -> dict:
+    """An engine environment for --bench: the caller's environment with persistent slot caches and prefix reuse off."""
+    out = dict(os.environ if env is None else env)
+    out.update(COLD_ENV)
+    return out
+
+
+def gen_line(n_new: int, ids, multi: bool, cold: bool = True) -> str:
+    """The GEN line: greedy, cold (no prompt/slot reuse unless cold=False), and rid=0 for a multi-conversation engine."""
+    return (f"GEN {n_new} temperature=0{' cold=1' if cold else ''}{' rid=0' if multi else ''} "
+            + ",".join(map(str, ids)) + "\n")
 
 
 def reply_fields(line: str, multi: bool):
@@ -150,11 +171,12 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
         text = "\n".join(engine_lines).lower()
         if family in ("glm", ""):
             said = "MTP" if "glm mtp:" in text else "DFlash2" if "glm dflash" in text else ""
-        elif family == "deepseek":
-            said = "DSpark" if re.search(r"^dspark", text, re.M) else ""
-        said = said or "no drafting"
+        elif family == "deepseek":           # (the CLI's 'dspark: ...' line, the server's '... (DSpark 12 of 20)')
+            said = "DSpark" if re.search(r"^dspark|\(dspark \d", text, re.M) else ""
     acc = sum(x["d_acc"] for x in answers)
     off = sum(x["d_off"] for x in answers)
+    if not said:                             # (drafts offered: drafting was on, whatever the log called it)
+        said = "drafting on" if off > 0 else "no drafting"
     return said + (f", {100.0 * acc / off:.0f}% of drafts accepted" if off > 0 and acc <= off else "")
 
 
@@ -481,9 +503,9 @@ class Session:
             self.log.flush()
         self.load_s = time.time() - self.t0
 
-    def gen(self, ids, n_new):
+    def gen(self, ids, n_new, cold: bool = True):
         """(DONE fields as a dict, the answer's tokens); raises on ERR."""
-        self.p.stdin.write(gen_line(n_new, ids, self.multi))
+        self.p.stdin.write(gen_line(n_new, ids, self.multi, cold=cold))
         self.p.stdin.flush()
         toks = []
         while True:
@@ -676,7 +698,8 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
             d, tk = s.gen(ids, decode_tokens)
             answers.append(d)
             toks[f"decode {i + 1}"] = tk
-            say(f"  {label}decode  {decode_speed(d):6.1f} tokens/s  ({d['produced']} tokens)")
+            reused_note = f", {d['reused']} prompt reused" if d["reused"] else ""
+            say(f"  {label}decode  {decode_speed(d):6.1f} tokens/s  ({d['produced']} tokens{reused_note})")
         ph["decode"] = time.time() - t
         t = time.time()
         reads, reused = {n: [] for n in prompts}, 0
@@ -686,7 +709,9 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
                 reads[n].append(prompt_speed(d))
                 reused += d["reused"]
                 toks[f"prompt {n // 1024}K #{k + 1}"] = tk
-                say(f"  {label}prompt  {reads[n][-1]:6.0f} tokens/s  ({n} tokens)")
+                read = d["prompt"] - d["reused"]
+                note = f"{read} read, {d['reused']} reused of {n} tokens" if d["reused"] else f"{n} tokens"
+                say(f"  {label}prompt  {reads[n][-1]:6.0f} tokens/s  ({note})")
         ph["prompts"] = time.time() - t
         lines = s.lines
     finally:
@@ -780,6 +805,13 @@ def prime_session(start, warm, say, label):
         s.gen(warm, WARM_TOKENS)
     finally:
         s.close()
+
+
+def round_order(r: int) -> tuple:
+    """--compare: the two builds' order in round r (from 0).  The start that opens a round comes out a little slower
+    than the one after it, so the opening build alternates (this, other | other, this | ...): over an even number of
+    rounds each build opens as often as the other and the order adds nothing to their difference."""
+    return ("this", "other") if r % 2 == 0 else ("other", "this")
 
 
 class LearnedState:

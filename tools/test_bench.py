@@ -101,8 +101,52 @@ class BenchRequests(unittest.TestCase):
         self.assertIn("hi", s)
 
     def test_gen_line(self):
-        self.assertEqual(maya.bench_gen_line(256, [1, 2], False), "GEN 256 temperature=0 1,2\n")
-        self.assertEqual(maya.bench_gen_line(256, [1, 2], True), "GEN 256 temperature=0 rid=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], False), "GEN 256 temperature=0 cold=1 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], True), "GEN 256 temperature=0 cold=1 rid=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], False, cold=False), "GEN 256 temperature=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], True, cold=False), "GEN 256 temperature=0 rid=0 1,2\n")
+
+    def test_cold_env_disables_slot_caches_and_reuse(self):
+        src = {"KEEP_ME": "yes", "MAYA_Q4_SLOT_KEEP": "1", "MAYA_Q4_NO_REUSE": "0", "MAYA_DS4_SLOT_KEEP": "1",
+               "MAYA_GLM_SLOT_KEEP": "1", "MAYA_GLM_SLOTS": "4", "MAYA_GLM_NO_REUSE": "0", "MAYA_HY4_SLOT_KEEP": "1"}
+        got = MB.cold_env(src)
+        self.assertEqual(src["MAYA_Q4_SLOT_KEEP"], "1")   # (caller's dict untouched)
+        self.assertEqual(got["KEEP_ME"], "yes")
+        for k, v in MB.COLD_ENV.items():
+            self.assertEqual(got[k], v)
+
+    def test_run_session_sends_cold_and_labels_reuse(self):
+        # (a stand-in engine that records every GEN line and reports reuse when the prompt is > 10 tokens)
+        code = ("import sys\n"
+                "print('READY', flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    s = line.strip()\n"
+                "    if s == 'QUIT': break\n"
+                "    print('SEEN ' + s, file=sys.stderr, flush=True)\n"
+                "    p = s.split()\n"
+                "    n_new = int(p[1])\n"
+                "    n_in = len(p[-1].split(','))\n"
+                "    reused = n_in - 1 if n_in >= 2048 else (n_in - 1 if n_new == 256 else 0)\n"
+                "    for i in range(n_new): print(f'T {i}', flush=True)\n"
+                "    print(f'DONE {n_new} {n_in} 100.0 1000.0 length 0 0 {reused}', flush=True)\n")
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "maya-bench.log"
+            said = []
+            run = MB.run_session(([sys.executable, "-c", code], None, td, log),
+                                 [[1, 2, 3, 4]], {2048: [list(range(2048))]}, [1, 2], "", said.append,
+                                 decode_tokens=256)
+            seen = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.startswith("SEEN ")]
+            self.assertEqual(len(seen), 3)
+            self.assertTrue(all(" cold=1 " in ln for ln in seen), seen)
+            self.assertEqual(run["reused"], 2047)
+            self.assertTrue(any("3 prompt reused" in ln for ln in said), said)
+            self.assertTrue(any("1 read, 2047 reused of 2048 tokens" in ln for ln in said), said)
+            res = MB.summarize([run], {2048: [list(range(2048))]})
+            txt = maya.bench_text("1.2.16", Path("c.json"), {"gpu": [0]}, 32768, "GPU", res, "MTP", [run], 0.0, 0.0)
+            self.assertTrue(any("prompt reuse seen: not cold" in ln for ln in txt), txt)
+            cold_txt = maya.bench_text("1.2.16", Path("c.json"), {"gpu": [0]}, 32768, "GPU", res, "MTP",
+                                       [dict(run, reused=0)], 0.0, 0.0)
+            self.assertFalse(any("prompt reuse seen" in ln for ln in cold_txt), cold_txt)
 
     def test_reply(self):
         self.assertEqual(maya.bench_reply("DONE 256 9 1.0 2.0 length\n", False)[:2], ["DONE", "256"])
@@ -233,6 +277,16 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(MB.drafting_choice([], {}, ["glm mtp: CUDA0 the MTP decode drafts"], [], "glm"), "MTP")
         self.assertEqual(MB.drafting_choice([], {}, ["dspark: x"], [], "ik2"), "no drafting")
         self.assertEqual(MB.drafting_choice([], {}, ["dspark: 3 drafts"], [], "deepseek"), "DSpark")
+
+    def test_drafting_choice_of_deepseek_served(self):
+        # (DSpark is on by default: no flag, and the server's line has it mid-line - not 'no drafting')
+        a = [MB.parse_done("DONE 256 9 1 2 length 150 200 0".split())]
+        line = "maya ds4 serve: drafts 150 of 200 kept (DSpark 150 of 200); 1.6 tokens a round"
+        self.assertEqual(MB.drafting_choice([], {}, [line], a, "deepseek"), "DSpark, 75% of drafts accepted")
+        self.assertEqual(MB.drafting_choice(["--dspark", "off"], {}, [], [], "deepseek"), "DSpark off")
+        self.assertEqual(MB.drafting_choice([], {}, ["maya ds4 serve: ready"], [], "deepseek"), "no drafting")
+        # (drafts offered but no line naming the drafter: drafting was on)
+        self.assertEqual(MB.drafting_choice([], {}, [], a, "hy4"), "drafting on, 75% of drafts accepted")
 
     def test_drafting_choice_of_a_first_start(self):
         # (the plan line names every source the engine loaded; the measurement's line says what was kept)
@@ -473,6 +527,58 @@ class LayoutFingerprint(unittest.TestCase):
             MB.clean_kept_logs(root)
             self.assertFalse((root / MB.KEEP_DIR).exists())
 
+
+
+class CompareOrder(unittest.TestCase):
+    """--compare: the build that opens a round alternates (the opening start runs a little slower), so over an even
+    number of rounds the order adds nothing to the difference between the builds."""
+
+    def test_round_order_alternates(self):
+        self.assertEqual([MB.round_order(r) for r in range(4)],
+                         [("this", "other"), ("other", "this"), ("this", "other"), ("other", "this")])
+        for rounds in (2, 4, 6):
+            firsts = [MB.round_order(r)[0] for r in range(rounds)]
+            self.assertEqual(firsts.count("this"), firsts.count("other"))
+        self.assertEqual(MB.round_order(0)[0], "this")      # (round 1 opens with this build: its first start learns)
+
+    def test_bench_compare_runs_in_that_order(self):
+        class Stop(Exception):
+            pass
+
+        class Learned:
+            def __init__(self, *a):
+                pass
+
+            def restore(self, other=None):
+                pass
+
+            def adopt(self, cfg):
+                order.append("adopt")
+                return self
+
+            def finish(self):
+                pass
+
+        def run(start, chats, prompts, warm, label, say, **kw):
+            order.append(label.strip("[] "))
+            return {"tokens": [], "facts": {}, "engine_lines": [], "answers": []}
+
+        order = []
+        SV = type("SV", (), {"child_env": staticmethod(lambda cfg: {}),
+                             "engine_args": staticmethod(lambda cfg: [])})
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "maya-x"
+            exe.write_text("", encoding="utf-8")
+            with patch.object(MB, "other_root", return_value=Path(d)), \
+                    patch.object(MB, "map_cfg", return_value={"exe": str(exe)}), \
+                    patch.object(MB, "start_command", return_value=(["x"], {})), \
+                    patch.object(MB, "LearnedState", Learned), patch.object(MB, "run_session", run), \
+                    patch.object(MB, "summarize", side_effect=Stop), patch.object(maya, "ROOT", Path(d)), \
+                    patch.object(maya, "say", lambda *a, **k: None):
+                with self.assertRaises(Stop):
+                    maya.bench_compare({"exe": str(exe)}, Path(d) / "c.json", "x", 4, "here", lambda *a: "there",
+                                       [], [], [], {}, "1.0", 0, [], "", 0.0, 0.0, SV)
+        self.assertEqual(order, ["this", "adopt", "other", "other", "this", "this", "other", "other", "this"])
 
 
 class SetupWording(unittest.TestCase):

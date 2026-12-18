@@ -178,6 +178,27 @@ class WatchParent(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(got[:1], ["the program that started it ended"])
 
+    @unittest.skipIf(WIN, "POSIX: Windows polls the pipe (closed_polling)")
+    def test_a_real_pipe_is_read_by_its_descriptor(self):
+        """A stream with a descriptor (stdin, a pipe) is read with os.read, never through its buffer: a thread blocked
+        in a buffered read holds the buffer's lock, and the interpreter's end then aborts closing stdin."""
+        r, w = os.pipe()
+        src = os.fdopen(r, "rb")
+        self.addCleanup(src.close)
+        buffered = []
+        stream = SimpleNamespace(fileno=src.fileno, read=lambda n: buffered.append(n) or b"")
+        got = []
+        SV.watch_parent(got.append, stdin=stream, getppid=lambda: 1234, poll=3600)
+        os.write(w, b"x" * 10000)
+        time.sleep(0.1)
+        self.assertEqual(got, [])                       # (data, the pipe still open: it waits)
+        os.close(w)
+        end = time.monotonic() + 5
+        while not got and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(got[:1], ["the program that started it ended"])
+        self.assertEqual(buffered, [])
+
     def test_a_new_parent_stops(self):
         got, ppid = [], [1234]
         quiet = SimpleNamespace(read=lambda n: time.sleep(3600))   # (a pipe that stays open: the EOF watch waits)
@@ -295,6 +316,16 @@ class ServerStops(unittest.TestCase):
         self.ended(p, "SIGTERM")
 
     @unittest.skipIf(WIN, "POSIX signals")
+    def test_sigterm_with_the_parent_pipe_open(self):
+        """maya.py's start (--parent-pipe, maya.py still running): a SIGTERM to the server itself ends it with 0.  The
+        pipe's watch blocked in the buffered stdin's read() held its lock, and the interpreter's end aborted on it
+        ("Fatal Python error: _enter_buffered_busy ... <stdin>", rc -6: maya.py's 250)."""
+        p = self.start(["--parent-pipe"], stdin=subprocess.PIPE)
+        p.p.send_signal(signal.SIGTERM)
+        self.ended(p, "SIGTERM")
+        self.assertNotIn("Fatal Python error", p.rest())
+
+    @unittest.skipIf(WIN, "POSIX signals")
     def test_sighup(self):
         p = self.start(stdin=subprocess.DEVNULL)
         p.p.send_signal(signal.SIGHUP)
@@ -351,6 +382,24 @@ class StopWhileLoading(unittest.TestCase):
     @unittest.skipIf(WIN or not FAKE_ENGINE, "POSIX signals; the tokenizer's regex module")
     def test_sigint_during_load(self):
         self.run_case(signal.SIGINT)
+
+    def test_a_program_started_after_the_stop_is_ended(self):
+        """A SIGTERM during an engine's auto-restart: the engine spawned after end_spawned began is ended as it is
+        registered, not left running after the server is gone."""
+        import subprocess as sp
+        from unittest import mock
+        with mock.patch.object(SV, "_SPAWNED", []), mock.patch.object(SV, "_ENDING", [False]):
+            SV.end_spawned(1)                                   # (the stop: nothing running yet)
+            late = sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            SV.track_spawned(late)                              # (the restart's engine, registered after it)
+            self.assertIsNotNone(late.poll())
+            self.assertEqual(SV._SPAWNED, [])
+        with mock.patch.object(SV, "_SPAWNED", []), mock.patch.object(SV, "_ENDING", [False]):
+            early = sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            SV.track_spawned(early)                             # (before any stop: kept, ended by the stop)
+            self.assertIsNone(early.poll())
+            SV.end_spawned(2)
+            self.assertIsNotNone(early.poll())
 
     def test_end_spawned_ends_the_tree(self):
         """The exit hook (every path out of main(): an exception, sys.exit): the registered program and what it started

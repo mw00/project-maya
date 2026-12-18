@@ -1,0 +1,155 @@
+{
+  "generator": "tools/qwen4/vision/make_tiny_hf.py",
+  "generator_version": 1,
+  "specification": "llama.cpp PR #33626 (commit c1ba741d)",
+  "converter": "convert_hf_to_gguf.py --mmproj --outtype f32 (conversion/qwen4exp.py Qwen4ExpVisionModel)",
+  "determinism": "splitmix64 per tensor, seed = FNV-1a-64('q4vis/<HF tensor name>'); Irwin-Hall values scaled in float64, rounded to float32, then to BF16 (nearest even)",
+  "text_partner": {
+    "variant": "q4tiny-full",
+    "n_embd": 64,
+    "image_token_id": 568,
+    "vision_start_id": 565,
+    "vision_end_id": 566
+  },
+  "variants": {
+    "q4vis-tiny": {
+      "checkpoint": {
+        "architectures": [
+          "Qwen4MoeForConditionalGeneration"
+        ],
+        "safetensors_sha256": "eada80b0893f2786e6202d60168b8d46f1cc394016d6424eec38e47d11e55028",
+        "safetensors_size": 260536,
+        "n_tensors": 45,
+        "n_params": 127984,
+        "dtype": "BF16"
+      },
+      "vision_config": {
+        "depth": 3,
+        "hidden_size": 48,
+        "num_heads": 2,
+        "intermediate_size": 112,
+        "patch_size": 4,
+        "temporal_patch_size": 2,
+        "spatial_merge_size": 2,
+        "in_channels": 3,
+        "num_position_embeddings": 256,
+        "out_hidden_size": 64,
+        "hidden_act": "gelu_pytorch_tanh",
+        "initializer_range": 0.02,
+        "deepstack_visual_indexes": [],
+        "model_type": "qwen4_moe_vision"
+      },
+      "image_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "image_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "n_deepstack": 0,
+      "mmproj_width": 64,
+      "llama_cpp_expect": "load with q4tiny-full",
+      "mmproj": {
+        "file": "mmproj-q4vis-tiny-f32.gguf",
+        "type": "F32",
+        "sha256": "af9c03b20a9d2239545944f53b0bcb474801ef5c0774c4ccfb797e4cf35c6499",
+        "size": 515424
+      }
+    },
+    "q4vis-deepstack": {
+      "checkpoint": {
+        "architectures": [
+          "Qwen4MoeForConditionalGeneration"
+        ],
+        "safetensors_sha256": "eb441750b6f1f9d8c47232fcb05c62455bfba9e35f546d76f214a8f40bbbdff9",
+        "safetensors_size": 461112,
+        "n_tensors": 57,
+        "n_params": 227568,
+        "dtype": "BF16"
+      },
+      "vision_config": {
+        "depth": 3,
+        "hidden_size": 48,
+        "num_heads": 2,
+        "intermediate_size": 112,
+        "patch_size": 4,
+        "temporal_patch_size": 2,
+        "spatial_merge_size": 2,
+        "in_channels": 3,
+        "num_position_embeddings": 256,
+        "out_hidden_size": 64,
+        "hidden_act": "gelu_pytorch_tanh",
+        "initializer_range": 0.02,
+        "deepstack_visual_indexes": [
+          1,
+          2
+        ],
+        "model_type": "qwen4_moe_vision"
+      },
+      "image_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "image_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "n_deepstack": 2,
+      "mmproj_width": 192,
+      "llama_cpp_expect": "refused with q4tiny-full (mmproj width 192 != n_embd 64)",
+      "mmproj": {
+        "file": "mmproj-q4vis-deepstack-f32.gguf",
+        "type": "F32",
+        "sha256": "a27c47106382815ede62ff7310089cd2d5747086c0ebbf9dae07d5522ecfcc87",
+        "size": 914464
+      }
+    }
+  },
+  "bars": {
+    "act_early": {
+      "bar": 1e-05,
+      "measured": 4.5e-07,
+      "what": "probed activations before the first GELU (patch_bias to ffn_up_b-0), every case: nothing is rounded to F16 there but the pixels, which are the same bytes, so only the float order differs"
+    },
+    "act": {
+      "bar": 0.001,
+      "measured": 0.00039,
+      "what": "probed activations from the first GELU on, every case: llama.cpp's GELU is an F16 table, and an input within float noise of an F16 rounding boundary rounds the other way there and steps the output by one F16 ulp (worst: large, the merger's ffn_gelu)"
+    },
+    "embd": {
+      "bar": 0.001,
+      "measured": 0.00018,
+      "what": "output embeddings, every case, carrying those GELU steps (worst: nonsquare)"
+    },
+    "gelu_input": {
+      "bar": 1e-05,
+      "measured": 2.2e-07,
+      "what": "forced mode, case nonsquare: every GELU input against libmtmd's (chunk0.gelu_in.*), forced or not"
+    },
+    "forced": {
+      "bar": 1e-05,
+      "measured": 2.9e-07,
+      "what": "forced mode, case nonsquare: the tower takes libmtmd's GELU input where the two give different F16 table entries (plan section 5's forced selection at near-ties); probed activations and embeddings"
+    },
+    "logits": {
+      "bar": 0.0001,
+      "measured": 2.8e-06,
+      "what": "e2e logits on q4tiny-full through q4_ref (F32 weights, F32 cache: plan section 5's 1e-4), before and after the picture, with libmtmd's picture rows and with the tower's forced rows"
+    },
+    "logits_tower": {
+      "bar": 0.001,
+      "measured": 0.00038,
+      "what": "e2e logits after the picture with the tower's own (unforced) rows: their GELU steps, carried by the text model"
+    },
+    "top1_margin": {
+      "bar": 0.001,
+      "measured": 0.0083,
+      "what": "top-1 must agree on every e2e row where libmtmd's top-1 / top-2 margin is above the bar (plan section 5); measured: the smallest margin of the 23 rows"
+    }
+  }
+}

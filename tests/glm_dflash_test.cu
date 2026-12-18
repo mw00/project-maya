@@ -168,10 +168,19 @@ int main(int argc, char** argv) {
     const int K = (int) tl.size(), qd = n_head * 128, kvd = n_kv * 128, ng = E / group;
     // ---- the synthetic trunk features, staged and injected
     const auto feat = [&](int64_t p, int k, int e) { return 2.0f * unit(((uint64_t) p * 64 + (uint64_t) k) * 8192 + e); };
+    std::vector<float> stage_h(D.stage_on_device() ? (size_t) E : 0u);
     for (int64_t p = 0; p < n_past; ++p)
         for (int k = 0; k < K; ++k) {
             float* r = D.stage_row(p, k);
-            for (int e = 0; e < E; ++e) r[e] = feat(p, k, e);
+            if (D.stage_on_device()) {
+                for (int e = 0; e < E; ++e) stage_h[(size_t) e] = feat(p, k, e);
+                if (cudaMemcpy(r, stage_h.data(), (size_t) E * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    std::fprintf(stderr, "stage copy failed\n");
+                    return 1;
+                }
+            } else {
+                for (int e = 0; e < E; ++e) r[e] = feat(p, k, e);
+            }
             D.staged(p, k);
         }
     cudaStream_t s;

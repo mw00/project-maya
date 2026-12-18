@@ -12,7 +12,12 @@ then is counted at that price.  A model without a known API price is counted in 
 counted.
 
 The page's Settings > Savings can change a model's prices (or give one to a model without them): they are kept in the
-same file ("prices", by model name) and every total is counted again with them - the file keeps tokens, not dollars."""
+same file ("prices", by model name) and every total is counted again with them - the file keeps tokens, not dollars.
+
+Settings > Token usage reads the same requests by day: the "usage" part of the file keeps, per local date, each
+source's tokens (the web page's chats per model, API clients per client name: the User-Agent's product token, with the
+API key's number when the config has more than one; never a prompt, a key or an address).  USAGE_DAYS days are kept;
+its own "start over" clears only it."""
 from __future__ import annotations
 
 import json
@@ -23,6 +28,9 @@ import time
 from pathlib import Path
 
 FILE = "token-savings.json"
+USAGE_DAYS = 400                                       # Token usage: the daily buckets kept (older ones are dropped)
+USAGE_KEYS_PER_DAY = 64                                # a day's distinct (source, model, client) rows; more: "other"
+PERIODS = {"today": 1, "7": 7, "30": 30, "all": None}
 
 
 def ledger_path(config: Path, env=None) -> Path | None:
@@ -105,6 +113,45 @@ def cost(bands: dict, ref: dict | None) -> float | None:
     return usd
 
 
+def client_name(user_agent: str | None) -> str:
+    """An API client's name for Token usage: its User-Agent's first product token ("OpenAI/Python 1.54" -> "OpenAI",
+    "claude-cli/2.0 (external)" -> "claude-cli"); a browser's "Mozilla/5.0 ..." is "browser"; none: "other"."""
+    first = (str(user_agent or "").strip().split() or [""])[0].split("/")[0]
+    name = re.sub(r"[^\w.\-]", "", first)[:40]
+    if name.lower() == "mozilla":
+        return "browser"
+    return name or "other"
+
+
+def clean_who(who) -> tuple[str, str]:
+    """(source, client): "web" for the web page's chats, else ("api", a client name of 60 characters at most)."""
+    if who == "web":
+        return "web", ""
+    name = re.sub(r"[\t\r\n]", " ", str(who or "")).strip()[:60]
+    return "api", name or "other"
+
+
+def local_day(t: float) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def day_before(day: str, n: int) -> str:
+    """The local date n days before `day` (noon, so a daylight-saving change never skips or repeats a date)."""
+    t = time.mktime(time.strptime(day + " 12", "%Y-%m-%d %H")) - n * 86400
+    return local_day(t)
+
+
+def zero_usage() -> dict:
+    return {"read": 0, "cached": 0, "written": 0, "requests": 0}
+
+
+def add_usage(into: dict, row) -> None:
+    into["read"] += int(row[0])
+    into["cached"] += int(row[1])
+    into["written"] += int(row[2])
+    into["requests"] += int(row[3])
+
+
 def tokens(bands: dict) -> dict:
     out = {"input": 0, "cached": 0, "output": 0, "requests": 0}
     for b in BANDS:
@@ -137,6 +184,13 @@ class Ledger:
             me["bands"].setdefault(b, zero()[b])
         if not isinstance(self.doc.get("prices"), dict):
             self.doc["prices"] = {}
+        u = self.doc.get("usage")
+        if not isinstance(u, dict) or not isinstance(u.get("days"), dict):
+            self.doc["usage"] = {"since": time.time(), "days": {}}
+        else:                                          # (a hand-edited file: only well-formed rows are kept)
+            u["days"] = {d: {k: [int(x) for x in r] for k, r in b.items()
+                             if isinstance(r, list) and len(r) == 4 and all(type(x) is int and x >= 0 for x in r)}
+                         for d, b in u["days"].items() if isinstance(b, dict) and re.fullmatch(r"\d{4}-\d\d-\d\d", d)}
 
     def price(self, model: str | None) -> dict | None:
         """The model's prices: the page's (Settings > Savings), else the built-in ones; None: none known."""
@@ -177,8 +231,9 @@ class Ledger:
                         **({k: p.get(k) for k in (*PRICE_KEYS, "peak")} if p else {k: None for k in (*PRICE_KEYS, "peak")})})
         return out
 
-    def add(self, prompt_tokens: int, reused: int, output: int, now: float | None = None):
-        """One finished request: `prompt_tokens` in all, `reused` of them from the conversation cache, `output` written."""
+    def add(self, prompt_tokens: int, reused: int, output: int, now: float | None = None, who: str | None = None):
+        """One finished request: `prompt_tokens` in all, `reused` of them from the conversation cache, `output` written;
+        `who`: "web" (the web page's chats) or the API client's name (Token usage; None: "other")."""
         now = time.time() if now is None else now
         reused = max(0, min(int(reused or 0), int(prompt_tokens or 0)))
         fresh = max(0, int(prompt_tokens or 0) - reused)
@@ -189,6 +244,97 @@ class Ledger:
                 c["cached"] += reused
                 c["output"] += int(output or 0)
                 c["requests"] += 1
+            self._count_usage(now, fresh + reused, reused, int(output or 0), who)
+            self._save()
+
+    # ------------------------------------------------------------------ Token usage (Settings > Token usage)
+    def _count_usage(self, now: float, read: int, cached: int, written: int, who):
+        """Under the lock: the request into its local date's bucket, keyed "source<TAB>model<TAB>client"."""
+        days = self.doc["usage"]["days"]
+        day = local_day(now)
+        if day not in days:
+            days[day] = {}
+            oldest = day_before(day, USAGE_DAYS - 1)
+            for d in [d for d in days if d < oldest]:
+                del days[d]
+        source, client = clean_who(who)
+        bucket = days[day]
+        key = f"{source}\t{self.model}\t{client}"
+        if key not in bucket and len(bucket) >= USAGE_KEYS_PER_DAY:
+            key = f"{source}\t{self.model}\tother" if source == "api" else key
+        row = bucket.setdefault(key, [0, 0, 0, 0])
+        row[0] += read
+        row[1] += cached
+        row[2] += written
+        row[3] += 1
+
+    def usage(self, period: str = "today", now: float | None = None) -> dict:
+        """GET /api/usage: the period's totals (read: every prompt token, cached: those reused from the cache,
+        written: the answers'), the chart's bars (web chats vs API clients, read + written) and the rows by who."""
+        period = period if period in PERIODS else "today"
+        now = time.time() if now is None else now
+        today = local_day(now)
+        with self.lock:
+            u = self.doc["usage"]
+            days = {d: dict(b) for d, b in u["days"].items()}
+            since = u.get("since")
+        if days:                                       # (a day counted before "since": a clock moved back)
+            since = min(since or now, time.mktime(time.strptime(min(days), "%Y-%m-%d")))
+        n = PERIODS[period]
+        first = day_before(today, n - 1) if n else min(days, default=today)
+        picked = {d: b for d, b in days.items() if first <= d <= today}
+        totals, split, who = zero_usage(), {"web": zero_usage(), "api": zero_usage()}, {}
+        for b in picked.values():
+            for key, row in b.items():
+                source, model, client = (key.split("\t") + ["", "", ""])[:3]
+                add_usage(totals, row)
+                add_usage(split.setdefault(source, zero_usage()), row)
+                name = model if source == "web" else client
+                r = who.setdefault((source, name), {"source": source, "name": name, **zero_usage()})
+                add_usage(r, row)
+        # the bars: the last 7 days for "today" and "7", 30 for "30"; "all" by day up to 31 days, else by month
+        span = 7 if period in ("today", "7") else 30 if period == "30" else None
+        if span is None:
+            start = min(min(days, default=today), today)
+            count = 1
+            while count <= 31 and day_before(today, count) >= start:
+                count += 1
+            span = max(count, 7) if count <= 31 else None
+        bars = []
+        if span is not None:
+            for i in range(span - 1, -1, -1):
+                d = day_before(today, i)
+                bars.append({"key": d, **self._bar(days.get(d, {}))})
+            unit = "day"
+        else:
+            months = sorted({d[:7] for d in days} | {today[:7]})
+            for m in months:
+                merged = {}
+                for d, b in days.items():
+                    if d.startswith(m):
+                        for key, row in b.items():
+                            acc = merged.setdefault(key, [0, 0, 0, 0])
+                            for i in range(4):
+                                acc[i] += row[i]
+                bars.append({"key": m, **self._bar(merged)})
+            unit = "month"
+        rows = sorted(who.values(), key=lambda r: (r["source"] != "web", -(r["read"] + r["written"]), r["name"]))
+        return {"period": period, "today": today, "since": since, "first_day": min(days, default=None),
+                "totals": totals, "web": split["web"], "api": split["api"],
+                "chart": {"unit": unit, "bars": bars}, "rows": rows, "running": self.model}
+
+    @staticmethod
+    def _bar(bucket: dict) -> dict:
+        out = {"web": 0, "api": 0}
+        for key, row in bucket.items():
+            source = key.split("\t", 1)[0]
+            out["web" if source == "web" else "api"] += int(row[0]) + int(row[2])
+        return out
+
+    def usage_reset(self):
+        """Settings > Token usage's "Start over from 0": only the usage buckets (the savings and prices stay)."""
+        with self.lock:
+            self.doc["usage"] = {"since": time.time(), "days": {}}
             self._save()
 
     def _save(self):
@@ -241,6 +387,7 @@ class Ledger:
         """Start over from $0: every model's count (this start's too)."""
         with self.lock:
             self.doc = {"since": time.time(), "prices": self.doc.get("prices", {}),   # (the page's prices stay)
+                        "usage": self.doc["usage"],                                    # (and Token usage: its own reset)
                         "models": {self.key: {"since": time.time(), "bands": zero(),
                                               "model": self.model, "quant": self.quant}}}
             self.start = zero()

@@ -54,11 +54,15 @@ def refusal(fn):
 
 class Names(unittest.TestCase):
     def test_shown_and_ids(self):
-        self.assertEqual(Q.shown("ik2", Q.IK2_QUANT, 18.27), "Inkling 2 Mini · unsloth UD-Q4_K_XL (18 GB)")
+        self.assertEqual(Q.shown("ik2", Q.IK2_QUANT, 17.63), "Inkling 2 Mini · Maya-L (18 GB)")
+        self.assertEqual(Q.shown("ik2", Q.IK2_UNSLOTH, 17.63), "Inkling 2 Mini · unsloth UD-Q4_K_XL (18 GB)")
         self.assertEqual(Q.config_stem("ik2", Q.IK2_QUANT), "maya-inkling-2-mini")
-        for name in ("inkling-2-mini", "Inkling-2-Mini", "inkling-2-mini-ud-q4_k_xl", "ik2-mini", "INKLING2-MINI"):
-            self.assertEqual(Q.resolve(name), ("ik2", Q.IK2_QUANT), name)
-        self.assertIsNone(Q.resolve("inkling-2-small"))   # (Inkling-2-Small: by hand, no setup)
+        self.assertEqual(Q.config_stem("ik2", Q.IK2_UNSLOTH), "maya-inkling-2-mini")   # (one config, either file)
+        for name in ("inkling-2-mini", "Inkling-2-Mini", "ik2-mini", "INKLING2-MINI"):   # (the model: files then picked)
+            self.assertEqual(Q.resolve(name), ("ik2", None), name)
+        self.assertEqual(Q.resolve("Inkling-2-Mini-Maya-L"), ("ik2", Q.IK2_QUANT))
+        self.assertEqual(Q.resolve("inkling-2-mini-ud-q4_k_xl"), ("ik2", Q.IK2_UNSLOTH))
+        self.assertEqual(Q.resolve("inkling-2-small"), ("ik2", Q.IK2_SMALL_QUANT))   # (Inkling-2-Small: its own files)
         self.assertEqual((maya.IK2, maya.IK2_SHOWN, maya.IK2_MODEL_NAME),
                          ("Inkling-2-Mini", "Inkling 2 Mini", "inkling-2-mini"))
         self.assertIn("ik2", maya.FAMILIES)
@@ -68,7 +72,12 @@ class Names(unittest.TestCase):
         a = args(model="inkling-2-mini")
         self.assertIsNone(maya.model_option(a))
         self.assertEqual(a.model, maya.IK2)
+        self.assertIsNone(getattr(a, "ik2_quant", None))                   # (the files: ik2_quant_pick's)
         self.assertEqual(maya.choose_family(a, {}), "ik2")
+        for name, key in (("inkling-2-mini-maya-l", Q.IK2_QUANT), ("inkling-2-mini-ud-q4_k_xl", Q.IK2_UNSLOTH)):
+            a = args(model=name)
+            self.assertIsNone(maya.model_option(a))
+            self.assertEqual((a.model, a.ik2_quant), (maya.IK2, key), name)
 
     def test_its_own_defaults(self):
         """Inkling-2-Mini has its own entry, its author's values (not Inkling-2-Small's): temperature 1.0, top-p 1.0,
@@ -82,26 +91,39 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.model_key(by_hand), "ik2-mini")
         small = {"exe": "build/maya-ik2", "model_name": "inkling-2-small",
                  "args": ["--model", "Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf"]}
-        self.assertEqual((Q.model_key(small), Q.model_defaults(small)[1]), ("ik2", "auto"))
+        self.assertEqual((Q.model_key(small), Q.model_defaults(small)[1]), ("ik2", "high"))   # (its template's 0.9)
+        # (thinkingmachines/Inkling-2-Small names no sampling: plain, and its own entry - not Inkling-2-Mini's)
+        self.assertEqual(Q.model_defaults(small)[0], {"temperature": 1.0, "top_p": 1.0})
+        self.assertIsNot(Q.MODEL_DEFAULTS["ik2"], Q.MODEL_DEFAULTS["ik2-mini"])
 
     def test_label(self):
         cfg = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "ik2_quant": Q.IK2_QUANT}}
-        self.assertEqual(Q.config_label(cfg), "Inkling 2 Mini · unsloth UD-Q4_K_XL")
+        self.assertEqual(Q.config_label(cfg), "Inkling 2 Mini · Maya-L")
         self.assertEqual(Q.config_key(cfg), Q.IK2_QUANT)
+        old = {"exe": "/b/maya-ik2", "installer": {"family": "ik2", "quant": "unsloth UD-Q4_K_XL", "ik2_quant": "ud-q4_k_xl"}}
+        self.assertEqual(Q.config_label(old), "Inkling 2 Mini · unsloth UD-Q4_K_XL")   # (a setup before v1.1.82's)
+        self.assertEqual(Q.config_key(old), Q.IK2_UNSLOTH)
+        self.assertEqual(Q.config_key({"exe": "/b/maya-ik2", "installer": {"family": "ik2"}}), Q.IK2_UNSLOTH)
 
 
 class Manifest(unittest.TestCase):
     def test_pinned(self):
         man = json.loads(maya.IK2_MANIFEST.read_text(encoding="utf-8"))
         self.assertRegex(man["revision"], r"^[0-9a-f]{40}$")
-        self.assertEqual(man["repo"], "unsloth/Inkling-2-Mini-GGUF")
-        self.assertEqual(man["gguf"], "Inkling-2-Mini-UD-Q4_K_XL.gguf")      # (the repo's top: the looped layout)
-        for name, (size, sha) in man["files"].items():
-            self.assertGreater(size, 100 << 20, name)
-            self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
-        self.assertEqual(list(man["files"]), [man["gguf"]])                  # (the drafter: its own entry)
-        self.assertEqual(man["files"][man["gguf"]][1],
-                         "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15")   # (the author's)
+        # (a new setup's: Maya's own GGUF, Maya-L - its size and sha256 as the repo's Maya-L/SHA256SUMS says them)
+        self.assertEqual((man["repo"], man["folder"], man["quant"]),
+                         ("peasantsmith/Inkling-2-Mini-Maya-GGUF", "Maya-L", Q.IK2_QUANT))
+        self.assertEqual(man["revision"], "f5bef914e8098c2f9920f59050c80ea3f17a54a4")
+        self.assertEqual(man["gguf"], "Inkling-2-Mini-Maya-L-NVFP4.gguf")
+        self.assertEqual(man["files"], {man["gguf"]: [
+            17629759680, "1945d7b212601f429ef9dc4f6b8208062f3b9f22a1ebbdc1665373f412ebf54a"]})
+        # (unsloth's UD-Q4_K_XL, the setup's file before: still pinned, so an install of it is checked and kept)
+        old = man["earlier"][Q.IK2_UNSLOTH]
+        self.assertEqual((old["repo"], old["revision"], old["folder"]),
+                         ("unsloth/Inkling-2-Mini-GGUF", "ae9327c5fbc7333116ba32eee78bb5d2bbefae4f", ""))
+        self.assertEqual(old["gguf"], "Inkling-2-Mini-UD-Q4_K_XL.gguf")      # (the repo's top: the looped layout)
+        self.assertEqual(old["files"], {old["gguf"]: [
+            17629759456, "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15"]})   # (the author's)
 
     def test_ablate_direction_entry(self):
         """The refusal direction: Maya's repo, folder refusal-directions/; its revision and sha256 stay PLACEHOLDERs until
@@ -160,10 +182,53 @@ class Manifest(unittest.TestCase):
     def test_entry_and_urls(self):
         m = maya.ik2_entry()
         self.assertAlmostEqual(m["download_gb"], 17.63, places=1)
+        self.assertEqual(maya.file_url(m, m["gguf"]),
+                         "https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF/resolve/"
+                         "f5bef914e8098c2f9920f59050c80ea3f17a54a4/Maya-L/Inkling-2-Mini-Maya-L-NVFP4.gguf")
+        self.assertEqual(maya.ik2_entry(Q.IK2_QUANT), m)
+        m = maya.ik2_entry(Q.IK2_UNSLOTH)
         gguf = maya.file_url(m, m["gguf"])
         self.assertTrue(gguf.startswith("https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/"), gguf)
         self.assertTrue(gguf.endswith("/Inkling-2-Mini-UD-Q4_K_XL.gguf"), gguf)
         self.assertNotIn("Mainline_Support", gguf)
+
+    def test_which_files(self):
+        """Maya's Maya-L for a new setup; an install of unsloth's UD-Q4_K_XL (its config, or its whole file in the
+        model's folder) keeps it - nothing downloaded again; --model names one by its id."""
+        mine, old = maya.ik2_entry(), maya.ik2_entry(Q.IK2_UNSLOTH)
+        d, whole = Path("/models/Inkling-2-Mini"), set()   # (the files here that are whole, by their published size)
+
+        def pick(prev=None, **kw):
+            with patch.object(maya, "ik2_whole", lambda m, at: at / m["gguf"] in whole):
+                return maya.ik2_quant_pick(args(**kw), d, prev or {})
+        self.assertEqual(pick(), Q.IK2_QUANT)                                  # (nothing here: Maya's)
+        was = {"exe": "/b/maya-ik2", "args": ["--model", str(d / old["gguf"])],
+               "installer": {"family": "ik2", "quant": "unsloth UD-Q4_K_XL", "ik2_quant": "ud-q4_k_xl"}}
+        self.assertEqual(pick(was), Q.IK2_UNSLOTH)                             # (a setup again: the file it ran)
+        whole.add(d / old["gguf"])                                             # (unsloth's whole file, no config)
+        self.assertEqual(pick(), Q.IK2_UNSLOTH)
+        self.assertEqual(pick(ik2_quant=Q.IK2_QUANT), Q.IK2_QUANT)             # (--model inkling-2-mini-maya-l)
+        whole.add(d / mine["gguf"])                                            # (Maya's too: Maya's)
+        self.assertEqual(pick(), Q.IK2_QUANT)
+        self.assertEqual(pick(was, ik2_quant=Q.IK2_QUANT), Q.IK2_QUANT)
+        whole.clear()                                                          # (a part of unsloth's: Maya's)
+        self.assertEqual(pick(), Q.IK2_QUANT)
+
+    def test_unsloth_install_kept(self):
+        """A setup again of an install of unsloth's file: its file checked as before, no download offered."""
+        old = maya.ik2_entry(Q.IK2_UNSLOTH)
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / old["gguf"]).write_bytes(b"x" * 1000)
+            a = args(ik2_quant=Q.IK2_UNSLOTH)
+            seen = []
+            with patch.object(maya, "offer_download", side_effect=AssertionError("nothing to download")), \
+                    patch.object(maya, "file_incomplete", lambda m, f: seen.append((m["repo"], f.name))), \
+                    patch.object(maya, "sha256_checked", lambda f, sha: seen.append(sha) or True), \
+                    patch.object(maya, "step", lambda *x: None), patch.object(maya, "ok", lambda *x: None), \
+                    patch.object(maya, "rotational", return_value=False):
+                self.assertEqual(maya.ik2_model_step(a, d, d), d / old["gguf"])
+            self.assertEqual(seen, [("unsloth/Inkling-2-Mini-GGUF", old["gguf"]), old["sha256"][old["gguf"]]])
 
 
 class Refusals(unittest.TestCase):
@@ -175,11 +240,17 @@ class Refusals(unittest.TestCase):
             ("metal", False, 0, [], "NVIDIA and AMD GPUs only"),
             ("hip", True, 0, [], "Linux only"),
             ("hip", False, 2, [], "on AMD runs on one GPU"),
-            ("hip", False, 0, [amd("gfx1030", 16)], "RDNA 3, 3.5 or 4"),
+            ("hip", False, 0, [amd("gfx1036", 16)], "RDNA 2 (gfx1030 / gfx1031) or RDNA 3, 3.5 or 4"),
+            ("hip", False, 0, [amd("gfx942", 192)], "RDNA 2 (gfx1030 / gfx1031) or RDNA 3, 3.5 or 4"),
             ("hip", False, 0, [amd("gfx1102", 8)], "12 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1030", 8)], "12 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1201", 8)], "12 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1200", 6)], "8 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1031", 6)], "8 GB of VRAM or more"),
             ("hip", False, 0, [amd("gfx1151", 0.5, unified_memory=True, memory_gb=20)], "APU with 24 GB"),
             ("cuda", True, 2, ok, "two are Linux only"),
-            ("cuda", False, 3, ok, "one or two NVIDIA GPUs"),
+            ("cuda", False, 9, ok, "1 to 8 NVIDIA GPUs"),
+            ("cuda", False, 3, [card(32), card(32, 1), card(6, 2, arch="86")], "on 3 GPUs needs 8 GB of VRAM or more"),
             ("cuda", False, 2, [card(24), card(6, 1, arch="86")], "8 GB of VRAM or more on each"),
             ("cuda", True, 0, [card(6, arch="86")], "8 GB of VRAM or more"),   # (Windows: the same card rules)
             ("cuda", False, 0, [card(24, arch="61", name="Tesla P40")], "V100 / RTX 20 or newer"),
@@ -197,15 +268,30 @@ class Refusals(unittest.TestCase):
             self.assertIsNone(F.unsupported("cuda", True, 1, cards))   # (Windows + NVIDIA: as on Linux)
         for cards in ([card(12, arch="86"), card(12, 1, arch="86")], [card(8, arch="70"), card(8, 1, arch="70")], []):
             self.assertIsNone(F.unsupported("cuda", False, 2, cards))   # (two cards: the split)
-        # (AMD on Linux: RDNA 3 / 3.5 / 4 from 12 GB - the offload path under 24 - or an APU whose shared memory
-        #  leaves 24 GB)
-        for cards in ([amd("gfx1100", 24)], [amd("gfx1201", 32)], [amd("gfx1030", 16), amd("gfx1100", 24, 1)],
+        for cards in ([card(32, arch="70"), card(32, 1, arch="70"), card(32, 2, arch="70")], []):
+            self.assertIsNone(F.unsupported("cuda", False, 3, cards))   # (three: the split over all of them)
+        # (AMD on Linux: RDNA 2 (gfx1030/gfx1031), 3 / 3.5 / 4 from 12 GB - 8 GB for Mini on gfx1031/gfx1200,
+        #  not validated yet - the offload path under 24, or an APU whose shared memory leaves 24 GB)
+        for cards in ([amd("gfx1100", 24)], [amd("gfx1201", 32)], [amd("gfx1030", 16)], [amd("gfx1031", 12)],
+                      [amd("gfx1031", 8)], [amd("gfx1200", 8)], [amd("gfx1200", 16)],
+                      [amd("gfx1036", 16), amd("gfx1100", 24, 1)],
                       [amd("gfx1151", 0.5, unified_memory=True, memory_gb=168)], [amd("gfx1201", 16)],
                       [amd("gfx1101", 12)], []):
             self.assertIsNone(F.unsupported("hip", False, 1, cards))
             self.assertIsNone(F.unsupported("hip", False, 1, cards, 32.0))
-        # (a 12 GB card with 8 GB of RAM: the experts it does not hold need the RAM)
+        # (an 8 GB RX 9060 XT or 12 GB card with too little RAM: the experts it does not hold need the RAM)
         self.assertIn("RAM and VRAM together", F.unsupported("hip", False, 1, [amd("gfx1101", 12)], 8.0))
+        self.assertIn("RAM and VRAM together", F.unsupported("hip", False, 1, [amd("gfx1200", 8)], 12.0))
+        # (RX 9060 XT 8 GB: Small still keeps the 12 GB floor)
+        self.assertIn("12 GB of VRAM or more", F.unsupported("hip", False, 1, [amd("gfx1200", 8)], 192.0, model="small"))
+        self.assertIn("12 GB of VRAM or more", F.unsupported("hip", False, 1, [amd("gfx1200", 8)], 192.0, model="small-iq1s"))
+
+    def test_engine_check_matches_8gb_new_amd_floor(self):
+        src = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
+        self.assertIn('const bool vram_8g_ok = !p.integrated && n_gpu == 1 && (arch == "gfx1031" || arch == "gfx1200");', src)
+        self.assertIn("const uint64_t min_vram = p.integrated ? (22ull << 30) : vram_8g_ok ? (7ull << 30) : (11ull << 30);", src)
+        self.assertIn("Inkling 2 Small needs an AMD card of 12 GB or more", src)
+        self.assertIn("not enough free VRAM to load cleanly", src)
 
     def test_ram_and_vram_together(self):
         """No SSD tier (the owner's call): RAM + VRAM under the model is refused in one line naming the amount."""
@@ -219,7 +305,7 @@ class Refusals(unittest.TestCase):
         self.assertIsNone(F.unsupported("cuda", False, 1, [card(8, arch="86")], ram_gb=15.4))
 
     def test_check_pc_refuses_first(self):
-        for a, part in ((args(gpus="0,1,2"), "one or two NVIDIA GPUs"),):
+        for a, part in ((args(gpus="0,1,2,3,4,5,6,7,8"), "1 to 8 NVIDIA GPUs"),):
             with patch.object(maya.S, "gpus", side_effect=AssertionError("no GPU read before the refusal")), \
                     patch.object(maya, "WIN", False):
                 out = refusal(lambda: maya.check_pc(a, "ik2"))
@@ -375,7 +461,7 @@ class Picker(unittest.TestCase):
             fam = maya.choose_family(args(model=None, model_dir=None, gguf_dir=None, draft=None), {})
         self.assertEqual((got["rows"][-1], fam), ("Inkling 2 Mini", "ik2"))
         about = got["about"]["Inkling 2 Mini"]
-        for part in ("thinkingmachines' Inkling-2-Mini", "UD-Q4_K_XL", "18 GB",
+        for part in ("thinkingmachines' Inkling-2-Mini", "Maya's GGUF, Maya-L", "18 GB",
                      "V100 / RTX 20", "Linux", "8 GB or more", "Halo / APU with 24 GB", "pictures"):
             self.assertIn(part, about)
 
@@ -579,8 +665,9 @@ class Steps(unittest.TestCase):
         self.assertIn("streams", F.drafting_off_reason(None, 16, 1048576, "fp8", hip=True))
         self.assertIsNone(F.drafting_off_reason(None, 0, 65536, "fp8"))      # (not known)
 
-    def run_setup(self, gpu, ram=64.0, backend="cuda", **kw):
-        """set_up_ik2 with its steps stubbed: what it hands the drafter step and the config (drafting, drafter)."""
+    def run_setup(self, gpu, ram=64.0, backend="cuda", warns=None, **kw):
+        """set_up_ik2 with its steps stubbed: what it hands the drafter step and the config (drafting, drafter);
+        `warns`: a list its warnings go to."""
         d, gguf = self.files()
         pc = {"gpus": [gpu], "backend": backend}
         seen = {}
@@ -589,7 +676,7 @@ class Steps(unittest.TestCase):
                                lambda *a, **k: seen.update(amd=a[-1]) or seen.setdefault("drafter", d / "mtp.safetensors"))
         cfg = patch.object(maya, "write_config_ik2", lambda a, *r: seen.update(drafting=a.drafting, drafter=r[-1]))
         said = []
-        with patch.object(maya, "check_pc", return_value=pc), patch.object(maya, "mem_gb", return_value=(ram, 10.0)),                 patch.object(maya, "choose_context", lambda a, prev, opts, rec: 65536),                 stub("ik2_dir", d), stub("tools_step", d), stub("build_step", {}), stub("ik2_model_step", gguf),                 stub("ik2_tokenizer_step", d), stub("ik2_vision_step", None), stub("ablate_step", None), drafter, cfg,                 patch.object(maya.IK2_EXE.__class__, "exists", lambda self: True),                 patch.object(maya, "ok", said.append), patch.object(maya, "warn", lambda *a: None),                 patch.object(maya, "step", lambda *a: None), patch.object(maya, "hip_unified_memory", lambda g: False), patch.object(maya, "WIN", False):
+        with patch.object(maya, "check_pc", return_value=pc), patch.object(maya, "mem_gb", return_value=(ram, 10.0)),                 patch.object(maya, "choose_context", lambda a, prev, opts, rec: 65536),                 stub("ik2_dir", d), stub("preflight_download", True), stub("tools_step", d), stub("build_step", {}), stub("ik2_model_step", gguf),                 stub("ik2_tokenizer_step", d), stub("ik2_vision_step", None), stub("ablate_step", None), drafter, cfg,                 patch.object(maya.IK2_EXE.__class__, "exists", lambda self: True),                 patch.object(maya, "ok", said.append), patch.object(maya, "warn", (warns.append if warns is not None else lambda *a: None)),                 patch.object(maya, "step", lambda *a: None), patch.object(maya, "hip_unified_memory", lambda g: False), patch.object(maya, "WIN", False):
             maya.set_up_ik2(self.va(**kw), {})
         return seen, " ".join(said)
 
@@ -607,6 +694,14 @@ class Steps(unittest.TestCase):
             self.assertIsNone(seen["drafter"], gpu)
             self.assertIn("drafting off", said)
 
+    def test_setup_rx9060xt_8gb_accepted_and_other_8gb_amd_refused(self):
+        seen, _ = self.run_setup(amd("gfx1200", 8, name="AMD Radeon RX 9060 XT"), ram=32.0, backend="hip")
+        self.assertTrue(seen["amd"])
+        out_ram = refusal(lambda: self.run_setup(amd("gfx1200", 8, name="AMD Radeon RX 9060 XT"), ram=12.0, backend="hip"))
+        self.assertIn("RAM and VRAM together", out_ram)
+        out_other = refusal(lambda: self.run_setup(amd("gfx1102", 8, name="AMD Radeon RX 7600"), ram=32.0, backend="hip"))
+        self.assertIn("12 GB of VRAM or more", out_other)
+
     def test_setup_drafting_kept_where_it_runs(self):
         """NVIDIA (every expert in VRAM, or the offload layout: auto measures it there; Volta and Turing too) and AMD:
         the drafter is fetched and drafting stays auto."""
@@ -618,6 +713,48 @@ class Steps(unittest.TestCase):
             self.assertEqual(seen["drafter"].name, "mtp.safetensors", gpu)
             self.assertEqual(seen["amd"], backend == "hip", gpu)        # (the drafter step picks the form by it)
             self.assertNotIn("drafting off", said)
+
+    def test_setup_parallel_said_where_it_runs(self):
+        """--parallel N: where every expert stays in VRAM on one GPU, each conversation's share of the context said;
+        elsewhere (the offload path, a share under 4096 positions) the warning that it answers one at a time."""
+        warns = []
+        _, said = self.run_setup(card(24), warns=warns, parallel=2)
+        self.assertIn("answers at once: 2 (--parallel): each conversation up to 32,768 tokens", said)
+        self.assertFalse([w for w in warns if "--parallel" in w], warns)
+        for gpu, n, why in ((card(16), 2, "not every expert fits in VRAM"),
+                            (card(24), 32, "2,048 positions a conversation is under 4,096")):
+            warns.clear()
+            _, said = self.run_setup(gpu, warns=warns, parallel=n)
+            self.assertNotIn("answers at once", said)
+            self.assertTrue(any(why in w and "answers one at a time" in w for w in warns), (gpu, warns))
+        warns.clear()
+        _, said = self.run_setup(card(24), warns=warns)               # (not asked: nothing said)
+        self.assertNotIn("parallel", said + " ".join(warns))
+
+    def test_the_config_with_parallel(self):
+        """--parallel N written into the config's args once; a setup again without it keeps it (the Models page's
+        Answers at once too); a new N replaces it."""
+        d, gguf = self.files()
+        tok = d / "maya-ik2" / "tokenizer"
+        tok.mkdir(parents=True)
+        (tok / "vocab.json").write_text("{}", encoding="utf-8")
+        pc = {"gpus": [card(24)], "backend": "cuda"}
+        write = lambda a: maya.write_config_ik2(a, pc, {}, gguf, tok, 262144, self.root / "models", d)   # noqa: E731
+        said = []
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "ok", said.append), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            path = write(args(parallel=4))
+            self.assertEqual(maya.read_json(path)["args"][-2:], ["--parallel", "4"])
+            said.clear()
+            write(args())
+            self.assertEqual(maya.read_json(path)["args"][-2:], ["--parallel", "4"])
+            self.assertIn("kept from the config before: --parallel 4", said)
+            said.clear()
+            write(args(parallel=2))
+            cfg_args = maya.read_json(path)["args"]
+            self.assertEqual((cfg_args.count("--parallel"), cfg_args[-1]), (1, "2"))
+            self.assertFalse(any("--parallel" in s for s in said if s.startswith("kept")), said)
+        self.assertEqual(maya.parallel_of(maya.read_json(path)), 2)
 
     def va(self, **kw):
         return args(**dict(dict(rebuild=False, download_model=False, yes=False), **kw))
@@ -717,7 +854,13 @@ class Steps(unittest.TestCase):
                 patch.dict(os.environ, {"INVOCATION_ID": "x"}):
             cmd, env, info = maya.server_command(path, a)
         self.assertIn("serve", " ".join(cmd))
-        self.assertEqual((info["model"], info["label"]), ("inkling-2-mini", "Inkling 2 Mini · unsloth UD-Q4_K_XL"))
+        self.assertEqual((info["model"], info["label"]), ("inkling-2-mini", "Inkling 2 Mini · Maya-L"))
+        for n in (4, 2):                                       # (--parallel at a start: kept in the config, once)
+            a.parallel = n
+            maya.server_command(path, a)
+            cfg_args = maya.read_json(path)["args"]
+            self.assertEqual((cfg_args.count("--parallel"), cfg_args[-1]), (1, str(n)))
+        a.parallel = None
         gguf.unlink()                                          # (its GGUF gone: said, not started)
         out = refusal(lambda: maya.server_command(path, a))
         self.assertIn("the model's GGUF file is missing", out)
@@ -739,6 +882,26 @@ class Steps(unittest.TestCase):
         self.assertEqual(maya.exe_for_target("maya-ik2"), maya.IK2_EXE)
         self.assertIn("maya-ik2", maya.ENGINE_TARGETS)
         self.assertEqual(maya.bench_exe(cfg), maya.IK2_EXE)
+
+    def test_intel_config_omits_oneapi_device_selector(self):
+        d, gguf = self.files()
+        tok = d / "maya-ik2/tokenizer"
+        tok.mkdir(parents=True)
+        pc = {"backend": "intel", "gpus": [{"index": 0, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0}]}
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            p = maya.write_config_ik2(args(backend="intel"), pc, {}, gguf, tok, 32768, self.root / "models", d)
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
+        # Explicit --env override is still preserved
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            p = maya.write_config_ik2(args(backend="intel", env=["ONEAPI_DEVICE_SELECTOR=level_zero:0"]),
+                                      pc, {}, gguf, tok, 32768, self.root / "models", d)
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0")
 
 
 if __name__ == "__main__":

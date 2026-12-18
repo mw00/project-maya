@@ -110,8 +110,12 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
             other = sum(held) if None not in held else max(0, used - own - (enc or 0))
             rest = max(0, used - engine - (enc or 0) - other)
         else:                                            # (it can't: what the parts did not explain at the start -
-            rest = max(0, start - engine - (vision if lent else 0))   # other programs then among it)
-            other = max(0, used - engine - rest - (vision - inside))
+            if start < engine:                           # an APU whose start total was the small carve-out, not GTT
+                rest = max(0, used - engine - (vision - inside))
+                other = 0
+            else:
+                rest = max(0, start - engine - (vision if lent else 0))   # other programs then among it)
+                other = max(0, used - engine - rest - (vision - inside))
         parts.update(vision=vision, rest=rest, other=other)
         over = sum(parts.values()) - total               # (never wider than the card: what NVML rounds, trimmed)
         for key in ("other", "rest"):
@@ -123,6 +127,8 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
                     "window": r.get("window", 0), "drafter": r.get("drafter", 0), "tail": r.get("tail", 0),
                     "borrow": r.get("borrow", 0), "lendable": r.get("vision", 0), "vision_lent": lent,
                     "vision_own": inside,
+                    "integrated": bool(r.get("integrated") or (card or {}).get("integrated")),
+                    "vram_dedicated": (card or {}).get("vram_dedicated"),
                     "slots": r.get("slots", 0), "layers": r.get("layers"), "ctx": r.get("ctx", 0),
                     "tp_n": r.get("tp_n", 0),
                     "kv_ram": r.get("kv_ram", 0), "measured": "nvml" if own is not None else "start"})

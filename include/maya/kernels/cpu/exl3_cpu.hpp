@@ -40,6 +40,11 @@ int exl3_cpu_tier();
 /// process, unchecked (tests: both forms in one run).  It changes tier 1 alone (exl3_cpu_band_acc_on's too).
 bool exl3_cpu_avx2_shuf();
 void exl3_cpu_set_avx2_shuf(bool on);
+/// Specialized AVX-512 VNNI + VBMI2 K2=8 (4 bpw) rows kernel (on by default when the CPU has VBMI2;
+/// MAYA_EXL3_NO_VBMI2=1 disables it at startup).  exl3_cpu_set_vbmi2_k8 overrides it for tests.
+bool exl3_cpu_has_vbmi2();
+bool exl3_cpu_vbmi2_k8();
+void exl3_cpu_set_vbmi2_k8(bool on);
 /// xh = H(x * suh) (k values, k % 128 == 0); returns the sum of xh.
 float exl3_cpu_prepare(const Exl3Part& m, const float* x, float* xh);
 /// One 128-value block of that: xh[i] = H(x * suh)[i] for i < 128 (suh: the block's 128 scales); returns its sum.

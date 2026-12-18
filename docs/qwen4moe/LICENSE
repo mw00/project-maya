@@ -1,0 +1,44 @@
+Project Maya Attribution License, version 1.0
+
+Copyright (c) 2026 Peasant Smith
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+1. Notices. The above copyright notice, this permission notice and the Attribution Notice (condition 4) shall be
+   included in all copies or substantial portions of the Software.
+
+2. Prominent attribution. Any program, library, product or service that includes the Software or a substantial
+   portion of it, or is derived from it, including a port or translation of it into another programming language
+   (a "Derived Work"), and that is distributed, published or made available to others, including over a network,
+   must display the Attribution Notice:
+   (a) in the first section of its main README or equivalent top-level documentation, and on the main page of its
+       website if it has one, in text no less prominent than the text around it;
+   (b) in its user interface wherever it describes itself or its engines, such as an "About" screen, a model or
+       engine information page, or the output of its --version or --help option; and
+   (c) in the release notes or announcement of each release that first adds, or substantially changes, the parts
+       of the Derived Work that come from the Software.
+   Placing the Attribution Notice only in a third-party licence file, a dependency or credits list, a source-file
+   header, or a page reached only through such a list does not meet this condition.
+
+3. No misrepresentation. A Derived Work must not state or imply that its authors wrote the parts of it that come
+   from the Software, and must not use the names "Project Maya" or "Peasant Smith" to endorse or promote itself
+   beyond the Attribution Notice without prior written permission.
+
+4. Attribution Notice. The Attribution Notice is:
+
+       Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+   It may be translated into the language of the Derived Work, and the link may be shown as a hyperlink, but it
+   must not be shortened or altered otherwise.
+
+5. Termination. If you do not meet these conditions, your rights under this licence end automatically. If you meet
+   them again within 30 days after you first learn of the failure, your rights are reinstated, unless your rights
+   under this licence have ended before.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

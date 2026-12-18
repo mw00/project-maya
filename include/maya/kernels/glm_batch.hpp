@@ -93,6 +93,11 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
 /// tail cells - cells[t][0 .. n_sel[t]), -1 = masked; rows of n_sel_max.
 void dsa_select(const float* score, int score_ld, int p0, int kpool, int top_pools_max, int tail, int T,
                 int n_sel_max, int* cells, int* n_sel, cudaStream_t s);
+/// dsa_score + dsa_select in one pass (src/kernels/cuda/glm_prompt_dsa.cuh): the same scores, cells and n_sel.
+/// false: not taken (MAYA_GLM_PROMPT_DSA=0, before sm_80, HIP, another shape, no VRAM for its plan) - call the pair.
+bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int p0, int kpool,
+                 int T, int max_vis, float* score, int score_ld, int top_pools_max, int tail, int n_sel_max,
+                 int* cells, int* n_sel, cudaStream_t s);
 #if defined(MAYA_USE_HIP)
 /// The same attention with Q in FP16 ([T][n_head][512]) on the WMMA units (rocWMMA, RDNA3/RDNA4): FP16 operands, F32
 /// accumulation and softmax.  n_head % 16 == 0, kv_lora 512.
@@ -107,12 +112,27 @@ void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, c
 /// where the prompt path prefers it over mla_attn_f16q.
 bool mla_wmma2_supported();
 bool mla_wmma2_default();
+/// True on CDNA3/4 (gfx942/gfx950), where mla_attn_wmma2 runs the MFMA twin.  It is opt-in there
+/// (MAYA_GLM_PREFILL_ATTN=mfma): mla_wmma2_supported() and mla_wmma2_default() stay false on those cards.
+bool mla_mfma_supported();
 #endif
 /// One decode token's absorbed MLA attention on Volta's tensor cores (mla_attn_v70_kernel in cell splits, then their
 /// merge): ctx[h] = softmax(q_abs[h] . lat_c * scale) . lat_c over its n_sel cells.  part holds part_cap splits of
 /// n_head x (kv_lora + 2) floats.  False (nothing launched) off Volta, for other shapes, or with MAYA_GLM_MLA_V70=0.
 bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head, int kv_lora,
                     float scale, float* ctx, float* part, int part_cap, cudaStream_t s, bool lat_q8 = false);
+/// glmf::mla_rows_ok's Volta tier: this device runs mla_attend_rows_v70 (sm_70/sm_72, kv_lora 512).  Honors the same
+/// opt-outs as mla_decode_v70 (MAYA_GLM_MLA_V70=0 keeps the rows per-row).
+bool mla_rows_v70_ok(int kv_lora);
+/// The batched rows' attention on Volta's tensor cores (mla_attn_v70_kernel's arithmetic with the row axis of glmf's
+/// mla_split_mma_kernel): row t's q_abs at q_abs + t * q_stride, its latents at lat[t] and its n_sel[t] cells at
+/// cells[t], its ctx at ctx + t * ctx_stride, the partials in the caller's `part` (mla_rows_part_floats() a token,
+/// room for part_tokens tokens: launches of min(part_tokens, 8) tokens).  A row's splits are its own 16 slots (not
+/// mla_decode_v70's SM-count target), so its sums match mla()'s to rounding, not bit for bit.  False (nothing
+/// launched) off Volta, for other shapes, or where mla_rows_v70_ok refuses.
+bool mla_attend_rows_v70(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
+                         const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
+                         float* part, int part_tokens, cudaStream_t s, bool lat_q8 = false);
 /// Absorbed MLA attention per token and head over the token's cells: ctx[t][h] = softmax(q_abs[t][h] . lat_c *
 /// scale) . lat_c.  kv_lora 512, n_head % 16 == 0.
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,

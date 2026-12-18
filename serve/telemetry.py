@@ -643,39 +643,84 @@ def _child_main(args, lib=None):
 SYSFS = "/sys"
 
 
-def amd_device_dir(index, sysfs=None):
-    """The amdgpu sysfs folder (/sys/class/drm/renderD<N>/device) of the AMD GPU that HIP numbers `index`, or None
-    when there is no such card (or no amdgpu).  HIP orders the cards as the KFD topology lists its GPU nodes (the
-    CPU nodes skipped) - the same order setup's amd_gpus() and HIP_VISIBLE_DEVICES use - and KFD links each node to
-    its render node by drm_render_minor, which is the bridge between the two numberings."""
+AMDGPU_IDS = ("/usr/share/libdrm/amdgpu.ids", "/opt/rocm/share/libdrm/amdgpu.ids")
+
+
+def _amd_kfd_node(index, sysfs=None):
+    """(node_dir, properties_dict) of the AMD GPU that HIP numbers `index`, or (None, {}).  HIP orders the cards as
+    the KFD topology lists its GPU nodes (the CPU nodes skipped) - the same order setup's amd_gpus() and
+    HIP_VISIBLE_DEVICES use."""
     base = os.path.join(sysfs or SYSFS, "class", "kfd", "kfd", "topology", "nodes")
     try:
         nodes = sorted((n for n in os.listdir(base) if n.isdigit()), key=int)
     except OSError:
-        return None
+        return None, {}
     gpus = []
     for n in nodes:
+        node_dir = os.path.join(base, n)
         try:
-            with open(os.path.join(base, n, "properties"), encoding="utf-8") as f:
+            with open(os.path.join(node_dir, "properties"), encoding="utf-8") as f:
                 props = dict(line.strip().partition(" ")[::2] for line in f if line.strip())
             if int(props.get("gfx_target_version") or 0) == 0 or int(props.get("simd_count") or 0) == 0:
                 continue
-            gpus.append(props)
+            gpus.append((node_dir, props))
         except (OSError, ValueError):
             continue
-    if not 0 <= index < len(gpus) or not gpus[index].get("drm_render_minor"):
+    return gpus[index] if 0 <= index < len(gpus) else (None, {})
+
+
+def amd_device_dir(index, sysfs=None):
+    """The amdgpu sysfs folder (/sys/class/drm/renderD<N>/device) of the AMD GPU that HIP numbers `index`, or None
+    when there is no such card (or no amdgpu).  KFD links each node to its render node by drm_render_minor, which is
+    the bridge between the two numberings."""
+    _, props = _amd_kfd_node(index, sysfs)
+    if not props.get("drm_render_minor"):
         return None
-    dev = os.path.join(sysfs or SYSFS, "class", "drm", "renderD" + gpus[index]["drm_render_minor"].strip(), "device")
+    dev = os.path.join(sysfs or SYSFS, "class", "drm", "renderD" + props["drm_render_minor"].strip(), "device")
     return dev if os.path.isdir(dev) else None
+
+
+def _amdgpu_id_name(dev_dir, id_files=AMDGPU_IDS):
+    """Marketing name of an AMD GPU from libdrm's amdgpu.ids using its PCI device and revision IDs, or None."""
+    try:
+        with open(os.path.join(dev_dir, "device"), encoding="utf-8") as f:
+            did = int(f.read().strip(), 16)
+        with open(os.path.join(dev_dir, "revision"), encoding="utf-8") as f:
+            rev = int(f.read().strip(), 16)
+    except (OSError, ValueError, TypeError):
+        return None
+    for path in id_files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.split("#", 1)[0].strip()
+                    if not line:
+                        continue
+                    parts = line.split(",", 2)
+                    if len(parts) != 3:
+                        continue
+                    try:
+                        if int(parts[0].strip(), 16) == did and int(parts[1].strip(), 16) == rev:
+                            name = parts[2].strip()
+                            if name:
+                                return name if name.startswith("AMD ") else f"AMD {name}"
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
+    return None
 
 
 class _Amd:
     """An AMD card's readings from the amdgpu driver's sysfs files (Linux; no ROCm library needed), with _Nvml's
-    interface: load (gpu_busy_percent), VRAM (mem_info_vram_used / _total), and from its hwmon folder the temperature
-    (temp1_input, the edge sensor, m°C), power (power1_average or power1_input, µW) and its cap (power1_cap).
+    interface: load (gpu_busy_percent), VRAM (mem_info_vram_used / _total, plus GTT on an integrated APU whose
+    memory is shared), and from its hwmon folder the temperature (temp1_input, the edge sensor, m°C), power
+    (power1_average or power1_input, µW) and its cap (power1_cap).
     Every read is tolerant: a file the driver or kernel version does not have leaves its value None."""
 
     def __init__(self, index=0, sysfs=None):
+        self._sysfs = sysfs or SYSFS
+        self._kfd_node, self._kfd_props = _amd_kfd_node(index, sysfs)
         self.dev = amd_device_dir(index, sysfs)
         self.hwmon = None
         if self.dev:
@@ -684,6 +729,7 @@ class _Amd:
                 self.hwmon = os.path.join(self.dev, "hwmon", hw[0]) if hw else None
             except OSError:
                 pass
+        self._integrated = self._is_integrated()
 
     def ok(self):
         return self.dev is not None
@@ -696,12 +742,69 @@ class _Amd:
         except (OSError, ValueError, TypeError):
             return None
 
+    def _kfd_bank_bytes(self):
+        """Size of the GPU's primary KFD memory bank (mem_banks/0/properties size_in_bytes), or None."""
+        if not self._kfd_node:
+            return None
+        try:
+            with open(os.path.join(self._kfd_node, "mem_banks", "0", "properties"), encoding="utf-8") as f:
+                for line in f:
+                    k, _, v = line.strip().partition(" ")
+                    if k == "size_in_bytes":
+                        return int(v.strip())
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _is_integrated(self):
+        """True for a built-in AMD APU sharing system memory (UMA / GTT), False for a discrete card."""
+        if not self.dev:
+            return False
+        # discrete cards with physical GDDR/HBM chips expose mem_info_vram_vendor; APUs do not
+        if os.path.isfile(os.path.join(self.dev, "mem_info_vram_vendor")):
+            return False
+        # Linux 6.18+/7.0 exposes the UMA carve-out sysfs folder on AMD APUs regardless of carve-out size
+        if os.path.isdir(os.path.join(self.dev, "uma")):
+            return True
+        vram_total = self._int(os.path.join(self.dev, "mem_info_vram_total"))
+        gtt_total = self._int(os.path.join(self.dev, "mem_info_gtt_total"))
+        # on APUs, KFD's GPU memory bank is the unified pool (larger than the VRAM carve-out); on dGPUs it matches VRAM
+        bank = self._kfd_bank_bytes()
+        if bank is not None and vram_total is not None and bank > vram_total:
+            return True
+        # AMD Ryzen APUs sit directly behind the SoC's internal GPP fabric bridge (0000:00:08.1, vendor 0x1022)
+        hops = self._hops()
+        if len(hops) == 2 and os.path.basename(hops[0]).endswith(":00:08.1"):
+            if (self._read(hops[0], "vendor") or "").lower() == "0x1022":
+                return True
+        # fallback (matches serve/server.py amd_gpu_free_bytes): small carve-out (< 8 GiB) beside a larger GTT pool
+        if vram_total is not None and vram_total < (8 << 30) and gtt_total is not None and gtt_total > vram_total:
+            return True
+        return False
+
     def name(self):
         try:
             with open(os.path.join(self.dev, "product_name"), encoding="utf-8") as f:
-                return f.read().strip() or "AMD Radeon"
-        except (OSError, TypeError):
-            return "AMD Radeon"
+                n = f.read().strip()
+                if n:
+                    return n
+        except (OSError, TypeError, UnicodeDecodeError):
+            pass
+        id_name = _amdgpu_id_name(self.dev)
+        if id_name:
+            return id_name
+        if self._integrated and self._sysfs == SYSFS:
+            cpu = _cpu_name() or ""
+            m = re.search(r"\bw/\s+(Radeon\b.+)$", cpu)
+            if m:
+                return "AMD " + m.group(1).strip()
+        try:
+            ver = int(self._kfd_props.get("gfx_target_version") or 0)
+            if ver > 0:
+                return f"AMD Radeon (gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x})"
+        except ValueError:
+            pass
+        return "AMD Radeon"
 
     def pci(self):
         """The card's own PCI address as _Nvml's "0000:03:00" (domain:bus:device, what the GPU map matches the engine's
@@ -744,21 +847,176 @@ class _Amd:
                 out.append("/".join(prefix))
         return out
 
+    @classmethod
+    def _is_tb_nhi(cls, path):
+        """True if `path` is a Thunderbolt / USB4 Native Host Interface PCI device."""
+        if not path or not os.path.isdir(path):
+            return False
+        try:
+            drv = os.path.join(path, "driver")
+            if os.path.islink(drv) and os.path.basename(os.path.realpath(drv)) == "thunderbolt":
+                return True
+        except OSError:
+            pass
+        if (cls._read(path, "class") or "").lower().startswith("0x0c0340"):
+            return True
+        try:
+            if any(e.startswith("domain") and e[6:].isdigit() and os.path.isdir(os.path.join(path, e))
+                   for e in os.listdir(path)):
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _tb_nhi(self, hop_dir):
+        """If `hop_dir` is a Thunderbolt/USB4 PCIe tunnel downstream port, return its NHI directory (or "" if known to
+        be Thunderbolt without a readable NHI path); otherwise None."""
+        try:
+            entries = os.listdir(hop_dir)
+        except OSError:
+            return None
+        # 1. Linux kernel device link from the PCIe tunnel downstream port to its Thunderbolt/USB4 NHI
+        for e in sorted(entries):
+            if not e.startswith("supplier:pci:"):
+                continue
+            cand = os.path.join(hop_dir, e, "supplier")
+            if os.path.isdir(cand):
+                target = os.path.realpath(cand)
+            else:
+                bdf = e[len("supplier:pci:"):]
+                target = os.path.realpath(os.path.join(self._sysfs, "bus", "pci", "devices", bdf))
+            if self._is_tb_nhi(target):
+                return target
+        # 2. Fallback (older kernels without supplier devlink): a PCIe bridge reporting the 2.5 GT/s placeholder whose
+        #    parent switch also hosts a Thunderbolt/USB4 NHI (e.g. JHL9580 25:00.0 -> 26:00.0 -> 27:00.0)
+        cls = (self._read(hop_dir, "class") or "").lower()
+        is_bridge = not cls or cls.startswith("0x0604")
+        if is_bridge and self._gen(self._read(hop_dir, "max_link_speed")) == 1:
+            parent = os.path.dirname(hop_dir)
+            me = os.path.basename(hop_dir)
+            try:
+                for sib in sorted(os.listdir(parent)):
+                    if sib == me or not self._bdf(sib):
+                        continue
+                    sib_dir = os.path.join(parent, sib)
+                    if self._is_tb_nhi(sib_dir):
+                        return sib_dir
+                    try:
+                        for sub in sorted(os.listdir(sib_dir)):
+                            if self._bdf(sub) and self._is_tb_nhi(os.path.join(sib_dir, sub)):
+                                return os.path.join(sib_dir, sub)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            # 3. External-facing bridge reporting 2.5 GT/s when the Thunderbolt bus is present
+            if (self._read(hop_dir, "external_facing") == "1"
+                    and os.path.isdir(os.path.join(self._sysfs, "bus", "thunderbolt", "devices"))):
+                return ""
+        return None
+
+    @classmethod
+    def _tb_dev_gen(cls, dev_dir):
+        """Thunderbolt generation (1..5) of a /sys/bus/thunderbolt/devices/<id> router, or None.  Linux reports
+        generation=4 for all USB4 routers (both USB4 v1 / Thunderbolt 4 at 40 Gb/s and USB4 v2 / Thunderbolt 5 at
+        80+ Gb/s), so USB4_VERSION=2.x or >= 80 Gb/s negotiated link speed distinguishes Thunderbolt 5."""
+        gen = cls._int(os.path.join(dev_dir, "generation"))
+        if gen is None:
+            return None
+        if gen != 4:
+            return gen
+        uevent = cls._read(dev_dir, "uevent") or ""
+        for line in uevent.splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() == "USB4_VERSION":
+                try:
+                    if float(v.strip()) >= 2.0:
+                        return 5
+                except ValueError:
+                    pass
+        for side in ("rx", "tx"):
+            sp = cls._read(dev_dir, f"{side}_speed")
+            lanes = cls._int(os.path.join(dev_dir, f"{side}_lanes"))
+            if sp and lanes:
+                try:
+                    if float(sp.split()[0]) * lanes >= 80.0:
+                        return 5
+                except (ValueError, IndexError):
+                    pass
+        return 4
+
+    def _tb_generation(self, nhi_dir, port_bdf):
+        """Read the Thunderbolt generation for this tunnel from /sys/bus/thunderbolt/devices, or None if unreadable."""
+        tb_dir = os.path.join(self._sysfs, "bus", "thunderbolt", "devices")
+        try:
+            entries = sorted(os.listdir(tb_dir))
+        except OSError:
+            return None
+        domains = []
+        if nhi_dir:
+            try:
+                domains = sorted(e[6:] for e in os.listdir(nhi_dir)
+                                 if e.startswith("domain") and e[6:].isdigit()
+                                 and os.path.isdir(os.path.join(nhi_dir, e)))
+            except OSError:
+                pass
+        prefixes = tuple(f"{d}-" for d in domains)
+        routers = [e for e in entries if re.fullmatch(r"\d+-\d+(?:-\d+)*", e)
+                   and (not prefixes or e.startswith(prefixes))]
+        peripherals = [e for e in routers if not e.endswith("-0")]
+        hosts = [e for e in routers if e.endswith("-0")]
+        # prefer the router matching the tunnel port's PCI device number (e.g. 0000:26:03.0 -> 0-3)
+        if port_bdf and self._bdf(port_bdf) and domains:
+            port_num = int(port_bdf[8:10], 16)
+            preferred = [f"{d}-{port_num}" for d in domains if f"{d}-{port_num}" in peripherals]
+            peripherals = preferred + [e for e in peripherals if e not in preferred]
+        for name in peripherals + hosts:
+            gen = self._tb_dev_gen(os.path.join(tb_dir, name))
+            if gen is not None:
+                return gen
+        return None
+
     def link(self):
-        """The PCIe link the card actually gets: the **narrowest/slowest hop** between the root port and the card,
+        """The PCIe link the card actually gets: the **narrowest/slowest real hop** between the root port and the card,
         from each hop's `max_link_speed` / `max_link_width` (the capability, so a power-saving downgrade or a Gen3
         slot cannot make it read low).  A card that is Gen4 on its own hop but sits behind a Gen3 root port really
         runs at Gen3, and that is the number a PCIe bandwidth budget needs.
         `pcie_own_gen` keeps the card's own hop aside: the gap between the two is what a user has to see.
 
-        The bottleneck is only claimed when **every** hop of the path could be read; `pcie_path` reports how many
+        Built-in APUs (integrated GPUs behind an internal fabric bridge) have no external PCIe link and return
+        `integrated: True` with None link fields.
+
+        Thunderbolt/USB4 PCIe tunnel port pairs report a fixed 2.5 GT/s placeholder speed rather than a real PCIe link;
+        those tunnel hops are recognised and skipped when finding the slowest real PCIe hop, while `pcie_tb` /
+        `pcie_tb_gen` record the tunnel so the Monitor labels it (e.g. "Thunderbolt 5 · Gen4 x4").
+
+        The bottleneck is only claimed when **every** real hop of the path could be read; `pcie_path` reports how many
         of them were ("4/4").  A kernel or a container that hides part of /sys/devices would otherwise drop the
         unreadable hops in silence and report the card's own Gen4 hop as the whole path - i.e. be optimistic
         exactly where it matters.  When the walk is incomplete the reading falls back to the card's own negotiated
         link and pcie_path says so."""
+        if self._integrated:
+            return {"pcie_gen": None, "pcie_gen_max": None, "pcie_own_gen": None,
+                    "pcie_width": None, "pcie_path": None, "integrated": True}
         hops = self._hops()
+        tunnel = set()
+        tb_nhi, tb_port = None, None
+        for i, d in enumerate(hops):
+            if i in tunnel:
+                continue
+            nhi = self._tb_nhi(d)
+            if nhi is not None:
+                tunnel.add(i)
+                if tb_nhi is None:
+                    tb_nhi, tb_port = nhi, os.path.basename(d)
+                # the peer upstream tunnel port on the far end of the TB cable (a bridge, never the GPU endpoint)
+                if i + 1 < len(hops) - 1:
+                    cls = (self._read(hops[i + 1], "class") or "").lower()
+                    if not cls or cls.startswith("0x0604"):
+                        tunnel.add(i + 1)
+        real_hops = [d for i, d in enumerate(hops) if i not in tunnel]
         gens, widths, read = [], [], 0
-        for d in hops:
+        for d in real_hops:
             g = self._gen(_Amd._read(d, "max_link_speed"))
             w = self._int(os.path.join(d, "max_link_width"))
             read += 1 if (g is not None or w is not None) else 0
@@ -768,16 +1026,34 @@ class _Amd:
                 widths.append(w)
         own = self.dev or ""
         own_gen = self._gen(_Amd._read(own, "current_link_speed"))
-        whole = bool(hops) and read == len(hops)
+        whole = bool(real_hops) and read == len(real_hops)
         gen = min(gens) if (whole and gens) else own_gen
         width = min(widths) if (whole and widths) else self._int(os.path.join(own, "current_link_width"))
-        return {"pcie_gen": gen, "pcie_gen_max": gen, "pcie_own_gen": own_gen, "pcie_width": width,
-                "pcie_path": "%d/%d" % (read, len(hops))}
+        out = {"pcie_gen": gen, "pcie_gen_max": gen, "pcie_own_gen": own_gen, "pcie_width": width,
+               "pcie_path": "%d/%d" % (read, len(real_hops))}
+        if tunnel:
+            out["pcie_tb"] = True
+            out["pcie_tb_gen"] = self._tb_generation(tb_nhi or None, tb_port)
+        return out
 
     def read(self):
+        vram_used = self._int(os.path.join(self.dev, "mem_info_vram_used"))
+        vram_total = self._int(os.path.join(self.dev, "mem_info_vram_total"))
+        if self._integrated:
+            gtt_used = self._int(os.path.join(self.dev, "mem_info_gtt_used"))
+            gtt_total = self._int(os.path.join(self.dev, "mem_info_gtt_total"))
+            if gtt_total is not None:
+                mem_total = (vram_total or 0) + gtt_total
+                mem_used = None if (vram_used is None and gtt_used is None) else (vram_used or 0) + (gtt_used or 0)
+            else:
+                mem_used, mem_total = vram_used, vram_total
+        else:
+            mem_used, mem_total = vram_used, vram_total
         out = {"util": self._int(os.path.join(self.dev, "gpu_busy_percent")),
-               "mem_used": self._int(os.path.join(self.dev, "mem_info_vram_used")),
-               "mem_total": self._int(os.path.join(self.dev, "mem_info_vram_total"))}
+               "mem_used": mem_used,
+               "mem_total": mem_total}
+        if self._integrated and vram_total is not None:
+            out["vram_dedicated"] = vram_total
         if self.hwmon:
             t = self._int(os.path.join(self.hwmon, "temp1_input"))
             out["temp"] = t / 1000.0 if t is not None else None
@@ -1011,6 +1287,77 @@ class _WinGpu:
 WINDOWS = os.name == "nt"
 
 
+class _WinIntelGpu(_WinGpu):
+    """A discrete Intel Arc card on Windows (the Intel backend), with _Amd's interface: the name and total memory
+    from DXGI, the load and memory used from Windows' GPU performance counters.  `index` is the setup's number among
+    Windows' Intel adapters; the card is the Intel adapter with the most dedicated memory at or after it in DXGI's
+    list of discrete ones (a processor's own Intel GPU has next to no dedicated memory).  No temperature or power."""
+    VENDOR_INTEL = 0x8086
+    DISCRETE_BYTES = 3 << 30
+
+    def __init__(self, index=0, adapters=None, pdh=None):
+        seen, cards = set(), []
+        for a in (_dxgi_adapters() if adapters is None else adapters):
+            if a[1] == self.VENDOR_INTEL and a[2] >= self.DISCRETE_BYTES and (a[3], a[4]) not in seen:
+                seen.add((a[3], a[4]))
+                cards.append(a)
+        self.card = (cards[index] if 0 <= index < len(cards) else cards[0]) if cards else None
+        self.pdh = pdh if pdh is not None or self.card is None else _Pdh()
+        self.luid = "luid_0x%08x_0x%08x" % (self.card[3], self.card[4]) if self.card else None
+
+    def name(self):
+        return (self.card[0] if self.card else "") or "Intel Arc"
+
+
+class _IntelDrm:
+    """A discrete Intel Arc card on Linux (the kernel's DRM card, xe / i915): its name and memory size only - the
+    kernel gives no plain file for the memory in use or the load.  Under WSL2 there is no card: ok() False."""
+    FAMILIES = (((0x5690, 0x56BF), "Alchemist"), ((0xE200, 0xE22F), "Battlemage"))
+
+    def __init__(self, index=0, drm="/sys/class/drm"):
+        self.card = None
+        found = []
+        try:
+            names = sorted(n for n in os.listdir(drm) if n.startswith("card") and n[4:].isdigit())
+        except OSError:
+            names = []
+        for n in names:
+            dev = os.path.join(drm, n, "device")
+            try:
+                with open(os.path.join(dev, "vendor")) as f:
+                    if int(f.read().strip(), 16) != 0x8086:
+                        continue
+                with open(os.path.join(dev, "device")) as f:
+                    did = int(f.read().strip(), 16)
+                fam = next((name for (lo, hi), name in self.FAMILIES if lo <= did <= hi), None)
+                if fam is None:
+                    continue
+                with open(os.path.join(dev, "resource")) as f:
+                    lo, hi, _ = (int(x, 16) for x in f.read().splitlines()[2].split())
+                found.append(("Intel Arc (%s, %04x)" % (fam, did), hi - lo + 1 if hi > lo else 0))
+            except (OSError, ValueError, IndexError):
+                continue
+        if found:
+            self.card = found[index] if 0 <= index < len(found) else found[0]
+
+    def ok(self):
+        return self.card is not None
+
+    def name(self):
+        return self.card[0] if self.card else "Intel Arc"
+
+    def pci(self):
+        return None
+
+    def read(self):
+        return {"mem_total": self.card[1] or None} if self.card else {}
+
+
+def intel_card(index=0):
+    """A discrete Intel Arc card's reader for the Intel backend: Windows' counters, on Linux the DRM card."""
+    return _WinIntelGpu(index) if WINDOWS else _IntelDrm(index)
+
+
 def amd_card(index=0):
     """An AMD card's reader for the HIP backend: the amdgpu sysfs files (Linux), else Windows' counters (_WinGpu)."""
     g = _Amd(index)
@@ -1160,26 +1507,28 @@ def _cpu_temp_hwmon(root):
         return None
     found = {}
     for n in dirs:
-        d = os.path.join(hwmon, n)
-        try:
-            with open(os.path.join(d, "name"), encoding="utf-8") as f:
-                chip = f.read().strip()
-        except (OSError, TypeError):
-            continue
-        if chip not in CPU_TEMP_CHIPS and chip not in CPU_TEMP_FALLBACK:
-            continue
-        try:
-            files = sorted(f for f in os.listdir(d) if f.startswith("temp") and f.endswith("_input"))
-        except OSError:
-            continue
-        for name in files:
+        # (only a CPU chip's temperatures are read: the name is a plain attribute, while another chip's temperature -
+        #  an NVMe drive's is a command to the drive - can take long in the kernel)
+        for d in (os.path.join(hwmon, n), os.path.join(hwmon, n, "device")):   # (older kernels: in device/)
             try:
-                with open(os.path.join(d, name), encoding="utf-8") as f:
-                    t = int(f.read().strip())
-            except (OSError, ValueError, TypeError):
+                with open(os.path.join(d, "name"), encoding="utf-8") as f:
+                    chip = f.read().strip()
+            except (OSError, TypeError):
                 continue
-            if t > 0:
-                found[chip] = max(found.get(chip, 0), t / 1000.0)
+            if chip not in CPU_TEMP_CHIPS and chip not in CPU_TEMP_FALLBACK:
+                continue
+            try:
+                files = sorted(f for f in os.listdir(d) if f.startswith("temp") and f.endswith("_input"))
+            except OSError:
+                continue
+            for name in files:
+                try:
+                    with open(os.path.join(d, name), encoding="utf-8") as f:
+                        t = int(f.read().strip())
+                except (OSError, ValueError, TypeError):
+                    continue
+                if t > 0:
+                    found[chip] = max(found.get(chip, 0), t / 1000.0)
     best = _cpu_temp_of(CPU_TEMP_CHIPS, found)
     return best if best is not None else _cpu_temp_of(CPU_TEMP_FALLBACK, found)
 
@@ -1194,26 +1543,32 @@ def _cpu_temp_thermal(root):
     except OSError:
         return None
     best = None
+    acpi = None                                         # (an ACPI zone: the board's, used when no CPU zone answers)
     for n in names:
         d = os.path.join(zones, n)
         try:
             with open(os.path.join(d, "type"), encoding="utf-8") as f:
                 kind = f.read().strip()
-            if kind not in CPU_TEMP_THERMAL:
+            if kind not in CPU_TEMP_THERMAL and kind not in CPU_TEMP_FALLBACK:
                 continue
             with open(os.path.join(d, "temp"), encoding="utf-8") as f:
                 t = int(f.read().strip())
         except (OSError, TypeError, ValueError):
             continue
-        if t > 0 and (best is None or t > best):
-            best = t
+        if t <= 0:
+            continue
+        if kind in CPU_TEMP_THERMAL:
+            best = t if best is None else max(best, t)
+        else:
+            acpi = t if acpi is None else max(acpi, t)
+    best = best if best is not None else acpi
     return best / 1000.0 if best is not None else None
 
 
 def cpu_temp(roots=None):
     """The CPU's temperature in °C: the hottest sensor of its own hwmon chip (k10temp / coretemp / zenpower), else its
-    kernel thermal zone (x86_pkg_temp and common ARM CPU zones), else psutil's sensors (where /sys is not the source,
-    as on macOS).  MAYA_CPU_SENSOR_ROOT puts another, host-provided or test sensor tree before /sys.  None when this
+    kernel thermal zone (x86_pkg_temp and common ARM CPU zones), else the board's ACPI zone, else psutil's sensors
+    (only where there is no /sys to read: on Linux psutil reads the same files, and every other device's as well).  MAYA_CPU_SENSOR_ROOT puts another, host-provided or test sensor tree before /sys.  None when this
     machine does not report the CPU's temperature to user space (Windows, a server whose sensors only reach IPMI, or a
     kernel module such as coretemp that is not loaded)."""
     if roots is None:
@@ -1226,6 +1581,11 @@ def cpu_temp(roots=None):
             best = _cpu_temp_thermal(root)
         if best is not None:
             return best
+    if any(_cpu_sensor_dir(root, kind) for root in roots for kind in ("hwmon", "thermal")):
+        # sysfs is there and holds no CPU sensor: psutil reads these same folders - every other chip's temperature too,
+        # each second, and a device's (an NVMe drive's: a command to the drive) can take long in the kernel, where the
+        # process cannot end until it returns (on a CI runner with many samplers the server ended minutes after SIGTERM)
+        return None
     try:
         import psutil
         sensors = psutil.sensors_temperatures()
@@ -1291,7 +1651,7 @@ class _CpuRamFallback:
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, reader: _Reader | None = None,
-                 start=True, busy=None):
+                 start=True, busy=None, intel=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1307,6 +1667,7 @@ class Telemetry:
         self.busy = busy
         self.watched_at = time.monotonic()           # (starts watched: the first readings come at the usual pace)
         self._wake = threading.Event()
+        self._stopped = threading.Event()
         self._slow = False
         self.lock = threading.Lock()
         self.now: dict = {}
@@ -1315,7 +1676,9 @@ class Telemetry:
         self.nv = None
         self.amd = None                              # [(index, _Amd / _WinGpu)]: AMD cards (sysfs / Windows counters)
         cards = []
-        if amd:
+        if intel:   # (the Intel backend: an Arc card, read as an AMD one is - no NVML asked)
+            self.amd = [(i, intel_card(i)) for i in idx]
+        elif amd:
             self.amd = [(i, amd_card(i)) for i in idx]
         else:
             self.nv = reader or _reader()
@@ -1340,6 +1703,7 @@ class Telemetry:
         self.static = {
             "gpu_name": " + ".join(g.get("name") or "?" for g in cards) if cards else None,
             "gpu_count": len(cards) or 1,
+            "gpu_backend": "intel" if intel else ("hip" if self.amd is not None else ("cuda" if cards else None)),
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
@@ -1388,17 +1752,41 @@ class Telemetry:
                 g["util"] = sum(u) / len(u) if u else None
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
-                s["gpus"] = [{"index": i, "util": r.get("util"), "mem_used": r.get("mem_used"),
-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
-                              "power_limit": r.get("power_limit"), "pcie_gen": r.get("pcie_gen"),
-                              "pcie_gen_max": r.get("pcie_gen_max"), "pcie_width": r.get("pcie_width"),
-                              "pcie_rx_mb": r.get("pcie_rx_mb")}
-                             for i, r in reads]
+                # if GPU 0 is a built-in APU with no PCIe link, let the top-level PCIe summary show the first
+                # discrete card's link (e.g. a Thunderbolt eGPU paired with a built-in APU)
+                if g.get("integrated"):
+                    ext = next((r for _, r in reads if not r.get("integrated")
+                                and (r.get("pcie_gen_max") or r.get("pcie_gen"))), None)
+                    if ext is not None:
+                        for k in ("pcie_gen", "pcie_gen_max", "pcie_own_gen", "pcie_width", "pcie_path",
+                                  "pcie_tb", "pcie_tb_gen"):
+                            if k in ext:
+                                g[k] = ext[k]
+                            else:
+                                g.pop(k, None)
+                        g.pop("integrated", None)
+                s["gpus"] = []
+                for i, r in reads:
+                    entry = {"index": i, "util": r.get("util"), "mem_used": r.get("mem_used"),
+                             "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
+                             "power_limit": r.get("power_limit"), "pcie_gen": r.get("pcie_gen"),
+                             "pcie_gen_max": r.get("pcie_gen_max"), "pcie_width": r.get("pcie_width"),
+                             "pcie_rx_mb": r.get("pcie_rx_mb")}
+                    if r.get("pcie_tb"):
+                        entry["pcie_tb"] = True
+                        entry["pcie_tb_gen"] = r.get("pcie_tb_gen")
+                    if r.get("integrated"):
+                        entry["integrated"] = True
+                    if r.get("vram_dedicated") is not None:
+                        entry["vram_dedicated"] = r.get("vram_dedicated")
+                    s["gpus"].append(entry)
             s.update({f"gpu_{k}": v for k, v in g.items()})
             # each card's memory and the processes holding it, for the Monitor's map of a GPU (serve/gpu_map.py)
             by = dict(reads)
             s["vram"] = [{"index": i, "pci": pci, "name": name, "used": by[i].get("mem_used"),
                           "total": by[i].get("mem_total"),
+                          "integrated": bool(by[i].get("integrated")),
+                          "vram_dedicated": by[i].get("vram_dedicated"),
                           "procs": None if by[i].get("procs") is None else {int(p): b for p, b in by[i]["procs"]}}
                          for i, pci, name in self.cards if i in by]
         if self.ps:
@@ -1426,6 +1814,11 @@ class Telemetry:
         if self._slow:
             self._wake.set()
 
+    def stop(self) -> None:
+        """The sampler thread ends (its server stopped): no more readings."""
+        self._stopped.set()
+        self._wake.set()
+
     def pause(self) -> float:
         """The seconds to the next reading."""
         quiet = self.busy is not None and time.monotonic() - self.watched_at > WATCH_S
@@ -1436,7 +1829,7 @@ class Telemetry:
 
     def _loop(self):
         last = time.monotonic()
-        while True:
+        while not self._stopped.is_set():
             try:
                 s = self.sample()
             except Exception:  # noqa: BLE001 - a reading that fails is empty this second; the sampler goes on
@@ -1459,7 +1852,7 @@ class Telemetry:
                 self._wake.clear()
                 self._slow = False
             else:
-                time.sleep(wait)
+                self._stopped.wait(wait)
 
     def snapshot(self):
         self.touch()                                 # (somebody reads the numbers)

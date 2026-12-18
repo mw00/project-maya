@@ -290,6 +290,39 @@ class SameIds(_MemoEnv, unittest.TestCase):
         os.environ["MAYA_PROMPT_MEMO"] = "0"
         self.assertFalse(prompt_memo_on())
 
+    def test_a_second_request_while_the_first_builds_the_memo(self):
+        # the first prompt of all builds the memos; another request's thread rendering meanwhile must not find one
+        # memo and not the other
+        import threading
+        from serve import server
+        svc = service("deepseek")
+        os.environ["MAYA_PROMPT_MEMO"] = "1"
+        entered, release = threading.Event(), threading.Event()
+        real = server.PromptMemo
+
+        class SlowMemo(real):
+            def __init__(self, *a, **k):
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(10)
+                super().__init__(*a, **k)
+
+        server.PromptMemo = SlowMemo
+        try:
+            m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})
+            first = []
+            th = threading.Thread(target=lambda: first.append(svc.render_ids(m, t, kw)))
+            th.start()
+            self.assertTrue(entered.wait(10))
+            try:
+                second = svc.render_ids(m, t, kw)
+            finally:
+                release.set()
+                th.join(10)
+        finally:
+            server.PromptMemo = real
+        self.assertEqual(first, [second])
+
     def test_a_suffix_takes_the_whole_way(self):
         svc = service("qwen")
         os.environ["MAYA_PROMPT_MEMO"] = "1"

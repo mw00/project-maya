@@ -191,10 +191,12 @@ prompt, reported by @ericoh88 on v1.1.15); the row above it is this build, at 21
 
 ## Drafting (DFlash2) and several requests at once
 
-The pack this setup uses (Maya-S-v2-IQ2_XXS) has no MTP draft block, so a plain install decodes token by token. Two
-ways to get more out of the machine were measured here. **They are mutually exclusive**: with `--parallel` above 1 the
-several-conversation scheduler decodes without the drafter (`src/program/generate.cpp`: `glm dflash: not used with
-MAYA_GLM_SEQS=%d`), so each lives in its own config and only one runs at a time.
+The pack this setup uses (Maya-S-v2-IQ2_XXS) carries an MTP draft block (blk.45), but on CUDA the MTP decode is off
+unless `MAYA_GLM_MTP_DECODE=1`, and on GB10 it does not raise decode (16.9 vs 17.0 tok/s on v1.1.88), so a plain
+install decodes token by token. Two ways to get more out of the machine were measured here. **They are mutually
+exclusive**: with `--parallel` above 1 the several-conversation scheduler decodes without the drafter
+(`src/program/generate.cpp`: `glm dflash: not used with MAYA_GLM_SEQS=%d`), so each lives in its own config and only
+one runs at a time.
 
 ### DFlash2 - the default config
 
