@@ -163,7 +163,7 @@ class NemoChonkModelsAndCatalog(unittest.TestCase):
     def test_catalog_exposes_nemochonk_on_cuda_hip_intel(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            for backend, ccs, expect in (("cuda", (70,), True), ("cuda", (61,), False),
+            for backend, ccs, expect in (("cuda", (70,), True), ("cuda", (61,), True), ("cuda", (52,), False),
                                          ("hip", (), True), ("intel", (), True), ("metal", (), False)):
                 rows = {m["id"]: m for m in model_pull.catalog(root, glm_sizes={}, cfg={"backend": backend},
                                                                ccs=ccs, other_sizes={})}

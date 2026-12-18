@@ -979,6 +979,7 @@ NEMOCHONK = Q.MODEL["nemochonk"]
 NEMOCHONK_SHOWN = Q.SHOWN["nemochonk"]
 NEMOCHONK_EXE = BUILD / ("maya-nemochonk.exe" if WIN else "maya-nemochonk")
 NEMOCHONK_MIN_CC = 70
+NEMOCHONK_PASCAL_MIN_CC = 60                       # (Pascal-only rigs: sm_60/sm_61 build, no WMMA paths)
 NEMOCHONK_MODEL_NAME = "nemochonk-nano-95b"
 NEMOCHONK_DIR = "maya-nemochonk"
 NEMOCHONK_MANIFEST = ROOT / "tools" / "nemochonk" / "download.json"
@@ -1029,6 +1030,13 @@ def qwen4_min_cc(found: list) -> int:
     if any(int(g["arch"]) >= QWEN4_MIN_CC for g in found):
         return QWEN4_MIN_CC
     return QWEN4_PASCAL_MIN_CC
+def nemochonk_min_cc(found: list) -> int:
+    """Minimum CUDA compute capability for maya-nemochonk on this machine: as qwen4_min_cc, keep NEMOCHONK_MIN_CC
+    (70) whenever an sm_70+ GPU is present; allow Pascal (60) on Pascal-only machines, where the engine's WMMA
+    kernels compile to a trap and the device's has_wmma (major >= 7) is false, so the SIMT paths run instead."""
+    if any(int(g["arch"]) >= NEMOCHONK_MIN_CC for g in found):
+        return NEMOCHONK_MIN_CC
+    return NEMOCHONK_PASCAL_MIN_CC
 FAMILIES =("glm", "deepseek", "minimax", "qwen", "hy4", "ik2")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -2980,7 +2988,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     found = S.gpus()
     min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
               else QWEN_MIN_CC if family == "qwen" else qwen4_min_cc(found) if family == "qwen4moe"
-              else NEMOCHONK_MIN_CC if family == "nemochonk" else HY4_MIN_CC if hy4
+              else nemochonk_min_cc(found) if family == "nemochonk" else HY4_MIN_CC if hy4
               else IK2_MIN_CC if ik2 else MIN_CC)
     if family in ("qwen4moe", "nemochonk"):            # (maya-qwen4moe / maya-nemochonk compute on the CPU too: a PC
         usable = [g for g in found if int(g["arch"]) >= min_cc]   #  with no GPU their build takes runs them there, slower)
