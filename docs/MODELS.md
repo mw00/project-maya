@@ -418,12 +418,14 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
 - **Where the experts live:** all weights stay in VRAM when they fit (for example on two or three 32 GB GPUs with
   tensor parallel, or on a 96–192 GB unified-memory AMD APU via direct read); on a mixed APU + discrete Radeon PC,
   the discrete card holds the dense weights, MTP and hottest experts while the APU computes the remaining experts in
-  unified memory; on a single smaller GPU (such as a 24 GB Radeon or a 12 GB Intel Arc B580), hot experts stay in VRAM
-  and the rest stream from RAM and NVMe SSD.
-- **Drafting:** uses the model's built-in MTP block (`--drafting mtp` / `auto`); every drafted token is verified by the
-  model, keeping greedy answers identical.
+  unified memory; on a single smaller GPU (such as a 24 GB Radeon, 1× V100, or a 12 GB Intel Arc B580), hot experts
+  stay in VRAM (with automatic `.nc_eprof` warm-up across runs) while RAM-resident experts run on the CPU in parallel
+  and cold experts stream from NVMe SSD. Under WSL2, setup defaults to storing the model on native Linux ext4
+  (`~/maya-models`) for full disk throughput.
+- **Drafting:** uses the model's built-in MTP block (`--drafting mtp` / `auto`) with adaptive cost-aware draft depth
+  and fast suffix prompt lookup; every drafted token is verified by the model, keeping greedy answers identical.
 - **Text and pictures:** `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (`3.34 GB`) runs on demand on CUDA, HIP, SYCL, or CPU with zero persistent VRAM held between pictures; one request at a time.
-- **Thinking length:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens at the default level): leave `max_tokens` unset or at `8,192` or more, or pick a lower thinking level.
+- **Thinking length and budget:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens at the default level): leave `max_tokens` unset or at `8,192` or more, pick a lower thinking level, or set `thinking_budget` / `reasoning_budget` with `answer_reserve` (or Anthropic `thinking.budget_tokens`) to cap thinking and reserve tokens for the final answer.
 
 ## Community quants of GLM-5.3-Flash
 
