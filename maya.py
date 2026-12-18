@@ -15829,8 +15829,8 @@ def nemochonk_entry(key: str = "maya-l") -> dict:
     if not name or not files:
         fail(f"{NEMOCHONK_MANIFEST} lists no files for {Q.shown('nemochonk', key)}",
              "pass --model nemochonk-maya-l or --model-dir <folder with the .gguf shards>")
-    return {"about": f"{Q.shown('nemochonk', key)}: Mistral 5 Nano Preview in Project Maya's lossless GGUF "
-                     f"({q.get('about') or 'GGUF'}); {man.get('license', 'Mistral 5 Ecosystem Open-Weight License')}",
+    return {"about": f"{Q.shown('nemochonk', key)}: Mistral 5 Nano Preview ({q.get('about') or 'GGUF'}); "
+                     f"{man.get('license', 'Mistral 5 Ecosystem Open-Weight License')}",
             "format": "nemochonk-gguf", "repo": man.get("repo", ""), "revision": man.get("revision", ""),
             "folder": q.get("folder", man.get("folder", "")),
             "files": {k: int(v[0]) for k, v in files.items()}, "sha256": {k: str(v[1]) for k, v in files.items()},
@@ -15861,10 +15861,18 @@ def nemochonk_about() -> str:
             "SYCL (Windows JIT / Linux WSL2 AOT); 3-tier VRAM/RAM/SSD offload; reasoning efforts low / high / max.")
 
 
-def nemochonk_find_gguf_and_mmproj(folder: Path) -> tuple[Path | None, Path | None]:
+def nemochonk_find_gguf_and_mmproj(folder: Path, key: str | None = None) -> tuple[Path | None, Path | None]:
     """Locate the main NemoChonk GGUF (part 1 of a split set, or single file) and optional mmproj in folder."""
     gguf, mmproj = None, None
-    for sub in (folder, folder / "Maya-L", folder / "vision"):
+    tier_dir = {"maya-s": "Maya-S", "maya-m": "Maya-M", "maya-l": "Maya-L"}.get(str(key or "").lower())
+    subs = [folder]
+    if tier_dir:
+        subs.append(folder / tier_dir)
+    for dname in ("Maya-L", "Maya-M", "Maya-S", "vision"):
+        p = folder / dname
+        if p not in subs:
+            subs.append(p)
+    for sub in subs:
         if not sub.is_dir():
             continue
         for p in sorted(sub.glob("*.gguf")):
@@ -16028,7 +16036,7 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache, drafting {drafting})")
     ok(f"model folder: {d}")
 
-    own_gguf, _ = nemochonk_find_gguf_and_mmproj(d) if getattr(a, "model_dir", None) else (None, None)
+    own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key) if getattr(a, "model_dir", None) else (None, None)
     if own_gguf is None and nemochonk_published(key):
         m_pre = nemochonk_entry(key)
         shard_dir = d / m_pre["folder"] if m_pre.get("folder") else d
@@ -16184,6 +16192,11 @@ def model_option(a) -> str | None:
             a.ling_quant = key
         return None
     if family == "nemochonk":
+        if key and not nemochonk_published(key) and not getattr(a, "model_dir", None):
+            avail = [Q.setup_id("nemochonk", k) for k in NEMOCHONK_QUANTS if nemochonk_published(k)]
+            return (f"--model {a.model}: {Q.shown(family, key)} is not available yet - one of "
+                    + ", ".join(avail) +
+                    ", or a GGUF of your own with --model nemochonk --model-dir <folder>")
         a.model = NEMOCHONK
         if key is not None:
             a.nemochonk_quant = key

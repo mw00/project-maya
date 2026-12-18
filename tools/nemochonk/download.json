@@ -24,6 +24,16 @@
   }
  },
  "quants": {
+  "NemoChonk-Nano-95B-A7B-Preview-Maya-S": {
+   "about": "IQ2 experts + Q8_0 dense (MTP built in)",
+   "folder": "Maya-S",
+   "files": {}
+  },
+  "NemoChonk-Nano-95B-A7B-Preview-Maya-M": {
+   "about": "IQ3_S experts + Q8_0 dense (MTP built in)",
+   "folder": "Maya-M",
+   "files": {}
+  },
   "NemoChonk-Nano-95B-A7B-Preview-Maya-L": {
    "about": "MXFP4 experts + BF16 dense (lossless, MTP built in)",
    "folder": "Maya-L",

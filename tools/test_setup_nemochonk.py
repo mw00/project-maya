@@ -72,8 +72,16 @@ class NemoChonkManifestAndDefaults(unittest.TestCase):
         for alias in ("nemochonk-maya-l", "nemochonk", "nemochonk-nano-95b", "mistral-5-nano",
                       "NemoChonk-Nano-95B-A7B-Preview-Maya-L"):
             self.assertEqual(Q.resolve(alias), ("nemochonk", "maya-l"), alias)
+        self.assertEqual(Q.resolve("nemochonk-maya-m"), ("nemochonk", "maya-m"))
+        self.assertEqual(Q.resolve("NemoChonk-Nano-95B-A7B-Preview-Maya-M"), ("nemochonk", "maya-m"))
+        self.assertEqual(Q.resolve("nemochonk-maya-s"), ("nemochonk", "maya-s"))
+        self.assertEqual(Q.resolve("NemoChonk-Nano-95B-A7B-Preview-Maya-S"), ("nemochonk", "maya-s"))
         self.assertEqual(Q.config_stem("nemochonk", "maya-l"), "maya-nemochonk-maya-l")
+        self.assertEqual(Q.config_stem("nemochonk", "maya-m"), "maya-nemochonk-maya-m")
+        self.assertEqual(Q.config_stem("nemochonk", "maya-s"), "maya-nemochonk-maya-s")
         self.assertEqual(Q.shown("nemochonk", "maya-l"), "NemoChonk Nano 95B-A7B · Maya-L")
+        self.assertEqual(Q.shown("nemochonk", "maya-m"), "NemoChonk Nano 95B-A7B · Maya-M")
+        self.assertEqual(Q.shown("nemochonk", "maya-s"), "NemoChonk Nano 95B-A7B · Maya-S")
 
     def test_nc_main_attribution_notice(self):
         src = (ROOT / "src" / "nemochonk" / "nc_main.cpp").read_text(encoding="utf-8")
@@ -201,6 +209,17 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         self.assertIsNone(maya.model_option(a))
         self.assertEqual(a.model, maya.NEMOCHONK)
         self.assertEqual(a.nemochonk_quant, "maya-l")
+        # Local --model-dir works for Maya-M / Maya-S even before files are published in download.json
+        am = SimpleNamespace(model="nemochonk-maya-m", model_dir="/tmp/maya-m", ds4_quant=None, mm3_quant=None,
+                             qwen4moe_quant=None, qwen_quant=None, hy4_quant=None, ling_quant=None)
+        self.assertIsNone(maya.model_option(am))
+        self.assertEqual(am.model, maya.NEMOCHONK)
+        self.assertEqual(am.nemochonk_quant, "maya-m")
+        as_ = SimpleNamespace(model="nemochonk-maya-s", model_dir="/tmp/maya-s", ds4_quant=None, mm3_quant=None,
+                              qwen4moe_quant=None, qwen_quant=None, hy4_quant=None, ling_quant=None)
+        self.assertIsNone(maya.model_option(as_))
+        self.assertEqual(as_.model, maya.NEMOCHONK)
+        self.assertEqual(as_.nemochonk_quant, "maya-s")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
 // device of the layer they belong to.
 #include "nc_cpu_moe.h"
 #include "nc_cuda.h"
+#include "nc_iq_gpu.h"
 #include "nc_mixed_plan.h"
 #include "nc_model.h"
 #include "nc_uma_plan.h"
@@ -10275,16 +10276,40 @@ class cuda_backend final : public backend {
                 }
             }
 
+            // Compute max per-expert byte strides across all MoE layers (trunk + MTP) so mixed IQ/MXFP4
+            // layers share staging/SSD/SDMA/swap buffers safely while each layer uses its own real size.
+            uint64_t max_exp_up_stride = 0;
+            uint64_t max_exp_dn_stride = 0;
+            std::vector<uint64_t> layer_pair_bytes(n_layer_, 0);
+            uint64_t mtp_pair_bytes = 0;
+            if (L_ > 0 && Fx_ > 0) {
+                for (uint32_t il = 0; il < n_layer_; ++il) {
+                    if (m.layers[il].ffn == ffn_kind::moe) {
+                        const uint64_t us = row_bytes(m.layers[il].ffn_up_exps->type, L_) * (uint64_t) Fx_;
+                        const uint64_t ds = row_bytes(m.layers[il].ffn_down_exps->type, Fx_) * (uint64_t) L_;
+                        layer_pair_bytes[il] = us + ds;
+                        if (us > max_exp_up_stride) { max_exp_up_stride = us; }
+                        if (ds > max_exp_dn_stride) { max_exp_dn_stride = ds; }
+                    }
+                }
+                if (mtp_ && m.layers[n_layer_].ffn == ffn_kind::moe) {
+                    const uint64_t us = row_bytes(m.layers[n_layer_].ffn_up_exps->type, L_) * (uint64_t) Fx_;
+                    const uint64_t ds = row_bytes(m.layers[n_layer_].ffn_down_exps->type, Fx_) * (uint64_t) L_;
+                    mtp_pair_bytes = us + ds;
+                    if (us > max_exp_up_stride) { max_exp_up_stride = us; }
+                    if (ds > max_exp_dn_stride) { max_exp_dn_stride = ds; }
+                }
+            }
+            const uint64_t max_exp_pair_bytes = max_exp_up_stride + max_exp_dn_stride;
+
             std::vector<uint32_t> moe_rem_dev(devs_.size(), 0);
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 if (m.layers[il].ffn == ffn_kind::moe) { ++moe_rem_dev[(size_t) layer_dev_[il]]; }
             }
             if (mtp_ && m.layers[n_layer_].ffn == ffn_kind::moe) { ++moe_rem_dev[0]; }
             std::vector<int> want_stage_slots(devs_.size(), 0);
-            if (use_vram_stage_ && L_ > 0 && Fx_ > 0) {
-                const uint64_t up_st = row_bytes(T_MXFP4, L_) * (uint64_t) Fx_;
-                const uint64_t dn_st = row_bytes(T_MXFP4, Fx_) * (uint64_t) L_;
-                const uint64_t pair_b = up_st + dn_st;
+            if (use_vram_stage_ && max_exp_pair_bytes > 0) {
+                const uint64_t pair_b = max_exp_pair_bytes;
                 for (size_t d = 0; d < devs_.size(); ++d) {
                     if (dev_exp_total[d] > vram_exp_rem[d] && pair_b > 0) {
                         int s = (int) std::min<uint64_t>(n_exp_, 48u);
@@ -10308,10 +10333,8 @@ class cuda_backend final : public backend {
             const int sdma_env = env_flag("MAYA_NC_SDMA_STAGE");
             if (sdma_env != 0 && !tp_ && !mixed_helper_ && !use_vram_stage_ &&
                 devs_.size() == 1 && !devs_[0].integrated && !devs_[0].uma_direct &&
-                L_ > 0 && Fx_ > 0 && dev_exp_total[0] > vram_exp_rem[0]) {
-                const uint64_t up_st = row_bytes(T_MXFP4, L_) * (uint64_t) Fx_;
-                const uint64_t dn_st = row_bytes(T_MXFP4, Fx_) * (uint64_t) L_;
-                const uint64_t pair_b = up_st + dn_st;
+                max_exp_pair_bytes > 0 && dev_exp_total[0] > vram_exp_rem[0]) {
+                const uint64_t pair_b = max_exp_pair_bytes;
                 const uint64_t vram_slack = avail[0] > total_mand_est ? (avail[0] - total_mand_est) : 0;
                 if (pair_b > 0 && vram_slack >= (uint64_t) (2u * std::max<uint32_t>(1u, k_)) * pair_b) {
                     int s = (int) std::min<uint64_t>(n_exp_, 32u);
@@ -10371,10 +10394,8 @@ class cuda_backend final : public backend {
 #endif
             uint64_t ram_exp_rem = ram_budget;
 
-            // Even per-layer VRAM & RAM expert quota across MoE layers (keeps contiguous fast path when all fit).
-            const uint64_t up_st_mxfp4 = row_bytes(T_MXFP4, L_) * (uint64_t) Fx_;
-            const uint64_t dn_st_mxfp4 = row_bytes(T_MXFP4, Fx_) * (uint64_t) L_;
-            const uint64_t pair_bytes_mxfp4 = up_st_mxfp4 + dn_st_mxfp4;
+            // Even per-layer VRAM & RAM expert quota across MoE layers (byte-exact for mixed IQ/MXFP4 layers;
+            // keeps contiguous fast path when all fit).
             std::vector<uint32_t> dev_moe_cnt(devs_.size(), 0);
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 if (m.layers[il].ffn == ffn_kind::moe) { ++dev_moe_cnt[(size_t) layer_dev_[il]]; }
@@ -10384,25 +10405,48 @@ class cuda_backend final : public backend {
 
             std::vector<uint32_t> layer_vram_q(n_layer_, n_exp_);
             uint32_t mtp_vram_q = n_exp_;
-            if (pair_bytes_mxfp4 > 0 && n_exp_ > 0) {
-                std::vector<uint32_t> dev_moe_seen(devs_.size(), 0);
-                std::vector<uint64_t> dev_slots(devs_.size(), 0);
-                for (size_t d = 0; d < devs_.size(); ++d) {
-                    dev_slots[d] = vram_exp_rem[d] / pair_bytes_mxfp4;
-                }
-                auto quota_for = [&](int d) -> uint32_t {
-                    const uint32_t cnt = dev_moe_cnt[(size_t) d];
-                    if (cnt == 0) { return n_exp_; }
-                    if (dev_slots[(size_t) d] >= (uint64_t) cnt * (uint64_t) n_exp_) { return n_exp_; }
-                    const uint64_t base  = dev_slots[(size_t) d] / cnt;
-                    const uint64_t extra = dev_slots[(size_t) d] % cnt;
-                    const uint32_t idx   = dev_moe_seen[(size_t) d]++;
-                    return (uint32_t) std::min<uint64_t>(n_exp_, base + (idx < extra ? 1ull : 0ull));
-                };
+            if (max_exp_pair_bytes > 0 && n_exp_ > 0) {
+                std::vector<uint64_t> dev_used_q(devs_.size(), 0);
                 for (uint32_t il = 0; il < n_layer_; ++il) {
-                    if (m.layers[il].ffn == ffn_kind::moe) { layer_vram_q[il] = quota_for(layer_dev_[il]); }
+                    if (m.layers[il].ffn != ffn_kind::moe) { continue; }
+                    const size_t d = (size_t) layer_dev_[il];
+                    if (vram_exp_rem[d] >= dev_exp_total[d]) {
+                        layer_vram_q[il] = n_exp_;
+                    } else if (dev_exp_total[d] > 0 && layer_pair_bytes[il] > 0) {
+                        const uint64_t share_b = mul_div_u64(vram_exp_rem[d], layer_exp_bytes[il], dev_exp_total[d]);
+                        const uint32_t q = (uint32_t) std::min<uint64_t>(n_exp_, share_b / layer_pair_bytes[il]);
+                        layer_vram_q[il] = q;
+                        dev_used_q[d] += (uint64_t) q * layer_pair_bytes[il];
+                    } else {
+                        layer_vram_q[il] = 0;
+                    }
                 }
-                if (mtp_is_moe) { mtp_vram_q = quota_for(0); }
+                if (mtp_is_moe) {
+                    if (vram_exp_rem[0] >= dev_exp_total[0]) {
+                        mtp_vram_q = n_exp_;
+                    } else if (dev_exp_total[0] > 0 && mtp_pair_bytes > 0) {
+                        const uint64_t share_b = mul_div_u64(vram_exp_rem[0], mtp_exp_bytes, dev_exp_total[0]);
+                        const uint32_t q = (uint32_t) std::min<uint64_t>(n_exp_, share_b / mtp_pair_bytes);
+                        mtp_vram_q = q;
+                        dev_used_q[0] += (uint64_t) q * mtp_pair_bytes;
+                    } else {
+                        mtp_vram_q = 0;
+                    }
+                }
+                // Distribute any remaining whole-expert VRAM headroom across offloaded layers.
+                for (uint32_t il = 0; il < n_layer_; ++il) {
+                    if (m.layers[il].ffn != ffn_kind::moe || layer_vram_q[il] >= n_exp_ || layer_pair_bytes[il] == 0) { continue; }
+                    const size_t d = (size_t) layer_dev_[il];
+                    if (vram_exp_rem[d] < dev_exp_total[d] && dev_used_q[d] + layer_pair_bytes[il] <= vram_exp_rem[d]) {
+                        ++layer_vram_q[il];
+                        dev_used_q[d] += layer_pair_bytes[il];
+                    }
+                }
+                if (mtp_is_moe && mtp_vram_q < n_exp_ && mtp_pair_bytes > 0 &&
+                    vram_exp_rem[0] < dev_exp_total[0] && dev_used_q[0] + mtp_pair_bytes <= vram_exp_rem[0]) {
+                    ++mtp_vram_q;
+                    dev_used_q[0] += mtp_pair_bytes;
+                }
             }
 
             // Predict offloaded experts and pre-allocate SSD staging ring before Tier 1 RAM when SSD spill is expected.
@@ -10410,6 +10454,7 @@ class cuda_backend final : public backend {
             std::vector<bool> dev_has_hybrid(devs_.size(), false);
             uint32_t n_offload_layers = 0;
             uint64_t total_offload_exps = 0;
+            uint64_t total_offload_bytes = 0;
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 if (m.layers[il].ffn == ffn_kind::moe && layer_vram_q[il] < n_exp_) {
                     const size_t d = (size_t) layer_dev_[il];
@@ -10417,7 +10462,9 @@ class cuda_backend final : public backend {
                     if (!devs_[d].uma_direct) {
                         if (layer_vram_q[il] > 0) { dev_has_hybrid[d] = true; }
                         ++n_offload_layers;
-                        total_offload_exps += (uint64_t) (n_exp_ - layer_vram_q[il]);
+                        const uint64_t rem_e = (uint64_t) (n_exp_ - layer_vram_q[il]);
+                        total_offload_exps += rem_e;
+                        total_offload_bytes += rem_e * layer_pair_bytes[il];
                     }
                 }
             }
@@ -10426,7 +10473,9 @@ class cuda_backend final : public backend {
                 if (!devs_[0].uma_direct) {
                     if (mtp_vram_q > 0) { dev_has_hybrid[0] = true; }
                     ++n_offload_layers;
-                    total_offload_exps += (uint64_t) (n_exp_ - mtp_vram_q);
+                    const uint64_t rem_e = (uint64_t) (n_exp_ - mtp_vram_q);
+                    total_offload_exps += rem_e;
+                    total_offload_bytes += rem_e * mtp_pair_bytes;
                 }
             }
 
@@ -10442,54 +10491,72 @@ class cuda_backend final : public backend {
                 if (d.ssd_ring_up_h) { return; }
                 cudaSetDevice(d.runtime);
                 d.ssd_ring_slots = ssd_slots;
-                d.ssd_ring_up_stride = up_st_mxfp4;
-                d.ssd_ring_dn_stride = dn_st_mxfp4;
+                d.ssd_ring_up_stride = max_exp_up_stride;
+                d.ssd_ring_dn_stride = max_exp_dn_stride;
                 d.ssd_slot_owner.assign((size_t) ssd_slots, -1);
                 d.ssd_slot_used.assign((size_t) ssd_slots, 0);
-                NCCK(cudaHostAlloc(&d.ssd_ring_up_h, (size_t) ssd_slots * up_st_mxfp4,
+                NCCK(cudaHostAlloc(&d.ssd_ring_up_h, (size_t) ssd_slots * max_exp_up_stride,
                                    cudaHostAllocMapped | cudaHostAllocPortable));
-                NCCK(cudaHostAlloc(&d.ssd_ring_dn_h, (size_t) ssd_slots * dn_st_mxfp4,
+                NCCK(cudaHostAlloc(&d.ssd_ring_dn_h, (size_t) ssd_slots * max_exp_dn_stride,
                                    cudaHostAllocMapped | cudaHostAllocPortable));
                 NCCK(cudaHostGetDevicePointer(&d.ssd_ring_up_d, d.ssd_ring_up_h, 0));
                 NCCK(cudaHostGetDevicePointer(&d.ssd_ring_dn_d, d.ssd_ring_dn_h, 0));
                 host_pinned_allocs_.push_back(d.ssd_ring_up_h);
                 host_pinned_allocs_.push_back(d.ssd_ring_dn_h);
-                ram_bytes_ += (uint64_t) ssd_slots * pair_bytes_mxfp4;
+                ram_bytes_ += (uint64_t) ssd_slots * max_exp_pair_bytes;
             };
 
-            const uint64_t total_offload_bytes = total_offload_exps * pair_bytes_mxfp4;
-            if (!use_vram_stage_ && !mixed_helper_ && total_offload_bytes > ram_exp_rem && pair_bytes_mxfp4 > 0) {
+            if (!use_vram_stage_ && !mixed_helper_ && total_offload_bytes > ram_exp_rem && max_exp_pair_bytes > 0) {
                 uint64_t pre_ring_bytes = 0;
                 for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
                     if (!dev_has_offload[di_idx] || devs_[di_idx].uma_direct) { continue; }
                     alloc_ssd_ring_for(di_idx);
-                    pre_ring_bytes += (uint64_t) ssd_slots * pair_bytes_mxfp4;
+                    pre_ring_bytes += (uint64_t) ssd_slots * max_exp_pair_bytes;
                 }
                 if (exp_ram_pct < 0 && ram_exp_rem >= pre_ring_bytes) {
                     ram_exp_rem -= pre_ring_bytes;
                 }
             }
 
-            // Even per-layer RAM expert quota across offloaded MoE layers.
+            // Even per-layer RAM expert quota across offloaded MoE layers (proportional by layer bytes).
             std::vector<uint32_t> layer_ram_q(n_layer_, n_exp_);
             uint32_t mtp_ram_q = n_exp_;
-            if (n_offload_layers > 0 && pair_bytes_mxfp4 > 0) {
-                const uint64_t total_ram_slots = ram_exp_rem / pair_bytes_mxfp4;
-                if (total_ram_slots < total_offload_exps) {
-                    const uint64_t base  = total_ram_slots / n_offload_layers;
-                    const uint64_t extra = total_ram_slots % n_offload_layers;
-                    uint32_t idx = 0;
-                    for (uint32_t il = 0; il < n_layer_; ++il) {
-                        if (m.layers[il].ffn == ffn_kind::moe && layer_vram_q[il] < n_exp_ &&
-                            !devs_[(size_t) layer_dev_[il]].uma_direct) {
-                            const uint32_t need = n_exp_ - layer_vram_q[il];
-                            layer_ram_q[il] = (uint32_t) std::min<uint64_t>(need, base + (idx < extra ? 1ull : 0ull));
-                            ++idx;
+            if (n_offload_layers > 0 && total_offload_bytes > ram_exp_rem && total_offload_bytes > 0) {
+                uint64_t ram_used_q = 0;
+                for (uint32_t il = 0; il < n_layer_; ++il) {
+                    if (m.layers[il].ffn == ffn_kind::moe && layer_vram_q[il] < n_exp_ &&
+                        !devs_[(size_t) layer_dev_[il]].uma_direct && layer_pair_bytes[il] > 0) {
+                        const uint32_t need = n_exp_ - layer_vram_q[il];
+                        const uint64_t need_b = (uint64_t) need * layer_pair_bytes[il];
+                        const uint64_t share_b = mul_div_u64(ram_exp_rem, need_b, total_offload_bytes);
+                        const uint32_t q = (uint32_t) std::min<uint64_t>(need, share_b / layer_pair_bytes[il]);
+                        layer_ram_q[il] = q;
+                        ram_used_q += (uint64_t) q * layer_pair_bytes[il];
+                    }
+                }
+                if (mtp_is_moe && mtp_vram_q < n_exp_ && !devs_[0].uma_direct && mtp_pair_bytes > 0) {
+                    const uint32_t need = n_exp_ - mtp_vram_q;
+                    const uint64_t need_b = (uint64_t) need * mtp_pair_bytes;
+                    const uint64_t share_b = mul_div_u64(ram_exp_rem, need_b, total_offload_bytes);
+                    const uint32_t q = (uint32_t) std::min<uint64_t>(need, share_b / mtp_pair_bytes);
+                    mtp_ram_q = q;
+                    ram_used_q += (uint64_t) q * mtp_pair_bytes;
+                }
+                for (uint32_t il = 0; il < n_layer_; ++il) {
+                    if (m.layers[il].ffn == ffn_kind::moe && layer_vram_q[il] < n_exp_ &&
+                        !devs_[(size_t) layer_dev_[il]].uma_direct && layer_pair_bytes[il] > 0) {
+                        const uint32_t need = n_exp_ - layer_vram_q[il];
+                        if (layer_ram_q[il] < need && ram_used_q + layer_pair_bytes[il] <= ram_exp_rem) {
+                            ++layer_ram_q[il];
+                            ram_used_q += layer_pair_bytes[il];
                         }
                     }
-                    if (mtp_is_moe && mtp_vram_q < n_exp_ && !devs_[0].uma_direct) {
-                        const uint32_t need = n_exp_ - mtp_vram_q;
-                        mtp_ram_q = (uint32_t) std::min<uint64_t>(need, base + (idx < extra ? 1ull : 0ull));
+                }
+                if (mtp_is_moe && mtp_vram_q < n_exp_ && !devs_[0].uma_direct && mtp_pair_bytes > 0) {
+                    const uint32_t need = n_exp_ - mtp_vram_q;
+                    if (mtp_ram_q < need && ram_used_q + mtp_pair_bytes <= ram_exp_rem) {
+                        ++mtp_ram_q;
+                        ram_used_q += mtp_pair_bytes;
                     }
                 }
             }
@@ -10504,13 +10571,13 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemset(d.d_exp_stats, 0, 4u * sizeof(uint64_t)));
                         allocs_.emplace_back((int) di_idx, reinterpret_cast<uint8_t *>(d.d_exp_stats));
                     }
-                    if (dev_has_hybrid[di_idx] && pair_bytes_mxfp4 > 0) {
+                    if (dev_has_hybrid[di_idx] && max_exp_pair_bytes > 0) {
                         cudaSetDevice(d.runtime);
-                        NCCK(cudaHostAlloc(&d.swap_tmp_up_h, up_st_mxfp4, cudaHostAllocPortable));
-                        NCCK(cudaHostAlloc(&d.swap_tmp_dn_h, dn_st_mxfp4, cudaHostAllocPortable));
+                        NCCK(cudaHostAlloc(&d.swap_tmp_up_h, max_exp_up_stride, cudaHostAllocPortable));
+                        NCCK(cudaHostAlloc(&d.swap_tmp_dn_h, max_exp_dn_stride, cudaHostAllocPortable));
                         host_pinned_allocs_.push_back(d.swap_tmp_up_h);
                         host_pinned_allocs_.push_back(d.swap_tmp_dn_h);
-                        ram_bytes_ += pair_bytes_mxfp4;
+                        ram_bytes_ += max_exp_pair_bytes;
                     }
                 }
             }
@@ -10533,8 +10600,8 @@ class cuda_backend final : public backend {
             }
             any_ssd_ = any_ssd;
             if (any_host_stage) {
-                const uint64_t up_st = row_bytes(T_MXFP4, L_) * (uint64_t) Fx_;
-                const uint64_t dn_st = row_bytes(T_MXFP4, Fx_) * (uint64_t) L_;
+                const uint64_t up_st = max_exp_up_stride;
+                const uint64_t dn_st = max_exp_dn_stride;
                 for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
                     bool dev_needs = false;
                     for (const auto & l : layers_) {
@@ -10770,8 +10837,17 @@ class cuda_backend final : public backend {
             !devs_[0].integrated && !devs_[0].uma_direct && (exp_ram_cnt > 0 || exp_ssd_cnt > 0)) {
             if (L_ > 0 && Fx_ > 0) {
                 DevCtx & d = devs_[0];
-                const uint64_t up_st = row_bytes(T_MXFP4, L_) * (uint64_t) Fx_;
-                const uint64_t dn_st = row_bytes(T_MXFP4, Fx_) * (uint64_t) L_;
+                uint64_t up_st = 0, dn_st = 0;
+                for (const auto & l : layers_) {
+                    if (l.ffn == ffn_kind::moe) {
+                        if (l.up_stride > up_st) { up_st = l.up_stride; }
+                        if (l.dn_stride > dn_st) { dn_st = l.dn_stride; }
+                    }
+                }
+                if (mtp_ && mtp_layer_.ffn == ffn_kind::moe) {
+                    if (mtp_layer_.up_stride > up_st) { up_st = mtp_layer_.up_stride; }
+                    if (mtp_layer_.dn_stride > dn_st) { dn_st = mtp_layer_.dn_stride; }
+                }
                 const int s = want_sdma_slots;
                 if (s > 0 && up_st > 0 && dn_st > 0) {
                     cudaSetDevice(d.runtime);
@@ -13373,6 +13449,11 @@ class cuda_backend final : public backend {
             if (n_in % 32) { throw error("MXFP4 matrix with n_in not a multiple of 32"); }
             gemv_mxfp4_kernel<<<blocks, 256, 0, st>>>(p, x, y, n_out, n_in);
             if (relu2) { clamped_relu2_kernel<<<grid_for(n_out, 256), 256, 0, st>>>(y, n_out, 16.0f); }
+        } else if (iq_gpu_is_iq_or_k(w.type) && ws != nullptr && (n_in % 256) == 0) {
+            if (!reuse_q) {
+                quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(x, n_in, ws->xq, ws->xd, n_in);
+            }
+            iq_gpu_launch_dense_dp4a(w.type, p, ws->xq, ws->xd, y, n_out, n_out, n_in, 1, relu2, st);
         } else {
             throw error("cuda backend: unsupported matrix weight type " + std::string(type_name(w.type)));
         }
@@ -13473,7 +13554,8 @@ class cuda_backend final : public backend {
             }
         }
         if (T > 8 && ws.blas && ws.w16 &&
-            ((w.type == T_Q8_0 && (n_in % 32) == 0) || w.type == T_BF16)) {
+            ((w.type == T_Q8_0 && (n_in % 32) == 0) || w.type == T_BF16 ||
+             (iq_gpu_is_iq_or_k(w.type) && (n_in % 256) == 0))) {
             const int max_rows = (int) (ws.w16_cap / (size_t) n_in);
             if (max_rows > 0) {
                 if (!reuse_q || ws.x16_src != x || ws.x16_T != T || ws.x16_n_in != n_in) {
@@ -13490,9 +13572,11 @@ class cuda_backend final : public backend {
                     if (w.type == T_Q8_0) {
                         dequant_q8_0_to_f16_kernel<<<grid_for((int) elems, 256), 256, 0, st>>>(
                             w.d, ws.w16, r0, chunk, n_in);
-                    } else {
+                    } else if (w.type == T_BF16) {
                         dequant_bf16_to_f16_kernel<<<grid_for((int) elems, 256), 256, 0, st>>>(
                             reinterpret_cast<const uint16_t *>(w.d), ws.w16, r0, chunk, n_in);
+                    } else {
+                        iq_gpu_dequant_to_f16(w.type, w.d, ws.w16, r0, chunk, n_in, 1.0f, st);
                     }
                     cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
                                  ws.w16, CUDA_R_16F, n_in, ws.x16, CUDA_R_16F, n_in, &beta,
@@ -13615,6 +13699,12 @@ class cuda_backend final : public backend {
                         }
                     }
                 }
+            } else if (iq_gpu_is_iq_or_k(w.type) && (n_in % 256) == 0) {
+                if (!reuse_q || t0 > 0) {
+                    quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) b, 1u), 32, 0, st>>>(
+                        xb, x_stride, ws.xq, ws.xd, n_in);
+                }
+                iq_gpu_launch_dense_dp4a(w.type, w.d, ws.xq, ws.xd, yb, y_stride, n_out, n_in, b, relu2, st);
             } else {
                 for (int t = 0; t < b; ++t) {
                     launch_gemv(w, xb + (size_t) t * x_stride, yb + (size_t) t * y_stride, -1, &ws, false, st, relu2);
@@ -13869,20 +13959,34 @@ class cuda_backend final : public backend {
                                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl);
             NCCK(cudaGetLastError());
 #if defined(MAYA_USE_HIP)
-            if (w.has_wmma && moe_wmma_enabled_ && (L_ % 32) == 0 && (Fx_ % 32) == 0) {
+            const bool up_wmma_ok = (up_m.type == T_MXFP4 || iq_gpu_wmma_supported(up_m.type));
+            const bool dn_wmma_ok = (dn_m.type == T_MXFP4 || iq_gpu_wmma_supported(dn_m.type));
+            if (w.has_wmma && moe_wmma_enabled_ && up_wmma_ok && dn_wmma_ok && (L_ % 256) == 0 && (Fx_ % 256) == 0) {
                 short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
-                moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) max_u, 1u), 128, 0, st>>>(
-                    up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_,
-                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, latent_d, latent_bf16, exp_up_bf16);
-                NCCK(cudaGetLastError());
-                if (T >= 128 && (Fx_ % 64) == 0) {
-                    moe_down_slot_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) max_u, 1u), 256, 0, st>>>(
-                        dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
-                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, wts_d, exp_up_bf16, w.buf_a);
+                if (up_m.type == T_MXFP4) {
+                    moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) max_u, 1u), 128, 0, st>>>(
+                        up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, latent_d, latent_bf16, exp_up_bf16);
+                    NCCK(cudaGetLastError());
                 } else {
-                    moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) max_u, 1u), 128, 0, st>>>(
-                        dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
-                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, wts_d, exp_up_bf16, w.buf_a);
+                    iq_gpu_launch_moe_up_grouped_wmma(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_, max_u,
+                                                      w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                                      latent_d, latent_bf16, exp_up_bf16, st);
+                }
+                if (dn_m.type == T_MXFP4) {
+                    if (T >= 128 && (Fx_ % 64) == 0) {
+                        moe_down_slot_mxfp4_grouped_wmma_64x32_k64_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) max_u, 1u), 256, 0, st>>>(
+                            dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, wts_d, exp_up_bf16, w.buf_a);
+                    } else {
+                        moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) max_u, 1u), 128, 0, st>>>(
+                            dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, wts_d, exp_up_bf16, w.buf_a);
+                    }
+                } else {
+                    iq_gpu_launch_moe_down_grouped_wmma(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_, max_u,
+                                                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                                        wts_d, exp_up_bf16, w.buf_a, st);
                 }
             } else
 #endif
@@ -13895,17 +13999,29 @@ class cuda_backend final : public backend {
 #else
                 const int grp_r = 8;
 #endif
-                moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
-                    up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_,
-                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.xq, w.xd, w.exp_up);
-                NCCK(cudaGetLastError());
+                if (up_m.type == T_MXFP4) {
+                    moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
+                        up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.xq, w.xd, w.exp_up);
+                    NCCK(cudaGetLastError());
+                } else {
+                    iq_gpu_launch_moe_up_grouped_dp4a(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_, max_u,
+                                                      w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                                      w.xq, w.xd, w.exp_up, false, st);
+                }
                 quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_pairs, 1u), 256, 0, st>>>(
                     w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, up_tbl ? ids_d : nullptr, up_tbl);
                 NCCK(cudaGetLastError());
-                moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
-                    dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
-                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, wts_d,
-                    w.xq, w.xd, w.buf_a);
+                if (dn_m.type == T_MXFP4) {
+                    moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
+                        dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, wts_d,
+                        w.xq, w.xd, w.buf_a);
+                } else {
+                    iq_gpu_launch_moe_down_grouped_dp4a(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_, max_u,
+                                                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                                        wts_d, w.xq, w.xd, w.buf_a, false, st);
+                }
             }
         } else {
             const dim3 up_grid((unsigned) grid_for((int) Fx_, 8), k_, (unsigned) T);
@@ -13913,10 +14029,16 @@ class cuda_backend final : public backend {
                 quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
                     latent_d, (int) L_, w.xq, w.xd, (int) L_);
                 NCCK(cudaGetLastError());
-                moe_up_mxfp4_dp4a_kernel<<<up_grid, 256, 0, st>>>(
-                    up_m.d, up_tbl, up_m.expert_stride,
-                    (int) L_, (int) Fx_, ids_d, (int) k_, w.xq, w.xd, w.exp_up);
+                if (up_m.type == T_MXFP4) {
+                    moe_up_mxfp4_dp4a_kernel<<<up_grid, 256, 0, st>>>(
+                        up_m.d, up_tbl, up_m.expert_stride,
+                        (int) L_, (int) Fx_, ids_d, (int) k_, w.xq, w.xd, w.exp_up);
+                } else {
+                    iq_gpu_launch_moe_up_dp4a(up_m.type, up_m.d, up_tbl, up_m.expert_stride,
+                                              (int) L_, (int) Fx_, ids_d, (int) k_, T, w.xq, w.xd, w.exp_up, st);
+                }
             } else {
+                if (up_m.type != T_MXFP4) { throw error("cuda backend: IQ/K experts require L divisible by 256"); }
                 moe_up_mxfp4_kernel<<<up_grid, 256, (size_t) L_ * sizeof(float), st>>>(
                     up_m.d, up_tbl, up_m.expert_stride,
                     (int) L_, (int) Fx_, ids_d, (int) k_, latent_d, w.exp_up);
@@ -13927,12 +14049,18 @@ class cuda_backend final : public backend {
                 quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) (T * (int) k_), 1u), 256, 0, st>>>(
                     w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, up_tbl ? ids_d : nullptr, up_tbl);
                 NCCK(cudaGetLastError());
-                const dim3 dn_grid((unsigned) grid_for((int) L_, 8), k_, (unsigned) T);
-                moe_down_slot_mxfp4_dp4a_kernel<<<dn_grid, 256, 0, st>>>(
-                    dn_m.d, dn_tbl, dn_m.expert_stride,
-                    (int) Fx_, (int) L_, ids_d, wts_d,
-                    (int) k_, w.xq, w.xd, w.buf_a);
+                if (dn_m.type == T_MXFP4) {
+                    const dim3 dn_grid((unsigned) grid_for((int) L_, 8), k_, (unsigned) T);
+                    moe_down_slot_mxfp4_dp4a_kernel<<<dn_grid, 256, 0, st>>>(
+                        dn_m.d, dn_tbl, dn_m.expert_stride,
+                        (int) Fx_, (int) L_, ids_d, wts_d,
+                        (int) k_, w.xq, w.xd, w.buf_a);
+                } else {
+                    iq_gpu_launch_moe_down_dp4a(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride,
+                                                (int) Fx_, (int) L_, ids_d, wts_d, (int) k_, T, w.xq, w.xd, w.buf_a, st);
+                }
             } else {
+                if (dn_m.type != T_MXFP4) { throw error("cuda backend: IQ/K experts require Fx divisible by 256"); }
                 const dim3 dn_grid((unsigned) grid_for((int) L_, 4), k_, (unsigned) T);
                 moe_down_slot_mxfp4_kernel<<<dn_grid, 128, 0, st>>>(
                     dn_m.d, dn_tbl, dn_m.expert_stride,
@@ -14038,8 +14166,10 @@ class cuda_backend final : public backend {
     }
 
     void dispatch_moe_router_and_helper(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st) {
-        if (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4) {
-            throw error("cuda backend: routed experts are expected to be MXFP4");
+        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+            throw error("cuda backend: unsupported routed expert type (" +
+                        std::string(type_name(l.ffn_up_exps.type)) + "/" +
+                        std::string(type_name(l.ffn_down_exps.type)) + ")");
         }
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
@@ -14235,8 +14365,10 @@ class cuda_backend final : public backend {
             return;
         }
         launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
-        if (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4) {
-            throw error("cuda backend: routed experts are expected to be MXFP4");
+        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+            throw error("cuda backend: unsupported routed expert type (" +
+                        std::string(type_name(l.ffn_up_exps.type)) + "/" +
+                        std::string(type_name(l.ffn_down_exps.type)) + ")");
         }
         if (n_exp_ <= 512) {
             router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
@@ -14903,15 +15035,23 @@ class cuda_backend final : public backend {
                                 const int32_t * pairs_d = d.d_wave_pairs[bank] + p0;
                                 prep_x_moe_up_f16_kernel<<<(unsigned) m, 256, 0, st>>>(
                                     w.latent, pairs_d, (int) k_, (int) L_, w.x16, w.x16_scale);
-                                dequant_mxfp4_to_f16_kernel<<<(unsigned) up_blks, 256, 0, st>>>(
-                                    up_ptr, w.w16, (int) Fx_, (int) L_, w_scale);
+                                if (l.ffn_up_exps.type == T_MXFP4) {
+                                    dequant_mxfp4_to_f16_kernel<<<(unsigned) up_blks, 256, 0, st>>>(
+                                        up_ptr, w.w16, (int) Fx_, (int) L_, w_scale);
+                                } else {
+                                    iq_gpu_dequant_to_f16(l.ffn_up_exps.type, up_ptr, w.w16, 0, (int) Fx_, (int) L_, w_scale, st);
+                                }
                                 cublasGemmEx(w.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) Fx_, m, (int) L_, &alpha_w,
                                              w.w16, CUDA_R_16F, (int) L_, w.x16, CUDA_R_16F, (int) L_, &beta0,
                                              w.exp_up, CUDA_R_32F, (int) Fx_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
                                 moe_up_scale_relu2_prep_f16_kernel<<<(unsigned) m, 256, 0, st>>>(
                                     w.exp_up, w.x16_scale, (int) Fx_, w.x16);
-                                dequant_mxfp4_to_f16_kernel<<<(unsigned) dn_blks, 256, 0, st>>>(
-                                    dn_ptr, w.w16, (int) L_, (int) Fx_, w_scale);
+                                if (l.ffn_down_exps.type == T_MXFP4) {
+                                    dequant_mxfp4_to_f16_kernel<<<(unsigned) dn_blks, 256, 0, st>>>(
+                                        dn_ptr, w.w16, (int) L_, (int) Fx_, w_scale);
+                                } else {
+                                    iq_gpu_dequant_to_f16(l.ffn_down_exps.type, dn_ptr, w.w16, 0, (int) L_, (int) Fx_, w_scale, st);
+                                }
                                 cublasGemmEx(w.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) L_, m, (int) Fx_, &alpha_w,
                                              w.w16, CUDA_R_16F, (int) Fx_, w.x16, CUDA_R_16F, (int) Fx_, &beta0,
                                              w.exp_up, CUDA_R_32F, (int) L_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
@@ -14922,16 +15062,30 @@ class cuda_backend final : public backend {
                         } else {
                             quant_x_q8_kernel<<<dim3((unsigned) (L_ >> 5), (unsigned) T, 1u), 32, 0, st>>>(
                                 w.latent, (int) L_, w.xq, w.xd, (int) L_);
-                            moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 8), (unsigned) w_u, 1u), 256, 0, st>>>(
-                                l.ffn_up_exps.d, use_up_tbl, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
-                                d.d_wave_uniq[bank], d.d_wave_off[bank], d.d_wave_pairs[bank], d.d_wave_nuniq[bank],
-                                w.xq, w.xd, w.exp_up, true);
+                            if (l.ffn_up_exps.type == T_MXFP4) {
+                                moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 8), (unsigned) w_u, 1u), 256, 0, st>>>(
+                                    l.ffn_up_exps.d, use_up_tbl, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                                    d.d_wave_uniq[bank], d.d_wave_off[bank], d.d_wave_pairs[bank], d.d_wave_nuniq[bank],
+                                    w.xq, w.xd, w.exp_up, true);
+                            } else {
+                                iq_gpu_launch_moe_up_grouped_dp4a(l.ffn_up_exps.type, l.ffn_up_exps.d, use_up_tbl, l.ffn_up_exps.expert_stride,
+                                                                  (int) L_, (int) Fx_, (int) k_, w_u,
+                                                                  d.d_wave_uniq[bank], d.d_wave_off[bank], d.d_wave_pairs[bank], d.d_wave_nuniq[bank],
+                                                                  w.xq, w.xd, w.exp_up, true, st);
+                            }
                             quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_wp, 1u), 256, 0, st>>>(
                                 w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_);
-                            moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 8), (unsigned) w_u, 1u), 256, 0, st>>>(
-                                l.ffn_down_exps.d, use_dn_tbl, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
-                                d.d_wave_uniq[bank], d.d_wave_off[bank], d.d_wave_pairs[bank], d.d_wave_nuniq[bank],
-                                w.router_wts, w.xq, w.xd, w.buf_a, true);
+                            if (l.ffn_down_exps.type == T_MXFP4) {
+                                moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 8), (unsigned) w_u, 1u), 256, 0, st>>>(
+                                    l.ffn_down_exps.d, use_dn_tbl, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
+                                    d.d_wave_uniq[bank], d.d_wave_off[bank], d.d_wave_pairs[bank], d.d_wave_nuniq[bank],
+                                    w.router_wts, w.xq, w.xd, w.buf_a, true);
+                            } else {
+                                iq_gpu_launch_moe_down_grouped_dp4a(l.ffn_down_exps.type, l.ffn_down_exps.d, use_dn_tbl, l.ffn_down_exps.expert_stride,
+                                                                    (int) Fx_, (int) L_, w_u,
+                                                                    d.d_wave_uniq[bank], d.d_wave_off[bank], d.d_wave_pairs[bank], d.d_wave_nuniq[bank],
+                                                                    w.router_wts, w.xq, w.xd, w.buf_a, true, st);
+                            }
                         }
                         NCCK(cudaGetLastError());
                         NCCK(cudaEventRecord(d.ev_comp_done[bank], st));
@@ -15003,11 +15157,18 @@ class cuda_backend final : public backend {
                         if ((L_ % 256) == 0) {
                             quant_x_q8_kernel<<<dim3((unsigned) (L_ >> 5), 1u, 1u), 32, 0, st>>>(
                                 w.latent + (size_t) t * L_, (int) L_, w.xq, w.xd, (int) L_);
-                            moe_up_mxfp4_dp4a_kernel<<<up_grid, 256, 0, st>>>(
-                                l.ffn_up_exps.d, use_up_tbl, l.ffn_up_exps.expert_stride,
-                                (int) L_, (int) Fx_, w.router_ids + (size_t) t * k_, (int) k_,
-                                w.xq, w.xd, w.exp_up + (size_t) t * k_ * Fx_);
+                            if (l.ffn_up_exps.type == T_MXFP4) {
+                                moe_up_mxfp4_dp4a_kernel<<<up_grid, 256, 0, st>>>(
+                                    l.ffn_up_exps.d, use_up_tbl, l.ffn_up_exps.expert_stride,
+                                    (int) L_, (int) Fx_, w.router_ids + (size_t) t * k_, (int) k_,
+                                    w.xq, w.xd, w.exp_up + (size_t) t * k_ * Fx_);
+                            } else {
+                                iq_gpu_launch_moe_up_dp4a(l.ffn_up_exps.type, l.ffn_up_exps.d, use_up_tbl, l.ffn_up_exps.expert_stride,
+                                                          (int) L_, (int) Fx_, w.router_ids + (size_t) t * k_, (int) k_, 1,
+                                                          w.xq, w.xd, w.exp_up + (size_t) t * k_ * Fx_, st);
+                            }
                         } else {
+                            if (l.ffn_up_exps.type != T_MXFP4) { throw error("cuda backend: IQ/K experts require L divisible by 256"); }
                             moe_up_mxfp4_kernel<<<up_grid, 256, (size_t) L_ * sizeof(float), st>>>(
                                 l.ffn_up_exps.d, use_up_tbl, l.ffn_up_exps.expert_stride,
                                 (int) L_, (int) Fx_, w.router_ids + (size_t) t * k_, (int) k_,
@@ -15016,13 +15177,21 @@ class cuda_backend final : public backend {
                         if ((Fx_ % 256) == 0) {
                             quant_x_q8_kernel<<<dim3((unsigned) (Fx_ >> 5), k_, 1u), 32, 0, st>>>(
                                 w.exp_up + (size_t) t * k_ * Fx_, (int) Fx_, w.xq, w.xd, (int) Fx_);
-                            const dim3 dn_grid((unsigned) grid_for((int) L_, 8), k_, 1u);
-                            moe_down_slot_mxfp4_dp4a_kernel<<<dn_grid, 256, 0, st>>>(
-                                l.ffn_down_exps.d, use_dn_tbl, l.ffn_down_exps.expert_stride,
-                                (int) Fx_, (int) L_, w.router_ids + (size_t) t * k_,
-                                w.router_wts + (size_t) t * k_, (int) k_,
-                                w.xq, w.xd, w.buf_a + (size_t) t * k_ * L_);
+                            if (l.ffn_down_exps.type == T_MXFP4) {
+                                const dim3 dn_grid((unsigned) grid_for((int) L_, 8), k_, 1u);
+                                moe_down_slot_mxfp4_dp4a_kernel<<<dn_grid, 256, 0, st>>>(
+                                    l.ffn_down_exps.d, use_dn_tbl, l.ffn_down_exps.expert_stride,
+                                    (int) Fx_, (int) L_, w.router_ids + (size_t) t * k_,
+                                    w.router_wts + (size_t) t * k_, (int) k_,
+                                    w.xq, w.xd, w.buf_a + (size_t) t * k_ * L_);
+                            } else {
+                                iq_gpu_launch_moe_down_dp4a(l.ffn_down_exps.type, l.ffn_down_exps.d, use_dn_tbl, l.ffn_down_exps.expert_stride,
+                                                            (int) Fx_, (int) L_, w.router_ids + (size_t) t * k_,
+                                                            w.router_wts + (size_t) t * k_, (int) k_, 1,
+                                                            w.xq, w.xd, w.buf_a + (size_t) t * k_ * L_, st);
+                            }
                         } else {
+                            if (l.ffn_down_exps.type != T_MXFP4) { throw error("cuda backend: IQ/K experts require Fx divisible by 256"); }
                             const dim3 dn_grid((unsigned) grid_for((int) L_, 4), k_, 1u);
                             moe_down_slot_mxfp4_kernel<<<dn_grid, 128, 0, st>>>(
                                 l.ffn_down_exps.d, use_dn_tbl, l.ffn_down_exps.expert_stride,
@@ -15197,15 +15366,29 @@ class cuda_backend final : public backend {
                         NCCK(cudaEventRecord(d.ev_vram_meta_done, st));
                         d.sdma_vram_meta_used = true;
                     }
-                    moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) w_u, 1u), 256, 0, st>>>(
-                        l.ffn_up_exps.d, up_tbl_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
-                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.lat_xq, w.lat_xd, w.exp_up);
+                    if (l.ffn_up_exps.type == T_MXFP4) {
+                        moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) w_u, 1u), 256, 0, st>>>(
+                            l.ffn_up_exps.d, up_tbl_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.lat_xq, w.lat_xd, w.exp_up);
+                    } else {
+                        iq_gpu_launch_moe_up_grouped_dp4a(l.ffn_up_exps.type, l.ffn_up_exps.d, up_tbl_d, l.ffn_up_exps.expert_stride,
+                                                          (int) L_, (int) Fx_, (int) k_, w_u,
+                                                          w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                                          w.lat_xq, w.lat_xd, w.exp_up, false, st);
+                    }
                     quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_wp, 1u), 256, 0, st>>>(
                         w.exp_up, (int) Fx_, w.moe_sorted_pairs, n_wp, w.xq, w.xd, (int) Fx_);
-                    moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) w_u, 1u), 256, 0, st>>>(
-                        l.ffn_down_exps.d, dn_tbl_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
-                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
-                        w.xq, w.xd, w.buf_a);
+                    if (l.ffn_down_exps.type == T_MXFP4) {
+                        moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) w_u, 1u), 256, 0, st>>>(
+                            l.ffn_down_exps.d, dn_tbl_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                            w.xq, w.xd, w.buf_a);
+                    } else {
+                        iq_gpu_launch_moe_down_grouped_dp4a(l.ffn_down_exps.type, l.ffn_down_exps.d, dn_tbl_d, l.ffn_down_exps.expert_stride,
+                                                            (int) Fx_, (int) L_, w_u,
+                                                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                                            w.router_wts, w.xq, w.xd, w.buf_a, false, st);
+                    }
                     NCCK(cudaGetLastError());
                     if (comp_buf >= 0) {
                         NCCK(cudaEventRecord(d.ev_comp_done[comp_buf], st));
@@ -15583,6 +15766,8 @@ class cuda_backend final : public backend {
                 }
                 if (mtp_token_embd_.type == T_Q8_0) {
                     embed_row_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, st0>>>(row_d, w.x + (size_t) t * E_, (int) E_);
+                } else if (mtp_token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_q6_k(row_d, w.x + (size_t) t * E_, (int) E_, 1, st0);
                 } else if (mtp_token_embd_.type == T_BF16) {
                     const uint16_t * row = reinterpret_cast<const uint16_t *>(row_d);
                     embed_row_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, w.x + (size_t) t * E_, (int) E_);
@@ -15845,8 +16030,15 @@ class cuda_backend final : public backend {
         }
         NCCK(cudaGetLastError());
         launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
+        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+            throw error("cuda backend: unsupported routed expert type in TP (" +
+                        std::string(type_name(l.ffn_up_exps.type)) + "/" +
+                        std::string(type_name(l.ffn_down_exps.type)) + ")");
+        }
+        const bool tp_any_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
+        const bool tp_dim_ok = tp_any_iq ? ((L_ % 256) == 0 && (fx_loc % 256) == 0) : ((L_ % 32) == 0 && (fx_loc % 32) == 0);
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-        if (w.has_wmma && T >= 32 && (L_ % 32) == 0 && (fx_loc % 32) == 0 && n_exp_ <= 512) {
+        if (w.has_wmma && T >= 32 && tp_dim_ok && n_exp_ <= 512) {
             const int n_pairs = T * (int) k_;
             const int max_u   = std::min<int>((int) n_exp_, n_pairs);
             moe_group_kernel<<<1, 256, 0, st>>>(w.router_ids, n_pairs, (int) n_exp_,
@@ -15855,14 +16047,30 @@ class cuda_backend final : public backend {
             prep_x_f16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
             NCCK(cudaGetLastError());
             __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
-            moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) fx_loc, 64), (unsigned) max_u, 1u), 256, 0, st>>>(
-                l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride, (int) L_, (int) fx_loc, (int) k_,
-                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.x16, w.x16_scale, exp_up_h);
-            NCCK(cudaGetLastError());
-            moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) max_u, 1u), 256, 0, st>>>(
-                l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride, (int) fx_loc, (int) L_,
-                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
-                exp_up_h, w.buf_a);
+            if (l.ffn_up_exps.type == T_MXFP4) {
+                moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) fx_loc, 64), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride, (int) L_, (int) fx_loc, (int) k_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.x16, w.x16_scale, exp_up_h);
+                NCCK(cudaGetLastError());
+            } else {
+                iq_gpu_launch_moe_up_grouped_cuda_wmma(
+                    l.ffn_up_exps.type, l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride,
+                    (int) L_, (int) fx_loc, (int) k_, max_u,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                    w.x16, w.x16_scale, exp_up_h, st);
+            }
+            if (l.ffn_down_exps.type == T_MXFP4) {
+                moe_down_slot_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) L_, 64), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride, (int) fx_loc, (int) L_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                    exp_up_h, w.buf_a);
+            } else {
+                iq_gpu_launch_moe_down_grouped_cuda_wmma(
+                    l.ffn_down_exps.type, l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride,
+                    (int) fx_loc, (int) L_, max_u,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                    exp_up_h, w.buf_a, st);
+            }
         } else
 #endif
         if (T >= 3 && (!w.has_wmma || T <= 32 ||
@@ -15871,7 +16079,7 @@ class cuda_backend final : public backend {
 #else
                        false
 #endif
-                       ) && (L_ % 32) == 0 && (fx_loc % 32) == 0 && n_exp_ <= 512) {
+                       ) && tp_dim_ok && n_exp_ <= 512) {
             const int n_pairs = T * (int) k_;
             const int max_u   = std::min<int>((int) n_exp_, n_pairs);
             moe_group_kernel<<<1, 256, 0, st>>>(w.router_ids, n_pairs, (int) n_exp_,
@@ -15885,27 +16093,47 @@ class cuda_backend final : public backend {
 #else
             const int grp_r = 8;
 #endif
-            moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) fx_loc, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
-                l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride, (int) L_, (int) fx_loc, (int) k_,
-                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.xq, w.xd, w.exp_up);
-            NCCK(cudaGetLastError());
+            if (l.ffn_up_exps.type == T_MXFP4) {
+                moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) fx_loc, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride, (int) L_, (int) fx_loc, (int) k_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.xq, w.xd, w.exp_up);
+                NCCK(cudaGetLastError());
+            } else {
+                iq_gpu_launch_moe_up_grouped_dp4a(l.ffn_up_exps.type, l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride,
+                                                  (int) L_, (int) fx_loc, (int) k_, max_u,
+                                                  w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                                  w.xq, w.xd, w.exp_up, false, st);
+            }
             quant_x_q8_kernel<<<dim3((unsigned) (fx_loc >> 5), (unsigned) n_pairs, 1u), 32, 0, st>>>(
                 w.exp_up, (int) fx_loc, w.xq, w.xd, (int) fx_loc);
             NCCK(cudaGetLastError());
-            moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
-                l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride, (int) fx_loc, (int) L_,
-                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
-                w.xq, w.xd, w.buf_a);
+            if (l.ffn_down_exps.type == T_MXFP4) {
+                moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride, (int) fx_loc, (int) L_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                    w.xq, w.xd, w.buf_a);
+            } else {
+                iq_gpu_launch_moe_down_grouped_dp4a(l.ffn_down_exps.type, l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride,
+                                                    (int) fx_loc, (int) L_, max_u,
+                                                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                                    w.router_wts, w.xq, w.xd, w.buf_a, false, st);
+            }
         } else {
             const dim3 up_grid((unsigned) grid_for((int) fx_loc, 8), k_, (unsigned) T);
             if (T <= 32 && (L_ % 32) == 0) {
                 quant_x_q8_kernel<<<dim3((unsigned) (L_ >> 5), (unsigned) T, 1u), 32, 0, st>>>(
                     w.latent, (int) L_, w.xq, w.xd, (int) L_);
                 NCCK(cudaGetLastError());
-                moe_up_mxfp4_dp4a_kernel<<<up_grid, 256, 0, st>>>(
-                    l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride,
-                    (int) L_, (int) fx_loc, w.router_ids, (int) k_, w.xq, w.xd, w.exp_up);
+                if (l.ffn_up_exps.type == T_MXFP4) {
+                    moe_up_mxfp4_dp4a_kernel<<<up_grid, 256, 0, st>>>(
+                        l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride,
+                        (int) L_, (int) fx_loc, w.router_ids, (int) k_, w.xq, w.xd, w.exp_up);
+                } else {
+                    iq_gpu_launch_moe_up_dp4a(l.ffn_up_exps.type, l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride,
+                                              (int) L_, (int) fx_loc, w.router_ids, (int) k_, T, w.xq, w.xd, w.exp_up, st);
+                }
             } else {
+                if (l.ffn_up_exps.type != T_MXFP4) { throw error("cuda backend: IQ/K experts require L divisible by 256"); }
                 moe_up_mxfp4_kernel<<<up_grid, 256, (size_t) L_ * sizeof(float), st>>>(
                     l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride,
                     (int) L_, (int) fx_loc, w.router_ids, (int) k_, w.latent, w.exp_up);
@@ -15915,12 +16143,19 @@ class cuda_backend final : public backend {
                 quant_x_q8_kernel<<<dim3((unsigned) (fx_loc >> 5), (unsigned) (T * (int) k_), 1u), 32, 0, st>>>(
                     w.exp_up, (int) fx_loc, w.xq, w.xd, (int) fx_loc);
                 NCCK(cudaGetLastError());
-                const dim3 dn_grid((unsigned) grid_for((int) L_, 8), k_, (unsigned) T);
-                moe_down_slot_mxfp4_dp4a_kernel<<<dn_grid, 256, 0, st>>>(
-                    l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride,
-                    (int) fx_loc, (int) L_, w.router_ids, w.router_wts,
-                    (int) k_, w.xq, w.xd, w.buf_a);
+                if (l.ffn_down_exps.type == T_MXFP4) {
+                    const dim3 dn_grid((unsigned) grid_for((int) L_, 8), k_, (unsigned) T);
+                    moe_down_slot_mxfp4_dp4a_kernel<<<dn_grid, 256, 0, st>>>(
+                        l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride,
+                        (int) fx_loc, (int) L_, w.router_ids, w.router_wts,
+                        (int) k_, w.xq, w.xd, w.buf_a);
+                } else {
+                    iq_gpu_launch_moe_down_dp4a(l.ffn_down_exps.type, l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride,
+                                                (int) fx_loc, (int) L_, w.router_ids, w.router_wts, (int) k_, T,
+                                                w.xq, w.xd, w.buf_a, st);
+                }
             } else {
+                if (l.ffn_down_exps.type != T_MXFP4) { throw error("cuda backend: IQ/K experts require fx_loc divisible by 256"); }
                 const dim3 dn_grid((unsigned) grid_for((int) L_, 4), k_, (unsigned) T);
                 moe_down_slot_mxfp4_kernel<<<dn_grid, 128, 0, st>>>(
                     l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride,
@@ -15959,6 +16194,8 @@ class cuda_backend final : public backend {
                 if (mtp_token_embd_.type == T_Q8_0) {
                     embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         mtp_token_embd_.d, mtp_token_embd_.rb, d0.ws.d_tokens, d0.ws.x, (int) E_, 1);
+                } else if (mtp_token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_tokens_q6_k(mtp_token_embd_.d, mtp_token_embd_.rb, d0.ws.d_tokens, d0.ws.x, (int) E_, 1, T, d0.stream);
                 } else if (mtp_token_embd_.type == T_BF16) {
                     embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         reinterpret_cast<const uint16_t *>(mtp_token_embd_.d), mtp_token_embd_.rb, d0.ws.d_tokens,
@@ -15991,6 +16228,9 @@ class cuda_backend final : public backend {
                     if (mtp_token_embd_.type == T_Q8_0) {
                         embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                             mtp_token_embd_.d, mtp_token_embd_.rb, d0.ws.d_tokens, d0.ws.x, (int) E_, 1);
+                    } else if (mtp_token_embd_.type == T_Q6_K) {
+                        iq_gpu_launch_embed_tokens_q6_k(mtp_token_embd_.d, mtp_token_embd_.rb, d0.ws.d_tokens,
+                                                        d0.ws.x, (int) E_, 1, T, d0.stream);
                     } else if (mtp_token_embd_.type == T_BF16) {
                         embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                             reinterpret_cast<const uint16_t *>(mtp_token_embd_.d), mtp_token_embd_.rb, d0.ws.d_tokens,
@@ -17088,6 +17328,8 @@ class cuda_backend final : public backend {
                         if (token_embd_.type == T_Q8_0) {
                             embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d.stream>>>(
                                 token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                        } else if (token_embd_.type == T_Q6_K) {
+                            iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_, T, d.stream);
                         } else if (token_embd_.type == T_BF16) {
                             embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
                                 reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
@@ -17175,6 +17417,8 @@ class cuda_backend final : public backend {
                         }
                         if (token_embd_.type == T_Q8_0) {
                             embed_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, st0>>>(row_d, dst, (int) E_, (int) S_);
+                        } else if (token_embd_.type == T_Q6_K) {
+                            iq_gpu_launch_embed_q6_k(row_d, dst, (int) E_, (int) S_, st0);
                         } else if (token_embd_.type == T_BF16) {
                             const uint16_t * row = reinterpret_cast<const uint16_t *>(row_d);
                             embed_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, dst, (int) E_, (int) S_);
