@@ -3199,6 +3199,21 @@ overlap; default on. `HY4_HS_PP_BIG=1` lets the half-chunk ping-pong prompt path
 `hs_peer_prompt_experts`; default off. The default without `HY4_HS_HOST` is the unchanged all-in-VRAM helper split; the
 legacy `--peer` path remains available as a separate mode when configured.
 
+`HY4_HS_STAGE_STATIC=1` (opt-in, default off) makes helper-host PP ping-pong prompt chunks build one static host-expert
+list per layer from the synchronized slot tables, stage the layer's host weights once per prompt chunk into
+`gp.stage`, and reuse them across both ping-pong halves instead of re-copying the same experts for each half; only that
+PP path uses the static list, while non-PP prompts and token windows keep the original path (the STAGE slot capacity
+still sizes their staging buffer). `HY4_HS_STAGE_SLOTS=N` changes the helper-host stage capacity only when
+`HY4_HS_STAGE_STATIC=1` (default 160, clamped 16..256); with static off the old `kStage`/TP capacity is unchanged.
+The host metadata (`src`/`dst`/`map`/`nf`) uses per-layer pinned host buffers plus per-layer device copies, and a pair
+of peer-GPU events orders the first fetch, the stage use, and the next layer's prefetch; the static path drains both
+peer streams on normal/early exit. If a chunk's host-expert count exceeds the stage capacity (or a helper layer lacks
+its host metadata), that chunk falls back to the old path without an extra INFO line. The default static-off path is
+unchanged byte for byte. With the helper-host model, long 128K prompts also benefit from raising `--kv-resident` from
+65536 to 131072 so the indexed layers' KV ring stays in VRAM instead of falling into wrapped host reads; this costs KV
+ring VRAM (and reduces lead hot-expert slots), so measure the plan's `INFO helper split` and `INFO kv_streaming` lines
+before using it at other context sizes. The legacy `--peer` path remains available as a separate mode when configured.
+
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
 Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model):

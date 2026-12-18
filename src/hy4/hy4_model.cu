@@ -673,6 +673,15 @@ struct Model::Impl {
     bool hs_peer_all = false;
     bool hs_host = false;                 // helper split: host pinned expert pool + GPU fetch for cold experts
     int hs_peer_slots = 0;                // helper split host mode: peer VRAM expert slots per MoE layer
+    int hs_stage_slots = 0;               // helper split host mode: prompt stage capacity (HY4_HS_STAGE_STATIC/SLOTS)
+    bool hs_static_ok = false;            // current prompt chunk's static host list fits the stage (per chunk)
+    unsigned long long *hs_meta_src_h = nullptr, *hs_meta_dst_h = nullptr;   // pinned host metadata [n_layer][n_expert]
+    int* hs_meta_map_h = nullptr;
+    unsigned* hs_meta_nf_h = nullptr;
+    unsigned long long *hs_meta_src_d = nullptr, *hs_meta_dst_d = nullptr;   // device metadata [n_layer][n_expert]
+    int* hs_meta_map_d = nullptr;
+    unsigned* hs_meta_nf_d = nullptr;
+    cudaEvent_t hs_stage_fetch_ev = nullptr, hs_stage_done = nullptr;        // peer prompt stage events (static path)
     std::vector<Layer> HSL;              // [g.n_layer], expert-only layers on G[hs_peer]
     float* hs_req_tok = nullptr;         // mapped pinned [g.n_layer * W * (n_lat + 32)] (decode + HY4_HOT routes)
     float* hs_req_p = nullptr;           // mapped pinned [Tc * (n_lat + 32)] (prompt chunk request)
@@ -2052,8 +2061,14 @@ struct Model::Impl {
                 for (int k = 0; k < 3; ++k)
                     if (hs_pev[i][k]) cudaEventDestroy(hs_pev[i][k]);
         }
+        if (hs_on && hs_peer >= 0 && (hs_stage_fetch_ev || hs_stage_done)) {
+            cudaSetDevice(G[(size_t) hs_peer].dev);
+            if (hs_stage_fetch_ev) cudaEventDestroy(hs_stage_fetch_ev);
+            if (hs_stage_done) cudaEventDestroy(hs_stage_done);
+        }
         for (void* p : {(void*) hs_req_tok, (void*) hs_req_p, (void*) hs_y, (void*) hs_freq, (void*) hs_fack,
-                        (void*) hs_swap})
+                        (void*) hs_swap, (void*) hs_meta_src_h, (void*) hs_meta_dst_h, (void*) hs_meta_map_h,
+                        (void*) hs_meta_nf_h})
             if (p) cudaFreeHost(p);
         crew.reset();
         summer.reset();
@@ -2713,7 +2728,10 @@ struct Model::Impl {
         static const int cap = hy4::parse_tp_stage_slots(std::getenv("HY4_TP_STAGE_SLOTS"), kStage);
         return cap;
     }
-    int stage_slots() const { return hy4::tp_stage_slots_for_group(G.size(), tp_stage_cap(), kStage, ps_want ? kPs : 0); }
+    int stage_slots() const {
+        if (hs_on && hs_host && hs_stage_slots > 0) return hs_stage_slots;
+        return hy4::tp_stage_slots_for_group(G.size(), tp_stage_cap(), kStage, ps_want ? kPs : 0);
+    }
     // tensor parallel with the CPU lane: a prompt chunk of this many rows or more has every member send its share of
     // the experts no member holds to its own GPU (kShareThreads copy a member's pass into its bounce); a shorter one
     // is member 0's alone, the CPU lane or its GPU as on the layer split
@@ -3684,6 +3702,8 @@ struct Model::Impl {
         (void) err;
         hs_host = false;
         hs_peer_slots = 0;
+        hs_stage_slots = 0;
+        hs_static_ok = false;
         const int lead = main_gi;
         int peer = -1;
         for (int i = 0; i < (int) devs.size(); ++i)
@@ -3814,7 +3834,8 @@ struct Model::Impl {
             double max_eb = 0.0;
             for (int il = g.n_dense_lead; il < g.n_layer; ++il)
                 max_eb = std::max(max_eb, (double) expert_bytes(il));
-            const double stage_keep = max_eb * (double) stage_slots();
+            const int h_stage_slots = hs_stage_static_env() ? hs_stage_slots_env() : stage_slots();
+            const double stage_keep = max_eb * (double) h_stage_slots;
             const double peer_avail = std::max(0.0, peer_free - hs_keep - stage_keep);
             int n_ps = (int) std::floor(peer_avail / std::max(1.0, sum_eb));
             if (n_ps == 0 && peer_free < hs_keep + stage_keep + sum_eb) {
@@ -3838,6 +3859,15 @@ struct Model::Impl {
             }
             hs_host = true;
             hs_peer_slots = n_ps;
+            hs_stage_slots = h_stage_slots;
+            if (hs_stage_static_env()) {
+                char sb[320];
+                std::snprintf(sb, sizeof sb,
+                              "INFO helper split host: prompt stage static reuse on (%d slots, HY4_HS_STAGE_STATIC=1); "
+                              "host experts per layer are staged once per prompt chunk for both ping-pong halves",
+                              hs_stage_slots);
+                info.push_back(sb);
+            }
         }
         if (auto_sub && vis_lend_on) vis_lend = (double) arena_bytes();
         if (pick_fmt == kv::KvFmt::Q8 && kv_fmt != kv::KvFmt::Q8) {
@@ -5148,6 +5178,22 @@ struct Model::Impl {
         for (int il = g.n_dense_lead; il < g.n_layer; ++il) hs_blob = std::max(hs_blob, L[(size_t) il].blob);
         if (hot.on && hs_blob > 0) CK(cudaMallocHost(&hs_swap, hs_blob * 32));
         hs_crew = std::make_unique<Crew>(1, 0.025);
+        if (hs_host && hs_stage_static_env()) {
+            const size_t ne = (size_t) g.n_expert;
+            const size_t nl = (size_t) g.n_layer;
+            CK(cudaHostAlloc(&hs_meta_src_h, sizeof(unsigned long long) * nl * ne, cudaHostAllocPortable));
+            CK(cudaHostAlloc(&hs_meta_dst_h, sizeof(unsigned long long) * nl * ne, cudaHostAllocPortable));
+            CK(cudaHostAlloc(&hs_meta_map_h, sizeof(int) * nl * ne, cudaHostAllocPortable));
+            CK(cudaHostAlloc(&hs_meta_nf_h, sizeof(unsigned) * nl, cudaHostAllocPortable));
+            std::memset(hs_meta_map_h, 0xff, sizeof(int) * nl * ne);
+            Gpu& pg = G[(size_t) hs_peer];
+            CK(cudaSetDevice(pg.dev));
+            if (!pg.alloc(hs_meta_src_d, nl * ne, err) || !pg.alloc(hs_meta_dst_d, nl * ne, err) ||
+                !pg.alloc(hs_meta_map_d, nl * ne, err) || !pg.alloc(hs_meta_nf_d, nl, err))
+                return false;
+            CK(cudaEventCreateWithFlags(&hs_stage_fetch_ev, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&hs_stage_done, cudaEventDisableTiming));
+        }
         if (hs_prof && g.n_layer <= 44) {
             CK(cudaSetDevice(G[(size_t) hs_lead].dev));
             for (int i = 0; i < g.n_layer; ++i)
@@ -5488,6 +5534,19 @@ struct Model::Impl {
     static bool hs_helper_scratch_env() {
         const char* v = std::getenv("HY4_HS_HELPER_SCRATCH");
         return v != nullptr && *v && std::atoi(v) != 0;
+    }
+    // (opt-in: HY4_HS_STAGE_STATIC=1; helper host prompt chunks keep one static host list per layer and reuse the
+    //  staged weights across the two ping-pong halves; HY4_HS_STAGE_SLOTS raises the helper host stage capacity past
+    //  kStage when needed, e.g. 160 for 130 host experts)
+    static bool hs_stage_static_env() {
+        const char* v = std::getenv("HY4_HS_STAGE_STATIC");
+        return v != nullptr && *v && std::atoi(v) != 0;
+    }
+    static int hs_stage_slots_env() {
+        const char* v = std::getenv("HY4_HS_STAGE_SLOTS");
+        int n = (v && *v) ? std::atoi(v) : (hs_stage_static_env() ? 160 : kStage);
+        if (n <= 0) n = hs_stage_static_env() ? 160 : kStage;
+        return std::max(16, std::min(256, n));
     }
 
     bool load(const Options& opt, std::string& err) {
@@ -9037,7 +9096,7 @@ struct Model::Impl {
                 return false;
             s.stage = gp.stage;
             s.n_stage = std::min(kStage, W * 16);
-            if (hs_host_fetch) s.n_stage = std::min(s.n_stage, stage_slots());
+            if (hs_host_fetch) s.n_stage = std::min(hs_stage_slots > 0 ? hs_stage_slots : stage_slots(), W * 16);
             fx.n_stage = s.n_stage;
             CK(cudaMemset(s.stats, 0, sizeof(unsigned long long) * 16));
             gp.fxa[0].stats = gp.fxa[1].stats = s.stats + 8;
@@ -11863,6 +11922,27 @@ struct Model::Impl {
             ps.chunk = false;
         }
         if (T > W && !fetch_sync_slots(err)) return false;   // (the GPU fetch's cache moved slots: the prompt path reads the host's tables)
+        hs_static_ok = false;
+        if (T > W && hs_on && hs_host && hs_stage_static_env() && hs_meta_src_h != nullptr && !o.trial) {
+            bool ok = true;
+            const int cap = hs_stage_slots > 0 ? hs_stage_slots : stage_slots();
+            for (int il = g.n_dense_lead; il < g.n_layer && ok; ++il) {
+                const Layer& pl = HSL[(size_t) il];
+                if (!pl.fx_on) {
+                    ok = false;
+                    break;
+                }
+                if ((size_t) il >= fx.hptr_h.size() || fx.hptr_h[(size_t) il].size() < (size_t) g.n_expert) {
+                    ok = false;
+                    break;
+                }
+                int n = 0;
+                for (int e = 0; e < g.n_expert; ++e)
+                    if (L[(size_t) il].slot_of[(size_t) e] < 0 && pl.slot_of[(size_t) e] < 0) ++n;
+                if (n > cap) ok = false;
+            }
+            hs_static_ok = ok;
+        }
         // the embeddings, every stream a copy
         for (int t = 0; t < T; ++t) {
             const int id = ids[t];
@@ -12117,8 +12197,78 @@ struct Model::Impl {
         Gpu& gp = G[(size_t) hs_peer];
         CK(cudaSetDevice(gp.dev));
         const int lat = g.n_lat, nu = g.n_used;
+        const size_t ne = (size_t) g.n_expert;
+        const bool use_static = hs_host && hs_static_ok && hs_meta_src_h != nullptr && hs_stage_static_env();
+        // (the static path's normal/early exits drain the peer streams before a later request can reuse the metadata
+        //  or stage buffers; the old path keeps its original return behaviour)
+        struct HsPeerDrain {
+            Gpu& gp;
+            bool enabled;
+            ~HsPeerDrain() {
+                if (!enabled) return;
+                cudaSetDevice(gp.dev);
+                gp.lat16_cur = nullptr;
+                if (gp.fxst) cudaStreamSynchronize(gp.fxst);
+                if (gp.s) cudaStreamSynchronize(gp.s);
+            }
+        } hs_peer_drain{gp, use_static};
+        const bool prefetch_on = [] {
+            const char* e = std::getenv("HY4_HS_PROMPT_PREFETCH");
+            return !e || !*e || std::atoi(e) != 0;
+        }();
+        bool stage_in_use = false;
         for (int il = g.n_dense_lead; il < g.n_layer; ++il) {
+            if (hs_abort.load(std::memory_order_relaxed)) {
+                err = "stopped";
+                return false;
+            }
             Layer& pl = HSL[(size_t) il];
+            int hc = 0;
+            const int* map_d = nullptr;
+            unsigned long long *src_d = nullptr, *dst_d = nullptr;
+            unsigned* nf_d = nullptr;
+            if (use_static) {
+                const Layer& ll = L[(size_t) il];
+                const size_t off = (size_t) il * ne;
+                unsigned long long* sh = hs_meta_src_h + off;
+                unsigned long long* dh = hs_meta_dst_h + off;
+                int* mh = hs_meta_map_h + off;
+                unsigned* nfh = hs_meta_nf_h + il;
+                map_d = hs_meta_map_d + off;
+                src_d = hs_meta_src_d + off;
+                dst_d = hs_meta_dst_d + off;
+                nf_d = hs_meta_nf_d + il;
+                for (size_t e = 0; e < ne; ++e) mh[e] = -1;
+                int n = 0;
+                for (int e = 0; e < g.n_expert; ++e) {
+                    if (ll.slot_of[(size_t) e] >= 0 || pl.slot_of[(size_t) e] >= 0) continue;
+                    if ((size_t) il >= fx.hptr_h.size() || fx.hptr_h[(size_t) il].size() <= (size_t) e) {
+                        err = "helper split host: prompt host metadata missing at layer " + std::to_string(il);
+                        return false;
+                    }
+                    sh[n] = fx.hptr_h[(size_t) il][(size_t) e];
+                    dh[n] = (unsigned long long) (gp.stage + (size_t) n * pl.blob);
+                    mh[(size_t) e] = n;
+                    ++n;
+                }
+                *nfh = (unsigned) n;
+                hc = n;
+                if (hc > 0 && prefetch_on) {
+                    if (stage_in_use) CK(cudaStreamWaitEvent(gp.fxst, hs_stage_done, 0));
+                    CK(cudaMemcpyAsync(src_d, sh, sizeof(unsigned long long) * (size_t) hc, cudaMemcpyHostToDevice,
+                                       gp.fxst));
+                    CK(cudaMemcpyAsync(dst_d, dh, sizeof(unsigned long long) * (size_t) hc, cudaMemcpyHostToDevice,
+                                       gp.fxst));
+                    CK(cudaMemcpyAsync(nf_d, nfh, sizeof(unsigned), cudaMemcpyHostToDevice, gp.fxst));
+                    CK(cudaMemcpyAsync(hs_meta_map_d + off, mh, sizeof(int) * ne, cudaMemcpyHostToDevice, gp.fxst));
+                    k::FetchScratch fs = gp.fxs;
+                    fs.src = src_d;
+                    fs.dst = dst_d;
+                    fs.nf = nf_d;
+                    k::fetch_copy(fs, pl.blob, fx.blocks, gp.fxst);
+                    CK(cudaEventRecord(hs_stage_fetch_ev, gp.fxst));
+                }
+            }
             for (int h = 0; h < 2; ++h) {
                 if (hs_abort.load(std::memory_order_relaxed)) {
                     err = "stopped";
@@ -12150,9 +12300,53 @@ struct Model::Impl {
                         gp.lat16_cur = gp.lat16;
                     }
                 }
-                if (!hs_peer_prompt_experts(pl, gp, Th, err)) {
-                    gp.lat16_cur = nullptr;
-                    return false;
+                if (!use_static) {
+                    if (!hs_peer_prompt_experts(pl, gp, Th, err)) {
+                        gp.lat16_cur = nullptr;
+                        return false;
+                    }
+                } else {
+                    bool have = false;
+                    if (pl.n_res > 0) {
+                        if (!experts_sets(pl, gp, Th, err, pl.slot_d, nullptr, pl.n_res, false)) {
+                            gp.lat16_cur = nullptr;
+                            return false;
+                        }
+                        have = true;
+                    }
+                    if (hc > 0) {
+                        const size_t off = (size_t) il * ne;
+                        if (h == 0 && prefetch_on) CK(cudaStreamWaitEvent(gp.s, hs_stage_fetch_ev, 0));
+                        if (h == 0 && !prefetch_on) {
+                            CK(cudaMemcpyAsync(src_d, hs_meta_src_h + off, sizeof(unsigned long long) * (size_t) hc,
+                                               cudaMemcpyHostToDevice, gp.s));
+                            CK(cudaMemcpyAsync(dst_d, hs_meta_dst_h + off, sizeof(unsigned long long) * (size_t) hc,
+                                               cudaMemcpyHostToDevice, gp.s));
+                            CK(cudaMemcpyAsync(nf_d, hs_meta_nf_h + il, sizeof(unsigned), cudaMemcpyHostToDevice, gp.s));
+                            CK(cudaMemcpyAsync(hs_meta_map_d + off, hs_meta_map_h + off, sizeof(int) * ne,
+                                               cudaMemcpyHostToDevice, gp.s));
+                            k::FetchScratch fs = gp.fxs;
+                            fs.src = src_d;
+                            fs.dst = dst_d;
+                            fs.nf = nf_d;
+                            k::fetch_copy(fs, pl.blob, fx.blocks, gp.s);
+                        }
+                        if (!experts_sets(pl, gp, Th, err, map_d, gp.stage, hc, have)) {
+                            gp.lat16_cur = nullptr;
+                            return false;
+                        }
+                        have = true;
+                        if (h == 1) {
+                            CK(cudaEventRecord(hs_stage_done, gp.s));
+                            stage_in_use = true;
+                        }
+                    }
+                    if (!have) {
+                        if (!experts_sets(pl, gp, Th, err, pl.slot_d, nullptr, pl.n_res, false)) {
+                            gp.lat16_cur = nullptr;
+                            return false;
+                        }
+                    }
                 }
                 gp.lat16_cur = nullptr;
                 CK(cudaMemcpyAsync(y_h, gp.latout, n_lat * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
