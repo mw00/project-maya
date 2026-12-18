@@ -672,9 +672,6 @@ inline void q4a_check_moe_dispatch(const q4a_moe & a) {
         throw q4::error("moe dispatch: n_tiles is below ceil(T * k_il / 64) + n_expert (" +
                         std::to_string(q4a_moe_tile_cap(a.T, a.k_il, a.n_expert)) + ")");
     }
-    if ((int64_t) a.T * a.k_il > 65535) {  // the slot kernels' grid y (a step of n_ubatch inputs: split the step)
-        throw q4::error("moe dispatch: T * k_il is above 65535 (" + std::to_string((int64_t) a.T * a.k_il) + ")");
-    }
 }
 
 // the launchers (gpu/q4g_moe.cu for CUDA, HIP and the emulation; sycl/q4s_moe.cpp for SYCL)

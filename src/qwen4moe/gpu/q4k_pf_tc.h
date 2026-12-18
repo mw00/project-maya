@@ -93,7 +93,7 @@ constexpr size_t q4k_pf_tc_volta_lds() {
 // Exact upper bounds derived from ggml-common lattice/quant limits so weights never overflow FP16.
 template <uint32_t TYPE>
 Q4_DEV float q4k_pftc_fast_bound_half(const uint8_t * row, int n, int hf) {
-    if constexpr (TYPE == q4::T_F16 || TYPE == q4::T_F8_E4M3 || TYPE == q4::T_NVFP4) {
+    if constexpr (TYPE == q4::T_F16 || TYPE == q4::T_BF16 || TYPE == q4::T_F8_E4M3 || TYPE == q4::T_NVFP4) {
         (void) row;
         (void) n;
         (void) hf;
@@ -222,6 +222,22 @@ Q4_DEV float q4k_pftc_fast_bound_half(const uint8_t * row, int n, int hf) {
             dm = q4_max(dm, q4_fabsf(q4d_e8m0_half(row[(uint64_t) b * 17])));
         }
         return dm * 12.0f;
+    } else if constexpr (TYPE == q4::T_BF16) {
+        if ((((uintptr_t) row & 15u) == 0u) && ((n & 7) == 0)) {
+            const int n8 = n >> 3;
+            float     dm = 0.0f;
+            for (int b = hf; b < n8; b += 2) {
+                const uint4 u = *reinterpret_cast<const uint4 *>(row + (uint64_t) b * 16);
+                auto bmax = [](uint32_t w) {
+                    const float a = q4_fabsf(q4_as_f32((w & 0xffffu) << 16));
+                    const float c = q4_fabsf(q4_as_f32(w & 0xffff0000u));
+                    return q4_max(a, c);
+                };
+                dm = q4_max(dm, q4_max(q4_max(bmax(u.x), bmax(u.y)), q4_max(bmax(u.z), bmax(u.w))));
+            }
+            return dm;
+        }
+        return q4_max(q4k_row_absmax4<TYPE>(row, n, hf), q4k_row_absmax4<TYPE>(row, n, hf + 2));
     } else {
         return q4_max(q4k_row_absmax4<TYPE>(row, n, hf), q4k_row_absmax4<TYPE>(row, n, hf + 2));
     }
@@ -718,7 +734,7 @@ Q4_DEV void q4p_prefetch16(const uint8_t * wrow, int k0, int hf, q4p_raw16 & r) 
         const uint2 s01    = q4p_ld_u2(b + 48);
         r.b.x              = s01.x;
         r.b.y              = s01.y;
-    } else if constexpr (TYPE == q4::T_F16) {
+    } else if constexpr (TYPE == q4::T_F16 || TYPE == q4::T_BF16) {
         const uint8_t * p = wrow + (uint64_t) (k0 + 16 * hf) * 2;
         r.a               = q4p_ld_u4(p);
         r.b               = q4p_ld_u4(p + 16);
@@ -729,7 +745,7 @@ template <uint32_t TYPE>
 constexpr bool q4p_has_fast_prefetch =
     TYPE == q4::T_IQ4_XS || TYPE == q4::T_Q4_K || TYPE == q4::T_Q5_K || TYPE == q4::T_Q6_K || TYPE == q4::T_Q8_0 ||
     TYPE == q4::T_IQ3_S || TYPE == q4::T_IQ3_XXS || TYPE == q4::T_IQ2_S || TYPE == q4::T_IQ2_XS ||
-    TYPE == q4::T_IQ2_XXS || TYPE == q4::T_IQ1_S || TYPE == q4::T_IQ1_M || TYPE == q4::T_F16;
+    TYPE == q4::T_IQ2_XXS || TYPE == q4::T_IQ1_S || TYPE == q4::T_IQ1_M || TYPE == q4::T_F16 || TYPE == q4::T_BF16;
 
 // Decode prefetched raw registers (or direct fallback for rare types / unaligned tails) into smW.
 template <uint32_t TYPE, bool SWIZZLE = true>
@@ -739,7 +755,7 @@ Q4_DEV void q4p_decode16_store(const uint8_t * wrow, bool w_ok, int k0, int n, i
     const bool full16 = w_ok && (k0 + k_base + 16 <= n);
 
     if constexpr (q4p_has_fast_prefetch<TYPE>) {
-        if (!full16 && TYPE != q4::T_F16) {
+        if (!full16 && TYPE != q4::T_F16 && TYPE != q4::T_BF16) {
             const uint4 z = make_uint4(0u, 0u, 0u, 0u);
             *reinterpret_cast<uint4 *>(smW + q4p_smw_off<SWIZZLE>(rl, k_base + 0)) = z;
             *reinterpret_cast<uint4 *>(smW + q4p_smw_off<SWIZZLE>(rl, k_base + 8)) = z;
@@ -1112,6 +1128,19 @@ Q4_DEV void q4p_decode16_store(const uint8_t * wrow, bool w_ok, int k0, int n, i
         if (full16) {
             *reinterpret_cast<uint4 *>(smW + q4p_smw_off<SWIZZLE>(rl, k_base + 0)) = r.a;
             *reinterpret_cast<uint4 *>(smW + q4p_smw_off<SWIZZLE>(rl, k_base + 8)) = r.b;
+            return;
+        }
+    } else if constexpr (TYPE == q4::T_BF16) {
+        if (full16) {
+            auto pack2 = [&](uint32_t w) -> uint32_t {
+                const float a = q4_as_f32((w & 0xffffu) << 16) * w_sc;
+                const float b = q4_as_f32(w & 0xffff0000u) * w_sc;
+                return (uint32_t) q4_f32_to_f16(a) | ((uint32_t) q4_f32_to_f16(b) << 16);
+            };
+            const uint4 ua = make_uint4(pack2(r.a.x), pack2(r.a.y), pack2(r.a.z), pack2(r.a.w));
+            const uint4 ub = make_uint4(pack2(r.b.x), pack2(r.b.y), pack2(r.b.z), pack2(r.b.w));
+            *reinterpret_cast<uint4 *>(smW + q4k_pftc_swizzle32(rl, k_base + 0)) = ua;
+            *reinterpret_cast<uint4 *>(smW + q4k_pftc_swizzle32(rl, k_base + 8)) = ub;
             return;
         }
     }

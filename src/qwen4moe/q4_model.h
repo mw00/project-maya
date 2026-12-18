@@ -249,6 +249,11 @@ struct model_files {
     // ple-<name>.gguf beside a no-ple-<name>.gguf model, or else, for a model that lacks its table, a ple-*.gguf
     // beside it that fits it (architecture, name, PLE metadata), chosen as the MTP file is.
     std::string ple;
+    // Optional companion GGUF overlays for mixed-precision weights (e.g. Q8 dense layers / Q8 output head alongside
+    // BF16 routed experts).
+    std::string dense_gguf;
+    std::string head_gguf;
+    std::string mtp_gguf;
     // look beside the model for the MTP and PLE files that are not given
     bool discover = true;
 };
@@ -292,6 +297,9 @@ private:
 
     std::unique_ptr<gguf_model_file> file_;
     std::unique_ptr<gguf_model_file> mtp_file_;
+    std::unique_ptr<gguf_model_file> dense_file_;
+    std::unique_ptr<gguf_model_file> head_file_;
+    std::unique_ptr<gguf_model_file> mtp_ov_file_;
     hparams                          hp_;
     model_tensors                    w_;
     bool                             mtp_ok_ = false;

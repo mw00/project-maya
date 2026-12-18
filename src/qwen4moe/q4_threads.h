@@ -34,6 +34,8 @@ public:
     explicit thread_pool(int n_threads = 0);
     // A pool whose placement is given (the tests and q4_bench_cpu_lane; numa::mode::interleave pins per node).
     thread_pool(int n_threads, numa::mode pin);
+    // A pool whose workers are pinned exclusively to the physical cores of a single NUMA node (Linux).
+    static std::shared_ptr<thread_pool> for_numa_node(int node, int max_threads = 0);
 
     ~thread_pool();
 

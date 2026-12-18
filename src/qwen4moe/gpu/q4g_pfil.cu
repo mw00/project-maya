@@ -54,8 +54,8 @@ void q4a_check_pf_gemm(const q4a_mm & a, const char * what) {
         why = "n_in must be a positive multiple of the block size";
     } else if (a.w.row_bytes != (uint64_t) (a.w.n_in / qk) * (uint64_t) bytes) {
         why = "row_bytes does not match the type and n_in";
-    } else if (a.T < 1 || a.T > 65535) {
-        why = "T must be 1 to 65535";
+    } else if (a.T < 1 || a.T > 262144) {
+        why = "T must be 1 to 262144";
     } else if (a.tiles == nullptr || a.cols == nullptr) {
         why = "a grouped launch needs tiles and cols";
     } else if (a.n_tiles <= 0 || a.n_tiles > 65535) {
