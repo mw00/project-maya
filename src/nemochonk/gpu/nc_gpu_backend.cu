@@ -123,7 +123,6 @@ __device__ __forceinline__ float nc_e8m0_half(uint8_t c) {
     return __uint_as_float(bits);
 }
 
-#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
 __device__ __forceinline__ void nc_dev_memcpy(void * dst, const void * src, size_t n) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
     __builtin_memcpy(dst, src, n);
@@ -131,7 +130,6 @@ __device__ __forceinline__ void nc_dev_memcpy(void * dst, const void * src, size
     memcpy(dst, src, n);
 #endif
 }
-#endif
 
 __device__ __forceinline__ float nc_warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) { v += __shfl_down_sync(0xffffffffu, v, off); }
