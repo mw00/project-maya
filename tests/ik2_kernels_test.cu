@@ -1613,6 +1613,32 @@ void test_token_path() {
         expect_true("moe_combine_conv: moe_combine_f32 and conv4_res's values to the bit",
                     !std::memcmp(a1.data(), b1.data(), C * 4) && !std::memcmp(a2.data(), b2.data(), a2.size() * 4));
 
+        std::vector<float> peer_y(y.size());
+        for (size_t i = 0; i < y.size(); ++i) peer_y[i] = -y[i] * 1.25f;
+        float *dpeer = dev(peer_y), *dmerged = dev_n<float>(y.size());
+        const uint8_t** dblob = dev_n<const uint8_t*>(K);
+        auto check_split = [&](unsigned mask, const float* residual, const char* label) {
+            std::vector<const uint8_t*> blob(K, nullptr);
+            for (int row = 0; row < K; ++row) {
+                if (mask & (1u << row)) blob[row] = reinterpret_cast<const uint8_t*>(k::kHeldElsewhere);
+            }
+            CU(cudaMemcpy(dblob, blob.data(), K * sizeof(*dblob), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(dmerged, y.data(), y.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(dha, hist.data(), hist.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(dhb, hist.data(), hist.size() * sizeof(float), cudaMemcpyHostToDevice));
+            k::two_take_rows(dblob, dpeer, K, C, dmerged, 0);
+            k::moe_combine_conv(dmerged, dinv, dwt, K, C, dha, dtw, residual, oa, 0);
+            k::moe_combine_conv_split(dyk, dpeer, dblob, dinv, dwt, K, C, dhb, dtw, residual, ob, 0);
+            const auto want = host(oa, C), got = host(ob, C);
+            const auto want_hist = host(dha, hist.size()), got_hist = host(dhb, hist.size());
+            expect_true(label, !std::memcmp(want.data(), got.data(), C * sizeof(float)) &&
+                        !std::memcmp(want_hist.data(), got_hist.data(), hist.size() * sizeof(float)));
+        };
+        check_split(0x00u, dres, "fused split combine: all local rows, bitwise");
+        check_split(0x91u, dres, "fused split combine: permuted local and peer rows, bitwise");
+        check_split(0xffu, nullptr, "fused split combine: all peer rows without residual, bitwise");
+        cudaFree(dblob), cudaFree(dpeer), cudaFree(dmerged);
+
         const int n = 5;
         auto st = fvec((size_t) n * C, 2.0f), qq = fvec((size_t) 4 * C);
         float *dst = dev(st), *dqq = dev(qq), *ra4 = dev_n<float>((size_t) 4 * C), *rb4 = dev_n<float>((size_t) 4 * C);
@@ -3925,6 +3951,192 @@ void test_window_launches() {
     }
 }
 
+#ifndef MAYA_GPU_PORTABLE
+void test_pipeline_head_rows() {
+    constexpr int C = 4608, N = 1029, max_rows = 8, output_stride = N + 7;
+    std::vector<int8_t> q((size_t) N * C);
+    for (auto& x : q) x = (int8_t) (rng() & 255);
+    std::vector<uint16_t> scales((size_t) N * (C / 32));
+    for (auto& x : scales) x = f2h_host(std::uniform_real_distribution<float>(0.001f, 0.02f)(rng));
+    auto* dq = dev(q);
+    auto* dd = dev(scales);
+    auto* dx = dev(fvec((size_t) max_rows * C, 2.0f));
+    auto* single = dev_n<float>(N);
+    auto* batched = dev_n<float>((size_t) max_rows * output_stride);
+    std::vector<std::vector<float>> expected;
+    for (int row = 0; row < max_rows; ++row) {
+        k::mv_q8p(dq, dd, N, C, dx + (size_t) row * C, single, 0);
+        expected.push_back(host(single, N));
+    }
+    bool exact = true;
+    for (int count = 2; count <= max_rows; ++count) {
+        k::mv_q8p_cols(dq, dd, N, C, dx, C, count, batched, output_stride, 0);
+        const auto rows = host(batched, (size_t) count * output_stride);
+        for (int row = 0; row < count; ++row)
+            exact &= std::memcmp(expected[row].data(), rows.data() + (size_t) row * output_stride,
+                                 (size_t) N * sizeof(float)) == 0;
+    }
+    expect_true("pipeline head width 4608, batched projection matches each row exactly", exact);
+    CU(cudaFree(batched));
+    CU(cudaFree(single));
+    CU(cudaFree(dx));
+    CU(cudaFree(dd));
+    CU(cudaFree(dq));
+}
+
+void test_iq_prefill_gemm(int type, const char* name, decltype(&k::iq2_xxs_prefill_gemm) gemm) {
+    if (k::arch_class() < 80) return;
+    constexpr int N = 48, K = 768, max_tokens = 64;
+    uint8_t* packed = dev(rand_blocks(type, N * K));
+    auto* decoded = dev_n<uint16_t>(N * K);
+    k::decode_f16(type, packed, N * K, decoded, 0);
+    const auto weights = host(decoded, N * K);
+    std::vector<uint16_t> x(max_tokens * K);
+    for (auto& value : x) value = f2h_host(frand());
+    auto* inputs = dev(x);
+    auto* out = dev_n<float>(max_tokens * N);
+
+    std::vector<double> reference(max_tokens * N);
+    for (int t = 0; t < max_tokens; ++t)
+        for (int r = 0; r < N; ++r)
+            for (int j = 0; j < K; ++j)
+                reference[t * N + r] += (double) h2f_host(weights[r * K + j]) * h2f_host(x[t * K + j]);
+
+    for (int T : {1, 8, 9, 16, 17, 32, 33, 63, 64}) {
+        char label[64];
+        std::snprintf(label, sizeof label, "%s prefill GEMM, %d tokens", name, T);
+        if (!gemm(packed, inputs, N, K, T, out, 0)) {
+            expect_true(label, false);
+            continue;
+        }
+        const size_t size = (size_t) T * N;
+        expect(label, host(out, size), std::vector<double>(reference.begin(), reference.begin() + size), 1e-5, 2e-4);
+    }
+    char fallback[64];
+    std::snprintf(fallback, sizeof fallback, "%s prefill GEMM shape fallback", name);
+    expect_true(fallback,
+                !gemm(packed, inputs, N, K, max_tokens + 1, out, 0) &&
+                !gemm(packed, inputs, N - 1, K, 1, out, 0) &&
+                !gemm(packed, inputs, N, K - 1, 1, out, 0));
+    CU(cudaFree(out));
+    CU(cudaFree(inputs));
+    CU(cudaFree(decoded));
+    CU(cudaFree(packed));
+}
+
+void test_iq_prefill_grouped() {
+    if (k::arch_class() < 80) return;
+    constexpr int N = 32, K = 256, experts = 7;
+    const std::vector<int> starts{0, 0, 3, 3, 74, 139, 177, 194};
+    const int rows = starts.back();
+    auto* dstarts = dev(starts);
+    auto* dtiles = dev_n<int>(experts + 1);
+    k::iq_prefill_tile_offsets(dstarts, dtiles, experts, 0, rows, 0);
+    expect_true("grouped prefill tile offsets", host(dtiles, experts + 1) == std::vector<int>{0, 0, 1, 1, 3, 5, 6, 7});
+
+    std::vector<int> gather(rows);
+    for (int row = 0; row < rows; ++row) gather[row] = (row * 7 + 3) % rows;
+    auto* dgather = dev(gather);
+    std::vector<uint16_t> x(rows * K);
+    for (auto& value : x) value = f2h_host(frand());
+    auto* dx = dev(x);
+    auto* output = dev_n<float>(rows * N);
+    constexpr int offset = 32;
+    for (int type : {k::kIQ2_XXS, k::kIQ2_XS, k::kIQ1_S, k::kIQ1_M}) {
+        std::vector<const uint8_t*> blobs(experts, nullptr);
+        std::vector<double> gathered(rows * N), contiguous(rows * N);
+        for (int e = 0; e < experts; ++e) {
+            if (starts[e] == starts[e + 1]) continue;
+            auto bytes = rand_blocks(type, N * K);
+            bytes.insert(bytes.begin(), offset, 0);
+            blobs[e] = dev(bytes);
+            auto* decoded = dev_n<uint16_t>(N * K);
+            k::decode_f16(type, blobs[e] + offset, N * K, decoded, 0);
+            const auto weights = host(decoded, N * K);
+            CU(cudaFree(decoded));
+            for (int r = starts[e]; r < starts[e + 1]; ++r)
+                for (int n = 0; n < N; ++n)
+                    for (int j = 0; j < K; ++j) {
+                        const double w = h2f_host(weights[n * K + j]);
+                        gathered[r * N + n] += w * h2f_host(x[gather[r] * K + j]);
+                        contiguous[r * N + n] += w * h2f_host(x[r * K + j]);
+                    }
+        }
+        auto* table = dev(blobs);
+        for (bool indirect : {false, true}) {
+            CU(cudaMemset(output, 0xff, (size_t) rows * N * sizeof(float)));
+            for (int first = 0; first < rows; first += 70) {
+                const int count = std::min(70, rows - first);
+                k::iq_prefill_tile_offsets(dstarts, dtiles, experts, first, count, 0);
+                k::iq_prefill_grouped_gemm(type, table, offset, indirect ? dx : dx + (size_t) first * K,
+                                          indirect ? dgather : nullptr, N, K, first, count, experts, dstarts, dtiles,
+                                          output + (size_t) first * N, 0);
+            }
+            char label[64];
+            std::snprintf(label, sizeof label, "grouped prefill type %d %s", type, indirect ? "gather" : "contiguous");
+            expect(label, host(output, rows * N), indirect ? gathered : contiguous, 1e-5, 2e-4);
+        }
+        const auto full = host(output, rows * N);  // last run used indirect input
+        CU(cudaMemset(output, 0xff, (size_t) rows * N * sizeof(float)));
+        constexpr int begin = 67;
+        k::iq_prefill_tile_offsets(dstarts, dtiles, experts, begin, rows - begin, 0, k::kIqPrefillRowsPerTile);
+        k::iq_prefill_grouped_gemm(type, table, offset, dx, dgather, N, K, begin, rows - begin, experts, dstarts,
+                                  dtiles, output + begin * N, 0, 2);
+        const auto filtered = host(output, rows * N);
+        bool consistent = true;
+        for (int r = 0; r < rows; ++r)
+            for (int n = 0; n < N; ++n) {
+                const size_t i = (size_t) r * N + n;
+                consistent &= r < 139 ? std::isnan(filtered[i]) : filtered[i] == full[i];
+            }
+        expect_true("hybrid prefill skips full large experts across slab boundaries", consistent);
+
+        CU(cudaMemset(output, 0xff, (size_t) rows * N * sizeof(float)));
+        int minimum = 1;
+        for (int width : {8, 32, k::kIqPrefillRowsPerTile}) {
+            k::iq_prefill_tile_offsets(dstarts, dtiles, experts, 0, rows, 0, width, width, minimum);
+            k::iq_prefill_grouped_gemm(type, table, offset, dx, dgather, N, K, 0, rows, experts, dstarts,
+                                      dtiles, output, 0, 1, width);
+            minimum = width + 1;
+        }
+        const auto bucketed = host(output, rows * N);
+        consistent = true;
+        for (int r = 0; r < rows; ++r)
+            for (int n = 0; n < N; ++n) {
+                const size_t i = (size_t) r * N + n;
+                consistent &= r >= 3 && r < 139 ? std::isnan(bucketed[i]) : bucketed[i] == full[i];
+            }
+        expect_true("8-, 32- and 64-row prefill tiles match the full grouped math", consistent);
+        CU(cudaFree(table));
+        for (const auto* blob : blobs) if (blob) CU(cudaFree(const_cast<uint8_t*>(blob)));
+    }
+    // Compare the exact result when an expert span cuts across a token's picks.
+    constexpr int picks = 8, tokens = 16, slots = picks * tokens;
+    std::vector<int> inv(slots);
+    std::vector<float> y(slots * N), weights(slots);
+    for (int r = 0; r < slots; ++r) inv[r] = (r * 17 + 23) % slots;
+    for (auto& value : y) value = frand();
+    for (auto& value : weights) value = frand();
+    auto* dinv = dev(inv);
+    auto* dy = dev(y);
+    auto* dw = dev(weights);
+    k::moe_rows_combine(dy, dinv, dw, tokens, picks, N, output, 0);
+    const auto whole = host(output, tokens * N);
+    CU(cudaMemset(output, 0xff, tokens * N * sizeof(float)));
+    for (int first = 0; first < slots; first += 37)
+        k::moe_rows_combine_range(dy + first * N, dinv, dw, tokens, picks, N, first, std::min(37, slots - first), output, 0);
+    expect_true("grouped prefill span accumulation", whole == host(output, tokens * N));
+    CU(cudaFree(dw));
+    CU(cudaFree(dy));
+    CU(cudaFree(dinv));
+    CU(cudaFree(output));
+    CU(cudaFree(dx));
+    CU(cudaFree(dgather));
+    CU(cudaFree(dtiles));
+    CU(cudaFree(dstarts));
+}
+#endif
+
 // IK2_TEST_TIME=1: the row kernels' speed on matrices larger than the caches (GB of blocks a second), no checks
 void time_rows() {
     struct Case {
@@ -4005,6 +4217,16 @@ int main() {
         time_rows();
         return 0;
     }
+#ifndef MAYA_GPU_PORTABLE
+    if (getenv("IK2_TEST_GROUPED_PREFILL_ONLY")) {
+        test_iq_prefill_grouped();
+        return g_fail ? 1 : 0;
+    }
+    if (getenv("IK2_TEST_PIPELINE_HEAD_ONLY")) {
+        test_pipeline_head_rows();
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (getenv("IK2_TEST_WINDOW_ONLY")) {   // (the exact window's checks alone: a GPU without the tensor-core kernels)
         test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
         std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
@@ -4055,6 +4277,12 @@ int main() {
     test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
+#ifndef MAYA_GPU_PORTABLE
+    test_iq_prefill_gemm(k::kIQ2_XXS, "IQ2_XXS", k::iq2_xxs_prefill_gemm);
+    test_iq_prefill_gemm(k::kIQ1_S, "IQ1_S", k::iq1_s_prefill_gemm);
+    test_iq_prefill_grouped();
+    test_pipeline_head_rows();
+#endif
 #ifdef MAYA_USE_SYCL
     test_xe_q8();   // (after the others: their random data as before)
     test_xe_attn();

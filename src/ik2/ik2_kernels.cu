@@ -3,6 +3,9 @@
 #include "ik2_iq_tables.h"
 
 #include <cuda_fp16.h>
+#ifndef MAYA_GPU_PORTABLE
+#include <cub/block/block_scan.cuh>
+#endif
 #ifndef MAYA_USE_HIP
 #include <cuda_fp8.h>   // (AMD: the FP8 conversions are the portable ones below)
 #else
@@ -1284,6 +1287,8 @@ constexpr int kFaSmem = 4 * kFaBN * kFaLd * (int) sizeof(uint16_t) + kFaNW * 16 
 constexpr int kFaBNv = 32;   // (TV's key tile)
 constexpr int kFaSmemTv = 1 * kFaBNv * kFaLd * (int) sizeof(uint16_t) + kFaNW * 16 * (kFaBNv + 8) * (int) sizeof(float);   // (TV: K and V one after the other in one tile: two blocks an SM)
 constexpr int kFaSmemTu = 2 * kFaBN * kFaLd * (int) sizeof(uint16_t) + kFaNW * 16 * kFaBld * (int) sizeof(float);
+constexpr int kFaFp8BiasOffset = 2 * kFaBN * kFaLd * (int) sizeof(uint16_t) + 2 * kFaRaw;
+constexpr int kFaFp8PairSmem = kFaFp8BiasOffset + 2 * kFaNW * 16 * kFaBN * (int) sizeof(float);
 // Hopper (sm_90a) warpgroup MMA: the four warps of a 128-thread block as one warpgroup, 64 rows.
 // D[64 x 64] (+)= A[64 x 16] (registers, the mma.m16n8k16 A fragments of each warp's 16 rows) x B (smem
 // descriptor; tnsp: B stored N-major), F16 in, F32 accumulate; d[j * 4 + i] as mma's C fragment of n8 block j
@@ -1378,28 +1383,31 @@ __device__ __forceinline__ void fa_load_tile_wg(uint16_t* Ks, uint16_t* Vs, cons
     }
 }
 
-template <int NW, bool WG, class KVT = uint16_t, bool TU = false, bool TV = false>   // (TU: Turing's one-buffer layout; KVT: the cache's values, FP16 or FP8 - an FP8 tile's bytes are
-__global__ void __launch_bounds__(NW * 32, TV ? 3 : 2)   //  made FP16 in shared memory; the warpgroup path is FP16's)
+template <int NW, bool WG, class KVT = uint16_t, bool TU = false, bool TV = false, int Heads = 1>   // (TU: Turing's one-buffer layout; KVT: the cache's values, FP16 or FP8 - an FP8 tile's bytes are
+__global__ void __launch_bounds__(NW * 32, Heads == 2 ? 1 : TV ? 3 : 2)   //  made FP16 in shared memory; the warpgroup path is FP16's)
 attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __restrict__ kc,
                       const KVT* __restrict__ vc, int kv_cap, int H, int KV, int Tq, int qpos0, float qk_scale,
                       const float* __restrict__ bias, int extent, int window, int n_split, float* __restrict__ o_part,
                       float2* __restrict__ ml_part) {
     MAYA_SHARED_DYN(__align__(16) uint16_t, fa_sm);
     constexpr int kBN = TV ? kFaBNv : kFaBN;       // (TV: 32-key tiles, 19 KB a block - two blocks an SM on Turing)
-    constexpr int kBld = TV ? kFaBNv + 8 : kFaBld;
     constexpr bool F8 = sizeof(KVT) == 1;        // (FP8: one FP16 tile, and the bytes of two [2][kFaRaw] after it)
+    static_assert(Heads == 1 || (Heads == 2 && F8 && !WG && !TU && !TV && NW == 2 * kFaNW));
+    constexpr int kBld = Heads == 2 ? kFaBN : TV ? kFaBNv + 8 : kFaBld;
+    constexpr int kQueryWarps = NW / Heads;
     uint16_t* Ks = fa_sm;                        // [2][kBN][kFaLd]
     uint16_t* Vs = TV ? fa_sm : fa_sm + (F8 || TU ? 1 : 2) * kBN * kFaLd;   // [2][kBN][kFaLd] ([1] on Turing; TV: V over K)
     uint8_t* Rs = (uint8_t*) (fa_sm + 2 * kBN * kFaLd);
     constexpr int kTileLd = WG ? kWgTile : (F8 || TU) ? 0 : kBN * kFaLd;   // (halves from one buffer to the other)
-    float* Bw = (float*) (fa_sm + (TV ? 1 : TU ? 2 : 4) * kBN * kFaLd) + (threadIdx.x >> 5) * 16 * kBld;   // this warp's [16][kBld]
+    constexpr int kBiasOffset = Heads == 2 ? kFaFp8BiasOffset / (int) sizeof(uint16_t) : (TV ? 1 : TU ? 2 : 4) * kBN * kFaLd;
+    float* Bw = (float*) (fa_sm + kBiasOffset) + (threadIdx.x >> 5) * 16 * kBld;
     if constexpr (WG) {   // [2][kWgTile] each, 1024-byte aligned (the swizzle's atoms), inside the same 68 KB
         uint16_t* a = (uint16_t*) (((uintptr_t) fa_sm + 1023) & ~(uintptr_t) 1023);
         Ks = a, Vs = a + 2 * kWgTile;
     }
-    constexpr int kFaBM = 16 * NW;
+    constexpr int kFaBM = 16 * kQueryWarps;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, tq = lane & 3;
-    const int h = blockIdx.y, split = blockIdx.z, g = h / (H / KV), KD = KV * kFaD;
+    const int h = blockIdx.y * Heads + warp / kQueryWarps, split = blockIdx.z, g = h / (H / KV), KD = KV * kFaD;
     const int i0 = blockIdx.x * kFaBM;                     // the block's first query (index in the launch)
     const int i_last = min(Tq, i0 + kFaBM) - 1;
     // the block's keys: [k_lo, k_hi), cut into tiles; this split's tiles [t0, t1)
@@ -1410,7 +1418,7 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
     const int t0 = min(n_tiles, split * per), t1 = min(n_tiles, t0 + per);
 
     // this warp's 16 queries: rows r0 = gr, r1 = gr + 8
-    const int wi = i0 + warp * 16;
+    const int wi = i0 + (warp % kQueryWarps) * 16;
     const int ia = wi + gr, ib = wi + gr + 8;
     const int qa = qpos0 + ia, qb = qpos0 + ib;
     uint32_t qf[kFaD / 16][4];
@@ -2664,13 +2672,22 @@ __global__ void swiglu_cap_f32_kernel(const float* gu, int n, int F, const float
 }
 
 // one token's moe_combine_f32 and the conv4_res after it in one launch: out = conv(sum_k wt[k] y[inv[k]]) + res
-__global__ void moe_combine_conv_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+template <bool Split>
+__global__ void moe_combine_conv_kernel(const float* __restrict__ y, const float* __restrict__ peer,
+                                        const uint8_t* const* __restrict__ blob, const int* __restrict__ inv,
                                         const float* __restrict__ wt, int K, int C, float* hist,
                                         const float* __restrict__ w, const float* res, float* out) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float a = 0.0f;
-    for (int k = 0; k < K; ++k) a += wt[k] * y[(size_t) inv[k] * C + c];
+    for (int k = 0; k < K; ++k) {
+        const int row = inv[k];
+        const float* src = y;
+        if constexpr (Split) {
+            if ((uintptr_t) blob[row] == kHeldElsewhere) src = peer;
+        }
+        a += wt[k] * src[(size_t) row * C + c];
+    }
     const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
     const float* wc = w + (size_t) c * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
@@ -4304,12 +4321,26 @@ template <> struct IqFast<kIQ2_XS> { static constexpr int B = 74, TAB = 1024; };
 template <> struct IqFast<kIQ1_S> { static constexpr int B = 50, TAB = 2048; };
 template <> struct IqFast<kIQ1_M> { static constexpr int B = 56, TAB = 2048; };
 
-template <int TY>
+// IQ2_XXS's grid is {8, 25, 43}; their low two bits select the bytes of their exact BF16 encodings.
+// Store two BF16 magnitudes per word in the block's shared table.
+__device__ __forceinline__ uint2 iq2_bf16_pairs(uint32_t grid) {
+    const uint32_t codes = (grid & 3u) | ((grid >> 4) & 0x30u) |
+                           ((grid >> 8) & 0x300u) | ((grid >> 12) & 0x3000u);
+    const uint32_t lo = __byte_perm(0x2c00c800u, 0, codes);
+    const uint32_t hi = __byte_perm(0x42414141u, 0, codes);
+    return make_uint2(__byte_perm(lo, hi, 0x5140u), __byte_perm(lo, hi, 0x7362u));
+}
+
+template <int TY, bool BF16Grid = false>
 __device__ __forceinline__ void iqf_load_tab(uint32_t* tab) {
     const uint32_t* src = TY == kIQ2_XXS ? (const uint32_t*) ik2_iq::dev::iq2xxs_grid
                         : TY == kIQ2_XS  ? (const uint32_t*) ik2_iq::dev::iq2xs_grid
                                          : (const uint32_t*) ik2_iq::dev::iq1s_grid_gpu;
-    for (int i = threadIdx.x; i < IqFast<TY>::TAB; i += blockDim.x) tab[i] = __ldg(src + i);
+    for (int i = threadIdx.x; i < IqFast<TY>::TAB; i += blockDim.x) {
+        const uint32_t value = __ldg(src + i);
+        if constexpr (BF16Grid) reinterpret_cast<uint2*>(tab)[i] = iq2_bf16_pairs(value);
+        else tab[i] = value;
+    }
 }
 // 8 bytes at a 2-byte aligned address: the aligned words around them shifted into place (nothing read past them)
 __device__ __forceinline__ uint2 iqf_ld8(const uint8_t* q) {
@@ -4363,6 +4394,14 @@ __device__ __forceinline__ float iqf_sdot4(uint32_t sw, const float4 x) {
     const float f2 = (float) (int8_t) (sw >> 16), f3 = (float) (int8_t) (sw >> 24);
     return ((__fmul_rn(f0, x.x) + __fmul_rn(f1, x.y)) + __fmul_rn(f2, x.z)) + __fmul_rn(f3, x.w);
 }
+__device__ __forceinline__ float iq2_bf16_sdot4(uint2 magnitude, uint32_t signs, const float4 x) {
+    const uint32_t sign_bytes = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    const uint32_t v01 = magnitude.x ^ __byte_perm(sign_bytes << 7, 0, 0x1404u);
+    const uint32_t v23 = magnitude.y ^ __byte_perm(sign_bytes << 7, 0, 0x3424u);
+    const float f0 = __uint_as_float(v01 << 16), f1 = __uint_as_float(v01 & 0xffff0000u);
+    const float f2 = __uint_as_float(v23 << 16), f3 = __uint_as_float(v23 & 0xffff0000u);
+    return ((__fmul_rn(f0, x.x) + __fmul_rn(f1, x.y)) + __fmul_rn(f2, x.z)) + __fmul_rn(f3, x.w);
+}
 // iq1_dot4 of 4 nibbles q4 (one a byte, 0..2): value (q - 1) + d8 is the float with top bytes ta / tb's byte q (d8's
 // sign picks the pair); iq1_dot4's multiply-adds as it compiles
 __device__ __forceinline__ float iqf_v1(uint32_t m4, int k, uint32_t ta, uint32_t tb) {
@@ -4374,16 +4413,22 @@ __device__ __forceinline__ float iqf_dot4_1(uint32_t q4, uint32_t ta, uint32_t t
                      __fmaf_rn(iqf_v1(m4, 1, ta, tb), x.y, __fmul_rn(iqf_v1(m4, 0, ta, tb), x.x))));
 }
 // sub32_dot's value of a sub-block from its words
-template <int TY>
+template <int TY, bool BF16Grid = false>
 __device__ __forceinline__ float iqf_dot(const IqfRaw& r, const float4 (&xv)[8], const uint32_t* tab) {
     if constexpr (TY == kIQ2_XXS) {
         const float d = iqf_h2f(r.c);
         float a = 0.0f;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint2 g = ((const uint2*) tab)[(r.a >> (8 * l)) & 0xFFu];
+            const uint32_t index = (r.a >> (8 * l)) & 0xFFu;
             const uint32_t sg = iq_signs8((r.b >> (7 * l)) & 127u);
-            a += iqf_sdot4(iqf_sgn4(g.x, sg), xv[2 * l]) + iqf_sdot4(iqf_sgn4(g.y, sg >> 4), xv[2 * l + 1]);
+            if constexpr (BF16Grid) {
+                const auto* grid = reinterpret_cast<const uint2*>(tab) + 2 * index;
+                a += iq2_bf16_sdot4(grid[0], sg, xv[2 * l]) + iq2_bf16_sdot4(grid[1], sg >> 4, xv[2 * l + 1]);
+            } else {
+                const uint2 g = reinterpret_cast<const uint2*>(tab)[index];
+                a += iqf_sdot4(iqf_sgn4(g.x, sg), xv[2 * l]) + iqf_sdot4(iqf_sgn4(g.y, sg >> 4), xv[2 * l + 1]);
+            }
         }
         return d * (0.5f + (float) (r.b >> 28)) * 0.25f * a;
     } else if constexpr (TY == kIQ2_XS) {
@@ -4471,16 +4516,16 @@ experts_iq_gu_kernel(const uint8_t* const* blob, const int* tok, size_t eb0, con
         f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
 }
 // down: a warp a row
-template <int TY, int W>
+template <int TY, int W, bool BF16Grid = false>
 __global__ void __launch_bounds__(W * 32)
 experts_iq_down_kernel(const uint8_t* const* blob, size_t off_down, const uint16_t* hin, int C, int F, size_t rb,
                        float* y) {
     MAYA_SHARED_DYN(float, sm);
     uint32_t* tab = (uint32_t*) sm;
-    float* xs = sm + IqFast<TY>::TAB;
+    float* xs = sm + IqFast<TY>::TAB * (BF16Grid ? 2 : 1);
     const int s = blockIdx.y;
     if ((uintptr_t) blob[s] <= 1u) return;
-    iqf_load_tab<TY>(tab);
+    iqf_load_tab<TY, BF16Grid>(tab);
     load_xs_f16(hin + (size_t) s * F, F, xs);
     __syncthreads();
     const int lane = threadIdx.x & 31, r = blockIdx.x * W + (threadIdx.x >> 5);
@@ -4495,7 +4540,7 @@ experts_iq_down_kernel(const uint8_t* const* blob, size_t off_down, const uint16
         if (sb + 32 < nsb) n = iqf_load<TY>(w, sb + 32);
         float4 xv[8];
         load_xv8(xs + sb * 36, xv);
-        a = __fadd_rn(a, iqf_dot<TY>(c, xv, tab));
+        a = __fadd_rn(a, iqf_dot<TY, BF16Grid>(c, xv, tab));
         c = n;
     }
 #pragma unroll
@@ -5335,7 +5380,7 @@ __device__ __forceinline__ bool mv_conv_row(const MvConv& cv, int row, float x_n
 // y [N] = W . x for a Q8_0 matrix kept planar - its values q [N][K] int8 and its blocks' scales d [N][K / 32] FP16 -
 // so that a warp reads 128 values an instruction; x where it is.  A warp a row; a row of c0's or c1's goes through
 // its short conv instead of to y (a launch less a conv: a token's launches each cost 2 us and more).
-template <int WARPS>
+template <int WARPS, int Steps = 0>
 __global__ void mv_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N, int K,
                               const float* __restrict__ x, float* y, MvConv c0, MvConv c1, MvAlt a0, MvAlt a1) {
     const int row = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -5364,8 +5409,10 @@ __global__ void mv_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __re
 #endif
 #ifdef MAYA_USE_SYCL
 #pragma unroll 4
+#elif !defined(MAYA_GPU_PORTABLE)
+#pragma unroll (Steps ? 8 : 1)
 #endif
-    for (int it = 0, n_it = K >> 7; it < n_it; ++it) {
+    for (int it = 0, n_it = Steps ? Steps : K >> 7; it < n_it; ++it) {
         const uint32_t w = __ldg(qr + it * 32 + lane);
         const float4 xv = __ldg(x4 + it * 32 + lane);
         const float dv = h2f(__ldg(dr + it * 4 + (lane >> 3)));
@@ -6365,6 +6412,55 @@ __global__ void decode_f16_sub32_kernel(int type, const uint8_t* blocks, size_t 
 #pragma unroll
     for (int j = 0; j < 8; ++j) store_f16x4(o + 4 * j, y[4 * j], y[4 * j + 1], y[4 * j + 2], y[4 * j + 3]);
 }
+// One packed load supplies four adjacent Q4_K values with the same scale and minimum.
+template <bool Batched>
+__global__ void embedding_q4k_rms_kernel(const uint8_t* table, const int* tokens, const float* weight,
+                                         int width, float eps, float* out, int* pos, int pos0) {
+    MAYA_SHARED_DYN(float4, embedding);
+    MAYA_SHARED(float, sh, kBlk);
+    const int row = Batched ? (int) blockIdx.x : 0;
+    const uint8_t* packed = table + (size_t) tokens[row] * (width / 256) * 144;
+    if (threadIdx.x == 0) pos[row] = Batched ? pos0 + row : tokens[1];
+    const int n4 = width / 4;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += kBlk) {
+        const uint8_t* block = packed + (size_t) (i / 64) * 144;
+        const int sub = (i / 8) & 7;
+        int scale, minimum;
+        q4k_scale(block + 4, sub, scale, minimum);
+        const float2 dm = u32_to_f2(*reinterpret_cast<const uint32_t*>(block));
+        const float d = dm.x * (float) scale, mn = dm.y * (float) minimum;
+        const uint8_t* bytes = block + 16 + 32 * (sub / 2) + 4 * (i & 7);
+        const uint32_t q = *reinterpret_cast<const uint32_t*>(bytes) >> (4 * (sub & 1));
+        const float4 v = make_float4(d * (float) (q & 15u) - mn,
+                                     d * (float) ((q >> 8) & 15u) - mn,
+                                     d * (float) ((q >> 16) & 15u) - mn,
+                                     d * (float) ((q >> 24) & 15u) - mn);
+        embedding[i] = v;
+        // Match the regular RMS kernel's lane assignment and FP32 accumulation order.
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    // Reproduce the 256-thread RMS tree: strides 128, 64, and 32 before the warp reduction.
+    static_assert(kBlk == 256);
+    const int lane = threadIdx.x;
+    sh[lane] = sum;
+    __syncthreads();
+    if (lane < 32) {
+        const float a0 = sh[lane] + sh[lane + 128], a1 = sh[lane + 32] + sh[lane + 160];
+        const float a2 = sh[lane + 64] + sh[lane + 192], a3 = sh[lane + 96] + sh[lane + 224];
+        const float total = wsum((a0 + a2) + (a1 + a3));
+        if (lane == 0) sh[0] = rsqrtf(total / (float) width + eps);
+    }
+    __syncthreads();
+    const float rs = sh[0];
+    const float4* w4 = reinterpret_cast<const float4*>(weight);
+    float4* out4 = reinterpret_cast<float4*>(out + (size_t) row * width);
+    for (int i = threadIdx.x; i < n4; i += kBlk) {
+        const float4 v = embedding[i], w = __ldg(w4 + i);
+        out4[i] = make_float4(v.x * rs * w.x, v.y * rs * w.y, v.z * rs * w.z, v.w * rs * w.w);
+    }
+}
+
 __global__ void decode_f32_kernel(int type, const uint8_t* blocks, size_t n, float* out) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = decode_value(type, blocks, i);
@@ -6379,6 +6475,187 @@ __device__ __forceinline__ uint32_t q8_pair(uint32_t w) {
     return h2_sub(u, 0x64806480u);
 }
 __device__ __forceinline__ uint32_t q8_h2(uint32_t w, uint32_t scale) { return h2_mul(q8_pair(w), scale); }
+
+#ifndef MAYA_GPU_PORTABLE
+__device__ __forceinline__ uint32_t iq2_xxs_half_pair(uint32_t bytes, float scale, uint32_t signs) {
+    const uint32_t pair = f2_to_u32(scale * (float) (bytes & 255u), scale * (float) ((bytes >> 8) & 255u));
+    return pair ^ ((signs & 1u) << 15) ^ ((signs & 2u) << 30);
+}
+
+__device__ __forceinline__ uint4 iq2_xxs_half_fragment(const uint8_t* row, int step, int group) {
+    const auto raw = iqf_load<kIQ2_XXS>(row, step);
+    const uint32_t signs = iq_signs8((raw.b >> (7 * group)) & 127u);
+    const float scale = iqf_h2f(raw.c) * (0.5f + (float) (raw.b >> 28)) * 0.25f;
+    const uint64_t values = iq2xxs_grid_at((raw.a >> (8 * group)) & 255u);
+    const uint32_t low = (uint32_t) values, high = (uint32_t) (values >> 32);
+    return make_uint4(iq2_xxs_half_pair(low, scale, signs), iq2_xxs_half_pair(low >> 16, scale, signs >> 2),
+                      iq2_xxs_half_pair(high, scale, signs >> 4), iq2_xxs_half_pair(high >> 16, scale, signs >> 6));
+}
+
+__device__ __forceinline__ uint32_t iq1_s_half_pair(uint32_t nibbles, uint32_t low, uint32_t high) {
+    // The grid indices are 0, 1, 2. Each selects two adjacent bytes from the rounded FP16 levels.
+    const unsigned first = 0x10u + 0x22u * (nibbles & 15u);
+    const unsigned second = 0x10u + 0x22u * ((nibbles >> 8) & 15u);
+    return __byte_perm(low, high, first | (second << 8));
+}
+
+template <int Type>
+__device__ __forceinline__ uint4 iq_prefill_half_fragment(const uint8_t* row, int step, int group) {
+    if constexpr (Type == kIQ1_S || Type == kIQ1_M) {
+        constexpr bool s1 = Type == kIQ1_S;
+        const Iq1Sub sub = iq1_sub(s1, row + (size_t) (step >> 3) * IqFast<Type>::B, step & 7);
+        float delta;
+        const uint32_t nibbles = iq1_group(s1, sub, group, delta);
+        const float d = group < 2 ? sub.dl0 : sub.dl1;
+        const uint32_t low = f2_to_u32(d * (-1.0f + delta), d * delta);
+        const uint32_t high = f2h(d * (1.0f + delta));
+        return make_uint4(iq1_s_half_pair(nibbles, low, high), iq1_s_half_pair(nibbles >> 16, low, high),
+                          iq1_s_half_pair(nibbles >> 4, low, high), iq1_s_half_pair(nibbles >> 20, low, high));
+    } else if constexpr (Type == kIQ2_XS) {
+        const auto raw = iqf_load<Type>(row, step);
+        const uint32_t q = ((group < 2 ? raw.a : raw.b) >> (16 * (group & 1))) & 65535u;
+        const uint32_t signs = iq_signs8(q >> 9);
+        const float scale = iqf_h2f(raw.c) * (0.5f + (float) ((raw.c >> (16 + 4 * (group >> 1))) & 15u)) * 0.25f;
+        const uint64_t values = iq2xs_grid_at(q & 511u);
+        const uint32_t low = (uint32_t) values, high = (uint32_t) (values >> 32);
+        return make_uint4(iq2_xxs_half_pair(low, scale, signs), iq2_xxs_half_pair(low >> 16, scale, signs >> 2),
+                          iq2_xxs_half_pair(high, scale, signs >> 4), iq2_xxs_half_pair(high >> 16, scale, signs >> 6));
+    } else {
+        static_assert(Type == kIQ2_XXS);
+        return iq2_xxs_half_fragment(row, step, group);
+    }
+}
+
+// A thread expands one eight-value grid group into a coalesced 16-byte store.
+template <int Type>
+__global__ void iq_expand_f16_kernel(const uint8_t* __restrict__ weight, size_t groups, uint4* __restrict__ out) {
+    const size_t group = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (group < groups) out[group] = iq_prefill_half_fragment<Type>(weight, (int) (group / 4), group % 4);
+}
+
+__device__ __forceinline__ int iq_prefill_limit_row(int row, int begin, int rows) {
+    return max(begin, min(row, begin + rows));
+}
+
+__global__ void iq_prefill_tiles_kernel(const int* starts, int* tiles, int experts, int row_begin, int rows,
+                                         int max_expert_rows, int tile_rows, int min_expert_rows) {
+    using Scan = cub::BlockScan<int, kIqPrefillMaxExperts>;
+    __shared__ Scan::TempStorage scratch;
+    const int e = threadIdx.x;
+    int n = 0;
+    if (e < experts) {
+        const int first = starts[e], end = starts[e + 1];
+        const int size = end - first;
+        if (size >= min_expert_rows && (!max_expert_rows || size <= max_expert_rows))
+            n = iq_prefill_limit_row(end, row_begin, rows) - iq_prefill_limit_row(first, row_begin, rows);
+    }
+    int first, total;
+    Scan(scratch).ExclusiveSum((n + tile_rows - 1) / tile_rows, first, total);
+    if (e < experts) tiles[e] = first;
+    if (e == 0) tiles[experts] = total;
+}
+
+struct IqPrefillGroups {
+    const uint8_t* const* weights = nullptr;
+    size_t weight_offset = 0;
+    const int* starts = nullptr;
+    const int* tiles = nullptr;
+    int experts = 0;
+    int row_begin = 0;
+    int rows = 0;
+};
+
+// Expand the same FP16 pairs as decode_f16, reuse them across the warp's token tiles, and reduce
+// eight FP32 partials in the CTA. The expanded weights stay in registers.
+template <int Type, int TokenTiles, bool Scatter, bool Grouped = false>
+__global__ void __launch_bounds__(256)
+iq_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __restrict__ x, int N, int K, int T,
+                       float* __restrict__ output, const int* __restrict__ tokens,
+                       const float* __restrict__ route_weights, IqPrefillGroups grouped) {
+    constexpr int splits = 8;
+    const int lane = threadIdx.x % 32, split = threadIdx.x / 32, group = lane / 4, pair = lane % 4;
+    const int row = 16 * blockIdx.x + group;
+    int token_base = 8 * TokenTiles * blockIdx.y, first_row = 0;
+    if constexpr (Grouped) {
+        static_assert(!Scatter);
+        constexpr int tile_rows = 8 * TokenTiles;
+        const int tile = blockIdx.y;
+        if (tile >= grouped.tiles[grouped.experts]) return;
+        int lo = 0, hi = grouped.experts;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) / 2;
+            if (grouped.tiles[mid] <= tile) lo = mid;
+            else hi = mid;
+        }
+        const int begin = iq_prefill_limit_row(grouped.starts[lo], grouped.row_begin, grouped.rows);
+        const int end = iq_prefill_limit_row(grouped.starts[lo + 1], grouped.row_begin, grouped.rows);
+        first_row = begin + (tile - grouped.tiles[lo]) * tile_rows;
+        T = min(tile_rows, end - first_row);
+        weights = grouped.weights[lo] + grouped.weight_offset;
+        output += (size_t) (first_row - grouped.row_begin) * N;
+        token_base = 0;
+    }
+    int source_rows[TokenTiles];
+    if constexpr (Grouped) {
+#pragma unroll
+        for (int tile = 0; tile < TokenTiles; ++tile) {
+            const int r = first_row + min(tile * 8 + group, T - 1);
+            source_rows[tile] = tokens ? tokens[r] : r - grouped.row_begin;
+        }
+    }
+    const size_t row_bytes = (size_t) (K / 256) * IqFast<Type>::B;
+    const uint8_t* w0 = weights + (size_t) row * row_bytes;
+    const uint8_t* w1 = w0 + 8 * row_bytes;
+    float accum[TokenTiles][4] = {};
+    for (int step = split; step < K / 32; step += splits) {
+        const uint4 a0 = iq_prefill_half_fragment<Type>(w0, step, pair);
+        const uint4 a1 = iq_prefill_half_fragment<Type>(w1, step, pair);
+        const uint32_t low[4] = {a0.x, a1.x, a0.z, a1.z};
+        const uint32_t high[4] = {a0.y, a1.y, a0.w, a1.w};
+#pragma unroll
+        for (int tile = 0; tile < TokenTiles; ++tile) {
+            if constexpr (Grouped) {
+                if (tile * 8 >= T) break;
+            }
+            const int token = Grouped ? source_rows[tile] : min(token_base + tile * 8 + group, T - 1);
+            const uint4 v = *(const uint4*) (x + (size_t) token * K + step * 32 + pair * 8);
+            mma16816(accum[tile], low, v.x, v.z);
+            mma16816(accum[tile], high, v.y, v.w);
+        }
+    }
+    __shared__ float4 partial[splits][TokenTiles][32];
+#pragma unroll
+    for (int tile = 0; tile < TokenTiles; ++tile)
+        partial[split][tile][lane] = make_float4(accum[tile][0], accum[tile][1], accum[tile][2], accum[tile][3]);
+    __syncthreads();
+    if (split >= TokenTiles || (Grouped && split * 8 >= T)) return;
+    float4 sum = partial[0][split][lane];
+#pragma unroll
+    for (int i = 1; i < splits; ++i) {
+        const float4 part = partial[i][split][lane];
+        sum.x += part.x;
+        sum.y += part.y;
+        sum.z += part.z;
+        sum.w += part.w;
+    }
+    const int token = token_base + 8 * split + 2 * pair;
+    auto store = [&](int t, float low, float high) {
+        if (t >= T) return;
+        if constexpr (Scatter) {
+            float* dst = output + (size_t) tokens[t] * N + row;
+            const float scale = route_weights[t];
+            dst[0] = __fmaf_rn(scale, low, dst[0]);
+            dst[8] = __fmaf_rn(scale, high, dst[8]);
+        } else {
+            float* dst = output + (size_t) t * N + row;
+            dst[0] = low;
+            dst[8] = high;
+        }
+    };
+    store(token, sum.x, sum.z);
+    store(token + 1, sum.y, sum.w);
+}
+#endif
 
 #ifndef IK2_Q8_TILE_AHEAD
 #define IK2_Q8_TILE_AHEAD 2
@@ -7969,32 +8246,44 @@ void attn_decode_rdna_set(int mode) { g_attn_rdna = mode; }
 int attn_decode_rdna_mode() { return g_attn_rdna; }
 
 // out [T][C] = sum of a token's picks' wtr[row] y[row], in row order (= expert order); a block a token
+template <bool Ranged = false>
 __global__ void moe_rows_combine_kernel(const float* __restrict__ y, const int* __restrict__ inv,
-                                        const float* __restrict__ wtr, int K, int C, float* __restrict__ out) {
+                                        const float* __restrict__ wtr, int K, int C, int row_begin, int rows,
+                                        float* __restrict__ out) {
     const int t = blockIdx.x;
-    int r[16];
+    int r[16], n = 0;
     const int kk = K < 16 ? K : 16;
     for (int k = 0; k < kk; ++k) {   // (insertion sort of a token's few rows)
-        int v = inv[(size_t) t * K + k], j = k;
+        const int v = inv[(size_t) t * K + k];
+        if constexpr (Ranged) if (v < row_begin || v >= row_begin + rows) continue;
+        int j = n++;
         while (j > 0 && r[j - 1] > v) r[j] = r[j - 1], --j;
         r[j] = v;
     }
     for (int c4 = threadIdx.x; c4 < C / 4; c4 += blockDim.x) {
-        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int k = 0; k < kk; ++k) {
+        auto& dst = ((float4*) (out + (size_t) t * C))[c4];
+        float4 a = Ranged && row_begin ? dst : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < n; ++k) {
             const float w = wtr[r[k]];
-            const float4 v = ((const float4*) (y + (size_t) r[k] * C))[c4];
+            const float4 v = ((const float4*) (y + (size_t) (r[k] - row_begin) * C))[c4];
             a.x = fmaf(w, v.x, a.x), a.y = fmaf(w, v.y, a.y), a.z = fmaf(w, v.z, a.z), a.w = fmaf(w, v.w, a.w);
         }
-        ((float4*) (out + (size_t) t * C))[c4] = a;
+        dst = a;
     }
 }
 void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
                       cudaStream_t s) {
     if (T <= 0) return;
-    MAYA_LAUNCH(T, 256, s, moe_rows_combine_kernel)(y32, inv, wtr, K, C, out);
+    MAYA_LAUNCH(T, 256, s, moe_rows_combine_kernel<false>)(y32, inv, wtr, K, C, 0, 0, out);
     check("moe_rows_combine");
 }
+#ifndef MAYA_GPU_PORTABLE
+void moe_rows_combine_range(const float* y32, const int* inv, const float* wtr, int T, int K, int C,
+                            int row_begin, int rows, float* out, cudaStream_t s) {
+    MAYA_LAUNCH(T, 256, s, moe_rows_combine_kernel<true>)(y32, inv, wtr, K, C, row_begin, rows, out);
+    check("moe_rows_combine_range");
+}
+#endif
 
 #ifdef MAYA_USE_HIP
 template <bool F16Out>
@@ -8234,7 +8523,7 @@ bool attn_flash_available() { return false; }
 #else
 bool attn_flash_available() { return true; }
 #endif
-template <int NW, bool WG, class KVT, bool TU = false, bool TV = false>
+template <int NW, bool WG, class KVT, bool TU = false, bool TV = false, int Heads = 1>
 void attn_flash_launch(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV,
                        int Tq, int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split,
                        float* o_part, float2* ml_part, cudaStream_t s) {
@@ -8247,14 +8536,16 @@ void attn_flash_launch(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* 
     static bool attr[16] = {};   // (per device: the attribute is a device's, and the layer split runs on several)
     int dev = 0;
     cudaGetDevice(&dev);
+    constexpr int shared = Heads == 2 ? kFaFp8PairSmem : TV ? kFaSmemTv : TU ? kFaSmemTu : kFaSmem;
     if (dev < 16 && !attr[dev]) {
-        cudaFuncSetAttribute(attn_flash_f16_kernel<NW, WG, KVT, TU, TV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             TV ? kFaSmemTv : TU ? kFaSmemTu : kFaSmem);
+        cudaFuncSetAttribute(attn_flash_f16_kernel<NW, WG, KVT, TU, TV, Heads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             shared);
         check("attn_flash (shared memory)");
         attr[dev] = true;
     }
-    const dim3 grid((unsigned) ((Tq + 16 * NW - 1) / (16 * NW)), (unsigned) H, (unsigned) n_split);
-    MAYA_LAUNCH_DYN(grid, NW * 32, TV ? kFaSmemTv : TU ? kFaSmemTu : kFaSmem, s, attn_flash_f16_kernel<NW, WG, KVT, TU, TV>)(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0,
+    constexpr int query_rows = 16 * NW / Heads;
+    const dim3 grid((unsigned) ((Tq + query_rows - 1) / query_rows), (unsigned) (H / Heads), (unsigned) n_split);
+    MAYA_LAUNCH_DYN(grid, NW * 32, shared, s, attn_flash_f16_kernel<NW, WG, KVT, TU, TV, Heads>)(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0,
                                                                      qk_scale, bias, extent, window, n_split, o_part,
                                                                      ml_part);
     check("attn_flash");
@@ -8302,6 +8593,28 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
     n_split = std::max(1, std::min<int>(n_split, (int) (scratch_floats / per_split)));
     float* o_part = scratch;
     float2* ml_part = (float2*) (scratch + (size_t) n_split * Tq * H * kFaD);
+#ifndef MAYA_GPU_PORTABLE
+    const char* grouped = std::getenv("IK2_FLASH_FP8_GQA");
+    auto pair_supported = [] {
+        static int supported[16] = {};
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) return false;
+        if (supported[device] == 0) {
+            int major = 0, minor = 0, shared = 0;
+            const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+                cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess &&
+                major == 12 && minor == 0 && shared >= kFaFp8PairSmem;
+            supported[device] = ok ? 1 : -1;
+        }
+        return supported[device] > 0;
+    };
+    if (grouped && std::atoi(grouped) && qpos0 >= 16384 && Tq >= 64 && window >= (1 << 30) && kv_cap == 0 &&
+        H % (2 * KV) == 0 && arch_class() >= 80 && pair_supported())
+        attn_flash_launch<2 * kFaNW, false, uint8_t, false, false, 2>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0,
+            qk_scale, bias, extent, window, n_split, o_part, ml_part, s);
+    else
+#endif
     attn_flash_launch<kFaNW, false, uint8_t>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent, window,
                                              n_split, o_part, ml_part, s);
     MAYA_LAUNCH(dim3((unsigned) Tq, (unsigned) H), kFaD, s, attn_flash_combine_kernel)(o_part, ml_part, n_split, Tq, H, sink,
@@ -8432,8 +8745,16 @@ void moe_combine_f32(const float* y, const int* inv, const float* wt, int T, int
 }
 void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, int C, float* hist, const float* w,
                       const float* res, float* out, cudaStream_t s) {
-    MAYA_LAUNCH((unsigned) ((C + 127) / 128), 128, s, moe_combine_conv_kernel)(y, inv, wt, K, C, hist, w, res, out);
+    MAYA_LAUNCH((unsigned) ((C + 127) / 128), 128, s, moe_combine_conv_kernel<false>)(
+        y, nullptr, nullptr, inv, wt, K, C, hist, w, res, out);
     check("moe_combine_conv");
+}
+void moe_combine_conv_split(const float* local, const float* peer, const uint8_t* const* blob, const int* inv,
+                            const float* wt, int K, int C, float* hist, const float* w, const float* res, float* out,
+                            cudaStream_t s) {
+    MAYA_LAUNCH((unsigned) ((C + 127) / 128), 128, s, moe_combine_conv_kernel<true>)(
+        local, peer, blob, inv, wt, K, C, hist, w, res, out);
+    check("moe_combine_conv_split");
 }
 
 __global__ void two_take_rows_kernel(const uint8_t* const* blob, const float* other, int C, float* y, HeldBy h) {
@@ -8985,6 +9306,16 @@ template <int TY>
 static void launch_iq_down_t(const uint8_t* const* blob, int S, size_t off_down, const uint16_t* h, int C, int F,
                              float* y, cudaStream_t s) {
     constexpr int W = 16;
+    if constexpr (TY == kIQ2_XXS) {
+        static const char* option = getenv("IK2_IQ2_DOWN_BF16_GRID");
+        static const bool enabled = option && atoi(option);
+        if (enabled && C == 4608 && F == 2304 && S == 8) {
+            MAYA_LAUNCH_DYN(dim3((unsigned) ((C + W - 1) / W), (unsigned) S), W * 32,
+                (2 * IqFast<TY>::TAB + xp_floats(F)) * 4, s, experts_iq_down_kernel<TY, W, true>)(
+                blob, off_down, h, C, F, mv_row_bytes(TY, F), y);
+            return;
+        }
+    }
     MAYA_LAUNCH_DYN(dim3((unsigned) ((C + W - 1) / W), (unsigned) S), W * 32,
                                     (IqFast<TY>::TAB + xp_floats(F)) * 4, s, experts_iq_down_kernel<TY, W>)(blob, off_down, h, C, F,
                                                                                mv_row_bytes(TY, F), y);
@@ -10740,6 +11071,19 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
         std::fprintf(stderr, "ik2::k::mv_q8p: K %d, or q / x not aligned\n", K);
         std::abort();
     }
+#ifndef MAYA_GPU_PORTABLE
+    static const char* tune = std::getenv("IK2_Q8_MV_TUNE");
+    static const bool tuned = tune && std::atoi(tune);
+    // These Inkling 2 Small projection shapes benefit from prefetching several lane groups
+    // per loop iteration. The original per-lane accumulation and warp reduction are unchanged.
+    if (tuned && K == 4608 && N == 1024)
+        MAYA_LAUNCH((unsigned) ((N + 7) / 8), 256, s, mv_q8p_kernel<8, 36>)(q, d, N, K, x, y, c0, c1, a0, a1);
+    else if (tuned && K == 4608 && (N == 13056 || N == 15104))
+        MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q8p_kernel<4, 36>)(q, d, N, K, x, y, c0, c1, a0, a1);
+    else if (tuned && K == 6144 && N == 4608)
+        MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q8p_kernel<4, 48>)(q, d, N, K, x, y, c0, c1, a0, a1);
+    else
+#endif
     MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q8p_kernel<4>)(q, d, N, K, x, y, c0, c1, a0, a1);
     check("mv_q8p");
 }
@@ -11157,6 +11501,20 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
         check("decode_f16_k");
         return;
     }
+#ifndef MAYA_GPU_PORTABLE
+    static const char* expand = std::getenv("IK2_IQ_EXPAND_VEC");
+    static const bool vector_expand = expand && std::atoi(expand);
+    if (vector_expand && (type == kIQ2_XXS || type == kIQ1_S) && n % 256 == 0 &&
+        ((uintptr_t) blocks & 1) == 0 && ((uintptr_t) out & 15) == 0) {
+        const size_t groups = n / 8;
+        if (type == kIQ2_XXS)
+            MAYA_LAUNCH(grid(groups), kBlk, s, iq_expand_f16_kernel<kIQ2_XXS>)(blocks, groups, (uint4*) out);
+        else
+            MAYA_LAUNCH(grid(groups), kBlk, s, iq_expand_f16_kernel<kIQ1_S>)(blocks, groups, (uint4*) out);
+        check("iq_expand_f16");
+        return;
+    }
+#endif
     if (sub32_type(type) && n % 32 == 0) {
         IK2_LAUNCH_QF(grid(n / 32), kBlk, s, qf_type(type), decode_f16_sub32_kernel)(type, blocks, n / 32, out);
         check("decode_f16_sub32");
@@ -11175,6 +11533,21 @@ void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStrea
     MAYA_LAUNCH(grid(n), kBlk, s, decode_f32_kernel)(type, blocks, n, out);
     check("decode_f32");
 }
+void embedding_q4k_rms(const uint8_t* table, const int* token_pos, const float* weight,
+                       int width, float eps, float* out, int* pos, cudaStream_t s) {
+    MAYA_LAUNCH_DYN(1, kBlk, (size_t) width * sizeof(float), s, embedding_q4k_rms_kernel<false>)(
+        table, token_pos, weight, width, eps, out, pos, 0);
+    check("embedding_q4k_rms");
+}
+
+void embedding_q4k_rms_rows(const uint8_t* table, const int* tokens, const float* weight, int rows,
+                            int width, float eps, float* out, int* pos, int pos0, cudaStream_t s) {
+    if (rows <= 0) return;
+    MAYA_LAUNCH_DYN((unsigned) rows, kBlk, (size_t) width * sizeof(float), s, embedding_q4k_rms_kernel<true>)(
+        table, tokens, weight, width, eps, out, pos, pos0);
+    check("embedding_q4k_rms_rows");
+}
+
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
     if (type == kQ2_0 || type == kMXFP4) {
         for (size_t i = 0; i < n; ++i) out[i] = decode_value_q2_fp4(type, blocks, i);
@@ -11183,6 +11556,91 @@ void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
     for (size_t i = 0; i < n; ++i) out[i] = decode_value(type, blocks, i);
 }
 
+
+#ifndef MAYA_GPU_PORTABLE
+template <int Type, bool Scatter = false>
+static bool launch_iq_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out,
+                                   cudaStream_t s, const int* tokens = nullptr, const float* route_weights = nullptr) {
+    if (T < 1 || T > 64 || N <= 0 || N % 16 || K <= 0 || K % 256 ||
+        ((uintptr_t) weights & 1) || ((uintptr_t) x & 15) || arch_class() < 80)
+        return false;
+    if (T <= 16)
+        MAYA_LAUNCH(dim3(N / 16, (T + 7) / 8), 256, s, iq_prefill_gemm_kernel<Type, 1, Scatter>)(
+            weights, x, N, K, T, out, tokens, route_weights, {});
+    else if (T <= 32)
+        MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 4, Scatter>)(
+            weights, x, N, K, T, out, tokens, route_weights, {});
+    else
+        MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 8, Scatter>)(
+            weights, x, N, K, T, out, tokens, route_weights, {});
+    check("iq_prefill_gemm");
+    return true;
+}
+#endif
+
+bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
+#ifndef MAYA_GPU_PORTABLE
+    return launch_iq_prefill_gemm<kIQ2_XXS>(weights, x, N, K, T, out, s);
+#else
+    return false;
+#endif
+}
+
+bool iq1_s_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
+#ifndef MAYA_GPU_PORTABLE
+    return launch_iq_prefill_gemm<kIQ1_S>(weights, x, N, K, T, out, s);
+#else
+    return false;
+#endif
+}
+
+#ifndef MAYA_GPU_PORTABLE
+void iq_prefill_tile_offsets(const int* starts, int* tiles, int experts, int row_begin, int rows, cudaStream_t s,
+                             int max_expert_rows, int tile_rows, int min_expert_rows) {
+    MAYA_LAUNCH(1, kIqPrefillMaxExperts, s, iq_prefill_tiles_kernel)(starts, tiles, experts, row_begin, rows,
+                                                                  max_expert_rows, tile_rows, min_expert_rows);
+    check("iq_prefill_tile_offsets");
+}
+
+void iq_prefill_grouped_gemm(int type, const uint8_t* const* weights, size_t weight_offset,
+                            const uint16_t* x, const int* token_rows, int N, int K, int row_begin, int rows, int experts,
+                            const int* starts, const int* tiles, float* output, cudaStream_t s, int max_tiles,
+                            int tile_rows) {
+    // Sum of the expert tile counts is bounded by one partial tile per expert
+    // plus the number of full tiles. CTAs beyond the device's total return.
+    const dim3 launch(N / 16, max_tiles ? max_tiles : experts + rows / tile_rows);
+    const IqPrefillGroups groups{weights, weight_offset, starts, tiles, experts, row_begin, rows};
+    auto enqueue = [&]<int Type>() {
+        auto tile = [&]<int TokenTiles>() {
+            MAYA_LAUNCH(launch, 256, s, iq_prefill_gemm_kernel<Type, TokenTiles, false, true>)(
+                nullptr, x, N, K, 0, output, token_rows, nullptr, groups);
+        };
+        switch (tile_rows) {
+        case 8: tile.template operator()<1>(); break;
+        case 32: tile.template operator()<4>(); break;
+        case kIqPrefillRowsPerTile: tile.template operator()<kIqPrefillRowsPerTile / 8>(); break;
+        default: std::abort();
+        }
+    };
+    switch (type) {
+    case kIQ2_XXS: enqueue.template operator()<kIQ2_XXS>(); break;
+    case kIQ2_XS: enqueue.template operator()<kIQ2_XS>(); break;
+    case kIQ1_S: enqueue.template operator()<kIQ1_S>(); break;
+    case kIQ1_M: enqueue.template operator()<kIQ1_M>(); break;
+    default: std::abort();
+    }
+    check("iq_prefill_grouped_gemm");
+}
+
+bool iq_prefill_gemm_scatter(int type, const uint8_t* weights, const uint16_t* x, int N, int K, int T,
+                             const int* tokens, const float* route_weights, float* out, cudaStream_t s) {
+    if (type == kIQ1_S)
+        return launch_iq_prefill_gemm<kIQ1_S, true>(weights, x, N, K, T, out, s, tokens, route_weights);
+    if (type == kIQ2_XXS)
+        return launch_iq_prefill_gemm<kIQ2_XXS, true>(weights, x, N, K, T, out, s, tokens, route_weights);
+    return false;
+}
+#endif
 
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s) {

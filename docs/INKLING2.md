@@ -192,6 +192,21 @@ To run it (no setup in `maya.py` yet):
     EOF
     python serve/server.py --engine maya --config ik2.json
 
+### Reloading CUDA kernels during development
+
+On Linux with CUDA, build `maya-ik2` and `maya-ik2-cuda-backend`. Start the engine once with
+`--kernel-watch /absolute/path/to/libmaya-ik2-cuda-backend.so`. In a server config, put the flag
+and module path in `args`. The engine checks for a replacement at the next request boundary
+when all slots are idle. It drains outstanding launches and rebuilds captured CUDA graphs as
+needed. Weights and the KV cache stay loaded. Failed loads leave the working backend active
+and the engine logs the error.
+
+After editing a kernel, rebuild the module target and publish the new file by an atomic rename
+in the directory the server watches. ABI v1 covers block projections, FP16 and FP8 attention,
+IQ expert gate/up and down projections, expert fetch copies, and the decode combine and
+convolution. Engine changes, persistent buffer layout changes, and a new ABI require an engine
+restart. Use an uncached prompt when comparing implementations that change arithmetic.
+
 ### 6.1 Measured
 
 UD-Q4_K_XL, KV in FP16, the experts in pinned host memory, PCIe 5:
@@ -576,8 +591,11 @@ of Inkling 2 Small (the layer-major passes) is read on every card: GPU 0 runs it
 it holds, and each expert in RAM goes to the card whose link and work would end the layer soonest (each link's speed with
 all cards copying at once and an expert's time are measured at load); the other cards send each pick's row back and GPU 0
 adds every expert's rows in index order, as one card does - the same bits as GPU 0 alone, so the same answers on 1, 2 and 3
-cards (cards of one kind; a card of another kind leaves its share to GPU 0). `IK2_PFX=0`: GPU 0 alone, as before;
-`IK2_PFX_LOG=1`: what each card ran a pass. Each other card keeps ~0.3 GB for it (a few dozen fewer experts there). Inkling 2
+cards (cards of one kind; a card of another kind leaves its share to GPU 0). On two CUDA GPUs, `IK2_PFX_PEER_SUM=1`
+can return one weighted FP32 subtotal per token on layers where the second GPU runs at least two picks per token on
+average. This reduces PCIe traffic and changes the FP32 addition order. It reserves about 72 MiB extra on the second
+GPU for a 4096-token pass. `IK2_PFX=0` uses GPU 0 alone. `IK2_PFX_LOG=1` reports what each GPU ran per pass.
+Each other card keeps ~0.3 GB for its prefill scratch (a few dozen fewer experts there). Inkling 2
 Mini's prompts are not layer-major passes and stay on GPU 0. Where the first card alone holds every expert it still runs
 alone. `IK2_PF_GPU1=1` and `IK2_DRAFT_GPU=1` use GPU 1 only; `IK2_EP=1` / `IK2_TP=1` stay two-card modes. Not on AMD or
 Windows yet (the same refusals as two cards).
