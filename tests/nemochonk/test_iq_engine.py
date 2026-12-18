@@ -23,8 +23,8 @@ import tempfile
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools" / "nemochonk"))
 sys.path.insert(0, str(ROOT / "tools" / "qwen4"))
+sys.path.insert(0, str(ROOT / "tools" / "nemochonk"))
 import make_tiny_gguf as M  # noqa: E402
 import synth as S  # noqa: E402
 from q4gguf import GGUFWriter, GGML_TYPES, GGML_TYPE_IDS, INT32, STRING  # noqa: E402
