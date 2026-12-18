@@ -4614,6 +4614,10 @@ class cuda_backend final : public backend {
                 mixed_lead_zerocopy_ = (lzc_env >= 0) ? (lzc_env == 1) : devs_[(size_t) helper_di_].integrated;
                 const int dha_env    = env_flag("MAYA_NC_DECODE_HELPER_ALL");
                 mixed_decode_helper_all_ = (dha_env >= 0) ? (dha_env == 1) : devs_[(size_t) helper_di_].integrated;
+                // When UMA Helper runs all decode experts in Lead's shadow (T<=8), mid-session expert swapping
+                // gives no decode benefit and changes prefill partial-sum grouping between requests; default off
+                // for strict cross-request and MTP determinism (still overridable via MAYA_NC_REBALANCE_EVERY).
+                if (mixed_decode_helper_all_) { rebalance_every_ = 0; }
                 const char * reb_ev  = std::getenv("MAYA_NC_REBALANCE_EVERY");
                 if (reb_ev && *reb_ev) {
                     char * end = nullptr;
