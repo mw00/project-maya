@@ -16057,8 +16057,9 @@ class cuda_backend final : public backend {
 #elif defined(MAYA_USE_HIP)
         const uint64_t ws_margin_0 = (256ull << 20) + vw_max_bytes + volta_ws_extra;
 #else
+        const uint64_t long_ctx_ws_extra = (n_ctx_ > 262144) ? (128ull << 20) : 0ull;
         const uint64_t ws_margin_0 = ((devs_[0].free_bytes > (10ull << 30)) ? (384ull << 20) : (256ull << 20)) +
-                                     vw_max_bytes + volta_ws_extra;
+                                     vw_max_bytes + volta_ws_extra + long_ctx_ws_extra;
 #endif
         const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes;
         const uint64_t helper_ws_margin = (256ull << 20);
@@ -22067,16 +22068,21 @@ class cuda_backend final : public backend {
             NCCK(cudaMalloc(&kv.v, vb ? vb : 1u));
             if (kb) { NCCK(cudaMemset(kv.k, 0, kb)); }
             if (vb) { NCCK(cudaMemset(kv.v, 0, vb)); }
+#if defined(MAYA_USE_HIP)
+            const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
+#else
+            const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable;
+#endif
             if (kv_stream_on_) {
-                NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, cudaHostAllocMapped | cudaHostAllocPortable));
-                NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, cudaHostAllocMapped | cudaHostAllocPortable));
+                NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, kv_host_flags));
+                NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, kv_host_flags));
                 NCCK(cudaHostGetDevicePointer(&kv.hd_k, kv.h_k, 0));
                 NCCK(cudaHostGetDevicePointer(&kv.hd_v, kv.h_v, 0));
                 if (hkb) { std::memset(kv.h_k, 0, hkb); }
                 if (hvb) { std::memset(kv.h_v, 0, hvb); }
             }
             if (kv_idx_host_) {
-                NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, cudaHostAllocMapped | cudaHostAllocPortable));
+                NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
                 NCCK(cudaHostGetDevicePointer(&kv.idx_k, kv.h_idx_k, 0));
                 if (ib) { std::memset(kv.h_idx_k, 0, ib); }
             } else {
