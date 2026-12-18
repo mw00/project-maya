@@ -577,4 +577,7 @@ inline bool prefill_cpu_on(const char* v) {
 namespace maya::sycl_compat::glm {
 bool prompt_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
                  float scale, int T, float* ctx, cudaStream_t s, bool lat_q8);
+// the same attention on the matrix units (src/platform/sycl_glm_prompt_attn_xmx.cpp), asked by prompt_attn first
+bool prompt_attn_xmx(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
+                     int n_head, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8);
 }  // namespace maya::sycl_compat::glm

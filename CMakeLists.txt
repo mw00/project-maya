@@ -327,11 +327,19 @@ if(MAYA_ENABLE_SYCL)
   add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
                                                        src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp
                                                        src/platform/sycl_glm_prompt_attn.cpp
+                                                       src/platform/sycl_glm_prompt_attn_xmx.cpp
                                                        src/kernels/cuda/glm_v100_stub.cpp)
   # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
   set_source_files_properties(src/platform/sycl_glm_prompt_attn.cpp PROPERTIES
                               INCLUDE_DIRECTORIES ${_glm_sycl_src}/src/kernels/cuda)
   target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
+  # (the prompt attention on the matrix units against its reference and its rate: built by name, as the engines are
+  #  - tests/sycl_prompt_attn_parity.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_prompt_attn_parity.cpp")
+    add_executable(sycl_prompt_attn_parity EXCLUDE_FROM_ALL tests/sycl_prompt_attn_parity.cpp)
+    target_link_libraries(sycl_prompt_attn_parity PRIVATE glm_sycl_kernels)
+    set_target_properties(sycl_prompt_attn_parity PROPERTIES CXX_STANDARD 20)
+  endif()
   maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
                         core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
                         core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu

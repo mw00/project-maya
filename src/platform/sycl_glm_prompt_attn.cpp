@@ -75,6 +75,16 @@ int mode() {   // 1 on (default), 0 the engine's kernel, 2 check
     return m;
 }
 
+int xmx_mode() {   // MAYA_GLM_INTEL_ATTN_XMX: 0 off (default), 1 the matrix units (sycl_glm_prompt_attn_xmx.cpp), 2 check
+    static const int m = [] {
+        const char* e = std::getenv("MAYA_GLM_INTEL_ATTN_XMX");
+        if (e == nullptr) return 0;
+        if (std::strcmp(e, "check") == 0) return 2;
+        return std::atoi(e) != 0 ? 1 : 0;
+    }();
+    return m;
+}
+
 template <class R, class F>
 void launch(sycl::queue& q, const char* name, R range, F f) {
     Prof& P = prof();
@@ -216,14 +226,43 @@ void attn_check(const float* ctx, const float* ref, int T, int n_head, cudaStrea
         std::fprintf(stderr, "maya (Intel) attention check: %lld launches compared, %lld with a difference\n", c, w);
 }
 
-}  // namespace
+// check of the matrix units against this file's form: the two figures of tests/sycl_prompt_attn_parity.cpp - the
+// context's relative L2 over all of it, and the worst (token, head) - counted on the host
+void attn_check_near(const float* ctx, const float* ref, int T, int n_head, cudaStream_t s) {
+    const size_t n = (size_t) T * n_head * KV;
+    std::vector<float> A(n), B(n);
+    cudaStreamSynchronize(s);
+    cudaMemcpy(A.data(), ctx, n * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(B.data(), ref, n * sizeof(float), cudaMemcpyDeviceToHost);
+    double num = 0.0, den = 0.0, worst = 0.0;
+    size_t worst_at = 0;
+    for (size_t r = 0; r < n / KV; ++r) {
+        double rn = 0.0, rd = 0.0;
+        for (int j = 0; j < KV; ++j) {
+            const double d = (double) A[r * KV + j] - (double) B[r * KV + j];
+            rn += d * d;
+            rd += (double) B[r * KV + j] * (double) B[r * KV + j];
+        }
+        num += rn, den += rd;
+        const double rel = std::sqrt(rn / std::max(1e-30, rd));
+        if (rel > worst) worst = rel, worst_at = r;
+    }
+    const double rel = std::sqrt(num / std::max(1e-30, den));
+    const bool ok = rel <= 2e-3 && worst <= 2e-2;
+    static std::atomic<long long> calls{0}, wrong{0};
+    const long long c = calls.fetch_add(1) + 1, w = wrong.fetch_add(ok ? 0 : 1) + (ok ? 0 : 1);
+    if (c == 1 || !ok || (c & (c - 1)) == 0)
+        std::fprintf(stderr, "maya (Intel) attention check: %lld launches of the matrix units against the F32 form on "
+                             "%d tokens: relative L2 %.3e, worst head %.3e%s; %lld outside\n",
+                     c, T, rel, worst, ok ? "" : " - outside 2e-3 and 2e-2", w);
+}
 
-// The prompt attention for T tokens (the engine's mla_attn, F32 form).  false: not taken - the caller launches the
-// engine's kernel (tools/intel_src_pass.py, LINE_PATCH: in front of that launch).
-bool prompt_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
-                 float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
-    static thread_local bool engine_kernel = false;   // (check: the engine's own launch, asked from here)
-    if (engine_kernel || mode() == 0 || T <= 0 || n_sel_max <= 0 || n_head <= 0 || n_head % CG != 0) return false;
+thread_local bool engine_kernel = false;   // (check: the engine's own launch, asked from here, is not taken)
+
+// This file's form for T tokens into ctx (check_engine: MAYA_GLM_INTEL_ATTN=check - the engine's kernel run beside it
+// and compared).  false: no memory for the scores.
+bool f32_form(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
+              float scale, int T, float* ctx, cudaStream_t s, bool lat_q8, bool check_engine) {
     const int nmax = (n_sel_max + CH - 1) / CH * CH;
     const size_t per_tok = (size_t) n_head * ((size_t) nmax + (size_t) (nmax / CH) + 1) * sizeof(float);
     static const size_t budget = [] {
@@ -266,7 +305,7 @@ bool prompt_attn(const float* q_abs, const uint16_t* lat, const int* cells, cons
     for (int t0 = 0; t0 < T; t0 += tile)
         attn_tile(q, q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8, t0, std::min(tile, T - t0), nmax, S,
                   SC, INV);
-    if (mode() == 2) {
+    if (check_engine) {
         float* ref = nullptr;
         if (cudaMalloc((void**) &ref, (size_t) T * n_head * KV * sizeof(float)) == cudaSuccess) {
             engine_kernel = true;
@@ -279,6 +318,38 @@ bool prompt_attn(const float* q_abs, const uint16_t* lat, const int* cells, cons
         }
     }
     return true;
+}
+
+}  // namespace
+
+// The prompt attention for T tokens (the engine's mla_attn).  false: not taken - the caller launches the engine's
+// kernel (tools/intel_src_pass.py, LINE_PATCH: in front of that launch).  MAYA_GLM_INTEL_ATTN_XMX: the matrix units
+// (sycl_glm_prompt_attn_xmx.cpp) first; not asked for, or not taken there, this file's F32 form as MAYA_GLM_INTEL_ATTN
+// says.
+bool prompt_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
+                 float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
+    if (engine_kernel || T <= 0 || n_sel_max <= 0 || n_head <= 0) return false;
+    const int xm = xmx_mode();
+    if (xm != 0) {
+        float* ref = nullptr;
+        if (xm == 2 && cudaMalloc((void**) &ref, (size_t) T * n_head * KV * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            std::fprintf(stderr, "maya (Intel) attention check: no room for the F32 form's answer of %d tokens - the "
+                                 "matrix units are not compared\n",
+                         T);
+        }
+        if (prompt_attn_xmx(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8)) {
+            if (ref != nullptr) {
+                if (n_head % CG == 0 && f32_form(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ref, s, lat_q8, false))
+                    attn_check_near(ctx, ref, T, n_head, s);
+                cudaFree(ref);
+            }
+            return true;
+        }
+        if (ref != nullptr) cudaFree(ref);
+    }
+    if (mode() == 0 || n_head % CG != 0) return false;
+    return f32_form(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8, mode() == 2);
 }
 
 }  // namespace maya::sycl_compat::glm
