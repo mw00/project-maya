@@ -16816,7 +16816,10 @@ class cuda_backend final : public backend {
                 uint64_t exp_lead_b = 0, exp_help_b = 0;
                 if (lg.ffn == ffn_kind::moe) {
                     const uint64_t pb = lg.up_stride + lg.dn_stride;
-                    if (lg.exp_tier.empty()) {
+                    if (lg.has_helper) {
+                        exp_lead_b = (uint64_t) lg.n_lead_exp * pb;
+                        exp_help_b = (uint64_t) lg.n_helper_exp * pb;
+                    } else if (lg.exp_tier.empty()) {
                         if (mixed_helper_ && lg.di == helper_di_) { exp_help_b = (uint64_t) n_exp_ * pb; }
                         else                                      { exp_lead_b = (uint64_t) n_exp_ * pb; }
                     } else {
@@ -16843,8 +16846,12 @@ class cuda_backend final : public backend {
                 if (mtp_layer_.ffn == ffn_kind::moe && mixed_helper_ && helper_di_ >= 0 &&
                     (size_t) helper_di_ < devs_.size()) {
                     const uint64_t pb = mtp_layer_.up_stride + mtp_layer_.dn_stride;
-                    for (uint8_t tr : mtp_layer_.exp_tier) {
-                        if (tr == 3u) { exp_help_b += pb; }
+                    if (mtp_layer_.has_helper) {
+                        exp_help_b = (uint64_t) mtp_layer_.n_helper_exp * pb;
+                    } else {
+                        for (uint8_t tr : mtp_layer_.exp_tier) {
+                            if (tr == 3u) { exp_help_b += pb; }
+                        }
                     }
                     devs_[(size_t) helper_di_].vram_helper += exp_help_b;
                 }
@@ -18236,7 +18243,14 @@ class cuda_backend final : public backend {
                 for (const auto & l : layers_) {
                     if (l.ffn != ffn_kind::moe) { continue; }
                     const uint64_t pb = l.up_stride + l.dn_stride;
-                    if (l.exp_tier.empty()) {
+                    if (l.has_helper) {
+                        ev_b += (uint64_t) l.n_lead_exp * pb;
+                        er_b += (uint64_t) l.n_helper_exp * pb;
+                        for (uint8_t tr : l.exp_tier) {
+                            if (tr == 1u)      { er_b += pb; }
+                            else if (tr == 2u) { es_b += pb; }
+                        }
+                    } else if (l.exp_tier.empty()) {
                         if (mixed_helper_ && l.di == helper_di_) { er_b += (uint64_t) n_exp_ * pb; }
                         else                                     { ev_b += (uint64_t) n_exp_ * pb; }
                     } else {
@@ -18498,14 +18512,18 @@ class cuda_backend final : public backend {
                     }
                     if (l.ffn == ffn_kind::moe) {
                         if (l.di == (int) di) {
-                            if (l.exp_tier.empty()) {
+                            if (l.has_helper) {
+                                slots += (int64_t) l.n_lead_exp;
+                            } else if (l.exp_tier.empty()) {
                                 if (!(mixed_helper_ && l.di == helper_di_)) { slots += (int64_t) n_exp_; }
                             } else {
                                 slots += (int64_t) l.n_vram_slots;
                             }
                         }
                         if (mixed_helper_ && (int) di == helper_di_) {
-                            if (l.exp_tier.empty()) {
+                            if (l.has_helper) {
+                                slots += (int64_t) l.n_helper_exp;
+                            } else if (l.exp_tier.empty()) {
                                 if (l.di == helper_di_) { slots += (int64_t) n_exp_; }
                             } else {
                                 for (uint8_t tr : l.exp_tier) {
