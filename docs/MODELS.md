@@ -413,7 +413,7 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| **[NemoChonk-Nano-95B-A7B-Preview · Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; lossless MXFP4 routed experts + BF16 dense weights + inline MTP; plus `3.34 GB` BF16 vision `mmproj`) | 60.0 GB (+ 3.34 GB vision) | NVIDIA from Volta (V100, 1/2/3+ GPUs) and RTX 20/30/40/50 on (CUDA); AMD Gorgon Halo / Strix Halo, Halo + discrete Radeon (RX 7900 XTX) mixed lead/helper, and standalone discrete Radeon cards (HIP); Intel Arc on Windows 11 and Linux / WSL2 (SYCL) |
+| **[NemoChonk-Nano-95B-A7B-Preview · Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; lossless MXFP4 routed experts + BF16 dense weights + inline MTP; plus `3.34 GB` BF16 vision `mmproj`) | 60.0 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on Tesla V100 1/2/3 cards, and by `@needmorevram` on RTX 3090 + RTX 5060 Ti); AMD Gorgon Halo, Halo + RX 7900 XTX mixed lead/helper, and standalone RX 7900 XTX (HIP); Intel Arc B580 on Windows 11 and Linux / WSL2 (SYCL) |
 
 - **Where the experts live:** all weights stay in VRAM when they fit (for example on two or three 32 GB GPUs with
   tensor parallel, or on a 96–192 GB unified-memory AMD APU via direct read); on a mixed APU + discrete Radeon PC,
@@ -423,6 +423,7 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
 - **Drafting:** uses the model's built-in MTP block (`--drafting mtp` / `auto`); every drafted token is verified by the
   model, keeping greedy answers identical.
 - **Text and pictures:** `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (`3.34 GB`) runs on demand on CUDA, HIP, SYCL, or CPU with zero persistent VRAM held between pictures; one request at a time.
+- **Thinking length:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens at the default level): leave `max_tokens` unset or at `8,192` or more, or pick a lower thinking level.
 
 ## Community quants of GLM-5.3-Flash
 
