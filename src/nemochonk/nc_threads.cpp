@@ -1,107 +1,296 @@
 #include "nc_threads.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include <immintrin.h>
 #define NC_HAVE_X86_F16C_DISPATCH 1
+#elif defined(_MSC_VER)
+#include <intrin.h>
 #endif
 namespace nc {
-int physical_core_count() {
+namespace {
+inline void cpu_relax() {
+#if defined(_MSC_VER)
+    _mm_pause();
+#elif defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+void pin_thread_to_cpu(std::thread & th, int cpu_id) {
+    if (cpu_id < 0) { return; }
+#if defined(__linux__)
+    if (cpu_id >= CPU_SETSIZE) { return; }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu_id, &set);
+    (void) pthread_setaffinity_np(th.native_handle(), sizeof(set), &set);
+#else
+    (void) th;
+#endif
+}
+}  // namespace
+
+std::vector<std::vector<int>> numa_physical_cpus() {
     const int logical = (int) std::max(1u, std::thread::hardware_concurrency());
 #if defined(__linux__)
-    std::ifstream fc("/sys/devices/system/cpu/online");
-    std::set<std::pair<int, int>> cores;
-    const int n = (int) std::max(1u, std::thread::hardware_concurrency());
-    for (int c = 0; c < n; ++c) {
+    cpu_set_t aff;
+    CPU_ZERO(&aff);
+    const bool have_aff = (sched_getaffinity(0, sizeof(aff), &aff) == 0);
+    std::set<std::pair<int, int>> seen_cores;
+    std::map<int, std::vector<int>> by_node;
+    const int limit = std::min(logical, (int) CPU_SETSIZE);
+    for (int c = 0; c < limit; ++c) {
+        if (have_aff && !CPU_ISSET(c, &aff)) { continue; }
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
         std::ifstream f1(base + "core_id"), f2(base + "physical_package_id");
         int core = -1, pkg = -1;
-        if ((f1 >> core) && (f2 >> pkg)) { cores.insert({pkg, core}); }
+        if (!(f1 >> core) || !(f2 >> pkg)) { continue; }
+        if (!seen_cores.insert({pkg, core}).second) { continue; }
+        int node = pkg >= 0 ? pkg : 0;
+        // Prefer actual NUMA node id from sysfs if present (handles SNC / sub-NUMA / EPYC NPS)
+        for (int n = 0; n < 16; ++n) {
+            std::ifstream fn("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/node" + std::to_string(n) + "/cpulist");
+            if (fn.good()) { node = n; break; }
+        }
+        by_node[node].push_back(c);
     }
-    if (!cores.empty()) { return std::min(logical, (int) cores.size()); }
+    if (!by_node.empty()) {
+        const char * env_numa = std::getenv("MAYA_NC_NUMA");
+        const bool force_single = (env_numa && (std::strcmp(env_numa, "0") == 0 || std::strcmp(env_numa, "off") == 0));
+        if (force_single || by_node.size() == 1) {
+            std::vector<int> all;
+            for (auto & kv : by_node) { all.insert(all.end(), kv.second.begin(), kv.second.end()); }
+            return {std::move(all)};
+        }
+        std::vector<std::vector<int>> out;
+        out.reserve(by_node.size());
+        for (auto & kv : by_node) {
+            if (!kv.second.empty()) { out.push_back(std::move(kv.second)); }
+        }
+        if (!out.empty()) { return out; }
+    }
 #endif
-    return logical;
+    std::vector<int> fallback;
+    fallback.reserve((size_t) logical);
+    for (int c = 0; c < logical; ++c) { fallback.push_back(c); }
+    return {std::move(fallback)};
 }
+
+int physical_core_count() {
+    const int logical = (int) std::max(1u, std::thread::hardware_concurrency());
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<char> buf(len);
+        auto * info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data());
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, info, &len)) {
+            int cores = 0;
+            for (DWORD off = 0; off < len;) {
+                auto * rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                if (rec->Size == 0) { break; }
+                ++cores;
+                off += rec->Size;
+            }
+            if (cores > 0) { return std::min(cores, logical); }
+        }
+    }
+    return logical;
+#elif defined(__linux__)
+    const auto nodes = numa_physical_cpus();
+    int total = 0;
+    for (const auto & v : nodes) { total += (int) v.size(); }
+    return total > 0 ? std::min(logical, total) : logical;
+#else
+    return logical;
+#endif
+}
+
 struct thread_pool::impl {
     std::vector<std::thread> workers;
-    std::mutex mtx;
-    std::condition_variable cv_start, cv_done;
-    uint64_t generation = 0;
-    bool stop = false;
-    int active = 0;
+    int spin_us = 200;
+
+    // Current batch (set by caller before publishing gen_)
     const std::function<void(int64_t, int64_t)> * fn = nullptr;
-    int64_t n = 0, chunk = 1, n_chunks = 0;
-    std::atomic<int64_t> next{0};
+    int64_t n = 0;
+    int64_t chunk = 1;
+    int64_t n_chunks = 0;
+    bool    active_batch = false;
+
+    // 64-bit ticket: (generation << 32) | next_chunk_index (same lock-free design as ds4_pool.hpp)
+    alignas(64) std::atomic<uint64_t> ticket{0};
+    alignas(64) std::atomic<uint64_t> gen{0};
+    alignas(64) std::atomic<int64_t>  done{0};
+    alignas(64) std::atomic<int>      sleeping{0};
+    std::atomic<bool> stop{false};
+
+    std::mutex mtx;
+    std::condition_variable cv_start;
     std::mutex err_mtx;
     std::exception_ptr err;
-    void run_chunks() {
+
+    void run_chunks(uint64_t g) {
+        int64_t local_done = 0;
+        const int64_t nc = n_chunks;
+        const int64_t ch = chunk;
+        const int64_t nn = n;
+        const auto * f   = fn;
         for (;;) {
-            const int64_t c = next.fetch_add(1);
-            if (c >= n_chunks) { break; }
-            const int64_t b = c * chunk;
-            const int64_t e = std::min(n, b + chunk);
-            try { (*fn)(b, e); }
-            catch (...) {
+            uint64_t t = ticket.load(std::memory_order_acquire);
+            if ((t >> 32) != g) { break; }
+            const int64_t c = (int64_t) (t & 0xffffffffu);
+            if (c >= nc) { break; }
+            if (!ticket.compare_exchange_weak(t, t + 1u, std::memory_order_acq_rel)) { continue; }
+            const int64_t b = c * ch;
+            const int64_t e = std::min(nn, b + ch);
+            try {
+                (*f)(b, e);
+            } catch (...) {
                 std::lock_guard<std::mutex> lk(err_mtx);
                 if (!err) { err = std::current_exception(); }
             }
+            ++local_done;
+        }
+        if (local_done > 0) {
+            done.fetch_add(local_done, std::memory_order_acq_rel);
         }
     }
+
     void loop() {
         uint64_t seen = 0;
         for (;;) {
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                cv_start.wait(lk, [&] { return stop || generation != seen; });
-                if (stop) { return; }
-                seen = generation;
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t g;
+            unsigned spin = 0;
+            for (;;) {
+                g = gen.load(std::memory_order_acquire);
+                if (g != seen || stop.load(std::memory_order_relaxed)) { break; }
+                cpu_relax();
+                if (spin_us <= 0 ||
+                    ((++spin & 0xffu) == 0u &&
+                     std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us))) {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    sleeping.fetch_add(1, std::memory_order_seq_cst);
+                    cv_start.wait(lk, [&] {
+                        return gen.load(std::memory_order_seq_cst) != seen || stop.load(std::memory_order_seq_cst);
+                    });
+                    sleeping.fetch_sub(1, std::memory_order_release);
+                }
             }
-            run_chunks();
-            { std::lock_guard<std::mutex> lk(mtx); if (--active == 0) { cv_done.notify_one(); } }
+            if (stop.load(std::memory_order_acquire)) { return; }
+            seen = g;
+            run_chunks(g);
         }
     }
 };
-thread_pool::thread_pool(int n_threads) : p_(new impl) {
+
+thread_pool::thread_pool(int n_threads, const std::vector<int> & pin_cpus, int spin_us, bool caller_helps) : p_(new impl) {
     if (n_threads <= 0) { n_threads = physical_core_count(); }
     n_threads_ = std::max(1, n_threads);
-    p_->workers.reserve((size_t) n_threads_ - 1);
-    for (int i = 1; i < n_threads_; ++i) { p_->workers.emplace_back([this] { p_->loop(); }); }
+    p_->spin_us = std::max(0, spin_us);
+    const int n_workers = caller_helps ? (n_threads_ - 1) : n_threads_;
+    const int pin_off   = caller_helps ? 1 : 0;
+    p_->workers.reserve((size_t) std::max(0, n_workers));
+    for (int i = 0; i < n_workers; ++i) {
+        p_->workers.emplace_back([this] { p_->loop(); });
+        if (!pin_cpus.empty()) {
+            pin_thread_to_cpu(p_->workers.back(), pin_cpus[(size_t) (i + pin_off) % pin_cpus.size()]);
+        }
+    }
 }
+
 thread_pool::~thread_pool() {
-    { std::lock_guard<std::mutex> lk(p_->mtx); p_->stop = true; }
+    p_->stop.store(true, std::memory_order_release);
+    { std::lock_guard<std::mutex> lk(p_->mtx); }
     p_->cv_start.notify_all();
     for (auto & t : p_->workers) { t.join(); }
 }
+
+void thread_pool::start(int64_t n, const std::function<void(int64_t, int64_t)> & fn, int64_t min_chunk) {
+    p_->active_batch = false;
+    if (n <= 0) { return; }
+    if (p_->workers.empty()) {
+        fn(0, n);
+        return;
+    }
+    int64_t chunk = 1;
+    if (min_chunk > 0) {
+        const int64_t target = (n + (int64_t) n_threads_ * 4 - 1) / ((int64_t) n_threads_ * 4);
+        chunk = std::max(min_chunk, target);
+    }
+    const int64_t nc     = (n + chunk - 1) / chunk;
+    const uint64_t g     = (p_->gen.load(std::memory_order_relaxed) + 1u) & 0xffffffffu;
+    p_->ticket.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
+    p_->fn           = &fn;
+    p_->n            = n;
+    p_->chunk        = chunk;
+    p_->n_chunks     = nc;
+    p_->err          = nullptr;
+    p_->done.store(0, std::memory_order_relaxed);
+    p_->active_batch = true;
+    p_->ticket.store(g << 32, std::memory_order_release);
+    p_->gen.store(g, std::memory_order_seq_cst);
+    if (p_->sleeping.load(std::memory_order_seq_cst) > 0) {
+        std::lock_guard<std::mutex> lk(p_->mtx);
+        p_->cv_start.notify_all();
+    }
+}
+
+void thread_pool::help() {
+    if (!p_->active_batch) { return; }
+    p_->run_chunks(p_->gen.load(std::memory_order_acquire));
+}
+
+void thread_pool::wait() {
+    if (!p_->active_batch) { return; }
+    const int64_t nc = p_->n_chunks;
+    while (p_->done.load(std::memory_order_acquire) < nc) {
+        cpu_relax();
+    }
+    p_->fn = nullptr;
+    p_->active_batch = false;
+    if (p_->err) {
+        std::exception_ptr e = p_->err;
+        p_->err = nullptr;
+        std::rethrow_exception(e);
+    }
+}
+
 void thread_pool::parallel_for(int64_t n, const std::function<void(int64_t, int64_t)> & fn, int64_t min_chunk) {
     if (n <= 0) { return; }
-    min_chunk = std::max<int64_t>(1, min_chunk);
-    if (p_->workers.empty() || n <= min_chunk) { fn(0, n); return; }
-    const int64_t target = (n + (int64_t) n_threads_ * 4 - 1) / ((int64_t) n_threads_ * 4);
-    const int64_t chunk = std::max(min_chunk, target);
-    {
-        std::lock_guard<std::mutex> lk(p_->mtx);
-        p_->fn = &fn; p_->n = n; p_->chunk = chunk; p_->n_chunks = (n + chunk - 1) / chunk;
-        p_->next.store(0); p_->active = (int) p_->workers.size(); p_->err = nullptr; ++p_->generation;
-    }
-    p_->cv_start.notify_all();
-    p_->run_chunks();
-    {
-        std::unique_lock<std::mutex> lk(p_->mtx);
-        p_->cv_done.wait(lk, [&] { return p_->active == 0; });
-        p_->fn = nullptr;
-    }
-    if (p_->err) { std::exception_ptr e = p_->err; p_->err = nullptr; std::rethrow_exception(e); }
+    if (p_->workers.empty() || (min_chunk > 0 && n <= min_chunk)) { fn(0, n); return; }
+    start(n, fn, min_chunk);
+    help();
+    wait();
 }
 
 namespace {
@@ -131,7 +320,7 @@ inline uint16_t f32_to_f16_scalar(float f) {
     if (f > 65504.0f) { f = 65504.0f; }
     else if (f < -65504.0f) { f = -65504.0f; }
     uint32_t u;
-    std::memcpy(&u, &f, sizeof(u));
+    std::memcpy(&u, &f, sizeof(f));
     const uint16_t s = (uint16_t) ((u >> 16) & 0x8000u);
     const int      e = (int) ((u >> 23) & 0xffu) - 127 + 15;
     uint32_t       m = u & 0x7fffffu;
@@ -311,7 +500,6 @@ void i8_blk256_sum_range_avx2(const int8_t * const * q_ins, const float * const 
         for (int i = 0; i < 256; i += 16) {
             const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(tmp + i), vinv));
             const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(tmp + i + 8), vinv));
-            // Pack 2x8 int32 -> 16 int16 -> 16 int8 (lane-permuted, fix with permute4x64)
             const __m256i p16 = _mm256_packs_epi32(i0, i1);
             const __m256i p16_ord = _mm256_permute4x64_epi64(p16, 0xD8);
             const __m128i lo16 = _mm256_castsi256_si128(p16_ord);

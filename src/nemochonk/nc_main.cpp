@@ -677,6 +677,7 @@ int run(int argc, char ** argv) {
             c.ram_gb = a.ram_gb;
             c.discrete_only = a.discrete_only;
             c.gpu_arch = a.gpu_arch;
+            c.n_threads = a.cpu_threads;
             be = nc::make_cuda_backend(*m, c);
 #endif
         }
