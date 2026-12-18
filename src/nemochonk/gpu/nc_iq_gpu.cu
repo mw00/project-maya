@@ -1688,6 +1688,215 @@ __global__ void iq_test_group_pairs_kernel(const int32_t * __restrict__ ids, int
     }
 }
 
+
+// ================================================================================================
+// 3. Tiled grouped MoE kernels (dp4a): prompt reading on CUDA GPUs without WMMA (Pascal)
+// ================================================================================================
+// A block takes 16 * RM output rows of one expert and that expert's (token, expert) pairs in tiles of 16 * PN, and
+// walks the dot product in 64-value slices. Each slice's weight rows are decoded to int8 in shared memory once and
+// the tile's int8 activations are staged once (gathered through sorted_pairs); each thread accumulates an RM-row x
+// PN-pair block in registers across the whole dot product, with no warp reductions. The slices are double-buffered:
+// a thread issues its global loads for slice s + 1 into registers (IQ3_S's scale, grid-index, high-bit and sign
+// bytes, two words a row, and its share of the activations) before computing slice s from shared memory, then
+// decodes them into the other buffer, so one barrier a slice and the loads overlap the dp4a work. The grouped
+// kernels above give each output row a warp and re-read every pair's activations for every row.
+//
+// IQ3_S only for now: one scale per 32 values (db in iq_decode8 depends on ib alone), so a 32-value sub-block is 8
+// dp4a and one scaled add. Thread tx owns rows tx + 16 i, so a warp's 16 consecutive rows write one 64-byte run per
+// pair. Routing is skewed (Mistral 5 Nano, a 2K prompt: 12% of the experts take half the pairs, a quarter take 8 or
+// fewer), so the launcher runs this twice, a narrow tile for the experts with few pairs and a wide one for the rest;
+// a block whose expert is in the other class returns at once.
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+constexpr int kTiKS = 64;                  // int8 values a slice
+
+template <uint32_t TYPE, int TAB_WORDS, int RM, int PN, bool DOWN>
+__global__ __launch_bounds__(256) void moe_iq_tiled_dp4a_kernel(
+        const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table, uint64_t expert_stride,
+        int n_in, int n_out, int k, const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+        const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+        const float * __restrict__ wts, const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        float * __restrict__ y, bool wave_local, int min_pairs, int max_pairs) {
+    static_assert(TYPE == T_IQ3_S, "the tiled kernel assumes one scale per 32 values and IQ3_S's block layout");
+    constexpr int BM    = 16 * RM;             // output rows a block
+    constexpr int BN    = 16 * PN;             // pairs a tile
+    constexpr int KW    = kTiKS / 4;           // int32 words a staged row
+    constexpr int SW    = KW + 1;              // + 1 against bank conflicts
+    constexpr int NS    = kTiKS / 32;          // 32-value sub-blocks a slice
+    constexpr int SPB   = 256 / kTiKS;         // slices a super-block
+    constexpr int LPR   = 32 / SPB;            // lanes that decode one row's slice (8 values each)
+    constexpr int NPASS = BM / (8 * SPB);      // rows a lane decodes a slice
+    constexpr int XW    = (BN * KW + 255) / 256;
+    constexpr int XD    = (BN * NS + 255) / 256;
+    constexpr int B     = IqTraits<TYPE>::B;
+    static_assert(BM % (8 * SPB) == 0, "a block's rows divide into warp passes");
+    const int u = (int) blockIdx.y;
+    if (u >= *d_n_uniq) { return; }
+    const int p0 = exp_off[u], p1 = exp_off[u + 1];
+    if (p1 - p0 < min_pairs || p1 - p0 > max_pairs) { return; }
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+
+    __shared__ uint32_t s_tab[TAB_WORDS];
+    __shared__ int32_t  sW[2][BM * SW];
+    __shared__ int32_t  sX[2][BN * SW];
+    __shared__ float    sWd[2][BM * NS];
+    __shared__ float    sXd[2][BN * NS];
+    __shared__ int32_t  sIn[BN];
+    __shared__ int32_t  sOut[BN];
+    __shared__ float    sWt[BN];
+    iq_load_tab<TYPE, true>(s_tab);
+
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int dr   = lane / LPR, q = lane % LPR, l = q & 3, qb = q >> 2;
+    const int tx   = tid & 15, ty = tid >> 4;
+    const int row0 = (int) blockIdx.x * BM;
+    const int nb   = n_in >> 8, nst = nb * SPB;
+    const size_t rb = (size_t) nb * (size_t) B;
+    const int32_t * xq32 = reinterpret_cast<const int32_t *>(xq);
+    const size_t xq_w  = (size_t) (n_in >> 2);
+    const size_t xd_st = (size_t) (n_in >> 5);
+
+    for (int c0 = p0; c0 < p1; c0 += BN) {
+        const int m = min(BN, p1 - c0);
+        __syncthreads();
+        for (int c = tid; c < BN; c += 256) {
+            int32_t in_i = 0, out_i = 0;
+            float   wt   = 0.0f;
+            if (c < m) {
+                const int32_t pr = sorted_pairs[c0 + c];
+                if constexpr (DOWN) {
+                    in_i  = wave_local ? (c0 + c) : pr;
+                    out_i = pr;
+                    wt    = wts[pr];
+                } else {
+                    in_i  = pr / k;
+                    out_i = wave_local ? (c0 + c) : pr;
+                }
+            }
+            sIn[c] = in_i; sOut[c] = out_i; sWt[c] = wt;
+        }
+        __syncthreads();
+        uint32_t ra[NPASS], rbits[NPASS];
+        int32_t  xr[XW];
+        float    xdr[XD];
+        auto fetch = [&](int st) {
+            const int b = st / SPB, h = st % SPB, ib = h * NS + qb;
+            #pragma unroll
+            for (int n = 0; n < NPASS; ++n) {
+                const int row = row0 + warp * SPB + dr + n * 8 * SPB;
+                uint32_t A = 0u, Bb = 0u;
+                if (row < n_out) {
+                    const uint8_t * blk = exp_base + (size_t) row * rb + (size_t) b * (size_t) B;
+                    const uint32_t d16 = (uint32_t) __ldg(blk) | ((uint32_t) __ldg(blk + 1) << 8);
+                    const uint32_t q2  = (uint32_t) __ldg(blk + 2 + 8 * ib + 2 * l) |
+                                         ((uint32_t) __ldg(blk + 3 + 8 * ib + 2 * l) << 8);
+                    A  = d16 | (q2 << 16);
+                    Bb = (uint32_t) __ldg(blk + 106 + (ib >> 1)) | ((uint32_t) __ldg(blk + 66 + ib) << 8) |
+                         ((uint32_t) __ldg(blk + 74 + 4 * ib + l) << 16);
+                }
+                ra[n] = A; rbits[n] = Bb;
+            }
+            #pragma unroll
+            for (int n = 0; n < XW; ++n) {
+                const int e = tid + 256 * n, c = e / KW, wd = e % KW;
+                xr[n] = (e < BN * KW && c < m)
+                    ? __ldg(&xq32[(size_t) sIn[c] * xq_w + (size_t) b * 64u + (size_t) (h * KW + wd)]) : 0;
+            }
+            #pragma unroll
+            for (int n = 0; n < XD; ++n) {
+                const int e = tid + 256 * n, c = e / NS, sb = e % NS;
+                xdr[n] = (e < BN * NS && c < m)
+                    ? __ldg(&xd[(size_t) sIn[c] * xd_st + (size_t) b * 8u + (size_t) (h * NS + sb)]) : 0.0f;
+            }
+        };
+        auto store = [&](int st, int buf) {         // IQ3_S's decode (iq_decode8) on the fetched bytes
+            const int ib = (st % SPB) * NS + qb;
+            #pragma unroll
+            for (int n = 0; n < NPASS; ++n) {
+                const int rr = warp * SPB + dr + n * 8 * SPB;
+                const uint32_t A = ra[n], Bb = rbits[n];
+                const float    d   = __half2float(__ushort_as_half((unsigned short) (A & 0xffffu)));
+                const uint32_t q2  = A >> 16, sc = Bb & 255u, hb = (Bb >> 8) & 255u, sgn = (Bb >> 16) & 255u;
+                const int      s   = (ib & 1) ? (int) (sc >> 4) : (int) (sc & 15u);
+                const uint32_t i0  = (q2 & 255u) | ((hb << (8 - 2 * l)) & 256u);
+                const uint32_t i1  = (q2 >> 8)   | ((hb << (7 - 2 * l)) & 256u);
+                const int      lw  = qb * 8 + 2 * l;
+                sW[buf][rr * SW + lw]     = iq_sgn4(s_tab[i0], sgn);
+                sW[buf][rr * SW + lw + 1] = iq_sgn4(s_tab[i1], sgn >> 4);
+                if (l == 0) { sWd[buf][rr * NS + qb] = d * (float) (1 + 2 * s); }
+            }
+            #pragma unroll
+            for (int n = 0; n < XW; ++n) {
+                const int e = tid + 256 * n;
+                if (e < BN * KW) { sX[buf][(e / KW) * SW + e % KW] = xr[n]; }
+            }
+            #pragma unroll
+            for (int n = 0; n < XD; ++n) {
+                const int e = tid + 256 * n;
+                if (e < BN * NS) { sXd[buf][(e / NS) * NS + e % NS] = xdr[n]; }
+            }
+        };
+        float facc[RM][PN];
+        #pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            #pragma unroll
+            for (int j = 0; j < PN; ++j) { facc[i][j] = 0.0f; }
+        }
+        fetch(0);
+        store(0, 0);
+        __syncthreads();
+        for (int st = 0; st < nst; ++st) {
+            const int buf = st & 1;
+            if (st + 1 < nst) { fetch(st + 1); }
+            #pragma unroll
+            for (int sb = 0; sb < NS; ++sb) {
+                int32_t acc[RM][PN];
+                #pragma unroll
+                for (int i = 0; i < RM; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < PN; ++j) { acc[i][j] = 0; }
+                }
+                #pragma unroll
+                for (int wd = 0; wd < 8; ++wd) {
+                    int32_t wv[RM], xv[PN];
+                    #pragma unroll
+                    for (int i = 0; i < RM; ++i) { wv[i] = sW[buf][(tx + 16 * i) * SW + sb * 8 + wd]; }
+                    #pragma unroll
+                    for (int j = 0; j < PN; ++j) { xv[j] = sX[buf][(ty * PN + j) * SW + sb * 8 + wd]; }
+                    #pragma unroll
+                    for (int i = 0; i < RM; ++i) {
+                        #pragma unroll
+                        for (int j = 0; j < PN; ++j) { acc[i][j] = __dp4a(wv[i], xv[j], acc[i][j]); }
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < RM; ++i) {
+                    const float wd_s = sWd[buf][(tx + 16 * i) * NS + sb];
+                    #pragma unroll
+                    for (int j = 0; j < PN; ++j) { facc[i][j] += (wd_s * sXd[buf][(ty * PN + j) * NS + sb]) * (float) acc[i][j]; }
+                }
+            }
+            if (st + 1 < nst) { store(st + 1, buf ^ 1); }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int j = 0; j < PN; ++j) {
+            const int c = ty * PN + j;
+            if (c >= m) { continue; }
+            #pragma unroll
+            for (int i = 0; i < RM; ++i) {
+                const int row = row0 + tx + 16 * i;
+                if (row >= n_out) { continue; }
+                const float v = facc[i][j];
+                y[(size_t) sOut[c] * (size_t) n_out + (size_t) row] = DOWN ? sWt[c] * v : iq_clamped_relu2(v);
+            }
+        }
+    }
+}
+#endif
+
 // Dispatch macro across all 10 supported IQ/K super-block types.
 #define NC_IQ_DISPATCH(TYPE, FN, ...)                                          \
     switch (TYPE) {                                                            \
@@ -1879,6 +2088,49 @@ void launch_dense_dp4a_impl(const uint8_t * W, const int8_t * xq, const float * 
     }
     NC_IQ_CK(cudaGetLastError());
 }
+
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+template <uint32_t TYPE, int TAB_WORDS, int RM, int PN>
+void launch_tiled_class(bool down, const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                        int n_in, int n_out, int k, int max_u, const int32_t * uniq_eids, const int32_t * exp_off,
+                        const int32_t * sorted_pairs, const int32_t * d_n_uniq, const float * wts,
+                        const int8_t * xq, const float * xd, float * y, bool wave_local, int min_pairs, int max_pairs,
+                        cudaStream_t st) {
+    const dim3 grid((unsigned) iq_grid_for(n_out, 16 * RM), (unsigned) max_u, 1u);
+    if (down) {
+        moe_iq_tiled_dp4a_kernel<TYPE, TAB_WORDS, RM, PN, true><<<grid, 256, 0, st>>>(
+            W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y,
+            wave_local, min_pairs, max_pairs);
+    } else {
+        moe_iq_tiled_dp4a_kernel<TYPE, TAB_WORDS, RM, PN, false><<<grid, 256, 0, st>>>(
+            W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y,
+            wave_local, min_pairs, max_pairs);
+    }
+    NC_IQ_CK(cudaGetLastError());
+}
+
+// Two classes by an expert's pairs (measured on a Tesla P40 with Mistral 5 Nano's recorded routing): 64 rows x 32
+// pairs for up to 32 pairs, 64 x 64 above.
+template <uint32_t TYPE, int TAB_WORDS>
+void launch_tiled_dp4a_impl(bool down, const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                            int n_in, int n_out, int k, int max_u, const int32_t * uniq_eids, const int32_t * exp_off,
+                            const int32_t * sorted_pairs, const int32_t * d_n_uniq, const float * wts,
+                            const int8_t * xq, const float * xd, float * y, bool wave_local, cudaStream_t st) {
+    if constexpr (TYPE == T_IQ3_S) {
+        constexpr int kNarrow = 32;
+        launch_tiled_class<TYPE, TAB_WORDS, 4, 2>(down, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
+            exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y, wave_local, 1, kNarrow, st);
+        launch_tiled_class<TYPE, TAB_WORDS, 4, 4>(down, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
+            exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y, wave_local, kNarrow + 1, 1 << 30, st);
+    } else {
+        (void) down; (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out; (void) k; (void) max_u;
+        (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq; (void) wts; (void) xq; (void) xd;
+        (void) y; (void) wave_local; (void) st;
+        throw nc::error("nc_iq_gpu: the tiled grouped kernels take IQ3_S only");
+    }
+}
+#endif
 
 }  // namespace
 
@@ -2152,5 +2404,35 @@ void iq_gpu_d2h(void * dst, const void * src, size_t bytes) {
 }
 
 void iq_gpu_sync() { NC_IQ_CK(cudaDeviceSynchronize()); }
+
+
+bool iq_gpu_tiled_supported(uint32_t type) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    return type == T_IQ3_S;
+#else
+    (void) type;
+    return false;
+#endif
+}
+
+void iq_gpu_launch_moe_grouped_tiled_dp4a(uint32_t type, bool down, const uint8_t * W, const uint8_t * const * table,
+                                          uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                          const int32_t * uniq_eids, const int32_t * exp_off,
+                                          const int32_t * sorted_pairs, const int32_t * d_n_uniq, const float * wts,
+                                          const void * xq, const float * xd, float * y, bool wave_local,
+                                          void * stream) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (max_u <= 0 || n_out <= 0 || n_in <= 0) { return; }
+    if ((n_in & 255) != 0) { throw nc::error("nc_iq_gpu: n_in must be a multiple of 256 for the tiled kernels"); }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    NC_IQ_DISPATCH(type, launch_tiled_dp4a_impl, down, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
+                   exp_off, sorted_pairs, d_n_uniq, wts, reinterpret_cast<const int8_t *>(xq), xd, y, wave_local, st);
+#else
+    (void) type; (void) down; (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out; (void) k;
+    (void) max_u; (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq; (void) wts;
+    (void) xq; (void) xd; (void) y; (void) wave_local; (void) stream;
+    throw nc::error("nc_iq_gpu: the tiled grouped kernels are CUDA only");
+#endif
+}
 
 }  // namespace nc
