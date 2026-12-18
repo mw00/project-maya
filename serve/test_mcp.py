@@ -352,11 +352,34 @@ class ToolLoop(unittest.TestCase):
         self.start(call_script("fake__echo", text="again"))          # the model never stops calling
         code, text = self.post({"strata_mcp": True})
         mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
-        self.assertEqual(len(self.engine.prompts), 3)                # 2 rounds of tools, then the limit
+        # 2 rounds of tools; the third call is closed with the limit note and the model gets one last answer, whose
+        # call is not run either
+        self.assertEqual(len(self.engine.prompts), 4)
+        self.assertEqual(sum(m["event"] == "call" for m in mcp), 2)
+        self.assertEqual([m for m in mcp if m["event"] == "limit"], [{"event": "limit", "max_rounds": 2}])
+        self.assertEqual(sum(bool(m.get("skipped")) for m in mcp), 2)
+        self.assertTrue(mcp[-1].get("skipped"))
+        self.assertIn("Not run: this answer has used its 2 rounds of tool calls.", self.engine.prompt_text(3))
+        self.assertEqual(self.chunks(text)[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(Path(self.log.name).read_text().count('"call"'), 2)   # the server ran 2 calls only
+
+    def test_max_rounds_ends_in_an_answer(self):
+        """The model still asks for a tool at the limit: it is told so and answers from what it has."""
+        again = call_script("fake__echo", text="again")
+        self.start(again, again, again, "</think>\n\nFrom what I found: again.")
+        code, text = self.post({"strata_mcp": True})
+        self.assertEqual(code, 200, text)
+        cs = self.chunks(text)
+        mcp = [c["strata_mcp"] for c in cs if "strata_mcp" in c]
+        self.assertEqual(len(self.engine.prompts), 4)
         self.assertEqual(sum(m["event"] == "call" for m in mcp), 2)
         self.assertIn({"event": "limit", "max_rounds": 2}, mcp)
-        self.assertTrue(mcp[-1].get("skipped"))
-        self.assertEqual(self.chunks(text)[-1]["choices"][0]["finish_reason"], "stop")
+        last = self.engine.prompt_text(3)
+        self.assertIn("<tool_response>\nNot run: this answer has used its 2 rounds of tool calls. Answer the user "
+                      "now", last)
+        content = "".join((c["choices"][0]["delta"].get("content") or "") for c in cs)
+        self.assertTrue(content.endswith("From what I found: again."), content)
+        self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "stop")
 
     def test_stop_during_a_tool(self):
         """Closing the connection while a slow tool runs stops the tool (notifications/cancelled) and the loop."""
