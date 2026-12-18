@@ -555,10 +555,10 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
             }
             r.cold = v == 1;
         } else if (k == "slot") {  // the one conversation that may take this request (--parallel), 0-based
-            if (!whole() || v < 0 || v > 1023) {
+            if (!whole() || v < 0) {
                 return bad("a conversation number (0 up) is needed");
             }
-            r.slot = (int32_t) v;
+            r.slot = i32();
         } else {
             // the drafting's keys (nc_draft.h); any other key is a later one or another engine's (3.2): ignored
             std::string e2;
@@ -953,7 +953,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     const bool        mtp_on       = !par_no_draft && opt.mtp;
     const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
-                         "logit_bias=1 starts=1 think_soft=1",
+                         "logit_bias=1 starts=1 think_soft=1 slot=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
                          (unsigned long long) bi.experts_ram, opt.vision_proj ? "nemochonk" : "none",
                          spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);

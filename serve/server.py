@@ -3671,6 +3671,22 @@ class Service:
         if n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
+        # id_slot (llama.cpp's): pin the request to one conversation (GEN slot=<n>); only engines that advertise
+        # INFO slot=1 honour it - others would silently ignore it
+        slot = req.get("id_slot")
+        if slot is not None:
+            if isinstance(slot, bool) or not isinstance(slot, int) or slot < -1:
+                raise ValueError("id_slot: an integer >= 0 (or -1 for auto) is needed")
+            if slot >= 0:
+                info = getattr(self.engine, "info", None) or {}
+                if info.get("slot") != 1:
+                    eng = info.get("engine_kind") or info.get("engine") or "this engine"
+                    raise ValueError(f"id_slot is not supported by {eng}")
+                n_slots = getattr(self.engine, "multi", 0) or 1
+                if slot >= n_slots:
+                    raise ValueError(
+                        f"id_slot={slot} is out of range (this engine has {n_slots} "
+                        f"conversation{'s' if n_slots != 1 else ''}: 0..{n_slots - 1})")
 
     def _is_deepseek_1214(self) -> bool:
         """Select DeepSeek-V4.1-Flash-1214's span-based tokenization (keeps 1017 models unchanged)."""
