@@ -744,12 +744,12 @@ __global__ void scale_y_cols_kernel(float * __restrict__ y, const float * __rest
 __global__ void quant_x_q8_indexed_kernel(const float * __restrict__ x, int x_stride,
                                           const int32_t * __restrict__ pair_ids, int n_pairs,
                                           int32_t * __restrict__ xq, float * __restrict__ xd, int n_in) {
-    const int b    = (int) blockIdx.x;
+    const int nb   = n_in >> 5;
+    const int b    = (int) blockIdx.x * ((int) blockDim.x >> 5) + ((int) threadIdx.x >> 5);
     const int pi   = (int) blockIdx.y;
-    if (pi >= n_pairs) { return; }
+    if (pi >= n_pairs || b >= nb) { return; }
     const int t    = pair_ids[pi];
     const int lane = (int) (threadIdx.x & 31);
-    const int nb   = n_in >> 5;
     const float v  = x[(size_t) t * x_stride + (size_t) b * 32u + lane];
     const float mx = nc_warp_max(fabsf(v));
     const float d  = mx / 127.0f;
@@ -5169,7 +5169,7 @@ struct Workspace {
     float * routed = nullptr, * routed_norm = nullptr, * latent = nullptr, * routed_out = nullptr;
     float * router_logits = nullptr, * scores_idx = nullptr, * scores_attn = nullptr, * logits = nullptr;
     float * exp_up = nullptr, * router_wts = nullptr;
-    float * xd = nullptr, * x16_scale = nullptr;
+    float * xd = nullptr, * lat_xd = nullptr, * x16_scale = nullptr;
     __half * x16 = nullptr;
     float * part_max = nullptr, * mx_scalar = nullptr, * ptop_scalar = nullptr;
     nc_sumexp_t * part_sum = nullptr;
@@ -5178,7 +5178,7 @@ struct Workspace {
     int32_t * d_tokens = nullptr, * argmax_buf = nullptr;
     int64_t * d_pos0 = nullptr;
     uint32_t * d_seq = nullptr;
-    int32_t * xq = nullptr;
+    int32_t * xq = nullptr, * lat_xq = nullptr;
     uint32_t * helper_req = nullptr;
     int32_t * sel = nullptr;
     int32_t * part_id = nullptr, * id_scalar = nullptr;
@@ -5873,27 +5873,33 @@ class cuda_backend final : public backend {
         const size_t buf_sz = (size_t) std::max<int64_t>({(int64_t) Fdense_, Fx_, (int64_t) k_ * L_, 1});
         const size_t q8_max_in = (size_t) std::max<int64_t>({2 * E_, H_ * Vd_, (int64_t) Fdense_, Fx_, L_,
                                                             (int64_t) std::max<uint32_t>(1, k_) * Fx_, 128});
+        const size_t x16_max_in = (size_t) std::max<int64_t>({2 * E_, H_ * Vd_, (int64_t) Fdense_, Fx_, L_, 128});
         int pre_hip_batch_max = kBatchMax;
 #if defined(MAYA_USE_HIP)
-        const uint64_t per_tok_f =
+        const uint64_t pre_per_tok_f =
             (uint64_t) (S_ * E_ + 7 * E_ + (int64_t) qkv_sz + hp.gdp_channels() + (int64_t) buf_sz +
                         3 * GdpV_ + std::max<int64_t>(G_, 1) + G_ * R_ + E_ + Ih_ * Id_ + 2 * Id_ + Ih_ +
                         D_ + Vd_ + H_ * Vd_ + 3 * L_ + E_ + (int64_t) n_exp_ +
                         (int64_t) std::max<uint32_t>(1, k_) * Fx_ + (int64_t) std::max<uint32_t>(1, k_) * 3 +
                         (int64_t) (q8_max_in / 4u) + (int64_t) (q8_max_in / 32u) +
-                        (int64_t) ((q8_max_in + 1u) / 2u) + 2);
-        const uint64_t per_tok_b = per_tok_f * sizeof(float);
+                        (int64_t) (L_ / 4u) + (int64_t) (L_ / 32u) +
+                        (int64_t) ((x16_max_in + 1u) / 2u) + 2);
+        const uint64_t pre_per_tok_b = pre_per_tok_f * sizeof(float);
         if (devs_.size() == 1 && !devs_[0].integrated && !use_vram_stage_) {
             const uint64_t headroom =
                 devs_[0].budget > gpu0_fixed + total_mand_est ? (devs_[0].budget - gpu0_fixed - total_mand_est) : 0;
-            const int target_cap = std::min<int>(512, std::max<int>(kBatchMax, (int) opt.n_ubatch));
+            const bool discrete_offload = (gpu0_fixed + total_full_est > devs_[0].budget);
+            const int max_cap = discrete_offload ? 2048 : 512;
+            const int target_cap = discrete_offload
+                                       ? max_cap
+                                       : std::min<int>(512, std::max<int>(kBatchMax, (int) opt.n_ubatch));
             if (const char * bm_env = std::getenv("MAYA_NC_BATCH_MAX")) {
                 const int bm = std::atoi(bm_env);
-                if (bm >= kBatchMax && bm <= 512) { pre_hip_batch_max = bm; }
+                if (bm >= kBatchMax && bm <= 2048) { pre_hip_batch_max = bm; }
             } else if (headroom >= (2ull << 30)) {
                 while (pre_hip_batch_max * 2 <= target_cap) {
                     const int next_b = pre_hip_batch_max * 2;
-                    const uint64_t extra_b = (uint64_t) (next_b - kBatchMax) * per_tok_b + (32ull << 20);
+                    const uint64_t extra_b = (uint64_t) (next_b - kBatchMax) * pre_per_tok_b + (32ull << 20);
                     if (extra_b <= headroom / 8u) {
                         pre_hip_batch_max = next_b;
                     } else {
@@ -5902,7 +5908,7 @@ class cuda_backend final : public backend {
                 }
             }
             if (pre_hip_batch_max > kBatchMax) {
-                const uint64_t extra_b = (uint64_t) (pre_hip_batch_max - kBatchMax) * per_tok_b + (32ull << 20);
+                const uint64_t extra_b = (uint64_t) (pre_hip_batch_max - kBatchMax) * pre_per_tok_b + (32ull << 20);
                 if (gpu0_fixed + total_mand_est + extra_b <= devs_[0].budget) {
                     gpu0_fixed += extra_b;
                 } else {
@@ -7789,6 +7795,7 @@ class cuda_backend final : public backend {
             const size_t buf_sz = (size_t) std::max<int64_t>({fd_w, fx_w, (int64_t) k_ * L_, 1});
             const size_t q8_max_in = (size_t) std::max<int64_t>({2 * E_, h_w * Vd_, fd_w, fx_w, L_,
                                                                 (int64_t) std::max<uint32_t>(1, k_) * fx_w, 128});
+            const size_t x16_max_in_d = (size_t) std::max<int64_t>({2 * E_, h_w * Vd_, fd_w, fx_w, L_, 128});
             cudaSetDevice(d.runtime);
             Workspace & w = d.ws;
             w.streams = w.take((size_t) batch_max_ * S_ * E_);
@@ -7832,13 +7839,15 @@ class cuda_backend final : public backend {
             w.d_pos0 = reinterpret_cast<int64_t *>(w.take_i(2));
             w.d_seq  = reinterpret_cast<uint32_t *>(w.take_i(1));
             w.xq = w.take_i((size_t) batch_max_ * (q8_max_in / 4u));
+            w.lat_xq = w.take_i((size_t) batch_max_ * std::max<size_t>(1u, (size_t) L_ / 4u));
             if (mixed_helper_) {
                 w.helper_req = reinterpret_cast<uint32_t *>(w.take_i(
                     (size_t) batch_max_ * (size_t) std::max<int64_t>(1, L_ + 2 * (int64_t) std::max<uint32_t>(1, k_))));
             }
             w.xd = w.take((size_t) batch_max_ * (q8_max_in / 32u));
+            w.lat_xd = w.take((size_t) batch_max_ * std::max<size_t>(1u, (size_t) L_ / 32u));
             w.x16_scale = w.take((size_t) batch_max_);
-            w.x16 = reinterpret_cast<__half *>(w.take_i((size_t) batch_max_ * ((q8_max_in + 1u) / 2u)));
+            w.x16 = reinterpret_cast<__half *>(w.take_i((size_t) batch_max_ * ((x16_max_in_d + 1u) / 2u)));
             w.scores_idx = w.take((size_t) idx_batch_max_ * (size_t) n_ctx_);
             w.scores_attn = w.take((size_t) (h_w * topk_));
             w.sel = w.take_i((size_t) idx_batch_max_ * (size_t) topk_);
@@ -8156,6 +8165,11 @@ class cuda_backend final : public backend {
 #endif
             info_.description = desc;
         }
+#if defined(MAYA_USE_HIP)
+        if (!tp_ && !mixed_helper_ && !use_vram_stage_ && !devs_.empty() && !devs_[0].integrated && batch_max_ > 512) {
+            info_.preferred_prefill_chunk = batch_max_;
+        }
+#endif
         mem_.weights = total_model_bytes;
         const uint64_t state_per = (uint64_t) gdp_count_ *
                                    (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) +
@@ -8472,7 +8486,8 @@ class cuda_backend final : public backend {
         }
         st.vw_active = false;
         append_result r;
-        const int64_t step = opt.chunk > 0 ? opt.chunk : std::max<int64_t>(1, (int64_t) opt_.n_ubatch);
+        const int64_t step = opt.chunk > 0 ? opt.chunk
+                                           : std::max<int64_t>({1, (int64_t) opt_.n_ubatch, (int64_t) batch_max_});
         size_t si = 0;
         int64_t done = 0;
         rows_.clear();
@@ -8963,6 +8978,9 @@ class cuda_backend final : public backend {
     std::vector<void *> host_pinned_allocs_;
     std::vector<void *> plain_ram_allocs_;
     std::vector<int32_t> h_rids_;
+#if defined(MAYA_USE_HIP)
+    std::vector<int32_t> sdma_csr_pairs_;
+#endif
     bool token_embd_on_host_ = false;
     bool mtp_token_embd_on_host_ = false;
     bool use_vram_stage_ = false;
@@ -10893,10 +10911,11 @@ class cuda_backend final : public backend {
                                  cudaMemcpyDeviceToHost, d.copy_stream));
             NCCK(cudaEventRecord(d.ev_rids_done, d.copy_stream));
 
+            const bool reuse_lat = (l.ffn_gate_inp.type == l.ffn_latent_down.type);
+            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_lat, st);
             launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st);
             launch_clamped_relu2(w.buf_a, T * (int) Fx_, st);
             launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) Fx_, w.ffn_out, (int) E_, T, false, st);
-            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
             shexp_done = true;
 
             NCCK(cudaEventSynchronize(d.ev_rids_done));
@@ -10919,27 +10938,36 @@ class cuda_backend final : public backend {
                 }
                 std::memcpy(d.sdma_up_tbl_h[b], l.up_ptrs_h.data(), tbytes);
                 std::memcpy(d.sdma_dn_tbl_h[b], l.dn_ptrs_h.data(), tbytes);
+                const uint8_t * src_ups[64];
+                const uint8_t * src_dns[64];
+                std::vector<tiers::SsdCopyJob> ssd_jobs;
                 for (size_t si = 0; si < w_cnt; ++si) {
                     const int32_t eid = miss_eids[w_off + si];
-                    const uint8_t * src_up = nullptr;
-                    const uint8_t * src_dn = nullptr;
                     if (l.exp_tier[(size_t) eid] == 1u && l.ram_slot_of[(size_t) eid] >= 0) {
                         const size_t rslot = (size_t) l.ram_slot_of[(size_t) eid];
-                        src_up = l.up_ram_h + rslot * l.up_stride;
-                        src_dn = l.dn_ram_h + rslot * l.dn_stride;
+                        src_ups[si] = l.up_ram_h + rslot * l.up_stride;
+                        src_dns[si] = l.dn_ram_h + rslot * l.dn_stride;
                     } else {
                         const size_t rpos = (size_t) b * (size_t) d.sdma_slots + si;
                         uint8_t * dst_h_up = d.ssd_ring_up_h + rpos * d.ssd_ring_up_stride;
                         uint8_t * dst_h_dn = d.ssd_ring_dn_h + rpos * d.ssd_ring_dn_stride;
-                        std::memcpy(dst_h_up, l.h_up_src + (size_t) eid * l.up_stride, l.up_stride);
-                        std::memcpy(dst_h_dn, l.h_dn_src + (size_t) eid * l.dn_stride, l.dn_stride);
-                        src_up = dst_h_up;
-                        src_dn = dst_h_dn;
+                        ssd_jobs.push_back({dst_h_up, l.h_up_src + (size_t) eid * l.up_stride,
+                                            l.up_df, l.up_file_off + (uint64_t) eid * l.up_stride, (size_t) l.up_stride});
+                        ssd_jobs.push_back({dst_h_dn, l.h_dn_src + (size_t) eid * l.dn_stride,
+                                            l.dn_df, l.dn_file_off + (uint64_t) eid * l.dn_stride, (size_t) l.dn_stride});
+                        src_ups[si] = dst_h_up;
+                        src_dns[si] = dst_h_dn;
                     }
+                }
+                if (!ssd_jobs.empty()) {
+                    tiers::run_ssd_jobs(ssd_jobs, direct_io_ok_);
+                }
+                for (size_t si = 0; si < w_cnt; ++si) {
+                    const int32_t eid = miss_eids[w_off + si];
                     uint8_t * dst_up = d.sdma_up_d[b] + si * d.sdma_up_stride;
                     uint8_t * dst_dn = d.sdma_dn_d[b] + si * d.sdma_dn_stride;
-                    NCCK(cudaMemcpyAsync(dst_up, src_up, l.up_stride, cudaMemcpyHostToDevice, d.copy_stream));
-                    NCCK(cudaMemcpyAsync(dst_dn, src_dn, l.dn_stride, cudaMemcpyHostToDevice, d.copy_stream));
+                    NCCK(cudaMemcpyAsync(dst_up, src_ups[si], l.up_stride, cudaMemcpyHostToDevice, d.copy_stream));
+                    NCCK(cudaMemcpyAsync(dst_dn, src_dns[si], l.dn_stride, cudaMemcpyHostToDevice, d.copy_stream));
                     d.sdma_up_tbl_h[b][(size_t) eid] = dst_up;
                     d.sdma_dn_tbl_h[b][(size_t) eid] = dst_dn;
                 }
@@ -10967,11 +10995,34 @@ class cuda_backend final : public backend {
                 moe_done = true;
                 moe_reduced = true;
             } else if ((L_ % 256) == 0 && (Fx_ % 256) == 0 && n_exp_ <= 512) {
-                std::vector<std::vector<int32_t>> exp_pairs(n_exp_);
+                // Flat zero-malloc CSR of token-expert pairs
+                int32_t exp_cnt[512];
+                int32_t exp_off[513];
+                int32_t exp_cur[512];
+                std::memset(exp_cnt, 0, (size_t) n_exp_ * sizeof(int32_t));
                 for (int i = 0; i < n_pairs; ++i) {
                     const int32_t eid = d.sdma_rids_h[(size_t) i];
-                    if (eid >= 0 && (uint32_t) eid < n_exp_) { exp_pairs[(size_t) eid].push_back(i); }
+                    if (eid >= 0 && (uint32_t) eid < n_exp_) { ++exp_cnt[(size_t) eid]; }
                 }
+                int32_t tot_p = 0;
+                for (uint32_t e = 0; e < n_exp_; ++e) {
+                    exp_off[e] = tot_p;
+                    exp_cur[e] = tot_p;
+                    tot_p += exp_cnt[e];
+                }
+                exp_off[n_exp_] = tot_p;
+                sdma_csr_pairs_.resize((size_t) tot_p);
+                for (int i = 0; i < n_pairs; ++i) {
+                    const int32_t eid = d.sdma_rids_h[(size_t) i];
+                    if (eid >= 0 && (uint32_t) eid < n_exp_) {
+                        sdma_csr_pairs_[(size_t) exp_cur[(size_t) eid]++] = i;
+                    }
+                }
+                // Quantize w.latent ONCE per MoE layer into dedicated w.lat_xq/w.lat_xd (reused by all waves)
+                quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
+                    w.latent, (int) L_, w.lat_xq, w.lat_xd, (int) L_);
+                NCCK(cudaGetLastError());
+
                 auto exec_wave = [&](const int32_t * eids, int w_u, const uint8_t * const * up_tbl_d,
                                      const uint8_t * const * dn_tbl_d, int hslot, int comp_buf) {
                     if (w_u <= 0) { return; }
@@ -10985,10 +11036,16 @@ class cuda_backend final : public backend {
                     int32_t * hp_arr = d.sdma_wave_pairs_h[hslot];
                     int32_t n_wp = 0;
                     for (int u = 0; u < w_u; ++u) {
-                        hu[u] = eids[u];
+                        const int32_t eid = eids[u];
+                        hu[u] = eid;
                         ho[u] = n_wp;
-                        const auto & pv = exp_pairs[(size_t) eids[u]];
-                        for (int32_t pid : pv) { hp_arr[n_wp++] = pid; }
+                        const int32_t p0 = exp_off[(size_t) eid];
+                        const int32_t p1 = exp_off[(size_t) eid + 1u];
+                        const int32_t pc = p1 - p0;
+                        if (pc > 0) {
+                            std::memcpy(hp_arr + n_wp, sdma_csr_pairs_.data() + p0, (size_t) pc * sizeof(int32_t));
+                            n_wp += pc;
+                        }
                     }
                     ho[w_u] = n_wp;
                     d.sdma_wave_n_uniq_h[hslot][0] = (int32_t) w_u;
@@ -11001,14 +11058,12 @@ class cuda_backend final : public backend {
                         NCCK(cudaEventRecord(d.ev_vram_meta_done, st));
                         d.sdma_vram_meta_used = true;
                     }
-                    quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
-                        w.latent, (int) L_, w.xq, w.xd, (int) L_);
-                    moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 8), (unsigned) w_u, 1u), 256, 0, st>>>(
+                    moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 16), (unsigned) w_u, 1u), 256, 0, st>>>(
                         l.ffn_up_exps.d, up_tbl_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
-                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.xq, w.xd, w.exp_up);
-                    quant_x_q8_indexed_kernel<<<dim3((unsigned) (Fx_ >> 5), (unsigned) n_wp, 1u), 32, 0, st>>>(
+                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.lat_xq, w.lat_xd, w.exp_up);
+                    quant_x_q8_indexed_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_wp, 1u), 256, 0, st>>>(
                         w.exp_up, (int) Fx_, w.moe_sorted_pairs, n_wp, w.xq, w.xd, (int) Fx_);
-                    moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 8), (unsigned) w_u, 1u), 256, 0, st>>>(
+                    moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 16), (unsigned) w_u, 1u), 256, 0, st>>>(
                         l.ffn_down_exps.d, dn_tbl_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
                         w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
                         w.xq, w.xd, w.buf_a);
@@ -12463,6 +12518,9 @@ class cuda_backend final : public backend {
 #endif
         const bool can_graph = graph_on && (embd == nullptr) && (!any_ssd_) && (!mixed_helper_) &&
                                (!token_embd_on_host_) && (!use_vram_stage_) && (!promote_enabled_) &&
+#if defined(MAYA_USE_HIP)
+                               (devs_[0].sdma_slots == 0) &&
+#endif
                                (T <= kVerifyWindow) &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
         const bool use_pipe_graph = can_graph && !pipe_segs_.empty() && pipe_segs_[0].di == 0;
@@ -12925,7 +12983,10 @@ class cuda_backend final : public backend {
         if (promote_tok_acc_ < thresh) { return; }
         promote_tok_acc_ = 0;
         ++promote_step_;
-        const int max_swaps = (promote_step_ <= 4ull) ? 16 : 4;
+        int max_swaps = (promote_step_ <= 4ull) ? 24 : 4;
+        if (T >= 64) {
+            max_swaps = std::max<int>(max_swaps, std::min<int>(48, T / 16));
+        }
         for (auto & l : layers_) { promote_layer(l, max_swaps); }
         if (mtp_) { promote_layer(mtp_layer_, max_swaps); }
     }

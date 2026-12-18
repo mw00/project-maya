@@ -107,6 +107,7 @@ struct args {
     std::string backend = "cpu";
     std::string prefill = "512";
     int64_t     prefill_chunk = 512;
+    bool        prefill_chunk_given = false;
     int         cpu_threads = 0;
     int         parallel = 1;
     int         prompt_cache = -1;
@@ -247,9 +248,11 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--prefill-chunk") {
             if (!value(v) || !to_int(v, 1, INT32_MAX, n)) { return "--prefill-chunk needs a number from 1 up"; }
             a.prefill_chunk = n;
+            a.prefill_chunk_given = true;
         } else if (f == "--prefill") {
             if (!value(v) || (v != "auto" && !to_int(v, 1, INT32_MAX, n))) { return "--prefill needs auto or a number"; }
             a.prefill_chunk = v == "auto" ? 512 : n;
+            a.prefill_chunk_given = (v != "auto");
         } else if (f == "--parallel") {
             if (!value(v) || !to_int(v, 1, 1024, n)) { return "--parallel needs a number from 1 up"; }
             a.parallel = (int) n;
@@ -681,6 +684,9 @@ int run(int argc, char ** argv) {
         return fail(e.what(), 1);
     }
     const nc::backend_info bi = be->info();
+    if (!a.prefill_chunk_given && bi.preferred_prefill_chunk > a.prefill_chunk) {
+        a.prefill_chunk = bi.preferred_prefill_chunk;
+    }
     const nc::backend_memory bm = be->memory();
     say(strf("maya-nemochonk: model %s: %s, %u blocks (%u GDP, %u sparse-MQA), %u dense / %u MoE / %u none, "
              "%u experts top-%u, vocabulary %u, trained context %u%s",

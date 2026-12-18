@@ -74,6 +74,7 @@ struct backend_info {
     bool        mtp                = false;  // draft() works
     int32_t     verify_window      = 0;      // max inputs of one on-device verify-window append (0: none)
     bool        fast_greedy_argmax = false;  // append() can return exact greedy argmax IDs without copying full logits
+    int64_t     preferred_prefill_chunk = 0; // optional larger prefill chunk requested by backend (0: use default)
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
