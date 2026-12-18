@@ -450,6 +450,9 @@ LINE_PATCH = {
         (671, "const cudaError_t e = cudaHostAlloc(p, bytes, flags);",
          "const cudaError_t e = maya::sycl_compat::glm::tier_alloc(p, bytes, flags);"),
         (676, "cudaFreeHost(p);", "maya::sycl_compat::glm::tier_free(p);"),
+        # (a pinned tier in pieces no larger than one held import - maya_glm_held.h, held_piece_mb; 0 where the pages
+        #  cannot be held: one block, as before)
+        (2186, ": 0;", ": maya::sycl_compat::glm::held_piece_mb();"),
         (5611, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
         (2462, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
         # (the drive's look-ahead reads: on by default on Intel, two layers - maya_glm_sycl.h, ahead_default)

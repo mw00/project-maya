@@ -402,7 +402,12 @@ inline bool host_fetch_done(const void* key) {
 // the free RAM less its headroom), and what is short still comes from the drive.  Where a kernel would read the tier
 // the host copies instead (host_fetch_all, host_prefetch); a setting whose kernel polls the tier (MAYA_GLM_STREAM_FETCH)
 // or MAYA_GLM_INTEL_HFETCH=0 keeps the tier as it was, and so does MAYA_GLM_INTEL_PLAIN_RAM=0.
-// (tools/intel_src_pass.py, LINE_PATCH: pin_alloc / pin_free, the tier's release, glm_pin_budget.)
+// This is Windows' tier, and Linux's where the pages cannot be held.  On Linux the tier is the engine's pinned one, its
+// pages held (maya_glm_held.h), wherever they can be: a copy out of ordinary memory goes through a holding buffer, and
+// the card's fetch is the slower for it - an Arc Pro B60, GLM Maya-XS, one card on PCIe x8 reads a 2K prompt 177 -> 182
+// tok/s, an 8K prompt 443 -> 469 and decodes at 9.9 -> 11.0 tokens/s; one on PCIe x4 80 -> 83, 280 -> 283 and 7.2 -> 7.7
+// (2026-12-18).  MAYA_GLM_INTEL_PLAIN_RAM=1 asks for the ordinary tier on Linux as well.
+// (tools/intel_src_pass.py, LINE_PATCH: pin_alloc / pin_free, the tier's piece and its release, glm_pin_budget.)
 }  // namespace maya::sycl_compat::glm
 #include <cstdlib>
 #include <mutex>
@@ -410,11 +415,17 @@ inline bool host_fetch_done(const void* key) {
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
+#include "maya_glm_held.h"
 namespace maya::sycl_compat::glm {
 inline bool plain_tier_on() {
     static const bool on = [] {
         const char* e = std::getenv("MAYA_GLM_INTEL_PLAIN_RAM");
-        return host_fetch_on() && (e == nullptr || std::atoi(e) != 0);
+        if (!host_fetch_on()) return false;
+#if defined(_WIN32)
+        return e == nullptr || std::atoi(e) != 0;
+#else
+        return e != nullptr ? std::atoi(e) != 0 : !held_on();
+#endif
     }();
     return on;
 }
@@ -427,7 +438,7 @@ inline PlainBlocks& plain_blocks() {
     return b;
 }
 inline cudaError_t tier_alloc(void** p, size_t bytes, unsigned flags) {
-    if (!plain_tier_on()) return cudaHostAlloc(p, bytes, flags);
+    if (!plain_tier_on()) return held_alloc(p, bytes);
     const size_t n = bytes ? bytes : 1;
 #if defined(_WIN32)
     void* q = _aligned_malloc((n + 4095) / 4096 * 4096, 4096);
@@ -448,7 +459,7 @@ inline void tier_free(void* p) {
         std::lock_guard<std::mutex> lk(b.mu);
         const auto it = b.held.find(p);
         if (it == b.held.end()) {
-            cudaFreeHost(p);
+            held_free(p);
             return;
         }
         b.held.erase(it);
