@@ -537,6 +537,86 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                 self.assertNotIn(k, env_mw)
                 self.assertNotIn(k, env_sw)
 
+    def _run_setup_kv(self, ctx: int, kv_arg: str | None = None, prev: dict | None = None):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            nc_home = d / maya.NEMOCHONK
+            shard_dir = nc_home / "Maya-L"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            for fname in maya.nemochonk_entry("maya-l")["files"]:
+                (shard_dir / fname).write_bytes(b"GGUF")
+            fake_exe = d / "maya-nemochonk"
+            fake_exe.write_bytes(b"bin")
+            a = SimpleNamespace(
+                model=maya.NEMOCHONK, nemochonk_quant="maya-l", backend="cpu", yes=True,
+                plain=True, no_start=True, no_vision=True, check=False, rebuild=False,
+                model_dir=None, models_dir=str(d), context=ctx, kv=kv_arg, drafting=None,
+                port=8000, host="127.0.0.1", api_key=None, gpu=None, force_download=False,
+            )
+            oks, written_kv = [], []
+
+            def fake_write_cfg(*args, **kwargs):
+                # write_config_nemochonk(a, pc, meta, gguf, tok, ctx, kv, drafting, ...)
+                written_kv.append((args[5], args[6]))
+                return d / "cfg.json"
+
+            with mock.patch.object(maya, "say"), \
+                 mock.patch.object(maya, "ok", side_effect=oks.append), \
+                 mock.patch.object(maya, "NEMOCHONK_EXE", fake_exe), \
+                 mock.patch.object(maya, "check_pc", return_value={"backend": "cpu", "gpus": []}), \
+                 mock.patch.object(maya, "preflight_download", return_value=True), \
+                 mock.patch.object(maya, "tools_step", return_value=d / "llama"), \
+                 mock.patch.object(maya, "build_step", return_value={"backend": "cpu"}), \
+                 mock.patch.object(maya, "nemochonk_tokenizer_step", return_value=nc_home / "tok"), \
+                 mock.patch.object(maya, "file_incomplete", return_value=None), \
+                 mock.patch.object(maya, "sha256_checked", return_value=True), \
+                 mock.patch.object(maya, "write_config_nemochonk", side_effect=fake_write_cfg), \
+                 mock.patch.object(maya, "ablate_step"):
+                res = maya.set_up_nemochonk(a, prev or {})
+            self.assertEqual(res, d / "cfg.json")
+            self.assertEqual(len(written_kv), 1)
+            return written_kv[0], oks
+
+    def test_kv_defaults_to_f16_at_every_context(self):
+        gguf = Path("/models/NemoChonk-00001-of-00002.gguf")
+        pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1100", "integrated": False, "vram_gb": 24.0}]}
+        for ctx in (32768, 131072, 262144, 1048576):
+            (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=None, prev={})
+            self.assertEqual(got_ctx, ctx)
+            self.assertEqual(got_kv, "f16", f"expected f16 at ctx={ctx}")
+            self.assertFalse(any("switched back from Q8" in m for m in oks))
+            args = maya.nemochonk_platform_args(pc, gguf, got_ctx, got_kv, "auto", engine_flags={"--model"})
+            self.assertEqual(args[args.index("--kv") + 1], "f16")
+
+    def test_kv_q8_only_when_explicitly_requested(self):
+        gguf = Path("/models/NemoChonk-00001-of-00002.gguf")
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 32.0, "arch": 70}]}
+        for ctx in (32768, 131072, 262144):
+            for flag_val in ("q8", "q8_0", "int8"):
+                (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=flag_val, prev={})
+                self.assertEqual(got_ctx, ctx)
+                self.assertEqual(got_kv, "q8")
+                self.assertFalse(any("switched back from Q8" in m for m in oks))
+                args = maya.nemochonk_platform_args(pc, gguf, got_ctx, got_kv, "off", engine_flags={"--model"})
+                self.assertEqual(args[args.index("--kv") + 1], "q8")
+
+    def test_prev_q8_config_resets_to_f16_with_notice(self):
+        prev_q8 = {
+            "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+            "args": ["--serve", "--backend", "hip", "--max-context", "131072", "--kv", "q8"],
+        }
+        # Re-running setup without --kv q8 writes f16 and prints one plain line saying so
+        for ctx in (32768, 131072, 262144, 1048576):
+            (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=None, prev=prev_q8)
+            self.assertEqual(got_ctx, ctx)
+            self.assertEqual(got_kv, "f16")
+            notices = [m for m in oks if "Q8" in m and "F16" in m]
+            self.assertEqual(len(notices), 1, f"expected one plain reset line, got {oks!r}")
+        # Re-running with explicit --kv q8 keeps q8 with no reset notice
+        (got_ctx, got_kv), oks = self._run_setup_kv(131072, kv_arg="q8", prev=prev_q8)
+        self.assertEqual(got_kv, "q8")
+        self.assertFalse(any("switched back from Q8" in m for m in oks))
+
 
 if __name__ == "__main__":
     unittest.main()

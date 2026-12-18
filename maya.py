@@ -16228,10 +16228,11 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
          Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
     models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
-    kv = "q8" if str(getattr(a, "kv", None) or prev_kv).lower() in ("q8", "q8_0", "int8") else "f16"
+    kv_given = getattr(a, "kv", None)
+    kv = "q8" if str(kv_given or "").lower() in ("q8", "q8_0", "int8") else "f16"
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
-    if ctx >= 131072 and not getattr(a, "kv", None) and prev_kv == "f16":
-        kv = "q8"                                      # (recommend q8 KV at >=128K to preserve VRAM expert slots)
+    if not kv_given and str(prev_kv).lower() in ("q8", "q8_0", "int8"):
+        ok("KV cache switched back from Q8 to F16 (pass --kv q8 to use Q8)")
     draft_given = getattr(a, "drafting", None)
     drafting = draft_given if draft_given in ("auto", "mtp", "off") else nemochonk_default_drafting(pc)
     ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache, drafting {drafting})")
