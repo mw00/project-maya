@@ -1098,8 +1098,9 @@ def metal_gpus() -> list:
     """The Mac's one GPU, which shares its unified memory with the CPU.
     shortcut: 85% of the RAM stands for what Metal lets a program use (MTLDevice.recommendedMaxWorkingSetSize), the
     real figure is not asked - ask the engine for it if the estimate misleads."""
+    total = mem_gb()[0]
     return [{"index": 0, "name": S.out(["sysctl", "-n", "machdep.cpu.brand_string"]).strip() or "Apple GPU",
-             "vram_gb": 0.85 * mem_gb()[0], "vendor": "apple"}]
+             "vram_gb": 0.85 * total, "unified_gb": total, "vendor": "apple"}]
 
 
 def existing(path: Path) -> Path:
@@ -9359,7 +9360,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         start = lambda c, cmd, env, tag: (cmd, MB.cold_env(env), c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
         found = [] if backend == "cpu" else S.amd_gpus() if backend == "hip" else S.intel_gpus() \
-            if backend == "intel" else S.gpus()
+            if backend == "intel" else metal_gpus() if backend == "metal" else S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
             found = [by_index[i] for i in gpus if i in by_index]
