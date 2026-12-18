@@ -484,6 +484,59 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         )
         self.assertEqual(maya.ABLATE_MANIFESTS["nemochonk"], maya.NEMOCHONK_MANIFEST)
 
+    def test_intel_linux_sycl_immediate_commandlists_wiring(self):
+        import os
+        from unittest import mock
+        import serve.server as SV
+        keys = ("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS")
+        cfg_intel = {"backend": "intel", "args": ["--serve", "--backend", "sycl", "--gpus", "0"]}
+        cfg_sycl_arg = {"args": ["--serve", "--backend", "sycl", "--gpus", "0"]}
+        cfg_cuda = {"backend": "cuda", "args": ["--serve", "--backend", "cuda"]}
+        clean_env = {k: v for k, v in os.environ.items() if k not in keys}
+
+        # Linux/WSL2 SYCL sets both vars when unset
+        with mock.patch.object(maya.sys, "platform", "linux"), \
+             mock.patch.object(SV.sys, "platform", "linux"), \
+             mock.patch.dict(os.environ, clean_env, clear=True):
+            env_m = maya.apply_intel_linux_sycl_env({}, cfg_intel)
+            env_s = SV.child_env(cfg_intel)
+            env_arg = SV.child_env(cfg_sycl_arg)
+            env_cu = SV.child_env(cfg_cuda)
+            for k in keys:
+                self.assertEqual(env_m.get(k), "1")
+                self.assertEqual(env_s.get(k), "1")
+                self.assertEqual(env_arg.get(k), "1")
+                self.assertNotIn(k, env_cu)
+
+            # User shell override is preserved
+            os.environ["UR_L0_USE_IMMEDIATE_COMMANDLISTS"] = "0"
+            env_ovr = SV.child_env(cfg_intel)
+            self.assertEqual(env_ovr.get("UR_L0_USE_IMMEDIATE_COMMANDLISTS"), "0")
+            self.assertEqual(env_ovr.get("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS"), "1")
+            env_m_ovr = maya.apply_intel_linux_sycl_env({"UR_L0_USE_IMMEDIATE_COMMANDLISTS": "0"}, cfg_intel)
+            self.assertEqual(env_m_ovr.get("UR_L0_USE_IMMEDIATE_COMMANDLISTS"), "0")
+            self.assertEqual(env_m_ovr.get("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS"), "1")
+
+            # Config env override is preserved
+            del os.environ["UR_L0_USE_IMMEDIATE_COMMANDLISTS"]
+            cfg_ovr = {**cfg_intel, "env": {"SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS": "0"}}
+            env_cfg = SV.child_env(cfg_ovr)
+            self.assertEqual(env_cfg.get("UR_L0_USE_IMMEDIATE_COMMANDLISTS"), "1")
+            self.assertEqual(env_cfg.get("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS"), "0")
+            env_m_cfg = maya.apply_intel_linux_sycl_env({}, cfg_ovr)
+            self.assertEqual(env_m_cfg.get("UR_L0_USE_IMMEDIATE_COMMANDLISTS"), "1")
+            self.assertNotIn("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", env_m_cfg)
+
+        # Windows is left completely untouched
+        with mock.patch.object(maya.sys, "platform", "win32"), \
+             mock.patch.object(SV.sys, "platform", "win32"), \
+             mock.patch.dict(os.environ, clean_env, clear=True):
+            env_mw = maya.apply_intel_linux_sycl_env({}, cfg_intel)
+            env_sw = SV.child_env(cfg_intel)
+            for k in keys:
+                self.assertNotIn(k, env_mw)
+                self.assertNotIn(k, env_sw)
+
 
 if __name__ == "__main__":
     unittest.main()

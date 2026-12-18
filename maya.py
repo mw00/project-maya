@@ -1861,6 +1861,27 @@ INTEL_GLM_ENV = {"MAYA_GLM_NO_MTP": "1", "MAYA_GLM_NO_SPEC": "1",          # (no
 # (the Arc card through Level Zero, the programs the driver compiled kept between starts, its memory read: as
 #  Inkling's Intel config)
 INTEL_RUNTIME_ENV = {"ONEAPI_DEVICE_SELECTOR": "level_zero:gpu", "SYCL_CACHE_PERSISTENT": "1", "ZES_ENABLE_SYSMAN": "1"}
+# Level Zero immediate command lists on Linux/WSL2: +12% 2K prefill on Arc B580 (364.8 -> 408.6 tok/s), zero parity
+# change. Set only on Linux/WSL2 SYCL spawns when the user has not already set the variable; Windows is left untouched.
+INTEL_LINUX_L0_ENV = {
+    "UR_L0_USE_IMMEDIATE_COMMANDLISTS": "1",
+    "SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS": "1",
+}
+
+
+def apply_intel_linux_sycl_env(env: dict, cfg: dict | None = None, backend: str | None = None) -> dict:
+    """Default Level Zero immediate command lists for Linux/WSL2 SYCL spawns when the user has not set them."""
+    if not sys.platform.startswith("linux"):
+        return env
+    be = backend if backend is not None else ((cfg or {}).get("backend") or "")
+    args = (cfg or {}).get("args") or []
+    is_sycl = be in ("intel", "sycl") or ("--backend" in args[:-1] and args[args.index("--backend") + 1] == "sycl")
+    if is_sycl:
+        cfg_env = (cfg or {}).get("env") or {}
+        for k, v in INTEL_LINUX_L0_ENV.items():
+            if k not in cfg_env:
+                env.setdefault(k, v)
+    return env
 INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a download's files)
 INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
@@ -8721,6 +8742,7 @@ def server_command(cfg_path: Path, a) -> tuple:
             "log": cfg.get("log"), "key": (key or "").split(",")[0],      # (its dashboard reads /metrics with it)
             "gpus": [int(g) for g in gpus if g.strip().isdigit()]}         # (its load: one part each, in this order)
     env = dict(os.environ, MAYA_RESTART_ON_UPDATE="1")  # (the dashboard may update Maya)
+    apply_intel_linux_sycl_env(env, cfg)                # (Linux/WSL2 SYCL: immediate command lists unless user set)
     retired = Q.retired_notice(cfg)
     if S.UI is not None:                               # (the setup's screen shows the same in its card, and reads
         env["PYTHONUNBUFFERED"] = "1"                  # the server's output from a pipe)
