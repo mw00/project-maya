@@ -1488,6 +1488,9 @@ class IntelAndMixed(TempDir):
         self.assertEqual([g["index"] for g in check(args(backend="intel"), "nemochonk")["gpus"]], [0, 1])
         self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="1"), "qwen4moe")["gpus"]], [1])
         self.assertEqual([g["index"] for g in check(args(backend="intel", gpu=1), "nemochonk")["gpus"]], [1])
+        # DeepSeek-V4.1-Flash: every usable card by default (its layer split), --gpus picks cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "deepseek")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="0,1"), "deepseek")["gpus"]], [0, 1])
         # one GPU still for the engines that run one, and --gpus there is refused
         self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0])
         got, out = said(check, args(backend="intel", gpus="0,1"), "glm")
