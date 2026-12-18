@@ -13437,11 +13437,42 @@ struct Model::Impl {
             pp.cv.notify_all();
         }
     }
+    // (HY4_PP) chunk k's stage 0 of the pipelined forward that pp_forward set up (pp.ids, pp.off, pp.cT, pp.cp0): its host
+    // part (win_begin), the copy in, the first GPU's layers, then posted.  pp_forward's thread A calls it for every chunk, a
+    // prompt read between the running requests' Rows from the runner's stage-0 thread
+    bool pp_stage0(int k, std::string& err) {
+        const int T = pp.cT[(size_t) k], E = g.n_embd;
+        Gpu& ga = G[(size_t) pp.g0];
+        pp_points(k);
+        CK(cudaSetDevice(ga.dev));
+        if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
+        if (k >= 2 && pp.eg_two) {   // (the Engram rows' slot k & 1: stage 1 done with chunk k - 2's - with the head
+                                      //  on stage 1 this thread waits for nothing else of it, so its post first)
+            if (pp.head1 && !pp_wait(pp.out, k - 2)) return false;
+            CK(cudaSetDevice(ga.dev));
+            CK(cudaEventSynchronize(pp.ev_out[k & 1]));
+        }
+        eg_wslot = pp.eg_two ? (k & 1) : 0;
+        if (!win_begin(pp.ids + pp.off[(size_t) k], T, pp.cp0[(size_t) k], err, pp.pos[k % 3])) return false;
+        if (k >= 1) {
+            if (!pp_wait(pp.copied, k - 1)) return false;
+            CK(cudaSetDevice(ga.dev));
+            CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
+        }
+        CK(cudaMemcpyAsync(ga.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, ga.s));
+        CK(cudaMemcpyAsync(ga.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, ga.s));
+        k::expand_streams(ga.cur, T, g.hc, E, ga.x, ga.s);
+        if (!pp_layers(0, k, err)) return false;
+        CK(cudaSetDevice(ga.dev));
+        CK(cudaEventRecord(pp.ev_s0[k & 1], ga.s));
+        pp_post(pp.ready, k);
+        return pp_snap(k, 0, pp.split, false, err);
+    }
     // (HY4_PP) Model::forward's chunks pipelined: thread A's side - for chunk k its host part (win_begin), stage 0,
     // then the head of chunk k - 1; the last chunk's head after the loop, then the head's stream drained.  end and
     // st.tokens moved at the end past the chunks whose heads were seen done (ok_n)
     bool pp_forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
-        const int E = g.n_embd, hc = g.hc;
+        const int hc = g.hc;
         (void) hc;
         std::vector<int> cT, off;
         std::vector<int64_t> cp0;
@@ -13506,33 +13537,7 @@ struct Model::Impl {
         pp.cv.notify_all();
         Gpu& ga = G[(size_t) pp.g0];
         Gpu& hg = G[(size_t) head_gpu];
-        auto stage0 = [&](int k) -> bool {
-            const int T = cT[(size_t) k];
-            pp_points(k);
-            CK(cudaSetDevice(ga.dev));
-            if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
-            if (k >= 2 && pp.eg_two) {   // (the Engram rows' slot k & 1: stage 1 done with chunk k - 2's - with the head
-                                          //  on stage 1 this thread waits for nothing else of it, so its post first)
-                if (pp.head1 && !pp_wait(pp.out, k - 2)) return false;
-                CK(cudaSetDevice(ga.dev));
-                CK(cudaEventSynchronize(pp.ev_out[k & 1]));
-            }
-            eg_wslot = pp.eg_two ? (k & 1) : 0;
-            if (!win_begin(ids + off[(size_t) k], T, cp0[(size_t) k], err, pp.pos[k % 3])) return false;
-            if (k >= 1) {
-                if (!pp_wait(pp.copied, k - 1)) return false;
-                CK(cudaSetDevice(ga.dev));
-                CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
-            }
-            CK(cudaMemcpyAsync(ga.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, ga.s));
-            CK(cudaMemcpyAsync(ga.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, ga.s));
-            k::expand_streams(ga.cur, T, g.hc, E, ga.x, ga.s);
-            if (!pp_layers(0, k, err)) return false;
-            CK(cudaSetDevice(ga.dev));
-            CK(cudaEventRecord(pp.ev_s0[k & 1], ga.s));
-            pp_post(pp.ready, k);
-            return pp_snap(k, 0, pp.split, false, err);
-        };
+        auto stage0 = [&](int k) -> bool { return pp_stage0(k, err); };
         auto head_k = [&](int k, int w) -> bool {
             if (!pp_wait(pp.out, k)) return false;
             CK(cudaSetDevice(hg.dev));
