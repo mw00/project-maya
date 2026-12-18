@@ -22,7 +22,7 @@ import make_tiny_gguf  # noqa: E402
 
 
 def run_logits(engine: str, gguf: pathlib.Path, backend: str, ids: list[int],
-               wy_mode: str | None = None) -> np.ndarray:
+               wy_mode: str | None = None, extra_env: dict[str, str] | None = None) -> np.ndarray:
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         out = pathlib.Path(tf.name)
     try:
@@ -34,6 +34,8 @@ def run_logits(engine: str, gguf: pathlib.Path, backend: str, ids: list[int],
         env = os.environ.copy()
         if wy_mode is not None:
             env["MAYA_NC_GDP_WY"] = wy_mode
+        if extra_env:
+            env.update(extra_env)
         subprocess.run(cmd, check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         b = out.read_bytes()
         nv, _ = struct.unpack("<II", b[:8])
@@ -100,26 +102,32 @@ def main() -> int:
 
         ok = True
         rng = np.random.default_rng(123)
-        modes = ["fp32"] if a.backend == "sycl" else ["fp32", "tc"]
+        mode_cfgs: list[tuple[str, str, dict[str, str]]] = [
+            ("fp32",     "fp32", {"MAYA_NC_GDP_WY_T32": "0"}),
+            ("fp32_t32", "fp32", {"MAYA_NC_GDP_WY_T32": "1"}),
+        ]
+        if a.backend != "sycl":
+            mode_cfgs.append(("tc", "tc", {}))
         for T in (16, 17, 32, 64, 100):
             ids = [int(x) for x in rng.integers(1, 31, size=T)]
             cpu_l = run_logits(a.engine, gguf, "cpu", ids)
             off_l = run_logits(a.engine, gguf, a.backend, ids, "off")
-            for mode in modes:
-                wy_l = run_logits(a.engine, gguf, a.backend, ids, mode)
+            for label, mode, extra in mode_cfgs:
+                wy_l = run_logits(a.engine, gguf, a.backend, ids, mode, extra)
                 d_cpu = float(np.max(np.abs(wy_l - cpu_l)))
                 d_off = float(np.max(np.abs(wy_l - off_l)))
                 kl_off = kl_div(off_l, wy_l)
                 same = (int(wy_l.argmax()) == int(off_l.argmax()) == int(cpu_l.argmax()))
                 tol = 5e-4 if mode == "fp32" else 5e-2
                 passed = same and (d_off < tol) and np.isfinite(d_off)
-                print(f"[{a.backend}] T={T:3d} mode={mode:4s} | argmax cpu={cpu_l.argmax()} off={off_l.argmax()} wy={wy_l.argmax()} | "
+                print(f"[{a.backend}] T={T:3d} mode={label:8s} | argmax cpu={cpu_l.argmax()} off={off_l.argmax()} wy={wy_l.argmax()} | "
                       f"max_vs_off={d_off:.2e} max_vs_cpu={d_cpu:.2e} kl={kl_off:.2e} -> {'PASS' if passed else 'FAIL'}")
                 ok = ok and passed
 
         # Serve continuity + MTP parity after 64-token WY prefill
         prompt64 = ",".join(str(int(x)) for x in rng.integers(1, 31, size=64))
         ref_toks = run_serve_gen(a.engine, gguf, a.backend, "off", f"GEN 16 temperature=0 {prompt64}", "off")
+        modes = ["fp32"] if a.backend == "sycl" else ["fp32", "tc"]
         for mode in modes:
             wy_off = run_serve_gen(a.engine, gguf, a.backend, "off", f"GEN 16 temperature=0 {prompt64}", mode)
             wy_mtp = run_serve_gen(a.engine, gguf, a.backend, "mtp",
