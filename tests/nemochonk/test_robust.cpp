@@ -10,6 +10,7 @@
 #include "gpu/nc_tiers.h"
 
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -303,6 +305,84 @@ class MockBackend final : public nc::backend {
     int32_t              rp_id_ = 0;
 };
 
+// Synchronized output/input pair so reader_main doesn't send QUIT/EOF before queued GEN requests emit DONE.
+struct SyncGate {
+    std::mutex              mu;
+    std::condition_variable cv;
+    int                     dones = 0;
+    bool                    closed = false;
+
+    void on_text(const std::string & s) {
+        size_t pos = 0;
+        int add = 0;
+        while ((pos = s.find("DONE ", pos)) != std::string::npos) {
+            ++add;
+            pos += 5;
+        }
+        if (add > 0) {
+            std::lock_guard<std::mutex> lk(mu);
+            dones += add;
+            cv.notify_all();
+        }
+    }
+    void wait_dones(int target) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return dones >= target || closed; });
+    }
+    void close() {
+        std::lock_guard<std::mutex> lk(mu);
+        closed = true;
+        cv.notify_all();
+    }
+};
+
+class GatedOutBuf final : public std::streambuf {
+  public:
+    GatedOutBuf(std::string & dst, SyncGate & g) : dst_(dst), gate_(g) {}
+  protected:
+    int_type overflow(int_type ch) override {
+        if (ch != traits_type::eof()) {
+            const char c = (char) ch;
+            dst_.push_back(c);
+            line_.push_back(c);
+            if (c == '\n') { gate_.on_text(line_); line_.clear(); }
+        }
+        return ch;
+    }
+    std::streamsize xsputn(const char * s, std::streamsize n) override {
+        dst_.append(s, (size_t) n);
+        line_.append(s, (size_t) n);
+        if (line_.find('\n') != std::string::npos) { gate_.on_text(line_); line_.clear(); }
+        return n;
+    }
+  private:
+    std::string & dst_;
+    SyncGate &    gate_;
+    std::string   line_;
+};
+
+class GatedInBuf final : public std::streambuf {
+  public:
+    GatedInBuf(std::string head, int wait_for_dones, std::string tail, SyncGate & g) :
+        head_(std::move(head)), tail_(std::move(tail)), target_(wait_for_dones), gate_(g) {
+        setg(&head_[0], &head_[0], &head_[0] + head_.size());
+    }
+  protected:
+    int_type underflow() override {
+        if (gptr() < egptr()) { return traits_type::to_int_type(*gptr()); }
+        if (sent_tail_) { return traits_type::eof(); }
+        gate_.wait_dones(target_);
+        sent_tail_ = true;
+        setg(&tail_[0], &tail_[0], &tail_[0] + tail_.size());
+        return tail_.empty() ? traits_type::eof() : traits_type::to_int_type(*gptr());
+    }
+  private:
+    std::string head_, tail_;
+    int         target_ = 0;
+    SyncGate &  gate_;
+    bool        sent_tail_ = false;
+};
+
 void test_serve_robustness() {
     // 1. Bad user inputs: empty prompt, max_new=0, OOB token id -> clean ERR + DONE, session stays alive
     {
@@ -311,22 +391,27 @@ void test_serve_robustness() {
         opt.n_ctx = 64;
         opt.end_ids = {1};
         opt.watchdog_s = 0.0;
-        std::istringstream in(
+        SyncGate gate;
+        std::string out_s;
+        GatedOutBuf obuf(out_s, gate);
+        GatedInBuf ibuf(
             "GEN 4\n"
             "GEN 0 2,3\n"
             "GEN 4 999\n"
-            "GEN 2 temperature=0 2,3\n"
-            "QUIT\n");
-        std::ostringstream out, log;
+            "GEN 2 temperature=0 2,3\n",
+            4, "QUIT\n", gate);
+        std::istream in(&ibuf);
+        std::ostream out(&obuf);
+        std::ostringstream log;
         nc::serve_session sess(be, opt, in, out, log);
         const int rc = sess.run();
-        const std::string s = out.str();
+        gate.close();
         check(rc == 0, "serve_bad_inputs_rc0");
-        check(s.find("ERR GEN needs max_new") != std::string::npos, "serve_empty_prompt_refused");
-        check(s.find("ERR max_new must be at least 1") != std::string::npos, "serve_zero_max_new_refused");
-        check(s.find("outside the vocabulary") != std::string::npos, "serve_oob_token_refused");
-        check(s.find("T 2\n") != std::string::npos && s.find("DONE 2 2") != std::string::npos,
-              "serve_recovers_after_bad_inputs");
+        check(out_s.find("ERR GEN needs max_new") != std::string::npos, "serve_empty_prompt_refused");
+        check(out_s.find("ERR max_new must be at least 1") != std::string::npos, "serve_zero_max_new_refused");
+        check(out_s.find("outside the vocabulary") != std::string::npos, "serve_oob_token_refused");
+        check(out_s.find("T 2\n") != std::string::npos && out_s.find("DONE 2 2") != std::string::npos,
+              "serve_recovers_after_bad_inputs", out_s);
     }
 
     // 2. --parallel 2 with simulated OOM on 2nd slot's seq_new -> per-slot ERR, slot 1 still completes
@@ -338,17 +423,23 @@ void test_serve_robustness() {
         opt.parallel = 2;
         opt.end_ids = {1};
         opt.watchdog_s = 0.0;
-        std::istringstream in(
+        SyncGate gate;
+        std::string out_s;
+        GatedOutBuf obuf(out_s, gate);
+        GatedInBuf ibuf(
             "GEN 2 rid=10 temperature=0 2,3\n"
-            "GEN 2 rid=11 temperature=0 4,5\n"
-            "QUIT\n");
-        std::ostringstream out, log;
+            "GEN 2 rid=11 temperature=0 4,5\n",
+            2, "QUIT\n", gate);
+        std::istream in(&ibuf);
+        std::ostream out(&obuf);
+        std::ostringstream log;
         nc::serve_session sess(be, opt, in, out, log);
         const int rc = sess.run();
-        const std::string s = out.str();
+        gate.close();
         check(rc == 0, "serve_parallel_oom_rc0");
-        check(s.find("DONE 10 2 2") != std::string::npos, "serve_parallel_slot1_ok");
-        check(s.find("ERR 11 simulated GPU OOM on seq_new") != std::string::npos, "serve_parallel_slot2_oom_err");
+        check(out_s.find("DONE 10 2 2") != std::string::npos, "serve_parallel_slot1_ok", out_s);
+        check(out_s.find("ERR 11 simulated GPU OOM on seq_new") != std::string::npos,
+              "serve_parallel_slot2_oom_err", out_s);
     }
 
     // 3. Exception propagating out of P.work() inside serve_session::run() does NOT std::terminate() on joinable rd
