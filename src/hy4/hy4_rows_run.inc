@@ -705,18 +705,25 @@
         if (!pp.on) {   // (one GPU: one slot, on this thread)
             RowsBuf& b = rr.b[0];
             ok = b.jobs.empty() || rows_next(0, jobs, err);
-            while (ok && b.r.n > 0) {
+            // (between two Rows a request's read goes on, a chunk a turn, and its answer joins - rd1_turn.  The loop
+            //  goes on while a read is under way, also with no Rows left: no times of a Rows then)
+            while (ok && (b.r.n > 0 || rd1_busy())) {
+                const bool ran = b.r.n > 0;
                 const int64_t T_run = b.r.T;
-                ok = rows_one(0, err);
-                double ta = now_s();
-                if (ok) rows_time_segs(b.r);
-                ok = ok && rows_accept(0, jobs, err);
-                b.tm.acc = (now_s() - ta) * 1e3;
-                ta = now_s();
+                if (ran) {
+                    ok = rows_one(0, err);
+                    const double ta = now_s();
+                    if (ok) rows_time_segs(b.r);
+                    ok = ok && rows_accept(0, jobs, err);
+                    b.tm.acc = (now_s() - ta) * 1e3;
+                }
+                ok = ok && rd1_turn(err);
+                const double ta = now_s();
                 ok = ok && rows_next(0, jobs, err);
                 b.tm.draft = (now_s() - ta) * 1e3;
-                if (ok) rows_time_line(0, T_run, false);
+                if (ok && ran) rows_time_line(0, T_run, false);
             }
+            rd1_end();   // (a read a failure cut: told, its place cut back)
             b.idle = true;
         } else if (runner.live > 0) {
             pp_live.store(true);

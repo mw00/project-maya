@@ -14139,6 +14139,167 @@ struct Model::Impl {
         }
     }
 
+    // ------------------------------------------------------------ ONE GPU: a request's read between the Rows
+    // rows_go's loop on one GPU (one slot, the caller's thread): after a Rows' accept and before the next Rows, rd1_turn -
+    // the lines asked for (ChatJoin::ask, as rd_turn), a read's next chunk, or its join.  A chunk is a window of up to
+    // --chunk tokens on the read's place, as the serving side's read_prompt reads it alone there (Model::reading's span
+    // over the read, one Model::forward a chunk, one window each: plan_tc is --chunk on one GPU), so its caches get the
+    // same bits; the read's last token is its answer's first window among the Rows (ChatJoin::join), as on two GPUs
+    struct Rd1 {
+        bool on = false;                 // (asked for, not joined or told)
+        int place = -1;
+        std::vector<int> ids;
+        int64_t pos0 = 0;
+        int done = 0;                    // (tokens read)
+        double t0 = 0;
+        const std::atomic<bool>* stop = nullptr;
+        ChatRead req;
+    } rd1;
+    // whether a read of n tokens can go between the Rows on one GPU: rows_go's one-slot loop, the layers on one GPU (two
+    // layer GPUs without HY4_PP read alone in HY4_EVEN_CHUNKS' plan, which the serving side asks of Model::chunks), every
+    // chunk above the token window's rows, no picture, no spill, nothing measured or recorded while the prompt is read
+    bool rd1_can(int n) const {
+        if (pp.on || two_layer() || tp > 1 || n <= W || !imgs.empty() || spill() || prof || dump || inject) return false;
+        if (route.any && route.mode == 0) return false;               // (the prompt route measured)
+        if (q4x_builder.joinable() && !q4x_over.load()) return false;   // (the 4-bit builder runs)
+        return !(q4x_adaptive && !q4x_decided);
+    }
+    bool rd1_busy() const { return rd1.on; }
+    // the read's next chunk (its place free): Model::forward of those tokens - fwd_begin's part for one sequence (no
+    // HY4_HOT record: a prompt's rows are not a token window's, as rd_begin), the restore points, the window - after the
+    // state the Rows left that an alone read does not have (chats_home's: the Engram slot 0, no picks taken, lookups anew)
+    bool rd1_chunk(std::string& err) {
+        // (Model::forward's chunk of n tokens: plan_tc - --chunk on one GPU, called so that a later rule cannot split them)
+        const int n = (int) rd1.ids.size(), T = std::min(plan_tc(n), n - rd1.done);
+        const int64_t p0 = rd1.pos0 + rd1.done;
+        const int* ids = rd1.ids.data() + rd1.done;
+        chat_bind_all(rd1.place);
+        if (rd1.done == 0 && (p0 > end || rd1.pos0 + n > chat_ctx(rd1.place) ||
+                              !ring_holds(p0, end, ring_lo, ring, (int64_t) std::max(g.n_swa, g.ix_kpool) - 1))) {
+            err = "no room for " + std::to_string(n) + " tokens at " + std::to_string(p0);
+            return false;
+        }
+        eg_wslot = sh[0].eg_slot = sh[1].eg_slot = 0;
+        sh[0].eg_want = sh[1].eg_want = 0;
+        sh[0].pend = sh[1].pend = nullptr;
+        eg_lz = EgLazy();
+        hot.rec = false;
+        tops_n = 0;
+        span_a = rd1.pos0;   // (Model::reading's: the read's tokens, its last token not among them)
+        span_b = rd1.pos0 + n;
+        for (Gpu& q : G) q.late = {};
+        ring_lo = ring_lo_at(p0, ring_lo, end, ring);
+        snap_drop(snaps, p0);
+        tokens.resize((size_t) p0);
+        mtp_done = std::min(mtp_done, p0);
+        mtp_apos = -1;
+        tokens.insert(tokens.end(), ids, ids + T);
+        end = p0;
+        if (!snap_take(p0, err)) return false;
+        if (!window(ids, T, p0, 0, nullptr, err)) return false;
+        if (!sp_err.empty()) {
+            err = sp_err;
+            return false;
+        }
+        rd1.done += T;
+        end = p0 + T;
+        st.tokens += T;
+        hot.rec = false;
+        return true;
+    }
+    // the read told (join): its answer to the Rows (rows_join) where the serving side takes it.  ok false: a failure, its
+    // place cut back to where the read began (read again, as read_prompt's lost())
+    bool rd1_join(bool ok, std::string& err) {
+        const ChatRead r = rd1.req;
+        int read = rd1.done;
+        if (!ok && rd1.done > 0) {
+            chat_bind_all(rd1.place);
+            end = std::min(end, rd1.pos0);
+            if ((int64_t) tokens.size() > end) tokens.resize((size_t) end);
+            read = 0;
+        }
+        if (ok && rd1.done > 0)
+            std::fprintf(stderr, "maya-hy4: read n=%d of %d between answers on one GPU, %.1f ms\n", rd1.done,
+                         (int) rd1.ids.size(), (now_s() - rd1.t0) * 1e3);
+        rd1 = Rd1();
+        ChatJob j;
+        const bool add = runner.join->join(r, read, ok, j);
+        if (!add || !ok) return ok;
+        std::lock_guard<std::mutex> lk(runner.mu);
+        if (!rows_join(std::move(j), err)) {
+            err = "a request read between answers did not join them: " + err;
+            return false;
+        }
+        return true;
+    }
+    // rows_go's one-GPU loop between two Rows (after the accept, before rows_next): what rd_turn does on two GPUs' stage
+    // 0, at most one chunk a turn.  False with err: a failure (the run ends, rd1_end tells the read)
+    bool rd1_turn(std::string& err) {
+        if (runner.join == nullptr) return true;
+        if (runner.join->line != nullptr && runner.join->ask && runner.join->line->load()) {
+            const bool can = !rd1.on;
+            ChatRead r;
+            const bool got = runner.join->ask(r, can);
+            if (got && (!can || r.ids.empty() || r.chat < 0)) {   // (not asked for: told as refused)
+                ChatJob j;
+                (void) runner.join->join(r, -1, true, j);
+            } else if (got) {
+                rd1 = Rd1();
+                rd1.on = true;
+                rd1.place = r.chat;
+                rd1.ids = r.ids;
+                rd1.pos0 = r.pos;
+                rd1.stop = r.stop;
+                rd1.t0 = now_s();
+                rd1.req = std::move(r);
+                if (!rd1_can((int) rd1.ids.size())) {
+                    rd1.on = false;
+                    ChatJob j;
+                    (void) runner.join->join(rd1.req, -1, true, j);
+                    rd1 = Rd1();
+                }
+            }
+        }
+        if (!rd1.on) return true;
+        if (rd1.done == 0 && rd_parked()) {   // (the answers park: a read not begun is told as refused)
+            const ChatRead r = rd1.req;
+            rd1 = Rd1();
+            ChatJob j;
+            (void) runner.join->join(r, -1, true, j);
+            return true;
+        }
+        if (rd1.done == 0) {   // (an answer that ended at its place - a follow-up turn - cleaned first: rows_free_place)
+            std::string why;
+            std::lock_guard<std::mutex> lk(runner.mu);
+            if (!rows_free_place(rd1.place, why)) return true;   // (not yet: at the next turn)
+        }
+        const bool stopped = rd1.stop != nullptr && rd1.stop->load();   // (what was read stays, as read_prompt's)
+        if (!stopped && rd1.done < (int) rd1.ids.size()) {
+            std::string e;
+            if (!rd1_chunk(e)) {
+                if (rd1.done == 0 && e.rfind("no room", 0) == 0) {   // (nothing moved: told as refused, read as before)
+                    std::fprintf(stderr, "maya-hy4: a prompt read between answers refused: %s\n", e.c_str());
+                    const ChatRead r = rd1.req;
+                    rd1 = Rd1();
+                    ChatJob j;
+                    (void) runner.join->join(r, -1, true, j);
+                    return true;
+                }
+                err = e;
+                (void) rd1_join(false, e);
+                return false;
+            }
+            if (rd1.done < (int) rd1.ids.size() && !(rd1.stop != nullptr && rd1.stop->load())) return true;
+        }
+        return rd1_join(true, err);
+    }
+    // rows_go after the one-GPU loop: a read still on (a failure ended the run) told, its place cut back
+    void rd1_end() {
+        if (!rd1.on) return;
+        std::string e;
+        (void) rd1_join(false, e);
+    }
+
     // ------------------------------------------------------------ tensor parallel's forward
     // member m's partial gp.y [T][E] to the host (sync v), then the members' sum back into gp.y
     void all_reduce(int m, Gpu& gp, int T, unsigned v, const Layer* pf = nullptr, int pf_kind = 0) {
@@ -15851,8 +16012,11 @@ int64_t Model::chat_back(int chat) const {
 }
 int Model::chat_bound() const { return m->chats.bound[0] == m->chats.bound[1] ? m->chats.bound[0] : -1; }
 int Model::chats_room() const { return std::max(1, m->o.chats); }
-bool Model::chats_reads(int n) const { return m->rd_can(n); }
-bool Model::chats_weave() const { return m->rows_env() && m->pp.on && m->pp.head1 && m->pp.host && m->chats_why_not().empty(); }
+bool Model::chats_reads(int n) const { return m->pp.on ? m->rd_can(n) : m->rd1_can(n); }
+bool Model::chats_weave() const {   // (two GPUs: HY4_PP's stages (rd_turn), one GPU: rows_go's one-slot loop (rd1_turn))
+    return m->rows_env() && m->chats_why_not().empty() &&
+           (m->pp.on ? m->pp.head1 && m->pp.host : !m->two_layer() && m->tp <= 1);
+}
 std::string Model::chats_note() const { return m->chats_note; }
 std::string Model::chats_why_not() const { return m->chats_off.empty() ? m->chats_why_not() : m->chats_off; }
 bool Model::has_mtp() const { return m->M.mtp; }
