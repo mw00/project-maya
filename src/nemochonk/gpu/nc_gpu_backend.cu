@@ -1389,8 +1389,8 @@ __global__ void gemm_q8_0_wmma_kernel(const uint8_t * __restrict__ W, const int4
                                       float * __restrict__ y, int y_stride, int n_out, int n_in, int T) {
     // 64x128x32 CTA, 8 warps (2x4), each warp computes 2x2 = four 16x16x16 BF16 WMMA tiles (32x32 output).
     // All 256 threads unpack Q8_0 (8 int8/thread via packed int2 + Wd or raw 34B fallback) and load xbf via uint4.
-    __shared__ alignas(16) short sm_W[64 * 40];
-    __shared__ alignas(16) short sm_X[128 * 40];
+    alignas(16) __shared__ short sm_W[64 * 40];
+    alignas(16) __shared__ short sm_X[128 * 40];
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -6261,7 +6261,7 @@ __global__ __launch_bounds__(256, 2) void gdp_wy_mat_tc_kernel(
         const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
         const float * __restrict__ dt_bias, float * __restrict__ wy_base,
         int G, int Vh, int T) {
-    __shared__ alignas(16) _Float16 sm_H[64 * 136]; // 17408 B
+    alignas(16) __shared__ _Float16 sm_H[64 * 136]; // 17408 B
     __shared__ float                sm_A[48 * 49];  //  9408 B
     __shared__ float                sm_gv[16];
     __shared__ float                sm_bv[48];
@@ -6581,8 +6581,8 @@ __global__ __launch_bounds__(128, 2) void gdp_wy_state_tc_kernel(
         const float * __restrict__ wy_base, float * __restrict__ S,
         float * __restrict__ o_all, int G, int Vh, int T) {
     __shared__ float                sm_S[16 * 129];   // 8256 B
-    __shared__ alignas(16) _Float16 sm_S16[16 * 72];  // 2304 B
-    __shared__ alignas(16) _Float16 sm_B16[64 * 72];  // 9216 B
+    alignas(16) __shared__ _Float16 sm_S16[16 * 72];  // 2304 B
+    alignas(16) __shared__ _Float16 sm_B16[64 * 72];  // 9216 B
     __shared__ float                sm_U[48 * 17];    // 3264 B
     __shared__ float                sm_Wq[16 * 49];   // 3136 B
     __shared__ float                sm_Yq[16 * 17];   // 1088 B
@@ -6773,11 +6773,11 @@ __device__ __forceinline__ void nc_ozaki_split_h(float x, _Float16 & hi, _Float1
 __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
         const float * __restrict__ wy_base, float * __restrict__ S,
         float * __restrict__ o_all, int G, int Vh, int T) {
-    __shared__ alignas(16) _Float16 sm_Shi[32 * 128]; //  8192 B (32B XOR-swizzled)
-    __shared__ alignas(16) _Float16 sm_Slo[32 * 128]; //  8192 B (32B XOR-swizzled)
-    __shared__ alignas(16) _Float16 sm_Bhi[64 * 32];  //  4096 B (2a: Bhi, 2b: Wq[16*48] f32, 2c: Uhi[32*48])
-    __shared__ alignas(16) _Float16 sm_Blo[64 * 32];  //  4096 B (2a: Blo, 2b: Yq[16*32] f32, 2c: Ulo[32*48])
-    __shared__ alignas(16) float    sm_U[48 * 32];    //  6144 B (2a/2b: U f32, 2c: Khi[32*48] + Klo[32*48])
+    alignas(16) __shared__ _Float16 sm_Shi[32 * 128]; //  8192 B (32B XOR-swizzled)
+    alignas(16) __shared__ _Float16 sm_Slo[32 * 128]; //  8192 B (32B XOR-swizzled)
+    alignas(16) __shared__ _Float16 sm_Bhi[64 * 32];  //  4096 B (2a: Bhi, 2b: Wq[16*48] f32, 2c: Uhi[32*48])
+    alignas(16) __shared__ _Float16 sm_Blo[64 * 32];  //  4096 B (2a: Blo, 2b: Yq[16*32] f32, 2c: Ulo[32*48])
+    alignas(16) __shared__ float    sm_U[48 * 32];    //  6144 B (2a/2b: U f32, 2c: Khi[32*48] + Klo[32*48])
     __shared__ float                sm_eG[16];        //    64 B
     __shared__ float                sm_dC[16];        //    64 B -> Total 30848 B (30.1 KiB)
 
@@ -7012,9 +7012,9 @@ __global__ void gdp_wy_mat_tc_kernel(const float * __restrict__ conv, const floa
                                      const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
                                      const float * __restrict__ dt_bias, float * __restrict__ wy_base,
                                      int G, int Vh, int T) {
-    __shared__ alignas(16) nc_tc_half_t sm_H[64 * 136]; // 17408 B
+    alignas(16) __shared__ nc_tc_half_t sm_H[64 * 136]; // 17408 B
     __shared__ float                    sm_A[48 * 49];  // 9408 B
-    __shared__ alignas(16) float        sm_C[8 * 256];  // 8192 B
+    alignas(16) __shared__ float        sm_C[8 * 256];  // 8192 B
     __shared__ float        sm_gv[16];
     __shared__ float        sm_bv[48];
     __shared__ float        sm_scK[48];
@@ -7309,9 +7309,9 @@ __global__ void gdp_wy_mat_tc_kernel(const float * __restrict__ conv, const floa
 __global__ void gdp_wy_state_tc_kernel(const float * __restrict__ wy_base, float * __restrict__ S,
                                        float * __restrict__ o_all, int G, int Vh, int T) {
     __shared__ float                    sm_S[16 * 129];   // 8256 B
-    __shared__ alignas(16) nc_tc_half_t sm_S16[16 * 72];  // 2304 B
-    __shared__ alignas(16) nc_tc_half_t sm_B16[64 * 72];  // 9216 B
-    __shared__ alignas(16) float        sm_C[8 * 256];    // 8192 B
+    alignas(16) __shared__ nc_tc_half_t sm_S16[16 * 72];  // 2304 B
+    alignas(16) __shared__ nc_tc_half_t sm_B16[64 * 72];  // 9216 B
+    alignas(16) __shared__ float        sm_C[8 * 256];    // 8192 B
     __shared__ float        sm_U[48 * 17];    // 3264 B
     __shared__ float        sm_Wq[16 * 49];   // 3136 B
     __shared__ float        sm_Yq[16 * 17];   // 1088 B
@@ -7499,12 +7499,12 @@ __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
         const float * __restrict__ wy_base, float * __restrict__ S,
         float * __restrict__ o_all, int G, int Vh, int T) {
     using namespace nvcuda;
-    __shared__ alignas(16) __half sm_Shi[32 * 128]; //  8192 B
-    __shared__ alignas(16) __half sm_Slo[32 * 128]; //  8192 B
-    __shared__ alignas(16) __half sm_Bhi[64 * 32];  //  4096 B
-    __shared__ alignas(16) __half sm_Blo[64 * 32];  //  4096 B
-    __shared__ alignas(16) float  sm_U[48 * 32];    //  6144 B
-    __shared__ alignas(16) float  sm_C[4 * 256];    //  4096 B (per-warp 16x16 scratch)
+    alignas(16) __shared__ __half sm_Shi[32 * 128]; //  8192 B
+    alignas(16) __shared__ __half sm_Slo[32 * 128]; //  8192 B
+    alignas(16) __shared__ __half sm_Bhi[64 * 32];  //  4096 B
+    alignas(16) __shared__ __half sm_Blo[64 * 32];  //  4096 B
+    alignas(16) __shared__ float  sm_U[48 * 32];    //  6144 B
+    alignas(16) __shared__ float  sm_C[4 * 256];    //  4096 B (per-warp 16x16 scratch)
     __shared__ float              sm_eG[16];        //    64 B
     __shared__ float              sm_dC[16];        //    64 B -> Total 34944 B (34.1 KiB)
 
@@ -7718,11 +7718,11 @@ __global__ __launch_bounds__(128, 3) void gdp_wy_state_ozaki_tc_v16_kernel(
         const float * __restrict__ wy_base, float * __restrict__ S,
         float * __restrict__ o_all, int G, int Vh, int T) {
     using namespace nvcuda;
-    __shared__ alignas(16) __half sm_Shi[16 * 128]; //  4096 B
-    __shared__ alignas(16) __half sm_Slo[16 * 128]; //  4096 B
-    __shared__ alignas(16) float  sm_U[48 * 16];    //  3072 B
-    __shared__ alignas(16) float  sm_C[4 * 256];    //  4096 B
-    __shared__ alignas(16) union {
+    alignas(16) __shared__ __half sm_Shi[16 * 128]; //  4096 B
+    alignas(16) __shared__ __half sm_Slo[16 * 128]; //  4096 B
+    alignas(16) __shared__ float  sm_U[48 * 16];    //  3072 B
+    alignas(16) __shared__ float  sm_C[4 * 256];    //  4096 B
+    alignas(16) __shared__ union {
         struct {
             __half Bhi[64 * 32];
             __half Blo[64 * 32];
@@ -8754,9 +8754,9 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
         const uint8_t * __restrict__ k_ram = nullptr,
         const uint8_t * __restrict__ v_ram = nullptr,
         int64_t kv_res = 0, int64_t ring_lo = 0) {
-    __shared__ alignas(16) _Float16 sm_Q[16 * 264];   //  8448 B
-    __shared__ alignas(16) _Float16 sm_KV[32 * 264];  // 16896 B (K[32][264], then reused as V^T[256][32])
-    __shared__ alignas(16) _Float16 sm_P[16 * 40];    //  1280 B
+    alignas(16) __shared__ _Float16 sm_Q[16 * 264];   //  8448 B
+    alignas(16) __shared__ _Float16 sm_KV[32 * 264];  // 16896 B (K[32][264], then reused as V^T[256][32])
+    alignas(16) __shared__ _Float16 sm_P[16 * 40];    //  1280 B
     __shared__ float                sm_S[2 * 16 * 32];//  4096 B (2 K-halves)
     __shared__ int32_t              sh_key[32];       //   128 B
     __shared__ float                sm_scQ[16];       //    64 B
@@ -8939,10 +8939,10 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_q2_kernel(
         const float * __restrict__ q_all, const uint8_t * __restrict__ k_cache,
         const uint8_t * __restrict__ v_cache, float * __restrict__ out_all,
         int64_t pos0, int B_in, float scale) {
-    __shared__ alignas(16) _Float16 sm_Q[32 * 256];   // 16384 B (32B XOR-swizzled)
-    __shared__ alignas(16) _Float16 sm_KV[32 * 128];  //  8192 B (K slab [32][128], then V^T slab [128][32])
-    __shared__ alignas(16) _Float16 sm_P[32 * 32];    //  2048 B (32B XOR-swizzled)
-    __shared__ alignas(16) float    sm_S[32 * 32];    //  4096 B
+    alignas(16) __shared__ _Float16 sm_Q[32 * 256];   // 16384 B (32B XOR-swizzled)
+    alignas(16) __shared__ _Float16 sm_KV[32 * 128];  //  8192 B (K slab [32][128], then V^T slab [128][32])
+    alignas(16) __shared__ _Float16 sm_P[32 * 32];    //  2048 B (32B XOR-swizzled)
+    alignas(16) __shared__ float    sm_S[32 * 32];    //  4096 B
     __shared__ float                sm_scQ[32];       //   128 B
     __shared__ float                sm_m[32];         //   128 B
     __shared__ float                sm_l[32];         //   128 B
@@ -9296,8 +9296,8 @@ __global__ void moe_up_mxfp4_grouped_wmma_kernel(const uint8_t * __restrict__ W,
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
-    __shared__ alignas(16) short sm_W[64 * 40];
-    __shared__ alignas(16) short sm_X[32 * 40];
+    alignas(16) __shared__ short sm_W[64 * 40];
+    alignas(16) __shared__ short sm_X[32 * 40];
     __shared__ int32_t           sm_pairs[32];
 
     const int tid    = (int) threadIdx.x;
@@ -9776,8 +9776,8 @@ __global__ __launch_bounds__(256, 4) void moe_up_mxfp4_grouped_wmma_64x32_k64_ke
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
-    __shared__ alignas(16) short sm_W[64 * 72];
-    __shared__ alignas(16) short sm_X[32 * 72];
+    alignas(16) __shared__ short sm_W[64 * 72];
+    alignas(16) __shared__ short sm_X[32 * 72];
     __shared__ int32_t           sh_pairs[32];
 
     const int tid    = (int) threadIdx.x;
@@ -9991,8 +9991,8 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
-    __shared__ alignas(16) short sm_W[64 * 40];
-    __shared__ alignas(16) short sm_X[32 * 40];
+    alignas(16) __shared__ short sm_W[64 * 40];
+    alignas(16) __shared__ short sm_X[32 * 40];
     __shared__ int32_t           sm_pairs[32];
     __shared__ float             sm_wts[32];
 

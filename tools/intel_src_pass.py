@@ -180,7 +180,11 @@ def pdl_calls(t: str, name: str) -> str:
     return "".join(out)
 
 
-SHARED = re.compile(r"(?P<ext>\bextern\s+)?\b__shared__\b")
+SHARED = re.compile(
+    r"(?:\b(?:__align__|alignas)\s*\((?:[^()]|\([^()]*\))*\)\s*)?"
+    r"(?P<ext>\bextern\s+)?"
+    r"(?:\b(?:__align__|alignas)\s*\((?:[^()]|\([^()]*\))*\)\s*)?"
+    r"\b__shared__\b")
 ALIGN = re.compile(r"\b(?:__align__|alignas)\s*\(([^()]|\([^()]*\))*\)\s*")
 
 
@@ -575,7 +579,8 @@ def convert(t: str, name: str, kernel_dir: bool = False) -> str:
 def selftest() -> int:
     src = ('__global__ void k(float* x) {\n    extern __shared__ float smem[];   // a, b\n'
            '    __shared__ float acc[N], s2[2 * M][K];\n    __shared__ int flag;\n'
-           '    __shared__ __align__(16) half2 w[A < B ? A : B];\n}\n'
+           '    __shared__ __align__(16) half2 w[A < B ? A : B];\n'
+           '    alignas(16) __shared__ float p[16 * 40];\n}\n'
            '// not a launch: k<<<1, 2>>>(x)\n'
            'void f() {\n    k<<<(n + T - 1) / T, T, 0, (cudaStream_t) s>>>(x);\n    ns::kk<4, true><<<g, dim3(8, 8),\n'
            '        bytes, st>>>(x,\n        y);\n    k<<<1, T>>>(x);\n}\n'
@@ -585,7 +590,8 @@ def selftest() -> int:
             '&smem_maya_dyn.b[0];   // a, b\n'
             '    MAYA_SHARED_AS_(auto& acc, float[N]); MAYA_SHARED_AS_(auto& s2, float[2 * M][K]);\n'
             '    MAYA_SHARED_AS_(auto& flag, int);\n'
-            '    MAYA_SHARED_AS_(auto& w, half2[A < B ? A : B]);\n}\n'
+            '    MAYA_SHARED_AS_(auto& w, half2[A < B ? A : B]);\n'
+            '    MAYA_SHARED_AS_(auto& p, float[16 * 40]);\n}\n'
             '// not a launch: k<<<1, 2>>>(x)\n'
             'void f() {\n    MAYA_LAUNCH((n + T - 1) / T, T, (cudaStream_t) s, k)(x);\n'
             '    MAYA_LAUNCH_DYN(g, dim3(8, 8), bytes, st, ns::kk<4, true>)\n(x,\n        y);\n'

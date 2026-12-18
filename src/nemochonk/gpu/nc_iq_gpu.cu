@@ -842,8 +842,8 @@ __global__ __launch_bounds__(256, 2) void moe_iq_grouped_wmma_128x64_k64_kernel(
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
-    __shared__ alignas(16) short sm_W[128 * 72];
-    __shared__ alignas(16) short sm_X[64 * 72];
+    alignas(16) __shared__ short sm_W[128 * 72];
+    alignas(16) __shared__ short sm_X[64 * 72];
     __shared__ int32_t sh_pairs[64];
     __shared__ int32_t sh_src[64];
     __shared__ float   sh_wt[64];
