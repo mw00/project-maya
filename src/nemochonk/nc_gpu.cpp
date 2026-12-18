@@ -86,10 +86,12 @@ struct dev_seq {
     int                   kvset = -1;  // its K/V buffers: kv_sets_[kvset]
     std::vector<dev_attn> attn;
     std::vector<dev_recr> recr;
+    float *               mtp_h = nullptr;  // the MTP block's h for the next pair: the final-normed row of input n - 1
 };
 struct dev_rp {
     int64_t               pos = 0;
     std::vector<dev_recr> recr;
+    float *               mtp_h = nullptr;
 };
 
 class gpu_backend final : public q4::backend {
@@ -124,6 +126,8 @@ class gpu_backend final : public q4::backend {
         info_.n_seq_max = o.n_seq_max;
         info_.n_threads = 1;
         info_.kv_type = "q8";
+        info_.mtp = m.has_mtp() && !std::getenv("NC_NO_MTP");
+        info_.fast_greedy_argmax = true;  // append(): argmax_out without logits_out is the device argmax
         const auto t0 = std::chrono::steady_clock::now();
         upload_weights();
         vb_weights_ = vram_used_;
@@ -131,13 +135,18 @@ class gpu_backend final : public q4::backend {
         vb_act_ = vram_used_ - vb_weights_;
         register_experts();
         // what one sequence takes, then the expert slots in what is left
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             if (hp_.is_recr(il)) {
                 fixed_ += 4 * (hp_.conv_state_floats() + hp_.ssm_state_floats());
             } else {
                 per_input_ += 2ull * hp_.head_dim + hp_.idx_dim + 3 * 4;
             }
         }
+        if (mtp_on_) {
+            fixed_ += 4ull * hp_.n_embd;
+        }
+        alloc_window();
+        alloc_stage();
         alloc_kv_sets();
         stream_n_ = std::getenv("NC_STREAM_SLOTS") ? std::max<int64_t>(hp_.n_expert, std::atoll(std::getenv("NC_STREAM_SLOTS")))
                                                    : hp_.n_expert;
@@ -203,6 +212,9 @@ class gpu_backend final : public q4::backend {
             }
             for (auto & kv : rps_) {
                 free_recr(kv.second.recr);
+                if (kv.second.mtp_h) {
+                    ops_->release(0, kv.second.mtp_h, q4_mem::device);
+                }
             }
             for (auto & a : allocs_) {
                 ops_->release(0, a.first, a.second);
@@ -248,9 +260,9 @@ class gpu_backend final : public q4::backend {
             ++id;
         }
         dev_seq & s = seqs_[id];
-        s.attn.assign(hp_.n_layer, {});
-        s.recr.assign(hp_.n_layer, {});
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        s.attn.assign(hp_.n_all(), {});
+        s.recr.assign(hp_.n_all(), {});
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             if (hp_.is_recr(il)) {
                 s.recr[il] = new_recr();
             }
@@ -267,6 +279,9 @@ class gpu_backend final : public q4::backend {
         if (s.kvset < 0) {
             seqs_.erase(id);
             throw error("no K/V set free for another sequence");
+        }
+        if (mtp_on_) {
+            s.mtp_h = (float *) ops_->alloc(0, 4ull * hp_.n_embd, q4_mem::device);
         }
         clear(s);
         return id;
@@ -286,7 +301,7 @@ class gpu_backend final : public q4::backend {
         const dev_seq & a = at(src);
         dev_seq & b = at(dst);
         reclaim(b.kvset, a.n);
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             if (hp_.is_recr(il)) {
                 copy_recr(a.recr[il], b.recr[il]);
             } else {
@@ -297,6 +312,9 @@ class gpu_backend final : public q4::backend {
                 ops_->copy(L_, b.attn[il].vs, a.attn[il].vs, 4ull * a.n);
                 ops_->copy(L_, b.attn[il].iks, a.attn[il].iks, 4ull * a.n);
             }
+        }
+        if (a.mtp_h && b.mtp_h) {
+            ops_->copy(L_, b.mtp_h, a.mtp_h, 4ull * hp_.n_embd);
         }
         b.n = a.n;
     }
@@ -318,8 +336,28 @@ class gpu_backend final : public q4::backend {
         }
         q4::append_result res;
         const int64_t chunk = opt.chunk > 0 ? std::min<int64_t>(opt.chunk, k_chunk) : k_chunk;
+        win_seq_ = -1;
+        if (opt.verify_window) {
+            if (in.n > info_.verify_window || in.n < 2 || !opt.snap_at.empty()) {
+                throw error(strf("append: a verify window takes 2 .. %d inputs", info_.verify_window));
+            }
+            verify_ = true;
+            win_seq_ = sid;
+            win_n0_ = s.n;
+            win_T_ = in.n;
+        }
+        struct verify_off {
+            bool & v;
+            ~verify_off() { v = false; }
+        } vo{verify_};
         const int64_t n0 = s.n;
         vecf rows;
+        am_only_ = opt.argmax_out && !opt.logits_out && !std::getenv("NC_NO_DEVARGMAX");
+        am_rows_.clear();
+        struct am_off {
+            bool & v;
+            ~am_off() { v = false; }
+        } amo{am_only_};
         int64_t done = 0;
         size_t  snap = 0;
         while (done < in.n) {
@@ -341,6 +379,17 @@ class gpu_backend final : public q4::backend {
             }
         }
         res.n_done = done;
+        if (done == in.n && am_only_) {
+            *opt.argmax_out = am_rows_;
+        }
+        if (done == in.n && !am_only_ && opt.argmax_out && !opt.logits_out) {
+            const int64_t nv = hp_.n_vocab, nr = (int64_t) rows.size() / nv;
+            opt.argmax_out->resize((size_t) nr);
+            for (int64_t r = 0; r < nr; ++r) {
+                const float * p = rows.data() + r * nv;
+                (*opt.argmax_out)[(size_t) r] = (int32_t) (std::max_element(p, p + nv) - p);
+            }
+        }
         if (done == in.n && opt.logits_out) {
             *opt.logits_out = std::move(rows);
             if (opt.argmax_out) {
@@ -366,12 +415,16 @@ class gpu_backend final : public q4::backend {
         }
         dev_rp & p = rps_[id];
         p.pos = s.n;
-        p.recr.assign(hp_.n_layer, {});
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        p.recr.assign(hp_.n_all(), {});
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             if (hp_.is_recr(il)) {
                 p.recr[il] = new_recr();
                 copy_recr(s.recr[il], p.recr[il]);
             }
+        }
+        if (s.mtp_h) {
+            p.mtp_h = (float *) ops_->alloc(0, 4ull * hp_.n_embd, q4_mem::device);
+            ops_->copy(L_, p.mtp_h, s.mtp_h, 4ull * hp_.n_embd);
         }
         q4::restore_point r;
         r.id = id;
@@ -384,6 +437,9 @@ class gpu_backend final : public q4::backend {
         if (it != rps_.end()) {
             ops_->sync(L_);
             free_recr(it->second.recr);
+            if (it->second.mtp_h) {
+                ops_->release(0, it->second.mtp_h, q4_mem::device);
+            }
             rps_.erase(it);
         }
     }
@@ -397,10 +453,42 @@ class gpu_backend final : public q4::backend {
             throw error("restore: the sequence is shorter than the restore point");
         }
         s.n = it->second.pos;
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             if (hp_.is_recr(il)) {
                 copy_recr(it->second.recr[il], s.recr[il]);
             }
+        }
+        if (it->second.mtp_h && s.mtp_h) {
+            ops_->copy(L_, s.mtp_h, it->second.mtp_h, 4ull * hp_.n_embd);
+        }
+    }
+
+    void window_keep(int32_t sid, int64_t len) override {
+        dev_seq & s = at(sid);
+        if (sid != win_seq_ || s.n != win_n0_ + win_T_ || len <= win_n0_ || len > s.n) {
+            throw error(strf("window_keep: %lld is not inside the last verify window", (long long) len));
+        }
+        const int64_t keep = len - win_n0_;
+        if (keep < win_T_) {
+            const int64_t h = hp_.ssm_heads, dd = hp_.ssm_state, v = hp_.ssm_v();
+            for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+                if (hp_.is_recr(il)) {
+                    kg::gdp_hist_restore(st_, win_s_[il] + (size_t) (keep - 1) * h * dd * v, s.recr[il].s, (int) h,
+                                         (int) dd, (int) v);
+                    kg::conv_rebuild(st_, win_conv_[il], win_x_[il], (int) keep, (int) hp_.ssm_channels(),
+                                     (int) hp_.ssm_conv, s.recr[il].conv);
+                }
+            }
+            if (s.mtp_h) {
+                ops_->copy(L_, s.mtp_h, win_h_ + (keep - 1) * hp_.n_embd, 4ull * hp_.n_embd);
+            }
+            s.n = len;
+        }
+        win_seq_ = -1;
+        if (mtpt_) {
+            const auto tw = std::chrono::steady_clock::now();
+            ops_->sync(L_);
+            mtpt_wk_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
         }
     }
 
@@ -515,7 +603,7 @@ class gpu_backend final : public q4::backend {
             }
             d.ffn_up = up_w(l.ffn_up);
             d.ffn_down = up_w(l.ffn_down);
-            if (l.hc_moe_read) {
+            if (l.up_exps) {
                 s.hc_moe_read = up_vec(l.hc_moe_read);
                 s.pre_exp_norm = up_vec(l.ffn_pre_exp_norm);
                 s.routed_norm = up_vec(l.routed_norm);
@@ -536,6 +624,13 @@ class gpu_backend final : public q4::backend {
                 slot_bytes_ = std::max<uint64_t>(slot_bytes_, ((ub + 255) & ~255ull) + db);
                 max_up_bytes_ = std::max<uint64_t>(max_up_bytes_, (ub + 255) & ~255ull);
             }
+        }
+        if (m_.has_mtp()) {
+            mtp_on_ = !std::getenv("NC_NO_MTP");
+            mtp_ne_ = up_vec(m_.mtp_norm_e());
+            mtp_nh_ = up_vec(m_.mtp_norm_h());
+            mtp_eh_ = up_w(m_.mtp_eh_proj());
+            mtp_on_norm_ = up_vec(m_.mtp_out_norm());
         }
         out_norm_ = up_vec(m_.output_norm());
         head_read_ = up_vec(m_.hc_head_read());
@@ -582,8 +677,8 @@ class gpu_backend final : public q4::backend {
     // the registered file pages the device reads over the bus. All start in RAM; manage() moves them.
     void init_table() {
         const int64_t NE = hp_.n_expert;
-        htab_.assign((size_t) hp_.n_layer * 2 * NE, nullptr);
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        htab_.assign((size_t) hp_.n_all() * 2 * NE, nullptr);
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             const dlayer & d = dl_[il];
             if (!d.up_exps) {
                 continue;
@@ -604,8 +699,8 @@ class gpu_backend final : public q4::backend {
             }
         }
         ops_->copy(L_, b_.etab, htab_.data(), 8 * htab_.size());
-        score_.assign((size_t) hp_.n_layer * NE, 0.0f);
-        used_step_.assign((size_t) hp_.n_layer * NE, 0);
+        score_.assign((size_t) hp_.n_all() * NE, 0.0f);
+        used_step_.assign((size_t) hp_.n_all() * NE, 0);
         adapt_ = std::getenv("NC_ADAPT") ? std::atoi(std::getenv("NC_ADAPT")) : 16;
         adapt_pp_ = std::getenv("NC_ADAPT_PP") ? std::atoi(std::getenv("NC_ADAPT_PP")) : 512;
     }
@@ -644,15 +739,16 @@ class gpu_backend final : public q4::backend {
         const int64_t NE = hp_.n_expert, NU = hp_.n_expert_used;
         ops_->sync(L_);
         if (T_dev > 0) {
-            for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            for (uint32_t il = 0; il < hp_.n_all(); ++il) {
                 if (hp_.is_moe(il)) {
                     const int32_t * sl = h_.selring + (size_t) il * 8 * NU;
-                    for (int64_t i = 0; i < T_dev * NU; ++i) {
+                    for (int64_t i = 0; i < (int64_t) sel_n_[il] * NU; ++i) {
                         note_use(il, sl[i], 1);
                     }
                 }
             }
         }
+        std::fill(sel_n_.begin(), sel_n_.end(), 0);
         for (float & v : score_) {
             v *= 0.995f;
         }
@@ -779,7 +875,7 @@ class gpu_backend final : public q4::backend {
         const int64_t H = hp_.n_head, D = hp_.head_dim;
         const int64_t NU = hp_.n_expert_used, LD = hp_.n_latent;
         int64_t F = 0, FX = 0;
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             F = std::max<int64_t>(F, hp_.n_ff[il]);
             FX = std::max<int64_t>(FX, hp_.n_ff_exp[il]);
         }
@@ -815,6 +911,10 @@ class gpu_backend final : public q4::backend {
         b.rows = (int32_t *) al(4ull * T * NU);
         b.pos = (int32_t *) al(4ull * T * NU);
         b.wts = fl(T * NU);
+        if (m_.has_mtp()) {
+            b.hm = fl((T + 1) * E);  // the MTP block's h rows (one more: the pair before the step's first input)
+            b.mres = fl(T * E);      // its residual
+        }
         b.psel = (int32_t *) al(4ull * T * NU);
         b.pwts = fl(T * NU);
         // the attention's scores: a decode step needs one row a head over the context; a prompt step's blocks
@@ -839,7 +939,7 @@ class gpu_backend final : public q4::backend {
         const int64_t T = k_chunk, E = hp_.n_embd;
         const int64_t NU = hp_.n_expert_used;
         int64_t FX = 0;
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             FX = std::max<int64_t>(FX, hp_.n_ff_exp[il]);
         }
         // the buffers every step shares
@@ -850,22 +950,24 @@ class gpu_backend final : public q4::backend {
             b_.ident = (int32_t *) dalloc(4 * T * NU);
             ops_->copy(L_, b_.ident, id.data(), 4 * id.size());
         }
-        b_.etab = (const uint8_t **) dalloc(8ull * 2 * hp_.n_layer * hp_.n_expert);
-        b_.ptab = (const uint8_t **) dalloc(8ull * 2 * hp_.n_layer * hp_.n_expert);
-        h_.etab = (const uint8_t **) dalloc(8ull * 2 * hp_.n_layer * hp_.n_expert, q4_mem::host_pinned);
-        h_.tiles = (int32_t *) dalloc(4ull * 3 * (T * NU + hp_.n_expert) * hp_.n_layer, q4_mem::host_pinned);
-        b_.tiles = (int32_t *) dalloc(4ull * 3 * (T * NU + hp_.n_expert) * hp_.n_layer);
+        b_.etab = (const uint8_t **) dalloc(8ull * 2 * hp_.n_all() * hp_.n_expert);
+        b_.ptab = (const uint8_t **) dalloc(8ull * 2 * hp_.n_all() * hp_.n_expert);
+        h_.etab = (const uint8_t **) dalloc(8ull * 2 * hp_.n_all() * hp_.n_expert, q4_mem::host_pinned);
+        h_.tiles = (int32_t *) dalloc(4ull * 3 * (T * NU + hp_.n_expert) * hp_.n_all(), q4_mem::host_pinned);
+        b_.tiles = (int32_t *) dalloc(4ull * 3 * (T * NU + hp_.n_expert) * hp_.n_all());
         grouped_ = !std::getenv("NC_GROUPED") || std::atoi(std::getenv("NC_GROUPED")) != 0;
         b_.dsel = (int32_t *) dalloc(4 * 8 * NU);
         b_.dpos = (int32_t *) dalloc(64);
         b_.x8 = dalloc(kg::x8_scratch_bytes());
+        x8n_ = dalloc(kg::x8n_scratch_bytes());
         h_.pos = (int32_t *) dalloc(64, q4_mem::host_pinned);
         graphs_ = !std::getenv("NC_GRAPHS") || std::atoi(std::getenv("NC_GRAPHS")) != 0;
         prec_ = std::getenv("NC_PREC") ? std::atoi(std::getenv("NC_PREC")) : 1;
         fast_down_ = !std::getenv("NC_FASTDOWN") || std::atoi(std::getenv("NC_FASTDOWN")) != 0;
         b_.codes = dfloats(8 * NU * kg::moe_codes_floats((int) FX, 2));
         b_.dwts = dfloats(8 * NU);
-        h_.selring = (int32_t *) dalloc(4ull * hp_.n_layer * 8 * NU, q4_mem::host_pinned);
+        h_.selring = (int32_t *) dalloc(4ull * hp_.n_all() * 8 * NU, q4_mem::host_pinned);
+        sel_n_.assign(hp_.n_all(), 0);
         h_.upd_idx = (int32_t *) dalloc(4ull * k_upd_cap, q4_mem::host_pinned);
         h_.upd_val = (const uint8_t **) dalloc(8ull * k_upd_cap, q4_mem::host_pinned);
         b_.upd_idx = (int32_t *) dalloc(4ull * k_upd_cap);
@@ -885,6 +987,47 @@ class gpu_backend final : public q4::backend {
         b_ = b_small_;
         ops_->sync(L_);
     }
+    // The decode steps' stage for missed experts (NC_STAGE slots; the host ranges of each layer's up rows)
+    void alloc_stage() {
+        const int n = std::getenv("NC_STAGE") ? std::atoi(std::getenv("NC_STAGE")) : 40;
+        if (!direct_ || n <= 0) {
+            return;
+        }
+        hrange_.assign(hp_.n_all(), {nullptr, nullptr});
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
+            const gguf_tensor * t = dl_[il].up_exps;
+            if (t && hdev_.count(t)) {
+                const uint8_t * a = hdev_.at(t);
+                hrange_[il] = {a, a + (uint64_t) hp_.n_expert * up_bytes(il)};
+            }
+        }
+        stage_n_ = std::min<int>(n, (int) (small_T_ * hp_.n_expert_used));
+        stage_ = (uint8_t *) dalloc((uint64_t) stage_n_ * slot_bytes_);
+        stage_tab_ = (const uint8_t **) dalloc(8ull * 2 * hp_.n_expert);
+    }
+
+    // A verify window (append(..., verify_window), window_keep): per recurrent layer the states after each input
+    // but the last, the conv window before and the inputs; the MTP block's h rows. NC_VERIFY_WINDOW=n (0: none)
+    void alloc_window() {
+        const int W = std::getenv("NC_VERIFY_WINDOW") ? std::atoi(std::getenv("NC_VERIFY_WINDOW")) : 4;
+        info_.verify_window = W >= 2 ? std::min<int>(W, (int) small_T_) : 0;
+        if (info_.verify_window == 0) {
+            return;
+        }
+        const int64_t Wn = info_.verify_window, h = hp_.ssm_heads, dd = hp_.ssm_state, v = hp_.ssm_v();
+        win_s_.assign(hp_.n_layer, nullptr);
+        win_conv_.assign(hp_.n_layer, nullptr);
+        win_x_.assign(hp_.n_layer, nullptr);
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (hp_.is_recr(il)) {
+                win_s_[il] = dfloats((Wn - 1) * h * dd * v);
+                win_conv_[il] = dfloats((int64_t) hp_.conv_state_floats());
+                win_x_[il] = dfloats(Wn * hp_.ssm_channels());
+            }
+        }
+        win_h_ = dfloats(Wn * hp_.n_embd);
+    }
+
     // The prompt arena: the stream ring, then the prompt steps' buffers - while no prompt step runs, expert slots
     void alloc_arena() {
         const uint64_t ring = (uint64_t) stream_n_ * slot_bytes_;
@@ -911,7 +1054,7 @@ class gpu_backend final : public q4::backend {
         n_slots_ = n;
         slot_key_.assign((size_t) n, -1);
         slot_tick_.assign((size_t) n, 0);
-        slot_of_.assign((size_t) hp_.n_layer * hp_.n_expert, -1);
+        slot_of_.assign((size_t) hp_.n_all() * hp_.n_expert, -1);
         for (int64_t i = n - 1; i >= 0; --i) {
             free_slots_.push_back((int32_t) i);
         }
@@ -994,6 +1137,10 @@ class gpu_backend final : public q4::backend {
     }
     void free_seq(dev_seq & s) {
         free_recr(s.recr);
+        if (s.mtp_h) {
+            ops_->release(0, s.mtp_h, q4_mem::device);
+            s.mtp_h = nullptr;
+        }
         if (s.kvset >= 0) {
             kv_owner_[(size_t) s.kvset] = -1;  // (its buffers stay: the set goes back to the pool)
             s.kvset = -1;
@@ -1012,8 +1159,8 @@ class gpu_backend final : public q4::backend {
         kv_sets_.assign((size_t) o_.n_seq_max, {});
         kv_owner_.assign((size_t) o_.n_seq_max, -1);
         for (auto & set : kv_sets_) {
-            set.assign(hp_.n_layer, {});
-            for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            set.assign(hp_.n_all(), {});
+            for (uint32_t il = 0; il < hp_.n_all(); ++il) {
                 if (hp_.is_recr(il)) {
                     continue;
                 }
@@ -1038,7 +1185,7 @@ class gpu_backend final : public q4::backend {
             goto arena;
         }
         for (size_t q = 0; q < kv_sets_.size(); ++q) {
-            for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            for (uint32_t il = 0; il < hp_.n_all(); ++il) {
                 if (hp_.is_recr(il)) {
                     continue;
                 }
@@ -1166,6 +1313,147 @@ class gpu_backend final : public q4::backend {
             ops_->sync(L_);  // (the pinned update rows are refilled by the next caller)
         }
     }
+    // ---- the MTP head (Strata's run_mtp_batch and step_mtp_greedy, MIT, github.com/RubenTorney/Strata e3ecf5e0)
+    //
+    // MTP position i pairs the trunk's final-normed row of input i with the embedding of input i + 1; the block
+    // attends over positions 0..i of its own cache (layer n_layer of the K/V sets). After each append the block runs
+    // over the step's pairs (the first one with the h kept from the step before), so its cache follows the
+    // sequence's; drafting runs it on from the last position, each draft's output row the next one's h.
+
+    // the block over T pairs at positions i0..: emb rows and h rows in, the output rows (out_norm) over h
+    void mtp_block(dev_seq & s, int64_t i0, int64_t T, const float * emb, float * h) {
+        const int64_t E = hp_.n_embd;
+        const uint32_t il = hp_.n_layer;
+        const dsmall & sm = sm_[il];
+        const float eps = hp_.rms_eps;
+        kg::hc_read(st_, emb, (int) T, 1, (int) E, ones_, mtp_ne_, eps, b_.cur);
+        kg::hc_read(st_, h, (int) T, 1, (int) E, ones_, mtp_nh_, eps, b_.xn);
+        kg::concat_rows(st_, b_.cur, b_.xn, (int) T, (int) E, b_.S);
+        mm(mtp_eh_, b_.S, 2 * E, T, b_.mres, E);
+        kg::hc_read(st_, b_.mres, (int) T, 1, (int) E, ones_, sm.pre_exp_norm, eps, b_.shortcut);
+        kg::hc_read(st_, b_.mres, (int) T, 1, (int) E, ones_, sm.attn_norm, eps, b_.cur);
+        mqa(il, s.attn[il], i0, T);
+        kg::add(st_, b_.mres, b_.y, T * E);
+        kg::hc_read(st_, b_.mres, (int) T, 1, (int) E, ones_, sm.ffn_norm, eps, b_.cur);
+        moe(il, T);
+        kg::add(st_, b_.mres, b_.y, T * E);
+        kg::hc_read(st_, b_.mres, (int) T, 1, (int) E, ones_, mtp_on_norm_, eps, h);
+    }
+    // after a step of T inputs from n0: the pairs (input n0 + j, row n0 + j - 1), j = 0 .. T - 1 (none before 0)
+    void mtp_catchup(dev_seq & s, int64_t n0, int64_t T) {
+        const int64_t E = hp_.n_embd, H = hp_.hc;
+        kg::hc_read(st_, b_.S, (int) T, (int) H, (int) E, head_read_, out_norm_, hp_.rms_eps, b_.hm + E);
+        ops_->copy(L_, b_.hm, s.mtp_h, 4ull * E);
+        ops_->copy(L_, s.mtp_h, b_.hm + T * E, 4ull * E);
+        if (verify_) {
+            ops_->copy(L_, win_h_, b_.hm + E, 4ull * T * E);
+        }
+        const int64_t j0 = n0 == 0 ? 1 : 0;
+        if (T > j0) {
+            const auto t0 = mtpt_ ? (ops_->sync(L_), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+            mtp_block(s, n0 - 1 + j0, T - j0, b_.emb + j0 * E, b_.hm + j0 * E);
+            if (mtpt_ && T <= 8) {
+                ops_->sync(L_);
+                mtpt_cu_[T] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                ++mtpt_cn_[T];
+            }
+        }
+    }
+    // one draft step: the pair (tok, h) at position s.n - 1 + k; the row of logits into h_.logits
+    void mtp_draft_step(dev_seq & s, int32_t tok, int k, bool row) {
+        const int64_t E = hp_.n_embd, nv = hp_.n_vocab;
+        const gguf_tensor * emb = m_.tok_embd();
+        const auto tw = std::chrono::steady_clock::now();
+        ops_->sync(L_);
+        if (mtpt_) {
+            mtpt_wait_[k == 0] += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+        }
+        b_ = b_small_;
+        if (k == 0) {
+            ops_->copy(L_, b_.hm, s.mtp_h, 4ull * E);
+        }
+        q4::dequantize_row(emb->type, emb->data + (uint64_t) tok * q4::row_bytes(emb->type, E), h_.emb, E);
+        ops_->copy(L_, b_.emb, h_.emb, 4ull * E);
+        const auto t0 = mtpt_ ? (ops_->sync(L_), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+        mtp_block(s, s.n - 1 + k, 1, b_.emb, b_.hm);
+        if (mtpt_) {
+            ops_->sync(L_);
+            const auto t1 = std::chrono::steady_clock::now();
+            mtpt_blk_ += std::chrono::duration<double>(t1 - t0).count();
+            mm(out_, b_.hm, E, 1, b_.logits, nv);
+            ops_->sync(L_);
+            mtpt_head_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+            ++mtpt_dn_;
+        } else {
+            mm(out_, b_.hm, E, 1, b_.logits, nv);
+        }
+        if (row) {
+            ops_->copy(L_, h_.logits, b_.logits, 4ull * nv);
+        } else {
+            kg::top1(st_, b_.logits, (int) nv, b_.dwts);
+            ops_->copy(L_, h_.logits, b_.dwts, 12);
+        }
+        ops_->sync(L_);
+    }
+    static float top_p(const float * l, int64_t n, int32_t & arg) {
+        const float * m = std::max_element(l, l + n);
+        arg = (int32_t) (m - l);
+        double z = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            z += std::exp((double) (l[i] - *m));
+        }
+        return (float) (1.0 / z);
+    }
+    int32_t mtp_room(const dev_seq & s, int32_t n_max) const {
+        // the verify step (the pending token and the drafts) stays a decode step: its buffers, no prompt arena
+        return (int32_t) std::max<int64_t>(0, std::min<int64_t>({(int64_t) n_max, small_T_ - 1, info_.n_ctx - s.n - 1}));
+    }
+
+  public:
+    int32_t draft(int32_t sid, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
+        std::vector<float> p;
+        return draft_p(sid, last, n_max, p_min, out, p);
+    }
+    int32_t draft_p(int32_t sid, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out,
+                    std::vector<float> & p_out) override {
+        out.clear();
+        p_out.clear();
+        dev_seq & s = at(sid);
+        if (!mtp_on_ || s.n == 0) {
+            return 0;
+        }
+        n_max = mtp_room(s, n_max);
+        int32_t tok = last;
+        for (int32_t k = 0; k < n_max; ++k) {
+            mtp_draft_step(s, tok, k, false);
+            const int32_t a = (int32_t) h_.logits[0];
+            const float p = 1.0f / h_.logits[2];
+            if (p < p_min) {
+                break;
+            }
+            out.push_back(a);
+            p_out.push_back(p);
+            tok = a;
+        }
+        return (int32_t) out.size();
+    }
+    bool draft_row(int32_t sid, int32_t last, bool first, std::vector<float> & row, float & p_top) override {
+        dev_seq & s = at(sid);
+        if (!mtp_on_ || s.n == 0) {
+            return false;
+        }
+        draft_k_ = first ? 0 : draft_k_ + 1;
+        if (draft_k_ >= mtp_room(s, SPEC_ROWS)) {
+            return false;
+        }
+        mtp_draft_step(s, last, draft_k_, true);
+        row.assign(h_.logits, h_.logits + hp_.n_vocab);
+        int32_t a = 0;
+        p_top = top_p(h_.logits, hp_.n_vocab, a);
+        return true;
+    }
+
+  private:
     // the background moves: wait for their copies and switch the table to them
     void pend_resolve() {
         if (pend_.empty()) {
@@ -1202,20 +1490,20 @@ class gpu_backend final : public q4::backend {
     // its done event (the copy stream waits for it).
     void pf_init() {
         cs_ = kg::stream_new();
-        pf_ready_.assign(hp_.n_layer, nullptr);
-        pf_done_.assign(hp_.n_layer, nullptr);
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        pf_ready_.assign(hp_.n_all(), nullptr);
+        pf_done_.assign(hp_.n_all(), nullptr);
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             pf_ready_[il] = kg::event_new_sync();
             pf_done_[il] = kg::event_new_sync();
         }
-        pf_done_step_.assign(hp_.n_layer, 0);
-        pf_waited_step_.assign(hp_.n_layer, 0);
-        pf_addr_.assign((size_t) hp_.n_layer * hp_.n_expert, nullptr);
+        pf_done_step_.assign(hp_.n_all(), 0);
+        pf_waited_step_.assign(hp_.n_all(), 0);
+        pf_addr_.assign((size_t) hp_.n_all() * hp_.n_expert, nullptr);
         ring_owner_.assign((size_t) stream_n_, -1);
         pf_min_ = std::getenv("NC_PF_MIN") ? std::atoll(std::getenv("NC_PF_MIN")) : 512;
         pend_ev_ = kg::event_new_sync();
         tbl_ev_ = kg::event_new_sync();
-        pend_key_.assign((size_t) hp_.n_layer * hp_.n_expert, 0);
+        pend_key_.assign((size_t) hp_.n_all() * hp_.n_expert, 0);
     }
     void pf_start(int64_t T) {
         pf_on_ = direct_ && !fakehit_ && cs_ && pf_min_ > 0 && T >= pf_min_;
@@ -1225,7 +1513,7 @@ class gpu_backend final : public q4::backend {
         std::fill(pf_addr_.begin(), pf_addr_.end(), nullptr);
         std::fill(ring_owner_.begin(), ring_owner_.end(), -1);  // (the last step is done: forward synced)
         pf_queue_.clear();
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             if (!hp_.is_moe(il) || !dl_[il].up_exps) {
                 continue;
             }
@@ -1292,7 +1580,7 @@ class gpu_backend final : public q4::backend {
     }
     void clear(dev_seq & s) {
         s.n = 0;
-        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+        for (uint32_t il = 0; il < hp_.n_all(); ++il) {
             if (hp_.is_recr(il)) {
                 ops_->fill(L_, s.recr[il].conv, 0, 4 * hp_.conv_state_floats());
                 ops_->fill(L_, s.recr[il].s, 0, 4 * hp_.ssm_state_floats());
@@ -1327,6 +1615,10 @@ class gpu_backend final : public q4::backend {
                 }
                 return;
             }
+        }
+        if (T >= 2 && T <= 8 && w.data &&
+            kg::gemvn(st_, w.type, w.data, w.row_bytes, w.n_in, w.n_out, x, (int) ldx, (int) T, y, (int) ldy, x8n_)) {
+            return;
         }
         q4a_mm a;
         a.w = w;
@@ -1378,10 +1670,17 @@ class gpu_backend final : public q4::backend {
         mm(d.wg, b_.cur, E, T, b_.gate, h * v);
         x8_shared(nullptr);
         mark(ph_gmm);
+        float * hist = nullptr;
+        if (verify_) {
+            // a verify window: the conv window before, the step's inputs and the states after each input
+            ops_->copy(L_, win_conv_[il], st.conv, 4 * hp_.conv_state_floats());
+            ops_->copy(L_, win_x_[il], b_.qkv, 4ull * T * C);
+            hist = win_s_[il];
+        }
         kg::conv_silu(st_, b_.qkv, (int) T, (int) C, (int) K, st.conv, sm.conv1d, b_.mixed);
         mark(ph_gconv);
         kg::gdp_scan(st_, b_.mixed, (int) T, (int) C, (int) h, (int) dd, (int) v, (int) r, b_.beta, b_.alpha, sm.dt_b,
-                     sm.ssm_a, hp_.ssm_decay_min, st.s, b_.gout);
+                     sm.ssm_a, hp_.ssm_decay_min, st.s, b_.gout, hist);
         mark(ph_gscan);
         kg::gate_norm(st_, b_.gout, b_.gate, (int) T, (int) h, (int) v, sm.ssm_norm, hp_.rms_eps);
         mm(d.wo, b_.gout, h * v, T, b_.y, E);
@@ -1463,6 +1762,13 @@ class gpu_backend final : public q4::backend {
                            hp_.expert_norm, hp_.expert_scale, b_.dsel, b_.dwts);
             mark(ph_route);
             const uint8_t * const * tab = b_.etab + (size_t) il * 2 * NE;
+            if (stage_n_ > 0) {
+                // the step's missed experts into VRAM first (wide reads of the bus), the kernels then read them there
+                const auto & hr = hrange_[il];
+                kg::stage_misses(st_, tab, stage_tab_, b_.dsel, (int) (T * NU), (int) NE, hr.first, hr.second, stage_,
+                                 slot_bytes_, max_up_bytes_, up_bytes(il), down_bytes(il), stage_n_);
+                tab = stage_tab_;
+            }
             kg::moe_up(st_, d.up_exps->type, tab, q4::row_bytes(d.up_exps->type, LD), (int) LD, (int) F, b_.lat,
                        (int) LD, b_.dsel, (int) T, (int) NU, hp_.relu_clamp, b_.eu);
             mark(ph_eup);
@@ -1475,6 +1781,7 @@ class gpu_backend final : public q4::backend {
                              (int) T, (int) NU, b_.routed);
             }
             ops_->copy(L_, h_.selring + (size_t) il * 8 * NU, b_.dsel, 4ull * T * NU);
+            sel_n_[il] = (int32_t) T;
             dev_steps_ = T;
             mark(ph_experts);
         } else {
@@ -1696,6 +2003,7 @@ class gpu_backend final : public q4::backend {
 
     void forward(dev_seq & s, const int32_t * tok, int64_t T, int logits, vecf & lg) {
         const int64_t E = hp_.n_embd, H = hp_.hc;
+        const int64_t n0 = s.n;
         const gguf_tensor * emb = m_.tok_embd();
         const uint64_t erb = q4::row_bytes(emb->type, E);
         ops_->sync(L_);  // the pinned embedding rows may still be read by the last call's copy
@@ -1720,10 +2028,23 @@ class gpu_backend final : public q4::backend {
             decode_graph(s, lg);
             return;
         }
+        struct mtp_after {  // the MTP block over the step's pairs, after the trunk and its head, before manage()
+            gpu_backend * b;
+            dev_seq &     s;
+            int64_t       n0, T;
+            bool          done = false;
+            void          run() {
+                if (!done && b->mtp_on_) {
+                    b->mtp_catchup(s, n0, T);
+                }
+                done = true;
+            }
+        } ma{this, s, n0, T};
         ops_->copy(L_, b_.emb, h_.emb, 4ull * T * E);
         trunk(s, T);
         s.n += T;
         if (!logits) {
+            ma.run();
             if (direct_) {
                 manage(dev_steps_);
             }
@@ -1739,10 +2060,15 @@ class gpu_backend final : public q4::backend {
         for (int64_t r0 = 0; r0 < nr; r0 += k_head_rows) {
             const int64_t rn = std::min(k_head_rows, nr - r0);
             mm(out_, b_.cur + r0 * E, E, rn, b_.logits, nv);
+            if (am_only_) {
+                head_argmax(rn);
+                continue;
+            }
             ops_->copy(L_, h_.logits, b_.logits, 4ull * rn * nv);
             ops_->sync(L_);
             lg.insert(lg.end(), h_.logits, h_.logits + rn * nv);
         }
+        ma.run();
         if (direct_) {
             manage(dev_steps_);
         }
@@ -1781,11 +2107,35 @@ class gpu_backend final : public q4::backend {
             it = graphs_of_.emplace(key, ops_->graph_end(L_)).first;
         }
         ops_->graph_launch(L_, it->second);
-        ops_->copy(L_, h_.logits, b_.logits, 4ull * nv);
-        ops_->sync(L_);
-        lg.insert(lg.end(), h_.logits, h_.logits + nv);
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            sel_n_[il] = hp_.is_moe(il) ? 1 : 0;  // (the replay copies each MoE layer's routing back, as captured)
+        }
+        if (am_only_) {
+            head_argmax(1);
+        } else {
+            ops_->copy(L_, h_.logits, b_.logits, 4ull * nv);
+            ops_->sync(L_);
+            lg.insert(lg.end(), h_.logits, h_.logits + nv);
+        }
         s.n += 1;
+        if (mtp_on_) {
+            mtp_catchup(s, s.n - 1, 1);
+        }
         manage(1);
+    }
+    // the greedy argmax of the rn rows in b_.logits (the lowest index of the largest, as std::max_element) into
+    // am_rows_: 12 bytes a row back instead of the row
+    void head_argmax(int64_t rn) {
+        const int64_t nv = hp_.n_vocab;
+        for (int64_t r = 0; r < rn; ++r) {
+            kg::top1(st_, b_.logits + r * nv, (int) nv, b_.dwts + 3 * r);
+        }
+        ops_->copy(L_, h_.logits, b_.dwts, 12ull * rn);
+        ops_->sync(L_);
+        for (int64_t r = 0; r < rn; ++r) {
+            const float m = h_.logits[3 * r + 1];
+            am_rows_.push_back(std::isfinite(m) ? (int32_t) h_.logits[3 * r] : -1);
+        }
     }
     void drop_graphs(const dev_seq & s) {
         for (auto it = graphs_of_.begin(); it != graphs_of_.end();) {
@@ -1883,6 +2233,7 @@ class gpu_backend final : public q4::backend {
         float *q, *aout, *iq, *iw, *xn, *ffu, *rlog, *lat, *routed, *gath, *eu, *eo, *wts, *sc, *isc, *logits;
         int32_t *rows, *pos, *ident, *tiles, *dsel, *upd_idx, *dpos;
         int32_t * psel = nullptr;  // a prompt step's routing (device top-k)
+        float * hm = nullptr, * mres = nullptr;  // the MTP block's
         float * pwts = nullptr;
         void * x8 = nullptr;
         float * dwts;
@@ -1952,6 +2303,40 @@ class gpu_backend final : public q4::backend {
     int64_t                      stream_n_ = 0;
     dbufs                     b_small_{}, b_big_{};  // the step buffers: decode, prompt (in the arena)
     int64_t                      small_T_ = 8;
+    bool                         mtp_on_ = false;
+    bool                         verify_ = false;
+    // NC_STAGE=n (default 40, 0: off): VRAM slots a decode step's missed experts are copied into before use
+    int                          stage_n_ = 0;
+    uint8_t *                    stage_ = nullptr;
+    const uint8_t **             stage_tab_ = nullptr;
+    std::vector<std::pair<const uint8_t *, const uint8_t *>> hrange_;  // a layer's up rows on the host (device address)
+    bool                         am_only_ = false;  // append(): the argmax rows only (fast_greedy_argmax)
+    std::vector<int32_t>         am_rows_;
+    // NC_MTPT=1: the MTP block's times (synced), printed at exit
+    bool                         mtpt_ = std::getenv("NC_MTPT") != nullptr;
+    double                       mtpt_cu_[9] = {}, mtpt_blk_ = 0, mtpt_head_ = 0, mtpt_wait_[2] = {}, mtpt_wk_ = 0;
+    int64_t                      mtpt_cn_[9] = {}, mtpt_dn_ = 0;
+    struct mtpt_print {
+        const gpu_backend * b;
+        ~mtpt_print() {
+            if (!b->mtpt_) return;
+            std::fprintf(stderr, "MTP block: draft steps %lld, block %.2f ms, head %.2f ms each\n", (long long) b->mtpt_dn_,
+                         1e3 * b->mtpt_blk_ / std::max<int64_t>(1, b->mtpt_dn_), 1e3 * b->mtpt_head_ / std::max<int64_t>(1, b->mtpt_dn_));
+            std::fprintf(stderr, "  the wait at a round's first draft %.2f s, after window_keep %.2f s\n", b->mtpt_wait_[1], b->mtpt_wk_);
+            for (int t = 1; t <= 8; ++t)
+                if (b->mtpt_cn_[t]) std::fprintf(stderr, "  catch-up T=%d: %lld, %.2f ms each\n", t, (long long) b->mtpt_cn_[t], 1e3 * b->mtpt_cu_[t] / b->mtpt_cn_[t]);
+        }
+    } mtpt_pr_{this};  // the append in progress keeps a verify window's states
+    int32_t                      win_seq_ = -1;
+    int64_t                      win_n0_ = 0, win_T_ = 0;
+    std::vector<float *>         win_s_, win_conv_, win_x_;
+    float *                      win_h_ = nullptr;
+    void *                       x8n_ = nullptr;  // gemvn's int8 inputs
+    float *                      mtp_ne_ = nullptr, * mtp_nh_ = nullptr, * mtp_on_norm_ = nullptr;
+    q4_wdesc                     mtp_eh_{};
+    int32_t                      draft_k_ = 0;
+    static constexpr int32_t     SPEC_ROWS = 16;
+    std::vector<int32_t>         sel_n_;  // the decode routing's rows a layer holds in h_.selring this step
     bool                         host_route_ = false;  // NC_HOSTROUTE=1: a prompt step's top-k on the host
     uint8_t *                    arena_ = nullptr;
     uint64_t                     arena_bytes_ = 0;

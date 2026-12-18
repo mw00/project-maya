@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -29,10 +30,15 @@ static const char * k_usage =
     "  --reserve-gb G              VRAM left free on the card (default 2.5)\n"
     "  --slots N                   expert slots in VRAM at most (default: what fits)\n"
     "  --cpu                       the CPU reference instead of the GPU (--serve); --threads N its threads\n"
-    "  --parallel N                accepted, 1 only (one conversation at a time)\n";
+    "  --parallel N                accepted, 1 only (one conversation at a time)\n"
+    "  --mtp F                     the MTP head's GGUF (tools/nemochonk_mtp_gguf.py; GPU): drafts for the decode\n"
+    "  --spec N                    inputs a drafting round checks (the pending token and N - 1 drafts; default 4)\n"
+    "  --spec-min-p P              a draft's confidence floor (default 0)\n";
 
 int main(int argc, char ** argv) {
-    std::string path, ids_s;
+    std::string path, ids_s, mtp_path;
+    int spec = 4;
+    float spec_min_p = 0.0f;
     int threads = 0;
     bool gpu = false, serve = false, cpu = false;
     int64_t ctx = 0, slots = 0, gen = 0;
@@ -49,6 +55,9 @@ int main(int argc, char ** argv) {
         else if (a == "--ctx" || a == "--max-context") ctx = std::atoll(next().c_str());
         else if (a == "--slots") slots = std::atoll(next().c_str());
         else if (a == "--gen") gen = std::atoll(next().c_str());
+        else if (a == "--mtp") mtp_path = next();
+        else if (a == "--spec") spec = std::max(1, std::min(8, std::atoi(next().c_str())));
+        else if (a == "--spec-min-p") spec_min_p = (float) std::atof(next().c_str());
         else if (a == "--reserve-gb") reserve_gb = std::atof(next().c_str());
         else if (a == "--parallel") {
             if (std::atoi(next().c_str()) > 1) {
@@ -88,9 +97,13 @@ int main(int argc, char ** argv) {
         std::setvbuf(stderr, nullptr, _IONBF, 0);
         try {
             auto m = nc::model::load(path);
+            if (!mtp_path.empty() && gpu) {
+                m->load_mtp(mtp_path);
+            }
             const nc::hparams & hp = m->hp();
-            std::fprintf(stderr, "maya-nemochonk: %s - %u layers, %u experts (%u used), vocab %u\n", hp.name.c_str(),
-                         hp.n_layer, hp.n_expert, hp.n_expert_used, hp.n_vocab);
+            std::fprintf(stderr, "maya-nemochonk: %s - %u layers%s, %u experts (%u used), vocab %u\n", hp.name.c_str(),
+                         hp.n_layer, m->has_mtp() ? " and the MTP head" : "", hp.n_expert, hp.n_expert_used,
+                         hp.n_vocab);
             std::unique_ptr<q4::backend> be;
             std::string kv = "f32";
             if (gpu) {
@@ -126,6 +139,13 @@ int main(int argc, char ** argv) {
             so.arch = "mistral5";
             so.kv = kv;
             so.spec = "off";
+            if (be->info().mtp && spec > 1) {
+                so.spec = "mtp";
+                so.mtp = true;
+                so.draft.mtp = true;
+                so.draft.window = spec;
+                so.draft.min_p = spec_min_p;
+            }
             so.path = gpu ? "vram+map" : "map";
             so.n_ctx = std::min<int64_t>(ctx, be->info().n_ctx);
             so.prefill_chunk = 4096;
@@ -158,6 +178,9 @@ int main(int argc, char ** argv) {
     try {
         const auto t0 = std::chrono::steady_clock::now();
         auto m = nc::model::load(path);
+        if (!mtp_path.empty() && gpu) {
+            m->load_mtp(mtp_path);
+        }
         const nc::hparams & hp = m->hp();
         std::fprintf(stderr, "maya-nemochonk: %s - %u layers, %u embd, %u experts (%u used), vocab %u; experts %.1f GiB, "
                      "the rest %.1f GiB\n", hp.name.c_str(), hp.n_layer, hp.n_embd, hp.n_expert, hp.n_expert_used,
@@ -182,6 +205,60 @@ int main(int argc, char ** argv) {
         }
         std::fprintf(stderr, "maya-nemochonk: %s\n", be->info().description.c_str());
         const int32_t s = be->seq_new();
+        if (std::getenv("NC_WKTEST")) {
+            // the verify window's cut: [x y z] verified, cut to keep, then w; against x (.. y) and w appended plainly
+            std::vector<float> l1, l2;
+            q4::append_options an;
+            an.logits = q4::logits_mode::none;
+            q4::seq_input in;
+            in.n = (int64_t) ids.size() - 4;
+            in.tokens = ids.data();
+            be->append(s, in, an);
+            const int64_t len0 = be->seq_len(s);
+            const int32_t * xyz = ids.data() + ids.size() - 4;
+            const int32_t w = ids.back();
+            for (int keep = 1; keep <= 3; ++keep) {
+                const q4::restore_point rp = be->rp_take(s);
+                std::vector<float> rows;
+                q4::append_options av;
+                av.logits = q4::logits_mode::all;
+                av.logits_out = &rows;
+                av.verify_window = std::atoi(std::getenv("NC_WKTEST")) == 1;
+                if (std::atoi(std::getenv("NC_WKTEST")) == 3) {
+                    av.logits = q4::logits_mode::none;
+                }
+                in.n = 3;
+                in.tokens = xyz;
+                be->append(s, in, av);
+                if (av.verify_window) {
+                    be->window_keep(s, len0 + keep);
+                } else if (keep < 3) {
+                    continue;
+                }
+                q4::append_options al;
+                al.logits = q4::logits_mode::last;
+                al.logits_out = &l1;
+                in.n = 1;
+                in.tokens = &w;
+                be->append(s, in, al);
+                be->seq_restore(s, rp.id);
+                in.n = keep;
+                in.tokens = xyz;
+                be->append(s, in, an);
+                al.logits_out = &l2;
+                in.n = 1;
+                in.tokens = &w;
+                be->append(s, in, al);
+                be->seq_restore(s, rp.id);
+                be->rp_free(rp.id);
+                double md = 0;
+                for (size_t i = 0; i < l1.size(); ++i) md = std::max(md, (double) std::fabs(l1[i] - l2[i]));
+                const size_t a1 = std::max_element(l1.begin(), l1.end()) - l1.begin();
+                const size_t a2 = std::max_element(l2.begin(), l2.end()) - l2.begin();
+                std::printf("keep %d: max |diff| %.4f, top %zu / %zu\n", keep, md, a1, a2);
+            }
+            return 0;
+        }
         if (gen > 0) {
             // a speed run: the prompt (PP), then gen greedy tokens one at a time (TG)
             using clk = std::chrono::steady_clock;
@@ -189,7 +266,8 @@ int main(int argc, char ** argv) {
             std::vector<int32_t> am;
             q4::append_options ao;
             ao.logits = q4::logits_mode::last;
-            ao.logits_out = &lg1;
+            const bool dev_am = be->info().fast_greedy_argmax;  // the argmax alone, as the server asks for it
+            ao.logits_out = dev_am ? nullptr : &lg1;
             ao.argmax_out = &am;
             q4::seq_input in;
             in.n = (int64_t) ids.size();
@@ -201,12 +279,77 @@ int main(int argc, char ** argv) {
             const auto c1 = be->counters();
             std::vector<int32_t> out;
             const auto g0 = clk::now();
+            int64_t rounds = 0, drafted = 0, kept = 0;
+            if (be->info().mtp && spec > 1) {
+                // greedy drafting as the server's loop does it (q4_draft.h): the pending token and the MTP head's
+                // drafts in one append with every row; the rows say how many drafts stand; on a rejection the
+                // sequence goes back to the restore point and the kept inputs are appended again
+                std::vector<float> rows;
+                std::vector<int32_t> amr, dr;
+                q4::append_options av;
+                av.logits = q4::logits_mode::all;
+                av.logits_out = dev_am ? nullptr : &rows;
+                av.argmax_out = &amr;
+                const bool vw = be->info().verify_window >= spec;  // the cut back on the device (window_keep)
+                av.verify_window = vw;
+                int32_t pending = am[0];
+                double t_dr = 0, t_rp = 0, t_ver = 0, t_rep = 0;
+                auto now = [] { return std::chrono::duration<double>(clk::now().time_since_epoch()).count(); };
+                while ((int64_t) out.size() < gen) {
+                    double ta = now();
+                    be->draft(s, pending, spec - 1, spec_min_p, dr);
+                    t_dr += now() - ta;
+                    ta = now();
+                    std::vector<int32_t> win{pending};
+                    win.insert(win.end(), dr.begin(), dr.end());
+                    const int64_t len0 = be->seq_len(s);
+                    q4::restore_point rp;
+                    if (!vw) {
+                        rp = be->rp_take(s);
+                    }
+                    t_rp += now() - ta;
+                    ta = now();
+                    in.n = (int64_t) win.size();
+                    in.tokens = win.data();
+                    be->append(s, in, av);
+                    t_ver += now() - ta;
+                    ta = now();
+                    out.push_back(pending);
+                    size_t k = 0;
+                    while (k < dr.size() && amr[k] == dr[k] && (int64_t) out.size() < gen) {
+                        out.push_back(dr[k]);
+                        ++k;
+                    }
+                    ++rounds;
+                    drafted += (int64_t) dr.size();
+                    kept += (int64_t) k;
+                    pending = amr[k];
+                    if (vw) {
+                        be->window_keep(s, len0 + (int64_t) k + 1);
+                    } else if (k < dr.size()) {
+                        // drafts k.. were wrong: back to the point, the pending token and the k kept drafts again
+                        be->seq_restore(s, rp.id);
+                        in.n = (int64_t) (k + 1);
+                        in.tokens = win.data();
+                        ao.logits = q4::logits_mode::none;
+                        be->append(s, in, ao);
+                        ao.logits = q4::logits_mode::last;
+                    }
+                    if (!vw) {
+                        be->rp_free(rp.id);
+                    }
+                    t_rep += now() - ta;
+                }
+                std::fprintf(stderr, "maya-nemochonk: MTP time: drafts %.2f s, restore points %.2f s, verify %.2f s, "
+                             "replays %.2f s\n", t_dr, t_rp, t_ver, t_rep);
+            } else {
             for (int64_t i = 0; i < gen; ++i) {
                 int32_t tok = am[0];
                 out.push_back(tok);
                 in.n = 1;
                 in.tokens = &tok;
                 be->append(s, in, ao);
+            }
             }
             const double tg = std::chrono::duration<double>(clk::now() - g0).count();
             const auto c2 = be->counters();
@@ -221,6 +364,11 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "maya-nemochonk: PP %zu tokens in %.2f s = %.1f tok/s (expert hits %.1f%%); "
                          "TG %lld tokens in %.2f s = %.2f tok/s (expert hits %.1f%%)\n", ids.size(), pp,
                          ids.size() / pp, rate(c0, c1), (long long) gen, tg, gen / tg, rate(c1, c2));
+            if (rounds > 0) {
+                std::fprintf(stderr, "maya-nemochonk: MTP %lld rounds, %lld drafts, %lld kept (%.1f%%), %.2f tokens a "
+                             "round\n", (long long) rounds, (long long) drafted, (long long) kept,
+                             drafted ? 100.0 * kept / drafted : 0.0, (double) gen / rounds);
+            }
             return 0;
         }
         std::vector<float> lg;

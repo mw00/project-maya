@@ -1254,6 +1254,57 @@ __global__ void __launch_bounds__(256) k_gemv_i8(const uint8_t * w, uint64_t rb,
     }
 }
 
+// y[j] = W x[j] for NX inputs at once (a verify step's few): the weight block read once from memory, its items
+// dotted with each input's int8 codes (the repeats hit the cache)
+template <bool Q3, int ROWS, int NX>
+__global__ void __launch_bounds__(256) k_gemv_i8n(const uint8_t * w, uint64_t rb, int n_in, int n_out,
+                                                  const int8_t * xq, const float * xd, const int * xs, float * y,
+                                                  int ldy) {
+    const int lane = threadIdx.x % warpSize, wv = threadIdx.x / warpSize;
+    const int r0 = (blockIdx.x * (blockDim.x / warpSize) + wv) * ROWS;
+    if (r0 >= n_out) {
+        return;
+    }
+    const int NI = (n_in / 256) * (Q3 ? 4 : 8);
+    float acc[NX][ROWS];
+#pragma unroll
+    for (int j = 0; j < NX; ++j) {
+#pragma unroll
+        for (int q = 0; q < ROWS; ++q) {
+            acc[j][q] = 0.0f;
+        }
+    }
+    for (int it = lane; it < ROWS * NI; it += warpSize) {
+        const int r = it / NI, ii = it - r * NI;
+        if (r0 + r >= n_out) {
+            break;
+        }
+        const int blk = Q3 ? ii >> 2 : ii >> 3;
+        const uint8_t * bp = w + (uint64_t) (r0 + r) * rb + (uint64_t) blk * (Q3 ? 110 : 144);
+#pragma unroll
+        for (int j = 0; j < NX; ++j) {
+            const int8_t * xj = xq + (size_t) j * n_in + 256 * blk;
+            const float * dj = xd + (size_t) j * (n_in / 32) + 8 * blk;
+            const int * sj = xs + (size_t) j * (n_in / 16) + 16 * blk;
+            const float d = Q3 ? q3k_item_i8(bp, ii & 3, xj, dj, sj) : q4k_item_i8(bp, ii & 7, xj, dj, sj);
+#pragma unroll
+            for (int q = 0; q < ROWS; ++q) {
+                acc[j][q] += q == r ? d : 0.0f;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NX; ++j) {
+#pragma unroll
+        for (int q = 0; q < ROWS; ++q) {
+            const float o = wsum(acc[j][q]);
+            if (lane == 0 && r0 + q < n_out) {
+                y[(size_t) j * ldy + r0 + q] = o;
+            }
+        }
+    }
+}
+
 // a dense product at one input (decode): y[r] = W[r] . x for Q3_K / Q4_K rows, 8 waves a work-group, ROWS rows a
 // wave with the (row, segment) pairs dealt over the lanes
 template <bool Q3, int ROWS>
@@ -1321,6 +1372,15 @@ void hc_read(void * st, const float * S, int T, int hc, int E, const float * w, 
 void hc_write(void * st, float * S, int T, int hc, int E, const float * mix, const float * w, const float * u) {
     NC_LAUNCH(k_hc_write, dim3(blocks((int64_t) T * E, 256)), dim3(256), S, T, hc, E, mix, w, u);
 }
+__global__ void k_concat_rows(const float * a, const float * b, int E, float * out) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 2 * E) {
+        out[(size_t) t * 2 * E + i] = i < E ? a[(size_t) t * E + i] : b[(size_t) t * E + i - E];
+    }
+}
+void concat_rows(void * st, const float * a, const float * b, int T, int E, float * out) {
+    NC_LAUNCH(k_concat_rows, dim3(blocks(2 * E, 256), T), dim3(256), a, b, E, out);
+}
 void hc_fill(void * st, float * S, int T, int hc, int E, const float * e) {
     NC_LAUNCH(k_hc_fill, dim3(blocks((int64_t) T * E, 256)), dim3(256), S, T, hc, E, e);
 }
@@ -1337,7 +1397,8 @@ void conv_silu(void * st, const float * x, int T, int C, int K, float * state, c
 template <int D, int G>
 __global__ void __launch_bounds__(32) k_gdp_scan3(const float * mixed, int T, int C, int h, int v, int r,
                                                   const float * beta_raw, const float * alpha_raw, const float * dt_b,
-                                                  const float * ssm_a, float decay_min, float * S, float * out) {
+                                                  const float * ssm_a, float decay_min, float * S, float * out,
+                                                  float * hist) {
     constexpr int RP = D / G, CW = 32 / G;
     const int hd = blockIdx.x, lane = threadIdx.x, c = lane / G, rg = lane % G;
     const int j = blockIdx.y * CW + c;
@@ -1407,6 +1468,14 @@ __global__ void __launch_bounds__(32) k_gdp_scan3(const float * mixed, int T, in
         if (live && rg == 0) {
             out[((size_t) t * h + hd) * v + j] = a * qn * scale;
         }
+        if (hist && live && t + 1 < T) {
+            // the state after input t (a verify window's cut back to t + 1 inputs): the live columns
+            float * hp = hist + ((size_t) t * h + hd) * D * v;
+#pragma unroll
+            for (int p = 0; p < RP; ++p) {
+                hp[(size_t) (rg * RP + p) * v + j] = s[p];
+            }
+        }
     }
     if (live) {
 #pragma unroll
@@ -1416,8 +1485,83 @@ __global__ void __launch_bounds__(32) k_gdp_scan3(const float * mixed, int T, in
     }
 }
 
+__global__ void k_hist_restore(const float * hist, float * S, int D, int v) {
+    const int hd = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < D * v) {
+        S[((size_t) hd * D + i / v) * D + i % v] = hist[(size_t) hd * D * v + i];
+    }
+}
+void gdp_hist_restore(void * st, const float * hist, float * S, int h, int d, int v) {
+    NC_LAUNCH(k_hist_restore, dim3(blocks(d * v, 256), h), dim3(256), hist, S, d, v);
+}
+// the conv window after `keep` of a step's inputs: the last K - 1 rows of [the window before ; x rows 0 .. keep-1]
+__global__ void k_conv_rebuild(const float * old, const float * x, int keep, int C, int K, float * state) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) {
+        return;
+    }
+    // the window [old rows 0 .. K-2, x rows 0 .. keep-1]: its last K - 1 entries are keep .. keep + K - 2
+    for (int k = 0; k < K - 1; ++k) {
+        const int pos = keep + k;
+        state[(size_t) k * C + c] = pos < K - 1 ? old[(size_t) pos * C + c] : x[(size_t) (pos - (K - 1)) * C + c];
+    }
+}
+void conv_rebuild(void * st, const float * old, const float * x, int keep, int C, int K, float * state) {
+    NC_LAUNCH(k_conv_rebuild, dim3(blocks(C, 256)), dim3(256), old, x, keep, C, K, state);
+}
+// the top entry of a row, its index and the softmax's sum (one work-group): out = [index, max, sum exp(l - max)]
+__global__ void k_top1(const float * l, int n, float * out) {
+    __shared__ float bm[1024];
+    __shared__ int bi[1024];
+    float m = -INFINITY;
+    int mi = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        if (l[i] > m) {
+            m = l[i];
+            mi = i;
+        }
+    }
+    bm[threadIdx.x] = m;
+    bi[threadIdx.x] = mi;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if ((int) threadIdx.x < o) {
+            const float m2 = bm[threadIdx.x + o];
+            const int i2 = bi[threadIdx.x + o];
+            if (m2 > bm[threadIdx.x] || (m2 == bm[threadIdx.x] && i2 < bi[threadIdx.x])) {
+                bm[threadIdx.x] = m2;
+                bi[threadIdx.x] = i2;
+            }
+        }
+        __syncthreads();
+    }
+    const float mx = bm[0];
+    const int ix = bi[0];
+    __syncthreads();
+    float z = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        z += __expf(l[i] - mx);
+    }
+    bm[threadIdx.x] = z;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if ((int) threadIdx.x < o) {
+            bm[threadIdx.x] += bm[threadIdx.x + o];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[0] = (float) ix;
+        out[1] = mx;
+        out[2] = bm[0];
+    }
+}
+void top1(void * st, const float * l, int n, float * out) {
+    NC_LAUNCH(k_top1, dim3(1), dim3(1024), l, n, out);
+}
 void gdp_scan(void * st, const float * mixed, int T, int C, int h, int d, int v, int r, const float * beta_raw,
-              const float * alpha_raw, const float * dt_b, const float * ssm_a, float decay_min, float * S, float * out) {
+              const float * alpha_raw, const float * dt_b, const float * ssm_a, float decay_min, float * S, float * out,
+              float * hist) {
     if (d != 128) {
         throw std::runtime_error("nemochonk gpu: gdp_scan is built for a state of 128");
     }
@@ -1425,15 +1569,18 @@ void gdp_scan(void * st, const float * mixed, int T, int C, int h, int d, int v,
     if (scan == 3 || scan == 4 || scan == 8) {
         if (scan == 4) {
             NC_LAUNCH((k_gdp_scan3<128, 4>), dim3(h, (v + 7) / 8), dim3(32), mixed, T, C, h, v, r, beta_raw, alpha_raw,
-                      dt_b, ssm_a, decay_min, S, out);
+                      dt_b, ssm_a, decay_min, S, out, hist);
         } else if (scan == 8) {
             NC_LAUNCH((k_gdp_scan3<128, 16>), dim3(h, (v + 1) / 2), dim3(32), mixed, T, C, h, v, r, beta_raw,
-                      alpha_raw, dt_b, ssm_a, decay_min, S, out);
+                      alpha_raw, dt_b, ssm_a, decay_min, S, out, hist);
         } else {
             NC_LAUNCH((k_gdp_scan3<128, 8>), dim3(h, (v + 3) / 4), dim3(32), mixed, T, C, h, v, r, beta_raw, alpha_raw,
-                      dt_b, ssm_a, decay_min, S, out);
+                      dt_b, ssm_a, decay_min, S, out, hist);
         }
         return;
+    }
+    if (hist) {
+        throw std::runtime_error("nemochonk gpu: a verify window's states need the default scan (NC_SCAN=3, 4 or 8)");
     }
     if (scan != 1 && !std::getenv("NC_SCAN1")) {
         NC_LAUNCH(k_gdp_scan2<128>, dim3(h, (v + 31) / 32), dim3(32), mixed, T, C, h, v, r, beta_raw, alpha_raw, dt_b,
@@ -1804,6 +1951,94 @@ std::string pci_id(int device) {
     return b;
 }
 
+// A decode step's missed experts staged in VRAM: lt = the layer's table, then each pair's expert whose up rows are
+// in [hlo, hhi) (the registered host pages: read over the bus) copied into stage slot j (the pair's index; a repeat
+// of an earlier pair's expert is left to that one) with wide coalesced reads, and lt pointed at the copy
+__global__ void k_ltab_copy(const uint8_t * const * tab, const uint8_t ** lt, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        lt[i] = tab[i];
+    }
+}
+__global__ void __launch_bounds__(256) k_stage_miss(const uint8_t * const * tab, const uint8_t ** lt,
+                                                    const int32_t * sel, int NE, const uint8_t * hlo,
+                                                    const uint8_t * hhi, uint8_t * stage, uint64_t sb,
+                                                    uint64_t up_off, uint64_t ub, uint64_t db, int max_stage) {
+    const int j = blockIdx.y;
+    if (j >= max_stage) {
+        return;
+    }
+    const int e = sel[j];
+    const uint8_t * up = tab[e];
+    if (up < hlo || up >= hhi) {
+        return;  // in VRAM
+    }
+    for (int i = 0; i < j; ++i) {
+        if (sel[i] == e) {
+            return;
+        }
+    }
+    uint8_t * dst = stage + (uint64_t) j * sb;
+    const uint8_t * dn = tab[NE + e];
+    // up: bytes [0, ub) to dst, down: [0, db) to dst + up_off; 16-byte words dealt over the grid's x blocks
+    const uint64_t nu = ub / 16, nd = db / 16, n = nu + nd;
+    const uint64_t stride = (uint64_t) gridDim.x * blockDim.x;
+    for (uint64_t w = blockIdx.x * (uint64_t) blockDim.x + threadIdx.x; w < n; w += stride) {
+        if (w < nu) {
+            ((uint4 *) dst)[w] = ((const uint4 *) up)[w];
+        } else {
+            ((uint4 *) (dst + up_off))[w - nu] = ((const uint4 *) dn)[w - nu];
+        }
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        lt[e] = dst;
+        lt[NE + e] = dst + up_off;
+    }
+}
+void stage_misses(void * st, const uint8_t * const * tab, const uint8_t ** lt, const int32_t * sel, int P, int NE,
+                  const uint8_t * hlo, const uint8_t * hhi, uint8_t * stage, uint64_t sb, uint64_t up_off, uint64_t ub,
+                  uint64_t db, int max_stage) {
+    NC_LAUNCH(k_ltab_copy, dim3((2 * NE + 255) / 256), dim3(256), tab, lt, 2 * NE);
+    static const int ch = std::getenv("NC_STAGE_CH") ? std::atoi(std::getenv("NC_STAGE_CH")) : 48;
+    NC_LAUNCH(k_stage_miss, dim3(ch, P), dim3(256), tab, lt, sel, NE, hlo, hhi, stage, sb, up_off, ub, db, max_stage);
+}
+
+bool gemvn(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, int ldx,
+           int T, float * y, int ldy, void * scratch) {
+    static const bool on = !std::getenv("NC_GEMVN") || std::atoi(std::getenv("NC_GEMVN")) != 0;
+    if (!on || T < 2 || T > 8 || (type != q4::T_Q3_K && type != q4::T_Q4_K) || n_in % 256 != 0 || n_in > k_x8_max ||
+        (type == q4::T_Q4_K && ((((uintptr_t) w) | rb) & 15) != 0)) {
+        return false;
+    }
+    int8_t * xq = (int8_t *) scratch;
+    float * xd = (float *) (xq + 8 * k_x8_max);
+    int * xs = (int *) (xd + 8 * (k_x8_max / 32));
+    if (ldx == n_in) {
+        NC_LAUNCH(k_quant_x8, dim3((T * n_in / 32 + 7) / 8), dim3(256), x, T * n_in, xq, xd, xs);
+    } else {
+        for (int j = 0; j < T; ++j) {
+            NC_LAUNCH(k_quant_x8, dim3((n_in / 32 + 7) / 8), dim3(256), x + (size_t) j * ldx, n_in,
+                      xq + (size_t) j * n_in, xd + (size_t) j * (n_in / 32), xs + (size_t) j * (n_in / 16));
+        }
+    }
+    const int R = T <= 4 ? 2 : 1;
+    const unsigned g = (unsigned) ((n_out + 8 * R - 1) / (8 * R));
+#define NC_IN(Q, RR, N) hipLaunchKernelGGL((k_gemv_i8n<Q, RR, N>), dim3(g), dim3(256), 0, (hipStream_t) st, w, rb, n_in, n_out, xq, xd, xs, y, ldy)
+#define NC_INQ(Q) switch (T) { \
+        case 2: if (R == 2) NC_IN(Q, 2, 2); else NC_IN(Q, 1, 2); break; \
+        case 3: if (R == 2) NC_IN(Q, 2, 3); else NC_IN(Q, 1, 3); break; \
+        case 4: if (R == 2) NC_IN(Q, 2, 4); else NC_IN(Q, 1, 4); break; \
+        case 5: NC_IN(Q, 1, 5); break; case 6: NC_IN(Q, 1, 6); break; case 7: NC_IN(Q, 1, 7); break; \
+        default: NC_IN(Q, 1, 8); break; }
+    if (type == q4::T_Q3_K) {
+        NC_INQ(true)
+    } else {
+        NC_INQ(false)
+    }
+#undef NC_INQ
+#undef NC_IN
+    NC_CHECK(hipGetLastError());
+    return true;
+}
 bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y,
            void * scratch, bool x_ready) {
     if ((type != q4::T_Q3_K && type != q4::T_Q4_K) || n_in % 256 != 0 || (((uintptr_t) x) & 15) != 0) {

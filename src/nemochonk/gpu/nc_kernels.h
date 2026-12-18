@@ -27,7 +27,13 @@ void conv_silu(void * st, const float * x, int T, int C, int K, float * state, c
 // the gated delta-product recurrence of one layer (SPEC.md 3), per head over T inputs: mixed [T][C] (q | k | v),
 // beta_raw [T][h*r], alpha_raw [T][h]; S [h][d][d] (S[i][j]: i key, j padded value); out [T][h][v]
 void gdp_scan(void * st, const float * mixed, int T, int C, int h, int d, int v, int r, const float * beta_raw,
-              const float * alpha_raw, const float * dt_b, const float * ssm_a, float decay_min, float * S, float * out);
+              const float * alpha_raw, const float * dt_b, const float * ssm_a, float decay_min, float * S, float * out,
+              float * hist = nullptr);
+// hist (or nullptr): the state's live columns after each input but the last, [t][h][d][v] (a verify window's)
+void gdp_hist_restore(void * st, const float * hist, float * S, int h, int d, int v);
+void conv_rebuild(void * st, const float * old, const float * x, int keep, int C, int K, float * state);
+// out = [the top index (as a float), the top logit, the softmax's sum]
+void top1(void * st, const float * l, int n, float * out);
 // o[t][h][:] = RMSNorm(o * silu(gate)) * norm[h*v ...] per head of v values
 void gate_norm(void * st, float * o, const float * gate, int T, int h, int v, const float * norm, float eps);
 
@@ -99,6 +105,16 @@ std::string pci_id(int device);
 // scratch (device, x8_scratch_bytes(); nullptr: the float path): x quantized to int8 there first, the products in
 // 4-weight integer dots; x_ready: the scratch holds this x already (an earlier call's quantization of it)
 constexpr int k_x8_max = 16384;
+// gemvn: 2 .. 8 inputs (rows of x at ldx) in one pass over the weights; scratch x8n_scratch_bytes(). False: not
+// for this type or size
+bool gemvn(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, int ldx,
+           int T, float * y, int ldy, void * scratch);
+// a decode step's missed experts (up rows in [hlo, hhi)) copied into the VRAM stage, slot j for pair j (< max_stage):
+// lt is the layer's table (2 NE entries) with the copies' addresses (the expert kernels then read lt)
+void stage_misses(void * st, const uint8_t * const * tab, const uint8_t ** lt, const int32_t * sel, int P, int NE,
+                  const uint8_t * hlo, const uint8_t * hhi, uint8_t * stage, uint64_t sb, uint64_t up_off, uint64_t ub,
+                  uint64_t db, int max_stage);
+constexpr uint64_t x8n_scratch_bytes() { return 8ull * ((uint64_t) k_x8_max + 4 * (k_x8_max / 32) + 4 * (k_x8_max / 16)); }
 constexpr uint64_t x8_scratch_bytes() { return (uint64_t) k_x8_max + 4 * (k_x8_max / 32) + 4 * (k_x8_max / 16); }
 bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y,
            void * scratch = nullptr, bool x_ready = false);
@@ -111,6 +127,8 @@ void *  event_new_sync();               // an event for ordering only (no timest
 void *  stream_new();                   // another stream (the prompt's expert copies)
 void    stream_wait(void * st, void * ev);
 void    stream_sync(void * st);
+// out[t] = [a[t] ; b[t]] (rows of E and E floats)
+void    concat_rows(void * st, const float * a, const float * b, int T, int E, float * out);
 bool    event_done(void * ev);          // the event's last record has completed  // the stream waits for the event's last record
 void    event_record(void * st, void * ev);
 float   event_ms(void * a, void * b);  // the time between two recorded, completed events
