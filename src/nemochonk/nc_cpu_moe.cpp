@@ -136,11 +136,12 @@ void quant_blocks_scalar(const float * x, int b0, int b1, uint8_t * act, int k) 
             const float a = std::fabs(x[j]);
             if (a > am) { am = a; }
         }
-        const float sc = am * (1.0f / 127.0f);
         int8_t * lo = q + (b >> 2) * 128 + 16 * (b & 3);
         int8_t * hi = lo + 64;
         int32_t s = 0;
-        if (am > 0.0f) {
+        float sc = 0.0f;
+        if (am > 1e-30f) {
+            sc = am * (1.0f / 127.0f);
             const float inv = 127.0f / am;
             for (int j = 0; j < 16; ++j) {
                 int q0 = (int) std::lrintf(x[j] * inv);
@@ -245,11 +246,12 @@ void quant_blocks_avx2(const float * x, int b0, int b1, uint8_t * act, int k) {
         m2 = _mm_max_ps(m2, _mm_movehl_ps(m2, m2));
         m2 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
         const float am = _mm_cvtss_f32(m2);
-        const float sc = am * (1.0f / 127.0f);
         int8_t * lo = q + (b >> 2) * 128 + 16 * (b & 3);
         int8_t * hi = lo + 64;
         int32_t s = 0;
-        if (am > 0.0f) {
+        float sc = 0.0f;
+        if (am > 1e-30f) {
+            sc = am * (1.0f / 127.0f);
             const __m256 vinv = _mm256_set1_ps(127.0f / am);
             const __m256i q0 = _mm256_cvtps_epi32(_mm256_min_ps(vmax, _mm256_max_ps(vmin, _mm256_mul_ps(v0, vinv))));
             const __m256i q1 = _mm256_cvtps_epi32(_mm256_min_ps(vmax, _mm256_max_ps(vmin, _mm256_mul_ps(v1, vinv))));
