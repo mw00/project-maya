@@ -407,6 +407,10 @@ int run_chats(hy4::Model& m, const std::string& spec, int gen, int n_draft, floa
         std::printf("CHATS %s\n", bad ? "NOT THE SAME" : "every answer the same");
         return bad ? 1 : 0;
     }
+    const bool staged = hy4::ChatsProbe::staged(m);
+    if (!staged)
+        std::printf("CHATS one GPU: 'alone by stages' is each chat as one request through the Rows runner, 'in turns' and "
+                    "'shuffled with garbage' are skipped (no stages to take turns on)\n");
     for (int c = 0; c < N; ++c) {
         if (!go("alone by stages", {c}, hy4::ChatRun::kSerial, 0, true)) return fail();
     }
@@ -503,8 +507,8 @@ int run_chats(hy4::Model& m, const std::string& spec, int gen, int n_draft, floa
         std::printf("CHATS %s\n", bad ? "NOT THE SAME" : "every answer the same");
         return bad ? 1 : 0;
     }
-    if (!go("in turns", all, hy4::ChatRun::kSerial, 0, false)) return fail();
-    for (int i = 1; i <= env("HY4_CHATS_SEEDS", 5); ++i)
+    if (staged && !go("in turns", all, hy4::ChatRun::kSerial, 0, false)) return fail();
+    for (int i = 1; staged && i <= env("HY4_CHATS_SEEDS", 5); ++i)
         if (!go("shuffled with garbage", all, hy4::ChatRun::kShuffle, (uint64_t) i, false)) return fail();
     for (int i = 0; i < env("HY4_CHATS_ROUNDS", 2); ++i)
         if (!go("overlapped", all, hy4::ChatRun::kOverlap, 0, false)) return fail();

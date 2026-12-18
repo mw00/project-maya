@@ -5299,8 +5299,10 @@ struct Model::Impl {
                 o.chats = 1;
                 ok1 = start_choice();
                 const Sum one = sum(ok1);
-                const bool df1 = df_room; const std::string one_no = ok1 ? chats_plan_why_not(ok1) : std::string();
-                const ChatsFit fit = !ok1 ? ChatsFit() : chats_fit(asked, [&](int n) {
+                const bool df1 = df_room;
+                // (HY4_KV_GROW: no matter of how many, so said as it is where fewer would fit too)
+                const std::string one_no = ok1 ? chats_plan_why_not(ok1) : std::string(), grows = grow_wanted() ? one_no : std::string();
+                const ChatsFit fit = !ok1 ? ChatsFit() : !grows.empty() ? ChatsFit{1, grows} : chats_fit(asked, [&](int n) {
                     o.chats = n;
                     ok1 = start_choice();
                     const Sum s = sum(ok1);
@@ -12887,6 +12889,7 @@ struct Model::Impl {
 
 #include "hy4_chats_state.inc"
 #include "hy4_chats_run.inc"
+#include "hy4_rows_run.inc"
 #include "hy4_rows_draft.inc"
 #include "hy4_rows_attn.inc"
 #include "hy4_chats_steps.inc"

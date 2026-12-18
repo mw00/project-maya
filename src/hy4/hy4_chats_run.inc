@@ -19,7 +19,7 @@
     } runner;
     // whether chats can share the GPUs here at all ("": yes)
     std::string chats_why_not() const {
-        if (!pp.on || !pp.head1) return "they need the two-GPU layer split HY4_PP runs on, its head on the second GPU";
+        if ((!pp.on || !pp.head1) && !(rows_env() && G.size() == 1)) return "they need the two-GPU layer split HY4_PP runs on, its head on the second GPU";
         if (!df.on) return "they need the DFly2 drafter";
         if (M.mtp) return "the MTP block is loaded";
         if (spill() || kv_res() > 0) return "KV streaming";
@@ -30,64 +30,7 @@
         return "";
     }
     bool chats_overlapped() const { return runner.overlapped.load(std::memory_order_relaxed); }
-    void chats_free() {
-        for (void* p : runner.pinned) cudaFreeHost(p);
-        for (cudaEvent_t e : runner.evs) cudaEventDestroy(e);
-        runner.pinned.clear();
-        runner.evs.clear();
-        runner.w.clear();
-        runner.pinned_b = 0;
-        for (int i = eg_set_of(0); i < kEgSets; ++i) eg_sets[i] = EgSet();   // (their memory was the runner's)
-    }
-    // the windows' host buffers for n chats
-    bool chats_windows(int n, std::string& err) {
-        chats_free();
-        if (chat_break == kFaultPinned) {
-            err = "HY4_CHATS_BREAK=8: no pinned memory";
-            return false;
-        }
-        struct Undo {                  // (a failure on the way: nothing half made is left - chats_ready takes runner.w's size as
-            Impl& m;                   //  the sign that the buffers are there)
-            bool done = false;
-            ~Undo() { if (!done) m.chats_free(); }
-        } undo{*this};
-        runner.w.resize((size_t) n);
-        auto pin = [&](auto*& p, size_t bytes) {
-            void* v = nullptr;
-            CK(cudaMallocHost(&v, bytes));
-            runner.pinned.push_back(v);
-            runner.pinned_b += bytes;
-            p = (std::remove_reference_t<decltype(p)>) v;
-            return true;
-        };
-        auto pin_eg = [&](int set) {   // (a token window's Engram rows: nobody else's window writes there)
-            if (pk.eg.modules <= 0) return true;
-            EgSet& q = eg_sets[set];
-            const size_t look = (size_t) pk.eg.modules * W * pk.eg.cols();
-            q.cap = W;
-            return pin(q.rows, look * pk.eg.head_dim) && pin(q.valid, sizeof(float) * W) &&
-                   (eg_scale == nullptr || pin(q.scale, sizeof(float) * look));
-        };
-        CK(cudaSetDevice(G[(size_t) pp.g0].dev));
-        for (int c = 0; c < n; ++c) {
-            ChatWin& w = runner.w[(size_t) c];
-            w.chat = c;
-            if (!pin(w.pos, sizeof(int) * 3 * Tc) || !pin(w.hx, sizeof(float) * W * g.hc * g.n_embd) ||
-                !pin(w.logits, sizeof(float) * W * g.n_vocab))
-                return false;
-            if (!pin_eg(eg_set_of(c))) return false;
-            for (cudaEvent_t* e : {&w.ev_read, &w.ev_out}) {
-                CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
-                runner.evs.push_back(*e);
-            }
-            w.pend.pend.assign((size_t) g.n_layer * W * g.n_used, 0);
-            w.pend.on.assign((size_t) g.n_layer, 0);
-        }
-        for (int i = 0; i < kRowSlots; ++i)
-            if (!pin_eg(eg_set_of_rows(i))) return false;
-        undo.done = true;
-        return true;
-    }
+#include "hy4_chats_bufs.inc"
     // (Model::load's end: the buffers there before the first two requests, and named.  Not to be had now: chats_ready tries again)
     bool chats_load(std::string& err) {
         if (o.chats < 2 || chats.c.empty() || !chats_why_not().empty()) return true;
@@ -342,6 +285,14 @@
         }
         hot.rec = false;
         rk.p0 = -1;
+        if (rows_env() && !pp.on && how != ChatRun::kOverlap) {   // (one GPU: no stages, chat_stage0/1 are two-GPU code)
+            if (jobs.size() != 1) {
+                err = "one GPU: several answers run in one window (the Rows runner), not in turns over stages";
+                return false;
+            }
+            how = ChatRun::kOverlap;   // (one request alone: a window alone through the Rows runner, as kSerial gives it)
+        }
+        if (how == ChatRun::kOverlap && rows_env()) return rows_go(jobs, err);   // (HY4_ROWS=1: hy4_rows_run.inc)
         runner.q[0].clear();
         runner.q[1].clear();
         runner.live = 0;

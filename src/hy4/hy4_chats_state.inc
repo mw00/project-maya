@@ -44,9 +44,11 @@
         if (const char* e = std::getenv("HY4_PP"); !e || std::atoi(e) == 0) return "not measured on AMD and Intel GPUs yet (HY4_PP is off there)";
 #endif
         if (tp > 1 || hs_on) return "the GPUs share every layer (tensor parallel)";
-        if (L.empty() || L.front().gpu == L.back().gpu || G.size() != 2) return "it needs the layers split over two GPUs";
+        const bool one = rows_env() && G.size() == 1 && !L.empty();   // (one GPU: HY4_ROWS runs every request in one window there)
+        if (!one && (L.empty() || L.front().gpu == L.back().gpu || G.size() != 2)) return "it needs the layers split over two GPUs";
         if (L.back().gpu != head_gpu) return "it needs the output head on the second GPU";
         if (kv_res() > 0) return "the cache streams from the RAM (KV streaming)";
+        if (grow_wanted()) return "HY4_KV_GROW lends the cache's room to experts";   // (chats_alloc: one cache alone)
         if (!df_room) return "it needs the DFly2 drafter";   // (decide(): not asked for, not in the pack, or no room for it)
         if (const char* e = std::getenv("HY4_PP"); e && *e && std::atoi(e) == 0) return "HY4_PP=0";
         return "";
