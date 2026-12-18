@@ -215,12 +215,26 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s);
 /// floats a row): an EXL3 matrix's rotated input rows, as the decode kernels rotate theirs.
 void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
                   cudaStream_t s);
+/// rows_rot_f16 from FP16 rows (x[r]: ldx halves apart).
+void rows_rot_h16(const uint16_t* x, int ldx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
+                  cudaStream_t s);
 /// Pair of rotated input rows (gate & up) reading each scattered x[idx[r]] once.
 void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
                        const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s);
 /// Fused rows_rot_out(gate) + rows_rot_out(up) + clamped SwiGLU + rows_rot_f16(down) in one warp-per-128-cols pass.
 void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g, const uint16_t* sv_u,
                              const uint16_t* su_d, float limit, uint16_t* h16, cudaStream_t s);
+/// Inkling 2's (maya-ik2): the capped SwiGLU, g = gate sg[r], u = up su[r] (null: 1), h rounded to FP16 before the down's
+/// rotation - rows_rot_out (gate, up) + swiglu_cap_f32 + rows_rot_h16 (down) in one pass, the same values.
+void rows_rot_swiglu_cap_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g,
+                                 const uint16_t* sv_u, const uint16_t* su_d, const float* sg, const float* su,
+                                 float gcap, float ucap, uint16_t* h16, cudaStream_t s);
+/// maya-ik2: rows x16[idx[r]] (ldx halves apart) rotated for two matrices at once (out0 by suh0, out1 by suh1)
+void rows_rot_h16_pair_idx(const uint16_t* x16, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
+                           const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s);
+/// maya-ik2: out[idx[r]] += wr[r] * (H(y_r) * svh) - rows_rot_out and a weighted scatter-add in one pass
+void rows_rot_out_scatter(const float* y, int ldy, int nrows, int ncols, const uint16_t* svh, const int* idx,
+                          const float* wr, float* out, int ldo, cudaStream_t s);
 /// y[r][c] = H(y_r)[c] * svh[c] in place for r < nrows, c < ncols (each 128 values one block; ldy floats a row).
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s);
 /// The decoded W' alone, row-major [k][n] F16 bits (tests).
@@ -245,6 +259,30 @@ bool prefer_legacy_f32(int dev);
 /// s ^ 0xffff) decoded by codebook cb (0..2) with FP16 arithmetic (f32 false) or F32 (legacy-f32's; on sm_70 and newer,
 /// where it is not built, FP16's).  d_out: device, 131072 floats.  Launch failures count in launch_errors().
 void legacy_decode_table(int cb, bool f32, float* d_out, cudaStream_t s);
+
+/// maya-ik2 (Inkling 2): routed experts on the engine's own tables.  Group g (G of them): its expert's blob at
+/// blob[g] (lay's three parts; 0 or 1 - ik2's "held on another GPU" - skipped), its n[g] <= 8 members (n null: one
+/// each); member j's index i = n ? g * 8 + j : g, its input row tok[i] and output row row[i] (null: i).  Each
+/// member's sums are its own (the weights decoded once for all of a group's members).  NVIDIA only (false on HIP).
+struct IkArgs {
+    const unsigned long long* blob = nullptr;
+    const int* n = nullptr;
+    const int* tok = nullptr;
+    const int* row = nullptr;
+    int G = 0;
+    ExpertLayout lay;
+    int n_embd = 0, n_ff = 0;
+};
+/// gate and up over x (F32 rows ldx floats apart).  h null: the raw sums, gu[row] = [gate | up] (2 n_ff floats, rows
+/// ldgu apart); else h[row] = FP16(gcap tanh(g / gcap) sigmoid(g) ucap tanh(u / ucap)), g = gate sg[row], u = up
+/// su[row] (sg / su null: 1; a cap of 0: none) - Inkling 2's capped SwiGLU, rows ldh apart.
+bool ik_gate_up(const IkArgs& a, const float* x, size_t ldx, float* gu, size_t ldgu, uint16_t* h, size_t ldh,
+                const float* sg, const float* su, float gcap, float ucap, cudaStream_t s);
+/// The scratch of ik_gate_up's split form (one pick a block: gate and up in blocks of their own) for up to max_picks
+/// picks: call once before any graph capture (false: the fused form only; EXL3_IK_GU_SPLIT=0 leaves it off).
+bool ik_prepare(int max_picks, int n_ff);
+/// down over h (FP16 rows, ldh apart; member's row) -> y[row] (F32 rows, ldy apart), the raw sums.
+bool ik_down(const IkArgs& a, const uint16_t* h, size_t ldh, float* y, size_t ldy, cudaStream_t s);
 
 /// Launch failures of this family since the process started (each is also printed).
 int launch_errors();
