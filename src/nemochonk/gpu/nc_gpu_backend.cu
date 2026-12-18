@@ -14594,12 +14594,40 @@ class cuda_backend final : public backend {
             if (devs_[i].arch != devs_[0].arch) { tp_homog = false; break; }
 #endif
         }
-        const int64_t g_align = (Vh_ % 32 == 0) ? 1 : (32 / std::max<int64_t>(1, Vh_));
-        const int64_t h_align = (Vd_ % 32 == 0) ? 1 : (32 / std::max<int64_t>(1, Vd_));
+        auto tensor_block = [](const gguf_tensor * p) -> int64_t {
+            if (!p) { return 1; }
+            const type_info * ti = get_type_info(p->type);
+            return (ti && ti->block > 1) ? ti->block : 1;
+        };
+        int64_t max_g_bs = 32, max_h_bs = 32, max_fx_bs = 32, max_fd_bs = 32;
+        auto scan_tp_bs = [&](const layer_tensors & lt) {
+            if (lt.mixer == mixer_kind::gdp) { max_g_bs = std::max(max_g_bs, tensor_block(lt.wo)); }
+            else                             { max_h_bs = std::max(max_h_bs, tensor_block(lt.wo)); }
+            if (lt.ffn == ffn_kind::dense) {
+                max_fd_bs = std::max(max_fd_bs, tensor_block(lt.ffn_down));
+            } else if (lt.ffn == ffn_kind::moe) {
+                max_fx_bs = std::max(max_fx_bs, std::max(tensor_block(lt.ffn_down_shexp),
+                                                         tensor_block(lt.ffn_down_exps)));
+            }
+        };
+        for (uint32_t il = 0; il < n_layer_; ++il) { scan_tp_bs(m.layers[il]); }
+        if (mtp_) { scan_tp_bs(m.layers[n_layer_]); }
+        auto align_for = [](int64_t dim_step, int64_t bs) -> int64_t {
+            int64_t a = std::max<int64_t>(1, dim_step), b = bs;
+            while (b != 0) { int64_t r = a % b; a = b; b = r; }
+            return bs / std::max<int64_t>(1, a);
+        };
+        const int64_t g_align = align_for(Vh_, max_g_bs);
+        const int64_t h_align = align_for(Vd_, max_h_bs);
         // On non-power-of-2 TP (e.g. 3x V100 on Fx=1024), 64-alignment leaves a +20% straggler (384/320/320);
         // 32-alignment cuts max per-GPU MoE width to 352/352/320 (+3.1% vs ideal) while keeping BK=64 WMMA active.
-        const int64_t fx_align = (Fx_ >= 64 * (int64_t) N_dev && (Fx_ % 64) == 0 && ((Fx_ / 64) % N_dev) == 0) ? 64 : 32;
-        const int64_t fd_align = (Fdense_ >= 64 * (int64_t) N_dev && (Fdense_ % 64) == 0) ? 64 : 32;
+        // Super-block IQ/K weights (block=256) require 256-element alignment on column-sliced ffn_down / wo matrices.
+        const int64_t fx_align = (max_fx_bs > 64)
+            ? max_fx_bs
+            : ((Fx_ >= 64 * (int64_t) N_dev && (Fx_ % 64) == 0 && ((Fx_ / 64) % N_dev) == 0) ? 64 : max_fx_bs);
+        const int64_t fd_align = (max_fd_bs > 64)
+            ? max_fd_bs
+            : ((Fdense_ >= 64 * (int64_t) N_dev && (Fdense_ % 64) == 0) ? 64 : max_fd_bs);
         const int64_t v_align  = (hp.n_vocab >= 256 * (uint32_t) N_dev && (hp.n_vocab % 256) == 0)
                                      ? 256
                                      : ((hp.n_vocab >= 32 * (uint32_t) N_dev && (hp.n_vocab % 32) == 0) ? 32 : 1);
@@ -15731,7 +15759,8 @@ class cuda_backend final : public backend {
                 std::vector<int64_t> fd0_l, fdn_l;
                 if (t.ffn == ffn_kind::dense) {
                     const int64_t fw = hp.n_ff[il];
-                    const int64_t fa = (fw >= 64 * (int64_t) tp_n_ && (fw % 64) == 0) ? 64 : 32;
+                    const int64_t l_bs = std::max<int64_t>(32, tensor_block(t.ffn_down));
+                    const int64_t fa = (l_bs > 64) ? l_bs : ((fw >= 64 * (int64_t) tp_n_ && (fw % 64) == 0) ? 64 : l_bs);
                     if (!split_aligned(fw, fa, tp_w_, fd0_l, fdn_l, 1)) {
                         throw error("cuda backend: unable to split dense FFN width across TP devices");
                     }
