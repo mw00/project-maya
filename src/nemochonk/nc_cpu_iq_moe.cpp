@@ -78,8 +78,10 @@ namespace {
 inline void cpu_relax_iq() {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    __asm__ __volatile__("yield");
+#elif defined(_M_ARM64) && defined(_MSC_VER)
+    __yield();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
 #else
     std::atomic_signal_fence(std::memory_order_seq_cst);
 #endif
