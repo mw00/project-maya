@@ -2161,6 +2161,9 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
+        slot = (sampling or {}).get("id_slot")           # llama.cpp's id_slot: this conversation only (GEN slot=<n>)
+        if isinstance(slot, int) and not isinstance(slot, bool) and slot >= 0:
+            keys += f" slot={slot}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:

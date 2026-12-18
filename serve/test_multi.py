@@ -119,6 +119,28 @@ class Engine(unittest.TestCase):
         self.assertEqual({p[1] for p in seen["short"] if p}, {800})
         self.assertIsNone(seen["short"][0])               # its wait's heartbeat: no read of its own yet
 
+    def test_id_slot_goes_to_the_engine_as_slot(self):
+        """A request's llama.cpp-style `id_slot` pins it to one conversation: the GEN line carries slot=<n>. A request
+        without one, a negative one or a boolean sends no slot= (the engine picks the conversation as before)."""
+        tmp = tempfile.mkdtemp(prefix="maya-test-slot-")
+        keys = Path(tmp) / "keys"
+        os.environ["FAKE_MULTI_KEYS"] = str(keys)
+        try:
+            engine = StrataEngine(script_exe(FAKE), ["2"])
+        finally:
+            del os.environ["FAKE_MULTI_KEYS"]
+        try:
+            for smp in ({"id_slot": 1}, {"id_slot": 0}, {}, {"id_slot": -1}, {"id_slot": True}, {"id_slot": "1"}):
+                list(engine.generate([1, 2, 3], 3, smp, threading.Event()))
+            lines = keys.read_text().splitlines()
+        finally:
+            engine.close()
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(len(lines), 6)
+        self.assertEqual([("slot=1" in l.split(), "slot=0" in l.split()) for l in lines[:2]], [(True, False), (False, True)])
+        for l in lines[2:]:
+            self.assertFalse(any(w.startswith("slot=") for w in l.split()), l)
+
     def test_a_restart_does_not_hand_out_a_number_a_request_already_has(self):
         """restart() rebuilt the rid counter (from 1) and the routing table while the old engine's requests were still
         unwinding: a request that came in then took an old rid, the engine's lines for it went into THAT request's
