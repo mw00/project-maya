@@ -1596,20 +1596,33 @@ __global__ void quant_x_q8_indexed_kernel(const float * __restrict__ x, int x_st
 }
 
 #elif defined(MAYA_USE_HIP)
-using nc_hip_h16v  = _Float16 __attribute__((ext_vector_type(16)));
-using nc_hip_bf16v = short __attribute__((ext_vector_type(16)));
+// One lane's share of a 16x16 WMMA operand. RDNA3 lanes hold a full 16-element row (lanes 16..31 repeat 0..15);
+// RDNA4 lanes hold half a row (lanes 0..15 the low 8 elements, lanes 16..31 the high 8).
+#if defined(__GFX12__)
+inline constexpr int kHipFragElems = 8;
+#else
+inline constexpr int kHipFragElems = 16;
+#endif
+using nc_hip_h16v  = _Float16 __attribute__((ext_vector_type(kHipFragElems)));
+using nc_hip_bf16v = short __attribute__((ext_vector_type(kHipFragElems)));
 using nc_hip_f8v   = float __attribute__((ext_vector_type(8)));
+
+// Loads this lane's share of the 16-element row at src.
+template <class V>
+__device__ __forceinline__ void nc_hip_load_frag(V * dst, const void * src) {
+#if defined(__GFX12__)
+    const int half = ((int) (threadIdx.x & 31) >> 4) * 16;
+    __builtin_memcpy(dst, static_cast<const char *>(src) + half, 16);
+#else
+    __builtin_memcpy(dst, src, 32);
+#endif
+}
 
 __device__ __forceinline__ nc_hip_f8v nc_hip_wmma_f16(nc_hip_h16v a, nc_hip_h16v b, nc_hip_f8v c) {
 #if defined(__GFX11__)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #elif defined(__GFX12__)
-    using h8v = _Float16 __attribute__((ext_vector_type(8)));
-    const int k0 = ((int) (threadIdx.x & 31) >> 4) * 8;
-    h8v aa, bb;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) { aa[i] = a[k0 + i]; bb[i] = b[k0 + i]; }
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(aa, bb, c);
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 #else
     __builtin_trap();
     return c;
@@ -1620,12 +1633,7 @@ __device__ __forceinline__ nc_hip_f8v nc_hip_wmma_bf16(nc_hip_bf16v a, nc_hip_bf
 #if defined(__GFX11__)
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #elif defined(__GFX12__)
-    using bf8v = short __attribute__((ext_vector_type(8)));
-    const int k0 = ((int) (threadIdx.x & 31) >> 4) * 8;
-    bf8v aa, bb;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) { aa[i] = a[k0 + i]; bb[i] = b[k0 + i]; }
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, bb, c);
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 #else
     __builtin_trap();
     return c;
@@ -1720,10 +1728,10 @@ __global__ void gemm_q8_0_wmma_kernel(const uint8_t * __restrict__ W, const int4
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
             nc_hip_bf16v a0, a1, b0, b1;
-            __builtin_memcpy(&a0, &sm_W[(w_row * 32 + 0  + l16) * 40 + kk], 32);
-            __builtin_memcpy(&a1, &sm_W[(w_row * 32 + 16 + l16) * 40 + kk], 32);
-            __builtin_memcpy(&b0, &sm_X[(w_col * 32 + 0  + l16) * 40 + kk], 32);
-            __builtin_memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 40 + kk], 32);
+            nc_hip_load_frag(&a0, &sm_W[(w_row * 32 + 0  + l16) * 40 + kk]);
+            nc_hip_load_frag(&a1, &sm_W[(w_row * 32 + 16 + l16) * 40 + kk]);
+            nc_hip_load_frag(&b0, &sm_X[(w_col * 32 + 0  + l16) * 40 + kk]);
+            nc_hip_load_frag(&b1, &sm_X[(w_col * 32 + 16 + l16) * 40 + kk]);
             fc00 = nc_hip_wmma_bf16(a0, b0, fc00);
             fc01 = nc_hip_wmma_bf16(a0, b1, fc01);
             fc10 = nc_hip_wmma_bf16(a1, b0, fc10);
@@ -4682,12 +4690,12 @@ __global__ __launch_bounds__(256, 3) void gemm_bf16_wmma_kernel(const uint16_t *
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
             nc_hip_bf16v a, b0, b1;
-            nc_dev_memcpy(&b0, &sm_X[(w_col * 32 + l16) * 40 + kk], 32);
-            nc_dev_memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 40 + kk], 32);
-            nc_dev_memcpy(&a,  &sm_W[(w_row * 32 + l16) * 40 + kk], 32);
+            nc_hip_load_frag(&b0, &sm_X[(w_col * 32 + l16) * 40 + kk]);
+            nc_hip_load_frag(&b1, &sm_X[(w_col * 32 + 16 + l16) * 40 + kk]);
+            nc_hip_load_frag(&a,  &sm_W[(w_row * 32 + l16) * 40 + kk]);
             fc00 = nc_hip_wmma_bf16(a, b0, fc00);
             fc01 = nc_hip_wmma_bf16(a, b1, fc01);
-            nc_dev_memcpy(&a,  &sm_W[(w_row * 32 + 16 + l16) * 40 + kk], 32);
+            nc_hip_load_frag(&a,  &sm_W[(w_row * 32 + 16 + l16) * 40 + kk]);
             fc10 = nc_hip_wmma_bf16(a, b0, fc10);
             fc11 = nc_hip_wmma_bf16(a, b1, fc11);
         }
@@ -4817,10 +4825,10 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_64x128_k64_kernel(const
         #pragma unroll
         for (int kk = 0; kk < 64; kk += 16) {
             nc_hip_bf16v a0, a1, b0, b1;
-            nc_dev_memcpy(&b0, &sm_X[(w_col * 32 + l16) * 72 + kk], 32);
-            nc_dev_memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 72 + kk], 32);
-            nc_dev_memcpy(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk], 32);
-            nc_dev_memcpy(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk], 32);
+            nc_hip_load_frag(&b0, &sm_X[(w_col * 32 + l16) * 72 + kk]);
+            nc_hip_load_frag(&b1, &sm_X[(w_col * 32 + 16 + l16) * 72 + kk]);
+            nc_hip_load_frag(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk]);
+            nc_hip_load_frag(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk]);
             __builtin_amdgcn_sched_barrier(0);
             fc00 = nc_hip_wmma_bf16(a0, b0, fc00);
             fc01 = nc_hip_wmma_bf16(a0, b1, fc01);
@@ -4884,10 +4892,16 @@ static __device__ __forceinline__ void nc_lds_sync() {
 
 static __device__ __forceinline__ nc_hip_bf16v nc_hip_load_xor64(const uint16_t * sm, int row, int c8_0, int c8_1) {
     nc_hip_bf16v v;
+#if defined(__GFX12__)
+    const int   c8 = ((threadIdx.x & 16) != 0) ? c8_1 : c8_0;
+    const uint4 u  = *reinterpret_cast<const uint4 *>(&sm[row * 64 + (c8 << 3)]);
+    nc_dev_memcpy(&v, &u, 16);
+#else
     const uint4 u0 = *reinterpret_cast<const uint4 *>(&sm[row * 64 + (c8_0 << 3)]);
     const uint4 u1 = *reinterpret_cast<const uint4 *>(&sm[row * 64 + (c8_1 << 3)]);
     nc_dev_memcpy(&v, &u0, 16);
     nc_dev_memcpy(reinterpret_cast<char *>(&v) + 16, &u1, 16);
+#endif
     return v;
 }
 
@@ -7342,8 +7356,8 @@ __device__ __forceinline__ nc_hip_f8v nc_hip_wmma_16x16_abt_reg(const _Float16 *
     nc_hip_f8v fc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int kk = 0; kk < K; kk += 16) {
         nc_hip_h16v av, bv;
-        __builtin_memcpy(&av, A + l16 * ldA + kk, 32);
-        __builtin_memcpy(&bv, B + l16 * ldB + kk, 32);
+        nc_hip_load_frag(&av, A + l16 * ldA + kk);
+        nc_hip_load_frag(&bv, B + l16 * ldB + kk);
         fc = nc_hip_wmma_f16(av, bv, fc);
     }
     return fc;
@@ -7948,15 +7962,15 @@ __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
                 const int kb = (ki ^ b_swz) << 4;
                 const int ks = (((k0 >> 4) + ki) ^ s_swz) << 4;
                 nc_hip_h16v ah, al, bh, bl;
-                __builtin_memcpy(&ah, sm_Bhi + b_row * 32 + kb, 32);
-                __builtin_memcpy(&al, sm_Blo + b_row * 32 + kb, 32);
-                __builtin_memcpy(&bh, sm_Shi + l16 * 128 + ks, 32);
-                __builtin_memcpy(&bl, sm_Slo + l16 * 128 + ks, 32);
+                nc_hip_load_frag(&ah, sm_Bhi + b_row * 32 + kb);
+                nc_hip_load_frag(&al, sm_Blo + b_row * 32 + kb);
+                nc_hip_load_frag(&bh, sm_Shi + l16 * 128 + ks);
+                nc_hip_load_frag(&bl, sm_Slo + l16 * 128 + ks);
                 hi0 = nc_hip_wmma_f16(ah, bh, hi0);
                 lo0 = nc_hip_wmma_f16(ah, bl, lo0);
                 lo0 = nc_hip_wmma_f16(al, bh, lo0);
-                __builtin_memcpy(&bh, sm_Shi + (16 + l16) * 128 + ks, 32);
-                __builtin_memcpy(&bl, sm_Slo + (16 + l16) * 128 + ks, 32);
+                nc_hip_load_frag(&bh, sm_Shi + (16 + l16) * 128 + ks);
+                nc_hip_load_frag(&bl, sm_Slo + (16 + l16) * 128 + ks);
                 hi1 = nc_hip_wmma_f16(ah, bh, hi1);
                 lo1 = nc_hip_wmma_f16(ah, bl, lo1);
                 lo1 = nc_hip_wmma_f16(al, bh, lo1);
@@ -8042,10 +8056,10 @@ __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
             #pragma unroll
             for (int ss = 0; ss < 48; ss += 16) {
                 nc_hip_h16v ah, al, bh, bl;
-                __builtin_memcpy(&ah, sm_Bhi + (lv0 + l16) * 48 + ss, 32);
-                __builtin_memcpy(&al, sm_Blo + (lv0 + l16) * 48 + ss, 32);
-                __builtin_memcpy(&bh, sm_Khi + (lk0 + l16) * 48 + ss, 32);
-                __builtin_memcpy(&bl, sm_Klo + (lk0 + l16) * 48 + ss, 32);
+                nc_hip_load_frag(&ah, sm_Bhi + (lv0 + l16) * 48 + ss);
+                nc_hip_load_frag(&al, sm_Blo + (lv0 + l16) * 48 + ss);
+                nc_hip_load_frag(&bh, sm_Khi + (lk0 + l16) * 48 + ss);
+                nc_hip_load_frag(&bl, sm_Klo + (lk0 + l16) * 48 + ss);
                 acc_hi = nc_hip_wmma_f16(ah, bh, acc_hi);
                 acc_lo = nc_hip_wmma_f16(ah, bl, acc_lo);
                 acc_lo = nc_hip_wmma_f16(al, bh, acc_lo);
@@ -10012,11 +10026,11 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
             const int kk  = ki << 4;
             const int swz = (ki ^ l16_p) << 4;
             nc_hip_h16v av, b0, b1, b2, b3;
-            __builtin_memcpy(&av, sm_P + l16 * 40 + kk, 32);
-            __builtin_memcpy(&b0, sm_VT + (d_base +  0 + l16) * 32 + swz, 32);
-            __builtin_memcpy(&b1, sm_VT + (d_base + 16 + l16) * 32 + swz, 32);
-            __builtin_memcpy(&b2, sm_VT + (d_base + 32 + l16) * 32 + swz, 32);
-            __builtin_memcpy(&b3, sm_VT + (d_base + 48 + l16) * 32 + swz, 32);
+            nc_hip_load_frag(&av, sm_P + l16 * 40 + kk);
+            nc_hip_load_frag(&b0, sm_VT + (d_base +  0 + l16) * 32 + swz);
+            nc_hip_load_frag(&b1, sm_VT + (d_base + 16 + l16) * 32 + swz);
+            nc_hip_load_frag(&b2, sm_VT + (d_base + 32 + l16) * 32 + swz);
+            nc_hip_load_frag(&b3, sm_VT + (d_base + 48 + l16) * 32 + swz);
             fo0 = nc_hip_wmma_f16(av, b0, fo0);
             fo1 = nc_hip_wmma_f16(av, b1, fo1);
             fo2 = nc_hip_wmma_f16(av, b2, fo2);
@@ -10153,8 +10167,8 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_q2_kernel(
                 const int swz_k = (ki ^ l16_swz8) << 4;
                 const int swz_q = ((q_base_chk + ki) ^ l16_swz8) << 4;
                 nc_hip_h16v av, bv;
-                __builtin_memcpy(&av, qrow + swz_q, 32);
-                __builtin_memcpy(&bv, krow + swz_k, 32);
+                nc_hip_load_frag(&av, qrow + swz_q);
+                nc_hip_load_frag(&bv, krow + swz_k);
                 fc = nc_hip_wmma_f16(av, bv, fc);
             }
             __syncthreads();
@@ -10230,11 +10244,11 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_q2_kernel(
             for (int ki = 0; ki < 2; ++ki) {
                 const int swz = (ki ^ l16_swz2) << 4;
                 nc_hip_h16v av, b0, b1, b2, b3;
-                __builtin_memcpy(&av, prow + swz, 32);
-                __builtin_memcpy(&b0, sm_KV + (d_loc +  0 + l16) * 32 + swz, 32);
-                __builtin_memcpy(&b1, sm_KV + (d_loc + 16 + l16) * 32 + swz, 32);
-                __builtin_memcpy(&b2, sm_KV + (d_loc + 32 + l16) * 32 + swz, 32);
-                __builtin_memcpy(&b3, sm_KV + (d_loc + 48 + l16) * 32 + swz, 32);
+                nc_hip_load_frag(&av, prow + swz);
+                nc_hip_load_frag(&b0, sm_KV + (d_loc +  0 + l16) * 32 + swz);
+                nc_hip_load_frag(&b1, sm_KV + (d_loc + 16 + l16) * 32 + swz);
+                nc_hip_load_frag(&b2, sm_KV + (d_loc + 32 + l16) * 32 + swz);
+                nc_hip_load_frag(&b3, sm_KV + (d_loc + 48 + l16) * 32 + swz);
                 if (slab == 0) {
                     fo0 = nc_hip_wmma_f16(av, b0, fo0);
                     fo1 = nc_hip_wmma_f16(av, b1, fo1);
@@ -10493,12 +10507,12 @@ __global__ void moe_up_mxfp4_grouped_wmma_kernel(const uint8_t * __restrict__ W,
             #pragma unroll
             for (int kk = 0; kk < 32; kk += 16) {
                 nc_hip_bf16v av, b0;
-                nc_dev_memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
-                nc_dev_memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
+                nc_hip_load_frag(&av, &sm_W[(w_row * 16 + l16) * 40 + kk]);
+                nc_hip_load_frag(&b0, &sm_X[l16 * 40 + kk]);
                 fc0 = nc_hip_wmma_bf16(av, b0, fc0);
                 if (has_c1) {
                     nc_hip_bf16v b1;
-                    nc_dev_memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
+                    nc_hip_load_frag(&b1, &sm_X[(16 + l16) * 40 + kk]);
                     fc1 = nc_hip_wmma_bf16(av, b1, fc1);
                 }
             }
@@ -10644,10 +10658,10 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp4_grouped_wmma_128x64_k64_kern
                 #pragma unroll
                 for (int kk = 0; kk < 64; kk += 16) {
                     nc_hip_bf16v a0, a1, b0, b1;
-                    nc_dev_memcpy(&b0, &sm_X[(w_col * 32 + l16) * 72 + kk], 32);
-                    nc_dev_memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 72 + kk], 32);
-                    nc_dev_memcpy(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk], 32);
-                    nc_dev_memcpy(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk], 32);
+                    nc_hip_load_frag(&b0, &sm_X[(w_col * 32 + l16) * 72 + kk]);
+                    nc_hip_load_frag(&b1, &sm_X[(w_col * 32 + 16 + l16) * 72 + kk]);
+                    nc_hip_load_frag(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk]);
+                    nc_hip_load_frag(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk]);
                     __builtin_amdgcn_sched_barrier(0);
                     fc00 = nc_hip_wmma_bf16(a0, b0, fc00);
                     fc01 = nc_hip_wmma_bf16(a0, b1, fc01);
@@ -10812,10 +10826,10 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp4_grouped_wmma_64x128_k64_kern
                 #pragma unroll
                 for (int kk = 0; kk < 64; kk += 16) {
                     nc_hip_bf16v a0, a1, b0, b1;
-                    nc_dev_memcpy(&b0, &sm_X[(w_col * 32 + l16) * 72 + kk], 32);
-                    nc_dev_memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 72 + kk], 32);
-                    nc_dev_memcpy(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk], 32);
-                    nc_dev_memcpy(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk], 32);
+                    nc_hip_load_frag(&b0, &sm_X[(w_col * 32 + l16) * 72 + kk]);
+                    nc_hip_load_frag(&b1, &sm_X[(w_col * 32 + 16 + l16) * 72 + kk]);
+                    nc_hip_load_frag(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk]);
+                    nc_hip_load_frag(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk]);
                     __builtin_amdgcn_sched_barrier(0);
                     fc00 = nc_hip_wmma_bf16(a0, b0, fc00);
                     fc01 = nc_hip_wmma_bf16(a0, b1, fc01);
@@ -10947,8 +10961,8 @@ __global__ __launch_bounds__(256, 4) void moe_up_mxfp4_grouped_wmma_64x32_k64_ke
             #pragma unroll
             for (int kk = 0; kk < 64; kk += 16) {
                 nc_hip_bf16v wa, xb;
-                nc_dev_memcpy(&xb, &sm_X[(w_col * 16 + l16) * 72 + kk], 32);
-                nc_dev_memcpy(&wa, &sm_W[(w_row * 16 + l16) * 72 + kk], 32);
+                nc_hip_load_frag(&xb, &sm_X[(w_col * 16 + l16) * 72 + kk]);
+                nc_hip_load_frag(&wa, &sm_W[(w_row * 16 + l16) * 72 + kk]);
                 fc = nc_hip_wmma_bf16(wa, xb, fc);
             }
             __syncthreads();
@@ -11056,8 +11070,8 @@ __global__ __launch_bounds__(256, 4) void moe_down_slot_mxfp4_grouped_wmma_64x32
             #pragma unroll
             for (int kk = 0; kk < 64; kk += 16) {
                 nc_hip_bf16v wa, xb;
-                nc_dev_memcpy(&xb, &sm_X[(w_col * 16 + l16) * 72 + kk], 32);
-                nc_dev_memcpy(&wa, &sm_W[(w_row * 16 + l16) * 72 + kk], 32);
+                nc_hip_load_frag(&xb, &sm_X[(w_col * 16 + l16) * 72 + kk]);
+                nc_hip_load_frag(&wa, &sm_W[(w_row * 16 + l16) * 72 + kk]);
                 fc = nc_hip_wmma_bf16(wa, xb, fc);
             }
             __syncthreads();
@@ -11172,12 +11186,12 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
             #pragma unroll
             for (int kk = 0; kk < 32; kk += 16) {
                 nc_hip_bf16v av, b0;
-                nc_dev_memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
-                nc_dev_memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
+                nc_hip_load_frag(&av, &sm_W[(w_row * 16 + l16) * 40 + kk]);
+                nc_hip_load_frag(&b0, &sm_X[l16 * 40 + kk]);
                 fc0 = nc_hip_wmma_bf16(av, b0, fc0);
                 if (has_c1) {
                     nc_hip_bf16v b1;
-                    nc_dev_memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
+                    nc_hip_load_frag(&b1, &sm_X[(16 + l16) * 40 + kk]);
                     fc1 = nc_hip_wmma_bf16(av, b1, fc1);
                 }
             }
@@ -11685,7 +11699,8 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
 __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                    int score_stride, int T, int n_vis_base) {
-    __shared__ union {
+    // RDNA4 reads 16-byte fragments from this union
+    alignas(kHipFragElems == 8 ? 16 : 4) __shared__ union {
         struct {
             _Float16 K[64 * 40];
             _Float16 Q[64 * 40];
@@ -11745,12 +11760,18 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
             nc_hip_h16v av, b0v, b1v;
+#if defined(__GFX12__)
+            nc_hip_load_frag(&av,  &sm.ab.K[(w_row * 16 + l16) * 40 + kk]);
+            nc_hip_load_frag(&b0v, &sm.ab.Q[(w_col * 32 + 0  + l16) * 40 + kk]);
+            nc_hip_load_frag(&b1v, &sm.ab.Q[(w_col * 32 + 16 + l16) * 40 + kk]);
+#else
             #pragma unroll
             for (int i = 0; i < 16; ++i) {
                 av[i]  = sm.ab.K[(w_row * 16 + l16) * 40 + kk + i];
                 b0v[i] = sm.ab.Q[(w_col * 32 + 0  + l16) * 40 + kk + i];
                 b1v[i] = sm.ab.Q[(w_col * 32 + 16 + l16) * 40 + kk + i];
             }
+#endif
             fc0 = nc_hip_wmma_f16(av, b0v, fc0);
             fc1 = nc_hip_wmma_f16(av, b1v, fc1);
         }
