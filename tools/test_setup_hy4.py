@@ -492,7 +492,7 @@ class Gate(unittest.TestCase):
 
     def test_mac(self):
         why, _ = self.check("metal")
-        self.assertIn("GLM-5.3-Flash only on a Mac (not Hy4-Flash)", why)
+        self.assertIn("GLM-5.3-Flash and Qwen4-35B-A3B on a Mac (not Hy4-Flash)", why)
 
     def test_nvidia_from_v100(self):
         for win in (False, True):

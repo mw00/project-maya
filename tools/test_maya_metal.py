@@ -328,5 +328,130 @@ class MetalSetupTests(unittest.TestCase):
             run.assert_called_once()                             # (the second step found it exported)
 
 
+class MetalQwen4SetupTests(MetalSetupTests):
+    """Qwen4-35B-A3B on a Mac: maya-metal-q4, set up by ./maya.sh like GLM-5.3-Flash (docs/METAL.md)."""
+
+    def mac(self, work_gb=0.85 * 128):
+        return {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M4 Max", "vram_gb": work_gb, "vendor": "apple"}]}
+
+    def test_the_qwen4_program_is_maya_metal_q4(self):
+        maya.select_build_backend("metal")
+        self.assertEqual(maya.QWEN4_EXE, self.root / "build-metal/maya-metal-q4")
+        self.assertEqual(maya.exe_for_target("maya-qwen4moe"), maya.QWEN4_EXE)
+        maya.select_build_backend("cuda")                       # (the other backends keep maya-qwen4moe)
+        self.assertEqual(maya.QWEN4_EXE, self.root / "build/maya-qwen4moe")
+
+    def test_check_takes_qwen4_and_still_refuses_the_others(self):
+        self.assertEqual(maya.check_pc(self.a, "qwen4moe")["backend"], "metal")
+        self.assertEqual(maya.QWEN4_EXE.name, "maya-metal-q4")
+        with self.assertRaises(SystemExit):
+            maya.check_pc(self.a, "nemochonk")
+
+    def test_a_mac_is_asked_glm_or_qwen4(self):
+        a = SimpleNamespace(model=None, model_dir=None, gguf_dir=None, draft=None, backend="metal", yes=True)
+        with patch.object(maya, "choose", return_value=1) as ask:
+            self.assertEqual(maya.choose_family(a, {}), "qwen4moe")
+        rows = ask.call_args.args[2]
+        self.assertEqual([r[0] for r in rows], ["GLM-5.3-Flash", maya.QWEN4_SHOWN])
+        self.assertEqual(ask.call_args.args[3], 0)               # (GLM, as before, unless Qwen4 was set up)
+        self.assertNotIn("FITQ", rows[1][2])
+        with patch.object(maya, "choose", return_value=0) as ask:
+            self.assertEqual(maya.choose_family(a, {"installer": {"family": "qwen4moe"}}), "glm")
+        self.assertEqual(ask.call_args.args[3], 1)
+
+    def test_compile_builds_maya_metal_q4_and_keeps_the_other_target(self):
+        maya.select_build_backend("metal")
+        maya.BUILD.mkdir(parents=True)
+        maya.STAMP.write_text(json.dumps({"backend": "metal", "src": "abc", "targets": ["maya-metal"]}))
+        with patch.object(maya, "cmake_steps", return_value=None) as steps, patch.object(maya, "venv_tool", return_value=None), \
+             patch.object(maya.shutil, "which", return_value=None), patch.object(maya, "say"), patch.object(maya, "ok"):
+            meta = maya.compile_engine_metal(self.root / "llama.cpp", "abc", target="maya-qwen4moe")
+        build = steps.call_args.args[1]
+        self.assertEqual(build[build.index("--target") + 1], "maya-metal-q4")
+        self.assertEqual(meta["targets"], ["maya-metal", "maya-qwen4moe"])
+        with patch.object(maya, "cmake_steps", return_value=None), patch.object(maya, "venv_tool", return_value=None), \
+             patch.object(maya.shutil, "which", return_value=None), patch.object(maya, "say"), patch.object(maya, "ok"):
+            meta = maya.compile_engine_metal(self.root / "llama.cpp", "new", target="maya-qwen4moe")
+        self.assertEqual(meta["targets"], ["maya-qwen4moe"])     # (another source: the GLM build is the old one)
+
+    def test_build_and_refresh_name_the_qwen4_target(self):
+        maya.select_build_backend("metal")
+        maya.BUILD.mkdir(parents=True)
+        (self.root / "llama.cpp/ggml").mkdir(parents=True)
+        (self.root / "llama.cpp/ggml/CMakeLists.txt").touch()
+        with patch.object(maya.S, "source_hash", return_value="new"), \
+             patch.object(maya, "compile_engine_metal") as compile_:
+            maya.build_step(SimpleNamespace(rebuild=False), {"backend": "metal"}, self.root / "llama.cpp", "maya-qwen4moe")
+            compile_.assert_called_once_with(self.root / "llama.cpp", "new", target="maya-qwen4moe")
+            compile_.reset_mock()
+            maya.STAMP.write_text(json.dumps({"backend": "metal", "src": "old", "llama": str(self.root / "llama.cpp")}))
+            maya.refresh_engine({"backend": "metal", "exe": str(maya.QWEN4_EXE)})
+            compile_.assert_called_once_with(self.root / "llama.cpp", "new", soft=True, target="maya-qwen4moe")
+            compile_.reset_mock()
+            maya.STAMP.write_text(json.dumps({"backend": "metal", "src": "new", "targets": ["maya-qwen4moe"]}))
+            maya.refresh_engine({"backend": "metal", "exe": str(maya.QWEN4_EXE)})
+            compile_.assert_not_called()
+
+    def test_the_suggested_quant_fits_the_gpu(self):
+        man = maya.Q4S.load_manifest()
+        names = maya.qwen4_metal_quants(man)
+        self.assertTrue(names)
+        self.assertFalse(set(names) & set(maya.Q4S.FITQ_QUANTS))
+        self.assertEqual(maya.qwen4_metal_suggest(man, 0.85 * 128, 131072), maya.METAL_Q4_TOP)
+        for work in (0.85 * 32, 0.85 * 48, 0.85 * 64):
+            best = maya.qwen4_metal_suggest(man, work, 131072)
+            self.assertLessEqual(maya.qwen4_metal_need_gb(man, best, 131072), work)
+            if best != maya.METAL_Q4_TOP:                        # (the next larger one does not fit)
+                bigger = names[names.index(best) + 1]
+                self.assertGreater(maya.qwen4_metal_need_gb(man, bigger, 131072), work)
+        self.assertEqual(maya.qwen4_metal_suggest(man, 8.0, 131072), names[0])   # (none fits: the smallest)
+
+    def test_set_up_writes_a_metal_config(self):
+        maya.select_build_backend("metal")
+        d = self.root / "models" / maya.QWEN4
+        first = d / "UD-Q6_K_XL" / "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+        table, mm, tok = d / "engram" / "engram-Q8_0.gguf_file", d / "mmproj-F16.gguf", d / "maya-qwen4moe" / "tokenizer"
+        plan = {"first": first, "table": SimpleNamespace(local=table), "mmproj": SimpleNamespace(local=mm), "mtp": None}
+        (self.root / "maya-qwen4-ud-q6_k_xl.json").write_text(json.dumps({"args": ["--eos", "1,2"]}))
+        a = SimpleNamespace(**vars(self.a), models_dir=str(self.root / "models"), model_dir=None, context=None,
+                            qwen4moe_quant=None, no_vision=False, qwen4moe_vision=None, qwen4moe_engram=None,
+                            rebuild=False)
+        a.yes = True
+        with patch.object(maya, "check_pc", return_value=self.mac()), \
+             patch.object(maya, "preflight_qwen4_before_build", return_value=True) as pre, \
+             patch.object(maya, "tools_step", return_value=self.root / "llama.cpp"), \
+             patch.object(maya, "build_step", side_effect=lambda *x: maya.QWEN4_EXE.parent.mkdir(parents=True) or
+                          maya.QWEN4_EXE.touch()) as build, \
+             patch.object(maya, "qwen4_files_step", return_value=plan) as files, \
+             patch.object(maya, "qwen4_tokenizer_step", return_value=tok), \
+             patch.object(maya, "ablate_step", side_effect=AssertionError("no refusal direction on Metal")), \
+             patch.object(maya, "say"), patch.object(maya, "ok"), patch.object(maya, "warn"):
+            path = maya.set_up_qwen4moe(a, {})
+        self.assertEqual(build.call_args.args[3], "maya-qwen4moe")
+        self.assertEqual(pre.call_args.args[4]["mtp"], "builtin")          # (no MTP file to download)
+        self.assertEqual(files.call_args.args[5], frozenset({"--ple", "--mmproj"}))
+        cfg = json.loads(path.read_text())
+        self.assertEqual(path.name, "maya-qwen4-ud-q6_k_xl.json")
+        self.assertEqual((cfg["exe"], cfg["backend"]), (str(maya.QWEN4_EXE), "metal"))
+        self.assertEqual(cfg["args"], ["--model", str(first), "--max-context", "131072", "--ple", str(table),
+                                       "--mmproj", str(mm), "--image-max-tokens", "1024", "--eos", "1,2"])
+        self.assertEqual((cfg["installer"]["family"], cfg["installer"]["quant"], cfg["installer"]["drafting"]),
+                         ("qwen4moe", "UD-Q6_K_XL", "off"))
+        self.assertEqual(maya.config_family(cfg), "qwen4moe")
+        self.assertEqual(maya.Q4S.model_files(cfg)[0], first)
+
+    def test_fitq_is_refused_on_a_mac(self):
+        a = SimpleNamespace(**vars(self.a), models_dir=str(self.root / "models"), model_dir=None, context=None,
+                            qwen4moe_quant="fitq-4.0bpw", no_vision=False, qwen4moe_vision=None, qwen4moe_engram=None,
+                            rebuild=False)
+        if "FITQ-4.0bpw" not in maya.Q4S.listed(maya.Q4S.load_manifest()):
+            self.skipTest("no FITQ quant in the manifest")
+        with patch.object(maya, "check_pc", return_value=self.mac()), patch.object(maya, "say"), \
+             patch.object(maya, "ok"), patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
+            with self.assertRaises(SystemExit):
+                maya.set_up_qwen4moe(a, {})
+        self.assertIn("does not run on a Mac", stop.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()
