@@ -29,7 +29,116 @@
         cudaEvent_t wait_s0 = nullptr; // (a prompt read's chunk whose stage 0 reads h_x: rd_stage0 sets it)
         std::vector<WindowPicks> jp;   // (HY4_HOT: each request's picks of its last Rows, until its kept rows are known)
         RowsLog log;
+        std::vector<ChatJob>* run = nullptr;   // (rows_go's jobs while it runs: rows_join appends to them)
+        std::vector<int> joining;      // (requests joined while every slot was busy: runner.mu's, rows_next takes them)
+        std::vector<char> free;        // (an ended request's entry, its place cleaned: rows_join reuses it.  runner.mu's)
     } rr;
+    // whether request ji is in a slot or waits to join one (runner.mu held): its entry and its place are the runner's then
+    bool rows_held(int ji) const {
+        for (const RowsBuf& b : rr.b)
+            if (std::find(b.jobs.begin(), b.jobs.end(), ji) != b.jobs.end()) return true;
+        return std::find(rr.joining.begin(), rr.joining.end(), ji) != rr.joining.end();
+    }
+    // Before a prompt read on `place` while the Rows run (stage 0's thread, runner.mu held; one GPU: between rounds): an
+    // ended request's entry at that place is cleaned now, as rows_go's end cleans every one - its picks settled, its
+    // sequence cut back to its last kept token (the last round's drafts that were not kept forgotten) - and its entry
+    // freed for rows_join.  True: the place is the read's.  False with why: a request still runs there, or the one that
+    // ended there is still in its slot's last round (ask again at the next turn)
+    bool rows_free_place(int place, std::string& why) {
+        if (rr.run == nullptr) return true;
+        std::vector<ChatJob>& jobs = *rr.run;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            ChatJob& j = jobs[i];
+            if (rr.free[i] || j.chat != place) continue;
+            // (held first: rows_next drops an ended request from its slot under runner.mu, after its accept wrote ended and
+            // pos, so both are this thread's to read once it is not held)
+            if (rows_held((int) i)) {
+                why = "the request at that place is still in a slot (running, or in its last round)";
+                return false;
+            }
+            if (!j.ended) {
+                why = "a parked request holds that place";
+                return false;
+            }
+            rows_settle(rr.jp[i], j.pos);
+            chat_bind(0, place);
+            ring_cut(j.pos, ring_lo, end, ring);
+            tokens.resize((size_t) end);
+            j.pos = end;
+            rr.free[i] = 1;
+        }
+        return true;
+    }
+    // A request that joins the run while it goes (its prompt read between the Rows, rd_settle done): j.chat its place,
+    // j.pos its place's end, j.tok its first token, accept / drafts / n_draft / floor set.  runner.mu held by the caller
+    // (stage 0's thread between items; one GPU: the only thread between rounds).  An idle slot takes it at once, else the
+    // slot with fewer requests at its next rows_next.  False with err: no run, kParMax requests running, or (one GPU) the
+    // run has ended - the caller answers it as a request that does not fit
+    bool rows_join(ChatJob&& j, std::string& err) {
+        if (rr.run == nullptr) {
+            err = "no answers are running";
+            return false;
+        }
+        std::vector<ChatJob>& jobs = *rr.run;
+        int i = -1;   // (a freed entry first: rows_free_place cleaned its place, nothing of the runner holds it)
+        for (size_t x = 0; x < jobs.size() && i < 0; ++x)
+            if (rr.free[x]) i = (int) x;
+        if (i < 0 && jobs.size() >= (size_t) kParMax) {   // (reserved to kParMax: a push_back never moves the running ones)
+            err = std::to_string(kParMax) + " requests at once at most";
+            return false;
+        }
+        for (size_t x = 0; x < jobs.size(); ++x)
+            if (!rr.free[x] && jobs[x].chat == j.chat) {   // (rows_free_place first: one entry a place)
+                err = "place " + std::to_string(j.chat) + " has a request of this run that is not freed";
+                return false;
+            }
+        if (!pp.on && rr.b[0].idle) {
+            err = "the answers' run has ended";
+            return false;
+        }
+        j.ended = j.parked = false;
+        j.rounds = 0;
+        WindowPicks p;
+        p.pend.assign((size_t) g.n_layer * W * g.n_used, 0);
+        p.on.assign((size_t) g.n_layer, 0);
+        if (i >= 0) {
+            jobs[(size_t) i] = std::move(j);
+            rr.jp[(size_t) i] = std::move(p);
+            rr.free[(size_t) i] = 0;
+        } else {
+            i = (int) jobs.size();
+            jobs.push_back(std::move(j));
+            rr.jp.push_back(std::move(p));
+            rr.free.push_back(0);
+        }
+        int s = -1;
+        for (int x = 0; x < kRowSlots && pp.on; ++x)
+            if (rr.b[x].idle) s = x;
+        if (s >= 0) {   // (its first drafts on stage 1's thread, as the run's first requests)
+            rr.b[s].jobs = {i};
+            rr.b[s].idle = false;
+            ++runner.live;
+            runner.q[1].push_back(s);
+        } else {
+            rr.joining.push_back(i);
+        }
+        runner.cv.notify_all();
+        return true;
+    }
+    // slot s's share of the joined requests (rows_next, before its Rows are built): all of them while it has no more running
+    // requests than the other slot (a slot about to go idle has none: it takes every one, none is left behind)
+    void rows_take_joins(int s, const std::vector<ChatJob>& jobs) {
+        std::lock_guard<std::mutex> lk(runner.mu);
+        if (rr.joining.empty()) return;
+        auto running = [&](int x) {
+            int n = 0;
+            for (int ji : rr.b[x].jobs) n += !jobs[(size_t) ji].ended && !jobs[(size_t) ji].parked;
+            return n;
+        };
+        if (pp.on && !rr.b[1 - s].idle && running(s) > running(1 - s)) return;
+        for (int ji : rr.joining) rr.b[s].jobs.push_back(ji);
+        rr.joining.clear();
+    }
     bool rows_hot() const { return hot.on && !hot.quiet; }
     // a request's picks of its last segment, the rows before `end` kept, into HY4_HOT's counts (as chat_settle; thread 0)
     void rows_settle(WindowPicks& p, int64_t to) {
@@ -232,6 +341,7 @@
     // err: a failure.  b.r.n 0: none of them goes on
     bool rows_next(int s, std::vector<ChatJob>& jobs, std::string& err) {
         RowsBuf& b = rr.b[s];
+        rows_take_joins(s, jobs);
         std::vector<int> go;
         std::vector<RowWant> want;
         std::vector<float> floor;
@@ -243,7 +353,10 @@
             want.push_back(RowWant{ji, j.chat, j.pos, j.tok, std::min(j.n_draft, j.drafts())});
             floor.push_back(j.floor);
         }
-        b.jobs = go;
+        {
+            std::lock_guard<std::mutex> lk(runner.mu);   // (rows_held reads b.jobs on stage 0's thread)
+            b.jobs = go;
+        }
         const long long round = b.r.round;
         b.r = Rows();
         if (go.empty()) return true;
@@ -336,8 +449,10 @@
                 }
                 if (take >= 0) {   // (its places' last rows are through both stages: nothing of theirs is in flight)
                     const size_t half = go.size() / 2;
+                    lk.lock();   // (rows_held reads b.jobs on stage 0's thread)
                     rr.b[take].jobs.assign(go.begin() + (std::ptrdiff_t) half, go.end());
                     b.jobs.assign(go.begin(), go.begin() + (std::ptrdiff_t) half);
+                    lk.unlock();
                     ok = rows_next(take, jobs, e);
                 }
                 ok = ok && rows_next(s, jobs, e);
@@ -368,6 +483,11 @@
             return false;
         }
         if (!rows_windows(err)) return false;
+        jobs.reserve((size_t) kParMax);   // (before the threads: rows_join's push_back moves nothing that runs)
+        rr.jp.reserve((size_t) kParMax);
+        rr.joining.clear();
+        rr.free.assign(jobs.size(), 0);
+        rr.free.reserve((size_t) kParMax);
         runner.q[0].clear();
         runner.q[1].clear();
         runner.live = 0;
@@ -403,10 +523,12 @@
         std::fprintf(stderr, "maya-hy4: rows: %zu requests in %d slots (HY4_ROWS)\n", jobs.size(), runner.live);
         sh[1].st = Stats();
         bool ok = true;
+        rr.run = &jobs;   // (rows_join may add requests from here on)
         if (!pp.on) {   // (one GPU: one slot, on this thread)
             RowsBuf& b = rr.b[0];
             ok = b.jobs.empty() || rows_next(0, jobs, err);
             while (ok && b.r.n > 0) ok = rows_one(0, err) && rows_accept(0, jobs, err) && rows_next(0, jobs, err);
+            b.idle = true;
         } else if (runner.live > 0) {
             pp_live.store(true);
             runner.overlapped.store(true);
@@ -423,6 +545,12 @@
             ok = !runner.fail;
             if (!ok) err = runner.err;
         }
+        rr.run = nullptr;
+        if (ok && !rr.joining.empty()) {   // (a slot about to go idle takes every joined request: never expected)
+            ok = false;
+            err = std::to_string(rr.joining.size()) + " joined requests never ran";
+        }
+        rr.joining.clear();
         rows_now[0].n = rows_now[1].n = 0;
         const int gs[2] = {pp.on ? pp.g0 : head_gpu, pp.on ? pp.g1 : head_gpu};   // (a plain array: no list's dead store)
         for (int k = 0; k < (pp.on ? 2 : 1); ++k) {
@@ -440,6 +568,7 @@
         s1 = Stats();
         for (size_t i = 0; i < jobs.size(); ++i) {   // (each place's drafts that were not kept forgotten, as chats_go)
             ChatJob& j = jobs[i];
+            if (rr.free[i]) continue;   // (cleaned by rows_free_place: its place may have another request's rows now)
             rows_settle(rr.jp[i], j.pos);   // (its last segment's picks, the rows before its next token kept)
             chat_bind_all(j.chat);
             ring_cut(j.pos, ring_lo, end, ring);
