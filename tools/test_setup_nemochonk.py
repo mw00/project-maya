@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 """tools/test_setup_nemochonk.py - NemoChonk-Nano-95B-A7B-Preview fallback wiring tests.
 
 Checks download manifest sha256 pins, Mistral card defaults, serve/frontend.py Mistral v15
@@ -105,7 +106,13 @@ class NemoChonkManifestAndDefaults(unittest.TestCase):
 
     def test_nc_main_attribution_notice(self):
         src = (ROOT / "src" / "nemochonk" / "nc_main.cpp").read_text(encoding="utf-8")
-        self.assertIn("NemoChonk engine by Peasant Smith / Project Maya", src)
+        notice = "Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya"
+        self.assertIn(notice, src)
+        qwen = (ROOT / "src/qwen4moe/LICENSE").read_bytes()
+        expected = qwen.replace(b"Qwen4 engine by", b"Mistral 5 Nano engine by")
+        self.assertIn(notice.encode(), expected)
+        for folder in ("src", "tests", "tools"):
+            self.assertEqual((ROOT / folder / "nemochonk/LICENSE").read_bytes(), expected)
         self.assertNotIn("Qwen4 engine by Peasant Smith", src)
 
 
@@ -541,6 +548,178 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             for k in keys:
                 self.assertNotIn(k, env_mw)
                 self.assertNotIn(k, env_sw)
+
+    def _run_setup_kv(self, ctx: int, kv_arg: str | None = None, prev: dict | None = None):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            nc_home = d / maya.NEMOCHONK
+            shard_dir = nc_home / "Maya-L"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            for fname in maya.nemochonk_entry("maya-l")["files"]:
+                (shard_dir / fname).write_bytes(b"GGUF")
+            fake_exe = d / "maya-nemochonk"
+            fake_exe.write_bytes(b"bin")
+            a = SimpleNamespace(
+                model=maya.NEMOCHONK, nemochonk_quant="maya-l", backend="cpu", yes=True,
+                plain=True, no_start=True, no_vision=True, check=False, rebuild=False,
+                model_dir=None, models_dir=str(d), context=ctx, kv=kv_arg, drafting=None,
+                port=8000, host="127.0.0.1", api_key=None, gpu=None, force_download=False,
+            )
+            oks, written_kv = [], []
+
+            def fake_write_cfg(*args, **kwargs):
+                # write_config_nemochonk(a, pc, meta, gguf, tok, ctx, kv, drafting, ...)
+                written_kv.append((args[5], args[6]))
+                return d / "cfg.json"
+
+            with mock.patch.object(maya, "say"), \
+                 mock.patch.object(maya, "ok", side_effect=oks.append), \
+                 mock.patch.object(maya, "NEMOCHONK_EXE", fake_exe), \
+                 mock.patch.object(maya, "check_pc", return_value={"backend": "cpu", "gpus": []}), \
+                 mock.patch.object(maya, "preflight_download", return_value=True), \
+                 mock.patch.object(maya, "tools_step", return_value=d / "llama"), \
+                 mock.patch.object(maya, "build_step", return_value={"backend": "cpu"}), \
+                 mock.patch.object(maya, "nemochonk_tokenizer_step", return_value=nc_home / "tok"), \
+                 mock.patch.object(maya, "file_incomplete", return_value=None), \
+                 mock.patch.object(maya, "sha256_checked", return_value=True), \
+                 mock.patch.object(maya, "write_config_nemochonk", side_effect=fake_write_cfg), \
+                 mock.patch.object(maya, "ablate_step"):
+                res = maya.set_up_nemochonk(a, prev or {})
+            self.assertEqual(res, d / "cfg.json")
+            self.assertEqual(len(written_kv), 1)
+            return written_kv[0], oks
+
+    def test_kv_defaults_to_f16_at_every_context(self):
+        gguf = Path("/models/NemoChonk-00001-of-00002.gguf")
+        pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1100", "integrated": False, "vram_gb": 24.0}]}
+        for ctx in (32768, 131072, 262144, 1048576):
+            (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=None, prev={})
+            self.assertEqual(got_ctx, ctx)
+            self.assertEqual(got_kv, "f16", f"expected f16 at ctx={ctx}")
+            self.assertFalse(any("switched back from Q8" in m for m in oks))
+            args = maya.nemochonk_platform_args(pc, gguf, got_ctx, got_kv, "auto", engine_flags={"--model"})
+            self.assertEqual(args[args.index("--kv") + 1], "f16")
+
+    def test_kv_q8_only_when_explicitly_requested(self):
+        gguf = Path("/models/NemoChonk-00001-of-00002.gguf")
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 32.0, "arch": 70}]}
+        for ctx in (32768, 131072, 262144):
+            for flag_val in ("q8", "q8_0", "int8"):
+                (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=flag_val, prev={})
+                self.assertEqual(got_ctx, ctx)
+                self.assertEqual(got_kv, "q8")
+                self.assertFalse(any("switched back from Q8" in m for m in oks))
+                args = maya.nemochonk_platform_args(pc, gguf, got_ctx, got_kv, "off", engine_flags={"--model"})
+                self.assertEqual(args[args.index("--kv") + 1], "q8")
+
+    def test_prev_q8_config_resets_to_f16_with_notice(self):
+        prev_q8 = {
+            "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+            "args": ["--serve", "--backend", "hip", "--max-context", "131072", "--kv", "q8"],
+        }
+        # Re-running setup without --kv q8 writes f16 and prints one plain line saying so
+        for ctx in (32768, 131072, 262144, 1048576):
+            (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=None, prev=prev_q8)
+            self.assertEqual(got_ctx, ctx)
+            self.assertEqual(got_kv, "f16")
+            notices = [m for m in oks if "Q8" in m and "F16" in m]
+            self.assertEqual(len(notices), 1, f"expected one plain reset line, got {oks!r}")
+        # Re-running with explicit --kv q8 keeps q8 with no reset notice
+        (got_ctx, got_kv), oks = self._run_setup_kv(131072, kv_arg="q8", prev=prev_q8)
+        self.assertEqual(got_kv, "q8")
+        self.assertFalse(any("switched back from Q8" in m for m in oks))
+
+    def test_choose_nemochonk_quant_offers_maya_l_m_s_and_recommends_by_memory(self):
+        captured = {}
+
+        def fake_choose(title, intro, rows, default, auto):
+            captured["title"] = title
+            captured["rows"] = rows
+            captured["default"] = default
+            return default if auto else len(rows) - 1
+
+        # 1) Interactive setup on a large machine (24 GB GPU + 96 GB RAM): Maya-L recommended, all 3 offered
+        a = SimpleNamespace(nemochonk_quant=None, model_dir=None, backend="cuda", yes=False, check=False)
+        gpu24 = [{"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": 86}]
+        with mock.patch.object(maya, "mem_gb", return_value=(96.0, 80.0)), \
+             mock.patch.object(maya, "setup_gpus", return_value=gpu24), \
+             mock.patch.object(maya, "choose", side_effect=fake_choose):
+            picked = maya.choose_nemochonk_quant(a, {})
+        labels = [r[0] for r in captured["rows"]]
+        self.assertTrue(any("Maya-L" in s for s in labels), labels)
+        self.assertTrue(any("Maya-M" in s for s in labels), labels)
+        self.assertTrue(any("Maya-S" in s for s in labels), labels)
+        self.assertIn("Maya-L", labels[0])
+        self.assertEqual(captured["rows"][0][1], "recommended")
+        self.assertEqual(picked, "maya-s")
+
+        # 2) --yes on a tighter machine (12 GB GPU + 48 GB RAM -> pool 54 GB): recommends Maya-M
+        a_yes = SimpleNamespace(nemochonk_quant=None, model_dir=None, backend="cuda", yes=True, check=False)
+        gpu12 = [{"index": 0, "name": "RTX 4070", "vram_gb": 12.0, "arch": 89}]
+        with mock.patch.object(maya, "mem_gb", return_value=(48.0, 40.0)), \
+             mock.patch.object(maya, "setup_gpus", return_value=gpu12), \
+             mock.patch.object(maya, "choose", side_effect=fake_choose):
+            self.assertEqual(maya.choose_nemochonk_quant(a_yes, {}), "maya-m")
+
+        # 3) --yes on a 32 GB RAM + 12 GB GPU machine (pool 38 GB): recommends Maya-S
+        with mock.patch.object(maya, "mem_gb", return_value=(32.0, 26.0)), \
+             mock.patch.object(maya, "setup_gpus", return_value=gpu12), \
+             mock.patch.object(maya, "choose", side_effect=fake_choose):
+            self.assertEqual(maya.choose_nemochonk_quant(a_yes, {}), "maya-s")
+
+        # 4) Previously installed quant is kept as default on re-setup
+        prev_m = {"installer": {"family": "nemochonk", "nemochonk_quant": "maya-m"}}
+        with mock.patch.object(maya, "mem_gb", return_value=(96.0, 80.0)), \
+             mock.patch.object(maya, "setup_gpus", return_value=gpu24), \
+             mock.patch.object(maya, "choose", side_effect=fake_choose):
+            self.assertEqual(maya.choose_nemochonk_quant(a_yes, prev_m), "maya-m")
+
+        # 5) Explicit --nemochonk-quant skips the prompt
+        a_exp = SimpleNamespace(nemochonk_quant="maya-s", model_dir=None, backend="cuda", yes=False, check=False)
+        with mock.patch.object(maya, "choose") as m_choose:
+            self.assertEqual(maya.choose_nemochonk_quant(a_exp, {}), "maya-s")
+        m_choose.assert_not_called()
+
+        # 6) Local --model-dir infers Maya-M / Maya-S from GGUF filename without prompting
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00001-of-00002.gguf").write_bytes(b"GGUF")
+            a_dir = SimpleNamespace(nemochonk_quant=None, model_dir=td, backend="cuda", yes=False, check=False)
+            with mock.patch.object(maya, "choose") as m_choose:
+                self.assertEqual(maya.choose_nemochonk_quant(a_dir, {}), "maya-m")
+            m_choose.assert_not_called()
+
+    def test_nemochonk_quant_flag_and_import_catalog(self):
+        # --nemochonk-quant alone selects nemochonk family
+        a_fam = SimpleNamespace(model=None, nemochonk_quant="maya-m", ds4_quant=None, mm3_quant=None,
+                                hy4_quant=None, qwen_quant=None, qwen4moe_quant=None, model_dir=None, gguf_dir=None)
+        self.assertEqual(maya.choose_family(a_fam, {}), "nemochonk")
+
+        # Bare --model nemochonk leaves nemochonk_quant unset (so setup asks), and pairs with --nemochonk-quant
+        a_bare = SimpleNamespace(model="nemochonk", nemochonk_quant=None, ds4_quant=None, mm3_quant=None,
+                                 qwen4moe_quant=None, qwen_quant=None, hy4_quant=None, ling_quant=None)
+        self.assertIsNone(maya.model_option(a_bare))
+        self.assertEqual(a_bare.model, maya.NEMOCHONK)
+        self.assertIsNone(a_bare.nemochonk_quant)
+
+        a_pair = SimpleNamespace(model="nemochonk", nemochonk_quant="maya-s", ds4_quant=None, mm3_quant=None,
+                                 qwen4moe_quant=None, qwen_quant=None, hy4_quant=None, ling_quant=None)
+        self.assertIsNone(maya.model_option(a_pair))
+        self.assertEqual(a_pair.nemochonk_quant, "maya-s")
+
+        a_conflict = SimpleNamespace(model="nemochonk-maya-l", nemochonk_quant="maya-m", ds4_quant=None,
+                                     mm3_quant=None, qwen4moe_quant=None, qwen_quant=None, hy4_quant=None,
+                                     ling_quant=None)
+        err = maya.model_option(a_conflict)
+        self.assertIsNotNone(err)
+        self.assertIn("--nemochonk-quant", err)
+
+        # import_catalog includes Maya-S, Maya-M, Maya-L and vision
+        with tempfile.TemporaryDirectory() as td:
+            rels = {row["rel"] for row in maya.import_catalog(Path(td))}
+        self.assertIn(f"{maya.NEMOCHONK}/Maya-S/NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf", rels)
+        self.assertIn(f"{maya.NEMOCHONK}/Maya-M/NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00001-of-00002.gguf", rels)
+        self.assertIn(f"{maya.NEMOCHONK}/Maya-L/NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00001-of-00002.gguf", rels)
+        self.assertIn(f"{maya.NEMOCHONK}/vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", rels)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 # Project Maya - nemochonk
 #
 # Build of maya-nemochonk, the NemoChonk (Mistral 5 Nano 95B-A7B Preview) engine (src/nemochonk). Modeled on
@@ -253,7 +254,7 @@ if(MAYA_NEMOCHONK)
     # Native SYCL SG=16 kernels (Xe2 XMX grouped MXFP4 MoE + portable FP32 FMA MXFP4 decode)
     if(EXISTS "${_nc_src}/gpu/nc_sycl_xmx.cpp")
       add_library(nc_sycl_xmx OBJECT EXCLUDE_FROM_ALL "${_nc_src}/gpu/nc_sycl_xmx.cpp")
-      target_include_directories(nc_sycl_xmx PUBLIC "${_nc_src}" "${_nc_src}/gpu")
+      target_include_directories(nc_sycl_xmx PUBLIC "${_nc_src}" "${_nc_src}/gpu" "${_nc_root}/third_party/ggml")
       target_link_libraries(nc_sycl_xmx PUBLIC maya_sycl_runtime nc_core)
       set_target_properties(nc_sycl_xmx PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
       if(MAYA_NC_SYCL_TARGETS)

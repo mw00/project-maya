@@ -468,6 +468,7 @@ class spec_decoder {
     logprob_out                     lp_;
     std::string                     buf_;
     draft_stats                     st_;
+    uint64_t                        stat_kept_ = 0, stat_offered_ = 0;
     uint64_t                        stat_rounds0_ = 0;
     double                          stat_draft0_ = 0.0, stat_verify0_ = 0.0;
     std::vector<float>              rows_;

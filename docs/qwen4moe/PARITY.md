@@ -21,7 +21,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
 - docs/SETTINGS.md: 787 rows of its setting tables name a setting (ds4 246, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 680 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (680).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 169, serve/server.py 20, serve/models.py 60.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 170, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 
@@ -527,7 +527,7 @@ maya.py's server command per family: the model flag, the missing-file check, the
 
 maya.py's setup per family: the family chosen, its title, set_up_<family>, the Intel gates in the setup, the model option - the qwen4moe family: choose_family (--model qwen4, --qwen4moe-quant, a folder or GGUF through tools/qwen4moe_detect.py), its title, set_up_qwen4moe's steps, the Intel gates and the model option
 
-- Branches: 36 in `maya.py:_set_up`, `maya.py:choose_model`, `maya.py:main`, `maya.py:model_option`, `maya.py:set_up_ds4`, `maya.py:set_up_ik2`, `maya.py:set_up_ling`, `maya.py:set_up_nemochonk`, `maya.py:set_up_qwen4moe`, `maya.py:set_up_qwen`, `maya.py:setup_title`
+- Branches: 37 in `maya.py:_set_up`, `maya.py:choose_model`, `maya.py:main`, `maya.py:model_option`, `maya.py:set_up_ds4`, `maya.py:set_up_ik2`, `maya.py:set_up_ling`, `maya.py:set_up_nemochonk`, `maya.py:set_up_qwen4moe`, `maya.py:set_up_qwen`, `maya.py:setup_title`
 
 ### layer-split
 
@@ -2649,6 +2649,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `set_up_qwen4moe` | `config_family(prev) != "qwen4moe" [family]` | qwen4moe | launcher-setup |
 | `maya.py` | `set_up_qwen4moe` | `config_family(prev) == "qwen4moe" [family]` | qwen4moe | launcher-setup |
 | `maya.py` | `set_up_nemochonk` | `config_family(prev) != "nemochonk" [family]` | - | launcher-setup |
+| `maya.py` | `set_up_nemochonk` | `config_family(c) == "nemochonk" and (c.get("installer") or {}).get("nemochonk_quant") == key [family]` | - | launcher-setup |
 | `maya.py` | `model_option` | `family == "glm" [family]` | maya | launcher-setup |
 | `maya.py` | `model_option` | `family == "qwen" [family]` | maya | launcher-setup |
 | `maya.py` | `model_option` | `family == "ik2" [family]` | ik2 | launcher-setup |

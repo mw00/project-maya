@@ -1943,7 +1943,11 @@ def choose_intel_model(a, prev: dict) -> str:
                      "yet; the experts that do not fit in VRAM are kept in RAM."))   # --model qwen4-... before that)
         picks.append(QWEN4)
     if any(map(nemochonk_published, NEMOCHONK_QUANTS)):
-        rows.append((NEMOCHONK_SHOWN, None, "On a discrete Arc card (Windows JIT / WSL2 AOT): lossless Maya-L (~60 GB), "
+        nc_sizes = ", ".join(
+            f"{Q.tier('nemochonk', k) or k} (~{nemochonk_entry(k)['download_gb']:.0f} GB)"
+            for k in NEMOCHONK_QUANTS if nemochonk_published(k)
+        )
+        rows.append((NEMOCHONK_SHOWN, None, f"On a discrete Arc card (Windows JIT / WSL2 AOT): {nc_sizes}, "
                      "3-tier VRAM/RAM/SSD offload, MTP drafting, one conversation at a time."))
         picks.append(NEMOCHONK)
     was = 1 if was_glm else (picks.index(NEMOCHONK) if config_family(prev) == "nemochonk" and NEMOCHONK in picks
@@ -3328,6 +3332,8 @@ def choose_family(a, prev: dict) -> str:
         return "hy4"
     if getattr(a, "qwen4moe_quant", None):             # (--qwen4moe-quant alone: Qwen4-35B-A3B's)
         return "qwen4moe"
+    if getattr(a, "nemochonk_quant", None):            # (--nemochonk-quant alone: NemoChonk's)
+        return "nemochonk"
     # a folder or GGUF holding a Qwen4 model goes to qwen4moe before the fallbacks below (plan 2.3); a Qwen3.8 one, and
     # anything else, as before
     fam = qwen4_family(getattr(a, "model_dir", None)) or qwen4_family(getattr(a, "gguf_dir", None))
@@ -5160,6 +5166,15 @@ def import_catalog(models: Path) -> list:
     h = tolerant(hy4_entry) if hy4_published(HY4_Q4) else None   # (Tencent's own Q4_K_M: its trunk, the same table)
     if h:
         entry(h["dir"], h["dir"], h)
+    for quant in NEMOCHONK_QUANTS:                     # (NemoChonk Maya-S / Maya-M / Maya-L)
+        m = tolerant(nemochonk_entry, quant) if nemochonk_published(quant) else None
+        if m:
+            base = f"{NEMOCHONK}/{m['folder']}" if m.get("folder") else NEMOCHONK
+            entry(base, base, m)
+    nc_v = tolerant(nemochonk_vision_model)
+    if nc_v:
+        vbase = f"{NEMOCHONK}/{nc_v['folder']}" if nc_v.get("folder") else NEMOCHONK
+        entry(vbase, vbase, nc_v)
     return cat
 
 
@@ -15964,9 +15979,10 @@ def nemochonk_entry(key: str = "maya-l") -> dict:
     files = q.get("files") or {}
     if not name or not files:
         fail(f"{NEMOCHONK_MANIFEST} lists no files for {Q.shown('nemochonk', key)}",
-             "pass --model nemochonk-maya-l or --model-dir <folder with the .gguf shards>")
+             "pass --model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l or --model-dir <folder with the .gguf shards>")
     return {"about": f"{Q.shown('nemochonk', key)}: Mistral 5 Nano Preview ({q.get('about') or 'GGUF'}); "
                      f"{man.get('license', 'Mistral 5 Ecosystem Open-Weight License')}",
+            "quant_about": q.get("about") or "GGUF",
             "format": "nemochonk-gguf", "repo": man.get("repo", ""), "revision": man.get("revision", ""),
             "folder": q.get("folder", man.get("folder", "")),
             "files": {k: int(v[0]) for k, v in files.items()}, "sha256": {k: str(v[1]) for k, v in files.items()},
@@ -16241,28 +16257,67 @@ def nemochonk_wsl_setup(a, models_root: Path, d: Path, key: str, inst: dict) -> 
     return models_root, d
 
 
+def choose_nemochonk_quant(a, prev: dict) -> str:
+    """--nemochonk-quant (--model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l), else asked: all published
+    NemoChonk sizes (Maya-L, Maya-M, Maya-S) with the one that fits this PC's VRAM and RAM recommended
+    (fit_recommendation).  With --model-dir and no quant named: inferred from local filenames, else the prior quant."""
+    if getattr(a, "nemochonk_quant", None):
+        return a.nemochonk_quant
+    keys = [k for k in NEMOCHONK_QUANTS if nemochonk_published(k)]
+    before = (prev.get("installer") or {}).get("nemochonk_quant")
+    if getattr(a, "model_dir", None):
+        gguf, _ = nemochonk_find_gguf_and_mmproj(Path(a.model_dir).expanduser().resolve())
+        if gguf is not None:
+            low = gguf.name.lower()
+            for k in ("maya-s", "maya-m", "maya-l"):
+                if k in low:
+                    return k
+        return before if before in NEMOCHONK_QUANTS else "maya-l"
+    if not keys:
+        return before if before in NEMOCHONK_QUANTS else "maya-l"
+    if len(keys) == 1:
+        return keys[0]
+    total, _ = mem_gb()
+    m = {k: nemochonk_entry(k) for k in keys}
+    rec = fit_recommendation({k: m[k]["memory_gb"] for k in keys}, setup_gpus(a), total)
+    order = sorted(keys, key=lambda k: (k != rec, -m[k]["memory_gb"]))
+    default = before if before in order else rec if rec in order else order[0]
+    rows = [(Q.shown("nemochonk", k, m[k]["download_gb"]), "recommended" if k == rec else None,
+             f"Maya's quant: {m[k]['quant_about']}; about {m[k]['memory_gb']:.0f} GB of VRAM and RAM together")
+            for k in order]
+    pick = choose(f"Which files of {NEMOCHONK_SHOWN}?",
+                  ["Project Maya's GGUF quants of Mistral 5 Nano Preview (all include built-in MTP):"],
+                  rows, order.index(default), a.yes or getattr(a, "check", False))
+    return order[pick]
+
+
 def set_up_nemochonk(a, prev: dict) -> Path | None:
     """NemoChonk-Nano-95B-A7B-Preview setup steps 1-8 (CUDA sm_70+, AMD HIP Halo/Mixed/XTX, Intel Arc SYCL)."""
     if config_family(prev) != "nemochonk":
         prev = {}
     inst = prev.get("installer") or {}
-    prev_args = [str(x) for x in (prev.get("args") or [])]
-    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "f16"
     a.gpus_before = prev.get("gpu")
 
     pc = check_pc(a, "nemochonk")                      # 1
     step(2, "your choices")                            # 2
-    key = getattr(a, "nemochonk_quant", None) or inst.get("nemochonk_quant") or "maya-l"
+    key = choose_nemochonk_quant(a, prev)
+    if inst.get("nemochonk_quant") and inst.get("nemochonk_quant") != key:
+        prev = next((c for c in map(read_json, configs()) if config_family(c) == "nemochonk" and
+                     (c.get("installer") or {}).get("nemochonk_quant") == key), {})
+        inst = prev.get("installer") or {}
+    prev_args = [str(x) for x in (prev.get("args") or [])]
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "f16"
     models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
                    Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
          Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
     models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
-    kv = "q8" if str(getattr(a, "kv", None) or prev_kv).lower() in ("q8", "q8_0", "int8") else "f16"
+    kv_given = getattr(a, "kv", None)
+    kv = "q8" if str(kv_given or "").lower() in ("q8", "q8_0", "int8") else "f16"
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
-    if ctx >= 131072 and not getattr(a, "kv", None) and prev_kv == "f16":
-        kv = "q8"                                      # (recommend q8 KV at >=128K to preserve VRAM expert slots)
+    if not kv_given and str(prev_kv).lower() in ("q8", "q8_0", "int8"):
+        ok("KV cache switched back from Q8 to F16 (pass --kv q8 to use Q8)")
     draft_given = getattr(a, "drafting", None)
     drafting = draft_given if draft_given in ("auto", "mtp", "off") else nemochonk_default_drafting(pc)
     ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache, drafting {drafting})")
@@ -16435,14 +16490,20 @@ def model_option(a) -> str | None:
             a.ling_quant = key
         return None
     if family == "nemochonk":
-        if key and not nemochonk_published(key) and not getattr(a, "model_dir", None):
+        given = getattr(a, "nemochonk_quant", None)
+        named_tier = any(t in a.model.strip().lower() for t in ("maya-s", "maya-m", "maya-l"))
+        tier_key = key if named_tier else None
+        if tier_key is not None and given and given != tier_key:
+            return (f"--model {a.model} is {Q.shown(family, tier_key)}, but --nemochonk-quant says {given}: give one of them")
+        pick_key = tier_key or given
+        if pick_key and not nemochonk_published(pick_key) and not getattr(a, "model_dir", None):
             avail = [Q.setup_id("nemochonk", k) for k in NEMOCHONK_QUANTS if nemochonk_published(k)]
-            return (f"--model {a.model}: {Q.shown(family, key)} is not available yet - one of "
+            return (f"--model {a.model}: {Q.shown(family, pick_key)} is not available yet - one of "
                     + ", ".join(avail) +
                     ", or a GGUF of your own with --model nemochonk --model-dir <folder>")
         a.model = NEMOCHONK
-        if key is not None:
-            a.nemochonk_quant = key
+        if pick_key is not None:
+            a.nemochonk_quant = pick_key
         return None
     if family == "deepseek" and key == Q.DS4_1214_MODEL_KEY:   # (DeepSeek-V4.1-Flash-1214 by its name: its own list)
         given = getattr(a, "ds4_quant", None)
@@ -16552,6 +16613,12 @@ def main() -> int:
                          "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "
                          "today takes --mmproj for the vision tower alone, so its server reads text only and nothing "
                          "is downloaded yet")
+    ap.add_argument("--nemochonk-quant", choices=list(NEMOCHONK_QUANTS),
+                    help=f"{NEMOCHONK_SHOWN}'s files (Mistral 5 Nano Preview, all with built-in MTP): "
+                         "maya-s = Maya-S (IQ2 experts + Q8_0 dense, ~39 GB), "
+                         "maya-m = Maya-M (IQ3_S experts + Q8_0 dense, ~46 GB), "
+                         "maya-l = Maya-L (lossless MXFP4 experts + BF16 dense, ~60 GB); "
+                         "the same as --model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l")
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "

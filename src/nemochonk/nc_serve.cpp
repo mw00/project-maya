@@ -1557,6 +1557,48 @@ struct serve_session::impl {
                " kv_cap=" + num(kv_cap_mib(be, opt), 3);
     }
 
+    // STAT's expert-tier keys for the Monitor UI (vram_hit, ram_fetch, disk, promo, vram_used/ram_used/gb).
+    std::string tier_stat(backend_counters & prev, int64_t & prev_gen, int64_t cur_gen,
+                          const backend_counters & base) const {
+        const backend_info & bi = be.info();
+        if (bi.experts_total == 0 || bi.name == "cpu") {
+            return {};
+        }
+        const backend_counters cur = be.counters();
+        const backend_memory   m   = be.memory();
+        uint64_t dh = cur.expert_hits     - prev.expert_hits;
+        uint64_t dl = cur.expert_lookups  - prev.expert_lookups;
+        uint64_t dr = cur.expert_ram_hits - prev.expert_ram_hits;
+        uint64_t ds = cur.expert_ssd_hits - prev.expert_ssd_hits;
+        uint64_t dp = cur.expert_promos   - prev.expert_promos;
+        int64_t  dg = cur_gen - prev_gen;
+        if (dl == 0) {
+            dh = cur.expert_hits     - base.expert_hits;
+            dl = cur.expert_lookups  - base.expert_lookups;
+            dr = cur.expert_ram_hits - base.expert_ram_hits;
+            ds = cur.expert_ssd_hits - base.expert_ssd_hits;
+            dp = cur.expert_promos   - base.expert_promos;
+            dg = cur_gen;
+        }
+        if (dl == 0 && cur.expert_lookups > 0) {
+            dh = cur.expert_hits;
+            dl = cur.expert_lookups;
+        }
+        prev     = cur;
+        prev_gen = cur_gen;
+        const double hit = (dl > 0) ? ((double) dh / (double) dl)
+                                    : (bi.experts_vram >= bi.experts_total ? 1.0 : 0.0);
+        const double denom = (double) std::max<int64_t>(1, dg);
+        const double gib   = (double) (1ull << 30);
+        return strf(" vram_hit=%s ram_fetch=%s disk=%s promo=%s vram_used=%llu ram_used=%llu vram_gb=%s ram_gb=%s disk_gb=%s",
+                    num(hit, 4).c_str(), num((double) dr / denom, 3).c_str(),
+                    num((double) ds / denom, 3).c_str(), num((double) dp / denom, 3).c_str(),
+                    (unsigned long long) bi.experts_vram, (unsigned long long) bi.experts_ram,
+                    num((double) m.experts_vram_bytes / gib, 2).c_str(),
+                    num((double) m.experts_ram_bytes / gib, 2).c_str(),
+                    num((double) m.experts_ssd_bytes / gib, 2).c_str());
+    }
+
     void say(const std::string & s) {
         log << s << '\n';
         log.flush();
@@ -1980,7 +2022,12 @@ struct serve_session::impl {
                             return st_on ? starts_mask(r, row) : row;
                         };
                     }
+                    const backend_counters stat_base = be.counters();
+                    backend_counters       stat_prev = stat_base;
+                    int64_t                stat_gen0 = 0;
+                    int64_t                stat_gen_cur = 0;
                     ds.wrote = [&](int32_t tok) {
+                        ++stat_gen_cur;
                         ++think_written;
                         if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
                             think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
@@ -1995,7 +2042,9 @@ struct serve_session::impl {
                             st_written.push_back(tok);
                         }
                     };
-                    ds.stat_extra = [&]() { return kv_stat(); };
+                    ds.stat_extra = [&]() {
+                        return tier_stat(stat_prev, stat_gen0, stat_gen_cur, stat_base) + kv_stat();
+                    };
                     // the conversation state follows what the sequence holds; its written-token points need the
                     // sequence at their own length, so no round holds past one of them but at its end
                     ds.sync_every = opt.snapshot_written;
@@ -2389,8 +2438,11 @@ struct serve_session::impl {
         }
         if (opt.stat_every > 0 && s.n_gen % opt.stat_every == 0) {
             const double ms = ms_between(s.t_dec, clk::now());
+            backend_counters prev_c = s.c0;
+            int64_t          prev_g = 0;
             b += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) s.n_gen * 1000.0 / ms : 0.0, 2).c_str(),
-                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + "\n";
+                      num(ms / (double) s.n_gen, 3).c_str()) +
+                 tier_stat(prev_c, prev_g, s.n_gen, s.c0) + kv_stat() + "\n";
         }
         emit(b);
         if (s.end_mask[(size_t) tok]) {
@@ -2675,6 +2727,9 @@ int serve_session::run() {
     }
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
+        s += l + "\n";
+    }
+    for (const std::string & l : P.be.vram_report(P.n_ctx)) {
         s += l + "\n";
     }
     s += serve_ready_line(P.be, P.opt) + "\n";

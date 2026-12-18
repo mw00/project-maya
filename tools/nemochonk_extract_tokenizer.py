@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 """Extract the NemoChonk Tekken tokenizer and chat template from its GGUF into a Maya tokenizer directory.
 
 The pack is what serve/server.py reads (vocab.json, merges.txt, token_type.json, tokenizer.json, chat_template.jinja).
