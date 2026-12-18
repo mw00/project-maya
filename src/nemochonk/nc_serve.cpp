@@ -575,6 +575,8 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
 // a picture is one token piece, exactly as before. A prompt with one carries every token's position, because the text
 // after a picture continues at the position the picture ended at (p0 + max(nx, ny)), not one past its last index -
 // mtmd's M-RoPE rule, nc_vision.h's vision_text_positions / vision_text_advance.
+using picture_signature = std::vector<std::pair<int64_t, uint64_t>>;  // (input offset, pixel digest)
+
 struct prompt_plan {
     struct piece {
         int64_t         at     = 0;  // the index in the prompt's ids of its first input
@@ -587,11 +589,28 @@ struct prompt_plan {
     std::vector<std::shared_ptr<const vision_output>> held;       // the pictures the pieces point into
     std::vector<std::vector<float>>                   spliced;    // spliced [IMG]/[IMG_BREAK]/[IMG_END] rows
     std::vector<int32_t>                              token_pos;  // every token's position (a picture was read)
-    std::string                                       signature;  // the pictures and where they sit ("" : none)
+    picture_signature                                 signature;
     int64_t                                           n = 0;
     // The position the first token of the answer takes (-1: linear, one past the sequence's last position).
     int32_t next_pos = -1;
     bool has_pictures() const { return !held.empty(); }
+
+    // A longer picture list is safe if all previous pixels and positions match, and
+    // token matching cannot reach inside the new picture. Kept states lack image keys.
+    bool needs_reread(const picture_signature & previous, const convo & cv,
+                      const std::vector<int32_t> & ids) const {
+        if (signature == previous) {
+            return false;
+        }
+        if (cv.kept() != 0 || signature.size() <= previous.size() ||
+            !std::equal(previous.begin(), previous.end(), signature.begin())) {
+            return true;
+        }
+        // The client may omit generated tokens. If an image starts inside the old
+        // reply, a differing ID forces convo::reach back to an earlier checkpoint.
+        const size_t start = (size_t) signature[previous.size()].first;
+        return start < cv.live().size() && cv.live()[start] == ids[start];
+    }
 };
 
 // A picture's bytes, as the key of the rows the tower made of it (a conversation sends its pictures with every turn).
@@ -1341,9 +1360,8 @@ struct serve_session::impl {
     std::map<std::string, cached_picture> pictures_;
     uint64_t                              pictures_bytes = 0;
     uint64_t                              picture_clock  = 0;
-    // The pictures the live conversation's state was read with: a prompt whose pictures differ (same ids, other
-    // pixels, or the same picture somewhere else) cannot go on from that state, so it is read from the start.
-    std::string                           last_picture_sig;
+    // Pixel digests and offsets for the last prompt on this sequence.
+    picture_signature                     last_picture_sig;
 
     // Several conversations (--parallel, 3.4): a slot per conversation, each with its own sequence (its own convo),
     // sampler, end set, logits and request. One thread drives them (the worker), a step each in turn.
@@ -1369,7 +1387,7 @@ struct serve_session::impl {
         std::vector<std::pair<int32_t, float>>  st_keep;
         std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
         prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
-        std::string                             picture_sig; // the pictures its state was read with
+        picture_signature                       picture_sig; // the pictures its state was read with
         bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
@@ -1707,7 +1725,6 @@ struct serve_session::impl {
         plan.token_pos.resize((size_t) plan.n);  // every input's t position (the text's are the tokens' positions)
         int64_t next   = 0;                      // the position the next input gets
         int64_t cursor = 0;
-        std::string sig;
         for (size_t i = 0; i < pics.size(); ++i) {
             const mmi1_picture & p = pics[i];
             if (p.start < cursor || p.start >= plan.n) {
@@ -1786,7 +1803,7 @@ struct serve_session::impl {
                 plan.pieces.push_back(prompt_plan::piece{p.start, rows, nullptr, out->embd.data(), nullptr});
             }
             plan.held.push_back(out);
-            sig += strf("%016llx@%lld;", (unsigned long long) picture_digest(p.image), (long long) next);
+            plan.signature.emplace_back(p.start, picture_digest(p.image));
             if (span_len > INT32_MAX - next) {
                 return strf("GENI: picture %zu does not fit the positions an answer has", i + 1);
             }
@@ -1796,7 +1813,6 @@ struct serve_session::impl {
         if (cursor < plan.n) {
             plan.pieces.push_back(prompt_plan::piece{cursor, plan.n - cursor, r.ids.data() + cursor, nullptr, nullptr});
         }
-        plan.signature = sig;
         plan.next_pos  = -1;  // NemoChonk is NoPE (linear sequence positions)
         return "";
     }
@@ -1872,11 +1888,8 @@ struct serve_session::impl {
                 ao.cvec   = cvec_on;
                 ao.ablate = ablate_on;
                 cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
-                // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
-                const bool pictures_differ = (plan.has_pictures() || !last_picture_sig.empty()) &&
-                                             plan.signature != last_picture_sig;
-                reused            = cv.prepare(r.ids, r.marks, ao.snap_at,
-                                               opt.no_reuse || r.cold || pictures_differ);
+                reused = cv.prepare(r.ids, r.marks, ao.snap_at,
+                                    opt.no_reuse || r.cold || plan.needs_reread(last_picture_sig, cv, r.ids));
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
                 const int32_t seq = cv.seq();
 
@@ -2277,9 +2290,8 @@ struct serve_session::impl {
         if (!s.prepared) {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
-            // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
-            const bool other = (s.plan.has_pictures() || !s.picture_sig.empty()) && s.plan.signature != s.picture_sig;
-            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
+            s.reused = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at,
+                                     opt.no_reuse || s.r.cold || s.plan.needs_reread(s.picture_sig, *s.cv, s.r.ids));
             s.prepared = true;
             s.picture_sig = s.plan.signature;
         }
