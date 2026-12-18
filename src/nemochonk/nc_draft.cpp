@@ -1218,6 +1218,8 @@ bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool 
                      num(ms / (double) n_gen_, 3).c_str());
         if (eff_window_ > 1) {  // the drafting of the interval since the last STAT
             const uint64_t r = st_.rounds_all();
+            buf_ += strf(" draft_acc=%llu draft_off=%llu", (unsigned long long) stat_kept_,
+                         (unsigned long long) stat_offered_);
             buf_ += strf(" draft_rounds=%llu draft_ms=%s verify_ms=%s", (unsigned long long) (r - stat_rounds0_),
                          num(st_.draft_ms - stat_draft0_, 3).c_str(), num(st_.verify_ms - stat_verify0_, 3).c_str());
             stat_rounds0_ = r;
@@ -1299,6 +1301,11 @@ void spec_decoder::flush_carry() {
 }
 
 const spec_decoder::plan & spec_decoder::prepare() {
+    // STAT can fire mid-verification, before the current token is counted. Report completed rounds only.
+    if (s_.stat_every > 0 && eff_window_ > 1) {
+        stat_kept_    = st_.kept_all();
+        stat_offered_ = st_.offered_all();
+    }
     plan_.input.clear();
     prop_.clear();
     src_              = draft_source::none;
@@ -2427,11 +2434,18 @@ int sampler_test(std::ostream & out, uint64_t seed, int64_t draws) {
             ds.prompt = prompt.data();
             ds.n_prompt = prompt.size();
             ds.max_new = 48;
-            ds.stat_every = 0;
+            ds.stat_every = 4;
             ds.draft.mtp = draft_on;
             ds.draft.lookup = draft_on;
             ds.draft.window = draft_on ? 4 : 1;
+            std::string expected;
+            bool live_ok = true, saw_stat = false;
             ds.emit = [&](const std::string & line) {
+                if (line.find("STAT ") != std::string::npos) {
+                    saw_stat = true;
+                    live_ok &= draft_on ? line.find(expected) != std::string::npos
+                                        : line.find(" draft_off=") == std::string::npos;
+                }
                 if (line.size() > 2 && line[0] == 'T' && line[1] == ' ') {
                     out_ids.push_back((int32_t) std::atoi(line.c_str() + 2));
                 }
@@ -2439,8 +2453,12 @@ int sampler_test(std::ostream & out, uint64_t seed, int64_t draws) {
             spec_decoder dec(ds);
             dec.begin(lg.data());
             while (!dec.done()) {
+                expected = strf(" draft_acc=%llu draft_off=%llu ", (unsigned long long) dec.stats().kept_all(),
+                                (unsigned long long) dec.stats().offered_all());
                 dec.round();
             }
+            report(saw_stat && live_ok, draft_on ? "STAT: cumulative drafts from completed rounds"
+                                                : "STAT: no draft counters on plain decode");
             dec.settle();
             if (st_out) {
                 *st_out = dec.stats();
