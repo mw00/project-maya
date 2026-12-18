@@ -9719,13 +9719,14 @@ class cuda_backend final : public backend {
                     run_mtp_batch(st, tokens, embd, d.ws.streams, T, false, nullptr, false);
                 }
             }
-            if (mixed_helper_) {
+            if (mixed_helper_ || embd != nullptr) {
                 cudaSetDevice(d.runtime);
                 NCCK(cudaStreamSynchronize(st0));
             }
-        } else if (mixed_helper_) {
+        } else if (mixed_helper_ || cur_di != 0 || embd != nullptr) {
+            const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
             cudaSetDevice(devs_[(size_t) cur_di].runtime);
-            NCCK(cudaStreamSynchronize(devs_[(size_t) cur_di].stream));
+            NCCK(cudaStreamSynchronize(cur_st));
         }
         if (mixed_helper_) {
             process_expert_hits_and_rebalance(T);
