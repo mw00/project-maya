@@ -358,6 +358,27 @@ bool Q4Metal::Impl::read_geometry(std::string& err) {
             g.eos.push_back((int32_t) gguf_get_val_u32(c, ek));
         }
     }
+    // the end set and the turn token, by the keys and by the tokens' text
+    g.eog = g.eos;
+    const int64_t tk = gguf_find_key(c, "tokenizer.ggml.eot_token_id");
+    if (tk >= 0 && gguf_get_kv_type(c, tk) == GGUF_TYPE_UINT32) g.eog.push_back((int32_t) gguf_get_val_u32(c, tk));
+    const int64_t vk = gguf_find_key(c, "tokenizer.ggml.tokens");
+    if (vk >= 0 && gguf_get_kv_type(c, vk) == GGUF_TYPE_ARRAY && gguf_get_arr_type(c, vk) == GGUF_TYPE_STRING) {
+        static const char* const ends[] = {"<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>",
+                                           "<|file_sep|>"};
+        const size_t n = gguf_get_arr_n(c, vk);
+        for (size_t i = 0; i < n; ++i) {
+            const char* s = gguf_get_arr_str(c, vk, i);
+            if (!s || s[0] != '<' || s[1] != '|') continue;
+            if (std::strcmp(s, "<|im_start|>") == 0) g.im_start = (int32_t) i;
+            for (const char* e : ends)
+                if (std::strcmp(s, e) == 0) g.eog.push_back((int32_t) i);
+        }
+    }
+    std::sort(g.eog.begin(), g.eog.end());
+    g.eog.erase(std::unique(g.eog.begin(), g.eog.end()), g.eog.end());
+    g.eog.erase(std::remove_if(g.eog.begin(), g.eog.end(), [&](int32_t t) { return t < 0 || t >= g.n_vocab; }),
+                g.eog.end());
     return true;
 }
 

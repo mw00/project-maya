@@ -121,8 +121,8 @@ target_link_libraries(maya-metal PRIVATE maya_metal)
 add_executable(maya-metal-mm3 src/metal/mm3_main.cpp)
 target_link_libraries(maya-metal-mm3 PRIVATE maya_metal)
 
-# Qwen4-35B-A3B (src/metal/q4_metal.cpp): text-only forward, CLI only (no serve protocol yet)
-add_executable(maya-metal-q4 src/metal/q4_main.cpp)
+# Qwen4-35B-A3B (src/metal/q4_metal.cpp): text-only forward; the CLI and the serve protocol (q4_serve.cpp)
+add_executable(maya-metal-q4 src/metal/q4_main.cpp src/metal/q4_serve.cpp)
 target_link_libraries(maya-metal-q4 PRIVATE maya_metal)
 
 if(MAYA_METAL_TESTS)
@@ -216,6 +216,18 @@ if(MAYA_METAL_TESTS)
                          FIXTURES_REQUIRED metal_q4_sparse)
     set_tests_properties(metal_q4_test_sparse_kvf16 PROPERTIES ENVIRONMENT MAYA_Q4_KV_F16=1
                          FIXTURES_REQUIRED metal_q4_sparse)
+    # the --serve protocol as serve/server.py drives it (tools/test_q4_serve.py; Python without numpy): the
+    # conversation cache's reuse against cold reads, seeded sampling, the thinking budget's closes, refused requests
+    foreach(_v sparse full conv)
+      add_test(NAME metal_q4_serve_test_${_v}
+               COMMAND ${MAYA_Q4_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_q4_serve.py
+                       $<TARGET_FILE:maya-metal-q4> ${_maya_q4_dir}/q4tiny-${_v}.gguf)
+      add_test(NAME metal_q4_serve_test_${_v}_cpu
+               COMMAND ${MAYA_Q4_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_q4_serve.py
+                       $<TARGET_FILE:maya-metal-q4> ${_maya_q4_dir}/q4tiny-${_v}.gguf --cpu)
+      set_tests_properties(metal_q4_serve_test_${_v} metal_q4_serve_test_${_v}_cpu
+                           PROPERTIES FIXTURES_REQUIRED metal_q4_${_v})
+    endforeach()
     # quantized weights: llama-quantize copies of wide (F32 source) and conv (BF16 source) against their dumps, 3 probe
     # rows each.  Registered only with -DMAYA_Q4_LLAMA_QUANTIZE=<llama-quantize built from the pinned llama.cpp>.
     # A dump applies to the manifest's bytes only, so cmake/metal_q4_quant.cmake compares the sha256 first and a file

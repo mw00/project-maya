@@ -32,7 +32,7 @@ float philox_uniform(uint64_t seed, uint64_t counter) {
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
 }
 
-int32_t pick(const std::vector<float>& logits, const Sampling& p, const std::vector<int32_t>& hist) {
+std::vector<float> adjusted(const std::vector<float>& logits, const Sampling& p, const std::vector<int32_t>& hist) {
     const int nv = (int) logits.size();
     std::vector<float> s(logits);
     for (const auto& [id, b] : p.bias) s[(size_t) id] += b;
@@ -55,6 +55,15 @@ int32_t pick(const std::vector<float>& logits, const Sampling& p, const std::vec
             s[(size_t) v] = l;
         }
     }
+    return s;
+}
+
+int32_t pick(const std::vector<float>& logits, const Sampling& p, const std::vector<int32_t>& hist) {
+    return pick_adjusted(adjusted(logits, p, hist), p);
+}
+
+int32_t pick_adjusted(const std::vector<float>& s, const Sampling& p) {
+    const int nv = (int) s.size();
     if (p.greedy || p.temperature <= 0.0f) {   // the argmax, ties to the lower id
         int best = 0;
         for (int v = 1; v < nv; ++v)

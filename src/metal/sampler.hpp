@@ -27,5 +27,9 @@ struct Sampling {
 float philox_uniform(uint64_t seed, uint64_t counter);
 // hist: the tokens the state was fed (the prompt, then what was written); the window is its last pen_n
 int32_t pick(const std::vector<float>& logits, const Sampling& p, const std::vector<int32_t>& hist);
+// pick() in its two steps: the row after the logit bias and the penalties (the row a request's logprobs are read
+// from), and the pick from such a row
+std::vector<float> adjusted(const std::vector<float>& logits, const Sampling& p, const std::vector<int32_t>& hist);
+int32_t pick_adjusted(const std::vector<float>& row, const Sampling& p);
 
 }  // namespace maya::metal

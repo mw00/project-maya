@@ -2,6 +2,8 @@
 //
 //   maya-metal-q4 --gguf MODEL.gguf --ids 1,2,3 [--n 64]      greedy continuation of token ids, with timings
 //   maya-metal-q4 --gguf MODEL.gguf --ids 1,2,3 --cpu         the same on ggml-cpu (the reference backend)
+//   maya-metal-q4 --serve --gguf MODEL.gguf [...]             the serve protocol (q4_serve.cpp), as serve/server.py
+//                                                             starts it: `exe --serve <the config's args>`
 // MODEL.gguf is the model's GGUF as published (part 1 of a split set names every part); --ple gives the n-gram
 // table as a file of its own.
 #include "q4_metal.hpp"
@@ -12,11 +14,17 @@
 #include <string>
 #include <vector>
 
+namespace maya::metal {
+int q4_serve(Q4Metal& model, const std::vector<std::string>& args);
+}
+
 namespace {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: maya-metal-q4 --gguf MODEL.gguf --ids 1,2,3 [--n N]\n"
+                 "usage: maya-metal-q4 --gguf MODEL.gguf [--serve | --ids 1,2,3 [--n N]]\n"
+                 "  --serve              the serve protocol on stdin and stdout (serve/server.py)\n"
+                 "  --eos ID,ID          with --serve: the ids an answer ends at (default: the vocabulary's)\n"
                  "  --ple FILE           the n-gram table as a file of its own\n"
                  "  --max-context N      tokens the KV cache holds (default 8192)\n"
                  "  --ubatch N           prompt tokens per slice (default 256)\n"
@@ -46,6 +54,8 @@ int main(int argc, char** argv) {
     int64_t max_ctx = 8192;
     std::vector<int32_t> ids;
     int n_gen = 64;
+    bool serve = false;
+    std::vector<std::string> rest;   // with --serve: the flags the serve loop reads, and the server's other ones
     maya::metal::Q4Options o;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -56,7 +66,12 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--gguf") gguf = next();
+        if (a == "--gguf" || a == "--model" || a == "-m") gguf = next();
+        else if (a == "--serve") serve = true;
+        else if (a == "--eos") {
+            rest.push_back(a);
+            rest.push_back(next());
+        }
         else if (a == "--ple") o.ple_path = next();
         else if (a == "--max-context") max_ctx = std::atoll(next());
         else if (a == "--ids") ids = parse_ids(next());
@@ -65,12 +80,17 @@ int main(int argc, char** argv) {
         else if (a == "--attn-chunk") o.attn_chunk = std::atoi(next());
         else if (a == "--kv-f16") o.kv_f16 = true;
         else if (a == "--cpu") o.use_gpu = false;
-        else {
+        else if (a == "-h" || a == "--help") {
             usage();
-            return a == "-h" || a == "--help" ? 0 : 2;
+            return 0;
+        } else if (serve) {
+            rest.push_back(a);   // a flag of another engine that the server's config carries
+        } else {
+            usage();
+            return 2;
         }
     }
-    if (gguf.empty() || ids.empty() || n_gen < 1) {
+    if (gguf.empty() || (!serve && (ids.empty() || n_gen < 1))) {
         usage();
         return 2;
     }
@@ -84,6 +104,7 @@ int main(int argc, char** argv) {
     }
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "maya-metal-q4: loaded in %.1f s: %s\n", load_s, model.describe().c_str());
+    if (serve) return maya::metal::q4_serve(model, rest);
 
     std::vector<float> logits;
     auto t1 = std::chrono::steady_clock::now();

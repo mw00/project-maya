@@ -518,8 +518,10 @@ bool Q4Metal::Impl::run_slice(const int32_t* tok, int T, bool all_rows, std::vec
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     st.gpu_seconds += dt;
     if (std::getenv("MAYA_METAL_PROFILE"))
-        std::fprintf(stderr, "slice T=%d nodes %d (cpu %d) tensors %zu/%zu %.1f ms\n", T, st.last_nodes,
-                     st.last_cpu_nodes, ggml_used_mem(ctx) / ggml_tensor_overhead(), nodes, dt * 1e3);
+        // (sched: the graph buffer the scheduler holds on the compute backend; it grows to the largest graph seen)
+        std::fprintf(stderr, "slice T=%d nodes %d (cpu %d) tensors %zu/%zu %.1f ms sched %.1f MiB\n", T, st.last_nodes,
+                     st.last_cpu_nodes, ggml_used_mem(ctx) / ggml_tensor_overhead(), nodes, dt * 1e3,
+                     (double) ggml_backend_sched_get_buffer_size(sched, gpu ? gpu : cpu) / 1048576.0);
     ggml_free(ctx);
     return true;
 }
@@ -593,8 +595,45 @@ bool Q4Metal::forward_all(const std::vector<int32_t>& tokens, std::vector<float>
 }
 
 int64_t Q4Metal::position() const { return p_->pos; }
+const std::vector<int32_t>& Q4Metal::tokens() const { return p_->toks; }
+
+size_t Q4Metal::snapshot_bytes() const {
+    size_t n = 0;
+    for (const Q4LayerState& s : p_->ls)
+        for (ggml_tensor* t : {s.conv, s.ssm, s.ple})
+            if (t) n += ggml_nbytes(t);
+    return n;
+}
+
+void Q4Metal::snapshot_save(Q4Snapshot& snap) const {
+    snap.pos = p_->pos;
+    snap.data.resize(snapshot_bytes());
+    size_t at = 0;
+    for (const Q4LayerState& s : p_->ls)
+        for (ggml_tensor* t : {s.conv, s.ssm, s.ple})
+            if (t) {
+                ggml_backend_tensor_get(t, snap.data.data() + at, 0, ggml_nbytes(t));
+                at += ggml_nbytes(t);
+            }
+}
+
+bool Q4Metal::snapshot_restore(const Q4Snapshot& snap) {
+    Impl& m = *p_;
+    if (snap.pos < 0 || snap.pos > (int64_t) m.toks.size() || snap.data.size() != snapshot_bytes()) return false;
+    size_t at = 0;
+    for (Q4LayerState& s : m.ls)
+        for (ggml_tensor* t : {s.conv, s.ssm, s.ple})
+            if (t) {
+                ggml_backend_tensor_set(t, snap.data.data() + at, 0, ggml_nbytes(t));
+                at += ggml_nbytes(t);
+            }
+    m.pos = snap.pos;
+    m.toks.resize((size_t) snap.pos);
+    return true;
+}
 int64_t Q4Metal::max_context() const { return p_->n_ctx; }
 int Q4Metal::ubatch() const { return p_->o.n_ubatch; }
+bool Q4Metal::kv_f16() const { return p_->o.kv_f16; }
 const Q4Geometry& Q4Metal::geometry() const { return p_->g; }
 const Q4Stats& Q4Metal::stats() const { return p_->st; }
 
