@@ -24,6 +24,9 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
     seq = __shfl_sync(0xffffffffu, seq, 0);
     if (heat && lane < K) atomicAdd(heat + key0 + top[lane], 1u);
     int n_fetch = 0, n_tier = 0, n_stage = 0;
+    float wsum = 0.0f;
+    if (st.skip_on && st.skip_wt)
+        for (int i = 0; i < K; ++i) wsum += st.skip_wt[i];
     for (int i = 0; i < K; ++i) {
         if (blob[i]) {   // in the tier
             ++n_tier;
@@ -31,7 +34,11 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
         }
         const int key = key0 + top[i];
         int found = -1;
-        for (int b = 0; b < st.n; b += 32) {
+        if (st.where) {   // (the hint first: one read where it holds, the scan where it does not)
+            const int h = st.where[key];
+            if (h >= 0 && h < st.n && st.tag[h] == key) found = h;
+        }
+        for (int b = 0; found < 0 && b < st.n; b += 32) {
             const int s = b + lane;
             const unsigned m = __ballot_sync(0xffffffffu, s < st.n && st.tag[s] == key);
             if (m) {
@@ -39,22 +46,70 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
                 break;
             }
         }
+        if (st.lru == 2 && lane == 0) {   // (LFU: this key's decayed count, one pick more)
+            const uint32_t ls = st.lfu_seq[key];
+            st.lfu_score[key] = st.lfu_score[key] * __expf(st.lfu_decay * (float) (seq - ls)) + 1.0f;
+            st.lfu_seq[key] = seq;
+        }
+        int lru_s = -1;
+        if (found < 0 && st.lru == 2) {   // (the slot whose key counts least now, not used this visit)
+            float best = 3.0e38f;
+            int bs = -1;
+            for (int s = lane; s < st.n; s += 32) {
+                if (st.used[s] == seq) continue;
+                const int tk = st.tag[s];
+                const float v = tk < 0 ? -1.0f : st.lfu_score[tk] * __expf(st.lfu_decay * (float) (seq - st.lfu_seq[tk]));
+                if (bs < 0 || v < best) best = v, bs = s;
+            }
+            for (int o = 16; o; o >>= 1) {
+                const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+                const int os = __shfl_xor_sync(0xffffffffu, bs, o);
+                if (os >= 0 && (bs < 0 || ob < best || (ob == best && os < bs))) best = ob, bs = os;
+            }
+            lru_s = bs;
+        } else if (found < 0 && st.lru) {   // (the least recently used slot this visit does not use: the whole warp)
+            uint32_t best = 0xffffffffu;
+            int bs = -1;
+            for (int s = lane; s < st.n; s += 32) {
+                const uint32_t u = st.used[s];
+                if (u != seq && (bs < 0 || u < best)) best = u, bs = s;
+            }
+            for (int o = 16; o; o >>= 1) {
+                const uint32_t ob = __shfl_xor_sync(0xffffffffu, best, o);
+                const int os = __shfl_xor_sync(0xffffffffu, bs, o);
+                if (os >= 0 && (bs < 0 || ob < best || (ob == best && os < bs))) best = ob, bs = os;
+            }
+            lru_s = bs;
+        }
+        if (found < 0 && st.skip_on && st.skip_wt && st.skip_wt[i] <= st.skip_frac * wsum) {   // (the cold tail)
+            for (int c = lane; c < st.skip_C; c += 32) st.skip_y[(size_t) i * st.skip_C + c] = 0.0f;
+            __syncwarp();
+            if (lane == 0) st.skip_wt[i] = 0.0f, blob[i] = nullptr;
+            __syncwarp();
+            continue;
+        }
         if (lane == 0) {
             if (found >= 0) {   // still in staging from an earlier visit
                 st.used[found] = seq;
-                blob[i] = st.data + (size_t) found * st.sb;
+                if (st.where) st.where[key] = found;
+                blob[i] = stage_ptr(st, found);
                 ++n_stage;
             } else {            // the clock's next slot this visit does not use (st.n >= K: there is one)
                 int h = *st.hand, s = h;
+                if (lru_s >= 0) {
+                    s = lru_s;
+                } else {
                 for (int t = 0; t < st.n; ++t) {
                     s = h;
                     h = h + 1 == st.n ? 0 : h + 1;
                     if (st.used[s] != seq) break;
                 }
+                }
                 *st.hand = h;
+                if (st.where) st.where[key] = s;
                 st.tag[s] = key;
                 st.used[s] = seq;
-                uint8_t* dst = st.data + (size_t) s * st.sb;
+                uint8_t* dst = stage_ptr(st, s);
                 blob[i] = dst;
                 fl->src[n_fetch] = off_src(host, hstride, top[i]);
                 fl->dst[n_fetch] = dst;
@@ -62,6 +117,17 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
             }
         }
         __syncwarp();
+    }
+    if (st.res) {   // (the picks apart: the ones the copy list brings in, the others - as off_split_picks)
+        __syncwarp();   // (lane 0's list and tables written)
+        const int nf = __shfl_sync(0xffffffffu, n_fetch, 0);
+        if (lane < K) {
+        const uint8_t* b = blob[lane];
+        bool m = false;
+        for (int j = 0; j < nf; ++j) m = m || fl->dst[j] == b;
+        st.res[lane] = m ? nullptr : b;
+        st.miss[lane] = m ? b : nullptr;
+        }
     }
     if (lane == 0) {
         fl->n = n_fetch;
@@ -109,7 +175,7 @@ __global__ void off_fetch_plan_win_kernel(const uint8_t** blob, const int* __res
         if (lane == 0) {
             if (found >= 0) {
                 st.used[found] = seq;
-                blob[g] = st.data + (size_t) found * st.sb;
+                blob[g] = stage_ptr(st, found);
                 n_stage += ng;
             } else {
                 int h = *st.hand, s = h;
@@ -121,7 +187,7 @@ __global__ void off_fetch_plan_win_kernel(const uint8_t** blob, const int* __res
                 *st.hand = h;
                 st.tag[s] = key;
                 st.used[s] = seq;
-                uint8_t* dst = st.data + (size_t) s * st.sb;
+                uint8_t* dst = stage_ptr(st, s);
                 blob[g] = dst;
                 if (n_fetch < n_fl * kOffMaxK) {
                     fl[n_fetch / kOffMaxK].src[n_fetch % kOffMaxK] = off_src(host, hstride, e);
@@ -189,7 +255,7 @@ __global__ void off_hfetch_plan_kernel(const uint8_t** blob, const int* __restri
         if (lane == 0) {
             if (found >= 0) {
                 st.used[found] = seq;
-                const uint8_t* p = st.data + (size_t) found * st.sb;
+                const uint8_t* p = stage_ptr(st, found);
                 blob[i] = p;
                 held[i] = p;
                 got[i] = nullptr;
@@ -204,7 +270,7 @@ __global__ void off_hfetch_plan_kernel(const uint8_t** blob, const int* __restri
                 *st.hand = h;
                 st.tag[s] = key;
                 st.used[s] = seq;
-                uint8_t* dst = st.data + (size_t) s * st.sb;
+                uint8_t* dst = stage_ptr(st, s);
                 blob[i] = dst;
                 held[i] = nullptr;
                 got[i] = dst;
@@ -286,11 +352,11 @@ __global__ void off_peer_plan_kernel(const uint8_t** blob, const int* __restrict
         if (lane == 0) {
             if (f >= 0) {
                 st.used[f] = seq;
-                blob[i] = st.data + (size_t) f * st.sb;
+                blob[i] = stage_ptr(st, f);
                 ++n_stage;
             } else {
                 const int s = stage_take(st, key0 + top[i], seq);
-                uint8_t* dst = st.data + (size_t) s * st.sb;
+                uint8_t* dst = stage_ptr(st, s);
                 blob[i] = dst;
                 fl->src[n_fetch] = off_src(host, hstride, top[i]);
                 fl->dst[n_fetch] = dst;
@@ -348,10 +414,10 @@ __global__ void off_part_plan_kernel(const uint8_t** blob, const int* __restrict
             } else {
                 s = stage_take(st, key0 + top[i], seq);
                 fl->src[n_fetch] = off_src(host, hstride, top[i]);
-                fl->dst[n_fetch] = st.data + (size_t) s * st.sb;
+                fl->dst[n_fetch] = stage_ptr(st, s);
                 ++n_fetch;
             }
-            pblob[i] = st.data + (size_t) s * st.sb;
+            pblob[i] = stage_ptr(st, s);
             blob[i] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere, ik2_kernels.cuh)
         }
         __syncwarp();
@@ -403,11 +469,11 @@ __global__ void off_part_plan_win_kernel(const uint8_t** blob, const int* __rest
                 s = stage_take(st, key0 + e, seq);
                 if (n_fetch < n_fl * kOffMaxK) {
                     fl[n_fetch / kOffMaxK].src[n_fetch % kOffMaxK] = off_src(host, hstride, e);
-                    fl[n_fetch / kOffMaxK].dst[n_fetch % kOffMaxK] = st.data + (size_t) s * st.sb;
+                    fl[n_fetch / kOffMaxK].dst[n_fetch % kOffMaxK] = stage_ptr(st, s);
                 }
                 ++n_fetch;
             }
-            pblob[g] = st.data + (size_t) s * st.sb;
+            pblob[g] = stage_ptr(st, s);
             blob[g] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere)
         }
         __syncwarp();
@@ -552,7 +618,7 @@ __global__ void off_ahead_plan_kernel(const uint8_t* const* tab, const uint8_t* 
                 st.tag[s] = key0 + e;
                 st.used[s] = nxt;
                 fl->src[n_fetch] = off_src(host, hstride, e);
-                fl->dst[n_fetch] = st.data + (size_t) s * st.sb;
+                fl->dst[n_fetch] = stage_ptr(st, s);
                 ++n_fetch;
             }
         }
@@ -586,7 +652,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         }
         const int f = stage_find(st, key0 + top[i]);
         if (f >= 0) {    // in staging from an earlier visit
-            if (lane == 0) st.used[f] = seq, blob[i] = st.data + (size_t) f * st.sb;
+            if (lane == 0) st.used[f] = seq, blob[i] = stage_ptr(st, f);
             ++n_gpu, ++n_stage;
         } else {
             miss[nm++] = i;
@@ -615,7 +681,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         for (int m = 0; m < nm - n_cpu; ++m) {
             const int i = miss[m];
             const int s = stage_take(st, key0 + top[i], seq);
-            uint8_t* dst = st.data + (size_t) s * st.sb;
+            uint8_t* dst = stage_ptr(st, s);
             blob[i] = dst;
             fl->src[n_fetch] = off_src(host, hstride, top[i]);
             fl->dst[n_fetch] = dst;
@@ -829,6 +895,98 @@ void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int 
     MAYA_LAUNCH(1, 32, s, off_fetch_plan_win_kernel)(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, heat);
 }
 
+// a visit's picks apart (the offload path's overlap): res[i] = blob[i] where the plan found it in VRAM, miss[i] where
+// the plan's copy list brings it in (the other null) - one warp
+__global__ void off_split_picks_kernel(const uint8_t* const* blob, int K, const OffFetch* __restrict__ fl,
+                                       const uint8_t** res, const uint8_t** miss) {
+    const int i = threadIdx.x;
+    if (i >= K) return;
+    const uint8_t* b = blob[i];
+    bool m = false;
+    for (int j = 0; j < fl->n; ++j) m = m || fl->dst[j] == b;
+    res[i] = m ? nullptr : b;
+    miss[i] = m ? b : nullptr;
+}
+void off_split_picks(const uint8_t* const* blob, int K, const OffFetch* fl, const uint8_t** res, const uint8_t** miss,
+                     cudaStream_t s) {
+    MAYA_LAUNCH(1, 32, s, off_split_picks_kernel)(blob, K, fl, res, miss);
+}
+__global__ void x3lane_give_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int layer, OffFetch* fl,
+                                   OffStage st, const float* __restrict__ sg, const float* __restrict__ su,
+                                   const float* __restrict__ x, int C, X3LaneMail* mail, X3LaneDev* dev, int max_n) {
+    __shared__ int n_sh, picks[kX3LaneMax];
+    const int lane = threadIdx.x;
+    if (lane == 0) {
+        int n = 0;
+        for (int i = 0; i < K && n < max_n; ++i) {
+            const uint8_t* b = blob[i];
+            if (!b) continue;
+            for (int j = 0; j < fl->n; ++j)
+                if (fl->dst[j] == b) {   // (a planned copy: the CPU's instead)
+                    const int last = fl->n - 1;
+                    fl->src[j] = fl->src[last], fl->dst[j] = fl->dst[last];
+                    fl->n = last;
+                    for (int q = 0; q < st.n; ++q)
+                        if (stage_ptr(st, q) == b) {
+                            st.tag[q] = -1;
+                            break;
+                        }
+                    blob[i] = nullptr;
+                    picks[n++] = i;
+                    break;
+                }
+        }
+        n_sh = n;
+    }
+    __syncthreads();
+    const int n = n_sh;
+    if (n == 0) {
+        if (lane == 0) dev->pending = 0u;
+        return;
+    }
+    for (int c = lane; c < C; c += blockDim.x) mail->x[c] = x[c];
+    if (lane == 0) {
+        mail->n = n, mail->layer = layer;
+        for (int j = 0; j < n; ++j) {
+            const int i = picks[j];
+            mail->pick[j] = i, mail->expert[j] = top[i], mail->sg[j] = sg[i], mail->su[j] = su[i];
+        }
+        __threadfence_system();
+        const uint32_t seq = ++dev->seq;
+        mail->job = seq;
+        __threadfence_system();
+        dev->pending = seq;
+    }
+}
+__global__ void x3lane_take_kernel(X3LaneMail* mail, X3LaneDev* dev, float* y, int C) {
+    __shared__ uint32_t want;
+    if (threadIdx.x == 0) {
+        want = dev->pending;
+        if (want) {
+#if defined(MAYA_USE_HIP)
+            while (mail->done != want) {}
+#else
+            while (mail->done != want) __nanosleep(500);
+#endif
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+    if (!want) return;
+    const int n = mail->n;
+    for (int j = 0; j < n; ++j) {
+        const int i = mail->pick[j];
+        for (int c = threadIdx.x; c < C; c += blockDim.x) y[(size_t) i * C + c] = ((volatile float*) mail->y[j])[c];
+    }
+}
+void x3lane_give(const uint8_t** blob, const int* top, int K, int layer, OffFetch* fl, OffStage st, const float* sg,
+                 const float* su, const float* x, int C, X3LaneMail* mail, X3LaneDev* dev, int max_n, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, x3lane_give_kernel)(blob, top, K, layer, fl, st, sg, su, x, C, mail, dev,
+                                              max_n < kX3LaneMax ? max_n : kX3LaneMax);
+}
+void x3lane_take(X3LaneMail* mail, X3LaneDev* dev, float* y, int C, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, x3lane_take_kernel)(mail, dev, y, C);
+}
 void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s) {
     MAYA_LAUNCH(blocks, 256, s, off_fetch_copy_kernel)(fl, bytes / 16);
 }

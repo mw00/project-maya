@@ -30,8 +30,31 @@ struct OffStage {
     int* tag = nullptr;
     uint32_t* used = nullptr;
     int* hand = nullptr;
+    int* where = nullptr;   // key -> its slot when this plan last put or found it there (a hint: checked against tag)
+    float* lfu_score = nullptr;   // lru 2: each key's decayed pick count (score, as of lfu_seq[key])
+    uint32_t* lfu_seq = nullptr;
+    float lfu_decay = 0.0f;       // ln of the decay a visit (0.95 a token over its visits)
+    // the cold tail-skip (IK2_TAIL_SKIP, lossy, off: 0): a pick the plan would copy in whose weight is at most
+    // skip_frac of the visit's sum is dropped instead - its weight 0, its output row 0 - when skip_on
+    float* skip_wt = nullptr;
+    float* skip_y = nullptr;
+    int skip_C = 0;
+    float skip_frac = 0.0f;
+    int skip_on = 0;
+    // the lent slots (IK2_LEND adaptive, EXL3): slots n_base .. n - 1 sit in the K / V cache's unused rows, at ext[s -
+    // n_base] (device); a slot no row lends now is dead - used ~0u, tag -1 - so neither a lookup nor the LRU takes it
+    int n_base = 0;
+    uint8_t** ext = nullptr;
+    // off_fetch_plan_kernel also writes the visit's picks apart (off_split_picks' arrays) where these are set
+    const uint8_t** res = nullptr;
+    const uint8_t** miss = nullptr;
+    int lru = 0;   // 1: a miss takes the least recently used slot (used[]: the visit it was last read in), not the clock's
 };
 
+/// slot s's bytes (a lent slot's through ext)
+__host__ __device__ inline uint8_t* stage_ptr(const OffStage& st, int s) {
+    return st.ext != nullptr && s >= st.n_base ? st.ext[s - st.n_base] : st.data + (size_t) s * st.sb;
+}
 /// What one visit copies: the plan writes it, the copy reads it (device memory).
 struct OffFetch {
     int n;
@@ -182,6 +205,32 @@ void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int 
 /// The listed copies (an expert's `bytes` each, bytes % 16 == 0), host-mapped memory to VRAM, 16 bytes a thread at
 /// a time; blocks: the grid.
 void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s);
+/// The EXL3 CPU lane (maya-ik2, IK2_X3_LANE): a visit's missed picks the CPU computes instead of their copies.  Host
+/// memory the GPU maps: the GPU writes a job (x3lane_give), a host thread answers it (rows in y, done = job).
+constexpr int kX3LaneMax = 4;
+struct X3LaneMail {
+    volatile uint32_t job;    // the job's number (written last)
+    volatile uint32_t done;   // the number of the job answered
+    int n, layer;
+    int pick[kX3LaneMax], expert[kX3LaneMax];
+    float sg[kX3LaneMax], su[kX3LaneMax];
+    float x[4096];
+    float y[kX3LaneMax][4096];
+};
+struct X3LaneDev {   // device memory: the jobs' count and the visit's job (0: none)
+    uint32_t seq;
+    uint32_t pending;
+};
+/// up to max_n of the visit's planned copies (fl) taken off the list for the CPU: their picks' blobs null, their
+/// staging slots freed (tag -1), the job written into mail (x: the token's C inputs; sg / su: the picks' scales)
+void x3lane_give(const uint8_t** blob, const int* top, int K, int layer, OffFetch* fl, OffStage st, const float* sg,
+                 const float* su, const float* x, int C, X3LaneMail* mail, X3LaneDev* dev, int max_n, cudaStream_t s);
+/// the job's rows (if the visit gave one) into y [pick][C] once the host answered it
+void x3lane_take(X3LaneMail* mail, X3LaneDev* dev, float* y, int C, cudaStream_t s);
+/// a visit's K picks after off_fetch_plan: res[i] the ones in VRAM (the tier or staging), miss[i] the ones fl copies
+/// in (the other null) - so the resident picks' experts can run while the copies do
+void off_split_picks(const uint8_t* const* blob, int K, const OffFetch* fl, const uint8_t** res, const uint8_t** miss,
+                     cudaStream_t s);
 #ifdef MAYA_USE_SYCL
 /// Intel, the host's copies (IK2_HFETCH): after off_fetch_plan, a visit's picks in two lists - held [K] the picks whose
 /// expert is in VRAM already (the fetched ones null: the experts' kernels skip them), got [K] the fetched ones alone -

@@ -21,6 +21,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
+#if defined(MAYA_IK2_EXL3)
+#include "maya/kernels/exl3.hpp"   // (EXL3 experts: the trellis decode kernels)
+#endif
 
 namespace ik2::k {
 namespace {
@@ -389,6 +393,58 @@ __device__ __forceinline__ void rms_fp8_warp(const float* src, uint8_t* dst8, in
     for (int d = lane; d < D; d += 32) dst8[d] = f32_to_e4m3fn(src[d] * rs);
 }
 
+// ---- the int8 K / V cache (IK2_KV=i8): a 1-byte cache as FP8's, each 64 values of a row int8 codes times one FP16
+// scale (max |x| / 127) - the scales below the cache's base, group i (byte offset / 64 from the base) at base[-1 - i]
+// as FP16, so a kernel finds a value's scale from the base alone.  The values stored are FP8's (K times k_scale, V
+// times v_scale), so every reader's own inverse factors stay.
+bool g_kv_i8 = false;
+__device__ __forceinline__ float i8_scale(const void* base, size_t byte_off) {
+    return __half2float(*(((const __half*) base) - 1 - (byte_off >> 6)));
+}
+// 4 int8 codes -> 2 half2 (bytes 0,1 / 2,3): 0x64xx (1024 + code + 128) - 1152, exact
+__device__ __forceinline__ void i8x4_h4(uint32_t w, __half2& lo, __half2& hi) {
+    const uint32_t t = w ^ 0x80808080u;
+    const uint32_t a = __byte_perm(t, 0x64646464u, 0x4140u), b = __byte_perm(t, 0x64646464u, 0x4342u);
+    const __half2 k1152 = __half2half2(__ushort_as_half(0x6480));
+    lo = __hsub2(*reinterpret_cast<const __half2*>(&a), k1152);
+    hi = __hsub2(*reinterpret_cast<const __half2*>(&b), k1152);
+}
+__device__ __forceinline__ uint32_t h2_u32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
+// a warp's row of D = 128 values (x times f) into int8 codes and the two groups' scales
+__device__ __forceinline__ void store_i8_row(float4 xv, float f, int8_t* dst, const int8_t* base) {
+    const int lane = threadIdx.x & 31;
+    float v[4] = {xv.x * f, xv.y * f, xv.z * f, xv.w * f};
+    float a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int o = 8; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));   // (the half-warp: 64 values)
+    const __half sh = __float2half_rn(a / 127.0f);
+    const float sc = __half2float(sh), inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    uint32_t w = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int q = max(-127, min(127, __float2int_rn(v[i] * inv)));
+        w |= (uint32_t) (uint8_t) (int8_t) q << (8 * i);
+    }
+    ((uint32_t*) dst)[lane] = w;
+    if ((lane & 15) == 0) {
+        const size_t gi = (size_t) (dst - base + lane * 4) >> 6;
+        *(((__half*) base) - 1 - gi) = sh;
+    }
+}
+__device__ __forceinline__ void store_k_i8(const float* kp, int8_t* kdst, const int8_t* base, float th, float k_scale) {
+    const int lane = threadIdx.x & 31;
+    const float4 xv = ((const float4*) kp)[lane];
+    const float nrm = sqrtf(wsum(xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w));
+    store_i8_row(xv, fminf(1.0f, th / (nrm + 1e-6f)) * k_scale, kdst, base);
+}
+__device__ __forceinline__ void store_v_i8(const float* vp, int8_t* vdst, const int8_t* base, int D, float eps,
+                                           float v_scale) {
+    const int lane = threadIdx.x & 31;
+    const float4 xv = ((const float4*) vp)[lane];
+    const float rs = rsqrtf(wsum(xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w) / (float) D + eps) * v_scale;
+    store_i8_row(xv, rs, vdst, base);
+}
+
 __device__ __forceinline__ void store_k_warp(const float* kp, uint16_t* kdst, int D, float qk_clip, float) {
     l2clip_warp(kp, nullptr, nullptr, kdst, D, qk_clip, 1.0f);
 }
@@ -440,13 +496,15 @@ __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const floa
         const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
         const float* kp = k_in + ((size_t) t * KVh + kv) * D;
         KV* kdst = kc + ((size_t) slot * KVh + kv) * D;
-        store_k_warp(kp, kdst, D, qk_clip, k_scale);
+        if constexpr (std::is_same_v<KV, int8_t>) store_k_i8(kp, kdst, kc, qk_clip, k_scale);
+        else store_k_warp(kp, kdst, D, qk_clip, k_scale);
     } else if (rem < H + 2 * KVh) {
         const int kv = rem - H - KVh;
         const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
         const float* vp = v_in + ((size_t) t * KVh + kv) * D;
         KV* vdst = vc + ((size_t) slot * KVh + kv) * D;
-        store_v_warp(vp, vdst, D, eps, v_scale);
+        if constexpr (std::is_same_v<KV, int8_t>) store_v_i8(vp, vdst, vc, D, eps, v_scale);
+        else store_v_warp(vp, vdst, D, eps, v_scale);
     } else {
         const int h = rem - H - 2 * KVh;
         float* rp = r + (size_t) t * r_ld + (size_t) h * d_rel;
@@ -1708,6 +1766,7 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict
                        int window, int n_split, float* __restrict__ o_part_0, float2* __restrict__ ml_part_0,
                        int blk0, int tok_q = 0, int tok_r = 0, size_t tok_part = 0, int share_T = 0) {
     constexpr bool F8 = sizeof(KVT) == 1;
+    constexpr bool I8 = std::is_same_v<KVT, int8_t>;
     // (share_T: the window's tokens, where attn_decode_mma_win_kernel is launched beside this one - it takes the
     //  windows whose tokens' warps have the same steps, this one the others)
     if (share_T && wa_shared(pos_d[0], share_T, n_split * kWaNW)) return;
@@ -1776,7 +1835,15 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict
                 }
 #pragma unroll
                 for (int kk = 0; kk < kFaD / 16; ++kk) {
-                    if constexpr (S8) {
+                    if constexpr (I8) {   // (int8: the codes times their group's scale)
+                        const size_t o0 = (size_t) (p0 - kc) + kk * 16, o1 = (size_t) (p1 - kc) + kk * 16;
+                        const __half2 s0 = __float2half2_rn(i8_scale(kc, o0)), s1 = __float2half2_rn(i8_scale(kc, o1));
+                        __half2 l0, h0, l1, h1;
+                        i8x4_h4(w0[kk], l0, h0);
+                        i8x4_h4(w1[kk], l1, h1);
+                        ka[kk][0] = h2_u32(__hmul2(l0, s0)), ka[kk][2] = h2_u32(__hmul2(h0, s0));
+                        ka[kk][1] = h2_u32(__hmul2(l1, s1)), ka[kk][3] = h2_u32(__hmul2(h1, s1));
+                    } else if constexpr (S8) {
                         e4m3x4_h4_s8(w0[kk], ka[kk][0], ka[kk][2]);
                         e4m3x4_h4_s8(w1[kk], ka[kk][1], ka[kk][3]);
                     } else {
@@ -1859,9 +1926,30 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict
                 const uint4 r8 = __ldg((const uint4*) v8), r9 = __ldg((const uint4*) v9);
                 const uint32_t x0[4] = {r0.x, r0.y, r0.z, r0.w}, x1[4] = {r1.x, r1.y, r1.z, r1.w};
                 const uint32_t x8[4] = {r8.x, r8.y, r8.z, r8.w}, x9[4] = {r9.x, r9.y, r9.z, r9.w};
+                __half2 sv01, sv89;   // (int8: the four keys' scales, paired as the A rows take them)
+                if constexpr (I8) {
+                    sv01 = __halves2half2(__float2half_rn(i8_scale(vc, (size_t) (v0 - vc))),
+                                          __float2half_rn(i8_scale(vc, (size_t) (v1 - vc))));
+                    sv89 = __halves2half2(__float2half_rn(i8_scale(vc, (size_t) (v8 - vc))),
+                                          __float2half_rn(i8_scale(vc, (size_t) (v9 - vc))));
+                }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {   // (four bytes: two dims of two keys)
                     uint32_t a[4];
+                    if constexpr (I8) {
+                        __half2 l0, h0, l8, h8;
+                        i8x4_h4(__byte_perm(x0[i], x1[i], 0x5140u), l0, h0);
+                        i8x4_h4(__byte_perm(x8[i], x9[i], 0x5140u), l8, h8);
+                        a[0] = h2_u32(__hmul2(l0, sv01)), a[1] = h2_u32(__hmul2(h0, sv01));
+                        a[2] = h2_u32(__hmul2(l8, sv89)), a[3] = h2_u32(__hmul2(h8, sv89));
+                        mma16816(o[2 * i], a, pb0, pb1);
+                        i8x4_h4(__byte_perm(x0[i], x1[i], 0x7362u), l0, h0);
+                        i8x4_h4(__byte_perm(x8[i], x9[i], 0x7362u), l8, h8);
+                        a[0] = h2_u32(__hmul2(l0, sv01)), a[1] = h2_u32(__hmul2(h0, sv01));
+                        a[2] = h2_u32(__hmul2(l8, sv89)), a[3] = h2_u32(__hmul2(h8, sv89));
+                        mma16816(o[2 * i + 1], a, pb0, pb1);
+                        continue;
+                    }
                     if constexpr (S8) {
                         e4m3x4_h4_s8(__byte_perm(x0[i], x1[i], 0x5140u), a[0], a[1]);
                         e4m3x4_h4_s8(__byte_perm(x8[i], x9[i], 0x5140u), a[2], a[3]);
@@ -5252,6 +5340,28 @@ __global__ void attn_decode_kernel(const float* q, const float* r, const float* 
     out[(size_t) h * 128 + tid] = (o / den) * v_inv_scale;
 }
 
+__global__ void unpack_kv_i8_to_f16_vec4_kernel(const int8_t* kc, const int8_t* vc, int kv_cap, int k0, int nk,
+                                                int KD, float k_inv_scale, float v_inv_scale, uint16_t* k_out16,
+                                                uint16_t* v_out16) {
+    const int kd4 = KD >> 2;
+    const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d4 >= kd4) return;
+    for (int j = blockIdx.y; j < nk; j += gridDim.y) {
+        const int slot = kv_cap > 0 ? (k0 + j) % kv_cap : (k0 + j);
+        const size_t src_off = (size_t) slot * KD, dst_off = (size_t) j * KD;
+        for (int t = 0; t < 2; ++t) {
+            const int8_t* c = t ? vc : kc;
+            uint16_t* o = t ? v_out16 : k_out16;
+            if (!o) continue;
+            const float f = i8_scale(c, src_off + (size_t) d4 * 4) * (t ? v_inv_scale : k_inv_scale);
+            const uint32_t w = __ldg((const uint32_t*) (c + src_off) + d4);
+            float x[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[i] = (float) (int8_t) (w >> (8 * i)) * f;
+            ((uint2*) (o + dst_off))[d4] = make_uint2(f2_to_u32(x[0], x[1]), f2_to_u32(x[2], x[3]));
+        }
+    }
+}
 __global__ void unpack_kv_fp8_to_f16_vec4_kernel(const uint8_t* kc, const uint8_t* vc, int kv_cap, int k0, int nk,
                                                  int KD, float k_inv_scale, float v_inv_scale, uint16_t* k_out16,
                                                  uint16_t* v_out16) {
@@ -8293,6 +8403,10 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
                     int D, int Tq, int qpos0, float qk_scale, float v_inv_scale, const float* bias, int extent,
                     int window, const float* sink, float* out, int o_ld, float* scratch, size_t scratch_floats,
                     int n_split, cudaStream_t s) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_flash_fp8 not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
     if (Tq <= 0) return;
     if (D != kFaD) {
         std::fprintf(stderr, "ik2::k::attn_flash_fp8: D = %d, not 128\n", D);
@@ -8352,6 +8466,10 @@ bool attn_prompt_v70_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const
                          int qpos0, float qk_scale, float v_inv_scale, const float* r, int r_ld, const float* proj,
                          int d_rel, int extent, const float* sink, float* out, int o_ld, float* scratch,
                          size_t scratch_floats, int n_sm, cudaStream_t s) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_prompt_v70_fp8 not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
     return attn_prompt_v70_impl(q16, q_ld, kc, vc, H, Hkv, Tq, qpos0, qk_scale, v_inv_scale, r, r_ld, proj, d_rel,
                                 extent, sink, out, o_ld, scratch, scratch_floats, n_sm, s);
 }
@@ -8818,6 +8936,10 @@ void draft_attn_dyn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, 
 void draft_attn_dyn_fp8(const float* q, const uint8_t* kc, const uint8_t* vc, const int* par, int span, const float* kb,
                         const float* vb, int nq, int H, int Hkv, float scale, float k_inv, float v_inv, float* scratch,
                         float* out, cudaStream_t s, int cap) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: draft_attn_dyn_fp8 not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
     draft_attn_dyn_impl<uint8_t>(q, kc, vc, par, span, kb, vb, nq, H, Hkv, scale, scratch, out, s, cap, k_inv, v_inv);
 }
 void draft_attn(const float* q, const float* kc, const float* vc, int k_lo, int k_hi, const float* kb, const float* vb,
@@ -8832,6 +8954,10 @@ void draft_attn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, int 
 void draft_attn_fp8(const float* q, const uint8_t* kc, const uint8_t* vc, int k_lo, int k_hi, const float* kb,
                     const float* vb, int nq, int H, int Hkv, float scale, float k_inv, float v_inv, float* scratch,
                     float* out, cudaStream_t s, int cap) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: draft_attn_fp8 not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
     draft_attn_impl<uint8_t>(q, kc, vc, k_lo, k_hi, kb, vb, nq, H, Hkv, scale, scratch, out, s, cap, k_inv, v_inv);
 }
 __global__ void to_e4m3_kernel(const float* x, size_t n, float scale, uint8_t* y) {
@@ -8930,7 +9056,209 @@ void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base,
     check("argmax_gemv_i8_final");
 }
 
+// ---- EXL3 experts (ik2_kernels.cuh: kEXL3)
+namespace {
+int g_exl3_C = 0, g_exl3_F = 0;
+#if defined(MAYA_IK2_EXL3)
+namespace x3 = maya::kernels::exl3;
+// a part's matrix (k inputs, n outputs) by its type
+void exl3_kn(int type, int& kk, int& nn) {
+    kk = exl3_is_down(type) ? g_exl3_F : g_exl3_C;
+    nn = exl3_is_down(type) ? g_exl3_C : g_exl3_F;
+}
+// the layout of an expert whose gate part is at 0, up at eb0 and down at off_down (each [suh | svh | trellis])
+x3::ExpertLayout exl3_layout(int ty_gate, int ty_down, size_t eb0, size_t off_down) {
+    x3::ExpertLayout lay;
+    const size_t C = (size_t) g_exl3_C, F = (size_t) g_exl3_F;
+    const size_t base[3] = {0, eb0, off_down};
+    for (int r = 0; r < 3; ++r) {
+        const size_t kk = r < 2 ? C : F, nn = r < 2 ? F : C;
+        lay.suh[r] = base[r];
+        lay.svh[r] = base[r] + 2 * kk;
+        lay.trellis[r] = base[r] + 2 * kk + 2 * nn;
+    }
+    lay.k2[0] = lay.k2[1] = ty_gate >= 0 ? exl3_k2(ty_gate) : 0;
+    lay.k2[2] = ty_down >= 0 ? exl3_k2(ty_down) : 0;
+    lay.cb = exl3_cb(ty_gate >= 0 ? ty_gate : ty_down);
+    lay.fmt = 0;
+    return lay;
+}
+void exl3_fail(const char* what) {
+    std::fprintf(stderr, "maya-ik2: EXL3 experts: %s failed or is not covered\n", what);
+    std::fflush(stderr);
+    std::abort();
+}
+bool exl3_gu(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
+             int ty_up, size_t eb0, const float* x, int C, int F, float* gu, size_t ldgu, uint16_t* h, size_t ldh,
+             const float* sg, const float* su, float gcap, float ucap, cudaStream_t s) {
+    if (!is_exl3(ty_gate) && !is_exl3(ty_up)) return false;
+    if (ty_gate != ty_up || exl3_is_down(ty_gate) || C != g_exl3_C || F != g_exl3_F) exl3_fail("gate / up");
+    x3::IkArgs a;
+    a.blob = (const unsigned long long*) blob, a.n = n, a.tok = tok, a.row = row, a.G = G;
+    a.lay = exl3_layout(ty_gate, -1, eb0, 0);
+    a.lay.k2[2] = a.lay.k2[0];
+    a.n_embd = C, a.n_ff = F;
+    if (!x3::ik_gate_up(a, x, (size_t) C, gu, ldgu, h, ldh, sg, su, gcap, ucap, s)) exl3_fail("gate / up");
+    return true;
+}
+bool exl3_dn(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
+             const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
+    if (!is_exl3(ty_down)) return false;
+    if (!exl3_is_down(ty_down) || C != g_exl3_C || F != g_exl3_F) exl3_fail("down");
+    x3::IkArgs a;
+    a.blob = (const unsigned long long*) blob, a.n = n, a.tok = nullptr, a.row = row, a.G = G;
+    a.lay = exl3_layout(-1, ty_down, 0, off_down);
+    a.lay.k2[0] = a.lay.k2[1] = a.lay.k2[2];
+    a.n_embd = C, a.n_ff = F;
+    if (!x3::ik_down(a, h, (size_t) F, y, (size_t) C, s)) exl3_fail("down");
+    return true;
+}
+#else
+bool exl3_gu(const uint8_t* const*, const int*, const int*, const int*, int, int ty_gate, int ty_up, size_t,
+             const float*, int, int, float*, size_t, uint16_t*, size_t, const float*, const float*, float, float,
+             cudaStream_t) {
+    if (!is_exl3(ty_gate) && !is_exl3(ty_up)) return false;
+    std::fprintf(stderr, "maya-ik2: EXL3 experts: this build has no EXL3 kernels (NVIDIA builds only)\n");
+    std::abort();
+}
+bool exl3_dn(const uint8_t* const*, const int*, const int*, int, int ty_down, size_t, const uint16_t*, int, int,
+             float*, cudaStream_t) {
+    if (!is_exl3(ty_down)) return false;
+    std::fprintf(stderr, "maya-ik2: EXL3 experts: this build has no EXL3 kernels (NVIDIA builds only)\n");
+    std::abort();
+}
+#endif
+}  // namespace
+
+void kv_i8_set(bool on) { g_kv_i8 = on; }
+bool kv_i8() { return g_kv_i8; }
+bool exl3_setup(int C, int F) {
+#if defined(MAYA_IK2_EXL3)
+    if (C <= 0 || F <= 0 || C % 128 || F % 128) return false;
+    g_exl3_C = C, g_exl3_F = F;
+    x3::ik_prepare(512, F);   // (the split gate / up's scratch: a token's picks, a verify window's)
+    return true;
+#else
+    (void) C, (void) F;
+    return false;
+#endif
+}
+#if defined(MAYA_IK2_EXL3)
+static x3::Mat exl3_mat(int type, const uint8_t* p, int kk, int nn) {
+    x3::Mat m;
+    m.suh = (const uint16_t*) p;
+    m.svh = (const uint16_t*) (p + 2 * (size_t) kk);
+    m.trellis = (const uint32_t*) (p + 2 * (size_t) kk + 2 * (size_t) nn);
+    m.k = kk, m.n = nn, m.k2 = exl3_k2(type), m.cb = exl3_cb(type);
+    return m;
+}
+bool exl3_pf_gu_in(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F, uint16_t* w16,
+                   uint16_t* xg, uint16_t* xu, cudaStream_t s) {
+    if (!is_exl3(ty)) return false;
+    const x3::Mat g = exl3_mat(ty, blob, C, F), u = exl3_mat(ty, blob + eb0, C, F);
+    x3::reconstruct_inner_rows(g, w16, s);
+    x3::reconstruct_inner_rows(u, w16 + (size_t) F * C, s);
+    x3::rows_rot_h16(x16, C, n, C, g.suh, xg, s);
+    x3::rows_rot_h16(x16, C, n, C, u.suh, xu, s);
+    return true;
+}
+void exl3_pf_gu_out(int ty, const uint8_t* blob, size_t eb0, float* gu, int n, int C, int F, cudaStream_t s) {
+    const x3::Mat g = exl3_mat(ty, blob, C, F), u = exl3_mat(ty, blob + eb0, C, F);
+    x3::rows_rot_out(gu, 2 * F, n, F, g.svh, s);
+    x3::rows_rot_out(gu + F, 2 * F, n, F, u.svh, s);
+}
+bool exl3_pf_down_in(int ty, const uint8_t* blob, size_t off_down, const uint16_t* h16, int n, int C, int F,
+                     uint16_t* w16, uint16_t* xd, cudaStream_t s) {
+    if (!is_exl3(ty)) return false;
+    const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
+    x3::reconstruct_inner_rows(d, w16, s);
+    x3::rows_rot_h16(h16, F, n, F, d.suh, xd, s);
+    return true;
+}
+void exl3_pf_down_out(int ty, const uint8_t* blob, size_t off_down, float* y, int n, int C, int F, cudaStream_t s) {
+    const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
+    x3::rows_rot_out(y, C, n, C, d.svh, s);
+}
+bool exl3_pf_decode(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, int C, int F,
+                    uint16_t* w_gu, uint16_t* w_d, cudaStream_t s) {
+    if (!is_exl3(ty_gate) || !is_exl3(ty_down)) return false;
+    x3::reconstruct_inner_rows(exl3_mat(ty_gate, blob, C, F), w_gu, s);
+    x3::reconstruct_inner_rows(exl3_mat(ty_gate, blob + eb0, C, F), w_gu + (size_t) F * C, s);
+    x3::reconstruct_inner_rows(exl3_mat(ty_down, blob + off_down, F, C), w_d, s);
+    return true;
+}
+void exl3_pf_rows_in(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
+                     int F, uint16_t* xg, uint16_t* xu, cudaStream_t s) {
+    const x3::Mat g = exl3_mat(ty, blob, C, F), u = exl3_mat(ty, blob + eb0, C, F);
+    x3::rows_rot_h16_pair_idx(x16, C, idx, n, C, g.suh, u.suh, xg, xu, s);
+}
+void exl3_pf_rows_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu,
+                      int n, int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* xd,
+                      cudaStream_t s) {
+    const x3::Mat g = exl3_mat(ty_gate, blob, C, F), u = exl3_mat(ty_gate, blob + eb0, C, F);
+    const x3::Mat d = exl3_mat(ty_down, blob + off_down, F, C);
+    x3::rows_rot_swiglu_cap_rot_f16(gu, 2 * F, n, F, g.svh, u.svh, d.suh, sg, su, gcap, ucap, xd, s);
+}
+bool exl3_pf_gu_in_idx(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
+                       int F, uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s) {
+    if (!is_exl3(ty)) return false;
+    const x3::Mat g = exl3_mat(ty, blob, C, F), u = exl3_mat(ty, blob + eb0, C, F);
+    x3::reconstruct_inner_rows(g, w16, s);
+    x3::reconstruct_inner_rows(u, w16 + (size_t) F * C, s);
+    x3::rows_rot_h16_pair_idx(x16, C, idx, n, C, g.suh, u.suh, xg, xu, s);
+    return true;
+}
+void exl3_pf_down_scatter(int ty, const uint8_t* blob, size_t off_down, const float* y, int n, int C, int F,
+                          const int* idx, const float* wr, float* out, cudaStream_t s) {
+    const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
+    x3::rows_rot_out_scatter(y, C, n, C, d.svh, idx, wr, out, C, s);
+}
+bool exl3_pf_gu_in_raw(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F,
+                       uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s) {
+    return exl3_pf_gu_in(ty, blob, eb0, x16, n, C, F, w16, xg, xu, s);
+}
+bool exl3_pf_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu, int n,
+                 int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* w16, uint16_t* xd,
+                 cudaStream_t s) {
+    if (!is_exl3(ty_gate) || !is_exl3(ty_down)) return false;
+    const x3::Mat g = exl3_mat(ty_gate, blob, C, F), u = exl3_mat(ty_gate, blob + eb0, C, F);
+    const x3::Mat d = exl3_mat(ty_down, blob + off_down, F, C);
+    x3::rows_rot_swiglu_cap_rot_f16(gu, 2 * F, n, F, g.svh, u.svh, d.suh, sg, su, gcap, ucap, xd, s);
+    x3::reconstruct_inner_rows(d, w16, s);
+    return true;
+}
+#else
+bool exl3_pf_gu_in(int, const uint8_t*, size_t, const uint16_t*, int, int, int, uint16_t*, uint16_t*, uint16_t*,
+                   cudaStream_t) { return false; }
+void exl3_pf_gu_out(int, const uint8_t*, size_t, float*, int, int, int, cudaStream_t) {}
+bool exl3_pf_down_in(int, const uint8_t*, size_t, const uint16_t*, int, int, int, uint16_t*, uint16_t*, cudaStream_t) {
+    return false;
+}
+void exl3_pf_down_out(int, const uint8_t*, size_t, float*, int, int, int, cudaStream_t) {}
+bool exl3_pf_gu_in_raw(int, const uint8_t*, size_t, const uint16_t*, int, int, int, uint16_t*, uint16_t*, uint16_t*,
+                       cudaStream_t) { return false; }
+bool exl3_pf_gu_in_idx(int, const uint8_t*, size_t, const uint16_t*, const int*, int, int, int, uint16_t*, uint16_t*,
+                       uint16_t*, cudaStream_t) { return false; }
+bool exl3_pf_decode(int, int, const uint8_t*, size_t, size_t, int, int, uint16_t*, uint16_t*, cudaStream_t) {
+    return false;
+}
+void exl3_pf_rows_in(int, const uint8_t*, size_t, const uint16_t*, const int*, int, int, int, uint16_t*, uint16_t*,
+                     cudaStream_t) {}
+void exl3_pf_rows_mid(int, int, const uint8_t*, size_t, size_t, const float*, int, int, int, const float*,
+                      const float*, float, float, uint16_t*, cudaStream_t) {}
+void exl3_pf_down_scatter(int, const uint8_t*, size_t, const float*, int, int, int, const int*, const float*, float*,
+                          cudaStream_t) {}
+bool exl3_pf_mid(int, int, const uint8_t*, size_t, size_t, const float*, int, int, int, const float*, const float*,
+                 float, float, uint16_t*, uint16_t*, cudaStream_t) { return false; }
+#endif
+size_t exl3_part_bytes(int type) {
+    if (!is_exl3(type) || g_exl3_C <= 0) return 0;
+    const size_t C = (size_t) g_exl3_C, F = (size_t) g_exl3_F;
+    return 2 * C + 2 * F + (C / 16) * (F / 16) * 16 * (size_t) exl3_k2(type);
+}
+
 int block_values(int type) {
+    if (is_exl3(type)) return g_exl3_C * g_exl3_F;
     return type == kNVFP4 || type == kQ2_0 ? 64 : type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ? 32
          : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
                   type == kIQ3_XXS || type == kIQ3_S || type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S ||
@@ -8939,6 +9267,7 @@ int block_values(int type) {
              : 0;
 }
 size_t block_bytes(int type) {
+    if (is_exl3(type)) return exl3_part_bytes(type);
     return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kIQ4_NL ? 18 : type == kQ4_K ? 144
          : type == kQ5_K ? 176 : type == kQ6_K ? 210 : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74
          : type == kIQ3_XXS ? 98 : type == kIQ3_S ? 110 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136
@@ -9915,6 +10244,9 @@ void experts_down_mma(const uint8_t* const* blob, int S, size_t off_down, const 
 void experts_gate_up(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
                      const float* x, int C, int F, float* gu, cudaStream_t s) {
     if (S <= 0) return;
+    if (exl3_gu(blob, nullptr, tok, nullptr, S, ty_gate, ty_up, eb0, x, C, F, gu, (size_t) 2 * F, nullptr, 0, nullptr,
+                nullptr, 0.0f, 0.0f, s))
+        return;
     if (S <= 2) launch_experts_gate_up<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, gu, s);
     else launch_experts_gate_up<4, 4>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, gu, s);
     check("experts_gate_up");
@@ -9922,6 +10254,7 @@ void experts_gate_up(const uint8_t* const* blob, const int* tok, int S, int ty_g
 void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
                   float* y, cudaStream_t s) {
     if (S <= 0) return;
+    if (exl3_dn(blob, nullptr, nullptr, S, ty_down, off_down, h, C, F, y, s)) return;
     if (S <= 4) launch_experts_down<4, 2>(blob, S, ty_down, off_down, h, C, F, y, s);
     else launch_experts_down<4, 4>(blob, S, ty_down, off_down, h, C, F, y, s);
     check("experts_down");
@@ -9929,6 +10262,9 @@ void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_dow
 void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
                        int ty_up, size_t eb0, const float* x, int C, int F, float* gu, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, gu, (size_t) 2 * F, nullptr, 0, nullptr, nullptr,
+                0.0f, 0.0f, s))
+        return;
     const dim3 g((unsigned) ((2 * F + kGroupWarps * kGroupRows - 1) / (kGroupWarps * kGroupRows)), (unsigned) G);
     IK2_LAUNCH_QF(g, kGroupWarps * 32, s, qf_type(ty_gate) || qf_type(ty_up), experts_gate_up_g_kernel)(blob, n, tok, row, ty_gate, ty_up, eb0, x, C, F,
                                                             mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C), gu);
@@ -9937,6 +10273,7 @@ void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok,
 void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_dn(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
 #ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_rg.inc's kernels for IQ1_S / IQ2_XXS groups, these sums to the bit)
     if (rg_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
 #endif
@@ -10002,6 +10339,13 @@ void experts_gate_up_swiglu_rows(const uint8_t* const* blob, const int* tok, int
                                  size_t eb0, const float* x, int C, int F, const float* sg, const float* su, float gcap,
                                  float ucap, uint16_t* h, const int* orow, int h_ld, cudaStream_t s) {
     if (S <= 0) return;
+    if ((is_exl3(ty_gate) || is_exl3(ty_up)) && orow != nullptr) {
+        std::fprintf(stderr, "maya-ik2: EXL3 experts: a tensor-parallel GPU's rows are not covered\n");
+        std::abort();
+    }
+    if (exl3_gu(blob, nullptr, tok, nullptr, S, ty_gate, ty_up, eb0, x, C, F, nullptr, 0, h,
+                (size_t) (h_ld > 0 ? h_ld : F), sg, su, gcap, ucap, s))
+        return;
     if (S <= 8) launch_experts_gate_up_swiglu<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s, orow, h_ld);
     else launch_experts_gate_up_swiglu<4, 4>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s, orow, h_ld);
     check("experts_gate_up_swiglu_rows");
@@ -10010,6 +10354,9 @@ void experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, int S, i
                             const float* x, int C, int F, const float* sg, const float* su, float gcap, float ucap,
                             uint16_t* h, cudaStream_t s) {
     if (S <= 0) return;
+    if (exl3_gu(blob, nullptr, tok, nullptr, S, ty_gate, ty_up, eb0, x, C, F, nullptr, 0, h, (size_t) F, sg, su, gcap,
+                ucap, s))
+        return;
     if (S <= 8) launch_experts_gate_up_swiglu<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s);
     else launch_experts_gate_up_swiglu<4, 4>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s);
     check("experts_gate_up_swiglu");
@@ -10019,6 +10366,8 @@ void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const in
                               int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                               const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, nullptr, 0, h, (size_t) F, sg, su, gcap, ucap, s))
+        return;
 #ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_rg.inc's kernels for IQ1_S / IQ2_XXS groups, these sums to the bit)
     if (rg_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s)) return;
 #endif
@@ -10047,7 +10396,12 @@ void prep_qkv_r_fp8(float* q, const float* q_clip, const float* k_in, uint8_t* k
                     float k_scale, float v_scale, cudaStream_t s) {
     if (T <= 0) return;
     const int total = T * (2 * H + 2 * KV);
-    MAYA_LAUNCH((unsigned) total, 32, s, prep_qkv_r_impl_kernel<uint8_t>)(
+    if (g_kv_i8)
+        MAYA_LAUNCH((unsigned) total, 32, s, prep_qkv_r_impl_kernel<int8_t>)(
+        q, q_clip, k_in, (int8_t*) kc, v_in, (int8_t*) vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, pos, alpha, n_floor,
+        pos0, kv_cap, k_scale, v_scale, nullptr, nullptr, nullptr, nullptr, 0, nullptr);
+    else
+        MAYA_LAUNCH((unsigned) total, 32, s, prep_qkv_r_impl_kernel<uint8_t>)(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, pos, alpha, n_floor,
         pos0, kv_cap, k_scale, v_scale, nullptr, nullptr, nullptr, nullptr, 0, nullptr);
     check("prep_qkv_r_fp8");
@@ -10088,6 +10442,10 @@ void attn_multi_fp8(const float* q, const float* r, const float* sink, const uin
                     int kv_cap, int nq, int H, int Hkv, int k0, int nk, int qpos0, float qk_scale,
                     float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                     float* out, cudaStream_t s) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_multi_fp8 not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
     attn_multi_impl(q, r, sink, kc, vc, kv_cap, nq, H, Hkv, k0, nk, qpos0, qk_scale, v_inv_scale, proj, d_rel, extent,
                     window, scratch, out, s);
 }
@@ -10729,6 +11087,10 @@ void attn_decode_fp8(const float* q, const float* r, const float* sink, const ui
                      int kv_cap, int H, int Hkv, int D, int k0, int nk, int qpos, float qk_scale,
                      float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                      float* out, cudaStream_t s) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_decode_fp8 not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
     attn_decode_impl(q, r, sink, kc, vc, kv_cap, H, Hkv, D, k0, nk, qpos, qk_scale, v_inv_scale, proj, d_rel, extent,
                      window, scratch, out, s);
 }
@@ -10908,7 +11270,12 @@ void prep_qkv_r_fp8_at(float* q, const float* q_clip, const float* k_in, uint8_t
         return;
     }
 #endif
-    MAYA_LAUNCH((unsigned) (2 * H + 2 * KV + (sink_w ? H : 0)), 32, s, prep_qkv_r_impl_kernel<uint8_t>)(
+    if (g_kv_i8)
+        MAYA_LAUNCH((unsigned) (2 * H + 2 * KV + (sink_w ? H : 0)), 32, s, prep_qkv_r_impl_kernel<int8_t>)(
+        q, q_clip, k_in, (int8_t*) kc, v_in, (int8_t*) vc, r, r_clip, 1, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
+        alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y);
+    else
+        MAYA_LAUNCH((unsigned) (2 * H + 2 * KV + (sink_w ? H : 0)), 32, s, prep_qkv_r_impl_kernel<uint8_t>)(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, 1, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
         alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y);
     check("prep_qkv_r_fp8_at");
@@ -10931,6 +11298,10 @@ void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const
                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, float v_inv_scale,
                         const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
                         cudaStream_t s) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_decode_fp8_at not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
 #ifdef MAYA_USE_SYCL
     if (!xe::attn_split_launch<uint8_t>(s, q, r, kc, vc, kv_cap, H, Hkv, P, qk_scale, proj, d_rel, extent, window,
                                    scratch, pos))
@@ -11025,6 +11396,13 @@ void attn_decode_mma_fp8(const uint16_t* q16, const float* r, const float* sink,
                          float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                          float* out, const float* gate, uint16_t* out16, cudaStream_t s, int blk0, int nblk,
                          int phase) {
+    if (g_kv_i8) {
+        if (arch_class() == 70) { std::fprintf(stderr, "ik2: the int8 K / V cache: not on Volta's kernels\n"); std::abort(); }
+        attn_decode_mma_impl(q16, r, sink, (const int8_t*) kc, (const int8_t*) vc, kv_cap, H, Hkv, pos, qpos, n_split,
+                             qk_scale, v_inv_scale, proj, d_rel, extent, window, scratch, out, gate, out16, s, blk0,
+                             nblk, phase);
+        return;
+    }
     attn_decode_mma_impl(q16, r, sink, kc, vc, kv_cap, H, Hkv, pos, qpos, n_split, qk_scale, v_inv_scale, proj, d_rel,
                          extent, window, scratch, out, gate, out16, s, blk0, nblk, phase);
 }
@@ -11100,6 +11478,10 @@ bool attn_decode_mma_toks_fp8(const uint16_t* q16, int q_ld, const float* r, int
                               int n_split, float qk_scale, float v_inv_scale, const float* proj, int d_rel, int extent,
                               int window, float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
                               cudaStream_t s) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_decode_mma_toks_fp8 not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
     return attn_decode_mma_toks_impl(q16, q_ld, r, r_ld, sink, kc, vc, kv_cap, H, Hkv, pos, T, n_split, qk_scale,
                                      v_inv_scale, proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
 }
@@ -11117,6 +11499,15 @@ void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, int kv_cap, int 
                           float k_inv_scale, float v_inv_scale, uint16_t* k_out16, uint16_t* v_out16,
                           cudaStream_t s) {
     if (nk <= 0 || KD <= 0) return;
+    if (g_kv_i8) {
+        const int kd4 = KD >> 2, bx = std::min(256, kd4);
+        const dim3 g((unsigned) ((kd4 + bx - 1) / bx), (unsigned) std::min(nk, 65535));
+        MAYA_LAUNCH(g, (unsigned) bx, s, unpack_kv_i8_to_f16_vec4_kernel)((const int8_t*) kc, (const int8_t*) vc, kv_cap,
+                                                                     k0, nk, KD, k_inv_scale, v_inv_scale, k_out16,
+                                                                     v_out16);
+        check("unpack_kv_i8_to_f16");
+        return;
+    }
     if ((KD & 3) == 0 && (!k_out16 || ((((uintptr_t) kc & 3) == 0) && (((uintptr_t) k_out16 & 7) == 0))) &&
         (!v_out16 || ((((uintptr_t) vc & 3) == 0) && (((uintptr_t) v_out16 & 7) == 0)))) {
         const int kd4 = KD >> 2;
@@ -11136,6 +11527,27 @@ void unpack_kv_fp8_to_f16(const uint8_t* kc, const uint8_t* vc, int kv_cap, int 
 
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s) {
     if (!n) return;
+    if (is_exl3(type)) {   // (whole matrices, back to back: each part's rows [n][k] - the GGUF's [out][in])
+#if defined(MAYA_IK2_EXL3)
+        int kk = 0, nn = 0;
+        exl3_kn(type, kk, nn);
+        const size_t per = (size_t) kk * nn, pb = exl3_part_bytes(type);
+        if (!per || n % per) exl3_fail("decode_f16 (not whole matrices)");
+        for (size_t i = 0; i < n / per; ++i) {
+            const uint8_t* p = blocks + i * pb;
+            x3::Mat m;
+            m.suh = (const uint16_t*) p;
+            m.svh = (const uint16_t*) (p + 2 * (size_t) kk);
+            m.trellis = (const uint32_t*) (p + 2 * (size_t) kk + 2 * (size_t) nn);
+            m.k = kk, m.n = nn, m.k2 = exl3_k2(type), m.cb = exl3_cb(type);
+            x3::reconstruct_rows(m, out + i * per, false, s);
+        }
+        return;
+#else
+        exl3_gu(nullptr, nullptr, nullptr, nullptr, 0, type, type, 0, nullptr, 0, 0, nullptr, 0, nullptr, 0, nullptr,
+                nullptr, 0.0f, 0.0f, s);
+#endif
+    }
     if (type == kNVFP4 && n % 16 == 0 && (((uintptr_t) blocks & 3) == 0) && (((uintptr_t) out & 15) == 0)) {
         MAYA_LAUNCH(grid(n / 16), kBlk, s, decode_f16_nvfp4_kernel)(blocks, n / 16, out);
         check("decode_f16_nvfp4");
@@ -11167,6 +11579,10 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
 }
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s) {
     if (!n) return;
+    if (is_exl3(type)) {
+        std::fprintf(stderr, "maya-ik2: EXL3 experts: decode_f32 is not covered\n");
+        std::abort();
+    }
     if (type == kQ2_0 || type == kMXFP4) {
         MAYA_LAUNCH(grid(n), kBlk, s, decode_f32_q2_fp4_kernel)(type, blocks, n, out);
         check("decode_f32_q2_fp4");
@@ -11176,6 +11592,10 @@ void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStrea
     check("decode_f32");
 }
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
+    if (is_exl3(type)) {
+        std::fprintf(stderr, "maya-ik2: EXL3 experts: decode_host is not covered\n");
+        std::abort();
+    }
     if (type == kQ2_0 || type == kMXFP4) {
         for (size_t i = 0; i < n; ++i) out[i] = decode_value_q2_fp4(type, blocks, i);
         return;
@@ -11256,6 +11676,10 @@ void attn_block_fp8(const uint16_t* q16, const float* r, int r_ld, const float* 
                     const uint8_t* vc, int kv_cap, int H, int Hkv, const int* pos, int T, int n_split, float qk_scale,
                     float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
                     float* out, const float* gate, int gate_ld, uint16_t* out16, cudaStream_t s) {
+    if (g_kv_i8) {
+        std::fprintf(stderr, "ik2: the int8 K / V cache: attn_block_fp8 not covered (IK2_KV=fp8)\n");
+        std::abort();
+    }
     attn_block_impl<uint8_t>(q16, r, r_ld, sink, kc, vc, kv_cap, H, Hkv, pos, T, n_split, qk_scale, v_inv_scale,
                              proj, d_rel, extent, window, scratch, out, gate, gate_ld, out16, s);
 }
@@ -11377,7 +11801,12 @@ void prep_qkv_r_fp8_block(float* q, int q_ld, const float* q_clip, const float* 
         return;
     }
 #endif
-    MAYA_LAUNCH((unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, s, prep_qkv_r_impl_kernel<uint8_t>)(
+    if (g_kv_i8)
+        MAYA_LAUNCH((unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, s, prep_qkv_r_impl_kernel<int8_t>)(
+        q, q_clip, k_in, (int8_t*) kc, v_in, (int8_t*) vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
+        alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld);
+    else
+        MAYA_LAUNCH((unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, s, prep_qkv_r_impl_kernel<uint8_t>)(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
         alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld);
     check("prep_qkv_r_fp8_block");
@@ -11501,6 +11930,8 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
                                 int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                                 const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, nullptr, 0, h, (size_t) F, sg, su, gcap, ucap, s))
+        return;
 #ifdef MAYA_USE_HIP
     if (rq_gu(blob, n, tok, row, nullptr, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, F, s)) return;
 #endif
@@ -11514,6 +11945,7 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
 void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                       const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+    if (exl3_dn(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
 #ifdef MAYA_USE_HIP
     if (rq_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
 #endif

@@ -702,6 +702,65 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 constexpr int kQ4_K = 12, kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18,
                kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kNVFP4 = 40,
                kMXFP4 = 39, kQ2_0 = 42;
+/// EXL3 experts (turboderp's exllamav3 quants, packed by tools/ik2/exl3_pack.py; NVIDIA builds only): an expert's
+/// part is one trellis-coded matrix, [suh FP16 x k | svh FP16 x n | trellis] (include/maya/kernels/exl3.hpp's
+/// format), of one of two shapes: gate / up (k = C inputs, n = F outputs) or down (k = F, n = C).  The type carries
+/// the shape, the bitrate (k2 = 2 K) and the codebook; its "block" is the whole matrix (block_values C F, block_bytes
+/// the part's bytes), so the experts' tables, copies and caches size it as any other type.  The kernels run it in the
+/// generic expert functions (experts_gate_up_swiglu, experts_down and their grouped forms) and decode_f16; the
+/// specialised paths (tensor-core NVFP4 / Q8_0 blocks, the CPU lane, AMD's and Intel's kernels) do not take it.
+constexpr int kEXL3 = 0x400;
+constexpr bool is_exl3(int type) { return type >= kEXL3 && type < kEXL3 + 256; }
+constexpr int exl3_type(bool down, int k2, int cb) { return kEXL3 + (down ? 128 : 0) + k2 * 4 + cb; }
+constexpr bool exl3_is_down(int type) { return ((type - kEXL3) & 128) != 0; }
+constexpr int exl3_k2(int type) { return ((type - kEXL3) & 127) >> 2; }
+constexpr int exl3_cb(int type) { return (type - kEXL3) & 3; }
+/// The int8 K / V cache (IK2_KV=i8, NVIDIA): the FP8 entry points' 1-byte caches as int8 codes, a FP16 scale per 64
+/// values below the cache's base (group i at ((half*) base)[-1 - i], i = byte offset / 64) - the caller allocates
+/// that room before each K and V base.  Covered: prep_qkv_r_fp8 / _at / _block, attn_decode_mma_fp8 (not Volta),
+/// unpack_kv_fp8_to_f16; the other FP8 entry points stop with a message.
+void kv_i8_set(bool on);
+bool kv_i8();
+/// The model's C and F, which the EXL3 types' sizes are of: set once before they are used (false: this build has no
+/// EXL3 kernels, or the shapes are not whole 128-blocks).
+bool exl3_setup(int C, int F);
+/// One EXL3 part's bytes (suh + svh + trellis; 0: not an EXL3 type, or exl3_setup not called).
+size_t exl3_part_bytes(int type);
+/// The prompt path's EXL3 expert products without the weight's rotations (x W = H(H(x suh) W') svh): the decoded W'
+/// alone (a plain decode) and the activations rotated instead.  _in: the n FP16 rows x16 (ld C) rotated for gate and
+/// up into xg / xu (n x C each), gate's then up's W' into w16 ([2 F][C]); the caller's GEMMs then give gu [n][2 F]
+/// (gate's F columns from xg, up's from xu) and _out rotates them in place.  _down_in / _down_out the same for down
+/// (h16 rows of F -> xd, W' [C][F] into w16; y [n][C]).  false: not EXL3 types (nothing done).
+bool exl3_pf_gu_in(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F,
+                   uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s);
+void exl3_pf_gu_out(int ty_gate, const uint8_t* blob, size_t eb0, float* gu, int n, int C, int F, cudaStream_t s);
+bool exl3_pf_down_in(int ty_down, const uint8_t* blob, size_t off_down, const uint16_t* h16, int n, int C, int F,
+                     uint16_t* w16, uint16_t* xd, cudaStream_t s);
+void exl3_pf_down_out(int ty_down, const uint8_t* blob, size_t off_down, float* y, int n, int C, int F, cudaStream_t s);
+/// ... gate / up's output rotations, the capped SwiGLU and down's input rotation in one pass (gu [n][2 F] -> xd [n][F]),
+/// down's W' into w16: then the down GEMM and exl3_pf_down_out.  false: not EXL3 types
+bool exl3_pf_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu, int n,
+                 int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* w16, uint16_t* xd,
+                 cudaStream_t s);
+/// The prompt experts in row slices (maya-ik2's EXL3 path): _decode puts gate's then up's W' into w_gu ([2 F][C]) and
+/// down's into w_d ([C][F]); _rows_in rotates the rows x16[idx[r]] for gate and up; _rows_mid takes the GEMMs' gu
+/// [n][2 F] through the rotations and the capped SwiGLU into down's rotated input xd [n][F].
+bool exl3_pf_decode(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, int C, int F,
+                    uint16_t* w_gu, uint16_t* w_d, cudaStream_t s);
+void exl3_pf_rows_in(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
+                     int F, uint16_t* xg, uint16_t* xu, cudaStream_t s);
+void exl3_pf_rows_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu,
+                      int n, int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* xd,
+                      cudaStream_t s);
+/// exl3_pf_gu_in from the rows x16[idx[r]] (the gather and both rotations in one pass)
+bool exl3_pf_gu_in_idx(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
+                       int F, uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s);
+/// exl3_pf_down_out with the rows then added into out[idx[r]] times wr[r]
+void exl3_pf_down_scatter(int ty_down, const uint8_t* blob, size_t off_down, const float* y, int n, int C, int F,
+                          const int* idx, const float* wr, float* out, cudaStream_t s);
+/// exl3_pf_gu_in's GEMMs' output left unrotated (exl3_pf_mid rotates it)
+bool exl3_pf_gu_in_raw(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, int n, int C, int F,
+                       uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s);
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);
