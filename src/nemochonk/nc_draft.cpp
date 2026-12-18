@@ -920,12 +920,23 @@ void draft_policy::observe_mtp(const float * step_p, int offered, int accepted, 
             seen_[p][b]    = kPolOddsDecay * seen_[p][b] + 1.0;
         }
     }
-    const int ak = std::clamp(asked_k, 0, kOddsPos);
-    // Conditional per-position acceptance: position i is reachable only when positions 0..i-1 held (i <= accepted).
-    for (int i = 0; i < ak && i <= accepted; ++i) {
+    const int lim = std::clamp(offered, 0, kOddsPos);
+    // Conditional per-position acceptance: only observe positions that were actually offered and reachable
+    // (positions 0..i-1 held). Early p_min or trim_mtp stops are not verify rejections and must not trap
+    // plan_mtp_ask at max_k=1 across subsequent predictable bursts.
+    for (int i = 0; i < lim && i <= accepted; ++i) {
         pos_kept_[i]  = kPolPosDecay * pos_kept_[i] + (i < accepted ? 1.0 : 0.0);
         pos_tried_[i] = kPolPosDecay * pos_tried_[i] + 1.0;
     }
+    // Gently decay unreached higher positions when all offered drafts held so a temporarily tightened
+    // depth ceiling can reopen once acceptance recovers.
+    if (offered > 0 && accepted == offered) {
+        for (int i = lim; i < kOddsPos; ++i) {
+            pos_kept_[i]  *= kPolPosDecay;
+            pos_tried_[i] *= kPolPosDecay;
+        }
+    }
+    (void) asked_k;
     const double got   = (double) accepted + 1.0;
     const double total = std::max(0.0, draft_ms) + std::max(0.0, verify_ms);
     if (total > 0.0 && std::isfinite(total)) {
@@ -2322,6 +2333,19 @@ int sampler_test(std::ostream & out, uint64_t seed, int64_t draws) {
             pol.observe_mtp(sp, 3, 3, 3, 3, 6.0, 12.5);  // all 3 hold -> expands past 3
         }
         const int ask_wide = pol.plan_mtp_ask(7, 0);
+        // Early p_min stop (offered=1, accepted=1, asked_k=3) must not record a fake rejection at pos 1.
+        draft_policy pol_early;
+        for (int r = 0; r < 5; ++r) {
+            pol_early.observe_verify(1, 10.0);
+            pol_early.observe_verify(2, 11.0);
+            pol_early.observe_verify(3, 12.0);
+            pol_early.observe_verify(4, 13.0);
+        }
+        for (int r = 0; r < 12; ++r) {
+            const float sp1[1] = {0.95f};
+            pol_early.observe_mtp(sp1, 1, 1, 2, 3, 2.5, 11.0);
+        }
+        const int ask_early = pol_early.plan_mtp_ask(7, 0);
         const float pmin = pol.plan_mtp_min_p(0.5f);
         const float hi_p[6] = {0.98f, 0.97f, 0.96f, 0.95f, 0.94f, 0.93f};
         const float lo_p[4] = {0.95f, 0.05f, 0.05f, 0.05f};
@@ -2329,10 +2353,10 @@ int sampler_test(std::ostream & out, uint64_t seed, int64_t draws) {
         const int keep_lo = pol.trim_mtp(lo_p, 4, 0);
         const int lk_strong = pol.choose_lookup(7, 7, 12, /*mtp_on=*/true, /*lookup_trust=*/false);
         const int lk_short  = pol.choose_lookup(7, 7, 3,  /*mtp_on=*/true, /*lookup_trust=*/false);
-        report(ask_tight == 2 && ask_wide >= 4 && pmin >= 0.35f && pmin <= 0.55f && keep_hi >= 4 && keep_lo <= 2 &&
-                   lk_strong >= 3 && lk_short == 0,
-               strf("draft_policy: cost-aware ask=(tight=%d,wide=%d) pmin=%.2f trim(hi=%d,lo=%d) lookup(m12=%d,m3=%d)",
-                    ask_tight, ask_wide, pmin, keep_hi, keep_lo, lk_strong, lk_short));
+        report(ask_tight == 2 && ask_wide >= 4 && ask_early >= 2 && pmin >= 0.35f && pmin <= 0.55f &&
+                   keep_hi >= 4 && keep_lo <= 2 && lk_strong >= 3 && lk_short == 0,
+               strf("draft_policy: cost-aware ask=(tight=%d,wide=%d,early=%d) pmin=%.2f trim(hi=%d,lo=%d) lookup(m12=%d,m3=%d)",
+                    ask_tight, ask_wide, ask_early, pmin, keep_hi, keep_lo, lk_strong, lk_short));
     }
     // prompt lookup: activates on repeating sequences (lk_offered > 0, lk_kept > 0) and stays greedy bit-exact
     {
