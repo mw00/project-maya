@@ -9634,7 +9634,7 @@ class cuda_backend final : public backend {
                 const cudaStream_t old_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
                 cudaSetDevice(devs_[(size_t) cur_di].runtime);
                 NCCK(cudaMemcpyAsync(h_streams_, devs_[(size_t) cur_di].ws.streams, stream_bytes, cudaMemcpyDeviceToHost, old_st));
-                if (old_st != 0) { NCCK(cudaStreamSynchronize(old_st)); }
+                NCCK(cudaStreamSynchronize(old_st));
                 cur_di = l.di;
                 const cudaStream_t new_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
                 cudaSetDevice(devs_[(size_t) cur_di].runtime);
@@ -9650,7 +9650,7 @@ class cuda_backend final : public backend {
                 const cudaStream_t old_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
                 cudaSetDevice(devs_[(size_t) cur_di].runtime);
                 NCCK(cudaMemcpyAsync(h_streams_, devs_[(size_t) cur_di].ws.streams, stream_bytes, cudaMemcpyDeviceToHost, old_st));
-                if (old_st != 0) { NCCK(cudaStreamSynchronize(old_st)); }
+                NCCK(cudaStreamSynchronize(old_st));
                 cudaSetDevice(d.runtime);
                 NCCK(cudaMemcpyAsync(d.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, st0));
             } else {
@@ -9674,7 +9674,7 @@ class cuda_backend final : public backend {
                     logits_out.resize((size_t) m_.hp.n_vocab);
                     NCCK(cudaMemcpyAsync(logits_out.data(), d.ws.logits, (size_t) m_.hp.n_vocab * sizeof(float),
                                          cudaMemcpyDeviceToHost, st0));
-                    if (st0 != 0) { NCCK(cudaStreamSynchronize(st0)); }
+                    NCCK(cudaStreamSynchronize(st0));
                 }
             } else if (lmode == logits_mode::all) {
                 const int nv = (int) m_.hp.n_vocab;
@@ -9696,7 +9696,7 @@ class cuda_backend final : public backend {
                     } else {
                         NCCK(cudaMemcpyAsync(logits_out.data() + (size_t) t0 * nv, d.ws.logits,
                                              (size_t) b * nv * sizeof(float), cudaMemcpyDeviceToHost, st0));
-                        if (st0 != 0) { NCCK(cudaStreamSynchronize(st0)); }
+                        NCCK(cudaStreamSynchronize(st0));
                     }
                 }
             }
