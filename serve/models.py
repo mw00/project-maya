@@ -74,7 +74,7 @@ QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one requ
                               "yet)"}
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): its GGUF read in place with --model, text only, one answer at a time
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
-NEMOCHONK_KV = ("f16", "q8")
+NEMOCHONK_KV = ("auto", "f16", "q8")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "reserve_gb", "prefill_chunk", "cpu_threads")
 NEMOCHONK_OFF = {"parallel": 1, "images": False}
 NEMOCHONK_NOT_YET = {"parallel": "Answers at once: NemoChonk answers one request at a time for now",
@@ -817,8 +817,8 @@ def settings_of(cfg: dict) -> dict:
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
-        kv = str(flag(args, "--kv", "f16")).lower()
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+        kv = str(flag(args, "--kv", "auto")).lower()
+        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
         out.update(images=nemochonk_pictures(cfg), parallel=1, kv=kv, draft=nemochonk_draft_of(args),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
@@ -1066,10 +1066,10 @@ def apply(cfg: dict, settings: dict) -> dict:
             elif not s.get("images") and cur_mm:
                 out["mmproj_off"] = cur_mm
                 args = drop_flag(args, "--mmproj")
-        kv = str(s.get("kv") or "f16").lower()
-        if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: F16 or Q8 (int8)")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+        kv = str(s.get("kv") or "auto").lower()
+        if kv not in ("auto", "f16", "fp16", "q8", "q8_0", "int8"):
+            raise ValueError("KV cache: auto, F16 or Q8 (int8)")
+        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
         args = set_flag(args, "--kv", kv)
         shown = nemochonk_draft_of(args)
         if "draft" in settings and settings["draft"] != shown:

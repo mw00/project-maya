@@ -982,8 +982,40 @@ NEMOCHONK_QUANTS = {k: Q.full_name("nemochonk", k) for f, k, _, _ in Q.QUANTS if
 NEMOCHONK_SAMPLING, NEMOCHONK_EFFORT = Q.MODEL_DEFAULTS["nemochonk"]
 NEMOCHONK_CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)
 NEMOCHONK_DEFAULT_CONTEXT = 32768
+NEMOCHONK_KV_AUTO_SWITCH = 524288
+# Per-sparse-layer KV byte rates for NemoChonk-Nano-95B (8 sparse trunk + 1 MTP = 9 sparse layers):
+# K (256) + V (256): 1024 B/tok in f16, 544 B/tok in q8_0; sparse indexer keys (128): 256 B/tok in f16, 136 B/tok in q8_0.
+NEMOCHONK_KV_F16_ROW = 1024
+NEMOCHONK_KV_Q8_ROW = 544
+NEMOCHONK_IDX_F16_ROW = 256
+NEMOCHONK_IDX_Q8_ROW = 136
 NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--ram-gb", "--expert-cache",
-                        "--layer-split", "--eos", "--spec-min-p")
+                        "--layer-split", "--eos", "--spec-min-p", "--kv-streaming", "--kv-resident")
+
+
+def nemochonk_normalize_kv(kv: str | None) -> str:
+    v = str(kv or "auto").lower()
+    if v in ("q8", "q8_0", "int8"):
+        return "q8"
+    if v in ("f16", "fp16"):
+        return "f16"
+    return "auto"
+
+
+def nemochonk_kv_bytes(ctx: int, kv: str = "auto", layers: int = 9) -> int:
+    """Planned KV + sparse-indexer cache bytes for NemoChonk at ctx tokens across `layers` sparse layers (8 trunk + 1 MTP).
+    In `auto` mode, K/V is sized for max(f16 at min(ctx, 512K), q8 at ctx) and indexer keys stay in f16."""
+    n = max(0, int(ctx))
+    mode = nemochonk_normalize_kv(kv)
+    if mode == "f16":
+        per_layer = n * (NEMOCHONK_KV_F16_ROW + NEMOCHONK_IDX_F16_ROW)
+    elif mode == "q8":
+        per_layer = n * (NEMOCHONK_KV_Q8_ROW + NEMOCHONK_IDX_Q8_ROW)
+    else:
+        kv_part = max(min(n, NEMOCHONK_KV_AUTO_SWITCH) * NEMOCHONK_KV_F16_ROW, n * NEMOCHONK_KV_Q8_ROW)
+        idx_part = n * NEMOCHONK_IDX_F16_ROW
+        per_layer = kv_part + idx_part
+    return int(layers) * per_layer
 
 
 def qwen4_min_cc(found: list) -> int:
@@ -16054,7 +16086,7 @@ def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: s
     backend = pc.get("backend", "cuda")
     eng_backend = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}.get(backend, "cpu")
     gpus = pc.get("gpus") or []
-    norm_kv = "q8" if str(kv or "f16").lower() in ("q8", "q8_0", "int8") else "f16"
+    norm_kv = nemochonk_normalize_kv(kv)
     args = ["--serve", "--backend", eng_backend, "--model", str(gguf),
             "--max-context", str(ctx), "--kv", norm_kv]
     if eng_backend == "sycl":
@@ -16276,20 +16308,21 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
         inst = prev.get("installer") or {}
     prev_args = [str(x) for x in (prev.get("args") or [])]
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "f16"
+    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "auto"
     models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
                    Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
          Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
     models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
     kv_given = getattr(a, "kv", None)
-    kv = "q8" if str(kv_given or "").lower() in ("q8", "q8_0", "int8") else "f16"
+    kv = nemochonk_normalize_kv(kv_given) if kv_given else "auto"
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
     if not kv_given and str(prev_kv).lower() in ("q8", "q8_0", "int8"):
-        ok("KV cache switched back from Q8 to F16 (pass --kv q8 to use Q8)")
+        ok("KV cache switched from Q8 to AUTO (F16 up to 512K, then Q8; pass --kv q8 to force Q8)")
     draft_given = getattr(a, "drafting", None)
     drafting = draft_given if draft_given in ("auto", "mtp", "off") else nemochonk_default_drafting(pc)
-    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache, drafting {drafting})")
+    kv_gib = nemochonk_kv_bytes(ctx, kv) / (1 << 30)
+    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
     ok(f"model folder: {d}")
 
     own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key) if getattr(a, "model_dir", None) else (None, None)
@@ -16568,6 +16601,9 @@ def main() -> int:
     ap.add_argument("--qwen4moe-kv", metavar="FORMAT",
                     help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "
                          "memory of F16), f16 = F16 rows (the sharper cache)")
+    ap.add_argument("--kv", metavar="FORMAT",
+                    help=f"{NEMOCHONK_SHOWN}'s attention cache: auto = F16 up to 512K then in-place Q8 (the default), "
+                         "f16 = fixed F16 rows, q8 = fixed Q8_0 rows")
     ap.add_argument("--qwen4moe-engram", choices=list(Q4S.TABLES) + ["own"], metavar="TABLE",
                     help=f"{QWEN4_SHOWN}: the engram table the engine reads - by default the quant's own type, taken "
                          f"from the repo's engram/ folder (Maya's copy of it, read with --ple: the quant's own table "

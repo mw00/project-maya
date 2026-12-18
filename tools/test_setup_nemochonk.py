@@ -584,45 +584,71 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             self.assertEqual(len(written_kv), 1)
             return written_kv[0], oks
 
-    def test_kv_defaults_to_f16_at_every_context(self):
+    def test_kv_defaults_to_auto_at_every_context(self):
         gguf = Path("/models/NemoChonk-00001-of-00002.gguf")
         pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1100", "integrated": False, "vram_gb": 24.0}]}
-        for ctx in (32768, 131072, 262144, 1048576):
+        for ctx in (32768, 131072, 262144, 524288, 1048576):
             (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=None, prev={})
             self.assertEqual(got_ctx, ctx)
-            self.assertEqual(got_kv, "f16", f"expected f16 at ctx={ctx}")
-            self.assertFalse(any("switched back from Q8" in m for m in oks))
+            self.assertEqual(got_kv, "auto", f"expected auto at ctx={ctx}")
+            self.assertFalse(any("switched from Q8" in m for m in oks))
             args = maya.nemochonk_platform_args(pc, gguf, got_ctx, got_kv, "auto", engine_flags={"--model"})
-            self.assertEqual(args[args.index("--kv") + 1], "f16")
+            self.assertEqual(args[args.index("--kv") + 1], "auto")
 
-    def test_kv_q8_only_when_explicitly_requested(self):
+    def test_kv_explicit_f16_and_q8(self):
         gguf = Path("/models/NemoChonk-00001-of-00002.gguf")
         pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 32.0, "arch": 70}]}
         for ctx in (32768, 131072, 262144):
-            for flag_val in ("q8", "q8_0", "int8"):
+            for flag_val, want in (("q8", "q8"), ("q8_0", "q8"), ("int8", "q8"), ("f16", "f16"), ("fp16", "f16")):
                 (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=flag_val, prev={})
                 self.assertEqual(got_ctx, ctx)
-                self.assertEqual(got_kv, "q8")
-                self.assertFalse(any("switched back from Q8" in m for m in oks))
+                self.assertEqual(got_kv, want)
+                self.assertFalse(any("switched from Q8" in m for m in oks))
                 args = maya.nemochonk_platform_args(pc, gguf, got_ctx, got_kv, "off", engine_flags={"--model"})
-                self.assertEqual(args[args.index("--kv") + 1], "q8")
+                self.assertEqual(args[args.index("--kv") + 1], want)
 
-    def test_prev_q8_config_resets_to_f16_with_notice(self):
+    def test_prev_q8_config_resets_to_auto_with_notice(self):
         prev_q8 = {
             "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
             "args": ["--serve", "--backend", "hip", "--max-context", "131072", "--kv", "q8"],
         }
-        # Re-running setup without --kv q8 writes f16 and prints one plain line saying so
+        # Re-running setup without --kv q8 writes auto and prints one plain line saying so
         for ctx in (32768, 131072, 262144, 1048576):
             (got_ctx, got_kv), oks = self._run_setup_kv(ctx, kv_arg=None, prev=prev_q8)
             self.assertEqual(got_ctx, ctx)
-            self.assertEqual(got_kv, "f16")
-            notices = [m for m in oks if "Q8" in m and "F16" in m]
+            self.assertEqual(got_kv, "auto")
+            notices = [m for m in oks if "Q8" in m and "AUTO" in m]
             self.assertEqual(len(notices), 1, f"expected one plain reset line, got {oks!r}")
         # Re-running with explicit --kv q8 keeps q8 with no reset notice
         (got_ctx, got_kv), oks = self._run_setup_kv(131072, kv_arg="q8", prev=prev_q8)
         self.assertEqual(got_kv, "q8")
-        self.assertFalse(any("switched back from Q8" in m for m in oks))
+        self.assertFalse(any("switched from Q8" in m for m in oks))
+
+    def test_kv_memory_planner_math_and_models_choices(self):
+        # 9 sparse layers (8 trunk + 1 MTP): f16=1280 B/tok, q8=680 B/tok
+        self.assertEqual(maya.nemochonk_kv_bytes(32768, "auto"), maya.nemochonk_kv_bytes(32768, "f16"))
+        self.assertEqual(maya.nemochonk_kv_bytes(262144, "auto"), maya.nemochonk_kv_bytes(262144, "f16"))
+        self.assertEqual(maya.nemochonk_kv_bytes(524288, "auto"), maya.nemochonk_kv_bytes(524288, "f16"))
+        # At 1M: max(512K*1024, 1M*544) + 1M*256 = (544 + 256) MiB/layer * 9 = 7200 MiB = 7.03125 GiB
+        b_1m_auto = maya.nemochonk_kv_bytes(1048576, "auto")
+        b_1m_f16 = maya.nemochonk_kv_bytes(1048576, "f16")
+        self.assertEqual(b_1m_auto, 9 * (1048576 * 544 + 1048576 * 256))
+        self.assertAlmostEqual(b_1m_auto / (1 << 30), 7.03125, places=5)
+        self.assertAlmostEqual(b_1m_f16 / (1 << 30), 11.25, places=5)
+        self.assertLess(b_1m_auto, b_1m_f16)
+        # serve/models.py exposes auto, f16, q8 and keeps kv streaming flags in NEMOCHONK_KEPT_FLAGS
+        self.assertIn("--kv-streaming", maya.NEMOCHONK_KEPT_FLAGS)
+        self.assertIn("--kv-resident", maya.NEMOCHONK_KEPT_FLAGS)
+        cfg = {"exe": str(maya.NEMOCHONK_EXE), "backend": "cuda",
+               "args": ["--serve", "--backend", "cuda", "--model", "/tmp/fake-00001-of-00002.gguf", "--kv", "auto"],
+               "installer": {"family": "nemochonk", "quant": "NemoChonk-Nano-95B-A7B-Preview-Maya-L",
+                             "nemochonk_quant": "maya-l", "mtp": "builtin"}}
+        self.assertEqual(models.choices(cfg)["kv"], ["auto", "f16", "q8"])
+        self.assertEqual(models.settings_of(cfg)["kv"], "auto")
+        updated = models.apply(cfg, {"kv": "f16"})
+        self.assertEqual(models.settings_of(updated)["kv"], "f16")
+        updated2 = models.apply(updated, {"kv": "auto"})
+        self.assertEqual(models.settings_of(updated2)["kv"], "auto")
 
     def test_choose_nemochonk_quant_offers_maya_l_m_s_and_recommends_by_memory(self):
         captured = {}
