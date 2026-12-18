@@ -797,7 +797,7 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
     double qi     = 1.0;
     for (int k = 1; k <= hard_max; ++k) {
         const double burst_p = accept_rate(k - 1, 0.90);
-        const double cond_p  = pos_tried_[k - 1] >= 4.0
+        const double cond_p  = pos_tried_[k - 1] >= 3.0
                                    ? (pos_kept_[k - 1] + 1.5 * burst_p) / (pos_tried_[k - 1] + 1.5)
                                    : burst_p;
         qi *= cond_p;
@@ -932,8 +932,8 @@ void draft_policy::observe_mtp(const float * step_p, int offered, int accepted, 
     // depth ceiling can reopen once acceptance recovers.
     if (offered > 0 && accepted == offered) {
         for (int i = lim; i < kOddsPos; ++i) {
-            pos_kept_[i]  *= kPolPosDecay;
-            pos_tried_[i] *= kPolPosDecay;
+            pos_kept_[i]  *= 0.98;
+            pos_tried_[i] *= 0.98;
         }
     }
     (void) asked_k;
