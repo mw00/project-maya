@@ -382,6 +382,11 @@ if(MAYA_ENABLE_SYCL)
   target_include_directories(maya BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
   target_link_libraries(maya PRIVATE glm_sycl_engine glm_sycl_prefill maya_spec)
   set_target_properties(maya PROPERTIES CXX_STANDARD 20)
+  # (the setup builds this engine by name alone: without the dependency nothing builds libmaya-onemkl.so beside it, and
+  #  the engine runs the compat layer's own kernels - never oneMKL's)
+  if(TARGET maya-onemkl)
+    add_dependencies(maya maya-onemkl)
+  endif()
   # The GLM engine has over a thousand kernels: split into a device image a kernel (the build's default: the driver
   # compiles only what a run uses) the link's split step alone takes more than an hour.  per_source makes an image a
   # source file - a link of minutes, and the driver compiles a file's kernels together at the first use of one.
