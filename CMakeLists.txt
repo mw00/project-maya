@@ -1442,6 +1442,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_link_libraries(ds4_fitq_gpu_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
                             ${_maya_gpu_blas_target} Threads::Threads)
     endif()
+    if(NOT MAYA_ENABLE_HIP)
+      # DS4_SMCOPY_IN's copy kernel (src/ds4/ds4_smcopy.cuh) bit for bit against the runtime's copies from pinned
+      # host memory; --bench: a small input's latency beside a train of 6.67 MB copies (a GPU, no model; built by name)
+      add_executable(ds4_smcopy_test EXCLUDE_FROM_ALL tests/ds4_smcopy_test.cu)
+      target_link_libraries(ds4_smcopy_test PRIVATE ${_maya_gpu_runtime_target})
+    endif()
     if(NOT WIN32)   # mmap / mbind (NUMA)
       add_executable(ds4_cpu_bench tests/ds4_cpu_bench.cpp)
       target_link_libraries(ds4_cpu_bench PRIVATE maya_kernels_cpu)
