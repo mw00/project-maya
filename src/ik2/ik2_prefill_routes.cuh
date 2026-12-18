@@ -11,6 +11,9 @@ struct Scratch {
     uint32_t* keys = nullptr;
     uint32_t* sorted = nullptr;
     int* starts = nullptr;
+    int* tiles = nullptr;    // (opt-in: the grouped MMA launch consumes these device offsets)
+    bool small_tiles = false;
+    cudaEvent_t host_ready = nullptr;   // (hybrid: only the expert-offset readback, not the layer's compute)
     void* temporary = nullptr;
     size_t bytes = 0;
 };

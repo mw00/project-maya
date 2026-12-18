@@ -3,6 +3,9 @@
 #include "ik2_iq_tables.h"
 
 #include <cuda_fp16.h>
+#ifndef MAYA_GPU_PORTABLE
+#include <cub/block/block_scan.cuh>
+#endif
 #ifndef MAYA_USE_HIP
 #include <cuda_fp8.h>   // (AMD: the FP8 conversions are the portable ones below)
 #else
@@ -6498,14 +6501,25 @@ __device__ __forceinline__ uint32_t iq1_s_half_pair(uint32_t nibbles, uint32_t l
 
 template <int Type>
 __device__ __forceinline__ uint4 iq_prefill_half_fragment(const uint8_t* row, int step, int group) {
-    if constexpr (Type == kIQ1_S) {
-        const Iq1Sub sub = iq1_sub(true, row + (size_t) (step >> 3) * IqFast<kIQ1_S>::B, step & 7);
+    if constexpr (Type == kIQ1_S || Type == kIQ1_M) {
+        constexpr bool s1 = Type == kIQ1_S;
+        const Iq1Sub sub = iq1_sub(s1, row + (size_t) (step >> 3) * IqFast<Type>::B, step & 7);
         float delta;
-        const uint32_t nibbles = iq1_group(true, sub, group, delta);
-        const uint32_t low = f2_to_u32(sub.dl0 * (-1.0f + delta), sub.dl0 * delta);
-        const uint32_t high = f2h(sub.dl0 * (1.0f + delta));
+        const uint32_t nibbles = iq1_group(s1, sub, group, delta);
+        const float d = group < 2 ? sub.dl0 : sub.dl1;
+        const uint32_t low = f2_to_u32(d * (-1.0f + delta), d * delta);
+        const uint32_t high = f2h(d * (1.0f + delta));
         return make_uint4(iq1_s_half_pair(nibbles, low, high), iq1_s_half_pair(nibbles >> 16, low, high),
                           iq1_s_half_pair(nibbles >> 4, low, high), iq1_s_half_pair(nibbles >> 20, low, high));
+    } else if constexpr (Type == kIQ2_XS) {
+        const auto raw = iqf_load<Type>(row, step);
+        const uint32_t q = ((group < 2 ? raw.a : raw.b) >> (16 * (group & 1))) & 65535u;
+        const uint32_t signs = iq_signs8(q >> 9);
+        const float scale = iqf_h2f(raw.c) * (0.5f + (float) ((raw.c >> (16 + 4 * (group >> 1))) & 15u)) * 0.25f;
+        const uint64_t values = iq2xs_grid_at(q & 511u);
+        const uint32_t low = (uint32_t) values, high = (uint32_t) (values >> 32);
+        return make_uint4(iq2_xxs_half_pair(low, scale, signs), iq2_xxs_half_pair(low >> 16, scale, signs >> 2),
+                          iq2_xxs_half_pair(high, scale, signs >> 4), iq2_xxs_half_pair(high >> 16, scale, signs >> 6));
     } else {
         static_assert(Type == kIQ2_XXS);
         return iq2_xxs_half_fragment(row, step, group);
@@ -6519,16 +6533,76 @@ __global__ void iq_expand_f16_kernel(const uint8_t* __restrict__ weight, size_t 
     if (group < groups) out[group] = iq_prefill_half_fragment<Type>(weight, (int) (group / 4), group % 4);
 }
 
+__device__ __forceinline__ int iq_prefill_limit_row(int row, int begin, int rows) {
+    return max(begin, min(row, begin + rows));
+}
+
+__global__ void iq_prefill_tiles_kernel(const int* starts, int* tiles, int experts, int row_begin, int rows,
+                                         int max_expert_rows, int tile_rows, int min_expert_rows) {
+    using Scan = cub::BlockScan<int, kIqPrefillMaxExperts>;
+    __shared__ Scan::TempStorage scratch;
+    const int e = threadIdx.x;
+    int n = 0;
+    if (e < experts) {
+        const int first = starts[e], end = starts[e + 1];
+        const int size = end - first;
+        if (size >= min_expert_rows && (!max_expert_rows || size <= max_expert_rows))
+            n = iq_prefill_limit_row(end, row_begin, rows) - iq_prefill_limit_row(first, row_begin, rows);
+    }
+    int first, total;
+    Scan(scratch).ExclusiveSum((n + tile_rows - 1) / tile_rows, first, total);
+    if (e < experts) tiles[e] = first;
+    if (e == 0) tiles[experts] = total;
+}
+
+struct IqPrefillGroups {
+    const uint8_t* const* weights = nullptr;
+    size_t weight_offset = 0;
+    const int* starts = nullptr;
+    const int* tiles = nullptr;
+    int experts = 0;
+    int row_begin = 0;
+    int rows = 0;
+};
+
 // Expand the same FP16 pairs as decode_f16, reuse them across the warp's token tiles, and reduce
 // eight FP32 partials in the CTA. The expanded weights stay in registers.
-template <int Type, int TokenTiles, bool Scatter>
+template <int Type, int TokenTiles, bool Scatter, bool Grouped = false>
 __global__ void __launch_bounds__(256)
 iq_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __restrict__ x, int N, int K, int T,
                        float* __restrict__ output, const int* __restrict__ tokens,
-                       const float* __restrict__ route_weights) {
+                       const float* __restrict__ route_weights, IqPrefillGroups grouped) {
     constexpr int splits = 8;
     const int lane = threadIdx.x % 32, split = threadIdx.x / 32, group = lane / 4, pair = lane % 4;
-    const int row = 16 * blockIdx.x + group, token_base = 8 * TokenTiles * blockIdx.y;
+    const int row = 16 * blockIdx.x + group;
+    int token_base = 8 * TokenTiles * blockIdx.y, first_row = 0;
+    if constexpr (Grouped) {
+        static_assert(!Scatter);
+        constexpr int tile_rows = 8 * TokenTiles;
+        const int tile = blockIdx.y;
+        if (tile >= grouped.tiles[grouped.experts]) return;
+        int lo = 0, hi = grouped.experts;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) / 2;
+            if (grouped.tiles[mid] <= tile) lo = mid;
+            else hi = mid;
+        }
+        const int begin = iq_prefill_limit_row(grouped.starts[lo], grouped.row_begin, grouped.rows);
+        const int end = iq_prefill_limit_row(grouped.starts[lo + 1], grouped.row_begin, grouped.rows);
+        first_row = begin + (tile - grouped.tiles[lo]) * tile_rows;
+        T = min(tile_rows, end - first_row);
+        weights = grouped.weights[lo] + grouped.weight_offset;
+        output += (size_t) (first_row - grouped.row_begin) * N;
+        token_base = 0;
+    }
+    int source_rows[TokenTiles];
+    if constexpr (Grouped) {
+#pragma unroll
+        for (int tile = 0; tile < TokenTiles; ++tile) {
+            const int r = first_row + min(tile * 8 + group, T - 1);
+            source_rows[tile] = tokens ? tokens[r] : r - grouped.row_begin;
+        }
+    }
     const size_t row_bytes = (size_t) (K / 256) * IqFast<Type>::B;
     const uint8_t* w0 = weights + (size_t) row * row_bytes;
     const uint8_t* w1 = w0 + 8 * row_bytes;
@@ -6540,7 +6614,10 @@ iq_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __re
         const uint32_t high[4] = {a0.y, a1.y, a0.w, a1.w};
 #pragma unroll
         for (int tile = 0; tile < TokenTiles; ++tile) {
-            const int token = min(token_base + tile * 8 + group, T - 1);
+            if constexpr (Grouped) {
+                if (tile * 8 >= T) break;
+            }
+            const int token = Grouped ? source_rows[tile] : min(token_base + tile * 8 + group, T - 1);
             const uint4 v = *(const uint4*) (x + (size_t) token * K + step * 32 + pair * 8);
             mma16816(accum[tile], low, v.x, v.z);
             mma16816(accum[tile], high, v.y, v.w);
@@ -6551,7 +6628,7 @@ iq_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __re
     for (int tile = 0; tile < TokenTiles; ++tile)
         partial[split][tile][lane] = make_float4(accum[tile][0], accum[tile][1], accum[tile][2], accum[tile][3]);
     __syncthreads();
-    if (split >= TokenTiles) return;
+    if (split >= TokenTiles || (Grouped && split * 8 >= T)) return;
     float4 sum = partial[0][split][lane];
 #pragma unroll
     for (int i = 1; i < splits; ++i) {
@@ -8169,32 +8246,44 @@ void attn_decode_rdna_set(int mode) { g_attn_rdna = mode; }
 int attn_decode_rdna_mode() { return g_attn_rdna; }
 
 // out [T][C] = sum of a token's picks' wtr[row] y[row], in row order (= expert order); a block a token
+template <bool Ranged = false>
 __global__ void moe_rows_combine_kernel(const float* __restrict__ y, const int* __restrict__ inv,
-                                        const float* __restrict__ wtr, int K, int C, float* __restrict__ out) {
+                                        const float* __restrict__ wtr, int K, int C, int row_begin, int rows,
+                                        float* __restrict__ out) {
     const int t = blockIdx.x;
-    int r[16];
+    int r[16], n = 0;
     const int kk = K < 16 ? K : 16;
     for (int k = 0; k < kk; ++k) {   // (insertion sort of a token's few rows)
-        int v = inv[(size_t) t * K + k], j = k;
+        const int v = inv[(size_t) t * K + k];
+        if constexpr (Ranged) if (v < row_begin || v >= row_begin + rows) continue;
+        int j = n++;
         while (j > 0 && r[j - 1] > v) r[j] = r[j - 1], --j;
         r[j] = v;
     }
     for (int c4 = threadIdx.x; c4 < C / 4; c4 += blockDim.x) {
-        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        for (int k = 0; k < kk; ++k) {
+        auto& dst = ((float4*) (out + (size_t) t * C))[c4];
+        float4 a = Ranged && row_begin ? dst : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < n; ++k) {
             const float w = wtr[r[k]];
-            const float4 v = ((const float4*) (y + (size_t) r[k] * C))[c4];
+            const float4 v = ((const float4*) (y + (size_t) (r[k] - row_begin) * C))[c4];
             a.x = fmaf(w, v.x, a.x), a.y = fmaf(w, v.y, a.y), a.z = fmaf(w, v.z, a.z), a.w = fmaf(w, v.w, a.w);
         }
-        ((float4*) (out + (size_t) t * C))[c4] = a;
+        dst = a;
     }
 }
 void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
                       cudaStream_t s) {
     if (T <= 0) return;
-    MAYA_LAUNCH(T, 256, s, moe_rows_combine_kernel)(y32, inv, wtr, K, C, out);
+    MAYA_LAUNCH(T, 256, s, moe_rows_combine_kernel<false>)(y32, inv, wtr, K, C, 0, 0, out);
     check("moe_rows_combine");
 }
+#ifndef MAYA_GPU_PORTABLE
+void moe_rows_combine_range(const float* y32, const int* inv, const float* wtr, int T, int K, int C,
+                            int row_begin, int rows, float* out, cudaStream_t s) {
+    MAYA_LAUNCH(T, 256, s, moe_rows_combine_kernel<true>)(y32, inv, wtr, K, C, row_begin, rows, out);
+    check("moe_rows_combine_range");
+}
+#endif
 
 #ifdef MAYA_USE_HIP
 template <bool F16Out>
@@ -11477,13 +11566,13 @@ static bool launch_iq_prefill_gemm(const uint8_t* weights, const uint16_t* x, in
         return false;
     if (T <= 16)
         MAYA_LAUNCH(dim3(N / 16, (T + 7) / 8), 256, s, iq_prefill_gemm_kernel<Type, 1, Scatter>)(
-            weights, x, N, K, T, out, tokens, route_weights);
+            weights, x, N, K, T, out, tokens, route_weights, {});
     else if (T <= 32)
         MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 4, Scatter>)(
-            weights, x, N, K, T, out, tokens, route_weights);
+            weights, x, N, K, T, out, tokens, route_weights, {});
     else
         MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 8, Scatter>)(
-            weights, x, N, K, T, out, tokens, route_weights);
+            weights, x, N, K, T, out, tokens, route_weights, {});
     check("iq_prefill_gemm");
     return true;
 }
@@ -11506,6 +11595,43 @@ bool iq1_s_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K,
 }
 
 #ifndef MAYA_GPU_PORTABLE
+void iq_prefill_tile_offsets(const int* starts, int* tiles, int experts, int row_begin, int rows, cudaStream_t s,
+                             int max_expert_rows, int tile_rows, int min_expert_rows) {
+    MAYA_LAUNCH(1, kIqPrefillMaxExperts, s, iq_prefill_tiles_kernel)(starts, tiles, experts, row_begin, rows,
+                                                                  max_expert_rows, tile_rows, min_expert_rows);
+    check("iq_prefill_tile_offsets");
+}
+
+void iq_prefill_grouped_gemm(int type, const uint8_t* const* weights, size_t weight_offset,
+                            const uint16_t* x, const int* token_rows, int N, int K, int row_begin, int rows, int experts,
+                            const int* starts, const int* tiles, float* output, cudaStream_t s, int max_tiles,
+                            int tile_rows) {
+    // Sum of the expert tile counts is bounded by one partial tile per expert
+    // plus the number of full tiles. CTAs beyond the device's total return.
+    const dim3 launch(N / 16, max_tiles ? max_tiles : experts + rows / tile_rows);
+    const IqPrefillGroups groups{weights, weight_offset, starts, tiles, experts, row_begin, rows};
+    auto enqueue = [&]<int Type>() {
+        auto tile = [&]<int TokenTiles>() {
+            MAYA_LAUNCH(launch, 256, s, iq_prefill_gemm_kernel<Type, TokenTiles, false, true>)(
+                nullptr, x, N, K, 0, output, token_rows, nullptr, groups);
+        };
+        switch (tile_rows) {
+        case 8: tile.template operator()<1>(); break;
+        case 32: tile.template operator()<4>(); break;
+        case kIqPrefillRowsPerTile: tile.template operator()<kIqPrefillRowsPerTile / 8>(); break;
+        default: std::abort();
+        }
+    };
+    switch (type) {
+    case kIQ2_XXS: enqueue.template operator()<kIQ2_XXS>(); break;
+    case kIQ2_XS: enqueue.template operator()<kIQ2_XS>(); break;
+    case kIQ1_S: enqueue.template operator()<kIQ1_S>(); break;
+    case kIQ1_M: enqueue.template operator()<kIQ1_M>(); break;
+    default: std::abort();
+    }
+    check("iq_prefill_grouped_gemm");
+}
+
 bool iq_prefill_gemm_scatter(int type, const uint8_t* weights, const uint16_t* x, int N, int K, int T,
                              const int* tokens, const float* route_weights, float* out, cudaStream_t s) {
     if (type == kIQ1_S)

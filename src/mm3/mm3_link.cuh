@@ -76,9 +76,10 @@ struct Links {
     // devs: the members' devices; used[a * n + b]: a's bytes go to b; tbuf / tbytes: a buffer of each member idle
     // until the first copy (the test copies go through them); st: each member's stream; max_bytes: the largest copy
     // (a half is min(max_bytes, piece_bytes)); env_host: the setting that forces host memory, for the messages.
+    // A caller opting into verified peer access can skip the latency-based choice.
     bool setup(const std::vector<int>& devs, const std::vector<char>& used, const std::vector<void*>& tbuf, size_t tbytes,
                const std::vector<cudaStream_t>& st, bool force_host, bool force_peer, size_t max_bytes,
-               size_t piece_bytes, const char* env_host, std::string& err) {
+               size_t piece_bytes, const char* env_host, std::string& err, bool measure_transport = true) {
         dev = devs;
         const size_t N = dev.size();
         kind.assign(N * N, kUnused);
@@ -194,8 +195,8 @@ struct Links {
         }
         // (a pair the driver would copy, both ways: the shorter wait is measured - pick_by_time)
         const char* pick_env = std::getenv("MAYA_LINK_PICK");
-        if (!pick_env || (std::strcmp(pick_env, "driver") != 0 && std::strcmp(pick_env, "off") != 0 &&
-                          std::strcmp(pick_env, "0") != 0))
+        if (measure_transport && (!pick_env || (std::strcmp(pick_env, "driver") != 0 &&
+                                  std::strcmp(pick_env, "off") != 0 && std::strcmp(pick_env, "0") != 0)))
             if (!pick_by_time(used, tbuf, std::min(piece_bytes, tbytes), st, err)) {
                 std::fprintf(stderr, "INFO %s; keeping the driver's copy\n", err.c_str());
                 err.clear();

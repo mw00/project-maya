@@ -509,6 +509,22 @@ struct MvAlt {
 bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s);
 bool iq1_s_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s);
 #ifndef MAYA_GPU_PORTABLE
+// Stream-ordered grouped prefill over resident experts. All row boundaries and
+// tile offsets are device arrays of experts + 1 integers.
+inline constexpr int kIqPrefillMaxExperts = 512;
+inline constexpr int kIqPrefillRowsPerTile = 64;
+void iq_prefill_tile_offsets(const int* starts, int* tiles, int experts, int row_begin, int rows, cudaStream_t s,
+                             int max_expert_rows = 0, int tile_rows = kIqPrefillRowsPerTile,
+                             int min_expert_rows = 1);
+void iq_prefill_grouped_gemm(int type, const uint8_t* const* weights, size_t weight_offset,
+                            const uint16_t* x, const int* token_rows, int N, int K, int row_begin, int rows, int experts,
+                            const int* starts, const int* tiles, float* output, cudaStream_t s, int max_tiles = 0,
+                            int tile_rows = kIqPrefillRowsPerTile);
+
+// Accumulate one contiguous span of sorted route rows, keeping the expert order across spans.
+void moe_rows_combine_range(const float* y32, const int* inv, const float* wtr, int T, int K, int C,
+                            int row_begin, int rows, float* out, cudaStream_t s);
+
 /// Accumulate a down projection into distinct token rows, using the same weighted FP32 sum as a separate scatter.
 bool iq_prefill_gemm_scatter(int type, const uint8_t* weights, const uint16_t* x, int N, int K, int T,
                              const int* tokens, const float* route_weights, float* out, cudaStream_t s);

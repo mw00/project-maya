@@ -1775,6 +1775,7 @@ struct Work {
     uint16_t *kv_k16 = nullptr, *kv_v16 = nullptr;
     int kv_tmp_cap = 0;
     int* pos;
+    int* prefill_tokens_h = nullptr;  // pinned, separate from decode and split by prompt chunk
     float* rlog;
     float* token_rlog;  // [E] immediately before xq[0], so a peer receives logits and input together
     int* route_d;       // contiguous [S] top (int) followed by [S] weights (float)
@@ -2159,8 +2160,46 @@ void use_dev(int d) {
 void* g_layer_state_host = nullptr;
 ik2::layer_handoff::Packing g_layer_state_pack;
 cudaEvent_t g_layer_state_ready[ik2::layer_handoff::kSpans][ik2::pfx_copy::kPipelinePieces]{};
+cudaEvent_t g_layer_peer_received = nullptr;  // GPU 1, nonnull only after peer validation
+cudaEvent_t g_layer_receiver_idle = nullptr;  // GPU 1, prior chunk released its boundary rows
 int g_layer_tile_rows = 0;
 std::vector<cudaEvent_t> g_layer_tile_ready;
+
+void layer_peer_init(int width) {
+    const char* requested = std::getenv("IK2_LAYER_PEER");
+    if (!requested || !std::atoi(requested)) return;
+    const char* force_host = std::getenv("IK2_HOST_STAGE");
+    if (force_host && std::atoi(force_host)) {
+        std::fprintf(stderr, "layer-local: IK2_HOST_STAGE=1 selects pinned RAM for handoffs\n");
+        return;
+    }
+    if (gpulink::iommu_translates(0) || gpulink::iommu_translates(1)) {
+        std::fprintf(stderr, "layer-local: peer handoff unavailable (translating IOMMU); using pinned RAM\n");
+        return;
+    }
+    // Both workspaces are idle during startup. Reuse the existing
+    // bidirectional validation and require actual enabled peer access.
+    gpulink::Links probe;
+    std::string error;
+    const size_t size = std::min(dev_work(0).blk_ld, dev_work(1).blk_ld) * width * sizeof(float);
+    if (!probe.setup({0, 1}, {0, 1, 1, 0}, {dev_work(0).h, dev_work(1).h}, size,
+                     {g_dev[0].s, g_dev[1].s}, false, false, 1, 1, "IK2_HOST_STAGE", error, /*measure_transport=*/false))
+        die(error);
+    for (int d = 0; d < 2; ++d) {
+        use_dev(d);
+        if (probe.out[d]) CU(cudaEventDestroy(probe.out[d]));
+        for (const auto& half : probe.half[d]) {
+            if (half.in) CU(cudaEventDestroy(half.in));
+            if (half.buf) CU(cudaFreeHost(half.buf));
+        }
+    }
+    if (probe.all_peer)
+        CU(cudaEventCreateWithFlags(&g_layer_peer_received, cudaEventDisableTiming));
+    std::fprintf(stderr, "layer-local: %s (%s)\n",
+                 g_layer_peer_received ? "direct peer handoff enabled" : "using pinned RAM for handoffs",
+                 probe.say.c_str());
+    use_dev(0);
+}
 
 int layer_handoff(int rows, int width, int banks, int attn_chunk = 0) {
     if (banks != ik2::layer_handoff::kBanks || rows < 1 || (size_t) rows > dev_work(0).blk_ld ||
@@ -2171,6 +2210,16 @@ int layer_handoff(int rows, int width, int banks, int attn_chunk = 0) {
         return ik2::layer_handoff::State{W.h + offset, W.blocks + offset, W.pos + row, W.blk_ld * width};
     };
     namespace handoff = ik2::layer_handoff;
+    auto transfer = [&](int row, int count, void* host, cudaStream_t receive, bool split_spans) {
+        const auto from = state(dev_work(0), row);
+        const auto to = state(dev_work(1), row);
+        if (g_layer_peer_received)
+            CU(handoff::copy_peer(from, to, count, width, g_layer_state_ready[0][0], g_layer_peer_received,
+                                  g_dev[0].s, receive, g_layer_state_pack));
+        else
+            CU(handoff::copy(from, to, count, width, host, g_layer_state_ready, g_dev[0].s, receive,
+                             g_layer_state_pack, split_spans));
+    };
     const int tiles = attn_chunk && g_layer_tile_rows && g_layer_tile_rows % attn_chunk == 0
         ? handoff::tile_count(rows, g_layer_tile_rows) : 0;
     if (tiles > 1) {
@@ -2178,15 +2227,13 @@ int layer_handoff(int rows, int width, int banks, int attn_chunk = 0) {
         // Waits on the receive stream bind to the current records before the next tile reuses the span events.
         for (int i = 0, row = 0; i < tiles; ++i) {
             const int count = i + 1 == tiles ? rows - row : g_layer_tile_rows;
-            CU(handoff::copy(state(dev_work(0), row), state(dev_work(1), row), count, width, host,
-                             g_layer_state_ready, g_dev[0].s, g_dev[1].cs, g_layer_state_pack, false));
+            transfer(row, count, host, g_dev[1].cs, false);
             CU(cudaEventRecord(g_layer_tile_ready[i], g_dev[1].cs));
-            host += handoff::bytes(count, width, g_layer_state_pack.banks);
+            if (!g_layer_peer_received) host += handoff::bytes(count, width, g_layer_state_pack.banks);
             row += count;
         }
     } else {
-        CU(handoff::copy(state(dev_work(0), 0), state(dev_work(1), 0), rows, width, g_layer_state_host,
-                         g_layer_state_ready, g_dev[0].s, g_dev[1].s, g_layer_state_pack));
+        transfer(0, rows, g_layer_state_host, g_dev[1].s, true);
     }
     CU(cudaSetDevice(0));   // use_dev() owns the change of the engine's current device
     return tiles > 1 ? tiles : 0;
@@ -3101,6 +3148,15 @@ void pfx_end(float* out, int T, int C);
 #ifdef MAYA_USE_HIP
 static const uint8_t* hip_lent_ptr(size_t key);
 #endif
+void prefill_expert_gemm(const uint16_t* weights, int out_cols, int width, const uint16_t* input,
+                         int rows, float* out) {
+#ifdef MAYA_IK2_CUBLASLT
+    auto& lt = g_dev[g_cur].expert_lt;
+    if (g_pfx_pass && lt && lt->matmul(weights, input, out_cols, width, rows, out, g_s)) return;
+#endif
+    gemm16(weights, out_cols, width, input, rows, out, out_cols);
+}
+
 void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq16, const int* top, const float* w,
                      const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp,
                      bool defer_add = false, bool* did_defer = nullptr, int ps_ovr = -1, float* tmp_ovr = nullptr) {
@@ -3269,14 +3325,6 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             CU(cudaMemcpyAsync(X.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
         }
 
-        auto expert_gemm = [&](const uint16_t* weights, int out_cols, int width, const uint16_t* input,
-                               int rows, float* out) {
-#ifdef MAYA_IK2_CUBLASLT
-            auto& lt = g_dev[g_cur].expert_lt;
-            if (g_pfx_pass && lt && lt->matmul(weights, input, out_cols, width, rows, out, g_s)) return;
-#endif
-            gemm16(weights, out_cols, width, input, rows, out, out_cols);
-        };
         // an expert's gate / up ([n][2 F] F32 from n FP16 rows of C) and down ([n][C] from n rows of F)
         auto gate_up = [&](int e, const uint16_t* x16, int n, float* gu) {
             const uint8_t* sl = X.slot_ptrs[e];
@@ -3287,13 +3335,13 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 k::decode_f16(Ly.ty[0], sl, (size_t) F * C, X.w16, g_s);
                 k::decode_f16(Ly.ty[1], sl + Ly.eb[0], (size_t) F * C, X.w16 + (size_t) F * C, g_s);
             }
-            expert_gemm(X.w16, 2 * F, C, x16, n, gu);
+            prefill_expert_gemm(X.w16, 2 * F, C, x16, n, gu);
         };
         auto down = [&](int e, const uint16_t* h16, int n, float* y) {
             const uint8_t* packed_down = X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1];
             if (pfx_fused_down_wanted(Ly.ty[2], n) && pfx_fused_down(Ly.ty[2], packed_down, h16, C, F, n, y, g_s)) return;
             k::decode_f16(Ly.ty[2], packed_down, (size_t) C * F, X.w16, g_s);
-            expert_gemm(X.w16, C, F, h16, n, y);
+            prefill_expert_gemm(X.w16, C, F, h16, n, y);
         };
         // IK2_BATCH_PREFILL=1 (one GPU, every pick's expert in VRAM, a chunk of 64 tokens or more, the scratch big
         // enough): the chunk's picks gathered once, grouped by expert; each expert's gate / up and down over its rows;
@@ -6509,9 +6557,32 @@ static struct HipLprof {
 } g_hip_lprof;
 #endif
 
+struct TokenHeadOutput {
+    float* logits;
+    float* logits_host;
+    int* argmax_host;
+    int* candidates_host;
+};
+
+void finish_token_head(const Config& c, const Work& work, OutMode mode, TokenHeadOutput out, bool argmax_on_host = true) {
+    if (mode == OutMode::kArgmax) {
+        k::argmax_sum(out.logits, nullptr, nullptr, c.n_vocab, work.argmax_d, g_s);
+        if (argmax_on_host) CU(cudaMemcpyAsync(out.argmax_host, work.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
+    } else {
+        // The cap keeps both the full logits and compact candidates in the sampler's range.
+        k::softcap(out.logits, (size_t) c.n_rows, c.logit_cap, g_s);
+        if (mode == OutMode::kCand) {
+            k::cand_topk(out.logits, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap, work.cand_part, work.cand_d, g_s);
+            CU(cudaMemcpyAsync(out.candidates_host, work.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
+        } else {
+            CU(cudaMemcpyAsync(out.logits_host, out.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+        }
+    }
+}
+
 // One token's launches. The first stage takes its embedding and position from pinned host input.
 void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int end = -1,
-                         const int* burst_input = nullptr, bool argmax_on_host = true) {
+                         const int* burst_input = nullptr, bool argmax_on_host = true, float* deferred_head = nullptr) {
     const bool skip_fetch = g_off && g_offs.noplan && g_offs.all_resident && !g_graph && !g_lane;
 #ifdef MAYA_USE_HIP
     g_hip_lprof.setup(M.c.n_visit);
@@ -7243,7 +7314,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int
             combine_write(W, Ly, c.K, C, abl::cur(), peer_rows);
     }
     if (skip_fetch) g_offs.resident_picks += (unsigned long long) c.n_visit * c.K;
-    if (out_mode == OutMode::kNone) return;
+    if (out_mode == OutMode::kNone && !deferred_head) return;
     {   // the head
 #ifdef MAYA_USE_HIP
         if (!hip_head_normed) {
@@ -7255,26 +7326,19 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int
 #ifdef MAYA_USE_HIP
         outs.w[0] = M.out_norm, outs.y32[0] = W.xq;
 #else
-        outs.w[0] = M.out_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
+        outs.w[0] = M.out_norm;
+        outs.y16[0] = deferred_head ? nullptr : W.x16;
+        outs.y32[0] = deferred_head ? deferred_head : W.xq;
 #endif
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
 #ifdef MAYA_USE_HIP
         }
 #endif
+        if (deferred_head) return;
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
         mv1(M.out_w, W.xq, W.logits);
-        if (out_mode == OutMode::kArgmax) {
-            k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
-            if (argmax_on_host) CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
-        } else if (out_mode == OutMode::kCand) {   // (the softcap keeps the logits within +- logit_cap)
-            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-            k::cand_topk(W.logits, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap, W.cand_part, W.cand_d, g_s);
-            CU(cudaMemcpyAsync(W.cand_h, W.cand_d, (size_t) (2 + 2 * kCandCap) * 4, cudaMemcpyDeviceToHost, g_s));
-        } else {
-            k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
-            CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
-        }
+        finish_token_head(c, W, out_mode, {W.logits, W.logits_h, W.argmax_h, W.cand_h}, argmax_on_host);
 #ifdef MAYA_USE_HIP
         if (lprof) CU(cudaEventRecord(g_hip_lprof.ev_hd, g_s));
 #endif
@@ -10996,6 +11060,8 @@ struct LayerPipelineSlot {
     cudaEvent_t ready = nullptr, done = nullptr;
 };
 std::array<LayerPipelineSlot, kParMax> g_layer_slots;
+struct PipelineHeadJob { int slot; OutMode mode; };
+float *g_pipeline_head_rows = nullptr, *g_pipeline_pack_rows = nullptr, *g_pipeline_pack_logits = nullptr;
 #endif
 size_t g_dense_bytes = 0, g_exp_bytes = 0;     // (the VRAM line's weights and STAT's experts, as the plan counted them)
 // the VRAM line's parts a device (d < n_gpu), as the load measured them: its free memory before and after each step
@@ -11122,7 +11188,9 @@ void pipeline_init(Model& M) {
     use_dev(0);
     for (int i = 0; i < g_par; ++i) {
         auto& slot = g_layer_slots[i];
-        CU(cudaHostAlloc(&slot.handoff, ik2::layer_handoff::bytes(1, C), cudaHostAllocPortable));
+        const size_t boundary = ik2::layer_handoff::bytes(1, C);
+        if (g_layer_peer_received) CU(cudaMalloc(&slot.handoff, boundary));
+        else CU(cudaHostAlloc(&slot.handoff, boundary, cudaHostAllocPortable));
         CU(cudaHostAlloc(&slot.input_host, 2 * sizeof(int), cudaHostAllocPortable));
         CU(cudaHostAlloc(&slot.argmax, sizeof(int), cudaHostAllocPortable));
         *slot.argmax = -1;
@@ -11133,12 +11201,23 @@ void pipeline_init(Model& M) {
     const bool compact = pipeline_compact(), async = pipeline_async();
     if (!compact && !async) return;
     use_dev(1);
+    const char* batch_head = getenv("IK2_PIPE_BATCH_HEAD");
+    const bool batch = batch_head && std::atoi(batch_head) && async && g_par > 1 && M.out_w.q8 && !M.out_w.nseg;
+    float* batch_logits = nullptr;
+    if (batch) {
+        g_pipeline_head_rows = dalloc<float>((size_t) g_par * C);
+        batch_logits = dalloc<float>((size_t) g_par * M.c.n_rows);
+        if (g_par > 2) {
+            g_pipeline_pack_rows = dalloc<float>((size_t) (g_par - 1) * C);
+            g_pipeline_pack_logits = dalloc<float>((size_t) (g_par - 1) * M.c.n_rows);
+        }
+        std::fprintf(stderr, "decode: batch the output projection for ready layer-local slots\n");
+    }
     for (int i = 0; i < g_par; ++i) {
         auto& slot = g_layer_slots[i];
-        if (compact) {
-            slot.logits_device = dalloc<float>(M.c.n_rows);
-            CU(cudaHostAlloc(&slot.candidates, (2 + 2 * kCandCap) * sizeof(int), cudaHostAllocPortable));
-        }
+        if (batch) slot.logits_device = batch_logits + (size_t) i * M.c.n_rows;
+        else if (compact) slot.logits_device = dalloc<float>(M.c.n_rows);
+        if (compact) CU(cudaHostAlloc(&slot.candidates, (2 + 2 * kCandCap) * sizeof(int), cudaHostAllocPortable));
         if (async) CU(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming | cudaEventBlockingSync));
     }
 }
@@ -11176,8 +11255,15 @@ void pipeline_candidates(int slot_id, OutMode mode, int vocab, std::vector<std::
 void pipeline_handoff(const Work& W, int width, uint8_t* slab, bool send) {
     const size_t row = (size_t) width * sizeof(float);
     auto copy = [&](void* device, size_t bytes) {
-        CU(cudaMemcpyAsync(send ? slab : device, send ? device : slab, bytes,
-                           send ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, g_s));
+        if (g_layer_peer_received) {
+            // Later slots can reuse GPU 0's work buffers before GPU 1
+            // consumes this slot, so keep its boundary on GPU 0.
+            if (send) CU(cudaMemcpyAsync(slab, device, bytes, cudaMemcpyDeviceToDevice, g_s));
+            else CU(cudaMemcpyPeerAsync(device, 1, slab, 0, bytes, g_s));
+        } else {
+            CU(cudaMemcpyAsync(send ? slab : device, send ? device : slab, bytes,
+                               send ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, g_s));
+        }
         slab += bytes;
     };
     copy(W.h, row);
@@ -11186,7 +11272,8 @@ void pipeline_handoff(const Work& W, int width, uint8_t* slab, bool send) {
     copy(W.pos, sizeof(int));
 }
 
-void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMode mode, bool signal_done = false) {
+void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMode mode, bool signal_done = false,
+                    bool defer_head = false) {
     auto& slot = g_layer_slots[slot_id];
     bind_slot(M, slot_id);
     use_dev(send ? 0 : 1);
@@ -11198,6 +11285,7 @@ void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMod
         work.logits = slot.logits_device;
         work.cand_h = slot.candidates;
     }
+    if (defer_head) mode = OutMode::kNone;
     FastGraph& graph = send ? slot.first : slot.last[(int) mode];
     if (send) {
         slot.input_host[0] = token;
@@ -11218,7 +11306,8 @@ void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMod
     auto launch = [&] {
         fast_token_launches(M, work, send ? OutMode::kNone : mode,
                             send ? 0 : kLayerBoundary, send ? kLayerBoundary : M.c.n_visit,
-                            send && M.embd_device ? slot.input : nullptr);
+                            send && M.embd_device ? slot.input : nullptr, true,
+                            defer_head ? g_pipeline_head_rows + (size_t) slot_id * M.c.C : nullptr);
     };
     if (g_graph && !graph.exec && !g_graph_full) {
         CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
@@ -11234,6 +11323,42 @@ void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMod
     } else if (signal_done) {
         CU(cudaEventRecord(slot.done, g_s));
     }
+}
+
+void pipeline_batch_heads(Model& M, const PipelineHeadJob* jobs, int count) {
+    use_dev(1);
+    const Config& c = M.c;
+    Work& work = dev_work(1);
+    int first = jobs[0].slot, last = first;
+    for (int i = 1; i < count; ++i) {
+        first = std::min(first, jobs[i].slot);
+        last = std::max(last, jobs[i].slot);
+    }
+    const bool contiguous = last - first + 1 == count;
+    const float* input = g_pipeline_head_rows + (size_t) first * c.C;
+    float* logits = g_layer_slots[first].logits_device;
+    if (!contiguous) {
+        for (int i = 0; i < count; ++i) {
+            const float* row = g_pipeline_head_rows + (size_t) jobs[i].slot * c.C;
+            CU(cudaMemcpyAsync(g_pipeline_pack_rows + (size_t) i * c.C, row, (size_t) c.C * sizeof(float),
+                               cudaMemcpyDeviceToDevice, g_s));
+        }
+        input = g_pipeline_pack_rows;
+        logits = g_pipeline_pack_logits;
+    }
+    exact_rows(M.out_w, 0, c.n_rows, input, c.C, count, logits, c.n_rows);
+    for (int i = 0; i < count; ++i) {
+        const auto [slot_id, mode] = jobs[i];
+        auto& slot = g_layer_slots[slot_id];
+        float* row = logits + (size_t) (contiguous ? slot_id - first : i) * c.n_rows;
+        if (!contiguous && mode == OutMode::kCand) {
+            // The CPU may need the logits after another group has reused the packed buffer.
+            CU(cudaMemcpyAsync(slot.logits_device, row, (size_t) c.n_rows * sizeof(float), cudaMemcpyDeviceToDevice, g_s));
+            row = slot.logits_device;
+        }
+        finish_token_head(c, work, mode, {row, slot.logits, slot.argmax, slot.candidates});
+    }
+    for (int i = 0; i < count; ++i) CU(cudaEventRecord(g_layer_slots[jobs[i].slot].done, g_s));
 }
 #endif
 
@@ -12363,16 +12488,17 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     }
 }
 
-// The route scratch is free until the first layer routes, and the pinned position buffer can stage token IDs.
-bool embed_prefill_resident(const Model& M, Work& W, const int* tokens, int rows, int pos0) {
+// The route scratch is free until the first layer routes.
+bool embed_prefill_resident(const Model& M, Work& W, const int* tokens, int rows, int pos0, int host_offset = 0) {
     static const bool enabled = [] {
         const char* option = std::getenv("IK2_PREFILL_EMBED_VRAM");
         return option && std::atoi(option) != 0;
     }();
-    if (!enabled || !M.embd_device) return false;
+    if (!enabled || !M.embd_device || !W.prefill_tokens_h || (size_t) host_offset + rows > W.blk_ld) return false;
 
-    std::copy_n(tokens, rows, W.pos_h);
-    CU(cudaMemcpyAsync(W.route_d, W.pos_h, (size_t) rows * sizeof(int), cudaMemcpyHostToDevice, g_s));
+    int* staging = W.prefill_tokens_h + host_offset;
+    std::copy_n(tokens, rows, staging);
+    CU(cudaMemcpyAsync(W.route_d, staging, (size_t) rows * sizeof(int), cudaMemcpyHostToDevice, g_s));
     k::embedding_q4k_rms_rows(M.embd_device, W.route_d, M.embd_norm, rows, M.c.C, M.c.eps, W.h, W.pos, pos0, g_s);
     place_pictures(W.h, rows, pos0, M.c.C, g_s);
     return true;
@@ -13187,12 +13313,12 @@ uint16_t* g_sup_taps_f16 = nullptr;
 size_t g_sup_taps_f16_n = 0;
 #endif
 
-void prefill_sup_embed(Model& M, const int* tok, int T, int pos0) {
+bool prefill_sup_embed(Model& M, const int* tok, int T, int pos0, int host_offset = 0) {
     const Config& c = M.c;
     const int C = c.C;
     Work& W = dev_work(g_cur);
     // Embed and norm all T tokens in sub-chunks of <= W.Tm
-    if (!embed_prefill_resident(M, W, tok, T, pos0)) {
+    if (!embed_prefill_resident(M, W, tok, T, pos0, host_offset)) {
         const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
         for (int off = 0; off < T; off += W.Tm) {
             const int ts = std::min(W.Tm, T - off);
@@ -13205,10 +13331,130 @@ void prefill_sup_embed(Model& M, const int* tok, int T, int pos0) {
         }
         for (int t = 0; t < T; ++t) W.pos_h[t] = pos0 + t;
         CU(cudaMemcpyAsync(W.pos, W.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, g_s));
+        return false;
     }
+    return true;
 }
 
-void prefill_sup_enqueue_layer(Model& M, Layer& Ly, int l, int T, int pos0, int sub_chunk, int& nb, int handoff_tiles) {
+enum class PrefillExpertPath { host, device, hybrid };
+struct PrefillLayerPlan {
+    PrefillExpertPath path = PrefillExpertPath::host;
+    int capacity = 0;
+};
+
+#ifndef MAYA_GPU_PORTABLE
+int prefill_device_capacity(const Config& c, const Layer& layer, const Work& work, int rows) {
+    if (!work.prefill_routes.tiles || !g_fast || g_off || g_prof || !g_pop.empty() || !layer.tab_blob ||
+        g_seq_done + 1 < g_seq_next || rows < (work.prefill_routes.host_ready ? 16 : 128) ||
+        c.K > 16 || c.C % 256 || c.F % 256 ||
+        layer.ty[0] != k::kIQ2_XXS || layer.ty[1] != k::kIQ2_XXS) return 0;
+    const int down = layer.ty[2];
+    if (down != k::kIQ2_XXS && down != k::kIQ2_XS && down != k::kIQ1_S && down != k::kIQ1_M) return 0;
+    const size_t gate = work.gu32_bytes / (2 * c.F * sizeof(float));
+    const size_t down_scratch = work.lg_cap * sizeof(float) / (c.F * sizeof(uint16_t) + c.C * sizeof(float));
+    const size_t capacity = std::min({gate, down_scratch, (size_t) rows * c.K});
+    return capacity >= 128 ? (int) capacity : 0;
+}
+
+bool prefill_grouped_experts(const Config& c, Layer& layer, Work& work, int T, int capacity,
+                             const int* host_starts, int l) {
+    const auto& routing = work.prefill_routes;
+    const int C = c.C, F = c.F, S = T * c.K;
+    const size_t down_weight_offset = layer.eb[0] + layer.eb[1];
+    const int cutoff = host_starts ? k::kIqPrefillRowsPerTile : 0;
+    int small = 0;
+    std::array<int, 3> small_by_tile{};
+    auto& large = work.hit_exps;
+    large.clear();
+    if (host_starts) {
+        static const bool report = [] {
+            const char* v = std::getenv("IK2_PREFILL_EXPERT_HIST");
+            return v && std::atoi(v);
+        }();
+        std::array<int, 6> histogram{};
+        for (int e = 0; e < c.E; ++e) {
+            const int count = host_starts[e + 1] - host_starts[e];
+            if (!count) continue;
+            if (count <= cutoff) {
+                ++small;
+                if (routing.small_tiles) ++small_by_tile[count <= 8 ? 0 : count <= 32 ? 1 : 2];
+            } else large.push_back(e);
+            if (report)
+                ++histogram[count <= 8 ? 0 : count <= 32 ? 1 : count <= cutoff ? 2 : count <= 128 ? 3 : count <= 256 ? 4 : 5];
+        }
+        if (report)
+            std::fprintf(stderr, "prefill expert rows: layer=%d tokens=%d 1-8=%d 9-32=%d 33-64=%d 65-128=%d 129-256=%d 257+=%d\n",
+                         l, T, histogram[0], histogram[1], histogram[2], histogram[3], histogram[4], histogram[5]);
+        if (!small) return false;
+    }
+
+    struct TileGroup {
+        int tile_rows, min_expert_rows, max_expert_rows, max_tiles;
+        int* offsets;
+    };
+    std::array<TileGroup, 3> groups{};
+    int n_groups = 0;
+    if (routing.small_tiles && host_starts) {
+        constexpr std::array<int, 3> bounds{8, 32, k::kIqPrefillRowsPerTile};
+        for (int i = 0; i < (int) bounds.size(); ++i) {
+            const int lower = i == 0 ? 1 : bounds[i - 1] + 1;
+            if (small_by_tile[i])
+                groups[n_groups++] = {bounds[i], lower, bounds[i], small_by_tile[i], routing.tiles + i * (c.E + 1)};
+        }
+    } else {
+        const int width = routing.small_tiles && T <= 32 ? 32 : k::kIqPrefillRowsPerTile;
+        groups[n_groups++] = {width, 1, cutoff, small, routing.tiles};
+    }
+
+    // Reuse the attention's scratch, including for passes larger than one slab.
+    auto* activated = reinterpret_cast<uint16_t*>(work.lg);
+    auto* down = reinterpret_cast<float*>(activated + (size_t) capacity * F);
+    for (int first = 0; first < S; first += capacity) {
+        const int count = std::min(capacity, S - first);
+        auto large_rows = [&](const auto& project) {
+            for (int e : large) {
+                const int start = std::max(first, host_starts[e]);
+                const int end = std::min(first + count, host_starts[e + 1]);
+                if (end > start) project(layer.tab_h[e], start, end - start);
+            }
+        };
+        for (int i = 0; i < n_groups; ++i) {
+            const TileGroup& group = groups[i];
+            k::iq_prefill_tile_offsets(routing.starts, group.offsets, c.E, first, count, g_s, group.max_expert_rows,
+                                        group.tile_rows, group.min_expert_rows);
+            k::iq_prefill_grouped_gemm(layer.ty[0], layer.tab_blob, 0, work.xq16_sup, work.gidx, 2 * F, C, first,
+                                      count, c.E, routing.starts, group.offsets, work.gu32, g_s, group.max_tiles,
+                                      group.tile_rows);
+        }
+        large_rows([&](const uint8_t* weights, int start, int rows) {
+            MAYA_LAUNCH(rows, 256, g_s, gather_f16_16_kernel)(work.xq16_sup, work.gidx + start, rows, C, work.ex16);
+            k::decode_f16(layer.ty[0], weights, (size_t) 2 * F * C, work.w16, g_s);
+            prefill_expert_gemm(work.w16, 2 * F, C, work.ex16, rows, work.gu32 + (size_t) (start - first) * 2 * F);
+        });
+        k::swiglu_cap_f32(work.gu32, count, F, work.sg + first, work.su + first, c.gate_cap, c.up_cap, activated, g_s);
+        for (int i = 0; i < n_groups; ++i) {
+            const TileGroup& group = groups[i];
+            k::iq_prefill_grouped_gemm(layer.ty[2], layer.tab_blob, down_weight_offset, activated, nullptr, C, F,
+                                      first, count, c.E, routing.starts, group.offsets, down, g_s, group.max_tiles,
+                                      group.tile_rows);
+        }
+        large_rows([&](const uint8_t* weights, int start, int rows) {
+            const size_t offset = (size_t) (start - first);
+            k::decode_f16(layer.ty[2], weights + down_weight_offset, (size_t) C * F, work.w16, g_s);
+            prefill_expert_gemm(work.w16, C, F, activated + offset * F, rows, down + offset * C);
+        });
+        // Both paths write into the same sorted row layout, so the reduction
+        // visits the picks in expert order regardless of which GEMM ran them.
+        if (count == S) k::moe_rows_combine(down, work.inv, work.wtr, T, c.K, C, work.tmp, g_s);
+        else k::moe_rows_combine_range(down, work.inv, work.wtr, T, c.K, C, first, count, work.tmp, g_s);
+    }
+    conv_rec(layer, 3, work.tmp, layer.h_mlp, T, C);
+    conv_write(work.tmp, layer.h_mlp, layer.sc_mlp, T, C, work.r, work.h);
+    return true;
+}
+#endif
+
+PrefillLayerPlan prefill_sup_enqueue_layer(Model& M, Layer& Ly, int l, int T, int pos0, int sub_chunk, int& nb, int handoff_tiles) {
     const Config& c = M.c;
     const int C = c.C;
     Work& W = dev_work(g_cur);
@@ -13256,22 +13502,42 @@ void prefill_sup_enqueue_layer(Model& M, Layer& Ly, int l, int T, int pos0, int 
         CU(routes::sort(scratch, S, c.E, g_s));
         routes::starts<<<(c.E + 256) / 256, 256, 0, g_s>>>(scratch.sorted, scratch.starts, S, c.E, bits);
         CU(cudaGetLastError());
-        CU(cudaMemcpyAsync(W.route_h, scratch.starts, (c.E + 1) * sizeof(int), cudaMemcpyDeviceToHost, g_s));
+        const int capacity = prefill_device_capacity(c, Ly, W, T);
+        const bool hybrid = capacity && scratch.host_ready && T > k::kIqPrefillRowsPerTile;
+        if (!capacity || hybrid) {
+            CU(cudaMemcpyAsync(W.route_h, scratch.starts, (c.E + 1) * sizeof(int), cudaMemcpyDeviceToHost, g_s));
+            if (hybrid) CU(cudaEventRecord(scratch.host_ready, g_s));
+        }
         routes::rows<<<(S + 255) / 256, 256, 0, g_s>>>(scratch.sorted, rw, S, bits, c.K,
             Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], W.gidx, W.inv, W.sg, W.su, W.wtr);
         CU(cudaGetLastError());
-        return;
+        if (!capacity) return {};
+        if (hybrid) return {PrefillExpertPath::hybrid, capacity};
+        prefill_grouped_experts(c, Ly, W, T, capacity, nullptr, l);
+        return {PrefillExpertPath::device};
     }
 #endif
     CU(cudaMemcpyAsync(W.route_h, W.route_d, (size_t) S * 8, cudaMemcpyDeviceToHost, g_s));
+    return {};
 }
 
-void prefill_sup_finish_layer(Model& M, Layer& Ly, int l, int T, double& t_exp) {
+void prefill_sup_finish_layer(Model& M, Layer& Ly, int l, int T, double& t_exp, PrefillLayerPlan plan) {
+    if (plan.path == PrefillExpertPath::device) return;
     const Config& c = M.c;
     const int S = T * c.K;
     Work& W = dev_work(g_cur);
     ExpertCache& EC = dev_cache(g_cur);
-    CU(cudaStreamSynchronize(g_s));
+#ifndef MAYA_GPU_PORTABLE
+    if (plan.path == PrefillExpertPath::hybrid) {
+        // The part that still calls cuBLAS only needs the offsets. The GPU
+        // can keep preparing the selected rows while the CPU wakes up.
+        CU(cudaEventSynchronize(W.prefill_routes.host_ready));
+        if (prefill_grouped_experts(c, Ly, W, T, plan.capacity, W.route_h, l)) return;
+    } else
+#endif
+    {
+        CU(cudaStreamSynchronize(g_s));
+    }
 #ifndef MAYA_GPU_PORTABLE
     if (W.prefill_routes.temporary && !g_trace) {
         std::copy_n(W.route_h, c.E + 1, W.start.begin());
@@ -13700,8 +13966,8 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
                                        cudaMemcpyDeviceToHost, g_s));
             }
         }
-        prefill_sup_enqueue_layer(M, Ly, l, T, pos0, sub_chunk, nb, handoff_tiles);
-        prefill_sup_finish_layer(M, Ly, l, T, t_exp);
+        const auto plan = prefill_sup_enqueue_layer(M, Ly, l, T, pos0, sub_chunk, nb, handoff_tiles);
+        prefill_sup_finish_layer(M, Ly, l, T, t_exp, plan);
         if (pf) prefetch(l + depth, depth);
         g_pf.lap(g_pf.rest);
     }
@@ -13787,19 +14053,20 @@ void prefill_sup_pair(Model& M, const int* tokens, int rows, int pos, int sub_ch
     const int end = M.c.n_visit;
     auto layer = [&](int visit, int at, int& banks, int tiles = 0) {
         Layer& ly = bind_visit(M, visit);
-        prefill_sup_enqueue_layer(M, ly, M.V[visit].l, rows, at, sub_chunk, banks, tiles);
-        prefill_sup_finish_layer(M, ly, M.V[visit].l, rows, t_exp);
+        const auto plan = prefill_sup_enqueue_layer(M, ly, M.V[visit].l, rows, at, sub_chunk, banks, tiles);
+        prefill_sup_finish_layer(M, ly, M.V[visit].l, rows, t_exp, plan);
     };
 
     use_dev(0);
     g_pfx_pass = true;
-    prefill_sup_embed(M, tokens, rows, pos);
+    const bool resident_embedding = prefill_sup_embed(M, tokens, rows, pos);
     int first_banks = 0;
     for (int v = 0; v < kLayerBoundary; ++v) layer(v, pos, first_banks);
     const int first_tiles = layer_handoff(rows, width, first_banks, sub_chunk);
-    // The sender's compute stream also holds the downloads, so the new embedding
-    // cannot overwrite boundary state until the first chunk has been staged.
-    prefill_sup_embed(M, tokens + rows, rows, pos + rows);
+    // The sender's stream orders the next embedding after the first handoff's reads.
+    // Only the CPU embedding fallback reuses its pinned input for both chunks.
+    if (!resident_embedding) CU(cudaStreamSynchronize(g_s));
+    prefill_sup_embed(M, tokens + rows, rows, pos + rows, rows);
 
     int second_banks = 0;
     for (int v = 0; v < kLayerBoundary; ++v) {
@@ -13807,19 +14074,26 @@ void prefill_sup_pair(Model& M, const int* tokens, int rows, int pos, int sub_ch
         Layer& first = bind_visit(M, peer_v);
         Layer& second = bind_visit(M, v);
         use_dev(1);
-        prefill_sup_enqueue_layer(M, first, M.V[peer_v].l, rows, pos, sub_chunk, first_banks, v == 0 ? first_tiles : 0);
+        const auto first_plan = prefill_sup_enqueue_layer(M, first, M.V[peer_v].l, rows, pos, sub_chunk,
+                                                          first_banks, v == 0 ? first_tiles : 0);
         use_dev(0);
-        prefill_sup_enqueue_layer(M, second, M.V[v].l, rows, pos + rows, sub_chunk, second_banks, 0);
-        use_dev(1);
-        prefill_sup_finish_layer(M, first, M.V[peer_v].l, rows, t_exp);
-        use_dev(0);
-        prefill_sup_finish_layer(M, second, M.V[v].l, rows, t_exp);
+        const auto second_plan = prefill_sup_enqueue_layer(M, second, M.V[v].l, rows, pos + rows, sub_chunk,
+                                                           second_banks, 0);
+        if (first_plan.path != PrefillExpertPath::device) {
+            use_dev(1);
+            prefill_sup_finish_layer(M, first, M.V[peer_v].l, rows, t_exp, first_plan);
+        }
+        if (second_plan.path != PrefillExpertPath::device) {
+            use_dev(0);
+            prefill_sup_finish_layer(M, second, M.V[v].l, rows, t_exp, second_plan);
+        }
     }
-    // The next upload can reuse the receiving workspace and pinned slab only
-    // after the first chunk's final layer has finished.
+    // A device dependency holds the second transfer until GPU 1 releases
+    // its work buffers and the first transfer's staging memory.
     use_dev(1);
-    CU(cudaStreamSynchronize(g_s));
+    CU(cudaEventRecord(g_layer_receiver_idle, g_s));
     use_dev(0);
+    CU(cudaStreamWaitEvent(g_s, g_layer_receiver_idle, 0));
     const int second_tiles = layer_handoff(rows, width, second_banks, sub_chunk);
     use_dev(1);
     for (int v = kLayerBoundary; v < end; ++v)
@@ -16832,12 +17106,22 @@ int main(int argc, char** argv) {
     CU(cudaHostAlloc(&W.route_h, S_host * 8, cudaHostAllocPortable));
 #ifndef MAYA_GPU_PORTABLE
     const char* device_routes = getenv("IK2_LAYER_DEVICE_ROUTES");
-    if (g_layer_local && device_routes && std::atoi(device_routes) && W.T_sup > 0 &&
+    const char* device_moe = getenv("IK2_LAYER_DEVICE_MOE");
+    const bool hybrid = device_moe && std::strcmp(device_moe, "hybrid") == 0;
+    const bool grouped = device_moe && (hybrid || std::atoi(device_moe)) && c.E <= k::kIqPrefillMaxExperts &&
+                         k::arch_class() >= 80;
+    if (g_layer_local && (grouped || (device_routes && std::atoi(device_routes))) && W.T_sup > 0 &&
         std::bit_width(S_buf - 1) + std::bit_width((unsigned) c.E - 1) <= 32) {
         auto& scratch = W.prefill_routes;
         scratch.keys = dalloc<uint32_t>(S_buf);
         scratch.sorted = dalloc<uint32_t>(S_buf);
         scratch.starts = dalloc<int>(c.E + 1);
+        if (grouped) {
+            const char* small_tiles = getenv("IK2_LAYER_MOE_SMALL_TILES");
+            scratch.small_tiles = hybrid && small_tiles && std::atoi(small_tiles);
+            scratch.tiles = dalloc<int>((scratch.small_tiles ? 3 : 1) * (c.E + 1));
+            if (hybrid) CU(cudaEventCreateWithFlags(&scratch.host_ready, cudaEventDisableTiming | cudaEventBlockingSync));
+        }
         CU(ik2::prefill_routes::sort(scratch, (int) S_buf, c.E, g_s));
         scratch.temporary = dalloc<uint8_t>(scratch.bytes);
     }
@@ -18403,6 +18687,14 @@ int main(int argc, char** argv) {
         use_dev(0);
         namespace handoff = ik2::layer_handoff;
         const size_t rows = dev_work(0).blk_ld;
+        layer_peer_init(C);
+        {
+            DevScope receiver(1);
+            CU(cudaEventCreateWithFlags(&g_layer_receiver_idle, cudaEventDisableTiming));
+        }
+        if (dev_work(0).prefill_routes.tiles && dev_work(1).prefill_routes.tiles)
+            std::printf("layer-local: %s prefill experts enabled for eligible passes\n",
+                        dev_work(0).prefill_routes.host_ready ? "hybrid grouped/cuBLAS" : "device-scheduled");
         if (const char* setting = getenv("IK2_LAYER_BANK_FP16")) {
             char* end = nullptr;
             const long mask = std::strtol(setting, &end, 10);
@@ -18431,8 +18723,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "layer-local: no room for FP16 boundary scratch, using FP32\n");
             }
         }
-        const size_t bytes = std::max(handoff::bytes(rows, C, g_layer_state_pack.banks),
-            handoff::bytes(std::min(rows, (size_t) handoff::kPackedMinRows - 1), C));
+        // Greedy burst graphs still need one pinned boundary row.
+        const size_t bytes = g_layer_peer_received ? handoff::bytes(1, C)
+            : std::max(handoff::bytes(rows, C, g_layer_state_pack.banks),
+                       handoff::bytes(std::min(rows, (size_t) handoff::kPackedMinRows - 1), C));
         CU(cudaHostAlloc(&g_layer_state_host, bytes, cudaHostAllocPortable));
         for (auto& span : g_layer_state_ready)
             for (auto& event : span) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
@@ -18446,7 +18740,8 @@ int main(int argc, char** argv) {
                 std::printf("layer-local: overlap %d-row handoff tiles with prefill attention\n", tile);
             }
         }
-        std::printf("layer-local: one boundary through %.1f MiB of pinned staging (FP16 bank mask %u)%s\n",
+        std::printf("layer-local: one boundary through %s (%.1f MiB pinned scratch, FP16 bank mask %u)%s\n",
+                    g_layer_peer_received ? "direct peer copies" : "pinned RAM",
                     bytes / 1048576.0, g_layer_state_pack.banks, g_graph ? ", one decode graph per GPU" : "");
     }
 #endif
@@ -18473,6 +18768,8 @@ int main(int argc, char** argv) {
             CU(cudaMemcpy(M.embd_device, M.embd, bytes, cudaMemcpyHostToDevice));
             M.embd_token_pos = dalloc<int>(2);
             CU(cudaHostAlloc(&M.embd_token_pos_host, 2 * sizeof(int), cudaHostAllocPortable));
+            if (const char* prefill = getenv("IK2_PREFILL_EMBED_VRAM"); prefill && std::atoi(prefill))
+                CU(cudaHostAlloc(&dev_work(0).prefill_tokens_h, dev_work(0).blk_ld * sizeof(int), cudaHostAllocPortable));
             std::printf("decode: %.1f MiB of packed token embeddings resident on GPU 0\n", bytes / 1048576.0);
         }
         use_dev(previous_device);
@@ -20207,12 +20504,35 @@ int main(int argc, char** argv) {
             double stat_t = now();
 #ifdef MAYA_IK2_KV_PAGES
             const bool async_pipeline = layer_pipeline && pipeline_async();
+            uint64_t head_rows = 0, head_batched_rows = 0, head_batches = 0;
             auto pipeline_decode = [&](bool did_prefill, double decode_budget) {
                 struct Pending {
                     Req* req;
                     OutMode mode;
+                    int pos;
                 };
                 std::deque<Pending> pending;
+                std::array<Pending, kParMax> ready{};
+                int n_ready = 0;
+                const bool batch_heads = g_pipeline_head_rows && !g_taps;
+                auto submit_ready = [&] {
+                    const bool batch = batch_heads && n_ready > 1;
+                    std::array<PipelineHeadJob, kParMax> heads{};
+                    for (int i = 0; i < n_ready; ++i) {
+                        const Pending& job = ready[i];
+                        Req& r = *job.req;
+                        pipeline_stage(M, r.slot, false, r.tok, job.pos, job.mode, !batch, batch);
+                        heads[i] = {r.slot, job.mode};
+                        pending.push_back(job);
+                    }
+                    if (batch_heads) head_rows += n_ready;
+                    if (batch) {
+                        pipeline_batch_heads(M, heads.data(), n_ready);
+                        head_batched_rows += n_ready;
+                        ++head_batches;
+                    }
+                    n_ready = 0;
+                };
                 std::vector<std::pair<Req*, const char*>> finished;
                 int writers = 0;
                 for (const auto& r : act)
@@ -20231,32 +20551,37 @@ int main(int argc, char** argv) {
                     if (!r.first_stage_queued)
                         pipeline_stage(M, r.slot, true, r.tok, pos, OutMode::kNone);
                     r.first_stage_queued = false;
-                    pipeline_stage(M, r.slot, false, r.tok, pos, mode, true);
-                    pending.push_back({&r, mode});
+                    ready[n_ready++] = {&r, mode, pos};
+                    if (!batch_heads) submit_ready();
                 };
                 for (auto& r : act)
                     if (r.phase == 2) submit(r);
+                submit_ready();
                 std::fflush(stdout);
                 bool drain = !finished.empty();
                 while (!pending.empty()) {
                     // GPU 1 retires jobs in issue order. Waiting for this slot's
                     // event leaves later jobs on both GPUs in flight.
-                    const auto [req, mode] = pending.front();
+                    const Pending job = pending.front();
                     pending.pop_front();
-                    Req& r = *req;
+                    Req& r = *job.req;
                     auto& slot = g_layer_slots[r.slot];
                     CU(cudaEventSynchronize(slot.done));
                     beat("retiring a layer-local decode step");
                     advance_writer(r, *slot.argmax, [&](std::vector<std::pair<float, int>>& candidates) {
-                        pipeline_candidates(r.slot, mode, c.n_vocab, candidates);
+                        pipeline_candidates(r.slot, job.mode, c.n_vocab, candidates);
                     });
                     if (++stat_tok >= 16 * writers) {
                         long long held = 0;
                         for (const auto& state : sh) held += (long long) state.hist.size();
                         const double tn = now();
+                        std::string tiers = tier_kv(stat_tok, held);
+                        if (batch_heads) tiers += " head_batches=" + std::to_string(head_batches) +
+                                                  " head_batched_rows=" + std::to_string(head_batched_rows) +
+                                                  " head_rows=" + std::to_string(head_rows);
                         std::printf("STAT tok_s=%.1f ms_tok=%.2f active=%d %s\n",
                                     stat_tok / std::max(1e-9, tn - stat_t), (tn - stat_t) * 1e3 / stat_tok * writers,
-                                    writers, tier_kv(stat_tok, held).c_str());
+                                    writers, tiers.c_str());
                         stat_tok = 0;
                         stat_t = tn;
                     }
@@ -20270,6 +20595,15 @@ int main(int argc, char** argv) {
                         submit(r);
                         drain = !finished.empty();
                     }
+                    // Batch with another result only if it is already available.
+                    // Never hold a queued head waiting for a future decode step.
+                    bool more_ready = false;
+                    if (batch_heads && !drain && n_ready && !pending.empty()) {
+                        const auto status = cudaEventQuery(g_layer_slots[pending.front().req->slot].done);
+                        more_ready = status == cudaSuccess;
+                        if (!more_ready && status != cudaErrorNotReady) CU(status);
+                    }
+                    if (!more_ready) submit_ready();
                     std::fflush(stdout);
                 }
                 for (const auto& [req, reason] : finished) {
