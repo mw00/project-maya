@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -156,9 +157,10 @@ std::string strf(const char * f, ...) {
 
 bool to_int(const std::string & s, int64_t lo, int64_t hi, int64_t & v) {
     if (s.empty()) { return false; }
+    errno = 0;
     char * end = nullptr;
     const long long x = std::strtoll(s.c_str(), &end, 10);
-    if (end != s.c_str() + s.size() || x < lo || x > hi) { return false; }
+    if (errno != 0 || end != s.c_str() + s.size() || x < lo || x > hi) { return false; }
     v = x;
     return true;
 }
@@ -373,9 +375,10 @@ std::string ids_and_texts(const std::vector<int32_t> & ids, const nc::vocab_fact
 int64_t env_i64(const char * name, int64_t lo, int64_t hi, int64_t def) {
     const char * e = std::getenv(name);
     if (!e || !*e) { return def; }
+    errno = 0;
     char * end = nullptr;
     const long long x = std::strtoll(e, &end, 10);
-    if (end == e + std::strlen(e) && x >= lo && x <= hi) { return (int64_t) x; }
+    if (errno == 0 && end == e + std::strlen(e) && x >= lo && x <= hi) { return (int64_t) x; }
     say(std::string("maya-nemochonk: WARNING - ") + name + "=" + e + " is not a number in range: using " +
         std::to_string(def));
     return def;
@@ -492,6 +495,10 @@ int run(int argc, char ** argv) {
         nc::vision_output out;
         try {
             if (a.chw_w > 0 && a.chw_h > 0) {
+                if (a.chw_w > (int32_t) mp->hp().image_size || a.chw_h > (int32_t) mp->hp().image_size) {
+                    return fail("--encode-image: --chw dimensions exceed mmproj image_size (" +
+                                std::to_string(mp->hp().image_size) + ")", 1);
+                }
                 std::ifstream in(std::filesystem::u8path(a.encode_image), std::ios::binary);
                 if (!in) { return fail("--encode-image: cannot open " + a.encode_image, 1); }
                 const size_t n_floats = (size_t) 3u * (size_t) a.chw_w * (size_t) a.chw_h;
@@ -519,6 +526,7 @@ int run(int argc, char ** argv) {
             f.write(reinterpret_cast<const char *>(hdr), 8);
             f.write(reinterpret_cast<const char *>(out.embd.data()),
                     (std::streamsize) (out.embd.size() * sizeof(float)));
+            if (!f) { return fail("--dump-embd: write failed for " + a.dump_embd, 1); }
         }
         return 0;
     }
@@ -749,6 +757,7 @@ int run(int argc, char ** argv) {
             if (!dump) { return fail("--dump-logits: cannot be written", 1); }
             const uint32_t head[2] = {bi.n_vocab, 0u};
             dump.write(reinterpret_cast<const char *>(head), 8);
+            if (!dump) { return fail("--dump-logits: write failed", 1); }
         }
         std::vector<std::string> tokens;
         std::vector<int32_t> types;
@@ -771,11 +780,13 @@ int run(int argc, char ** argv) {
                 }
                 if (dump.is_open()) {
                     dump.write(reinterpret_cast<const char *>(logits.data()), (std::streamsize) (logits.size() * sizeof(float)));
+                    if (!dump) { throw nc::error("--dump-logits: write failed"); }
                 }
             };
             if (!a.mmi1_path.empty()) {
                 if (!vision_proj) { throw nc::error("--mmi1 needs a usable --mmproj"); }
                 auto pics = nc::vision_read_mmi1(a.mmi1_path);
+                if (pics.empty()) { throw nc::error("--mmi1: file holds no pictures"); }
                 std::sort(pics.begin(), pics.end(),
                           [](const nc::mmi1_picture & x, const nc::mmi1_picture & y) { return x.start < y.start; });
                 nc::vision_options vo;
@@ -783,9 +794,16 @@ int run(int argc, char ** argv) {
                 vo.gpu_device = vision_gpu;
                 nc::vision_tower vt(*vision_proj, vo);
                 const auto & vhp = vision_proj->hp();
+                const int64_t E = (int64_t) hp.n_embd;
+                if ((int64_t) img_break_embd.size() != E || (int64_t) img_end_embd.size() != E) {
+                    throw nc::error("--mmi1: mmproj is missing image break/end token embeddings");
+                }
                 int64_t cursor = 0;
                 for (size_t pi = 0; pi < pics.size(); ++pi) {
                     const auto & pic = pics[pi];
+                    if (pic.start < cursor || pic.start >= n_prompt) {
+                        throw nc::error("--mmi1: picture start offset is out of range or overlaps a previous picture");
+                    }
                     if (pic.start > cursor) {
                         nc::seq_input tin;
                         tin.n      = pic.start - cursor;
@@ -796,9 +814,12 @@ int run(int argc, char ** argv) {
                         be->append(seq, tin, tao);
                     }
                     const nc::vision_output vout = vt.encode(pic.image, (int32_t) pic.start);
-                    const int64_t nx = (int64_t) vout.nx, ny = (int64_t) vout.ny, E = (int64_t) hp.n_embd;
+                    const int64_t nx = (int64_t) vout.nx, ny = (int64_t) vout.ny;
+                    if (vout.n_embd != E) {
+                        throw nc::error("--mmi1: vision embedding width does not match text model");
+                    }
                     const int64_t span_len = vout.n_span_tokens();
-                    if (pic.start + span_len > n_prompt) {
+                    if (span_len <= 0 || span_len > n_prompt - pic.start) {
                         throw nc::error("--mmi1: picture span exceeds prompt length");
                     }
                     std::vector<float> sp((size_t) (span_len * E));
@@ -988,5 +1009,8 @@ int main(int argc, char ** argv) {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     try { return run(argc, argv); }
+    catch (const std::bad_alloc &) {
+        return fail("out of host memory (std::bad_alloc) — try a smaller --max-context, --kv q8, or lower --ram-gb", 1);
+    }
     catch (const std::exception & e) { return fail(e.what(), 1); }
 }

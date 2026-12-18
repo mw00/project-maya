@@ -1786,6 +1786,9 @@ struct serve_session::impl {
             }
             plan.held.push_back(out);
             sig += strf("%016llx@%lld;", (unsigned long long) picture_digest(p.image), (long long) next);
+            if (span_len > INT32_MAX - next) {
+                return strf("GENI: picture %zu does not fit the positions an answer has", i + 1);
+            }
             next += span_len;
             cursor = p.start + span_len;
         }
@@ -1869,7 +1872,8 @@ struct serve_session::impl {
                 ao.ablate = ablate_on;
                 cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
                 // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
-                const bool pictures_differ = plan.has_pictures() && plan.signature != last_picture_sig;
+                const bool pictures_differ = (plan.has_pictures() || !last_picture_sig.empty()) &&
+                                             plan.signature != last_picture_sig;
                 reused            = cv.prepare(r.ids, r.marks, ao.snap_at,
                                                opt.no_reuse || r.cold || pictures_differ);
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
@@ -2027,7 +2031,11 @@ struct serve_session::impl {
             finish = "cancel";
         }
         if (err.empty() && stopped_by == halt::pause_keep) {
-            cv.keep();  // PAUSE keep: this conversation's state stays for its next turn (7.3)
+            try {
+                cv.keep();  // PAUSE keep: this conversation's state stays for its next turn (7.3)
+            } catch (const std::exception & e) {
+                err = e.what();
+            }
         }
         if (dec) {
             n_gen = dec->generated();
@@ -2267,7 +2275,7 @@ struct serve_session::impl {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
             // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
-            const bool other = s.plan.has_pictures() && s.plan.signature != s.picture_sig;
+            const bool other = (s.plan.has_pictures() || !s.picture_sig.empty()) && s.plan.signature != s.picture_sig;
             s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
             s.prepared = true;
             s.picture_sig = s.plan.signature;
@@ -2415,8 +2423,18 @@ struct serve_session::impl {
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::decode && s.pending >= 0) {
+                int32_t seq_id = -1;
+                try {
+                    seq_id = s.cv->seq();
+                } catch (const std::exception & e) {
+                    slot_error(s, e.what());
+                    continue;
+                } catch (...) {
+                    slot_error(s, "could not acquire conversation sequence");
+                    continue;
+                }
                 step_input si;
-                si.seq        = s.cv->seq();
+                si.seq        = seq_id;
                 si.token      = s.pending;
                 si.logits_out = &s.logits;
                 si.cvec       = s.cvec_on;  // each conversation with its own setting (a batch may mix them)
@@ -2683,6 +2701,13 @@ int serve_session::run() {
         rc = P.work();
     } catch (...) {
         wd_end();
+        if (rd.joinable()) {
+            if (P.ch->reader_done.load()) {
+                rd.join();
+            } else {
+                rd.detach();
+            }
+        }
         throw;
     }
     wd_end();
