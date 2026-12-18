@@ -1420,9 +1420,13 @@
    "covers": [
     "flag:--suffix-draft",
     "flag:--lookup",
+    "flag:--lookup-max",
+    "flag:--lookup-match",
+    "flag:--lookup-hot",
     "flag:--lookahead",
     "key:lookup",
     "gen:lookup",
+    "setting:--lookup-max",
     "setting:MAYA_GLM_NGRAM_DRAFT",
     "setting:ngram",
     "setting:MAYA_DS4_LOOKUP_TRUST",
