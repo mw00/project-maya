@@ -17774,6 +17774,35 @@ class cuda_backend final : public backend {
         mem_.kv_per_input = (uint64_t) (sparse_count_ * (uint32_t) tp_n_ + (mtp_ ? 1u : 0u)) * kv_bytes_per_layer_tok;
         mem_.vram_used = weights_bytes_;
         mem_.ram_used = ram_bytes_;
+        {
+            uint64_t ev_b = 0, er_b = 0, es_b = 0;
+            if (tp_) {
+                for (const auto & lv : layers_tp_) {
+                    if (lv.empty() || lv[0].ffn != ffn_kind::moe) { continue; }
+                    for (const auto & l : lv) {
+                        ev_b += (uint64_t) n_exp_ * (l.ffn_up_exps.expert_stride + l.ffn_down_exps.expert_stride);
+                    }
+                }
+            } else {
+                for (const auto & l : layers_) {
+                    if (l.ffn != ffn_kind::moe) { continue; }
+                    const uint64_t pb = l.up_stride + l.dn_stride;
+                    if (l.exp_tier.empty()) {
+                        if (mixed_helper_ && l.di == helper_di_) { er_b += (uint64_t) n_exp_ * pb; }
+                        else                                     { ev_b += (uint64_t) n_exp_ * pb; }
+                    } else {
+                        for (uint8_t tr : l.exp_tier) {
+                            if (tr == 0u)                    { ev_b += pb; }
+                            else if (tr == 1u || tr == 3u)   { er_b += pb; }
+                            else                             { es_b += pb; }
+                        }
+                    }
+                }
+            }
+            mem_.experts_vram_bytes = ev_b;
+            mem_.experts_ram_bytes  = er_b;
+            mem_.experts_ssd_bytes  = es_b;
+        }
         rp_bytes_ = 100 + 16ull * gdp_count_ + state_per;
     }
 
@@ -25472,6 +25501,10 @@ class cuda_backend final : public backend {
                           bool want_logits, bool want_top, int32_t * best_id_out = nullptr,
                           float * p_top_out = nullptr, const float * embd = nullptr) {
         if (T <= 0) { return; }
+        if (!mtp_tp_.empty() && mtp_tp_[0].ffn == ffn_kind::moe && k_ > 0) {
+            host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
+            host_vram_lookups_ += (uint64_t) T * (uint64_t) k_;
+        }
         const int64_t pos0 = st.mtp_kv_tp[0].n;
 #if defined(MAYA_USE_SYCL)
         const bool can_graph = false;
@@ -26206,6 +26239,11 @@ class cuda_backend final : public backend {
         const uint8_t mode_k = (lmode == logits_mode::none) ? 0u
                              : (lmode == logits_mode::last ? (want_argmax ? 1u : 2u)
                                                            : (want_argmax ? 3u : 4u));
+        if (n_exp_ > 0 && k_ > 0 && info_.experts_total > 0) {
+            const uint64_t n_moe = info_.experts_total / (uint64_t) n_exp_;
+            host_vram_hits_    += (uint64_t) T * (uint64_t) k_ * n_moe;
+            host_vram_lookups_ += (uint64_t) T * (uint64_t) k_ * n_moe;
+        }
         if (can_graph) {
             TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k,
                            do_ablate ? (uint8_t) 1 : (uint8_t) 0};
@@ -26955,8 +26993,11 @@ class cuda_backend final : public backend {
                 ssd_h   += st_buf[3];
             }
         }
-        counters_.expert_hits = hits;
-        counters_.expert_lookups = lookups;
+        counters_.expert_hits     = hits;
+        counters_.expert_lookups  = lookups;
+        counters_.expert_ram_hits = ram_h;
+        counters_.expert_ssd_hits = ssd_h;
+        counters_.expert_promos   = exp_swaps_ + mixed_rebalance_swaps_;
         exp_ram_hits_ = ram_h;
         exp_ssd_hits_ = ssd_h;
     }
