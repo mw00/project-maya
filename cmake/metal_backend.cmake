@@ -52,12 +52,14 @@ set(_maya_gg ${_maya_llamacpp_dir}/ggml)
 set(_maya_mla_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-sparse-mla.patch)
 set(_maya_alloc_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-allocator-free-blocks.patch)
 set(_maya_iq2_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-iq2-matvec.patch)
+set(_maya_q6k_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-q6k-multirow-matvec.patch)
 set(_maya_mla_copy ${CMAKE_BINARY_DIR}/maya-ggml)
 file(SHA256 ${_maya_mla_patch} _maya_mla_patch_sha)
 file(SHA256 ${_maya_alloc_patch} _maya_alloc_patch_sha)
 file(SHA256 ${_maya_iq2_patch} _maya_iq2_patch_sha)
+file(SHA256 ${_maya_q6k_patch} _maya_q6k_patch_sha)
 file(SHA256 ${_maya_gg}/include/ggml.h _maya_mla_src_sha)
-set(_maya_mla_stamp "${_maya_gg}|${_maya_mla_src_sha}|${_maya_mla_patch_sha}|${_maya_alloc_patch_sha}|${_maya_iq2_patch_sha}")
+set(_maya_mla_stamp "${_maya_gg}|${_maya_mla_src_sha}|${_maya_mla_patch_sha}|${_maya_alloc_patch_sha}|${_maya_iq2_patch_sha}|${_maya_q6k_patch_sha}")
 set(_maya_mla_done "")
 if(EXISTS ${_maya_mla_copy}/.maya-stamp)
   file(READ ${_maya_mla_copy}/.maya-stamp _maya_mla_done)
@@ -97,6 +99,15 @@ if(NOT _maya_mla_done STREQUAL _maya_mla_stamp)
       if(NOT _maya_iq2_rc EQUAL 0)
         message(FATAL_ERROR "Metal ggml IQ2 matvec patch failed against the pinned ggml copy:\n${_maya_iq2_err}")
       endif()
+      # A Q6_K matvec for 2 to 8 input rows (the dense weights in a verify window): the weights of a block are decoded
+      # once and used for up to 4 input rows, in place of one pass over the weights per row. Same copy, same rule.
+      execute_process(COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}
+                              ${GIT_EXECUTABLE} apply --ignore-whitespace ${_maya_q6k_patch}
+                      WORKING_DIRECTORY ${_maya_mla_copy} RESULT_VARIABLE _maya_q6k_rc
+                      ERROR_VARIABLE _maya_q6k_err)
+      if(NOT _maya_q6k_rc EQUAL 0)
+        message(FATAL_ERROR "Metal ggml Q6_K multi-row matvec patch failed against the pinned ggml copy:\n${_maya_q6k_err}")
+      endif()
       file(WRITE ${_maya_mla_copy}/.maya-stamp "${_maya_mla_stamp}")
     else()
       message(WARNING "third_party/ggml/metal-sparse-mla.patch (made for the pinned ggml) does not apply to ${_maya_gg} - "
@@ -107,6 +118,7 @@ if(NOT _maya_mla_done STREQUAL _maya_mla_stamp)
   endif()
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_maya_mla_patch} ${_maya_alloc_patch} ${_maya_iq2_patch}
+             ${_maya_q6k_patch}
              ${_maya_gg}/include/ggml.h)
 if(_maya_mla)
   add_subdirectory(${_maya_mla_copy} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
