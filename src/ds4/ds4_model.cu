@@ -12623,28 +12623,14 @@ struct Model::Impl {
             part_mirror(part::kCheckpoint, w);
         }
     }
-    void snap_into(Check& c) {
-        c.pos = pos;
-        c.win.resize(L.size());
-        c.comp.resize(L.size() * 2);
-        for (size_t i = 0; i < L.size(); ++i) {
-            Layer& l = L[i];
-            Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
-            c.win[i].resize((size_t) g.win * win_rb());
-            cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
-            if (l.c_kv) {
-                c.comp[2 * i].resize((size_t) l.ratio * g.hd);
-                c.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                cudaMemcpyAsync(c.comp[2 * i].data(), l.c_kv, c.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, d.st);
-                cudaMemcpyAsync(c.comp[2 * i + 1].data(), l.c_score, c.comp[2 * i + 1].size() * 4,
-                                cudaMemcpyDeviceToHost, d.st);
-            }
+    bool snap_into(Check& c) {
+        std::string why;
+        if (!snap_check(c, pos, -1, why)) {
+            c.pos = -1;
+            std::fprintf(stderr, "ds4: checkpoint snapshot failed: %s\n", why.c_str());
+            return false;
         }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
-        }
+        return true;
     }
 
     // the restore points a conversation keeps besides its three (MAYA_DS4_RESTORE_POINTS, 4; 0: a request's marks= and
@@ -12736,21 +12722,82 @@ struct Model::Impl {
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
-        for (size_t i = 0; i < L.size(); ++i)
-            for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
+        if (c.win.size() != L.size() || c.comp.size() != L.size() * 2) return false;
+        const size_t expected_win = (size_t) g.win * win_rb();
+        for (size_t i = 0; i < L.size(); ++i) {
+            if (c.win[i].size() != expected_win) return false;
+            if (L[i].c_kv) {
+                const size_t expected_comp = (size_t) L[i].ratio * g.hd;
+                if (c.comp[2 * i].size() != expected_comp || c.comp[2 * i + 1].size() != expected_comp) return false;
+            }
+        }
+        bool pinned = false;
+        std::vector<size_t> win_off, ckv_off, csc_off;
+#if defined(MAYA_USE_HIP)
+        {
+            const size_t bytes_needed = snap_stage_bytes_needed();
+            std::string why;
+            if (!ensure_snap_stage(bytes_needed, why)) {
+                std::fprintf(stderr, "ds4: restore pinned staging failed: %s\n", why.c_str());
+                return false;
+            }
+            pinned = snap_stage_ != nullptr && bytes_needed <= snap_stage_bytes_;
+            if (pinned) {
+                win_off.assign(L.size(), 0);
+                ckv_off.assign(L.size(), 0);
+                csc_off.assign(L.size(), 0);
+                size_t off = 0;
+                for (size_t i = 0; i < L.size(); ++i) {
+                    const size_t wb = c.win[i].size();
+                    win_off[i] = off;
+                    std::memcpy(snap_stage_ + off, c.win[i].data(), wb);
+                    off += align256(wb);
+                    if (L[i].c_kv) {
+                        const size_t cb = c.comp[2 * i].size() * sizeof(float);
+                        ckv_off[i] = off;
+                        std::memcpy(snap_stage_ + off, c.comp[2 * i].data(), cb);
+                        off += align256(cb);
+                        csc_off[i] = off;
+                        std::memcpy(snap_stage_ + off, c.comp[2 * i + 1].data(), cb);
+                        off += align256(cb);
+                    }
+                }
+            }
+        }
+#endif
+        bool wrote = false, copy_ok = true;
+        for (size_t i = 0; i < L.size() && copy_ok; ++i)
+            for (int m = 0; m < L[i].nm && copy_ok; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                if (cudaSetDevice(d.id) != cudaSuccess) {
+                    copy_ok = false;
+                    break;
+                }
+                wrote = true;
+                const void* wsrc = pinned ? (const void*) (snap_stage_ + win_off[i]) : (const void*) c.win[i].data();
+                if (cudaMemcpyAsync(l.win, wsrc, c.win[i].size(), cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                    copy_ok = false;
+                    break;
+                }
                 if (l.c_kv) {
-                    cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
-                                    cudaMemcpyHostToDevice, d.st);
+                    const size_t cb = c.comp[2 * i].size() * sizeof(float);
+                    const void* ksrc = pinned ? (const void*) (snap_stage_ + ckv_off[i]) : (const void*) c.comp[2 * i].data();
+                    const void* ssrc = pinned ? (const void*) (snap_stage_ + csc_off[i]) : (const void*) c.comp[2 * i + 1].data();
+                    if (cudaMemcpyAsync(l.c_kv, ksrc, cb, cudaMemcpyHostToDevice, d.st) != cudaSuccess ||
+                        cudaMemcpyAsync(l.c_score, ssrc, cb, cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                        copy_ok = false;
+                        break;
+                    }
                 }
             }
         for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            if (cudaSetDevice(d.id) != cudaSuccess || cudaStreamSynchronize(d.st) != cudaSuccess) copy_ok = false;
+        }
+        if (!copy_ok) {
+            std::fprintf(stderr, "ds4: restore copy failed (%s)\n", cudaGetErrorString(cudaGetLastError()));
+            if (wrote) reset();
+            return false;
         }
         pos = c.pos;
         toks.resize((size_t) pos);
@@ -12762,6 +12809,79 @@ struct Model::Impl {
         for (Check& x : mk)   // (a mark gone back to: in use)
             if (x.pos == pos) x.used = ++mark_clock;
         return true;
+    }
+
+    // AMD/ROCm: persistent pinned bounce buffer for slot_save, slot_load and logits readbacks so large transfers never
+    // transiently pin ordinary [heap] allocations (same class as Glm5Model::slot_bounce and VisionTower::host_stage_).
+    static constexpr size_t kSlotBounceBytes = 64ull << 20;
+    uint8_t* slot_bounce_ = nullptr;
+    size_t slot_bounce_bytes_ = 0;
+    bool slot_bounce_tried_ = false;
+    bool ensure_slot_bounce(std::string& err) {
+#if defined(MAYA_USE_HIP)
+        if (slot_bounce_ != nullptr) return true;
+        if (!slot_bounce_tried_) {
+            slot_bounce_tried_ = true;
+            if (halloc(slot_bounce_, kSlotBounceBytes, err)) {
+                slot_bounce_bytes_ = kSlotBounceBytes;
+                return true;
+            }
+            slot_bounce_ = nullptr;
+            slot_bounce_bytes_ = 0;
+            return false;
+        }
+        err = "pinned slot bounce buffer unavailable";
+        return false;
+#else
+        (void) err;
+        return true;
+#endif
+    }
+    bool copy_d2h_slot(void* host_dst, const void* dev_src, size_t bytes, const std::string& what, std::string& err) {
+        if (bytes == 0) return true;
+#if defined(MAYA_USE_HIP)
+        if (!ensure_slot_bounce(err)) return false;
+        size_t done = 0;
+        while (done < bytes) {
+            const size_t chunk = std::min(bytes - done, slot_bounce_bytes_);
+            if (cudaMemcpy(slot_bounce_, (const uint8_t*) dev_src + done, chunk, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = what + ": " + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            std::memcpy((uint8_t*) host_dst + done, slot_bounce_, chunk);
+            done += chunk;
+        }
+        return true;
+#else
+        if (cudaMemcpy(host_dst, dev_src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = what + ": " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
+#endif
+    }
+    bool copy_h2d_slot(void* dev_dst, const void* host_src, size_t bytes, const std::string& what, std::string& err) {
+        if (bytes == 0) return true;
+#if defined(MAYA_USE_HIP)
+        if (!ensure_slot_bounce(err)) return false;
+        size_t done = 0;
+        while (done < bytes) {
+            const size_t chunk = std::min(bytes - done, slot_bounce_bytes_);
+            std::memcpy(slot_bounce_, (const uint8_t*) host_src + done, chunk);
+            if (cudaMemcpy((uint8_t*) dev_dst + done, slot_bounce_, chunk, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = what + ": " + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            done += chunk;
+        }
+        return true;
+#else
+        if (cudaMemcpy(dev_dst, host_src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = what + ": " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
+#endif
     }
 
     // ---- the kept conversations (a slot): the state out of the model and back, through a file or a host buffer.
@@ -12845,20 +12965,15 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             const uint64_t wb = (uint64_t) g.win * win_rb();
             put(&wb, 8);
-            if (cudaMemcpy(p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
-                return 0;
-            }
+            if (!copy_d2h_slot(p + off, l.win, (size_t) wb, l.name + "window ring", err)) return 0;
             off += (size_t) wb;
             const uint64_t cn = l.c_kv ? (uint64_t) l.ratio * (uint64_t) g.hd : 0;
             put(&cn, 8);
             if (cn > 0) {
                 const size_t cb = (size_t) cn * 4;
-                if (cudaMemcpy(p + off, l.c_kv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                    cudaMemcpy(p + off + cb, l.c_score, cb, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
+                if (!copy_d2h_slot(p + off, l.c_kv, cb, l.name + "compressor's group", err) ||
+                    !copy_d2h_slot(p + off + cb, l.c_score, cb, l.name + "compressor's group", err))
                     return 0;
-                }
                 off += 2 * cb;
             }
         }
@@ -12875,11 +12990,10 @@ struct Model::Impl {
             }
             const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
             cudaSetDevice(devs[(size_t) di].id);
-            if (cudaMemcpy(p + off, ckv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                (ik != nullptr && cudaMemcpy(p + off + cb, ik, ib, cudaMemcpyDeviceToHost) != cudaSuccess)) {
-                err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
+            const std::string what = "source layer " + std::to_string(s.layer) + "'s compressed KV";
+            if (!copy_d2h_slot(p + off, ckv, cb, what, err) ||
+                (ik != nullptr && !copy_d2h_slot(p + off + cb, ik, ib, what, err)))
                 return 0;
-            }
             off += cb + ib;
         }
         {
@@ -13010,10 +13124,8 @@ struct Model::Impl {
             wrote = true;
             for (int m = 0; m < l.nm; ++m) {
                 Layer& lm = member(l, m);
-                if (cudaMemcpy(lm.win, data + off, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
+                cudaSetDevice(devs[(size_t) lm.dev].id);
+                if (!copy_h2d_slot(lm.win, data + off, (size_t) wb, l.name + "window ring", err)) return false;
             }
             off += (size_t) wb;
             std::memcpy(&cn, data + off, 8);
@@ -13030,11 +13142,10 @@ struct Model::Impl {
                 }
                 for (int m = 0; m < l.nm; ++m) {
                     Layer& lm = member(l, m);
-                    if (cudaMemcpy(lm.c_kv, data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess ||
-                        cudaMemcpy(lm.c_score, data + off + cb, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
-                        err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
+                    cudaSetDevice(devs[(size_t) lm.dev].id);
+                    if (!copy_h2d_slot(lm.c_kv, data + off, cb, l.name + "compressor's group", err) ||
+                        !copy_h2d_slot(lm.c_score, data + off + cb, cb, l.name + "compressor's group", err))
                         return false;
-                    }
                 }
                 off += 2 * cb;
             }
@@ -13060,15 +13171,14 @@ struct Model::Impl {
             for (size_t di = 0; di < devs.size(); ++di) {
                 if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
                 cudaSetDevice(devs[di].id);
-                if (s.ckv[di] != nullptr && cudaMemcpy(s.ckv[di], data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
+                if (s.ckv[di] != nullptr &&
+                    !copy_h2d_slot(s.ckv[di], data + off, cb,
+                                   "source layer " + std::to_string(s.layer) + "'s compressed KV", err))
                     return false;
-                }
                 if (s.ik[di] != nullptr &&
-                    cudaMemcpy(s.ik[di], data + off + cb, ib, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
+                    !copy_h2d_slot(s.ik[di], data + off + cb, ib,
+                                   "source layer " + std::to_string(s.layer) + "'s index keys", err))
                     return false;
-                }
             }
             off += cb + ib;
         }
@@ -13143,7 +13253,7 @@ struct Model::Impl {
             // (a picture's token: no Engram rows, its look-back stops at it - as ctok() says it while the span is fed)
             ctoks[i] = img_tok >= 0 && toks[i] == img_tok
                            ? -1
-                           : (toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0);
+                           : (toks[i] >= 0 && toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0);
         imgs.clear();   // (the slot holds no rows: a span the prompt feeds again is encoded again)
         if (pics != nullptr) *pics = std::move(marks);
         for (int k = 0; k < 3; ++k) ck[k] = std::move(got[k]);   // (the slot's own; the old ones held the state
@@ -26247,33 +26357,116 @@ struct Model::Impl {
                          trc_warm - trc_tick, trc_seed - trc_warm, now_ms() - trc_seed);
         return true;
     }
-    // the state before position `at` from the layers' snapshot set ix (the drafter's blocks: as they are - the next
-    // feed seeds them again from its own rows, past this position)
+    // the state before position `at` from the layers' snapshot set ix (ix < 0 reads the live window/compressor state;
+    // the drafter's blocks: as they are - the next feed seeds them again from its own rows, past this position)
+    uint8_t* snap_stage_ = nullptr;
+    size_t snap_stage_bytes_ = 0;
+    bool snap_stage_tried_ = false;
+    size_t snap_stage_bytes_needed() const {
+        const size_t window = (size_t) g.win * win_rb();
+        size_t total = 0;
+        for (const Layer& l : L) {
+            total += align256(window);
+            if (l.c_kv) total += 2 * align256((size_t) l.ratio * g.hd * sizeof(float));
+        }
+        return total;
+    }
+    bool ensure_snap_stage(size_t bytes_needed, std::string& err) {
+        if (snap_stage_ != nullptr && bytes_needed <= snap_stage_bytes_) return true;
+        if (!snap_stage_tried_) {
+            snap_stage_tried_ = true;
+            if (bytes_needed > 0 && halloc(snap_stage_, bytes_needed, err)) {
+                snap_stage_bytes_ = bytes_needed;
+                return true;
+            }
+            snap_stage_ = nullptr;
+            snap_stage_bytes_ = 0;
+            return false;
+        }
+        err = "pinned checkpoint staging buffer unavailable";
+        return false;
+    }
     bool snap_check(Check& ckp, int64_t at, int ix, std::string& err) {
-        ckp.pos = at;
+        ckp.pos = -1;
         ckp.win.resize(L.size());
         ckp.comp.resize(L.size() * 2);
+        const size_t window = (size_t) g.win * win_rb();
+        bool pinned = false;
+#if defined(MAYA_USE_HIP)
+        {
+            const size_t bytes_needed = snap_stage_bytes_needed();
+            std::string why;
+            if (!ensure_snap_stage(bytes_needed, why)) {
+                err = "snap_check: " + why;
+                return false;
+            }
+            pinned = snap_stage_ != nullptr && bytes_needed <= snap_stage_bytes_;
+        }
+#endif
+        bool submitted = false, synced = false;
+        struct DrainOnError {
+            Impl& p;
+            const bool& submitted;
+            const bool& synced;
+            ~DrainOnError() {
+                if (submitted && !synced) {
+                    for (Dev& dv : p.devs) {
+                        (void) cudaSetDevice(dv.id);
+                        (void) cudaStreamSynchronize(dv.st);
+                    }
+                }
+            }
+        } drain{*this, submitted, synced};
+        size_t off = 0;
+        auto destination = [&](void* dst, size_t n) -> void* {
+            if (!pinned) return dst;
+            void* p = snap_stage_ + off;
+            off += align256(n);
+            return p;
+        };
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& dv = devs[(size_t) l.dev];
-            cudaSetDevice(dv.id);
-            const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
-            ckp.win[i].resize((size_t) g.win * win_rb());
-            CK(cudaMemcpyAsync(ckp.win[i].data(), kept ? l.snap_win[ix] : l.win, ckp.win[i].size(),
-                               cudaMemcpyDeviceToHost, dv.st));
+            CK(cudaSetDevice(dv.id));
+            const bool kept = ix >= 0 && !l.mtp && l.snap_win[ix] != nullptr;
+            ckp.win[i].resize(window);
+            void* win = destination(ckp.win[i].data(), window);
+            submitted = true;
+            CK(cudaMemcpyAsync(win, kept ? l.snap_win[ix] : l.win, window, cudaMemcpyDeviceToHost, dv.st));
             if (l.c_kv) {
-                ckp.comp[2 * i].resize((size_t) l.ratio * g.hd);
-                ckp.comp[2 * i + 1].resize((size_t) l.ratio * g.hd);
-                CK(cudaMemcpyAsync(ckp.comp[2 * i].data(), kept && l.snap_kv[ix] ? l.snap_kv[ix] : l.c_kv,
-                                   ckp.comp[2 * i].size() * 4, cudaMemcpyDeviceToHost, dv.st));
-                CK(cudaMemcpyAsync(ckp.comp[2 * i + 1].data(), kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score,
-                                   ckp.comp[2 * i + 1].size() * 4, cudaMemcpyDeviceToHost, dv.st));
+                const size_t count = (size_t) l.ratio * g.hd;
+                const size_t bytes = count * sizeof(float);
+                ckp.comp[2 * i].resize(count);
+                ckp.comp[2 * i + 1].resize(count);
+                void* kv = destination(ckp.comp[2 * i].data(), bytes);
+                void* sc = destination(ckp.comp[2 * i + 1].data(), bytes);
+                CK(cudaMemcpyAsync(kv, kept && l.snap_kv[ix] ? l.snap_kv[ix] : l.c_kv, bytes,
+                                   cudaMemcpyDeviceToHost, dv.st));
+                CK(cudaMemcpyAsync(sc, kept && l.snap_sc[ix] ? l.snap_sc[ix] : l.c_score, bytes,
+                                   cudaMemcpyDeviceToHost, dv.st));
             }
         }
         for (Dev& dv : devs) {
-            cudaSetDevice(dv.id);
+            CK(cudaSetDevice(dv.id));
             CK(cudaStreamSynchronize(dv.st));
         }
+        synced = true;
+        if (pinned) {
+            off = 0;
+            auto unpack = [&](auto& v) {
+                const size_t bytes = v.size() * sizeof(v[0]);
+                std::memcpy(v.data(), snap_stage_ + off, bytes);
+                off += align256(bytes);
+            };
+            for (size_t i = 0; i < L.size(); ++i) {
+                unpack(ckp.win[i]);
+                if (L[i].c_kv) {
+                    unpack(ckp.comp[2 * i]);
+                    unpack(ckp.comp[2 * i + 1]);
+                }
+            }
+        }
+        ckp.pos = at;
         return true;
     }
 
@@ -29831,11 +30024,18 @@ struct Model::Impl {
             return true;
         }
         Dev& d = devs[(size_t) head_dev];
-        cudaSetDevice(d.id);
+        if (cudaSetDevice(d.id) != cudaSuccess) return false;
         out.resize((size_t) std::max(1, n_logits) * g.vocab);
+        const size_t bytes = out.size() * sizeof(float);
+#if defined(MAYA_USE_HIP)
+        if (cudaStreamSynchronize(d.st) != cudaSuccess) return false;
+        std::string why;
+        return copy_d2h_slot(out.data(), d.logits, bytes, "logits", why);
+#else
         // (on d.st: the legacy stream is not ordered after the non-blocking d.st's head)
-        return cudaMemcpyAsync(out.data(), d.logits, out.size() * 4, cudaMemcpyDeviceToHost, d.st) == cudaSuccess &&
+        return cudaMemcpyAsync(out.data(), d.logits, bytes, cudaMemcpyDeviceToHost, d.st) == cudaSuccess &&
                cudaStreamSynchronize(d.st) == cudaSuccess;
+#endif
     }
 
     void save_profile() const {
