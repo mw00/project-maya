@@ -74,15 +74,19 @@ class NemoChonkVisionTest(unittest.TestCase):
             from PIL import Image  # noqa: F401
         except ImportError:
             self.skipTest("Pillow not installed")
-        # Craft a valid PNG header claiming 20000x20000 pixels (400 MP > 64 MP cap)
         import zlib
-        ihdr_data = struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)
-        ihdr = struct.pack(">I", len(ihdr_data)) + b"IHDR" + ihdr_data + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF)
-        iend = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF)
-        png = b"\x89PNG\r\n\x1a\n" + ihdr + iend
+        def fake_png(w: int, h: int) -> bytes:
+            ihdr_data = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            ihdr = struct.pack(">I", len(ihdr_data)) + b"IHDR" + ihdr_data + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF)
+            iend = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF)
+            return b"\x89PNG\r\n\x1a\n" + ihdr + iend
+        # 100 MP (below Pillow's 178 MP limit, above our 64 MP cap) -> rejected before decode
         with self.assertRaises(ValueError) as ctx:
-            V.rgb_image(png)
+            V.rgb_image(fake_png(10000, 10000))
         self.assertIn("too large", str(ctx.exception))
+        # 400 MP (above Pillow's decompression-bomb limit) -> cleanly converted to ValueError
+        with self.assertRaises(ValueError):
+            V.rgb_image(fake_png(20000, 20000))
 
     def test_rejects_corrupt_image_bytes(self):
         with self.assertRaises(ValueError):
