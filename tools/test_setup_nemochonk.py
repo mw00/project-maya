@@ -537,6 +537,98 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                 self.assertNotIn(k, env_mw)
                 self.assertNotIn(k, env_sw)
 
+    def test_choose_nemochonk_quant_offers_maya_l_m_s_and_recommends_by_memory(self):
+        captured = {}
+
+        def fake_choose(title, intro, rows, default, auto):
+            captured["title"] = title
+            captured["rows"] = rows
+            captured["default"] = default
+            return default if auto else len(rows) - 1
+
+        # 1) Interactive setup on a large machine (24 GB GPU + 96 GB RAM): Maya-L recommended, all 3 offered
+        a = SimpleNamespace(nemochonk_quant=None, model_dir=None, backend="cuda", yes=False, check=False)
+        gpu24 = [{"index": 0, "name": "RTX 3090", "vram_gb": 24.0, "arch": 86}]
+        with mock.patch.object(maya, "mem_gb", return_value=(96.0, 80.0)), \
+             mock.patch.object(maya, "setup_gpus", return_value=gpu24), \
+             mock.patch.object(maya, "choose", side_effect=fake_choose):
+            picked = maya.choose_nemochonk_quant(a, {})
+        labels = [r[0] for r in captured["rows"]]
+        self.assertTrue(any("Maya-L" in s for s in labels), labels)
+        self.assertTrue(any("Maya-M" in s for s in labels), labels)
+        self.assertTrue(any("Maya-S" in s for s in labels), labels)
+        self.assertIn("Maya-L", labels[0])
+        self.assertEqual(captured["rows"][0][1], "recommended")
+        self.assertEqual(picked, "maya-s")
+
+        # 2) --yes on a tighter machine (12 GB GPU + 48 GB RAM -> pool 54 GB): recommends Maya-M
+        a_yes = SimpleNamespace(nemochonk_quant=None, model_dir=None, backend="cuda", yes=True, check=False)
+        gpu12 = [{"index": 0, "name": "RTX 4070", "vram_gb": 12.0, "arch": 89}]
+        with mock.patch.object(maya, "mem_gb", return_value=(48.0, 40.0)), \
+             mock.patch.object(maya, "setup_gpus", return_value=gpu12), \
+             mock.patch.object(maya, "choose", side_effect=fake_choose):
+            self.assertEqual(maya.choose_nemochonk_quant(a_yes, {}), "maya-m")
+
+        # 3) --yes on a 32 GB RAM + 12 GB GPU machine (pool 38 GB): recommends Maya-S
+        with mock.patch.object(maya, "mem_gb", return_value=(32.0, 26.0)), \
+             mock.patch.object(maya, "setup_gpus", return_value=gpu12), \
+             mock.patch.object(maya, "choose", side_effect=fake_choose):
+            self.assertEqual(maya.choose_nemochonk_quant(a_yes, {}), "maya-s")
+
+        # 4) Previously installed quant is kept as default on re-setup
+        prev_m = {"installer": {"family": "nemochonk", "nemochonk_quant": "maya-m"}}
+        with mock.patch.object(maya, "mem_gb", return_value=(96.0, 80.0)), \
+             mock.patch.object(maya, "setup_gpus", return_value=gpu24), \
+             mock.patch.object(maya, "choose", side_effect=fake_choose):
+            self.assertEqual(maya.choose_nemochonk_quant(a_yes, prev_m), "maya-m")
+
+        # 5) Explicit --nemochonk-quant skips the prompt
+        a_exp = SimpleNamespace(nemochonk_quant="maya-s", model_dir=None, backend="cuda", yes=False, check=False)
+        with mock.patch.object(maya, "choose") as m_choose:
+            self.assertEqual(maya.choose_nemochonk_quant(a_exp, {}), "maya-s")
+        m_choose.assert_not_called()
+
+        # 6) Local --model-dir infers Maya-M / Maya-S from GGUF filename without prompting
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00001-of-00002.gguf").write_bytes(b"GGUF")
+            a_dir = SimpleNamespace(nemochonk_quant=None, model_dir=td, backend="cuda", yes=False, check=False)
+            with mock.patch.object(maya, "choose") as m_choose:
+                self.assertEqual(maya.choose_nemochonk_quant(a_dir, {}), "maya-m")
+            m_choose.assert_not_called()
+
+    def test_nemochonk_quant_flag_and_import_catalog(self):
+        # --nemochonk-quant alone selects nemochonk family
+        a_fam = SimpleNamespace(model=None, nemochonk_quant="maya-m", ds4_quant=None, mm3_quant=None,
+                                hy4_quant=None, qwen_quant=None, qwen4moe_quant=None, model_dir=None, gguf_dir=None)
+        self.assertEqual(maya.choose_family(a_fam, {}), "nemochonk")
+
+        # Bare --model nemochonk leaves nemochonk_quant unset (so setup asks), and pairs with --nemochonk-quant
+        a_bare = SimpleNamespace(model="nemochonk", nemochonk_quant=None, ds4_quant=None, mm3_quant=None,
+                                 qwen4moe_quant=None, qwen_quant=None, hy4_quant=None, ling_quant=None)
+        self.assertIsNone(maya.model_option(a_bare))
+        self.assertEqual(a_bare.model, maya.NEMOCHONK)
+        self.assertIsNone(a_bare.nemochonk_quant)
+
+        a_pair = SimpleNamespace(model="nemochonk", nemochonk_quant="maya-s", ds4_quant=None, mm3_quant=None,
+                                 qwen4moe_quant=None, qwen_quant=None, hy4_quant=None, ling_quant=None)
+        self.assertIsNone(maya.model_option(a_pair))
+        self.assertEqual(a_pair.nemochonk_quant, "maya-s")
+
+        a_conflict = SimpleNamespace(model="nemochonk-maya-l", nemochonk_quant="maya-m", ds4_quant=None,
+                                     mm3_quant=None, qwen4moe_quant=None, qwen_quant=None, hy4_quant=None,
+                                     ling_quant=None)
+        err = maya.model_option(a_conflict)
+        self.assertIsNotNone(err)
+        self.assertIn("--nemochonk-quant", err)
+
+        # import_catalog includes Maya-S, Maya-M, Maya-L and vision
+        with tempfile.TemporaryDirectory() as td:
+            rels = {row["rel"] for row in maya.import_catalog(Path(td))}
+        self.assertIn(f"{maya.NEMOCHONK}/Maya-S/NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf", rels)
+        self.assertIn(f"{maya.NEMOCHONK}/Maya-M/NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00001-of-00002.gguf", rels)
+        self.assertIn(f"{maya.NEMOCHONK}/Maya-L/NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00001-of-00002.gguf", rels)
+        self.assertIn(f"{maya.NEMOCHONK}/vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", rels)
+
 
 if __name__ == "__main__":
     unittest.main()
