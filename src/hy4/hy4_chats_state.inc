@@ -173,3 +173,16 @@
         chat_bind(0, chat);
         chat_bind(1, chat);
     }
+
+    // --parallel N's Rows (hy4_rows.hpp): the Rows each stage's thread works on now - n == 0 whenever the stage runs
+    // anything else (a request alone, a prompt's chunk); the runner fills and clears them, attention() takes
+    // attn_rows where n > 1 (hy4_rows_attn.inc)
+    hy4::Rows rows_now[2];
+    const hy4::Rows& rows_at(int stage) const { return rows_now[stage]; }
+    // a place's caches of trunk layer il, by value: the layer's own fields while the place is bound at il's stage (its
+    // entry in chats.c is stale then), else that entry - chat_bind's five pointers
+    ChatRows place_rows(int place, int il) const {
+        const Layer& l = L[(size_t) il];
+        if (chats.c.empty() || chats.bound[chat_stage_of(l)] == place) return ChatRows{l.kv, l.ring, l.ivr, l.pooled, l.ivg};
+        return chats.c.at((size_t) place).rows.at((size_t) il);
+    }

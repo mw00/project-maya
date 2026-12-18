@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "hy4_chats_max.hpp"
+#include "hy4_rows.hpp"
 
 namespace hy4 {
 
@@ -22,8 +22,9 @@ struct EgSet {
 };
 
 inline constexpr int kEgPipe = 1;
-inline constexpr int kEgSets = 2 + kChatsMax;
-// the set of window w of --parallel: a request's place where each has a window of its own, else the window's slot
-constexpr int eg_set_of(int w) { return 2 + w; }
+inline constexpr int kEgSets = 2 + kChatsMax + kRowSlots;
+// the set of a chat's own window (hy4_chats.hpp), and that of the Rows in a slot (hy4_rows.hpp)
+constexpr int eg_set_of(int chat) { return 2 + chat; }
+constexpr int eg_set_of_rows(int slot) { return 2 + kChatsMax + slot; }
 
 }  // namespace hy4

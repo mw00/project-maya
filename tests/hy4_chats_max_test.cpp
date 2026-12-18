@@ -71,6 +71,12 @@ static int sets() {
     }
     for (int i : {0, kEgPipe})
         for (uint8_t v : rows[(size_t) i]) CHECK(v == 0);
+    for (int i = 0; i < kRowSlots; ++i) {            // (Rows' slots: no chat's set, not the engine's, not each other's)
+        CHECK(eg_set_of_rows(i) > kEgPipe && eg_set_of_rows(i) < kEgSets);
+        for (int c = 0; c < kChatsMax; ++c) CHECK(eg_set_of_rows(i) != eg_set_of(c));
+        for (int k = 0; k < i; ++k) CHECK(eg_set_of_rows(i) != eg_set_of_rows(k));
+        for (uint8_t v : rows[(size_t) eg_set_of_rows(i)]) CHECK(v == 0);
+    }
     // (a module's rows lie behind all of the one before, token by token)
     CHECK(s[0].row(1, 0, kCols, kDim) - s[0].row(0, 0, kCols, kDim) == kCap * kCols * kDim);
     CHECK(s[0].row(2, 3, kCols, kDim) - s[0].row(2, 2, kCols, kDim) == kCols * kDim);

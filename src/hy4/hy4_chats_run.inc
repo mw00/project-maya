@@ -37,7 +37,7 @@
         runner.evs.clear();
         runner.w.clear();
         runner.pinned_b = 0;
-        for (int c = 0; c < kChatsMax; ++c) eg_sets[eg_set_of(c)] = EgSet();   // (their memory was the runner's)
+        for (int i = eg_set_of(0); i < kEgSets; ++i) eg_sets[i] = EgSet();   // (their memory was the runner's)
     }
     // the windows' host buffers for n chats
     bool chats_windows(int n, std::string& err) {
@@ -60,6 +60,14 @@
             p = (std::remove_reference_t<decltype(p)>) v;
             return true;
         };
+        auto pin_eg = [&](int set) {   // (a token window's Engram rows: nobody else's window writes there)
+            if (pk.eg.modules <= 0) return true;
+            EgSet& q = eg_sets[set];
+            const size_t look = (size_t) pk.eg.modules * W * pk.eg.cols();
+            q.cap = W;
+            return pin(q.rows, look * pk.eg.head_dim) && pin(q.valid, sizeof(float) * W) &&
+                   (eg_scale == nullptr || pin(q.scale, sizeof(float) * look));
+        };
         CK(cudaSetDevice(G[(size_t) pp.g0].dev));
         for (int c = 0; c < n; ++c) {
             ChatWin& w = runner.w[(size_t) c];
@@ -67,14 +75,7 @@
             if (!pin(w.pos, sizeof(int) * 3 * Tc) || !pin(w.hx, sizeof(float) * W * g.hc * g.n_embd) ||
                 !pin(w.logits, sizeof(float) * W * g.n_vocab))
                 return false;
-            if (pk.eg.modules > 0) {   // (its Engram rows, a token window's: nobody else's window writes there)
-                EgSet& q = eg_sets[eg_set_of(c)];
-                const size_t look = (size_t) pk.eg.modules * W * pk.eg.cols();
-                q.cap = W;
-                if (!pin(q.rows, look * pk.eg.head_dim) || !pin(q.valid, sizeof(float) * W) ||
-                    (eg_scale != nullptr && !pin(q.scale, sizeof(float) * look)))
-                    return false;
-            }
+            if (!pin_eg(eg_set_of(c))) return false;
             for (cudaEvent_t* e : {&w.ev_read, &w.ev_out}) {
                 CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
                 runner.evs.push_back(*e);
@@ -82,6 +83,8 @@
             w.pend.pend.assign((size_t) g.n_layer * W * g.n_used, 0);
             w.pend.on.assign((size_t) g.n_layer, 0);
         }
+        for (int i = 0; i < kRowSlots; ++i)
+            if (!pin_eg(eg_set_of_rows(i))) return false;
         undo.done = true;
         return true;
     }
