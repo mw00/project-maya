@@ -1378,6 +1378,7 @@ struct serve_session::impl {
     int                                 n_par = 1;  // conversations at once (1: the path above)
     std::vector<std::unique_ptr<mslot>> slots;
     uint64_t                            use_clock = 0;
+    draft_policy                        dpol;
 
     // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (< 0: none), writes under way
     std::atomic<int64_t>    wd_last{0};
@@ -1961,6 +1962,7 @@ struct serve_session::impl {
                     ds.cvec         = cvec_on;
                     ds.ablate       = ablate_on;
                     ds.draft        = r.draft;
+                    ds.policy       = &dpol;
                     ds.first_pos    = plan.next_pos;  // (a prompt that ended at a picture: the text goes on at p0 + max(nx, ny))
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };
@@ -2049,13 +2051,14 @@ struct serve_session::impl {
         }
         const bool drafted = r.draft.on() && (opt.draft.mtp || opt.draft.lookup);
         if (drafted) {
-            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu), %llu appends",
+            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu), %llu appends, "
+                        "draft %sms verify %sms",
                         (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(),
                         (unsigned long long) dst.kept[(int) draft_source::mtp],
                         (unsigned long long) dst.offered[(int) draft_source::mtp],
                         (unsigned long long) dst.kept[(int) draft_source::lookup],
                         (unsigned long long) dst.offered[(int) draft_source::lookup],
-                        (unsigned long long) dst.appends);
+                        (unsigned long long) dst.appends, num(dst.draft_ms, 1).c_str(), num(dst.verify_ms, 1).c_str());
         }
         say(strf("nemochonk serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
                  "%s tok/s; %s", (long long) n, (long long) reused, num(prompt_ms, 1).c_str(),
