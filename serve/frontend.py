@@ -251,7 +251,12 @@ class ChatTemplate:
                                         **kwargs)
         if self.nemochonk:
             off = kwargs.pop("enable_thinking", None) is False
-            if off and "reasoning_effort" not in kwargs:
+            kwargs.pop("thinking_mode", None)
+            level = kwargs.pop("reasoning_effort", None)
+            if level is not None:
+                shown = self.effort_shown(level)
+                kwargs["reasoning_effort"] = shown if shown is not None else level
+            elif off:
                 kwargs["reasoning_effort"] = "low"
             kwargs.setdefault("bos_token", "<s>")
             kwargs.setdefault("eos_token", "</s>")
