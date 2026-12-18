@@ -78,12 +78,18 @@ constexpr int32_t SPEC_MAX      = 16;  // the largest window: the pending token 
 struct draft_params {
     bool    mtp          = false;  // the MTP head drafts (needs backend_info::mtp)
     bool    lookup       = false;  // the prompt lookup drafts (GEN suffix_draft)
-    int32_t window       = 4;      // GEN spec: inputs a round checks, 1..16 (1: no drafts; default 4 keeps tc<=4)
+    int32_t window       = 4;      // GEN spec: inputs a round checks, 1..16 (1: no drafts)
     int32_t n_min        = 0;      // GEN spec_n_min: drafts offered whatever their confidence, 0..15
     float   min_p        = 0.5f;   // GEN spec_min_p: the confidence floor of one draft, 0..1
     float   cum          = 0.0f;   // GEN spec_cum: the cumulative floor, 0..1 (0: off)
-    int32_t lookup_min   = 2;      // the shortest suffix the lookup matches (GEN suffix_draft=<n> above 1)
+    int32_t lookup_min   = 3;      // shortest suffix the lookup matches (GEN suffix_draft=<n> above 1)
     bool    lookup_trust = false;  // GEN lookup_trust
+    // Explicit override flags: when false and adaptive is true, draft_policy expands the verify window up to
+    // backend_info::verify_window (capped at SPEC_MAX) and tunes per-draft cutoff from measured draft_ms / verify_ms.
+    bool    window_explicit     = false;
+    bool    min_p_explicit      = false;
+    bool    lookup_min_explicit = false;
+    bool    adaptive            = true;
 
     bool on() const { return window > 1 && (mtp || lookup); }
 };
@@ -115,16 +121,37 @@ struct draft_query {
 
 struct draft_proposal {
     std::vector<int32_t> tokens;
-    std::vector<float>   cum;  // the confidence that drafts 0..i are all right, non-increasing; one per token: the
-                               // head's probability of each draft (the top token's without q, the drawn one's with)
-    std::vector<float>   q;    // when the tokens were drawn: their distributions, tokens.size() rows of n_vocab
-                               // (0 where the sampler gives no chance); empty for point-mass drafts
+    std::vector<float>   step_p;  // per-draft confidence p_i in [0, 1] (one per token)
+    std::vector<float>   cum;     // the confidence that drafts 0..i are all right, non-increasing; one per token: the
+                                  // head's probability of each draft (the top token's without q, the drawn one's with)
+    std::vector<float>   q;       // when the tokens were drawn: their distributions, tokens.size() rows of n_vocab
+                                  // (0 where the sampler gives no chance); empty for point-mass drafts
     std::vector<std::vector<std::pair<int32_t, double>>> q_sparse;  // compact sparse q (id-sorted) from draft_nucleus
+    int32_t              steps_run = 0;  // MTP steps actually executed to build this proposal
     void                 clear() {
         tokens.clear();
+        step_p.clear();
         cum.clear();
         q.clear();
         q_sparse.clear();
+        steps_run = 0;
+    }
+    void resize_to(size_t n, uint32_t n_vocab) {
+        if (tokens.size() > n) {
+            tokens.resize(n);
+        }
+        if (step_p.size() > n) {
+            step_p.resize(n);
+        }
+        if (cum.size() > n) {
+            cum.resize(n);
+        }
+        if (q.size() > n * (size_t) n_vocab) {
+            q.resize(n * (size_t) n_vocab);
+        }
+        if (q_sparse.size() > n) {
+            q_sparse.resize(n);
+        }
     }
 };
 
@@ -160,7 +187,7 @@ class mtp_drafter final : public drafter {
 // Prompt lookup over the conversation's own tokens.
 class lookup_drafter final : public drafter {
   public:
-    explicit lookup_drafter(int32_t suffix_min = 2) : m_(suffix_min < 1 ? 1 : suffix_min) {}
+    explicit lookup_drafter(int32_t suffix_min = 3) : m_(suffix_min < 1 ? 1 : suffix_min) {}
     draft_source source() const override { return draft_source::lookup; }
     const char * name() const override { return "lookup"; }
     bool         reads_sequence() const override { return false; }
@@ -171,14 +198,109 @@ class lookup_drafter final : public drafter {
     int32_t last_match() const { return match_; }  // the suffix length the last proposal matched (0: none)
 
   private:
+    struct slot {
+        uint64_t key = 0;   // m-gram hash | 1 (0 = empty)
+        int32_t  pos = -1;  // latest position where this m-gram ended
+    };
+    void     grow_table();
     void     index(size_t i);
     uint64_t key_at(size_t end) const;
 
-    int32_t                               m_;      // the suffix length that is indexed
-    std::vector<int32_t>                  toks_;   // the conversation
-    std::vector<int32_t>                  prev_;   // per position: the earlier position with the same m-gram key
-    std::unordered_map<uint64_t, int32_t> head_;   // m-gram key -> the latest position it ends at
-    int32_t                               match_ = 0;
+    int32_t              m_;      // the suffix length that is indexed
+    std::vector<int32_t> toks_;   // the conversation
+    std::vector<int32_t> prev_;   // per position: the earlier position with the same m-gram key
+    std::vector<slot>    table_;  // flat open-addressing map (zero per-token heap allocs)
+    size_t               mask_  = 0;
+    size_t               used_  = 0;
+    int32_t              match_ = 0;
+};
+
+// --- online cost-aware drafting policy (modeled on maya-ds4 DraftPolicy) -------------------------------------------
+// Measures per-platform verify_ms(T) across context bands (<8K, <64K, >=64K), autoregressive MTP draft_ms(k),
+// per-position confidence-calibrated MTP acceptance, and per-match-length lookup acceptance to choose:
+//   (1) whether prompt lookup beats MTP (zero draft_ms) and its optimal draft count k;
+//   (2) MTP's cost-derived effective p_min cutoff, probe budget, and post-draft verify window trim.
+// Verification stays exact: the policy only affects speed, never the greedy tokens or sampled distribution.
+class draft_policy {
+  public:
+    static constexpr int kMaxT    = SPEC_MAX;
+    static constexpr int kBands   = 3;
+    static constexpr int kBuckets = 4;
+    static constexpr int kOddsPos = SPEC_MAX - 1;
+    static constexpr int kOddsBins = 10;
+
+    draft_policy();
+
+    void set_context(int64_t pos);
+
+    // Measured verify forward time (ms) for `rows` tokens (1..kMaxT), monotone-floored.
+    double row_ms(int rows) const;
+    // Measured MTP draft time (ms) for `k` autoregressive head steps (0..kMaxT-1).
+    double mtp_draft_ms(int k) const;
+    // Per-step marginal MTP draft time (ms).
+    double draft_step_ms() const;
+    // Empirical MTP throughput (tokens / ms) including draft + verify.
+    double mtp_tps() const;
+    // Calibrated probability that draft at position `i` with reported confidence `conf` holds.
+    double accept_rate(int i, double conf) const;
+    // Calibrated per-token continuation probability for a prompt-lookup suffix match of length `match`.
+    double lookup_rate(int match) const;
+
+    // Decide whether to take prompt lookup (returns draft count k >= 1, or 0 to use MTP / plain).
+    int choose_lookup(int max_k, int lk_avail, int match, bool mtp_on, bool lookup_trust) const;
+    // Decide the platform-optimal maximum MTP draft depth k_cap (0..hard_max) and cost-derived p_min floor.
+    int   plan_mtp_ask(int hard_max, int n_min) const;
+    float plan_mtp_min_p(float fallback_min_p) const;
+    // Trim a returned MTP proposal to the verify-optimal draft count k* (in [n_min, n_avail]).
+    int trim_mtp(const float * step_p, int n_avail, int n_min) const;
+
+    // Record measured round outcomes (from draft_ms / verify_ms timers).
+    void observe_verify(int rows, double verify_ms);
+    void observe_draft_steps(int steps, double draft_ms);
+    void observe_mtp(const float * step_p, int offered, int accepted, int steps_run, int asked_k, double draft_ms,
+                     double verify_ms);
+    void observe_lookup(int offered, int accepted, int match, double verify_ms);
+
+    std::string summary() const;
+
+  private:
+    static int bucket(int match);
+    double     cost_ms(int t) const;
+    bool       stale(int rows) const;
+    bool       unsure(int rows) const;
+    double     sample_cap(int rows) const;
+
+    int    band_   = 0;
+    double rounds_ = 0.0;
+
+    // Per context band: verify_ms(T) EMA, observation weight, and last-measured round.
+    double cost_[kBands][kMaxT + 1]   = {};
+    double cost_n_[kBands][kMaxT + 1] = {};
+    double last_[kBands][kMaxT + 1]   = {};
+
+    // MTP draft_ms(steps) EMA per step count 1..kMaxT-1, plus aggregate per-step fallback.
+    double dcost_[kMaxT]   = {};
+    double dcost_n_[kMaxT] = {};
+    double dstep_          = 0.0;
+    double dstep_n_        = 0.0;
+
+    // Empirical MTP tokens/round and total ms/round (draft + verify).
+    double mtp_tok_ema_ = 0.0;
+    double mtp_ms_ema_  = 0.0;
+    double mtp_n_       = 0.0;
+
+    // Conditional per-position acceptance P(pos i holds | pos 0..i-1 held).
+    double pos_kept_[kOddsPos]  = {};
+    double pos_tried_[kOddsPos] = {};
+
+    // Calibrated per-position, per-confidence-bin MTP acceptance.
+    double held_[kOddsPos][kOddsBins] = {};
+    double seen_[kOddsPos][kOddsBins] = {};
+
+    // Per match-length bucket lookup acceptance.
+    double lk_ok_[kBuckets]  = {};
+    double lk_bad_[kBuckets] = {};
+    double lk_win_[kBuckets] = {};
 };
 
 // --- what drafting did ---------------------------------------------------------------------------------------------
@@ -222,6 +344,7 @@ struct decode_setup {
     bool                   cvec         = false;  // every append steers with the loaded control vector (append_options)
     bool                   ablate       = false;  // every append projects the loaded refusal direction out
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
+    draft_policy *         policy   = nullptr;  // optional persistent policy across requests (serve_session)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others
     std::string            tag;                 // "" or "<rid> ": after every reply line's type
     int                    stat_every = 8;      // a STAT line after every n-th T (0: none)
@@ -302,10 +425,15 @@ class spec_decoder {
     void           rp_drop();
     double rate(draft_source s) const;
     void   cut(draft_proposal & p, bool trusted) const;
+    void   record_round(size_t k, size_t kept);
 
     decode_setup s_;
     draft_params dp_;
-    uint32_t     n_vocab_ = 0;
+    uint32_t     n_vocab_    = 0;
+    int32_t      eff_window_ = 1;
+    bool         adaptive_   = false;
+    draft_policy   local_pol_;
+    draft_policy * pol_      = nullptr;
 
     bool         done_   = false;
     const char * finish_ = "cancel";
@@ -324,8 +452,13 @@ class spec_decoder {
     size_t               live0_ = 0;  // the inputs the sequence held at the start (the prompt)
     size_t               base_ = 0;  // plan_.input: carry_ [0, base_), the pending token, the drafts
     draft_proposal       prop_, lk_;
-    draft_source         src_   = draft_source::none;
-    int32_t              n_cur_ = 2;
+    draft_source         src_              = draft_source::none;
+    int32_t              n_cur_            = 2;
+    int32_t              last_match_       = 0;
+    int32_t              last_asked_k_     = 0;
+    int32_t              last_draft_steps_ = 0;
+    double               last_draft_ms_    = 0.0;
+    double               last_verify_ms_   = 0.0;
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;

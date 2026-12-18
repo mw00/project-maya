@@ -919,8 +919,15 @@ int run(int argc, char ** argv) {
     so.kv = a.kv;
     so.mtp = bi.mtp;
     so.draft.mtp = bi.mtp;
-    so.draft.lookup = want_lookup;
+    so.draft.lookup = want_lookup && (env_i64("MAYA_NC_LOOKUP", 0, 1, 1) != 0);
     so.draft.min_p = a.spec_min_p;
+    so.draft.min_p_explicit = a.spec_min_p_given;
+    so.draft.adaptive = (env_i64("MAYA_NC_DRAFT_POLICY", 0, 1, 1) != 0);
+    const int64_t env_spec_max = env_i64("MAYA_NC_SPEC_MAX", 1, nc::SPEC_MAX, 0);
+    if (env_spec_max > 0) {
+        so.draft.window = (int32_t) env_spec_max;
+        so.draft.window_explicit = true;
+    }
     so.spec = nc::draft_choice_name(so.draft.mtp, so.draft.lookup);
     so.n_ctx = ctx;
     so.prefill_chunk = a.prefill_chunk;
