@@ -905,6 +905,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(hy4_chats_max_test tests/hy4_chats_max_test.cpp)
   target_include_directories(hy4_chats_max_test PRIVATE src/hy4)
   add_test(NAME hy4_chats_max_test COMMAND hy4_chats_max_test)
+  # ... the Rows of several requests in one token window: the shares of 16 rows, the layout, what is refused and the log line
+  add_executable(hy4_rows_cpu_test tests/hy4_rows_cpu_test.cpp)
+  target_include_directories(hy4_rows_cpu_test PRIVATE src/hy4)
+  add_test(NAME hy4_rows_cpu_test COMMAND hy4_rows_cpu_test)
   # maya-hy4's HY4_TP_FFN0_FAST: mode parsing and shared-expert overlap mutual-exclusion invariants (src/hy4/hy4_tp_ffn0.hpp;
   # no GPU)
   add_executable(hy4_tp_ffn0_test tests/hy4_tp_ffn0_test.cpp)
