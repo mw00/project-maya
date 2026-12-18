@@ -337,6 +337,80 @@ int main(int argc, char ** argv) {
         ok &= match;
     }
 
+    // Frozen load-time prefill stage cost fit & deterministic hardware-adaptive split solver
+    {
+        // 1. Exact linear recovery of two-term CPU cost (per-expert weight stream + per-pair compute)
+        double ce = -1.0, cp = -1.0;
+        const int n_exp = 32, c_lo = 32 * 4, c_hi = 32 * 16;
+        const double true_ce = 22.5, true_cp = 3.25;
+        const double t_lo = (double) n_exp * true_ce + (double) c_lo * true_cp;
+        const double t_hi = (double) n_exp * true_ce + (double) c_hi * true_cp;
+        nc::fit_prefill_cpu_cost(n_exp, c_lo, t_lo, c_hi, t_hi, ce, cp);
+        bool fit_ok = (std::fabs(ce - true_ce) < 1e-6) && (std::fabs(cp - true_cp) < 1e-6);
+
+        // Fallback when probe timing is noisy/flat (t_hi <= t_lo or negative intercept)
+        double ce_fb = -1.0, cp_fb = -1.0;
+        nc::fit_prefill_cpu_cost(n_exp, c_lo, 2000.0, c_hi, 1800.0, ce_fb, cp_fb);
+        fit_ok &= (ce_fb == 0.0) && (std::fabs(cp_fb - (1800.0 / (double) c_hi)) < 1e-6);
+
+        double ce_neg = -1.0, cp_neg = -1.0;
+        nc::fit_prefill_cpu_cost(n_exp, c_lo, 200.0, c_hi, 2000.0, ce_neg, cp_neg);
+        fit_ok &= (ce_neg == 0.0) && (std::fabs(cp_neg - (2000.0 / (double) c_hi)) < 1e-6);
+
+        std::printf("%s fit_prefill_cpu_cost (ce=%.2f cp=%.2f fb_cp=%.2f)\n",
+                    fit_ok ? "PASS" : "FAIL", ce, cp, cp_fb);
+        ok &= fit_ok;
+
+        // 2. Deterministic split + hardware adaptation across diverse simulated PCs
+        std::vector<int32_t> counts(360);
+        for (int i = 0; i < 360; ++i) {
+            // Zipf-like descending active RAM expert counts for a T=512..2048 prefill chunk
+            counts[(size_t) i] = std::max(1, (int) (180.0 / (1.0 + 0.12 * (double) i)));
+        }
+        const nc::PrefillStageCost slow_egpu{850.0, 20.0, 3.0};   // e.g. PCIe4 x4 eGPU + fast CPU
+        const nc::PrefillStageCost fast_pcie{420.0, 35.0, 6.5};   // e.g. PCIe3/4 x16 + moderate CPU
+        const nc::PrefillStageCost slow_cpu {300.0, 80.0, 18.0};  // e.g. fast PCIe + small/slow CPU
+        const nc::PrefillStageCost tiny_link{5000.0, 2.0, 0.4};   // ultra-slow link -> stay on CPU
+
+        const int k_egpu = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 4, slow_egpu);
+        const int k_pcie = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 4, fast_pcie);
+        const int k_scpu = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 4, slow_cpu);
+        const int k_tiny = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 4, tiny_link);
+
+        // Repeat determinism: 64 consecutive calls must return the exact same k
+        bool det_ok = true;
+        for (int r = 0; r < 64; ++r) {
+            det_ok &= (nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 4, slow_egpu) == k_egpu);
+            det_ok &= (nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 4, fast_pcie) == k_pcie);
+        }
+        // Optimality check for k_pcie against brute-force scan
+        int64_t tot_p = 0;
+        for (int32_t c : counts) { tot_p += c; }
+        auto eval_t = [&](int k, const nc::PrefillStageCost & cost) {
+            int64_t sp = 0;
+            for (int i = 0; i < k; ++i) { sp += counts[(size_t) i]; }
+            const double tg = (double) k * std::max(50.0, cost.gpu_us_per_exp);
+            const double tc = (double) ((int) counts.size() - k) * std::max(0.0, cost.cpu_us_per_exp)
+                            + (double) (tot_p - sp) * std::max(0.25, cost.cpu_us_per_pair);
+            return std::max(tg, tc);
+        };
+        const double best_pcie_t = eval_t(k_pcie, fast_pcie);
+        bool opt_ok = (best_pcie_t <= eval_t(0, fast_pcie) + 1e-6);
+        for (int k = 4; k <= (int) counts.size(); ++k) {
+            opt_ok &= (best_pcie_t <= eval_t(k, fast_pcie) + 1e-6);
+        }
+        // Edge cases
+        const int k_small = nc::pick_prefill_stage_count(counts.data(), 3, 4, fast_pcie);
+        const std::vector<int32_t> zeros(16, 0);
+        const int k_zero = nc::pick_prefill_stage_count(zeros.data(), (int) zeros.size(), 4, fast_pcie);
+
+        const bool split_ok = det_ok && opt_ok && (k_tiny == 0) && (k_small == 0) && (k_zero == 0) &&
+                              (k_egpu >= 4) && (k_pcie > k_egpu) && (k_scpu > k_pcie);
+        std::printf("%s pick_prefill_stage_count (egpu=%d pcie=%d slow_cpu=%d tiny=%d det=%d opt=%d)\n",
+                    split_ok ? "PASS" : "FAIL", k_egpu, k_pcie, k_scpu, k_tiny, (int) det_ok, (int) opt_ok);
+        ok &= split_ok;
+    }
+
     if (!ok) { return 1; }
     std::printf("ALL nc_test_cpu_moe CHECKS PASSED\n");
     return 0;
