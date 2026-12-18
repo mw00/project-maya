@@ -12,10 +12,13 @@ only what changed and starts; the model is not downloaded again.
 - **New model & engine (`maya-nemochonk`, base engine by @needmorevram).** Runs
   [Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
   — a 95 B parameter (7 B active) hybrid Gated-Delta-Product / sparse-attention MoE model (512 experts, top-10, up to
-  1 M context) with built-in MTP speculative drafting. Text-only for now.
-- **Lossless Maya-L files:** two GGUF shards (`60.0 GB` total, MXFP4 routed experts + BF16 dense weights + inline MTP,
-  byte-identical to Mistral's original weights) at
-  [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
+  1 M context) with built-in MTP speculative drafting, text and pictures.
+- **Lossless Maya-L files and BF16 vision tower:** two GGUF shards (`60.0 GB` total, MXFP4 routed experts + BF16 dense
+  weights + inline MTP, byte-identical to Mistral's original weights) plus the `3.34 GB` BF16 Pixtral vision projector
+  (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, loaded on demand with zero persistent VRAM between
+  pictures) at
+  [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF),
+  installed with `--setup --model nemochonk-maya-l`.
 - **Hardware support across NVIDIA, AMD and Intel:**
   - **NVIDIA (CUDA):** RTX 20/30/40/50 and Volta V100 (1, 2 or 3 cards), including uneven tensor-parallel sharding
     (`TP=3` on three GPUs), CUDA graphs, MTP drafting, and 3-tier VRAM/RAM/SSD expert offload.
