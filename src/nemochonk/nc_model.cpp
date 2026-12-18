@@ -238,7 +238,7 @@ void read_hparams(const gguf_model_file & f, const std::string & path, hparams &
         hp.n_ff_exp      = get_arr_u32(f, "nemochonk.expert_feed_forward_length", hp.n_layer_all);
     }
 
-    if (hp.n_embd == 0 || hp.n_layer == 0 || hp.n_head == 0 || hp.n_ctx == 0 || hp.hc_mult != 3 ||
+    if (hp.n_embd == 0 || hp.n_layer == 0 || hp.n_head == 0 || hp.n_ctx_train == 0 || hp.hc_mult != 3 ||
         hp.head_dim == 0 || hp.value_dim != hp.head_dim ||
         hp.ssm_state_size != 128 || hp.ssm_group_count == 0 || hp.ssm_dt_rank != hp.ssm_group_count ||
         hp.ssm_inner_size != 64 * hp.ssm_group_count || hp.ssm_conv_kernel != 4 ||
