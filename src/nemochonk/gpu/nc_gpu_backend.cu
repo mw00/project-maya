@@ -96,6 +96,14 @@ __device__ __forceinline__ float nc_e8m0_half(uint8_t c) {
     return __uint_as_float(bits);
 }
 
+__device__ __forceinline__ void nc_dev_memcpy(void * dst, const void * src, size_t n) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+    __builtin_memcpy(dst, src, n);
+#else
+    memcpy(dst, src, n);
+#endif
+}
+
 __device__ __forceinline__ float nc_warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) { v += __shfl_down_sync(0xffffffffu, v, off); }
     return __shfl_sync(0xffffffffu, v, 0);
@@ -1508,12 +1516,12 @@ __global__ __launch_bounds__(256, 3) void gemm_bf16_wmma_kernel(const uint16_t *
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
             nc_hip_bf16v a, b0, b1;
-            std::memcpy(&b0, &sm_X[(w_col * 32 + l16) * 40 + kk], 32);
-            std::memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 40 + kk], 32);
-            std::memcpy(&a,  &sm_W[(w_row * 32 + l16) * 40 + kk], 32);
+            nc_dev_memcpy(&b0, &sm_X[(w_col * 32 + l16) * 40 + kk], 32);
+            nc_dev_memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 40 + kk], 32);
+            nc_dev_memcpy(&a,  &sm_W[(w_row * 32 + l16) * 40 + kk], 32);
             fc00 = nc_hip_wmma_bf16(a, b0, fc00);
             fc01 = nc_hip_wmma_bf16(a, b1, fc01);
-            std::memcpy(&a,  &sm_W[(w_row * 32 + 16 + l16) * 40 + kk], 32);
+            nc_dev_memcpy(&a,  &sm_W[(w_row * 32 + 16 + l16) * 40 + kk], 32);
             fc10 = nc_hip_wmma_bf16(a, b0, fc10);
             fc11 = nc_hip_wmma_bf16(a, b1, fc11);
         }
@@ -1638,12 +1646,12 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_64x128_k64_kernel(const
         #pragma unroll
         for (int kk = 0; kk < 64; kk += 16) {
             nc_hip_bf16v a, b0, b1;
-            std::memcpy(&b0, &sm_X[(w_col * 32 + l16) * 72 + kk], 32);
-            std::memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 72 + kk], 32);
-            std::memcpy(&a,  &sm_W[(w_row * 32 + l16) * 72 + kk], 32);
+            nc_dev_memcpy(&b0, &sm_X[(w_col * 32 + l16) * 72 + kk], 32);
+            nc_dev_memcpy(&b1, &sm_X[(w_col * 32 + 16 + l16) * 72 + kk], 32);
+            nc_dev_memcpy(&a,  &sm_W[(w_row * 32 + l16) * 72 + kk], 32);
             fc00 = nc_hip_wmma_bf16(a, b0, fc00);
             fc01 = nc_hip_wmma_bf16(a, b1, fc01);
-            std::memcpy(&a,  &sm_W[(w_row * 32 + 16 + l16) * 72 + kk], 32);
+            nc_dev_memcpy(&a,  &sm_W[(w_row * 32 + 16 + l16) * 72 + kk], 32);
             fc10 = nc_hip_wmma_bf16(a, b0, fc10);
             fc11 = nc_hip_wmma_bf16(a, b1, fc11);
         }
@@ -4434,8 +4442,8 @@ __global__ void moe_up_mxfp4_grouped_wmma_kernel(const uint8_t * __restrict__ W,
         uint32_t cur_w0 = 0, cur_w1 = 0;
         if (ok_r && nb > 0) {
             cur_c = __ldg(row_w);
-            std::memcpy(&cur_w0, row_w + 1 + half_b * 8, 4);
-            std::memcpy(&cur_w1, row_w + 5 + half_b * 8, 4);
+            nc_dev_memcpy(&cur_w0, row_w + 1 + half_b * 8, 4);
+            nc_dev_memcpy(&cur_w1, row_w + 5 + half_b * 8, 4);
         }
 
         for (int b = 0; b < nb; ++b) {
@@ -4484,19 +4492,19 @@ __global__ void moe_up_mxfp4_grouped_wmma_kernel(const uint8_t * __restrict__ W,
             if (ok_r && b + 1 < nb) {
                 const uint8_t * nblk = row_w + (size_t) (b + 1) * 17u;
                 cur_c = __ldg(nblk);
-                std::memcpy(&cur_w0, nblk + 1 + half_b * 8, 4);
-                std::memcpy(&cur_w1, nblk + 5 + half_b * 8, 4);
+                nc_dev_memcpy(&cur_w0, nblk + 1 + half_b * 8, 4);
+                nc_dev_memcpy(&cur_w1, nblk + 5 + half_b * 8, 4);
             }
 
             #pragma unroll
             for (int kk = 0; kk < 32; kk += 16) {
                 nc_hip_bf16v av, b0;
-                std::memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
-                std::memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
+                nc_dev_memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
+                nc_dev_memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
                 fc0 = nc_hip_wmma_bf16(av, b0, fc0);
                 if (has_c1) {
                     nc_hip_bf16v b1;
-                    std::memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
+                    nc_dev_memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
                     fc1 = nc_hip_wmma_bf16(av, b1, fc1);
                 }
             }
@@ -4596,8 +4604,8 @@ __global__ __launch_bounds__(256, 4) void moe_down_slot_mxfp4_grouped_wmma_64x32
                 const uint8_t * blk = w_row_ptr + (size_t) (b + w_ld_b2) * 17u;
                 const uint8_t   sc  = __ldg(blk);
                 uint32_t v0 = 0, v1 = 0;
-                std::memcpy(&v0, blk + 1 + w_ld_h * 8, 4);
-                std::memcpy(&v1, blk + 5 + w_ld_h * 8, 4);
+                nc_dev_memcpy(&v0, blk + 1 + w_ld_h * 8, 4);
+                nc_dev_memcpy(&v1, blk + 5 + w_ld_h * 8, 4);
                 nc_hip_mxfp4_unpack_8b_to_bf16(v0, v1, sc, w_lo, w_hi);
             } else {
                 const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
@@ -4616,8 +4624,8 @@ __global__ __launch_bounds__(256, 4) void moe_down_slot_mxfp4_grouped_wmma_64x32
             #pragma unroll
             for (int kk = 0; kk < 64; kk += 16) {
                 nc_hip_bf16v wa, xb;
-                std::memcpy(&xb, &sm_X[(w_col * 16 + l16) * 72 + kk], 32);
-                std::memcpy(&wa, &sm_W[(w_row * 16 + l16) * 72 + kk], 32);
+                nc_dev_memcpy(&xb, &sm_X[(w_col * 16 + l16) * 72 + kk], 32);
+                nc_dev_memcpy(&wa, &sm_W[(w_row * 16 + l16) * 72 + kk], 32);
                 fc = nc_hip_wmma_bf16(wa, xb, fc);
             }
             __syncthreads();
@@ -4694,8 +4702,8 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
         uint32_t cur_w0 = 0, cur_w1 = 0;
         if (ok_r && nb > 0) {
             cur_c = __ldg(row_w);
-            std::memcpy(&cur_w0, row_w + 1 + half_b * 8, 4);
-            std::memcpy(&cur_w1, row_w + 5 + half_b * 8, 4);
+            nc_dev_memcpy(&cur_w0, row_w + 1 + half_b * 8, 4);
+            nc_dev_memcpy(&cur_w1, row_w + 5 + half_b * 8, 4);
         }
 
         for (int b = 0; b < nb; ++b) {
@@ -4725,19 +4733,19 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
             if (ok_r && b + 1 < nb) {
                 const uint8_t * nblk = row_w + (size_t) (b + 1) * 17u;
                 cur_c = __ldg(nblk);
-                std::memcpy(&cur_w0, nblk + 1 + half_b * 8, 4);
-                std::memcpy(&cur_w1, nblk + 5 + half_b * 8, 4);
+                nc_dev_memcpy(&cur_w0, nblk + 1 + half_b * 8, 4);
+                nc_dev_memcpy(&cur_w1, nblk + 5 + half_b * 8, 4);
             }
 
             #pragma unroll
             for (int kk = 0; kk < 32; kk += 16) {
                 nc_hip_bf16v av, b0;
-                std::memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
-                std::memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
+                nc_dev_memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
+                nc_dev_memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
                 fc0 = nc_hip_wmma_bf16(av, b0, fc0);
                 if (has_c1) {
                     nc_hip_bf16v b1;
-                    std::memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
+                    nc_dev_memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
                     fc1 = nc_hip_wmma_bf16(av, b1, fc1);
                 }
             }
@@ -5762,7 +5770,7 @@ __global__ void moe_up_mxfp4_dp4a_kernel(const uint8_t * __restrict__ W, const u
             const float     d   = nc_e8m0_half(__ldg(blk)) * __ldg(&xdt[bi]);
             const uint8_t * p   = blk + 1 + qword * 4;
             uint32_t        w4  = 0;
-            std::memcpy(&w4, p, 4);
+            nc_dev_memcpy(&w4, p, 4);
             const uint16_t  lh0 = lut[w4 & 0xffu];
             const uint16_t  lh1 = lut[(w4 >> 8) & 0xffu];
             const uint16_t  lh2 = lut[(w4 >> 16) & 0xffu];
@@ -5821,7 +5829,7 @@ __global__ void moe_down_slot_mxfp4_dp4a_kernel(const uint8_t * __restrict__ W,
             const float     d   = nc_e8m0_half(__ldg(blk)) * __ldg(&xds[bi]);
             const uint8_t * p   = blk + 1 + qword * 4;
             uint32_t        w4  = 0;
-            std::memcpy(&w4, p, 4);
+            nc_dev_memcpy(&w4, p, 4);
             const uint16_t  lh0 = lut[w4 & 0xffu];
             const uint16_t  lh1 = lut[(w4 >> 8) & 0xffu];
             const uint16_t  lh2 = lut[(w4 >> 16) & 0xffu];
@@ -5942,7 +5950,7 @@ __device__ __forceinline__ void nc_hip_moe_up_chunk_2r(const uint8_t * r0, const
         const uint8_t * blk0 = r0 + (size_t) bi * 17u;
         const float     dw0  = nc_e8m0_half(__ldg(blk0));
         uint32_t        w4_0 = 0;
-        std::memcpy(&w4_0, blk0 + 1 + qword * 4, 4);
+        nc_dev_memcpy(&w4_0, blk0 + 1 + qword * 4, 4);
         int32_t wlo0, whi0;
         nc_hip_mxfp4_unpack_4b(w4_0, wlo0, whi0);
 
@@ -5952,7 +5960,7 @@ __device__ __forceinline__ void nc_hip_moe_up_chunk_2r(const uint8_t * r0, const
             const uint8_t * blk1 = r1 + (size_t) bi * 17u;
             dw1 = nc_e8m0_half(__ldg(blk1));
             uint32_t w4_1 = 0;
-            std::memcpy(&w4_1, blk1 + 1 + qword * 4, 4);
+            nc_dev_memcpy(&w4_1, blk1 + 1 + qword * 4, 4);
             nc_hip_mxfp4_unpack_4b(w4_1, wlo1, whi1);
         }
 
@@ -6016,7 +6024,7 @@ __device__ __forceinline__ void nc_hip_moe_down_chunk_2r(const uint8_t * r0, con
         const uint8_t * blk0 = r0 + (size_t) bi * 17u;
         const float     dw0  = nc_e8m0_half(__ldg(blk0));
         uint32_t        w4_0 = 0;
-        std::memcpy(&w4_0, blk0 + 1 + qword * 4, 4);
+        nc_dev_memcpy(&w4_0, blk0 + 1 + qword * 4, 4);
         int32_t wlo0, whi0;
         nc_hip_mxfp4_unpack_4b(w4_0, wlo0, whi0);
 
@@ -6026,7 +6034,7 @@ __device__ __forceinline__ void nc_hip_moe_down_chunk_2r(const uint8_t * r0, con
             const uint8_t * blk1 = r1 + (size_t) bi * 17u;
             dw1 = nc_e8m0_half(__ldg(blk1));
             uint32_t w4_1 = 0;
-            std::memcpy(&w4_1, blk1 + 1 + qword * 4, 4);
+            nc_dev_memcpy(&w4_1, blk1 + 1 + qword * 4, 4);
             nc_hip_mxfp4_unpack_4b(w4_1, wlo1, whi1);
         }
 
@@ -6141,7 +6149,7 @@ __global__ void moe_up_mxfp4_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
                 const uint8_t * blk = r + (size_t) bi * 17u;
                 const float     d   = nc_e8m0_half(__ldg(blk)) * __ldg(&xdt[bi]);
                 uint32_t        w4  = 0;
-                std::memcpy(&w4, blk + 1 + qword * 4, 4);
+                nc_dev_memcpy(&w4, blk + 1 + qword * 4, 4);
                 const uint16_t  lh0 = lut[w4 & 0xffu];
                 const uint16_t  lh1 = lut[(w4 >> 8) & 0xffu];
                 const uint16_t  lh2 = lut[(w4 >> 16) & 0xffu];
@@ -6190,7 +6198,7 @@ __global__ void moe_up_mxfp4_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
                     const uint8_t * blk = r + (size_t) bi * 17u;
                     const float     dw  = nc_e8m0_half(__ldg(blk));
                     uint32_t        w4  = 0;
-                    std::memcpy(&w4, blk + 1 + qword * 4, 4);
+                    nc_dev_memcpy(&w4, blk + 1 + qword * 4, 4);
                     const uint16_t  lh0 = lut[w4 & 0xffu];
                     const uint16_t  lh1 = lut[(w4 >> 8) & 0xffu];
                     const uint16_t  lh2 = lut[(w4 >> 16) & 0xffu];
@@ -6218,7 +6226,7 @@ __global__ void moe_up_mxfp4_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
                     const uint8_t * blk = r + (size_t) bi * 17u;
                     const float     dw  = nc_e8m0_half(__ldg(blk));
                     uint32_t        w4  = 0;
-                    std::memcpy(&w4, blk + 1 + qword * 4, 4);
+                    nc_dev_memcpy(&w4, blk + 1 + qword * 4, 4);
                     const uint16_t  lh0 = lut[w4 & 0xffu];
                     const uint16_t  lh1 = lut[(w4 >> 8) & 0xffu];
                     const uint16_t  lh2 = lut[(w4 >> 16) & 0xffu];
@@ -6340,7 +6348,7 @@ __global__ void moe_down_slot_mxfp4_grouped_dp4a_kernel(const uint8_t * __restri
                 const uint8_t * blk = r + (size_t) bi * 17u;
                 const float     d   = nc_e8m0_half(__ldg(blk)) * __ldg(&xds[bi]);
                 uint32_t        w4  = 0;
-                std::memcpy(&w4, blk + 1 + qword * 4, 4);
+                nc_dev_memcpy(&w4, blk + 1 + qword * 4, 4);
                 const uint16_t  lh0 = lut[w4 & 0xffu];
                 const uint16_t  lh1 = lut[(w4 >> 8) & 0xffu];
                 const uint16_t  lh2 = lut[(w4 >> 16) & 0xffu];
@@ -6388,7 +6396,7 @@ __global__ void moe_down_slot_mxfp4_grouped_dp4a_kernel(const uint8_t * __restri
                     const uint8_t * blk = r + (size_t) bi * 17u;
                     const float     dw  = nc_e8m0_half(__ldg(blk));
                     uint32_t        w4  = 0;
-                    std::memcpy(&w4, blk + 1 + qword * 4, 4);
+                    nc_dev_memcpy(&w4, blk + 1 + qword * 4, 4);
                     const uint16_t  lh0 = lut[w4 & 0xffu];
                     const uint16_t  lh1 = lut[(w4 >> 8) & 0xffu];
                     const uint16_t  lh2 = lut[(w4 >> 16) & 0xffu];
@@ -6416,7 +6424,7 @@ __global__ void moe_down_slot_mxfp4_grouped_dp4a_kernel(const uint8_t * __restri
                     const uint8_t * blk = r + (size_t) bi * 17u;
                     const float     dw  = nc_e8m0_half(__ldg(blk));
                     uint32_t        w4  = 0;
-                    std::memcpy(&w4, blk + 1 + qword * 4, 4);
+                    nc_dev_memcpy(&w4, blk + 1 + qword * 4, 4);
                     const uint16_t  lh0 = lut[w4 & 0xffu];
                     const uint16_t  lh1 = lut[(w4 >> 8) & 0xffu];
                     const uint16_t  lh2 = lut[(w4 >> 16) & 0xffu];
@@ -6884,10 +6892,10 @@ __device__ __forceinline__ uint2 nc_to_h4(float4 v) {
     const __half h2 = __float2half_rn(v.z);
     const __half h3 = __float2half_rn(v.w);
     uint16_t u0, u1, u2, u3;
-    std::memcpy(&u0, &h0, 2);
-    std::memcpy(&u1, &h1, 2);
-    std::memcpy(&u2, &h2, 2);
-    std::memcpy(&u3, &h3, 2);
+    nc_dev_memcpy(&u0, &h0, 2);
+    nc_dev_memcpy(&u1, &h1, 2);
+    nc_dev_memcpy(&u2, &h2, 2);
+    nc_dev_memcpy(&u3, &h3, 2);
     return make_uint2((uint32_t) u0 | ((uint32_t) u1 << 16), (uint32_t) u2 | ((uint32_t) u3 << 16));
 #else
     const __half2 a = __floats2half2_rn(v.x, v.y);
@@ -6906,10 +6914,10 @@ __device__ __forceinline__ float4 nc_from_h4(uint2 u) {
     const uint16_t u2 = (uint16_t) (u.y & 0xffffu);
     const uint16_t u3 = (uint16_t) (u.y >> 16);
     __half h0, h1, h2, h3;
-    std::memcpy(&h0, &u0, 2);
-    std::memcpy(&h1, &u1, 2);
-    std::memcpy(&h2, &u2, 2);
-    std::memcpy(&h3, &u3, 2);
+    nc_dev_memcpy(&h0, &u0, 2);
+    nc_dev_memcpy(&h1, &u1, 2);
+    nc_dev_memcpy(&h2, &u2, 2);
+    nc_dev_memcpy(&h3, &u3, 2);
     return make_float4(__half2float(h0), __half2float(h1), __half2float(h2), __half2float(h3));
 #else
     const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&u.x));
