@@ -12,6 +12,7 @@
 #include "nc_threads.h"
 #include "nc_tiers.h"
 
+#include <atomic>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
@@ -6989,6 +6990,7 @@ __global__ void pack_helper_req_signal_kernel(const float * __restrict__ latent,
             dst_u32[i] = __float_as_uint(wts[i - n_lat - n_kw]);
         }
     }
+    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0u) {
         nc_sys_store_u32(flag, nc_ld_fresh_u32(d_seq));
@@ -7004,14 +7006,15 @@ __global__ void rmsnorm_wait_kernel(const float * x, const float * __restrict__ 
         nc_wait_flag(flag, nc_ld_fresh_u32(d_seq));
     }
     __syncthreads();
+    const volatile float * xv = reinterpret_cast<const volatile float *>(x);
     float sum = 0.0f;
     for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
-        const float v = x[i];
+        const float v = xv[i];
         sum += v * v;
     }
     const float tot = nc_block_sum(sum, red);
     const float scale = rsqrtf(tot / (float) n + eps);
-    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) { y[i] = (x[i] * scale) * w[i]; }
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) { y[i] = (xv[i] * scale) * w[i]; }
 }
 #endif
 
@@ -7348,6 +7351,7 @@ __global__ void moe_down_reduce_signal_kernel(const float * __restrict__ slot_ou
         }
         out[idx] = sum;
     }
+    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0u) {
         nc_sys_store_u32(flag, nc_ld_fresh_u32(d_seq));
@@ -18360,7 +18364,8 @@ class cuda_backend final : public backend {
                 it = mixed_graphs_.emplace(key, ent).first;
             }
             const uint32_t seq_no = ++mixed_flag_seq_;
-            h_mixed_flags_[mixed_seq_off_] = seq_no;
+            *const_cast<volatile uint32_t *>(&h_mixed_flags_[mixed_seq_off_]) = seq_no;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             cudaSetDevice(devs_[0].runtime);
             NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
                                  cudaMemcpyHostToDevice, devs_[0].stream));
@@ -18512,7 +18517,8 @@ class cuda_backend final : public backend {
             }
             const bool use_ungraphed_flag = mixed_helper_ && mixed_flag_sync_ && (n_lead_devs_ == 1) && (T <= 8);
             if (use_ungraphed_flag) {
-                h_mixed_flags_[mixed_seq_off_] = ++mixed_flag_seq_;
+                *const_cast<volatile uint32_t *>(&h_mixed_flags_[mixed_seq_off_]) = ++mixed_flag_seq_;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
             }
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 LayerGpu & l = layers_[il];
