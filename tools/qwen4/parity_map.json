@@ -509,7 +509,8 @@
     "flag:--prefill-gemm",
     "flag:--prefill-tune",
     "flag:--no-prefill-tune",
-    "flag:--prefill-block"
+    "flag:--prefill-block",
+    "setting:MAYA_Q4_RES16"
    ],
    "status": "planned: GPU backend (G12), 4.1 (our own quantised GEMM / GEMM kernels for the prompt) and 3B (HIP with hipBLASLt, optional)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -873,7 +874,8 @@
    "feature": "The CPU threads the engine computes with (--cpu-threads); INFO cpu_threads",
    "covers": [
     "flag:--cpu-threads",
-    "key:cpu_threads"
+    "key:cpu_threads",
+    "setting:MAYA_Q4_POOL_SPIN_US"
    ],
    "status": "done",
    "qwen4moe": [
