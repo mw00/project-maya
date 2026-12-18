@@ -414,7 +414,8 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
 | Files | Size | Runs on |
 | --- | ---: | --- |
 | **[NemoChonk-Nano-95B-A7B-Preview · Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; lossless MXFP4 routed experts + BF16 dense weights + inline MTP; plus `3.34 GB` BF16 vision `mmproj`) | 60.0 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on Tesla V100 1/2/3 cards, and by `@needmorevram` on RTX 3090 + RTX 5060 Ti); AMD Gorgon Halo, Halo + RX 7900 XTX mixed lead/helper, and standalone RX 7900 XTX (HIP); Intel Arc B580 on Windows 11 and Linux / WSL2 (SYCL) |
-| **[NemoChonk-Nano-95B-A7B-Preview · Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; `IQ3_S` routed experts + `Q8_0` dense weights + inline MTP; held-out KL `0.0197` vs Maya-L; shares the same `3.34 GB` BF16 vision `mmproj`) | 45.9 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for `sm_70+`; tested on NVIDIA L4 `sm_89`); AMD Gorgon Halo, Halo + RX 7900 XTX mixed, and standalone RX 7900 XTX (HIP); Intel Arc B580 on Windows 11 (SYCL) |
+| **[NemoChonk-Nano-95B-A7B-Preview · Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; `IQ3_S` routed experts + `Q8_0` dense weights + inline MTP; held-out KL `0.0197` vs Maya-L; shares the same `3.34 GB` BF16 vision `mmproj`) | 45.9 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for `sm_70+`; tested on Tesla V100 1/2/3 cards and NVIDIA L4 `sm_89`); AMD Gorgon Halo, Halo + RX 7900 XTX mixed, and standalone RX 7900 XTX (HIP); Intel Arc B580 on Windows 11 (SYCL) |
+| **[NemoChonk-Nano-95B-A7B-Preview · Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (single file; `IQ2_M` routed experts + `Q8_0` dense weights + inline MTP; held-out KL `0.0444` vs Maya-L; shares the same `3.34 GB` BF16 vision `mmproj`) | 38.6 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for `sm_70+`; tested on Tesla V100 1/2/3 cards); AMD Gorgon Halo, Halo + RX 7900 XTX mixed, and standalone RX 7900 XTX (HIP); Intel Arc (SYCL) |
 
 - **Where the experts live:** all weights stay in VRAM when they fit (for example on two or three 32 GB GPUs with
   tensor parallel, or on a 96–192 GB unified-memory AMD APU via direct read); on a mixed APU + discrete Radeon PC,
@@ -427,6 +428,7 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
   and fast suffix prompt lookup; every drafted token is verified by the model, keeping greedy answers identical.
 - **Text and pictures:** `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (`3.34 GB`) runs on demand on CUDA, HIP, SYCL, or CPU with zero persistent VRAM held between pictures; one request at a time.
 - **Thinking length and budget:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens at the default level): leave `max_tokens` unset or at `8,192` or more, pick a lower thinking level, or set `thinking_budget` / `reasoning_budget` with `answer_reserve` (or Anthropic `thinking.budget_tokens`) to cap thinking and reserve tokens for the final answer.
+- **Refusal ablation (opt-in):** setup downloads the pinned single direction file (layer 25, scale `1.75`, shared across Maya-L, Maya-M, and Maya-S) and leaves it **off by default** (bit-identical to plain runs when off); switch it on from the **Models** page or per request with `"ablate"`.
 
 ## Community quants of GLM-5.3-Flash
 
