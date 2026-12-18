@@ -300,6 +300,7 @@ Maya の量子化は、各モデルの公開された重みから作られ、元
 | **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **144.4 tokens/s** (109.1 plain) | 1,363 tokens/s (1,472 at 2K) | v1.2.26 | maintainer |
 | **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **140.3 tokens/s** (108.2 plain) | 1,347 tokens/s (1,329 at 2K) | v1.2.24 | maintainer |
 | **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-S, MTP | **105.6 tokens/s** (78.2 plain) | 1,845 tokens/s (1,858 at 2K) | v1.2.26 | maintainer |
+| **2x Quadro GV100 32 GB** (PCIe 3.0 x16, TP=2), 2x Xeon Gold 6130, 376 GB RAM, Linux | Maya-L, MTP, 64K context | **105.2 tokens/s** | 661 tokens/s (608 at 2K) | v1.2.24 | @josejavierlizano-wq (#1844) |
 | **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-L, MTP | **101.2 tokens/s** (79.5 plain) | **3,233 tokens/s** (3,672 at 2K) | v1.2.24 | maintainer |
 | **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-M, MTP | **100.2 tokens/s** (78.3 plain) | 1,302 tokens/s (1,311 at 2K) | v1.2.25 | maintainer |
 | **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-S, MTP | **91.4 tokens/s** (57.3 plain) | 1,329 tokens/s (1,432 at 2K) | v1.2.26 | maintainer |
@@ -307,6 +308,7 @@ Maya の量子化は、各モデルの公開された重みから作られ、元
 | **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **90.8 tokens/s** (69.9 plain) | 1,284 tokens/s (1,404 at 2K) | v1.2.26 | maintainer |
 | **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **88.9 tokens/s** (68.5 plain) | 1,281 tokens/s (1,402 at 2K) | v1.2.26 | maintainer |
 | **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-L, MTP | **84.1 tokens/s** (57.2 plain) | 1,816 tokens/s (1,899 at 2K) | v1.2.24 | maintainer |
+| **2x Quadro GV100 32 GB** (PCIe 3.0 x16, layer split), 2x Xeon Gold 6130, 376 GB RAM, Linux | Maya-L, MTP, 256K context | 71.1 tokens/s | 1,220 tokens/s (1,529 at 2K) | v1.2.24 | @josejavierlizano-wq (#1844) |
 | **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-M, MTP | 71.0 tokens/s (54.1 plain) | 1,170 tokens/s (1,211 at 2K) | v1.2.25 | maintainer |
 | **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | 60.7 tokens/s (45.0 plain) | 913 tokens/s (1,053 at 2K) | v1.2.26 | maintainer |
 | **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | 54.0 tokens/s (43.1 plain) | 809 tokens/s (797 at 2K) | v1.2.26 | maintainer |
