@@ -112,6 +112,7 @@ __device__ __forceinline__ float nc_e8m0_half(uint8_t c) {
     return __uint_as_float(bits);
 }
 
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
 __device__ __forceinline__ void nc_dev_memcpy(void * dst, const void * src, size_t n) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
     __builtin_memcpy(dst, src, n);
@@ -119,6 +120,7 @@ __device__ __forceinline__ void nc_dev_memcpy(void * dst, const void * src, size
     memcpy(dst, src, n);
 #endif
 }
+#endif
 
 __device__ __forceinline__ float nc_warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) { v += __shfl_down_sync(0xffffffffu, v, off); }
@@ -6232,11 +6234,13 @@ __global__ void moe_down_slot_mxfp4_kernel(const uint8_t * __restrict__ W, const
     if (lane == 0) { slot_out[((size_t) t * k + slot) * n_out + row] = wt * acc; }
 }
 
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
 __device__ __forceinline__ uint8_t nc_e2m1_i8_u8(int c) {
     const int m = c & 7;
     const int v = (m <= 1) ? m : ((2 + (m & 1)) << ((m >> 1) - 1));
     return static_cast<uint8_t>(static_cast<int8_t>((c & 8) ? -v : v));
 }
+#endif
 
 #if defined(MAYA_USE_HIP)
 // Zero-LDS, zero-barrier exact MXFP4 E2M1 x2 int8 unpack for 4 packed bytes using v_perm_b32.
