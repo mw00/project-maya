@@ -2506,12 +2506,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4a_fb c = comb;
         c.op     = down_bf16 ? q4fb_moe_comb_bf16 : q4fb_moe_comb;
         c.idx    = contig_down ? e.inv_bucket : nullptr;
+#    if defined(Q4_GPU_CUDA)
         flush_deferred_moe_comb(l);
         if (down_bf16 && tls().kernels2 && e.T > 8 && (c.n & 3) == 0 && c.n <= 2048 && c.k_il > 0 &&
             c.wts != nullptr && (((uintptr_t) c.a & 7u) == 0u) && (((uintptr_t) c.b & 15u) == 0u)) {
             tls().moe_comb = {true, l.dev, l, c};
             return true;
         }
+#    endif
         {
             pf_span pf(*this, l, PF_FB, true);
             q4fb_launch(st(l), c);
