@@ -6967,6 +6967,43 @@ __global__ void pack_helper_req_kernel(const float * __restrict__ latent, const 
     }
 }
 
+__device__ __forceinline__ uint32_t nc_sys_load_u32(const volatile uint32_t * p) {
+#if defined(MAYA_USE_HIP)
+    return __hip_atomic_load(const_cast<uint32_t *>(p),
+                             __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif defined(MAYA_USE_SYCL)
+    return *p;
+#else
+    uint32_t r;
+    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
+#endif
+}
+
+__device__ __forceinline__ void nc_sys_store_u32(volatile uint32_t * p, uint32_t v) {
+#if defined(MAYA_USE_HIP)
+    __hip_atomic_store(const_cast<uint32_t *>(p),
+                       v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif defined(MAYA_USE_SYCL)
+    *p = v;
+#else
+    __threadfence_system();
+    *p = v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t nc_ld_fresh_u32(const uint32_t * p) {
+    return nc_sys_load_u32(p);
+}
+
+__device__ __forceinline__ void nc_wait_flag(const uint32_t * flag, uint32_t seq) {
+    while (nc_ld_fresh_u32(flag) < seq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        __nanosleep(40);
+#endif
+    }
+}
+
 #if !defined(MAYA_USE_SYCL)
 __global__ void mixed_wait_flag_kernel(const uint32_t * __restrict__ flag, const uint32_t * __restrict__ d_seq) {
     if (threadIdx.x == 0u) {
@@ -7386,35 +7423,6 @@ static constexpr int kMaxTpDevs = 32;
 static constexpr int kArBlocks  = 32;
 static constexpr int kArSlots   = 2;
 
-__device__ __forceinline__ uint32_t nc_sys_load_u32(const volatile uint32_t * p) {
-#if defined(MAYA_USE_HIP)
-    return __hip_atomic_load(const_cast<uint32_t *>(p),
-                             __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-#elif defined(MAYA_USE_SYCL)
-    return *p;
-#else
-    uint32_t r;
-    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(r) : "l"(p));
-    return r;
-#endif
-}
-
-__device__ __forceinline__ void nc_sys_store_u32(volatile uint32_t * p, uint32_t v) {
-#if defined(MAYA_USE_HIP)
-    __hip_atomic_store(const_cast<uint32_t *>(p),
-                       v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-#elif defined(MAYA_USE_SYCL)
-    *p = v;
-#else
-    __threadfence_system();
-    *p = v;
-#endif
-}
-
-__device__ __forceinline__ uint32_t nc_ld_fresh_u32(const uint32_t * p) {
-    return nc_sys_load_u32(p);
-}
-
 __device__ __forceinline__ uint2 nc_ld_fresh_u2(const uint2 * p) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     uint2 r;
@@ -7437,14 +7445,6 @@ __device__ __forceinline__ float4 nc_ld_fresh_f4(const float4 * p) {
     const volatile float * vp = reinterpret_cast<const volatile float *>(p);
     return make_float4(vp[0], vp[1], vp[2], vp[3]);
 #endif
-}
-
-__device__ __forceinline__ void nc_wait_flag(const uint32_t * flag, uint32_t seq) {
-    while (nc_ld_fresh_u32(flag) < seq) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-        __nanosleep(40);
-#endif
-    }
 }
 
 __device__ __forceinline__ float4 nc_sat4(float4 v) {
@@ -13182,8 +13182,6 @@ class cuda_backend final : public backend {
         cudaGraphExec_t lead_exec   = nullptr;
         cudaGraphExec_t helper_exec = nullptr;
     };
-    std::map<TpGraphKey, MixedGraphEntry> mixed_graphs_;
-    std::map<TpGraphKey, cudaGraphExec_t> mtp_pipe_graphs_;
 #if defined(MAYA_USE_HIP)
     bool moe_wmma_enabled_ = true;
     int  bf16_gemv_mode_   = 1;  // 0=base 2r/4r, 1=LDS 4r + fused output, 2=LDS+NT 4r + fused output
@@ -13526,6 +13524,8 @@ class cuda_backend final : public backend {
     };
     std::map<TpGraphKey, TpGraphEntry> tp_graphs_;
     std::map<TpGraphKey, TpGraphEntry> mtp_graphs_;
+    std::map<TpGraphKey, MixedGraphEntry> mixed_graphs_;
+    std::map<TpGraphKey, cudaGraphExec_t> mtp_pipe_graphs_;
     struct PipeSeg {
         int      di = 0;
         uint32_t il0 = 0, il1 = 0;
@@ -17160,23 +17160,6 @@ class cuda_backend final : public backend {
                             reinterpret_cast<const float *>(mtp_token_embd_.d), mtp_token_embd_.rb, d0.ws.d_tokens,
                             d0.ws.x, (int) E_, 1);
                     }
-                } else if (!token_embd_on_host_ && T > 1) {
-                    NCCK(cudaMemcpyAsync(d.ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
-                                         cudaMemcpyHostToDevice, st0));
-                    if (token_embd_.type == T_Q8_0) {
-                        embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, st0>>>(
-                            token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
-                    } else if (token_embd_.type == T_BF16) {
-                        embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
-                            reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
-                            d.ws.streams, (int) E_, (int) S_);
-                    } else if (token_embd_.type == T_F32) {
-                        embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
-                            reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
-                            d.ws.streams, (int) E_, (int) S_);
-                    } else {
-                        throw error("cuda backend: token_embd type is not supported");
-                    }
                 } else {
                     for (int t = 0; t < T; ++t) {
                         if (mtp_token_embd_.type == T_Q8_0) {
@@ -17607,23 +17590,6 @@ class cuda_backend final : public backend {
                         embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                             reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
                             d0.ws.streams, (int) E_, (int) S_);
-                    }
-                } else if (!token_embd_on_host_ && T > 1) {
-                    NCCK(cudaMemcpyAsync(d.ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
-                                         cudaMemcpyHostToDevice, st0));
-                    if (token_embd_.type == T_Q8_0) {
-                        embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, st0>>>(
-                            token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
-                    } else if (token_embd_.type == T_BF16) {
-                        embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
-                            reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
-                            d.ws.streams, (int) E_, (int) S_);
-                    } else if (token_embd_.type == T_F32) {
-                        embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
-                            reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
-                            d.ws.streams, (int) E_, (int) S_);
-                    } else {
-                        throw error("cuda backend: token_embd type is not supported");
                     }
                 } else {
                     for (int t = 0; t < T; ++t) {
