@@ -1488,9 +1488,12 @@ class IntelAndMixed(TempDir):
         self.assertEqual([g["index"] for g in check(args(backend="intel"), "nemochonk")["gpus"]], [0, 1])
         self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="1"), "qwen4moe")["gpus"]], [1])
         self.assertEqual([g["index"] for g in check(args(backend="intel", gpu=1), "nemochonk")["gpus"]], [1])
+        # GLM-5.3-Flash Maya-XS: every usable card by default too (its layer split), --gpus picks cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="0,1"), "glm")["gpus"]], [0, 1])
         # one GPU still for the engines that run one, and --gpus there is refused
-        self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0])
-        got, out = said(maya.check_intel_pc, args(backend="intel", gpus="0,1"), glm=True, family="glm")
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "")["gpus"]], [0])
+        got, out = said(maya.check_intel_pc, args(backend="intel", gpus="0,1"), glm=True, family="")
         self.assertIsInstance(got, SystemExit)
         # a number that is not a card of this PC is refused in words
         got, out = said(maya.check_intel_pc, args(backend="intel", gpus="0,5"), glm=True, family="qwen4moe")
