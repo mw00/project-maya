@@ -69,6 +69,25 @@ class NemoChonkVisionTest(unittest.TestCase):
             self.assertEqual(raw[8:24], struct.pack("<qii", 14, 41, 29))
             self.assertEqual(len(raw), 24 + 41 * 29 * 3)
 
+    def test_rejects_huge_image_before_decode(self):
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        # Craft a valid PNG header claiming 20000x20000 pixels (400 MP > 64 MP cap)
+        import zlib
+        ihdr_data = struct.pack(">IIBBBBB", 20000, 20000, 8, 2, 0, 0, 0)
+        ihdr = struct.pack(">I", len(ihdr_data)) + b"IHDR" + ihdr_data + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF)
+        iend = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF)
+        png = b"\x89PNG\r\n\x1a\n" + ihdr + iend
+        with self.assertRaises(ValueError) as ctx:
+            V.rgb_image(png)
+        self.assertIn("too large", str(ctx.exception))
+
+    def test_rejects_corrupt_image_bytes(self):
+        with self.assertRaises(ValueError):
+            V.rgb_image(b"not-an-image")
+
 
 if __name__ == "__main__":
     unittest.main()

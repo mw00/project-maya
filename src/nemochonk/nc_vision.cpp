@@ -284,10 +284,17 @@ rgb_image vision_resize_area(const rgb_image & src, int32_t dst_w, int32_t dst_h
 }
 
 std::vector<mmi1_picture> vision_parse_mmi1(const uint8_t * data, size_t n_bytes) {
+    constexpr size_t   kMaxMmi1Bytes  = 256ull << 20;
+    constexpr int32_t  kMaxMmi1Pics   = 64;
+    constexpr int32_t  kMaxMmi1Side   = 16384;
+    constexpr uint64_t kMaxMmi1Pixels = 64ull * 1024ull * 1024ull;
     if (!data || n_bytes < 8) { throw error("MMI1: file is too small"); }
+    if (n_bytes > kMaxMmi1Bytes) {
+        throw error("MMI1: file exceeds 256 MiB limit");
+    }
     if (std::memcmp(data, "MMI1", 4) != 0) { throw error("MMI1: bad magic (expected MMI1)"); }
     const int32_t count = read_le<int32_t>(data + 4);
-    if (count < 0 || count > 4096) { throw error("MMI1: invalid picture count " + std::to_string(count)); }
+    if (count < 0 || count > kMaxMmi1Pics) { throw error("MMI1: invalid picture count " + std::to_string(count)); }
     size_t off = 8;
     std::vector<mmi1_picture> out;
     out.reserve((size_t) count);
@@ -297,7 +304,11 @@ std::vector<mmi1_picture> vision_parse_mmi1(const uint8_t * data, size_t n_bytes
         const int32_t width  = read_le<int32_t>(data + off + 8);
         const int32_t height = read_le<int32_t>(data + off + 12);
         off += 16;
-        if (width <= 0 || height <= 0 || width > 65536 || height > 65536) {
+        if (start < 0) {
+            throw error("MMI1: negative start offset for picture " + std::to_string(i));
+        }
+        if (width <= 0 || height <= 0 || width > kMaxMmi1Side || height > kMaxMmi1Side ||
+            (uint64_t) width * (uint64_t) height > kMaxMmi1Pixels) {
             throw error("MMI1: invalid dimensions for picture " + std::to_string(i));
         }
         const uint64_t px_bytes = (uint64_t) width * (uint64_t) height * 3ull;
@@ -317,10 +328,14 @@ std::vector<mmi1_picture> vision_parse_mmi1(const uint8_t * data, size_t n_bytes
 }
 
 std::vector<mmi1_picture> vision_read_mmi1(const std::string & path) {
+    constexpr std::streamoff kMaxMmi1Bytes = (std::streamoff) (256ull << 20);
     std::ifstream in(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     if (!in) { throw error("MMI1: cannot open '" + path + "'"); }
     const std::streamoff sz = in.tellg();
     if (sz < 0) { throw error("MMI1: cannot size '" + path + "'"); }
+    if (sz > kMaxMmi1Bytes) {
+        throw error("MMI1: '" + path + "' exceeds 256 MiB limit");
+    }
     std::vector<uint8_t> buf((size_t) sz);
     in.seekg(0, std::ios::beg);
     if (sz > 0 && !in.read(reinterpret_cast<char *>(buf.data()), sz)) {
@@ -385,8 +400,10 @@ struct vision_tower::impl {
         const int64_t ps     = (int64_t) hp.patch_size;
         const int64_t merge  = (int64_t) hp.spatial_merge_size;
         const int64_t factor = (int64_t) hp.factor();
-        if (width <= 0 || height <= 0 || (width % factor) != 0 || (height % factor) != 0) {
-            throw error("vision_tower: picture dimensions must be positive multiples of " + std::to_string(factor));
+        if (width <= 0 || height <= 0 || width > (int32_t) hp.image_size || height > (int32_t) hp.image_size ||
+            (width % factor) != 0 || (height % factor) != 0) {
+            throw error("vision_tower: picture dimensions must be positive multiples of " + std::to_string(factor) +
+                        " up to " + std::to_string(hp.image_size));
         }
         const int64_t ph = height / ps;
         const int64_t pw = width / ps;
