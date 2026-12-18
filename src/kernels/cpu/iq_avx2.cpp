@@ -107,6 +107,55 @@ inline __m256i sgn7_vec(uint32_t w) {
     return _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(s, bits), bits), _mm256_set1_epi8(1));
 }
 
+// The same sign vector from ggml's table (keven_signs_q2xs: one u64 per 7-bit index, byte k = 0xFF where bit k of
+// ksigns_iq2xs[i] is set, else 0x01): four broadcast loads and blends (tab4) instead of sgn7_vec's ~12 shuffles,
+// shifts and compares.  Built on first use (this TU is built with -mavx2: no static initializer before cpu_avx2_ok()).
+struct EvenSignsTab {
+    alignas(32) uint64_t v[128];
+    EvenSignsTab() {
+        for (int i = 0; i < 128; ++i) {
+            uint64_t r = 0;
+            for (int k = 0; k < 8; ++k) r |= (uint64_t) (((ksigns_iq2xs[i] >> k) & 1) ? 0xFF : 0x01) << (8 * k);
+            v[i] = r;
+        }
+    }
+};
+inline const uint64_t* even_signs() {
+    static const EvenSignsTab t;
+    return t.v;
+}
+inline __m256i sgn7_tab(const uint64_t* es, uint32_t w) {
+    return tab4(es, w & 127, (w >> 7) & 127, (w >> 14) & 127, (w >> 21) & 127);
+}
+
+// MAYA_IQ256_FAST (opt-in, unset/0 = the code above, unchanged): 1 = the IQ2_XXS / IQ3_XXS rows decode their sign
+// vectors with sgn7_tab; 2 = also fuse madd_epi16 + add_epi32 into AVX-VNNI's vpdpwssd where the CPU has it (else 1).
+// Both give the same int32 lanes as before (the sums are exact), so the results are bit for bit the same.
+inline bool cpu_avx_vnni() {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    int x[4];
+    __cpuidex(x, 0, 0);
+    if (x[0] < 7) return false;
+    __cpuidex(x, 7, 1);
+    return (x[0] >> 4) & 1;
+#else
+    __cpuid_count(0, 0, a, b, c, d);
+    if (a < 7) return false;
+    __cpuid_count(7, 1, a, b, c, d);
+    return (a >> 4) & 1;
+#endif
+}
+inline int iq_fast_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("MAYA_IQ256_FAST");
+        int x = v != nullptr ? std::atoi(v) : 0;
+        if (x >= 2) x = cpu_avx_vnni() ? 2 : 1;
+        return x < 0 ? 0 : x;
+    }();
+    return m;
+}
+
 // ggml's hsum_float_8: the same additions in the same order (the exact kernels)
 inline float hsum_ggml(__m256 x) {
     __m128 r = _mm256_extractf128_ps(x, 1);
@@ -136,6 +185,15 @@ template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
         g = _mm256_set_epi64x((long long) iq2xxs_grid[w0 >> 24], (long long) iq2xxs_grid[(w0 >> 16) & 255],
                               (long long) iq2xxs_grid[(w0 >> 8) & 255], (long long) iq2xxs_grid[w0 & 255]);
         sgn = sgn7_vec(w1);
+        sc = sc32(2 * (int) (w1 >> 28) + 1);
+    }
+    static inline void decode_t(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc,
+                                const uint64_t* es) {
+        const uint8_t* q = b + 2 + 16 * j + 8 * half;
+        const uint32_t w0 = u32(q), w1 = u32(q + 4);
+        g = _mm256_set_epi64x((long long) iq2xxs_grid[w0 >> 24], (long long) iq2xxs_grid[(w0 >> 16) & 255],
+                              (long long) iq2xxs_grid[(w0 >> 8) & 255], (long long) iq2xxs_grid[w0 & 255]);
+        sgn = sgn7_tab(es, w1);
         sc = sc32(2 * (int) (w1 >> 28) + 1);
     }
 };
@@ -184,6 +242,15 @@ template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 
                              (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
         const uint32_t w = u32(b + 2 + 64 + 8 * j + 4 * half);
         sgn = sgn7_vec(w);
+        sc = sc32(2 * (int) (w >> 28) + 1);
+    }
+    static inline void decode_t(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc,
+                                const uint64_t* es) {
+        const uint8_t* q = b + 2 + 16 * j + 8 * half;
+        g = _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
+                             (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
+        const uint32_t w = u32(b + 2 + 64 + 8 * j + 4 * half);
+        sgn = sgn7_tab(es, w);
         sc = sc32(2 * (int) (w >> 28) + 1);
     }
 };
@@ -239,6 +306,64 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
                     const __m256i ys = _mm256_sign_epi8(yv, sgn);
                     acci[t] = _mm256_add_epi32(acci[t], _mm256_madd_epi16(_mm256_maddubs_epi16(g, ys), sc));
+                }
+            }
+        }
+        const float dx = h2f(u16(blk));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
+    }
+    for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum_ggml(accf[t]);
+}
+
+template <int TY, int NT>
+__attribute__((noinline)) void row_dot_tab(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    const uint64_t* const es = even_signs();
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
+        __m256i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                __m256i g, sgn, sc;
+                Fmt32<TY>::decode_t(blk, j, half, g, sgn, sc, es);
+                const int off = 64 * j + 32 * half;
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                    const __m256i ys = _mm256_sign_epi8(yv, sgn);
+                    acci[t] = _mm256_add_epi32(acci[t], _mm256_madd_epi16(_mm256_maddubs_epi16(g, ys), sc));
+                }
+            }
+        }
+        const float dx = h2f(u16(blk));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
+    }
+    for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum_ggml(accf[t]);
+}
+
+// (the same with vpdpwssd: madd_epi16 + add_epi32 in one instruction, the int32 lane sums the same, wrapping)
+template <int TY, int NT>
+__attribute__((target("avx2,fma,f16c,avxvnni"), noinline))
+void row_dot_vnni(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    const uint64_t* const es = even_signs();
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
+        __m256i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                __m256i g, sgn, sc;
+                Fmt32<TY>::decode_t(blk, j, half, g, sgn, sc, es);
+                const int off = 64 * j + 32 * half;
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                    const __m256i ys = _mm256_sign_epi8(yv, sgn);
+                    acci[t] = _mm256_dpwssd_avx_epi32(acci[t], _mm256_maddubs_epi16(g, ys), sc);
                 }
             }
         }
@@ -521,6 +646,12 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
     }
     else if constexpr (TY == 17) row_dot_iq2xs<NT>(row, nblocks, y, res);
     else if constexpr (TY == 12 || TY == 13) row_dot_k<TY, NT>(row, nblocks, y, res);
+    else if constexpr (TY == 16 || TY == 18) {   // (MAYA_IQ256_FAST: opt-in, see iq_fast_mode())
+        const int fm = iq_fast_mode();
+        if (fm == 0) row_dot<TY, NT>(row, nblocks, y, res);
+        else if (fm >= 2) row_dot_vnni<TY, NT>(row, nblocks, y, res);
+        else row_dot_tab<TY, NT>(row, nblocks, y, res);
+    }
     else                    row_dot<TY, NT>(row, nblocks, y, res);
 }
 
