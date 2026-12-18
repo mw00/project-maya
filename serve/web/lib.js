@@ -143,7 +143,7 @@ export function modelLogo(name) {
   const m = MODEL_LOGOS.find(([re]) => re.test(name || ""));
   return m ? {src: `web/logo-${m[1]}.svg`, mono: !!m[2]} : null;
 }
-const NAME_WORDS = {glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax", qwen: "Qwen", hy4: "Hy4"};
+const NAME_WORDS = {glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax", qwen: "Qwen", hy4: "Hy4", nemochonk: "NemoChonk"};
 // short: the form for a tight place (the chat header's button) - "Qwen-3.8-Flash-Next" for the CYBER-FROST fine-tune, whose full
 // name is "Qwen-3.8-Flash-Next (CYBER-FROST)" (its id, "cyber-frost-3.8-ps", is what the API reports and stays)
 export function modelName(id, short) {
@@ -153,6 +153,8 @@ export function modelName(id, short) {
   if (ling) return `Ling-${ling[1]}-air`;
   const q4 = String(id || "").match(/^qwen4-(\d+)b-a(\d+)b$/i);   // (Qwen4-35B-A3B: as Qwen writes it)
   if (q4) return `Qwen4-${q4[1]}B-A${q4[2]}B`;
+  const nc = String(id || "").match(/^nemochonk-nano-(\d+)b(?:-a(\d+)b)?(?:-preview)?$/i);
+  if (nc) return `NemoChonk Nano ${nc[1]}B${nc[2] ? `-A${nc[2]}B` : ""}`;
   return String(id || "").split(/[-_\s]+/).filter(Boolean).map((w) => {
     const lw = w.toLowerCase(), m = lw.match(/^([a-z]+)(\d.*)$/);
     if (NAME_WORDS[lw]) return NAME_WORDS[lw];

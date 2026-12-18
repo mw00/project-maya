@@ -961,11 +961,18 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
             # of the preceding assistant calls, retaining surrounding text.
             messages.append({"role": "user", "content_blocks": copy.deepcopy(content or [])})
             continue
-        text, reasoning, calls = [], [], []
+        text, reasoning, calls, media_parts = [], [], [], []
         for block in content or []:
             kind = block.get("type")
             if kind == "text":
-                text.append(block.get("text", ""))
+                t = block.get("text", "")
+                text.append(t)
+                if media_parts is not None:
+                    media_parts.append({"type": "text", "text": t})
+            elif kind in IMAGE_PARTS:
+                media_parts.append({"type": "image", "source": _image_source(block)})
+            elif kind in VIDEO_PARTS:
+                media_parts.append({"type": "video", "source": _video_source(block)})
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
@@ -979,8 +986,10 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
                 if (glm_dsa or inkling or qwen4 or nemochonk) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
-        if text or calls or reasoning:
-            out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
+        has_media_part = any(p.get("type") in ("image", "video") for p in media_parts)
+        if text or calls or reasoning or has_media_part:
+            out = {"role": m["role"],
+                   "content": media_parts if has_media_part else ("\n\n" if deepseek else "").join(text)}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
@@ -1937,6 +1946,8 @@ class NemoChonkRewriter:
                 return out + self._close() + NC_CALL + self.name + NC_ARGS + self.body[self.sp:]
             if self.st == "astr":
                 out += '"' + ARG_VAL_END
+            if self.st != "done":
+                out += CALL_END
             self.mode = "text"
             return out
         return rest
@@ -1956,8 +1967,7 @@ class NemoChonkRewriter:
                     self.body = ""
                     self.mode = "text"
                     break
-                out.append(self._close() + CALL_START + self.name)
-                self.streamed, self.sp, self.st = True, self.sp + 1, "akey"
+                self.sp, self.st = self.sp + 1, "akey"
             elif self.st == "akey":
                 while self.sp < len(b) and (b[self.sp] in self._WS or b[self.sp] == ","):
                     self.sp += 1
@@ -1965,6 +1975,9 @@ class NemoChonkRewriter:
                     break
                 if b[self.sp] == "}":
                     self.sp += 1
+                    if not self.streamed:
+                        out.append(self._close() + CALL_START + self.name)
+                        self.streamed = True
                     out.append(CALL_END)
                     self.buf = b[self.sp:] + self.buf
                     self.body = ""
@@ -1975,12 +1988,16 @@ class NemoChonkRewriter:
                 if k is None:
                     if b[self.sp] != '"':
                         self.st = "broken"
+                        continue
                     break
                 try:
                     self.akey = json.loads(k.group())
                 except ValueError:
                     self.st = "broken"
-                    break
+                    continue
+                if not self.streamed:
+                    out.append(self._close() + CALL_START + self.name)
+                    self.streamed = True
                 self.sp, self.st = k.end(), "acolon"
             elif self.st == "acolon":
                 while self.sp < len(b) and b[self.sp] in self._WS:
@@ -1989,7 +2006,7 @@ class NemoChonkRewriter:
                     break
                 if b[self.sp] != ":":
                     self.st = "broken"
-                    break
+                    continue
                 self.sp, self.st = self.sp + 1, "aval"
             elif self.st == "aval":
                 while self.sp < len(b) and b[self.sp] in self._WS:
@@ -2030,6 +2047,16 @@ class NemoChonkRewriter:
                     break
                 out.append('"' + ARG_VAL_END)
                 self.sp, self.st = j + 1, "akey"
+            elif self.st == "broken":
+                if self.streamed:
+                    out.append(CALL_END)
+                else:
+                    out.append(self._close() + NC_CALL + self.name + NC_ARGS + b[:self.sp])
+                self.buf = b[self.sp:] + self.buf
+                self.body = ""
+                self.mode = "text"
+                self.st = "done"
+                break
             else:
                 break
         if self.mode == "text" and self.buf:

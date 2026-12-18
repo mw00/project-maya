@@ -232,6 +232,126 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertFalse(M.nemochonk_has_mtp(cfg_plain))
             self.assertEqual(M._choices(cfg_plain)["draft"], ["none"])
 
+    def test_service_nothink_closes_think_block_for_answer_and_tools(self):
+        # Even when a client passes enable_thinking=False / reasoning_effort="none" / Anthropic thinking.type="disabled",
+        # NemoChonk's template still runs at reasoning_effort="low" and emits [THINK]...[/THINK] before the answer.
+        # [/THINK] must close reasoning so content and [TOOL_CALLS] are not trapped in reasoning_content.
+        sp = self.tok.special_tokens
+        gen = ([sp["[THINK]"]] + self.tok.encode("brief") + [sp["[/THINK]"]] + self.tok.encode("42 ") +
+               [sp["[TOOL_CALLS]"]] + self.tok.encode("ping") + [sp["[ARGS]"]] + self.tok.encode('{"x": 1}') +
+               [sp["</s>"]])
+        svc = Service(MockEng(gen), self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        for req_kind, req in (
+            ("openai_enable_false", {"messages": [{"role": "user", "content": "hi"}],
+                                     "chat_template_kwargs": {"enable_thinking": False}}),
+            ("openai_effort_none", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"}),
+            ("anthropic_disabled", {"messages": [{"role": "user", "content": "hi"}],
+                                    "thinking": {"type": "disabled"}}),
+        ):
+            with self.subTest(case=req_kind):
+                if req_kind.startswith("anthropic"):
+                    m, t, kw = anthropic_to_messages(req, nemochonk=True)
+                else:
+                    m, t, kw = openai_to_messages(req, nemochonk=True)
+                ids, thinking, mnew = svc.prepare(m, t, kw, 128)
+                self.assertFalse(thinking)
+                items = list(svc.run(ids, thinking, t, mnew, {}, cancel=threading.Event()))
+                evs = [v for k, v in items if k == "event"]
+                self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "brief")
+                self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "42 ")
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("ping", {"x": 1})])
+
+    def test_anthropic_tool_result_with_image_preserved(self):
+        req = {
+            "messages": [
+                {"role": "user", "content": "check image"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "snap", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                    {"type": "text", "text": "what is in it?"},
+                ]},
+            ],
+        }
+        msgs, _, _ = anthropic_to_messages(req, nemochonk=True)
+        # Tool result stays a tool message, and the trailing user message keeps both image and text
+        self.assertEqual(msgs[-2]["role"], "tool")
+        self.assertEqual(msgs[-1]["role"], "user")
+        kinds = [p["type"] for p in msgs[-1]["content"]]
+        self.assertIn("image", kinds)
+        self.assertIn("text", kinds)
+
+    def test_rewriter_malformed_json_recovers_to_text(self):
+        stream = '[TOOL_CALLS]broken_fn[ARGS]{not valid json} trailing text'
+        p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+        evs = list(p.feed(stream)) + list(p.finish())
+        content = "".join(e.text for e in evs if e.kind == "content")
+        self.assertIn("trailing text", content)
+        self.assertFalse(any(e.kind == "tool_call" for e in evs))
+
+    def test_video_rejected_cleanly_before_template_render(self):
+        import tempfile
+        from serve import nemochonk_vision as NV
+        with tempfile.TemporaryDirectory() as td:
+            vis = NV.Vision(NV.Geometry(14, 2, 1540, 10, 12, 13), Path(td), lambda s: b"")
+            for v in (vis, None):
+                with self.subTest(vision=bool(v)):
+                    svc = Service(MockEng([]), self.tok, self.tpl, model_name="nemochonk-nano-95b", vision=v)
+                    req = {"messages": [{"role": "user", "content": [
+                        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+                        {"type": "text", "text": "describe"},
+                    ]}]}
+                    m, t, kw = openai_to_messages(req, nemochonk=True)
+                    with self.assertRaises(ValueError) as ctx:
+                        svc.prepare(m, t, kw, 128)
+                    self.assertIn("NemoChonk reads pictures, not videos", str(ctx.exception))
+
+    def test_models_trained_context_folder_size_images_toggle_and_speculation(self):
+        import tempfile
+        from serve import models as M
+        from serve.server import speculation_modes
+        sys.path.insert(0, str(ROOT / "tools" / "nemochonk"))
+        import make_tiny_gguf
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            mdir = d / "Maya-L"
+            vdir = d / "vision"
+            mdir.mkdir()
+            vdir.mkdir()
+            s1 = mdir / "NemoChonk-Maya-L-00001-of-00002.gguf"
+            s2 = mdir / "NemoChonk-Maya-L-00002-of-00002.gguf"
+            mm = vdir / "mmproj-NemoChonk.gguf"
+            make_tiny_gguf.write_tiny_gguf(s1, seed=0, mtp=True)
+            s2.write_bytes(b"GGUF" + b"\x00" * 1000)
+            mm.write_bytes(b"GGUF" + b"\x00" * 2000)
+            cfg = {
+                "exe": "build/maya-nemochonk",
+                "backend": "cpu",
+                "args": ["--serve", "--backend", "cpu", "--model", str(s1), "--mmproj", str(mm),
+                         "--max-context", "16384", "--drafting", "auto"],
+                "installer": {"family": "nemochonk", "nemochonk_quant": "maya-l"},
+            }
+            # Trained context read from GGUF header (1M in tiny gguf, not None)
+            self.assertEqual(M.trained_context_of(cfg), 1048576)
+            # Folder size sums all shards + mmproj
+            want_bytes = s1.stat().st_size + s2.stat().st_size + mm.stat().st_size
+            self.assertEqual(M.folder_size(None, cfg), want_bytes)
+            # Toggle images off -> stashes mmproj_off, drops --mmproj; toggle back on -> restores --mmproj
+            off_cfg = M.apply(cfg, {"images": False})
+            self.assertNotIn("--mmproj", off_cfg["args"])
+            self.assertEqual(off_cfg["mmproj_off"], str(mm))
+            self.assertTrue(M.nemochonk_has_mmproj(off_cfg))
+            self.assertTrue(M.choices(off_cfg)["images"])
+            on_cfg = M.apply(off_cfg, {"images": True})
+            self.assertEqual(on_cfg["args"][on_cfg["args"].index("--mmproj") + 1], str(mm))
+            self.assertNotIn("mmproj_off", on_cfg)
+            # Speculation modes respects INFO spec=none on nemochonk even with lookup=True
+            self.assertEqual(speculation_modes({"engine_kind": "nemochonk", "spec": "none"}, lookup=True), [])
+            self.assertEqual(speculation_modes({"engine_kind": "nemochonk", "spec": "mtp+lookup"}, lookup=True),
+                             ["MTP", "Lookup"])
+
 
 if __name__ == "__main__":
     unittest.main()

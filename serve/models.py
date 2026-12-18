@@ -354,7 +354,7 @@ def trained_context_of(cfg: dict) -> int | None:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
-    elif family(cfg) in ("ling", "qwen4moe") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
+    elif family(cfg) in ("ling", "qwen4moe", "nemochonk") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
@@ -488,6 +488,29 @@ _nc_mtp: dict = {}
 def nemochonk_pictures(cfg: dict) -> bool:
     """Whether a NemoChonk config reads pictures: its vision file (--mmproj)."""
     return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj"))
+
+
+def nemochonk_has_mmproj(cfg: dict) -> bool:
+    """Whether a NemoChonk config has a vision file available (active --mmproj or stashed mmproj_off)."""
+    return nemochonk_pictures(cfg) or (isinstance(cfg.get("mmproj_off"), str) and bool(cfg.get("mmproj_off")))
+
+
+def nemochonk_files(cfg: dict) -> list:
+    """The model files a NemoChonk config reads in place: its GGUF (every numbered part of a split set) and optional --mtp."""
+    args = [str(a) for a in cfg.get("args") or []]
+    f = flag(args, "--model") or flag(args, "--gguf") or flag(args, "-m")
+    out = []
+    if f:
+        gp = Path(f)
+        m = GGUF_PART.match(gp.name)
+        if m:
+            out += [gp.with_name(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)]
+        else:
+            out.append(gp)
+    mtp = flag(args, "--mtp")
+    if mtp:
+        out.append(Path(mtp))
+    return out
 
 
 def nemochonk_has_mtp(cfg: dict) -> bool | None:
@@ -714,7 +737,7 @@ def _choices(cfg: dict) -> dict:
                 "kv": list(QWEN4MOE_KV)}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
-        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": nemochonk_pictures(cfg),
+        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": nemochonk_has_mmproj(cfg),
                 "kv": list(NEMOCHONK_KV)}
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
@@ -921,7 +944,7 @@ def apply(cfg: dict, settings: dict) -> dict:
             raise ValueError(QWEN4MOE_NOT_YET[not_yet[0]])
         known += tuple(QWEN4MOE_NOT_YET)
     if fam == "nemochonk":
-        off = dict(NEMOCHONK_OFF, images=nemochonk_pictures(cfg))
+        off = dict(NEMOCHONK_OFF, images=nemochonk_has_mmproj(cfg))
         not_yet = sorted(k for k in set(settings) & set(NEMOCHONK_NOT_YET)
                          if settings[k] not in (None, "") and settings[k] != off.get(k)
                          and not (k == "images" and not settings[k]))
@@ -1029,7 +1052,20 @@ def apply(cfg: dict, settings: dict) -> dict:
     elif fam == "nemochonk":
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
-            args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
+            if cfg.get("backend") == "intel":
+                args = set_flag(args, "--gpus", ",".join(str(i) for i in range(max(1, n))))
+            else:
+                args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
+        if "images" in settings:
+            cur_mm = flag(args, "--mmproj")
+            if s.get("images") and not cur_mm:
+                saved_mm = out.pop("mmproj_off", None)
+                if not saved_mm:
+                    raise ValueError(NEMOCHONK_NOT_YET["images"])
+                args = set_flag(args, "--mmproj", str(saved_mm))
+            elif not s.get("images") and cur_mm:
+                out["mmproj_off"] = cur_mm
+                args = drop_flag(args, "--mmproj")
         kv = str(s.get("kv") or "f16").lower()
         if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
             raise ValueError("KV cache: F16 or Q8 (int8)")
@@ -1372,19 +1408,37 @@ def write(path: Path, cfg: dict):
     os.replace(tmp, p)
 
 
-def folder_size(pack: Path | None) -> int | None:
-    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each."""
-    if pack is None:
+def folder_size(pack: Path | None, cfg: dict | None = None) -> int | None:
+    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each; for
+    NemoChonk (whose shards live in Maya-L/ and vision/ subfolders), sums its GGUF shards and vision projector."""
+    if pack is None and cfg is None:
         return None
     total = 0
-    for d in (pack.parent, pack):
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    if e.is_file(follow_symlinks=False):
-                        total += e.stat(follow_symlinks=False).st_size
-        except OSError:
-            continue
+    seen: set = set()
+    if pack is not None:
+        for d in (pack.parent, pack):
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if e.is_file(follow_symlinks=False):
+                            try:
+                                p = str(Path(e.path).resolve())
+                            except OSError:
+                                p = e.path
+                            if p not in seen:
+                                seen.add(p)
+                                total += e.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    if cfg is not None and family(cfg) == "nemochonk":
+        for f in nemochonk_files(cfg) + vision_files(cfg):
+            try:
+                p = str(f.resolve())
+                if p not in seen and f.is_file():
+                    seen.add(p)
+                    total += f.stat().st_size
+            except OSError:
+                continue
     return total or None
 
 
@@ -1498,7 +1552,7 @@ def describe(path: Path, running: str | None) -> dict:
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(pack.parent) if pack else None,
-            "size": folder_size(pack), "ok": why is None, "missing": why,
+            "size": folder_size(pack, cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
@@ -2142,7 +2196,8 @@ def vision_files(cfg: dict) -> list:
         if isinstance(v, dict):
             out += [Path(v[k]) for k in ("mmproj", "model") if isinstance(v.get(k), str) and v[k]]
     mmproj = flag(cfg.get("args") or [], "--mmproj") if family(cfg) in ("qwen4moe", "nemochonk") else None
-    return out + ([Path(mmproj)] if isinstance(mmproj, str) and mmproj else [])
+    mm_off = cfg.get("mmproj_off") if family(cfg) == "nemochonk" else None
+    return out + [Path(p) for p in (mmproj, mm_off) if isinstance(p, str) and p]
 
 
 def pack_shards(pack: Path) -> list:
@@ -2206,6 +2261,8 @@ def runs_from(cfg: dict) -> list:
                                 cfg.get("tokenizer")) if isinstance(v, str) and v]
     if family(cfg) == "qwen4moe":                      # (Qwen4: the GGUF it reads in place, every part of a split one)
         found += qwen4moe_files(cfg)
+    elif family(cfg) == "nemochonk":
+        found += nemochonk_files(cfg)
     found += vision_files(cfg)
     return [r for r in map(_res, found) if r is not None]
 
@@ -2355,7 +2412,8 @@ def delete_plan(root: Path, path: Path) -> dict:
                     cal = None
                 if cal is not None and cal.is_file() and _within(cal, folder) and not users(cal):
                     add(cal, "calibration")
-            for f in pack_shards(pack) + (qwen4moe_files(cfg) if family(cfg) == "qwen4moe" else []):
+            extra = qwen4moe_files(cfg) if family(cfg) == "qwen4moe" else nemochonk_files(cfg) if family(cfg) == "nemochonk" else []
+            for f in pack_shards(pack) + extra:
                 u = users(f)
                 if u:
                     held.setdefault(tuple(u), []).append(f)

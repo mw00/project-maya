@@ -3396,9 +3396,9 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
-    if info.get("engine_kind") == "ling" and "spec" in info:
-        # (maya-ling's INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off; its mtp= says only that the
-        #  draft block is loaded, also where the measurement then kept drafting off)
+    if info.get("engine_kind") in ("ling", "nemochonk") and "spec" in info:
+        # (maya-ling / maya-nemochonk INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off/none;
+        #  mtp= alone only says whether the draft block is loaded)
         return [{"mtp": "MTP", "lookup": "Lookup"}[p] for p in str(info["spec"]).split("+") if p in ("mtp", "lookup")]
     modes = []
     ds = dspark if dspark is not None else info.get("dspark")
@@ -4841,9 +4841,21 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
+        media = media_of(messages)
+        if (isinstance(self.vision, ENGINE_VISION) or getattr(self.template, "nemochonk", False)) and \
+                any(kind == "video" for kind, _ in media):
+            # the engines' own vision towers (DeepSeek, MiniMax, Hy4, Qwen4, NemoChonk) read pictures only: check
+            # before render_ids() so a template that only knows image chunks does not raise a Jinja TemplateError first
+            raise ValueError(("Ling-3.2-air" if isinstance(self.vision, ling_vision.Vision) else
+                              "Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else
+                              "MiniMax-M3.1" if isinstance(self.vision, mm3_vision.Vision) else
+                              "Qwen4" if isinstance(self.vision, qwen4moe_vision.Vision) else
+                              "NemoChonk" if (isinstance(self.vision, nemochonk_vision.Vision)
+                                              or getattr(self.template, "nemochonk", False)) else
+                              "DeepSeek-V4.1-Flash")
+                             + " reads pictures, not videos")
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x / Hy4: the model's own ids)
         self.embeddings.path = None
-        media = media_of(messages)
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
                 not media_of([m for m in messages if m.get("role") != "tool"]):
             # GLM-5.3 (glm-dsa, text only): pictures in tool results alone (an agent read an image file, a tool took a
@@ -4852,16 +4864,6 @@ class Service:
             media = []
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                   else [src for kind, src in media if kind == "image"])
-        if isinstance(self.vision, ENGINE_VISION) and any(kind == "video" for kind, _ in media):
-            # the engines' own vision towers (DeepSeek, MiniMax, Hy4) read pictures only: say so instead of dropping
-            # the video (with a picture next to it) or failing on a missing video encoder (without one)
-            raise ValueError(("Ling-3.2-air" if isinstance(self.vision, ling_vision.Vision) else
-                              "Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else
-                              "MiniMax-M3.1" if isinstance(self.vision, mm3_vision.Vision) else
-                              "Qwen4" if isinstance(self.vision, qwen4moe_vision.Vision) else
-                              "NemoChonk" if isinstance(self.vision, nemochonk_vision.Vision) else
-                              "DeepSeek-V4.1-Flash")
-                             + " reads pictures, not videos")
         if images and isinstance(self.vision, ENGINE_VISION):
             # DeepSeek: the engine encodes the pictures itself; each placeholder the template wrote (user text's are
             # plain text, see render_ids) becomes its picture's span, the resized pixels go in the GENI file
@@ -6041,7 +6043,10 @@ class Service:
                                 parser.late_close = True
                         text, stopped = detok.push(t), False
                         if getattr(self.template, "nemochonk", False) and t == self.think_open_id:
-                            if thinking and self.think_end_id is not None:
+                            # NemoChonk emits [THINK]...[/THINK] even at reasoning_effort="low" (when a client asked
+                            # enable_thinking=false / reasoning_effort="none"): once THINK_AGAIN puts the parser into
+                            # reasoning state, in_think must be True so [/THINK] closes it instead of trapping the answer.
+                            if self.think_end_id is not None:
                                 in_think = True
                             text = THINK_AGAIN if parser.state != "reasoning" else ""
                         if t == self.think_end_id and parser.token_only_end:
@@ -6050,7 +6055,7 @@ class Service:
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
                             # the answer's text (measured: 46 turns of 11-23; an 8-char piece each)
                             text = ""
-                            if thinking and (end_think or parser.state == "content"):
+                            if (thinking or end_think) and (end_think or parser.state == "content"):
                                 yield THINK_CLOSED, n      # (run(): a second close moves the text between, #1392)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
@@ -6148,7 +6153,7 @@ class Service:
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + suffix + steer
                             sampling = loop_guard.block_sampling(sampling, tries[key])
                             parser, detok, held, said[:], reason_said[:] = new_parser(), Detokenizer(self.tok), "", [], []
-                            in_think = bool(thinking) and self.think_end_id is not None
+                            in_think = bool(thinking) and self.think_end_id is not None and not getattr(self.template, "nemochonk", False)
                             continue
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
@@ -9342,8 +9347,11 @@ def main() -> int:
         tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
-    elif models.family(cfg) == "qwen4moe":              # (Qwen4: the GGUF or FITQ file it reads in place, --model -
-        start_trained_context(svc, cfg)                 #  the slider's top was the fallback before; nothing else moves)
+    elif models.family(cfg) in ("qwen4moe", "nemochonk"):  # (Qwen4 / NemoChonk: the GGUF/FITQ file read in place, --model)
+        mf = next((f for f in ("--model", "--gguf", "-m") if f in args[:-1]), None)
+        if mf:
+            svc.model_dir = Path(args[args.index(mf) + 1]).resolve().parent
+        start_trained_context(svc, cfg)
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder
         svc.trained_context = trained_context_ds4(args[args.index("--pack") + 1])
         svc.pack_model_name = pack_model_name_ds4(args[args.index("--pack") + 1])

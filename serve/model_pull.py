@@ -238,7 +238,8 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
             continue
         if fam == "nemochonk":
             if key in nc:
-                note = ("Intel Arc" if backend == "intel" else "AMD" if backend == "hip" else "NVIDIA") + \
+                note = ("Intel Arc" if backend == "intel" else "AMD" if backend == "hip"
+                        else "CPU" if backend == "cpu" else "NVIDIA") + \
                     "; lossless MXFP4 + BF16, MTP built in; one answer at a time"
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                             "note": note, "installed": (fam, key) in have,
