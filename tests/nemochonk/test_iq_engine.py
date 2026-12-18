@@ -379,7 +379,7 @@ def main() -> int:
         ("maya-m-s-iq", [("IQ3_S", "IQ3_S"), ("IQ2_S", "IQ3_XXS"), ("IQ2_XS", "IQ2_XXS"),
                          ("IQ3_S", "MXFP4"), ("IQ3_S", "IQ3_S")], "F32", 7),
         ("maya-m-q8dense", [("IQ3_S", "IQ3_S"), ("IQ2_S", "IQ3_XXS"), ("IQ3_S", "IQ3_S"),
-                            ("IQ2_S", "IQ2_S"), ("IQ3_S", "IQ3_S")], "Q8_0", 13),
+                            ("IQ2_S", "IQ2_S"), ("IQ3_S", "IQ3_S")], "Q8_0", 17),
         ("kquants-q6dense", [("IQ4_XS", "Q3_K"), ("Q2_K", "Q4_K"), ("Q6_K", "IQ3_S"),
                              ("MXFP4", "IQ2_S"), ("Q6_K", "Q6_K")], "Q6_K", 11),
     ]
