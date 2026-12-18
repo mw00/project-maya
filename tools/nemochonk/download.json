@@ -1,8 +1,8 @@
 {
- "_": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano Preview) on maya-nemochonk. Lossless Maya-L (MXFP4 routed experts + BF16 dense, MTP built in) and BF16 vision projector from peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF, pinned by commit, byte size and sha256.",
+ "_": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano Preview) on maya-nemochonk. Lossless Maya-L (MXFP4 routed experts + BF16 dense), Maya-M (IQ3_S routed experts + Q8_0 dense), and BF16 vision projector (MTP built in) from peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF, pinned by commit, byte size and sha256.",
  "name": "NemoChonk-Nano-95B-A7B-Preview",
  "repo": "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
- "revision": "f8440a01dc6b9e546ccb53e55a2a86999c087141",
+ "revision": "967c2a711098724f1eb6351a6cb1f1e7b6b42fee",
  "license": "Mistral 5 Ecosystem Open-Weight License",
  "default_kv": "f16",
  "sampling": {
@@ -32,7 +32,16 @@
   "NemoChonk-Nano-95B-A7B-Preview-Maya-M": {
    "about": "IQ3_S experts + Q8_0 dense (MTP built in)",
    "folder": "Maya-M",
-   "files": {}
+   "files": {
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00001-of-00002.gguf": [
+     44439694368,
+     "c2afe4bb13be7054a80157b44d08cba43b4bdc80a8510599bda156ade72867cf"
+    ],
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00002-of-00002.gguf": [
+     1486456320,
+     "ed452dcadc52b7f4b52e8201aea7e4862c13f3bc04f2c29de4bfe8814045ae9f"
+    ]
+   }
   },
   "NemoChonk-Nano-95B-A7B-Preview-Maya-L": {
    "about": "MXFP4 experts + BF16 dense (lossless, MTP built in)",
