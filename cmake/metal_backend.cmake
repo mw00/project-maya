@@ -231,6 +231,17 @@ if(MAYA_METAL_TESTS)
                          FIXTURES_REQUIRED metal_q4_sparse)
     set_tests_properties(metal_q4_test_sparse_kvf16 PROPERTIES ENVIRONMENT MAYA_Q4_KV_F16=1
                          FIXTURES_REQUIRED metal_q4_sparse)
+    # the QSA pick read-back (Q4Options::keep_qsa_picks, MAYA_Q4_QSA_PICKS): the same logits bits with it on, the
+    # picks and the picture's share of them consistent, the log one line a token; sparse and conv drop pools, full
+    # keeps every pool
+    foreach(_v sparse full conv)
+      add_test(NAME metal_q4_qsa_picks_${_v} COMMAND metal_q4_test ${_maya_q4_dir}/q4tiny-${_v}.gguf - --qsa-picks 1)
+      add_test(NAME metal_q4_qsa_picks_${_v}_cpu
+               COMMAND metal_q4_test ${_maya_q4_dir}/q4tiny-${_v}.gguf - --qsa-picks 1)
+      set_tests_properties(metal_q4_qsa_picks_${_v}_cpu PROPERTIES ENVIRONMENT MAYA_Q4_CPU=1)
+      set_tests_properties(metal_q4_qsa_picks_${_v} metal_q4_qsa_picks_${_v}_cpu
+                           PROPERTIES FIXTURES_REQUIRED metal_q4_${_v})
+    endforeach()
     # the --serve protocol as serve/server.py drives it (tools/test_q4_serve.py; Python without numpy): the
     # conversation cache's reuse against cold reads, seeded sampling, the thinking budget's closes, refused requests
     foreach(_v sparse full conv)

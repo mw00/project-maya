@@ -50,6 +50,8 @@ struct Builder {
     std::vector<Upload> uploads;
     ggml_tensor* pos = nullptr;   // I32 [4*T]: the IMRoPE components (t, h, w, e) of each token
     std::vector<ggml_tensor*> routes;   // keep_routes: each layer's router choice, I32 [n_expert_used, T]
+    std::vector<ggml_tensor*> picks;    // keep_qsa_picks: each QSA layer's pool picks, I32 [n_top, tc] per chunk
+    int qsa_top = 0;                    // keep_qsa_picks: the slice's n_top
 
     ggml_tensor* input(ggml_type type, int64_t ne0, int64_t ne1, const void* data, size_t bytes, int64_t ne2 = 1,
                        int64_t ne3 = 1) {
@@ -332,6 +334,11 @@ struct Builder {
                 if (!pmask.empty())
                     sc = ggml_add(ctx, sc, input(GGML_TYPE_F32, n_pool, tc, pmask.data(), pmask.size() * sizeof(float)));
                 ggml_tensor* top = ggml_cont(ctx, ggml_argsort_top_k(ctx, sc, (int) n_top));   // [n_top, tc], best first
+                if (m.o.keep_qsa_picks) {   // the debug read-back (Q4Stats::last_qsa_picks)
+                    ggml_set_output(top);
+                    picks.push_back(top);
+                    qsa_top = (int) n_top;
+                }
                 ggml_tensor* sel = ggml_get_rows(ctx, m.pool_tab, ggml_reshape_1d(ctx, top, n_top * tc));
                 idx = ggml_concat(ctx, ggml_reshape_2d(ctx, sel, kp * n_top, tc), tail_t, 0);
             }
@@ -540,6 +547,7 @@ bool Q4Metal::Impl::run_slice(const int32_t* tok, const float* embd, const int32
         st.last_routes.resize(at + n);
         ggml_backend_tensor_get(r, st.last_routes.data() + at, 0, n * sizeof(int32_t));
     }
+    if (o.keep_qsa_picks) read_qsa_picks(b.picks, b.qsa_top, tok, embd != nullptr, T);
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     st.gpu_seconds += dt;
     if (std::getenv("MAYA_METAL_PROFILE"))
@@ -551,12 +559,80 @@ bool Q4Metal::Impl::run_slice(const int32_t* tok, const float* embd, const int32
     return true;
 }
 
+// The pools a pick counts as the picture's: the ones with an embedding row among their members.  A token at cell p
+// sees the pools q < (p + 1) / kpool; while it sees fewer than n_top, its other picks are pools it cannot see (masked
+// out of its attention) and are recorded as -1.  The log line, one a token (tab-separated, the header names the
+// columns): its cell, "text" or "row", its token id (-1 for a row), the pools it sees, of those the ones holding a
+// row, the picks it attends (min(pools, n_top)), then per QSA layer the picks that hold a row.
+void Q4Metal::Impl::read_qsa_picks(const std::vector<ggml_tensor*>& picks, int n_top, const int32_t* tok, bool rows,
+                                   int T) {
+    const int64_t kp = g.idx_kpool;
+    std::vector<int> qsa_layers;
+    for (int il = 0; il < g.n_layer; ++il)
+        if (!g.recurrent[(size_t) il]) qsa_layers.push_back(il);
+    const size_t A = qsa_layers.size();
+    st.last_qsa_top = n_top;
+    st.last_qsa_picks.assign(A * (size_t) T * (size_t) n_top, -1);
+    size_t at = 0;
+    for (ggml_tensor* t : picks) {
+        const size_t n = (size_t) ggml_nelements(t);
+        ggml_backend_tensor_get(t, st.last_qsa_picks.data() + at, 0, n * sizeof(int32_t));
+        at += n;
+    }
+    // a pool holds a row when one of its members is a row: the cells before the slice, then the slice's own
+    const int64_t end = pos + T, n_pools = end / kp;
+    std::vector<int32_t> row_before((size_t) n_pools + 1, 0);   // row_before[q]: pools < q holding a row
+    std::vector<uint8_t> row_pool((size_t) n_pools, 0);
+    for (int64_t q = 0; q < n_pools; ++q) {
+        for (int64_t c = q * kp; c < (q + 1) * kp; ++c)
+            if (c < pos ? is_row[(size_t) c] != 0 : rows) row_pool[(size_t) q] = 1;
+        row_before[(size_t) q + 1] = row_before[(size_t) q] + row_pool[(size_t) q];
+    }
+    st.last_qsa_row_pools.assign((size_t) T, 0);
+    st.last_qsa_row_picks.assign((size_t) T * A, 0);
+    for (int t = 0; t < T; ++t) {
+        const int64_t nv = (pos + t + 1) / kp;
+        st.last_qsa_row_pools[(size_t) t] = row_before[(size_t) nv];
+        for (size_t a = 0; a < A && at > 0; ++a) {
+            int32_t* pk = st.last_qsa_picks.data() + (a * (size_t) T + (size_t) t) * (size_t) n_top;
+            for (int j = 0; j < n_top; ++j) {
+                if (pk[j] < 0 || pk[j] >= nv) {
+                    pk[j] = -1;
+                    continue;
+                }
+                st.last_qsa_row_picks[(size_t) t * A + a] += row_pool[(size_t) pk[j]];
+            }
+        }
+    }
+    if (o.qsa_log.empty()) return;
+    if (!qsa_file) {
+        qsa_file = std::fopen(o.qsa_log.c_str(), "a");
+        if (!qsa_file) return;
+        std::fprintf(qsa_file, "# kpool %lld top_k %d\ncell\tkind\ttoken\tpools\trow_pools\tpicks", (long long) kp,
+                     g.idx_top_k);
+        for (const int il : qsa_layers) std::fprintf(qsa_file, "\tL%d", il);
+        std::fputc('\n', qsa_file);
+    }
+    for (int t = 0; t < T; ++t) {
+        const int64_t nv = (pos + t + 1) / kp;
+        std::fprintf(qsa_file, "%lld\t%s\t%d\t%lld\t%d\t%lld", (long long) (pos + t), rows ? "row" : "text",
+                     rows ? -1 : tok[t], (long long) nv, st.last_qsa_row_pools[(size_t) t],
+                     (long long) std::min<int64_t>(nv, n_top));
+        for (size_t a = 0; a < A; ++a) std::fprintf(qsa_file, "\t%d", st.last_qsa_row_picks[(size_t) t * A + a]);
+        std::fputc('\n', qsa_file);
+    }
+    std::fflush(qsa_file);
+}
+
 // ---------------------------------------------------------------- public API
 
 Q4Metal::Q4Metal() : p_(new Impl) {}
 Q4Metal::~Q4Metal() = default;
 
-void Q4Metal::set_options(const Q4Options& o) { p_->o = o; }
+void Q4Metal::set_options(const Q4Options& o) {
+    p_->o = o;
+    if (!o.qsa_log.empty()) p_->o.keep_qsa_picks = true;
+}
 
 bool Q4Metal::load(const std::string& path, int64_t max_ctx, std::string& err) {
     Impl& m = *p_;

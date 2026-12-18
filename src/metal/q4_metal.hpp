@@ -35,6 +35,11 @@ struct Q4Options {
     bool kv_f16 = false;      // K and V caches in F16 (default F32: the CUDA engine's goldens pass only with F32)
     std::string ple_path;     // the n-gram table as a file of its own (empty: the table inside the model's parts)
     bool keep_routes = false; // read back the routers' expert choice of each slice (Q4Stats::last_routes; tests)
+    // debug: read back the QSA pool picks of each slice (Q4Stats::last_qsa_*).  Off: the graph is the same as without
+    // the switch.  qsa_log (implies keep_qsa_picks): append one line a token to that file (see q4_metal.cpp,
+    // qsa_log_line); maya-metal-q4 and metal_q4_test set it from MAYA_Q4_QSA_PICKS
+    bool keep_qsa_picks = false;
+    std::string qsa_log;
 };
 
 struct Q4Geometry {
@@ -87,6 +92,14 @@ struct Q4Stats {
     double gpu_seconds = 0, host_seconds = 0;
     // with Q4Options::keep_routes: the expert ids of the last slice, [layer][token][n_expert_used], best first
     std::vector<int32_t> last_routes;
+    // with Q4Options::keep_qsa_picks, of the last slice (T tokens, A QSA layers, n_top picks a token):
+    //   last_qsa_top        n_top (0: no completed pool yet, nothing picked)
+    //   last_qsa_picks      the picked pools, [layer][token][n_top], best first; -1 for a pick of a pool the token
+    //                       cannot see yet (masked out of its attention)
+    //   last_qsa_row_pools  [token]: the pools the token can see that hold an embedding row (a picture's)
+    //   last_qsa_row_picks  [token][layer]: of the token's visible picks, the pools that hold an embedding row
+    int last_qsa_top = 0;
+    std::vector<int32_t> last_qsa_picks, last_qsa_row_pools, last_qsa_row_picks;
 };
 
 class Q4Metal {

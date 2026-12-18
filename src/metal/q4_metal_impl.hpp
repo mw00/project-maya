@@ -10,6 +10,7 @@
 #include "ggml.h"
 #include "gguf.h"
 
+#include <cstdio>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -68,6 +69,7 @@ struct Q4Metal::Impl {
     int64_t next_t = 0;                // the rotary position the next text token takes
     std::vector<uint8_t> arena;        // the graphs' ggml context (metadata only), kept between forwards
     std::map<std::string, int> cpu_ops;   // the last graph's nodes off the GPU
+    std::FILE* qsa_file = nullptr;        // Q4Options::qsa_log, opened at the first slice
     int64_t n_ctx = 0;
     int64_t pos = 0;
 
@@ -88,6 +90,9 @@ struct Q4Metal::Impl {
     // one slice at cell pos: T tokens (tok), or T embedding rows (embd, n_embd floats each); pos4: T x (t, y, x, z)
     bool run_slice(const int32_t* tok, const float* embd, const int32_t* pos4, int T, bool all_rows,
                    std::vector<float>& logits, std::string& err);
+    // Q4Options::keep_qsa_picks: the slice's pool picks (picks: each QSA layer's top tensors, chunk after chunk),
+    // read back into st.last_qsa_* and, with qsa_log, appended to that file
+    void read_qsa_picks(const std::vector<ggml_tensor*>& picks, int n_top, const int32_t* tok, bool rows, int T);
 };
 
 }  // namespace maya::metal

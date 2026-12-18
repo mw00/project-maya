@@ -34,7 +34,9 @@ void usage() {
                  "  --ubatch N           prompt tokens per slice (default 256)\n"
                  "  --attn-chunk N       query rows per gathered attention product (default 16)\n"
                  "  --kv-f16             K and V caches in F16 (default F32)\n"
-                 "  --cpu                run on ggml-cpu instead of the GPU (reference runs)\n");
+                 "  --cpu                run on ggml-cpu instead of the GPU (reference runs)\n"
+                 "MAYA_Q4_QSA_PICKS=FILE (debug, off by default) appends to FILE one line a token: how many of the\n"
+                 "  pools each QSA layer picked hold a picture's rows (q4_metal.cpp, read_qsa_picks)\n");
 }
 
 std::vector<int32_t> parse_ids(const char* s) {
@@ -98,6 +100,7 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
+    if (const char* v = std::getenv("MAYA_Q4_QSA_PICKS"); v && *v) o.qsa_log = v;
     maya::metal::Q4Metal model;
     model.set_options(o);
     std::string err;

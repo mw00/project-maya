@@ -34,6 +34,14 @@
 //                   F16 ulp from libmtmd's, tests/qwen4moe/vision/README.md), argmax gated where libmtmd's top-1
 //                   margin is above 1e-3
 // --ubatch N cuts the rows and the text into slices of N (pools then complete inside and across slices).
+//
+//   metal_q4_test MODEL.gguf - --qsa-picks 1
+// The QSA pick read-back (Q4Options::keep_qsa_picks, the MAYA_Q4_QSA_PICKS debug log): 11 text tokens, a picture of
+// 4 x 6 made-up rows, 18 text tokens in slices of 8, then 12 tokens one a forward, once with the switch off and once
+// on.  Gates: the logits with it on are the same bits as with it off; every token's visible picks in every QSA layer
+// are distinct pools it can see, min(pools, n_top) of them; its row pools are the pools holding one of the picture's
+// cells; its row picks are no more than either; with every pool kept (n_top >= pools, q4tiny-full) the row picks
+// are the row pools; the log has one line a token with the same figures.
 // MAYA_Q4_CPU=1 runs the engine on ggml-cpu (the reference backend).  The numbers printed: relative L2 and largest
 // absolute difference of the logits, argmax agreement, the nodes of a one-token graph and the ops that did not run on
 // the GPU.
@@ -51,6 +59,8 @@
 #include <map>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -320,11 +330,161 @@ int run_e2e(const std::string& gguf, const std::string& dir, int argc, char** ar
     return fails ? 1 : 0;
 }
 
+// --qsa-picks: the debug read-back of the QSA pool picks (see the top of this file)
+int run_qsa_picks(const std::string& gguf) {
+    maya::metal::Q4Options o;
+    if (const char* v = std::getenv("MAYA_Q4_CPU"); v && *v && *v != '0') o.use_gpu = false;
+    o.n_ubatch = 8;
+    const char* tmp = std::getenv("TMPDIR");
+    const std::string log = std::string(tmp && *tmp ? tmp : "/tmp") + "/metal_q4_qsa_picks_" +
+                            std::to_string((long long) getpid()) + ".tsv";
+    std::remove(log.c_str());
+    maya::metal::Q4Metal off, on;
+    off.set_options(o);
+    o.qsa_log = log;   // (implies keep_qsa_picks)
+    on.set_options(o);
+    std::string err;
+    if (!off.load(gguf, 256, err) || !on.load(gguf, 256, err)) {
+        std::fprintf(stderr, "metal_q4_test: %s\n", err.c_str());
+        return 1;
+    }
+    const maya::metal::Q4Geometry& g = on.geometry();
+    const int64_t E = g.n_embd, kp = g.idx_kpool;
+    std::vector<int> qsa;
+    for (int il = 0; il < g.n_layer; ++il)
+        if (!g.recurrent[(size_t) il]) qsa.push_back(il);
+    const size_t A = qsa.size();
+    std::fprintf(stderr, "metal_q4_test: %s; QSA layers %zu, pool %lld, top_k %d\n", on.describe().c_str(), A,
+                 (long long) kp, g.idx_top_k);
+
+    const int n0 = 11, nx = 6, ny = 4, R = nx * ny, n2 = 18, ng = 12;
+    std::vector<int32_t> tok0, tok2, gen;
+    for (int i = 0; i < n0; ++i) tok0.push_back((int32_t) ((17 + 31 * i) % g.n_vocab));
+    for (int i = 0; i < n2; ++i) tok2.push_back((int32_t) ((5 + 13 * i) % g.n_vocab));
+    for (int i = 0; i < ng; ++i) gen.push_back((int32_t) ((101 + 7 * i) % g.n_vocab));
+    std::vector<float> rows((size_t) (R * E));
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = 0.05f * std::sin(0.37f * (float) i + 1.0f);
+    std::vector<int32_t> pos4((size_t) (4 * R));
+    for (int i = 0; i < R; ++i) {   // mtmd's grid at p0 = n0
+        pos4[(size_t) (4 * i)] = n0;
+        pos4[(size_t) (4 * i + 1)] = n0 + i / nx;
+        pos4[(size_t) (4 * i + 2)] = n0 + i % nx;
+        pos4[(size_t) (4 * i + 3)] = 0;
+    }
+    const int64_t next_t = n0 + std::max(nx, ny);
+
+    int fails = 0, n_tokens = 0, n_full = 0, n_row_tokens = 0;
+    auto check = [&](bool ok, const std::string& what) {
+        if (!ok && fails < 20) std::printf("%-40s MISMATCH\n", what.c_str());
+        if (!ok) ++fails;
+    };
+    std::vector<std::vector<int>> want_log;   // the lines the log must hold, as figures
+    // every forward runs on both engines; the picks of the one with the switch are checked after it
+    auto step = [&](const std::function<bool(maya::metal::Q4Metal&, std::vector<float>&)>& f, int T) {
+        const int64_t c0 = on.position();
+        std::vector<float> a, b;
+        if (!f(off, a) || !f(on, b)) return false;
+        check(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
+              "logits with the switch on, cell " + std::to_string(c0));
+        const maya::metal::Q4Stats& st = on.stats();
+        const int nt = st.last_qsa_top;
+        const bool rows_slice = on.tokens().size() >= (size_t) (c0 + T) && c0 >= n0 && c0 < n0 + R;
+        check(st.last_qsa_picks.size() == A * (size_t) T * (size_t) nt && st.last_qsa_row_pools.size() == (size_t) T &&
+                  st.last_qsa_row_picks.size() == (size_t) T * A,
+              "pick read-back sizes, cell " + std::to_string(c0));
+        if (st.last_qsa_row_picks.size() != (size_t) T * A) return true;
+        for (int t = 0; t < T; ++t) {
+            const int64_t p = c0 + t, nv = (p + 1) / kp;
+            int want_rp = 0;   // the pools q < nv holding one of the cells n0 .. n0+R-1
+            for (int64_t q = 0; q < nv; ++q) want_rp += (q * kp < n0 + R && (q + 1) * kp > n0) ? 1 : 0;
+            check(st.last_qsa_row_pools[(size_t) t] == want_rp, "row pools, cell " + std::to_string(p));
+            const int64_t vis = std::min<int64_t>(nv, nt);
+            std::vector<int> line = {(int) p, rows_slice ? 1 : 0, (int) nv, want_rp, (int) vis};
+            for (size_t l = 0; l < A; ++l) {
+                const int32_t* pk = st.last_qsa_picks.data() + (l * (size_t) T + (size_t) t) * (size_t) nt;
+                std::vector<int32_t> seen;
+                int row_picks = 0;
+                for (int j = 0; j < nt; ++j)
+                    if (pk[j] >= 0) {
+                        seen.push_back(pk[j]);
+                        row_picks += (pk[j] * kp < n0 + R && (pk[j] + 1) * kp > n0) ? 1 : 0;
+                    }
+                std::sort(seen.begin(), seen.end());
+                const bool distinct = std::adjacent_find(seen.begin(), seen.end()) == seen.end();
+                check(distinct && (int64_t) seen.size() == vis && (seen.empty() || seen.back() < nv),
+                      "visible picks, cell " + std::to_string(p) + " L" + std::to_string(qsa[l]));
+                const int got = st.last_qsa_row_picks[(size_t) t * A + l];
+                check(got == row_picks && got <= want_rp && got <= vis,
+                      "row picks, cell " + std::to_string(p) + " L" + std::to_string(qsa[l]));
+                if (nt >= nv) check(got == want_rp, "every pool kept: row picks, cell " + std::to_string(p));
+                line.push_back(got);
+            }
+            if (nt >= nv && nv > 0) ++n_full;
+            if (want_rp > 0) ++n_row_tokens;
+            want_log.push_back(line);
+            ++n_tokens;
+        }
+        return true;
+    };
+    auto fwd = [&](const std::vector<int32_t>& ids) {
+        return step([&](maya::metal::Q4Metal& m, std::vector<float>& l) { return m.forward(ids, l, err); },
+                    (int) ids.size());
+    };
+    bool ok = true;
+    for (int at = 0; ok && at < n0; at += 8)   // the engine slices by 8 itself; one slice per forward here
+        ok = fwd(std::vector<int32_t>(tok0.begin() + at, tok0.begin() + std::min(n0, at + 8)));
+    for (int at = 0; ok && at < R; at += 8) {
+        const int n = std::min(R - at, 8);
+        ok = step([&](maya::metal::Q4Metal& m, std::vector<float>& l) {
+            return m.forward_rows(rows.data() + (size_t) at * E, n, pos4.data() + 4 * at, nullptr, next_t, l, err);
+        }, n);
+    }
+    for (int at = 0; ok && at < n2; at += 8)
+        ok = fwd(std::vector<int32_t>(tok2.begin() + at, tok2.begin() + std::min(n2, at + 8)));
+    for (int i = 0; ok && i < ng; ++i) ok = fwd({gen[(size_t) i]});
+    if (!ok) {
+        std::fprintf(stderr, "metal_q4_test: %s\n", err.c_str());
+        return 1;
+    }
+    // the log: a "# " line and the header, then one line a token
+    FILE* f = std::fopen(log.c_str(), "r");
+    std::vector<std::vector<int>> got_log;
+    int header = 0;
+    char buf[1024];
+    while (f && std::fgets(buf, sizeof buf, f)) {
+        if (buf[0] == '#' || !std::strncmp(buf, "cell\t", 5)) {
+            ++header;
+            continue;
+        }
+        std::vector<int> line;
+        char* s2 = buf;
+        for (int col = 0; *s2 && *s2 != '\n'; ++col) {
+            char* end = std::strchr(s2, '\t');
+            const std::string field(s2, end ? (size_t) (end - s2) : std::strcspn(s2, "\n"));
+            if (col == 1) line.push_back(field == "row" ? 1 : 0);
+            else if (col != 2) line.push_back(std::atoi(field.c_str()));
+            if (!end) break;
+            s2 = end + 1;
+        }
+        got_log.push_back(line);
+    }
+    if (f) std::fclose(f);
+    std::remove(log.c_str());
+    check(header == 2 && got_log == want_log, "the log's lines");
+    std::printf("qsa picks: %d tokens, %d seeing pools that hold the picture, %d with every pool kept, n_top %d\n",
+                n_tokens, n_row_tokens, n_full, on.stats().last_qsa_top);
+    check(n_row_tokens > 0, "some token sees the picture's pools");
+    std::printf("%s (%d gate%s failed)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
+    return fails ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    for (int i = 3; i + 1 < argc; i += 2)
+    for (int i = 3; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--e2e") && std::atoi(argv[i + 1]) != 0) return run_e2e(argv[1], argv[2], argc, argv);
+        if (!std::strcmp(argv[i], "--qsa-picks") && std::atoi(argv[i + 1]) != 0) return run_qsa_picks(argv[1]);
+    }
     if (argc < 3) {
         std::fprintf(stderr, "usage: metal_q4_test MODEL.gguf ORACLE_DIR [--tol REL] [--greedy N] "
                              "[--against OTHER.gguf [--against-cpu 1] [--decode-tol REL]]\n");

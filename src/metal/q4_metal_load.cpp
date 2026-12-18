@@ -134,6 +134,7 @@ Q4Metal::Impl::~Impl() {
     for (auto* c : ggufs) gguf_free(c);
     for (auto* m : metas) ggml_free(m);
     for (int fd : fds) close(fd);
+    if (qsa_file) std::fclose(qsa_file);
 }
 
 bool Q4Metal::Impl::open_files(const std::string& path, std::string& err) {
