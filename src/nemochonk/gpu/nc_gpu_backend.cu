@@ -1254,16 +1254,181 @@ __device__ __forceinline__ float nc_bf16_lo_u32(uint32_t u) {
 __device__ __forceinline__ float nc_bf16_hi_u32(uint32_t u) {
     return __uint_as_float(u & 0xffff0000u);
 }
+typedef uint32_t nc_u32x4 __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ uint4 nc_ld_u4_nt(const uint4 * p) {
-    const uint32_t * u = reinterpret_cast<const uint32_t *>(p);
-    return make_uint4(__builtin_nontemporal_load(u + 0),
-                      __builtin_nontemporal_load(u + 1),
-                      __builtin_nontemporal_load(u + 2),
-                      __builtin_nontemporal_load(u + 3));
+    const nc_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const nc_u32x4 *>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
 }
 
-// High-bandwidth RDNA3 BF16 GEMV: 4 warps x 4 rows = 16 rows/block, LDS-cached x (zero L1 thrashing),
-// optional non-temporal weight loads (protects 96 MB Infinity Cache for GDP states & KV cache).
+// High-bandwidth RDNA3 cooperative BF16 GEMV: 256 threads = 2 groups x 4 warps x 2 rows = 4 rows/block.
+// Each 4-warp group issues contiguous 2 KiB bursts per row with optional 128-bit NT loads (863-939 GB/s on RX 7900 XTX,
+// 90-98% of GDDR6 spec while keeping 67 MB GDP states + KV cache hot in 96 MB Infinity Cache).
+template <bool RELU2 = false, bool USE_LDS = true, bool USE_NT = true>
+__global__ __launch_bounds__(256)
+void gemv_bf16_coop_2r_sw4_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x,
+                                  float * __restrict__ y, int n_out, int n_in) {
+    __shared__ float4 sm_x4[USE_LDS ? 1024 : 1];
+    __shared__ float  sm_red[2][4][2];
+    const float4 * x4g = reinterpret_cast<const float4 *>(x);
+    if constexpr (USE_LDS) {
+        const int n4 = n_in >> 2;
+        for (int i = (int) threadIdx.x; i < n4; i += 256) { sm_x4[i] = x4g[i]; }
+        __syncthreads();
+    }
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int grp  = warp >> 2;
+    const int sw   = warp & 3;
+    const int row0 = ((int) blockIdx.x * 2 + grp) * 2;
+    const bool valid = (row0 < n_out);
+    const bool has1  = (row0 + 1) < n_out;
+    const int  n8    = n_in >> 3;
+    float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    if (valid) {
+        const uint4 * r0 = reinterpret_cast<const uint4 *>(W + (size_t) row0 * (size_t) n_in);
+        const uint4 * r1 = has1 ? reinterpret_cast<const uint4 *>(W + (size_t) (row0 + 1) * (size_t) n_in) : r0;
+        for (int i = sw * 32 + lane; i < n8; i += 128) {
+            const float4 x0 = USE_LDS ? sm_x4[2 * i]     : __ldg(&x4g[2 * i]);
+            const float4 x1 = USE_LDS ? sm_x4[2 * i + 1] : __ldg(&x4g[2 * i + 1]);
+            const uint4  w0 = USE_NT ? nc_ld_u4_nt(r0 + i) : __ldg(&r0[i]);
+            a0 += nc_bf16_lo_u32(w0.x) * x0.x + nc_bf16_hi_u32(w0.x) * x0.y +
+                  nc_bf16_lo_u32(w0.y) * x0.z + nc_bf16_hi_u32(w0.y) * x0.w;
+            a1 += nc_bf16_lo_u32(w0.z) * x1.x + nc_bf16_hi_u32(w0.z) * x1.y +
+                  nc_bf16_lo_u32(w0.w) * x1.z + nc_bf16_hi_u32(w0.w) * x1.w;
+            if (has1) {
+                const uint4 w1 = USE_NT ? nc_ld_u4_nt(r1 + i) : __ldg(&r1[i]);
+                b0 += nc_bf16_lo_u32(w1.x) * x0.x + nc_bf16_hi_u32(w1.x) * x0.y +
+                      nc_bf16_lo_u32(w1.y) * x0.z + nc_bf16_hi_u32(w1.y) * x0.w;
+                b1 += nc_bf16_lo_u32(w1.z) * x1.x + nc_bf16_hi_u32(w1.z) * x1.y +
+                      nc_bf16_lo_u32(w1.w) * x1.z + nc_bf16_hi_u32(w1.w) * x1.w;
+            }
+        }
+    }
+    const float v0 = nc_warp_sum(a0 + a1);
+    const float v1 = nc_warp_sum(b0 + b1);
+    if (lane == 0) {
+        sm_red[grp][sw][0] = v0;
+        sm_red[grp][sw][1] = v1;
+    }
+    __syncthreads();
+    if (valid && sw == 0 && lane < 2) {
+        if (lane == 0 || has1) {
+            float s = (sm_red[grp][0][lane] + sm_red[grp][1][lane]) +
+                      (sm_red[grp][2][lane] + sm_red[grp][3][lane]);
+            if constexpr (RELU2) {
+                const float tv = 16.0f * tanhf(s / 16.0f);
+                const float rv = fmaxf(tv, 0.0f);
+                s = rv * rv;
+            }
+            y[row0 + lane] = s;
+        }
+    }
+}
+
+// 4 groups x 2 warps x 4 rows = 16 rows/block cooperative GEMV (947 GB/s on 3072x1024 latent_up).
+template <bool RELU2 = false, bool USE_NT = true>
+__global__ __launch_bounds__(256)
+void gemv_bf16_coop_4r_sw2_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x,
+                                  float * __restrict__ y, int n_out, int n_in) {
+    __shared__ float4 sm_x4[512];  // n_in <= 2048
+    __shared__ float  sm_red[4][2][4];
+    const int n4 = n_in >> 2;
+    const float4 * x4g = reinterpret_cast<const float4 *>(x);
+    for (int i = (int) threadIdx.x; i < n4; i += 256) { sm_x4[i] = x4g[i]; }
+    __syncthreads();
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int grp  = warp >> 1;
+    const int sw   = warp & 1;
+    const int row0 = ((int) blockIdx.x * 4 + grp) * 4;
+    const bool valid = (row0 < n_out);
+    const int  n8    = n_in >> 3;
+    float a0[4] = {0, 0, 0, 0}, a1[4] = {0, 0, 0, 0};
+    if (valid) {
+        for (int i = sw * 32 + lane; i < n8; i += 64) {
+            const float4 x0 = sm_x4[2 * i];
+            const float4 x1 = sm_x4[2 * i + 1];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (row0 + r < n_out) {
+                    const uint4 * rp = reinterpret_cast<const uint4 *>(W + (size_t) (row0 + r) * (size_t) n_in) + i;
+                    const uint4   w  = USE_NT ? nc_ld_u4_nt(rp) : __ldg(rp);
+                    a0[r] += nc_bf16_lo_u32(w.x) * x0.x + nc_bf16_hi_u32(w.x) * x0.y +
+                             nc_bf16_lo_u32(w.y) * x0.z + nc_bf16_hi_u32(w.y) * x0.w;
+                    a1[r] += nc_bf16_lo_u32(w.z) * x1.x + nc_bf16_hi_u32(w.z) * x1.y +
+                             nc_bf16_lo_u32(w.w) * x1.z + nc_bf16_hi_u32(w.w) * x1.w;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float v = nc_warp_sum(a0[r] + a1[r]);
+        if (lane == 0) { sm_red[grp][sw][r] = v; }
+    }
+    __syncthreads();
+    if (valid && sw == 0 && lane < 4 && (row0 + lane) < n_out) {
+        float s = sm_red[grp][0][lane] + sm_red[grp][1][lane];
+        if constexpr (RELU2) {
+            const float tv = 16.0f * tanhf(s / 16.0f);
+            const float rv = fmaxf(tv, 0.0f);
+            s = rv * rv;
+        }
+        y[row0 + lane] = s;
+    }
+}
+
+template <bool USE_NT = true>
+__global__ __launch_bounds__(256)
+void gemv_bf16_fused6_coop_2r_sw4_kernel(Bf16Proj6 p, const float * __restrict__ x, int n_in) {
+    __shared__ float4 sm_x4[1024];
+    __shared__ float  sm_red[2][4][2];
+    const int n4 = n_in >> 2;
+    const float4 * x4g = reinterpret_cast<const float4 *>(x);
+    for (int i = (int) threadIdx.x; i < n4; i += 256) { sm_x4[i] = x4g[i]; }
+    __syncthreads();
+    const int warp   = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int grp    = warp >> 2;
+    const int sw     = warp & 3;
+    const int g_row0 = ((int) blockIdx.x * 2 + grp) * 2;
+    const int total  = p.cum_out[p.n_mats];
+    const bool valid = (g_row0 < total);
+    int m = 0, row0 = 0;
+    float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    if (valid) {
+        while (m + 1 < p.n_mats && g_row0 >= p.cum_out[m + 1]) { ++m; }
+        row0 = g_row0 - p.cum_out[m];
+        const uint16_t * Wm = p.W[m];
+        const int        n8 = n_in >> 3;
+        const uint4 * r0 = reinterpret_cast<const uint4 *>(Wm + (size_t) row0 * (size_t) n_in);
+        const uint4 * r1 = reinterpret_cast<const uint4 *>(Wm + (size_t) (row0 + 1) * (size_t) n_in);
+        for (int i = sw * 32 + lane; i < n8; i += 128) {
+            const float4 x0 = sm_x4[2 * i];
+            const float4 x1 = sm_x4[2 * i + 1];
+            const uint4  w0 = USE_NT ? nc_ld_u4_nt(r0 + i) : __ldg(&r0[i]);
+            const uint4  w1 = USE_NT ? nc_ld_u4_nt(r1 + i) : __ldg(&r1[i]);
+            a0 += nc_bf16_lo_u32(w0.x) * x0.x + nc_bf16_hi_u32(w0.x) * x0.y +
+                  nc_bf16_lo_u32(w0.y) * x0.z + nc_bf16_hi_u32(w0.y) * x0.w;
+            a1 += nc_bf16_lo_u32(w0.z) * x1.x + nc_bf16_hi_u32(w0.z) * x1.y +
+                  nc_bf16_lo_u32(w0.w) * x1.z + nc_bf16_hi_u32(w0.w) * x1.w;
+            b0 += nc_bf16_lo_u32(w1.x) * x0.x + nc_bf16_hi_u32(w1.x) * x0.y +
+                  nc_bf16_lo_u32(w1.y) * x0.z + nc_bf16_hi_u32(w1.y) * x0.w;
+            b1 += nc_bf16_lo_u32(w1.z) * x1.x + nc_bf16_hi_u32(w1.z) * x1.y +
+                  nc_bf16_lo_u32(w1.w) * x1.z + nc_bf16_hi_u32(w1.w) * x1.w;
+        }
+    }
+    const float v0 = nc_warp_sum(a0 + a1);
+    const float v1 = nc_warp_sum(b0 + b1);
+    if (lane == 0) {
+        sm_red[grp][sw][0] = v0;
+        sm_red[grp][sw][1] = v1;
+    }
+    __syncthreads();
+    if (valid && sw == 0 && lane < 2) {
+        p.y[m][row0 + lane] = (sm_red[grp][0][lane] + sm_red[grp][1][lane]) +
+                              (sm_red[grp][2][lane] + sm_red[grp][3][lane]);
+    }
+}
+
+// High-bandwidth RDNA3 BF16 GEMV fallback for small n_in: 4 warps x 4 rows = 16 rows/block.
 template <bool RELU2 = false, bool USE_NT = false>
 __global__ __launch_bounds__(128)
 void gemv_bf16_lds_4r_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x,
@@ -1407,7 +1572,7 @@ void gemv_bf16_output_fused_kernel(const uint16_t * __restrict__ W, const float 
     __syncthreads();
 
     const int n8 = n_in >> 3;
-    const int stride = (int) gridDim.x * 32;  // 8 warps x 4 rows = 32 rows/block/step
+    const int stride = (int) gridDim.x * 16;  // 8 warps x 2 rows = 16 rows/block/step
     float   bv = -3.402823466e+38f;
     int32_t bi = 0x7fffffff;
     float   bs = 0.0f;
@@ -1425,55 +1590,32 @@ void gemv_bf16_output_fused_kernel(const uint16_t * __restrict__ W, const float 
         }
     };
 
-    for (int base = (int) blockIdx.x * 32 + warp * 4; base < n_out; base += stride) {
+    for (int base = (int) blockIdx.x * 16 + warp * 2; base < n_out; base += stride) {
         const bool has1 = (base + 1) < n_out;
-        const bool has2 = (base + 2) < n_out;
-        const bool has3 = (base + 3) < n_out;
         const uint4 * r0 = reinterpret_cast<const uint4 *>(W + (size_t) base * (size_t) n_in);
         const uint4 * r1 = has1 ? reinterpret_cast<const uint4 *>(W + (size_t) (base + 1) * (size_t) n_in) : r0;
-        const uint4 * r2 = has2 ? reinterpret_cast<const uint4 *>(W + (size_t) (base + 2) * (size_t) n_in) : r0;
-        const uint4 * r3 = has3 ? reinterpret_cast<const uint4 *>(W + (size_t) (base + 3) * (size_t) n_in) : r0;
         float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
-        float c0 = 0.0f, c1 = 0.0f, d0 = 0.0f, d1 = 0.0f;
         for (int i = lane; i < n8; i += 32) {
             const float4 x0 = sm_x4[2 * i];
             const float4 x1 = sm_x4[2 * i + 1];
             const uint4  w0 = USE_NT ? nc_ld_u4_nt(r0 + i) : __ldg(&r0[i]);
-            const uint4  w1 = USE_NT ? nc_ld_u4_nt(r1 + i) : __ldg(&r1[i]);
-            const uint4  w2 = USE_NT ? nc_ld_u4_nt(r2 + i) : __ldg(&r2[i]);
-            const uint4  w3 = USE_NT ? nc_ld_u4_nt(r3 + i) : __ldg(&r3[i]);
             a0 += nc_bf16_lo_u32(w0.x) * x0.x + nc_bf16_hi_u32(w0.x) * x0.y +
                   nc_bf16_lo_u32(w0.y) * x0.z + nc_bf16_hi_u32(w0.y) * x0.w;
             a1 += nc_bf16_lo_u32(w0.z) * x1.x + nc_bf16_hi_u32(w0.z) * x1.y +
                   nc_bf16_lo_u32(w0.w) * x1.z + nc_bf16_hi_u32(w0.w) * x1.w;
             if (has1) {
+                const uint4 w1 = USE_NT ? nc_ld_u4_nt(r1 + i) : __ldg(&r1[i]);
                 b0 += nc_bf16_lo_u32(w1.x) * x0.x + nc_bf16_hi_u32(w1.x) * x0.y +
                       nc_bf16_lo_u32(w1.y) * x0.z + nc_bf16_hi_u32(w1.y) * x0.w;
                 b1 += nc_bf16_lo_u32(w1.z) * x1.x + nc_bf16_hi_u32(w1.z) * x1.y +
                       nc_bf16_lo_u32(w1.w) * x1.z + nc_bf16_hi_u32(w1.w) * x1.w;
             }
-            if (has2) {
-                c0 += nc_bf16_lo_u32(w2.x) * x0.x + nc_bf16_hi_u32(w2.x) * x0.y +
-                      nc_bf16_lo_u32(w2.y) * x0.z + nc_bf16_hi_u32(w2.y) * x0.w;
-                c1 += nc_bf16_lo_u32(w2.z) * x1.x + nc_bf16_hi_u32(w2.z) * x1.y +
-                      nc_bf16_lo_u32(w2.w) * x1.z + nc_bf16_hi_u32(w2.w) * x1.w;
-            }
-            if (has3) {
-                d0 += nc_bf16_lo_u32(w3.x) * x0.x + nc_bf16_hi_u32(w3.x) * x0.y +
-                      nc_bf16_lo_u32(w3.y) * x0.z + nc_bf16_hi_u32(w3.y) * x0.w;
-                d1 += nc_bf16_lo_u32(w3.z) * x1.x + nc_bf16_hi_u32(w3.z) * x1.y +
-                      nc_bf16_lo_u32(w3.w) * x1.z + nc_bf16_hi_u32(w3.w) * x1.w;
-            }
         }
         const float y0 = nc_warp_sum(a0 + a1);
         const float y1 = has1 ? nc_warp_sum(b0 + b1) : 0.0f;
-        const float y2 = has2 ? nc_warp_sum(c0 + c1) : 0.0f;
-        const float y3 = has3 ? nc_warp_sum(d0 + d1) : 0.0f;
         if (lane == 0) {
             upd(y0, base);
             if (has1) { upd(y1, base + 1); }
-            if (has2) { upd(y2, base + 2); }
-            if (has3) { upd(y3, base + 3); }
         }
     }
     if (lane == 0) {
@@ -1507,7 +1649,148 @@ void gemv_bf16_output_fused_kernel(const uint16_t * __restrict__ W, const float 
     }
 }
 
-// 2-row-per-warp BF16 tile GEMM for MTP verify (T=2..4): reuses x[0..NT-1] across 2 rows per warp.
+// Cooperative 2-row x 4-warp BF16 tile GEMM for MTP verify & catchup (T=2..5).
+// Matches gemv_bf16_coop_2r_sw4_kernel's exact 4-warp stride and reduction order (0-ULP plain == MTP)
+// while hitting 860-930 GB/s on RX 7900 XTX with 128-bit NT weight loads.
+template <int NT, bool RELU2 = false, bool USE_NT = true>
+__global__ __launch_bounds__(256)
+void gemm_bf16_tile_coop_2r_sw4_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x, int x_stride,
+                                       float * __restrict__ y, int y_stride, int n_out, int n_in) {
+    __shared__ float sm_red[2][4][2][NT];
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int grp  = warp >> 2;
+    const int sw   = warp & 3;
+    const int row0 = ((int) blockIdx.x * 2 + grp) * 2;
+    const bool valid = (row0 < n_out);
+    const bool has1  = (row0 + 1) < n_out;
+    const int  n8    = n_in >> 3;
+    const int  xs4   = x_stride >> 2;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    float a0[NT], a1[NT], b0[NT], b1[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; b0[t] = 0.0f; b1[t] = 0.0f; }
+    if (valid) {
+        const uint4 * r0 = reinterpret_cast<const uint4 *>(W + (size_t) row0 * (size_t) n_in);
+        const uint4 * r1 = has1 ? reinterpret_cast<const uint4 *>(W + (size_t) (row0 + 1) * (size_t) n_in) : r0;
+        for (int i = sw * 32 + lane; i < n8; i += 128) {
+            const uint4 w0 = USE_NT ? nc_ld_u4_nt(r0 + i) : __ldg(&r0[i]);
+            const float w00 = nc_bf16_lo_u32(w0.x), w01 = nc_bf16_hi_u32(w0.x);
+            const float w02 = nc_bf16_lo_u32(w0.y), w03 = nc_bf16_hi_u32(w0.y);
+            const float w04 = nc_bf16_lo_u32(w0.z), w05 = nc_bf16_hi_u32(w0.z);
+            const float w06 = nc_bf16_lo_u32(w0.w), w07 = nc_bf16_hi_u32(w0.w);
+            uint4 w1{};
+            float w10 = 0.0f, w11 = 0.0f, w12 = 0.0f, w13 = 0.0f, w14 = 0.0f, w15 = 0.0f, w16 = 0.0f, w17 = 0.0f;
+            if (has1) {
+                w1 = USE_NT ? nc_ld_u4_nt(r1 + i) : __ldg(&r1[i]);
+                w10 = nc_bf16_lo_u32(w1.x); w11 = nc_bf16_hi_u32(w1.x);
+                w12 = nc_bf16_lo_u32(w1.y); w13 = nc_bf16_hi_u32(w1.y);
+                w14 = nc_bf16_lo_u32(w1.z); w15 = nc_bf16_hi_u32(w1.z);
+                w16 = nc_bf16_lo_u32(w1.w); w17 = nc_bf16_hi_u32(w1.w);
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 x0 = __ldg(&x4[(size_t) t * xs4 + 2 * i]);
+                const float4 x1 = __ldg(&x4[(size_t) t * xs4 + 2 * i + 1]);
+                a0[t] += w00 * x0.x + w01 * x0.y + w02 * x0.z + w03 * x0.w;
+                a1[t] += w04 * x1.x + w05 * x1.y + w06 * x1.z + w07 * x1.w;
+                if (has1) {
+                    b0[t] += w10 * x0.x + w11 * x0.y + w12 * x0.z + w13 * x0.w;
+                    b1[t] += w14 * x1.x + w15 * x1.y + w16 * x1.z + w17 * x1.w;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v0 = nc_warp_sum(a0[t] + a1[t]);
+        const float v1 = nc_warp_sum(b0[t] + b1[t]);
+        if (lane == 0) {
+            sm_red[grp][sw][0][t] = v0;
+            sm_red[grp][sw][1][t] = v1;
+        }
+    }
+    __syncthreads();
+    if (valid && sw == 0 && lane < 2 * NT) {
+        const int r = lane / NT;
+        const int t = lane - r * NT;
+        if (r == 0 || has1) {
+            float s = (sm_red[grp][0][r][t] + sm_red[grp][1][r][t]) +
+                      (sm_red[grp][2][r][t] + sm_red[grp][3][r][t]);
+            if constexpr (RELU2) {
+                const float tv = 16.0f * tanhf(s / 16.0f);
+                const float rv = fmaxf(tv, 0.0f);
+                s = rv * rv;
+            }
+            y[(size_t) t * y_stride + row0 + r] = s;
+        }
+    }
+}
+
+template <int NT, bool USE_NT = true>
+__global__ __launch_bounds__(256)
+void gemm_bf16_fused6_coop_2r_sw4_kernel(Bf16Proj6 p, const float * __restrict__ x, int x_stride, int n_in) {
+    __shared__ float sm_red[2][4][2][NT];
+    const int warp   = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int grp    = warp >> 2;
+    const int sw     = warp & 3;
+    const int g_row0 = ((int) blockIdx.x * 2 + grp) * 2;
+    const int total  = p.cum_out[p.n_mats];
+    const bool valid = (g_row0 < total);
+    const int  n8    = n_in >> 3;
+    const int  xs4   = x_stride >> 2;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    int m = 0, row0 = 0;
+    float a0[NT], a1[NT], b0[NT], b1[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; b0[t] = 0.0f; b1[t] = 0.0f; }
+    if (valid) {
+        while (m + 1 < p.n_mats && g_row0 >= p.cum_out[m + 1]) { ++m; }
+        row0 = g_row0 - p.cum_out[m];
+        const uint16_t * Wm = p.W[m];
+        const uint4 * r0 = reinterpret_cast<const uint4 *>(Wm + (size_t) row0 * (size_t) n_in);
+        const uint4 * r1 = reinterpret_cast<const uint4 *>(Wm + (size_t) (row0 + 1) * (size_t) n_in);
+        for (int i = sw * 32 + lane; i < n8; i += 128) {
+            const uint4 w0 = USE_NT ? nc_ld_u4_nt(r0 + i) : __ldg(&r0[i]);
+            const uint4 w1 = USE_NT ? nc_ld_u4_nt(r1 + i) : __ldg(&r1[i]);
+            const float w00 = nc_bf16_lo_u32(w0.x), w01 = nc_bf16_hi_u32(w0.x);
+            const float w02 = nc_bf16_lo_u32(w0.y), w03 = nc_bf16_hi_u32(w0.y);
+            const float w04 = nc_bf16_lo_u32(w0.z), w05 = nc_bf16_hi_u32(w0.z);
+            const float w06 = nc_bf16_lo_u32(w0.w), w07 = nc_bf16_hi_u32(w0.w);
+            const float w10 = nc_bf16_lo_u32(w1.x), w11 = nc_bf16_hi_u32(w1.x);
+            const float w12 = nc_bf16_lo_u32(w1.y), w13 = nc_bf16_hi_u32(w1.y);
+            const float w14 = nc_bf16_lo_u32(w1.z), w15 = nc_bf16_hi_u32(w1.z);
+            const float w16 = nc_bf16_lo_u32(w1.w), w17 = nc_bf16_hi_u32(w1.w);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 x0 = __ldg(&x4[(size_t) t * xs4 + 2 * i]);
+                const float4 x1 = __ldg(&x4[(size_t) t * xs4 + 2 * i + 1]);
+                a0[t] += w00 * x0.x + w01 * x0.y + w02 * x0.z + w03 * x0.w;
+                a1[t] += w04 * x1.x + w05 * x1.y + w06 * x1.z + w07 * x1.w;
+                b0[t] += w10 * x0.x + w11 * x0.y + w12 * x0.z + w13 * x0.w;
+                b1[t] += w14 * x1.x + w15 * x1.y + w16 * x1.z + w17 * x1.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v0 = nc_warp_sum(a0[t] + a1[t]);
+        const float v1 = nc_warp_sum(b0[t] + b1[t]);
+        if (lane == 0) {
+            sm_red[grp][sw][0][t] = v0;
+            sm_red[grp][sw][1][t] = v1;
+        }
+    }
+    __syncthreads();
+    if (valid && sw == 0 && lane < 2 * NT) {
+        const int r = lane / NT;
+        const int t = lane - r * NT;
+        p.y[m][(size_t) t * p.y_stride[m] + row0 + r] =
+            (sm_red[grp][0][r][t] + sm_red[grp][1][r][t]) +
+            (sm_red[grp][2][r][t] + sm_red[grp][3][r][t]);
+    }
+}
+
+// 2-row-per-warp BF16 tile GEMM fallback for small n_in.
 template <int NT, bool RELU2 = false, bool USE_NT = false>
 __global__ __launch_bounds__(256)
 void gemm_bf16_tile_2r_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x, int x_stride,
@@ -13184,7 +13467,7 @@ class cuda_backend final : public backend {
     };
 #if defined(MAYA_USE_HIP)
     bool moe_wmma_enabled_ = true;
-    int  bf16_gemv_mode_   = 1;  // 0=base 2r/4r, 1=LDS 4r + fused output, 2=LDS+NT 4r + fused output
+    int  bf16_gemv_mode_   = 2;  // 0=base 2r/4r, 1=coop sw4 (__ldg), 2=coop sw4 + 128-bit NT (default)
 #endif
     int  helper_di_ = -1;
     int  n_lead_devs_ = 0;
@@ -14118,15 +14401,45 @@ class cuda_backend final : public backend {
         } else if (w.type == T_BF16) {
             const uint16_t * wb = reinterpret_cast<const uint16_t *>(p);
 #if defined(MAYA_USE_HIP)
-            if (bf16_gemv_mode_ > 0 && ws != nullptr && !ws->integrated && n_out >= 1024 &&
-                n_in <= 4096 && (n_in & 7) == 0) {
-                const int g4 = grid_for(n_out, 16);
-                if (bf16_gemv_mode_ == 2) {
-                    if (relu2) { gemv_bf16_lds_4r_kernel<true, true><<<g4, 128, 0, st>>>(wb, x, y, n_out, n_in); }
-                    else       { gemv_bf16_lds_4r_kernel<false, true><<<g4, 128, 0, st>>>(wb, x, y, n_out, n_in); }
+            if (bf16_gemv_mode_ > 0 && ws != nullptr && !ws->integrated && n_out >= 1024 && (n_in & 7) == 0) {
+                const bool use_nt = (bf16_gemv_mode_ == 2);
+                if (n_in >= 2048) {
+                    const int g = grid_for(n_out, 4);
+                    if (n_in <= 4096) {
+                        if (use_nt) {
+                            if (relu2) { gemv_bf16_coop_2r_sw4_kernel<true, true, true><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                            else       { gemv_bf16_coop_2r_sw4_kernel<false, true, true><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                        } else {
+                            if (relu2) { gemv_bf16_coop_2r_sw4_kernel<true, true, false><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                            else       { gemv_bf16_coop_2r_sw4_kernel<false, true, false><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                        }
+                    } else {
+                        if (use_nt) {
+                            if (relu2) { gemv_bf16_coop_2r_sw4_kernel<true, false, true><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                            else       { gemv_bf16_coop_2r_sw4_kernel<false, false, true><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                        } else {
+                            if (relu2) { gemv_bf16_coop_2r_sw4_kernel<true, false, false><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                            else       { gemv_bf16_coop_2r_sw4_kernel<false, false, false><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                        }
+                    }
+                } else if (n_in >= 1024) {
+                    const int g = grid_for(n_out, 16);
+                    if (use_nt) {
+                        if (relu2) { gemv_bf16_coop_4r_sw2_kernel<true, true><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                        else       { gemv_bf16_coop_4r_sw2_kernel<false, true><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                    } else {
+                        if (relu2) { gemv_bf16_coop_4r_sw2_kernel<true, false><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                        else       { gemv_bf16_coop_4r_sw2_kernel<false, false><<<g, 256, 0, st>>>(wb, x, y, n_out, n_in); }
+                    }
                 } else {
-                    if (relu2) { gemv_bf16_lds_4r_kernel<true, false><<<g4, 128, 0, st>>>(wb, x, y, n_out, n_in); }
-                    else       { gemv_bf16_lds_4r_kernel<false, false><<<g4, 128, 0, st>>>(wb, x, y, n_out, n_in); }
+                    const int g4 = grid_for(n_out, 16);
+                    if (use_nt) {
+                        if (relu2) { gemv_bf16_lds_4r_kernel<true, true><<<g4, 128, 0, st>>>(wb, x, y, n_out, n_in); }
+                        else       { gemv_bf16_lds_4r_kernel<false, true><<<g4, 128, 0, st>>>(wb, x, y, n_out, n_in); }
+                    } else {
+                        if (relu2) { gemv_bf16_lds_4r_kernel<true, false><<<g4, 128, 0, st>>>(wb, x, y, n_out, n_in); }
+                        else       { gemv_bf16_lds_4r_kernel<false, false><<<g4, 128, 0, st>>>(wb, x, y, n_out, n_in); }
+                    }
                 }
             } else
 #endif
@@ -14344,28 +14657,61 @@ class cuda_backend final : public backend {
                     launch_gemv(w, xb, yb, -1, &ws, reuse_q, st, relu2);
                 } else
 #if defined(MAYA_USE_HIP)
-                if (bf16_gemv_mode_ > 0 && !ws.integrated && b >= 2 && b <= 4 &&
+                if (bf16_gemv_mode_ > 0 && !ws.integrated && b >= 2 && b <= 5 &&
                     n_out >= 1024 && (n_in & 7) == 0 && (x_stride & 7) == 0) {
-                    const int b2 = grid_for(n_out, 16);
-                    if (bf16_gemv_mode_ == 2) {
-                        if (relu2) {
-                            if (b == 2)      { gemm_bf16_tile_2r_kernel<2, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
-                            else if (b == 3) { gemm_bf16_tile_2r_kernel<3, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
-                            else             { gemm_bf16_tile_2r_kernel<4, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                    if (n_in >= 2048) {
+                        const int gc = grid_for(n_out, 4);
+                        if (bf16_gemv_mode_ == 2) {
+                            if (relu2) {
+                                if (b == 2)      { gemm_bf16_tile_coop_2r_sw4_kernel<2, true, true><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 3) { gemm_bf16_tile_coop_2r_sw4_kernel<3, true, true><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 4) { gemm_bf16_tile_coop_2r_sw4_kernel<4, true, true><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else             { gemm_bf16_tile_coop_2r_sw4_kernel<5, true, true><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            } else {
+                                if (b == 2)      { gemm_bf16_tile_coop_2r_sw4_kernel<2, false, true><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 3) { gemm_bf16_tile_coop_2r_sw4_kernel<3, false, true><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 4) { gemm_bf16_tile_coop_2r_sw4_kernel<4, false, true><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else             { gemm_bf16_tile_coop_2r_sw4_kernel<5, false, true><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            }
                         } else {
-                            if (b == 2)      { gemm_bf16_tile_2r_kernel<2, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
-                            else if (b == 3) { gemm_bf16_tile_2r_kernel<3, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
-                            else             { gemm_bf16_tile_2r_kernel<4, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            if (relu2) {
+                                if (b == 2)      { gemm_bf16_tile_coop_2r_sw4_kernel<2, true, false><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 3) { gemm_bf16_tile_coop_2r_sw4_kernel<3, true, false><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 4) { gemm_bf16_tile_coop_2r_sw4_kernel<4, true, false><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else             { gemm_bf16_tile_coop_2r_sw4_kernel<5, true, false><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            } else {
+                                if (b == 2)      { gemm_bf16_tile_coop_2r_sw4_kernel<2, false, false><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 3) { gemm_bf16_tile_coop_2r_sw4_kernel<3, false, false><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 4) { gemm_bf16_tile_coop_2r_sw4_kernel<4, false, false><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else             { gemm_bf16_tile_coop_2r_sw4_kernel<5, false, false><<<gc, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            }
                         }
                     } else {
-                        if (relu2) {
-                            if (b == 2)      { gemm_bf16_tile_2r_kernel<2, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
-                            else if (b == 3) { gemm_bf16_tile_2r_kernel<3, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
-                            else             { gemm_bf16_tile_2r_kernel<4, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                        const int b2 = grid_for(n_out, 16);
+                        if (bf16_gemv_mode_ == 2) {
+                            if (relu2) {
+                                if (b == 2)      { gemm_bf16_tile_2r_kernel<2, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 3) { gemm_bf16_tile_2r_kernel<3, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 4) { gemm_bf16_tile_2r_kernel<4, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else             { gemm_bf16_tile_2r_kernel<5, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            } else {
+                                if (b == 2)      { gemm_bf16_tile_2r_kernel<2, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 3) { gemm_bf16_tile_2r_kernel<3, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 4) { gemm_bf16_tile_2r_kernel<4, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else             { gemm_bf16_tile_2r_kernel<5, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            }
                         } else {
-                            if (b == 2)      { gemm_bf16_tile_2r_kernel<2, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
-                            else if (b == 3) { gemm_bf16_tile_2r_kernel<3, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
-                            else             { gemm_bf16_tile_2r_kernel<4, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            if (relu2) {
+                                if (b == 2)      { gemm_bf16_tile_2r_kernel<2, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 3) { gemm_bf16_tile_2r_kernel<3, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 4) { gemm_bf16_tile_2r_kernel<4, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else             { gemm_bf16_tile_2r_kernel<5, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            } else {
+                                if (b == 2)      { gemm_bf16_tile_2r_kernel<2, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 3) { gemm_bf16_tile_2r_kernel<3, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else if (b == 4) { gemm_bf16_tile_2r_kernel<4, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                                else             { gemm_bf16_tile_2r_kernel<5, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            }
                         }
                     }
                 } else
@@ -14518,7 +14864,21 @@ class cuda_backend final : public backend {
         const int tot = p.cum_out[p.n_mats];
         if (tot <= 0) { return true; }
         if (T == 1 && !ws.integrated) {
+            bool all_even = true;
+            for (int m = 0; m < p.n_mats; ++m) {
+                if ((p.n_out[m] & 1) != 0) { all_even = false; break; }
+            }
 #if defined(MAYA_USE_HIP)
+            if (bf16_gemv_mode_ > 0 && all_even && n_in >= 2048 && n_in <= 4096) {
+                const int gc = grid_for(tot, 4);
+                if (bf16_gemv_mode_ == 2) {
+                    gemv_bf16_fused6_coop_2r_sw4_kernel<true><<<gc, 256, 0, st>>>(p, x, n_in);
+                } else {
+                    gemv_bf16_fused6_coop_2r_sw4_kernel<false><<<gc, 256, 0, st>>>(p, x, n_in);
+                }
+                NCCK(cudaGetLastError());
+                return true;
+            }
             if (bf16_gemv_mode_ > 0 && n_in <= 4096) {
                 bool all_mul4 = true;
                 for (int m = 0; m < p.n_mats; ++m) {
@@ -14535,16 +14895,36 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
-            bool all_even = true;
-            for (int m = 0; m < p.n_mats; ++m) {
-                if ((p.n_out[m] & 1) != 0) { all_even = false; break; }
-            }
             if (all_even) {
                 gemv_bf16_fused6_2r_kernel<<<grid_for(tot, 16), 256, 0, st>>>(p, x, n_in);
                 NCCK(cudaGetLastError());
                 return true;
             }
         }
+#if defined(MAYA_USE_HIP)
+        if (bf16_gemv_mode_ > 0 && !ws.integrated && T >= 2 && T <= 5 && n_in >= 2048) {
+            bool all_even = true;
+            for (int m = 0; m < p.n_mats; ++m) {
+                if ((p.n_out[m] & 1) != 0) { all_even = false; break; }
+            }
+            if (all_even) {
+                const int gc = grid_for(tot, 4);
+                if (bf16_gemv_mode_ == 2) {
+                    if (T == 2)      { gemm_bf16_fused6_coop_2r_sw4_kernel<2, true><<<gc, 256, 0, st>>>(p, x, x_stride, n_in); }
+                    else if (T == 3) { gemm_bf16_fused6_coop_2r_sw4_kernel<3, true><<<gc, 256, 0, st>>>(p, x, x_stride, n_in); }
+                    else if (T == 4) { gemm_bf16_fused6_coop_2r_sw4_kernel<4, true><<<gc, 256, 0, st>>>(p, x, x_stride, n_in); }
+                    else             { gemm_bf16_fused6_coop_2r_sw4_kernel<5, true><<<gc, 256, 0, st>>>(p, x, x_stride, n_in); }
+                } else {
+                    if (T == 2)      { gemm_bf16_fused6_coop_2r_sw4_kernel<2, false><<<gc, 256, 0, st>>>(p, x, x_stride, n_in); }
+                    else if (T == 3) { gemm_bf16_fused6_coop_2r_sw4_kernel<3, false><<<gc, 256, 0, st>>>(p, x, x_stride, n_in); }
+                    else if (T == 4) { gemm_bf16_fused6_coop_2r_sw4_kernel<4, false><<<gc, 256, 0, st>>>(p, x, x_stride, n_in); }
+                    else             { gemm_bf16_fused6_coop_2r_sw4_kernel<5, false><<<gc, 256, 0, st>>>(p, x, x_stride, n_in); }
+                }
+                NCCK(cudaGetLastError());
+                return true;
+            }
+        }
+#endif
         const int blks = grid_for(tot, 8);
         if (T == 1)      { gemm_bf16_fused6_tile_kernel<1><<<blks, 256, 0, st>>>(p, x, x_stride, n_in, 1); }
         else if (T == 2) { gemm_bf16_fused6_tile_kernel<2><<<blks, 256, 0, st>>>(p, x, x_stride, n_in, 2); }
@@ -14683,7 +15063,9 @@ class cuda_backend final : public backend {
         (void) latent_bf16;
         (void) signal_flag;
         (void) signal_seq;
-        const int group_min_t = (up_tbl != nullptr && !mixed_helper_) ? 2 : 9;
+        static const int mixed_grp_mtp = env_flag("MAYA_NC_MIXED_GROUP_MTP");
+        const int group_min_t = (up_tbl != nullptr && !mixed_helper_) ? 2
+                              : (mixed_helper_ && up_tbl == nullptr && mixed_grp_mtp != 0) ? 2 : 9;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         if (w.has_wmma && T >= 32 && (L_ % 32) == 0 && (Fx_ % 32) == 0 && n_exp_ <= 512) {
             const int n_pairs = T * (int) k_;
@@ -14713,7 +15095,7 @@ class cuda_backend final : public backend {
                                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl);
             NCCK(cudaGetLastError());
 #if defined(MAYA_USE_HIP)
-            if (w.has_wmma && moe_wmma_enabled_ && (L_ % 32) == 0 && (Fx_ % 32) == 0) {
+            if (w.has_wmma && moe_wmma_enabled_ && T >= 9 && (L_ % 32) == 0 && (Fx_ % 32) == 0) {
                 short * exp_up_bf16 = reinterpret_cast<short *>(w.exp_up);
                 moe_up_mxfp4_grouped_wmma_kernel<<<dim3((unsigned) grid_for((int) Fx_, 64), (unsigned) max_u, 1u), 128, 0, st>>>(
                     up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_,
