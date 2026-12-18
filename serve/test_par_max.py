@@ -12,7 +12,7 @@ import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.server import engine_args  # noqa: E402
+from serve.server import asked_parallel, engine_args  # noqa: E402
 
 ARGS = ["--pack", "/p", "--parallel", "3"]
 
@@ -33,6 +33,22 @@ class ParMax(unittest.TestCase):
     def test_unchanged_when_not_lower_unset_zero_or_bad(self):
         for env in ({}, {"MAYA_PAR_MAX": "4"}, {"MAYA_PAR_MAX": "0"}, {"MAYA_PAR_MAX": "two"}):
             self.assertEqual(self.args(env), ARGS, env)
+
+    def test_hy4_flash_is_capped_like_the_others(self):
+        for asked, cap, starts in ((8, "4", 4), (8, "1", 1), (3, "4", 3), (2, None, 2)):
+            with self.subTest(asked=asked, cap=cap), unittest.mock.patch.dict(os.environ):
+                os.environ.pop("MAYA_PAR_MAX", None)
+                cfg = {"exe": "/b/maya-hy4", "installer": {"family": "hy4"}, "gpu": [0, 1],
+                       "args": ["--pack", "/p", "--dfly2", "--parallel", str(asked)],
+                       "env": {"MAYA_PAR_MAX": cap} if cap else {}}
+                args = engine_args(cfg)
+                self.assertEqual(args.count("--parallel"), 1)
+                self.assertEqual(asked_parallel(args), starts)      # (what /v1/status calls requested)
+
+    def test_the_number_asked_for(self):
+        for args, n in (([], 1), (["--parallel"], 1), (["--parallel", "x"], 1), (["--parallel", "0"], 1),
+                        (["--parallel", "2", "--x", "--parallel", "5"], 5)):
+            self.assertEqual(asked_parallel(args), n, args)
 
 
 if __name__ == "__main__":

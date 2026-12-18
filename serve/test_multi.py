@@ -45,6 +45,21 @@ class Engine(unittest.TestCase):
     def test_ready_says_how_many(self):
         self.assertEqual(self.engine.multi, 3)
 
+    def test_fewer_than_asked_for_is_kept_with_the_engines_reason(self):
+        """--parallel 8 where 3 fit: the number asked for and the NOTE lines about it stay with the engine, also after a
+        restart; other NOTE lines are not among them."""
+        self.assertEqual((self.engine.parallel, self.engine.parallel_notes), (1, []))   # (not asked for)
+        why = ("--parallel 8 falls back to 3 on this PC's GPUs: 3 requests are answered at once, the others wait their "
+               "turn - the cache's rows would change")
+        env = {**os.environ, "FAKE_MULTI_NOTES": f"NOTE something else\nNOTE {why}"}
+        engine = StrataEngine(script_exe(FAKE), ["--parallel", "8", "3"], env=env)
+        try:
+            for _ in range(2):
+                self.assertEqual((engine.multi, engine.parallel, engine.parallel_notes), (3, 8, [why]))
+                engine.restart()
+        finally:
+            engine.close()
+
     def test_concurrent_requests_each_get_their_own_tokens(self):
         out = {}
 

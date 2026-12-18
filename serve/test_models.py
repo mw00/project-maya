@@ -1281,6 +1281,22 @@ console.log(JSON.stringify(r));"""
                                                   "word": True, "ctxAuto": True, "other": True,
                                                   "dec": False, "decBad": True})
 
+    def test_fewer_answers_at_once_than_asked_for_is_said(self):
+        import re
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        src = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
+        script = re.search(r"function fewerAtOnce\(.*?\n\}", src, re.S).group(0) + """
+const a = {serving: 3, requested: 8, notes: ["why", "more"]}, all = {serving: 8, requested: 8, notes: []};
+console.log(JSON.stringify([fewerAtOnce(true, false, a), fewerAtOnce(true, false, {serving: 1, requested: 2}),
+  fewerAtOnce(true, false, all), fewerAtOnce(false, false, a), fewerAtOnce(true, true, a), fewerAtOnce(true, false, undefined)]));"""
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), ["Now 3 at once, not 8. why", "Now 1 at once, not 2.", None, None, None, None])
+
 
 class Served(unittest.TestCase):
     """The server on the mock engine, its config beside another model's."""
@@ -1326,6 +1342,7 @@ class Page(Served):
         s, b = self.req("GET", "/api/models")
         self.assertEqual((s, b["running"], b["restarts"], len(b["models"])), (200, self.cfg.name, False, 2))
         self.assertTrue(next(m for m in b["models"] if m["file"] == self.cfg.name)["running"])
+        self.assertEqual(b["at_once"], {"serving": 1, "requested": 1, "notes": []})
 
     def test_secrets_in_the_environment_stay_on_this_pc(self):
         """A config's HF_TOKEN / *_API_KEY reach the page masked (as the report leaves them out); a save that sends the

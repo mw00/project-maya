@@ -767,6 +767,12 @@ function nemochonkFields(m, d, s, ch, gpus) {
 // (... and in the smaller rows the engine takes by itself where these do not fit: serve/models.py's kv_small_from;
 //  at a context KV streaming takes - kv_streamed: {ram: bytes a token, win: positions in VRAM} - the line counts RAM)
 const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568;
+// the running model answers fewer requests at once than its --parallel asks for: how many, and the engine's own reason
+function fewerAtOnce(running, changed, a) {
+  if (!running || changed || !a || !(a.requested > a.serving)) return null;
+  return `Now ${a.serving} at once, not ${a.requested}. ${(a.notes || [])[0] || ""}`.trim();
+}
+
 function hy4Fields(m, d, s, ch, images, gpus) {
   const mtp = m.choices.draft.includes("mtp"), dfly = m.choices.draft.includes("dfly2");
   const tpIds = [...new Set(["auto", 0].concat([s.tp, d.tp].filter((t) => t !== "auto" && t != null).map(Number)))];
@@ -784,8 +790,9 @@ function hy4Fields(m, d, s, ch, images, gpus) {
           onChange=${(v) => setDraft({draft: v})}/><//>`,
       images,
       html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint="1 to 8. More than 1 needs two NVIDIA GPUs with the layers split between them (GPUs that hold the whole model share every layer by themselves: then also --tp 0), and the DFly2 drafter: each GPU works for one answer while the other GPU works for another one. Each conversation after the first may have 64K tokens and takes VRAM experts would have: the engine starts as many as fit and says so. With more than 1 the same request can be worded differently from one time to the next."
-        warn=${d.parallel > 1 && (d.gpus.length !== 2 || !["auto", "dfly2"].includes(d.draft)) ? "Several answers at once need two GPUs and the DFly2 drafter." : null}>
+        hint="1 to 8. More than 1 needs two NVIDIA GPUs with the layers split between them (GPUs that hold the whole model share every layer by themselves: then also --tp 0), and the DFly2 drafter: each GPU works for one answer while the other GPU works for another one. More than 2 take turns, for no more tokens a second in all. Each conversation after the first may have 64K tokens and takes VRAM experts would have: the engine starts as many as fit and says so. With more than 1 the same request can be worded differently from one time to the next."
+        warn=${d.parallel > 1 && (d.gpus.length !== 2 || !["auto", "dfly2"].includes(d.draft)) ? "Several answers at once need two GPUs and the DFly2 drafter."
+          : fewerAtOnce(m.running, ch("parallel"), MS.data.at_once)}>
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}

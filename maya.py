@@ -3351,7 +3351,7 @@ def setup_title(cfg: dict) -> str:
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
 # parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step);
-# and Hy4-Flash's (maya-hy4 --parallel 2: a layer split over two GPUs, each GPU at work for one of two answers)
+# and Hy4-Flash's (maya-hy4 --parallel N: a layer split over two GPUs, as many conversations as the VRAM holds)
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "hy4")
 
 
@@ -17313,7 +17313,7 @@ def main() -> int:
                          "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
                          "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
                          "no drafting while N is above 1; Hy4-Flash: on two NVIDIA GPUs with the layers split and the "
-                         "DFly2 drafter); Inkling 2 Small and Qwen-3.8-Flash-Next serve one request at a time")
+                         "DFly2 drafter, two worked on at a time, so more than 2 add no speed); Inkling 2 Small and Qwen-3.8-Flash-Next serve one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "

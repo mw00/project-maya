@@ -668,7 +668,7 @@ with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completi
 ## Several requests at once
 
 This is a setting of **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash** ([DeepSeek's below](#deepseek-v41-flash-several-requests-at-once)),
-**MiniMax-M3.1-Flash** and **Inkling 2 Mini**, and of **Hy4-Flash** on two NVIDIA GPUs ([its own section](#hy4-flash-two-requests-at-once)). Inkling 2 Small answers one request at a time. A saved conversation slot reuses earlier state; it does not decode requests at the same time.
+**MiniMax-M3.1-Flash** and **Inkling 2 Mini**, and of **Hy4-Flash** on two NVIDIA GPUs ([its own section](#hy4-flash-several-requests-at-once)). Inkling 2 Small answers one request at a time. A saved conversation slot reuses earlier state; it does not decode requests at the same time.
 
 **Inkling 2 Mini:** `maya-ik2 --parallel N` (the setup and `./maya.sh --parallel 4` write it into the config) runs
 where every expert stays in VRAM on one GPU: the context is shared out between the N conversations (at least 4,096
@@ -687,7 +687,8 @@ VRAM: the setup recommends the context at which they take a third of the GPUs' m
 `--parallel N` (1-8, default 1). `./maya.sh --parallel 4` (Windows:
 `START-MAYA.bat --parallel 4`) keeps it in the config's `"args"` (the dashboard's Models page: Answers at once). Maya
 then answers up to N requests at the same time, and the ones after them wait their turn. The dashboard shows how many
-answers are being written, and `/v1/status` reports N as its concurrency.
+answers are being written. `/v1/status` reports them as `concurrency`: `serving` is how many the engine answers at once,
+`requested` the N asked for, and `notes` the engine's own words on why where it holds fewer (else empty).
 - **One GPU:** a token of each request goes through the model together. Every dense weight (the attention
   projections, the shared experts, the dense FFN layers and the output head) is read once for all of them, while the
   attention and the routed experts run per request. Each request gets exactly the tokens it would get alone (greedy,
@@ -2875,8 +2876,8 @@ together: the engine also says how much less free on every card at once its choi
 is kept for that set of cards (a start on one of them alone is measured on its own). Linux and AMD cards are counted
 as before.
 
-**Not available for Hy4-Flash yet**: Mac, and AMD on Windows. `--parallel` runs on two NVIDIA GPUs alone, two requests at
-most ([below](#hy4-flash-two-requests-at-once)).
+**Not available for Hy4-Flash yet**: Mac, and AMD on Windows. `--parallel` (1 to 8) runs on two NVIDIA
+GPUs alone ([below](#hy4-flash-several-requests-at-once)).
 
 The rest of this section describes the engine itself, as contributed, and what it does with a GGUF set that carries
 the model's MTP block (Tencent's own Q4_K_M from [AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-GGUF),
@@ -3185,7 +3186,7 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_HOT`, `HY4_HOT_SWAPS`, `HY4_HOT_FILE`, `HY4_HOT_LEARN` | on (tensor parallel: off) | on a PC whose GPU holds only some of a layer's experts, the experts in VRAM follow the ones the answers use - between requests the cold ones trade places with hotter CPU-lane ones (`_SWAPS`: at most that many a time; all by default), an answer runs on one placement, so drafting on or off gives the same answers - and a start places each layer's most-used first (faster decoding where it acts; the wording can differ from `HY4_HOT=0`, measured no further from the full model). The start's scores are kept in `_FILE` (the server: `data/hy4-expert-hot-<model>.bin`; the engine alone: `<pack>/expert-hot.bin`): where Maya ships scores for the model - `data/hy4-hot-seed`, which the server passes on as `HY4_HOT_SEED` - and this PC has no file of its own, every start uses those and learns none; elsewhere the first start learns them from its answers and writes them, the starts after read them as they are - so every start begins the same and the same requests give the same tokens; `--speed-calibration` removes this PC's own file: the shipped scores are used again, or, where Maya ships none, the next answers are learned from. `_LEARN=1` learns on purpose (from many different questions: scores learned from a few answers place the experts worse for every other subject). Where no layer has experts both in VRAM and on the CPU lane it does nothing. `HY4_HOT=0` turns it off, `HY4_HOT=1` asks for it with tensor parallel (its start placement only); `HY4_HOT_LOG=1` logs the swaps |
 | `HY4_TP_HOT` | off (`1`: on) | tensor parallel with `HY4_HOT=1`: also run between-request expert swaps across TP GPU ranks and CPU-lane ownership tables in `idle()` instead of keeping start placement static |
 | `HY4_HOT_INSIDE`, `HY4_HOT_INSIDE_SWAPS` | off | `HY4_HOT`'s swaps inside a long answer too (`--serve`; not with tensor parallel nor a lead and a helper GPU), when so many of its tokens are out, thinking included: `600,1200,2048,+2048` is at these and then every 2,048 more, `+128` every 128. `_SWAPS`: at most that many at a point, those with the most to gain first (`all` by default, never more than `HY4_HOT_SWAPS`). No token comes while experts are copied. The points are token counts and no window of drafts crosses one, so a repeat from the same state gives the same answer, and at temperature 0 drafting on or off does too (with sampling the two draw other random numbers). An answer longer than the first point can differ from the one without it, as the placement between answers already changes it. Two RTX 3090s, Maya-S, 256K, 8 questions, time an answer token with the pauses counted: `+128` with 200 swaps 11.7 / 15.5 / 18.3% less over the first 1,000 / 2,000 / 4,096 tokens, at most 141 ms between two tokens; `600,1200,2048,+2048` with all 1.4 / 11.2 / 17.3% less, at most 589 ms. Shorter answers, 12 other questions, each after a start and behind another subject (+- is one error, from the spread over the questions): `+128` with 200 swaps 0.0 +- 1.4% over the first 300 tokens and 4.5 +- 1.4% less over 600, the worst question 4.8% more; `128,256,+512` with all 1.3 +- 1.0% and 5.7 +- 1.0% less, no question slower, at most 204 ms between two tokens. So for long answers `HY4_HOT_INSIDE=+128` with `HY4_HOT_INSIDE_SWAPS=200`; `128,256,+512` was a bit better at 600 tokens and is not measured over more. Off by default because `+128` with 200 missed the bar set for a default before the run (600 tokens at least 5% less, no question over 2% more). Not measured on one card. Does nothing with `HY4_HOT=0`, `HY4_HOT_SWAPS=0` or tensor parallel |
-| `HY4_CHATS_MOVE` | on with `--parallel 2` (`0`: off) | `HY4_HOT_INSIDE`'s moves also while two answers are written. At a point of either answer both stop, the experts both of them used count, at most `HY4_HOT_INSIDE_SWAPS` move, and both go on. Where `HY4_HOT_INSIDE` is not set, `--parallel 2` takes `+128`, and at most 200 swaps at a point where `HY4_HOT_INSIDE_SWAPS` is not set either, also for an answer that is alone. `HY4_HOT_INSIDE=0` turns all moves inside answers off. An answer written beside another one depends on what that one wrote and when: the same request is not repeated word for word, also at temperature 0 or with a seed. `0`: the experts stand still while two write, and `HY4_HOT_INSIDE` is off unless it is set. Without `--parallel 2` it does nothing |
+| `HY4_CHATS_MOVE` | on with `--parallel` above 1 (`0`: off) | `HY4_HOT_INSIDE`'s moves also while several answers are written. At a point of any of them all stop, the experts all of them used count, at most `HY4_HOT_INSIDE_SWAPS` move, and all go on. Where `HY4_HOT_INSIDE` is not set, `--parallel` above 1 takes `+128`, and at most 200 swaps at a point where `HY4_HOT_INSIDE_SWAPS` is not set either, also for an answer that is alone. `HY4_HOT_INSIDE=0` turns all moves inside answers off. An answer written beside another one depends on what that one wrote and when: the same request is not repeated word for word, also at temperature 0 or with a seed. `0`: the experts stand still while several write, and `HY4_HOT_INSIDE` is off unless it is set. Without `--parallel` above 1 it does nothing |
 | `MAYA_HY4_MULTI_ROOM` | 8192 | with `--parallel` above 1: the tokens a conversation's context must have left after a prompt, or all the request asks for if that is less. A prompt that leaves less waits for the first, large conversation (GLM-5.3-Flash has `MAYA_GLM_MULTI_ROOM`, 16384) |
 | `HY4_SWAP_PIPE` | on (NVIDIA; off with AMD and Intel, not measured there; `0`: off, `1`: on) | how `HY4_HOT`'s swaps are copied, inside an answer and between requests: both GPUs at the same time, an expert whose file pages are registered (`HY4_STREAM_DMA`) straight from them, the others through the pinned buffer, whose next part is filled while the last one is on the bus. `0`: one GPU after the other, each batch gathered, copied and waited for. The same bytes in the same slots, so the same answers. Two RTX 3090s (x16 + x4), Maya-S, 256K, `0` -> on: 0.42 -> 0.22 ms a swap, the pauses inside the answers (`HY4_HOT_INSIDE=+128`, 200 swaps) 47% shorter and 2.3% less time an answer token with them, the pauses between requests 44% shorter. One GPU: not measured. `HY4_HOT_CHECK=1` (tests) reads the slots of each round back and compares them with the model's file, `2` every slot |
 | `HY4_LT` | on (AMD) | AMD: the prompt path's FP16 matrix products run through hipBLASLt with the fastest kernel measured for each shape on the PC; `0`: hipBLAS as before (the sums are in another order, so wording can differ slightly) |
@@ -3325,24 +3326,28 @@ The log says what happened (`hy4 slots: saved / took back / wrote ...`, the serv
 
 `--parallel N` (1 to 8, in the config's `"args"`, or `./maya.sh --parallel N` on a start, which keeps it there) answers up to N
 requests at once. It is off by default. It needs two NVIDIA GPUs with the layers split between them and the DFly2
-drafter. While the first GPU runs its layers for one answer, the second GPU runs its own for the other one. Two equal GPUs
-that hold the whole model run it with tensor parallel by themselves: add `--tp 0` there.
+drafter. While the first GPU runs its layers for one answer, the second GPU runs its own for another one. So two answers are
+worked on at a time: a third to eighth request starts without waiting for one to end, but all of them then take turns, and
+more than two give no more tokens a second in all than two. Two equal GPUs that hold the whole model run it with tensor
+parallel by themselves: add `--tp 0` there.
 
 - **VRAM.** Each conversation after the first has caches of its own, 0.68 GB at 64K tokens, which experts have otherwise: a request
-  alone is a little slower than without `--parallel`, and may be worded differently.
+  alone is a little slower with `--parallel 2` than without it, and may be worded differently. With more conversations it
+  costs more, how much is not measured: two RTX 3090s at 256K hold 14,719 of Maya-S's experts in VRAM for one conversation,
+  14,432 for 2, 13,899 for 4 and 12,546 for 8.
 - **Context.** The first conversation has the whole context, each other one 64K tokens (`--chat-ctx N`). A prompt that
   needs more waits for the first one. An answer ends at its own conversation's context with `length`. A request that
-  asks for more than the second one can hold gets the first one, if that is free and its chat is not lost for it: empty,
+  asks for more than the others can hold gets the first one, if that is free and its chat is not lost for it: empty,
   or with kept conversations (below) set aside. Otherwise, and where the client names no limit, the answer can end at 64K.
-- **A long prompt** of one request stops the other answer while it is read.
+- **A long prompt** of one request stops the other answers while it is read.
 - **The same request can be worded differently** from one time to the next: where an expert is computed decides its last
-  bits, and the engine moves experts between two answers, and inside them every 128 tokens, also while two are
-  written (`HY4_CHATS_MOVE=0`: not then).
+  bits, and the engine moves experts between two answers, and inside them every 128 tokens, also while several
+  are written (`HY4_CHATS_MOVE=0`: not then).
 - **Pictures:** a conversation with pictures runs alone, another request waits for it.
-- **Kept conversations** (`MAYA_HY4_SLOT_KEEP`) work with it, one list for both conversations: a request whose chat is in
-  neither of them sets the one it replaces aside and takes its own back. With more than two chats in turns, or short
-  questions between two, turn them on: else the chat that comes back is read again from its start. A kept chat goes
-  into the second conversation up to its context, with at most 2,048 tokens it can go back there.
+- **Kept conversations** (`MAYA_HY4_SLOT_KEEP`) work with it, one list for all conversations: a request whose chat is in
+  none of them sets the one it replaces aside and takes its own back. With more chats in turns than conversations, or short
+  questions between them, turn them on: else the chat that comes back is read again from its start. A kept chat goes
+  into a conversation after the first up to its context, with at most 2,048 tokens it can go back there.
   Once there it comes back without restore points and with 2,560 positions of its rings (4,096 from the first one).
 
 The engine starts as many conversations as the VRAM holds without changing anything else it would choose for one (the cache's rows,

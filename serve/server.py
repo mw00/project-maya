@@ -1359,6 +1359,13 @@ def gpu_oom_line(tail: str) -> str:
         if _GPU_OOM_TEXT.search(ln) and _GPU_OOM_CTX.search(ln):
             return ln
     return ""
+def asked_parallel(args) -> int:
+    """--parallel in an engine's arguments (the last one counts, as for the engine); 1 without it."""
+    n = 1
+    for a, v in zip(args, args[1:]):
+        if a == "--parallel" and str(v).isdigit():
+            n = max(1, int(v))
+    return n
 
 
 class StrataEngine:
@@ -1372,6 +1379,8 @@ class StrataEngine:
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
+    parallel = 1      # --parallel as asked for, and the engine's words about it (parallel_notes), likewise
+    parallel_notes: list = []
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
@@ -1394,6 +1403,8 @@ class StrataEngine:
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
+        self.parallel = asked_parallel(args)   # --parallel as this start asks for it (the engine may hold fewer)
+        self.parallel_notes = []         # the engine's NOTE lines about it before READY: why fewer, what each may hold
         self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
         self._routes_lock = threading.Lock()
         self._rids = itertools.count(1)
@@ -1412,6 +1423,8 @@ class StrataEngine:
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
                 print("[maya] " + line[5:].strip(), flush=True)
+                if "--parallel" in line:
+                    self.parallel_notes.append(line[5:].strip())
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
                     k, eq, v = kv.partition("=")
@@ -4232,6 +4245,7 @@ class Service:
                    deleted=getattr(self, "deleted", None),          # (the model running before, deleted at this start)
                    loaded=not hasattr(self.engine, "alive") or bool(self.engine.alive()),
                    can_unload=all(hasattr(self.engine, x) for x in ("close", "restart", "alive")),
+                   at_once=self.concurrency(),                      # (the running model's: fewer than its --parallel?)
                    pull=self.pull_slot().snapshot(),                # (the download running now, or the last one)
                    leftovers=models.leftovers(self.models_root()))
         return out
@@ -4814,7 +4828,6 @@ class Service:
             active = self.active
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
         hw, static = tel.get("now") or {}, tel.get("static") or {}
-        places = max(1, int(getattr(self.engine, "multi", 0) or 0))   # requests the engine answers at once
 
         def scaled(v, unit, digits=0):
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
@@ -4827,7 +4840,7 @@ class Service:
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},
-            "concurrency": {"serving": places, "requested": places},   # more than that wait their turn
+            "concurrency": self.concurrency(),   # more than `serving` wait their turn
             "dialects": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
             "responses": {"cache": self.responses.stats(), "jobs": self.response_jobs.stats(),
                           "structured_outputs": {"mode": "validate-before-publish", "schema_draft": "2020-12",
@@ -4855,6 +4868,14 @@ class Service:
                         "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power")} if static.get("gpu_name") else None,
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+
+    def concurrency(self) -> dict:
+        """How many requests the engine answers at once (`serving`), how many its --parallel asked for (`requested`)
+        and, where it holds fewer, its own words on why (`notes`; else empty)."""
+        places = max(1, int(getattr(self.engine, "multi", 0) or 0))
+        asked = max(places, int(getattr(self.engine, "parallel", 1) or 1))
+        return {"serving": places, "requested": asked,
+                "notes": list(getattr(self.engine, "parallel_notes", None) or []) if asked > places else []}
 
     def _call_openings(self, tools) -> list[list[int]] | None:
         """Inkling 2, a call to any tool: each tool's name and the call's segment as the model writes them after
@@ -9565,6 +9586,10 @@ def main() -> int:
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
         svc.fifo.set_capacity(engine.multi)
         print(f"[maya] {engine.multi} conversations at once (--parallel)", flush=True)
+    at_once = svc.concurrency()
+    if at_once["notes"]:                                # fewer than asked for: the engine's NOTE above says why
+        print(f"[maya] --parallel {at_once['requested']}: {at_once['serving']} at once on this PC, for the reason above "
+              "(also in /v1/status)", flush=True)
     if cfg.get("reasoning_effort") or (svc.template.deepseek and cfg.get("reasoning_effort") is not None):
         svc.default_effort = cfg["reasoning_effort"]    # (checked before the load: checked_config_effort)
         # (#363: DeepSeek's 1..100 budget is a level of its own - it was shown as "none")

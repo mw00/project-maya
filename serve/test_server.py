@@ -2391,9 +2391,19 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(s["concurrency"]["serving"], 1)
         self.engine.multi = 4   # an engine that answers 4 at once (READY ... multi=4, --parallel 4)
         try:
-            self.assertEqual(json.loads(self.request("/v1/status")[1])["concurrency"]["serving"], 4)
+            self.assertEqual(json.loads(self.request("/v1/status")[1])["concurrency"],
+                             {"serving": 4, "requested": 4, "notes": []})
+            # --parallel 8 where 4 fit: what was asked for and the engine's reason; all 8 there: no reason to give
+            self.engine.parallel, self.engine.parallel_notes = 8, ["--parallel 8 falls back to 4: why"]
+            self.assertEqual(json.loads(self.request("/v1/status")[1])["concurrency"],
+                             {"serving": 4, "requested": 8, "notes": ["--parallel 8 falls back to 4: why"]})
+            self.engine.multi = 8
+            self.assertEqual(self.svc.concurrency(), {"serving": 8, "requested": 8, "notes": []})
+            self.engine.multi = 0                       # (the engine could not run several at all)
+            self.assertEqual(self.svc.concurrency()["serving"], 1)
+            self.assertEqual(self.svc.concurrency()["requested"], 8)
         finally:
-            self.engine.multi = 0
+            self.engine.multi, self.engine.parallel, self.engine.parallel_notes = 0, 1, []
         self.assertFalse(s["vision"]["available"])
         self.assertIsNone(s["memory_note"])
         old_info = getattr(self.engine, "info", None)   # (a Windows APU: the page file kept experts off)
