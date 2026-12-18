@@ -13841,10 +13841,9 @@ struct DevCtx {
     int32_t *        d_wave_off[2] = {nullptr, nullptr};
     int32_t *        d_wave_pairs[2] = {nullptr, nullptr};
     int32_t *        d_wave_nuniq[2] = {nullptr, nullptr};
-#if !defined(_WIN32)
+    // declared on every OS: the Windows build compiles the coalesced copy below with coalesce_pin == false
     uint8_t *        h_tier2_up[2] = {nullptr, nullptr};
     uint8_t *        h_tier2_dn[2] = {nullptr, nullptr};
-#endif
 #endif
     // Dynamic hot-expert VRAM cache stats & 1-expert pinned swap scratch
     uint64_t *   d_exp_stats = nullptr;
