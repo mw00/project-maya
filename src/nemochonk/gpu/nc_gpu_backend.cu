@@ -1505,6 +1505,170 @@ void gemv_bf16_output_fused_kernel(const uint16_t * __restrict__ W, const float 
         if constexpr (ONLINE_SUMEXP) { part_sum[blockIdx.x] = (nc_sumexp_t) fs; }
     }
 }
+
+// 2-row-per-warp BF16 tile GEMM for MTP verify (T=2..4): reuses x[0..NT-1] across 2 rows per warp.
+template <int NT, bool RELU2 = false, bool USE_NT = false>
+__global__ __launch_bounds__(256)
+void gemm_bf16_tile_2r_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x, int x_stride,
+                              float * __restrict__ y, int y_stride, int n_out, int n_in) {
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int row0 = ((int) blockIdx.x * 8 + warp) * 2;
+    if (row0 >= n_out) { return; }
+    const bool has1 = (row0 + 1) < n_out;
+    const int  n8   = n_in >> 3;
+    const int  xs4  = x_stride >> 2;
+    const uint4 *  r0 = reinterpret_cast<const uint4 *>(W + (size_t) row0 * (size_t) n_in);
+    const uint4 *  r1 = has1 ? reinterpret_cast<const uint4 *>(W + (size_t) (row0 + 1) * (size_t) n_in) : r0;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    float a0[NT], a1[NT], b0[NT], b1[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; b0[t] = 0.0f; b1[t] = 0.0f; }
+    for (int i = lane; i < n8; i += 32) {
+        const uint4 w0 = USE_NT ? nc_ld_u4_nt(r0 + i) : __ldg(&r0[i]);
+        const uint4 w1 = has1 ? (USE_NT ? nc_ld_u4_nt(r1 + i) : __ldg(&r1[i])) : w0;
+        const float w00 = nc_bf16_lo_u32(w0.x), w01 = nc_bf16_hi_u32(w0.x);
+        const float w02 = nc_bf16_lo_u32(w0.y), w03 = nc_bf16_hi_u32(w0.y);
+        const float w04 = nc_bf16_lo_u32(w0.z), w05 = nc_bf16_hi_u32(w0.z);
+        const float w06 = nc_bf16_lo_u32(w0.w), w07 = nc_bf16_hi_u32(w0.w);
+        const float w10 = nc_bf16_lo_u32(w1.x), w11 = nc_bf16_hi_u32(w1.x);
+        const float w12 = nc_bf16_lo_u32(w1.y), w13 = nc_bf16_hi_u32(w1.y);
+        const float w14 = nc_bf16_lo_u32(w1.z), w15 = nc_bf16_hi_u32(w1.z);
+        const float w16 = nc_bf16_lo_u32(w1.w), w17 = nc_bf16_hi_u32(w1.w);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4 x0 = __ldg(&x4[(size_t) t * xs4 + 2 * i]);
+            const float4 x1 = __ldg(&x4[(size_t) t * xs4 + 2 * i + 1]);
+            a0[t] += w00 * x0.x + w01 * x0.y + w02 * x0.z + w03 * x0.w;
+            a1[t] += w04 * x1.x + w05 * x1.y + w06 * x1.z + w07 * x1.w;
+            if (has1) {
+                b0[t] += w10 * x0.x + w11 * x0.y + w12 * x0.z + w13 * x0.w;
+                b1[t] += w14 * x1.x + w15 * x1.y + w16 * x1.z + w17 * x1.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float s0 = nc_warp_sum(a0[t] + a1[t]);
+        if (lane == 0) {
+            if constexpr (RELU2) { const float tv = 16.0f * tanhf(s0 / 16.0f); const float rv = fmaxf(tv, 0.0f); s0 = rv * rv; }
+            y[(size_t) t * y_stride + row0] = s0;
+        }
+        if (has1) {
+            float s1 = nc_warp_sum(b0[t] + b1[t]);
+            if (lane == 0) {
+                if constexpr (RELU2) { const float tv = 16.0f * tanhf(s1 / 16.0f); const float rv = fmaxf(tv, 0.0f); s1 = rv * rv; }
+                y[(size_t) t * y_stride + row0 + 1] = s1;
+            }
+        }
+    }
+}
+
+// Grid-strided 256-block BF16 output GEMM with fused multi-token argmax for MTP verify (T=2..4).
+// Eliminates writing and re-reading T * 1.05 MB of w.logits on every greedy MTP verify step.
+template <int NT, bool USE_NT = false>
+__global__ __launch_bounds__(256)
+void gemm_bf16_output_argmax_t_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x,
+                                      int x_stride, int n_out, int n_in,
+                                      float * __restrict__ part_max, int32_t * __restrict__ part_id) {
+    __shared__ float   s_val[NT][8];
+    __shared__ int32_t s_id[NT][8];
+    const int tid    = (int) threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int n8     = n_in >> 3;
+    const int xs4    = x_stride >> 2;
+    const int stride = (int) gridDim.x * 16;  // 8 warps x 2 rows = 16 rows/block/step
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    float   bv[NT];
+    int32_t bi[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { bv[t] = -3.402823466e+38f; bi[t] = 0x7fffffff; }
+
+    for (int base = (int) blockIdx.x * 16 + warp * 2; base < n_out; base += stride) {
+        const bool has1 = (base + 1) < n_out;
+        const uint4 * r0 = reinterpret_cast<const uint4 *>(W + (size_t) base * (size_t) n_in);
+        const uint4 * r1 = has1 ? reinterpret_cast<const uint4 *>(W + (size_t) (base + 1) * (size_t) n_in) : r0;
+        float a0[NT], a1[NT], b0[NT], b1[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; b0[t] = 0.0f; b1[t] = 0.0f; }
+        for (int i = lane; i < n8; i += 32) {
+            const uint4 w0 = USE_NT ? nc_ld_u4_nt(r0 + i) : __ldg(&r0[i]);
+            const uint4 w1 = has1 ? (USE_NT ? nc_ld_u4_nt(r1 + i) : __ldg(&r1[i])) : w0;
+            const float w00 = nc_bf16_lo_u32(w0.x), w01 = nc_bf16_hi_u32(w0.x);
+            const float w02 = nc_bf16_lo_u32(w0.y), w03 = nc_bf16_hi_u32(w0.y);
+            const float w04 = nc_bf16_lo_u32(w0.z), w05 = nc_bf16_hi_u32(w0.z);
+            const float w06 = nc_bf16_lo_u32(w0.w), w07 = nc_bf16_hi_u32(w0.w);
+            const float w10 = nc_bf16_lo_u32(w1.x), w11 = nc_bf16_hi_u32(w1.x);
+            const float w12 = nc_bf16_lo_u32(w1.y), w13 = nc_bf16_hi_u32(w1.y);
+            const float w14 = nc_bf16_lo_u32(w1.z), w15 = nc_bf16_hi_u32(w1.z);
+            const float w16 = nc_bf16_lo_u32(w1.w), w17 = nc_bf16_hi_u32(w1.w);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 x0 = __ldg(&x4[(size_t) t * xs4 + 2 * i]);
+                const float4 x1 = __ldg(&x4[(size_t) t * xs4 + 2 * i + 1]);
+                a0[t] += w00 * x0.x + w01 * x0.y + w02 * x0.z + w03 * x0.w;
+                a1[t] += w04 * x1.x + w05 * x1.y + w06 * x1.z + w07 * x1.w;
+                if (has1) {
+                    b0[t] += w10 * x0.x + w11 * x0.y + w12 * x0.z + w13 * x0.w;
+                    b1[t] += w14 * x1.x + w15 * x1.y + w16 * x1.z + w17 * x1.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float y0 = nc_warp_sum(a0[t] + a1[t]);
+            const float y1 = has1 ? nc_warp_sum(b0[t] + b1[t]) : 0.0f;
+            if (lane == 0) {
+                if (isfinite(y0) && (bi[t] == 0x7fffffff || y0 > bv[t] || (y0 == bv[t] && base < bi[t]))) {
+                    bv[t] = y0; bi[t] = base;
+                }
+                if (has1 && isfinite(y1) && (bi[t] == 0x7fffffff || y1 > bv[t] || (y1 == bv[t] && (base + 1) < bi[t]))) {
+                    bv[t] = y1; bi[t] = base + 1;
+                }
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            s_val[t][warp] = bv[t];
+            s_id[t][warp]  = bi[t];
+        }
+    }
+    __syncthreads();
+    if (tid < NT) {
+        const int t = tid;
+        float   fv = -3.402823466e+38f;
+        int32_t fi = 0x7fffffff;
+        for (int w = 0; w < 8; ++w) {
+            const float   rv = s_val[t][w];
+            const int32_t ri = s_id[t][w];
+            if (ri != 0x7fffffff && (fi == 0x7fffffff || rv > fv || (rv == fv && ri < fi))) {
+                fv = rv; fi = ri;
+            }
+        }
+        part_max[(size_t) t * (size_t) gridDim.x + blockIdx.x] = fv;
+        part_id[(size_t) t * (size_t) gridDim.x + blockIdx.x]  = fi;
+    }
+}
+
+__global__ void logits_argmax_t_final_kernel(const float * __restrict__ part_max, const int32_t * __restrict__ part_id,
+                                             int n_parts, int32_t * __restrict__ out_ids) {
+    const int t = (int) blockIdx.x;
+    if (threadIdx.x != 0u) { return; }
+    const float *   pm = part_max + (size_t) t * (size_t) n_parts;
+    const int32_t * pi = part_id  + (size_t) t * (size_t) n_parts;
+    float   fv = -3.402823466e+38f;
+    int32_t fi = 0x7fffffff;
+    for (int p = 0; p < n_parts; ++p) {
+        const float   rv = pm[p];
+        const int32_t ri = pi[p];
+        if (ri != 0x7fffffff && (fi == 0x7fffffff || rv > fv || (rv == fv && ri < fi))) {
+            fv = rv; fi = ri;
+        }
+    }
+    out_ids[t] = fi;
+}
 #endif
 
 template <int NT>
@@ -11604,8 +11768,8 @@ class cuda_backend final : public backend {
             } else {
                 w.logits = w.take(di_idx == 0 ? (size_t) kVerifyWindow * hp.n_vocab : 1u);
                 if (di_idx == 0) {
-                    w.part_max    = w.take(256);
-                    w.part_id     = w.take_i(256);
+                    w.part_max    = w.take(256 * kVerifyWindow);
+                    w.part_id     = w.take_i(256 * kVerifyWindow);
                     w.part_sum    = w.take_d(256);
                     w.mx_scalar   = w.take(1);
                     w.ptop_scalar = w.take(1);
@@ -14174,7 +14338,35 @@ class cuda_backend final : public backend {
                 const uint16_t * wb = reinterpret_cast<const uint16_t *>(w.d);
                 if (b == 1) {
                     launch_gemv(w, xb, yb, -1, &ws, reuse_q, st, relu2);
-                } else if (relu2) {
+                } else
+#if defined(MAYA_USE_HIP)
+                if (bf16_gemv_mode_ > 0 && !ws.integrated && b >= 2 && b <= 4 &&
+                    n_out >= 1024 && (n_in & 7) == 0 && (x_stride & 7) == 0) {
+                    const int b2 = grid_for(n_out, 16);
+                    if (bf16_gemv_mode_ == 2) {
+                        if (relu2) {
+                            if (b == 2)      { gemm_bf16_tile_2r_kernel<2, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            else if (b == 3) { gemm_bf16_tile_2r_kernel<3, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            else             { gemm_bf16_tile_2r_kernel<4, true, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                        } else {
+                            if (b == 2)      { gemm_bf16_tile_2r_kernel<2, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            else if (b == 3) { gemm_bf16_tile_2r_kernel<3, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            else             { gemm_bf16_tile_2r_kernel<4, false, true><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                        }
+                    } else {
+                        if (relu2) {
+                            if (b == 2)      { gemm_bf16_tile_2r_kernel<2, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            else if (b == 3) { gemm_bf16_tile_2r_kernel<3, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            else             { gemm_bf16_tile_2r_kernel<4, true, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                        } else {
+                            if (b == 2)      { gemm_bf16_tile_2r_kernel<2, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            else if (b == 3) { gemm_bf16_tile_2r_kernel<3, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                            else             { gemm_bf16_tile_2r_kernel<4, false, false><<<b2, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in); }
+                        }
+                    }
+                } else
+#endif
+                if (relu2) {
                     if (b == 2)      { gemm_bf16_tile_kernel<2, true><<<blocks, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in, 2); }
                     else if (b == 3) { gemm_bf16_tile_kernel<3, true><<<blocks, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in, 3); }
                     else if (b == 4) { gemm_bf16_tile_kernel<4, true><<<blocks, 256, 0, st>>>(wb, xb, x_stride, yb, y_stride, n_out, n_in, 4); }
@@ -18020,17 +18212,36 @@ class cuda_backend final : public backend {
             }
         } else if (lmode == logits_mode::all && T <= kVerifyWindow) {
             const int nv = (int) m_.hp.n_vocab;
-            launch_gemm(d.ws, output_, d.ws.hidden, (int) E_, d.ws.logits, nv, T, false, s0);
-            if (want_argmax) {
-                const int parts = std::min(256, std::max(1, (nv + 255) / 256));
-                for (int j = 0; j < T; ++j) {
-                    logits_max_part_kernel<<<parts, 256, 0, s0>>>(
-                        d.ws.logits + (size_t) j * nv, nv, d.ws.part_max, d.ws.part_id);
-                    logits_sumexp_part_kernel<<<1, 256, 0, s0>>>(
-                        d.ws.logits + (size_t) j * nv, 0, d.ws.part_max, d.ws.part_id, parts,
-                        d.ws.mx_scalar, d.ws.argmax_buf + j, d.ws.part_sum);
+            const int parts = std::min(256, std::max(1, (nv + 255) / 256));
+#if defined(MAYA_USE_HIP)
+            if (want_argmax && bf16_gemv_mode_ > 0 && !d.ws.integrated &&
+                output_.type == T_BF16 && T >= 2 && T <= 4 && (E_ & 7) == 0) {
+                const uint16_t * wb = reinterpret_cast<const uint16_t *>(output_.d);
+                if (bf16_gemv_mode_ == 2) {
+                    if (T == 2)      { gemm_bf16_output_argmax_t_kernel<2, true><<<parts, 256, 0, s0>>>(wb, d.ws.hidden, (int) E_, nv, (int) E_, d.ws.part_max, d.ws.part_id); }
+                    else if (T == 3) { gemm_bf16_output_argmax_t_kernel<3, true><<<parts, 256, 0, s0>>>(wb, d.ws.hidden, (int) E_, nv, (int) E_, d.ws.part_max, d.ws.part_id); }
+                    else             { gemm_bf16_output_argmax_t_kernel<4, true><<<parts, 256, 0, s0>>>(wb, d.ws.hidden, (int) E_, nv, (int) E_, d.ws.part_max, d.ws.part_id); }
+                } else {
+                    if (T == 2)      { gemm_bf16_output_argmax_t_kernel<2, false><<<parts, 256, 0, s0>>>(wb, d.ws.hidden, (int) E_, nv, (int) E_, d.ws.part_max, d.ws.part_id); }
+                    else if (T == 3) { gemm_bf16_output_argmax_t_kernel<3, false><<<parts, 256, 0, s0>>>(wb, d.ws.hidden, (int) E_, nv, (int) E_, d.ws.part_max, d.ws.part_id); }
+                    else             { gemm_bf16_output_argmax_t_kernel<4, false><<<parts, 256, 0, s0>>>(wb, d.ws.hidden, (int) E_, nv, (int) E_, d.ws.part_max, d.ws.part_id); }
                 }
+                logits_argmax_t_final_kernel<<<T, 1, 0, s0>>>(d.ws.part_max, d.ws.part_id, parts, d.ws.argmax_buf);
                 NCCK(cudaGetLastError());
+            } else
+#endif
+            {
+                launch_gemm(d.ws, output_, d.ws.hidden, (int) E_, d.ws.logits, nv, T, false, s0);
+                if (want_argmax) {
+                    for (int j = 0; j < T; ++j) {
+                        logits_max_part_kernel<<<parts, 256, 0, s0>>>(
+                            d.ws.logits + (size_t) j * nv, nv, d.ws.part_max, d.ws.part_id);
+                        logits_sumexp_part_kernel<<<1, 256, 0, s0>>>(
+                            d.ws.logits + (size_t) j * nv, 0, d.ws.part_max, d.ws.part_id, parts,
+                            d.ws.mx_scalar, d.ws.argmax_buf + j, d.ws.part_sum);
+                    }
+                    NCCK(cudaGetLastError());
+                }
             }
         }
     }
