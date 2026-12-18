@@ -1270,7 +1270,9 @@ def intel_gpus(drm=None) -> list:
             return found
     if not base.is_dir():
         return found
-    for card in sorted(p for p in base.iterdir() if re.fullmatch(r"card\d+", p.name)):
+    # (by PCI address, then card number: SYCL enumerates the cards in PCI order, and --gpus names its ordinals)
+    for card in sorted((p for p in base.iterdir() if re.fullmatch(r"card\d+", p.name)),
+                       key=lambda p: (str(p.resolve()), p.name)):
         dev = card / "device"
         try:
             if int((dev / "vendor").read_text().strip(), 16) != 0x8086:
