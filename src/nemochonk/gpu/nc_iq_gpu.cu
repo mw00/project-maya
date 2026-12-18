@@ -775,12 +775,12 @@ __global__ void moe_up_iq_grouped_wmma_kernel(const uint8_t * __restrict__ W,
             #pragma unroll
             for (int kk = 0; kk < 32; kk += 16) {
                 iq_hip_bf16v av, b0;
-                std::memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
-                std::memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
+                __builtin_memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
+                __builtin_memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
                 fc0 = iq_hip_wmma_bf16(av, b0, fc0);
                 if (has_c1) {
                     iq_hip_bf16v b1;
-                    std::memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
+                    __builtin_memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
                     fc1 = iq_hip_wmma_bf16(av, b1, fc1);
                 }
             }
@@ -895,12 +895,12 @@ __global__ void moe_down_slot_iq_grouped_wmma_kernel(const uint8_t * __restrict_
             #pragma unroll
             for (int kk = 0; kk < 32; kk += 16) {
                 iq_hip_bf16v av, b0;
-                std::memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
-                std::memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
+                __builtin_memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
+                __builtin_memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
                 fc0 = iq_hip_wmma_bf16(av, b0, fc0);
                 if (has_c1) {
                     iq_hip_bf16v b1;
-                    std::memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
+                    __builtin_memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
                     fc1 = iq_hip_wmma_bf16(av, b1, fc1);
                 }
             }
