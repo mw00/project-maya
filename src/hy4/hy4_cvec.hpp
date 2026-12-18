@@ -64,6 +64,11 @@ struct CvecFile {
             err = path + ": cannot read the file";
             return false;
         }
+        if (bytes.size() >= 4 &&
+            (std::memcmp(bytes.data(), "GGUF", 4) == 0 || std::memcmp(bytes.data(), "GGML", 4) == 0)) {
+            err = path + ": GGUF/GGML control vectors are not supported by Hy4; use its multi-point .bin direction file";
+            return false;
+        }
         int32_t h[4] = {0, 0, 0, 0};
         std::memcpy(h, bytes.data(), 16);
         if (h[0] <= 0 || h[1] <= 0 || h[2] <= 0 || h[3] <= 0) {

@@ -2824,6 +2824,7 @@ def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
+    args = models.ablate_args(cfg, args)   # (normalise legacy Hy4 --control-vector to the shared --ablate protocol)
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
     gl = gpu_list(cfg)
     if len(gl) > 1 and models.family(cfg) == "qwen4moe" and cfg.get("backend") not in ("metal", "intel"):
@@ -3695,6 +3696,8 @@ class Service:
             raise ValueError("cvec: true or false")
         if cvec is True and not self.cvec_loaded():
             raise ValueError("cvec: this model has no control vector loaded (start the engine with --control-vector)")
+        if getattr(self.template, "hy4", False) and ablate is not None and cvec is not None and ablate != cvec:
+            raise ValueError("ablate and cvec are the same control on Hy4: give only one, or the same value")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
         ignore = req.get("ignore_eos")
@@ -5786,12 +5789,50 @@ class Service:
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             sampling = {**defaults, **req_values}
         req_cvec = self._cvec_setting(req_values)
-        if req_cvec is not None:       # explicit request cvec/legacy wins over config, shared and the live button
+        ablate_loaded = (getattr(self.engine, "info", None) or {}).get("ablate") == 1
+        req_has_ablate = "ablate" in req_values
+        same_control = getattr(self.template, "hy4", False) and ablate_loaded and self.cvec_loaded()
+        if same_control:
+            # Hy4's shared `ablate` and legacy `cvec` are one switch: emit exactly one of the two keys.
+            if req_has_ablate:
+                sampling["ablate"] = bool(req_values["ablate"])
+                sampling.pop("cvec", None)
+                sampling.pop("experimental_speed_projection", None)
+            elif req_cvec is not None:
+                sampling["cvec"] = bool(req_cvec)
+                sampling.pop("ablate", None)
+                sampling.pop("experimental_speed_projection", None)
+            elif self.cvec_default_override is not None:
+                sampling["cvec"] = bool(self.cvec_default_override)
+                sampling.pop("ablate", None)
+                sampling.pop("experimental_speed_projection", None)
+            elif isinstance(defaults.get("ablate"), bool):
+                if defaults["ablate"]:
+                    sampling["ablate"] = True
+                else:
+                    sampling.pop("ablate", None)
+                sampling.pop("cvec", None)
+                sampling.pop("experimental_speed_projection", None)
+            else:
+                sampling.pop("ablate", None)
+                d = self.cvec_default_override
+                if d is None:
+                    d = self._cvec_setting(self.shared)
+                if d is None:
+                    d = self._cvec_setting(self.sampling_defaults)
+                if isinstance(d, bool):
+                    sampling["cvec"] = d
+                    sampling.pop("experimental_speed_projection", None)
+                elif not isinstance(sampling.get("cvec"), bool):
+                    sampling.pop("cvec", None)
+        elif req_cvec is not None:       # explicit request cvec/legacy wins over config, shared and the live button
             sampling["cvec"] = req_cvec
             sampling.pop("experimental_speed_projection", None)
-        elif not self.cvec_loaded():
+        elif not self.cvec_loaded() or (ablate_loaded and (req_has_ablate or sampling.get("ablate") is True)):
             # an engine without a control vector ignores the new `cvec` default; keep legacy projection defaults
             sampling.pop("cvec", None)
+            if ablate_loaded:
+                sampling.pop("experimental_speed_projection", None)
         else:
             d = self.cvec_default_override
             if d is None:
@@ -6421,6 +6462,10 @@ class Service:
                     pv = (sampling or {}).get("cvec")
                     if not isinstance(pv, bool):
                         pv = (sampling or {}).get("experimental_speed_projection")
+                    if not isinstance(pv, bool) and getattr(self.template, "hy4", False):
+                        av = (sampling or {}).get("ablate")
+                        if isinstance(av, bool):
+                            pv = av
                     if loaded and not isinstance(pv, bool):
                         pv = self.cvec_default_value()
                     row = {
@@ -9234,6 +9279,9 @@ def main() -> int:
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
             sampling_defaults = maya_quants.model_defaults(cfg)[0]
+        if models.family(cfg) == "hy4" and isinstance(cfg.get("ablate"), dict):
+            sampling_defaults.pop("cvec", None)
+            sampling_defaults.pop("experimental_speed_projection", None)
         if models.ablate_default(cfg):                  # (refusal ablation on by default: the Models page's switch)
             sampling_defaults = {**(sampling_defaults or {}), "ablate": True}
         if sampling_defaults:

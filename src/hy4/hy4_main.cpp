@@ -536,11 +536,11 @@ bool parse_gen(const std::string& line, Req& r, std::string* why = nullptr) {
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "rid") r.rid = std::atoi(v.c_str());   // (--parallel: the server tags GEN with rid=<id>)
-        else if (k == "cvec") {
+        else if (k == "cvec" || k == "ablate") {
             if (v == "0") r.cvec = 0;
             else if (v == "1") r.cvec = 1;
             else {
-                if (why) *why = "cvec must be 0 or 1";
+                if (why) *why = "cvec/ablate must be 0 or 1";
                 return false;
             }
         }
@@ -1767,6 +1767,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     if (m.cvec_loaded()) {
         std::printf("INFO cvec=1\n");
         std::printf("INFO cvec_default=%d\n", m.cvec_default() ? 1 : 0);
+        std::printf("INFO ablate=1\n");
+        std::printf("INFO ablate_default=%d\n", m.cvec_default() ? 1 : 0);
     }
     Slots slots(m);
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
@@ -2312,6 +2314,8 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     if (m.cvec_loaded()) {
         std::printf("INFO cvec=1\n");
         std::printf("INFO cvec_default=%d\n", m.cvec_default() ? 1 : 0);
+        std::printf("INFO ablate=1\n");
+        std::printf("INFO ablate_default=%d\n", m.cvec_default() ? 1 : 0);
     }
     std::printf("INFO parallel=%d: %d independent conversations, token-level rotation\n", N, N);
     if (hot_multi)
@@ -3645,37 +3649,43 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--pack") o.pack = next();
-        else if (a == "--control-vector" || a == "--cvec") {
+        else if (a == "--control-vector" || a == "--cvec" || a == "--ablate") {
             if (cvec_file_set) {
-                std::fprintf(stderr, "--control-vector/--cvec: only one vector file is supported\n");
+                std::fprintf(stderr, "--control-vector/--cvec/--ablate: only one vector file is supported\n");
                 return 2;
             }
             o.control_vector = next();
             if (o.control_vector.empty()) {
-                std::fprintf(stderr, "--control-vector/--cvec: a non-empty file path is required\n");
+                std::fprintf(stderr, "--control-vector/--cvec/--ablate: a non-empty file path is required\n");
                 return 2;
             }
             cvec_file_set = true;
         }
-        else if (a == "--cvec-scale") {
+        else if (a == "--cvec-scale" || a == "--ablate-scale") {
             const std::string v = next();
             char* end = nullptr;
             const double d = std::strtod(v.c_str(), &end);
             if (!end || *end != '\0' || !std::isfinite(d) || !(d > 0.0) ||
                 d > (double) std::numeric_limits<float>::max()) {
-                std::fprintf(stderr, "--cvec-scale: finite value > 0 expected\n");
+                std::fprintf(stderr, "--cvec-scale/--ablate-scale: finite value > 0 expected\n");
                 return 2;
             }
             o.cvec_scale = (float) d;
             cvec_scale_set = true;
         }
-        else if (a == "--cvec-default") {
+        else if (a == "--cvec-default" || a == "--ablate-default") {
             const std::string v = next();
-            if (v != "0" && v != "1") {
-                std::fprintf(stderr, "--cvec-default: expected 0 or 1\n");
+            if (v != "0" && v != "1" && v != "on" && v != "off") {
+                std::fprintf(stderr, "--cvec-default/--ablate-default: expected 0, 1, on or off\n");
                 return 2;
             }
-            o.cvec_default = v == "1" ? 1 : 0;
+            o.cvec_default = (v == "1" || v == "on") ? 1 : 0;
+        }
+        else if (a == "--ablate-layer") {
+            (void) next();
+            std::fprintf(stderr, "--ablate-layer: not supported for Hy4 (its direction file is multi-point: all layers); "
+                         "remove --ablate-layer\n");
+            return 2;
         }
         else if (a == "--ids") ids_arg = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
@@ -3790,7 +3800,7 @@ int main(int argc, char** argv) {
         }
     }
     if (cvec_scale_set && !cvec_file_set) {
-        std::fprintf(stderr, "--cvec-scale requires --control-vector/--cvec FILE\n");
+        std::fprintf(stderr, "--cvec-scale/--ablate-scale requires --control-vector/--cvec/--ablate FILE\n");
         return 2;
     }
     if (o.pack.empty()) {
@@ -3818,7 +3828,8 @@ int main(int argc, char** argv) {
         static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
                                       "--trace", "--images", "--kld-save", "--profile-out", "--parallel",
-                                      "--control-vector", "--cvec", "--cvec-scale", "--cvec-default"};
+                                      "--control-vector", "--cvec", "--cvec-scale", "--cvec-default",
+                                      "--ablate", "--ablate-default", "--ablate-scale", "--ablate-layer"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {

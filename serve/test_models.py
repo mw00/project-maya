@@ -612,6 +612,32 @@ class Settings(unittest.TestCase):
         self.assertTrue({"fits_trunk", "resident", "vram_pct", "ssd_gib"} <= set(fit))   # (what the page's note reads)
         self.assertEqual(sorted(m["ling_fit"]), ["f16", "q8"])
 
+    def test_hy4_ablate_uses_shared_protocol(self):
+        d = self.d / "hy4-ablate"
+        d.mkdir()
+        f = d / "hy4-refusal.bin"
+        f.write_bytes(b"x")
+        cfg = {"exe": "/b/maya-hy4",
+               "args": ["--pack", "/p", "--control-vector", str(f), "--cvec-default", "0", "--cvec-scale", "1.5"],
+               "installer": {"family": "hy4"}}
+        self.assertEqual(M.ablate_choice(cfg), {"available": True, "why": ""})
+        args = M.ablate_args(cfg, list(cfg["args"]))
+        self.assertEqual(M.flag(args, "--ablate"), str(f))
+        self.assertEqual(M.flag(args, "--ablate-default"), "off")
+        self.assertEqual(M.flag(args, "--ablate-scale"), "1.5")
+        for old_flag in ("--control-vector", "--cvec-default", "--cvec-scale"):
+            self.assertNotIn(old_flag, args)
+        none = {"exe": "/b/maya-hy4", "args": ["--pack", "/p"], "installer": {"family": "hy4"}}
+        self.assertFalse(M.ablate_choice(none)["available"])
+        legacy = M.read(hy4_cfg(self.d, name="maya-hy4-legacy-ablate.json"))
+        legacy["args"] = list(legacy["args"]) + ["--control-vector", str(f)]
+        legacy["sampling"] = {"cvec": True}
+        self.assertTrue(M.ablate_default(legacy))       # (old engine default: loaded vector and no flag)
+        off = M.apply(legacy, {"ablate": False})
+        self.assertFalse(M.ablate_default(off))
+        self.assertNotIn("cvec", off.get("sampling") or {})
+        self.assertEqual(M.flag(M.ablate_args(legacy, list(legacy["args"])), "--ablate"), str(f))
+
     def test_hy4_read_and_written_with_its_own_flags(self):
         cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": i, "name": "V100", "vram_gb": 16.0}
                                                                    for i in range(4)])
@@ -624,7 +650,8 @@ class Settings(unittest.TestCase):
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
                                               "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto", "parallel": 1})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False, "parallel": list(range(1, 9)),
-                                          "ablate": {"available": False, "why": "not available for this model"}})
+                                          "ablate": {"available": False,
+                                                     "why": "no refusal direction file for this model (its repo ships none yet)"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
         before = list(cfg["args"])
         self.assertEqual(M.apply(cfg, {})["args"], before)                      # (a save that changes nothing)
@@ -667,7 +694,7 @@ class Settings(unittest.TestCase):
                                 ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),
-                                ("ablate", True, "Refusal ablation: not available for this model")):
+                                ("ablate", True, "Refusal ablation: no refusal direction file for this model")):
             with self.assertRaisesRegex(ValueError, why):
                 M.apply(cfg, {key: value})
         for key in ("mmap", "reserve_mib", "expert_cache", "dspark_conf", "cache_gb"):

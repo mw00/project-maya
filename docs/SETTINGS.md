@@ -3179,6 +3179,26 @@ status card, live, no restart) toggles the server's current default for subseque
 that set `cvec` are unchanged. The switch is runtime-only: it starts again at the config/engine default on a server or
 engine restart (`--cvec-default`, then `sampling.cvec`/shared defaults if set).
 
+For the shared refusal-direction protocol, `--ablate FILE` is an alias of `--control-vector FILE`,
+`--ablate-scale` of `--cvec-scale`, and `--ablate-default on|off` of `--cvec-default 1|0`; requests may use
+`"ablate": true|false` as the same control as `"cvec"` (the server emits one key and refuses a conflicting pair).
+Hy4's direction file remains its multi-point `.bin`, not a GGUF control vector; `--ablate-layer` is rejected because
+all points are always projected. The engine reports both `INFO cvec=1` and `INFO ablate=1` when a direction is loaded.
+
+### Hy4-Flash: host-backed helper split (`HY4_SPLIT_HELPER` + `HY4_HS_HOST`)
+
+With `HY4_SPLIT_HELPER=1`, the official Lead+Peer helper split runs dense/KV/head on the lead GPU and routed experts on
+the peer GPU. `HY4_HS_HOST=1` lets a peer whose VRAM cannot hold every cold expert keep a bounded number of cold-expert
+VRAM slots per layer (reported in `INFO helper split host:`) and keep the full cold-expert set in one pinned host copy,
+fetched on demand with the same `fetch_resolve`/`fetch_copy` path as `--gpu-fetch gpu`; token windows fetch misses into
+the slot cache, prompt chunks copy used misses into the staging slots (the first pass overlaps the slot experts' compute).
+`HY4_HS_HELPER_SCRATCH=1` gives the peer helper only the expert-path scratch on its GPU and refunds the rest of its
+scratch budget to cold-expert VRAM slots (default off). `HY4_HS_PROMPT_PREFETCH=0` disables the prompt first-pass
+overlap; default on. `HY4_HS_PP_BIG=1` lets the half-chunk ping-pong prompt path run when half a prompt chunk exceeds
+`HY4_ATTN_SUB`/`ta()`: attention and dense FFN then run in `ta()` sub-chunks, and host-backed helper prompt fetches use
+`hs_peer_prompt_experts`; default off. The default without `HY4_HS_HOST` is the unchanged all-in-VRAM helper split; the
+legacy `--peer` path remains available as a separate mode when configured.
+
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
 Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model):

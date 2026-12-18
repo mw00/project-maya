@@ -550,10 +550,11 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 # ------------------------------------------------------------------ refusal ablation (an optional direction file)
 # The engines that project a direction out per request (GEN ablate=1; loaded with --ablate FILE --ablate-default off):
 # maya-ds4, maya-mm3, maya-ik2 (Inkling-2-Mini), the `maya` engine's GLM models (GLM-5.3-Flash, GLM-5.3; not on the
-# Mac engine) and maya-qwen4moe (Qwen4-35B-A3B).  Qwen (CYBER-FROST) has none; without a direction file the dashboard
-# shows no switch.  maya-qwen4moe projects on each of its backends - the CPU, CUDA, HIP and SYCL (a config's "intel");
-# a backend outside that list is offered neither the switch nor the flags (the engine would refuse --ablate there).
-ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe")
+# Mac engine), maya-qwen4moe (Qwen4-35B-A3B) and maya-hy4 (Hy4-flash: its multi-point .bin direction file, not a GGUF
+# control vector).  Qwen (CYBER-FROST) has none; without a direction file the dashboard shows no switch.  maya-qwen4moe
+# projects on each of its backends - the CPU, CUDA, HIP and SYCL (a config's "intel"); a backend outside that list is
+# offered neither the switch nor the flags (the engine would refuse --ablate there).
+ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe", "hy4")
 # and the backends it projects on (a config's "backend"; Intel Arc's is "intel", its engine flag --backend sycl)
 QWEN4MOE_ABLATE_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
@@ -565,9 +566,17 @@ ABLATE_SUFFIX = "-refusal-direction.gguf"
 def ablate_file(cfg: dict) -> Path | None:
     """The config's direction file (cfg["ablate"]["file"], else an --ablate FILE in its args) when it is on disk."""
     a = cfg.get("ablate") if isinstance(cfg.get("ablate"), dict) else {}
-    f = a.get("file") or flag(cfg.get("args") or [], "--ablate")
-    p = Path(str(f)).expanduser() if f else None
-    return p if p is not None and p.is_file() else None
+    args = cfg.get("args") or []
+    cands = [a.get("file"), flag(args, "--ablate")]
+    if family(cfg) == "hy4":
+        cands += [flag(args, "--control-vector"), flag(args, "--cvec")]
+    for f in cands:
+        if not f:
+            continue
+        p = Path(str(f)).expanduser()
+        if p.is_file():
+            return p
+    return None
 
 
 def ablate_choice(cfg: dict) -> dict:
@@ -580,6 +589,15 @@ def ablate_choice(cfg: dict) -> dict:
         return {"available": False, "why": why}
     if ablate_file(cfg) is None:
         return {"available": False, "why": "no refusal direction file for this model (its repo ships none yet)"}
+    if fam == "hy4":
+        p = ablate_file(cfg)
+        try:
+            with open(p, "rb") as fh:
+                magic = fh.read(4)
+        except OSError:
+            magic = b""
+        if p is not None and (p.suffix.lower() == ".gguf" or magic in (b"GGUF", b"GGML")):
+            return {"available": False, "why": "Hy4 needs a multi-point .bin direction file, not a GGUF control vector"}
     if fam == "minimax" and (_int(flag(cfg.get("args") or [], "--tp"), 0) or 0) > 0:
         return {"available": False, "why": "not with the tensor-parallel split (Tensor parallel: 0 offers it)"}
     return {"available": True, "why": ""}
@@ -587,25 +605,49 @@ def ablate_choice(cfg: dict) -> dict:
 
 def ablate_default(cfg: dict) -> bool:
     """The Models page's default for requests that leave `ablate` out: cfg["ablate"]["default"] (off unless set), or
-    the config's sampling.ablate."""
+    the config's sampling.ablate.  Legacy Hy4 configs (before the shared ablate flags) kept the old engine default
+    `on` when a control vector loaded and no --cvec-default/--ablate-default flag was given."""
     a = cfg.get("ablate") if isinstance(cfg.get("ablate"), dict) else {}
-    return a.get("default") is True or (cfg.get("sampling") or {}).get("ablate") is True
+    if a.get("default") is True or (cfg.get("sampling") or {}).get("ablate") is True:
+        return True
+    if family(cfg) == "hy4":
+        if isinstance(cfg.get("ablate"), dict):
+            return a.get("default") is True
+        sc = cfg.get("sampling") or {}
+        v = sc.get("cvec", sc.get("experimental_speed_projection"))
+        if isinstance(v, bool):
+            return v
+        args = cfg.get("args") or []
+        d = flag(args, "--ablate-default") or flag(args, "--cvec-default")
+        if d is not None:
+            return str(d).strip().lower() in ("1", "on", "true") and bool(ablate_choice(cfg).get("available"))
+        return bool(ablate_choice(cfg).get("available"))
+    return False
 
 
 def ablate_args(cfg: dict, args: list) -> list:
     """args with the direction loaded, off by default (--ablate FILE --ablate-default off), where it can be; without
     a direction file (or on an engine without the projection) none of the three flags - the command as before."""
-    for f in ("--ablate", "--ablate-default", "--ablate-layer", "--ablate-scale"):
-        args = drop_flag(args, f)
+    fam = family(cfg)
     p = ablate_file(cfg)
-    if p is None or family(cfg) not in ABLATE_FAMILIES or (family(cfg) == "glm" and cfg.get("backend") == "metal") or (
-            family(cfg) == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS):
+    hy4_scale = None
+    if fam == "hy4":
+        hy4_scale = flag(args, "--ablate-scale") or flag(args, "--cvec-scale")
+        for f in ("--ablate", "--ablate-default", "--ablate-layer", "--ablate-scale",
+                  "--control-vector", "--cvec", "--cvec-scale", "--cvec-default"):
+            args = drop_flag(args, f)
+    else:
+        for f in ("--ablate", "--ablate-default", "--ablate-layer", "--ablate-scale"):
+            args = drop_flag(args, f)
+    if p is None or fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal") or (
+            fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS):
         return args
     a = cfg.get("ablate") if isinstance(cfg.get("ablate"), dict) else {}
     args = set_flag(args, "--ablate", str(p))
     args = set_flag(args, "--ablate-default", "off")
-    if a.get("scale") is not None:   # (the file's own maya.ablate.scale otherwise)
-        args = set_flag(args, "--ablate-scale", a["scale"])
+    scale = a.get("scale") if a.get("scale") is not None else (hy4_scale if fam == "hy4" else None)
+    if scale is not None:   # (the file's own maya.ablate.scale otherwise)
+        args = set_flag(args, "--ablate-scale", scale)
     return args
 
 
@@ -866,6 +908,15 @@ def apply(cfg: dict, settings: dict) -> dict:
         raise ValueError("Refusal ablation: on or off")
     if s["ablate"] and settings.get("ablate") is True and not can["ablate"]["available"]:
         raise ValueError("Refusal ablation: " + can["ablate"]["why"])
+    if fam == "hy4" and (settings.get("ablate") is not None or isinstance(out.get("ablate"), dict)):
+        p = ablate_file(cfg)
+        if p is not None:
+            ab = dict(out.get("ablate") or {})
+            ab["file"] = str(p)
+            out["ablate"] = ab
+    if fam == "hy4" and settings.get("ablate") is not None and isinstance(out.get("sampling"), dict):
+        out["sampling"].pop("cvec", None)
+        out["sampling"].pop("experimental_speed_projection", None)
     if isinstance(out.get("ablate"), dict):
         if s["ablate"]:
             out["ablate"]["default"] = True
