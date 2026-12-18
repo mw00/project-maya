@@ -3387,6 +3387,7 @@ static int glm_pack_generate(const Options& o) {
             int32_t last = -1, forced_unused = -1;
             bool interrupted = false;
             int64_t n_spec = 0;
+            maya::core::glmng::set_history(&model, g.prompt, g.emitted);   // MAYA_GLM_NGRAM_MULTI's lookup history
             const bool ok = model.decode_spec_pipe(g.sp, g.max_new - g.produced, [&](int tok) {
                 forced_unused = -1;   // a force handed over is consumed by the token that comes next
                 last = tok;

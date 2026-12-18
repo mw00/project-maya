@@ -31,6 +31,7 @@
 #include "glm_dsa_fast.hpp"   // glm-dsa L1-4: the block's cache rows through its mixer
 #include "glm_fast_state.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/core/glm_ngram_draft.hpp"   // MAYA_GLM_NGRAM_MULTI: the pipelined window's lookup drafts
 #include "maya/core/glm_verify_commit.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/sampler.hpp"
@@ -880,6 +881,29 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
     if (!emit(y) || produced >= max_new || pos_ + 1 >= max_ctx_) return true;
     TL->mtp_hx_pos_ = pos_ - 1;   // the prompt's last forward left position pos_ - 1's trunk hidden state in head_x
     mtp_same_ = 0;   // (a request's first rounds carry its prompt's tier work: not measured)
+    // MAYA_GLM_NGRAM_MULTI=<max drafts> (1..8; off unset / 0): prompt-lookup drafts for the window.  The matcher holds the
+    // request's prompt and every confirmed token (the scheduler registered them: set_history); when the confirmed suffix
+    // occurred earlier with MAYA_GLM_NGRAM_MIN (3) tokens of agreement and its continuation starts with the NextN
+    // chain's first draft, the continuation (up to that many tokens) replaces the chain's later drafts and may be longer
+    // than the chain.  The chain still runs (its first step writes the NextN cache row).  The window verifies the tokens
+    // as before, so a wrong lookup costs only the experts its positions routed.
+    static const int ng_cap = [] {
+        const char* v = getenv("MAYA_GLM_NGRAM_MULTI");
+        return v != nullptr ? std::max(0, std::min(8, std::atoi(v))) : 0;
+    }();
+    const bool ng_on = ng_cap > 0 && n_cap > 0;
+    glmng::NgramMatcher ng_m = [&] {
+        glmng::NgramConfig c = glmng::ngram_config_env();
+        c.n_max = std::max(1, ng_cap);
+        return glmng::NgramMatcher(c);
+    }();
+    uint64_t ng_try = 0, ng_hit = 0, ng_extra = 0, ng_hist = 0, ng_found = 0;
+    if (ng_on) {
+        const std::vector<int32_t> hist = glmng::take_history(this);
+        ng_hist = hist.size();
+        if (!hist.empty()) ng_m.append(hist.data(), hist.size());
+        ng_m.append(y);
+    }
     static const double acc_keep = [] {
         const char* v = getenv("MAYA_GLM_MTP_ACC_WINDOW");
         const double w = v != nullptr ? std::max(8.0, std::atof(v)) : 128.0;
@@ -913,6 +937,7 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
         // ---- the drafts: the NextN block's chain on the block part's stream (the last part's crew worker is held
         // while we draft here, and the earlier parts run t = 0..i in parallel as each draft is pushed)
         int nd = 0;
+        int n_eff = 0;   // the window's drafts (the chain's, or the lookup's when it is longer)
         {
             int n = mtp_choose(n_cap);
             n = (int) std::min<int64_t>(n, max_new - produced - 1);
@@ -938,7 +963,28 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
                         // (a draft that is no token id: the token before it in its place - glmfast::draft_id, #860)
                         winv[(size_t) i + 1] = glmfast::draft_id(FT->mtp_tok_h[i], i == 0 ? y : winv[(size_t) i],
                                                                  g.n_vocab, "glm spec pipe");
-                        if (!batched_win) ok = win_pipe_push(winv[(size_t) i + 1], err);
+                        if (!batched_win && !ng_on) ok = win_pipe_push(winv[(size_t) i + 1], err);
+                    }
+                    n_eff = n;
+                    if (ok && ng_on) {
+                        // the lookup's continuation, when it starts where the chain's first draft does
+                        int32_t prop[glmng::kMaxDraft];
+                        int lim = std::min<int64_t>(ng_cap, (int64_t) n_cap);
+                        lim = (int) std::min<int64_t>(lim, max_new - produced - 1);
+                        lim = (int) std::min<int64_t>(lim, max_ctx_ - 1 - N);
+                        const int L = n > 0 && lim > 0 ? ng_m.propose(prop, lim) : 0;
+                        ++ng_try;
+                        if (L > 0) {
+                            ++ng_found;
+                            if (prop[0] == winv[1]) {
+                                ++ng_hit;
+                                for (int i = 1; i < L; ++i) winv[(size_t) i + 1] = prop[i];
+                                if (L > n) ng_extra += (uint64_t) (L - n);
+                                n_eff = std::max(n, L);
+                            }
+                        }
+                        if (!batched_win)
+                            for (int i = 0; i < n_eff && ok; ++i) ok = win_pipe_push(winv[(size_t) i + 1], err);
                     }
                 } else {
                     int32_t tok = y;
@@ -957,12 +1003,36 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
                             break;
                         }
                     }
+                    n_eff = n;
+                    if (ok && ng_on) {
+                        // the lookup's continuation, when it agrees with every draft the steps made: its tokens beyond them
+                        // join the window (drafts the NextN steps never made)
+                        int32_t prop[glmng::kMaxDraft];
+                        int lim = (int) std::min<int64_t>(ng_cap, max_new - produced - 1);
+                        lim = (int) std::min<int64_t>(lim, max_ctx_ - 1 - N);
+                        const int L = lim > 0 ? ng_m.propose(prop, lim) : 0;
+                        ++ng_try;
+                        if (L > 0) ++ng_found;
+                        if (L > n) {
+                            bool same = true;
+                            for (int i = 0; i < n; ++i) same = same && prop[i] == winv[(size_t) i + 1];
+                            if (same) {
+                                ++ng_hit;
+                                for (int i = n; i < L && ok; ++i) {
+                                    winv[(size_t) i + 1] = prop[i];
+                                    if (!batched_win) ok = win_pipe_push(prop[i], err);
+                                }
+                                ng_extra += (uint64_t) (L - n);
+                                n_eff = L;
+                            }
+                        }
+                    }
                 }
                 if (!ok) {
                     if (!batched_win) (void) win_pipe_push(-1, err);
                     break;
                 }
-                nd = n;
+                nd = n_eff;
                 TL->mtp_hx_pos_ = -1;   // (head_x holds the block's own hidden state once the steps ran)
             }
         }
@@ -1024,6 +1094,10 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
         const bool more = vc.more;
         const int keep = vc.keep;
         const int32_t y2 = vc.y2;
+        if (ng_on && more) {   // the confirmed tokens: the accepted drafts and the pick that follows (the next anchor)
+            for (int t = 0; t < acc; ++t) ng_m.append(out[(size_t) t]);
+            ng_m.append(y2);
+        }
         // ---- the commit: the kept rows' recurrent states restored/replayed per part; wait for the crew threads to
         // finish enqueueing their commit work before touching the block part's stream below
         if (!window_commit(keep, err, commit_wait || !more)) { ok = false; break; }
@@ -1096,6 +1170,10 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
         if (ok) glmfast::argmax_nonfinite_note(TL->dev_, "glm spec pipe");   // (the drafts' picks; said once)
         cudaSetDevice(dev_);
     }
+    if (ng_on && rounds > 0)
+        std::fprintf(stderr, "glm ngram multi: history %llu tokens, %lld rounds, matches %llu, lookups %llu, agreeing with the chain %llu (%llu tokens beyond the chain), %.2f drafts, %.2f accepted a round\n",
+                     (unsigned long long) ng_hist, (long long) rounds, (unsigned long long) ng_found, (unsigned long long) ng_try, (unsigned long long) ng_hit,
+                     (unsigned long long) ng_extra, (double) drafted / (double) rounds, (double) accepted / (double) rounds);
     if (rounds > 0 && trace)
         std::fprintf(stderr, "glm spec pipe: %lld rounds, %.2f drafts, %.2f accepted a round\n",
                      (long long) rounds, (double) drafted / (double) rounds, (double) accepted / (double) rounds);

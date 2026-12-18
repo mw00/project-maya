@@ -189,8 +189,13 @@ void NgramSession::verdict(int32_t draft, int32_t truth) {
     if (!mtp_.empty()) mtp_.pop_front();
 }
 
+// MAYA_GLM_NGRAM_MULTI (the pipelined window's lookup drafts, glm_mtp.cu) takes the same history
+static bool history_wanted() {
+    return ngram_config_env().on || maya::glmenv::env_int("MAYA_GLM_NGRAM_MULTI", 0) > 0;
+}
+
 void set_history(const void* model, const std::vector<int32_t>& tokens) {
-    if (!ngram_config_env().on) return;   // off (every default run, Flash too): nothing kept, nothing copied
+    if (!history_wanted()) return;   // off (every default run, Flash too): nothing kept, nothing copied
     std::lock_guard<std::mutex> lk(g_mu);
     if (tokens.empty())
         registry().erase(model);
@@ -199,7 +204,7 @@ void set_history(const void* model, const std::vector<int32_t>& tokens) {
 }
 
 void set_history(const void* model, const std::vector<int32_t>& prompt, const std::vector<int32_t>& emitted) {
-    if (!ngram_config_env().on) return;   // off (every default run, Flash too): nothing kept, nothing copied
+    if (!history_wanted()) return;   // off (every default run, Flash too): nothing kept, nothing copied
     std::vector<int32_t> h;
     h.reserve(prompt.size() + emitted.size());
     h.insert(h.end(), prompt.begin(), prompt.end());
