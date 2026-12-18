@@ -86,13 +86,19 @@ struct backend_memory {
     uint64_t restore_points = 0; // every restore point held
     uint64_t vram_used     = 0;
     uint64_t ram_used      = 0;
+    uint64_t experts_vram_bytes = 0;  // routed-expert bytes in VRAM (for STAT vram_gb)
+    uint64_t experts_ram_bytes  = 0;  // routed-expert bytes in RAM (for STAT ram_gb)
+    uint64_t experts_ssd_bytes  = 0;  // routed-expert bytes on SSD only (for STAT disk_gb)
 };
 
 // Counters since the backend was made, for the DONE line (fields 9-10) and STAT. Read before and after a request.
 struct backend_counters {
-    uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
-    uint64_t expert_lookups = 0;  // expert-cache lookups
-    uint64_t inputs         = 0;  // inputs run through the trunk
+    uint64_t expert_hits     = 0;  // routed-expert VRAM hits
+    uint64_t expert_lookups  = 0;  // total routed-expert lookups
+    uint64_t expert_ram_hits = 0;  // routed experts served from RAM (CPU lane or PCIe)
+    uint64_t expert_ssd_hits = 0;  // routed experts staged from SSD/file
+    uint64_t expert_promos   = 0;  // routed experts promoted into VRAM
+    uint64_t inputs          = 0;  // inputs run through the trunk
 };
 
 enum class logits_mode : uint8_t {
