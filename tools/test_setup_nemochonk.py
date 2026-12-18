@@ -229,7 +229,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         win_root = Path("/mnt/c/Maya-data/models")
         win_dir = win_root / maya.NEMOCHONK
         with (mock.patch.object(maya.S, "is_wsl", return_value=True),
-              mock.patch.object(maya.S, "wsl_windows_drive", side_effect=lambda p: str(p).startswith("/mnt/")),
+              mock.patch.object(maya.S, "wsl_windows_drive", side_effect=lambda p: p.as_posix().startswith("/mnt/")),
               mock.patch.object(maya.S, "wsl_host_ram_gb", return_value=64.0),
               mock.patch.object(maya, "mem_gb", return_value=(31.0, 28.0)),
               mock.patch.object(maya, "_nemochonk_wsl_free_gb", return_value=120.0),
@@ -248,7 +248,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         win_root = Path("/mnt/c/Maya-data/models")
         win_dir = win_root / maya.NEMOCHONK
         with (mock.patch.object(maya.S, "is_wsl", return_value=True),
-              mock.patch.object(maya.S, "wsl_windows_drive", side_effect=lambda p: str(p).startswith("/mnt/")),
+              mock.patch.object(maya.S, "wsl_windows_drive", side_effect=lambda p: p.as_posix().startswith("/mnt/")),
               mock.patch.object(maya.S, "wsl_host_ram_gb", return_value=64.0),
               mock.patch.object(maya, "mem_gb", return_value=(56.0, 52.0)),
               mock.patch.object(maya, "_nemochonk_wsl_free_gb", return_value=20.0),
@@ -308,6 +308,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
              mock.patch.object(maya, "find_nvcc", return_value=("/usr/local/cuda/bin/nvcc", (12, 8))), \
              mock.patch.object(maya, "mem_gb", return_value=(64.0, 50.0)), \
              mock.patch.object(maya, "WIN", False), \
+             mock.patch.object(maya, "LINUX", True), \
              mock.patch.object(maya.shutil, "which", return_value="/usr/bin/g++"), \
              mock.patch.object(maya.S, "out", return_value="g++ 13.3"), \
              mock.patch.object(maya, "pick_cmake", return_value="/usr/bin/cmake"), \
