@@ -2000,19 +2000,25 @@ __global__ void wide_read_rmsnorm_kernel(const float * __restrict__ streams, con
     const float f0 = factors[0];
     const float f1 = n_streams > 1 ? factors[1] : 0.0f;
     const float f2 = n_streams > 2 ? factors[2] : 0.0f;
+    const float f3 = n_streams > 3 ? factors[3] : 0.0f;
     float sum = 0.0f;
-    if ((n_embd & 3) == 0 && n_streams == 3) {
+    if ((n_embd & 3) == 0 && (n_streams == 3 || n_streams == 4)) {
         const int n4 = n_embd >> 2;
         const float4 * s0 = reinterpret_cast<const float4 *>(st);
         const float4 * s1 = reinterpret_cast<const float4 *>(st + n_embd);
         const float4 * s2 = reinterpret_cast<const float4 *>(st + 2 * n_embd);
+        const float4 * s3 = n_streams == 4 ? reinterpret_cast<const float4 *>(st + 3 * n_embd) : s0;
         float4 * sh4 = reinterpret_cast<float4 *>(sh_acc);
         for (int i = tid; i < n4; i += (int) blockDim.x) {
             const float4 a = s0[i], b = s1[i], c = s2[i];
-            const float4 r = make_float4(f0 * a.x + f1 * b.x + f2 * c.x,
-                                         f0 * a.y + f1 * b.y + f2 * c.y,
-                                         f0 * a.z + f1 * b.z + f2 * c.z,
-                                         f0 * a.w + f1 * b.w + f2 * c.w);
+            float4 r = make_float4(f0 * a.x + f1 * b.x + f2 * c.x,
+                                   f0 * a.y + f1 * b.y + f2 * c.y,
+                                   f0 * a.z + f1 * b.z + f2 * c.z,
+                                   f0 * a.w + f1 * b.w + f2 * c.w);
+            if (n_streams == 4) {
+                const float4 d = s3[i];
+                r.x += f3 * d.x; r.y += f3 * d.y; r.z += f3 * d.z; r.w += f3 * d.w;
+            }
             sh4[i] = r;
             sum += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
         }
@@ -2036,6 +2042,67 @@ __global__ void wide_read_rmsnorm_kernel(const float * __restrict__ streams, con
     const float scale = rsqrtf(nc_block_sum(sum, red) / (float) n_embd + eps);
     for (int i = tid; i < n_embd; i += (int) blockDim.x) {
         yr[i] = (sh_acc[i] * scale) * norm[i];
+    }
+}
+
+// Fused dual wide_read + RMSNorm (attn + moe shortcut): reads w.streams once instead of twice (-28 launches/tok).
+__global__ void wide_read_rmsnorm2_kernel(const float * __restrict__ streams,
+                                          const float * __restrict__ fac0, const float * __restrict__ norm0,
+                                          float * __restrict__ out0,
+                                          const float * __restrict__ fac1, const float * __restrict__ norm1,
+                                          float * __restrict__ out1,
+                                          int n_embd, int n_streams, float eps) {
+    extern __shared__ float sh_acc[];
+    __shared__ float red0[8];
+    __shared__ float red1[8];
+    const int t   = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float * st = streams + (size_t) t * n_streams * n_embd;
+    float * y0 = out0 + (size_t) t * n_embd;
+    float * y1 = out1 + (size_t) t * n_embd;
+    float * sh0 = sh_acc;
+    float * sh1 = sh_acc + n_embd;
+    const int n4 = n_embd >> 2;
+    const float4 * s0 = reinterpret_cast<const float4 *>(st);
+    const float4 * s1 = reinterpret_cast<const float4 *>(st + n_embd);
+    const float4 * s2 = reinterpret_cast<const float4 *>(st + 2 * n_embd);
+    const float4 * s3 = n_streams == 4 ? reinterpret_cast<const float4 *>(st + 3 * n_embd) : s0;
+    const float a0 = fac0[0], a1 = fac0[1], a2 = fac0[2], a3 = n_streams == 4 ? fac0[3] : 0.0f;
+    const float b0 = fac1[0], b1 = fac1[1], b2 = fac1[2], b3 = n_streams == 4 ? fac1[3] : 0.0f;
+    float4 * sh0_4 = reinterpret_cast<float4 *>(sh0);
+    float4 * sh1_4 = reinterpret_cast<float4 *>(sh1);
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int i = tid; i < n4; i += (int) blockDim.x) {
+        const float4 v0 = s0[i], v1 = s1[i], v2 = s2[i];
+        float4 r0 = make_float4(a0 * v0.x + a1 * v1.x + a2 * v2.x,
+                                a0 * v0.y + a1 * v1.y + a2 * v2.y,
+                                a0 * v0.z + a1 * v1.z + a2 * v2.z,
+                                a0 * v0.w + a1 * v1.w + a2 * v2.w);
+        float4 r1 = make_float4(b0 * v0.x + b1 * v1.x + b2 * v2.x,
+                                b0 * v0.y + b1 * v1.y + b2 * v2.y,
+                                b0 * v0.z + b1 * v1.z + b2 * v2.z,
+                                b0 * v0.w + b1 * v1.w + b2 * v2.w);
+        if (n_streams == 4) {
+            const float4 v3 = s3[i];
+            r0.x += a3 * v3.x; r0.y += a3 * v3.y; r0.z += a3 * v3.z; r0.w += a3 * v3.w;
+            r1.x += b3 * v3.x; r1.y += b3 * v3.y; r1.z += b3 * v3.z; r1.w += b3 * v3.w;
+        }
+        sh0_4[i] = r0;
+        sh1_4[i] = r1;
+        sum0 += r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
+        sum1 += r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
+    }
+    const float sc0 = rsqrtf(nc_block_sum(sum0, red0) / (float) n_embd + eps);
+    const float sc1 = rsqrtf(nc_block_sum(sum1, red1) / (float) n_embd + eps);
+    const float4 * w0_4 = reinterpret_cast<const float4 *>(norm0);
+    const float4 * w1_4 = reinterpret_cast<const float4 *>(norm1);
+    float4 * y0_4 = reinterpret_cast<float4 *>(y0);
+    float4 * y1_4 = reinterpret_cast<float4 *>(y1);
+    for (int i = tid; i < n4; i += (int) blockDim.x) {
+        const float4 r0 = sh0_4[i], w0 = w0_4[i];
+        const float4 r1 = sh1_4[i], w1 = w1_4[i];
+        y0_4[i] = make_float4((r0.x * sc0) * w0.x, (r0.y * sc0) * w0.y, (r0.z * sc0) * w0.z, (r0.w * sc0) * w0.w);
+        y1_4[i] = make_float4((r1.x * sc1) * w1.x, (r1.y * sc1) * w1.y, (r1.z * sc1) * w1.z, (r1.w * sc1) * w1.w);
     }
 }
 
@@ -7457,6 +7524,40 @@ __global__ void logits_online_part_kernel(const float * __restrict__ logits, int
     }
 }
 
+__global__ void logits_online_final_kernel(const float * __restrict__ part_max, const int32_t * __restrict__ part_id,
+                                           const nc_sumexp_t * __restrict__ part_sum, int n_parts,
+                                           int32_t * __restrict__ out_id, float * __restrict__ out_ptop) {
+    if (threadIdx.x != 0u) { return; }
+    float       bv = -3.402823466e+38f;
+    int32_t     bi = 0x7fffffff;
+    nc_sumexp_t bs = (nc_sumexp_t) 0;
+    for (int p = 0; p < n_parts; ++p) {
+        const float       rv = part_max[p];
+        const int32_t     ri = part_id[p];
+        const nc_sumexp_t rs = part_sum[p];
+        if (ri == 0x7fffffff) { continue; }
+        if (bi == 0x7fffffff) {
+            bv = rv; bi = ri; bs = rs;
+        } else if (rv > bv) {
+#if defined(MAYA_USE_SYCL)
+            bs = bs * expf(bv - rv) + rs;
+#else
+            bs = bs * (nc_sumexp_t) exp((double) (bv - rv)) + rs;
+#endif
+            bv = rv; bi = ri;
+        } else {
+            if (rv == bv && ri < bi) { bi = ri; }
+#if defined(MAYA_USE_SYCL)
+            bs += rs * expf(rv - bv);
+#else
+            bs += rs * (nc_sumexp_t) exp((double) (rv - bv));
+#endif
+        }
+    }
+    *out_id = bi;
+    *out_ptop = (bi == 0x7fffffff || bs <= (nc_sumexp_t) 0) ? 0.0f : (float) ((nc_sumexp_t) 1 / bs);
+}
+
 __global__ void tp_online_local_kernel(const float * __restrict__ part_max, const int32_t * __restrict__ part_id,
                                        const nc_sumexp_t * __restrict__ part_sum, int n_parts, int id_offset,
                                        volatile float * __restrict__ out_val, volatile int32_t * __restrict__ out_id,
@@ -11720,6 +11821,13 @@ class cuda_backend final : public backend {
             }
         }
         mixed_graphs_.clear();
+        for (auto & kv : mtp_pipe_graphs_) {
+            if (kv.second) {
+                cudaSetDevice(devs_[0].runtime);
+                cudaGraphExecDestroy(kv.second);
+            }
+        }
+        mtp_pipe_graphs_.clear();
         for (auto & s : seqs_) {
             if (s) { free_seq(*s); }
         }
@@ -11900,6 +12008,17 @@ class cuda_backend final : public backend {
                 ++it;
             }
         }
+        for (auto it = mtp_pipe_graphs_.begin(); it != mtp_pipe_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                if (it->second) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second);
+                }
+                it = mtp_pipe_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
         free_seq(*seqs_[(size_t) seq]);
         seqs_[(size_t) seq].reset();
         live_.erase(std::find(live_.begin(), live_.end(), seq));
@@ -11964,6 +12083,7 @@ class cuda_backend final : public backend {
         }
         if (mtp_) {
             if (tp_) { flush_mtp_tp(*seqs_[(size_t) src]); }
+        else if (mtp_) { flush_mtp_pipe(*seqs_[(size_t) src]); }
             const int64_t mn = std::max<int64_t>(0, a.len - 1);
             b.mtp_pend_toks.clear();
             b.mtp_pend_from_pos0 = false;
@@ -12170,7 +12290,10 @@ class cuda_backend final : public backend {
     restore_point rp_take(int32_t seq) override {
         need(seq);
         SeqGpu & st = *seqs_[(size_t) seq];
-        if (tp_ && mtp_) { flush_mtp_tp(st); }
+        if (mtp_) {
+            if (tp_) { flush_mtp_tp(st); }
+            else { flush_mtp_pipe(st); }
+        }
         if (st.len <= 0) { throw error("a restore point needs a sequence that holds inputs"); }
         RpData & d = rps_[next_rp_];
         d.pos = st.len;
@@ -12269,15 +12392,42 @@ class cuda_backend final : public backend {
             return (int32_t) out.size();
         }
         cudaSetDevice(devs_[0].runtime);
-        st.mtp_kv.n = n_keep;
-        NCCK(cudaMemcpy(st.draft_h, st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
+        const cudaStream_t st0 = mixed_helper_ ? devs_[0].stream : 0;
         try {
             for (int32_t i = 0; i < n_max; ++i) {
-                run_mtp_step(st, tok, st.draft_h, /*want_h_out=*/true, st.prev_h, /*want_logits=*/true);
-                NCCK(cudaMemcpy(st.draft_h, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
                 int32_t best = -1;
                 float   p_top = 0.0f;
-                compute_logits_top(devs_[0].ws, best, p_top);
+                if (i == 0 && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
+                    (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
+                    const int k = (int) st.mtp_pend_toks.size();
+                    const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
+                    std::vector<int32_t> fused_toks(st.mtp_pend_toks);
+                    fused_toks.push_back(tok);
+                    DevCtx & d0 = devs_[0];
+                    st.mtp_kv.n = kv_n0;
+                    NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float),
+                                         cudaMemcpyDeviceToDevice, st0));
+                    if (k > 1) {
+                        NCCK(cudaMemcpyAsync(d0.ws.streams + E_, vw_last_h_,
+                                             (size_t) (k - 1) * E_ * sizeof(float),
+                                             cudaMemcpyDeviceToDevice, st0));
+                    }
+                    NCCK(cudaMemcpyAsync(d0.ws.streams + (size_t) k * E_, st.last_h,
+                                         (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+                    st.mtp_pend_toks.clear();
+                    st.mtp_pend_from_pos0 = false;
+                    run_mtp_batch_pipe(st, fused_toks.data(), k + 1, /*h_src_mode=*/0, /*want_h_out=*/true,
+                                       /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+                } else {
+                    if (i == 0) {
+                        flush_mtp_pipe(st);
+                        st.mtp_kv.n = n_keep;
+                        NCCK(cudaMemcpyAsync(st.draft_h, st.last_h, (size_t) E_ * sizeof(float),
+                                             cudaMemcpyDeviceToDevice, st0));
+                    }
+                    run_mtp_batch_pipe(st, &tok, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
+                                       /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+                }
                 if (best < 0 || p_top < p_min) { break; }
                 out.push_back(best);
                 p_out.push_back(p_top);
@@ -12328,14 +12478,15 @@ class cuda_backend final : public backend {
             return true;
         }
         cudaSetDevice(devs_[0].runtime);
+        const cudaStream_t st0 = mixed_helper_ ? devs_[0].stream : 0;
         if (first) {
+            flush_mtp_pipe(st);
             st.mtp_kv.n = std::max<int64_t>(0, st.len - 1);
-            NCCK(cudaMemcpy(st.draft_h, st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
+            NCCK(cudaMemcpyAsync(st.draft_h, st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
         }
-        run_mtp_step(st, last, st.draft_h, /*want_h_out=*/true, st.prev_h, /*want_logits=*/true);
-        NCCK(cudaMemcpy(st.draft_h, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
         int32_t best = -1;
-        compute_logits_top(devs_[0].ws, best, p_top);
+        run_mtp_batch_pipe(st, &last, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
+                           /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
         if (best < 0) { return false; }
         row.resize((size_t) m_.hp.n_vocab);
         NCCK(cudaMemcpy(row.data(), devs_[0].ws.logits, (size_t) m_.hp.n_vocab * sizeof(float),
@@ -12409,17 +12560,42 @@ class cuda_backend final : public backend {
             return out.ok;
         }
         cudaSetDevice(devs_[0].runtime);
-        if (first) {
-            st.mtp_kv.n = std::max<int64_t>(0, st.len - 1);
-            NCCK(cudaMemcpy(st.draft_h, st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
-        }
-        run_mtp_step(st, last, st.draft_h, /*want_h_out=*/true, st.prev_h, /*want_logits=*/true);
-        NCCK(cudaMemcpy(st.draft_h, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
+        const cudaStream_t st0 = mixed_helper_ ? devs_[0].stream : 0;
         int32_t best = -1;
-        compute_logits_top(devs_[0].ws, best, p_top);
+        if (first && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
+            (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
+            const int k = (int) st.mtp_pend_toks.size();
+            const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
+            std::vector<int32_t> fused_toks(st.mtp_pend_toks);
+            fused_toks.push_back(last);
+            DevCtx & d0 = devs_[0];
+            st.mtp_kv.n = kv_n0;
+            NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float),
+                                 cudaMemcpyDeviceToDevice, st0));
+            if (k > 1) {
+                NCCK(cudaMemcpyAsync(d0.ws.streams + E_, vw_last_h_,
+                                     (size_t) (k - 1) * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, st0));
+            }
+            NCCK(cudaMemcpyAsync(d0.ws.streams + (size_t) k * E_, st.last_h,
+                                 (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+            st.mtp_pend_toks.clear();
+            st.mtp_pend_from_pos0 = false;
+            run_mtp_batch_pipe(st, fused_toks.data(), k + 1, /*h_src_mode=*/0, /*want_h_out=*/true,
+                               /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+        } else {
+            if (first) {
+                flush_mtp_pipe(st);
+                st.mtp_kv.n = std::max<int64_t>(0, st.len - 1);
+                NCCK(cudaMemcpyAsync(st.draft_h, st.last_h, (size_t) E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, st0));
+            }
+            run_mtp_batch_pipe(st, &last, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
+                               /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+        }
         if (best < 0) { return false; }
         std::vector<top_nucleus> nucs;
-        if (!extract_nucleus_rows(1, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false) || nucs.empty()) {
+        if (!extract_nucleus_rows(1, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false, st0) || nucs.empty()) {
             return false;
         }
         out = nucs[0];
@@ -12574,6 +12750,7 @@ class cuda_backend final : public backend {
         cudaGraphExec_t helper_exec = nullptr;
     };
     std::map<TpGraphKey, MixedGraphEntry> mixed_graphs_;
+    std::map<TpGraphKey, cudaGraphExec_t> mtp_pipe_graphs_;
 #if defined(MAYA_USE_HIP)
     bool moe_wmma_enabled_ = true;
 #endif
@@ -15526,8 +15703,7 @@ class cuda_backend final : public backend {
         launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
         launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
         if (!shexp_done) {
-            launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st);
-            launch_clamped_relu2(w.buf_a, T * (int) Fx_, st);
+            launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st, /*relu2=*/true);
             launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) Fx_, w.ffn_out, (int) E_, T, false, st);
         }
         add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
@@ -15766,14 +15942,26 @@ class cuda_backend final : public backend {
         if (!lead_only_capture) {
             cudaSetDevice(devs_[(size_t) l.di].runtime);
         }
-        launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, T, st);
         int helper_slot = -1;
-        if (l.ffn == ffn_kind::moe) {
-            launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, T, st);
+        if (l.ffn == ffn_kind::moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+            wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), st>>>(
+                w.streams, l.hc_attn_read, l.attn_norm, w.x,
+                l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, (int) E_, (int) S_, rms_eps_);
+            NCCK(cudaGetLastError());
             if (l.has_helper && mixed_overlap_) {
                 helper_slot = exch_slot_;
                 exch_slot_ ^= 1;
                 dispatch_moe_router_and_helper(l, w, T, helper_slot, st, use_flag_sync, lead_only_capture);
+            }
+        } else {
+            launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, T, st);
+            if (l.ffn == ffn_kind::moe) {
+                launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, T, st);
+                if (l.has_helper && mixed_overlap_) {
+                    helper_slot = exch_slot_;
+                    exch_slot_ ^= 1;
+                    dispatch_moe_router_and_helper(l, w, T, helper_slot, st, use_flag_sync, lead_only_capture);
+                }
             }
         }
         if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); }
@@ -15801,16 +15989,20 @@ class cuda_backend final : public backend {
         }
     }
 
-    void compute_logits_top(Workspace & w, int32_t & best_id, float & p_top) {
+    void compute_logits_top(Workspace & w, int32_t & best_id, float & p_top, cudaStream_t st = 0) {
         const int nv = (int) m_.hp.n_vocab;
         const int parts = std::min(256, std::max(1, (nv + 255) / 256));
-        logits_max_part_kernel<<<parts, 256>>>(w.logits, nv, w.part_max, w.part_id);
-        logits_sumexp_part_kernel<<<parts, 256>>>(w.logits, nv, w.part_max, w.part_id, parts, w.mx_scalar,
-                                                  w.id_scalar, w.part_sum);
-        logits_sumexp_final_kernel<<<1, 256>>>(w.part_sum, parts, w.id_scalar, w.ptop_scalar);
+        logits_online_part_kernel<<<parts, 256, 0, st>>>(w.logits, nv, w.part_max, w.part_id, w.part_sum);
+        logits_online_final_kernel<<<1, 256, 0, st>>>(w.part_max, w.part_id, w.part_sum, parts, w.id_scalar, w.ptop_scalar);
         NCCK(cudaGetLastError());
-        NCCK(cudaMemcpy(&best_id, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost));
-        NCCK(cudaMemcpy(&p_top, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost));
+        if (st != 0) {
+            NCCK(cudaMemcpyAsync(&best_id, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            NCCK(cudaMemcpyAsync(&p_top, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost, st));
+            NCCK(cudaStreamSynchronize(st));
+        } else {
+            NCCK(cudaMemcpy(&best_id, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            NCCK(cudaMemcpy(&p_top, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost));
+        }
         if (best_id == 0x7fffffff || p_top < 0.0f) {
             best_id = -1;
             p_top = 0.0f;
@@ -15920,6 +16112,191 @@ class cuda_backend final : public backend {
                 process_expert_hits_and_rebalance(0);
             }
         }
+    }
+
+    // Single-GPU / mixed-Lead local MTP runner for T<=kVerifyWindow: supports deferred catchup+draft0 fusion,
+    // last-token-only output GEMV + 1-pass online logits_top, and single-GPU HIP/CUDA Graph capture.
+    void run_mtp_batch_pipe(SeqGpu & st, const int32_t * tokens, int T, int h_src_mode,
+                            bool want_h_out, bool want_logits, bool want_top,
+                            int32_t * best_out = nullptr, float * p_top_out = nullptr) {
+        if (T <= 0) { return; }
+        DevCtx & d = devs_[0];
+        Workspace & w = d.ws;
+        const int64_t pos0 = st.mtp_kv.n;
+        const cudaStream_t st0 = mixed_helper_ ? d.stream : 0;
+        cudaSetDevice(d.runtime);
+
+        const int mg_env = env_flag("MAYA_NC_MTP_GRAPH");
+        const int g_env  = env_flag("MAYA_NC_GRAPH");
+#if defined(MAYA_USE_SYCL)
+        const bool mtp_graph_on = false;
+#elif defined(MAYA_USE_HIP)
+        const bool mtp_graph_on = (mg_env != 0) && (g_env != 0) && (mg_env == 1 || mixed_graph_on_ || g_env == 1);
+#else
+        const bool mtp_graph_on = (mg_env != 0) && (g_env != 0);
+#endif
+        const bool can_graph = mtp_graph_on && (T <= kVerifyWindow) && (!mtp_token_embd_on_host_) &&
+                               (!mtp_layer_.has_helper) && (!any_ssd_) && (!use_vram_stage_) &&
+                               (!promote_enabled_) && (!cpu_moe_ || mtp_layer_.ffn != ffn_kind::moe) &&
+#if defined(MAYA_USE_HIP)
+                               (d.sdma_slots == 0) &&
+#endif
+                               !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
+        const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
+        const uint8_t mode_k  = (uint8_t) ((want_h_out ? 1u : 0u) | (want_logits ? 2u : 0u) | (want_top ? 4u : 0u));
+        const int nv = (int) m_.hp.n_vocab;
+        const int parts = std::min(256, std::max(1, (nv + 255) / 256));
+
+        auto emit_mtp_body = [&](cudaStream_t sst, bool use_d_pos0) {
+            const float * h_in = (h_src_mode == 1) ? st.draft_h : w.streams;
+            if (mtp_token_embd_.type == T_Q8_0) {
+                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, sst>>>(
+                    mtp_token_embd_.d, mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
+            } else if (mtp_token_embd_.type == T_BF16) {
+                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, sst>>>(
+                    reinterpret_cast<const uint16_t *>(mtp_token_embd_.d), mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
+            } else {
+                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, sst>>>(
+                    reinterpret_cast<const float *>(mtp_token_embd_.d), mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
+            }
+            launch_rmsnorm(w.x, mtp_layer_.nextn_enorm, w.ffn_in, (int) E_, T, sst);
+            launch_rmsnorm(h_in, mtp_layer_.nextn_hnorm, w.mixer, (int) E_, T, sst);
+            if ((E_ & 3) == 0) {
+                const int e4 = (int) (E_ >> 2);
+                concat2_batch_f4_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1u), 256, 0, sst>>>(
+                    w.ffn_in, w.mixer, w.qkv, e4, T);
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    concat2_kernel<<<grid_for((int) E_, 256), 256, 0, sst>>>(
+                        w.ffn_in + (size_t) t * E_, w.mixer + (size_t) t * E_, w.qkv + (size_t) t * (2 * E_), (int) E_);
+                }
+            }
+            launch_gemm(w, mtp_layer_.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, sst);
+            launch_rmsnorm(w.final_mixed, mtp_layer_.attn_norm, w.x, (int) E_, T, sst);
+            if (mtp_layer_.ffn == ffn_kind::moe) {
+                launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_pre_exp_norm, w.shortcut, (int) E_, T, sst);
+            }
+            run_sparse_kv(mtp_layer_, st.mtp_kv, w, pos0, T, sst, use_sel != 0, use_d_pos0);
+            add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, sst>>>(w.final_mixed, w.mixer, T * (int) E_);
+            if (mtp_layer_.ffn != ffn_kind::none) {
+                launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_norm, w.ffn_in, (int) E_, T, sst);
+                if (mtp_layer_.ffn == ffn_kind::dense) {
+                    launch_gemm(w, mtp_layer_.ffn_up, w.ffn_in, (int) E_, w.buf_a, (int) mtp_layer_.ffn_width, T, false, sst, /*relu2=*/true);
+                    launch_gemm(w, mtp_layer_.ffn_down, w.buf_a, (int) mtp_layer_.ffn_width, w.ffn_out, (int) E_, T, false, sst);
+                } else {
+                    run_moe(mtp_layer_, w, T, sst);
+                }
+                add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, sst>>>(w.final_mixed, w.ffn_out, T * (int) E_);
+            }
+            launch_rmsnorm(w.final_mixed, mtp_layer_.nextn_norm, w.hidden, (int) E_, T, sst);
+            const float * last_h_src = w.hidden + (size_t) (T - 1) * E_;
+            if (want_h_out) {
+                NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, sst));
+            }
+            if (want_logits) {
+                launch_gemv(mtp_output_, last_h_src, w.logits, -1, &w, false, sst);
+                if (want_top) {
+                    logits_online_part_kernel<<<parts, 256, 0, sst>>>(w.logits, nv, w.part_max, w.part_id, w.part_sum);
+                    logits_online_final_kernel<<<1, 256, 0, sst>>>(w.part_max, w.part_id, w.part_sum, parts,
+                                                                   w.id_scalar, w.ptop_scalar);
+                }
+            }
+            NCCK(cudaGetLastError());
+        };
+
+        if (can_graph) {
+            const cudaStream_t gst = d.stream;
+            if (st0 == 0) { NCCK(cudaStreamSynchronize(0)); }
+            TpGraphKey key{&st, T, use_sel, (uint8_t) h_src_mode, mode_k};
+            auto it = mtp_pipe_graphs_.find(key);
+            if (it == mtp_pipe_graphs_.end()) {
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                NCCK(cudaStreamBeginCapture(gst, cudaStreamCaptureModeRelaxed));
+                emit_mtp_body(gst, /*use_d_pos0=*/true);
+                NCCK(cudaStreamEndCapture(gst, &gr));
+                NCCK(cudaGraphInstantiate(&exec, gr, 0));
+                NCCK(cudaGraphDestroy(gr));
+                it = mtp_pipe_graphs_.emplace(key, exec).first;
+            }
+            NCCK(cudaMemcpyAsync(w.d_tokens, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, gst));
+            NCCK(cudaMemcpyAsync(w.d_pos0, &pos0, sizeof(int64_t), cudaMemcpyHostToDevice, gst));
+            NCCK(cudaGraphLaunch(it->second, gst));
+            st.mtp_kv.n = pos0 + T;
+            if (want_top && best_out && p_top_out) {
+                int32_t bid = -1;
+                float   pt  = 0.0f;
+                NCCK(cudaMemcpyAsync(&bid, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, gst));
+                NCCK(cudaMemcpyAsync(&pt, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost, gst));
+                NCCK(cudaStreamSynchronize(gst));
+                if (bid == 0x7fffffff || pt < 0.0f) { bid = -1; pt = 0.0f; }
+                *best_out  = bid;
+                *p_top_out = pt;
+            } else if (st0 == 0) {
+                NCCK(cudaStreamSynchronize(gst));
+            }
+            return;
+        }
+
+        // Un-graphed fallback (also handles mtp_token_embd_on_host_ and mtp_layer_.has_helper)
+        const float * h_in = (h_src_mode == 1) ? st.draft_h : w.streams;
+        if (!mtp_token_embd_on_host_ && !mtp_layer_.has_helper) {
+            NCCK(cudaMemcpyAsync(w.d_tokens, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+            emit_mtp_body(st0, /*use_d_pos0=*/false);
+            if (want_top && best_out && p_top_out) {
+                int32_t bid = -1;
+                float   pt  = 0.0f;
+                if (st0 != 0) {
+                    NCCK(cudaMemcpyAsync(&bid, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, st0));
+                    NCCK(cudaMemcpyAsync(&pt, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost, st0));
+                    NCCK(cudaStreamSynchronize(st0));
+                } else {
+                    NCCK(cudaMemcpy(&bid, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                    NCCK(cudaMemcpy(&pt, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost));
+                }
+                if (bid == 0x7fffffff || pt < 0.0f) { bid = -1; pt = 0.0f; }
+                *best_out  = bid;
+                *p_top_out = pt;
+            }
+        } else {
+            run_mtp_batch(st, tokens, nullptr, h_in, T, false, nullptr, false);
+            const float * last_h_src = w.hidden + (size_t) (T - 1) * E_;
+            if (want_h_out) {
+                NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+            }
+            if (want_logits) {
+                launch_gemv(mtp_output_, last_h_src, w.logits, -1, &w, false, st0);
+                if (want_top && best_out && p_top_out) {
+                    compute_logits_top(w, *best_out, *p_top_out, st0);
+                }
+            }
+        }
+    }
+
+    void flush_mtp_pipe(SeqGpu & st) {
+        if (tp_ || !mtp_ || st.mtp_pend_toks.empty()) { return; }
+        const int k = (int) st.mtp_pend_toks.size();
+        const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
+        DevCtx & d0 = devs_[0];
+        const cudaStream_t st0 = mixed_helper_ ? d0.stream : 0;
+        cudaSetDevice(d0.runtime);
+        st.mtp_kv.n = kv_n0;
+        if (st.mtp_pend_from_pos0) {
+            if (k > 1) {
+                NCCK(cudaMemcpyAsync(d0.ws.streams, vw_last_h_, (size_t) (k - 1) * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, st0));
+                run_mtp_batch_pipe(st, st.mtp_pend_toks.data() + 1, k - 1, /*h_src_mode=*/0, false, false, false);
+            }
+        } else {
+            NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+            if (k > 1) {
+                NCCK(cudaMemcpyAsync(d0.ws.streams + E_, vw_last_h_, (size_t) (k - 1) * E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, st0));
+            }
+            run_mtp_batch_pipe(st, st.mtp_pend_toks.data(), k, /*h_src_mode=*/0, false, false, false);
+        }
+        st.mtp_pend_toks.clear();
+        st.mtp_pend_from_pos0 = false;
     }
 
     void run_mtp_step(SeqGpu & st, int32_t token, const float * h_in, bool want_h_out, float * h_out,
@@ -17357,6 +17734,9 @@ class cuda_backend final : public backend {
                                      (!token_embd_on_host_) && (!use_vram_stage_) && (!promote_enabled_) &&
                                      (T <= kVerifyWindow) &&
                                      !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
+        if (mtp_) {
+            flush_mtp_pipe(st);
+        }
         if (use_pipe_graph) {
             // Drain any asynchronous legacy stream-0 work (prefill, MTP catch-up, restore) before non-blocking graph launch.
             for (size_t di = 0; di < devs_.size(); ++di) {
@@ -17704,7 +18084,12 @@ class cuda_backend final : public backend {
                 }
             }
             if (mtp_) {
-                if (pos0 == 0) {
+                const bool can_defer_mtp = (tokens != nullptr && embd == nullptr && T <= kVerifyWindow &&
+                                            (T == 1 || (save_vw && vw_last_h_ != nullptr)) && !mtp_layer_.has_helper);
+                if (can_defer_mtp) {
+                    st.mtp_pend_toks.assign(tokens, tokens + T);
+                    st.mtp_pend_from_pos0 = (pos0 == 0);
+                } else if (pos0 == 0) {
                     if (T > 1) {
                         // hidden[0..T-2] are in d.ws.hidden; st.kv/w.hidden will be overwritten by run_mtp_batch,
                         // so copy hidden[0..T-2] to d.ws.streams first as safe h_in storage.
