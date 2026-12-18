@@ -6012,12 +6012,15 @@ ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-G
                      "deepseek-1214": ("DeepSeek-V4.1-Flash-1214", "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"),
                      "minimax": ("MiniMax-M3.1-Flash", "peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"),
                      "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
-                     "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF")}
+                     "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"),
+                     "nemochonk": ("NemoChonk-Nano-95B-A7B-Preview",
+                                   "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
-# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's is stored as .bin (the
-# same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control vector (the owner's
-# Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.  The older repos keep .gguf
-ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin"}
+# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's and NemoChonk's are
+# stored as .bin (the same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control
+# vector (the owner's Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.
+ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin",
+                    "nemochonk": "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin"}
 ABLATE_MAX_BYTES = 1 << 20
 
 
@@ -6076,7 +6079,8 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     return None
 
 
-ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST, "deepseek-1214": DS4_1214_MANIFEST}
+ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST, "deepseek-1214": DS4_1214_MANIFEST,
+                    "nemochonk": NEMOCHONK_MANIFEST}
 
 
 def ablate_pin(key: str, name: str):
@@ -16278,7 +16282,9 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
         if mmproj is not None:
             ok(f"vision file ready: {mmproj.name} ({mmproj.stat().st_size / 1e9:.2f} GB)")
 
-    return write_config_nemochonk(a, pc, meta, gguf, tok, ctx, kv, drafting, models_root, d, mmproj, prev, key)
+    cfg_path = write_config_nemochonk(a, pc, meta, gguf, tok, ctx, kv, drafting, models_root, d, mmproj, prev, key)
+    ablate_step(cfg_path, "nemochonk", models_root, a)
+    return cfg_path
 
 
 QWEN4_HIDDEN = 2048   # Qwen4-35B-A3B's hidden size: the size of its refusal direction

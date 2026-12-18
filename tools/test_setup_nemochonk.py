@@ -464,12 +464,25 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                  mock.patch.object(maya, "offer_download", side_effect=fake_offer), \
                  mock.patch.object(maya, "sha256_checked", return_value=True) as m_sha, \
                  mock.patch.object(maya, "write_config_nemochonk", return_value=d / "cfg.json"), \
+                 mock.patch.object(maya, "ablate_step") as m_ablate, \
                  mock.patch.object(maya, "file_incomplete", side_effect=inc_side):
                 res = maya.set_up_nemochonk(a, {})
             self.assertEqual(res, d / "cfg.json")
             self.assertIn(("the vision file", [vf_name]), dl_calls)
             sha_files = [c.args[0].name for c in m_sha.call_args_list]
             self.assertIn(vf_name, sha_files)
+            m_ablate.assert_called_once_with(d / "cfg.json", "nemochonk", d.resolve(), a)
+
+    def test_ablate_wiring_constants(self):
+        self.assertEqual(
+            maya.ABLATE_DIRECTIONS["nemochonk"],
+            ("NemoChonk-Nano-95B-A7B-Preview", "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"),
+        )
+        self.assertEqual(
+            maya.ABLATE_HUB_NAMES["nemochonk"],
+            "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin",
+        )
+        self.assertEqual(maya.ABLATE_MANIFESTS["nemochonk"], maya.NEMOCHONK_MANIFEST)
 
 
 if __name__ == "__main__":

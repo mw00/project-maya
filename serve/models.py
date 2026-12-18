@@ -651,7 +651,7 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 # Mac engine) and maya-qwen4moe (Qwen4-35B-A3B).  Qwen (CYBER-FROST) has none; without a direction file the dashboard
 # shows no switch.  maya-qwen4moe projects on each of its backends - the CPU, CUDA, HIP and SYCL (a config's "intel");
 # a backend outside that list is offered neither the switch nor the flags (the engine would refuse --ablate there).
-ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe")
+ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe", "nemochonk")
 # and the backends it projects on (a config's "backend"; Intel Arc's is "intel", its engine flag --backend sycl)
 QWEN4MOE_ABLATE_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
