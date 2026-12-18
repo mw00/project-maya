@@ -106,7 +106,8 @@ endif()
 file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/VERSION _maya_version LIMIT_COUNT 1)
 add_library(maya_metal STATIC src/metal/glm_metal.cpp src/metal/glm_metal_load.cpp src/metal/expert_pool.cpp
                               src/metal/glm_metal_dflash.cpp src/metal/spec.cpp src/metal/sampler.cpp
-                              src/metal/mm3_metal.cpp src/metal/mm3_metal_load.cpp src/metal/mm3_serve.cpp)
+                              src/metal/mm3_metal.cpp src/metal/mm3_metal_load.cpp src/metal/mm3_serve.cpp
+                              src/metal/q4_metal.cpp src/metal/q4_metal_load.cpp)
 target_include_directories(maya_metal PUBLIC src/metal)
 target_compile_definitions(maya_metal PUBLIC MAYA_VERSION="${_maya_version}")
 target_link_libraries(maya_metal PUBLIC ggml ggml-base ggml-cpu ggml-metal)
@@ -119,6 +120,10 @@ target_link_libraries(maya-metal PRIVATE maya_metal)
 
 add_executable(maya-metal-mm3 src/metal/mm3_main.cpp)
 target_link_libraries(maya-metal-mm3 PRIVATE maya_metal)
+
+# Qwen4-35B-A3B (src/metal/q4_metal.cpp): text-only forward, CLI only (no serve protocol yet)
+add_executable(maya-metal-q4 src/metal/q4_main.cpp)
+target_link_libraries(maya-metal-q4 PRIVATE maya_metal)
 
 if(MAYA_METAL_TESTS)
   enable_testing()
@@ -168,6 +173,104 @@ if(MAYA_METAL_TESTS)
              COMMAND ${MAYA_MM3_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_mm3_serve.py $<TARGET_FILE:maya-metal-mm3>
                      ${CMAKE_CURRENT_BINARY_DIR}/minimax-m3-synth.gguf)
     set_tests_properties(metal_mm3_serve_test PROPERTIES FIXTURES_REQUIRED metal_mm3_gguf)
+  endif()
+  # Qwen4 (src/metal/q4_metal.cpp) against llama.cpp's own dumps (tests/qwen4moe/oracle, written by libllama at
+  # c1ba741d).  The tiny qwen4exp GGUFs are generated into the build tree by tools/qwen4/make_tiny_gguf.py (numpy);
+  # both are test inputs only (Project Maya Attribution License, LICENSES.md), nothing of them is compiled in.
+  #   sparse  4 streams, Gated DeltaNet state 32 (the Metal GDN kernel), QSA keeps 2 pools: the 64-token run prunes
+  #   full    PLE on layer 0 (64-bit hash multipliers), every merged tensor, top-k above the context
+  #   conv    the published files' layout: BF16 weights and table, PLE on layer 1, QSA keeps 2 pools
+  #   split   2 streams and a 16-wide DeltaNet state (the hyper-connection and GDN ops run on the CPU), tied output,
+  #           every tensor separate, ratio 8, conv kernel 3
+  add_executable(metal_q4_test src/metal/metal_q4_test.cpp)
+  target_link_libraries(metal_q4_test PRIVATE maya_metal)
+  find_program(MAYA_Q4_PYTHON3 python3)
+  if(MAYA_Q4_PYTHON3)
+    set(_maya_q4_dir ${CMAKE_CURRENT_BINARY_DIR}/q4tiny)
+    set(_maya_q4_oracle ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4moe/oracle)
+    foreach(_v sparse full conv split)
+      add_test(NAME metal_q4_gen_${_v}
+               COMMAND ${MAYA_Q4_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/qwen4/make_tiny_gguf.py
+                       --out ${_maya_q4_dir} --variant q4tiny-${_v})
+      set_tests_properties(metal_q4_gen_${_v} PROPERTIES FIXTURES_SETUP metal_q4_${_v})
+      # BF16 weights: ggml-cpu rounds the activations to BF16 before each product and ggml-metal does not, so the
+      # conv file's gate is wider (the F32 files measure 4e-7 to 5e-6, conv 3e-3)
+      if(_v STREQUAL "conv")
+        set(_tol 2e-2)
+      else()
+        set(_tol 1e-3)
+      endif()
+      add_test(NAME metal_q4_test_${_v}
+               COMMAND metal_q4_test ${_maya_q4_dir}/q4tiny-${_v}.gguf ${_maya_q4_oracle}/q4tiny-${_v} --tol ${_tol})
+      add_test(NAME metal_q4_test_${_v}_cpu
+               COMMAND metal_q4_test ${_maya_q4_dir}/q4tiny-${_v}.gguf ${_maya_q4_oracle}/q4tiny-${_v} --tol ${_tol})
+      set_tests_properties(metal_q4_test_${_v}_cpu PROPERTIES ENVIRONMENT MAYA_Q4_CPU=1)
+      set_tests_properties(metal_q4_test_${_v} metal_q4_test_${_v}_cpu PROPERTIES FIXTURES_REQUIRED metal_q4_${_v})
+    endforeach()
+    # the pruned selection with one query row per gather, and with F16 K and V caches
+    add_test(NAME metal_q4_test_sparse_chunk1
+             COMMAND metal_q4_test ${_maya_q4_dir}/q4tiny-sparse.gguf ${_maya_q4_oracle}/q4tiny-sparse)
+    add_test(NAME metal_q4_test_sparse_kvf16
+             COMMAND metal_q4_test ${_maya_q4_dir}/q4tiny-sparse.gguf ${_maya_q4_oracle}/q4tiny-sparse)
+    set_tests_properties(metal_q4_test_sparse_chunk1 PROPERTIES ENVIRONMENT MAYA_Q4_ATTN_CHUNK=1
+                         FIXTURES_REQUIRED metal_q4_sparse)
+    set_tests_properties(metal_q4_test_sparse_kvf16 PROPERTIES ENVIRONMENT MAYA_Q4_KV_F16=1
+                         FIXTURES_REQUIRED metal_q4_sparse)
+    # quantized weights: llama-quantize copies of wide (F32 source) and conv (BF16 source) against their dumps, 3 probe
+    # rows each.  Registered only with -DMAYA_Q4_LLAMA_QUANTIZE=<llama-quantize built from the pinned llama.cpp>.
+    # A dump applies to the manifest's bytes only, so cmake/metal_q4_quant.cmake compares the sha256 first and a file
+    # with other bytes is reported as skipped.  On arm64 the Q8_0 files have the manifest's bytes from any build, and
+    # wide-Q6_K only from a llama-quantize built with -ffp-contract=off.  conv-Q6_K has no gate: the pinned
+    # llama-quantize gives it 5 Q8_0 tensors, the manifest's file has 8.
+    # Measured on Metal: 1.0e-2 (wide-Q8_0), 9.0e-3 (conv-Q8_0), 1.7e-2 (wide-Q6_K); the gates are ten times that.
+    # llama.cpp's own quantized dumps are 1.8e-2 (Q8_0) and 4.8e-2 (Q6_K) away from its F32 dump of wide, so a gate
+    # of this width covers a wrong decode of a block and the argmax, and no error below the quantization effect.
+    set(MAYA_Q4_LLAMA_QUANTIZE "" CACHE FILEPATH
+        "llama-quantize built from the pinned llama.cpp (empty: no quantized Qwen4 parity tests)")
+    if(MAYA_Q4_LLAMA_QUANTIZE)
+      set(_maya_q4_qdir ${_maya_q4_dir}/quant)
+      add_test(NAME metal_q4_gen_quant
+               COMMAND ${MAYA_Q4_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/qwen4/make_tiny_gguf.py
+                       --out ${_maya_q4_qdir} --variant q4tiny-wide --quantize
+                       --llama-quantize ${MAYA_Q4_LLAMA_QUANTIZE})
+      set_tests_properties(metal_q4_gen_quant PROPERTIES FIXTURES_SETUP metal_q4_quant)
+      foreach(_q wide-Q8_0 conv-Q8_0 wide-Q6_K)
+        if(_q MATCHES "Q6_K")
+          set(_tol 2e-1)
+        else()
+          set(_tol 1e-1)
+        endif()
+        foreach(_be "" "_cpu")
+          add_test(NAME metal_q4_test_${_q}${_be}
+                   COMMAND ${CMAKE_COMMAND} -DTEST=$<TARGET_FILE:metal_q4_test>
+                           -DFILE=${_maya_q4_qdir}/q4tiny-${_q}.gguf -DORACLE=${_maya_q4_oracle}/q4tiny-${_q}
+                           -DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4moe/tiny_manifest.json -DTOL=${_tol}
+                           -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/metal_q4_quant.cmake)
+          set_tests_properties(metal_q4_test_${_q}${_be} PROPERTIES FIXTURES_REQUIRED metal_q4_quant
+                               SKIP_REGULAR_EXPRESSION "Q4_QUANT_SKIP")
+        endforeach()
+        set_tests_properties(metal_q4_test_${_q}_cpu PROPERTIES ENVIRONMENT MAYA_Q4_CPU=1)
+      endforeach()
+      # the quantized kernels apart from the reference's rounding, and apart from the manifest's bytes: each quantized
+      # file against a copy with the same weights dequantized to F32 (llama-quantize --allow-requantize), both on
+      # Metal.  One token a forward (ggml-metal's matvec kernels) measures 2.7e-7 to 3.2e-7; one slice of 40 tokens
+      # (mul_mm, tiles in half precision) 5.6e-4 to 6.3e-4.  A router that picks another expert at one position is a
+      # discrete change, so the gate is on the positions before the first such change (wide-Q6_K: position 26).
+      # ggml-cpu is left out: it converts the activations to Q8_0 or Q8_K before a product with a quantized weight,
+      # and a quantized file is 1e-2 to 2.3e-2 away from its own F32 copy there.
+      foreach(_q wide-Q8_0 conv-Q8_0 wide-Q6_K conv-Q6_K)
+        string(REGEX REPLACE "-.*" "" _base ${_q})
+        add_test(NAME metal_q4_gen_f32copy_${_q}
+                 COMMAND ${MAYA_Q4_LLAMA_QUANTIZE} --allow-requantize ${_maya_q4_qdir}/q4tiny-${_q}.gguf
+                         ${_maya_q4_qdir}/q4tiny-${_q}-F32.gguf F32 2)
+        set_tests_properties(metal_q4_gen_f32copy_${_q} PROPERTIES FIXTURES_REQUIRED metal_q4_quant
+                             FIXTURES_SETUP metal_q4_f32copy_${_q})
+        add_test(NAME metal_q4_test_${_q}_f32copy
+                 COMMAND metal_q4_test ${_maya_q4_qdir}/q4tiny-${_q}.gguf ${_maya_q4_oracle}/q4tiny-${_base}
+                         --against ${_maya_q4_qdir}/q4tiny-${_q}-F32.gguf --tol 5e-3 --decode-tol 1e-5)
+        set_tests_properties(metal_q4_test_${_q}_f32copy PROPERTIES FIXTURES_REQUIRED metal_q4_f32copy_${_q})
+      endforeach()
+    endif()
   endif()
   # the same gates on ggml-cpu (the oracle backend), and with the expert pool at its floor and small slices
   add_test(NAME metal_model_test_cpu COMMAND metal_model_test small)
