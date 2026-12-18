@@ -306,14 +306,14 @@ LINE_PATCH = {
          "::maya::sycl_compat::hy4::cpu_f16c_avx2()"),
     ),
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
-        (2331, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
-        (6745, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
-        (12977, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (2340, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
+        (6754, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (13031, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
         #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
         #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
-        (6908, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
-        (6931, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
+        (6917, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
+        (6940, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
          "steady = steady && (std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi] || "
          "::maya::sycl_compat::hy4::route_clear(r.n_ent, (double) r.c_lane, r.mb_str[gi], (double) r.c_str[gi], "
          "be[gi], r.prev_be[gi]));"),
@@ -488,7 +488,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1683, 5100, 5363, 5784, 5808, 5956),
                                      8545, 10711, 13529, 19484, 23159, 23206, 23268, 23318, 26117)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
                  "src/hy4/hy4_kernels.cuh": (363,),
-                 "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
+                 "src/hy4/hy4_model.cu": (643, 2063, 3598, 3715, 8304),
                  "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
                  "src/ds4/ds4_iq.cu": (3, 13, 531, 549, 2197, 2269, 2388, 2417, 2428, 2535, 2726, 2759, 2883, 3072, 3081,
                                        3383, 3493, 3551)})
