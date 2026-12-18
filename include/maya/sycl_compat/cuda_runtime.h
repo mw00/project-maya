@@ -12,7 +12,8 @@
 //   cudaStream_t                                an in-order sycl::queue
 //
 //   device memory                               USM device memory of the one context; mapped host memory: USM host
-//   cudaEvent_t                                 the stream's work so far, waited for, and the host's clock there
+//   cudaEvent_t                                 the stream's work so far, waited for, and the host's clock there; on the
+//                                               prompt's copy stream not waited for (include/maya/sycl_compat/copy_stream.hpp)
 #include <sycl/sycl.hpp>
 
 #include <chrono>
@@ -444,8 +445,12 @@ inline cudaError_t cudaStreamCreate(cudaStream_t* s) {
     return cudaSuccess;
 }
 inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) { return cudaStreamCreate(s); }
+namespace maya::sycl_compat {
+inline void copy_stream_detach(cudaStream_t s);   // (copy_stream.hpp, below: the prompt's copy stream is let go)
+}
 inline cudaError_t cudaStreamDestroy(cudaStream_t s) {
     if (s) s->wait_and_throw();
+    maya::sycl_compat::copy_stream_detach(s);
     delete s;
     return cudaSuccess;
 }
@@ -477,6 +482,7 @@ struct MayaSyclEvent {
     std::chrono::steady_clock::time_point t;
     sycl::event ev;       // (deferred: the stream's work up to the record; else an event that has happened)
     bool timed = true;
+    bool watched = false, open = false;   // (a record of the prompt's copy stream: its time is the watcher's - copy_stream.hpp)
 };
 using cudaEvent_t = MayaSyclEvent*;
 namespace maya::sycl_compat {
@@ -491,6 +497,9 @@ inline bool event_done(const sycl::event& e) {
     return e.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
 }
 }  // namespace maya::sycl_compat
+
+#include "copy_stream.hpp"
+
 inline cudaError_t cudaEventCreate(cudaEvent_t* e) {
     *e = new MayaSyclEvent{};
     return cudaSuccess;
@@ -501,12 +510,18 @@ inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned flags) {
     return cudaSuccess;
 }
 inline cudaError_t cudaEventDestroy(cudaEvent_t e) {
-    if (e) e->ev.wait();
+    if (e) {
+        maya::sycl_compat::copy_stream_forget(e);
+        e->ev.wait();
+    }
     delete e;
     return cudaSuccess;
 }
 inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s = nullptr) {
-    if (e->timed || !maya::sycl_compat::events_deferred()) {
+    // (a timed record on the prompt's copy stream does not stop the thread: the event is the stream's work up to it as
+    //  before, and its time is the watcher's - copy_stream.hpp)
+    const bool now = e->timed && maya::sycl_compat::copy_stream_is(s) && maya::sycl_compat::copy_records_now();
+    if (e->timed ? !now : !maya::sycl_compat::events_deferred()) {
         maya::sycl_compat::sync(maya::sycl_compat::queue_of(s), "(wait) cudaEventRecord");
         e->ev = sycl::event{};
     } else {
@@ -514,6 +529,7 @@ inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s = nullptr) {
         const double t0 = P.mode ? P.now() : 0;
         e->ev = maya::sycl_compat::queue_of(s).ext_oneapi_submit_barrier();
         if (P.mode) P.add("(event) cudaEventRecord", P.now() - t0, 0);
+        if (now) maya::sycl_compat::copy_stream_note(e);
     }
     e->t = std::chrono::steady_clock::now();
     return cudaSuccess;
@@ -538,7 +554,9 @@ inline cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned =
     return cudaSuccess;
 }
 inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t a, cudaEvent_t b) {
-    *ms = std::chrono::duration<float, std::milli>(b->t - a->t).count();
+    *ms = std::chrono::duration<float, std::milli>(maya::sycl_compat::copy_stream_time(b) -
+                                                   maya::sycl_compat::copy_stream_time(a))
+              .count();
     return cudaSuccess;
 }
 

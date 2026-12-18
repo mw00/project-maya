@@ -340,6 +340,13 @@ if(MAYA_ENABLE_SYCL)
     target_link_libraries(sycl_prompt_attn_parity PRIVATE glm_sycl_kernels)
     set_target_properties(sycl_prompt_attn_parity PROPERTIES CXX_STANDARD 20)
   endif()
+  # (the prompt's copy stream's records through the CUDA-shaped calls: built by name, as the engines are -
+  #  tests/sycl_copy_stream_test.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_copy_stream_test.cpp")
+    add_executable(sycl_copy_stream_test EXCLUDE_FROM_ALL tests/sycl_copy_stream_test.cpp)
+    target_link_libraries(sycl_copy_stream_test PRIVATE glm_sycl_core)
+    set_target_properties(sycl_copy_stream_test PROPERTIES CXX_STANDARD 20)
+  endif()
   maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
                         core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
                         core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu

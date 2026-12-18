@@ -467,6 +467,11 @@ LINE_PATCH = {
         # (the token path's layer step: the fetch after this wait is the host's - maya_glm_sycl.h, host_gate_fetch)
         (7962, "gf::moe_wait(md, g.n_embd, s);",
          "maya::sycl_compat::glm::host_fetch_hint(md.fetch_src, g.n_exp_used, Ly.blob); gf::moe_wait(md, g.n_embd, s);"),
+        # (the prompt's copy stream is named as that: its timed records do not stop the thread -
+        #  include/maya/sycl_compat/copy_stream.hpp, MAYA_GLM_INTEL_COPY_RECORDS)
+        (905, "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking) != cudaSuccess",
+         "::maya::sycl_compat::copy_stream_attach(&F->copy, "
+         "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking)) != cudaSuccess"),
     ),
 }
 # maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins,
