@@ -18280,12 +18280,16 @@ class cuda_backend final : public backend {
             uint32_t mtp_vram_q = n_exp_;
             if (max_exp_pair_bytes > 0 && n_exp_ > 0) {
                 std::vector<uint64_t> dev_used_q(devs_.size(), 0);
-                // Prioritize full VRAM residency for MTP when GPU 0's expert pool has ample headroom
-                // (>= 4x MTP expert footprint), eliminating CPU MoE sync and unlocking CUDA/HIP graphs
-                // on every draft step without starving trunk layers on small-VRAM GPUs.
-                const bool mtp_full_vram = (env_flag("MAYA_NC_MTP_FULL_VRAM") != 0) && mtp_is_moe &&
+                // Prioritize full VRAM residency for MTP when GPU 0's expert pool has ample headroom:
+                // auto-enable when GPU 0 already fits >=75% of its experts (so trunk hit rate is not
+                // starved on tighter 24-32 GB offloads), or >=4x MTP footprint if forced via =1.
+                const int mtp_fv_env = env_flag("MAYA_NC_MTP_FULL_VRAM");
+                const bool mtp_full_vram = (mtp_fv_env != 0) && mtp_is_moe &&
                                            mtp_exp_bytes > 0 && vram_exp_rem[0] < dev_exp_total[0] &&
-                                           vram_exp_rem[0] >= mtp_exp_bytes * 4u;
+                                           (mtp_fv_env == 1
+                                                ? (vram_exp_rem[0] >= mtp_exp_bytes * 4u)
+                                                : (vram_exp_rem[0] >= mtp_exp_bytes * 4u &&
+                                                   vram_exp_rem[0] * 4u >= dev_exp_total[0] * 3u));
                 const uint64_t rem0_eff = mtp_full_vram ? (vram_exp_rem[0] - mtp_exp_bytes) : vram_exp_rem[0];
                 const uint64_t tot0_eff = (mtp_full_vram && dev_exp_total[0] > mtp_exp_bytes)
                                               ? (dev_exp_total[0] - mtp_exp_bytes)
@@ -18626,7 +18630,11 @@ class cuda_backend final : public backend {
             bool any_hybrid = false;
             for (bool h : dev_has_hybrid) { if (h) { any_hybrid = true; break; } }
             const int promote_env = env_flag("MAYA_NC_EXP_PROMOTE");
-            promote_enabled_ = !use_vram_stage_ && !mixed_helper_ && any_hybrid && (promote_env != 0);
+            // Keep runtime hot-cache swapping opt-in for cpu_moe_ (=1): swapping experts between
+            // GPU and CPU SIMD mid-session causes synchronous T>=16 prompt stalls and breaks
+            // greedy repeat-determinism / MTP off==on bit-exactness.
+            promote_enabled_ = !use_vram_stage_ && !mixed_helper_ && any_hybrid &&
+                               (cpu_moe_ ? (promote_env == 1) : (promote_env != 0));
             if (mixed_helper_) { init_mixed_flags(); }
         }
         weights_bytes_ = uploaded_vram;
