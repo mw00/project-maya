@@ -8163,6 +8163,7 @@ __global__ void indexer_topk_kernel(const float * __restrict__ scores, int n_vis
         const int shift = 24 - pass * 8;
         const uint32_t mask = pass == 0 ? 0u : (~0u << (shift + 8));
         const uint32_t pfx  = s_prefix;
+        const uint32_t rem  = s_rem;
         hist[tid] = 0u;
         __syncthreads();
 
@@ -8197,7 +8198,6 @@ __global__ void indexer_topk_kernel(const float * __restrict__ scores, int n_vis
         const uint32_t warp_base = (warp > 0) ? s_warp_cnt[warp - 1] : 0u;
         const uint32_t excl = warp_base + inc - val;
         const uint32_t incl = warp_base + inc;
-        const uint32_t rem  = s_rem;
         if (excl < rem && incl >= rem) {
             s_prefix = pfx | ((uint32_t) b << shift);
             s_rem    = rem - excl;
@@ -8439,6 +8439,7 @@ __global__ void indexer_topk_batch_kernel(const float * __restrict__ scores_all,
         const int shift = 24 - pass * 8;
         const uint32_t mask = pass == 0 ? 0u : (~0u << (shift + 8));
         const uint32_t pfx  = s_prefix;
+        const uint32_t rem  = s_rem;
         hist[tid] = 0u;
         __syncthreads();
         for (int i = tid; i < n_vis; i += 256) {
@@ -8469,7 +8470,6 @@ __global__ void indexer_topk_batch_kernel(const float * __restrict__ scores_all,
         const uint32_t warp_base = (warp > 0) ? s_warp_cnt[warp - 1] : 0u;
         const uint32_t excl = warp_base + inc - val;
         const uint32_t incl = warp_base + inc;
-        const uint32_t rem  = s_rem;
         if (excl < rem && incl >= rem) {
             s_prefix = pfx | ((uint32_t) b << shift);
             s_rem    = rem - excl;
@@ -10445,6 +10445,7 @@ __global__ void indexer_topk_batched_kernel(const float * __restrict__ scores, i
         const uint32_t bin_mask = bmasks[pass];
         const uint32_t pfx_mask = pmasks[pass];
         const uint32_t pfx      = s_prefix;
+        const uint32_t rem      = s_rem;
 
         for (int b = tid; b < n_bins; b += 512) { hist[b] = 0u; }
         __syncthreads();
@@ -10496,7 +10497,6 @@ __global__ void indexer_topk_batched_kernel(const float * __restrict__ scores, i
 
         const uint32_t warp_base = (warp > 0) ? s_warp_cnt[warp - 1] : 0u;
         uint32_t cur = warp_base + inc - vsum;
-        const uint32_t rem = s_rem;
         if (base_d < n_bins) {
             const uint32_t vals[4] = { v0, v1, v2, v3 };
             #pragma unroll
