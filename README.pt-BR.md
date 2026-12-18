@@ -37,9 +37,11 @@ Modelos desse tamanho costumam precisar de um datacenter. O Maya roda oito deles
 - **Várias requisições ao mesmo tempo:** até 8 respondidas juntas com GLM-5.3-Flash, DeepSeek-V4.1-Flash (1214 e 1017) e MiniMax-M3.1-Flash - para agentes que rodam várias sessões, ou várias pessoas em um só PC.
 - **Tudo incluído:** um chat e um monitor ao vivo no navegador, imagens nos modelos que as leem, níveis de raciocínio, uma página Models que baixa, carrega e apaga modelos, um botão Turbo e uma instalação com um só comando.
 
-O motor Qwen4 (`src/qwen4moe/`) tem licença própria, a Project Maya Attribution License 1.0:
-*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* — o
-[LICENSES.md](LICENSES.md) lista os caminhos.
+Os motores Qwen4 e Mistral 5 Nano usam a **Project Maya Attribution License 1.0** ([LICENSES.md](LICENSES.md)).
+
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
+
+*Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
 
 ## <a name="quick-start"></a>Início rápido
 
@@ -405,7 +407,7 @@ Relatos de velocidade, relatos de bugs e pull requests são bem-vindos: o [CONTR
 - A fonte do painel: Outfit (SIL Open Font License 1.1, `serve/web/fonts/OFL.txt`); seus ícones: [Lucide](https://lucide.dev) (ISC License, `serve/web/LICENSE.lucide.txt`); sua biblioteca de UI: [Preact](https://preactjs.com) (MIT License) com [htm](https://github.com/developit/htm) (Apache License 2.0), embutidos em `serve/web/preact.js` com seus avisos.
 - O Maya é de código aberto sob a [MIT License](LICENSE); os avisos em [LICENSE](LICENSE) e `third_party/` acompanham cada cópia.
 
-**A única exceção** é o motor Qwen4 — `src/qwen4moe/`, seus testes, ferramentas e documentos, `tools/qwen4moe_*.py`, `tools/test_qwen4moe_*.py` e `cmake/qwen4moe.cmake` —, que está sob a **Project Maya Attribution License 1.0** (identificador SPDX `LicenseRef-Maya-Attribution-1.0`): *Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*. Ele não é MIT, e um programa construído sobre ele precisa exibir esse aviso. O [LICENSES.md](LICENSES.md) lista cada caminho e sua licença.
+**Qwen4 · Mistral 5 Nano** — [Project Maya Attribution License 1.0](LICENSES.md) (`LicenseRef-Maya-Attribution-1.0`). Programas que usam esses motores devem exibir o aviso de atribuição correspondente. Consulte [LICENSES.md](LICENSES.md).
 
 ---
 

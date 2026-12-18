@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 // What maya-nemochonk (src/nemochonk/gpu/nc_gpu_backend.cu) needs on Intel GPUs beyond the shared SYCL compat layer
 // (include/maya/sycl_compat/ds4/maya_ds4_sycl.h). Force-included only by the Intel (MAYA_ENABLE_SYCL) build of
 // maya-nemochonk; NVIDIA and AMD builds never read it.

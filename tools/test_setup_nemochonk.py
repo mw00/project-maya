@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 """tools/test_setup_nemochonk.py - NemoChonk-Nano-95B-A7B-Preview fallback wiring tests.
 
 Checks download manifest sha256 pins, Mistral card defaults, serve/frontend.py Mistral v15
@@ -105,7 +106,13 @@ class NemoChonkManifestAndDefaults(unittest.TestCase):
 
     def test_nc_main_attribution_notice(self):
         src = (ROOT / "src" / "nemochonk" / "nc_main.cpp").read_text(encoding="utf-8")
-        self.assertIn("NemoChonk engine by Peasant Smith / Project Maya", src)
+        notice = "Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya"
+        self.assertIn(notice, src)
+        qwen = (ROOT / "src/qwen4moe/LICENSE").read_bytes()
+        expected = qwen.replace(b"Qwen4 engine by", b"Mistral 5 Nano engine by")
+        self.assertIn(notice.encode(), expected)
+        for folder in ("src", "tests", "tools"):
+            self.assertEqual((ROOT / folder / "nemochonk/LICENSE").read_bytes(), expected)
         self.assertNotIn("Qwen4 engine by Peasant Smith", src)
 
 

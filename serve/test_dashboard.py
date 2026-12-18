@@ -1300,6 +1300,7 @@ st.S.metrics = {engine: {...gpu, kv: "q8"}}; out.gpuQ8 = row("KV cache");
 out.specs = ["mtp+lookup", "lookup", "off", "weird"].map((s) => { st.S.metrics = {engine: {...gpu, spec: s}}; return row("Speculation"); });
 st.S.metrics = {engine: {engine_kind: "ling", kv: "f16", spec: "off"}}; out.ling = [row("KV cache"), row("Speculation")];
 out.lingLicence = row("Licence");
+st.S.metrics = {engine: {engine_kind: "nemochonk", kv: "f16"}}; out.ncLicence = row("Licence");
 st.S.metrics = {engine: {engine_kind: "hy4", experts: 100, vram_slots: 40}}; out.hy4 = row("Experts");
 out.kvb = sv.QWEN4MOE_KV_BYTES;
 out.host = sv.ctxHint(32768, {host: sv.QWEN4MOE_KV_BYTES.cpu, now: 32768});
@@ -1369,6 +1370,8 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
         self.assertEqual(got["cpu"]["engine"], "Qwen4 MoE (maya-qwen4moe)")
         self.assertEqual(got["cpu"]["licence"], "Qwen4 engine by Peasant Smith / Project Maya - "
                                                "https://github.com/mw00/project-maya")   # (its licence's notice)
+        self.assertEqual(got["ncLicence"], "Mistral 5 Nano engine by Peasant Smith / Project Maya - "
+                                          "https://github.com/mw00/project-maya")
         self.assertIsNone(got["lingLicence"], "another engine's information shows a Qwen4 licence")
         self.assertTrue(got["cpu"]["kv"].startswith("32-bit (FP32), in RAM, as the CPU backend keeps it whatever --kv"))
         self.assertEqual(got["cpuQ8"], got["cpu"]["kv"])                   # (on the CPU --kv changes nothing yet)

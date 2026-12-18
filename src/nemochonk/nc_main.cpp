@@ -48,7 +48,7 @@
 namespace {
 
 const char * const ATTRIBUTION_NOTICE =
-    "NemoChonk engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya";
+    "Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya";
 
 const char * const USAGE =
     "maya-nemochonk - the NemoChonk (Mistral 5 Nano 95B-A7B Preview) engine of Project Maya\n"
@@ -474,7 +474,7 @@ int run(int argc, char ** argv) {
     args a;
     const std::string bad = parse_args(argc, argv, a);
     if (!bad.empty()) { return fail(bad, 2); }
-    if (a.help) { std::cout << USAGE; std::cout.flush(); return 0; }
+    if (a.help) { std::cout << USAGE << ATTRIBUTION_NOTICE << "\n"; std::cout.flush(); return 0; }
     if (a.version) {
         std::cout << "maya-nemochonk " << nc::engine_version() << "\n" << ATTRIBUTION_NOTICE << "\n";
         std::cout.flush();

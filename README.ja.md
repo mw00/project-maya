@@ -39,9 +39,11 @@ GPU に、次に使われるものを RAM に、残りを NVMe SSD に置き、�
 - **複数リクエストの同時処理:** GLM-5.3-Flash、DeepSeek-V4.1-Flash (1214 と 1017)、MiniMax-M3.1-Flash で最大 8 件をまとめて処理します。複数セッションを動かすエージェントや、1 台の PC を複数人で使う場合に向いています。
 - **すべて同梱:** ブラウザ上のチャットとライブモニター、画像を読めるモデルでの画像、思考レベル、モデルのダウンロード・読み込み・削除ができる Models ページ、Turbo ボタン、ワンコマンドのセットアップ。
 
-Qwen4 エンジン (`src/qwen4moe/`) は独自のライセンス、Project Maya Attribution License 1.0 の下にあります:
-*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* — 対象のパスは
-[LICENSES.md](LICENSES.md) にあります。
+Qwen4 と Mistral 5 Nano のエンジンに適用されるライセンスは **Project Maya Attribution License 1.0** ([LICENSES.md](LICENSES.md))です。
+
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
+
+*Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
 
 ## <a name="quick-start"></a>クイックスタート
 
@@ -405,7 +407,7 @@ Project Maya は無料のオープンソースです。すべてのリリース�
 - ダッシュボードのフォント: Outfit (SIL Open Font License 1.1、`serve/web/fonts/OFL.txt`); アイコン: [Lucide](https://lucide.dev) (ISC License、`serve/web/LICENSE.lucide.txt`); UI ライブラリ: [Preact](https://preactjs.com) (MIT License) と [htm](https://github.com/developit/htm) (Apache License 2.0)。いずれも告知付きで `serve/web/preact.js` に同梱されています。
 - Maya は [MIT License](LICENSE) のオープンソースです。[LICENSE](LICENSE) と `third_party/` の告知は、すべてのコピーに付属します。
 
-**唯一の例外**は Qwen4 エンジン (`src/qwen4moe/`、そのテスト・ツール・ドキュメント、`tools/qwen4moe_*.py`、`tools/test_qwen4moe_*.py`、`cmake/qwen4moe.cmake`) で、**Project Maya Attribution License 1.0** (SPDX 識別子 `LicenseRef-Maya-Attribution-1.0`) の下にあります: *Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*。MIT ではなく、これを使って作られたプログラムはこの告知を表示する必要があります。すべてのパスとそのライセンスは [LICENSES.md](LICENSES.md) にあります。
+**Qwen4 · Mistral 5 Nano** — [Project Maya Attribution License 1.0](LICENSES.md) (`LicenseRef-Maya-Attribution-1.0`). 各エンジンを使用するプログラムには、該当する帰属表示が必要です。対象のパスは次の文書に記載されています。 [LICENSES.md](LICENSES.md)。
 
 ---
 

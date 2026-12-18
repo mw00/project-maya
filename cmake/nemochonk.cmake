@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 # Project Maya - nemochonk
 #
 # Build of maya-nemochonk, the NemoChonk (Mistral 5 Nano 95B-A7B Preview) engine (src/nemochonk). Modeled on

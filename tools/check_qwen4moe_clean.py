@@ -148,7 +148,10 @@ GENERATED_DIRS = ("bench/qwen4moe",)  # git-ignored output of make_tiny_gguf.py 
 ENGINE_LICENSE = "src/qwen4moe/LICENSE"
 ENGINE_LICENSE_COPIES = (ENGINE_LICENSE, "tests/qwen4moe/LICENSE", "tools/qwen4/LICENSE", "docs/qwen4moe/LICENSE")
 ENGINE_LICENSE_PATTERNS = ("src/qwen4moe/**", "tests/qwen4moe/**", "tools/qwen4/**", "tools/qwen4moe_*.py",
-                           "tools/test_qwen4moe_*.py", "docs/qwen4moe/**", "cmake/qwen4moe.cmake")
+                           "tools/test_qwen4moe_*.py", "docs/qwen4moe/**", "cmake/qwen4moe.cmake",
+                           "src/nemochonk/**", "tests/nemochonk/**", "tools/nemochonk/**",
+                           "tools/nemochonk_*.py", "tools/test_setup_nemochonk.py", "cmake/nemochonk.cmake",
+                           "include/maya/sycl_compat/nemochonk/**")
 ENGINE_SPDX = "SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0"
 # (a real header line: the marker in a comment, as a source file carries it; a test fixture that spells the marker in a
 #  string is not a header)
@@ -2412,6 +2415,8 @@ def base_changes(root, ref):
 def in_engine_licence_paths(rel):
     """True for a path the owner put under the engine's own licence: the engine paths (docs/qwen4moe and the
     tools' scripts included), a wider set than the plan's clean set, which the guard's other rules scan."""
+    if rel == "tools/nemochonk/chat_template.jinja":
+        return False
     return any(_match(p, rel) for p in ENGINE_LICENSE_PATTERNS)
 
 
@@ -2440,6 +2445,13 @@ def check_licences(repo, texts, rep, enforce=False):
             rep.add(LICENSE_RULE, rel, 0, f"the licence here differs from {ENGINE_LICENSE} (one text, copied)")
         else:
             lic["copies"].append(rel)
+    if any(path.startswith("src/nemochonk/") for path in repo.files):
+        mistral = want.replace(b"Qwen4 engine by", b"Mistral 5 Nano engine by")
+        for rel in ("src/nemochonk/LICENSE", "tests/nemochonk/LICENSE", "tools/nemochonk/LICENSE"):
+            if rel not in repo.file_set or repo.data(rel) != mistral:
+                rep.add(LICENSE_RULE, rel, 0, "expected the same licence terms with the Mistral 5 Nano notice")
+            else:
+                lic["copies"].append(rel)
     if ROOT_LICENSE not in repo.file_set:
         rep.add(LICENSE_RULE, ROOT_LICENSE, 0, "the root LICENSE is missing (the rest of Maya is MIT)")
     else:
@@ -2455,7 +2467,7 @@ def check_licences(repo, texts, rep, enforce=False):
         if text is None:
             text = repo.text(rel)
         if text is not None and _ENGINE_SPDX_LINE.search(text):
-            rep.add(LICENSE_RULE, rel, 0, "carries the Qwen4 engine's SPDX header outside the engine paths")
+            rep.add(LICENSE_RULE, rel, 0, "carries the attribution licence SPDX header outside the engine paths")
     # the engine-path files that should carry the header, and do not (a report until --licence-enforce)
     for rel in repo.files:
         if not in_engine_licence_paths(rel) or _base(rel) == "LICENSE":

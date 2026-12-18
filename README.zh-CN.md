@@ -37,9 +37,11 @@
 - **同时处理多个请求：** GLM-5.3-Flash、DeepSeek-V4.1-Flash (1214 和 1017) 和 MiniMax-M3.1-Flash 最多可同时回答 8 个请求，适合运行多个会话的智能体，或多人共用一台电脑。
 - **开箱即用：** 浏览器里的聊天和实时监控、能读图的模型都支持图片、思考级别、可下载 / 加载 / 删除模型的 Models 页面、Turbo 按钮，以及一条命令完成的安装。
 
-Qwen4 引擎（`src/qwen4moe/`）采用自己的许可证 Project Maya Attribution License 1.0：
-*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* —— 适用路径见
-[LICENSES.md](LICENSES.md)。
+Qwen4 和 Mistral 5 Nano 引擎采用 **Project Maya Attribution License 1.0** ([LICENSES.md](LICENSES.md))。
+
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
+
+*Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
 
 ## <a name="quick-start"></a>快速开始
 
@@ -404,7 +406,7 @@ Project Maya 免费且开源。每个版本在发布前都会在我们自己的 
 - 仪表盘的字体：Outfit (SIL Open Font License 1.1，`serve/web/fonts/OFL.txt`)；图标：[Lucide](https://lucide.dev) (ISC License，`serve/web/LICENSE.lucide.txt`)；UI 库：[Preact](https://preactjs.com) (MIT License) 和 [htm](https://github.com/developit/htm) (Apache License 2.0)，连同它们的声明一起打包在 `serve/web/preact.js` 中。
 - Maya 以 [MIT License](LICENSE) 开源；[LICENSE](LICENSE) 和 `third_party/` 中的声明会随每份副本保留。
 
-**唯一的例外**是 Qwen4 引擎 —— `src/qwen4moe/`、其测试、工具和文档、`tools/qwen4moe_*.py`、`tools/test_qwen4moe_*.py` 以及 `cmake/qwen4moe.cmake` —— 它采用 **Project Maya Attribution License 1.0**（SPDX 标识符 `LicenseRef-Maya-Attribution-1.0`）：*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*。它不是 MIT 许可证，基于它构建的程序必须显示该声明。[LICENSES.md](LICENSES.md) 列出了每个路径及其许可证。
+**Qwen4 · Mistral 5 Nano** — [Project Maya Attribution License 1.0](LICENSES.md) (`LicenseRef-Maya-Attribution-1.0`). 使用这些引擎的程序必须显示相应的署名声明。适用路径见 [LICENSES.md](LICENSES.md)。
 
 ---
 
