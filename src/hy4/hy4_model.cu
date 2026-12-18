@@ -16024,6 +16024,7 @@ bool Model::chats_weave() const {   // (two GPUs: HY4_PP's stages (rd_turn), one
     return m->rows_env() && m->chats_why_not().empty() &&
            (m->pp.on ? m->pp.head1 && m->pp.host : !m->two_layer() && m->tp <= 1);
 }
+bool Model::chats_weave_two() const { return m->pp.on && chats_weave(); }
 std::string Model::chats_note() const { return m->chats_note; }
 std::string Model::chats_why_not() const { return m->chats_off.empty() ? m->chats_why_not() : m->chats_off; }
 bool Model::has_mtp() const { return m->M.mtp; }

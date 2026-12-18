@@ -296,7 +296,7 @@
             }
             how = ChatRun::kOverlap;   // (one request alone: a window alone through the Rows runner, as kSerial gives it)
         }
-        if (how == ChatRun::kOverlap && rows_env()) return rows_go(jobs, err);   // (HY4_ROWS=1: hy4_rows_run.inc)
+        if (how == ChatRun::kOverlap && rows_env()) return rows_go(jobs, err);   // (hy4_rows_run.inc; HY4_ROWS=0: below)
         runner.q[0].clear();
         runner.q[1].clear();
         runner.live = 0;

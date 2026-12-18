@@ -283,8 +283,8 @@ the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
   ([ggml-org/llama.cpp #32517](https://github.com/ggml-org/llama.cpp/pull/32517), not merged yet).
 
 - **Several requests at once:** `./maya.sh --parallel 4` (1 to 8) keeps it in the config (the dashboard's Models page:
-  Answers at once). It needs two NVIDIA GPUs with the layers split between them, and the DFly2 drafter. Two
-  answers are worked on at a time, one on each GPU: more than two take turns, for no more tokens a second in all. The
+  Answers at once). It needs the DFly2 drafter and one NVIDIA GPU, or two with the layers split between them. The running
+  answers go through the model together, and a new prompt is read between their steps. The
   engine starts as many conversations as the VRAM holds and says so where that is fewer
   ([how](SETTINGS.md#hy4-flash-several-requests-at-once)).
 

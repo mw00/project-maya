@@ -1,9 +1,11 @@
-// src/hy4/hy4_chats.hpp - two chats at once on a layer split of two GPUs (--parallel 2): while one GPU runs its layers for
-// chat A, the other one runs its own for chat B.  ("Chat" here is the docs' and the server's "conversation".)
+// src/hy4/hy4_chats.hpp - several chats at once (--parallel N): what each one owns, and the run of their answers.  Their rows
+// go through the model together (hy4_rows.hpp, HY4_ROWS).  With HY4_ROWS=0 each has a window of its own and they take turns on
+// a layer split of two GPUs: while one GPU runs its layers for chat A, the other one runs its own for chat B.
+// ("Chat" here is the docs' and the server's "conversation".)
 // The engine's plain members (Layer::kv, hring, tokens ...) are the BOUND chat's: a GPU takes another chat by exchanging
-// them (Impl::chat_bind), so attention, ffn, head_tail and dfly_draft are the same code for one chat and for two.
+// them (Impl::chat_bind), so attention, ffn, head_tail and dfly_draft are the same code for one chat and for several.
 //
-// Who may touch what while two chats run:
+// Who may touch what while several chats run over two GPUs:
 //   stage 0 (thread 0, t_pp_stage 0, GPU pp.g0): layers [0, pp.split), and the sequence's host values (ChatSeq)
 //   stage 1 (thread 1, t_pp_stage 1, GPU pp.g1): layers [pp.split, end), the head, the accept, the next draft step, and
 //                                                ChatHead.  It never reads `tokens` or `end`: a window's Engram rows

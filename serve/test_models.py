@@ -685,7 +685,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 32768})
 
     def test_hy4_two_answers_at_once(self):
-        """--parallel 2: two GPUs and the DFly2 drafter (picked, or auto), written where it changes."""
+        """--parallel N: one or two GPUs and the DFly2 drafter (picked, or auto), written where it changes."""
         cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": i, "name": "RTX 3090", "vram_gb": 24.0}
                                                                    for i in range(3)])
         cards.start()
@@ -703,8 +703,9 @@ class Settings(unittest.TestCase):
             M.apply(cfg, {"parallel": 9})
         self.assertEqual(M.flag(M.apply(two, {"draft": "auto"})["args"], "--parallel"), "2")
         self.assertEqual(M.flag(M.apply(two, {"parallel": 1})["args"], "--parallel"), "1")
-        for patch in ({"gpus": [0]}, {"gpus": [0, 1, 2]}, {"draft": "none"}):
-            with self.assertRaisesRegex(ValueError, "two NVIDIA GPUs and the DFly2"):
+        self.assertEqual(M.flag(M.apply(two, {"gpus": [0]})["args"], "--parallel"), "2")
+        for patch in ({"gpus": [0, 1, 2]}, {"draft": "none"}, {"gpus": [0], "draft": "none"}):
+            with self.assertRaisesRegex(ValueError, "one or two NVIDIA GPUs and the DFly2"):
                 M.apply(two, patch)
         with self.assertRaisesRegex(ValueError, "two NVIDIA GPUs"):
             M.apply({**cfg, "backend": "hip"}, {"parallel": 2})

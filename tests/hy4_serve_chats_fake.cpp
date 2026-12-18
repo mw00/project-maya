@@ -1,4 +1,4 @@
-// maya-hy4 --serve --parallel 2 without a GPU and without a model: the server loop as it is (src/hy4/hy4_serve_chats.inc)
+// maya-hy4 --serve --parallel N without a GPU and without a model: the server loop as it is (src/hy4/hy4_serve_chats.inc)
 // around a made-up engine.  tools/test_hy4_serve_chats.py builds and drives it; main_parts.inc is what it takes word for
 // word out of src/hy4/hy4_main.cpp (parse_ids, parse_gen, shared_start, the kept conversations, serve_settings).
 //
@@ -9,7 +9,8 @@
 //
 // Settings: FAKE_FAIL=1 the first joint run ends with an error, 2: without a text.  FAKE_EARLY=n the first n fail before they begin.
 // FAKE_NOPIN=n no pinned memory from the n-th buffer on (1: none at all).  FAKE_ROWS=1 with HY4_ROWS: its buffers too
-// (src/hy4/hy4_chats_bufs.inc, as it is).  FAKE_LOADFAIL=n every n-th load of a kept conversation stops half way.
+// (src/hy4/hy4_chats_bufs.inc, as it is), FAKE_GPUS=1: as one GPU asks for them.
+// FAKE_LOADFAIL=n every n-th load of a kept conversation stops half way.
 // FAKE_SAVE_US=n what a save takes.  FAKE_BADPOINTS=1 restore points come back with another sequence's hash.
 // FAKE_CHATS=n so many conversations (2).  FAKE_SAY_MOVES=1 a NOTE line for each move inside answers.
 // FAKE_MIXED=1 a wrong engine, for the test of the test: while two write, a row depends on the other conversation too.
@@ -98,7 +99,11 @@ enum cudaError_t { cudaSuccess = 0, cudaErrorMemoryAllocation = 2 };
 enum { cudaEventDisableTiming = 2 };
 static int pins_asked = 0, pins_live = 0, events_live = 0;
 static const char* cudaGetErrorString(cudaError_t) { return "made-up: no memory"; }
-static cudaError_t cudaSetDevice(int) { return cudaSuccess; }
+static volatile int device = 0;
+static cudaError_t cudaSetDevice(int d) {   // (the number is used: a checker sees where it was read from)
+    device = d;
+    return cudaSuccess;
+}
 static cudaError_t cudaMallocHost(void** p, size_t n) {
     static const int none_from = set_to("FAKE_NOPIN", 0);
     if (++pins_asked >= none_from && none_from > 0) return cudaErrorMemoryAllocation;
@@ -158,9 +163,10 @@ struct Impl {
         std::vector<cudaEvent_t> evs;
         size_t pinned_b = 0;
     } runner;
+    static bool one_gpu() { return set_to("FAKE_GPUS", 2) == 1; }
     struct {
-        bool on = true;
-        int g0 = 0;
+        bool on = !one_gpu();
+        int g0 = on ? 0 : -1;          // (as pp_init leaves it on one GPU)
     } pp;
     struct {
         int hc = 2, n_embd = 8, n_vocab = 300, n_layer = 4, n_used = 2;
@@ -168,8 +174,8 @@ struct Impl {
     struct {
         Eg eg;
     } pk;
-    std::vector<Gpu> G = std::vector<Gpu>(2);
-    int Tc = 64, head_gpu = 1, chat_break = 0;
+    std::vector<Gpu> G = std::vector<Gpu>(one_gpu() ? 1 : 2);
+    int Tc = 64, head_gpu = one_gpu() ? 0 : 1, chat_break = 0;
     EgSet eg_sets[kEgSets];
     const float* eg_scale = nullptr;
     ~Impl() { chats_free(); }

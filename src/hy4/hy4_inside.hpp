@@ -53,8 +53,8 @@ struct InsidePoints {
     }
 };
 
-/// --parallel 2 (HY4_CHATS_MOVE, HY4_HOT_INSIDE and HY4_HOT_INSIDE_SWAPS as set, null or empty: not set): whether the experts move
-/// while two answers are written.  They do unless HY4_CHATS_MOVE is 0.  With no word about the points they are the ones it was
+/// --parallel N (HY4_CHATS_MOVE, HY4_HOT_INSIDE and HY4_HOT_INSIDE_SWAPS as set, null or empty: not set): whether the experts move
+/// while several answers are written.  They do unless HY4_CHATS_MOVE is 0.  With no word about the points they are the ones it was
 /// measured with, every 128 tokens and at most 200 swaps at each, for an answer that is alone too.  Points that are set stay as
 /// they are, "0" among them: then nothing moves inside an answer
 inline bool two_move(const char* move, const char* at, const char* most, InsidePoints& p, int& n_most) {

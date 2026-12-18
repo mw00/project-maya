@@ -2442,6 +2442,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-hy4: %s\n", why.c_str());
         return 2;
     }
+    if (const int f = hy4::chats_test_env(o.chats_tests, std::getenv("HY4_CHATS_BREAK"));
+        serving && hy4::chats_fault_never(f, hy4::rows_asked(std::getenv("HY4_ROWS")))) {
+        std::fprintf(stderr, "maya-hy4: HY4_CHATS_BREAK=%d never comes with HY4_ROWS %s: nothing would be tested\n", f,
+                     hy4::rows_asked(std::getenv("HY4_ROWS")) ? "on" : "off");
+        return 2;
+    }
     if ((drafting == "auto" || drafting == "on") && kld.empty() &&
         !pick_drafting(o, drafting, argv[0], child_args, err)) {
         std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
@@ -2453,7 +2459,16 @@ int main(int argc, char** argv) {
     }
     for (const auto& l : m.info_lines()) std::fprintf(stderr, "%s\n", l.c_str());
     if (chats_fault) {
-        const std::string l = hy4::chats_fault_line(hy4::chats_test_env(true, std::getenv("HY4_CHATS_BREAK")));
+        const int f = hy4::chats_test_env(true, std::getenv("HY4_CHATS_BREAK"));
+        const char* order = std::getenv("HY4_READ_ORDER");
+        const bool woven = !(order && std::string(order) == "arrival") && last_alone() && m.chats_room() > 1 && m.chats_weave_two();
+        // (known only now: the GPUs the layers are on)
+        if (serving && ((f == hy4::kFaultPos && !woven) || (f == hy4::kFaultSnap && (!woven || o.snap_every <= 0)))) {
+            std::fprintf(stderr, "maya-hy4: HY4_CHATS_BREAK=%d comes only where two GPUs read a prompt between the answers' windows: "
+                                 "nothing would be tested\n", f);
+            return 2;
+        }
+        const std::string l = hy4::chats_fault_line(f);
         std::fprintf(stderr, "maya-hy4: %s\n", l.c_str());
         if (serving) std::printf("NOTE %s\n", l.c_str());
     }

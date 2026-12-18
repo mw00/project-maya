@@ -827,7 +827,7 @@ QWEN_QUANTS = ("q5_k_m", QWEN_UD)
 # file, and a picture's room (HY4_VISION_GIB while it is read) is lent by the engine's prompt buffers, idle then -
 # no VRAM is kept for pictures, so every card that runs the model reads them at full size (an 8 GB card's buffers at
 # its 256-token chunk: 1.0 GB).  It thinks at one level (high) or not at all (no_think); its sampling is its
-# generation_config.json's (maya_quants.MODEL_DEFAULTS["hy4"]); one request at a time.  Each Maya size in <models
+# generation_config.json's (maya_quants.MODEL_DEFAULTS["hy4"]); one request at a time unless --parallel asks for more.  Each Maya size in <models
 # folder>/<its full name> (a layout of it: <name>-8GB), its config maya-hy4-flash-maya-xs.json; the Q4_K_M in <models
 # folder>/Hy4-flash, its config maya-hy4-flash.json.
 HY4 = Q.MODEL["hy4"]                               # "Hy4-Flash" (its id: the installer record, --model)
@@ -3351,7 +3351,7 @@ def setup_title(cfg: dict) -> str:
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
 # parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step);
-# and Hy4-Flash's (maya-hy4 --parallel N: a layer split over two GPUs, as many conversations as the VRAM holds)
+# and Hy4-Flash's (maya-hy4 --parallel N: one GPU or a layer split over two, as many conversations as the VRAM holds)
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "hy4")
 
 
@@ -17312,8 +17312,8 @@ def main() -> int:
                          "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
                          "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
                          "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
-                         "no drafting while N is above 1; Hy4-Flash: on two NVIDIA GPUs with the layers split and the "
-                         "DFly2 drafter, two worked on at a time, so more than 2 add no speed); Inkling 2 Small and Qwen-3.8-Flash-Next serve one request at a time")
+                         "no drafting while N is above 1; Hy4-Flash: on one NVIDIA GPU or on two with the "
+                         "layers split between them, with the DFly2 drafter); Inkling 2 Small and Qwen-3.8-Flash-Next serve one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "

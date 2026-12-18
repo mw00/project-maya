@@ -1,19 +1,19 @@
-// src/hy4/hy4_serve_chats.inc - inside hy4_main.cpp: --serve with --parallel 2, two conversations at once on a layer split
-// of two GPUs (hy4_chats.hpp).  serve/server.py's protocol for several requests, as maya-mm3 has it: READY ... multi=2,
+// src/hy4/hy4_serve_chats.inc - inside hy4_main.cpp: --serve with --parallel N, several conversations at once on one GPU or on
+// a layer split of two (hy4_chats.hpp).  serve/server.py's protocol for several requests, as maya-mm3 has it: READY ... multi=N,
 // each GEN / GENI line carries rid=<id>, every line a request causes carries it behind its keyword, STOP <rid> ends that
 // request alone, STOP and WRAP are for all.
 //
-// A request alone runs as in serve(): one round after the other, HY4_AHEAD and all.  While two write, Model::chats_go
-// overlaps their rounds.  The change from one to the other is always at one point of an answer: its next token is written
+// A request alone runs as in serve(): one round after the other, HY4_AHEAD and all.  While several write, Model::chats_go
+// runs their rounds together.  The change from one to the other is always at one point of an answer: its next token is written
 // and not read yet (hy4::Answer::shown).  The windows are cut alike in both, so the same request gives the same tokens
 // either way as long as no expert moves - a next turn too, alone or not, while its conversation keeps its place in the caches
 // (read again from its start it is cut elsewhere, which rounds differently), but not always those of --parallel 1 (finish()
 // says why: the last token of the answer before it is read again here).  Experts move when nobody else writes: after an
 // answer, and inside one that is alone.
-// While two write as well (HY4_CHATS_MOVE=0: not) - at a point of either one both stop, the experts the two of them used move,
-// both go on.  An answer then depends on what was written beside it and cannot be repeated.
+// While several write as well (HY4_CHATS_MOVE=0: not) - at a point of any of them all stop, the experts they used move, all
+// go on.  An answer then depends on what was written beside it and cannot be repeated.
 //
-// Kept conversations (MAYA_HY4_SLOT_KEEP) are one list for both: a request that does not go on with what its conversation
+// Kept conversations (MAYA_HY4_SLOT_KEEP) are one list for all: a request that does not go on with what its conversation
 // holds sets that aside and takes its own back.  Only a conversation nobody writes in is touched, and no stage runs meanwhile.
 //
 // Not here yet, each said in one line: pictures beside another conversation (the request waits until it is alone), and
@@ -75,7 +75,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
         const char* e = std::getenv("HY4_CHATS_MOVE");
         const bool on = hy4::two_move(e, std::getenv("HY4_HOT_INSIDE"), std::getenv("HY4_HOT_INSIDE_SWAPS"), inside, inside_most) && m.can_swap();
         if (!on && (!e || std::atoi(e) == 0)) return false;   // (not asked for: nothing to say)
-        std::printf("NOTE HY4_CHATS_MOVE%s\n", on ? ": experts move while two answers are written, the same request is not repeated word for word (0: they do not)"
+        std::printf("NOTE HY4_CHATS_MOVE%s\n", on ? ": experts move while several answers are written, the same request is not repeated word for word (0: they do not)"
                                                   : " is off: it needs HY4_HOT_INSIDE's points and an engine that moves experts");
         std::fflush(stdout);
         return on;
@@ -474,7 +474,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
 
     std::string line;
     bool quit = false;
-    bool one_only = false;             // (the windows of two had no pinned memory: one request at a time from then on)
+    bool one_only = false;             // (the windows of several had no pinned memory: one request at a time from then on)
 
     // (HY4_ROWS) a request that comes while others write is read between their windows and its answer joins
     // them (HY4_READ_ORDER=arrival: as before, they park while its prompt is read).  Only one that needs nothing but its
@@ -838,7 +838,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
             const int c = pick(g, kept);
             if (std::string why; c >= 0 && !run.empty() && !m.chats_ready(why)) {   // (asked before its prompt is read)
                 one_only = true;
-                std::fprintf(stderr, "maya hy4 serve: no pinned memory for two answers at once (%s): one request at a time from now on\n",
+                std::fprintf(stderr, "maya hy4 serve: no pinned memory for several answers at once (%s): one request at a time from now on\n",
                              why.c_str());
                 ++w;
                 continue;

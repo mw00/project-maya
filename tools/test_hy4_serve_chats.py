@@ -1,4 +1,4 @@
-"""maya-hy4 --serve --parallel 2: the server loop (src/hy4/hy4_serve_chats.inc) around a made-up engine, no GPU, no model.
+"""maya-hy4 --serve --parallel N: the server loop (src/hy4/hy4_serve_chats.inc) around a made-up engine, no GPU, no model.
 
 Every answer given beside another one has to be the answer the same request gets alone.  tests/hy4_serve_chats_fake.cpp says
 what the engine does and which settings (FAKE_...) break it on purpose.  MAYA_TEST_CXXFLAGS adds flags to the build, for
@@ -188,7 +188,7 @@ class ServeChats(unittest.TestCase):
         (d / "main_parts.inc").write_text(main_parts(), encoding="utf-8")
         (d / "cuda_runtime.h").write_text(CUDA, encoding="utf-8")
         cls.exe = str(d / "fake")
-        subprocess.run(["c++", "-std=c++20", "-O1", "-g", "-Wall", "-Wno-unused-function", "-pthread",
+        subprocess.run(["c++", "-std=c++20", "-O1", "-g", "-Wall", "-Wno-unused-function", "-pthread", "-D_GLIBCXX_ASSERTIONS",
                         *os.environ.get("MAYA_TEST_CXXFLAGS", "").split(), f"-I{d}", *(f"-I{ROOT / i}" for i in
                         ("include", "src/hy4", "src/mm3")), str(ROOT / "tests/hy4_serve_chats_fake.cpp"),
                         str(ROOT / "src/spec/suffix_drafter.cpp"), "-o", cls.exe],
@@ -527,14 +527,14 @@ class ServeChats(unittest.TestCase):
             rc = e.quit()
             return out, rc, e
 
-        for rows in ("0", "1"):
-            want, rc, e = two({"FAKE_ROWS": rows})
+        for rows, gpus in (("0", "2"), ("1", "2"), ("1", "1")):
+            want, rc, e = two({"FAKE_ROWS": rows, "FAKE_GPUS": gpus})
             self.assertEqual((rc, e.count(", 2 at once") > 0), (0, True))
             asked = [int(x) for line in e.err for x in re.findall(r"buffers: (\d+) asked for", line)][0]
             self.assertEqual(asked, 20 if rows == "1" else 14)   # (2 windows of 3 and their 2 of the Engram, 2 Rows' 2, 2 Rows of 3)
             for n in range(1, asked + 1):
-                with self.subTest(rows=rows, no_memory_from=n):
-                    got, rc, e = two({"FAKE_ROWS": rows, "FAKE_NOPIN": str(n)})
+                with self.subTest(rows=rows, gpus=gpus, no_memory_from=n):
+                    got, rc, e = two({"FAKE_ROWS": rows, "FAKE_GPUS": gpus, "FAKE_NOPIN": str(n)})
                     self.assertEqual((rc, e.strange, got), (0, [], want))
                     self.assertEqual([a[2] for a in got.values()], [None, None])
                     self.assertEqual(e.order, ["T 1", "DONE 1", "T 2", "DONE 2"])

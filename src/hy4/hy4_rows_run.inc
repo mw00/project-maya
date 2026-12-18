@@ -4,8 +4,8 @@
 // the first.  A request stays in its slot (i % 2 of the requests in their order) until the other slot's requests have all
 // ended: then that slot takes half of them at their next round.  One GPU: one slot, every layer and the head in one go.
 // Per segment: its place's caches (attn_rows), its Engram rows from its own tokens (engram_window), its drafter
-// state (rows_draft), its HY4_HOT picks, its accept.  HY4_ROWS=1 takes it for several chats instead of one window a
-// chat (chats_go); off by default until --parallel N turns it on.  Tensor parallel and the helper split (whose graphs are
+// state (rows_draft), its HY4_HOT picks, its accept.  Several chats run so (chats_go);
+// HY4_ROWS=0: one window a chat, the chats in turns over the two stages.  Tensor parallel and the helper split (whose graphs are
 // captured for one window's pointers) never meet Rows: chats_why_not refuses them
     struct RowsBuf {
         int* pos = nullptr;            // pinned [3][Tc]: the rows' positions, as Impl::h_pos (pos, lo, nk)
@@ -297,11 +297,8 @@
             std::copy(from, from + (size_t) g0.rows * nu, p.pend.begin() + (size_t) il * W * nu);
         }
     }
-    static bool rows_env() {
-        static const bool on = [] {
-            const char* e = std::getenv("HY4_ROWS");
-            return e && std::atoi(e) != 0;
-        }();
+    static bool rows_env() {   // (on; 0: off)
+        static const bool on = rows_asked(std::getenv("HY4_ROWS"));
         return on;
     }
     // the host part of Rows before stage 0's layers: every row's embedding into h_x, its position into b.pos (win_begin's
@@ -653,7 +650,7 @@
             runner.cv.notify_all();
         }
     }
-    // the jobs' answers through Rows (chats_go's work with HY4_ROWS=1): as chats_go before and after, the slots between.
+    // the jobs' answers through Rows (chats_go's work but with HY4_ROWS=0): as chats_go before and after, the slots between.
     // runner.live counts the slots in flight
     bool rows_go(std::vector<ChatJob>& jobs, std::string& err) {
         if (jobs.size() > (size_t) kParMax) {
@@ -697,7 +694,7 @@
                 runner.q[1].push_back(s);   // (its first drafts)
             }
         }
-        // (a line a run: the checks demand it where HY4_ROWS is on and its absence where it is off)
+        // (a line a run: the checks demand it where Rows run and its absence with HY4_ROWS=0)
         std::fprintf(stderr, "maya-hy4: rows: %zu requests in %d slots (HY4_ROWS)\n", jobs.size(), runner.live);
         sh[1].st = Stats();
         bool ok = true;

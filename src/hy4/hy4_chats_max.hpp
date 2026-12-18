@@ -51,6 +51,16 @@ inline std::string chats_fit_note(int asked, const ChatsFit& f) {
 // --chats-fault on the command line, and without it what the environment says (value: null, not set) counts for nothing
 inline int chats_test_env(bool asked, const char* value) { return asked && value ? std::atoi(value) : 0; }
 
+// HY4_ROWS: on, 0: off (value: null, not set)
+inline bool rows_asked(const char* value) { return !(value && *value && std::atoi(value) == 0); }
+
+// a fault that sits only where the server goes with HY4_ROWS=0 (ChatFault: the row counts, the window, the move, the ring): with
+// the Rows on it never comes, and a test that asks for it would pass without it.  13 and 14 (a read's positions, its restore
+// points) the other way round: only with the Rows is a prompt read between the answers
+inline bool chats_fault_never(int fault, bool rows) {
+    return rows ? fault == 2 || fault == 5 || fault == 6 || fault == 11 : fault == 13 || fault == 14;
+}
+
 // what a start with --chats-fault says, on stderr and in the server's log, whether a fault is set or not
 inline std::string chats_fault_line(int fault) {
     return "TEST START (--chats-fault): " + (fault ? "HY4_CHATS_BREAK=" + std::to_string(fault) + " puts a fault in on purpose, ANSWERS CAN BE WRONG"
