@@ -6116,8 +6116,8 @@ bool host_xfer() {
 void host_wait(const unsigned* flag, unsigned seq) {
     static const int secs = [] {
         const char* e = std::getenv("DS4_XFER_TIMEOUT_S");
-        const int v = e != nullptr ? std::atoi(e) : 60;
-        return v > 0 ? v : 60;
+        const int v = e != nullptr ? std::atoi(e) : 600;
+        return v > 0 ? v : 600;
     }();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(secs);
     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
