@@ -49,10 +49,6 @@ namespace {
 constexpr int kBlk = 32;
 constexpr int kBlkBytes = 17;  // 1 E8M0 scale + 16 packed E2M1 bytes
 constexpr int kCodes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-constexpr float kVals[16] = {
-    0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
-    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
-};
 
 inline float e8m0_half_f32(uint32_t c) {
     const uint32_t bits = (c >= 2u) ? ((c - 1u) << 23) : (0x00200000u << c);
@@ -865,11 +861,11 @@ bool lookup_mx_ops(const char * name, MxCpuOps & out) {
 
 std::string g_tier_report;
 
-MxCpuOps pick_mx_ops() {
+MxCpuOps pick_mx_ops_mode(bool batched) {
     const char * forced = std::getenv("MAYA_NC_CPU_TIER");
     MxCpuOps out{};
     if (forced && lookup_mx_ops(forced, out)) {
-        g_tier_report = std::string("MAYA_NC_CPU_TIER=") + out.name;
+        if (!batched) { g_tier_report = std::string("MAYA_NC_CPU_TIER=") + out.name; }
         return out;
     }
     std::vector<MxCpuOps> cands;
@@ -880,41 +876,47 @@ MxCpuOps pick_mx_ops() {
     }
     if (cands.empty()) {
         lookup_mx_ops("scalar", out);
-        g_tier_report = "scalar";
+        if (!batched) { g_tier_report = "scalar"; }
         return out;
     }
     if (cands.size() == 1) {
-        g_tier_report = cands[0].name;
+        if (!batched) { g_tier_report = cands[0].name; }
         return cands[0];
     }
     // Micro-benchmark available vector tiers on a small L2-warm MXFP4 tile (inspired by ds4_gguf_cpu.cpp)
     // so CPUs that throttle AVX-512 or have faster AVX-VNNI pick their empirically fastest tier (~1-2 ms).
+    // Small-T decode (n=1,4) and batched prefill (n=8) are benchmarked independently (all tiers are bit-exact).
     constexpr int K = 768;
     constexpr int R = 64;
     const size_t rb = (size_t) (K / kBlk) * (size_t) kBlkBytes;
     std::vector<uint8_t> w((size_t) R * rb);
     for (size_t i = 0; i < w.size(); ++i) { w[i] = (uint8_t) ((i * 37u + 13u) & 0xffu); }
     const size_t ab = mx_act_bytes(K);
-    std::vector<uint8_t> act_buf(4u * ab, 0);
+    std::vector<uint8_t> act_buf(8u * ab, 0);
     std::vector<float> xf(K);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         for (int j = 0; j < K; ++j) { xf[j] = ((float) (((i * 19 + j * 11) & 31) - 16)) * 0.05f; }
         cands[0].quant(xf.data(), 0, K / kBlk, act_buf.data() + (size_t) i * ab, K);
     }
-    const uint8_t * ap[4] = {act_buf.data(), act_buf.data() + ab, act_buf.data() + 2 * ab, act_buf.data() + 3 * ab};
-    alignas(64) float ybuf[4][R];
-    float * yp[4] = {ybuf[0], ybuf[1], ybuf[2], ybuf[3]};
+    const uint8_t * ap[8];
+    alignas(64) float ybuf[8][R];
+    float * yp[8];
+    for (int i = 0; i < 8; ++i) { ap[i] = act_buf.data() + (size_t) i * ab; yp[i] = ybuf[i]; }
     // Warm up
-    for (const auto & op : cands) { op.rows(w.data(), rb, K, 0, R, ap, 4, yp, false); }
+    for (const auto & op : cands) { op.rows(w.data(), rb, K, 0, R, ap, batched ? 8 : 4, yp, false); }
     std::vector<double> best_us(cands.size(), 1e18);
     constexpr int kRounds = 4;
-    constexpr int kReps = 6;
+    const int kReps = batched ? 4 : 6;
     for (int r = 0; r < kRounds; ++r) {
         for (size_t c = 0; c < cands.size(); ++c) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int rep = 0; rep < kReps; ++rep) {
-                cands[c].rows(w.data(), rb, K, 0, R, ap, 1, yp, false);
-                cands[c].rows(w.data(), rb, K, 0, R, ap, 4, yp, false);
+                if (batched) {
+                    cands[c].rows(w.data(), rb, K, 0, R, ap, 8, yp, false);
+                } else {
+                    cands[c].rows(w.data(), rb, K, 0, R, ap, 1, yp, false);
+                    cands[c].rows(w.data(), rb, K, 0, R, ap, 4, yp, false);
+                }
             }
             const double us = (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::steady_clock::now() - t0).count() * 1e-3;
@@ -926,17 +928,24 @@ MxCpuOps pick_mx_ops() {
         // Prefer wider/newer tier on near-ties (< 2%)
         if (best_us[c] < best_us[best_idx] * 0.98) { best_idx = c; }
     }
-    g_tier_report.clear();
-    for (size_t c = 0; c < cands.size(); ++c) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%s%s %.0fus", c ? ", " : "", cands[c].name, best_us[c]);
-        g_tier_report += buf;
+    if (!batched) {
+        g_tier_report.clear();
+        for (size_t c = 0; c < cands.size(); ++c) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%s%s %.0fus", c ? ", " : "", cands[c].name, best_us[c]);
+            g_tier_report += buf;
+        }
     }
     return cands[best_idx];
 }
 
 const MxCpuOps & get_mx_ops() {
-    static const MxCpuOps ops = pick_mx_ops();
+    static const MxCpuOps ops = pick_mx_ops_mode(false);
+    return ops;
+}
+
+const MxCpuOps & get_mx_ops_batch() {
+    static const MxCpuOps ops = pick_mx_ops_mode(true);
     return ops;
 }
 
@@ -1336,7 +1345,9 @@ void mxfp4_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuMoeScratch
                          const int32_t * exp_off, const int32_t * pair_toks, const float * pair_wts,
                          const float * latent, float * out_routed,
                          int T, int L, int Fx) {
-    mxfp4_moe_cpu_batch_impl(get_mx_ops(), pools, n_pools, scratch,
+    const int n_pairs = (n_uniq > 0 && exp_off) ? exp_off[n_uniq] : 0;
+    const MxCpuOps & ops = (T >= 32 && n_uniq > 0 && n_pairs >= 4 * n_uniq) ? get_mx_ops_batch() : get_mx_ops();
+    mxfp4_moe_cpu_batch_impl(ops, pools, n_pools, scratch,
                              n_uniq, up_ptrs, dn_ptrs, exp_off, pair_toks, pair_wts,
                              latent, out_routed, T, L, Fx);
 }

@@ -11583,9 +11583,8 @@ class cuda_backend final : public backend {
                                 est_gpu_us_per_exp_ = ((double) (up_st + dn_st) / (std::max(1.0, d.pcie_gbps) * 1e3)) + 50.0;
                             }
                         }
-                        // Calibrate CPU cost per pair from measured cold-RAM MXFP4 throughput (frozen for determinism)
-                        const double eff_cpu_gbps = std::max(5.0, cpu_probe_gbps_);
-                        est_cpu_us_per_pair_ = ((double) (up_st + dn_st) / (eff_cpu_gbps * 1e3)) * 0.18;
+                        // Fixed deterministic prefill cost seed (matches 0977e596 sweet spot, frozen for session determinism)
+                        est_cpu_us_per_pair_ = 280.0 / (double) std::max(1, moe_cpu_threads_);
                         prefill_stage_ok_ = true;
                     } else {
                         for (DevCtx & d : devs_) { d.stage_ready = false; }
@@ -14612,7 +14611,9 @@ class cuda_backend final : public backend {
 
         // Enqueue VRAM-resident experts on st BEFORE running CPU experts so both execute in parallel!
         if (n_gpu_u > 0) {
-            NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
+            if (!l.up_table_d) {
+                NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
+            }
             NCCK(cudaMemcpyAsync(w.moe_uniq_eids, h_vram_uniq_, (size_t) n_gpu_u * sizeof(int32_t),
                                  cudaMemcpyHostToDevice, st));
             NCCK(cudaMemcpyAsync(w.moe_exp_off, h_vram_off_, (size_t) (n_gpu_u + 1) * sizeof(int32_t),
@@ -15046,10 +15047,18 @@ class cuda_backend final : public backend {
                     up_arr[X] = moe_c_up_ptrs_[X].data();
                     dn_arr[X] = moe_c_dn_ptrs_[X].data();
                 }
+                const auto tc0 = (T >= 128 && prefill_stage_ok_) ? std::chrono::steady_clock::now()
+                                                                 : std::chrono::steady_clock::time_point{};
                 nc::mxfp4_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_cpu_scratch_,
                                         n_cpu_u, up_arr, dn_arr,
                                         moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
                                         h_moe_lat_, h_moe_routed_, T, (int) L_, (int) Fx_);
+                if (T >= 128 && prefill_stage_ok_ && c_tot >= 64) {
+                    const double cpu_us = (double) std::chrono::duration_cast<std::chrono::microseconds>(
+                                              std::chrono::steady_clock::now() - tc0).count();
+                    const double obs = cpu_us / (double) c_tot;
+                    est_cpu_us_per_pair_ = (est_cpu_us_per_pair_ > 0.0) ? (0.7 * est_cpu_us_per_pair_ + 0.3 * obs) : obs;
+                }
             }
 #if !defined(MAYA_USE_SYCL)
             if (n_stage_u > 0) {
@@ -15059,7 +15068,10 @@ class cuda_backend final : public backend {
                 } else {
                     run_stage_feeder();
                 }
-                (void) gpu_stage_us;
+                if (gpu_stage_us > 100.0) {
+                    const double obs = gpu_stage_us / (double) n_stage_u;
+                    est_gpu_us_per_exp_ = (est_gpu_us_per_exp_ > 0.0) ? (0.7 * est_gpu_us_per_exp_ + 0.3 * obs) : obs;
+                }
             }
 #endif
             if (n_gpu_u > 0 || n_stage_u > 0) {
