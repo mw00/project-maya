@@ -1419,7 +1419,7 @@ class EngineEndsItself(unittest.TestCase):
             for t in eng.generate([1, 2, 3], 16, {}, cancel):
                 got.append(t)
                 if len(got) == 1:
-                    {"stop": eng.stop, "pause": eng.pause, "cancel": cancel.set}[how]()
+                    {"stop": eng.cut, "pause": eng.pause, "cancel": cancel.set}[how]()
             self.assertEqual(eng.last.get("finish") if how != "cancel" else "cancel", "cancel", how)
             # a pause is per request: the next one's own "cancel" is an error again
             if how == "pause":
