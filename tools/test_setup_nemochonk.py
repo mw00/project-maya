@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
@@ -201,6 +202,52 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         self.assertIsNone(maya.model_option(a))
         self.assertEqual(a.model, maya.NEMOCHONK)
         self.assertEqual(a.nemochonk_quant, "maya-l")
+
+    def test_wsl_setup_defaults_to_linux_ext4_and_warns_ram(self):
+        a = SimpleNamespace(models_dir=None, model_dir=None, no_vision=False, yes=True)
+        warns, oks = [], []
+        fake_home = Path("/home/testuser")
+        win_root = Path("/mnt/c/Maya-data/models")
+        win_dir = win_root / maya.NEMOCHONK
+        with (mock.patch.object(maya.S, "is_wsl", return_value=True),
+              mock.patch.object(maya.S, "wsl_windows_drive", side_effect=lambda p: str(p).startswith("/mnt/")),
+              mock.patch.object(maya.S, "wsl_host_ram_gb", return_value=64.0),
+              mock.patch.object(maya, "mem_gb", return_value=(31.0, 28.0)),
+              mock.patch.object(maya, "_nemochonk_wsl_free_gb", return_value=120.0),
+              mock.patch.object(Path, "home", return_value=fake_home),
+              mock.patch.object(maya, "ok", side_effect=oks.append),
+              mock.patch.object(maya, "warn", side_effect=warns.append)):
+            mr, d = maya.nemochonk_wsl_setup(a, win_root, win_dir, "maya-l", {})
+        self.assertEqual(mr, fake_home / "maya-models")
+        self.assertEqual(d, fake_home / "maya-models" / maya.NEMOCHONK)
+        self.assertTrue(any("Linux disk" in m for m in oks))
+        self.assertTrue(any(".wslconfig" in m and "memory=56GB" in m for m in warns))
+
+    def test_wsl_setup_keeps_path_and_warns_when_disk_tight(self):
+        a = SimpleNamespace(models_dir=None, model_dir=None, no_vision=False, yes=True)
+        warns = []
+        win_root = Path("/mnt/c/Maya-data/models")
+        win_dir = win_root / maya.NEMOCHONK
+        with (mock.patch.object(maya.S, "is_wsl", return_value=True),
+              mock.patch.object(maya.S, "wsl_windows_drive", side_effect=lambda p: str(p).startswith("/mnt/")),
+              mock.patch.object(maya.S, "wsl_host_ram_gb", return_value=64.0),
+              mock.patch.object(maya, "mem_gb", return_value=(56.0, 52.0)),
+              mock.patch.object(maya, "_nemochonk_wsl_free_gb", return_value=20.0),
+              mock.patch.object(Path, "home", return_value=Path("/home/testuser")),
+              mock.patch.object(maya, "warn", side_effect=warns.append)):
+            mr, d = maya.nemochonk_wsl_setup(a, win_root, win_dir, "maya-l", {})
+        self.assertEqual(mr, win_root)
+        self.assertEqual(d, win_dir)
+        self.assertTrue(any("9p" in m and "20 GB free" in m for m in warns))
+        self.assertFalse(any(".wslconfig" in m for m in warns))
+
+    def test_wsl_setup_noop_outside_wsl(self):
+        a = SimpleNamespace(models_dir=None, model_dir=None, no_vision=False, yes=True)
+        win_root = Path("/mnt/c/Maya-data/models")
+        win_dir = win_root / maya.NEMOCHONK
+        with mock.patch.object(maya.S, "is_wsl", return_value=False):
+            mr, d = maya.nemochonk_wsl_setup(a, win_root, win_dir, "maya-l", {})
+        self.assertEqual((mr, d), (win_root, win_dir))
 
 
 if __name__ == "__main__":

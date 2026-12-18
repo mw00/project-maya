@@ -16071,6 +16071,94 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     return cfg_path
 
 
+NEMOCHONK_WSL_DISK_SPARE_GB = 10   # (kept free beside NemoChonk files on WSL2 ext4 / C: VHDX)
+
+
+def _nemochonk_wsl_free_gb(target: Path) -> float:
+    free = shutil.disk_usage(existing(target)).free
+    if Path("/mnt/c").is_dir():     # (WSL's ext4 VHDX lives on C: by default)
+        free = min(free, shutil.disk_usage("/mnt/c").free)
+    return free / 1e9
+
+
+def nemochonk_wsl_setup(a, models_root: Path, d: Path, key: str, inst: dict) -> tuple[Path, Path]:
+    """WSL2 storage and RAM guidance for NemoChonk (no-op outside WSL).
+    (1) Avoids /mnt/c (WSL 9p ~0.6 GB/s): defaults to Linux ext4 (~/maya-models) when there is room, and
+        offers a one-time O_DIRECT copy when --model-dir points to a Windows drive.
+    (2) Explains WSL2's default 50% memory cap and the exact .wslconfig line (never edits .wslconfig)."""
+    if not S.is_wsl():
+        return models_root, d
+    shown = Q.shown("nemochonk", key)
+    m = nemochonk_entry(key) if nemochonk_published(key) else None
+    vm_mod = nemochonk_vision_model()
+    need_gb = (m["download_gb"] if m else 64.0) + (
+        vm_mod["download_gb"] if vm_mod and not getattr(a, "no_vision", False) else 0.0
+    )
+    size_gib = m["memory_gb"] if m else 60.0
+
+    explicit_dir = bool(getattr(a, "models_dir", None) or getattr(a, "model_dir", None) or
+                        inst.get("models_dir") or inst.get("model_dir"))
+    linux_home_root = Path.home() / "maya-models"
+    if not explicit_dir and S.wsl_windows_drive(models_root) and not S.wsl_windows_drive(linux_home_root):
+        free_gb = _nemochonk_wsl_free_gb(linux_home_root)
+        if free_gb >= need_gb + NEMOCHONK_WSL_DISK_SPARE_GB:
+            models_root = linux_home_root
+            d = models_root / NEMOCHONK
+            ok(f"WSL2: using the Linux disk ({d}) instead of the slower Windows mount")
+        else:
+            warn(f"WSL2: default model folder is on a Windows drive ({d}, slow 9p file sharing ~0.6 GB/s) "
+                 f"and the Linux disk has {free_gb:.0f} GB free (need {need_gb + NEMOCHONK_WSL_DISK_SPARE_GB:.0f} GB); "
+                 f"free space or pass {ME} --setup --models-dir ~/maya-models")
+    elif S.wsl_windows_drive(d):
+        linux_dst = (models_root / NEMOCHONK) if not S.wsl_windows_drive(models_root) else (linux_home_root / NEMOCHONK)
+        handled = False
+        if not S.wsl_windows_drive(linux_dst) and d.is_dir() and d.resolve() != linux_dst.resolve():
+            gguf_src, mm_src = nemochonk_find_gguf_and_mmproj(d)
+            if gguf_src is not None:
+                shards = sorted(gguf_src.parent.glob("*.gguf"))
+                shards = [p for p in shards if "mmproj" not in p.name.lower() and not p.name.lower().startswith("mtp-")]
+                copy_list = list(shards) + ([mm_src] if mm_src is not None else [])
+                total_gb = sum(p.stat().st_size for p in copy_list) / 1e9
+                if copy_list and all((linux_dst / p.name).is_file() and (linux_dst / p.name).stat().st_size == p.stat().st_size
+                                     for p in copy_list):
+                    ok(f"WSL2: using the copy on the Linux disk ({linux_dst}), not the Windows drive ({d})")
+                    models_root, d = linux_dst.parent, linux_dst
+                    if getattr(a, "model_dir", None):
+                        a.model_dir = str(d)
+                    handled = True
+                else:
+                    free_gb = _nemochonk_wsl_free_gb(linux_dst)
+                    if free_gb < total_gb + NEMOCHONK_WSL_DISK_SPARE_GB:
+                        warn(f"{shown}'s files are on a Windows drive ({d}): WSL2 reads them through slow 9p "
+                             f"(~0.6 GB/s), and there is not enough room to copy them to the Linux disk "
+                             f"({total_gb:.0f} GB + {NEMOCHONK_WSL_DISK_SPARE_GB} GB spare needed, {free_gb:.0f} GB free)")
+                        handled = True
+                    elif choose("Copy the model to the Linux disk?",
+                                [f"{shown}'s files are on a Windows drive ({d}). Under WSL2, reads from /mnt/c "
+                                 "go through 9p (~0.6 GB/s) instead of fast Linux ext4 NVMe."],
+                                [(f"Copy them to {linux_dst} ({total_gb:.0f} GB, once)", None,
+                                  "The files on the Windows drive stay; delete them yourself later."),
+                                 ("Use them where they are", "slower", None)], 0, a.yes) == 0:
+                        wsl_copy_files(copy_list, linux_dst)
+                        ok(f"{shown}: copied to Linux disk ({linux_dst}) - used from there")
+                        models_root, d = linux_dst.parent, linux_dst
+                        if getattr(a, "model_dir", None):
+                            a.model_dir = str(d)
+                        handled = True
+        if not handled and S.wsl_windows_drive(d):
+            warn(f"the model folder is on a Windows drive ({d}): Linux under WSL2 reads it several times slower "
+                 f"than its own ext4 disk - use a Linux folder instead: {ME} --setup --models-dir ~/maya-models")
+
+    host, vm = S.wsl_host_ram_gb(), mem_gb()[0]
+    want = int(min(host - INTEL_GLM_WSL_KEEP_GB, size_gib + 16)) if host else 0
+    if host and vm and vm < size_gib and want > vm + 4:
+        warn(f"WSL2 gives Linux {vm:.0f} GB of this PC's {host:.0f} GB RAM (default is 50%), so more of {shown} "
+             f"must be read from disk while it answers. To give Linux more RAM: on Windows, add memory={want}GB "
+             "under [wsl2] in %UserProfile%\\.wslconfig (create it if needed; Maya never edits it), run "
+             "'wsl --shutdown', then start Maya again")
+    return models_root, d
+
+
 def set_up_nemochonk(a, prev: dict) -> Path | None:
     """NemoChonk-Nano-95B-A7B-Preview setup steps 1-8 (CUDA sm_70+, AMD HIP Halo/Mixed/XTX, Intel Arc SYCL)."""
     if config_family(prev) != "nemochonk":
@@ -16088,6 +16176,7 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
                    Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
          Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
+    models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
     kv = "q8" if str(getattr(a, "kv", None) or prev_kv).lower() in ("q8", "q8_0", "int8") else "f16"
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
     if ctx >= 131072 and not getattr(a, "kv", None) and prev_kv == "f16":
