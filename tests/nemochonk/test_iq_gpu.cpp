@@ -91,9 +91,10 @@ std::vector<uint8_t> make_random_weights(uint32_t type, int n_rows, int n_in, ui
     std::vector<uint8_t> buf((size_t) n_rows * rb);
     for (size_t i = 0; i < buf.size(); ++i) { buf[i] = rng.next_u8(); }
 
-    const uint32_t bs = nc::block_elems(type);
-    const size_t   bb = nc::block_bytes(type);
-    const int      nb = n_in / (int) bs;
+    const nc::type_info * ti = nc::get_type_info(type);
+    const int    bs = (int) ti->block;
+    const size_t bb = (size_t) ti->bytes;
+    const int    nb = n_in / bs;
     for (int r = 0; r < n_rows; ++r) {
         uint8_t * row = buf.data() + (size_t) r * rb;
         for (int b = 0; b < nb; ++b) {
@@ -255,14 +256,14 @@ bool test_cpu_iq_pair(nc::thread_pool & p0, nc::thread_pool & p1,
             const float   wt = pair_wts[p];
             const float * x  = latent.data() + (size_t) t * (size_t) L;
             for (int r = 0; r < Fx; ++r) {
-                nc::dequantize_row(up_type, w_up + (size_t) r * up_rb, (uint64_t) L, wrow_up.data());
+                nc::dequantize_row(up_type, w_up + (size_t) r * up_rb, wrow_up.data(), L);
                 double acc = 0.0;
                 for (int i = 0; i < L; ++i) { acc += (double) wrow_up[i] * (double) x[i]; }
                 h_tmp[r] = clamped_relu2((float) acc);
             }
             float * dst = ref_out.data() + (size_t) t * (size_t) L;
             for (int r = 0; r < L; ++r) {
-                nc::dequantize_row(dn_type, w_dn + (size_t) r * dn_rb, (uint64_t) Fx, wrow_dn.data());
+                nc::dequantize_row(dn_type, w_dn + (size_t) r * dn_rb, wrow_dn.data(), Fx);
                 double acc = 0.0;
                 for (int i = 0; i < Fx; ++i) { acc += (double) wrow_dn[i] * (double) h_tmp[i]; }
                 dst[r] += wt * (float) acc;
@@ -376,12 +377,12 @@ bool test_gpu_type(uint32_t type, bool has_hip_wmma, bool has_cuda_wmma) {
     std::vector<float> ref_W_up((size_t) n_exp * Fx * L);
     std::vector<float> ref_W_dn((size_t) n_exp * L * Fx);
     for (int r = 0; r < n_exp * Fx; ++r) {
-        nc::dequantize_row(type, h_W_up.data() + (size_t) r * up_rb, (uint64_t) L,
-                           ref_W_up.data() + (size_t) r * (size_t) L);
+        nc::dequantize_row(type, h_W_up.data() + (size_t) r * up_rb,
+                           ref_W_up.data() + (size_t) r * (size_t) L, L);
     }
     for (int r = 0; r < n_exp * L; ++r) {
-        nc::dequantize_row(type, h_W_dn.data() + (size_t) r * dn_rb, (uint64_t) Fx,
-                           ref_W_dn.data() + (size_t) r * (size_t) Fx);
+        nc::dequantize_row(type, h_W_dn.data() + (size_t) r * dn_rb,
+                           ref_W_dn.data() + (size_t) r * (size_t) Fx, Fx);
     }
 
     bool ok = true;
@@ -722,7 +723,7 @@ bool test_gpu_type(uint32_t type, bool has_hip_wmma, bool has_cuda_wmma) {
             std::vector<float>    h_slot_w((size_t) n_pairs * L);
             nc::iq_gpu_d2h(h_yh.data(), d_yh.ptr, h_yh.size() * sizeof(uint16_t));
             nc::iq_gpu_d2h(h_slot_w.data(), d_slot.ptr, h_slot_w.size() * sizeof(float));
-            for (size_t i = 0; i < h_yh.size(); ++i) { h_yf[i] = nc::fp16_to_f32(h_yh[i]); }
+            for (size_t i = 0; i < h_yh.size(); ++i) { h_yf[i] = nc::fp16_to_fp32(h_yh[i]); }
 
             std::vector<float> ref_yw((size_t) n_pairs * Fx), ref_sw((size_t) n_pairs * L);
             for (int p = 0; p < n_pairs; ++p) {
@@ -767,7 +768,7 @@ bool test_gpu_type(uint32_t type, bool has_hip_wmma, bool has_cuda_wmma) {
         for (int r = 0; r < n_rows; ++r) {
             for (int c = 0; c < L; ++c) {
                 const size_t idx = (size_t) r * L + c;
-                got_f32[idx] = nc::fp16_to_f32(h_f16[idx]);
+                got_f32[idx] = nc::fp16_to_fp32(h_f16[idx]);
                 ref_f32[idx] = ref_W_up[(size_t) (row0 + r) * L + c] * w_sc;
             }
         }
@@ -838,7 +839,7 @@ bool test_gpu_embed_q6_k() {
     nc::iq_gpu_sync();
     std::vector<float> h_dst1((size_t) S * E), ref_row(E);
     nc::iq_gpu_d2h(h_dst1.data(), d_dst1.ptr, h_dst1.size() * sizeof(float));
-    nc::dequantize_row(nc::T_Q6_K, h_tab.data() + 3u * rb, (uint64_t) E, ref_row.data());
+    nc::dequantize_row(nc::T_Q6_K, h_tab.data() + 3u * rb, ref_row.data(), E);
     for (int s = 0; s < S; ++s) {
         ErrStats st = compare_vecs(h_dst1.data() + (size_t) s * E, ref_row.data(), E);
         if (st.max_abs > 1e-6f) {
@@ -858,7 +859,7 @@ bool test_gpu_embed_q6_k() {
     std::vector<float> h_dstT((size_t) T * S * E);
     nc::iq_gpu_d2h(h_dstT.data(), d_dstT.ptr, h_dstT.size() * sizeof(float));
     for (int t = 0; t < T; ++t) {
-        nc::dequantize_row(nc::T_Q6_K, h_tab.data() + (size_t) h_toks[t] * rb, (uint64_t) E, ref_row.data());
+        nc::dequantize_row(nc::T_Q6_K, h_tab.data() + (size_t) h_toks[t] * rb, ref_row.data(), E);
         for (int s = 0; s < S; ++s) {
             ErrStats st = compare_vecs(h_dstT.data() + (size_t) (t * S + s) * E, ref_row.data(), E);
             if (st.max_abs > 1e-6f) {
