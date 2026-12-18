@@ -293,6 +293,12 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_test_mixed_plan PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  if(EXISTS "${_nc_root}/tests/nemochonk/test_cpu_moe.cpp")
+    add_executable(nc_test_cpu_moe "${_nc_root}/tests/nemochonk/test_cpu_moe.cpp")
+    target_link_libraries(nc_test_cpu_moe PRIVATE nc_core)
+    set_target_properties(nc_test_cpu_moe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(NC_STANDALONE)
     add_executable(maya-nemochonk "${_nc_src}/nc_main.cpp")
     target_link_libraries(maya-nemochonk PRIVATE ${_nc_backend_libs} nc_core)
