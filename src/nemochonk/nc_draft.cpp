@@ -783,9 +783,13 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
     // If MTP has been measured enough times and consistently loses to plain 1-token decode
     // (e.g. heavy CPU-offload where verify_ms(2) + draft_ms(1) outweighs expected gain), skip MTP
     // until verify_ms(2) goes stale so plain decode and 0-ms prompt lookup run at full speed.
-    if (floor_k == 0 && mtp_n_ >= 12.0 && dstep_n_ >= 3.0 && !unsure(1) && !unsure(2)) {
+    const char * min_k_env = std::getenv("MAYA_NC_MTP_MIN_K");
+    const int eff_floor = (min_k_env && *min_k_env) ? std::clamp(std::atoi(min_k_env), floor_k, hard_max) : floor_k;
+    if (eff_floor == 0 && mtp_n_ >= 12.0 && dstep_n_ >= 3.0 && !unsure(1) && !unsure(2)) {
         const double plain_v = 1.0 / row_ms(1);
-        if (mtp_tps() < plain_v * 0.94) {
+        // Do not let cold-SSD warmup outliers permanently lock out MTP once plain verify warms up.
+        const bool cold_stale = (mtp_ms_ema_ > 0.0 && mtp_ms_ema_ > row_ms(1) * 3.0 && !unsure(1));
+        if (!cold_stale && mtp_tps() < plain_v * 0.94) {
             return 0;
         }
     }
@@ -815,7 +819,7 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
     if (max_k == 0 && (unsure(1) || unsure(2) || dstep_n_ < 3.0)) {
         max_k = 1;
     }
-    return std::clamp(max_k, floor_k, hard_max);
+    return std::clamp(max_k, eff_floor, hard_max);
 }
 
 float draft_policy::plan_mtp_min_p(float fallback_min_p) const {
@@ -2334,6 +2338,19 @@ int sampler_test(std::ostream & out, uint64_t seed, int64_t draws) {
                    lk_strong >= 3 && lk_short == 0,
                strf("draft_policy: cost-aware ask=(tight=%d,wide=%d) pmin=%.2f trim(hi=%d,lo=%d) lookup(m12=%d,m3=%d)",
                     ask_tight, ask_wide, pmin, keep_hi, keep_lo, lk_strong, lk_short));
+        // Cold-SSD warmup outlier must not permanently lock out MTP once plain verify warms up.
+        draft_policy cold_pol;
+        const float sp_ok[2] = {0.95f, 0.92f};
+        for (int r = 0; r < 14; ++r) {
+            cold_pol.observe_mtp(sp_ok, 2, 2, 2, 2, 4.0, 260.0);  // cold-SSD warmup burst
+        }
+        for (int r = 0; r < 6; ++r) {
+            cold_pol.observe_verify(1, 50.0);
+            cold_pol.observe_verify(2, 62.0);
+            cold_pol.observe_verify(3, 72.0);
+        }
+        const int ask_recovered = cold_pol.plan_mtp_ask(4, 0);
+        report(ask_recovered > 0, strf("draft_policy: cold-SSD warmup recovery ask=%d", ask_recovered));
     }
     // prompt lookup: activates on repeating sequences (lk_offered > 0, lk_kept > 0) and stays greedy bit-exact
     {

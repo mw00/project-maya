@@ -12,6 +12,27 @@
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 #include <mma.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+[[maybe_unused]] __device__ __forceinline__ int nc_iq_dp4a_sm60(int a, int b, int c) {
+    int r = c;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
+    return r;
+}
+[[maybe_unused]] __device__ __forceinline__ unsigned nc_iq_dp4a_sm60(unsigned a, unsigned b, unsigned c) {
+    unsigned r = c;
+    asm("vmad.u32.u32.u32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
+    return r;
+}
+#define __dp4a(a, b, c) nc_iq_dp4a_sm60((a), (b), (c))
+#endif
 #endif
 
 #if defined(MAYA_USE_SYCL)

@@ -26,6 +26,28 @@
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 #include <cuda_bf16.h>
 #include <mma.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+// Pascal sm_60 (Tesla P100) has no hardware dp4a; emulate signed/unsigned 4-byte dot product via vmad.
+[[maybe_unused]] __device__ __forceinline__ int nc_dp4a_sm60(int a, int b, int c) {
+    int r = c;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
+    return r;
+}
+[[maybe_unused]] __device__ __forceinline__ unsigned nc_dp4a_sm60(unsigned a, unsigned b, unsigned c) {
+    unsigned r = c;
+    asm("vmad.u32.u32.u32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
+    return r;
+}
+#define __dp4a(a, b, c) nc_dp4a_sm60((a), (b), (c))
+#endif
 #endif
 #if !defined(MAYA_USE_HIP)
 #include <cublas_v2.h>  // (SYCL: its prefill GEMM; CUDA: Q8_0 prefill SGEMM without WMMA)
@@ -1074,6 +1096,7 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_64x128_k64_kernel(
             __syncwarp();
         }
     }
+#endif
 }
 
 // Double-buffered 128x128x32 CUDA Q8_0->FP16 WMMA GEMM (Volta sm_70+, 40 KiB SMEM, 1 barrier/K-step, L2-swizzled).
@@ -1083,6 +1106,9 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_128x128_k32_db_kernel(
         const __half * __restrict__ Wd, const __half * __restrict__ x16,
         const float * __restrict__ x16_scale, float * __restrict__ y, int y_stride,
         int n_out, int n_in, int T, __half * __restrict__ y_h = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -1513,6 +1539,56 @@ __global__ void dequant_bf16_to_f32_kernel(const uint16_t * __restrict__ W, floa
     const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
     if (idx >= total) { return; }
     dst[idx] = __uint_as_float(((uint32_t) W[(size_t) row0 * (size_t) n_in + idx]) << 16);
+}
+
+// One thread per 16 values: rows [row0, row0 + rows) of a packed Q8_0 matrix as row-major FP32.
+__global__ void dequant_q8_0_packed_to_f32_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
+                                                  float * __restrict__ dst, int row0, int rows, int n_in) {
+    const int nb2 = n_in >> 4;  // 16 elements per int4
+    const size_t total = (size_t) rows * (size_t) nb2;
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    if (idx >= total) { return; }
+    const int r = (int) (idx / (size_t) nb2);
+    const int h = (int) (idx - (size_t) r * (size_t) nb2);
+    const int b = h >> 1;
+    const int nb = n_in >> 5;
+    const size_t gr = (size_t) (row0 + r);
+    const float d = __half2float(Wd[gr * (size_t) nb + (size_t) b]);
+    const int4 w4 = Wq[gr * (size_t) nb2 + (size_t) h];
+    const int32_t ws[4] = {w4.x, w4.y, w4.z, w4.w};
+    float4 * dp4 = reinterpret_cast<float4 *>(dst + ((size_t) r * (size_t) n_in) + (size_t) h * 16u);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int32_t w = ws[k];
+        dp4[k] = make_float4(
+            d * (float) (int8_t) (w & 0xff),
+            d * (float) (int8_t) ((w >> 8) & 0xff),
+            d * (float) (int8_t) ((w >> 16) & 0xff),
+            d * (float) (int8_t) (w >> 24));
+    }
+}
+
+// Quantize only the selected pair rows of an MoE intermediate buffer to Q8_0 (used by non-WMMA PCIe prefill staging).
+__global__ void quant_x_q8_indexed_kernel(const float * __restrict__ x, int x_stride,
+                                          const int32_t * __restrict__ pairs, int n_items,
+                                          int8_t * __restrict__ xq, float * __restrict__ xd, int n_in) {
+    const int idx = (int) blockIdx.y;
+    if (idx >= n_items) { return; }
+    const int row  = pairs[idx];
+    const int b    = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const float v  = x[(size_t) row * (size_t) x_stride + (size_t) (b * 32 + lane)];
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float d   = amax / 127.0f;
+    const float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) { xd[(size_t) row * (size_t) (n_in >> 5) + (size_t) b] = d; }
+    int q = __float2int_rn(v * inv);
+    if (q > 127) { q = 127; }
+    if (q < -127) { q = -127; }
+    xq[(size_t) row * (size_t) n_in + (size_t) (b * 32 + lane)] = (int8_t) q;
 }
 
 #elif defined(MAYA_USE_HIP)
@@ -4291,6 +4367,7 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_64x128_k64_kernel(const
             __syncwarp();
         }
     }
+#endif
 }
 
 // High-throughput double-buffered 128x128x32 CUDA BF16->FP16 WMMA GEMM (Volta sm_70+):
@@ -4303,6 +4380,9 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_128x128_k32_db_kernel(c
                                                                                float * __restrict__ y, int y_stride,
                                                                                int n_out, int n_in, int T,
                                                                                __half * __restrict__ y_h = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -8761,6 +8841,9 @@ __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
 __global__ __launch_bounds__(128, 3) void gdp_wy_state_ozaki_tc_v16_kernel(
         const float * __restrict__ wy_base, float * __restrict__ S,
         float * __restrict__ o_all, int G, int Vh, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     alignas(16) __shared__ __half sm_Shi[16 * 128]; //  4096 B
     alignas(16) __shared__ __half sm_Slo[16 * 128]; //  4096 B
@@ -8964,6 +9047,7 @@ __global__ __launch_bounds__(128, 3) void gdp_wy_state_ozaki_tc_v16_kernel(
             *reinterpret_cast<float4 *>(Sh + (size_t) gv * 128 + k4) = outv;
         }
     }
+#endif
 }
 #endif  // MAYA_USE_HIP
 #endif  // !MAYA_USE_SYCL
@@ -12674,6 +12758,9 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
     const float * __restrict__ q, const uint8_t * __restrict__ k_cache, const uint8_t * __restrict__ v_cache,
     const int32_t * __restrict__ sel, float * __restrict__ part_o, float * __restrict__ part_ml,
     int H, int topk, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) __half sh_Q[16 * 264];    //  8,448 B
     __shared__ __align__(16) __half sh_KV[64 * 72];    //  9,216 B
@@ -12890,6 +12977,7 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
         part_ml[base * 2u + 0u] = s_m[tid];
         part_ml[base * 2u + 1u] = s_l[tid];
     }
+#endif
 }
 
 // Volta+ FP16 Tensor Core selected-topk sparse MQA FlashAttention for prefill (pos > topk, D == Vd == 256, FP16 KV).
@@ -12898,6 +12986,9 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
 __global__ __launch_bounds__(128, 3) void mqa_flash_sel_256_wmma_kernel(
     const float * __restrict__ q, const uint8_t * __restrict__ k_cache, const uint8_t * __restrict__ v_cache,
     const int32_t * __restrict__ sel, float * __restrict__ out, int H, int topk, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) __half sh_Q[16 * 264];   // 8,448 B
     __shared__ __align__(16) __half sh_KV[64 * 72];   // 9,216 B
@@ -13095,6 +13186,7 @@ __global__ __launch_bounds__(128, 3) void mqa_flash_sel_256_wmma_kernel(
             }
         }
     }
+#endif
 }
 #endif
 
@@ -15375,7 +15467,7 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
 }
 
 // Hardware-safe unaligned 8-byte global load via 2-3 aligned 32-bit LDGs + __funnelshift_r.
-__device__ __forceinline__ uint2 nc_ldg_u64_unaligned(const uint8_t * p) {
+[[maybe_unused]] __device__ __forceinline__ uint2 nc_ldg_u64_unaligned(const uint8_t * p) {
     const uintptr_t  addr = reinterpret_cast<uintptr_t>(p);
     const uint32_t   sh   = (uint32_t) (addr & 3u) << 3;
     const uint32_t * a    = reinterpret_cast<const uint32_t *>(addr & ~(uintptr_t) 3u);
@@ -15386,7 +15478,7 @@ __device__ __forceinline__ uint2 nc_ldg_u64_unaligned(const uint8_t * p) {
     return make_uint2(__funnelshift_r(w0, w1, sh), __funnelshift_r(w1, w2, sh));
 }
 
-__device__ __forceinline__ void nc_unpack_mxfp4_h8(uint2 q, __half2 dh2, uint4 * dst_lo, uint4 * dst_hi) {
+[[maybe_unused]] __device__ __forceinline__ void nc_unpack_mxfp4_h8(uint2 q, __half2 dh2, uint4 * dst_lo, uint4 * dst_hi) {
     const uint32_t w0 = q.x, w1 = q.y;
     alignas(16) __half2 lo_h[4];
     alignas(16) __half2 hi_h[4];
@@ -15783,6 +15875,9 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_128x64_k32_d
     const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ tile_u,
     const int32_t * __restrict__ tile_c0, const int32_t * __restrict__ d_n_tiles,
     const __half * __restrict__ x16, const float * __restrict__ x16_scale, __half * __restrict__ y_h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -15957,6 +16052,7 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_128x64_k32_d
             __syncwarp();
         }
     }
+#endif
 }
 
 // Double-buffered flat-tiled 128x64x32 CUDA MXFP4 grouped WMMA Down kernel (Volta sm_70+).
@@ -15966,6 +16062,9 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_128x6
     const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ tile_u,
     const int32_t * __restrict__ tile_c0, const int32_t * __restrict__ d_n_tiles,
     const float * __restrict__ wts, const __half * __restrict__ x_h, float * __restrict__ slot_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -16131,6 +16230,7 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_128x6
             __syncwarp();
         }
     }
+#endif
 }
 
 // 128x64x64 CUDA MXFP4 grouped WMMA Up kernel (Volta sm_70+, 27.6 KiB SMEM -> 2 CTAs/SM):
@@ -22233,12 +22333,19 @@ class cuda_backend final : public backend {
             const uint64_t ar_vram_b = ar_push_plan
                 ? (2ull * (uint64_t) kArSlots * ar_f4_est * ar_es_est + (1ull << 20))
                 : ((tp_ && di_idx == 0) ? ((uint64_t) (tp_n_ + 1) * (uint64_t) kArSlots * ar_f4_est * ar_es_est) : 0ull);
+            // Non-WMMA CUDA (Pascal): reserve FP32 SGEMM strip (64 MiB) + cuBLAS handle + staged latent Q8 buffer.
+            const uint64_t nowmma_extra_b = !d.has_wmma
+                ? ((80ull << 20) + (any_ram_
+                    ? (uint64_t) bm * (std::max<size_t>(1u, (size_t) L_ / 4u) + std::max<size_t>(1u, (size_t) L_ / 32u)) * sizeof(float)
+                    : 0ull))
+                : 0ull;
 #else
             const uint64_t ar_vram_b = (tp_ && di_idx == 0)
                 ? ((uint64_t) (tp_n_ + 1) * (uint64_t) kArSlots * ar_f4_est * ar_es_est)
                 : 0ull;
+            const uint64_t nowmma_extra_b = 0ull;
 #endif
-            return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + (16ull << 20);
+            return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20);
         };
         std::vector<uint32_t> sp_on_dev(devs_.size(), 0);
         std::vector<uint32_t> gdp_on_dev(devs_.size(), 0);
@@ -22310,7 +22417,14 @@ class cuda_backend final : public backend {
             } else
 #endif
             {
-                if (any_ssd_) {
+                bool all_nowmma_cuda = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                all_nowmma_cuda = !devs_.empty();
+                for (const auto & dv : devs_) {
+                    if (dv.has_wmma) { all_nowmma_cuda = false; break; }
+                }
+#endif
+                if (any_ssd_ && !all_nowmma_cuda) {
                     batch_max_ = 64;
                 } else {
                     batch_max_ = 64;
@@ -22325,7 +22439,7 @@ class cuda_backend final : public backend {
                     for (const auto & d : devs_) {
                         if (d.free_bytes < (20ull << 30)) { any_small_offload = true; break; }
                     }
-                    const int bm_cap = (any_ram_ && cpu_moe_ && any_small_offload) ? 2048 : 4096;
+                    const int bm_cap = any_ssd_ ? 1024 : ((any_ram_ && cpu_moe_ && any_small_offload) ? 2048 : 4096);
 #endif
                     const int cands[] = {4096, 2048, 1024, 512, 256, 128, 64};
                     bool picked = false;
@@ -22548,6 +22662,8 @@ class cuda_backend final : public backend {
             const int q8_batch_cap  = slim_q8 ? std::min(batch_max_, 32) : batch_max_;
 #if defined(MAYA_USE_HIP)
             const int lat_q8_cap    = (d.sdma_slots > 0) ? batch_max_ : 1;
+#elif !defined(MAYA_USE_SYCL)
+            const int lat_q8_cap    = (!d.has_wmma && any_ram_) ? batch_max_ : 1;
 #else
             const int lat_q8_cap    = 1;
 #endif
@@ -22900,12 +23016,19 @@ class cuda_backend final : public backend {
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             // CUDA without WMMA (Pascal): Q8_0 and BF16 prompt reading through cuBLAS SGEMM (launch_gemm).
+            // Try a 64 MiB FP32 strip first; fall back to 16 MiB on tight VRAM so SGEMM stays active.
             if (!w.has_wmma) {
                 if (cublasCreate(&w.blas) == CUBLAS_STATUS_SUCCESS) {
-                    w.w32_cap = (size_t) 16u << 20;  // 64 MiB FP32 strip
-                    if (cudaMalloc(&w.w32, w.w32_cap * sizeof(float)) != cudaSuccess) {
+                    const size_t caps[2] = {(size_t) 16u << 20, (size_t) 4u << 20};
+                    for (size_t cap : caps) {
+                        if (cudaMalloc(&w.w32, cap * sizeof(float)) == cudaSuccess) {
+                            w.w32_cap = cap;
+                            break;
+                        }
                         cudaGetLastError();
                         w.w32 = nullptr;
+                    }
+                    if (w.w32 == nullptr) {
                         w.w32_cap = 0;
                         cublasDestroy(w.blas);
                         w.blas = nullptr;
@@ -23428,7 +23551,8 @@ class cuda_backend final : public backend {
             }
         }
         if (cpu_moe_ && any_ram_) {
-            const int max_t_env = env_flag("MAYA_NC_CPU_MOE_MAX_T");
+            const char * max_t_s = std::getenv("MAYA_NC_CPU_MOE_MAX_T");
+            const int max_t_env = (max_t_s && *max_t_s) ? std::atoi(max_t_s) : -1;
 #if defined(MAYA_USE_SYCL)
             // On SYCL, cap CPU MoE to small-T decode/MTP (default 8) so host-USM stays <64 KiB
             // (WDDM-safe, zero extra VRAM) while T>8 prefill uses SYCL's fast has_host_stage XMX path.
@@ -27422,7 +27546,13 @@ class cuda_backend final : public backend {
                 for (int r0 = 0; r0 < n_out; r0 += max_rows) {
                     const int chunk = std::min(max_rows, n_out - r0);
                     if (w.type == T_Q8_0) {
-                        dequant_q8_0_to_f32_kernel<<<grid_for(chunk * n_in, 256), 256, 0, st>>>(w.d, ws.w32, r0, chunk, n_in);
+                        if (w.q8_q != nullptr) {
+                            const int n16 = chunk * (n_in >> 4);
+                            dequant_q8_0_packed_to_f32_kernel<<<grid_for(n16, 256), 256, 0, st>>>(
+                                w.q8_q, w.q8_d, ws.w32, r0, chunk, n_in);
+                        } else {
+                            dequant_q8_0_to_f32_kernel<<<grid_for(chunk * n_in, 256), 256, 0, st>>>(w.d, ws.w32, r0, chunk, n_in);
+                        }
                     } else {
                         dequant_bf16_to_f32_kernel<<<grid_for(chunk * n_in, 256), 256, 0, st>>>(
                             reinterpret_cast<const uint16_t *>(w.d), ws.w32, r0, chunk, n_in);
@@ -30264,7 +30394,7 @@ class cuda_backend final : public backend {
                 (l.ffn_up_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_up_exps.type)) &&
                 (l.ffn_down_exps.type == T_MXFP4 || iq_gpu_wmma_supported(l.ffn_down_exps.type));
 #else
-                w.has_wmma && (!layer_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0));
+                (!layer_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0));
 #endif
             if (prefill_stage_ok_ && d.stage_ready && can_stage_wmma && T >= 128 &&
                 (int) moe_ram_eids_.size() >= 2) {
@@ -30365,8 +30495,12 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
             }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-            if ((n_gpu_u > 0 && w.has_wmma && T >= 32) || n_stage_u > 0) {
+            if (w.has_wmma && ((n_gpu_u > 0 && T >= 32) || n_stage_u > 0)) {
                 prep_x_f16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
+                NCCK(cudaGetLastError());
+            } else if (!w.has_wmma && n_stage_u > 0) {
+                quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
+                    w.latent, (int) L_, w.lat_xq, w.lat_xd, (int) L_);
                 NCCK(cudaGetLastError());
             }
 #elif defined(MAYA_USE_HIP)
@@ -30617,6 +30751,38 @@ class cuda_backend final : public backend {
                         d.stage_meta_d[bank] + kNuniqPos, w.router_wts, exp_up_bf16, w.buf_a, st);
                 }
 #else
+                if (!w.has_wmma) {
+                    const int n_batch_p = moe_stage_off_[(size_t) (b + bc)] - base_p;
+                    if (l.ffn_up_exps.type == T_MXFP4) {
+                        moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 8), (unsigned) bc, 1u), 256, 0, st>>>(
+                            d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up);
+                        NCCK(cudaGetLastError());
+                    } else {
+                        iq_gpu_launch_moe_up_grouped_dp4a(
+                            l.ffn_up_exps.type, d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_, bc,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up, false, st);
+                    }
+                    if (n_batch_p > 0) {
+                        quant_x_q8_indexed_kernel<<<dim3((unsigned) (Fx_ >> 5), (unsigned) n_batch_p, 1u), 32, 0, st>>>(
+                            w.exp_up, (int) Fx_, w.moe_sorted_pairs + g_tot + base_p, n_batch_p,
+                            reinterpret_cast<int8_t *>(w.xq), w.xd, (int) Fx_);
+                        NCCK(cudaGetLastError());
+                    }
+                    if (l.ffn_down_exps.type == T_MXFP4) {
+                        moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 8), (unsigned) bc, 1u), 256, 0, st>>>(
+                            d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, w.router_wts, w.xq, w.xd, w.buf_a);
+                    } else {
+                        iq_gpu_launch_moe_down_grouped_dp4a(
+                            l.ffn_down_exps.type, d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, bc,
+                            d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
+                            d.stage_meta_d[bank] + kNuniqPos, w.router_wts, w.xq, w.xd, w.buf_a, false, st);
+                    }
+                } else {
                 __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
                 static const bool no_moe_k64 = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
                 if (l.ffn_up_exps.type == T_MXFP4) {
@@ -30655,6 +30821,7 @@ class cuda_backend final : public backend {
                         l.ffn_down_exps.type, d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, bc,
                         d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
                         d.stage_meta_d[bank] + kNuniqPos, w.router_wts, exp_up_h, w.buf_a, st);
+                }
                 }
 #endif
                 NCCK(cudaGetLastError());
