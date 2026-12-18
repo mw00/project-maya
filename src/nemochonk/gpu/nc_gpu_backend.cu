@@ -6474,6 +6474,55 @@ __global__ void pack_helper_req_kernel(const float * __restrict__ latent, const 
     }
 }
 
+#if !defined(MAYA_USE_SYCL)
+__global__ void mixed_wait_flag_kernel(const uint32_t * __restrict__ flag, const uint32_t * __restrict__ d_seq) {
+    if (threadIdx.x == 0u) {
+        nc_wait_flag(flag, nc_ld_fresh_u32(d_seq));
+    }
+}
+
+// Single-block pack + coherent release store for mixed-GPU decode (T<=8): guarantees all packed
+// request words are globally visible before Helper observes the incremented sequence flag.
+__global__ void pack_helper_req_signal_kernel(const float * __restrict__ latent, const int32_t * __restrict__ ids,
+                                              const float * __restrict__ wts, int n_lat, int n_kw,
+                                              uint32_t * __restrict__ dst_u32, volatile uint32_t * __restrict__ flag,
+                                              const uint32_t * __restrict__ d_seq) {
+    const int tot = n_lat + 2 * n_kw;
+    for (int i = (int) threadIdx.x; i < tot; i += (int) blockDim.x) {
+        if (i < n_lat) {
+            dst_u32[i] = __float_as_uint(latent[i]);
+        } else if (i < n_lat + n_kw) {
+            dst_u32[i] = static_cast<uint32_t>(ids[i - n_lat]);
+        } else {
+            dst_u32[i] = __float_as_uint(wts[i - n_lat - n_kw]);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        nc_sys_store_u32(flag, nc_ld_fresh_u32(d_seq));
+    }
+}
+
+// Fused coherent flag acquire + RMSNorm for T==1 Lead join (eliminates separate wait kernel launch).
+__global__ void rmsnorm_wait_kernel(const float * x, const float * __restrict__ w, float * y,
+                                    int n, float eps, const uint32_t * __restrict__ flag,
+                                    const uint32_t * __restrict__ d_seq) {
+    __shared__ float red[8];
+    if (threadIdx.x == 0u) {
+        nc_wait_flag(flag, nc_ld_fresh_u32(d_seq));
+    }
+    __syncthreads();
+    float sum = 0.0f;
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+        const float v = x[i];
+        sum += v * v;
+    }
+    const float tot = nc_block_sum(sum, red);
+    const float scale = rsqrtf(tot / (float) n + eps);
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) { y[i] = (x[i] * scale) * w[i]; }
+}
+#endif
+
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 // Zero-LUT branchless E2M1*2 -> IEEE-754 FP16 bit decoder:
 // m = c & 7: 0->0x0000, 1->0x3C00 (1.0), 2..7 -> 0x3C00 + (m << 9) (2,3,4,6,8,12), sign = (c & 8) << 12.
@@ -6790,6 +6839,29 @@ __global__ void moe_down_reduce_kernel(const float * __restrict__ slot_out, floa
     }
     out[(size_t) t * n_out + row] = sum;
 }
+
+#if !defined(MAYA_USE_SYCL)
+// Single-block reduce + coherent release store for mixed-GPU decode Helper output (T<=8).
+__global__ void moe_down_reduce_signal_kernel(const float * __restrict__ slot_out, float * __restrict__ out,
+                                              int n_out, int k, int T, volatile uint32_t * __restrict__ flag,
+                                              const uint32_t * __restrict__ d_seq) {
+    const int tot = T * n_out;
+    for (int idx = (int) threadIdx.x; idx < tot; idx += (int) blockDim.x) {
+        const int t   = idx / n_out;
+        const int row = idx - t * n_out;
+        float sum = 0.0f;
+        const float * base = slot_out + (size_t) t * (size_t) k * (size_t) n_out + row;
+        for (int slot = 0; slot < k; ++slot) {
+            sum += base[(size_t) slot * (size_t) n_out];
+        }
+        out[idx] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        nc_sys_store_u32(flag, nc_ld_fresh_u32(d_seq));
+    }
+}
+#endif
 
 __global__ void moe_track_hits_kernel(const int32_t * __restrict__ router_ids, int n_sel, int n_exp,
                                       const uint8_t * __restrict__ exp_tier_d, uint32_t * __restrict__ exp_counts_d,
@@ -10582,6 +10654,7 @@ class cuda_backend final : public backend {
             for (bool h : dev_has_hybrid) { if (h) { any_hybrid = true; break; } }
             const int promote_env = env_flag("MAYA_NC_EXP_PROMOTE");
             promote_enabled_ = !use_vram_stage_ && !mixed_helper_ && !cpu_moe_ && any_hybrid && (promote_env != 0);
+            if (mixed_helper_) { init_mixed_flags(); }
         }
         weights_bytes_ = uploaded_vram;
         ram_bytes_ += ram_bytes_pinned;
@@ -11635,6 +11708,18 @@ class cuda_backend final : public backend {
             }
         }
         pipe_graphs_.clear();
+        drain_mixed_helper_if_needed();
+        for (auto & kv : mixed_graphs_) {
+            if (kv.second.lead_exec) {
+                cudaSetDevice(devs_[0].runtime);
+                cudaGraphExecDestroy(kv.second.lead_exec);
+            }
+            if (kv.second.helper_exec && helper_di_ >= 0) {
+                cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                cudaGraphExecDestroy(kv.second.helper_exec);
+            }
+        }
+        mixed_graphs_.clear();
         for (auto & s : seqs_) {
             if (s) { free_seq(*s); }
         }
@@ -11799,12 +11884,29 @@ class cuda_backend final : public backend {
                 ++it;
             }
         }
+        drain_mixed_helper_if_needed();
+        for (auto it = mixed_graphs_.begin(); it != mixed_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                if (it->second.lead_exec) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second.lead_exec);
+                }
+                if (it->second.helper_exec && helper_di_ >= 0) {
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    cudaGraphExecDestroy(it->second.helper_exec);
+                }
+                it = mixed_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
         free_seq(*seqs_[(size_t) seq]);
         seqs_[(size_t) seq].reset();
         live_.erase(std::find(live_.begin(), live_.end(), seq));
     }
     void seq_clear(int32_t seq) override {
         need(seq);
+        drain_mixed_helper_if_needed();
         SeqGpu & s = *seqs_[(size_t) seq];
         s.len = 0;
         for (auto & g : s.gdp) {
@@ -12459,6 +12561,19 @@ class cuda_backend final : public backend {
     bool mixed_zerocopy_ = false;
     bool mixed_lead_zerocopy_ = false;
     bool mixed_decode_helper_all_ = false;
+    bool mixed_flag_sync_ = false;
+    bool mixed_graph_on_ = false;
+    bool mixed_graph_dirty_helper_ = false;
+    uint32_t   mixed_flag_seq_ = 0;
+    uint32_t * h_mixed_flags_  = nullptr;
+    uint32_t * d_lead_flags_   = nullptr;
+    uint32_t * d_helper_flags_ = nullptr;
+    size_t     mixed_seq_off_  = 0;
+    struct MixedGraphEntry {
+        cudaGraphExec_t lead_exec   = nullptr;
+        cudaGraphExec_t helper_exec = nullptr;
+    };
+    std::map<TpGraphKey, MixedGraphEntry> mixed_graphs_;
 #if defined(MAYA_USE_HIP)
     bool moe_wmma_enabled_ = true;
 #endif
@@ -12603,6 +12718,62 @@ class cuda_backend final : public backend {
         const int idx = (int) exch_.size();
         exch_.push_back(slot);
         return idx;
+    }
+
+    void init_mixed_flags() {
+#if !defined(MAYA_USE_SYCL)
+        if (!mixed_helper_ || exch_.empty() || helper_di_ < 0 || n_lead_devs_ != 1) { return; }
+        if (!mixed_lead_zerocopy_ || !mixed_zerocopy_ || !mixed_decode_helper_all_ || mixed_sync_host_) { return; }
+        const int fenv = env_flag("MAYA_NC_MIXED_FLAG_SYNC");
+        if (fenv == 0) { return; }
+#if defined(MAYA_USE_HIP)
+        const bool want_flag = (fenv != 0);
+        const unsigned int exch_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
+#else
+        const bool want_flag = (fenv == 1);
+        const unsigned int exch_flags = cudaHostAllocMapped | cudaHostAllocPortable;
+#endif
+        if (!want_flag) { return; }
+        mixed_seq_off_ = 2u * exch_.size();
+        const size_t n_u32 = mixed_seq_off_ + 4u;
+        cudaSetDevice(devs_[0].runtime);
+        if (cudaHostAlloc(&h_mixed_flags_, n_u32 * sizeof(uint32_t), exch_flags) != cudaSuccess || !h_mixed_flags_) {
+            h_mixed_flags_ = nullptr;
+            return;
+        }
+        std::memset(h_mixed_flags_, 0, n_u32 * sizeof(uint32_t));
+        host_pinned_allocs_.push_back(h_mixed_flags_);
+        if (cudaHostGetDevicePointer(&d_lead_flags_, h_mixed_flags_, 0) != cudaSuccess) {
+            d_lead_flags_ = nullptr;
+            return;
+        }
+        cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+        if (cudaHostGetDevicePointer(&d_helper_flags_, h_mixed_flags_, 0) != cudaSuccess) {
+            d_helper_flags_ = nullptr;
+            cudaSetDevice(devs_[0].runtime);
+            return;
+        }
+        cudaSetDevice(devs_[0].runtime);
+        mixed_flag_sync_ = true;
+        const int genv = env_flag("MAYA_NC_MIXED_GRAPH");
+        const int gglob = env_flag("MAYA_NC_GRAPH");
+        if (genv != 0 && gglob != 0) {
+#if defined(MAYA_USE_HIP)
+            mixed_graph_on_ = true;
+#else
+            mixed_graph_on_ = (genv == 1);
+#endif
+        }
+#endif
+    }
+
+    void drain_mixed_helper_if_needed() {
+        if (mixed_graph_dirty_helper_ && helper_di_ >= 0) {
+            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+            NCCK(cudaStreamSynchronize(devs_[(size_t) helper_di_].stream));
+            cudaSetDevice(devs_[0].runtime);
+            mixed_graph_dirty_helper_ = false;
+        }
     }
 
     void process_expert_hits_and_rebalance(int T, bool force_boundary = false) {
@@ -13837,8 +14008,12 @@ class cuda_backend final : public backend {
                                  const uint8_t * const * up_tbl, const uint8_t * const * dn_tbl,
                                  Workspace & w, const float * latent_d, const int32_t * ids_d,
                                  const float * wts_d, float * routed_out_d, int T, cudaStream_t st,
-                                 int max_owned = 0, const short * latent_bf16 = nullptr) {
+                                 int max_owned = 0, const short * latent_bf16 = nullptr,
+                                 volatile uint32_t * signal_flag = nullptr,
+                                 const uint32_t * signal_seq = nullptr) {
         (void) latent_bf16;
+        (void) signal_flag;
+        (void) signal_seq;
         const int group_min_t = (up_tbl != nullptr && !mixed_helper_) ? 2 : 9;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         if (w.has_wmma && T >= 32 && (L_ % 32) == 0 && (Fx_ % 32) == 0 && n_exp_ <= 512) {
@@ -13941,8 +14116,16 @@ class cuda_backend final : public backend {
             }
         }
         NCCK(cudaGetLastError());
-        moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
-            w.buf_a, routed_out_d, (int) L_, (int) k_, up_tbl ? ids_d : nullptr, up_tbl);
+#if !defined(MAYA_USE_SYCL)
+        if (signal_flag != nullptr && signal_seq != nullptr && up_tbl == nullptr && T <= 8) {
+            moe_down_reduce_signal_kernel<<<1, 256, 0, st>>>(
+                w.buf_a, routed_out_d, (int) L_, (int) k_, T, signal_flag, signal_seq);
+        } else
+#endif
+        {
+            moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
+                w.buf_a, routed_out_d, (int) L_, (int) k_, up_tbl ? ids_d : nullptr, up_tbl);
+        }
         NCCK(cudaGetLastError());
     }
 
@@ -14037,7 +14220,47 @@ class cuda_backend final : public backend {
         }
     }
 
-    void dispatch_moe_router_and_helper(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st) {
+    void enqueue_helper_moe_flag_ops(LayerGpu & l, int T, cudaStream_t hst) {
+#if !defined(MAYA_USE_SYCL)
+        DevCtx & helper = devs_[(size_t) helper_di_];
+        HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
+        Workspace & hw = helper.ws;
+        const int n_lat = T * (int) L_;
+        const int n_kw  = T * (int) k_;
+        const uint32_t * flag_req  = d_helper_flags_ + (size_t) (2 * l.exch_idx);
+        volatile uint32_t * flag_done = d_helper_flags_ + (size_t) (2 * l.exch_idx + 1);
+        const uint32_t * d_seq     = d_helper_flags_ + mixed_seq_off_;
+        mixed_wait_flag_kernel<<<1, 1, 0, hst>>>(flag_req, d_seq);
+        NCCK(cudaGetLastError());
+        const float *   h_lat_d = reinterpret_cast<const float *>(ex.d_helper_req);
+        const int32_t * h_ids_d = reinterpret_cast<const int32_t *>(ex.d_helper_req + n_lat);
+        const float *   h_wts_d = reinterpret_cast<const float *>(ex.d_helper_req + n_lat + n_kw);
+        float *         h_out_d = ex.d_helper_out;
+        DevMat up_all = l.ffn_up_exps;
+        DevMat dn_all = l.ffn_down_exps;
+        up_all.d = const_cast<uint8_t *>(l.helper_up_direct);
+        dn_all.d = const_cast<uint8_t *>(l.helper_dn_direct);
+        up_all.expert_stride = l.up_stride;
+        dn_all.expert_stride = l.dn_stride;
+        launch_moe_experts_core(up_all, dn_all, nullptr, nullptr,
+                                hw, h_lat_d, h_ids_d, h_wts_d, h_out_d, T, hst, (int) n_exp_, nullptr,
+                                flag_done, d_seq);
+#else
+        (void) l; (void) T; (void) hst;
+#endif
+    }
+
+    bool layer_can_flag_sync(const LayerGpu & l, int T) const {
+        if (!mixed_flag_sync_ || T <= 0 || T > 8 || l.di != 0 || l.exch_idx < 0) { return false; }
+        const HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
+        return ex.d_lead_req != nullptr && ex.d_lead_out != nullptr &&
+               ex.d_helper_req != nullptr && ex.d_helper_out != nullptr &&
+               l.helper_up_direct != nullptr && l.helper_dn_direct != nullptr &&
+               (l.n_lead_exp + l.n_helper_exp) == n_exp_;
+    }
+
+    void dispatch_moe_router_and_helper(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st,
+                                        bool use_flag_sync = false, bool lead_only_capture = false) {
         if (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4) {
             throw error("cuda backend: routed experts are expected to be MXFP4");
         }
@@ -14089,6 +14312,27 @@ class cuda_backend final : public backend {
         const size_t lat_bytes = (size_t) n_lat * sizeof(float);
         const size_t req_lat_bytes = (size_t) n_lat_u * sizeof(uint32_t);
         const bool lead_zc = (T <= 8 && mixed_lead_zerocopy_ && l.di == 0 && ex.d_lead_req != nullptr);
+#if !defined(MAYA_USE_SYCL)
+        if (use_flag_sync && layer_can_flag_sync(l, T)) {
+            volatile uint32_t * flag_req = d_lead_flags_ + (size_t) (2 * l.exch_idx);
+            const uint32_t *    d_seq    = d_lead_flags_ + mixed_seq_off_;
+            pack_helper_req_signal_kernel<<<1, 256, 0, st>>>(
+                w.latent, w.router_ids, w.router_wts, n_lat, n_kw, ex.d_lead_req, flag_req, d_seq);
+            NCCK(cudaGetLastError());
+            if (!lead_only_capture) {
+                l.last_T_recorded = T;
+                l.has_ids_pending = true;
+                l.last_req_bf16   = false;
+                cudaSetDevice(helper.runtime);
+                enqueue_helper_moe_flag_ops(l, T, helper.stream);
+                mixed_graph_dirty_helper_ = true;
+                cudaSetDevice(lead.runtime);
+            }
+            return;
+        }
+#else
+        (void) use_flag_sync; (void) lead_only_capture;
+#endif
         if (lead_zc) {
             pack_helper_req_kernel<<<grid_for(tot_u, 256), 256, 0, st>>>(
                 w.latent, w.router_ids, w.router_wts, n_lat, n_kw, ex.d_lead_req);
@@ -14173,7 +14417,8 @@ class cuda_backend final : public backend {
         cudaSetDevice(lead.runtime);
     }
 
-    void finish_helper_moe(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st, bool combine_add = true) {
+    void finish_helper_moe(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st,
+                           bool combine_add = true, bool use_flag_sync = false) {
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
         HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
@@ -14193,32 +14438,54 @@ class cuda_backend final : public backend {
         }
 
         // 3. Join Helper partial latent routed sum
-        if (mixed_sync_host_) {
-            cudaSetDevice(helper.runtime);
-            NCCK(cudaEventSynchronize(helper.ev_done[slot]));
-            cudaSetDevice(lead.runtime);
-        } else {
-            NCCK(cudaStreamWaitEvent(st, helper.ev_done[slot], 0));
-        }
-        const size_t lat_bytes = (size_t) T * (size_t) L_ * sizeof(float);
-        const bool lead_zc = (T <= 8 && mixed_lead_zerocopy_ && l.di == 0 && ex.d_lead_out != nullptr);
-        const float * routed_in = w.routed;
-        if (run_lead) {
-            if (lead_zc) {
-                add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, ex.d_lead_out, T * (int) L_);
+        bool rmsnorm_done = false;
+#if !defined(MAYA_USE_SYCL)
+        if (use_flag_sync && layer_can_flag_sync(l, T) && !run_lead) {
+            const uint32_t * flag_done = d_lead_flags_ + (size_t) (2 * l.exch_idx + 1);
+            const uint32_t * d_seq     = d_lead_flags_ + mixed_seq_off_;
+            if (T == 1) {
+                rmsnorm_wait_kernel<<<1, 256, 0, st>>>(
+                    ex.d_lead_out, l.ffn_routed_norm, w.routed_norm, (int) L_, rms_eps_, flag_done, d_seq);
+                NCCK(cudaGetLastError());
+                rmsnorm_done = true;
             } else {
-                NCCK(cudaMemcpyAsync(w.routed_norm, ex.h_out, lat_bytes, cudaMemcpyHostToDevice, st));
-                add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, w.routed_norm, T * (int) L_);
+                mixed_wait_flag_kernel<<<1, 1, 0, st>>>(flag_done, d_seq);
+                NCCK(cudaGetLastError());
+                launch_rmsnorm(ex.d_lead_out, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
+                rmsnorm_done = true;
             }
-            NCCK(cudaGetLastError());
-        } else if (lead_zc) {
-            routed_in = ex.d_lead_out;
-        } else {
-            NCCK(cudaMemcpyAsync(w.routed, ex.h_out, lat_bytes, cudaMemcpyHostToDevice, st));
         }
+#else
+        (void) use_flag_sync;
+#endif
+        if (!rmsnorm_done) {
+            if (mixed_sync_host_) {
+                cudaSetDevice(helper.runtime);
+                NCCK(cudaEventSynchronize(helper.ev_done[slot]));
+                cudaSetDevice(lead.runtime);
+            } else {
+                NCCK(cudaStreamWaitEvent(st, helper.ev_done[slot], 0));
+            }
+            const size_t lat_bytes = (size_t) T * (size_t) L_ * sizeof(float);
+            const bool lead_zc = (T <= 8 && mixed_lead_zerocopy_ && l.di == 0 && ex.d_lead_out != nullptr);
+            const float * routed_in = w.routed;
+            if (run_lead) {
+                if (lead_zc) {
+                    add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, ex.d_lead_out, T * (int) L_);
+                } else {
+                    NCCK(cudaMemcpyAsync(w.routed_norm, ex.h_out, lat_bytes, cudaMemcpyHostToDevice, st));
+                    add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, w.routed_norm, T * (int) L_);
+                }
+                NCCK(cudaGetLastError());
+            } else if (lead_zc) {
+                routed_in = ex.d_lead_out;
+            } else {
+                NCCK(cudaMemcpyAsync(w.routed, ex.h_out, lat_bytes, cudaMemcpyHostToDevice, st));
+            }
 
-        // 4. Routed RMSNorm + latent_up + combine with shared expert (or leave split for fused wide_write_add2)
-        launch_rmsnorm(routed_in, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
+            // 4. Routed RMSNorm + latent_up + combine with shared expert (or leave split for fused wide_write_add2)
+            launch_rmsnorm(routed_in, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
+        }
         launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
         if (combine_add) {
             add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
@@ -15494,8 +15761,11 @@ class cuda_backend final : public backend {
     }
 
     void run_layer(LayerGpu & l, SeqGpu & seq, Workspace & w, int64_t pos0, int T, bool save_vw,
-                   cudaStream_t st = 0, bool use_sel = false, bool use_d_pos0 = false) {
-        cudaSetDevice(devs_[(size_t) l.di].runtime);
+                   cudaStream_t st = 0, bool use_sel = false, bool use_d_pos0 = false,
+                   bool use_flag_sync = false, bool lead_only_capture = false) {
+        if (!lead_only_capture) {
+            cudaSetDevice(devs_[(size_t) l.di].runtime);
+        }
         launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, T, st);
         int helper_slot = -1;
         if (l.ffn == ffn_kind::moe) {
@@ -15503,7 +15773,7 @@ class cuda_backend final : public backend {
             if (l.has_helper && mixed_overlap_) {
                 helper_slot = exch_slot_;
                 exch_slot_ ^= 1;
-                dispatch_moe_router_and_helper(l, w, T, helper_slot, st);
+                dispatch_moe_router_and_helper(l, w, T, helper_slot, st, use_flag_sync, lead_only_capture);
             }
         }
         if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); }
@@ -15516,7 +15786,7 @@ class cuda_backend final : public backend {
                 launch_gemm(w, l.ffn_down, w.buf_a, (int) l.ffn_width, w.ffn_out, (int) E_, T, false, st);
             } else if (helper_slot >= 0) {
                 const bool fuse_ww = ((E_ & 3) == 0);
-                finish_helper_moe(l, w, T, helper_slot, st, !fuse_ww);
+                finish_helper_moe(l, w, T, helper_slot, st, !fuse_ww, use_flag_sync);
                 if (fuse_ww) {
                     const int e4 = (int) (E_ >> 2);
                     wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, st>>>(
@@ -16000,6 +16270,23 @@ class cuda_backend final : public backend {
                             reinterpret_cast<const float *>(mtp_token_embd_.d), mtp_token_embd_.rb, d0.ws.d_tokens,
                             d0.ws.x, (int) E_, 1);
                     }
+                } else if (!token_embd_on_host_ && T > 1) {
+                    NCCK(cudaMemcpyAsync(d.ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, st0));
+                    if (token_embd_.type == T_Q8_0) {
+                        embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_BF16) {
+                        embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                            d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_F32) {
+                        embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                            d.ws.streams, (int) E_, (int) S_);
+                    } else {
+                        throw error("cuda backend: token_embd type is not supported");
+                    }
                 } else {
                     for (int t = 0; t < T; ++t) {
                         if (mtp_token_embd_.type == T_Q8_0) {
@@ -16430,6 +16717,23 @@ class cuda_backend final : public backend {
                         embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                             reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
                             d0.ws.streams, (int) E_, (int) S_);
+                    }
+                } else if (!token_embd_on_host_ && T > 1) {
+                    NCCK(cudaMemcpyAsync(d.ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, st0));
+                    if (token_embd_.type == T_Q8_0) {
+                        embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_BF16) {
+                        embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                            d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_F32) {
+                        embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                            d.ws.streams, (int) E_, (int) S_);
+                    } else {
+                        throw error("cuda backend: token_embd type is not supported");
                     }
                 } else {
                     for (int t = 0; t < T; ++t) {
@@ -17048,18 +17352,25 @@ class cuda_backend final : public backend {
                                (T <= kVerifyWindow) &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
         const bool use_pipe_graph = can_graph && !pipe_segs_.empty() && pipe_segs_[0].di == 0;
+        const bool use_mixed_graph = mixed_graph_on_ && mixed_helper_ && mixed_flag_sync_ &&
+                                     (n_lead_devs_ == 1) && (embd == nullptr) && (!any_ssd_) &&
+                                     (!token_embd_on_host_) && (!use_vram_stage_) && (!promote_enabled_) &&
+                                     (T <= kVerifyWindow) &&
+                                     !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
         if (use_pipe_graph) {
             // Drain any asynchronous legacy stream-0 work (prefill, MTP catch-up, restore) before non-blocking graph launch.
             for (size_t di = 0; di < devs_.size(); ++di) {
                 cudaSetDevice(devs_[di].runtime);
                 NCCK(cudaStreamSynchronize(0));
             }
+        } else if (!use_mixed_graph) {
+            drain_mixed_helper_if_needed();
         }
         if (mtp_) {
             cudaSetDevice(devs_[0].runtime);
             st.mtp_kv.n = std::max<int64_t>(0, pos0 - 1);
             if (pos0 > 0) {
-                const cudaStream_t prev_st = use_pipe_graph ? devs_[0].stream : st0;
+                const cudaStream_t prev_st = (use_pipe_graph || use_mixed_graph) ? devs_[0].stream : st0;
                 NCCK(cudaMemcpyAsync(st.prev_h, st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, prev_st));
             }
         }
@@ -17070,7 +17381,75 @@ class cuda_backend final : public backend {
         const size_t stream_bytes = (size_t) T * S_ * E_ * sizeof(float);
         bool used_graph_head = false;
         int cur_di = 0;
-        if (use_pipe_graph) {
+        if (use_mixed_graph) {
+            TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k};
+            auto it = mixed_graphs_.find(key);
+            const bool need_head = (lmode != logits_mode::none || mtp_);
+            if (it == mixed_graphs_.end()) {
+                drain_mixed_helper_if_needed();
+                DevCtx & d0 = devs_[0];
+                DevCtx & helper = devs_[(size_t) helper_di_];
+                cudaSetDevice(d0.runtime);
+                NCCK(cudaStreamSynchronize(d0.stream));
+                MixedGraphEntry ent;
+                // 1. Capture Helper's 28 MoE layers (coherent flag wait -> MXFP4 experts -> coherent flag signal)
+                cudaSetDevice(helper.runtime);
+                cudaGraph_t hgr = nullptr;
+                NCCK(cudaStreamBeginCapture(helper.stream, cudaStreamCaptureModeRelaxed));
+                for (uint32_t il = 0; il < n_layer_; ++il) {
+                    LayerGpu & l = layers_[il];
+                    if (l.has_helper && layer_can_flag_sync(l, T)) {
+                        enqueue_helper_moe_flag_ops(l, T, helper.stream);
+                    }
+                }
+                NCCK(cudaStreamEndCapture(helper.stream, &hgr));
+                NCCK(cudaGraphInstantiate(&ent.helper_exec, hgr, 0));
+                NCCK(cudaGraphDestroy(hgr));
+                // 2. Capture Lead's embed + 40 layers + head (coherent flag signal/wait, zero cross-GPU events)
+                cudaSetDevice(d0.runtime);
+                cudaGraph_t lgr = nullptr;
+                NCCK(cudaStreamBeginCapture(d0.stream, cudaStreamCaptureModeRelaxed));
+                if (token_embd_.type == T_Q8_0) {
+                    embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                        token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_BF16) {
+                    embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                        reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
+                        d0.ws.streams, (int) E_, (int) S_);
+                } else {
+                    embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                        reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
+                        d0.ws.streams, (int) E_, (int) S_);
+                }
+                for (uint32_t il = 0; il < n_layer_; ++il) {
+                    run_layer(layers_[il], st, d0.ws, pos0, T, save_vw, d0.stream, use_sel != 0,
+                              /*use_d_pos0=*/true, /*use_flag_sync=*/true, /*lead_only_capture=*/true);
+                }
+                if (need_head) {
+                    run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d0.stream);
+                }
+                NCCK(cudaStreamEndCapture(d0.stream, &lgr));
+                NCCK(cudaGraphInstantiate(&ent.lead_exec, lgr, 0));
+                NCCK(cudaGraphDestroy(lgr));
+                it = mixed_graphs_.emplace(key, ent).first;
+            }
+            const uint32_t seq_no = ++mixed_flag_seq_;
+            h_mixed_flags_[mixed_seq_off_] = seq_no;
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, devs_[0].stream));
+            NCCK(cudaMemcpyAsync(devs_[0].ws.d_pos0, &pos0, sizeof(int64_t),
+                                 cudaMemcpyHostToDevice, devs_[0].stream));
+            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+            NCCK(cudaGraphLaunch(it->second.helper_exec, devs_[(size_t) helper_di_].stream));
+            mixed_graph_dirty_helper_ = true;
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaGraphLaunch(it->second.lead_exec, devs_[0].stream));
+            NCCK(cudaStreamSynchronize(devs_[0].stream));
+            for (auto & kv : st.kv) { kv.n = pos0 + T; }
+            st.len = pos0 + T;
+            used_graph_head = true;
+        } else if (use_pipe_graph) {
             TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k};
             auto it = pipe_graphs_.find(key);
             const bool need_head = (lmode != logits_mode::none || mtp_);
@@ -17161,6 +17540,23 @@ class cuda_backend final : public backend {
                                          cudaMemcpyHostToDevice, st0));
                     embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
                         d.ws.x, d.ws.streams, (int) E_, (int) S_);
+                } else if (!token_embd_on_host_ && T > 1) {
+                    NCCK(cudaMemcpyAsync(d.ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, st0));
+                    if (token_embd_.type == T_Q8_0) {
+                        embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_BF16) {
+                        embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                            d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_F32) {
+                        embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st0>>>(
+                            reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                            d.ws.streams, (int) E_, (int) S_);
+                    } else {
+                        throw error("cuda backend: token_embd type is not supported");
+                    }
                 } else {
                     for (int t = 0; t < T; ++t) {
                         float * dst = d.ws.streams + (size_t) t * S_ * E_;
@@ -17188,6 +17584,10 @@ class cuda_backend final : public backend {
                 }
                 NCCK(cudaGetLastError());
             }
+            const bool use_ungraphed_flag = mixed_helper_ && mixed_flag_sync_ && (n_lead_devs_ == 1) && (T <= 8);
+            if (use_ungraphed_flag) {
+                h_mixed_flags_[mixed_seq_off_] = ++mixed_flag_seq_;
+            }
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 LayerGpu & l = layers_[il];
                 if (l.di != cur_di) {
@@ -17201,7 +17601,7 @@ class cuda_backend final : public backend {
                     NCCK(cudaMemcpyAsync(devs_[(size_t) cur_di].ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, new_st));
                 }
                 const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
-                run_layer(l, st, devs_[(size_t) cur_di].ws, pos0, T, save_vw, cur_st);
+                run_layer(l, st, devs_[(size_t) cur_di].ws, pos0, T, save_vw, cur_st, false, false, use_ungraphed_flag);
             }
             st.len = pos0 + T;
         }
