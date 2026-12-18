@@ -61,7 +61,11 @@ namespace {
     do {                                                                                             \
         cudaError_t _e = (call);                                                                     \
         if (_e != cudaSuccess) {                                                                     \
-            throw nc::error(std::string(#call " failed: ") + cudaGetErrorString(_e));                 \
+            std::string _msg = std::string(#call " failed: ") + cudaGetErrorString(_e);              \
+            if (_e == cudaErrorMemoryAllocation) {                                                   \
+                _msg += " (out of GPU memory; try a smaller --max-context, --kv q8, or --reserve-gb)"; \
+            }                                                                                        \
+            throw nc::error(_msg);                                                                   \
         }                                                                                            \
     } while (0)
 
@@ -11408,6 +11412,10 @@ class cuda_backend final : public backend {
                         if (cudaMalloc(&d.stage_up_d[b], (size_t) bank_up_b) != cudaSuccess ||
                             cudaMalloc(&d.stage_dn_d[b], (size_t) bank_dn_b) != cudaSuccess ||
                             cudaMalloc(&d.stage_meta_d[b], 16u * sizeof(int32_t)) != cudaSuccess) {
+                            if (d.stage_up_d[b]) { cudaFree(d.stage_up_d[b]); d.stage_up_d[b] = nullptr; }
+                            if (d.stage_dn_d[b]) { cudaFree(d.stage_dn_d[b]); d.stage_dn_d[b] = nullptr; }
+                            if (d.stage_meta_d[b]) { cudaFree(d.stage_meta_d[b]); d.stage_meta_d[b] = nullptr; }
+                            (void) cudaGetLastError();
                             ok = false;
                             break;
                         }
@@ -11429,6 +11437,10 @@ class cuda_backend final : public backend {
                         if (cudaHostAlloc(&h_stage_up_[b], (size_t) bank_up_b, cudaHostAllocPortable) != cudaSuccess ||
                             cudaHostAlloc(&h_stage_dn_[b], (size_t) bank_dn_b, cudaHostAllocPortable) != cudaSuccess ||
                             cudaHostAlloc(&h_stage_meta_[b], 16u * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
+                            if (h_stage_up_[b]) { cudaFreeHost(h_stage_up_[b]); h_stage_up_[b] = nullptr; }
+                            if (h_stage_dn_[b]) { cudaFreeHost(h_stage_dn_[b]); h_stage_dn_[b] = nullptr; }
+                            if (h_stage_meta_[b]) { cudaFreeHost(h_stage_meta_[b]); h_stage_meta_[b] = nullptr; }
+                            (void) cudaGetLastError();
                             host_ok = false;
                             break;
                         }
@@ -11744,7 +11756,12 @@ class cuda_backend final : public backend {
             throw error(strf_("cuda backend: all %d sequences are in use", n_seq_max_));
         }
         std::unique_ptr<SeqGpu> s(new SeqGpu());
-        alloc_seq(*s);
+        try {
+            alloc_seq(*s);
+        } catch (...) {
+            free_seq(*s);
+            throw;
+        }
         int32_t id = 0;
         while (id < (int32_t) seqs_.size() && seqs_[(size_t) id]) { ++id; }
         if (id == (int32_t) seqs_.size()) { seqs_.emplace_back(); }
@@ -13462,9 +13479,9 @@ class cuda_backend final : public backend {
 #else
         if (!reuse_q) { ws.x16_src = nullptr; }
         if (T > 8 && ws.blas && w.type == T_F32) {
-            cublasSetStream(ws.blas, st);
             const float alpha = 1.0f, beta = 0.0f;
-            if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &alpha,
+            if (cublasSetStream(ws.blas, st) == CUBLAS_STATUS_SUCCESS &&
+                cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &alpha,
                              w.d, CUDA_R_32F, n_in, x, CUDA_R_32F, x_stride, &beta,
                              y, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
                 apply_relu2(y, T);
@@ -13482,7 +13499,9 @@ class cuda_backend final : public backend {
                     ws.x16_T = T;
                     ws.x16_n_in = n_in;
                 }
-                cublasSetStream(ws.blas, st);
+                if (cublasSetStream(ws.blas, st) != CUBLAS_STATUS_SUCCESS) {
+                    throw error("cuda backend: cublasSetStream failed");
+                }
                 const float alpha = 1.0f, beta = 0.0f;
                 for (int r0 = 0; r0 < n_out; r0 += max_rows) {
                     const int chunk = std::min(max_rows, n_out - r0);
@@ -13494,9 +13513,11 @@ class cuda_backend final : public backend {
                         dequant_bf16_to_f16_kernel<<<grid_for((int) elems, 256), 256, 0, st>>>(
                             reinterpret_cast<const uint16_t *>(w.d), ws.w16, r0, chunk, n_in);
                     }
-                    cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
-                                 ws.w16, CUDA_R_16F, n_in, ws.x16, CUDA_R_16F, n_in, &beta,
-                                 y + r0, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
+                                     ws.w16, CUDA_R_16F, n_in, ws.x16, CUDA_R_16F, n_in, &beta,
+                                     y + r0, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                        throw error("cuda backend: cublasGemmEx failed");
+                    }
                     scale_y_cols_kernel<<<dim3((unsigned) grid_for(chunk, 256), (unsigned) T, 1u), 256, 0, st>>>(
                         y, ws.x16_scale, r0, chunk, y_stride, T);
                 }
@@ -14884,7 +14905,9 @@ class cuda_backend final : public backend {
                         }
 
                         if (use_xmx_moe) {
-                            cublasSetStream(w.blas, st);
+                            if (cublasSetStream(w.blas, st) != CUBLAS_STATUS_SUCCESS) {
+                                throw error("cuda backend: cublasSetStream failed in XMX MoE");
+                            }
                             const float w_scale = 64.0f;
                             const float alpha_w = 1.0f / w_scale;
                             const float beta0   = 0.0f;
@@ -14905,16 +14928,20 @@ class cuda_backend final : public backend {
                                     w.latent, pairs_d, (int) k_, (int) L_, w.x16, w.x16_scale);
                                 dequant_mxfp4_to_f16_kernel<<<(unsigned) up_blks, 256, 0, st>>>(
                                     up_ptr, w.w16, (int) Fx_, (int) L_, w_scale);
-                                cublasGemmEx(w.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) Fx_, m, (int) L_, &alpha_w,
-                                             w.w16, CUDA_R_16F, (int) L_, w.x16, CUDA_R_16F, (int) L_, &beta0,
-                                             w.exp_up, CUDA_R_32F, (int) Fx_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                                if (cublasGemmEx(w.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) Fx_, m, (int) L_, &alpha_w,
+                                                 w.w16, CUDA_R_16F, (int) L_, w.x16, CUDA_R_16F, (int) L_, &beta0,
+                                                 w.exp_up, CUDA_R_32F, (int) Fx_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                                    throw error("cuda backend: cublasGemmEx (MoE up) failed");
+                                }
                                 moe_up_scale_relu2_prep_f16_kernel<<<(unsigned) m, 256, 0, st>>>(
                                     w.exp_up, w.x16_scale, (int) Fx_, w.x16);
                                 dequant_mxfp4_to_f16_kernel<<<(unsigned) dn_blks, 256, 0, st>>>(
                                     dn_ptr, w.w16, (int) L_, (int) Fx_, w_scale);
-                                cublasGemmEx(w.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) L_, m, (int) Fx_, &alpha_w,
-                                             w.w16, CUDA_R_16F, (int) Fx_, w.x16, CUDA_R_16F, (int) Fx_, &beta0,
-                                             w.exp_up, CUDA_R_32F, (int) L_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                                if (cublasGemmEx(w.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) L_, m, (int) Fx_, &alpha_w,
+                                                 w.w16, CUDA_R_16F, (int) Fx_, w.x16, CUDA_R_16F, (int) Fx_, &beta0,
+                                                 w.exp_up, CUDA_R_32F, (int) L_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                                    throw error("cuda backend: cublasGemmEx (MoE down) failed");
+                                }
                                 moe_down_scale_scatter_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) m, 1u), 256, 0, st>>>(
                                     w.exp_up, w.x16_scale, w.router_wts, pairs_d, (int) L_, w.buf_a);
                             }
