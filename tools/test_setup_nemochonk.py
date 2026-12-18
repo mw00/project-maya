@@ -241,6 +241,31 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         a2 = maya.nemochonk_platform_args(pc_two, gguf, 262144, "q8", "auto", engine_flags={"--model"})
         self.assertEqual(a2[a2.index("--gpus") + 1], "0,1")
 
+        # write_config_nemochonk: 1 card at ordinal 0 keeps MAYA_SYCL_MULTI_DEVICE unset;
+        # 2 cards OR a single card at non-zero ordinal (--gpu 1 / iGPU+Arc) sets MAYA_SYCL_MULTI_DEVICE=1
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            fg = tdp / "m.gguf"; fg.write_bytes(b"GGUF")
+            tok = tdp / "tok"; tok.mkdir()
+            a_cfg = SimpleNamespace(env=[], host=None, api_key=None, port=8080, no_vision=True,
+                                    vram_reserve_mib=None, context=16384, kv="f16", drafting="auto",
+                                    parallel=None, web_ui=None)
+            with mock.patch.object(maya, "ROOT", tdp), \
+                 mock.patch.object(maya, "NEMOCHONK_EXE", tdp / "maya-nemochonk"), \
+                 mock.patch.object(maya, "nemochonk_engine_flags", return_value={"--model"}), \
+                 mock.patch.object(maya, "write_run_script", return_value=tdp / "run.sh"), \
+                 mock.patch.object(maya, "say"):
+                for pc_case, want_multi in [
+                    ({"backend": "intel", "gpus": [{"index": 0, "name": "Arc B580", "vram_gb": 12.0}]}, None),
+                    ({"backend": "intel", "gpus": [{"index": 1, "name": "Arc B580", "vram_gb": 12.0}]}, "1"),
+                    (pc_two, "1"),
+                ]:
+                    cp = maya.write_config_nemochonk(a_cfg, pc_case, None, fg, tok, 16384, "f16", "auto",
+                                                     tdp, tdp, None, {}, "maya-l")
+                    cfg = json.loads(cp.read_text(encoding="utf-8"))
+                    self.assertEqual((cfg.get("env") or {}).get("MAYA_SYCL_MULTI_DEVICE"), want_multi)
+
     def test_model_option(self):
         a = SimpleNamespace(model="nemochonk-maya-l", ds4_quant=None, mm3_quant=None, qwen4moe_quant=None,
                             qwen_quant=None, hy4_quant=None, ling_quant=None)

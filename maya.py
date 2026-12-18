@@ -16180,7 +16180,7 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     env.update(parse_env(getattr(a, "env", None) or []))
     if pc.get("backend") == "intel":                   # (Intel SYCL: leave ONEAPI_DEVICE_SELECTOR unset for auto Arc)
         env.pop("ONEAPI_DEVICE_SELECTOR", None)
-        if len(gpus) > 1:                              # (the engine's SYCL device layer: one queue per card)
+        if len(gpus) > 1 or any(g != 0 for g in gpus):  # (multi-card or non-zero SYCL ordinal needs device enumeration)
             env["MAYA_SYCL_MULTI_DEVICE"] = "1"
         else:
             env.pop("MAYA_SYCL_MULTI_DEVICE", None)

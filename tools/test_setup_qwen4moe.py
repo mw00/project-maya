@@ -1490,10 +1490,11 @@ class IntelAndMixed(TempDir):
         self.assertEqual([g["index"] for g in check(args(backend="intel", gpu=1), "nemochonk")["gpus"]], [1])
         # one GPU still for the engines that run one, and --gpus there is refused
         self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0])
-        got, out = said(maya.check_intel_pc, args(backend="intel", gpus="0,1"), glm=True, family="glm")
+        got, out = said(check, args(backend="intel", gpus="0,1"), "glm")
         self.assertIsInstance(got, SystemExit)
+        self.assertIn("one GPU", out)
         # a number that is not a card of this PC is refused in words
-        got, out = said(maya.check_intel_pc, args(backend="intel", gpus="0,5"), glm=True, family="qwen4moe")
+        got, out = said(check, args(backend="intel", gpus="0,5"), "qwen4moe")
         self.assertIsInstance(got, SystemExit)
         self.assertIn("not a set of the cards", out)
 

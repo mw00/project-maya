@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 55 flags here, 54 in the plan.
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
-- docs/SETTINGS.md: 787 rows of its setting tables name a setting (ds4 246, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 680 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (680).
+- docs/SETTINGS.md: 788 rows of its setting tables name a setting (ds4 246, hy4 125, ik2 81, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 681 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (681).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 170, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -452,8 +452,8 @@ Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO thi
 
 Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py
 
-- docs/SETTINGS.md: 1 row: `MAYA_SYCL_MAX_ALLOC_MB`
-- Branches: 15 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
+- docs/SETTINGS.md: 2 rows: `MAYA_SYCL_MAX_ALLOC_MB`, `MAYA_SYCL_MULTI_DEVICE`
+- Branches: 16 in `maya.py:check_intel_pc`, `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
 
 ### kept-conversations
 
@@ -2394,6 +2394,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `IK2_SPLIT_EARLY` | ik2 | ik2-internals |
 | `IK2_ARC_TUNE` | ik2 | ik2-internals |
 | `MAYA_SYCL_MAX_ALLOC_MB` | ik2 | intel-sycl |
+| `MAYA_SYCL_MULTI_DEVICE` | ik2 | intel-sycl |
 | `IK2_LANE_WAIT` | ik2 | cpu-lane |
 | `IK2_AHEAD` | ik2 | ik2-internals |
 | `IK2_HFETCH` | ik2 | ik2-internals |
@@ -2503,6 +2504,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `choose_intel_model` | `len(picks) > 2 and config_family(prev) == "qwen4moe" [family]` | qwen4moe | intel-sycl |
 | `maya.py` | `choose_intel_model` | `config_family(prev) == "qwen4moe" or (runs and not prev) [family]` | qwen4moe | intel-sycl |
 | `maya.py` | `choose_intel_model` | `config_family(prev) == "deepseek" and DS4 in picks [family]` | ds4 | intel-sycl |
+| `maya.py` | `check_intel_pc` | `family in ("qwen4moe", "nemochonk") [family]` | qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-ds4" [program]` | ds4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-ds4" and aot [program]` | ds4 | intel-sycl |

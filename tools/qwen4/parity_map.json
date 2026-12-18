@@ -1276,6 +1276,8 @@
    "feature": "Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py",
    "covers": [
     "setting:MAYA_SYCL_MAX_ALLOC_MB",
+    "setting:MAYA_SYCL_MULTI_DEVICE",
+    "branch:maya.py:check_intel_pc",
     "branch:maya.py:compile_engine_intel",
     "branch:maya.py:intel_glm_asked",
     "branch:maya.py:intel_glm_cfg",
