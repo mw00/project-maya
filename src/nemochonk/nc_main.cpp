@@ -783,6 +783,10 @@ int run(int argc, char ** argv) {
             be = nc::make_cuda_backend(*m, c);
 #endif
         }
+    } catch (const nc::unsafe_gpu_error & e) {
+        say("maya-nemochonk: error: " + std::string(e.what()));
+        std::fflush(nullptr);
+        std::_Exit(1);
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }
@@ -1146,6 +1150,11 @@ int main(int argc, char ** argv) {
     try { return run(argc, argv); }
     catch (const std::bad_alloc &) {
         return fail("out of host memory (std::bad_alloc) — try a smaller --max-context, --kv q8, or lower --ram-gb", 1);
+    }
+    catch (const nc::unsafe_gpu_error & e) {
+        say("maya-nemochonk: error: " + std::string(e.what()));
+        std::fflush(nullptr);
+        std::_Exit(1);
     }
     catch (const std::exception & e) { return fail(e.what(), 1); }
 }
