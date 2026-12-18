@@ -37,6 +37,7 @@
         runner.evs.clear();
         runner.w.clear();
         runner.pinned_b = 0;
+        for (int c = 0; c < kChatsMax; ++c) eg_sets[eg_set_of(c)] = EgSet();   // (their memory was the runner's)
     }
     // the windows' host buffers for n chats
     bool chats_windows(int n, std::string& err) {
@@ -66,6 +67,14 @@
             if (!pin(w.pos, sizeof(int) * 3 * Tc) || !pin(w.hx, sizeof(float) * W * g.hc * g.n_embd) ||
                 !pin(w.logits, sizeof(float) * W * g.n_vocab))
                 return false;
+            if (pk.eg.modules > 0) {   // (its Engram rows, a token window's: nobody else's window writes there)
+                EgSet& q = eg_sets[eg_set_of(c)];
+                const size_t look = (size_t) pk.eg.modules * W * pk.eg.cols();
+                q.cap = W;
+                if (!pin(q.rows, look * pk.eg.head_dim) || !pin(q.valid, sizeof(float) * W) ||
+                    (eg_scale != nullptr && !pin(q.scale, sizeof(float) * look)))
+                    return false;
+            }
             for (cudaEvent_t* e : {&w.ev_read, &w.ev_out}) {
                 CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
                 runner.evs.push_back(*e);
@@ -115,10 +124,10 @@
     // Stage 0 of w: its sequence moved on (fwd_begin's), its rows on the host, the first GPU's layers, the state on its way
     // to the other GPU.  Back with all of it queued
     bool chat_stage0(ChatWin& w, std::string& err) {
-        const int T = w.T, E = g.n_embd, set = pp.eg_two ? chat_set(w.chat) : 0;
+        const int T = w.T, E = g.n_embd;
         Gpu& ga = G[(size_t) pp.g0];
         CK(cudaSetDevice(ga.dev));
-        if (runner.rows_in_use >= 0)   // (h_x and the Engram set are read then)
+        if (runner.rows_in_use >= 0)   // (h_x is read then)
             CK(cudaEventSynchronize(runner.w[(size_t) runner.rows_in_use].ev_read));
         runner.rows_in_use = -1;
         chat_bind(0, w.chat);
@@ -140,7 +149,7 @@
         end = w.p0 + T;
         ga.late = {};
         ga.at = w.p0;
-        eg_wslot = sh[0].eg_slot = set;
+        eg_wslot = sh[0].eg_slot = eg_set_of(w.chat);
         sh[0].eg_want = 0;
         if (hot.on && !hot.quiet) sh[0].pend = &w.pend;
         if (!win_begin(w.ids.data(), T, w.p0, err, w.pos)) return false;
@@ -178,7 +187,7 @@
         chat_bind(1, w.chat);
         gb.late = {};
         gb.at = w.p0;
-        sh[1].eg_slot = pp.eg_two ? chat_set(w.chat) : 0;
+        sh[1].eg_slot = eg_set_of(w.chat);
         sh[1].eg_want = 0;
         sh[1].pend = hot.on && !hot.quiet ? &w.pend : nullptr;
         if (chat_break == kFaultWindow && runner.broke++ == 4) {

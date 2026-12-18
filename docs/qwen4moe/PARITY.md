@@ -12,15 +12,15 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 | | maya | ds4 | mm3 | hy4 | ik2 | ling | distinct |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| flags (this tool) | 129 | 56 | 57 | 55 | 24 | 63 | 271 |
+| flags (this tool) | 129 | 56 | 57 | 60 | 24 | 63 | 275 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
-| INFO / STAT keys | 46 | 84 | 39 | 42 | 42 | 48 | 139 |
-| GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
+| INFO / STAT keys | 46 | 84 | 39 | 43 | 42 | 48 | 139 |
+| GEN keys | 24 | 30 | 18 | 15 | 16 | 18 | 42 |
 
 - ds4: 56 flags here, 54 in the plan.
-- hy4: 55 flags here, 48 in the plan.
-- distinct flags: 271 here, 264 in the plan.
-- docs/SETTINGS.md: 860 rows of its setting tables name a setting (ds4 273, hy4 164, ik2 83, ling 1, maya 238, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 751 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (751).
+- hy4: 60 flags here, 48 in the plan.
+- distinct flags: 275 here, 264 in the plan.
+- docs/SETTINGS.md: 862 rows of its setting tables name a setting (ds4 273, hy4 166, ik2 83, ling 1, maya 238, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 753 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (753).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 178, serve/server.py 21, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -421,7 +421,7 @@ A helper GPU for the experts VRAM leaves over (ds4 MAYA_DS4_HELPER*, GLM's exper
 maya-hy4's own switches
 
 - Flags: `--pin-engram` (hy4), `--pin-experts` (hy4)
-- docs/SETTINGS.md: 95 rows: `--lookup, HY4_LOOKUP`, `HY4_AHEAD`, `HY4_ATTN_FLASH`, `HY4_ATTN_K4`, `HY4_ATTN_TC, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8`, `HY4_ATTN_WMMA, HY4_IX_WMMA`, `HY4_CHUNK_KEEP_EXPERTS`, `HY4_CREW_SPIN_MS`, `HY4_DENSE_MAX`, `HY4_DFLY_SPLIT`, `HY4_DUMP`, `HY4_EG_PIPE`, `HY4_EVEN_CHUNKS`, `HY4_EV_POLL_US`, `HY4_EXL3_CHECK`, `HY4_EXL3_GEMM`, `HY4_FAT_ROWS`, `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS`, `HY4_HC_FUSE`, `HY4_HOST_BOUNDS`, `HY4_HOT_CHECK`, `HY4_HOT_INSIDE, HY4_HOT_INSIDE_SWAPS`, `HY4_INJECT, HY4_INJECT_FROM, HY4_SAVE`, `HY4_IX_FORK, HY4_ATTN_FORK`, `HY4_IX_GEMM, HY4_IX_GEMM_FROM`, `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM`, `HY4_LAST_ALONE`, `HY4_LAT16`, `HY4_LOGIT_HASH`, `HY4_LT`, `HY4_LT_STORE`, `HY4_MEASURE, HY4_MEASURE_IDS, HY4_MEASURE_S`, `HY4_MROPE`, `HY4_NARROW`, `HY4_NO_WARMUP`, `HY4_PF_ATTN_EARLY, HY4_PF_SMALL`, `HY4_PF_BLOCKS`, `HY4_PP`, `HY4_PP_KEEP_MB`, `HY4_PP_VISION`, `HY4_PREFETCH`, `HY4_PROF`, `HY4_PSTREAM`, `HY4_PULL_BLOCKS, HY4_PUB_BLOCKS`, `HY4_Q4X`, `HY4_Q4X_GB`, `HY4_Q8_FUSE, HY4_FFN_FORK, HY4_EG_EARLY, HY4_GEMV56, HY4_GEMV_AHEAD, HY4_GROUP_PAR2, HY4_RMS_AHEAD, MAYA_IQ_MV56, MAYA_IQ_NE56, MAYA_IQ_DN_RW4, MAYA_IQ_Q8_WIDE`, `HY4_ROUTE`, `HY4_ROUTER_SORT`, `HY4_ROUTE_PUB`, `HY4_ROUTE_SPLIT`, `HY4_ROUTE_THREE`, `HY4_ROWS_AHEAD`, `HY4_ROW_TOP_HOST`, `HY4_SETTLE`, `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC`, `HY4_STREAM_DMA`, `HY4_STREAM_DMA_FOLLOW`, `HY4_STREAM_DMA_MB`, `HY4_STREAM_EARLY`, `HY4_STREAM_OVERLAP`, `HY4_STREAM_PARTS`, `HY4_STREAM_PIPE`, `HY4_SUM_PER`, `HY4_SWAP_PIPE`, `HY4_TP_CHECK`, `HY4_TP_DOWN`, `HY4_TP_EV, HY4_TP_EV_M`, `HY4_TP_EXPERTS`, `HY4_TP_F32`, `HY4_TP_FFN0_FAST`, `HY4_TP_HEAD`, `HY4_TP_HEAD_UNITS`, `HY4_TP_HELPER`, `HY4_TP_HOT`, `HY4_TP_LANE`, `HY4_TP_LATENT_SUM`, `HY4_TP_MIXED`, `HY4_TP_NO_STAGGER, HY4_TP_ONE_BLOCK, HY4_TP_PULL_MAIN`, `HY4_TP_PROF`, `HY4_TP_PSTREAM`, `HY4_TP_RESPECT_AFFINITY`, `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY`, `HY4_TP_STAGE_REUSE`, `HY4_TP_STAGE_SLOTS`, `HY4_TP_SUM_STREAM`, `MAYA_IQ_DN_PAIR`, `MAYA_IQ_MV1`, `MAYA_IQ_MV8`, `MAYA_IQ_MV_REG`, `MAYA_IQ_MV_REG_MIN, MAYA_IQ_MV_REG_THREADS`, `MAYA_IQ_MV_RW`, `MAYA_IQ_MV_SPLIT16, HY4_GROUP_CAP, HY4_WARM_WINDOWS`, `MAYA_IQ_NE23`, `MAYA_IQ_TC_WIDE`
+- docs/SETTINGS.md: 96 rows: `--lookup, HY4_LOOKUP`, `HY4_AHEAD`, `HY4_ATTN_FLASH`, `HY4_ATTN_K4`, `HY4_ATTN_TC, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8`, `HY4_ATTN_WMMA, HY4_IX_WMMA`, `HY4_CHATS_MOVE`, `HY4_CHUNK_KEEP_EXPERTS`, `HY4_CREW_SPIN_MS`, `HY4_DENSE_MAX`, `HY4_DFLY_SPLIT`, `HY4_DUMP`, `HY4_EG_PIPE`, `HY4_EVEN_CHUNKS`, `HY4_EV_POLL_US`, `HY4_EXL3_CHECK`, `HY4_EXL3_GEMM`, `HY4_FAT_ROWS`, `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS`, `HY4_HC_FUSE`, `HY4_HOST_BOUNDS`, `HY4_HOT_CHECK`, `HY4_HOT_INSIDE, HY4_HOT_INSIDE_SWAPS`, `HY4_INJECT, HY4_INJECT_FROM, HY4_SAVE`, `HY4_IX_FORK, HY4_ATTN_FORK`, `HY4_IX_GEMM, HY4_IX_GEMM_FROM`, `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM`, `HY4_LAST_ALONE`, `HY4_LAT16`, `HY4_LOGIT_HASH`, `HY4_LT`, `HY4_LT_STORE`, `HY4_MEASURE, HY4_MEASURE_IDS, HY4_MEASURE_S`, `HY4_MROPE`, `HY4_NARROW`, `HY4_NO_WARMUP`, `HY4_PF_ATTN_EARLY, HY4_PF_SMALL`, `HY4_PF_BLOCKS`, `HY4_PP`, `HY4_PP_KEEP_MB`, `HY4_PP_VISION`, `HY4_PREFETCH`, `HY4_PROF`, `HY4_PSTREAM`, `HY4_PULL_BLOCKS, HY4_PUB_BLOCKS`, `HY4_Q4X`, `HY4_Q4X_GB`, `HY4_Q8_FUSE, HY4_FFN_FORK, HY4_EG_EARLY, HY4_GEMV56, HY4_GEMV_AHEAD, HY4_GROUP_PAR2, HY4_RMS_AHEAD, MAYA_IQ_MV56, MAYA_IQ_NE56, MAYA_IQ_DN_RW4, MAYA_IQ_Q8_WIDE`, `HY4_ROUTE`, `HY4_ROUTER_SORT`, `HY4_ROUTE_PUB`, `HY4_ROUTE_SPLIT`, `HY4_ROUTE_THREE`, `HY4_ROWS_AHEAD`, `HY4_ROW_TOP_HOST`, `HY4_SETTLE`, `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC`, `HY4_STREAM_DMA`, `HY4_STREAM_DMA_FOLLOW`, `HY4_STREAM_DMA_MB`, `HY4_STREAM_EARLY`, `HY4_STREAM_OVERLAP`, `HY4_STREAM_PARTS`, `HY4_STREAM_PIPE`, `HY4_SUM_PER`, `HY4_SWAP_PIPE`, `HY4_TP_CHECK`, `HY4_TP_DOWN`, `HY4_TP_EV, HY4_TP_EV_M`, `HY4_TP_EXPERTS`, `HY4_TP_F32`, `HY4_TP_FFN0_FAST`, `HY4_TP_HEAD`, `HY4_TP_HEAD_UNITS`, `HY4_TP_HELPER`, `HY4_TP_HOT`, `HY4_TP_LANE`, `HY4_TP_LATENT_SUM`, `HY4_TP_MIXED`, `HY4_TP_NO_STAGGER, HY4_TP_ONE_BLOCK, HY4_TP_PULL_MAIN`, `HY4_TP_PROF`, `HY4_TP_PSTREAM`, `HY4_TP_RESPECT_AFFINITY`, `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY`, `HY4_TP_STAGE_REUSE`, `HY4_TP_STAGE_SLOTS`, `HY4_TP_SUM_STREAM`, `MAYA_IQ_DN_PAIR`, `MAYA_IQ_MV1`, `MAYA_IQ_MV8`, `MAYA_IQ_MV_REG`, `MAYA_IQ_MV_REG_MIN, MAYA_IQ_MV_REG_THREADS`, `MAYA_IQ_MV_RW`, `MAYA_IQ_MV_SPLIT16, HY4_GROUP_CAP, HY4_WARM_WINDOWS`, `MAYA_IQ_NE23`, `MAYA_IQ_TC_WIDE`
 
 ### identity
 
@@ -665,10 +665,10 @@ Drafters with their own trained weights: DFlash / DFlash2 (maya), DSpark (ds4, m
 
 Several conversations at once (--parallel N, READY multi=, GEN rid=); batched rows per part; the server's MAYA_PAR_MAX; maya.py's parallel checks; INFO / STAT active, parallel
 
-- Flags: `--parallel` (maya, ds4, mm3, ik2)
-- INFO / STAT keys: `active` (maya, ds4, mm3, ik2), `parallel` (ik2)
-- GEN keys: `rid` (maya, ds4, mm3, ik2)
-- docs/SETTINGS.md: 10 rows: `--parallel`, `IK2_PAR_DECODE_PCT`, `MAYA_GLM_MULTI_ROOM, MAYA_GLM_MULTI_BOUNDARY, MAYA_GLM_MULTI_SPEC`, `MAYA_GLM_PREFILL_INTERLEAVE`, `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_ROWS_BATCH`, `MAYA_GLM_ROWS_SMALL`, `MAYA_GLM_SEQS, MAYA_GLM_SEQ_CTX`, `MAYA_GLM_SPLIT_ROWS`, `MAYA_PAR_MAX`
+- Flags: `--chat-ctx` (hy4), `--chats` (hy4), `--chats-fault` (hy4), `--chats-test` (hy4), `--parallel` (maya, ds4, mm3, hy4, ik2)
+- INFO / STAT keys: `active` (maya, ds4, mm3, hy4, ik2), `parallel` (ik2)
+- GEN keys: `rid` (maya, ds4, mm3, hy4, ik2)
+- docs/SETTINGS.md: 11 rows: `--parallel`, `IK2_PAR_DECODE_PCT`, `MAYA_GLM_MULTI_ROOM, MAYA_GLM_MULTI_BOUNDARY, MAYA_GLM_MULTI_SPEC`, `MAYA_GLM_PREFILL_INTERLEAVE`, `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_ROWS_BATCH`, `MAYA_GLM_ROWS_SMALL`, `MAYA_GLM_SEQS, MAYA_GLM_SEQ_CTX`, `MAYA_GLM_SPLIT_ROWS`, `MAYA_HY4_MULTI_ROOM`, `MAYA_PAR_MAX`
 - Branches: 10 in `maya.py:check_parallel`, `maya.py:parallel_ok`
 
 ### part-server
@@ -963,6 +963,10 @@ Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefil
 | `--cal-file` | ling | calibration |
 | `--calibrate-decode` | mm3 | calibration |
 | `--calibrate-prefill` | mm3 | calibration |
+| `--chat-ctx` | hy4 | parallel |
+| `--chats` | hy4 | parallel |
+| `--chats-fault` | hy4 | parallel |
+| `--chats-test` | hy4 | parallel |
 | `--check-logits` | maya | maya-measure |
 | `--check-sampling` | ik2 | spec-sampling |
 | `--chunk` | mm3, hy4, ik2 | prefill-chunk |
@@ -1121,7 +1125,7 @@ Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefil
 | `--offload` | ling | expert-vram-tier |
 | `--pack` | maya, ds4, mm3, hy4 | model-pack |
 | `--pack-info` | ds4 | model-info |
-| `--parallel` | maya, ds4, mm3, ik2 | parallel |
+| `--parallel` | maya, ds4, mm3, hy4, ik2 | parallel |
 | `--part-from` | ds4 | part-server |
 | `--part-serve` | ds4 | part-server |
 | `--parts-check` | ds4 | check-modes |
@@ -1228,7 +1232,7 @@ A key's kind: INFO or STAT (a line that starts with the word), fragment (a piece
 | --- | --- | --- |
 | `ablate` | maya (INFO), ds4 (INFO), mm3 (INFO), ik2 (INFO) | ablation |
 | `ablate_default` | maya (INFO), ds4 (INFO), mm3 (INFO), ik2 (INFO) | ablation |
-| `active` | maya (STAT), ds4 (fragment), mm3 (STAT), ik2 (STAT) | parallel |
+| `active` | maya (STAT), ds4 (fragment), mm3 (STAT), hy4 (STAT), ik2 (STAT) | parallel |
 | `ahead_hit` | ds4 (fragment) | expert-tier-stats |
 | `ahead_pf` | ds4 (fragment) | expert-tier-stats |
 | `arch` | ling (INFO) | identity |
@@ -1394,7 +1398,7 @@ Keys whose name the engine fills in at run time (checked by hand; the rows of th
 | `penalty_present` | maya, ds4, mm3, hy4, ling | sampling |
 | `penalty_repeat` | maya, ds4, mm3, hy4, ling | sampling |
 | `read_chunks` | maya | request-tuning-keys |
-| `rid` | maya, ds4, mm3, ik2 | parallel |
+| `rid` | maya, ds4, mm3, hy4, ik2 | parallel |
 | `seed` | maya, ds4, mm3, hy4, ik2, ling | sampling |
 | `shared` | ds4, ling | restore-points |
 | `spec` | maya, ds4, mm3, hy4, ik2, ling | request-tuning-keys |
@@ -2362,6 +2366,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `HY4_HOT, HY4_HOT_SWAPS, HY4_HOT_FILE, HY4_HOT_LEARN` | hy4 | expert-hot-cache |
 | `HY4_TP_HOT` | hy4 | hy4-internals |
 | `HY4_HOT_INSIDE, HY4_HOT_INSIDE_SWAPS` | hy4 | hy4-internals |
+| `HY4_CHATS_MOVE` | hy4 | hy4-internals |
+| `MAYA_HY4_MULTI_ROOM` | hy4 | parallel |
 | `HY4_SWAP_PIPE` | hy4 | hy4-internals |
 | `HY4_LT` | hy4 | hy4-internals |
 | `HY4_LT_STORE` | hy4 | hy4-internals |
@@ -2629,7 +2635,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `setup_title` | `FAMILY_TITLE.get(fam, Q.MODEL.get(fam, "")) [lookup]` | - | launcher-setup |
 | `maya.py` | `setup_title` | `Q.MODEL.get(fam, "") [lookup]` | - | launcher-setup |
 | `maya.py` | `parallel_ok` | `family == "ik2" [family]` | ik2 | parallel |
-| `maya.py` | `parallel_ok` | `family in PARALLEL_FAMILIES [family]` | ds4, maya, mm3, qwen4moe | parallel |
+| `maya.py` | `parallel_ok` | `family in PARALLEL_FAMILIES [family]` | ds4, hy4, maya, mm3, qwen4moe | parallel |
 | `maya.py` | `check_parallel` | `family == "ik2" [family]` | ik2 | parallel |
 | `maya.py` | `check_parallel` | `family == "deepseek" [family]` | ds4 | parallel |
 | `maya.py` | `check_parallel` | `family == "hy4" [family]` | hy4 | parallel |

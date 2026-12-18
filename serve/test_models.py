@@ -697,6 +697,10 @@ class Settings(unittest.TestCase):
         two = M.apply(cfg, {"parallel": 2})
         self.assertEqual((M.flag(two["args"], "--parallel"), M.settings_of(two)["parallel"]), ("2", 2))
         self.assertEqual(sorted(M.apply(two, {})["args"]), sorted(two["args"]))   # (a save writes the drafter last)
+        for n in range(1, 9):
+            self.assertEqual(M.settings_of(M.apply(cfg, {"parallel": n}))["parallel"], n)
+        with self.assertRaisesRegex(ValueError, "Answers at once"):
+            M.apply(cfg, {"parallel": 9})
         self.assertEqual(M.flag(M.apply(two, {"draft": "auto"})["args"], "--parallel"), "2")
         self.assertEqual(M.flag(M.apply(two, {"parallel": 1})["args"], "--parallel"), "1")
         for patch in ({"gpus": [0]}, {"gpus": [0, 1, 2]}, {"draft": "none"}):

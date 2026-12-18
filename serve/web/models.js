@@ -784,9 +784,9 @@ function hy4Fields(m, d, s, ch, images, gpus) {
           onChange=${(v) => setDraft({draft: v})}/><//>`,
       images,
       html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint="1 or 2. 2 needs two NVIDIA GPUs with the layers split between them (GPUs that hold the whole model share every layer by themselves: then also --tp 0), and the DFly2 drafter: each GPU works for one answer while the other GPU works for the other one. The second conversation may have 64K tokens and takes VRAM experts would have. With 2 the same request can be worded differently from one time to the next."
-        warn=${d.parallel > 1 && (d.gpus.length !== 2 || !["auto", "dfly2"].includes(d.draft)) ? "Two answers at once need two GPUs and the DFly2 drafter." : null}>
-        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${2} on=${(v) => setDraft({parallel: v})}/><//>`]},
+        hint="1 to 8. More than 1 needs two NVIDIA GPUs with the layers split between them (GPUs that hold the whole model share every layer by themselves: then also --tp 0), and the DFly2 drafter: each GPU works for one answer while the other GPU works for another one. Each conversation after the first may have 64K tokens and takes VRAM experts would have: the engine starts as many as fit and says so. With more than 1 the same request can be worded differently from one time to the next."
+        warn=${d.parallel > 1 && (d.gpus.length !== 2 || !["auto", "dfly2"].includes(d.draft)) ? "Several answers at once need two GPUs and the DFly2 drafter." : null}>
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
         hint="Auto: every layer shared by the largest group of equal GPUs, the fastest GPU holding the head and the drafts; where no group fits, the layers split across the GPUs. Off always splits the layers."

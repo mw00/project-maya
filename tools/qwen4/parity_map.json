@@ -1630,6 +1630,7 @@
     "setting:MAYA_GLM_SEQS",
     "setting:MAYA_GLM_ROWS_*",
     "setting:MAYA_GLM_MULTI_ROOM",
+    "setting:MAYA_HY4_MULTI_ROOM",
     "setting:MAYA_GLM_SPLIT_ROWS",
     "setting:MAYA_GLM_PREFILL_INTERLEAVE",
     "setting:IK2_PAR_DECODE_PCT",

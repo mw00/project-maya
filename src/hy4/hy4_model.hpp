@@ -144,6 +144,7 @@ public:
     int64_t chat_back(int chat) const;       // (how far before its end a chat can go on: its rings, or any place with restore points)
     int chat_bound() const;                  // (the chat whose caches forward() works on; -1: none whole)
     int chats_room() const;                  // (the chats this load has caches for)
+    std::string chats_note() const;          // (the line for a start that holds fewer chats than asked for; "": all)
     std::string chats_why_not() const;       // (why chats cannot share the GPUs here; "": they can)
     /// Before a second chat joins the first: the host buffers of their windows are there, or are made now.  false: not to
     /// be had (nothing else changed, one chat alone goes on as before)

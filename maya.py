@@ -3375,8 +3375,6 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {HY4}, {IK2_SHOWN} and "
              f"{QWEN4_SHOWN}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
-    if family == "hy4" and (getattr(a, "parallel", None) or 1) > 2:
-        fail(f"{HY4} answers at most two requests at once", "--parallel 2, or remove it")
 
 
 def g53_offered() -> list:
@@ -17309,13 +17307,13 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
+                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash and Inkling 2 Mini: answer up to N "
                          "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
                          "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
                          "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
                          "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
-                         "no drafting while N is above 1); Inkling 2 Small, Qwen-3.8-Flash-Next and Hy4-Flash serve "
-                         "one request at a time")
+                         "no drafting while N is above 1; Hy4-Flash: on two NVIDIA GPUs with the layers split and the "
+                         "DFly2 drafter); Inkling 2 Small and Qwen-3.8-Flash-Next serve one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "

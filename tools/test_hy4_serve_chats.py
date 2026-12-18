@@ -47,6 +47,7 @@ class Engine:
         clean.update({"HY4_HOT_INSIDE": "+16", "MAYA_HY4_SLOT_KEEP": "0", **(env or {})})
         self.p = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                   bufsize=1, env=clean)
+        self.n = int((env or {}).get("FAKE_CHATS", 2))
         self.lines, self.waits, self.strange, self.err, self.gone = {}, {}, [], [], False
         self.lock, self.ready = threading.Lock(), threading.Event()
         self.readers = [threading.Thread(target=f, daemon=True) for f in (self._out, self._err)]
@@ -58,7 +59,7 @@ class Engine:
     def _out(self):
         for line in self.p.stdout:
             f = line.split()
-            if f[0] == "READY" and f[-1] == "multi=2":
+            if f[0] == "READY" and f[-1] == f"multi={self.n}":
                 self.ready.set()
             elif f[0] in ("T", "PP", "DONE", "ERR") and len(f) > 1 and f[1].isdigit() and int(f[1]) in self.lines:
                 self.lines[int(f[1])].put(f)
@@ -225,6 +226,15 @@ class ServeChats(unittest.TestCase):
         self.assertEqual(got.keys(), self.alone.keys())
         self.assertGreater(e.count(", 2 at once"), 10)
         self.assertGreater(e.count("waits"), 0)   # (a request with a picture waits until it is alone)
+
+    def test_four_and_eight_at_once_answer_as_alone(self):
+        for n in (4, 8):
+            with self.subTest(n):
+                got, e, raised = self.run_chats(n, {"FAKE_CHATS": str(n)})
+                self.ends_well(e, raised)
+                self.assertEqual(self.wrong(got), [])
+                self.assertEqual(got.keys(), self.alone.keys())
+                self.assertGreater(e.count(f", {n} at once"), 0)   # (all of them did write together)
 
     def test_an_engine_that_mixes_them_up_is_found(self):
         got, e, _ = self.run_chats(2, {"FAKE_MIXED": "1"})

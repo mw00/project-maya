@@ -901,7 +901,7 @@ if(MAYA_BUILD_TESTS)
   add_executable(hy4_pick_test tests/hy4_pick_test.cpp)
   target_include_directories(hy4_pick_test PRIVATE src/hy4)
   add_test(NAME hy4_pick_test COMMAND hy4_pick_test)
-  # ... and how many at most: no more than there are sets of Engram rows
+  # ... how many at most, as many as the VRAM holds, each with Engram rows of its own
   add_executable(hy4_chats_max_test tests/hy4_chats_max_test.cpp)
   target_include_directories(hy4_chats_max_test PRIVATE src/hy4)
   add_test(NAME hy4_chats_max_test COMMAND hy4_chats_max_test)

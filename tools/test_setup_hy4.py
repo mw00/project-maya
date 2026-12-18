@@ -450,10 +450,8 @@ class Picker(unittest.TestCase):
         named.assert_called_once_with("Hy4-Flash")
         steps.assert_called_once()
 
-    def test_parallel_is_two_at_most(self):
-        with patch.object(maya, "fail", fail), self.assertRaisesRegex(Failed, "Hy4-Flash answers at most two requests"):
-            maya.check_parallel(args(parallel=3), "hy4")
-        for n in (1, 2):
+    def test_parallel_is_one_to_eight(self):
+        for n in (1, 2, 3, 8):
             maya.check_parallel(args(parallel=n), "hy4")
         maya.check_parallel(args(), "hy4")                            # (not asked: nothing)
 
@@ -1547,7 +1545,8 @@ class Steps(unittest.TestCase):
         text = " ".join(out.getvalue().split())
         self.assertIn("--hy4-quant {maya-xs,maya-s,maya-m,maya-l,q4_k_m}", text)
         self.assertIn("hy4-flash-maya-xs", text)
-        self.assertIn("Hy4-Flash serve one request at a time", text)
+        self.assertIn("Hy4-Flash and Inkling 2 Mini: answer up to N requests at once", text)
+        self.assertIn("Inkling 2 Small and Qwen-3.8-Flash-Next serve one request at a time", text)
 
 
 

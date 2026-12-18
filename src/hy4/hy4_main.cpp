@@ -2463,15 +2463,17 @@ int main(int argc, char** argv) {
     // (--draft-more: the MTP block's drafts - the DFly2 drafter's round is one pass of its own count; a step's window,
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
-    if (!chats_test.empty()) return run_chats(m, chats_test, gen, n_draft, floor, o.chats);
+    if (!chats_test.empty()) return run_chats(m, chats_test, gen, n_draft, floor, m.chats_room());
     if (serving && parallel > 1) {
         const std::string why = m.chats_why_not();
+        const std::string note = m.chats_note();   // (fewer than asked for: the plan's word, in the place of the line below
+        if (!note.empty() && (why.empty() || m.chats_room() == 1)) std::printf("%s\n", note.c_str());   //  where it left one)
         if (why.empty() && la.on && la.cap_max > 0)
             std::printf("NOTE --parallel %d: no copy drafts (--lookup), they are for one conversation at a time\n", parallel);
-        if (why.empty()) return serve_chats(m, eos, n_draft, floor, o.chats, o.pack);
-        std::printf("NOTE --parallel %d is off, requests are answered one at a time: %s\n", o.chats, why.c_str());
+        if (why.empty()) return serve_chats(m, eos, n_draft, floor, m.chats_room(), o.pack);
+        if (note.empty() || m.chats_room() > 1) std::printf("NOTE --parallel %d is off, requests are answered one at a time: %s\n", parallel, why.c_str());
         if (m.chats_room() > 1)   // (found only once the model was loaded: the plan had given it its room)
-            std::printf("NOTE the second conversation's VRAM stays taken until a start without --parallel, fewer experts are in VRAM\n");
+            std::printf("NOTE the other conversations' VRAM stays taken until a start without --parallel, fewer experts are in VRAM\n");
     }
     if (serving) return serve(m, eos, n_draft, floor, n_more, sure, need, o.pack, la);
     if (kld.rfind("topk:", 0) == 0) return run_kld_topk(m, kld.substr(5), chunks, kld_save);

@@ -1,22 +1,50 @@
-// src/hy4/hy4_chats_max.hpp - how many chats Hy4-Flash can run at once (--chats, --parallel).  Two windows are in flight, one
-// on each GPU, and each chat looks its Engram rows up into a set of its own: there are two sets (HY4_PP's), so with a third
-// chat two of them would write over each other's rows and answer with wrong tokens
+// src/hy4/hy4_chats_max.hpp - how many requests Hy4-Flash answers at once (--chats, --parallel): the most there may be, and
+// how many of those asked for a start has the room for.  Nothing of the engine is in here
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 
 namespace hy4 {
 
-inline constexpr int kChatsMax = 2;
-
-// the set a chat's Engram rows are in
-constexpr int chat_set(int chat) { return chat % kChatsMax; }
+inline constexpr int kChatsMax = 8;
 
 // why so many chats cannot start here ("": they can)
 inline std::string chats_refused(int chats) {
-    if (chats <= kChatsMax) return "";
-    return std::to_string(chats) + " chats at once (--chats, --parallel): Hy4-Flash runs " + std::to_string(kChatsMax) + " at most";
+    if (chats >= 1 && chats <= kChatsMax) return "";
+    return std::to_string(chats) + " chats at once (--chats, --parallel): Hy4-Flash runs 1 to " + std::to_string(kChatsMax);
+}
+
+// what a start's plan says of a number of chats
+struct ChatsPlan {
+    bool ok = true;
+    bool fewer = false;                // (not ok: fewer chats may be.  False: it is not a matter of how many)
+    std::string why;
+};
+struct ChatsFit {
+    int n = 1;
+    std::string why;                   // (why not as many as asked for; "": all of them)
+};
+// The most chats up to `asked` that plan(n) takes, one at least.  plan is asked from `asked` down to 2
+template <typename F> ChatsFit chats_fit(int asked, F&& plan) {
+    ChatsFit r;
+    for (int n = std::min(asked, kChatsMax); n > 1; --n) {
+        const ChatsPlan p = plan(n);
+        if (p.ok) {
+            r.n = n;
+            return r;
+        }
+        if (r.why.empty()) r.why = p.why;   // (the number asked for: that is the question)
+        if (!p.fewer) break;
+    }
+    return r;
+}
+// the line before READY where fewer chats start than asked for ("": all of them do)
+inline std::string chats_fit_note(int asked, const ChatsFit& f) {
+    if (f.n >= asked) return "";
+    const std::string n = std::to_string(f.n), s = "NOTE --parallel " + std::to_string(asked) + " falls back to " + n + " on this PC's GPUs: ";
+    return s + (f.n > 1 ? n + " requests are answered at once, the others wait their turn" : std::string("one request is answered at a time")) + " - " + f.why;
 }
 
 // HY4_CHATS_BREAK (a fault put in on purpose: ChatFault) and HY4_CHATS_HASH are for tests: `asked` is --chats-test or

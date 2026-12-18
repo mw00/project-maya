@@ -26,6 +26,7 @@
 #include "hy4_expert.hpp"
 #include "hy4_tp.hpp"
 #include "hy4_tp_ffn0.hpp"
+#include "hy4_eg_sets.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_inside.hpp"
 #include "hy4_plan.hpp"
@@ -73,6 +74,7 @@
 #include <filesystem>
 #include <map>
 #include <numeric>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -803,7 +805,7 @@ struct Model::Impl {
         std::vector<CpuEntry> lane_entries;
         int route_side = -1;           // (a prompt chunk's layer timed for the route's rates: 0 lane, 1 stream; route_add)
         double route_amount = 0;       // (... its lane entries / its streamed MB)
-        int eg_slot = 0;               // (HY4_PP: the Engram set engram() reads - 1: pp.eg2's, an odd chunk's)
+        int eg_slot = 0;               // (the Engram set engram() reads: hy4_eg_sets.hpp)
         int64_t eg_want = 0;           // (HY4_EG_PIPE: the chunk number whose rows engram() waits for; 0: there already)
         WindowPicks* pend = nullptr;      // (several chats: where this stage's window keeps its picks for HY4_HOT)
         Stats st;                      // (stage 1's counts, into the engine's at the forward's end)
@@ -1353,6 +1355,7 @@ struct Model::Impl {
     // from the disk a looked-up row at a time, as the table
     const uint8_t* eg_scale = nullptr;
     float* h_egs = nullptr;              // pinned [modules][Tc][cols]
+    EgSet eg_sets[kEgSets];              // (the three above are set 0: hy4_eg_sets.hpp)
     std::FILE* eg_dump = nullptr;        // (HY4_EG_DUMP=<file>, tests: every looked-up row - see engram_row)
     std::mutex eg_dump_mu;
     int* h_pos = nullptr;                // pinned [3][Tc]: pos, lo, nk
@@ -5284,13 +5287,36 @@ struct Model::Impl {
                 }
                 return ok;
             };
-            bool ok1 = start_choice();
-            // (several chats: only on the layout they run on, so asked of the one that is taken.  Else the whole choice again
-            //  for one chat, which then has the others' room too)
-            if (const std::string why = o.chats > 1 ? chats_plan_why_not(ok1) : std::string(); !why.empty()) {
-                chats_off = why;   // (chats_why_not: said before READY)
+            bool ok1 = false;
+            if (o.chats <= 1) ok1 = start_choice();
+            // (several chats: as many of those asked for as the VRAM holds, on the layout they run on, with everything else
+            //  this start chooses as for one chat - the cache's rows, the drafter, the span, KV streaming: a request alone
+            //  is answered as without --parallel.  The plan last asked for is the start's)
+            else {
+                const int asked = o.chats;
                 o.chats = 1;
                 ok1 = start_choice();
+                const Sum one = sum(ok1);
+                const bool df1 = df_room; const std::string one_no = ok1 ? chats_plan_why_not(ok1) : std::string();
+                const ChatsFit fit = !ok1 ? ChatsFit() : chats_fit(asked, [&](int n) {
+                    o.chats = n;
+                    ok1 = start_choice();
+                    const Sum s = sum(ok1);
+                    const bool span = s.span == one.span;   // (Sum::same leaves it out, for a drafter's room alone)
+                    const bool same = s.same(one) && span && df_room == df1;
+                    const std::string no = chats_plan_why_not(ok1);
+                    if (same) return ChatsPlan{no.empty(), no != one_no, no};   // (the reason of one chat's own plan: fewer change nothing)
+                    std::string but = !s.same(one) ? why_not(s, one) : !span ? "long prompts would be read on a shorter dense span"
+                                                                             : "the drafter would not fit";
+                    if (but.rfind("beside it ", 0) == 0) but = but.substr(10);   // (why_not's words are for a drafter's room)
+                    return ChatsPlan{false, true, !ok1 ? no : "with the caches of " + std::to_string(n) + " conversations " + but};
+                });
+                if (fit.n == 1 && o.chats != 1) {
+                    o.chats = 1;
+                    ok1 = start_choice();
+                }
+                if (fit.n == 1) chats_off = fit.why;   // (chats_why_not: said before READY)
+                chats_note = chats_fit_note(asked, fit);
             }
             // --room-report (the server asks at a first start on a PC whose cards it has no such figure for): each GPU's
             // free VRAM as read above, and how much less of it this start's choices hold with - the latent cache's
@@ -5667,6 +5693,7 @@ struct Model::Impl {
         CK(cudaMallocHost(&h_eg, (size_t) std::max(1, pk.eg.modules) * Tc * std::max(1, pk.eg.cols()) *
                                      std::max(1, pk.eg.head_dim)));
         CK(cudaMallocHost(&h_valid, sizeof(float) * Tc));
+        eg_sets[0] = EgSet{h_eg, h_valid, h_egs, Tc};
         CK(cudaMallocHost(&h_pos, sizeof(int) * 3 * Tc));
         // the routed experts in VRAM (INFO vram_slots): the layer split's per layer (n_res); tensor parallel's L holds
         // none - its members (TL) and helpers hold every expert's slices, so they are counted there
@@ -10561,22 +10588,39 @@ struct Model::Impl {
     void engram_row(int e, int t, int64_t p0) { engram_row(e, t, p0, eg_wslot); }
     // (win: the window's ids from p0 on, where `tokens` does not hold them yet - RowsKept)
     void engram_row(int e, int t, int64_t p0, int set, const int* win = nullptr) {
+        engram_look(e, t, p0 + t, eg_sets[set], [&](int64_t q) { return win && q >= p0 ? win[q - p0] : tokens[(size_t) q]; });
+    }
+    // The Engram rows of a window of several requests (hy4_rows.hpp's Rows: segments of rows at a place and a position), row t
+    // of the window into row t of set eg_set_of(r.slot).  Each segment is read behind its own place's tokens: an n-gram
+    // never reaches into the rows of the request in front of it.  Once a window, on stage 0's thread, before that stage
+    // lets it go: the other stage looks nothing up.  Both stages' eg_slot is the set's number
+    template <typename Rows> void engram_window(const Rows& r) {
+        const EgSet& to = eg_sets[eg_set_of(r.slot)];
+        const bool ask = eg_willneed_on() && eg_table != nullptr;
+        for (int pass = ask ? 0 : 1; pass < 2; ++pass)   // (every page asked for, then the rows)
+            for (int i = 0; i < r.n; ++i) {
+                const auto& s = r.seg[i];
+                const int* const ids = r.ids + s.first;
+                const std::vector<int>& seq = chat_tokens(s.place);
+                const auto tok_at = [&](int64_t q) { return q >= s.pos ? ids[q - s.pos] : seq[(size_t) q]; };
+                for (int e = 0; e < pk.eg.modules; ++e)
+                    for (int t = 0; t < s.rows; ++t)
+                        if (pass == 0) engram_ask(e, s.pos + t, tok_at);
+                        else engram_look(e, s.first + t, s.pos + t, to, tok_at);
+            }
+    }
+    // module e's rows for the token at position p into row t of a set; tok_at(q): the sequence's token at q <= p
+    template <typename F> void engram_look(int e, int t, int64_t p, const EgSet& to, F&& tok_at) {
         const Engram& eg = pk.eg;
         const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
         const uint64_t* mult = eg.mult.data() + (size_t) e * n;
         const uint64_t* primes = eg.primes.data() + (size_t) e * cols;
         const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
-        // (HY4_PP: a pipelined chunk's lookups into its Engram set - set 1: pp.eg2's, an odd chunk's where
-        //  stage 1 holds Engram layers; 0 as before)
-        uint8_t* dst = (set ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * hd;
-        float* const v_dst = set ? pp.valid2 : h_valid;
-        float* const s_dst = set ? pp.egs2 : h_egs;
+        uint8_t* const dst = to.row(e, t, cols, hd);
         auto cid = [&](int t) -> int64_t {
             return t < 0 || t >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) t];
         };
         {
-            const int64_t p = p0 + t;
-            const auto tok_at = [&](int64_t q) { return win && q >= p0 ? win[q - p0] : tokens[(size_t) q]; };
             uint64_t toks[8];
             const int64_t c0 = cid(tok_at(p));
             const bool dead = c0 < 0;
@@ -10591,13 +10635,13 @@ struct Model::Impl {
                 for (int h = 0; h < eg.heads; ++h) {
                     const int col = (oo - 1) * eg.heads + h;
                     const uint64_t row = rolling % primes[col] + offs[col];
-                    std::memcpy(dst + ((size_t) t * cols + col) * hd, eg_table + row * (uint64_t) hd, (size_t) hd);
+                    std::memcpy(dst + (size_t) col * hd, eg_table + row * (uint64_t) hd, (size_t) hd);
                     float sc = 1.0f;
                     if (eg_scale != nullptr) {
                         uint16_t sb;
                         std::memcpy(&sb, eg_scale + row * 2, 2);
                         bf16_to_f32(&sb, 1, &sc);
-                        s_dst[((size_t) e * Tc + (size_t) t) * cols + col] = sc;
+                        to.scales(e, t, cols)[col] = sc;
                     }
                     if (eg_dump != nullptr) {   // (int64 module, position, column, row; float scale; the row's bytes)
                         std::lock_guard<std::mutex> lk(eg_dump_mu);
@@ -10608,7 +10652,7 @@ struct Model::Impl {
                     }
                 }
             }
-            if (e == 0) v_dst[t] = dead ? 0.0f : 1.0f;
+            if (e == 0) to.valid[t] = dead ? 0.0f : 1.0f;
         }
     }
     // A token window's Engram rows' pages asked for first, all of them (MADV_WILLNEED: the kernel starts their reads
@@ -10621,6 +10665,9 @@ struct Model::Impl {
     }
     // (module e's rows of token t of the window at p0: their pages asked for)
     void engram_willneed_one(int e, int t, int64_t p0, const int* win = nullptr) {
+        engram_ask(e, p0 + t, [&](int64_t q) { return win && q >= p0 ? win[q - p0] : tokens[(size_t) q]; });
+    }
+    template <typename F> void engram_ask(int e, int64_t p, F&& tok_at) {
 #if !defined(_WIN32)
         const Engram& eg = pk.eg;
         const int n = eg.ngram, hd = eg.head_dim;
@@ -10630,8 +10677,6 @@ struct Model::Impl {
         const uint64_t* mult = eg.mult.data() + (size_t) e * n;
         const uint64_t* primes = eg.primes.data() + (size_t) e * eg.cols();
         const uint64_t* offs = eg.offsets.data() + (size_t) e * eg.cols();
-        const int64_t p = p0 + t;
-        const auto tok_at = [&](int64_t q) { return win && q >= p0 ? win[q - p0] : tokens[(size_t) q]; };
         uint64_t toks[8];
         const int64_t c0 = cid(tok_at(p));
         toks[0] = (uint64_t) (c0 < 0 ? eg.pad : c0);
@@ -10650,7 +10695,7 @@ struct Model::Impl {
             }
         }
 #else
-        (void) e, (void) t, (void) p0, (void) win;
+        (void) e, (void) p, (void) tok_at;
 #endif
     }
     void engram_willneed(int T, int64_t p0) {
@@ -10665,11 +10710,27 @@ struct Model::Impl {
     // before).  Before, every GPU waited while the lookups of all modules ran in front of each chunk.  The same rows
     // into the same places: the same bits.  Not while the prompt route's rates are measured (the lookups' threads
     // would count into the CPU lane's)
+    // (a read's tokens of its own, from position `first` on: the lookups' threads read them while stage 0 may take another
+    //  request's window, whose chat_bind exchanges `tokens`.  ids null: `tokens`, nobody is bound meanwhile)
+    struct EgOwn {
+        std::shared_ptr<const std::vector<int>> ids;
+        int64_t first = 0;
+    };
     struct EgJob {
         int T;
         int64_t p0;
         int set;
+        EgOwn own{};
     };
+    // ... for the n tokens ids at pos of the request at `place`, the n-grams' tokens in front with them.  Stage 0's thread,
+    // once a read: its chunks' jobs share it
+    EgOwn eg_own(int place, const int* ids, int n, int64_t pos) const {
+        const std::vector<int>& seq = chat_tokens(place);
+        const int64_t first = std::max<int64_t>(0, pos - (pk.eg.ngram - 1));
+        auto v = std::make_shared<std::vector<int>>(seq.begin() + (long) first, seq.begin() + (long) pos);
+        v->insert(v->end(), ids, ids + n);
+        return EgOwn{std::move(v), first};
+    }
     struct EgPipe {
         std::thread th;
         std::mutex mu;
@@ -10686,17 +10747,19 @@ struct Model::Impl {
     }
     // (modules [e0, e1) of a chunk on the lookup threads: their pages asked for, then each module's rows - done(e) after)
     template <typename F> void engram_chunk(const EgJob& j, int e0, int e1, F&& done) {
+        const std::vector<int>& seq = j.own.ids ? *j.own.ids : tokens;
+        const auto tok_at = [&seq, a = j.own.ids ? j.own.first : 0](int64_t q) { return seq[(size_t) (q - a)]; };
         if (!eg_crew) eg_crew = std::make_unique<Crew>(8);
         const int nt = eg_crew->size();
         if (eg_willneed_on()) {
             eg_crew->start([&](int w) {
-                for (int i = w; i < (e1 - e0) * j.T; i += nt) engram_willneed_one(e0 + i / j.T, i % j.T, j.p0);
+                for (int i = w; i < (e1 - e0) * j.T; i += nt) engram_ask(e0 + i / j.T, j.p0 + i % j.T, tok_at);
             });
             eg_crew->wait();
         }
         for (int e = e0; e < e1; ++e) {
             eg_crew->start([&](int w) {
-                for (int t = w; t < j.T; t += nt) engram_row(e, t, j.p0, j.set);
+                for (int t = w; t < j.T; t += nt) engram_look(e, t, j.p0 + t, eg_sets[j.set], tok_at);
             });
             eg_crew->wait();
             done(e);
@@ -10922,17 +10985,14 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(gp.s4, gp.evg, 0));
         }
         const cudaStream_t se = ge.s;
-        // (HY4_PP: the calling stage's chunk's Engram set - pp.eg2's for shost().eg_slot 1; else as before)
-        const bool e2 = shost().eg_slot != 0;
-        const uint8_t* const r_eg = e2 ? pp.eg2 : h_eg;
-        const float* const r_valid = e2 ? pp.valid2 : h_valid;
-        const float* const r_egs = e2 ? pp.egs2 : h_egs;
-        CK(cudaMemcpyAsync(gp.eg_rows, r_eg + ((size_t) l.eg * Tc + (size_t) r0) * cols * hd, (size_t) T * cols * hd,
+        // (the set the calling stage's window has its rows in: hy4_eg_sets.hpp)
+        const EgSet& eh = eg_sets[shost().eg_slot];
+        CK(cudaMemcpyAsync(gp.eg_rows, eh.row(l.eg, r0, cols, hd), (size_t) T * cols * hd,
                            cudaMemcpyHostToDevice, se));
-        CK(cudaMemcpyAsync(gp.eg_valid, r_valid + r0, sizeof(float) * T, cudaMemcpyHostToDevice, se));
+        CK(cudaMemcpyAsync(gp.eg_valid, eh.valid + r0, sizeof(float) * T, cudaMemcpyHostToDevice, se));
         const float eps = eg_eps;
         if (eg_scale != nullptr)
-            CK(cudaMemcpyAsync(gp.eg_sc, r_egs + ((size_t) l.eg * Tc + (size_t) r0) * cols, sizeof(float) * T * cols,
+            CK(cudaMemcpyAsync(gp.eg_sc, eh.scales(l.eg, r0, cols), sizeof(float) * T * cols,
                                cudaMemcpyHostToDevice, se));
         k::engram_rows(gp.eg_rows, gp.eg_valid, T, cols, hd, l.eg_lookup, eps, gp.eg_r, se, eg_scale ? gp.eg_sc : nullptr);
         dbg("engram_rows_normed", l.il, gp, gp.eg_r, T, (size_t) cols * hd);
@@ -12829,8 +12889,6 @@ struct Model::Impl {
         size_t hx_b = 0, host_b = 0;     // (its bytes; the pinned bytes PP added)
         int* pos[3] = {nullptr, nullptr, nullptr};
         int* cpos = nullptr;
-        uint8_t* eg2 = nullptr;
-        float *valid2 = nullptr, *egs2 = nullptr;
         std::vector<void*> pinned;       // (PP's own pinned buffers, freed with the engine)
         cudaEvent_t ev_s0[2] = {}, ev_copied[2] = {}, ev_out[2] = {}, ev_head[2] = {};
         cudaEvent_t ev_eg[2] = {};       // (stage 1's last Engram layer of a chunk has read its rows - HY4_EG_PIPE)
@@ -12865,7 +12923,7 @@ struct Model::Impl {
         std::condition_variable cv;
         std::thread th;
     } pp;
-    int eg_wslot = 0;                    // (HY4_PP: the Engram set the lookups write - engram_row)
+    int eg_wslot = 0;                    // (the Engram set the lookups write - engram_row)
     const int* pp_hpos = nullptr;        // (HY4_PP: the head's chunk's positions - mtp_catch_up)
     // (HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO
     // line
@@ -12984,9 +13042,11 @@ struct Model::Impl {
         if (pp.eg_two) {
             const size_t egb = (size_t) std::max(1, pk.eg.modules) * Tc * std::max(1, pk.eg.cols()) *
                                std::max(1, pk.eg.head_dim);
-            pin(pp.eg2, egb);
-            pin(pp.valid2, sizeof(float) * Tc);
-            if (h_egs) pin(pp.egs2, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
+            EgSet& two = eg_sets[kEgPipe];
+            two.cap = Tc;
+            pin(two.rows, egb);
+            pin(two.valid, sizeof(float) * Tc);
+            if (h_egs) pin(two.scale, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
         }
         if (pp.host)
             for (int d = 0; d < (pp.head1 ? 1 : 2); ++d)
@@ -13056,8 +13116,7 @@ struct Model::Impl {
         pp.host = false;
         pp.head1 = false;
         pp.pos[0] = pp.pos[1] = pp.pos[2] = pp.cpos = nullptr;
-        pp.eg2 = nullptr;
-        pp.valid2 = pp.egs2 = nullptr;
+        eg_sets[kEgPipe] = EgSet();
         pp.eg_two = false;
         if (sh[1].h_pmap2) cudaFreeHost(sh[1].h_pmap2);   // (HY4_STREAM_PIPE's, made at its first use)
         sh[1] = StageHost();
@@ -15316,6 +15375,7 @@ int64_t Model::chat_back(int chat) const {
 }
 int Model::chat_bound() const { return m->chats.bound[0] == m->chats.bound[1] ? m->chats.bound[0] : -1; }
 int Model::chats_room() const { return std::max(1, m->o.chats); }
+std::string Model::chats_note() const { return m->chats_note; }
 std::string Model::chats_why_not() const { return m->chats_off.empty() ? m->chats_why_not() : m->chats_off; }
 bool Model::has_mtp() const { return m->M.mtp; }
 bool Model::has_dfly2() const { return m->df.on; }

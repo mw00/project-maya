@@ -10,6 +10,7 @@
 // Settings: FAKE_FAIL=1 the first joint run ends with an error, 2: without a text.  FAKE_EARLY=n the first n fail before they begin.
 // FAKE_NOPIN=1 no memory for the windows of two.  FAKE_LOADFAIL=n every n-th load of a kept conversation stops half way.
 // FAKE_SAVE_US=n what a save takes.  FAKE_BADPOINTS=1 restore points come back with another sequence's hash.
+// FAKE_CHATS=n so many conversations (2).
 // FAKE_MIXED=1 a wrong engine, for the test of the test: while two write, a row depends on the other conversation too.
 #include <algorithm>
 #include <atomic>
@@ -76,8 +77,8 @@ class Model {
     int saves = 0, loads = 0, fails = 0, moved = 0;
 
     // ---- what it is
-    int64_t max_ctx() const { return kCtx[0]; }
-    int64_t chat_ctx(int c) const { return kCtx[c]; }
+    int64_t max_ctx() const { return kFirst; }
+    int64_t chat_ctx(int c) const { return c ? kLater : kFirst; }
     int64_t chat_back(int c) const { return c ? 2048 : INT64_MAX; }
     int chat_bound() const { return bound; }
     int vocab() const { return V; }
@@ -181,7 +182,7 @@ class Model {
         uint64_t n, held;
         std::memcpy(&n, d + 20, 8);
         std::memcpy(&held, d + 28, 8);
-        if ((int64_t) n > kCtx[bound]) fault("slot_load: longer than the conversation's context");
+        if ((int64_t) n > chat_ctx(bound)) fault("slot_load: longer than the conversation's context");
         if (bytes != slot_bytes((int64_t) n, (int64_t) held)) fault("slot_load: its size");
         keep = std::min<int64_t>((int64_t) held, ring(bound));
         nap(300);
@@ -288,10 +289,10 @@ class Model {
 
   private:
     static constexpr int V = 300, kChunk = 64;
-    static constexpr int64_t kStep = 2048, kCtx[2] = {100000, 12000};
+    static constexpr int64_t kStep = 2048, kFirst = 100000, kLater = 12000;
     static constexpr size_t kHead = 8 * 5 + 4;
-    std::vector<int> h[2];    // what each conversation holds (may reach past the kept drafts)
-    int64_t lo[2] = {0, 0};   // the first position whose ring row is there
+    std::vector<int> h[kChatsMax];    // what each conversation holds (may reach past the kept drafts)
+    int64_t lo[kChatsMax] = {};       // the first position whose ring row is there
     std::vector<SnapPoint> points = std::vector<SnapPoint>(48);
     int bound = 0;
     std::atomic<bool> busy{false};
@@ -327,7 +328,7 @@ class Model {
     }
     void window(int c, const int* ids, int n, int64_t pos, int want, float* lg) {
         const int64_t held = (int64_t) h[c].size(), first = std::max(lo[c], held - ring(c));
-        if (pos > held || pos + n > kCtx[c]) fault("a window past the conversation's end");
+        if (pos > held || pos + n > chat_ctx(c)) fault("a window past the conversation's end");
         if (pos > 0 && std::max<int64_t>(0, pos - 511) < first) fault("a window whose ring rows are gone");
         lo[c] = pos == 0 ? 0 : first;
         if (c == 0) snap_drop(points, pos);
@@ -396,7 +397,7 @@ static void say_end(hy4::Model&) { std::printf("END\n"); }
 
 int main() {
     static hy4::Model m;
-    const int rc = serve_chats(m, {7}, 2, 0.8f, 2, "/nowhere");
+    const int rc = serve_chats(m, {7}, 2, 0.8f, std::clamp(set_to("FAKE_CHATS", 2), 2, hy4::kChatsMax), "/nowhere");
     std::fprintf(stderr, "slots: %d saves %d loads %d failed, moved %d times\n", m.saves, m.loads, m.fails, m.moved);
     return rc;
 }

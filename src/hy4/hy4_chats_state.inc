@@ -3,6 +3,7 @@
 // is allocated and chat_bind returns at once
     Chats chats;
     std::string chats_off;   // (why this start went back to one chat)
+    std::string chats_note;  // (the line before READY where fewer chats fit than were asked for)
     int chat_break = 0;   // (tests: ChatFault, Model::load)
     // the rows of a later chat's rings: the engine's rule (set_chunk) with Options::chat_ring for the slack and its own context
     int chat_ring_rows() const {
@@ -38,7 +39,7 @@
     // whether the layout just planned (ok: it fits) is one several chats run on; "": yes.  What only the load shows
     // (HY4_PP's other conditions) is chats_why_not's
     std::string chats_plan_why_not(bool ok) const {
-        if (!ok) return "the other conversation's cache does not fit beside the model";
+        if (!ok) return "the caches of " + std::to_string(o.chats) + " conversations do not fit beside the model in VRAM";
 #if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         if (const char* e = std::getenv("HY4_PP"); !e || std::atoi(e) == 0) return "not measured on AMD and Intel GPUs yet (HY4_PP is off there)";
 #endif
@@ -46,12 +47,16 @@
         if (L.empty() || L.front().gpu == L.back().gpu || G.size() != 2) return "it needs the layers split over two GPUs";
         if (L.back().gpu != head_gpu) return "it needs the output head on the second GPU";
         if (kv_res() > 0) return "the cache streams from the RAM (KV streaming)";
-        if (!o.dfly2) return "it needs the DFly2 drafter";
+        if (!df_room) return "it needs the DFly2 drafter";   // (decide(): not asked for, not in the pack, or no room for it)
         if (const char* e = std::getenv("HY4_PP"); e && *e && std::atoi(e) == 0) return "HY4_PP=0";
         return "";
     }
     int64_t chat_ctx(int chat) const {
         return chat <= 0 || (size_t) chat >= chats.c.size() ? o.max_ctx : chats.c[(size_t) chat].max_ctx;
+    }
+    // a chat's tokens, bound to the first stage or not (stage 0's thread)
+    const std::vector<int>& chat_tokens(int chat) const {
+        return chats.c.empty() || chats.bound[0] == chat ? tokens : chats.c[(size_t) chat].seq.tokens;
     }
     // the context of the chat this thread's stage works on
     int64_t ctx_bound() const { return chat_ctx(chats.bound[t_pp_stage]); }

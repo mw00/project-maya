@@ -29,7 +29,7 @@ struct ChatGen {
 };
 // the room an answer needs at least in a conversation's context, or all it asked for if that is less (a client without a
 // limit asks for the rest of the engine's context, more than the second one has)
-constexpr long long kLeastRoom = 8192;
+constexpr long long kLeastRoom = 8192;   // (MAYA_HY4_MULTI_ROOM)
 constexpr long long kCtxSlack = 8;     // (serve/server.py's CTX_SLACK: it asks for the context less this and the prompt then)
 // a request that waits in here is told of so often, in seconds (serve/server.py ends one it hears nothing of for 900)
 #ifndef HY4_WAITS_EVERY
@@ -41,7 +41,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
     serve_header(m, n_draft);
     Slots slots(m);
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
-    std::printf("NOTE --parallel %d: the first conversation may have %lld tokens, the other one %lld\n", n_chats,
+    std::printf("NOTE --parallel %d: the first conversation may have %lld tokens, each other one %lld\n", n_chats,
                 (long long) m.chat_ctx(0), (long long) m.chat_ctx(1));
     std::printf("READY %lld stop multi=%d\n", (long long) m.max_ctx(), n_chats);
     std::fflush(stdout);
@@ -81,6 +81,10 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
     Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
     unsigned long long counter = 0, clock = 0;
     const int64_t ring0 = m.ring_rows();   // (the first conversation's: it is bound)
+    const long long least_room = [] {
+        const char* e = std::getenv("MAYA_HY4_MULTI_ROOM");
+        return e && *e ? std::max(0LL, std::atoll(e)) : kLeastRoom;
+    }();
 
     // ---- what goes out.  One printf a line: while two write, the token lines come from the second stage's thread
     long long out_n = 0;               // (tokens since the engine was last idle, of all requests)
@@ -182,7 +186,7 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
     };
     // whether conversation c has the room for a request
     auto fits = [&](const ChatGen& g, size_t c) {
-        const long long n = (long long) g.ans.r.ids.size(), want = std::min(std::max(0LL, g.ans.r.max_new), kLeastRoom);
+        const long long n = (long long) g.ans.r.ids.size(), want = std::min(std::max(0LL, g.ans.r.max_new), least_room);
         return n + want <= m.chat_ctx((int) c) && !(g.pics_in && c > 0);
     };
     // the conversation a request takes, -1: none yet.  kept: those a request ahead of it waits for

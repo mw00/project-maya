@@ -1141,11 +1141,11 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = [x for x in drop_flag(args, "--drafting") if x not in ("--mtp", "--dfly2")] + \
             (["--drafting", "auto"] if s["draft"] == "auto" else ["--mtp"] if s["draft"] == "mtp" else
              ["--dfly2"] if s["draft"] == "dfly2" else [])
-        # (maya-hy4 --parallel 2: two conversations at once, one on each GPU of a layer split, DFly2 drafting for both.
-        #  Where the engine cannot run it at a start - tensor parallel, no room - it says so and answers one at a time)
-        par = _num(s, "parallel", 1, 2, "Answers at once", none_ok=False)
+        # (maya-hy4 --parallel N: several conversations at once over the two GPUs of a layer split, DFly2 drafting for all.
+        #  Where a start holds fewer, or cannot run it - tensor parallel - the engine says so in a NOTE)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         if par > 1 and (len(set(gpus)) != 2 or s["draft"] not in ("auto", "dfly2") or cfg.get("backend") in ("hip", "intel")):
-            raise ValueError("Answers at once: 2 needs two NVIDIA GPUs and the DFly2 drafter (Drafting: DFly2 or auto)")
+            raise ValueError("Answers at once: more than 1 needs two NVIDIA GPUs and the DFly2 drafter (Drafting: DFly2 or auto)")
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         # (auto, the engine's default: tensor parallel over the largest group of equal GPUs; 0 splits the layers)
         tp = s.get("tp")
