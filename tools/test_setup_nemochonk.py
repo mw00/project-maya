@@ -71,6 +71,14 @@ class NemoChonkManifestAndDefaults(unittest.TestCase):
         self.assertEqual(mm["sha256"][ms1], "c2afe4bb13be7054a80157b44d08cba43b4bdc80a8510599bda156ade72867cf")
         self.assertEqual(mm["files"][ms2], 1486456320)
         self.assertEqual(mm["sha256"][ms2], "ed452dcadc52b7f4b52e8201aea7e4862c13f3bc04f2c29de4bfe8814045ae9f")
+        self.assertTrue(maya.nemochonk_published("maya-s"))
+        ms = maya.nemochonk_entry("maya-s")
+        self.assertEqual(ms["repo"], "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF")
+        self.assertEqual(ms["folder"], "Maya-S")
+        self.assertEqual(len(ms["files"]), 1)
+        sf = "NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf"
+        self.assertEqual(ms["files"][sf], 38628042176)
+        self.assertEqual(ms["sha256"][sf], "72fc45471a23d6ff9d7304a3f76f75dcf0daf467035b008d39fb2adc474fdd86")
         vm = maya.nemochonk_vision_model()
         self.assertIsNotNone(vm)
         self.assertEqual(vm["folder"], "vision")
@@ -157,9 +165,12 @@ class NemoChonkModelsAndCatalog(unittest.TestCase):
                     self.assertAlmostEqual(rows["nemochonk-maya-l"]["size_gb"], 60.0, delta=0.2)
                     self.assertIn("nemochonk-maya-m", rows, backend)
                     self.assertAlmostEqual(rows["nemochonk-maya-m"]["size_gb"], 45.9, delta=0.2)
+                    self.assertIn("nemochonk-maya-s", rows, backend)
+                    self.assertAlmostEqual(rows["nemochonk-maya-s"]["size_gb"], 38.6, delta=0.2)
                 else:
                     self.assertNotIn("nemochonk-maya-l", rows, (backend, ccs))
                     self.assertNotIn("nemochonk-maya-m", rows, (backend, ccs))
+                    self.assertNotIn("nemochonk-maya-s", rows, (backend, ccs))
 
 
 class NemoChonkPlatformSetup(unittest.TestCase):
