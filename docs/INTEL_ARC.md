@@ -4,8 +4,20 @@
 > `./maya.sh --backend intel` on Linux through WSL2 (setup picks `--backend intel` automatically on a PC with a
 > discrete Arc A/B-series card and no NVIDIA or supported AMD GPU). Built-in Intel Arc support currently covers
 > **Qwen4-35B-A3B**, **Inkling 2 Mini**, and (experimental) **GLM-5.3-Flash · Maya-XS**, **Hy4-Flash · Maya-XS** and
-> **DeepSeek V4.1 · Maya-XS / Maya-S**. Integrated Intel graphics are not supported. See
-> [README.md](../README.md#install) and [docs/SETUP.md](SETUP.md).
+> **DeepSeek V4.1 · Maya-XS / Maya-S**. Integrated Intel graphics are not supported. Qwen4-35B-A3B,
+> NemoChonk Nano and GLM-5.3-Flash · Maya-XS split across several discrete Arc cards (the setup picks every usable
+> card; `--gpu` / `--gpus` choose): the layers run on one card each, activations passing between them through
+> pinned host memory, with tensor parallel not used there (a SYCL kernel cannot see another card's writes while it
+> runs, which its all-reduce needs). See [README.md](../README.md#install) and [docs/SETUP.md](SETUP.md).
+>
+> Measured on two Arc Pro B70 32 GB cards (Linux, 436 GB RAM), GLM-5.3-Flash · Maya-XS at 128K context with the
+> int8 cache and no drafting: one card read a 4,013-token prompt at 152.5 tok/s and decoded at 7.2 tok/s (68% of
+> the routed experts in VRAM); two cards, layers [0, 24) on the first and [24, 45) on the second, read it at
+> 144.0 tok/s and decoded at 10.6 tok/s (96% in VRAM). The two-card prompt reads in 8,192-token chunks where one
+> card takes 32,768-token chunks (`--prefill auto`), which is why the prompt speed is a little lower. Greedy answers
+> can differ between one and two cards, and between two starts when the free VRAM leaves the expert pool a different
+> number of slots (the engine's stable expert products cover the prompt; decode arithmetic follows where the RAM-tier
+> experts are computed).
 
 ## DeepSeek-V4.1-Flash on Intel Arc (experimental)
 
@@ -45,8 +57,8 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card, under
   answer (10-15 minutes on a B580; the setup says so); later starts take seconds.
 - **Speed:** with 64 GB of RAM most experts come from the SSD while the model answers, so the SSD sets the speed; with more
   RAM fewer experts are read from the SSD.
-- **Not yet:** more than one Intel GPU, and EXL3 quants (their kernels pass their tests on the B580; a whole EXL3 model
-  has not been run on Intel yet).
+- **Not yet:** more than one Intel GPU for DeepSeek, and EXL3 quants (their kernels pass their tests on the B580; a
+  whole EXL3 model has not been run on Intel yet).
 
 ## Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend (external)
 
