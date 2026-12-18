@@ -361,6 +361,13 @@ if(MAYA_ENABLE_SYCL)
     target_link_libraries(sycl_held_memory PRIVATE glm_sycl_base)
     set_target_properties(sycl_held_memory PROPERTIES CXX_STANDARD 20)
   endif()
+  # (the devices MAYA_GLM_INTEL_DEVICES offers the engine, in one context: a copy and an event's wait from one card to
+  #  another - built by name, as the engines are; tests/sycl_two_devices.cpp needs two GPUs named by the setting)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_two_devices.cpp")
+    add_executable(sycl_two_devices EXCLUDE_FROM_ALL tests/sycl_two_devices.cpp)
+    target_link_libraries(sycl_two_devices PRIVATE glm_sycl_base)
+    set_target_properties(sycl_two_devices PROPERTIES CXX_STANDARD 20)
+  endif()
   maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
                         core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
                         core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu

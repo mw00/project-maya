@@ -16,12 +16,14 @@
 //                                               prompt's copy stream not waited for (include/maya/sycl_compat/copy_stream.hpp)
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <type_traits>
 
 #include <cstddef>
@@ -91,11 +93,57 @@ __forceinline__ T shfl(T v, unsigned src) {
     return sycl::select_from_group(item().get_sub_group(), v, sycl::id<1>(src & (kWarp - 1)));
 }
 
-// The device and its default stream (CUDA's stream 0).
-inline sycl::queue& default_queue() {
-    static sycl::queue q{sycl::gpu_selector_v, sycl::property::queue::in_order{}};
-    return q;
+// The devices and each one's default stream (CUDA's device 0, 1, ..).  MAYA_GLM_INTEL_DEVICES=<i[,j..]>: the runtime's
+// GPUs by its own index (ONEAPI_DEVICE_SELECTOR's numbering), in the engine's order; nothing set: the one GPU the
+// runtime picks, as before.  Every device offered is in the one context, so a stream of one can wait for an event
+// another recorded and a copy between two is a copy.  Which device is current is each thread's own (cudaSetDevice).
+inline std::vector<sycl::device>& sycl_devices() {
+    static std::vector<sycl::device> v = [] {
+        std::vector<sycl::device> v, keep;
+        if (const char* e = std::getenv("MAYA_GLM_INTEL_DEVICES"); e && *e) {
+            v = sycl::device::get_devices(sycl::info::device_type::gpu);
+            for (const char* p = e; *p;) {
+                char* end = nullptr;
+                const long i = std::strtol(p, &end, 10);
+                if (end == p) break;
+                if (i >= 0 && (size_t) i < v.size() && std::find(keep.begin(), keep.end(), v[(size_t) i]) == keep.end())
+                    keep.push_back(v[(size_t) i]);
+                p = *end == ',' ? end + 1 : end;
+            }
+        }
+        if (keep.empty()) keep.push_back(sycl::device{sycl::gpu_selector_v});
+        return keep;
+    }();
+    return v;
 }
+inline sycl::context& sycl_context() {
+    static sycl::context c = sycl::context{sycl_devices()};
+    return c;
+}
+inline std::vector<sycl::queue>& sycl_device_queues() {
+    static std::vector<sycl::queue> v = [] {
+        std::vector<sycl::queue> v;
+        for (const sycl::device& d : sycl_devices())
+            v.emplace_back(sycl_context(), d, sycl::property::queue::in_order{});
+        return v;
+    }();
+    return v;
+}
+inline int sycl_device_count() { return (int) sycl_devices().size(); }
+inline int& sycl_current_device() {
+    static thread_local int d = 0;
+    return d;
+}
+inline sycl::device& sycl_device(int d) {
+    return sycl_devices()[(size_t) (d > 0 && d < sycl_device_count() ? d : 0)];
+}
+inline int sycl_device_index(const sycl::device& d) {
+    for (int i = 0; i < sycl_device_count(); ++i)
+        if (sycl_devices()[(size_t) i] == d) return i;
+    return -1;
+}
+// CUDA's stream 0: the current device's own
+inline sycl::queue& default_queue() { return sycl_device_queues()[(size_t) sycl_current_device()]; }
 
 // MAYA_SYCL_MAX_ALLOC_MB=N (tests): a driver that gives at most N MiB in one device allocation - cudaMalloc refuses
 // anything larger, as such a driver does (an Arc A-series card on native Linux: 4 GiB).  0: none set.
@@ -106,15 +154,19 @@ inline size_t forced_max_alloc() {
     }();
     return v;
 }
-// The most one device allocation may hold: the device's max_mem_alloc_size (or the test's limit when lower).  Only a
+// The most one device allocation may hold, a device: its max_mem_alloc_size (or the test's limit when lower).  Only a
 // refused allocation is split by it - some drivers report less than they give (WSL2: 1 GiB, and more is given).
 inline size_t max_alloc() {
-    static const size_t v = [] {
-        size_t m = default_queue().get_device().get_info<sycl::info::device::max_mem_alloc_size>();
-        if (forced_max_alloc() && forced_max_alloc() < m) m = forced_max_alloc();
-        return m;
+    static const std::vector<size_t> v = [] {
+        std::vector<size_t> v;
+        for (const sycl::queue& q : sycl_device_queues()) {
+            size_t m = q.get_device().get_info<sycl::info::device::max_mem_alloc_size>();
+            if (forced_max_alloc() && forced_max_alloc() < m) m = forced_max_alloc();
+            v.push_back(m);
+        }
+        return v;
     }();
-    return v;
+    return v[(size_t) sycl_current_device()];
 }
 // The GPU's PCI device id (-1: the driver does not say)
 inline int pci_device_id() {
@@ -172,6 +224,7 @@ using cudaError_t = int;
 constexpr cudaError_t cudaSuccess = 0;
 constexpr cudaError_t cudaErrorMemoryAllocation = 2;
 constexpr cudaError_t cudaErrorUnknown = 999;
+constexpr cudaError_t cudaErrorInvalidDevice = 10;
 enum cudaMemcpyKind { cudaMemcpyHostToHost, cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
 
 namespace maya::sycl_compat {
@@ -304,12 +357,62 @@ namespace maya::sycl_compat {
 // the device memory this process holds (cudaMemGetInfo's figure where the driver gives no free-memory reading)
 struct DeviceBytes {
     std::mutex m;
-    std::unordered_map<void*, size_t> of;
-    size_t held = 0;
+    std::unordered_map<void*, std::pair<size_t, int>> of;   // an allocation: its bytes and its device
+    std::vector<size_t> held;
+    void add(void* p, size_t bytes, int dev) {
+        std::lock_guard<std::mutex> lk(m);
+        of[p] = {bytes, dev};
+        if (held.size() <= (size_t) dev) held.resize((size_t) dev + 1);
+        held[(size_t) dev] += bytes;
+    }
+    void sub(void* p) {
+        std::lock_guard<std::mutex> lk(m);
+        if (const auto it = of.find(p); it != of.end()) {
+            held[(size_t) it->second.second] -= it->second.first;
+            of.erase(it);
+        }
+    }
+    size_t held_on(int dev) {
+        std::lock_guard<std::mutex> lk(m);
+        return dev >= 0 && (size_t) dev < held.size() ? held[(size_t) dev] : 0;
+    }
 };
 inline DeviceBytes& device_bytes() {
     static DeviceBytes d;
     return d;
+}
+// whether two of the devices offered reach each other's memory (asked of the runtime once a process; one device: yes)
+inline bool cards_reach() {
+    static const bool v = [] {
+        if (sycl_device_count() < 2) return true;
+        int a = 0, b = 0;
+        try {
+            a = sycl_device(0).ext_oneapi_can_access_peer(sycl_device(1)) ? 1 : 0;
+            b = sycl_device(1).ext_oneapi_can_access_peer(sycl_device(0)) ? 1 : 0;
+        } catch (const sycl::exception&) {
+        }
+        return a != 0 && b != 0;
+    }();
+    return v;
+}
+// pinned host memory a copy between cards that cannot reach each other goes through: a stream its own, the largest of
+// its buffers reused, none freed (one may still be under a copy on its stream): kept for the process.  A stream's
+// copies are in order, so one copy uses a buffer at a time.
+inline void* peer_stage(sycl::queue& q, size_t bytes) {
+    struct Stage {
+        std::mutex m;
+        std::unordered_map<sycl::queue*, std::vector<std::pair<void*, size_t>>> of;
+    };
+    static Stage st;
+    std::lock_guard<std::mutex> lk(st.m);
+    auto& v = st.of[&q];
+    for (const auto& b : v)
+        if (b.second >= bytes) return b.first;
+    if (void* p = sycl::malloc_host(bytes, q)) {
+        v.push_back({p, bytes});
+        return p;
+    }
+    return nullptr;
 }
 }  // namespace maya::sycl_compat
 inline cudaError_t cudaMalloc(void** p, size_t bytes) {
@@ -322,11 +425,7 @@ inline cudaError_t cudaMalloc(void** p, size_t bytes) {
     } catch (const sycl::exception&) {
         *p = nullptr;
     }
-    if (*p) {
-        auto& d = maya::sycl_compat::device_bytes();
-        std::lock_guard<std::mutex> lk(d.m);
-        d.of[*p] = bytes, d.held += bytes;
-    }
+    if (*p) maya::sycl_compat::device_bytes().add(*p, bytes, maya::sycl_compat::sycl_current_device());
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 template <class T>
@@ -334,11 +433,7 @@ inline cudaError_t cudaMalloc(T** p, size_t bytes) {
     return cudaMalloc((void**) p, bytes);
 }
 inline cudaError_t cudaFree(void* p) {
-    if (p) {
-        auto& d = maya::sycl_compat::device_bytes();
-        std::lock_guard<std::mutex> lk(d.m);
-        if (const auto it = d.of.find(p); it != d.of.end()) d.held -= it->second, d.of.erase(it);
-    }
+    if (p) maya::sycl_compat::device_bytes().sub(p);
     if (p)sycl::free(p, maya::sycl_compat::default_queue());
     return cudaSuccess;
 }
@@ -372,12 +467,16 @@ inline const char* cudaGetErrorString(cudaError_t e) {
     return e == cudaSuccess ? "no error" : e == cudaErrorMemoryAllocation ? "out of memory" : "error";
 }
 inline cudaError_t cudaGetDevice(int* d) {
-    *d = 0;
+    *d = maya::sycl_compat::sycl_current_device();
     return cudaSuccess;
 }
-inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
+inline cudaError_t cudaSetDevice(int d) {
+    if (d < 0 || d >= maya::sycl_compat::sycl_device_count()) return cudaErrorInvalidDevice;
+    maya::sycl_compat::sycl_current_device() = d;
+    return cudaSuccess;
+}
 inline cudaError_t cudaGetDeviceCount(int* n) {
-    *n = 1;
+    *n = maya::sycl_compat::sycl_device_count();
     return cudaSuccess;
 }
 struct cudaDeviceProp {
@@ -398,8 +497,8 @@ enum cudaDeviceAttr {
 };
 // (the engines' kernel classes go by NVIDIA's numbers: an Intel GPU takes the newest plain C++ class, 8.0; a
 //  "multiprocessor" - what the split counts are sized by - is taken as 8 execution units)
-inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int) {
-    const sycl::device d = maya::sycl_compat::default_queue().get_device();
+inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int dev) {
+    const sycl::device d = maya::sycl_compat::sycl_device(dev);
     switch (a) {
         case cudaDevAttrComputeCapabilityMajor: *v = 8; break;
         case cudaDevAttrComputeCapabilityMinor: *v = 0; break;
@@ -416,7 +515,7 @@ inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int) {
     return cudaSuccess;
 }
 inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int dev) {
-    const sycl::device d = maya::sycl_compat::default_queue().get_device();
+    const sycl::device d = maya::sycl_compat::sycl_device(dev);
     std::snprintf(p->name, sizeof(p->name), "%s", d.get_info<sycl::info::device::name>().c_str());
     p->totalGlobalMem = d.get_info<sycl::info::device::global_mem_size>();
     cudaDeviceGetAttribute(&p->major, cudaDevAttrComputeCapabilityMajor, dev);
@@ -481,6 +580,8 @@ constexpr unsigned cudaEventDefault = 0, cudaEventBlockingSync = 1, cudaEventDis
 struct MayaSyclEvent {
     std::chrono::steady_clock::time_point t;
     sycl::event ev;       // (deferred: the stream's work up to the record; else an event that has happened)
+    int dev = -1;         // (the card whose stream recorded it, among those offered: none until a record; a stream of
+                          //  another card never polls it)
     bool timed = true;
     bool watched = false, open = false;   // (a record of the prompt's copy stream: its time is the watcher's - copy_stream.hpp)
 };
@@ -531,6 +632,7 @@ inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s = nullptr) {
         if (P.mode) P.add("(event) cudaEventRecord", P.now() - t0, 0);
         if (now) maya::sycl_compat::copy_stream_note(e);
     }
+    e->dev = maya::sycl_compat::sycl_device_index(maya::sycl_compat::queue_of(s).get_device());
     e->t = std::chrono::steady_clock::now();
     return cudaSuccess;
 }
@@ -547,6 +649,16 @@ inline cudaError_t cudaEventQuery(cudaEvent_t e) {
 // a stream's next work waits for the event (nothing to do when it has happened)
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned = 0) {
     if (maya::sycl_compat::event_done(e->ev)) return cudaSuccess;
+    // (recorded on another card's stream: the host waits for it, and what goes into this stream after is behind it by
+    //  construction - a Level Zero event belongs to the context that recorded it, and a stream of another card made to
+    //  poll it is a fault: the port's two-card prompt, 2026-11-30)
+    if (e->dev >= 0 && e->dev != maya::sycl_compat::sycl_device_index(maya::sycl_compat::queue_of(s).get_device())) {
+        auto& P = maya::sycl_compat::prof();
+        const double t0 = P.mode ? P.now() : 0;
+        e->ev.wait_and_throw();
+        if (P.mode) P.add("(wait) cudaStreamWaitEvent, an event another card recorded", P.now() - t0, 0);
+        return cudaSuccess;
+    }
     auto& P = maya::sycl_compat::prof();
     const double t0 = P.mode ? P.now() : 0;
     maya::sycl_compat::queue_of(s).ext_oneapi_submit_barrier({e->ev});
@@ -581,7 +693,7 @@ inline cudaError_t cudaHostGetDevicePointer(T** dev, void* host, unsigned) {
     return cudaSuccess;
 }
 
-// ---- the rest of the engines' host calls (maya-ik2's device layer): one GPU, no graphs
+// ---- the rest of the engines' host calls (maya-ik2's device layer): the devices MAYA_GLM_INTEL_DEVICES offers, no graphs
 constexpr cudaError_t cudaErrorNotSupported = 801;
 constexpr cudaError_t cudaErrorPeerAccessAlreadyEnabled = 704;
 constexpr cudaMemcpyKind cudaMemcpyDefault = cudaMemcpyDeviceToDevice;   // (USM: the pointers say where they are)
@@ -596,18 +708,67 @@ inline cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src, 
         cudaMemcpyAsync((char*) dst + r * dpitch, (const char*) src + r * spitch, width, kind, s);
     return cudaSuccess;
 }
-// one GPU: no peers (the engines' two-GPU paths are not offered on Intel yet)
-inline cudaError_t cudaDeviceCanAccessPeer(int* can, int, int) {
+// peers: the devices offered are in the one context, so a copy from one to another is a copy.  A card reads another's
+// memory directly only where the runtime says it may (cudaDeviceCanAccessPeer) and the engine has asked for it
+// (cudaDeviceEnablePeerAccess): the runtime's own extension for it, called on the device.
+inline cudaError_t cudaDeviceCanAccessPeer(int* can, int dev, int peer) {
     *can = 0;
+    if (dev < 0 || dev >= maya::sycl_compat::sycl_device_count() || peer < 0 ||
+        peer >= maya::sycl_compat::sycl_device_count())
+        return cudaErrorInvalidDevice;
+    try {
+        *can = maya::sycl_compat::sycl_device(dev).ext_oneapi_can_access_peer(maya::sycl_compat::sycl_device(peer)) ? 1 : 0;
+    } catch (const sycl::exception&) {
+    }
     return cudaSuccess;
 }
-inline cudaError_t cudaDeviceEnablePeerAccess(int, unsigned) { return cudaErrorNotSupported; }
-inline cudaError_t cudaDeviceDisablePeerAccess(int) { return cudaSuccess; }
-inline cudaError_t cudaMemcpyPeer(void* dst, int, const void* src, int, size_t bytes) {
-    return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice);
+inline cudaError_t cudaDeviceEnablePeerAccess(int peer, unsigned) {
+    if (peer < 0 || peer >= maya::sycl_compat::sycl_device_count()) return cudaErrorInvalidDevice;
+    int can = 0;
+    cudaDeviceCanAccessPeer(&can, maya::sycl_compat::sycl_current_device(), peer);
+    if (!can) return cudaErrorNotSupported;
+    try {
+        maya::sycl_compat::sycl_device(maya::sycl_compat::sycl_current_device())
+            .ext_oneapi_enable_peer_access(maya::sycl_compat::sycl_device(peer));
+    } catch (const sycl::exception&) {
+        return cudaErrorNotSupported;
+    }
+    return cudaSuccess;
 }
-inline cudaError_t cudaMemcpyPeerAsync(void* dst, int, const void* src, int, size_t bytes, cudaStream_t s = nullptr) {
-    return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s);
+inline cudaError_t cudaDeviceDisablePeerAccess(int peer) {
+    if (peer < 0 || peer >= maya::sycl_compat::sycl_device_count()) return cudaErrorInvalidDevice;
+    try {
+        maya::sycl_compat::sycl_device(maya::sycl_compat::sycl_current_device())
+            .ext_oneapi_disable_peer_access(maya::sycl_compat::sycl_device(peer));
+    } catch (const sycl::exception&) {
+    }
+    return cudaSuccess;
+}
+inline cudaError_t cudaMemcpyPeerAsync(void* dst, int dstDev, const void* src, int srcDev, size_t bytes, cudaStream_t s = nullptr) {
+    sycl::queue& q = maya::sycl_compat::queue_of(s);
+    if (dstDev == srcDev || maya::sycl_compat::cards_reach())
+        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s);
+    // (cards that cannot reach each other's memory: the copy goes through pinned host memory, each leg on the stream of
+    //  the card whose memory it moves - only that card can.  The calling thread waits for the stream given (the source
+    //  must be final) and for the copy down; the copy up stays on the stream given when that is the destination's, else
+    //  it runs on the destination's own stream and is waited for too: what follows on the stream given is behind it)
+    void* stage = maya::sycl_compat::peer_stage(q, bytes);
+    if (!stage) return cudaErrorMemoryAllocation;
+    maya::sycl_compat::sync(q, "(wait) cudaMemcpyPeerAsync: the stream so far");
+    const int n = maya::sycl_compat::sycl_device_count();
+    sycl::queue& from = maya::sycl_compat::sycl_device_queues()[(size_t) (srcDev >= 0 && srcDev < n ? srcDev : 0)];
+    sycl::queue& to = maya::sycl_compat::sycl_device_queues()[(size_t) (dstDev >= 0 && dstDev < n ? dstDev : 0)];
+    from.memcpy(stage, src, bytes);
+    maya::sycl_compat::sync(from, "(wait) cudaMemcpyPeerAsync: the copy down");
+    if (q.get_device() == to.get_device()) return cudaMemcpyAsync(dst, stage, bytes, cudaMemcpyHostToDevice, s);
+    to.memcpy(dst, stage, bytes);
+    maya::sycl_compat::sync(to, "(wait) cudaMemcpyPeerAsync: the copy up");
+    return cudaSuccess;
+}
+inline cudaError_t cudaMemcpyPeer(void* dst, int dstDev, const void* src, int srcDev, size_t bytes) {
+    const cudaError_t r = cudaMemcpyPeerAsync(dst, dstDev, src, srcDev, bytes, nullptr);
+    if (r == cudaSuccess) maya::sycl_compat::sync(maya::sycl_compat::default_queue(), "(wait) cudaMemcpyPeer");
+    return r;
 }
 // Host memory that exists already cannot be handed to the device in SYCL (only USM host memory is the device's too):
 // a registration is refused, and the engines take their paths for memory that is not pinned.
@@ -619,12 +780,7 @@ inline cudaError_t cudaHostUnregister(void*) { return cudaSuccess; }
 inline cudaError_t cudaMemGetInfo(size_t* fr, size_t* tot) {
     const sycl::device d = maya::sycl_compat::default_queue().get_device();
     *tot = d.get_info<sycl::info::device::global_mem_size>();
-    size_t held = 0;
-    {
-        auto& b = maya::sycl_compat::device_bytes();
-        std::lock_guard<std::mutex> lk(b.m);
-        held = b.held;
-    }
+    const size_t held = maya::sycl_compat::device_bytes().held_on(maya::sycl_compat::sycl_current_device());
     *fr = *tot > held ? *tot - held : 0;
     if (d.has(sycl::aspect::ext_intel_free_memory)) {
         try {
