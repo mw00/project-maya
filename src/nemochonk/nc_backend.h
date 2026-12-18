@@ -207,6 +207,9 @@ class backend {
     virtual const backend_info & info() const = 0;
     virtual backend_memory       memory() const = 0;
     virtual backend_counters     counters() const = 0;
+    // Per-GPU VRAM breakdown lines ("VRAM dev=... pci=... total=... free=... weights=... kv=... pool=...")
+    // for the Monitor's "What fills the GPU" map (serve/gpu_map.py). Empty on CPU backends.
+    virtual std::vector<std::string> vram_report(int64_t /*ctx*/) const { return {}; }
 
     // --- sequences ----------------------------------------------------------------------------------------------
     // A new empty sequence, its id. Throws when n_seq_max sequences exist.

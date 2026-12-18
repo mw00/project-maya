@@ -2729,6 +2729,9 @@ int serve_session::run() {
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
         s += l + "\n";
     }
+    for (const std::string & l : P.be.vram_report(P.n_ctx)) {
+        s += l + "\n";
+    }
     s += serve_ready_line(P.be, P.opt) + "\n";
     P.emit(s);
     if (P.out_broken) {
