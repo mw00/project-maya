@@ -879,6 +879,165 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
 }
 
 #if !defined(MAYA_USE_HIP)
+// v[0..16) a lane -> the warp's sum of v[i], i = 8 b4 + 4 b3 + 2 b2 + b1 of the lane's bits (16 shuffles, not 80)
+__device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
+#pragma unroll
+    for (int n = 8, o = 16; n >= 1; n >>= 1, o >>= 1) {
+        const bool up = lane & o;
+#pragma unroll
+        for (int i = 0; i < n; ++i) {
+            const float keep = up ? v[i + n] : v[i], send = up ? v[i] : v[i + n];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+    return v[0] + __shfl_xor_sync(0xffffffffu, v[0], 1);
+}
+// mla_attn_kernel with FP16 products for Pascal (sm_60: HFMA2, twice the F32 rate; no tensor cores), F32 softmax.
+// Scores: q * scale in FP16, 8 products a half-lane, then F32 (8 cells' partials in one butterfly).  Context: P in FP16
+// times the row, a chunk in FP16, flushed to the F32 context each chunk.  16-cell chunks (17.5 KB) and <= 128 registers:
+// two blocks a multiprocessor; the next chunk's rows load into registers during this one's work, and a warp's
+// softmax runs on its own scores.  P100, 4K prompt, one layer: 341 -> 162 ms; rel L2 vs the F32 kernel ~1e-3
+// (mostly the FP16 score sums; F32 scores would give 1.5e-4 at +20% time)
+constexpr int H2_CH = 16;
+constexpr size_t kH2Smem = (size_t) H2_CH * 512 * sizeof(uint16_t) + (size_t) MB_HG * H2_CH * (sizeof(float) + sizeof(__half));
+__global__ void __launch_bounds__(256, 2) mla_attn_h2_kernel(const float* __restrict__ q_abs,
+                                                             const uint16_t* __restrict__ lat,
+                                                             const int* __restrict__ cells_all,
+                                                             const int* __restrict__ n_sel_arr, int n_sel_max,
+                                                             int n_head, float scale, float* __restrict__ ctx, bool q8) {
+    constexpr int KV = 512, NPF = H2_CH * KV / 4 / 256;   // NPF: a thread's 4-value words of a chunk
+    extern __shared__ float sm[];
+    uint16_t* sL = (uint16_t*) sm;                    // H2_CH x KV, FP16
+    float* sP = sm + H2_CH * KV / 2;                  // MB_HG x H2_CH scores
+    __half* sE = (__half*) (sP + MB_HG * H2_CH);      // H2_CH x MB_HG probabilities, a cell's heads together
+    __shared__ float s_m[MB_HG], s_l[MB_HG], s_scale[MB_HG];
+    __shared__ int s_cell[2][H2_CH];
+    const int t = blockIdx.x, h0 = blockIdx.y * MB_HG, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    // the lane's query values: [8 lane, 8 lane + 8) and 256 + that, of heads 2 warp and 2 warp + 1
+    __half2 q[2][8];
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        const float* qa = q_abs + ((size_t) t * n_head + h0 + 2 * warp + hh) * KV + 8 * lane;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 v = *(const float4*) (qa + 256 * (j >> 1) + 4 * (j & 1));
+            q[hh][2 * j] = __floats2half2_rn(v.x * scale, v.y * scale);
+            q[hh][2 * j + 1] = __floats2half2_rn(v.z * scale, v.w * scale);
+        }
+    }
+    float2 acc[MB_HG];   // columns 2 tid, 2 tid + 1
+#pragma unroll
+    for (int hh = 0; hh < MB_HG; ++hh) acc[hh] = make_float2(0.0f, 0.0f);
+    if (tid < MB_HG) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+    }
+    // a thread's word k of a chunk: row 2 k + tid / 128, words tid % 128
+    uint2 pf[NPF];
+    const auto fetch = [&](const int* cs) {
+#pragma unroll
+        for (int k = 0; k < NPF; ++k) {
+            const int c4 = tid & 127, cell = cs[2 * k + (tid >> 7)];
+            pf[k] = cell < 0 ? make_uint2(0u, 0u)
+                    : q8 ? lat8_h4(lat8_rec(lat, KV, cell), KV, c4)
+                         : ((const uint2*) (lat + (size_t) KV * cell))[c4];
+        }
+    };
+    const auto stash = [&]() {
+#pragma unroll
+        for (int k = 0; k < NPF; ++k) ((uint2*) sL)[(2 * k + (tid >> 7)) * (KV / 4) + (tid & 127)] = pf[k];
+    };
+    if (tid < H2_CH) s_cell[0][tid] = tid < ns ? cl[tid] : -1;
+    __syncthreads();
+    fetch(s_cell[0]);
+    stash();
+    if (tid < H2_CH) s_cell[1][tid] = H2_CH + tid < ns ? cl[H2_CH + tid] : -1;
+    __syncthreads();
+    for (int s0 = 0, it = 0; s0 < ns; s0 += H2_CH, ++it) {
+        const int* cur = s_cell[it & 1];
+        if (s0 + H2_CH < ns) fetch(s_cell[(it + 1) & 1]);
+        const int nxt = tid < H2_CH && s0 + 2 * H2_CH + tid < ns ? cl[s0 + 2 * H2_CH + tid] : -1;
+#pragma unroll 1
+        for (int s8 = 0; s8 < H2_CH; s8 += 8) {
+            float v[16];   // [cell][head]
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const uint16_t* row = sL + (s8 + c) * KV + 8 * lane;
+                const uint4 a = *(const uint4*) row, b = *(const uint4*) (row + 256);
+                const unsigned w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) {
+                    __half2 d = __hmul2(q[hh][0], *(const __half2*) &w[0]);
+#pragma unroll
+                    for (int j = 1; j < 8; ++j) d = __hfma2(q[hh][j], *(const __half2*) &w[j], d);
+                    const float2 f = __half22float2(d);
+                    v[2 * c + hh] = f.x + f.y;
+                }
+            }
+            const float sum = warp_sum16(v, lane);
+            if (!(lane & 1)) {
+                const int c = (lane >> 2) & 7, hh = (lane >> 1) & 1;
+                sP[(2 * warp + hh) * H2_CH + s8 + c] = cur[s8 + c] >= 0 ? sum : -INFINITY;
+            }
+        }
+        __syncwarp();
+        // the warp's two heads: their scores are its own
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int h = 2 * warp + hh;
+            const float v = lane < H2_CH ? sP[h * H2_CH + lane] : -INFINITY;
+            const float m_old = s_m[h];
+            const float m_new = fmaxf(m_old, warp_max(v));
+            const __half e = __float2half(v == -INFINITY ? 0.0f : expf(v - m_new));
+            const float l = warp_sum(__half2float(e));   // the sum of what the context adds
+            if (lane < H2_CH) sE[lane * MB_HG + h] = e;
+            if (lane == 0) {
+                const float sc = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                s_scale[h] = sc;
+                s_l[h] = s_l[h] * sc + l;
+                s_m[h] = m_new;
+            }
+        }
+        __syncthreads();
+        __half2 a16[MB_HG];
+#pragma unroll
+        for (int hh = 0; hh < MB_HG; ++hh) a16[hh] = __float2half2_rn(0.0f);
+#pragma unroll 4
+        for (int s = 0; s < H2_CH; ++s) {
+            const __half2 l = ((const __half2*) (sL + s * KV))[tid];
+            const uint4 ea = ((const uint4*) (sE + s * MB_HG))[0], eb = ((const uint4*) (sE + s * MB_HG))[1];
+            const unsigned w[8] = {ea.x, ea.y, ea.z, ea.w, eb.x, eb.y, eb.z, eb.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const __half2 e = *(const __half2*) &w[j];
+                a16[2 * j] = __hfma2(__low2half2(e), l, a16[2 * j]);
+                a16[2 * j + 1] = __hfma2(__high2half2(e), l, a16[2 * j + 1]);
+            }
+        }
+#pragma unroll
+        for (int hh = 0; hh < MB_HG; ++hh) {
+            const float sc = s_scale[hh];
+            const float2 f = __half22float2(a16[hh]);
+            acc[hh].x = fmaf(acc[hh].x, sc, f.x);
+            acc[hh].y = fmaf(acc[hh].y, sc, f.y);
+        }
+        __syncthreads();
+        if (s0 + H2_CH < ns) stash();
+        if (tid < H2_CH) s_cell[it & 1][tid] = nxt;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int hh = 0; hh < MB_HG; ++hh) {
+        const float L = s_l[hh];
+        const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+        ((float2*) (ctx + ((size_t) t * n_head + h0 + hh) * KV))[tid] = make_float2(acc[hh].x * inv, acc[hh].y * inv);
+    }
+}
+#endif
+
+#if !defined(MAYA_USE_HIP)
 // The same attention on the tensor cores (sm_70+): block = (token, 16 heads), 8 warps.  The token's cells are walked
 // in chunks of 32: their latent rows go to FP16 in shared memory, the scores S = Q16 . L^T come from the tensor cores
 // (two 16-cell tiles, the K = 512 split in four quarters across the warps and summed), the softmax is the online one
@@ -3339,6 +3498,8 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
     static const bool want_reg = attn_mode != nullptr && std::strcmp(attn_mode, "tcreg") == 0;
     static const bool want_wmma = attn_mode != nullptr && std::strcmp(attn_mode, "wmma") == 0;
     static const bool want_mma64 = attn_mode != nullptr && std::strcmp(attn_mode, "mma64") == 0;
+    // MAYA_GLM_PREFILL_ATTN=h2: the FP16 (HFMA2) kernel on Pascal sm_60 (opt-in; changes bits, rel L2 ~1e-3 vs the F32 one)
+    static const bool want_h2 = attn_mode != nullptr && std::strcmp(attn_mode, "h2") == 0;
     static const bool check_tc = getenv("MAYA_GLM_PREFILL_ATTN_CHECK") != nullptr;
     if (tc_ok[dev] == 0) {
         int major = 0, minor = 0;
@@ -3352,7 +3513,9 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
             return ok;
         };
         tc_ok[dev] = -1;
-        if (major >= 8 && want_mma64 && n_head % M64_H == 0 &&
+        if (want_h2 && major == 6 && minor == 0 && fits((const void*) mla_attn_h2_kernel, kH2Smem))
+            tc_ok[dev] = 5;
+        else if (major >= 8 && want_mma64 && n_head % M64_H == 0 &&
             fits((const void*) mla_attn_mma64_kernel, kM64Smem))
             tc_ok[dev] = 4;
         else if (major >= 8 && !want_reg && !want_wmma && n_head % MT_H == 0 &&
@@ -3365,6 +3528,7 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
         std::fprintf(stderr, "glm_batch: CUDA%d prompt attention on the %s\n", dev,
                      f32_only || tc_ok[dev] < 0 ? "F32 cores"
                      : tc_ok[dev] == 2          ? "tensor cores (context in registers)"
+                     : tc_ok[dev] == 5          ? "FP16 cores (HFMA2)"
                      : tc_ok[dev] == 4          ? "tensor cores (mma.sync, 64 heads a block)"
                      : tc_ok[dev] == 3          ? "tensor cores (mma.sync, 32 heads a block)"
                                                 : "tensor cores");
@@ -3398,7 +3562,9 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
             if (v70_ok[dev] == 1)
                 std::fprintf(stderr, "glm_batch: CUDA%d prompt attention: the one-pass kernel (mma.m8n8k4)\n", dev);
         }
-        if (tc_ok[dev] == 1 && v70_ok[dev] == 1 && n_head % T2_H == 0)
+        if (tc_ok[dev] == 5)
+            mla_attn_h2_kernel<<<grid, 256, kH2Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        else if (tc_ok[dev] == 1 && v70_ok[dev] == 1 && n_head % T2_H == 0)
             mla_attn_v70_kernel<false><<<dim3((unsigned) T, (unsigned) (n_head / T2_H)), 256, kV7Smem, s>>>(
                 q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
         else if (tc_ok[dev] == 1 && want_tc2 && tc2_ok[dev] == 1 && n_head % T2_H == 0)
