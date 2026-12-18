@@ -33,6 +33,7 @@
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
 #include "hy4_rows.hpp"
+#include "hy4_rows_attn.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_chats.hpp"
 #include "hy4_chats_probe.hpp"
@@ -6578,7 +6579,8 @@ struct Model::Impl {
         }
         dbg("attn_norm", l.il, gp, gp.xa, T, E);
         if (inject) ref_cmp("attn_norm", l.il, gp, gp.xa, (size_t) T * E, T);
-        if (!attn_core(l, gp, T, p0, err, tpm, v, false, xa_pre)) return false;
+        // (Rows - the rows of several requests, --parallel: each request's over its own caches, hy4_rows_attn.inc)
+        if (rows_attn_on(l, T) ? !attn_rows(l, gp, T, err, xa_pre) : !attn_core(l, gp, T, p0, err, tpm, v, false, xa_pre)) return false;
         if (tpm >= 0) {
             mark(tpm, gp, l.il, 1);
             all_reduce(tpm, gp, T, v, &l, 1);
@@ -12886,6 +12888,7 @@ struct Model::Impl {
 #include "hy4_chats_state.inc"
 #include "hy4_chats_run.inc"
 #include "hy4_rows_draft.inc"
+#include "hy4_rows_attn.inc"
 #include "hy4_chats_steps.inc"
 
     // ------------------------------------------------------------ HY4_PP: pipelined prompt chunks
