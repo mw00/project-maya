@@ -22247,6 +22247,8 @@ class cuda_backend final : public backend {
             if (mtp_token_embd_.type == T_Q8_0) {
                 embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, sst>>>(
                     mtp_token_embd_.d, mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
+            } else if (mtp_token_embd_.type == T_Q6_K) {
+                iq_gpu_launch_embed_tokens_q6_k(mtp_token_embd_.d, mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1, T, sst);
             } else if (mtp_token_embd_.type == T_BF16) {
                 embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, sst>>>(
                     reinterpret_cast<const uint16_t *>(mtp_token_embd_.d), mtp_token_embd_.rb, w.d_tokens, w.x, (int) E_, 1);
@@ -24147,6 +24149,9 @@ class cuda_backend final : public backend {
                 if (token_embd_.type == T_Q8_0) {
                     embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d0.ws.d_tokens,
+                                                    d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
                 } else if (token_embd_.type == T_BF16) {
                     embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
@@ -24302,6 +24307,9 @@ class cuda_backend final : public backend {
                     if (token_embd_.type == T_Q8_0) {
                         embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
                             token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_Q6_K) {
+                        iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d.ws.d_tokens,
+                                                        d.ws.streams, (int) E_, (int) S_, T, st0);
                     } else if (token_embd_.type == T_BF16) {
                         embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
                             reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
