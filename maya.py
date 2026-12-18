@@ -16107,7 +16107,8 @@ def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: s
     - CUDA (V100 1/2/3 GPU & RTX): --backend cuda, --gpus 0..N-1 when N>1, --drafting off on 1-GPU offload else auto.
     - AMD HIP: --backend hip; Halo APU auto-detects UMA direct-read (no --reserve-gb); mixed APU + discrete passes all
       selected --gpus with no --layer-split so MAYA_NC_HELPER=auto engages; discrete AMD alone sets --reserve-gb >= 2.0.
-    - Intel Arc SYCL: --backend sycl --gpus 0, --drafting auto (ONEAPI_DEVICE_SELECTOR left unset)."""
+    - Intel Arc SYCL: --backend sycl, --gpus with the cards' own SYCL ordinals (one or several: the layer split auto),
+      --drafting auto (ONEAPI_DEVICE_SELECTOR left unset)."""
     backend = pc.get("backend", "cuda")
     eng_backend = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}.get(backend, "cpu")
     gpus = pc.get("gpus") or []
@@ -16115,7 +16116,8 @@ def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: s
     args = ["--serve", "--backend", eng_backend, "--model", str(gguf),
             "--max-context", str(ctx), "--kv", norm_kv]
     if eng_backend == "sycl":
-        args += ["--gpus", "0"]
+        # (SYCL ordinals are the engine's own: no CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES renumbering applies)
+        args += ["--gpus", ",".join(str(int(g["index"])) for g in (gpus or [{"index": 0}]))]
     elif len(gpus) > 1:
         args += ["--gpus", ",".join(str(i) for i in range(len(gpus)))]
     if backend == "hip" and gpus:
@@ -16178,6 +16180,10 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     env.update(parse_env(getattr(a, "env", None) or []))
     if pc.get("backend") == "intel":                   # (Intel SYCL: leave ONEAPI_DEVICE_SELECTOR unset for auto Arc)
         env.pop("ONEAPI_DEVICE_SELECTOR", None)
+        if len(gpus) > 1:                              # (the engine's SYCL device layer: one queue per card)
+            env["MAYA_SYCL_MULTI_DEVICE"] = "1"
+        else:
+            env.pop("MAYA_SYCL_MULTI_DEVICE", None)
     if env:
         cfg["env"] = env
     for k in ("host", "api_key"):

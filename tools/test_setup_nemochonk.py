@@ -235,6 +235,11 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         self.assertEqual(ai[ai.index("--backend") + 1], "sycl")
         self.assertEqual(ai[ai.index("--gpus") + 1], "0")
         self.assertEqual(ai[ai.index("--drafting") + 1], "auto")
+        # two Arc cards: the engine's own SYCL ordinals, split by the engine's layer plan
+        pc_two = {"backend": "intel", "gpus": [{"index": 0, "name": "Intel Arc Pro B70", "vram_gb": 32.0},
+                                               {"index": 1, "name": "Intel Arc Pro B70", "vram_gb": 32.0}]}
+        a2 = maya.nemochonk_platform_args(pc_two, gguf, 262144, "q8", "auto", engine_flags={"--model"})
+        self.assertEqual(a2[a2.index("--gpus") + 1], "0,1")
 
     def test_model_option(self):
         a = SimpleNamespace(model="nemochonk-maya-l", ds4_quant=None, mm3_quant=None, qwen4moe_quant=None,
