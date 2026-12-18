@@ -3597,7 +3597,7 @@ __global__ void logits_sumexp_part_kernel(const float * __restrict__ logits, int
     if (tid == 0) { part_sum[blockIdx.x] = s_sum[0]; }
 }
 
-__global__ void logits_sumexp_final_kernel(const nc_sumexp_t * __restrict__ part_sum, int n_parts,
+[[maybe_unused]] __global__ void logits_sumexp_final_kernel(const nc_sumexp_t * __restrict__ part_sum, int n_parts,
                                            const int32_t * __restrict__ id_in, float * __restrict__ p_top_out) {
     __shared__ nc_sumexp_t s_tot[256];
     const int tid = (int) threadIdx.x;
@@ -18953,7 +18953,7 @@ class cuda_backend final : public backend {
 
     void launch_rmsnorm(const float * x, const float * w, float * y, int n, int T = 1, cudaStream_t st = 0) {
         if (T <= 0) { return; }
-        pdl_launch(rmsnorm_kernel, T, 256, 0, st, x, w, y, n, rms_eps_);
+        pdl_launch(rmsnorm_kernel, T, 256, 0, st, x, w, y, n, rms_eps_, static_cast<uint16_t *>(nullptr));
         NCCK(cudaGetLastError());
     }
     void launch_rmsnorm_bf16_gemm(Workspace & ws, const float * x, const float * nw, float * y_tmp,
@@ -19038,7 +19038,7 @@ class cuda_backend final : public backend {
         } else {
             wide_read_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st>>>(
                 w.streams, factors, out, (int) E_, (int) S_);
-            pdl_launch(rmsnorm_kernel, T, 256, 0, st, out, norm, out, (int) E_, rms_eps_);
+            pdl_launch(rmsnorm_kernel, T, 256, 0, st, out, norm, out, (int) E_, rms_eps_, bf16_out);
         }
         NCCK(cudaGetLastError());
     }
@@ -19050,7 +19050,7 @@ class cuda_backend final : public backend {
                    w.streams, update, ret, wfac, (int) E_, (int) S_);
         NCCK(cudaGetLastError());
     }
-    void launch_clamped_relu2(float * v, int n, cudaStream_t st = 0) {
+    [[maybe_unused]] void launch_clamped_relu2(float * v, int n, cudaStream_t st = 0) {
         pdl_launch(clamped_relu2_kernel, grid_for(n, 256), 256, 0, st, v, n, 16.0f);
         NCCK(cudaGetLastError());
     }
@@ -22413,7 +22413,7 @@ class cuda_backend final : public backend {
         st.mtp_pend_from_pos0 = false;
     }
 
-    void run_mtp_step(SeqGpu & st, int32_t token, const float * h_in, bool want_h_out, float * h_out,
+    [[maybe_unused]] void run_mtp_step(SeqGpu & st, int32_t token, const float * h_in, bool want_h_out, float * h_out,
                       bool want_logits) {
         run_mtp_batch(st, &token, nullptr, h_in, 1, want_h_out, h_out, want_logits);
     }

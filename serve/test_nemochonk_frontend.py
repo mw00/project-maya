@@ -49,6 +49,30 @@ class MockEng:
             yield x
 
 
+class BudgetMockEng:
+    """Two-phase mock engine: yields long thinking tokens until the server closes with [/THINK]
+    and restarts with [/THINK] at the end of `ids`, then yields `answer_ids` + EOS."""
+    info = {}
+    last = {}
+
+    def __init__(self, think_ids, answer_ids, *, think_end_id, eos_id, max_context=32768):
+        self.think_ids = list(think_ids)
+        self.answer_ids = list(answer_ids)
+        self.think_end_id = think_end_id
+        self.eos_id = eos_id
+        self.max_context = max_context
+        self.calls = []
+
+    def generate(self, ids, max_new, sampling, cancel):
+        self.calls.append((list(ids), max_new, dict(sampling or {})))
+        stream = (self.answer_ids + [self.eos_id]) if (ids and ids[-1] == self.think_end_id) else (
+            self.think_ids + [self.eos_id])
+        for i, x in enumerate(stream):
+            if i >= max_new:
+                break
+            yield x
+
+
 class TestNemoChonkFrontend(unittest.TestCase):
     def setUp(self):
         self.tpl = ChatTemplate(TPL_PATH)
@@ -231,6 +255,141 @@ class TestNemoChonkFrontend(unittest.TestCase):
             cfg_plain = {"exe": "build/maya-nemochonk", "args": ["--serve", "--model", str(plain)]}
             self.assertFalse(M.nemochonk_has_mtp(cfg_plain))
             self.assertEqual(M._choices(cfg_plain)["draft"], ["none"])
+
+    def test_template_direct_render_levels(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        for given, expected in (
+            (None, "high"), ("low", "low"), ("high", "high"), ("max", "max"),
+            ("medium", "high"), ("xhigh", "max"), ("auto", "high"), ("none", "low"), ("off", "low"),
+        ):
+            with self.subTest(given=given):
+                kw = {} if given is None else {"reasoning_effort": given}
+                out = self.tpl.render(msgs, **kw)
+                self.assertIn(f'"reasoning_effort": "{expected}"', out)
+        # enable_thinking=False maps to official lowest level "low"
+        self.assertIn('"reasoning_effort": "low"', self.tpl.render(msgs, enable_thinking=False))
+
+    def test_think_budget_closes_at_sentence_end_when_max_tokens_small(self):
+        sp = self.tok.special_tokens
+        # ~5200 tokens of non-repeating [THINK] reasoning (never closes on its own)
+        long_think = [sp["[THINK]"]] + self.tok.encode(
+            "".join(f"Step {i}: checking component {i * 7 + 3} layout. " for i in range(160))
+        )
+        answer = self.tok.encode("Here is the three.js scene.")
+        for cfg_budget in (32768, 0):
+            for cap in (2048, 4096):
+                with self.subTest(cfg_budget=cfg_budget, cap=cap):
+                    eng = BudgetMockEng(long_think, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+                    svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+                    svc.think_budget = cfg_budget
+                    m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "three.js demo"}]},
+                                                  nemochonk=True)
+                    ids, thinking, mnew = svc.prepare(m, t, kw, cap)
+                    items = list(svc.run(ids, thinking, t, mnew, {"max_tokens": cap}, cancel=threading.Event()))
+                    evs = [v for k, v in items if k == "event"]
+                    done = [v for k, v in items if k == "done"][-1]
+                    reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+                    content = "".join(e.text for e in evs if e.kind == "content")
+                    self.assertEqual(content, "Here is the three.js scene.")
+                    # Closed cleanly at a sentence end (period, not mid-word)
+                    self.assertTrue(reasoning.rstrip().endswith("."), f"tail={reasoning[-40:]!r}")
+                    # Two engine calls: first stopped at sentence boundary, second resumed with [/THINK]
+                    self.assertEqual(len(eng.calls), 2)
+                    self.assertEqual(eng.calls[1][0][-1], sp["[/THINK]"])
+                    self.assertLessEqual(done["completion_tokens"], cap)
+                    self.assertEqual(done["finish"], "stop")
+
+    def test_think_budget_tiny_and_hard_close_no_boundary(self):
+        sp = self.tok.special_tokens
+        # No sentence boundary at all (non-repeating tokens without . ! ? \n) -> must hard-close inside max_tokens
+        no_punct = [sp["[THINK]"]] + self.tok.encode(" ".join(f"tok{i}" for i in range(600)))
+        answer = self.tok.encode("Short answer.")
+        for cap in (512, 2048):
+            with self.subTest(cap=cap):
+                eng = BudgetMockEng(no_punct, answer, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+                svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+                svc.think_budget = 32768
+                m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "title"}]}, nemochonk=True)
+                ids, thinking, mnew = svc.prepare(m, t, kw, cap)
+                items = list(svc.run(ids, thinking, t, mnew, {"max_tokens": cap}, cancel=threading.Event()))
+                evs = [v for k, v in items if k == "event"]
+                content = "".join(e.text for e in evs if e.kind == "content")
+                self.assertEqual(content, "Short answer.")
+                self.assertEqual(len(eng.calls), 2)
+
+    def test_think_budget_uncapped_unchanged(self):
+        sp = self.tok.special_tokens
+        # ~5500 tokens of non-repeating thinking then natural [/THINK] and answer: no client cap -> single call, identical
+        thought_txt = "".join(f"Reasoning step {i} with detail {i * 13}. " for i in range(160))
+        full = [sp["[THINK]"]] + self.tok.encode(thought_txt) + [sp["[/THINK]"]] + self.tok.encode("Final code.")
+        for cfg_budget in (32768, 0):
+            with self.subTest(cfg_budget=cfg_budget):
+                eng = BudgetMockEng(full, self.tok.encode("WRONG"), think_end_id=sp["[/THINK]"],
+                                    eos_id=sp["</s>"], max_context=16384)
+                svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+                svc.think_budget = cfg_budget
+                m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "three.js demo"}]},
+                                              nemochonk=True)
+                ids, thinking, mnew = svc.prepare(m, t, kw, None)
+                items = list(svc.run(ids, thinking, t, mnew, {}, cancel=threading.Event()))
+                evs = [v for k, v in items if k == "event"]
+                self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), thought_txt)
+                self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "Final code.")
+                self.assertEqual(len(eng.calls), 1)
+        # Even at a small max_context (4096), uncapped requests (no client max_tokens) stay untouched
+        short_thought = "".join(f"Thought step {i} val {i * 7}. " for i in range(95))
+        full_small_ctx = [sp["[THINK]"]] + self.tok.encode(short_thought) + [sp["[/THINK]"]] + self.tok.encode("Ok.")
+        eng2 = BudgetMockEng(full_small_ctx, self.tok.encode("WRONG"), think_end_id=sp["[/THINK]"],
+                             eos_id=sp["</s>"], max_context=4096)
+        svc2 = Service(eng2, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc2.think_budget = 32768
+        m2, t2, kw2 = openai_to_messages({"messages": [{"role": "user", "content": "small ctx"}]}, nemochonk=True)
+        ids2, thinking2, mnew2 = svc2.prepare(m2, t2, kw2, None)
+        items2 = list(svc2.run(ids2, thinking2, t2, mnew2, {}, cancel=threading.Event()))
+        evs2 = [v for k, v in items2 if k == "event"]
+        self.assertEqual("".join(e.text for e in evs2 if e.kind == "content"), "Ok.")
+        self.assertEqual(len(eng2.calls), 1)
+
+    def test_think_budget_direct_answer_never_injects_close(self):
+        sp = self.tok.special_tokens
+        # Direct answer (no [THINK] token) longer than soft budget must NEVER get a bogus [/THINK]
+        direct = self.tok.encode("".join(f"Direct line {i} value {i * 11}. " for i in range(85)))
+        eng = BudgetMockEng(direct, self.tok.encode("WRONG"), think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc.think_budget = 32768
+        m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "say a lot"}]}, nemochonk=True)
+        ids, thinking, mnew = svc.prepare(m, t, kw, 2048)
+        items = list(svc.run(ids, thinking, t, mnew, {"max_tokens": 2048}, cancel=threading.Event()))
+        evs = [v for k, v in items if k == "event"]
+        self.assertFalse(any(e.kind == "reasoning" for e in evs))
+        self.assertTrue("".join(e.text for e in evs if e.kind == "content").startswith("Direct line 0 value 0. "))
+        self.assertEqual(len(eng.calls), 1)
+
+    def test_think_budget_close_into_tool_call_and_effort_none(self):
+        sp = self.tok.special_tokens
+        # 1. Forced close followed by a [TOOL_CALLS]name[ARGS]{...} streams cleanly through NemoChonkRewriter
+        long_think = [sp["[THINK]"]] + self.tok.encode("".join(f"Tool plan step {i} ok. " for i in range(110)))
+        tool_ans = [sp["[TOOL_CALLS]"]] + self.tok.encode("run_cmd") + [sp["[ARGS]"]] + self.tok.encode('{"k": 1}')
+        eng = BudgetMockEng(long_think, tool_ans, think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc.think_budget = 32768
+        m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "do it"}]}, nemochonk=True)
+        ids, thinking, mnew = svc.prepare(m, t, kw, 2048)
+        items = list(svc.run(ids, thinking, t, mnew, {"max_tokens": 2048}, cancel=threading.Event()))
+        evs = [v for k, v in items if k == "event"]
+        self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                         [("run_cmd", {"k": 1})])
+
+        # 2. reasoning_effort="none" (enable_thinking=False -> mapped to "low") still parses [THINK]...[/THINK]Answer
+        low_gen = [sp["[THINK]"]] + self.tok.encode("brief") + [sp["[/THINK]"]] + self.tok.encode("Hello!") + [sp["</s>"]]
+        svc2 = Service(MockEng(low_gen), self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        m2, t2, kw2 = openai_to_messages({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"},
+                                         nemochonk=True)
+        ids2, thinking2, mnew2 = svc2.prepare(m2, t2, kw2, 128)
+        items2 = list(svc2.run(ids2, thinking2, t2, mnew2, {}, cancel=threading.Event()))
+        evs2 = [v for k, v in items2 if k == "event"]
+        self.assertEqual("".join(e.text for e in evs2 if e.kind == "reasoning"), "brief")
+        self.assertEqual("".join(e.text for e in evs2 if e.kind == "content"), "Hello!")
 
 
 if __name__ == "__main__":
