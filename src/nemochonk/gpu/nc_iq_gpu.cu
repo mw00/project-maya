@@ -1264,14 +1264,14 @@ __global__ void dequant_iq_to_f16_kernel(const uint8_t * __restrict__ W, __half 
     float   db = 0.0f, min_v = 0.0f;
     iq_decode8<TYPE>(blk, s_tab, ib, l, wlo, whi, db, min_v);
 
-    const float sc_db  = db * w_scale;
-    const float sc_min = min_v * w_scale;
+    const float sc_db = db * w_scale;
     __half * out = dst + (size_t) lr * (size_t) n_in + (size_t) b * 256u + (size_t) lane * 8u;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float q0 = (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
         const float q1 = (float) (int8_t) ((whi >> (8 * j)) & 0xff);
         if constexpr (IqTraits<TYPE>::HAS_MIN) {
+            const float sc_min = min_v * w_scale;
             out[j]     = __float2half(sc_db * q0 - sc_min);
             out[j + 4] = __float2half(sc_db * q1 - sc_min);
         } else {
