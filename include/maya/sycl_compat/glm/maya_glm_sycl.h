@@ -266,6 +266,87 @@ inline void held_line(const Model& m) {
 }
 }  // namespace maya::sycl_compat::glm
 
+// ---- a kernel's reads of what the host writes while the kernel runs, and its stores that the host reads while it
+// runs.  A volatile read is answered from the card's cache on an Intel GPU: a spin on it keeps its first value (this
+// route's authors measured it on an Arc B580, the port on an Arc Pro B60, a system-scope atomic load as well).  The
+// compiler's uncached hint, L1 and L3, goes to memory every time (tests/sycl_host_doorbell.cpp).  host_written is a
+// spin's read: fenced, so that the load stays in the loop.  host_read is one read after such a spin: the answer's
+// payload.  host_publish is a kernel's store that a host thread waits for: on two Arc Pro B60s a plain store is seen
+// while the kernel runs, and the port measured an A770 on which it was seen when the kernel ended.  Without the
+// compiler's header, and on the host: the plain forms.
+#if defined(__has_include)
+#if __has_include(<sycl/ext/intel/experimental/cache_control_properties.hpp>)
+#include <sycl/ext/intel/experimental/cache_control_properties.hpp>
+#define MAYA_SYCL_UNCACHED 1
+#endif
+#endif
+#include <type_traits>
+namespace maya::sycl_compat::glm {
+#if defined(MAYA_SYCL_UNCACHED) && defined(__SYCL_DEVICE_ONLY__)
+using UncachedRead = decltype(sycl::ext::oneapi::experimental::properties(
+    sycl::ext::intel::experimental::read_hint<sycl::ext::intel::experimental::cache_control<
+        sycl::ext::intel::experimental::cache_mode::uncached, sycl::ext::oneapi::experimental::cache_level::L1,
+        sycl::ext::oneapi::experimental::cache_level::L3>>));
+using UncachedWrite = decltype(sycl::ext::oneapi::experimental::properties(
+    sycl::ext::intel::experimental::write_hint<sycl::ext::intel::experimental::cache_control<
+        sycl::ext::intel::experimental::cache_mode::uncached, sycl::ext::oneapi::experimental::cache_level::L1,
+        sycl::ext::oneapi::experimental::cache_level::L3>>));
+#endif
+// a value the host writes while the kernel polls it: read from memory at every poll (the kernels' polls sit beside a
+// clock read on CUDA; without one the read may be taken out of the loop) - tools/intel_src_pass.py, LINE_PATCH
+template <class T>
+__forceinline__ T host_written(const T& x) {
+#if defined(MAYA_SYCL_UNCACHED) && defined(__SYCL_DEVICE_ONLY__)
+    using V = std::remove_cv_t<T>;
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+    sycl::ext::oneapi::experimental::annotated_ptr<V, UncachedRead> u(const_cast<V*>(&x));
+    return u[0];
+#else
+    return *(const volatile T*) &x;
+#endif
+}
+template <class T>
+__forceinline__ T host_read(const T& x) {
+#if defined(MAYA_SYCL_UNCACHED) && defined(__SYCL_DEVICE_ONLY__)
+    using V = std::remove_cv_t<T>;
+    sycl::ext::oneapi::experimental::annotated_ptr<V, UncachedRead> u(const_cast<V*>(&x));
+    return u[0];
+#else
+    return *(const volatile T*) &x;
+#endif
+}
+template <class T>
+__forceinline__ void host_publish(T& x, const T& v) {
+#if defined(MAYA_SYCL_UNCACHED) && defined(__SYCL_DEVICE_ONLY__)
+    using V = std::remove_cv_t<T>;
+    sycl::ext::oneapi::experimental::annotated_ptr<V, UncachedWrite> u(&x);
+    u[0] = v;
+    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+#else
+    *(volatile T*) &x = v;
+#endif
+}
+// a kernel's poll of what other work-items write while it runs (the combined wait-and-fetch kernel's other blocks
+// wait for its first): an atomic load, which is served where the store landed - a volatile load of it can be answered
+// from a cache (the port's barrier: a volatile poll hung in 6 of 6 staggered runs on an Arc Pro B60)
+template <class T>
+__forceinline__ T device_written(const T& x) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    using V = std::remove_cv_t<T>;
+    return sycl::atomic_ref<V, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                            sycl::access::address_space::generic_space>(*const_cast<V*>(&x)).load();
+#else
+    return *(const volatile T*) &x;
+#endif
+}
+// a kernel's own wait for the host's answer is bounded in reads: 1.5 to 1.7 us a read on an Arc Pro B60
+// (tests/sycl_host_doorbell.cpp), so these are about 3 s there, and under the xe driver's job timeout of 5 s while a
+// read stays under 2.5 us. A kernel's clock reads 0 on this route, and a spin that never ends is a job the driver
+// resets (it ends a job that runs or waits past 5 s, and everything queued behind it is lost); past the bound the wait
+// gives up as the engine's own does, with the stall written to its record.
+inline constexpr unsigned long long wait_reads() { return 2000000ull; }
+}  // namespace maya::sycl_compat::glm
+
 // ---- the decode's hand-offs between the card and the host
 // "is this stream's work done?" asked without waiting: the compat layer answers by waiting, and the GLM engine asks
 // while a kernel of that stream waits for the asking thread's own answer
@@ -273,10 +354,6 @@ namespace maya::sycl_compat::glm {
 inline cudaError_t stream_query(cudaStream_t s) {
     return event_done(queue_of(s).ext_oneapi_submit_barrier()) ? cudaSuccess : cudaErrorNotReady;
 }
-// a value the host writes while the kernel polls it: read from memory at every poll (the kernels' polls sit beside a
-// clock read on CUDA; without one the read may be taken out of the loop) - tools/intel_src_pass.py, LINE_PATCH
-template <class T>
-__forceinline__ T host_written(const T& x) { return *(const volatile T*) &x; }
 }  // namespace maya::sycl_compat::glm
 #define cudaStreamQuery(s) (::maya::sycl_compat::glm::stream_query((s)))
 
@@ -289,8 +366,21 @@ __forceinline__ T host_written(const T& x) { return *(const volatile T*) &x; }
 #include <chrono>
 #include <thread>
 namespace maya::sycl_compat::glm {
+// ---- MAYA_GLM_INTEL_KERNEL_WAITS=1: the waits are the kernels' own again.  Their polls and their reads of the answer
+// go to memory (host_written, host_read), so a kernel sees the host's answer while it runs, and the launching thread
+// runs ahead as it does on CUDA: no gate stands in front of a wait kernel.  No thread then waits for the stream to read
+// a plan back, so the tier is the engine's pinned one and the fetch is the fetch kernel's (host_fetch_on is false).
+// Off, or 0: the gates of today.  The streamed fetch (MAYA_GLM_STREAM_FETCH=1) and the batched rows' wait are not for
+// it: their waits keep no bound in reads.
+inline bool kernel_waits_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_GLM_INTEL_KERNEL_WAITS");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
 inline void host_gate(cudaStream_t s, const unsigned int* need_dev, const volatile unsigned int* answer_host) {
-    if (need_dev == nullptr || answer_host == nullptr) return;
+    if (need_dev == nullptr || answer_host == nullptr || kernel_waits_on()) return;
     unsigned int need = 0;
     Prof& P = prof();
     const double p0 = P.mode ? Prof::now() : 0.0;
@@ -330,7 +420,7 @@ inline bool host_gate_pf(cudaStream_t s, const unsigned int* need_dev, const uns
         const char* e = std::getenv("MAYA_GLM_INTEL_PF_GATE");
         return e == nullptr || std::atoi(e) != 0;
     }();
-    if (!on || need_dev == nullptr || flag_dev == nullptr) return false;
+    if (!on || need_dev == nullptr || flag_dev == nullptr || kernel_waits_on()) return false;
     static sycl::queue side(queue_of(s).get_context(), queue_of(s).get_device());
     Prof& P = prof();
     const double p0 = P.mode ? Prof::now() : 0.0;
@@ -379,7 +469,7 @@ inline bool host_fetch_on() {
     static const bool on = [] {
         const char* e = std::getenv("MAYA_GLM_INTEL_HFETCH");
         const char* sf = std::getenv("MAYA_GLM_STREAM_FETCH");   // (chunks sent on as they land: the kernel's own way)
-        return (e == nullptr || std::atoi(e) != 0) && (sf == nullptr || std::atoi(sf) == 0);
+        return (e == nullptr || std::atoi(e) != 0) && (sf == nullptr || std::atoi(sf) == 0) && !kernel_waits_on();
     }();
     return on;
 }

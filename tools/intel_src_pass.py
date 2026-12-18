@@ -410,12 +410,62 @@ LINE_PATCH = {
     ),
     "src/kernels/cuda/glm_fast.cu": (   # (a counter in device memory: no Intel form yet - the count reads 0)
         # (the waits for the host's answers: the polled value read from memory at every poll)
-        (5370, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
-        (5399, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
-        (5421, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
+        (5370, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) { ++spins;"),
+        (5399, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) { ++spins;"),
+        (5421, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) { ++spins;"),
         (5477, "while (((r->ready[i] >> bit) & 1u) == 0u) {",
          "while (((maya::sycl_compat::glm::host_written(r->ready[i]) >> bit) & 1u) == 0u) {"),
         (5670, "while (a->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(a->seq) != s_need) {"),
+        # (a wait that is the kernel's own again, MAYA_GLM_INTEL_KERNEL_WAITS: its bound in reads - a kernel's clock reads
+        #  0 here, and a spin that never ends is a job the driver resets - and the answer's payload read from memory, not
+        #  from the card's cache - maya_glm_sycl.h: wait_reads, host_read; the other blocks' spin on device memory:
+        #  device_written)
+        (5369, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5371, "if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 1u, s_need, r->seq); break; }",
+         "if (spins > maya::sycl_compat::glm::wait_reads()) { wait_gave_up(d.wait_diag, 1u, s_need, "
+         "maya::sycl_compat::glm::host_read(r->seq)); break; }"),
+        (5378, "((volatile const MoeResponse*) r)->ptr_mask", "maya::sycl_compat::glm::host_read(r->ptr_mask)"),
+        (5379, "((volatile const MoeResponse*) r)->ptr[tid]", "maya::sycl_compat::glm::host_read(r->ptr[tid])"),
+        (5380, "((volatile const MoeResponse*) r)->n_upd", "maya::sycl_compat::glm::host_read(r->n_upd)"),
+        (5382, "d.tab[((volatile const MoeResponse*) r)->upd_key[u]] = ((volatile const MoeResponse*) r)->upd_val[u];",
+         "d.tab[maya::sycl_compat::glm::host_read(r->upd_key[u])] = maya::sycl_compat::glm::host_read(r->upd_val[u]);"),
+        (5383, "((volatile const MoeResponse*) r)->cpu", "maya::sycl_compat::glm::host_read(r->cpu)"),
+        (5384, "((volatile const MoeResponse*) r)->cpu_part[e]", "maya::sycl_compat::glm::host_read(r->cpu_part[e])"),
+        (5398, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5400, "if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 2u, s_need, r->seq); break; }",
+         "if (spins > maya::sycl_compat::glm::wait_reads()) { wait_gave_up(d.wait_diag, 2u, s_need, "
+         "maya::sycl_compat::glm::host_read(r->seq)); break; }"),
+        (5405, "((volatile const CpuAnswer*) r)->part[e]", "maya::sycl_compat::glm::host_read(r->part[e])"),
+        (5420, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5422, "if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 3u, s_need, r->seq); break; }",
+         "if (spins > maya::sycl_compat::glm::wait_reads()) { wait_gave_up(d.wait_diag, 3u, s_need, "
+         "maya::sycl_compat::glm::host_read(r->seq)); break; }"),
+        (5428, "((volatile const CpuAnswer*) r)->part[e]", "maya::sycl_compat::glm::host_read(r->part[e])"),
+        (5607, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5608, "while (((volatile const MoeResponse*) r)->seq != s_need) {",
+         "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) { ++spins;"),
+        (5609, "if (clock64() - t0 > (1ll << 36)) {", "if (spins > maya::sycl_compat::glm::wait_reads()) {"),
+        (5610, "wait_gave_up(d.wait_diag, 5u, s_need, ((volatile const MoeResponse*) r)->seq);",
+         "wait_gave_up(d.wait_diag, 5u, s_need, maya::sycl_compat::glm::host_read(r->seq));"),
+        (5617, "((volatile const MoeResponse*) r)->ptr_mask", "maya::sycl_compat::glm::host_read(r->ptr_mask)"),
+        (5618, "((volatile const MoeResponse*) r)->ptr[tid]", "maya::sycl_compat::glm::host_read(r->ptr[tid])"),
+        (5619, "((volatile const MoeResponse*) r)->n_upd", "maya::sycl_compat::glm::host_read(r->n_upd)"),
+        (5621, "d.tab[((volatile const MoeResponse*) r)->upd_key[u]] = ((volatile const MoeResponse*) r)->upd_val[u];",
+         "d.tab[maya::sycl_compat::glm::host_read(r->upd_key[u])] = maya::sycl_compat::glm::host_read(r->upd_val[u]);"),
+        (5622, "((volatile const MoeResponse*) r)->cpu", "maya::sycl_compat::glm::host_read(r->cpu)"),
+        (5624, "((volatile const MoeResponse*) r)->cpu_part[e]", "maya::sycl_compat::glm::host_read(r->cpu_part[e])"),
+        (5632, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5633, "while (*(volatile unsigned int*) d.wait_seq == s_need) {",
+         "while (maya::sycl_compat::glm::device_written(*d.wait_seq) == s_need) { ++spins;"),
+        (5634, "if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 5u, s_need, 0u); break; }",
+         "if (spins > maya::sycl_compat::glm::wait_reads()) { wait_gave_up(d.wait_diag, 5u, s_need, 0u); break; }"),
+        (5643, "((volatile const MoeResponse*) d.resp)->seq == s_need",
+         "maya::sycl_compat::glm::host_read(((const MoeResponse*) d.resp)->seq) == s_need"),
+        (5644, "((volatile const MoeResponse*) d.resp)->stream_mask",
+         "maya::sycl_compat::glm::host_read(((const MoeResponse*) d.resp)->stream_mask)"),
+        # (the wait for the predicted experts' copies polls a flag of device memory that another queue's copy writes)
+        (8415, "if ((int) (*(volatile const unsigned int*) flag - n) >= 0) return;",
+         "if ((int) (maya::sycl_compat::glm::device_written(*flag) - n) >= 0) return;"),
         # (the launching thread waits for the host's answer, then the wait kernel starts - maya_glm_sycl.h, host_gate)
         # (... and, where the caller named the plan, copies the experts to fetch itself: host_gate_fetch)
         (8367, "moe_wait_kernel<<<",

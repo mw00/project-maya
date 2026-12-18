@@ -347,6 +347,13 @@ if(MAYA_ENABLE_SYCL)
     target_link_libraries(sycl_copy_stream_test PRIVATE glm_sycl_core)
     set_target_properties(sycl_copy_stream_test PROPERTIES CXX_STANDARD 20)
   endif()
+  # (what a running kernel sees of the host's stores and the host of the kernel's: the reads the engine's waits for
+  #  the host's answers stand on - built by name, as the engines are; tests/sycl_host_doorbell.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_host_doorbell.cpp")
+    add_executable(sycl_host_doorbell EXCLUDE_FROM_ALL tests/sycl_host_doorbell.cpp)
+    target_link_libraries(sycl_host_doorbell PRIVATE glm_sycl_base)
+    set_target_properties(sycl_host_doorbell PROPERTIES CXX_STANDARD 20)
+  endif()
   # (the RAM tier's pages held for the card and the processor lane, taken, read whole by the card and freed - built by
   #  name, as the engines are; tests/sycl_held_memory.cpp needs a GPU)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_held_memory.cpp")
