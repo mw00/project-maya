@@ -64,10 +64,40 @@ void pin_thread_to_cpu(std::thread & th, int cpu_id) {
 }
 }  // namespace
 
+std::vector<int> apply_cpu_lane_order(const std::vector<int> & allowed, const char * env_list) {
+    if (!env_list || !*env_list || allowed.empty()) { return allowed; }
+    std::set<int> allow_set(allowed.begin(), allowed.end());
+    std::set<int> used;
+    std::vector<int> out;
+    out.reserve(allowed.size());
+    const char * p = env_list;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') { ++p; }
+        if (!*p) { break; }
+        char * end = nullptr;
+        const long v = std::strtol(p, &end, 10);
+        if (end != p) {
+            const int cid = (int) v;
+            if (allow_set.count(cid) && used.insert(cid).second) {
+                out.push_back(cid);
+            }
+            p = end;
+        } else {
+            while (*p && *p != ',') { ++p; }
+        }
+    }
+    for (int cid : allowed) {
+        if (used.insert(cid).second) { out.push_back(cid); }
+    }
+    return out;
+}
+
 std::vector<std::vector<int>> numa_physical_cpus() {
     const int logical = (int) std::max(1u, std::thread::hardware_concurrency());
     const char * env_numa = std::getenv("MAYA_NC_NUMA");
     const bool force_single = (env_numa && (std::strcmp(env_numa, "0") == 0 || std::strcmp(env_numa, "off") == 0));
+    const char * env_spread = std::getenv("MAYA_NC_CPU_LANE_SPREAD");
+    const bool spread_l3 = !(env_spread && (std::strcmp(env_spread, "0") == 0 || std::strcmp(env_spread, "off") == 0));
 #if defined(__linux__)
     cpu_set_t aff;
     CPU_ZERO(&aff);
@@ -90,11 +120,45 @@ std::vector<std::vector<int>> numa_physical_cpus() {
         }
         by_node[node].push_back(c);
     }
+    auto interleave_l3 = [&](std::vector<int> & cpus) {
+        if (!spread_l3 || cpus.size() <= 2) { return; }
+        std::map<std::string, std::vector<int>> groups;
+        std::vector<std::string> group_order;
+        for (int c : cpus) {
+            std::string key;
+            std::ifstream fl3("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index3/shared_cpu_list");
+            if (fl3 && std::getline(fl3, key) && !key.empty()) {
+                // key is the L3 group cpulist (e.g. "0-7" or "0-3,16-19")
+            } else {
+                key = "default";
+            }
+            if (groups.find(key) == groups.end()) { group_order.push_back(key); }
+            groups[key].push_back(c);
+        }
+        if (groups.size() <= 1) { return; }
+        std::vector<int> interleaved;
+        interleaved.reserve(cpus.size());
+        size_t idx = 0;
+        bool more = true;
+        while (more) {
+            more = false;
+            for (const auto & k : group_order) {
+                const auto & v = groups[k];
+                if (idx < v.size()) {
+                    interleaved.push_back(v[idx]);
+                    more = true;
+                }
+            }
+            ++idx;
+        }
+        cpus.swap(interleaved);
+    };
     if (!by_node.empty()) {
+        for (auto & kv : by_node) { interleave_l3(kv.second); }
         if (force_single || by_node.size() == 1) {
             std::vector<int> all;
             for (auto & kv : by_node) { all.insert(all.end(), kv.second.begin(), kv.second.end()); }
-            return {std::move(all)};
+            return {apply_cpu_lane_order(all, std::getenv("MAYA_NC_CPU_LANE_CPUS"))};
         }
         std::vector<std::vector<int>> out;
         out.reserve(by_node.size());
@@ -168,17 +232,18 @@ std::vector<std::vector<int>> numa_physical_cpus() {
             if (force_single || out.size() == 1) {
                 std::vector<int> all;
                 for (auto & v : out) { all.insert(all.end(), v.begin(), v.end()); }
-                return {std::move(all)};
+                return {apply_cpu_lane_order(all, std::getenv("MAYA_NC_CPU_LANE_CPUS"))};
             }
             return out;
         }
     }
 #endif
     (void) force_single;
+    (void) spread_l3;
     std::vector<int> fallback;
     fallback.reserve((size_t) logical);
     for (int c = 0; c < logical; ++c) { fallback.push_back(c); }
-    return {std::move(fallback)};
+    return {apply_cpu_lane_order(fallback, std::getenv("MAYA_NC_CPU_LANE_CPUS"))};
 }
 
 int physical_core_count() {

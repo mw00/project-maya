@@ -32,6 +32,10 @@ const char * mxfp4_cpu_tier_report();
 // Returns true if the named tier ("scalar", "avx2", "avxvnni", "avx512", "avx512vnni") is runnable on this CPU.
 bool mxfp4_cpu_tier_supported(const char * tier_name);
 
+// Wave-balanced row-block sizing for small CPU-lane expert counts (from ds4_lane_wave.hpp):
+// minimizes ceil(ne * ceil(rows / r) / pool_threads) * r for r in [unit, max_r] (multiples of unit).
+int mxfp4_lane_wave_rows(int rows_per_node, int ne, int pool_threads, int unit, int max_r);
+
 // Measures real cold-RAM streaming MXFP4 expert throughput (GB/s) on the given worker pool(s) (~3-6 ms).
 double mxfp4_cpu_probe_gbps(thread_pool * const * pools, int n_pools, int L, int Fx);
 
