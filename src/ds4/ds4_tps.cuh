@@ -39,10 +39,9 @@ __device__ __forceinline__ unsigned long long take_clock() {
 #endif
 }
 
+// (AMD's __nanosleep is hip_compat's s_sleep; the Intel copy's, a no-op)
 __device__ __forceinline__ void take_nap() {
-#if defined(MAYA_USE_HIP)
-    __builtin_amdgcn_s_sleep(4);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(MAYA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700)
     __nanosleep(256);
 #endif
 }
