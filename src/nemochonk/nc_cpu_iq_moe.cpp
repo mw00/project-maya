@@ -590,120 +590,132 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     });
 
     // 2. Up projection + clamped_relu2 + INT8 re-quantization into scratch.hq.
-    //    For NH > 1 NUMA pools, each pool processes its own row shard [p*fx_loc, (p+1)*fx_loc) of every expert.
+    //    For NH > 1 NUMA pools, all pools run concurrently (start / help / wait) on disjoint row shards.
     const int fx_loc = Fx / n_pools;
     const int l_loc  = L / n_pools;
     const int up_row_tile = 256;  // whole 256-value super-blocks for clean down quantization
-
-    for (int p = 0; p < n_pools; ++p) {
+    const int up_tiles_per_exp = (fx_loc + up_row_tile - 1) / up_row_tile;
+    const int64_t up_total_jobs = (int64_t) n_uniq * (int64_t) up_tiles_per_exp;
+    auto run_up_pool = [&](int p, int64_t j0, int64_t j1) {
         const int r_base = p * fx_loc;
-        const int n_tiles_per_exp = (fx_loc + up_row_tile - 1) / up_row_tile;
-        const int64_t total_jobs = (int64_t) n_uniq * (int64_t) n_tiles_per_exp;
-        pools[p]->parallel_for(total_jobs, [&](int64_t j0, int64_t j1) {
-            std::vector<const uint8_t *> acts;
-            std::vector<float *> ys;
-            std::vector<float> tmp;
-            for (int64_t job = j0; job < j1; ++job) {
-                const int u  = scratch.exp_ord[(size_t) (job / n_tiles_per_exp)];
-                const int ti = (int) (job % n_tiles_per_exp);
-                const int lr0 = ti * up_row_tile;
-                const int lr1 = std::min(fx_loc, lr0 + up_row_tile);
-                const int nr  = lr1 - lr0;
-                const int p0  = exp_off[u];
-                const int p1  = exp_off[u + 1];
-                const int m   = p1 - p0;
-                if (m <= 0 || !up_ptrs[p][u]) { continue; }
-                acts.resize((size_t) m);
-                ys.resize((size_t) m);
-                tmp.resize((size_t) m * (size_t) nr);
-                for (int i = 0; i < m; ++i) {
-                    const int tok = pair_toks[p0 + i];
-                    acts[(size_t) i] = scratch.xq.data() + (size_t) tok * x_ab;
-                    ys[(size_t) i]   = tmp.data() + (size_t) i * (size_t) nr;
-                }
-                dispatch_rows(up_type, up_ptrs[p][u], up_rb, L, lr0, lr1, acts.data(), m, ys.data(), false);
-                for (int i = 0; i < m; ++i) {
-                    float * row_f = ys[(size_t) i];
-                    for (int r = 0; r < nr; ++r) { row_f[r] = clamped_relu2_f32(row_f[r]); }
-                    // Quantize this 256-row tile directly into its slice of scratch.hq[p0 + i].
-                    uint8_t * hbuf = scratch.hq.data() + (size_t) (p0 + i) * h_ab;
-                    const int gr0  = r_base + lr0;
-                    const int nb32 = nr >> 5;
-                    int8_t *  hq_dst = reinterpret_cast<int8_t *>(hbuf) + (size_t) gr0;
-                    float *   hd_dst = reinterpret_cast<float *>(hbuf + (size_t) Fx) + (size_t) (gr0 >> 5);
-                    int16_t * hs_dst = reinterpret_cast<int16_t *>(hbuf + (size_t) Fx + (size_t) (Fx >> 5) * sizeof(float)) + (size_t) (gr0 >> 4);
-                    uint8_t * nz_dst = hbuf + (size_t) Fx + (size_t) (Fx >> 5) * sizeof(float) + (size_t) (Fx >> 4) * sizeof(int16_t) + (size_t) (gr0 >> 8);
-                    const int n_sb = nr >> 8;
-                    std::memset(nz_dst, 0, (size_t) n_sb);
-                    for (int b = 0; b < nb32; ++b) {
-                        const float * xb = row_f + (size_t) b * 32u;
-                        float am = 0.0f;
-                        for (int j = 0; j < 32; ++j) {
-                            if (xb[j] > am) { am = xb[j]; }
+        std::vector<const uint8_t *> acts;
+        std::vector<float *> ys;
+        std::vector<float> tmp;
+        for (int64_t job = j0; job < j1; ++job) {
+            const int u  = scratch.exp_ord[(size_t) (job / up_tiles_per_exp)];
+            const int ti = (int) (job % up_tiles_per_exp);
+            const int lr0 = ti * up_row_tile;
+            const int lr1 = std::min(fx_loc, lr0 + up_row_tile);
+            const int nr  = lr1 - lr0;
+            const int p0  = exp_off[u];
+            const int p1  = exp_off[u + 1];
+            const int m   = p1 - p0;
+            if (m <= 0 || !up_ptrs[p][u]) { continue; }
+            acts.resize((size_t) m);
+            ys.resize((size_t) m);
+            tmp.resize((size_t) m * (size_t) nr);
+            for (int i = 0; i < m; ++i) {
+                const int tok = pair_toks[p0 + i];
+                acts[(size_t) i] = scratch.xq.data() + (size_t) tok * x_ab;
+                ys[(size_t) i]   = tmp.data() + (size_t) i * (size_t) nr;
+            }
+            dispatch_rows(up_type, up_ptrs[p][u], up_rb, L, lr0, lr1, acts.data(), m, ys.data(), false);
+            for (int i = 0; i < m; ++i) {
+                float * row_f = ys[(size_t) i];
+                for (int r = 0; r < nr; ++r) { row_f[r] = clamped_relu2_f32(row_f[r]); }
+                uint8_t * hbuf = scratch.hq.data() + (size_t) (p0 + i) * h_ab;
+                const int gr0  = r_base + lr0;
+                const int nb32 = nr >> 5;
+                int8_t *  hq_dst = reinterpret_cast<int8_t *>(hbuf) + (size_t) gr0;
+                float *   hd_dst = reinterpret_cast<float *>(hbuf + (size_t) Fx) + (size_t) (gr0 >> 5);
+                int16_t * hs_dst = reinterpret_cast<int16_t *>(hbuf + (size_t) Fx + (size_t) (Fx >> 5) * sizeof(float)) + (size_t) (gr0 >> 4);
+                uint8_t * nz_dst = hbuf + (size_t) Fx + (size_t) (Fx >> 5) * sizeof(float) + (size_t) (Fx >> 4) * sizeof(int16_t) + (size_t) (gr0 >> 8);
+                const int n_sb = nr >> 8;
+                std::memset(nz_dst, 0, (size_t) n_sb);
+                for (int b = 0; b < nb32; ++b) {
+                    const float * xb = row_f + (size_t) b * 32u;
+                    float am = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        if (xb[j] > am) { am = xb[j]; }
+                    }
+                    const float sc = am * (1.0f / 127.0f);
+                    hd_dst[b] = sc;
+                    int8_t * qb = hq_dst + (size_t) b * 32u;
+                    if (am > 0.0f) {
+                        nz_dst[b >> 3] = 1u;
+                        const float inv = 127.0f / am;
+                        int32_t s0 = 0, s1 = 0;
+                        for (int j = 0; j < 16; ++j) {
+                            int q0 = (int) std::lrintf(xb[j] * inv);
+                            int q1 = (int) std::lrintf(xb[16 + j] * inv);
+                            if (q0 > 127) { q0 = 127; }
+                            if (q1 > 127) { q1 = 127; }
+                            qb[j]      = (int8_t) q0;
+                            qb[16 + j] = (int8_t) q1;
+                            s0 += q0;
+                            s1 += q1;
                         }
-                        const float sc = am * (1.0f / 127.0f);
-                        hd_dst[b] = sc;
-                        int8_t * qb = hq_dst + (size_t) b * 32u;
-                        if (am > 0.0f) {
-                            nz_dst[b >> 3] = 1u;
-                            const float inv = 127.0f / am;
-                            int32_t s0 = 0, s1 = 0;
-                            for (int j = 0; j < 16; ++j) {
-                                int q0 = (int) std::lrintf(xb[j] * inv);
-                                int q1 = (int) std::lrintf(xb[16 + j] * inv);
-                                if (q0 > 127) { q0 = 127; }
-                                if (q1 > 127) { q1 = 127; }
-                                qb[j]      = (int8_t) q0;
-                                qb[16 + j] = (int8_t) q1;
-                                s0 += q0;
-                                s1 += q1;
-                            }
-                            hs_dst[2 * b]     = (int16_t) s0;
-                            hs_dst[2 * b + 1] = (int16_t) s1;
-                        } else {
-                            std::memset(qb, 0, 32);
-                            hs_dst[2 * b]     = 0;
-                            hs_dst[2 * b + 1] = 0;
-                        }
+                        hs_dst[2 * b]     = (int16_t) s0;
+                        hs_dst[2 * b + 1] = (int16_t) s1;
+                    } else {
+                        std::memset(qb, 0, 32);
+                        hs_dst[2 * b]     = 0;
+                        hs_dst[2 * b + 1] = 0;
                     }
                 }
             }
-        }, 1);
+        }
+    };
+    if (n_pools == 1) {
+        pools[0]->parallel_for(up_total_jobs, [&](int64_t j0, int64_t j1) { run_up_pool(0, j0, j1); }, 0);
+    } else {
+        for (int p = 0; p < n_pools; ++p) {
+            pools[p]->start(up_total_jobs, [&, p](int64_t j0, int64_t j1) { run_up_pool(p, j0, j1); }, 0);
+        }
+        pools[0]->help();
+        for (int p = 0; p < n_pools; ++p) { pools[p]->wait(); }
     }
 
-    // 3. Down projection: each pool computes its row shard [p*l_loc, (p+1)*l_loc) into scratch.slot_out.
+    // 3. Down projection: each pool computes its row shard [p*l_loc, (p+1)*l_loc) into scratch.slot_out concurrently.
     const int dn_row_tile = 64;
-    for (int p = 0; p < n_pools; ++p) {
+    const int dn_tiles_per_exp = (l_loc + dn_row_tile - 1) / dn_row_tile;
+    const int64_t dn_total_jobs = (int64_t) n_uniq * (int64_t) dn_tiles_per_exp;
+    auto run_dn_pool = [&](int p, int64_t j0, int64_t j1) {
         const int r_base = p * l_loc;
-        const int n_tiles_per_exp = (l_loc + dn_row_tile - 1) / dn_row_tile;
-        const int64_t total_jobs = (int64_t) n_uniq * (int64_t) n_tiles_per_exp;
-        pools[p]->parallel_for(total_jobs, [&](int64_t j0, int64_t j1) {
-            std::vector<const uint8_t *> acts;
-            std::vector<float *> ys;
-            for (int64_t job = j0; job < j1; ++job) {
-                const int u  = scratch.exp_ord[(size_t) (job / n_tiles_per_exp)];
-                const int ti = (int) (job % n_tiles_per_exp);
-                const int lr0 = ti * dn_row_tile;
-                const int lr1 = std::min(l_loc, lr0 + dn_row_tile);
-                const int nr  = lr1 - lr0;
-                const int p0  = exp_off[u];
-                const int p1  = exp_off[u + 1];
-                const int m   = p1 - p0;
-                if (m <= 0 || !dn_ptrs[p][u]) { continue; }
-                acts.resize((size_t) m);
-                ys.resize((size_t) m);
-                for (int i = 0; i < m; ++i) {
-                    acts[(size_t) i] = scratch.hq.data() + (size_t) (p0 + i) * h_ab;
-                    ys[(size_t) i]   = scratch.slot_out.data() + (size_t) (p0 + i) * (size_t) L + (size_t) (r_base + lr0);
-                }
-                dispatch_rows(dn_type, dn_ptrs[p][u], dn_rb, Fx, lr0, lr1, acts.data(), m, ys.data(), true);
-                for (int i = 0; i < m; ++i) {
-                    const float wt = pair_wts[p0 + i];
-                    float * dst_r  = ys[(size_t) i];
-                    for (int r = 0; r < nr; ++r) { dst_r[r] *= wt; }
-                }
+        std::vector<const uint8_t *> acts;
+        std::vector<float *> ys;
+        for (int64_t job = j0; job < j1; ++job) {
+            const int u  = scratch.exp_ord[(size_t) (job / dn_tiles_per_exp)];
+            const int ti = (int) (job % dn_tiles_per_exp);
+            const int lr0 = ti * dn_row_tile;
+            const int lr1 = std::min(l_loc, lr0 + dn_row_tile);
+            const int nr  = lr1 - lr0;
+            const int p0  = exp_off[u];
+            const int p1  = exp_off[u + 1];
+            const int m   = p1 - p0;
+            if (m <= 0 || !dn_ptrs[p][u]) { continue; }
+            acts.resize((size_t) m);
+            ys.resize((size_t) m);
+            for (int i = 0; i < m; ++i) {
+                acts[(size_t) i] = scratch.hq.data() + (size_t) (p0 + i) * h_ab;
+                ys[(size_t) i]   = scratch.slot_out.data() + (size_t) (p0 + i) * (size_t) L + (size_t) (r_base + lr0);
             }
-        }, 1);
+            dispatch_rows(dn_type, dn_ptrs[p][u], dn_rb, Fx, lr0, lr1, acts.data(), m, ys.data(), true);
+            for (int i = 0; i < m; ++i) {
+                const float wt = pair_wts[p0 + i];
+                float * dst_r  = ys[(size_t) i];
+                for (int r = 0; r < nr; ++r) { dst_r[r] *= wt; }
+            }
+        }
+    };
+    if (n_pools == 1) {
+        pools[0]->parallel_for(dn_total_jobs, [&](int64_t j0, int64_t j1) { run_dn_pool(0, j0, j1); }, 0);
+    } else {
+        for (int p = 0; p < n_pools; ++p) {
+            pools[p]->start(dn_total_jobs, [&, p](int64_t j0, int64_t j1) { run_dn_pool(p, j0, j1); }, 0);
+        }
+        pools[0]->help();
+        for (int p = 0; p < n_pools; ++p) { pools[p]->wait(); }
     }
 
     // 4. Deterministic per-token reduction into out_routed[T, L] (accumulates on top of zeroed out_routed).
