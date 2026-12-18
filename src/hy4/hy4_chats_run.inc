@@ -67,6 +67,9 @@
         CK(cudaMemcpyAsync(gp.nk, w.pos + 2 * Tc, sizeof(int) * w.T, cudaMemcpyHostToDevice, gp.s));
         return true;
     }
+    // (the Engram set of w's window: its chat's own, and that of the Rows in a slot.  kFaultEngram, tests: one for all)
+    int chat_eg(const ChatWin& w) const { return eg_set_of(chat_break == kFaultEngram ? 0 : w.chat); }
+    int rows_eg(int slot) const { return eg_set_of_rows(chat_break == kFaultEngram ? 0 : slot); }
     // Stage 0 of w: its sequence moved on (fwd_begin's), its rows on the host, the first GPU's layers, the state on its way
     // to the other GPU.  Back with all of it queued
     bool chat_stage0(ChatWin& w, std::string& err) {
@@ -95,7 +98,7 @@
         end = w.p0 + T;
         ga.late = {};
         ga.at = w.p0;
-        eg_wslot = sh[0].eg_slot = eg_set_of(w.chat);
+        eg_wslot = sh[0].eg_slot = chat_eg(w);
         sh[0].eg_want = 0;
         if (hot.on && !hot.quiet) sh[0].pend = &w.pend;
         if (!win_begin(w.ids.data(), T, w.p0, err, w.pos)) return false;
@@ -133,7 +136,7 @@
         chat_bind(1, w.chat);
         gb.late = {};
         gb.at = w.p0;
-        sh[1].eg_slot = eg_set_of(w.chat);
+        sh[1].eg_slot = chat_eg(w);
         sh[1].eg_want = 0;
         sh[1].pend = hot.on && !hot.quiet ? &w.pend : nullptr;
         if (chat_break == kFaultWindow && runner.broke++ == 4) {
@@ -160,7 +163,6 @@
     // w's window read: which rows are kept, j's answer longer by them.  The next window begins with j.tok at w.p0 + kept.
     // Host alone, and nothing of the engine's
     bool chat_accept(ChatWin& w, ChatJob& j, std::string& err) {
-        if (chat_hash) j.hash = rows_hash(w.logits, (size_t) g.n_vocab * (size_t) w.T, j.hash);
         ++j.rounds;
         j.offered += w.T - 1;
         int kept = 0;
@@ -169,6 +171,7 @@
             err = "chat " + std::to_string(w.chat) + ": the accept kept " + std::to_string(kept) + " of " + std::to_string(w.T);
             return false;
         }
+        if (chat_hash) j.hash = rows_hash(w.logits, (size_t) g.n_vocab * (size_t) kept, j.hash);
         j.kept += kept - 1;
         w.p0 += kept;
         if (w.p0 + 2 >= chat_ctx(w.chat)) j.ended = true;

@@ -29,7 +29,7 @@ namespace hy4 {
 enum ChatFault {
     kFaultCache = 1,       // layer 5's cache is not exchanged: two chats write into the first one's
     kFaultRowCounts = 2,   // a window starts with the row counts of whoever was there last
-    kFaultPicks = 3,       // stage 0 takes stage 1's place for HY4_HOT's picks away
+    kFaultPicks = 3,       // stage 0 takes stage 1's place for HY4_HOT's picks away (Rows: a request counts its window's first rows)
     kFaultStart = 4,       // the first run fails before it begins
     kFaultWindow = 5,      // the fifth window fails
     kFaultMove = 6,        // experts move while a window is between the two GPUs
@@ -37,6 +37,7 @@ enum ChatFault {
     kFaultPinned = 8,      // no pinned memory for the windows
     kFaultLoad = 9,        // the first load of a kept conversation stops half way
     kFaultRing = 11,       // the rows that dropped drafts wrote over are forgotten
+    kFaultEngram = 12,     // every window has one set of Engram rows (Rows too), the next window's lookups write over them
 };
 
 // ---- a chat's state (hy4_chats_state.inc) ----
@@ -128,7 +129,7 @@ struct ChatJob {
     std::function<int()> drafts;       // how many drafts the next window may have, n_draft at most (same thread)
     long long park_after = 0;          // (parks after so many rounds of this run; 0: no limit)
     // out
-    uint64_t hash = kRowsHash;         // (rows_hash of every window's logits)
+    uint64_t hash = kRowsHash;         // (rows_hash of the kept rows' logits: a position once, however the windows are cut)
     long long rounds = 0, offered = 0, kept = 0;
     bool ended = false;
     bool parked = false;               // (not at its end: tok is the token to go on with, its position the chat's end)

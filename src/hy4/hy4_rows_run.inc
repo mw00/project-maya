@@ -50,12 +50,13 @@
     // segment g0's rows of the slot's picks into its request's own (stage 1's thread, after the Rows' last layer)
     void rows_pick_seg(RowsBuf& b, const RowSeg& g0, WindowPicks& p) {
         const size_t nu = (size_t) g.n_used;
+        const size_t first = chat_break == kFaultPicks ? 0 : (size_t) g0.first;   // (tests: the first request's rows for all)
         p.pos = g0.pos;
         p.T = g0.rows;
         for (int il = 0; il < g.n_layer; ++il) {
             p.on[(size_t) il] = b.pend.on[(size_t) il];
             if (!p.on[(size_t) il]) continue;
-            const int* from = b.pend.pend.data() + ((size_t) il * W + (size_t) g0.first) * nu;
+            const int* from = b.pend.pend.data() + ((size_t) il * W + first) * nu;
             std::copy(from, from + (size_t) g0.rows * nu, p.pend.begin() + (size_t) il * W * nu);
         }
     }
@@ -139,7 +140,7 @@
         ga.late = {};
         ga.at = r.seg[0].pos;
         sh[0].pend = rows_hot() ? &b.pend : nullptr;   // (HY4_HOT: every row's routes, sliced a request each at the accept)
-        eg_wslot = sh[0].eg_slot = eg_set_of_rows(s);
+        eg_wslot = sh[0].eg_slot = rows_eg(s);
         sh[0].eg_want = 0;
         if (pk.eg.modules > 0) engram_window(r);
         if (!rows_begin(b, err) || !rows_pos(ga, b, err)) return false;
@@ -176,7 +177,7 @@
         if (r.n == 1) chat_bind(1, r.seg[0].place);
         gb.late = {};
         gb.at = r.seg[0].pos;
-        sh[1].eg_slot = eg_set_of_rows(s);
+        sh[1].eg_slot = rows_eg(s);
         sh[1].eg_want = 0;
         sh[1].pend = rows_hot() ? &b.pend : nullptr;
         if (!rows_pos(gb, b, err)) return false;
@@ -208,7 +209,6 @@
             const RowSeg& g0 = r.seg[i];
             ChatJob& j = jobs[(size_t) b.jobs[(size_t) i]];
             float* rows = b.logits + (size_t) g0.first * g.n_vocab;
-            if (chat_hash) j.hash = rows_hash(rows, (size_t) g.n_vocab * (size_t) g0.rows, j.hash);
             ++j.rounds;
             j.offered += g0.rows - 1;
             int kept = 0;
@@ -218,6 +218,7 @@
                       std::to_string(g0.rows);
                 return false;
             }
+            if (chat_hash) j.hash = rows_hash(rows, (size_t) g.n_vocab * (size_t) kept, j.hash);
             j.kept += kept - 1;
             if (rows_hot()) rows_pick_seg(b, g0, rr.jp[(size_t) b.jobs[(size_t) i]]);
             j.pos = g0.pos + kept;
@@ -275,7 +276,7 @@
         gp.late = {};
         gp.at = r.seg[0].pos;
         sh[0].pend = rows_hot() ? &b.pend : nullptr;   // (this thread's: shost() is sh[0])
-        eg_wslot = sh[0].eg_slot = sh[1].eg_slot = eg_set_of_rows(s);
+        eg_wslot = sh[0].eg_slot = sh[1].eg_slot = rows_eg(s);
         sh[0].eg_want = sh[1].eg_want = 0;
         if (pk.eg.modules > 0) engram_window(r);
         if (!rows_begin(b, err) || !rows_pos(gp, b, err)) return false;

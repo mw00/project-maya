@@ -10596,11 +10596,11 @@ struct Model::Impl {
         engram_look(e, t, p0 + t, eg_sets[set], [&](int64_t q) { return win && q >= p0 ? win[q - p0] : tokens[(size_t) q]; });
     }
     // The Engram rows of Rows (hy4_rows.hpp: segments of rows of several requests, each at a place and a position), row t
-    // of them into row t of set eg_set_of_rows(r.slot).  Each segment is read behind its own place's tokens: an n-gram
+    // of them into row t of set rows_eg(r.slot).  Each segment is read behind its own place's tokens: an n-gram
     // never reaches into the rows of the request in front of it.  Once a window, on stage 0's thread, before that stage
     // lets it go: the other stage looks nothing up.  Both stages' eg_slot is the set's number
     void engram_window(const Rows& r) {
-        const EgSet& to = eg_sets[eg_set_of_rows(r.slot)];
+        const EgSet& to = eg_sets[rows_eg(r.slot)];
         const bool ask = eg_willneed_on() && eg_table != nullptr;
         for (int pass = ask ? 0 : 1; pass < 2; ++pass)   // (every page asked for, then the rows)
             for (int i = 0; i < r.n; ++i) {

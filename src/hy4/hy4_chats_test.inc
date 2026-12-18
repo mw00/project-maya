@@ -82,8 +82,8 @@ int run_chats(hy4::Model& m, const std::string& spec, int gen, int n_draft, floa
             std::vector<int> win(1, a.tok);
             for (size_t i = 0; i < d.size() && conf[i] >= floor; ++i) win.push_back(d[i]);
             if (!m.forward(win.data(), (int) win.size(), a.pos, (int) win.size(), lg.data(), err)) return false;
-            if (hashed) a.hash = hy4::rows_hash(lg.data(), V * win.size(), a.hash);
-            for (size_t i = 0;; ++i) {
+            for (size_t i = 0;; ++i) {   // (a kept row each: rows of drafts not kept are not hashed, Rows may offer fewer)
+                if (hashed) a.hash = hy4::rows_hash(lg.data() + i * V, V, a.hash);
                 a.tok = argmax(lg.data() + i * V, (int) V);
                 a.out.push_back(a.tok);
                 ++a.pos;
