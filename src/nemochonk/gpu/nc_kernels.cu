@@ -1170,9 +1170,18 @@ __device__ __forceinline__ float q4k_item_i8(const uint8_t * b, int item, const 
         al = dot4(xl[w], (int) (qw[w] & 0x0f0f0f0fu), al);
         ah = dot4(xh[w], (int) ((qw[w] >> 4) & 0x0f0f0f0fu), ah);
     }
+    // the 12 scale bytes as 3 words (b + 4 is 4-aligned): q4k_sm's bytes
+    const uint32_t * s32 = (const uint32_t *) (b + 4);
+    const uint32_t w0 = s32[0], w1 = s32[1], w2 = s32[2];
+    auto sb = [&](int i) -> int { return (int) (((i < 4 ? w0 : i < 8 ? w1 : w2) >> (8 * (i & 3))) & 255u); };
     int scl, ml, sch, mh;
-    q4k_sm(b + 4, 2 * j, scl, ml);
-    q4k_sm(b + 4, 2 * j + 1, sch, mh);
+    {
+        const int a0 = 2 * j, a1 = 2 * j + 1;
+        if (a0 < 4) { scl = sb(a0) & 63; ml = sb(a0 + 4) & 63; }
+        else { scl = (sb(a0 + 4) & 15) | ((sb(a0 - 4) >> 6) << 4); ml = (sb(a0 + 4) >> 4) | ((sb(a0) >> 6) << 4); }
+        if (a1 < 4) { sch = sb(a1) & 63; mh = sb(a1 + 4) & 63; }
+        else { sch = (sb(a1 + 4) & 15) | ((sb(a1 - 4) >> 6) << 4); mh = (sb(a1 + 4) >> 4) | ((sb(a1) >> 6) << 4); }
+    }
     const float dl = xd[vl >> 5], dh = xd[vh >> 5];
     const float d = h2f(*(const uint16_t *) b), dm = h2f(*(const uint16_t *) (b + 2));
     return d * (scl * dl * (float) al + sch * dh * (float) ah) - dm * (ml * dl * (float) xs[vl >> 4] + mh * dh * (float) xs[vh >> 4]);
