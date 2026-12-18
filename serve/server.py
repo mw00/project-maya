@@ -6126,11 +6126,7 @@ class Service:
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
                             # the answer's text (measured: 46 turns of 11-23; an 8-char piece each)
                             text = ""
-<<<<<<< HEAD
-                            if (thinking or is_nc) and (end_think or parser.state == "content"):
-=======
-                            if (thinking or end_think) and (end_think or parser.state == "content"):
->>>>>>> dev/nc/user-path
+                            if (thinking or is_nc or end_think) and (end_think or parser.state == "content"):
                                 yield THINK_CLOSED, n      # (run(): a second close moves the text between, #1392)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:

@@ -2396,7 +2396,8 @@
     "branch:maya.py:qwen_places",
     "branch:maya.py:q4x_config_migrate",
     "branch:maya.py:mm3_own_dir",
-    "branch:maya.py:glm_draft_length_candidate"
+    "branch:maya.py:glm_draft_length_candidate",
+    "branch:maya.py:compile_engine_qwen4moe_cpu"
    ],
    "status": "n/a: another family's setup detail; maya-qwen4moe's setup is tools/qwen4moe_setup.py (3B)"
   },
@@ -2437,7 +2438,8 @@
     "branch:serve/models.py:context_range",
     "branch:serve/models.py:delete_plan",
     "branch:serve/models.py:runs_from",
-    "branch:serve/models.py:vision_files"
+    "branch:serve/models.py:vision_files",
+    "branch:serve/models.py:folder_size"
    ],
    "status": "done",
    "cuda": "n/a (server side)",
