@@ -148,6 +148,81 @@ void read_hparams(const q4::gguf_model_file & f, const std::string & path, hpara
 
 }  // namespace
 
+// The MTP block's GGUF: tools/nemochonk_mtp_gguf.py writes the mtp_* tensors of the original safetensors under
+// the trunk's names (mtp.<name>), the experts in the trunk's types. The block (Strata's run_mtp_batch, MIT,
+// github.com/RubenTorney/Strata e3ecf5e0): x = eh_proj([norm_e(embed(t)) ; norm_h(h)]); the shortcut MoE routes on
+// pre_exp_norm(x); res = x + attention(attn_norm(x)); res += routed + shared(ffn_norm(res)); out = output_norm(res).
+void model::load_mtp(const std::string & path) {
+    if (has_mtp()) {
+        throw error("the MTP head is loaded already");
+    }
+    f_mtp_ = q4::gguf_model_file::open(path);
+    const q4::gguf_model_file & f = *f_mtp_;
+    std::string arch;
+    if (!f.get("general.architecture", arch) || arch != "nemochonk-mtp") {
+        throw error(path + ": not a NemoChonk MTP GGUF (tools/nemochonk_mtp_gguf.py writes one)");
+    }
+    hparams & hp = hp_;
+    binder b(f, path);
+    const int64_t E = hp.n_embd, nq = (int64_t) hp.head_dim * hp.n_head, kv = hp.head_dim, ih = hp.idx_n_head,
+                  id = hp.idx_dim, d = hp.n_latent, ne = hp.n_expert;
+    const gguf_tensor * up = f.tensor("mtp.ffn_up_exps.weight");
+    if (!up) {
+        throw error(path + ": missing tensor mtp.ffn_up_exps.weight");
+    }
+    const int64_t ff = up->ne[1];
+    auto w = [&](const char * n, std::vector<int64_t> sh) { return b.get(std::string("mtp.") + n, std::move(sh)); };
+    mtp_norm_e_ = w("norm_e.weight", {E});
+    mtp_norm_h_ = w("norm_h.weight", {E});
+    mtp_eh_ = w("eh_proj.weight", {2 * E, E});
+    mtp_out_norm_ = w("output_norm.weight", {E});
+    layer l;
+    l.attn_norm = w("attn_norm.weight", {E});
+    l.wq = w("attn_q.weight", {E, nq});
+    l.wk = w("attn_k.weight", {E, kv});
+    l.wv = w("attn_v.weight", {E, kv});
+    l.wo = w("attn_output.weight", {nq, E});
+    l.idx_q_norm = w("indexer.q_norm.weight", {E});
+    l.idx_q_norm_b = w("indexer.q_norm.bias", {E});
+    l.idx_k_norm = w("indexer.k_norm.weight", {id});
+    l.idx_k_norm_b = w("indexer.k_norm.bias", {id});
+    l.idx_q_b = w("indexer.attn_q_b.weight", {E, id * ih});
+    l.idx_k = w("indexer.attn_k.weight", {E, id});
+    l.idx_proj = w("indexer.proj.weight", {E, ih});
+    l.ffn_norm = w("ffn_norm.weight", {E});
+    l.ffn_pre_exp_norm = w("ffn_pre_exp_norm.weight", {E});
+    l.gate_inp = w("ffn_gate_inp.weight", {E, ne});
+    l.exp_probs_b = w("exp_probs_b.bias", {ne});
+    l.latent_down = w("ffn_latent_down.weight", {E, d});
+    l.latent_up = w("ffn_latent_up.weight", {d, E});
+    l.routed_norm = w("ffn_routed_norm.weight", {d});
+    l.up_exps = w("ffn_up_exps.weight", {d, ff, ne});
+    l.down_exps = w("ffn_down_exps.weight", {ff, d, ne});
+    l.up_shexp = w("ffn_up_shexp.weight", {E, ff});
+    l.down_shexp = w("ffn_down_shexp.weight", {ff, E});
+    b.finish();
+    const gguf_tensor * tr = nullptr;
+    for (const layer & t : layers_) {
+        if (t.up_exps) {
+            tr = t.up_exps;
+            break;
+        }
+    }
+    if (tr && (tr->type != l.up_exps->type || tr->ne[1] != ff)) {
+        throw error(path + ": the MTP experts' type or width is not the trunk's (convert with --trunk)");
+    }
+    layers_.push_back(l);
+    hp.n_head_kv.push_back(1);
+    hp.n_ff.push_back(0);
+    hp.n_ff_exp.push_back((uint32_t) ff);
+    hp.n_mtp = 1;
+    expert_bytes_ += l.up_exps->nbytes + l.down_exps->nbytes;
+    for (const gguf_tensor & t : f.tensors()) {
+        dense_bytes_ += t.nbytes;
+    }
+    dense_bytes_ -= l.up_exps->nbytes + l.down_exps->nbytes;
+}
+
 std::unique_ptr<model> model::load(const std::string & path) {
     std::unique_ptr<model> m(new model());
     m->f_ = q4::gguf_model_file::open(path);

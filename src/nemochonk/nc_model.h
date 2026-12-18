@@ -49,6 +49,11 @@ struct hparams {
     bool     bias_on_logits = false;  // router_bias_space "logit" (else "score")
     float    relu_clamp = 16.0f;      // fixed by the specification
 
+    // the MTP block (model::load_mtp): layer n_layer of the per-layer arrays, an attention layer with a MoE FFN; the
+    // trunk's loops stop at n_layer, the expert cache and the K/V sets take n_all()
+    uint32_t n_mtp = 0;
+    uint32_t n_all() const { return n_layer + n_mtp; }
+
     bool     is_recr(uint32_t il) const { return n_head_kv[il] == 0; }
     bool     is_moe(uint32_t il) const { return n_ff_exp[il] > 0; }
     bool     has_ffn(uint32_t il) const { return n_ff[il] > 0 || n_ff_exp[il] > 0; }
@@ -87,13 +92,22 @@ class model {
     const gguf_tensor *        output_norm() const { return output_norm_; }
     const gguf_tensor *        hc_head_read() const { return hc_head_read_; }
     const q4::gguf_model_file & file() const { return *f_; }
+    // The MTP head from its own GGUF (tools/nemochonk_mtp_gguf.py): appended as layer n_layer (layers(), the
+    // hparams' per-layer arrays) with the block's own input norms, input projection and output norm. Throws.
+    void load_mtp(const std::string & path);
+    bool                has_mtp() const { return hp_.n_mtp > 0; }
+    const gguf_tensor * mtp_norm_e() const { return mtp_norm_e_; }
+    const gguf_tensor * mtp_norm_h() const { return mtp_norm_h_; }
+    const gguf_tensor * mtp_eh_proj() const { return mtp_eh_; }
+    const gguf_tensor * mtp_out_norm() const { return mtp_out_norm_; }
     std::vector<std::string>   files() const;
     // the bytes of the routed experts and of everything else
     uint64_t expert_bytes() const { return expert_bytes_; }
     uint64_t dense_bytes() const { return dense_bytes_; }
 
   private:
-    std::unique_ptr<q4::gguf_model_file> f_;
+    std::unique_ptr<q4::gguf_model_file> f_, f_mtp_;
+    const gguf_tensor *mtp_norm_e_ = nullptr, *mtp_norm_h_ = nullptr, *mtp_eh_ = nullptr, *mtp_out_norm_ = nullptr;
     hparams                              hp_;
     std::vector<layer>                   layers_;
     const gguf_tensor *tok_embd_ = nullptr, *output_ = nullptr, *output_norm_ = nullptr, *hc_head_read_ = nullptr;
