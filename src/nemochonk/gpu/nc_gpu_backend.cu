@@ -14844,7 +14844,14 @@ class cuda_backend final : public backend {
             }
         }
 #endif
+#if defined(MAYA_USE_SYCL)
+        // (Intel: tensor parallel's ring all-reduce has each card's kernel poll the others' flags while it runs, and a
+        //  SYCL kernel there does not see another card's writes meanwhile - measured on two Arc Pro B70s, TP=2 wrote
+        //  4 tokens from a first prompt after 264 s.  A layer split is the way there; MAYA_NC_TP=1 still asks for it)
+        const int tp_env = env_flag("MAYA_NC_TP") == 1 ? 1 : 0;
+#else
         const int tp_env = env_flag("MAYA_NC_TP");
+#endif
 
         // Mixed-GPU planning (discrete lead GPU(s) + unified-memory APU expert helper)
         mixed_plan_result mplan;
