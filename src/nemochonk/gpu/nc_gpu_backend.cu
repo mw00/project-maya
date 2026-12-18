@@ -18629,7 +18629,7 @@ class cuda_backend final : public backend {
 
     void launch_rmsnorm(const float * x, const float * w, float * y, int n, int T = 1, cudaStream_t st = 0) {
         if (T <= 0) { return; }
-        pdl_launch(rmsnorm_kernel, T, 256, 0, st, x, w, y, n, rms_eps_);
+        pdl_launch(rmsnorm_kernel, T, 256, 0, st, x, w, y, n, rms_eps_, static_cast<uint16_t *>(nullptr));
         NCCK(cudaGetLastError());
     }
     void launch_rmsnorm_bf16_gemm(Workspace & ws, const float * x, const float * nw, float * y_tmp,
@@ -18714,7 +18714,7 @@ class cuda_backend final : public backend {
         } else {
             wide_read_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st>>>(
                 w.streams, factors, out, (int) E_, (int) S_);
-            pdl_launch(rmsnorm_kernel, T, 256, 0, st, out, norm, out, (int) E_, rms_eps_);
+            pdl_launch(rmsnorm_kernel, T, 256, 0, st, out, norm, out, (int) E_, rms_eps_, bf16_out);
         }
         NCCK(cudaGetLastError());
     }
