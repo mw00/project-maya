@@ -24521,8 +24521,46 @@ class cuda_backend final : public backend {
                                  (l.up_table_d != nullptr) && (l.dn_table_d != nullptr) &&
                                  ((L_ % 256) == 0) && ((Fx_ % 256) == 0);
         if (vram_t1_pre) {
-            launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
-                                    w, w.ov_latent, w.ov_rids, w.ov_rwts, w.routed, T, st);
+            // Run the exact same DP4A grouped VRAM path for T==1..kVerifyWindow so plain (T==1) and
+            // MTP verify (T>=2) produce bit-identical results matching v1.2.28 while overlapping behind CPU MoE.
+            const int max_u = std::min<int>((int) n_exp_, n_pairs);
+            moe_group_kernel<<<1, 256, 0, st>>>(w.ov_rids, n_pairs, (int) n_exp_,
+                                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, l.up_table_d);
+            NCCK(cudaGetLastError());
+            quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
+                w.ov_latent, (int) L_, w.xq, w.xd, (int) L_);
+            NCCK(cudaGetLastError());
+            if (l.ffn_up_exps.type == T_MXFP4) {
+                moe_up_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) Fx_, 8), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.xq, w.xd, w.exp_up);
+                NCCK(cudaGetLastError());
+            } else {
+                iq_gpu_launch_moe_up_grouped_dp4a(
+                    l.ffn_up_exps.type, l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride,
+                    (int) L_, (int) Fx_, (int) k_, max_u,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                    w.xq, w.xd, w.exp_up, false, st);
+            }
+            quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_pairs, 1u), 256, 0, st>>>(
+                w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, w.ov_rids, l.up_table_d);
+            NCCK(cudaGetLastError());
+            if (l.ffn_down_exps.type == T_MXFP4) {
+                moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, 8), (unsigned) max_u, 1u), 256, 0, st>>>(
+                    l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.ov_rwts,
+                    w.xq, w.xd, w.buf_a);
+                NCCK(cudaGetLastError());
+            } else {
+                iq_gpu_launch_moe_down_grouped_dp4a(
+                    l.ffn_down_exps.type, l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride,
+                    (int) Fx_, (int) L_, max_u,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                    w.ov_rwts, w.xq, w.xd, w.buf_a, false, st);
+            }
+            moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
+                w.buf_a, w.routed, (int) L_, (int) k_, w.ov_rids, l.up_table_d);
+            NCCK(cudaGetLastError());
         }
 #else
         constexpr bool vram_t1_pre = false;
@@ -24613,6 +24651,31 @@ class cuda_backend final : public backend {
                     }
                     if (!seen && n_gpu_u < 64) { sp_gpu_eids[n_gpu_u++] = eid; }
                     ++g_tot;
+                }
+            }
+            // Keep moe_ram_eids_ in ascending eid order (matching dense scan) so CPU FP32 reduction order
+            // is identical across T==1 and MTP verify batches.
+            const int n_ram = (int) moe_ram_eids_.size();
+            if (n_ram > 1) {
+                int32_t order[64];
+                int32_t inv_ord[64];
+                for (int j = 0; j < n_ram; ++j) { order[j] = j; }
+                std::sort(order, order + n_ram, [&](int a, int b) {
+                    return moe_ram_eids_[(size_t) a] < moe_ram_eids_[(size_t) b];
+                });
+                int32_t tmp_eids[64];
+                int32_t tmp_cnt[64];
+                for (int j = 0; j < n_ram; ++j) {
+                    tmp_eids[j]       = moe_ram_eids_[(size_t) order[j]];
+                    tmp_cnt[j]        = sp_cpu_cnt[order[j]];
+                    inv_ord[order[j]] = j;
+                }
+                for (int j = 0; j < n_ram; ++j) {
+                    moe_ram_eids_[(size_t) j] = tmp_eids[j];
+                    sp_cpu_cnt[j]             = tmp_cnt[j];
+                }
+                for (int p = 0; p < n_pairs; ++p) {
+                    if (sp_cpu_slot[p] >= 0) { sp_cpu_slot[p] = inv_ord[sp_cpu_slot[p]]; }
                 }
             }
         } else {
