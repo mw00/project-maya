@@ -72,6 +72,29 @@
 #include <windows.h>
 #endif
 
+#include <atomic>
+// MAYA_GLM_CPU_LANE_CONTEND (opt-in; unset = off): the prompt plan's view of the four cards sharing the CPU lane pool.
+//   auto       the plan's cost of an expert is multiplied by 1 + STEP x (the other cards' lanes running right now),
+//              STEP = MAYA_GLM_CPU_LANE_CONTEND_STEP (default 0.6): the calibration timed one card alone;
+//   <f> >= 1   the host aims to end 1/f of the way to the copies' end (kappa's target slack): a late host costs the GPUs a
+//              wait, an early one only a copy more.
+namespace {
+std::atomic<int> g_lane_active{0};
+struct LaneActive { LaneActive() { g_lane_active.fetch_add(1); } ~LaneActive() { g_lane_active.fetch_sub(1); } };
+struct LaneContend {
+    bool on = false, autom = false;
+    double step = 0.6, slack = 1.0;
+    LaneContend() {
+        const char* v = getenv("MAYA_GLM_CPU_LANE_CONTEND");
+        if (v == nullptr || !*v) return;
+        on = true;
+        if (std::string(v) == "auto") autom = true; else slack = std::max(1.0, std::atof(v));
+        if (const char* st = getenv("MAYA_GLM_CPU_LANE_CONTEND_STEP")) step = std::atof(st);
+    }
+};
+const LaneContend& lane_contend() { static const LaneContend c; return c; }
+}  // namespace
+
 namespace maya::core {
 
 namespace gb = maya::kernels::glmb;
@@ -3144,6 +3167,27 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         S->row_ms = row0;
         S->row_set = true;
     }
+    // MAYA_GLM_PREFILL_LANE_PRIO=<p0,p1,...>: this part's priority on the shared CPU pool while its chunk runs (higher
+    // first; the pool serves the open batch of the highest priority a job at a time, ties to the lower slot).  Unset:
+    // every part 0 as before (opt-in lane experiment, no measured gain)
+    static const std::vector<int> lane_prio = [] {
+        std::vector<int> v;
+        if (const char* e = getenv("MAYA_GLM_PREFILL_LANE_PRIO")) {
+            for (const char* c = e; *c;) {
+                char* end = nullptr;
+                v.push_back((int) std::strtol(c, &end, 10));
+                c = end != c && *end == ',' ? end + 1 : end != c ? end : c + 1;
+            }
+        }
+        return v;
+    }();
+    if (!lane_prio.empty()) {
+        const int p = (size_t) part_ < lane_prio.size() ? lane_prio[(size_t) part_] : 0;
+        glmfast::Workers::set_thread_prio(p);
+        static std::atomic<unsigned> said{0};
+        if ((said.fetch_or(1u << (part_ & 31)) & (1u << (part_ & 31))) == 0)
+            std::fprintf(stderr, "glm prefill: CUDA%d part %d takes the CPU pool at priority %d (MAYA_GLM_PREFILL_LANE_PRIO)\n", dev_, part_, p);
+    }
     // An EXL3 pack's helper layers: every n-th (il % n == phase) streams its experts to this GPU instead of the helper
     // computing them - the copy runs while the helper works on the layer before, so both links work at once (Radeon
     // 8065S + V100, GLM-5.3-Flash EXL3 3.05: 2K prompts 128 tok/s all on the helper, 136 every 4th streamed, 149 every
@@ -4234,7 +4278,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 int cpu_rows_taken = 0;
                 for (size_t i : ram_i) {
                     // (EXL3 processes rows concurrently from trellis weights in 1.0x single-expert fixed overhead; non-EXL3 ~2.0x)
-                    const double c = (rep ? 1.0 : S->kappa) * (cpu_base * F->cpu_c_ms + row_ms * S->h_counts[staged[i].e]);
+                    double c = (rep ? 1.0 : S->kappa) * (cpu_base * F->cpu_c_ms + row_ms * S->h_counts[staged[i].e]);
+                    if (lane_contend().autom && !rep) c *= 1.0 + lane_contend().step * (double) g_lane_active.load();
                     if (t_cpu + c > t_pcie - p_ms && !glmpf::lane_first(g, S->h_counts[staged[i].e], p_ms, cpu_base * F->cpu_c_ms, row_ms)) break;   // glm-dsa B14.7
                     if (cpu_rows_taken + S->h_counts[staged[i].e] > cpu_cap) break;
                     cpu_rows_taken += S->h_counts[staged[i].e];
@@ -5181,6 +5226,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (cpu_nrows == 0) prestage(next_moe(il + 1));
         if (cpu_nrows > 0) {
             namespace kc = maya::kernels::cpu;
+            const LaneActive lane_active_guard;   // (MAYA_GLM_CPU_LANE_CONTEND: this card's lane is running)
             auto tc = std::chrono::steady_clock::now();
             const auto& nf = F->cpu_fmt[(size_t) il];
             constexpr size_t kA = kc::kNativeActBytes, kH = kc::kNativeHBytes;
@@ -5360,7 +5406,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 cudaEventSynchronize(S->ev_c1);
                 float pc = 0.0f;
                 if (cudaEventElapsedTime(&pc, S->ev_c0, S->ev_c1) == cudaSuccess && pc > 1.0f && dl > 1.0)
-                    S->kappa = std::min(4.0, std::max(0.25, S->kappa * std::min(1.25, std::max(0.8, std::sqrt(dl / pc)))));
+                    S->kappa = std::min(4.0, std::max(0.25, S->kappa * std::min(1.25, std::max(0.8, std::sqrt(dl * lane_contend().slack / pc)))));
             }
             // the prestage count: the copy stream idle before the plan (the copies landed early) -> as many more as
             // that time moves; every other expert on the CPU and it still done before the copies -> fewer by the
