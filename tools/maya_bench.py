@@ -60,9 +60,30 @@ def fmt_stats(s, digits=1) -> str:
     return f"{m:.{digits}f} ({lo:.{digits}f}-{hi:.{digits}f})"
 
 
-def gen_line(n_new: int, ids, multi: bool) -> str:
-    """The GEN line: an engine that runs several conversations (READY ... multi=<n>) takes a request with its id."""
-    return f"GEN {n_new} temperature=0{' rid=0' if multi else ''} " + ",".join(map(str, ids)) + "\n"
+# --bench measures cold prompts and must never read back or overwrite a user's kept conversation slots on disk
+# (#1713: MAYA_Q4_SLOT_KEEP=1 took back the previous bench's prompts; the same applies to ds4, GLM and Hy4).
+COLD_ENV = {
+    "MAYA_Q4_SLOT_KEEP": "0",
+    "MAYA_Q4_NO_REUSE": "1",
+    "MAYA_DS4_SLOT_KEEP": "0",
+    "MAYA_GLM_SLOT_KEEP": "0",
+    "MAYA_GLM_SLOTS": "0",
+    "MAYA_GLM_NO_REUSE": "1",
+    "MAYA_HY4_SLOT_KEEP": "0",
+}
+
+
+def cold_env(env: dict | None) -> dict:
+    """An engine environment for --bench: the caller's environment with persistent slot caches and prefix reuse off."""
+    out = dict(os.environ if env is None else env)
+    out.update(COLD_ENV)
+    return out
+
+
+def gen_line(n_new: int, ids, multi: bool, cold: bool = True) -> str:
+    """The GEN line: greedy, cold (no prompt/slot reuse unless cold=False), and rid=0 for a multi-conversation engine."""
+    return (f"GEN {n_new} temperature=0{' cold=1' if cold else ''}{' rid=0' if multi else ''} "
+            + ",".join(map(str, ids)) + "\n")
 
 
 def reply_fields(line: str, multi: bool):
@@ -482,9 +503,9 @@ class Session:
             self.log.flush()
         self.load_s = time.time() - self.t0
 
-    def gen(self, ids, n_new):
+    def gen(self, ids, n_new, cold: bool = True):
         """(DONE fields as a dict, the answer's tokens); raises on ERR."""
-        self.p.stdin.write(gen_line(n_new, ids, self.multi))
+        self.p.stdin.write(gen_line(n_new, ids, self.multi, cold=cold))
         self.p.stdin.flush()
         toks = []
         while True:
@@ -677,7 +698,8 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
             d, tk = s.gen(ids, decode_tokens)
             answers.append(d)
             toks[f"decode {i + 1}"] = tk
-            say(f"  {label}decode  {decode_speed(d):6.1f} tokens/s  ({d['produced']} tokens)")
+            reused_note = f", {d['reused']} prompt reused" if d["reused"] else ""
+            say(f"  {label}decode  {decode_speed(d):6.1f} tokens/s  ({d['produced']} tokens{reused_note})")
         ph["decode"] = time.time() - t
         t = time.time()
         reads, reused = {n: [] for n in prompts}, 0
@@ -687,7 +709,9 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
                 reads[n].append(prompt_speed(d))
                 reused += d["reused"]
                 toks[f"prompt {n // 1024}K #{k + 1}"] = tk
-                say(f"  {label}prompt  {reads[n][-1]:6.0f} tokens/s  ({n} tokens)")
+                read = d["prompt"] - d["reused"]
+                note = f"{read} read, {d['reused']} reused of {n} tokens" if d["reused"] else f"{n} tokens"
+                say(f"  {label}prompt  {reads[n][-1]:6.0f} tokens/s  ({note})")
         ph["prompts"] = time.time() - t
         lines = s.lines
     finally:

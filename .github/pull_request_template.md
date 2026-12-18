@@ -21,3 +21,7 @@
 - [ ] Builds on the platform I tested
 - [ ] The tests I touched pass
 - [ ] Docs updated where a setting or behaviour changed
+
+## Qwen4 and Mistral 5 Nano engine contributions
+
+Opening or updating a pull request that changes either engine’s [licensed paths](https://github.com/mw00/project-maya/blob/main/LICENSES.md) means you agree to the engine contribution terms in [CONTRIBUTING.md](https://github.com/mw00/project-maya/blob/main/CONTRIBUTING.md#qwen4-engine-contributions).

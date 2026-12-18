@@ -1,0 +1,149 @@
+{
+  "about": "Project Maya - qwen4moe: the importance-matrix quantizations of the tiny test model q4tiny-wide (tests/qwen4moe/tiny_manifest.json); tools/qwen4/make_iquant_fixtures.sh writes them and this file, and its --check compares the sha256 values",
+  "specification": "llama.cpp PR #33626 (commit c1ba741d)",
+  "generator": "tools/qwen4/make_iquant_fixtures.sh",
+  "llama_cpp_commit": "c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06",
+  "source": {
+    "file": "q4tiny-wide.gguf",
+    "sha256": "88756342cabc99ff00941e24614b97d174d0f2c4aee7ac520e203385283d99a7"
+  },
+  "files": [
+    {
+      "file": "q4tiny-wide-imatrix.txt",
+      "sha256": "1d271a476d3f3d49cfe2d54e30c351fe6b54dbe7572ea005584c65c2eab7df7e",
+      "size": 2922
+    },
+    {
+      "file": "q4tiny-wide.imatrix.gguf",
+      "sha256": "029a7665e15960b2125db8d6d22887e4426d5cb65f03e9ff414a254fc16c6449",
+      "size": 329600
+    },
+    {
+      "file": "q4tiny-wide-IQ1_S.gguf",
+      "sha256": "fed7f797ccafee5fa9a0c777035a1ca03c488ab6cbad786703e49c81e9d3b02d",
+      "size": 3295712,
+      "quantize_type": "IQ1_S",
+      "tensor_types": {
+        "F32": 52,
+        "IQ1_S": 62,
+        "IQ2_XXS": 2,
+        "Q2_K": 2,
+        "Q4_K": 8,
+        "Q5_K": 1,
+        "Q8_0": 2
+      },
+      "file_type": 24
+    },
+    {
+      "file": "q4tiny-wide-IQ1_M.gguf",
+      "sha256": "0f9a298a9d6ee3861025595bf6109a22f515897479b28378384b338e76553e0b",
+      "size": 3489344,
+      "quantize_type": "IQ1_M",
+      "tensor_types": {
+        "F32": 52,
+        "IQ1_M": 62,
+        "IQ2_XXS": 2,
+        "Q2_K": 2,
+        "Q4_K": 8,
+        "Q5_K": 1,
+        "Q8_0": 2
+      },
+      "file_type": 31
+    },
+    {
+      "file": "q4tiny-wide-IQ2_XXS.gguf",
+      "sha256": "3d054a0e8d7c146f39db84463edced1726505a274d5d5ccb443b7e8b02c7d84e",
+      "size": 3812832,
+      "quantize_type": "IQ2_XXS",
+      "tensor_types": {
+        "F32": 52,
+        "IQ2_XXS": 64,
+        "Q2_K": 2,
+        "Q4_K": 8,
+        "Q5_K": 1,
+        "Q8_0": 2
+      },
+      "file_type": 19
+    },
+    {
+      "file": "q4tiny-wide-IQ2_XS.gguf",
+      "sha256": "a51d015683c02c9706d51a8d17668ffa800af2bd8863bb0cdf2596d0f4298a93",
+      "size": 4075488,
+      "quantize_type": "IQ2_XS",
+      "tensor_types": {
+        "F32": 52,
+        "IQ2_XS": 64,
+        "Q2_K": 2,
+        "Q4_K": 8,
+        "Q5_K": 1,
+        "Q8_0": 2
+      },
+      "file_type": 20
+    },
+    {
+      "file": "q4tiny-wide-IQ2_S.gguf",
+      "sha256": "b3258a7744527439fe1868bcfd5ac49e840c955ca767bbe49fdc754c7da10651",
+      "size": 4395648,
+      "quantize_type": "IQ2_M",
+      "tensor_types": {
+        "F32": 52,
+        "IQ2_S": 62,
+        "IQ3_S": 4,
+        "Q4_K": 8,
+        "Q5_K": 1,
+        "Q8_0": 2
+      },
+      "file_type": 29
+    },
+    {
+      "file": "q4tiny-wide-IQ3_XXS.gguf",
+      "sha256": "30526558e96b6b17292ee4138127069ff6f7d144bf5f14c42406ca795fa5e9f5",
+      "size": 4774528,
+      "quantize_type": "IQ3_XXS",
+      "tensor_types": {
+        "F32": 52,
+        "IQ2_S": 4,
+        "IQ3_S": 4,
+        "IQ3_XXS": 63,
+        "Q4_K": 3,
+        "Q5_K": 1,
+        "Q8_0": 2
+      },
+      "file_type": 23
+    },
+    {
+      "file": "q4tiny-wide-IQ3_S.gguf",
+      "sha256": "f50d2761def2dae1b5837dde1b731c8de73262bb03f44db05049e370ca82487f",
+      "size": 5235168,
+      "quantize_type": "IQ3_S",
+      "tensor_types": {
+        "F32": 52,
+        "IQ3_S": 71,
+        "Q4_K": 3,
+        "Q6_K": 1,
+        "Q8_0": 2
+      },
+      "file_type": 26
+    },
+    {
+      "file": "q4tiny-wide-UD-mix.gguf",
+      "sha256": "397cd1ab458026540bfa0a2f64261ac71d6e86abc40c10da0c2581bbbe7dc16c",
+      "size": 7276416,
+      "quantize_type": "IQ2_M",
+      "recipe": "IQ2_M base; the per-role types of UD-IQ2_M (see tools/qwen4/make_iquant_fixtures.sh)",
+      "tensor_types": {
+        "BF16": 2,
+        "F32": 52,
+        "IQ2_S": 2,
+        "IQ3_S": 3,
+        "IQ3_XXS": 7,
+        "IQ4_NL": 2,
+        "Q4_K": 20,
+        "Q5_K": 13,
+        "Q6_K": 11,
+        "Q8_0": 17
+      },
+      "file_type": 29
+    }
+  ]
+}

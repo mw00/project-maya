@@ -18,6 +18,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <new>
 
 namespace maya::ds4 {
 namespace {
@@ -223,7 +224,15 @@ void VisionTower::release() {
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (st_) cudaStreamDestroy((cudaStream_t) st_);
     if (cs_) cudaStreamDestroy((cudaStream_t) cs_);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    for (void*& stage : host_stage_) {
+        if (stage) cudaFreeHost(stage);
+        stage = nullptr;
+    }
+    delete[] host_;
+#else
     if (host_) cudaFreeHost(host_);
+#endif
     if (pre_host_) cudaFreeHost(pre_host_);
     cudaSetDevice(cur);
     blas_ = st_ = cs_ = nullptr;
@@ -288,16 +297,25 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
             return false;
         }
     }
-    // the streamed weights, pinned
+    // the streamed weights
     block_n_ = (size_t) 3 * D * D + (size_t) D * D + (size_t) 2 * I * D + (size_t) D * I;
     al1_off_ = block_n_ * g.layers;
     al2_off_ = al1_off_ + (size_t) g.out * D * M * M;
     const size_t host_n = al2_off_ + (size_t) g.out * g.out;
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    // Keep the weight store out of KFD's registered host mappings. Only the two pieces in flight need to be pinned.
+    host_ = new (std::nothrow) uint16_t[host_n];
+    if (host_ == nullptr) {
+        err = "vision: allocating " + std::to_string((host_n * 2) >> 20) + " MiB for host weights failed";
+        return false;
+    }
+#else
     if (cudaHostAlloc((void**) &host_, host_n * 2, cudaHostAllocDefault) != cudaSuccess) {
         host_ = nullptr;
         err = "vision: pinning " + std::to_string((host_n * 2) >> 20) + " MiB of host memory failed";
         return false;
     }
+#endif
     std::vector<int64_t> s;
     for (int l = 0; l < g.layers; ++l) {
         const std::string B = "vision.blocks." + std::to_string(l) + ".";
@@ -465,6 +483,20 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     cudaSetDevice(dev_);
     cublasHandle_t h = (cublasHandle_t) blas_;
     cudaStream_t s = (cudaStream_t) st_, cs = (cudaStream_t) cs_;
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    if (host_stage_[0] == nullptr) {
+        void *first = nullptr, *second = nullptr;
+        VK(cudaHostAlloc(&first, slot_n_ * sizeof(uint16_t), cudaHostAllocDefault));
+        const auto status = cudaHostAlloc(&second, slot_n_ * sizeof(uint16_t), cudaHostAllocDefault);
+        if (status != cudaSuccess) {
+            cudaFreeHost(first);
+            err = std::string("vision: allocating the second host staging buffer: ") + cudaGetErrorString(status);
+            return false;
+        }
+        host_stage_[0] = first;
+        host_stage_[1] = second;
+    }
+#endif
     // the room laid out (load's lay_), the small weights copied in ahead of every kernel on s, cuBLAS's workspace
     auto at = [room](size_t o) { return room + o; };
     pe_w_ = (uint16_t*) at(lay_.pe_w), pe_b_ = (uint16_t*) at(lay_.pe_b), norm_ = (uint16_t*) at(lay_.norm);
@@ -496,7 +528,16 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     auto fetch = [&](size_t i) -> bool {
         const int k = (int) (i % 2);
         VK(cudaStreamWaitEvent(cs, (cudaEvent_t) used_[k], 0));
-        VK(cudaMemcpyAsync(slot_[k], pcs[i].host, pcs[i].n * 2, cudaMemcpyHostToDevice, cs));
+        const void* src = pcs[i].host;
+        const size_t bytes = pcs[i].n * sizeof(uint16_t);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+        // The host can refill once the prior copy finishes. The device slot still waits for its computation above.
+        // encode() drains both streams on return, so the first use of either slot needs no host wait.
+        if (i >= 2) VK(cudaEventSynchronize((cudaEvent_t) copied_[k]));
+        std::memcpy(host_stage_[k], src, bytes);
+        src = host_stage_[k];
+#endif
+        VK(cudaMemcpyAsync(slot_[k], src, bytes, cudaMemcpyHostToDevice, cs));
         VK(cudaEventRecord((cudaEvent_t) copied_[k], cs));
         return true;
     };

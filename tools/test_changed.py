@@ -96,6 +96,31 @@ class RealTree(unittest.TestCase):
         self.assertEqual(C.classify("data/expert-profile-ik2mini.bin", b)[0], ["Inkling"])
         self.assertEqual(C.classify("tools/calibrate_mm3_prefill.py", b)[0], ["MiniMax"])
 
+    def test_qwen4_is_its_own_model(self):
+        """Qwen4-35B-A3B (maya-qwen4moe) is not Qwen3.8 / CYBER-FROST (the `maya` engine): a word starting with
+        qwen4moe or qwen4 names Qwen4 alone; qwen4exp (the architecture both have) stays Qwen's."""
+        b = built()
+        self.assertEqual(C.classify("src/qwen4moe/x.cpp", b), (["Qwen4"], "engine", ["maya-qwen4moe"]))
+        self.assertEqual(C.classify("src/qwen4moe/gpu/q4_moe.cu", b), (["Qwen4"], "engine", ["maya-qwen4moe"]))
+        for p, kind in (("serve/qwen4moe_vision.py", "python"), ("serve/qwen4_tokenizer.py", "python"),
+                        ("tools/qwen4/pack.py", "python"), ("tools/qwen4moe_detect.py", "python"),
+                        ("data/expert-profile-qwen4moe.bin", "data")):
+            self.assertEqual(C.classify(p, b), (["Qwen4"], kind, []), p)
+        # (a cmake file can change any engine's build: all of them, maya-qwen4moe now among the builds)
+        self.assertEqual(C.classify("cmake/qwen4moe.cmake", b), (list(C.MODELS), "all", list(C.ENGINES)))
+        self.assertIn("maya-qwen4moe", C.classify("cmake/qwen4moe.cmake", b)[2])
+        # qwen4exp: Qwen3.8-Flash-Next's architecture too, run by the `maya` engine - Qwen, never Qwen4
+        self.assertEqual(C.classify("tools/qwen4exp_probe.py", b)[0], ["Qwen"])
+        self.assertEqual(C.classify("src/newdir/qwen4exp_rows.cpp", b), (["GLM", "Qwen"], "engine", ["maya"]))
+        self.assertEqual(C.classify("tools/qwen4next_bench.py", b)[0], ["Qwen"])   # (the legacy path's own name)
+        # Qwen3.8's own files stay Qwen's alone
+        for p in ("tools/qwen/download_unsloth.json", "data/expert-profile-qwen.bin", "serve/web/logo-qwen.svg"):
+            self.assertEqual(C.classify(p, b)[0], ["Qwen"], p)
+        self.assertEqual(C.named_models("tools/qwen4/qwen_names.py"), ["Qwen4", "Qwen"])   # (two words, two models)
+        self.assertEqual(C.classify("serve/test_qwen4moe_contract.py", b)[:2], ([], "test"))
+        self.assertEqual(C.classify("tests/qwen4moe/test_serve.cpp", b)[:2], ([], "test"))
+        self.assertEqual(C.classify("docs/qwen4moe/SPEC.md", b)[:2], ([], "none"))
+
     def test_tests_docs_and_ci_touch_no_model(self):
         b = built()
         for p, kind in (("tests/ds4_pcie_test.cpp", "test"), ("tools/test_bench.py", "test"),
@@ -109,7 +134,7 @@ class Plan(unittest.TestCase):
     def test_one_engine_change(self):
         pl = C.plan(["src/ik2/ik2_main.cu", "docs/INKLING2.md", "tests/ds4_pcie_test.cpp"], built())
         self.assertEqual(list(pl["full"]), ["Inkling"])
-        self.assertEqual(pl["smoke"], ["GLM", "Qwen", "DeepSeek", "MiniMax", "Hy4"])
+        self.assertEqual(pl["smoke"], ["GLM", "Qwen", "DeepSeek", "MiniMax", "Hy4", "Qwen4"])
         self.assertEqual(pl["builds"], ["maya-ik2"])
         self.assertEqual(pl["cpp_tests"], ["tests/ds4_pcie_test.cpp"])
         self.assertTrue(any("--bench-text-ref" in n for n in pl["notes"]))
@@ -129,6 +154,13 @@ class Plan(unittest.TestCase):
         pl = C.plan(["serve/server.py"], built())
         self.assertEqual(list(pl["full"]), list(C.MODELS))
         self.assertEqual(pl["builds"], [])
+
+    def test_a_qwen4_change_leaves_qwen38_at_smoke(self):
+        pl = C.plan(["src/qwen4moe/q4_main.cpp", "serve/qwen4moe_chat.py", "tools/qwen4/pack.py"], built())
+        self.assertEqual(list(pl["full"]), ["Qwen4"])
+        self.assertEqual(pl["builds"], ["maya-qwen4moe"])
+        self.assertIn("Qwen", pl["smoke"])
+        self.assertIn("FULL   Qwen4     (maya-qwen4moe): ", "\n".join(C.plan_text(pl, "v1.1.94")))
 
 
 if __name__ == "__main__":

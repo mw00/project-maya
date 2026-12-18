@@ -16,6 +16,12 @@ from pathlib import Path
 
 NAME = re.compile(r"\b(cuda[A-Z]\w*|cublas[A-Z]\w*|CUBLAS_[A-Z0-9_]+|CUDA_R_\w+)\b")
 SOURCES = ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")
+CUDA_ONLY_FILES = frozenset({
+    "src/qwen4moe/gpu/q4g_p4.cu",                      # Pascal sm_6x CUDA-only unit (cmake/qwen4moe.cmake)
+    "tests/qwen4moe/gpu_real/q4_real_dec_multi.cu",    # CUDA-only multi-projection test (cmake/qwen4moe.cmake)
+    "src/ds4/ds4_fitq.cu",                             # FITQ CUDA IMMA sm_80+ kernels (CMakeLists.txt: CUDA-only)
+    "tests/ds4_fitq_gpu_test.cu",                      # FITQ CUDA GPU kernel test (CMakeLists.txt: CUDA-only)
+})
 
 
 def mapped_names(compat: Path) -> set:
@@ -97,8 +103,10 @@ def unmapped(repo: Path) -> list:
     for top in ("src", "include", "tests"):
         for pat in SOURCES:
             for f in sorted((repo / top).rglob(pat)):
-                # (include/maya/sycl_compat is the Intel build's own layer: the HIP build never compiles it)
-                if compat in f.parents or compat.parent / "sycl_compat" in f.parents:
+                # (include/maya/sycl_compat is the Intel build's own layer, and CUDA_ONLY_FILES are CUDA-only
+                #  targets: the HIP build never compiles any of them)
+                if (compat in f.parents or compat.parent / "sycl_compat" in f.parents or
+                        f.relative_to(repo).as_posix() in CUDA_ONLY_FILES):
                     continue
                 text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
                 for no, line in hip_lines(text):

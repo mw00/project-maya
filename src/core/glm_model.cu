@@ -30,8 +30,10 @@
 #include "maya/kernels/router_sigmoid.hpp"
 #include "maya/kernels/native_mmvq.hpp"
 #include "maya/kernels/iq_kernels.hpp"
+#include "maya/kernels/glm_v100.hpp"
 
 #include "maya/core/glm_split_devices.hpp"
+#include "maya/core/glm_tp_auto.hpp"
 #include "maya/platform/env_switch.hpp"
 
 #include "ggml.h"
@@ -703,6 +705,8 @@ Glm5Model::~Glm5Model() {
     if (d_tok_) cudaFree(d_tok_);
     // the head split's own (the helper's rows live in w_arena_)
     if (hh_s_) cudaStreamDestroy(hh_s_);
+    if (hh_xq_) cudaFree(hh_xq_);
+    hh_xq_ = nullptr;
     for (cudaEvent_t& e : hh_ev_)
         if (e) cudaEventDestroy(e), e = nullptr;
     for (cudaEvent_t& e : ht_ev_)
@@ -710,10 +714,12 @@ Glm5Model::~Glm5Model() {
     if (slot_bounce_) (void) cudaFreeHost(slot_bounce_);
     slot_bounce_ = nullptr;
     if (ht_x_h_) cudaFreeHost(ht_x_h_);
+    if (ht_xq_h_) cudaFreeHost(ht_xq_h_);
     if (ht_lg_h_) cudaFreeHost(ht_lg_h_);
     if (ht_pair_h_) cudaFreeHost(ht_pair_h_);
     if (ht_pair_d_) cudaFree(ht_pair_d_);
     hh_s_ = nullptr;
+    ht_xq_h_ = nullptr;
     ht_x_h_ = ht_lg_h_ = nullptr;
     ht_pair_h_ = ht_pair_d_ = nullptr;
     head_helper_ = nullptr;
@@ -1245,11 +1251,15 @@ void Glm5Model::pick_tokens(const float* logits, int T, const maya::kernels::Sam
 
 // the last part's side of the head split: the helper and the pinned rows a pick crosses with
 bool Glm5Model::head_split_link(Glm5Model* helper, std::string& err) {
-    if (helper == nullptr || !helper->head_half_ || helper->hh_s_ == nullptr || !exl3_) return true;
+    if (helper == nullptr || !helper->head_half_ || helper->hh_s_ == nullptr) return true;
     namespace x3 = maya::kernels::exl3;
     cudaSetDevice(dev_);
     const size_t E = (size_t) g_.n_embd, nc = (size_t) (g_.n_vocab - helper->head_c0_);
+    // the slots' q8_1 activations too: a NATIVE half's rows take them (mv's rule - a quantized type's job without
+    // its q8_1 is refused; EXL3's rows take the floats alone, this split's original shape)
+    const size_t xq_b = E / 32 * 36;
     if (cudaHostAlloc((void**) &ht_x_h_, kPipeSlots * E * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc((void**) &ht_xq_h_, kPipeSlots * xq_b, cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &ht_lg_h_, kPipeSlots * nc * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &ht_pair_h_, kPipeSlots * 2 * sizeof(int), cudaHostAllocPortable) != cudaSuccess ||
         cudaMalloc((void**) &ht_pair_d_, kPipeSlots * 4 * sizeof(int)) != cudaSuccess) {
@@ -1257,7 +1267,30 @@ bool Glm5Model::head_split_link(Glm5Model* helper, std::string& err) {
         err = "glm split: the head split's rows did not allocate";
         return false;
     }
+    cudaSetDevice(helper->dev_);
+    const bool staged = cudaMalloc((void**) &helper->hh_xq_, kPipeSlots * xq_b) == cudaSuccess;
+    cudaGetLastError();
+    cudaSetDevice(dev_);
     for (int i = 0; i < kPipeSlots; ++i) cudaEventCreateWithFlags(&ht_ev_[i], cudaEventDisableTiming);
+    if (!staged) return true;   // (the helper up but unstaged: every pick takes the whole-head fallback)
+    if (!exl3_) {
+        // a native head: the halves are ranges of the same raw block-rows - this part's own [0, c0) a view of its
+        // whole head (no copy), the helper's [c0, V) its uploaded half (MAYA_GLM_HEAD_SPLIT_CHECK compares the
+        // joined pick with the whole row's at every pick)
+        const WSlot& ow = ws_map_.at("output.weight");
+        const auto ih = helper->ws_map_.find("output.weight.hi");
+        if (ih == helper->ws_map_.end()) {
+            std::fprintf(stderr, "glm split: no head split - CUDA%d loaded no head half\n", helper->dev_);
+            return true;
+        }
+        const maya::core::WSlot lo{nullptr, ow.type, ow.q, ow.n_in, helper->head_c0_};
+        ws_map_["output.weight.lo"] = lo;
+        head_helper_ = helper;
+        head_c0_ = helper->head_c0_;
+        std::fprintf(stderr, "glm split: the head's rows [0, %d) on CUDA%d, [%d, %d) on CUDA%d at once (a pipelined "
+                             "window's pick)\n", head_c0_, dev_, head_c0_, (int) g_.n_vocab, helper->dev_);
+        return true;
+    }
     // the halves' logits are the whole row's bit for bit only while mv takes each in one piece of the inputs, as it
     // takes the whole matrix (every column's sum then the same): checked on both devices, else no split
     const auto it = exl3_mats_.find("output.weight");
@@ -1291,16 +1324,23 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
     }
     std::string where;
     // the head split's helper (head_half_): of the parts between the first and the last, the one of the fewest
-    // layers, the later on a tie (nearer the last part); 3+ parts with the DFlash drafter only (the pipelined window
-    // is the split's one user - without it the copy would only cost the helper its expert slots)
+    // layers, the later on a tie (nearer the last part).  An explicit MAYA_GLM_HEAD_SPLIT asks for it with or without
+    // the DFlash drafter - the native packs' own opt-in, whose helper pays its expert pool for the head's half either
+    // way; the DEFAULT-ON EXL3 split still needs the drafter (without the pipelined window the copy would only cost
+    // the helper its expert slots)
     int helper = -1;
     {
         const char* hs = getenv("MAYA_GLM_HEAD_SPLIT");
-        if (n >= 3 && !dflash_path_.empty() && (hs == nullptr || std::atoi(hs) != 0))
+        const bool want = hs != nullptr ? std::atoi(hs) != 0 : !dflash_path_.empty();
+        if (n >= 3 && want)
             for (int i = 1; i + 1 < n; ++i) {
                 const int cnt = bounds[(size_t) i] - bounds[(size_t) i - 1];
                 if (helper < 0 || cnt <= bounds[(size_t) helper] - bounds[(size_t) helper - 1]) helper = i;
             }
+        // (an explicit ask that cannot be honored says so - the boot log then proves which arm ran)
+        if (helper < 0 && hs != nullptr && std::atoi(hs) != 0)
+            std::fprintf(stderr, "glm split: no head split - MAYA_GLM_HEAD_SPLIT set, but %d part%s leaves no helper "
+                                 "between the first and the last\n", n, n == 1 ? "" : "s");
     }
     // MAYA_GLM_PARALLEL_LOAD=0: sequential. Parts stay unlinked until loaded (load_pack's reset() walks split_next_)
     const char* pl = getenv("MAYA_GLM_PARALLEL_LOAD");
@@ -1722,9 +1762,12 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
     // hops): Maya-L over 9 GPUs measured ~0.78 ms a layer on a 5060 Ti and ~0.59 on the 3090 (2.1x its bandwidth),
     // ~0.4 ms of it fixed - priced by reads alone the 3090 took 10 layers and paced every draft (5.9 ms a kept draft;
     // 8 layers: 4.9 ms, 57.1 / 58.9 -> 61.6 / 63.1 tok/s).  MAYA_GLM_SPLIT_LAYER_MS overrides it
+    bool all_v100 = !devs.empty() && (g.arch != GlmArch::GlmDsa || getenv("MAYA_GLM_SPLIT_CARDS") == nullptr);
+    for (int d : devs) all_v100 = all_v100 && maya::kernels::glm_v100::is_sm70_device(d);
     const double layer_fixed = !df_pipe ? 0.0
                                : getenv("MAYA_GLM_SPLIT_LAYER_MS") ? std::atof(getenv("MAYA_GLM_SPLIT_LAYER_MS"))
-                                                                     : 0.4;
+                               : all_v100                          ? 0.0
+                                                                   : 0.4;
     // each layer's routes per expert: the usage file (opt-in), else the pack's routing profile
     std::vector<std::vector<double>> cnt((size_t) L + 1);
     {
@@ -1921,14 +1964,18 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
         ev.clear();
         double sum = 0, slow = 0;
         bool ok = true;
+        double spill = 0.0;
         for (int i = 0; i < n; ++i) {
             const int lb = i == 0 ? 0 : b[(size_t) i - 1], le = i + 1 < n ? b[(size_t) i] : L;
             ev.push_back(stage(i, lb, le));
             sum += ev.back().ms;
             slow = std::max(slow, ev.back().ms);
             ok = ok && ev.back().ok;
+            if (ev.back().routes > 0 && ev.back().per < g.n_expert)
+                spill += (double) (le - lb) * (double) (g.n_expert - ev.back().per);
         }
         obj = pipelined ? slow : df_pipe ? (sum + kDfKept * slow) / (1.0 + kDfKept) : sum;
+        if (all_v100 && df_pipe) obj += 0.05 * spill;
         tie = pipelined ? sum : slow;
         return ok;
     };
@@ -2112,18 +2159,72 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
     // device; =<layer>[,<layer>..] pins the boundaries; MAYA_GLM_DEV1 picks the second device of a
     // two-part split (default 1), MAYA_GLM_DEVS the devices of any split.
     if (!glm_pack_geometry(pack_dir, g_, err)) return false;   // glm-dsa B1.5: bounds checked against this pack
-    // MAYA_GLM_TP=N (opt-in): tensor parallel over the first N GPUs of MAYA_GLM_DEVS (else 0..N-1) - glm_tp.cu
-    if (const char* tp = getenv("MAYA_GLM_TP"); tp != nullptr && std::atoi(tp) >= 2) {
-        std::vector<int> devs;
+    // MAYA_GLM_TP=N (explicit >=2 forces TP=N; 0/1 disables; unset auto-selects TP on 3+ Volta sm_70 when drafting is off)
+    {
+        GlmAutoTpInput tin;
+        tin.env_tp = getenv("MAYA_GLM_TP");
+        tin.env_split = getenv("MAYA_GLM_SPLIT");
+        tin.layer_split = layer_split.empty() ? nullptr : layer_split.c_str();
+        const char* h = getenv("MAYA_GLM_EXPERT_HELPER");
+        tin.has_helper = h != nullptr && h[0] != '\0';
+        const char* df = getenv("MAYA_GLM_DFLASH");
+        tin.has_dflash = df != nullptr && df[0] != '\0';
+        tin.no_mtp = maya::platform::env_switch("MAYA_GLM_NO_MTP");
+        tin.no_spec = maya::platform::env_switch("MAYA_GLM_NO_SPEC");
+        const char* mg = getenv("MAYA_GLM_MTP_GGUF");
+        // glm_pack_geometry does not always scan the GGUF shards for blk.<n_layers> (nextn): when neither
+        // NO_MTP nor NO_SPEC is set, assume MTP is present unless the full GGUF geometry confirms nextn == 0.
+        bool has_mtp = g_.nextn > 0 || (mg != nullptr && mg[0] != '\0');
+        if (!has_mtp && !tin.no_mtp && !tin.no_spec && !tin.has_dflash) {
+            Glm5Geometry gfull;
+            std::string perr;
+            has_mtp = !glm_pack_geometry_full(pack_dir, gfull, perr) || gfull.nextn > 0;
+        }
+        tin.model_has_mtp = has_mtp;
+        tin.v100_compiled = maya::kernels::glm_v100::compiled();
+        tin.model_tp_eligible = g_.arch != GlmArch::GlmDsa && g_.mhc() && g_.n_shared == 1 &&
+                                !std::ifstream(pack_dir + "/exl3.txt").good();
+        std::vector<int> cand;
         if (const char* dv = getenv("MAYA_GLM_DEVS"); dv != nullptr && dv[0] != '\0') {
             std::stringstream ss(dv);
             std::string t;
-            while (std::getline(ss, t, ',')) devs.push_back(std::atoi(t.c_str()));
+            while (std::getline(ss, t, ','))
+                if (!t.empty()) cand.push_back(std::atoi(t.c_str()));
+        } else {
+            int nd = 0;
+            if (cudaGetDeviceCount(&nd) != cudaSuccess) nd = 0;
+            (void) cudaGetLastError();
+            for (int d = 0; d < nd; ++d) cand.push_back(d);
         }
-        for (int d = 0; (int) devs.size() < std::atoi(tp); ++d)
-            if (std::find(devs.begin(), devs.end(), d) == devs.end()) devs.push_back(d);
-        devs.resize((size_t) std::atoi(tp));
-        return load_pack_tp(pack_dir, max_ctx, devs, err);
+        for (int d : cand) {
+            GlmAutoTpDev ad;
+            ad.dev = d;
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) {
+                ad.major = prop.major;
+                ad.minor = prop.minor;
+                ad.total_bytes = (uint64_t) prop.totalGlobalMem;
+                ad.name = prop.name;
+            } else {
+                (void) cudaGetLastError();
+            }
+            tin.devs.push_back(std::move(ad));
+        }
+        tin.p2p_ok = true;
+        tin.plan_fits = true;
+        GlmAutoTpDecision dec = glm_auto_tp_select(tin);
+        if (dec.use_tp && !dec.forced) {
+            tin.p2p_ok = false;
+            tin.plan_fits = false;
+            (void) tp_plan_fits(pack_dir, max_ctx, dec.devs, tin.p2p_ok, tin.plan_fits);
+            dec = glm_auto_tp_select(tin);
+        }
+        if (dec.use_tp) {
+            if (!dec.forced)
+                std::fprintf(stderr, "glm tp: auto-selected TP=%d on Volta sm_70 (drafting off; set MAYA_GLM_TP=1 to disable)\n",
+                             (int) dec.devs.size());
+            return load_pack_tp(pack_dir, max_ctx, dec.devs, err);
+        }
     }
     const bool kv_auto = glm_dsa_kv_auto(g_, max_ctx);       // decision 36 (glm-dsa only; Flash: false)
     const char* sp = getenv("MAYA_GLM_SPLIT");
@@ -2145,7 +2246,11 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
         }
         helper = std::atoi(h);
         double free_gib = 0;
+#if defined(MAYA_USE_HIP)
+        if (!RemoteExperts::preflight(helper, free_gib, err, true)) return false;
+#else
         if (!RemoteExperts::preflight(helper, free_gib, err)) return false;
+#endif
         if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
     }
     const auto ints = [](const std::string& s, std::vector<int>& out) {
@@ -2185,6 +2290,60 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
             if (kv_auto) glm_dsa_kv_fixed(pack_dir, max_ctx, {devs.empty() ? 0 : devs[0]}, {});
             return load_pack(pack_dir, max_ctx, err, devs.empty() ? 0 : devs[0]);
         }
+#if defined(MAYA_USE_HIP)
+        // Heterogeneous HIP Lead (fast discrete GPU) + Integrated Expert Helper (large unified APU):
+        // auto-selected on --layer-split auto when one GPU is discrete and the peer is a larger-memory APU.
+        if (helper < 0 && devs.size() == 2 && g_.mhc() && !std::ifstream(pack_dir + "/exl3.txt").good()) {
+            const char* hsh = getenv("MAYA_GLM_HIP_SPLIT_HELPER");
+            const bool allow = hsh == nullptr || std::atoi(hsh) != 0;
+            if (allow) {
+                int cur = 0;
+                cudaGetDevice(&cur);
+                struct DevCap {
+                    int dev = -1, integrated = 0;
+                    double total = 0, free = 0, bw = 0;
+                    std::string name;
+                } dc[2];
+                for (int i = 0; i < 2; ++i) {
+                    dc[i].dev = devs[(size_t) i];
+                    cudaSetDevice(dc[i].dev);
+                    size_t fr = 0, tot = 0;
+                    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) cudaGetLastError();
+                    int integ = 0, khz = 0, bits = 0;
+                    if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dc[i].dev) != cudaSuccess) integ = 0;
+                    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, dc[i].dev) != cudaSuccess) khz = 0;
+                    if (cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, dc[i].dev) != cudaSuccess) bits = 0;
+                    cudaDeviceProp prop{};
+                    if (cudaGetDeviceProperties(&prop, dc[i].dev) == cudaSuccess) dc[i].name = prop.name;
+                    cudaGetLastError();
+                    dc[i].integrated = integ;
+                    dc[i].total = (double) tot;
+                    dc[i].free = (double) fr;
+                    dc[i].bw = 2.0 * (double) khz * 1e3 * (double) bits / 8.0;
+                }
+                cudaSetDevice(cur);
+                int li = -1, pi = -1;
+                if (dc[0].integrated == 0 && dc[1].integrated != 0) { li = 0; pi = 1; }
+                else if (dc[1].integrated == 0 && dc[0].integrated != 0) { li = 1; pi = 0; }
+                if (li >= 0 && pi >= 0 &&
+                    dc[pi].total > dc[li].total * 1.5 &&
+                    dc[li].free >= 12.0 * 1073741824.0 &&
+                    (dc[li].bw <= 0.0 || dc[pi].bw <= 0.0 || dc[li].bw > dc[pi].bw * 1.4)) {
+                    double hfree = 0.0;
+                    if (RemoteExperts::preflight(dc[pi].dev, hfree, err, true)) {
+                        auto_helper_dev_ = dc[pi].dev;
+                        std::fprintf(stderr,
+                                     "glm hip split: auto-selected lead CUDA%d (%s, %.1f GiB) + integrated expert "
+                                     "helper CUDA%d (%s, %.1f GiB) (MAYA_GLM_HIP_SPLIT_HELPER=0 to disable)\n",
+                                     dc[li].dev, dc[li].name.c_str(), dc[li].total / 1073741824.0,
+                                     dc[pi].dev, dc[pi].name.c_str(), dc[pi].total / 1073741824.0);
+                        return load_pack(pack_dir, max_ctx, err, dc[li].dev);
+                    }
+                    err.clear();
+                }
+            }
+        }
+#endif
         if (devs.size() == 2 && getenv("MAYA_GLM_DEVS") == nullptr)
             if (const char* d1 = getenv("MAYA_GLM_DEV1")) devs[1] = std::atoi(d1);
         // --layer-split auto: Strata's split search over two to four GPUs (and over more for a DFlash drafter's
@@ -3055,6 +3214,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     dev_ = dev;
     pack_dir_ = pack_dir;
     cudaSetDevice(dev_);
+    (void) maya::kernels::glm_v100::is_sm70_device(dev_);
     // 1. the shard names come from native_experts.txt's header; the shards sit NEXT TO the pack
     std::vector<std::string> shard_names;
     if (!pack_shard_names(pack_dir, shard_names, err)) return false;
@@ -3352,8 +3512,49 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     }
     // the head split's helper: its copy of the head's columns [head_c0_, n_vocab), then the rows its picks use
     const auto al = [](uint64_t b) { return (b + 255u) & ~(uint64_t) 255u; };
-    if (head_half_ && (!exl3_ || xt.mats.count("output.weight") == 0)) head_half_ = false;
-    if (head_half_) {
+    if (head_half_ && !exl3_) {
+        // a native pack's head split (opt-in: MAYA_GLM_HEAD_SPLIT set, where EXL3's is on by default): the head must
+        // be a raw MMVQ-served quant (its vocab rows are whole, unmodified GGUF block-rows, so the helper takes rows
+        // [c0, V) straight out of the shard); a dequantized or cut head: no split, the last part's pick reads the
+        // whole head, as before.  An explicit ask that cannot be honored says so - the boot log then proves which arm
+        const char* hs_env = getenv("MAYA_GLM_HEAD_SPLIT");
+        const maya::TensorInfo* hm = find_tensor("output.weight");
+        maya::TensorInfo htc;
+        TpCut hcut{};
+        if (hm != nullptr) hcut = tp_shape("output.weight", hm, htc), hm = &htc;
+        if (hs_env == nullptr || std::atoi(hs_env) == 0 || hm == nullptr || dequant_at_load("output.weight") ||
+            hcut.mode != 0 || !maya::kernels::native_mmvq_supported((int) hm->type) || hm->shape.size() != 2 ||
+            hm->shape[0] != (uint64_t) g_.n_embd || hm->shape[1] < 256) {
+            if (hs_env != nullptr && std::atoi(hs_env) != 0) {
+                std::string why = "absent from the shards";
+                if (hm != nullptr) {
+                    why = dequant_at_load("output.weight") ? "dequantized at load"
+                          : hcut.mode != 0             ? "cut by tensor parallel"
+                          : !maya::kernels::native_mmvq_supported((int) hm->type) ? "not an MMVQ-served quant"
+                          : hm->shape.size() != 2 || hm->shape[0] != (uint64_t) g_.n_embd || hm->shape[1] < 256
+                              ? "not the canonical raw 4096-wide head"
+                              : "?";
+                    why += " (type " + std::to_string((int) hm->type) + ")";
+                }
+                std::fprintf(stderr, "glm split: no head split - MAYA_GLM_HEAD_SPLIT set, the head is %s\n",
+                             why.c_str());
+            }
+            head_half_ = false;
+        } else {
+            head_c0_ = (int) (hm->shape[1] / 2 / 128 * 128);
+            const uint64_t nc = (uint64_t) hm->shape[1] - head_c0_;
+            const uint64_t row_b =
+                maya::kernels::native_mmvq_weight_bytes((int) hm->type, (int) hm->shape[0], 1);
+            bytes += al(row_b * nc) + al((uint64_t) kPipeSlots * g_.n_embd * 4) + al((uint64_t) kPipeSlots * nc * 4) +
+                     al(kPipeSlots * 8) +
+                     // a draft's head rows (GlmDflash::split_head)
+                     al((uint64_t) kWinMax * g_.n_embd * 4) + al((uint64_t) kWinMax * nc * 4) + al(kHdCandBytes) +
+                     al(4);
+        }
+    }
+    // (EXL3 without its head in the table: no split; the native block above took care of its own bail)
+    if (head_half_ && exl3_ && xt.mats.count("output.weight") == 0) head_half_ = false;
+    if (head_half_ && exl3_) {
         const Exl3Table::Mat& hm = xt.mats.at("output.weight");
         head_c0_ = hm.n / 2 / 128 * 128;
         const uint64_t nc = (uint64_t) (hm.n - head_c0_);
@@ -3569,7 +3770,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         ws_map_[r.name] = maya::core::WSlot{(const float*) ((uint8_t*) w_arena_ + at), 0, nullptr, 0, 0};
         at += (n_up * 4 + 255u) & ~(uint64_t) 255u;
     }
-    if (head_half_) {
+    if (head_half_ && exl3_) {
         // the helper's half of the head: per 16-row slice the tiles of columns [c0, n) (a 2-D copy out of the
         // safetensors mapping), the input scales whole, the output scales from c0; then its rows
         const Exl3Table::Mat& m = xt.mats.at("output.weight");
@@ -3630,6 +3831,50 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         std::fprintf(stderr, "glm pack: CUDA%d holds the head's columns [%d, %d) (%.0f MB): a pipelined window's pick "
                              "reads both halves at once\n", dev_, c0, m.n, (double) (run_b * (m.k / 16)) / 1048576.0);
     }
+    if (head_half_ && !exl3_) {
+        // the helper's half of a native head: the GGUF's whole block-rows [c0, V) straight from the shard (the vocab
+        // rows are unmodified row-major blocks), then its pick rows - the EXL3 half's own set, above
+        const maya::TensorInfo* hm = find_tensor("output.weight");
+        const int c0 = head_c0_, nc = (int) hm->shape[1] - c0;
+        const int si = find_shard_of("output.weight");
+        const size_t row_b = maya::kernels::native_mmvq_weight_bytes((int) hm->type, (int) hm->shape[0], 1);
+        const uint8_t* src =
+            pack_shards_[(size_t) si].base + gfs[(size_t) si]->data_start() + hm->offset + (size_t) c0 * row_b;
+        uint8_t* base = (uint8_t*) w_arena_;
+        uint8_t* hi = base + at;
+        if (cudaMemcpy(hi, src, (size_t) nc * row_b, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("pack: the head's half: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        at += al((uint64_t) nc * row_b);
+        hh_x_ = (float*) (base + at);
+        at += al((uint64_t) kPipeSlots * g_.n_embd * 4);
+        hh_lg_ = (float*) (base + at);
+        at += al((uint64_t) kPipeSlots * nc * 4);
+        hh_pair_ = (int*) (base + at);
+        at += al(kPipeSlots * 8);
+        hd_x_ = (float*) (base + at);
+        at += al((uint64_t) kWinMax * g_.n_embd * 4);
+        hd_lg_ = (float*) (base + at);
+        at += al((uint64_t) kWinMax * nc * 4);
+        hd_cand_ = base + at;
+        at += al(kHdCandBytes);
+        hh_skip_d_ = (int*) (base + at);
+        at += al(4);
+        cudaMemset(hh_skip_d_, 0, 4);
+        ws_map_["output.weight.hi"] = maya::core::WSlot{nullptr, (int) hm->type, hi, (int64_t) hm->shape[0], nc};
+        int lo = 0, hi_p = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi_p);
+        if (cudaStreamCreateWithPriority(&hh_s_, cudaStreamNonBlocking, hi_p) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&hd_s_, cudaStreamNonBlocking, hi_p) != cudaSuccess) {
+            err = "pack: the head split's stream";
+            return false;
+        }
+        for (int i = 0; i < kPipeSlots; ++i) cudaEventCreateWithFlags(&hh_ev_[i], cudaEventDisableTiming);
+        std::fprintf(stderr, "glm pack: CUDA%d holds the head's rows [%d, %d) (%.0f MB): a pipelined window's pick "
+                             "reads both halves at once\n", dev_, c0, (int) hm->shape[1],
+                     (double) ((uint64_t) nc * row_b) / 1048576.0);
+    }
 
     // 4b. the NextN (MTP) block on the LAST half of the fast path: its own weights from the shards (the pack never
     //     carried blk.<n_layers>.*), its experts through the tiers like any MoE layer
@@ -3664,10 +3909,19 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // (the pipelined speculative decode is a two-part one: a longer split leaves the block unloaded; one GPU loads it
     // for the one-GPU MTP decode - glm_mtp.cu: by default on the Strix / Gorgon Halo APUs)
     // (glm-dsa too since L1-4: its NextN cache rows and the verify window run glm-dsa's own caches)
-    const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa);
+    const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa, auto_helper_dev_ >= 0);
+#if defined(MAYA_USE_HIP)
+    // HIP lead+helper split: keep identical NextN + expert-pool slot layout when drafting is off so
+    // --draft off and --draft on produce bit-identical answers on every prompt.
+    const bool hip_split_match_slots = auto_helper_dev_ >= 0 && n_parts_ == 1 && l0_ == 0 && !dflash_on_ &&
+                                       seq_count() == 1 && g_.arch != GlmArch::GlmDsa;
+#else
+    constexpr bool hip_split_match_slots = false;
+#endif
     if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() &&
-        !maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
-        (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts
+        ((!maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
+          (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) ||
+         hip_split_match_slots)) {   // any split: the speculative decode, 2+ parts
         if (!load_mtp(gfs, err)) return false;
         if (mtp_il_ >= 0) lt_ = l1_ + 1;
         // the draft head's vocabulary (the one-GPU MTP decode, decode_spec, decode_spec_pipe, MAYA_GLM_MULTI_MTP)

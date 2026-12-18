@@ -119,6 +119,8 @@ int main(int argc, char** argv) {
     c.E = E;
     c.FF = FF;
     c.NH = NH;
+    c.ff_stride = FFh;
+    for (int X = 0; X < NH; ++X) { c.ff_off[X] = X * FFh; c.ff_n[X] = FFh; }
     c.slots = S;
     c.lim = 10.0f;
     c.xh = xh.data();

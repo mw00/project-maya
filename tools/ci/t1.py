@@ -39,9 +39,24 @@ SPEED_LINE = re.compile(r"tok/s|tokens/s|VRAM before the expert pool|KDA graphs|
 
 def family_of(cfg: dict) -> str:
     fam = (cfg.get("installer") or {}).get("family") or ""
-    exe = Path(cfg.get("exe", "")).name
+    exe = Path(str(cfg.get("exe") or "").replace("\\", "/")).name.removesuffix(".exe")   # (a Windows config too)
     return fam or {"maya-ds4": "deepseek", "maya-ik2": "ik2", "maya-mm3": "minimax", "maya-hy4": "hy4",
-                   "maya-ling": "ling"}.get(exe, "glm")
+                   "maya-ling": "ling", "maya-qwen4moe": "qwen4moe"}.get(exe, "glm")
+
+
+# Qwen4-35B-A3B's chat template where its tokenizer folder has none: Maya's copy, else the one vendored with the
+# specification (the same bytes as the GGUF's tokenizer.chat_template)
+QWEN4_TEMPLATES = ("tools/qwen4/chat_template.jinja", "ref/llama.cpp-qwen4/models/templates/Qwen4-35B-A3B.jinja")
+
+
+def template_file(family: str, tree: Path, tokenizer_dir: Path) -> Path:
+    """The chat template a run renders with: the tokenizer folder's own, else the family's in the build's tree."""
+    path = tokenizer_dir / "chat_template.jinja"
+    if path.exists():
+        return path
+    if family == "qwen4moe":                           # (tools/qwen4/, not tools/qwen4moe/)
+        return next((tree / p for p in QWEN4_TEMPLATES if (tree / p).is_file()), tree / QWEN4_TEMPLATES[0])
+    return tree / "tools" / family / "chat_template.jinja"
 
 
 def chat_format(family: str, tree: Path, tokenizer_dir: Path):
@@ -51,8 +66,7 @@ def chat_format(family: str, tree: Path, tokenizer_dir: Path):
     if family == "glm":
         return "[gMASK]<sop><|user|>\n{}<|assistant|>\n</think>".format
     from serve.frontend import ChatTemplate
-    path = tokenizer_dir / "chat_template.jinja"
-    tpl = ChatTemplate(path if path.exists() else tree / "tools" / family / "chat_template.jinja")
+    tpl = ChatTemplate(template_file(family, tree, tokenizer_dir))
     if family == "ik2":
         return lambda q: tpl.render([{"role": "user", "content": q}], reasoning_effort="none",
                                     enable_thinking=False) + "<|message_model|><|content_text|>"
@@ -186,7 +200,13 @@ def main() -> int:
     env = {**env, **extra}
 
     tdir = Path(cfg["tokenizer"])
-    tok = ST.Tokenizer.from_dir(tdir)
+    try:                                # Qwen4 (tokenizer.json pre "qwen4"): the build's serve/qwen4_tokenizer.py
+        from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
+    except ImportError:                 # (a build from before it)
+        load_qwen4_tokenizer = None
+    tok = load_qwen4_tokenizer(tdir) if load_qwen4_tokenizer else None
+    if tok is None:
+        tok = ST.Tokenizer.from_dir(tdir)
     fmt = chat_format(family, tree, tdir)
     text = (HERE / "prompt2k.txt").read_text(encoding="utf-8")
     asks = [("short", QUESTION), ("2K", text + SUMMARY), ("code", CODE)]

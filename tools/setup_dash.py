@@ -42,6 +42,10 @@ TIERS_MM3 = (("ram_fetch", "On the CPU", INFO_TEXT, "/tok"), ("disk", "From SSD"
 # Hy4-Flash's (maya-hy4): the experts VRAM does not hold are computed on the CPU from RAM, and its n-gram table's read
 # time (DeepSeek's key names; no RAM tier, no promotions)
 TIERS_HY4 = (("cpu", "On the CPU", INFO_TEXT, "/tok"), ("engram_ms", "N-gram memory", ACCENT, " ms/tok"))
+# Qwen4-35B-A3B's (maya-qwen4moe, its GGUF read in place; serve/web/monitor.js TIER_SETS.qwen4moe): GLM's keys, the
+# experts VRAM does not hold taken from RAM, those read from the model file (page cache or SSD), those moved into VRAM
+TIERS_Q4 = (("ram_fetch", "From RAM", INFO_TEXT, "/tok"), ("disk", "From the model file", WARN, "/tok"),
+            ("promo", "Promoted", ACCENT, "/tok"))
 TIPS = {   # the Monitor's advice under the tiers, said shorter as the box narrows (one line: the longest that fits)
     "disk": ("Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context "
              "makes answers faster.", "Many experts come from the SSD: more RAM or a shorter context is faster.",
@@ -200,9 +204,13 @@ def tiers(m: dict, width: int):
         if eng.get("engine_kind") == "ik2":            # (maya-ik2 writes no STAT lines: nothing comes later)
             return Text("Inkling 2 Mini's engine keeps its experts in VRAM where the card holds them; it reports no "
                         "tiers.", f"italic {MUTED}")
+        if eng.get("engine_kind") == "qwen4moe" and str(eng.get("backend") or "cpu").lower() == "cpu":
+            return Text("Qwen4-35B-A3B's engine computes on the CPU for now: every expert is read in place from the "
+                        "model file; it reports no tiers.", f"italic {MUTED}")   # (its CPU backend sends no STAT)
         return Text("The engine tells where its experts live while it writes an answer.", f"italic {MUTED}")
     ds4 = eng.get("engine_kind") == "ds4"
     hy4 = eng.get("engine_kind") == "hy4"
+    q4 = eng.get("engine_kind") == "qwen4moe"
     tier = ds4 and int(eng.get("ram_experts") or 0) > 0
     if hy4:   # Hy4-Flash: the experts in VRAM (INFO vram_slots), the others in RAM for the CPU lane - none on the SSD
         vu = int(eng.get("vram_slots") or 0)
@@ -226,12 +234,15 @@ def tiers(m: dict, width: int):
         (((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Pinned RAM", ru, ""), (WARN, "SSD only", disk, "")) if tier else
              ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM cache / SSD (in place)", ru, ""))) if ds4 else \
         ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
+         (INFO_TEXT, "RAM", ru, f" · {fmt(n.get('ram_gb'), 1)} GB"), (WARN, "Model file (in place)", disk, "")) if q4 else \
+        ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
          (INFO_TEXT, "Pinned RAM", ru, f" · {fmt(n.get('ram_gb'), 1)} GB"), (WARN, "SSD only", disk, ""))
     for color, what, k, extra in parts:
         legend.add_row(Text("■", color), Text(what, MUTED), Text(fmt(k), f"bold {INK}"), Text("experts" + extra, MUTED))
     rows = Table.grid(padding=(0, 2))
     mm3 = eng.get("engine_kind") in ("mm3", "qwen")   # (CYBER-FROST's Qwen path too: the CPU computes the others)
-    for key, name, color, unit in TIERS_HY4 if hy4 else TIERS_DS4 if ds4 else TIERS_MM3 if mm3 else TIERS:
+    for key, name, color, unit in TIERS_HY4 if hy4 else TIERS_DS4 if ds4 else TIERS_MM3 if mm3 else \
+            TIERS_Q4 if q4 else TIERS:
         rows.add_row(Text(name, MUTED), Text.assemble((fmt(n.get(key), 2), f"bold {INK}"), (unit, MUTED)),
                      spark(h.get(key), max(8, width - 32), color=color))
     stale = time.time() - (n.get("time") or 0) > 30
@@ -240,7 +251,7 @@ def tiers(m: dict, width: int):
     elif ds4:
         tips = () if stale else TIPS["ds4_disk"] if (n.get("disk_mb") or 0) >= 500 else \
             TIPS["ds4_cpu"] if (n.get("vram_hit") or 1) < 0.5 else ()
-    elif mm3:
+    elif mm3 or q4:                                     # (Qwen4 too: the CPU computes what VRAM does not hold)
         tips = () if stale else TIPS["disk"] if (n.get("disk") or 0) >= 3 else \
             TIPS["ds4_cpu"] if (n.get("vram_hit") or 1) < 0.5 else ()
     else:

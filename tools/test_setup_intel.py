@@ -122,10 +122,10 @@ class Backend(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
         m = self.maya
-        a = SimpleNamespace(backend="intel", gpu=None, gpus=None, model=m.DS4)
+        a = SimpleNamespace(backend="intel", gpu=None, gpus=None, model=m.MM3)   # (DeepSeek: on Intel since v1.2.17)
         with patch.object(m, "fail", side_effect=RuntimeError) as fail, patch.object(m, "step"):
             with self.assertRaises(RuntimeError):
-                m.check_pc(a, "deepseek")
+                m.check_pc(a, "minimax")
         self.assertIn("Intel backend runs", fail.call_args.args[0])
         self.assertIn("only for now", fail.call_args.args[0])
 

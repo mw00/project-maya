@@ -45,12 +45,36 @@ MODE = "helper"
 HELPER_ARGS = ["--max-context", "4352", "--threads", "on", "--dspark", "off", "--mmap-experts", "on",
                "--prefill-chunk", "4096", "--reserve-mib", "1024"]
 HELPER_ENV = {"DS4_RHELPER_HOT": "1", "DS4_RHELPER_ONLY": "1", "DS4_BORROW": "0"}
+# Names that belong to one run of the pair. When the server starts the engines once more because the VRAM reserve
+# came out short (server.py: self.__init__ with the lead's environment), both engines would inherit them from the
+# run before: the card's engine got DS4_RHELPER beside its DS4_RHELPER_SERVE and stopped ("one of them"), and the
+# lead kept the old DS4_RHELPER_SKIP_OUT (setdefault) while the card's engine waits for the new file.
+RUN_KEYS = ("DS4_RHELPER", "DS4_RHELPER_SERVE", "DS4_RHELPER_SKIP_OUT", "DS4_RHELPER_SKIP_FILE")
+
+
+def run_env_clean(env) -> dict:
+    """A copy of the environment without an earlier run's names (RUN_KEYS, also with MAYA_ in front)."""
+    return {k: v for k, v in dict(env).items() if k.removeprefix("MAYA_") not in RUN_KEYS}
 # (prompt chunks through the card too: measured faster; DS4_RHELPER_LATE: the card's sums waited for after the AMD
 #  GPU's own experts - the two compute side by side, the same sums)
 LEAD_ENV = {"DS4_RHELPER_HOT": "1", "DS4_RHELPER_PROMPT": "1", "DS4_RHELPER_LATE": "1"}
 # flags the two-GPU run leaves out: abliteration's projection is not carried through the link (the engines would
 # disagree), and the AMD GPU's VRAM reserve is not the NVIDIA card's
 ABLATE_FLAGS = {"--ablate": 1, "--ablate-default": 1, "--ablate-layer": 1, "--ablate-scale": 1}
+
+
+# the engines whose configs this two-GPU run takes, by their model's name on screen, and whether each one's run is in.
+# Qwen4-35B-A3B (maya-qwen4moe): its configs on an AMD GPU are recognised, but its engine has no two-GPU run yet (an
+# NVIDIA card computing experts for the AMD GPU: docs/QWEN4MOE_PLAN.md, decision 3 - after the merge), so they run on
+# the AMD GPU alone and a "mixed_gpus" in one is said, not used; True here once the engine has it
+ENGINES = {"maya-ds4": "DeepSeek", "maya-qwen4moe": "Qwen4-35B-A3B"}
+READY = {"maya-ds4": True, "maya-qwen4moe": False}
+
+
+def engine_of(cfg: dict) -> str | None:
+    """The two-GPU engine a config runs (maya-ds4, maya-qwen4moe), or None."""
+    name = Path(str(cfg.get("exe", ""))).name
+    return next((e for e in ENGINES if e in name), None)
 
 
 class Unavailable(Exception):
@@ -79,9 +103,11 @@ def cuda_exe(cfg: dict) -> str:
 
 
 def auto_found(cfg: dict) -> bool:
-    """Two GPUs found for a config that does not set "mixed_gpus": Linux, a DeepSeek config on the HIP engine, an
-    NVIDIA card listed and the CUDA build of maya-ds4 there (the card's layer room is measured at the start)."""
-    return (not windows() and cfg.get("backend") == "hip" and "maya-ds4" in Path(str(cfg.get("exe", ""))).name
+    """Two GPUs found for a config that does not set "mixed_gpus": Linux, a DeepSeek config on the HIP engine (a
+    Qwen4-35B-A3B one once its engine's run is in: READY), an NVIDIA card listed and the CUDA build of its engine there
+    (the card's layer room is measured at the start)."""
+    eng = engine_of(cfg)
+    return (not windows() and cfg.get("backend") == "hip" and eng is not None and READY[eng]
             and Path(cuda_exe(cfg)).is_file() and nvidia_listed())
 
 
@@ -89,14 +115,17 @@ def why_not(cfg: dict) -> str | None:
     """Why this DeepSeek config cannot run on both GPUs here (None: it can) - the setup's speed check asks first."""
     if windows():
         return "Linux only"
-    if cfg.get("backend") != "hip" or "maya-ds4" not in Path(str(cfg.get("exe", ""))).name:
+    eng = engine_of(cfg)
+    if cfg.get("backend") != "hip" or eng is None:
         return "a DeepSeek config on the AMD GPU only"
+    if not READY[eng]:
+        return f"not for {ENGINES[eng]} yet: its engine runs on the AMD GPU alone for now (its two-GPU run comes later)"
     if int(cfg.get("parallel") or 1) > 1:
         return "not with --parallel"
     if not nvidia_listed():
         return "no NVIDIA card answers nvidia-smi"
     if not Path(cuda_exe(cfg)).is_file():
-        return f"no CUDA build of maya-ds4 at {cuda_exe(cfg)} (maya --setup builds it)"
+        return f"no CUDA build of {eng} at {cuda_exe(cfg)} (maya --setup builds it)"
     return None
 
 
@@ -118,7 +147,12 @@ def config_of(cfg: dict) -> dict | None:
         v = True
     if v is False or v == 0 or str(v).lower() in ("off", "false", "0", ""):
         return None
-    if cfg.get("backend") != "hip" or "maya-ds4" not in Path(str(cfg.get("exe", ""))).name:
+    eng = engine_of(cfg)
+    if cfg.get("backend") == "hip" and eng is not None and not READY[eng]:
+        print(f"[maya] two GPUs (mixed_gpus): not for {ENGINES[eng]} yet - its engine runs on the AMD GPU alone for "
+              "now", flush=True)
+        return None
+    if cfg.get("backend") != "hip" or eng is None:
         print("[maya] two GPUs (mixed_gpus): only a DeepSeek config on an AMD GPU (HIP) with an NVIDIA card beside it "
               "- this config runs as before", flush=True)
         return None
@@ -320,7 +354,7 @@ def engine_class(base, wait_gpu_release):
             exe, args, cwd, log, env = spawn
             m = self.mixed_cfg
             name = f"maya-rh-{os.getpid()}-{int(time.time())}"
-            henv = dict(fenv)
+            henv = run_env_clean(fenv)
             henv.update(HELPER_ENV)
             henv["DS4_RHELPER_SERVE"] = name
             lead_env = dict(LEAD_ENV)
@@ -350,7 +384,7 @@ def engine_class(base, wait_gpu_release):
                 self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
                                              stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=henv,
                                              preexec_fn=helper_pre)
-            lenv = dict(env or os.environ)
+            lenv = run_env_clean(env or os.environ)
             for k_, v_ in lead_env.items():
                 lenv.setdefault(k_, v_)   # (the config's env wins: a switch can be turned off for a test)
             lenv["DS4_RHELPER"] = name

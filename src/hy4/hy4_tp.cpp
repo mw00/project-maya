@@ -1,5 +1,6 @@
 // src/hy4/hy4_tp.cpp - maya-hy4's tensor parallel: the host's threads (see hy4_tp.hpp).
 #include "hy4_tp.hpp"
+#include "hy4_tp_affinity.hpp"
 #include "hy4_lane.hpp"
 
 #include <algorithm>
@@ -25,6 +26,9 @@
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #if defined(__x86_64__)   // (GCC / Clang: the F16C sums below; MSVC takes the scalar loop)
 #define HY4_X86 1
 #endif
@@ -223,7 +227,21 @@ __attribute__((target("f16c,avx2"))) void pack16_f16c(const float* acc, int E, f
     for (int k = 0; k + 8 <= E; k += 8)
         _mm_storeu_si128((__m128i*) (out + k), _mm256_cvtps_ph(_mm256_mul_ps(_mm256_loadu_ps(acc + k), vi), 0));
 }
-const bool g_f16c = __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx2");
+bool has_f16c_avx2() {
+#if defined(_MSC_VER)
+    int r[4];
+    __cpuid(r, 1);
+    const bool f16c = ((r[2] >> 29) & 1) != 0;
+    const bool osx = ((r[2] >> 27) & 1) != 0;
+    const bool avx = ((r[2] >> 28) & 1) != 0;
+    if (!f16c || !osx || !avx || (_xgetbv(0) & 6) != 6) return false;
+    __cpuidex(r, 7, 0);
+    return ((r[1] >> 5) & 1) != 0;
+#else
+    return __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx2");
+#endif
+}
+const bool g_f16c = has_f16c_avx2();
 #endif
 }  // namespace
 
@@ -445,13 +463,9 @@ std::vector<int> node_cpus(int node) {
     std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
     std::string s;
     if (!std::getline(f, s)) return v;
-    std::stringstream ss(s);
-    std::string part;
-    while (std::getline(ss, part, ',')) {
-        const size_t d = part.find('-');
-        const int a = std::atoi(part.c_str()), b = d == std::string::npos ? a : std::atoi(part.c_str() + d + 1);
-        for (int c = a; c <= b; ++c) v.push_back(c);
-    }
+    v = tp_affinity::parse_cpulist(s);
+    cpu_set_t allowed;
+    if (tp_affinity::inherited_affinity_mask(allowed)) v = tp_affinity::filter_cpus(v, true, allowed);
 #else
     (void) node;
 #endif
@@ -476,11 +490,11 @@ void unbind_memory() {
 void pin_to(const std::vector<int>& cpus) {
 #if defined(__linux__)
     if (cpus.empty()) return;
+    cpu_set_t allowed;
+    const bool has_mask = tp_affinity::inherited_affinity_mask(allowed);
     cpu_set_t set;
-    CPU_ZERO(&set);
-    for (int c : cpus)
-        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
-    (void) pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    if (tp_affinity::make_affinity_set(cpus, has_mask, allowed, set))
+        (void) pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 #else
     (void) cpus;
 #endif

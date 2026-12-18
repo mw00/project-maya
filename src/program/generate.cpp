@@ -1158,7 +1158,7 @@ static int glm_pack_generate(const Options& o) {
                     (long long) (st.pool_gb * 1024.0), model.geometry().n_expert * (model.geometry().n_layers - model.geometry().dense_lead),
                     (long long) st.pool_slots, st.pool_gb, (long long) st.ram_slots, st.ram_gb, model.has_mtp() ? 1 : 0,
                     model.dflash_ready() ? 1 : 0, model.vision_lend_bytes(), model.cpu_lane_threads(),
-                    model.cpu_lane_threads_max(), model.pcie_share(), !model.tp_on() && model.prefill_chunk_for(256) > 1);
+                    model.cpu_lane_threads_max(), model.pcie_share(), (!model.tp_on() || model.tp_p2p_on()) && model.prefill_chunk_for(256) > 1);
         if (model.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
             std::printf("INFO ablate=1 ablate_default=%d\n", o.ablate_default ? 1 : 0);
         // the Monitor's map of each GPU: what each part holds on its card, in bytes (Glm5Model::VramReport) - the
@@ -3457,6 +3457,53 @@ static int glm_pack_generate(const Options& o) {
                 return;
             }
             // not interrupted by input: decode_spec ended the request (a stop, its budget, the context)
+            if (interrupted) g.pending = last;
+            else gen_finish(g);
+            gen_sweep();
+            return;
+        }
+        // alone and DFlash is the drafter (--dflash leaves the NextN block unloaded): the dflash decode stint
+        // for a request running alone - the same stint rules as the MTP spec paths above, so a second request
+        // still takes the pipelined multi-issue decode.
+        if (only != nullptr && !only->inflight && multi_spec && !step_no_spec && model.dflash_ready()) {
+            Gen& g = *only;
+            bind_ctx(g.ctx);
+            if (g.pending >= 0) {   // its last token through the token path: the next one's logits on the tail
+                if (!model.forward({g.pending}, lg, err)) {
+                    multi_fail(err);
+                    return;
+                }
+                g.pending = -1;
+            }
+            g.ready = false;
+            model.force_next(g.force);
+            g.force = -1;
+            int32_t last = -1, forced_unused = -1;
+            bool interrupted = false;
+            int64_t n_spec = 0;
+            const bool ok = model.decode_dflash(g.sp, g.max_new - g.produced, -1, -1.0f, [&](int tok) {
+                forced_unused = -1;
+                last = tok;
+                if (!gen_token(g, tok)) return false;
+                if (g.force >= 0) {
+                    model.force_next(g.force);
+                    forced_unused = g.force;
+                    g.force = -1;
+                }
+                if (input_pending()) {
+                    interrupted = true;
+                    return false;
+                }
+                return true;
+            }, n_spec, err);
+            if (forced_unused >= 0) {   // handed over, never taken: it stays the request's
+                g.force = forced_unused;
+                model.force_next(-1);
+            }
+            if (!ok) {
+                multi_fail(err);
+                return;
+            }
             if (interrupted) g.pending = last;
             else gen_finish(g);
             gen_sweep();
