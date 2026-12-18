@@ -14801,8 +14801,16 @@ class cuda_backend final : public backend {
         const size_t q8_max_in = (size_t) std::max<int64_t>({2 * E_, H_ * Vd_, (int64_t) Fdense_, Fx_, L_,
                                                             (int64_t) std::max<uint32_t>(1, k_) * Fx_, 128});
         const size_t x16_max_in = (size_t) std::max<int64_t>({2 * E_, H_ * Vd_, (int64_t) Fdense_, Fx_, L_, 128});
+        // Batched DSA indexer scratch (`scores_idx` rows of `((n_ctx + 3) & ~3) * 4` B; `sel` is `topk * 4` B/row).
+        // Keep `idx_batch_cap >= 16` (one WMMA tile) up to 1M context when VRAM allows, and never include `topk * 4`
+        // in the divisor (which caused 32 MiB / (2 MiB + 8 KiB) = 15 < 16 at 512K).
+        const uint64_t idx_score_row_b = (uint64_t) ((n_ctx_ + 3u) & ~3u) * sizeof(float);
         int pre_hip_batch_max = kBatchMax;
 #if defined(MAYA_USE_HIP)
+        const uint64_t idx_sel_row_b   = (uint64_t) topk_ * sizeof(int32_t);
+        const uint64_t idx_pre_res_b   = (n_ctx_ > 0)
+            ? std::min<uint64_t>(128ull << 20, std::max<uint64_t>(32ull << 20, 16ull * (idx_score_row_b + idx_sel_row_b)))
+            : (32ull << 20);
         const uint64_t pre_per_tok_f =
             (uint64_t) (S_ * E_ + 7 * E_ + (int64_t) qkv_sz + hp.gdp_channels() + (int64_t) buf_sz +
                         3 * GdpV_ + std::max<int64_t>(G_, 1) + G_ * R_ + E_ + Ih_ * Id_ + 2 * Id_ + Ih_ +
@@ -14826,7 +14834,7 @@ class cuda_backend final : public backend {
             } else if (headroom >= (2ull << 30)) {
                 while (pre_hip_batch_max * 2 <= target_cap) {
                     const int next_b = pre_hip_batch_max * 2;
-                    const uint64_t extra_b = (uint64_t) (next_b - kBatchMax) * pre_per_tok_b + (32ull << 20);
+                    const uint64_t extra_b = (uint64_t) (next_b - kBatchMax) * pre_per_tok_b + idx_pre_res_b;
                     if (extra_b <= headroom / 8u) {
                         pre_hip_batch_max = next_b;
                     } else {
@@ -14835,7 +14843,7 @@ class cuda_backend final : public backend {
                 }
             }
             if (pre_hip_batch_max > kBatchMax) {
-                const uint64_t extra_b = (uint64_t) (pre_hip_batch_max - kBatchMax) * pre_per_tok_b + (32ull << 20);
+                const uint64_t extra_b = (uint64_t) (pre_hip_batch_max - kBatchMax) * pre_per_tok_b + idx_pre_res_b;
                 if (gpu0_fixed + total_mand_est + extra_b <= devs_[0].budget) {
                     gpu0_fixed += extra_b;
                 } else {
@@ -14910,7 +14918,7 @@ class cuda_backend final : public backend {
                 const int target_cap = std::min<int>(2048, std::max<int>(kBatchMax, (int) opt.n_ubatch));
                 auto try_plan_bm = [&](int cand_bm) -> bool {
                     mixed_model_costs mc_try = mc;
-                    const uint64_t extra_ws = (uint64_t) (cand_bm - kBatchMax) * per_tok_b + (32ull << 20);
+                    const uint64_t extra_ws = (uint64_t) (cand_bm - kBatchMax) * per_tok_b + idx_pre_res_b;
                     mc_try.ws_margin_0      += extra_ws;
                     mc_try.ws_margin_n      += extra_ws;
                     mc_try.helper_ws_margin += extra_ws;
@@ -14936,7 +14944,7 @@ class cuda_backend final : public backend {
                     }
                 }
                 if (mixed_bm > kBatchMax) {
-                    const uint64_t extra_ws = (uint64_t) (mixed_bm - kBatchMax) * per_tok_b + (32ull << 20);
+                    const uint64_t extra_ws = (uint64_t) (mixed_bm - kBatchMax) * per_tok_b + idx_pre_res_b;
                     mc.ws_margin_0      += extra_ws;
                     mc.ws_margin_n      += extra_ws;
                     mc.helper_ws_margin += extra_ws;
@@ -16964,8 +16972,19 @@ class cuda_backend final : public backend {
             return false;
 #endif
         };
+        auto idx_cap_for = [&](int bm, uint64_t score_budget) -> int {
+            if (n_ctx_ == 0 || idx_score_row_b == 0) { return 1; }
+            const int by_budget = (bm > kBatchMax)
+                ? std::min<int>(bm, (int) std::min<uint64_t>(64ull, std::max<uint64_t>(1ull, score_budget / idx_score_row_b)))
+                : 1;
+            if (n_ctx_ <= 262144) {
+                const int floor_256k = (bm >= 512 ? 32 : (bm >= 256 ? 16 : kVerifyWindow));
+                return std::max<int>(floor_256k, by_budget);
+            }
+            return by_budget;
+        };
         const bool ar_f16_plan = (env_flag("MAYA_NC_AR_F16") != 0);
-        auto ws_bytes_for_dev = [&](size_t di_idx, int bm) -> uint64_t {
+        auto ws_bytes_for_dev = [&](size_t di_idx, int bm, uint64_t score_budget) -> uint64_t {
             const DevCtx & d   = devs_[di_idx];
             const int64_t g_w  = tp_ ? d.sh.g_n : G_;
             const int64_t gv_w = tp_ ? d.sh.gdp_v : GdpV_;
@@ -17020,13 +17039,7 @@ class cuda_backend final : public backend {
                                     std::max(x16_fl, dma_fl) + scr_fl + helper_fl +
                                     (size_t) q8_cap * (q8_max_in / 4u + q8_max_in / 32u) +
                                     (size_t) bm * 2u + ((dma_el + 255u) / 256u);
-            const uint64_t idx_row_b = (uint64_t) n_ctx_ * sizeof(float) + (uint64_t) topk_ * sizeof(int32_t);
-            const int idx_b_lim   = (bm > kBatchMax && n_ctx_ > 0)
-                ? std::min<int>(bm, (int) std::min<uint64_t>(64ull, std::max<uint64_t>(1ull, (32ull << 20) / std::max<uint64_t>(1ull, idx_row_b))))
-                : 1;
-            const int idx_cap     = std::max<int>(
-                (n_ctx_ <= 262144) ? (bm >= 512 ? 32 : (bm >= 256 ? 16 : kVerifyWindow)) : 1,
-                idx_b_lim);
+            const int idx_cap     = idx_cap_for(bm, score_budget);
             const int mqa_cap     = (bm >= 256) ? 64 : kVerifyWindow;
             const size_t sc_str   = (size_t) ((n_ctx_ + 3u) & ~3u);
             const size_t attn_fl  = (size_t) idx_cap * sc_str + (size_t) (h_w * topk_) +
@@ -17048,6 +17061,69 @@ class cuda_backend final : public backend {
 #endif
             return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + (16ull << 20);
         };
+        std::vector<uint32_t> sp_on_dev(devs_.size(), 0);
+        std::vector<uint32_t> gdp_on_dev(devs_.size(), 0);
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            if (tp_) {
+                for (size_t d = 0; d < devs_.size(); ++d) {
+                    if (hp.head_count_kv[il] > 0) { ++sp_on_dev[d]; }
+                    else { ++gdp_on_dev[d]; }
+                }
+            } else {
+                const size_t d = (size_t) layer_dev_[il];
+                if (hp.head_count_kv[il] > 0) { ++sp_on_dev[d]; }
+                else { ++gdp_on_dev[d]; }
+            }
+        }
+        if (mtp_) {
+            if (tp_) {
+                for (size_t d = 0; d < devs_.size(); ++d) { ++sp_on_dev[d]; }
+            } else {
+                ++sp_on_dev[0];
+            }
+        }
+        const uint64_t safety = 160ull << 20;
+        std::vector<uint64_t> dev_avail(devs_.size(), 0);
+        for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
+            cudaSetDevice(devs_[di_idx].runtime);
+            const uint64_t kv_need = (uint64_t) sp_on_dev[di_idx] * kv_state_bytes;
+            const uint64_t vw_need = (uint64_t) kVerifyWindow * (uint64_t) gdp_on_dev[di_idx] *
+                                     ((uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float)) /
+                                     (uint64_t) std::max<int>(1, tp_ ? tp_n_ : 1);
+            const uint64_t need = kv_need + vw_need + safety;
+            size_t f = 0, t = 0;
+            if (devs_[di_idx].integrated) {
+                const uint64_t used_uma = uploaded_vram + uma_direct_bytes_;
+                const uint64_t free_eff = (devs_[di_idx].budget > used_uma) ? (devs_[di_idx].budget - used_uma) : 0;
+                dev_avail[di_idx] = (free_eff > need) ? (free_eff - need) : 0;
+            } else if (cudaMemGetInfo(&f, &t) == cudaSuccess) {
+                const uint64_t free_eff = (uint64_t) f;
+                dev_avail[di_idx] = (free_eff > need) ? (free_eff - need) : 0;
+            }
+        }
+#if defined(MAYA_USE_SYCL)
+        const uint64_t idx_budget_lo  = 16ull << 20;
+        const uint64_t idx_budget_mid = 16ull << 20;
+        const uint64_t idx_budget_hi  = 16ull << 20;
+#else
+        // Size scores_idx adaptively from context & VRAM so idx_batch_cap stays >= 16 (WMMA tile) up to 1M:
+        // prefer 32 rows (capped at 128 MiB: 64 MiB @ 512K, 128 MiB @ 1M), else 16 rows (32 MiB @ 512K, 64 MiB @ 1M),
+        // else 32 MiB fallback on tight-VRAM devices. At <= 256K all three stay at 32 MiB (unchanged).
+        const uint64_t idx_budget_lo  = 32ull << 20;
+        const uint64_t idx_budget_mid = (n_ctx_ > 262144)
+            ? std::min<uint64_t>(128ull << 20, std::max<uint64_t>(idx_budget_lo, 16ull * idx_score_row_b))
+            : idx_budget_lo;
+        const uint64_t idx_budget_hi  = (n_ctx_ > 262144)
+            ? std::min<uint64_t>(128ull << 20, std::max<uint64_t>(idx_budget_mid, 32ull * idx_score_row_b))
+            : idx_budget_lo;
+#endif
+        auto all_devs_fit = [&](int bm, uint64_t score_budget) -> bool {
+            for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
+                if (ws_bytes_for_dev(di_idx, bm, score_budget) > dev_avail[di_idx]) { return false; }
+            }
+            return true;
+        };
+        uint64_t idx_score_budget = idx_budget_lo;
         if (!mixed_helper_) {
 #if defined(MAYA_USE_HIP)
             if (pre_hip_batch_max > kBatchMax && !tp_ && !use_vram_stage_) {
@@ -17055,46 +17131,6 @@ class cuda_backend final : public backend {
             } else
 #endif
             {
-                std::vector<uint32_t> sp_on_dev(devs_.size(), 0);
-                std::vector<uint32_t> gdp_on_dev(devs_.size(), 0);
-                for (uint32_t il = 0; il < n_layer_; ++il) {
-                    if (tp_) {
-                        for (size_t d = 0; d < devs_.size(); ++d) {
-                            if (hp.head_count_kv[il] > 0) { ++sp_on_dev[d]; }
-                            else { ++gdp_on_dev[d]; }
-                        }
-                    } else {
-                        const size_t d = (size_t) layer_dev_[il];
-                        if (hp.head_count_kv[il] > 0) { ++sp_on_dev[d]; }
-                        else { ++gdp_on_dev[d]; }
-                    }
-                }
-                if (mtp_) {
-                    if (tp_) {
-                        for (size_t d = 0; d < devs_.size(); ++d) { ++sp_on_dev[d]; }
-                    } else {
-                        ++sp_on_dev[0];
-                    }
-                }
-                const uint64_t safety  = 160ull << 20;
-                std::vector<uint64_t> dev_avail(devs_.size(), 0);
-                for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
-                    cudaSetDevice(devs_[di_idx].runtime);
-                    const uint64_t kv_need = (uint64_t) sp_on_dev[di_idx] * kv_state_bytes;
-                    const uint64_t vw_need = (uint64_t) kVerifyWindow * (uint64_t) gdp_on_dev[di_idx] *
-                                             ((uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float)) /
-                                             (uint64_t) std::max<int>(1, tp_ ? tp_n_ : 1);
-                    const uint64_t need = kv_need + vw_need + safety;
-                    size_t f = 0, t = 0;
-                    if (devs_[di_idx].integrated) {
-                        const uint64_t used_uma = uploaded_vram + uma_direct_bytes_;
-                        const uint64_t free_eff = (devs_[di_idx].budget > used_uma) ? (devs_[di_idx].budget - used_uma) : 0;
-                        dev_avail[di_idx] = (free_eff > need) ? (free_eff - need) : 0;
-                    } else if (cudaMemGetInfo(&f, &t) == cudaSuccess) {
-                        const uint64_t free_eff = (uint64_t) f;
-                        dev_avail[di_idx] = (free_eff > need) ? (free_eff - need) : 0;
-                    }
-                }
                 if (any_ssd_) {
                     batch_max_ = 64;
                 } else {
@@ -17109,13 +17145,23 @@ class cuda_backend final : public backend {
                     const int bm_cap = (any_ram_ && cpu_moe_) ? 2048 : 4096;
 #endif
                     const int cands[] = {4096, 2048, 1024, 512, 256, 128, 64};
-                    for (int bm : cands) {
-                        if (bm > bm_cap) { continue; }
-                        bool fits = true;
-                        for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
-                            if (ws_bytes_for_dev(di_idx, bm) > dev_avail[di_idx]) { fits = false; break; }
+                    bool picked = false;
+                    // For long contexts (>256K), prefer any bm >= 256 that keeps WMMA idx_batch_cap >= 16
+                    // over a larger bm that forces scalar indexing.
+                    const uint64_t tiers[] = {idx_budget_hi, idx_budget_mid, idx_budget_lo};
+                    for (int ti = 0; ti < 3 && !picked; ++ti) {
+                        const uint64_t tb = tiers[ti];
+                        if (ti > 0 && tb == tiers[ti - 1]) { continue; }
+                        const int min_bm = (n_ctx_ > 262144 && ti < 2) ? 256 : 64;
+                        for (int bm : cands) {
+                            if (bm > bm_cap || bm < min_bm) { continue; }
+                            if (all_devs_fit(bm, tb)) {
+                                batch_max_       = bm;
+                                idx_score_budget = tb;
+                                picked           = true;
+                                break;
+                            }
                         }
-                        if (fits) { batch_max_ = bm; break; }
                     }
                 }
                 if (const char * bm_env = std::getenv("MAYA_NC_BATCH_MAX")) {
@@ -17179,7 +17225,11 @@ class cuda_backend final : public backend {
                         NCCK(cudaHostAlloc(reinterpret_cast<void **>(&d.sdma_dn_tbl_h[b]), tbytes, cudaHostAllocPortable));
                         host_pinned_allocs_.push_back(d.sdma_up_tbl_h[b]);
                         host_pinned_allocs_.push_back(d.sdma_dn_tbl_h[b]);
-                        weights_bytes_ += (uint64_t) s * (up_st + dn_st) + 2u * tbytes;
+                        const uint64_t sdma_b = (uint64_t) s * (up_st + dn_st) + 2u * tbytes;
+                        weights_bytes_ += sdma_b;
+                        if (!dev_avail.empty()) {
+                            dev_avail[0] = (dev_avail[0] > sdma_b) ? (dev_avail[0] - sdma_b) : 0;
+                        }
                     }
                     const size_t max_pairs = (size_t) batch_max_ * std::max<uint32_t>(1, k_);
                     NCCK(cudaHostAlloc(&d.sdma_rids_h, max_pairs * sizeof(int32_t), cudaHostAllocPortable));
@@ -17201,17 +17251,14 @@ class cuda_backend final : public backend {
             }
         }
 #endif
-        idx_batch_max_ = 1;
-        if (batch_max_ > kBatchMax && n_ctx_ > 0) {
-            const uint64_t row_b = (uint64_t) n_ctx_ * sizeof(float) + (uint64_t) topk_ * sizeof(int32_t);
-#if defined(MAYA_USE_SYCL)
-            const uint64_t cap_b = 16ull << 20;
-#else
-            const uint64_t cap_b = 32ull << 20;  // cap extra batched-indexer scratch at 32 MiB
-#endif
-            const int max_b = (int) std::min<uint64_t>(64ull, std::max<uint64_t>(1ull, cap_b / std::max<uint64_t>(1ull, row_b)));
-            idx_batch_max_ = std::min<int>(batch_max_, max_b);
+        // Pick the largest scores_idx budget that fits alongside the chosen batch_max_ on every device.
+        idx_score_budget = idx_budget_lo;
+        if (all_devs_fit(batch_max_, idx_budget_hi)) {
+            idx_score_budget = idx_budget_hi;
+        } else if (all_devs_fit(batch_max_, idx_budget_mid)) {
+            idx_score_budget = idx_budget_mid;
         }
+        idx_batch_max_ = idx_cap_for(batch_max_, idx_score_budget);
 #if defined(MAYA_USE_HIP)
         const unsigned int tp_mapped_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
 #else
@@ -17534,9 +17581,7 @@ class cuda_backend final : public backend {
             float * x16_dma_buf = w.take(std::max(x16_floats, dma_f4 * 2u));
             w.x16 = reinterpret_cast<__half *>(x16_dma_buf);
             w.idx_score_stride = (int) ((n_ctx_ + 3u) & ~3u);
-            w.idx_batch_cap    = std::max<int>(
-                (n_ctx_ <= 262144) ? (batch_max_ >= 512 ? 32 : (batch_max_ >= 256 ? 16 : kVerifyWindow)) : 1,
-                idx_batch_max_);
+            w.idx_batch_cap    = idx_batch_max_;
             w.mqa_batch_cap    = (batch_max_ >= 256) ? 64 : kVerifyWindow;
             w.scores_idx       = w.take((size_t) w.idx_batch_cap * (size_t) w.idx_score_stride);
             w.scores_attn      = w.take((size_t) (h_w * topk_));
