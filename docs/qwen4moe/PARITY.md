@@ -21,7 +21,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
 - docs/SETTINGS.md: 788 rows of its setting tables name a setting (ds4 246, hy4 125, ik2 81, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 681 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (681).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 170, serve/server.py 20, serve/models.py 60.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 171, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 
