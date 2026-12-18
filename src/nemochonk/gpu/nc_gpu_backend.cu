@@ -14650,10 +14650,13 @@ class cuda_backend final : public backend {
             }
         }
 
-        // For non-Windows Tier-2 (e.g. WSL2 /mnt/c 9p where parallel pread beats mmap 3.5x), stage rare
-        // Tier-2 misses into a small reusable host scratch buffer so they never cross PCIe to the GPU.
+        // Read Tier-2 experts directly from OS-cached mmap (l.backing_up_h/dn_h) so hot experts
+        // stay resident in the OS page cache at full DDR bandwidth instead of crossing O_DIRECT on
+        // every decode step. Only bounce through parallel pread if explicitly requested or unmapped.
 #if !defined(_WIN32)
+        static const int cpu_t2_pread_env = env_flag("MAYA_NC_CPU_T2_PREAD");
         const bool use_t2_pread = cpu_moe_tier2_ && l.cpu_in_place &&
+                                  (cpu_t2_pread_env == 1 || !l.h_up_src || !l.h_dn_src) &&
                                   (l.up_df != nullptr) && l.up_df->is_open() &&
                                   (l.dn_df != nullptr) && l.dn_df->is_open();
         std::vector<tiers::SsdCopyJob> t2_jobs;
