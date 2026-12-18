@@ -44,7 +44,8 @@ only what changed and starts; the model is not downloaded again.
     MTP drafting. Measured on Maya-L: **Arc B580 Windows 11** `8.5` tok/s warm plain / `12.3` med (`13.1` peak) with
     MTP (`84.4` tok/s cold first-touch 2K prompt; up to `283–412` tok/s warm OS cache); **Arc B580 WSL2** (31 GiB VM
     RAM reading model over `/mnt/c` 9p) `1.8–2.2` tok/s plain / `2.2` med (`2.6` peak) with MTP (`47.0` tok/s 2K
-    prompt; store the model on native Linux ext4 for full Linux speed).
+    prompt; most of the WSL2 gap comes from reading the model from the Windows drive over `/mnt/c` and from WSL2's
+    default memory limit, so a copy on the Linux disk and a larger WSL2 memory limit help).
 - **Thinking length note:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens
   at the default level): leave `max_tokens` unset or at `8,192` or more, or pick a lower thinking level.
 
