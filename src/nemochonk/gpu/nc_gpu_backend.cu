@@ -12831,7 +12831,7 @@ class cuda_backend final : public backend {
                 int32_t best = -1;
                 float   p_top = 0.0f;
                 if (i == 0 && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
-                    (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
+                    (int) st.mtp_pend_toks.size() + 1 <= std::min(kVerifyWindow + 1, (int) batch_max_)) {
                     const int k = (int) st.mtp_pend_toks.size();
                     const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
                     std::vector<int32_t> fused_toks(st.mtp_pend_toks);
@@ -12996,7 +12996,7 @@ class cuda_backend final : public backend {
         const cudaStream_t st0 = mixed_helper_ ? devs_[0].stream : 0;
         int32_t best = -1;
         if (first && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
-            (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
+            (int) st.mtp_pend_toks.size() + 1 <= std::min(kVerifyWindow + 1, (int) batch_max_)) {
             const int k = (int) st.mtp_pend_toks.size();
             const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
             std::vector<int32_t> fused_toks(st.mtp_pend_toks);
@@ -16628,7 +16628,7 @@ class cuda_backend final : public backend {
 #else
         const bool mtp_graph_on = (mg_env != 0) && (g_env != 0);
 #endif
-        const bool can_graph = mtp_graph_on && (T <= kVerifyWindow) && (!mtp_token_embd_on_host_) &&
+        const bool can_graph = mtp_graph_on && (T <= std::min(kVerifyWindow + 1, (int) batch_max_)) && (!mtp_token_embd_on_host_) &&
                                (!mtp_layer_.has_helper) && (!any_ssd_) && (!use_vram_stage_) &&
                                (!promote_enabled_) && (!cpu_moe_ || mtp_layer_.ffn != ffn_kind::moe) &&
 #if defined(MAYA_USE_HIP)
@@ -16743,7 +16743,7 @@ class cuda_backend final : public backend {
                 if (bid == 0x7fffffff || pt < 0.0f) { bid = -1; pt = 0.0f; }
                 *best_out  = bid;
                 *p_top_out = pt;
-            } else if (st0 == 0) {
+            } else {
                 NCCK(cudaStreamSynchronize(gst));
             }
             return;
@@ -16768,6 +16768,8 @@ class cuda_backend final : public backend {
                 if (bid == 0x7fffffff || pt < 0.0f) { bid = -1; pt = 0.0f; }
                 *best_out  = bid;
                 *p_top_out = pt;
+            } else {
+                NCCK(cudaStreamSynchronize(st0));
             }
         } else {
             run_mtp_batch(st, tokens, nullptr, h_in, T, false, nullptr, false);
@@ -18281,8 +18283,8 @@ class cuda_backend final : public backend {
         const bool use_pipe_graph = can_graph && !pipe_segs_.empty() && pipe_segs_[0].di == 0;
         const bool use_mixed_graph = mixed_graph_on_ && mixed_helper_ && mixed_flag_sync_ &&
                                      (n_lead_devs_ == 1) && (embd == nullptr) && (!any_ssd_) &&
-                                     (!token_embd_on_host_) && (!use_vram_stage_) && (!promote_enabled_) &&
-                                     (T <= kVerifyWindow) &&
+                                     !(any_ram_ && cpu_moe_) && (!token_embd_on_host_) && (!use_vram_stage_) &&
+                                     (!promote_enabled_) && (T <= kVerifyWindow) &&
                                      !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
         if (mtp_) {
             flush_mtp_pipe(st);
@@ -18635,6 +18637,7 @@ class cuda_backend final : public backend {
                     }
                 }
             }
+            bool ran_eager_mtp = false;
             if (mtp_) {
                 const bool can_defer_mtp = (tokens != nullptr && embd == nullptr && T <= kVerifyWindow &&
                                             (T == 1 || (save_vw && vw_last_h_ != nullptr)) && !mtp_layer_.has_helper);
@@ -18649,6 +18652,7 @@ class cuda_backend final : public backend {
                                              cudaMemcpyDeviceToDevice, st0));
                         run_mtp_batch(st, tokens ? tokens + 1 : nullptr, embd ? embd + E_ : nullptr,
                                       d.ws.streams, T - 1, false, nullptr, false);
+                        ran_eager_mtp = true;
                     }
                 } else {
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
@@ -18657,9 +18661,10 @@ class cuda_backend final : public backend {
                                              cudaMemcpyDeviceToDevice, st0));
                     }
                     run_mtp_batch(st, tokens, embd, d.ws.streams, T, false, nullptr, false);
+                    ran_eager_mtp = true;
                 }
             }
-            if (mixed_helper_ || embd != nullptr || (used_graph_head && mtp_)) {
+            if ((mixed_helper_ && !used_graph_head) || embd != nullptr || (used_graph_head && ran_eager_mtp)) {
                 cudaSetDevice(d.runtime);
                 NCCK(cudaStreamSynchronize(st0));
             }
