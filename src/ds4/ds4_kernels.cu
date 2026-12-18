@@ -5,6 +5,7 @@
 #include "ds4_pdl.cuh"
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
+#include "ds4_index_tc_policy.hpp"
 #include "ds4_pool.hpp"
 
 #include <cuda_fp16.h>
@@ -5298,7 +5299,8 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #else
     static const bool tc_ok = tc_env == 1;
 #endif
-    if (tc && tc_ok && kfmt == kKvFp4p) {   // (the tensor cores: a block a tile, looping, ~2 blocks an SM)
+    const int min_t = index_tc_min_t();
+    if (tc && index_tc_admits_t(tc_ok, T, min_t) && kfmt == kKvFp4p) {   // (the tensor cores: a block a tile, looping, ~2 blocks an SM)
         static std::atomic<uint64_t> opted{0}, capable{0};   // (capable: compute capability 8.0+, CUDA - mma's int8; gfx11)
         static int sms[64] = {};
         int dev = 0;
@@ -5315,7 +5317,11 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                 cudaFuncSetAttribute(index_score_tc_kernel<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<5>());
                 cudaFuncSetAttribute(index_score_tc_kernel<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<6>());
                 capable.fetch_or(1ull << dev);
-                std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
+                if (min_t > 0)
+                    std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1, min_T=%d, T=%d)\n",
+                                 dev, min_t, T);
+                else
+                    std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
             } else {
                 std::fprintf(stderr, "ds4: CUDA%d indexer scores on CUDA cores (DS4_INDEX_TC=1 needs compute capability 8.0+)\n", dev);
             }
@@ -5328,9 +5334,14 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
             if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                 (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || (gfx12_on && std::strncmp(p.gcnArchName, "gfx12", 5) == 0))) {
                 capable.fetch_or(1ull << dev);
-                std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s; DS4_INDEX_TC=0: off)\n", dev,
-                             p.gcnArchName, std::strncmp(p.gcnArchName, "gfx12", 5) == 0 ? "DS4_INDEX_TC_GFX12=1"
-                             : tc_env == 1 ? "DS4_INDEX_TC=1" : "the default on RDNA 3");
+                const char* why = std::strncmp(p.gcnArchName, "gfx12", 5) == 0 ? "DS4_INDEX_TC_GFX12=1"
+                                  : tc_env == 1 ? "DS4_INDEX_TC=1" : "the default on RDNA 3";
+                if (min_t > 0)
+                    std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s, min_T=%d, T=%d; DS4_INDEX_TC=0: off)\n",
+                                 dev, p.gcnArchName, why, min_t, T);
+                else
+                    std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s; DS4_INDEX_TC=0: off)\n",
+                                 dev, p.gcnArchName, why);
             }
 #endif
             cudaDeviceGetAttribute(&sms[dev & 63], cudaDevAttrMultiProcessorCount, dev);
@@ -5397,7 +5408,8 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                    heads, n, cand, cand_stride, blk, lim, out, out_stride);
 }
 
-// whether the tensor cores' index_score kernel is on here (its one base the rows variant does not take)
+// whether the multi-conversation rows indexer can run (the tensor cores' kernel takes one base only, so rows stay on
+// when TC is off or gated above every decode window by MAYA_DS4_INDEX_TC_MIN_T)
 bool index_rows_ok() {
     static const int tc_env = [] {
         const char* e = std::getenv("DS4_INDEX_TC");
@@ -5408,7 +5420,7 @@ bool index_rows_ok() {
 #else
     static const bool tc_ok = tc_env == 1;
 #endif
-    return !tc_ok;
+    return index_rows_admits_decode(tc_ok, index_tc_min_t(), kWin);
 }
 
 // index_score over the rows of several conversations (k_rows.p[t] that row's conversation's keys) - the
