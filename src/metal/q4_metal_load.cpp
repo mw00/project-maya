@@ -320,6 +320,7 @@ bool Q4Metal::Impl::read_geometry(std::string& err) {
         g.ple_heads_per_ngram = (int) m.num("ple.heads_per_ngram", 0);
         g.ple_conv_kernel = (int) m.num("ple.conv_kernel", 0);
         g.ple_eos = (int32_t) m.num("ple.eos_token_id", 0);
+        g.ple_image = (int32_t) m.num("ple.image_token_id", 0);   // (optional: older files have no such key)
         g.ple_head_dim = (int) m.num("embedding_length_per_layer_input", 0);
         g.ple_n_heads = (g.ple_ngram - 1) * g.ple_heads_per_ngram;
         if (g.ple_layer < 0 || g.ple_layer >= g.n_layer || !g.recurrent[(size_t) g.ple_layer]) {
@@ -348,6 +349,17 @@ bool Q4Metal::Impl::read_geometry(std::string& err) {
         }
     }
 
+    // the order the rotary sections read an embedding row's components in (llm_graph_input_pos::set_input)
+    const int64_t so = gguf_find_key(c, "qwen4exp.rope.section_order");
+    if (so >= 0 && gguf_get_kv_type(c, so) == GGUF_TYPE_STRING) {
+        const std::string order = gguf_get_val_str(c, so);
+        if (order != "tyxz" && order != "zyxt") {
+            err = "unknown rope.section_order '" + order + "'";
+            return false;
+        }
+        g.rope_zyxt = order == "zyxt";
+    }
+
     // the stop tokens (a scalar or an array in the GGUF's tokenizer keys)
     const int64_t ek = gguf_find_key(c, "tokenizer.ggml.eos_token_id");
     if (ek >= 0) {
@@ -371,6 +383,9 @@ bool Q4Metal::Impl::read_geometry(std::string& err) {
             const char* s = gguf_get_arr_str(c, vk, i);
             if (!s || s[0] != '<' || s[1] != '|') continue;
             if (std::strcmp(s, "<|im_start|>") == 0) g.im_start = (int32_t) i;
+            if (std::strcmp(s, "<|image_pad|>") == 0) g.image_pad = (int32_t) i;
+            if (std::strcmp(s, "<|vision_start|>") == 0) g.vision_start = (int32_t) i;
+            if (std::strcmp(s, "<|vision_end|>") == 0) g.vision_end = (int32_t) i;
             for (const char* e : ends)
                 if (std::strcmp(s, e) == 0) g.eog.push_back((int32_t) i);
         }
@@ -554,18 +569,25 @@ bool Q4Metal::Impl::map_table(std::string& err) {
 
 // llama.cpp's llm_graph_input_qwen4exp_ple::set_input for one text sequence: the n-gram window of each token (an EOS
 // or the sequence start cuts it), hashed per n-gram size into the heads' row ranges, the rows concatenated
-bool Q4Metal::Impl::ple_rows_of(const int32_t* tok, int n, std::vector<float>& out, std::string& err) const {
+bool Q4Metal::Impl::ple_rows_of(const int32_t* tok, bool rows, int n, std::vector<float>& out,
+                                std::string& err) const {
     const int N = g.ple_ngram, G = g.ple_heads_per_ngram, d = g.ple_head_dim, nh = g.ple_n_heads;
     out.resize((size_t) nh * d * n);
     const ggml_to_float_t to_float = ple_type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(ple_type)->to_float;
+    // an embedding row stands in as the image token id, or EOS when the file names none (qwen4exp's PLE input)
+    const int32_t row_tok = g.ple_image != 0 ? g.ple_image : g.ple_eos;
+    auto tok_at = [&](int64_t q) -> int32_t {   // the id cell q hashes as
+        if (q >= pos) return rows ? row_tok : tok[q - pos];
+        return is_row[(size_t) q] ? row_tok : toks[(size_t) q];
+    };
     std::vector<uint64_t> c((size_t) N);
     for (int i = 0; i < n; ++i) {
         const int64_t p = pos + i;
-        c[0] = (uint64_t) (int64_t) tok[i];
+        c[0] = (uint64_t) (int64_t) tok_at(p);
         bool cut = false;
         for (int s = 1; s < N; ++s) {
             int64_t t = -1;
-            if (!cut && p - s >= 0) t = p - s >= pos ? tok[p - s - pos] : toks[(size_t) (p - s)];
+            if (!cut && p - s >= 0) t = tok_at(p - s);
             cut = cut || t < 0 || t == g.ple_eos;
             c[(size_t) s] = (uint64_t) (int64_t) (cut ? g.ple_eos : t);
         }

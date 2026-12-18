@@ -6,8 +6,14 @@
 // low-rank mixer in place of layer norms, Gated DeltaNet layers (a short convolution over the merged q/k/v, the
 // delta rule, a sigmoid-gated RMSNorm), full-attention layers behind the QSA indexer (keys mean-pooled in groups,
 // the best pools kept plus the incomplete tail), a softmax router over the experts beside one shared expert, and
-// the PLE n-gram table read as a few rows a token on one layer.  Text only: no MTP drafting and no vision tower yet.
-// q4_serve.cpp is the serve protocol on top (maya-metal-q4 --serve).
+// the PLE n-gram table read as a few rows a token on one layer.  No MTP drafting.  Pictures enter as embedding rows
+// (forward_rows) with their own M-RoPE positions; the vision tower that makes them is the CPU one of src/qwen4moe,
+// called by q4_serve.cpp, the serve protocol on top (maya-metal-q4 --serve).
+//
+// Cells and positions.  A cell is one input (a token or an embedding row) in the order read; the K, V and indexer
+// caches, the QSA pools and the causal order go by cell.  The rotary position of a text token is the one after the
+// last input's (t, t, t, 0); a picture's rows carry their own (t, y, x, z), and the text after it continues at the
+// position the caller gives (mtmd's p0 + max(nx, ny)).  Without pictures the two counts are equal.
 //
 // One slice of T tokens is one graph: every routed expert is resident, so nothing is cut at the routers.  The
 // n-gram table is not loaded: its file is memory-mapped and the rows a token reads are converted on the host.
@@ -47,6 +53,9 @@ struct Q4Geometry {
     int ple_layer = -1;       // -1: no PLE
     int ple_ngram = 0, ple_heads_per_ngram = 0, ple_n_heads = 0, ple_head_dim = 0, ple_conv_kernel = 0;
     int32_t ple_eos = 0;
+    // ple.image_token_id: the id an embedding row hashes as in the n-gram window (0: absent, ple_eos stands in)
+    int32_t ple_image = 0;
+    bool rope_zyxt = false;     // rope.section_order "zyxt": an embedding row's rotary sections read (z, y, x, t)
     std::vector<uint64_t> ple_mult, ple_off, ple_vocab;
     int64_t ctx_train = 0;
     std::vector<int32_t> eos;   // tokenizer.ggml.eos_token_id
@@ -55,6 +64,8 @@ struct Q4Geometry {
     // <|file_sep|>)
     std::vector<int32_t> eog;
     int32_t im_start = -1;      // the id of <|im_start|>, the token every turn of the chat template opens with
+    // the picture tokens of the chat template (-1: not in the vocabulary): <|image_pad|> is a picture's row in the ids
+    int32_t image_pad = -1, vision_start = -1, vision_end = -1;
 };
 
 // The part of the state that cannot be rewound: the Gated DeltaNet layers' conv windows and delta states and the
@@ -62,6 +73,7 @@ struct Q4Geometry {
 // a snapshot stays valid while the cells below `pos` hold the tokens they held when it was taken.
 struct Q4Snapshot {
     int64_t pos = -1;
+    int64_t next_t = -1;   // the rotary position the next text token takes (-1: pos)
     std::vector<uint8_t> data;
 };
 
@@ -92,7 +104,15 @@ class Q4Metal {
     bool forward(const std::vector<int32_t>& ids, std::vector<float>& logits, std::string& err);
     // the same with the logits of every token, row after row (n_vocab each): the parity tests read them
     bool forward_all(const std::vector<int32_t>& ids, std::vector<float>& logits, std::string& err);
+    // appends n embedding rows (n x n_embd floats, a picture's rows from the vision tower) at the current position,
+    // row i at the rotary position pos4[4*i .. 4*i+3] = (t, y, x, z); ids[i] is what tokens() records for the row
+    // (the prompt's <|image_pad|> id; nullptr records image_pad).  The text after them continues at next_t.  t must
+    // not go below the last input's.  logits: the last row's (all_rows: every row's)
+    bool forward_rows(const float* rows, int64_t n, const int32_t* pos4, const int32_t* ids, int64_t next_t,
+                      std::vector<float>& logits, std::string& err, bool all_rows = false);
     int64_t position() const;
+    // the rotary position the next text token takes (position() when no picture was read)
+    int64_t next_position() const;
     // the tokens at positions 0 .. position()-1
     const std::vector<int32_t>& tokens() const;
     size_t snapshot_bytes() const;                  // the size of one Q4Snapshot's data

@@ -25,6 +25,10 @@ void usage() {
                  "usage: maya-metal-q4 --gguf MODEL.gguf [--serve | --ids 1,2,3 [--n N]]\n"
                  "  --serve              the serve protocol on stdin and stdout (serve/server.py)\n"
                  "  --eos ID,ID          with --serve: the ids an answer ends at (default: the vocabulary's)\n"
+                 "  --mmproj FILE        with --serve: the model's vision projector (mmproj GGUF): pictures (GENI),\n"
+                 "                       read by the Qwen3-VL tower on the CPU\n"
+                 "  --image-max-tokens N with --mmproj: the most rows a picture is read at (mtmd's flag of that name;\n"
+                 "                       default: the projector's budget); the tower's CPU time grows with it\n"
                  "  --ple FILE           the n-gram table as a file of its own\n"
                  "  --max-context N      tokens the KV cache holds (default 8192)\n"
                  "  --ubatch N           prompt tokens per slice (default 256)\n"
@@ -68,7 +72,7 @@ int main(int argc, char** argv) {
         };
         if (a == "--gguf" || a == "--model" || a == "-m") gguf = next();
         else if (a == "--serve") serve = true;
-        else if (a == "--eos") {
+        else if (a == "--eos" || a == "--mmproj" || a == "--image-max-tokens") {
             rest.push_back(a);
             rest.push_back(next());
         }

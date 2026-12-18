@@ -3,6 +3,7 @@
 //   metal_q4_test MODEL.gguf ORACLE_DIR [--tol REL] [--greedy N]
 //   metal_q4_test MODEL.gguf ORACLE_DIR --against OTHER.gguf [--against-cpu 1] [--tol REL] [--decode-tol REL]
 //                 [--greedy N]
+//   metal_q4_test q4tiny-full.gguf VISION_DIR --e2e 1 [--mmproj FILE] [--tol REL] [--tower-tol REL] [--ubatch N]
 //
 // MODEL.gguf is one of the tiny qwen4exp files tools/qwen4/make_tiny_gguf.py writes (random weights, the real
 // tensor names and keys) and ORACLE_DIR its directory under tests/qwen4moe/oracle/: dumps written by libllama at
@@ -20,16 +21,33 @@
 // MAYA_Q4_ROWS=1 prints every position.
 // The use: a quantized file against a copy with the same weights dequantized to F32 (llama-quantize
 // --allow-requantize ... F32), which measures the quantized kernels apart from the reference's own rounding.
+// With --e2e, VISION_DIR is tests/qwen4moe/vision: e2e.q4o is libmtmd's and libllama's run (c1ba741d, CPU) of a
+// prompt with a picture on q4tiny-full (text, the 72 rows of the nonsquare picture at M-RoPE positions, text, then
+// 8 greedy tokens; tests/qwen4moe/vision/README.md).  Gates, each the logits against that run:
+//   e2e before      the 11 tokens before the picture, the last row
+//   e2e after       libmtmd's rows (forward_rows), then the 14 tokens after the picture, every row
+//   e2e generated   the 8 tokens one a forward
+//   e2e restore     the same after a restore point in the middle of the picture (the rotary position the text
+//                   continues at is part of the point), against the run above
+//   e2e tower       with --mmproj: the rows from the CPU tower (src/qwen4moe/q4_vision.cpp) on nonsquare.rgb, the
+//                   logits after the picture against --tower-tol (default 1e-3: the tower's GELU table can step one
+//                   F16 ulp from libmtmd's, tests/qwen4moe/vision/README.md), argmax gated where libmtmd's top-1
+//                   margin is above 1e-3
+// --ubatch N cuts the rows and the text into slices of N (pools then complete inside and across slices).
 // MAYA_Q4_CPU=1 runs the engine on ggml-cpu (the reference backend).  The numbers printed: relative L2 and largest
 // absolute difference of the logits, argmax agreement, the nodes of a one-token graph and the ops that did not run on
 // the GPU.
 #include "q4_metal.hpp"
+
+#include "q4_mmproj.h"   // src/qwen4moe: the projector file and the CPU vision tower (the e2e tower gate)
+#include "q4_vision.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -127,9 +145,186 @@ std::vector<int> iota(int n) {
     return v;
 }
 
+// --e2e: a prompt with a picture against libmtmd's run (see the top of this file)
+int run_e2e(const std::string& gguf, const std::string& dir, int argc, char** argv) {
+    double tol = 1e-3, tower_tol = 1e-3;
+    std::string mmproj;
+    int ubatch = 0;
+    for (int i = 3; i + 1 < argc; i += 2) {
+        if (!std::strcmp(argv[i], "--tol")) tol = std::atof(argv[i + 1]);
+        else if (!std::strcmp(argv[i], "--tower-tol")) tower_tol = std::atof(argv[i + 1]);
+        else if (!std::strcmp(argv[i], "--mmproj")) mmproj = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--ubatch")) ubatch = std::atoi(argv[i + 1]);
+    }
+    std::map<std::string, Record> g;
+    const char* need[] = {"tokens0", "pos0", "logits0_last", "image_pos", "image_embd", "image_n_pos", "image_pos0",
+                          "tokens2", "pos2", "logits2", "gen_tokens", "gen_logits"};
+    bool have = read_q4o(dir + "/e2e.q4o", g);
+    for (const char* k : need) have = have && g.count(k);
+    if (!have) {
+        std::fprintf(stderr, "metal_q4_test: cannot read %s/e2e.q4o\n", dir.c_str());
+        return 2;
+    }
+    const std::vector<int32_t> tok0 = g["tokens0"].i32(), tok2 = g["tokens2"].i32(), gen = g["gen_tokens"].i32();
+    const std::vector<int32_t> pos0 = g["pos0"].i32(), pos2 = g["pos2"].i32(), ipos = g["image_pos"].i32();
+    const std::vector<float> embd = g["image_embd"].f32();
+    const int64_t n_rows = (int64_t) g["image_embd"].dims[0];
+    const int32_t p0 = g["image_pos0"].i32()[0], n_pos = g["image_n_pos"].i32()[0];
+    // the positions are section-major (t..., y..., x..., z...); forward_rows takes (t, y, x, z) a row
+    std::vector<int32_t> pos4((size_t) (4 * n_rows));
+    for (int64_t i = 0; i < n_rows; ++i)
+        for (int s = 0; s < 4; ++s) pos4[(size_t) (4 * i + s)] = ipos[(size_t) (s * n_rows + i)];
+
+    maya::metal::Q4Options o;
+    if (const char* v = std::getenv("MAYA_Q4_CPU"); v && *v && *v != '0') o.use_gpu = false;
+    if (ubatch > 0) o.n_ubatch = ubatch;
+    maya::metal::Q4Metal model;
+    model.set_options(o);
+    std::string err;
+    if (!model.load(gguf, 256, err)) {
+        std::fprintf(stderr, "metal_q4_test: %s\n", err.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "metal_q4_test: %s\n", model.describe().c_str());
+    const size_t V = (size_t) model.geometry().n_vocab;
+    const int64_t E = model.geometry().n_embd;
+    if (g["logits0_last"].count() != V || (int64_t) g["image_embd"].dims[1] != E) {
+        std::fprintf(stderr, "metal_q4_test: e2e.q4o is not of this model (vocabulary %zu, width %lld)\n", V,
+                     (long long) E);
+        return 2;
+    }
+    int fails = 0;
+    auto fail = [&](const char* what) {
+        std::fprintf(stderr, "metal_q4_test: %s: %s\n", what, err.c_str());
+        return 1;
+    };
+    auto report = [&](const char* name, const Diff& d, double limit) {
+        const bool ok = d.rel < limit && d.argmax_same == d.rows;
+        std::printf("%-26s %s  rel L2 %.3e  max |diff| %.3e  argmax %d/%d\n", name, ok ? "OK" : "MISMATCH", d.rel,
+                    d.max_abs, d.argmax_same, d.rows);
+        if (!ok) ++fails;
+    };
+    auto check = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::printf("%-26s MISMATCH\n", what);
+            ++fails;
+        }
+    };
+    const std::vector<float> want0 = g["logits0_last"].f32(), want2 = g["logits2"].f32(), wantg = g["gen_logits"].f32();
+
+    // text, rows, text, then the generated tokens; the logits after the picture (tok2 rows, then the gen rows)
+    auto after = [&](const float* rows, const int32_t* p4, bool restore_mid, std::vector<float>& before,
+                     std::vector<float>& out) {
+        model.reset();
+        std::vector<float> lg;
+        if (!model.forward(tok0, lg, err)) return false;
+        before = lg;
+        const int64_t half = n_rows / 2 + 1;   // (an odd cut: the restore lands inside a pool)
+        if (restore_mid) {
+            maya::metal::Q4Snapshot snap;
+            if (!model.forward_rows(rows, half, p4, nullptr, p0 + n_pos, lg, err)) return false;
+            model.snapshot_save(snap);
+            // move on past the point with other inputs, then come back to it
+            if (!model.forward_rows(rows + half * E, n_rows - half, p4 + 4 * half, nullptr, p0 + n_pos, lg, err) ||
+                !model.forward(tok2, lg, err))
+                return false;
+            if (!model.snapshot_restore(snap)) {
+                err = "snapshot_restore refused the point";
+                return false;
+            }
+            if (!model.forward_rows(rows + half * E, n_rows - half, p4 + 4 * half, nullptr, p0 + n_pos, lg, err))
+                return false;
+        } else if (!model.forward_rows(rows, n_rows, p4, nullptr, p0 + n_pos, lg, err)) {
+            return false;
+        }
+        if (model.next_position() != pos2[0]) {
+            err = "the text after the picture continues at " + std::to_string(model.next_position()) + ", mtmd's at " +
+                  std::to_string(pos2[0]);
+            return false;
+        }
+        if (!model.forward_all(tok2, out, err)) return false;
+        for (const int32_t t : gen) {
+            if (!model.forward({t}, lg, err)) return false;
+            out.insert(out.end(), lg.begin(), lg.end());
+        }
+        return true;
+    };
+
+    std::vector<float> before, got;
+    if (!after(embd.data(), pos4.data(), false, before, got)) return fail("e2e");
+    check(pos0.size() == tok0.size() && pos0.back() == (int32_t) tok0.size() - 1 && p0 == (int32_t) tok0.size(),
+          "e2e positions before");
+    report("e2e before the picture", compare(before, {0}, want0, {0}, V), tol);
+    const int n2 = (int) tok2.size(), ng = (int) gen.size();
+    std::vector<int> r2 = iota(n2), rg((size_t) ng);
+    for (int i = 0; i < ng; ++i) rg[(size_t) i] = n2 + i;
+    report("e2e after (libmtmd rows)", compare(got, r2, want2, iota(n2), V), tol);
+    report("e2e generated", compare(got, rg, wantg, iota(ng), V), tol);
+
+    std::vector<float> got_r, before_r;
+    if (!after(embd.data(), pos4.data(), true, before_r, got_r)) return fail("e2e restore");
+    report("e2e restore mid-picture", compare(got_r, iota(n2 + ng), got, iota(n2 + ng), V), tol);
+
+    if (!mmproj.empty()) {
+        // the tower's own rows from the picture's bytes (nonsquare.rgb, the grid's size times the tower's factor)
+        try {
+            q4::mmproj_options mo;
+            mo.n_embd_text = (uint32_t) E;
+            std::unique_ptr<q4::mmproj> mp = q4::mmproj::load(mmproj, mo);
+            q4::vision_tower tw(*mp);
+            int32_t nx = 0, ny = 0;
+            for (int64_t i = 0; i < n_rows; ++i) {
+                ny = std::max(ny, pos4[(size_t) (4 * i + 1)] - p0 + 1);
+                nx = std::max(nx, pos4[(size_t) (4 * i + 2)] - p0 + 1);
+            }
+            q4::rgb_image pic;
+            pic.width = nx * tw.factor();
+            pic.height = ny * tw.factor();
+            FILE* f = std::fopen((dir + "/nonsquare.rgb").c_str(), "rb");
+            pic.rgb.resize((size_t) pic.width * pic.height * 3);
+            const bool read_ok = f && std::fread(pic.rgb.data(), 1, pic.rgb.size(), f) == pic.rgb.size();
+            if (f) std::fclose(f);
+            if (!read_ok) {
+                std::fprintf(stderr, "metal_q4_test: cannot read %s/nonsquare.rgb (%d x %d)\n", dir.c_str(),
+                             pic.width, pic.height);
+                return 2;
+            }
+            const q4::vision_output out = tw.encode(pic, p0);
+            check(out.n_rows() == n_rows && out.n_embd == E && out.pos == pos4 && out.p0 + out.n_pos == pos2[0],
+                  "e2e tower grid and positions");
+            std::vector<float> got_t;
+            if (out.n_rows() == n_rows && !after(out.embd.data(), out.pos.data(), false, before, got_t))
+                return fail("e2e tower");
+            if (!got_t.empty()) {
+                // argmax only where libmtmd's top-1 / top-2 margin is above 1e-3 (the vision README's top1_margin)
+                std::vector<float> want(want2);
+                want.insert(want.end(), wantg.begin(), wantg.end());
+                std::vector<int> rows;
+                for (int r = 0; r < n2 + ng; ++r) {
+                    std::vector<float> row(want.begin() + (long) r * (long) V, want.begin() + (long) (r + 1) * (long) V);
+                    std::partial_sort(row.begin(), row.begin() + 2, row.end(), std::greater<float>());
+                    if (row[0] - row[1] > 1e-3f) rows.push_back(r);
+                }
+                Diff d = compare(got_t, iota(n2 + ng), want, iota(n2 + ng), V);
+                const Diff da = compare(got_t, rows, want, rows, V);
+                d.rows = da.rows;
+                d.argmax_same = da.argmax_same;
+                report("e2e tower rows", d, tower_tol);
+            }
+        } catch (const std::exception& x) {
+            std::fprintf(stderr, "metal_q4_test: the vision tower: %s\n", x.what());
+            return 1;
+        }
+    }
+    std::printf("%s (%d gate%s failed)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
+    return fails ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 3; i + 1 < argc; i += 2)
+        if (!std::strcmp(argv[i], "--e2e") && std::atoi(argv[i + 1]) != 0) return run_e2e(argv[1], argv[2], argc, argv);
     if (argc < 3) {
         std::fprintf(stderr, "usage: metal_q4_test MODEL.gguf ORACLE_DIR [--tol REL] [--greedy N] "
                              "[--against OTHER.gguf [--against-cpu 1] [--decode-tol REL]]\n");

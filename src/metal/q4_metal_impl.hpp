@@ -63,6 +63,9 @@ struct Q4Metal::Impl {
     std::vector<Q4LayerState> ls;
     ggml_tensor* pool_tab = nullptr;   // [kpool, n_ctx/kpool] I32: pool p's member cells
     std::vector<int32_t> toks;         // the tokens at positions 0 .. pos-1 (the PLE n-gram windows read them)
+    std::vector<uint8_t> is_row;       // per cell: 1 for an embedding row (the PLE window reads it as ple_image)
+    std::vector<int32_t> cell_tyx;     // per cell: its rotary (t, y, x); a pooled key is rotated to its first member's
+    int64_t next_t = 0;                // the rotary position the next text token takes
     std::vector<uint8_t> arena;        // the graphs' ggml context (metadata only), kept between forwards
     std::map<std::string, int> cpu_ops;   // the last graph's nodes off the GPU
     int64_t n_ctx = 0;
@@ -79,9 +82,12 @@ struct Q4Metal::Impl {
     ggml_tensor* w(const std::string& name) const;     // nullptr if absent
     ggml_tensor* wl(int il, const char* suffix) const; // blk.<il>.<suffix>
     // the PLE input of tokens tok[0..n) at positions pos.. : [ple_n_heads * ple_head_dim, n] F32
-    bool ple_rows_of(const int32_t* tok, int n, std::vector<float>& out, std::string& err) const;
+    // (rows: the n inputs are embedding rows, hashed as ple_image; tok is then ignored)
+    bool ple_rows_of(const int32_t* tok, bool rows, int n, std::vector<float>& out, std::string& err) const;
     size_t graph_size(int T) const;
-    bool run_slice(const int32_t* tok, int T, bool all_rows, std::vector<float>& logits, std::string& err);
+    // one slice at cell pos: T tokens (tok), or T embedding rows (embd, n_embd floats each); pos4: T x (t, y, x, z)
+    bool run_slice(const int32_t* tok, const float* embd, const int32_t* pos4, int T, bool all_rows,
+                   std::vector<float>& logits, std::string& err);
 };
 
 }  // namespace maya::metal

@@ -9,6 +9,8 @@
 //                   a zero "null" cell under a -inf mask.
 //   PLE rows        the n-gram hash and the row gather run on the host from the mapped table; the graph receives
 //                   the rows as an input.
+// A slice of embedding rows (a picture) takes the rows in place of the token embedding and its rows' own M-RoPE
+// positions; everything after the embedding is the same graph (mtmd's batch of embeddings in llama.cpp).
 #include "q4_metal_impl.hpp"
 
 #include "ggml-alloc.h"
@@ -44,7 +46,7 @@ struct Builder {
     ggml_context* ctx;
     ggml_cgraph* gf;
     int T;          // tokens in the slice
-    int64_t p0;     // position of the slice's first token
+    int64_t p0;     // cell of the slice's first token (the caches, the pools and the causal order go by cell)
     std::vector<Upload> uploads;
     ggml_tensor* pos = nullptr;   // I32 [4*T]: the IMRoPE components (t, h, w, e) of each token
     std::vector<ggml_tensor*> routes;   // keep_routes: each layer's router choice, I32 [n_expert_used, T]
@@ -101,14 +103,28 @@ struct Builder {
                                (int) std::min<int64_t>(g.ctx_train, INT32_MAX), g.rope_theta, 1.0f, 0.0f, 1.0f, 32.0f,
                                1.0f);
     }
-    // n positions first, first + step, ...: a text token's components are (p, p, p, 0), a pool's (the position of its
-    // first member) are (p, p, p, p)
-    ggml_tensor* pos_input(int64_t first, int64_t step, int64_t n, bool pool) {
+    // the slice's positions: pos4 holds (t, y, x, z) per input (a text token's are (p, p, p, 0)); ggml_rope_multi
+    // reads them section-major, and a "zyxt" model's sections read an embedding row's as (z, y, x, t)
+    ggml_tensor* pos_input(const int32_t* pos4, int64_t n, bool rows) {
+        std::vector<int32_t> p((size_t) (4 * n));
+        const bool swap = rows && g.rope_zyxt;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t* q = pos4 + 4 * i;
+            p[(size_t) i] = swap ? q[3] : q[0];
+            p[(size_t) (n + i)] = q[1];
+            p[(size_t) (2 * n + i)] = q[2];
+            p[(size_t) (3 * n + i)] = swap ? q[0] : q[3];
+        }
+        return input(GGML_TYPE_I32, 4 * n, 1, p.data(), p.size() * sizeof(int32_t));
+    }
+    // pools first .. first+n-1, each rotated to its first member's cell as (t, y, x, t) (for text (p, p, p, p))
+    ggml_tensor* pool_pos_input(int64_t first, int64_t n, int64_t kp) {
         std::vector<int32_t> p((size_t) (4 * n));
         for (int64_t i = 0; i < n; ++i) {
-            const int32_t v = (int32_t) (first + i * step);
-            p[(size_t) i] = p[(size_t) (n + i)] = p[(size_t) (2 * n + i)] = v;
-            p[(size_t) (3 * n + i)] = pool ? v : 0;
+            const int32_t* c = m.cell_tyx.data() + 3 * (first + i) * kp;
+            p[(size_t) i] = p[(size_t) (3 * n + i)] = c[0];
+            p[(size_t) (n + i)] = c[1];
+            p[(size_t) (2 * n + i)] = c[2];
         }
         return input(GGML_TYPE_I32, 4 * n, 1, p.data(), p.size() * sizeof(int32_t));
     }
@@ -248,7 +264,7 @@ struct Builder {
                 pooled = pooled ? ggml_add(ctx, pooled, sl) : ggml_cont(ctx, sl);
             }
             pooled = rms(ggml_scale(ctx, pooled, 1.0f / (float) kp), m.wl(il, "indexer.k_norm.weight"));
-            pooled = rope(ggml_reshape_3d(ctx, pooled, kd, 1, nn), pos_input(pa * kp, kp, nn, true));
+            pooled = rope(ggml_reshape_3d(ctx, pooled, kd, 1, nn), pool_pos_input(pa, nn, kp));
             expand(ggml_cpy(ctx, ggml_reshape_2d(ctx, pooled, kd, nn),
                             ggml_view_2d(ctx, s.pooled, kd, nn, s.pooled->nb[1], (size_t) pa * s.pooled->nb[1])));
         }
@@ -444,19 +460,28 @@ size_t Q4Metal::Impl::graph_size(int T) const {
            g.recurrent.size() * (((size_t) T + kFloatGroup - 1) / kFloatGroup) * kGroupTensors;
 }
 
-bool Q4Metal::Impl::run_slice(const int32_t* tok, int T, bool all_rows, std::vector<float>& logits, std::string& err) {
+bool Q4Metal::Impl::run_slice(const int32_t* tok, const float* embd, const int32_t* pos4, int T, bool all_rows,
+                              std::vector<float>& logits, std::string& err) {
     const auto th = std::chrono::steady_clock::now();
     std::vector<float> ple_emb;
-    if (g.ple_layer >= 0 && !ple_rows_of(tok, T, ple_emb, err)) return false;
+    if (g.ple_layer >= 0 && !ple_rows_of(tok, embd != nullptr, T, ple_emb, err)) return false;
+    // the slice's cells' positions first: a pool this slice completes is rotated to its first member's
+    cell_tyx.resize((size_t) (3 * pos));
+    for (int i = 0; i < T; ++i) cell_tyx.insert(cell_tyx.end(), pos4 + 4 * i, pos4 + 4 * i + 3);
     const size_t nodes = graph_size(T);
     const size_t mem = ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false);
     if (arena.size() < mem) arena.resize(mem);
     ggml_init_params ip{mem, arena.data(), true};
     ggml_context* ctx = ggml_init(ip);
     Builder b{*this, g, ctx, ggml_new_graph_custom(ctx, nodes, false), T, pos, {}, nullptr};
-    b.pos = b.pos_input(pos, 1, T, false);
-    ggml_tensor* ids = b.input(GGML_TYPE_I32, T, 1, tok, (size_t) T * sizeof(int32_t));
-    ggml_tensor* e = ggml_get_rows(ctx, w("token_embd.weight"), ids);   // [n_embd, T] F32
+    b.pos = b.pos_input(pos4, T, embd != nullptr);
+    ggml_tensor* e;   // [n_embd, T] F32
+    if (embd) {
+        e = b.input(GGML_TYPE_F32, g.n_embd, T, embd, (size_t) T * (size_t) g.n_embd * sizeof(float));
+    } else {
+        ggml_tensor* ids = b.input(GGML_TYPE_I32, T, 1, tok, (size_t) T * sizeof(int32_t));
+        e = ggml_get_rows(ctx, w("token_embd.weight"), ids);
+    }
     // the wide residual starts as hc identical copies of the embedding
     ggml_tensor* R = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, e, g.n_embd, 1, T), g.n_embd, g.hc, T, 1);
     for (int il = 0; il < g.n_layer; ++il) {
@@ -551,7 +576,10 @@ void Q4Metal::reset() {
     Impl& m = *p_;
     if (m.pos > 0) m.zero_recurrent();   // the caches are positional; the recurrent states are not
     m.pos = 0;
+    m.next_t = 0;
     m.toks.clear();
+    m.is_row.clear();
+    m.cell_tyx.clear();
 }
 
 namespace {
@@ -571,16 +599,76 @@ bool run(Q4Metal::Impl& m, const std::vector<int32_t>& tokens, bool all_rows, st
             err = "token id " + std::to_string(t) + " is outside the vocabulary";
             return false;
         }
+    if (m.next_t + (int64_t) tokens.size() > INT32_MAX) {
+        err = "the rotary positions do not fit 32 bits";
+        return false;
+    }
     std::vector<float> rows;
+    std::vector<int32_t> pos4;
     if (all_rows) logits.clear();
     for (size_t at = 0; at < tokens.size(); at += (size_t) m.o.n_ubatch) {
         const int n = (int) std::min(tokens.size() - at, (size_t) m.o.n_ubatch);
-        if (!m.run_slice(tokens.data() + at, n, all_rows, all_rows ? rows : logits, err)) return false;
+        pos4.resize((size_t) (4 * n));
+        for (int i = 0; i < n; ++i) {   // a text position expands to (p, p, p, 0) (llama_batch_allocr)
+            const int32_t p = (int32_t) (m.next_t + i);
+            pos4[(size_t) (4 * i)] = pos4[(size_t) (4 * i + 1)] = pos4[(size_t) (4 * i + 2)] = p;
+            pos4[(size_t) (4 * i + 3)] = 0;
+        }
+        if (!m.run_slice(tokens.data() + at, nullptr, pos4.data(), n, all_rows, all_rows ? rows : logits, err))
+            return false;
         if (all_rows) logits.insert(logits.end(), rows.begin(), rows.end());
         m.toks.insert(m.toks.end(), tokens.begin() + (long) at, tokens.begin() + (long) at + n);
+        m.is_row.insert(m.is_row.end(), (size_t) n, 0);
+        m.pos += n;
+        m.next_t += n;
+        m.st.tokens += (uint64_t) n;
+    }
+    return true;
+}
+
+bool run_rows(Q4Metal::Impl& m, const float* embd, int64_t n_rows, const int32_t* pos4, const int32_t* ids,
+              int64_t next_t, bool all_rows, std::vector<float>& logits, std::string& err) {
+    if (n_rows <= 0 || !embd || !pos4) {
+        err = "empty forward of embedding rows";
+        return false;
+    }
+    if (m.pos + n_rows > m.n_ctx) {
+        err = "context full (" + std::to_string(m.n_ctx) + " tokens)";
+        return false;
+    }
+    int32_t prev = m.pos > 0 ? m.cell_tyx[(size_t) (3 * (m.pos - 1))] : -1;
+    for (int64_t i = 0; i < n_rows; ++i) {
+        const int32_t t = pos4[4 * i];
+        if (t < 0 || t < prev) {
+            err = "embedding row position " + std::to_string(t) + " comes before the last position " +
+                  std::to_string(prev);
+            return false;
+        }
+        prev = t;
+        if (ids && (ids[i] < 0 || ids[i] >= m.g.n_vocab)) {
+            err = "token id " + std::to_string(ids[i]) + " is outside the vocabulary";
+            return false;
+        }
+    }
+    if (next_t <= prev || next_t > INT32_MAX) {
+        err = "the text after the rows would continue at " + std::to_string(next_t) + ", not after " +
+              std::to_string(prev);
+        return false;
+    }
+    const int32_t stand_in = m.g.image_pad >= 0 ? m.g.image_pad : 0;
+    std::vector<float> rows;
+    if (all_rows) logits.clear();
+    for (int64_t at = 0; at < n_rows; at += m.o.n_ubatch) {
+        const int n = (int) std::min<int64_t>(n_rows - at, m.o.n_ubatch);
+        if (!m.run_slice(nullptr, embd + at * m.g.n_embd, pos4 + 4 * at, n, all_rows, all_rows ? rows : logits, err))
+            return false;
+        if (all_rows) logits.insert(logits.end(), rows.begin(), rows.end());
+        for (int i = 0; i < n; ++i) m.toks.push_back(ids ? ids[at + i] : stand_in);
+        m.is_row.insert(m.is_row.end(), (size_t) n, 1);
         m.pos += n;
         m.st.tokens += (uint64_t) n;
     }
+    m.next_t = next_t;
     return true;
 }
 
@@ -594,7 +682,13 @@ bool Q4Metal::forward_all(const std::vector<int32_t>& tokens, std::vector<float>
     return run(*p_, tokens, true, logits, err);
 }
 
+bool Q4Metal::forward_rows(const float* rows, int64_t n, const int32_t* pos4, const int32_t* ids, int64_t next_t,
+                           std::vector<float>& logits, std::string& err, bool all_rows) {
+    return run_rows(*p_, rows, n, pos4, ids, next_t, all_rows, logits, err);
+}
+
 int64_t Q4Metal::position() const { return p_->pos; }
+int64_t Q4Metal::next_position() const { return p_->next_t; }
 const std::vector<int32_t>& Q4Metal::tokens() const { return p_->toks; }
 
 size_t Q4Metal::snapshot_bytes() const {
@@ -607,6 +701,7 @@ size_t Q4Metal::snapshot_bytes() const {
 
 void Q4Metal::snapshot_save(Q4Snapshot& snap) const {
     snap.pos = p_->pos;
+    snap.next_t = p_->next_t;
     snap.data.resize(snapshot_bytes());
     size_t at = 0;
     for (const Q4LayerState& s : p_->ls)
@@ -628,7 +723,10 @@ bool Q4Metal::snapshot_restore(const Q4Snapshot& snap) {
                 at += ggml_nbytes(t);
             }
     m.pos = snap.pos;
+    m.next_t = snap.next_t >= 0 ? snap.next_t : snap.pos;
     m.toks.resize((size_t) snap.pos);
+    m.is_row.resize((size_t) snap.pos);
+    m.cell_tyx.resize((size_t) (3 * snap.pos));
     return true;
 }
 int64_t Q4Metal::max_context() const { return p_->n_ctx; }

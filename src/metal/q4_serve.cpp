@@ -3,7 +3,8 @@
 // facts and the conversation cache are the ones the server's Qwen4 chat layer (serve/qwen4moe_chat.py) reads and
 // sends, so one config with this program as its "exe" serves the model.
 //
-//   in:  GEN <max_new> [key=value ...] <id,id,...>   STOP   PAUSE [keep]   WRAP   QUIT
+//   in:  GEN <max_new> [key=value ...] <id,id,...>   GENI <max_new> [key=value ...] <pictures> <id,id,...>
+//        STOP   PAUSE [keep]   WRAP   QUIT
 //   out: INFO ... / NOTE ... / READY <ctx> stop pause, then per request PP ..., T <id> ... (each followed by its
 //        LP line with logprobs=), STAT ..., DONE ...
 //        (a refused request: ERR <message> and DONE 0 ... cancel)
@@ -22,10 +23,21 @@
 // The thinking budget: think_budget / think_end (the hard close), think_end_also, WRAP, and the soft close at a
 // sentence's or line's end (think_soft with the server's tables), all in the decode, so a close never restarts the
 // request.  Sampling is the shared chain (sampler.cpp).  logprobs=<n> adds an LP line after each T (PROTOCOL.md 4.5).
-// Not here: pictures (GENI is refused), drafting (the spec keys are read and change nothing), several conversations
-// at once.
+//
+// Pictures (PROTOCOL.md 3.3, with --mmproj): GENI names an MMI1 file of pictures already resized by the server, each
+// placed at its first <|image_pad|> in the ids.  The Qwen3-VL tower of src/qwen4moe (q4_vision.cpp, on the CPU)
+// turns a picture into rows that are read in place of its image tokens, at mtmd's positions (row i of an nx x ny
+// grid placed at p0 at (p0, p0 + i / nx, p0 + i % nx, 0); the text after it continues at p0 + max(nx, ny)).  The rows
+// are kept by the picture's pixels and p0 (at most MAYA_Q4_PICTURES, 8), and the tower runs only for a picture the
+// reused prefix does not hold.  The cache compares cells by key: a text token's id, a picture row's picture digest
+// and index, so the same image tokens with other pixels are not taken for the cells read before.
+//
+// Not here: drafting (the spec keys are read and change nothing), several conversations at once.
 #include "q4_metal.hpp"
 #include "sampler.hpp"
+
+#include "q4_mmproj.h"   // src/qwen4moe: the projector file and the vision tower (CPU, FP32)
+#include "q4_vision.h"
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +50,8 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -185,7 +199,54 @@ struct Request {
     long long tail = 0, shared = 0;
     long long logprobs = -1;   // -1: no LP lines; 0..kLogprobsMax: an LP line after each T with that many alternatives
     bool cold = false;
+    bool geni = false;         // GENI: the pictures' MMI1 file is the field before the ids
+    std::string pictures;
 };
+
+// A picture of a GENI prompt: its pixels, where it sits, its grid, and its rows once the tower has read it.
+struct Picture {
+    q4::mmi1_picture src;
+    int64_t p0 = 0;            // the rotary position of its rows' t
+    int32_t nx = 0, ny = 0;    // rows across and down
+    int64_t next_t = 0;        // where the text after it continues: p0 + max(nx, ny)
+    uint64_t digest = 0;
+    std::shared_ptr<const q4::vision_output> out;
+    int64_t n_rows() const { return (int64_t) nx * ny; }
+};
+
+// The prompt laid out: runs of text tokens and pictures' rows, and every input's cache key.
+struct Layout {
+    struct Piece {
+        size_t at = 0, n = 0;   // the ids [at, at + n)
+        int pic = -1;           // -1: text; else the picture whose rows these are
+    };
+    std::vector<Piece> pieces;
+    std::vector<Picture> pics;
+    std::vector<uint64_t> keys;   // per input: a text token's id; a picture row: kRowKey | (digest and row mixed)
+};
+
+constexpr uint64_t kRowKey = 1ull << 63;
+
+// FNV-1a over the picture's size and bytes (a cache key, not a checksum anyone else reads)
+uint64_t picture_digest(const q4::rgb_image& im) {
+    uint64_t h = 1469598103934665603ull;
+    auto eat = [&h](const void* p, size_t n) {
+        const unsigned char* b = (const unsigned char*) p;
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    };
+    eat(&im.width, sizeof im.width);
+    eat(&im.height, sizeof im.height);
+    eat(im.rgb.data(), im.rgb.size());
+    return h;
+}
+
+uint64_t row_key(uint64_t digest, int64_t row) {
+    uint64_t x = digest ^ ((uint64_t) row * 0x9E3779B97F4A7C15ull);
+    x ^= x >> 31;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 29;
+    return kRowKey | (x >> 1);
+}
 
 struct Point {
     Q4Snapshot snap;
@@ -203,6 +264,20 @@ struct Server {
     long long every = 4096, written_every = 1024;
     int chunk = 256;                   // prompt tokens a forward() takes
     bool no_reuse = false;
+    // the live state's cells as keys (Layout::keys): what a new prompt's prefix is compared with
+    std::vector<uint64_t> live;
+
+    // pictures (--mmproj)
+    std::unique_ptr<q4::mmproj> proj;
+    std::unique_ptr<q4::vision_tower> tower;
+    std::string vision_off;            // why --mmproj could not be used ("": it loaded, or none was given)
+    int vision_threads = 0;            // 0: every core
+    struct Kept {
+        std::shared_ptr<const q4::vision_output> out;
+        uint64_t used = 0;
+    };
+    std::map<std::pair<uint64_t, int64_t>, Kept> kept;   // (digest, p0) -> rows
+    size_t max_kept = 8;
 
     void done_refused(size_t n) {
         std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", n);
@@ -267,6 +342,14 @@ struct Server {
         }
         ids_s = fields.back();
         fields.pop_back();
+        if (r.geni) {   // (3.3: the second-to-last field is the pictures' file, an absolute path as it is)
+            if (fields.empty() || fields.back().find('=') != std::string::npos) {
+                e = "malformed GENI line: no pictures' file before the token ids";
+                return false;
+            }
+            r.pictures = fields.back();
+            fields.pop_back();
+        }
         for (const std::string& f : fields) {
             const size_t eq = f.find('=');
             if (eq == std::string::npos || eq == 0) {
@@ -407,12 +490,174 @@ struct Server {
     }
 
     void gen(const std::string& line) {
-        if (line.rfind("GENI", 0) == 0)
-            return refuse("maya-metal-q4 serves text only (the vision tower is not wired on this backend yet)");
         Request r;
+        r.geni = line.rfind("GENI", 0) == 0;
         std::string e;
         if (!parse(line, r, e)) return refuse(e, r.prompt.size());
-        run(r);
+        Layout lay;
+        if (!lay_out(r, lay, e)) return refuse(e, r.prompt.size());
+        run(r, lay);
+    }
+
+    // ---- pictures (PROTOCOL.md 3.3)
+
+    // The prompt's pieces and keys; a GENI's pictures are read from its file and checked against the ids (the tower
+    // runs later, only for the pictures the reused prefix does not hold).  false: e says why the request is refused.
+    bool lay_out(const Request& r, Layout& lay, std::string& e) {
+        const std::vector<int32_t>& ids = r.prompt;
+        const size_t n = ids.size();
+        lay.keys.assign(ids.begin(), ids.end());
+        for (uint64_t& k : lay.keys) k = (uint64_t) (uint32_t) k;
+        if (!r.geni) {
+            lay.pieces.push_back({0, n, -1});
+            return true;
+        }
+        if (!proj) {
+            e = "GENI: this engine reads no pictures (" +
+                (vision_off.empty() ? std::string("it was started without --mmproj, so it has no vision tower")
+                                    : "--mmproj could not be used: " + vision_off) +
+                "); send the prompt with GEN";
+            return false;
+        }
+        std::vector<q4::mmi1_picture> pics;
+        try {
+            pics = q4::vision_read_mmi1(r.pictures);
+        } catch (const std::exception& x) {
+            e = std::string("GENI: ") + x.what();
+            return false;
+        }
+        if (pics.empty()) {
+            e = "GENI: " + r.pictures + " holds no picture";
+            return false;
+        }
+        std::stable_sort(pics.begin(), pics.end(),
+                         [](const q4::mmi1_picture& a, const q4::mmi1_picture& b) { return a.start < b.start; });
+        const int32_t factor = (int32_t) proj->hp().factor();
+        const int32_t pad = model.geometry().image_pad;
+        int64_t next = 0;    // the rotary position the next input takes
+        size_t cursor = 0;   // the next id not yet laid out
+        for (size_t i = 0; i < pics.size(); ++i) {
+            q4::mmi1_picture& p = pics[i];
+            if (p.start < (int64_t) cursor || p.start >= (int64_t) n) {
+                e = "GENI: picture " + std::to_string(i + 1) + " is placed at " + std::to_string(p.start) +
+                    ": it must lie inside the prompt's " + std::to_string(n) + " ids and after the picture before it";
+                return false;
+            }
+            const int32_t w = p.image.width, h = p.image.height;
+            if (w < factor || h < factor || w % factor != 0 || h % factor != 0) {
+                e = "GENI: picture " + std::to_string(i + 1) + " is " + std::to_string(w) + " x " + std::to_string(h) +
+                    " pixels; its sides must be multiples of " + std::to_string(factor) + " (INFO vision_patch x vision_merge)";
+                return false;
+            }
+            if ((size_t) p.start > cursor) lay.pieces.push_back({cursor, (size_t) p.start - cursor, -1});
+            next += p.start - (int64_t) cursor;
+            Picture pic;
+            pic.p0 = next;
+            pic.nx = w / factor;
+            pic.ny = h / factor;
+            pic.next_t = next + std::max(pic.nx, pic.ny);
+            const int64_t rows = pic.n_rows();
+            if (p.start + rows > (int64_t) n) {
+                e = "GENI: picture " + std::to_string(i + 1) + " needs " + std::to_string(rows) +
+                    " image tokens from " + std::to_string(p.start) + "; the prompt's ids hold " +
+                    std::to_string(n - (size_t) p.start);
+                return false;
+            }
+            for (int64_t k = 0; k < rows; ++k)
+                if (pad >= 0 && ids[(size_t) (p.start + k)] != pad) {
+                    e = "GENI: the prompt's ids from " + std::to_string(p.start) + " are not the picture's image " +
+                        "tokens (id " + std::to_string(pad) + "); the server writes " + std::to_string(rows) + " of them there";
+                    return false;
+                }
+            if (pic.next_t > INT32_MAX) {
+                e = "GENI: the prompt's positions do not fit 32 bits";
+                return false;
+            }
+            pic.digest = picture_digest(p.image);
+            for (int64_t k = 0; k < rows; ++k) lay.keys[(size_t) (p.start + k)] = row_key(pic.digest, k);
+            pic.src = std::move(p);
+            lay.pieces.push_back({(size_t) pic.src.start, (size_t) rows, (int) lay.pics.size()});
+            lay.pics.push_back(std::move(pic));
+            cursor = (size_t) (lay.pics.back().src.start + rows);
+            next = lay.pics.back().next_t;
+        }
+        if (cursor < n) lay.pieces.push_back({cursor, n - cursor, -1});
+        if (next + (int64_t) (n - cursor) > INT32_MAX) {
+            e = "GENI: the prompt's positions do not fit 32 bits";
+            return false;
+        }
+        return true;
+    }
+
+    // a picture's rows: kept ones by its pixels and p0, else the tower (built at the first picture) reads it now
+    bool encode(Picture& pic, std::string& e) {
+        if (pic.out) return true;
+        const auto key = std::make_pair(pic.digest, pic.p0);
+        static uint64_t clock = 0;
+        if (auto it = kept.find(key); it != kept.end()) {
+            it->second.used = ++clock;
+            pic.out = it->second.out;
+            return true;
+        }
+        try {
+            if (!tower) {
+                q4::vision_options vo;
+                vo.n_threads = vision_threads;
+                tower.reset(new q4::vision_tower(*proj, vo));
+            }
+            const q4::rgb_image& im = pic.src.image;
+            std::printf("NOTE the vision tower reads a picture of %d x %d pixels (%d x %d rows) at position %lld\n",
+                        im.width, im.height, pic.nx, pic.ny, (long long) pic.p0);
+            std::fflush(stdout);
+            const auto t0 = std::chrono::steady_clock::now();
+            auto out = std::make_shared<q4::vision_output>(tower->encode(tower->prepare(im), (int32_t) pic.p0));
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (out->n_rows() != pic.n_rows() || out->n_embd != model.geometry().n_embd ||
+                out->p0 + out->n_pos != pic.next_t) {
+                e = "GENI: the vision tower gave " + std::to_string(out->n_rows()) + " rows of " +
+                    std::to_string(out->n_embd) + " for a grid of " + std::to_string(pic.n_rows()) + " rows of " +
+                    std::to_string(model.geometry().n_embd);
+                return false;
+            }
+            std::fprintf(stderr, "maya-metal-q4: vision: picture %d x %d, %lld rows read in %.0f ms on %d threads at "
+                                 "position %lld; the text after it continues at %lld\n",
+                         im.width, im.height, (long long) out->n_rows(), ms, tower->n_threads(), (long long) pic.p0,
+                         (long long) pic.next_t);
+            pic.out = out;
+        } catch (const std::exception& x) {
+            e = std::string("GENI: ") + x.what();
+            return false;
+        }
+        while (!kept.empty() && kept.size() >= max_kept) {
+            auto lru = kept.begin();
+            for (auto it = kept.begin(); it != kept.end(); ++it)
+                if (it->second.used < lru->second.used) lru = it;
+            kept.erase(lru);
+        }
+        if (max_kept > 0) kept[key] = Kept{pic.out, ++clock};
+        return true;
+    }
+
+    // reads the prompt's inputs [a, b) at the live state (position a); the last forward's logits in logits
+    bool read(const Request& r, Layout& lay, size_t a, size_t b, std::vector<float>& logits, std::string& e) {
+        for (const Layout::Piece& pc : lay.pieces) {
+            const size_t lo = std::max(a, pc.at), hi = std::min(b, pc.at + pc.n);
+            if (lo >= hi) continue;
+            if (pc.pic < 0) {
+                if (!model.forward(std::vector<int32_t>(r.prompt.begin() + (long) lo, r.prompt.begin() + (long) hi),
+                                   logits, e))
+                    return false;
+            } else {
+                Picture& pic = lay.pics[(size_t) pc.pic];
+                if (!encode(pic, e)) return false;
+                const size_t k = lo - pc.at;
+                if (!model.forward_rows(pic.out->embd.data() + k * (size_t) pic.out->n_embd, (int64_t) (hi - lo),
+                                        pic.out->pos.data() + 4 * k, r.prompt.data() + lo, pic.next_t, logits, e))
+                    return false;
+            }
+            live.insert(live.end(), lay.keys.begin() + (long) lo, lay.keys.begin() + (long) hi);
+        }
+        return true;
     }
 
     // ---- restore points
@@ -450,7 +695,7 @@ struct Server {
     }
 
     // ---- one request
-    void run(Request& r) {
+    void run(Request& r, Layout& lay) {
         const std::vector<int32_t>& prompt = r.prompt;
         const int n_vocab = model.geometry().n_vocab;
         const size_t n = prompt.size();
@@ -459,6 +704,7 @@ struct Server {
         const auto t0 = std::chrono::steady_clock::now();
         auto fail = [&](const std::string& m, long long produced) {
             model.reset();
+            live.clear();
             points.clear();
             std::printf("ERR %s\n", m.c_str());
             std::printf("DONE %lld %zu 0.0 0.0 cancel 0 0 0 0 0\n", produced, n);
@@ -468,9 +714,9 @@ struct Server {
         // where the prompt goes on from: the live state, else the furthest point under the common prefix
         size_t reuse = 0;
         if (!r.cold && !no_reuse) {
-            const std::vector<int32_t>& live = model.tokens();
+            const std::vector<uint64_t>& keys = lay.keys;
             size_t common = 0;
-            while (common < live.size() && common < n && live[common] == prompt[common]) ++common;
+            while (common < live.size() && common < n && live[common] == keys[common]) ++common;
             const size_t most = std::min(common, n - 1);   // one token at least is read, for the logits
             if (live.size() == common && live.size() <= most) {
                 reuse = live.size();
@@ -486,7 +732,11 @@ struct Server {
             }
         }
         if (reuse == 0) model.reset();
+        live.resize(reuse);
         drop_points_after((int64_t) reuse);
+        // the pictures this read needs, before the first PP: the tower is the one slow step of such a request
+        for (const Layout::Piece& pc : lay.pieces)
+            if (pc.pic >= 0 && pc.at + pc.n > reuse && !encode(lay.pics[(size_t) pc.pic], e)) return fail(e, 0);
 
         // the points this read takes, by priority: before the last token, the root, the last turn, the server's,
         // then every `every` tokens from the end back; the first max_points of them
@@ -534,8 +784,7 @@ struct Server {
             while (next_plan < plan.size() && plan[next_plan].first <= at) ++next_plan;
             size_t end = std::min(at + (size_t) chunk, n - 1);
             if (next_plan < plan.size()) end = std::min(end, plan[next_plan].first);
-            if (!model.forward(std::vector<int32_t>(prompt.begin() + (long) at, prompt.begin() + (long) end), logits, e))
-                return fail(e, 0);
+            if (!read(r, lay, at, end, logits, e)) return fail(e, 0);
             at = end;
             if (next_plan < plan.size() && plan[next_plan].first == at) take_point(plan[next_plan].second);
             pp(at);
@@ -545,7 +794,7 @@ struct Server {
         const bool reading_done = std::strcmp(finish, "cancel") != 0;
         if (reading_done) {
             if (model.position() == (int64_t) n - 1 && n > 1) take_point(false);   // (also when all of it was reused)
-            if (!model.forward({prompt.back()}, logits, e)) return fail(e, 0);
+            if (!read(r, lay, n - 1, n, logits, e)) return fail(e, 0);
             pp(n);
             t1 = std::chrono::steady_clock::now();
         }
@@ -597,6 +846,7 @@ struct Server {
                 for (int32_t fed = -1;;) {
                     if (fed >= 0) {   // (on_token checked STOP: the last token written is never read)
                         if (!model.forward({fed}, logits, e)) return fail(e, produced);
+                        live.push_back((uint64_t) (uint32_t) fed);
                         if (written_every > 0 && produced % written_every == 0) take_point(false);
                     }
                     int32_t t;
@@ -641,6 +891,16 @@ int q4_serve(Q4Metal& model, const std::vector<std::string>& args) {
     Server s{model, {}, {}, {}};
     const Q4Geometry& g = model.geometry();
     s.eos = g.eog;
+    std::string mmproj_path;
+    long long image_max_tokens = 0;   // 0: the projector's pixel budget
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == "--mmproj") mmproj_path = args[i + 1];
+        if (args[i] == "--image-max-tokens" && (!whole(args[i + 1], image_max_tokens) || image_max_tokens < 1 ||
+                                                image_max_tokens > INT_MAX)) {
+            std::fprintf(stderr, "maya-metal-q4: --image-max-tokens takes a whole number of 1 or more\n");
+            return 2;
+        }
+    }
     for (size_t i = 0; i + 1 < args.size(); ++i)
         if (args[i] == "--eos") {   // replaces the end set
             std::vector<long long> l;
@@ -664,6 +924,38 @@ int q4_serve(Q4Metal& model, const std::vector<std::string>& args) {
     s.every = env_ll("MAYA_Q4_SNAPSHOT_EVERY", 4096);
     s.written_every = env_ll("MAYA_Q4_SNAPSHOT_WRITTEN", 1024);
     s.no_reuse = env_ll("MAYA_Q4_NO_REUSE", 0) != 0;
+    // pictures: the projector is read at the start (its tensors stay mapped), the tower is built at the first picture.
+    // A projector this build cannot use leaves the model text only: INFO says vision=off and a GENI is refused with
+    // the reason (a config the setup wrote must not stop the model answering)
+    if (!mmproj_path.empty()) {
+        if (g.image_pad < 0 || g.vision_start < 0 || g.vision_end < 0) {
+            s.vision_off = "this vocabulary has no <|vision_start|> / <|image_pad|> / <|vision_end|>";
+        } else {
+            try {
+                q4::mmproj_options mo;
+                mo.n_embd_text = (uint32_t) g.n_embd;
+                mo.image_max_tokens = (int32_t) image_max_tokens;
+                s.proj = q4::mmproj::load(mmproj_path, mo);
+            } catch (const std::exception& x) {
+                s.vision_off = x.what();
+            }
+        }
+        s.vision_threads = (int) std::max(0LL, env_ll("MAYA_Q4_VISION_THREADS", 0));
+        s.max_kept = (size_t) std::max(0LL, env_ll("MAYA_Q4_PICTURES", 8));
+        if (s.proj) {
+            const q4::mmproj_hparams& mh = s.proj->hp();
+            const long long f = (long long) mh.factor();
+            std::fprintf(stderr, "maya-metal-q4: pictures: %s, patch %u, merge %u (a side is a multiple of %lld), %d "
+                                 "to %d pixels (%lld to %lld rows) a picture; the tower runs on the CPU when one "
+                                 "arrives; tokens %d / %d / %d\n",
+                         mmproj_path.c_str(), mh.patch_size, mh.n_merge, f, mh.image_min_pixels, mh.image_max_pixels,
+                         (long long) mh.image_min_pixels / f / f, (long long) mh.image_max_pixels / f / f,
+                         g.vision_start, g.image_pad, g.vision_end);
+        } else {
+            std::fprintf(stderr, "maya-metal-q4: --mmproj %s: %s: pictures are off, text only\n", mmproj_path.c_str(),
+                         s.vision_off.c_str());
+        }
+    }
     // the points' two bounds: a count, and the bytes they hold together
     const double point_mib = (double) model.snapshot_bytes() / 1048576.0;
     const long long cap = std::max(0LL, env_ll("MAYA_Q4_SNAPSHOTS", 8));
@@ -678,9 +970,21 @@ int q4_serve(Q4Metal& model, const std::vector<std::string>& args) {
                          "%zu kept, one every %lld prompt and %lld written tokens%s\n",
                  MAYA_VERSION, (long long) model.max_context(), eos_s.empty() ? "none" : eos_s.c_str(), point_mib,
                  s.max_points, s.every, s.written_every, s.no_reuse ? "; reuse off (MAYA_Q4_NO_REUSE)" : "");
+    // vision: what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
+    std::string vis = s.proj ? "qwen4moe" : mmproj_path.empty() ? "none" : "off";
+    if (s.proj) {
+        const q4::mmproj_hparams& mh = s.proj->hp();
+        char buf[256];
+        std::snprintf(buf, sizeof buf, " vision_patch=%u vision_merge=%u vision_min_pixels=%d vision_max_pixels=%d "
+                                       "image_token=%d image_start=%d image_end=%d",
+                      mh.patch_size, mh.n_merge, mh.image_min_pixels, mh.image_max_pixels, g.image_pad,
+                      g.vision_start, g.vision_end);
+        vis += buf;
+    }
     std::printf("INFO engine=%s engine_kind=qwen4moe arch=qwen4exp backend=metal context=%lld kv=%s logit_bias=1 "
-                "think_soft=1 logprobs=%lld vision=none spec=off mtp=0 lookup=0\n",
-                MAYA_VERSION, (long long) model.max_context(), model.kv_f16() ? "f16" : "f32", kLogprobsMax);
+                "think_soft=1 logprobs=%lld vision=%s spec=off mtp=0 lookup=0\n",
+                MAYA_VERSION, (long long) model.max_context(), model.kv_f16() ? "f16" : "f32", kLogprobsMax,
+                vis.c_str());
     std::printf("INFO experts=%d expert_slots=%d ram_slots=0 kv_ctx=%lld kv_gb=%.3f kv_cap=%.3f vram_gb=%.1f "
                 "path=resident%s%s\n",
                 n_moe * g.n_expert, n_moe * g.n_expert, (long long) model.max_context(), st.state_bytes / 1e9,

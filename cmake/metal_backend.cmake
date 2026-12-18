@@ -121,9 +121,24 @@ target_link_libraries(maya-metal PRIVATE maya_metal)
 add_executable(maya-metal-mm3 src/metal/mm3_main.cpp)
 target_link_libraries(maya-metal-mm3 PRIVATE maya_metal)
 
-# Qwen4-35B-A3B (src/metal/q4_metal.cpp): text-only forward; the CLI and the serve protocol (q4_serve.cpp)
+# Qwen4's vision tower for maya-metal-q4 --mmproj: the CUDA engine's CPU tower (src/qwen4moe/q4_vision.cpp, the
+# Qwen3-VL tower in FP32, and q4_mmproj.cpp, which reads the projector file) linked as it is, with the GGUF reader
+# and the thread pool it uses.  The sources keep their own licence (src/qwen4moe/LICENSE) and their own float rules
+# (no contraction, as cmake/qwen4moe.cmake builds them).
+set(_maya_q4v ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen4moe)
+add_library(maya_q4_vision STATIC ${_maya_q4v}/q4_vision.cpp ${_maya_q4v}/q4_mmproj.cpp ${_maya_q4v}/q4_gguf.cpp
+                                  ${_maya_q4v}/q4_quant.cpp ${_maya_q4v}/q4_threads.cpp ${_maya_q4v}/q4_numa.cpp
+                                  ${_maya_q4v}/q4_os.cpp ${_maya_q4v}/q4_fitq.cpp
+                                  ${_maya_q4v}/q4_fitq_load.cpp)
+target_include_directories(maya_q4_vision PUBLIC ${_maya_q4v})
+target_compile_options(maya_q4_vision PRIVATE -fno-fast-math -ffp-contract=off)
+find_package(Threads REQUIRED)
+target_link_libraries(maya_q4_vision PUBLIC Threads::Threads)
+
+# Qwen4-35B-A3B (src/metal/q4_metal.cpp): the CLI and the serve protocol (q4_serve.cpp); pictures through the CPU
+# tower above
 add_executable(maya-metal-q4 src/metal/q4_main.cpp src/metal/q4_serve.cpp)
-target_link_libraries(maya-metal-q4 PRIVATE maya_metal)
+target_link_libraries(maya-metal-q4 PRIVATE maya_metal maya_q4_vision)
 
 if(MAYA_METAL_TESTS)
   enable_testing()
@@ -183,7 +198,7 @@ if(MAYA_METAL_TESTS)
   #   split   2 streams and a 16-wide DeltaNet state (the hyper-connection and GDN ops run on the CPU), tied output,
   #           every tensor separate, ratio 8, conv kernel 3
   add_executable(metal_q4_test src/metal/metal_q4_test.cpp)
-  target_link_libraries(metal_q4_test PRIVATE maya_metal)
+  target_link_libraries(metal_q4_test PRIVATE maya_metal maya_q4_vision)
   find_program(MAYA_Q4_PYTHON3 python3)
   if(MAYA_Q4_PYTHON3)
     set(_maya_q4_dir ${CMAKE_CURRENT_BINARY_DIR}/q4tiny)
@@ -228,6 +243,30 @@ if(MAYA_METAL_TESTS)
       set_tests_properties(metal_q4_serve_test_${_v} metal_q4_serve_test_${_v}_cpu
                            PROPERTIES FIXTURES_REQUIRED metal_q4_${_v})
     endforeach()
+    # pictures: a prompt with the nonsquare picture on q4tiny-full against libmtmd's run (tests/qwen4moe/vision/
+    # e2e.q4o): libmtmd's rows and the CPU tower's own rows, in slices of 256 and of 5 (pools completed inside and
+    # across slices); then GENI through the serve protocol (tools/test_q4_serve_vision.py).  Measured: 7.9e-7 after
+    # the picture with libmtmd's rows, 1.3e-4 with the tower's (its F16 GELU table, tests/qwen4moe/vision/README.md)
+    set(_maya_q4_vision ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4moe/vision)
+    foreach(_ub 256 5)
+      add_test(NAME metal_q4_vision_e2e_ub${_ub}
+               COMMAND metal_q4_test ${_maya_q4_dir}/q4tiny-full.gguf ${_maya_q4_vision} --e2e 1 --ubatch ${_ub}
+                       --mmproj ${_maya_q4_vision}/mmproj-q4vis-tiny-f32.gguf --tol 1e-4 --tower-tol 1e-3)
+      add_test(NAME metal_q4_vision_e2e_ub${_ub}_cpu
+               COMMAND metal_q4_test ${_maya_q4_dir}/q4tiny-full.gguf ${_maya_q4_vision} --e2e 1 --ubatch ${_ub}
+                       --mmproj ${_maya_q4_vision}/mmproj-q4vis-tiny-f32.gguf --tol 1e-4 --tower-tol 1e-3)
+      set_tests_properties(metal_q4_vision_e2e_ub${_ub}_cpu PROPERTIES ENVIRONMENT MAYA_Q4_CPU=1)
+      set_tests_properties(metal_q4_vision_e2e_ub${_ub} metal_q4_vision_e2e_ub${_ub}_cpu
+                           PROPERTIES FIXTURES_REQUIRED metal_q4_full)
+    endforeach()
+    add_test(NAME metal_q4_serve_vision_test
+             COMMAND ${MAYA_Q4_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_q4_serve_vision.py
+                     $<TARGET_FILE:maya-metal-q4> ${_maya_q4_dir}/q4tiny-full.gguf ${_maya_q4_vision})
+    add_test(NAME metal_q4_serve_vision_test_cpu
+             COMMAND ${MAYA_Q4_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_q4_serve_vision.py
+                     $<TARGET_FILE:maya-metal-q4> ${_maya_q4_dir}/q4tiny-full.gguf ${_maya_q4_vision} --cpu)
+    set_tests_properties(metal_q4_serve_vision_test metal_q4_serve_vision_test_cpu
+                         PROPERTIES FIXTURES_REQUIRED metal_q4_full)
     # quantized weights: llama-quantize copies of wide (F32 source) and conv (BF16 source) against their dumps, 3 probe
     # rows each.  Registered only with -DMAYA_Q4_LLAMA_QUANTIZE=<llama-quantize built from the pinned llama.cpp>.
     # A dump applies to the manifest's bytes only, so cmake/metal_q4_quant.cmake compares the sha256 first and a file
