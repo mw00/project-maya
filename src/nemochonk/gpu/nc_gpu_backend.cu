@@ -13869,7 +13869,7 @@ class cuda_backend final : public backend {
                         else             { gemm_q8_0_packed_f32_kernel<8, false><<<blocks, 256, 0, st>>>(w.q8_q, w.q8_d, xb, x_stride, yb, y_stride, n_out, n_in); }
                     }
 #else
-                    if (!reuse_q || t0 > 0) {
+                    if (!reuse_q || T > 8 || t0 > 0) {
                         quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) b, 1u), 32, 0, st>>>(
                             xb, x_stride, ws.xq, ws.xd, n_in);
                     }
@@ -13895,7 +13895,7 @@ class cuda_backend final : public backend {
                     }
 #endif
                 } else if ((n_in % 128) == 0 && b <= 8) {
-                    if (!reuse_q || t0 > 0) {
+                    if (!reuse_q || T > 8 || t0 > 0) {
                         quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) b, 1u), 32, 0, st>>>(
                             xb, x_stride, ws.xq, ws.xd, n_in);
                     }
@@ -13925,7 +13925,7 @@ class cuda_backend final : public backend {
                     }
                 }
             } else if (iq_gpu_is_iq_or_k(w.type) && (n_in % 256) == 0) {
-                if (!reuse_q || t0 > 0) {
+                if (!reuse_q || T > 8 || t0 > 0) {
                     quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) b, 1u), 32, 0, st>>>(
                         xb, x_stride, ws.xq, ws.xd, n_in);
                 }
