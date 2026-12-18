@@ -278,6 +278,12 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_test_uma_plan PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  if(EXISTS "${_nc_root}/tests/nemochonk/test_robust.cpp")
+    add_executable(nc_test_robust "${_nc_root}/tests/nemochonk/test_robust.cpp")
+    target_link_libraries(nc_test_robust PRIVATE nc_core)
+    set_target_properties(nc_test_robust PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(EXISTS "${_nc_root}/tests/nemochonk/test_mixed_plan.cpp")
     add_executable(nc_test_mixed_plan "${_nc_root}/tests/nemochonk/test_mixed_plan.cpp")
     target_include_directories(nc_test_mixed_plan PRIVATE "${_nc_src}")

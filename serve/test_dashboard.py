@@ -1575,6 +1575,68 @@ console.log(JSON.stringify({m1: sv.ctxStopsIn(r1m, 131072), m256: sv.ctxStopsIn(
         self.assertEqual(got["win"], "Up to 32K the whole cache stays in VRAM.")
         self.assertTrue(got["past"].startswith("≈ 1.5 GB of RAM for the context"), got["past"])
 
+    def test_monitor_uma_topology_and_ram_tier_kind(self):
+        # Automatic unified / carve-out / mixed / discrete detection and owned vs OS page-cache RAM classification
+        from serve import gpu_map
+        parsed = gpu_map.parse("VRAM dev=0 pci=0000:49:00.0 integrated=1 total=188978561024 free=106715052852 "
+                               "weights=6846494976 kv=33055744 kv_ram=0 act=1234956288 drafter=4129658880 window=0 "
+                               "pool=54244270080 helper=0 tail=0 borrow=0 vision=0 vision_own=0 prompt=1360433152 "
+                               "tp=0 tp_n=1 slots=7628 ctx=32768 layers=0-39")
+        self.assertEqual(parsed["integrated"], 1)
+        gm = gpu_map.view([parsed], [{"index": 0, "pci": "0000:49:00", "name": "AMD Gorgon Halo",
+                                      "used": 64 << 30, "total": 176 << 30, "integrated": True,
+                                      "vram_dedicated": 512 << 20, "procs": None}], engine_pid=None)
+        self.assertTrue(gm[0]["integrated"])
+        self.assertEqual(gm[0]["vram_dedicated"], 512 << 20)
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const GiB = 2 ** 30;
+console.log(JSON.stringify({
+  kindCache: m.ramTierKind({ram_used: 800, ram_kind: "cache"}, {engine_kind: "ds4"}),
+  kindOwned: m.ramTierKind({ram_used: 800, ram_kind: "owned"}, {engine_kind: "ds4"}),
+  kindLegacyCache: m.ramTierKind({ram_used: 800}, {engine_kind: "ds4", ram_experts: 0}),
+  kindLegacyOwned: m.ramTierKind({ram_used: 800}, {engine_kind: "ds4", ram_experts: 800}),
+  kindGlm: m.ramTierKind({ram_used: 800}, {engine_kind: "glm-fast"}),
+  haloShared: m.memoryTopology({
+    hardware: {ram_total: 125 * GiB, gpu_mem_total: 120 * GiB, gpu_integrated: true,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 0.5 * GiB, mem_total: 120 * GiB}]},
+  }),
+  haloCarve: m.memoryTopology({
+    hardware: {ram_total: 32 * GiB, gpu_mem_total: 96 * GiB, gpu_integrated: true,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 96 * GiB, mem_total: 96 * GiB}]},
+  }),
+  haloCarve64: m.memoryTopology({
+    hardware: {ram_total: 64 * GiB, gpu_mem_total: 64 * GiB,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 64 * GiB, mem_total: 64 * GiB}]},
+  }),
+  mixed: m.memoryTopology({
+    hardware: {ram_total: 188 * GiB, gpu_mem_total: 200 * GiB,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 0.5 * GiB, mem_total: 176 * GiB},
+                      {index: 1, integrated: false, mem_total: 24 * GiB}]},
+  }),
+  discrete: m.memoryTopology({
+    hardware: {ram_total: 183 * GiB, gpu_mem_total: 32 * GiB,
+               gpus: [{index: 0, mem_total: 32 * GiB}]},
+  }),
+  winViaMap: m.memoryTopology({
+    hardware: {ram_total: 32 * GiB, gpu_mem_total: 96 * GiB},
+    gpu_map: [{dev: 0, integrated: true, total: 96 * GiB}],
+  }),
+}));""")
+        self.assertEqual(got["kindCache"], "cache")
+        self.assertEqual(got["kindOwned"], "owned")
+        self.assertEqual(got["kindLegacyCache"], "cache")
+        self.assertEqual(got["kindLegacyOwned"], "owned")
+        self.assertEqual(got["kindGlm"], "owned")
+        self.assertEqual((got["haloShared"]["mode"], got["haloShared"]["carveOut"]), ("unified", False))
+        self.assertEqual((got["haloCarve"]["mode"], got["haloCarve"]["carveOut"]), ("unified", True))
+        self.assertEqual(got["haloCarve"]["physicalTotal"], (32 + 96) * (2 ** 30))
+        self.assertEqual((got["haloCarve64"]["mode"], got["haloCarve64"]["carveOut"]), ("unified", True))
+        self.assertEqual(got["haloCarve64"]["physicalTotal"], 128 * (2 ** 30))
+        self.assertEqual((got["mixed"]["mode"], got["mixed"]["carveOut"]), ("mixed", False))
+        self.assertEqual((got["discrete"]["mode"], got["discrete"]["carveOut"]), ("discrete", False))
+        self.assertEqual((got["winViaMap"]["mode"], got["winViaMap"]["carveOut"]), ("unified", True))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1052,6 +1052,8 @@ class _Amd:
         out = {"util": self._int(os.path.join(self.dev, "gpu_busy_percent")),
                "mem_used": mem_used,
                "mem_total": mem_total}
+        if self._integrated and vram_total is not None:
+            out["vram_dedicated"] = vram_total
         if self.hwmon:
             t = self._int(os.path.join(self.hwmon, "temp1_input"))
             out["temp"] = t / 1000.0 if t is not None else None
@@ -1775,12 +1777,16 @@ class Telemetry:
                         entry["pcie_tb_gen"] = r.get("pcie_tb_gen")
                     if r.get("integrated"):
                         entry["integrated"] = True
+                    if r.get("vram_dedicated") is not None:
+                        entry["vram_dedicated"] = r.get("vram_dedicated")
                     s["gpus"].append(entry)
             s.update({f"gpu_{k}": v for k, v in g.items()})
             # each card's memory and the processes holding it, for the Monitor's map of a GPU (serve/gpu_map.py)
             by = dict(reads)
             s["vram"] = [{"index": i, "pci": pci, "name": name, "used": by[i].get("mem_used"),
                           "total": by[i].get("mem_total"),
+                          "integrated": bool(by[i].get("integrated")),
+                          "vram_dedicated": by[i].get("vram_dedicated"),
                           "procs": None if by[i].get("procs") is None else {int(p): b for p, b in by[i]["procs"]}}
                          for i, pci, name in self.cards if i in by]
         if self.ps:

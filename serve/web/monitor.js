@@ -299,7 +299,52 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
     return "Most misses come from RAM over PCIe: more VRAM (or a second GPU) keeps more experts on the card.";
   return "";
 }
-function Tiers({t, eng}) {
+// Whether a model's non-VRAM experts in RAM live in evictable OS page cache ("cache") or in engine-owned/pinned RAM ("owned").
+export function ramTierKind(n = {}, eng = {}) {
+  if (n.ram_kind === "cache" || n.ram_kind === "owned") return n.ram_kind;
+  if (eng && eng.engine_kind === "ds4" && eng.ram_experts != null && +eng.ram_experts === 0 && (n.ram_used || 0) > 0) {
+    return "cache";
+  }
+  return "owned";
+}
+
+// Automatic memory topology from hardware + GPU map: "unified" (APU alone), "mixed" (APU + discrete GPU(s)),
+// or "discrete" (discrete GPU(s) only), plus whether a unified APU uses a BIOS carve-out or shared system RAM.
+export function memoryTopology(m = {}) {
+  const hw = (m && m.hardware) || {}, gm = (m && m.gpu_map) || [];
+  const hwGpus = hw.gpus || [];
+  const cards = gm.length ? gm : hwGpus;
+  let nInt = 0, nDisc = 0, vramDed = null;
+  for (let i = 0; i < cards.length; ++i) {
+    const c = cards[i] || {}, hg = hwGpus[i] || {};
+    const integ = !!(c.integrated || hg.integrated || (cards.length === 1 && hw.gpu_integrated));
+    if (integ) {
+      ++nInt;
+      const d = c.vram_dedicated != null ? c.vram_dedicated : (hg.vram_dedicated != null ? hg.vram_dedicated : hw.gpu_vram_dedicated);
+      if (d != null) vramDed = (vramDed || 0) + d;
+    } else {
+      ++nDisc;
+    }
+  }
+  if (!cards.length && hw.gpu_integrated) {
+    nInt = 1;
+    if (hw.gpu_vram_dedicated != null) vramDed = hw.gpu_vram_dedicated;
+  }
+  const mode = nInt > 0 && nDisc > 0 ? "mixed" : nInt > 0 ? "unified" : "discrete";
+  const ramTotal = hw.ram_total || null;
+  const gpuTotal = hw.gpu_mem_total || (cards.length ? cards.reduce((a, c) => a + ((c && (c.total || c.mem_total)) || 0), 0) || null : null);
+  // Carve-out vs shared UMA: BIOS carve-out has >= 4 GiB dedicated VRAM separate from OS RAM, or GPU total > OS RAM
+  const carveOut = mode === "unified" && (
+    (vramDed != null && vramDed >= 4 * GIB) ||
+    (vramDed == null && gpuTotal != null && ramTotal != null && gpuTotal > ramTotal * 1.05)
+  );
+  const physicalTotal = mode === "unified" && ramTotal
+    ? (carveOut ? ramTotal + (vramDed != null ? vramDed : (gpuTotal || 0)) : ramTotal + (vramDed || 0))
+    : ramTotal;
+  return {mode, carveOut, ramTotal, gpuTotal, vramDed, physicalTotal};
+}
+
+function Tiers({t, eng, hw, gpuMap}) {
   const hy4 = !!(eng && eng.engine_kind === "hy4");
   // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
   //  an answer's readings; the others' from their STAT lines)
@@ -313,8 +358,30 @@ function Tiers({t, eng}) {
   const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || 0;
   const age = n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
   const stale = age != null && age > 30;               // a reading from the last answer, not live
-  // VRAM, RAM and the rest on the SSD - DeepSeek's (maya-ds4) the same keys: its RAM the copies or the read-ahead
+  // VRAM, RAM and the rest on the SSD - DeepSeek's (maya-ds4) the same keys: its RAM the copies or the OS page cache
   const {vu, ru, total, disk, vramGb, ramGb, diskGb} = tierShares(n, eng || {});
+  const rKind = ramTierKind(n, eng || {});
+  const topo = memoryTopology({hardware: hw, gpu_map: gpuMap});
+  const vramLabel = helper ? "Primary VRAM" : topo.mode === "unified" ? "GPU (unified)" : "VRAM";
+  const ramLabel = rKind === "cache" ? "File cache (RAM)" : ds4 ? "RAM" : "Pinned RAM";
+  const inMemGb = (vramGb || 0) + (ramGb || 0);
+  let memNote = "";
+  if (topo.mode === "unified") {
+    const cachePart = rKind === "cache" && ru > 0 ? "; file-cached experts can be dropped by the OS and re-read from the SSD" : "";
+    if (topo.carveOut && topo.ramTotal && (topo.vramDed || topo.gpuTotal)) {
+      const gpuGiB = (topo.vramDed || topo.gpuTotal) / GIB;
+      memNote = `Unified memory (${fmt(topo.physicalTotal / GIB, 0)} GB total: ${fmt(gpuGiB, 0)} GB assigned to GPU, ${fmt(topo.ramTotal / GIB, 0)} GB to system RAM)${cachePart}.`;
+    } else if (topo.ramTotal) {
+      memNote = `Unified memory: GPU and RAM share this PC's ${fmt(topo.physicalTotal / GIB, 0)} GB memory (${fmt(inMemGb, 1)} GB held by experts now${cachePart}).`;
+    } else {
+      memNote = `Unified memory: GPU and RAM share the same physical memory${cachePart}.`;
+    }
+  } else if (topo.mode === "mixed") {
+    const cachePart = rKind === "cache" && ru > 0 ? " File-cached experts can be dropped by the OS and re-read from the SSD." : "";
+    memNote = `Mixed GPUs: discrete card VRAM is separate; the built-in GPU shares system RAM.${cachePart}`;
+  } else if (rKind === "cache" && ru > 0) {
+    memNote = "File-cached experts live in the OS page cache, not pinned RAM: the OS can drop them under memory pressure and re-read them from the SSD.";
+  }
   const tip = tierTip(n, eng, {stale, disk, helper});
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
@@ -322,14 +389,14 @@ function Tiers({t, eng}) {
       <span class="card__sub">${age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
     <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
-      : `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
+      : `${fmt(pc(vu), 0)}% of the experts in ${vramLabel}, ${fmt(pc(ru), 0)}% in ${ramLabel}, ${fmt(pc(disk), 0)}% on the SSD only`}>
       <span class="tierbar__vram" style=${`flex-grow:${vu}`}></span><span class="tierbar__ram" style=${`flex-grow:${ru}`}></span>
       <span class="tierbar__disk" style=${`flex-grow:${disk}`}></span></div>
     ${hy4 ? html`<div class="legend">
       <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
       <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
-      <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
-      <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
+      <span><i class="sw sw--vram"></i>${vramLabel} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
+      <span><i class="sw sw--ram"></i>${ramLabel} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
       <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
     <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {
@@ -354,6 +421,7 @@ function Tiers({t, eng}) {
     ${helper ? html`<p class="card__note">${n.helper_dead ? "Helper unavailable; its selections fall back to the CPU."
       : `Helper GPU: ${fmt(helperHeld)} profiled cached experts${n.helper == null ? "" : ` · ${fmt(n.helper, 2)} selections / evaluated token`}.`}
       The bar shows primary VRAM and RAM backing. The helper pool is separate; CPU backing remains available for fallback.</p>` : null}
+    ${memNote ? html`<p class="card__note">${memNote}</p>` : null}
     ${tip ? html`<p class="card__note">${tip}</p>` : null}
   </section>`;
 }
@@ -596,10 +664,13 @@ function Hardware({m, gpuEach}) {
   const tbLabel = hw.gpu_pcie_tb ? (hw.gpu_pcie_tb_gen ? `Thunderbolt ${hw.gpu_pcie_tb_gen}` : "Thunderbolt") : "";
   const big = hw.disk_read_mb != null && hw.disk_read_mb >= 1000;
   const limN = gpus.filter((g) => g.power_limit != null).length;
+  const topo = memoryTopology(m);
+  const vramUnifiedSub = topo.mode === "unified" ? (topo.carveOut ? "unified carve-out" : "shared with system RAM") : "";
+  const ramUnifiedSub = topo.mode === "unified" && !topo.carveOut ? "includes GPU memory" : "";
   const v = {
     gpu: [hw.gpu_util == null ? null : fmt(hw.gpu_util), "%", each ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : multi ? `mean of ${gpus.length} cards` : st.gpu_name || ""],
     vram: [hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
-           each ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`)) : [multi ? `${gpus.length} cards` : "", eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : ""].filter(Boolean).join(" · ")],
+           each ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`)) : [multi ? `${gpus.length} cards` : "", vramUnifiedSub, eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : ""].filter(Boolean).join(" · ")],
     temp: [hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C", each ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : multi ? `hottest of ${gpus.length} cards` : ""],
     power: [hw.gpu_power == null ? null : fmt(hw.gpu_power), "W",
             each ? per((g) => (g.power == null ? "–" : `${fmt(g.power)}${g.power_limit ? `/${fmt(g.power_limit)}` : ""} W`))
@@ -611,7 +682,7 @@ function Hardware({m, gpuEach}) {
               : [tbLabel, hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")].filter(Boolean).join(" · ")],
     cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : ""],
     cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor"],
-    ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""],
+    ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", [ramUnifiedSub, eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""].filter(Boolean).join(" · ")],
     disk: hw.disk_read_mb == null ? [null, "", st.psutil ? "" : "needs psutil (setup installs it)"]
       : [big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
          hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`],
@@ -713,7 +784,7 @@ export function MonitorPage() {
         <${Banners} m=${m}/>
         <div class="mon__top"><${Throughput} m=${m}/><${RightNow} m=${m}/></div>
         <${ContextCard} m=${m}/>
-        <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
+        <${Tiers} t=${m.tiers} eng=${m.engine || {}} hw=${m.hardware || {}} gpuMap=${m.gpu_map}/>
         <${GpuMap} m=${m}/>
         <${Hardware} m=${m} gpuEach=${gpuEach}/>
         <${Requests} m=${m}/>`

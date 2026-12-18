@@ -11,6 +11,7 @@ special about it. Back to the [README](../README.md).
 - [Hy4-Flash](#hy4-flash)
 - [Inkling-2-Mini](#inkling-2-mini)
 - [Inkling-2-Small](#inkling-2-small)
+- [Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)](#mistral-5-nano-nemochonk-nano-95b-a7b-preview)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## How the quants are named
@@ -99,31 +100,32 @@ in the setup picker or the Models page; they still work when added by name (`--d
 installs keep working. For a new install, use DeepSeek-V4.1-Flash-1214 below (Maya's own files, with the
 refusal-direction switch).
 
-### DeepSeek-V4.1-Flash-1214 in unsloth's GGUFs
+### DeepSeek-V4.1-Flash-1214
 
 The newer checkpoint, [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), runs
-on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS and Maya-S
-come first (Maya-XS recommended). Below them are unsloth's five listed GGUFs (UD-IQ3_XXS to UD-Q8_K_XL) from
+on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS, Maya-S and
+Maya-M come first (Maya-XS recommended; Maya-XS and Maya-S also run on Intel Arc as experimental — see
+[docs/INTEL_ARC.md](INTEL_ARC.md)). Below them are unsloth's two listed GGUFs (UD-Q4_K_XL and UD-Q8_K_XL) from
 [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), smallest
 first, every file pinned and checked. For each of them the setup downloads only unsloth's model files: the n-gram
 tables (Q6_K, 161 GB, one copy shared by all of them), the 2-bit DSpark drafter and the BF16 vision tower come from
 [Maya's 1214 repo](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF). Pick
-DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-ud-iq3_s`.
+DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-maya-m`.
 
-unsloth's smaller 1214 GGUFs (`UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-Q2_K_XL`) are no longer listed in the setup
-picker or the Models page; they still work when added by name (`--model deepseek-1214-ud-*` / `--ds4-quant`) or by
-hand, and existing installs keep working.
+unsloth's smaller 1214 GGUFs (`UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`,
+`UD-Q3_K_XL`) are no longer listed in the setup picker or the Models page; they still work when added by name
+(`--model deepseek-1214-ud-*` / `--ds4-quant`) or by hand, and existing installs keep working.
 
 Maya-XS of 1214 answers with the web page's Balanced sampling by default (temperature 0.6, top-p 0.95, top-k 20,
-min-p 0). Unsloth's 1214 files and every other DeepSeek file keep
+min-p 0). Maya-S, Maya-M, unsloth's 1214 files and every other DeepSeek file keep
 DeepSeek's own (temperature 1.0, top-p 1.0); a request that names its own values gets those.
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| unsloth's UD-IQ3_XXS (`deepseek-1214-ud-iq3_xxs`): about 234 GB of VRAM + RAM | 395 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
-| unsloth's UD-IQ3_S (`deepseek-1214-ud-iq3_s`): about 263 GB of VRAM + RAM | 424 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-Q3_K_XL (`deepseek-1214-ud-q3_k_xl`): about 283 GB of VRAM + RAM | 444 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-Q4_K_XL (`deepseek-1214-ud-q4_k_xl`): about 298 GB of VRAM + RAM | 459 GB, with Maya's n-gram tables | the same |
+| **[DeepSeek V4.1 1214 · Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-xs`, recommended): experts in ~1.6 bits (IQ1_S), dense weights Q6_K; about 121 GB of VRAM + RAM | 283 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, AMD, and Intel Arc (experimental); Linux and Windows |
+| **[DeepSeek V4.1 1214 · Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-s`): experts in ~2.2 bits (IQ2_XXS), dense weights Q8_0; about 154 GB of VRAM + RAM | 316 GB, with the Engram tables (Q6_K) | the same |
+| **[DeepSeek V4.1 1214 · Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-m`): experts in ~2.5 bits (IQ3_XXS / IQ2_XXS), dense weights Q8_0; about 177 GB of VRAM + RAM | 338 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
+| unsloth's UD-Q4_K_XL (`deepseek-1214-ud-q4_k_xl`): about 298 GB of VRAM + RAM | 459 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | unsloth's UD-Q8_K_XL (`deepseek-1214-ud-q8_k_xl`) - DeepSeek's own formats: about 306 GB of VRAM + RAM | 467 GB, with Maya's n-gram tables | the same |
 
 unsloth's `BF16/` and `Q8_0/` folders are not listed: their model files are the same bytes as UD-Q8_K_XL's and only
@@ -401,6 +403,27 @@ IQ2_XXS-mix GGUF, or its IQ1_S-mix GGUF where that does not fit: `maya.py --setu
   a tokenizer folder and a run config, then `serve/server.py` ([INKLING2.md](INKLING2.md) section 6). Contributors'
   runs: H200 35 tok/s (Q4_K_XL) and 44.6 (Q3_K_XL), RTX PRO 6000 22 (two: 42). Its engine settings:
   [SETTINGS.md](SETTINGS.md#inkling-2-small).
+
+## Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
+
+**[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**
+(Mistral AI, Mistral 5 Ecosystem Open-Weight License; 95 B parameters, 7 B active per token, 512 experts a layer, top-10,
+hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP drafter) runs on its own engine,
+`maya-nemochonk` (base engine contributed by [@needmorevram](https://github.com/needmorevram)). Supports text and pictures.
+
+| Files | Size | Runs on |
+| --- | ---: | --- |
+| **[NemoChonk-Nano-95B-A7B-Preview · Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; lossless MXFP4 routed experts + BF16 dense weights + inline MTP; plus `3.34 GB` BF16 vision `mmproj`) | 60.0 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on Tesla V100 1/2/3 cards, and by `@needmorevram` on RTX 3090 + RTX 5060 Ti); AMD Gorgon Halo, Halo + RX 7900 XTX mixed lead/helper, and standalone RX 7900 XTX (HIP); Intel Arc B580 on Windows 11 and Linux / WSL2 (SYCL) |
+
+- **Where the experts live:** all weights stay in VRAM when they fit (for example on two or three 32 GB GPUs with
+  tensor parallel, or on a 96–192 GB unified-memory AMD APU via direct read); on a mixed APU + discrete Radeon PC,
+  the discrete card holds the dense weights, MTP and hottest experts while the APU computes the remaining experts in
+  unified memory; on a single smaller GPU (such as a 24 GB Radeon or a 12 GB Intel Arc B580), hot experts stay in VRAM
+  and the rest stream from RAM and NVMe SSD.
+- **Drafting:** uses the model's built-in MTP block (`--drafting mtp` / `auto`); every drafted token is verified by the
+  model, keeping greedy answers identical.
+- **Text and pictures:** `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (`3.34 GB`) runs on demand on CUDA, HIP, SYCL, or CPU with zero persistent VRAM held between pictures; one request at a time.
+- **Thinking length:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens at the default level): leave `max_tokens` unset or at `8,192` or more, or pick a lower thinking level.
 
 ## Community quants of GLM-5.3-Flash
 

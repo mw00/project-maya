@@ -57,9 +57,10 @@ class Picker(unittest.TestCase):
             self.assertEqual(rows[1][0], maya.IK2_SHOWN)
             self.assertEqual(rows[2][0], maya.INTEL_GLM_SHOWN)
             self.assertIn("experimental", rows[2][1])
-            self.assertIn(maya.Q.SHOWN["deepseek"], rows[3][0])        # (DeepSeek Maya-XS last, experimental)
-            self.assertIn("experimental", rows[3][1])
-            self.assertEqual(len(rows), 4)
+            self.assertEqual(rows[3][0], maya.NEMOCHONK_SHOWN)
+            self.assertIn(maya.Q.SHOWN["deepseek"], rows[4][0])        # (DeepSeek Maya-XS last, experimental)
+            self.assertIn("experimental", rows[4][1])
+            self.assertEqual(len(rows), 5)
             self.assertEqual(default, 0)
             with patch.object(maya, "choose", return_value=1):
                 self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)

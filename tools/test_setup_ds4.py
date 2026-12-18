@@ -2096,7 +2096,7 @@ class Unlisted1017ThirdParty(unittest.TestCase):
             _, env, _ = maya.server_command(cfg_p, a)
         self.assertEqual(env.get("MAYA_DS4_RETIRED_NOTED"), "1")
         self.assertTrue(any("no longer listed in the setup picker or the Models page" in s for s in said), said)
-        for keep in ("maya-s", "maya-xs", "exl3", "1214-maya-xs", "1214-maya-s"):
+        for keep in ("maya-s", "maya-xs", "exl3", "1214-maya-xs", "1214-maya-s", "1214-maya-m"):
             self.assertIsNone(maya.Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": keep}}))
 
 

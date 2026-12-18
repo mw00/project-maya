@@ -407,6 +407,7 @@ QUANTS = (
     ("glm", "Maya-L", "Maya-L", "glm-maya-l"),
     ("deepseek", "1214-maya-xs", "Maya-XS", "deepseek-1214-maya-xs"),
     ("deepseek", "1214-maya-s", "Maya-S", "deepseek-1214-maya-s"),
+    ("deepseek", "1214-maya-m", "Maya-M", "deepseek-1214-maya-m"),
     ("deepseek", "maya-xs", "Maya-XS", "deepseek-maya-xs"),
     ("deepseek", "maya-s", "Maya-S", "deepseek-maya-s"),
     ("deepseek", "maya-m", "Maya-M", "deepseek-maya-m"),
@@ -436,6 +437,7 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "exl3-3.5"): "EXL3 3.5 bpw",
           ("deepseek", "abliterated-128g"): "orcarouter Abliterated Mix-128G",
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
+          ("deepseek", "gguf"): "GGUF", ("deepseek", "1214-gguf"): "GGUF",
           ("minimax", "exl3"): "EXL3 3.5 bpw", ("qwen", "q5_k_m"): "Q5_K_M",
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: maya.QWEN_UD)
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
@@ -456,27 +458,32 @@ DS4_1214_SHOWN = "DeepSeek V4.1 1214"
 DS4_1214_UD_QUANTS = tuple(("deepseek", f"1214-gguf-{k}", n, f"deepseek-1214-{n.lower()}") for k, n in (
     ("q8", "UD-Q8_K_XL"), ("q4", "UD-Q4_K_XL"), ("iq1_s", "UD-IQ1_S"), ("iq1_m", "UD-IQ1_M"), ("iq2_xxs", "UD-IQ2_XXS"),
     ("q2_k_xl", "UD-Q2_K_XL"), ("iq3_xxs", "UD-IQ3_XXS"), ("iq3_s", "UD-IQ3_S"), ("q3_k_xl", "UD-Q3_K_XL")))
-DS4_1214_QUANTS = ("1214-maya-xs", "1214-maya-s") + tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
-# DeepSeek-V4.1-Flash-1214 by the model's own names: the model, its files then asked (Maya-XS / Maya-S on top -
+DS4_1214_QUANTS = ("1214-maya-xs", "1214-maya-s", "1214-maya-m") + tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
+# DeepSeek-V4.1-Flash-1214 by the model's own names: the model, its files then asked (Maya-XS / Maya-S / Maya-M on top -
 # maya.choose_ds4_1214_quant); resolve gives it as ("deepseek", DS4_1214_MODEL_KEY).
 DS4_1214_MODEL_KEY = "1214"
 DS4_1214_MODEL_ALIASES = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214")
 DS4_1214_ALIASES = ("deepseek-v4.1-flash-1214-maya-xs", "deepseek-v4.1-1214-maya-xs", "ds1214-maya-xs")
 DS4_1214_S_ALIASES = ("deepseek-v4.1-flash-1214-maya-s", "deepseek-v4.1-1214-maya-s", "ds1214-maya-s")
+DS4_1214_M_ALIASES = ("deepseek-v4.1-flash-1214-maya-m", "deepseek-v4.1-1214-maya-m", "ds1214-maya-m")
 # Other publishers' DeepSeek-V4.1-Flash-1017 GGUFs (unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G /
 # Mix-256G) are no longer listed in the setup picker or the Models page (the owner, 16-17 Dec 2026); they still work
 # when added by name or by hand, and existing installs keep working.
 DS4_1017_RETIRED = ("gguf-q8", "gguf-q4", "gguf-iq1_s", "gguf-iq1_m", "gguf-iq2_xxs", "gguf-q2_k_xl",
                     "gguf-iq3_xxs", "gguf-iq3_s", "gguf-q3_k_xl", "abliterated-128g", "abliterated-256g",
                     "abliterated")
-# unsloth's low-bit DeepSeek-V4.1-Flash-1214 GGUFs (IQ1 / IQ2 / Q2_K_XL) are no longer listed in the setup picker or
-# the Models page (the owner, 17 Dec 2026); they still work when added by name or by hand, and existing installs keep
-# working.  Add IQ3 keys here once Maya-M lands.
-DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl")
+# unsloth's low- and 3-bit DeepSeek-V4.1-Flash-1214 GGUFs (IQ1 / IQ2 / Q2_K_XL / IQ3 / Q3_K_XL) are no longer listed
+# in the setup picker or the Models page (the owner, 17 Dec 2026); they still work when added by name or by hand, and
+# existing installs keep working.
+DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
+                    "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl")
 DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
-MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214}
+MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214,
+             ("deepseek", "1214-maya-m"): DS4_1214}
 SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
+             ("deepseek", "1214-maya-m"): DS4_1214_SHOWN,
+             ("deepseek", "1214-gguf"): DS4_1214_SHOWN,
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_UD_QUANTS},
              ("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
@@ -592,6 +599,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "deepseek", "1214-maya-xs"
     if low in DS4_1214_S_ALIASES:
         return "deepseek", "1214-maya-s"
+    if low in DS4_1214_M_ALIASES:
+        return "deepseek", "1214-maya-m"
     if low in DS4_1214_MODEL_ALIASES:                  # (the 1214 model itself: its files asked)
         return "deepseek", DS4_1214_MODEL_KEY
     for f, k, _, i in DS4_1214_UD_QUANTS:              # (unsloth's 1214 GGUFs: their setup ids and full names)
@@ -652,6 +661,85 @@ def family_of(cfg: dict) -> str:
         exe.startswith(("maya-ds4", "strata-ds4")) else "glm"   # (the engine's name before v1.1.16)
 
 
+def _ds4_pack_info(cfg: dict) -> dict[str, str]:
+    """Format and model lines read from a DeepSeek pack's ds4.txt (format, model_name, model_dir)."""
+    args = [str(a) for a in cfg.get("args") or []]
+    pack = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--pack"), None)
+    if not pack:
+        return {}
+    info: dict[str, str] = {"pack": pack}
+    try:
+        with open(Path(pack) / "ds4.txt", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.strip().partition(" ")
+                if k in ("format", "model_name", "model_dir") and v.strip():
+                    info[k] = v.strip()
+    except OSError:
+        pass
+    return info
+
+
+def _ds4_match_quant(text: str, is_1214: bool) -> str | None:
+    """Match a known DeepSeek quant key from a model name or folder name, or None."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    hit = resolve(s)
+    if hit and hit[0] == "deepseek" and hit[1] and hit[1] != DS4_1214_MODEL_KEY:
+        return hit[1]
+    use_1214 = is_1214 or "1214" in low
+    for k, name in (
+        ("q8", "ud-q8_k_xl"), ("q4", "ud-q4_k_xl"), ("iq1_s", "ud-iq1_s"), ("iq1_m", "ud-iq1_m"),
+        ("iq2_xxs", "ud-iq2_xxs"), ("q2_k_xl", "ud-q2_k_xl"), ("iq3_xxs", "ud-iq3_xxs"),
+        ("iq3_s", "ud-iq3_s"), ("q3_k_xl", "ud-q3_k_xl"),
+    ):
+        if name in low:
+            return f"1214-gguf-{k}" if use_1214 else f"gguf-{k}"
+    norm = low.replace("_", "-")
+    for key in ("maya-xs", "maya-s", "maya-m"):
+        if key in norm:
+            if use_1214:
+                return f"1214-{key}" if f"1214-{key}" in DS4_1214_QUANTS else None
+            return key
+    if "mix-128g" in norm:
+        return "abliterated-128g"
+    if "mix-256g" in norm:
+        return "abliterated-256g"
+    return None
+
+
+def _ds4_fallback_key(cfg: dict) -> str:
+    """Infer a DeepSeek quant key when installer.ds4_quant is missing (#1813).
+
+    Reads the real pack's ds4.txt (format gguf, model_name, model_dir) and config paths before falling back to
+    legacy "exl3", so a GGUF pack is never mislabelled as EXL3 or given a bpw from its folder name.
+    """
+    inst = cfg.get("installer") or {}
+    info = _ds4_pack_info(cfg)
+    pack = info.get("pack")
+    candidates = [
+        info.get("model_name"),
+        Path(info["model_dir"]).name if info.get("model_dir") else None,
+        inst.get("quant"),
+        Path(str(inst["model_dir"])).name if inst.get("model_dir") else None,
+        Path(pack).parent.name if pack else None,
+    ]
+    all_text = " ".join(str(x) for x in (
+        info.get("model_name"), info.get("model_dir"), inst.get("quant"),
+        inst.get("model_dir"), pack, cfg.get("model_name"),
+    ) if x).lower()
+    is_1214 = "1214" in all_text
+    is_gguf = info.get("format", "").lower() == "gguf"
+    for cand in candidates:
+        matched = _ds4_match_quant(cand or "", is_1214)
+        if matched:
+            return matched
+    if is_gguf or ("gguf" in all_text and "exl3" not in all_text):
+        return "1214-gguf" if is_1214 else "gguf"
+    return "exl3"
+
+
 def config_key(cfg: dict) -> str | None:
     """The setup's key of a config's files, from its installer record (configs of every release: DeepSeek's and
     MiniMax's before their quants were recorded are the EXL3 quant's); None for a config the setup did not write."""
@@ -660,7 +748,7 @@ def config_key(cfg: dict) -> str | None:
         return None
     fam = family_of(cfg)
     if fam == "deepseek":
-        return inst.get("ds4_quant") or "exl3"
+        return inst.get("ds4_quant") or _ds4_fallback_key(cfg)
     if fam == "minimax":
         return inst.get("mm3_quant") or "exl3"
     if fam == "hy4":
@@ -690,6 +778,8 @@ def exl3_bits(cfg: dict) -> str | None:
     quant of other bits than the setup's, set up by hand under the "exl3" key), else None - the setup's own label then."""
     fam, key = family_of(cfg), config_key(cfg)
     if fam not in ("deepseek", "minimax") or not str(key).lower().startswith("exl3"):
+        return None
+    if fam == "deepseek" and _ds4_pack_info(cfg).get("format", "").lower() == "gguf":
         return None
     inst = cfg.get("installer") or {}
     args = [str(a) for a in cfg.get("args") or []]
@@ -735,7 +825,7 @@ def retired_notice(cfg: dict, manual: bool = False) -> str | None:
         return f"{name}: not in the picker any more; added because you asked for it by name."
     if key in DS4_1214_RETIRED:
         return (f"{name} is no longer listed in the setup picker or the Models page (your existing install keeps "
-                f"working); {DS4_1214} Maya-XS and Maya-S are Maya's own files for this range.")
+                f"working); {DS4_1214} Maya-XS, Maya-S and Maya-M are Maya's own files for this range.")
     return (f"{name} is no longer listed in the setup picker or the Models page (your existing install keeps working); "
             f"{DS4_1214} (Maya's own files, with the refusal-direction switch) is the current one.")
 

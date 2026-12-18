@@ -402,6 +402,10 @@ public:
             close();
             throw error(path + " is a directory, not a GGUF file");
         }
+        if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+            close();
+            throw error(path + " is not a regular file");
+        }
         size_ = (uint64_t) st.st_size;
         if (size_ == 0) {
             close();
@@ -414,6 +418,9 @@ public:
             throw error("cannot map " + path + ": " + e);
         }
         addr_ = (uint8_t *) a;
+        // Release the file descriptor now that the mapping holds the kernel reference (prevents ulimit -n exhaustion on split models).
+        ::close(fd_);
+        fd_ = -1;
 #endif
     }
 
@@ -542,7 +549,8 @@ parsed_file parse_file(const std::string & path) {
                 kv.arr_type = (gv) c.rd<uint32_t>("array type");
                 kv.n        = c.rd<uint64_t>("array length");
                 if (kv.arr_type == gv::str) {
-                    if (kv.n > mf.size()) {
+                    const uint64_t rem = mf.size() >= c.pos() ? mf.size() - c.pos() : 0;
+                    if (kv.n > rem / sizeof(uint64_t)) {
                         throw error(path + ": implausible array length for key " + kv.key);
                     }
                     kv.strs.reserve((size_t) kv.n);
@@ -603,7 +611,7 @@ parsed_file parse_file(const std::string & path) {
             throw error(path + fmt(": tensor %s has unknown type %u (a newer llama.cpp format?)", ti.name.c_str(),
                                    ti.type));
         }
-        // overflow-safe element count
+        // overflow-safe element count and byte size
         uint64_t n = 1;
         for (int d = 0; d < 4; ++d) {
             if (ti.ne[d] != 0 && n > std::numeric_limits<uint64_t>::max() / (uint64_t) ti.ne[d]) {
@@ -611,7 +619,18 @@ parsed_file parse_file(const std::string & path) {
             }
             n *= (uint64_t) ti.ne[d];
         }
-        ti.nbytes = row_bytes(ti.type, ti.ne[0]) * (uint64_t) (ti.ne[1] * ti.ne[2] * ti.ne[3]);
+        uint64_t rows = 1;
+        for (int d = 1; d < 4; ++d) {
+            if (ti.ne[d] != 0 && rows > std::numeric_limits<uint64_t>::max() / (uint64_t) ti.ne[d]) {
+                throw error(path + ": tensor " + ti.name + " is too large");
+            }
+            rows *= (uint64_t) ti.ne[d];
+        }
+        const uint64_t rb = row_bytes(ti.type, ti.ne[0]);
+        if (rows != 0 && rb > std::numeric_limits<uint64_t>::max() / rows) {
+            throw error(path + ": tensor " + ti.name + " byte size overflows");
+        }
+        ti.nbytes = rb * rows;
         if (!seen.emplace(ti.name, (size_t) t).second) {
             throw error(path + ": duplicate tensor " + ti.name);
         }
@@ -619,6 +638,9 @@ parsed_file parse_file(const std::string & path) {
     }
 
     // the data section starts at the next multiple of the alignment
+    if (c.pos() > std::numeric_limits<uint64_t>::max() - (alignment - 1)) {
+        throw error(path + ": truncated before the tensor data");
+    }
     const uint64_t data_off = (c.pos() + alignment - 1) / alignment * alignment;
     if (data_off > mf.size()) {
         throw error(path + ": truncated before the tensor data");

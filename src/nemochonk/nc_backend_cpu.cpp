@@ -101,9 +101,9 @@ class cpu_backend final : public backend {
         if (in.tokens && in.embd) { throw error("append: both tokens and embeddings given"); }
         if (in.n > 0 && !in.tokens && !in.embd) { throw error("append: no tokens or embeddings"); }
         const int64_t len0 = ref_.seq_n_tokens(seq);
-        if (len0 + in.n > opt_.n_ctx) {
+        if (in.n > opt_.n_ctx - len0) {
             throw error(strf("append: the sequence would hold %lld inputs; the context holds %lld",
-                             (long long) (len0 + in.n), (long long) opt_.n_ctx));
+                             (long long) len0 + (long long) in.n, (long long) opt_.n_ctx));
         }
         if (in.tokens) {
             for (int64_t i = 0; i < in.n; ++i) {
@@ -115,7 +115,7 @@ class cpu_backend final : public backend {
         }
         int64_t prev = len0;
         for (int64_t p : opt.snap_at) {
-            if (p <= prev || p > len0 + in.n) {
+            if (p <= prev || p - len0 > in.n) {
                 throw error(strf("append: restore point at %lld is not between %lld and %lld, ascending",
                                  (long long) p, (long long) len0 + 1, (long long) (len0 + in.n)));
             }

@@ -34,10 +34,8 @@ experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gf
 | | EXL3 2.9 bpw (LibertAIDAI) | 414 ¹ | 230 | **256** | NVIDIA, AMD (x86-64) |
 | | EXL3 3.5 bpw (LibertAIDAI) | 461 ¹ | 280 | **320** | NVIDIA, AMD (x86-64) |
 | **DeepSeek-V4.1-Flash-1214** | Maya-XS | 283 ¹ | 121 | **128** | NVIDIA, AMD, Intel Arc (experimental) |
-|  | Maya-S | 316 ¹ | 154 | **192** | NVIDIA, AMD |
-|  | UD-IQ3_XXS (unsloth) | 395 ¹ | 234 | **256** | NVIDIA, AMD |
-|  | UD-IQ3_S (unsloth) | 424 ¹ | 263 | **288** | NVIDIA, AMD |
-|  | UD-Q3_K_XL (unsloth) | 444 ¹ | 283 | **320** | NVIDIA, AMD |
+|  | Maya-S | 316 ¹ | 154 | **192** | NVIDIA, AMD, Intel Arc (experimental) |
+|  | Maya-M | 338 ¹ | 177 | **224** | NVIDIA, AMD |
 |  | UD-Q4_K_XL (unsloth) | 459 ¹ | 298 | **320** | NVIDIA, AMD |
 |  | UD-Q8_K_XL (unsloth) | 467 ¹ | 306 | **384** | NVIDIA, AMD |
 | **MiniMax-M3.1-Flash** | Maya-XS | 93 | 100 | **128** | NVIDIA, AMD |
@@ -56,6 +54,7 @@ experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gf
 | **Inkling 2 Mini** | Maya-L | 17.6 | ~24 (at 262K, FP8 cache) | **32** (a 24 GB GPU holds it whole; or an 8 GB GPU + 24 GB RAM) | NVIDIA (V100 / RTX 20 and newer; cards from 8 GB), Linux and Windows; AMD on Linux (cards from 12 GB; RX 9060 XT / RX 6700 XT from 8 GB, not validated yet) |
 | **Inkling 2 Small** | IQ2_XXS-mix | 150 (+ 3.4 drafter) | ~143 (at 32K, FP8 cache) | **160** (a 12 GB GPU + ~140 GB RAM at 32K; two 32 GB GPUs + ~116 GB RAM; a 192 GB Ryzen AI Max holds it whole) | NVIDIA (V100 / RTX 20 and newer; cards from 12 GB, one or more), Linux, one GPU on Windows; AMD on Linux (cards from 12 GB, a 192 GB Ryzen AI Max) |
 | | IQ1_S-mix | 129.7 (+ 3.4 drafter) | ~124 (at 32K, FP8 cache) | **140** (its experts 19 GiB fewer than the IQ2_XXS-mix's; the same cards; the setup picks it where the IQ2_XXS-mix does not fit) | as the IQ2_XXS-mix |
+| **Mistral 5 Nano** (`NemoChonk-Nano-95B-A7B-Preview`), text & pictures | Maya-L (lossless) | 60.0 (+ 3.34 vision) | ~60 (55.8 GiB weights + MTP & context; vision on demand, 0 GiB resident) | **72-80** (two or three 32 GB GPUs in VRAM; a 24 GB GPU + 64 GB RAM; a 96-192 GB Strix/Gorgon Halo; or Halo + RX 7900 XTX; also runs on 12 GB Intel Arc + 64 GB RAM with SSD spill) | NVIDIA (CUDA `sm_70+`; tested on Tesla V100 1/2/3 cards, and by `@needmorevram` on RTX 3090 + RTX 5060 Ti), AMD (tested on Gorgon Halo, Halo + RX 7900 XTX, RX 7900 XTX), Intel Arc (tested on Arc B580 Windows 11 and Linux / WSL2) |
 
 \* Mac (Apple Silicon) support is experimental, GLM-5.3-Flash's GGUF quants only.
 ¹ DeepSeek's download includes its n-gram (Engram) tables, which always stay on the SSD and never count toward memory.

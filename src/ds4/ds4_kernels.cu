@@ -3372,11 +3372,47 @@ __global__ void __launch_bounds__(1024) confidence_kernel(const float* __restric
 }
 
 // ---------------------------------------------------------------- engram
+__device__ __forceinline__ float eg_fitq_value(const uint8_t* rows, const uint8_t* scales, int e, int fmt) {
+    const uint16_t sh = (uint16_t) scales[0] | ((uint16_t) scales[1] << 8);
+    const float sc = __half2float(__ushort_as_half(sh));
+    if (fmt == 4) {   // FITQ int8row: u8[hd] + fp16 scale
+        return sc * (float) ((int32_t) rows[e] - 128);
+    }
+    // fmt == 5: FITQ packedrow t4 (hd multiple of 256; 128 bytes per 256-val ring; float unit in scales[4..7])
+    const uint32_t ubits = (uint32_t) scales[4] | ((uint32_t) scales[5] << 8) |
+                           ((uint32_t) scales[6] << 16) | ((uint32_t) scales[7] << 24);
+    const float unit = __uint_as_float(ubits);
+    const int blk = e >> 8;
+    const int le  = e & 255;
+    const int step = le >> 2;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(rows + (size_t) blk * 128u);
+    const int start = ((step + 1) * 8 - 32) & 511;
+    const int wi = start >> 5, bo = start & 31;
+    const uint32_t hi = w[wi], lo = w[(wi + 1) & 15];
+    const uint32_t x = bo ? ((hi << bo) | (lo >> (32 - bo))) : hi;
+    constexpr uint32_t k0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+    constexpr uint32_t k1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+    const uint32_t a = x * k0[step & 3];
+    const uint32_t b = x * k1[step & 3];
+    const uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) + (b & 0x0F0F0F0Fu);
+    const uint32_t fv = (w[16 + (step >> 2)] >> (2 * (step & 3))) & 0x03030303u;
+    const uint32_t q4 = cv + (fv << 2);
+    const uint32_t q  = (q4 >> (8 * (le & 3))) & 0xFFu;
+    return ((float) q - (7296.0f / 256.0f)) * unit * sc;
+}
+
 __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const uint8_t* __restrict__ scales, int hd,
                                       float* __restrict__ out, int fmt) {
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x;
+    if (fmt >= 4) {
+        const uint8_t* rr = rows + (size_t) r * hd;
+        const uint8_t* ss = scales + (size_t) r * (hd / 32);
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = eg_fitq_value(rr, ss, e, fmt);
+        return;
+    }
     if (fmt != 0) {   // (ggml Q6_K / IQ4_NL / Q5_K blocks at the row's start: eg_block_value)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = eg_block_value(rows + (size_t) r * hd, e, fmt);
@@ -4521,6 +4557,11 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     const int r = blockIdx.x, t = r / cols, c = r - t * cols;
     const uint8_t* rows = src + (size_t) t * per + (size_t) c * hd;
     const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 32);
+    if (fmt >= 4) {
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = eg_fitq_value(rows, scales, e, fmt);
+        return;
+    }
     if (fmt != 0) {   // (ggml Q6_K / IQ4_NL / Q5_K blocks at the row's start: eg_block_value)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = eg_block_value(rows, e, fmt);

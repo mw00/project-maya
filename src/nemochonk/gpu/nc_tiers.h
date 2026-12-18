@@ -95,7 +95,7 @@ class DirectFile {
         if (path.empty()) { return false; }
         if (want_direct) {
 #ifdef O_DIRECT
-            fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+            fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
             if (fd_ >= 0) {
                 struct stat st{};
                 if (::fstat(fd_, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -104,7 +104,7 @@ class DirectFile {
 #if defined(__linux__) && defined(STATX_DIOALIGN)
                     struct statx sx{};
                     if (::statx(fd_, "", AT_EMPTY_PATH, STATX_DIOALIGN, &sx) == 0 &&
-                        (sx.stx_mask & STATX_DIOALIGN) && sx.stx_dio_mem_align != 0) {
+                        (sx.stx_mask & STATX_DIOALIGN)) {
                         if (sx.stx_dio_mem_align == 0) {
                             const int fl = ::fcntl(fd_, F_GETFL);
                             if (fl != -1) { (void) ::fcntl(fd_, F_SETFL, fl & ~O_DIRECT); }
@@ -127,7 +127,7 @@ class DirectFile {
             }
 #endif
         }
-        fd_ = ::open(path.c_str(), O_RDONLY);
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) { return false; }
         struct stat st{};
         if (::fstat(fd_, &st) == 0) { size_ = (uint64_t) st.st_size; }
@@ -200,7 +200,7 @@ class DirectFile {
     int buffered_fd() {
         if (!direct_.load(std::memory_order_acquire)) { return fd_; }
         std::lock_guard<std::mutex> lk(mu_);
-        if (bfd_ < 0) { bfd_ = ::open(path_.c_str(), O_RDONLY); }
+        if (bfd_ < 0) { bfd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC); }
         return bfd_ >= 0 ? bfd_ : fd_;
     }
 
@@ -318,18 +318,24 @@ inline std::vector<uint32_t> load_expert_hot_order(const std::string & path, uin
 inline void save_expert_profile(const std::string & path, uint32_t n_layers, uint32_t n_expert,
                                 const std::vector<uint64_t> & counts) {
     if (path.empty() || n_layers == 0 || n_expert == 0) { return; }
+    if (counts.size() < (size_t) n_layers * (size_t) n_expert) { return; }
     const std::string tmp = path + ".tmp";
     std::FILE * f = std::fopen(tmp.c_str(), "w");
     if (!f) { return; }
-    std::fprintf(f, "nc-expert-profile %u %u\n", n_layers, n_expert);
-    for (uint32_t il = 0; il < n_layers; ++il) {
-        for (uint32_t e = 0; e < n_expert; ++e) {
+    bool ok = std::fprintf(f, "nc-expert-profile %u %u\n", n_layers, n_expert) > 0;
+    for (uint32_t il = 0; ok && il < n_layers; ++il) {
+        for (uint32_t e = 0; ok && e < n_expert; ++e) {
             const uint64_t c = counts[(size_t) il * (size_t) n_expert + (size_t) e];
-            if (c > 0) { std::fprintf(f, "%u %u %llu\n", il, e, (unsigned long long) c); }
+            if (c > 0 && std::fprintf(f, "%u %u %llu\n", il, e, (unsigned long long) c) <= 0) {
+                ok = false;
+            }
         }
     }
-    std::fclose(f);
-    std::rename(tmp.c_str(), path.c_str());
+    if (std::ferror(f)) { ok = false; }
+    if (std::fclose(f) != 0) { ok = false; }
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+    }
 }
 
 }  // namespace tiers

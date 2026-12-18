@@ -1511,8 +1511,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the SSD) and, a token, the CPU lane's experts from the SSD (the storage's reads over an expert's bytes, at
         // most the CPU lane's) and from RAM (the rest of them)
         const maya::ds4::Model::Tiers tr = m.tiers();
-        std::snprintf(b, sizeof b, " vram_used=%d ram_used=%d cpu_n=%d vram_gb=%.2f ram_gb=%.2f disk_gb=%.2f",
-                      tr.vram, tr.ram, tr.cpu, tr.vram_gb, tr.ram_gb, tr.disk_gb);
+        std::snprintf(b, sizeof b, " vram_used=%d ram_used=%d cpu_n=%d vram_gb=%.2f ram_gb=%.2f disk_gb=%.2f ram_kind=%s",
+                      tr.vram, tr.ram, tr.cpu, tr.vram_gb, tr.ram_gb, tr.disk_gb, tr.ram_cached ? "cache" : "owned");
         out += b;
         std::snprintf(b, sizeof b, " eg_cache_rows=%lld eg_cache_cap=%lld eg_cache_row_bytes=%lld eg_lookup_rows=%lld",
                       (long long) s.eg_cached, (long long) s.eg_cache_cap, (long long) s.eg_cache_row_bytes,
@@ -2894,7 +2894,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (nd > 1 && !one_pass && m.draft_block() >= 1)
                     for (cap = std::min(nd, m.verify_max() / m.draft_block()); cap >= 2; --cap)
                         if (cap * (m.draft_block() + 1) <= m.verify_max() + 2) break;
-                if (nd > 1 && !one_pass && cap < 2) {   // (no group a pass holds - a drafter pass each cost more
+                // MAYA_DS4_DRAFT_MAX=<n> (opt-in, 0: no limit): at most n conversations draft in a step. With more
+                // wanting a draft the round drops every draft (a token of each), as when no group fits a pass - the
+                // cost gate under --parallel: on a TP4 host with a CPU lane, grouped drafting gained 38% at one
+                // conversation but cost 8-21% aggregate at 4-8 conversations
+                const char* dmax = ds4_env("DS4_DRAFT_MAX");
+                const int draft_max = dmax != nullptr ? std::atoi(dmax) : 0;
+                if (draft_max > 0 && nd > draft_max) {
+                    for (int j : dix) tried[(size_t) j] = 0;
+                } else if (nd > 1 && !one_pass && cap < 2) {   // (no group a pass holds - a drafter pass each cost more
                     for (int j : dix) tried[(size_t) j] = 0;   //  than their drafts won, so a token of each)
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;

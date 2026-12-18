@@ -4,6 +4,7 @@
 #include "nc_mmproj.h"
 #include "nc_quant.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -105,15 +106,25 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
         for (int i = 0; i < 3; ++i) { hp.image_std[i] = arr[(size_t) i]; }
     }
 
-    if (hp.n_embd == 0 || hp.n_ff == 0 || hp.n_layer == 0 || hp.n_head == 0 || (hp.n_embd % hp.n_head) != 0) {
+    if (hp.n_embd == 0 || hp.n_embd > 65536 || hp.n_ff == 0 || hp.n_ff > 262144 ||
+        hp.n_layer == 0 || hp.n_layer > 256 || hp.n_head == 0 || (hp.n_embd % hp.n_head) != 0) {
         throw error("mmproj: invalid vision encoder dimensions");
     }
     hp.d_head = hp.n_embd / hp.n_head;
     if ((hp.d_head % 4) != 0) {
         throw error("mmproj: vision head_dim must be a multiple of 4 for 2D RoPE");
     }
-    if (hp.patch_size == 0 || hp.spatial_merge_size == 0 || hp.n_channels != 3 || hp.image_size < hp.factor()) {
+    if (hp.patch_size == 0 || hp.patch_size > 256 || hp.spatial_merge_size == 0 || hp.spatial_merge_size > 16 ||
+        hp.n_channels != 3 || hp.image_size < hp.factor() || hp.image_size > 16384) {
         throw error("mmproj: invalid patch/merge/image geometry");
+    }
+    if (!std::isfinite(hp.eps) || hp.eps < 0.0f || !std::isfinite(hp.rope_theta) || hp.rope_theta <= 0.0f) {
+        throw error("mmproj: invalid norm epsilon or RoPE theta");
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(hp.image_mean[i]) || !std::isfinite(hp.image_std[i]) || hp.image_std[i] <= 0.0f) {
+            throw error("mmproj: invalid image normalization mean/std");
+        }
     }
 
     mmproj_tensors & w = mp->w_;
@@ -170,7 +181,12 @@ std::unique_ptr<mmproj> mmproj::load(const std::string & path, const mmproj_opti
 
     w.adapter_w_in  = req_tensor(*f, "vision_language_adapter.w_in.weight");
     w.adapter_w_out = req_tensor(*f, "vision_language_adapter.w_out.weight");
-    if (hp.n_out == 0) { hp.n_out = (uint32_t) w.adapter_w_out->ne[1]; }
+    if (hp.n_out == 0) {
+        if (w.adapter_w_out->n_dims != 2 || w.adapter_w_out->ne[1] <= 0 || w.adapter_w_out->ne[1] > 65536) {
+            throw error("mmproj: adapter w_out has invalid output dimension");
+        }
+        hp.n_out = (uint32_t) w.adapter_w_out->ne[1];
+    }
     check_2d(w.adapter_w_in, (int64_t) hp.n_embd, (int64_t) hp.n_out);
     check_2d(w.adapter_w_out, (int64_t) hp.n_out, (int64_t) hp.n_out);
 

@@ -4,6 +4,7 @@
 #include <maya/kernels/rdna_wmma.hpp>
 #endif
 #include "ds4_iq.cuh"
+#include "maya/kernels/dp4a.hpp"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_dn_pair.hpp"
 #include "ds4_par_exp.h"

@@ -319,13 +319,17 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertIn("deepseek-maya-s", c)
         self.assertIn("deepseek-maya-xs", c)
         self.assertIn("deepseek-exl3-2.25", c)
+        self.assertIn("deepseek-1214-maya-xs", c)
+        self.assertIn("deepseek-1214-maya-s", c)
+        self.assertIn("deepseek-1214-maya-m", c)
         self.assertIn("deepseek-1214-ud-q8_k_xl", c)
         for hidden in ("deepseek-gguf-q8", "deepseek-gguf-q4", "deepseek-gguf-iq1_s", "deepseek-gguf-iq1_m",
                        "deepseek-gguf-iq2_xxs", "deepseek-gguf-q2_k_xl", "deepseek-gguf-iq3_xxs",
                        "deepseek-gguf-iq3_s", "deepseek-gguf-q3_k_xl",
                        "deepseek-abliterated-128g", "deepseek-abliterated-256g",
                        "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
-                       "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl"):
+                       "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl",
+                       "deepseek-1214-ud-iq3_xxs", "deepseek-1214-ud-iq3_s", "deepseek-1214-ud-q3_k_xl"):
             self.assertNotIn(hidden, c)
         self.assertNotIn("glm-exl3-sc_4.10bpw", c)
         self.assertEqual(c["minimax-exl3"]["name"], "MiniMax M3.1 · EXL3 3.5 bpw")
@@ -339,12 +343,16 @@ class OtherQuantsTest(unittest.TestCase):
         old = {m["id"] for m in self.cat(ccs=(61,))}             # (Pascal only: no EXL3, no DeepSeek GGUFs)
         self.assertNotIn("deepseek-exl3", old)
         self.assertNotIn("minimax-exl3", old)
+        self.assertNotIn("deepseek-1214-maya-m", old)
         self.assertNotIn("deepseek-1214-ud-q8_k_xl", old)
         self.assertIn("glm-exl3-3.05bpw", old)
         self.assertIn("deepseek-exl3", {m["id"] for m in self.cat(ccs=())})   # (no GPU readable: the setup's check says)
         amd = {m["id"]: m for m in self.cat("hip", ())}
+        self.assertIn("deepseek-1214-maya-m", amd)
         self.assertEqual(amd["deepseek-exl3"]["note"], "")
         self.assertEqual(amd["minimax-exl3"]["note"], "")
+        intel = {m["id"] for m in self.cat("intel", ())}
+        self.assertNotIn("deepseek-1214-maya-m", intel)
         self.assertEqual({m["group"] for m in self.cat("metal", ())}, {"maya"})
 
     def test_installed(self):
@@ -439,7 +447,8 @@ class OtherQuantsTest(unittest.TestCase):
             for ident in ("deepseek-gguf-q4", "deepseek-gguf-q8", "deepseek-gguf-iq1_m",
                           "deepseek-abliterated-128g", "deepseek-abliterated-256g",
                           "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
-                          "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl"):
+                          "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl",
+                          "deepseek-1214-ud-iq3_xxs", "deepseek-1214-ud-iq3_s", "deepseek-1214-ud-q3_k_xl"):
                 p = slot.start(ident, {"backend": "cuda"})
                 p.proc.wait(10)
                 t0 = time.monotonic()

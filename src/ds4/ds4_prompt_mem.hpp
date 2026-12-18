@@ -155,6 +155,32 @@ inline bool uma_mostly_shared(bool vram_known, uint64_t vram_total, uint64_t dri
     return vram_known && driver_total > 0 && vram_total * 2 < driver_total;
 }
 
+// ---- file-backed expert read-ahead budget after GPU VRAM / copy allocations: bound warm_bytes to the remaining
+// non-VRAM expert bytes (`need`) and to actual post-allocation available RAM less `margin` (`avail == ~0` means
+// unknown).  On unified-memory APUs, VRAM allocations come out of the same physical RAM, so pre-allocation
+// MemAvailable double-counts the GPU pool and would otherwise over-warm and over-report RAM residency.
+inline uint64_t clamp_warm_bytes(uint64_t warm_bytes, uint64_t avail, uint64_t margin, uint64_t need) {
+    uint64_t out = std::min(warm_bytes, need);
+    if (avail != ~uint64_t{0}) {
+        const uint64_t room = avail > margin ? avail - margin : 0;
+        out = std::min(out, room);
+    }
+    return out;
+}
+
+// ---- how many file-backed (OS page cache) CPU-lane experts are currently in RAM for Model::tiers().
+// When `measured_resident >= 0` (Linux live mincore probe), use the measured resident count clamped to [0, cpu_experts].
+// Otherwise (Windows, where QueryWorkingSetEx excludes the Standby List, or unmapped fallback), cap `warm_bytes` by
+// live available physical RAM (`avail_now`, ~0 unknown) so reported RAM never exceeds physical memory.
+inline int page_cache_ram_experts(int cpu_experts, double cpu_blob, uint64_t warm_bytes, uint64_t avail_now,
+                                  int measured_resident) {
+    if (cpu_experts <= 0) return 0;
+    if (measured_resident >= 0) return std::min(cpu_experts, measured_resident);
+    if (cpu_blob <= 0.0) return 0;
+    const uint64_t cap = avail_now == ~uint64_t{0} ? warm_bytes : std::min(warm_bytes, avail_now);
+    return (int) std::min<double>((double) cpu_experts, (double) cap / cpu_blob);
+}
+
 // ---- mid-load expert arena fallback: how many slots of unit_bytes still fit in free_now while keeping reserve_bytes
 // free; always strictly less than planned_slots so a retry after an allocation failure never asks for the same size
 inline int shrink_slots_to_fit(int planned_slots, size_t unit_bytes, uint64_t free_now, uint64_t reserve_bytes) {
@@ -221,6 +247,61 @@ inline const char* copy_pin_skip_line(CopyPinDecision d) {
     if (d.reason == CopyPinReason::DefaultOffWinMulti)
         return "ds4: copied-expert pin off by default on Windows with multiple NVIDIA GPUs (set DS4_COPY_PIN=1 to enable); the prompt path stages them";
     return "ds4: copied-expert pin off (DS4_COPY_PIN=0); the prompt path stages them";
+}
+
+// ---- GGUF tensor-parallel expert FFN alignment (#1815): the tiled prompt kernels (BN = 64 in ds4_gguf.cu and
+// ds4_iq.cu) require every TP member's FFN slice to be a positive multiple of kGgufExpertTile (64 columns) as well as
+// a multiple of the expert block size `blk` (32 for MXFP4 / IQ4_NL, 256 for IQ1..Q4_K).
+constexpr int kGgufExpertTile = 64;
+
+inline bool gguf_tp_splitb_ok(int n_ff, int blk, int tp, int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (tp <= 1) return true;
+    if (n_ff <= 0 || blk <= 0 || n_ff % blk != 0) return false;
+    const int b = n_ff / blk;
+    if (b < tp) return false;
+    const int q = b / tp, r = b % tp;
+    const int lo = q * blk;
+    const int hi = (q + 1) * blk;
+    if (lo <= 0 || lo % kGgufExpertTile != 0) {
+        if (bad_slice) *bad_slice = lo;
+        return false;
+    }
+    if (r != 0 && hi % kGgufExpertTile != 0) {
+        if (bad_slice) *bad_slice = hi;
+        return false;
+    }
+    return true;
+}
+
+inline bool gguf_tp_shares_ok(int n_ff, int blk, const int* weights, int n_weights, int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (n_ff <= 0 || blk <= 0 || weights == nullptr || n_weights <= 0) return false;
+    int sum = 0;
+    for (int j = 0; j < n_weights; ++j) {
+        if (weights[j] <= 0) return false;
+        sum += weights[j];
+    }
+    if (sum <= 0 || n_ff % sum != 0) return false;
+    const int unit = n_ff / sum;
+    if (unit % blk != 0) return false;
+    for (int j = 0; j < n_weights; ++j) {
+        const int slice = unit * weights[j];
+        if (slice <= 0 || slice % kGgufExpertTile != 0) {
+            if (bad_slice) *bad_slice = slice;
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool gguf_tp_ff_fits(int n_ff, int blk, int w, bool uneven, bool has_matching_shares = false,
+                            int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (w <= 1) return true;
+    if (!uneven) return n_ff % w == 0 && (n_ff / w) % blk == 0 && (n_ff / w) % 128 == 0;
+    if (has_matching_shares) return n_ff > 0 && blk > 0 && n_ff % blk == 0 && n_ff / blk >= w;
+    return gguf_tp_splitb_ok(n_ff, blk, w, bad_slice);
 }
 
 }  // namespace maya::ds4

@@ -999,6 +999,7 @@ void ref_engine::seq_load(int32_t seq, const void * data, size_t n_bytes) {
         throw error("sequence state: saved with MTP " + std::string(P.mtp_ok ? "off" : "on"));
     }
     const uint64_t len = r.u64();
+    if (len > (uint64_t) INT32_MAX) { throw error("sequence state: invalid sequence length"); }
     impl::seq_state st;
     P.init_state(st);
     st.len = (int64_t) len;
@@ -1104,6 +1105,7 @@ void ref_engine::seq_cut_load(int32_t seq, const void * data, size_t n_bytes) {
     r.u32();
     r.u32();
     const uint64_t len = r.u64();
+    if (len > (uint64_t) INT32_MAX) { throw error("sequence state: invalid sequence length"); }
     impl::seq_state st;
     P.init_state(st);
     st.len = (int64_t) len;

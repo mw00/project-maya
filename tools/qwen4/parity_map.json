@@ -769,6 +769,7 @@
     "key:vram_used",
     "key:ram_used",
     "key:ram_gb",
+    "key:ram_kind",
     "key:vram_gb",
     "key:ram",
     "key:ssd_gb",

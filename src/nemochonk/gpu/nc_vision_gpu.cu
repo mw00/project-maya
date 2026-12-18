@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -426,6 +427,10 @@ struct VisGpuArena {
     bool alloc(T *& ptr, size_t count, std::string & err) {
         ptr = nullptr;
         if (count == 0) { return true; }
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            err = "cudaMalloc: allocation size overflow";
+            return false;
+        }
         void * p = nullptr;
         const cudaError_t e = cudaMalloc(&p, count * sizeof(T));
         if (e != cudaSuccess) {
@@ -460,7 +465,8 @@ bool upload_weight_bf16(const gguf_tensor & t, uint16_t * d_buf, std::vector<uin
                                           cudaMemcpyHostToDevice, st);
     if (e != cudaSuccess) { err = std::string("cudaMemcpyAsync(conv->bf16): ") + cudaGetErrorString(e); return false; }
     // Wait before h_tmp might be reused on next non-BF16 tensor
-    (void) cudaStreamSynchronize(st);
+    const cudaError_t se = cudaStreamSynchronize(st);
+    if (se != cudaSuccess) { err = std::string("cudaStreamSynchronize(conv->bf16): ") + cudaGetErrorString(se); return false; }
     return true;
 }
 
@@ -468,7 +474,8 @@ bool upload_vec_f32(const gguf_tensor & t, float * d_buf, cudaStream_t st, std::
     const std::vector<float> f = tensor_f32(t);
     const cudaError_t e = cudaMemcpyAsync(d_buf, f.data(), f.size() * sizeof(float), cudaMemcpyHostToDevice, st);
     if (e != cudaSuccess) { err = std::string("cudaMemcpyAsync(vec): ") + cudaGetErrorString(e); return false; }
-    (void) cudaStreamSynchronize(st);
+    const cudaError_t se = cudaStreamSynchronize(st);
+    if (se != cudaSuccess) { err = std::string("cudaStreamSynchronize(vec): ") + cudaGetErrorString(se); return false; }
     return true;
 }
 
@@ -500,13 +507,24 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     const int ps     = (int) hp.patch_size;
     const int merge  = (int) hp.spatial_merge_size;
     const int factor = (int) hp.factor();
-    if (width <= 0 || height <= 0 || (width % factor) != 0 || (height % factor) != 0) {
+    if (width <= 0 || height <= 0 || width > (int32_t) hp.image_size || height > (int32_t) hp.image_size ||
+        (width % factor) != 0 || (height % factor) != 0) {
         err = "invalid image dimensions";
         return false;
     }
-    const int ph       = height / ps;
-    const int pw       = width / ps;
-    const int N        = ph * pw;
+    const int64_t ph64 = (int64_t) height / ps;
+    const int64_t pw64 = (int64_t) width / ps;
+    const int64_t N64  = ph64 * pw64;
+    if (N64 <= 0 || N64 > (int64_t) std::numeric_limits<int>::max() ||
+        N64 * (int64_t) hp.n_embd > (int64_t) std::numeric_limits<int>::max() ||
+        N64 * (int64_t) hp.n_ff > (int64_t) std::numeric_limits<int>::max() ||
+        N64 * (int64_t) hp.n_out > (int64_t) std::numeric_limits<int>::max()) {
+        err = "image patch count exceeds GPU kernel index limit";
+        return false;
+    }
+    const int ph       = (int) ph64;
+    const int pw       = (int) pw64;
+    const int N        = (int) N64;
     const int D        = (int) hp.n_embd;
     const int F        = (int) hp.n_ff;
     const int H        = (int) hp.n_head;
@@ -605,7 +623,8 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
             ce = cudaMemcpyAsync(d_sin, h_sin.data(), h_sin.size() * sizeof(float), cudaMemcpyHostToDevice, st);
         }
         if (ce != cudaSuccess) { err = std::string("cudaMemcpyAsync(rope): ") + cudaGetErrorString(ce); return false; }
-        (void) cudaStreamSynchronize(st);
+        ce = cudaStreamSynchronize(st);
+        if (ce != cudaSuccess) { err = std::string("cudaStreamSynchronize(rope): ") + cudaGetErrorString(ce); return false; }
     }
 
     std::vector<uint16_t> h_wtmp;

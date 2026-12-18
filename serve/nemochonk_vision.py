@@ -160,6 +160,11 @@ def _opaque(im):
     return bg.convert("RGB")
 
 
+MAX_IMAGE_SIDE = 16384
+MAX_IMAGE_PIXELS = 64_000_000  # 64 MP cap before decoding full RGB buffer
+MAX_CACHE_BYTES = 256 * 1024 * 1024  # 256 MiB cap on cached raw RGB images
+
+
 def rgb_image(data: bytes):
     try:
         from PIL import Image, ImageOps
@@ -167,8 +172,18 @@ def rgb_image(data: bytes):
         raise ValueError("pictures need Pillow and numpy (python -m pip install pillow numpy)") from None
     try:
         with Image.open(io.BytesIO(data)) as src:
+            w, h = src.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"invalid image dimensions {w}x{h}")
+            if w > MAX_IMAGE_SIDE or h > MAX_IMAGE_SIDE or w * h > MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"image is too large ({w}x{h}, {w * h:,} pixels; limit {MAX_IMAGE_PIXELS:,} pixels / "
+                    f"{MAX_IMAGE_SIDE}px per side)"
+                )
             src.load()
             return _opaque(ImageOps.exif_transpose(src))
+    except ValueError:
+        raise
     except Exception as e:  # noqa: BLE001
         raise ValueError(f"the image could not be read ({e})") from None
 
@@ -200,6 +215,7 @@ class Vision:
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.cache, self.lock = {}, threading.RLock()
+        self._cache_bytes = 0
         self.owed = False
 
     def settle(self) -> bool:
@@ -215,9 +231,13 @@ class Vision:
             if digest in self.cache:
                 return self.cache[digest]
             pic = prepare(data, self.g)
-            while len(self.cache) >= 32:
-                del self.cache[next(iter(self.cache))]
-            self.cache[digest] = pic
+            pic_bytes = len(pic.rgb)
+            if pic_bytes <= MAX_CACHE_BYTES:
+                while self.cache and (len(self.cache) >= 32 or self._cache_bytes + pic_bytes > MAX_CACHE_BYTES):
+                    old = self.cache.pop(next(iter(self.cache)))
+                    self._cache_bytes = max(0, self._cache_bytes - len(old.rgb))
+                self.cache[digest] = pic
+                self._cache_bytes += pic_bytes
             return pic
 
     def expand(self, ids: list[int], pictures: list[Picture]) -> tuple[list[int], list[int]]:
