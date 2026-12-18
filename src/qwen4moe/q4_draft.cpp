@@ -681,6 +681,7 @@ void spec_decoder::flush_carry() {
     if (carry_.empty()) {
         return;
     }
+    const int64_t len0 = (int64_t) s_.live->size();
     seq_input in;
     in.n      = (int64_t) carry_.size();
     in.tokens = carry_.data();
@@ -692,6 +693,9 @@ void spec_decoder::flush_carry() {
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
     st_.verify_ms += ms_since(t);
+    for (drafter * d : s_.more) {
+        d->observe_append(s_.be, s_.seq, len0, in.n, in.n);
+    }
     ++st_.appends;
     st_.replayed += carry_.size();
     s_.live->insert(s_.live->end(), carry_.begin(), carry_.end());
@@ -819,6 +823,9 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     ++st_.appends;
     st_.replayed += base_;
     if (k == 0) {
+        for (drafter * d : s_.more) {
+            d->observe_append(s_.be, s_.seq, len0, (int64_t) n_in, (int64_t) n_in);
+        }
         carry_.clear();
         rp_drop();
         if (s_.held) {
@@ -890,6 +897,9 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     }
     // the sequence keeps the inputs before the last written token: the carry, the pending token and j drafts
     const size_t keep = base_ + 1 + j;
+    for (drafter * d : s_.more) {
+        d->observe_append(s_.be, s_.seq, len0, (int64_t) n_in, (int64_t) keep);
+    }
     if (plan_.verify_window) {
         s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
         s_.live->resize((size_t) (len0 + (int64_t) keep));
@@ -924,6 +934,9 @@ void spec_decoder::finish_known(size_t got, const char * what, F && step) {
     ++st_.appends;
     st_.replayed += base_;
     if (k == 0) {
+        for (drafter * d : s_.more) {
+            d->observe_append(s_.be, s_.seq, len0, (int64_t) n_in, (int64_t) n_in);
+        }
         carry_.clear();
         rp_drop();
         if (s_.held) {
@@ -956,6 +969,9 @@ void spec_decoder::finish_known(size_t got, const char * what, F && step) {
         ++j;
     }
     const size_t keep = base_ + 1 + j;
+    for (drafter * d : s_.more) {
+        d->observe_append(s_.be, s_.seq, len0, (int64_t) n_in, (int64_t) keep);
+    }
     if (plan_.verify_window) {
         s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
         s_.live->resize((size_t) (len0 + (int64_t) keep));

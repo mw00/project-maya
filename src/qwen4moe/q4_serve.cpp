@@ -1845,8 +1845,18 @@ struct serve_session::impl {
                 cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
                 // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
                 const bool pictures_differ = plan.has_pictures() && plan.signature != last_picture_sig;
+                const bool use_df2         = opt.trained_drafter != nullptr && !plan.has_pictures();
                 reused            = cv.prepare(r.ids, r.marks, ao.snap_at,
                                                opt.no_reuse || r.cold || pictures_differ);
+                if (use_df2) {
+                    if (reused == 0) {
+                        opt.trained_drafter->reset_context();
+                    } else if (!opt.trained_drafter->rewind_context(reused)) {
+                        opt.trained_drafter->reset_context();
+                        ao.snap_at.clear();
+                        reused = cv.prepare(r.ids, r.marks, ao.snap_at, /*no_reuse=*/true);
+                    }
+                }
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
                 const int32_t seq = cv.seq();
 
@@ -1884,6 +1894,9 @@ struct serve_session::impl {
                         return stopped_by == halt::none && !out_broken;
                     };
                     const append_result ar = be.append(seq, pin, ao);
+                    if (use_df2 && ar.n_done > 0 && !out_broken) {
+                        opt.trained_drafter->observe_append(&be, seq, pc.at + skip, ar.n_done, ar.n_done);
+                    }
                     cv.read(r.ids, pc.at + skip, ar.n_done, ar.snaps);
                     read += ar.n_done;
                     done_before += ar.n_done;
@@ -1935,6 +1948,9 @@ struct serve_session::impl {
                     ds.cvec         = cvec_on;
                     ds.ablate       = ablate_on;
                     ds.draft        = r.draft;
+                    if (use_df2) {
+                        ds.more.push_back(opt.trained_drafter);
+                    }
                     ds.first_pos    = plan.next_pos;  // (a prompt that ended at a picture: the text goes on at p0 + max(nx, ny))
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };
@@ -2021,15 +2037,21 @@ struct serve_session::impl {
         } else if (stopped_by != halt::none && std::string(finish) == "cancel") {
             fin += strf(" (%s)", halt_name(stopped_by));
         }
-        const bool drafted = r.draft.on() && (opt.draft.mtp || opt.draft.lookup);
+        const bool drafted = (r.draft.on() && (opt.draft.mtp || opt.draft.lookup)) ||
+                             (opt.trained_drafter != nullptr && !plan.has_pictures() && r.draft.window > 1);
         if (drafted) {
-            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu), %llu appends",
+            fin += strf("; drafts %llu of %llu kept (mtp %llu/%llu, lookup %llu/%llu",
                         (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(),
                         (unsigned long long) dst.kept[(int) draft_source::mtp],
                         (unsigned long long) dst.offered[(int) draft_source::mtp],
                         (unsigned long long) dst.kept[(int) draft_source::lookup],
-                        (unsigned long long) dst.offered[(int) draft_source::lookup],
-                        (unsigned long long) dst.appends);
+                        (unsigned long long) dst.offered[(int) draft_source::lookup]);
+            if (dst.offered[(int) draft_source::trained] > 0) {
+                fin += strf(", trained %llu/%llu",
+                            (unsigned long long) dst.kept[(int) draft_source::trained],
+                            (unsigned long long) dst.offered[(int) draft_source::trained]);
+            }
+            fin += strf("), %llu appends", (unsigned long long) dst.appends);
         }
         say(strf("qwen4moe serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
                  "%s tok/s; %s", (long long) n, (long long) reused, num(prompt_ms, 1).c_str(),

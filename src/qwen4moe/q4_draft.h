@@ -140,6 +140,20 @@ class drafter {
     }
     // a token was written (it is hist's new last token at the next propose)
     virtual void wrote(int32_t tok) { (void) tok; }
+    // optional context cache lifecycle for trained drafters fed by backend::tap_read()
+    virtual void reset_context() {}
+    virtual bool rewind_context(int64_t target_len) {
+        (void) target_len;
+        return false;
+    }
+    // Called after a backend append of `n_appended` inputs starting at `pos0`, of which `n_keep` are retained.
+    virtual void observe_append(backend * be, int32_t seq, int64_t pos0, int64_t n_appended, int64_t n_keep) {
+        (void) be;
+        (void) seq;
+        (void) pos0;
+        (void) n_appended;
+        (void) n_keep;
+    }
     virtual void propose(const draft_query & q, draft_proposal & out) = 0;
 };
 
@@ -275,7 +289,7 @@ class spec_decoder {
     const char *        finish_word() const { return finish_; }  // "stop", "length", or "cancel" (a halt)
     int                 halt_code() const { return halt_; }
     const draft_stats & stats() const { return st_; }
-    bool                drafting() const { return dp_.on(); }
+    bool                drafting() const { return dp_.on() || (dp_.window > 1 && !s_.more.empty()); }
 
   private:
     bool   consume(const float * row, int64_t at);

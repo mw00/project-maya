@@ -365,6 +365,19 @@ class backend {
         out.clear();
         return false;
     }
+
+    // Target embedding row lookup and LM head projection for trained drafters that share them.
+    // Returns false when the backend does not expose them.
+    virtual bool token_embd_row(int32_t token_id, std::vector<float> & out) const {
+        (void) token_id;
+        out.clear();
+        return false;
+    }
+    virtual bool head_logits(const float * hidden, std::vector<float> & out) const {
+        (void) hidden;
+        out.clear();
+        return false;
+    }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------
