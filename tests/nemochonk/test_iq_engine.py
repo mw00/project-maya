@@ -59,6 +59,9 @@ def _make_iq_bytes(rng: np.random.Generator, gtype: str, n_rows: int, n_in: int)
         put_u16(2, dmin_u16)
     elif gtype == "Q6_K":
         put_u16(208, d_sgn_u16)
+    elif gtype == "Q8_0":
+        put_u16(0, d_pos_u16)
+        raw[:, :, 2:] = rng.integers(-64, 65, size=(n_rows, nb, 32), dtype=np.int8).view(np.uint8)
     elif gtype == "MXFP4":
         raw[:, :, 0] = rng.integers(123, 127, size=(n_rows, nb), dtype=np.uint8)
     else:
@@ -67,7 +70,7 @@ def _make_iq_bytes(rng: np.random.Generator, gtype: str, n_rows: int, n_in: int)
 
 
 def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
-                       q6_dense: bool = False, seed: int = 7) -> None:
+                       dense_type: str = "F32", seed: int = 7) -> None:
     pattern = "M-M*E*E*EME"  # 6 trunk blocks (4 MoE: blk 2,3,4,5) + 1 MTP MoE (blk 6) = 5 MoE blocks
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
     params = S.make_params(
@@ -159,9 +162,32 @@ def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
     def add_f32(name, arr):
         w.add_tensor(name, np.ascontiguousarray(arr, dtype=np.float32))
 
-    if q6_dense:
-        w.add_tensor("token_embd.weight", _make_iq_bytes(rng, "Q6_K", V, H), ggml_type="Q6_K", ne=(H, V))
-        w.add_tensor("output.weight", _make_iq_bytes(rng, "Q6_K", V, H), ggml_type="Q6_K", ne=(H, V))
+    def add_dense(name, arr):
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        if dense_type == "Q8_0" and a.ndim == 2 and (a.shape[1] % 32) == 0:
+            n_rows, n_in = a.shape
+            nb = n_in // 32
+            blk = a.reshape(n_rows, nb, 32)
+            amax = np.max(np.abs(blk), axis=2)
+            d = np.where(amax > 0.0, amax / 127.0, 0.0).astype(np.float16)
+            d_f32 = d.astype(np.float32)
+            inv = np.where(d_f32 > 0.0, 1.0 / d_f32, 0.0)[:, :, None]
+            q = np.clip(np.rint(blk * inv), -127, 127).astype(np.int8).view(np.uint8)
+            out = np.empty((n_rows, nb, 34), dtype=np.uint8)
+            d_u16 = d.view(np.uint16)
+            out[:, :, 0] = (d_u16 & 0xFF).astype(np.uint8)
+            out[:, :, 1] = ((d_u16 >> 8) & 0xFF).astype(np.uint8)
+            out[:, :, 2:] = q
+            w.add_tensor(name, out.reshape(-1), ggml_type="Q8_0", ne=(n_in, n_rows))
+        elif dense_type == "Q6_K" and a.ndim == 2 and (a.shape[1] % 256) == 0:
+            w.add_tensor(name, _make_iq_bytes(rng, "Q6_K", a.shape[0], a.shape[1]),
+                         ggml_type="Q6_K", ne=(a.shape[1], a.shape[0]))
+        else:
+            w.add_tensor(name, a)
+
+    if dense_type in ("Q6_K", "Q8_0"):
+        add_dense("token_embd.weight", M.f32_of(tensors, "tok_embeddings.weight"))
+        add_dense("output.weight", M.f32_of(tensors, "output.weight"))
     else:
         add_f32("token_embd.weight", M.f32_of(tensors, "tok_embeddings.weight"))
         add_f32("output.weight", M.f32_of(tensors, "output.weight"))
@@ -178,11 +204,11 @@ def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
         ret = M.f32_of(tensors, key(bi, "attention_connection.writer.discount.retention_logit"))
         add_f32(p + "hc_attn_mix.weight", np.diag(1.0 - max_forget / (1.0 + np.exp(ret))).astype(np.float32))
         if mix == "M":
-            add_f32(p + "attn_q.weight", M.f32_of(tensors, key(bi, "attention.wq.weight")))
-            add_f32(p + "attn_k.weight", M.reorder_updates(M.f32_of(tensors, key(bi, "attention.wk.weight")), hk, hh).astype(np.float32))
-            add_f32(p + "attn_v.weight", M.reorder_updates(M.f32_of(tensors, key(bi, "attention.wv.weight")), hv, hh).astype(np.float32))
-            add_f32(p + "attn_gate.weight", M.f32_of(tensors, key(bi, "attention.wo_gate.weight")))
-            add_f32(p + "attn_output.weight", M.f32_of(tensors, key(bi, "attention.wo.weight")))
+            add_dense(p + "attn_q.weight", M.f32_of(tensors, key(bi, "attention.wq.weight")))
+            add_dense(p + "attn_k.weight", M.reorder_updates(M.f32_of(tensors, key(bi, "attention.wk.weight")), hk, hh).astype(np.float32))
+            add_dense(p + "attn_v.weight", M.reorder_updates(M.f32_of(tensors, key(bi, "attention.wv.weight")), hv, hh).astype(np.float32))
+            add_dense(p + "attn_gate.weight", M.f32_of(tensors, key(bi, "attention.wo_gate.weight")))
+            add_dense(p + "attn_output.weight", M.f32_of(tensors, key(bi, "attention.wo.weight")))
             qc = M.f32_of(tensors, key(bi, "attention.q_conv1d.weight"))
             kc = M.reorder_updates(M.f32_of(tensors, key(bi, "attention.k_conv1d.weight")), hk, hh)
             vc = M.reorder_updates(M.f32_of(tensors, key(bi, "attention.v_conv1d.weight")), hv, hh)
@@ -194,10 +220,10 @@ def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
             add_f32(p + "ssm_dt.bias", M.f32_of(tensors, key(bi, "attention.decay.dt_bias")))
             add_f32(p + "ssm_norm.weight", M.f32_of(tensors, key(bi, "attention.o_norm.weight")))
         else:
-            add_f32(p + "attn_q.weight", M.f32_of(tensors, key(bi, "attention.wq.weight")))
-            add_f32(p + "attn_k.weight", M.f32_of(tensors, key(bi, "attention.wk.weight")))
-            add_f32(p + "attn_v.weight", M.f32_of(tensors, key(bi, "attention.wv.weight")))
-            add_f32(p + "attn_output.weight", M.f32_of(tensors, key(bi, "attention.wo.weight")))
+            add_dense(p + "attn_q.weight", M.f32_of(tensors, key(bi, "attention.wq.weight")))
+            add_dense(p + "attn_k.weight", M.f32_of(tensors, key(bi, "attention.wk.weight")))
+            add_dense(p + "attn_v.weight", M.f32_of(tensors, key(bi, "attention.wv.weight")))
+            add_dense(p + "attn_output.weight", M.f32_of(tensors, key(bi, "attention.wo.weight")))
             add_f32(p + "indexer.q_norm.weight", M.f32_of(tensors, key(bi, "attention.indexer.q_input_norm.weight")))
             add_f32(p + "indexer.q_norm.bias", M.f32_of(tensors, key(bi, "attention.indexer.q_input_norm.bias")))
             add_f32(p + "indexer.k_norm.weight", M.f32_of(tensors, key(bi, "attention.indexer.k_norm.weight")))
@@ -212,14 +238,8 @@ def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
             fret = M.f32_of(tensors, key(bi, "ffn_connection.writer.discount.retention_logit"))
             add_f32(p + "hc_ffn_mix.weight", np.diag(1.0 - max_forget / (1.0 + np.exp(fret))).astype(np.float32))
             if ffn == "-":
-                if q6_dense:
-                    w.add_tensor(p + "ffn_up.weight", _make_iq_bytes(rng, "Q6_K", int(params["hidden_dim"]), H),
-                                 ggml_type="Q6_K", ne=(H, int(params["hidden_dim"])))
-                    w.add_tensor(p + "ffn_down.weight", _make_iq_bytes(rng, "Q6_K", H, int(params["hidden_dim"])),
-                                 ggml_type="Q6_K", ne=(int(params["hidden_dim"]), H))
-                else:
-                    add_f32(p + "ffn_up.weight", M.f32_of(tensors, key(bi, "ffn.ffn.w1.weight")))
-                    add_f32(p + "ffn_down.weight", M.f32_of(tensors, key(bi, "ffn.ffn.w2.weight")))
+                add_dense(p + "ffn_up.weight", M.f32_of(tensors, key(bi, "ffn.ffn.w1.weight")))
+                add_dense(p + "ffn_down.weight", M.f32_of(tensors, key(bi, "ffn.ffn.w2.weight")))
             else:
                 sub = next(s for s, b in enumerate(sub_blocks) if b == bi and f"layers.{s}.gate.weight" in tensors)
                 lp = f"layers.{sub}."
@@ -230,8 +250,8 @@ def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
                 add_f32(p + "ffn_latent_down.weight", M.f32_of(tensors, lp + "routed_expert_down_proj.weight"))
                 add_f32(p + "ffn_latent_up.weight", M.f32_of(tensors, lp + "routed_expert_up_proj.weight"))
                 add_f32(p + "ffn_routed_norm.weight", M.f32_of(tensors, lp + "routed_expert_norm.weight"))
-                add_f32(p + "ffn_up_shexp.weight", M.f32_of(tensors, lp + "shared_experts.w1.weight"))
-                add_f32(p + "ffn_down_shexp.weight", M.f32_of(tensors, lp + "shared_experts.w2.weight"))
+                add_dense(p + "ffn_up_shexp.weight", M.f32_of(tensors, lp + "shared_experts.w1.weight"))
+                add_dense(p + "ffn_down_shexp.weight", M.f32_of(tensors, lp + "shared_experts.w2.weight"))
                 up_t, dn_t = moe_pairs[moe_idx % len(moe_pairs)]
                 moe_idx += 1
                 w.add_tensor(p + "ffn_up_exps.weight", _make_iq_bytes(rng, up_t, E * Fx, L),
@@ -284,7 +304,9 @@ def dump_logits(engine: str, gguf: pathlib.Path, backend: str, ids: str, out: pa
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env)
+    if r.returncode != 0:
+        raise RuntimeError(f"Command failed (rc={r.returncode}): {cmd}\nSTDERR:\n{r.stderr}")
     b = out.read_bytes()
     nv, _ = struct.unpack("<II", b[:8])
     return np.frombuffer(b[8:], dtype="<f4").reshape(nv, -1)[:, -1].copy()
@@ -349,9 +371,11 @@ def main() -> int:
 
     cases = [
         ("maya-m-s-iq", [("IQ3_S", "IQ3_S"), ("IQ2_S", "IQ3_XXS"), ("IQ2_XS", "IQ2_XXS"),
-                         ("IQ3_S", "MXFP4"), ("IQ3_S", "IQ3_S")], False),
+                         ("IQ3_S", "MXFP4"), ("IQ3_S", "IQ3_S")], "F32", 7),
+        ("maya-m-q8dense", [("IQ3_S", "IQ3_S"), ("IQ2_S", "IQ3_XXS"), ("IQ3_S", "IQ3_S"),
+                            ("IQ2_S", "IQ2_S"), ("IQ3_S", "IQ3_S")], "Q8_0", 13),
         ("kquants-q6dense", [("IQ4_XS", "Q3_K"), ("Q2_K", "Q4_K"), ("Q6_K", "IQ3_S"),
-                             ("MXFP4", "IQ2_S"), ("Q6_K", "Q6_K")], True),
+                             ("MXFP4", "IQ2_S"), ("Q6_K", "Q6_K")], "Q6_K", 11),
     ]
 
     ok = True
@@ -360,9 +384,9 @@ def main() -> int:
         short_ids = "1,2,3,4,5"
         long_ids = ",".join(str(1 + (i % 60)) for i in range(36))
 
-        for name, pairs, q6d in cases:
+        for name, pairs, dtype, seed in cases:
             gguf = d / f"{name}.gguf"
-            write_tiny_iq_gguf(gguf, pairs, q6_dense=q6d, seed=11 if q6d else 7)
+            write_tiny_iq_gguf(gguf, pairs, dense_type=dtype, seed=seed)
             ref_s = dump_logits(a.engine, gguf, "cpu", short_ids, d / f"{name}-cpu-s.bin")
             ref_l = dump_logits(a.engine, gguf, "cpu", long_ids, d / f"{name}-cpu-l.bin")
             print(f"[{name}] CPU ref short top1={int(ref_s.argmax())} long top1={int(ref_l.argmax())}")
