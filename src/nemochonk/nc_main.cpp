@@ -75,8 +75,8 @@ const char * const USAGE =
     "  --expert-cache auto|N    MiB of VRAM for routed experts (default: auto; 0: offload all)\n"
     "  --ram-gb N               GiB of pinned RAM for offloaded experts (default: auto; 0: SSD tier)\n"
     "  --cpu-threads N          CPU threads (default: physical cores)\n"
-    "  --prefill-chunk N        prompt tokens per step (default 512)\n"
-    "  --prefill auto|N         the same (auto: 512)\n"
+    "  --prefill-chunk N        prompt tokens per step (default 4096)\n"
+    "  --prefill auto|N         the same (auto: 4096)\n"
     "  --parallel N             conversations at once (default 1)\n"
     "  --prompt-cache N         restore points kept (default 8)\n"
     "  --drafting MODE          speculative drafting: auto (default), on, off, mtp, lookup, mtp+lookup\n"
@@ -106,7 +106,7 @@ struct args {
     std::string kv = "f16";
     std::string backend = "cpu";
     std::string prefill = "512";
-    int64_t     prefill_chunk = 512;
+    int64_t     prefill_chunk = 4096;
     bool        prefill_chunk_given = false;
     int         cpu_threads = 0;
     int         parallel = 1;
@@ -251,7 +251,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
             a.prefill_chunk_given = true;
         } else if (f == "--prefill") {
             if (!value(v) || (v != "auto" && !to_int(v, 1, INT32_MAX, n))) { return "--prefill needs auto or a number"; }
-            a.prefill_chunk = v == "auto" ? 512 : n;
+            a.prefill_chunk = v == "auto" ? 4096 : n;
             a.prefill_chunk_given = (v != "auto");
         } else if (f == "--parallel") {
             if (!value(v) || !to_int(v, 1, 1024, n)) { return "--parallel needs a number from 1 up"; }
@@ -677,6 +677,7 @@ int run(int argc, char ** argv) {
             c.ram_gb = a.ram_gb;
             c.discrete_only = a.discrete_only;
             c.gpu_arch = a.gpu_arch;
+            c.n_threads = a.cpu_threads;
             be = nc::make_cuda_backend(*m, c);
 #endif
         }

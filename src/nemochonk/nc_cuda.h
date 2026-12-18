@@ -26,6 +26,7 @@ struct cuda_backend_options {
     bool                vram_reserve_set = false;  // true when caller explicitly set vram_reserve
     bool                discrete_only    = false;  // skip integrated GPUs when devices is empty
     std::string         gpu_arch;                  // optional arch/name substring filter when devices is empty
+    int                 n_threads        = 0;      // CPU threads for hybrid RAM-expert lane (0: physical cores)
 };
 
 std::unique_ptr<backend> make_cuda_backend(const model & m, const cuda_backend_options & opt);
