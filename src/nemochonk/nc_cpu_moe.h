@@ -1,6 +1,7 @@
 // Project Maya - nemochonk
-// Hybrid CPU+GPU MoE lane: runtime-dispatched AVX-512VNNI / AVX-512BW / AVX2 / scalar INT8 MXFP4 kernels
-// supporting both single-socket (n_pools == 1) and multi-socket NUMA row-split (n_pools >= 2).
+// Hybrid CPU+GPU MoE lane: runtime-dispatched AVX-512VNNI / AVX-512BW / AVX-VNNI / AVX2 / scalar INT8 MXFP4
+// kernels supporting both single-socket (n_pools == 1, single-batch flow pipeline) and multi-socket NUMA
+// row-split (n_pools >= 2).
 #pragma once
 
 #include "nc_threads.h"
@@ -25,6 +26,15 @@ struct CpuMoeScratch {
 // Returns human-readable name of the active runtime-selected CPU MXFP4 SIMD tier.
 const char * mxfp4_cpu_tier_name();
 
+// Returns a short diagnostic report of the tier selection / micro-benchmark timings.
+const char * mxfp4_cpu_tier_report();
+
+// Returns true if the named tier ("scalar", "avx2", "avxvnni", "avx512", "avx512vnni") is runnable on this CPU.
+bool mxfp4_cpu_tier_supported(const char * tier_name);
+
+// Measures real cold-RAM streaming MXFP4 expert throughput (GB/s) on the given worker pool(s) (~3-6 ms).
+double mxfp4_cpu_probe_gbps(thread_pool * const * pools, int n_pools, int L, int Fx);
+
 // Runs a batch of RAM-resident MXFP4 routed experts on CPU:
 //   out_routed[t, :] = sum_{(u, p) with pair_toks[p] == t}
 //                      pair_wts[p] * W_dn[u] * clamped_relu2(W_up[u] * latent[t, :])
@@ -40,5 +50,15 @@ void mxfp4_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuMoeScratch
                          const int32_t * exp_off, const int32_t * pair_toks, const float * pair_wts,
                          const float * latent, float * out_routed,
                          int T, int L, int Fx);
+
+// Same as mxfp4_moe_cpu_batch, forcing a specific SIMD tier (for unit/parity testing; nullptr = default tier).
+void mxfp4_moe_cpu_batch_tier(const char * tier_name,
+                              thread_pool * const * pools, int n_pools, CpuMoeScratch & scratch,
+                              int n_uniq,
+                              const uint8_t * const * const * up_ptrs,
+                              const uint8_t * const * const * dn_ptrs,
+                              const int32_t * exp_off, const int32_t * pair_toks, const float * pair_wts,
+                              const float * latent, float * out_routed,
+                              int T, int L, int Fx);
 
 }  // namespace nc
