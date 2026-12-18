@@ -284,6 +284,28 @@ __device__ __forceinline__ void frag8_int(const uint32_t* w, int lane, uint32_t 
     }
     decode_states<cb, Pk>(s, f);
 }
+// frag8_int<3>'s words: the two a lane reads (w[i0], w[i2]) - the same offsets in every tile, so a slice's 8 tiles'
+// words can be loaded at once (recon_rows) - and the fragment from them
+__device__ __forceinline__ void frag8_k3_idx(int lane, int& i0, int& i2, int& s2) {
+    constexpr int NW = 24;
+    const int p = lane * 8;
+    const int b1 = (p + 257) * 3, b0 = b1 - 16, b2 = b1 + 21;
+    i0 = (b0 >> 5) % NW;
+    const int j2 = (b2 - 1) >> 5;
+    i2 = j2 % NW;
+    s2 = ((j2 + 1) << 5) - b2;
+}
+template <int cb, bool Pk = false>
+__device__ __forceinline__ void frag8_k3_ab(uint32_t a, uint32_t b, int s2, uint32_t (&f)[4]) {
+    uint32_t s[8];
+    const uint32_t hi = fsh32(b, a, s2), lo = fsh32(hi, a >> s2, 12);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s[7 - j] = hi >> (3 * j);
+        s[3 - j] = lo >> (3 * j);
+    }
+    decode_states<cb, false>(s, f);
+}
 // a half-integer K (K2 = 2 KA + 1, mul1): exllamav3's dq8_half.  The lane's steps start even, so their windows end at
 // S(p + 7) = (p / 2 + 4) K2 and then KA + 1, KA, KA + 1, ... bits earlier; four windows span 18 + 3 KA <= 27 bits, one
 // funnel shift of two words each (steps 4..7 from window 7's end, 0..3 from window 3's, 2 K2 bits earlier)
@@ -483,6 +505,15 @@ constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define EXL3_TC 1
 #endif
+// Turing (sm_75), maya-ik2's build of this file only: block_gemv's product on the tensor cores too - mma.m16n8k16 as
+// two m16n8k8 (A's columns 0..7 with B's first register, then 8..15 with the second).  EXL3_NO_TC75: the CUDA cores.
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800 && \
+    defined(MAYA_IK2_EXL3) && !defined(EXL3_NO_TC75)
+#define EXL3_TC75 1
+#endif
+#if defined(EXL3_TC) || defined(EXL3_TC75)
+#define EXL3_TC_GEMV 1
+#endif
 
 // RDNA 3 / 4: v_dot2_f32_f16 - two FP16 products and their FP32 sum onto c in one instruction (no conversions)
 #if defined(MAYA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
@@ -493,6 +524,17 @@ __device__ __forceinline__ float dot2_acc(uint32_t a, uint32_t b, float c) {
 }
 #endif
 
+#if defined(EXL3_TC75)
+__device__ __forceinline__ void mma_f32(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                        uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a2), "r"(a3), "r"(b1));
+}
+#endif
 #if !defined(EXL3_TC)
 // a lane's 4 weights of one column times the activation's 4 inputs, added to a (the CUDA-core product)
 __device__ __forceinline__ float dot4_acc(float a, const float* v, float x0, float x1, float x2, float x3) {
@@ -604,6 +646,13 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
         uint32_t s[8];
         states6_shfl(w[0], w[1], lane, s);
         decode_states<cb, Pk>(s, f);
+#endif
+#if defined(MAYA_IK2_EXL3) && !defined(MAYA_USE_HIP) && !defined(EXL3_K3_STAGE)
+    } else if constexpr (K2 == 6) {   // (K = 3: the lane's two words from the lanes holding them - no stage)
+        int i0, i2, s2;
+        frag8_k3_idx(lane, i0, i2, s2);
+        const uint32_t a = __shfl_sync(0xffffffffu, w[0], i0), b = __shfl_sync(0xffffffffu, w[0], i2);
+        frag8_k3_ab<cb, Pk>(a, b, s2, f);
 #endif
     } else {
         constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -726,7 +775,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
         if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
     }
     load_tiles<K2>(tile, sstride, lane, wc);
-#if defined(EXL3_TC)
+#if defined(EXL3_TC_GEMV)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #else
     float acc[Tokens][2];
@@ -761,7 +810,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
         for (int s = 0; s < 8; ++s) {
             uint32_t f[4];
             slice_frags<K2, cb, false, true>(wc[s], st, lane, f);   // (Pk: the decode GEMV's multiply)
-#if defined(EXL3_TC)
+#if defined(EXL3_TC_GEMV)
             uint32_t b0 = 0u, b1 = 0u;
             if (g < nc) {
                 const __half* xr = xq + g * kCols + s * 16 + 2 * t;
@@ -815,7 +864,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     }
     __syncthreads();   // sm.out aliases sm.xb: ensure every warp finished reading sm.xb
     const int o = warp * 16 + g;
-#if defined(EXL3_TC)
+#if defined(EXL3_TC_GEMV)
     // c: the tile's outputs g (c[0], c[1]) and g + 8 (c[2], c[3]) for activations 2t (c[0], c[2]) and 2t + 1
     if (2 * t < nc) {
         sm.out[(2 * t) * kCols + o] = c[0];
@@ -1702,7 +1751,14 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
                                                               const uint16_t* __restrict__ svh, int k, uint16_t* dst,
                                                               bool bf16) {
     constexpr int W = 4 * K2;
+#if defined(MAYA_IK2_EXL3) && !defined(EXL3_RECON_PAD)
+    // (maya-ik2: 32 KB, two blocks an SM on Turing's 64 KB - the column swizzled instead of padded)
+    constexpr int P = kCols;
+#define RT(r, c) tile[(r) * P + ((c) ^ ((((r) >> 2) & 31) << 1))]
+#else
     constexpr int P = kCols + 2;   // padded row (halves)
+#define RT(r, c) tile[(r) * P + (c)]
+#endif
     __shared__ __half tile[kCols * P];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nb = blockIdx.x, kb = blockIdx.y;
@@ -1711,8 +1767,24 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
         uint32_t w_cur = 0u;
         if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
+#if defined(MAYA_IK2_EXL3)
+        // (K = 3: the slice's 16 words a lane reads loaded first - one memory latency a slice instead of eight)
+        uint32_t wa[8], wb[8];
+        int i0 = 0, i2 = 0, s2 = 0;
+        if constexpr (K2 == 6) {
+            frag8_k3_idx(lane, i0, i2, s2);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) wa[t] = __ldg(src + t * W + i0), wb[t] = __ldg(src + t * W + i2);
+        }
+#endif
+#pragma unroll
         for (int t = 0; t < 8; ++t) {
             uint32_t f[4];
+#if defined(MAYA_IK2_EXL3)
+            if constexpr (K2 == 6) {
+                frag8_k3_ab<cb>(wa[t], wb[t], s2, f);
+            } else
+#endif
             if constexpr (K2 == 8) {
                 const uint32_t w_next = (t + 1 < 8) ? ld_trellis_u32(src + (t + 1) * W + lane) : 0u;
                 const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
@@ -1728,8 +1800,8 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
                 const __half2 h2 = u2h(f[i]);
                 const int r = ks * 16 + (lane & 3) * 2 + 8 * (i & 1);
                 const int c = t * 16 + (lane >> 2) + 8 * (i >> 1);
-                tile[r * P + c] = __low2half(h2);
-                tile[(r + 1) * P + c] = __high2half(h2);
+                RT(r, c) = __low2half(h2);
+                RT(r + 1, c) = __high2half(h2);
             }
         }
     }
@@ -1738,10 +1810,10 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
     for (int r = warp; r < kCols; r += kWarps) {
         float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = __half2float(tile[r * P + lane * 4 + i]);
+        for (int i = 0; i < 4; ++i) v[i] = __half2float(RT(r, lane * 4 + i));
         had128(v, lane);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) tile[r * P + lane * 4 + i] = __float2half_rn(v[i]);
+        for (int i = 0; i < 4; ++i) RT(r, lane * 4 + i) = __float2half_rn(v[i]);
     }
     __syncthreads();
     // H along the inputs, the scales, the transposed store
@@ -1750,7 +1822,7 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
     for (int c = warp; c < kCols; c += kWarps) {
         float v[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = __half2float(tile[(lane * 4 + i) * P + c]);
+        for (int i = 0; i < 4; ++i) v[i] = __half2float(RT(lane * 4 + i, c));
         had128(v, lane);
         const float sv = h2f(svh[nb * kCols + c]);
         uint16_t* d = dst + (size_t) (nb * kCols + c) * k + kb * kCols + lane * 4;
@@ -1773,6 +1845,7 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
         }
     }
 }
+#undef RT
 
 // grid (n / 128, k / 16): W' row-major, one tile per warp
 template <int K2, int cb>
@@ -1846,6 +1919,20 @@ __global__ void __launch_bounds__(kThreads) rows_rot_f16_kernel(const float* __r
     chunk_load(xin, suh, b * kCols, lane, v, sc);
     chunk_store(v, sc, lane, reinterpret_cast<__half*>(out) + (size_t) r * ncols + b * kCols);
 }
+// ... the same from FP16 rows (maya-ik2's prompt rows: x[r] ldx halves apart)
+__global__ void __launch_bounds__(kThreads) rows_rot_h16_kernel(const uint16_t* __restrict__ x, int ldx, int nrows,
+                                                                int ncols, const uint16_t* __restrict__ suh,
+                                                                uint16_t* out) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    XinHalf xin;
+    xin.h = x + (size_t) r * ldx;
+    float v[4], sc[4];
+    chunk_load(xin, suh, b * kCols, lane, v, sc);
+    chunk_store(v, sc, lane, reinterpret_cast<__half*>(out) + (size_t) r * ncols + b * kCols);
+}
 // ... pair of rotated FP16 inputs (gate + up), reading scattered x[idx[r]] once
 __global__ void __launch_bounds__(kThreads) rows_rot_f16_pair_kernel(
     const float* __restrict__ x, int ldx, const int* __restrict__ idx, int nrows, int ncols,
@@ -1911,6 +1998,77 @@ __global__ void __launch_bounds__(kThreads) rows_rot_swiglu_rot_f16_kernel(
         h[i] = (g / (1.0f + expf(-g))) * u;
     }
     chunk_store(h, sud, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
+}
+// ... the same for Inkling 2 (maya-ik2): the capped SwiGLU with each row's scales, h rounded to FP16 before the
+// down's rotation (rows_rot_out x2 + swiglu_cap_f32 + rows_rot_h16's values, in one pass)
+__global__ void __launch_bounds__(kThreads) rows_rot_swiglu_cap_rot_f16_kernel(
+    const float* __restrict__ gu, int ldg, int nrows, int nff, const uint16_t* __restrict__ sv_g,
+    const uint16_t* __restrict__ sv_u, const uint16_t* __restrict__ su_d, const float* __restrict__ sg,
+    const float* __restrict__ su, float gcap, float ucap, uint16_t* __restrict__ h16) {
+    const int lane = threadIdx.x & 31, nb = nff / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    const int base = b * kCols + lane * 4;
+    const float* pg = gu + (size_t) r * ldg + base;
+    const float* pu = gu + (size_t) r * ldg + nff + base;
+    float vg[4], vu[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) vg[i] = pg[i], vu[i] = pu[i];
+    had128(vg, lane);
+    had128(vu, lane);
+    float svg[4], svu[4], sud[4];
+    load_h16_4(sv_g + base, svg);
+    load_h16_4(sv_u + base, svu);
+    load_h16_4(su_d + base, sud);
+    const float gs = sg != nullptr ? sg[r] : 1.0f, us = su != nullptr ? su[r] : 1.0f;
+    float h[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float g = __fmul_rn(vg[i], svg[i]) * gs, u = __fmul_rn(vu[i], svu[i]) * us;
+        const float a = gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap);
+        h[i] = __half2float(__float2half_rn(a));
+    }
+    chunk_store(h, sud, lane, reinterpret_cast<__half*>(h16) + (size_t) r * nff + b * kCols);
+}
+// maya-ik2's prompt experts: an expert's rows gathered from x16 by idx and rotated for gate and up at once
+// (gather_f16_16 + rows_rot_h16 x2's values) ...
+__global__ void __launch_bounds__(kThreads) rows_rot_h16_pair_idx_kernel(
+    const uint16_t* __restrict__ x16, int ldx, const int* __restrict__ idx, int nrows, int ncols,
+    const uint16_t* __restrict__ suh0, const uint16_t* __restrict__ suh1, uint16_t* __restrict__ out0,
+    uint16_t* __restrict__ out1) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    XinHalf xin;
+    xin.h = x16 + (size_t) idx[r] * ldx;
+    float v0[4], s0[4], v1[4], s1[4];
+    chunk_load(xin, suh0, b * kCols, lane, v0, s0);
+    chunk_load(xin, suh1, b * kCols, lane, v1, s1);
+    chunk_store(v0, s0, lane, reinterpret_cast<__half*>(out0) + (size_t) r * ncols + b * kCols);
+    chunk_store(v1, s1, lane, reinterpret_cast<__half*>(out1) + (size_t) r * ncols + b * kCols);
+}
+// ... and the down's rows rotated and added into the tokens' rows with their weights (rows_rot_out +
+// scatter_add_rows' values; each token at most once an expert, so no two rows collide)
+__global__ void __launch_bounds__(kThreads) rows_rot_out_scatter_kernel(
+    const float* __restrict__ y, int ldy, int nrows, int ncols, const uint16_t* __restrict__ svh,
+    const int* __restrict__ idx, const float* __restrict__ wr, float* __restrict__ out, int ldo) {
+    const int lane = threadIdx.x & 31, nb = ncols / kCols;
+    const int w = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (w >= nrows * nb) return;
+    const int r = w / nb, b = w % nb;
+    const int base = b * kCols + lane * 4;
+    const float* p = y + (size_t) r * ldy + base;
+    float v[4], sv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = p[i];
+    had128(v, lane);
+    load_h16_4(svh + base, sv);
+    const float wt = wr[r];
+    float* d = out + (size_t) idx[r] * ldo + base;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d[i] += wt * __fmul_rn(v[i], sv[i]);
 }
 // ... and its output rotation in place (block_out's arithmetic)
 __global__ void __launch_bounds__(kThreads) rows_rot_out_kernel(float* y, int ldy, int nrows, int ncols,
@@ -3575,6 +3733,166 @@ template <int K2, int cb> struct RunInner {
     }
 };
 
+// ---------------------------------------------------------------- maya-ik2's routed experts (Inkling 2)
+// The engine's own tables: group g's expert blob at blob[g] (the layout's three parts), its members' input rows and
+// output rows by index (ik_index), each member's 128 outputs a block through block_gemv / block_out - the decode GEMV
+// and the output rotation the token path above uses.  gate and up run in the same block (their outputs into shared
+// memory), so the capped SwiGLU needs no second pass and no counters.
+#if !defined(MAYA_USE_HIP)
+struct KIk {
+    const unsigned long long* blob;
+    const int* n;          // [G] members (null: one each)
+    const int* tok;        // input rows (null: the index)
+    const int* row;        // output rows (null: the index)
+    const float* x;        // gate / up input rows (F32)
+    size_t ldx;
+    float* gu;             // raw sums [row][gate | up] (h null)
+    size_t ldgu;
+    uint16_t* h;           // the capped SwiGLU [row] (FP16)
+    size_t ldh;
+    const float* sg;       // (by output row; null: 1)
+    const float* su;
+    float gcap, ucap;
+    const uint16_t* hin;   // down input rows (FP16)
+    size_t ldhin;
+    float* y;              // down's raw sums [row] (F32)
+    size_t ldy;
+    size_t suh[3], svh[3], tr[3];
+    int n_embd, n_ff;
+    float* part;           // split gate / up (one pick a block): [pick][2][n_ff] raw sums
+    unsigned* cnt;         // [pick][n_ff / 128] pair counters (0 between launches)
+};
+// member j of group g: its index (into tok / row)
+__device__ __forceinline__ int ik_index(const KIk& a, int g, int j) { return a.n != nullptr ? g * 8 + j : g; }
+__device__ __forceinline__ int ik_members(const KIk& a, int g) { return a.n != nullptr ? min(a.n[g], 8) : 1; }
+__device__ __forceinline__ int ik_tok(const KIk& a, int i) { return a.tok != nullptr ? a.tok[i] : i; }
+__device__ __forceinline__ int ik_row(const KIk& a, int i) { return a.row != nullptr ? a.row[i] : i; }
+// Inkling 2's capped SwiGLU (ik2's swiglu_cap_kernel): gcap tanh(g / gcap) sigmoid(g) ucap tanh(u / ucap)
+__device__ __forceinline__ float ik_act(float g, float u, float gcap, float ucap) {
+    const float ga = gcap > 0.0f ? gcap * tanhf(g / gcap) : g;
+    const float ua = ucap > 0.0f ? ucap * tanhf(u / ucap) : u;
+    return ga * (1.0f / (1.0f + expf(-g))) * ua;
+}
+
+// grid (n_ff / 128, G): group blockIdx.y's gate and up for 128 outputs of each member, then the capped SwiGLU (or the
+// raw sums)
+template <int K2, int cb, int Tok>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_gu_kernel(const KIk a) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    __shared__ __align__(16) float gs[Tok * kCols];
+    __shared__ __align__(16) float us[Tok * kCols];
+    const int grp = blockIdx.y, g = blockIdx.x;
+    const unsigned long long ptr = a.blob[grp];
+    if (ptr <= 1ull) return;   // (none, or ik2's kHeldElsewhere: another GPU's)
+    const int nm = ik_members(a, grp);
+    if (nm <= 0) return;
+    const uint8_t* blob = blob_at(ptr);
+    const int warp = threadIdx.x >> 5;
+#pragma unroll 1
+    for (int r = 0; r < 2; ++r) {
+        Xin x;
+        if (warp < nm) x.f = a.x + (size_t) ik_tok(a, ik_index(a, grp, warp)) * a.ldx;
+        block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+                                        (const uint16_t*) (blob + a.suh[r]), nm, sm);
+        if (warp < nm)
+            block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh[r]) + g * kCols,
+                      (r == 0 ? gs : us) + warp * kCols);
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < nm * kCols; i += kThreads) {
+        const int j = i / kCols, c = i % kCols;
+        const size_t ro = (size_t) ik_row(a, ik_index(a, grp, j));
+        const float gv = gs[i], uv = us[i];
+        if (a.h == nullptr) {
+            a.gu[ro * a.ldgu + g * kCols + c] = gv;
+            a.gu[ro * a.ldgu + a.n_ff + g * kCols + c] = uv;
+        } else {
+            const float gsc = a.sg != nullptr ? a.sg[ro] : 1.0f, usc = a.su != nullptr ? a.su[ro] : 1.0f;
+            a.h[ro * a.ldh + g * kCols + c] = __half_as_ushort(__float2half_rn(ik_act(gv * gsc, uv * usc, a.gcap, a.ucap)));
+        }
+    }
+}
+
+// grid (n_ff / 128, S, 2): one pick a block row, gate (z 0) and up (z 1) in blocks of their own - twice the blocks of
+// ik_gu_kernel for a token's 8 picks (72 blocks were a wave and a sliver on a 34-SM card); the pair's second block to
+// finish takes both through the capped SwiGLU (the same values as ik_gu_kernel's: each half's sums are its own)
+template <int K2, int cb>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_gu2_kernel(const KIk a) {
+    __shared__ __align__(16) BlockSmem<K2, 1> sm;
+    __shared__ int last;
+    const int i = blockIdx.y, g = blockIdx.x, r = blockIdx.z;
+    const unsigned long long ptr = a.blob[i];
+    if (ptr <= 1ull) return;
+    const uint8_t* blob = blob_at(ptr);
+    const int warp = threadIdx.x >> 5;
+    Xin x;
+    if (warp < 1) x.f = a.x + (size_t) ik_tok(a, i) * a.ldx;
+    block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, 0, a.n_embd, x,
+                                  (const uint16_t*) (blob + a.suh[r]), 1, sm);
+    float* gu = a.part + (size_t) i * 2 * a.n_ff + g * kCols;
+    if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[r]) + g * kCols, gu + (size_t) r * a.n_ff);
+    __threadfence();
+    __syncthreads();
+    unsigned* cnt = a.cnt + (size_t) i * (a.n_ff / kCols) + g;
+    if (threadIdx.x == 0) last = atomicAdd(cnt, 1u) == 1u;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < kCols) {
+        const float gv = *(volatile const float*) &gu[threadIdx.x], uv = *(volatile const float*) &gu[a.n_ff + threadIdx.x];
+        const size_t ro = (size_t) ik_row(a, i);
+        if (a.h == nullptr) {
+            a.gu[ro * a.ldgu + g * kCols + threadIdx.x] = gv;
+            a.gu[ro * a.ldgu + a.n_ff + g * kCols + threadIdx.x] = uv;
+        } else {
+            const float gsc = a.sg != nullptr ? a.sg[ro] : 1.0f, usc = a.su != nullptr ? a.su[ro] : 1.0f;
+            a.h[ro * a.ldh + g * kCols + threadIdx.x] =
+                __half_as_ushort(__float2half_rn(ik_act(gv * gsc, uv * usc, a.gcap, a.ucap)));
+        }
+    }
+    if (threadIdx.x == 0) *cnt = 0u;
+}
+
+// grid (n_embd / 128, G): group blockIdx.y's down for 128 outputs of each member, from its FP16 h row
+template <int K2, int cb, int Tok>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) ik_down_kernel(const KIk a) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    const int grp = blockIdx.y, g = blockIdx.x;
+    const unsigned long long ptr = a.blob[grp];
+    if (ptr <= 1ull) return;
+    const int nm = ik_members(a, grp);
+    if (nm <= 0) return;
+    const uint8_t* blob = blob_at(ptr);
+    const int warp = threadIdx.x >> 5;
+    XinHalf x;
+    size_t ro = 0;
+    if (warp < nm) {
+        ro = (size_t) ik_row(a, ik_index(a, grp, warp));
+        x.h = a.hin + ro * a.ldhin;
+    }
+    block_gemv<K2, cb, XinHalf, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+                                        (const uint16_t*) (blob + a.suh[2]), nm, sm);
+    if (warp < nm)
+        block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh[2]) + g * kCols, a.y + ro * a.ldy + g * kCols);
+}
+
+template <int K2, int cb> struct RunIkGU {
+    static void run(const KIk& a, int G, bool one, cudaStream_t s) {
+        const dim3 grid((unsigned) (a.n_ff / kCols), (unsigned) G);
+        if (one && a.part != nullptr) ik_gu2_kernel<K2, cb><<<dim3(grid.x, grid.y, 2), kThreads, 0, s>>>(a);
+        else if (one) ik_gu_kernel<K2, cb, 1><<<grid, kThreads, 0, s>>>(a);
+        else ik_gu_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+template <int K2, int cb> struct RunIkDown {
+    static void run(const KIk& a, int G, bool one, cudaStream_t s) {
+        const dim3 grid((unsigned) (a.n_embd / kCols), (unsigned) G);
+        if (one) ik_down_kernel<K2, cb, 1><<<grid, kThreads, 0, s>>>(a);
+        else ik_down_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+#endif
+
 // ---------------------------------------------------------------- per-stream scratch
 constexpr size_t kPartFloats = (size_t) 2 << 20;   // split partials: 8 MB
 constexpr size_t kCounters = 16384;
@@ -4557,6 +4875,14 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s) {
     launch_check("reconstruct_inner_rows");
 }
 
+void rows_rot_h16(const uint16_t* x, int ldx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
+                  cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (ncols / kCols);
+    rows_rot_h16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(x, ldx, nrows, ncols, suh,
+                                                                                         out);
+    launch_check("rows_rot_h16");
+}
 void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
                   cudaStream_t s) {
     if (nrows <= 0) return;
@@ -4584,6 +4910,31 @@ void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const
     launch_check("rows_rot_swiglu_rot_f16");
 }
 
+void rows_rot_swiglu_cap_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g,
+                                 const uint16_t* sv_u, const uint16_t* su_d, const float* sg, const float* su,
+                                 float gcap, float ucap, uint16_t* h16, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (nff / kCols);
+    rows_rot_swiglu_cap_rot_f16_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
+        gu, ldg, nrows, nff, sv_g, sv_u, su_d, sg, su, gcap, ucap, h16);
+    launch_check("rows_rot_swiglu_cap_rot_f16");
+}
+void rows_rot_h16_pair_idx(const uint16_t* x16, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
+                           const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (ncols / kCols);
+    rows_rot_h16_pair_idx_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
+        x16, ldx, idx, nrows, ncols, suh0, suh1, out0, out1);
+    launch_check("rows_rot_h16_pair_idx");
+}
+void rows_rot_out_scatter(const float* y, int ldy, int nrows, int ncols, const uint16_t* svh, const int* idx,
+                          const float* wr, float* out, int ldo, cudaStream_t s) {
+    if (nrows <= 0) return;
+    const long long warps = (long long) nrows * (ncols / kCols);
+    rows_rot_out_scatter_kernel<<<(unsigned) ((warps + kWarps - 1) / kWarps), kThreads, 0, s>>>(
+        y, ldy, nrows, ncols, svh, idx, wr, out, ldo);
+    launch_check("rows_rot_out_scatter");
+}
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s) {
     if (nrows <= 0) return;
     const long long warps = (long long) nrows * (ncols / kCols);
@@ -4606,5 +4957,76 @@ void reconstruct_inner(const Mat& m, uint16_t* dst, cudaStream_t s) {
     }
     launch_check("reconstruct_inner");
 }
+
+// ---- maya-ik2's routed experts
+#if !defined(MAYA_USE_HIP)
+static float* g_ik_part = nullptr;
+static unsigned* g_ik_cnt = nullptr;
+static int g_ik_cap = 0, g_ik_ff = 0;
+bool ik_prepare(int max_picks, int n_ff) {
+    if (getenv("EXL3_IK_GU_SPLIT") && !std::atoi(getenv("EXL3_IK_GU_SPLIT"))) return true;
+    if (g_ik_cap >= max_picks && g_ik_ff == n_ff) return true;
+    if (cudaMalloc(&g_ik_part, (size_t) max_picks * 2 * n_ff * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&g_ik_cnt, (size_t) max_picks * (n_ff / kCols) * sizeof(unsigned)) != cudaSuccess ||
+        cudaMemset(g_ik_cnt, 0, (size_t) max_picks * (n_ff / kCols) * sizeof(unsigned)) != cudaSuccess) {
+        cudaGetLastError();
+        g_ik_cap = 0;
+        return false;
+    }
+    g_ik_cap = max_picks, g_ik_ff = n_ff;
+    return true;
+}
+static bool ik_args(const IkArgs& a, const char* what, KIk& k) {
+    const bool ok = a.G > 0 && a.blob != nullptr && a.n_embd > 0 && a.n_ff > 0 && a.n_embd % kCols == 0 &&
+                    a.n_ff % kCols == 0 && a.n_embd <= kMaxMoeK && a.n_ff <= kMaxMoeK && a.lay.fmt == 0;
+    if (!ok) {
+        std::fprintf(stderr, "exl3 %s: not covered (G %d n_embd %d n_ff %d fmt %d)\n", what, a.G, a.n_embd, a.n_ff,
+                     a.lay.fmt);
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    k = KIk{};
+    k.blob = a.blob, k.n = a.n, k.tok = a.tok, k.row = a.row;
+    k.n_embd = a.n_embd, k.n_ff = a.n_ff;
+    for (int r = 0; r < 3; ++r) k.suh[r] = a.lay.suh[r], k.svh[r] = a.lay.svh[r], k.tr[r] = a.lay.trellis[r];
+    return true;
+}
+bool ik_gate_up(const IkArgs& a, const float* x, size_t ldx, float* gu, size_t ldgu, uint16_t* h, size_t ldh,
+                const float* sg, const float* su, float gcap, float ucap, cudaStream_t s) {
+    KIk k;
+    if (!ik_args(a, "ik_gate_up", k)) return false;
+    if (a.lay.k2[0] != a.lay.k2[1]) {
+        std::fprintf(stderr, "exl3 ik_gate_up: gate K %g != up K %g\n", a.lay.k2[0] / 2.0, a.lay.k2[1] / 2.0);
+        return false;
+    }
+    k.x = x, k.ldx = ldx, k.gu = gu, k.ldgu = ldgu, k.h = h, k.ldh = ldh, k.sg = sg, k.su = su, k.gcap = gcap,
+    k.ucap = ucap;
+    if (a.n == nullptr && a.G <= g_ik_cap && a.n_ff == g_ik_ff) k.part = g_ik_part, k.cnt = g_ik_cnt;
+    if (!dispatch<RunIkGU>(a.lay.k2[0], a.lay.cb, k, a.G, a.n == nullptr, s)) {
+        std::fprintf(stderr, "exl3 ik_gate_up: K %g cb %d\n", a.lay.k2[0] / 2.0, a.lay.cb);
+        return false;
+    }
+    launch_check("ik_gate_up");
+    return true;
+}
+bool ik_down(const IkArgs& a, const uint16_t* h, size_t ldh, float* y, size_t ldy, cudaStream_t s) {
+    KIk k;
+    if (!ik_args(a, "ik_down", k)) return false;
+    k.hin = h, k.ldhin = ldh, k.y = y, k.ldy = ldy;
+    if (!dispatch<RunIkDown>(a.lay.k2[2], a.lay.cb, k, a.G, a.n == nullptr, s)) {
+        std::fprintf(stderr, "exl3 ik_down: K %g cb %d\n", a.lay.k2[2] / 2.0, a.lay.cb);
+        return false;
+    }
+    launch_check("ik_down");
+    return true;
+}
+#else
+bool ik_prepare(int, int) { return false; }
+bool ik_gate_up(const IkArgs&, const float*, size_t, float*, size_t, uint16_t*, size_t, const float*, const float*,
+                float, float, cudaStream_t) {
+    return false;
+}
+bool ik_down(const IkArgs&, const uint16_t*, size_t, float*, size_t, cudaStream_t) { return false; }
+#endif
 
 }  // namespace maya::kernels::exl3
