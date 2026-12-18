@@ -15656,7 +15656,7 @@ class cuda_backend final : public backend {
                             exp_vram_cnt   += (n_exp_ - n_rh_layer);
                             exp_helper_cnt += n_rh_layer;
                         }
-                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        NCCK(cudaSetDevice(devs_[(size_t) di].runtime));
                         const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
                         NCCK(cudaMalloc(reinterpret_cast<void **>(&l.up_table_d), tbytes));
                         NCCK(cudaMalloc(reinterpret_cast<void **>(&l.dn_table_d), tbytes));
@@ -16828,7 +16828,7 @@ class cuda_backend final : public backend {
                                    rh_max_T, mtp_is_moe, rhelper_mode_, rh_err)) {
                     throw error("cuda backend: " + rh_err);
                 }
-                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaSetDevice(devs_[0].runtime));
                 if (cudaHostRegister(rh_.base, rh_.bytes, cudaHostRegisterPortable) == cudaSuccess) {
                     rh_.pinned_gpu = true;
                 } else {
@@ -18611,7 +18611,7 @@ class cuda_backend final : public backend {
         if (rhelper_lead_ && rh_.hdr) {
             rh_.hdr->quit.store(1u, std::memory_order_release);
             if (rh_.pinned_gpu && !devs_.empty()) {
-                cudaSetDevice(devs_[0].runtime);
+                (void) cudaSetDevice(devs_[0].runtime);
                 (void) cudaHostUnregister(rh_.base);
                 (void) cudaGetLastError();
             }
@@ -23289,7 +23289,7 @@ class cuda_backend final : public backend {
                 moe_cpu_threads_ = nt;
             }
             if (!h_moe_routed_) {
-                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaSetDevice(devs_[0].runtime));
                 const size_t max_pairs = (size_t) batch_max_ * (size_t) std::max<uint32_t>(1, k_);
                 const size_t max_lat   = (size_t) batch_max_ * (size_t) std::max<int64_t>(L_, 1);
                 NCCK(cudaHostAlloc(&h_moe_ids_,    max_pairs * sizeof(int32_t), cudaHostAllocPortable));
@@ -23319,7 +23319,7 @@ class cuda_backend final : public backend {
         auto fix_layer = [&](LayerGpu & ly) {
             if (!ly.has_rhelper) { return; }
             DevCtx & ld = devs_[(size_t) ly.di];
-            cudaSetDevice(ld.runtime);
+            NCCK(cudaSetDevice(ld.runtime));
             if (rhelper_mode_ == NC_RH_MODE_HOT && !ly.rhelper_backup_up_h.empty()) {
                 ly.up_ptrs_h = ly.rhelper_backup_up_h;
                 ly.dn_ptrs_h = ly.rhelper_backup_dn_h;
@@ -23510,7 +23510,7 @@ class cuda_backend final : public backend {
         bool have_slot_out = helper_ok;
         if (!helper_ok) {
             failover_rhelper_to_local();
-            cudaSetDevice(d.runtime);
+            NCCK(cudaSetDevice(d.runtime));
             if (rhelper_mode_ == NC_RH_MODE_HOT && !l.rhelper_backup_up_h.empty()) {
                 // Restored Lead VRAM tables now include the formerly-helper experts: recompute complete Lead GPU sum.
                 launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
