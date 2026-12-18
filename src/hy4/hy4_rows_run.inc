@@ -18,6 +18,16 @@
         std::vector<std::vector<int>> drafts;   // (the next Rows' drafts, a request each)
         WindowPicks pend;              // (HY4_HOT: the Rows' routes, every row, both stages' layers)
         bool idle = false;             // (no request left: runner.mu's)
+        // HY4_ROWS_TIMES: this slot's window, timed.  ev[stage]: [0] the start, then a layer's four marks (after its
+        // Engram, its attention, its router, its FFN), stage 1 (one GPU: every layer) one more after the head
+        struct Tm {
+            std::vector<cudaEvent_t> ev[2];
+            std::vector<char> hit[2];
+            bool on = false;
+            long long n = 0;
+            double hx = 0, seq = 0, eg = 0, emb = 0, q0 = 0, lane0 = 0, q1 = 0, sync1 = 0, lane1 = 0, acc = 0, draft = 0;
+            int64_t ex0 = 0, cex0 = 0, ex1 = 0, cex1 = 0;
+        } tm;
     };
     struct RowsRun {
         RowsBuf b[kRowSlots];
@@ -32,7 +42,119 @@
         std::vector<ChatJob>* run = nullptr;   // (rows_go's jobs while it runs: rows_join appends to them)
         std::vector<int> joining;      // (requests joined while every slot was busy: runner.mu's, rows_next takes them)
         std::vector<char> free;        // (an ended request's entry, its place cleaned: rows_join reuses it.  runner.mu's)
+        double idle[2] = {0, 0};       // (HY4_ROWS_TIMES: each stage thread's seconds waiting for work in a run)
     } rr;
+    // HY4_ROWS_TIMES=n (off by default): every n-th window of a slot timed, a line each (rows_time_line) and a run's line.
+    // Events and the host's clock only: the answers are the same with it, the speed a little lower (about 3 events a layer)
+    static int rows_times() {
+        static const int n = [] {
+            const char* e = std::getenv("HY4_ROWS_TIMES");
+            return e ? std::max(0, std::atoi(e)) : 0;
+        }();
+        return n;
+    }
+    void rows_mark(RowsBuf::Tm& t, int stg, size_t i, cudaStream_t q) {
+        if (!t.on || i >= t.ev[stg].size()) return;
+        t.hit[stg][i] = cudaEventRecord(t.ev[stg][i], q) == cudaSuccess;
+    }
+    // The layers [from, to) on gp, marked from index 1 of stage stg's events; ev_eg (if any) recorded after the last
+    // Engram layer among them (h_x is read before it on the same stream)
+    bool rows_layers(Gpu& gp, size_t from, size_t to, int T, int64_t p0, RowsBuf::Tm& t, int stg, cudaEvent_t ev_eg,
+                     std::string& err) {
+        size_t last_eg = from;
+        for (size_t i = from; i < to; ++i)
+            if (L[i].eg >= 0) last_eg = i;
+        for (size_t i = from; i < to; ++i) {
+            Layer& l = L[i];
+            const size_t m = 1 + 4 * (i - from);
+            if (l.eg >= 0 && !engram(l, gp, T, err)) return false;
+            if (ev_eg && i == last_eg) CK(cudaEventRecord(ev_eg, gp.s));
+            rows_mark(t, stg, m, gp.s);
+            if (!attention(l, gp, T, p0, err)) return false;
+            rows_mark(t, stg, m + 1, gp.s);
+            t_rows_router = t.on && m + 2 < t.ev[stg].size() ? t.ev[stg][m + 2] : nullptr;
+            t_rows_router_hit = false;
+            const bool ok = ffn(l, gp, T, err);
+            if (t.on && m + 2 < t.hit[stg].size()) t.hit[stg][m + 2] = t_rows_router_hit;
+            t_rows_router = nullptr;
+            if (!ok) return false;
+            rows_mark(t, stg, m + 3, gp.s);
+        }
+        return true;
+    }
+    // stage stg's GPU times of slot s's timed window, ms: [Engram, attention, router, the rest of the FFN, head]
+    std::array<double, 5> rows_gpu_ms(RowsBuf::Tm& t, int stg, size_t layers) {
+        std::array<double, 5> r{};
+        auto el = [&](size_t a, size_t b2) {
+            float ms = 0;
+            if (a >= t.ev[stg].size() || b2 >= t.ev[stg].size() || !t.hit[stg][a] || !t.hit[stg][b2]) return 0.0;
+            return cudaEventElapsedTime(&ms, t.ev[stg][a], t.ev[stg][b2]) == cudaSuccess ? (double) ms : 0.0;
+        };
+        size_t prev = 0;
+        for (size_t i = 0; i < layers; ++i) {
+            const size_t m = 1 + 4 * i;
+            r[0] += el(prev, m);
+            r[1] += el(m, m + 1);
+            if (t.hit[stg][m + 2]) {
+                r[2] += el(m + 1, m + 2);
+                r[3] += el(m + 2, m + 3);
+            } else {
+                r[3] += el(m + 1, m + 3);
+            }
+            prev = m + 3;
+        }
+        r[4] = el(prev, prev + 1);
+        return r;
+    }
+    // the timed window's line (stage 1's thread after its accept and the next Rows; one GPU: the only thread)
+    void rows_time_line(int s, int64_t T, bool two) {
+        RowsBuf& b = rr.b[s];
+        RowsBuf::Tm& t = b.tm;
+        if (!t.on) return;
+        t.on = false;
+        std::string segs;
+        for (int i = 0; i < t_rows_seg_n; ++i) segs += (i ? "+" : "") + std::to_string(t_rows_seg[i]);
+        const size_t n0 = two ? pp.split : 0, n1 = two ? L.size() - pp.split : L.size();
+        std::array<double, 5> g0{}, g1 = rows_gpu_ms(t, 1, n1);
+        if (two) g0 = rows_gpu_ms(t, 0, n0);
+        char buf[1024];
+        std::snprintf(buf, sizeof buf,
+                      "maya-hy4: rows time: slot %d, %d requests (%s) %lld rows | host 0: h_x wait %.2f, sequences %.2f, "
+                      "Engram lookups %.2f, embeddings %.2f, layers %.2f (CPU lane %.2f, %lld of %lld experts) | GPU 0: "
+                      "Engram %.2f, attention %.2f, router %.2f, experts+shared+lane %.2f | host 1: layers %.2f (CPU lane "
+                      "%.2f, %lld of %lld experts), sync %.2f | GPU 1: Engram %.2f, attention %.2f, router %.2f, "
+                      "experts+shared+lane %.2f, head %.2f | accept %.2f, drafter %.2f ms",
+                      s, t_rows_seg_n, segs.c_str(), (long long) T, t.hx, t.seq, t.eg, t.emb, t.q0, t.lane0,
+                      (long long) t.cex0, (long long) t.ex0, g0[0], g0[1], g0[2], g0[3], t.q1, t.lane1, (long long) t.cex1,
+                      (long long) t.ex1, t.sync1, g1[0], g1[1], g1[2], g1[3], g1[4], t.acc, t.draft);
+        std::fprintf(stderr, "%s\n", buf);
+    }
+    // a window's timing begins (the stage that starts it): every n-th of the slot, the events made once
+    void rows_time_begin(RowsBuf& b) {
+        RowsBuf::Tm& t = b.tm;
+        t.on = rows_times() > 0 && t.n++ % rows_times() == 0;
+        if (!t.on) return;
+        t.hx = t.seq = t.eg = t.emb = t.q0 = t.lane0 = t.q1 = t.sync1 = t.lane1 = t.acc = t.draft = 0;
+        t.ex0 = t.cex0 = t.ex1 = t.cex1 = 0;
+        for (int stg = 0; stg < 2; ++stg) {
+            if (!t.ev[stg].empty()) {
+                std::fill(t.hit[stg].begin(), t.hit[stg].end(), 0);
+                continue;
+            }
+            const size_t n = 2 + 4 * L.size();
+            (void) cudaSetDevice(G[(size_t) (stg == 0 && pp.on ? pp.g0 : head_gpu)].dev);
+            t.ev[stg].assign(n, nullptr);
+            t.hit[stg].assign(n, 0);
+            for (cudaEvent_t& e : t.ev[stg]) {
+                if (cudaEventCreate(&e) != cudaSuccess) {
+                    t.on = false;
+                    return;
+                }
+                rr.evs.push_back(e);
+            }
+        }
+        (void) cudaSetDevice(G[(size_t) (pp.on ? pp.g0 : head_gpu)].dev);
+    }
     // whether request ji is in a slot or waits to join one (runner.mu held): its entry and its place are the runner's then
     bool rows_held(int ji) const {
         for (const RowsBuf& b : rr.b)
@@ -140,6 +262,12 @@
         rr.joining.clear();
     }
     bool rows_hot() const { return hot.on && !hot.quiet; }
+    static inline thread_local int t_rows_seg_n = 0;
+    static inline thread_local int t_rows_seg[kParMax] = {};
+    void rows_time_segs(const Rows& r) {
+        t_rows_seg_n = r.n;
+        for (int i = 0; i < r.n; ++i) t_rows_seg[i] = r.seg[i].rows;
+    }
     // a request's picks of its last segment, the rows before `end` kept, into HY4_HOT's counts (as chat_settle; thread 0)
     void rows_settle(WindowPicks& p, int64_t to) {
         if (!rows_hot()) {
@@ -238,13 +366,23 @@
         const int T = r.T, E = g.n_embd;
         Gpu& ga = G[(size_t) pp.g0];
         CK(cudaSetDevice(ga.dev));
+        rows_time_begin(b);
+        RowsBuf::Tm& tm = b.tm;
+        double tc = now_s();
+        auto lap = [&](double& to) {
+            const double t2 = now_s();
+            to = (t2 - tc) * 1e3;
+            tc = t2;
+        };
         if (rr.rows_in_use >= 0) CK(cudaEventSynchronize(rr.b[rr.rows_in_use].ev_read));   // (h_x is read then)
         rr.rows_in_use = -1;
         if (rr.wait_s0) {   // (a prompt's chunk read h_x before: rd_stage0)
             CK(cudaEventSynchronize(rr.wait_s0));
             rr.wait_s0 = nullptr;
         }
+        lap(tm.hx);
         if (!rows_seq(b, err)) return false;
+        lap(tm.seq);
         if (r.n == 1) chat_bind(0, r.seg[0].place);   // (one segment: a window alone, attn_core on the bound place)
         ga.late = {};
         ga.at = r.seg[0].pos;
@@ -252,20 +390,19 @@
         eg_wslot = sh[0].eg_slot = rows_eg(s);
         sh[0].eg_want = 0;
         if (pk.eg.modules > 0) engram_window(r);
+        lap(tm.eg);
         if (!rows_begin(b, err) || !rows_pos(ga, b, err)) return false;
         rows_now[0] = r;
         CK(cudaMemcpyAsync(ga.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, ga.s));
+        rows_mark(tm, 0, 0, ga.s);
         k::expand_streams(ga.cur, T, g.hc, E, ga.x, ga.s);
-        size_t last_eg = 0;
-        for (size_t i = 0; i < pp.split; ++i)
-            if (L[i].eg >= 0) last_eg = i;
-        bool ok = true;
-        for (size_t i = 0; i < pp.split && ok; ++i) {
-            Layer& l = L[i];
-            if (l.eg >= 0 && !engram(l, ga, T, err)) ok = false;
-            if (ok && i == last_eg) CK(cudaEventRecord(b.ev_read, ga.s));
-            if (ok && (!attention(l, ga, T, r.seg[0].pos, err) || !ffn(l, ga, T, err))) ok = false;
-        }
+        lap(tm.emb);
+        const Stats st0 = st;
+        const bool ok = rows_layers(ga, 0, pp.split, T, r.seg[0].pos, tm, 0, b.ev_read, err);
+        lap(tm.q0);
+        tm.lane0 = st.cpu_ms - st0.cpu_ms;
+        tm.ex0 = st.experts - st0.experts;
+        tm.cex0 = st.cpu_experts - st0.cpu_experts;
         rows_now[0].n = 0;
         sh[0].pend = nullptr;
         if (!ok) return false;
@@ -293,17 +430,25 @@
         rows_now[1] = r;
         CK(cudaStreamWaitEvent(gb.s, b.ev_out, 0));
         CK(cudaMemcpyAsync(gb.x, b.hx, sizeof(float) * T * g.hc * g.n_embd, cudaMemcpyHostToDevice, gb.s));
-        bool ok = true;
-        for (size_t i = pp.split; i < L.size() && ok; ++i) {
-            Layer& l = L[i];
-            if (l.eg >= 0 && !engram(l, gb, T, err)) ok = false;
-            if (ok && (!attention(l, gb, T, r.seg[0].pos, err) || !ffn(l, gb, T, err))) ok = false;
-        }
+        RowsBuf::Tm& tm = b.tm;
+        rows_mark(tm, 1, 0, gb.s);
+        const double t0 = now_s();
+        const Stats s1 = sh[1].st;
+        bool ok = rows_layers(gb, pp.split, L.size(), T, r.seg[0].pos, tm, 1, nullptr, err);
         ok = ok && head_tail(r.ids, T, r.seg[0].pos, T, b.logits, err, nullptr, false, r.n > 1 ? &r : nullptr);
+        rows_mark(tm, 1, 1 + 4 * (L.size() - pp.split), gb.s);
         rows_now[1].n = 0;
         sh[1].pend = nullptr;
         if (!ok) return false;
+        const double t1 = now_s();
         CK(cudaStreamSynchronize(gb.s));
+        if (tm.on) {
+            tm.q1 = (t1 - t0) * 1e3;
+            tm.sync1 = (now_s() - t1) * 1e3;
+            tm.lane1 = sh[1].st.cpu_ms - s1.cpu_ms;
+            tm.ex1 = sh[1].st.experts - s1.experts;
+            tm.cex1 = sh[1].st.cpu_experts - s1.cpu_experts;
+        }
         if (k::errors()) {
             err = "a kernel failed (above)";
             return false;
@@ -384,7 +529,16 @@
         const int T = r.T, E = g.n_embd;
         Gpu& gp = G[(size_t) head_gpu];
         CK(cudaSetDevice(gp.dev));
+        rows_time_begin(b);
+        RowsBuf::Tm& tm = b.tm;
+        double tc = now_s();
+        auto lap = [&](double& to) {
+            const double t2 = now_s();
+            to = (t2 - tc) * 1e3;
+            tc = t2;
+        };
         if (!rows_seq(b, err)) return false;
+        lap(tm.seq);
         if (r.n == 1) chat_bind_all(r.seg[0].place);   // (one segment: a window alone on the bound place)
         gp.late = {};
         gp.at = r.seg[0].pos;
@@ -392,21 +546,26 @@
         eg_wslot = sh[0].eg_slot = sh[1].eg_slot = rows_eg(s);
         sh[0].eg_want = sh[1].eg_want = 0;
         if (pk.eg.modules > 0) engram_window(r);
+        lap(tm.eg);
         if (!rows_begin(b, err) || !rows_pos(gp, b, err)) return false;
         rows_now[1] = r;
         CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, gp.s));
+        rows_mark(tm, 1, 0, gp.s);
         k::expand_streams(gp.cur, T, g.hc, E, gp.x, gp.s);
-        bool ok = true;
-        for (size_t i = 0; i < L.size() && ok; ++i) {
-            Layer& l = L[i];
-            if (l.eg >= 0 && !engram(l, gp, T, err)) ok = false;
-            if (ok && (!attention(l, gp, T, r.seg[0].pos, err) || !ffn(l, gp, T, err))) ok = false;
-        }
+        lap(tm.emb);
+        const Stats st0 = st;
+        bool ok = rows_layers(gp, 0, L.size(), T, r.seg[0].pos, tm, 1, nullptr, err);
         ok = ok && head_tail(r.ids, T, r.seg[0].pos, T, b.logits, err, nullptr, false, r.n > 1 ? &r : nullptr);
+        rows_mark(tm, 1, 1 + 4 * L.size(), gp.s);
+        lap(tm.q1);
         rows_now[1].n = 0;
         sh[0].pend = nullptr;
         if (!ok) return false;
         CK(cudaStreamSynchronize(gp.s));
+        lap(tm.sync1);
+        tm.lane1 = st.cpu_ms - st0.cpu_ms;
+        tm.ex1 = st.experts - st0.experts;
+        tm.cex1 = st.cpu_experts - st0.cpu_experts;
         st.tokens += T;
         if (k::errors()) {
             err = "a kernel failed (above)";
@@ -419,7 +578,9 @@
     void rows_stage(int stage, std::vector<ChatJob>& jobs) {
         std::unique_lock<std::mutex> lk(runner.mu);
         for (;;) {
+            const double tw = rows_times() ? now_s() : 0.0;
             runner.cv.wait(lk, [&] { return runner.fail || runner.live == 0 || !runner.q[stage].empty(); });
+            if (rows_times()) rr.idle[stage] += now_s() - tw;
             if (runner.fail || runner.live == 0) return;
             const int s = runner.q[stage].front();
             runner.q[stage].pop_front();
@@ -434,7 +595,12 @@
             } else if (b.r.n == 0) {
                 ok = rows_next(s, jobs, e);
             } else {
-                ok = rows_stage1(s, e) && rows_accept(s, jobs, e);
+                const int64_t T_run = b.r.T;
+                ok = rows_stage1(s, e);
+                double ta = now_s();
+                if (ok) rows_time_segs(b.r);
+                ok = ok && rows_accept(s, jobs, e);
+                b.tm.acc = (now_s() - ta) * 1e3;
                 std::vector<int> go;
                 for (int ji : b.jobs)
                     if (!jobs[(size_t) ji].ended && !jobs[(size_t) ji].parked) go.push_back(ji);
@@ -455,7 +621,10 @@
                     lk.unlock();
                     ok = rows_next(take, jobs, e);
                 }
+                ta = now_s();
                 ok = ok && rows_next(s, jobs, e);
+                b.tm.draft = (now_s() - ta) * 1e3;
+                if (ok) rows_time_line(s, T_run, true);
             }
             lk.lock();
             if (!ok) {
@@ -527,7 +696,18 @@
         if (!pp.on) {   // (one GPU: one slot, on this thread)
             RowsBuf& b = rr.b[0];
             ok = b.jobs.empty() || rows_next(0, jobs, err);
-            while (ok && b.r.n > 0) ok = rows_one(0, err) && rows_accept(0, jobs, err) && rows_next(0, jobs, err);
+            while (ok && b.r.n > 0) {
+                const int64_t T_run = b.r.T;
+                ok = rows_one(0, err);
+                double ta = now_s();
+                if (ok) rows_time_segs(b.r);
+                ok = ok && rows_accept(0, jobs, err);
+                b.tm.acc = (now_s() - ta) * 1e3;
+                ta = now_s();
+                ok = ok && rows_next(0, jobs, err);
+                b.tm.draft = (now_s() - ta) * 1e3;
+                if (ok) rows_time_line(0, T_run, false);
+            }
             b.idle = true;
         } else if (runner.live > 0) {
             pp_live.store(true);
@@ -560,6 +740,10 @@
             if (!ok && G[(size_t) gi].s4) (void) cudaStreamSynchronize(G[(size_t) gi].s4);
         }
         if (rr.log.multi > 0) std::fprintf(stderr, "%s\n", rr.log.end().c_str());
+        if (rows_times())
+            std::fprintf(stderr, "maya-hy4: rows time: the run: stage 0's thread idle %.1f ms, stage 1's %.1f ms\n",
+                         rr.idle[0] * 1e3, rr.idle[1] * 1e3);
+        rr.idle[0] = rr.idle[1] = 0;
         rr.log = RowsLog();
         Stats& s1 = sh[1].st;
         st.experts += s1.experts;

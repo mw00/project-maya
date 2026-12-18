@@ -353,6 +353,10 @@ thread_local int t_mtp_kept = 0;
 thread_local bool t_mtp_q4k = false;
 // (HY4_PP: the pipeline stage the calling thread runs - 1 on pp_worker's thread alone, 0 on every other)
 thread_local int t_pp_stage = 0;
+// (HY4_ROWS_TIMES: the Rows runner's mark after the router of the layer the calling thread runs, and whether ffn recorded it -
+//  hy4_rows_run.inc's timing line; null: nothing recorded)
+thread_local cudaEvent_t t_rows_router = nullptr;
+thread_local bool t_rows_router_hit = false;
 // What each GPU's memory holds, by part - the web app's map of the GPUs (the VRAM lines, Model::vram_lines; the server's
 // serve/gpu_map.py): every allocation on a thread is charged to its part now, which VPart sets for a scope - the dense
 // weights (the default), the KV caches, the routed experts, the drafter (the MTP block, the drafts' head, DFly2), the
@@ -10170,6 +10174,7 @@ struct Model::Impl {
             ok = ok && mm(gp, l.router, gp.xf, E, T, gp.rl, g.n_expert, 1.0f, xf_pre);
             dbg("ffn_moe_logits", l.il, gp, gp.rl, T, g.n_expert);
             k::router(gp.rl, T, g.n_expert, l.router_b, nu, g.w_norm, g.w_scale, gp.ids, gp.rw, s);
+            if (t_rows_router) t_rows_router_hit = cudaEventRecord(t_rows_router, s) == cudaSuccess;   // (HY4_ROWS_TIMES)
             if (dump) {
                 cudaStreamSynchronize(s);
                 std::vector<int> hid((size_t) T * nu);
