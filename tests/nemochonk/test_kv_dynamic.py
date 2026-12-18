@@ -153,41 +153,34 @@ def run_backend(exe: str, gguf: pathlib.Path, backend: str, td: pathlib.Path,
     print(f"[{backend}] cross-mid-decode (58+14, thr=64): pre-switch 6 rows BIT-IDENTICAL, post-switch finite OK")
 
     # 4. --serve: MTP exactness below threshold + multi-turn restore points across f16 -> q8 switch
+    # Run plain and MTP sequentially so small-VRAM / WDDM GPUs never hold two engine instances at once.
+    p2_ids = p_short + [1 + ((i * 3 + 2) % 29) for i in range(56)]
+    p1 = ",".join(str(x) for x in p_short)
+    p2 = ",".join(str(x) for x in p2_ids)
+    p3 = ",".join(str(x) for x in (p_short[:20] + [11, 12, 13, 14]))
+    p4 = ",".join(str(x) for x in (p2_ids[:72] + [19, 20, 21]))
+    turns = [
+        ("below-threshold", 12, p1),
+        ("cross-threshold", 10, p2),
+        ("restore pre-switch RP onto q8 seq", 8, p3),
+        ("restore post-switch RP onto q8 seq", 8, p4),
+    ]
+    plain_turns: list[list[int]] = []
     s_plain = ServeProc(exe, gguf, backend, "auto", "off", no_stream, env_thr, gpus=gpus)
-    s_mtp = ServeProc(exe, gguf, backend, "auto", "mtp", no_stream, env_thr, gpus=gpus)
     try:
-        # Turn 1: below threshold (24 + 12 = 36 < 64) -> MTP == plain exact
-        p1 = ",".join(str(x) for x in p_short)
-        t_plain, _ = s_plain.gen(f"GEN 12 temperature=0 no_stop=1 {p1}")
-        t_mtp, dp = s_mtp.gen(f"GEN 12 temperature=0 no_stop=1 spec=4 spec_n_min=2 spec_min_p=0 {p1}")
-        assert t_plain == t_mtp and len(t_plain) == 12, f"MTP mismatch below threshold: {t_plain} vs {t_mtp}"
-        print(f"[{backend}] serve below-threshold MTP == plain: EXACT ({len(t_plain)} tokens, {dp})")
-
-        # Turn 2: extend past threshold (80 + 10 = 90 > 64) -> switches to q8 in place
-        p2_ids = p_short + [1 + ((i * 3 + 2) % 29) for i in range(56)]
-        p2 = ",".join(str(x) for x in p2_ids)
-        t2_plain, _ = s_plain.gen(f"GEN 10 temperature=0 no_stop=1 {p2}")
-        t2_mtp, dp2 = s_mtp.gen(f"GEN 10 temperature=0 no_stop=1 spec=4 spec_n_min=2 spec_min_p=0 {p2}")
-        assert t2_plain == t2_mtp and len(t2_plain) == 10, f"MTP mismatch post-switch: {t2_plain} vs {t2_mtp}"
-        print(f"[{backend}] serve cross-threshold MTP == plain: EXACT ({len(t2_plain)} tokens, {dp2})")
-
-        # Turn 3: rewind to pre-switch prefix (length 20 < 64) + different suffix -> tests restoring f16 RP onto q8 seq!
-        p3_ids = p_short[:20] + [11, 12, 13, 14]
-        p3 = ",".join(str(x) for x in p3_ids)
-        t3_plain, _ = s_plain.gen(f"GEN 8 temperature=0 no_stop=1 {p3}")
-        t3_mtp, _ = s_mtp.gen(f"GEN 8 temperature=0 no_stop=1 spec=4 spec_n_min=2 spec_min_p=0 {p3}")
-        assert t3_plain == t3_mtp and len(t3_plain) == 8, f"post-rewind MTP mismatch: {t3_plain} vs {t3_mtp}"
-        print(f"[{backend}] serve restore pre-switch RP onto q8 seq: OK (MTP==plain {len(t3_plain)} tokens)")
-
-        # Turn 4: rewind to post-switch prefix (length 72 > 64) -> tests restoring q8 RP onto q8 seq!
-        p4_ids = p2_ids[:72] + [19, 20, 21]
-        p4 = ",".join(str(x) for x in p4_ids)
-        t4_plain, _ = s_plain.gen(f"GEN 8 temperature=0 no_stop=1 {p4}")
-        t4_mtp, _ = s_mtp.gen(f"GEN 8 temperature=0 no_stop=1 spec=4 spec_n_min=2 spec_min_p=0 {p4}")
-        assert t4_plain == t4_mtp and len(t4_plain) == 8, f"post-q8-rewind MTP mismatch: {t4_plain} vs {t4_mtp}"
-        print(f"[{backend}] serve restore post-switch RP onto q8 seq: OK (MTP==plain {len(t4_plain)} tokens)")
+        for _, n_tok, pr in turns:
+            t_p, _ = s_plain.gen(f"GEN {n_tok} temperature=0 no_stop=1 {pr}")
+            assert len(t_p) == n_tok
+            plain_turns.append(t_p)
     finally:
         s_plain.close()
+    s_mtp = ServeProc(exe, gguf, backend, "auto", "mtp", no_stream, env_thr, gpus=gpus)
+    try:
+        for (lbl, n_tok, pr), t_p in zip(turns, plain_turns):
+            t_m, dp = s_mtp.gen(f"GEN {n_tok} temperature=0 no_stop=1 spec=4 spec_n_min=2 spec_min_p=0 {pr}")
+            assert t_p == t_m and len(t_m) == n_tok, f"MTP mismatch ({lbl}): {t_p} vs {t_m}"
+            print(f"[{backend}] serve {lbl}: MTP == plain EXACT ({len(t_m)} tokens, {dp})")
+    finally:
         s_mtp.close()
 
     # 5. GPU KV streaming tests (--kv-streaming on --kv-resident 32)
@@ -221,21 +214,24 @@ def run_backend(exe: str, gguf: pathlib.Path, backend: str, td: pathlib.Path,
         )
         print(f"[{backend}] streaming wrap auto (80+8, res=32, thr=64) == non-stream auto: EXACT tokens, maxdiff={diff_st_auto:.3e}")
 
-        # 5d. Streaming --serve with MTP + restore points across ring wrap & 64 switch
+        # 5d. Streaming --serve with MTP + restore points across ring wrap & 64 switch (sequential for small VRAM)
+        st_turns = [("in-window", p1), ("wrap+switch", p2), ("rewind-pre-switch", p3)]
+        st_plain_toks: list[list[int]] = []
         ss_plain = ServeProc(exe, gguf, backend, "auto", "off", st_args, env_thr, gpus=gpus)
-        ss_mtp = ServeProc(exe, gguf, backend, "auto", "mtp", st_args, env_thr, gpus=gpus)
         try:
-            p2_ids = p_short + [1 + ((i * 3 + 2) % 29) for i in range(56)]
-            p1 = ",".join(str(x) for x in p_short)
-            p2 = ",".join(str(x) for x in p2_ids)
-            p3 = ",".join(str(x) for x in (p_short[:20] + [11, 12, 13, 14]))
-            for label, pr in (("in-window", p1), ("wrap+switch", p2), ("rewind-pre-switch", p3)):
+            for _, pr in st_turns:
                 tp, _ = ss_plain.gen(f"GEN 10 temperature=0 no_stop=1 {pr}")
-                tm, dpm = ss_mtp.gen(f"GEN 10 temperature=0 no_stop=1 spec=4 spec_n_min=2 spec_min_p=0 {pr}")
-                assert tp == tm and len(tp) == 10, f"streaming serve {label} MTP mismatch: {tp} vs {tm}"
-                print(f"[{backend}] streaming serve {label}: MTP == plain EXACT ({len(tp)} tokens, {dpm})")
+                assert len(tp) == 10
+                st_plain_toks.append(tp)
         finally:
             ss_plain.close()
+        ss_mtp = ServeProc(exe, gguf, backend, "auto", "mtp", st_args, env_thr, gpus=gpus)
+        try:
+            for (label, pr), tp in zip(st_turns, st_plain_toks):
+                tm, dpm = ss_mtp.gen(f"GEN 10 temperature=0 no_stop=1 spec=4 spec_n_min=2 spec_min_p=0 {pr}")
+                assert tp == tm and len(tm) == 10, f"streaming serve {label} MTP mismatch: {tp} vs {tm}"
+                print(f"[{backend}] streaming serve {label}: MTP == plain EXACT ({len(tm)} tokens, {dpm})")
+        finally:
             ss_mtp.close()
 
 
