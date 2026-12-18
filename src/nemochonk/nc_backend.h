@@ -401,8 +401,8 @@ struct cpu_backend_options {
     int64_t     n_ctx     = 4096;  // inputs a sequence may hold
     int32_t     n_seq_max = 4;     // sequences at once
     uint32_t    n_ubatch  = 512;   // inputs per forward micro-batch
-    bool        mtp       = false; // ignored (no MTP block in this engine)
-    std::string kv        = "f32"; // "f32", "f16" or "q8"
+    bool        mtp       = false; // enable MTP drafter when the model has one
+    std::string kv        = "f32"; // "auto", "f32", "f16" or "q8"
 };
 
 // The FP32 CPU reference (nc_ref) as a backend: the correctness baseline, slow on a big model. Its restore points

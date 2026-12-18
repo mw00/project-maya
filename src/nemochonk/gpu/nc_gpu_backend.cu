@@ -11,6 +11,7 @@
 #include "nc_iq_gpu.h"
 #include "nc_mixed_plan.h"
 #include "nc_model.h"
+#include "nc_quant.h"
 #include "nc_uma_plan.h"
 #include "nc_threads.h"
 #include "nc_tiers.h"
@@ -18,6 +19,7 @@
 #include "gpu/nc_peer_vmm.hpp"
 
 #include <atomic>
+#include <ostream>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
@@ -7361,22 +7363,78 @@ __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
 __device__ __forceinline__ int kv_effective_mode(int mode, int dim) {
     return (mode == 2 && (dim & 31) != 0) ? 1 : mode;
 }
-__device__ __forceinline__ float kv_read_elem(const uint8_t * base, int mode, int dim, int64_t row, int i) {
+__device__ __forceinline__ size_t kv_row_bytes_dev(int mode, int dim) {
+    const int m = kv_effective_mode(mode, dim);
+    if (m == 0) { return (size_t) dim * sizeof(float); }
+    if (m == 1) { return (size_t) dim * sizeof(uint16_t); }
+    return (size_t) (dim >> 5) * 34u;
+}
+__device__ __forceinline__ const uint8_t * kv_row_ptr(const uint8_t * vram_base, const uint8_t * ram_base,
+                                                      int64_t kv_res, int64_t ring_lo, int64_t row, size_t rb) {
+    if (kv_res > 0) {
+        if (row >= ring_lo) {
+            return vram_base + (size_t) (row % kv_res) * rb;
+        }
+        return ram_base + (size_t) row * rb;
+    }
+    return vram_base + (size_t) row * rb;
+}
+__device__ __forceinline__ float kv_read_elem_row(const uint8_t * row_ptr, int mode, int dim, int i) {
     const int m = kv_effective_mode(mode, dim);
     if (m == 0) {
-        return reinterpret_cast<const float *>(base)[(size_t) row * dim + i];
+        return reinterpret_cast<const float *>(row_ptr)[i];
     }
     if (m == 1) {
-        return __half2float(reinterpret_cast<const __half *>(base)[(size_t) row * dim + i]);
+        return __half2float(reinterpret_cast<const __half *>(row_ptr)[i]);
     }
-    const size_t    rb  = (size_t) (dim >> 5) * 34u;
-    const uint8_t * blk = base + (size_t) row * rb + (size_t) (i >> 5) * 34u;
+    const uint8_t * blk = row_ptr + (size_t) (i >> 5) * 34u;
     const float     d   = nc_load_f16(blk);
     return d * (float) reinterpret_cast<const int8_t *>(blk + 2)[i & 31];
 }
+__device__ __forceinline__ float kv_read_elem(const uint8_t * base, int mode, int dim, int64_t row, int i) {
+    const size_t rb = kv_row_bytes_dev(mode, dim);
+    return kv_read_elem_row(base + (size_t) row * rb, mode, dim, i);
+}
+
+// Shared warp-32 Q8_0 block quantizer used by BOTH kv_store_kernel and kv_convert_f16_to_q8_kernel so
+// in-place f16->q8 conversion is bit-for-bit identical to direct q8 storage.
+__device__ __forceinline__ void kv_quantize_q8_warp(float v, int lane, bool active,
+                                                    uint8_t * blk0, uint8_t * blk1 = nullptr) {
+    const float mx = nc_warp_max(fabsf(v));
+    if (!(mx > 1e-30f)) {
+        if (lane == 0) {
+            if (blk0) { blk0[0] = 0; blk0[1] = 0; }
+            if (blk1) { blk1[0] = 0; blk1[1] = 0; }
+        }
+        if (active) {
+            if (blk0) { reinterpret_cast<int8_t *>(blk0 + 2)[lane] = 0; }
+            if (blk1) { reinterpret_cast<int8_t *>(blk1 + 2)[lane] = 0; }
+        }
+    } else {
+        const __half dh = __float2half_rn(mx / 127.0f);
+        const float  df = __half2float(dh);
+        const float  id = df > 0.0f ? (1.0f / df) : 0.0f;
+        if (lane == 0) {
+            const uint16_t bits = *reinterpret_cast<const uint16_t *>(&dh);
+            const uint8_t lo = (uint8_t) (bits & 0xffu);
+            const uint8_t hi = (uint8_t) (bits >> 8);
+            if (blk0) { blk0[0] = lo; blk0[1] = hi; }
+            if (blk1) { blk1[0] = lo; blk1[1] = hi; }
+        }
+        int qi = (int) rintf(v * id);
+        if (qi > 127) { qi = 127; }
+        if (qi < -127) { qi = -127; }
+        if (active) {
+            const int8_t q8 = (int8_t) qi;
+            if (blk0) { reinterpret_cast<int8_t *>(blk0 + 2)[lane] = q8; }
+            if (blk1) { reinterpret_cast<int8_t *>(blk1 + 2)[lane] = q8; }
+        }
+    }
+}
 
 __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
-                                int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr) {
+                                int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr,
+                                uint8_t * __restrict__ ram_base = nullptr, int64_t kv_res = 0, int T_batch = 1) {
     const int t      = (int) blockIdx.y;
     const int lane   = (int) (threadIdx.x & 31);
     const int b      = (int) blockIdx.x;
@@ -7386,35 +7444,70 @@ __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * _
     const int64_t pos0 = d_pos0 ? *d_pos0 : pos0_imm;
     const int64_t row  = pos0 + t;
     const int     m    = kv_effective_mode(mode, dim);
+    const size_t  rb   = kv_row_bytes_dev(m, dim);
     const float   v    = active ? src[idx] : 0.0f;
+
+    uint8_t * dst_vram = nullptr;
+    uint8_t * dst_ram  = nullptr;
+    if (kv_res > 0 && ram_base != nullptr) {
+        const int64_t n_stored = pos0 + (int64_t) T_batch;
+        const int64_t ring_lo  = (n_stored > kv_res) ? (n_stored - kv_res) : 0;
+        dst_ram = ram_base + (size_t) row * rb;
+        if (row >= ring_lo) {
+            dst_vram = dst_base + (size_t) (row % kv_res) * rb;
+        }
+    } else {
+        dst_vram = dst_base + (size_t) row * rb;
+    }
+
     if (m == 0) {
         if (active) {
-            reinterpret_cast<float *>(dst_base)[(size_t) row * dim + idx] = v;
+            if (dst_vram) { reinterpret_cast<float *>(dst_vram)[idx] = v; }
+            if (dst_ram)  { reinterpret_cast<float *>(dst_ram)[idx]  = v; }
         }
     } else if (m == 1) {
         if (active) {
-            reinterpret_cast<__half *>(dst_base)[(size_t) row * dim + idx] = __float2half_rn(v);
+            const __half vh = __float2half_rn(v);
+            if (dst_vram) { reinterpret_cast<__half *>(dst_vram)[idx] = vh; }
+            if (dst_ram)  { reinterpret_cast<__half *>(dst_ram)[idx]  = vh; }
         }
     } else {
-        const float     mx = nc_warp_max(fabsf(v));
-        const size_t    rb = (size_t) (dim >> 5) * 34u;
-        uint8_t *       blk = dst_base + (size_t) row * rb + (size_t) b * 34u;
-        if (!(mx > 1e-30f)) {
-            if (lane == 0) { blk[0] = 0; blk[1] = 0; }
-            if (active) { reinterpret_cast<int8_t *>(blk + 2)[lane] = 0; }
+        uint8_t * blk0 = dst_vram ? (dst_vram + (size_t) b * 34u) : nullptr;
+        uint8_t * blk1 = dst_ram  ? (dst_ram  + (size_t) b * 34u) : nullptr;
+        kv_quantize_q8_warp(v, lane, active, blk0, blk1);
+    }
+}
+
+__global__ void kv_convert_f16_to_q8_kernel(const __half * __restrict__ src_f16, uint8_t * __restrict__ dst_q8,
+                                            int dim, int n_rows) {
+    const int r = (int) blockIdx.y;
+    if (r >= n_rows) { return; }
+    const int lane = (int) (threadIdx.x & 31);
+    const int b    = (int) blockIdx.x;
+    const int idx  = b * 32 + lane;
+    const bool active = idx < dim;
+    const float v = active ? __half2float(src_f16[(size_t) r * (size_t) dim + (size_t) idx]) : 0.0f;
+    const size_t rb_q8 = (size_t) (dim >> 5) * 34u;
+    uint8_t * blk = dst_q8 + (size_t) r * rb_q8 + (size_t) b * 34u;
+    kv_quantize_q8_warp(v, lane, active, blk, nullptr);
+}
+
+__global__ void kv_restore_ring_kernel(uint8_t * __restrict__ vram_base, const uint8_t * __restrict__ ram_base,
+                                       int64_t r_beg, int64_t r_end, int64_t kv_res, size_t rb) {
+    const int64_t n_rows = r_end - r_beg;
+    const int tid = (int) threadIdx.x;
+    const int stride = (int) blockDim.x;
+    for (int64_t k = (int64_t) blockIdx.x; k < n_rows; k += (int64_t) gridDim.x) {
+        const int64_t row = r_beg + k;
+        uint8_t *       dst = vram_base + (size_t) (row % kv_res) * rb;
+        const uint8_t * src = ram_base  + (size_t) row * rb;
+        if ((rb & 1u) == 0u) {
+            const size_t n16 = rb >> 1;
+            uint16_t *       d16 = reinterpret_cast<uint16_t *>(dst);
+            const uint16_t * s16 = reinterpret_cast<const uint16_t *>(src);
+            for (size_t i = (size_t) tid; i < n16; i += (size_t) stride) { d16[i] = s16[i]; }
         } else {
-            const __half dh = __float2half_rn(mx / 127.0f);
-            const float  df = __half2float(dh);
-            const float  id = df > 0.0f ? (1.0f / df) : 0.0f;
-            if (lane == 0) {
-                const uint16_t bits = *reinterpret_cast<const uint16_t *>(&dh);
-                blk[0] = (uint8_t) (bits & 0xffu);
-                blk[1] = (uint8_t) (bits >> 8);
-            }
-            int qi = (int) rintf(v * id);
-            if (qi > 127) { qi = 127; }
-            if (qi < -127) { qi = -127; }
-            if (active) { reinterpret_cast<int8_t *>(blk + 2)[lane] = (int8_t) qi; }
+            for (size_t i = (size_t) tid; i < rb; i += (size_t) stride) { dst[i] = src[i]; }
         }
     }
 }
@@ -7620,10 +7713,13 @@ __global__ void indexer_topk_kernel(const float * __restrict__ scores, int n_vis
 __global__ void attn_scores_kernel(const float * __restrict__ q, const uint8_t * __restrict__ k_cache,
                                    const int32_t * __restrict__ sel, int n_sel_imm, float * __restrict__ scores,
                                    int H, int D, float scale, int mode,
-                                   const int64_t * __restrict__ d_pos0 = nullptr, int t_off = 0, int topk = 0) {
+                                   const int64_t * __restrict__ d_pos0 = nullptr, int t_off = 0, int topk = 0,
+                                   const uint8_t * __restrict__ k_ram = nullptr, int64_t kv_res = 0,
+                                   int T_batch = 1, int64_t pos0_imm = 0) {
     int n_sel = n_sel_imm;
+    const int64_t pos0_v = d_pos0 ? *d_pos0 : pos0_imm;
     if (d_pos0) {
-        const int n_vis = (int) (*d_pos0 + t_off + 1);
+        const int n_vis = (int) (pos0_v + t_off + 1);
         n_sel = (n_vis < topk) ? n_vis : topk;
     }
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -7634,17 +7730,20 @@ __global__ void attn_scores_kernel(const float * __restrict__ q, const uint8_t *
     const float * qh   = q + (size_t) head * D;
     float         dot  = 0.0f;
     const int     m    = kv_effective_mode(mode, D);
+    const size_t  rb   = kv_row_bytes_dev(m, D);
+    const int64_t n_stored = pos0_v + (int64_t) T_batch;
+    const int64_t ring_lo  = (kv_res > 0 && n_stored > kv_res) ? (n_stored - kv_res) : 0;
+    const uint8_t * row_p  = kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, key, rb);
     if (m == 0) {
-        const float * kh = reinterpret_cast<const float *>(k_cache) + (size_t) key * D;
+        const float * kh = reinterpret_cast<const float *>(row_p);
         for (int i = 0; i < D; ++i) { dot += qh[i] * kh[i]; }
     } else if (m == 1) {
-        const __half * kh = reinterpret_cast<const __half *>(k_cache) + (size_t) key * D;
+        const __half * kh = reinterpret_cast<const __half *>(row_p);
         for (int i = 0; i < D; ++i) { dot += qh[i] * __half2float(kh[i]); }
     } else {
-        const int     nb  = D >> 5;
-        const uint8_t * r = k_cache + (size_t) key * (size_t) nb * 34u;
+        const int nb = D >> 5;
         for (int b = 0; b < nb; ++b) {
-            const uint8_t * blk = r + (size_t) b * 34u;
+            const uint8_t * blk = row_p + (size_t) b * 34u;
             const float     d   = nc_load_f16(blk);
             const int8_t *  kq  = reinterpret_cast<const int8_t *>(blk + 2);
             float           sub = 0.0f;
@@ -7658,11 +7757,14 @@ __global__ void attn_scores_kernel(const float * __restrict__ q, const uint8_t *
 __global__ void attn_reduce_kernel(const float * __restrict__ scores, const uint8_t * __restrict__ v_cache,
                                    const int32_t * __restrict__ sel, float * __restrict__ out, int n_sel_imm, int H,
                                    int Vd, int mode,
-                                   const int64_t * __restrict__ d_pos0 = nullptr, int t_off = 0, int topk = 0) {
+                                   const int64_t * __restrict__ d_pos0 = nullptr, int t_off = 0, int topk = 0,
+                                   const uint8_t * __restrict__ v_ram = nullptr, int64_t kv_res = 0,
+                                   int T_batch = 1, int64_t pos0_imm = 0) {
     extern __shared__ float sh[];
     int n_sel = n_sel_imm;
+    const int64_t pos0_v = d_pos0 ? *d_pos0 : pos0_imm;
     if (d_pos0) {
-        const int n_vis = (int) (*d_pos0 + t_off + 1);
+        const int n_vis = (int) (pos0_v + t_off + 1);
         n_sel = (n_vis < topk) ? n_vis : topk;
     }
     float * sc  = sh;
@@ -7685,10 +7787,14 @@ __global__ void attn_reduce_kernel(const float * __restrict__ scores, const uint
     }
     const float inv = 1.0f / nc_block_sum(lsum, red);
     if (tid < Vd) {
+        const size_t  rb       = kv_row_bytes_dev(mode, Vd);
+        const int64_t n_stored = pos0_v + (int64_t) T_batch;
+        const int64_t ring_lo  = (kv_res > 0 && n_stored > kv_res) ? (n_stored - kv_res) : 0;
         float acc = 0.0f;
         for (int j = 0; j < n_sel; ++j) {
             const int64_t key = sel ? (int64_t) sel[j] : (int64_t) j;
-            acc += sc[j] * kv_read_elem(v_cache, mode, Vd, key, tid);
+            const uint8_t * vr = kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, key, rb);
+            acc += sc[j] * kv_read_elem_row(vr, mode, Vd, tid);
         }
         out[(size_t) head * Vd + tid] = acc * inv;
     }
@@ -7871,7 +7977,10 @@ __global__ void indexer_topk_batch_kernel(const float * __restrict__ scores_all,
 __global__ void attn_causal_batch_kernel(const float * __restrict__ q_all, const uint8_t * __restrict__ k_cache,
                                          const uint8_t * __restrict__ v_cache, float * __restrict__ out_all,
                                          int64_t pos0, int H, int D, int Vd, float scale, int mode,
-                                         const int32_t * __restrict__ sel_all = nullptr, int topk = 0) {
+                                         const int32_t * __restrict__ sel_all = nullptr, int topk = 0,
+                                         const uint8_t * __restrict__ k_ram = nullptr,
+                                         const uint8_t * __restrict__ v_ram = nullptr,
+                                         int64_t kv_res = 0, int64_t ring_lo = 0) {
     __shared__ float   sh_q[256];
     __shared__ float   sh_sc[8];
     __shared__ int64_t sh_key[8];
@@ -7890,6 +7999,8 @@ __global__ void attn_causal_batch_kernel(const float * __restrict__ q_all, const
     const int32_t * sel_row = use_sel ? (sel_all + (size_t) t * (size_t) topk) : nullptr;
     const int m_k   = kv_effective_mode(mode, D);
     const int m_v   = kv_effective_mode(mode, Vd);
+    const size_t rb_k = kv_row_bytes_dev(m_k, D);
+    const size_t rb_v = kv_row_bytes_dev(m_v, Vd);
 
     const float * qh = q_all + ((size_t) t * (size_t) H + (size_t) head) * (size_t) D;
     if (tid < D) { sh_q[tid] = qh[tid]; }
@@ -7906,14 +8017,15 @@ __global__ void attn_causal_batch_kernel(const float * __restrict__ q_all, const
         if (lane == 0) { sh_key[warp] = k_idx; }
         float dot = 0.0f;
         if (j_idx < n_sel) {
+            const uint8_t * kr = kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, k_idx, rb_k);
             if (m_k == 1) {
-                const __half * kh = reinterpret_cast<const __half *>(k_cache) + (size_t) k_idx * D;
+                const __half * kh = reinterpret_cast<const __half *>(kr);
                 for (int i = lane; i < D; i += 32) { dot += sh_q[i] * __half2float(__ldg(&kh[i])); }
             } else if (m_k == 0) {
-                const float * kh = reinterpret_cast<const float *>(k_cache) + (size_t) k_idx * D;
+                const float * kh = reinterpret_cast<const float *>(kr);
                 for (int i = lane; i < D; i += 32) { dot += sh_q[i] * __ldg(&kh[i]); }
             } else {
-                for (int i = lane; i < D; i += 32) { dot += sh_q[i] * kv_read_elem(k_cache, mode, D, k_idx, i); }
+                for (int i = lane; i < D; i += 32) { dot += sh_q[i] * kv_read_elem_row(kr, mode, D, i); }
             }
         }
         dot = nc_warp_sum(dot);
@@ -7942,18 +8054,21 @@ __global__ void attn_causal_batch_kernel(const float * __restrict__ q_all, const
         if (tid < Vd) {
             o_acc *= sh_alpha;
             if (m_v == 1) {
-                const __half * vbase = reinterpret_cast<const __half *>(v_cache) + tid;
                 for (int s = 0; s < lim; ++s) {
-                    o_acc += sh_sc[s] * __half2float(__ldg(vbase + (size_t) sh_key[s] * Vd));
+                    const __half * vh = reinterpret_cast<const __half *>(
+                        kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, sh_key[s], rb_v));
+                    o_acc += sh_sc[s] * __half2float(__ldg(vh + tid));
                 }
             } else if (m_v == 0) {
-                const float * vbase = reinterpret_cast<const float *>(v_cache) + tid;
                 for (int s = 0; s < lim; ++s) {
-                    o_acc += sh_sc[s] * __ldg(vbase + (size_t) sh_key[s] * Vd);
+                    const float * vh = reinterpret_cast<const float *>(
+                        kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, sh_key[s], rb_v));
+                    o_acc += sh_sc[s] * __ldg(vh + tid);
                 }
             } else {
                 for (int s = 0; s < lim; ++s) {
-                    o_acc += sh_sc[s] * kv_read_elem(v_cache, mode, Vd, sh_key[s], tid);
+                    const uint8_t * vr = kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, sh_key[s], rb_v);
+                    o_acc += sh_sc[s] * kv_read_elem_row(vr, mode, Vd, tid);
                 }
             }
         }
@@ -7970,7 +8085,10 @@ __global__ void attn_causal_batch_kernel(const float * __restrict__ q_all, const
 __global__ void attn_causal_mqa_256_f16_kernel(const float * __restrict__ q_all, const uint8_t * __restrict__ k_cache,
                                                const uint8_t * __restrict__ v_cache, float * __restrict__ out_all,
                                                int64_t pos0, int H, float scale,
-                                               const int32_t * __restrict__ sel_all = nullptr, int topk = 0) {
+                                               const int32_t * __restrict__ sel_all = nullptr, int topk = 0,
+                                               const uint8_t * __restrict__ k_ram = nullptr,
+                                               const uint8_t * __restrict__ v_ram = nullptr,
+                                               int64_t kv_res = 0, int64_t ring_lo = 0) {
     __shared__ __half  sh_k[32][256];
     __shared__ __half  sh_v[32][256];
     __shared__ int32_t sh_key[32];
@@ -7995,9 +8113,6 @@ __global__ void attn_causal_mqa_256_f16_kernel(const float * __restrict__ q_all,
     float m_i = -3.402823466e+38f;
     float l_i = 0.0f;
 
-    const uint4 * k4_base = reinterpret_cast<const uint4 *>(k_cache);
-    const uint4 * v4_base = reinterpret_cast<const uint4 *>(v_cache);
-
     for (int j0 = 0; j0 < n_sel; j0 += 32) {
         const int lim = (n_sel - j0 < 32) ? (n_sel - j0) : 32;
         if (use_sel) {
@@ -8009,8 +8124,10 @@ __global__ void attn_causal_mqa_256_f16_kernel(const float * __restrict__ q_all,
             const int s = idx >> 5;
             const int c = idx & 31;
             const int64_t ki = use_sel ? (int64_t) sh_key[s] : (int64_t) (j0 + s);
-            reinterpret_cast<uint4 *>(sh_k[s])[c] = k4_base[(size_t) ki * 32u + (size_t) c];
-            reinterpret_cast<uint4 *>(sh_v[s])[c] = v4_base[(size_t) ki * 32u + (size_t) c];
+            const uint4 * kr4 = reinterpret_cast<const uint4 *>(kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, ki, 512u));
+            const uint4 * vr4 = reinterpret_cast<const uint4 *>(kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, ki, 512u));
+            reinterpret_cast<uint4 *>(sh_k[s])[c] = kr4[c];
+            reinterpret_cast<uint4 *>(sh_v[s])[c] = vr4[c];
         }
         __syncthreads();
 
@@ -8065,7 +8182,10 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
         const float * __restrict__ q_all, const uint8_t * __restrict__ k_cache,
         const uint8_t * __restrict__ v_cache, float * __restrict__ out_all,
         int64_t pos0, float scale,
-        const int32_t * __restrict__ sel_all = nullptr, int topk = 0) {
+        const int32_t * __restrict__ sel_all = nullptr, int topk = 0,
+        const uint8_t * __restrict__ k_ram = nullptr,
+        const uint8_t * __restrict__ v_ram = nullptr,
+        int64_t kv_res = 0, int64_t ring_lo = 0) {
     __shared__ alignas(16) _Float16 sm_Q[16 * 264];   //  8448 B
     __shared__ alignas(16) _Float16 sm_KV[32 * 264];  // 16896 B (K[32][264], then reused as V^T[256][32])
     __shared__ alignas(16) _Float16 sm_P[16 * 40];    //  1280 B
@@ -8122,8 +8242,6 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
     nc_hip_f8v fo2 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     nc_hip_f8v fo3 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    const uint4 * k4_base = reinterpret_cast<const uint4 *>(k_cache);
-    const uint4 * v4_base = reinterpret_cast<const uint4 *>(v_cache);
     _Float16 * sm_VT = sm_KV;  // 256 * 32 = 8192 halfs <= 32 * 264 = 8448 halfs
 
     for (int j0 = 0; j0 < n_sel; j0 += 32) {
@@ -8138,7 +8256,8 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
             const int c = idx & 31;
             if (s < lim) {
                 const int64_t ki = use_sel ? (int64_t) sh_key[s] : (int64_t) (j0 + s);
-                *reinterpret_cast<uint4 *>(sm_KV + s * 264 + c * 8) = k4_base[(size_t) ki * 32u + (size_t) c];
+                const uint4 * kr4 = reinterpret_cast<const uint4 *>(kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, ki, 512u));
+                *reinterpret_cast<uint4 *>(sm_KV + s * 264 + c * 8) = kr4[c];
             } else {
                 *reinterpret_cast<uint4 *>(sm_KV + s * 264 + c * 8) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -8183,7 +8302,8 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
             const int d0 = c << 3;
             if (s < lim) {
                 const int64_t ki = use_sel ? (int64_t) sh_key[s] : (int64_t) (j0 + s);
-                const uint4 vv = v4_base[(size_t) ki * 32u + (size_t) c];
+                const uint4 * vr4 = reinterpret_cast<const uint4 *>(kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, ki, 512u));
+                const uint4 vv = vr4[c];
                 _Float16 vh[8];
                 __builtin_memcpy(vh, &vv, 16);
                 const int s_hi = s >> 4;
@@ -9875,9 +9995,9 @@ __global__ void indexer_topk_batched_kernel(const float * __restrict__ scores, i
     }
 }
 
-__device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * cache, int m, int64_t key, int lane, float out[8]) {
+__device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * row_ptr, int m, int lane, float out[8]) {
     if (m == 1) {
-        const uint4 raw = reinterpret_cast<const uint4 *>(cache + (size_t) key * 512u)[lane];
+        const uint4 raw = reinterpret_cast<const uint4 *>(row_ptr)[lane];
         const __half2 * h2 = reinterpret_cast<const __half2 *>(&raw);
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -9886,7 +10006,7 @@ __device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * cache, int 
             out[2 * e + 1] = f2.y;
         }
     } else if (m == 0) {
-        const float4 * p4 = reinterpret_cast<const float4 *>(cache + (size_t) key * 1024u);
+        const float4 * p4 = reinterpret_cast<const float4 *>(row_ptr);
         const float4 a = p4[lane * 2];
         const float4 b = p4[lane * 2 + 1];
         out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
@@ -9894,7 +10014,7 @@ __device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * cache, int 
     } else {
         const int b = lane >> 2;
         const int off = (lane & 3) * 8;
-        const uint8_t * blk = cache + (size_t) key * 272u + (size_t) b * 34u;
+        const uint8_t * blk = row_ptr + (size_t) b * 34u;
         const float d = nc_load_f16(blk);
         const int8_t * q = reinterpret_cast<const int8_t *>(blk + 2) + off;
         #pragma unroll
@@ -9910,7 +10030,10 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
                                       const uint8_t * __restrict__ v_cache, const int32_t * __restrict__ sel,
                                       float * __restrict__ part_o, float * __restrict__ part_ml,
                                       int H, int topk, float scale, int mode, int n_vis_base, int t_base,
-                                      const int64_t * __restrict__ d_pos0 = nullptr) {
+                                      const int64_t * __restrict__ d_pos0 = nullptr,
+                                      const uint8_t * __restrict__ k_ram = nullptr,
+                                      const uint8_t * __restrict__ v_ram = nullptr,
+                                      int64_t kv_res = 0, int T_batch = 1) {
     __shared__ float sh_buf[4 * 256];
     __shared__ float sh_m[4];
     __shared__ float sh_l[4];
@@ -9923,7 +10046,8 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int64_t pos0_v = d_pos0 ? *d_pos0 : ((int64_t) n_vis_base - (int64_t) t_base - 1);
+    const int n_vis = (int) (pos0_v + (int64_t) t_base + (int64_t) t + 1);
     const int n_sel = (n_vis < topk) ? n_vis : topk;
     const int j_beg = NOSPLIT ? 0 : ((sp * n_sel) / kMqaSplits);
     const int j_end = NOSPLIT ? n_sel : (((sp + 1) * n_sel) / kMqaSplits);
@@ -9955,12 +10079,15 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
     }
 
     const int m = kv_effective_mode(mode, 256);
+    const size_t rb = kv_row_bytes_dev(m, 256);
+    const int64_t n_stored = pos0_v + (int64_t) T_batch;
+    const int64_t ring_lo  = (kv_res > 0 && n_stored > kv_res) ? (n_stored - kv_res) : 0;
     const int32_t * sel_t = sel ? (sel + (size_t) t * (size_t) topk) : nullptr;
 
     for (int j = j_beg + warp; j < j_end; j += 4) {
         const int64_t key = sel_t ? (int64_t) sel_t[j] : (int64_t) j;
         float kv[8];
-        nc_load_kv_256_lane8(k_cache, m, key, lane, kv);
+        nc_load_kv_256_lane8(kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, key, rb), m, lane, kv);
 
         float sc[4];
         #pragma unroll
@@ -9976,7 +10103,7 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
         }
 
         float vv[8];
-        nc_load_kv_256_lane8(v_cache, m, key, lane, vv);
+        nc_load_kv_256_lane8(kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, key, rb), m, lane, vv);
 
         #pragma unroll
         for (int h = 0; h < 4; ++h) {
@@ -14309,9 +14436,31 @@ class cuda_backend final : public backend {
         n_ctx_ = opt.n_ctx;
         n_seq_max_ = opt.n_seq_max;
         if (n_ctx_ <= 0 || n_seq_max_ <= 0) { throw error("cuda backend: bad context or sequence count"); }
-        kv_mode_ = opt.kv == "f32" ? 0 : opt.kv == "f16" ? 1 : opt.kv == "q8" ? 2 : -1;
-        if (kv_mode_ < 0) { throw error("cuda backend: --kv needs f16, q8 or f32"); }
-        kv_str_ = kv_mode_ == 0 ? "f32" : kv_mode_ == 1 ? "f16" : "q8";
+        if (opt.kv == "auto") {
+            kv_auto_ = true;
+            kv_mode_ = 1;  // starts in f16, converts K/V in place to q8 past kv_switch_ (idx_k stays f16)
+            kv_str_  = "auto";
+        } else {
+            kv_auto_ = false;
+            kv_mode_ = opt.kv == "f32" ? 0 : opt.kv == "f16" ? 1 : opt.kv == "q8" ? 2 : -1;
+            if (kv_mode_ < 0) { throw error("cuda backend: --kv needs auto, f16, q8 or f32"); }
+            kv_str_ = kv_mode_ == 0 ? "f32" : kv_mode_ == 1 ? "f16" : "q8";
+        }
+        kv_switch_ = 524288;
+        if (const char * ev = std::getenv("MAYA_NC_KV_AUTO_THRESHOLD"); ev && *ev) {
+            char * end = nullptr;
+            const long long v = std::strtoll(ev, &end, 10);
+            if (end == ev + std::strlen(ev) && v > 0) { kv_switch_ = (int64_t) v; }
+        }
+        int kv_stream_req = -1;  // -1: auto, 0: off, 1: on
+        if (opt.kv_streaming == "off" || opt.kv_streaming == "0") { kv_stream_req = 0; }
+        else if (opt.kv_streaming == "on" || opt.kv_streaming == "1") { kv_stream_req = 1; }
+        else if (!opt.kv_streaming.empty() && opt.kv_streaming != "auto") {
+            throw error("cuda backend: --kv-streaming needs auto, on or off");
+        }
+        if (opt.kv_resident < 0) {
+            throw error("cuda backend: --kv-resident must be >= 0");
+        }
         mtp_ = opt.mtp && m.has_mtp();
         if (opt.mtp && !m.has_mtp()) {
             throw error("cuda backend: MTP was requested, but " + m.mtp_note());
@@ -14484,14 +14633,16 @@ class cuda_backend final : public backend {
         add_f_bytes(m.output_norm, global_bytes);
         add_f_bytes(m.hc_head_read, global_bytes);
         const uint64_t gdp_state_bytes = (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) * n_seq_max_;
-        const size_t   kv_rb_k = kv_row_bytes(kv_mode_, D_);
-        const size_t   kv_rb_v = kv_row_bytes(kv_mode_, Vd_);
-        const size_t   kv_rb_i = kv_row_bytes(kv_mode_, Id_);
-        const uint64_t kv_bytes_per_layer_tok = (uint64_t) (kv_rb_k + kv_rb_v + kv_rb_i);
-        const uint64_t kv_state_bytes  = (uint64_t) n_ctx_ * kv_bytes_per_layer_tok * (uint64_t) n_seq_max_;
+        const uint64_t kv_full_k_b     = kv_buf_bytes_for(n_ctx_, D_);
+        const uint64_t kv_full_v_b     = kv_buf_bytes_for(n_ctx_, Vd_);
+        const uint64_t kv_full_i_b     = idx_buf_bytes_for(n_ctx_);
+        const uint64_t kv_full_layer_b = (kv_full_k_b + kv_full_v_b + kv_full_i_b) * (uint64_t) n_seq_max_;
+        uint64_t       kv_state_bytes  = kv_full_layer_b;
+        uint32_t       n_sparse_trunk  = 0;
         std::vector<uint64_t> layer_cost(n_layer_), layer_mand_cost(n_layer_);
         uint64_t total_exp_bytes = mtp_ ? mtp_exp_bytes : 0;
         for (uint32_t il = 0; il < n_layer_; ++il) {
+            if (hp.head_count_kv[il] != 0) { ++n_sparse_trunk; }
             const uint64_t st_cost = (hp.head_count_kv[il] == 0 ? gdp_state_bytes : kv_state_bytes);
             layer_cost[il] = layer_bytes[il] + st_cost;
             layer_mand_cost[il] = layer_mand_bytes[il] + st_cost;
@@ -14796,6 +14947,169 @@ class cuda_backend final : public backend {
 
         const int exp_vram_pct = env_pct("MAYA_NC_GPU_EXPERTS_VRAM");
         const int exp_ram_pct  = env_pct("MAYA_NC_GPU_EXPERTS_RAM");
+
+        // KV streaming planner (--kv-streaming auto|on|off, --kv-resident N):
+        // Keeps only a recent-positions ring of kv_res_ rows per sparse layer in VRAM (plus idx_k in VRAM
+        // when it fits cleanly), placing the full linear K/V history in pinned mapped RAM.
+        // In auto mode, activates ONLY when mandatory weights+KV do not fit OR CPU offload is needed and
+        // trading KV VRAM for hot VRAM expert slots improves decode speed (never on unified-memory APUs).
+        {
+            const uint64_t n_kv_layers = (uint64_t) n_sparse_trunk + (mtp_ ? 1ull : 0ull);
+            bool all_integrated = !devs_.empty();
+            bool any_integrated = false;
+            bool any_discrete   = false;
+            uint64_t sum_budgets = 0;
+            uint64_t sum_other_ws = 0;
+            for (size_t di = 0; di < devs_.size(); ++di) {
+                sum_budgets += devs_[di].budget;
+                if (di > 0) { sum_other_ws += ws_margin_n; }
+                if (devs_[di].integrated) { any_integrated = true; }
+                else                      { any_discrete   = true; all_integrated = false; }
+            }
+            const bool has_mixed_pair = (devs_.size() > 1 && any_integrated && any_discrete);
+            uint64_t host_kv_cap = (ram_avail != ~uint64_t{0} && ram_avail > (4ull << 30))
+                                       ? (ram_avail - (4ull << 30)) / 2u
+                                       : (ram_avail != ~uint64_t{0} ? ram_avail / 2u : (32ull << 30));
+#if defined(MAYA_USE_SYCL)
+#if !defined(_WIN32)
+            if (::maya::sycl_compat::nc::is_wsl_gpupv()) {
+                host_kv_cap = std::min<uint64_t>(host_kv_cap, 8ull << 30);
+            }
+#endif
+#else
+            const uint64_t pin_lim = host_pin_limit_bytes();
+            if (pin_lim != ~uint64_t{0}) {
+                host_kv_cap = std::min<uint64_t>(host_kv_cap, pin_lim / 2u);
+            }
+#endif
+            auto kv_vram_per_layer = [&](int64_t R, bool idx_host) -> uint64_t {
+                return (kv_buf_bytes_for(R, D_) + kv_buf_bytes_for(R, Vd_) +
+                        (idx_host ? 0ull : kv_full_i_b)) * (uint64_t) n_seq_max_;
+            };
+            auto kv_ram_per_layer = [&](bool idx_host) -> uint64_t {
+                return (kv_full_k_b + kv_full_v_b + (idx_host ? kv_full_i_b : 0ull)) * (uint64_t) n_seq_max_;
+            };
+            auto apply_kv_stream_plan = [&](int64_t R, bool idx_host, const char * reason) {
+                kv_stream_on_ = true;
+                kv_res_       = R;
+                kv_idx_host_  = idx_host;
+                const uint64_t new_kv_vram_layer = kv_vram_per_layer(R, idx_host);
+                const uint64_t old_kv_vram_layer = kv_state_bytes;
+                const uint64_t saved_per_layer = old_kv_vram_layer > new_kv_vram_layer
+                                                     ? (old_kv_vram_layer - new_kv_vram_layer) : 0ull;
+                kv_state_bytes = new_kv_vram_layer;
+                kv_ram_planned_bytes_ = kv_ram_per_layer(idx_host) * n_kv_layers;
+                if (mtp_ && gpu0_fixed >= saved_per_layer) { gpu0_fixed -= saved_per_layer; }
+                total_mand_est = 0;
+                total_full_est = mtp_ ? mtp_exp_bytes : 0;
+                for (uint32_t il = 0; il < n_layer_; ++il) {
+                    const uint64_t st_cost = (hp.head_count_kv[il] == 0 ? gdp_state_bytes : kv_state_bytes);
+                    layer_cost[il]      = layer_bytes[il] + st_cost;
+                    layer_mand_cost[il] = layer_mand_bytes[il] + st_cost;
+                    total_mand_est     += layer_mand_cost[il];
+                    total_full_est     += layer_cost[il];
+                }
+                const uint64_t total_old_vram = old_kv_vram_layer * n_kv_layers;
+                const uint64_t total_new_vram = new_kv_vram_layer * n_kv_layers;
+                const uint64_t total_saved    = total_old_vram > total_new_vram ? (total_old_vram - total_new_vram) : 0ull;
+                uint64_t avg_pair = 0;
+                if (n_exp_ > 0 && total_exp_bytes > 0) {
+                    uint64_t n_moe_all = mtp_ && m.layers[n_layer_].ffn == ffn_kind::moe ? 1ull : 0ull;
+                    for (uint32_t il = 0; il < n_layer_; ++il) {
+                        if (m.layers[il].ffn == ffn_kind::moe) { ++n_moe_all; }
+                    }
+                    if (n_moe_all > 0) { avg_pair = total_exp_bytes / (n_moe_all * (uint64_t) n_exp_); }
+                }
+                const uint64_t est_slots = avg_pair > 0 ? (total_saved / avg_pair) : 0ull;
+                std::fprintf(stderr,
+                             "nemochonk: kv-streaming ON (%s, window=%lld/%lld, idx=%s): KV VRAM %.2f GiB "
+                             "(was %.2f GiB, +%.2f GiB -> ~%llu expert slots), KV RAM %.2f GiB\n",
+                             reason, (long long) kv_res_, (long long) n_ctx_,
+                             kv_idx_host_ ? "ram" : "vram",
+                             (double) total_new_vram / (double) (1ull << 30),
+                             (double) total_old_vram / (double) (1ull << 30),
+                             (double) total_saved / (double) (1ull << 30),
+                             (unsigned long long) est_slots,
+                             (double) kv_ram_planned_bytes_ / (double) (1ull << 30));
+            };
+
+            if (n_kv_layers > 0 && kv_stream_req != 0) {
+                const uint64_t sum_avail_layers = sum_budgets > (gpu0_fixed + sum_other_ws)
+                                                      ? (sum_budgets - gpu0_fixed - sum_other_ws) : 0ull;
+                const bool mand_overflow = (gpu0_fixed > devs_[0].budget) || (total_mand_est > sum_avail_layers);
+                const bool force_offload_pre = (opt.expert_cache_mib >= 0 || exp_vram_pct >= 0);
+                const bool need_cpu_offload  = !all_integrated && !has_mixed_pair &&
+                                               (force_offload_pre || total_full_est > sum_avail_layers);
+
+                if (kv_stream_req == 1) {
+                    const int64_t R = opt.kv_resident > 0 ? opt.kv_resident : 32768;
+                    if (n_ctx_ > R) {
+                        bool idx_host = false;
+                        const uint64_t saved_v = (kv_state_bytes > kv_vram_per_layer(R, false))
+                                                     ? (kv_state_bytes - kv_vram_per_layer(R, false)) * n_kv_layers : 0ull;
+                        if (mand_overflow && (gpu0_fixed + sum_other_ws + total_mand_est > sum_budgets + saved_v)) {
+                            idx_host = true;
+                        }
+                        apply_kv_stream_plan(R, idx_host, "explicit");
+                    }
+                } else if (kv_stream_req < 0 && !all_integrated) {
+                    // Auto mode: build candidate window list
+                    std::vector<int64_t> cands;
+                    if (opt.kv_resident > 0) {
+                        if (n_ctx_ > opt.kv_resident) { cands.push_back(opt.kv_resident); }
+                    } else {
+                        for (int64_t r : {32768LL, 16384LL, 8192LL, 4096LL}) {
+                            if (n_ctx_ > r) { cands.push_back(r); }
+                        }
+                    }
+                    if (!cands.empty()) {
+                        if (mand_overflow) {
+                            // Trigger A: mandatory weights + full KV do not fit in VRAM
+                            bool picked = false;
+                            for (int ih = 0; ih < 2 && !picked; ++ih) {
+                                const bool idx_h = (ih == 1);
+                                const uint64_t ram_need = kv_ram_per_layer(idx_h) * n_kv_layers;
+                                if (ram_need > host_kv_cap) { continue; }
+                                for (int64_t R : cands) {
+                                    const uint64_t new_l = kv_vram_per_layer(R, idx_h);
+                                    const uint64_t saved_l = kv_state_bytes > new_l ? (kv_state_bytes - new_l) : 0ull;
+                                    const uint64_t new_g0  = gpu0_fixed > (mtp_ ? saved_l : 0ull)
+                                                                 ? (gpu0_fixed - (mtp_ ? saved_l : 0ull)) : 0ull;
+                                    const uint64_t new_mand = total_mand_est > saved_l * n_sparse_trunk
+                                                                  ? (total_mand_est - saved_l * n_sparse_trunk) : 0ull;
+                                    if (new_g0 <= devs_[0].budget && new_g0 + sum_other_ws + new_mand <= sum_budgets) {
+                                        apply_kv_stream_plan(R, idx_h, "auto-fit");
+                                        picked = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if (need_cpu_offload) {
+                            // Trigger B: CPU offload is active; trade KV VRAM for hot VRAM expert slots when it speeds up decode.
+                            // On NemoChonk (28 MoE layers x 512 experts, top-8), every GiB of VRAM buys ~330 expert slots
+                            // while sparse DSA only reads <= 2048 selected keys per sparse layer from pinned RAM.
+                            const int64_t R = cands[0];  // prefer largest recent window (32K) to keep recent attention in VRAM
+                            const uint64_t free_for_exp = sum_avail_layers > total_mand_est
+                                                              ? (sum_avail_layers - total_mand_est) : 0ull;
+                            const uint64_t idx_tot = kv_full_i_b * (uint64_t) n_seq_max_ * n_kv_layers;
+                            // Keep idx_k in VRAM when it fits cleanly (fast WMMA/tiled indexer); spill idx_k to RAM
+                            // only on tight-VRAM offload where idx_k consumes >33% of remaining expert VRAM.
+                            bool idx_h = (idx_tot >= (512ull << 20)) && (free_for_exp < idx_tot * 3ull);
+                            if (idx_h && kv_ram_per_layer(true) * n_kv_layers > host_kv_cap) {
+                                idx_h = false;
+                            }
+                            const uint64_t ram_need = kv_ram_per_layer(idx_h) * n_kv_layers;
+                            const uint64_t saved_tot =
+                                (kv_state_bytes > kv_vram_per_layer(R, idx_h))
+                                    ? (kv_state_bytes - kv_vram_per_layer(R, idx_h)) * n_kv_layers : 0ull;
+                            if (ram_need <= host_kv_cap && saved_tot >= (256ull << 20)) {
+                                apply_kv_stream_plan(R, idx_h, "auto-offload");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         const size_t qkv_sz = (size_t) std::max<int64_t>({hp.gdp_channels(), H_ * D_, H_ * Vd_, 2 * E_, 1});
         const size_t buf_sz = (size_t) std::max<int64_t>({(int64_t) Fdense_, Fx_, (int64_t) k_ * L_, 1});
         const size_t q8_max_in = (size_t) std::max<int64_t>({2 * E_, H_ * Vd_, (int64_t) Fdense_, Fx_, L_,
@@ -16587,6 +16901,9 @@ class cuda_backend final : public backend {
             }
             uint64_t ram_budget =
                 uma_host_ram_budget(ram_total, ram_avail, uma_plans, dev_planned, opt.ram_gb, uma_headroom_ovr);
+            if (kv_ram_planned_bytes_ > 0) {
+                ram_budget = ram_budget > kv_ram_planned_bytes_ ? (ram_budget - kv_ram_planned_bytes_) : 0ull;
+            }
             if (opt.ram_gb < 0) {
                 ram_budget = std::min(ram_budget, host_pin_limit_bytes());
             }
@@ -18184,6 +18501,9 @@ class cuda_backend final : public backend {
             if (ar_p2p_vmm_) { desc += "-vmm"; }
             desc += ar_f16_ ? "-f16)" : "-f32)";
             if (mtp_) { desc += " +MTP"; }
+            if (kv_auto_ || kv_stream_on_) {
+                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
+            }
 #if defined(MAYA_USE_SYCL)
             desc += " [" + ::maya::sycl_compat::nc::gemm_product_line() + "]";
             if (!devs_.empty() && devs_[0].ws.sycl_xmx_ok) { desc += " [xmx]"; }
@@ -18212,6 +18532,9 @@ class cuda_backend final : public backend {
             }
             desc += "]";
             if (mtp_) { desc += " +MTP"; }
+            if (kv_auto_ || kv_stream_on_) {
+                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
+            }
             info_.description = desc;
         } else {
             std::string desc = be_tag + ", " + std::to_string(devs_.size()) + " GPU(s) (" + name_ + "), layer split";
@@ -18256,6 +18579,14 @@ class cuda_backend final : public backend {
             desc += " [" + ::maya::sycl_compat::nc::gemm_product_line() + "]";
             if (!devs_.empty() && devs_[0].ws.sycl_xmx_ok) { desc += " [xmx]"; }
 #endif
+            if (kv_auto_ || kv_stream_on_) {
+                std::string ktag = " [kv: " + kv_str_;
+                if (kv_stream_on_) {
+                    ktag += "/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram");
+                }
+                ktag += "]";
+                desc += ktag;
+            }
             info_.description = desc;
         }
 #if defined(MAYA_USE_HIP)
@@ -18272,7 +18603,11 @@ class cuda_backend final : public backend {
                                    (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) +
                                    (mtp_ ? (uint64_t) E_ * sizeof(float) : 0ull);
         mem_.state_per_seq = state_per;
-        mem_.kv_per_input = (uint64_t) (sparse_count_ * (uint32_t) tp_n_ + (mtp_ ? 1u : 0u)) * kv_bytes_per_layer_tok;
+        const uint64_t eff_kv_per_layer_tok =
+            (n_ctx_ > 0) ? ((kv_full_k_b + kv_full_v_b + kv_full_i_b) + (uint64_t) n_ctx_ - 1ull) / (uint64_t) n_ctx_
+                         : (uint64_t) (kv_row_bytes(kv_mode_, D_) + kv_row_bytes(kv_mode_, Vd_) +
+                                       kv_row_bytes(idx_kv_mode(), Id_));
+        mem_.kv_per_input = (uint64_t) (sparse_count_ * (uint32_t) tp_n_ + (mtp_ ? 1u : 0u)) * eff_kv_per_layer_tok;
         mem_.vram_used = weights_bytes_;
         mem_.ram_used = ram_bytes_;
         {
@@ -18484,23 +18819,34 @@ class cuda_backend final : public backend {
     backend_memory memory() const override {
         backend_memory r = mem_;
         r.sequences = 0;
-        const uint64_t kv_tok_bytes = (uint64_t) (kv_row_bytes(kv_mode_, D_) + kv_row_bytes(kv_mode_, Vd_) +
-                                                  kv_row_bytes(kv_mode_, Id_));
+        uint64_t seq_vram = 0;
+        uint64_t seq_ram  = 0;
+        const uint64_t rb_i = (uint64_t) kv_row_bytes(idx_kv_mode(), Id_);
         for (auto & s : seqs_) {
             if (!s) { continue; }
+            const uint64_t rb_kv = (uint64_t) (kv_row_bytes(s->kv_mode, D_) + kv_row_bytes(s->kv_mode, Vd_));
             r.sequences += mem_.state_per_seq;
-            for (auto & kv : s->kv) {
-                r.sequences += (uint64_t) kv.n * kv_tok_bytes;
-            }
+            seq_vram    += mem_.state_per_seq;
+            auto add_kv = [&](int64_t n) {
+                r.sequences += (uint64_t) n * (rb_kv + rb_i);
+                if (kv_stream_on_) {
+                    const uint64_t nv = (uint64_t) std::min<int64_t>(n, kv_res_);
+                    seq_vram += nv * rb_kv + (kv_idx_host_ ? 0ull : (uint64_t) n * rb_i);
+                    seq_ram  += (uint64_t) n * rb_kv + (kv_idx_host_ ? (uint64_t) n * rb_i : 0ull);
+                } else {
+                    seq_vram += (uint64_t) n * (rb_kv + rb_i);
+                }
+            };
+            for (auto & kv : s->kv) { add_kv(kv.n); }
             if (mtp_) {
                 const int64_t mn = std::max<int64_t>(0, s->len - 1);
-                r.sequences += (uint64_t) mn * kv_tok_bytes;
+                add_kv(mn);
             }
         }
         r.restore_points = 0;
         for (auto & kv : rps_) { r.restore_points += kv.second.bytes.size(); }
-        r.vram_used = weights_bytes_ + r.sequences;
-        r.ram_used  = ram_bytes_;
+        r.vram_used = weights_bytes_ + seq_vram;
+        r.ram_used  = ram_bytes_ + seq_ram;
         return r;
     }
     backend_counters counters() const override { return counters_; }
@@ -18717,6 +19063,7 @@ class cuda_backend final : public backend {
         drain_mixed_helper_if_needed();
         SeqGpu & s = *seqs_[(size_t) seq];
         s.len = 0;
+        s.kv_mode = kv_auto_ ? 1 : kv_mode_;
         for (auto & g : s.gdp) {
             cudaSetDevice(devs_[(size_t) g.di].runtime);
             NCCK(cudaMemset(g.conv_hist, 0, g.conv_bytes));
@@ -18748,6 +19095,7 @@ class cuda_backend final : public backend {
         SeqGpu & b = *seqs_[(size_t) dst];
         if (&a == &b) { return; }
         b.len = a.len;
+        b.kv_mode = a.kv_mode;
         for (size_t i = 0; i < a.gdp.size(); ++i) {
             const auto & ga = a.gdp[i];
             auto & gb = b.gdp[i];
@@ -18755,49 +19103,53 @@ class cuda_backend final : public backend {
             NCCK(cudaMemcpy(gb.conv_hist, ga.conv_hist, ga.conv_bytes, cudaMemcpyDeviceToDevice));
             NCCK(cudaMemcpy(gb.s, ga.s, ga.s_bytes, cudaMemcpyDeviceToDevice));
         }
-        const size_t rb_k = kv_row_bytes(kv_mode_, D_);
-        const size_t rb_v = kv_row_bytes(kv_mode_, Vd_);
-        const size_t rb_i = kv_row_bytes(kv_mode_, Id_);
+        const size_t rb_k = kv_row_bytes(a.kv_mode, D_);
+        const size_t rb_v = kv_row_bytes(a.kv_mode, Vd_);
+        const size_t rb_i = kv_row_bytes(idx_kv_mode(), Id_);
+        auto copy_kv_st = [&](const SeqGpu::KvSt & ka, SeqGpu::KvSt & kb, int64_t n_rows) {
+            kb.n = n_rows;
+            if (n_rows <= 0) { return; }
+            cudaSetDevice(devs_[(size_t) ka.di].runtime);
+            if (kv_stream_on_) {
+                const int64_t nv = std::min<int64_t>(n_rows, kv_res_);
+                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) nv * rb_k, cudaMemcpyDeviceToDevice));
+                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) nv * rb_v, cudaMemcpyDeviceToDevice));
+                NCCK(cudaDeviceSynchronize());
+                std::memcpy(kb.h_k, ka.h_k, (size_t) n_rows * rb_k);
+                std::memcpy(kb.h_v, ka.h_v, (size_t) n_rows * rb_v);
+                if (kv_idx_host_) {
+                    std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i);
+                } else {
+                    NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
+                }
+            } else {
+                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) n_rows * rb_k, cudaMemcpyDeviceToDevice));
+                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) n_rows * rb_v, cudaMemcpyDeviceToDevice));
+                NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
+            }
+        };
         for (size_t i = 0; i < a.kv.size(); ++i) {
             const auto & ka = a.kv[i];
             auto & kb = b.kv[i];
             if (ka.di != kb.di) { throw error("cuda backend: seq_copy across devices"); }
-            kb.n = ka.n;
-            cudaSetDevice(devs_[(size_t) ka.di].runtime);
-            if (ka.n > 0) {
-                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) ka.n * rb_k, cudaMemcpyDeviceToDevice));
-                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) ka.n * rb_v, cudaMemcpyDeviceToDevice));
-                NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) ka.n * rb_i, cudaMemcpyDeviceToDevice));
-            }
+            copy_kv_st(ka, kb, ka.n);
         }
         if (mtp_) {
             if (tp_) { flush_mtp_tp(*seqs_[(size_t) src]); }
-        else if (mtp_) { flush_mtp_pipe(*seqs_[(size_t) src]); }
+            else { flush_mtp_pipe(*seqs_[(size_t) src]); }
             const int64_t mn = std::max<int64_t>(0, a.len - 1);
             b.mtp_pend_toks.clear();
             b.mtp_pend_from_pos0 = false;
             if (tp_) {
                 for (int di = 0; di < tp_n_; ++di) {
+                    copy_kv_st(a.mtp_kv_tp[(size_t) di], b.mtp_kv_tp[(size_t) di], mn);
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    const auto & ka = a.mtp_kv_tp[(size_t) di];
-                    auto & kb = b.mtp_kv_tp[(size_t) di];
-                    kb.n = mn;
-                    if (mn > 0) {
-                        NCCK(cudaMemcpy(kb.k, ka.k, (size_t) mn * rb_k, cudaMemcpyDeviceToDevice));
-                        NCCK(cudaMemcpy(kb.v, ka.v, (size_t) mn * rb_v, cudaMemcpyDeviceToDevice));
-                        NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) mn * rb_i, cudaMemcpyDeviceToDevice));
-                    }
                     NCCK(cudaMemcpy(b.last_h_tp[(size_t) di], a.last_h_tp[(size_t) di],
                                     (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
                 }
             } else {
+                copy_kv_st(a.mtp_kv, b.mtp_kv, mn);
                 cudaSetDevice(devs_[0].runtime);
-                b.mtp_kv.n = mn;
-                if (mn > 0) {
-                    NCCK(cudaMemcpy(b.mtp_kv.k, a.mtp_kv.k, (size_t) mn * rb_k, cudaMemcpyDeviceToDevice));
-                    NCCK(cudaMemcpy(b.mtp_kv.v, a.mtp_kv.v, (size_t) mn * rb_v, cudaMemcpyDeviceToDevice));
-                    NCCK(cudaMemcpy(b.mtp_kv.idx_k, a.mtp_kv.idx_k, (size_t) mn * rb_i, cudaMemcpyDeviceToDevice));
-                }
                 NCCK(cudaMemcpy(b.last_h, a.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
             }
         }
@@ -18866,6 +19218,10 @@ class cuda_backend final : public backend {
         while (done < in.n) {
             int64_t end = std::min(in.n, done + step);
             if (si < opt.snap_at.size()) { end = std::min(end, opt.snap_at[si] - len0); }
+            if (kv_auto_ && st.kv_mode == 1 && !opt.verify_window &&
+                len0 + done < kv_switch_ && len0 + end > kv_switch_) {
+                end = kv_switch_ - len0;
+            }
             const bool last_chunk = end == in.n;
             int64_t cur = done;
             while (cur < end) {
@@ -18961,18 +19317,21 @@ class cuda_backend final : public backend {
             if (mtp_ && tp_) {
                 NCCK(cudaMemcpyAsync(st.last_h_tp[di], vw_last_h_tp_[di] + (size_t) keep_idx * (size_t) E_,
                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
-                st.mtp_kv_tp[di].n = std::max<int64_t>(0, keep_len - 1);
+                truncate_kv_st(st.mtp_kv_tp[di], std::max<int64_t>(0, keep_len - 1), st.kv_mode, s);
             } else if (mtp_ && di == 0) {
                 NCCK(cudaMemcpyAsync(st.last_h, vw_last_h_ + (size_t) keep_idx * (size_t) E_,
                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
-                st.mtp_kv.n = std::max<int64_t>(0, keep_len - 1);
+                truncate_kv_st(st.mtp_kv, std::max<int64_t>(0, keep_len - 1), st.kv_mode, s);
             }
+        }
+        for (auto & kv : st.kv) {
+            cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            truncate_kv_st(kv, keep_len, st.kv_mode, devs_[(size_t) kv.di].stream);
         }
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
             NCCK(cudaStreamSynchronize(devs_[di].stream));
         }
-        for (auto & kv : st.kv) { kv.n = keep_len; }
         st.len = keep_len;
     }
 
@@ -19076,7 +19435,7 @@ class cuda_backend final : public backend {
                         for (int di = 0; di < tp_n_; ++di) {
                             DevCtx & d = devs_[(size_t) di];
                             cudaSetDevice(d.runtime);
-                            st.mtp_kv_tp[(size_t) di].n = kv_n0;
+                            truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, d.stream);
                             NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                                  cudaMemcpyDeviceToDevice, d.stream));
                             if (k > 1) {
@@ -19096,7 +19455,7 @@ class cuda_backend final : public backend {
                             flush_mtp_tp(st);
                             for (int di = 0; di < tp_n_; ++di) {
                                 cudaSetDevice(devs_[(size_t) di].runtime);
-                                st.mtp_kv_tp[(size_t) di].n = n_keep;
+                                truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
                                 NCCK(cudaMemcpyAsync(st.draft_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
                                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
                                                      devs_[(size_t) di].stream));
@@ -19111,10 +19470,16 @@ class cuda_backend final : public backend {
                     tok = best;
                 }
             } catch (...) {
-                for (auto & kv : st.mtp_kv_tp) { kv.n = n_keep; }
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
+                }
                 throw;
             }
-            for (auto & kv : st.mtp_kv_tp) { kv.n = n_keep; }
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
+            }
             return (int32_t) out.size();
         }
         cudaSetDevice(devs_[0].runtime);
@@ -19130,7 +19495,7 @@ class cuda_backend final : public backend {
                     std::vector<int32_t> fused_toks(st.mtp_pend_toks);
                     fused_toks.push_back(tok);
                     DevCtx & d0 = devs_[0];
-                    st.mtp_kv.n = kv_n0;
+                    truncate_kv_st(st.mtp_kv, kv_n0, st.kv_mode, st0);
                     NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, st0));
                     if (k > 1) {
@@ -19147,7 +19512,7 @@ class cuda_backend final : public backend {
                 } else {
                     if (i == 0) {
                         flush_mtp_pipe(st);
-                        st.mtp_kv.n = n_keep;
+                        truncate_kv_st(st.mtp_kv, n_keep, st.kv_mode, st0);
                         NCCK(cudaMemcpyAsync(st.draft_h, st.last_h, (size_t) E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, st0));
                     }
@@ -19160,10 +19525,10 @@ class cuda_backend final : public backend {
                 tok = best;
             }
         } catch (...) {
-            st.mtp_kv.n = n_keep;
+            truncate_kv_st(st.mtp_kv, n_keep, st.kv_mode, st0);
             throw;
         }
-        st.mtp_kv.n = n_keep;
+        truncate_kv_st(st.mtp_kv, n_keep, st.kv_mode, st0);
         sync_exp_stats();
         return (int32_t) out.size();
     }
@@ -19184,7 +19549,7 @@ class cuda_backend final : public backend {
                 const int64_t n_keep = std::max<int64_t>(0, st.len - 1);
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    st.mtp_kv_tp[(size_t) di].n = n_keep;
+                    truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
                     NCCK(cudaMemcpyAsync(st.draft_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
                                          (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
                                          devs_[(size_t) di].stream));
@@ -19207,7 +19572,7 @@ class cuda_backend final : public backend {
         const cudaStream_t st0 = mixed_helper_ ? devs_[0].stream : 0;
         if (first) {
             flush_mtp_pipe(st);
-            st.mtp_kv.n = std::max<int64_t>(0, st.len - 1);
+            truncate_kv_st(st.mtp_kv, std::max<int64_t>(0, st.len - 1), st.kv_mode, st0);
             NCCK(cudaMemcpyAsync(st.draft_h, st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
         }
         int32_t best = -1;
@@ -19247,7 +19612,7 @@ class cuda_backend final : public backend {
                 for (int di = 0; di < tp_n_; ++di) {
                     DevCtx & d = devs_[(size_t) di];
                     cudaSetDevice(d.runtime);
-                    st.mtp_kv_tp[(size_t) di].n = kv_n0;
+                    truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, d.stream);
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d.stream));
                     if (k > 1) {
@@ -19268,7 +19633,7 @@ class cuda_backend final : public backend {
                     const int64_t n_keep = std::max<int64_t>(0, st.len - 1);
                     for (int di = 0; di < tp_n_; ++di) {
                         cudaSetDevice(devs_[(size_t) di].runtime);
-                        st.mtp_kv_tp[(size_t) di].n = n_keep;
+                        truncate_kv_st(st.mtp_kv_tp[(size_t) di], n_keep, st.kv_mode, devs_[(size_t) di].stream);
                         NCCK(cudaMemcpyAsync(st.draft_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
                                              (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
                                              devs_[(size_t) di].stream));
@@ -19295,7 +19660,7 @@ class cuda_backend final : public backend {
             std::vector<int32_t> fused_toks(st.mtp_pend_toks);
             fused_toks.push_back(last);
             DevCtx & d0 = devs_[0];
-            st.mtp_kv.n = kv_n0;
+            truncate_kv_st(st.mtp_kv, kv_n0, st.kv_mode, st0);
             NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float),
                                  cudaMemcpyDeviceToDevice, st0));
             if (k > 1) {
@@ -19312,7 +19677,7 @@ class cuda_backend final : public backend {
         } else {
             if (first) {
                 flush_mtp_pipe(st);
-                st.mtp_kv.n = std::max<int64_t>(0, st.len - 1);
+                truncate_kv_st(st.mtp_kv, std::max<int64_t>(0, st.len - 1), st.kv_mode, st0);
                 NCCK(cudaMemcpyAsync(st.draft_h, st.last_h, (size_t) E_ * sizeof(float),
                                      cudaMemcpyDeviceToDevice, st0));
             }
@@ -19333,8 +19698,14 @@ class cuda_backend final : public backend {
   private:
     struct SeqGpu {
         int64_t len = 0;
+        int     kv_mode = 1;  // active K/V format for this sequence (0 f32, 1 f16, 2 q8)
         struct GdpSt { int di = 0; float * conv_hist = nullptr; float * s = nullptr; size_t conv_bytes = 0, s_bytes = 0; };
-        struct KvSt { int di = 0; uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr; int64_t n = 0; };
+        struct KvSt {
+            int di = 0;
+            uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr;
+            uint8_t * h_k = nullptr, * h_v = nullptr, * hd_k = nullptr, * hd_v = nullptr, * h_idx_k = nullptr;
+            int64_t n = 0;
+        };
         std::vector<GdpSt> gdp;
         std::vector<KvSt> kv;
         KvSt mtp_kv;
@@ -19365,6 +19736,20 @@ class cuda_backend final : public backend {
         if (mode == 1) { return (size_t) dim * sizeof(uint16_t); }
         if (dim % 32 == 0) { return (size_t) (dim / 32) * 34u; }
         return (size_t) dim * sizeof(uint16_t);
+    }
+    int idx_kv_mode() const { return kv_auto_ ? 1 : kv_mode_; }
+    uint64_t kv_buf_bytes_for(int64_t cap_rows, int64_t dim) const {
+        if (cap_rows <= 0) { return 0; }
+        if (kv_auto_) {
+            const int64_t f16_rows = std::min<int64_t>(cap_rows, kv_switch_ + 16);
+            return std::max<uint64_t>((uint64_t) f16_rows * (uint64_t) kv_row_bytes(1, dim),
+                                      (uint64_t) cap_rows * (uint64_t) kv_row_bytes(2, dim));
+        }
+        return (uint64_t) cap_rows * (uint64_t) kv_row_bytes(kv_mode_, dim);
+    }
+    uint64_t idx_buf_bytes_for(int64_t cap_rows) const {
+        if (cap_rows <= 0) { return 0; }
+        return (uint64_t) cap_rows * (uint64_t) kv_row_bytes(idx_kv_mode(), Id_);
     }
 
     static std::string strf_(const char * f, ...) {
@@ -19446,6 +19831,12 @@ class cuda_backend final : public backend {
     uint32_t n_layer_ = 0, n_exp_ = 0, k_ = 0, topk_ = 0;
     float rms_eps_ = 0, ln_eps_ = 0, attn_scale_ = 0, idx_scale_ = 0;
     int kv_mode_ = 0;
+    bool kv_auto_ = false;
+    int64_t kv_switch_ = 524288;
+    bool kv_stream_on_ = false;
+    int64_t kv_res_ = 0;
+    bool kv_idx_host_ = false;
+    uint64_t kv_ram_planned_bytes_ = 0;
     std::string kv_str_;
     std::vector<DevCtx> devs_;
     std::vector<LayerGpu> layers_;
@@ -19918,13 +20309,15 @@ class cuda_backend final : public backend {
         uint8_t        save_vw = 0;
         uint8_t        mode = 0;  // 0: no logits, 1: last argmax, 2: last full, 3: all argmax, 4: all full
         uint8_t        ablate = 0;
+        uint8_t        kv_mode = 0;
         bool operator<(const TpGraphKey & o) const {
             if (seq != o.seq) { return seq < o.seq; }
             if (T != o.T) { return T < o.T; }
             if (use_sel != o.use_sel) { return use_sel < o.use_sel; }
             if (save_vw != o.save_vw) { return save_vw < o.save_vw; }
             if (mode != o.mode) { return mode < o.mode; }
-            return ablate < o.ablate;
+            if (ablate != o.ablate) { return ablate < o.ablate; }
+            return kv_mode < o.kv_mode;
         }
     };
     struct TpGraphEntry {
@@ -20271,12 +20664,138 @@ class cuda_backend final : public backend {
         }
     }
 
+    void restore_kv_ring_slots(SeqGpu::KvSt & kv, int64_t keep_len, int64_t old_len, int mode, cudaStream_t stream = 0) {
+        if (!kv_stream_on_ || kv_res_ <= 0 || keep_len >= old_len || keep_len <= 0) { return; }
+        const int64_t old_lo = (old_len > kv_res_) ? (old_len - kv_res_) : 0;
+        const int64_t new_lo = (keep_len > kv_res_) ? (keep_len - kv_res_) : 0;
+        const int64_t r_end  = std::min<int64_t>(keep_len, old_lo);
+        if (new_lo >= r_end) { return; }
+        const int blocks = (int) std::min<int64_t>(r_end - new_lo, 4096);
+        const size_t rb_k = kv_row_bytes(mode, D_);
+        const size_t rb_v = kv_row_bytes(mode, Vd_);
+        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.k, kv.hd_k, new_lo, r_end, kv_res_, rb_k);
+        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.v, kv.hd_v, new_lo, r_end, kv_res_, rb_v);
+        NCCK(cudaGetLastError());
+    }
+
+    void truncate_kv_st(SeqGpu::KvSt & kv, int64_t new_n, int mode, cudaStream_t stream = 0) {
+        if (new_n < 0) { new_n = 0; }
+        const int64_t old_n = kv.n;
+        if (kv_stream_on_ && new_n < old_n) {
+            restore_kv_ring_slots(kv, new_n, old_n, mode, stream);
+        }
+        kv.n = new_n;
+    }
+
+    void convert_kv_st_f16_to_q8(SeqGpu::KvSt & kv) {
+        if (kv.n <= 0) { return; }
+        cudaSetDevice(devs_[(size_t) kv.di].runtime);
+        const cudaStream_t st = 0;
+        constexpr int64_t kChunk = 4096;
+        auto conv_one = [&](uint8_t * vram_buf, uint8_t * h_buf, uint8_t * hd_buf, int64_t dim) {
+            if ((dim & 31) != 0) { return; }
+            const size_t rb_q8 = kv_row_bytes(2, dim);
+            const int64_t n_rows = kv.n;
+            const int64_t tmp_rows = std::min<int64_t>(n_rows, kChunk);
+            uint8_t * d_tmp = nullptr;
+            NCCK(cudaMalloc(&d_tmp, (size_t) tmp_rows * rb_q8));
+            try {
+                const uint8_t * src_base = kv_stream_on_ ? hd_buf : vram_buf;
+                for (int64_t r0 = 0; r0 < n_rows; r0 += kChunk) {
+                    const int cnt = (int) std::min<int64_t>(kChunk, n_rows - r0);
+                    const __half * src_h = reinterpret_cast<const __half *>(src_base) + (size_t) r0 * (size_t) dim;
+                    kv_convert_f16_to_q8_kernel<<<dim3((unsigned) (dim >> 5), (unsigned) cnt, 1u), 32, 0, st>>>(
+                        src_h, d_tmp, (int) dim, cnt);
+                    NCCK(cudaGetLastError());
+                    if (kv_stream_on_) {
+                        NCCK(cudaMemcpyAsync(h_buf + (size_t) r0 * rb_q8, d_tmp, (size_t) cnt * rb_q8,
+                                             cudaMemcpyDeviceToHost, st));
+                    } else {
+                        NCCK(cudaMemcpyAsync(vram_buf + (size_t) r0 * rb_q8, d_tmp, (size_t) cnt * rb_q8,
+                                             cudaMemcpyDeviceToDevice, st));
+                    }
+                }
+                if (kv_stream_on_) {
+                    const int64_t ring_lo = (n_rows > kv_res_) ? (n_rows - kv_res_) : 0;
+                    if (ring_lo < n_rows) {
+                        const int blocks = (int) std::min<int64_t>(n_rows - ring_lo, 4096);
+                        kv_restore_ring_kernel<<<blocks, 256, 0, st>>>(vram_buf, hd_buf, ring_lo, n_rows, kv_res_, rb_q8);
+                        NCCK(cudaGetLastError());
+                    }
+                }
+                NCCK(cudaStreamSynchronize(st));
+            } catch (...) {
+                cudaFree(d_tmp);
+                throw;
+            }
+            cudaFree(d_tmp);
+        };
+        conv_one(kv.k, kv.h_k, kv.hd_k, D_);
+        conv_one(kv.v, kv.h_v, kv.hd_v, Vd_);
+    }
+
+    void convert_seq_f16_to_q8(SeqGpu & s) {
+        if (s.kv_mode == 2) { return; }
+        drain_mixed_helper_if_needed();
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+        for (auto & kv : s.kv) { convert_kv_st_f16_to_q8(kv); }
+        if (mtp_) {
+            if (tp_) {
+                for (auto & kv : s.mtp_kv_tp) { convert_kv_st_f16_to_q8(kv); }
+            } else {
+                convert_kv_st_f16_to_q8(s.mtp_kv);
+            }
+        }
+        s.kv_mode = 2;
+        std::fprintf(stderr,
+                     "nemochonk: --kv auto switched sequence from f16 to q8 at len=%lld (threshold %lld; idx_k kept in f16)\n",
+                     (long long) s.len, (long long) kv_switch_);
+    }
+
+    void maybe_switch_kv_auto(SeqGpu & s, int64_t add_n) {
+        if (kv_auto_ && s.kv_mode == 1 && s.len + add_n > kv_switch_) {
+            convert_seq_f16_to_q8(s);
+        }
+    }
+
     void alloc_seq(SeqGpu & s) {
+        s.kv_mode = kv_auto_ ? 1 : kv_mode_;
         s.gdp.resize((size_t) gdp_count_ * (size_t) tp_n_);
         s.kv.resize((size_t) sparse_count_ * (size_t) tp_n_);
-        const size_t kb = (size_t) n_ctx_ * kv_row_bytes(kv_mode_, D_);
-        const size_t vb = (size_t) n_ctx_ * kv_row_bytes(kv_mode_, Vd_);
-        const size_t ib = (size_t) n_ctx_ * kv_row_bytes(kv_mode_, Id_);
+        const int64_t vram_rows = kv_stream_on_ ? kv_res_ : n_ctx_;
+        const size_t kb = (size_t) kv_buf_bytes_for(vram_rows, D_);
+        const size_t vb = (size_t) kv_buf_bytes_for(vram_rows, Vd_);
+        const size_t ib = (size_t) idx_buf_bytes_for(n_ctx_);
+        const size_t hkb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, D_) : 0u;
+        const size_t hvb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, Vd_) : 0u;
+        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di) {
+            kv.di = di;
+            kv.n = 0;
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaMalloc(&kv.k, kb ? kb : 1u));
+            NCCK(cudaMalloc(&kv.v, vb ? vb : 1u));
+            if (kb) { NCCK(cudaMemset(kv.k, 0, kb)); }
+            if (vb) { NCCK(cudaMemset(kv.v, 0, vb)); }
+            if (kv_stream_on_) {
+                NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, cudaHostAllocMapped | cudaHostAllocPortable));
+                NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, cudaHostAllocMapped | cudaHostAllocPortable));
+                NCCK(cudaHostGetDevicePointer(&kv.hd_k, kv.h_k, 0));
+                NCCK(cudaHostGetDevicePointer(&kv.hd_v, kv.h_v, 0));
+                if (hkb) { std::memset(kv.h_k, 0, hkb); }
+                if (hvb) { std::memset(kv.h_v, 0, hvb); }
+            }
+            if (kv_idx_host_) {
+                NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, cudaHostAllocMapped | cudaHostAllocPortable));
+                NCCK(cudaHostGetDevicePointer(&kv.idx_k, kv.h_idx_k, 0));
+                if (ib) { std::memset(kv.h_idx_k, 0, ib); }
+            } else {
+                NCCK(cudaMalloc(&kv.idx_k, ib ? ib : 1u));
+                if (ib) { NCCK(cudaMemset(kv.idx_k, 0, ib)); }
+            }
+        };
         if (tp_) {
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 const LayerGpu & l0 = layers_tp_[il][0];
@@ -20295,15 +20814,7 @@ class cuda_backend final : public backend {
                         NCCK(cudaMalloc(&g.s, s_bytes));
                         NCCK(cudaMemset(g.s, 0, s_bytes));
                     } else {
-                        auto & kv = s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di];
-                        kv.di = di;
-                        kv.n = 0;
-                        NCCK(cudaMalloc(&kv.k, kb));
-                        NCCK(cudaMalloc(&kv.v, vb));
-                        NCCK(cudaMalloc(&kv.idx_k, ib));
-                        NCCK(cudaMemset(kv.k, 0, kb));
-                        NCCK(cudaMemset(kv.v, 0, vb));
-                        NCCK(cudaMemset(kv.idx_k, 0, ib));
+                        alloc_kv_one(s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di], di);
                     }
                 }
             }
@@ -20326,16 +20837,7 @@ class cuda_backend final : public backend {
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 const LayerGpu & l = layers_[il];
                 if (l.mixer != mixer_kind::sparse) { continue; }
-                auto & kv = s.kv[(size_t) l.sparse_index];
-                kv.di = l.di;
-                kv.n = 0;
-                cudaSetDevice(devs_[(size_t) l.di].runtime);
-                NCCK(cudaMalloc(&kv.k, kb));
-                NCCK(cudaMalloc(&kv.v, vb));
-                NCCK(cudaMalloc(&kv.idx_k, ib));
-                NCCK(cudaMemset(kv.k, 0, kb));
-                NCCK(cudaMemset(kv.v, 0, vb));
-                NCCK(cudaMemset(kv.idx_k, 0, ib));
+                alloc_kv_one(s.kv[(size_t) l.sparse_index], l.di);
             }
         }
         if (mtp_) {
@@ -20346,16 +20848,8 @@ class cuda_backend final : public backend {
                 s.prev_h_tp.assign((size_t) tp_n_, nullptr);
                 s.draft_h_tp.assign((size_t) tp_n_, nullptr);
                 for (int di = 0; di < tp_n_; ++di) {
+                    alloc_kv_one(s.mtp_kv_tp[(size_t) di], di);
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    auto & kv = s.mtp_kv_tp[(size_t) di];
-                    kv.di = di;
-                    kv.n = 0;
-                    NCCK(cudaMalloc(&kv.k, kb));
-                    NCCK(cudaMalloc(&kv.v, vb));
-                    NCCK(cudaMalloc(&kv.idx_k, ib));
-                    NCCK(cudaMemset(kv.k, 0, kb));
-                    NCCK(cudaMemset(kv.v, 0, vb));
-                    NCCK(cudaMemset(kv.idx_k, 0, ib));
                     NCCK(cudaMalloc(&s.last_h_tp[(size_t) di], hb));
                     NCCK(cudaMalloc(&s.prev_h_tp[(size_t) di], hb));
                     NCCK(cudaMalloc(&s.draft_h_tp[(size_t) di], hb));
@@ -20367,15 +20861,8 @@ class cuda_backend final : public backend {
                 s.prev_h  = s.prev_h_tp[0];
                 s.draft_h = s.draft_h_tp[0];
             } else {
+                alloc_kv_one(s.mtp_kv, 0);
                 cudaSetDevice(devs_[0].runtime);
-                s.mtp_kv.di = 0;
-                s.mtp_kv.n = 0;
-                NCCK(cudaMalloc(&s.mtp_kv.k, kb));
-                NCCK(cudaMalloc(&s.mtp_kv.v, vb));
-                NCCK(cudaMalloc(&s.mtp_kv.idx_k, ib));
-                NCCK(cudaMemset(s.mtp_kv.k, 0, kb));
-                NCCK(cudaMemset(s.mtp_kv.v, 0, vb));
-                NCCK(cudaMemset(s.mtp_kv.idx_k, 0, ib));
                 NCCK(cudaMalloc(&s.last_h, hb));
                 NCCK(cudaMalloc(&s.prev_h, hb));
                 NCCK(cudaMalloc(&s.draft_h, hb));
@@ -20386,24 +20873,31 @@ class cuda_backend final : public backend {
         }
     }
     void free_seq(SeqGpu & s) {
+        auto free_kv_one = [&](SeqGpu::KvSt & kv) {
+            cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
+            if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
+            if (kv.h_k) { cudaFreeHost(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
+            if (kv.h_v) { cudaFreeHost(kv.h_v); kv.h_v = nullptr; kv.hd_v = nullptr; }
+            if (kv.h_idx_k) {
+                cudaFreeHost(kv.h_idx_k);
+                kv.h_idx_k = nullptr;
+                kv.idx_k = nullptr;
+            } else if (kv.idx_k) {
+                cudaFree(kv.idx_k);
+                kv.idx_k = nullptr;
+            }
+        };
         for (auto & g : s.gdp) {
             cudaSetDevice(devs_[(size_t) g.di].runtime);
             if (g.conv_hist) { cudaFree(g.conv_hist); g.conv_hist = nullptr; }
             if (g.s) { cudaFree(g.s); g.s = nullptr; }
         }
-        for (auto & kv : s.kv) {
-            cudaSetDevice(devs_[(size_t) kv.di].runtime);
-            if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
-            if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
-            if (kv.idx_k) { cudaFree(kv.idx_k); kv.idx_k = nullptr; }
-        }
+        for (auto & kv : s.kv) { free_kv_one(kv); }
         if (!s.mtp_kv_tp.empty()) {
             for (int di = 0; di < (int) s.mtp_kv_tp.size(); ++di) {
+                free_kv_one(s.mtp_kv_tp[(size_t) di]);
                 cudaSetDevice(devs_[(size_t) di].runtime);
-                auto & kv = s.mtp_kv_tp[(size_t) di];
-                if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
-                if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
-                if (kv.idx_k) { cudaFree(kv.idx_k); kv.idx_k = nullptr; }
                 if (di < (int) s.last_h_tp.size() && s.last_h_tp[(size_t) di]) { cudaFree(s.last_h_tp[(size_t) di]); }
                 if (di < (int) s.prev_h_tp.size() && s.prev_h_tp[(size_t) di]) { cudaFree(s.prev_h_tp[(size_t) di]); }
                 if (di < (int) s.draft_h_tp.size() && s.draft_h_tp[(size_t) di]) { cudaFree(s.draft_h_tp[(size_t) di]); }
@@ -20413,11 +20907,9 @@ class cuda_backend final : public backend {
             s.prev_h_tp.clear();
             s.draft_h_tp.clear();
             s.last_h = s.prev_h = s.draft_h = nullptr;
-        } else if (s.mtp_kv.k || s.last_h) {
+        } else if (s.mtp_kv.k || s.mtp_kv.h_k || s.last_h) {
+            free_kv_one(s.mtp_kv);
             cudaSetDevice(devs_[0].runtime);
-            if (s.mtp_kv.k) { cudaFree(s.mtp_kv.k); s.mtp_kv.k = nullptr; }
-            if (s.mtp_kv.v) { cudaFree(s.mtp_kv.v); s.mtp_kv.v = nullptr; }
-            if (s.mtp_kv.idx_k) { cudaFree(s.mtp_kv.idx_k); s.mtp_kv.idx_k = nullptr; }
             if (s.last_h) { cudaFree(s.last_h); s.last_h = nullptr; }
             if (s.prev_h) { cudaFree(s.prev_h); s.prev_h = nullptr; }
             if (s.draft_h) { cudaFree(s.draft_h); s.draft_h = nullptr; }
@@ -20441,7 +20933,7 @@ class cuda_backend final : public backend {
         u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_); u64((uint64_t) gdp_count_);
         u64((uint64_t) sparse_count_); u64((uint64_t) G_); u64((uint64_t) K_); u64((uint64_t) Vh_);
         u64((uint64_t) D_); u64((uint64_t) Id_);
-        u32((uint32_t) kv_mode_);
+        u32((uint32_t) st.kv_mode);
         u32(mtp_ ? 1u : 0u);
         u64((uint64_t) st.len);
         const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
@@ -20520,10 +21012,18 @@ class cuda_backend final : public backend {
                                   : i == 8 ? (uint64_t) D_ : (uint64_t) Id_;
             if (g != want) { throw error("restore point: another model geometry"); }
         }
-        if ((int) rd32() != kv_mode_) { throw error("restore point: another KV type"); }
+        const int saved_kv_mode = (int) rd32();
+        if (kv_auto_) {
+            if (saved_kv_mode != 1 && saved_kv_mode != 2) { throw error("restore point: another KV type"); }
+        } else if (saved_kv_mode != kv_mode_) {
+            throw error("restore point: another KV type");
+        }
         if (rd32() != (mtp_ ? 1u : 0u)) { throw error("restore point: MTP mode mismatch"); }
         const uint64_t len = rd64();
         if ((int64_t) len > st.len) { throw error("restore point: longer than the sequence"); }
+        if (kv_auto_ && st.kv_mode == 1 && saved_kv_mode == 2) {
+            convert_seq_f16_to_q8(st);
+        }
         const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
         const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
         std::vector<float> conv((size_t) conv_n), ss((size_t) s_n);
@@ -20589,11 +21089,27 @@ class cuda_backend final : public backend {
         }
         if (off != b.size()) { throw error("restore point: trailing bytes"); }
         st.len = (int64_t) len;
-        for (auto & kv : st.kv) { kv.n = st.len; }
+        for (auto & kv : st.kv) {
+            cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            truncate_kv_st(kv, st.len, st.kv_mode, 0);
+        }
         if (mtp_) {
             const int64_t mn = std::max<int64_t>(0, st.len - 1);
-            st.mtp_kv.n = mn;
-            for (auto & kv : st.mtp_kv_tp) { kv.n = mn; }
+            if (tp_) {
+                for (auto & kv : st.mtp_kv_tp) {
+                    cudaSetDevice(devs_[(size_t) kv.di].runtime);
+                    truncate_kv_st(kv, mn, st.kv_mode, 0);
+                }
+            } else {
+                cudaSetDevice(devs_[0].runtime);
+                truncate_kv_st(st.mtp_kv, mn, st.kv_mode, 0);
+            }
+        }
+        if (kv_stream_on_) {
+            for (size_t di = 0; di < devs_.size(); ++di) {
+                cudaSetDevice(devs_[di].runtime);
+                NCCK(cudaStreamSynchronize(0));
+            }
         }
     }
 
@@ -24612,9 +25128,13 @@ class cuda_backend final : public backend {
     }
 
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
-                              bool use_sel, bool use_d_pos0, cudaStream_t st) {
-        const int       mode     = kv_mode_;
+                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
+        const int       mode     = kv_mode;
+        const int       idx_mode = idx_kv_mode();
         const int64_t * d_p      = use_d_pos0 ? w.d_pos0 : nullptr;
+        const uint8_t * k_ram    = kv_stream_on_ ? kv.hd_k : nullptr;
+        const uint8_t * v_ram    = kv_stream_on_ ? kv.hd_v : nullptr;
+        const int64_t   kv_res   = kv_stream_on_ ? kv_res_ : 0;
         const int       qdim_loc = H_loc * (int) D_;
         const int       adim_loc = H_loc * (int) Vd_;
         const int       iqdim    = (int) (Ih_ * Id_);
@@ -24635,7 +25155,7 @@ class cuda_backend final : public backend {
                 do_sel               = (n_vis0 > (int64_t) topk_);
                 const int mqa_cap    = fast_mqa ? w.mqa_batch_cap : kVerifyWindow;
 #if !defined(MAYA_USE_SYCL) && (!defined(MAYA_USE_HIP) || (defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA))
-                const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && mode == 1;
+                const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && idx_mode == 1;
 #else
                 const bool wmma_idx_ok = false;
 #endif
@@ -24652,7 +25172,7 @@ class cuda_backend final : public backend {
             if (do_sel) {
                 if (fast_idx) {
 #if !defined(MAYA_USE_SYCL) && (!defined(MAYA_USE_HIP) || (defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA))
-                    if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && mode == 1) {
+                    if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && idx_mode == 1) {
                         const int n_vis_mx = (int) (pos0 + t0 + tb);
                         indexer_scores_wmma_128_f16_kernel<<<dim3((unsigned) grid_for(n_vis_mx, 64),
                                                                   (unsigned) grid_for(tb, 16), 1u), 256, 0, st>>>(
@@ -24668,7 +25188,7 @@ class cuda_backend final : public backend {
                         indexer_scores_fast_128_kernel<<<idx_blocks, 256, sh_bytes, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                             kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), t0, (int) Ih_,
-                            mode, d_p);
+                            idx_mode, d_p);
                         NCCK(cudaGetLastError());
                     }
                     indexer_topk_batched_kernel<<<dim3(1u, (unsigned) tb, 1u), 512, 0, st>>>(
@@ -24683,7 +25203,7 @@ class cuda_backend final : public backend {
                         int32_t *     sel_t      = w.sel + (size_t) tt * (size_t) topk_;
                         indexer_scores_kernel<<<idx_blocks, 256, 0, st>>>(
                             w.idx_q + (size_t) t * (size_t) iqdim, w.idx_w + (size_t) t * (size_t) Ih_,
-                            kv.idx_k, sc_t, (int) n_vis, (int) Ih_, (int) Id_, mode, d_p, t);
+                            kv.idx_k, sc_t, (int) n_vis, (int) Ih_, (int) Id_, idx_mode, d_p, t);
                         NCCK(cudaGetLastError());
                         indexer_topk_kernel<<<1, 256, 0, st>>>(sc_t, (int) n_vis, (int) topk_, sel_t, d_p, t);
                         NCCK(cudaGetLastError());
@@ -24694,7 +25214,8 @@ class cuda_backend final : public backend {
             if (fast_mqa) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
-                if (!no_mqa_wmma && w.has_wmma && !do_sel && !use_d_pos0 && tb >= 16 && mode == 1) {
+                if (!no_mqa_wmma && w.has_wmma && !do_sel && !use_d_pos0 && tb >= 16 && mode == 1 &&
+                    (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_)) {
                     const int n_q_tot = tb * H_loc;
                     mqa_flash_prefill_256_wmma_kernel<<<grid_for(n_q_tot, 32), 256, 0, st>>>(
                         w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
@@ -24708,13 +25229,15 @@ class cuda_backend final : public backend {
                     mqa_splitk_256_kernel<true><<<dim3(1u, (unsigned) tb, (unsigned) h_tiles), 128, 0, st>>>(
                         w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v, sel_d,
                         w.attn_out + (size_t) t0 * (size_t) adim_loc, nullptr,
-                        H_loc, (int) topk_, attn_scale_, mode, (int) (pos0 + t0 + 1), t0, d_p);
+                        H_loc, (int) topk_, attn_scale_, mode, (int) (pos0 + t0 + 1), t0, d_p,
+                        k_ram, v_ram, kv_res, T);
                     NCCK(cudaGetLastError());
                 } else {
                     const int h_tiles = (H_loc + 3) / 4;
                     mqa_splitk_256_kernel<false><<<dim3((unsigned) kMqaSplits, (unsigned) tb, (unsigned) h_tiles), 128, 0, st>>>(
                         w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v, sel_d, w.mqa_part_o, w.mqa_part_ml,
-                        H_loc, (int) topk_, attn_scale_, mode, (int) (pos0 + t0 + 1), t0, d_p);
+                        H_loc, (int) topk_, attn_scale_, mode, (int) (pos0 + t0 + 1), t0, d_p,
+                        k_ram, v_ram, kv_res, T);
                     NCCK(cudaGetLastError());
                     mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) tb, 1u), 256, 0, st>>>(
                         w.mqa_part_o, w.mqa_part_ml, w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc);
@@ -24730,12 +25253,12 @@ class cuda_backend final : public backend {
                     const int       n_sel_arg  = do_sel ? (int) topk_ : n_sel;
                     attn_scores_kernel<<<grid_for(H_loc * n_sel_grid, 256), 256, 0, st>>>(
                         w.qkv + (size_t) t * (size_t) qdim_loc, kv.k, sel_t, n_sel_arg, w.scores_attn, H_loc,
-                        (int) D_, attn_scale_, mode, d_p, t, (int) topk_);
+                        (int) D_, attn_scale_, mode, d_p, t, (int) topk_, k_ram, kv_res, T, pos0);
                     NCCK(cudaGetLastError());
                     const size_t sm = ((size_t) topk_ + 32) * sizeof(float);
                     attn_reduce_kernel<<<H_loc, 256, sm, st>>>(
                         w.scores_attn, kv.v, sel_t, w.attn_out + (size_t) t * (size_t) adim_loc, n_sel_arg, H_loc,
-                        (int) Vd_, mode, d_p, t, (int) topk_);
+                        (int) Vd_, mode, d_p, t, (int) topk_, v_ram, kv_res, T, pos0);
                     NCCK(cudaGetLastError());
                 }
             }
@@ -24744,7 +25267,7 @@ class cuda_backend final : public backend {
     }
 
     void run_sparse_kv(LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T, cudaStream_t st = 0,
-                       bool use_sel = false, bool use_d_pos0 = false) {
+                       bool use_sel = false, bool use_d_pos0 = false, int kv_mode = 1) {
         const int qdim = (int) (H_ * D_);
         const int adim = (int) (H_ * Vd_);
         const int iqdim = (int) (Ih_ * Id_);
@@ -24811,43 +25334,53 @@ class cuda_backend final : public backend {
         scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, T * (int) Ih_);
         NCCK(cudaGetLastError());
 
-        const int mode = kv_mode_;
+        const int mode = kv_mode;
+        const int idx_mode = idx_kv_mode();
         const int64_t * d_p = use_d_pos0 ? w.d_pos0 : nullptr;
+        uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
+        uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
+        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
         kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p);
+            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p);
+            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, mode, pos0, d_p);
+            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
         NCCK(cudaGetLastError());
         if (!use_d_pos0) { kv.n = pos0 + T; }
 
 #if defined(MAYA_USE_HIP)
         static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
+        const int64_t ring_lo_batch = (kv_res > 0 && pos0 + (int64_t) T > kv_res)
+                                          ? (pos0 + (int64_t) T - kv_res) : 0;
         auto launch_hip_mqa_f16 = [&](const float * q_ptr, float * o_ptr, int64_t p0_in, int B_in,
                                       const int32_t * sel_ptr, int tk) {
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
             if (!no_hip_wmma_mqa && w.has_wmma && H_ == 16) {
                 static const bool no_mqa_q2 = (env_flag("MAYA_NC_NO_HIP_MQA_Q2") == 1);
-                if (!no_mqa_q2 && sel_ptr == nullptr && B_in >= 32) {
+                if (!no_mqa_q2 && sel_ptr == nullptr && B_in >= 32 &&
+                    (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_)) {
                     attn_mqa_256_wmma_f16_q2_kernel<<<dim3(1u, (unsigned) grid_for(B_in, 2), 1u), 128, 0, st>>>(
                         q_ptr, kv.k, kv.v, o_ptr, p0_in, B_in, attn_scale_);
                     return;
                 }
                 attn_mqa_256_wmma_f16_kernel<<<dim3(1u, (unsigned) B_in, 1u), 128, 0, st>>>(
-                    q_ptr, kv.k, kv.v, o_ptr, p0_in, attn_scale_, sel_ptr, tk);
+                    q_ptr, kv.k, kv.v, o_ptr, p0_in, attn_scale_, sel_ptr, tk,
+                    k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                 return;
             }
 #endif
             attn_causal_mqa_256_f16_kernel<<<dim3(1u, (unsigned) B_in, 1u), (unsigned) (H_ * 32), 0, st>>>(
-                q_ptr, kv.k, kv.v, o_ptr, p0_in, (int) H_, attn_scale_, sel_ptr, tk);
+                q_ptr, kv.k, kv.v, o_ptr, p0_in, (int) H_, attn_scale_, sel_ptr, tk,
+                k_ram_w, v_ram_w, kv_res, ring_lo_batch);
         };
         if (!use_d_pos0 && T > 8 && pos0 + (int64_t) T <= (int64_t) topk_ && D_ <= 256 && Vd_ <= 256) {
             if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
                 launch_hip_mqa_f16(w.qkv, w.attn_out, pos0, T, nullptr, 0);
             } else {
                 attn_causal_batch_kernel<<<dim3((unsigned) H_, (unsigned) T, 1), 256, 0, st>>>(
-                    w.qkv, kv.k, kv.v, w.attn_out, pos0, (int) H_, (int) D_, (int) Vd_, attn_scale_, mode);
+                    w.qkv, kv.k, kv.v, w.attn_out, pos0, (int) H_, (int) D_, (int) Vd_, attn_scale_, mode,
+                    nullptr, 0, k_ram_w, v_ram_w, kv_res, ring_lo_batch);
             }
             NCCK(cudaGetLastError());
         } else if (!use_d_pos0 && T > 8 && w.idx_batch_cap > 1 && D_ <= 256 && Vd_ <= 256 && Id_ <= 256) {
@@ -24858,7 +25391,7 @@ class cuda_backend final : public backend {
                 const int64_t p0 = pos0 + (int64_t) t0;
                 const int max_vis = (int) (p0 + (int64_t) B);
                 if (max_vis > (int) topk_) {
-                    if (mode == 1 && Ih_ == 4 && Id_ == 128) {
+                    if (idx_mode == 1 && Ih_ == 4 && Id_ == 128) {
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
                         if (!no_hip_wmma_idx && w.has_wmma && B >= 16) {
                             indexer_scores_wmma_128_f16_kernel<<<dim3((unsigned) grid_for(max_vis, 64),
@@ -24877,7 +25410,7 @@ class cuda_backend final : public backend {
                         const int idx_blocks = std::min(512, grid_for(max_vis, 8));
                         indexer_scores_batch_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1), 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
-                            p0, w.idx_score_stride, (int) Ih_, (int) Id_, mode);
+                            p0, w.idx_score_stride, (int) Ih_, (int) Id_, idx_mode);
                     }
                     NCCK(cudaGetLastError());
                     if (!no_hip_wmma_idx) {
@@ -24894,7 +25427,8 @@ class cuda_backend final : public backend {
                     } else {
                         attn_causal_batch_kernel<<<dim3((unsigned) H_, (unsigned) B, 1), 256, 0, st>>>(
                             w.qkv + (size_t) t0 * qdim, kv.k, kv.v, w.attn_out + (size_t) t0 * adim,
-                            p0, (int) H_, (int) D_, (int) Vd_, attn_scale_, mode, w.sel, (int) topk_);
+                            p0, (int) H_, (int) D_, (int) Vd_, attn_scale_, mode, w.sel, (int) topk_,
+                            k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                     }
                 } else {
                     if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
@@ -24903,23 +25437,24 @@ class cuda_backend final : public backend {
                     } else {
                         attn_causal_batch_kernel<<<dim3((unsigned) H_, (unsigned) B, 1), 256, 0, st>>>(
                             w.qkv + (size_t) t0 * qdim, kv.k, kv.v, w.attn_out + (size_t) t0 * adim,
-                            p0, (int) H_, (int) D_, (int) Vd_, attn_scale_, mode);
+                            p0, (int) H_, (int) D_, (int) Vd_, attn_scale_, mode,
+                            nullptr, 0, k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                     }
                 }
                 NCCK(cudaGetLastError());
             }
         } else {
-            run_sparse_attn_core(kv, w, (int) H_, pos0, T, use_sel, use_d_pos0, st);
+            run_sparse_attn_core(kv, w, (int) H_, pos0, T, use_sel, use_d_pos0, st, mode);
         }
 #else
-        run_sparse_attn_core(kv, w, (int) H_, pos0, T, use_sel, use_d_pos0, st);
+        run_sparse_attn_core(kv, w, (int) H_, pos0, T, use_sel, use_d_pos0, st, mode);
 #endif
         launch_gemm(w, l.wo, w.attn_out, adim, w.mixer, (int) E_, T, false, st);
     }
 
     void run_sparse(LayerGpu & l, SeqGpu & seq, Workspace & w, int64_t pos0, int T, cudaStream_t st = 0,
                     bool use_sel = false, bool use_d_pos0 = false) {
-        run_sparse_kv(l, seq.kv[(size_t) l.sparse_index], w, pos0, T, st, use_sel, use_d_pos0);
+        run_sparse_kv(l, seq.kv[(size_t) l.sparse_index], w, pos0, T, st, use_sel, use_d_pos0, seq.kv_mode);
     }
 
     void run_layer(LayerGpu & l, SeqGpu & seq, Workspace & w, int64_t pos0, int T, bool save_vw,
@@ -25183,7 +25718,7 @@ class cuda_backend final : public backend {
                 cpu_early = true;
             }
         }
-        run_sparse_kv(mtp_layer_, st.mtp_kv, w, st.mtp_kv.n, T, st0);
+        run_sparse_kv(mtp_layer_, st.mtp_kv, w, st.mtp_kv.n, T, st0, false, false, st.kv_mode);
         add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st0>>>(w.final_mixed, w.mixer, T * (int) E_);
         NCCK(cudaGetLastError());
         if (mtp_layer_.ffn != ffn_kind::none) {
@@ -25297,7 +25832,7 @@ class cuda_backend final : public backend {
                     dispatch_moe_router_and_helper(mtp_layer_, w, T, 0, sst, /*use_flag_sync=*/true, /*lead_only_capture=*/true);
                 }
             }
-            run_sparse_kv(mtp_layer_, st.mtp_kv, w, pos0, T, sst, use_sel != 0, use_d_pos0);
+            run_sparse_kv(mtp_layer_, st.mtp_kv, w, pos0, T, sst, use_sel != 0, use_d_pos0, st.kv_mode);
             add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, sst>>>(w.final_mixed, w.mixer, T * (int) E_);
             if (mtp_layer_.ffn != ffn_kind::none) {
                 launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_norm, w.ffn_in, (int) E_, T, sst);
@@ -25348,7 +25883,7 @@ class cuda_backend final : public backend {
         if (can_mixed_graph) {
             const cudaStream_t gst = d.stream;
             DevCtx & helper = devs_[(size_t) helper_di_];
-            TpGraphKey key{&st, T, use_sel, (uint8_t) h_src_mode, mode_k, 0u};
+            TpGraphKey key{&st, T, use_sel, (uint8_t) h_src_mode, mode_k, 0u, (uint8_t) st.kv_mode};
             auto it = mtp_mixed_graphs_.find(key);
             if (it == mtp_mixed_graphs_.end()) {
                 drain_mixed_helper_if_needed();
@@ -25402,7 +25937,7 @@ class cuda_backend final : public backend {
         if (can_graph) {
             const cudaStream_t gst = d.stream;
             if (st0 == 0) { NCCK(cudaStreamSynchronize(0)); }
-            TpGraphKey key{&st, T, use_sel, (uint8_t) h_src_mode, mode_k, 0u};
+            TpGraphKey key{&st, T, use_sel, (uint8_t) h_src_mode, mode_k, 0u, (uint8_t) st.kv_mode};
             auto it = mtp_pipe_graphs_.find(key);
             if (it == mtp_pipe_graphs_.end()) {
                 cudaGraph_t gr = nullptr;
@@ -25477,7 +26012,7 @@ class cuda_backend final : public backend {
         DevCtx & d0 = devs_[0];
         const cudaStream_t st0 = mixed_helper_ ? d0.stream : 0;
         cudaSetDevice(d0.runtime);
-        st.mtp_kv.n = kv_n0;
+        truncate_kv_st(st.mtp_kv, kv_n0, st.kv_mode, st0);
         if (st.mtp_pend_from_pos0) {
             if (k > 1) {
                 NCCK(cudaMemcpyAsync(d0.ws.streams, vw_last_h_, (size_t) (k - 1) * E_ * sizeof(float),
@@ -25718,7 +26253,7 @@ class cuda_backend final : public backend {
     }
 
     void run_sparse_kv_tp_dev(int di, LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T,
-                              bool use_sel, bool use_d_pos0, cudaStream_t st) {
+                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
         const TpShard & sh = devs_[(size_t) di].sh;
         const int qdim_loc = (int) (sh.h_n * D_);
         const int adim_loc = (int) (sh.h_n * Vd_);
@@ -25783,24 +26318,28 @@ class cuda_backend final : public backend {
         scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, T * (int) Ih_);
         NCCK(cudaGetLastError());
 
-        const int mode = kv_mode_;
+        const int mode = kv_mode;
+        const int idx_mode = idx_kv_mode();
         const int64_t * d_p = use_d_pos0 ? w.d_pos0 : nullptr;
+        uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
+        uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
+        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
         kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p);
+            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p);
+            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, mode, pos0, d_p);
+            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
         NCCK(cudaGetLastError());
 
-        run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st);
+        run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode);
         launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);
     }
 
     void run_sparse_tp_dev(int di, LayerGpu & l, SeqGpu & seq, Workspace & w, int64_t pos0, int T,
                            bool use_sel, bool use_d_pos0, cudaStream_t st) {
         run_sparse_kv_tp_dev(di, l, seq.kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di],
-                             w, pos0, T, use_sel, use_d_pos0, st);
+                             w, pos0, T, use_sel, use_d_pos0, st, seq.kv_mode);
     }
 
     void run_moe_tp_dev(int di, LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
@@ -26115,7 +26654,7 @@ class cuda_backend final : public backend {
             if (l.ffn == ffn_kind::moe) {
                 launch_rmsnorm(w.final_mixed, l.ffn_pre_exp_norm, w.shortcut, (int) E_, T, d.stream);
             }
-            run_sparse_kv_tp_dev(di, l, st.mtp_kv_tp[(size_t) di], w, pos0, T, use_sel, use_d_pos0, d.stream);
+            run_sparse_kv_tp_dev(di, l, st.mtp_kv_tp[(size_t) di], w, pos0, T, use_sel, use_d_pos0, d.stream, st.kv_mode);
             if (!use_dma_ar) {
                 launch_tp_ar_kernel<3>(di, w, sync_off, w.mixer, te4, nullptr, 0, w.final_mixed, nullptr, nullptr, 0, 0, d.stream);
             }
@@ -26257,7 +26796,7 @@ class cuda_backend final : public backend {
         const uint8_t flag_k  = (uint8_t) ((h_src_mode & 1) | (want_h_out ? 2 : 0));
         const uint8_t mode_k  = (uint8_t) ((want_logits ? 1 : 0) | (want_top ? 2 : 0));
         if (can_graph) {
-            TpGraphKey key{&st, T, use_sel, flag_k, mode_k, 0u};
+            TpGraphKey key{&st, T, use_sel, flag_k, mode_k, 0u, (uint8_t) st.kv_mode};
             auto it = mtp_graphs_.find(key);
             if (it == mtp_graphs_.end()) {
                 TpGraphEntry ent;
@@ -26793,7 +27332,8 @@ class cuda_backend final : public backend {
         const int k = (int) st.mtp_pend_toks.size();
         const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
         for (int di = 0; di < tp_n_; ++di) {
-            st.mtp_kv_tp[(size_t) di].n = kv_n0;
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, devs_[(size_t) di].stream);
         }
         if (st.mtp_pend_from_pos0) {
             if (k > 1) {
@@ -26946,12 +27486,13 @@ class cuda_backend final : public backend {
         const ablate_capture_mode cap_mode = capturing ? ablate_capture_get_mode() : ablate_capture_mode::writes;
         const bool do_ablate = ablate && !capturing && ablate_set_;
         if (mtp_) { flush_mtp_tp(st); }
+        maybe_switch_kv_auto(st, T);
         const int64_t pos0 = st.len;
         if (mtp_) {
             const int64_t mn = std::max<int64_t>(0, pos0 - 1);
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
-                st.mtp_kv_tp[(size_t) di].n = mn;
+                truncate_kv_st(st.mtp_kv_tp[(size_t) di], mn, st.kv_mode, devs_[(size_t) di].stream);
                 if (pos0 > 0) {
                     NCCK(cudaMemcpyAsync(st.prev_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
                                          (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
@@ -26982,7 +27523,7 @@ class cuda_backend final : public backend {
         }
         if (can_graph) {
             TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k,
-                           do_ablate ? (uint8_t) 1 : (uint8_t) 0};
+                           do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) st.kv_mode};
             auto it = tp_graphs_.find(key);
             if (it == tp_graphs_.end()) {
                 TpGraphEntry ent;
@@ -27287,6 +27828,7 @@ class cuda_backend final : public backend {
         if (mtp_) {
             flush_mtp_pipe(st);
         }
+        maybe_switch_kv_auto(st, T);
         if (use_pipe_graph) {
             // Drain any asynchronous legacy stream-0 work (prefill, MTP catch-up, restore) before non-blocking graph launch.
             for (size_t di = 0; di < devs_.size(); ++di) {
@@ -27298,9 +27840,9 @@ class cuda_backend final : public backend {
         }
         if (mtp_) {
             cudaSetDevice(devs_[0].runtime);
-            st.mtp_kv.n = std::max<int64_t>(0, pos0 - 1);
+            const cudaStream_t prev_st = (use_pipe_graph || use_mixed_graph) ? devs_[0].stream : st0;
+            truncate_kv_st(st.mtp_kv, std::max<int64_t>(0, pos0 - 1), st.kv_mode, prev_st);
             if (pos0 > 0) {
-                const cudaStream_t prev_st = (use_pipe_graph || use_mixed_graph) ? devs_[0].stream : st0;
                 NCCK(cudaMemcpyAsync(st.prev_h, st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, prev_st));
             }
         }
@@ -27316,7 +27858,7 @@ class cuda_backend final : public backend {
         }
         if (use_mixed_graph) {
             TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k,
-                           do_ablate ? (uint8_t) 1 : (uint8_t) 0};
+                           do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) st.kv_mode};
             auto it = mixed_graphs_.find(key);
             const bool need_head = (lmode != logits_mode::none || mtp_);
             if (it == mixed_graphs_.end()) {
@@ -27390,7 +27932,7 @@ class cuda_backend final : public backend {
             used_graph_head = true;
         } else if (use_pipe_graph) {
             TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k,
-                           do_ablate ? (uint8_t) 1 : (uint8_t) 0};
+                           do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) st.kv_mode};
             auto it = pipe_graphs_.find(key);
             const bool need_head = (lmode != logits_mode::none || mtp_);
             const bool fuse_head = need_head && (pipe_segs_.back().di == 0);
@@ -27904,6 +28446,107 @@ class cuda_backend final : public backend {
 
 std::unique_ptr<backend> make_cuda_backend(const model & m, const cuda_backend_options & opt) {
     return std::unique_ptr<backend>(new cuda_backend(m, opt));
+}
+
+int cuda_kv_convert_self_test(int device_id, std::ostream & out) {
+    int visible = 0;
+    if (cudaGetDeviceCount(&visible) != cudaSuccess || visible <= 0) {
+        out << "gpu kv_convert_test: SKIP (no visible GPU)\n";
+        return 0;
+    }
+    if (device_id < 0 || device_id >= visible) { device_id = 0; }
+    NCCK(cudaSetDevice(device_id));
+    constexpr int kDim = 256;
+    constexpr int kRows = 5000;  // spans > 1 conversion chunk (4096 + 904)
+    constexpr size_t kRbF16 = (size_t) kDim * 2u;
+    constexpr size_t kRbQ8  = (size_t) (kDim / 32) * 34u;
+
+    // Generate deterministic f16-exact inputs covering zeros, tiny values, subnormals, negatives, and spikes.
+    std::vector<float> h_src((size_t) kRows * kDim);
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return (uint32_t) ((rng * 0x2545f4914f6cdd1dull) >> 32);
+    };
+    for (int r = 0; r < kRows; ++r) {
+        for (int i = 0; i < kDim; ++i) {
+            float v = 0.0f;
+            if (r == 0) {
+                v = 0.0f;
+            } else if (r == 1) {
+                v = (i == 0) ? 1e-35f : 0.0f;
+            } else if (r == 2) {
+                v = ((i & 1) ? -1.0f : 1.0f) * (float) (i + 1) * 0.25f;
+            } else {
+                const float u = (float) (int32_t) next_u32() / 2147483648.0f;
+                const float scale = (r % 17 == 0) ? 128.0f : ((r % 11 == 0) ? 1e-3f : 4.0f);
+                v = u * scale;
+            }
+            h_src[(size_t) r * kDim + i] = v;
+        }
+    }
+
+    float * d_src = nullptr;
+    uint8_t * d_f16 = nullptr;
+    uint8_t * d_q8_direct = nullptr;
+    uint8_t * d_tmp = nullptr;
+    NCCK(cudaMalloc(&d_src, h_src.size() * sizeof(float)));
+    NCCK(cudaMalloc(&d_f16, (size_t) kRows * kRbF16));
+    NCCK(cudaMalloc(&d_q8_direct, (size_t) kRows * kRbQ8));
+    NCCK(cudaMalloc(&d_tmp, (size_t) 4096u * kRbQ8));
+    NCCK(cudaMemcpy(d_src, h_src.data(), h_src.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    // 1. Store as f16
+    kv_store_kernel<<<dim3((unsigned) (kDim / 32), (unsigned) kRows, 1u), 32>>>(
+        d_f16, d_src, kDim, 1, 0, nullptr, nullptr, 0, kRows);
+    NCCK(cudaGetLastError());
+
+    // 2. Round-trip the stored f16 back to float32 on host and store directly as q8 on GPU
+    std::vector<uint16_t> h_f16((size_t) kRows * kDim);
+    NCCK(cudaMemcpy(h_f16.data(), d_f16, h_f16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    std::vector<float> h_f16_as_f32((size_t) kRows * kDim);
+    for (size_t i = 0; i < h_f16.size(); ++i) {
+        h_f16_as_f32[i] = nc::fp16_to_fp32(h_f16[i]);
+    }
+    NCCK(cudaMemcpy(d_src, h_f16_as_f32.data(), h_f16_as_f32.size() * sizeof(float), cudaMemcpyHostToDevice));
+    kv_store_kernel<<<dim3((unsigned) (kDim / 32), (unsigned) kRows, 1u), 32>>>(
+        d_q8_direct, d_src, kDim, 2, 0, nullptr, nullptr, 0, kRows);
+    NCCK(cudaGetLastError());
+
+    // 3. Convert d_f16 -> q8 IN PLACE using chunked ascending conversion (identical to convert_kv_st_f16_to_q8)
+    for (int r0 = 0; r0 < kRows; r0 += 4096) {
+        const int cnt = std::min(4096, kRows - r0);
+        const __half * src_h = reinterpret_cast<const __half *>(d_f16) + (size_t) r0 * kDim;
+        kv_convert_f16_to_q8_kernel<<<dim3((unsigned) (kDim / 32), (unsigned) cnt, 1u), 32>>>(
+            src_h, d_tmp, kDim, cnt);
+        NCCK(cudaGetLastError());
+        NCCK(cudaMemcpy(d_f16 + (size_t) r0 * kRbQ8, d_tmp, (size_t) cnt * kRbQ8, cudaMemcpyDeviceToDevice));
+    }
+    NCCK(cudaDeviceSynchronize());
+
+    // 4. Compare byte-for-byte
+    std::vector<uint8_t> h_direct((size_t) kRows * kRbQ8);
+    std::vector<uint8_t> h_conv((size_t) kRows * kRbQ8);
+    NCCK(cudaMemcpy(h_direct.data(), d_q8_direct, h_direct.size(), cudaMemcpyDeviceToHost));
+    NCCK(cudaMemcpy(h_conv.data(), d_f16, h_conv.size(), cudaMemcpyDeviceToHost));
+    cudaFree(d_src);
+    cudaFree(d_f16);
+    cudaFree(d_q8_direct);
+    cudaFree(d_tmp);
+
+    int bad = 0;
+    for (size_t i = 0; i < h_direct.size(); ++i) {
+        if (h_direct[i] != h_conv[i]) {
+            if (bad < 5) {
+                out << "gpu kv_convert_test: MISMATCH at byte " << i << " (direct=" << (int) h_direct[i]
+                    << " conv=" << (int) h_conv[i] << ")\n";
+            }
+            ++bad;
+        }
+    }
+    out << "gpu kv_convert_test: " << (bad == 0 ? "PASS" : "FAIL")
+        << " (" << kRows << " rows x " << kDim << ", " << h_direct.size() << " bytes, mismatches=" << bad << ")\n";
+    return bad;
 }
 
 }  // namespace nc
