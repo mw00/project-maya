@@ -34,19 +34,19 @@ struct CpuCaps {
 
 CpuCaps detect_caps() {
     CpuCaps c{};
-#if DS4_FITQ_X86 && (defined(__GNUC__) || defined(__clang__))
+#if DS4_FITQ_X86 && defined(_MSC_VER)
+    int r[4] = {};
+    __cpuidex(r, 7, 0);
+    c.avx2       = (r[1] & (1 << 5)) != 0;
+    c.avx512     = ((r[1] & (1 << 16)) && (r[1] & (1 << 30)) && (r[1] & (1 << 31)) && (r[1] & (1 << 17)));
+    c.avx512vnni = c.avx512 && ((r[2] & (1 << 11)) != 0);
+#elif DS4_FITQ_X86 && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
     c.avx2       = __builtin_cpu_supports("avx2") != 0;
     c.avx512     = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                     __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
                     __builtin_cpu_supports("f16c"));
     c.avx512vnni = c.avx512 && (__builtin_cpu_supports("avx512vnni") != 0);
-#elif DS4_FITQ_X86 && defined(_MSC_VER)
-    int r[4] = {};
-    __cpuidex(r, 7, 0);
-    c.avx2       = (r[1] & (1 << 5)) != 0;
-    c.avx512     = ((r[1] & (1 << 16)) && (r[1] & (1 << 30)) && (r[1] & (1 << 31)) && (r[1] & (1 << 17)));
-    c.avx512vnni = c.avx512 && ((r[2] & (1 << 11)) != 0);
 #endif
     return c;
 }
