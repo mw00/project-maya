@@ -10,6 +10,9 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#include <mma.h>
+#endif
 
 #if defined(MAYA_USE_SYCL)
 #define GGML_COMMON_DECL_CPP
@@ -932,6 +935,308 @@ __global__ void moe_down_slot_iq_grouped_wmma_kernel(const uint8_t * __restrict_
 #endif
 
 // ================================================================================================
+// 3b. CUDA sm_70+ FP16 WMMA Tensor Core Grouped Prefill Kernels
+// ================================================================================================
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+template <uint32_t TYPE, int TAB_WORDS>
+__global__ void moe_up_iq_grouped_cuda_wmma_kernel(const uint8_t * __restrict__ W,
+                                                   const uint8_t * const * __restrict__ table,
+                                                   uint64_t expert_stride, int n_in, int n_out, int k,
+                                                   const int32_t * __restrict__ uniq_eids,
+                                                   const int32_t * __restrict__ exp_off,
+                                                   const int32_t * __restrict__ sorted_pairs,
+                                                   const int32_t * __restrict__ d_n_uniq,
+                                                   const __half * __restrict__ x16,
+                                                   const float * __restrict__ x16_scale,
+                                                   __half * __restrict__ y_h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    __shared__ uint32_t s_tab[TAB_WORDS];
+    iq_load_tab<TYPE>(s_tab);
+
+    const int u = (int) blockIdx.y;
+    if (u >= *d_n_uniq) { return; }
+    const int row0 = (int) blockIdx.x * 64;
+    if (row0 >= n_out) { return; }
+
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+
+    __shared__ __half  sm_W[64 * 40];
+    __shared__ __half  sm_X[64 * 40];
+    __shared__ float   sm_C[8 * 256];
+    __shared__ int32_t s_pairs[64];
+    __shared__ int32_t s_toks[64];
+    __shared__ float   s_xsc[64];
+
+    const int tid   = (int) threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int w_row = warp & 3;
+    const int w_col = warp >> 2;
+    const int nb256 = n_in >> 8;
+    const int p0    = exp_off[u];
+    const int p1    = exp_off[u + 1];
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc0, fc1;
+
+    for (int c0 = p0; c0 < p1; c0 += 64) {
+        const int m = (p1 - c0 < 64) ? (p1 - c0) : 64;
+        if (tid < 64) {
+            if (tid < m) {
+                const int32_t pr = sorted_pairs[c0 + tid];
+                const int32_t tk = pr / k;
+                s_pairs[tid] = pr;
+                s_toks[tid]  = tk;
+                s_xsc[tid]   = x16_scale[tk];
+            } else {
+                s_pairs[tid] = 0; s_toks[tid] = 0; s_xsc[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+        wmma::fill_fragment(fc0, 0.0f);
+        wmma::fill_fragment(fc1, 0.0f);
+        const bool do0 = (w_col * 32 < m);
+        const bool do1 = (w_col * 32 + 16 < m);
+
+        for (int b = 0; b < nb256; ++b) {
+            for (int ib = 0; ib < 8; ++ib) {
+                // 256 threads decode 64 rows x 32 elems (8 elems per thread via iq_decode8)
+                {
+                    const int rr = tid >> 2;
+                    const int l  = tid & 3;
+                    const int gr = row0 + rr;
+                    __half *  wd = sm_W + rr * 40 + l * 8;
+                    if (gr < n_out) {
+                        const uint8_t * blk = exp_base + ((size_t) gr * (size_t) nb256 + (size_t) b) * (size_t) IqTraits<TYPE>::B;
+                        int32_t wlo = 0, whi = 0;
+                        float   db = 0.0f, min_v = 0.0f;
+                        iq_decode8<TYPE>(blk, s_tab, ib, l, wlo, whi, db, min_v);
+                        __half h[8];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            h[j]     = __float2half_rn(db * (float) (int8_t) ((wlo >> (8 * j)) & 0xff) - min_v);
+                            h[j + 4] = __float2half_rn(db * (float) (int8_t) ((whi >> (8 * j)) & 0xff) - min_v);
+                        }
+                        *reinterpret_cast<uint4 *>(wd) = *reinterpret_cast<const uint4 *>(h);
+                    } else {
+                        *reinterpret_cast<uint4 *>(wd) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+                // 256 threads load 64 tokens x 32 half (1 uint4/thread)
+                {
+                    const int tt = tid >> 2;
+                    const int c8 = (tid & 3) * 8;
+                    const size_t col_off = (size_t) (b * 8 + ib) * 32u + (size_t) c8;
+                    const uint4 xv = (tt < m)
+                        ? __ldg(reinterpret_cast<const uint4 *>(x16 + (size_t) s_toks[tt] * (size_t) n_in + col_off))
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4 *>(sm_X + tt * 40 + c8) = xv;
+                }
+                __syncthreads();
+                if (do0) {
+                    #pragma unroll
+                    for (int kk = 0; kk < 32; kk += 16) {
+                        wmma::load_matrix_sync(fa, sm_W + w_row * 16 * 40 + kk, 40);
+                        wmma::load_matrix_sync(fb0, sm_X + (w_col * 32 + 0) * 40 + kk, 40);
+                        wmma::mma_sync(fc0, fa, fb0, fc0);
+                        if (do1) {
+                            wmma::load_matrix_sync(fb1, sm_X + (w_col * 32 + 16) * 40 + kk, 40);
+                            wmma::mma_sync(fc1, fa, fb1, fc1);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        float * warp_C = sm_C + warp * 256;
+        if (do0) {
+            wmma::store_matrix_sync(warp_C, fc0, 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32) {
+                const int lr = e >> 4;
+                const int lc = w_col * 32 + (e & 15);
+                const int gr = row0 + w_row * 16 + lr;
+                if (gr < n_out && lc < m) {
+                    const float v = iq_clamped_relu2(warp_C[e] * s_xsc[lc]);
+                    y_h[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = __float2half_rn(v);
+                }
+            }
+            __syncwarp();
+        }
+        if (do1) {
+            wmma::store_matrix_sync(warp_C, fc1, 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32) {
+                const int lr = e >> 4;
+                const int lc = w_col * 32 + 16 + (e & 15);
+                const int gr = row0 + w_row * 16 + lr;
+                if (gr < n_out && lc < m) {
+                    const float v = iq_clamped_relu2(warp_C[e] * s_xsc[lc]);
+                    y_h[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = __float2half_rn(v);
+                }
+            }
+            __syncwarp();
+        }
+        if (c0 + 64 < p1) { __syncthreads(); }
+    }
+#else
+    (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out; (void) k;
+    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
+    (void) x16; (void) x16_scale; (void) y_h;
+#endif
+}
+
+template <uint32_t TYPE, int TAB_WORDS>
+__global__ void moe_down_slot_iq_grouped_cuda_wmma_kernel(const uint8_t * __restrict__ W,
+                                                          const uint8_t * const * __restrict__ table,
+                                                          uint64_t expert_stride, int n_in, int n_out,
+                                                          const int32_t * __restrict__ uniq_eids,
+                                                          const int32_t * __restrict__ exp_off,
+                                                          const int32_t * __restrict__ sorted_pairs,
+                                                          const int32_t * __restrict__ d_n_uniq,
+                                                          const float * __restrict__ wts,
+                                                          const __half * __restrict__ x_h,
+                                                          float * __restrict__ slot_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    __shared__ uint32_t s_tab[TAB_WORDS];
+    iq_load_tab<TYPE>(s_tab);
+
+    const int u = (int) blockIdx.y;
+    if (u >= *d_n_uniq) { return; }
+    const int row0 = (int) blockIdx.x * 64;
+    if (row0 >= n_out) { return; }
+
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+
+    __shared__ __half  sm_W[64 * 40];
+    __shared__ __half  sm_X[64 * 40];
+    __shared__ float   sm_C[8 * 256];
+    __shared__ int32_t s_pairs[64];
+    __shared__ float   s_wts[64];
+
+    const int tid   = (int) threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int w_row = warp & 3;
+    const int w_col = warp >> 2;
+    const int nb256 = n_in >> 8;
+    const int p0    = exp_off[u];
+    const int p1    = exp_off[u + 1];
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc0, fc1;
+
+    for (int c0 = p0; c0 < p1; c0 += 64) {
+        const int m = (p1 - c0 < 64) ? (p1 - c0) : 64;
+        if (tid < 64) {
+            if (tid < m) {
+                const int32_t pr = sorted_pairs[c0 + tid];
+                s_pairs[tid] = pr;
+                s_wts[tid]   = wts[pr];
+            } else {
+                s_pairs[tid] = 0; s_wts[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+        wmma::fill_fragment(fc0, 0.0f);
+        wmma::fill_fragment(fc1, 0.0f);
+        const bool do0 = (w_col * 32 < m);
+        const bool do1 = (w_col * 32 + 16 < m);
+
+        for (int b = 0; b < nb256; ++b) {
+            for (int ib = 0; ib < 8; ++ib) {
+                {
+                    const int rr = tid >> 2;
+                    const int l  = tid & 3;
+                    const int gr = row0 + rr;
+                    __half *  wd = sm_W + rr * 40 + l * 8;
+                    if (gr < n_out) {
+                        const uint8_t * blk = exp_base + ((size_t) gr * (size_t) nb256 + (size_t) b) * (size_t) IqTraits<TYPE>::B;
+                        int32_t wlo = 0, whi = 0;
+                        float   db = 0.0f, min_v = 0.0f;
+                        iq_decode8<TYPE>(blk, s_tab, ib, l, wlo, whi, db, min_v);
+                        __half h[8];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            h[j]     = __float2half_rn(db * (float) (int8_t) ((wlo >> (8 * j)) & 0xff) - min_v);
+                            h[j + 4] = __float2half_rn(db * (float) (int8_t) ((whi >> (8 * j)) & 0xff) - min_v);
+                        }
+                        *reinterpret_cast<uint4 *>(wd) = *reinterpret_cast<const uint4 *>(h);
+                    } else {
+                        *reinterpret_cast<uint4 *>(wd) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+                {
+                    const int tt = tid >> 2;
+                    const int c8 = (tid & 3) * 8;
+                    const size_t col_off = (size_t) (b * 8 + ib) * 32u + (size_t) c8;
+                    const uint4 xv = (tt < m)
+                        ? __ldg(reinterpret_cast<const uint4 *>(x_h + (size_t) s_pairs[tt] * (size_t) n_in + col_off))
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4 *>(sm_X + tt * 40 + c8) = xv;
+                }
+                __syncthreads();
+                if (do0) {
+                    #pragma unroll
+                    for (int kk = 0; kk < 32; kk += 16) {
+                        wmma::load_matrix_sync(fa, sm_W + w_row * 16 * 40 + kk, 40);
+                        wmma::load_matrix_sync(fb0, sm_X + (w_col * 32 + 0) * 40 + kk, 40);
+                        wmma::mma_sync(fc0, fa, fb0, fc0);
+                        if (do1) {
+                            wmma::load_matrix_sync(fb1, sm_X + (w_col * 32 + 16) * 40 + kk, 40);
+                            wmma::mma_sync(fc1, fa, fb1, fc1);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        float * warp_C = sm_C + warp * 256;
+        if (do0) {
+            wmma::store_matrix_sync(warp_C, fc0, 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32) {
+                const int lr = e >> 4;
+                const int lc = w_col * 32 + (e & 15);
+                const int gr = row0 + w_row * 16 + lr;
+                if (gr < n_out && lc < m) {
+                    slot_out[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = warp_C[e] * s_wts[lc];
+                }
+            }
+            __syncwarp();
+        }
+        if (do1) {
+            wmma::store_matrix_sync(warp_C, fc1, 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int e = lane; e < 256; e += 32) {
+                const int lr = e >> 4;
+                const int lc = w_col * 32 + 16 + (e & 15);
+                const int gr = row0 + w_row * 16 + lr;
+                if (gr < n_out && lc < m) {
+                    slot_out[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = warp_C[e] * s_wts[lc];
+                }
+            }
+            __syncwarp();
+        }
+        if (c0 + 64 < p1) { __syncthreads(); }
+    }
+#else
+    (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out;
+    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
+    (void) wts; (void) x_h; (void) slot_out;
+#endif
+}
+#endif
+
+// ================================================================================================
 // 4. Dequantize IQ / K-quant rows to FP16 (SYCL oneMKL / XMX prefill + dense Q6_K)
 // ================================================================================================
 
@@ -1240,6 +1545,36 @@ void launch_down_grouped_wmma_impl(const uint8_t * W, const uint8_t * const * ta
 }
 #endif
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+template <uint32_t TYPE, int TAB_WORDS>
+void launch_up_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                                      int n_in, int n_out, int k, int max_u,
+                                      const int32_t * uniq_eids, const int32_t * exp_off,
+                                      const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                      const __half * x16, const float * x16_scale,
+                                      __half * y_h, cudaStream_t st) {
+    const dim3 grid((unsigned) iq_grid_for(n_out, 64), (unsigned) max_u, 1u);
+    moe_up_iq_grouped_cuda_wmma_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
+        W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+        x16, x16_scale, y_h);
+    NC_IQ_CK(cudaGetLastError());
+}
+
+template <uint32_t TYPE, int TAB_WORDS>
+void launch_down_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                                        int n_in, int n_out, int max_u,
+                                        const int32_t * uniq_eids, const int32_t * exp_off,
+                                        const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                        const float * wts, const __half * x_h,
+                                        float * slot_out, cudaStream_t st) {
+    const dim3 grid((unsigned) iq_grid_for(n_out, 64), (unsigned) max_u, 1u);
+    moe_down_slot_iq_grouped_cuda_wmma_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
+        W, table, expert_stride, n_in, n_out, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+        wts, x_h, slot_out);
+    NC_IQ_CK(cudaGetLastError());
+}
+#endif
+
 template <uint32_t TYPE, int TAB_WORDS>
 void launch_dequant_f16_impl(const uint8_t * W, __half * dst, int row0, int n_rows, int n_in,
                              float w_scale, cudaStream_t st) {
@@ -1390,6 +1725,49 @@ void iq_gpu_launch_moe_down_grouped_wmma(uint32_t type, const uint8_t * W, const
 #endif
 }
 
+void iq_gpu_launch_moe_up_grouped_cuda_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                            uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                            const int32_t * uniq_eids, const int32_t * exp_off,
+                                            const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                            const void * x16, const float * x16_scale,
+                                            void * y_h, void * stream) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (max_u <= 0 || k <= 0 || n_out <= 0 || n_in <= 0) { return; }
+    if ((n_in & 255) != 0) { throw nc::error("nc_iq_gpu: n_in must be a multiple of 256 for CUDA WMMA IQ/K experts"); }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    NC_IQ_DISPATCH(type, launch_up_grouped_cuda_wmma_impl, W, table, expert_stride, n_in, n_out, k, max_u,
+                   uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                   reinterpret_cast<const __half *>(x16), x16_scale,
+                   reinterpret_cast<__half *>(y_h), st);
+#else
+    (void) type; (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out; (void) k; (void) max_u;
+    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
+    (void) x16; (void) x16_scale; (void) y_h; (void) stream;
+    throw nc::error("nc_iq_gpu: CUDA WMMA grouped IQ kernel called on non-CUDA backend");
+#endif
+}
+
+void iq_gpu_launch_moe_down_grouped_cuda_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                              uint64_t expert_stride, int n_in, int n_out, int max_u,
+                                              const int32_t * uniq_eids, const int32_t * exp_off,
+                                              const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                              const float * wts, const void * x_h,
+                                              float * slot_out, void * stream) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (max_u <= 0 || n_out <= 0 || n_in <= 0) { return; }
+    if ((n_in & 255) != 0) { throw nc::error("nc_iq_gpu: n_in must be a multiple of 256 for CUDA WMMA IQ/K experts"); }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    NC_IQ_DISPATCH(type, launch_down_grouped_cuda_wmma_impl, W, table, expert_stride, n_in, n_out, max_u,
+                   uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts,
+                   reinterpret_cast<const __half *>(x_h), slot_out, st);
+#else
+    (void) type; (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out; (void) max_u;
+    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
+    (void) wts; (void) x_h; (void) slot_out; (void) stream;
+    throw nc::error("nc_iq_gpu: CUDA WMMA grouped IQ kernel called on non-CUDA backend");
+#endif
+}
+
 void iq_gpu_dequant_to_f16(uint32_t type, const uint8_t * W, void * dst_f16,
                            int row0, int n_rows, int n_in, float w_scale, void * stream) {
     if (n_rows <= 0 || n_in <= 0) { return; }
@@ -1452,6 +1830,17 @@ bool iq_gpu_device_has_hip_wmma(int runtime_dev) {
     if (cudaGetDeviceProperties(&prop, runtime_dev) != cudaSuccess) { return false; }
     const std::string arch(prop.gcnArchName);
     return (arch.find("gfx11") != std::string::npos || arch.find("gfx12") != std::string::npos);
+#else
+    (void) runtime_dev;
+    return false;
+#endif
+}
+
+bool iq_gpu_device_has_cuda_wmma(int runtime_dev) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, runtime_dev) != cudaSuccess) { return false; }
+    return prop.major >= 7;
 #else
     (void) runtime_dev;
     return false;

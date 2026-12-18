@@ -352,7 +352,7 @@ struct DevBuf {
     DevBuf & operator=(const DevBuf &) = delete;
 };
 
-bool test_gpu_type(uint32_t type, bool has_wmma) {
+bool test_gpu_type(uint32_t type, bool has_hip_wmma, bool has_cuda_wmma) {
     const int n_exp = 6;
     const int k     = 3;
     const int L     = 256;
@@ -628,7 +628,7 @@ bool test_gpu_type(uint32_t type, bool has_wmma) {
         }
 
         // 3. HIP RDNA BF16 WMMA grouped prefill (when running on gfx11xx/gfx12xx)
-        if (has_wmma && nc::iq_gpu_wmma_supported(type) && T == 40) {
+        if (has_hip_wmma && nc::iq_gpu_wmma_supported(type) && T == 40) {
             std::vector<uint16_t> h_x_bf16((size_t) T * L);
             for (size_t i = 0; i < h_x.size(); ++i) { h_x_bf16[i] = f32_to_bf16(h_x[i]); }
             DevBuf d_x_bf16(h_x_bf16.size() * sizeof(uint16_t));
@@ -679,6 +679,73 @@ bool test_gpu_type(uint32_t type, bool has_wmma) {
             ErrStats st_d = compare_vecs(h_slot_w.data(), ref_sw.data(), h_slot_w.size());
             if (st_u.rms_rel > 1.5e-2f || st_d.rms_rel > 1.5e-2f) {
                 std::fprintf(stderr, "FAIL GPU HIP WMMA(%s): up_rms=%.5f dn_rms=%.5f\n",
+                             nc::type_name(type), st_u.rms_rel, st_d.rms_rel);
+                ok = false;
+            }
+        }
+
+        // 3b. CUDA sm_70+ FP16 WMMA grouped prefill
+        if (has_cuda_wmma && T == 40) {
+            std::vector<uint16_t> h_x16((size_t) T * L);
+            std::vector<float>    h_xsc(T, 1.0f);
+            for (int t = 0; t < T; ++t) {
+                float amax = 0.0f;
+                for (int i = 0; i < L; ++i) { amax = std::max(amax, std::fabs(h_x[(size_t) t * L + i])); }
+                const float sc = (amax > 1e-4f) ? (amax / 16.0f) : 1.0f;
+                h_xsc[t] = sc;
+                for (int i = 0; i < L; ++i) {
+                    h_x16[(size_t) t * L + i] = f32_to_f16(h_x[(size_t) t * L + i] / sc);
+                }
+            }
+            DevBuf d_x16(h_x16.size() * sizeof(uint16_t));
+            DevBuf d_xsc(h_xsc.size() * sizeof(float));
+            DevBuf d_yh((size_t) n_pairs * Fx * sizeof(uint16_t));
+            nc::iq_gpu_h2d(d_x16.ptr, h_x16.data(), h_x16.size() * sizeof(uint16_t));
+            nc::iq_gpu_h2d(d_xsc.ptr, h_xsc.data(), h_xsc.size() * sizeof(float));
+
+            nc::iq_gpu_launch_moe_up_grouped_cuda_wmma(type, (const uint8_t *) d_W_up.ptr, nullptr, up_es,
+                                                       L, Fx, k, n_exp,
+                                                       (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                                                       (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                                                       d_x16.ptr, (const float *) d_xsc.ptr,
+                                                       d_yh.ptr, nullptr);
+            nc::iq_gpu_launch_moe_down_grouped_cuda_wmma(type, (const uint8_t *) d_W_dn.ptr, nullptr, dn_es,
+                                                         Fx, L, n_exp,
+                                                         (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                                                         (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                                                         (const float *) d_wts.ptr, d_yh.ptr,
+                                                         (float *) d_slot.ptr, nullptr);
+            nc::iq_gpu_sync();
+
+            std::vector<uint16_t> h_yh((size_t) n_pairs * Fx);
+            std::vector<float>    h_yf((size_t) n_pairs * Fx);
+            std::vector<float>    h_slot_w((size_t) n_pairs * L);
+            nc::iq_gpu_d2h(h_yh.data(), d_yh.ptr, h_yh.size() * sizeof(uint16_t));
+            nc::iq_gpu_d2h(h_slot_w.data(), d_slot.ptr, h_slot_w.size() * sizeof(float));
+            for (size_t i = 0; i < h_yh.size(); ++i) { h_yf[i] = nc::fp16_to_f32(h_yh[i]); }
+
+            std::vector<float> ref_yw((size_t) n_pairs * Fx), ref_sw((size_t) n_pairs * L);
+            for (int p = 0; p < n_pairs; ++p) {
+                const int   t  = p / k;
+                const int   e  = h_ids[p];
+                const float wt = h_wts[p];
+                for (int r = 0; r < Fx; ++r) {
+                    const float * wr = ref_W_up.data() + (size_t) (e * Fx + r) * L;
+                    double acc = 0.0;
+                    for (int i = 0; i < L; ++i) { acc += (double) wr[i] * (double) h_x[(size_t) t * L + i]; }
+                    ref_yw[(size_t) p * Fx + r] = clamped_relu2((float) acc);
+                }
+                for (int r = 0; r < L; ++r) {
+                    const float * wr = ref_W_dn.data() + (size_t) (e * L + r) * Fx;
+                    double acc = 0.0;
+                    for (int i = 0; i < Fx; ++i) { acc += (double) wr[i] * (double) h_yf[(size_t) p * Fx + i]; }
+                    ref_sw[(size_t) p * L + r] = wt * (float) acc;
+                }
+            }
+            ErrStats st_u = compare_vecs(h_yf.data(), ref_yw.data(), h_yf.size());
+            ErrStats st_d = compare_vecs(h_slot_w.data(), ref_sw.data(), h_slot_w.size());
+            if (st_u.rms_rel > 5e-3f || st_d.rms_rel > 5e-3f) {
+                std::fprintf(stderr, "FAIL GPU CUDA WMMA(%s): up_rms=%.5f dn_rms=%.5f\n",
                              nc::type_name(type), st_u.rms_rel, st_d.rms_rel);
                 ok = false;
             }
@@ -814,12 +881,14 @@ bool run_gpu_tests(int dev) {
         return false;
     }
     nc::iq_gpu_set_device(dev);
-    const bool has_wmma = nc::iq_gpu_device_has_hip_wmma(dev);
-    std::printf("GPU IQ tests on device %d/%d (HIP WMMA=%s)\n", dev, n_dev, has_wmma ? "yes" : "no");
+    const bool has_hip_wmma  = nc::iq_gpu_device_has_hip_wmma(dev);
+    const bool has_cuda_wmma = nc::iq_gpu_device_has_cuda_wmma(dev);
+    std::printf("GPU IQ tests on device %d/%d (HIP WMMA=%s, CUDA WMMA=%s)\n",
+                dev, n_dev, has_hip_wmma ? "yes" : "no", has_cuda_wmma ? "yes" : "no");
 
     bool all_ok = true;
     for (uint32_t t : kAllIqTypes) {
-        const bool ok = test_gpu_type(t, has_wmma);
+        const bool ok = test_gpu_type(t, has_hip_wmma, has_cuda_wmma);
         std::printf("  %-8s : %s\n", nc::type_name(t), ok ? "PASS" : "FAIL");
         all_ok &= ok;
     }

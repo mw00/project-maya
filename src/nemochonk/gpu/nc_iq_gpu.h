@@ -68,6 +68,21 @@ void iq_gpu_launch_moe_down_grouped_wmma(uint32_t type, const uint8_t * W, const
                                          const float * wts, const short * x_bf16,
                                          float * slot_out, void * stream);
 
+// CUDA sm_70+ FP16 WMMA Tensor Core grouped MoE up / down projections (x16 / y_h are __half device pointers).
+void iq_gpu_launch_moe_up_grouped_cuda_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                            uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                            const int32_t * uniq_eids, const int32_t * exp_off,
+                                            const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                            const void * x16, const float * x16_scale,
+                                            void * y_h, void * stream);
+
+void iq_gpu_launch_moe_down_grouped_cuda_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                              uint64_t expert_stride, int n_in, int n_out, int max_u,
+                                              const int32_t * uniq_eids, const int32_t * exp_off,
+                                              const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                              const float * wts, const void * x_h,
+                                              float * slot_out, void * stream);
+
 // Dequantize [n_out, n_in] IQ/K-quant matrix rows [row0 .. row0 + n_rows) into FP16 dst [n_rows, n_in],
 // multiplied by `w_scale` (for SYCL oneMKL / XMX GEMM and dense Q6_K prefill).
 // dst is a device pointer to `__half` (uint16_t storage).
@@ -95,6 +110,9 @@ void iq_gpu_group_pairs(const int32_t * ids, int n_pairs, int n_exp,
 
 // True if this GPU device supports HIP BF16 WMMA (gfx11xx / gfx12xx on HIP, false elsewhere).
 bool iq_gpu_device_has_hip_wmma(int runtime_dev);
+
+// True if this GPU device supports CUDA FP16 WMMA (sm_70+ on CUDA, false elsewhere).
+bool iq_gpu_device_has_cuda_wmma(int runtime_dev);
 
 // Backend-agnostic GPU memory/sync helpers for standalone unit tests (CUDA / HIP / SYCL).
 int    iq_gpu_device_count();
