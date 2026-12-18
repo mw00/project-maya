@@ -514,7 +514,8 @@ struct Server {
             if (mtp_auto && !mtp && model.pool_holds_all()) {
                 mtp = true;
                 mtp_len = std::make_unique<DraftLength>(mtp_draft_cap());
-                std::fprintf(stderr, "maya-metal: every expert has a slot now: MTP drafting is on\n");
+                if (!model.has_dflash())   // (a loaded DFlash2 drafter drafts in MTP's place)
+                    std::fprintf(stderr, "INFO drafting: the MTP block - every expert has a slot now\n");
             }
         }
         std::string pe;   // this machine's expert usage, for the next start (after DONE: nobody waits on it)
@@ -558,6 +559,19 @@ int serve(GlmMetal& model, const std::vector<std::string>& args) {
         std::printf("NOTE MTP drafting is off (the experts stream from the SSD); MAYA_GLM_NO_MTP=1 frees the NextN "
                     "block's memory for the expert pool\n");
     if (s.mtp) s.mtp_len = std::make_unique<DraftLength>(mtp_draft_cap());
+    // the drafting a request gets (spec=1 turns it off for that request), as the other engines' logs say it: --bench's
+    // layout line and setup field read "drafting: <choice> - <why>" (tools/maya_bench.py, DRAFT_LINE)
+    if (model.has_dflash())
+        std::fprintf(stderr, "INFO drafting: the DFlash2 drafter - its file is loaded\n");
+    else if (s.mtp)
+        std::fprintf(stderr, "INFO drafting: the MTP block - %s\n",
+                     md && *md ? "MAYA_GLM_MTP_DECODE=1" : "every expert is resident");
+    else
+        std::fprintf(stderr, "INFO drafting: no drafting - %s\n",
+                     !model.has_mtp() ? "the file has no MTP block"
+                     : no_mtp         ? "MAYA_GLM_NO_MTP or MAYA_GLM_NO_SPEC is set"
+                     : md && *md      ? "MAYA_GLM_MTP_DECODE=0"
+                                      : "the experts stream from the SSD");
     const auto& st = model.stats();
     std::printf("INFO engine=%s context=%lld logit_bias=1 kv_ctx=%lld kv_gb=%.3f vram_gb=%.1f vram_slots=%zu\n",
                 MAYA_VERSION, (long long) model.max_context(), (long long) model.max_context(), st.state_bytes / 1e9,
