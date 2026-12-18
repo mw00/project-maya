@@ -32,6 +32,7 @@
 #include "hy4_plan.hpp"
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
+#include "hy4_rows.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_chats.hpp"
 #include "hy4_chats_probe.hpp"
@@ -11356,14 +11357,18 @@ struct Model::Impl {
     // ------------------------------------------------------------ the DFly2 drafter
     // A trunk layer's picks kept for the drafter (slot i; gp.keys / gp.knk hold the window's): a token window's rows, a
     // prompt chunk's last row
-    bool dfly_snap(int i, Gpu& gp, int T, int64_t p0, std::string& err) {
+    // (a window of several requests: the T rows from `first` on are chat's, at p0; -1: the bound one's.  The layers the
+    //  drafter reads are on the head's GPU, else it is not loaded, and never in HY4_PP's first stage, else that is off: this
+    //  is the thread that also binds stage 1's chats, so none is exchanged between snap_of and the writes)
+    bool dfly_snap(int i, Gpu& gp, int T, int64_t p0, std::string& err, int chat = -1, int first = 0) {
         const size_t maxk = (size_t) g.ix_top_k + g.ix_kpool;
-        int *sk = df.snap + (size_t) i * W * maxk, *sn = df.snap_nk + (size_t) i * W;
-        const int r0 = T <= W ? 0 : T - 1, nr = T <= W ? T : 1;
+        const SnapRef to = snap_of(chat);
+        int *sk = to.snap + (size_t) i * W * maxk, *sn = to.nk + (size_t) i * W;
+        const int last = T <= W ? 0 : T - 1, nr = T <= W ? T : 1, r0 = first + last;
         CK(cudaMemcpyAsync(sk, gp.keys + (size_t) r0 * maxk, sizeof(int) * nr * maxk, cudaMemcpyDeviceToDevice, gp.s));
         CK(cudaMemcpyAsync(sn, gp.knk + r0, sizeof(int) * nr, cudaMemcpyDeviceToDevice, gp.s));
-        df.snap_p0 = p0 + r0;
-        df.snap_T = nr;
+        to.p0 = p0 + last;
+        to.T = nr;
         return true;
     }
     bool dfly_load(std::string& err) {
@@ -11665,7 +11670,9 @@ struct Model::Impl {
         conf.clear();
         if (!df.on || n <= 0 || pos < 1) return true;
         n = std::min(n, W - 1);
-        if (pos + n >= ctx_bound()) n = (int) std::max<int64_t>(0, ctx_bound() - pos - 1);
+        // (the context of the chat whose state the drafter reads: stage 1's, whichever thread calls)
+        const int64_t ctx = chat_ctx(chats.bound[1]);
+        if (pos + n >= ctx) n = (int) std::max<int64_t>(0, ctx - pos - 1);
         const int64_t row = pos - 1 - df.snap_p0;
         if (n <= 0 || df.snap_p0 < 0 || row < 0 || row >= df.snap_T) return true;   // (no picks of pos - 1: no drafts)
         if (tok < 0 || tok >= g.n_vocab) {
@@ -12798,15 +12805,22 @@ struct Model::Impl {
     // row's final state (hc_head, output_norm) - kept in the ring by position, the MTP block's input a position later -
     // then the wanted rows' logits, and the MTP block over the chunk (its own caches).  Queued, not waited for.
     // (HY4_PP: x_in - a pipelined chunk's final state in pp.hx, stage 1's copy of it; null: hg.x, as before)
+    // (rows: a window of several requests - each one's states into its own ring; null: the bound chat's window, as before)
     bool head_tail(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err,
-                   const float* x_in = nullptr, bool skip_d2h = false) {
+                   const float* x_in = nullptr, bool skip_d2h = false, const Rows* rows = nullptr) {
         const int E = g.n_embd, hc = g.hc;
         Gpu& hg = G[(size_t) head_gpu];
+        if (rows && M.mtp) {   // (its pass below takes the window for one sequence, and it has one cache)
+            err = "several requests in one window do not run with the MTP block";
+            return false;
+        }
         k::hc_head(x_in ? x_in : hg.x, T, hc, E, hh_fn, hh_scale, hh_base, g.eps, g.hc_eps, hg.hcur, hg.s, hc_el());
         dbg("hc_head", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         k::rmsnorm(hg.hcur, E, T, E, out_norm, g.eps, hg.hcur, E, hg.s);
         dbg("result_norm", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
-        k::store_rows(hg.hcur, T, E, hring, hring_n, hg.pos, hg.s);
+        if (rows)
+            for (int i = 0; i < rows->n; ++i) hring_store(hg, rows->seg[i].rows, rows->seg[i].place, rows->seg[i].first);
+        else k::store_rows(hg.hcur, T, E, hring, hring_n, hg.pos, hg.s);
         if (want > 0 && head_tp) {   // (its rows of the head: the members' beside it - member_head)
             const int r0 = tp * head_rows, nr = g.n_vocab - r0;
             if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, (size_t) nr)) {
@@ -12871,6 +12885,7 @@ struct Model::Impl {
 
 #include "hy4_chats_state.inc"
 #include "hy4_chats_run.inc"
+#include "hy4_rows_draft.inc"
 #include "hy4_chats_steps.inc"
 
     // ------------------------------------------------------------ HY4_PP: pipelined prompt chunks
