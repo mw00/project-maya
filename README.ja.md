@@ -28,8 +28,8 @@
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>Project Maya は無料です。お使いの PC で快適に動くなら、スポンサーになっていただくと、テスト用ハードウェアと開発の費用になります。</sub></p>
 
-この規模のモデルは、普通ならデータセンターが必要です。Maya は、すでにお持ちのハードウェアでその 7 つを動かします。
-**GLM-5.3**、**GLM-5.3-Flash**、**DeepSeek-V4.1-Flash-1214** と **-1017**、**MiniMax-M3.1-Flash**、**Hy4-Flash**、**Ling-3.2-air**、**Inkling 2 Small**、そしてより小さな **Qwen4-35B-A3B** と **Inkling 2 Mini** です。モデルごとに専用のエンジンがあります。会話でよく使われるエキスパートを
+この規模のモデルは、普通ならデータセンターが必要です。Maya は、すでにお持ちのハードウェアでその 8 つを動かします。
+**GLM-5.3**、**GLM-5.3-Flash**、**DeepSeek-V4.1-Flash-1214** と **-1017**、**MiniMax-M3.1-Flash**、**Hy4-Flash**、**Ling-3.2-air**、**Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)**、**Inkling 2 Small**、そしてより小さな **Qwen4-35B-A3B** と **Inkling 2 Mini** です。モデルごとに専用のエンジンがあります。会話でよく使われるエキスパートを
 GPU に、次に使われるものを RAM に、残りを NVMe SSD に置き、チャットの進行に合わせて入れ替えます。GPU、CPU、RAM、SSD を測定して自動でチューニングします。
 データがお使いのマシンの外に出ることはありません。
 
@@ -81,9 +81,9 @@ Maya の量子化はすべて、モデル名のあとに階層 (XS、S、M、L�
 | **[Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)**<br><sub>Thinking Machines · Apache 2.0 · 594 B、アクティブ ~17 B · 最大 1M コンテキスト · 画像対応 · NVIDIA、Linux 上の AMD</sub> | [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small` | 150 GB | RAM + VRAM が合計約 150 GB の PC: 12 GB 以上のカード 1 枚以上 (Linux では最大 8 枚) (VRAM に収まらないエキスパートは RAM)、または 192 GB の Ryzen AI Max。モデル自身の MTP ドラフター |
 | | [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small-iq1_s-mix` | 129.7 GB | RAM + VRAM が合計約 130 GB の PC (150 GB のファイルが収まらない場合はセットアップがこちらを選択)。同じドラフターと画像対応 |
 | **[Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air)**<br><sub>inclusionAI · MIT · 128 B · 1 層 512 エキスパート、1 トークン 8 個 · 最大 262,144 コンテキスト · 画像対応 · NVIDIA (Linux と Windows)、Linux 上の AMD</sub> | [Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF) · `ling-3.2-air-maya-s`<br>Maya-M · `ling-3.2-air-maya-m`<br>Maya-L · `ling-3.2-air-maya-l` | 36.9 GB<br>46.0 GB<br>59.2 GB | VRAM + RAM にファイルが収まる PC (セットアップは収まる最大のサイズを選びます。VRAM に収まらない分は CPU で計算); 思考のオン/オフ、ツール呼び出し、モデル自身の MTP ブロックによるドラフト |
-| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B、アクティブ 7 B · 最大 1M コンテキスト · 画像対応 · NVIDIA、AMD、Intel Arc (Windows & Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-l` (ロスレス) | 60.0 GB (+ 3.3 GB 画像) | 32 GB GPU 2〜3 枚 (TP=2/3)、96〜192 GB の Strix/Gorgon Halo、Halo + 単体 Radeon、24 GB Radeon + RAM、または Intel Arc (12 GB + RAM/SSD); 内蔵 MTP ドラフター、オンデマンド画像対応 |
-| | [Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-m` (IQ3_S) | 45.9 GB (+ 3.3 GB 画像) | Maya-L が収まらない PC 向け (RAM + VRAM 約 56〜64 GB、24〜32 GB GPU 2 枚、または 64〜96 GB APU; 収まる場合は Maya-L がデフォルト; Maya-L 比 KL 0.0197); 同じ内蔵 MTP ドラフターと画像対応 |
-| | [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-s` (IQ2_M) | 38.6 GB (+ 3.3 GB 画像) | Maya-L と Maya-M が収まらない PC 向けの単一ファイル版 (RAM + VRAM 約 48〜56 GB; 収まる場合は Maya-L がデフォルト; Maya-L 比 KL 0.0444); 同じ内蔵 MTP ドラフター・画像・オプトイン拒否アブレーション対応 |
+| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B、アクティブ 7 B · 最大 1M コンテキスト · 画像対応 · NVIDIA、AMD、Intel Arc (Windows & Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-l` (ロスレス) | 60.0 GB (+ 3.3 GB 画像) | 元の重みそのまま; 32 GB GPU 2〜3 枚 (TP=2/3)、96〜192 GB の Strix/Gorgon Halo、Halo + 単体 Radeon、24 GB Radeon + RAM、または Intel Arc (12 GB + RAM/SSD); 内蔵 MTP ドラフター、オンデマンド画像、オプトイン拒否アブレーション対応 |
+| | [Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-m` (IQ3_S) | 45.9 GB (+ 3.3 GB 画像) | RAM + VRAM 約 56〜64 GB、24〜32 GB GPU 2 枚、または 64〜96 GB APU の PC 向け (収まる場合は Maya-L がデフォルト; Maya-L 比 KL 0.0197); 同じ内蔵 MTP ドラフター、画像、オプトイン拒否アブレーション対応 |
+| | [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-s` (IQ2_M) | 38.6 GB (+ 3.3 GB 画像) | RAM + VRAM 約 48〜56 GB の PC 向けの単一ファイル版 (収まる場合は Maya-L がデフォルト; Maya-L 比 KL 0.0444); 同じ内蔵 MTP ドラフター、画像、オプトイン拒否アブレーション対応 |
 
 **どのモデルがあなたの PC に合う?** 各モデルの推奨メモリ (VRAM と RAM の合計) は [docs/MEMORY.md](docs/MEMORY.md) を見てください。
 
@@ -98,6 +98,7 @@ Maya の量子化は、各モデルの公開された重みから作られ、元
 - **MiniMax M3.1 · Maya-S** は 87.6% です (カテゴリ平均)。
 - **Hy4-Flash · Maya 量子化** は 88.5% (Maya-XS) から 96.6% (Maya-L)、KL ダイバージェンスは 0.16 から 0.012 です。Tencent 自身の GGUF との比較グラフは[モデルカード](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)にあります。
 - **Ling-3.2-air · Maya 量子化** は 88.1% (Maya-S)、91.1% (Maya-M)、93.8% (Maya-L) です。
+- **Mistral 5 Nano · Maya 量子化:** Maya-L は公開された元の重みをそのまま保持します。ホールドアウトテキストでの Maya-L との近さ (KL ダイバージェンス、低いほど近い) は Maya-M が 0.0197、Maya-S が 0.0444 です。詳細は[モデルカード](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)にあります。
 
 各モデルの詳細は [Hugging Face](https://huggingface.co/peasantsmith) のモデルカードにあります。
 
@@ -291,6 +292,35 @@ Maya の量子化は、各モデルの公開された重みから作られ、元
 
 </details>
 
+<details><summary><b>Mistral 5 Nano の速度ベンチマーク</b></summary>
+
+| マシン | モデル | デコード (回答の書き出し) | プリフィル (プロンプトの読み込み) | リリース | 報告者 |
+| --- | --- | ---: | ---: | --- | --- |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **147.2 tokens/s** (106.1 plain) | 1,357 tokens/s (1,471 at 2K) | v1.2.26 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **144.4 tokens/s** (109.1 plain) | 1,363 tokens/s (1,472 at 2K) | v1.2.26 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **140.3 tokens/s** (108.2 plain) | 1,347 tokens/s (1,329 at 2K) | v1.2.24 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-S, MTP | **105.6 tokens/s** (78.2 plain) | 1,845 tokens/s (1,858 at 2K) | v1.2.26 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-L, MTP | **101.2 tokens/s** (79.5 plain) | **3,233 tokens/s** (3,672 at 2K) | v1.2.24 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-M, MTP | **100.2 tokens/s** (78.3 plain) | 1,302 tokens/s (1,311 at 2K) | v1.2.25 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-S, MTP | **91.4 tokens/s** (57.3 plain) | 1,329 tokens/s (1,432 at 2K) | v1.2.26 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **91.2 tokens/s** (64.7 plain) | 1,398 tokens/s (1,521 at 2K) | v1.2.24 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **90.8 tokens/s** (69.9 plain) | 1,284 tokens/s (1,404 at 2K) | v1.2.26 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **88.9 tokens/s** (68.5 plain) | 1,281 tokens/s (1,402 at 2K) | v1.2.26 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-L, MTP | **84.1 tokens/s** (57.2 plain) | 1,816 tokens/s (1,899 at 2K) | v1.2.24 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-M, MTP | 71.0 tokens/s (54.1 plain) | 1,170 tokens/s (1,211 at 2K) | v1.2.25 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | 60.7 tokens/s (45.0 plain) | 913 tokens/s (1,053 at 2K) | v1.2.26 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | 54.0 tokens/s (43.1 plain) | 809 tokens/s (797 at 2K) | v1.2.26 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-M, MTP | 44.6 tokens/s (30.6 plain) | 618 tokens/s (624 at 2K) | v1.2.25 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-S, MTP | 44.3 tokens/s (30.2 plain) | 782 tokens/s (807 at 2K) | v1.2.26 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L | 41.4 tokens/s (plain) | 898 tokens/s (978 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | Maya-L, MTP | 31.6 tokens/s (28.6 plain) | 309 tokens/s (310 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, WSL2 (56 GB memory, ext4) | Maya-L, MTP | 31.3 tokens/s (28.1 plain) | 392 tokens/s (2K) | v1.2.27 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-L, MTP | 30.9 tokens/s (22.4 plain) | 1,400 tokens/s (1,449 at 2K) | v1.2.24 | maintainer |
+
+内蔵 MTP ドラフトはデフォルトで有効です (plain はドラフト無効時の数値)。単一 GPU 構成 (RX 7900 XTX、1x V100、Intel Arc) では、VRAM に収まらないエキスパートは RAM から実行されます。
+
+</details>
+
 1 トークンはおよそ単語の ¾ です。会話が長くなっても速度は保たれます。起動直後の最初の回答は、使うものでキャッシュが埋まるまで最も遅くなります。
 
 ## <a name="using-it"></a>使い方
@@ -329,7 +359,7 @@ Maya の量子化は、各モデルの公開された重みから作られ、元
 - **Windows:** `./setup.sh` の代わりに `START-MAYA.bat` - [docs/WINDOWS.md](docs/WINDOWS.md) を参照。
 - **AMD:** [docs/AMD_MAYA.md](docs/AMD_MAYA.md)。
 - **Apple Silicon の Mac (実験的、GLM-5.3-Flash のみ):** `./maya.sh --backend metal` (Mac では `./maya.sh` が自動で Metal を選びます) - [docs/METAL.md](docs/METAL.md) を参照。GitHub の Mac 上でビルドとユニットテストを行っていますが、実際のモデルでの動作確認はまだです (Mac を持っていないため)。お試しいただけたら、結果を issue で教えてください。
-- **Intel Arc(プレビュー):** 単体の Arc カード(A シリーズまたは B シリーズ、VRAM 8 GB 以上)で Inkling 2 Mini と Qwen4-35B-A3B が動きます。GLM-5.3-Flash · Maya-XS、Hy4-Flash · Maya-XS、DeepSeek V4.1 1214 · Maya-XS (`--model deepseek-1214-maya-xs`) は実験的対応です。Windows、または WSL2 経由の Linux で、`START-MAYA.bat` / `./setup.sh` が自動で選びます(`--backend intel`)。Intel の oneAPI DPC++/C++ コンパイラが必要です。内蔵 Intel グラフィックスは非対応です。詳しくは [CHANGELOG.md](CHANGELOG.md) の v1.1.90、v1.1.93、v1.1.94、v1.2.1 を参照してください。Intel での DeepSeek (v1.2.17 から): Maya 独自のエンジンで 1214 の Maya-XS GGUF が Windows と WSL2 で動きます。1 枚の Arc B580 で検証済みで、両方で同じ greedy の回答を確認しました。その他の DeepSeek ファイルは今のところ NVIDIA または AMD の GPU が必要です - [docs/INTEL_ARC.md](docs/INTEL_ARC.md) を参照してください。
+- **Intel Arc(プレビュー):** 単体の Arc カード(A シリーズまたは B シリーズ、VRAM 8 GB 以上)で Inkling 2 Mini、Qwen4-35B-A3B、Mistral 5 Nano が動きます。GLM-5.3-Flash · Maya-XS、Hy4-Flash · Maya-XS、DeepSeek V4.1 1214 · Maya-XS (`--model deepseek-1214-maya-xs`) は実験的対応です。Windows、または WSL2 経由の Linux で、`START-MAYA.bat` / `./setup.sh` が自動で選びます(`--backend intel`)。Intel の oneAPI DPC++/C++ コンパイラが必要です。内蔵 Intel グラフィックスは非対応です。詳しくは [CHANGELOG.md](CHANGELOG.md) の v1.1.90、v1.1.93、v1.1.94、v1.2.1 を参照してください。Intel での DeepSeek (v1.2.17 から): Maya 独自のエンジンで 1214 の Maya-XS GGUF が Windows と WSL2 で動きます。1 枚の Arc B580 で検証済みで、両方で同じ greedy の回答を確認しました。その他の DeepSeek ファイルは今のところ NVIDIA または AMD の GPU が必要です - [docs/INTEL_ARC.md](docs/INTEL_ARC.md) を参照してください。
 - **更新:** ページの **Settings › About and updates**、または `git pull` のあと `./setup.sh`。モデルは再ダウンロードされません。
 - **別の方法でダウンロードしたモデルファイル** (ダウンロードマネージャー、別の PC、Hugging Face キャッシュ): `./maya.sh --import-model FOLDER` が、FOLDER の中から Maya のファイルをサイズとチェックサムで見つけ (名前は問いません)、所定の場所に移動します (FOLDER が別のドライブにあるときは `--copy`。元のファイルは残ります)。一致しないファイルには触れません。
 - **すべてのオプション** (GPU、コンテキスト、すでにお持ちのモデルフォルダ、リモートアクセスなど): [docs/SETUP.md](docs/SETUP.md)。
@@ -368,7 +398,7 @@ Project Maya は無料のオープンソースです。すべてのリリース�
 - **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp) をベースにしています** (MIT License、Copyright (c) 2023-2026 The ggml authors): 量子化フォーマット、CPU のドット積、プロンプト処理の MMQ カーネルは、固定したコミットからビルドされています (`third_party/ggml/LICENSE`)。
 - **[Strata](https://github.com/Niko1221/Strata) を出発点としています** (MIT License、Copyright (c) 2026 Niko1221 and the Strata contributors)。
 - **EXL3 サポート**は [exllamav3](https://github.com/turboderp-org/exllamav3) のフォーマット、コードブック、CPU エキスパートカーネル、タイルのテンソルコアデコードに準拠しています (MIT License、Copyright (c) 2025 Turboderp; `third_party/exllamav3/LICENSE`)。**DFlash2 ドラフターのフォワード**は [beellama.cpp](https://github.com/Anbeeld/beellama.cpp) のものに準拠しています (MIT License、Copyright (c) 2023-2026 The ggml authors、Anbeeld; `third_party/beellama.cpp/LICENSE`)。
-- モデル: [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) は zai-org 製 (MIT); Maya の量子化と画像エンコーダーのファイルは zai-org の公開された重みから作られ、そのライセンスを引き継ぎます。[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) は DeepSeek 製 (MIT); Maya の量子化、その n-gram テーブル、ドラフター、ビジョンタワーは DeepSeek の公開された重みから作られ、そのライセンスを引き継ぎます; その他の 1214 の GGUF オプションは [unsloth のもの](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) です。[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) は DeepSeek 製 (MIT); Maya の量子化、Engram テーブル、ドラフターは DeepSeek の公開された重みから作られ、そのライセンスを引き継ぎます; ビジョンタワーは DeepSeek のチェックポイント由来で、GGUF オプションは [unsloth の GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)、EXL3 オプションは turboderp のもの ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) と LibertAIDAI のもの ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw)、[3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw)) です。オプションの DFlash2 ドラフター ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)、Anbeeld 製) は CC BY-NC-ND 4.0 で、非商用利用のみ、選んだときにだけダウンロードされます。
+- モデル: [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) は zai-org 製 (MIT); Maya の量子化と画像エンコーダーのファイルは zai-org の公開された重みから作られ、そのライセンスを引き継ぎます。[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) は Mistral AI 製 (Mistral 5 Ecosystem Open-Weight License); Maya の量子化と画像ファイルは Mistral AI の公開された重みから作られ、そのライセンスを引き継ぎます。[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) は DeepSeek 製 (MIT); Maya の量子化、その n-gram テーブル、ドラフター、ビジョンタワーは DeepSeek の公開された重みから作られ、そのライセンスを引き継ぎます; その他の 1214 の GGUF オプションは [unsloth のもの](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) です。[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) は DeepSeek 製 (MIT); Maya の量子化、Engram テーブル、ドラフターは DeepSeek の公開された重みから作られ、そのライセンスを引き継ぎます; ビジョンタワーは DeepSeek のチェックポイント由来で、GGUF オプションは [unsloth の GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)、EXL3 オプションは turboderp のもの ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) と LibertAIDAI のもの ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw)、[3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw)) です。オプションの DFlash2 ドラフター ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)、Anbeeld 製) は CC BY-NC-ND 4.0 で、非商用利用のみ、選んだときにだけダウンロードされます。
 - ダッシュボードのフォント: Outfit (SIL Open Font License 1.1、`serve/web/fonts/OFL.txt`); アイコン: [Lucide](https://lucide.dev) (ISC License、`serve/web/LICENSE.lucide.txt`); UI ライブラリ: [Preact](https://preactjs.com) (MIT License) と [htm](https://github.com/developit/htm) (Apache License 2.0)。いずれも告知付きで `serve/web/preact.js` に同梱されています。
 - Maya は [MIT License](LICENSE) のオープンソースです。[LICENSE](LICENSE) と `third_party/` の告知は、すべてのコピーに付属します。
 

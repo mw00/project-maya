@@ -28,8 +28,8 @@
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>Project Maya 是免费的。如果它在你的电脑上运行良好，欢迎赞助，用于购买测试硬件和支持开发。</sub></p>
 
-这么大的模型通常需要数据中心。Maya 让你用手头现有的硬件运行其中七个：
-**GLM-5.3**、**GLM-5.3-Flash**、**DeepSeek-V4.1-Flash-1214** 和 **-1017**、**MiniMax-M3.1-Flash**、**Hy4-Flash**、**Ling-3.2-air** 和 **Inkling 2 Small**，以及更小的 **Qwen4-35B-A3B** 和 **Inkling 2 Mini**。每个模型都有专门为它打造的引擎。引擎把你的对话最常用的专家 (experts) 放在 GPU 上，接下来会用到的放在内存里，其余的放在 NVMe 固态硬盘上，并随着聊天不断调整。它会测量你的 GPU、CPU、内存和固态硬盘并自动调优。数据不会离开你的机器。
+这么大的模型通常需要数据中心。Maya 让你用手头现有的硬件运行其中八个：
+**GLM-5.3**、**GLM-5.3-Flash**、**DeepSeek-V4.1-Flash-1214** 和 **-1017**、**MiniMax-M3.1-Flash**、**Hy4-Flash**、**Ling-3.2-air**、**Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** 和 **Inkling 2 Small**，以及更小的 **Qwen4-35B-A3B** 和 **Inkling 2 Mini**。每个模型都有专门为它打造的引擎。引擎把你的对话最常用的专家 (experts) 放在 GPU 上，接下来会用到的放在内存里，其余的放在 NVMe 固态硬盘上，并随着聊天不断调整。它会测量你的 GPU、CPU、内存和固态硬盘并自动调优。数据不会离开你的机器。
 
 - **快：** 两块 RTX 5090 加一块 RTX 4090 最高 149 tokens/s，两块 H100 为 124，四块 RTX 4090 为 118，一块 RTX PRO 6000 为 81，单块 RTX 5090 也能达到 30 以上。[真实用户的实测数据](#how-fast-is-it)。
 - **接近原版：** Maya 自己的 GLM-5.3-Flash 量化版本保留了 FP8 模型零样本准确率的 97.7-99.2%；DeepSeek V4.1 (1017) · Maya-S 与原版选择相同下一个 token 的概率为 92.6%，MiniMax M3.1 · Maya-S 为 87.6% (各类别平均值)。
@@ -79,9 +79,9 @@ git clone https://github.com/mw00/project-maya.git && cd project-maya
 | **[Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)**<br><sub>Thinking Machines · Apache 2.0 · 594 B，激活 ~17 B · 最高 1M 上下文 · 可读图片 · NVIDIA、Linux 上的 AMD</sub> | [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small` | 150 GB | RAM + VRAM 合计约 150 GB 的 PC：一张或多张 12 GB 起的显卡（Linux 上最多 8 张）（放不进显存的专家留在内存中），或 192 GB 的 Ryzen AI Max；模型自带的 MTP 草稿模型 |
 | | [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small-iq1_s-mix` | 129.7 GB | RAM + VRAM 合计约 130 GB 的 PC（150 GB 的文件放不下时，安装程序选择它）；相同的草稿模型，可读图片 |
 | **[Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air)**<br><sub>inclusionAI · MIT · 128 B · 每层 512 个专家，每个 token 用 8 个 · 最高 262,144 上下文 · 可读图片 · NVIDIA (Linux 和 Windows)、Linux 上的 AMD</sub> | [Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF) · `ling-3.2-air-maya-s`<br>Maya-M · `ling-3.2-air-maya-m`<br>Maya-L · `ling-3.2-air-maya-l` | 36.9 GB<br>46.0 GB<br>59.2 GB | 显存 + 内存放得下文件的电脑 (安装程序选能放下的最大一档；显存放不下的部分在 CPU 上计算)；思考开/关、工具调用、用模型自带 MTP 块的草稿 |
-| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B，激活 7 B · 最高 1M 上下文 · 支持图像 · NVIDIA、AMD、Intel Arc (Windows 与 Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-l` (无损) | 60.0 GB (+ 3.3 GB 视觉) | 两或三张 32 GB GPU (TP=2/3)、96-192 GB Strix/Gorgon Halo、Halo + 独立 Radeon、24 GB Radeon + 内存，或 Intel Arc (12 GB + 内存/SSD)；内置 MTP 草稿与按需图像支持 |
-| | [Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-m` (IQ3_S) | 45.9 GB (+ 3.3 GB 视觉) | 放不下 Maya-L 的电脑（约 56-64 GB 内存 + 显存、两张 24-32 GB GPU，或 64-96 GB APU；放得下时默认仍为 Maya-L；相对 Maya-L 的 KL 0.0197）；相同的内置 MTP 草稿与图像支持 |
-| | [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-s` (IQ2_M) | 38.6 GB (+ 3.3 GB 视觉) | 放不下 Maya-L 和 Maya-M 的电脑使用的单文件精简版（约 48-56 GB 内存 + 显存；放得下时默认仍为 Maya-L；相对 Maya-L 的 KL 0.0444）；相同的内置 MTP 草稿、图像与可选拒绝消融 |
+| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B，激活 7 B · 最高 1M 上下文 · 支持图像 · NVIDIA、AMD、Intel Arc (Windows 与 Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-l` (无损) | 60.0 GB (+ 3.3 GB 视觉) | 原版权重；两或三张 32 GB GPU (TP=2/3)、96-192 GB Strix/Gorgon Halo、Halo + 独立 Radeon、24 GB Radeon + 内存，或 Intel Arc (12 GB + 内存/SSD)；内置 MTP 草稿、按需图像与可选拒绝消融 |
+| | [Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-m` (IQ3_S) | 45.9 GB (+ 3.3 GB 视觉) | 适合约 56-64 GB 内存 + 显存的电脑、两张 24-32 GB GPU，或 64-96 GB APU（放得下时默认仍为 Maya-L；相对 Maya-L 的 KL 0.0197）；相同的内置 MTP 草稿、图像与可选拒绝消融 |
+| | [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-s` (IQ2_M) | 38.6 GB (+ 3.3 GB 视觉) | 适合约 48-56 GB 内存 + 显存电脑的单文件量化版（放得下时默认仍为 Maya-L；相对 Maya-L 的 KL 0.0444）；相同的内置 MTP 草稿、图像与可选拒绝消融 |
 
 **哪个模型适合你的电脑？** 请看 [docs/MEMORY.md](docs/MEMORY.md)，里面有每个模型的推荐内存（VRAM 与 RAM 合计）。
 
@@ -96,6 +96,7 @@ Maya 的量化版本由各模型公开发布的权重制作，并与原版对比
 - **MiniMax M3.1 · Maya-S** 为 87.6% (各类别平均值)。
 - **Hy4-Flash · Maya 量化** 为 88.5% (Maya-XS) 到 96.6% (Maya-L)，KL 散度从 0.16 降到 0.012；与腾讯自己的 GGUF 的对比图见[模型卡](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)。
 - **Ling-3.2-air · Maya 量化** 为 88.1% (Maya-S)、91.1% (Maya-M) 和 93.8% (Maya-L)。
+- **Mistral 5 Nano · Maya 量化：** Maya-L 保留原版发布的权重；在留出文本上与 Maya-L 的接近程度（KL 散度，越低越接近）为 Maya-M 0.0197、Maya-S 0.0444，详情见[模型卡](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)。
 
 更多内容见各模型在 [Hugging Face](https://huggingface.co/peasantsmith) 上的模型卡。
 
@@ -290,6 +291,35 @@ Maya 的量化版本由各模型公开发布的权重制作，并与原版对比
 
 </details>
 
+<details><summary><b>Mistral 5 Nano 速度基准</b></summary>
+
+| 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
+| --- | --- | ---: | ---: | --- | --- |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **147.2 tokens/s** (106.1 plain) | 1,357 tokens/s (1,471 at 2K) | v1.2.26 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **144.4 tokens/s** (109.1 plain) | 1,363 tokens/s (1,472 at 2K) | v1.2.26 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **140.3 tokens/s** (108.2 plain) | 1,347 tokens/s (1,329 at 2K) | v1.2.24 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-S, MTP | **105.6 tokens/s** (78.2 plain) | 1,845 tokens/s (1,858 at 2K) | v1.2.26 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-L, MTP | **101.2 tokens/s** (79.5 plain) | **3,233 tokens/s** (3,672 at 2K) | v1.2.24 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-M, MTP | **100.2 tokens/s** (78.3 plain) | 1,302 tokens/s (1,311 at 2K) | v1.2.25 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-S, MTP | **91.4 tokens/s** (57.3 plain) | 1,329 tokens/s (1,432 at 2K) | v1.2.26 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **91.2 tokens/s** (64.7 plain) | 1,398 tokens/s (1,521 at 2K) | v1.2.24 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **90.8 tokens/s** (69.9 plain) | 1,284 tokens/s (1,404 at 2K) | v1.2.26 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **88.9 tokens/s** (68.5 plain) | 1,281 tokens/s (1,402 at 2K) | v1.2.26 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-L, MTP | **84.1 tokens/s** (57.2 plain) | 1,816 tokens/s (1,899 at 2K) | v1.2.24 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-M, MTP | 71.0 tokens/s (54.1 plain) | 1,170 tokens/s (1,211 at 2K) | v1.2.25 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | 60.7 tokens/s (45.0 plain) | 913 tokens/s (1,053 at 2K) | v1.2.26 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | 54.0 tokens/s (43.1 plain) | 809 tokens/s (797 at 2K) | v1.2.26 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-M, MTP | 44.6 tokens/s (30.6 plain) | 618 tokens/s (624 at 2K) | v1.2.25 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-S, MTP | 44.3 tokens/s (30.2 plain) | 782 tokens/s (807 at 2K) | v1.2.26 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L | 41.4 tokens/s (plain) | 898 tokens/s (978 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | Maya-L, MTP | 31.6 tokens/s (28.6 plain) | 309 tokens/s (310 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, WSL2 (56 GB memory, ext4) | Maya-L, MTP | 31.3 tokens/s (28.1 plain) | 392 tokens/s (2K) | v1.2.27 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-L, MTP | 30.9 tokens/s (22.4 plain) | 1,400 tokens/s (1,449 at 2K) | v1.2.24 | maintainer |
+
+内置 MTP 草稿默认开启；plain 为关闭草稿时的数值。在单 GPU 配置（RX 7900 XTX、1x V100、Intel Arc）上，超出显存的专家从内存运行。
+
+</details>
+
 一个 token 约等于 ¾ 个英文单词。随着对话变长，速度保持不变；启动后的最初几次回答最慢，因为缓存还在根据你的使用内容逐步填充。
 
 ## <a name="using-it"></a>使用方式
@@ -328,7 +358,7 @@ Maya 的量化版本由各模型公开发布的权重制作，并与原版对比
 - **Windows：** 用 `START-MAYA.bat` 代替 `./setup.sh` - 见 [docs/WINDOWS.md](docs/WINDOWS.md)。
 - **AMD：** [docs/AMD_MAYA.md](docs/AMD_MAYA.md)。
 - **Apple Silicon 的 Mac (实验性，仅 GLM-5.3-Flash)：** `./maya.sh --backend metal` (在 Mac 上，`./maya.sh` 会自动选择 Metal) - 见 [docs/METAL.md](docs/METAL.md)。已在 GitHub 的 Mac 上构建并做过单元测试，但我们还没有用真实模型测试过 (我们没有 Mac)：如果你运行了它，请在 issue 中告诉我们结果。
-- **Intel Arc（预览）：** 一块独立 Arc 显卡（A 系列或 B 系列，8 GB 或更多显存）可以运行 Inkling 2 Mini 和 Qwen4-35B-A3B；GLM-5.3-Flash · Maya-XS、Hy4-Flash · Maya-XS 和 DeepSeek V4.1 1214 · Maya-XS (`--model deepseek-1214-maya-xs`) 为实验性支持。支持 Windows，或通过 WSL2 的 Linux；`START-MAYA.bat` / `./setup.sh` 会自动选择它（`--backend intel`）。需要 Intel 的 oneAPI DPC++/C++ 编译器；不支持 Intel 核显。详见 [CHANGELOG.md](CHANGELOG.md) 中 v1.1.90、v1.1.93、v1.1.94 和 v1.2.1 的条目。Intel 上的 DeepSeek (自 v1.2.17 起)：Maya 自己的引擎运行 1214 的 Maya-XS GGUF，支持 Windows 和 WSL2，我们在一块 Arc B580 上测试过，两者的 greedy 回答相同；其他 DeepSeek 文件目前仍需 NVIDIA 或 AMD GPU - 见 [docs/INTEL_ARC.md](docs/INTEL_ARC.md)。
+- **Intel Arc（预览）：** 一块独立 Arc 显卡（A 系列或 B 系列，8 GB 或更多显存）可以运行 Inkling 2 Mini、Qwen4-35B-A3B 和 Mistral 5 Nano；GLM-5.3-Flash · Maya-XS、Hy4-Flash · Maya-XS 和 DeepSeek V4.1 1214 · Maya-XS (`--model deepseek-1214-maya-xs`) 为实验性支持。支持 Windows，或通过 WSL2 的 Linux；`START-MAYA.bat` / `./setup.sh` 会自动选择它（`--backend intel`）。需要 Intel 的 oneAPI DPC++/C++ 编译器；不支持 Intel 核显。详见 [CHANGELOG.md](CHANGELOG.md) 中 v1.1.90、v1.1.93、v1.1.94 和 v1.2.1 的条目。Intel 上的 DeepSeek (自 v1.2.17 起)：Maya 自己的引擎运行 1214 的 Maya-XS GGUF，支持 Windows 和 WSL2，我们在一块 Arc B580 上测试过，两者的 greedy 回答相同；其他 DeepSeek 文件目前仍需 NVIDIA 或 AMD GPU - 见 [docs/INTEL_ARC.md](docs/INTEL_ARC.md)。
 - **更新：** 页面的 **Settings › About and updates**，或 `git pull` 后运行 `./setup.sh`。不会重新下载模型。
 - **用其他方式下载的模型文件** (下载管理器、另一台电脑、Hugging Face 缓存)：`./maya.sh --import-model FOLDER` 会按大小和校验和在 FOLDER 中找到 Maya 的文件 (不管叫什么名字)，并移到正确位置 (FOLDER 在另一个盘上时用 `--copy`；原文件保留)。不匹配的文件不会被动。
 - **所有选项** (GPU、上下文、你已有的模型文件夹、远程访问等)：[docs/SETUP.md](docs/SETUP.md)。
@@ -367,7 +397,7 @@ Project Maya 免费且开源。每个版本在发布前都会在我们自己的 
 - **基于 [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT License，Copyright (c) 2023-2026 The ggml authors)：量化格式、CPU 点积以及提示处理路径的 MMQ 内核，均由固定的提交构建 (`third_party/ggml/LICENSE`)。
 - **起步于 [Strata](https://github.com/Niko1221/Strata)** (MIT License，Copyright (c) 2026 Niko1221 and the Strata contributors)。
 - **EXL3 支持**遵循 [exllamav3](https://github.com/turboderp-org/exllamav3) 的格式、码本、CPU 专家内核和分块的张量核心解码 (MIT License，Copyright (c) 2025 Turboderp；`third_party/exllamav3/LICENSE`)。**DFlash2 草稿模型的前向计算**遵循 [beellama.cpp](https://github.com/Anbeeld/beellama.cpp) 的实现 (MIT License，Copyright (c) 2023-2026 The ggml authors、Anbeeld；`third_party/beellama.cpp/LICENSE`)。
-- 模型：[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) 来自 zai-org (MIT)；Maya 的量化版本和图片编码器文件由 zai-org 公开发布的权重制作，沿用其许可证。[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) 来自 DeepSeek (MIT)；Maya 的量化版本、其 n-gram 表、草稿模型和视觉塔由 DeepSeek 公开发布的权重制作，沿用其许可证；其他 1214 GGUF 选项来自 [unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)。[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) 来自 DeepSeek (MIT)；Maya 的量化版本、其 Engram 表和草稿模型由 DeepSeek 公开发布的权重制作，沿用其许可证；视觉塔来自 DeepSeek 的检查点，GGUF 选项来自 [unsloth 的 GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)，EXL3 选项来自 turboderp ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) 和 LibertAIDAI ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) 和 [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw))。可选的 DFlash2 草稿模型 ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)，作者 Anbeeld) 采用 CC BY-NC-ND 4.0，仅限非商业使用，只有在你选择时才会下载。
+- 模型：[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) 来自 zai-org (MIT)；Maya 的量化版本和图片编码器文件由 zai-org 公开发布的权重制作，沿用其许可证。[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) 来自 Mistral AI (Mistral 5 Ecosystem Open-Weight License)；Maya 的量化版本和视觉文件由 Mistral AI 公开发布的权重制作，沿用其许可证。[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) 来自 DeepSeek (MIT)；Maya 的量化版本、其 n-gram 表、草稿模型和视觉塔由 DeepSeek 公开发布的权重制作，沿用其许可证；其他 1214 GGUF 选项来自 [unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)。[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) 来自 DeepSeek (MIT)；Maya 的量化版本、其 Engram 表和草稿模型由 DeepSeek 公开发布的权重制作，沿用其许可证；视觉塔来自 DeepSeek 的检查点，GGUF 选项来自 [unsloth 的 GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)，EXL3 选项来自 turboderp ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) 和 LibertAIDAI ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) 和 [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw))。可选的 DFlash2 草稿模型 ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)，作者 Anbeeld) 采用 CC BY-NC-ND 4.0，仅限非商业使用，只有在你选择时才会下载。
 - 仪表盘的字体：Outfit (SIL Open Font License 1.1，`serve/web/fonts/OFL.txt`)；图标：[Lucide](https://lucide.dev) (ISC License，`serve/web/LICENSE.lucide.txt`)；UI 库：[Preact](https://preactjs.com) (MIT License) 和 [htm](https://github.com/developit/htm) (Apache License 2.0)，连同它们的声明一起打包在 `serve/web/preact.js` 中。
 - Maya 以 [MIT License](LICENSE) 开源；[LICENSE](LICENSE) 和 `third_party/` 中的声明会随每份副本保留。
 
