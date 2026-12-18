@@ -91,6 +91,7 @@ struct fake_options {
     int64_t  n_ctx     = 4096;
     int32_t  n_seq_max = 2;
     int64_t  step_max  = 0;  // the largest step it takes (0: the caller's chunk)
+    bool     mtp = false, draft_wrong = false;
     bool     rp_sizes  = true;  // rp_take says what a point holds (false: 0, and the engine counts state_per_seq)
 };
 
@@ -105,6 +106,7 @@ class fake_backend final : public q4::backend {
     int64_t nan_at = -1;  // the logits of the position that makes a sequence this long are NaN
 
     // What happened, for the checks.
+    int64_t              draft_calls = 0;
     int64_t              computed = 0;  // inputs run through the "model": prompt tokens read + decode steps
     std::vector<int64_t> steps;         // the size of every step, in order
     int64_t              restores = 0, clears = 0, taken = 0;
@@ -115,6 +117,7 @@ class fake_backend final : public q4::backend {
 
     explicit fake_backend(const options & o = options()) : o_(o) {
         info_.name          = "fake";
+        info_.mtp           = o.mtp;
         info_.description   = "a hash chain";
         info_.n_vocab       = o.n_vocab;
         info_.n_embd        = 8;
@@ -157,6 +160,19 @@ class fake_backend final : public q4::backend {
         }
         std::sort(p.begin(), p.end());
         return p;
+    }
+
+    int32_t draft(int32_t seq, int32_t last, int32_t n_max, float, std::vector<int32_t> & out) override {
+        out.clear();
+        if (!o_.mtp || n_max <= 0) { return 0; }
+        ++draft_calls;
+        auto hist = get(seq).toks;
+        hist.push_back(last);
+        out = fake_greedy(hist, o_.n_vocab, (size_t) n_max);
+        if (o_.draft_wrong) {
+            for (auto & token : out) { token = (token + 1) % (int32_t) o_.n_vocab; }
+        }
+        return (int32_t) out.size();
     }
 
     int32_t seq_new() override {
