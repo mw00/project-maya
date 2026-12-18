@@ -104,7 +104,7 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
                  bool fast);
 void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                                   const q4_gpu_caps * caps, int32_t tile_max, bool contig_act,
-                                  bool * out_contig_y);
+                                  bool * out_contig_y, bool swiglu_f32);
 bool q4g_fitq_v70_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps);
 bool q4g_fitq_imma_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
@@ -130,7 +130,8 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
 void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                        const q4_gpu_caps * caps, bool fast);
 bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                        const q4_gpu_caps * caps, bool fast, bool bf16_out = false, bool * out_contig_act = nullptr);
+                        const q4_gpu_caps * caps, bool fast, bool bf16_out = false, bool * out_contig_act = nullptr,
+                        bool * out_f32_swiglu = nullptr);
 bool q4g_fitq_moe_pf_down_can_bf16(const q4a_moe & a, const q4_gpu_caps * caps);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 bool q4g_fitq_amd_mm_pair_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, const q4_gpu_caps * caps);
@@ -2455,11 +2456,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         float *  buf   = fitq_buf(l.dev, min_f, cap_f);
         pf_span  pf(*this, l, PF_GEMM_GROUP, true);
         bool     contig_act = false;
-        const bool ok = q4g_fitq_moe_pf_up(st(l), e, buf, cap_f, &gc, true, true, &contig_act);
+        bool     f32_swiglu = false;
+        const bool ok = q4g_fitq_moe_pf_up(st(l), e, buf, cap_f, &gc, true, true, &contig_act, &f32_swiglu);
 #    if defined(Q4_GPU_CUDA)
-        tls().moe_act_contig = ok && contig_act;
+        tls().moe_act_contig     = ok && contig_act;
+        tls().moe_act_f32_swiglu = ok && f32_swiglu;
 #    else
         (void) contig_act;
+        (void) f32_swiglu;
 #    endif
         return ok;
 #else
@@ -2495,13 +2499,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         {
             pf_span    pf(*this, l, PF_GEMM_GROUP, true);
 #    if defined(Q4_GPU_CUDA)
-            const bool contig_act = tls().moe_act_contig;
-            tls().moe_act_contig  = false;
+            const bool contig_act    = tls().moe_act_contig;
+            const bool f32_swiglu    = tls().moe_act_f32_swiglu;
+            tls().moe_act_contig     = false;
+            tls().moe_act_f32_swiglu = false;
 #    else
-            const bool contig_act = false;
+            const bool contig_act    = false;
+            const bool f32_swiglu    = false;
 #    endif
             q4g_fitq_mm_fast_swiglu_bf16(st(l), a, buf, cap_f, &gc, use_t128 ? 128 : 64, contig_act,
-                                         (down_bf16 && e.inv_bucket != nullptr) ? &contig_down : nullptr);
+                                         (down_bf16 && e.inv_bucket != nullptr) ? &contig_down : nullptr, f32_swiglu);
         }
         q4a_fb c = comb;
         c.op     = down_bf16 ? q4fb_moe_comb_bf16 : q4fb_moe_comb;
@@ -3353,7 +3360,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             int32_t E   = 0;
             int     dev = -1;
         } blk_bf16{};
-        bool moe_act_contig = false;
+        bool moe_act_contig     = false;
+        bool moe_act_f32_swiglu = false;
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         struct hc_bf16_cache {

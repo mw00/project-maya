@@ -2249,7 +2249,8 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
 
 void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                       const q4_gpu_caps * caps, bool swiglu_bf16 = false, int32_t tile_max = 64,
-                      bool contig_act = false, bool * out_contig_y = nullptr) {
+                      bool contig_act = false, bool * out_contig_y = nullptr, bool swiglu_f32 = false) {
+    (void) out_contig_y;
     const int32_t K        = a.w.n_in;
     const int32_t N        = a.w.n_out;
     const int32_t rot_in   = a.w.fitq_rot_in > 1 ? a.w.fitq_rot_in : 1;
@@ -2947,7 +2948,16 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         ra.t0          = t0;
         ra.k0          = (tstride == 128) ? 128 : 0;
         ra.mode        = 2;
-        ra.swiglu_bf16 = swiglu_bf16 ? (grp_use_v70 ? 2 : 1) : 0;
+        if (swiglu_bf16 && swiglu_f32) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (K != 512 || rot_in != 512 || caps == nullptr || caps->warp != 32) {
+                throw q4::error("q4g_fitq_mm_fast: swiglu_f32 requires K == rot_in == 512 and warp == 32");
+            }
+#else
+            throw q4::error("q4g_fitq_mm_fast: swiglu_f32 is only supported on native CUDA sm_70+");
+#endif
+        }
+        ra.swiglu_bf16 = swiglu_bf16 ? (swiglu_f32 ? 2 : 1) : 0;
         q4g_fitq_run_rot_a8(s, ra, rot_in, tot_rows, (unsigned) bt, xrot_tmp, caps);
 
 #if Q4K_FITQ_IMMA_HOST_ENABLED
@@ -4689,9 +4699,9 @@ bool q4g_fitq_cu_mm_pair_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & 
 
 void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                                   const q4_gpu_caps * caps, int32_t tile_max, bool contig_act = false,
-                                  bool * out_contig_y = nullptr) {
+                                  bool * out_contig_y = nullptr, bool swiglu_f32 = false) {
     q4g_fitq_check_w(a.w, "q4g_fitq_mm_fast_swiglu_bf16");
-    q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps, true, tile_max, contig_act, out_contig_y);
+    q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps, true, tile_max, contig_act, out_contig_y, swiglu_f32);
 }
 
 bool q4g_fitq_v70_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps) {
@@ -5299,9 +5309,13 @@ bool q4g_fitq_moe_down_hc_norm(q4g_stream_t s, const q4a_moe & a, const q4a_hc_c
 // (skipping q4fb_moe_x 8x copy and 7/8 of rot_a8; keeps xq L2-resident across all tiles).
 // On CUDA Volta (sm_70) this also runs in-place SwiGLU; on HIP the caller runs q4g_elem(q4_elem_swiglu).
 bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                        const q4_gpu_caps * caps, bool fast, bool bf16_out, bool * out_contig_act) {
+                        const q4_gpu_caps * caps, bool fast, bool bf16_out, bool * out_contig_act,
+                        bool * out_f32_swiglu) {
     if (out_contig_act != nullptr) {
         *out_contig_act = false;
+    }
+    if (out_f32_swiglu != nullptr) {
+        *out_f32_swiglu = false;
     }
 #if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
     if (!fast || !q4a_moe_merged(a) || a.gate_up.type != q4::T_FITQ || a.gate_up.fitq == nullptr ||
@@ -5475,6 +5489,9 @@ bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint
               dim3((unsigned) q4k_fitq_amd_nt), q4k_fitq_mma_amd_slab128_lds(), s, ha);
     q4g_fitq_check_err("fitq_mma_amd_moe_pf_up");
 #    endif
+    if (out_f32_swiglu != nullptr) {
+        *out_f32_swiglu = use_v70_f32_swiglu;
+    }
     return true;
 #else
     (void) s;

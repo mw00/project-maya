@@ -2875,13 +2875,16 @@ Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
         const bool approx_silu = false;
 #endif
         if (approx_silu) {
-            float max_abs = 0.0f;
-            float max_rel = 0.0f;
-            bool  all_fin = true;
+            // PTX ex2.approx.ftz/rcp.approx.ftz (~2^-22 rel) perturbs FWHT + A8 x_scale proportionally to output
+            // magnitude, so bound per-element error relative to max(1, |ref|) rather than a fixed absolute cutoff.
+            constexpr float rel_tol = 1e-5f;
+            float           max_abs = 0.0f;
+            float           max_rel = 0.0f;
+            bool            all_fin = true;
             for (size_t idx = 0; idx < y_ref.size(); ++idx) {
                 const float got = y_fused_f32[idx];
                 const float ref = y_ref[idx];
-                if (!std::isfinite(got)) {
+                if (!std::isfinite(got) || !std::isfinite(ref)) {
                     all_fin = false;
                 }
                 const float ae = std::fabs(got - ref);
@@ -2893,8 +2896,12 @@ Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
                     max_rel = re;
                 }
             }
-            Q4T_CHECK(all_fin && max_abs <= 1e-4f && max_rel <= 1e-4f,
-                      "swiglu_bf16_rot512_vs_f32 within approx fast_silu bound");
+            if (!(all_fin && max_rel <= rel_tol)) {
+                std::fprintf(stderr, "  swiglu_bf16_rot512_vs_f32: all_fin=%d max_abs=%.6g max_rel=%.6g tol=%.6g\n",
+                             (int) all_fin, max_abs, max_rel, rel_tol);
+            }
+            Q4T_CHECK(all_fin && max_rel <= rel_tol,
+                      "swiglu_bf16_rot512_vs_f32 within relative approx fast_silu bound");
         } else {
             q4t::check_bits(ki == 0 ? "swiglu_bf16_rot512_vs_f32" : "swiglu_bf16_rot128_vs_f32", y_fused_f32.data(),
                             y_ref.data(), y_ref.size());
@@ -2918,6 +2925,24 @@ Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
             }
         }
         Q4T_CHECK(mism == 0, "q4_epi_bf16 matches fp32_to_bf16(y_ref) bit-for-bit");
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (ki == 0 && q4g_fitq_tc_v70_capable_cur()) {
+            // Volta sm_70 moe_pf_up keeps FP32 [gate | up] and hands swiglu_f32=true to moe_pf_down; verify 0-bit exact.
+            std::vector<float> h_gu_f32(h_gu_bf16.size());
+            for (size_t idx = 0; idx < h_gu_bf16.size(); ++idx) {
+                h_gu_f32[idx] = q4::bf16_to_fp32(h_gu_bf16[idx]);
+            }
+            q4t::dev_buf<float> d_gu_f32(h_gu_f32);
+            q4t::dev_buf<float> d_y_f32_swiglu((size_t) slots * (size_t) N);
+            a.epi = q4_epi_none;
+            a.x   = d_gu_f32.p;
+            a.y   = d_y_f32_swiglu.p;
+            q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64, false, nullptr, true);
+            const std::vector<float> y_f32_swiglu = d_y_f32_swiglu.download();
+            q4t::check_bits("swiglu_f32_rot512_vs_f32", y_f32_swiglu.data(), y_ref.data(), y_ref.size());
+        }
+#endif
     }
 }
 
