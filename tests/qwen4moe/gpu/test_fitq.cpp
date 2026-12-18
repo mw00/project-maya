@@ -2710,26 +2710,57 @@ Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
 #if defined(Q4_GPU_SYCL)
         q4s_fitq_mm_fast_swiglu_bf16(q4t::queue(), a, d_sc.p, sc_n, &caps);
 #else
-        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64);
+        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64, false, nullptr);
 #endif
         const std::vector<float> y_ref       = d_y_ref.download();
         const std::vector<float> y_fused_f32 = d_y_fused_f32.download();
-        q4t::check_bits(ki == 0 ? "swiglu_bf16_rot512_vs_f32" : "swiglu_bf16_rot128_vs_f32", y_fused_f32.data(),
-                        y_ref.data(), y_ref.size());
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        // Native CUDA sm_70+ K=512 uses PTX ex2.approx/rcp.approx in q4k_fitq_fast_silu (prompt_fast only, never
+        // --repeatable), which can differ by ~1 ULP from exact q4x_silu; K=128 and emu/HIP/SYCL stay bit-exact.
+        const bool approx_silu = (ki == 0);
+#else
+        const bool approx_silu = false;
+#endif
+        if (approx_silu) {
+            float max_abs = 0.0f;
+            float max_rel = 0.0f;
+            bool  all_fin = true;
+            for (size_t idx = 0; idx < y_ref.size(); ++idx) {
+                const float got = y_fused_f32[idx];
+                const float ref = y_ref[idx];
+                if (!std::isfinite(got)) {
+                    all_fin = false;
+                }
+                const float ae = std::fabs(got - ref);
+                const float re = ae / std::max(1.0f, std::fabs(ref));
+                if (ae > max_abs) {
+                    max_abs = ae;
+                }
+                if (re > max_rel) {
+                    max_rel = re;
+                }
+            }
+            Q4T_CHECK(all_fin && max_abs <= 1e-4f && max_rel <= 1e-4f,
+                      "swiglu_bf16_rot512_vs_f32 within approx fast_silu bound");
+        } else {
+            q4t::check_bits(ki == 0 ? "swiglu_bf16_rot512_vs_f32" : "swiglu_bf16_rot128_vs_f32", y_fused_f32.data(),
+                            y_ref.data(), y_ref.size());
+        }
 
         a.epi = q4_epi_bf16;
         a.y   = d_y_fused_bf16.p;
 #if defined(Q4_GPU_SYCL)
         q4s_fitq_mm_fast_swiglu_bf16(q4t::queue(), a, d_sc.p, sc_n, &caps);
 #else
-        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64);
+        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64, false, nullptr);
 #endif
         const std::vector<float> y_bf16_raw = d_y_fused_bf16.download();
         std::vector<uint16_t>    y_bf16((size_t) slots * (size_t) N);
         std::memcpy(y_bf16.data(), y_bf16_raw.data(), y_bf16.size() * sizeof(uint16_t));
-        int mism = 0;
-        for (size_t idx = 0; idx < y_ref.size(); ++idx) {
-            if (y_bf16[idx] != q4::fp32_to_bf16(y_ref[idx])) {
+        const std::vector<float> & bf16_ref = approx_silu ? y_fused_f32 : y_ref;
+        int                        mism     = 0;
+        for (size_t idx = 0; idx < bf16_ref.size(); ++idx) {
+            if (y_bf16[idx] != q4::fp32_to_bf16(bf16_ref[idx])) {
                 ++mism;
             }
         }
