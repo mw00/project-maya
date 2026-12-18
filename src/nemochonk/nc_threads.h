@@ -8,8 +8,13 @@
 namespace nc {
 int physical_core_count();
 // Returns one list of physical CPU IDs per active NUMA node (1 entry on single-socket or non-Linux systems).
-// Respects process CPU affinity and MAYA_NC_NUMA=0 (forces single node).
+// Interleaves physical CPUs across L3/CCD groups on Linux so partial thread counts use every chiplet's memory BW.
+// Respects process CPU affinity, MAYA_NC_NUMA=0 (forces single node), and MAYA_NC_CPU_LANE_SPREAD=0.
 std::vector<std::vector<int>> numa_physical_cpus();
+
+// Reorders `allowed` CPU IDs according to a comma-separated list (MAYA_NC_CPU_LANE_CPUS):
+// keeps only allowed IDs, ignores duplicates/disallowed entries, and appends unlisted allowed CPUs in order.
+std::vector<int> apply_cpu_lane_order(const std::vector<int> & allowed, const char * env_list);
 
 class thread_pool {
   public:

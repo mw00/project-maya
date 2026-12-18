@@ -13358,6 +13358,10 @@ class cuda_backend final : public backend {
         if (const char * p = std::getenv("MAYA_NC_EXPERT_PROFILE")) {
             hot_order_ = tiers::load_expert_hot_order(p, total_layers_all, n_exp_);
         }
+        if (!tp_ && !mixed_helper_ && hot_order_.empty()) {
+            init_profile_path();
+            load_expert_profile();
+        }
         if (const char * po = std::getenv("MAYA_NC_EXPERT_PROFILE_OUT")) {
             if (*po) { profile_out_path_ = po; }
         }
@@ -13958,6 +13962,15 @@ class cuda_backend final : public backend {
                         if (has_hot) {
                             const size_t base = (size_t) il * (size_t) n_exp_;
                             for (uint32_t j = 0; j < n_exp_; ++j) { ord[j] = hot_order_[base + j]; }
+                        } else if (il < loaded_profile_hits_.size() && loaded_profile_hits_[il].size() == n_exp_) {
+                            const auto & lh = loaded_profile_hits_[il];
+                            uint64_t lsum = 0;
+                            for (uint32_t j = 0; j < n_exp_; ++j) { ord[j] = j; lsum += lh[j]; }
+                            if (lsum > 0) {
+                                std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+                                    return lh[a] != lh[b] ? (lh[a] > lh[b]) : (a < b);
+                                });
+                            }
                         } else {
                             for (uint32_t j = 0; j < n_exp_; ++j) { ord[j] = j; }
                         }
@@ -14131,6 +14144,16 @@ class cuda_backend final : public backend {
                                 }
                             } else
 #endif
+                            if ((!tp_) && (env_flag("MAYA_NC_CPU_MOE") != 0) &&
+                                (L_ % 32 == 0) && (Fx_ % 32 == 0) && (try_ram == 0) &&
+                                (env_flag("MAYA_NC_MMAP_EXPERTS") == 1) && (n_rem > 0)) {
+                                // Explicit zero-copy OS-cached mmap residency (MAYA_NC_MMAP_EXPERTS=1/on)
+                                ensure_moe_cpu_pools();
+                                l.cpu_in_place = true;
+                                cpu_moe_ = true;
+                                cpu_moe_tier2_ = true;
+                                any_ram_ = true;
+                            } else
                             if ((!tp_) && (env_flag("MAYA_NC_CPU_MOE") != 0) &&
                                 (L_ % 32 == 0) && (Fx_ % 32 == 0) && (try_ram > 0)) {
                                 const uint32_t n_ram = try_ram;
@@ -14684,12 +14707,17 @@ class cuda_backend final : public backend {
                 const uint64_t pct_ram = mul_div_u64(total_exp_bytes, (uint64_t) exp_ram_pct, 100ull);
                 ram_budget = std::min(ram_budget, pct_ram);
             }
+            const int mmap_exp_env = env_flag("MAYA_NC_MMAP_EXPERTS");
+            if (mmap_exp_env == 1) {
+                ram_budget = 0;
+            }
 #if defined(MAYA_USE_SYCL) && defined(_WIN32)
             // On Windows WDDM, duplicating 40+ GiB of mmap'd experts into private heap RAM
             // competes with the OS standby file cache and WDDM VRAM commit, causing pagefile
             // thrashing. Reading directly from the OS-cached mmap avoids double-buffering,
             // cuts load time ~20x, and delivers full PCIe H2D staging bandwidth.
-            if (use_vram_stage_ && opt.ram_gb < 0 && exp_ram_pct < 0 && env_flag("MAYA_NC_SYCL_COPY_RAM") != 1) {
+            if (use_vram_stage_ && opt.ram_gb < 0 && exp_ram_pct < 0 &&
+                env_flag("MAYA_NC_SYCL_COPY_RAM") != 1 && mmap_exp_env != 0) {
                 ram_budget = 0;
             }
 #endif
@@ -16190,6 +16218,18 @@ class cuda_backend final : public backend {
     ~cuda_backend() override {
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
             save_expert_profile();
+        } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
+                   env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
+            save_offload_expert_profile_blended();
+        }
+        if (env_flag("MAYA_NC_FLOW_STATS") == 1 && flow_moe_calls_ > 0) {
+            std::fprintf(stderr,
+                         "maya-nemochonk: flow stats: calls=%llu vram_exps=%llu cpu_exps=%llu staged_exps=%llu skipped_exps=%llu\n",
+                         (unsigned long long) flow_moe_calls_,
+                         (unsigned long long) flow_vram_exps_,
+                         (unsigned long long) flow_cpu_exps_,
+                         (unsigned long long) flow_staged_exps_,
+                         (unsigned long long) flow_skipped_exps_);
         }
         if (!profile_out_path_.empty() && !exp_counts_.empty()) {
             const uint32_t nl = n_layer_ + (mtp_ ? 1u : 0u);
@@ -17281,6 +17321,72 @@ class cuda_backend final : public backend {
         std::rename(tmp.c_str(), profile_path_.c_str());
     }
 
+    // Saves NCEPROF1 expert profile for single-GPU offload using DS4_PROFILE_REFRESH's 80% recent / 20%
+    // historical per-layer blend so stale historical counts never swamp fresh sessions. Short parity runs
+    // (<1024 decode tokens when a profile already exists) leave existing profiles untouched for determinism.
+    void save_offload_expert_profile_blended() const {
+        if (profile_path_.empty() || n_exp_ == 0 || exp_counts_.empty()) { return; }
+        const uint32_t nl = n_layer_;
+        const uint32_t ne = n_exp_;
+        const uint32_t hm = mtp_ ? 1u : 0u;
+        const size_t total_layers = (size_t) nl + (size_t) hm;
+        if (exp_counts_.size() < total_layers * (size_t) ne) { return; }
+
+        const bool had_prior = !loaded_profile_hits_.empty();
+        const bool force_refresh = (env_flag("MAYA_NC_PROFILE_REFRESH") == 1);
+        const uint64_t min_layer_obs = (had_prior && !force_refresh) ? 10240ull : 640ull;
+        bool any_qualifies = false;
+        for (size_t il = 0; il < total_layers; ++il) {
+            uint64_t sum = 0;
+            const size_t base = il * (size_t) ne;
+            for (uint32_t e = 0; e < ne; ++e) { sum += exp_counts_[base + e]; }
+            if (sum >= min_layer_obs) { any_qualifies = true; break; }
+        }
+        if (!any_qualifies) { return; }
+
+        const std::string tmp = profile_path_ + ".tmp";
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) { return; }
+        const char magic[8] = {'N', 'C', 'E', 'P', 'R', 'O', 'F', '1'};
+        f.write(magic, 8);
+        f.write(reinterpret_cast<const char *>(&nl), 4);
+        f.write(reinterpret_cast<const char *>(&ne), 4);
+        f.write(reinterpret_cast<const char *>(&hm), 4);
+        std::vector<uint64_t> row(ne, 0);
+        for (size_t il = 0; il < total_layers; ++il) {
+            const size_t base = il * (size_t) ne;
+            uint64_t new_sum = 0;
+            for (uint32_t e = 0; e < ne; ++e) { new_sum += exp_counts_[base + e]; }
+            const bool has_old = (il < loaded_profile_hits_.size() && loaded_profile_hits_[il].size() == ne);
+            uint64_t old_sum = 0;
+            if (has_old) {
+                for (uint32_t e = 0; e < ne; ++e) { old_sum += loaded_profile_hits_[il][e]; }
+            }
+            if (new_sum == 0) {
+                for (uint32_t e = 0; e < ne; ++e) { row[e] = has_old ? loaded_profile_hits_[il][e] : 0ull; }
+            } else if (!has_old || old_sum == 0) {
+                for (uint32_t e = 0; e < ne; ++e) { row[e] = exp_counts_[base + e]; }
+            } else {
+                // 80% recent + 20% historical prior normalized to 0.25 * new_sum (DS4_PROFILE_REFRESH)
+                const double scale = ((double) new_sum * 0.25) / (double) old_sum;
+                for (uint32_t e = 0; e < ne; ++e) {
+                    const double prior = (double) loaded_profile_hits_[il][e] * scale;
+                    row[e] = exp_counts_[base + e] + (uint64_t) (prior + 0.5);
+                }
+            }
+            f.write(reinterpret_cast<const char *>(row.data()), (std::streamsize) ((size_t) ne * sizeof(uint64_t)));
+        }
+        f.flush();
+        if (!f.good()) {
+            f.close();
+            std::remove(tmp.c_str());
+            return;
+        }
+        f.close();
+        std::remove(profile_path_.c_str());
+        std::rename(tmp.c_str(), profile_path_.c_str());
+    }
+
     void init_helper_exchange() {
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
@@ -17582,6 +17688,7 @@ class cuda_backend final : public backend {
     std::vector<uint64_t> exp_counts_;
     std::string profile_out_path_;
     uint64_t ssd_lookups_ = 0, ssd_hits_ = 0;
+    uint64_t flow_moe_calls_ = 0, flow_vram_exps_ = 0, flow_cpu_exps_ = 0, flow_staged_exps_ = 0, flow_skipped_exps_ = 0;
     std::vector<int> layer_dev_;
     std::vector<int32_t> live_;
     std::vector<std::unique_ptr<SeqGpu>> seqs_;
@@ -19715,9 +19822,12 @@ class cuda_backend final : public backend {
             const uint8_t tr = l.exp_tier[(size_t) eid];
             return (tr == 1) || (cpu_moe_tier2_ && tr == 2);
         };
+        const size_t ec_base = ((size_t) l.layer_idx + 1u) * (size_t) n_exp_ <= exp_counts_.size()
+                                   ? (size_t) l.layer_idx * (size_t) n_exp_ : (size_t) -1;
         for (int p = 0; p < n_pairs; ++p) {
             const int32_t eid = rids_h[p];
             if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
+            if (ec_base != (size_t) -1) { ++exp_counts_[ec_base + (size_t) eid]; }
             if (is_cpu_exp(eid)) { ++moe_c_cnt_[(size_t) eid]; }
             else                 { ++moe_g_cnt_[(size_t) eid]; }
         }
@@ -19743,10 +19853,13 @@ class cuda_backend final : public backend {
             }
         }
 
-        // For non-Windows Tier-2 (e.g. WSL2 /mnt/c 9p where parallel pread beats mmap 3.5x), stage rare
-        // Tier-2 misses into a small reusable host scratch buffer so they never cross PCIe to the GPU.
+        // Read Tier-2 experts directly from OS-cached mmap (l.backing_up_h/dn_h) so hot experts
+        // stay resident in the OS page cache at full DDR bandwidth instead of crossing O_DIRECT on
+        // every decode step. Only bounce through parallel pread if explicitly requested or unmapped.
 #if !defined(_WIN32)
+        static const int cpu_t2_pread_env = env_flag("MAYA_NC_CPU_T2_PREAD");
         const bool use_t2_pread = cpu_moe_tier2_ && l.cpu_in_place &&
+                                  (cpu_t2_pread_env == 1 || !l.h_up_src || !l.h_dn_src) &&
                                   (l.up_df != nullptr) && l.up_df->is_open() &&
                                   (l.dn_df != nullptr) && l.dn_df->is_open();
         std::vector<tiers::SsdCopyJob> t2_jobs;
@@ -19810,6 +19923,13 @@ class cuda_backend final : public backend {
             } else {
                 h_vram_pairs_[moe_g_pos_[(size_t) eid]++] = p;
             }
+        }
+
+        ++flow_moe_calls_;
+        flow_vram_exps_ += (uint64_t) n_gpu_u;
+        flow_cpu_exps_  += (uint64_t) n_cpu_u;
+        if ((uint32_t) (n_gpu_u + n_cpu_u) < n_exp_) {
+            flow_skipped_exps_ += (uint64_t) (n_exp_ - (uint32_t) (n_gpu_u + n_cpu_u));
         }
 
         // Enqueue VRAM-resident experts on st BEFORE running CPU experts so both execute in parallel!
@@ -20208,6 +20328,13 @@ class cuda_backend final : public backend {
                     h_vram_pairs_[moe_g_pos_[(size_t) eid]++] = p;
                 }
             }
+
+            ++flow_moe_calls_;
+            flow_vram_exps_   += (uint64_t) n_gpu_u;
+            flow_cpu_exps_    += (uint64_t) n_cpu_u;
+            flow_staged_exps_ += (uint64_t) n_stage_u;
+            const uint32_t picked_u = (uint32_t) (n_gpu_u + n_cpu_u + n_stage_u);
+            if (picked_u < n_exp_) { flow_skipped_exps_ += (uint64_t) (n_exp_ - picked_u); }
 
             // 4. Prepare GPU buf_a + VRAM/SSD experts (and stage sorted pairs if GPU prefill staging is active)
             if (n_gpu_u > 0 || n_stage_u > 0) {

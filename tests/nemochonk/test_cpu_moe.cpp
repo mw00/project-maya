@@ -318,6 +318,25 @@ int main(int argc, char ** argv) {
                             exp_off, pair_toks, pair_wts, lat.data(), out_2n.data(), T, L, Fx);
     ok &= check_bit_exact("NH=2 NUMA == NH=1 flow", out_2n, out_4t);
 
+    // CPU lane order (DS4_CPU_LANE_ORDER): filter disallowed, ignore dupes, append remaining allowed
+    {
+        const std::vector<int> allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+        const auto ord = nc::apply_cpu_lane_order(allowed, "4, 0, 99, 4, 2, -1");
+        const std::vector<int> expect = {4, 0, 2, 1, 3, 5, 6, 7};
+        const bool match = (ord == expect);
+        std::printf("%s apply_cpu_lane_order\n", match ? "PASS" : "FAIL");
+        ok &= match;
+    }
+
+    // Wave-balanced row-block sizing (ds4_lane_wave): L=768, ne=2, nt=16 -> r=48 (96 rows vs 128 at r=64)
+    {
+        const int r1 = nc::mxfp4_lane_wave_rows(768, 2, 16, 16, 64);
+        const int r2 = nc::mxfp4_lane_wave_rows(4096, 1, 16, 32, 64);
+        const bool match = (r1 == 48) && (r2 == 64);
+        std::printf("%s mxfp4_lane_wave_rows (r1=%d r2=%d)\n", match ? "PASS" : "FAIL", r1, r2);
+        ok &= match;
+    }
+
     if (!ok) { return 1; }
     std::printf("ALL nc_test_cpu_moe CHECKS PASSED\n");
     return 0;

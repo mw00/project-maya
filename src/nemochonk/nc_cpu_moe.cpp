@@ -1033,14 +1033,16 @@ void mxfp4_moe_cpu_batch_impl(const MxCpuOps & ops,
     const int nh = std::min(n_pools, kMaxNumaPools);
     const int fx_h = Fx / nh;
     const int l_h  = L / nh;
+    const int nt_p = std::max(1, pools[0]->size());
 
     if (nh == 1 && n_uniq <= 64) {
         // Single-socket flow pipeline (ds4 lesson): 1 thread-pool barrier per layer instead of 2.
         // As soon as all up bands of an expert finish, its down bands immediately enter ready_bits
         // while hq[p] is still hot in L1/L2 cache.
-        const int RB = (n_uniq <= 4) ? 32 : 64;
+        const int RB = (n_uniq <= 4) ? mxfp4_lane_wave_rows(Fx, n_uniq, nt_p, 32, 64) : 64;
         const int GB = (Fx + RB - 1) / RB;
-        const int RD = (n_uniq <= 32) ? 32 : 64;
+        const int RD = (n_uniq <= 4) ? mxfp4_lane_wave_rows(L, n_uniq, nt_p, 16, 64)
+                                     : ((n_uniq <= 32) ? 32 : 64);
         const int DB = (L + RD - 1) / RD;
         const int J0 = n_uniq * GB;
         const int J2 = n_uniq * DB;
@@ -1134,7 +1136,8 @@ void mxfp4_moe_cpu_batch_impl(const MxCpuOps & ops,
     } else {
         // Step 1: ffn_up + fused clamped_relu2 + fused INT8 block-32 quant into hq (zero huge FP32 h_up buffer!)
         // RB is always a multiple of 32 (whole MXFP4/INT8 blocks), <= 64 so outputs stay L1-resident on stack.
-        const int RB = (n_uniq <= 32) ? 32 : 64;
+        const int RB = (n_uniq <= 4) ? mxfp4_lane_wave_rows(fx_h, n_uniq, nt_p, 32, 64)
+                                     : ((n_uniq <= 32) ? 32 : 64);
         const int GB = (fx_h + RB - 1) / RB;
         const int64_t J0 = (int64_t) n_uniq * (int64_t) GB;
 
@@ -1174,7 +1177,8 @@ void mxfp4_moe_cpu_batch_impl(const MxCpuOps & ops,
         run_pools(pools, nh, J0, up_fns, /*min_chunk=*/0);
 
         // Step 2: ffn_down with group-zero skipping and optional stack copy of hq on multi-socket NUMA decode
-        const int RD = (n_uniq <= 32) ? 32 : 64;
+        const int RD = (n_uniq <= 4) ? mxfp4_lane_wave_rows(l_h, n_uniq, nt_p, 16, 64)
+                                     : ((n_uniq <= 32) ? 32 : 64);
         const int DB = (l_h + RD - 1) / RD;
         const int64_t J2 = (int64_t) n_uniq * (int64_t) DB;
         const bool do_act_copy = (nh > 1) && (ha <= 6144u) && (n_uniq <= 32);
@@ -1265,6 +1269,31 @@ const char * mxfp4_cpu_tier_report() {
 bool mxfp4_cpu_tier_supported(const char * tier_name) {
     MxCpuOps op{};
     return lookup_mx_ops(tier_name, op);
+}
+
+int mxfp4_lane_wave_rows(int rows_per_node, int ne, int pool_threads, int unit, int max_r) {
+    const int fallback = std::min(64, std::max(1, max_r));
+    if (ne <= 0 || ne > 4 || rows_per_node <= 0 || pool_threads <= 1 || unit <= 0 || max_r < unit) {
+        return fallback;
+    }
+    const int u_max = (max_r / unit) * unit;
+    if (u_max < unit) { return fallback; }
+    auto cost_of = [&](int r) -> int64_t {
+        const int64_t blocks = ((int64_t) rows_per_node + r - 1) / r;
+        const int64_t jobs   = (int64_t) ne * blocks;
+        const int64_t waves  = (jobs + pool_threads - 1) / pool_threads;
+        return waves * (int64_t) r;
+    };
+    int best_r = std::max(unit, std::min(u_max, (fallback / unit) * unit));
+    int64_t best_cost = cost_of(best_r);
+    for (int r = unit; r <= u_max; r += unit) {
+        const int64_t c = cost_of(r);
+        if (c < best_cost || (c == best_cost && r > best_r)) {
+            best_cost = c;
+            best_r = r;
+        }
+    }
+    return best_r;
 }
 
 double mxfp4_cpu_probe_gbps(thread_pool * const * pools, int n_pools, int L, int Fx) {
