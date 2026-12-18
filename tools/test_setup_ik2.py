@@ -240,8 +240,13 @@ class Refusals(unittest.TestCase):
             ("metal", False, 0, [], "NVIDIA and AMD GPUs only"),
             ("hip", True, 0, [], "Linux only"),
             ("hip", False, 2, [], "on AMD runs on one GPU"),
-            ("hip", False, 0, [amd("gfx1030", 16)], "RDNA 3, 3.5 or 4"),
+            ("hip", False, 0, [amd("gfx1036", 16)], "RDNA 2 (gfx1030 / gfx1031) or RDNA 3, 3.5 or 4"),
+            ("hip", False, 0, [amd("gfx942", 192)], "RDNA 2 (gfx1030 / gfx1031) or RDNA 3, 3.5 or 4"),
             ("hip", False, 0, [amd("gfx1102", 8)], "12 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1030", 8)], "12 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1201", 8)], "12 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1200", 6)], "8 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1031", 6)], "8 GB of VRAM or more"),
             ("hip", False, 0, [amd("gfx1151", 0.5, unified_memory=True, memory_gb=20)], "APU with 24 GB"),
             ("cuda", True, 2, ok, "two are Linux only"),
             ("cuda", False, 9, ok, "1 to 8 NVIDIA GPUs"),
@@ -265,15 +270,28 @@ class Refusals(unittest.TestCase):
             self.assertIsNone(F.unsupported("cuda", False, 2, cards))   # (two cards: the split)
         for cards in ([card(32, arch="70"), card(32, 1, arch="70"), card(32, 2, arch="70")], []):
             self.assertIsNone(F.unsupported("cuda", False, 3, cards))   # (three: the split over all of them)
-        # (AMD on Linux: RDNA 3 / 3.5 / 4 from 12 GB - the offload path under 24 - or an APU whose shared memory
-        #  leaves 24 GB)
-        for cards in ([amd("gfx1100", 24)], [amd("gfx1201", 32)], [amd("gfx1030", 16), amd("gfx1100", 24, 1)],
+        # (AMD on Linux: RDNA 2 (gfx1030/gfx1031), 3 / 3.5 / 4 from 12 GB - 8 GB for Mini on gfx1031/gfx1200,
+        #  not validated yet - the offload path under 24, or an APU whose shared memory leaves 24 GB)
+        for cards in ([amd("gfx1100", 24)], [amd("gfx1201", 32)], [amd("gfx1030", 16)], [amd("gfx1031", 12)],
+                      [amd("gfx1031", 8)], [amd("gfx1200", 8)], [amd("gfx1200", 16)],
+                      [amd("gfx1036", 16), amd("gfx1100", 24, 1)],
                       [amd("gfx1151", 0.5, unified_memory=True, memory_gb=168)], [amd("gfx1201", 16)],
                       [amd("gfx1101", 12)], []):
             self.assertIsNone(F.unsupported("hip", False, 1, cards))
             self.assertIsNone(F.unsupported("hip", False, 1, cards, 32.0))
-        # (a 12 GB card with 8 GB of RAM: the experts it does not hold need the RAM)
+        # (an 8 GB RX 9060 XT or 12 GB card with too little RAM: the experts it does not hold need the RAM)
         self.assertIn("RAM and VRAM together", F.unsupported("hip", False, 1, [amd("gfx1101", 12)], 8.0))
+        self.assertIn("RAM and VRAM together", F.unsupported("hip", False, 1, [amd("gfx1200", 8)], 12.0))
+        # (RX 9060 XT 8 GB: Small still keeps the 12 GB floor)
+        self.assertIn("12 GB of VRAM or more", F.unsupported("hip", False, 1, [amd("gfx1200", 8)], 192.0, model="small"))
+        self.assertIn("12 GB of VRAM or more", F.unsupported("hip", False, 1, [amd("gfx1200", 8)], 192.0, model="small-iq1s"))
+
+    def test_engine_check_matches_8gb_new_amd_floor(self):
+        src = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
+        self.assertIn('const bool vram_8g_ok = !p.integrated && n_gpu == 1 && (arch == "gfx1031" || arch == "gfx1200");', src)
+        self.assertIn("const uint64_t min_vram = p.integrated ? (22ull << 30) : vram_8g_ok ? (7ull << 30) : (11ull << 30);", src)
+        self.assertIn("Inkling 2 Small needs an AMD card of 12 GB or more", src)
+        self.assertIn("not enough free VRAM to load cleanly", src)
 
     def test_ram_and_vram_together(self):
         """No SSD tier (the owner's call): RAM + VRAM under the model is refused in one line naming the amount."""
@@ -658,7 +676,7 @@ class Steps(unittest.TestCase):
                                lambda *a, **k: seen.update(amd=a[-1]) or seen.setdefault("drafter", d / "mtp.safetensors"))
         cfg = patch.object(maya, "write_config_ik2", lambda a, *r: seen.update(drafting=a.drafting, drafter=r[-1]))
         said = []
-        with patch.object(maya, "check_pc", return_value=pc), patch.object(maya, "mem_gb", return_value=(ram, 10.0)),                 patch.object(maya, "choose_context", lambda a, prev, opts, rec: 65536),                 stub("ik2_dir", d), stub("tools_step", d), stub("build_step", {}), stub("ik2_model_step", gguf),                 stub("ik2_tokenizer_step", d), stub("ik2_vision_step", None), stub("ablate_step", None), drafter, cfg,                 patch.object(maya.IK2_EXE.__class__, "exists", lambda self: True),                 patch.object(maya, "ok", said.append), patch.object(maya, "warn", (warns.append if warns is not None else lambda *a: None)),                 patch.object(maya, "step", lambda *a: None), patch.object(maya, "hip_unified_memory", lambda g: False), patch.object(maya, "WIN", False):
+        with patch.object(maya, "check_pc", return_value=pc), patch.object(maya, "mem_gb", return_value=(ram, 10.0)),                 patch.object(maya, "choose_context", lambda a, prev, opts, rec: 65536),                 stub("ik2_dir", d), stub("preflight_download", True), stub("tools_step", d), stub("build_step", {}), stub("ik2_model_step", gguf),                 stub("ik2_tokenizer_step", d), stub("ik2_vision_step", None), stub("ablate_step", None), drafter, cfg,                 patch.object(maya.IK2_EXE.__class__, "exists", lambda self: True),                 patch.object(maya, "ok", said.append), patch.object(maya, "warn", (warns.append if warns is not None else lambda *a: None)),                 patch.object(maya, "step", lambda *a: None), patch.object(maya, "hip_unified_memory", lambda g: False), patch.object(maya, "WIN", False):
             maya.set_up_ik2(self.va(**kw), {})
         return seen, " ".join(said)
 
@@ -675,6 +693,14 @@ class Steps(unittest.TestCase):
             self.assertEqual(seen["drafting"], "off", gpu)
             self.assertIsNone(seen["drafter"], gpu)
             self.assertIn("drafting off", said)
+
+    def test_setup_rx9060xt_8gb_accepted_and_other_8gb_amd_refused(self):
+        seen, _ = self.run_setup(amd("gfx1200", 8, name="AMD Radeon RX 9060 XT"), ram=32.0, backend="hip")
+        self.assertTrue(seen["amd"])
+        out_ram = refusal(lambda: self.run_setup(amd("gfx1200", 8, name="AMD Radeon RX 9060 XT"), ram=12.0, backend="hip"))
+        self.assertIn("RAM and VRAM together", out_ram)
+        out_other = refusal(lambda: self.run_setup(amd("gfx1102", 8, name="AMD Radeon RX 7600"), ram=32.0, backend="hip"))
+        self.assertIn("12 GB of VRAM or more", out_other)
 
     def test_setup_drafting_kept_where_it_runs(self):
         """NVIDIA (every expert in VRAM, or the offload layout: auto measures it there; Volta and Turing too) and AMD:
@@ -856,6 +882,26 @@ class Steps(unittest.TestCase):
         self.assertEqual(maya.exe_for_target("maya-ik2"), maya.IK2_EXE)
         self.assertIn("maya-ik2", maya.ENGINE_TARGETS)
         self.assertEqual(maya.bench_exe(cfg), maya.IK2_EXE)
+
+    def test_intel_config_omits_oneapi_device_selector(self):
+        d, gguf = self.files()
+        tok = d / "maya-ik2/tokenizer"
+        tok.mkdir(parents=True)
+        pc = {"backend": "intel", "gpus": [{"index": 0, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0}]}
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            p = maya.write_config_ik2(args(backend="intel"), pc, {}, gguf, tok, 32768, self.root / "models", d)
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
+        # Explicit --env override is still preserved
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            p = maya.write_config_ik2(args(backend="intel", env=["ONEAPI_DEVICE_SELECTOR=level_zero:0"]),
+                                      pc, {}, gguf, tok, 32768, self.root / "models", d)
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0")
 
 
 if __name__ == "__main__":

@@ -383,6 +383,24 @@ class StopWhileLoading(unittest.TestCase):
     def test_sigint_during_load(self):
         self.run_case(signal.SIGINT)
 
+    def test_a_program_started_after_the_stop_is_ended(self):
+        """A SIGTERM during an engine's auto-restart: the engine spawned after end_spawned began is ended as it is
+        registered, not left running after the server is gone."""
+        import subprocess as sp
+        from unittest import mock
+        with mock.patch.object(SV, "_SPAWNED", []), mock.patch.object(SV, "_ENDING", [False]):
+            SV.end_spawned(1)                                   # (the stop: nothing running yet)
+            late = sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            SV.track_spawned(late)                              # (the restart's engine, registered after it)
+            self.assertIsNotNone(late.poll())
+            self.assertEqual(SV._SPAWNED, [])
+        with mock.patch.object(SV, "_SPAWNED", []), mock.patch.object(SV, "_ENDING", [False]):
+            early = sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            SV.track_spawned(early)                             # (before any stop: kept, ended by the stop)
+            self.assertIsNone(early.poll())
+            SV.end_spawned(2)
+            self.assertIsNotNone(early.poll())
+
     def test_end_spawned_ends_the_tree(self):
         """The exit hook (every path out of main(): an exception, sys.exit): the registered program and what it started
         end - on Windows with taskkill /T, elsewhere SIGTERM then kill."""

@@ -57,3 +57,19 @@ of its log (the `.log` next to your `maya-*.json`).
   - docs.
 
 Every merged change ships in a release (`CHANGELOG.md`), with credit.
+
+<a id="qwen4-engine-contributions"></a>
+## Qwen4 and Mistral 5 Nano engine contributions
+
+The Qwen4 and Mistral 5 Nano engines use the Project Maya Attribution License 1.0.
+See [Qwen4](src/qwen4moe/LICENSE) and [Mistral 5 Nano](src/nemochonk/LICENSE) for the applicable notice.
+By opening or updating a pull request that changes a file in the engine paths listed in
+[LICENSES.md](LICENSES.md#engines-under-the-project-maya-attribution-license-10), the contributor agrees that:
+
+- (a) the contribution is licensed under the Project Maya Attribution License 1.0;
+- (b) they grant Peasant Smith a perpetual, worldwide, non-exclusive, royalty-free, irrevocable licence to use,
+  modify, sublicense and relicense the contribution under any terms; and
+- (c) they have the right to make the contribution.
+
+This applies automatically, with no extra step. It covers only files in those paths; contributions to the rest of
+Project Maya stay under the MIT License.

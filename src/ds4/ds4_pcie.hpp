@@ -143,6 +143,20 @@ inline bool zc_all_usable(bool requested, bool forced, bool hold, bool zc, const
            std::any_of(pinned_slots.begin(), pinned_slots.end(), [](char v) { return v != 0; });
 }
 
+/// Whether a streamed expert may land directly in a layer's recent VRAM slot (#1752): on a direct-reading
+/// (integrated) device stream_fetch_kernel runs with copy=0 and never copies weights into the landing slot, so
+/// reserving one would let rc_tick publish unwritten VRAM. Refuse before any slot is reserved.
+inline bool land_allowed(bool ln_land, int rc_n, int nm, int e, int sw_in, bool lend_held, bool dev_direct) {
+    return ln_land && rc_n > 0 && nm == 1 && e != sw_in && !lend_held && !dev_direct;
+}
+
+/// Whether an integrated device may use direct-read (copy=0) streaming (#1752): non-contiguous zero-copy / pinned
+/// ExpertStore matrix pointers require copy=1 to assemble into a staging slot, so direct mode is disallowed whenever
+/// zero-copy or pinned store is active.
+inline bool direct_allowed(bool integrated, bool has_host_dev, bool zc_active, bool store_pinned) {
+    return integrated && has_host_dev && !zc_active && !store_pinned;
+}
+
 /// The times file (DS4_LANE_CAL, by default <pack>/lane-times.txt): a line a key, "key<TAB>values".  get: the values
 /// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file.
 inline std::string cal_get(const std::string& file, const std::string& key) {

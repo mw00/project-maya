@@ -166,7 +166,9 @@ Without it the layers are split between the GPUs.
 - `tools/ik2/chat_template.jinja` is thinkingmachines' own template (the GGUF carries the conversion's, which
   differs). `ChatTemplate` recognizes it (`.inkling`): the thinking level by its names (`none` .. `max`; thinking off
   is `none`, Auto its default 0.9), a past call's arguments given as a JSON string (OpenAI's form; the template
-  refuses one) parsed into an object, `None` content as "".
+  refuses one) parsed into an object, `None` content as "". A tool result goes back under its tool's name (the template
+  writes `<|message_tool|>NAME`): the adapters pass a call's `id`, a result's `tool_call_id` (Anthropic's
+  `tool_use_id`) and a tool message's `name` to it, which looks the name up by the id.
 - The model writes typed segments rather than tags - `<|content_thinking|>`, `<|content_text|>`, a call as
   `<|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}<|end_message|>`.
   `InklingRewriter` turns them, as they stream, into what `OutputParser` reads (DeepSeek's and MiniMax's path).
@@ -378,7 +380,8 @@ contributor's figures below were measured that way).
 text's end - edits, quoted code, repeated lines - with no weights; the same window checks them. `--drafting`: **auto**
 (the setup's default) measures once on the PC, before the first answer, which of no drafting, the prompt lookup, the
 drafter and both answers fastest (a chat, a code and a tool-call request, `IK2_DRAFT_IDS`), and keeps it in
-`data/ik2-drafting.txt` (per GPU, driver, model files, context and cache; `maya --speed-calibration` measures again);
+`data/ik2-drafting.txt` (per engine build, GPU, driver, model files, context and cache - a choice an older build measured is measured
+again once; `maya --speed-calibration` measures again);
 **on** drafts with the drafter and the prompt lookup, the controller choosing each step; **off** loads neither. A
 request's `spec=1` asks for no drafting. The drafter takes room only where the start plan stays as it is without it
 (every expert in VRAM, the same context and cache), else it is left out with a NOTE. Pictures take nothing from it:
@@ -644,11 +647,16 @@ written for `mma.sync` / `ldmatrix` / `cp.async` run through AMD versions that k
 hot paths have kernels of their own on RDNA 3 / 3.5 / 4's matrix cores (`src/ik2/ik2_rdna.inc`): a layer's routed
 experts in three launches straight from their blocks (`IK2_RDNA_MOE=0`: off) and the fused attention in 24 KB of shared
 memory (`IK2_RDNA_FLASH=0`: off); the other FP16 GEMMs take hipBLASLt's kernel measured once per shape, kept in
-`lt-picks.txt` beside the GGUF (`IK2_LT_STORE` names another file). Tokens take the scalar expert kernels
-(`IK2_EXPERT_MMA=1`: the mma layout). Answers repeat on a GPU (every sum in a fixed order) but are not CUDA's bits.
-The engine refuses an AMD GPU older than RDNA 3 at its start; on an APU (Strix / Gorgon Halo) it counts the RAM the
+`lt-picks.txt` beside the GGUF (`IK2_LT_STORE` names another file). A token's and a drafting window's IQ1_S,
+IQ2_XXS and NVFP4 experts take row kernels of AMD's own on RDNA 3 and newer (`IK2_RDNA_IQ_ROWS=0`: off;
+`IK2_RDNA_NV=0`: NVFP4 off; `IK2_RDNA_RG=0`: the short prompt's expert groups off), the prompt's experts take tiles of
+up to 64 rows (`IK2_RDNA_PF=0`: off) and its attention a block several heads share (`IK2_RDNA_AT=0`: off); the
+drafter's Q8_0 products have a kernel of their own (`IK2_DRAFT_Q8COLS=0`: off). All of them give the generic kernels'
+bits; `tests/ik2_rdna_iq_test.cu`, `ik2_rdna_pf_test.cu` and `ik2_rdna_at_test.cu` check that. Other expert types take
+the scalar expert kernels (`IK2_EXPERT_MMA=1`: the mma layout). Answers repeat on a GPU (every sum in a fixed order) but are not CUDA's bits.
+The engine accepts RDNA 2 (`gfx1030` / `gfx1031`, portable non-WMMA kernels, not validated yet) and RDNA 3 / 3.5 / 4 (`gfx11` / `gfx12`; `gfx1200` not validated yet), and refuses older AMD GPUs at its start; on an APU (Strix / Gorgon Halo) it counts the RAM the
 system has available, less max(8 GiB, 10%), as the GPU's room, and keeps every expert there. A discrete AMD card from
-12 GB takes the offload path below 24 GB as on NVIDIA (a tier in VRAM from the profile, the rest pinned in RAM through
+12 GB (from 8 GB for Inkling 2 Mini on `gfx1200` / `gfx1031`, not validated yet; fails cleanly if free VRAM cannot hold dense weights, cache and work buffers) takes the offload path below 24 GB as on NVIDIA (a tier in VRAM from the profile, the rest pinned in RAM through
 `hipHostRegister`, the whole cache in VRAM, the prompt's experts on the matrix cores a batch of the staging ring at a
 time): mode A only by default - the resident path's expert kernels, so the same greedy answers as with every expert in
 VRAM; lane parity (`IK2_LANE=1`) sums in other bits there and is a test option. Run on a Radeon 8065S (Ubuntu, ROCm
@@ -659,6 +667,17 @@ cache, the CLI). On Windows the engine is built with ROCm's clang as the other H
 `tools\hip\build_ik2_windows.bat` builds it alone (and copies the SDK's HIP runtime next to it - Windows would otherwise
 load the driver's from System32 first). The setup does not offer Inkling 2 on AMD under Windows yet (tools/ik2_fit.py):
 a config of one's own runs it, with `"lib_dirs"` naming the SDK's `bin`.
+
+**Intel Arc (SYCL): a token's attention.** The decode attention takes the cache's keys 16 at a time
+(`xe::attn_tile_heads`, `IK2_XE_ATTN`): a sub-group of 16 threads a tile, a thread a key, which reads the key's whole
+K row and takes the dot products of its K / V group's 3 heads by itself, the query broadcast from the threads holding
+it; then one maximum and one rescale a head a tile, and P V with each thread owning 8 of the 128 values, the tile's V
+rows read whole. The kernel before it summed every key's products across the lanes and rescaled at every key, and
+waited on that: 72 GB/s of the B580's 456 on a real 62K-token cache (the tiled kernel: 317). FP8 bytes are read as
+FP16 times 2^-8 (exact, the 2^8 in the logit scale and the output). Its sums run in another order, so its outputs are
+the old kernel's within float rounding (3.4e-6 of the largest value) and greedy answers part after some tokens. Arc
+B580, FP8 cache, 256 tokens after a real 62K-token prompt: 18.8 -> 24.5 tok/s; after a prompt placed deep
+(`IK2_DEPTH`): 31.2 -> 33.8 tok/s at 2K, 25.5 -> 32.0 at 30K, 22.5 -> 29.7 at 60K, 17.9 -> 26.9 at 95K.
 
 **Defaults.** Thinking Machines' `generation_config.json`: temperature 1.0 (no top_p, no top_k: 1.0 and off).
 Thinking is the template's `reasoning_effort`, a name or a number in [0.0, 0.99]: `none` 0.0, `minimal` 0.1, `low`

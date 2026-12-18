@@ -101,8 +101,52 @@ class BenchRequests(unittest.TestCase):
         self.assertIn("hi", s)
 
     def test_gen_line(self):
-        self.assertEqual(maya.bench_gen_line(256, [1, 2], False), "GEN 256 temperature=0 1,2\n")
-        self.assertEqual(maya.bench_gen_line(256, [1, 2], True), "GEN 256 temperature=0 rid=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], False), "GEN 256 temperature=0 cold=1 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], True), "GEN 256 temperature=0 cold=1 rid=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], False, cold=False), "GEN 256 temperature=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], True, cold=False), "GEN 256 temperature=0 rid=0 1,2\n")
+
+    def test_cold_env_disables_slot_caches_and_reuse(self):
+        src = {"KEEP_ME": "yes", "MAYA_Q4_SLOT_KEEP": "1", "MAYA_Q4_NO_REUSE": "0", "MAYA_DS4_SLOT_KEEP": "1",
+               "MAYA_GLM_SLOT_KEEP": "1", "MAYA_GLM_SLOTS": "4", "MAYA_GLM_NO_REUSE": "0", "MAYA_HY4_SLOT_KEEP": "1"}
+        got = MB.cold_env(src)
+        self.assertEqual(src["MAYA_Q4_SLOT_KEEP"], "1")   # (caller's dict untouched)
+        self.assertEqual(got["KEEP_ME"], "yes")
+        for k, v in MB.COLD_ENV.items():
+            self.assertEqual(got[k], v)
+
+    def test_run_session_sends_cold_and_labels_reuse(self):
+        # (a stand-in engine that records every GEN line and reports reuse when the prompt is > 10 tokens)
+        code = ("import sys\n"
+                "print('READY', flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    s = line.strip()\n"
+                "    if s == 'QUIT': break\n"
+                "    print('SEEN ' + s, file=sys.stderr, flush=True)\n"
+                "    p = s.split()\n"
+                "    n_new = int(p[1])\n"
+                "    n_in = len(p[-1].split(','))\n"
+                "    reused = n_in - 1 if n_in >= 2048 else (n_in - 1 if n_new == 256 else 0)\n"
+                "    for i in range(n_new): print(f'T {i}', flush=True)\n"
+                "    print(f'DONE {n_new} {n_in} 100.0 1000.0 length 0 0 {reused}', flush=True)\n")
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "maya-bench.log"
+            said = []
+            run = MB.run_session(([sys.executable, "-c", code], None, td, log),
+                                 [[1, 2, 3, 4]], {2048: [list(range(2048))]}, [1, 2], "", said.append,
+                                 decode_tokens=256)
+            seen = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.startswith("SEEN ")]
+            self.assertEqual(len(seen), 3)
+            self.assertTrue(all(" cold=1 " in ln for ln in seen), seen)
+            self.assertEqual(run["reused"], 2047)
+            self.assertTrue(any("3 prompt reused" in ln for ln in said), said)
+            self.assertTrue(any("1 read, 2047 reused of 2048 tokens" in ln for ln in said), said)
+            res = MB.summarize([run], {2048: [list(range(2048))]})
+            txt = maya.bench_text("1.2.16", Path("c.json"), {"gpu": [0]}, 32768, "GPU", res, "MTP", [run], 0.0, 0.0)
+            self.assertTrue(any("prompt reuse seen: not cold" in ln for ln in txt), txt)
+            cold_txt = maya.bench_text("1.2.16", Path("c.json"), {"gpu": [0]}, 32768, "GPU", res, "MTP",
+                                       [dict(run, reused=0)], 0.0, 0.0)
+            self.assertFalse(any("prompt reuse seen" in ln for ln in cold_txt), cold_txt)
 
     def test_reply(self):
         self.assertEqual(maya.bench_reply("DONE 256 9 1.0 2.0 length\n", False)[:2], ["DONE", "256"])

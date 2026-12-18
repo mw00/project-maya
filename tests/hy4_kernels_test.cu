@@ -998,11 +998,12 @@ void test_kv_streaming() {
 }
 
 // dfly_expand_keys: the GPU kernel matches hy4::dfly_keys on the host bit-for-bit across layers, rows, and edge cases.
-void test_dfly_expand_keys() {
-    const int n_layers = 4, W = 8, row = 3, maxk = 200, ldk = 256, T = 5;
+// The second case is model-sized (picks spread over all 8 warps of the block, several per thread): its block scan
+// is the one #1384 trapped on AMD.
+void test_dfly_expand_keys(int maxk, int ldk, const int (&picks_per_layer)[4]) {
+    const int n_layers = 4, W = 8, row = 3, T = 5;
     std::vector<int> snap_nk((size_t) n_layers * W, 0);
     std::vector<int> snap((size_t) n_layers * W * maxk, -1);
-    const int picks_per_layer[4] = {180, 0, 5, 195};
     std::uniform_int_distribution<int> pick(0, 50000);
     for (int l = 0; l < n_layers; ++l) {
         const int np = picks_per_layer[l];
@@ -1027,7 +1028,7 @@ void test_dfly_expand_keys() {
     cudaMalloc(&dkeys, sizeof(int) * n_layers * W * ldk);
     cudaMalloc(&dnk, sizeof(int) * n_layers * W);
     int bad = 0;
-    for (int pos : {0, 1, 7, 8, 9, 1000, 12345}) {
+    for (int pos : {0, 1, 7, 8, 9, 1000, 12345, 60000}) {
         cudaMemset(dkeys, 0xaa, sizeof(int) * n_layers * W * ldk);
         cudaMemset(dnk, 0xaa, sizeof(int) * n_layers * W);
         hy4::k::dfly_expand_keys(dsnap, dsnap_nk, n_layers, W, row, maxk, pos, T, dkeys, ldk, dnk, 0);
@@ -1050,7 +1051,8 @@ void test_dfly_expand_keys() {
             }
         }
     }
-    std::printf("  dfly_expand_keys: %d mismatches across %d positions x %d layers x %d rows\n", bad, 7, n_layers, T);
+    std::printf("  dfly_expand_keys: %d mismatches across %d positions x %d layers x %d rows (maxk %d)\n", bad, 8, n_layers, T,
+                maxk);
     CHECK(bad == 0);
     for (int* p : {dsnap, dsnap_nk, dkeys, dnk}) cudaFree(p);
 }
@@ -1068,7 +1070,8 @@ int main() {
     test_indexer();
     test_engram();
     test_row_top();
-    test_dfly_expand_keys();
+    test_dfly_expand_keys(200, 256, {180, 0, 5, 195});
+    test_dfly_expand_keys(2112, 2176, {2100, 1, 700, 1333});
     CHECK(hy4::k::errors() == 0);
     std::printf("hy4_kernels_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

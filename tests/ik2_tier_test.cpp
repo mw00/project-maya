@@ -2,9 +2,11 @@
 // by visits a byte (a looped model's core first, then the other layers of its slot size, then the larger slots),
 // inside a layer by picks; the pools sized in that order; the decode mode's estimate as v1.1.82 had it.
 #include "../src/ik2/ik2_tier.hpp"
+#include "../src/ik2/ik2_draft_key.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -32,6 +34,31 @@ double picks_of(int l, int e, int visits) { return visits * 1000.0 * std::exp(-(
 int main() {
     using namespace ik2::tier;
 
+    // --drafting auto's key (ik2_draft_key.hpp): a choice is its build's - another build's line (v1.1.86's had no
+    // build at all) is not read, nor replaced: each build's line is its own
+    {
+        namespace dk = ik2::dkey;
+        const std::string setup = "Tesla V100-PCIE-32GB 34 GB sm_70|driver 13000|m.gguf 44|drafter 1887248768|ctx 262144 fp8";
+        const std::string other = "Tesla V100-PCIE-32GB 34 GB sm_70|driver 13000|m.gguf 44|drafter 3423427936|ctx 262144 fp8";
+        const std::string key = dk::make("1.1.87", "97ae64930000", setup);
+        CHECK(key == "ik2 drafting v2|build 1.1.87 97ae64930000|" + setup);
+        const std::string vals = "\t23.6 24.1 25.7 26.0 0 2026-11-30";
+        const std::string v1 = "ik2 drafting v1|" + setup + vals;                    // v1.1.86's line of this setup
+        const std::string old = dk::make("1.1.86", "38f1b77f0000", setup) + vals;   // another build's
+        const std::string rel = dk::make("1.1.88", "97ae64930000", setup) + vals;   // another release's
+        const std::string mine = key + vals;
+        const std::string drafter2 = dk::make("1.1.87", "97ae64930000", other) + vals;
+        CHECK(dk::own(mine, key));
+        CHECK(!dk::own(v1, key) && !dk::own(old, key) && !dk::own(rel, key) && !dk::own(drafter2, key));
+        CHECK(!dk::own(key, key) && !dk::own(key + " more" + vals, key));   // (the whole key, then the tab)
+        CHECK(!dk::own("", key) && !dk::own("# a note", key) && !dk::own(setup + vals, key));
+        CHECK(dk::own(old, dk::make("1.1.86", "38f1b77f0000", setup)));   // (the older build still finds its own)
+        // a build's name cannot break the line: no separator, no tab, never empty
+        CHECK(dk::make("1|2", "a\tb\n", "s") == "ik2 drafting v2|build 1_2 a_b_|s");
+        CHECK(dk::make("", "", "s") == "ik2 drafting v2|build ? ?|s");
+        CHECK(dk::own(dk::make("1|2", "a\tb", setup) + vals, dk::make("1|2", "a\tb", setup)));
+    }
+
     // IK2_TIER_ORDER
     CHECK(forced_order(nullptr) == -1);
     CHECK(forced_order("") == -1);
@@ -52,6 +79,26 @@ int main() {
         for (int e = 0; e < E; ++e) picks[(size_t) l * E + e] = picks_of(l, e, visits[l]);
     // (layer 3 busier than its class: still after every looped layer, first of the rest)
     for (int e = 0; e < E; ++e) picks[(size_t) 3 * E + e] *= 1.5;
+    {   // the looped order: the looped layers whole as layer_order has them, then the others' experts by picks a byte
+        const auto whole = layer_order(visits, sb, picks, E);
+        const auto lo = looped_order(visits, sb, picks, E);
+        CHECK(lo.size() == whole.size() && forced_order("looped") == 2);
+        std::vector<int> seen((size_t) L * E, 0);
+        for (int k : lo) CHECK(k >= 0 && k < L * E && !seen[(size_t) k]++);
+        const int n_loop = 12 * E;
+        for (int i = 0; i < n_loop; ++i) CHECK(lo[(size_t) i] == whole[(size_t) i] && visits[(size_t) (lo[(size_t) i] / E)] == 3);
+        for (int i = n_loop; i < L * E; ++i) {
+            CHECK(visits[(size_t) (lo[(size_t) i] / E)] == 1);
+            if (i + 1 < L * E) {
+                const int a = lo[(size_t) i], b = lo[(size_t) i + 1];
+                const double va = picks[(size_t) a] / (double) sb[(size_t) (a / E)];
+                const double vb = picks[(size_t) b] / (double) sb[(size_t) (b / E)];
+                CHECK(va > vb || (va == vb && a < b));
+            }
+        }
+        // (the first of the rest: the busiest expert of layer 3, whose picks are half as many again)
+        CHECK(lo[(size_t) n_loop] / E == 3);
+    }
     const auto ord = layer_order(visits, sb, picks, E);
     CHECK((int) ord.size() == L * E);
     {

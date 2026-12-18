@@ -50,6 +50,15 @@ inline int part_row(int q, int R, int n) { return (int) ((long long) q * R / n);
 /// the share of pages of [p, p + bytes) on node `node` (a sample of up to 64 pages; -1: not known)
 double on_node(const void* p, size_t bytes, int node);
 
+/// the logical CPUs this process may run on, and the CPU time all programs and this process have used so far
+/// (microseconds over all CPUs; false: not known here) - Hy4's lane's figures
+int logical_cpus();
+bool cpu_times(double& all_us, double& self_us);
+/// the same over the CPUs this process may run on (exact: each of them read; else the whole PC's)
+bool cpu_times_own(double& all_us, double& self_us, bool& exact);
+/// a wait of ~20 us that leaves the core to its other logical CPU (pauses; a yield where there is none)
+void relax();
+
 /// The lane: a thread polls the job's seq (spins while jobs come, naps when they stop), runs each job's experts on
 /// the lane threads (gate / up rows and the SwiGLU, then down rows, in pieces) and writes the rows and its seq.
 class Server {
@@ -64,6 +73,10 @@ public:
     /// the lane's workers made again (n besides the polling thread; < 0: Hy4's default size, a physical core each
     /// but one, with its measured reserve on a busy PC) - at the start only, before any job
     void set_threads(int n);
+    /// the lane's size from now on, between jobs or while they run: n threads take part (the polling one counted,
+    /// 1 .. threads()), the others asleep - the same rows whichever size computes them
+    void set_active(int n);
+    int active() const;
     /// microseconds an expert as measured while it runs (by the layers' fmt; 0: none yet), and the experts done
     double us_expert(int fmt) const;
     unsigned long long experts() const { return n_done_.load(); }

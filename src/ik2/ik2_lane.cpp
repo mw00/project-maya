@@ -40,6 +40,11 @@ namespace {
 #define IK2L_T512
 #define IK2L_T256
 #endif
+#if defined(_MSC_VER)
+#define IK2L_AI __forceinline
+#else
+#define IK2L_AI __attribute__((always_inline)) inline
+#endif
 
 // ---- the CPU's forms
 enum Form { kScalar = 0, kAvx2 = 1, kAvx512 = 2 };
@@ -58,7 +63,7 @@ int detect() {
                vl = (r[1] >> 31) & 1;
     if (f && dq && bw && vl && (xcr & 0xE6) == 0xE6) return kAvx512;
     return avx2 ? kAvx2 : kScalar;
-#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__SYCL_DEVICE_ONLY__)
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
         __builtin_cpu_supports("avx512dq"))
@@ -100,41 +105,56 @@ struct ScaleLut {
 const ScaleLut g_sl;
 
 // ---- AVX-512: a sub-block = one register of 16 lanes
+// An NVFP4 sub-block's 16 exact weights q d, by its scale byte: the 16 values of the nibbles' table times the scale -
+// the products nvfp4's rows always made (each exact in F32), worked out once.  A sub-block's weights are then one
+// permute of its scale's row by the nibbles (a permute reads an index's low 4 bits: the bytes widened, the high
+// nibbles' lanes shifted down) - no conversion and no multiply a sub-block, the same bits.
+struct Nvfp4Lut {
+    alignas(64) float w[256][16];
+    Nvfp4Lut() {
+        static const int tab[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        for (int s = 0; s < 256; ++s)
+            for (int i = 0; i < 16; ++i) w[s][i] = (float) tab[i] * g_sl.v[s];
+    }
+};
+const Nvfp4Lut g_nl;
 // the 16 exact weights of sub-block c of the 36-byte block at b
-IK2L_T512 inline __m512 nvfp4_w512(const uint8_t* b, int c, __m128i tab, __m128i m4) {
-    const __m128i raw = _mm_loadl_epi64((const __m128i*) (b + 4 + 8 * c));
-    const __m128i idx = _mm_unpacklo_epi64(_mm_and_si128(raw, m4), _mm_and_si128(_mm_srli_epi16(raw, 4), m4));
-    return _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(tab, idx))), _mm512_set1_ps(g_sl.v[b[c]]));
+IK2L_T512 IK2L_AI __m512 nvfp4_w512(const uint8_t* b, int c, __m512i sh) {
+    const __m128i raw = _mm_castpd_si128(_mm_loaddup_pd((const double*) (b + 4 + 8 * c)));   // (the 8 bytes, twice)
+    const __m512i idx = _mm512_srlv_epi32(_mm512_cvtepu8_epi32(raw), sh);
+    return _mm512_permutexvar_ps(idx, _mm512_load_ps(g_nl.w[b[c]]));
 }
 IK2L_T512 void nvfp4_512(const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
-    const __m128i tab = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m512i sh = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4);
     const int nb = K / 64;
     const size_t rb = (size_t) nb * 36;
     int r = r0;
-    for (; r + 1 < r1; r += 2) {   // (two rows a pass: x read once, eight chains in flight)
+    for (; r + 1 < r1; r += 2) {   // (two rows a pass: x read once, eight chains in flight - each by name, in a register)
         const uint8_t *b = W + (size_t) r * rb, *b2 = b + rb;
-        __m512 a[4], c2[4];
-        for (int c = 0; c < 4; ++c) a[c] = _mm512_setzero_ps(), c2[c] = _mm512_setzero_ps();
+        __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, e0 = a0, e1 = a0, e2 = a0, e3 = a0;
         for (int i = 0; i < nb; ++i, b += 36, b2 += 36) {
             const float* xp = x + 64 * i;
-            for (int c = 0; c < 4; ++c) {
-                const __m512 xv = _mm512_loadu_ps(xp + 16 * c);
-                a[c] = _mm512_fmadd_ps(xv, nvfp4_w512(b, c, tab, m4), a[c]);
-                c2[c] = _mm512_fmadd_ps(xv, nvfp4_w512(b2, c, tab, m4), c2[c]);
-            }
+            const __m512 x0 = _mm512_loadu_ps(xp), x1 = _mm512_loadu_ps(xp + 16), x2 = _mm512_loadu_ps(xp + 32),
+                         x3 = _mm512_loadu_ps(xp + 48);
+            a0 = _mm512_fmadd_ps(x0, nvfp4_w512(b, 0, sh), a0), e0 = _mm512_fmadd_ps(x0, nvfp4_w512(b2, 0, sh), e0);
+            a1 = _mm512_fmadd_ps(x1, nvfp4_w512(b, 1, sh), a1), e1 = _mm512_fmadd_ps(x1, nvfp4_w512(b2, 1, sh), e1);
+            a2 = _mm512_fmadd_ps(x2, nvfp4_w512(b, 2, sh), a2), e2 = _mm512_fmadd_ps(x2, nvfp4_w512(b2, 2, sh), e2);
+            a3 = _mm512_fmadd_ps(x3, nvfp4_w512(b, 3, sh), a3), e3 = _mm512_fmadd_ps(x3, nvfp4_w512(b2, 3, sh), e3);
         }
-        out[r - r0] = tree512(_mm512_add_ps(_mm512_add_ps(a[0], a[1]), _mm512_add_ps(a[2], a[3])));
-        out[r + 1 - r0] = tree512(_mm512_add_ps(_mm512_add_ps(c2[0], c2[1]), _mm512_add_ps(c2[2], c2[3])));
+        out[r - r0] = tree512(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
+        out[r + 1 - r0] = tree512(_mm512_add_ps(_mm512_add_ps(e0, e1), _mm512_add_ps(e2, e3)));
     }
     for (; r < r1; ++r) {
         const uint8_t* b = W + (size_t) r * rb;
-        __m512 a[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+        __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
         for (int i = 0; i < nb; ++i, b += 36) {
             const float* xp = x + 64 * i;
-            for (int c = 0; c < 4; ++c) a[c] = _mm512_fmadd_ps(_mm512_loadu_ps(xp + 16 * c), nvfp4_w512(b, c, tab, m4), a[c]);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(xp), nvfp4_w512(b, 0, sh), a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(xp + 16), nvfp4_w512(b, 1, sh), a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(xp + 32), nvfp4_w512(b, 2, sh), a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(xp + 48), nvfp4_w512(b, 3, sh), a3);
         }
-        out[r - r0] = tree512(_mm512_add_ps(_mm512_add_ps(a[0], a[1]), _mm512_add_ps(a[2], a[3])));
+        out[r - r0] = tree512(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
     }
 }
 IK2L_T512 void q8_512(const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
@@ -157,30 +177,35 @@ IK2L_T512 void q8_512(const uint8_t* W, int K, int r0, int r1, const float* x, f
 }
 
 // ---- AVX2: a sub-block = two registers (lanes 0-7: the low nibbles, 8-15: the high ones)
+// NVFP4's weights from the scale's row too: a nibble's low 3 bits pick the magnitude (an 8-lane permute reads those
+// bits only), its bit 3 is the sign - moved to the float's sign bit and xored in.  The values are the products'
+// (the nibble 8's 0 comes out as -0: a chain starts at +0 and a sum with a zero keeps its own sign, so no bit of a
+// row's sum can tell).
+IK2L_T256 IK2L_AI void nvfp4_s256(const uint8_t* b, int c, const float* xp, __m256& lo, __m256& hi) {
+    const __m256i z = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (b + 4 + 8 * c)));
+    const __m256 t = _mm256_load_ps(g_nl.w[b[c]]);   // (the 8 magnitudes: the row's first half)
+    const __m256 sb = _mm256_castsi256_ps(_mm256_set1_epi32((int) 0x80000000u));
+    const __m256 wl = _mm256_xor_ps(_mm256_permutevar8x32_ps(t, z), _mm256_and_ps(_mm256_castsi256_ps(_mm256_slli_epi32(z, 28)), sb));
+    const __m256 wh = _mm256_xor_ps(_mm256_permutevar8x32_ps(t, _mm256_srli_epi32(z, 4)),
+                                    _mm256_and_ps(_mm256_castsi256_ps(_mm256_slli_epi32(z, 24)), sb));
+    lo = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 16 * c), wl, lo);
+    hi = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 16 * c + 8), wh, hi);
+}
 IK2L_T256 void nvfp4_256(const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
-    const __m128i tab = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i m4 = _mm_set1_epi8(0x0F);
     const int nb = K / 64;
     const size_t rb = (size_t) nb * 36;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* b = W + (size_t) r * rb;
-        __m256 lo[4], hi[4];
-        for (int c = 0; c < 4; ++c) lo[c] = _mm256_setzero_ps(), hi[c] = _mm256_setzero_ps();
+        __m256 l0 = _mm256_setzero_ps(), l1 = l0, l2 = l0, l3 = l0, h0 = l0, h1 = l0, h2 = l0, h3 = l0;
         for (int i = 0; i < nb; ++i, b += 36) {
             const float* xp = x + 64 * i;
-            for (int c = 0; c < 4; ++c) {
-                const __m128i raw = _mm_loadl_epi64((const __m128i*) (b + 4 + 8 * c));
-                const __m128i ql = _mm_shuffle_epi8(tab, _mm_and_si128(raw, m4));
-                const __m128i qh = _mm_shuffle_epi8(tab, _mm_and_si128(_mm_srli_epi16(raw, 4), m4));
-                const __m256 d = _mm256_set1_ps(g_sl.v[b[c]]);
-                const __m256 wl = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ql)), d);
-                const __m256 wh = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qh)), d);
-                lo[c] = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 16 * c), wl, lo[c]);
-                hi[c] = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 16 * c + 8), wh, hi[c]);
-            }
+            nvfp4_s256(b, 0, xp, l0, h0);
+            nvfp4_s256(b, 1, xp, l1, h1);
+            nvfp4_s256(b, 2, xp, l2, h2);
+            nvfp4_s256(b, 3, xp, l3, h3);
         }
-        const __m256 l = _mm256_add_ps(_mm256_add_ps(lo[0], lo[1]), _mm256_add_ps(lo[2], lo[3]));
-        const __m256 h = _mm256_add_ps(_mm256_add_ps(hi[0], hi[1]), _mm256_add_ps(hi[2], hi[3]));
+        const __m256 l = _mm256_add_ps(_mm256_add_ps(l0, l1), _mm256_add_ps(l2, l3));
+        const __m256 h = _mm256_add_ps(_mm256_add_ps(h0, h1), _mm256_add_ps(h2, h3));
         out[r - r0] = tree256(l, h);
     }
 }
@@ -303,11 +328,6 @@ inline void iq2f_group(const uint8_t* b, float d, int ib, const float* (&t)[4], 
 }
 // (the chains' registers by name: a chain picked by a run-time index would live in memory, each multiply-add then
 //  waiting on a store - the first rows' bottleneck)
-#if defined(_MSC_VER)
-#define IK2L_AI __forceinline
-#else
-#define IK2L_AI __attribute__((always_inline)) inline
-#endif
 // a group's two sub-blocks (IQ2, AVX-512): chains c0 (sub-block 2 ib) and c1 (2 ib + 1)
 template <int TY>
 IK2L_T512 IK2L_AI void iq2f_g512(const uint8_t* b, float d, int ib, __m512 x0, __m512 x1, __m512& c0, __m512& c1) {
@@ -621,8 +641,24 @@ size_t node_room(int n) {
 
 int numa_parts() {
     if (const char* e = std::getenv("IK2_LANE_NUMA"); e && !std::atoi(e)) return 1;
-    const int n = (int) cpu_nodes().size();
-    return n >= 2 ? n : 1;
+    // (worked out once, on the first caller's thread - the load's, before any thread is pinned.  A process kept to
+    //  part of the PC's CPUs - taskset, a container's CPU set - gets no placement: its lane cannot sit on every node,
+    //  and rows placed on a node without workers are only further away)
+    static const int parts = [] {
+        const auto nodes = cpu_nodes();
+        const int n = (int) nodes.size();
+        if (n < 2) return 1;
+#if defined(__linux__)
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        if (sched_getaffinity(0, sizeof cs, &cs) == 0)
+            for (const auto& nd : nodes)
+                for (int c : nd.second)
+                    if (c < CPU_SETSIZE && !CPU_ISSET(c, &cs)) return 1;
+#endif
+        return n;
+    }();
+    return parts;
 }
 
 int place(const std::vector<Span>& spans) {
@@ -740,27 +776,56 @@ Server::~Server() {
                             hist_[i].n, hist_[i].sum / (double) hist_[i].n, hist_[i].gu / (double) hist_[i].n, hist_[i].max);
 }
 int Server::threads() const { return lane_->threads() + 1; }
+void Server::set_active(int n) { lane_->set_active(n - 1); }
+int Server::active() const { return lane_->active() + 1; }
+int logical_cpus() { return hy4::Lane::cpus(); }
+bool cpu_times(double& all_us, double& self_us) { return hy4::cpu_times(all_us, self_us); }
+bool cpu_times_own(double& all_us, double& self_us, bool& exact) { return hy4::cpu_times_own(all_us, self_us, exact); }
+void relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    // (by the clock: a pause is ~140 cycles on some CPUs and ~10 on others)
+    const auto t0 = std::chrono::steady_clock::now();
+    do {
+        for (int i = 0; i < 16; ++i) _mm_pause();
+    } while (std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(20));
+#else
+    std::this_thread::yield();
+#endif
+}
 double Server::us_expert(int fmt) const { return us_[fmt & 1].load(); }
 
 void Server::compute(int layer, const int* e, const float* sg, const float* su, int n, const float* xin, float* y) {
     const LayerW& Ly = L_[(size_t) layer];
     const int pg = (F_ + kGuRows - 1) / kGuRows, pd = (C_ + kDownRows - 1) / kDownRows;
     const auto t0 = std::chrono::steady_clock::now();
-    // (with the experts over the NUMA nodes, place(): a piece's input - x, then the expert's h - copied into the
-    //  worker's own buffer first and its rows read from there.  The same values, so the same bits; read in place, the
-    //  lines every worker on both sockets shares made a 1-expert job's down pieces ~5x slower on Jupiter's Xeons)
+    // A piece's input read from the worker's own copy, made once a job and expert: the same values, so the same
+    // bits.  The down pieces' input is the h the gate / up pieces have just written from every core: read in place,
+    // a job's down pieces ran several times slower on all workers at once while those lines were still passed
+    // between the cores (one-expert jobs mostly, in some starts and not in others; on two sockets ~5x on every
+    // job).  The gate / up pieces' x is written by the GPU alone: copied only with the experts over the NUMA nodes
+    // (place()), where its lines are shared across the sockets.
     const bool own = parts_ > 1;
-    auto local = [&](const float* v, int len) -> const float* {
-        thread_local std::vector<float> buf;
-        if (buf.size() < (size_t) len + 16) buf.resize((size_t) len + 16);
-        float* b = (float*) (((uintptr_t) buf.data() + 63) & ~(uintptr_t) 63);
-        std::memcpy(b, v, (size_t) len * 4);
+    static std::atomic<unsigned long long> jobs{0};   // (every lane's jobs: a number names one job's input)
+    const unsigned long long job = ++jobs;
+    auto local = [&](const float* v, int len, int k) -> const float* {
+        struct Own {
+            unsigned long long job = 0;
+            int k = 0;
+            std::vector<float> buf;
+        };
+        thread_local Own o;
+        if (o.buf.size() < (size_t) len + 16) o.buf.resize((size_t) len + 16), o.job = 0;
+        float* b = (float*) (((uintptr_t) o.buf.data() + 63) & ~(uintptr_t) 63);
+        if (o.job != job || o.k != k) {
+            std::memcpy(b, v, (size_t) len * 4);
+            o.job = job, o.k = k;
+        }
         return b;
     };
     lane_->parallel_for(n * pg, [&](int p) {
         const int k = p / pg, r0 = (p % pg) * kGuRows, r1 = std::min(F_, r0 + kGuRows);
         const uint8_t* base = Ly.base + (size_t) e[k] * Ly.stride;
-        const float* xv = own ? local(xin, C_) : xin;
+        const float* xv = own ? local(xin, C_, -1) : xin;
         float g[kGuRows], u[kGuRows];
         rows(Ly.ty_gu, base, C_, r0, r1, xv, g);
         rows(Ly.ty_gu, base + Ly.off_up, C_, r0, r1, xv, u);
@@ -773,7 +838,7 @@ void Server::compute(int layer, const int* e, const float* sg, const float* su, 
         const int k = p / pd, r0 = (p % pd) * kDownRows, r1 = std::min(C_, r0 + kDownRows);
         const uint8_t* base = Ly.base + (size_t) e[k] * Ly.stride + Ly.off_down;
         const float* hk = h_.data() + (size_t) k * F_;
-        rows(Ly.ty_d, base, F_, r0, r1, own ? local(hk, F_) : hk, y + (size_t) k * C_ + r0);
+        rows(Ly.ty_d, base, F_, r0, r1, local(hk, F_, k), y + (size_t) k * C_ + r0);
     }, parts_ > 1 ? &d_node_ : nullptr);
 }
 

@@ -361,6 +361,7 @@ public:
     // next half continue through its own layers (and, if it is the last, the head).
     int l0_ = 0, l1_ = 0;
     int dev_ = 0;
+    int auto_helper_dev_ = -1;                             // HIP heterogeneous auto-selected integrated helper device
     int n_parts_ = 1;                                      // the devices the layers are split across (the CPU lane's share)
     int part_ = 0;                                         // ... and which of them this one is (0 = the first layers)
     // THE HEAD SPLIT (an EXL3 pack on 3+ parts; MAYA_GLM_HEAD_SPLIT=0: off): a pipelined window's pick on the last
@@ -374,6 +375,7 @@ public:
     float* hh_x_ = nullptr;            // (the helper) kPipeSlots head inputs (n_embd), their logits (n_vocab - c0)
     float* hh_lg_ = nullptr;
     int* hh_pair_ = nullptr;           // ... and their argmax pairs (argmax_pair)
+    uint8_t* hh_xq_ = nullptr;         // (the helper) the slots' staged q8_1 - a NATIVE half's rows need them (mv's rule)
     cudaStream_t hh_s_ = nullptr;      // ... the stream they run on (the highest priority)
     cudaEvent_t hh_ev_[64] = {};       // ... a slot's result out (pair or logits copied to the host)
     float* hd_x_ = nullptr;            // (the helper) a draft's head rows (kWinMax x n_embd), their logits (n_vocab - c0)
@@ -385,13 +387,28 @@ public:
     float* slot_bounce_ = nullptr;     // AMD: slot_bounce()'s, pinned once
     bool slot_bounce_tried_ = false;
     float* ht_x_h_ = nullptr;          // (the last part) pinned: the slots' head inputs, the helper's logits, pairs
+    uint8_t* ht_xq_h_ = nullptr;       // ... their q8_1 activations out to the helper (a native half's own input)
     float* ht_lg_h_ = nullptr;
     int* ht_pair_h_ = nullptr;
     int* ht_pair_d_ = nullptr;         // ... on the device: [slot][2] own pair, [slot][2] the helper's
     cudaEvent_t ht_ev_[64] = {};       // ... a slot's head input out to the host
+    // MAYA_GLM_MTP_HEAD_SPLIT: the draft sweep's share on the helper - its staged q8_1 activation (dflash's hd_x_ /
+    // hd_lg_ / hd_s_ above ride again: idle on an MTP recipe), the go / done events, and the pinned hop for the
+    // unpeered case; the CHECK's unsplit row and its two picks compared on the host
+    float* hd_xq_ = nullptr;
+    uint8_t* hd_hop_h_ = nullptr;
+    bool hd_pin_ = false;
+    cudaEvent_t hd_ev_in_ = nullptr, hd_ev_out_ = nullptr;
+    float* mtp_chk_lg_ = nullptr;
+    int* mtp_chk_tok_ = nullptr, * mtp_chk_h_ = nullptr;   // (pinned: the picks)
     bool head_split_ready() const { return head_helper_ != nullptr && ht_x_h_ != nullptr && ht_pair_d_ != nullptr; }
     bool head_split_link(Glm5Model* helper, std::string& err);   // (the last part, after the load) the helper's buffers
     bool win_head_split(int t, int sl, const float* hx, float* lg, std::string& err);
+    /// MAYA_GLM_MTP_HEAD_SPLIT: the draft sweep's tail onto the pick helper - fast_mtp's first head job (void*: an
+    /// MvJob) with its n_out taken down to this part's share [0, c0) on success; false: untouched, the unsplit sweep.
+    /// The join (same header's mtp_head_split_join) puts the helper's slice back before the pick
+    bool mtp_head_split(void* o0, cudaStream_t s);
+    void mtp_head_split_join(cudaStream_t s);
     std::vector<int> split_devs_;                          // ... and the CUDA devices of all of them, part by part
     std::unique_ptr<Glm5Model> split_next_;
     // TENSOR PARALLEL (MAYA_GLM_TP=N, src/core/glm_tp.cu): this instance is member `rank` of n; it holds every layer
@@ -402,6 +419,7 @@ public:
         int rank = 0, n = 1;
         int h0 = 0, h1 = 0;
         std::vector<int> f0, f1;   // per layer (absolute index)
+        int v0 = 0, v1 = 0;        // output.weight row slice [v0, v1) when sharded (0..0 = whole on head)
         bool head = false;
     };
     TpSlice tp_;
@@ -409,8 +427,12 @@ public:
     struct GlmTpGroup* tpg_ = nullptr;   // the host side (owned by member 0)
     unsigned tp_seq_ = 0;             // this member's all-reduce count (the host counts the same)
     bool tp_on() const { return tp_.n > 1; }
+    bool tp_p2p_on() const;
     bool load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs, std::string& err);
-    bool tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err);
+    bool tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err,
+                 bool shard_head = false, double* max_member_bytes = nullptr);
+    bool tp_plan_fits(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs, bool& p2p_ok,
+                      bool& fits);
     /// a loaded tensor's TP cut: 0 whole, 1 rows [a0, a1), 2 columns [a0, a1) (elements of ne0), 3 not on this member
     struct TpCut {
         int mode = 0;
@@ -418,8 +440,31 @@ public:
     };
     TpCut tp_cut(const std::string& name) const;
     void tp_all_reduce(float* buf, cudaStream_t s);
+    void tp_all_reduce_rows(float* buf, int T, cudaStream_t s);
+    void tp_run_parallel(const std::function<void(int)>& fn);
     bool fast_token_tp(int32_t token, std::string& err);
+    bool prefill_run_tp(const std::vector<int32_t>& tokens, std::string& err);
     void tp_destroy();
+    std::vector<Glm5Model*> all_parts() {
+        std::vector<Glm5Model*> out;
+        if (tp_on() && !tp_peers_.empty()) {
+            out.push_back(this);
+            for (auto& m : tp_peers_) out.push_back(m.get());
+        } else {
+            for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) out.push_back(m);
+        }
+        return out;
+    }
+    std::vector<const Glm5Model*> all_parts() const {
+        std::vector<const Glm5Model*> out;
+        if (tp_on() && !tp_peers_.empty()) {
+            out.push_back(this);
+            for (const auto& m : tp_peers_) out.push_back(m.get());
+        } else {
+            for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) out.push_back(m);
+        }
+        return out;
+    }
     // parallel split load: parts take the RAM budget in part order, then pin their RAM tiers in part order too
     // (wait_pin / pass_pin); CPU lane setup waits until all have loaded
     struct SplitLoad {
@@ -676,6 +721,14 @@ public:
     void fast_ahead_route(int il, const int* ids, unsigned int miss, const short (*ahead)[8]);   // LOOKAHEAD
     void fast_ahead_reader();
     bool fast_boundary(std::string& err);                  // between tokens: apply finished promotions
+    // a route's host bookkeeping (counts, ticks, the slots its promotions and prefetches filled; F->mu held): at once,
+    // or for a provisional route (gf::ProvLog) once its window's keep is out - fast_prov_resolve applies the pending
+    // routes of the kept tokens and drops the others (wait: the keep may still be on its way from the main thread)
+    struct ProvRoute;
+    uint64_t fast_book(const ProvRoute& r);
+    void fast_prov_resolve(bool wait);
+    void win_prov_commit(int keep);                        // a part's prov_commit and its keep (window_commit, win_pipe_end)
+    unsigned int win_serial_ = 0;                          // the head: the pipelined windows begun (gf::ProvLog's serial)
     int fast_sample(maya::kernels::SamplerParams& sp, std::string& err);   // this half's logits, sampled on its stream
     int fast_sample_verify(maya::kernels::SamplerParams& sp, std::string& err);   // speculative sampling's verify
     int64_t ram_budget_ = -1;                              // bytes of pinned RAM tier for this half (-1: derive)
@@ -700,6 +753,9 @@ public:
     uint64_t kv_stage_bytes_ = 0;                            // the prompt path's staging copy (the first sequence's)
     void kv_stream_reset_maps();                             // nothing resident (reset, slot_load)
     float* snap_pool_ = nullptr;
+    bool snap_host_ = false;
+    static bool snap_buf_alloc(float** p, size_t floats, bool host);
+    static void snap_buf_free(float*& p, bool host);
     std::vector<int> dsa_layers() const;                   // this half's DSA layers (NextN block first), slot order
     void snap_pool_copy(bool restore);
     int64_t snap_pos_ = -1;
@@ -822,7 +878,7 @@ public:
                                  // backup is not needed)
     float* spec_hop_h_[2] = {nullptr, nullptr};            // pinned hop slots by position parity
     cudaEvent_t spec_ev_hop_[2] = {nullptr, nullptr};
-    bool spec_kda_copy(bool restore);
+    bool spec_kda_copy(bool restore, bool parallel = false);
     size_t spec_kda_bytes() const;                         // the head's saved recurrent states on this part
     bool spec_kda_reserve(std::string& err);               // ... taken at setup, before the expert pool
     // the speculative decode on a split of more than two parts: the HEAD GROUP is this part and the ones after it
@@ -841,7 +897,7 @@ public:
     /// samples.  On by default on the Strix / Gorgon Halo APUs (gfx115x, mtp_decode_default) - not for a glm-dsa model
     /// (dsa), which takes it only with MAYA_GLM_MTP_DECODE=1; =1 elsewhere, =0 off.  mtp_ready(): this model was set
     /// up for it.
-    static bool mtp_decode_wanted(int dev, int n_parts, bool dsa);
+    static bool mtp_decode_wanted(int dev, int n_parts, bool dsa, bool has_helper = false);
     bool mtp_ready() const;
     bool decode_mtp(maya::kernels::SamplerParams& sp, int64_t max_new, const std::function<bool(int)>& emit,
                     int64_t& produced, std::string& err);
@@ -901,6 +957,7 @@ public:
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool;
         GlmStateLayout lay;   // glm-dsa B4.1
         float *snap = nullptr, *snap_pool = nullptr, *kda_bak = nullptr;
+        bool snap_host = false;
         int last_tok = -1;
         std::vector<int64_t> img_pos;
         std::vector<float> img_rows;
@@ -1055,7 +1112,7 @@ public:
     /// greedy) row t's sample at counter sp->counter + t: what token-at-a-time decode would pick there.  Leaves the
     /// position at +T; window_commit(n) keeps the first n tokens (1 <= T <= kWinMax).
     bool window(const int32_t* tokens, int T, int32_t* out, std::string& err,
-                const maya::kernels::SamplerParams* sp = nullptr);
+                const maya::kernels::SamplerParams* sp = nullptr, bool fresh = true);
     /// The same window PIPELINED over a split: the tokens go through the token path one after another, each part
     /// starting token t + 1 as soon as it has handed token t on, so the parts work on different tokens at once (a
     /// window costs about one token's pass plus (T - 1) of the slowest part's, where window() runs the parts one after

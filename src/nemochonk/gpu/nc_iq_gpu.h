@@ -1,0 +1,126 @@
+// Project Maya - nemochonk
+//
+// Single-source CUDA / HIP / SYCL IQ and K-quant GPU kernels for NemoChonk:
+//   - Routed MoE experts (up + clamped_relu2, down * weight): IQ2_XXS, IQ2_XS, IQ2_S,
+//     IQ3_XXS, IQ3_S, IQ4_XS, Q2_K, Q3_K, Q4_K, Q6_K (decode dp4a, grouped prefill dp4a,
+//     HIP RDNA3/3.5/4 BF16 WMMA grouped prefill, and FP16 dequant for SYCL oneMKL/XMX).
+//   - Dense / embedding support for Q6_K (and generic IQ fallback) alongside existing BF16 / Q8_0 / F32.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace nc {
+
+// True when `type` is supported for routed MoE experts (MXFP4 + IQ2/IQ3/IQ4_XS + Q2_K/Q3_K/Q4_K/Q6_K).
+bool iq_gpu_expert_supported(uint32_t type);
+
+// True when `type` is an IQ / K-quant type handled by nc_iq_gpu.cu (everything in iq_gpu_expert_supported except MXFP4).
+bool iq_gpu_is_iq_or_k(uint32_t type);
+
+// True when `type` is supported by the HIP RDNA3/3.5/4 BF16 WMMA grouped MoE kernels.
+bool iq_gpu_wmma_supported(uint32_t type);
+
+// Decode / verify-window MoE up projection (with fused clamped_relu2):
+//   y[(t * k + slot) * n_out + row] = clamped_relu2(W_up[ids[t*k+slot], row] . x[t])
+// xq: int8_t [T, n_in] quantized per 32 elements with float scales xd [T, n_in / 32].
+void iq_gpu_launch_moe_up_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                               uint64_t expert_stride, int n_in, int n_out,
+                               const int32_t * ids, int k, int T,
+                               const void * xq, const float * xd, float * y, void * stream);
+
+// Decode / verify-window MoE down projection (scaled by router weight):
+//   slot_out[(t * k + slot) * n_out + row] = wts[t*k+slot] * (W_dn[ids[t*k+slot], row] . xup[t*k+slot])
+void iq_gpu_launch_moe_down_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                 uint64_t expert_stride, int n_in, int n_out,
+                                 const int32_t * ids, const float * wts, int k, int T,
+                                 const void * xq, const float * xd, float * slot_out, void * stream);
+
+// Grouped multi-token MoE up projection (dp4a, handles T >= 2 up to C = 2048/4096):
+// Reads each active expert's weights once per 16-token chunk. Supports wave_local for SYCL staged waves.
+void iq_gpu_launch_moe_up_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                       uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                       const int32_t * uniq_eids, const int32_t * exp_off,
+                                       const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                       const void * xq, const float * xd, float * y,
+                                       bool wave_local, void * stream);
+
+// Grouped multi-token MoE down projection (dp4a, handles T >= 2 up to C = 2048/4096).
+void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                         uint64_t expert_stride, int n_in, int n_out, int max_u,
+                                         const int32_t * uniq_eids, const int32_t * exp_off,
+                                         const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                         const float * wts, const void * xq, const float * xd,
+                                         float * slot_out, bool wave_local, void * stream);
+
+// HIP RDNA3/3.5/4 native BF16 WMMA grouped MoE up / down projections (no-op / throws outside HIP WMMA builds).
+void iq_gpu_launch_moe_up_grouped_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                       uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                       const int32_t * uniq_eids, const int32_t * exp_off,
+                                       const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                       const float * latent_d, const short * latent_bf16,
+                                       short * y_bf16, void * stream);
+
+void iq_gpu_launch_moe_down_grouped_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                         uint64_t expert_stride, int n_in, int n_out, int max_u,
+                                         const int32_t * uniq_eids, const int32_t * exp_off,
+                                         const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                         const float * wts, const short * x_bf16,
+                                         float * slot_out, void * stream);
+
+// CUDA sm_70+ FP16 WMMA Tensor Core grouped MoE up / down projections (x16 / y_h are __half device pointers).
+void iq_gpu_launch_moe_up_grouped_cuda_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                            uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                            const int32_t * uniq_eids, const int32_t * exp_off,
+                                            const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                            const void * x16, const float * x16_scale,
+                                            void * y_h, void * stream);
+
+void iq_gpu_launch_moe_down_grouped_cuda_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                              uint64_t expert_stride, int n_in, int n_out, int max_u,
+                                              const int32_t * uniq_eids, const int32_t * exp_off,
+                                              const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                              const float * wts, const void * x_h,
+                                              float * slot_out, void * stream);
+
+// Dequantize [n_out, n_in] IQ/K-quant matrix rows [row0 .. row0 + n_rows) into FP16 dst [n_rows, n_in],
+// multiplied by `w_scale` (for SYCL oneMKL / XMX GEMM and dense Q6_K prefill).
+// dst is a device pointer to `__half` (uint16_t storage).
+void iq_gpu_dequant_to_f16(uint32_t type, const uint8_t * W, void * dst_f16,
+                           int row0, int n_rows, int n_in, float w_scale, void * stream);
+
+// Dense / single-matrix dp4a GEMM for T <= 8 (supports Q6_K and all IQ/K types; optional fused clamped_relu2).
+void iq_gpu_launch_dense_dp4a(uint32_t type, const uint8_t * W, const void * xq, const float * xd,
+                              float * y, int y_stride, int n_out, int n_in, int T,
+                              bool relu2, void * stream);
+
+// Token embedding lookup for Q6_K (replicated across S streams, matching embed_q8_0_kernel / embed_tokens_q8_0_kernel).
+void iq_gpu_launch_embed_q6_k(const uint8_t * row_d, float * dst, int E, int S, void * stream);
+void iq_gpu_launch_embed_tokens_q6_k(const uint8_t * table_d, uint64_t rb, const int32_t * d_tokens,
+                                     float * dst, int E, int S, int T, void * stream);
+
+// Standalone self-test helper (used by nc_test_iq_gpu): quantizes FP32 [rows, n_in] to Q8_0 (int8 xq + float xd) on GPU.
+void iq_gpu_quant_x_q8(const float * x, int x_stride, int8_t * xq, float * xd,
+                       int n_in, int rows, void * stream);
+
+// Standalone self-test helper: builds CSR grouping (uniq_eids, exp_off, sorted_pairs, d_n_uniq) on GPU.
+void iq_gpu_group_pairs(const int32_t * ids, int n_pairs, int n_exp,
+                        int32_t * uniq_eids, int32_t * exp_off, int32_t * sorted_pairs,
+                        int32_t * d_n_uniq, void * stream);
+
+// True if this GPU device supports HIP BF16 WMMA (gfx11xx / gfx12xx on HIP, false elsewhere).
+bool iq_gpu_device_has_hip_wmma(int runtime_dev);
+
+// True if this GPU device supports CUDA FP16 WMMA (sm_70+ on CUDA, false elsewhere).
+bool iq_gpu_device_has_cuda_wmma(int runtime_dev);
+
+// Backend-agnostic GPU memory/sync helpers for standalone unit tests (CUDA / HIP / SYCL).
+int    iq_gpu_device_count();
+void   iq_gpu_set_device(int dev);
+void * iq_gpu_alloc(size_t bytes);
+void   iq_gpu_free(void * ptr);
+void   iq_gpu_h2d(void * dst, const void * src, size_t bytes);
+void   iq_gpu_d2h(void * dst, const void * src, size_t bytes);
+void   iq_gpu_sync();
+
+}  // namespace nc

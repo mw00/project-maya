@@ -54,9 +54,11 @@ struct Finish {
     int rd = 0, pos = 0, inverse = 0, vpp = 1, pos_step = 1;
     const float* freqs = nullptr;   // rd / 2 values
     int quant = 0;
+    int pad0_ = 0;   // (the holes before the pointers as members: the graphs audit reads the bytes whole - #1728)
     uint16_t* dst = nullptr;
     long long dst_stride = 0;
     int dst_f16 = 0;
+    int dst_og = 0;   // >0: grouped [dst_og][T][vpp/dst_og] dst layout (f.vpp % dst_og == 0); else flat [T][vpp]
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
     // (DS4_DECODE_TRIM 2) non-null: the values written to x also rounded to int8 as gguf mv rounds a Q8_0 job's input
@@ -65,9 +67,12 @@ struct Finish {
     int8_t* q8 = nullptr;
     float* q8d = nullptr;
 };
+static_assert(sizeof(Finish) == 104, "Finish must have no implicit padding bytes (MAYA_DS4_GRAPHS' audit, #1728)");
 /// a packed FP4 row's bytes (Finish::pdst): len / 2 of codes, a scale byte a group (quant 2: 16 values, quant 3: 32)
 constexpr size_t fp4_row_bytes(int len, int quant) { return (size_t) len / 2 + (size_t) len / (quant == 2 ? 16 : 32); }
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s);
+/// (DS4_Q_F16) in-place RoPE on the trailing rd FP16 values of each of n_vec vectors (len values apart, vpp per token).
+void rope_f16_inplace(uint16_t* x, int n_vec, int len, int rd, int pos, int vpp, const float* freqs, cudaStream_t s);
 
 /// Hyper-Connections, row t of each [T][..] array: mixes[t][m] = (h_flat . fn[m]) * rsqrt(mean(h_flat^2) + eps), then
 /// pre / post / comb as hc_split_sinkhorn (comb[t][j * hc + k], j the source stream, k the destination).  Strides: mixes
@@ -110,11 +115,27 @@ struct HcFuse {
 /// T rows (DS4_HC_FUSE=2: a decode window's): row t's at hc_split's / hc_pre_norm's / q8's strides - mixes + 32 t,
 /// pre / post / pre_copy + 8 t, comb + 64 t, h + hc dim t, mix + 8 t, x / q + dim t, qd + dim / 32 t
 void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T = 1);
+/// (DS4_HC_MSN) hc_mix on h (hc_post's output, in memory) and hc_split_pre_norm (f) in one launch: grid (nmb + 1, T)
+/// of 1024 threads, nmb = ceil(n_mix / 4).  Block b < nmb holds four of hc_mix_kernel's blocks (m = 4 b + its 256-thread
+/// group), each its code and block_sum's order on its own 8 warps; the row's group that ends its mixes last (a count a
+/// row in cnt, set back to 0 by it) runs hc_split_pre_norm's split warp on them.  Block nmb is hc_split_pre_norm's norm
+/// block as it is - the same bits.  f.mixes the mixes' rows (32 apart), f.h = h; hc 4, n_mix <= 32, dim <= 8192.
+struct HcMsn {
+    const float* fn = nullptr;
+    int n_mix = 0;
+    float mix_eps = 0.0f;
+    unsigned* cnt = nullptr;
+    HcFuse f;
+};
+void hc_msn(const HcMsn& a, cudaStream_t s, int T);
 /// Abliteration: y[t] -= scale * r (r . y[t]) for each of the T rows (r unit length, [dim]).
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
 /// rsqrt(mean(h_row^2) + eps) - hc_mix's value up to the dots' summation order.
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);
+/// (DS4_HC_MIX_FUSED) fused chunk hc_mix + rms scale in one read of h (hcdim % 256 == 0, 1 <= n_mix <= 32).
+bool hc_mix_scale_chunk(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
+                        cudaStream_t s);
 
 /// y[t][r] = alpha * sum_k W[r][k] x[t][k], W F16 bits [n][k] (the indexer's weights_proj).
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s);
@@ -144,10 +165,14 @@ void gemv_f32(GateW W, const float* x, int n, int k, int T, float* y, int ldy, c
 /// (DS4_ROUTE_FUSE) gemv_f32 for one token (T 1) of two matrices on the same x in one launch: y0 = x W0 (n0 rows), y1 =
 /// x W1 (n1 rows), each row gemv_f32's bits.  k a multiple of 4, else false and nothing launched; false too when the
 /// launch did not go in.  (=2) T up to kWin tokens: x's rows k apart, y0's and y1's ldy apart (ldy >= n0, n1).
+/// (DS4_X_EARLY) xdst: x's T rows also copied there (xpitch floats apart: the request's rows, host memory) by extra
+/// blocks of the same launch, beside the dots; *x_copied says whether this launch did (the one-token kernels' paths
+/// only: T 1, DS4_ROUTER_ROWS 2 or 0)
 bool gemv_f32_pair(const float* W0, int n0, float* y0, const float* W1, int n1, float* y1, const float* x, int k,
-                   cudaStream_t s, int T = 1, int ldy = 0);
+                   cudaStream_t s, int T = 1, int ldy = 0, float* xdst = nullptr, size_t xpitch = 0,
+                   bool* x_copied = nullptr);
 bool gemv_f32_pair(GateW W0, int n0, float* y0, GateW W1, int n1, float* y1, const float* x, int k, cudaStream_t s,
-                   int T = 1, int ldy = 0);
+                   int T = 1, int ldy = 0, float* xdst = nullptr, size_t xpitch = 0, bool* x_copied = nullptr);
 
 /// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows 1024 apart), the top `k` of scores + bias;
 /// weights from the unbiased scores, normalized to sum 1 (+1e-20) and times route_scale -> idx[t][i], w[t][i] (rows
@@ -161,6 +186,10 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);
+/// (DS4_SH_F16) swiglu reading FP16 g/u and writing FP16 h directly (skips widen + rows_f16).
+void swiglu_f16_io(const uint16_t* g, const uint16_t* u, int n, float lim, uint16_t* h, cudaStream_t s);
+/// (DS4_GATE_GEMM) convert n BF16 weights to FP16 in place / staging for chunk GEMM routing.
+void bf16_to_f16(const uint16_t* src, uint16_t* dst, size_t n, cudaStream_t s);
 /// (DS4_DECODE_TRIM 1) swiglu, its stored values also rounded to int8 as gguf mv rounds a Q8_0 job's input: q [n],
 /// qd [n / 32], 32-blocks of the flat array (rows of k values, k % 32 == 0, are rows of q k apart).  n % 32 == 0
 /// (false, nothing launched, otherwise)
@@ -203,6 +232,21 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, bool tc = true);
+/// index_score_rows' keys a row each: row t's conversation's own array.  Passed by value with the launch, so the
+/// caller may fill the next layer's at once (#1743: a pinned host array uploaded with cudaMemcpyAsync and filled again
+/// for the next layer before the copy ran gave a row another layer's keys)
+struct KeyRows {
+    const void* p[kWin];
+};
+/// index_score over the rows of several conversations: the keys a row each (k_rows.p[t]), otherwise index_score's -
+/// the multi window's per-run chains one launch, each row's picks the per-run call's, bit for bit.  The tensor
+/// cores' kernel takes one base only: false when it is on (index_rows_ok tells beforehand), the caller its per-run
+/// calls
+bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
+                      const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
+                      cudaStream_t s, int kfmt = kKvFp4p);
+/// whether index_score_rows serves this device now (the tensor cores' kernel off): false, its caller falls back
+bool index_rows_ok();
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k) - those above the k-th value, then of the values equal to it the
 /// first, each run in position order (the same every run).  r.k[t] >= r.n[t] takes them all.
@@ -251,7 +295,12 @@ struct AttnRows {
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
+                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
+                 const Finish* fin = nullptr, bool* fin_done = nullptr, const uint16_t* q16 = nullptr);
+/// Whether sparse_attn(kKvFp4, kAttnWmma) runs the RDNA WMMA kernel on the current device (accepts q16 and fused fin).
+bool sparse_attn_wmma_ready(int heads, int d);
+/// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets
+/// *fin_done; elsewhere *fin_done stays false and the caller runs finish)
 /// Whether sparse_attn (kKvFp4, heads_per_block 0) takes T queries through the few-queries path: the selected rows
 /// decoded into scr, then the BF16 rows' kernel.
 bool attn_few(int T, int sel_stride, const AttnScratch* scr);
@@ -271,6 +320,13 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:
 /// the ring's rows as they lie).
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s);
+/// (DS4_KV_ONE) ring_to_ext (n rows), finish (the T KV rows, f.dst into ext row n ..) and ext_to_ring in one launch, the
+/// same bits; false (nothing launched) where it does not cover the case (packed / int8 finish, T > n, d % 32)
+/// (DS4_FIN_FOLD) qx: q's nq vectors (len values, qstride apart) finished by fq in the same launch, past the window's
+/// blocks (finish's code, the same bits); false (nothing launched) where fq is packed / int8
+bool kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int T, int len, long long stride,
+             const Finish& f, uint8_t* backup, cudaStream_t s, float* qx = nullptr, int nq = 0, long long qstride = 0,
+             const Finish* fq = nullptr);
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s,
                  uint8_t* backup = nullptr);
 
@@ -384,11 +440,13 @@ struct Resp {
 /// for the host to say so (the host answers the same later); not while the host is kRing / 2 requests behind.
 /// count given (n unsigned on the device): each kept pick adds one to count[expert] - the expert profile's routes of a
 /// layer the host never sees (every expert in VRAM: no request, issue #501); the picks themselves unchanged.
+/// prior > 0 (DS4_ROUTE_PRIOR, changes the answers): an expert vram[] holds gains prior on its selection score; the
+/// weights stay the unbiased scores' (route_pair's RoutePair::prior the same).
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
-                   const unsigned* host_done = nullptr, unsigned* count = nullptr);
+                   const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
@@ -418,10 +476,31 @@ struct RoutePair {
     int T = 1;   // (=2: a window's rows, 1 .. kWin)
     float rs_w = 0.0f;   // (route_pair sets these from MAYA_DS4_RESIDENT_SKIP_W / _TOPK)
     int rs_k = 0;
+    int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
+    int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
+    unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
+    float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
+/// (DS4_ATTN_PF) wait_seq with a read ahead beside it: block 0 waits for *seq_ptr == seq as wait_seq_kernel does, then
+/// writes tok to *stop (device memory; tok: a launch's own, the device's count of them - a seq can come again on another
+/// slot); blocks 1.. meanwhile read pf's ranges in order (all of them on range 0, then range 1, ...), 8 uint4 a thread
+/// in flight, plain loads (the Infinity Cache keeps what they read for the GEMVs after the wait), and stop at the ranges'
+/// end or within one step of seeing *stop == tok.  Nothing is written but *stop
+/// (and sink, never in practice: it keeps the loads): the same results as wait_seq.  blocks: the read ahead's blocks
+struct PfSet {
+    static constexpr int kMax = 24;
+    const uint4* p[kMax];
+    unsigned n[kMax];   // uint4s
+    int nr = 0;
+};
+void wait_seq_pf(const unsigned* seq_ptr, unsigned seq, const PfSet& pf, unsigned* stop, unsigned tok, int blocks,
+                 cudaStream_t s);
+/// DS4_MOE_LATE_PART: out[t] += part[t] (part rows `stride` floats apart) for every t < T with flag[t] != 0 - the host's
+/// answer added after a group's all-reduce, the same F32 add on every member
+void add_part_rows(float* out, int T, int dim, const float* part, size_t stride, const int* flag, cudaStream_t s);
 /// The helper GPU's share of request seq (DS4_HELPER): waits on the device until req holds it - or a later one, or
 /// *quit: nothing taken - then its T tokens' picks the helper holds (tab[expert] its blob, 0: not held; n experts) into
 /// plan[t][i] (rows kPicks apart, every other entry 0) with their weights w[t][i], the tokens' x (dim floats each, rows
@@ -517,9 +596,29 @@ constexpr int kAr2Piece = 8192;   // (float4s a piece: 128 KB of F32 rows, 64 KB
 /// *pairs[2i] = pairs[2i + 1] for i < n (pairs: host-mapped or device memory): table entries set in one launch
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s);
 /// A group of two with pflags (DS4_AR2): ar2_kernel, the put and the sums in one pipelined launch
+/// (DS4_AR_POST) hc_post's arguments for allreduce_post: out[t][k][e] = post[t][k] y[t][e] + sum_j comb[t][j][k] res[t][j][e]
+struct HcPost {
+    const float* res = nullptr;
+    const float* post = nullptr;
+    const float* comb = nullptr;
+    int dim = 0, hc = 0;
+    float* out = nullptr;
+};
+/// allreduce, and where it takes the two members' pipelined kernel (DS4_AR2) hc_post(y = x, hp) in its sums' loop -
+/// hc_post_kernel's expression on each summed value, the same bits; false where it did not (the caller runs hc_post)
+/// (DS4_LATE_POST) add_part_rows and then hc_post(y = out, hp) in one launch, the same bits; false (nothing launched) where
+/// it does not cover the case
+bool late_post(float* out, int T, int dim, const float* part, size_t stride, const int* flag, const HcPost& hp,
+               cudaStream_t s);
+bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+                    const HcPost& hp);
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 constexpr int kPeerArBlocks = 64, kPeerArFlagStride = 32;
+// The piece ring (DS4_HIP_PEER_AR=piece, and where two full rows do not fit): floats a peer slot holds - 1 MiB - so a
+// chunk's row is reduced in pieces of at most this many floats and the pool is 2 MiB a rank whatever the chunk, where
+// two full rows are 168 MiB at a 4096-token chunk and 336 MiB at 8192
+constexpr int kPeerPiece = 1 << 18;
 // Optional diagnostic written only by the first block to set the timeout bit.
 struct PeerArFailure {
     unsigned captured = 0, sequence = 0, observed = 0, block = 0, n4 = 0, rank = 0;
@@ -527,6 +626,7 @@ struct PeerArFailure {
 };
 /// Experimental exact two-rank push/reduce. All payload/flag buffers are fine-grained device memory,
 /// and both devices must have peer access enabled. Each rank owns two `stride`-float receive slots
+/// (a call reduces at most `stride` floats: a longer row goes in pieces, each its own call)
 /// and 2*kPeerArBlocks*kPeerArFlagStride flags; `peer_*` points to the other rank's allocations.
 /// Calls on each rank's single stream must have matching shapes/sequence, with no skipped calls.
 /// Initialize all flags to first_seq-1. Sequence wraps modulo2^32, with live distances below2^31.

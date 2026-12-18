@@ -1,0 +1,78 @@
+{
+ "_": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano Preview) on maya-nemochonk. Lossless Maya-L (MXFP4 routed experts + BF16 dense), Maya-M (IQ3_S routed experts + Q8_0 dense), Maya-S (IQ2 mix routed experts + Q8_0 dense), and BF16 vision projector (MTP built in) from peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF, pinned by commit, byte size and sha256.",
+ "name": "NemoChonk-Nano-95B-A7B-Preview",
+ "repo": "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
+ "revision": "111ec930bd54a3c1aaef1352d04a0507b722189d",
+ "license": "Mistral 5 Ecosystem Open-Weight License",
+ "default_kv": "f16",
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "min_p": 0.005
+ },
+ "reasoning_effort": "high",
+ "vision": {
+  "_": "BF16 vision projector (mmproj) from the same repo (folder vision/ at the table's commit), pinned by size and sha256.",
+  "repo": "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
+  "revision": "f8440a01dc6b9e546ccb53e55a2a86999c087141",
+  "folder": "vision",
+  "files": {
+   "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf": [
+    3339266208,
+    "6086fe4e1ac8693e1dcd1f702e3d61e35cddf2646f240ca47c24044270642f98"
+   ]
+  }
+ },
+ "ablate": {
+  "_": "Refusal ablation: NemoChonk-Nano-95B-A7B-Preview direction file (fitted on Maya-L 3-stream wide residual at layer 25, scale 1.75, think=off,on pooled; verified on Maya-L, Maya-M, Maya-S) stored on the Hub as .bin so the model box stays on the 95B model and saved locally as .gguf.",
+  "repo": "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
+  "revision": "cd123c9a3f713c7af9e6a5496f172b94ab32d1fb",
+  "folder": "refusal-directions",
+  "files": {
+   "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin": [
+    12864,
+    "502dd87404ffc754d2e7d418f63ceea8adf38dff20f167abfcd49f09917d82de"
+   ]
+  }
+ },
+ "quants": {
+  "NemoChonk-Nano-95B-A7B-Preview-Maya-S": {
+   "about": "IQ2 experts + Q8_0 dense (MTP built in)",
+   "folder": "Maya-S",
+   "files": {
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-S-IQ2_M.gguf": [
+     38628042176,
+     "72fc45471a23d6ff9d7304a3f76f75dcf0daf467035b008d39fb2adc474fdd86"
+    ]
+   }
+  },
+  "NemoChonk-Nano-95B-A7B-Preview-Maya-M": {
+   "about": "IQ3_S experts + Q8_0 dense (MTP built in)",
+   "folder": "Maya-M",
+   "files": {
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00001-of-00002.gguf": [
+     44439694368,
+     "c2afe4bb13be7054a80157b44d08cba43b4bdc80a8510599bda156ade72867cf"
+    ],
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-M-IQ3_S-00002-of-00002.gguf": [
+     1486456320,
+     "ed452dcadc52b7f4b52e8201aea7e4862c13f3bc04f2c29de4bfe8814045ae9f"
+    ]
+   }
+  },
+  "NemoChonk-Nano-95B-A7B-Preview-Maya-L": {
+   "about": "MXFP4 experts + BF16 dense (lossless, MTP built in)",
+   "folder": "Maya-L",
+   "files": {
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00001-of-00002.gguf": [
+     44087605248,
+     "5fe92c8eb2f4e664bfa79fd3c8befbe892fda778731b909708d7621f3c04080d"
+    ],
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00002-of-00002.gguf": [
+     15873604288,
+     "6680ddce9491ef6bae06fd090137b524b89076b00cef831866d6c0553e2439d1"
+    ]
+   }
+  }
+ }
+}

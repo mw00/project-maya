@@ -22,10 +22,11 @@
 
 namespace ik2::tier {
 
-// IK2_TIER_ORDER (tests): "layers" 1, "picks" 0; anything else (unset, "auto") -1 - by the decode mode
+// IK2_TIER_ORDER (tests): "layers" 1, "picks" 0, "looped" 2; anything else (unset, "auto") -1 - by the decode mode
 inline int forced_order(const char* s) {
     if (!s || !*s) return -1;
     if (!std::strcmp(s, "layers")) return 1;
+    if (!std::strcmp(s, "looped")) return 2;
     if (!std::strcmp(s, "picks")) return 0;
     return -1;
 }
@@ -61,6 +62,26 @@ inline std::vector<int> layer_order(const std::vector<int>& visits, const std::v
         });
         for (int e : ex) out.push_back(l * E + e);
     }
+    return out;
+}
+
+// The looped order: the layers a token runs more than once whole, as layer_order has them (every visit of theirs
+// reads its experts: the most visits a byte first), then the experts of the other layers one by one, the most picked
+// a byte first whatever their layer (ties by key) - not those layers whole: past the looped core the room goes to
+// the experts the profile says a token uses.
+inline std::vector<int> looped_order(const std::vector<int>& visits, const std::vector<size_t>& slot_bytes,
+                                     const std::vector<double>& picks, int E) {
+    const std::vector<int> whole = layer_order(visits, slot_bytes, picks, E);
+    std::vector<int> out, rest;
+    out.reserve(whole.size());
+    for (int key : whole) (visits[(size_t) (key / E)] > 1 ? out : rest).push_back(key);
+    std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) {
+        const double va = picks[(size_t) a] / (double) slot_bytes[(size_t) (a / E)];
+        const double vb = picks[(size_t) b] / (double) slot_bytes[(size_t) (b / E)];
+        if (va != vb) return va > vb;
+        return a < b;
+    });
+    out.insert(out.end(), rest.begin(), rest.end());
     return out;
 }
 
@@ -102,10 +123,12 @@ struct Estimate {
     bool lane = false;   // lane parity is the faster (by 5% or more)
 };
 // (the figures as the engine keeps them, floats: the same arithmetic as before, bit for bit)
-inline Estimate lane_estimate(double h, int K, float lat, float cpu, float fetch, float gpu) {
+// (keep: mode A's share of those misses that a token still fetches - the recent experts and the lent rows hold the
+//  rest; 1 where there are none, and for lane parity, which has neither)
+inline Estimate lane_estimate(double h, int K, float lat, float cpu, float fetch, float gpu, float keep = 1.0f) {
     Estimate r;
     const double nm = K * (1.0 - h);
-    r.t_a = nm * fetch + 0.5 * K * gpu;
+    r.t_a = (keep == 1.0f ? nm : nm * keep) * fetch + 0.5 * K * gpu;
     r.t_b = 1e30;
     for (int n = 0; n <= (int) std::ceil(nm); ++n) {
         const double nn = std::min<double>(n, nm);

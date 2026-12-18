@@ -19,14 +19,47 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
     size_t cap = 1;
     while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
-    table_.assign(cap, Slot{});
-    mask_ = cap - 1;
-    hist_.reserve(capacity_tokens);
+    max_cap_ = cap;
+    // Start compact (<= 131072 slots = 4 MiB, enough for 64K tokens) and double on demand up to max_cap_.
+    const size_t init_cap = std::min<size_t>(max_cap_, 131072u);
+    table_.assign(init_cap, Slot{});
+    mask_ = init_cap - 1;
+    hist_.reserve(std::min<size_t>(capacity_tokens, 65536u));
+}
+
+void SuffixDrafter::grow_table() {
+    const size_t next_cap = std::min(max_cap_, table_.size() * 2);
+    if (next_cap <= table_.size()) return;
+    std::vector<Slot> next(next_cap, Slot{});
+    const size_t nmask = next_cap - 1;
+    for (const Slot& s : table_) {
+        if (s.key == 0) continue;
+        for (size_t i = s.key & nmask;; i = (i + 1) & nmask) {
+            if (next[i].key == 0) {
+                next[i] = s;
+                break;
+            }
+        }
+    }
+    table_.swap(next);
+    mask_ = nmask;
 }
 
 void SuffixDrafter::reset() {
     hist_.clear();
-    std::fill(table_.begin(), table_.end(), Slot{});
+    const size_t init_cap = std::min<size_t>(max_cap_, 131072u);
+    if (table_.size() > init_cap) {
+        std::vector<Slot>(init_cap, Slot{}).swap(table_);
+        mask_ = init_cap - 1;
+        used_ = 0;
+    } else if (used_ > 0) {
+        std::fill(table_.begin(), table_.end(), Slot{});
+        used_ = 0;
+    }
+    if (hist_.capacity() > 131072u) {
+        std::vector<int32_t>().swap(hist_);
+        hist_.reserve(std::min<size_t>(max_cap_ / 2, 65536u));
+    }
     last_match_ = 0;
 }
 
@@ -36,12 +69,14 @@ uint64_t SuffixDrafter::key_at(size_t end) const {
 }
 
 SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
+    if (insert && used_ * 2 >= table_.size() && table_.size() < max_cap_) grow_table();
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = table_[i];
         if (s.key == key) return &s;
         if (s.key == 0) {
             if (!insert) return nullptr;
             s.key = key;
+            ++used_;
             return &s;
         }
     }

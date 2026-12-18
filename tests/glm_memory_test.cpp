@@ -296,6 +296,27 @@ int main() {
         const int64_t M = int64_t{1} << 20, GB = int64_t{1} << 30;
         assert(pin_left_since(29 * GB, 300 * M) == 29 * GB - 300 * M && pin_left_since(GB, 2 * GB) == 0);
         assert(pin_left_since(GB, -5) == GB && pin_left_since(0, 0) == 0);
+        // #1366: a probe no further than Windows' pinning budget left (an RTX 3050, Windows 11: budget 46.97 GB, 0.07
+        // in use, 46.75 GB pinned in 1 GB / 256 MB pieces before a refusal) - pin_room's pieces then stop at 46.75
+        // without one; no budget read, or a budget of 0: the limit as before
+        using maya::core::glmfast::pin_probe_limit;
+        using maya::core::glmfast::pin_plan_over_budget;
+        const uint64_t ub = 48094 * (uint64_t) M, uu = 72 * (uint64_t) M;   // (46.97 GB, 0.07 GB)
+        assert(pin_probe_limit(100 * GB, true, ub, uu) == (int64_t) (ub - uu));
+        {
+            int64_t got = 0;   // (pin_room's pieces under that limit)
+            const int64_t lim = pin_probe_limit(100 * GB, true, ub, uu);
+            for (const int64_t piece : {GB, 256 * M})
+                while (got + piece <= lim) got += piece;
+            assert(got == 46 * GB + 768 * M);
+        }
+        assert(pin_probe_limit(8 * GB, true, ub, uu) == 8 * GB && pin_probe_limit(100 * GB, false, ub, uu) == 100 * GB);
+        assert(pin_probe_limit(100 * GB, true, 0, 0) == 100 * GB && pin_probe_limit(GB, true, ub, ub + 1) == 0);
+        assert(pin_probe_limit(0, true, ub, uu) == 0 && pin_probe_limit(-1, true, ub, uu) == -1);
+        // a class and its room past the budget left: measured first; under it, or no budget read: pinned as before
+        assert(pin_plan_over_budget(55 * GB, true, ub, uu) && !pin_plan_over_budget(40 * GB, true, ub, uu));
+        assert(!pin_plan_over_budget(55 * GB, false, ub, uu) && !pin_plan_over_budget(55 * GB, true, 0, 0));
+        assert(pin_plan_over_budget(GB, true, ub, ub) && !pin_plan_over_budget(0, true, ub, ub));
         // the classes sized one after another under a measured cap never pass it less the room kept above them,
         // and with room to spare each keeps its planned slots (the caller's min with the plan)
         using maya::core::glmfast::pin_cap_share;
