@@ -120,6 +120,11 @@ target_link_libraries(maya-metal PRIVATE maya_metal)
 add_executable(maya-metal-mm3 src/metal/mm3_main.cpp)
 target_link_libraries(maya-metal-mm3 PRIVATE maya_metal)
 
+# ggml-metal's matrix kernels one at a time at the model's shapes (a measuring tool, not a test: no model file, about
+# 1 GB of synthetic weights; it needs the GPU)
+add_executable(metal-kernel-bench src/metal/metal_kernel_bench.cpp)
+target_link_libraries(metal-kernel-bench PRIVATE ggml ggml-base ggml-cpu ggml-metal)
+
 if(MAYA_METAL_TESTS)
   enable_testing()
   if(_maya_mla)
