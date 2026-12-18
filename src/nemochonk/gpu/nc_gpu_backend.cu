@@ -91,7 +91,7 @@ __device__ __forceinline__ float nc_bf16_hi(uint32_t u) {
 }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 __device__ __forceinline__ uint4 nc_bf16x8_to_h8(uint4 wu) {
-    __half2 h[4];
+    alignas(16) __half2 h[4];
     h[0] = __floats2half2_rn(nc_bf16_lo(wu.x), nc_bf16_hi(wu.x));
     h[1] = __floats2half2_rn(nc_bf16_lo(wu.y), nc_bf16_hi(wu.y));
     h[2] = __floats2half2_rn(nc_bf16_lo(wu.z), nc_bf16_hi(wu.z));
@@ -5575,9 +5575,10 @@ __device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * cache, int 
     }
 }
 
-// Fused Split-K MQA FlashDecoding kernel for D == 256, Vd == 256.
-// Grid: dim3(kMqaSplits, T, (H + 3) / 4), Block: 128 threads (4 warps).
+// Fused Split-K (or single-pass NOSPLIT for prefill tb >= 16) MQA FlashDecoding kernel for D == 256, Vd == 256.
+// Grid: dim3(NOSPLIT ? 1 : kMqaSplits, T, (H + 3) / 4), Block: 128 threads (4 warps).
 // Shares each coalesced 16B K/V load across up to 4 query heads with online softmax in registers.
+template <bool NOSPLIT = false>
 __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_t * __restrict__ k_cache,
                                       const uint8_t * __restrict__ v_cache, const int32_t * __restrict__ sel,
                                       float * __restrict__ part_o, float * __restrict__ part_ml,
@@ -5587,7 +5588,7 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
     __shared__ float sh_m[4];
     __shared__ float sh_l[4];
 
-    const int sp   = (int) blockIdx.x;
+    const int sp   = NOSPLIT ? 0 : (int) blockIdx.x;
     const int t    = (int) blockIdx.y;
     const int h0   = (int) blockIdx.z * 4;
     const int hc   = (H - h0 < 4) ? (H - h0) : 4;
@@ -5597,11 +5598,11 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
 
     const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
     const int n_sel = (n_vis < topk) ? n_vis : topk;
-    const int j_beg = (sp * n_sel) / kMqaSplits;
-    const int j_end = ((sp + 1) * n_sel) / kMqaSplits;
+    const int j_beg = NOSPLIT ? 0 : ((sp * n_sel) / kMqaSplits);
+    const int j_end = NOSPLIT ? n_sel : (((sp + 1) * n_sel) / kMqaSplits);
 
     if (j_beg >= j_end) {
-        if (tid < hc) {
+        if (!NOSPLIT && tid < hc) {
             const size_t idx = (size_t) (t * H + (h0 + tid)) * (size_t) kMqaSplits + (size_t) sp;
             part_ml[idx * 2u + 0u] = -3.402823466e+38f;
             part_ml[idx * 2u + 1u] = 0.0f;
@@ -5699,21 +5700,234 @@ __global__ void mqa_splitk_256_kernel(const float * __restrict__ q, const uint8_
             ww[w] = (sh_l[w] > 0.0f) ? expf(sh_m[w] - bm) : 0.0f;
             bl += sh_l[w] * ww[w];
         }
-        const size_t idx = (size_t) (t * H + (h0 + h)) * (size_t) kMqaSplits + (size_t) sp;
-        float * po = part_o + idx * 256u;
         const int d0 = tid;
         const int d1 = tid + 128;
-        po[d0] = ww[0] * sh_buf[d0] + ww[1] * sh_buf[256 + d0]
-               + ww[2] * sh_buf[512 + d0] + ww[3] * sh_buf[768 + d0];
-        po[d1] = ww[0] * sh_buf[d1] + ww[1] * sh_buf[256 + d1]
-               + ww[2] * sh_buf[512 + d1] + ww[3] * sh_buf[768 + d1];
-        if (tid == 0) {
-            part_ml[idx * 2u + 0u] = bm;
-            part_ml[idx * 2u + 1u] = bl;
+        const float v0 = ww[0] * sh_buf[d0] + ww[1] * sh_buf[256 + d0]
+                       + ww[2] * sh_buf[512 + d0] + ww[3] * sh_buf[768 + d0];
+        const float v1 = ww[0] * sh_buf[d1] + ww[1] * sh_buf[256 + d1]
+                       + ww[2] * sh_buf[512 + d1] + ww[3] * sh_buf[768 + d1];
+        if (NOSPLIT) {
+            const float inv = (bl > 0.0f) ? (1.0f / bl) : 0.0f;
+            float * dst = part_o + (size_t) (t * H + (h0 + h)) * 256u;
+            dst[d0] = v0 * inv;
+            dst[d1] = v1 * inv;
+        } else {
+            const size_t idx = (size_t) (t * H + (h0 + h)) * (size_t) kMqaSplits + (size_t) sp;
+            float * po = part_o + idx * 256u;
+            po[d0] = v0;
+            po[d1] = v1;
+            if (tid == 0) {
+                part_ml[idx * 2u + 0u] = bm;
+                part_ml[idx * 2u + 1u] = bl;
+            }
         }
         __syncthreads();
     }
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// Volta+ FP16 Tensor Core dense causal MQA FlashAttention for prefill (D == 256, Vd == 256, mode == 1 FP16 KV).
+// Flattens (t, h) -> q_idx = t * H + h into 32-query CTAs (100% query occupancy for any H_loc: 5, 6, 8, 16)
+// against BKV=64 K/V tiles, cutting K/V HBM2 reads by 16-32x and running Q*K^T & P*V on FP16 WMMA Tensor Cores.
+__global__ __launch_bounds__(256, 2) void mqa_flash_prefill_256_wmma_kernel(
+    const float * __restrict__ q, const uint8_t * __restrict__ k_cache, const uint8_t * __restrict__ v_cache,
+    float * __restrict__ out, int H, int tb, float scale, int n_vis_base) {
+    using namespace nvcuda;
+    __shared__ __align__(16) __half sh_Q[32 * 264];   // 16,896 B
+    __shared__ __align__(16) __half sh_KV[64 * 72];   //  9,216 B (64 keys x 64 dims slice)
+    __shared__ __align__(16) float  sh_S[32 * 64];    //  8,192 B (also 8 x 256 warp store buffer for dO)
+    __shared__ __align__(16) __half sh_P[32 * 72];    //  4,608 B
+    __shared__ float s_qsc[32];
+    __shared__ int   s_nvis[32];
+    __shared__ float s_m[32];
+    __shared__ float s_l[32];
+    __shared__ float s_alpha[32];
+
+    const int tid   = (int) threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int q_base  = (int) blockIdx.x * 32;
+    const int n_q_tot = tb * H;
+    if (q_base >= n_q_tot) { return; }
+
+    // 1. Load & per-row scale 32 Q rows [256] into sh_Q (each warp handles 4 query rows, STS.128)
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int r    = warp * 4 + u;
+        const int qidx = q_base + r;
+        if (qidx < n_q_tot) {
+            const float4 * qp = reinterpret_cast<const float4 *>(q + (size_t) qidx * 256u);
+            const float4 a = __ldg(&qp[lane * 2]);
+            const float4 b = __ldg(&qp[lane * 2 + 1]);
+            float mx = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+            mx = nc_warp_max(mx);
+            const float sc     = (mx > 1e-6f) ? (mx * (1.0f / 16.0f)) : 1.0f;
+            const float inv_sc = 1.0f / sc;
+            alignas(16) __half2 h[4];
+            h[0] = __floats2half2_rn(a.x * inv_sc, a.y * inv_sc);
+            h[1] = __floats2half2_rn(a.z * inv_sc, a.w * inv_sc);
+            h[2] = __floats2half2_rn(b.x * inv_sc, b.y * inv_sc);
+            h[3] = __floats2half2_rn(b.z * inv_sc, b.w * inv_sc);
+            *reinterpret_cast<uint4 *>(sh_Q + r * 264 + lane * 8) = *reinterpret_cast<const uint4 *>(h);
+            if (lane == 0) {
+                const int t_r = qidx / H;
+                s_qsc[r]  = sc * scale;
+                s_nvis[r] = n_vis_base + t_r;
+                s_m[r]    = -3.402823466e+38f;
+                s_l[r]    = 0.0f;
+                s_alpha[r] = 1.0f;
+            }
+        } else {
+            *reinterpret_cast<uint4 *>(sh_Q + r * 264 + lane * 8) = make_uint4(0u, 0u, 0u, 0u);
+            if (lane == 0) {
+                s_qsc[r]  = 0.0f;
+                s_nvis[r] = 0;
+                s_m[r]    = -3.402823466e+38f;
+                s_l[r]    = 0.0f;
+                s_alpha[r] = 1.0f;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int last_q    = (q_base + 31 < n_q_tot) ? (q_base + 31) : (n_q_tot - 1);
+    const int max_n_vis = n_vis_base + (last_q / H);
+
+    const __half * k_h = reinterpret_cast<const __half *>(k_cache);
+    const __half * v_h = reinterpret_cast<const __half *>(v_cache);
+
+    const int w_q = warp >> 2;   // 0..1 -> 2x16 = 32 queries
+    const int w_c = warp & 3;    // 0..3 -> 4x16 = 64 keys (for S) or 64 dims slice (for dO)
+    const int lr_kv = tid >> 3;       // 0..31
+    const int lc_kv = (tid & 7) << 3; // 0, 8, ..., 56
+
+    float o_acc[4][8];
+    #pragma unroll
+    for (int db = 0; db < 4; ++db) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) { o_acc[db][e] = 0.0f; }
+    }
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb_k;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb_v;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fs;
+
+    for (int j0 = 0; j0 < max_n_vis; j0 += 64) {
+        // 2. S[32][64] = Q[32][256] @ K[j0..j0+63, 0..255]^T
+        wmma::fill_fragment(fs, 0.0f);
+        #pragma unroll
+        for (int db = 0; db < 4; ++db) {
+            const int d_blk = db * 64;
+            const int k0_g = j0 + lr_kv;
+            const int k1_g = j0 + lr_kv + 32;
+            *reinterpret_cast<uint4 *>(sh_KV + lr_kv * 72 + lc_kv) = (k0_g < max_n_vis)
+                ? __ldg(reinterpret_cast<const uint4 *>(k_h + (size_t) k0_g * 256u + d_blk + lc_kv))
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4 *>(sh_KV + (lr_kv + 32) * 72 + lc_kv) = (k1_g < max_n_vis)
+                ? __ldg(reinterpret_cast<const uint4 *>(k_h + (size_t) k1_g * 256u + d_blk + lc_kv))
+                : make_uint4(0u, 0u, 0u, 0u);
+            __syncthreads();
+            #pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                wmma::load_matrix_sync(fa,   sh_Q  + w_q * 16 * 264 + d_blk + kk, 264);
+                wmma::load_matrix_sync(fb_k, sh_KV + w_c * 16 * 72  + kk,         72);
+                wmma::mma_sync(fs, fa, fb_k, fs);
+            }
+            __syncthreads();
+        }
+        wmma::store_matrix_sync(sh_S + w_q * 16 * 64 + w_c * 16, fs, 64, wmma::mem_row_major);
+        __syncthreads();
+
+        // 3. Online FP32 softmax + causal mask + sh_P[32][72] FP16
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int r  = warp * 4 + u;
+            const int nv = s_nvis[r];
+            if (j0 < nv) {
+                const float qsc = s_qsc[r];
+                const bool  m0  = (j0 + lane < nv);
+                const bool  m1  = (j0 + 32 + lane < nv);
+                const float v0  = m0 ? (sh_S[r * 64 + lane]      * qsc) : -3.402823466e+38f;
+                const float v1  = m1 ? (sh_S[r * 64 + 32 + lane] * qsc) : -3.402823466e+38f;
+                const float tmx = nc_warp_max(fmaxf(v0, v1));
+                const float m_old = s_m[r];
+                const float l_old = s_l[r];
+                const float m_new = fmaxf(m_old, tmx);
+                const float alpha = (l_old > 0.0f) ? expf(m_old - m_new) : 0.0f;
+                const float p0    = m0 ? expf(v0 - m_new) : 0.0f;
+                const float p1    = m1 ? expf(v1 - m_new) : 0.0f;
+                const float tsum  = nc_warp_sum(p0 + p1);
+                sh_P[r * 72 + lane]      = __float2half_rn(p0);
+                sh_P[r * 72 + 32 + lane] = __float2half_rn(p1);
+                if (lane == 0) {
+                    s_m[r]     = m_new;
+                    s_l[r]     = l_old * alpha + tsum;
+                    s_alpha[r] = alpha;
+                }
+            } else {
+                sh_P[r * 72 + lane]      = __float2half_rn(0.0f);
+                sh_P[r * 72 + 32 + lane] = __float2half_rn(0.0f);
+                if (lane == 0) { s_alpha[r] = 1.0f; }
+            }
+        }
+        __syncthreads();
+
+        // 4. dO = P[32][64] @ V[j0..j0+63, 0..255] in 4 slices of 64 dims, rescaling o_acc[db][0..7] in registers
+        float * warp_C = sh_S + warp * 256;
+        #pragma unroll
+        for (int db = 0; db < 4; ++db) {
+            const int d_blk = db * 64;
+            const int k0_g = j0 + lr_kv;
+            const int k1_g = j0 + lr_kv + 32;
+            *reinterpret_cast<uint4 *>(sh_KV + lr_kv * 72 + lc_kv) = (k0_g < max_n_vis)
+                ? __ldg(reinterpret_cast<const uint4 *>(v_h + (size_t) k0_g * 256u + d_blk + lc_kv))
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4 *>(sh_KV + (lr_kv + 32) * 72 + lc_kv) = (k1_g < max_n_vis)
+                ? __ldg(reinterpret_cast<const uint4 *>(v_h + (size_t) k1_g * 256u + d_blk + lc_kv))
+                : make_uint4(0u, 0u, 0u, 0u);
+            __syncthreads();
+
+            wmma::fill_fragment(fs, 0.0f);
+            #pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                wmma::load_matrix_sync(fa,   sh_P  + w_q * 16 * 72 + kk,       72);
+                wmma::load_matrix_sync(fb_v, sh_KV + kk * 72       + w_c * 16, 72);
+                wmma::mma_sync(fs, fa, fb_v, fs);
+            }
+            wmma::store_matrix_sync(warp_C, fs, 16, wmma::mem_row_major);
+            __syncwarp();
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int e  = lane + k * 32;
+                const int lr = e >> 4;
+                const int r  = w_q * 16 + lr;
+                o_acc[db][k] = o_acc[db][k] * s_alpha[r] + warp_C[e];
+            }
+            __syncthreads();
+        }
+    }
+
+    // 5. Finalize O / s_l[r] -> out[q_idx, 0..255]
+    #pragma unroll
+    for (int db = 0; db < 4; ++db) {
+        const int d_base = db * 64 + w_c * 16;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int e    = lane + k * 32;
+            const int lr   = e >> 4;
+            const int lc   = e & 15;
+            const int r    = w_q * 16 + lr;
+            const int qidx = q_base + r;
+            if (qidx < n_q_tot) {
+                const float inv = (s_l[r] > 0.0f) ? (1.0f / s_l[r]) : 0.0f;
+                out[(size_t) qidx * 256u + (size_t) (d_base + lc)] = o_acc[db][k] * inv;
+            }
+        }
+    }
+}
+#endif
 
 __global__ void mqa_merge_256_kernel(const float * __restrict__ part_o, const float * __restrict__ part_ml,
                                      float * __restrict__ out, int H) {
@@ -7372,7 +7586,8 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_k64_kernel(
                 const uint32_t v2 = (uint32_t) __ldg(p + 2), v3 = (uint32_t) __ldg(p + 3);
                 const uint32_t v4 = (uint32_t) __ldg(p + 4), v5 = (uint32_t) __ldg(p + 5);
                 const uint32_t v6 = (uint32_t) __ldg(p + 6), v7 = (uint32_t) __ldg(p + 7);
-                __half2 lo_h[4], hi_h[4];
+                alignas(16) __half2 lo_h[4];
+                alignas(16) __half2 hi_h[4];
                 lo_h[0] = __hmul2(nc_e2m1_pair_h2(v0 & 15u, v1 & 15u), dh2);
                 lo_h[1] = __hmul2(nc_e2m1_pair_h2(v2 & 15u, v3 & 15u), dh2);
                 lo_h[2] = __hmul2(nc_e2m1_pair_h2(v4 & 15u, v5 & 15u), dh2);
@@ -7530,7 +7745,8 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_k64_k
                 const uint32_t v2 = (uint32_t) __ldg(p + 2), v3 = (uint32_t) __ldg(p + 3);
                 const uint32_t v4 = (uint32_t) __ldg(p + 4), v5 = (uint32_t) __ldg(p + 5);
                 const uint32_t v6 = (uint32_t) __ldg(p + 6), v7 = (uint32_t) __ldg(p + 7);
-                __half2 lo_h[4], hi_h[4];
+                alignas(16) __half2 lo_h[4];
+                alignas(16) __half2 hi_h[4];
                 lo_h[0] = __hmul2(nc_e2m1_pair_h2(v0 & 15u, v1 & 15u), dh2);
                 lo_h[1] = __hmul2(nc_e2m1_pair_h2(v2 & 15u, v3 & 15u), dh2);
                 lo_h[2] = __hmul2(nc_e2m1_pair_h2(v4 & 15u, v5 & 15u), dh2);
@@ -15293,7 +15509,9 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
         stage_ssd_experts_if_needed(l, w, T, st);
         if (!fused_rl) {
-            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
+            const bool reuse_sc = (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+                                   (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
         }
 
         // 2. Pack latent + router_ids + router_wts into ONE single contiguous transfer (or zero-copy write for small T)
@@ -16487,7 +16705,9 @@ class cuda_backend final : public backend {
         }
         if (!moe_done) {
             if (!fused_rl) {
-                launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
+                const bool reuse_sc = (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+                                       (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+                launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
             }
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
                                     w, w.latent, w.router_ids, w.router_wts, w.routed, T, st);
@@ -16588,14 +16808,34 @@ class cuda_backend final : public backend {
             }
             const int32_t * sel_d = do_sel ? w.sel : nullptr;
             if (fast_mqa) {
-                const int h_tiles = (H_loc + 3) / 4;
-                mqa_splitk_256_kernel<<<dim3((unsigned) kMqaSplits, (unsigned) tb, (unsigned) h_tiles), 128, 0, st>>>(
-                    w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v, sel_d, w.mqa_part_o, w.mqa_part_ml,
-                    H_loc, (int) topk_, attn_scale_, mode, (int) (pos0 + t0 + 1), t0, d_p);
-                NCCK(cudaGetLastError());
-                mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) tb, 1u), 256, 0, st>>>(
-                    w.mqa_part_o, w.mqa_part_ml, w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc);
-                NCCK(cudaGetLastError());
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                static const bool no_mqa_wmma = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
+                if (!no_mqa_wmma && w.has_wmma && !do_sel && !use_d_pos0 && tb >= 16 && mode == 1) {
+                    const int n_q_tot = tb * H_loc;
+                    mqa_flash_prefill_256_wmma_kernel<<<grid_for(n_q_tot, 32), 256, 0, st>>>(
+                        w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
+                        w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc, tb, attn_scale_,
+                        (int) (pos0 + t0 + 1));
+                    NCCK(cudaGetLastError());
+                } else
+#endif
+                if (tb >= 16) {
+                    const int h_tiles = (H_loc + 3) / 4;
+                    mqa_splitk_256_kernel<true><<<dim3(1u, (unsigned) tb, (unsigned) h_tiles), 128, 0, st>>>(
+                        w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v, sel_d,
+                        w.attn_out + (size_t) t0 * (size_t) adim_loc, nullptr,
+                        H_loc, (int) topk_, attn_scale_, mode, (int) (pos0 + t0 + 1), t0, d_p);
+                    NCCK(cudaGetLastError());
+                } else {
+                    const int h_tiles = (H_loc + 3) / 4;
+                    mqa_splitk_256_kernel<false><<<dim3((unsigned) kMqaSplits, (unsigned) tb, (unsigned) h_tiles), 128, 0, st>>>(
+                        w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v, sel_d, w.mqa_part_o, w.mqa_part_ml,
+                        H_loc, (int) topk_, attn_scale_, mode, (int) (pos0 + t0 + 1), t0, d_p);
+                    NCCK(cudaGetLastError());
+                    mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) tb, 1u), 256, 0, st>>>(
+                        w.mqa_part_o, w.mqa_part_ml, w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc);
+                    NCCK(cudaGetLastError());
+                }
             } else {
                 for (int tt = 0; tt < tb; ++tt) {
                     const int       t          = t0 + tt;
@@ -17145,7 +17385,9 @@ class cuda_backend final : public backend {
         }
         NCCK(cudaGetLastError());
         if (!fused_rl) {
-            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
+            const bool reuse_sc = (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+                                   (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
         }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         if (w.has_wmma && T >= 32 && (L_ % 32) == 0 && (fx_loc % 32) == 0 && n_exp_ <= 512) {
