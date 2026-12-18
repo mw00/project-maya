@@ -701,6 +701,12 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
     }
 }
 
+// MAYA_IQ256_DOWN8=1: down rows in groups of 8 tokens (default 4); same bits either way
+inline bool down_group8() {
+    static const bool v = [] { const char* e = getenv("MAYA_IQ256_DOWN8"); return e && atoi(e) > 0; }();
+    return v;
+}
+
 template <int TY>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
@@ -709,9 +715,16 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
         case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
         case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
         case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
-            dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
+        case 5: if (down_group8()) { dot_rows<TY, 5>(w, row_bytes, n, act, out, r0, r1); break; } [[fallthrough]];
+        case 6: if (down_group8()) { dot_rows<TY, 6>(w, row_bytes, n, act, out, r0, r1); break; } [[fallthrough]];
+        case 7: if (down_group8()) { dot_rows<TY, 7>(w, row_bytes, n, act, out, r0, r1); break; } [[fallthrough]];
+        case 8: if (down_group8()) { dot_rows<TY, 8>(w, row_bytes, n, act, out, r0, r1); break; } [[fallthrough]];
+        default: {
+            const int G = down_group8() ? 8 : 4;
+            for (int t0 = 0; t0 < nt; t0 += G) {
+                const int k = nt - t0 < G ? nt - t0 : G;
+                dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
+            }
         }
     }
 }
