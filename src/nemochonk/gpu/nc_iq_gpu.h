@@ -27,14 +27,14 @@ bool iq_gpu_wmma_supported(uint32_t type);
 void iq_gpu_launch_moe_up_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                uint64_t expert_stride, int n_in, int n_out,
                                const int32_t * ids, int k, int T,
-                               const int8_t * xq, const float * xd, float * y, void * stream);
+                               const void * xq, const float * xd, float * y, void * stream);
 
 // Decode / verify-window MoE down projection (scaled by router weight):
 //   slot_out[(t * k + slot) * n_out + row] = wts[t*k+slot] * (W_dn[ids[t*k+slot], row] . xup[t*k+slot])
 void iq_gpu_launch_moe_down_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                  uint64_t expert_stride, int n_in, int n_out,
                                  const int32_t * ids, const float * wts, int k, int T,
-                                 const int8_t * xq, const float * xd, float * slot_out, void * stream);
+                                 const void * xq, const float * xd, float * slot_out, void * stream);
 
 // Grouped multi-token MoE up projection (dp4a, handles T >= 2 up to C = 2048/4096):
 // Reads each active expert's weights once per 16-token chunk. Supports wave_local for SYCL staged waves.
@@ -42,7 +42,7 @@ void iq_gpu_launch_moe_up_grouped_dp4a(uint32_t type, const uint8_t * W, const u
                                        uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
                                        const int32_t * uniq_eids, const int32_t * exp_off,
                                        const int32_t * sorted_pairs, const int32_t * d_n_uniq,
-                                       const int8_t * xq, const float * xd, float * y,
+                                       const void * xq, const float * xd, float * y,
                                        bool wave_local, void * stream);
 
 // Grouped multi-token MoE down projection (dp4a, handles T >= 2 up to C = 2048/4096).
@@ -50,7 +50,7 @@ void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const
                                          uint64_t expert_stride, int n_in, int n_out, int max_u,
                                          const int32_t * uniq_eids, const int32_t * exp_off,
                                          const int32_t * sorted_pairs, const int32_t * d_n_uniq,
-                                         const float * wts, const int8_t * xq, const float * xd,
+                                         const float * wts, const void * xq, const float * xd,
                                          float * slot_out, bool wave_local, void * stream);
 
 // HIP RDNA3/3.5/4 native BF16 WMMA grouped MoE up / down projections (no-op / throws outside HIP WMMA builds).
@@ -90,7 +90,7 @@ void iq_gpu_dequant_to_f16(uint32_t type, const uint8_t * W, void * dst_f16,
                            int row0, int n_rows, int n_in, float w_scale, void * stream);
 
 // Dense / single-matrix dp4a GEMM for T <= 8 (supports Q6_K and all IQ/K types; optional fused clamped_relu2).
-void iq_gpu_launch_dense_dp4a(uint32_t type, const uint8_t * W, const int8_t * xq, const float * xd,
+void iq_gpu_launch_dense_dp4a(uint32_t type, const uint8_t * W, const void * xq, const float * xd,
                               float * y, int y_stride, int n_out, int n_in, int T,
                               bool relu2, void * stream);
 

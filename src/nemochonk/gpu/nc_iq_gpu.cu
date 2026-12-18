@@ -1416,7 +1416,6 @@ __global__ void iq_test_group_pairs_kernel(const int32_t * __restrict__ ids, int
                                            int32_t * __restrict__ uniq_eids, int32_t * __restrict__ exp_off,
                                            int32_t * __restrict__ sorted_pairs, int32_t * __restrict__ d_n_uniq) {
     __shared__ int32_t s_cnt[512];
-    __shared__ int32_t s_off[512];
     __shared__ int32_t s_cur[512];
     const int tid = (int) threadIdx.x;
     for (int e = tid; e < n_exp; e += (int) blockDim.x) { s_cnt[e] = 0; }
@@ -1430,7 +1429,6 @@ __global__ void iq_test_group_pairs_kernel(const int32_t * __restrict__ ids, int
         int u = 0, off = 0;
         for (int e = 0; e < n_exp; ++e) {
             const int c = s_cnt[e];
-            s_off[e] = off;
             s_cur[e] = off;
             if (c > 0) {
                 uniq_eids[u] = e;
@@ -1642,47 +1640,51 @@ bool iq_gpu_wmma_supported(uint32_t type) {
 void iq_gpu_launch_moe_up_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                uint64_t expert_stride, int n_in, int n_out,
                                const int32_t * ids, int k, int T,
-                               const int8_t * xq, const float * xd, float * y, void * stream) {
+                               const void * xq, const float * xd, float * y, void * stream) {
     if (T <= 0 || k <= 0 || n_out <= 0 || n_in <= 0) { return; }
     if ((n_in & 255) != 0) { throw nc::error("nc_iq_gpu: n_in must be a multiple of 256 for IQ/K experts"); }
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    NC_IQ_DISPATCH(type, launch_up_dp4a_impl, W, table, expert_stride, n_in, n_out, ids, k, T, xq, xd, y, st);
+    NC_IQ_DISPATCH(type, launch_up_dp4a_impl, W, table, expert_stride, n_in, n_out, ids, k, T,
+                   reinterpret_cast<const int8_t *>(xq), xd, y, st);
 }
 
 void iq_gpu_launch_moe_down_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                  uint64_t expert_stride, int n_in, int n_out,
                                  const int32_t * ids, const float * wts, int k, int T,
-                                 const int8_t * xq, const float * xd, float * slot_out, void * stream) {
+                                 const void * xq, const float * xd, float * slot_out, void * stream) {
     if (T <= 0 || k <= 0 || n_out <= 0 || n_in <= 0) { return; }
     if ((n_in & 255) != 0) { throw nc::error("nc_iq_gpu: n_in must be a multiple of 256 for IQ/K experts"); }
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    NC_IQ_DISPATCH(type, launch_down_dp4a_impl, W, table, expert_stride, n_in, n_out, ids, wts, k, T, xq, xd, slot_out, st);
+    NC_IQ_DISPATCH(type, launch_down_dp4a_impl, W, table, expert_stride, n_in, n_out, ids, wts, k, T,
+                   reinterpret_cast<const int8_t *>(xq), xd, slot_out, st);
 }
 
 void iq_gpu_launch_moe_up_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                        uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
                                        const int32_t * uniq_eids, const int32_t * exp_off,
                                        const int32_t * sorted_pairs, const int32_t * d_n_uniq,
-                                       const int8_t * xq, const float * xd, float * y,
+                                       const void * xq, const float * xd, float * y,
                                        bool wave_local, void * stream) {
     if (max_u <= 0 || k <= 0 || n_out <= 0 || n_in <= 0) { return; }
     if ((n_in & 255) != 0) { throw nc::error("nc_iq_gpu: n_in must be a multiple of 256 for grouped IQ/K experts"); }
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     NC_IQ_DISPATCH(type, launch_up_grouped_dp4a_impl, W, table, expert_stride, n_in, n_out, k, max_u,
-                   uniq_eids, exp_off, sorted_pairs, d_n_uniq, xq, xd, y, wave_local, st);
+                   uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                   reinterpret_cast<const int8_t *>(xq), xd, y, wave_local, st);
 }
 
 void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                          uint64_t expert_stride, int n_in, int n_out, int max_u,
                                          const int32_t * uniq_eids, const int32_t * exp_off,
                                          const int32_t * sorted_pairs, const int32_t * d_n_uniq,
-                                         const float * wts, const int8_t * xq, const float * xd,
+                                         const float * wts, const void * xq, const float * xd,
                                          float * slot_out, bool wave_local, void * stream) {
     if (max_u <= 0 || n_out <= 0 || n_in <= 0) { return; }
     if ((n_in & 255) != 0) { throw nc::error("nc_iq_gpu: n_in must be a multiple of 256 for grouped IQ/K experts"); }
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     NC_IQ_DISPATCH(type, launch_down_grouped_dp4a_impl, W, table, expert_stride, n_in, n_out, max_u,
-                   uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, st);
+                   uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts,
+                   reinterpret_cast<const int8_t *>(xq), xd, slot_out, wave_local, st);
 }
 
 void iq_gpu_launch_moe_up_grouped_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
@@ -1777,13 +1779,13 @@ void iq_gpu_dequant_to_f16(uint32_t type, const uint8_t * W, void * dst_f16,
     NC_IQ_DISPATCH(type, launch_dequant_f16_impl, W, dst, row0, n_rows, n_in, w_scale, st);
 }
 
-void iq_gpu_launch_dense_dp4a(uint32_t type, const uint8_t * W, const int8_t * xq, const float * xd,
+void iq_gpu_launch_dense_dp4a(uint32_t type, const uint8_t * W, const void * xq, const float * xd,
                               float * y, int y_stride, int n_out, int n_in, int T,
                               bool relu2, void * stream) {
     if (T <= 0 || n_out <= 0 || n_in <= 0) { return; }
     if ((n_in & 255) != 0) { throw nc::error("nc_iq_gpu: n_in must be a multiple of 256 for dense IQ/K GEMM"); }
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
-    NC_IQ_DISPATCH(type, launch_dense_dp4a_impl, W, xq, xd, y, y_stride, n_out, n_in, T, relu2, st);
+    NC_IQ_DISPATCH(type, launch_dense_dp4a_impl, W, reinterpret_cast<const int8_t *>(xq), xd, y, y_stride, n_out, n_in, T, relu2, st);
 }
 
 void iq_gpu_launch_embed_q6_k(const uint8_t * row_d, float * dst, int E, int S, void * stream) {
