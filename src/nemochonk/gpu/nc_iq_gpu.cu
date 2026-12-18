@@ -106,30 +106,50 @@ template <> struct IqTraits<T_Q3_K>    { static constexpr int B = 110; static co
 template <> struct IqTraits<T_Q4_K>    { static constexpr int B = 144; static constexpr int TAB = 1;    static constexpr bool HAS_MIN = true;  };
 template <> struct IqTraits<T_Q6_K>    { static constexpr int B = 210; static constexpr int TAB = 1;    static constexpr bool HAS_MIN = false; };
 
-template <uint32_t TYPE>
-__device__ __forceinline__ void iq_load_tab(uint32_t * s_tab) {
-    if constexpr (TYPE == T_IQ2_XXS) {
+__device__ __forceinline__ uint32_t iq_ldg_u32(const uint32_t * p) {
+#if defined(MAYA_USE_SYCL)
+    return *p;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ uint2 iq_ldg_u32x2(const uint64_t * p) {
+#if defined(MAYA_USE_SYCL)
+    const uint64_t v = *p;
+    return make_uint2((uint32_t) v, (uint32_t) (v >> 32));
+#else
+    return __ldg(reinterpret_cast<const uint2 *>(p));
+#endif
+}
+
+template <uint32_t TYPE, bool UseSmemTab>
+__device__ __forceinline__ void iq_load_tab_nosync(uint32_t * s_tab) {
+    if constexpr (!UseSmemTab || IqTraits<TYPE>::TAB <= 1) {
+        (void) s_tab;
+        return;
+    } else if constexpr (TYPE == T_IQ2_XXS) {
         for (int i = (int) threadIdx.x; i < 256; i += (int) blockDim.x) {
-            const uint64_t v = iq2xxs_grid[i];
-            s_tab[2 * i]     = (uint32_t) v;
-            s_tab[2 * i + 1] = (uint32_t) (v >> 32);
+            const uint2 v = iq_ldg_u32x2(&iq2xxs_grid[i]);
+            s_tab[2 * i]     = v.x;
+            s_tab[2 * i + 1] = v.y;
         }
     } else if constexpr (TYPE == T_IQ2_XS) {
         for (int i = (int) threadIdx.x; i < 512; i += (int) blockDim.x) {
-            const uint64_t v = iq2xs_grid[i];
-            s_tab[2 * i]     = (uint32_t) v;
-            s_tab[2 * i + 1] = (uint32_t) (v >> 32);
+            const uint2 v = iq_ldg_u32x2(&iq2xs_grid[i]);
+            s_tab[2 * i]     = v.x;
+            s_tab[2 * i + 1] = v.y;
         }
     } else if constexpr (TYPE == T_IQ2_S) {
         for (int i = (int) threadIdx.x; i < 1024; i += (int) blockDim.x) {
-            const uint64_t v = iq2s_grid[i];
-            s_tab[2 * i]     = (uint32_t) v;
-            s_tab[2 * i + 1] = (uint32_t) (v >> 32);
+            const uint2 v = iq_ldg_u32x2(&iq2s_grid[i]);
+            s_tab[2 * i]     = v.x;
+            s_tab[2 * i + 1] = v.y;
         }
     } else if constexpr (TYPE == T_IQ3_XXS) {
-        for (int i = (int) threadIdx.x; i < 256; i += (int) blockDim.x) { s_tab[i] = iq3xxs_grid[i]; }
+        for (int i = (int) threadIdx.x; i < 256; i += (int) blockDim.x) { s_tab[i] = iq_ldg_u32(&iq3xxs_grid[i]); }
     } else if constexpr (TYPE == T_IQ3_S) {
-        for (int i = (int) threadIdx.x; i < 512; i += (int) blockDim.x) { s_tab[i] = iq3s_grid[i]; }
+        for (int i = (int) threadIdx.x; i < 512; i += (int) blockDim.x) { s_tab[i] = iq_ldg_u32(&iq3s_grid[i]); }
     } else if constexpr (TYPE == T_IQ4_XS) {
         if (threadIdx.x < 4) {
             const int b = 4 * (int) threadIdx.x;
@@ -138,100 +158,160 @@ __device__ __forceinline__ void iq_load_tab(uint32_t * s_tab) {
                                  ((uint32_t) (uint8_t) kvalues_iq4nl[b + 2] << 16) |
                                  ((uint32_t) (uint8_t) kvalues_iq4nl[b + 3] << 24);
         }
-    } else {
-        (void) s_tab;
     }
-    if constexpr (IqTraits<TYPE>::TAB > 1) {
-        __syncthreads();
+}
+
+template <uint32_t TYPE, bool UseSmemTab>
+__device__ __forceinline__ void iq_load_tab(uint32_t * s_tab) {
+    if constexpr (!UseSmemTab || IqTraits<TYPE>::TAB <= 1) {
+        (void) s_tab;
+        return;
+    }
+    iq_load_tab_nosync<TYPE, UseSmemTab>(s_tab);
+    __syncthreads();
+}
+
+// Warp-broadcast helper: lane 0 loads the per-superblock FP16 scale(s) once per warp.
+template <uint32_t TYPE>
+__device__ __forceinline__ float iq_warp_load_d(const uint8_t * __restrict__ blk, int lane) {
+    float d0 = 0.0f;
+    if (lane == 0) {
+        if constexpr (TYPE == T_Q2_K)      { d0 = iq_load_f16(blk + 80); }
+        else if constexpr (TYPE == T_Q3_K) { d0 = iq_load_f16(blk + 108); }
+        else if constexpr (TYPE == T_Q6_K) { d0 = iq_load_f16(blk + 208); }
+        else                               { d0 = iq_load_f16(blk); }
+    }
+    return __shfl_sync(0xffffffffu, d0, 0);
+}
+
+template <uint32_t TYPE>
+__device__ __forceinline__ float iq_warp_load_dmin(const uint8_t * __restrict__ blk, int lane) {
+    if constexpr (!IqTraits<TYPE>::HAS_MIN) {
+        (void) blk; (void) lane;
+        return 0.0f;
+    } else {
+        float m0 = 0.0f;
+        if (lane == 0) {
+            if constexpr (TYPE == T_Q2_K) { m0 = iq_load_f16(blk + 82); }
+            else                          { m0 = iq_load_f16(blk + 2); }
+        }
+        return __shfl_sync(0xffffffffu, m0, 0);
     }
 }
 
 // Decode 8 consecutive weights (sub-block ib in 0..7, group l in 0..3 -> elements 32*ib + 8*l .. +7)
 // into two packed int8x4 words (wlo, whi), float scale db, and optional subtracted min_v (0 for IQ/Q3_K/Q6_K).
 // Exact weight value j is: db * (float)((int8_t)w[j]) - min_v.
-template <uint32_t TYPE>
-__device__ __forceinline__ void iq_decode8(const uint8_t * __restrict__ blk, const uint32_t * __restrict__ s_tab,
-                                           int ib, int l, int32_t & wlo, int32_t & whi, float & db, float & min_v) {
+template <uint32_t TYPE, bool UseSmemTab = true>
+__device__ __forceinline__ void iq_decode8_d(const uint8_t * __restrict__ blk, const uint32_t * __restrict__ s_tab,
+                                             float d_raw, float dmin_raw,
+                                             int ib, int l, int32_t & wlo, int32_t & whi, float & db, float & min_v) {
     min_v = 0.0f;
     if constexpr (TYPE == T_IQ2_XXS) {
-        const float     d   = iq_load_f16(blk) * 0.125f;
+        const float     d   = d_raw * 0.125f;
         const uint8_t * g   = blk + 2 + 8 * ib;
         const uint32_t  aux = iq_ld_u32(g + 4);
         db = d * (float) (2 * (int) (aux >> 28) + 1);
         const uint32_t idx = g[l];
-        const uint32_t glo = s_tab[2u * idx];
-        const uint32_t ghi = s_tab[2u * idx + 1u];
+        uint32_t glo, ghi;
+        if constexpr (UseSmemTab) {
+            glo = s_tab[2u * idx];
+            ghi = s_tab[2u * idx + 1u];
+        } else {
+            const uint2 gv = iq_ldg_u32x2(&iq2xxs_grid[idx]);
+            glo = gv.x; ghi = gv.y;
+        }
         const uint32_t sgn = iq_ksigns8(aux >> (7 * l));
         wlo = iq_sgn4(glo, sgn);
         whi = iq_sgn4(ghi, sgn >> 4);
     } else if constexpr (TYPE == T_IQ2_XS) {
-        const float    d  = iq_load_f16(blk) * 0.125f;
+        const float    d  = d_raw * 0.125f;
         const uint32_t sc = blk[66 + ib];
         const int      s  = (l & 2) ? (int) (sc >> 4) : (int) (sc & 15u);
         db = d * (float) (2 * s + 1);
         const uint32_t v   = iq_ld_u16(blk + 2 + 2 * (4 * ib + l));
         const uint32_t idx = v & 511u;
-        const uint32_t glo = s_tab[2u * idx];
-        const uint32_t ghi = s_tab[2u * idx + 1u];
+        uint32_t glo, ghi;
+        if constexpr (UseSmemTab) {
+            glo = s_tab[2u * idx];
+            ghi = s_tab[2u * idx + 1u];
+        } else {
+            const uint2 gv = iq_ldg_u32x2(&iq2xs_grid[idx]);
+            glo = gv.x; ghi = gv.y;
+        }
         const uint32_t sgn = iq_ksigns8(v >> 9);
         wlo = iq_sgn4(glo, sgn);
         whi = iq_sgn4(ghi, sgn >> 4);
     } else if constexpr (TYPE == T_IQ2_S) {
-        const float    d  = iq_load_f16(blk) * 0.125f;
+        const float    d  = d_raw * 0.125f;
         const uint32_t sc = blk[74 + ib];
         const int      s  = (l & 2) ? (int) (sc >> 4) : (int) (sc & 15u);
         db = d * (float) (2 * s + 1);
         const uint32_t idx = (uint32_t) blk[2 + 4 * ib + l] | (((uint32_t) blk[66 + ib] << (8 - 2 * l)) & 0x300u);
-        const uint32_t glo = s_tab[2u * idx];
-        const uint32_t ghi = s_tab[2u * idx + 1u];
+        uint32_t glo, ghi;
+        if constexpr (UseSmemTab) {
+            glo = s_tab[2u * idx];
+            ghi = s_tab[2u * idx + 1u];
+        } else {
+            const uint2 gv = iq_ldg_u32x2(&iq2s_grid[idx]);
+            glo = gv.x; ghi = gv.y;
+        }
         const uint32_t sgn = blk[34 + 4 * ib + l];
         wlo = iq_sgn4(glo, sgn);
         whi = iq_sgn4(ghi, sgn >> 4);
     } else if constexpr (TYPE == T_IQ3_XXS) {
-        const float    d   = iq_load_f16(blk) * 0.25f;
+        const float    d   = d_raw * 0.25f;
         const uint32_t aux = iq_ld_u32(blk + 66 + 4 * ib);
         db = d * (float) (2 * (int) (aux >> 28) + 1);
         const uint32_t sgn = iq_ksigns8(aux >> (7 * l));
-        const uint32_t g0  = s_tab[blk[2 + 8 * ib + 2 * l]];
-        const uint32_t g1  = s_tab[blk[2 + 8 * ib + 2 * l + 1]];
+        const uint32_t i0  = blk[2 + 8 * ib + 2 * l];
+        const uint32_t i1  = blk[2 + 8 * ib + 2 * l + 1];
+        const uint32_t g0  = UseSmemTab ? s_tab[i0] : iq_ldg_u32(&iq3xxs_grid[i0]);
+        const uint32_t g1  = UseSmemTab ? s_tab[i1] : iq_ldg_u32(&iq3xxs_grid[i1]);
         wlo = iq_sgn4(g0, sgn);
         whi = iq_sgn4(g1, sgn >> 4);
     } else if constexpr (TYPE == T_IQ3_S) {
-        const float    d   = iq_load_f16(blk);
         const uint32_t sc  = blk[106 + (ib >> 1)];
         const int      s   = (ib & 1) ? (int) (sc >> 4) : (int) (sc & 15u);
-        db = d * (float) (1 + 2 * s);
-        const uint8_t * q   = blk + 2 + 8 * ib;
-        const uint32_t  hb  = blk[66 + ib];
-        const uint32_t  sgn = blk[74 + 4 * ib + l];
-        const uint32_t  g0  = s_tab[(uint32_t) q[2 * l]     | ((hb << (8 - 2 * l)) & 256u)];
-        const uint32_t  g1  = s_tab[(uint32_t) q[2 * l + 1] | ((hb << (7 - 2 * l)) & 256u)];
+        db = d_raw * (float) (1 + 2 * s);
+        const uint32_t q2  = iq_ld_u16(blk + 2 + 8 * ib + 2 * l);
+        const uint32_t hb  = blk[66 + ib];
+        const uint32_t sgn = blk[74 + 4 * ib + l];
+        const uint32_t i0  = (q2 & 255u) | ((hb << (8 - 2 * l)) & 256u);
+        const uint32_t i1  = (q2 >> 8)   | ((hb << (7 - 2 * l)) & 256u);
+        const uint32_t g0  = UseSmemTab ? s_tab[i0] : iq_ldg_u32(&iq3s_grid[i0]);
+        const uint32_t g1  = UseSmemTab ? s_tab[i1] : iq_ldg_u32(&iq3s_grid[i1]);
         wlo = iq_sgn4(g0, sgn);
         whi = iq_sgn4(g1, sgn >> 4);
     } else if constexpr (TYPE == T_IQ4_XS) {
-        const float    d   = iq_load_f16(blk);
         const uint32_t shi = iq_ld_u16(blk + 2);
         const int      ls  = (int) (((blk[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15u) | (((shi >> (2 * ib)) & 3u) << 4));
-        db = d * (float) (ls - 32);
+        db = d_raw * (float) (ls - 32);
         const uint8_t * q   = blk + 8 + 16 * ib + (l & 1) * 8;
         const int       sh  = (l & 2) ? 4 : 0;
-        const uint8_t * lut = reinterpret_cast<const uint8_t *>(s_tab);
         uint32_t u0 = 0u, u1 = 0u;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            u0 |= (uint32_t) lut[(q[j]     >> sh) & 15u] << (8 * j);
-            u1 |= (uint32_t) lut[(q[j + 4] >> sh) & 15u] << (8 * j);
+        if constexpr (UseSmemTab) {
+            const uint8_t * lut = reinterpret_cast<const uint8_t *>(s_tab);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u0 |= (uint32_t) lut[(q[j]     >> sh) & 15u] << (8 * j);
+                u1 |= (uint32_t) lut[(q[j + 4] >> sh) & 15u] << (8 * j);
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u0 |= (uint32_t) (uint8_t) kvalues_iq4nl[(q[j]     >> sh) & 15u] << (8 * j);
+                u1 |= (uint32_t) (uint8_t) kvalues_iq4nl[(q[j + 4] >> sh) & 15u] << (8 * j);
+            }
         }
         wlo = (int32_t) u0;
         whi = (int32_t) u1;
     } else if constexpr (TYPE == T_Q2_K) {
-        const float    d    = iq_load_f16(blk + 80);
-        const float    dmin = iq_load_f16(blk + 82);
         const int      hf   = ib >> 2;
         const int      qt   = ib & 3;
         const uint8_t  sc   = blk[8 * hf + 2 * qt + (l >> 1)];
-        db    = d    * (float) (sc & 15u);
-        min_v = dmin * (float) (sc >> 4);
+        db    = d_raw    * (float) (sc & 15u);
+        min_v = dmin_raw * (float) (sc >> 4);
         const uint8_t * qs  = blk + 16 + 32 * hf + 8 * l;
         const int       sh  = 2 * qt;
         uint32_t u0 = 0u, u1 = 0u;
@@ -243,13 +323,12 @@ __device__ __forceinline__ void iq_decode8(const uint8_t * __restrict__ blk, con
         wlo = (int32_t) u0;
         whi = (int32_t) u1;
     } else if constexpr (TYPE == T_Q3_K) {
-        const float d  = iq_load_f16(blk + 108);
         const int   hf = ib >> 2;
         const int   qt = ib & 3;
         const int   is = 8 * hf + 2 * qt + (l >> 1);
         const int   lo = (is < 8) ? (int) (blk[96 + is] & 15u) : (int) (blk[96 + is - 8] >> 4);
         const int   hi = (int) ((blk[96 + 8 + (is & 3)] >> (2 * (is >> 2))) & 3u);
-        db = d * (float) ((lo | (hi << 4)) - 32);
+        db = d_raw * (float) ((lo | (hi << 4)) - 32);
         const uint8_t * qs   = blk + 32 + 32 * hf + 8 * l;
         const uint8_t * hm   = blk + 8 * l;
         const int       qsh  = 2 * qt;
@@ -265,12 +344,10 @@ __device__ __forceinline__ void iq_decode8(const uint8_t * __restrict__ blk, con
         wlo = (int32_t) u0;
         whi = (int32_t) u1;
     } else if constexpr (TYPE == T_Q4_K) {
-        const float d    = iq_load_f16(blk);
-        const float dmin = iq_load_f16(blk + 2);
         int sc = 0, mn = 0;
         iq_q4k_scale_min(blk + 4, ib, sc, mn);
-        db    = d    * (float) sc;
-        min_v = dmin * (float) mn;
+        db    = d_raw    * (float) sc;
+        min_v = dmin_raw * (float) mn;
         const uint8_t * qs = blk + 16 + 32 * (ib >> 1) + 8 * l;
         const int       sh = (ib & 1) ? 4 : 0;
         uint32_t u0 = 0u, u1 = 0u;
@@ -282,11 +359,10 @@ __device__ __forceinline__ void iq_decode8(const uint8_t * __restrict__ blk, con
         wlo = (int32_t) u0;
         whi = (int32_t) u1;
     } else if constexpr (TYPE == T_Q6_K) {
-        const float d  = iq_load_f16(blk + 208);
         const int   hf = ib >> 2;
         const int   qt = ib & 3;
         const int   sc = (int) (int8_t) blk[192 + 8 * hf + 2 * qt + (l >> 1)];
-        db = d * (float) sc;
+        db = d_raw * (float) sc;
         const uint8_t * ql    = blk + 64 * hf + 32 * (qt & 1) + 8 * l;
         const uint8_t * qh    = blk + 128 + 32 * hf + 8 * l;
         const int       ql_sh = (qt & 2) ? 4 : 0;
@@ -302,6 +378,19 @@ __device__ __forceinline__ void iq_decode8(const uint8_t * __restrict__ blk, con
         wlo = (int32_t) u0;
         whi = (int32_t) u1;
     }
+    (void) s_tab; (void) dmin_raw;
+}
+
+template <uint32_t TYPE, bool UseSmemTab = true>
+__device__ __forceinline__ void iq_decode8(const uint8_t * __restrict__ blk, const uint32_t * __restrict__ s_tab,
+                                           int ib, int l, int32_t & wlo, int32_t & whi, float & db, float & min_v) {
+    float d_raw = 0.0f, dmin_raw = 0.0f;
+    if constexpr (TYPE == T_Q2_K)      { d_raw = iq_load_f16(blk + 80); dmin_raw = iq_load_f16(blk + 82); }
+    else if constexpr (TYPE == T_Q3_K) { d_raw = iq_load_f16(blk + 108); }
+    else if constexpr (TYPE == T_Q4_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
+    else if constexpr (TYPE == T_Q6_K) { d_raw = iq_load_f16(blk + 208); }
+    else                               { d_raw = iq_load_f16(blk); }
+    iq_decode8_d<TYPE, UseSmemTab>(blk, s_tab, d_raw, dmin_raw, ib, l, wlo, whi, db, min_v);
 }
 
 template <bool HAS_MIN>
@@ -319,7 +408,7 @@ __device__ __forceinline__ float iq_dot8_dp4a(int32_t wlo, int32_t whi, float db
 }
 
 // ================================================================================================
-// 1. Decode / verify-window MoE kernels (T = 1..8)
+// 1. Decode / verify-window MoE kernels (T = 1..8) — LDS codebook + RP=2 on up (no ds_bpermute)
 // ================================================================================================
 
 template <uint32_t TYPE, int TAB_WORDS>
@@ -328,41 +417,48 @@ __global__ void moe_up_iq_dp4a_kernel(const uint8_t * __restrict__ W, const uint
                                       const int32_t * __restrict__ ids, int k,
                                       const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                       float * __restrict__ y) {
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
-
-    const int warp = (int) threadIdx.x >> 5;
-    const int lane = (int) threadIdx.x & 31;
-    const int row  = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
+    constexpr int RP = 2;  // 2 passes x 8 warps = 16 rows/block (halves LDS codebook copy overhead, zero extra LDS)
     const int slot = (int) blockIdx.y;
     const int t    = (int) blockIdx.z;
-    if (row >= n_out || slot >= k) { return; }
+    if (slot >= k) { return; }
 
     const int32_t   eid      = ids[(size_t) t * (size_t) k + (size_t) slot];
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
-    const int       nb  = n_in >> 8;
-    const int       ib  = lane >> 2;
-    const int       l   = lane & 3;
-    const uint8_t * r   = exp_base + (size_t) row * (size_t) nb * (size_t) IqTraits<TYPE>::B;
-    const int32_t * xqt = reinterpret_cast<const int32_t *>(xq + (size_t) t * (size_t) n_in);
-    const float *   xdt = xd + (size_t) t * (size_t) (n_in >> 5);
+    __shared__ uint32_t s_tab[TAB_WORDS];
+    iq_load_tab<TYPE, true>(s_tab);
 
-    float acc = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        int32_t wlo = 0, whi = 0;
-        float   db = 0.0f, min_v = 0.0f;
-        iq_decode8<TYPE>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
-        const int     bi  = b * 8 + ib;
-        const int32_t xlo = __ldg(&xqt[(size_t) bi * 8u + (size_t) (2 * l)]);
-        const int32_t xhi = __ldg(&xqt[(size_t) bi * 8u + (size_t) (2 * l + 1)]);
-        const float   xsc = __ldg(&xdt[bi]);
-        acc += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v, xlo, xhi, xsc);
-    }
-    acc = iq_warp_sum(acc);
-    if (lane == 0) {
-        y[((size_t) t * (size_t) k + (size_t) slot) * (size_t) n_out + (size_t) row] = iq_clamped_relu2(acc);
+    const int       warp   = (int) threadIdx.x >> 5;
+    const int       lane   = (int) threadIdx.x & 31;
+    const int       nb     = n_in >> 8;
+    const int       ib     = lane >> 2;
+    const int       l      = lane & 3;
+    const size_t    rb     = (size_t) nb * (size_t) IqTraits<TYPE>::B;
+    const int32_t * xqt    = reinterpret_cast<const int32_t *>(xq + (size_t) t * (size_t) n_in);
+    const float *   xdt    = xd + (size_t) t * (size_t) (n_in >> 5);
+    const size_t    y_base = ((size_t) t * (size_t) k + (size_t) slot) * (size_t) n_out;
+
+    #pragma unroll
+    for (int p = 0; p < RP; ++p) {
+        const int row = ((int) blockIdx.x * RP + p) * 8 + warp;
+        if (row >= n_out) { break; }
+        const uint8_t * r = exp_base + (size_t) row * rb;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            int32_t wlo = 0, whi = 0;
+            float   db = 0.0f, min_v = 0.0f;
+            iq_decode8<TYPE, true>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
+            const int     bi  = b * 8 + ib;
+            const int32_t xlo = __ldg(&xqt[(size_t) bi * 8u + (size_t) (2 * l)]);
+            const int32_t xhi = __ldg(&xqt[(size_t) bi * 8u + (size_t) (2 * l + 1)]);
+            const float   xsc = __ldg(&xdt[bi]);
+            acc += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v, xlo, xhi, xsc);
+        }
+        acc = iq_warp_sum(acc);
+        if (lane == 0) {
+            y[y_base + (size_t) row] = iq_clamped_relu2(acc);
+        }
     }
 }
 
@@ -372,20 +468,22 @@ __global__ void moe_down_slot_iq_dp4a_kernel(const uint8_t * __restrict__ W, con
                                              const int32_t * __restrict__ ids, const float * __restrict__ wts, int k,
                                              const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                              float * __restrict__ slot_out) {
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
-
-    const int warp = (int) threadIdx.x >> 5;
-    const int lane = (int) threadIdx.x & 31;
-    const int row  = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
     const int slot = (int) blockIdx.y;
     const int t    = (int) blockIdx.z;
-    if (row >= n_out || slot >= k) { return; }
+    if (slot >= k) { return; }
 
     const size_t    pair     = (size_t) t * (size_t) k + (size_t) slot;
     const int32_t   eid      = ids[pair];
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
+
+    __shared__ uint32_t s_tab[TAB_WORDS];
+    iq_load_tab<TYPE, true>(s_tab);
+
+    const int warp = (int) threadIdx.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int row  = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
+    if (row >= n_out) { return; }
 
     const float     wt  = wts[pair];
     const int       nb  = n_in >> 8;
@@ -399,7 +497,7 @@ __global__ void moe_down_slot_iq_dp4a_kernel(const uint8_t * __restrict__ W, con
     for (int b = 0; b < nb; ++b) {
         int32_t wlo = 0, whi = 0;
         float   db = 0.0f, min_v = 0.0f;
-        iq_decode8<TYPE>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
+        iq_decode8<TYPE, true>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
         const int     bi  = b * 8 + ib;
         const int32_t xlo = __ldg(&xqp[(size_t) bi * 8u + (size_t) (2 * l)]);
         const int32_t xhi = __ldg(&xqp[(size_t) bi * 8u + (size_t) (2 * l + 1)]);
@@ -413,7 +511,7 @@ __global__ void moe_down_slot_iq_dp4a_kernel(const uint8_t * __restrict__ W, con
 }
 
 // ================================================================================================
-// 2. Grouped multi-token MoE kernels (dp4a, T >= 2 up to C = 2048/4096)
+// 2. Grouped multi-token MoE kernels (dp4a, T >= 2 up to C = 2048/4096) — LDS codebook + RP=2 on up
 // ================================================================================================
 
 template <uint32_t TYPE, int CM>
@@ -439,7 +537,7 @@ __device__ __forceinline__ void iq_moe_up_chunk(const uint8_t * __restrict__ r, 
     for (int b = 0; b < nb; ++b) {
         int32_t wlo = 0, whi = 0;
         float   db = 0.0f, min_v = 0.0f;
-        iq_decode8<TYPE>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
+        iq_decode8<TYPE, true>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
         const int    bi    = b * 8 + ib;
         const size_t q_off = (size_t) bi * 8u + (size_t) (2 * l);
         #pragma unroll
@@ -476,39 +574,43 @@ __global__ void moe_up_iq_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
                                               const int32_t * __restrict__ d_n_uniq,
                                               const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                               float * __restrict__ y, bool wave_local) {
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
-
+    constexpr int RP = 2;
     const int u = (int) blockIdx.y;
     if (u >= *d_n_uniq) { return; }
-    const int warp = (int) threadIdx.x >> 5;
-    const int lane = (int) threadIdx.x & 31;
-    const int row  = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
-    if (row >= n_out) { return; }
-
     const int32_t   eid      = uniq_eids[u];
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
-    const int       nb = n_in >> 8;
-    const int       ib = lane >> 2;
-    const int       l  = lane & 3;
-    const uint8_t * r  = exp_base + (size_t) row * (size_t) nb * (size_t) IqTraits<TYPE>::B;
-    const int       p0 = exp_off[u];
-    const int       p1 = exp_off[u + 1];
+    __shared__ uint32_t s_tab[TAB_WORDS];
+    iq_load_tab<TYPE, true>(s_tab);
 
-    for (int c0 = p0; c0 < p1; c0 += 16) {
-        const int m = (p1 - c0 < 16) ? (p1 - c0) : 16;
-        if (m == 1) {
-            iq_moe_up_chunk<TYPE, 1>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
-        } else if (m == 2) {
-            iq_moe_up_chunk<TYPE, 2>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
-        } else if (m <= 4) {
-            iq_moe_up_chunk<TYPE, 4>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
-        } else if (m <= 8) {
-            iq_moe_up_chunk<TYPE, 8>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
-        } else {
-            iq_moe_up_chunk<TYPE, 16>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
+    const int warp = (int) threadIdx.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int nb   = n_in >> 8;
+    const int ib   = lane >> 2;
+    const int l    = lane & 3;
+    const size_t rb = (size_t) nb * (size_t) IqTraits<TYPE>::B;
+    const int p0   = exp_off[u];
+    const int p1   = exp_off[u + 1];
+
+    #pragma unroll
+    for (int p = 0; p < RP; ++p) {
+        const int row = ((int) blockIdx.x * RP + p) * 8 + warp;
+        if (row >= n_out) { break; }
+        const uint8_t * r = exp_base + (size_t) row * rb;
+        for (int c0 = p0; c0 < p1; c0 += 16) {
+            const int m = (p1 - c0 < 16) ? (p1 - c0) : 16;
+            if (m == 1) {
+                iq_moe_up_chunk<TYPE, 1>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
+            } else if (m == 2) {
+                iq_moe_up_chunk<TYPE, 2>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
+            } else if (m <= 4) {
+                iq_moe_up_chunk<TYPE, 4>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
+            } else if (m <= 8) {
+                iq_moe_up_chunk<TYPE, 8>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
+            } else {
+                iq_moe_up_chunk<TYPE, 16>(r, s_tab, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
+            }
         }
     }
 }
@@ -537,7 +639,7 @@ __device__ __forceinline__ void iq_moe_down_chunk(const uint8_t * __restrict__ r
     for (int b = 0; b < nb; ++b) {
         int32_t wlo = 0, whi = 0;
         float   db = 0.0f, min_v = 0.0f;
-        iq_decode8<TYPE>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
+        iq_decode8<TYPE, true>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
         const int    bi    = b * 8 + ib;
         const size_t q_off = (size_t) bi * 8u + (size_t) (2 * l);
         #pragma unroll
@@ -575,19 +677,19 @@ __global__ void moe_down_slot_iq_grouped_dp4a_kernel(const uint8_t * __restrict_
                                                      const float * __restrict__ wts,
                                                      const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                                      float * __restrict__ slot_out, bool wave_local) {
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
-
     const int u = (int) blockIdx.y;
     if (u >= *d_n_uniq) { return; }
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+
+    __shared__ uint32_t s_tab[TAB_WORDS];
+    iq_load_tab<TYPE, true>(s_tab);
+
     const int warp = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
     const int row  = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
     if (row >= n_out) { return; }
-
-    const int32_t   eid      = uniq_eids[u];
-    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
-    if (!exp_base) { return; }
 
     const int       nb = n_in >> 8;
     const int       ib = lane >> 2;
@@ -613,12 +715,22 @@ __global__ void moe_down_slot_iq_grouped_dp4a_kernel(const uint8_t * __restrict_
 }
 
 // ================================================================================================
-// 3. HIP RDNA3/3.5/4 BF16 WMMA Grouped Prefill Kernels
+// 3. HIP RDNA3/3.5/4 BF16 WMMA Grouped Prefill Kernels (BK=64, 128x64 & 64x32, 2 WGs/CU)
 // ================================================================================================
 
 #if defined(MAYA_USE_HIP)
 using iq_hip_bf16v = short __attribute__((ext_vector_type(16)));
 using iq_hip_f8v   = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void iq_hip_lds_sync() {
+#if defined(__GFX11__) || defined(__GFX12__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
 
 __device__ __forceinline__ short iq_f32_to_bf16_s(float v) {
     uint32_t u = __float_as_uint(v);
@@ -650,309 +762,288 @@ __device__ __forceinline__ int iq_hip_wmma_row(int i, int hi) {
 #endif
 }
 
-template <uint32_t TYPE>
-__device__ __forceinline__ void iq_unpack_16_to_bf16(const uint8_t * __restrict__ blk,
-                                                     const uint32_t * __restrict__ s_tab,
-                                                     int ib, int half_b, short * dst16) {
-    const int l0 = half_b * 2;
+// Unpack 8 weights (l in 0..3) into packed uint4 (8 BF16 shorts).
+template <uint32_t TYPE, bool UseSmemTab>
+__device__ __forceinline__ uint4 iq_unpack_8_to_bf16_u4(const uint8_t * __restrict__ blk,
+                                                        const uint32_t * __restrict__ s_tab,
+                                                        float d_raw, float dmin_raw, int ib, int l) {
+    int32_t wlo = 0, whi = 0;
+    float   db = 0.0f, min_v = 0.0f;
+    iq_decode8_d<TYPE, UseSmemTab>(blk, s_tab, d_raw, dmin_raw, ib, l, wlo, whi, db, min_v);
+    short h[8];
     #pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        int32_t wlo = 0, whi = 0;
-        float   db = 0.0f, min_v = 0.0f;
-        iq_decode8<TYPE>(blk, s_tab, ib, l0 + g, wlo, whi, db, min_v);
-        short * out = dst16 + g * 8;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float q0 = (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
-            const float q1 = (float) (int8_t) ((whi >> (8 * j)) & 0xff);
-            if constexpr (IqTraits<TYPE>::HAS_MIN) {
-                out[j]     = iq_f32_to_bf16_s(db * q0 - min_v);
-                out[j + 4] = iq_f32_to_bf16_s(db * q1 - min_v);
-            } else {
-                out[j]     = iq_f32_to_bf16_s(db * q0);
-                out[j + 4] = iq_f32_to_bf16_s(db * q1);
-            }
+    for (int j = 0; j < 4; ++j) {
+        const float q0 = (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
+        const float q1 = (float) (int8_t) ((whi >> (8 * j)) & 0xff);
+        if constexpr (IqTraits<TYPE>::HAS_MIN) {
+            h[j]     = iq_f32_to_bf16_s(db * q0 - min_v);
+            h[j + 4] = iq_f32_to_bf16_s(db * q1 - min_v);
+        } else {
+            h[j]     = iq_f32_to_bf16_s(db * q0);
+            h[j + 4] = iq_f32_to_bf16_s(db * q1);
         }
+    }
+    uint4 out;
+    __builtin_memcpy(&out, h, 16);
+    return out;
+}
+
+template <uint32_t TYPE, bool UseSmemTab>
+__device__ __forceinline__ void iq_unpack_32_to_bf16(const uint8_t * __restrict__ blk,
+                                                     const uint32_t * __restrict__ s_tab,
+                                                     int ib, short * dst32) {
+    float d_raw = 0.0f, dmin_raw = 0.0f;
+    if constexpr (TYPE == T_Q2_K)      { d_raw = iq_load_f16(blk + 80); dmin_raw = iq_load_f16(blk + 82); }
+    else if constexpr (TYPE == T_Q3_K) { d_raw = iq_load_f16(blk + 108); }
+    else if constexpr (TYPE == T_Q4_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
+    else if constexpr (TYPE == T_Q6_K) { d_raw = iq_load_f16(blk + 208); }
+    else                               { d_raw = iq_load_f16(blk); }
+    uint4 * dst4 = reinterpret_cast<uint4 *>(dst32);
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        dst4[l] = iq_unpack_8_to_bf16_u4<TYPE, UseSmemTab>(blk, s_tab, d_raw, dmin_raw, ib, l);
     }
 }
 
-template <uint32_t TYPE, int TAB_WORDS>
-__global__ void moe_up_iq_grouped_wmma_kernel(const uint8_t * __restrict__ W,
-                                              const uint8_t * const * __restrict__ table,
-                                              uint64_t expert_stride, int n_in, int n_out, int k,
-                                              const int32_t * __restrict__ uniq_eids,
-                                              const int32_t * __restrict__ exp_off,
-                                              const int32_t * __restrict__ sorted_pairs,
-                                              const int32_t * __restrict__ d_n_uniq,
-                                              const float * __restrict__ latent_d,
-                                              const short * __restrict__ latent_bf16,
-                                              short * __restrict__ y_bf16) {
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
+__device__ __forceinline__ uint4 iq_load_x_f32_to_bf16_u4(const float * __restrict__ src8) {
+    const float4 f0 = *reinterpret_cast<const float4 *>(src8);
+    const float4 f1 = *reinterpret_cast<const float4 *>(src8 + 4);
+    short h[8];
+    h[0] = iq_f32_to_bf16_s(f0.x); h[1] = iq_f32_to_bf16_s(f0.y);
+    h[2] = iq_f32_to_bf16_s(f0.z); h[3] = iq_f32_to_bf16_s(f0.w);
+    h[4] = iq_f32_to_bf16_s(f1.x); h[5] = iq_f32_to_bf16_s(f1.y);
+    h[6] = iq_f32_to_bf16_s(f1.z); h[7] = iq_f32_to_bf16_s(f1.w);
+    uint4 out;
+    __builtin_memcpy(&out, h, 16);
+    return out;
+}
+
+// High-throughput RDNA3/3.5/4 BF16 WMMA grouped IQ/K MoE kernel (128 W-rows x 64 tokens x 64 K, 256 threads).
+// Mirrors moe_mxfp4_grouped_wmma_128x64_k64_kernel: <= 30.5 KiB LDS -> 2 WGs/CU for all 10 IQ/K types,
+// adaptive small_m (m <= 32 keeps all 8 warps active and halves X traffic), pipelined X loads, iq_hip_lds_sync().
+template <uint32_t TYPE, int TAB_WORDS, bool IS_UP>
+__global__ __launch_bounds__(256, 2) void moe_iq_grouped_wmma_128x64_k64_kernel(
+        const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
+        uint64_t expert_stride, int n_in, int n_out, int k,
+        const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+        const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+        const float * __restrict__ wts, const float * __restrict__ latent_d,
+        const short * __restrict__ x_bf16, short * __restrict__ y_bf16, float * __restrict__ slot_out) {
+    constexpr bool USE_TAB = (IqTraits<TYPE>::TAB > 1 && IqTraits<TYPE>::TAB <= 512);
+    __shared__ uint32_t s_tab[USE_TAB ? TAB_WORDS : 1];
+    iq_load_tab<TYPE, USE_TAB>(s_tab);
 
     const int u = (int) blockIdx.y;
     if (u >= *d_n_uniq) { return; }
-    const int row0 = (int) blockIdx.x * 64;
+    const int row0 = (int) blockIdx.x * 128;
     if (row0 >= n_out) { return; }
 
     const int32_t   eid      = uniq_eids[u];
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
-    __shared__ alignas(16) short sm_W[64 * 40];
-    __shared__ alignas(16) short sm_X[32 * 40];
-    __shared__ int32_t           sm_pairs[32];
+    __shared__ alignas(16) short sm_W[128 * 72];
+    __shared__ alignas(16) short sm_X[64 * 72];
+    __shared__ int32_t sh_pairs[64];
+    __shared__ int32_t sh_src[64];
+    __shared__ float   sh_wt[64];
 
-    const int  tid    = (int) threadIdx.x;
-    const int  w_row  = tid >> 5;
-    const int  lane   = tid & 31;
-    const int  l16    = lane & 15;
-    const int  hi     = lane >> 4;
-    const int  nb32   = n_in >> 5;
-    const int  nb256  = n_in >> 8;
-    const int  p0     = exp_off[u];
-    const int  p1     = exp_off[u + 1];
-    const int  rr     = tid >> 1;
-    const int  half_b = tid & 1;
-    const int  gr_ld  = row0 + rr;
-    const bool ok_r   = (gr_ld < n_out);
-    const uint8_t * row_w = ok_r ? (exp_base + (size_t) gr_ld * (size_t) nb256 * (size_t) IqTraits<TYPE>::B) : nullptr;
+    const int tid    = (int) threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int l16    = lane & 15;
+    const int hi     = lane >> 4;
+    const int w_row  = warp & 3;         // 0..3 -> 4 x 32 = 128 W rows
+    const int w_col  = warp >> 2;        // 0..1 -> 2 x 16 (small_m) or 2 x 32 (full) tokens
+    const int nb32   = n_in >> 5;
+    const int nb256  = n_in >> 8;
+    const size_t rbytes = (size_t) nb256 * (size_t) IqTraits<TYPE>::B;
 
-    for (int c0 = p0; c0 < p1; c0 += 32) {
-        const int  m      = (p1 - c0 < 32) ? (p1 - c0) : 32;
-        const bool has_c1 = (m > 16);
-        if (tid < m) { sm_pairs[tid] = sorted_pairs[c0 + tid]; }
-        __syncthreads();
+    const int w_ld_r  = tid >> 1;        // 0..127 W rows
+    const int w_ld_b2 = tid & 1;         // 0..1 sub-block of 32 elems within BK=64
+    const int gr_ld   = row0 + w_ld_r;
+    const bool ok_w   = (gr_ld < n_out);
+    const uint8_t * w_row_ptr = ok_w ? (exp_base + (size_t) gr_ld * rbytes) : nullptr;
 
-        iq_hip_f8v fc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        iq_hip_f8v fc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        const int n_f4 = (has_c1 ? 32 : 16) * 8;
-        const int n_u4 = (has_c1 ? 32 : 16) * 4;
+    const int x_ld_t = tid >> 3;         // 0..31
+    const int x_ld_k = (tid & 7) << 3;   // 0,8,16,24,32,40,48,56
 
-        for (int b = 0; b < nb32; ++b) {
-            short * w_dst = &sm_W[rr * 40 + half_b * 16];
-            if (ok_r) {
-                const uint8_t * blk = row_w + (size_t) (b >> 3) * (size_t) IqTraits<TYPE>::B;
-                iq_unpack_16_to_bf16<TYPE>(blk, s_tab, b & 7, half_b, w_dst);
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) { w_dst[i] = 0; }
-            }
+    const int p0 = exp_off[u];
+    const int p1 = exp_off[u + 1];
 
-            if (latent_bf16) {
-                for (int e = tid; e < n_u4; e += 128) {
-                    const int tt = e >> 2;
-                    const int c4 = e & 3;
-                    uint4 * dst4 = reinterpret_cast<uint4 *>(&sm_X[tt * 40 + c4 * 8]);
-                    if (tt < m) {
-                        const int tok = sm_pairs[tt] / k;
-                        *dst4 = reinterpret_cast<const uint4 *>(
-                            latent_bf16 + (size_t) tok * (size_t) n_in + (size_t) b * 32u)[c4];
-                    } else {
-                        *dst4 = make_uint4(0u, 0u, 0u, 0u);
-                    }
-                }
-            } else {
-                for (int e = tid; e < n_f4; e += 128) {
-                    const int tt = e >> 3;
-                    const int q4 = e & 7;
-                    short * xd = &sm_X[tt * 40 + q4 * 4];
-                    if (tt < m) {
-                        const int tok = sm_pairs[tt] / k;
-                        const float4 fv = *reinterpret_cast<const float4 *>(
-                            latent_d + (size_t) tok * (size_t) n_in + (size_t) b * 32u + (size_t) q4 * 4u);
-                        xd[0] = iq_f32_to_bf16_s(fv.x);
-                        xd[1] = iq_f32_to_bf16_s(fv.y);
-                        xd[2] = iq_f32_to_bf16_s(fv.z);
-                        xd[3] = iq_f32_to_bf16_s(fv.w);
-                    } else {
-                        xd[0] = 0; xd[1] = 0; xd[2] = 0; xd[3] = 0;
-                    }
-                }
-            }
-            __syncthreads();
-
-            #pragma unroll
-            for (int kk = 0; kk < 32; kk += 16) {
-                iq_hip_bf16v av, b0;
-                __builtin_memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
-                __builtin_memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
-                fc0 = iq_hip_wmma_bf16(av, b0, fc0);
-                if (has_c1) {
-                    iq_hip_bf16v b1;
-                    __builtin_memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
-                    fc1 = iq_hip_wmma_bf16(av, b1, fc1);
-                }
-            }
-            __syncthreads();
-        }
-
-        if (l16 < m) {
-            const int pair0 = sm_pairs[l16];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int gr = row0 + w_row * 16 + iq_hip_wmma_row(i, hi);
-                if (gr < n_out) {
-                    y_bf16[(size_t) pair0 * (size_t) n_out + (size_t) gr] = iq_f32_to_bf16_s(iq_clamped_relu2(fc0[i]));
-                }
-            }
-        }
-        if (has_c1 && (16 + l16) < m) {
-            const int pair1 = sm_pairs[16 + l16];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int gr = row0 + w_row * 16 + iq_hip_wmma_row(i, hi);
-                if (gr < n_out) {
-                    y_bf16[(size_t) pair1 * (size_t) n_out + (size_t) gr] = iq_f32_to_bf16_s(iq_clamped_relu2(fc1[i]));
-                }
-            }
-        }
-        if (c0 + 32 < p1) { __syncthreads(); }
-    }
-}
-
-template <uint32_t TYPE, int TAB_WORDS>
-__global__ void moe_down_slot_iq_grouped_wmma_kernel(const uint8_t * __restrict__ W,
-                                                     const uint8_t * const * __restrict__ table,
-                                                     uint64_t expert_stride, int n_in, int n_out,
-                                                     const int32_t * __restrict__ uniq_eids,
-                                                     const int32_t * __restrict__ exp_off,
-                                                     const int32_t * __restrict__ sorted_pairs,
-                                                     const int32_t * __restrict__ d_n_uniq,
-                                                     const float * __restrict__ wts,
-                                                     const short * __restrict__ x_bf16,
-                                                     float * __restrict__ slot_out) {
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
-
-    const int u = (int) blockIdx.y;
-    if (u >= *d_n_uniq) { return; }
-    const int row0 = (int) blockIdx.x * 64;
-    if (row0 >= n_out) { return; }
-
-    const int32_t   eid      = uniq_eids[u];
-    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
-    if (!exp_base) { return; }
-
-    __shared__ alignas(16) short sm_W[64 * 40];
-    __shared__ alignas(16) short sm_X[32 * 40];
-    __shared__ int32_t           sm_pairs[32];
-    __shared__ float             sm_wts[32];
-
-    const int  tid    = (int) threadIdx.x;
-    const int  w_row  = tid >> 5;
-    const int  lane   = tid & 31;
-    const int  l16    = lane & 15;
-    const int  hi     = lane >> 4;
-    const int  nb32   = n_in >> 5;
-    const int  nb256  = n_in >> 8;
-    const int  p0     = exp_off[u];
-    const int  p1     = exp_off[u + 1];
-    const int  rr     = tid >> 1;
-    const int  half_b = tid & 1;
-    const int  gr_ld  = row0 + rr;
-    const bool ok_r   = (gr_ld < n_out);
-    const uint8_t * row_w = ok_r ? (exp_base + (size_t) gr_ld * (size_t) nb256 * (size_t) IqTraits<TYPE>::B) : nullptr;
-
-    for (int c0 = p0; c0 < p1; c0 += 32) {
-        const int  m      = (p1 - c0 < 32) ? (p1 - c0) : 32;
-        const bool has_c1 = (m > 16);
+    for (int c0 = p0; c0 < p1; c0 += 64) {
+        const int m = (p1 - c0 < 64) ? (p1 - c0) : 64;
         if (tid < m) {
-            const int pr  = sorted_pairs[c0 + tid];
-            sm_pairs[tid] = pr;
-            sm_wts[tid]   = wts[pr];
+            const int32_t pr = sorted_pairs[c0 + tid];
+            sh_pairs[tid] = pr;
+            sh_src[tid]   = IS_UP ? (pr / k) : pr;
+            if (!IS_UP) { sh_wt[tid] = wts[pr]; }
         }
         __syncthreads();
 
-        iq_hip_f8v fc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        iq_hip_f8v fc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        const int n_u4 = (has_c1 ? 32 : 16) * 4;
+        const bool small_m = (m <= 32);
+        const int  c_base  = small_m ? (w_col * 16) : (w_col * 32);
+        const bool do0     = (c_base < m);
+        const bool do1     = (!small_m) && (c_base + 16 < m);
 
-        for (int b = 0; b < nb32; ++b) {
-            short * w_dst = &sm_W[rr * 40 + half_b * 16];
-            if (ok_r) {
-                const uint8_t * blk = row_w + (size_t) (b >> 3) * (size_t) IqTraits<TYPE>::B;
-                iq_unpack_16_to_bf16<TYPE>(blk, s_tab, b & 7, half_b, w_dst);
+        iq_hip_f8v fc00 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        iq_hip_f8v fc01 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        iq_hip_f8v fc10 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        iq_hip_f8v fc11 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        const short * xp0 = (x_bf16 && x_ld_t < m)
+            ? (x_bf16 + (size_t) sh_src[x_ld_t] * (size_t) n_in + x_ld_k) : nullptr;
+        const short * xp1 = (x_bf16 && !small_m && x_ld_t + 32 < m)
+            ? (x_bf16 + (size_t) sh_src[x_ld_t + 32] * (size_t) n_in + x_ld_k) : nullptr;
+        const float * fp0 = (!x_bf16 && IS_UP && x_ld_t < m)
+            ? (latent_d + (size_t) sh_src[x_ld_t] * (size_t) n_in + x_ld_k) : nullptr;
+        const float * fp1 = (!x_bf16 && IS_UP && !small_m && x_ld_t + 32 < m)
+            ? (latent_d + (size_t) sh_src[x_ld_t + 32] * (size_t) n_in + x_ld_k) : nullptr;
+
+        uint4 xv0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 xv1 = make_uint4(0u, 0u, 0u, 0u);
+        if (nb32 >= 2) {
+            if (xp0)      { xv0 = *reinterpret_cast<const uint4 *>(xp0); }
+            else if (fp0) { xv0 = iq_load_x_f32_to_bf16_u4(fp0); }
+            if (xp1)      { xv1 = *reinterpret_cast<const uint4 *>(xp1); }
+            else if (fp1) { xv1 = iq_load_x_f32_to_bf16_u4(fp1); }
+        }
+
+        for (int b = 0; b < nb32; b += 2) {
+            short * w_dst = &sm_W[w_ld_r * 72 + w_ld_b2 * 32];
+            if (ok_w) {
+                const uint8_t * blk = w_row_ptr + (size_t) (b >> 3) * (size_t) IqTraits<TYPE>::B;
+                iq_unpack_32_to_bf16<TYPE, USE_TAB>(blk, s_tab, (b & 7) + w_ld_b2, w_dst);
             } else {
+                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 * d4 = reinterpret_cast<uint4 *>(w_dst);
+                d4[0] = z4; d4[1] = z4; d4[2] = z4; d4[3] = z4;
+            }
+            *reinterpret_cast<uint4 *>(&sm_X[x_ld_t * 72 + x_ld_k]) = xv0;
+            if (!small_m) {
+                *reinterpret_cast<uint4 *>(&sm_X[(x_ld_t + 32) * 72 + x_ld_k]) = xv1;
+            }
+            iq_hip_lds_sync();
+
+            if (b + 2 < nb32) {
+                const size_t nxt = (size_t) (b + 2) * 32u;
+                if (xp0)      { xv0 = *reinterpret_cast<const uint4 *>(xp0 + nxt); }
+                else if (fp0) { xv0 = iq_load_x_f32_to_bf16_u4(fp0 + nxt); }
+                if (xp1)      { xv1 = *reinterpret_cast<const uint4 *>(xp1 + nxt); }
+                else if (fp1) { xv1 = iq_load_x_f32_to_bf16_u4(fp1 + nxt); }
+            }
+
+            if (do0) {
                 #pragma unroll
-                for (int i = 0; i < 16; ++i) { w_dst[i] = 0; }
+                for (int kk = 0; kk < 64; kk += 16) {
+                    iq_hip_bf16v a0, a1, b0;
+                    __builtin_memcpy(&b0, &sm_X[(c_base + l16) * 72 + kk], 32);
+                    __builtin_memcpy(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk], 32);
+                    __builtin_memcpy(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk], 32);
+                    __builtin_amdgcn_sched_barrier(0);
+                    fc00 = iq_hip_wmma_bf16(a0, b0, fc00);
+                    fc10 = iq_hip_wmma_bf16(a1, b0, fc10);
+                    if (do1) {
+                        iq_hip_bf16v b1;
+                        __builtin_memcpy(&b1, &sm_X[(c_base + 16 + l16) * 72 + kk], 32);
+                        fc01 = iq_hip_wmma_bf16(a0, b1, fc01);
+                        fc11 = iq_hip_wmma_bf16(a1, b1, fc11);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                }
             }
+            iq_hip_lds_sync();
+        }
 
-            for (int e = tid; e < n_u4; e += 128) {
-                const int tt = e >> 2;
-                const int c4 = e & 3;
-                uint4 * dst4 = reinterpret_cast<uint4 *>(&sm_X[tt * 40 + c4 * 8]);
-                if (tt < m) {
-                    const int pair = sm_pairs[tt];
-                    *dst4 = reinterpret_cast<const uint4 *>(
-                        x_bf16 + (size_t) pair * (size_t) n_in + (size_t) b * 32u)[c4];
+        const int gc_a = c_base + l16;
+        if (do0 && gc_a < m) {
+            const size_t prow = (size_t) sh_pairs[gc_a] * (size_t) n_out;
+            const float  wtv  = IS_UP ? 1.0f : sh_wt[gc_a];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int gr_a = row0 + w_row * 32 + iq_hip_wmma_row(i, hi);
+                const int gr_b = gr_a + 16;
+                if constexpr (IS_UP) {
+                    if (gr_a < n_out) { y_bf16[prow + gr_a] = iq_f32_to_bf16_s(iq_clamped_relu2(fc00[i])); }
+                    if (gr_b < n_out) { y_bf16[prow + gr_b] = iq_f32_to_bf16_s(iq_clamped_relu2(fc10[i])); }
                 } else {
-                    *dst4 = make_uint4(0u, 0u, 0u, 0u);
+                    if (gr_a < n_out) { slot_out[prow + gr_a] = wtv * fc00[i]; }
+                    if (gr_b < n_out) { slot_out[prow + gr_b] = wtv * fc10[i]; }
                 }
             }
-            __syncthreads();
-
-            #pragma unroll
-            for (int kk = 0; kk < 32; kk += 16) {
-                iq_hip_bf16v av, b0;
-                __builtin_memcpy(&av, &sm_W[(w_row * 16 + l16) * 40 + kk], 32);
-                __builtin_memcpy(&b0, &sm_X[l16 * 40 + kk], 32);
-                fc0 = iq_hip_wmma_bf16(av, b0, fc0);
-                if (has_c1) {
-                    iq_hip_bf16v b1;
-                    __builtin_memcpy(&b1, &sm_X[(16 + l16) * 40 + kk], 32);
-                    fc1 = iq_hip_wmma_bf16(av, b1, fc1);
-                }
-            }
-            __syncthreads();
         }
-
-        if (l16 < m) {
-            const int   pair0 = sm_pairs[l16];
-            const float wt0   = sm_wts[l16];
+        const int gc_b = c_base + 16 + l16;
+        if (do1 && gc_b < m) {
+            const size_t prow = (size_t) sh_pairs[gc_b] * (size_t) n_out;
+            const float  wtv  = IS_UP ? 1.0f : sh_wt[gc_b];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int gr = row0 + w_row * 16 + iq_hip_wmma_row(i, hi);
-                if (gr < n_out) {
-                    slot_out[(size_t) pair0 * (size_t) n_out + (size_t) gr] = wt0 * fc0[i];
+                const int gr_a = row0 + w_row * 32 + iq_hip_wmma_row(i, hi);
+                const int gr_b = gr_a + 16;
+                if constexpr (IS_UP) {
+                    if (gr_a < n_out) { y_bf16[prow + gr_a] = iq_f32_to_bf16_s(iq_clamped_relu2(fc01[i])); }
+                    if (gr_b < n_out) { y_bf16[prow + gr_b] = iq_f32_to_bf16_s(iq_clamped_relu2(fc11[i])); }
+                } else {
+                    if (gr_a < n_out) { slot_out[prow + gr_a] = wtv * fc01[i]; }
+                    if (gr_b < n_out) { slot_out[prow + gr_b] = wtv * fc11[i]; }
                 }
             }
         }
-        if (has_c1 && (16 + l16) < m) {
-            const int   pair1 = sm_pairs[16 + l16];
-            const float wt1   = sm_wts[16 + l16];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int gr = row0 + w_row * 16 + iq_hip_wmma_row(i, hi);
-                if (gr < n_out) {
-                    slot_out[(size_t) pair1 * (size_t) n_out + (size_t) gr] = wt1 * fc1[i];
-                }
-            }
-        }
-        if (c0 + 32 < p1) { __syncthreads(); }
+        if (c0 + 64 < p1) { __syncthreads(); }
     }
 }
 #endif
 
 // ================================================================================================
-// 3b. CUDA sm_70+ FP16 WMMA Tensor Core Grouped Prefill Kernels
+// 3b. CUDA sm_70+ FP16 WMMA Tensor Core Grouped Prefill Kernels (BK=64, adaptive small_m, union smem)
 // ================================================================================================
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-template <uint32_t TYPE, int TAB_WORDS>
-__global__ void moe_up_iq_grouped_cuda_wmma_kernel(const uint8_t * __restrict__ W,
-                                                   const uint8_t * const * __restrict__ table,
-                                                   uint64_t expert_stride, int n_in, int n_out, int k,
-                                                   const int32_t * __restrict__ uniq_eids,
-                                                   const int32_t * __restrict__ exp_off,
-                                                   const int32_t * __restrict__ sorted_pairs,
-                                                   const int32_t * __restrict__ d_n_uniq,
-                                                   const __half * __restrict__ x16,
-                                                   const float * __restrict__ x16_scale,
-                                                   __half * __restrict__ y_h) {
+template <uint32_t TYPE, bool UseSmemTab>
+__device__ __forceinline__ void iq_unpack_16_to_f16(const uint8_t * __restrict__ blk,
+                                                    const uint32_t * __restrict__ s_tab,
+                                                    int ib, int hb, __half * dst16) {
+    float d_raw = 0.0f, dmin_raw = 0.0f;
+    if constexpr (TYPE == T_Q2_K)      { d_raw = iq_load_f16(blk + 80); dmin_raw = iq_load_f16(blk + 82); }
+    else if constexpr (TYPE == T_Q3_K) { d_raw = iq_load_f16(blk + 108); }
+    else if constexpr (TYPE == T_Q4_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
+    else if constexpr (TYPE == T_Q6_K) { d_raw = iq_load_f16(blk + 208); }
+    else                               { d_raw = iq_load_f16(blk); }
+    uint4 * dst4 = reinterpret_cast<uint4 *>(dst16);
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        int32_t wlo = 0, whi = 0;
+        float   db = 0.0f, min_v = 0.0f;
+        iq_decode8_d<TYPE, UseSmemTab>(blk, s_tab, d_raw, dmin_raw, ib, hb * 2 + g, wlo, whi, db, min_v);
+        __half h[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float q0 = (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
+            const float q1 = (float) (int8_t) ((whi >> (8 * j)) & 0xff);
+            if constexpr (IqTraits<TYPE>::HAS_MIN) {
+                h[j]     = __float2half_rn(db * q0 - min_v);
+                h[j + 4] = __float2half_rn(db * q1 - min_v);
+            } else {
+                h[j]     = __float2half_rn(db * q0);
+                h[j + 4] = __float2half_rn(db * q1);
+            }
+        }
+        dst4[g] = *reinterpret_cast<const uint4 *>(h);
+    }
+}
+
+template <uint32_t TYPE, int TAB_WORDS, bool IS_UP>
+__global__ __launch_bounds__(256, 2) void moe_iq_grouped_cuda_wmma_k64_kernel(
+        const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
+        uint64_t expert_stride, int n_in, int n_out, int k,
+        const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+        const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+        const float * __restrict__ wts, const __half * __restrict__ x16,
+        const float * __restrict__ x16_scale, __half * __restrict__ y_h, float * __restrict__ slot_out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     using namespace nvcuda;
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
+    constexpr bool USE_TAB = (IqTraits<TYPE>::TAB > 1 && IqTraits<TYPE>::TAB <= 512);
+    __shared__ uint32_t s_tab[USE_TAB ? TAB_WORDS : 1];
+    iq_load_tab<TYPE, USE_TAB>(s_tab);
 
     const int u = (int) blockIdx.y;
     if (u >= *d_n_uniq) { return; }
@@ -963,21 +1054,37 @@ __global__ void moe_up_iq_grouped_cuda_wmma_kernel(const uint8_t * __restrict__ 
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
-    __shared__ __half  sm_W[64 * 40];
-    __shared__ __half  sm_X[64 * 40];
-    __shared__ float   sm_C[8 * 256];
+    __shared__ __align__(16) union {
+        struct {
+            __half W[64 * 72];
+            __half X[64 * 72];
+        } ab;
+        float C[8 * 256];
+    } sm;
     __shared__ int32_t s_pairs[64];
-    __shared__ int32_t s_toks[64];
-    __shared__ float   s_xsc[64];
+    __shared__ int32_t s_src[64];
+    __shared__ float   s_sc[64];
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
     const int w_row = warp & 3;
     const int w_col = warp >> 2;
+    const int nb32  = n_in >> 5;
     const int nb256 = n_in >> 8;
+    const size_t rbytes = (size_t) nb256 * (size_t) IqTraits<TYPE>::B;
     const int p0    = exp_off[u];
     const int p1    = exp_off[u + 1];
+
+    const int rr   = tid >> 2;         // 0..63 W rows
+    const int bi   = (tid >> 1) & 1;   // 0..1 sub-block within BK=64
+    const int hb   = tid & 1;          // 0..1 half sub-block (16 elems)
+    const int gr_w = row0 + rr;
+    const uint8_t * w_row_ptr = (gr_w < n_out) ? (exp_base + (size_t) gr_w * rbytes) : nullptr;
+    __half * wd = sm.ab.W + rr * 72 + bi * 32 + hb * 16;
+
+    const int xt = tid >> 3;           // 0..31
+    const int xc = (tid & 7) << 3;     // 0, 8, ..., 56
 
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
@@ -988,81 +1095,87 @@ __global__ void moe_up_iq_grouped_cuda_wmma_kernel(const uint8_t * __restrict__ 
         if (tid < 64) {
             if (tid < m) {
                 const int32_t pr = sorted_pairs[c0 + tid];
-                const int32_t tk = pr / k;
                 s_pairs[tid] = pr;
-                s_toks[tid]  = tk;
-                s_xsc[tid]   = x16_scale[tk];
+                if constexpr (IS_UP) {
+                    const int32_t tk = pr / k;
+                    s_src[tid] = tk;
+                    s_sc[tid]  = __ldg(&x16_scale[tk]);
+                } else {
+                    s_src[tid] = pr;
+                    s_sc[tid]  = __ldg(&wts[pr]);
+                }
             } else {
-                s_pairs[tid] = 0; s_toks[tid] = 0; s_xsc[tid] = 0.0f;
+                s_pairs[tid] = 0; s_src[tid] = 0; s_sc[tid] = 0.0f;
             }
         }
         __syncthreads();
+        const bool small_m = (m <= 32);
         wmma::fill_fragment(fc0, 0.0f);
-        wmma::fill_fragment(fc1, 0.0f);
-        const bool do0 = (w_col * 32 < m);
-        const bool do1 = (w_col * 32 + 16 < m);
+        if (!small_m) { wmma::fill_fragment(fc1, 0.0f); }
+        const bool do0 = small_m ? (w_col * 16 < m) : (w_col * 32 < m);
+        const bool do1 = (!small_m) && (w_col * 32 + 16 < m);
 
-        for (int b = 0; b < nb256; ++b) {
-            for (int ib = 0; ib < 8; ++ib) {
-                // 256 threads decode 64 rows x 32 elems (8 elems per thread via iq_decode8)
-                {
-                    const int rr = tid >> 2;
-                    const int l  = tid & 3;
-                    const int gr = row0 + rr;
-                    __half *  wd = sm_W + rr * 40 + l * 8;
-                    if (gr < n_out) {
-                        const uint8_t * blk = exp_base + ((size_t) gr * (size_t) nb256 + (size_t) b) * (size_t) IqTraits<TYPE>::B;
-                        int32_t wlo = 0, whi = 0;
-                        float   db = 0.0f, min_v = 0.0f;
-                        iq_decode8<TYPE>(blk, s_tab, ib, l, wlo, whi, db, min_v);
-                        __half h[8];
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            h[j]     = __float2half_rn(db * (float) (int8_t) ((wlo >> (8 * j)) & 0xff) - min_v);
-                            h[j + 4] = __float2half_rn(db * (float) (int8_t) ((whi >> (8 * j)) & 0xff) - min_v);
-                        }
-                        *reinterpret_cast<uint4 *>(wd) = *reinterpret_cast<const uint4 *>(h);
-                    } else {
-                        *reinterpret_cast<uint4 *>(wd) = make_uint4(0u, 0u, 0u, 0u);
-                    }
-                }
-                // 256 threads load 64 tokens x 32 half (1 uint4/thread)
-                {
-                    const int tt = tid >> 2;
-                    const int c8 = (tid & 3) * 8;
-                    const size_t col_off = (size_t) (b * 8 + ib) * 32u + (size_t) c8;
-                    const uint4 xv = (tt < m)
-                        ? __ldg(reinterpret_cast<const uint4 *>(x16 + (size_t) s_toks[tt] * (size_t) n_in + col_off))
-                        : make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4 *>(sm_X + tt * 40 + c8) = xv;
-                }
-                __syncthreads();
+        for (int b = 0; b < nb32; b += 2) {
+            if (w_row_ptr) {
+                const uint8_t * blk = w_row_ptr + (size_t) (b >> 3) * (size_t) IqTraits<TYPE>::B;
+                iq_unpack_16_to_f16<TYPE, USE_TAB>(blk, s_tab, (b & 7) + bi, hb, wd);
+            } else {
+                uint4 * dst4 = reinterpret_cast<uint4 *>(wd);
+                dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            const size_t k_off = (size_t) b * 32u + (size_t) xc;
+            *reinterpret_cast<uint4 *>(sm.ab.X + xt * 72 + xc) = (xt < m)
+                ? __ldg(reinterpret_cast<const uint4 *>(x16 + (size_t) s_src[xt] * (size_t) n_in + k_off))
+                : make_uint4(0u, 0u, 0u, 0u);
+            if (!small_m) {
+                const int tt1 = xt + 32;
+                *reinterpret_cast<uint4 *>(sm.ab.X + tt1 * 72 + xc) = (tt1 < m)
+                    ? __ldg(reinterpret_cast<const uint4 *>(x16 + (size_t) s_src[tt1] * (size_t) n_in + k_off))
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            if (small_m) {
                 if (do0) {
                     #pragma unroll
-                    for (int kk = 0; kk < 32; kk += 16) {
-                        wmma::load_matrix_sync(fa, sm_W + w_row * 16 * 40 + kk, 40);
-                        wmma::load_matrix_sync(fb0, sm_X + (w_col * 32 + 0) * 40 + kk, 40);
+                    for (int kk = 0; kk < 64; kk += 16) {
+                        wmma::load_matrix_sync(fa,  sm.ab.W + w_row * 16 * 72 + kk, 72);
+                        wmma::load_matrix_sync(fb0, sm.ab.X + w_col * 16 * 72 + kk, 72);
                         wmma::mma_sync(fc0, fa, fb0, fc0);
-                        if (do1) {
-                            wmma::load_matrix_sync(fb1, sm_X + (w_col * 32 + 16) * 40 + kk, 40);
-                            wmma::mma_sync(fc1, fa, fb1, fc1);
-                        }
                     }
                 }
-                __syncthreads();
+            } else if (do0) {
+                #pragma unroll
+                for (int kk = 0; kk < 64; kk += 16) {
+                    wmma::load_matrix_sync(fa,  sm.ab.W + w_row * 16 * 72 + kk, 72);
+                    wmma::load_matrix_sync(fb0, sm.ab.X + (w_col * 32 + 0) * 72 + kk, 72);
+                    wmma::mma_sync(fc0, fa, fb0, fc0);
+                    if (do1) {
+                        wmma::load_matrix_sync(fb1, sm.ab.X + (w_col * 32 + 16) * 72 + kk, 72);
+                        wmma::mma_sync(fc1, fa, fb1, fc1);
+                    }
+                }
             }
+            __syncthreads();
         }
-        float * warp_C = sm_C + warp * 256;
+
+        float * warp_C = sm.C + warp * 256;
+        const int c_base = small_m ? (w_col * 16) : (w_col * 32);
         if (do0) {
             wmma::store_matrix_sync(warp_C, fc0, 16, wmma::mem_row_major);
             __syncwarp();
             for (int e = lane; e < 256; e += 32) {
                 const int lr = e >> 4;
-                const int lc = w_col * 32 + (e & 15);
+                const int lc = c_base + (e & 15);
                 const int gr = row0 + w_row * 16 + lr;
                 if (gr < n_out && lc < m) {
-                    const float v = iq_clamped_relu2(warp_C[e] * s_xsc[lc]);
-                    y_h[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = __float2half_rn(v);
+                    const float v = warp_C[e] * s_sc[lc];
+                    if constexpr (IS_UP) {
+                        y_h[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = __float2half_rn(iq_clamped_relu2(v));
+                    } else {
+                        slot_out[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = v;
+                    }
                 }
             }
             __syncwarp();
@@ -1072,11 +1185,15 @@ __global__ void moe_up_iq_grouped_cuda_wmma_kernel(const uint8_t * __restrict__ 
             __syncwarp();
             for (int e = lane; e < 256; e += 32) {
                 const int lr = e >> 4;
-                const int lc = w_col * 32 + 16 + (e & 15);
+                const int lc = c_base + 16 + (e & 15);
                 const int gr = row0 + w_row * 16 + lr;
                 if (gr < n_out && lc < m) {
-                    const float v = iq_clamped_relu2(warp_C[e] * s_xsc[lc]);
-                    y_h[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = __float2half_rn(v);
+                    const float v = warp_C[e] * s_sc[lc];
+                    if constexpr (IS_UP) {
+                        y_h[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = __float2half_rn(iq_clamped_relu2(v));
+                    } else {
+                        slot_out[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = v;
+                    }
                 }
             }
             __syncwarp();
@@ -1086,166 +1203,18 @@ __global__ void moe_up_iq_grouped_cuda_wmma_kernel(const uint8_t * __restrict__ 
 #else
     (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out; (void) k;
     (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
-    (void) x16; (void) x16_scale; (void) y_h;
-#endif
-}
-
-template <uint32_t TYPE, int TAB_WORDS>
-__global__ void moe_down_slot_iq_grouped_cuda_wmma_kernel(const uint8_t * __restrict__ W,
-                                                          const uint8_t * const * __restrict__ table,
-                                                          uint64_t expert_stride, int n_in, int n_out,
-                                                          const int32_t * __restrict__ uniq_eids,
-                                                          const int32_t * __restrict__ exp_off,
-                                                          const int32_t * __restrict__ sorted_pairs,
-                                                          const int32_t * __restrict__ d_n_uniq,
-                                                          const float * __restrict__ wts,
-                                                          const __half * __restrict__ x_h,
-                                                          float * __restrict__ slot_out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    using namespace nvcuda;
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
-
-    const int u = (int) blockIdx.y;
-    if (u >= *d_n_uniq) { return; }
-    const int row0 = (int) blockIdx.x * 64;
-    if (row0 >= n_out) { return; }
-
-    const int32_t   eid      = uniq_eids[u];
-    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
-    if (!exp_base) { return; }
-
-    __shared__ __half  sm_W[64 * 40];
-    __shared__ __half  sm_X[64 * 40];
-    __shared__ float   sm_C[8 * 256];
-    __shared__ int32_t s_pairs[64];
-    __shared__ float   s_wts[64];
-
-    const int tid   = (int) threadIdx.x;
-    const int warp  = tid >> 5;
-    const int lane  = tid & 31;
-    const int w_row = warp & 3;
-    const int w_col = warp >> 2;
-    const int nb256 = n_in >> 8;
-    const int p0    = exp_off[u];
-    const int p1    = exp_off[u + 1];
-
-    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc0, fc1;
-
-    for (int c0 = p0; c0 < p1; c0 += 64) {
-        const int m = (p1 - c0 < 64) ? (p1 - c0) : 64;
-        if (tid < 64) {
-            if (tid < m) {
-                const int32_t pr = sorted_pairs[c0 + tid];
-                s_pairs[tid] = pr;
-                s_wts[tid]   = wts[pr];
-            } else {
-                s_pairs[tid] = 0; s_wts[tid] = 0.0f;
-            }
-        }
-        __syncthreads();
-        wmma::fill_fragment(fc0, 0.0f);
-        wmma::fill_fragment(fc1, 0.0f);
-        const bool do0 = (w_col * 32 < m);
-        const bool do1 = (w_col * 32 + 16 < m);
-
-        for (int b = 0; b < nb256; ++b) {
-            for (int ib = 0; ib < 8; ++ib) {
-                {
-                    const int rr = tid >> 2;
-                    const int l  = tid & 3;
-                    const int gr = row0 + rr;
-                    __half *  wd = sm_W + rr * 40 + l * 8;
-                    if (gr < n_out) {
-                        const uint8_t * blk = exp_base + ((size_t) gr * (size_t) nb256 + (size_t) b) * (size_t) IqTraits<TYPE>::B;
-                        int32_t wlo = 0, whi = 0;
-                        float   db = 0.0f, min_v = 0.0f;
-                        iq_decode8<TYPE>(blk, s_tab, ib, l, wlo, whi, db, min_v);
-                        __half h[8];
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            h[j]     = __float2half_rn(db * (float) (int8_t) ((wlo >> (8 * j)) & 0xff) - min_v);
-                            h[j + 4] = __float2half_rn(db * (float) (int8_t) ((whi >> (8 * j)) & 0xff) - min_v);
-                        }
-                        *reinterpret_cast<uint4 *>(wd) = *reinterpret_cast<const uint4 *>(h);
-                    } else {
-                        *reinterpret_cast<uint4 *>(wd) = make_uint4(0u, 0u, 0u, 0u);
-                    }
-                }
-                {
-                    const int tt = tid >> 2;
-                    const int c8 = (tid & 3) * 8;
-                    const size_t col_off = (size_t) (b * 8 + ib) * 32u + (size_t) c8;
-                    const uint4 xv = (tt < m)
-                        ? __ldg(reinterpret_cast<const uint4 *>(x_h + (size_t) s_pairs[tt] * (size_t) n_in + col_off))
-                        : make_uint4(0u, 0u, 0u, 0u);
-                    *reinterpret_cast<uint4 *>(sm_X + tt * 40 + c8) = xv;
-                }
-                __syncthreads();
-                if (do0) {
-                    #pragma unroll
-                    for (int kk = 0; kk < 32; kk += 16) {
-                        wmma::load_matrix_sync(fa, sm_W + w_row * 16 * 40 + kk, 40);
-                        wmma::load_matrix_sync(fb0, sm_X + (w_col * 32 + 0) * 40 + kk, 40);
-                        wmma::mma_sync(fc0, fa, fb0, fc0);
-                        if (do1) {
-                            wmma::load_matrix_sync(fb1, sm_X + (w_col * 32 + 16) * 40 + kk, 40);
-                            wmma::mma_sync(fc1, fa, fb1, fc1);
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-        }
-        float * warp_C = sm_C + warp * 256;
-        if (do0) {
-            wmma::store_matrix_sync(warp_C, fc0, 16, wmma::mem_row_major);
-            __syncwarp();
-            for (int e = lane; e < 256; e += 32) {
-                const int lr = e >> 4;
-                const int lc = w_col * 32 + (e & 15);
-                const int gr = row0 + w_row * 16 + lr;
-                if (gr < n_out && lc < m) {
-                    slot_out[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = warp_C[e] * s_wts[lc];
-                }
-            }
-            __syncwarp();
-        }
-        if (do1) {
-            wmma::store_matrix_sync(warp_C, fc1, 16, wmma::mem_row_major);
-            __syncwarp();
-            for (int e = lane; e < 256; e += 32) {
-                const int lr = e >> 4;
-                const int lc = w_col * 32 + 16 + (e & 15);
-                const int gr = row0 + w_row * 16 + lr;
-                if (gr < n_out && lc < m) {
-                    slot_out[(size_t) s_pairs[lc] * (size_t) n_out + (size_t) gr] = warp_C[e] * s_wts[lc];
-                }
-            }
-            __syncwarp();
-        }
-        if (c0 + 64 < p1) { __syncthreads(); }
-    }
-#else
-    (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out;
-    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
-    (void) wts; (void) x_h; (void) slot_out;
+    (void) wts; (void) x16; (void) x16_scale; (void) y_h; (void) slot_out;
 #endif
 }
 #endif
 
 // ================================================================================================
-// 4. Dequantize IQ / K-quant rows to FP16 (SYCL oneMKL / XMX prefill + dense Q6_K)
+// 4. Dequantize IQ / K-quant rows to FP16 (SYCL oneMKL / XMX prefill + dense Q6_K) — 0 LDS, uint4 stores
 // ================================================================================================
 
-template <uint32_t TYPE, int TAB_WORDS>
+template <uint32_t TYPE>
 __global__ void dequant_iq_to_f16_kernel(const uint8_t * __restrict__ W, __half * __restrict__ dst,
                                          int row0, int n_rows, int n_in, float w_scale) {
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
-
     const int nb256 = n_in >> 8;
     const int warp  = (int) threadIdx.x >> 5;
     const int lane  = (int) threadIdx.x & 31;
@@ -1260,38 +1229,39 @@ __global__ void dequant_iq_to_f16_kernel(const uint8_t * __restrict__ W, __half 
     const int l   = lane & 3;
     const uint8_t * blk = W + ((size_t) gr * (size_t) nb256 + (size_t) b) * (size_t) IqTraits<TYPE>::B;
 
+    const float d0  = iq_warp_load_d<TYPE>(blk, lane);
+    const float dm0 = iq_warp_load_dmin<TYPE>(blk, lane);
     int32_t wlo = 0, whi = 0;
     float   db = 0.0f, min_v = 0.0f;
-    iq_decode8<TYPE>(blk, s_tab, ib, l, wlo, whi, db, min_v);
+    iq_decode8_d<TYPE, false>(blk, nullptr, d0, dm0, ib, l, wlo, whi, db, min_v);
 
     const float sc_db = db * w_scale;
-    __half * out = dst + (size_t) lr * (size_t) n_in + (size_t) b * 256u + (size_t) lane * 8u;
+    alignas(16) __half h[8];
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const float q0 = (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
         const float q1 = (float) (int8_t) ((whi >> (8 * j)) & 0xff);
         if constexpr (IqTraits<TYPE>::HAS_MIN) {
             const float sc_min = min_v * w_scale;
-            out[j]     = __float2half(sc_db * q0 - sc_min);
-            out[j + 4] = __float2half(sc_db * q1 - sc_min);
+            h[j]     = __float2half(sc_db * q0 - sc_min);
+            h[j + 4] = __float2half(sc_db * q1 - sc_min);
         } else {
-            out[j]     = __float2half(sc_db * q0);
-            out[j + 4] = __float2half(sc_db * q1);
+            h[j]     = __float2half(sc_db * q0);
+            h[j + 4] = __float2half(sc_db * q1);
         }
     }
+    __half * out = dst + (size_t) lr * (size_t) n_in + (size_t) b * 256u + (size_t) lane * 8u;
+    *reinterpret_cast<uint4 *>(out) = *reinterpret_cast<const uint4 *>(h);
 }
 
 // ================================================================================================
 // 5. Dense / single-matrix dp4a GEMM (T <= 8) and Q6_K embedding lookup
 // ================================================================================================
 
-template <uint32_t TYPE, int TAB_WORDS, int NT, bool RELU2>
+template <uint32_t TYPE, int NT, bool RELU2>
 __global__ void gemm_iq_dp4a_tile_kernel(const uint8_t * __restrict__ W,
                                          const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                          float * __restrict__ y, int y_stride, int n_out, int n_in, int T) {
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE>(s_tab);
-
     const int warp = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
     const int row  = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
@@ -1310,9 +1280,12 @@ __global__ void gemm_iq_dp4a_tile_kernel(const uint8_t * __restrict__ W,
     for (int t = 0; t < NT; ++t) { acc[t] = 0.0f; }
 
     for (int b = 0; b < nb; ++b) {
+        const uint8_t * blk = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
+        const float     d0  = iq_warp_load_d<TYPE>(blk, lane);
+        const float     dm0 = iq_warp_load_dmin<TYPE>(blk, lane);
         int32_t wlo = 0, whi = 0;
         float   db = 0.0f, min_v = 0.0f;
-        iq_decode8<TYPE>(r + (size_t) b * (size_t) IqTraits<TYPE>::B, s_tab, ib, l, wlo, whi, db, min_v);
+        iq_decode8_d<TYPE, false>(blk, nullptr, d0, dm0, ib, l, wlo, whi, db, min_v);
         const int    bi    = b * 8 + ib;
         const size_t q_off = (size_t) bi * 8u + (size_t) (2 * l);
         #pragma unroll
@@ -1471,7 +1444,7 @@ template <uint32_t TYPE, int TAB_WORDS>
 void launch_up_dp4a_impl(const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
                          int n_in, int n_out, const int32_t * ids, int k, int T,
                          const int8_t * xq, const float * xd, float * y, cudaStream_t st) {
-    const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) k, (unsigned) T);
+    const dim3 grid((unsigned) iq_grid_for(n_out, 16), (unsigned) k, (unsigned) T);
     moe_up_iq_dp4a_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
         W, table, expert_stride, n_in, n_out, ids, k, xq, xd, y);
     NC_IQ_CK(cudaGetLastError());
@@ -1494,7 +1467,7 @@ void launch_up_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * tabl
                                  const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                  const int8_t * xq, const float * xd, float * y,
                                  bool wave_local, cudaStream_t st) {
-    const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);
+    const dim3 grid((unsigned) iq_grid_for(n_out, 16), (unsigned) max_u, 1u);
     moe_up_iq_grouped_dp4a_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
         W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, xq, xd, y, wave_local);
     NC_IQ_CK(cudaGetLastError());
@@ -1521,10 +1494,10 @@ void launch_up_grouped_wmma_impl(const uint8_t * W, const uint8_t * const * tabl
                                  const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                  const float * latent_d, const short * latent_bf16,
                                  short * y_bf16, cudaStream_t st) {
-    const dim3 grid((unsigned) iq_grid_for(n_out, 64), (unsigned) max_u, 1u);
-    moe_up_iq_grouped_wmma_kernel<TYPE, TAB_WORDS><<<grid, 128, 0, st>>>(
+    const dim3 grid((unsigned) iq_grid_for(n_out, 128), (unsigned) max_u, 1u);
+    moe_iq_grouped_wmma_128x64_k64_kernel<TYPE, TAB_WORDS, true><<<grid, 256, 0, st>>>(
         W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
-        latent_d, latent_bf16, y_bf16);
+        nullptr, latent_d, latent_bf16, y_bf16, nullptr);
     NC_IQ_CK(cudaGetLastError());
 }
 
@@ -1535,10 +1508,10 @@ void launch_down_grouped_wmma_impl(const uint8_t * W, const uint8_t * const * ta
                                    const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                    const float * wts, const short * x_bf16,
                                    float * slot_out, cudaStream_t st) {
-    const dim3 grid((unsigned) iq_grid_for(n_out, 64), (unsigned) max_u, 1u);
-    moe_down_slot_iq_grouped_wmma_kernel<TYPE, TAB_WORDS><<<grid, 128, 0, st>>>(
-        W, table, expert_stride, n_in, n_out, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
-        wts, x_bf16, slot_out);
+    const dim3 grid((unsigned) iq_grid_for(n_out, 128), (unsigned) max_u, 1u);
+    moe_iq_grouped_wmma_128x64_k64_kernel<TYPE, TAB_WORDS, false><<<grid, 256, 0, st>>>(
+        W, table, expert_stride, n_in, n_out, 1, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+        wts, nullptr, x_bf16, nullptr, slot_out);
     NC_IQ_CK(cudaGetLastError());
 }
 #endif
@@ -1552,9 +1525,9 @@ void launch_up_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const *
                                       const __half * x16, const float * x16_scale,
                                       __half * y_h, cudaStream_t st) {
     const dim3 grid((unsigned) iq_grid_for(n_out, 64), (unsigned) max_u, 1u);
-    moe_up_iq_grouped_cuda_wmma_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
+    moe_iq_grouped_cuda_wmma_k64_kernel<TYPE, TAB_WORDS, true><<<grid, 256, 0, st>>>(
         W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
-        x16, x16_scale, y_h);
+        nullptr, x16, x16_scale, y_h, nullptr);
     NC_IQ_CK(cudaGetLastError());
 }
 
@@ -1566,9 +1539,9 @@ void launch_down_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const
                                         const float * wts, const __half * x_h,
                                         float * slot_out, cudaStream_t st) {
     const dim3 grid((unsigned) iq_grid_for(n_out, 64), (unsigned) max_u, 1u);
-    moe_down_slot_iq_grouped_cuda_wmma_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
-        W, table, expert_stride, n_in, n_out, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
-        wts, x_h, slot_out);
+    moe_iq_grouped_cuda_wmma_k64_kernel<TYPE, TAB_WORDS, false><<<grid, 256, 0, st>>>(
+        W, table, expert_stride, n_in, n_out, 1, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+        wts, x_h, nullptr, nullptr, slot_out);
     NC_IQ_CK(cudaGetLastError());
 }
 #endif
@@ -1576,9 +1549,10 @@ void launch_down_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const
 template <uint32_t TYPE, int TAB_WORDS>
 void launch_dequant_f16_impl(const uint8_t * W, __half * dst, int row0, int n_rows, int n_in,
                              float w_scale, cudaStream_t st) {
+    (void) TAB_WORDS;
     const int tot_b = n_rows * (n_in >> 8);
     if (tot_b <= 0) { return; }
-    dequant_iq_to_f16_kernel<TYPE, TAB_WORDS><<<(unsigned) iq_grid_for(tot_b, 8), 256, 0, st>>>(
+    dequant_iq_to_f16_kernel<TYPE><<<(unsigned) iq_grid_for(tot_b, 8), 256, 0, st>>>(
         W, dst, row0, n_rows, n_in, w_scale);
     NC_IQ_CK(cudaGetLastError());
 }
@@ -1587,19 +1561,20 @@ template <uint32_t TYPE, int TAB_WORDS>
 void launch_dense_dp4a_impl(const uint8_t * W, const int8_t * xq, const float * xd,
                             float * y, int y_stride, int n_out, int n_in, int T,
                             bool relu2, cudaStream_t st) {
+    (void) TAB_WORDS;
     const int blocks = iq_grid_for(n_out, 8);
     if (relu2) {
-        if (T == 1)      { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 1, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 1); }
-        else if (T == 2) { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 2, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 2); }
-        else if (T == 3) { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 3, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 3); }
-        else if (T == 4) { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 4, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 4); }
-        else             { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 8, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, T); }
+        if (T == 1)      { gemm_iq_dp4a_tile_kernel<TYPE, 1, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 1); }
+        else if (T == 2) { gemm_iq_dp4a_tile_kernel<TYPE, 2, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 2); }
+        else if (T == 3) { gemm_iq_dp4a_tile_kernel<TYPE, 3, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 3); }
+        else if (T == 4) { gemm_iq_dp4a_tile_kernel<TYPE, 4, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 4); }
+        else             { gemm_iq_dp4a_tile_kernel<TYPE, 8, true><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, T); }
     } else {
-        if (T == 1)      { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 1, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 1); }
-        else if (T == 2) { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 2, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 2); }
-        else if (T == 3) { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 3, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 3); }
-        else if (T == 4) { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 4, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 4); }
-        else             { gemm_iq_dp4a_tile_kernel<TYPE, TAB_WORDS, 8, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, T); }
+        if (T == 1)      { gemm_iq_dp4a_tile_kernel<TYPE, 1, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 1); }
+        else if (T == 2) { gemm_iq_dp4a_tile_kernel<TYPE, 2, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 2); }
+        else if (T == 3) { gemm_iq_dp4a_tile_kernel<TYPE, 3, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 3); }
+        else if (T == 4) { gemm_iq_dp4a_tile_kernel<TYPE, 4, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 4); }
+        else             { gemm_iq_dp4a_tile_kernel<TYPE, 8, false><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, T); }
     }
     NC_IQ_CK(cudaGetLastError());
 }

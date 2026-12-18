@@ -119,4 +119,54 @@ void launch_fp32_moe_down_grouped(sycl::queue & q,
                                   const float * wts_d, const float * xup_d, float * slot_out_d,
                                   bool compact_up);
 
+// True for IQ types supported natively by SYCL Xe2 XMX & SG=16 FP32 MoE kernels
+// (IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS).
+bool xmx_iq_type_ok(uint32_t type);
+
+// Wave-grouped fused IQ -> FP16 XMX MoE UP / DOWN (requirements: (n_in % 256) == 0, n_tiles > 0).
+void launch_xmx_iq_moe_up_grouped(sycl::queue & q, uint32_t type,
+                                  const uint8_t * const * up_ptrs_d,
+                                  const XmxTile * tiles_d,
+                                  const int32_t * wave_pairs_d,
+                                  const void * x16_d,
+                                  const float * x16_scale_d,
+                                  void * exp_up16_d,
+                                  int n_in, int n_out, int k, int n_tiles);
+
+void launch_xmx_iq_moe_down_grouped(sycl::queue & q, uint32_t type,
+                                    const uint8_t * const * dn_ptrs_d,
+                                    const XmxTile * tiles_d,
+                                    const int32_t * wave_pairs_d,
+                                    const float * router_wts_d,
+                                    const void * exp_up16_d,
+                                    float * buf_a_d,
+                                    int n_in, int n_out, int n_tiles);
+
+// Native SG=16 FP32 FMA IQ MoE UP / DOWN for T=1 decode (replaces quant_x_q8 + software dp4a).
+void launch_fp32_iq_moe_up_t1(sycl::queue & q, uint32_t type,
+                              const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                              int n_in, int n_out, const int32_t * ids_d, int k,
+                              const float * x_d, float * y_d);
+
+void launch_fp32_iq_moe_down_t1(sycl::queue & q, uint32_t type,
+                                const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                                int n_in, int n_out, const int32_t * ids_d, const float * wts_d, int k,
+                                const float * xup_d, float * slot_out_d);
+
+// Native SG=16 FP32 FMA grouped IQ MoE UP / DOWN for small-batch decode / MTP verify (T >= 2).
+void launch_fp32_iq_moe_up_grouped(sycl::queue & q, uint32_t type,
+                                   const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                                   int n_in, int n_out, int k,
+                                   const int32_t * uniq_eids_d, const int32_t * exp_off_d,
+                                   const int32_t * sorted_pairs_d, const int32_t * n_uniq_d, int max_u,
+                                   const float * x_d, float * y_d, bool compact_up);
+
+void launch_fp32_iq_moe_down_grouped(sycl::queue & q, uint32_t type,
+                                     const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                                     int n_in, int n_out,
+                                     const int32_t * uniq_eids_d, const int32_t * exp_off_d,
+                                     const int32_t * sorted_pairs_d, const int32_t * n_uniq_d, int max_u,
+                                     const float * wts_d, const float * xup_d, float * slot_out_d,
+                                     bool compact_up);
+
 }  // namespace nc_sycl
