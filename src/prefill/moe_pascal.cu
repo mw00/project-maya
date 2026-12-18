@@ -524,6 +524,136 @@ __global__ void __launch_bounds__(NTHR, 2)
     }
 }
 
+// MAYA_GLM_PREFILL_DENSE32=1: the same product with a stage of 32 values of K (two sub-halves of 16) instead of 16, so
+// one __syncthreads covers 16 k-pairs of FMAs instead of 8.  Every accumulator takes the same products in the same
+// order and flushes at the same places, so the result is bit-identical to dense_gemm_h.
+__device__ __forceinline__ void fma_stage_h32(const uint4 (*Ws)[BK][WPAD / 4], const uint4 (*Xs)[BK][BN / 4], int buf,
+                                              int tx, int ty, __half2 (&acc)[8][4]) {
+#pragma unroll
+    for (int kp = 0; kp < BK; ++kp) {
+        const uint4 wa = Ws[buf][kp][tx];
+        const uint4 wb = Ws[buf][kp][BM / 8 + tx];
+        const uint4 xv = Xs[buf][kp][ty ^ (((kp & 7) >> 1) << 1)];
+        const uint32_t wu[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] = __hfma2(h2_from(wu[i]), h2_from(xu[j]), acc[i][j]);
+    }
+}
+
+template <bool SPLIT>
+__global__ void __launch_bounds__(NTHR, 2)
+    dense_gemm_h32(const __half* __restrict__ W, int N, int K, const __half* __restrict__ X, int64_t ldx,
+                   float* __restrict__ Y, int64_t ldy, int T, int piece_sb) {
+    const int sb0 = SPLIT ? blockIdx.z * piece_sb : 0;
+    const int nsb = SPLIT ? min(K / 32, sb0 + piece_sb) - sb0 : K / 32;
+    if (SPLIT && nsb <= 0) return;
+    const int mt = blockIdx.x;
+    const int t0 = blockIdx.y * BN;
+    const int ntok = min(BN, T - t0);
+    __shared__ __align__(16) uint32_t Ws[2][BK][WPAD];
+    __shared__ __align__(16) uint32_t Xs[2][BK][BN];
+    const int tid = threadIdx.x;
+    const int wrow = tid >> 1, hh = tid & 1;
+    const int nrow = min(mt * BM + wrow, N - 1);
+    const __half* wp = W + (size_t) nrow * K + sb0 * 32 + 8 * hh;
+    const int xr = tid >> 2, xc = tid & 3;
+    const bool xok = xr < ntok;
+    const __half* xp = X + (int64_t) (t0 + min(xr, ntok - 1)) * ldx + sb0 * 32 + 4 * xc;
+    const int xs = xr ^ (xc << 3);
+    const int tx = tid & 15, ty = tid >> 4;
+    const bool active = (tid >> 5) * 8 < ntok;
+    float acc32[8][4];
+    __half2 acc[8][4];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc32[i][j] = 0.f;
+            acc[i][j] = __float2half2_rn(0.f);
+        }
+    const uint2 zero2 = make_uint2(0u, 0u);
+    const auto put_x = [&](int buf, const uint2& a, const uint2& b) {
+        Xs[buf][2 * xc][xs] = a.x;
+        Xs[buf][2 * xc + 1][xs] = a.y;
+        Xs[buf][8 + 2 * xc][xs] = b.x;
+        Xs[buf][8 + 2 * xc + 1][xs] = b.y;
+    };
+    const auto put_w = [&](int buf, const uint4& a, const uint4& b) {
+        Ws[buf][4 * hh][wrow] = a.x;
+        Ws[buf][4 * hh + 1][wrow] = a.y;
+        Ws[buf][4 * hh + 2][wrow] = a.z;
+        Ws[buf][4 * hh + 3][wrow] = a.w;
+        Ws[buf][8 + 4 * hh][wrow] = b.x;
+        Ws[buf][8 + 4 * hh + 1][wrow] = b.y;
+        Ws[buf][8 + 4 * hh + 2][wrow] = b.z;
+        Ws[buf][8 + 4 * hh + 3][wrow] = b.w;
+    };
+    const auto ldw = [&](int k) { return __ldg((const uint4*) (wp + k)); };
+    const auto ldx2 = [&](int k) { return xok ? __ldg((const uint2*) (xp + k)) : zero2; };
+    const auto flush = [&]() {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc32[i][j] += __low2float(acc[i][j]) + __high2float(acc[i][j]);
+                acc[i][j] = __float2half2_rn(0.f);
+            }
+    };
+    const auto Wv = reinterpret_cast<const uint4 (*)[BK][WPAD / 4]>(&Ws[0][0][0]);
+    const auto Xv = reinterpret_cast<const uint4 (*)[BK][BN / 4]>(&Xs[0][0][0]);
+    put_w(0, ldw(0), ldw(16));
+    put_x(0, ldx2(0), ldx2(16));
+    __syncthreads();
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int cur = sb & 1;
+        const bool more = sb + 1 < nsb;
+        uint4 wn0 = make_uint4(0, 0, 0, 0), wn1 = wn0;
+        uint2 xn0 = zero2, xn1 = zero2;
+        if (more) {
+            wn0 = ldw((sb + 1) * 32);
+            wn1 = ldw((sb + 1) * 32 + 16);
+            xn0 = ldx2((sb + 1) * 32);
+            xn1 = ldx2((sb + 1) * 32 + 16);
+        }
+        if (active) fma_stage_h32(Wv, Xv, cur, tx, ty, acc);
+        if (more) {
+            put_w(cur ^ 1, wn0, wn1);
+            put_x(cur ^ 1, xn0, xn1);
+        }
+        __syncthreads();
+        if (active && (sb & 7) == 7) flush();
+    }
+    if (active && (nsb & 7) != 0) flush();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int t = ty * 4 + j;
+        if (t >= ntok) continue;
+        float* d = Y + (int64_t) (t0 + t) * ldy + mt * BM;
+        const int c0 = mt * BM + tx * 4, c1 = mt * BM + BM / 2 + tx * 4;
+        if (SPLIT) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (c0 + 3 < N) atomicAdd(d + tx * 4 + i, acc32[i][j]);
+                if (c1 + 3 < N) atomicAdd(d + BM / 2 + tx * 4 + i, acc32[4 + i][j]);
+            }
+        } else {
+            if (c0 + 3 < N) *(float4*) (d + tx * 4) = make_float4(acc32[0][j], acc32[1][j], acc32[2][j], acc32[3][j]);
+            if (c1 + 3 < N) *(float4*) (d + BM / 2 + tx * 4) = make_float4(acc32[4][j], acc32[5][j], acc32[6][j], acc32[7][j]);
+        }
+    }
+}
+
+bool dense32_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_PREFILL_DENSE32");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 // K pieces for a dense product by its tile grid (0: cuBLAS keeps it).  A P100 holds 112 blocks (56 SMs x 2).  Measured
 // for K 512..8192, cuBLAS 3.0-3.5 TMAC/s: two pieces win under 81 tiles (about one block an SM) and from 113 to 139 (a
 // short second wave); one piece wins from 81 to 112 (one wave) and from 140.  Under 20 tiles cuBLAS stays ahead.
@@ -641,11 +771,19 @@ void dense_run(const Dense& d, void* stream) {
             std::fprintf(stderr, "prefill pascal dense: %s\n", cudaGetErrorString(em));
             std::exit(1);
         }
-        dense_gemm_h<true><<<grid, NTHR, 0, s>>>((const __half*) d.w, (int) d.n, (int) d.k, (const __half*) d.x, d.ld_x, d.y,
-                                                 d.ld_y, (int) d.t, 8 * ((groups + pieces - 1) / pieces));
+        if (dense32_on())
+            dense_gemm_h32<true><<<grid, NTHR, 0, s>>>((const __half*) d.w, (int) d.n, (int) d.k, (const __half*) d.x,
+                                                       d.ld_x, d.y, d.ld_y, (int) d.t, 8 * ((groups + pieces - 1) / pieces));
+        else
+            dense_gemm_h<true><<<grid, NTHR, 0, s>>>((const __half*) d.w, (int) d.n, (int) d.k, (const __half*) d.x, d.ld_x,
+                                                     d.y, d.ld_y, (int) d.t, 8 * ((groups + pieces - 1) / pieces));
     } else {
-        dense_gemm_h<false><<<grid, NTHR, 0, s>>>((const __half*) d.w, (int) d.n, (int) d.k, (const __half*) d.x, d.ld_x, d.y,
-                                                  d.ld_y, (int) d.t, 0);
+        if (dense32_on())
+            dense_gemm_h32<false><<<grid, NTHR, 0, s>>>((const __half*) d.w, (int) d.n, (int) d.k, (const __half*) d.x,
+                                                        d.ld_x, d.y, d.ld_y, (int) d.t, 0);
+        else
+            dense_gemm_h<false><<<grid, NTHR, 0, s>>>((const __half*) d.w, (int) d.n, (int) d.k, (const __half*) d.x, d.ld_x,
+                                                      d.y, d.ld_y, (int) d.t, 0);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
