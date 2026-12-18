@@ -409,6 +409,54 @@ int main(int argc, char ** argv) {
         std::printf("%s pick_prefill_stage_count (egpu=%d pcie=%d slow_cpu=%d tiny=%d det=%d opt=%d)\n",
                     split_ok ? "PASS" : "FAIL", k_egpu, k_pcie, k_scpu, k_tiny, (int) det_ok, (int) opt_ok);
         ok &= split_ok;
+
+        // 3. Deep-ring prefill-early overlap cost model: determinism, brute-force optimality,
+        //    ring-depth benefit, and CPU-hidden-behind-Mixer zero-stage check
+        nc::PrefillStageCost ring64{200.0, 20.0, 6.0, 80.0, 4.5, 64, 8};
+        nc::PrefillStageCost ring16{200.0, 20.0, 6.0, 80.0, 4.5, 16, 8};
+        const int k_early_2k = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 2, ring64, true, 2048);
+        const int k_early_4k = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 2, ring64, true, 4096);
+        const int k_no_early = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 2, ring64, false, 2048);
+        const int k_r16_2k   = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 2, ring16, true, 2048);
+
+        bool ring_det = true;
+        for (int r = 0; r < 64; ++r) {
+            ring_det &= (nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 2, ring64, true, 2048) == k_early_2k);
+            ring_det &= (nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 2, ring64, true, 4096) == k_early_4k);
+        }
+        auto eval_ring = [&](int k, const nc::PrefillStageCost & c, bool early, int T_cur) {
+            int64_t sp = 0;
+            for (int i = 0; i < k; ++i) { sp += counts[(size_t) i]; }
+            const double hs = (early && T_cur > 0) ? ((double) T_cur * c.head_us_per_tok) : 0.0;
+            const double tc = (double) ((int) counts.size() - k) * c.cpu_us_per_exp
+                            + (double) (tot_p - sp) * c.cpu_us_per_pair;
+            if (k == 0) { return std::max(hs, tc); }
+            const double dma = (k <= c.ring_experts)
+                ? ((double) k * c.gpu_us_per_exp)
+                : (std::max(hs, (double) c.ring_experts * c.gpu_us_per_exp) +
+                   (double) (k - c.ring_experts) * c.gpu_us_per_exp);
+            const double tg = std::max(hs + (double) k * c.gpu_wmma_us_per_exp,
+                                       dma + (double) std::min(k, c.batch_experts) * c.gpu_wmma_us_per_exp);
+            return std::max(tg, tc);
+        };
+        bool ring_opt = true;
+        for (auto tc : std::vector<std::pair<bool, int>>{{true, 2048}, {true, 4096}, {false, 2048}}) {
+            const int best_k = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 2, ring64, tc.first, tc.second);
+            const double best_val = eval_ring(best_k, ring64, tc.first, tc.second);
+            ring_opt &= (best_val <= eval_ring(0, ring64, tc.first, tc.second) + 1e-6);
+            for (int k = 2; k <= (int) counts.size(); ++k) {
+                ring_opt &= (best_val <= eval_ring(k, ring64, tc.first, tc.second) + 1e-6);
+            }
+        }
+        // When CPU finishes completely behind Mixer headstart (very fast CPU / huge headstart), stage 0
+        nc::PrefillStageCost cpu_hidden{200.0, 2.0, 0.5, 80.0, 20.0, 64, 8};
+        const int k_hidden = nc::pick_prefill_stage_count(counts.data(), (int) counts.size(), 2, cpu_hidden, true, 4096);
+        const bool ring_ok = ring_det && ring_opt && (k_hidden == 0) &&
+                             (k_early_2k >= 2) && (k_no_early >= 2) && (k_early_2k >= k_r16_2k);
+        std::printf("%s pick_prefill_stage_count ring-overlap (e2k=%d e4k=%d no_e=%d r16=%d hid=%d det=%d opt=%d)\n",
+                    ring_ok ? "PASS" : "FAIL", k_early_2k, k_early_4k, k_no_early, k_r16_2k, k_hidden,
+                    (int) ring_det, (int) ring_opt);
+        ok &= ring_ok;
     }
 
     if (!ok) { return 1; }
