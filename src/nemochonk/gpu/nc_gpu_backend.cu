@@ -19633,7 +19633,8 @@ class cuda_backend final : public backend {
 
     // Completes an early-dispatched small-T CPU+GPU MoE layer after run_gdp/run_sparse + ffn_in are enqueued.
     // Returns true if wide_write_add2_kernel already wrote w.streams.
-    bool finish_cpu_moe_overlapped(LayerGpu & l, Workspace & w, int T, cudaStream_t st, bool allow_fuse_ww) {
+    bool finish_cpu_moe_overlapped(LayerGpu & l, Workspace & w, int T, cudaStream_t st, bool allow_fuse_ww,
+                                   bool combine_add = true) {
         DevCtx & d = devs_[(size_t) l.di];
         const int n_pairs = T * (int) k_;
         const int nh = (l.ram_n_parts > 0) ? l.ram_n_parts : 1;
@@ -19868,8 +19869,10 @@ class cuda_backend final : public backend {
             NCCK(cudaGetLastError());
             return true;
         }
-        add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
-        NCCK(cudaGetLastError());
+        if (combine_add) {
+            add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
+            NCCK(cudaGetLastError());
+        }
         return false;
     }
 
@@ -19884,7 +19887,7 @@ class cuda_backend final : public backend {
         // Small-T non-overlapped CPU MoE fallback (e.g. MAYA_NC_CPU_OVERLAP=0 or direct run_moe callers)
         if (T <= kVerifyWindow && (!l.has_ssd || cpu_moe_tier2_) && can_cpu_moe_here(l, T)) {
             dispatch_cpu_moe_early(l, w, T, st);
-            (void) finish_cpu_moe_overlapped(l, w, T, st, /*allow_fuse_ww=*/false);
+            (void) finish_cpu_moe_overlapped(l, w, T, st, /*allow_fuse_ww=*/false, combine_add);
             return;
         }
         bool fused_rl = false;
@@ -20046,8 +20049,10 @@ class cuda_backend final : public backend {
                 }
                 launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
                 launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
-                add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
-                NCCK(cudaGetLastError());
+                if (combine_add) {
+                    add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
+                    NCCK(cudaGetLastError());
+                }
                 return;
             }
 #endif
@@ -20456,8 +20461,10 @@ class cuda_backend final : public backend {
             // 6. Post-routed norm + latent_up + combine with shared expert output already in w.ffn_out
             launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
             launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
-            add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
-            NCCK(cudaGetLastError());
+            if (combine_add) {
+                add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
+                NCCK(cudaGetLastError());
+            }
             return;
         }
 #if defined(MAYA_USE_SYCL)
