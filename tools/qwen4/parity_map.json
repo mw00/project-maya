@@ -2343,6 +2343,21 @@
    "note": "check_pc's qwen4moe branches: V100 and up for NVIDIA, the text-only HIP rule, the Arc gates and the Intel refusal said out loud"
   },
   {
+   "id": "metal-q4-setup",
+   "feature": "Metal: maya-metal-q4 (setup, build) - a Mac's Qwen4-35B-A3B on the Metal engine's Qwen4 program (src/metal, docs/METAL.md), its question, PC check, build target and rebuild in maya.py",
+   "covers": [
+    "branch:maya.py:build_step",
+    "branch:maya.py:check_metal_pc",
+    "branch:maya.py:choose_metal_family",
+    "branch:maya.py:compile_engine_metal",
+    "branch:maya.py:refresh_engine"
+   ],
+   "status": "n/a: maya-qwen4moe does not run on macOS; a Mac runs Qwen4 on maya-metal-q4 (src/metal), set up by maya.py",
+   "test": [
+    "tools/test_maya_metal.py"
+   ]
+  },
+  {
    "id": "launcher-server-command",
    "feature": "maya.py's server command per family: the model flag, the missing-file check, the drafter named, the start's loading lines",
    "covers": [

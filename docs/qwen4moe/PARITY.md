@@ -21,9 +21,9 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
 - docs/SETTINGS.md: 787 rows of its setting tables name a setting (ds4 246, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 680 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (680).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 170, serve/server.py 20, serve/models.py 60.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 174, serve/server.py 20, serve/models.py 60.
 
-Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
+Rows: 116 (done 32, partial 23, planned 35, open 2, n/a 24).
 
 ## 2. The rows
 
@@ -93,6 +93,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `maya-internals` | The maya binary's own switches (GLM-5.3 and Qwen3.8 paths): kernels, launches, lanes, prefill paths, I/O, traces | maya | n/a: maya's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches | - | - | - | - | - | - | - |
 | `maya-measure` | maya's measurement and A/B switches (--stage-timing, --graph-only, --gpu-only-full, --gpu-stages, --stats, --no-capture, --no-token-graph, --shared-late, --keep-canonical ...) | maya | n/a: one engine's measurement and A/B switches (maya's Qwen3.8 path); maya-qwen4moe's own come with its kernels (Step 4) and its bench (8.3) | - | - | - | - | - | - | - |
 | `maya-native` | maya's experimental native CUDA paths for Qwen3.8 (--native, --native-*, --gr-*, --cpu-oracle-q8-0) | maya | n/a: one engine's experimental A/B paths; maya-qwen4moe is written from scratch (plan section 4) | - | - | - | - | - | - | - |
+| `metal-q4-setup` | Metal: maya-metal-q4 (setup, build) - a Mac's Qwen4-35B-A3B on the Metal engine's Qwen4 program (src/metal, docs/METAL.md), its question, PC check, build target and rebuild in maya.py | maya | n/a: maya-qwen4moe does not run on macOS; a Mac runs Qwen4 on maya-metal-q4 (src/metal), set up by maya.py | - | `tools/test_maya_metal.py` | - | - | - | - | - |
 | `mixed-vendors` | Mixed AMD + NVIDIA GPUs (Linux): the HIP build with a CUDA twin, the plan of layers per GPU | maya, ds4 | planned: GPU backend (G12), 3A (Mixed vendors, AMD + NVIDIA, Linux only) and 3B (serve/mixed_gpus.py, mixed_builds); maya.py already names qwen4moe in mixed_family and refuses a mixed build while its two-GPU run is not in | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `mm3-ab` | mm3's A/B switches (--no-fast-decode) | mm3 | n/a: one engine's A/B switch | - | - | - | - | - | - | - |
 | `mm3-internals` | maya-mm3's own switches | mm3 | n/a: maya-mm3's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches | - | - | - | - | - | - | - |
@@ -509,7 +510,7 @@ maya.py's bench and report per family: the exe, the chat, the model's name, the 
 
 maya.py's check_pc per family (what the PC must have) - check_pc's qwen4moe branches: V100 and up for NVIDIA, the text-only HIP rule, the Arc gates and the Intel refusal said out loud
 
-- Branches: 20 in `maya.py:check_pc`
+- Branches: 19 in `maya.py:check_pc`
 
 ### launcher-other-families
 
@@ -591,6 +592,12 @@ maya's measurement and A/B switches (--stage-timing, --graph-only, --gpu-only-fu
 maya's experimental native CUDA paths for Qwen3.8 (--native, --native-*, --gr-*, --cpu-oracle-q8-0)
 
 - Flags: `--cpu-oracle-q8-0` (maya), `--gr-fp32-activations` (maya), `--gr-native-mmvf` (maya), `--native` (maya), `--native-bf16` (maya), `--native-bf16-extra` (maya), `--native-dense-gguf` (maya), `--native-flash-attn-short` (maya), `--native-gdn` (maya), `--native-head-gguf` (maya), `--native-moe-combine` (maya), `--native-ple-key` (maya), `--native-ple-postops` (maya), `--native-qsa` (maya), `--native-qsa-indexer` (maya), `--native-rope` (maya), `--native-router` (maya)
+
+### metal-q4-setup
+
+Metal: maya-metal-q4 (setup, build) - a Mac's Qwen4-35B-A3B on the Metal engine's Qwen4 program (src/metal, docs/METAL.md), its question, PC check, build target and rebuild in maya.py
+
+- Branches: 5 in `maya.py:build_step`, `maya.py:check_metal_pc`, `maya.py:choose_metal_family`, `maya.py:compile_engine_metal`, `maya.py:refresh_engine`
 
 ### mixed-vendors
 
@@ -2510,6 +2517,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `compile_engine_intel` | `target == "maya-hy4" [program]` | hy4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4", "maya-nemochonk") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | ds4, hy4, ik2, maya, qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
+| `maya.py` | `check_metal_pc` | `total < 100 and family == "glm" [family]` | maya | metal-q4-setup |
 | `maya.py` | `choose_gpus` | `family == "ik2" [family]` | ik2 | gpus |
 | `maya.py` | `choose_gpus` | `family == "qwen4moe" [family]` | qwen4moe | gpus |
 | `maya.py` | `choose_gpus` | `family == "qwen4moe" [family]` | qwen4moe | gpus |
@@ -2524,9 +2532,8 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `check_pc` | `family == 'nemochonk' [family]` | - | launcher-check-pc |
 | `maya.py` | `check_pc` | `family in ("ling", "qwen4moe", "nemochonk") [family]` | ling, qwen4moe | launcher-check-pc |
 | `maya.py` | `check_pc` | `family == "deepseek" [family]` | ds4 | launcher-check-pc |
-| `maya.py` | `check_pc` | `family != "glm" [family]` | maya | launcher-check-pc |
+| `maya.py` | `check_pc` | `family not in ("glm", "qwen4moe") [family]` | maya, qwen4moe | launcher-check-pc |
 | `maya.py` | `check_pc` | `family == 'nemochonk' [family]` | - | launcher-check-pc |
-| `maya.py` | `check_pc` | `family == 'qwen4moe' [family]` | qwen4moe | launcher-check-pc |
 | `maya.py` | `check_pc` | `family == "qwen" [family]` | maya | launcher-check-pc |
 | `maya.py` | `check_pc` | `family == "qwen4moe" [family]` | qwen4moe | launcher-check-pc |
 | `maya.py` | `check_pc` | `family == "nemochonk" [family]` | - | launcher-check-pc |
@@ -2547,10 +2554,14 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `check_parallel` | `family == "ling" [family]` | ling | parallel |
 | `maya.py` | `check_parallel` | `family == "qwen4moe" [family]` | qwen4moe | parallel |
 | `maya.py` | `check_parallel` | `family == "nemochonk" [family]` | - | parallel |
+| `maya.py` | `choose_metal_family` | `config_family(prev) == "qwen4moe" [family]` | qwen4moe | metal-q4-setup |
 | `maya.py` | `choose_model` | `getattr(a, "model_dir", None) and exl3_folder_family(a.model_dir) == "glm" [family]` | maya | launcher-setup |
+| `maya.py` | `compile_engine_metal` | `target == "maya-qwen4moe" [program]` | qwen4moe | metal-q4-setup |
 | `maya.py` | `compile_engine_qwen4moe_cpu` | `t != target and t in ("maya-qwen4moe", "maya-nemochonk") and was.get("backend") == "cpu" and was.get("src") == src and exe_for_target(t).exists() [program]` | qwen4moe | launcher-other-families |
+| `maya.py` | `build_step` | `target == "maya-qwen4moe" [program]` | qwen4moe | metal-q4-setup |
 | `maya.py` | `refresh_mixed_builds` | `WIN or cfg.get("backend") != "hip" or cfg.get("mixed_gpus") is False or mixed_family(cfg) is None or \ not (ROOT / "build-cuda" / "MAYA-BUILD.json").exists() or cfg.get("mixed_exe") [family]` | - | mixed-vendors |
 | `maya.py` | `refresh_mixed_builds` | `{"deepseek": "maya-ds4", "qwen4moe": "maya-qwen4moe"}.get(mixed_family(cfg), "maya") [lookup]` | ds4, maya, qwen4moe | mixed-vendors |
+| `maya.py` | `refresh_engine` | `target == "maya-qwen4moe" [program]` | qwen4moe | metal-q4-setup |
 | `maya.py` | `set_drafting` | `fam == "qwen4moe" [family]` | qwen4moe | drafting-mode |
 | `maya.py` | `set_drafting` | `fam == "ling" [family]` | ling | drafting-mode |
 | `maya.py` | `set_drafting` | `fam == "ik2" [family]` | ik2 | drafting-mode |
