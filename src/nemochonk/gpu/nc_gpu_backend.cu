@@ -16915,6 +16915,32 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 if (pipe_segs_.size() > 1 && env_flag("MAYA_NC_PIPE_P2P") != 0) {
                     bool ok = true;
+                    // A PCIe fabric with ACS or an IOMMU can accept cudaDeviceEnablePeerAccess and then return wrong
+                    // data on every peer copy (2x Tesla P40 behind an Ivy Bridge host bridge: every value of a 1 MiB
+                    // and a 64 MiB cudaMemcpyPeer differs, while the same copy staged through the host is exact; the
+                    // layer hand-offs then carry garbage and every answer is nonsense).  Round-trip 1 MiB through each
+                    // pair after enabling it, as maya-qwen4moe does (MAYA_Q4_GPU_PEER); on a mismatch the hand-offs go
+                    // through host memory, the MAYA_NC_PIPE_P2P=0 path.
+                    std::vector<std::pair<int, int>> enabled;
+                    int bad_s = -1, bad_d = -1;
+                    auto peer_copy_ok = [](int s_rt, int d_rt) -> bool {
+                        constexpr size_t n = ((size_t) 1u << 20) / sizeof(uint32_t);
+                        std::vector<uint32_t> h(n), back(n, 0u);
+                        for (size_t i = 0; i < n; ++i) { h[i] = 0x9e3779b9u * (uint32_t) (i + 1u); }
+                        void * sb = nullptr;
+                        void * db = nullptr;
+                        bool good = cudaSetDevice(s_rt) == cudaSuccess && cudaMalloc(&sb, n * sizeof(uint32_t)) == cudaSuccess &&
+                                    cudaMemcpy(sb, h.data(), n * sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+                                    cudaSetDevice(d_rt) == cudaSuccess && cudaMalloc(&db, n * sizeof(uint32_t)) == cudaSuccess &&
+                                    cudaMemset(db, 0, n * sizeof(uint32_t)) == cudaSuccess &&
+                                    cudaMemcpyPeer(db, d_rt, sb, s_rt, n * sizeof(uint32_t)) == cudaSuccess &&
+                                    cudaMemcpy(back.data(), db, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+                        for (size_t i = 0; good && i < n; ++i) { good = (back[i] == h[i]); }
+                        if (sb) { cudaSetDevice(s_rt); cudaFree(sb); }
+                        if (db) { cudaSetDevice(d_rt); cudaFree(db); }
+                        cudaGetLastError();
+                        return good;
+                    };
                     auto enable_pair = [&](int s_di, int d_di) {
                         if (s_di == d_di || !ok) { return; }
                         int can = 0;
@@ -16927,6 +16953,13 @@ class cuda_backend final : public backend {
                         if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
                             cudaGetLastError();
                             ok = false;
+                            return;
+                        }
+                        if (pe == cudaSuccess) { enabled.emplace_back(s_di, d_di); }
+                        if (!peer_copy_ok(devs_[(size_t) s_di].runtime, devs_[(size_t) d_di].runtime)) {
+                            ok = false;
+                            bad_s = s_di;
+                            bad_d = d_di;
                         }
                     };
                     for (size_t si = 0; si + 1 < pipe_segs_.size(); ++si) {
@@ -16934,6 +16967,16 @@ class cuda_backend final : public backend {
                     }
                     if (pipe_segs_.back().di != 0) {
                         enable_pair(pipe_segs_.back().di, 0);
+                    }
+                    if (bad_s >= 0) {
+                        for (const auto & pr : enabled) {
+                            cudaSetDevice(devs_[(size_t) pr.first].runtime);
+                            cudaDeviceDisablePeerAccess(devs_[(size_t) pr.second].runtime);
+                        }
+                        cudaGetLastError();
+                        std::fprintf(stderr, "maya-nemochonk: peer copies from GPU %d to GPU %d return wrong data (a PCIe "
+                                             "fabric with ACS or an IOMMU?): the layer split hands off through host memory\n",
+                                     devs_[(size_t) bad_s].runtime, devs_[(size_t) bad_d].runtime);
                     }
                     pipe_p2p_ = ok;
                     cudaSetDevice(devs_[0].runtime);
