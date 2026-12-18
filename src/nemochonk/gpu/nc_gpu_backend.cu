@@ -14327,6 +14327,373 @@ __global__ void tp_ar_p2p_push_kernel(TpArBuf ar, int mi, const uint32_t * __res
 }
 #endif
 
+#if !defined(MAYA_USE_SYCL)
+// Non-spinning startup P2P verification kernels (#1852):
+// Verify direct SM peer writes (16-byte burst stores + the exact system/write-through flag store
+// used by tp_ar_p2p_push_kernel and tp_ar_rs_kernel) and peer reads without ever polling a remote
+// flag, so a broken link (e.g. inactive NVLink on SXM2-to-PCIe risers or ACS/IOMMU fabrics) fails
+// fast instead of wedging TP AllReduce forever.
+__global__ void nc_p2p_probe_write_kernel(uint4 * __restrict__ remote_dst,
+                                          uint32_t * __restrict__ remote_flag,
+                                          uint32_t seed, int n_vec4, uint32_t flag_val,
+                                          int use_wt_flag) {
+    const int tid = (int) threadIdx.x;
+    const int stride = (int) blockDim.x;
+    for (int k = tid; k < n_vec4; k += stride) {
+        const uint32_t base = (uint32_t) k * 4u;
+        uint4 v;
+        v.x = seed ^ ((base + 0u) * 2654435761u + 0x9e3779b9u);
+        v.y = seed ^ ((base + 1u) * 2654435761u + 0x9e3779b9u);
+        v.z = seed ^ ((base + 2u) * 2654435761u + 0x9e3779b9u);
+        v.w = seed ^ ((base + 3u) * 2654435761u + 0x9e3779b9u);
+        remote_dst[k] = v;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+#if !defined(MAYA_USE_HIP)
+        if (use_wt_flag) {
+            asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(remote_flag), "r"(flag_val) : "memory");
+        } else {
+            nc_sys_store_u32(remote_flag, flag_val);
+        }
+#else
+        (void) use_wt_flag;
+        nc_sys_store_u32(remote_flag, flag_val);
+#endif
+    }
+}
+
+__global__ void nc_p2p_probe_read_kernel(const uint32_t * __restrict__ remote_src,
+                                         const uint32_t * __restrict__ remote_flag,
+                                         uint32_t * __restrict__ local_dst,
+                                         uint32_t * __restrict__ local_flag,
+                                         int n_words) {
+    const int tid = (int) threadIdx.x;
+    const int stride = (int) blockDim.x;
+    for (int k = tid; k < n_words; k += stride) {
+        local_dst[k] = nc_ld_fresh_u32(remote_src + k);
+    }
+    if (tid == 0) {
+        *local_flag = nc_ld_fresh_u32(remote_flag);
+    }
+}
+
+// Linux IOMMU DMA-translation guard (matches src/hy4/hy4_model.cu #1100):
+// On bare-metal Linux when a GPU's IOMMU group is DMA / DMA-FQ (not identity/passthrough or off),
+// P2P writes can trigger kernel DMAR PTE write faults or silently read/write zeros.
+static bool nc_iommu_translates(int runtime_dev) {
+#if defined(__linux__)
+    char bus[64] = {0};
+    if (cudaDeviceGetPCIBusId(bus, (int) sizeof(bus), runtime_dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::string b(bus);
+    for (char & c : b) { c = (char) std::tolower((unsigned char) c); }
+    const size_t c1 = b.find(':');
+    if (c1 != std::string::npos && c1 > 4u) { b = b.substr(c1 - 4u); }
+    const std::string d = "/sys/bus/pci/devices/" + b;
+    if (access((d + "/iommu_group").c_str(), F_OK) != 0) { return false; }
+    std::ifstream f(d + "/iommu_group/type");
+    std::string t;
+    if (!(f >> t)) { return true; }
+    return t == "DMA" || t == "DMA-FQ";
+#else
+    (void) runtime_dev;
+    return false;
+#endif
+}
+
+// MAYA_NC_P2P_PROBE: 1/unset = active probe (default), 0/off/false = skip probe, "fail" = force failure (test).
+static int nc_p2p_probe_mode() {
+    const char * v = std::getenv("MAYA_NC_P2P_PROBE");
+    if (!v || !*v) { return 1; }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0) { return 0; }
+    if (std::strcmp(v, "fail") == 0) { return -2; }
+    return 1;
+}
+
+static cudaError_t nc_stream_wait_bounded(cudaStream_t st, double timeout_s, double & elapsed_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const cudaError_t qe = cudaStreamQuery(st);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        elapsed_ms = sec * 1000.0;
+        if (qe == cudaSuccess) { return cudaSuccess; }
+        if (qe != cudaErrorNotReady) {
+            (void) cudaGetLastError();
+            return qe;
+        }
+        if (sec >= timeout_s) { return cudaErrorNotReady; }
+        if (sec < 0.001) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+}
+
+static uint32_t nc_p2p_probe_word(uint32_t seed, uint32_t idx) {
+    return seed ^ (idx * 2654435761u + 0x9e3779b9u);
+}
+
+static std::string nc_p2p_classify_mismatch(const std::vector<uint32_t> & back, uint32_t sentinel_word,
+                                            size_t wrong, size_t total) {
+    bool all_zero = true;
+    bool all_sent = true;
+    for (uint32_t w : back) {
+        if (w != 0u) { all_zero = false; }
+        if (w != sentinel_word) { all_sent = false; }
+    }
+    if (all_sent) { return "destination untouched (peer writes dropped)"; }
+    if (all_zero) { return "read back all zeros"; }
+    return "readback mismatch (" + std::to_string(wrong) + "/" + std::to_string(total) + " words)";
+}
+
+// Verify direct SM peer writes from src_rt -> dst_rt into dst_data (n_bytes, 16-byte aligned) + dst_flag.
+// Non-spinning: cannot deadlock on broken P2P fabrics.
+static bool nc_probe_peer_sm_write(int src_rt, cudaStream_t src_st, int dst_rt, cudaStream_t dst_st,
+                                   void * dst_data, uint32_t * dst_flag, size_t n_bytes,
+                                   uint32_t pair_tag, bool use_wt_flag, bool force_fail,
+                                   std::string & why) {
+    const size_t bytes = (n_bytes & ~size_t(15u));
+    const size_t n_words = bytes / sizeof(uint32_t);
+    const int n_vec4 = (int) (bytes / sizeof(uint4));
+    if (n_vec4 <= 0 || !dst_data || !dst_flag) {
+        why = "invalid probe buffer";
+        return false;
+    }
+    std::vector<uint32_t> back(n_words, 0u);
+    double pass_ms[3] = {0.0, 0.0, 0.0};
+    // Pass 0 warms up lazy module loading; passes 1-2 verify repeatability & catch pathological stalls (>50 ms/64 KiB).
+    for (int pass = 0; pass < 3; ++pass) {
+        const uint8_t sent_b = (pass & 1) ? 0x5Au : 0xA5u;
+        const uint32_t sent_w = (pass & 1) ? 0x5A5A5A5Au : 0xA5A5A5A5u;
+        const uint32_t seed = 0x13579BDFu ^ (pair_tag * 0x01010101u) ^ ((uint32_t) pass * 0x2468ACE1u);
+        const uint32_t fval = 0x50325000u | ((pair_tag & 0xFFu) << 4) | (uint32_t) (pass + 1);
+
+        if (cudaSetDevice(dst_rt) != cudaSuccess ||
+            cudaMemsetAsync(dst_data, sent_b, bytes, dst_st) != cudaSuccess ||
+            cudaMemsetAsync(dst_flag, 0, sizeof(uint32_t), dst_st) != cudaSuccess ||
+            cudaStreamSynchronize(dst_st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = "destination init error";
+            return false;
+        }
+        if (cudaSetDevice(src_rt) != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = "source cudaSetDevice error";
+            return false;
+        }
+        nc_p2p_probe_write_kernel<<<1, 256, 0, src_st>>>(
+            reinterpret_cast<uint4 *>(dst_data), dst_flag, seed, n_vec4, fval, use_wt_flag ? 1 : 0);
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) {
+            why = std::string("kernel launch error (") + cudaGetErrorString(le) + ")";
+            return false;
+        }
+        const cudaError_t we = nc_stream_wait_bounded(src_st, 2.0, pass_ms[pass]);
+        if (we == cudaErrorNotReady) {
+            why = "peer write kernel timed out (>2 s)";
+            return false;
+        }
+        if (we != cudaSuccess) {
+            why = std::string("peer write kernel error (") + cudaGetErrorString(we) + ")";
+            return false;
+        }
+
+        uint32_t h_flag = 0u;
+        if (cudaSetDevice(dst_rt) != cudaSuccess ||
+            cudaMemcpyAsync(back.data(), dst_data, bytes, cudaMemcpyDeviceToHost, dst_st) != cudaSuccess ||
+            cudaMemcpyAsync(&h_flag, dst_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, dst_st) != cudaSuccess ||
+            cudaStreamSynchronize(dst_st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = "readback D2H error";
+            return false;
+        }
+        if (force_fail) {
+            why = "forced by MAYA_NC_P2P_PROBE=fail";
+            return false;
+        }
+        if (h_flag != fval) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "peer flag store did not arrive (got 0x%08x, expected 0x%08x)",
+                          h_flag, fval);
+            why = buf;
+            return false;
+        }
+        size_t wrong = 0u;
+        for (size_t k = 0; k < n_words; ++k) {
+            if (back[k] != nc_p2p_probe_word(seed, (uint32_t) k)) { ++wrong; }
+        }
+        if (wrong != 0u) {
+            why = nc_p2p_classify_mismatch(back, sent_w, wrong, n_words);
+            return false;
+        }
+    }
+    if (pass_ms[1] > 50.0 && pass_ms[2] > 50.0) {
+        why = "pathological peer write latency (" + std::to_string((int) pass_ms[1]) + " ms / " +
+              std::to_string((int) pass_ms[2]) + " ms for " + std::to_string(bytes >> 10) + " KiB)";
+        return false;
+    }
+    return true;
+}
+
+// Verify direct SM peer reads by reader_rt <- owner_rt (used by non-push tp_ar_rs_kernel).
+static bool nc_probe_peer_sm_read(int reader_rt, cudaStream_t reader_st, int owner_rt, cudaStream_t owner_st,
+                                  void * owner_data, uint32_t * owner_flag,
+                                  void * local_data, uint32_t * local_flag, size_t n_bytes,
+                                  uint32_t pair_tag, bool force_fail, std::string & why) {
+    const size_t bytes = (n_bytes & ~size_t(15u));
+    const size_t n_words = bytes / sizeof(uint32_t);
+    if (n_words == 0u || !owner_data || !owner_flag || !local_data || !local_flag) {
+        why = "invalid read probe buffer";
+        return false;
+    }
+    const uint32_t seed = 0x24681357u ^ (pair_tag * 0x01010101u);
+    const uint32_t fval = 0x52440000u | (pair_tag & 0xFFFFu);
+    std::vector<uint32_t> pat(n_words), back(n_words, 0u);
+    for (size_t k = 0; k < n_words; ++k) { pat[k] = nc_p2p_probe_word(seed, (uint32_t) k); }
+    if (cudaSetDevice(owner_rt) != cudaSuccess ||
+        cudaMemcpyAsync(owner_data, pat.data(), bytes, cudaMemcpyHostToDevice, owner_st) != cudaSuccess ||
+        cudaMemcpyAsync(owner_flag, &fval, sizeof(uint32_t), cudaMemcpyHostToDevice, owner_st) != cudaSuccess ||
+        cudaStreamSynchronize(owner_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        why = "owner init error";
+        return false;
+    }
+    if (cudaSetDevice(reader_rt) != cudaSuccess ||
+        cudaMemsetAsync(local_data, 0xA5, bytes, reader_st) != cudaSuccess ||
+        cudaMemsetAsync(local_flag, 0, sizeof(uint32_t), reader_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        why = "reader init error";
+        return false;
+    }
+    nc_p2p_probe_read_kernel<<<1, 256, 0, reader_st>>>(
+        reinterpret_cast<const uint32_t *>(owner_data), owner_flag,
+        reinterpret_cast<uint32_t *>(local_data), local_flag, (int) n_words);
+    const cudaError_t le = cudaGetLastError();
+    if (le != cudaSuccess) {
+        why = std::string("peer read launch error (") + cudaGetErrorString(le) + ")";
+        return false;
+    }
+    double ms = 0.0;
+    const cudaError_t we = nc_stream_wait_bounded(reader_st, 2.0, ms);
+    if (we == cudaErrorNotReady) {
+        why = "peer read kernel timed out (>2 s)";
+        return false;
+    }
+    if (we != cudaSuccess) {
+        why = std::string("peer read kernel error (") + cudaGetErrorString(we) + ")";
+        return false;
+    }
+    uint32_t h_flag = 0u;
+    if (cudaMemcpyAsync(back.data(), local_data, bytes, cudaMemcpyDeviceToHost, reader_st) != cudaSuccess ||
+        cudaMemcpyAsync(&h_flag, local_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, reader_st) != cudaSuccess ||
+        cudaStreamSynchronize(reader_st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        why = "peer read D2H error";
+        return false;
+    }
+    if (force_fail) {
+        why = "forced by MAYA_NC_P2P_PROBE=fail";
+        return false;
+    }
+    if (h_flag != fval) {
+        why = "peer flag read mismatch";
+        return false;
+    }
+    size_t wrong = 0u;
+    for (size_t k = 0; k < n_words; ++k) {
+        if (back[k] != pat[k]) { ++wrong; }
+    }
+    if (wrong != 0u) {
+        why = nc_p2p_classify_mismatch(back, 0xA5A5A5A5u, wrong, n_words);
+        return false;
+    }
+    return true;
+}
+#endif
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// Verify cudaMemcpyPeerAsync integrity and catch pathological hardware-timeout stalls (#1852).
+static bool nc_probe_peer_memcpy(int src_rt, cudaStream_t src_st, void * src_buf,
+                                 int dst_rt, cudaStream_t dst_st, void * dst_buf,
+                                 size_t n_bytes, uint32_t pair_tag, bool force_fail,
+                                 std::string & why) {
+    const size_t n_words = n_bytes / sizeof(uint32_t);
+    std::vector<uint32_t> pat(n_words), back(n_words, 0u);
+    double pass_ms[3] = {0.0, 0.0, 0.0};
+    for (int pass = 0; pass < 3; ++pass) {
+        const uint8_t sent_b = (pass & 1) ? 0x5Au : 0xA5u;
+        const uint32_t sent_w = (pass & 1) ? 0x5A5A5A5Au : 0xA5A5A5A5u;
+        const uint32_t seed = 0xA1B2C3D4u ^ (pair_tag * 0x01010101u) ^ ((uint32_t) pass * 0x11223344u);
+        for (size_t k = 0; k < n_words; ++k) { pat[k] = nc_p2p_probe_word(seed, (uint32_t) k); }
+
+        if (cudaSetDevice(src_rt) != cudaSuccess ||
+            cudaMemcpyAsync(src_buf, pat.data(), n_bytes, cudaMemcpyHostToDevice, src_st) != cudaSuccess ||
+            cudaStreamSynchronize(src_st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = "source H2D init error";
+            return false;
+        }
+        if (cudaSetDevice(dst_rt) != cudaSuccess ||
+            cudaMemsetAsync(dst_buf, sent_b, n_bytes, dst_st) != cudaSuccess ||
+            cudaStreamSynchronize(dst_st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = "destination init error";
+            return false;
+        }
+        if (cudaSetDevice(src_rt) != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = "source cudaSetDevice error";
+            return false;
+        }
+        const cudaError_t ce = cudaMemcpyPeerAsync(dst_buf, dst_rt, src_buf, src_rt, n_bytes, src_st);
+        if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = std::string("cudaMemcpyPeerAsync error (") + cudaGetErrorString(ce) + ")";
+            return false;
+        }
+        const cudaError_t we = nc_stream_wait_bounded(src_st, 2.0, pass_ms[pass]);
+        if (we == cudaErrorNotReady) {
+            why = "cudaMemcpyPeerAsync timed out (>2 s)";
+            return false;
+        }
+        if (we != cudaSuccess) {
+            why = std::string("cudaMemcpyPeerAsync stream error (") + cudaGetErrorString(we) + ")";
+            return false;
+        }
+        if (cudaSetDevice(dst_rt) != cudaSuccess ||
+            cudaMemcpyAsync(back.data(), dst_buf, n_bytes, cudaMemcpyDeviceToHost, dst_st) != cudaSuccess ||
+            cudaStreamSynchronize(dst_st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            why = "readback D2H error";
+            return false;
+        }
+        if (force_fail) {
+            why = "forced by MAYA_NC_P2P_PROBE=fail";
+            return false;
+        }
+        size_t wrong = 0u;
+        for (size_t k = 0; k < n_words; ++k) {
+            if (back[k] != pat[k]) { ++wrong; }
+        }
+        if (wrong != 0u) {
+            why = nc_p2p_classify_mismatch(back, sent_w, wrong, n_words);
+            return false;
+        }
+    }
+    if (pass_ms[1] > 50.0 && pass_ms[2] > 50.0) {
+        why = "pathological peer copy latency (" + std::to_string((int) pass_ms[1]) + " ms / " +
+              std::to_string((int) pass_ms[2]) + " ms for " + std::to_string(n_bytes >> 10) + " KiB)";
+        return false;
+    }
+    return true;
+}
+#endif
+
 // Fast local FP32 <-> FP16 pack/unpack kernels for PCIe DMA AllReduce on large non-P2P prefill batches.
 template <int MODE>
 __global__ void pack_f32_to_f16_ar_kernel(const float * __restrict__ x1, int n1_f4,
@@ -18600,27 +18967,124 @@ class cuda_backend final : public backend {
                     il = il1;
                 }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-                if (pipe_segs_.size() > 1 && env_flag("MAYA_NC_PIPE_P2P") != 0) {
-                    bool ok = true;
-                    auto enable_pair = [&](int s_di, int d_di) {
-                        if (s_di == d_di || !ok) { return; }
-                        int can = 0;
-                        if (cudaDeviceCanAccessPeer(&can, devs_[(size_t) s_di].runtime, devs_[(size_t) d_di].runtime) != cudaSuccess || !can) {
-                            ok = false;
-                            return;
+                const int pipe_p2p_env = env_flag("MAYA_NC_PIPE_P2P");
+                if (pipe_segs_.size() > 1 && pipe_p2p_env != 0) {
+                    std::vector<std::pair<int, int>> hops;
+                    auto add_hop = [&](int s_di, int d_di) {
+                        if (s_di == d_di) { return; }
+                        for (const auto & h : hops) {
+                            if (h.first == s_di && h.second == d_di) { return; }
                         }
-                        cudaSetDevice(devs_[(size_t) s_di].runtime);
-                        cudaError_t pe = cudaDeviceEnablePeerAccess(devs_[(size_t) d_di].runtime, 0);
-                        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                            cudaGetLastError();
-                            ok = false;
-                        }
+                        hops.emplace_back(s_di, d_di);
                     };
                     for (size_t si = 0; si + 1 < pipe_segs_.size(); ++si) {
-                        enable_pair(pipe_segs_[si].di, pipe_segs_[si + 1].di);
+                        add_hop(pipe_segs_[si].di, pipe_segs_[si + 1].di);
                     }
                     if (pipe_segs_.back().di != 0) {
-                        enable_pair(pipe_segs_.back().di, 0);
+                        add_hop(pipe_segs_.back().di, 0);
+                    }
+                    bool ok = !hops.empty();
+                    if (ok && pipe_p2p_env != 1) {
+                        for (const auto & h : hops) {
+                            const int s_rt = devs_[(size_t) h.first].runtime;
+                            const int d_rt = devs_[(size_t) h.second].runtime;
+                            if (nc_iommu_translates(s_rt) || nc_iommu_translates(d_rt)) {
+                                std::fprintf(stderr,
+                                             "nemochonk: pipeline P2P skipped (IOMMU DMA translation on GPU %d/GPU %d); "
+                                             "using host-staged transfers\n",
+                                             s_rt, d_rt);
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    std::vector<std::pair<int, int>> newly_enabled;
+                    auto disable_newly_enabled = [&]() {
+                        for (const auto & p : newly_enabled) {
+                            (void) cudaSetDevice(p.first);
+                            (void) cudaDeviceDisablePeerAccess(p.second);
+                            (void) cudaGetLastError();
+                        }
+                        newly_enabled.clear();
+                    };
+                    if (ok) {
+                        for (const auto & h : hops) {
+                            const int s_rt = devs_[(size_t) h.first].runtime;
+                            const int d_rt = devs_[(size_t) h.second].runtime;
+                            int can = 0;
+                            if (cudaDeviceCanAccessPeer(&can, s_rt, d_rt) != cudaSuccess || !can) {
+                                (void) cudaGetLastError();
+                                ok = false;
+                                break;
+                            }
+                            cudaSetDevice(s_rt);
+                            const cudaError_t pe = cudaDeviceEnablePeerAccess(d_rt, 0);
+                            if (pe == cudaSuccess) {
+                                newly_enabled.emplace_back(s_rt, d_rt);
+                            } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+                                (void) cudaGetLastError();
+                            } else {
+                                (void) cudaGetLastError();
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) { disable_newly_enabled(); }
+                    }
+                    const int pmode = nc_p2p_probe_mode();
+                    if (ok && pmode != 0) {
+                        constexpr size_t kPipeProbeBytes = 65536u;
+                        std::vector<void *> pbuf(devs_.size(), nullptr);
+                        auto free_pbufs = [&]() {
+                            for (size_t di = 0; di < pbuf.size(); ++di) {
+                                if (pbuf[di] != nullptr) {
+                                    (void) cudaSetDevice(devs_[di].runtime);
+                                    (void) cudaFree(pbuf[di]);
+                                    pbuf[di] = nullptr;
+                                }
+                            }
+                            (void) cudaGetLastError();
+                        };
+                        for (const auto & h : hops) {
+                            for (int di : {h.first, h.second}) {
+                                if (pbuf[(size_t) di] == nullptr) {
+                                    if (cudaSetDevice(devs_[(size_t) di].runtime) != cudaSuccess ||
+                                        cudaMalloc(&pbuf[(size_t) di], kPipeProbeBytes) != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!ok) { break; }
+                        }
+                        if (ok) {
+                            for (const auto & h : hops) {
+                                const int s_di = h.first;
+                                const int d_di = h.second;
+                                std::string why;
+                                const uint32_t tag = (uint32_t) ((s_di * 16 + d_di) & 0xFF);
+                                if (!nc_probe_peer_memcpy(devs_[(size_t) s_di].runtime, devs_[(size_t) s_di].stream,
+                                                          pbuf[(size_t) s_di],
+                                                          devs_[(size_t) d_di].runtime, devs_[(size_t) d_di].stream,
+                                                          pbuf[(size_t) d_di],
+                                                          kPipeProbeBytes, tag, pmode == -2, why)) {
+                                    std::fprintf(stderr,
+                                                 "nemochonk: pipeline P2P probe failed (GPU %d->GPU %d: %s); "
+                                                 "falling back to host-staged transfers\n",
+                                                 devs_[(size_t) s_di].runtime, devs_[(size_t) d_di].runtime,
+                                                 why.c_str());
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            std::fprintf(stderr,
+                                         "nemochonk: pipeline P2P probe buffer allocation failed; "
+                                         "falling back to host-staged transfers\n");
+                        }
+                        free_pbufs();
+                        if (!ok) { disable_newly_enabled(); }
                     }
                     pipe_p2p_ = ok;
                     cudaSetDevice(devs_[0].runtime);
@@ -19368,14 +19832,40 @@ class cuda_backend final : public backend {
         }
         if (tp_) {
             // Auto-detect full peer-to-peer access across selected GPUs (opt-out via MAYA_NC_AR_P2P=0)
-            bool p2p_ok = (env_flag("MAYA_NC_AR_P2P") != 0);
+            const int ar_p2p_env = env_flag("MAYA_NC_AR_P2P");
+            bool p2p_ok = (ar_p2p_env != 0);
             bool p2p_can = p2p_ok;
+            std::vector<std::pair<int, int>> ar_newly_enabled;
+            auto disable_ar_enabled = [&]() {
+                for (const auto & p : ar_newly_enabled) {
+                    (void) cudaSetDevice(p.first);
+                    (void) cudaDeviceDisablePeerAccess(p.second);
+                    (void) cudaGetLastError();
+                }
+                ar_newly_enabled.clear();
+            };
+#if !defined(MAYA_USE_SYCL)
+            if (p2p_ok && ar_p2p_env != 1) {
+                for (int i = 0; i < tp_n_; ++i) {
+                    if (nc_iommu_translates(devs_[(size_t) i].runtime)) {
+                        std::fprintf(stderr,
+                                     "nemochonk: TP peer AR skipped (IOMMU DMA translation on GPU %d); "
+                                     "using host-AR\n",
+                                     devs_[(size_t) i].runtime);
+                        p2p_ok = false;
+                        p2p_can = false;
+                        break;
+                    }
+                }
+            }
+#endif
             if (p2p_ok) {
                 for (int i = 0; i < tp_n_ && p2p_ok; ++i) {
                     for (int j = 0; j < tp_n_ && p2p_ok; ++j) {
                         if (i == j) { continue; }
                         int can = 0;
                         if (cudaDeviceCanAccessPeer(&can, devs_[(size_t) i].runtime, devs_[(size_t) j].runtime) != cudaSuccess || !can) {
+                            (void) cudaGetLastError();
                             p2p_ok = false;
                         }
                     }
@@ -19393,26 +19883,40 @@ class cuda_backend final : public backend {
                     if (p2p_ok && tp_n_ <= kMaxP2pMesh && env_flag("MAYA_NC_AR_PUSH") != 0) {
                         mesh_ok = true;
                         for (int i = 0; i < tp_n_ && mesh_ok; ++i) {
-                            cudaSetDevice(devs_[(size_t) i].runtime);
+                            const int s_rt = devs_[(size_t) i].runtime;
+                            cudaSetDevice(s_rt);
                             for (int j = 0; j < tp_n_ && mesh_ok; ++j) {
                                 if (i == j) { continue; }
-                                cudaError_t pe = cudaDeviceEnablePeerAccess(devs_[(size_t) j].runtime, 0);
-                                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                                const int d_rt = devs_[(size_t) j].runtime;
+                                cudaError_t pe = cudaDeviceEnablePeerAccess(d_rt, 0);
+                                if (pe == cudaSuccess) {
+                                    ar_newly_enabled.emplace_back(s_rt, d_rt);
+                                } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+                                    (void) cudaGetLastError();
+                                } else {
                                     cudaGetLastError();
                                     mesh_ok = false;
                                 }
                             }
                         }
+                        if (!mesh_ok) { disable_ar_enabled(); }
                     }
                     if (p2p_ok && !mesh_ok) {
                         for (int i = 1; i < tp_n_ && p2p_ok; ++i) {
-                            cudaSetDevice(devs_[(size_t) i].runtime);
-                            cudaError_t pe = cudaDeviceEnablePeerAccess(devs_[0].runtime, 0);
-                            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                            const int s_rt = devs_[(size_t) i].runtime;
+                            const int d_rt = devs_[0].runtime;
+                            cudaSetDevice(s_rt);
+                            cudaError_t pe = cudaDeviceEnablePeerAccess(d_rt, 0);
+                            if (pe == cudaSuccess) {
+                                ar_newly_enabled.emplace_back(s_rt, d_rt);
+                            } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+                                (void) cudaGetLastError();
+                            } else {
                                 cudaGetLastError();
                                 p2p_ok = false;
                             }
                         }
+                        if (!p2p_ok) { disable_ar_enabled(); }
                     }
                     // Automatic BAR1/OOM rescue: if cudaDeviceCanAccessPeer passed but EnablePeerAccess failed, try VMM.
                     if (p2p_can && !p2p_ok && vmm_mode != 0 && nc::vmm::api().ok) {
@@ -19424,13 +19928,109 @@ class cuda_backend final : public backend {
 #else
                 if (p2p_ok && !mesh_ok) {
                     for (int i = 1; i < tp_n_ && p2p_ok; ++i) {
-                        cudaSetDevice(devs_[(size_t) i].runtime);
-                        cudaError_t pe = cudaDeviceEnablePeerAccess(devs_[0].runtime, 0);
-                        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                        const int s_rt = devs_[(size_t) i].runtime;
+                        const int d_rt = devs_[0].runtime;
+                        cudaSetDevice(s_rt);
+                        cudaError_t pe = cudaDeviceEnablePeerAccess(d_rt, 0);
+                        if (pe == cudaSuccess) {
+                            ar_newly_enabled.emplace_back(s_rt, d_rt);
+                        } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+                            (void) cudaGetLastError();
+                        } else {
                             cudaGetLastError();
                             p2p_ok = false;
                         }
                     }
+                    if (!p2p_ok) { disable_ar_enabled(); }
+                }
+#endif
+#if !defined(MAYA_USE_SYCL)
+                // Active non-spinning hardware probe for classic P2P (VMM is probed right after VMM allocation below).
+                // Catches advertised-but-broken P2P (inactive NVLink SXM2 adapters, ACS/IOMMU drops) before TP AR can hang.
+                const int pmode = nc_p2p_probe_mode();
+                if (p2p_ok && !ar_p2p_vmm_ && pmode != 0) {
+                    constexpr size_t kArProbeDataBytes = 65536u;
+                    constexpr size_t kArProbeAllocBytes = kArProbeDataBytes + 256u;
+                    std::vector<uint8_t *> pbuf((size_t) tp_n_, nullptr);
+                    auto free_pbufs = [&]() {
+                        for (int di = 0; di < tp_n_; ++di) {
+                            if (pbuf[(size_t) di] != nullptr) {
+                                (void) cudaSetDevice(devs_[(size_t) di].runtime);
+                                (void) cudaFree(pbuf[(size_t) di]);
+                                pbuf[(size_t) di] = nullptr;
+                            }
+                        }
+                        (void) cudaGetLastError();
+                    };
+                    bool probe_ok = true;
+                    for (int di = 0; di < tp_n_; ++di) {
+                        if (cudaSetDevice(devs_[(size_t) di].runtime) != cudaSuccess ||
+                            cudaMalloc(&pbuf[(size_t) di], kArProbeAllocBytes) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            probe_ok = false;
+                            break;
+                        }
+                    }
+                    if (probe_ok && mesh_ok) {
+                        for (int i = 0; i < tp_n_ && probe_ok; ++i) {
+                            for (int j = 0; j < tp_n_ && probe_ok; ++j) {
+                                if (i == j) { continue; }
+                                std::string why;
+                                const uint32_t tag = (uint32_t) ((i * 16 + j) & 0xFF);
+                                uint32_t * flag_j = reinterpret_cast<uint32_t *>(pbuf[(size_t) j] + kArProbeDataBytes);
+                                if (!nc_probe_peer_sm_write(devs_[(size_t) i].runtime, devs_[(size_t) i].stream,
+                                                            devs_[(size_t) j].runtime, devs_[(size_t) j].stream,
+                                                            pbuf[(size_t) j], flag_j, kArProbeDataBytes,
+                                                            tag, true, pmode == -2, why)) {
+                                    std::fprintf(stderr,
+                                                 "nemochonk: TP peer probe failed (GPU %d->GPU %d: %s); "
+                                                 "falling back to host-AR\n",
+                                                 devs_[(size_t) i].runtime, devs_[(size_t) j].runtime, why.c_str());
+                                    probe_ok = false;
+                                }
+                            }
+                        }
+                    } else if (probe_ok) {
+                        // Non-push tp_ar_rs_kernel: every rank i>=1 both writes to and reads from GPU 0's HBM.
+                        uint32_t * flag_0 = reinterpret_cast<uint32_t *>(pbuf[0] + kArProbeDataBytes);
+                        for (int i = 1; i < tp_n_ && probe_ok; ++i) {
+                            std::string why;
+                            const uint32_t tag = (uint32_t) ((i * 16) & 0xFF);
+                            if (!nc_probe_peer_sm_write(devs_[(size_t) i].runtime, devs_[(size_t) i].stream,
+                                                        devs_[0].runtime, devs_[0].stream,
+                                                        pbuf[0], flag_0, kArProbeDataBytes,
+                                                        tag, false, pmode == -2, why)) {
+                                std::fprintf(stderr,
+                                             "nemochonk: TP peer probe failed (GPU %d->GPU %d write: %s); "
+                                             "falling back to host-AR\n",
+                                             devs_[(size_t) i].runtime, devs_[0].runtime, why.c_str());
+                                probe_ok = false;
+                                break;
+                            }
+                            uint32_t * flag_i = reinterpret_cast<uint32_t *>(pbuf[(size_t) i] + kArProbeDataBytes);
+                            if (!nc_probe_peer_sm_read(devs_[(size_t) i].runtime, devs_[(size_t) i].stream,
+                                                       devs_[0].runtime, devs_[0].stream,
+                                                       pbuf[0], flag_0, pbuf[(size_t) i], flag_i,
+                                                       kArProbeDataBytes, tag, pmode == -2, why)) {
+                                std::fprintf(stderr,
+                                             "nemochonk: TP peer probe failed (GPU %d<-GPU %d read: %s); "
+                                             "falling back to host-AR\n",
+                                             devs_[(size_t) i].runtime, devs_[0].runtime, why.c_str());
+                                probe_ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        std::fprintf(stderr,
+                                     "nemochonk: TP peer probe buffer allocation failed; falling back to host-AR\n");
+                    }
+                    free_pbufs();
+                    if (!probe_ok) {
+                        disable_ar_enabled();
+                        p2p_ok = false;
+                        mesh_ok = false;
+                    }
+                    cudaSetDevice(devs_[0].runtime);
                 }
 #endif
                 ar_buf_.p2p_push = (p2p_ok && mesh_ok) ? 1 : 0;
@@ -19502,6 +20102,79 @@ class cuda_backend final : public backend {
                         ar_buf_.rows   = p_rows;
                         ar_buf_.sums   = p_sums;
                         ar_buf_.bflags = reinterpret_cast<uint32_t *>(p_bf);
+                    }
+                }
+                const int vmm_pmode = nc_p2p_probe_mode();
+                if (vmm_ok && vmm_pmode != 0) {
+                    constexpr size_t kVmmProbeMax = 65536u;
+                    if (ar_buf_.p2p_push) {
+                        const size_t pr_b = (size_t) tp_n_ * (size_t) kArSlots * ar_buf_.peer_rows_stride_f4 * ar_esize;
+                        const size_t pb = std::min<size_t>(kVmmProbeMax, pr_b) & ~size_t(15u);
+                        for (int i = 0; i < tp_n_ && vmm_ok; ++i) {
+                            for (int j = 0; j < tp_n_ && vmm_ok; ++j) {
+                                if (i == j) { continue; }
+                                std::string why;
+                                const uint32_t tag = (uint32_t) ((i * 16 + j) & 0xFF);
+                                if (!nc_probe_peer_sm_write(devs_[(size_t) i].runtime, devs_[(size_t) i].stream,
+                                                            devs_[(size_t) j].runtime, devs_[(size_t) j].stream,
+                                                            ar_buf_.peer_rows[j], ar_buf_.peer_bflags[j], pb,
+                                                            tag, true, vmm_pmode == -2, why)) {
+                                    vmm_why = "VMM peer probe GPU " + std::to_string(devs_[(size_t) i].runtime) +
+                                              "->GPU " + std::to_string(devs_[(size_t) j].runtime) + ": " + why;
+                                    vmm_ok = false;
+                                }
+                            }
+                        }
+                        if (vmm_ok) {
+                            for (int di = 0; di < tp_n_; ++di) {
+                                cudaSetDevice(devs_[(size_t) di].runtime);
+                                NCCK(cudaMemsetAsync(ar_buf_.peer_rows[di], 0, pb, devs_[(size_t) di].stream));
+                                NCCK(cudaMemsetAsync(ar_buf_.peer_bflags[di], 0, sizeof(uint32_t), devs_[(size_t) di].stream));
+                                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                            }
+                        }
+                    } else {
+                        const size_t pb = std::min<size_t>(kVmmProbeMax, rows_b) & ~size_t(15u);
+                        for (int i = 1; i < tp_n_ && vmm_ok; ++i) {
+                            std::string why;
+                            const uint32_t tag = (uint32_t) ((i * 16) & 0xFF);
+                            if (!nc_probe_peer_sm_write(devs_[(size_t) i].runtime, devs_[(size_t) i].stream,
+                                                        devs_[0].runtime, devs_[0].stream,
+                                                        ar_buf_.rows, ar_buf_.bflags, pb,
+                                                        tag, false, vmm_pmode == -2, why)) {
+                                vmm_why = "VMM peer write probe GPU " + std::to_string(devs_[(size_t) i].runtime) +
+                                          "->GPU " + std::to_string(devs_[0].runtime) + ": " + why;
+                                vmm_ok = false;
+                                break;
+                            }
+                            uint8_t * tmp_i = nullptr;
+                            if (cudaSetDevice(devs_[(size_t) i].runtime) != cudaSuccess ||
+                                cudaMalloc(&tmp_i, pb + 256u) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                vmm_why = "VMM peer read scratch alloc failed";
+                                vmm_ok = false;
+                                break;
+                            }
+                            const bool rok = nc_probe_peer_sm_read(
+                                devs_[(size_t) i].runtime, devs_[(size_t) i].stream,
+                                devs_[0].runtime, devs_[0].stream,
+                                ar_buf_.rows, ar_buf_.bflags, tmp_i,
+                                reinterpret_cast<uint32_t *>(tmp_i + pb), pb, tag, vmm_pmode == -2, why);
+                            (void) cudaSetDevice(devs_[(size_t) i].runtime);
+                            (void) cudaFree(tmp_i);
+                            if (!rok) {
+                                vmm_why = "VMM peer read probe GPU " + std::to_string(devs_[(size_t) i].runtime) +
+                                          "<-GPU " + std::to_string(devs_[0].runtime) + ": " + why;
+                                vmm_ok = false;
+                                break;
+                            }
+                        }
+                        if (vmm_ok) {
+                            cudaSetDevice(devs_[0].runtime);
+                            NCCK(cudaMemsetAsync(ar_buf_.rows, 0, pb, devs_[0].stream));
+                            NCCK(cudaMemsetAsync(ar_buf_.bflags, 0, sizeof(uint32_t), devs_[0].stream));
+                            NCCK(cudaStreamSynchronize(devs_[0].stream));
+                        }
                     }
                 }
                 if (vmm_ok) {
