@@ -3385,3 +3385,12 @@ Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_Q4_GPU_PEER` | unset (probe each GPU pair) | Multi-GPU CUDA / HIP: after enabling peer access between GPUs, `maya-qwen4moe` probes each pair with a 1 MiB round-trip copy and disables peer access in both directions when a PCIe fabric silently reads back zeros (ACS/IOMMU), staging copies through the host instead. `0` or `off` forces host-staged copies for every pair (same answers; useful for troubleshooting or A/B checks). Single-GPU runs ignore it |
+
+### Metal conversation slots
+
+The Metal backend can optionally keep conversation snapshots on disk. Set
+`MAYA_METAL_SLOTS` to a positive maximum slot count and `MAYA_METAL_SLOT_DIR`
+to a private writable directory to enable it (disabled by default). Snapshot
+files can contain conversation data. `MAYA_METAL_SLOT_MIN` sets the minimum
+prompt length (default 1024 tokens); `MAYA_METAL_SLOT_GB` sets the total disk
+budget (default 16 GB). DFlash does not support these snapshots.
