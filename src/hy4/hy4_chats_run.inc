@@ -12,6 +12,7 @@
         std::deque<int> q[2];
         int live = 0;                  // (chats neither at their end nor parked)
         const std::atomic<bool>* pause = nullptr;
+        const ChatJoin* join = nullptr;   // (requests that come meanwhile, read between the Rows - rd_turn)
         int broke = 0;                 // (tests, ChatFault: the times its place was passed, a fault comes once)
         std::atomic<bool> overlapped{false};   // (two stages run on two threads: q4x_trial rests)
         bool fail = false;

@@ -85,7 +85,7 @@ static int sets() {
 
 // a start without --chats-test and --chats-fault passes over what the environment asks of them, every fault there is
 static int faults() {
-    for (int n = 1; n <= 12; ++n) {
+    for (int n = 1; n <= 13; ++n) {
         const std::string v = std::to_string(n);
         CHECK(chats_test_env(false, v.c_str()) == 0 && chats_test_env(true, v.c_str()) == n);
         CHECK(chats_fault_line(n).find("HY4_CHATS_BREAK=" + v + " ") != std::string::npos);

@@ -209,9 +209,9 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_hot_test.cpp -o "$RUNNER_TEMP/hy4_tp_hot_test"
           "$RUNNER_TEMP/hy4_tp_hot_test"
-      - name: HY4 several requests at once - the fit, the shared rows, the points where experts move (CPU only)
+      - name: HY4 several requests at once - the fit, the shared rows, a prompt read between them, its restore points, the points where experts move (CPU only)
         run: |
-          for t in hy4_chats_max_test hy4_rows_cpu_test hy4_rows_attn_test hy4_inside_test; do
+          for t in hy4_chats_max_test hy4_rows_cpu_test hy4_rows_attn_test hy4_read_items_test hy4_snap_copy_test hy4_inside_test; do
             c++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc/hy4 "tests/$t.cpp" -o "$RUNNER_TEMP/$t"
             "$RUNNER_TEMP/$t"
           done

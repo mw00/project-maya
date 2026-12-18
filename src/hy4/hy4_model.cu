@@ -33,6 +33,7 @@
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
 #include "hy4_rows.hpp"
+#include "hy4_read_items.hpp"
 #include "hy4_rows_attn.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_chats.hpp"
@@ -773,6 +774,9 @@ struct Model::Impl {
               *gu = nullptr, *hd = nullptr, *top = nullptr;
         float* ws = nullptr;                    // (the attention's partial sums, when the GPU's own is too small)
         float* h_emb = nullptr;                 // pinned [W][E]
+        // pinned [W]: the block's positions.  Not Impl::h_pos: that is slot 0 of a pipelined read's positions (pp.pos), and
+        // with a prompt read between the running answers a draft step runs between the read's two copies of it
+        int* h_pos = nullptr;
         // each trunk layer's picks of its last window's rows [n][W][maxk] and their counts [n][W] (device), the
         // window's first position and rows (a prompt chunk: its last row alone); the query block's lists (device)
         int *snap = nullptr, *snap_nk = nullptr, *keys = nullptr, *nk = nullptr;
@@ -1138,22 +1142,7 @@ struct Model::Impl {
         info.push_back(buf);
         return true;
     }
-    // rows [a, a + n) of a ring of `ring` rows of rb bytes to (out) or from the host (n <= ring: two runs at most)
-    bool snap_copy(uint8_t* dev, size_t rb, int64_t a, int n, uint8_t* host, cudaStream_t s, bool out,
-                   std::string& err) {
-        for (int d = 0; d < n;) {
-            const int64_t r0 = (a + d) % ring;
-            const int run = (int) std::min<int64_t>(n - d, ring - r0);
-            if (out)
-                CK(cudaMemcpyAsync(host + (size_t) d * rb, dev + (size_t) r0 * rb, (size_t) run * rb,
-                                   cudaMemcpyDeviceToHost, s));
-            else
-                CK(cudaMemcpyAsync(dev + (size_t) r0 * rb, host + (size_t) d * rb, (size_t) run * rb,
-                                   cudaMemcpyHostToDevice, s));
-            d += run;
-        }
-        return true;
-    }
+#include "hy4_snap_copy.inc"
     // point i's pinned host memory, kept once allocated (nullptr: none left - no point there, the rest as without it)
     uint8_t* snap_mem(size_t i) {
         uint8_t*& host = snap_host[i];
@@ -1162,29 +1151,6 @@ struct Model::Impl {
             host = nullptr;
         }
         return host;
-    }
-    // point s's rows of the sliding-window layers among [a, b) to host, each copy queued on its layer's stream
-    bool snap_layers(int64_t s, uint8_t* host, size_t a, size_t b, std::string& err) {
-        const int n = g.n_swa;
-        size_t off = 0;
-        for (size_t i = 0; i < b; ++i) {
-            Layer& l = L[i];
-            if (l.ring <= 0) continue;
-            if (i >= a) {
-                Gpu& gp = G[(size_t) l.gpu];
-                CK(cudaSetDevice(gp.dev));
-                if (!snap_copy((uint8_t*) l.kv, kv_rb(), s - n, n, host + off, gp.s, true, err)) return false;
-            }
-            off += (size_t) n * kv_rb();
-        }
-        return true;
-    }
-    // ... and the trunk's state at s - 1, after them, on the head's stream
-    bool snap_state(int64_t s, uint8_t* host, std::string& err) {
-        const size_t rb = sizeof(float) * (size_t) g.n_embd;
-        Gpu& hg = G[(size_t) head_gpu];
-        CK(cudaSetDevice(hg.dev));
-        return snap_copy((uint8_t*) hring, rb, s - 1, 1, host + (snap_bytes - rb), hg.s, true, err);
     }
     // before a window at q (the positions before it are the sequence's): the points the rings still hold, each copy
     // queued on its layer's stream ahead of the window that may write over the rows
@@ -1222,18 +1188,7 @@ struct Model::Impl {
             CK(cudaSetDevice(gp.dev));
             CK(cudaStreamSynchronize(gp.s));
         }
-        size_t off = 0;
-        for (Layer& l : L) {
-            if (l.ring <= 0) continue;
-            Gpu& gp = G[(size_t) l.gpu];
-            CK(cudaSetDevice(gp.dev));
-            if (!snap_copy((uint8_t*) l.kv, kv_rb(), s - n, n, host + off, gp.s, false, err)) return 0;
-            off += (size_t) n * kv_rb();
-        }
-        Gpu& hg = G[(size_t) head_gpu];
-        CK(cudaSetDevice(hg.dev));
-        if (!snap_copy((uint8_t*) hring, sizeof(float) * (size_t) g.n_embd, s - 1, 1, host + off, hg.s, false, err))
-            return 0;
+        if (!snap_back(s, host, err)) return 0;
         for (Gpu& gp : G) {
             CK(cudaSetDevice(gp.dev));
             CK(cudaStreamSynchronize(gp.s));
@@ -1460,6 +1415,7 @@ struct Model::Impl {
         if (h_pos) cudaFreeHost(h_pos);
         if (h_emb) cudaFreeHost(h_emb);
         if (df.h_emb) cudaFreeHost(df.h_emb);
+        if (df.h_pos) cudaFreeHost(df.h_pos);
         if (sh[0].h_ids) cudaFreeHost(sh[0].h_ids);
         if (h_who) cudaFreeHost(h_who);
         if (sh[0].h_w) cudaFreeHost(sh[0].h_w);
@@ -11536,6 +11492,7 @@ struct Model::Impl {
             !hg.alloc(df.ws, k::attn_ws_floats(W, df.H, KL, df.ldk), err))
             return false;
         CK(cudaMallocHost(&df.h_emb, sizeof(float) * w * e));
+        CK(cudaMallocHost(&df.h_pos, sizeof(int) * w));
         df.vram = hg.used - used0;
         df.on = true;
         char buf[240];
@@ -11727,8 +11684,9 @@ struct Model::Impl {
         for (int t = 2; t < T; ++t) std::memcpy(df.h_emb + (size_t) t * E, df.h_emb + E, rb);
         CK(cudaMemcpyAsync(df.x, df.h_emb, rb * T, cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(df.e0, df.x, rb, cudaMemcpyDeviceToDevice, s));
-        for (int t = 0; t < T; ++t) h_pos[t] = (int) (pos + t);
-        CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, s));
+        int* const dpos = chat_break == kFaultPos ? h_pos : df.h_pos;
+        for (int t = 0; t < T; ++t) dpos[t] = (int) (pos + t);
+        CK(cudaMemcpyAsync(hg.pos, dpos, sizeof(int) * T, cudaMemcpyHostToDevice, s));
         // the trunk's state at pos - 1 into the first row
         const float* hl = hring + (size_t) ((pos - 1) % hring_n) * E;
         k::rmsnorm(df.x, E, 1, E, df.enorm, g.eps, df.in, 2 * (size_t) E, s);
@@ -12928,6 +12886,9 @@ struct Model::Impl {
         //  GPU: thread B runs each chunk's head after its layers, from G[b].x; no hx, no hand-off back.  The forward's
         //  ids, chunk offsets, the last chunk's want and the logits' buffer for it)
         bool head1 = false;
+        // (in_runner: the chunks of a prompt read between the running requests' Rows - rd_begin: stage 0's state goes out
+        //  on stage 0's own stream, right after its layers, since the Rows' stage 0 that follows writes the same buffer)
+        bool in_runner = false;
         const int* ids = nullptr;
         std::vector<int> off;
         int want = 0;
@@ -13332,6 +13293,9 @@ struct Model::Impl {
         if (!pp.host) {
             CK(cudaStreamWaitEvent(gb.s, pp.ev_s0[k & 1], 0));
             CK(cudaMemcpyPeerAsync(gb.x, gb.dev, ga.x, ga.dev, xb, gb.s));
+        } else if (pp.in_runner) {   // (rd_stage0 put it out on a's stream: into b once it is there)
+            CK(cudaStreamWaitEvent(gb.s, pp.ev_h1[k & 1], 0));
+            CK(cudaMemcpyAsync(gb.x, pp.hb[0][k & 1], xb, cudaMemcpyHostToDevice, gb.s));
         } else {   // (out of a on its own stream once stage 0 is done and this buffer's last copy in is, then into b)
             CK(cudaSetDevice(ga.dev));
             CK(cudaStreamWaitEvent(pp.cs[0], pp.ev_s0[k & 1], 0));
@@ -13454,7 +13418,7 @@ struct Model::Impl {
         }
         eg_wslot = pp.eg_two ? (k & 1) : 0;
         if (!win_begin(pp.ids + pp.off[(size_t) k], T, pp.cp0[(size_t) k], err, pp.pos[k % 3])) return false;
-        if (k >= 1) {
+        if (k >= 1 && !pp.in_runner) {   // (in the runner rd_stage0 put chunk k - 1's ga.x out on ga.s: stream order)
             if (!pp_wait(pp.copied, k - 1)) return false;
             CK(cudaSetDevice(ga.dev));
             CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[(k - 1) & 1], 0));
@@ -13685,6 +13649,12 @@ struct Model::Impl {
                 for (const auto& q : pp.pts[(size_t) k])
                     snaps[(size_t) (q.first / o.snap_every - 1)] = SnapPoint{q.first, snap_id(q.first)};
         }
+        if (ok && chat_hash) {   // (tests)
+            std::vector<int64_t> at;
+            for (int k = 0; k < ok_n; ++k)
+                for (const auto& q : pp.pts[(size_t) k]) at.push_back(q.first);
+            ok = snap_say(at, "read alone", err);
+        }
         // (HY4_PP: the serial path hashes a window's logits in window(), the wrapper this forward does not go
         //  through - the last chunk's `want` rows (the only chunk with want > 0, as the serial loop's last window)
         //  fed to the same HY4_LOGIT_HASH hook, the same rows in the same order, so PP0 and PP1 print the same hash
@@ -13705,6 +13675,468 @@ struct Model::Impl {
             std::fprintf(stderr, "maya-hy4: PP: forward n=%d chunks=%d pipelined, %.1f ms\n", n, N,
                          (now_s() - t_pp) * 1e3);
         return ok;
+    }
+
+    // ---- --parallel N: a prompt read BETWEEN the running requests' Rows.
+    // The read's chunks are items of the Rows runner's two queues (hy4_read_items.hpp: kRowSlots + the chunk): each
+    // stage's thread takes chunk halves and Rows halves in the order they come, so neither GPU drains for the other.  The
+    // read is cut in the chunks of the whole read (pp_chunks over all of it, as pp_forward), so its rows meet the same kernels
+    // with the same T as read alone.  One read at a time.  Only on the layout the runner has (two GPUs, the head on the
+    // second) with the hand-off through pinned host memory (pp.host: GeForce cards): elsewhere rd_begin says why and
+    // the caller reads the prompt whole, as before.  The order of a read with the runner (rd_turn on each stage's thread):
+    //   a line waits (ChatJoin::line): stage 0's thread between two items asks the serving side (ChatJoin::ask), a read to
+    //   weave in: live + 1, rd_begin, chunk 0 queued  ->  each chunk's halves, what follows queued (ReadItems)  ->  stage 1's
+    //   thread after the last chunk: rd_end  ->  stage 0's thread between two items: rd_settle (the read's end, tokens and
+    //   restore points into its place), ChatJoin::join and rows_join (its answer joins the Rows), then live - 1.
+    //   rd_run_end after the run: a read cut by a failure ended, its request told
+    struct RdJob {
+        ReadItems it;                    // (its chunks as runner items: runner.mu's)
+        int place = -1;                  // (its request's place: its caches bound for each half)
+        int N = 0;                       // (chunks)
+        int done = 0;                    // (chunks through stage 1: stage 1's thread, read after the read)
+        std::vector<int> ids;            // (its own copy: the Rows' binds do not reach it)
+        int64_t pos0 = 0;
+        double t0 = 0;
+        bool on = false;                 // (rd_begin to rd_end)
+        bool due = false;                // (rd_end done, rd_settle not yet: runner.mu's)
+        bool ok = false;                 // (rd_end's verdict)
+        bool asked = false;              // (req came from ChatJoin::ask: its join is due)
+        ChatRead req;
+        double held = 0;                 // (ms its last chunk's stage 1 had the first GPU: no Rows began there)
+        const std::atomic<bool>* stop = nullptr;   // (its request's STOP)
+        // (--snap-every: the restore points before pos0 that the read writes over, taken before its chunk 0 - stage 0's
+        //  layers in rd_begin, stage 1's and the head's state in chunk 0's stage 1 - and held at rd_settle)
+        std::vector<std::pair<int64_t, size_t>> pre;
+    } rd;
+    // a read waiting for the runner's stage-0 thread (runner.mu's)
+    struct RdWant {
+        bool on = false;                 // (posted, not taken)
+        int place = -1;
+        std::vector<int> ids;
+        int64_t pos0 = 0;
+        const std::atomic<bool>* stop = nullptr;
+        ChatRead req;                    // (ChatJoin::ask's, for its join)
+    } rdw;
+    // whether stage `stage`'s thread has read work beside its queue (runner.mu held): a posted read, a read to settle
+    bool rd_wake(int stage) const {
+        return stage == 0 && ((rdw.on && (rd_parked() || rd_place_free(rdw.place))) || rd.due || rd_line());
+    }
+    // a line waits for ChatJoin::ask (runner.mu held): asked also while a read is under way, the ended answers told then
+    bool rd_line() const {
+        return runner.join != nullptr && runner.join->line != nullptr && runner.join->ask && rr.run != nullptr &&
+               runner.join->line->load();
+    }
+    bool rd_parked() const { return runner.pause != nullptr && runner.pause->load(); }
+    // whether rows_free_place would give `place` now (runner.mu held): no entry there in a slot or waiting to join, none
+    // parked (an entry's ended is this thread's once it is not held - rows_free_place's rule)
+    bool rd_place_free(int place) const {
+        if (rr.run == nullptr) return true;
+        const std::vector<ChatJob>& jobs = *rr.run;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if ((i < rr.free.size() && rr.free[i]) || jobs[i].chat != place) continue;
+            if (rows_held((int) i) || !jobs[i].ended) return false;
+        }
+        return true;
+    }
+    // whether a read of n tokens can go between the Rows: pp_check's rules but one, a read of one chunk goes too (its two
+    // halves are items like a longer read's, the same layers with the same T as read alone; a follow-up turn's tail is
+    // often shorter than a chunk).  Every chunk above the token window's rows, as pp_check asks
+    bool rd_can(int n) const {
+        if (!pp.on || !pp.head1 || !pp.host || n <= W || !imgs.empty() || spill()) return false;
+        std::vector<int> cT;
+        pp_chunks(n, plan_tc(n), cT);
+        for (int T : cT)
+            if (T <= W) return false;
+        if (route.any && route.mode == 0) return false;               // (the prompt route measured)
+        if (q4x_builder.joinable() && !q4x_over.load()) return false;   // (the 4-bit builder runs)
+        return !(q4x_adaptive && !q4x_decided);
+    }
+    // the set-up, on stage 0's thread with nothing of the read's place in flight: the place's sequence moved to pos0 and
+    // the ids in (Model::forward's fwd_begin for it), the restore points the read writes over (stage 0's half), the chunks
+    // as pp_forward sets them up (no thread B: the runner's stage-1 thread runs pp_chunk1).  Returns the chunks, 0 with
+    // err set: not here (the caller reads it whole)
+    int rd_begin(int place, const int* ids, int n, int64_t pos0, int want, float* logits, const std::atomic<bool>* stop,
+                 std::string& err) {
+        if (!pp.on || !pp.head1 || !pp.host) {
+            err = "a read between answers needs HY4_PP with the head on the second GPU and the hand-off through host memory";
+            return 0;
+        }
+        if (!ReadItems::may_begin(rd.place, false) || n < 1) {
+            err = n < 1 ? "nothing to read" : "a read runs already";
+            return 0;
+        }
+        if (!rd_can(n)) {
+            err = "a prompt of " + std::to_string(n) + " tokens is not read between the answers here";
+            return 0;
+        }
+        chat_bind(0, place);
+        if (pos0 > end || pos0 + n > chat_ctx(place) ||
+            !ring_holds(pos0, end, ring_lo, ring, (int64_t) std::max(g.n_swa, g.ix_kpool) - 1)) {
+            err = "no room for " + std::to_string(n) + " tokens at " + std::to_string(pos0);
+            return 0;
+        }
+        want = std::max(0, std::min(want, std::min(n, W)));
+        rd = RdJob();
+        rd.place = place;
+        rd.ids.assign(ids, ids + n);
+        rd.pos0 = pos0;
+        rd.stop = stop;
+        rd.t0 = now_s();
+        // (fwd_begin's part for one sequence: no HY4_HOT record - a prompt's rows are not a token window's - nor late rows)
+        ring_lo = ring_lo_at(pos0, ring_lo, end, ring);
+        snap_drop(snaps, pos0);
+        tokens.resize((size_t) pos0);
+        mtp_done = std::min(mtp_done, pos0);
+        mtp_apos = -1;
+        tokens.insert(tokens.end(), ids, ids + n);
+        end = pos0;
+        if (!snaps.empty()) {   // (snap_take's points, stage 0's layers here on their streams before chunk 0's)
+            const int64_t step = o.snap_every;
+            for (int64_t s = snap_first(pos0, ring_lo, ring, g.n_swa, step); s <= pos0; s += step) {
+                const size_t i = (size_t) (s / step - 1);
+                if (i >= snaps.size()) break;
+                if (snaps[i].at == s) continue;
+                uint8_t* host = snap_mem(i);
+                if (!host) break;
+                if (!snap_layers(s, host, 0, pp.split, err)) return 0;
+                rd.pre.emplace_back(s, i);
+            }
+        }
+        // (the read's bounds, as Model::forward's after Model::reading: HY4_LANE_FULL and HY4_ROUTE_THREE split the first and
+        //  the last chunk's experts by them, so without them other sums and other tokens than the same read
+        //  alone.  Rows do not look at them: those rules are for chunks above the token window)
+        span_a = pos0;
+        span_b = pos0 + n;
+        std::vector<int> cT, off;
+        std::vector<int64_t> cp0;
+        pp_chunks(n, plan_tc(n), cT);
+        for (int k = 0, done = 0; k < (int) cT.size(); done += cT[(size_t) k++]) {
+            off.push_back(done);
+            cp0.push_back(pos0 + done);
+        }
+        rd.N = (int) cT.size();
+        {
+            std::lock_guard<std::mutex> lk(pp.mu);
+            pp.cT = cT;
+            pp.cp0 = cp0;
+            pp.ids = rd.ids.data();
+            pp.off = off;
+            pp.want = want;
+            pp.logits = logits;
+            pp.ready = pp.copied = pp.out = pp.headq = pp.egq = -1;
+            pp.stop_at = rd.N;
+            pp.pts.assign((size_t) rd.N, {});
+            pp.fail = false;
+            pp.err.clear();
+            pp.in_runner = true;
+        }
+        // (HY4_EG_PIPE: every chunk's lookups beside the stages, from the read's own tokens - eg_own's copy, shared by its
+        //  chunks: the Rows' chat_bind(0, ..) exchanges `tokens` under the lookups' threads)
+        if (pp.eg_two && eg_pipe_ok(cT.back())) {
+            const EgOwn own = eg_own(place, ids, n, pos0);
+            std::vector<EgJob> jobs;
+            for (int k = 0; k < rd.N; ++k) jobs.push_back(EgJob{cT[(size_t) k], cp0[(size_t) k], k & 1, own});
+            eg_pipe_begin(std::move(jobs), true);
+        }
+        rd.it.begin(rd.N);
+        rd.on = true;
+        return rd.N;
+    }
+    // the read's bounds still those rd_begin set (every chunk, both stages): else its experts would be split another way than
+    // alone, which shows in the tokens only
+    bool rd_span(std::string& err) const {
+        if (span_a == rd.pos0 && span_b == rd.pos0 + (int64_t) rd.ids.size()) return true;
+        err = "the read's bounds were changed under it";
+        return false;
+    }
+    // chunk k's positions still those win_begin wrote: its host slot is read twice, by stage 0 and later by stage 1's copy to
+    // the second GPU, and between the two the runner's threads work for the running answers
+    bool rd_pos(int k, std::string& err) const {
+        const int *p = pp.pos[k % 3], *lo = p + Tc, *nk = lo + Tc;   // (win_begin's three rows)
+        const int64_t p0 = pp.cp0[(size_t) k];
+        for (int t = 0; t < pp.cT[(size_t) k]; ++t)
+            if (p[t] != (int) (p0 + t) || lo[t] != std::max(0, p[t] - g.n_swa + 1) || nk[t] != p[t] - lo[t] + 1) {
+                err = "the positions of the read's chunk " + std::to_string(k) + " were changed under it: row " + std::to_string(t) +
+                      " has " + std::to_string(p[t]) + ", not " + std::to_string(p0 + t);
+                return false;
+            }
+        return true;
+    }
+    // chunk k's stage 0 (the runner's stage-0 thread): the read's place bound for it, then pp_stage0, then its state out to
+    // host memory on stage 0's stream before any Rows' stage 0 can write that buffer (pp_chunk1 takes it from there)
+    bool rd_stage0(int k, std::string& err) {
+        if (!rd.on || k >= rd.N) {
+            err = "no read chunk " + std::to_string(k);
+            return false;
+        }
+        if (!rd_span(err)) return false;
+        Gpu& ga = G[(size_t) pp.g0];
+        // (the Rows' host rows h_x read by stage 0's GPU before win_begin writes it anew: rows_in_use)
+        if (rr.rows_in_use >= 0) {
+            CK(cudaSetDevice(ga.dev));
+            CK(cudaEventSynchronize(rr.b[rr.rows_in_use].ev_read));
+            rr.rows_in_use = -1;
+        }
+        // (at most two chunks ahead of stage 1: win_begin writes the host ring pp.pos[k % 3] on the CPU, and
+        //  chunk k - 3's stage 1 copies that slot to the second GPU on its stream.  pp_forward's thread A cannot run that far
+        //  ahead, the runner's stage 0 can, when stage 1 is busy with Rows: chunk k - 2's copies in done, so k - 3's are.
+        //  The same wait lets ev_copied[k & 1] below be chunk k - 2's record.  ReadItems::may_run0, tested in
+        //  tests/hy4_read_items_test.cpp.  A failure of the runner ends the wait: rd_abort)
+        if (k >= 2) {
+            if (!pp_wait(pp.copied, k - 2)) {
+                err = pp.err.empty() ? "PP: stopped" : pp.err;
+                return false;
+            }
+            CK(cudaSetDevice(G[(size_t) pp.g1].dev));
+            CK(cudaEventSynchronize(pp.ev_copied[(k - 2) & 1]));
+        }
+        chat_bind(0, rd.place);
+        ga.late = {};
+        if (!pp_stage0(k, err)) return false;
+        // (its state out on ga.s, in the stream order of the GPU's work: safe because the runner queues every Rows' stage 0
+        //  on ga.s too - a Rows on another stream of GPU a could overwrite ga.x first)
+        CK(cudaSetDevice(ga.dev));
+        if (k >= 2) CK(cudaStreamWaitEvent(ga.s, pp.ev_copied[k & 1], 0));   // (its buffer's chunk k - 2 is in b)
+        CK(cudaMemcpyAsync(pp.hb[0][k & 1], ga.x, sizeof(float) * pp.cT[(size_t) k] * g.hc * g.n_embd,
+                           cudaMemcpyDeviceToHost, ga.s));
+        CK(cudaEventRecord(pp.ev_h1[k & 1], ga.s));
+        k::submit(ga.s);
+        rr.wait_s0 = pp.ev_s0[k & 1];   // (the next Rows' rows_begin writes h_x once the chunk's copy in has read it)
+        return true;
+    }
+    // chunk k's stage 1 (the runner's stage-1 thread): the place bound for it, chunk 0's restore points (stage 1's half),
+    // the layers, the head (the logits on the read's last chunk)
+    bool rd_stage1(int k, std::string& err) {
+        if (!rd_span(err)) return false;
+        Gpu& gb = G[(size_t) pp.g1];
+        chat_bind(1, rd.place);
+        gb.late = {};
+        if (k == 0)
+            for (const auto& q : rd.pre)
+                if (!snap_layers(q.first, snap_host[q.second], pp.split, L.size(), err) ||
+                    !snap_state(q.first, snap_host[q.second], err))
+                    return false;
+        if (!pp_chunk1(k, err)) return false;
+        if (!rd_pos(k, err)) return false;
+        rd.done = k + 1;
+        return true;
+    }
+    // the read's end (stage 1's thread after its last queued chunk, or rd_run_end after a failure): the head's stream
+    // drained, the Engram pipe ended.  ok false: the place's caches may hold part of a chunk (the caller reads its prompt
+    // again, as read_prompt's lost())
+    bool rd_end(bool ok, std::string& err) {
+        if (!rd.on) return ok;
+        Gpu& hg = G[(size_t) head_gpu];
+        if (ok && (cudaSetDevice(hg.dev) != cudaSuccess || cudaStreamSynchronize(hg.s) != cudaSuccess || k::errors())) {
+            err = "a kernel failed (above)";
+            ok = false;
+        }
+        if (!ok) {
+            pp_failed(err);
+            for (int gi : {pp.g0, pp.g1}) (void) G[(size_t) gi].quiet();
+        }
+        eg_pipe_end();
+        {
+            std::lock_guard<std::mutex> lk(pp.mu);
+            pp.in_runner = false;
+        }
+        // (eg_wslot and sh[0].eg_slot left as they are: a Rows may be in stage 0, and every Rows sets its own slot before
+        //  its layers - chats_home puts them back to 0 when the run ends)
+        pp_hpos = nullptr;
+        rd.on = false;
+        rd.ok = ok;
+        if (ok)
+            std::fprintf(stderr, "maya-hy4: PP: read n=%d chunks=%d of %d between answers, %.1f ms, first GPU held %.1f ms\n",
+                         (int) rd.ids.size(), rd.done, rd.N, (now_s() - rd.t0) * 1e3, rd.held);
+        return ok;
+    }
+    // the read's chunks into its place's sequence (stage 0's thread with nothing in stage 0, or after the run): end,
+    // st.tokens, the restore points; a STOP's tokens cut at its end.  A failed read: its place cut back to pos0 (its rows
+    // past it are read again).  Returns the tokens settled
+    int rd_settle() {
+        chat_bind(0, rd.place);
+        if (!rd.ok) rd.done = 0;
+        end = rd.pos0;
+        for (int k = 0; k < rd.done; ++k) {
+            end = pp.cp0[(size_t) k] + pp.cT[(size_t) k];
+            st.tokens += pp.cT[(size_t) k];
+            for (const auto& q : pp.pts[(size_t) k])
+                snaps[(size_t) (q.first / o.snap_every - 1)] = SnapPoint{q.first, snap_id(q.first)};
+        }
+        if (rd.ok)
+            for (const auto& q : rd.pre) snaps[q.second] = SnapPoint{q.first, snap_id(q.first)};
+        if (rd.ok && chat_hash) {   // (tests)
+            std::vector<int64_t> at;
+            for (const auto& q : rd.pre) at.push_back(q.first);
+            for (int k = 0; k < rd.done; ++k)
+                for (const auto& q : pp.pts[(size_t) k]) at.push_back(q.first);
+            std::string e;
+            if (!snap_say(at, "read between answers", e)) std::fprintf(stderr, "maya-hy4: restore points: no hash: %s\n", e.c_str());
+        }
+        if ((int64_t) tokens.size() > end) tokens.resize((size_t) end);
+        const int n = (int) (end - rd.pos0);
+        rd = RdJob();
+        return n;
+    }
+    // a failure of the runner (runner.mu held, rows_stage's fail paths): a read's waits on the pipeline's handshakes end
+    void rd_abort(const std::string& e) {
+        if (rd.on) pp_failed(e.empty() ? std::string("the runner stopped") : e);
+    }
+    // stage `stage`'s thread, runner.mu held (lk), before it takes a Rows: the read's work, if any is its turn - a waiting
+    // line asked (stage 0), a read begun (stage 0), a read's end settled and its answer joined (stage 0), or the read chunk at
+    // the queue's front run and what follows it queued.  True: it did one of them (the caller waits again), false: the front
+    // is a Rows or nothing
+    bool rd_turn(int stage, std::unique_lock<std::mutex>& lk) {
+        std::string e;
+        if (stage == 0 && rd.due) {   // (the read's last chunk is through stage 1: stage 0 has nothing in flight of it)
+            const bool asked = rd.asked;
+            const ChatRead r = rd.req;
+            lk.unlock();
+            const int read = rd_settle();
+            ChatJob j;
+            const bool add = asked && runner.join->join(r, read, true, j);
+            lk.lock();
+            rd.due = false;
+            if (add && !rows_join(std::move(j), e) && !runner.fail) {
+                runner.fail = true;
+                if (runner.err.empty()) runner.err = "a request read between answers did not join them: " + e;
+            }
+            --runner.live;   // (the read's, after its join: an idle runner would end before it)
+            runner.cv.notify_all();
+            return true;
+        }
+        if (stage == 0 && rd_line()) {   // (the serving side takes the lines: a request to read between the Rows, or none)
+            const bool can = ReadItems::may_begin(rd.place, rdw.on);   // (not rd.on and rd.due: may_begin's header says why)
+            bool taken = false;
+            ++runner.live;   // (ask's own: the last answer may end meanwhile, and stage 1's thread must not leave then)
+            ChatRead r;
+            lk.unlock();
+            const bool got = runner.join->ask(r, can);
+            lk.lock();
+            if (got && (!can || r.ids.empty() || r.chat < 0)) {   // (not asked for: told as refused)
+                lk.unlock();
+                ChatJob j;
+                (void) runner.join->join(r, -1, true, j);
+                lk.lock();
+            } else if (got) {
+                rdw = RdWant();
+                rdw.on = true;
+                rdw.place = r.chat;
+                rdw.ids = r.ids;
+                rdw.pos0 = r.pos;
+                rdw.stop = r.stop;
+                rdw.req = std::move(r);
+                taken = true;   // (ask's count is the read's now: until its join)
+            }
+            if (!taken) --runner.live;
+            runner.cv.notify_all();
+            return true;
+        }
+        if (stage == 0 && rdw.on && rd_parked()) {   // (the answers park: a read not begun is told as refused)
+            RdWant w = std::move(rdw);
+            rdw = RdWant();
+            lk.unlock();
+            ChatJob j;
+            (void) runner.join->join(w.req, -1, true, j);
+            lk.lock();
+            --runner.live;
+            runner.cv.notify_all();
+            return true;
+        }
+        if (stage == 0 && rdw.on) {
+            // (an answer that ended at its place - a follow-up turn - is through its last window first, then its place
+            //  cleaned: rows_free_place.  Not yet: the next turn asks again, the Rows go on meanwhile)
+            std::string why;
+            if (!rows_free_place(rdw.place, why)) return false;
+            RdWant w = rdw;
+            rdw.on = false;
+            lk.unlock();
+            const int n = rd_begin(w.place, w.ids.data(), (int) w.ids.size(), w.pos0, 0, nullptr, w.stop, e);
+            lk.lock();
+            if (n > 0) {
+                rd.asked = true;
+                rd.req = std::move(w.req);
+                runner.q[0].push_back(ReadItems::item(0));
+            } else {   // (refused: nothing moved, or (rd.place set) its place cut back to pos0)
+                const bool moved = rd.place >= 0;
+                lk.unlock();
+                if (moved) (void) rd_settle();
+                ChatJob j;
+                (void) runner.join->join(w.req, moved ? 0 : -1, true, j);
+                std::fprintf(stderr, "maya-hy4: a prompt read between answers refused: %s\n", e.c_str());
+                lk.lock();
+                --runner.live;
+            }
+            runner.cv.notify_all();
+            return true;
+        }
+        if (runner.q[stage].empty() || !ReadItems::is_read(runner.q[stage].front())) return false;
+        const int item = runner.q[stage].front(), k = ReadItems::chunk(item);
+        runner.q[stage].pop_front();
+        // (the last chunk's stage 1 uses the first GPU too, as alone - three_start: stage 0's ids, weights, latents and sum,
+        //  its streams.  So the Rows in stage 0 ends first, what it queued runs before three_start's on the same stream, and
+        //  no other begins meanwhile.  ReadItems::may_rows0 / may_last1, tested in tests/hy4_read_items_test.cpp)
+        const bool alone1 = stage == 1 && rd.it.last(k);
+        double th = 0;
+        if (alone1) {
+            rd.it.alone1 = true;
+            runner.cv.wait(lk, [&] { return runner.fail || rd.it.may_last1(); });
+            if (runner.fail) return true;   // (rows_stage ends, rd_run_end tells the read)
+            th = now_s();
+        }
+        lk.unlock();
+        if (stage == 1) chats_core();
+        bool ok = stage == 0 ? rd_stage0(k, e) : rd_stage1(k, e);
+        bool last = false;
+        lk.lock();
+        if (alone1) {
+            rd.held = (now_s() - th) * 1e3;
+            rd.it.alone1 = false;
+            runner.cv.notify_all();   // (before rd_end's wait: it is the second GPU's)
+        }
+        if (ok && stage == 0) {
+            int to1, n0;
+            rd.it.after0(k, rd.stop != nullptr && rd.stop->load(), to1, n0);
+            // (a STOP: HY4_EG_PIPE's thread waits for no chunk past it - rd_end joins that thread.  runner.mu, then pp.mu,
+            //  as rd_abort.  tools/test_hy4_read_stop.py runs these lines)
+            if (n0 < 0) pp_post(pp.stop_at, rd.it.stop_at);
+            runner.q[1].push_back(to1);
+            if (n0 >= 0) runner.q[0].push_back(n0);
+        } else if (ok) {
+            last = rd.it.after1(k);
+        }
+        if (last) {   // (its live stays until stage 0 has settled it and its answer joined)
+            lk.unlock();
+            ok = rd_end(true, e);
+            lk.lock();
+            rd.due = ok;
+        }
+        if (!ok && !runner.fail) {
+            runner.fail = true;
+            if (runner.err.empty()) runner.err = "a prompt read between answers: " + e;
+            rd_abort(e);
+        }
+        runner.cv.notify_all();
+        return true;
+    }
+    // rows_go after the run (both stage threads joined): a read cut by a failure ended and settled, its request told (no
+    // job taken), a read that was asked for and never begun told as refused
+    void rd_run_end() {
+        std::string e;
+        if (rd.on) (void) rd_end(false, e);
+        if (rd.place >= 0) {
+            const bool asked = rd.asked;
+            const ChatRead r = rd.req;
+            const int read = rd_settle();
+            ChatJob j;
+            if (asked) (void) runner.join->join(r, read, false, j);
+        }
+        rd.due = false;
+        if (rdw.on) {
+            rdw.on = false;
+            ChatJob j;
+            (void) runner.join->join(rdw.req, -1, false, j);
+        }
     }
 
     // ------------------------------------------------------------ tensor parallel's forward
@@ -15389,14 +15821,17 @@ bool Model::chat_bind(int chat, std::string& err) {
 bool Model::chats_ready(std::string& err) {
     return (int) m->runner.w.size() == m->o.chats || m->chats_windows(m->o.chats, err);
 }
-bool Model::chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std::string& err, const std::atomic<bool>* pause) {
+bool Model::chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std::string& err, const std::atomic<bool>* pause,
+                     const ChatJoin* join) {
     struct Home {
         Impl& x;
         ~Home() { x.chats_home(); }
     } home{*m};
     if (!chats_ready(err)) return false;
     m->runner.pause = pause;
+    m->runner.join = join;
     const bool ok = m->chats_go(jobs, how, seed, err);
+    m->runner.join = nullptr;
     if (!ok) m->name_fault(err);
     return ok;
 }
@@ -15416,6 +15851,8 @@ int64_t Model::chat_back(int chat) const {
 }
 int Model::chat_bound() const { return m->chats.bound[0] == m->chats.bound[1] ? m->chats.bound[0] : -1; }
 int Model::chats_room() const { return std::max(1, m->o.chats); }
+bool Model::chats_reads(int n) const { return m->rd_can(n); }
+bool Model::chats_weave() const { return m->rows_env() && m->pp.on && m->pp.head1 && m->pp.host && m->chats_why_not().empty(); }
 std::string Model::chats_note() const { return m->chats_note; }
 std::string Model::chats_why_not() const { return m->chats_off.empty() ? m->chats_why_not() : m->chats_off; }
 bool Model::has_mtp() const { return m->M.mtp; }

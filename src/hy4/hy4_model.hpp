@@ -25,6 +25,7 @@
 namespace hy4 {
 
 struct ChatJob;
+struct ChatJoin;
 enum class ChatRun;
 
 struct Options {
@@ -146,12 +147,15 @@ public:
     int chats_room() const;                  // (the chats this load has caches for)
     std::string chats_note() const;          // (the line for a start that holds fewer chats than asked for; "": all)
     std::string chats_why_not() const;       // (why chats cannot share the GPUs here; "": they can)
+    bool chats_weave() const;                // (HY4_ROWS on this layout: a prompt read between the answers' windows - ChatJoin)
+    bool chats_reads(int n) const;           // (... and a read of n tokens can go there)
     /// Before a second chat joins the first: the host buffers of their windows are there, or are made now.  false: not to
     /// be had (nothing else changed, one chat alone goes on as before)
     bool chats_ready(std::string& err);
     // (pause: set by any thread - every chat parks behind its next accept, then the run is over)
+    // (join: HY4_ROWS on two GPUs, the requests that come meanwhile read between the answers' windows - hy4_chats.hpp)
     bool chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std::string& err,
-                  const std::atomic<bool>* pause = nullptr);
+                  const std::atomic<bool>* pause = nullptr, const ChatJoin* join = nullptr);
     /// --rows-check (tests only, hy4_rows_check.inc): win[i] request i's window (its token, then drafts) at position pos[i]
     /// of chat i, whose prompt was read before - one Rows of all against each alone, every buffer of every
     /// layer.  0 the same, 1 not (lines on stdout), -1 err

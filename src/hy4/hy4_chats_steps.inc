@@ -23,7 +23,7 @@
             rk.p0 = -1;
             return true;
         }
-        std::memset(h_pos, kFill, sizeof(int) * W);
+        std::memset(df.h_pos, kFill, sizeof(int) * W);
         std::memset(df.h_emb, kFill, sizeof(float) * W * g.n_embd);
         for (float* p : {df.x, df.h}) CK(cudaMemset(p, kFill, sizeof(float) * W * g.n_embd));
         CK(cudaMemset(df.keys, kFill, sizeof(int) * (size_t) df.n * W * df.ldk));

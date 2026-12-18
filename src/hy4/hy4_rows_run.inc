@@ -573,17 +573,24 @@
         }
         return true;
     }
+    // (a read's last chunk has the first GPU too while it is in stage 1 - ReadItems::alone1: no Rows begins there)
+    bool rows_held0(int stage) const { return stage == 0 && !rd.it.may_rows0(); }
     // a stage's thread over the slots (runner.q[stage] holds slot numbers): stage 0's half, or stage 1's half with the
     // accepts and the next Rows (a slot with b.r.n 0 in q[1]: its first drafts only)
     void rows_stage(int stage, std::vector<ChatJob>& jobs) {
         std::unique_lock<std::mutex> lk(runner.mu);
         for (;;) {
             const double tw = rows_times() ? now_s() : 0.0;
-            runner.cv.wait(lk, [&] { return runner.fail || runner.live == 0 || !runner.q[stage].empty(); });
+            runner.cv.wait(lk, [&] {
+                return runner.fail || runner.live == 0 || (!runner.q[stage].empty() && !rows_held0(stage)) || rd_wake(stage);
+            });
             if (rows_times()) rr.idle[stage] += now_s() - tw;
             if (runner.fail || runner.live == 0) return;
+            if (rd_turn(stage, lk)) continue;   // (a prompt read's turn - begun, a chunk's half, its end settled)
+            if (runner.q[stage].empty() || rows_held0(stage)) continue;   // (a wake for a read that had nothing to do)
             const int s = runner.q[stage].front();
             runner.q[stage].pop_front();
+            if (stage == 0) rd.it.rows0 = true;
             lk.unlock();
             if (stage == 1) chats_core();
             RowsBuf& b = rr.b[s];
@@ -627,9 +634,11 @@
                 if (ok) rows_time_line(s, T_run, true);
             }
             lk.lock();
+            if (stage == 0) rd.it.rows0 = false;
             if (!ok) {
                 runner.fail = true;
                 if (runner.err.empty()) runner.err = e;
+                rd_abort(e);   // (a read's waits on the pipeline's handshakes end)
             } else {
                 for (int x : {s, take}) {
                     if (x < 0) continue;
@@ -724,6 +733,7 @@
             q4x_trial_restart();
             ok = !runner.fail;
             if (!ok) err = runner.err;
+            rd_run_end();   // (a read cut by a failure ended, a read's end settled)
         }
         rr.run = nullptr;
         if (ok && !rr.joining.empty()) {   // (a slot about to go idle takes every joined request: never expected)

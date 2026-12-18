@@ -38,6 +38,8 @@ enum ChatFault {
     kFaultLoad = 9,        // the first load of a kept conversation stops half way
     kFaultRing = 11,       // the rows that dropped drafts wrote over are forgotten
     kFaultEngram = 12,     // every window has one set of Engram rows (Rows too), the next window's lookups write over them
+    kFaultPos = 13,        // the drafter writes its positions into h_pos, a read's first chunk has its own there (two GPUs: rd_pos names it)
+    kFaultSnap = 14,       // a restore point's rows are looked for by the ring of whatever conversation the first GPU has (two GPUs)
 };
 
 // ---- a chat's state (hy4_chats_state.inc) ----
@@ -58,8 +60,9 @@ struct ChatHead {
     int64_t snap_p0 = -1;
     int snap_T = 0;
 };
-// stage 0's: the sequence on the host.  Nothing on stage 1's thread reads these: a window takes its positions, its
-// Engram rows and its picks' place along (ChatWin), so exchanging them with stage 0's layers is enough
+// stage 0's: the sequence on the host.  Nothing on stage 1's thread may read these, `ring` neither: a window takes its
+// positions, its Engram rows and its picks' place along (ChatWin), a prompt's read its restore points (hy4_snap_copy.inc:
+// by the rings of the layers and the states), so exchanging them with stage 0's layers is enough
 struct ChatSeq {
     int ring = 0;                      // (Impl::ring: how far a rewind may go)
     std::vector<int> tokens;
@@ -94,7 +97,7 @@ struct ChatWin {
     int chat = 0, T = 0;
     int64_t p0 = 0;
     std::vector<int> ids;              // the token and its drafts
-    int* pos = nullptr;                // pinned [3][Tc]: the positions, as Impl::h_pos (the draft step writes that one)
+    int* pos = nullptr;                // pinned [3][Tc]: the positions, as Impl::h_pos
     float* hx = nullptr;               // pinned [W][hc][E]: stage 0's state on its way to the other GPU
     float* logits = nullptr;           // pinned [W][n_vocab]
     cudaEvent_t ev_read = nullptr;     // (stage 0's GPU has read the host's rows: h_x and its Engram rows)
@@ -128,6 +131,7 @@ struct ChatJob {
     std::function<bool(float* rows, const int* ids, int T, int& kept, int& next)> accept;
     std::function<int()> drafts;       // how many drafts the next window may have, n_draft at most (same thread)
     long long park_after = 0;          // (parks after so many rounds of this run; 0: no limit)
+    int tag = -1;                      // (the caller's: which request it is - an ended one's entry may be reused by another)
     // out
     uint64_t hash = kRowsHash;         // (rows_hash of the kept rows' logits: a position once, however the windows are cut)
     long long rounds = 0, offered = 0, kept = 0;
@@ -137,5 +141,26 @@ struct ChatJob {
 // how: the two stages overlapped on two threads; one step after another on this thread in the order the chats came; or
 // on this thread in a random order (seed) with everything that belongs to no chat filled with garbage at every border
 enum class ChatRun { kOverlap, kSerial, kShuffle };
+// (--parallel N with HY4_ROWS) a request that comes while the answers run: its prompt read between their windows, then
+// its answer joins them, the others write on meanwhile.  ask and join run on the runner's first-stage thread between two
+// steps (never beside each other, nor beside a prompt's chunk of the first stage), the accepts beside them
+struct ChatRead {
+    int chat = -1;                     // the conversation it reads into: none of the run's (refused otherwise)
+    std::vector<int> ids;              // the tokens read, from pos on: the prompt but its last token (HY4_LAST_ALONE)
+    int64_t pos = 0;
+    const std::atomic<bool>* stop = nullptr;   // (its request's STOP: no chunk read after the one that sees it)
+};
+struct ChatJoin {
+    const std::atomic<bool>* line = nullptr;   // (set by any thread: a line waits, ask runs at the next step)
+    // the lines taken, `line` cleared first, the answers that ended told.  True with a read to weave in - only where
+    // can_read (no read under way: one at a time).  r.chat may be the conversation of an answer that ended in this run (a
+    // follow-up turn): the read waits until its last window is through, then goes on from its end
+    std::function<bool(ChatRead& r, bool can_read)> ask;
+    // its end: `read` of r.ids read into r.chat (all: done; fewer: a STOP or a failure cut it, the chat ends at r.pos +
+    // read; -1: refused before anything moved).  run: the answers still run - true with the job that joins them: tok the
+    // prompt's last token at r.pos + read, drafts() 0 on its first window (that window's row draws the first token).
+    // run false (the run failed or ended first): no job is taken
+    std::function<bool(const ChatRead& r, int read, bool run, ChatJob& j)> join;
+};
 
 }  // namespace hy4
