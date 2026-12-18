@@ -238,7 +238,8 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
             continue
         if fam == "nemochonk":
             if key in nc:
-                hw = "Intel Arc" if backend == "intel" else "AMD" if backend == "hip" else "NVIDIA"
+                hw = ("Intel Arc" if backend == "intel" else "AMD" if backend == "hip"
+                      else "CPU" if backend == "cpu" else "NVIDIA")
                 kind = {"maya-l": "MXFP4 + BF16", "maya-m": "IQ3_S experts", "maya-s": "IQ2 experts"}.get(key, "GGUF")
                 note = f"{hw}; {kind}, MTP built in; reads pictures; one answer at a time"
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",

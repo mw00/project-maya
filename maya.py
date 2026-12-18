@@ -2857,15 +2857,22 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         # (Qwen4-35B-A3B: the RAM only said, as for GLM - what it means is its setup's fit line)
         return check_intel_pc(a, glm=True) if family in ("qwen4moe", "nemochonk") else check_intel_pc(a)
+    if a.backend == "cpu":
+        if family not in ("qwen4moe", "nemochonk"):
+            fail(f"--backend cpu is only supported for {QWEN4_SHOWN} and {NEMOCHONK_SHOWN}",
+                 "other models: an NVIDIA, AMD or Intel GPU (--backend cuda / --backend hip / --backend intel)")
+        ok(f"{NEMOCHONK_SHOWN if family == 'nemochonk' else QWEN4_SHOWN}: CPU backend (--backend cpu)")
+        select_build_backend("cpu")
+        return {"backend": "cpu", "gpus": []}
     if a.backend == "hip":
-        # (Inkling 2, Ling, Qwen4: pictures on AMD too)
+        # (Inkling 2, Ling, Qwen4, NemoChonk: pictures on AMD too)
         if ik2:
             return check_hip_pc(a, text_only=False, ik2=True)
-        return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe")),
+        return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe", "nemochonk")),
                             **({"ds4": True, "layout_eligible": gguf} if family == "deepseek" else {}))
     if a.backend == "metal":
         if family != "glm":
-            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or QWEN_SHOWN})",
+            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or family == 'nemochonk' and NEMOCHONK_SHOWN or QWEN_SHOWN})",
                  (f"{MM3} has an experimental Metal engine (maya-metal-mm3) that you build and start by hand: "
                   "see docs/METAL.md; " if mm3 else "")
                  + "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
@@ -2886,14 +2893,15 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
               else QWEN_MIN_CC if family == "qwen" else qwen4_min_cc(found) if family == "qwen4moe"
               else NEMOCHONK_MIN_CC if family == "nemochonk" else HY4_MIN_CC if hy4
               else IK2_MIN_CC if ik2 else MIN_CC)
-    if family == "qwen4moe":                           # (maya-qwen4moe computes on the CPU too: a PC with no GPU its
-        usable = [g for g in found if int(g["arch"]) >= min_cc]   #  build takes runs it there, slower, not refused)
+    if family in ("qwen4moe", "nemochonk"):            # (maya-qwen4moe / maya-nemochonk compute on the CPU too: a PC
+        usable = [g for g in found if int(g["arch"]) >= min_cc]   #  with no GPU their build takes runs them there, slower)
         if not usable:
-            warn(f"{QWEN4_SHOWN} computes on this PC's CPU, slower" + (
+            shown_fam = NEMOCHONK_SHOWN if family == "nemochonk" else QWEN4_SHOWN
+            warn(f"{shown_fam} computes on this PC's CPU, slower" + (
                 ": its " + " / ".join(gpu_label(g) for g in found) + f" is older than compute capability "
                 f"{min_cc / 10:.1f}, which the engine's GPU kernels start at" if found else
                 ": no NVIDIA GPU was found (nvidia-smi did not answer), and no AMD or Intel GPU the engine runs on"))
-            select_build_backend("cpu")                 # (build-cpu/, the engine and no other target)
+            select_build_backend("cpu")                 # (build-cpu/, the engine alone)
             return {"backend": "cpu", "gpus": []}
     if not found:
         try:
@@ -2955,7 +2963,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     elif any(g.get("unified_memory") for g in chosen):
         say("  the GPU's memory is the system's RAM: the engine fills it with the most-used experts and leaves the "
             "rest to the RAM tier and the SSD, so the free RAM at the start is what the pool can take")
-    if vram < 23 and not ds4 and not mm3 and family not in ("qwen", "qwen4moe", "hy4", "ik2"):
+    if vram < 23 and not ds4 and not mm3 and family not in ("qwen", "qwen4moe", "hy4", "ik2", "nemochonk"):
         # one small card: can any GLM-5.3-Flash quant start on it at all (glm_fit_verdict)?  Where none can, say so
         # here - the model's choice (step 2) then stops before any download
         try:
@@ -4533,18 +4541,26 @@ def compile_engine_qwen4moe_cpu(llama: Path, src: str, target: str = "maya-qwen4
     conf = [cmake]
     if ninja and gen in (None, "Ninja"):
         conf += ["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"]
-    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_QWEN4MOE_ONLY=ON", "-DMAYA_ENABLE_CUDA=OFF",
-             "-DMAYA_ENABLE_HIP=OFF", "-DMAYA_ENABLE_SYCL=OFF", "-DCMAKE_BUILD_TYPE=Release"]
+    nc_only = target == "maya-nemochonk"
+    conf += ["-S", str(ROOT), "-B", str(BUILD),
+             f"-DMAYA_QWEN4MOE_ONLY={'OFF' if nc_only else 'ON'}",
+             f"-DMAYA_NEMOCHONK_ONLY={'ON' if nc_only else 'OFF'}",
+             "-DMAYA_ENABLE_CUDA=OFF", "-DMAYA_ENABLE_HIP=OFF", "-DMAYA_ENABLE_SYCL=OFF",
+             "-DCMAKE_BUILD_TYPE=Release"]
     if (llama / "CMakeLists.txt").exists():
         conf.append(f"-DMAYA_GGML_DIR={llama}")
-    say("  Compiling maya-qwen4moe for the CPU (no GPU this PC's build takes) ... (a minute)")
+    say(f"  Compiling {target} for the CPU (no GPU this PC's build takes) ... (a minute)")
     stopped = cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", target, "-j", str(os.cpu_count() or 4)],
                           dict(os.environ), "build-maya.bat",
                           vcvars=S.find_vcvars(cuda=False) if WIN else None)
     if stopped:
         return stop(stopped)
+    was = read_json(STAMP)
+    others = [t for t in (was.get("targets") or []) if t != target
+              and t in ("maya-qwen4moe", "maya-nemochonk")
+              and was.get("backend") == "cpu" and was.get("src") == src and exe_for_target(t).exists()]
     meta = {"backend": "cpu", "src": src, "llama": str(llama), "date": time.strftime("%Y-%m-%d %H:%M"),
-            "targets": [target], "lib_dirs": []}
+            "targets": [target] + others, "lib_dirs": []}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ok(f"engine compiled: {exe_for_target(target)} (CPU)")
     return meta
@@ -16018,7 +16034,8 @@ def nemochonk_tokenizer_step(a, home: Path, gguf: Path) -> Path:
     """Extract Tekken tokenizer and Mistral v15 chat_template.jinja from shard 1 into <home>/maya-nemochonk/tokenizer."""
     step(6, "the tokenizer")
     out = home / NEMOCHONK_DIR / "tokenizer"
-    if (out / "vocab.json").is_file() and (out / "chat_template.jinja").is_file() and not getattr(a, "rebuild", False):
+    need = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
+    if all((out / n).is_file() for n in need) and not getattr(a, "rebuild", False):
         ok(f"tokenizer already extracted: {out}")
         return out
     out.mkdir(parents=True, exist_ok=True)
@@ -16201,6 +16218,13 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
         if not preflight_download(a, Q.shown("nemochonk", key, m_pre["download_gb"]), shard_dir,
                                   [shard_dir / n for n in m_pre["files"]], m_pre, exe=NEMOCHONK_EXE):
             return None
+        if not getattr(a, "no_vision", False):
+            vm_pre = nemochonk_vision_model()
+            if vm_pre is not None:
+                vdir_pre = d / vm_pre["folder"] if vm_pre.get("folder") else d
+                if not preflight_download(a, "the vision file", vdir_pre,
+                                          [vdir_pre / n for n in vm_pre["files"]], vm_pre):
+                    return None
     else:
         check_build_disk_space(NEMOCHONK_EXE, bool(getattr(a, "rebuild", False)))
 
@@ -16235,7 +16259,9 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     else:
         vm = nemochonk_vision_model()
         _, here_mm = nemochonk_find_gguf_and_mmproj(d)
-        if here_mm is not None:
+        # Only skip manifest verification for a user's own local mmproj that is not one of the manifest's files
+        # (a partial or corrupt manifest download in d/vision/ must resume and pass sha256 verification).
+        if here_mm is not None and (vm is None or here_mm.name not in vm["files"]):
             mmproj = here_mm
         elif vm is not None:
             vdir = d / vm["folder"] if vm.get("folder") else d
@@ -16312,8 +16338,8 @@ def model_option(a) -> str | None:
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
     if hit is None:
         return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(named_quants()) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN}, "
-                f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
+                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, nemochonk = {NEMOCHONK_SHOWN}, "
+                f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
         a.model = key
@@ -16379,10 +16405,11 @@ def main() -> int:
     N.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel"],
+    ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel", "cpu"],
                     help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 and experimental gfx1030/gfx1031/gfx1200 on Linux and Windows; Metal: experimental, "
                          "Apple Silicon Macs, text only; the default on a Mac; Intel: experimental, a discrete Arc "
-                         "card, Inkling-2-Mini, Qwen4-35B-A3B (text only), and GLM-5.3-Flash Maya-XS as an experiment)")
+                         "card, Inkling-2-Mini, Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B-Preview, and GLM-5.3-Flash Maya-XS as an experiment; "
+                         "cpu: CPU-only build for Qwen4-35B-A3B or NemoChonk-Nano-95B-A7B-Preview)")
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--ablation", choices=["on", "off"],
                     help="GLM, DeepSeek, MiniMax and Inkling-2-Mini: the model's refusal direction loaded (on - each request still "
@@ -16605,7 +16632,7 @@ def main() -> int:
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "maya.sh"), *sys.argv[1:]], dict(os.environ, MAYA_SH="1"))
     version = maya_version()
-    say(f"Project Maya v{version} - {QWEN4_SHOWN}, GLM-5.3-Flash, {DS4_1214} and -1017, {MM3}, {HY4}, Inkling 2 or {LING} on your own GPU(s).")
+    say(f"Project Maya v{version} - {NEMOCHONK_SHOWN}, {QWEN4_SHOWN}, GLM-5.3-Flash, {DS4_1214} and -1017, {MM3}, {HY4}, Inkling 2 or {LING} on your own GPU(s).")
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:

@@ -142,9 +142,12 @@ export const GLM_KV_BYTES = 12288;   // GLM's attention cache per token (KV stre
 // position for its cell and a quarter of a pooled key (src/qwen4moe/q4_backend_cpu.cpp: 47,376); f16 / q8: a GPU backend's, estimated with the MTP
 // layer's cache and the pooled keys, until the server sends the engine's own (the Models page's m.qwen4moe_kv_bytes)
 export const QWEN4MOE_KV_BYTES = {cpu: 47376, f16: 26048, q8: 15488};  // cpu: q4_backend_cpu.cpp kv_per_input (MTP off)
-// maya-qwen4moe computing on the CPU: its INFO's backend= (q4_serve.cpp: the backend's own name; a build from before
-// that key, or one that says nothing, reads as the CPU)
+// NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): 8 sparse-MQA attention layers + 1 MTP layer = 9 layers, each
+// 1 KV head x 256 (K + V) + 128-wide indexer key.  cpu: FP32 in RAM; f16 / q8: VRAM
+export const NEMOCHONK_KV_BYTES = {cpu: 23040, f16: 11520, q8: 6120};
+// maya-qwen4moe / maya-nemochonk computing on the CPU: INFO's backend=
 export const qwen4moeOnCpu = (eng) => !!eng && eng.engine_kind === "qwen4moe" && String(eng.backend || "cpu").toLowerCase() === "cpu";
+export const nemochonkOnCpu = (eng) => !!eng && eng.engine_kind === "nemochonk" && String(eng.backend || "cpu").toLowerCase() === "cpu";
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
 export async function loadCtxInfo() {
   try {
@@ -220,8 +223,9 @@ export async function confirmContext(n, chatTokens) {
                  "<li>Requests from other apps get a “try again” until the model is back.</li>" +
                  "<li>If the new size does not fit, the current one comes back by itself.</li>" +
                  (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"];
-  const q4cpu = qwen4moeOnCpu(S.metrics && S.metrics.engine);   // (maya-qwen4moe on the CPU: its cache in RAM, not pinned)
-  if (q4cpu) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e && !e.ram ? e.gb : (QWEN4MOE_KV_BYTES.cpu * n) / 2 ** 30, 1))} GB of RAM for the context, computed on the CPU.</p>`);
+  const eng = S.metrics && S.metrics.engine;
+  const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? NEMOCHONK_KV_BYTES.cpu : 0;
+  if (cpuKv) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e && !e.ram ? e.gb : (cpuKv * n) / 2 ** 30, 1))} GB of RAM for the context, computed on the CPU.</p>`);
   else if (e && e.ram) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of RAM, kept pinned for the context.</p>`);
   else if (e) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of GPU memory` +
                     (e.experts ? `, ${esc(fmt(Math.abs(e.experts)))} ${e.experts > 0 ? "fewer" : "more"} experts in VRAM than now.` : ".") + "</p>");

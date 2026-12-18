@@ -268,6 +268,183 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             mr, d = maya.nemochonk_wsl_setup(a, win_root, win_dir, "maya-l", {})
         self.assertEqual((mr, d), (win_root, win_dir))
 
+    def test_cpu_backend_catalog_and_auto_fallback(self):
+        from unittest import mock
+        # Catalog reports CPU note on CPU backend
+        with tempfile.TemporaryDirectory() as td:
+            rows = {m["id"]: m for m in model_pull.catalog(Path(td), glm_sizes={}, cfg={"backend": "cpu"},
+                                                           ccs=(), other_sizes={})}
+            self.assertIn("nemochonk-maya-l", rows)
+            self.assertTrue(rows["nemochonk-maya-l"]["note"].startswith("CPU;"), rows["nemochonk-maya-l"]["note"])
+
+        # Explicit --backend cpu succeeds in check_pc for nemochonk
+        a_cpu = SimpleNamespace(backend="cpu", model=maya.NEMOCHONK, gpu=None, yes=True, plain=True,
+                                model_dir=None, no_vision=False, nvcc=None, gpus_before=None)
+        with mock.patch.object(maya, "say"), mock.patch.object(maya, "select_build_backend"):
+            pc = maya.check_pc(a_cpu, "nemochonk")
+        self.assertEqual(pc["backend"], "cpu")
+        self.assertEqual(pc["gpus"], [])
+
+        # Auto-fallback to CPU when no NVIDIA GPU is present for nemochonk
+        a_auto = SimpleNamespace(**{**vars(a_cpu), "backend": "auto"})
+        with mock.patch.object(maya, "say"), \
+             mock.patch.object(maya, "select_build_backend"), \
+             mock.patch.object(maya.S, "is_wsl", return_value=False), \
+             mock.patch.object(maya.S, "gpus", return_value=[]):
+            pc_auto = maya.check_pc(a_auto, "nemochonk")
+        self.assertEqual(pc_auto["backend"], "cpu")
+
+    def test_nvidia_small_vram_allowed_and_hip_vision_enabled(self):
+        from unittest import mock
+        # 12 GB NVIDIA card (RTX 4070) must NOT trigger GLM-5.3-Flash's <23 GB glm_fit_verdict check
+        a_nv = SimpleNamespace(backend="cuda", model=maya.NEMOCHONK, gpu=None, yes=True, plain=True,
+                               model_dir=None, no_vision=False, nvcc=None, gpus_before=None, host_compiler=None)
+        gpu12 = [{"index": 0, "name": "RTX 4070", "vram_gb": 12.0, "arch": 89, "driver": "560.35"}]
+        with mock.patch.object(maya, "say"), \
+             mock.patch.object(maya, "select_build_backend"), \
+             mock.patch.object(maya.S, "is_wsl", return_value=False), \
+             mock.patch.object(maya.S, "gpus", return_value=gpu12), \
+             mock.patch.object(maya, "choose_gpus", return_value=gpu12), \
+             mock.patch.object(maya, "find_nvcc", return_value=("/usr/local/cuda/bin/nvcc", (12, 8))), \
+             mock.patch.object(maya, "mem_gb", return_value=(64.0, 50.0)), \
+             mock.patch.object(maya, "WIN", False), \
+             mock.patch.object(maya.shutil, "which", return_value="/usr/bin/g++"), \
+             mock.patch.object(maya.S, "out", return_value="g++ 13.3"), \
+             mock.patch.object(maya, "pick_cmake", return_value="/usr/bin/cmake"), \
+             mock.patch.object(maya, "tool_version", return_value=(3, 28)), \
+             mock.patch.object(maya, "glm_fit_verdict") as m_glm:
+            pc = maya.check_pc(a_nv, "nemochonk")
+        self.assertEqual(pc["backend"], "cuda")
+        m_glm.assert_not_called()
+
+        # AMD HIP must pass text_only=False for nemochonk (vision is supported on HIP)
+        a_hip = SimpleNamespace(**{**vars(a_nv), "backend": "hip"})
+        with mock.patch.object(maya, "check_hip_pc", return_value={"backend": "hip", "gpus": []}) as m_hip:
+            maya.check_pc(a_hip, "nemochonk")
+        self.assertEqual(m_hip.call_args.kwargs.get("text_only"), False)
+
+        # Metal error names NemoChonk, not Cyber-Frost
+        a_mac = SimpleNamespace(**{**vars(a_nv), "backend": "metal"})
+        with mock.patch.object(maya, "say"), \
+             mock.patch.object(maya, "fail", side_effect=SystemExit(1)) as m_fail:
+            with self.assertRaises(SystemExit):
+                maya.check_pc(a_mac, "nemochonk")
+        msg = " ".join(str(x) for x in m_fail.call_args.args)
+        self.assertIn("NemoChonk", msg)
+        self.assertNotIn("Cyber-Frost", msg)
+
+    def test_compile_cpu_nemochonk_cmake_flags(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "build-cpu"
+            bdir.mkdir()
+            calls = []
+            nc_bin = bdir / ("maya-nemochonk.exe" if maya.WIN else "maya-nemochonk")
+
+            def fake_cmake_steps(conf, build, env, bat, vcvars=None):
+                calls.append((list(conf), list(build)))
+                nc_bin.write_bytes(b"bin")
+                return None
+
+            with mock.patch.object(maya, "BUILD", bdir), \
+                 mock.patch.object(maya, "NEMOCHONK_EXE", nc_bin), \
+                 mock.patch.object(maya, "STAMP", bdir / ".maya-build.json"), \
+                 mock.patch.object(maya, "pick_cmake", return_value="cmake"), \
+                 mock.patch.object(maya, "cached_generator", return_value="Ninja"), \
+                 mock.patch.object(maya, "venv_tool", return_value="ninja"), \
+                 mock.patch.object(maya, "cmake_steps", side_effect=fake_cmake_steps), \
+                 mock.patch.object(maya, "say"):
+                meta = maya.compile_engine_qwen4moe_cpu(Path(td) / "llama", "srcfp1", target="maya-nemochonk")
+            self.assertEqual(meta["backend"], "cpu")
+            self.assertIn("maya-nemochonk", meta["targets"])
+            conf_cmd, build_cmd = calls[0]
+            self.assertIn("-DMAYA_NEMOCHONK_ONLY=ON", conf_cmd)
+            self.assertIn("-DMAYA_QWEN4MOE_ONLY=OFF", conf_cmd)
+            self.assertIn("maya-nemochonk", build_cmd)
+
+    def test_tokenizer_step_requires_all_five_files(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            tok_dir = mdir / maya.NEMOCHONK_DIR / "tokenizer"
+            tok_dir.mkdir(parents=True)
+            # Only 2 of 5 files present -> must NOT skip extraction
+            (tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
+            (tok_dir / "merges.txt").write_text("a b\n", encoding="utf-8")
+            gguf = mdir / "shard-00001-of-00002.gguf"
+            gguf.write_bytes(b"GGUF")
+            a = SimpleNamespace(rebuild=False)
+            with mock.patch.object(maya, "say"), \
+                 mock.patch("subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as m_run:
+                maya.nemochonk_tokenizer_step(a, mdir, gguf)
+            m_run.assert_called_once()
+
+            # All 5 files present -> skips extraction
+            for name in ("token_type.json", "tokenizer.json", "chat_template.jinja"):
+                (tok_dir / name).write_text("x", encoding="utf-8")
+            with mock.patch.object(maya, "say"), \
+                 mock.patch("subprocess.run") as m_run2:
+                maya.nemochonk_tokenizer_step(a, mdir, gguf)
+            m_run2.assert_not_called()
+
+    def test_partial_mmproj_triggers_resume_and_sha_check(self):
+        from unittest import mock
+        vm = maya.nemochonk_vision_model()
+        vf_name = next(iter(vm["files"]))
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            vdir = d / vm["folder"]
+            vdir.mkdir(parents=True)
+            partial = vdir / vf_name
+            partial.write_bytes(b"GGUF" + b"\x00" * 100)  # truncated download
+            _, found_mm = maya.nemochonk_find_gguf_and_mmproj(d)
+            self.assertEqual(found_mm, partial)
+            self.assertIsNotNone(maya.file_incomplete(vm, partial))
+            self.assertIn(found_mm.name, vm["files"])
+
+            # Verify Step 7 calls offer_download and sha256_checked on the partial manifest file
+            a = SimpleNamespace(model=maya.NEMOCHONK, nemochonk_quant="maya-l", backend="cpu", yes=True,
+                                plain=True, no_start=True, no_vision=False, check=False, rebuild=False,
+                                model_dir=None, models_dir=str(d), context=16384, kv="f16", drafting=None,
+                                port=8000, host="127.0.0.1", api_key=None, gpu=None, force_download=False)
+            nc_home = d / maya.NEMOCHONK
+            (nc_home / vm["folder"]).mkdir(parents=True, exist_ok=True)
+            partial2 = nc_home / vm["folder"] / vf_name
+            partial2.write_bytes(b"GGUF" + b"\x00" * 100)
+            shard_dir = nc_home / "Maya-L"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            for fname in maya.nemochonk_entry("maya-l")["files"]:
+                (shard_dir / fname).write_bytes(b"GGUF")
+            fake_exe = d / "maya-nemochonk"
+            fake_exe.write_bytes(b"bin")
+            dl_calls = []
+
+            def fake_offer(args_ns, what, folder, files, m):
+                dl_calls.append((what, [p.name for p in files]))
+                return True
+
+            real_inc = maya.file_incomplete
+
+            def inc_side(m, path):
+                return real_inc(m, path) if path.name == vf_name else None
+
+            with mock.patch.object(maya, "say"), \
+                 mock.patch.object(maya, "NEMOCHONK_EXE", fake_exe), \
+                 mock.patch.object(maya, "check_pc", return_value={"backend": "cpu", "gpus": []}), \
+                 mock.patch.object(maya, "preflight_download", return_value=True), \
+                 mock.patch.object(maya, "tools_step", return_value=d / "llama"), \
+                 mock.patch.object(maya, "build_step", return_value={"backend": "cpu"}), \
+                 mock.patch.object(maya, "nemochonk_tokenizer_step", return_value=nc_home / "tok"), \
+                 mock.patch.object(maya, "offer_download", side_effect=fake_offer), \
+                 mock.patch.object(maya, "sha256_checked", return_value=True) as m_sha, \
+                 mock.patch.object(maya, "write_config_nemochonk", return_value=d / "cfg.json"), \
+                 mock.patch.object(maya, "file_incomplete", side_effect=inc_side):
+                res = maya.set_up_nemochonk(a, {})
+            self.assertEqual(res, d / "cfg.json")
+            self.assertIn(("the vision file", [vf_name]), dl_calls)
+            sha_files = [c.args[0].name for c in m_sha.call_args_list]
+            self.assertIn(vf_name, sha_files)
+
 
 if __name__ == "__main__":
     unittest.main()

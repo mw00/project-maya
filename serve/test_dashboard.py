@@ -1637,6 +1637,67 @@ console.log(JSON.stringify({
         self.assertEqual((got["discrete"]["mode"], got["discrete"]["carveOut"]), ("discrete", False))
         self.assertEqual((got["winViaMap"]["mode"], got["winViaMap"]["carveOut"]), ("unified", True))
 
+    def test_nemochonk_ui_models_monitor_settings_and_thinking(self):
+        got = self.node("""
+const lib = await import(web + "/lib.js");
+const mon = await import(web + "/monitor.js");
+const md = await import(web + "/models.js");
+const set = await import(web + "/settings.js");
+const fam = st.setFamily("nemochonk-nano-95b-a7b-preview");
+const titles = st.THINK_TITLES.nemochonk;
+const mCpu = {
+  file: "maya-nemochonk-maya-l.json", family: "nemochonk", backend: "cpu",
+  model: "nemochonk-nano-95b-a7b-preview", quant: "Maya-L",
+  command: {args: ["--serve", "--backend", "cpu", "--model", "/m.gguf", "--mmproj", "/v.gguf", "--kv", "f16"]},
+  settings: {context: 32768, draft: "auto", images: true, gpus: [], kv: "f16", reserve_gb: "", prefill_chunk: "", cpu_threads: ""},
+  choices: {draft: ["auto", "mtp", "none"], images: true, context_range: {min: 4096, max: 1048576}},
+};
+const mHip = {...mCpu, backend: "hip", command: {args: ["--serve", "--backend", "hip", "--model", "/m.gguf"]}};
+md.MS.data = {gpus: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]};
+const groups = md.fieldsOf(mCpu, mCpu.settings);
+const flags = groups.flatMap((g) => g.rows).map((r) => r && r.props && r.props.flag).filter(Boolean);
+st.S.health = {model: "nemochonk-nano-95b-a7b-preview", version: "1.2.24", images: true};
+st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "cpu", kv: "f16", experts: 128, spec: "none", max_context: 32768, trained_context: 1048576, images: true}};
+const cpuFacts = Object.fromEntries(set.facts());
+st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "hip", kv: "f16", experts: 128, expert_slots: 64, ram_slots: 64, spec: "mtp+lookup", max_context: 32768, trained_context: 1048576, images: true}};
+const hipFacts = Object.fromEntries(set.facts());
+console.log(JSON.stringify({
+  name: lib.modelName("nemochonk-nano-95b-a7b-preview"),
+  shortName: lib.modelName("nemochonk-nano-95b"),
+  fam, thinking: st.THINKING, titles,
+  kv: sv.NEMOCHONK_KV_BYTES,
+  onCpu: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "cpu"}),
+  onHip: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "hip"}),
+  backCpu: md.backendOf(mCpu), backHip: md.backendOf(mHip),
+  flags,
+  tierKeys: mon.tierSet({engine_kind: "nemochonk"}).map((x) => x.key),
+  tipCpu: mon.tierTip({vram_hit: 0.1}, {engine_kind: "nemochonk", backend: "cpu"}),
+  tipGpu: mon.tierTip({vram_hit: 0.2}, {engine_kind: "nemochonk", backend: "hip"}),
+  cpuFacts, hipFacts,
+}));""", fields=True)
+        self.assertEqual(got["name"], "NemoChonk Nano 95B-A7B")
+        self.assertEqual(got["shortName"], "NemoChonk Nano 95B")
+        self.assertEqual(got["fam"], "nemochonk")
+        self.assertEqual(got["thinking"], ["low", "high", "max"])
+        self.assertFalse(any("GLM" in v for v in got["titles"].values()))
+        self.assertEqual(got["kv"], {"cpu": 23040, "f16": 11520, "q8": 6120})
+        self.assertTrue(got["onCpu"])
+        self.assertFalse(got["onHip"])
+        self.assertEqual(got["backCpu"], "CPU")
+        self.assertEqual(got["backHip"], "HIP")
+        for want in ("--drafting auto", "--mmproj", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
+            self.assertIn(want, got["flags"])
+        for forbid in ("--dspark", "--mmap-experts", "--tp", "--parallel"):
+            self.assertNotIn(forbid, got["flags"])
+        self.assertEqual(got["tierKeys"], ["ram_fetch", "disk", "promo"])
+        self.assertEqual(got["tipCpu"], "")
+        self.assertIn("PCIe", got["tipGpu"])
+        self.assertEqual(got["cpuFacts"]["Engine"], "NemoChonk (maya-nemochonk)")
+        self.assertIn("FP32", got["cpuFacts"]["KV cache"])
+        self.assertTrue(got["cpuFacts"]["Speculation"].startswith("off"))
+        self.assertIn("F16", got["hipFacts"]["KV cache"])
+        self.assertIn("MTP", got["hipFacts"]["Speculation"])
+
 
 if __name__ == "__main__":
     unittest.main()
