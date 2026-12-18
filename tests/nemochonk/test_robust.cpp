@@ -394,8 +394,8 @@ void test_direct_file_and_profile(const std::filesystem::path & dir) {
     counts[0 * 4 + 2] = 99;
     counts[1 * 4 + 1] = 42;
     nc::tiers::save_expert_profile(prof.string(), 2, 4, counts);
-    const auto order = nc::tiers::load_expert_profile(prof.string(), 2, 4);
-    check(order.size() == 2 && order[0][0] == 2 && order[1][0] == 1, "save_load_profile_roundtrip");
+    const auto order = nc::tiers::load_expert_hot_order(prof.string(), 2, 4);
+    check(order.size() == 8 && order[0] == 2 && order[4] == 1, "save_load_profile_roundtrip");
 }
 
 }  // namespace
