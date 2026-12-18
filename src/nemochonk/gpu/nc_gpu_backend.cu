@@ -12261,6 +12261,8 @@ __global__ void moe_group_kernel(const int32_t * __restrict__ router_ids, int n_
                 tile_u[t_excl + j]  = u;
                 tile_c0[t_excl + j] = p0 + (int) j * tile_m;
             }
+            // Every thread has read s_tot_c above; sync before thread 255 advances it for the next 256-expert pass.
+            __syncthreads();
             if (tid == 255) { s_tot_c = s_tot_c + s_wc[7] + it; }
             __syncthreads();
         }
