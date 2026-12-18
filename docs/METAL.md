@@ -6,7 +6,8 @@ Experimental: GLM-5.3-Flash on a Mac with Apple Silicon, on its GPU through Meta
 OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, tool calls, thinking levels). It reads
 pictures (`maya-vision`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
-DeepSeek-V4.1-Flash and Qwen-3.8-Flash-Next are NVIDIA / AMD only for now. MiniMax-M3.1-Flash has its own
+DeepSeek-V4.1-Flash and Qwen-3.8-Flash-Next are NVIDIA / AMD only for now. Qwen4-35B-A3B has a Metal engine of its
+own, `maya-metal-q4`, set up by the same setup ([below](#qwen4-35b-a3b)). MiniMax-M3.1-Flash has its own
 Metal engine (below): newer and rougher than GLM's, text only, and not wired into the setup yet.
 
 **Status: experimental.** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
@@ -17,7 +18,7 @@ Maya team has no Mac and has not run it with the real model. If you try it on a 
 
 ```sh
 ./maya.sh --backend metal --check            # this Mac: chip, unified memory, Xcode's compiler, CMake
-./maya.sh --backend metal --setup            # build maya-metal, download the model, write the config
+./maya.sh --backend metal --setup            # GLM-5.3-Flash or Qwen4-35B-A3B: build, download, write the config
 ./maya.sh                                    # start it: dashboard at http://127.0.0.1:8080
 ```
 
@@ -47,6 +48,55 @@ What is Maya's own is the memory plan. A Mac has one pool of unified memory, usu
 
 On a Mac with less unified memory than the model, decode speed depends on how many experts a token needs that are
 not resident, and so on the SSD.
+
+## Qwen4-35B-A3B
+
+**Experimental.** `maya-metal-q4` (src/metal/q4_metal.cpp, beside the GLM engine) runs Qwen4-35B-A3B from unsloth's
+and ISTA-DASLab's GGUF quants, read in place ([QWEN4.md](QWEN4.md) has the model and the list of quants). Its graph is
+llama.cpp's `qwen4exp` graph (PR #33626 at `c1ba741d`, in `ref/llama.cpp-qwen4`) op for op on the pinned ggml: the
+four hyper-connection streams, the Gated DeltaNet layers (`ssm_conv`, `gated_delta_net`), IMRoPE and the PLE
+convolution. QSA attention has another form than the reference's, with the same cells: each token gathers the cells
+it keeps (the top pools' members and the tail, at most 2,051 on the real model) and attends over those. The serve
+protocol is maya-qwen4moe's (`maya-metal-q4 --serve`, driven by serve/server.py): the conversation cache's restore
+points, the thinking budget's closes, logprobs and pictures.
+
+The memory plan is the simple one: **every routed expert is resident** in the GPU's memory, and the engram table is
+memory-mapped (16 rows a token, read on the CPU). The K, V and indexer caches are F32, 47.4 KB a context token (6.2 GB
+at 131,072 tokens; `--kv-f16` halves K and V). There is no drafting yet. The vision tower is maya-qwen4moe's CPU tower
+(nine files of src/qwen4moe linked unchanged, under their own licence: [LICENSES.md](../LICENSES.md)), so a picture
+takes tens of seconds: 768 rows in 38 s on a 16-core M4 Max, 4,015 rows (the projector's whole budget) in 390 s. The
+setup caps a picture at 1,024 rows (`--image-max-tokens`).
+
+```sh
+./maya.sh --backend metal --setup --model qwen4              # the quant and the context are asked
+./maya.sh --backend metal --setup --model qwen4-ud-q6_k_xl   # a quant by name
+```
+
+The quant suggested is the largest one up to UD-Q6_K_XL whose main file, state and 1.5 GB of buffers fit the GPU's
+working set (FITQ is maya-qwen4moe's format and is not offered here). The contexts offered are 8K to 128K, the
+lengths run on a Mac. The files are those of the other backends without the MTP file; the config is
+`maya-qwen4-<quant>.json`.
+
+Measured by the contributor on an M4 Max with 128 GB, UD-Q6_K_XL (30.5 GB of weights resident, the 21.8 GB engram
+table mapped), on a quiet GPU:
+
+| Quantity | Value |
+| --- | --- |
+| Decode after a prompt of 33 to 82 tokens | 56 to 60 tok/s |
+| Decode after 8,000 tokens | 47 to 48 tok/s |
+| Prefill | 180 to 326 tok/s (33 to 82 tokens), 194 to 198 tok/s (8,000 tokens) |
+| Peak memory footprint | 30.3 GB (8K context) |
+| Load | 1.4 s with ggml-metal's shader libraries cached, 17 s the first time |
+
+Under continuous load on a 45 W adapter decode settles at 47 to 52 tok/s, and another program on the GPU halves it.
+
+Its parity gate is `metal_q4_test` (32 ctest entries named `metal_q4_*`, on the Metal GPU and on ggml-cpu), on the
+tiny Qwen4 GGUFs that `tools/qwen4/make_tiny_gguf.py` writes, against llama.cpp's own dumps (`tests/qwen4moe/oracle`,
+libllama at `c1ba741d`): relative L2 of the logits 4e-7 to 5e-6 on the F32 fixtures and 3e-3 on the BF16 one, the
+argmax equal on every row. A prompt with a picture is compared with libmtmd's run (7.9e-7 after the picture), and
+`tools/test_q4_serve.py` and `tools/test_q4_serve_vision.py` drive the serve protocol. With
+`-DMAYA_Q4_LLAMA_QUANTIZE=<llama-quantize>` 15 more entries compare Q8_0 and Q6_K copies with llama.cpp's quantized
+dumps and with their own F32 copies.
 
 ## MiniMax-M3.1-Flash
 
@@ -146,6 +196,10 @@ Two choices keep it at f32 accuracy where Metal would otherwise round:
 | `--kv-f16` | the MLA latent cache in F16 |
 | `--kv-f32` | keep the MLA latent cache F32 on the GPU too (twice the cache memory; for accuracy A/B runs) |
 | `--cpu` | run on the CPU through ggml-cpu (reference runs) |
+
+`maya-metal-q4` takes `--model`, `--max-context`, `--ple` (the engram table file), `--mmproj` and
+`--image-max-tokens` (pictures), `--kv-f16`, `--eos` and `--cpu`; `maya-metal-q4 --gguf PART1.gguf --ids 1,2,3 --n 64`
+decodes greedily as `maya-metal` does.
 
 `maya-metal --gguf MODEL.gguf --ids 1,2,3 --n 64` decodes 64 tokens greedily from those token ids and prints the
 speed, the expert hit rate, the bytes read and where the time went.

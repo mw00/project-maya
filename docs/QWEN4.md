@@ -46,7 +46,7 @@ The engine runs on **NVIDIA GPUs (CUDA, from the V100 / `sm_70` on)**, **AMD Rad
 | AMD Radeon / Ryzen AI Max (HIP) | Linux; one or several GPUs via layer split |
 | Intel Arc discrete GPUs (SYCL, preview) | Battlemage (`bmg_g21`) and Alchemist (`acm_g10`), Windows and Linux (WSL2); Level Zero by default |
 | Linux / Windows x86-64 CPU | runs without a GPU, or holds overflow experts in RAM when a quant does not fit VRAM |
-| macOS | not supported: the setup says so and stops |
+| macOS on Apple Silicon | `maya-metal-q4`, the Metal engine's Qwen4 program (MIT, src/metal): the GGUF quants, every expert in the GPU's memory, no drafting yet - [METAL.md](METAL.md#qwen4-35b-a3b) |
 
 For a source build, `maya-qwen4moe --backends` lists the compiled backends and `--backend` selects one. Check the
 generated config and startup log when diagnosing unexpected CPU execution: the setup's hardware detection and
