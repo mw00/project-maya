@@ -447,7 +447,7 @@ if(MAYA_ENABLE_SYCL)
   else()
     target_compile_options(maya-hy4 PRIVATE -include maya_hy4_sycl.h)
   endif()
-  target_link_libraries(maya-hy4 PRIVATE maya_sycl_runtime maya_kernels_cpu Threads::Threads
+  target_link_libraries(maya-hy4 PRIVATE maya_sycl_runtime maya_kernels_cpu maya_spec Threads::Threads
                                          "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
   if(WIN32)
     target_link_libraries(maya-hy4 PRIVATE dxgi)
