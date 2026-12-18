@@ -21,6 +21,8 @@ constexpr unsigned cudaHostRegisterReadOnly = 8;
 #include <malloc.h>
 #else
 #include <fstream>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace maya::sycl_compat::nc {
@@ -74,6 +76,28 @@ inline void plain_ram_free(void* p) {
     _aligned_free(p);
 #else
     std::free(p);
+#endif
+}
+
+// Release clean file-backed mmap pages after copying into VRAM or plain RAM so Linux/WSL2 page
+// cache does not duplicate Tier-0/Tier-1 experts and stays available for Tier-2 experts.
+inline void drop_clean_pages(const void* src, size_t bytes) {
+#if !defined(_WIN32) && defined(MADV_DONTNEED)
+    if (!src || bytes == 0) return;
+    static const size_t ps = []() {
+        const long r = ::sysconf(_SC_PAGESIZE);
+        return r > 0 ? (size_t) r : (size_t) 4096u;
+    }();
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t a1 = a0 + (uintptr_t) bytes;
+    const uintptr_t p0 = (a0 + ps - 1u) & ~(uintptr_t) (ps - 1u);
+    const uintptr_t p1 = a1 & ~(uintptr_t) (ps - 1u);
+    if (p1 > p0) {
+        (void) ::madvise(reinterpret_cast<void*>(p0), (size_t) (p1 - p0), MADV_DONTNEED);
+    }
+#else
+    (void) src;
+    (void) bytes;
 #endif
 }
 

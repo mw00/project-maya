@@ -783,6 +783,111 @@ int32_t sampler::sample_top(const top_logit * t, size_t n) {
     return k > 0 ? draw(k) : -1;
 }
 
+bool sampler::nucleus_eligible() const {
+    if (greedy_ || adjust_) {
+        return false;
+    }
+    if (p_.top_k > 0 && p_.top_k < n_vocab_) {
+        return p_.top_k <= top_nucleus::kMax;
+    }
+    return p_.top_p < 1.0f || p_.min_p > 0.0f;
+}
+
+bool sampler::nucleus_covers(const top_nucleus & tn, int32_t top_k, float top_p, float min_p, int32_t n_vocab) {
+    if (!tn.ok || tn.n <= 0 || tn.n > top_nucleus::kMax || tn.total1 == 0) {
+        return false;
+    }
+    if (top_k > 0 && top_k < n_vocab) {
+        return top_k <= tn.n;
+    }
+    const double s1 = 1.4426950408889634;  // log2(e)
+    if (top_p < 1.0f) {
+        const double target = (double) top_p * (double) tn.total1;
+        if (!(target > 0.0)) {
+            return true;
+        }
+        uint64_t run = 0;
+        for (int32_t j = 0; j < tn.n; ++j) {
+            run += sampling_detail::pow2_neg_q40(((double) tn.lmax - (double) tn.top[j].v) * s1);
+            if ((double) run >= target) {
+                return true;
+            }
+        }
+        return tn.n >= n_vocab;
+    }
+    if (min_p > 0.0f) {
+        if (tn.n >= n_vocab) {
+            return true;
+        }
+        const uint64_t w_last = sampling_detail::pow2_neg_q40(((double) tn.lmax - (double) tn.top[tn.n - 1].v) * s1);
+        return (double) w_last < (double) min_p * kOneQ40;
+    }
+    return tn.n >= n_vocab;
+}
+
+bool sampler::filter_nucleus(const top_nucleus & tn, size_t & out_n) {
+    out_n = 0;
+    if (!nucleus_eligible() || !nucleus_covers(tn, p_.top_k, p_.top_p, p_.min_p, n_vocab_)) {
+        return false;
+    }
+    cand * c = cand_.data();
+    const int32_t k = p_.top_k;
+    if (k > 0 && k < n_vocab_) {
+        size_t m = 0;
+        for (int32_t j = 0; j < k && j < tn.n; ++j) {
+            const float v = finite_top(tn.top[j].v);
+            if (v > -kInf && tn.top[j].id >= 0 && tn.top[j].id < n_vocab_) {
+                c[m++] = cand{ v, tn.top[j].id, 0 };
+            }
+        }
+        if (m == 0) {
+            return false;
+        }
+        out_n = cut(m, /*sorted=*/true, /*have1=*/false, 0, c[0].logit);
+        return out_n > 0;
+    }
+    size_t m = 0;
+    for (int32_t j = 0; j < tn.n; ++j) {
+        const float v = finite_top(tn.top[j].v);
+        if (v > -kInf && tn.top[j].id >= 0 && tn.top[j].id < n_vocab_) {
+            const uint64_t w1 = weight(tn.lmax, v, s1_);
+            if (w1 > 0 || m == 0) {
+                c[m++] = cand{ v, tn.top[j].id, w1 };
+            }
+        }
+    }
+    if (m == 0) {
+        return false;
+    }
+    // cut() uses have1=true with exact full-vocab total1, and sorted=true (exact better() order)
+    out_n = cut(m, /*sorted=*/true, /*have1=*/true, tn.total1, tn.lmax);
+    return out_n > 0;
+}
+
+bool sampler::sample_nucleus(const top_nucleus & tn, int32_t & out_id) {
+    size_t n = 0;
+    if (!filter_nucleus(tn, n)) {
+        return false;
+    }
+    out_id = draw(n);
+    return true;
+}
+
+bool sampler::distribution_nucleus(const top_nucleus & tn, std::vector<std::pair<int32_t, double>> & out) {
+    out.clear();
+    size_t n = 0;
+    if (!filter_nucleus(tn, n)) {
+        return false;
+    }
+    out.reserve(n);
+    for (size_t j = 0; j < n; ++j) {
+        if (cand_[j].w > 0) {
+            out.emplace_back(cand_[j].id, (double) cand_[j].w / (double) wsum_);
+        }
+    }
+    return !out.empty();
+}
+
 void sampler::logprobs(const float * logits, int32_t id, logprob_out & out) { fill_lp(adjusted(logits), id, out); }
 
 void sampler::distribution(const float * logits, std::vector<std::pair<int32_t, double>> & out) {

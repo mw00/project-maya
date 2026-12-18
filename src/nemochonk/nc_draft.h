@@ -119,10 +119,12 @@ struct draft_proposal {
                                // head's probability of each draft (the top token's without q, the drawn one's with)
     std::vector<float>   q;    // when the tokens were drawn: their distributions, tokens.size() rows of n_vocab
                                // (0 where the sampler gives no chance); empty for point-mass drafts
+    std::vector<std::vector<std::pair<int32_t, double>>> q_sparse;  // compact sparse q (id-sorted) from draft_nucleus
     void                 clear() {
         tokens.clear();
         cum.clear();
         q.clear();
+        q_sparse.clear();
     }
 };
 
@@ -285,6 +287,7 @@ class spec_decoder {
     // instead of the rows. Only for a request the plain draw serves (no LP row, no start mask, point-mass drafts).
     bool   consume_top(const top_logit * t, int64_t at);
     void   finish_top(const std::vector<top_logit> & t);
+    void   finish_nucleus(const std::vector<top_nucleus> & nucs);
     // finish_argmax's and finish_top's round: `got` rows, step(r, at) writes row r's token and says whether to go on
     template <class F>
     void   finish_known(size_t got, const char * what, F && step);
@@ -337,6 +340,7 @@ class spec_decoder {
     std::vector<float>              rows_;
     std::vector<int32_t>            argmax_rows_;
     std::vector<top_logit>          tops_;
+    std::vector<top_nucleus>        nuclei_;
     std::chrono::steady_clock::time_point t0_;
 };
 

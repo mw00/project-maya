@@ -112,6 +112,18 @@ struct top_logit {
     int32_t id;
 };
 
+// Compact GPU summary of one logits row: exact finite max, exact Q40 temperature-1 sum over all V logits, and the
+// top-kMax entries sorted by (logit descending, id ascending). Covers top_k <= 64, top_p, and min_p exactly when the
+// cut falls within top[0..n).
+struct top_nucleus {
+    static constexpr int32_t kMax = 64;
+    float     lmax   = 0.0f;
+    uint64_t  total1 = 0;
+    int32_t   n      = 0;
+    bool      ok     = false;
+    top_logit top[kMax];
+};
+
 // One LP row: the token's log-probability and the row's most likely tokens.
 struct logprob_out {
     int32_t                                id      = -1;
@@ -160,6 +172,15 @@ class sampler {
     // sample() on the whole row. No LP row.
     int32_t sample_top(const top_logit * t, size_t n);
 
+    // True when a plain sampled request (no bias/penalties) can use a compact GPU top_nucleus summary instead of
+    // copying full n_vocab logits D2H.
+    bool nucleus_eligible() const;
+    // Exact check whether `tn` covers all surviving tokens for (top_k, top_p, min_p) without needing the full row.
+    static bool nucleus_covers(const top_nucleus & tn, int32_t top_k, float top_p, float min_p, int32_t n_vocab);
+    // Exact sample() / distribution() from a GPU top_nucleus summary; returns false if the row needs > kMax tokens.
+    bool sample_nucleus(const top_nucleus & tn, int32_t & out_id);
+    bool distribution_nucleus(const top_nucleus & tn, std::vector<std::pair<int32_t, double>> & out);
+
     // The LP row of a given token at this row, without a draw (a forced token: the end of thinking, a start).
     void logprobs(const float * logits, int32_t id, logprob_out & out);
 
@@ -196,6 +217,7 @@ class sampler {
     const float * adjusted(const float * logits);    // the row after bias and penalties (logits itself without them)
     int32_t       argmax(const float * src) const;
     size_t        filter(const float * src);         // steps 3-6: the survivors in cand_, id order; sets wsum_
+    bool          filter_nucleus(const top_nucleus & tn, size_t & out_n);
     size_t        cut(size_t n, bool sorted, bool have1, uint64_t total1, float lmax);  // filter()'s steps 4-6
     int32_t       draw(size_t n);                    // the draw over cand_[0, n) and wsum_ (n > 0)
     size_t        nucleus(size_t n, double target);  // top_p's cut over cand_ in id order, without a sort
