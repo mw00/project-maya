@@ -50,8 +50,8 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card, under
   RAM fewer experts are read from the SSD.
 - **Several Arc cards:** the setup picks every usable card and the engine splits the layers across them (`--tp 1`); the
   hand-offs between cards are synchronized on the host, where a kernel polling another card's flag is not reliable on
-  Intel's driver. Tensor parallel across Intel cards is not available. Measured with a two-card hand-off test; the
-  whole model on several Arc cards has not been run yet.
+  Intel's driver. Tensor parallel across Intel cards is not available. Measured on two Arc PRO B70 32 GB cards on Linux;
+  Windows multi-Arc is untested.
 - **Not yet:** tensor parallel across Intel cards, and EXL3 quants (their kernels pass their tests on the B580; a
   whole EXL3 model has not been run on Intel yet).
 

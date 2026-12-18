@@ -234,9 +234,14 @@ class IntelConfigEnv(unittest.TestCase):
         self.assertEqual(env.get("MAYA_SYCL_MULTI_DEVICE"), "1")
         self.assertEqual(env.get("MAYA_DS4_WATCHDOG_S"), str(maya.INTEL_DS4_WATCHDOG_S))
 
+    def test_nonzero_single_card(self):
+        env = maya.intel_ds4_config([1], {})
+        self.assertEqual(env.get("MAYA_SYCL_MULTI_DEVICE"), "1")
+        self.assertEqual(env.get("MAYA_DS4_WATCHDOG_S"), str(maya.INTEL_DS4_WATCHDOG_S))
+
 
 class TwoCardConfig(unittest.TestCase):
-    """Two Intel cards: gpu [0,1], --tp 1 (the layer split), MAYA_SYCL_MULTI_DEVICE; one card leaves it out."""
+    """Two Intel cards: gpu [0,1], --tp 1 (the layer split), --gpus, MAYA_SYCL_MULTI_DEVICE; one card at 0 leaves them out."""
     ARC = {"index": 0, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "discrete": True, "vendor": "intel"}
 
     def setUp(self):
@@ -264,6 +269,7 @@ class TwoCardConfig(unittest.TestCase):
         p, cfg = self.write(pc)
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertEqual(cfg["args"][cfg["args"].index("--tp") + 1], "1")
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "0,1")
         self.assertEqual(cfg["env"].get("MAYA_SYCL_MULTI_DEVICE"), "1")
         self.assertEqual(cfg["backend"], "intel")
 
@@ -272,7 +278,16 @@ class TwoCardConfig(unittest.TestCase):
         _, cfg = self.write(pc)
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual(cfg["args"][cfg["args"].index("--tp") + 1], "1")
+        self.assertNotIn("--gpus", cfg["args"])
         self.assertNotIn("MAYA_SYCL_MULTI_DEVICE", cfg.get("env") or {})
+
+    def test_nonzero_single_card(self):
+        pc = {"backend": "intel", "gpus": [dict(self.ARC, index=1)], "archs": []}
+        _, cfg = self.write(pc)
+        self.assertEqual(cfg["gpu"], [1])
+        self.assertEqual(cfg["args"][cfg["args"].index("--tp") + 1], "1")
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "1")
+        self.assertEqual(cfg["env"].get("MAYA_SYCL_MULTI_DEVICE"), "1")
 
 
 class ConfigPath(unittest.TestCase):

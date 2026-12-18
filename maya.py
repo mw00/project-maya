@@ -11205,12 +11205,12 @@ def ds4_config_path(pc: dict, quant: str) -> Path:
 
 def intel_ds4_config(gpu_ids: list, env: dict) -> dict:
     """DeepSeek-V4.1-Flash's Intel environment: the Arc card through Level Zero, the driver's kernels kept between
-    starts, the longer watchdog - and, across several cards, the engine's multi-device layer (the hand-offs wait on the
-    host there; one card leaves it out).  The environment to write."""
+    starts, the longer watchdog - and, across several cards or a non-zero ordinal, the engine's multi-device layer (the
+    hand-offs wait on the host there; a single card at ordinal 0 leaves it out).  The environment to write."""
     for k, v in INTEL_RUNTIME_ENV.items():
         env.setdefault(k, v)
     env.setdefault("MAYA_DS4_WATCHDOG_S", str(INTEL_DS4_WATCHDOG_S))
-    if len(gpu_ids) > 1:
+    if len(gpu_ids) > 1 or any(g != 0 for g in gpu_ids):
         env["MAYA_SYCL_MULTI_DEVICE"] = "1"
     else:
         env.pop("MAYA_SYCL_MULTI_DEVICE", None)
@@ -11251,7 +11251,11 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         tp = "1" if intel else (old_tp if gguf_tp and old_tp and gpus > 1 else "1")
     else:
         tp = "1" if intel else str(min(2, gpus))
+    gpu_ids = [int(g["index"]) for g in pc["gpus"]]
     args = ["--pack", str(pack), "--max-context", str(ctx), "--tp", tp]
+    if intel and (len(gpu_ids) > 1 or any(g != 0 for g in gpu_ids)):
+        # (SYCL ordinals are the engine's own: serve/server.py does not set CUDA_VISIBLE_DEVICES on Intel)
+        args += ["--gpus", ",".join(str(g) for g in gpu_ids)]
     if gpus <= 1 and "--threads" not in args[:-1]:
         args += ["--threads", "on"]
     # (--tp follows the GPUs chosen now: the config before's is kept only for the same GPUs - #436, two GPUs -> one

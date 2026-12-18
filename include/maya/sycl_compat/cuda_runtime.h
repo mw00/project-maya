@@ -460,15 +460,17 @@ inline cudaError_t cudaDeviceSynchronize() {
 inline cudaError_t cudaGetLastError() { return cudaSuccess; }   // (a failed launch throws: wait_and_throw reports it)
 inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
 inline const char* cudaGetErrorString(cudaError_t e) {
-    return e == cudaSuccess ? "no error" : e == cudaErrorMemoryAllocation ? "out of memory" : "error";
+    return e == cudaSuccess ? "no error" :
+           e == cudaErrorMemoryAllocation ? "out of memory" :
+           e == cudaErrorInvalidDevice ? "invalid device ordinal" : "error";
 }
 inline cudaError_t cudaGetDevice(int* d) {
     *d = maya::sycl_compat::multi_device() ? maya::sycl_compat::current_device() : 0;
     return cudaSuccess;
 }
 inline cudaError_t cudaSetDevice(int dev) {
-    if (!maya::sycl_compat::multi_device()) return cudaSuccess;   // (one device: nothing to switch)
     if (dev < 0 || dev >= maya::sycl_compat::device_count()) return cudaErrorInvalidDevice;
+    if (!maya::sycl_compat::multi_device()) return cudaSuccess;   // (one device: nothing to switch)
     maya::sycl_compat::current_device() = dev;
     return cudaSuccess;
 }
