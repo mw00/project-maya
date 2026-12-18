@@ -14069,6 +14069,25 @@ class cuda_backend final : public backend {
                                        w.gate, w.decay, w.beta};
             const int      glds[6]  = {ch, ch, ch, (int) GdpV_, (int) G_, (int) (G_ * R_)};
             fused_ok = launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, gmats, gys, glds, 6, st);
+            if (!fused_ok && launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, gmats, gys, glds, 4, st)) {
+                bool tail_ok = false;
+                if (T <= 8 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
+                    Bf16Proj6 pt{};
+                    pt.n_mats = 2;
+                    pt.W[0] = reinterpret_cast<const uint16_t *>(l.ssm_alpha.d);
+                    pt.W[1] = reinterpret_cast<const uint16_t *>(l.ssm_beta.d);
+                    pt.y[0] = w.decay; pt.y[1] = w.beta;
+                    pt.n_out[0] = (int) l.ssm_alpha.n_out; pt.n_out[1] = (int) l.ssm_beta.n_out;
+                    pt.y_stride[0] = (int) G_; pt.y_stride[1] = (int) (G_ * R_);
+                    pt.cum_out[0] = 0; pt.cum_out[1] = pt.n_out[0]; pt.cum_out[2] = pt.n_out[0] + pt.n_out[1];
+                    tail_ok = try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, T, st);
+                }
+                if (!tail_ok) {
+                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, false, st);
+                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, false, st);
+                }
+                fused_ok = true;
+            }
         }
         if (!fused_ok) {
             const bool rq = (T <= 8 || T > 8);
@@ -15928,6 +15947,38 @@ class cuda_backend final : public backend {
             fused_sp = try_launch_bf16_fused(w, p, w.x, (int) E_, (int) E_, T, st);
         }
         if (!fused_sp) {
+            const DevMat * smats[5] = {&l.wq, &l.wk, &l.wv, &l.idx_k, &l.idx_proj};
+            float *        sys[5]   = {w.qkv, w.k, w.v, w.idx_k_raw, w.idx_w};
+            const int      slds[5]  = {qdim, (int) D_, (int) Vd_, (int) Id_, (int) Ih_};
+            if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, smats, sys, slds, 5, st)) {
+                fused_sp = true;
+            } else if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, smats, sys, slds, 3, st)) {
+                launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, false, st);
+                launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, false, st);
+                fused_sp = true;
+            } else if (T <= 8 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+                       l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
+                launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, T, false, st);
+                Bf16Proj6 pt{};
+                pt.n_mats = 4;
+                pt.cum_out[0] = 0;
+                for (int i = 0; i < 4; ++i) {
+                    pt.W[i]        = reinterpret_cast<const uint16_t *>(smats[i + 1]->d);
+                    pt.y[i]        = sys[i + 1];
+                    pt.n_out[i]    = (int) smats[i + 1]->n_out;
+                    pt.y_stride[i] = slds[i + 1];
+                    pt.cum_out[i + 1] = pt.cum_out[i] + pt.n_out[i];
+                }
+                if (!try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, T, st)) {
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, false, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, false, st);
+                    launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, false, st);
+                    launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, false, st);
+                }
+                fused_sp = true;
+            }
+        }
+        if (!fused_sp) {
             launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, T, false, st);
             launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, true, st);
             launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, true, st);
@@ -16229,13 +16280,32 @@ class cuda_backend final : public backend {
                                    w.gate, w.decay, w.beta};
         const int      glds[6]  = {ch_loc, ch_loc, ch_loc, (int) sh.gdp_v, (int) sh.g_n, (int) (sh.g_n * R_)};
         if (!launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, gmats, gys, glds, 6, st)) {
-            const bool rq = (T <= 8 || T > 8);
-            launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch_loc, T, false, st);
-            launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, T, rq, st);
-            launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, T, rq, st);
-            launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, T, rq, st);
-            launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, T, rq, st);
-            launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), T, rq, st);
+            if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, gmats, gys, glds, 4, st)) {
+                bool tail_ok = false;
+                if (T <= 8 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
+                    Bf16Proj6 pt{};
+                    pt.n_mats = 2;
+                    pt.W[0] = reinterpret_cast<const uint16_t *>(l.ssm_alpha.d);
+                    pt.W[1] = reinterpret_cast<const uint16_t *>(l.ssm_beta.d);
+                    pt.y[0] = w.decay; pt.y[1] = w.beta;
+                    pt.n_out[0] = (int) l.ssm_alpha.n_out; pt.n_out[1] = (int) l.ssm_beta.n_out;
+                    pt.y_stride[0] = (int) sh.g_n; pt.y_stride[1] = (int) (sh.g_n * R_);
+                    pt.cum_out[0] = 0; pt.cum_out[1] = pt.n_out[0]; pt.cum_out[2] = pt.n_out[0] + pt.n_out[1];
+                    tail_ok = try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, T, st);
+                }
+                if (!tail_ok) {
+                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, T, false, st);
+                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), T, false, st);
+                }
+            } else {
+                const bool rq = (T <= 8 || T > 8);
+                launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch_loc, T, false, st);
+                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, T, rq, st);
+                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, T, rq, st);
+                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, T, rq, st);
+                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, T, rq, st);
+                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), T, rq, st);
+            }
         }
         const auto & vw = vw_gdp_[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
         if (K_ == 128 && Vh_ <= 64) {
