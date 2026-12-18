@@ -2083,8 +2083,27 @@ __global__ void wide_read_rmsnorm_kernel(const float * __restrict__ streams, con
 __global__ void wide_write_kernel(float * __restrict__ streams, const float * __restrict__ update,
                                   const float * __restrict__ ret, const float * __restrict__ wfac, int n_embd,
                                   int n_streams) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = (int) blockIdx.y;
+    if ((n_embd & 3) == 0) {
+        const int n4 = n_embd >> 2;
+        const int i4 = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+        if (i4 >= n4) { return; }
+        float4 *       st = reinterpret_cast<float4 *>(streams) + (size_t) t * (size_t) n_streams * (size_t) n4;
+        const float4   u  = reinterpret_cast<const float4 *>(update)[(size_t) t * (size_t) n4 + (size_t) i4];
+        for (int s = 0; s < n_streams; ++s) {
+            const size_t at = (size_t) s * (size_t) n4 + (size_t) i4;
+            const float  r  = ret[s];
+            const float  w  = wfac[s];
+            float4 cur = st[at];
+            cur.x = cur.x * r + u.x * w;
+            cur.y = cur.y * r + u.y * w;
+            cur.z = cur.z * r + u.z * w;
+            cur.w = cur.w * r + u.w * w;
+            st[at] = cur;
+        }
+        return;
+    }
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd) { return; }
     float *       st = streams + (size_t) t * n_streams * n_embd;
     const float * up = update + (size_t) t * n_embd;
@@ -9509,17 +9528,19 @@ class cuda_backend final : public backend {
             else if (s == "1" || s == "fp32" || s == "on" || s == "auto") { gdp_wy_mode_ = 1; }
         }
         gdp_wy_wave_ = kGdpWyWaveChunks;
+        gdp_wy_wave_ovr_ = -1;
         if (const char * wv_env = std::getenv("MAYA_NC_GDP_WY_WAVE")) {
             const int v = std::atoi(wv_env);
-            if (v >= 1 && v <= 64) { gdp_wy_wave_ = v; }
+            if (v >= 1 && v <= 64) { gdp_wy_wave_ = v; gdp_wy_wave_ovr_ = v; }
         }
 #if defined(MAYA_USE_SYCL)
         gdp_wy_t32_ = 1;
 #else
         gdp_wy_t32_ = 0;
 #endif
-        if (const int t32_env = env_flag("MAYA_NC_GDP_WY_T32"); t32_env >= 0) {
-            gdp_wy_t32_ = t32_env;
+        gdp_wy_t32_ovr_ = env_flag("MAYA_NC_GDP_WY_T32");
+        if (gdp_wy_t32_ovr_ >= 0) {
+            gdp_wy_t32_ = gdp_wy_t32_ovr_;
         }
         const int uma_cap_env = env_flag("MAYA_NC_UMA_CAP");
         const int uma_direct_env = env_flag("MAYA_NC_UMA_DIRECT");
@@ -13449,7 +13470,9 @@ class cuda_backend final : public backend {
     int      idx_batch_max_ = 1;
     int      gdp_wy_mode_ = 1;
     int      gdp_wy_wave_ = kGdpWyWaveChunks;
+    int      gdp_wy_wave_ovr_ = -1;
     int      gdp_wy_t32_  = 0;
+    int      gdp_wy_t32_ovr_ = -1;
     uint64_t ram_bytes_ = 0;
     uint64_t rp_bytes_ = 0;
     struct RegRegion {
@@ -14813,12 +14836,9 @@ class cuda_backend final : public backend {
     void launch_wide_write(Workspace & w, const float * ret, const float * wfac, const float * update, int T = 1,
                            cudaStream_t st = 0) {
         if (T <= 0) { return; }
-        wide_write_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, st>>>(
+        const int n_work = ((E_ & 3) == 0) ? (int) (E_ >> 2) : (int) E_;
+        wide_write_kernel<<<dim3((unsigned) grid_for(n_work, 256), (unsigned) T, 1), 256, 0, st>>>(
             w.streams, update, ret, wfac, (int) E_, (int) S_);
-        NCCK(cudaGetLastError());
-    }
-    void launch_clamped_relu2(float * v, int n, cudaStream_t st = 0) {
-        clamped_relu2_kernel<<<grid_for(n, 256), 256, 0, st>>>(v, n, 16.0f);
         NCCK(cudaGetLastError());
     }
 
@@ -14901,9 +14921,11 @@ class cuda_backend final : public backend {
 #else
             const bool   use_tc  = false;
 #endif
+            const int    dev_wv  = (gdp_wy_wave_ovr_ > 0) ? gdp_wy_wave_ovr_ : (w.integrated ? 4 : gdp_wy_wave_);
+            const bool   dev_t32 = (gdp_wy_t32_ovr_ >= 0) ? (gdp_wy_t32_ovr_ != 0) : (gdp_wy_t32_ != 0 || w.integrated);
             const size_t blk_fl  = use_tc ? kGdpWyTcBlkFloats : kGdpWyBlkFloats;
             const size_t max_w_e = (G_ > 0) ? (w.gdp_wy_elems / ((size_t) G_ * blk_fl)) : 0u;
-            const int    wave_ch = std::min<int>(nch_tot, std::min<int>(gdp_wy_wave_, (int) max_w_e));
+            const int    wave_ch = std::min<int>(nch_tot, std::min<int>(dev_wv, (int) max_w_e));
             const bool   can_wy  = (!save_vw && T >= 16 && gdp_wy_mode_ != 0 && w.gdp_wy != nullptr && wave_ch >= 1);
             if (can_wy) {
                 const int wave_t = wave_ch * kGdpWyCT;
@@ -14928,7 +14950,7 @@ class cuda_backend final : public backend {
                         gdp_wy_mat_fp32_kernel<<<dim3((unsigned) nch, (unsigned) G_, 1u), 256, 0, st>>>(
                             conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) G_, (int) Vh_, Tw);
                         NCCK(cudaGetLastError());
-                        if (gdp_wy_t32_ && Vh_ == 64) {
+                        if (dev_t32 && Vh_ == 64) {
                             gdp_wy_state_fp32_t32_kernel<<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 32), 1u), 256, 0, st>>>(
                                 w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
                         } else {
@@ -15401,12 +15423,12 @@ class cuda_backend final : public backend {
         }
     }
 
-    void run_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st = 0) {
+    void run_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st = 0, bool combine_add = true) {
         if (l.has_helper) {
             const int slot = exch_slot_;
             exch_slot_ ^= 1;
             dispatch_moe_router_and_helper(l, w, T, slot, st);
-            finish_helper_moe(l, w, T, slot, st);
+            finish_helper_moe(l, w, T, slot, st, combine_add);
             return;
         }
         launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
@@ -16460,8 +16482,10 @@ class cuda_backend final : public backend {
         if (!shexp_done) {
             launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
         }
-        add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
-        NCCK(cudaGetLastError());
+        if (combine_add) {
+            add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
+            NCCK(cudaGetLastError());
+        }
     }
 
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
@@ -16752,7 +16776,15 @@ class cuda_backend final : public backend {
                     return;
                 }
             } else {
-                run_moe(l, w, T, st);
+                const bool fuse_ww = ((E_ & 3) == 0);
+                run_moe(l, w, T, st, !fuse_ww);
+                if (fuse_ww) {
+                    const int e4 = (int) (E_ >> 2);
+                    wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, st>>>(
+                        w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
+                    NCCK(cudaGetLastError());
+                    return;
+                }
             }
             launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, T, st);
         }
@@ -16951,9 +16983,11 @@ class cuda_backend final : public backend {
 #else
             const bool   use_tc  = false;
 #endif
+            const int    dev_wv  = (gdp_wy_wave_ovr_ > 0) ? gdp_wy_wave_ovr_ : (w.integrated ? 4 : gdp_wy_wave_);
+            const bool   dev_t32 = (gdp_wy_t32_ovr_ >= 0) ? (gdp_wy_t32_ovr_ != 0) : (gdp_wy_t32_ != 0 || w.integrated);
             const size_t blk_fl  = use_tc ? kGdpWyTcBlkFloats : kGdpWyBlkFloats;
             const size_t max_w_e = (sh.g_n > 0) ? (w.gdp_wy_elems / ((size_t) sh.g_n * blk_fl)) : 0u;
-            const int    wave_ch = std::min<int>(nch_tot, std::min<int>(gdp_wy_wave_, (int) max_w_e));
+            const int    wave_ch = std::min<int>(nch_tot, std::min<int>(dev_wv, (int) max_w_e));
             const bool   can_wy  = (!save_vw && T >= 16 && gdp_wy_mode_ != 0 && w.gdp_wy != nullptr && wave_ch >= 1);
             if (can_wy) {
                 const int wave_t = wave_ch * kGdpWyCT;
@@ -16978,7 +17012,7 @@ class cuda_backend final : public backend {
                         gdp_wy_mat_fp32_kernel<<<dim3((unsigned) nch, (unsigned) sh.g_n, 1u), 256, 0, st>>>(
                             conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) sh.g_n, (int) Vh_, Tw);
                         NCCK(cudaGetLastError());
-                        if (gdp_wy_t32_ && Vh_ == 64) {
+                        if (dev_t32 && Vh_ == 64) {
                             gdp_wy_state_fp32_t32_kernel<<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 32), 1u), 256, 0, st>>>(
                                 w.gdp_wy, gs.s, o_w, (int) sh.g_n, (int) Vh_, Tw);
                         } else {
@@ -18415,6 +18449,22 @@ class cuda_backend final : public backend {
                                          cudaMemcpyHostToDevice, st0));
                     embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
                         d.ws.x, d.ws.streams, (int) E_, (int) S_);
+                } else if (!token_embd_on_host_ && T >= 16 && d.ws.d_tokens != nullptr &&
+                           (token_embd_.type == T_Q8_0 || token_embd_.type == T_BF16 || token_embd_.type == T_F32)) {
+                    NCCK(cudaMemcpyAsync(d.ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, st0));
+                    if (token_embd_.type == T_Q8_0) {
+                        embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                            token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_BF16) {
+                        embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                            reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                            d.ws.streams, (int) E_, (int) S_);
+                    } else {
+                        embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                            reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                            d.ws.streams, (int) E_, (int) S_);
+                    }
                 } else {
                     for (int t = 0; t < T; ++t) {
                         float * dst = d.ws.streams + (size_t) t * S_ * E_;
