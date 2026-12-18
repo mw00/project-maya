@@ -14233,7 +14233,20 @@ class cuda_backend final : public backend {
                      (devs_[i].arch.empty() ? std::string("hip") : devs_[i].arch) + ", " +
                      (devs_[i].integrated ? "iGPU" : "dGPU") + "]";
 #else
-            const uint64_t reserve = opt.vram_reserve;
+            uint64_t reserve = opt.vram_reserve;
+#if defined(MAYA_USE_SYCL) && !defined(_WIN32)
+            // WSL2 GPU-PV (/dev/dxg) cannot query WDDM live free VRAM (sysman free_memory == 0), so
+            // global_mem_size includes ~1 GiB used by the Windows host desktop/driver. Keep ~1.37 GiB
+            // headroom unless the caller passed --reserve-gb so dense weights never spill over PCIe.
+            if (!opt.vram_reserve_set && !devs_[i].integrated && ::maya::sycl_compat::nc::is_wsl_gpupv()) {
+                uint64_t wsl_res = 1400ull << 20;
+                if (const char * ev = std::getenv("MAYA_NC_SYCL_WSL_RESERVE_MB")) {
+                    const long long mb = std::atoll(ev);
+                    if (mb >= 0) { wsl_res = (uint64_t) mb << 20; }
+                }
+                if (wsl_res > reserve) { reserve = wsl_res; }
+            }
+#endif
             devs_[i].budget = devs_[i].free_bytes > reserve ? devs_[i].free_bytes - reserve : 0;
             if (devs_[i].integrated) {
                 const uint64_t head_b = uma_headroom_bytes(ram_total, uma_headroom_ovr);
@@ -16157,6 +16170,22 @@ class cuda_backend final : public backend {
                 env_flag("MAYA_NC_SYCL_COPY_RAM") != 1 && mmap_exp_env != 0) {
                 ram_budget = 0;
             }
+#elif defined(MAYA_USE_SYCL) && !defined(_WIN32)
+            // On Linux/WSL2 SYCL, plain_ram_alloc is unpinned anonymous RAM (zero TTM/WDDM pin cap).
+            // When 5 GiB OS headroom is enough to hold all off-VRAM experts in RAM (e.g. 56 GiB WSL2
+            // with Maya-L's ~45.2 GiB incl. MTP), lift the 20% reserve cap so 0 experts spill to SSD.
+            // When a model still needs SSD Tier-2 (e.g. 31 GiB WSL2), keep the classic 20% reserve so
+            // Linux page cache keeps hot Tier-2 experts warm during long decode.
+            if (use_vram_stage_ && opt.ram_gb < 0 && exp_ram_pct < 0 && mmap_exp_env != 1 &&
+                ram_avail != ~uint64_t{0} && ram_avail > (5ull << 30)) {
+                const uint64_t linux_budget = ram_avail - (5ull << 30);
+                uint64_t vram_total_cap = 0;
+                for (uint64_t vr : vram_exp_rem) { vram_total_cap += vr; }
+                const uint64_t off_vram_need = total_exp_bytes > vram_total_cap ? (total_exp_bytes - vram_total_cap) : 0ull;
+                if (linux_budget >= off_vram_need && linux_budget > ram_budget) {
+                    ram_budget = linux_budget;
+                }
+            }
 #endif
             uint64_t ram_exp_rem = ram_budget;
 
@@ -16778,7 +16807,7 @@ class cuda_backend final : public backend {
                     allocs_.emplace_back((int) di_idx, reinterpret_cast<uint8_t *>(d.d_wave_pairs[b]));
                     allocs_.emplace_back((int) di_idx, reinterpret_cast<uint8_t *>(d.d_wave_nuniq[b]));
 #if !defined(_WIN32)
-                    if (any_ssd && d.dev_stage_up_stride > 0 && d.dev_stage_dn_stride > 0) {
+                    if (d.dev_stage_up_stride > 0 && d.dev_stage_dn_stride > 0) {
                         const size_t t2_ub = (size_t) d.stage_bank_slots * (size_t) d.dev_stage_up_stride;
                         const size_t t2_db = (size_t) d.stage_bank_slots * (size_t) d.dev_stage_dn_stride;
                         if (cudaMallocHost(&d.h_tier2_up[b], t2_ub) == cudaSuccess &&
@@ -17126,7 +17155,7 @@ class cuda_backend final : public backend {
             w.w16_cap = (size_t) 8u << 20;  // 16 MiB FP16 strip buffer for prefill GEMM
             NCCK(cudaMalloc(&w.w16, w.w16_cap * sizeof(__half)));
             w.sycl_xmx_ok = nc_sycl::xmx_moe_supported(::maya::sycl_compat::queue_of(nullptr));
-            w.sycl_has_onemkl = (::maya::sycl_compat::nc::gemm_product_line().find("oneMKL") != std::string::npos);
+            w.sycl_has_onemkl = ::maya::sycl_compat::nc::onemkl_active();
 #endif
         }
         if (tp_) {
@@ -18758,7 +18787,7 @@ class cuda_backend final : public backend {
             return;
         }
         if (!stage_pool_) {
-            stage_pool_.reset(new nc::thread_pool(8, {}, 50, /*caller_helps=*/true));
+            stage_pool_.reset(new nc::thread_pool(8, {}, 50, /*caller_helps=*/false));
         }
         std::atomic<size_t> next_i{0};
         stage_pool_->parallel_for((int64_t) std::min<size_t>(n, 8u), [&](int64_t, int64_t) {
@@ -21678,6 +21707,28 @@ class cuda_backend final : public backend {
         // Enqueue shared expert on st BEFORE syncing pack so mixer + shared expert run while CPU executes!
         launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st, /*relu2=*/true);
         launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) Fx_, w.ffn_out, (int) E_, T, false, st);
+#if defined(MAYA_USE_SYCL)
+        // On SYCL T==1 with an expert VRAM owner table, pre-enqueue VRAM experts on st BEFORE waiting on
+        // ev_pack: zero 4x H2D metadata copies, uses 8 KiB SLM 2x-unrolled T1 kernels, and overlaps VRAM
+        // experts seamlessly behind CPU MoE execution.
+        static const int ov_t1_pre_env = env_flag("MAYA_NC_SYCL_FP32_MOE");
+        const bool vram_t1_pre = (T == 1) && (ov_t1_pre_env != 0) &&
+                                 (l.up_table_d != nullptr) && (l.dn_table_d != nullptr) &&
+                                 (l.ffn_up_exps.type == T_MXFP4) && (l.ffn_down_exps.type == T_MXFP4) &&
+                                 ((L_ % 32) == 0) && ((Fx_ % 32) == 0);
+        if (vram_t1_pre) {
+            sycl::queue & sq = ::maya::sycl_compat::queue_of(st);
+            nc_sycl::launch_fp32_moe_up_t1(sq, l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride,
+                (int) L_, (int) Fx_, w.ov_rids, (int) k_, w.ov_latent, w.exp_up);
+            nc_sycl::launch_fp32_moe_down_t1(sq, l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride,
+                (int) Fx_, (int) L_, w.ov_rids, w.ov_rwts, (int) k_, w.exp_up, w.buf_a);
+            moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), 1u, 1u), 256, 0, st>>>(
+                w.buf_a, w.routed, (int) L_, (int) k_, w.ov_rids, l.up_table_d);
+            NCCK(cudaGetLastError());
+        }
+#else
+        constexpr bool vram_t1_pre = false;
+#endif
         const int32_t * rids_h = h_moe_ids_;
         const float   * rwts_h = h_moe_wts_;
         const float   * lat_h  = h_moe_lat_;
@@ -21841,7 +21892,7 @@ class cuda_backend final : public backend {
         }
 
         // Enqueue VRAM-resident experts on st BEFORE running CPU experts so both execute in parallel!
-        if (n_gpu_u > 0) {
+        if (!vram_t1_pre && n_gpu_u > 0) {
             if (!l.up_table_d) {
                 NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
             }
@@ -21949,7 +22000,7 @@ class cuda_backend final : public backend {
             NCCK(cudaGetLastError());
             NCCK(cudaEventRecord(d.ev_h2d_done, st));
             last_moe_di_ = l.di;
-        } else if (n_gpu_u == 0) {
+        } else if (!vram_t1_pre && n_gpu_u == 0) {
             NCCK(cudaMemsetAsync(w.routed, 0, (size_t) T * (size_t) L_ * sizeof(float), st));
         }
 
@@ -22884,12 +22935,16 @@ class cuda_backend final : public backend {
                     static const int t2_pread_env = env_flag("MAYA_NC_SYCL_T2_PREAD");
                     const bool use_t2_pread = (t2_pread_env != 0) && (l.up_df != nullptr) && l.up_df->is_open() &&
                                               (l.dn_df != nullptr) && l.dn_df->is_open();
+                    static const int pin_stage_env = env_flag("MAYA_NC_SYCL_PIN_STAGE");
+                    const bool use_pin_stage = (pin_stage_env != 0) &&
+                                               (d.h_tier2_up[0] != nullptr) && (d.h_tier2_dn[0] != nullptr) &&
+                                               (d.h_tier2_up[1] != nullptr) && (d.h_tier2_dn[1] != nullptr);
 #else
                     static const int win_pf_env = env_flag("MAYA_NC_SYCL_WIN_PREFETCH");
                     const bool use_win_pf = (win_pf_env != 0);
 #endif
                     bool promo_flushed = promoted.empty();
-                    auto run_wave = [&](const int32_t * wave_eids, int w_u, bool stage_from_host) {
+                    auto run_wave = [&](const int32_t * wave_eids, int w_u, bool stage_from_host, bool pre_staged = false) {
                         if (w_u <= 0) { return; }
                         const int bank = acquire_bank();
                         if (!promo_flushed) {
@@ -22902,7 +22957,7 @@ class cuda_backend final : public backend {
                         uint8_t * d_dn_base = d.dev_stage_dn_d + (size_t) bank * (size_t) d.stage_bank_slots * d.dev_stage_dn_stride;
                         if (stage_from_host) {
 #if !defined(_WIN32)
-                            if (use_t2_pread && d.h_tier2_up[bank] && d.h_tier2_dn[bank]) {
+                            if (!pre_staged && use_t2_pread && d.h_tier2_up[bank] && d.h_tier2_dn[bank]) {
                                 std::vector<tiers::SsdCopyJob> t2_jobs;
                                 t2_jobs.reserve((size_t) w_u * 2u);
                                 for (int si = 0; si < w_u; ++si) {
@@ -22923,23 +22978,47 @@ class cuda_backend final : public backend {
                                 std::memcpy(d.h_up_tbl_pin[bank], l.up_ptrs_h.data(), tbytes);
                                 std::memcpy(d.h_dn_tbl_pin[bank], l.dn_ptrs_h.data(), tbytes);
                             }
-                            for (int si = 0; si < w_u; ++si) {
-                                const int32_t eid = wave_eids[si];
-                                uint8_t * dst_up = d_up_base + (size_t) si * d.dev_stage_up_stride;
-                                uint8_t * dst_dn = d_dn_base + (size_t) si * d.dev_stage_dn_stride;
-                                const uint8_t * src_up = l.backing_up_h[(size_t) eid];
-                                const uint8_t * src_dn = l.backing_dn_h[(size_t) eid];
 #if !defined(_WIN32)
-                                if (use_t2_pread && d.h_tier2_up[bank] && d.h_tier2_dn[bank] && l.exp_tier[(size_t) eid] == 2) {
-                                    src_up = d.h_tier2_up[bank] + (size_t) si * d.dev_stage_up_stride;
-                                    src_dn = d.h_tier2_dn[bank] + (size_t) si * d.dev_stage_dn_stride;
-                                }
+                            const bool coalesce_pin = pre_staged && d.h_tier2_up[bank] && d.h_tier2_dn[bank] &&
+                                                      (l.up_stride == d.dev_stage_up_stride) &&
+                                                      (l.dn_stride == d.dev_stage_dn_stride);
+#else
+                            const bool coalesce_pin = false;
 #endif
-                                NCCK(cudaMemcpyAsync(dst_up, src_up, l.up_stride, cudaMemcpyHostToDevice, copy_st));
-                                NCCK(cudaMemcpyAsync(dst_dn, src_dn, l.dn_stride, cudaMemcpyHostToDevice, copy_st));
+                            if (coalesce_pin) {
+                                NCCK(cudaMemcpyAsync(d_up_base, d.h_tier2_up[bank],
+                                                     (size_t) w_u * (size_t) d.dev_stage_up_stride,
+                                                     cudaMemcpyHostToDevice, copy_st));
+                                NCCK(cudaMemcpyAsync(d_dn_base, d.h_tier2_dn[bank],
+                                                     (size_t) w_u * (size_t) d.dev_stage_dn_stride,
+                                                     cudaMemcpyHostToDevice, copy_st));
                                 if (!use_any_xmx) {
-                                    d.h_up_tbl_pin[bank][(size_t) eid] = dst_up;
-                                    d.h_dn_tbl_pin[bank][(size_t) eid] = dst_dn;
+                                    for (int si = 0; si < w_u; ++si) {
+                                        const int32_t eid = wave_eids[si];
+                                        d.h_up_tbl_pin[bank][(size_t) eid] = d_up_base + (size_t) si * d.dev_stage_up_stride;
+                                        d.h_dn_tbl_pin[bank][(size_t) eid] = d_dn_base + (size_t) si * d.dev_stage_dn_stride;
+                                    }
+                                }
+                            } else {
+                                for (int si = 0; si < w_u; ++si) {
+                                    const int32_t eid = wave_eids[si];
+                                    uint8_t * dst_up = d_up_base + (size_t) si * d.dev_stage_up_stride;
+                                    uint8_t * dst_dn = d_dn_base + (size_t) si * d.dev_stage_dn_stride;
+                                    const uint8_t * src_up = l.backing_up_h[(size_t) eid];
+                                    const uint8_t * src_dn = l.backing_dn_h[(size_t) eid];
+#if !defined(_WIN32)
+                                    if (d.h_tier2_up[bank] && d.h_tier2_dn[bank] &&
+                                        (pre_staged || (use_t2_pread && l.exp_tier[(size_t) eid] == 2))) {
+                                        src_up = d.h_tier2_up[bank] + (size_t) si * d.dev_stage_up_stride;
+                                        src_dn = d.h_tier2_dn[bank] + (size_t) si * d.dev_stage_dn_stride;
+                                    }
+#endif
+                                    NCCK(cudaMemcpyAsync(dst_up, src_up, l.up_stride, cudaMemcpyHostToDevice, copy_st));
+                                    NCCK(cudaMemcpyAsync(dst_dn, src_dn, l.dn_stride, cudaMemcpyHostToDevice, copy_st));
+                                    if (!use_any_xmx) {
+                                        d.h_up_tbl_pin[bank][(size_t) eid] = dst_up;
+                                        d.h_dn_tbl_pin[bank][(size_t) eid] = dst_dn;
+                                    }
                                 }
                             }
                             if (!use_any_xmx) {
@@ -23151,6 +23230,72 @@ class cuda_backend final : public backend {
                         }
 #endif
                         size_t off = 0;
+#if !defined(_WIN32)
+                        if (stage_from_host && use_pin_stage && !eids.empty()) {
+                            if (!stage_pool_) {
+                                stage_pool_.reset(new nc::thread_pool(8, {}, 50, /*caller_helps=*/false));
+                            }
+                            std::vector<tiers::SsdCopyJob> pf_jobs;
+                            std::function<void(int64_t, int64_t)> pf_fn = [&](int64_t i0, int64_t i1) {
+                                for (int64_t i = i0; i < i1; ++i) {
+                                    const tiers::SsdCopyJob & j = pf_jobs[(size_t) i];
+                                    if (!j.dst || j.nbytes == 0) { continue; }
+                                    if (j.df && j.df->is_open() && j.df->read_at(j.dst, j.nbytes, j.file_off)) {
+                                        continue;
+                                    }
+                                    if (j.mmap_src) {
+                                        std::memcpy(j.dst, j.mmap_src, j.nbytes);
+                                    }
+                                }
+                            };
+                            bool pf_active = false;
+                            struct PfGuard {
+                                nc::thread_pool * pool;
+                                bool & active;
+                                ~PfGuard() { if (active && pool) { pool->wait(); active = false; } }
+                            } pf_guard{stage_pool_.get(), pf_active};
+                            auto start_prefetch = [&](int bank, size_t start, int cnt) {
+                                if (cnt <= 0) { return; }
+                                if (d.stage_copy_busy[bank]) {
+                                    NCCK(cudaEventSynchronize(d.ev_copy_done[bank]));
+                                    d.stage_copy_busy[bank] = false;
+                                }
+                                pf_jobs.clear();
+                                pf_jobs.reserve((size_t) cnt * 2u);
+                                for (int si = 0; si < cnt; ++si) {
+                                    const int32_t eid = eids[start + (size_t) si];
+                                    const bool use_df = use_t2_pread && (l.exp_tier[(size_t) eid] == 2);
+                                    pf_jobs.push_back({d.h_tier2_up[bank] + (size_t) si * d.dev_stage_up_stride,
+                                                       l.backing_up_h[(size_t) eid],
+                                                       use_df ? l.up_df : nullptr,
+                                                       use_df ? (l.up_file_off + (uint64_t) eid * l.up_stride) : 0ull,
+                                                       (size_t) l.up_stride});
+                                    pf_jobs.push_back({d.h_tier2_dn[bank] + (size_t) si * d.dev_stage_dn_stride,
+                                                       l.backing_dn_h[(size_t) eid],
+                                                       use_df ? l.dn_df : nullptr,
+                                                       use_df ? (l.dn_file_off + (uint64_t) eid * l.dn_stride) : 0ull,
+                                                       (size_t) l.dn_stride});
+                                }
+                                stage_pool_->start((int64_t) pf_jobs.size(), pf_fn, /*min_chunk=*/0);
+                                pf_active = true;
+                            };
+                            start_prefetch(d.stage_cur_bank, 0, next_wave_cnt(0));
+                            while (off < eids.size()) {
+                                const int cnt = next_wave_cnt(off);
+                                if (pf_active) {
+                                    stage_pool_->help();
+                                    stage_pool_->wait();
+                                    pf_active = false;
+                                }
+                                run_wave(eids.data() + off, cnt, true, /*pre_staged=*/true);
+                                off += (size_t) cnt;
+                                if (off < eids.size()) {
+                                    start_prefetch(d.stage_cur_bank, off, next_wave_cnt(off));
+                                }
+                            }
+                            return;
+                        }
+#endif
                         while (off < eids.size()) {
                             const int cnt = next_wave_cnt(off);
 #if defined(_WIN32)

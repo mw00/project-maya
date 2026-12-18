@@ -66,7 +66,11 @@ inline void* plain_ram_alloc(size_t bytes) {
 #if defined(_WIN32)
     return _aligned_malloc(n, 4096);
 #else
-    return std::aligned_alloc(4096, n);
+    void* p = std::aligned_alloc(4096, n);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (p && n >= (2ull << 20)) { (void) ::madvise(p, n, MADV_HUGEPAGE); }
+#endif
+    return p;
 #endif
 }
 
@@ -104,6 +108,22 @@ inline void drop_clean_pages(const void* src, size_t bytes) {
 // Report which GEMM product path (oneMKL vs compat kernels) is active.
 inline const std::string& gemm_product_line() {
     return ::maya::sycl_compat::product_path().line;
+}
+
+// True only when oneMKL SYCL BLAS actually loaded (forms == 8), never on "oneMKL not found" fallback text.
+inline bool onemkl_active() {
+    return ::maya::sycl_compat::product_path().forms == 8;
+}
+
+// True on Linux under WSL2 GPU-PV (/dev/dxg), where Level Zero sysman free_memory is unavailable and WDDM
+// shares physical GDDR6 with the Windows host desktop/driver.
+inline bool is_wsl_gpupv() {
+#if defined(__linux__)
+    static const bool wsl = (::access("/dev/dxg", F_OK) == 0);
+    return wsl;
+#else
+    return false;
+#endif
 }
 
 }  // namespace maya::sycl_compat::nc

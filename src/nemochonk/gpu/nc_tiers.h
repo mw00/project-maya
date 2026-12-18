@@ -171,9 +171,16 @@ class DirectFile {
         if ((offset % a) == 0 && (reinterpret_cast<uintptr_t>(out) % a) == 0 && n >= a) {
             const size_t body = n - (n % a);
             const int64_t r = direct_pread(out, body, offset, true);
-            if (r < 0) { return buffered_read(out, n, offset); }
-            done = (size_t) r;
-            if (done < body) { return false; }
+            if (r == -2) {
+                // EFAULT on caller-supplied USM/device-mapped host memory: keep O_DIRECT via aligned
+                // anonymous bounce buffer below instead of polluting the OS page cache via buffered_read.
+                done = 0;
+            } else if (r < 0) {
+                return buffered_read(out, n, offset);
+            } else {
+                done = (size_t) r;
+                if (done < body) { return false; }
+            }
         }
         static thread_local AlignedBounce tl_bounce;
         const size_t cap = std::max<size_t>(a, 2u << 20);

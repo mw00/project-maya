@@ -34,15 +34,13 @@ nc_lptr(T * p) {
     return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p);
 }
 
-// Bit-identical to nc_gpu_backend.cu::nc_e2m1_x2 and nc_e8m0_half.
+// Bit-identical to nc_gpu_backend.cu::nc_e2m1_x2 and nc_e8m0_half (branchless LUT).
 inline float nc_sycl_e2m1_x2(int code) {
-    const int m = code & 7;
-    if (m == 0) { return 0.0f; }
-    const uint32_t sign = (uint32_t) (code & 8) << 28;
-    if (m == 1) { return sycl::bit_cast<float>(sign | 0x3f800000u); }
-    const uint32_t exp  = (uint32_t) ((m >> 1) + 127) << 23;
-    const uint32_t mant = (uint32_t) (m & 1) << 22;
-    return sycl::bit_cast<float>(sign | exp | mant);
+    static constexpr float kLut[16] = {
+         0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
+         0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
+    };
+    return kLut[code & 15];
 }
 
 inline float nc_sycl_e8m0_half(uint8_t c) {
@@ -1151,56 +1149,27 @@ void launch_fp32_moe_up_t1(sycl::queue & q,
                 if (row >= n_out) { return; }
 
                 const uint8_t * r = exp_base + (size_t) row * (size_t) nb * 17u;
-                float acc0 = 0.0f, acc1 = 0.0f;
-                int b = 0;
+                float acc = 0.0f;
                 if (use_slm) {
-                    for (; b + 1 < nb; b += 2) {
-                        const uint8_t * blk0 = r + (size_t) b * 17u;
-                        const uint8_t * blk1 = blk0 + 17u;
-                        const float   d0 = nc_sycl_e8m0_half(blk0[0]);
-                        const float   d1 = nc_sycl_e8m0_half(blk1[0]);
-                        const uint8_t v0 = blk0[1 + ln];
-                        const uint8_t v1 = blk1[1 + ln];
-                        const int base0 = b * 32 + ln;
-                        const int base1 = base0 + 32;
-                        acc0 += d0 * (nc_sycl_e2m1_x2(v0 & 15) * sx[base0] +
-                                      nc_sycl_e2m1_x2(v0 >> 4) * sx[base0 + 16]);
-                        acc1 += d1 * (nc_sycl_e2m1_x2(v1 & 15) * sx[base1] +
-                                      nc_sycl_e2m1_x2(v1 >> 4) * sx[base1 + 16]);
-                    }
-                    for (; b < nb; ++b) {
+                    for (int b = 0; b < nb; ++b) {
                         const uint8_t * blk = r + (size_t) b * 17u;
                         const float   d = nc_sycl_e8m0_half(blk[0]);
                         const uint8_t v = blk[1 + ln];
                         const int base = b * 32 + ln;
-                        acc0 += d * (nc_sycl_e2m1_x2(v & 15) * sx[base] +
-                                     nc_sycl_e2m1_x2(v >> 4) * sx[base + 16]);
+                        acc += (d * nc_sycl_e2m1_x2(v & 15)) * sx[base] +
+                               (d * nc_sycl_e2m1_x2(v >> 4)) * sx[base + 16];
                     }
                 } else {
-                    for (; b + 1 < nb; b += 2) {
-                        const uint8_t * blk0 = r + (size_t) b * 17u;
-                        const uint8_t * blk1 = blk0 + 17u;
-                        const float   d0 = nc_sycl_e8m0_half(blk0[0]);
-                        const float   d1 = nc_sycl_e8m0_half(blk1[0]);
-                        const uint8_t v0 = blk0[1 + ln];
-                        const uint8_t v1 = blk1[1 + ln];
-                        const int base0 = b * 32 + ln;
-                        const int base1 = base0 + 32;
-                        acc0 += d0 * (nc_sycl_e2m1_x2(v0 & 15) * x_d[base0] +
-                                      nc_sycl_e2m1_x2(v0 >> 4) * x_d[base0 + 16]);
-                        acc1 += d1 * (nc_sycl_e2m1_x2(v1 & 15) * x_d[base1] +
-                                      nc_sycl_e2m1_x2(v1 >> 4) * x_d[base1 + 16]);
-                    }
-                    for (; b < nb; ++b) {
+                    for (int b = 0; b < nb; ++b) {
                         const uint8_t * blk = r + (size_t) b * 17u;
                         const float   d = nc_sycl_e8m0_half(blk[0]);
                         const uint8_t v = blk[1 + ln];
                         const int base = b * 32 + ln;
-                        acc0 += d * (nc_sycl_e2m1_x2(v & 15) * x_d[base] +
-                                     nc_sycl_e2m1_x2(v >> 4) * x_d[base + 16]);
+                        acc += (d * nc_sycl_e2m1_x2(v & 15)) * x_d[base] +
+                               (d * nc_sycl_e2m1_x2(v >> 4)) * x_d[base + 16];
                     }
                 }
-                const float sum = sycl::reduce_over_group(sg, acc0 + acc1, sycl::plus<float>());
+                const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
                 if (ln == 0) {
                     y_d[(size_t) slot * (size_t) n_out + (size_t) row] = nc_sycl_clamped_relu2(sum);
                 }
@@ -1245,56 +1214,27 @@ void launch_fp32_moe_down_t1(sycl::queue & q,
 
                 const float wt = wts_d[slot];
                 const uint8_t * r = exp_base + (size_t) row * (size_t) nb * 17u;
-                float acc0 = 0.0f, acc1 = 0.0f;
-                int b = 0;
+                float acc = 0.0f;
                 if (use_slm) {
-                    for (; b + 1 < nb; b += 2) {
-                        const uint8_t * blk0 = r + (size_t) b * 17u;
-                        const uint8_t * blk1 = blk0 + 17u;
-                        const float   d0 = nc_sycl_e8m0_half(blk0[0]);
-                        const float   d1 = nc_sycl_e8m0_half(blk1[0]);
-                        const uint8_t v0 = blk0[1 + ln];
-                        const uint8_t v1 = blk1[1 + ln];
-                        const int base0 = b * 32 + ln;
-                        const int base1 = base0 + 32;
-                        acc0 += d0 * (nc_sycl_e2m1_x2(v0 & 15) * sx[base0] +
-                                      nc_sycl_e2m1_x2(v0 >> 4) * sx[base0 + 16]);
-                        acc1 += d1 * (nc_sycl_e2m1_x2(v1 & 15) * sx[base1] +
-                                      nc_sycl_e2m1_x2(v1 >> 4) * sx[base1 + 16]);
-                    }
-                    for (; b < nb; ++b) {
+                    for (int b = 0; b < nb; ++b) {
                         const uint8_t * blk = r + (size_t) b * 17u;
                         const float   d = nc_sycl_e8m0_half(blk[0]);
                         const uint8_t v = blk[1 + ln];
                         const int base = b * 32 + ln;
-                        acc0 += d * (nc_sycl_e2m1_x2(v & 15) * sx[base] +
-                                     nc_sycl_e2m1_x2(v >> 4) * sx[base + 16]);
+                        acc += (d * nc_sycl_e2m1_x2(v & 15)) * sx[base] +
+                               (d * nc_sycl_e2m1_x2(v >> 4)) * sx[base + 16];
                     }
                 } else {
-                    for (; b + 1 < nb; b += 2) {
-                        const uint8_t * blk0 = r + (size_t) b * 17u;
-                        const uint8_t * blk1 = blk0 + 17u;
-                        const float   d0 = nc_sycl_e8m0_half(blk0[0]);
-                        const float   d1 = nc_sycl_e8m0_half(blk1[0]);
-                        const uint8_t v0 = blk0[1 + ln];
-                        const uint8_t v1 = blk1[1 + ln];
-                        const int base0 = b * 32 + ln;
-                        const int base1 = base0 + 32;
-                        acc0 += d0 * (nc_sycl_e2m1_x2(v0 & 15) * x_slot[base0] +
-                                      nc_sycl_e2m1_x2(v0 >> 4) * x_slot[base0 + 16]);
-                        acc1 += d1 * (nc_sycl_e2m1_x2(v1 & 15) * x_slot[base1] +
-                                      nc_sycl_e2m1_x2(v1 >> 4) * x_slot[base1 + 16]);
-                    }
-                    for (; b < nb; ++b) {
+                    for (int b = 0; b < nb; ++b) {
                         const uint8_t * blk = r + (size_t) b * 17u;
                         const float   d = nc_sycl_e8m0_half(blk[0]);
                         const uint8_t v = blk[1 + ln];
                         const int base = b * 32 + ln;
-                        acc0 += d * (nc_sycl_e2m1_x2(v & 15) * x_slot[base] +
-                                     nc_sycl_e2m1_x2(v >> 4) * x_slot[base + 16]);
+                        acc += (d * nc_sycl_e2m1_x2(v & 15)) * x_slot[base] +
+                               (d * nc_sycl_e2m1_x2(v >> 4)) * x_slot[base + 16];
                     }
                 }
-                const float sum = sycl::reduce_over_group(sg, acc0 + acc1, sycl::plus<float>());
+                const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
                 if (ln == 0) {
                     slot_out_d[(size_t) slot * (size_t) n_out + (size_t) row] = sum * wt;
                 }
