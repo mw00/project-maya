@@ -14674,6 +14674,7 @@ struct DevCtx {
     cudaEvent_t  ev_stage_done[kStageBanks] = {nullptr, nullptr};
     cudaEvent_t  ev_stage_start = nullptr;
     cudaEvent_t  ev_stage_end = nullptr;
+    cudaEvent_t  ev_pack_t = nullptr;
     bool         stage_ready = false;
     double       pcie_gbps = 0.0;
 };
@@ -16915,7 +16916,8 @@ class cuda_backend final : public backend {
                     if (dev_exp_total[d] <= vram_exp_rem[d]) { continue; }
                     const uint64_t cur_m = (d == 0) ? ws_margin_0 : ws_margin_n;
                     uint64_t want_m = cur_m;
-                    if (devs_[d].free_bytes >= (14ull << 30))      { want_m = (1280ull << 20) + vw_max_bytes; }
+                    if (devs_[d].free_bytes >= (20ull << 30))      { want_m = (2048ull << 20) + vw_max_bytes; }
+                    else if (devs_[d].free_bytes >= (14ull << 30)) { want_m = (1280ull << 20) + vw_max_bytes; }
                     else if (devs_[d].free_bytes >= (10ull << 30)) { want_m = (768ull << 20)  + vw_max_bytes; }
                     else if (devs_[d].free_bytes >= (7ull << 30))  { want_m = (448ull << 20)  + vw_max_bytes; }
                     if (want_m > cur_m) {
@@ -17441,6 +17443,7 @@ class cuda_backend final : public backend {
                 : 0u;
             const size_t ded_fl   = (size_t) bm * (size_t) (S_ + 4u + (S_ < 2u ? 1u : 0u)) * (size_t) E_ +
                                     x16_fl + dma_fl + dma_fl1 + scr_fl + helper_fl +
+                                    (cpu_moe_ ? ((size_t) bm * (size_t) (L_ + std::max<uint32_t>(1, k_))) : 0u) +
                                     (size_t) q8_cap * (q8_max_in / 4u + q8_max_in / 32u) +
                                     (size_t) bm * 2u + ((dma_el + 255u) / 256u) + ((dma_el1 + 255u) / 256u);
             const uint64_t idx_row_b = (uint64_t) n_ctx_ * sizeof(float) + (uint64_t) topk_ * sizeof(int32_t);
@@ -17529,7 +17532,11 @@ class cuda_backend final : public backend {
                         ? 4096
                         : (devs_[0].integrated ? 512 : 1024);
 #else
-                    const int bm_cap = (any_ram_ && cpu_moe_) ? 2048 : 4096;
+                    bool any_small_offload = false;
+                    for (const auto & d : devs_) {
+                        if (d.free_bytes < (20ull << 30)) { any_small_offload = true; break; }
+                    }
+                    const int bm_cap = (any_ram_ && cpu_moe_ && any_small_offload) ? 2048 : 4096;
 #endif
                     const int cands[] = {4096, 2048, 1024, 512, 256, 128, 64};
                     for (int bm : cands) {
@@ -17906,6 +17913,11 @@ class cuda_backend final : public backend {
                 w.latent      = w.take((size_t) batch_max_ * L_);
                 w.router_wts  = w.take((size_t) batch_max_ * std::max<uint32_t>(1, k_));
                 w.router_ids  = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
+            } else if (cpu_moe_) {
+                // Keep latent/router_wts persistent across Mixer so prefill_early avoids H2D restore (~12.7 MiB at T=4096)
+                w.latent      = w.take((size_t) batch_max_ * L_);
+                w.router_wts  = w.take((size_t) batch_max_ * std::max<uint32_t>(1, k_));
+                w.router_ids  = reinterpret_cast<int32_t *>(scratch + o_rids);
             } else {
                 w.latent      = scratch + o_latent;
                 w.router_wts  = scratch + o_rwts;
@@ -18476,6 +18488,7 @@ class cuda_backend final : public backend {
                     if (ok) {
                         NCCK(cudaEventCreate(&d.ev_stage_start));
                         NCCK(cudaEventCreate(&d.ev_stage_end));
+                        NCCK(cudaEventCreate(&d.ev_pack_t));
                         d.stage_ready = true;
                         any_dev_staged = true;
                     }
@@ -18829,6 +18842,7 @@ class cuda_backend final : public backend {
             }
             if (d.ev_stage_start) { cudaEventDestroy(d.ev_stage_start); d.ev_stage_start = nullptr; }
             if (d.ev_stage_end) { cudaEventDestroy(d.ev_stage_end); d.ev_stage_end = nullptr; }
+            if (d.ev_pack_t) { cudaEventDestroy(d.ev_pack_t); d.ev_pack_t = nullptr; }
             for (float * p : d.ws.allocs) { if (p) cudaFree(p); }
             for (nc_sumexp_t * p : d.ws.allocs_d) { if (p) cudaFree(p); }
             for (int32_t * p : d.ws.allocs_i) { if (p) cudaFree(p); }
@@ -20451,8 +20465,10 @@ class cuda_backend final : public backend {
     bool   prefill_stage_ok_ = false;
     double est_cpu_us_per_pair_ = 0.0;
     double est_gpu_us_per_exp_ = 0.0;
+    double est_prefill_head_us_ = 12000.0;
     int    est_cpu_samples_ = 0;
     int    est_gpu_samples_ = 0;
+    int    est_head_samples_ = 0;
     std::vector<uint32_t> hot_order_;
     std::vector<uint64_t> exp_counts_;
     std::string profile_out_path_;
@@ -22902,6 +22918,66 @@ class cuda_backend final : public backend {
         return can_cpu_moe_here(l, T);
     }
 
+    bool can_cpu_moe_prefill_early(const LayerGpu & l, int T) const {
+#if defined(MAYA_USE_SYCL)
+        (void) l; (void) T;
+        return false;
+#else
+        static const int en = env_flag("MAYA_NC_PREFILL_EARLY_MOE");
+        if (en == 0 || !cpu_moe_shortcut_overlap_ || T < 128 || l.has_helper || tp_ || l.has_ssd) { return false; }
+        if (l.cpu_in_place || l.n_ram == 0 || l.ram_n_parts <= 0) { return false; }
+        return can_cpu_moe_here(l, T);
+#endif
+    }
+
+    // Dispatches router + latent_down + D2H on w.shortcut BEFORE run_gdp/run_sparse during prefill (T >= 128)
+    // so CPU MoE and GPU PCIe staging run concurrently with the entire Mixer + Shared Expert + VRAM experts.
+    void dispatch_cpu_moe_prefill_early(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
+        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+            throw error("cuda backend: unsupported routed expert type (" +
+                        std::string(type_name(l.ffn_up_exps.type)) + "/" +
+                        std::string(type_name(l.ffn_down_exps.type)) + ")");
+        }
+        DevCtx & d = devs_[(size_t) l.di];
+        const int n_pairs = T * (int) k_;
+        launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
+        if (n_exp_ <= 512) {
+            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+        } else {
+            router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                     m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                     m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+        }
+        NCCK(cudaGetLastError());
+#if !defined(MAYA_USE_SYCL)
+        if (l.exp_tier_d) {
+            moe_track_hits_kernel<<<1, 1, 0, st>>>(w.router_ids, n_pairs, (int) n_exp_,
+                                                   l.exp_tier_d, l.exp_counts_d, d.d_exp_stats);
+            NCCK(cudaGetLastError());
+        } else {
+            host_vram_hits_    += (uint64_t) n_pairs;
+            host_vram_lookups_ += (uint64_t) n_pairs;
+        }
+#endif
+        const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_) ||
+                              (l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+                               (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+        launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
+        if (last_moe_di_ >= 0 && last_moe_di_ != l.di) {
+            NCCK(cudaEventSynchronize(devs_[(size_t) last_moe_di_].ev_h2d_done));
+        }
+        NCCK(cudaMemcpyAsync(h_moe_ids_, w.router_ids, (size_t) n_pairs * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, st));
+        NCCK(cudaMemcpyAsync(h_moe_wts_, w.router_wts, (size_t) n_pairs * sizeof(float),
+                             cudaMemcpyDeviceToHost, st));
+        NCCK(cudaMemcpyAsync(h_moe_lat_, w.latent, (size_t) T * (size_t) L_ * sizeof(float),
+                             cudaMemcpyDeviceToHost, st));
+        NCCK(cudaEventRecord(d.ev_pack, st));
+        if (d.ev_pack_t) { NCCK(cudaEventRecord(d.ev_pack_t, st)); }
+    }
+
     // Dispatches router + latent_down + tiny D2H on w.shortcut BEFORE run_gdp/run_sparse so the CPU
     // computes RAM/mmap experts concurrently with the entire mixer + shared expert + VRAM experts.
     void dispatch_cpu_moe_early(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
@@ -23324,7 +23400,8 @@ class cuda_backend final : public backend {
         return false;
     }
 
-    void run_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st = 0, bool combine_add = true) {
+    void run_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st = 0, bool combine_add = true,
+                 bool prefill_early = false) {
         if (l.has_helper) {
             const int slot = exch_slot_;
             exch_slot_ ^= 1;
@@ -23333,14 +23410,14 @@ class cuda_backend final : public backend {
             return;
         }
         // Small-T non-overlapped CPU MoE fallback (e.g. MAYA_NC_CPU_OVERLAP=0 or direct run_moe callers)
-        if (T <= kVerifyWindow && (!l.has_ssd || cpu_moe_tier2_) && can_cpu_moe_here(l, T)) {
+        if (!prefill_early && T <= kVerifyWindow && (!l.has_ssd || cpu_moe_tier2_) && can_cpu_moe_here(l, T)) {
             dispatch_cpu_moe_early(l, w, T, st);
             (void) finish_cpu_moe_overlapped(l, w, T, st, /*allow_fuse_ww=*/false, combine_add);
             return;
         }
         bool shexp_done = false;
 #if defined(MAYA_USE_HIP)
-        if (!l.has_host_stage && devs_[(size_t) l.di].sdma_slots == 0 &&
+        if (!prefill_early && !l.has_host_stage && devs_[(size_t) l.di].sdma_slots == 0 &&
             !(cpu_moe_ && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
               (L_ % 32) == 0 && (Fx_ % 32) == 0 && (cpu_moe_max_t_ <= 0 || T <= cpu_moe_max_t_)) &&
             has_prepped_bf16(w, w.ffn_in, T, (int) E_)) {
@@ -23349,58 +23426,62 @@ class cuda_backend final : public backend {
         }
 #endif
         bool fused_rl = false;
-        if (T <= 8 && !l.has_host_stage && l.ffn_gate_inp.type == T_BF16 && l.ffn_latent_down.type == T_BF16
+        if (!prefill_early) {
+            if (T <= 8 && !l.has_host_stage && l.ffn_gate_inp.type == T_BF16 && l.ffn_latent_down.type == T_BF16
 #if defined(MAYA_USE_HIP)
-            && devs_[(size_t) l.di].sdma_slots == 0
+                && devs_[(size_t) l.di].sdma_slots == 0
 #endif
-        ) {
-            Bf16Proj6 p{};
-            p.n_mats = 2;
-            p.W[0] = reinterpret_cast<const uint16_t *>(l.ffn_gate_inp.d);
-            p.y[0] = w.router_logits; p.n_out[0] = (int) l.ffn_gate_inp.n_out; p.y_stride[0] = (int) n_exp_;
-            p.W[1] = reinterpret_cast<const uint16_t *>(l.ffn_latent_down.d);
-            p.y[1] = w.latent;        p.n_out[1] = (int) l.ffn_latent_down.n_out; p.y_stride[1] = (int) L_;
-            p.cum_out[0] = 0; p.cum_out[1] = p.n_out[0]; p.cum_out[2] = p.n_out[0] + p.n_out[1];
-            fused_rl = try_launch_bf16_fused(w, p, w.shortcut, (int) E_, (int) E_, T, st);
-        }
-        if (!fused_rl) {
-            launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
-        }
-        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
-            throw error("cuda backend: unsupported routed expert type (" +
-                        std::string(type_name(l.ffn_up_exps.type)) + "/" +
-                        std::string(type_name(l.ffn_down_exps.type)) + ")");
-        }
-        if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
-                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
-        } else {
-            router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
-                                                     m_.hp.router_bias_space == "logit" ? 1 : 0,
-                                                     m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
-        }
-        NCCK(cudaGetLastError());
-#if !defined(MAYA_USE_SYCL)
-        if (l.exp_tier_d) {
-            moe_track_hits_kernel<<<1, 1, 0, st>>>(w.router_ids, T * (int) k_, (int) n_exp_,
-                                                   l.exp_tier_d, l.exp_counts_d, devs_[(size_t) l.di].d_exp_stats);
+            ) {
+                Bf16Proj6 p{};
+                p.n_mats = 2;
+                p.W[0] = reinterpret_cast<const uint16_t *>(l.ffn_gate_inp.d);
+                p.y[0] = w.router_logits; p.n_out[0] = (int) l.ffn_gate_inp.n_out; p.y_stride[0] = (int) n_exp_;
+                p.W[1] = reinterpret_cast<const uint16_t *>(l.ffn_latent_down.d);
+                p.y[1] = w.latent;        p.n_out[1] = (int) l.ffn_latent_down.n_out; p.y_stride[1] = (int) L_;
+                p.cum_out[0] = 0; p.cum_out[1] = p.n_out[0]; p.cum_out[2] = p.n_out[0] + p.n_out[1];
+                fused_rl = try_launch_bf16_fused(w, p, w.shortcut, (int) E_, (int) E_, T, st);
+            }
+            if (!fused_rl) {
+                launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
+            }
+            if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+                throw error("cuda backend: unsupported routed expert type (" +
+                            std::string(type_name(l.ffn_up_exps.type)) + "/" +
+                            std::string(type_name(l.ffn_down_exps.type)) + ")");
+            }
+            if (n_exp_ <= 512) {
+                router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                          m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                          m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+            } else {
+                router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                         m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                         m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+            }
             NCCK(cudaGetLastError());
-        } else {
-            host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
-            host_vram_lookups_ += (uint64_t) T * (uint64_t) k_;
-        }
+#if !defined(MAYA_USE_SYCL)
+            if (l.exp_tier_d) {
+                moe_track_hits_kernel<<<1, 1, 0, st>>>(w.router_ids, T * (int) k_, (int) n_exp_,
+                                                       l.exp_tier_d, l.exp_counts_d, devs_[(size_t) l.di].d_exp_stats);
+                NCCK(cudaGetLastError());
+            } else {
+                host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
+                host_vram_lookups_ += (uint64_t) T * (uint64_t) k_;
+            }
 #endif
+        }
         bool moe_done = false;
         bool moe_reduced = false;
         if (cpu_moe_ && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
             (L_ % 32) == 0 && (Fx_ % 32) == 0 && (cpu_moe_max_t_ <= 0 || T <= cpu_moe_max_t_)) {
-            stage_ssd_experts_if_needed(l, w, T, st);
-            if (!fused_rl) {
-                const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_) ||
-                                      (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
-                                       (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
-                launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
+            if (!prefill_early) {
+                stage_ssd_experts_if_needed(l, w, T, st);
+                if (!fused_rl) {
+                    const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_) ||
+                                          (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+                                           (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+                    launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
+                }
             }
             DevCtx & d = devs_[(size_t) l.di];
             const int n_pairs = T * (int) k_;
@@ -23522,16 +23603,21 @@ class cuda_backend final : public backend {
                 return;
             }
 #endif
-            // 1. Copy tiny routing + latent buffers D2H and record event
-            NCCK(cudaMemcpyAsync(h_moe_ids_, w.router_ids, (size_t) n_pairs * sizeof(int32_t),
-                                 cudaMemcpyDeviceToHost, st));
-            NCCK(cudaMemcpyAsync(h_moe_wts_, w.router_wts, (size_t) n_pairs * sizeof(float),
-                                 cudaMemcpyDeviceToHost, st));
-            NCCK(cudaMemcpyAsync(h_moe_lat_, w.latent, (size_t) T * (size_t) L_ * sizeof(float),
-                                 cudaMemcpyDeviceToHost, st));
-            NCCK(cudaEventRecord(d.ev_pack, st));
+            // 1. Copy tiny routing + latent buffers D2H and record event (already done if prefill_early)
+            if (!prefill_early) {
+                NCCK(cudaMemcpyAsync(h_moe_ids_, w.router_ids, (size_t) n_pairs * sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost, st));
+                NCCK(cudaMemcpyAsync(h_moe_wts_, w.router_wts, (size_t) n_pairs * sizeof(float),
+                                     cudaMemcpyDeviceToHost, st));
+                NCCK(cudaMemcpyAsync(h_moe_lat_, w.latent, (size_t) T * (size_t) L_ * sizeof(float),
+                                     cudaMemcpyDeviceToHost, st));
+                NCCK(cudaEventRecord(d.ev_pack, st));
+            }
             // 2. Overlap: immediately enqueue shared expert on GPU while D2H finishes and CPU prepares buckets
             launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
+#if !defined(MAYA_USE_SYCL)
+            if (prefill_early) { (void) cudaStreamQuery(st); }
+#endif
             NCCK(cudaEventSynchronize(d.ev_pack));
 
             // 3. Bucket pairs into GPU-side (tier 0 VRAM + tier 2 staged SSD) vs CPU-side (tier 1 RAM) (zero heap allocs)
@@ -23596,13 +23682,14 @@ class cuda_backend final : public backend {
                 for (int32_t e : moe_ram_eids_) { total_ram_pairs += moe_c_cnt_[(size_t) e]; }
                 const double gpu_u = std::max(50.0, est_gpu_us_per_exp_);
                 const double cpu_p = std::max(0.5, est_cpu_us_per_pair_);
+                const double hs_u  = prefill_early ? std::max(0.0, est_prefill_head_us_) : 0.0;
                 int best_k = 0;
-                double best_t = (double) total_ram_pairs * cpu_p;
+                double best_t = std::max(hs_u, (double) total_ram_pairs * cpu_p);
                 int64_t staged_p = 0;
                 for (size_t idx = 0; idx < moe_ram_eids_.size(); ++idx) {
                     staged_p += moe_c_cnt_[(size_t) moe_ram_eids_[idx]];
                     const int k = (int) idx + 1;
-                    const double t_gpu = (double) k * gpu_u;
+                    const double t_gpu = hs_u + (double) k * gpu_u;
                     const double t_cpu = (double) (total_ram_pairs - staged_p) * cpu_p;
                     const double t_mx  = std::max(t_gpu, t_cpu);
                     if (t_mx < best_t) {
@@ -23664,7 +23751,7 @@ class cuda_backend final : public backend {
             const uint32_t picked_u = (uint32_t) (n_gpu_u + n_cpu_u + n_stage_u);
             if (picked_u < n_exp_) { flow_skipped_exps_ += (uint64_t) (n_exp_ - picked_u); }
 
-            // 4. Prepare GPU buf_a + VRAM/SSD experts (and stage sorted pairs if GPU prefill staging is active)
+            // 4. Prepare GPU buf_a + VRAM/SSD experts (w.latent & w.router_wts are persistent when cpu_moe_ is true)
             if (n_gpu_u > 0 || n_stage_u > 0) {
                 NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
             }
@@ -24016,6 +24103,16 @@ class cuda_backend final : public backend {
                     est_gpu_us_per_exp_ = (est_gpu_samples_ == 0 || est_gpu_us_per_exp_ <= 0.0)
                         ? obs : ((1.0 - a) * est_gpu_us_per_exp_ + a * obs);
                     ++est_gpu_samples_;
+                    if (prefill_early && d.ev_pack_t) {
+                        float hs_ms = 0.0f;
+                        if (cudaEventElapsedTime(&hs_ms, d.ev_pack_t, d.ev_stage_start) == cudaSuccess && hs_ms >= 0.0f) {
+                            const double obs_hs = (double) hs_ms * 1000.0;
+                            const double ah = (est_head_samples_ == 0) ? 1.0 : (est_head_samples_ <= 2 ? 0.5 : 0.25);
+                            est_prefill_head_us_ = (est_head_samples_ == 0)
+                                ? obs_hs : ((1.0 - ah) * est_prefill_head_us_ + ah * obs_hs);
+                            ++est_head_samples_;
+                        }
+                    }
                 }
             }
 #endif
@@ -24034,6 +24131,8 @@ class cuda_backend final : public backend {
                                          cudaMemcpyHostToDevice, st));
                 }
                 NCCK(cudaGetLastError());
+                NCCK(cudaEventRecord(d.ev_h2d_done, st));
+                last_moe_di_ = l.di;
             } else if (n_gpu_u == 0 && n_stage_u == 0) {
                 NCCK(cudaMemsetAsync(w.routed, 0, (size_t) T * (size_t) L_ * sizeof(float), st));
             }
@@ -25397,6 +25496,7 @@ class cuda_backend final : public backend {
         const bool helper_early = (l.ffn == ffn_kind::moe && l.has_helper && mixed_overlap_);
         int helper_slot = -1;
         bool cpu_early = false;
+        bool prefill_early = false;
         if (l.ffn == ffn_kind::moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
             uint16_t * bf16_0 = nullptr;
             uint16_t * bf16_1 = nullptr;
@@ -25436,6 +25536,9 @@ class cuda_backend final : public backend {
             } else if (can_cpu_moe_early(l, T)) {
                 dispatch_cpu_moe_early(l, w, T, st);
                 cpu_early = true;
+            } else if (!capturing && !layer_ablate && can_cpu_moe_prefill_early(l, T)) {
+                dispatch_cpu_moe_prefill_early(l, w, T, st);
+                prefill_early = true;
             }
         } else {
             launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, T, st,
@@ -25450,6 +25553,9 @@ class cuda_backend final : public backend {
                 } else if (can_cpu_moe_early(l, T)) {
                     dispatch_cpu_moe_early(l, w, T, st);
                     cpu_early = true;
+                } else if (!capturing && !layer_ablate && can_cpu_moe_prefill_early(l, T)) {
+                    dispatch_cpu_moe_prefill_early(l, w, T, st);
+                    prefill_early = true;
                 }
             }
         }
@@ -25514,7 +25620,7 @@ class cuda_backend final : public backend {
                 }
             } else {
                 const bool fuse_ww = ((E_ & 3) == 0) && !layer_ablate && !cap_writes;
-                run_moe(l, w, T, st, !fuse_ww);
+                run_moe(l, w, T, st, !fuse_ww, prefill_early);
                 if (fuse_ww) {
                     const int e4 = (int) (E_ >> 2);
                     wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, st>>>(
