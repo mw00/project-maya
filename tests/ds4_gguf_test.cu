@@ -3280,13 +3280,16 @@ void test_decode_trims(cudaStream_t s) {
 void test_handoff(int da, int db, int rounds) {
     namespace sd = maya::ds4;
     const int devs[2] = {da, db};
-    for (const size_t bytes : {(size_t) 64 << 10, (size_t) 1 << 20, (size_t) 8 << 20}) {
+    for (const size_t bytes : {(size_t) 64 << 10, (size_t) 1 << 20, (size_t) 8 << 20, (size_t) 64 << 20}) {
         void* h = nullptr;
         CU(cudaHostAlloc(&h, bytes + 64, cudaHostAllocMapped | cudaHostAllocPortable));
         std::memset(h, 0, bytes + 64);
         unsigned* flag = nullptr;
         CU(cudaHostAlloc(&flag, 64, cudaHostAllocMapped | cudaHostAllocPortable));
         *flag = 0;
+        unsigned* ack = nullptr;
+        CU(cudaHostAlloc(&ack, 64, cudaHostAllocMapped | cudaHostAllocPortable));
+        *ack = 0;
         float *src = nullptr, *dst = nullptr;
         unsigned* cnt = nullptr;
         cudaStream_t st[2] = {nullptr, nullptr};
@@ -3318,9 +3321,11 @@ void test_handoff(int da, int db, int rounds) {
                 CU(cudaSetDevice(devs[1]));
                 sd::xfer_get(get, flag, (unsigned) r, st[1]);
                 CU(cudaStreamSynchronize(st[1]));
+                sd::set_flag(ack, (unsigned) r, st[1]);
             });
             std::thread prod([&] {
                 CU(cudaSetDevice(devs[0]));
+                if (r > 1) sd::wait_flags(ack, 1, 32, (unsigned) r - 1, st[0]);
                 sd::xfer_put(put, flag, (unsigned) r, cnt, st[0]);
             });
             prod.join();
@@ -3344,6 +3349,7 @@ void test_handoff(int da, int db, int rounds) {
         CU(cudaFree(dst));
         CU(cudaFreeHost(h));
         CU(cudaFreeHost(flag));
+        CU(cudaFreeHost(ack));
     }
 }
 
