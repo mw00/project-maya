@@ -13785,6 +13785,7 @@ struct Model::Impl {
         // (fwd_begin's part for one sequence: no HY4_HOT record - a prompt's rows are not a token window's - nor late rows)
         ring_lo = ring_lo_at(pos0, ring_lo, end, ring);
         snap_drop(snaps, pos0);
+        snap_pic.clear();   // (a prompt with pictures is not read here: those of the place's last one are not its own)
         tokens.resize((size_t) pos0);
         mtp_done = std::min(mtp_done, pos0);
         mtp_apos = -1;
@@ -14087,6 +14088,8 @@ struct Model::Impl {
         lk.unlock();
         if (stage == 1) chats_core();
         bool ok = stage == 0 ? rd_stage0(k, e) : rd_stage1(k, e);
+        if (ok && stage == 1 && !alone1 && runner.join->told)   // (its last layer may still run on the GPU)
+            runner.join->told(pp.off[(size_t) k] + pp.cT[(size_t) k]);
         bool last = false;
         lk.lock();
         if (alone1) {
@@ -14190,6 +14193,7 @@ struct Model::Impl {
         for (Gpu& q : G) q.late = {};
         ring_lo = ring_lo_at(p0, ring_lo, end, ring);
         snap_drop(snaps, p0);
+        snap_pic.clear();    // (as rd_begin)
         tokens.resize((size_t) p0);
         mtp_done = std::min(mtp_done, p0);
         mtp_apos = -1;
@@ -14289,7 +14293,10 @@ struct Model::Impl {
                 (void) rd1_join(false, e);
                 return false;
             }
-            if (rd1.done < (int) rd1.ids.size() && !(rd1.stop != nullptr && rd1.stop->load())) return true;
+            if (rd1.done < (int) rd1.ids.size() && !(rd1.stop != nullptr && rd1.stop->load())) {
+                if (runner.join->told) runner.join->told(rd1.done);
+                return true;
+            }
         }
         return rd1_join(true, err);
     }

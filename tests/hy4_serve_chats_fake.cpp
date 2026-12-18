@@ -8,10 +8,26 @@
 // changed, saved or read while two write, a window whose ring rows are gone, a context overrun.
 //
 // Settings: FAKE_FAIL=1 the first joint run ends with an error, 2: without a text.  FAKE_EARLY=n the first n fail before they begin.
-// FAKE_NOPIN=1 no memory for the windows of two.  FAKE_LOADFAIL=n every n-th load of a kept conversation stops half way.
+// FAKE_NOPIN=n no pinned memory from the n-th buffer on (1: none at all).  FAKE_ROWS=1 with HY4_ROWS: its buffers too
+// (src/hy4/hy4_chats_bufs.inc, as it is).  FAKE_LOADFAIL=n every n-th load of a kept conversation stops half way.
 // FAKE_SAVE_US=n what a save takes.  FAKE_BADPOINTS=1 restore points come back with another sequence's hash.
-// FAKE_CHATS=n so many conversations (2).
+// FAKE_CHATS=n so many conversations (2).  FAKE_SAY_MOVES=1 a NOTE line for each move inside answers.
 // FAKE_MIXED=1 a wrong engine, for the test of the test: while two write, a row depends on the other conversation too.
+// FAKE_DRAFTS=n a step's usual drafts (2, at most 7).  FAKE_SHARE=1 the answers that write share a round's rows as the engine
+// deals them out (share_rows of hy4_rows.hpp), so each gets fewer drafts the more there are.
+// FAKE_ALONE_MS=n each chunk of a prompt that stops the answers takes so long.
+// FAKE_LATER=n the context of each conversation after the first (12,000, the first one's is 100,000).
+// FAKE_SURE=1 every draft is the right one and sure.
+// FAKE_HOLD=n each conversation goes on for n windows, and a read beside answers (with FAKE_ALONE_MS one that stops them too) for
+// n chunks, for every line that has come, and then stands; from FAKE_LINES=m lines on (STOP lines count) nothing is held any
+// more.  So what a test sends meets the answers while they write, however late it comes.  Experts that have to move go first.
+// FAKE_STEP=n the k-th chunk of a read beside answers stands until n + k lines have come (k from 0): a test lets them go one by one.
+// FAKE_NOEND=1 no answer ends before the tokens asked for (7, the end token, is never drawn).
+// FAKE_WEAVE=1 a request that comes while others write is read between their windows and joins them (ChatJoin, HY4_ROWS on
+// two GPUs): the read runs beside the answers, in chunks as forward() reads a prompt.  FAKE_WEAVE=2: for the test of the test,
+// such a read leaves out its last chunk's last token.  FAKE_READ_MS=n each of its chunks takes so long.  FAKE_WEAVE=4: every such read is refused,
+// nothing moved.  FAKE_ONE=1 with it: one GPU's way (rd1_turn), the answers' rounds
+// and the read's chunks one after the other on chats_go's thread, ask and join called there.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -36,9 +52,11 @@
 
 #include "hy4_answer.hpp"
 #include "hy4_chats.hpp"
+#include "hy4_eg_sets.hpp"
 #include "hy4_inside.hpp"
 #include "hy4_lines.hpp"
 #include "hy4_pick.hpp"
+#include "hy4_rows.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
 #include "mm3_slots.hpp"
@@ -51,6 +69,19 @@ static int set_to(const char* name, int otherwise) {
     const char* v = std::getenv(name);
     return v && *v ? std::atoi(v) : otherwise;
 }
+// FAKE_HOLD: the lines that have come, counted where the loop's reader takes them.  It comes back for more only when it has
+// handed over all it had, so a line counted here is one the loop knows of.  At the end of the input nobody is held
+static std::atomic<int> lines_in{0};
+namespace mm3::os {
+inline long read_stdin_counted(char* p, size_t n) {
+    static int got = 0;
+    lines_in.store(got);
+    const long r = read_stdin(p, n);
+    if (r > 0) got += (int) std::count(p, p + r, '\n');
+    else lines_in.store(1 << 20);
+    return r;
+}
+}   // namespace mm3::os
 [[noreturn]] static void fault(const char* what) {
     std::printf("FAULT %s\n", what);
     std::fflush(stdout);
@@ -62,7 +93,90 @@ static uint64_t mix(uint64_t h, uint64_t x) {
     return h ^ (h >> 29);
 }
 
+// ---- the host's pinned memory, as much of it as FAKE_NOPIN leaves
+enum cudaError_t { cudaSuccess = 0, cudaErrorMemoryAllocation = 2 };
+enum { cudaEventDisableTiming = 2 };
+static int pins_asked = 0, pins_live = 0, events_live = 0;
+static const char* cudaGetErrorString(cudaError_t) { return "made-up: no memory"; }
+static cudaError_t cudaSetDevice(int) { return cudaSuccess; }
+static cudaError_t cudaMallocHost(void** p, size_t n) {
+    static const int none_from = set_to("FAKE_NOPIN", 0);
+    if (++pins_asked >= none_from && none_from > 0) return cudaErrorMemoryAllocation;
+    ++pins_live;
+    *p = std::malloc(n);
+    return cudaSuccess;
+}
+static void cudaFreeHost(void* p) {
+    --pins_live;
+    std::free(p);
+}
+static cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) {
+    ++events_live;
+    *e = (cudaEvent_t) std::malloc(1);
+    return cudaSuccess;
+}
+static void cudaEventDestroy(cudaEvent_t e) {
+    --events_live;
+    std::free(e);
+}
+#define CK(x)                                                     \
+    do {                                                          \
+        const cudaError_t e_ = (x);                               \
+        if (e_ != cudaSuccess) {                                  \
+            err = std::string(#x) + ": " + cudaGetErrorString(e_); \
+            return false;                                         \
+        }                                                         \
+    } while (0)
+
 namespace hy4 {
+// the engine's buffers for several answers, made by its own code in a model of a few numbers
+struct Impl {
+    static constexpr int W = 16;
+    struct Gpu {
+        int dev = 0;
+    };
+    struct Eg {
+        int modules = 2, head_dim = 4;
+        int cols() const { return 3; }
+    };
+    struct RowsBuf {
+        int* pos = nullptr;
+        float *hx = nullptr, *logits = nullptr;
+        cudaEvent_t ev_read = nullptr, ev_out = nullptr;
+        WindowPicks pend;
+    };
+    struct RowsRun {
+        RowsBuf b[kRowSlots];
+        bool made = false;
+        std::vector<void*> pinned;
+        size_t pinned_b = 0;
+        std::vector<cudaEvent_t> evs;
+    } rr;
+    struct {
+        std::vector<ChatWin> w;
+        std::vector<void*> pinned;
+        std::vector<cudaEvent_t> evs;
+        size_t pinned_b = 0;
+    } runner;
+    struct {
+        bool on = true;
+        int g0 = 0;
+    } pp;
+    struct {
+        int hc = 2, n_embd = 8, n_vocab = 300, n_layer = 4, n_used = 2;
+    } g;
+    struct {
+        Eg eg;
+    } pk;
+    std::vector<Gpu> G = std::vector<Gpu>(2);
+    int Tc = 64, head_gpu = 1, chat_break = 0;
+    EgSet eg_sets[kEgSets];
+    const float* eg_scale = nullptr;
+    ~Impl() { chats_free(); }
+    static bool rows_env() { return set_to("FAKE_ROWS", 0) != 0; }
+#include "hy4_chats_bufs.inc"
+};
+
 struct PicSpan {};
 struct VisionGeo {
     int image_token = -5;
@@ -78,7 +192,7 @@ class Model {
 
     // ---- what it is
     int64_t max_ctx() const { return kFirst; }
-    int64_t chat_ctx(int c) const { return c ? kLater : kFirst; }
+    int64_t chat_ctx(int c) const { return c ? later : kFirst; }
     int64_t chat_back(int c) const { return c ? 2048 : INT64_MAX; }
     int chat_bound() const { return bound; }
     int vocab() const { return V; }
@@ -113,6 +227,7 @@ class Model {
     bool swap_inside(int64_t, int, std::string&) {
         alone("swap_inside"), nap(200);
         ++moved;
+        if (say_moves) std::printf("NOTE moved\n"), std::fflush(stdout);
         return true;
     }
 
@@ -211,6 +326,7 @@ class Model {
     bool forward(const int* ids, int n, int64_t pos, int want, float* lg, std::string&) {
         alone("forward");
         if (n <= kChunk) {
+            if (want > 0) stands(wins, bound);
             nap(60);
             window(bound, ids, n, pos, want, lg);
             st.experts += 300, st.cpu_experts += 20;
@@ -218,7 +334,8 @@ class Model {
         }
         for (int a = 0; a < n; a += kChunk) {   // (a prompt, its logits are not asked for; a STOP ends it between chunks)
             const int T = std::min(kChunk, n - a);
-            nap(100);
+            if (alone_ms > 0) stands(chunks_of, bound);
+            nap(100 + 1000 * alone_ms);
             window(bound, ids + a, T, pos + a, 0, lg);
             if (told) told(a + T);
             if (stop && stop->load() && a + T < n) return true;
@@ -234,33 +351,50 @@ class Model {
     // ---- two at once: a thread a conversation, what the host does with their rows one at a time, as in the engine
     bool chats_ready(std::string& err) {
         alone("chats_ready");
-        if (!no_pin) return true;
-        err = "made-up: no memory";
+        const int n = std::clamp(set_to("FAKE_CHATS", 2), 2, kChatsMax);
+        if ((int) bufs.runner.w.size() == n || bufs.chats_windows(n, err)) return true;
+        if (pins_live || events_live || bufs.runner.pinned_b || bufs.rr.pinned_b) fault("buffers half made are left");
         return false;
     }
-    bool chats_go(std::vector<ChatJob>& jobs, ChatRun, uint64_t, std::string& err, const std::atomic<bool>* pause) {
-        if (no_pin) fault("two at once without buffers");
+    bool chats_weave() const { return weave > 0; }
+    bool chats_reads(int n) const { return n > 16; }
+    bool chats_go(std::vector<ChatJob>& jobs, ChatRun, uint64_t, std::string& err, const std::atomic<bool>* pause,
+                  const ChatJoin* join = nullptr) {
+        if (bufs.runner.w.empty()) fault("two at once without buffers");
+        if (bufs.rows_env() && !bufs.rows_windows(err)) return false;   // (as rows_go begins)
         if (early > 0) {   // (whatever is bound stays bound)
             --early;
             err = "made-up: a fault before the run";
             return false;
         }
         if (busy.exchange(true)) fault("chats_go twice");
+        ++runs;
+        if (join && !weave) fault("a join where the engine does not weave");
+        constexpr size_t kMost = 64;   // (entries of a run: those of answers that ended and were followed up stay)
+        jobs.reserve(kMost);           // (as the engine: a request that joins moves none that runs)
         std::mutex mu;
         std::vector<std::thread> th;
-        for (ChatJob& j : jobs)
-            th.emplace_back([&] {
+        std::atomic<int> live{0};
+        std::unique_ptr<std::atomic<bool>[]> running(new std::atomic<bool>[kMost]);
+        std::vector<char> freed(jobs.size(), 0);   // (an ended entry whose place a follow-up read took: rows_free_place)
+        auto go = [&](size_t i) {
+            ++live;
+            running[i] = true;
+            th.emplace_back([&, i, job = &jobs[i]] {   // (its entry stays where it is: reserved.  Looked up here: the list grows beside it)
+                ChatJob& j = *job;
                 std::vector<float> lg((size_t) V * 8), conf;
                 std::vector<int> d, w;
                 while (!j.ended && !j.parked) {
                     {
                         std::lock_guard<std::mutex> lk(mu);
-                        const int n = j.drafts();
+                        int n = j.drafts();
                         if (n < 0 || n > j.n_draft) fault("more drafts than there is room for");
+                        n = shared_drafts(n, live);
                         drafts(j.chat, j.tok, j.pos, n, d, conf);
                     }
                     w.assign(1, j.tok);
                     for (size_t i = 0; i < d.size() && conf[i] >= j.floor; ++i) w.push_back(d[i]);
+                    stands(wins, j.chat, pause);
                     nap(30 + (int) (j.rounds * 37 % 90));
                     if (mixed) {
                         std::lock_guard<std::mutex> lk(mu);
@@ -275,9 +409,88 @@ class Model {
                     j.pos += kept;
                     j.parked = !j.ended && pause->load();
                 }
+                running[i] = false;
+                --live;
             });
+        };
+        if (join && one) {   // (ONE GPU: rows_go's one-slot loop on this thread, rd1_turn between two rounds)
+            go_one(jobs, freed, pause, join);
+        } else {
+            for (size_t i = 0; i < jobs.size(); ++i) go(i);
+        }
+        auto no_second = [&] {   // (a line while a read waits or runs: ask may not give another one)
+            if (!join->line->load()) return;
+            ChatRead r2;
+            if (join->ask(r2, false)) fault("a second read asked for while one is under way");
+        };
+        // (the first stage's turn between steps, beside the answers: a line asked for, a read in chunks, its join)
+        while (join && !one && live.load() > 0) {
+            if (!join->line->load()) {
+                nap(40);
+                continue;
+            }
+            ChatRead r;
+            if (!join->ask(r, true)) continue;
+            if (r.ids.empty() || r.chat < 0) fault("an empty read asked for");
+            // (rows_free_place: an entry at its place - a follow-up turn of an answer that ended - waits until that answer
+            //  is through its last window, then its place is cut to its kept end; one parked there: refused)
+            bool parked = false;
+            for (size_t i = 0; i < jobs.size() && !parked; ++i) {
+                if (freed[i] || jobs[i].chat != r.chat) continue;
+                for (;;) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (!running[i] && jobs[i].ended) break;
+                        if (!running[i]) {
+                            parked = true;
+                            break;
+                        }
+                    }
+                    nap(40);
+                    no_second();
+                }
+                if (parked) break;
+                h[r.chat].resize((size_t) std::min<int64_t>(jobs[i].pos, (int64_t) h[r.chat].size()));
+                freed[i] = 1;
+                ++followed;
+            }
+            int read = -1;
+            const int64_t held = (int64_t) h[r.chat].size();
+            if (!parked && weave != 4 && r.pos <= held && (r.pos == 0 || std::max<int64_t>(0, r.pos - 511) >= std::max(lo[r.chat], held - ring(r.chat)))) {
+                const int n = (int) r.ids.size() - (weave == 2 ? 1 : 0);
+                std::vector<float> lg((size_t) V);
+                read = 0;
+                for (int a = 0; a < n; a += kChunk) {
+                    const int T = std::min(kChunk, n - a);
+                    while (!goes_on(chunks_of, r.chat) && !pause->load()) {   // (an answer that ends meanwhile is told)
+                        nap(100);
+                        no_second();
+                    }
+                    ++chunks_of[r.chat];
+                    nap(100 + 1000 * read_ms);
+                    window(r.chat, r.ids.data() + a, T, r.pos + a, 0, lg.data());
+                    read = a + T;
+                    no_second();
+                    if (r.stop && r.stop->load() && read < n) break;
+                    if (read < n && join->told) join->told(read);
+                }
+                if (weave == 2) read = (int) r.ids.size();   // (its last token said read, not read)
+                ++woven;
+            }
+            ChatJob j;
+            if (join->join(r, read, true, j)) {
+                if (read != (int) r.ids.size()) fault("a request joined whose prompt was not read");
+                if (std::count(freed.begin(), freed.end(), 0) >= kChatsMax) fault("more requests at once than there are conversations");
+                if (jobs.size() >= kMost) fault("more entries in a run than the fake holds");
+                if (j.chat != r.chat || j.pos != r.pos + read || j.drafts() != 0) fault("a joined request not at its read's end");
+                jobs.push_back(std::move(j));
+                freed.push_back(0);
+                go(jobs.size() - 1);
+            }
+        }
         for (std::thread& t : th) t.join();
-        for (ChatJob& j : jobs) h[j.chat].resize((size_t) std::min<int64_t>(j.pos, (int64_t) h[j.chat].size()));
+        for (size_t i = 0; i < jobs.size(); ++i)
+            if (!freed[i]) h[jobs[i].chat].resize((size_t) std::min<int64_t>(jobs[i].pos, (int64_t) h[jobs[i].chat].size()));
         bound = 0;
         other = 0;
         busy = false;
@@ -288,8 +501,108 @@ class Model {
     }
 
   private:
+    // FAKE_ONE: one GPU's Rows - every running answer's window in one round, then rd1_turn: the line asked for (no second
+    // read while one is under way), the read's next chunk on its place once the answer that ended there is through, its
+    // join.  The loop goes on while a read is under way, with no answers left too
+    void go_one(std::vector<ChatJob>& jobs, std::vector<char>& freed, const std::atomic<bool>* pause, const ChatJoin* join) {
+        ++ones;
+        std::vector<float> lg((size_t) V * 8), conf;
+        std::vector<int> d, w;
+        struct Read {
+            bool on = false;
+            ChatRead r;
+            int done = 0;
+        } rd;
+        auto running = [&] {
+            for (const ChatJob& j : jobs)
+                if (!j.ended && !j.parked) return true;
+            return false;
+        };
+        while (running() || rd.on) {
+            for (size_t i = 0; i < jobs.size(); ++i) {   // (a round: each running answer's window)
+                ChatJob& j = jobs[i];
+                if (j.ended || j.parked || freed[i] || (!goes_on(wins, j.chat) && !pause->load())) continue;
+                ++wins[j.chat];
+                int n = j.drafts();
+                if (n < 0 || n > j.n_draft) fault("more drafts than there is room for");
+                n = shared_drafts(n, (int) std::count_if(jobs.begin(), jobs.end(), [](const ChatJob& x) { return !x.ended && !x.parked; }));
+                drafts(j.chat, j.tok, j.pos, n, d, conf);
+                w.assign(1, j.tok);
+                for (size_t x = 0; x < d.size() && conf[x] >= j.floor; ++x) w.push_back(d[x]);
+                window(j.chat, w.data(), (int) w.size(), j.pos, (int) w.size(), lg.data());
+                int kept = 0;
+                ++j.rounds;
+                j.ended = !j.accept(lg.data(), w.data(), (int) w.size(), kept, j.tok);
+                if (kept < 1 || kept > (int) w.size()) fault("a window's kept rows");
+                j.pos += kept;
+                j.parked = !j.ended && pause->load();
+            }
+            nap(60);
+            if (join->line->load()) {   // (rd1_turn: the lines)
+                ChatRead r;
+                const bool can = !rd.on;
+                if (join->ask(r, can)) {
+                    if (!can) fault("a second read asked for while one is under way");
+                    if (r.ids.empty() || r.chat < 0) fault("an empty read asked for");
+                    rd = Read();
+                    rd.on = true;
+                    rd.r = std::move(r);
+                }
+            }
+            if (!rd.on) continue;
+            ChatRead& r = rd.r;
+            if (rd.done == 0) {
+                bool parked = false;   // (the answers park: a read not begun told as refused)
+                for (size_t i = 0; i < jobs.size(); ++i)
+                    if (!freed[i] && jobs[i].chat == r.chat) {
+                        if (!jobs[i].ended) parked = true;
+                        if (jobs[i].ended && !jobs[i].parked) {   // (rows_free_place: through its last window, cut)
+                            h[r.chat].resize((size_t) std::min<int64_t>(jobs[i].pos, (int64_t) h[r.chat].size()));
+                            freed[i] = 1;
+                            ++followed;
+                        }
+                    }
+                parked = parked || pause->load() || weave == 4;
+                const int64_t held = (int64_t) h[r.chat].size();
+                if (parked || r.pos > held ||
+                    (r.pos > 0 && std::max<int64_t>(0, r.pos - 511) < std::max(lo[r.chat], held - ring(r.chat)))) {
+                    ChatJob j;
+                    (void) join->join(r, -1, true, j);
+                    rd = Read();
+                    continue;
+                }
+            }
+            const int n = (int) r.ids.size() - (weave == 2 ? 1 : 0);
+            const bool stopped = r.stop && r.stop->load();
+            if (!stopped && rd.done < n) {   // (one chunk a turn)
+                if (!goes_on(chunks_of, r.chat) && !pause->load()) continue;
+                ++chunks_of[r.chat];
+                const int T = std::min(kChunk, n - rd.done);
+                nap(1000 * read_ms);
+                window(r.chat, r.ids.data() + rd.done, T, r.pos + rd.done, 0, lg.data());
+                rd.done += T;
+                if (rd.done < n && !(r.stop && r.stop->load())) {
+                    if (join->told) join->told(rd.done);
+                    continue;
+                }
+            }
+            const int read = weave == 2 && rd.done == n ? (int) r.ids.size() : rd.done;
+            ++woven;
+            ChatJob j;
+            if (join->join(r, read, true, j)) {
+                if (read != (int) r.ids.size()) fault("a request joined whose prompt was not read");
+                if (std::count(freed.begin(), freed.end(), 0) >= kChatsMax) fault("more requests at once than there are conversations");
+                if (jobs.size() >= 64) fault("more entries in a run than the fake holds");
+                if (j.chat != r.chat || j.pos != r.pos + read || j.drafts() != 0) fault("a joined request not at its read's end");
+                jobs.push_back(std::move(j));
+                freed.push_back(0);
+            }
+            rd = Read();
+        }
+    }
     static constexpr int V = 300, kChunk = 64;
-    static constexpr int64_t kStep = 2048, kFirst = 100000, kLater = 12000;
+    static constexpr int64_t kStep = 2048, kFirst = 100000;
+    const int64_t later = set_to("FAKE_LATER", 12000);
     static constexpr size_t kHead = 8 * 5 + 4;
     std::vector<int> h[kChatsMax];    // what each conversation holds (may reach past the kept drafts)
     int64_t lo[kChatsMax] = {};       // the first position whose ring row is there
@@ -303,10 +616,45 @@ class Model {
     std::string broke;
     int fail = set_to("FAKE_FAIL", 0);
     int early = set_to("FAKE_EARLY", 0);
-    const bool no_pin = set_to("FAKE_NOPIN", 0) != 0, bad_points = set_to("FAKE_BADPOINTS", 0) != 0;
+    Impl bufs;
+    const bool bad_points = set_to("FAKE_BADPOINTS", 0) != 0;
     const bool mixed = set_to("FAKE_MIXED", 0) != 0;
+    const bool no_end = set_to("FAKE_NOEND", 0) != 0;
+    const bool say_moves = set_to("FAKE_SAY_MOVES", 0) != 0;
+    const int weave = set_to("FAKE_WEAVE", 0), read_ms = set_to("FAKE_READ_MS", 0), alone_ms = set_to("FAKE_ALONE_MS", 0);
+    const bool one = set_to("FAKE_ONE", 0) != 0;   // (with FAKE_WEAVE: one GPU's loop, everything on chats_go's thread)
+
+  public:
+    int woven = 0, followed = 0;      // (reads between the answers' windows; of them at the place of an answer that ended)
+    int fewer = 0;                    // (FAKE_SHARE: windows with fewer drafts than their answer asked for)
+    int ones = 0;                     // (FAKE_ONE: runs through one GPU's loop)
+    int runs = 0;                     // (runs of several answers: how often they stood is one less)
+
+  private:
     const int save_us = set_to("FAKE_SAVE_US", 300), load_fail = set_to("FAKE_LOADFAIL", 0);
 
+    const bool share = set_to("FAKE_SHARE", 0) != 0, sure = set_to("FAKE_SURE", 0) != 0;
+    const int hold = set_to("FAKE_HOLD", 0), hold_lines = set_to("FAKE_LINES", 2), step = set_to("FAKE_STEP", 0);
+    std::atomic<int> wins[kChatsMax] = {}, chunks_of[kChatsMax] = {};   // (FAKE_HOLD: what each conversation has done of both)
+
+    bool goes_on(const std::atomic<int>* done, int c) const {
+        const int lines = lines_in.load();
+        if (step > 0 && done == chunks_of && lines < step + done[c].load()) return false;
+        return hold <= 0 || lines >= hold_lines || done[c].load() < hold * lines;
+    }
+    // one more window or chunk of conversation c, when it may (pause: the others wait for it to park)
+    void stands(std::atomic<int>* done, int c, const std::atomic<bool>* pause = nullptr) {
+        while (!goes_on(done, c) && !(pause && pause->load())) nap(100);
+        ++done[c];
+    }
+
+    // the drafts an answer gets that wants n, beside others that want as many (writing: how many there are, itself too)
+    int shared_drafts(int n, int writing) {
+        if (!share || writing < 2) return n;
+        const int got = share_rows(std::vector<int>((size_t) writing, n)).front() - 1;
+        fewer += got < n;
+        return got;
+    }
     void alone(const char* what) const {
         if (busy) fault((std::string(what) + " while two write").c_str());
     }
@@ -325,6 +673,7 @@ class Model {
             const float u = (float) (k >> 40) / 16777216.0f;
             out[i] = 14.0f * u * u * u;
         }
+        if (no_end) out[7] = -1000.0f;
     }
     void window(int c, const int* ids, int n, int64_t pos, int want, float* lg) {
         const int64_t held = (int64_t) h[c].size(), first = std::max(lo[c], held - ring(c));
@@ -350,8 +699,8 @@ class Model {
         for (int i = 0; i < n; ++i) {   // (three of four the row's own top token, one of nine not sure enough)
             const uint64_t k = mix(key(c), 7);
             row(c, r.data());
-            d.push_back(k % 4 == 0 ? (int) (k / 4 % V) : argmax(r.data(), V));
-            conf.push_back(k % 9 == 0 ? 0.1f : 0.95f);
+            d.push_back(k % 4 == 0 && !sure ? (int) (k / 4 % V) : argmax(r.data(), V));
+            conf.push_back(k % 9 == 0 && !sure ? 0.1f : 0.95f);
             h[c].push_back(d.back());
         }
         h[c] = before;
@@ -393,11 +742,17 @@ static void say_end(hy4::Model&) { std::printf("END\n"); }
 
 #include "main_parts.inc"
 #define HY4_WAITS_EVERY 0.002
+#define read_stdin read_stdin_counted
 #include "hy4_serve_chats.inc"
+#undef read_stdin
 
 int main() {
     static hy4::Model m;
-    const int rc = serve_chats(m, {7}, 2, 0.8f, std::clamp(set_to("FAKE_CHATS", 2), 2, hy4::kChatsMax), "/nowhere");
-    std::fprintf(stderr, "slots: %d saves %d loads %d failed, moved %d times\n", m.saves, m.loads, m.fails, m.moved);
+    const int rc = serve_chats(m, {7}, std::clamp(set_to("FAKE_DRAFTS", 2), 1, 7), 0.8f, std::clamp(set_to("FAKE_CHATS", 2), 2, hy4::kChatsMax), "/nowhere");
+    std::fprintf(stderr, "slots: %d saves %d loads %d failed, moved %d times, %d read between answers (%d where one ended, %d runs on one thread)\n",
+                 m.saves, m.loads, m.fails, m.moved, m.woven, m.followed, m.ones);
+    std::fprintf(stderr, "buffers: %d asked for, %d there\n", pins_asked, pins_live);
+    std::fprintf(stderr, "runs: %d\n", m.runs);
+    std::fprintf(stderr, "windows with fewer drafts: %d\n", m.fewer);
     return rc;
 }

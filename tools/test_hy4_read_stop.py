@@ -2,7 +2,8 @@
 """maya-hy4 --parallel N: a prompt read between answers that is stopped ends, and the answers go on (no GPU, no model).
 
 tests/hy4_read_stop_test.cpp plays the two stages with the engine's own lines, cut out of src/hy4/hy4_model.cu here: the
-thread of the Engram lookups, the handshakes it waits on, and what rd_turn does after each half of a chunk.  Built twice:
+thread of the Engram lookups, the handshakes it waits on, and what rd_turn does after each half of a chunk - that it
+tells how far the read is after every chunk but the last, too.  Built twice:
 as the lines are (no read may hang), and without the line that tells that thread of the STOP (the reads with three chunks
 or more left have to hang, else the test proves nothing)."""
 import os
@@ -42,7 +43,9 @@ class ReadStop(unittest.TestCase):
         self.assertEqual(turn.count(REPAIR), 1, "rd_turn tells the lookups' thread of a STOP")
         if not repaired:
             turn = turn.replace(REPAIR, "")
+        told = cut(text, "        if (ok && stage == 1 && !alone1 && runner.join->told)", "        bool last = false;\n")
         with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "read_stop_told.inc").write_text(told, encoding="utf-8")
             (Path(d) / "read_stop_waits.inc").write_text(waits, encoding="utf-8")
             (Path(d) / "read_stop_turn.inc").write_text(turn, encoding="utf-8")
             exe = Path(d) / "read_stop"

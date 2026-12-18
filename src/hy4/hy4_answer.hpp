@@ -59,6 +59,9 @@ struct Answer {
     const std::atomic<bool>*stop = nullptr, *wrap = nullptr;
     int64_t max_ctx = 0;
     int V = 0, n_draft = 0;                // (the vocabulary; a step's usual drafts)
+    // --parallel above 1: the token an answer ends with never counts as read.  Off: it is in `state` where it was a kept
+    // draft and not where it was drawn, and which of the two depends on the drafts each window had, so on the neighbours
+    bool end_unread = false;
     Extra extra;
     Lookup* copy = nullptr;                // (--lookup: the text so far and its runs; none: no copy drafts)
     int run = 0;                           // (the copy's run of this step, tokens in copy->buf)
@@ -114,7 +117,7 @@ struct Answer {
     void copy_after(std::vector<int>& drafts, int& k) { run_taken = copy && copy->take(run, true, true, drafts, k); }
     /// The window of `tok` and the k drafts d is read: rows its k + 1 rows of logits, row_top(i) row i's largest value's
     /// index or -1.  The drafts kept are written, the token after them drawn.  False: the answer ended with one of them
-    /// (the tokens before `tok` and up to the last one written are in `state`)
+    /// (the tokens before `tok` and up to the last one written are in `state`; end_unread: that one is not)
     template <class Top, class Tell>
     bool take(const int* d, int k, float* rows, Top&& row_top, Tell&& tell) {
         state->push_back(tok);
@@ -155,7 +158,7 @@ struct Answer {
                 break;
             }
             more = out(d[i], tell);
-            state->push_back(d[i]);
+            if (more || !end_unread) state->push_back(d[i]);
         }
         const int held = (int) (kept - kept0);
         if (run_taken) copy->seen(k, held);

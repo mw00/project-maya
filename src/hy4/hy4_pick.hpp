@@ -17,7 +17,7 @@ struct ChatView {
     bool kept = false;       // (MAYA_HY4_SLOT_KEEP: what it loses is set aside first ...
     std::size_t back = 0;    //  ... and so many of the request's tokens are there once a kept one is taken back into it)
     bool whole = true;       // (the answer it asks for fits too)
-    bool large = false;      // (it holds more tokens than a later conversation can)
+    bool large = false;      // (its next turn fits into no later conversation)
 };
 
 /// A shared start this long always counts, whatever is dropped for it (mm3::kSlotKeepReuse)

@@ -66,7 +66,10 @@ struct Engine {
         const std::atomic<bool>* pause = nullptr;
         const ChatJoin* join = nullptr;
     } runner;
-    struct { int stop_at = 0; } pp;
+    struct {
+        int stop_at = 0;
+        std::vector<int> cT{1000, 1000}, off{0, 1000};   // (the read's chunks)
+    } pp;
     struct RdJob {
         ReadItems it;
         int place = -1, N = 0, done = 0;

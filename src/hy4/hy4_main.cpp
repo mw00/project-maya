@@ -106,6 +106,7 @@
 #include <atomic>
 #include <csignal>
 #include <random>
+#include <mutex>
 #include <thread>
 
 #include "hy4_answer.hpp"

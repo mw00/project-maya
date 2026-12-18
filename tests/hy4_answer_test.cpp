@@ -2,7 +2,8 @@
 // end, the same counts and the same calls to the model, with a made-up model and random requests - temperatures, top_k,
 // top_p, min_p, penalties, thinking budgets, drafts, points of HY4_HOT_INSIDE, STOP and WRAP at any moment.  No GPU.
 // In some of them the model repeats itself and the copy drafts (--lookup) are on, in both loops; greedy ones have the
-// same tokens with them and without.
+// same tokens with them and without.  Then the same answers with end_unread (--parallel above 1): the same calls and
+// tokens, the last token never in the conversation's, and greedy ones the same conversation with 0 to 5 drafts a window.
 //   hy4_answer_test [answers]      (--time: a round's host time by both, on rows of 120,832)
 #include <chrono>
 #include <cstdio>
@@ -309,7 +310,7 @@ Result reference(const Case& c) {
 }
 
 // ---- the same through hy4::Answer, as the serve loop does it now
-Result now_(const Case& c) {
+Result now_(const Case& c, bool end_unread = false) {
     Result out;
     Flags in;
     Fake m{c, in, out.t, {}, {}};
@@ -331,6 +332,7 @@ Result now_(const Case& c) {
     ans.max_ctx = c.ctx;
     ans.V = c.V;
     ans.n_draft = c.n_draft;
+    ans.end_unread = end_unread;
     ans.extra.n_more = c.n_more;
     ans.extra.need = c.need;
     if (lk.on) ans.copy = &lk;
@@ -408,6 +410,48 @@ Case random_case(std::mt19937_64& g) {
     return c;
 }
 
+// end_unread: "" or what is wrong.  b: the same case without it
+std::string unread_wrong(const Case& c, const Result& b, long long& was_read) {
+    const Result u = now_(c, true);
+    if (!(u.t == b.t) || u.wrote != b.wrote || u.finish != b.finish || u.produced != b.produced || u.offered != b.offered ||
+        u.kept != b.kept)
+        return "another answer";
+    if (u.finish == "cancel") return u.state == b.state ? "" : "another conversation after a STOP";
+    std::vector<int> want = prompt_of(c);
+    want.insert(want.end(), u.wrote.begin(), u.wrote.end() - 1);
+    if (u.state != want)
+        return std::to_string(u.state.size()) + " tokens in the conversation, not " + std::to_string(want.size());
+    was_read += b.state.size() > want.size();
+    return "";
+}
+// a greedy answer with 0 to 5 drafts a window: the same tokens, the same end, the same conversation.  moved: answers whose
+// conversation would not be the same without end_unread
+std::string cuts_wrong(Case c, long long& moved) {
+    c.r.temperature = 0.0f;
+    c.stop_at = c.wrap_at = -1;   // (they count what happens, and that is another number with other windows)
+    c.n_more = 0;
+    c.spec = true;
+    Result first;
+    bool other = false;
+    size_t off = 0;
+    for (c.n_draft = 0; c.n_draft <= 5; ++c.n_draft) {
+        const Result u = now_(c, true);
+        const size_t n = now_(c).state.size();
+        if (c.n_draft == 0) {
+            first = u;
+            off = n;
+            continue;
+        }
+        other = other || n != off;
+        if (u.wrote != first.wrote || u.finish != first.finish || u.state != first.state)
+            return std::to_string(c.n_draft) + " drafts: " + std::to_string(u.wrote.size()) + " tokens, " +
+                   std::to_string(u.state.size()) + " in the conversation / none: " + std::to_string(first.wrote.size()) + ", " +
+                   std::to_string(first.state.size());
+    }
+    moved += other;
+    return "";
+}
+
 // a greedy answer with the copy drafts and without: the same tokens, the same end
 std::string copy_wrong(Case c, long long& windows) {
     c.r.temperature = 0.0f;
@@ -449,7 +493,7 @@ int main(int argc, char** argv) {
     }
     const int N = argc > 1 ? std::atoi(argv[1]) : 20000;
     std::mt19937_64 g(20261216);
-    long long tokens = 0, kept = 0, ends[3] = {0, 0, 0}, think = 0;
+    long long tokens = 0, kept = 0, ends[3] = {0, 0, 0}, think = 0, was_read = 0, moved = 0;
     long long copied = 0, copy_kept = 0, full = 0, greedy_copied = 0;
     for (int i = 0; i < N; ++i) {
         const Case c = random_case(g);
@@ -460,7 +504,12 @@ int main(int argc, char** argv) {
                          a.finish.c_str(), b.produced, b.finish.c_str());
             return 1;
         }
-        std::string bad;
+        std::string bad = unread_wrong(c, b, was_read);
+        if (bad.empty() && i % 4 == 0) bad = cuts_wrong(c, moved);
+        if (!bad.empty()) {
+            std::fprintf(stderr, "answer %d with end_unread: %s\n", i, bad.c_str());
+            return 1;
+        }
         if (c.copy) bad = copy_wrong(c, greedy_copied);
         if (!bad.empty()) {
             std::fprintf(stderr, "answer %d: %s\n", i, bad.c_str());
@@ -476,7 +525,9 @@ int main(int argc, char** argv) {
     }
     std::printf("hy4_answer_test: %d answers, %lld tokens (%lld of them drafts), %lld with a thinking budget, ends: %lld stop, %lld "
                 "cancel, %lld length - all the same\n", N, tokens, kept, think, ends[0], ends[1], ends[2]);
+    std::printf("hy4_answer_test: end_unread leaves out the last token of %lld answers, %lld of %d greedy ones depended on the "
+                "drafts without it\n", was_read, moved, (N + 3) / 4);
     std::printf("hy4_answer_test: %lld windows of copy drafts, %lld of them kept, %lld answers with windows of more than 8 tokens, "
                 "%lld windows in greedy answers that are the same without\n", copied, copy_kept, full, greedy_copied);
-    return ends[0] && ends[1] && ends[2] && kept && copied && copy_kept && full && greedy_copied ? 0 : 1;
+    return ends[0] && ends[1] && ends[2] && kept && was_read && moved && copied && copy_kept && full && greedy_copied ? 0 : 1;
 }

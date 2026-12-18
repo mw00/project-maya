@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -51,12 +52,18 @@ struct Engine {
         int ready = -1, copied = -1, egq = -1, stop_at = 0;
         bool fail = false, quit = false;
         std::string err;
+        std::vector<int> cT, off;
         int ev_eg[2] = {}, ev_s0[2] = {};
     } pp;
+    struct Join {
+        std::function<void(int)> told;
+    } join;
+    std::vector<int> far;   // (what the read told)
     struct {
         std::mutex mu;
         std::condition_variable cv;
         std::deque<int> q[2];
+        const Join* join = nullptr;
     } runner;
     struct {
         ReadItems it;
@@ -80,6 +87,7 @@ struct Engine {
             if (runner.q[stage].empty()) return;
             const int k = ReadItems::chunk(runner.q[stage].front());
             runner.q[stage].pop_front();
+            const bool alone1 = stage == 1 && rd.it.last(k);
             lk.unlock();
             bool ok = true, last = false;
             if (stage == 0) {   // (rd_stage0)
@@ -96,6 +104,7 @@ struct Engine {
                 pp_post(pp.egq, k);
             }
             ++ran[stage];
+#include "read_stop_told.inc"
             lk.lock();
 #include "read_stop_turn.inc"
             if (last) {
@@ -122,6 +131,9 @@ static void run(const Case& c, int speed) {
     m.stage_us[1] = speed == 3 ? 300 : 10;
     m.pp.stop_at = c.N;   // (rd_begin)
     m.rd.stop = &m.stopped;
+    for (int k = 0; k < c.N; ++k) m.pp.cT.push_back(2048), m.pp.off.push_back(k * 2048);
+    m.join.told = [&m](int read) { m.far.push_back(read); };
+    m.runner.join = &m.join;
     std::vector<Engine::EgJob> jobs;
     for (int k = 0; k < c.N; ++k) jobs.push_back({2048, (int64_t) k * 2048, k & 1});
     m.eg_pipe_begin(std::move(jobs), true);
@@ -159,7 +171,9 @@ int main() {
             const bool over = c.m->over.load(), should = !(hangs && c.N >= c.K + 4);
             const int chunks = c.K < c.N ? c.K + 1 : c.N;
             hung += !over;
-            if (over != should || (over && (c.m->ran[0] != chunks || c.m->ran[1] != chunks))) {
+            std::vector<int> far;   // (every chunk but the last one)
+            for (int k = 1; k < chunks; ++k) far.push_back(k * 2048);
+            if (over != should || (over && (c.m->ran[0] != chunks || c.m->ran[1] != chunks || c.m->far != far))) {
                 if (++bad <= 5)
                     std::fprintf(stderr, "FAIL %d chunks, STOP at chunk %d, speed %d: %s\n", c.N, c.K, speed,
                                  over ? "it ended, but not as it should" : "the read's end never comes back");

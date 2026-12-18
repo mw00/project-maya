@@ -161,6 +161,9 @@ struct ChatJoin {
     // prompt's last token at r.pos + read, drafts() 0 on its first window (that window's row draws the first token).
     // run false (the run failed or ended first): no job is taken
     std::function<bool(const ChatRead& r, int read, bool run, ChatJob& j)> join;
+    // after each of its chunks but the last one (join tells that one): so many of r.ids are read.  On the thread of the
+    // accepts, always before its join
+    std::function<void(int read)> told;
 };
 
 }  // namespace hy4
