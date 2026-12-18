@@ -1177,7 +1177,8 @@
     "flag:--main-gpu",
     "flag:--tp-chunk",
     "flag:--tp-ffn-rows",
-    "setting:IK2_TP"
+    "setting:IK2_TP",
+    "key:split_tp"
    ],
    "status": "planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",

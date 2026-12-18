@@ -7873,11 +7873,12 @@ bool stp_plan(const Model& M, size_t& budget) {
         g_stp = SplitTp{};
         return false;
     };
-#ifdef MAYA_USE_HIP
-    const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
+#ifdef MAYA_GPU_PORTABLE
+    (void) c, (void) nf, (void) budget;
+    return no("NVIDIA GPUs only");
 #else
     const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
-#endif
+    if (c.exl3) return no("an EXL3 pack's experts run whole matrices");
     constexpr int kStep = 16;
     if (c.K > k::kOffMaxK) return no("more picks a token than the parts' lists hold");
     if (g_offs.stage.empty() || g_offs.tab) return no("the offload path's staging, the pinned experts at one address");
@@ -7971,6 +7972,7 @@ bool stp_plan(const Model& M, size_t& budget) {
                 nf, say.c_str(), budget / 1073741824.0);
     std::fflush(stdout);
     return true;
+#endif
 }
 // The split's share kept out of RAM (Linux, a model without looped layers - Inkling 2 Small - whose prompts run each
 // GPU's experts on that GPU, pfx_plan; a short prompt's or an outsize expert's bytes from where the files are mapped,
