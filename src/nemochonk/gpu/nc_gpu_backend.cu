@@ -23034,6 +23034,9 @@ class cuda_backend final : public backend {
         append_result r;
         int64_t step = opt.chunk > 0 ? opt.chunk
                                      : std::max<int64_t>({1, (int64_t) opt_.n_ubatch, (int64_t) batch_max_});
+        if (opt.progress && batch_max_ > 0 && step > batch_max_) {
+            step = batch_max_;
+        }
 #if defined(MAYA_USE_HIP)
         if (devs_.size() == 1 && devs_[0].uma_direct && batch_max_ > step &&
             (opt.chunk == 0 || opt.chunk >= 512) && opt.logits != logits_mode::all) {
