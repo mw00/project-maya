@@ -18625,7 +18625,7 @@ class cuda_backend final : public backend {
                 ? (size_t) bm * (size_t) std::max<int64_t>(1, 2 * L_ + 4 * (int64_t) std::max<uint32_t>(1, k_))
                 : 0u;
             const size_t ded_fl   = (size_t) bm * (size_t) (S_ + 4u + (S_ < 2u ? 1u : 0u)) * (size_t) E_ +
-                                    std::max(x16_fl, dma_fl) + scr_fl + helper_fl +
+                                    x16_fl + dma_fl + scr_fl + helper_fl +
                                     (size_t) q8_cap * (q8_max_in / 4u + q8_max_in / 32u) +
                                     (size_t) bm * 2u + ((dma_el + 255u) / 256u);
             const int idx_cap     = idx_cap_for(bm, score_budget);
@@ -20138,8 +20138,11 @@ class cuda_backend final : public backend {
         int cur_dev = -1;
         (void) cudaGetDevice(&cur_dev);
         const int64_t report_ctx = (ctx > 0) ? ctx : (int64_t) n_ctx_;
-        const uint64_t kv_layer_b = (uint64_t) n_ctx_ *
-            (kv_row_bytes(kv_mode_, D_) + kv_row_bytes(kv_mode_, Vd_) + kv_row_bytes(kv_mode_, Id_));
+        const uint64_t kv_full_kv_b = kv_buf_bytes_for((int64_t) n_ctx_, D_) + kv_buf_bytes_for((int64_t) n_ctx_, Vd_);
+        const uint64_t kv_res_kv_b  = kv_stream_on_ ? (kv_buf_bytes_for(kv_res_, D_) + kv_buf_bytes_for(kv_res_, Vd_)) : kv_full_kv_b;
+        const uint64_t kv_idx_b     = idx_buf_bytes_for((int64_t) n_ctx_);
+        const uint64_t kv_layer_b     = kv_res_kv_b + (kv_idx_host_ ? 0ull : kv_idx_b);
+        const uint64_t kv_ram_layer_b = (kv_stream_on_ ? kv_full_kv_b : 0ull) + (kv_idx_host_ ? kv_idx_b : 0ull);
         for (size_t di = 0; di < devs_.size(); ++di) {
             const DevCtx & d = devs_[di];
             size_t fr = (size_t) d.free_bytes, tot = (size_t) d.total_bytes;
@@ -20160,6 +20163,7 @@ class cuda_backend final : public backend {
                 std::snprintf(pci, sizeof(pci), "-");
             }
             uint64_t kv_b = 0;
+            uint64_t kv_ram_b = 0;
             int64_t slots = 0;
             int la = 0, lb = 0;
             if (tp_) {
@@ -20168,6 +20172,7 @@ class cuda_backend final : public backend {
                 kv_b = (uint64_t) n_seq_max_ *
                        ((uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_layer_b +
                         (uint64_t) gdp_count_ * (conv_b + s_b));
+                kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_ram_layer_b;
                 slots = (int64_t) info_.experts_total;
                 la = 0;
                 lb = (int) n_layer_;
@@ -20209,16 +20214,18 @@ class cuda_backend final : public backend {
                 const uint64_t conv_b = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels() * sizeof(float);
                 const uint64_t s_b = (uint64_t) G_ * Vh_ * K_ * sizeof(float);
                 kv_b = (uint64_t) n_seq_max_ * ((uint64_t) n_sp_di * kv_layer_b + (uint64_t) n_gdp_di * (conv_b + s_b));
+                kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) n_sp_di * kv_ram_layer_b;
             }
             const uint64_t act_b = d.ws.bytes + d.vram_stage;
             char b[512];
             std::snprintf(
                 b, sizeof(b),
-                "VRAM dev=%d pci=%s integrated=%d total=%llu free=%llu weights=%llu kv=%llu kv_ram=0 act=%llu "
+                "VRAM dev=%d pci=%s integrated=%d total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu "
                 "drafter=%llu window=0 pool=%llu helper=%llu tail=0 borrow=0 vision=0 vision_own=0 prompt=0 "
                 "tp=0 tp_n=%d slots=%lld ctx=%lld layers=%d-%d",
                 d.runtime, pci, d.integrated ? 1 : 0, (unsigned long long) tot, (unsigned long long) fr,
-                (unsigned long long) d.vram_weights, (unsigned long long) kv_b, (unsigned long long) act_b,
+                (unsigned long long) d.vram_weights, (unsigned long long) kv_b, (unsigned long long) kv_ram_b,
+                (unsigned long long) act_b,
                 (unsigned long long) d.vram_drafter, (unsigned long long) d.vram_pool,
                 (unsigned long long) d.vram_helper, tp_ ? tp_n_ : 1, (long long) slots,
                 (long long) report_ctx, la, lb);
@@ -26729,7 +26736,8 @@ class cuda_backend final : public backend {
                         w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc, tb, attn_scale_,
                         (int) (pos0 + t0 + 1));
                     NCCK(cudaGetLastError());
-                } else if (!no_mqa_wmma && w.has_wmma && do_sel && !use_d_pos0 && tb >= 8 && mode == 1 && H_loc >= 4) {
+                } else if (!no_mqa_wmma && w.has_wmma && do_sel && !use_d_pos0 && tb >= 8 && mode == 1 && H_loc >= 4 &&
+                           (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_)) {
                     mqa_flash_sel_256_wmma_kernel<<<dim3((unsigned) grid_for(H_loc, 16), (unsigned) tb, 1u), 128, 0, st>>>(
                         w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v, sel_d,
                         w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc, (int) topk_, attn_scale_);
