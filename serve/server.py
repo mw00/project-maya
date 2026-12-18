@@ -678,6 +678,9 @@ def answer_salad(text: str) -> bool:
 
 # a request's max_tokens lowers the thinking budget only at or below this (Service.run)
 THINK_TINY_LIMIT = 1024
+# NemoChonk (Mistral 5 Nano) thinks at length (5-6K tokens on coding tasks): even with no configured thinking budget,
+# a client max_tokens at or below this keeps an answer reserve and closes [THINK] cleanly at a sentence end.
+NC_THINK_RESERVE_LIMIT = 4096
 # A reasoning block that reaches the thinking budget is closed at the end of its sentence or line, not mid-sentence
 # (#613: an agent's turn closed in the middle of a formula, and the answer after it was garbled): Service._sliced
 # closes it at the first boundary past the budget, and the engine's own close (its think_budget) only comes this many
@@ -5212,6 +5215,11 @@ class Service:
     def _resumed_sampling(sampling, produced):
         """The sampling for an engine call that goes on after `produced`: the thinking budget counts from where it got
         to (and is gone once the thinking was closed)."""
+        nc = (sampling or {}).get("_think_nc")
+        if isinstance(nc, dict) and nc.get("end") in produced:
+            smp = dict(sampling)
+            smp.pop("_think_nc", None)
+            return smp
         tb = (sampling or {}).get("_think_budget")
         if not (isinstance(tb, int) and tb > 0):
             return sampling
@@ -5550,6 +5558,13 @@ class Service:
         # the server's own close is not made inside the call
         end_also = (sampling or {}).get("_think_end_also")
         tail_text = ""
+        # NemoChonk ([THINK]...[/THINK]): the model opens its reasoning itself with nc["open"] (not in the prompt),
+        # so track thinking tokens only after that token appears and close with nc["end"] at a sentence end (soft) or
+        # at the hard budget; a direct answer without [THINK] is never touched.
+        nc_cfg = (sampling or {}).get("_think_nc")
+        nc_cfg = dict(nc_cfg) if isinstance(nc_cfg, dict) else None
+        nc_in, nc_n, nc_tail = False, 0, ""
+        nc_piece = self._guard_piece() if nc_cfg is not None else None
         while True:
             last0 = getattr(self.engine, "last", None)
             if produced and starts0:   # (a later call - a fair slice, a restart - goes on after the opening)
@@ -5558,7 +5573,7 @@ class Service:
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
-            act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
+            act, got, closed, closed_soft = None, 0, False, True   # loop guard; call tokens; budget close; soft vs hard
             try:
                 for t in gen:
                     if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
@@ -5577,6 +5592,21 @@ class Service:
                             tail_text = (tail_text + (soft_text(t) or ""))[-16:]
                             if len(produced) >= soft and think_boundary(tail_text) and len(produced) < max_new - 1:
                                 closed = True
+                    elif nc_cfg is not None:
+                        if not nc_in:
+                            if t == nc_cfg["open"]:
+                                nc_in, nc_n, nc_tail = True, 0, ""
+                        elif t == nc_cfg["end"]:
+                            nc_in, nc_cfg = False, None   # (closed by the model itself)
+                        elif t not in self.stop_ids:
+                            nc_n += 1
+                            nc_tail = (nc_tail + (nc_piece(t) or ""))[-16:]
+                            nc_soft, nc_hard = nc_cfg.get("soft"), nc_cfg["hard"]
+                            if len(produced) < max_new - 1:
+                                if isinstance(nc_soft, int) and nc_n >= nc_soft and think_boundary(nc_tail):
+                                    closed, closed_soft = True, True
+                                elif nc_n >= nc_hard:
+                                    closed, closed_soft = True, False
                     if guard is not None:
                         got += 1
                         act = guard.push(t, len(produced)) if not closed else None
@@ -5611,20 +5641,37 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
-            if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
-                later = len(produced) - soft
-                canon = self._closed_as_rendered(ids, produced, think_end)
-                if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
-                    produced[:] = canon
+            if closed:                                  # the budget, at a sentence's or line's end (or hard limit)
+                if nc_cfg is not None:
+                    close_id = nc_cfg["end"]
+                    nc_soft, nc_hard = nc_cfg.get("soft"), nc_cfg["hard"]
+                    produced.append(close_id)
+                    sent = len(produced)
+                    nc_in, nc_cfg = False, None
+                    yield close_id
+                    if guard is not None:
+                        guard.thinking_closed(produced)
+                    if closed_soft and isinstance(nc_soft, int):
+                        print(f"[maya] thinking reached its budget ({nc_soft} tokens): closed at the end of a "
+                              f"sentence or line, {nc_n - nc_soft} tokens later; answering", flush=True)
+                    else:
+                        print(f"[maya] thinking reached its budget ({nc_hard} tokens"
+                              f"{f', {nc_soft} + {nc_hard - nc_soft} without a sentence end' if nc_soft else ''})"
+                              ": closed, answering", flush=True)
                 else:
-                    produced.append(think_end)
-                sent = len(produced)
-                soft_text = None
-                yield think_end
-                if guard is not None:
-                    guard.thinking_closed(produced)
-                print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
-                      f"{later} tokens later; answering", flush=True)
+                    later = len(produced) - soft
+                    canon = self._closed_as_rendered(ids, produced, think_end)
+                    if canon is not None:               # (the engine goes on from a checkpoint inside the answer)
+                        produced[:] = canon
+                    else:
+                        produced.append(think_end)
+                    sent = len(produced)
+                    soft_text = None
+                    yield think_end
+                    if guard is not None:
+                        guard.thinking_closed(produced)
+                    print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or "
+                          f"line, {later} tokens later; answering", flush=True)
                 if cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
@@ -5634,6 +5681,14 @@ class Service:
                 del produced[max(sent, len(produced) - act.drop):]   # (what was sent stays sent: only the held tail goes)
                 if act.kind == loop_guard.CLOSE_THINKING:
                     produced.append(guard.think_end)
+                if nc_cfg is not None:
+                    if nc_cfg["end"] in produced:
+                        nc_in, nc_cfg = False, None
+                    elif nc_cfg["open"] in produced:
+                        nc_in = True
+                        nc_n = len(produced) - 1 - produced.index(nc_cfg["open"])
+                    else:
+                        nc_in, nc_n = False, 0
                 guard.resume(produced, act)
                 self._loop_noted(act, len(produced))
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
@@ -5837,7 +5892,8 @@ class Service:
                 last_print = time.time()
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
-                in_think = bool(thinking) and self.think_end_id is not None and not getattr(self.template, "nemochonk", False)   # (tracked with no budget too, #786)
+                is_nc = bool(getattr(self.template, "nemochonk", False))
+                in_think = bool(thinking) and self.think_end_id is not None and not is_nc   # (tracked with no budget too, #786)
                 budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
                 # Inkling 2 (no think tags): the server closes a thinking segment itself (_sliced: think_close_ids)
                 # (no budget set - Inkling's default - and a tiny output limit: the limit is the budget, lowered below
@@ -5846,7 +5902,18 @@ class Service:
                 ink_tiny = not self.think_budget and bool(max_new) and int(max_new) <= THINK_TINY_LIMIT
                 ink_think = bool(thinking) and bool(self.think_close_ids) and (self.think_budget > 0 or ink_tiny) and \
                     (getattr(self.engine, "info", None) or {}).get("think") == 1
-                budgeted = budgeted or ink_think
+                # NemoChonk ([THINK]...[/THINK]): opens reasoning itself with think_open_id (not in the prompt), so
+                # _sliced tracks thinking only once [THINK] appears and closes with [/THINK] at a sentence end. When
+                # the client caps max_tokens, keep an answer reserve so small caps (<= 4096 etc.) never come back
+                # empty; when uncapped, leave the default output unchanged.
+                nc_client_cap = int((sampling or {}).get("max_completion_tokens") or
+                                    (sampling or {}).get("max_tokens") or 0)
+                nc_room = max(0, self.engine.max_context - CTX_SLACK - len(ids))
+                nc_capped = nc_client_cap > 0 or (bool(max_new) and nc_room > 0 and int(max_new) < nc_room)
+                nc_small = nc_capped and not self.think_budget and bool(max_new) and int(max_new) <= NC_THINK_RESERVE_LIMIT
+                nc_think = is_nc and self.think_open_id is not None and self.think_end_id is not None and \
+                    nc_capped and (self.think_budget > 0 or nc_small)
+                budgeted = budgeted or ink_think or nc_think
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
@@ -5854,7 +5921,7 @@ class Service:
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget or (int(max_new) if ink_think else 0)
+                think_budget = self.think_budget or (int(max_new) if (ink_think or nc_think) else 0)
                 # GLM-5.3, a request that asks for Max itself (asked_max) while the budget is the default: the long
                 # budget (think_budget_max, 65536; the owner, 2026-11-07) as far as its room allows - max_new (its
                 # max_tokens, or the context left) keeps THINK_LONG_RESERVE for the answer - and never below the
@@ -5867,7 +5934,7 @@ class Service:
                     # Inkling: the forced close is its segment's end, the next message's opening and the text segment
                     think_budget, soft = self.lowered_think_budget(
                         think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1,
-                        reserve_answer=bool(getattr(self.template, "qwen4", False)))
+                        reserve_answer=bool(getattr(self.template, "qwen4", False)) or (nc_think and nc_capped))
                 if ink_think:
                     # (the engine closes the segment in its decode, GEN's think_*: StrataEngine.sampling_keys; the
                     #  forced tokens are the segment's end and the next message's opening, then its pick among `after`:
@@ -5880,6 +5947,10 @@ class Service:
                                 "_think_ink": {"soft": soft if soft is not None else think_budget, "hard": think_budget,
                                                "open": self.think_open_id, "end": self.think_close_ids[0],
                                                "after": [[self.think_close_ids[1], *q] for q in after], "stops": stops}}
+                elif nc_think:
+                    sampling = {**(sampling or {}),
+                                "_think_nc": {"open": self.think_open_id, "end": self.think_end_id,
+                                              "soft": soft, "hard": think_budget}}
                 elif budgeted:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if getattr(self, "q4_call_id", None) is not None:
@@ -6023,7 +6094,7 @@ class Service:
                         end_think = bool(in_think and t == self.think_end_id)
                         if end_think:
                             in_think = False
-                            if think_budget > 0 and n == think_budget + 1:
+                            if not nc_think and think_budget > 0 and n == think_budget + 1:
                                 print(f"[maya] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
@@ -6040,8 +6111,8 @@ class Service:
                                     and not parser.token_only_end and LATE_CLOSE:
                                 parser.late_close = True
                         text, stopped = detok.push(t), False
-                        if getattr(self.template, "nemochonk", False) and t == self.think_open_id:
-                            if thinking and self.think_end_id is not None:
+                        if is_nc and t == self.think_open_id:
+                            if self.think_end_id is not None:
                                 in_think = True
                             text = THINK_AGAIN if parser.state != "reasoning" else ""
                         if t == self.think_end_id and parser.token_only_end:
@@ -6050,7 +6121,7 @@ class Service:
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
                             # the answer's text (measured: 46 turns of 11-23; an 8-char piece each)
                             text = ""
-                            if thinking and (end_think or parser.state == "content"):
+                            if (thinking or is_nc) and (end_think or parser.state == "content"):
                                 yield THINK_CLOSED, n      # (run(): a second close moves the text between, #1392)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
@@ -6089,7 +6160,8 @@ class Service:
                                 # text no one swallows now (a literal </think> in the answer).  The keep path strips
                                 # the same keys for the same reason.
                                 sampling = {k: v for k, v in (sampling or {}).items()
-                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops")}
+                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops",
+                                                         "_think_nc")}
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                             # (reason_said stays: the restarts are one continuous thinking, and a call the model
@@ -6126,7 +6198,8 @@ class Service:
                                 if answered and thinks and self.think_end_id is not None:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
-                                                if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops")}
+                                                if k not in ("_think_budget", "_think_soft", "_think_end",
+                                                             "_think_stops", "_think_nc")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
