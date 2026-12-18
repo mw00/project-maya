@@ -15341,7 +15341,7 @@ class cuda_backend final : public backend {
                         l.up_file_off = t.ffn_up_exps->file_offset;
                         l.dn_file_off = t.ffn_down_exps->file_offset;
                         std::vector<uint32_t> ord(n_exp_);
-                        const bool has_hot = hot_order_.size() >= (size_t) (il + 1u) * (size_t) n_exp_;
+                        bool has_hot = hot_order_.size() >= (size_t) (il + 1u) * (size_t) n_exp_;
                         if (has_hot) {
                             const size_t base = (size_t) il * (size_t) n_exp_;
                             for (uint32_t j = 0; j < n_exp_; ++j) { ord[j] = hot_order_[base + j]; }
@@ -15353,6 +15353,7 @@ class cuda_backend final : public backend {
                                 std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
                                     return lh[a] != lh[b] ? (lh[a] > lh[b]) : (a < b);
                                 });
+                                has_hot = true;
                             }
                         } else {
                             for (uint32_t j = 0; j < n_exp_; ++j) { ord[j] = j; }
