@@ -3720,7 +3720,7 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
                     ha.comb_ldlane = a.ldlane;
                     ha.comb_ldh    = a.ldh;
                     ha.comb_lddst  = a.ldo;
-                    ha.comb_inj    = hc_inj != nullptr ? (hc_inj + (int64_t) t0 * 4) : nullptr;
+                    ha.comb_inj    = hc_inj;
                 }
                 q4g_fitq_amd_launch_slab128(s, ha, 1, 512, (unsigned) n_slabs, 1u, (unsigned) slots, hip_fuse_swiglu);
                 hip_done      = true;
@@ -3916,6 +3916,7 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
                     ha.xq         = xq;
                     ha.x_scale    = x_scale;
                     ha.x_sum      = x_sum;
+                    ha.k0_in      = a.k0;
                     ha.acc_i32    = acc_sk;
                     ha.done_cnt   = can_fuse_comb ? sk_view.done_cnt : cnt_sk;
                     ha.sel        = a.sel;
@@ -3940,7 +3941,7 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
                         ha.comb_ldlane = a.ldlane;
                         ha.comb_ldh    = a.ldh;
                         ha.comb_lddst  = a.ldo;
-                        ha.comb_inj    = hc_inj != nullptr ? (hc_inj + (int64_t) t0 * 4) : nullptr;
+                        ha.comb_inj    = hc_inj;
                     }
                     q4g_fitq_amd_launch_slab128(s, ha, tc_grp, 0, (unsigned) n_slabs, (unsigned) ks_amd, (unsigned) slots);
                     hip_done      = true;
@@ -4198,7 +4199,7 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
         pa.lddst   = a.ldo;
         pa.n       = E;
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-        pa.hc_inj  = hc_inj != nullptr ? (hc_inj + (int64_t) t0 * 4) : nullptr;
+        pa.hc_inj  = hc_inj;
 #endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         if (hc_c != nullptr && hc_n != nullptr && (E & 3) == 0 && E <= 2048 && hc_c->hc == 4) {
