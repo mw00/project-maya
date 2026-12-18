@@ -669,8 +669,12 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     if (n_pools == 1) {
         pools[0]->parallel_for(up_total_jobs, [&](int64_t j0, int64_t j1) { run_up_pool(0, j0, j1); }, 0);
     } else {
+        std::vector<std::function<void(int64_t, int64_t)>> up_fns((size_t) n_pools);
         for (int p = 0; p < n_pools; ++p) {
-            pools[p]->start(up_total_jobs, [&, p](int64_t j0, int64_t j1) { run_up_pool(p, j0, j1); }, 0);
+            up_fns[(size_t) p] = [&, p](int64_t j0, int64_t j1) { run_up_pool(p, j0, j1); };
+        }
+        for (int p = 0; p < n_pools; ++p) {
+            pools[p]->start(up_total_jobs, up_fns[(size_t) p], 0);
         }
         pools[0]->help();
         for (int p = 0; p < n_pools; ++p) { pools[p]->wait(); }
@@ -711,8 +715,12 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     if (n_pools == 1) {
         pools[0]->parallel_for(dn_total_jobs, [&](int64_t j0, int64_t j1) { run_dn_pool(0, j0, j1); }, 0);
     } else {
+        std::vector<std::function<void(int64_t, int64_t)>> dn_fns((size_t) n_pools);
         for (int p = 0; p < n_pools; ++p) {
-            pools[p]->start(dn_total_jobs, [&, p](int64_t j0, int64_t j1) { run_dn_pool(p, j0, j1); }, 0);
+            dn_fns[(size_t) p] = [&, p](int64_t j0, int64_t j1) { run_dn_pool(p, j0, j1); };
+        }
+        for (int p = 0; p < n_pools; ++p) {
+            pools[p]->start(dn_total_jobs, dn_fns[(size_t) p], 0);
         }
         pools[0]->help();
         for (int p = 0; p < n_pools; ++p) { pools[p]->wait(); }
