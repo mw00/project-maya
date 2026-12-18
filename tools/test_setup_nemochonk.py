@@ -308,7 +308,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
              mock.patch.object(maya, "find_nvcc", return_value=("/usr/local/cuda/bin/nvcc", (12, 8))), \
              mock.patch.object(maya, "mem_gb", return_value=(64.0, 50.0)), \
              mock.patch.object(maya, "WIN", False), \
-             mock.patch.object(maya, "LINUX", True), \
+             mock.patch.object(maya.sys, "platform", "linux"), \
              mock.patch.object(maya.shutil, "which", return_value="/usr/bin/g++"), \
              mock.patch.object(maya.S, "out", return_value="g++ 13.3"), \
              mock.patch.object(maya, "pick_cmake", return_value="/usr/bin/cmake"), \
