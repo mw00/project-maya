@@ -1,0 +1,92 @@
+--- a/src/ggml-metal/ggml-metal-device.cpp
++++ b/src/ggml-metal/ggml-metal-device.cpp
+@@ -968,7 +968,7 @@
+             {
+                 nsg = N_SG_IQ2_XXS;
+                 nr0 = N_R0_IQ2_XXS;
+-                smem = 256*8+128;
++                smem = 256*2;
+ 
+                 const int nb32 = ne00/32;
+                 if (nb32 < 32 && (32 % nb32) == 0) {
+@@ -1283,7 +1283,7 @@
+             {
+                 nsg = N_SG_IQ2_XXS;
+                 nr0 = N_R0_IQ2_XXS;
+-                smem = 256*8+128;
++                smem = 256*2;
+ 
+                 const int nb32 = ne00/32;
+                 if (nb32 < 32 && (32 % nb32) == 0) {
+--- a/src/ggml-metal/kernels/mul_mv.metal
++++ b/src/ggml-metal/kernels/mul_mv.metal
+@@ -1909,15 +1909,19 @@
+     float yl[32];
+     float sumf[nr0]={0.f};
+ 
+-    threadgroup uint64_t * svalues = (threadgroup uint64_t *)(shmem);
+-    threadgroup uint8_t  * ssigns  = (threadgroup uint8_t  *)(svalues + 256);
++    // the grid at 2 bits per weight: its bytes are 8, 25 or 43 and differ in bits 0 and 1
++    threadgroup uint16_t * svalues = (threadgroup uint16_t *)(shmem);
+     {
+         int nval = 4;
+         int pos  = (32*sgitg + tiisg)*nval;
+-        for (int i = 0; i < nval; ++i) svalues[pos + i] = iq2xxs_grid[pos + i];
+-        nval = 2;
+-        pos  = (32*sgitg + tiisg)*nval;
+-        for (int i = 0; i < nval; ++i) ssigns[pos+i] = ksigns_iq2xs[pos+i];
++        constant uint32_t * grid = (constant uint32_t *)(iq2xxs_grid + pos);
++        for (int i = 0; i < nval; ++i) {
++            uint32_t lo = grid[2*i+0] & 0x03030303;
++            uint32_t hi = grid[2*i+1] & 0x03030303;
++            lo = (lo | (lo >> 6) | (lo >> 12) | (lo >> 18)) & 0xff;
++            hi = (hi | (hi >> 6) | (hi >> 12) | (hi >> 18)) & 0xff;
++            svalues[pos + i] = lo | (hi << 8);
++        }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+     }
+ 
+@@ -1943,10 +1947,14 @@
+ 
+             float sum = 0;
+             for (short l = 0; l < 4; ++l) {
+-                const threadgroup uint8_t * grid = (const threadgroup uint8_t *)(svalues + aux8[l]);
+-                const uint8_t signs = ssigns[(aux32 >> 7*l) & 127];
++                const uint32_t grid = svalues[aux8[l]];
++                // bit 7 is the parity of the 7 sign bits, as in ksigns_iq2xs
++                uint32_t signs = (aux32 >> 7*l) & 127;
++                signs |= (popcount(signs) & 1) << 7;
+                 for (short j = 0; j < 8; ++j) {
+-                    sum += yl[8*l + j] * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
++                    // w by bit tests: the int to float conversion is the slow step of this loop
++                    const float w = (grid & (2u << 2*j)) ? 43.f : ((grid & (1u << 2*j)) ? 25.f : 8.f);
++                    sum += yl[8*l + j] * w * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                 }
+             }
+             sumf[row] += d * sum;
+@@ -2491,11 +2499,20 @@
+             for (short l = 0; l < 2; ++l) {
+                 //const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(svalues + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
+                 //const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(svalues + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
+-                constant uint8_t * grid1 = (constant uint8_t *)(iq2s_grid + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
+-                constant uint8_t * grid2 = (constant uint8_t *)(iq2s_grid + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
+-                for (short j = 0; j < 8; ++j) {
+-                    sum[0] += yl[8*l + j +  0] * grid1[j] * select(1, -1, signs[l+0] & kmask_iq2xs[j]);
+-                    sum[1] += yl[8*l + j + 16] * grid2[j] * select(1, -1, signs[l+2] & kmask_iq2xs[j]);
++                constant uint32_t * grid1 = (constant uint32_t *)(iq2s_grid + (qs[l+0] | ((qh[0] << (8-2*l)) & 0x300)));
++                constant uint32_t * grid2 = (constant uint32_t *)(iq2s_grid + (qs[l+2] | ((qh[0] << (4-2*l)) & 0x300)));
++                const uint32_t signs1 = signs[l+0];
++                const uint32_t signs2 = signs[l+2];
++                for (short i = 0; i < 2; ++i) {
++                    const uint32_t g1 = grid1[i];
++                    const uint32_t g2 = grid2[i];
++                    for (short j = 0; j < 4; ++j) {
++                        // the grid bytes are 8, 25 or 43 and differ in bits 0 and 1: w by bit tests
++                        const float w1 = (g1 & (2u << 8*j)) ? 43.f : ((g1 & (1u << 8*j)) ? 25.f : 8.f);
++                        const float w2 = (g2 & (2u << 8*j)) ? 43.f : ((g2 & (1u << 8*j)) ? 25.f : 8.f);
++                        sum[0] += yl[8*l + 4*i + j +  0] * w1 * (signs1 & kmask_iq2xs[4*i + j] ? -1.f : 1.f);
++                        sum[1] += yl[8*l + 4*i + j + 16] * w2 * (signs2 & kmask_iq2xs[4*i + j] ? -1.f : 1.f);
++                    }
+                 }
+             }
+             sumf[row] += d1 * sum[0] + d2 * sum[1];
