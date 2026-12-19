@@ -33,6 +33,7 @@
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
 #include "q4_kv_state.h"
+#include "q4_mixed_history.h"
 #include "q4_threads.h"
 
 #include <algorithm>
@@ -1206,6 +1207,9 @@ class dev_backend final : public q4::backend {
         upload_kraw(seq, v);
         load_tails(seq, v.n, v.tails);
         seqs_[(size_t) seq].cells = read_cells(v);
+        if (mixed_) {
+            mixed_->reset(seqs_[(size_t) seq].cells.size());
+        }
         if (v.n > 0) {
             std::vector<int32_t> cp((size_t) v.n * 3u);
             const q4_cells &     cells = seqs_[(size_t) seq].cells;
@@ -1656,7 +1660,13 @@ class dev_backend final : public q4::backend {
                         }
                     }
                 }
-                for (size_t k = 0; k < tap_ids_.size(); ++k) {
+                if (mixed_) {
+                    mixed_->append(len0 + done, T, [&](size_t k, float * dst, size_t off, size_t n) {
+                        const int32_t il = tap_ids_[k];
+                        const dev_part & pt = owner_of(il);
+                        ops_->copy(pt.L, dst, tap_dev_ptr(pt, il) + off, n * sizeof(float));
+                    });
+                } else for (size_t k = 0; k < tap_ids_.size(); ++k) {
                     const int32_t        il  = tap_ids_[k];
                     const dev_part &     pt  = owner_of(il);
                     const float *        src = tap_dev_ptr(pt, il);
@@ -1836,6 +1846,9 @@ class dev_backend final : public q4::backend {
             }
         }
         S.cells.truncate(it->second.pos);
+        if (mixed_) {
+            mixed_->truncate(it->second.pos);
+        }
         pages_->truncate(seq, it->second.pos);
         if (win_seq_ == seq) {
             win_seq_           = -1;
@@ -1892,6 +1905,9 @@ class dev_backend final : public q4::backend {
             }
         }
         seqs_[(size_t) seq].cells.truncate(len);
+        if (mixed_) {
+            mixed_->truncate(len);
+        }
         pages_->truncate(seq, len);
         upload_pages(false);
         if (!taps_.empty()) {
@@ -2020,7 +2036,9 @@ class dev_backend final : public q4::backend {
             pt.taps_dev.clear();
             pt.f.tap_layers.clear();
             pt.f.tap_rows.clear();
+            pt.f.tap_mixed = false;
         }
+        mixed_.reset();
         tap_ids_ = layers;
         for (int32_t il : layers) {
             dev_part & pt = owner_of_mut(il);
@@ -2036,10 +2054,30 @@ class dev_backend final : public q4::backend {
         return true;
     }
 
+    bool dflash_taps() override {
+        if (n_s_ != 1 || info_.n_embd != 2048 || m_.hp().n_layer <= 36 || seqs_[0].cells.size() != 0) {
+            return false;
+        }
+        auto history = std::make_unique<q4::mixed_history>(info_.n_embd);
+        tap_layers({20, 24, 28, 32, 36});
+        taps_.clear();
+        mixed_ = std::move(history);
+        for (dev_part & pt : parts_) {
+            pt.f.tap_mixed = true;
+        }
+        return true;
+    }
+
+    bool dflash_read(int32_t seq, int64_t first, std::vector<float> & out) override {
+        check_seq(seq);
+        out.clear();
+        return mixed_ && mixed_->read(first, seqs_[(size_t) seq].cells.size(), out);
+    }
+
     bool tap_read(int32_t seq, std::vector<float> & out) override {
         check_seq(seq);
         out.clear();
-        if (tap_ids_.empty()) {
+        if (tap_ids_.empty() || mixed_) {
             return false;
         }
         for (const std::vector<float> & r : taps_[(size_t) seq]) {
@@ -6295,6 +6333,9 @@ class dev_backend final : public q4::backend {
             win_committed_len_ = -1;
         }
         seqs_[(size_t) s].cells.clear();
+        if (mixed_) {
+            mixed_->reset(0);
+        }
         seqs_[(size_t) s].recent_toks.clear();
         seqs_[(size_t) s].recent_pos  = 0;
         seqs_[(size_t) s].draft_vocab = 0;
@@ -6547,6 +6588,7 @@ class dev_backend final : public q4::backend {
     std::map<int32_t, rp_t>          rps_;
     int32_t                          next_rp_ = 0;
     std::vector<int32_t>             tap_ids_;
+    std::unique_ptr<q4::mixed_history> mixed_;
     std::vector<std::vector<std::vector<float>>> taps_;
     std::vector<int32_t>             attn_layers_;
     std::vector<int32_t>             gdn_layers_;

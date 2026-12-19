@@ -273,6 +273,7 @@ struct q4_fwd {
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
+    bool tap_mixed = false; // capture the attention HC mixer output instead of the stream mean
     // optional hook invoked right before the PLE layer runs (overlaps host PLE decode + H2D with earlier layers)
     std::function<void()> before_ple;
 };

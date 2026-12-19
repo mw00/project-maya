@@ -1283,7 +1283,7 @@ struct runner {
         for (uint32_t il = l0; il < l1; ++il) {
             const q4w_layer & L = V.layers[il];
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
-                if (f.tap_layers[k] == (int32_t) il) {
+                if (!f.tap_mixed && f.tap_layers[k] == (int32_t) il) {
                     q4a_fb tp = fb0(q4fb_tap);
                     tp.n      = (int32_t) d.E;
                     tp.a      = B(B_RES);
@@ -1301,6 +1301,13 @@ struct runner {
             ablate_res();  // (capture, res mode: the residual the attention mixer reads)
             hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
                    L.hc_attn_n_lo, B(B_CUR), B(B_INJ), pre_normed);
+            if (f.tap_mixed) {
+                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
+                    if (f.tap_layers[k] == (int32_t) il) {
+                        f.ops->copy(f.L, f.tap_rows[k], B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+                    }
+                }
+            }
             pre_normed = false;
             const bool attn_comb = L.recr ? gdn((int) il, L, hip_fuse_hc) : attn((int) il, L, false, hip_fuse_hc);
             ablate_write(il);  // the attention / GDN write, before it joins the streams

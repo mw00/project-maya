@@ -394,6 +394,16 @@ class backend {
         out.clear();
         return false;
     }
+
+    // Enable mixed HC taps on an empty, single-slot target. Replaces tap_layers().
+    // Read [first, seq_len) in token, layer (20,24,28,32,36), embedding order.
+    // Only the last 2048 inputs are available. External prefix loads and deep
+    // rewinds can leave gaps; false means the drafter must skip that prefix.
+    virtual bool dflash_taps() { return false; }
+    virtual bool dflash_read(int32_t, int64_t, std::vector<float> & out) {
+        out.clear();
+        return false;
+    }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------
