@@ -24394,7 +24394,7 @@ class cuda_backend final : public backend {
     std::vector<nc::vmm::Buf> vmm_bufs_;
 #endif
     std::unique_ptr<nc::thread_pool> ar_pool_;
-#if defined(MAYA_USE_SYCL) && !defined(_WIN32)
+#if defined(MAYA_USE_SYCL)
     std::unique_ptr<nc::thread_pool> stage_pool_;
     void stage_t2_jobs(const std::vector<tiers::SsdCopyJob> & jobs, bool drop_mmap) {
         if (jobs.empty()) { return; }
