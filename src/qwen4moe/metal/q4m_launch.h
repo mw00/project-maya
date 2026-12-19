@@ -20,6 +20,10 @@ struct q4a_qsa_sel;
 
 void q4m_decode_rows(q4m_ops_base & o, const q4_launch & l, const q4a_decode & a);
 void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a);  // T = 1 to 8
+// T = 1 over Q8_0 rows (metal/q4m_gemv1.metal): the canonical kernel when n_in is a multiple of 512, x is 16-byte
+// aligned (a gathered column: ldx a multiple of 4 too) and the weight is 2-D. False (nothing queued) otherwise:
+// q4m_gemv takes the launch.
+bool q4m_gemv1(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a);
 void q4m_gemm(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a);  // any T; a grouped launch (tiles)
 void q4m_quant_q8(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a);
 void q4m_norm(q4m_ops_base & o, const q4_launch & l, const q4a_norm & a);

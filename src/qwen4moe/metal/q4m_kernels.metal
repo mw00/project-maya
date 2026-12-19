@@ -8,6 +8,7 @@
 #include "q4m_ctx.metal"
 #include "q4m_fb.metal"
 #include "q4m_gdn.metal"
+#include "q4m_gemv1.metal"
 #include "q4m_hc.metal"
 #include "q4m_head.metal"
 #include "q4m_gemvmc.metal"

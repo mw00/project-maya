@@ -1436,6 +1436,11 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
 - The norm runs a row per work-group of 256 threads (`q4m_norm_row`): one 16-group sums the squares in the canonical
   order (`q4k_sumsq16`), the whole group stores the values. `q4k_norm` leaves a row to one 16-group, which an Apple GPU
   runs latency-bound (a row of 2048 values: 70 us against 12 us). The same bits.
+- The decode column over Q8_0 weights (`metal/q4m_gemv1.metal`; `q4m_gemv1` takes a T = 1 launch before
+  `q4m_gemv`): the shared `q4k_gemv` reads a lane's block in 2- or 4-byte pieces as the block's address allows, so the
+  two halves of a 16-group take different paths, and outputs of a few hundred rows ran latency-bound. `q4m_gemv1c`
+  keeps the canonical order and reads each block by aligned word loads that are the same in every lane, x by float4
+  loads (n_in a multiple of 512, x 16-byte aligned): the same bits. `MAYA_Q4M_GEMV=0` turns it off.
 - `Q4_PROF=1`: every dispatch in a command buffer of its own and a table of GPU time per kernel at the end (copies
   and fills by size class); `Q4_PROF=2`: the host's encoding and waiting time.
 - Subnormals: Apple GPUs flush FP32 subnormal inputs, intermediates and results to zero (measured on the M4 Max:
@@ -1571,6 +1576,7 @@ section 8).
 On a Mac with an Apple7 GPU under macOS 27 (`MAYA_ENABLE_METAL`, `tests/qwen4moe/metal/`): `test_ctx_metal` (the
 context), `test_mm_metal` (every decoder, GEMV and GEMM of `Q4_WTYPES` bit for bit against `q4::dequantize_row` and
 `q4c_gemv_row`, the 128-thread norm), `test_backend_metal` (G12's suite against `make_cpu_backend`), and
+`test_gemv1_metal` (the T = 1 Q8_0 kernel of 5.7: bit for bit `q4c_gemv_row` with every epilogue), and
 `test_<family>_metal` for attn, decode, elem, gdn, gemm, gemv, hc, head, moe, norm, ple, qsa and selftest: the shared
 test sources with their host side built as the emulation and their kernels launched on the GPU through
 `tests/qwen4moe/metal/q4t_metal.h`. Without such a GPU every one of them exits 77 (skipped).

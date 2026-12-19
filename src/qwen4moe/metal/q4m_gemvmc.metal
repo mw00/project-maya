@@ -18,25 +18,7 @@
 
 #include "q4_metal.h"  // first: the shared headers below need its limits
 #include "../gpu/q4k_gemv.h"
-
-// One Q8_0 block at a 2-byte aligned address b (d as FP16, then 32 int8 codes): d, and the codes as 8 little-endian
-// words, by aligned loads only: the 8 words from the codes' start rounded down to a word and a ushort for the last two
-// codes; when the codes start in the middle of a word, each word is put together from two.
-inline void q4m_mc_q8_ld(const uint8_t * b, thread float & d, thread uint (&c)[8]) {
-    const bool   mid = (((uintptr_t) b) & 3u) == 0u;  // the codes start 2 bytes into a word
-    const uint * p   = reinterpret_cast<const uint *>(((uintptr_t) (b + 2)) & ~(uintptr_t) 3);
-    uint         w[9];
-    Q4_UNROLL
-    for (int m = 0; m < 8; ++m) {
-        w[m] = p[m];
-    }
-    w[8] = *reinterpret_cast<const ushort *>(b + 32);
-    d    = q4d_f16(*reinterpret_cast<const ushort *>(b));
-    Q4_UNROLL
-    for (int m = 0; m < 8; ++m) {
-        c[m] = mid ? ((w[m] >> 16) | (w[m + 1] << 16)) : w[m];
-    }
-}
+#include "q4m_q8.metal"  // q4m_q8_ld
 
 template <int NT, int TC, int R>
 void q4m_gemvmc_q8(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
@@ -69,7 +51,7 @@ void q4m_gemvmc_q8(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
             uint  c[R][8];
             Q4_UNROLL
             for (int k = 0; k < R; ++k) {
-                q4m_mc_q8_ld(blk[k], d[k], c[k]);
+                q4m_q8_ld(blk[k], d[k], c[k]);
             }
             Q4_UNROLL
             for (int q = 0; q < 8; ++q) {

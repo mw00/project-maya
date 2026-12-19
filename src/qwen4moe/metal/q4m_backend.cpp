@@ -14,9 +14,10 @@
 // compiler is the only one that compiles the bodies for this backend.
 //
 // Metal's 32 KiB of group-local memory: the canonical GEMM's x tile drops its padding (Q4K_GEMM_PAD 0, gpu/q4k_gemm.h)
-// and gdn_wy runs the scan (the WY form's matrices take 34 KiB). The norm runs a row per work-group (q4m_norm_row).
-// All of these keep the bits. FITQ and its 8-bit group-128 repack have no Metal kernels yet: make_gpu_backend refuses
-// a FITQ model before any upload.
+// and gdn_wy runs the scan (the WY form's matrices take 34 KiB). The norm runs a row per work-group (q4m_norm_row), and
+// a T = 1 GEMV of Q8_0 rows its own canonical kernel (q4m_gemv1, metal/q4m_gemv1.metal). All of these keep the bits.
+// FITQ and its 8-bit group-128 repack have no Metal kernels yet: make_gpu_backend refuses a FITQ model before any
+// upload.
 
 #if !defined(Q4_GPU_EMU)
 #    define Q4_GPU_EMU 1  // the host side of the body headers (see above); no body is compiled here
@@ -63,6 +64,7 @@ constexpr int q4m_gemv_small_nt     = 64;    // q4m_gemv64_*
 constexpr int q4m_gemv_small_rows   = 1024;  // outputs up to this many rows take it (measured on the M4 Max)
 constexpr int q4m_gemvmc_nt         = 64;    // q4m_gemvmc_q8_*
 constexpr int q4m_gemvmc_small_rows = 1024;  // q4m_gemvmc_q8: one row a 16-group up to this many outputs, else two
+constexpr int q4m_gemv1c_nt         = 64;    // q4m_gemv1c_Q8_0 (four rows a work-group)
 constexpr int q4m_norm_row_nt       = 256;  // q4m_norm_row
 constexpr int q4m_hc_nt             = 256;
 constexpr int q4m_moe_nt            = 256;
@@ -347,6 +349,21 @@ void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
     }
     o.launch(l, typed("q4m_gemv", a.w.type, q4_gemv_tc(a.T)).c_str(), q4m_grid{ cdiv(a.w.n_out, 16), 1u, 1u },
              Q4_GEMV_NT, 0, a, &acc);
+}
+
+bool q4m_gemv1(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
+    if (a.T != 1 || a.w.type != q4::T_Q8_0 || a.w.experts != nullptr || ((uintptr_t) a.x & 15u) != 0u ||
+        (a.cols != nullptr && a.ldx % 4 != 0) || a.w.n_in % 512 != 0) {
+        return false;
+    }
+    q4a_check_mm(a, "gemv");
+    if (a.w.n_out == 0) {
+        return true;
+    }
+    const q4m_access acc = acc_mm(a);
+    o.launch(l, "q4m_gemv1c_Q8_0", q4m_grid{ cdiv(a.w.n_out, q4m_gemv1c_nt / 16), 1u, 1u }, q4m_gemv1c_nt, 0, a,
+             &acc);
+    return true;
 }
 
 void q4m_gemm(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
@@ -749,7 +766,9 @@ namespace {
 
 class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfast_ops {
   public:
-    explicit q4m_ops(const std::vector<int> & devices) : q4m_ops_base(devices) { (void) q4m_attn_heads(); }
+    explicit q4m_ops(const std::vector<int> & devices) : q4m_ops_base(devices), gemv1_(gemv1_switch()) {
+        (void) q4m_attn_heads();
+    }
 
     // q4_dev_hcfast_ops: the combine and the norm in one launch with their bits (any mode, as the canonical pair),
     // unless MAYA_Q4M_BARRIERS=0 asks for the launches as before; every other hook declines
@@ -818,7 +837,9 @@ class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfas
                         k.col_scale = a.col_scale + t0;
                     }
                 }
-                q4m_gemv(*this, l, k);
+                if (!gemv1_ || !q4m_gemv1(*this, l, k)) {
+                    q4m_gemv(*this, l, k);
+                }
             }
         });
     }
@@ -877,12 +898,20 @@ class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfas
     void attn_merge(const q4_launch &, const q4a_attn &) override { not_built("attn_merge", "attn runs the merge"); }
 
   private:
+    // MAYA_Q4M_GEMV, read when the backend starts: the T = 1 Q8_0 kernel of metal/q4m_gemv1.metal. 0: off (q4k_gemv),
+    // unset (or anything else): on
+    static bool gemv1_switch() {
+        const char * e = std::getenv("MAYA_Q4M_GEMV");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }
+
     [[noreturn]] static void not_built(const char * fam, const char * why) {
         throw q4::error(std::string("Metal backend: the ") + fam + " kernels are not launched on their own (" + why +
                         ")");
     }
 
-    bool fast_ = false;  // the schedule's fast-path switch (the canonical bodies run either way, for now)
+    bool fast_  = false;  // the schedule's fast-path switch (the canonical bodies run either way, for now)
+    bool gemv1_ = true;   // MAYA_Q4M_GEMV
 };
 
 }  // namespace
