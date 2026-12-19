@@ -21356,7 +21356,6 @@ class cuda_backend final : public backend {
                     allocs_.emplace_back((int) di_idx, reinterpret_cast<uint8_t *>(d.d_wave_off[b]));
                     allocs_.emplace_back((int) di_idx, reinterpret_cast<uint8_t *>(d.d_wave_pairs[b]));
                     allocs_.emplace_back((int) di_idx, reinterpret_cast<uint8_t *>(d.d_wave_nuniq[b]));
-#if !defined(_WIN32)
                     if (d.dev_stage_up_stride > 0 && d.dev_stage_dn_stride > 0) {
                         const size_t t2_ub = (size_t) d.stage_bank_slots * (size_t) d.dev_stage_up_stride;
                         const size_t t2_db = (size_t) d.stage_bank_slots * (size_t) d.dev_stage_dn_stride;
@@ -21369,7 +21368,6 @@ class cuda_backend final : public backend {
                             if (d.h_tier2_dn[b]) { cudaFreeHost(d.h_tier2_dn[b]); d.h_tier2_dn[b] = nullptr; }
                         }
                     }
-#endif
                 }
             }
         }
@@ -29696,7 +29694,11 @@ class cuda_backend final : public backend {
                     std::sort(miss_eids.begin(), miss_eids.end());
                     static const int xmx_moe_env = env_flag("MAYA_NC_SYCL_MOE_XMX");
                     static const int xmx_grp_env = env_flag("MAYA_NC_SYCL_XMX_MOE");
-                    const bool want_xmx_grp = (xmx_grp_env == 1) || (xmx_grp_env < 0 && !w.sycl_has_onemkl);
+                    const bool is_mxfp4_layer = (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4);
+                    // BN=64 fused XMX grouped beats per-expert oneMKL on MXFP4 (-561 ms on Arc B580 2K prefill);
+                    // IQ3_S/IQ2 layers prefer oneMKL when present, falling back to BN=64 XMX without oneMKL.
+                    const bool want_xmx_grp = (xmx_grp_env == 1) ||
+                                              (xmx_grp_env < 0 && (is_mxfp4_layer || !w.sycl_has_onemkl));
                     const bool xmx_up_ok = (l.ffn_up_exps.type == T_MXFP4) || nc_sycl::xmx_iq_type_ok(l.ffn_up_exps.type);
                     const bool xmx_dn_ok = (l.ffn_down_exps.type == T_MXFP4) || nc_sycl::xmx_iq_type_ok(l.ffn_down_exps.type);
                     const bool xmx_dim_ok = (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4)
@@ -29718,14 +29720,15 @@ class cuda_backend final : public backend {
                     static const int t2_pread_env = env_flag("MAYA_NC_SYCL_T2_PREAD");
                     const bool use_t2_pread = (t2_pread_env != 0) && (l.up_df != nullptr) && l.up_df->is_open() &&
                                               (l.dn_df != nullptr) && l.dn_df->is_open();
+#else
+                    const bool use_t2_pread = false;
+                    static const int win_pf_env = env_flag("MAYA_NC_SYCL_WIN_PREFETCH");
+                    const bool use_win_pf = (win_pf_env != 0);
+#endif
                     static const int pin_stage_env = env_flag("MAYA_NC_SYCL_PIN_STAGE");
                     const bool use_pin_stage = (pin_stage_env != 0) &&
                                                (d.h_tier2_up[0] != nullptr) && (d.h_tier2_dn[0] != nullptr) &&
                                                (d.h_tier2_up[1] != nullptr) && (d.h_tier2_dn[1] != nullptr);
-#else
-                    static const int win_pf_env = env_flag("MAYA_NC_SYCL_WIN_PREFETCH");
-                    const bool use_win_pf = (win_pf_env != 0);
-#endif
                     bool promo_flushed = promoted.empty();
                     auto run_wave = [&](const int32_t * wave_eids, int w_u, bool stage_from_host, bool pre_staged = false) {
                         if (w_u <= 0) { return; }
@@ -29761,13 +29764,9 @@ class cuda_backend final : public backend {
                                 std::memcpy(d.h_up_tbl_pin[bank], l.up_ptrs_h.data(), tbytes);
                                 std::memcpy(d.h_dn_tbl_pin[bank], l.dn_ptrs_h.data(), tbytes);
                             }
-#if !defined(_WIN32)
                             const bool coalesce_pin = pre_staged && d.h_tier2_up[bank] && d.h_tier2_dn[bank] &&
                                                       (l.up_stride == d.dev_stage_up_stride) &&
                                                       (l.dn_stride == d.dev_stage_dn_stride);
-#else
-                            const bool coalesce_pin = false;
-#endif
                             if (coalesce_pin) {
                                 NCCK(cudaMemcpyAsync(d_up_base, d.h_tier2_up[bank],
                                                      (size_t) w_u * (size_t) d.dev_stage_up_stride,
@@ -29789,13 +29788,11 @@ class cuda_backend final : public backend {
                                     uint8_t * dst_dn = d_dn_base + (size_t) si * d.dev_stage_dn_stride;
                                     const uint8_t * src_up = l.backing_up_h[(size_t) eid];
                                     const uint8_t * src_dn = l.backing_dn_h[(size_t) eid];
-#if !defined(_WIN32)
                                     if (d.h_tier2_up[bank] && d.h_tier2_dn[bank] &&
                                         (pre_staged || (use_t2_pread && l.exp_tier[(size_t) eid] == 2))) {
                                         src_up = d.h_tier2_up[bank] + (size_t) si * d.dev_stage_up_stride;
                                         src_dn = d.h_tier2_dn[bank] + (size_t) si * d.dev_stage_dn_stride;
                                     }
-#endif
                                     NCCK(cudaMemcpyAsync(dst_up, src_up, l.up_stride, cudaMemcpyHostToDevice, copy_st));
                                     NCCK(cudaMemcpyAsync(dst_dn, src_dn, l.dn_stride, cudaMemcpyHostToDevice, copy_st));
                                     if (!use_any_xmx) {
@@ -29832,8 +29829,8 @@ class cuda_backend final : public backend {
                                 d.h_xmx_up_ptrs[bank][u] = up_ptr;
                                 d.h_xmx_dn_ptrs[bank][u] = dn_ptr;
                                 if (up_ptr && dn_ptr && psz > 0) {
-                                    for (int n0 = 0; n0 < psz; n0 += 32) {
-                                        const int mt = (psz - n0 < 32) ? (psz - n0) : 32;
+                                    for (int n0 = 0; n0 < psz; n0 += 64) {
+                                        const int mt = (psz - n0 < 64) ? (psz - n0) : 64;
                                         d.h_xmx_tiles[bank][n_xmx_tiles++] = nc_sycl::XmxTile{u, n_wp, n0, mt};
                                     }
                                 }
@@ -30000,7 +29997,7 @@ class cuda_backend final : public backend {
                             int cnt = 0, wp = 0, nt = 0;
                             while (start + (size_t) cnt < eids.size() && cnt < max_u) {
                                 const int psz = (int) exp_pairs[(size_t) eids[start + (size_t) cnt]].size();
-                                const int add_t = (psz > 0) ? ((psz + 31) / 32) : 0;
+                                const int add_t = (psz > 0) ? ((psz + 63) / 64) : 0;
                                 if (cnt > 0) {
                                     if (use_xmx_grouped && (wp + psz > xmx_pair_cap || nt + add_t > d.xmx_tile_cap)) { break; }
                                     if (!use_any_xmx && wp + psz > wave_pair_cap_) { break; }
@@ -30036,7 +30033,6 @@ class cuda_backend final : public backend {
                         }
 #endif
                         size_t off = 0;
-#if !defined(_WIN32)
                         if (stage_from_host && use_pin_stage && !eids.empty()) {
                             if (!stage_pool_) {
                                 stage_pool_.reset(new nc::thread_pool(8, {}, 50, /*caller_helps=*/false));
@@ -30096,12 +30092,14 @@ class cuda_backend final : public backend {
                                 run_wave(eids.data() + off, cnt, true, /*pre_staged=*/true);
                                 off += (size_t) cnt;
                                 if (off < eids.size()) {
+#if defined(_WIN32)
+                                    if (use_win_pf) { prefetch_wave(off, next_wave_cnt(off)); }
+#endif
                                     start_prefetch(d.stage_cur_bank, off, next_wave_cnt(off));
                                 }
                             }
                             return;
                         }
-#endif
                         while (off < eids.size()) {
                             const int cnt = next_wave_cnt(off);
 #if defined(_WIN32)
