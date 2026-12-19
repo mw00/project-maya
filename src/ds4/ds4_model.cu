@@ -8059,17 +8059,43 @@ struct Model::Impl {
         }
         return cudaMemcpyAsync(dst + lay.trellis[2], src[2], mx_part_bytes(l, 2), cudaMemcpyHostToDevice, s) == cudaSuccess;
     }
-    // (DS4_FLOW_COPY_DMA, NH parts) copy slot s of layer l (alone on its device) into a ring slot: each matrix's rows
-    // from the part holding them, side by side - ram_to_blob's layout, the one flow_copy's whole matrices land in
-    bool flow_copy_parts(const Layer& l, int s, uint8_t* dst, cudaStream_t cs) const {
-        for (int r = 0; r < 3; ++r) {
-            const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
-            for (int X = 0; X < NH; ++X)
-                if (cudaMemcpyAsync(dst + l.lay.trellis[r] + (size_t) X * nb,
-                                    ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r], nb,
-                                    cudaMemcpyHostToDevice, cs) != cudaSuccess)
-                    return false;
+    // (DS4_FLOW_COPY_DMA, NH parts) copy slot s of layer l into a ring slot: each matrix's rows from the NUMA part
+    // holding them (alone: whole matrices; TP group: member mi's gate/up rows and 2D-sliced down columns)
+    bool flow_copy_parts(const Layer& l, int mi, int s, uint8_t* dst, cudaStream_t cs) const {
+        if (l.nm == 1) {
+            for (int r = 0; r < 3; ++r) {
+                const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+                for (int X = 0; X < NH; ++X)
+                    if (cudaMemcpyAsync(dst + l.lay.trellis[r] + (size_t) X * nb,
+                                        ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r], nb,
+                                        cudaMemcpyHostToDevice, cs) != cudaSuccess)
+                        return false;
+            }
+            return true;
         }
+        const Layer& x = member(l, mi);
+        for (int r = 0; r < 2; ++r) {
+            const int nr = mx_n(r) / NH;
+            const size_t rb = mx_row_b(l, r);
+            for (int X = 0; X < NH; ++X) {
+                const int p0 = X * nr, p1 = p0 + nr;
+                const int a = std::max(x.ff0, p0), b = std::min(x.ff0 + x.ffn, p1);
+                if (a < b &&
+                    cudaMemcpyAsync(dst + x.hlay.trellis[r] + (size_t) (a - x.ff0) * rb,
+                                    ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r] +
+                                        (size_t) (a - p0) * rb,
+                                    (size_t) (b - a) * rb, cudaMemcpyHostToDevice, cs) != cudaSuccess)
+                    return false;
+            }
+        }
+        const int t2 = gg::expert_type(l.lay, 2), nr2 = mx_n(2) / NH;
+        const size_t dr = gg::type_row_bytes(t2, g.ff), dh = gg::type_row_bytes(t2, x.ffn),
+                     d0 = gg::type_row_bytes(t2, x.ff0);
+        for (int X = 0; X < NH; ++X)
+            if (cudaMemcpy2DAsync(dst + x.hlay.trellis[2] + (size_t) X * nr2 * dh, dh,
+                                  ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][2] + d0, dr, dh,
+                                  (size_t) nr2, cudaMemcpyHostToDevice, cs) != cudaSuccess)
+                return false;
         return true;
     }
     // the device's member index in L0's group (0 alone)
@@ -8112,7 +8138,8 @@ struct Model::Impl {
         // E5-2697 v2 (DDR3-1600, 2 parts) + 2x RTX 3090 on PCIe 3.0 x16, Maya-S, layer split: fresh prompts of 326 /
         // 602 / 1,638 tokens 7.6 / 9.0 / 11.5 -> 6.7 / 7.5 / 9.8 s, an agent's turn of 500-700 new tokens 8.9-9.7 ->
         // 7.5-8.3 s; the same bytes; DS4_FLOW_COPY_DMA=1)
-        if (in_ram && copy_mode && cp_dma && copy_dma && NH > 1 && l.nm == 1) {
+        if (in_ram && copy_mode && cp_dma && copy_dma && NH > 1 &&
+            (l.nm == 1 || (l.lay.fmt == gg::kFmtMXFP4 && mx_n(0) % NH == 0 && mx_n(2) % NH == 0))) {
             it.cps = l.ram[(size_t) e];
             ++c.it_ram;
             return;
@@ -8432,7 +8459,7 @@ struct Model::Impl {
                 ++c.chk_n;
             }
             // (staging holds the member's gate / up rows only - a read's and, since #377, a copy's)
-            if (it.cps >= 0 ? !flow_copy_parts(l, it.cps, c.ring + r * c.ring_stride, c.cs)
+            if (it.cps >= 0 ? !flow_copy_parts(l, it.mi, it.cps, c.ring + r * c.ring_stride, c.cs)
                             : !flow_copy(l, it.mi, it.src, false, c.ring + r * c.ring_stride, c.down, c.cs, it.dpart)) {
                 const cudaError_t e = cudaGetLastError();   // (none: the uneven split's member without its down scratch)
                 err = "the flow's copy of layer " + std::to_string(it.il) + " expert " + std::to_string(it.e) + ": " +
@@ -24450,7 +24477,9 @@ struct Model::Impl {
     // moved them (DS4_LANE_CAL=none: neither)
     // layer l's experts in RAM copies go to the GPU by DMA from where they lie (no pass through staging)
     bool pm_in_place(const Layer& l) const {
-        return ram_pinned || (copy_mode && cp_dma && flow_copy_dma && (NH == 1 || l.nm == 1));
+        return ram_pinned || (copy_mode && cp_dma && flow_copy_dma &&
+                              (NH == 1 || l.nm == 1 ||
+                               (l.lay.fmt == gg::kFmtMXFP4 && mx_n(0) % NH == 0 && mx_n(2) % NH == 0)));
     }
     void pm_load() {
         const std::string f = lane_file();
