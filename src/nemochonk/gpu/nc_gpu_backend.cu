@@ -133,7 +133,7 @@ __device__ __forceinline__ float nc_bf16_hi(uint32_t u) {
     return __uint_as_float(u & 0xffff0000u);
 }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-__device__ __forceinline__ uint4 nc_bf16x8_to_h8(uint4 wu) {
+[[maybe_unused]] __device__ __forceinline__ uint4 nc_bf16x8_to_h8(uint4 wu) {
     alignas(16) __half2 h[4];
     h[0] = __floats2half2_rn(nc_bf16_lo(wu.x), nc_bf16_hi(wu.x));
     h[1] = __floats2half2_rn(nc_bf16_lo(wu.y), nc_bf16_hi(wu.y));
@@ -759,6 +759,9 @@ __global__ void gemm_q8_0_wmma_kernel(const uint8_t * __restrict__ W, const int4
                                       const __half * __restrict__ Wd, const __half * __restrict__ x16,
                                       const float * __restrict__ x16_scale, float * __restrict__ y, int y_stride,
                                       int n_out, int n_in, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     // 64x128x32 CTA, 8 warps (2x4), each warp computes 2x2 = four 16x16 WMMA tiles (32x32 output, zero register spill).
     // All 256 threads unpack Q8_0 (8 int8/thread via int2 + __hmul2) + uint4 x16 loads + fused RELU2 epilogue.
     using namespace nvcuda;
@@ -881,6 +884,7 @@ __global__ void gemm_q8_0_wmma_kernel(const uint8_t * __restrict__ W, const int4
             __syncwarp();
         }
     }
+#endif
 }
 
 // CUDA BK=64 Tensor Core Q8_0 GEMM (64x128x64 CTA, 8 warps, L2-swizzled, coalesced mem_col_major epilogue).
@@ -901,6 +905,9 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_64x128_k64_kernel(
         const __half * __restrict__ Wd, const __half * __restrict__ x16,
         const float * __restrict__ x16_scale, float * __restrict__ y, int y_stride,
         int n_out, int n_in, int T, __half * __restrict__ y_h = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -1065,6 +1072,7 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_64x128_k64_kernel(
             __syncwarp();
         }
     }
+#endif
 }
 
 // Double-buffered 128x128x32 CUDA Q8_0->FP16 WMMA GEMM (Volta sm_70+, 40 KiB SMEM, 1 barrier/K-step, L2-swizzled).
@@ -1074,6 +1082,9 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_128x128_k32_db_kernel(
         const __half * __restrict__ Wd, const __half * __restrict__ x16,
         const float * __restrict__ x16_scale, float * __restrict__ y, int y_stride,
         int n_out, int n_in, int T, __half * __restrict__ y_h = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -1236,6 +1247,7 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_128x128_k32_db_kernel(
             __syncwarp();
         }
     }
+#endif
 }
 
 // TF32 Tensor Core GEMM for F32 weight matrices (router, decay, beta, idx_proj) during prefill (T >= 32, n_in % 16 == 0).
@@ -3199,6 +3211,9 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_kernel(const uint16_t *
                                                                 const float * __restrict__ x16_scale,
                                                                 float * __restrict__ y, int y_stride,
                                                                 int n_out, int n_in, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -3308,6 +3323,7 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_kernel(const uint16_t *
     store_tile(fc01, 0, 16);
     store_tile(fc10, 16, 0);
     store_tile(fc11, 16, 16);
+#endif
 }
 
 // High-throughput 64x128x64 (BK=64) software-pipelined, L2-swizzled CUDA BF16->FP16 WMMA GEMM with fused RELU2.
@@ -3320,6 +3336,9 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_64x128_k64_kernel(const
                                                                            float * __restrict__ y, int y_stride,
                                                                            int n_out, int n_in, int T,
                                                                            __half * __restrict__ y_h = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -3453,6 +3472,7 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_64x128_k64_kernel(const
             __syncwarp();
         }
     }
+#endif
 }
 
 // High-throughput double-buffered 128x128x32 CUDA BF16->FP16 WMMA GEMM (Volta sm_70+):
@@ -3465,6 +3485,9 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_128x128_k32_db_kernel(c
                                                                                float * __restrict__ y, int y_stride,
                                                                                int n_out, int n_in, int T,
                                                                                __half * __restrict__ y_h = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -3584,6 +3607,7 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_128x128_k32_db_kernel(c
             __syncwarp();
         }
     }
+#endif
 }
 #elif defined(MAYA_USE_HIP)
 // Native RDNA3/3.5/4 BF16 WMMA prefill kernel: 128x64 block tile (8 warps, 2x2 WMMA tiles per warp),
@@ -6992,6 +7016,9 @@ __device__ __forceinline__ nc_tc_half_t nc_f2h(float x) { return __float2half_rn
 __device__ __forceinline__ void nc_wmma_16x16_abt(const nc_tc_half_t * A, int ldA,
                                                   const nc_tc_half_t * B, int ldB,
                                                   int K, float * dst_c16, int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     (void) lane;
     using namespace nvcuda;
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
@@ -7005,6 +7032,7 @@ __device__ __forceinline__ void nc_wmma_16x16_abt(const nc_tc_half_t * A, int ld
     }
     wmma::store_matrix_sync(dst_c16, fc, 16, wmma::mem_row_major);
     __syncwarp();
+#endif
 }
 
 // Stage 1 (CUDA Tensor-Core scaled FP16, grid = (ceil(T/16), G), block = 256):
@@ -7488,8 +7516,8 @@ __global__ void gdp_wy_state_tc_kernel(const float * __restrict__ wy_base, float
 
 // Stage 2 (CUDA Volta sm_70+ Exact 3-Term Ozaki-2 FP16 WMMA, TILE_V=32, 128t, 34.1 KiB SMEM):
 static constexpr float kOzakiScale    = 2048.0f;
-static constexpr float kOzakiInvScale = 1.0f / 2048.0f;
-__device__ __forceinline__ void nc_ozaki_split_h(float x, __half & hi, __half & lo) {
+[[maybe_unused]] static constexpr float kOzakiInvScale = 1.0f / 2048.0f;
+[[maybe_unused]] __device__ __forceinline__ void nc_ozaki_split_h(float x, __half & hi, __half & lo) {
     const __half h = __float2half_rn(x);
     hi = h;
     lo = __float2half_rn((x - __half2float(h)) * kOzakiScale);
@@ -7498,6 +7526,9 @@ __device__ __forceinline__ void nc_ozaki_split_h(float x, __half & hi, __half & 
 __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
         const float * __restrict__ wy_base, float * __restrict__ S,
         float * __restrict__ o_all, int G, int Vh, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     alignas(16) __shared__ __half sm_Shi[32 * 128]; //  8192 B
     alignas(16) __shared__ __half sm_Slo[32 * 128]; //  8192 B
@@ -7710,6 +7741,7 @@ __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
             *reinterpret_cast<float4 *>(Sh + (size_t) gv * 128 + k4) = outv;
         }
     }
+#endif
 }
 
 // Stage 2 (CUDA Volta sm_70+ Exact 3-Term Ozaki-2 FP16 WMMA, TILE_V=16, 128t, 30 KiB SMEM):
@@ -7717,6 +7749,9 @@ __global__ __launch_bounds__(128, 2) void gdp_wy_state_ozaki_tc_kernel(
 __global__ __launch_bounds__(128, 3) void gdp_wy_state_ozaki_tc_v16_kernel(
         const float * __restrict__ wy_base, float * __restrict__ S,
         float * __restrict__ o_all, int G, int Vh, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     alignas(16) __shared__ __half sm_Shi[16 * 128]; //  4096 B
     alignas(16) __shared__ __half sm_Slo[16 * 128]; //  4096 B
@@ -7920,6 +7955,7 @@ __global__ __launch_bounds__(128, 3) void gdp_wy_state_ozaki_tc_v16_kernel(
             *reinterpret_cast<float4 *>(Sh + (size_t) gv * 128 + k4) = outv;
         }
     }
+#endif
 }
 #endif  // MAYA_USE_HIP
 #endif  // !MAYA_USE_SYCL
@@ -10171,7 +10207,7 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
 // 64 keys x 64 query rows (16 tokens x 4 heads), 256 threads (8 warps, 4x2), 2 WMMA 16x16 tiles/warp.
 // Reads each cached idx_k once per 16 tokens and computes ReLU(q*k)*w fused in the epilogue.
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-__device__ __forceinline__ uint4 nc_load_kv_q8_8(const uint8_t * __restrict__ blk, int in_blk) {
+[[maybe_unused]] __device__ __forceinline__ uint4 nc_load_kv_q8_8(const uint8_t * __restrict__ blk, int in_blk) {
     // blk points to a 2-byte-aligned 34-byte Q8_0 block (2B FP16 scale + 32B int8); in_blk in {0, 8, 16, 24}.
     const uint16_t dh_u16 = __ldg(reinterpret_cast<const uint16_t *>(blk));
     const __half2  dh2    = __half2half2(*reinterpret_cast<const __half *>(&dh_u16));
@@ -10188,6 +10224,9 @@ template <int MODE>
 __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                int score_stride, int T, int n_vis_base) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ union {
         struct {
@@ -10294,6 +10333,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
         }
         __syncwarp();
     }
+#endif
 }
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
 __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
@@ -10775,6 +10815,9 @@ template <int MODE>
 __global__ __launch_bounds__(256, 2) void mqa_flash_prefill_256_wmma_kernel(
     const float * __restrict__ q, const uint8_t * __restrict__ k_cache, const uint8_t * __restrict__ v_cache,
     float * __restrict__ out, int H, int tb, float scale, int n_vis_base) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) __half sh_Q[32 * 264];   // 16,896 B
     __shared__ __align__(16) __half sh_KV[64 * 72];   //  9,216 B (64 keys x 64 dims slice)
@@ -10991,6 +11034,7 @@ __global__ __launch_bounds__(256, 2) void mqa_flash_prefill_256_wmma_kernel(
             }
         }
     }
+#endif
 }
 
 // Volta+ FP16 Tensor Core sparse top-K split-K MQA FlashAttention (D == 256, Vd == 256, H <= 16, MODE=1 F16 / MODE=2 Q8_0).
@@ -11002,6 +11046,9 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
     const float * __restrict__ q, const uint8_t * __restrict__ k_cache, const uint8_t * __restrict__ v_cache,
     const int32_t * __restrict__ sel, float * __restrict__ part_o, float * __restrict__ part_ml,
     int H, int topk, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) __half sh_Q[16 * 264];    //  8,448 B
     __shared__ __align__(16) __half sh_KV[64 * 72];    //  9,216 B
@@ -11218,6 +11265,7 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
         part_ml[base * 2u + 0u] = s_m[tid];
         part_ml[base * 2u + 1u] = s_l[tid];
     }
+#endif
 }
 
 // Volta+ FP16 Tensor Core selected-topk sparse MQA FlashAttention for prefill (pos > topk, D == Vd == 256, FP16 KV).
@@ -11226,6 +11274,9 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
 __global__ __launch_bounds__(128, 3) void mqa_flash_sel_256_wmma_kernel(
     const float * __restrict__ q, const uint8_t * __restrict__ k_cache, const uint8_t * __restrict__ v_cache,
     const int32_t * __restrict__ sel, float * __restrict__ out, int H, int topk, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) __half sh_Q[16 * 264];   // 8,448 B
     __shared__ __align__(16) __half sh_KV[64 * 72];   // 9,216 B
@@ -11423,6 +11474,7 @@ __global__ __launch_bounds__(128, 3) void mqa_flash_sel_256_wmma_kernel(
             }
         }
     }
+#endif
 }
 #endif
 
@@ -13107,6 +13159,9 @@ __global__ void moe_up_mxfp4_grouped_wmma_kernel(const uint8_t * __restrict__ W,
                                                  const __half * __restrict__ x16,
                                                  const float * __restrict__ x16_scale,
                                                  __half * __restrict__ y_h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ union {
         struct {
@@ -13242,6 +13297,7 @@ __global__ void moe_up_mxfp4_grouped_wmma_kernel(const uint8_t * __restrict__ W,
         }
         __syncthreads();
     }
+#endif
 }
 
 __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restrict__ W,
@@ -13254,6 +13310,9 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
                                                         const float * __restrict__ wts,
                                                         const __half * __restrict__ x_h,
                                                         float * __restrict__ slot_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ union {
         struct {
@@ -13378,10 +13437,11 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
         }
         __syncthreads();
     }
+#endif
 }
 
 // Hardware-safe unaligned 8-byte global load via 2-3 aligned 32-bit LDGs + __funnelshift_r.
-__device__ __forceinline__ uint2 nc_ldg_u64_unaligned(const uint8_t * p) {
+[[maybe_unused]] __device__ __forceinline__ uint2 nc_ldg_u64_unaligned(const uint8_t * p) {
     const uintptr_t  addr = reinterpret_cast<uintptr_t>(p);
     const uint32_t   sh   = (uint32_t) (addr & 3u) << 3;
     const uint32_t * a    = reinterpret_cast<const uint32_t *>(addr & ~(uintptr_t) 3u);
@@ -13392,7 +13452,7 @@ __device__ __forceinline__ uint2 nc_ldg_u64_unaligned(const uint8_t * p) {
     return make_uint2(__funnelshift_r(w0, w1, sh), __funnelshift_r(w1, w2, sh));
 }
 
-__device__ __forceinline__ void nc_unpack_mxfp4_h8(uint2 q, __half2 dh2, uint4 * dst_lo, uint4 * dst_hi) {
+[[maybe_unused]] __device__ __forceinline__ void nc_unpack_mxfp4_h8(uint2 q, __half2 dh2, uint4 * dst_lo, uint4 * dst_hi) {
     const uint32_t w0 = q.x, w1 = q.y;
     alignas(16) __half2 lo_h[4];
     alignas(16) __half2 hi_h[4];
@@ -13418,6 +13478,9 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_k64_kernel(
     int n_in, int n_out, int k, const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
     const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
     const __half * __restrict__ x16, const float * __restrict__ x16_scale, __half * __restrict__ y_h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -13592,6 +13655,7 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_k64_kernel(
         }
         if (c0 + 128 < p1) { __syncthreads(); }
     }
+#endif
 }
 
 __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_k64_kernel(
@@ -13599,6 +13663,9 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_k64_k
     int n_in, int n_out, const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
     const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
     const float * __restrict__ wts, const __half * __restrict__ x_h, float * __restrict__ slot_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -13769,6 +13836,7 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_k64_k
         }
         if (c0 + 128 < p1) { __syncthreads(); }
     }
+#endif
 }
 
 // Double-buffered flat-tiled 128x64x32 CUDA MXFP4 grouped WMMA Up kernel (Volta sm_70+):
@@ -13781,6 +13849,9 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_128x64_k32_d
     const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ tile_u,
     const int32_t * __restrict__ tile_c0, const int32_t * __restrict__ d_n_tiles,
     const __half * __restrict__ x16, const float * __restrict__ x16_scale, __half * __restrict__ y_h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -13955,6 +14026,7 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_128x64_k32_d
             __syncwarp();
         }
     }
+#endif
 }
 
 // Double-buffered flat-tiled 128x64x32 CUDA MXFP4 grouped WMMA Down kernel (Volta sm_70+).
@@ -13964,6 +14036,9 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_128x6
     const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ tile_u,
     const int32_t * __restrict__ tile_c0, const int32_t * __restrict__ d_n_tiles,
     const float * __restrict__ wts, const __half * __restrict__ x_h, float * __restrict__ slot_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -14129,6 +14204,7 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_128x6
             __syncwarp();
         }
     }
+#endif
 }
 #endif
 
