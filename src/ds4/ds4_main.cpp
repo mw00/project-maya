@@ -358,7 +358,9 @@ struct Lookup {
     double draft_ms = 0.0;                               // a draft()'s time (EMA)
     int t_mtp = 1;                                       // the last drafted window's tokens (trust's comparison)
     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
-    Lookup(int min_match, int max_t, size_t cap) : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {}
+    int min_match = 3;
+    Lookup(int min_match_, int max_t, size_t cap)
+        : sfx(min_match_, 64, cap), policy(max_t), buf((size_t) max_t), min_match(min_match_) {}
     void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
         sfx.reset();
         sfx.append(ctx.data(), ctx.size());
@@ -1648,7 +1650,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return v == nullptr || std::atoi(v) != 0;
     }();
     maya::ds4::TailCost tail_cost;
-    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
+    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P,
+                                  const std::vector<std::vector<Pic>>* seq_pics = nullptr) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
         P.v0 = maya::core::vram_mark(g_vram_gpus);
@@ -1732,7 +1735,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             double ms = 0.0;
         } rc;
         const char* rc_from = "none";   // (the reuse taken, below)
-        if (reuse_check_on()) {
+        size_t best_prefix_lcp = 0;
+        const char* best_prefix_src = "none";
+        bool exact_prefix_hit = false;
+        const bool rc_on = reuse_check_on();
+        const bool scan_prefix = prefix_max > 0 && !r.cold;
+        if (rc_on || scan_prefix) {
             const double rc_t0 = now_ms();
             const std::vector<int>& p = r.ids;
             const size_t n = p.size();
@@ -1743,8 +1751,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 while (k < lim && t[k] == p[k]) ++k;
                 return k;
             };
+            const auto trim_pics = [&](size_t k, const std::vector<Pic>& cand_pics) {
+                for (const Pic& q : pics)
+                    if ((size_t) q.start < k) k = (size_t) q.start;
+                for (const Pic& q : cand_pics)
+                    if ((size_t) q.start < k) k = (size_t) q.start;
+                return k;
+            };
+            const auto note_prefix_lcp = [&](size_t k, const char* kind, bool abl_ok, const std::vector<Pic>& cp) {
+                if (!scan_prefix || !abl_ok) return;
+                const size_t kp = trim_pics(k, cp);
+                if (kp >= prefix_min && kp + 1 <= n && kp > best_prefix_lcp) {
+                    best_prefix_lcp = kp;
+                    best_prefix_src = kind;
+                }
+            };
             // a state: its common prefix with the prompt (k), its tokens (len), what it could give back (u)
-            const auto seen = [&rc](size_t k, size_t len, size_t u, const char* kind) {
+            const auto seen = [&rc, rc_on](size_t k, size_t len, size_t u, const char* kind) {
+                if (!rc_on) return;
                 if (rc.cands++ == 0 || k > rc.first_diff) {
                     rc.first_diff = k;
                     rc.cand_len = len;
@@ -1755,14 +1779,23 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             // the state: whole when the prompt continues it in place, else its latest restore point at or before the
             // first difference (c: as the engine reads it - pictures, cold, ablation)
             {
+                const size_t k = lcp(st);
                 size_t u = 0;
                 if (in_place) u = n_state;
                 else if (c > 0) u = (size_t) std::max<int64_t>(0, m.restorable((int64_t) std::min(c, n - 1)));
-                seen(lcp(st), n_state, u, "state");
+                seen(k, n_state, u, "state");
+                note_prefix_lcp(k, "state", m.ablating() == abl, held);
             }
             // --parallel's other conversations (another request's, or idle: admit bound the one that reuses most)
-            for (int s = 0; s < m.seq_count(); ++s)
-                if (s != m.seq_bound()) seen(lcp(m.seq_tokens(s)), m.seq_tokens(s).size(), 0, "seq");
+            for (int s = 0; s < m.seq_count(); ++s) {
+                if (s == m.seq_bound()) continue;
+                const auto& sqt = m.seq_tokens(s);
+                const size_t k = lcp(sqt);
+                seen(k, sqt.size(), 0, "seq");
+                static const std::vector<Pic> kNoPics;
+                const auto& sp = (seq_pics != nullptr && (size_t) s < seq_pics->size()) ? (*seq_pics)[(size_t) s] : kNoPics;
+                note_prefix_lcp(k, "seq", m.ablating() == abl, sp);
+            }
             // the slots: slot_best's rule, without its floor
             for (const Slot& sl : slots) {
                 const auto& t = sl.tokens;
@@ -1774,6 +1807,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         if ((size_t) q <= cc && (size_t) q > u) u = (size_t) q;
                 if (!share || sl.ablated != abl || (u > 0 && !pics_match(sl.pics, pics, u))) u = 0;
                 seen(k, t.size(), u, "slot");
+                note_prefix_lcp(k, "slot", sl.ablated == abl, sl.pics);
             }
             // the kept shared starts: prefix_find's rule (whole, short of the prompt's last token, no picture in it)
             for (const Prefix& pf : prefixes) {
@@ -1781,7 +1815,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const size_t k = lcp(t);
                 bool pic = false;
                 for (const Pic& q : pics) pic = pic || (size_t) q.start < t.size();
-                seen(k, t.size(), share && pf.ablated == abl && k == t.size() && t.size() + 1 <= n && !pic ? t.size() : 0, "prefix");
+                const bool abl_ok = pf.ablated == abl;
+                if (share && abl_ok && k == t.size() && t.size() + 1 <= n && !pic) exact_prefix_hit = true;
+                seen(k, t.size(), share && abl_ok && k == t.size() && t.size() + 1 <= n && !pic ? t.size() : 0, "prefix");
+                static const std::vector<Pic> kNoPics;
+                note_prefix_lcp(k, "prefix", abl_ok, kNoPics);
             }
             rc.ms = now_ms() - rc_t0;
         }
@@ -1943,6 +1981,36 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                      "%.1f MB of RAM each (MAYA_DS4_RESTORE_POINTS)\n",
                              m.marks_cap(), (double) m.check_bytes() / 1e6);
             said = true;
+        }
+        if (scan_prefix && from == 0 && !exact_prefix_hit && best_prefix_lcp >= prefix_min &&
+            best_prefix_lcp + 1 <= r.ids.size() && m.marks_cap() > 0) {
+            bool already = false;
+            for (const Prefix& pf : prefixes)
+                if (pf.ablated == abl && pf.tokens.size() == best_prefix_lcp &&
+                    std::equal(pf.tokens.begin(), pf.tokens.end(), r.ids.begin())) {
+                    already = true;
+                    break;
+                }
+            if (!already) {
+                if (!cuts.empty() && cuts[0].pos == (int64_t) best_prefix_lcp) {
+                    cuts[0].shared = true;
+                } else if (cuts.empty() || best_prefix_lcp < (size_t) cuts[0].pos) {
+                    cuts.insert(cuts.begin(), maya::ds4::MarkAt{(int64_t) best_prefix_lcp, true});
+                    if ((int) cuts.size() > m.marks_cap()) {
+                        size_t drop_i = cuts.size();
+                        for (size_t i = cuts.size(); i-- > 1;)
+                            if (!cuts[i].shared) {
+                                drop_i = i;
+                                break;
+                            }
+                        if (drop_i == cuts.size()) drop_i = cuts.size() - 1;
+                        if (cuts[drop_i].pos == P.tail_at) P.tail_at = -1;
+                        cuts.erase(cuts.begin() + (long) drop_i);
+                    }
+                    std::fprintf(stderr, "ds4: marking %zu-token shared prefix cut (matched %s)\n",
+                                 best_prefix_lcp, best_prefix_src);
+                }
+            }
         }
         P.next_cut = 0;
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[P.next_cut++].shared);   // (the state as it is)
@@ -2323,6 +2391,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0,
                      s.experts > s0.experts ? 100.0 * (double) (s.cpu_experts - s0.cpu_experts) / (double) (s.experts - s0.experts)
                                             : 0.0);
+        if (s.store_hits + s.store_misses > s_dec.store_hits + s_dec.store_misses || s.engram_ms > s_dec.engram_ms) {
+            const int64_t sh = s.store_hits - s_dec.store_hits, sm = s.store_misses - s_dec.store_misses;
+            const double sw = s.store_wait_ms - s_dec.store_wait_ms, em = s.engram_ms - s_dec.engram_ms;
+            std::fprintf(stderr, "maya ds4 serve: store hit=%.1f%% (%lld/%lld) wait=%.1f ms (%.2f ms/tok) "
+                                 "engram=%.1f ms (%.2f ms/tok)\n",
+                         sh + sm > 0 ? 100.0 * (double) sh / (double) (sh + sm) : 0.0,
+                         (long long) sh, (long long) (sh + sm), sw, produced > 0 ? sw / (double) produced : 0.0,
+                         em, produced > 0 ? em / (double) produced : 0.0);
+        }
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept (DSpark %lld of %lld); %s\n",
                                     d_acc, d_off, d_acc - lk_a, d_off - lk_o, per_position(s_dec, s).c_str());
         if (!m.pool_line().empty()) std::fprintf(stderr, "maya ds4 serve: %s\n", m.pool_line().c_str());
@@ -2377,6 +2454,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             maya::ds4::Stats sd;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             long long lk_off = 0, lk_acc = 0, lk_win = 0;   // (the prompt lookup's own rounds/drafts, #590's split)
+            int64_t exp_tot = 0, exp_cpu = 0;               // (this request's own decode steps, excluding concurrent prefills)
+            int64_t store_hits = 0, store_misses = 0;
+            double store_wait_ms = 0.0, engram_ms = 0.0;
+            int64_t solo_steps = 0, batch_steps = 0;
             const char* finish = "length";
             bool cool = false, in_think = false, done = false;
             bool reading = false;   // its prompt is being read, a piece a turn
@@ -2442,7 +2523,30 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
-        long long lk_owner = -1;           // the request the prompt lookup's history follows (its rounds alone)
+        std::vector<std::unique_ptr<Lookup>> slot_lks((size_t) nseq);   // one prompt lookup per --parallel slot
+        std::vector<long long> slot_lk_owner((size_t) nseq, -1);
+        const auto get_slot_lk = [&](Act& a) -> Lookup* {
+            if (a.r.lookup == 0 || lk == nullptr) return nullptr;
+            auto& p = slot_lks[(size_t) a.seq];
+            if (!p) p = std::make_unique<Lookup>(lk->min_match, m.verify_max(), (size_t) m.max_context() + 4096);
+            if (slot_lk_owner[(size_t) a.seq] != a.r.rid) {
+                p->start(m.seq_tokens(a.seq));
+                p->sfx.append(a.tok);
+                slot_lk_owner[(size_t) a.seq] = a.r.rid;
+            }
+            p->trust_req = a.r.trust;
+            return p.get();
+        };
+        const auto add_step_stats = [](Act& a, const maya::ds4::Stats& s0, const maya::ds4::Stats& s1, bool batched) {
+            a.exp_tot += s1.experts - s0.experts;
+            a.exp_cpu += s1.cpu_experts - s0.cpu_experts;
+            a.store_hits += s1.store_hits - s0.store_hits;
+            a.store_misses += s1.store_misses - s0.store_misses;
+            a.store_wait_ms += s1.store_wait_ms - s0.store_wait_ms;
+            a.engram_ms += s1.engram_ms - s0.engram_ms;
+            if (batched) ++a.batch_steps;
+            else ++a.solo_steps;
+        };
         // the Monitor's counters: over everything written since the engine was last idle
         double busy_t1 = 0;
         long long busy_n = 0, busy_io = -1;
@@ -2511,7 +2615,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             seq_rid[(size_t) a.seq] = -1;
             seq_used[(size_t) a.seq] = ++use_clock;
             in.forget(a.r.rid);
-            if (lk_owner == a.r.rid) lk_owner = -1;
+            if (slot_lk_owner[(size_t) a.seq] == a.r.rid) slot_lk_owner[(size_t) a.seq] = -1;
         };
         const auto finish_act = [&](Act& a) {
             const double t2 = now_ms();
@@ -2525,17 +2629,27 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         a.lk_win);
             std::printf("DONE %lld %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", a.r.rid, a.produced, a.r.ids.size(),
                         a.t1 - a.P.t0, t2 - a.t1, a.finish, a.d_acc, a.d_off, a.P.from,
-                        (long long) ((se.experts - a.sd.experts) - (se.cpu_experts - a.sd.cpu_experts)),
-                        (long long) (se.experts - a.sd.experts));
+                        (long long) (a.exp_tot - a.exp_cpu), (long long) a.exp_tot);
             std::fflush(stdout);
             std::fprintf(stderr,
                          "maya ds4 serve: request %lld: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), "
                          "%lld generated in %.0f ms (%.2f tok/s, %zu conversations running; drafts %lld of %lld kept, "
-                         "DSpark %lld of %lld)\n",
+                         "DSpark %lld of %lld, lookup %lld of %lld)\n",
                          a.r.rid, a.r.ids.size(), a.P.from, a.r.ids.size() - a.P.from, a.t1 - a.P.t0,
                          a.t1 > a.P.t0 ? 1000.0 * (double) (a.r.ids.size() - a.P.from) / (a.t1 - a.P.t0) : 0.0,
                          a.produced, t2 - a.t1, t2 > a.t1 ? 1000.0 * (double) a.produced / (t2 - a.t1) : 0.0, acts.size(),
-                         a.d_acc, a.d_off, a.d_acc - a.lk_acc, a.d_off - a.lk_off);
+                         a.d_acc, a.d_off, a.d_acc - a.lk_acc, a.d_off - a.lk_off, a.lk_acc, a.lk_off);
+            if (a.store_hits + a.store_misses > 0 || a.engram_ms > 0.0)
+                std::fprintf(stderr,
+                             "maya ds4 serve: request %lld: store hit=%.1f%% (%lld/%lld) wait=%.1f ms (%.2f ms/tok) "
+                             "engram=%.1f ms (%.2f ms/tok) steps=%lld+%lld\n",
+                             a.r.rid,
+                             a.store_hits + a.store_misses > 0
+                                 ? 100.0 * (double) a.store_hits / (double) (a.store_hits + a.store_misses) : 0.0,
+                             (long long) a.store_hits, (long long) (a.store_hits + a.store_misses),
+                             a.store_wait_ms, a.produced > 0 ? a.store_wait_ms / (double) a.produced : 0.0,
+                             a.engram_ms, a.produced > 0 ? a.engram_ms / (double) a.produced : 0.0,
+                             (long long) a.solo_steps, (long long) a.batch_steps);
             if (dc != nullptr && a.d_off > 0)
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
@@ -2661,7 +2775,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             seq_used[(size_t) best] = ++use_clock;
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
-            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
+            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, &held_of)) {
                 in.forget(rid);
                 end_if_broken();
                 return;
@@ -2736,7 +2850,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 tv.push_back(a->tok);
                 pg.closing.push_back(close_think(*a) ? 1 : 0);
             }
-            if (!m.pipe_submit(pg.slot, sv.data(), tv.data(), (int) grp.size(), err)) {
+            const maya::ds4::Stats ps0 = m.stats();
+            const bool pok = m.pipe_submit(pg.slot, sv.data(), tv.data(), (int) grp.size(), err);
+            const maya::ds4::Stats ps1 = m.stats();
+            for (Act* a : grp) add_step_stats(*a, ps0, ps1, grp.size() > 1);
+            if (!pok) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 fault_why = err;
                 for (Act* a : grp) {
@@ -2753,7 +2871,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto pipe_take = [&] {   // the oldest group in flight: its step waited for, each row's token picked
             PipeGroup pg = std::move(pipe_q.front());
             pipe_q.pop_front();
+            const maya::ds4::Stats pc0 = m.stats();
             const bool ok = m.pipe_complete(pg.slot, err);
+            const maya::ds4::Stats pc1 = m.stats();
+            for (Act* a : pg.acts) {
+                a->exp_tot += pc1.experts - pc0.experts;
+                a->exp_cpu += pc1.cpu_experts - pc0.cpu_experts;
+                a->store_hits += pc1.store_hits - pc0.store_hits;
+                a->store_misses += pc1.store_misses - pc0.store_misses;
+                a->store_wait_ms += pc1.store_wait_ms - pc0.store_wait_ms;
+                a->engram_ms += pc1.engram_ms - pc0.engram_ms;
+            }
             if (!ok) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 fault_why = err;
@@ -2824,7 +2952,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     beat();
                     ++a.produced;
                     ++busy_n;
-                    if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
+                    if (lk != nullptr && slot_lks[(size_t) a.seq] && slot_lk_owner[(size_t) a.seq] == a.r.rid)
+                        slot_lks[(size_t) a.seq]->sfx.append(a.tok);
                     if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
                     else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
                     bool eos_tok = false;
@@ -2899,21 +3028,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (closing) room = 1;
                 else if (a.in_think)
                     room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
-                // (the prompt lookup alone only: its history follows one request)
-                Lookup* L = a.r.lookup == 0 || acts.size() > 1 ? nullptr : lk;
-                if (L != nullptr && lk_owner != a.r.rid) {   // (its history: what it consumed, then the token written)
-                    L->start(m.tokens());
-                    L->sfx.append(a.tok);
-                    lk_owner = a.r.rid;
-                }
+                Lookup* L = get_slot_lk(a);
                 penalties(a.r);
                 m.set_logprobs(a.r.logprobs, closing ? a.r.think_end : -1);
                 int off = 0, acc = 0;
                 const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
-                if (L != nullptr) L->trust_req = a.r.trust;
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
-                if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
-                           a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum, L, dc)) {
+                const maya::ds4::Stats rs0 = m.stats();
+                const bool rok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature,
+                                       a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err,
+                                       a.r.cum, L, dc);
+                add_step_stats(a, rs0, m.stats(), false);
+                if (!rok) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err;
                     a.finish = "cancel";
@@ -2939,6 +3065,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // DS4_DRAFT_COST (DraftCost): the windows planned together instead, the rows in all a window at most
                 const int nn = (int) need.size(), share = m.verify_max() / nn;
                 const double t_step = now_ms();   // (DS4_DRAFT_COST: the step's time, its drafting included)
+                const maya::ds4::Stats ms0 = m.stats();
+                static const bool trust_on = [] {
+                    const char* e = ds4_env("DS4_LOOKUP_TRUST");
+                    return e == nullptr || std::atoi(e) != 0;
+                }();
                 const auto cancel_all = [&] {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err;
@@ -2950,6 +3081,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::vector<std::vector<int>> drafts((size_t) nn);
                 std::vector<std::vector<float>> confs((size_t) nn);
                 std::vector<char> tried((size_t) nn, 0), closing((size_t) nn, 0);
+                std::vector<Lookup*> lks((size_t) nn, nullptr);
+                std::vector<int> lk_k((size_t) nn, 0), lk_match((size_t) nn, 0);
+                std::vector<char> from_lk((size_t) nn, 0), lk_trusted((size_t) nn, 0);
                 std::vector<int> rooms((size_t) nn, 1), dsv, dys, dix;   // (the ones that draft: conversation, y, index)
                 std::vector<int> room_all((size_t) nn, 1);   // (DS4_DRAFT_COST: the room past the even share)
                 bool any = false, failed = false, stepped = false;
@@ -2962,12 +3096,30 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
                     room_all[(size_t) i] = room;
                     rooms[(size_t) i] = room = std::min(room, share);
-                    if (!((a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool && room > 1 && m.draft_block() > 0)) continue;
+                    Lookup* L = get_slot_lk(a);
+                    lks[(size_t) i] = L;
+                    const bool spec_on = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool && room > 1;
+                    if (spec_on && L != nullptr) {
+                        lk_k[(size_t) i] = L->sfx.propose(room - 1, L->buf.data());
+                        lk_match[(size_t) i] = L->sfx.last_match();
+                        const bool trust = lk_k[(size_t) i] > 0 && (L->trust_req < 0 ? trust_on : L->trust_req != 0);
+                        if (trust && L->draft_ms > 0.0 && L->policy.trust(L->t_mtp, lk_k[(size_t) i], lk_match[(size_t) i])) {
+                            const int t = std::min(room, L->policy.choose(L->t_mtp, lk_k[(size_t) i], lk_match[(size_t) i]).t);
+                            if (t > 1) {
+                                drafts[(size_t) i].assign(L->buf.begin(), L->buf.begin() + (t - 1));
+                                from_lk[(size_t) i] = lk_trusted[(size_t) i] = 1;
+                                any = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if (!(spec_on && m.draft_block() > 0)) continue;
                     tried[(size_t) i] = 1;
                     dsv.push_back(a.seq);
                     dys.push_back(a.tok);
                     dix.push_back(i);
                 }
+                const double td_multi = now_ms();
                 // their drafts: in one drafter pass where they fit one (Model::draft_multi), else passes in groups of
                 // what one holds, the last of a group that still does not fit drafting alone (as nd == 1 does)
                 // (the drafter's argmax either way: verify_multi takes each draft as a point)
@@ -3020,6 +3172,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         bind(dsv[(size_t) j]);
                         failed = !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]], confs[(size_t) dix[(size_t) j]], err);
                     }
+                if (nd > 0 && !failed) {
+                    const double dms = (now_ms() - td_multi) / (double) nd;
+                    for (int j : dix)
+                        if (Lookup* L = lks[(size_t) j])
+                            L->draft_ms = L->draft_ms > 0.0 ? 0.9 * L->draft_ms + 0.1 * dms : dms;
+                }
                 // DS4_DRAFT_COST: each drafting request's drafts under its floor (their chain from the drafter's
                 // acceptance table), planned together at the measured time of a step of nn requests by its rows in
                 // all; a request with its own dspark_cum keeps its cut, beside the plan as one that does not draft
@@ -3033,8 +3191,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 double fixed_tok = 0.0;
                 for (int i = 0; i < nn && !failed; ++i) {
                     if (!tried[(size_t) i]) {
-                        ++fixed_rows;   // (its token: a row, a token)
-                        fixed_tok += 1.0;
+                        const int fr = 1 + (lk_trusted[(size_t) i] ? (int) drafts[(size_t) i].size() : 0);
+                        fixed_rows += fr;   // (its token, plus any trusted lookup drafts)
+                        fixed_tok += (double) fr;
                         continue;
                     }
                     Act& a = *need[(size_t) i];
@@ -3082,6 +3241,27 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     for (size_t j = 0; j < pix.size(); ++j) {
                         drafts[(size_t) pix[j]].resize((size_t) (prow[j] - 1));
                         any = any || prow[j] > 1;
+                    }
+                }
+                for (int i = 0; i < nn && !failed; ++i) {
+                    if (!tried[(size_t) i] || from_lk[(size_t) i] || lks[(size_t) i] == nullptr ||
+                        drafts[(size_t) i].empty() || m.drafts_sampled())
+                        continue;
+                    Lookup* L = lks[(size_t) i];
+                    const int cur_t = (int) drafts[(size_t) i].size() + 1;
+                    L->t_mtp = cur_t;
+                    if (lk_k[(size_t) i] > 0 && L->buf[0] == drafts[(size_t) i][0]) {
+                        const maya::spec::DraftPolicy::Pick pk =
+                            L->policy.choose(cur_t, lk_k[(size_t) i], lk_match[(size_t) i]);
+                        if (pk.lookup) {
+                            const int max_t = sp != nullptr ? cur_t : std::min(rooms[(size_t) i], room_all[(size_t) i]);
+                            const int take_t = std::min(pk.t, max_t);
+                            if (take_t > 1) {
+                                drafts[(size_t) i].assign(L->buf.begin(), L->buf.begin() + (take_t - 1));
+                                from_lk[(size_t) i] = 1;
+                                any = true;
+                            }
+                        }
                     }
                 }
                 int toks_all = 0;
@@ -3133,7 +3313,22 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             }
                             toks_all += acc + 1;
                             stepped = i == nn - 1;   // (every verdict taken)
-                            if (dc != nullptr && !d.empty()) dc->alone.observe_drafts(confs[(size_t) i].data(), (int) d.size(), acc);
+                            if (dc != nullptr && !d.empty() && !from_lk[(size_t) i])
+                                dc->alone.observe_drafts(confs[(size_t) i].data(), (int) d.size(), acc);
+                            if (Lookup* L = lks[(size_t) i]; L != nullptr && !d.empty()) {
+                                const double ms_obs = now_ms() - t_step + (lk_trusted[(size_t) i] ? L->draft_ms : 0.0);
+                                L->policy.observe(from_lk[(size_t) i] != 0, (int) d.size() + 1, acc,
+                                                  lk_match[(size_t) i], ms_obs);
+                                if (from_lk[(size_t) i]) {
+                                    ++L->windows;
+                                    if (lk_trusted[(size_t) i]) ++L->trusted;
+                                    L->offered += (long long) d.size();
+                                    L->accepted += acc;
+                                    ++a.lk_win;
+                                    a.lk_off += (long long) d.size();
+                                    a.lk_acc += acc;
+                                }
+                            }
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
@@ -3145,6 +3340,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
                             next_tok(a);
                         }
+                }
+                {
+                    const maya::ds4::Stats ms1 = m.stats();
+                    for (Act* a : need) add_step_stats(*a, ms0, ms1, true);
                 }
                 if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
