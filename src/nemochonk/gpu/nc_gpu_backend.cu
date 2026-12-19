@@ -19559,6 +19559,10 @@ struct LayerGpu {
     const uint8_t * helper_dn_direct = nullptr;
     uint32_t n_lead_exp = 0;
     uint32_t n_helper_exp = 0;
+    // the most experts each side's pointer table can name: its VRAM experts + the overflow (RAM tier, NVMe ring) it
+    // computes.  The grouped launches size their grids with these
+    uint32_t n_lead_tbl = 0, n_helper_tbl = 0;
+    bool     ovf_helper = false;          // the overflow is the helper's (it reads host memory at DRAM speed)
     bool     has_helper = false;
     bool     has_lead_experts = true;
     std::vector<uint8_t>  exp_loc;        // 0=Lead VRAM, 1=Helper VRAM, 2=RAM/SSD
@@ -19717,6 +19721,8 @@ struct DevCtx {
     uint8_t *    ssd_ring_dn_h = nullptr;
     uint8_t *    ssd_ring_up_d = nullptr;
     uint8_t *    ssd_ring_dn_d = nullptr;
+    uint8_t *    ssd_ring_up_hd = nullptr;   // the same ring as the helper GPU addresses it (lead + helper layout)
+    uint8_t *    ssd_ring_dn_hd = nullptr;
     uint64_t     ssd_ring_up_stride = 0, ssd_ring_dn_stride = 0;
     int          ssd_ring_slots = 0;
     uint64_t     ssd_calls = 0;
@@ -21737,9 +21743,15 @@ class cuda_backend final : public backend {
                             uploaded_vram += 2u * tbytes;
                         }
 
-                        // 3) Any overflow experts beyond Lead + Helper fall back to Lead RAM / SSD (0 on Sun)
+                        // 3) Any overflow experts beyond Lead + Helper fall back to Lead RAM / SSD (0 on Sun).
+                        //    A lead card reads those from host memory over its PCIe link, every pass; a helper on
+                        //    unified memory reads them where they are.  helper_overflow_ (MAYA_NC_HELPER_OVERFLOW,
+                        //    default on for an integrated helper): the helper's tables name them, not the lead's
                         cudaSetDevice(devs_[(size_t) di].runtime);
                         const uint32_t n_rem = n_exp_ - n_vram - n_helper;
+                        l.ovf_helper   = helper_overflow_ && devs_[(size_t) helper_di_].integrated && n_rem > 0;
+                        l.n_lead_tbl   = n_vram + (l.ovf_helper ? 0u : n_rem);
+                        l.n_helper_tbl = n_helper + (l.ovf_helper ? n_rem : 0u);
                         uint32_t n_ram_here = 0;
                         if (n_rem > 0) {
                             const uint32_t n_ram = (uint32_t) std::min<uint64_t>(n_rem, ram_rem / pair_bytes);
@@ -21750,8 +21762,10 @@ class cuda_backend final : public backend {
                                 const size_t db = (size_t) n_ram * l.dn_stride;
                                 if (cudaHostAlloc(&up_ram_h, ub, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                                     cudaHostAlloc(&dn_ram_h, db, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                                    if (l.ovf_helper) { cudaSetDevice(devs_[(size_t) helper_di_].runtime); }
                                     NCCK(cudaHostGetDevicePointer(&up_ram_d, up_ram_h, 0));
                                     NCCK(cudaHostGetDevicePointer(&dn_ram_d, dn_ram_h, 0));
+                                    if (l.ovf_helper) { cudaSetDevice(devs_[(size_t) di].runtime); }
                                     const bool allow_drop = host_regs_.regions.empty();
                                     for (uint32_t j = 0; j < n_ram; ++j) {
                                         const uint32_t e = order[n_vram + n_helper + j];
@@ -21767,8 +21781,13 @@ class cuda_backend final : public backend {
                                                                    (size_t) l.dn_stride, allow_drop);
                                         l.exp_tier[e]  = 1;
                                         l.exp_loc[e]   = 2;
-                                        l.up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
-                                        l.dn_ptrs_h[e] = dn_ram_d + (size_t) j * l.dn_stride;
+                                        if (l.ovf_helper) {
+                                            l.helper_up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
+                                            l.helper_dn_ptrs_h[e] = dn_ram_d + (size_t) j * l.dn_stride;
+                                        } else {
+                                            l.up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
+                                            l.dn_ptrs_h[e] = dn_ram_d + (size_t) j * l.dn_stride;
+                                        }
                                     }
                                     host_pinned_allocs_.push_back(up_ram_h);
                                     host_pinned_allocs_.push_back(dn_ram_h);
@@ -21792,7 +21811,16 @@ class cuda_backend final : public backend {
                             ssd_bytes_total += (uint64_t) ssd_here * pair_bytes;
                             if (!t.is_mtp) { exp_ssd_cnt += ssd_here; }
                         }
-                        l.has_lead_experts = (n_vram > 0 || n_ram_here > 0 || ssd_here > 0);
+                        l.has_lead_experts = (n_vram > 0 || (!l.ovf_helper && (n_ram_here > 0 || ssd_here > 0)));
+                        if (l.ovf_helper && n_ram_here > 0) {   // (the helper's tables went up before the RAM tier)
+                            const size_t hb = (size_t) n_exp_ * sizeof(const uint8_t *);
+                            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                            NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_up_table_d),
+                                            l.helper_up_ptrs_h.data(), hb, cudaMemcpyHostToDevice));
+                            NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_dn_table_d),
+                                            l.helper_dn_ptrs_h.data(), hb, cudaMemcpyHostToDevice));
+                            cudaSetDevice(devs_[(size_t) di].runtime);
+                        }
                         const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
                         NCCK(cudaMalloc(reinterpret_cast<void **>(&l.up_table_d), tbytes));
                         NCCK(cudaMalloc(reinterpret_cast<void **>(&l.dn_table_d), tbytes));
@@ -23200,6 +23228,13 @@ class cuda_backend final : public backend {
 
             const int rids_slots = std::max<int>(batch_max_, pre_hip_batch_max) * (int) std::max<uint32_t>(1, k_);
             int ssd_slots  = std::min<int>(rids_slots, (int) std::max<uint32_t>(1, n_exp_));
+            // MAYA_NC_SSD_RING_SLOTS=n: the NVMe ring's expert slots a device (default: one block's experts).  The ring
+            // is the LRU cache of the NVMe tier: more slots, fewer reads when the text leaves the profile.  Never
+            // fewer than a block has experts (a batch can pick them all)
+            if (const char * rv = std::getenv("MAYA_NC_SSD_RING_SLOTS")) {
+                const int want = std::atoi(rv);
+                if (want > 0) { ssd_slots = std::min(std::max(want, (int) std::max<uint32_t>(1, n_exp_)), 8192); }
+            }
 #if defined(MAYA_USE_HIP)
             if (want_sdma_slots > 0) {
                 ssd_slots = std::max<int>(ssd_slots, 2 * want_sdma_slots);
@@ -23220,6 +23255,12 @@ class cuda_backend final : public backend {
                                    cudaHostAllocMapped | cudaHostAllocPortable));
                 NCCK(cudaHostGetDevicePointer(&d.ssd_ring_up_d, d.ssd_ring_up_h, 0));
                 NCCK(cudaHostGetDevicePointer(&d.ssd_ring_dn_d, d.ssd_ring_dn_h, 0));
+                if (mixed_helper_ && helper_di_ >= 0 && helper_overflow_) {
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    NCCK(cudaHostGetDevicePointer(&d.ssd_ring_up_hd, d.ssd_ring_up_h, 0));
+                    NCCK(cudaHostGetDevicePointer(&d.ssd_ring_dn_hd, d.ssd_ring_dn_h, 0));
+                    cudaSetDevice(d.runtime);
+                }
                 host_pinned_allocs_.push_back(d.ssd_ring_up_h);
                 host_pinned_allocs_.push_back(d.ssd_ring_dn_h);
                 ram_bytes_ += (uint64_t) ssd_slots * max_exp_pair_bytes;
@@ -27357,6 +27398,10 @@ class cuda_backend final : public backend {
     bool mixed_helper_ = false;
     bool mixed_overlap_ = true;
     bool mixed_sync_host_ = false;
+    // MAYA_NC_HELPER_OVERFLOW (default on): in the lead + helper layout the experts that fit neither a lead card nor
+    // the helper's pool (RAM tier, NVMe ring) are computed by the helper when it sits on unified memory.  0: by the
+    // lead card, which reads them over its PCIe link (the layout as it was)
+    bool helper_overflow_ = [] { const char * v = std::getenv("MAYA_NC_HELPER_OVERFLOW"); return v == nullptr || std::atoi(v) != 0; }();
     bool mixed_zerocopy_ = false;
     bool mixed_lead_zerocopy_ = false;
     bool mixed_decode_helper_all_ = false;
@@ -31508,15 +31553,25 @@ class cuda_backend final : public backend {
                     const uint32_t oe  = (uint32_t) (old & 0xfffffu);
                     LayerGpu & ol = (oil == n_layer_) ? mtp_layer_ : layers_[oil];
                     ol.ssd_slot[oe] = -1;
-                    ol.up_ptrs_h[oe] = nullptr;
-                    ol.dn_ptrs_h[oe] = nullptr;
+                    if (ol.ovf_helper) {
+                        ol.helper_up_ptrs_h[oe] = nullptr;
+                        ol.helper_dn_ptrs_h[oe] = nullptr;
+                    } else {
+                        ol.up_ptrs_h[oe] = nullptr;
+                        ol.dn_ptrs_h[oe] = nullptr;
+                    }
                     mark_dirty(oil);
                 }
                 l.ssd_slot[(size_t) eid] = best;
                 d.ssd_slot_owner[(size_t) best] = ((int64_t) l.layer_idx << 20) | (int64_t) eid;
                 d.ssd_slot_used[(size_t) best] = d.ssd_calls;
-                l.up_ptrs_h[(size_t) eid] = d.ssd_ring_up_d + (size_t) best * d.ssd_ring_up_stride;
-                l.dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_d + (size_t) best * d.ssd_ring_dn_stride;
+                if (l.ovf_helper) {
+                    l.helper_up_ptrs_h[(size_t) eid] = d.ssd_ring_up_hd + (size_t) best * d.ssd_ring_up_stride;
+                    l.helper_dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_hd + (size_t) best * d.ssd_ring_dn_stride;
+                } else {
+                    l.up_ptrs_h[(size_t) eid] = d.ssd_ring_up_d + (size_t) best * d.ssd_ring_up_stride;
+                    l.dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_d + (size_t) best * d.ssd_ring_dn_stride;
+                }
                 mark_dirty(l.layer_idx);
                 jobs.push_back({d.ssd_ring_up_h + (size_t) best * d.ssd_ring_up_stride,
                                 l.h_up_src + (size_t) eid * l.up_stride,
@@ -31525,10 +31580,29 @@ class cuda_backend final : public backend {
                                 l.h_dn_src + (size_t) eid * l.dn_stride,
                                 l.dn_df, l.dn_file_off + (uint64_t) eid * l.dn_stride, (size_t) l.dn_stride});
             }
+            // (the helper may still be reading a slot about to be reused: let it finish its queue first)
+            bool any_helper_tbl = false;
+            for (uint32_t li : dirty_layers) {
+                any_helper_tbl = any_helper_tbl || ((li == n_layer_) ? mtp_layer_ : layers_[li]).ovf_helper;
+            }
+            if (any_helper_tbl) {
+                cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                NCCK(cudaStreamSynchronize(devs_[(size_t) helper_di_].stream));
+                cudaSetDevice(d.runtime);
+            }
             tiers::run_ssd_jobs(jobs, direct_io_ok_ && host_regs_.regions.empty());
             const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
             for (uint32_t li : dirty_layers) {
                 LayerGpu & dl = (li == n_layer_) ? mtp_layer_ : layers_[li];
+                if (dl.ovf_helper) {
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_up_table_d), dl.helper_up_ptrs_h.data(), tbytes,
+                                    cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_dn_table_d), dl.helper_dn_ptrs_h.data(), tbytes,
+                                    cudaMemcpyHostToDevice));
+                    cudaSetDevice(d.runtime);
+                    continue;
+                }
                 NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.up_table_d), dl.up_ptrs_h.data(), tbytes,
                                      cudaMemcpyHostToDevice, st));
                 NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.dn_table_d), dl.dn_ptrs_h.data(), tbytes,
@@ -31747,7 +31821,8 @@ class cuda_backend final : public backend {
                                     hw, h_lat_d, h_ids_d, h_wts_d, h_out_d, T, helper.stream, (int) n_exp_, h_lat_bf16);
         } else {
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.helper_up_table_d, l.helper_dn_table_d,
-                                    hw, h_lat_d, h_ids_d, h_wts_d, h_out_d, T, helper.stream, (int) l.n_helper_exp, h_lat_bf16);
+                                    hw, h_lat_d, h_ids_d, h_wts_d, h_out_d, T, helper.stream,
+                                    (int) (l.n_helper_tbl > 0 ? l.n_helper_tbl : l.n_helper_exp), h_lat_bf16);
         }
         if (!(mixed_zerocopy_ && ex.d_helper_req)) {
             NCCK(cudaMemcpyAsync(ex.h_out, hw.routed, lat_bytes, cudaMemcpyDeviceToHost, helper.stream));
@@ -31778,7 +31853,8 @@ class cuda_backend final : public backend {
             rs_lead_split_ = rs_on_;
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
                                     w, w.latent, w.router_ids, w.router_wts,
-                                    mtp_split ? w.buf_a : w.routed, T, st, (int) l.n_lead_exp,
+                                    mtp_split ? w.buf_a : w.routed, T, st,
+                                    (int) (l.n_lead_tbl > 0 ? l.n_lead_tbl : l.n_lead_exp),
                                     nullptr, nullptr, nullptr, /*skip_reduce=*/mtp_split);
             rs_lead_split_ = false;
             rs_tick(RS_LEAD_EXP, st);
