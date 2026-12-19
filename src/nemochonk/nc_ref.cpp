@@ -320,7 +320,7 @@ struct ref_engine::impl {
                     l.ffn_down = wmat_of(t.ffn_down);
                 } else {
                     if (!t.is_mtp) { l.hc_moe_read = small(t.hc_moe_read); }
-                    l.ffn_pre_exp_norm = small(t.ffn_pre_exp_norm);
+                    if (t.ffn_pre_exp_norm) { l.ffn_pre_exp_norm = small(t.ffn_pre_exp_norm); }
                     l.router_bias = small(t.ffn_exp_probs_b);
                     l.ffn_routed_norm = small(t.ffn_routed_norm);
                     l.ffn_gate_inp = wmat_of(t.ffn_gate_inp);
@@ -834,9 +834,13 @@ struct ref_engine::impl {
                 for (int64_t i = 0; i < T * F; ++i) { act[(size_t) i] = clamped_relu2f_(act[(size_t) i], 16.0f); }
                 matmul(l.ffn_down, act.data(), F, T, ffn_out.data(), E);
             } else {
-                std::vector<float> shortcut_norm((size_t) (T * E));
-                rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());
-                moe_forward(l, normed_ffn.data(), shortcut_norm.data(), T, ffn_out.data());
+                if (l.ffn_pre_exp_norm.empty()) {   // no shortcut: the router reads what the experts read
+                    moe_forward(l, normed_ffn.data(), normed_ffn.data(), T, ffn_out.data());
+                } else {
+                    std::vector<float> shortcut_norm((size_t) (T * E));
+                    rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());
+                    moe_forward(l, normed_ffn.data(), shortcut_norm.data(), T, ffn_out.data());
+                }
             }
             for (int64_t i = 0; i < T * E; ++i) { res[(size_t) i] += ffn_out[(size_t) i]; }
         }

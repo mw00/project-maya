@@ -22422,6 +22422,10 @@ class cuda_backend final : public backend {
                             l.ffn_down = upload_col_slice(t.ffn_down, di, fd0_l[(size_t) di], fdn_l[(size_t) di], uploaded_vram);
                         } else {
                             if (!t.is_mtp) { l.hc_moe_read = upload_float_dev(*t.hc_moe_read, di, uploaded_vram); }
+                            if (!t.ffn_pre_exp_norm) {
+                                throw error("cuda backend: an MTP block without a shortcut norm is not supported in "
+                                            "tensor-parallel mode (--drafting off, or the pipeline layout)");
+                            }
                             l.ffn_pre_exp_norm = upload_float_dev(*t.ffn_pre_exp_norm, di, uploaded_vram);
                             l.router_bias_d = upload_float_dev(*t.ffn_exp_probs_b, di, uploaded_vram);
                             l.ffn_routed_norm = upload_float_dev(*t.ffn_routed_norm, di, uploaded_vram);
@@ -36103,7 +36107,10 @@ class cuda_backend final : public backend {
         int rhelper_slot = -1;
         uint64_t rhelper_seq = 0;
         bool cpu_early = false;
-        if (mtp_layer_.ffn == ffn_kind::moe) {
+        // (an MTP block without a shortcut norm - NemoChonk Flash: its router reads the FFN-normed state, which exists
+        //  only after the attention, so its MoE cannot start beside the attention)
+        const bool mtp_shortcut = mtp_layer_.ffn_pre_exp_norm != nullptr;
+        if (mtp_layer_.ffn == ffn_kind::moe && mtp_shortcut) {
             launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_pre_exp_norm, w.shortcut, (int) E_, T, st0);
             if (mtp_layer_.has_helper && mixed_overlap_) {
                 helper_slot = exch_slot_;
@@ -36123,6 +36130,15 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
         if (mtp_layer_.ffn != ffn_kind::none) {
             launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_norm, w.ffn_in, (int) E_, T, st0);
+            if (mtp_layer_.ffn == ffn_kind::moe && !mtp_shortcut) {
+                launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_norm, w.shortcut, (int) E_, T, st0);
+                if (w.x16_bf16_src == w.shortcut) { w.x16_bf16_src = nullptr; }   // (a BF16 copy of the old content)
+                if (mtp_layer_.has_helper && mixed_overlap_) {
+                    helper_slot = exch_slot_;
+                    exch_slot_ ^= 1;
+                    dispatch_moe_router_and_helper(mtp_layer_, w, T, helper_slot, st0);
+                }
+            }
             if (mtp_layer_.ffn == ffn_kind::dense) {
                 launch_gemm(w, mtp_layer_.ffn_up, w.ffn_in, (int) E_, w.buf_a, (int) mtp_layer_.ffn_width, T, false, st0, /*relu2=*/true);
                 launch_gemm(w, mtp_layer_.ffn_down, w.buf_a, (int) mtp_layer_.ffn_width, w.ffn_out, (int) E_, T, false, st0);
@@ -36248,7 +36264,8 @@ class cuda_backend final : public backend {
             }
             launch_gemm(w, mtp_layer_.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, sst);
             launch_rmsnorm(w.final_mixed, mtp_layer_.attn_norm, w.x, (int) E_, T, sst);
-            if (mtp_layer_.ffn == ffn_kind::moe) {
+            const bool mtp_shortcut = mtp_layer_.ffn_pre_exp_norm != nullptr;   // (see the other MTP forward)
+            if (mtp_layer_.ffn == ffn_kind::moe && mtp_shortcut) {
                 launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_pre_exp_norm, w.shortcut, (int) E_, T, sst);
                 if (use_flag_sync && mtp_layer_.has_helper) {
                     dispatch_moe_router_and_helper(mtp_layer_, w, T, 0, sst, /*use_flag_sync=*/true, /*lead_only_capture=*/true);
@@ -36258,6 +36275,13 @@ class cuda_backend final : public backend {
             add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, sst>>>(w.final_mixed, w.mixer, T * (int) E_);
             if (mtp_layer_.ffn != ffn_kind::none) {
                 launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_norm, w.ffn_in, (int) E_, T, sst);
+                if (mtp_layer_.ffn == ffn_kind::moe && !mtp_shortcut) {
+                    launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_norm, w.shortcut, (int) E_, T, sst);
+                    if (w.x16_bf16_src == w.shortcut) { w.x16_bf16_src = nullptr; }   // (a BF16 copy of the old content)
+                    if (use_flag_sync && mtp_layer_.has_helper) {
+                        dispatch_moe_router_and_helper(mtp_layer_, w, T, 0, sst, /*use_flag_sync=*/true, /*lead_only_capture=*/true);
+                    }
+                }
                 if (mtp_layer_.ffn == ffn_kind::dense) {
                     launch_gemm(w, mtp_layer_.ffn_up, w.ffn_in, (int) E_, w.buf_a, (int) mtp_layer_.ffn_width, T, false, sst, /*relu2=*/true);
                     launch_gemm(w, mtp_layer_.ffn_down, w.buf_a, (int) mtp_layer_.ffn_width, w.ffn_out, (int) E_, T, false, sst);

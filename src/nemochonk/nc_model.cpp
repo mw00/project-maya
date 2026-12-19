@@ -387,7 +387,10 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
                 l.hc_moe_read = &need_in(f, p + "hc_moe_read.weight", {S});
                 check_float_vector(*l.hc_moe_read, "tensor");
             }
-            l.ffn_pre_exp_norm = &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
+            // (an MTP block without mtp.shortcut_moe - NemoChonk Flash - has no shortcut norm: its router and routed
+            //  experts read the FFN-normed state, like the shared experts)
+            l.ffn_pre_exp_norm = is_mtp ? opt_in(f, p + "ffn_pre_exp_norm.weight", {E})
+                                        : &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
             l.ffn_gate_inp = &need_in(f, p + "ffn_gate_inp.weight", {E, hp.n_expert});
             l.ffn_exp_probs_b = &need_in(f, p + "exp_probs_b.bias", {hp.n_expert});
             l.ffn_latent_down = &need_in(f, p + "ffn_latent_down.weight", {E, L});
@@ -397,7 +400,7 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
             l.ffn_down_exps = &need_in(f, p + "ffn_down_exps.weight", {F, L, hp.n_expert});
             l.ffn_up_shexp = &need_in(f, p + "ffn_up_shexp.weight", {E, F});
             l.ffn_down_shexp = &need_in(f, p + "ffn_down_shexp.weight", {F, E});
-            check_float_vector(*l.ffn_pre_exp_norm, "tensor");
+            if (l.ffn_pre_exp_norm) { check_float_vector(*l.ffn_pre_exp_norm, "tensor"); }
             check_float_vector(*l.ffn_exp_probs_b, "tensor");
             check_float_vector(*l.ffn_routed_norm, "tensor");
         }

@@ -117,6 +117,32 @@ def main() -> int:
             print(f"{backend} serve: plain={plain_toks} mtp={mtp_toks} ({dp})")
             ok = ok and len(plain_toks) == 10 and (plain_toks == mtp_toks) and ("ds_offered=" in dp)
 
+        # An MTP block without the shortcut norm (params.json has no mtp.shortcut_moe: NemoChonk Flash). Its router and
+        # routed experts read the FFN-normed state; the file has no blk.N.ffn_pre_exp_norm.weight.
+        g2, ck2 = d / "tiny-ns.gguf", d / "ckpt-ns"
+        make_tiny_gguf.write_tiny_gguf(g2, seed=0, write_checkpoint=ck2, mtp=True, mtp_shortcut=False)
+        mref2 = R.NemoChonk(ck2)
+        ref2 = mref2.forward([1, 2, 3, 4, 5]).astype(np.float32)[:, -1]
+        t2, s2 = d / "tiny-ns-trunk.gguf", d / "mtp-tiny-ns-trunk.gguf"
+        make_tiny_gguf.write_tiny_gguf(t2, seed=0, mtp=True, mtp_sidecar=s2, mtp_shortcut=False)
+        if pathlib.Path(a.mtp_test).exists():
+            dump2 = d / "mtp-row-ns.bin"
+            subprocess.run([a.mtp_test, str(g2), "--dump-row", str(dump2)], check=True)
+            ref_mtp2 = mref2.mtp_logits(mref2.h_nextn, [2, 3, 4, 5, int(ref2.argmax())]).astype(np.float32)[:, -1]
+            eng_mtp2 = np.frombuffer(dump2.read_bytes(), dtype="<f4")
+            diff2 = float(np.max(np.abs(eng_mtp2 - ref_mtp2)))
+            print(f"no-shortcut MTP: ref vs engine mtp_row argmax ref={ref_mtp2.argmax()} engine={eng_mtp2.argmax()} "
+                  f"maxdiff={diff2:.3e}")
+            ok = ok and (int(ref_mtp2.argmax()) == int(eng_mtp2.argmax())) and (diff2 < 1e-3)
+            subprocess.run([a.mtp_test, str(t2), str(s2)], check=True)
+        for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
+            plain_toks, _ = run_serve_gen(a.engine, t2, backend, s2, "off", "GEN 10 temperature=0 1,2,3,4,5")
+            mtp_toks, dp = run_serve_gen(a.engine, t2, backend, None, "mtp",
+                                         "GEN 10 temperature=0 spec=4 spec_n_min=3 spec_min_p=0 1,2,3,4,5")
+            print(f"{backend} serve, no-shortcut MTP: plain={plain_toks} mtp={mtp_toks} ({dp})")
+            ok = ok and len(plain_toks) == 10 and (plain_toks == mtp_toks) and ("ds_offered=" in dp)
+        del mref2
+
         del mref
         gc.collect()
         return 0 if ok else 1
