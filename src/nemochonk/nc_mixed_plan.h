@@ -113,18 +113,14 @@ inline std::vector<uint32_t> rank_experts_by_hits(uint32_t n_exp, const std::vec
     return order;
 }
 
-inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc> & devs,
-                                            const mixed_model_costs &              mc,
-                                            const mixed_plan_options &             opt) {
-    mixed_plan_result res;
-    if (devs.size() < 2 || mc.n_layer == 0 || opt.policy == helper_policy::off || opt.explicit_layer_split) {
-        res.reason = "not applicable (single device, disabled, or explicit layer split)";
-        return res;
-    }
-
-    int helper_idx = -1;
-    std::vector<int> leads;
-
+// Who leads and who helps: the explicitly named helper, or the largest-budget unified-memory GPU beside the discrete
+// ones.  The leads come back best first (bandwidth score, then budget).  False (and why) when the devices are no
+// lead + helper set.  plan_mixed_devices starts with this; a layout that places the layers itself (tensor-parallel
+// leads, plan_tp_mixed) takes only this from it.
+inline bool pick_mixed_roles(const std::vector<mixed_device_desc> & devs, const mixed_plan_options & opt,
+                             std::vector<int> & leads, int & helper_idx, std::string & reason) {
+    helper_idx = -1;
+    leads.clear();
     if (opt.policy == helper_policy::explicit_dev) {
         for (size_t i = 0; i < devs.size(); ++i) {
             if (devs[i].runtime_id == opt.explicit_helper_runtime) {
@@ -134,8 +130,8 @@ inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc>
             }
         }
         if (helper_idx < 0 || leads.empty()) {
-            res.reason = "explicit helper device not found among selected GPUs or no lead left";
-            return res;
+            reason = "explicit helper device not found among selected GPUs or no lead left";
+            return false;
         }
     } else {
         std::vector<int> disc, apus;
@@ -147,8 +143,8 @@ inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc>
             }
         }
         if (disc.empty() || apus.empty()) {
-            res.reason = "homogeneous devices (no discrete + unified-memory pair)";
-            return res;
+            reason = "homogeneous devices (no discrete + unified-memory pair)";
+            return false;
         }
         // Largest-budget APU becomes the unified-memory expert helper; discrete GPUs become leads.
         std::stable_sort(apus.begin(), apus.end(), [&](int a, int b) {
@@ -167,6 +163,23 @@ inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc>
         }
         return da.effective_budget > db.effective_budget;
     });
+    return true;
+}
+
+inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc> & devs,
+                                            const mixed_model_costs &              mc,
+                                            const mixed_plan_options &             opt) {
+    mixed_plan_result res;
+    if (devs.size() < 2 || mc.n_layer == 0 || opt.policy == helper_policy::off || opt.explicit_layer_split) {
+        res.reason = "not applicable (single device, disabled, or explicit layer split)";
+        return res;
+    }
+
+    int helper_idx = -1;
+    std::vector<int> leads;
+    if (!pick_mixed_roles(devs, opt, leads, helper_idx, res.reason)) {
+        return res;
+    }
 
     const uint64_t lead0_fixed = mc.global_bytes + mc.ws_margin_0 + (mc.mtp ? (mc.mtp_mand_bytes + mc.mtp_kv_bytes) : 0ull);
     const auto &   d0          = devs[(size_t) leads[0]];
@@ -419,6 +432,166 @@ inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc>
                      ? "hybrid discrete lead + unified-memory helper (tail layers + offloaded experts)"
                      : "discrete lead(s) + unified-memory expert helper (all dense/KV/MTP on lead)";
     return res;
+}
+
+// ---- Tensor-parallel leads + helper (MAYA_NC_TP_MIXED) ----------------------------------------------------------
+// Every lead card runs every block (the dense tensors sliced, nc_gpu_backend.cu's tensor-parallel layout), so a
+// routed expert can sit on any lead card whatever the block.  What plan_mixed_devices decides a layer at a time for
+// the one lead that owns the layer, this decides a layer at a time for every lead: how many whole experts each lead
+// card holds, how many the helper's pool, and what is left to the RAM / NVMe tiers.
+
+struct tp_mixed_plan_result {
+    std::vector<std::vector<uint32_t>> lead_exp;      // [lead][n_layer]: routed experts on that lead card
+    std::vector<uint32_t>              helper_exp;    // [n_layer]: routed experts in the helper's pool
+    std::vector<uint32_t>              mtp_lead_exp;  // [lead]
+    uint32_t                           mtp_helper_exp     = 0;
+    uint64_t                           total_lead_exp     = 0;  // trunk blocks, all leads
+    uint64_t                           total_helper_exp   = 0;  // trunk blocks
+    uint64_t                           total_overflow_exp = 0;  // trunk blocks: neither a lead nor the helper's pool
+};
+
+// lead_free_bytes[i]: what lead i has left for experts once its slices, replicated tensors, state and workspace are
+// taken.  helper_free_bytes: the helper's pool.  From mc: n_layer, n_exp, layer_pair_bytes, mtp, mtp_pair_bytes.
+// From opt: lead_exp_pct / mtp_lead_exp_pct (the share of a block's experts on ALL leads together) and
+// expert_cache_mib (a cap across the leads).  A block's lead share is dealt to the leads in equal parts, so that a
+// token's experts split about evenly whichever card has more room; a card short of room holds fewer.
+inline tp_mixed_plan_result plan_tp_mixed(const std::vector<uint64_t> & lead_free_bytes, uint64_t helper_free_bytes,
+                                          const mixed_model_costs & mc, const mixed_plan_options & opt) {
+    tp_mixed_plan_result res;
+    const size_t n_leads = lead_free_bytes.size();
+    res.lead_exp.assign(n_leads, std::vector<uint32_t>(mc.n_layer, 0));
+    res.helper_exp.assign(mc.n_layer, 0);
+    res.mtp_lead_exp.assign(n_leads, 0);
+    if (n_leads == 0 || mc.n_layer == 0 || mc.n_exp == 0 || mc.layer_pair_bytes.size() != mc.n_layer) {
+        return res;
+    }
+
+    std::vector<uint64_t> lead_rem = lead_free_bytes;
+    if (opt.expert_cache_mib >= 0) {
+        const uint64_t cap = (uint64_t) opt.expert_cache_mib << 20;
+        uint64_t sum_rem = 0;
+        for (uint64_t v : lead_rem) { sum_rem += v; }
+        if (cap < sum_rem) {
+            for (size_t i = 0; i < n_leads; ++i) {
+                lead_rem[i] = mul_div_u64(cap, lead_rem[i], sum_rem);
+            }
+        }
+    }
+    // a block's share on the leads, in equal parts (the first leads take the odd ones)
+    auto quota = [&](uint32_t share, size_t i) -> uint32_t {
+        return share / (uint32_t) n_leads + (i < (size_t) (share % (uint32_t) n_leads) ? 1u : 0u);
+    };
+    auto pct_share = [&](int pct) -> uint32_t {
+        if (pct < 0) { return mc.n_exp; }
+        return (uint32_t) ((uint64_t) mc.n_exp * (uint64_t) std::min(pct, 100) / 100ull);
+    };
+
+    // 1. The MTP block first, as plan_mixed_devices does: a draft's experts stay on the discrete cards.
+    const bool mtp_moe = mc.mtp && mc.mtp_pair_bytes > 0;
+    uint32_t mtp_on_leads = 0;
+    if (mtp_moe) {
+        const uint32_t share = pct_share(opt.mtp_lead_exp_pct >= 0 ? opt.mtp_lead_exp_pct : opt.lead_exp_pct);
+        for (size_t i = 0; i < n_leads; ++i) {
+            const uint32_t fit = (uint32_t) std::min<uint64_t>(quota(share, i), lead_rem[i] / mc.mtp_pair_bytes);
+            res.mtp_lead_exp[i] = fit;
+            lead_rem[i]        -= (uint64_t) fit * mc.mtp_pair_bytes;
+            mtp_on_leads       += fit;
+        }
+    }
+
+    // 2. Each lead's remaining bytes evenly over every MoE block (a block's pair size may differ: bytes, not slots).
+    std::vector<uint32_t> moe_ils;
+    for (uint32_t il = 0; il < mc.n_layer; ++il) {
+        if (mc.layer_pair_bytes[il] > 0) { moe_ils.push_back(il); }
+    }
+    const uint32_t trunk_share = pct_share(opt.lead_exp_pct);
+    for (size_t i = 0; i < n_leads && !moe_ils.empty(); ++i) {
+        const uint32_t q = quota(trunk_share, i);
+        size_t left = moe_ils.size();
+        for (uint32_t il : moe_ils) {
+            const uint64_t pb   = mc.layer_pair_bytes[il];
+            const uint32_t take = (uint32_t) std::min<uint64_t>(q, (lead_rem[i] / left) / pb);
+            res.lead_exp[i][il] = take;
+            lead_rem[i]        -= (uint64_t) take * pb;
+            --left;
+        }
+        // (what the even shares left over: one more expert a block while it fits)
+        for (uint32_t il : moe_ils) {
+            const uint64_t pb = mc.layer_pair_bytes[il];
+            if (res.lead_exp[i][il] < q && lead_rem[i] >= pb) {
+                ++res.lead_exp[i][il];
+                lead_rem[i] -= pb;
+            }
+        }
+    }
+
+    // 3. The helper's pool: the MTP block's spill, then the trunk blocks' rest evenly.
+    uint64_t helper_avail = helper_free_bytes;
+    if (mtp_moe && mtp_on_leads < mc.n_exp) {
+        const uint32_t take = (uint32_t) std::min<uint64_t>(mc.n_exp - mtp_on_leads, helper_avail / mc.mtp_pair_bytes);
+        res.mtp_helper_exp  = take;
+        helper_avail       -= (uint64_t) take * mc.mtp_pair_bytes;
+    }
+    auto on_leads = [&](uint32_t il) -> uint32_t {
+        uint32_t n = 0;
+        for (size_t i = 0; i < n_leads; ++i) { n += res.lead_exp[i][il]; }
+        return n;
+    };
+    size_t need_layers = 0;
+    for (uint32_t il : moe_ils) {
+        if (on_leads(il) < mc.n_exp) { ++need_layers; }
+    }
+    for (uint32_t il : moe_ils) {
+        const uint32_t rem_e = mc.n_exp - on_leads(il);
+        if (rem_e == 0) { continue; }
+        const uint64_t pb   = mc.layer_pair_bytes[il];
+        const uint32_t take = (uint32_t) std::min<uint64_t>(rem_e, (helper_avail / need_layers) / pb);
+        res.helper_exp[il]  = take;
+        helper_avail       -= (uint64_t) take * pb;
+        --need_layers;
+    }
+    for (uint32_t il : moe_ils) {   // (the even shares' leftover, as on the leads)
+        const uint64_t pb = mc.layer_pair_bytes[il];
+        while (on_leads(il) + res.helper_exp[il] < mc.n_exp && helper_avail >= pb) {
+            const uint32_t more = (uint32_t) std::min<uint64_t>(mc.n_exp - on_leads(il) - res.helper_exp[il],
+                                                                helper_avail / pb);
+            res.helper_exp[il] += more;
+            helper_avail       -= (uint64_t) more * pb;
+        }
+    }
+
+    for (uint32_t il : moe_ils) {
+        const uint32_t nl = on_leads(il);
+        res.total_lead_exp     += nl;
+        res.total_helper_exp   += res.helper_exp[il];
+        res.total_overflow_exp += mc.n_exp - nl - res.helper_exp[il];
+    }
+    return res;
+}
+
+// The hot experts of a block dealt to the lead cards by rank: rank 0 to lead 0, rank 1 to lead 1, ... a lead that
+// has its count is passed over.  A contiguous split would put the hottest experts on one card and a token's work
+// with them; dealt, each card computes about half of what a token picks.  order: expert ids hottest first
+// (rank_experts_by_hits); lead_cnt[i]: how many lead i holds.  Returns for each expert its lead, -1 for none - the
+// first sum(lead_cnt) ranks are the leads'.
+inline std::vector<int8_t> deal_ranked_to_leads(const std::vector<uint32_t> & order,
+                                                const std::vector<uint32_t> & lead_cnt) {
+    std::vector<int8_t> owner(order.size(), (int8_t) -1);
+    std::vector<uint32_t> left = lead_cnt;
+    const size_t n_leads = left.size();
+    size_t next = 0;
+    for (uint32_t e : order) {
+        size_t tried = 0;
+        while (tried < n_leads && left[next] == 0) {
+            next = (next + 1) % n_leads;
+            ++tried;
+        }
+        if (tried == n_leads || (size_t) e >= owner.size()) { break; }
+        owner[e] = (int8_t) next;
+        --left[next];
+        next = (next + 1) % n_leads;
+    }
+    return owner;
 }
 
 }  // namespace nc

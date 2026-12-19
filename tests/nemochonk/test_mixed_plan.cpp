@@ -11,11 +11,15 @@
 //   7. Homogeneous topologies (APU alone, 2x discrete alone) -> mixed mode stays OFF
 //   8. Overrides: policy::off, explicit_layer_split, lead_exp_pct=0, explicit_dev
 //   9. Hot-expert ranking tie-breaking and stability
+//  10. Tensor-parallel leads + helper (plan_tp_mixed): two 24 GB cards + a 128 GB APU, EXL3-sized experts
+//  11. The roles alone (pick_mixed_roles) and the alternating-rank deal (deal_ranked_to_leads)
 #include "nc_mixed_plan.h"
 
 #include <cassert>
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -193,6 +197,199 @@ void test_hot_ranking() {
     std::cout << "[PASS] Hot-expert stable ranking\n";
 }
 
+// NemoChonk-Flash-like costs for the tensor-parallel layout: 52 blocks, 36 of them MoE, 512 experts of 8.3 MB,
+// and an MTP block.  plan_tp_mixed reads only the expert sizes from it.
+nc::mixed_model_costs make_flash_tp_costs(bool mtp = true) {
+    nc::mixed_model_costs mc;
+    mc.n_layer        = 52;
+    mc.n_exp          = 512;
+    mc.mtp            = mtp;
+    mc.mtp_pair_bytes = 8300ull * 1024ull;
+    mc.mtp_exp_bytes  = 512ull * mc.mtp_pair_bytes;
+    mc.layer_mand_cost.assign(mc.n_layer, 0);
+    mc.layer_exp_bytes.assign(mc.n_layer, 0);
+    mc.layer_pair_bytes.assign(mc.n_layer, 0);
+    for (uint32_t il = 8; il < 44; ++il) {
+        mc.layer_pair_bytes[il] = 8300ull * 1024ull;
+        mc.layer_exp_bytes[il]  = 512ull * mc.layer_pair_bytes[il];
+    }
+    return mc;
+}
+
+void test_tp_mixed_plan() {
+    const auto mc = make_flash_tp_costs();
+    const uint64_t pb = 8300ull * 1024ull;
+    auto on_leads = [&](const nc::tp_mixed_plan_result & p, uint32_t il) {
+        uint32_t n = 0;
+        for (const auto & v : p.lead_exp) { n += v[il]; }
+        return n;
+    };
+    auto check_sane = [&](const nc::tp_mixed_plan_result & p, const std::vector<uint64_t> & lead_free,
+                          uint64_t helper_free) {
+        assert(p.lead_exp.size() == lead_free.size() && p.mtp_lead_exp.size() == lead_free.size());
+        assert(p.helper_exp.size() == mc.n_layer);
+        uint64_t helper_used = (uint64_t) p.mtp_helper_exp * mc.mtp_pair_bytes;
+        uint64_t tl = 0, th = 0, to = 0;
+        uint32_t mtp_l = 0;
+        for (size_t i = 0; i < lead_free.size(); ++i) {
+            uint64_t used = (uint64_t) p.mtp_lead_exp[i] * mc.mtp_pair_bytes;
+            for (uint32_t il = 0; il < mc.n_layer; ++il) { used += (uint64_t) p.lead_exp[i][il] * mc.layer_pair_bytes[il]; }
+            assert(used <= lead_free[i]);
+            mtp_l += p.mtp_lead_exp[i];
+        }
+        assert(mtp_l + p.mtp_helper_exp <= mc.n_exp);
+        for (uint32_t il = 0; il < mc.n_layer; ++il) {
+            const uint32_t nl = on_leads(p, il);
+            if (mc.layer_pair_bytes[il] == 0) {
+                assert(nl == 0 && p.helper_exp[il] == 0);
+                continue;
+            }
+            assert(nl + p.helper_exp[il] <= mc.n_exp);
+            helper_used += (uint64_t) p.helper_exp[il] * mc.layer_pair_bytes[il];
+            tl += nl;
+            th += p.helper_exp[il];
+            to += mc.n_exp - nl - p.helper_exp[il];
+        }
+        assert(helper_used <= helper_free);
+        assert(tl == p.total_lead_exp && th == p.total_helper_exp && to == p.total_overflow_exp);
+        assert(tl + th + to == 36ull * 512ull);
+    };
+
+    // a) Two cards with 14 GiB and 15 GiB left, a 60 GiB helper pool: the NVMe tier takes the rest
+    {
+        const std::vector<uint64_t> lead_free = {14ull * GiB, 15ull * GiB};
+        const auto p = nc::plan_tp_mixed(lead_free, 60ull * GiB, mc, {});
+        check_sane(p, lead_free, 60ull * GiB);
+        // the MTP block whole on the leads, in halves
+        assert(p.mtp_lead_exp[0] == 256 && p.mtp_lead_exp[1] == 256 && p.mtp_helper_exp == 0);
+        // each card's bytes evenly over the 36 MoE blocks, never more than a block apart
+        for (size_t i = 0; i < 2; ++i) {
+            uint32_t lo = 512, hi = 0;
+            for (uint32_t il = 8; il < 44; ++il) { lo = std::min(lo, p.lead_exp[i][il]); hi = std::max(hi, p.lead_exp[i][il]); }
+            assert(hi - lo <= 1 && lo > 0);
+            const uint64_t want = (lead_free[i] - 256ull * pb) / pb;   // whole experts that fit
+            uint64_t got = 0;
+            for (uint32_t il = 8; il < 44; ++il) { got += p.lead_exp[i][il]; }
+            assert(got == want);
+        }
+        assert(p.total_overflow_exp > 0 && p.total_helper_exp > 0);
+        // the helper's pool is filled to the last whole expert
+        uint64_t h_used = 0;
+        for (uint32_t il = 8; il < 44; ++il) { h_used += (uint64_t) p.helper_exp[il] * pb; }
+        assert(60ull * GiB - h_used < pb);
+    }
+    // b) Nothing on the leads (MAYA_NC_HELPER_EXPERTS_LEAD=0): TP dense, every expert the helper's or the tiers'
+    {
+        nc::mixed_plan_options o;
+        o.lead_exp_pct = 0;
+        const std::vector<uint64_t> lead_free = {14ull * GiB, 15ull * GiB};
+        const auto p = nc::plan_tp_mixed(lead_free, 400ull * GiB, mc, o);
+        check_sane(p, lead_free, 400ull * GiB);
+        assert(p.total_lead_exp == 0 && p.mtp_lead_exp[0] == 0 && p.mtp_lead_exp[1] == 0);
+        assert(p.mtp_helper_exp == 512 && p.total_helper_exp == 36ull * 512ull && p.total_overflow_exp == 0);
+    }
+    // c) Room for everything: a block's experts in halves on the two cards, none elsewhere
+    {
+        const std::vector<uint64_t> lead_free = {200ull * GiB, 200ull * GiB};
+        const auto p = nc::plan_tp_mixed(lead_free, 8ull * GiB, mc, {});
+        check_sane(p, lead_free, 8ull * GiB);
+        for (uint32_t il = 8; il < 44; ++il) {
+            assert(p.lead_exp[0][il] == 256 && p.lead_exp[1][il] == 256 && p.helper_exp[il] == 0);
+        }
+        assert(p.total_helper_exp == 0 && p.total_overflow_exp == 0);
+    }
+    // d) The share caps: a quarter of a block on the leads together, a fifth of the MTP block
+    {
+        nc::mixed_plan_options o;
+        o.lead_exp_pct     = 25;
+        o.mtp_lead_exp_pct = 20;
+        const std::vector<uint64_t> lead_free = {200ull * GiB, 200ull * GiB};
+        const auto p = nc::plan_tp_mixed(lead_free, 0, mc, o);
+        check_sane(p, lead_free, 0);
+        assert(p.mtp_lead_exp[0] == 51 && p.mtp_lead_exp[1] == 51);   // 102 in halves
+        for (uint32_t il = 8; il < 44; ++il) { assert(p.lead_exp[0][il] == 64 && p.lead_exp[1][il] == 64); }
+        assert(p.total_overflow_exp == 36ull * 384ull);
+    }
+    // e) --expert-cache: a cap across the leads, each card its proportion
+    {
+        nc::mixed_plan_options o;
+        o.expert_cache_mib = 4096;
+        const std::vector<uint64_t> lead_free = {10ull * GiB, 30ull * GiB};
+        const auto p = nc::plan_tp_mixed(lead_free, 0, mc, o);
+        check_sane(p, {1ull * GiB, 3ull * GiB}, 0);
+    }
+    // f) One card out of room: it holds nothing, the other still does; three leads split a block in thirds
+    {
+        const std::vector<uint64_t> lead_free = {0, 20ull * GiB};
+        const auto p = nc::plan_tp_mixed(lead_free, 0, make_flash_tp_costs(false), {});
+        assert(p.mtp_lead_exp[0] == 0 && p.mtp_lead_exp[1] == 0 && p.mtp_helper_exp == 0);
+        for (uint32_t il = 8; il < 44; ++il) { assert(p.lead_exp[0][il] == 0 && p.lead_exp[1][il] > 0); }
+        const std::vector<uint64_t> three = {200ull * GiB, 200ull * GiB, 200ull * GiB};
+        const auto p3 = nc::plan_tp_mixed(three, 0, mc, {});
+        check_sane(p3, three, 0);
+        assert(p3.lead_exp[0][8] == 171 && p3.lead_exp[1][8] == 171 && p3.lead_exp[2][8] == 170);
+    }
+    // g) Degenerate input: no leads, no experts - an empty plan, no fault
+    {
+        const auto p = nc::plan_tp_mixed({}, 1ull * GiB, mc, {});
+        assert(p.lead_exp.empty() && p.total_lead_exp == 0 && p.total_helper_exp == 0);
+        nc::mixed_model_costs none = mc;
+        none.n_exp = 0;
+        const auto q = nc::plan_tp_mixed({1ull * GiB}, 1ull * GiB, none, {});
+        assert(q.total_lead_exp == 0 && q.total_helper_exp == 0 && q.total_overflow_exp == 0);
+    }
+    std::cout << "[PASS] Tensor-parallel leads + helper (plan_tp_mixed)\n";
+}
+
+nc::mixed_device_desc make_dev(int rt, bool integrated, uint64_t bw, uint64_t budget, uint64_t total,
+                               const char * name) {
+    nc::mixed_device_desc d;
+    d.runtime_id       = rt;
+    d.integrated       = integrated;
+    d.bw_score         = bw;
+    d.free_bytes       = budget;
+    d.total_bytes      = total;
+    d.effective_budget = budget;
+    d.name             = name;
+    return d;
+}
+
+void test_roles_and_deal() {
+    const auto apu = make_dev(0, true, 100, 120ull * GiB, 128ull * GiB, "Radeon 8060S");
+    const auto d1  = make_dev(1, false, 2000, 23ull * GiB, 24ull * GiB, "RX 7900 XTX a");
+    const auto d2  = make_dev(2, false, 2000, 22ull * GiB, 24ull * GiB, "RX 7900 XTX b");
+    std::vector<int> leads;
+    int helper = -1;
+    std::string why;
+    assert(nc::pick_mixed_roles({apu, d1, d2}, {}, leads, helper, why));
+    assert(helper == 0 && (leads == std::vector<int>{1, 2}));   // equal bandwidth: the larger budget first
+    assert(!nc::pick_mixed_roles({d1, d2}, {}, leads, helper, why) && !why.empty());
+    nc::mixed_plan_options ex;
+    ex.policy                  = nc::helper_policy::explicit_dev;
+    ex.explicit_helper_runtime = 2;
+    assert(nc::pick_mixed_roles({apu, d1, d2}, ex, leads, helper, why) && helper == 2 && leads.size() == 2);
+
+    // hottest first: 4 2 0 1 3 5 ...; two leads with 2 and 3 experts
+    const std::vector<uint64_t> hits = {50, 40, 60, 30, 70, 20, 10, 5};
+    const auto order = nc::rank_experts_by_hits(8, hits);
+    const auto own = nc::deal_ranked_to_leads(order, {2, 3});
+    // rank 0 (4) -> lead 0, rank 1 (2) -> lead 1, rank 2 (0) -> lead 0, rank 3 (1) -> lead 1, rank 4 (3) -> lead 1
+    assert(own[4] == 0 && own[2] == 1 && own[0] == 0 && own[1] == 1 && own[3] == 1);
+    assert(own[5] == -1 && own[6] == -1 && own[7] == -1);
+    // a card with nothing: all to the other; no leads or no counts: nobody owns anything
+    const auto one = nc::deal_ranked_to_leads(order, {0, 3});
+    assert(one[4] == 1 && one[2] == 1 && one[0] == 1 && one[1] == -1);
+    const auto none = nc::deal_ranked_to_leads(order, {0, 0});
+    for (int8_t o : none) { assert(o == -1); }
+    assert(nc::deal_ranked_to_leads(order, {}).size() == 8);
+    // more asked for than there are experts: every expert dealt once
+    const auto all = nc::deal_ranked_to_leads(order, {100, 100});
+    int n0 = 0, n1 = 0;
+    for (int8_t o : all) { n0 += o == 0; n1 += o == 1; }
+    assert(n0 == 4 && n1 == 4);
+    std::cout << "[PASS] Roles (pick_mixed_roles) and the alternating-rank deal\n";
+}
+
 }  // namespace
 
 int main() {
@@ -202,6 +399,8 @@ int main() {
     test_windows_commit_clamp();
     test_homogeneous_and_overrides();
     test_hot_ranking();
+    test_tp_mixed_plan();
+    test_roles_and_deal();
     std::cout << "ALL MIXED PLANNER TESTS PASSED\n";
     return 0;
 }
