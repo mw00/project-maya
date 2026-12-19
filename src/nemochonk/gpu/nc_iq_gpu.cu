@@ -686,30 +686,34 @@ __global__ void moe_down_slot_iq_grouped_dp4a_kernel(const uint8_t * __restrict_
     __shared__ uint32_t s_tab[TAB_WORDS];
     iq_load_tab<TYPE, true>(s_tab);
 
+    constexpr int RP = 2;
     const int warp = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
-    const int row  = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
-    if (row >= n_out) { return; }
+    const int nb   = n_in >> 8;
+    const int ib   = lane >> 2;
+    const int l    = lane & 3;
+    const size_t rb = (size_t) nb * (size_t) IqTraits<TYPE>::B;
+    const int p0   = exp_off[u];
+    const int p1   = exp_off[u + 1];
 
-    const int       nb = n_in >> 8;
-    const int       ib = lane >> 2;
-    const int       l  = lane & 3;
-    const uint8_t * r  = exp_base + (size_t) row * (size_t) nb * (size_t) IqTraits<TYPE>::B;
-    const int       p0 = exp_off[u];
-    const int       p1 = exp_off[u + 1];
-
-    for (int c0 = p0; c0 < p1; c0 += 16) {
-        const int m = (p1 - c0 < 16) ? (p1 - c0) : 16;
-        if (m == 1) {
-            iq_moe_down_chunk<TYPE, 1>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
-        } else if (m == 2) {
-            iq_moe_down_chunk<TYPE, 2>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
-        } else if (m <= 4) {
-            iq_moe_down_chunk<TYPE, 4>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
-        } else if (m <= 8) {
-            iq_moe_down_chunk<TYPE, 8>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
-        } else {
-            iq_moe_down_chunk<TYPE, 16>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+    #pragma unroll
+    for (int p = 0; p < RP; ++p) {
+        const int row = ((int) blockIdx.x * RP + p) * 8 + warp;
+        if (row >= n_out) { break; }
+        const uint8_t * r = exp_base + (size_t) row * rb;
+        for (int c0 = p0; c0 < p1; c0 += 16) {
+            const int m = (p1 - c0 < 16) ? (p1 - c0) : 16;
+            if (m == 1) {
+                iq_moe_down_chunk<TYPE, 1>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+            } else if (m == 2) {
+                iq_moe_down_chunk<TYPE, 2>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+            } else if (m <= 4) {
+                iq_moe_down_chunk<TYPE, 4>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+            } else if (m <= 8) {
+                iq_moe_down_chunk<TYPE, 8>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+            } else {
+                iq_moe_down_chunk<TYPE, 16>(r, s_tab, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+            }
         }
     }
 }
@@ -1511,7 +1515,7 @@ void launch_down_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * ta
                                    const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                    const float * wts, const int8_t * xq, const float * xd,
                                    float * slot_out, bool wave_local, cudaStream_t st) {
-    const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);
+    const dim3 grid((unsigned) iq_grid_for(n_out, 16), (unsigned) max_u, 1u);
     moe_down_slot_iq_grouped_dp4a_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
         W, table, expert_stride, n_in, n_out, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local);
     NC_IQ_CK(cudaGetLastError());
