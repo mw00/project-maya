@@ -226,14 +226,14 @@ uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::
 }
 
 uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const std::string & kv_type,
-                                bool mtp) {
+                                bool mtp, int32_t resident) {
     using F = q4::kv_format;
     const F f = kv_type == "q8" ? F::q8 : kv_type == "f32" ? F::f32 : F::f16;
-    return q4_estimate_model_vram(m, std::max<int64_t>(n_ctx, 1), n_seq_max, {f, f}, mtp, 1);
+    return q4_estimate_model_vram(m, std::max<int64_t>(n_ctx, 1), n_seq_max, {f, f}, mtp, 1, resident);
 }
 
 uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const q4::kv_config & cfg,
-                                bool mtp, int32_t max_append) {
+                                bool mtp, int32_t max_append, int32_t resident) {
     const q4::hparams & hp = m.hp();
     q4w_options         wo;
     wo.mtp              = mtp;
@@ -244,10 +244,10 @@ uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_se
     for (uint64_t x : p.dev_bytes) {
         w_b += x;
     }
-    const q4_kv_layout kl = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp, cfg, n_ctx, max_append);
+    const q4_kv_layout kl = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp, cfg, n_ctx, max_append, resident);
     const int64_t      pc = kl.page_cells > 0 ? kl.page_cells : 256;
     const int64_t      pg = (std::max<int64_t>(n_ctx, 1) + pc - 1) / pc;
-    const uint64_t     kv = (kl.page_bytes * (uint64_t) pg + kl.ring_slot_bytes) * (uint64_t) std::max<int32_t>(n_seq_max, 1);
+    const uint64_t     kv = kl.vram_per_slot((uint64_t) pg) * (uint64_t) std::max<int32_t>(n_seq_max, 1);
     // Per-model state, QSA indexer keys, verify window, and Tc=2048 prefill scratch margin (~3.5 GiB + kraw).
     uint64_t n_qsa = 0;
     for (uint32_t il = 0; il < hp.n_layer; ++il) {

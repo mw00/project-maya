@@ -352,6 +352,9 @@ class dev_backend final : public q4::backend {
         std::vector<q4_dev_info> dis((size_t) n_dev_);
         for (int d = 0; d < n_dev_; ++d) {
             dis[(size_t) d]       = ops_->info(d);
+            if (opt.kv_resident && (dis[(size_t) d].backend != "cuda" || kv_type_ != q4::T_Q8_0)) {
+                throw error("GPU backend: KV streaming requires CUDA and quantized KV");
+            }
             if (opt.kv_override && (hp.head_dim != 256 ||
                 (dis[(size_t) d].backend != "cuda" && dis[(size_t) d].backend != "hip"))) {
                 throw error("GPU backend: extended KV requires CUDA or HIP with 256-wide heads");
@@ -979,7 +982,7 @@ class dev_backend final : public q4::backend {
         uint64_t kv_per = 0;
         for (const dev_part & pt : parts_) {
             if (pt.has_attn && pt.kl.page_cells > 0) {
-                b.state_per_seq += pt.kl.ring_slot_bytes;
+                b.state_per_seq += pt.kl.ring_slot_bytes + pt.kl.clock_slot_bytes;
                 kv_per += pt.kl.page_bytes / (uint64_t) pt.kl.page_cells;
             }
         }
@@ -988,7 +991,7 @@ class dev_backend final : public q4::backend {
             if (seqs_[(size_t) s].used) {
                 const uint64_t np = (uint64_t) pages_->n_pages(s);
                 for (const dev_part & pt : parts_) {
-                    b.sequences += pt.sl.slot_bytes + pt.kl.ring_slot_bytes + pt.kraw_slot +
+                    b.sequences += pt.sl.slot_bytes + pt.kl.clock_slot_bytes + pt.kl.ring_slot_bytes + pt.kraw_slot +
                                    (pt.has_attn ? np * pt.kl.page_bytes : 0);
                 }
             }
@@ -1070,6 +1073,7 @@ class dev_backend final : public q4::backend {
             return;
         }
         const auto    pairs = pages_->copy(src, dst);
+        reset_clock(dst);
         spare_kv_sync();
         const int64_t nk    = seqs_[(size_t) src].cells.size();
         const uint64_t rb   = kraw_row_bytes();
@@ -1202,6 +1206,7 @@ class dev_backend final : public q4::backend {
             throw error("GPU backend: no room in the KV pages for " + std::to_string(v.n) + " inputs");
         }
         spare_kv_sync();
+        reset_clock(seq);
         pages_->truncate(seq, v.n);
         upload_pages(false);
         apply_state(seq, v);
@@ -1727,6 +1732,9 @@ class dev_backend final : public q4::backend {
             }
             throw;
         }
+        if (res.n_done != in.n) {
+            reset_clock(seq);
+        }
         pages_->truncate(seq, S.cells.size());
         upload_pages(false);
         if (opt.verify_window && res.n_done == in.n) {
@@ -1850,6 +1858,7 @@ class dev_backend final : public q4::backend {
         if (mixed_) {
             mixed_->truncate(it->second.pos);
         }
+        reset_clock(seq);
         pages_->truncate(seq, it->second.pos);
         if (win_seq_ == seq) {
             win_seq_           = -1;
@@ -1905,6 +1914,7 @@ class dev_backend final : public q4::backend {
                 }
             }
         }
+        reset_clock(seq);
         seqs_[(size_t) seq].cells.truncate(len);
         if (mixed_) {
             mixed_->truncate(len);
@@ -2130,6 +2140,7 @@ class dev_backend final : public q4::backend {
             if (pool_bytes > 0) {
                 ops_->copy(hp_dev.L, slot_ptr(hp_dev, seq) + pool_off, mtp_pool_save_, pool_bytes);
             }
+            reset_clock(seq, true);
             S.cells.truncate(len);
             pages_->truncate(seq, len);
             upload_pages(false);
@@ -2425,9 +2436,11 @@ class dev_backend final : public q4::backend {
     }
 
     q4_kv_layout plan_kv(int32_t first, int32_t end, bool mtp) const {
-        return opt_.kv_override
-                   ? q4_plan_kv(m_.hp(), first, end, mtp, *opt_.kv_override, opt_.n_ctx, Tc_)
-                   : q4_plan_kv(m_.hp(), first, end, mtp, kv_type_);
+        if (!opt_.kv_override && !opt_.kv_resident) {
+            return q4_plan_kv(m_.hp(), first, end, mtp, kv_type_);
+        }
+        const q4::kv_config q8{q4::kv_format::q8, q4::kv_format::q8};
+        return q4_plan_kv(m_.hp(), first, end, mtp, opt_.kv_override.value_or(q8), opt_.n_ctx, Tc_, opt_.kv_resident);
     }
 
     q4_mem_need dev_need(const dev_part & pt, uint64_t rec_bytes, uint64_t kv_bytes) const {
@@ -2445,7 +2458,7 @@ class dev_backend final : public q4::backend {
         n.n_seq = std::max<int32_t>(1, n_s_);
         n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
         const uint64_t win_bytes = win_cap_ >= 2 ? pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
-        n.fixed = rec_bytes * (uint64_t) pipe_slots_ + (pt.sl.slot_bytes + pt.kl.ring_slot_bytes) * n_s_ + win_bytes +
+        n.fixed = rec_bytes * (uint64_t) pipe_slots_ + (pt.sl.slot_bytes + pt.kl.clock_slot_bytes + pt.kl.ring_slot_bytes) * n_s_ + win_bytes +
                   (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +
                   4 * (uint64_t) q4_dev_forward_ints(m_, Tc_, opt_.n_ctx) +
                   (pt.has_attn ? 12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx : 0) + 4 * T * k0 +
@@ -3032,6 +3045,10 @@ class dev_backend final : public q4::backend {
         const q4::hparams & hp    = m_.hp();
         const int64_t       k0    = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
         q4_mem_knobs        knobs = q4_mem_knobs_env();
+        if (opt_.kv_resident) {
+            knobs.kv_ram = 1;
+            knobs.kv_vram_ctx = -1;
+        }
         const q4::os::memory_info mi = q4::os::query_memory();
         // Placement by use (q4_dev_tiers.h): without a profile named in the environment, the one this PC learned
         // for this model is read for the first placement and written back when the backend closes. It lives beside
@@ -3138,7 +3155,7 @@ class dev_backend final : public q4::backend {
                         const q4_state_layout sl_d = q4_plan_state(hp, il0, il1, has_head_d, has_mtp_d, kv_type_);
                         const q4_kv_layout    kl_d = plan_kv(il0, il1, has_mtp_d);
                         const uint64_t        kv_d =
-                            has_attn_d ? (kl_d.page_bytes * max_pg_ + kl_d.ring_slot_bytes) * n_s_ : 0;
+                            has_attn_d ? kl_d.vram_per_slot(max_pg_) * n_s_ : 0;
                         uint64_t need = dev_base_fixed(d, lay.bytes) + sl_d.slot_bytes * (uint64_t) n_s_ + kv_d +
                                         (has_head_d ? head_mtp : 0);
                         for (int32_t il = il0; il < il1; ++il) {
@@ -3201,7 +3218,7 @@ class dev_backend final : public q4::backend {
                             const q4_state_layout sl_d = q4_plan_state(hp, il0, il1, has_head_d, has_mtp_d, kv_type_);
                             const q4_kv_layout    kl_d = plan_kv(il0, il1, has_mtp_d);
                             const uint64_t        kv_d =
-                                has_attn_d ? (kl_d.page_bytes * max_pg_ + kl_d.ring_slot_bytes) * n_s_ : 0;
+                                has_attn_d ? kl_d.vram_per_slot(max_pg_) * n_s_ : 0;
                             const uint64_t win_d = win_cap_ >= 2 ? sl_d.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
                             const uint64_t attn_meta =
                                 has_attn_d ? (4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
@@ -3670,6 +3687,15 @@ class dev_backend final : public q4::backend {
                 ops_->fill(pt.L, pt.f.win, 0, (size_t) b_win);
             }
             // Keep the live precision window device-local, even if older pages spill to RAM.
+            if (pt.kl.clock_slot_bytes) {
+                const uint64_t bytes = pt.kl.clock_slot_bytes * n_s_;
+                pt.f.clock_base = static_cast<uint8_t *>(take(pt, bytes, "the resident KV cache"));
+                pt.f.clock_prefetch = opt_.kv_prefetch;
+                pt.kv_vram_bytes += bytes;
+                ops_->fill(pt.L, pt.f.clock_base, 0, (size_t) bytes);
+                notes.push_back("KV streaming on device " + std::to_string(d) + ": " + fmt_mib(bytes) +
+                                " resident cache across " + std::to_string(n_s_) + " slots");
+            }
             if (pt.kl.ring_slot_bytes) {
                 const uint64_t bytes = pt.kl.ring_slot_bytes * n_s_;
                 pt.f.ring = static_cast<uint8_t *>(take(pt, bytes, "the FP16 KV tails"));
@@ -4360,10 +4386,12 @@ class dev_backend final : public q4::backend {
         const int64_t k0    = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
         const auto    fixed = [&](int32_t T) {
             uint64_t f = kv;
-            if (opt.kv_override) {
-                const auto kl = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, opt.mtp, *opt.kv_override, opt.n_ctx, T);
+            if (opt.kv_override || opt.kv_resident) {
+                const q4::kv_config q8{q4::kv_format::q8, q4::kv_format::q8};
+                const auto kl = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, opt.mtp, opt.kv_override.value_or(q8),
+                                           opt.n_ctx, T, opt.kv_resident);
                 const uint64_t pages = ((uint64_t) opt.n_ctx + kl.page_cells - 1) / kl.page_cells;
-                f = (kl.page_bytes * pages + kl.ring_slot_bytes) * opt.n_seq_max;
+                f = kl.vram_per_slot(pages) * opt.n_seq_max;
             }
             for (size_t d = 0; d < dis.size(); ++d) {
                 const bool head = d + 1 == dis.size();
@@ -6328,6 +6356,25 @@ class dev_backend final : public q4::backend {
         }
     }
 
+    // The backing pages are authoritative. Invalidate only the directory
+    // and frame metadata; cache payloads cannot be read until republished.
+    void reset_clock(int32_t s, bool mtp_only = false) {
+        if (!opt_.kv_resident) {
+            return;
+        }
+        for (const dev_part & pt : parts_) {
+            if (!pt.f.clock_base) {
+                continue;
+            }
+            auto * slot = pt.f.clock_base + pt.kl.clock_slot_bytes * s;
+            for (size_t il = mtp_only ? m_.hp().n_layer : 0; il < pt.kl.clocks.size(); ++il) {
+                if (pt.kl.clock_off[il] != q4_none) {
+                    ops_->fill(pt.L, slot + pt.kl.clock_off[il], 0, (size_t) pt.kl.clocks[il].payload);
+                }
+            }
+        }
+    }
+
     void clear(int32_t s) {
         if (win_seq_ == s) {
             win_seq_           = -1;
@@ -6343,6 +6390,7 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) s].miss_floor  = 0;
         seqs_[(size_t) s].hit_streak  = 0;
         seqs_[(size_t) s].miss_streak = 0;
+        reset_clock(s);
         pages_->truncate(s, 0);
         upload_pages(false);
         for (const dev_part & pt : parts_) {

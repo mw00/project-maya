@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "q4_kv_clock.h"
 #include "q4_dev_ple.h"  // q4_ple_table
 
 #include <array>
@@ -332,16 +333,23 @@ struct q4_kv_layout {
     int32_t k_bits = 0, v_bits = 0;        // KVarN bit widths, zero for standard formats
     bool k_q4 = false, v_q4 = false;       // Q4_0 instead of kv_type
     int32_t tail = 0, fit_iters = 16;
+    uint64_t clock_slot_bytes = 0;
+    std::vector<uint64_t> clock_off;
+    std::vector<q4::kv_clock::layout> clocks;
     uint32_t ring_cells = 0;
     uint64_t ring_slot_bytes = 0;          // separate from page memory, one contiguous region per slot
     std::vector<uint64_t> ring_k_off, ring_v_off;
+
+    uint64_t vram_per_slot(uint64_t pages) const {
+        return ring_slot_bytes + (clock_slot_bytes ? clock_slot_bytes : pages * page_bytes);
+    }
 };
 
 // Throws q4::error for a KV type other than F16, Q8_0 or F32, or a head (or indexer head) size Q8_0 cannot hold.
 q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, uint32_t kv_type);
 
 q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, const q4::kv_config & cfg,
-                        int64_t n_ctx, int32_t max_append);
+                        int64_t n_ctx, int32_t max_append, int32_t resident = 0);
 
 // Bytes of one K or V row of hd values (F16, Q8_0 or F32).
 uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);

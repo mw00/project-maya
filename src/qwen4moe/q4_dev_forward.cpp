@@ -311,6 +311,12 @@ struct runner {
         k.v_q4       = f.kl->v_q4;
         k.tail       = f.kl->tail;
         k.fit_iters  = f.kl->fit_iters;
+        if (f.clock_base) {
+            k.clock_base       = f.clock_base + f.kl->clock_off[(size_t) il];
+            k.clock_slot_bytes = f.kl->clock_slot_bytes;
+            k.clock_layout     = f.kl->clocks[(size_t) il];
+            k.clock_prefetch   = f.clock_prefetch;
+        }
         if (f.kl->ring_slot_bytes) {
             k.ring            = f.ring;
             k.ring_cells      = f.kl->ring_cells;

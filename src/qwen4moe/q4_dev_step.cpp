@@ -995,7 +995,7 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
 }
 
 q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, const q4::kv_config & cfg,
-                        int64_t n_ctx, int32_t max_append) {
+                        int64_t n_ctx, int32_t max_append, int32_t resident) {
     if (n_ctx < 1 || n_ctx > INT32_MAX || max_append < 1) {
         fail("invalid KV context or append size");
     }
@@ -1031,6 +1031,13 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
     }
     const int32_t kp = has_qsa(hp) ? (int32_t) hp.kpool : 0;
     L.page_cells     = kp > 0 ? (int32_t) std::lcm(256, kp) : 256;
+    if (resident) {
+        if (resident < 0 || L.kv_type != q4::T_Q8_0 || kp != 4) {
+            fail("KV streaming requires a positive resident count, quantized KV and four-token QSA pools");
+        }
+        L.clock_off.assign(hp.n_layer_all, q4_none);
+        L.clocks.resize(hp.n_layer_all);
+    }
     L.k_off.assign(hp.n_layer_all, q4_none);
     L.v_off.assign(hp.n_layer_all, q4_none);
     L.kp_off.assign(hp.n_layer_all, q4_none);
@@ -1052,6 +1059,16 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
     for (uint32_t il : device_layers(hp, il0, il1, mtp)) {
         if (hp.is_recr[il]) {
             continue;
+        }
+        if (resident) {
+            auto & cache = L.clocks[il];
+            cache = q4::kv_clock::layout::make((int)n_ctx, resident, hp.n_head_kv[il], hp.head_dim,
+                                                L.k_bits, L.v_bits, L.k_q4, L.v_q4);
+            if (!cache.bytes || !hp.is_qsa(il)) {
+                fail("KV streaming requires 256-wide QSA attention layers");
+            }
+            L.clock_off[il] = L.clock_slot_bytes;
+            L.clock_slot_bytes += cache.bytes;
         }
         L.k_off[il] = part(hp.n_head_kv[il] * span(L.k_bits, L.k_q4));
         L.v_off[il] = part(hp.n_head_kv[il] * span(L.v_bits, L.v_q4));

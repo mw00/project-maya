@@ -31,6 +31,23 @@ int main() {
     CHECK(l.ring_k_off[2] == l.ring_slot_bytes / 2);
     CHECK(q4_plan_kv(hp, 1, 2, false, cfg, 384, 512).ring_cells == 512);
 
+    const auto stream = q4_plan_kv(hp, 0, 2, true, cfg, 8192, 512, 4096);
+    CHECK(l.vram_per_slot(32) == l.page_bytes * 32 + l.ring_slot_bytes);
+    CHECK(stream.page_bytes == l.page_bytes && stream.ring_slot_bytes == l.ring_slot_bytes);
+    CHECK(stream.clock_off[0] == q4_none && stream.clock_off[1] == 0);
+    CHECK(stream.clock_off[2] == stream.clocks[1].bytes);
+    CHECK(stream.clock_slot_bytes == 2 * stream.clocks[1].bytes);
+    CHECK(stream.vram_per_slot(32) == stream.clock_slot_bytes + l.ring_slot_bytes);
+    CHECK(stream.vram_per_slot(32) < l.vram_per_slot(32));
+    const auto trunk = q4_plan_kv(hp, 0, 2, false, cfg, 8192, 512, 4096);
+    const auto draft = q4_plan_kv(hp, 2, 2, true, cfg, 8192, 512, 4096);
+    CHECK(trunk.vram_per_slot(32) + draft.vram_per_slot(32) == stream.vram_per_slot(32));
+    for (F v : {F::q8, F::q4_0}) {
+        const auto mixed = q4_plan_kv(hp, 1, 2, false, {F::q8, v}, 8192, 512, 4097);
+        CHECK(mixed.clocks[1].capacity == 1025 && mixed.ring_slot_bytes == 0);
+        CHECK(mixed.clocks[1].frame_bytes == 8 * (272 + (v == F::q8 ? 272 : 144)));
+    }
+
     const int32_t tab[] = {0, 1, 3, 2};
     std::vector<uint8_t> pages(4 * l.page_bytes), ring(2 * l.ring_slot_bytes);
     q4a_kv a{};

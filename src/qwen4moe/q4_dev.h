@@ -346,6 +346,8 @@ struct gpu_backend_options {
     // The calibration store (q4_cal.h) for what the backend measures on this PC at its start, and the model's and
     // the engine's parts of a record's key there. An empty cal_file: measured at every start, kept nowhere.
     std::string        cal_file, cal_model, cal_engine;
+    int32_t kv_resident = 0; // positive: mapped KV with a bounded cache per slot and layer
+    bool kv_prefetch = true;
     std::optional<kv_config> kv_override;             // resolved pair and tail when explicitly selected
     bool               cal_remeasure = false;         // measure again what the store has
 };
