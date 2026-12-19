@@ -26416,6 +26416,7 @@ class cuda_backend final : public backend {
 
     append_result append(int32_t seq, const seq_input & in, const append_options & opt) override {
         need(seq);
+        maybe_save_profile();
         SeqGpu & st = *seqs_[(size_t) seq];
         if (in.n < 0) { throw error("append: a negative input count"); }
         if (in.tokens && in.embd) { throw error("append: both tokens and embeddings given"); }
@@ -27242,6 +27243,8 @@ class cuda_backend final : public backend {
     uint64_t rebalance_every_ = 512;
     uint64_t mixed_rebalance_swaps_ = 0;
     std::string profile_path_;
+    int         profile_save_s_ = 0;   // MAYA_NC_PROFILE_SAVE_S: 0 = only at a clean exit
+    std::chrono::steady_clock::time_point profile_saved_at_{};
     std::vector<std::vector<uint64_t>> loaded_profile_hits_;
     struct HelperExchSlot {
         uint32_t * h_req = nullptr;  // packed [T*L floats | T*k int32 | T*k floats]
@@ -27299,7 +27302,20 @@ class cuda_backend final : public backend {
     std::vector<uint32_t>      rh_exp_score_;
     std::vector<uint32_t>      rh_last_seen_;
 
+    // MAYA_NC_PROFILE_SAVE_S=N (opt-in): the mixed layout's expert profile is also written every N seconds of use.
+    // A server stopped with SIGTERM (a service manager's stop) never reaches the destructor's save, so without this
+    // its next start places the experts by the profile of its last clean exit - or by none.
+    void maybe_save_profile() {
+        if (profile_save_s_ <= 0 || !mixed_helper_ || profile_path_.empty()) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - profile_saved_at_ < std::chrono::seconds(profile_save_s_)) { return; }
+        profile_saved_at_ = now;
+        save_expert_profile();
+    }
+
     void init_profile_path() {
+        if (const char * ps = std::getenv("MAYA_NC_PROFILE_SAVE_S")) { profile_save_s_ = std::atoi(ps); }
+        profile_saved_at_ = std::chrono::steady_clock::now();
         profile_path_ = nc_resolve_profile_path(std::getenv("MAYA_NC_PROFILE"),
                                                 m_.files().empty() ? std::string() : m_.files()[0]);
     }
