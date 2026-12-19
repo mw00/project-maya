@@ -1276,7 +1276,50 @@ struct ConvState {
     Weights            wts;                  // :1455
     std::vector<float> confs;                // :1456
     Lookup             lk;                   // :1458
+    // (PR2-2b) decode re-entry state: tail guards (lgw stays local in decode_round for byte identity).
+    bool               ended = false;         // the answer ended (observed by the scheduler)
+    bool               tail_done = false;     // the decode tail (DONE/STAT/answered) has run once for this request
+
 };
+
+// (PR2-2b) result of one decode_round call: DR_MORE -> scheduler re-enters this slot next round;
+// DR_END / DR_ERR -> the answer ended and the tail (DONE/STAT/answered) ran exactly once.
+enum DecodeRound { DR_MORE = 0, DR_END = 1, DR_ERR = 2 };
+
+// (PR2-2b) once per request, right after prefill_step returns PF_OK while this slot is bound.
+// `lg` is this slot's prompt-last-token logits. N=1's serve() calls it at the old decode_round entry
+// position. Holds every "start of answer" value so decode_round can be re-entered without losing
+// copy-draft / rng / draft momentum (lk = Lookup{} happens here, ONCE -- never on re-entry).
+static void begin_decode(ConvState& cs, hy4::Model& m, std::vector<float>& lg,
+                         unsigned long long& counter, int n_draft, float floor0,
+                         int n_more, float sure, int need, const LookupArgs& la) {
+    Req& r = cs.r; std::vector<int>& state = cs.state; std::mt19937_64& rng = cs.rng;
+    long long& produced = cs.produced; const char*& finish = cs.finish; bool& in_think = cs.in_think;
+    int& tok = cs.tok; long long& d_off = cs.d_off; long long& d_acc = cs.d_acc;
+    long long& ex0 = cs.ex0; long long& cpu0 = cs.cpu0; double& eg0 = cs.eg0;
+    Extra& extra = cs.extra; bool& spec = cs.spec; float& floor = cs.floor; Lookup& lk = cs.lk;
+    (void) sure;
+    ++counter;
+    rng = std::mt19937_64(r.seed != 0 ? r.seed : 0x9E3779B97F4A7C15ull * counter);
+    produced = 0;  finish = "length";
+    in_think = r.think_budget > 0 && r.think_end >= 0;
+    tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
+    d_off = 0; d_acc = 0;
+    ex0 = (long long) m.stats().experts; cpu0 = (long long) m.stats().cpu_experts;
+    eg0 = m.stats().engram_ms;
+    extra.n_more = n_more; extra.need = need;   // streak/pause/wait/rate reset stays at admit (once per request)
+    spec = m.has_draft() && n_draft > 0 && (r.spec < 0 || r.spec != 0);
+    floor = r.conf >= 0.0f ? r.conf : floor0;
+    lk = Lookup{};   // full per-request reset; start() does not clear off/acc/rounds
+    lk.on = la.on && la.cap_max > 0 && (r.spec < 0 || r.spec != 0);
+    lk.cap_max = std::min(la.cap_max, hy4::k::kMaxWin - 1);
+    lk.need = la.need; lk.hot_need = la.hot_need;
+    lk.start(state.data(), state.size());
+    // NOTE: lgw stays a local in decode_round (pinned/unpinned once per request, byte-identical to baseline).
+    cs.tail_done = false;
+    cs.ended = false;
+}
+
 
 // (PR2) prefill_step: the prompt path of one request, verbatim from serve() (:1320-1424).
 // Returns true to go on to decode, false when the request was finished early (ERR/cancel).
@@ -1404,10 +1447,11 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
 
 // (PR2) decode_round: one answer's decode loop, verbatim from serve() (:1425-1632).
 // The single `for(;;)` below is the only decode loop in the engine; N slots reuse this function.
-static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<float>& lg,
-                         std::string& err, unsigned long long& counter, const std::vector<int>& eos,
-                         int n_draft, float floor0, int n_more, float sure, int need,
-                         const LookupArgs& la) {
+static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<float>& lg,
+                                std::string& err, unsigned long long& counter, const std::vector<int>& eos,
+                                int n_draft, float floor0, int n_more, float sure, int need,
+                                const LookupArgs& la,
+                                int rounds /* <0 = run to end (N=1); >0 = rounds per call (N>1) */) {
     // aliases: bind ConvState fields to original local names
     Req&               r       = cs.r;
     std::vector<int>&  state   = cs.state;
@@ -1432,20 +1476,10 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
     Weights&           wts     = cs.wts;
     std::vector<float>& confs  = cs.confs;
     Lookup&            lk      = cs.lk;
-        ++counter;
-        rng = std::mt19937_64(r.seed != 0 ? r.seed : 0x9E3779B97F4A7C15ull * counter);
-        produced = 0;
-        finish = "length";
-        in_think = r.think_budget > 0 && r.think_end >= 0;
-        tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
-        d_off = 0; d_acc = 0;
-        // the decode's own counts (the model's totals less what they were once the prompt was read): the routed
-        // experts run, those of them on the CPU lane, the host's n-gram gathers
-        ex0 = (long long) m.stats().experts; cpu0 = (long long) m.stats().cpu_experts;
-        eg0 = m.stats().engram_ms;
-        // extra is a ConvState member (bound above)
-        extra.n_more = n_more;
-        extra.need = need;
+    // (PR2-2b) start-of-answer state is set once by begin_decode(); re-entry must not redo it.
+    if (cs.tail_done) return DR_END;   // defense: never run the tail twice
+    (void) counter; (void) n_more; (void) sure; (void) need; (void) la;   // consumed by begin_decode
+    bool ended = false;   // (PR2-2b) did the answer truly end in this call?
         auto stat_line = [&]() {
             const double ms = now() * 1e3 - t1;
             const long long d_ex = (long long) m.stats().experts - ex0;
@@ -1459,19 +1493,9 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
                                        d_off);
             std::printf(" engram_ms=%.3f\n", produced > 0 ? d_eg / (double) produced : 0.0);
         };
-        spec = m.has_draft() && n_draft > 0 && (r.spec < 0 || r.spec != 0);
-        floor = r.conf >= 0.0f ? r.conf : floor0;
-        // drafts is a ConvState member (bound above)
-        // wts is a ConvState member (bound above)
-        // confs is a ConvState member (bound above)
-        // (the copy drafts: on with the request's drafts - spec=0 turns both off - the text so far its history)
-        lk = Lookup{};   // (PR2) full per-request reset (start() does not clear off/acc/rounds)
-        lk.on = la.on && la.cap_max > 0 && (r.spec < 0 || r.spec != 0);
-        lk.cap_max = std::min(la.cap_max, hy4::k::kMaxWin - 1);
-        lk.need = la.need;
-        lk.hot_need = la.hot_need;
-        lk.start(state.data(), state.size());
         static const bool lk_log = std::getenv("HY4_LOOKUP_LOG") != nullptr;   // (debugging: a line a step)
+        // (PR2-2b) keep lgw local (pin/unpin exactly once per request, as the baseline). Hoisting it changed
+        // pin lifetime and perturbed cross-request draft behaviour; restore the byte-identical path.
         const int win_rows = std::max(spec ? n_draft + n_more + 1 : 0, lk.on ? lk.cap_max + 1 : 0);
         std::vector<float> lgw((size_t) win_rows * m.vocab());
         Unpin lgw_unpin{lgw.data(), hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float))};
@@ -1490,13 +1514,14 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
             }
             return produced < r.max_new && (int64_t) state.size() + 2 < m.max_ctx();
         };
-        for (;;) {
+        for (int step = 0; rounds < 0 || step < rounds; ++step) {
             if (in.stop.load()) {
                 finish = "cancel";
+                ended = true;
                 break;
             }
             if (in_think && (produced >= r.think_budget || in.wrap.load()) && tok != r.think_end) tok = r.think_end;
-            if (!emit(tok)) break;
+            if (!emit(tok)) { ended = true; break; }
             const int64_t pos = (int64_t) state.size();
             // the drafts that can still be answer tokens (max_new, the context, the thinking budget)
             long long room = std::min<long long>(r.max_new - produced, m.max_ctx() - pos - 2);
@@ -1511,6 +1536,7 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
                 if (!m.draft(tok, pos, (int) std::min<long long>(room, n_draft + extra.now()), floor,
                              drafts, confs, err, n_draft, sure)) {
                     fail = err;
+                    ended = true;
                     break;
                 }
                 while (k < (int) drafts.size() && confs[(size_t) k] >= floor) ++k;
@@ -1520,6 +1546,7 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
                 extra.seen(0, 0, n_draft);
                 if (!m.forward(&tok, 1, pos, 1, lg.data(), err)) {
                     fail = err;
+                    ended = true;
                     break;
                 }
                 state.push_back(tok);
@@ -1539,6 +1566,7 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
             if (!m.forward(win.data(), k + 1, pos, k + 1, lgw.data(), err)) {
                 fail = err;
+                ended = true;
                 break;
             }
             state.push_back(tok);
@@ -1601,9 +1629,12 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
                 std::fprintf(stderr, "LK %s pos %lld nl %d match %d hot %d k %d kept %d\n", lk_round ? "copy" : "mtp",
                              (long long) pos, nl, nl > 0 ? lk.match() : 0, lk.hot, k, (int) (d_acc - acc0));
             lk.judge(nl, drafts.data(), (int) (d_acc - acc0), more ? next : -1);
-            if (!more) break;
+            if (!more) { ended = true; break; }
             tok = next;
         }
+        // (PR2-2b) budget exhausted but answer still live: return without the tail. Next round re-enters.
+        if (!ended) return DR_MORE;
+        cs.ended = true; cs.tail_done = true;   // tail runs exactly once
         m.set_images({});
         if (!fail.empty()) {
             std::printf("ERR %s\n", fail.c_str());
@@ -1611,6 +1642,7 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
             finish = "cancel";
             state.clear();
             held.clear();
+            return DR_ERR;
         }
         // (the drafter's own drafts as before; the copy's beside them)
         if (spec && d_off - lk.off > 0)
@@ -1640,6 +1672,7 @@ static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<fl
                      r.ids.size(), from, r.ids.size() - from, t1 - t0,
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
+    return DR_END;
 }
 
 int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_more, float sure, int need,
@@ -1721,7 +1754,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         }
         // (PR2) prompt path, then decode -- same single loop as mainline v1.2.30
         if (!prefill_step(cs, m, slots, in, lg, err)) continue;
-        decode_round(cs, m, in, lg, err, counter, eos, n_draft, floor0, n_more, sure, need, la);
+        // (PR2-2b) begin_decode was the old decode_round entry; N=1 calls it once here (same order/values).
+        begin_decode(cs, m, lg, counter, n_draft, floor0, n_more, sure, need, la);
+        decode_round(cs, m, in, lg, err, counter, eos, n_draft, floor0, n_more, sure, need, la, -1);   // rounds<0 = run to end
     }
     slots.finish(cs.state, cs.held, cs.dirty);
     return 0;
