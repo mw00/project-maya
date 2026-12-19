@@ -60,9 +60,13 @@ struct Scratch {
     size_t bytes = 0;
     cudaStream_t last = nullptr;
 };
+// A scratch a card: the scores live in the current card's memory, and a card's stream reaches no other card's - on a
+// layer split each part takes its own
 Scratch& scratch() {
-    static Scratch s;
-    return s;
+    static Scratch tab[8];
+    int d = 0;
+    cudaGetDevice(&d);
+    return tab[d >= 0 && d < 8 ? d : 0];
 }
 
 int mode() {   // 1 on (default), 0 the engine's kernel, 2 check
@@ -271,7 +275,7 @@ bool f32_form(const float* q_abs, const uint16_t* lat, const int* cells, const i
         return (size_t) (mb < 1 ? 1 : mb) << 20;
     }();
     Scratch& sc = scratch();
-    // (one scratch: a launch on another stream waits for the stream that used it last)
+    // (one scratch a card: a launch on another stream waits for the stream that used it last)
     if (sc.last != nullptr && sc.last != s) cudaStreamSynchronize(sc.last);
     if (sc.bytes < per_tok) {
         if (sc.p != nullptr) {
