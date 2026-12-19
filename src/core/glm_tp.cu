@@ -14,6 +14,7 @@
 #include "maya/core/glm_model.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_v100.hpp"
+#include "maya/platform/cpu_relax.hpp"
 
 #include "ggml.h"
 
@@ -42,11 +43,7 @@ constexpr size_t kLine = 16;   // flags 64 bytes apart (unsigned)
 inline double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-inline void cpu_relax() {
-#if defined(__x86_64__)
-    __builtin_ia32_pause();
-#endif
-}
+inline void cpu_relax() { maya_cpu_pause(); }
 
 // a member's part (n4 float4s) into the host's slot, then its flag = v once every value is out
 __global__ void tp_publish_kernel(const float4* __restrict__ src, float4* dst, int n4, unsigned* flag, unsigned v) {
