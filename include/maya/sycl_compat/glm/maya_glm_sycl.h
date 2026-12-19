@@ -682,3 +682,36 @@ bool prompt_attn(const float* q_abs, const uint16_t* lat, const int* cells, cons
 bool prompt_attn_xmx(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
                      int n_head, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8);
 }  // namespace maya::sycl_compat::glm
+
+// ---- the expert helper link (MAYA_GLM_EXPERT_HELPER=link: the HIP build's helper program, started by the lead).
+// maya takes the link's RAM tier as one block of shared memory and registers it for its card, and its loader lets
+// the link stand beside one trunk GPU only.  (tools/intel_src_pass.py, LINE_PATCH: glm_helper_link.cpp's block,
+// glm_fast_path.cu's tier, glm_model.cu's loader, remote_experts.cpp's start of a program.)
+#include "maya/core/glm_helper_link.hpp"
+namespace maya::sycl_compat::glm {
+// The link's RAM tier as the loop above it takes a pinned one: a piece at a time, a held block each with the
+// descriptor the helper program inherits (maya_glm_held.h, held_shared_malloc - Level Zero cannot register a memory
+// file's pages for the card, and one held block is one import, no larger than the card's largest allocation).  The
+// helper's regions are the pieces: the function that gathers them finds them in the parts.  A piece that is refused
+// ends the start, as maya's refused block does.  The flag `registered` stays unset: it means one mapping of
+// numa_pinned's, and the teardown would release the first piece as the whole tier.
+template <class RamClass>
+inline void* link_tier(RamClass& R, int64_t n) {
+    R.parts.clear();
+    const int64_t per = R.per_part > 0 ? R.per_part : n;
+    for (int64_t s = 0; s < n; s += per) {
+        void* const q = maya::core::hlink::shared_alloc((size_t) std::min<int64_t>(per, n - s) * R.stride);
+        if (q == nullptr) return nullptr;
+        R.parts.push_back((uint8_t*) q);
+    }
+    return R.parts.empty() ? nullptr : R.parts[0];
+}
+// MAYA_GLM_LINK_SPLIT=1 (off): the expert helper link beside a layer split.  maya's loader stops there - "one trunk
+// GPU only" - while the link is written to be a helper object a part (fast_helper_setup opens one for each part over
+// that part's own RAM tier, and each starts a helper program of its own).  On then: no helper device is named, and
+// what follows the loader's branch is maya's own - the trunk devices, the bounds, load_pack_split.
+inline bool link_beside_split() {
+    const char* v = std::getenv("MAYA_GLM_LINK_SPLIT");
+    return v != nullptr && std::atoi(v) != 0;
+}
+}  // namespace maya::sycl_compat::glm

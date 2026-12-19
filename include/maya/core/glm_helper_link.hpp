@@ -26,7 +26,7 @@ inline bool wanted() {
 
 constexpr uint32_t kMagic = 0x4d474c4bu;   // "MGLK"
 constexpr int kMaxEmbd = 8192;
-constexpr size_t kStage = (size_t) 64 << 20;   // a replacement's bytes when they are not in the shared tier
+constexpr size_t kStage = (size_t) 64 << 20;   // an insert's or a replacement's bytes when they are not in the shared tier
 
 enum Op : int32_t { kOpen = 1, kReserve = 2, kInsert = 3, kReplace = 4, kCompute = 5, kQuit = 6, kPfOpen = 7, kPrompt = 8, kComputeX3 = 9, kPromptX3 = 10, kComputeWin = 11 };
 
@@ -80,9 +80,10 @@ inline size_t pf_exchange_bytes(size_t cap_tokens, size_t n_embd) {
 // kComputeWin: a verify window's layer in ONE call - every token's own plan (its keys and weights, in its route's
 // order), input row and result row; the helper runs the token path's kernels for all of them in one gate/up and one
 // down launch (kernels::glmf::moe_experts_multi), so each token's sum is kCompute's for it, bit for bit.  The call
-// lives in Ctl::stage (which only a kReplace uses otherwise, never beside a call): the header at 0, the input rows at
-// win_x_off(), the result rows at win_out_off(), a row every kMaxEmbd floats.  Ctl::caps says whether the helper
-// program has it (kCapWin, kOpen's answer; a helper built before it leaves 0 there).
+// lives in Ctl::stage (which only a kReplace, or a kInsert whose bytes are not in the shared tier - Ctl::d = 2, no
+// replacement's value - uses otherwise, never beside a call): the header at 0, the input rows at win_x_off(), the
+// result rows at win_out_off(), a row every kMaxEmbd floats.  Ctl::caps says whether the helper program has it
+// (kCapWin, kOpen's answer; a helper built before it leaves 0 there).
 constexpr uint32_t kCapWin = 1u;
 constexpr int kWinTokens = 16;
 struct WinCall {

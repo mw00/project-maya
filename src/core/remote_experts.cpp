@@ -379,13 +379,20 @@ bool GlmExpertHelper::insert(int key, const uint8_t* host, size_t bytes, size_t 
     }
     Slot s{const_cast<uint8_t*>(host), nullptr, bytes};
     if (link_) {
+        // the bytes travel through the stage when they are not in the shared tier (an expert the RAM tier does not
+        // hold, read into the lead's stage: as replace() below); then nothing of the lead's points at them afterwards.
+        // 2, no replacement's value: a lead built before this change leaves the field as its last replacement set it
+        const bool shared = hlink::in_shared(host, bytes);
+        if (!shared && bytes > hlink::kStage) { err = "GLM expert helper link: expert larger than the stage"; return false; }
+        if (!shared) std::memcpy(ctl_->stage, host, bytes);
         ctl_->op = hlink::kInsert;
         ctl_->a = key;
         ctl_->b = (int64_t) bytes;
         ctl_->c = (int64_t) stride;
+        ctl_->d = shared ? 0 : 2;
         ctl_->host = (uint64_t) (uintptr_t) host;
         if (!link_post(err) || !link_wait(err)) return false;
-        slots_[(size_t) key] = s;
+        slots_[(size_t) key] = {shared ? const_cast<uint8_t*>(host) : nullptr, nullptr, bytes};
         owned_[(size_t) key] = 1;
         used_ += stride;
         return true;

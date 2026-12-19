@@ -393,7 +393,9 @@ int main(int argc, char** argv) {
             if (ok) c->b = (int64_t) (h.available() + h.used());   // (what this GPU holds: a discrete card's VRAM budget)
             break;
         case hl::kInsert: {
-            const uint8_t* p = mine(c->host, (size_t) c->b);
+            // (c->d = 2: the bytes are in the stage, not the lead's tier - an expert the lead's RAM tier does not
+            // hold; a value no replacement uses, so a lead built before it is read as it was)
+            const uint8_t* p = c->d == 2 ? c->stage : mine(c->host, (size_t) c->b);
             ok = p != nullptr && h.insert((int) c->a, p, (size_t) c->b, (size_t) c->c, err);
             if (p == nullptr) err = "an expert outside the shared RAM tier";
             break;

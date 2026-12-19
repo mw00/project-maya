@@ -525,6 +525,74 @@ LINE_PATCH = {
         (905, "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking) != cudaSuccess",
          "::maya::sycl_compat::copy_stream_attach(&F->copy, "
          "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking)) != cudaSuccess"),
+        # (the expert helper link's RAM tier in pieces, a held block each - maya_glm_sycl.h, link_tier: maya takes one
+        #  block of shared memory and registers it, which Level Zero cannot)
+        (2352, "if (maya::core::hlink::wanted()) {",
+         "if (maya::core::hlink::wanted()) {\n"
+         "                    if ((p = maya::sycl_compat::glm::link_tier(R, n)) != nullptr) break;"),
+        (2353, "const size_t bytes = (size_t) n * R.stride;", "", True),
+        (2354, "if ((p = maya::core::hlink::shared_alloc(bytes)) != nullptr &&", "", True),
+        (2355, "cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {", "", True),
+        (2356, "R.registered = true;", "", True),
+        (2357, "R.per_part = 0;", "", True),
+        (2358, "break;", "", True),
+        (2359, "}", "", True),
+        (2360, "cudaGetLastError();", "", True),
+    ),
+    "src/core/glm_helper_link.cpp": (   # (the link's RAM tier block is held memory with the file the helper program
+        #  inherits - maya_glm_held.h, held_shared_malloc: a card under the xe driver cannot read a memory file's
+        #  pages by faulting on them)
+        (1, "#include \"maya/core/glm_helper_link.hpp\"",
+         "#include \"maya/core/glm_helper_link.hpp\"\n#include \"maya/sycl_compat/glm/maya_glm_sycl.h\"", True),
+        (42, "int fd = -1;", "int fd = -1;\n    const char* why = nullptr;"),
+        (43, 'void* p = map_fd("maya-glm-tier", bytes, fd);',
+         "void* p = maya::sycl_compat::glm::held_shared_malloc(bytes, maya::sycl_compat::default_queue(), fd, &why);"),
+        (44, "if (p == nullptr) return nullptr;",
+         "if (p == nullptr) {\n"
+         "        std::fprintf(stderr, \"glm helper link: the shared RAM tier could not be held for the card: %s\\n\", why);\n"
+         "        return nullptr;\n"
+         "    }"),
+    ),
+    "src/core/glm_model.cu": (   # (the expert helper link beside a layer split, MAYA_GLM_LINK_SPLIT=1 - maya_glm_sycl.h,
+        #  link_beside_split: maya's loader stops at it, "one trunk GPU only")
+        (2238, "if (maya::core::hlink::wanted()) {",
+         "if (maya::core::hlink::wanted() && !maya::sycl_compat::glm::link_beside_split()) {"),
+        (2243, 'if (std::strspn(h, "0123456789") != std::strlen(h)) {',
+         'if (!maya::core::hlink::wanted() && std::strspn(h, "0123456789") != std::strlen(h)) {'),
+        (2247, "helper = std::atoi(h);", "if (!maya::core::hlink::wanted()) helper = std::atoi(h);"),
+        (2252, "if (!RemoteExperts::preflight(helper, free_gib, err)) return false;",
+         "if (!maya::core::hlink::wanted() && !RemoteExperts::preflight(helper, free_gib, err)) return false;"),
+    ),
+    "src/core/remote_experts.cpp": (   # (a helper program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own:
+        #  with the link beside a layer split each part starts one, and the n-th stands on the n-th helper GPU)
+        (1478, "// ---------------------------------------------------------------- the helper in a second program (Linux)",
+         "// ---------------------------------------------------------------- the helper in a second program (Linux)\n"
+         "namespace {\n"
+         "// (Intel: the helper links standing in this process.  A program the lead starts inherits its environment, and with\n"
+         "// the link beside a layer split (MAYA_GLM_LINK_SPLIT=1) each part starts one: the n-th hands its program the n-th\n"
+         "// helper GPU.  The count is taken when a program is started and given back when its link closes.)\n"
+         "std::atomic<int> g_links_standing{0};\n"
+         "}  // namespace", True),
+        (1555, "if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {",
+         "// (Intel: this link's program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own; the lead's other\n"
+         "    // settings as they are)\n"
+         "    const char* const named = std::getenv(\"MAYA_GLM_HELPER_DEVICE\");\n"
+         "    const int helper_gpu = (named != nullptr ? std::atoi(named) : 0) + g_links_standing.load();\n"
+         "    const std::string helper_gpu_line = \"MAYA_GLM_HELPER_DEVICE=\" + std::to_string(helper_gpu);\n"
+         "    std::vector<char*> envp;\n"
+         "    for (char** e = environ; *e != nullptr; ++e)\n"
+         "        if (std::strncmp(*e, \"MAYA_GLM_HELPER_DEVICE=\", 23) != 0) envp.push_back(*e);\n"
+         "    envp.push_back(const_cast<char*>(helper_gpu_line.c_str()));\n"
+         "    envp.push_back(nullptr);\n"
+         "    if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), envp.data()) != 0) {"),
+        (1560, "child_ = (int) pid;",
+         "child_ = (int) pid;\n"
+         "    g_links_standing.fetch_add(1);   // (Intel: this program's number is taken until its link closes)"),
+        (1567, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
+         'over %.2f GB of shared RAM tier, on helper GPU %d\\n", exe, child_, gb, helper_gpu);'),
+        (1692, "child_ = -1;",
+         "if (link_) g_links_standing.fetch_sub(1);   // (Intel: the closed link's number is free again)\n"
+         "    child_ = -1;"),
     ),
 }
 # maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins,

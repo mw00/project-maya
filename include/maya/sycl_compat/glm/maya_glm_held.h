@@ -148,15 +148,17 @@ inline bool card_reads_what_was_written(void* p, sycl::queue& q) {
 }
 
 // One held buffer of whole pages at the address the runtime binds it at, or nullptr and why (said once by the
-// caller).
-inline void* held_try(size_t bytes, sycl::queue& q, const char** why) {
+// caller).  The memory file is closed at an exec unless the block is `inheritable`: the expert helper link's tier
+// hands its file to a second program.
+inline void* held_try(size_t bytes, sycl::queue& q, const char** why, bool inheritable = false) {
     HeldBuffer b;
     const auto drop = [&]() -> void* {
         if (b.export_handle >= 0) close(b.export_handle);
         if (b.memory_file >= 0) close(b.memory_file);
         return nullptr;
     };
-    b.memory_file = memfd_create("maya-host-held", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    b.memory_file = memfd_create(inheritable ? "maya-glm-tier" : "maya-host-held",
+                                 (inheritable ? 0 : MFD_CLOEXEC) | MFD_ALLOW_SEALING);
     if (b.memory_file < 0 || ftruncate(b.memory_file, static_cast<off_t>(bytes)) != 0 ||
         fcntl(b.memory_file, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
         *why = "the memory file could not be made";
@@ -228,6 +230,34 @@ inline int64_t held_piece_mb() {
         ::maya::sycl_compat::default_queue().get_device().get_info<sycl::info::device::max_mem_alloc_size>() >> 20);
     return std::max<int64_t>(64, std::min<int64_t>(16384, most - 2048));
 }
+// The expert helper link's RAM tier (MAYA_GLM_EXPERT_HELPER=link): held memory whose memory file a second program
+// inherits at its start - maya's link hands its regions to the helper by descriptor.  `fd` is that descriptor for as
+// long as the block lives.  One block is one import, so no larger than the card's largest allocation: the link's tier
+// is taken in pieces (maya_glm_sycl.h, link_tier).  Where the memory cannot be held there is nothing to answer with
+// - the runtime's memory has no descriptor - so: zeroed, or nullptr and why.
+inline void* held_shared_malloc(size_t bytes, sycl::queue& q, int& fd, const char** why) {
+    fd = -1;
+    if (bytes == 0) {
+        *why = "no bytes asked for";
+        return nullptr;
+    }
+    if (!held_on()) {
+        *why = "host memory cannot be held here (MAYA_GLM_INTEL_HELD=0, no exporter for this account, or no Level "
+               "Zero runtime)";
+        return nullptr;
+    }
+    const size_t pages = (bytes + 4095) & ~size_t{4095};
+    const size_t most = q.get_device().get_info<sycl::info::device::max_mem_alloc_size>();
+    if (pages > most) {
+        *why = "more than the card's largest import: the tier's pieces are too large";
+        return nullptr;
+    }
+    void* const p = held_detail::held_try(pages, q, why, true);
+    if (p == nullptr) return nullptr;
+    std::lock_guard<std::mutex> lk(held_detail::held_mutex());
+    fd = held_detail::held_buffers()[p].memory_file;
+    return p;
+}
 // The tier's memory: held where it can be, the runtime's own where it cannot (said once).  Zeroed either way.
 inline cudaError_t held_alloc(void** p, size_t bytes) {
     static bool said_held = false, said_more = false;
@@ -263,18 +293,27 @@ inline cudaError_t held_alloc(void** p, size_t bytes) {
     *p = got;
     return got ? cudaSuccess : cudaErrorMemoryAllocation;
 }
-// Frees what held_alloc gave - through the runtime, which unmaps the range the file's mapping lies over, closing the
-// file and its export - and the runtime's own memory as before.
+// Frees what held_alloc or held_shared_malloc gave - through the runtime, which unmaps the range the file's mapping
+// lies over - then the file and its export, which the unmapping does not close - and the runtime's own memory as
+// before.
 inline void held_free(void* p) {
     if (p == nullptr) return;
     sycl::queue& q = ::maya::sycl_compat::default_queue();
     bool held = false;
+    held_detail::HeldBuffer b;
     {
         std::lock_guard<std::mutex> lk(held_detail::held_mutex());
-        held = held_detail::held_buffers().erase(p) != 0;
+        const auto it = held_detail::held_buffers().find(p);
+        if (it != held_detail::held_buffers().end()) {
+            b = it->second;
+            held_detail::held_buffers().erase(it);
+            held = true;
+        }
     }
     if (held) {
         held_detail::ze_free()(held_detail::ze_context(q), p);
+        if (b.export_handle >= 0) close(b.export_handle);
+        if (b.memory_file >= 0) close(b.memory_file);
         return;
     }
     sycl::free(p, q);
@@ -290,5 +329,10 @@ inline int64_t held_piece_mb() { return 0; }
 inline bool held_is(const void*) { return false; }
 inline cudaError_t held_alloc(void** p, size_t bytes) { return cudaHostAlloc(p, bytes, cudaHostAllocDefault); }
 inline void held_free(void* p) { cudaFreeHost(p); }
+inline void* held_shared_malloc(size_t, sycl::queue&, int& fd, const char** why) {
+    fd = -1;
+    *why = "host memory is held on Linux only";
+    return nullptr;
+}
 #endif
 }  // namespace maya::sycl_compat::glm
