@@ -5987,15 +5987,20 @@ struct Model::Impl {
             // ones (DS4_EG_DIRECT=0: buffered, mapped, as before)
             std::vector<char> eg_direct(pk.files.size(), 0);
 #if defined(_WIN32)
-            if (pk.gguf && (std::getenv("DS4_EG_DIRECT") == nullptr || std::atoi(std::getenv("DS4_EG_DIRECT")) != 0)) {
+            const char* eg_dir_env = std::getenv("DS4_EG_DIRECT");
+            const bool eg_dir_on = pk.gguf ? (eg_dir_env == nullptr || std::atoi(eg_dir_env) != 0)
+                                           : (eg_dir_env != nullptr && std::atoi(eg_dir_env) != 0);
+            if (eg_dir_on) {
                 std::vector<char> eg_file(pk.files.size(), 0), other(pk.files.size(), 0);
                 for (const auto& kt : pk.t)
                     if (kt.second.file >= 0 && (size_t) kt.second.file < pk.files.size())
                         (kt.first.find(".engram.embed.") != std::string::npos ? eg_file : other)[(size_t) kt.second.file] = 1;
                 for (size_t i = 0; i < pk.files.size(); ++i)
-                    if (eg_file[i] && !other[i] && i < pk.maps.size() && pk.maps[i].first != nullptr) {
-                        os::unmap(pk.maps[i].first, pk.maps[i].second);
-                        pk.maps[i] = {nullptr, 0};
+                    if (eg_file[i] && !other[i]) {
+                        if (i < pk.maps.size() && pk.maps[i].first != nullptr) {
+                            os::unmap(pk.maps[i].first, pk.maps[i].second);
+                            pk.maps[i] = {nullptr, 0};
+                        }
                         eg_direct[i] = 1;
                         if (o.verbose) std::fprintf(stderr, "ds4: %s unmapped, its Engram rows read unbuffered\n",
                                                     pk.files[i].c_str());
