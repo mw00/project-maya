@@ -19406,6 +19406,7 @@ struct Workspace {
     float * ar_dma_sc_d1 = nullptr;
     int     idx_score_stride = 0, idx_batch_cap = 1, mqa_batch_cap = 8;
     float * exp_up = nullptr, * router_wts = nullptr;
+    size_t  exp_up_cap = 0;   // floats behind exp_up
     float * ov_latent = nullptr, * ov_rwts = nullptr;
     int32_t * ov_rids = nullptr;
     uint32_t * ov_pack_d = nullptr;
@@ -24121,6 +24122,7 @@ class cuda_backend final : public backend {
             w.qkv = slab1;
             w.conv = slab1 + (size_t) batch_max_ * qkv_sz;
             w.exp_up = slab1;
+            w.exp_up_cap = exp_up_sz;
             w.buf_a = slab1 + exp_up_sz;
             const size_t slab2_sz = std::max(
                 (size_t) batch_max_ * (size_t) (3 * GdpV_),
@@ -24249,6 +24251,7 @@ class cuda_backend final : public backend {
             w.routed          = scratch + o_routed;
             w.routed_norm     = scratch + o_rnrm;
             w.exp_up          = scratch + o_exp_up;
+            w.exp_up_cap      = exp_up_fl;
             w.router_logits   = scratch + o_rlog;
             w.moe_sorted_pairs = reinterpret_cast<int32_t *>(scratch + o_mpairs);
             w.routed_out      = scratch + o_rout;
@@ -31004,10 +31007,10 @@ class cuda_backend final : public backend {
                                                  return v ? std::atoi(v) : 0; }();
             int dn_ns = 0;
             float * dn_part = nullptr;
-            if (T <= 8 && T < batch_max_ && (w.integrated ? dn_split_uma : dn_split_lead) >= 2) {
-                const size_t up_fl = (size_t) T * (size_t) k_ * (size_t) Fx_;
+            const size_t up_fl = (size_t) T * (size_t) k_ * (size_t) Fx_;
+            if (T <= 8 && up_fl < w.exp_up_cap && (w.integrated ? dn_split_uma : dn_split_lead) >= 2) {
                 dn_ns = exl3_gpu_down_split((int) Fx_, (int) L_, (int) k_, T, w.integrated ? dn_split_uma : dn_split_lead,
-                                            (size_t) batch_max_ * (size_t) k_ * (size_t) Fx_ - up_fl);
+                                            w.exp_up_cap - up_fl);
                 dn_part = w.exp_up + up_fl;
             }
             if (T >= group_min_t && n_exp_ <= 512) {
