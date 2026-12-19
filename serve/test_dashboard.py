@@ -315,6 +315,28 @@ class Dashboard(unittest.TestCase):
                 svc.status.update(busy=False)
                 svc.current_requests.discard(r)
 
+    def test_gpu_limits_endpoint(self):
+        # Settings > GPU limits: what the sliders are shown and what a set does (nvidia-smi is mocked: no card is touched)
+        from unittest import mock
+        from serve import gpu_limits
+        fake = {"gpus": [{"index": 0, "name": "Fake Card",
+                          "power": {"current_w": 350.0, "min_w": 100.0, "max_w": 390.0, "default_w": 370.0},
+                          "temp": {"min_c": 65.0, "max_c": 91.0, "current_c": 65.0}}], "nvidia": True}
+        with mock.patch.object(gpu_limits, "limits", lambda: fake), \
+                mock.patch.object(gpu_limits, "apply", lambda req: fake):
+            s, _, b = self.req("GET", "/api/gpu/limits")
+            self.assertEqual((s, json.loads(b)), (200, fake))
+            s, _, b = self.req("POST", "/api/gpu/limits", {"power_limit_w": 350})
+            self.assertEqual((s, json.loads(b)), (200, fake))
+        with mock.patch.object(gpu_limits, "apply",
+                               side_effect=ValueError("the power limit must be between 100 and 390 W")):
+            s, _, b = self.req("POST", "/api/gpu/limits", {"power_limit_w": 500})
+            self.assertEqual(s, 400)
+            self.assertIn("between 100 and 390 W", json.loads(b)["error"]["message"])
+        # the page's own request only: a form post (no application/json) is refused
+        s, _, _ = self.req("POST", "/api/gpu/limits", None, headers={"Content-Type": "text/plain"})
+        self.assertEqual(s, 415)
+
     def test_requests_record_their_api(self):
         self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
         s, _, b = self.req("GET", "/metrics")

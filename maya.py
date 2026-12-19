@@ -16660,6 +16660,33 @@ def model_option(a) -> str | None:
     return None
 
 
+def ask_admin() -> None:
+    """Windows: ask to run as administrator when Maya starts as an ordinary user - the GPU limits' sets and the
+    NVMe drives' temperatures need the process's rights (nvidia-smi's sets and a physical drive's temperatures are
+    refused to a plain user), so a start without them asks UAC to restart this file with the same arguments.  A
+    declined prompt (or a system without UAC) carries on as it is; the child knows it was asked (MAYA_ELEVATED in
+    its environment), so a loop is never started."""
+    if platform.system() != "Windows" or os.environ.get("MAYA_ELEVATED"):
+        return
+    import ctypes
+    try:
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return
+    except OSError:
+        return
+    params = " ".join('"' + str(p) + '"' for p in [str(HERE / "maya.py"), *sys.argv[1:]])
+    os.environ["MAYA_ELEVATED"] = "1"          # (the child inherits it: it never asks again)
+    print("Asking Windows to restart Maya as administrator (the UAC prompt): the GPU limits and the drive "
+          "temperatures need it...", flush=True)
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(HERE), 1)
+    if int(rc) <= 32:                           # (declined, or no UAC to ask: carry on without the rights)
+        del os.environ["MAYA_ELEVATED"]
+        print("Not restarted as administrator - carrying on without it (the GPU limits' sets and the NVMe "
+              "temperatures will be refused).", flush=True)
+        return
+    sys.exit(0)
+
+
 def main() -> int:
     N.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
@@ -17097,6 +17124,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    ask_admin()       # (Windows: the rights the GPU limits and the drive temperatures need, asked before anything)
     try:
         sys.exit(main())
     except KeyboardInterrupt:

@@ -7913,6 +7913,11 @@ def make_handler(svc: Service):
                 # the Turbo button (Settings > Chat defaults): on or off, and what it would change in the engine
                 if self._authorized():
                     self._json(200, svc.turbo_info())
+            elif path == "/api/gpu/limits":
+                # Settings > GPU limits: the cards' power and temperature limits nvidia-smi can set, current and range
+                if self._authorized():
+                    from serve import gpu_limits
+                    self._json(200, gpu_limits.limits())
             elif path == "/api/models":
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():
@@ -8064,6 +8069,19 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/turbo":
                     self._turbo()
+                    return
+                if path == "/api/gpu/limits":
+                    from serve import gpu_limits
+                    body = self._body()
+                    if not self._own_page("the GPU limits can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        out = gpu_limits.apply(req if isinstance(req, dict) else None)
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, out)
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers"):
                     self._models(path.rsplit("/", 1)[1])
