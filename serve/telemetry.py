@@ -10,8 +10,9 @@ A background thread samples once a second and keeps the last 60 readings of each
 - GPU (AMD, HIP backend): the amdgpu driver's sysfs files (Linux only, no extra library) - load, VRAM, temperature,
   power, PCIe link; see the _Amd class. Plain file reads, so read in the server's own process. Picked explicitly by
   the server (its backend) or by auto-detection when NVML finds no card.  On Windows the same AMD card is read from
-  DXGI (name, memory size) and Windows' GPU performance counters in pdh.dll (load, memory used), as Task Manager does:
-  the _WinGpu class (no temperature, power or PCIe link there).
+  DXGI (name, memory size) and Windows' GPU performance counters in pdh.dll (load, memory used), as Task Manager does,
+  and the driver's own ADL library (atiadlxx.dll: temperature, power, PCIe generation and width; no administrator
+  rights): the _WinGpu and _Adl classes.
 - CPU, RAM, disk: `psutil` when it is installed (setup installs it); without it the CPU and RAM readings fall back to
   the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.  The CPU's
   temperature comes from the kernel's hwmon (k10temp, coretemp, zenpower, ...; Linux), from its thermal zone
@@ -1245,16 +1246,106 @@ def _adapter_bus(luid_high, luid_low):
         return None
 
 
+# ADL's PMLog sensor indices (adl_defines.h, ADLSensorType) behind the Monitor's GPU fields on Windows
+ADL_TEMPERATURE_EDGE = 8     # the GPU's edge temperature, degrees C (as amdgpu's temp1_input on Linux)
+ADL_ASIC_POWER = 23          # the GPU's power, W, where the driver gives it (older cards)
+ADL_BUS_SPEED = 40           # the PCIe generation of the link, counted from 0 (3: Gen4)
+ADL_BUS_LANES = 41           # the link's width in lanes
+ADL_BOARD_POWER = 73         # the board's power, W, where 23 is absent (RDNA 4: RX 9070 13 W idle, ~105 W in a prompt)
+
+
+def adl_reading(sensors):
+    """The Monitor's GPU fields from ADL's supported PMLog sensors ({index: value}); a field ADL does not give is left
+    out.  The generation and the width are separate sensors, so a card in an x8 slot is Gen<n> x8, not a lower Gen."""
+    out = {}
+    if ADL_TEMPERATURE_EDGE in sensors:
+        out["temp"] = float(sensors[ADL_TEMPERATURE_EDGE])
+    power = sensors.get(ADL_BOARD_POWER, sensors.get(ADL_ASIC_POWER))
+    if power is not None and power > 0:
+        out["power"] = float(power)
+    gen = sensors.get(ADL_BUS_SPEED)
+    if gen is not None and 0 <= gen < 8:
+        out["pcie_gen"] = out["pcie_gen_max"] = gen + 1
+    if sensors.get(ADL_BUS_LANES):
+        out["pcie_width"] = sensors[ADL_BUS_LANES]
+    return out
+
+
+class _Adl:
+    """AMD's ADL (atiadlxx.dll, installed with every Radeon driver on Windows) for one card: its PMLog sensors through
+    ADL2_New_QueryPMLogData_Get.  Plain user-mode calls, no administrator rights.  The card is the AMD adapter on
+    `bus` (the PCI bus _WinGpu found it on), or the only AMD card when the bus is unknown.  Any failure leaves ok()
+    False and sensors() empty: nothing here can stop the server."""
+    VENDORS = (1002, 0x1002)     # (ADL writes AMD's vendor id in decimal digits)
+
+    class _Info(ctypes.Structure):                       # AdapterInfo (the Windows layout)
+        _fields_ = [("iSize", ctypes.c_int), ("iAdapterIndex", ctypes.c_int), ("strUDID", ctypes.c_char * 256),
+                    ("iBusNumber", ctypes.c_int), ("iDeviceNumber", ctypes.c_int), ("iFunctionNumber", ctypes.c_int),
+                    ("iVendorID", ctypes.c_int), ("strAdapterName", ctypes.c_char * 256),
+                    ("strDisplayName", ctypes.c_char * 256), ("iPresent", ctypes.c_int), ("iExist", ctypes.c_int),
+                    ("strDriverPath", ctypes.c_char * 256), ("strDriverPathExt", ctypes.c_char * 256),
+                    ("strPNPString", ctypes.c_char * 256), ("iOSDisplayIndex", ctypes.c_int)]
+
+    class _Log(ctypes.Structure):     # ADLPMLogDataOutput: 256 ADLSingleSensorData {int supported; int value;}
+        _fields_ = [("size", ctypes.c_int), ("sensors", ctypes.c_int * 512)]
+
+    def __init__(self, bus=None):
+        self.lib, self.ctx, self.index = None, None, None
+        try:
+            lib = ctypes.WinDLL("atiadlxx.dll")
+            crt = ctypes.CDLL("msvcrt")
+            crt.malloc.restype, crt.malloc.argtypes = ctypes.c_void_p, [ctypes.c_size_t]
+            self._alloc = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_int)(lambda n: crt.malloc(max(1, n)))
+            ctx = ctypes.c_void_p()
+            if lib.ADL2_Main_Control_Create(self._alloc, 1, ctypes.byref(ctx)) != 0 or not ctx.value:
+                return
+            n = ctypes.c_int()
+            infos = None
+            if lib.ADL2_Adapter_NumberOfAdapters_Get(ctx, ctypes.byref(n)) == 0 and n.value > 0:
+                infos = (self._Info * n.value)()
+                if lib.ADL2_Adapter_AdapterInfo_Get(ctx, ctypes.cast(infos, ctypes.c_void_p), ctypes.sizeof(infos)):
+                    infos = None
+            amd = {}                                     # bus -> the first ADL index of that card (one per output)
+            for a in infos or ():
+                if a.iVendorID in self.VENDORS and a.iPresent and a.iBusNumber not in amd:
+                    amd[a.iBusNumber] = a.iAdapterIndex
+            index = amd.get(bus) if bus is not None else (next(iter(amd.values())) if len(amd) == 1 else None)
+            if index is None:
+                lib.ADL2_Main_Control_Destroy(ctx)
+                return
+            self.lib, self.ctx, self.index = lib, ctx, index
+        except (OSError, AttributeError, ValueError):
+            self.lib, self.ctx, self.index = None, None, None
+
+    def ok(self):
+        return self.lib is not None
+
+    def sensors(self):
+        """{PMLog index: value} of the sensors the driver supports now; {} when it cannot be asked."""
+        if not self.ok():
+            return {}
+        log = self._Log()
+        log.size = ctypes.sizeof(log)
+        try:
+            if self.lib.ADL2_New_QueryPMLogData_Get(self.ctx, self.index, ctypes.byref(log)) != 0:
+                return {}
+        except OSError:
+            return {}
+        raw = log.sensors
+        return {i: raw[2 * i + 1] for i in range(256) if raw[2 * i]}
+
+
 class _WinGpu:
     """An AMD card on Windows (the HIP backend), with _Amd's interface: the name and total memory from DXGI, the load
-    and memory used from Windows' GPU performance counters (_Pdh). No temperature, power or PCIe link (Windows has no
-    such counters for it). `index` is HIP's number (the config's "gpu", as HIP_VISIBLE_DEVICES takes it): the card is
-    the AMD adapter on the PCI bus that hipInfo gives that number, as HIP's and DXGI's orders can differ (a card HIP
-    does not run on - a gfx906 next to gfx1030 under ROCm 7 - is still a DXGI adapter); DXGI's order when hipInfo
-    cannot be asked or Windows gives no AMD adapter's bus. Every failure leaves ok() False."""
+    and memory used from Windows' GPU performance counters (_Pdh), the temperature, power and PCIe link from the
+    driver's ADL (_Adl; Windows has no counters for them). `index` is HIP's number (the config's "gpu", as
+    HIP_VISIBLE_DEVICES takes it): the card is the AMD adapter on the PCI bus that hipInfo gives that number, as HIP's
+    and DXGI's orders can differ (a card HIP does not run on - a gfx906 next to gfx1030 under ROCm 7 - is still a DXGI
+    adapter); DXGI's order when hipInfo cannot be asked or Windows gives no AMD adapter's bus. Every failure leaves
+    ok() False; ADL's fields are simply absent when the driver does not give them."""
     VENDOR_AMD = 0x1002
 
-    def __init__(self, index=0, adapters=None, pdh=None, buses=None, bus_of=None):
+    def __init__(self, index=0, adapters=None, pdh=None, buses=None, bus_of=None, adl=None):
         amd = [a for a in (_dxgi_adapters() if adapters is None else adapters) if a[1] == self.VENDOR_AMD]
         buses = (_hip_buses() if adapters is None else {}) if buses is None else buses
         # (the adapters' buses: when Windows gives none of them - a driver that refuses the address query - DXGI's
@@ -1268,6 +1359,12 @@ class _WinGpu:
             self.card = amd[index] if 0 <= index < len(amd) else None
         self.pdh = pdh if pdh is not None or self.card is None else _Pdh()
         self.luid = "luid_0x%08x_0x%08x" % (self.card[3], self.card[4]) if self.card else None
+        # the card's bus for ADL (its adapters are numbered its own way): the one found above, else Windows' answer
+        self.bus = next((b for a, b in on_bus if a is self.card), None) if self.card else None
+        if self.card and self.bus is None:
+            self.bus = bus_of(self.card[3], self.card[4])
+        # (the real driver only for the real adapters: a test's fake ones get no ADL unless it passes one)
+        self.adl = adl if adl is not None else (_Adl(self.bus) if adapters is None and self.card else None)
 
     def ok(self):
         return self.card is not None and self.pdh is not None and self.pdh.ok()
@@ -1281,6 +1378,9 @@ class _WinGpu:
     def read(self):
         out = win_gpu_reading(self.pdh.values(), self.luid) if self.ok() else {}
         out["mem_total"] = self.card[2] if self.card and self.card[2] else None
+        adl = getattr(self, "adl", None)                 # (_WinIntelGpu, built its own way, has none)
+        if adl is not None and self.card:
+            out.update(adl_reading(adl.sensors()))
         return out
 
 
