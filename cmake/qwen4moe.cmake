@@ -80,6 +80,13 @@ if(MAYA_QWEN4MOE)
   list(REMOVE_ITEM _q4_core_sources "${_q4_src}/q4_main.cpp")
   add_library(q4_core STATIC ${_q4_core_sources})
   target_include_directories(q4_core PUBLIC "${_q4_src}")
+  option(Q4_KVARN_K_GE_V "Build all Qwen4 KVarN pairs with key bits >= value bits" OFF)
+  option(Q4_KVARN_ALL_PAIRS "Build all 49 ordered Qwen4 KVarN pairs (overrides Q4_KVARN_K_GE_V)" OFF)
+  if(Q4_KVARN_ALL_PAIRS)
+    target_compile_definitions(q4_core PUBLIC Q4_KVARN_ALL_PAIRS=1)
+  elseif(Q4_KVARN_K_GE_V)
+    target_compile_definitions(q4_core PUBLIC Q4_KVARN_K_GE_V=1)
+  endif()
   # The engine's version (q4_serve.h): INFO's `engine=` and the calibration store's key hold it, so a record measured
   # by another build is not read as this build's. It is the tree's git description (a tag when there is one, else the
   # commit; `-dirty` with uncommitted changes), which a configure recomputes - a fresh clone, and a `git pull` before a
