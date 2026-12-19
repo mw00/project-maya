@@ -213,8 +213,8 @@ ALLOWED_LINK_VARIABLES = ("CMAKE_DL_LIBS", "CMAKE_THREAD_LIBS_INIT", "OpenMP_CXX
 ENGINE_TARGET_PREFIXES = ("q4_", "maya-qwen4moe")
 # plan 4(a) bans maya_ and _maya_ names in the engine's CMake; these are the top-level build switches the engine
 # follows (MAYA_ENABLE_*, MAYA_BUILD_TESTS) and its own options
-ENGINE_MAYA_SWITCHES = ("MAYA_ENABLE_CUDA", "MAYA_ENABLE_HIP", "MAYA_ENABLE_SYCL", "MAYA_BUILD_TESTS",
-                        "MAYA_QWEN4MOE", "MAYA_QWEN4MOE_ONLY")
+ENGINE_MAYA_SWITCHES = ("MAYA_ENABLE_CUDA", "MAYA_ENABLE_HIP", "MAYA_ENABLE_SYCL", "MAYA_ENABLE_METAL",
+                        "MAYA_BUILD_TESTS", "MAYA_QWEN4MOE", "MAYA_QWEN4MOE_ONLY")
 # the llama.cpp dump tools: standalone programs linked against llama.cpp c1ba741d, each exempt only for the
 # CMakeLists.txt directly in its own directory that calls project() (a build of its own), with the libraries it may
 # link, and only into the targets that file creates: the oracle (tests/qwen4moe/oracle/README.md) and the vision
