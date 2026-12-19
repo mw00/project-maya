@@ -877,9 +877,8 @@ struct runner {
         e.n_ff     = (int32_t) nff;
         e.n_embd   = (int32_t) d.E;
         e.n_expert = (int32_t) ne;
-        const bool pf = T > 8 && prefill_on(f) && (f.tiers == nullptr || !f.tiers->has_drive()) &&
-                        ((e.down.experts == nullptr && e.down.data != nullptr) ||
-                         (e.down.type == q4::T_FITQ && e.down.experts != nullptr));
+        const bool has_drive = f.tiers != nullptr && f.tiers->has_drive();
+        const bool pf        = q4_dev_forward_moe_batched(T, prefill_on(f), has_drive, e.down);
         const bool will_lane = !pf && f.lane != nullptr && f.lane->on && T <= f.lane->t_max && f.tiers != nullptr &&
                                !f.tiers->has_drive() && (f.tiers->profile_out.empty() || f.sel_log) &&
                                (f.fast & q4fast_experts) != 0 && e.gate_up.type == q4::T_FITQ &&
@@ -902,10 +901,11 @@ struct runner {
                     std::memcpy(sel.data() + t * k_il, tmp.data() + t * k0, (size_t) k_il * sizeof(int32_t));
                 }
             }
-            // On WSL2 unpinned RAM, sel_log records the step's picks for note_picks/note_counts too; skip counting
-            // them again inside prepare() so expert-profile counts are not doubled.
+            // When sel_log records the step's picks for use_step() (WSL2 unpinned RAM, or any RAM+drive split where
+            // swap_on_ is active), skip counting them again inside prepare() so expert-profile counts are not doubled.
             const bool count_picks =
-                !(f.sel_log && (uint32_t) il < hp.n_layer_all && T <= f.T_cap && f.tiers->has_unpinned());
+                !(f.sel_log && (uint32_t) il < hp.n_layer_all && T <= f.T_cap &&
+                  (f.tiers->has_unpinned() || f.tiers->n_ram() > 0));
             f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size(), count_picks);
         }
         if (f.sel_log && T <= q4_sel_log_rows && (uint32_t) il < hp.n_layer_all) {

@@ -305,6 +305,16 @@ std::vector<int> q4_dev_forward_kept_bufs();
 // Today: FITQ experts yes, GGUF experts no. The memory plan weighs experts in RAM by it (q4_kv_to_ram).
 bool q4_dev_forward_tables_batched(const q4::model & m);
 
+// Whether moe() uses the batched grouped-GEMM prompt path (`pf`) for a chunk of T inputs. FITQ routed experts keep
+// the batched path even when drive-tier experts are present because prepare() stages every selected drive-tier expert
+// into the ring and updates the device pointer tables before `pf` launches; non-FITQ contiguous tables keep the
+// !has_drive guard.
+inline bool q4_dev_forward_moe_batched(int64_t T, bool prefill, bool has_drive, const q4_wdesc & down) {
+    return T > 8 && prefill &&
+           ((down.experts == nullptr && down.data != nullptr && !has_drive) ||
+            (down.type == q4::T_FITQ && down.experts != nullptr));
+}
+
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);
 
