@@ -92,6 +92,76 @@ inline float score(float unary, const float * pred, const float * succ, const fl
     return unary + delta;
 }
 
+// The unary shortlist and hidden projection are shared by all parents at
+// a depth. Expand only the branch which the target actually selected.
+struct proposal_tree {
+    struct level {
+        std::array<int, M::top_k> ids{};
+        std::array<float, M::top_k> unary{};
+        std::array<float, M::rank> hidden{};
+        std::array<int, 5> children{};
+    };
+    std::array<level, M::block - 1> levels{};
+    int root = 0, depth = 0, width = 0, anchor = 0; // width counts alternatives beyond the primary
+
+    static int limit(int pos, int requested) {
+        return std::min({requested, M::block - 1, 127 - pos % 128});
+    }
+
+    void start(int pos, int requested, int alternatives) {
+        root = pos;
+        depth = limit(pos, requested);
+        width = depth == std::min(requested, M::block - 1) ? alternatives : 0;
+    }
+
+    template<class Score>
+    int expand(int i, int parent, Score evaluate) {
+        if (width < 0 || width > 4) throw error("DFlash2: invalid tree width");
+        auto & l = levels[i];
+        std::array<int, M::top_k> order;
+        std::iota(order.begin(), order.end(), 0);
+        std::array<float, M::top_k> scores;
+        for (int j : order) {
+            scores[j] = evaluate(parent, l.ids[j], l.unary[j], l.hidden.data());
+            if (!std::isfinite(scores[j])) throw error("DFlash2: nonfinite selector score");
+        }
+        std::partial_sort(order.begin(), order.begin() + width + 1, order.end(), [&](int a, int b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+        for (int j = 0; j <= width; ++j) l.children[j] = l.ids[order[j]];
+        return l.children[0];
+    }
+
+    // The backend has rolled back rejected rows. The history now includes
+    // the pending replacement token, at absolute position pos.
+    int follow(int pos, const int32_t * hist) {
+        const int k = pos - root;
+        if (!width || k < 1 || k >= depth || hist[root] != anchor) return 0;
+        for (int i = 0; i < k - 1; ++i)
+            if (hist[root + i + 1] != levels[i].children[0]) return 0;
+        auto & siblings = levels[k - 1].children;
+        for (int j = 1; j <= width; ++j) {
+            if (siblings[j] != hist[pos]) continue;
+            std::swap(siblings[0], siblings[j]);
+            return k;
+        }
+        return 0;
+    }
+
+    template<class Select>
+    bool resume(int pos, const int32_t * hist, int count, std::vector<int32_t> & tokens, Select select) {
+        const int first = follow(pos, hist);
+        if (!first) return false;
+        depth = std::min(depth, first + count);
+        int parent = hist[pos];
+        for (int i = first; i < depth; ++i) {
+            parent = select(i, parent);
+            tokens.push_back(parent);
+        }
+        return true;
+    }
+};
+
 }  // namespace dflash_detail
 
 class dflash_cpu {
@@ -178,7 +248,7 @@ class dflash_cpu {
         dequantize_row(table->type, row, dst, M::rank);
     }
 
-    int select(int prev, const float * logits, const float * hidden) const {
+    static void shortlist(const float * logits, const float * hidden, dflash_detail::proposal_tree::level & l) {
         std::vector<int> ids(M::vocab);
         std::iota(ids.begin(), ids.end(), 0);
         for (int id : ids)
@@ -186,21 +256,23 @@ class dflash_cpu {
         std::partial_sort(ids.begin(), ids.begin() + M::top_k, ids.end(), [=](int a, int b) {
             return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
         });
-        float pred[M::rank], succ[M::rank];
-        code(model_.selector_predecessor, prev, pred);
-        int best = -1;
-        float high = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < M::top_k; ++i) {
-            const int id = ids[i];
-            code(model_.selector_successor, id, succ);
-            const float s = dflash_detail::score(logits[id], pred, succ, hidden);
-            if (!std::isfinite(s)) throw error("DFlash2: nonfinite selector score");
-            if (s > high) { high = s; best = id; }
+            l.ids[i] = ids[i];
+            l.unary[i] = logits[ids[i]];
         }
-        return best;
+        std::copy_n(hidden, M::rank, l.hidden.begin());
     }
 
 public:
+    int select(dflash_detail::proposal_tree & tree, int i, int prev) const {
+        float pred[M::rank], succ[M::rank];
+        code(model_.selector_predecessor, prev, pred);
+        return tree.expand(i, prev, [&](int, int id, float unary, const float * h) {
+            code(model_.selector_successor, id, succ);
+            return dflash_detail::score(unary, pred, succ, h);
+        });
+    }
+
     dflash_cpu(const M & m, const cpu::lane & lane, thread_pool * pool)
         : model_(m), lane_(lane), pool_(pool) {
         for (auto & c : cache_) c.resize(capacity);
@@ -231,7 +303,8 @@ public:
     // embed(id, dst) writes a single target embedding. head(rows, n, dst)
     // projects n normalized rows to raw vocabulary logits, without sampling.
     template<class Embed, class Head>
-    std::array<int, M::block - 1> propose(int anchor, Embed embed, Head head) {
+    std::array<int, M::block - 1> propose(int anchor, Embed embed, Head head,
+                                         dflash_detail::proposal_tree * branches = nullptr) {
         if (anchor < 0 || anchor >= M::vocab || next_ > max_pos - M::block ||
             next_ - start_ < std::min(next_, M::window - 1))
             throw error("DFlash2: invalid anchor or insufficient draft context");
@@ -252,8 +325,12 @@ public:
         head(static_cast<const float *>(hidden), n, logits.data());
         const auto projected = project(model_.selector_hidden, hidden, n);
         std::array<int, n> result{};
+        dflash_detail::proposal_tree linear;
+        auto & tree = branches ? *branches : linear;
+        tree.anchor = anchor;
         for (int i = 0; i < n; ++i) {
-            result[i] = select(anchor, logits.data() + i * M::vocab, projected.data() + i * M::rank);
+            shortlist(logits.data() + i * M::vocab, projected.data() + i * M::rank, tree.levels[i]);
+            result[i] = select(tree, i, anchor);
             anchor = result[i];
         }
         return result;
