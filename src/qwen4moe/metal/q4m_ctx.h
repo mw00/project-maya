@@ -19,13 +19,16 @@
 // the work itself. Each queue encodes into one compute encoder with a memory barrier after every dispatch (copies and
 // fills are kernels too, q4m_ctx.metal), and each command buffer starts by waiting on its queue's shared event for
 // the one before it, so a queue runs its calls in order. An event is a value of the queue's shared event; a command
-// buffer is committed at event_record and sync.
+// buffer is committed at event_record and sync. A command buffer that waits for the other queue is committed once the
+// host has seen the values it waits for (macOS's GPU watchdog fails a long wait for the other queue on the GPU).
 //
 // Copies (q4_dev.h's contract): device, pinned memory in any direction: a kernel on the queue. From pageable host
 // memory: through a staging ring of pinned memory (asynchronous; the caller may reuse the source at once). To
 // pageable host memory: the queue is drained, then the bytes are copied by the host (synchronous).
 //
-// Errors (a failed command buffer, a missing kernel, a launch outside the limits) throw q4::error.
+// Errors (a failed command buffer, a missing kernel, a launch outside the limits) throw q4::error. A failed command
+// buffer (a fault, or the GPU watchdog's timeout) is reported by the next call that checks, event_done included, and
+// the work queued after it still runs, so no wait for it lasts for ever.
 
 #pragma once
 

@@ -1411,7 +1411,12 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   resident through one `MTLResidencySet`; `alloc(device)` returns the GPU address (what the structs hold),
   `alloc(host_pinned)` the CPU address, `host_mapped` is refused (unified memory: device memory is RAM already).
   Copies and fills are kernels on the queue; pageable uploads go through a 16 MiB staging ring. `graphs` is false
-  (eager steps).
+  (eager steps). A command buffer that waits for the other queue is committed once the host has seen the values it
+  waits for, so none waits for the other queue on the GPU: macOS's GPU watchdog fails a long such wait
+  (`kIOGPUCommandBufferCallbackErrorTimeout`; a wait for one command buffer of 6.7 s fails, of 3.5 s passes), and the
+  copy queue's PLE upload of a prompt step waits for the whole step before it (about 7 s at 512 tokens). A command
+  buffer that runs for seconds with no waiter passes (36 s measured). A failed command buffer sets its event value
+  from its completion handler, so later work and waits go on and the next check throws its error.
 - The launchers (`metal/q4m_launch.h`, `metal/q4m_backend.cpp`): plain C++ over `q4m_ops_base::launch`, with the
   grids, work-group sizes and group-local bytes of the CUDA launchers; they read the host side of the body headers
   through the emulation's definitions of the device names. FITQ and its 8-bit group-128 repack have no Metal kernels

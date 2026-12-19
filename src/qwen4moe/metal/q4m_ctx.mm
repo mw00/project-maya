@@ -23,7 +23,9 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -145,6 +147,7 @@ struct q4m_ops_base::impl {
         id<MTLComputeCommandEncoder> enc;           // open encoder on cb, or nil
         id<MTLCommandBuffer>         last;          // the last committed one
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> waits;  // to encode at the start of the next one
+        std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> cb_waits;  // the other queue's values cb waits for
         mem_block                    args;          // the ring of large argument structs
         size_t                       args_pos = 0;
     };
@@ -160,7 +163,10 @@ struct q4m_ops_base::impl {
     std::unordered_map<int, event_rec> events;
     int                                next_event = 1;
 
-    std::string async_error;  // the first failed command buffer, reported by the next call that checks
+    // the first failed command buffer, reported by the next call that checks; set on the host thread and by the
+    // command buffers' completion handlers (a Metal thread), so under err_mu
+    std::mutex  err_mu;
+    std::string async_error;
 
     queue_state & q(const q4_launch & l) {
         if (l.dev != 0) {
@@ -172,10 +178,20 @@ struct q4m_ops_base::impl {
         return qs[l.queue];
     }
 
+    void note_error(const std::string & e) {
+        std::lock_guard<std::mutex> g(err_mu);
+        if (async_error.empty()) {
+            async_error = e;
+        }
+    }
+
     void check_async() {
-        if (!async_error.empty()) {
-            const std::string e = async_error;
-            async_error.clear();
+        std::string e;
+        {
+            std::lock_guard<std::mutex> g(err_mu);
+            e.swap(async_error);
+        }
+        if (!e.empty()) {
             ctx_fail(e);
         }
     }
@@ -262,6 +278,7 @@ struct q4m_ops_base::impl {
             for (auto & w : s.waits) {
                 [s.cb encodeWaitForEvent:w.first value:w.second];
             }
+            s.cb_waits.swap(s.waits);
             s.waits.clear();
         }
         if (s.enc == nil) {
@@ -288,6 +305,31 @@ struct q4m_ops_base::impl {
         }
         const uint64_t v = s.committed + 1;
         [s.cb encodeSignalEvent:s.ev value:v];
+        // The other queue's values this command buffer waits for are waited for here, on the host, before it is
+        // committed, so no command buffer waits for the other queue on the GPU: macOS's GPU watchdog fails one that
+        // does when the wait is long (kIOGPUCommandBufferCallbackErrorTimeout; measured on the M4 Max: a wait for one
+        // command buffer of 6.7 s fails, of 3.5 s passes), and the copy queue's PLE upload of a prompt step waits for
+        // the whole step before it (about 7 s at 512 tokens: the second step of a 2,000-token prompt failed).
+        // Every value event_wait names was committed by event_record, so it comes (a failed command buffer sets it).
+        if (host_waits) {
+            for (auto & w : s.cb_waits) {
+                wait_value(w.first, w.second);
+            }
+        }
+        s.cb_waits.clear();
+        // A failed command buffer (the GPU watchdog's timeout, a fault) signals nothing: its error is noted, and the
+        // value is set from here, so the queue's next command buffers and event_done's callers (q4_dev_wait) go on
+        // and the next check reports the error, where they would otherwise wait for the value for ever.
+        id<MTLSharedEvent> ev   = s.ev;
+        impl *             self = this;
+        [s.cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+          if (cb.status == MTLCommandBufferStatusError) {
+              self->note_error("a command buffer failed: " + ns_err(cb.error));
+              if (ev.signaledValue < v) {
+                  ev.signaledValue = v;
+              }
+          }
+        }];
         [s.cb commit];
         ++n_commits;
         s.last      = s.cb;
@@ -296,9 +338,28 @@ struct q4m_ops_base::impl {
         return v;
     }
 
+    // MAYA_Q4M_PREFILL_FIX=0: a command buffer waits for another queue's event on the GPU only (commit), as before
+    // the fix, for measuring it against the other Metal changes; read once, at the start
+    bool host_waits = [] {
+        const char * e = std::getenv("MAYA_Q4M_PREFILL_FIX");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+
+    // the host waits until ev reaches v: polled, first busily, then with sleeps (the GPU's work runs meanwhile)
+    static void wait_value(id<MTLSharedEvent> ev, uint64_t v) {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (ev.signaledValue < v) {
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            if (dt > std::chrono::microseconds(50)) {
+                std::this_thread::sleep_for(dt < std::chrono::milliseconds(2) ? std::chrono::microseconds(20)
+                                                                               : std::chrono::microseconds(200));
+            }
+        }
+    }
+
     void check_cb(id<MTLCommandBuffer> cb) {
-        if (cb != nil && cb.status == MTLCommandBufferStatusError && async_error.empty()) {
-            async_error = "a command buffer failed: " + ns_err(cb.error);
+        if (cb != nil && cb.status == MTLCommandBufferStatusError) {
+            note_error("a command buffer failed: " + ns_err(cb.error));
         }
     }
 
