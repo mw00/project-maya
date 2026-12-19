@@ -14132,6 +14132,182 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_128x6
 }
 #endif
 
+#if defined(MAYA_USE_HIP)
+// ---- Decode experts in FP32 (T <= 9): Q3_K up and Q4_K down read with 16-byte loads straight from the expert's
+// rows, the inputs as floats (no int8 pass). A work-group holds one token: wave k computes slot k, and the down
+// kernel sums the slots in order, so no slot buffer and no reduce launch. Experts without a VRAM pointer (computed
+// on the CPU) are skipped, as the reduce kernel does. MAYA_NC_FP32_MOE=0 turns it off.
+__device__ __forceinline__ float fm_h2f(uint16_t h) {
+    __half_raw r;
+    r.x = h;
+    return __half2float(__half(r));
+}
+__device__ __forceinline__ float fm_wsum(float v) {
+    for (int off = 16; off > 0; off >>= 1) { v += __shfl_xor_sync(0xffffffffu, v, off); }
+    return v;
+}
+__device__ __forceinline__ void fm_q4k_16(const uint8_t * b, int i0, float (&v)[16]) {
+    const int jb = i0 >> 5;
+    const uint8_t * sc = b + 4;
+    int s, mn;
+    if (jb < 4) {
+        s  = sc[jb] & 63;
+        mn = sc[jb + 4] & 63;
+    } else {
+        s  = (sc[jb + 4] & 0xF) | ((sc[jb - 4] >> 6) << 4);
+        mn = (sc[jb + 4] >> 4) | ((sc[jb] >> 6) << 4);
+    }
+    const float d  = fm_h2f(*(const uint16_t *) b) * (float) s;
+    const float mm = fm_h2f(*(const uint16_t *) (b + 2)) * (float) mn;
+    const uint4 q  = *(const uint4 *) (b + 16 + 32 * (jb >> 1) + (i0 & 16));
+    const int   sh = (jb & 1) << 2;
+    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { v[4 * w + j] = d * (float) ((qw[w] >> (8 * j + sh)) & 15) - mm; }
+    }
+}
+typedef uint4 __attribute__((aligned(2))) fm_u4a2;
+__device__ __forceinline__ void fm_q3k_16(const uint8_t * b, int i0, float (&v)[16]) {
+    const int h = i0 >> 7, k = (i0 >> 5) & 3, l0 = i0 & 31;
+    const uint4 q = *(const fm_u4a2 *) (b + 32 + 32 * h + l0);
+    const uint4 m = *(const fm_u4a2 *) (b + l0);
+    const uint8_t * s = b + 96;
+    const int si = i0 >> 4;
+    const int lo = si < 8 ? (s[si] & 15) : (s[si - 8] >> 4);
+    const int up = (s[8 + (si & 3)] >> (2 * (si >> 2))) & 3;
+    const float dl = fm_h2f(*(const uint16_t *) (b + 108)) * (float) ((lo | (up << 4)) - 32);
+    const uint32_t qw[4] = {q.x, q.y, q.z, q.w}, mw[4] = {m.x, m.y, m.z, m.w};
+    const int hb = 4 * h + k;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q2 = (qw[w] >> (8 * j + 2 * k)) & 3;
+            const int hi = (mw[w] >> (8 * j + hb)) & 1;
+            v[4 * w + j] = dl * (float) (q2 - (hi ? 0 : 4));
+        }
+    }
+}
+__device__ __forceinline__ float fm_dot16(const float (&v)[16], const float * x) {
+    const float4 * x4 = (const float4 *) x;
+    const float4 a0 = x4[0], a1 = x4[1], a2 = x4[2], a3 = x4[3];
+    return v[0] * a0.x + v[1] * a0.y + v[2] * a0.z + v[3] * a0.w + v[4] * a1.x + v[5] * a1.y + v[6] * a1.z +
+           v[7] * a1.w + v[8] * a2.x + v[9] * a2.y + v[10] * a2.z + v[11] * a2.w + v[12] * a3.x + v[13] * a3.y +
+           v[14] * a3.z + v[15] * a3.w;
+}
+// up: ROWS rows of slot k (wave k), the (row, segment) pairs dealt over the lanes; y[t][k][n_out] = clamped relu^2
+template <int ROWS>
+__global__ void __launch_bounds__(512) fm_up_q3k_kernel(const uint8_t * W, const uint8_t * const * table,
+                                                        uint64_t stride, int n_in, int n_out, const int32_t * ids,
+                                                        int k, const float * x, float * y) {
+    const int t = blockIdx.y, slot = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int32_t eid = ids[t * k + slot];
+    if (eid < 0) { return; }
+    const uint8_t * eb = table ? table[eid] : W + (uint64_t) eid * stride;
+    if (!eb) { return; }
+    const int r0 = blockIdx.x * ROWS;
+    const uint64_t rb = (uint64_t) (n_in >> 8) * 110;
+    const int S = n_in >> 4;
+    const uint8_t * base = eb + (uint64_t) r0 * rb;
+    const float * xx = x + (size_t) t * n_in;
+    float acc[ROWS];
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) { acc[q] = 0.0f; }
+    for (int it = lane; it < ROWS * S; it += 32) {
+        const int r = it / S, sg = it - r * S;
+        float v[16];
+        fm_q3k_16(base + (uint64_t) r * rb + (uint64_t) (sg >> 4) * 110, (sg & 15) * 16, v);
+        const float d = fm_dot16(v, xx + sg * 16);
+#pragma unroll
+        for (int q = 0; q < ROWS; ++q) { acc[q] += q == r ? d : 0.0f; }
+    }
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) {
+        const float o = fm_wsum(acc[q]);
+        if (lane == 0 && r0 + q < n_out) {
+            const float tv = 16.0f * tanhf(o / 16.0f);
+            const float rv = fmaxf(tv, 0.0f);
+            y[((size_t) t * k + slot) * n_out + r0 + q] = rv * rv;
+        }
+    }
+}
+// down: ROWS rows, wave k slot k; out[t][n_out] = sum over slots of wts * row . u (slots in order)
+template <int ROWS>
+__global__ void __launch_bounds__(512) fm_down_q4k_kernel(const uint8_t * W, const uint8_t * const * table,
+                                                          uint64_t stride, int n_in, int n_out, const int32_t * ids,
+                                                          const float * wts, int k, const float * u, float * out) {
+    __shared__ float part[16][ROWS];
+    const int t = blockIdx.y, slot = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = blockIdx.x * ROWS;
+    const int32_t eid = ids[t * k + slot];
+    const uint8_t * eb = eid < 0 ? nullptr : (table ? table[eid] : W + (uint64_t) eid * stride);
+    float acc[ROWS];
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) { acc[q] = 0.0f; }
+    if (eb) {
+        const uint64_t rb = (uint64_t) (n_in >> 8) * 144;
+        const int S = n_in >> 4;
+        const float * uu = u + ((size_t) t * k + slot) * n_in;
+        for (int sg = lane; sg < S; sg += 32) {
+#pragma unroll
+            for (int q = 0; q < ROWS; ++q) {
+                if (r0 + q < n_out) {
+                    float v[16];
+                    fm_q4k_16(eb + (uint64_t) (r0 + q) * rb + (uint64_t) (sg >> 4) * 144, (sg & 15) * 16, v);
+                    acc[q] += fm_dot16(v, uu + sg * 16);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) {
+        const float o = fm_wsum(acc[q]);
+        if (lane == 0) { part[slot][q] = eb ? wts[t * k + slot] * o : 0.0f; }
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < ROWS && r0 + (int) threadIdx.x < n_out) {
+        float s = 0.0f;
+        for (int j = 0; j < k; ++j) { s += part[j][threadIdx.x]; }
+        out[(size_t) t * n_out + r0 + threadIdx.x] = s;
+    }
+}
+// one-token GEMV, Q3_K (TYPE 0) / Q4_K (TYPE 1) rows: 8 waves a group, RPW rows a wave in turn, each lane owning
+// whole 16-value segments, x staged in group memory. Optionally the clamped relu^2 of the output.
+template <int TYPE, int RPW, bool RELU2>
+__global__ void __launch_bounds__(256) fm_gemv_k_kernel(const uint8_t * W, int n_in, int n_out, const float * x,
+                                                        float * y) {
+    extern __shared__ float fm_xs[];
+    for (int i = threadIdx.x * 4; i < n_in; i += 1024) { *(float4 *) (fm_xs + i) = *(const float4 *) (x + i); }
+    __syncthreads();
+    constexpr int BB = TYPE == 0 ? 110 : 144;
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    const uint64_t rb = (uint64_t) (n_in >> 8) * BB;
+    const int S = n_in >> 4;
+    for (int q = 0; q < RPW; ++q) {
+        const int r = (blockIdx.x * 8 + wv) * RPW + q;
+        if (r >= n_out) { return; }
+        float acc = 0.0f;
+        for (int sg = lane; sg < S; sg += 32) {
+            float v[16];
+            const uint8_t * b = W + (uint64_t) r * rb + (uint64_t) (sg >> 4) * BB;
+            if (TYPE == 0) { fm_q3k_16(b, (sg & 15) * 16, v); } else { fm_q4k_16(b, (sg & 15) * 16, v); }
+            acc += fm_dot16(v, fm_xs + sg * 16);
+        }
+        acc = fm_wsum(acc);
+        if (lane == 0) {
+            if (RELU2) {
+                const float tv = 16.0f * tanhf(acc / 16.0f);
+                const float rv = fmaxf(tv, 0.0f);
+                acc = rv * rv;
+            }
+            y[r] = acc;
+        }
+    }
+}
+#endif
+
 __global__ void moe_down_reduce_kernel(const float * __restrict__ slot_out, float * __restrict__ out, int n_out,
                                        int k, const int32_t * __restrict__ router_ids = nullptr,
                                        const uint8_t * const * __restrict__ owner_table = nullptr) {
@@ -24034,6 +24210,12 @@ class cuda_backend final : public backend {
     // ---- kernels (current device must be the workspace's device)
     static int grid_for(int n, int block) { return (n + block - 1) / block; }
 
+#if defined(MAYA_USE_HIP)
+    static bool fp32_gemv_on() {
+        static const bool on = env_flag("MAYA_NC_FP32_GEMV") != 0;
+        return on;
+    }
+#endif
     void launch_gemv(const DevMat & w, const float * x, float * y, int expert = -1, Workspace * ws = nullptr,
                      bool reuse_q = false, cudaStream_t st = 0, bool relu2 = false) {
         if (w.n_out <= 0 || w.n_in <= 0) { return; }
@@ -24157,7 +24339,27 @@ class cuda_backend final : public backend {
             if (n_in % 32) { throw error("MXFP4 matrix with n_in not a multiple of 32"); }
             gemv_mxfp4_kernel<<<blocks, 256, 0, st>>>(p, x, y, n_out, n_in);
             if (relu2) { clamped_relu2_kernel<<<grid_for(n_out, 256), 256, 0, st>>>(y, n_out, 16.0f); }
-        } else if (iq_gpu_is_iq_or_k(w.type) && ws != nullptr && (n_in % 256) == 0) {
+        }
+#if defined(MAYA_USE_HIP)
+        else if ((w.type == T_Q3_K || w.type == T_Q4_K) && fp32_gemv_on() && (n_in % 256) == 0 && n_in <= 16384) {
+            const size_t lds = (size_t) n_in * sizeof(float);
+            if (w.type == T_Q3_K) {
+                const dim3 g((unsigned) ((n_out + 7) / 8));
+                if (relu2) { fm_gemv_k_kernel<0, 1, true><<<g, 256, lds, st>>>(p, n_in, n_out, x, y); }
+                else       { fm_gemv_k_kernel<0, 1, false><<<g, 256, lds, st>>>(p, n_in, n_out, x, y); }
+            } else {
+                const dim3 g((unsigned) ((n_out + 15) / 16));
+                if (relu2) { fm_gemv_k_kernel<1, 2, true><<<g, 256, lds, st>>>(p, n_in, n_out, x, y); }
+                else       { fm_gemv_k_kernel<1, 2, false><<<g, 256, lds, st>>>(p, n_in, n_out, x, y); }
+            }
+            NCCK(cudaGetLastError());
+            if (ws != nullptr && !reuse_q) {  // later calls with reuse_q read the int8 x the dp4a path left
+                quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(x, n_in, ws->xq, ws->xd, n_in);
+                NCCK(cudaGetLastError());
+            }
+        }
+#endif
+        else if (iq_gpu_is_iq_or_k(w.type) && ws != nullptr && (n_in % 256) == 0) {
             if (!reuse_q) {
                 quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(x, n_in, ws->xq, ws->xd, n_in);
             }
@@ -25400,6 +25602,20 @@ class cuda_backend final : public backend {
             }
         } else
 #endif
+#if defined(MAYA_USE_HIP)
+        static const bool fp32_moe = env_flag("MAYA_NC_FP32_MOE") != 0;
+        if (fp32_moe && up_m.type == T_Q3_K && dn_m.type == T_Q4_K && T <= kVerifyWindow + 1 && k_ <= 16 &&
+            !skip_reduce && signal_flag == nullptr && (L_ % 256) == 0 && (Fx_ % 256) == 0 && (Fx_ % 2) == 0) {
+            fm_up_q3k_kernel<2><<<dim3((unsigned) (Fx_ / 2), (unsigned) T), dim3(32 * k_), 0, st>>>(
+                up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, ids_d, (int) k_, latent_d, w.exp_up);
+            NCCK(cudaGetLastError());
+            fm_down_q4k_kernel<2><<<dim3((unsigned) ((L_ + 1) / 2), (unsigned) T), dim3(32 * k_), 0, st>>>(
+                dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_, ids_d, wts_d, (int) k_, w.exp_up,
+                routed_out_d);
+            NCCK(cudaGetLastError());
+            return;
+        }
+#endif
         if (T >= group_min_t && (L_ % 256) == 0 && (Fx_ % 256) == 0 && n_exp_ <= 512) {
             const int n_pairs = T * (int) k_;
             const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
@@ -26581,6 +26797,21 @@ class cuda_backend final : public backend {
         }
 
         // Enqueue VRAM-resident experts on st BEFORE running CPU experts so both execute in parallel!
+#if defined(MAYA_USE_HIP)
+        static const bool ov_fp32_moe = env_flag("MAYA_NC_FP32_MOE") != 0;
+        if (!vram_t1_pre && n_gpu_u > 0 && ov_fp32_moe && l.up_table_d && l.dn_table_d &&
+            l.ffn_up_exps.type == T_Q3_K && l.ffn_down_exps.type == T_Q4_K && T <= kVerifyWindow + 1 && k_ <= 16 &&
+            (L_ % 256) == 0 && (Fx_ % 256) == 0) {
+            fm_up_q3k_kernel<2><<<dim3((unsigned) (Fx_ / 2), (unsigned) T), dim3(32 * k_), 0, st>>>(
+                l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride, (int) L_, (int) Fx_, w.ov_rids, (int) k_,
+                w.ov_latent, w.exp_up);
+            NCCK(cudaGetLastError());
+            fm_down_q4k_kernel<2><<<dim3((unsigned) ((L_ + 1) / 2), (unsigned) T), dim3(32 * k_), 0, st>>>(
+                l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride, (int) Fx_, (int) L_, w.ov_rids,
+                w.ov_rwts, (int) k_, w.exp_up, w.routed);
+            NCCK(cudaGetLastError());
+        } else
+#endif
         if (!vram_t1_pre && n_gpu_u > 0) {
             if (!l.up_table_d) {
                 NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
