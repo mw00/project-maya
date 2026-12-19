@@ -7,6 +7,9 @@
 // of metal/q4m_*.metal over the shared gpu/q4k_*.h), with the grids, work-group sizes and group-local bytes of
 // gpu/q4g_*.cu, so the schedule (q4_dev_forward.cpp) runs unchanged on an Apple GPU and a step has the bits of the
 // CUDA, HIP and SYCL canonical paths. The fallback kernels of q4_dev_fb run from the same bodies (gpu/q4k_fb.h).
+// Two fast bodies: the prompt GEMM on simdgroup_matrix (metal/q4m_gemm_fast.metal), dense and grouped, while the
+// schedule's prompt switch is on (set_prompt_fast: the fast paths, never --repeatable), as CUDA's tensor-core GEMM;
+// and the T = 1 Q8_0 GEMV of q4m_gemv1 under set_fast (below).
 //
 // Plain C++: the Metal objects stay behind q4m_ops_base::launch. The launchers read the host side of the body headers
 // (the q4a_check_* refusals, the grids and the group-local sizes); the host compiler needs a definition of every name
@@ -84,6 +87,10 @@ constexpr int q4m_draft_pick_nt     = 512;
 constexpr int q4m_draft_pick_p1_nt  = 512;
 constexpr int q4m_draft_pick_p1_nb  = 64;
 constexpr int q4m_draft_pick_p2_nt  = 256;
+constexpr int q4m_gemm_fast_nt      = 128;  // q4m_gemm_fast_* (metal/q4m_gemm_fast.metal): its tile
+constexpr int q4m_gemm_fast_bm      = 64;
+constexpr int q4m_gemm_fast_bn      = 32;
+constexpr int q4m_gemm_fast_bk      = 32;
 
 unsigned cdiv(int64_t n, int64_t d) {
     return (unsigned) ((n + d - 1) / d);
@@ -356,6 +363,21 @@ void q4m_gemm(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
     const q4m_access acc = acc_mm(a);  // (a grouped launch names nothing: its tiles' columns come from the device)
     o.launch(l, typed("q4m_gemm", a.w.type).c_str(), q4m_grid{ cdiv(a.w.n_out, 16), gy, 1u }, Q4_GEMM_NT, lds, a,
              &acc);
+}
+
+// The fast prompt GEMM (metal/q4m_gemm_fast.metal): the canonical GEMM's checks and shapes, one work-group of 128
+// threads per 64 rows x 32 columns (a grouped launch: two per tile of <= 64 columns), group-local memory for the
+// round's 64 x 32 weights and 32 x 32 activations (FP32; the epilogue reuses it for its 64 x 32 results)
+void q4m_gemm_fast(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
+    q4a_check_gemm(a, "gemm");
+    if (a.w.n_out == 0) {
+        return;
+    }
+    const unsigned gy  = a.tiles != nullptr ? (unsigned) (2 * a.n_tiles) : cdiv(a.T, q4m_gemm_fast_bn);
+    const size_t   lds = (size_t) (q4m_gemm_fast_bm + q4m_gemm_fast_bn) * q4m_gemm_fast_bk * sizeof(float);
+    const q4m_access acc = acc_mm(a);  // (a grouped launch names nothing, as in q4m_gemm)
+    o.launch(l, typed("q4m_gemm_fast", a.w.type).c_str(), q4m_grid{ cdiv(a.w.n_out, q4m_gemm_fast_bm), gy, 1u },
+             q4m_gemm_fast_nt, lds, a, &acc);
 }
 
 void q4m_quant_q8(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
@@ -783,20 +805,26 @@ class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfas
         });
     }
     void set_fast(bool on) override { fast_ = on; }
+    void set_prompt_fast(bool on) override { prompt_fast_ = on; }
     void reserve_fast(int dev, uint64_t floats) override {
         (void) dev;
         (void) floats;
     }
 
-    // a grouped launch (the prefill MoE's expert blocks, 4.7) and a prompt (T > 8, contiguous columns): the canonical
-    // GEMM (bit for bit the GEMV's column); shorter cuts and gathered columns: the GEMV, 8 columns a launch
+    // a grouped launch (the prefill MoE's expert blocks, 4.7) and a prompt (T > 8, contiguous columns): the fast GEMM
+    // (metal/q4m_gemm_fast.metal) while the schedule's prompt switch is on (never under --repeatable), else the
+    // canonical GEMM (bit for bit the GEMV's column). Shorter cuts and gathered columns: the GEMV, 8 columns a launch
     void mm(const q4_launch & l, const q4a_mm & a) override {
         if (a.T <= 0 || a.w.n_out == 0) {
             return;
         }
         run("mm", [&] {
             if (a.tiles != nullptr || (a.T > 8 && a.cols == nullptr)) {
-                q4m_gemm(*this, l, a);
+                if (prompt_fast_) {
+                    q4m_gemm_fast(*this, l, a);
+                } else {
+                    q4m_gemm(*this, l, a);
+                }
                 return;
             }
             for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
@@ -880,8 +908,9 @@ class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfas
                         ")");
     }
 
-    bool fast_ = false;  // the schedule's fast-path switch (of the families here only the T = 1 Q8_0 GEMV has a fast
-                         // kernel: q4m_gemv1)
+    bool fast_        = false;  // the schedule's decode fast-path switch (of the families here only the T = 1 Q8_0
+                                // GEMV has a fast kernel: q4m_gemv1)
+    bool prompt_fast_ = false;  // the prompt switch (set_prompt_fast): the fast GEMM for T > 8 and grouped launches
 };
 
 }  // namespace

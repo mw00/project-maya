@@ -1428,8 +1428,12 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
 - The launchers (`metal/q4m_launch.h`, `metal/q4m_backend.cpp`): plain C++ over `q4m_ops_base::launch`, with the
   grids, work-group sizes and group-local bytes of the CUDA launchers; they read the host side of the body headers
   through the emulation's definitions of the device names. FITQ and its 8-bit group-128 repack have no Metal kernels
-  (a FITQ model is refused before the upload); the backend runs the canonical bodies, apart from the fast T = 1 Q8_0
-  GEMV below.
+  (a FITQ model is refused before the upload). Every family runs its canonical body, with two fast bodies: the T = 1
+  Q8_0 GEMV below, and the prompt GEMM (`metal/q4m_gemm_fast.metal`, dense and grouped, T > 8) on `simdgroup_matrix`,
+  ggml-metal's `kernel_mul_mm` tile (64 rows x 32 columns, K in rounds of 32, four SIMD-groups of 32 x 16) with
+  weights decoded by `q4d<TYPE>` and activations kept in FP32 in group-local memory, so only the order of summation
+  differs from the canonical GEMM (N(1e-5)). It runs while the schedule's prompt switch is on (`set_prompt_fast`,
+  never `--repeatable`).
 - 32 KiB of group-local memory (CUDA's launches assume 48): the canonical GEMM's x tile drops its pad
   (`Q4K_GEMM_PAD` 0: exactly 32 KiB for 16 columns of 512 values), and `gdn_wy` runs the scan (the WY form's
   matrices take 34 KiB). Each keeps the bits.
@@ -1582,7 +1586,9 @@ context), `test_mm_metal` (every decoder, GEMV and GEMM of `Q4_WTYPES` bit for b
 the fast one within its bar and the same bits twice), and
 `test_<family>_metal` for attn, decode, elem, gdn, gemm, gemv, hc, head, moe, norm, ple, qsa and selftest: the shared
 test sources with their host side built as the emulation and their kernels launched on the GPU through
-`tests/qwen4moe/metal/q4t_metal.h`. Without such a GPU every one of them exits 77 (skipped).
+`tests/qwen4moe/metal/q4t_metal.h`. `test_gemm_fast_metal` holds the fast prompt GEMM to N(1e-5) of the canonical one
+(every type, the epilogues, the grouped launch) and, with `Q4_GEMM_BENCH=1`, times both at the model's shapes. Without
+such a GPU every one of them exits 77 (skipped).
 
 ## 8. Work breakdown
 
