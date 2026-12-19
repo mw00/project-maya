@@ -27207,6 +27207,34 @@ class cuda_backend final : public backend {
     uint64_t exp_swaps_ = 0;
     std::vector<uint32_t> h_exp_counts_tmp_;
     std::vector<void *> host_pinned_allocs_;
+    // (see load_h2d in the load) one expert from the file mapping to a device while serving, through pinned memory
+    // of the engine's: the HIP runtime's pins on a mapping stay, and here they would add up with every swap.
+    uint8_t * map_stage_h_   = nullptr;
+    size_t    map_stage_cap_ = 0;
+    int       map_stage_on_  = -1;
+    void map_h2d(void * dst, const uint8_t * src, size_t n) {
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+        if (map_stage_on_ < 0) { map_stage_on_ = (env_flag("MAYA_NC_LOAD_STAGE") != 0) ? 1 : 0; }
+        if (map_stage_on_ == 1 && n > map_stage_cap_) {
+            const size_t cap = (n + (8ull << 20) - 1) & ~((8ull << 20) - 1);
+            uint8_t * h = nullptr;
+            if (cudaMallocHost(reinterpret_cast<void **>(&h), cap) == cudaSuccess && h) {
+                host_pinned_allocs_.push_back(h);   // (an outgrown one is freed with the rest)
+                map_stage_h_   = h;
+                map_stage_cap_ = cap;
+            } else {
+                (void) cudaGetLastError();
+                map_stage_on_ = 0;
+            }
+        }
+        if (map_stage_on_ == 1 && map_stage_h_ && n <= map_stage_cap_) {
+            std::memcpy(map_stage_h_, src, n);
+            NCCK(cudaMemcpy(dst, map_stage_h_, n, cudaMemcpyHostToDevice));
+            return;
+        }
+#endif
+        NCCK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice));
+    }
     std::vector<void *> plain_ram_allocs_;
     std::vector<int32_t> h_rids_;
 #if defined(MAYA_USE_HIP)
@@ -27677,20 +27705,20 @@ class cuda_backend final : public backend {
                 if (!lead_up_slot || !lead_dn_slot || !helper_up_slot || !helper_dn_slot) { break; }
 
                 cudaSetDevice(devs_[(size_t) l.di].runtime);
-                NCCK(cudaMemcpy(const_cast<uint8_t *>(lead_up_slot),
-                                l.h_up_src + (size_t) hot_e * l.up_stride, l.up_stride, cudaMemcpyHostToDevice));
-                NCCK(cudaMemcpy(const_cast<uint8_t *>(lead_dn_slot),
-                                l.h_dn_src + (size_t) hot_e * l.dn_stride, l.dn_stride, cudaMemcpyHostToDevice));
+                map_h2d(const_cast<uint8_t *>(lead_up_slot),
+                                l.h_up_src + (size_t) hot_e * l.up_stride, l.up_stride);
+                map_h2d(const_cast<uint8_t *>(lead_dn_slot),
+                                l.h_dn_src + (size_t) hot_e * l.dn_stride, l.dn_stride);
 
                 if (l.helper_up_direct && l.helper_dn_direct) {
                     l.helper_up_ptrs_h[cold_e] = l.helper_up_direct + (size_t) cold_e * l.up_stride;
                     l.helper_dn_ptrs_h[cold_e] = l.helper_dn_direct + (size_t) cold_e * l.dn_stride;
                 } else {
                     cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                    NCCK(cudaMemcpy(const_cast<uint8_t *>(helper_up_slot),
-                                    l.h_up_src + (size_t) cold_e * l.up_stride, l.up_stride, cudaMemcpyHostToDevice));
-                    NCCK(cudaMemcpy(const_cast<uint8_t *>(helper_dn_slot),
-                                    l.h_dn_src + (size_t) cold_e * l.dn_stride, l.dn_stride, cudaMemcpyHostToDevice));
+                    map_h2d(const_cast<uint8_t *>(helper_up_slot),
+                                    l.h_up_src + (size_t) cold_e * l.up_stride, l.up_stride);
+                    map_h2d(const_cast<uint8_t *>(helper_dn_slot),
+                                    l.h_dn_src + (size_t) cold_e * l.dn_stride, l.dn_stride);
                     l.helper_up_ptrs_h[cold_e] = helper_up_slot;
                     l.helper_dn_ptrs_h[cold_e] = helper_dn_slot;
                 }
