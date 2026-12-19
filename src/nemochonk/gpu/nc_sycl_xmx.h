@@ -32,6 +32,16 @@ struct Bf16MultiDesc {
     int cum_out[7] = {0, 0, 0, 0, 0, 0, 0};
 };
 
+struct Q8MultiDesc {
+    int n_mats = 0;
+    const int32_t * Wq[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const uint16_t * Wd[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    float * y[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int n_out[6] = {0, 0, 0, 0, 0, 0};
+    int y_stride[6] = {0, 0, 0, 0, 0, 0};
+    int cum_out[7] = {0, 0, 0, 0, 0, 0, 0};
+};
+
 // Returns true when q's device supports Xe2 SG=16 FP16/BF16 XMX joint_matrix (bmg_g21 / lnl_m / pvc)
 // AND NC_SYCL_XMX was enabled at compile time.
 bool xmx_moe_supported(sycl::queue & q);
@@ -61,6 +71,19 @@ void launch_fp32_gemv_bf16(sycl::queue & q,
 // Requirements: (n_in % 8) == 0, 1 <= T <= 8, all n_out[m] even when T == 1.
 void launch_fp32_gemv_bf16_multi(sycl::queue & q,
                                  const Bf16MultiDesc & desc, const float * x, int x_stride,
+                                 int n_in, int T);
+
+// Native SG=16 coalesced int4 packed Q8_0 decode/MTP GEMV/GEMM (T = 1..8).
+// Requirements: (n_in % 32) == 0, 1 <= T <= 8.
+void launch_fp32_gemv_q8_0(sycl::queue & q,
+                           const int32_t * Wq, const uint16_t * Wd,
+                           const float * x, int x_stride,
+                           float * y, int y_stride, int n_out, int n_in, int T, bool relu2);
+
+// Native SG=16 coalesced int4 fused multi-projection Q8_0 decode/MTP GEMV/GEMM (T = 1..8, up to 6 mats).
+// Requirements: (n_in % 32) == 0, 1 <= T <= 8, all n_out[m] even when T == 1.
+void launch_fp32_gemv_q8_0_multi(sycl::queue & q,
+                                 const Q8MultiDesc & desc, const float * x, int x_stride,
                                  int n_in, int T);
 
 // Wave-grouped fused MXFP4 -> FP16 XMX MoE UP:

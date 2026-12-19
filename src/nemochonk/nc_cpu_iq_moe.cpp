@@ -2004,16 +2004,21 @@ double bench_q8k_ops(const IqCpuOps & ops) {
     alignas(64) float y[N];
     const uint8_t * ap[1] = {reinterpret_cast<const uint8_t *>(xq)};
     float * yp[1] = {y};
-    // Warmup
+    // Warmup + best-of-3 to reject single-core OS scheduling jitter
     ops.rows_q8k(T_IQ3_S, W, (size_t) NB * 110u, K, 0, N, ap, 1, yp, false);
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int it = 0; it < 16; ++it) {
-        ops.rows_q8k(T_IQ3_S, W, (size_t) NB * 110u, K, 0, N, ap, 1, yp, false);
+    double best_us = 1e30;
+    for (int rep = 0; rep < 3; ++rep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 16; ++it) {
+            ops.rows_q8k(T_IQ3_S, W, (size_t) NB * 110u, K, 0, N, ap, 1, yp, false);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        if (us < best_us) { best_us = us; }
     }
-    const auto t1 = std::chrono::steady_clock::now();
     volatile float sink = y[0];
     (void) sink;
-    return std::chrono::duration<double, std::micro>(t1 - t0).count();
+    return best_us;
 }
 
 IqCpuOps resolve_iq_ops() {
@@ -2073,26 +2078,19 @@ IqCpuOps resolve_iq_ops() {
 #endif
     }
 
-    // Auto-select empirically fastest tier (<2 ms)
-    IqCpuOps best = ops_avx2_blend;
-    double best_us = bench_q8k_ops(ops_avx2_blend);
-    auto try_tier = [&](const IqCpuOps & cand) {
-        const double us = bench_q8k_ops(cand);
-        if (us < best_us) { best_us = us; best = cand; }
-    };
-    try_tier(ops_avx2_gather);
-#if defined(NC_IQ_AVXVNNI)
-    if (f.avxvnni) {
-        try_tier(ops_vnni_blend);
-        try_tier(ops_vnni_gather);
-    }
-#endif
+    // Deterministic ISA selection: always use the highest supported dot-product ISA (AVX-512 VBMI+VNNI > AVX-VNNI > AVX2),
+    // benchmarking only blend vs gather within that ISA so startup scheduling jitter never downgrades VNNI to AVX2.
 #if defined(NC_IQ_HAS_AVX512)
     if (f.avx512_z && iq_tabs().ok_3s && iq_tabs().ok_3x) {
-        try_tier(ops_z512);
+        return ops_z512;
     }
 #endif
-    return best;
+#if defined(NC_IQ_AVXVNNI)
+    if (f.avxvnni) {
+        return (bench_q8k_ops(ops_vnni_gather) <= bench_q8k_ops(ops_vnni_blend)) ? ops_vnni_gather : ops_vnni_blend;
+    }
+#endif
+    return (bench_q8k_ops(ops_avx2_gather) <= bench_q8k_ops(ops_avx2_blend)) ? ops_avx2_gather : ops_avx2_blend;
 #else
     return make_scalar_ops();
 #endif

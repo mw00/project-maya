@@ -1096,7 +1096,7 @@ void q4_expert_tiers::note_picks(int il, const int32_t * sel, int64_t n) {
         const size_t x = x0 + (size_t) sel[s];
         ++counts_[x];
         heat_[x] += 1.0f;
-        ++picks_[tier_[x] == q4w_tier::vram ? 0 : 1];
+        ++picks_[(int) tier_[x]];
         if (!moved_.empty() && moved_[x] != 0) {
             gain_ += (moved_[x] & 1) ? 1 : -1;
         }
@@ -1118,7 +1118,7 @@ void q4_expert_tiers::note_counts(int il, const int32_t * per_expert, int64_t n_
         const size_t x = x0 + (size_t) e;
         counts_[x] += (uint64_t) per_expert[e];
         heat_[x] += (float) per_expert[e];
-        picks_[tier_[x] == q4w_tier::vram ? 0 : 1] += (uint64_t) per_expert[e];
+        picks_[(int) tier_[x]] += (uint64_t) per_expert[e];
         if (!moved_.empty() && moved_[x] != 0) {
             gain_ += (moved_[x] & 1) ? per_expert[e] : -per_expert[e];
         }
@@ -1882,7 +1882,9 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
             throw error("q4_expert_tiers: expert " + std::to_string(sel[s]) + " is out of range");
         }
         if (count_picks) {
-            ++counts_[x0 + (size_t) sel[s]];
+            const size_t x = x0 + (size_t) sel[s];
+            ++counts_[x];
+            ++picks_[(int) tier_[x]];
         }
     }
     if (ring_slots_ == 0 || layer_tabs_[(size_t) il].empty()) {
@@ -1914,6 +1916,9 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
             slot_used_[(size_t) w] = calls_;
         } else if (std::find(miss.begin(), miss.end(), sel[s]) == miss.end()) {
             miss.push_back(sel[s]);
+            if (is_file) {
+                ++file_reads_;
+            }
         } else if (is_file) {
             --lookups_;
         }

@@ -215,10 +215,37 @@ template <int BM, int BN, int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_i8g12
     q4k_i8g128_imma_gemm<BM, BN, NT>(q4_item(), lds, a);
 }
 
-template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_i8g128_imma_hc_mix4_entry(const q4a_i8g128_imma_hc_mix4 a) {
+template <int NT, bool FAST_ACT = false>
+__global__ void Q4_LAUNCH_BOUNDS(NT, 2) q4k_i8g128_imma_hc_mix4_entry(const q4a_i8g128_imma_hc_mix4 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_i8g128_imma_hc_mix4<NT>(q4_item(), lds, a);
+    q4k_i8g128_imma_hc_mix4<NT, FAST_ACT>(q4_item(), lds, a);
 }
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+template <bool HAS_M1, bool FAST_ACT = false>
+__global__ void Q4_LAUNCH_BOUNDS(512, 1) q4k_i8g128_imma_dual_m256_entry(const q4a_i8g128_imma_dual a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_i8g128_imma_dual_m256<HAS_M1, FAST_ACT>(q4_item(), lds, a);
+}
+
+template <bool HAS_M1, bool FAST_ACT = false>
+__global__ void Q4_LAUNCH_BOUNDS(256, 2) q4k_i8g128_imma_dual_m128_entry(const q4a_i8g128_imma_dual a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_i8g128_imma_dual_m128<HAS_M1, FAST_ACT>(q4_item(), lds, a);
+}
+
+template <bool FAST_ACT = true>
+__global__ void Q4_LAUNCH_BOUNDS(512, 1)
+    q4k_i8g128_imma_gu_swiglu_q_entry(const q4a_i8g128_imma_dual a, uint8_t * yq_out, uint64_t yq_rb) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_i8g128_imma_gu_swiglu_q<FAST_ACT>(q4_item(), lds, a, yq_out, yq_rb);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(128, 4) q4k_i8g128_imma_dual_m32_entry(const q4a_i8g128_imma_dual a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_i8g128_imma_dual_m32(q4_item(), lds, a);
+}
+#endif
 #endif
 
 template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q8_0_entry(const q4a_mm a) {
@@ -1604,7 +1631,13 @@ bool q4g_i8g128_imma_hw_capable() {
                                      Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
         (void) Q4G(FuncSetAttribute)((const void *) &q4k_i8g128_imma_gemm_entry<64, 128, 256>,
                                      Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-        (void) Q4G(FuncSetAttribute)((const void *) &q4k_i8g128_imma_hc_mix4_entry<256>,
+        (void) Q4G(FuncSetAttribute)((const void *) &q4k_i8g128_imma_hc_mix4_entry<256, false>,
+                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+        (void) Q4G(FuncSetAttribute)((const void *) &q4k_i8g128_imma_hc_mix4_entry<256, true>,
+                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+        (void) Q4G(FuncSetAttribute)((const void *) &q4k_i8g128_imma_dual_m128_entry<true, false>,
+                                     Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+        (void) Q4G(FuncSetAttribute)((const void *) &q4k_i8g128_imma_dual_m128_entry<true, true>,
                                      Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
     }
     return ok;
@@ -1640,12 +1673,17 @@ bool q4g_i8_imma_launch_gemm_raw(q4g_stream_t s, int32_t bm, int32_t bn, const q
     return Q4G(GetLastError)() == Q4G(Success);
 }
 
-bool q4g_i8_imma_launch_mix4_raw(q4g_stream_t s, const q4a_i8g128_imma_hc_mix4 & ma) {
+bool q4g_i8_imma_launch_mix4_raw(q4g_stream_t s, const q4a_i8g128_imma_hc_mix4 & ma, bool fast_act = false) {
     q4g_i8g128_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
     const dim3   grid((unsigned) ((ma.mix.n_embd + 31) / 32), (unsigned) ((ma.mix.T + 63) / 64), 1u);
     const size_t lds = q4k_i8g128_imma_hc_mix4_lds();
-    auto *       k   = &q4k_i8g128_imma_hc_mix4_entry<256>;
-    Q4_LAUNCH(k, grid, dim3(256u), lds, s, ma);
+    if (fast_act) {
+        auto * k = &q4k_i8g128_imma_hc_mix4_entry<256, true>;
+        Q4_LAUNCH(k, grid, dim3(256u), lds, s, ma);
+    } else {
+        auto * k = &q4k_i8g128_imma_hc_mix4_entry<256, false>;
+        Q4_LAUNCH(k, grid, dim3(256u), lds, s, ma);
+    }
     return Q4G(GetLastError)() == Q4G(Success);
 }
 
@@ -1831,7 +1869,8 @@ bool q4g_i8g128_imma_mm_supported(q4g_stream_t s, const q4a_mm & a, const q4_gpu
 #endif
 }
 
-void q4g_i8g128_imma_mm(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, const q4_gpu_caps * caps) {
+void q4g_i8g128_imma_mm(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, const q4_gpu_caps * caps,
+                        bool fast_act) {
 #if Q4K_I8G128_IMMA_HOST_ENABLED
     if (a.w.type != q4::T_I8G128 || a.w.data == nullptr || a.y == nullptr || a.w.n_in <= 0 || (a.w.n_in % 128) != 0 ||
         a.w.n_out <= 0 || a.T <= 0 || a.w.row_bytes < q4_i8g128_row_bytes(a.w.n_in) ||
@@ -1852,6 +1891,32 @@ void q4g_i8g128_imma_mm(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, co
             return;
         }
     }
+    if (caps != nullptr && caps->has_sm80_mma && a.w.n_out >= 256 && a.T >= 64) {
+        const int     eff_cu = caps->n_cu > 0 ? caps->n_cu : q4k_i8_imma_default_cu;
+        const size_t  avail  = caps->smem_per_block > 0u ? caps->smem_per_block : 49152u;
+        const size_t  lds256 = q4k_i8g128_imma_dual_m256_lds(false);
+        const int32_t n_m    = (a.w.n_out + 255) / 256;
+        const int32_t n_n    = (a.T + 63) / 64;
+        if (lds256 <= avail && (int64_t) n_m * (int64_t) n_n >= eff_cu) {
+            q4g_i8g128_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
+            q4a_i8g128_imma_dual da{};
+            da.m0    = a;
+            da.xq    = xq;
+            da.xq_rb = q4_i8g128_row_bytes(a.w.n_in);
+            da.gm = q4k_i8g128_imma_plan_swizzle(a.w.n_in, 256, caps);
+            if (fast_act) {
+                auto * k = &q4k_i8g128_imma_dual_m256_entry<false, true>;
+                Q4_LAUNCH(k, dim3((unsigned) (n_m * n_n), 1u, 1u), dim3(512u), lds256, s, da);
+            } else {
+                auto * k = &q4k_i8g128_imma_dual_m256_entry<false, false>;
+                Q4_LAUNCH(k, dim3((unsigned) (n_m * n_n), 1u, 1u), dim3(512u), lds256, s, da);
+            }
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+    }
+#    else
+    (void) fast_act;
 #    endif
     const q4k_i8_imma_tile tile = q4k_i8g128_imma_plan_tile(a.w.n_out, a.T, caps);
     q4a_i8g128_imma_gemm   ga{};
@@ -1867,7 +1932,134 @@ void q4g_i8g128_imma_mm(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, co
     (void) a;
     (void) xq;
     (void) caps;
+    (void) fast_act;
     throw q4::error("q4g_i8g128_imma_mm: not enabled on this target");
+#endif
+}
+
+bool q4g_i8g128_imma_mm_pair(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, const uint8_t * xq,
+                             const q4_gpu_caps * caps, bool fast_act) {
+#if Q4K_I8G128_IMMA_HOST_ENABLED && defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (caps == nullptr || !caps->has_sm80_mma || q4g_i8g128_p4_capable(caps) || xq == nullptr ||
+        ((uintptr_t) xq & 15u) != 0u || a0.T != a1.T || a0.w.n_in != a1.w.n_in || a0.T <= 0) {
+        return false;
+    }
+    const size_t avail  = caps->smem_per_block > 0u ? caps->smem_per_block : 49152u;
+    const int    eff_cu = caps->n_cu > 0 ? caps->n_cu : q4k_i8_imma_default_cu;
+    if (a0.w.n_out > 0 && a0.w.n_out <= 256 && a1.w.n_out > 0 && a1.w.n_out <= 16) {
+        const int32_t n_n    = (a0.T + 63) / 64;
+        const size_t  lds128 = q4k_i8g128_imma_dual_m128_lds(true);
+        if ((a0.w.n_out <= 128 || n_n < eff_cu) && lds128 <= avail) {
+            q4g_i8g128_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
+            const int32_t        n_m = (a0.w.n_out + 127) / 128;
+            q4a_i8g128_imma_dual da{};
+            da.m0             = a0;
+            da.m1             = a1;
+            da.xq             = xq;
+            da.xq_rb          = q4_i8g128_row_bytes(a0.w.n_in);
+            da.gm             = n_m >= 2 ? 2 : 1;
+            const unsigned gx = (unsigned) (n_m * n_n);
+            if (fast_act) {
+                auto * k = &q4k_i8g128_imma_dual_m128_entry<true, true>;
+                Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3(256u), lds128, s, da);
+            } else {
+                auto * k = &q4k_i8g128_imma_dual_m128_entry<true, false>;
+                Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3(256u), lds128, s, da);
+            }
+            Q4G_CHECK(Q4G(GetLastError)());
+            return true;
+        }
+        const size_t lds = q4k_i8g128_imma_dual_m256_lds(true);
+        if (lds <= avail) {
+            q4g_i8g128_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
+            q4a_i8g128_imma_dual da{};
+            da.m0             = a0;
+            da.m1             = a1;
+            da.xq             = xq;
+            da.xq_rb          = q4_i8g128_row_bytes(a0.w.n_in);
+            da.gm             = 1;
+            const unsigned gx = (unsigned) n_n;
+            if (fast_act) {
+                auto * k = &q4k_i8g128_imma_dual_m256_entry<true, true>;
+                Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3(512u), lds, s, da);
+            } else {
+                auto * k = &q4k_i8g128_imma_dual_m256_entry<true, false>;
+                Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3(512u), lds, s, da);
+            }
+            Q4G_CHECK(Q4G(GetLastError)());
+            return true;
+        }
+    }
+    if (a0.w.n_out > 0 && a0.w.n_out <= 32 && a1.w.n_out > 0 && a1.w.n_out <= 32) {
+        const size_t lds = q4k_i8g128_imma_dual_m32_lds();
+        if (lds <= avail) {
+            q4g_i8g128_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
+            q4a_i8g128_imma_dual da{};
+            da.m0             = a0;
+            da.m1             = a1;
+            da.xq             = xq;
+            da.xq_rb          = q4_i8g128_row_bytes(a0.w.n_in);
+            const unsigned gx = (unsigned) ((a0.T + 31) / 32);
+            auto *         k  = &q4k_i8g128_imma_dual_m32_entry;
+            Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3(128u), lds, s, da);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return true;
+        }
+    }
+    return false;
+#else
+    (void) s;
+    (void) a0;
+    (void) a1;
+    (void) xq;
+    (void) caps;
+    (void) fast_act;
+    return false;
+#endif
+}
+
+bool q4g_i8g128_imma_gu_swiglu_q(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, const uint8_t * xq,
+                                 uint8_t * yq_out, const q4_gpu_caps * caps, bool fast_act) {
+#if Q4K_I8G128_IMMA_HOST_ENABLED && defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (caps == nullptr || !caps->has_sm80_mma || q4g_i8g128_p4_capable(caps) || xq == nullptr || yq_out == nullptr ||
+        ((uintptr_t) xq & 15u) != 0u || ((uintptr_t) yq_out & 15u) != 0u || gate.T != up.T ||
+        gate.w.n_in != up.w.n_in || gate.w.n_out != up.w.n_out || gate.T <= 0 || gate.w.n_out <= 0 ||
+        (gate.w.n_out & 127) != 0 || (gate.w.n_in & 127) != 0 || gate.epi != q4_epi_none || up.epi != q4_epi_none) {
+        return false;
+    }
+    const size_t avail = caps->smem_per_block > 0u ? caps->smem_per_block : 49152u;
+    const size_t lds   = q4k_i8g128_imma_gu_swiglu_q_lds();
+    if (lds > avail) {
+        return false;
+    }
+    q4g_i8g128_imma_launch_counter().fetch_add(1, std::memory_order_relaxed);
+    q4a_i8g128_imma_dual da{};
+    da.m0               = gate;
+    da.m1               = up;
+    da.xq               = xq;
+    da.xq_rb            = q4_i8g128_row_bytes(gate.w.n_in);
+    da.gm               = q4k_i8g128_imma_plan_swizzle(gate.w.n_in, 256, caps);
+    const uint64_t yq_rb = q4_i8g128_row_bytes(gate.w.n_out);
+    const int32_t  n_m   = gate.w.n_out >> 7;
+    const int32_t  n_n   = (gate.T + 63) / 64;
+    if (fast_act) {
+        auto * k = &q4k_i8g128_imma_gu_swiglu_q_entry<true>;
+        Q4_LAUNCH(k, dim3((unsigned) (n_m * n_n), 1u, 1u), dim3(512u), lds, s, da, yq_out, yq_rb);
+    } else {
+        auto * k = &q4k_i8g128_imma_gu_swiglu_q_entry<false>;
+        Q4_LAUNCH(k, dim3((unsigned) (n_m * n_n), 1u, 1u), dim3(512u), lds, s, da, yq_out, yq_rb);
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+    return true;
+#else
+    (void) s;
+    (void) gate;
+    (void) up;
+    (void) xq;
+    (void) yq_out;
+    (void) caps;
+    (void) fast_act;
+    return false;
 #endif
 }
 
@@ -1895,7 +2087,9 @@ bool q4g_i8g128_imma_hc_mix4_supported(q4g_stream_t s, const q4a_hc_mix & a, con
 #endif
 }
 
-void q4g_i8g128_imma_hc_mix4(q4g_stream_t s, const q4a_hc_mix & a, const uint8_t * xq, const q4_gpu_caps * caps) {
+void q4g_i8g128_imma_hc_mix4(q4g_stream_t s, const q4a_hc_mix & a, const uint8_t * xq, const q4_gpu_caps * caps,
+                             const float * res, const float * nw, const float * rstd, int32_t ldr, int32_t w_groups,
+                             bool fast_act, int32_t res_fmt) {
 #if Q4K_I8G128_IMMA_HOST_ENABLED
     if (xq == nullptr || ((uintptr_t) xq & 15u) != 0u) {
         throw q4::error("q4g_i8g128_imma_hc_mix4: unaligned or null xq");
@@ -1910,13 +2104,21 @@ void q4g_i8g128_imma_hc_mix4(q4g_stream_t s, const q4a_hc_mix & a, const uint8_t
             return;
         }
     }
-#    endif
+#    else
     (void) caps;
+#    endif
     q4a_i8g128_imma_hc_mix4 ma{};
-    ma.mix   = a;
-    ma.xq    = xq;
-    ma.xq_rb = q4_i8g128_row_bytes(a.w_up.n_in);
-    if (!q4g_i8_imma_launch_mix4_raw(s, ma)) {
+    ma.mix      = a;
+    ma.xq       = xq;
+    ma.xq_rb    = q4_i8g128_row_bytes(a.w_up.n_in);
+    ma.res      = res;
+    ma.nw       = nw;
+    ma.rstd     = rstd;
+    ma.ldr      = ldr;
+    ma.w_groups = w_groups;
+    ma.gm       = 1;
+    ma.res_fmt  = res_fmt;
+    if (!q4g_i8_imma_launch_mix4_raw(s, ma, fast_act)) {
         Q4G_CHECK(Q4G(GetLastError)());
     }
 #else
@@ -1924,6 +2126,13 @@ void q4g_i8g128_imma_hc_mix4(q4g_stream_t s, const q4a_hc_mix & a, const uint8_t
     (void) a;
     (void) xq;
     (void) caps;
+    (void) res;
+    (void) nw;
+    (void) rstd;
+    (void) ldr;
+    (void) w_groups;
+    (void) fast_act;
+    (void) res_fmt;
     throw q4::error("q4g_i8g128_imma_hc_mix4: not enabled on this target");
 #endif
 }
@@ -2094,6 +2303,17 @@ void q4g_dec_mm_check() {
     q4g_check_kernel(&q4k_dec_q5k_hw16_entry<128, 4, 1>, 128, "q4k_dec_q5k_hw16<128, 4, 1>");
     q4g_check_kernel(&q4k_dec_q5k_multi_hw16_entry<64, 1, 1>, 64, "q4k_dec_q5k_multi_hw16<64, 1, 1>");
     q4g_check_kernel(&q4k_dec_q5k_multi_hw16_entry<128, 2, 1>, 128, "q4k_dec_q5k_multi_hw16<128, 2, 1>");
+#if Q4K_I8G128_IMMA_HOST_ENABLED && !defined(Q4_GPU_EMU)
+    q4g_check_kernel(&q4k_i8g128_imma_dual_m256_entry<false, false>, 512, "q4k_i8g128_imma_dual_m256<false,false>");
+    q4g_check_kernel(&q4k_i8g128_imma_dual_m256_entry<false, true>, 512, "q4k_i8g128_imma_dual_m256<false,true>");
+    q4g_check_kernel(&q4k_i8g128_imma_dual_m256_entry<true, false>, 512, "q4k_i8g128_imma_dual_m256<true,false>");
+    q4g_check_kernel(&q4k_i8g128_imma_dual_m256_entry<true, true>, 512, "q4k_i8g128_imma_dual_m256<true,true>");
+    q4g_check_kernel(&q4k_i8g128_imma_dual_m128_entry<true, false>, 256, "q4k_i8g128_imma_dual_m128<true,false>");
+    q4g_check_kernel(&q4k_i8g128_imma_dual_m128_entry<true, true>, 256, "q4k_i8g128_imma_dual_m128<true,true>");
+    q4g_check_kernel(&q4k_i8g128_imma_gu_swiglu_q_entry<true>, 512, "q4k_i8g128_imma_gu_swiglu_q<true>");
+    q4g_check_kernel(&q4k_i8g128_imma_gu_swiglu_q_entry<false>, 512, "q4k_i8g128_imma_gu_swiglu_q<false>");
+    q4g_check_kernel(&q4k_i8g128_imma_dual_m32_entry, 128, "q4k_i8g128_imma_dual_m32");
+#endif
     q4g_check_kernel(&q4k_dec_q5k_multi_hw16_entry<128, 4, 1>, 128, "q4k_dec_q5k_multi_hw16<128, 4, 1>");
 #endif
 #if Q4K_I8G128_IMMA_HOST_ENABLED
@@ -2101,7 +2321,8 @@ void q4g_dec_mm_check() {
         q4g_check_kernel(&q4k_i8g128_imma_gemm_entry<128, 64, 256>, 256, "q4k_i8g128_imma_gemm<128, 64, 256>");
         q4g_check_kernel(&q4k_i8g128_imma_gemm_entry<64, 128, 256>, 256, "q4k_i8g128_imma_gemm<64, 128, 256>");
         q4g_check_kernel(&q4k_i8g128_imma_gemm_entry<32, 64, 128>, 128, "q4k_i8g128_imma_gemm<32, 64, 128>");
-        q4g_check_kernel(&q4k_i8g128_imma_hc_mix4_entry<256>, 256, "q4k_i8g128_imma_hc_mix4<256>");
+        q4g_check_kernel(&q4k_i8g128_imma_hc_mix4_entry<256, false>, 256, "q4k_i8g128_imma_hc_mix4<256,false>");
+        q4g_check_kernel(&q4k_i8g128_imma_hc_mix4_entry<256, true>, 256, "q4k_i8g128_imma_hc_mix4<256,true>");
     }
 #endif
 }

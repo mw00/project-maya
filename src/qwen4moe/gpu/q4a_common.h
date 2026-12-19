@@ -34,6 +34,7 @@ struct q4a_state {           // one layer's part of the per-sequence block (3.7)
     uint64_t  slot_bytes = 0;
     uint64_t  off        = 0;        // this layer's part in a slot: GDN conv window then state, PLE history,
     uint8_t * win        = nullptr;  // optional verify-window snapshots [T-1][slot_bytes] (nullptr outside window)
+    uint8_t * snap_prev  = nullptr;  // optional single restore-point snapshot at token T-2 (after T-1 tokens)
 };                                   // QSA unfinished pool, last_h (offsets from q4_plan_state)
 
 struct q4a_kv {              // one attention layer's view of the KV pages (3.6)
@@ -106,6 +107,10 @@ Q4A_HD uint8_t * q4a_state_at(const q4a_state & st, int32_t slot) {
 
 Q4A_HD uint8_t * q4a_state_win_at(const q4a_state & st, int32_t snap) {
     return st.win + (uint64_t) snap * st.slot_bytes + st.off;
+}
+
+Q4A_HD uint8_t * q4a_state_snap_prev(const q4a_state & st) {
+    return st.snap_prev + st.off;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

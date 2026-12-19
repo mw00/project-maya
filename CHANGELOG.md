@@ -4,6 +4,44 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.30 - 2026-12-19
+
+A major multi-engine release covering **Mistral 5 Nano** (full 1M-token context with dynamic KV cache and KV streaming, NVIDIA V100 and multi-GPU speedups, Intel Arc multi-card support, P2P startup verification, and ROCm 7.2 / concurrency fixes), **Qwen4-35B-A3B** (faster FITQ prompt processing, live Monitor VRAM map and speculation telemetry, and HIP/Volta fixes), **Inkling 2** (EXL3 pack support on NVIDIA, drafter shortlist, opt-in split tensor parallel, and Intel Arc fix), and **Hy4-Flash** (copy drafting with wide verify windows, drafter retention on long dense spans, and Intel Arc fix).
+
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **Full 1M-token context with dynamic KV cache (`--kv auto`, new default):** starts in full 16-bit (`f16`) precision up to 512K tokens and automatically converts the K/V cache in-place to `q8` past 524,288 tokens while keeping sparse indexer keys in `f16`. At 1M context, this saves over `3–4 GiB` of KV memory per GPU (`29.1 GiB` peak GPU0 VRAM on 3× V100 TP=3, `11.7 GiB` GTT on AMD Gorgon Halo) while keeping 5/5 verbatim needle recall and exact MTP drafting across the full 1M context (`--kv f16` and `--kv q8` remain available).
+- **KV cache streaming (`--kv-streaming auto` / `--kv-resident N`):** keeps a recent-positions ring in VRAM and the full history in pinned host RAM (reported as `kv_ram` in Monitor) so single-GPU setups keep more resident experts at 256K–1M contexts.
+- **Major prompt and decode speedups across NVIDIA, AMD, and Intel:**
+  - **NVIDIA Tesla V100 (`32K` `--bench --compare` vs `v1.2.29`, MTP on):** `3× V100 TP=3` Maya-L decode **`131.3 tok/s` (`+32.6%`)**, 2K prompt **`3,095 tok/s` (`+142.7%`)**, 8K prompt **`3,550 tok/s` (`+176.8%`)**; `2× V100 TP=2` Maya-L 2K prompt **`2,580 tok/s` (`+32.4%`)**, 8K prompt **`2,885 tok/s` (`+60.0%`)**, bit-exact; `1× V100` Maya-L decode **`49.6 tok/s` (`+13.7%`)**; `1× V100` Maya-S (`--reserve-gb 1.5`) decode **`78.8 tok/s` (`+14.5%`)**, 2K prompt **`1,554 tok/s` (`+31.1%`)**, 8K prompt **`1,808 tok/s` (`+67.5%`)**. On 2× V100 long context (`--kv q8`), cumulative prompt processing is `2.3×–3.9×` faster across 20K–250K tokens.
+  - **AMD Radeon (`32K` `--bench --compare` vs `v1.2.29`, MTP on):** Mixed Halo + RX 7900 XTX Maya-L decode **`85.0 tok/s` (`+6.1%`)**; RX 7900 XTX Maya-M decode **`95.5 tok/s` (`+7.6%`)**, 2K **`1,728 tok/s` (`+6.3%`)**, 8K **`1,680 tok/s` (`+8.6%`)**; RX 7900 XTX Maya-S decode **`107.1 tok/s` (`+8.4%`)**, 2K **`2,061 tok/s` (`+15.1%`)**, 8K **`1,862 tok/s` (`+11.8%`)**; Gorgon Halo UMA Maya-L remains bit-exact.
+  - **Intel Arc:** multi-card Linux setup and runtime support (`#1841`, `#1842`), plus native Intel SYCL and CPU IQ improvements.
+- **Startup P2P verification and safe fallback (`#1852`):** checks peer-to-peer memory transfers and SM peer access at startup with timeout/poison protection and falls back automatically to host all-reduce when advertised P2P is unusable (for example on inactive-NVLink SXM2 or ACS/IOMMU systems), producing bit-exact outputs.
+- **Correctness, repeatability, and build fixes:**
+  - Fixed a synchronization race in grouped MoE dispatch (`#1858`) and a shared-memory race in sparse indexer top-k selection, plus calibrated prefill staging so repeated uncached 12K prompts are bit-exact.
+  - Fixed ROCm 7.2 / clang 21 HIP build failures from `__shared__ alignas(...)` attribute ordering (`#1864`) and added a static compatibility guard.
+  - Aligned Mistral 5 Nano engine attribution and Monitor licence display with the Qwen4 engine terms.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Faster NVIDIA FITQ prompt processing (`#1718`):** accelerates CUDA FITQ prefill and shared-expert/GDN pipelines, with matching AMD HIP FITQ fixes so native kernel suites pass across CUDA (`17/17`), HIP (`11/11` on both Halo and XTX), and Intel SYCL (`10/10`).
+- **Monitor telemetry and runtime improvements (`#1581`, `#1596`):** live GPU VRAM map, expert tier metrics, and speculation counters in Monitor (verified on NVIDIA, AMD, and Intel Arc), safer capture-event recycling, and opt-in CPU pool spin-wait (`MAYA_Q4_POOL_SPIN_US`, default off) and adaptive MTP draft length (`spec_adapt`, default off).
+- **Intel multi-Arc setup support (`#1841`):** setup now supports running Qwen4 across multiple Intel Arc cards on Linux.
+
+### Inkling 2 (`maya-ik2`)
+- **NVIDIA EXL3 packs and drafter vocabulary shortlist (`#1537`):** adds EXL3 pack support for Inkling 2 Mini on NVIDIA GPUs and narrows drafter vocabulary overhead.
+- **Multi-GPU split tensor parallel (`#1415`):** adds opt-in `IK2_SPLIT_TP=1` multi-GPU split mode (keeping default split unchanged) and reduces host RAM duplication (`IK2_SPLIT_PIN=0`), with empty-tier startup fixed.
+- **Intel Arc SYCL fix:** resolved pre-existing compiler/runtime crashes in `ik2_kernels_test` on Intel Arc B580.
+
+### Hy4-Flash (`maya-hy4`)
+- **Copy drafting and wide verify windows (`#1280`):** drafts repeated spans from prompt/context history alongside MTP/DFly2 with verify windows up to 16 tokens, delivering `+50%–+67%` faster decode on repetitive and code-editing workloads (up to `126.5 tok/s` on Mixed Halo+XTX) with 23/23 bit-exact greedy parity.
+- **Drafter retention on long dense spans (`#1105`):** keeps the drafter loaded beside the dense prompt span instead of dropping it early.
+- **Intel Arc SYCL reduction fix:** fixed a subgroup reduction ordering mismatch on Intel Arc B580 (`hy4_experts_test` 45/45 shapes bit-exact, DeepSeek-V4.1-Flash SYCL verified bit-exact).
+
+### Contributors
+Thank you to **needmorevram** (`#1854`, `#1853`, `#1718`, `#1596`, `#1581`, `#1537`, `#1415`, `#1280`, `#1105`), **Victor C.** (`#1841`, `#1842`), **Orly Andico** (`#1858`), and **ppkrol** (reporting `#1864`) for the contributions, testing, and reports in this release!
+
 ## v1.2.29 - 2026-12-18
 
 Interactive setup now lets you choose between **Mistral 5 Nano · Maya-L, Maya-M, and Maya-S** (and `--import-model` recognizes all three sizes), and the **Monitor** page now shows live VRAM hit rate, expert tier residency, and the per-GPU VRAM map for Mistral 5 Nano in single-GPU, mixed-GPU, pipeline, and tensor-parallel setups. Model outputs remain bit-exact against v1.2.28 across every backend, and all other models and engines are unchanged.

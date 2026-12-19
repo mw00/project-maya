@@ -83,6 +83,13 @@ inline float nc_bf16_u4_dot_f32(sycl::uint4 w, sycl::float4 x0, sycl::float4 x1,
     return acc;
 }
 
+inline float nc_q8_dot4_f32_sycl(int32_t w, sycl::float4 x) {
+    float s = (float) (int8_t) (w & 0xff) * x.x();
+    s = sycl::fma((float) (int8_t) ((w >> 8) & 0xff), x.y(), s);
+    s = sycl::fma((float) (int8_t) ((w >> 16) & 0xff), x.z(), s);
+    return sycl::fma((float) (int8_t) (w >> 24), x.w(), s);
+}
+
 template <bool RELU2> class nc_sycl_k_xmx_gemm_bf16;
 template <bool RELU2> class nc_sycl_k_xmx_gemm_q8;
 template <bool RELU2> class nc_sycl_k_gemv_bf16_t1_2r;
@@ -90,6 +97,11 @@ template <bool RELU2> class nc_sycl_k_gemv_bf16_t1_1r;
 template <int TB, bool RELU2> class nc_sycl_k_gemv_bf16_tn;
 class nc_sycl_k_gemv_bf16_multi_t1;
 template <int TB> class nc_sycl_k_gemv_bf16_multi_tn;
+template <bool RELU2> class nc_sycl_k_gemv_q8_t1_2r;
+template <bool RELU2> class nc_sycl_k_gemv_q8_t1_1r;
+template <int TB, bool RELU2> class nc_sycl_k_gemv_q8_tn;
+class nc_sycl_k_gemv_q8_multi_t1;
+template <int TB> class nc_sycl_k_gemv_q8_multi_tn;
 class nc_sycl_k_xmx_moe_up;
 class nc_sycl_k_xmx_moe_dn;
 class nc_sycl_k_fp32_moe_up_t1;
@@ -628,6 +640,320 @@ void launch_fp32_gemv_bf16_multi_tn_impl(sycl::queue & q, const nc_sycl::Bf16Mul
     });
 }
 
+template <bool RELU2>
+void launch_fp32_gemv_q8_0_t1_impl(sycl::queue & q, const int32_t * Wq, const uint16_t * Wd,
+                                   const float * x, float * y, int n_out, int n_in) {
+    constexpr int NT = 256;
+    const int nb = n_in >> 5;
+    const bool x_aligned = (((uintptr_t) x & 15u) == 0u);
+    const sycl::int4 * Wq4 = reinterpret_cast<const sycl::int4 *>(Wq);
+
+    if (n_out >= 1024 && (n_out & 1) == 0) {
+        const size_t gx = (size_t) ((n_out + 31) / 32);
+        q.submit([&](sycl::handler & cgh) {
+            cgh.parallel_for<nc_sycl_k_gemv_q8_t1_2r<RELU2>>(
+                make_range3(gx, 1u, 1u, (size_t) NT),
+                [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT),
+                                            sycl::device_has(sycl::aspect::fp16)]] {
+                    const int tid  = (int) ndi.get_local_id(2);
+                    const int sgi  = tid >> 4;
+                    const int ln   = tid & 15;
+                    const int row0 = (int) ndi.get_group(2) * 32 + sgi * 2;
+                    if (row0 >= n_out) { return; }
+                    const sycl::sub_group sg = ndi.get_sub_group();
+                    const sycl::int4 * rq0 = Wq4 + (size_t) row0 * (size_t) (nb * 2);
+                    const sycl::int4 * rq1 = rq0 + (size_t) (nb * 2);
+                    const uint16_t *   rd0 = Wd + (size_t) row0 * (size_t) nb;
+                    const uint16_t *   rd1 = rd0 + (size_t) nb;
+                    const int blk_off = ln >> 1;
+                    const int half_b  = ln & 1;
+                    float acc0 = 0.0f, acc1 = 0.0f;
+                    if (x_aligned) {
+                        const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const size_t x4 = (size_t) bi * 8u + (size_t) half_b * 4u;
+                                const sycl::float4 x0 = xf4[x4 + 0u];
+                                const sycl::float4 x1 = xf4[x4 + 1u];
+                                const sycl::float4 x2 = xf4[x4 + 2u];
+                                const sycl::float4 x3 = xf4[x4 + 3u];
+                                const size_t wi = (size_t) bi * 2u + (size_t) half_b;
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const sycl::int4 w0 = rq0[wi];
+                                float p0 = nc_q8_dot4_f32_sycl(w0.x(), x0);
+                                p0      += nc_q8_dot4_f32_sycl(w0.y(), x1);
+                                p0      += nc_q8_dot4_f32_sycl(w0.z(), x2);
+                                p0      += nc_q8_dot4_f32_sycl(w0.w(), x3);
+                                acc0     = sycl::fma(dw0, p0, acc0);
+                                const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(rd1[bi]));
+                                const sycl::int4 w1 = rq1[wi];
+                                float p1 = nc_q8_dot4_f32_sycl(w1.x(), x0);
+                                p1      += nc_q8_dot4_f32_sycl(w1.y(), x1);
+                                p1      += nc_q8_dot4_f32_sycl(w1.z(), x2);
+                                p1      += nc_q8_dot4_f32_sycl(w1.w(), x3);
+                                acc1     = sycl::fma(dw1, p1, acc1);
+                            }
+                        }
+                    } else {
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const float * xp = x + (size_t) bi * 32u + (size_t) half_b * 16u;
+                                const sycl::float4 x0(xp[0], xp[1], xp[2], xp[3]);
+                                const sycl::float4 x1(xp[4], xp[5], xp[6], xp[7]);
+                                const sycl::float4 x2(xp[8], xp[9], xp[10], xp[11]);
+                                const sycl::float4 x3(xp[12], xp[13], xp[14], xp[15]);
+                                const size_t wi = (size_t) bi * 2u + (size_t) half_b;
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const sycl::int4 w0 = rq0[wi];
+                                float p0 = nc_q8_dot4_f32_sycl(w0.x(), x0);
+                                p0      += nc_q8_dot4_f32_sycl(w0.y(), x1);
+                                p0      += nc_q8_dot4_f32_sycl(w0.z(), x2);
+                                p0      += nc_q8_dot4_f32_sycl(w0.w(), x3);
+                                acc0     = sycl::fma(dw0, p0, acc0);
+                                const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(rd1[bi]));
+                                const sycl::int4 w1 = rq1[wi];
+                                float p1 = nc_q8_dot4_f32_sycl(w1.x(), x0);
+                                p1      += nc_q8_dot4_f32_sycl(w1.y(), x1);
+                                p1      += nc_q8_dot4_f32_sycl(w1.z(), x2);
+                                p1      += nc_q8_dot4_f32_sycl(w1.w(), x3);
+                                acc1     = sycl::fma(dw1, p1, acc1);
+                            }
+                        }
+                    }
+                    float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>());
+                    float s1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>());
+                    if (ln == 0) {
+                        if constexpr (RELU2) {
+                            s0 = nc_sycl_clamped_relu2(s0);
+                            s1 = nc_sycl_clamped_relu2(s1);
+                        }
+                        y[row0]     = s0;
+                        y[row0 + 1] = s1;
+                    }
+                });
+        });
+    } else {
+        const size_t gx = (size_t) ((n_out + 15) / 16);
+        q.submit([&](sycl::handler & cgh) {
+            cgh.parallel_for<nc_sycl_k_gemv_q8_t1_1r<RELU2>>(
+                make_range3(gx, 1u, 1u, (size_t) NT),
+                [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT),
+                                            sycl::device_has(sycl::aspect::fp16)]] {
+                    const int tid = (int) ndi.get_local_id(2);
+                    const int sgi = tid >> 4;
+                    const int ln  = tid & 15;
+                    const int row = (int) ndi.get_group(2) * 16 + sgi;
+                    if (row >= n_out) { return; }
+                    const sycl::sub_group sg = ndi.get_sub_group();
+                    const sycl::int4 * rq0 = Wq4 + (size_t) row * (size_t) (nb * 2);
+                    const uint16_t *   rd0 = Wd + (size_t) row * (size_t) nb;
+                    const int blk_off = ln >> 1;
+                    const int half_b  = ln & 1;
+                    float acc0 = 0.0f;
+                    if (x_aligned) {
+                        const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const size_t x4 = (size_t) bi * 8u + (size_t) half_b * 4u;
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const sycl::int4 w0 = rq0[(size_t) bi * 2u + (size_t) half_b];
+                                float p0 = nc_q8_dot4_f32_sycl(w0.x(), xf4[x4 + 0u]);
+                                p0      += nc_q8_dot4_f32_sycl(w0.y(), xf4[x4 + 1u]);
+                                p0      += nc_q8_dot4_f32_sycl(w0.z(), xf4[x4 + 2u]);
+                                p0      += nc_q8_dot4_f32_sycl(w0.w(), xf4[x4 + 3u]);
+                                acc0     = sycl::fma(dw0, p0, acc0);
+                            }
+                        }
+                    } else {
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const float * xp = x + (size_t) bi * 32u + (size_t) half_b * 16u;
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const sycl::int4 w0 = rq0[(size_t) bi * 2u + (size_t) half_b];
+                                float p0 = nc_q8_dot4_f32_sycl(w0.x(), sycl::float4(xp[0], xp[1], xp[2], xp[3]));
+                                p0      += nc_q8_dot4_f32_sycl(w0.y(), sycl::float4(xp[4], xp[5], xp[6], xp[7]));
+                                p0      += nc_q8_dot4_f32_sycl(w0.z(), sycl::float4(xp[8], xp[9], xp[10], xp[11]));
+                                p0      += nc_q8_dot4_f32_sycl(w0.w(), sycl::float4(xp[12], xp[13], xp[14], xp[15]));
+                                acc0     = sycl::fma(dw0, p0, acc0);
+                            }
+                        }
+                    }
+                    float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>());
+                    if (ln == 0) {
+                        if constexpr (RELU2) { s0 = nc_sycl_clamped_relu2(s0); }
+                        y[row] = s0;
+                    }
+                });
+        });
+    }
+}
+
+template <int TB, bool RELU2>
+void launch_fp32_gemv_q8_0_tn_impl(sycl::queue & q, const int32_t * Wq, const uint16_t * Wd,
+                                   const float * x, int x_stride,
+                                   float * y, int y_stride, int n_out, int n_in) {
+    constexpr int NT = 256;
+    const int nb = n_in >> 5;
+    const size_t gx = (size_t) ((n_out + 15) / 16);
+    const bool x_aligned = (((uintptr_t) x & 15u) == 0u) && ((x_stride & 3) == 0);
+    const sycl::int4 * Wq4 = reinterpret_cast<const sycl::int4 *>(Wq);
+
+    q.submit([&](sycl::handler & cgh) {
+        cgh.parallel_for<nc_sycl_k_gemv_q8_tn<TB, RELU2>>(
+            make_range3(gx, 1u, 1u, (size_t) NT),
+            [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT),
+                                        sycl::device_has(sycl::aspect::fp16)]] {
+                const int tid = (int) ndi.get_local_id(2);
+                const int sgi = tid >> 4;
+                const int ln  = tid & 15;
+                const int row = (int) ndi.get_group(2) * 16 + sgi;
+                if (row >= n_out) { return; }
+                const sycl::sub_group sg = ndi.get_sub_group();
+                const sycl::int4 * rq0 = Wq4 + (size_t) row * (size_t) (nb * 2);
+                const uint16_t *   rd0 = Wd + (size_t) row * (size_t) nb;
+                const int blk_off = ln >> 1;
+                const int half_b  = ln & 1;
+                float acc[TB];
+                #pragma unroll
+                for (int t = 0; t < TB; ++t) { acc[t] = 0.0f; }
+
+                if (x_aligned) {
+                    const int x_str4 = x_stride >> 2;
+                    const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                    for (int b = 0; b < nb; b += 8) {
+                        const int bi = b + blk_off;
+                        if (bi < nb) {
+                            const float dw = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                            const sycl::int4 w4 = rq0[(size_t) bi * 2u + (size_t) half_b];
+                            const size_t x4_base = (size_t) bi * 8u + (size_t) half_b * 4u;
+                            #pragma unroll
+                            for (int t = 0; t < TB; ++t) {
+                                const size_t off = (size_t) t * (size_t) x_str4 + x4_base;
+                                float p = nc_q8_dot4_f32_sycl(w4.x(), xf4[off + 0u]);
+                                p      += nc_q8_dot4_f32_sycl(w4.y(), xf4[off + 1u]);
+                                p      += nc_q8_dot4_f32_sycl(w4.z(), xf4[off + 2u]);
+                                p      += nc_q8_dot4_f32_sycl(w4.w(), xf4[off + 3u]);
+                                acc[t]  = sycl::fma(dw, p, acc[t]);
+                            }
+                        }
+                    }
+                } else {
+                    for (int b = 0; b < nb; b += 8) {
+                        const int bi = b + blk_off;
+                        if (bi < nb) {
+                            const float dw = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                            const sycl::int4 w4 = rq0[(size_t) bi * 2u + (size_t) half_b];
+                            const size_t x_col = (size_t) bi * 32u + (size_t) half_b * 16u;
+                            #pragma unroll
+                            for (int t = 0; t < TB; ++t) {
+                                const float * xp = x + (size_t) t * (size_t) x_stride + x_col;
+                                float p = nc_q8_dot4_f32_sycl(w4.x(), sycl::float4(xp[0], xp[1], xp[2], xp[3]));
+                                p      += nc_q8_dot4_f32_sycl(w4.y(), sycl::float4(xp[4], xp[5], xp[6], xp[7]));
+                                p      += nc_q8_dot4_f32_sycl(w4.z(), sycl::float4(xp[8], xp[9], xp[10], xp[11]));
+                                p      += nc_q8_dot4_f32_sycl(w4.w(), sycl::float4(xp[12], xp[13], xp[14], xp[15]));
+                                acc[t]  = sycl::fma(dw, p, acc[t]);
+                            }
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int t = 0; t < TB; ++t) {
+                    float s = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
+                    if (ln == 0) {
+                        if constexpr (RELU2) { s = nc_sycl_clamped_relu2(s); }
+                        y[(size_t) t * (size_t) y_stride + (size_t) row] = s;
+                    }
+                }
+            });
+    });
+}
+
+template <int TB>
+void launch_fp32_gemv_q8_0_multi_tn_impl(sycl::queue & q, const nc_sycl::Q8MultiDesc & desc,
+                                         const float * x, int x_stride, int n_in) {
+    const int tot = desc.cum_out[desc.n_mats];
+    if (tot <= 0) { return; }
+    constexpr int NT = 256;
+    const int nb = n_in >> 5;
+    const size_t gx = (size_t) ((tot + 15) / 16);
+    const bool x_aligned = (((uintptr_t) x & 15u) == 0u) && ((x_stride & 3) == 0);
+
+    q.submit([&](sycl::handler & cgh) {
+        cgh.parallel_for<nc_sycl_k_gemv_q8_multi_tn<TB>>(
+            make_range3(gx, 1u, 1u, (size_t) NT),
+            [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT),
+                                        sycl::device_has(sycl::aspect::fp16)]] {
+                const int tid  = (int) ndi.get_local_id(2);
+                const int sgi  = tid >> 4;
+                const int ln   = tid & 15;
+                const int grow = (int) ndi.get_group(2) * 16 + sgi;
+                if (grow >= tot) { return; }
+                int m = 0;
+                while (m + 1 < desc.n_mats && grow >= desc.cum_out[m + 1]) { ++m; }
+                const int row = grow - desc.cum_out[m];
+                const sycl::sub_group sg = ndi.get_sub_group();
+                const sycl::int4 * rq0 = reinterpret_cast<const sycl::int4 *>(desc.Wq[m]) + (size_t) row * (size_t) (nb * 2);
+                const uint16_t *   rd0 = desc.Wd[m] + (size_t) row * (size_t) nb;
+                const int blk_off = ln >> 1;
+                const int half_b  = ln & 1;
+                float acc[TB];
+                #pragma unroll
+                for (int t = 0; t < TB; ++t) { acc[t] = 0.0f; }
+
+                if (x_aligned) {
+                    const int x_str4 = x_stride >> 2;
+                    const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                    for (int b = 0; b < nb; b += 8) {
+                        const int bi = b + blk_off;
+                        if (bi < nb) {
+                            const float dw = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                            const sycl::int4 w4 = rq0[(size_t) bi * 2u + (size_t) half_b];
+                            const size_t x4_base = (size_t) bi * 8u + (size_t) half_b * 4u;
+                            #pragma unroll
+                            for (int t = 0; t < TB; ++t) {
+                                const size_t off = (size_t) t * (size_t) x_str4 + x4_base;
+                                float p = nc_q8_dot4_f32_sycl(w4.x(), xf4[off + 0u]);
+                                p      += nc_q8_dot4_f32_sycl(w4.y(), xf4[off + 1u]);
+                                p      += nc_q8_dot4_f32_sycl(w4.z(), xf4[off + 2u]);
+                                p      += nc_q8_dot4_f32_sycl(w4.w(), xf4[off + 3u]);
+                                acc[t]  = sycl::fma(dw, p, acc[t]);
+                            }
+                        }
+                    }
+                } else {
+                    for (int b = 0; b < nb; b += 8) {
+                        const int bi = b + blk_off;
+                        if (bi < nb) {
+                            const float dw = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                            const sycl::int4 w4 = rq0[(size_t) bi * 2u + (size_t) half_b];
+                            const size_t x_col = (size_t) bi * 32u + (size_t) half_b * 16u;
+                            #pragma unroll
+                            for (int t = 0; t < TB; ++t) {
+                                const float * xp = x + (size_t) t * (size_t) x_stride + x_col;
+                                float p = nc_q8_dot4_f32_sycl(w4.x(), sycl::float4(xp[0], xp[1], xp[2], xp[3]));
+                                p      += nc_q8_dot4_f32_sycl(w4.y(), sycl::float4(xp[4], xp[5], xp[6], xp[7]));
+                                p      += nc_q8_dot4_f32_sycl(w4.z(), sycl::float4(xp[8], xp[9], xp[10], xp[11]));
+                                p      += nc_q8_dot4_f32_sycl(w4.w(), sycl::float4(xp[12], xp[13], xp[14], xp[15]));
+                                acc[t]  = sycl::fma(dw, p, acc[t]);
+                            }
+                        }
+                    }
+                }
+                float * ym = desc.y[m];
+                const int ysm = desc.y_stride[m];
+                #pragma unroll
+                for (int t = 0; t < TB; ++t) {
+                    const float s = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
+                    if (ln == 0) { ym[(size_t) t * (size_t) ysm + (size_t) row] = s; }
+                }
+            });
+    });
+}
+
 }  // namespace
 
 namespace nc_sycl {
@@ -778,6 +1104,145 @@ void launch_fp32_gemv_bf16_multi(sycl::queue & q,
         case 6: launch_fp32_gemv_bf16_multi_tn_impl<6>(q, desc, x, x_stride, n_in); break;
         case 7: launch_fp32_gemv_bf16_multi_tn_impl<7>(q, desc, x, x_stride, n_in); break;
         default: launch_fp32_gemv_bf16_multi_tn_impl<8>(q, desc, x, x_stride, n_in); break;
+    }
+}
+
+void launch_fp32_gemv_q8_0(sycl::queue & q,
+                           const int32_t * Wq, const uint16_t * Wd,
+                           const float * x, int x_stride,
+                           float * y, int y_stride, int n_out, int n_in, int T, bool relu2) {
+    if (T <= 0 || n_out <= 0 || n_in <= 0) { return; }
+    if (T == 1) {
+        if (relu2) { launch_fp32_gemv_q8_0_t1_impl<true>(q, Wq, Wd, x, y, n_out, n_in); }
+        else       { launch_fp32_gemv_q8_0_t1_impl<false>(q, Wq, Wd, x, y, n_out, n_in); }
+        return;
+    }
+    if (relu2) {
+        switch (T) {
+            case 2: launch_fp32_gemv_q8_0_tn_impl<2, true>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 3: launch_fp32_gemv_q8_0_tn_impl<3, true>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 4: launch_fp32_gemv_q8_0_tn_impl<4, true>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 5: launch_fp32_gemv_q8_0_tn_impl<5, true>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 6: launch_fp32_gemv_q8_0_tn_impl<6, true>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 7: launch_fp32_gemv_q8_0_tn_impl<7, true>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            default: launch_fp32_gemv_q8_0_tn_impl<8, true>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+        }
+    } else {
+        switch (T) {
+            case 2: launch_fp32_gemv_q8_0_tn_impl<2, false>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 3: launch_fp32_gemv_q8_0_tn_impl<3, false>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 4: launch_fp32_gemv_q8_0_tn_impl<4, false>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 5: launch_fp32_gemv_q8_0_tn_impl<5, false>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 6: launch_fp32_gemv_q8_0_tn_impl<6, false>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            case 7: launch_fp32_gemv_q8_0_tn_impl<7, false>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+            default: launch_fp32_gemv_q8_0_tn_impl<8, false>(q, Wq, Wd, x, x_stride, y, y_stride, n_out, n_in); break;
+        }
+    }
+}
+
+void launch_fp32_gemv_q8_0_multi(sycl::queue & q,
+                                 const Q8MultiDesc & desc, const float * x, int x_stride,
+                                 int n_in, int T) {
+    const int tot = desc.cum_out[desc.n_mats];
+    if (T <= 0 || tot <= 0 || n_in <= 0) { return; }
+    if (T == 1) {
+        constexpr int NT = 256;
+        const int nb = n_in >> 5;
+        const size_t gx = (size_t) ((tot + 31) / 32);
+        const bool x_aligned = (((uintptr_t) x & 15u) == 0u);
+        q.submit([&](sycl::handler & cgh) {
+            cgh.parallel_for<nc_sycl_k_gemv_q8_multi_t1>(
+                make_range3(gx, 1u, 1u, (size_t) NT),
+                [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT),
+                                            sycl::device_has(sycl::aspect::fp16)]] {
+                    const int tid   = (int) ndi.get_local_id(2);
+                    const int sgi   = tid >> 4;
+                    const int ln    = tid & 15;
+                    const int grow0 = (int) ndi.get_group(2) * 32 + sgi * 2;
+                    if (grow0 >= tot) { return; }
+                    int m = 0;
+                    while (m + 1 < desc.n_mats && grow0 >= desc.cum_out[m + 1]) { ++m; }
+                    const int row0 = grow0 - desc.cum_out[m];
+                    const sycl::sub_group sg = ndi.get_sub_group();
+                    const sycl::int4 * rq0 = reinterpret_cast<const sycl::int4 *>(desc.Wq[m]) + (size_t) row0 * (size_t) (nb * 2);
+                    const sycl::int4 * rq1 = rq0 + (size_t) (nb * 2);
+                    const uint16_t *   rd0 = desc.Wd[m] + (size_t) row0 * (size_t) nb;
+                    const uint16_t *   rd1 = rd0 + (size_t) nb;
+                    const int blk_off = ln >> 1;
+                    const int half_b  = ln & 1;
+                    float acc0 = 0.0f, acc1 = 0.0f;
+                    if (x_aligned) {
+                        const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const size_t x4 = (size_t) bi * 8u + (size_t) half_b * 4u;
+                                const sycl::float4 x0 = xf4[x4 + 0u];
+                                const sycl::float4 x1 = xf4[x4 + 1u];
+                                const sycl::float4 x2 = xf4[x4 + 2u];
+                                const sycl::float4 x3 = xf4[x4 + 3u];
+                                const size_t wi = (size_t) bi * 2u + (size_t) half_b;
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const sycl::int4 w0 = rq0[wi];
+                                float p0 = nc_q8_dot4_f32_sycl(w0.x(), x0);
+                                p0      += nc_q8_dot4_f32_sycl(w0.y(), x1);
+                                p0      += nc_q8_dot4_f32_sycl(w0.z(), x2);
+                                p0      += nc_q8_dot4_f32_sycl(w0.w(), x3);
+                                acc0     = sycl::fma(dw0, p0, acc0);
+                                const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(rd1[bi]));
+                                const sycl::int4 w1 = rq1[wi];
+                                float p1 = nc_q8_dot4_f32_sycl(w1.x(), x0);
+                                p1      += nc_q8_dot4_f32_sycl(w1.y(), x1);
+                                p1      += nc_q8_dot4_f32_sycl(w1.z(), x2);
+                                p1      += nc_q8_dot4_f32_sycl(w1.w(), x3);
+                                acc1     = sycl::fma(dw1, p1, acc1);
+                            }
+                        }
+                    } else {
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const float * xp = x + (size_t) bi * 32u + (size_t) half_b * 16u;
+                                const sycl::float4 x0(xp[0], xp[1], xp[2], xp[3]);
+                                const sycl::float4 x1(xp[4], xp[5], xp[6], xp[7]);
+                                const sycl::float4 x2(xp[8], xp[9], xp[10], xp[11]);
+                                const sycl::float4 x3(xp[12], xp[13], xp[14], xp[15]);
+                                const size_t wi = (size_t) bi * 2u + (size_t) half_b;
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const sycl::int4 w0 = rq0[wi];
+                                float p0 = nc_q8_dot4_f32_sycl(w0.x(), x0);
+                                p0      += nc_q8_dot4_f32_sycl(w0.y(), x1);
+                                p0      += nc_q8_dot4_f32_sycl(w0.z(), x2);
+                                p0      += nc_q8_dot4_f32_sycl(w0.w(), x3);
+                                acc0     = sycl::fma(dw0, p0, acc0);
+                                const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(rd1[bi]));
+                                const sycl::int4 w1 = rq1[wi];
+                                float p1 = nc_q8_dot4_f32_sycl(w1.x(), x0);
+                                p1      += nc_q8_dot4_f32_sycl(w1.y(), x1);
+                                p1      += nc_q8_dot4_f32_sycl(w1.z(), x2);
+                                p1      += nc_q8_dot4_f32_sycl(w1.w(), x3);
+                                acc1     = sycl::fma(dw1, p1, acc1);
+                            }
+                        }
+                    }
+                    const float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>());
+                    const float s1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>());
+                    if (ln == 0) {
+                        desc.y[m][row0]     = s0;
+                        desc.y[m][row0 + 1] = s1;
+                    }
+                });
+        });
+        return;
+    }
+    switch (T) {
+        case 2: launch_fp32_gemv_q8_0_multi_tn_impl<2>(q, desc, x, x_stride, n_in); break;
+        case 3: launch_fp32_gemv_q8_0_multi_tn_impl<3>(q, desc, x, x_stride, n_in); break;
+        case 4: launch_fp32_gemv_q8_0_multi_tn_impl<4>(q, desc, x, x_stride, n_in); break;
+        case 5: launch_fp32_gemv_q8_0_multi_tn_impl<5>(q, desc, x, x_stride, n_in); break;
+        case 6: launch_fp32_gemv_q8_0_multi_tn_impl<6>(q, desc, x, x_stride, n_in); break;
+        case 7: launch_fp32_gemv_q8_0_multi_tn_impl<7>(q, desc, x, x_stride, n_in); break;
+        default: launch_fp32_gemv_q8_0_multi_tn_impl<8>(q, desc, x, x_stride, n_in); break;
     }
 }
 

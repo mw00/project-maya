@@ -1454,7 +1454,8 @@ class IntelAndMixed(TempDir):
         self.assertTrue(maya.intel_runs(args(backend="intel"), "qwen4moe"))
         self.assertIn("Qwen4-35B-A3B", maya.INTEL_MODELS_ONLY)
         seen = []
-        with mock.patch.object(maya, "check_intel_pc", lambda a, glm=False: seen.append(glm) or {"backend": "intel"}):
+        with mock.patch.object(maya, "check_intel_pc",
+                               lambda a, glm=False, **kw: seen.append(glm) or {"backend": "intel"}):
             maya.check_pc(args(backend="intel"), "qwen4moe")
         self.assertEqual(seen, [True])                                # (the RAM said, not judged: the fit line does)
         got, out = said(maya.check_pc, args(backend="intel"), "minimax")
@@ -1466,6 +1467,36 @@ class IntelAndMixed(TempDir):
             got, _ = said(maya._set_up, args(backend="intel", model=maya.QWEN4), {})
         self.assertEqual(got, "set up")
         q4.assert_called_once()
+
+    def test_intel_cards_for_the_multi_gpu_families(self):
+        cards = [{"index": 0, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "device": 0xE223,
+                  "family": "Battlemage", "discrete": True, "driver": "", "vendor": "intel"},
+                 {"index": 1, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "device": 0xE223,
+                  "family": "Battlemage", "discrete": True, "driver": "", "vendor": "intel"}]
+
+        def check(a, family):
+            with mock.patch.object(maya.S, "intel_gpus", return_value=cards), \
+                    mock.patch.object(maya.S, "intel_verdict", return_value=(cards, None)), \
+                    mock.patch.object(maya, "mem_gb", return_value=(448.0, 424.0)), \
+                    mock.patch.object(maya.S, "find_oneapi", return_value={
+                        "root": "/opt/intel/oneapi", "setvars": "s", "compiler": "icpx", "lib_dirs": []}), \
+                    mock.patch.object(maya, "select_build_backend"):
+                return maya.check_intel_pc(a, glm=True, family=family)
+
+        # Qwen4-35B-A3B and NemoChonk: every usable card by default, and --gpu / --gpus pick cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "qwen4moe")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "nemochonk")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="1"), "qwen4moe")["gpus"]], [1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpu=1), "nemochonk")["gpus"]], [1])
+        # one GPU still for the engines that run one, and --gpus there is refused
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0])
+        got, out = said(check, args(backend="intel", gpus="0,1"), "glm")
+        self.assertIsInstance(got, SystemExit)
+        self.assertIn("one GPU", out)
+        # a number that is not a card of this PC is refused in words
+        got, out = said(check, args(backend="intel", gpus="0,5"), "qwen4moe")
+        self.assertIsInstance(got, SystemExit)
+        self.assertIn("not a set of the cards", out)
 
     def test_the_intel_picker(self):
         rows = []

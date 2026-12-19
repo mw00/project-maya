@@ -180,7 +180,11 @@ def pdl_calls(t: str, name: str) -> str:
     return "".join(out)
 
 
-SHARED = re.compile(r"(?P<ext>\bextern\s+)?\b__shared__\b")
+SHARED = re.compile(
+    r"(?:\b(?:__align__|alignas)\s*\((?:[^()]|\([^()]*\))*\)\s*)?"
+    r"(?P<ext>\bextern\s+)?"
+    r"(?:\b(?:__align__|alignas)\s*\((?:[^()]|\([^()]*\))*\)\s*)?"
+    r"\b__shared__\b")
 ALIGN = re.compile(r"\b(?:__align__|alignas)\s*\(([^()]|\([^()]*\))*\)\s*")
 
 
@@ -280,18 +284,18 @@ KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (384, 2102, 3026, 3037, 3452), "src
 # properties that has no Intel answer.
 LINE_PATCH = {
     "src/hy4/hy4_kernels.cu": (   # (a kernel's own variables: device_globals, include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
-        (2642, "__device__ unsigned g_top1_done = 0;",
+        (2649, "__device__ unsigned g_top1_done = 0;",
          "#define g_top1_done (::maya::sycl_compat::hy4::top1_done.get())", True),
-        (2643, "__device__ float g_top1_part[kTop1Blocks * 3];",
+        (2650, "__device__ float g_top1_part[kTop1Blocks * 3];",
          "#define g_top1_part (::maya::sycl_compat::hy4::top1_part.get())", True),
         # (the DFly2 drafter's 8-wide prefix: a sub-group shuffle inside `if (tid < 8)` is undefined in SYCL - the
         #  whole first sub-group runs the branch, lanes 8+ add zeros and write nothing)
-        (3221, "if (tid < 8) {", "if (tid < 32) {"),
-        (3222, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
-        (3235, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
-        (4170, "__device__ unsigned g_wait_timeouts = 0;",
+        (3228, "if (tid < 8) {", "if (tid < 32) {"),
+        (3229, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
+        (3242, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
+        (4184, "__device__ unsigned g_wait_timeouts = 0;",
          "#define g_wait_timeouts (::maya::sycl_compat::hy4::wait_timeouts.get())", True),
-        (4402, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
+        (4416, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
     ),
     "src/ds4/ds4_pdl.cuh": (   # (a kernel through a pointer: none on Intel - pdl_calls makes every call a plain launch)
         (187, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
@@ -307,13 +311,13 @@ LINE_PATCH = {
     ),
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
         (2331, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
-        (6745, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
-        (12977, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (6772, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (13014, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
         #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
         #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
-        (6908, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
-        (6931, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
+        (6935, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
+        (6958, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
          "steady = steady && (std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi] || "
          "::maya::sycl_compat::hy4::route_clear(r.n_ent, (double) r.c_lane, r.mb_str[gi], (double) r.c_str[gi], "
          "be[gi], r.prev_be[gi]));"),
@@ -374,7 +378,7 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2297, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
+        (2306, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -486,12 +490,12 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1683, 5100, 5363, 5784, 5808, 5956),
             "src/ds4/ds4_gguf.cu": (1367, 1507),
             "src/ds4/ds4_model.cu": (1941, 2664, 4586, 4716, 4749, 4763, 4844, 6617, 6728, 7075, 7115, 7148, 7182,
                                      8545, 10711, 13529, 19484, 23159, 23206, 23268, 23318, 26117)}
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
-                 "src/hy4/hy4_kernels.cuh": (363,),
-                 "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2551, 3565, 4166, 4742),
+                 "src/hy4/hy4_kernels.cuh": (365,),
+                 "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8300),
                  "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
-                 "src/ds4/ds4_iq.cu": (3, 13, 531, 549, 2197, 2269, 2388, 2417, 2428, 2535, 2726, 2759, 2883, 3072, 3081,
-                                       3383, 3493, 3551)})
+                 "src/ds4/ds4_iq.cu": (3, 13, 531, 549, 2206, 2278, 2397, 2426, 2437, 2544, 2766, 2799, 2923, 3126, 3135,
+                                       3437, 3547, 3605)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
 
@@ -575,7 +579,8 @@ def convert(t: str, name: str, kernel_dir: bool = False) -> str:
 def selftest() -> int:
     src = ('__global__ void k(float* x) {\n    extern __shared__ float smem[];   // a, b\n'
            '    __shared__ float acc[N], s2[2 * M][K];\n    __shared__ int flag;\n'
-           '    __shared__ __align__(16) half2 w[A < B ? A : B];\n}\n'
+           '    __shared__ __align__(16) half2 w[A < B ? A : B];\n'
+           '    alignas(16) __shared__ float p[16 * 40];\n}\n'
            '// not a launch: k<<<1, 2>>>(x)\n'
            'void f() {\n    k<<<(n + T - 1) / T, T, 0, (cudaStream_t) s>>>(x);\n    ns::kk<4, true><<<g, dim3(8, 8),\n'
            '        bytes, st>>>(x,\n        y);\n    k<<<1, T>>>(x);\n}\n'
@@ -585,7 +590,8 @@ def selftest() -> int:
             '&smem_maya_dyn.b[0];   // a, b\n'
             '    MAYA_SHARED_AS_(auto& acc, float[N]); MAYA_SHARED_AS_(auto& s2, float[2 * M][K]);\n'
             '    MAYA_SHARED_AS_(auto& flag, int);\n'
-            '    MAYA_SHARED_AS_(auto& w, half2[A < B ? A : B]);\n}\n'
+            '    MAYA_SHARED_AS_(auto& w, half2[A < B ? A : B]);\n'
+            '    MAYA_SHARED_AS_(auto& p, float[16 * 40]);\n}\n'
             '// not a launch: k<<<1, 2>>>(x)\n'
             'void f() {\n    MAYA_LAUNCH((n + T - 1) / T, T, (cudaStream_t) s, k)(x);\n'
             '    MAYA_LAUNCH_DYN(g, dim3(8, 8), bytes, st, ns::kk<4, true>)\n(x,\n        y);\n'

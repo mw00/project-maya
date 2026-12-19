@@ -110,6 +110,7 @@ struct q4a_moe {
     int32_t * tiles  = nullptr;  // [n_tiles][3]: expert, first slot of its bucket, columns (<= 64); [0] < 0: empty
     int32_t   n_tiles = 0;       // the tiles the scan may fill and the slot kernels read
     int32_t * bucket  = nullptr; // [T * k0]: the slot indices grouped by expert
+    int32_t * inv_bucket = nullptr;  // optional [T * k0]: inverse map inv_bucket[slot] = bucket_pos
     int32_t * n_tiles_used = nullptr;  // optional: the scan writes the tiles it filled
     int32_t   zero_counts  = 0;        // the count launcher zeroes counts[] first
 };

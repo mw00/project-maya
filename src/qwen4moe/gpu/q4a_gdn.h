@@ -61,6 +61,10 @@ struct q4a_gdn {
     float * y;   int32_t ld_y;  // [T][ld_y]: the gated norm (gdn_out)
     float * wy;             // the WY scratch (gdn_wy): q4a_gdn_wy_floats(Hv, S, T_cap) floats
     uint64_t wy_floats;     // its size
+    uint8_t  qkv_bf16;      // 1: qkv holds packed BF16 [T][ld_qkv] (fast prefill only)
+    uint8_t  z_bf16;        // 1: z holds packed BF16 [T][ld_z] (fast prefill only)
+    uint8_t  x_f16;         // 1: x holds packed FP16 [T][cd] (fast prefill WY TC only)
+    uint8_t  o_bf16;        // 1: o holds packed BF16 [T][vd] (fast prefill WY TC -> rot_a8 only)
 };
 
 // ---------------------------------------------------------------------------------------------------------------
