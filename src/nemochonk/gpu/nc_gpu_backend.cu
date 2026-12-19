@@ -27386,6 +27386,7 @@ class cuda_backend final : public backend {
     // layout. While on, a stream sync closes every phase of every block of a round of at most 8 rows - a round is
     // slower than without it and a lead card no longer overlaps its own phases (the helper still runs beside them) -
     // and every N rounds one stderr line gives the mean milliseconds a round per phase and where the routed ids were.
+    // A prompt batch (more than 8 rows) is timed the same way and gets a line of its own ("batch stats").
     enum { RS_OUT, RS_EMBED, RS_READ, RS_ROUTE, RS_SSD, RS_GDP, RS_SPARSE, RS_DENSE, RS_SHEXP, RS_LEAD_EXP, RS_HELPER,
            RS_LATENT_UP, RS_WRITE, RS_HOP, RS_HEAD, RS_MTP, RS_TALLY, RS_N };
     int      rs_every_ = 0;
@@ -27395,6 +27396,9 @@ class cuda_backend final : public backend {
     uint64_t rs_ids_[4] = {};      // routed ids of the timed rounds: lead VRAM, helper VRAM, RAM, SSD
     uint64_t rs_ssd0_ = 0, rs_ssd_hit0_ = 0;
     double   rs_us_[RS_N] = {};
+    bool     rs_big_ = false;      // this timed round is a prompt batch: its figures go to its own line
+    double   rs_sv_us_[RS_N] = {};
+    uint64_t rs_sv_ids_[4] = {}, rs_big_ssd0_ = 0, rs_big_hit0_ = 0;
     std::chrono::steady_clock::time_point rs_t_{};
     void rs_add(int ph) {
         const auto now = std::chrono::steady_clock::now();
@@ -27407,9 +27411,19 @@ class cuda_backend final : public backend {
         rs_add(ph);
     }
     void rs_begin(int T, bool plain) {
-        rs_on_ = rs_every_ > 0 && plain && T <= 8;
+        rs_on_ = rs_every_ > 0 && plain;
+        rs_big_ = rs_on_ && T > 8;
         if (!rs_on_) { return; }
         const auto now = std::chrono::steady_clock::now();
+        if (rs_big_) {   // (set the decode rounds' sums aside; rs_end() puts them back)
+            for (int i = 0; i < RS_N; ++i) { rs_sv_us_[i] = rs_us_[i]; rs_us_[i] = 0.0; }
+            for (int i = 0; i < 4; ++i) { rs_sv_ids_[i] = rs_ids_[i]; rs_ids_[i] = 0; }
+            rs_big_ssd0_ = ssd_lookups_;
+            rs_big_hit0_ = ssd_hits_;
+            rs_t_ = now;
+            rs_ctx_ = RS_HEAD;
+            return;
+        }
         // (the time since the last round ended: the sampler and the server; a longer gap is a prompt or idle time)
         if (rs_rounds_ > 0 && now - rs_t_ < std::chrono::milliseconds(250)) { rs_add(RS_OUT); } else { rs_t_ = now; }
         rs_ctx_ = RS_HEAD;
@@ -27419,6 +27433,35 @@ class cuda_backend final : public backend {
         rs_add(RS_TALLY);
         rs_on_ = false;
         rs_ctx_ = RS_OUT;
+        if (rs_big_) {
+            static const char * const bnames[RS_N] = {"out", "embed", "read", "route", "ssd", "gdp", "sparse", "dense", "shexp",
+                                                      "lead-exp", "helper", "latent-up", "write", "hop", "head", "mtp", "tally"};
+            double tot = 0.0;
+            std::string line;
+            char buf[96];
+            for (int i = 1; i < RS_N; ++i) {
+                tot += rs_us_[i];
+                std::snprintf(buf, sizeof(buf), "%s%s %.1f", i > 1 ? " | " : "", bnames[i], rs_us_[i] / 1000.0);
+                line += buf;
+            }
+            const uint64_t ids = rs_ids_[0] + rs_ids_[1] + rs_ids_[2] + rs_ids_[3];
+            const double idn = ids ? (double) ids : 1.0;
+            const uint64_t lk = ssd_lookups_ - rs_big_ssd0_;
+            std::fprintf(stderr,
+                         "maya-nemochonk: batch stats: %d rows, %.1f ms (timed: slower than untimed): %s; routed ids "
+                         "%llu: lead %.1f %% helper %.1f %% ram %.1f %% ssd %.1f %%; ssd ring lookups %llu / misses %llu\n",
+                         T, tot / 1000.0, line.c_str(), (unsigned long long) ids,
+                         100.0 * (double) rs_ids_[0] / idn, 100.0 * (double) rs_ids_[1] / idn,
+                         100.0 * (double) rs_ids_[2] / idn, 100.0 * (double) rs_ids_[3] / idn,
+                         (unsigned long long) lk, (unsigned long long) (lk - (ssd_hits_ - rs_big_hit0_)));
+            for (int i = 0; i < RS_N; ++i) { rs_us_[i] = rs_sv_us_[i]; }
+            for (int i = 0; i < 4; ++i) { rs_ids_[i] = rs_sv_ids_[i]; }
+            rs_ssd0_ += lk;                                   // (not the decode rounds' lookups)
+            rs_ssd_hit0_ += ssd_hits_ - rs_big_hit0_;
+            rs_big_ = false;
+            rs_t_ = std::chrono::steady_clock::now() - std::chrono::seconds(1);   // (the next round's "out" starts anew)
+            return;
+        }
         ++rs_rounds_;
         rs_rows_ += (uint64_t) T;
         if (rs_rounds_ < (uint64_t) rs_every_) { return; }
