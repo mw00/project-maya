@@ -578,6 +578,7 @@ Q4_DEV void q4k_moe_down_slots(const q4_item & it, unsigned char * lds, const q4
     }
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // ----------------------------------------------------------------------------------------------------------------
 // host side: the checks of every launch (before anything is queued), and the launchers
 
@@ -697,3 +698,4 @@ void q4g_moe_down_slots(q4g_stream_t s, const q4a_moe & a);
 void q4g_moe_combine(q4g_stream_t s, const q4a_moe & a);
 void q4g_moe_check();
 #endif
+#endif  // !__METAL_VERSION__

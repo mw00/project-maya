@@ -96,6 +96,7 @@ Q4_DEV void q4k_steer(const q4_item & it, unsigned char * lds, const q4a_steer &
 // host side of the launchers (gpu/q4g_elem.cu, sycl/q4s_elem.cpp)
 
 constexpr int q4k_elem_nt = 256;  // the work-group size of every elementwise launch (rule R4)
+#if !defined(__METAL_VERSION__)  // the launchers' host side: the Metal compiler reads only the kernels and the sizes
 
 inline unsigned q4a_elem_groups_x(const q4a_elem & a) {
     return (unsigned) (((int64_t) a.n + q4k_elem_nt - 1) / q4k_elem_nt);
@@ -129,7 +130,10 @@ inline void q4a_check_elem(const q4a_elem & a) {
     }
 }
 
+#endif  // !__METAL_VERSION__
+
 constexpr int q4k_steer_nt = 64;  // the work-group size of the projection (rule R4): 4 rows a work-group
+#if !defined(__METAL_VERSION__)
 
 inline unsigned q4a_steer_groups(const q4a_steer & a) {
     return (unsigned) (((int64_t) a.rows + q4k_steer_nt / 16 - 1) / (q4k_steer_nt / 16));
@@ -165,3 +169,4 @@ void q4g_elem(q4g_stream_t s, const q4a_elem & a);
 void q4g_steer(q4g_stream_t s, const q4a_steer & a);
 void q4g_elem_check();  // at context creation (rule R4): every instance (q4k_steer too) runs NT threads here
 #endif
+#endif  // !__METAL_VERSION__

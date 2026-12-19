@@ -33,16 +33,18 @@
 
 #pragma once
 
-#include <cinttypes>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <stdexcept>
-#include <string>
+#if !defined(__METAL_VERSION__)
+#    include <cinttypes>
+#    include <cmath>
+#    include <cstddef>
+#    include <cstdint>
+#    include <cstdio>
+#    include <cstring>
+#    include <stdexcept>
+#    include <string>
 
-#include "../q4_gpu_caps.h"
+#    include "../q4_gpu_caps.h"
+#endif
 
 #if defined(__HIP__) && defined(__linux__) && !defined(Q4_GPU_EMU)
 #    include <dirent.h>
@@ -51,7 +53,11 @@
 // ----------------------------------------------------------------------------------------------------------------
 // backend
 
-#if defined(Q4_GPU_EMU)
+#if defined(__METAL_VERSION__)
+#    define Q4_GPU_METAL 1
+#    include "../metal/q4_metal.h"  // q4_item from the entry point's attributes, Q4_METAL_SG, the C math names
+#    define Q4_GPU_BACKEND "metal"
+#elif defined(Q4_GPU_EMU)
 #    include "q4_gpu_emu.h"  // the CPU emulation: threadIdx & co., __syncthreads, __shfl*, the hip* runtime subset
 #    define Q4_GPU_BACKEND "emu"
 #elif defined(SYCL_LANGUAGE_VERSION)
@@ -77,7 +83,7 @@
 // Q4_DEVICE_PASS: this compilation emits device code (nvcc, clang and icpx compile a source once for the host and once
 // per device target; the emulation has one pass that is both)
 #if (defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)) || (defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)) || \
-    (defined(Q4_GPU_SYCL) && defined(__SYCL_DEVICE_ONLY__)) || defined(Q4_GPU_EMU)
+    (defined(Q4_GPU_SYCL) && defined(__SYCL_DEVICE_ONLY__)) || defined(Q4_GPU_EMU) || defined(Q4_GPU_METAL)
 #    define Q4_DEVICE_PASS 1
 #endif
 
@@ -104,6 +110,8 @@
 #    define Q4_WARP Q4_SYCL_SG  // pinned on every kernel by Q4S_KERNEL(NT) (q4_sycl.h)
 #elif defined(Q4_GPU_EMU)
 #    define Q4_WARP Q4_EMU_WARP
+#elif defined(Q4_GPU_METAL)
+#    define Q4_WARP Q4_METAL_SG  // Apple7 and newer: SIMD-groups of 32 (q4_metal.h)
 #endif
 
 static_assert(Q4_WARP == 16 || Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the sub-group width must be 16, 32 or 64");
@@ -111,8 +119,8 @@ static_assert(Q4_WARP == 16 || Q4_WARP == 32 || Q4_WARP == 64, "q4_gpu.h: the su
 // ----------------------------------------------------------------------------------------------------------------
 // function attributes, launches, group-local memory
 
-// device helper functions; in the emulation and in SYCL they are ordinary inline C++ functions
-#if defined(Q4_GPU_EMU) || defined(Q4_GPU_SYCL)
+// device helper functions; in the emulation, in SYCL and in Metal they are ordinary inline C++ functions
+#if defined(Q4_GPU_EMU) || defined(Q4_GPU_SYCL) || defined(Q4_GPU_METAL)
 #    define Q4_DEV inline
 #    define Q4_HD  inline
 #else
@@ -155,11 +163,11 @@ static_assert(q4emu::max_block_threads == Q4_NT_MAX, "q4_gpu_emu.h and q4_gpu.h 
 //   template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_rmsnorm(...) { ... }
 //   __global__ void Q4_LAUNCH_BOUNDS(NT, 2) q4g_kernel(...) { ... }  // optional minBlocksPerMultiprocessor
 // A launch with more than NT threads fails; the launchers launch exactly NT.
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_GPU_METAL)
 #    define Q4_LAUNCH_BOUNDS(...) __launch_bounds__(__VA_ARGS__)
 #endif
 
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_GPU_METAL)
 // Q4_LAUNCH(kernel, grid, block, lds_bytes, stream, args...), in launch code only (never in a kernel body). A template
 // kernel with several template arguments is launched through a function pointer: `auto * k = &my_kernel<128, 4>;`.
 // SYCL launches through q4_sycl.h (q4s_range, q4s_lds_ptr).
@@ -200,7 +208,7 @@ Q4_DEV T * q4_lds_take(unsigned char *& p, size_t n) {
 // ----------------------------------------------------------------------------------------------------------------
 // the work-item
 
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_GPU_METAL)
 // The calling thread of a kernel body (CUDA, HIP, emulation): an empty object whose accessors read the built-in
 // indices. The SYCL q4_item (q4_sycl.h) wraps a sycl::nd_item<3> and has the same accessors.
 struct q4_item {
@@ -238,6 +246,9 @@ Q4_DEV int q4_group16(const q4_item & it) {
 Q4_DEV void q4_sync(const q4_item & it) {
 #if defined(Q4_GPU_SYCL)
     sycl::group_barrier(it.ndi.get_group());
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_device);
 #else
     (void) it;
     __syncthreads();
@@ -254,6 +265,9 @@ Q4_DEV void q4_warp_sync(const q4_item & it) {
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
     (void) it;
     asm volatile("" ::: "memory");
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 #else
     (void) it;
 #endif
@@ -281,6 +295,9 @@ Q4_DEV int q4_shfl_xor(const q4_item & it, int v, int mask) {
     return q4_amd_bpermute(q4_lane(it) ^ mask, v);
 #elif defined(Q4_GPU_SYCL)
     return sycl::permute_group_by_xor(it.ndi.get_sub_group(), v, (uint32_t) mask);
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return metal::simd_shuffle_xor(v, (ushort) mask);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return __shfl_xor(v, mask, Q4_WARP);
@@ -299,6 +316,9 @@ Q4_DEV float q4_shfl_xor(const q4_item & it, float v, int mask) {
     return __builtin_bit_cast(float, q4_amd_bpermute(q4_lane(it) ^ mask, __builtin_bit_cast(int, v)));
 #elif defined(Q4_GPU_SYCL)
     return sycl::permute_group_by_xor(it.ndi.get_sub_group(), v, (uint32_t) mask);
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return metal::simd_shuffle_xor(v, (ushort) mask);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return __shfl_xor(v, mask, Q4_WARP);
@@ -323,6 +343,9 @@ Q4_DEV int q4_shfl(const q4_item & it, int v, int src) {
     return q4_amd_bpermute(src, v);
 #elif defined(Q4_GPU_SYCL)
     return sycl::select_from_group(it.ndi.get_sub_group(), v, (uint32_t) src);
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return metal::simd_shuffle(v, (ushort) src);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return __shfl(v, src, Q4_WARP);
@@ -342,6 +365,9 @@ Q4_DEV float q4_shfl(const q4_item & it, float v, int src) {
     return __builtin_bit_cast(float, q4_amd_bpermute(src, __builtin_bit_cast(int, v)));
 #elif defined(Q4_GPU_SYCL)
     return sycl::select_from_group(it.ndi.get_sub_group(), v, (uint32_t) src);
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return metal::simd_shuffle(v, (ushort) src);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return __shfl(v, src, Q4_WARP);
@@ -372,6 +398,9 @@ Q4_DEV q4_mask_t q4_ballot(const q4_item & it, bool p) {
     // SYCL 2020 has no ballot without an extension: an OR over the sub-group of each lane's bit
     const q4_mask_t bit = p ? (q4_mask_t) 1 << q4_lane(it) : (q4_mask_t) 0;
     return sycl::reduce_over_group(it.ndi.get_sub_group(), bit, sycl::bit_or<q4_mask_t>());
+#elif defined(Q4_GPU_METAL)
+    (void) it;
+    return (q4_mask_t) (metal::simd_vote::vote_t) metal::simd_ballot(p);
 #elif defined(Q4_GPU_EMU)
     (void) it;
     return (q4_mask_t) __ballot(p);
@@ -385,6 +414,8 @@ Q4_DEV q4_mask_t q4_ballot(const q4_item & it, bool p) {
 Q4_DEV int q4_popc(q4_mask_t m) {
 #if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
     return (int) __popcll((unsigned long long) m);
+#elif defined(Q4_GPU_METAL)
+    return (int) metal::popcount(m);
 #else
     unsigned long long x = (unsigned long long) m;  // portable SWAR count (MSVC has no __builtin_popcountll)
     x = x - ((x >> 1) & 0x5555555555555555ull);
@@ -460,10 +491,14 @@ Q4_DEV float q4_block_sum16(const q4_item & it, float v, float * red) {
 // minus infinity for the kernels. MSVC's INFINITY is (float)(1e+300 * 1e+300), which nvcc rejects when MSVC is the
 // host compiler (error #221-D), so the value is made from its bits.
 Q4_DEV float q4_neg_inf() {
+#if defined(Q4_GPU_METAL)
+    return as_type<float>(0xff800000u);
+#else
     const uint32_t u = 0xff800000u;
     float          f;
     memcpy(&f, &u, sizeof f);
     return f;
+#endif
 }
 
 // work-group max (order-free). `red` is group-local memory of Q4_RED_FLOATS(NT) = NT / 16 floats, like
@@ -531,8 +566,31 @@ Q4_DEV float q4_vsum16(const q4_item & it, const float * a, int k) {
 // ----------------------------------------------------------------------------------------------------------------
 // numbers: math wrappers, bit casts, FP16 / BF16 (stored as uint16_t), int8 dot products, activation functions
 
-// math through these names (SYCL device code takes sycl:: math; CUDA, HIP and the emulation the C names)
-#if defined(Q4_GPU_SYCL)
+// math through these names (SYCL device code takes sycl:: math, Metal metal::precise::; CUDA, HIP and the emulation
+// the C names). Metal has no log1p: q4_log1pf is the exact q4x_log1pf there (q4_exact.h).
+#if defined(Q4_GPU_METAL)
+Q4_DEV float q4_fma(float a, float b, float c) {
+    return metal::fma(a, b, c);
+}
+Q4_DEV float q4_expf(float x) {
+    return metal::precise::exp(x);
+}
+Q4_DEV float q4_logf(float x) {
+    return metal::precise::log(x);
+}
+Q4_DEV float q4_log1pf(float x) {
+    return q4x_log1pf(x);
+}
+Q4_DEV float q4_sqrtf(float x) {
+    return metal::precise::sqrt(x);
+}
+Q4_DEV float q4_rintf(float x) {
+    return metal::rint(x);
+}
+Q4_DEV float q4_fabsf(float x) {
+    return metal::fabs(x);
+}
+#elif defined(Q4_GPU_SYCL)
 Q4_DEV float q4_fma(float a, float b, float c) {
     return sycl::fma(a, b, c);
 }
@@ -585,6 +643,8 @@ Q4_DEV float q4_as_f32(uint32_t u) {
     return __builtin_bit_cast(float, u);
 #elif defined(Q4_GPU_SYCL)
     return sycl::bit_cast<float>(u);
+#elif defined(Q4_GPU_METAL)
+    return as_type<float>(u);
 #else
     float f;
     memcpy(&f, &u, 4);
@@ -599,6 +659,8 @@ Q4_DEV uint32_t q4_as_u32(float f) {
     return __builtin_bit_cast(uint32_t, f);
 #elif defined(Q4_GPU_SYCL)
     return sycl::bit_cast<uint32_t>(f);
+#elif defined(Q4_GPU_METAL)
+    return as_type<uint32_t>(f);
 #else
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -703,21 +765,34 @@ Q4_DEV int q4_dp4a(int a, int b, int c) {
 }
 
 // integer atomics (counters, work queues); never on floats that reach a result
+#if defined(Q4_GPU_METAL)
+// Metal: relaxed atomics through a generic pointer (Metal Shading Language 4.1), so the same call serves device
+// buffers (counters, work queues) and group-local memory (the QSA top-k's histograms): a cast to a device atomic
+// would send a group-local address to device memory.
 Q4_DEV int q4_atomic_add(int * p, int v) {
-#if defined(Q4_GPU_SYCL)
-    return sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device>(*p).fetch_add(v);
+    return metal::atomic_fetch_add_explicit(reinterpret_cast<metal::atomic_int *>(p), v, metal::memory_order_relaxed);
+}
+Q4_DEV unsigned q4_atomic_add(unsigned * p, unsigned v) {
+    return metal::atomic_fetch_add_explicit(reinterpret_cast<metal::atomic_uint *>(p), v,
+                                            metal::memory_order_relaxed);
+}
 #else
+Q4_DEV int q4_atomic_add(int * p, int v) {
+#    if defined(Q4_GPU_SYCL)
+    return sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device>(*p).fetch_add(v);
+#    else
     return atomicAdd(p, v);
-#endif
+#    endif
 }
 
 Q4_DEV unsigned q4_atomic_add(unsigned * p, unsigned v) {
-#if defined(Q4_GPU_SYCL)
+#    if defined(Q4_GPU_SYCL)
     return sycl::atomic_ref<unsigned, sycl::memory_order::relaxed, sycl::memory_scope::device>(*p).fetch_add(v);
-#else
+#    else
     return atomicAdd(p, v);
-#endif
+#    endif
 }
+#endif
 
 // min / max for any ordered type (std::min is not a device function without --expt-relaxed-constexpr)
 template <class T>
@@ -747,9 +822,9 @@ Q4_DEV float q4_softplus(float x) {
 
 // ----------------------------------------------------------------------------------------------------------------
 // host side (CUDA, HIP, emulation): the runtime API under one prefix, errors, device facts. The SYCL runtime side is
-// in src/qwen4moe/sycl/.
+// in src/qwen4moe/sycl/, the Metal one in src/qwen4moe/metal/.
 
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_GPU_METAL)
 
 #    if defined(Q4_GPU_CUDA)
 #        define Q4G(name) cuda##name
