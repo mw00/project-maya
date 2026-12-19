@@ -1047,6 +1047,8 @@ struct KMoe {
     int k, n_embd, n_ff;
     float limit;
     const int* skip;     // set_skip's flag (nullptr: none)
+    const unsigned int* res_mask;
+    int phase;
 #if defined(MAYA_USE_HIP)
     float* xp;           // gS / dS > 1: the input splits' partial sums (xsplit, AMD)
     int gS, gkr, dS, dkr;   // gate / up and down: the input splits and their width (1, the whole input: none)
@@ -1165,9 +1167,15 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
 #else
     const int ei = blockIdx.y, g = blockIdx.x, r = blockIdx.z;
 #endif
+    if (a.skip != nullptr && *a.skip) return;   // a skipped token (set_skip, as mv_kernel)
+#if !defined(EXL3_SEP_DEV)
+    if (a.phase != 0 && a.res_mask != nullptr) {
+        const bool is_res = ((*a.res_mask >> ei) & 1u) != 0u;
+        if ((a.phase == 1) != is_res) return;
+    }
+#endif
     const unsigned long long ptr = a.plan_ptr[ei];
     if (ptr == 0ull) return;
-    if (a.skip != nullptr && *a.skip) return;   // a skipped token (set_skip, as mv_kernel)
     const uint8_t* blob = blob_at(ptr);
     const int warp = threadIdx.x >> 5;
     Xin x;
@@ -1198,34 +1206,47 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
     __shared__ __align__(16) BlockSmem<K2, 1> sm;
     __shared__ int last;
     const int ei = blockIdx.y, g = blockIdx.x;
-    const unsigned long long ptr = a.plan_ptr[ei];
     const int warp = threadIdx.x >> 5;
     float* part = a.part + (size_t) ei * a.n_embd + g * kCols;
     if (a.skip != nullptr && *a.skip) return;   // a skipped token (set_skip, as mv_kernel)
-#if defined(EXL3_SEP_DEV)
+#if !defined(EXL3_SEP_DEV)
+    const unsigned int full_mask = (a.k >= 32) ? 0xffffffffu : ((1u << a.k) - 1u);
+    const bool all_res = (a.phase != 0 && a.res_mask != nullptr) && ((*a.res_mask & full_mask) == full_mask);
+    if (a.phase == 2 && all_res) return;
+    const bool is_res = (a.phase == 0 || a.res_mask == nullptr) ? true : (((*a.res_mask >> ei) & 1u) != 0u);
+    const bool run_this = (a.phase == 0) || ((a.phase == 1) == is_res);
+    if (run_this) {
+        const unsigned long long ptr = a.plan_ptr[ei];
+        if (ptr != 0ull) {
+            const uint8_t* blob = blob_at(ptr);
+            Xin x;
+            x.f = a.h + (size_t) ei * a.n_ff;
+            EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0,
+                                                             a.n_ff, x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
+            if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[2]) + g * kCols, part);
+        } else if (threadIdx.x < kCols) {
+            part[threadIdx.x] = 0.0f;
+        }
+    }
+    if (a.phase == 1 && !all_res) return;
+#else
+    const unsigned long long ptr = a.plan_ptr[ei];
     const int sp = blockIdx.z;
     if (a.dS > 1 && ptr == 0ull) return;        // (moe_down_red_kernel writes its zeros)
-#endif
     if (ptr != 0ull) {
         const uint8_t* blob = blob_at(ptr);
         Xin x;
         x.f = a.h + (size_t) ei * a.n_ff;
-#if defined(EXL3_SEP_DEV)
         block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, sp * a.dkr,
                                       min(a.n_ff, (sp + 1) * a.dkr), x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
         if (a.dS > 1) {
             split_store(sm.out, 1, [&](int) { return a.xp + ((size_t) ei * a.dS + sp) * a.n_embd + g * kCols; });
             return;
         }
-#else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0,
-                                                         a.n_ff, x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
-#endif
         if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[2]) + g * kCols, part);
     } else if (threadIdx.x < kCols) {
         part[threadIdx.x] = 0.0f;
     }
-#if defined(EXL3_SEP_DEV)
     return;   // (moe_combine_kernel)
 #endif
     __threadfence();
@@ -4001,6 +4022,8 @@ static bool moe_args(const MoeArgs& a, KMoe& m, cudaStream_t s) {
         m.svh[r] = a.lay.svh[r];
         m.tr[r] = a.lay.trellis[r];
     }
+    m.res_mask = a.res_mask;
+    m.phase = a.phase;
     m.k = a.k;
     m.n_embd = a.n_embd;
     m.n_ff = a.n_ff;
@@ -4037,6 +4060,16 @@ static bool mixed_ok(const MixedLayouts& mx, const char* what) {
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
     }
     return ok;
+}
+
+bool split_phase_ok(const MoeArgs& a) {
+#if defined(MAYA_USE_HIP)
+    (void) a;
+    return false;
+#else
+    return a.mix.n == 0 && a.k >= 1 && a.k <= 8 && a.lay.k2[0] == a.lay.k2[1] &&
+           !(a.n_embd <= 4096 && a.n_ff <= 4096 && use_legacy());
+#endif
 }
 
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s) {

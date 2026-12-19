@@ -303,6 +303,8 @@ void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq,
 // array (tab at [0, N), rtab at [N, 2N), spares at [2N, 2N + n_layers * kSpares)) so a single update
 // kernel applies the host's between-token edits.
 constexpr int kSpares = 3;
+/// Maximum scratch slots per layer for verify-window routing (bitmask fits in 32-bit W.scr).
+constexpr int kWinScratchMax = 32;
 /// The per-device routing state (device memory unless noted).
 struct MoeDev {
     unsigned long long* tab = nullptr;         // [3 tables, see above]
@@ -311,7 +313,7 @@ struct MoeDev {
     void* peer_req = nullptr;                   // optional coherent PeerReq* for direct GPU-to-GPU helper dispatch
     const void* peer_xq = nullptr;              // optional block_q8_1* activation for direct GPU-to-GPU helper dispatch
     int n_keys = 0;                            // N = n_layers * n_expert
-    unsigned long long* scratch = nullptr;     // [8] VRAM slots for fetched experts that could not be promoted
+    unsigned long long* scratch = nullptr;     // [n_scratch <= kWinScratchMax] VRAM slots for fetched experts that could not be promoted
     unsigned long long* plan_ptr = nullptr;    // [8]
     float* plan_w = nullptr;                   // [8]
     int* plan_id = nullptr;                    // [8]
@@ -321,6 +323,7 @@ struct MoeDev {
     int* pf_n = nullptr;                       // ... and how many (the side-stream fetch kernel reads these)
     unsigned int* seq = nullptr;               // the device's request counter
     unsigned int* wait_seq = nullptr;          // the seq the wait kernel must see answered (0 = none)
+    unsigned int* res_mask = nullptr;          // bit i == 1 iff entry i is not waiting on moe_fetch (immutable per layer)
     void* ring = nullptr;                      // host-mapped request ring (device pointer)
     const void* resp = nullptr;                // host-mapped response (device pointer)
     float* cpu_part = nullptr;                 // n_embd: the host's contribution (misses computed off-GPU)
@@ -441,13 +444,15 @@ struct MoeResponse {
 constexpr int kRouteNormClamp = 0, kRouteNormHf = 1;
 /// Router (sigmoid + bias, stable top-k, normalised weights - router_sigmoid's arithmetic), the plan
 /// lookup in `tab`, the request publish, and the shared expert's swiglu + q8_1.
-/// Verify-window GPU scratch slot count: 8 by default, 16 when MAYA_GLM_WIN_SCRATCH_16 is set non-zero.
-inline int win_scratch_slots() {
-    static const int n = [] {
-        const char* v = std::getenv("MAYA_GLM_WIN_SCRATCH_16");
-        return (v != nullptr && std::atoi(v) != 0) ? 16 : 8;
-    }();
-    return n;
+/// Verify-window GPU scratch slot count: MAYA_GLM_WIN_SCRATCH (8..kWinScratchMax), else MAYA_GLM_WIN_SCRATCH_16 (16),
+/// else 24 with DFlash or 8 by default.
+inline int win_scratch_slots(bool dflash = false) {
+    if (const char* w = std::getenv("MAYA_GLM_WIN_SCRATCH"); w != nullptr && w[0] != '\0') {
+        const int v = std::atoi(w);
+        return v < 8 ? 8 : (v > kWinScratchMax ? kWinScratchMax : v);
+    }
+    if (const char* v16 = std::getenv("MAYA_GLM_WIN_SCRATCH_16"); v16 != nullptr && std::atoi(v16) != 0) return 16;
+    return dflash ? 24 : 8;
 }
 void moe_route(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w,
                int layer, const float* x, int n_embd, const MoeDev& d, const float* sh_gate, const float* sh_up,
@@ -456,8 +461,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp, int scr_slots = 8,
-               int* prov = nullptr, int prov_t = 0);
+               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp,
+               int scr_cap = 8, int* prov = nullptr, int prov_t = 0, unsigned int scr_own = 0);
 /// PROVISIONAL ROUTES: a pipelined window's tokens after its first (prov_t >= 1) may be past a wrong draft, and
 /// whether such a token ran or skipped its work is timing (each part reads the cancel when its stream reaches the
 /// token).  So none of them may leave a lasting trace in the expert tiers before the window is committed: their CPU-lane

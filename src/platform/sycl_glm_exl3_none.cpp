@@ -28,6 +28,7 @@ int mv_splits(const Mat&) { return 1; }
 int mv_cols(const Mat&) { return 1; }
 bool prepare(cudaStream_t) { return true; }
 bool mixed_supported(const ExpertLayout&) { return false; }
+bool split_phase_ok(const MoeArgs&) { return false; }
 void moe_gate_up(const MoeArgs&, const float*, float*, cudaStream_t) { refused("moe_gate_up"); }
 void moe_down(const MoeArgs&, const float*, const float*, float*, cudaStream_t) { refused("moe_down"); }
 bool win_experts(const WinArgs&, cudaStream_t) {
