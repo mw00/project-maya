@@ -205,6 +205,8 @@ class draft_fake final : public q4::backend {
     int                  wrong_every = 0;
     bool                 ngram       = false;
     bool                 nan_wrong   = false;  // the row read after a spoiled draft is NaN (its row is never used)
+    uint64_t             salt        = 0;      // other rows (another expert placement): mixed into every row's state
+    uint64_t             batch_salt  = 0;      // rows that depend on the batch: mixed into the rows of a drafted append
     uint64_t             drafted = 0, draft_calls = 0;
     std::set<std::pair<size_t, int32_t>> spoiled;  // (position, token) of every spoiled draft
     q4::backend_info     info_;
@@ -222,9 +224,9 @@ class draft_fake final : public q4::backend {
         info_.verify_window = vw;
     }
 
-    void row(const int32_t * toks, size_t n, float * out) const {
+    void row(const int32_t * toks, size_t n, float * out, uint64_t extra = 0) const {
         if (!ngram) {
-            q4test::fake_logits(q4test::fake_state(toks, n), V, out);
+            q4test::fake_logits(q4test::fake_state(toks, n) ^ salt ^ extra, V, out);
             return;
         }
         const size_t k = std::min<size_t>(1, n);
@@ -297,13 +299,15 @@ class draft_fake final : public q4::backend {
                 inner.rp_free(rp);
             }
         }
-        if ((ngram || nan_wrong) && opt.logits_out && opt.logits != q4::logits_mode::none && r.n_done == in.n) {
+        if ((ngram || salt != 0 || batch_salt != 0 || nan_wrong) && opt.logits_out &&
+            opt.logits != q4::logits_mode::none && r.n_done == in.n) {
+            const uint64_t extra = opt.logits == q4::logits_mode::all && in.n > 1 ? batch_salt : 0;
             const ids_t & t = inner.tokens(seq);
             std::vector<float> & o = *opt.logits_out;
             const size_t first = opt.logits == q4::logits_mode::all ? len0 + 1 : t.size();
             for (size_t e = first, k = 0; e <= t.size(); ++e, ++k) {
-                if (ngram) {
-                    row(t.data(), e, o.data() + k * V);
+                if (ngram || salt != 0 || batch_salt != 0) {
+                    row(t.data(), e, o.data() + k * V, extra);
                 }
                 if (nan_wrong && spoiled.count({e - 1, t[e - 1]}) != 0) {
                     o[k * V + 1] = std::numeric_limits<float>::quiet_NaN();
@@ -1050,6 +1054,33 @@ void test_choice() {
     q4::measure_drafting(be, rq.requests, off, 30, 60.0, &t0, nullptr);
     q4::measure_drafting(be, rq.requests, on, 30, 60.0, &t1, &st);
     CHECK(t0 == t1 && t0.size() == 2 && t0[0].size() == 30 && st.kept_all() > 0);
+    // a backend made with the MTP block computes other rows than the one without it (fewer experts in VRAM can mean
+    // other rounding), while drafting on it keeps its own greedy tokens: the measurement holds each choice against
+    // plain decoding on its own backend, so the answers' difference between the backends does not turn drafting off
+    rq.model_key = "d:4";
+    std::ostringstream          log4;
+    const q4::backend_factory   make4 = [](bool mtp) {
+        std::unique_ptr<draft_fake> f(new draft_fake());
+        f->salt = mtp ? 0x9e3779b97f4a7c15ull : 0;
+        return std::unique_ptr<q4::backend>(std::move(f));
+    };
+    const q4::drafting_choice d4 = q4::choose_drafting(rq, make4, log4);
+    CHECKF(log4.str().find("changed a greedy answer") == std::string::npos &&
+               log4.str().find("measured this PC once in") != std::string::npos,
+           "%s", log4.str().c_str());
+    std::printf("choice with backend-dependent rows: %s\n", d4.why.c_str());
+    // a backend whose drafted rows differ from its plain ones (the rows depend on the batch) is still caught, now
+    // against plain decoding on that same backend
+    rq.model_key = "e:5";
+    std::ostringstream        log5;
+    const q4::backend_factory make5 = [](bool mtp) {
+        std::unique_ptr<draft_fake> f(new draft_fake());
+        f->batch_salt = mtp ? 0x9e3779b97f4a7c15ull : 0;
+        return std::unique_ptr<q4::backend>(std::move(f));
+    };
+    const q4::drafting_choice d5 = q4::choose_drafting(rq, make5, log5);
+    CHECKF(log5.str().find("changed a greedy answer") != std::string::npos && !d5.mtp && !d5.lookup, "%s",
+           log5.str().c_str());
     std::filesystem::remove_all(dir);
 }
 

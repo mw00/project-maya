@@ -290,6 +290,18 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
                 be.reset();  // release the previous backend before allocating the next
                 be     = make(cs[i].mtp);
                 be_mtp = cs[i].mtp;
+                if (i > 0) {
+                    // The greedy reference of this backend: plain decoding of the same requests. A backend made
+                    // with the MTP block can place fewer routed experts in VRAM, so an expert another tier computes
+                    // (with other rounding) can change a near-tie; that is not a drafting error, so the drafted
+                    // answers are held against plain decoding on the backend that drafts.
+                    draft_params plain;
+                    plain.window = 1;
+                    std::vector<std::vector<int32_t>> toks;
+                    measure_drafting(*be, reqs, plain, rq.max_new, std::numeric_limits<double>::infinity(), &toks,
+                                     nullptr);
+                    ref_tokens = toks;
+                }
             }
             draft_params dp;
             dp.mtp    = cs[i].mtp;
