@@ -529,7 +529,7 @@ template <int NT> Q4_DEV void q4k_attn_merge(const q4_item & it, unsigned char *
 
 // host: the launchers' shape checks (q4::error before anything is queued); they return the group-local bytes
 inline bool q4k_packed(const q4a_kv & kv) {
-    return kv.k_bits || kv.k_q4 || kv.v_q4 || kv.tail;
+    return kv.k_bits || kv.k_q4 || kv.v_q4 || kv.tail || kv.clock_base;
 }
 
 inline void q4k_attn_kv_check(const q4a_kv & kv, const char * who) {

@@ -15,6 +15,28 @@
 #include "../q4_kv_config.h"
 
 #if !defined(Q4_GPU_EMU)
+static __global__ void Q4_LAUNCH_BOUNDS(1) q4k_invalidate_entry(q4a_attn_prep a) {
+    q4::kvarn::invalidate(a);
+}
+static __global__ void Q4_LAUNCH_BOUNDS(1) q4k_plan_entry(q4a_attn a, int n) {
+    q4::kvarn::plan(a, n);
+}
+static __global__ void Q4_LAUNCH_BOUNDS(128) q4k_gather_entry(q4a_attn a) {
+    q4::kvarn::gather(q4_item(), a, 128);
+}
+
+static void q4g_clock_check(const q4a_kv & kv) {
+    if (!kv.clock_base) return;
+    const auto & l = kv.clock_layout;
+    const auto want = q4::kv_clock::layout::make(kv.n_ctx, l.capacity * 4, kv.nkv, kv.hd,
+                                                  kv.k_bits, kv.v_bits, kv.k_q4, kv.v_q4);
+    if (kv.kv_type != q4a_kv_q8_0 || !want.bytes || kv.clock_slot_bytes < l.bytes ||
+        want.bytes != l.bytes || want.capacity != l.capacity || want.pools != l.pools ||
+        want.k_bytes != l.k_bytes || want.frame_bytes != l.frame_bytes || want.payload != l.payload ||
+        want.channel_bytes != l.channel_bytes || want.channels_count != l.channels_count || want.groups != l.groups)
+        throw q4::error("attn: incompatible CLOCK layout");
+}
+
 static __global__ void Q4_LAUNCH_BOUNDS(512) q4k_seal_entry(q4a_attn_prep a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4::kvarn::seal_group(q4_item(), lds, a);
@@ -62,6 +84,8 @@ void q4g_attn_prep(q4g_stream_t s, const q4a_attn_prep & a) {
         if (q4k_packed(a.kv) && a.kv.hd != 256) throw q4::error("packed KV requires head dimension 256");
 #if defined(Q4_GPU_EMU)
         if (q4k_packed(a.kv)) throw q4::error("packed KV requires CUDA or HIP");
+#else
+        q4g_clock_check(a.kv);
 #endif
         auto * k = q4k_packed(a.kv) ? &q4k_attn_prep_entry<q4g_attn_nt, true> : &q4k_attn_prep_entry<q4g_attn_nt>;
         Q4_LAUNCH(k, dim3((unsigned) ((rows + 15) / 16), (unsigned) a.seq.T_cap, 1u),
@@ -69,6 +93,11 @@ void q4g_attn_prep(q4g_stream_t s, const q4a_attn_prep & a) {
         Q4G_CHECK(Q4G(GetLastError)());
     }
 #if !defined(Q4_GPU_EMU)
+    if (a.kv.clock_base) {
+        auto * k = &q4k_invalidate_entry;
+        Q4_LAUNCH(k, dim3(1u), dim3(1u), 0, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
     if (a.kv.k_bits) {
         const int groups = (a.seq.T_cap + 127) / 128;
         auto * k = &q4k_seal_entry;
@@ -84,6 +113,7 @@ void q4g_attn(q4g_stream_t s, const q4a_attn & a0, int ta) {
 #if !defined(Q4_GPU_EMU)
     if (q4k_packed(a0.kv) && a0.kv.hd != 256) throw q4::error("packed KV requires head dimension 256");
     auto * packed = q4k_packed(a0.kv) ? q4g_packed_fn(a0.kv.k_bits, a0.kv.v_bits) : nullptr;
+    q4g_clock_check(a0.kv);
 #else
     if (q4k_packed(a0.kv)) throw q4::error("packed KV requires CUDA or HIP");
 #endif
@@ -93,6 +123,14 @@ void q4g_attn(q4g_stream_t s, const q4a_attn & a0, int ta) {
         a.t0        = t0;
 #if !defined(Q4_GPU_EMU)
         if (packed) {
+            if (a.kv.clock_base && a.kp == 4) {
+                auto * plan = &q4k_plan_entry;
+                auto * gather = &q4k_gather_entry;
+                Q4_LAUNCH(plan, dim3(1u), dim3(1u), 0, s, a, n);
+                Q4G_CHECK(Q4G(GetLastError)());
+                Q4_LAUNCH(gather, dim3(128u), dim3(128u), 0, s, a);
+                Q4G_CHECK(Q4G(GetLastError)());
+            }
             Q4_LAUNCH(packed, dim3((unsigned) a.ns_max, (unsigned) ((a.nh + 1) / 2), (unsigned) n),
                       dim3(64u), 0, s, a);
             Q4G_CHECK(Q4G(GetLastError)());
@@ -117,6 +155,9 @@ void q4g_attn_check() {
 #if !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_attn_prep_entry<q4g_attn_nt, true>, q4g_attn_nt, "packed KV prep");
     q4g_check_kernel(&q4k_seal_entry, q4::kvarn::seal_threads, "KVarN seal");
+    q4g_check_kernel(&q4k_invalidate_entry, 1, "CLOCK invalidate");
+    q4g_check_kernel(&q4k_plan_entry, 1, "CLOCK plan");
+    q4g_check_kernel(&q4k_gather_entry, 128, "CLOCK gather");
     q4g_check_kernel(&q4k_packed_entry<0, 0>, 64, "standard packed attention");
     q4::for_each_kvarn_pair([](int k, int v) {
         q4g_check_kernel(q4g_packed_fn(k, v), 64, "KVarN attention");

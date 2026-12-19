@@ -25,7 +25,7 @@ struct allocations {
     }
 };
 
-bool check(int k, int v, int tail, bool q4) {
+bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch = true, bool q8 = false) {
     allocations mem;
     auto * st = mem.make<q4_step>(1);
     *st = {};
@@ -41,7 +41,7 @@ bool check(int k, int v, int tail, bool q4) {
     kv.k_bits = k;
     kv.v_bits = v;
     kv.k_q4 = q4;
-    kv.v_q4 = !v;
+    kv.v_q4 = !v && !q8;
     kv.tail = tail;
     kv.page_cells = 256;
     kv.max_pages = 2;
@@ -51,8 +51,15 @@ bool check(int k, int v, int tail, bool q4) {
     pages[3] = 0;
     kv.page_tab = pages;
     kv.v_off = k ? 4 * tile_bytes(k) : 256 * q4a_kv_row_bytes(q4 ? q4a_kv_q4_0 : q4a_kv_q8_0, hd);
-    kv.page_bytes = kv.v_off + (v ? 4 * tile_bytes(v) : 256 * q4a_kv_row_bytes(q4a_kv_q4_0, hd));
+    kv.page_bytes = kv.v_off + (v ? 4 * tile_bytes(v) : 256 * q4a_kv_row_bytes(q8 ? q4a_kv_q8_0 : q4a_kv_q4_0, hd));
     kv.pages = mem.make<uint8_t>(2 * kv.page_bytes);
+    if (stream) {
+        kv.clock_layout = q4::kv_clock::layout::make(kv.n_ctx, 4096, 1, hd, k, v, q4, kv.v_q4);
+        kv.clock_slot_bytes = kv.clock_layout.bytes;
+        kv.clock_base = mem.make<uint8_t>(2 * kv.clock_slot_bytes);
+        std::fill_n(kv.clock_base, 2 * kv.clock_slot_bytes, uint8_t(0));
+        kv.clock_prefetch = prefetch;
+    }
     kv.ring_cells = 512;
     kv.ring_v_off = 512 * hd * 2;
     kv.ring_slot_bytes = 2 * kv.ring_v_off;
@@ -112,6 +119,24 @@ bool check(int k, int v, int tail, bool q4) {
     q4g_attn_prep(nullptr, p);
     q4g_attn(nullptr, a);
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    if (stream) {
+        const q4::kv_clock::cache idle(kv.clock_layout, kv.clock_base);
+        const q4::kv_clock::cache live(kv.clock_layout, kv.clock_base + kv.clock_slot_bytes);
+        if (idle.lookup(0) >= 0 || live.lookup(0) < 0 || live.lookup(1) >= 0 || live.lookup(31) < 0) return false;
+        vals[0] += 1.f;
+        auto rewrite = p;
+        rewrite.nh = 0;
+        rewrite.k = keys;
+        rewrite.v = vals;
+        st->n0 = 0;
+        st->T = 128;
+        q4g_attn_prep(nullptr, rewrite);
+        if (cudaDeviceSynchronize() != cudaSuccess || live.lookup(0) >= 0 || live.lookup(31) >= 0) return false;
+        st->n0 = start;
+        st->T = tcap;
+        q4g_attn(nullptr, a);
+        if (cudaDeviceSynchronize() != cudaSuccess || live.lookup(0) < 0) return false;
+    }
     for (int r = 0; r < test_cells; ++r) {
         double ss = 0;
         for (int i = 0; i < hd; ++i) ss += keys[r * hd + i] * keys[r * hd + i];
@@ -139,7 +164,7 @@ bool check(int k, int v, int tail, bool q4) {
         } else {
             for (int r = 0; r < test_cells; ++r) {
                 auto * row = isv ? q4a_v_row(kv, 1, r, 0) : q4a_k_row(kv, 1, r, 0);
-                q4::dequantize_row(isv || q4 ? q4a_kv_q4_0 : q4a_kv_q8_0, row, dst.data() + r * hd, hd);
+                q4::dequantize_row((isv && !q8) || q4 ? q4a_kv_q4_0 : q4a_kv_q8_0, row, dst.data() + r * hd, hd);
             }
         }
     }
@@ -168,7 +193,8 @@ bool check(int k, int v, int tail, bool q4) {
             }
         }
     }
-    std::printf("K=%d V=%d q4=%d tail=%d max_error=%.8g\n", k, v, int(q4), tail, err);
+    std::printf("K=%d V=%d q4=%d tail=%d stream=%d prefetch=%d q8=%d max_error=%.8g\n",
+                k, v, int(q4), tail, int(stream), int(prefetch), int(q8), err);
     return err < 1.e-5;
 }
 } // namespace
@@ -176,5 +202,8 @@ bool check(int k, int v, int tail, bool q4) {
 int main() {
     q4g_attn_check();
     return check(6, 4, 128, false) && check(3, 2, 0, false) && check(8, 8, 128, false) &&
-           check(0, 0, 128, false) && check(0, 0, 0, true) ? 0 : 1;
+           check(0, 0, 128, false) && check(0, 0, 0, true) &&
+           check(6, 4, 128, false, true) && check(3, 2, 0, false, true, false) &&
+           check(0, 0, 128, false, true) && check(0, 0, 0, true, true) &&
+           check(0, 0, 0, false, true, false, true) ? 0 : 1;
 }

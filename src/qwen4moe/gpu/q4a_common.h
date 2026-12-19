@@ -11,6 +11,7 @@
 #pragma once
 
 #include "q4_kvarn.h"
+#include "q4_kv_clock.h"
 #include "q4_dev_step.h"  // q4_step
 
 #include <cstddef>
@@ -57,6 +58,10 @@ struct q4a_kv {              // one attention layer's view of the KV pages (3.6)
     uint32_t ring_cells = 0;
     uint64_t ring_slot_bytes = 0, ring_k_off = 0, ring_v_off = 0;
     uint8_t * ring = nullptr;
+    uint8_t * clock_base = nullptr;  // this layer in slot zero
+    uint64_t clock_slot_bytes = 0;
+    q4::kv_clock::layout clock_layout{};
+    bool clock_prefetch = true;
 };
 
 // The KV types, numbered as the GGUF type ids (q4::T_F32, q4::T_F16, q4::T_Q8_0; q4_dev_step.cpp checks the match).
