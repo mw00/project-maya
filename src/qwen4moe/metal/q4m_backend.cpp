@@ -95,6 +95,29 @@ unsigned cdiv(int64_t n, int64_t d) {
     return (unsigned) ((n + d - 1) / d);
 }
 
+// MAYA_Q4M_MOE=0 turns off the Q6_K decode kernels of the routed experts (q4m_moe_up_q6w, q4m_moe_down_q6w; the same
+// bits as the generic ones): read once, at the program's start
+const bool q4m_moe_q6w_env = [] {
+    const char * e = std::getenv("MAYA_Q4M_MOE");
+    return e == nullptr || std::strcmp(e, "0") != 0;
+}();
+
+bool q4m_moe_q6w_on() {
+    return q4m_moe_q6w_env;
+}
+
+// a Q6_K expert weight whose dots run segments of 32 values (n_in >= 512) and whose blocks start at even addresses
+// (q4m_q6k_seg32 reads halfwords and words at or below them inside the block)
+bool q4m_q6w_weight(const q4_wdesc & w, int n_in) {
+    return w.type == q4::T_Q6_K && q4_seg_len(n_in) == 32 && (w.experts != nullptr || w.data != nullptr) &&
+           ((uintptr_t) w.data & 3u) == 0 && (w.expert_stride & 3u) == 0;
+}
+
+// x rows of the decode passes on 16 bytes (float4 loads)
+bool q4m_q6w_rows(const float * x, int32_t ld) {
+    return ((uintptr_t) x & 15u) == 0 && (ld & 3) == 0;
+}
+
 // the name of a weight type in the entry points' names (q4m_gemv_Q4_K_1, ...): nullptr for a type of no Metal kernel
 const char * type_name(uint32_t type) {
     switch (type) {
@@ -459,6 +482,8 @@ void q4m_moe_fill(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
     o.launch(l, "q4m_moe_fill", q4m_grid{ (unsigned) a.T, 1u, 1u }, q4m_moe_small_nt, 0, a);
 }
 
+// the decode gate/up: q4m_moe_up_q6w for Q6_K at segments of 32 (metal/q4m_moe.metal: the bits of q4k_moe_up, the
+// Q6_K codes from aligned words), else q4k_moe_up's instance of the type
 void q4m_moe_up(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
     q4a_check_moe(a);
     if (a.k_il == 0) {
@@ -469,13 +494,21 @@ void q4m_moe_up(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
     acc_rows(acc, a.cur, a.T, a.ldx, a.n_embd, false);
     acc_rows(acc, a.sel, a.T, a.lsel, a.k_il, false);
     acc_rows(acc, a.act, (int64_t) a.T * a.k0, a.lda, a.n_ff, true);
+    const bool merged = q4a_moe_merged(a);
+    if (q4m_moe_q6w_on() && q4m_q6w_weight(merged ? a.gate_up : a.gate, a.n_embd) &&
+        (merged || q4m_q6w_weight(a.up, a.n_embd)) && q4m_q6w_rows(a.cur, a.ldx)) {
+        o.launch(l, "q4m_moe_up_q6w", q4m_grid{ cdiv(a.n_ff, q4m_moe_small_nt / 16), (unsigned) a.k_il, (unsigned) a.T },
+                 q4m_moe_small_nt, 0, a, &acc);
+        return;
+    }
     o.launch(l, typed("q4m_moe_up", q4a_moe_gu_type(a)).c_str(),
              q4m_grid{ cdiv(a.n_ff, 16), (unsigned) a.k_il, (unsigned) a.T }, q4m_moe_nt, 0, a, &acc);
 }
 
-// The slots' d rows in parallel into the lane buffer (q4m_moe_down_dec_*), then the combine in slot order
-// (q4m_moe_combine): the arithmetic of q4k_moe_down, which runs a row's slots one after another. The lane buffer holds
-// the CPU lane's rows of the slots whose expert is not resident (those the device pass skips).
+// The slots' d rows in parallel into the lane buffer (q4m_moe_down_dec_*, or q4m_moe_down_q6w for Q6_K at segments of
+// 32), then the combine in slot order (q4m_moe_combine): the arithmetic of q4k_moe_down, which runs a row's slots one
+// after another. The lane buffer holds the CPU lane's rows of the slots whose expert is not resident (those the device
+// pass skips).
 void q4m_moe_down(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
     q4a_check_moe(a);
     if (a.k_il == 0) {
@@ -488,8 +521,10 @@ void q4m_moe_down(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
         acc_rows(dec, a.sel, a.T, a.lsel, a.k_il, false);
         acc_rows(dec, a.act, slots, a.lda, a.n_ff, false);
         acc_rows(dec, a.lane, slots, a.ldlane, a.n_embd, true);
-        o.launch(l, typed("q4m_moe_down_dec", a.down.type).c_str(),
-                 q4m_grid{ cdiv(a.n_embd, 16), (unsigned) (a.T * a.k_il), 1u }, q4m_moe_nt, 0, a, &dec);
+        const bool        q6w  = q4m_moe_q6w_on() && q4m_q6w_weight(a.down, a.n_ff) && q4m_q6w_rows(a.act, a.lda);
+        const std::string name = q6w ? std::string("q4m_moe_down_q6w") : typed("q4m_moe_down_dec", a.down.type);
+        o.launch(l, name.c_str(), q4m_grid{ cdiv(a.n_embd, 16), (unsigned) (a.T * a.k_il), 1u }, q4m_moe_nt, 0, a,
+                 &dec);
         q4m_moe_combine(o, l, a);
         return;
     }
