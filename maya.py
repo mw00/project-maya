@@ -2342,6 +2342,9 @@ def intel_ds4_aot_target(pc: dict) -> str | None:
     name = ((pc.get("gpus") or [{}])[0].get("name") or "")
     did = re.search(r"\b(?:0x)?([0-9a-f]{4})\)?\]?\s*$", name, re.I)   # (Linux's own names: "Intel Arc (..., e20b)")
     did = did.group(1).lower() if did else ""
+    # Battlemage G31 (Arc Pro B65 / B70) before G21: its device ids share G21's e2 prefix
+    if did in ("e220", "e221", "e222", "e223") or re.search(r"Arc\S*\s+(?:Pro\s+)?B(?:65|70)\b", name):
+        return "intel_gpu_bmg_g31"
     if re.search(r"Arc\S*\s+B\d{3}", name) or did.startswith("e2"):
         return "intel_gpu_bmg_g21"
     if did in ("56a0", "56a1", "56a2", "5690", "5691", "5692"):

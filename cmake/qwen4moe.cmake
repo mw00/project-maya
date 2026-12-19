@@ -14,7 +14,7 @@
 # CUDA 12.8, without 70 from CUDA 13; headless machines with no local GPU fall back to "all"), Q4_CUDA_NVCC_THREADS
 # (nvcc --threads when building >1 CUDA arch; default: up to 4), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;
 # gfx950 (not on Windows); gfx1030;gfx1031;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
-# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
+# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
 # under ASan and UBSan).
 # -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
 # in engine-only / standalone builds; Q4_CUDA_ARCHITECTURES wins over it. -DCMAKE_HIP_ARCHITECTURES counts when this
@@ -59,18 +59,18 @@ if(MAYA_QWEN4MOE)
   set(_q4_sycl_targets_list "${Q4_SYCL_TARGETS}")
   if(NOT _q4_sycl_targets_list)
     if(WIN32)
-      set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10")
+      set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10")
     elseif(MAYA_ENABLE_SYCL)
       unset(_q4_ocloc CACHE)
       find_program(_q4_ocloc ocloc)
       if(_q4_ocloc)
-        set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10")
+        set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10")
       else()
         set(_q4_sycl_targets_list "spir64")
         message(STATUS "qwen4moe SYCL: ocloc not found - building spir64 (JIT) without ahead-of-time Arc targets; install intel-ocloc for full Arc prompt speed")
       endif()
     else()
-      set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10")
+      set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10")
     endif()
   endif()
   string(REPLACE ";" "," _q4_sycl_targets "${_q4_sycl_targets_list}")
