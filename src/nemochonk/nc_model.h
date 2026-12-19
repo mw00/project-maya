@@ -125,7 +125,7 @@ struct layer_tensors {
 
     // MoE
     const gguf_tensor * hc_moe_read = nullptr;
-    const gguf_tensor * ffn_pre_exp_norm = nullptr;
+    const gguf_tensor * ffn_pre_exp_norm = nullptr;  // MTP block: null when its MoE has no shortcut (Flash)
     const gguf_tensor * ffn_gate_inp = nullptr;
     const gguf_tensor * ffn_exp_probs_b = nullptr;
     const gguf_tensor * ffn_latent_down = nullptr;

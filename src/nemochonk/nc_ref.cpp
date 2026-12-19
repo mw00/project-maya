@@ -816,6 +816,10 @@ struct ref_engine::impl {
                 matmul(l.ffn_up, normed_ffn.data(), E, T, act.data(), F);
                 for (int64_t i = 0; i < T * F; ++i) { act[(size_t) i] = clamped_relu2f_(act[(size_t) i], 16.0f); }
                 matmul(l.ffn_down, act.data(), F, T, ffn_out.data(), E);
+            } else if (l.ffn_pre_exp_norm.empty()) {
+                // no shortcut (NemoChonk Flash's MTP): the router and the latent down read the same ffn-normed
+                // post-attention state as the shared expert
+                moe_forward(l, normed_ffn.data(), normed_ffn.data(), T, ffn_out.data());
             } else {
                 std::vector<float> shortcut_norm((size_t) (T * E));
                 rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());

@@ -22913,6 +22913,11 @@ class cuda_backend final : public backend {
                     l.ffn_down = mat(t.ffn_down);
                 } else {
                     if (!t.is_mtp) { l.hc_moe_read = fptr(t.hc_moe_read); }
+                    if (t.ffn_pre_exp_norm == nullptr) {
+                        throw error("cuda backend: the MTP block's MoE has no shortcut (shortcut_moe_pre_norm, as in NemoChonk "
+                                    "Flash): the GPU MTP path routes from the shortcut and does not run it yet (use --backend cpu, "
+                                    "or drafting without MTP)");
+                    }
                     l.ffn_pre_exp_norm = fptr(t.ffn_pre_exp_norm);
                     l.router_bias_d = fptr(t.ffn_exp_probs_b);
                     l.ffn_routed_norm = fptr(t.ffn_routed_norm);
@@ -23852,6 +23857,11 @@ class cuda_backend final : public backend {
                             l.ffn_down = upload_col_slice(t.ffn_down, di, fd0_l[(size_t) di], fdn_l[(size_t) di], uploaded_vram);
                         } else {
                             if (!t.is_mtp) { l.hc_moe_read = upload_float_dev(*t.hc_moe_read, di, uploaded_vram); }
+                            if (t.ffn_pre_exp_norm == nullptr) {
+                                throw error("cuda backend: the MTP block's MoE has no shortcut (shortcut_moe_pre_norm, as in NemoChonk "
+                                            "Flash): the GPU MTP path routes from the shortcut and does not run it yet (use --backend cpu, "
+                                            "or drafting without MTP)");
+                            }
                             l.ffn_pre_exp_norm = upload_float_dev(*t.ffn_pre_exp_norm, di, uploaded_vram);
                             l.router_bias_d = upload_float_dev(*t.ffn_exp_probs_b, di, uploaded_vram);
                             l.ffn_routed_norm = upload_float_dev(*t.ffn_routed_norm, di, uploaded_vram);
