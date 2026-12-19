@@ -22284,14 +22284,18 @@ class cuda_backend final : public backend {
         };
         auto idx_cap_for = [&](int bm, uint64_t score_budget) -> int {
             if (n_ctx_ == 0 || idx_score_row_b == 0) { return 1; }
-            const int by_budget = (bm > kBatchMax)
-                ? std::min<int>(bm, (int) std::min<uint64_t>(64ull, std::max<uint64_t>(1ull, score_budget / idx_score_row_b)))
+            const uint64_t max_rows = (bm >= 256) ? 64ull : 32ull;
+            const int by_budget = (bm >= 16)
+                ? std::min<int>(bm, (int) std::min<uint64_t>(max_rows, std::max<uint64_t>(1ull, score_budget / idx_score_row_b)))
                 : 1;
             if (n_ctx_ <= 262144) {
                 const int floor_256k = (bm >= 512 ? 32 : (bm >= 256 ? 16 : kVerifyWindow));
                 return std::max<int>(floor_256k, by_budget);
             }
             return by_budget;
+        };
+        auto mqa_cap_for = [&](int bm, int idx_cap) -> int {
+            return (bm >= 256) ? 64 : std::max<int>(kVerifyWindow, std::min<int>(idx_cap, 32));
         };
         const bool ar_f16_plan = (env_flag("MAYA_NC_AR_F16") != 0);
         auto ws_bytes_for_dev = [&](size_t di_idx, int bm, uint64_t score_budget) -> uint64_t {
@@ -22353,7 +22357,7 @@ class cuda_backend final : public backend {
                                     (size_t) q8_cap * (q8_max_in / 4u + q8_max_in / 32u) +
                                     (size_t) bm * 2u + ((dma_el + 255u) / 256u) + ((dma_el1 + 255u) / 256u);
             const int idx_cap     = idx_cap_for(bm, score_budget);
-            const int mqa_cap     = (bm >= 256) ? 64 : kVerifyWindow;
+            const int mqa_cap     = mqa_cap_for(bm, idx_cap);
             const size_t sc_str   = (size_t) ((n_ctx_ + 3u) & ~3u);
             const size_t topk_cap = (size_t) std::max(idx_cap, kVerifyWindow);
             const size_t attn_fl  = (size_t) idx_cap * sc_str + (size_t) (h_w * topk_) +
@@ -22585,11 +22589,28 @@ class cuda_backend final : public backend {
         }
 #endif
         // Pick the largest scores_idx budget that fits alongside the chosen batch_max_ on every device.
-        idx_score_budget = idx_budget_lo;
+        // When VRAM is tight (e.g. batch_max_ == 64), try to keep at least 16 rows (one WMMA indexer tile)
+        // before falling back to the minimal scalar budget.
+        const uint64_t idx_budget_wmma = (n_ctx_ > 0 && idx_score_row_b > 0)
+            ? std::min<uint64_t>(idx_budget_lo, 16ull * idx_score_row_b)
+            : idx_budget_lo;
         if (all_devs_fit(batch_max_, idx_budget_hi)) {
             idx_score_budget = idx_budget_hi;
         } else if (all_devs_fit(batch_max_, idx_budget_mid)) {
             idx_score_budget = idx_budget_mid;
+        } else if (all_devs_fit(batch_max_, idx_budget_lo)) {
+            idx_score_budget = idx_budget_lo;
+        } else if (idx_budget_wmma < idx_budget_lo && all_devs_fit(batch_max_, idx_budget_wmma)) {
+            idx_score_budget = idx_budget_wmma;
+        } else {
+            bool raw_wmma_ok = (idx_budget_wmma > 0 && batch_max_ >= 16);
+            const uint64_t slack = (safety > (64ull << 20)) ? (safety - (64ull << 20)) : 0ull;
+            for (size_t di_idx = 0; di_idx < devs_.size() && raw_wmma_ok; ++di_idx) {
+                if (ws_bytes_for_dev(di_idx, batch_max_, idx_budget_wmma) > dev_avail[di_idx] + slack) {
+                    raw_wmma_ok = false;
+                }
+            }
+            idx_score_budget = raw_wmma_ok ? idx_budget_wmma : 0ull;
         }
         idx_batch_max_ = idx_cap_for(batch_max_, idx_score_budget);
 #if defined(MAYA_USE_HIP)
@@ -22932,7 +22953,7 @@ class cuda_backend final : public backend {
             w.x16 = reinterpret_cast<__half *>(w.take(x16_floats));
             w.idx_score_stride = (int) ((n_ctx_ + 3u) & ~3u);
             w.idx_batch_cap    = idx_batch_max_;
-            w.mqa_batch_cap    = (batch_max_ >= 256) ? 64 : kVerifyWindow;
+            w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
             w.scores_idx       = w.take((size_t) w.idx_batch_cap * (size_t) w.idx_score_stride);
             w.scores_attn      = w.take((size_t) (h_w * topk_));
             const size_t topk_cap = (size_t) std::max(w.idx_batch_cap, kVerifyWindow);
@@ -26297,6 +26318,9 @@ class cuda_backend final : public backend {
     std::map<TpGraphKey, CpuMoeFullGraphEntry> cpu_moe_full_graphs_;
     bool layer_graph_oom_ = false;
     bool mtp_graph_oom_ = false;
+    bool pipe_graph_oom_ = false;
+    bool tp_graph_oom_ = false;
+    bool mixed_graph_oom_ = false;
     bool               ablate_set_ = false;
     std::vector<float> ablate_scale_;
     std::vector<float> ablate_cap_buf_;
@@ -33226,7 +33250,7 @@ class cuda_backend final : public backend {
 #endif
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
 #if !defined(MAYA_USE_SYCL)
-        const bool can_mixed_graph = mtp_graph_on && mixed_graph_on_ && mixed_helper_ && mixed_flag_sync_ &&
+        const bool can_mixed_graph = mtp_graph_on && mixed_graph_on_ && (!mixed_graph_oom_) && mixed_helper_ && mixed_flag_sync_ &&
                                      (n_lead_devs_ == 1) && (helper_di_ >= 0) && mtp_layer_.has_helper &&
                                      layer_can_flag_sync(mtp_layer_, T) &&
                                      (T <= std::min(kVerifyWindow + 1, (int) batch_max_)) && (!mtp_token_embd_on_host_) &&
@@ -33358,47 +33382,79 @@ class cuda_backend final : public backend {
                 cudaSetDevice(d.runtime);
                 NCCK(cudaStreamSynchronize(gst));
                 MixedGraphEntry ent;
+                cudaError_t gerr = cudaSuccess;
                 cudaSetDevice(helper.runtime);
                 cudaGraph_t hgr = nullptr;
-                NCCK(cudaStreamBeginCapture(helper.stream, cudaStreamCaptureModeRelaxed));
-                enqueue_helper_moe_flag_ops(mtp_layer_, T, helper.stream);
-                NCCK(cudaStreamEndCapture(helper.stream, &hgr));
-                NCCK(cudaGraphInstantiate(&ent.helper_exec, hgr, 0));
-                NCCK(cudaGraphDestroy(hgr));
+                gerr = cudaStreamBeginCapture(helper.stream, cudaStreamCaptureModeRelaxed);
+                if (gerr == cudaSuccess) {
+                    enqueue_helper_moe_flag_ops(mtp_layer_, T, helper.stream);
+                    gerr = cudaStreamEndCapture(helper.stream, &hgr);
+                }
+                if (gerr == cudaSuccess) {
+                    gerr = cudaGraphInstantiate(&ent.helper_exec, hgr, 0);
+                }
+                if (hgr) { (void) cudaGraphDestroy(hgr); }
+                if (gerr == cudaSuccess) {
+                    cudaSetDevice(d.runtime);
+                    cudaGraph_t lgr = nullptr;
+                    gerr = cudaStreamBeginCapture(gst, cudaStreamCaptureModeRelaxed);
+                    if (gerr == cudaSuccess) {
+                        emit_mtp_body(gst, /*use_d_pos0=*/true, /*use_flag_sync=*/true);
+                        gerr = cudaStreamEndCapture(gst, &lgr);
+                    }
+                    if (gerr == cudaSuccess) {
+                        gerr = cudaGraphInstantiate(&ent.lead_exec, lgr, 0);
+                    }
+                    if (lgr) { (void) cudaGraphDestroy(lgr); }
+                }
+                if (gerr != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    if (ent.helper_exec) {
+                        cudaSetDevice(helper.runtime);
+                        (void) cudaGraphExecDestroy(ent.helper_exec);
+                    }
+                    if (ent.lead_exec) {
+                        cudaSetDevice(d.runtime);
+                        (void) cudaGraphExecDestroy(ent.lead_exec);
+                    }
+                    cudaSetDevice(d.runtime);
+                    if (!mixed_graph_oom_) {
+                        std::fprintf(stderr, "nemochonk: MTP mixed graph capture/instantiate failed (%s); falling back to eager decode\n",
+                                     cudaGetErrorString(gerr));
+                    }
+                    mixed_graph_oom_ = true;
+                    it = mtp_mixed_graphs_.end();
+                } else {
+                    it = mtp_mixed_graphs_.emplace(key, ent).first;
+                }
+            }
+            if (it != mtp_mixed_graphs_.end()) {
+                const uint32_t seq_no = ++mixed_flag_seq_;
+                *const_cast<volatile uint32_t *>(&h_mixed_flags_[mixed_seq_off_]) = seq_no;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 cudaSetDevice(d.runtime);
-                cudaGraph_t lgr = nullptr;
-                NCCK(cudaStreamBeginCapture(gst, cudaStreamCaptureModeRelaxed));
-                emit_mtp_body(gst, /*use_d_pos0=*/true, /*use_flag_sync=*/true);
-                NCCK(cudaStreamEndCapture(gst, &lgr));
-                NCCK(cudaGraphInstantiate(&ent.lead_exec, lgr, 0));
-                NCCK(cudaGraphDestroy(lgr));
-                it = mtp_mixed_graphs_.emplace(key, ent).first;
+                NCCK(cudaMemcpyAsync(w.d_tokens, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, gst));
+                NCCK(cudaMemcpyAsync(w.d_pos0, &pos0, sizeof(int64_t), cudaMemcpyHostToDevice, gst));
+                cudaSetDevice(helper.runtime);
+                NCCK(cudaGraphLaunch(it->second.helper_exec, helper.stream));
+                mixed_graph_dirty_helper_ = true;
+                cudaSetDevice(d.runtime);
+                NCCK(cudaGraphLaunch(it->second.lead_exec, gst));
+                st.mtp_kv.n = pos0 + T;
+                if (want_top && best_out && p_top_out) {
+                    int32_t bid = -1;
+                    float   pt  = 0.0f;
+                    NCCK(cudaMemcpyAsync(&bid, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, gst));
+                    NCCK(cudaMemcpyAsync(&pt, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost, gst));
+                    NCCK(cudaStreamSynchronize(gst));
+                    if (bid == 0x7fffffff || pt < 0.0f) { bid = -1; pt = 0.0f; }
+                    *best_out  = bid;
+                    *p_top_out = pt;
+                } else {
+                    NCCK(cudaStreamSynchronize(gst));
+                }
+                return;
             }
-            const uint32_t seq_no = ++mixed_flag_seq_;
-            *const_cast<volatile uint32_t *>(&h_mixed_flags_[mixed_seq_off_]) = seq_no;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            cudaSetDevice(d.runtime);
-            NCCK(cudaMemcpyAsync(w.d_tokens, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, gst));
-            NCCK(cudaMemcpyAsync(w.d_pos0, &pos0, sizeof(int64_t), cudaMemcpyHostToDevice, gst));
-            cudaSetDevice(helper.runtime);
-            NCCK(cudaGraphLaunch(it->second.helper_exec, helper.stream));
-            mixed_graph_dirty_helper_ = true;
-            cudaSetDevice(d.runtime);
-            NCCK(cudaGraphLaunch(it->second.lead_exec, gst));
-            st.mtp_kv.n = pos0 + T;
-            if (want_top && best_out && p_top_out) {
-                int32_t bid = -1;
-                float   pt  = 0.0f;
-                NCCK(cudaMemcpyAsync(&bid, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, gst));
-                NCCK(cudaMemcpyAsync(&pt, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost, gst));
-                NCCK(cudaStreamSynchronize(gst));
-                if (bid == 0x7fffffff || pt < 0.0f) { bid = -1; pt = 0.0f; }
-                *best_out  = bid;
-                *p_top_out = pt;
-            } else {
-                NCCK(cudaStreamSynchronize(gst));
-            }
-            return;
         }
 #endif
 
@@ -33411,13 +33467,21 @@ class cuda_backend final : public backend {
             if (captured_now) {
                 cudaGraph_t gr = nullptr;
                 cudaGraphExec_t exec = nullptr;
-                NCCK(cudaStreamBeginCapture(gst, cudaStreamCaptureModeRelaxed));
-                emit_mtp_body(gst, /*use_d_pos0=*/true, /*use_flag_sync=*/false);
-                NCCK(cudaStreamEndCapture(gst, &gr));
-                const cudaError_t ie = cudaGraphInstantiate(&exec, gr, 0);
-                NCCK(cudaGraphDestroy(gr));
+                cudaError_t ie = cudaStreamBeginCapture(gst, cudaStreamCaptureModeRelaxed);
+                if (ie == cudaSuccess) {
+                    emit_mtp_body(gst, /*use_d_pos0=*/true, /*use_flag_sync=*/false);
+                    ie = cudaStreamEndCapture(gst, &gr);
+                }
+                if (ie == cudaSuccess) {
+                    ie = cudaGraphInstantiate(&exec, gr, 0);
+                }
+                if (gr) { (void) cudaGraphDestroy(gr); }
                 if (ie != cudaSuccess) {
                     (void) cudaGetLastError();
+                    if (!mtp_graph_oom_) {
+                        std::fprintf(stderr, "nemochonk: MTP graph capture/instantiate failed (%s); falling back to eager decode\n",
+                                     cudaGetErrorString(ie));
+                    }
                     mtp_graph_oom_ = true;
                     it = mtp_pipe_graphs_.end();
                 } else {
@@ -34389,53 +34453,87 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && (embd == nullptr) && (T <= kVerifyWindow) &&
+        const bool can_graph = graph_on && (!mtp_graph_oom_) && (embd == nullptr) && (T <= kVerifyWindow) &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
 #endif
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
         const uint8_t flag_k  = (uint8_t) ((h_src_mode & 1) | (want_h_out ? 2 : 0));
         const uint8_t mode_k  = (uint8_t) ((want_logits ? 1 : 0) | (want_top ? 2 : 0));
+        bool ran_graph = false;
         if (can_graph) {
             TpGraphKey key{&st, T, use_sel, flag_k, mode_k, 0u, (uint8_t) st.kv_mode};
             auto it = mtp_graphs_.find(key);
             if (it == mtp_graphs_.end()) {
                 TpGraphEntry ent;
                 std::vector<cudaGraph_t> graphs((size_t) tp_n_, nullptr);
+                cudaError_t gerr = cudaSuccess;
+                int cap_n = 0;
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaStreamBeginCapture(devs_[(size_t) di].stream, cudaStreamCaptureModeRelaxed));
+                    gerr = cudaStreamBeginCapture(devs_[(size_t) di].stream, cudaStreamCaptureModeRelaxed);
+                    if (gerr != cudaSuccess) { break; }
+                    ++cap_n;
                 }
-                ent.n_syncs = run_mtp_batch_tp_impl(st, tokens, nullptr, pos0, T, h_src_mode, want_h_out,
-                                                    want_logits, want_top, use_sel != 0, /*use_d_pos0=*/true);
+                if (gerr == cudaSuccess) {
+                    ent.n_syncs = run_mtp_batch_tp_impl(st, tokens, nullptr, pos0, T, h_src_mode, want_h_out,
+                                                        want_logits, want_top, use_sel != 0, /*use_d_pos0=*/true);
+                }
+                for (int di = 0; di < cap_n; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    const cudaError_t ee = cudaStreamEndCapture(devs_[(size_t) di].stream, &graphs[(size_t) di]);
+                    if (gerr == cudaSuccess && ee != cudaSuccess) { gerr = ee; }
+                }
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaStreamEndCapture(devs_[(size_t) di].stream, &graphs[(size_t) di]));
-                    NCCK(cudaGraphInstantiate(&ent.execs[di], graphs[(size_t) di], 0));
-                    NCCK(cudaGraphDestroy(graphs[(size_t) di]));
+                    if (gerr == cudaSuccess && graphs[(size_t) di]) {
+                        const cudaError_t ie = cudaGraphInstantiate(&ent.execs[di], graphs[(size_t) di], 0);
+                        if (ie != cudaSuccess) { gerr = ie; }
+                    }
+                    if (graphs[(size_t) di]) { (void) cudaGraphDestroy(graphs[(size_t) di]); }
                 }
-                it = mtp_graphs_.emplace(key, ent).first;
+                if (gerr != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (int di = 0; di < tp_n_; ++di) {
+                        if (ent.execs[di]) {
+                            cudaSetDevice(devs_[(size_t) di].runtime);
+                            (void) cudaGraphExecDestroy(ent.execs[di]);
+                        }
+                    }
+                    if (!mtp_graph_oom_) {
+                        std::fprintf(stderr, "nemochonk: TP MTP graph capture/instantiate failed (%s); falling back to eager decode\n",
+                                     cudaGetErrorString(gerr));
+                    }
+                    mtp_graph_oom_ = true;
+                    it = mtp_graphs_.end();
+                } else {
+                    it = mtp_graphs_.emplace(key, ent).first;
+                }
             }
-            const uint32_t seq_base = ar_seq_base_ + 1u;
-            ar_seq_base_ += std::max<uint32_t>(1u, it->second.n_syncs);
-            cudaSetDevice(devs_[0].runtime);
-            NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
-                                 cudaMemcpyHostToDevice, devs_[0].stream));
-            for (int di = 0; di < tp_n_; ++di) {
-                DevCtx & d = devs_[(size_t) di];
-                cudaSetDevice(d.runtime);
-                NCCK(cudaMemcpyAsync(d.ws.d_pos0, &pos0, sizeof(int64_t), cudaMemcpyHostToDevice, d.stream));
-                NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+            if (it != mtp_graphs_.end()) {
+                const uint32_t seq_base = ar_seq_base_ + 1u;
+                ar_seq_base_ += std::max<uint32_t>(1u, it->second.n_syncs);
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, devs_[0].stream));
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    NCCK(cudaMemcpyAsync(d.ws.d_pos0, &pos0, sizeof(int64_t), cudaMemcpyHostToDevice, d.stream));
+                    NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    NCCK(cudaGraphLaunch(it->second.execs[di], d.stream));
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                }
+                ran_graph = true;
             }
-            for (int di = 0; di < tp_n_; ++di) {
-                DevCtx & d = devs_[(size_t) di];
-                cudaSetDevice(d.runtime);
-                NCCK(cudaGraphLaunch(it->second.execs[di], d.stream));
-            }
-            for (int di = 0; di < tp_n_; ++di) {
-                cudaSetDevice(devs_[(size_t) di].runtime);
-                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
-            }
-        } else {
+        }
+        if (!ran_graph) {
             const uint32_t seq_base = ar_seq_base_ + 1u;
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -35453,7 +35551,7 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && !capturing && (embd == nullptr) && (T <= kVerifyWindow) &&
+        const bool can_graph = graph_on && (!tp_graph_oom_) && !capturing && (embd == nullptr) && (T <= kVerifyWindow) &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
 #endif
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
@@ -35465,6 +35563,7 @@ class cuda_backend final : public backend {
             host_vram_hits_    += (uint64_t) T * (uint64_t) k_ * n_moe;
             host_vram_lookups_ += (uint64_t) T * (uint64_t) k_ * n_moe;
         }
+        bool ran_graph = false;
         if (can_graph) {
             TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k,
                            do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) st.kv_mode};
@@ -35473,42 +35572,75 @@ class cuda_backend final : public backend {
                 last_step_warmup_ = true;
                 TpGraphEntry ent;
                 std::vector<cudaGraph_t> graphs((size_t) tp_n_, nullptr);
+                cudaError_t gerr = cudaSuccess;
+                int cap_n = 0;
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaStreamBeginCapture(devs_[(size_t) di].stream, cudaStreamCaptureModeRelaxed));
+                    gerr = cudaStreamBeginCapture(devs_[(size_t) di].stream, cudaStreamCaptureModeRelaxed);
+                    if (gerr != cudaSuccess) { break; }
+                    ++cap_n;
                 }
-                ent.n_syncs = run_tokens_batch_tp_impl(st, tokens, nullptr, pos0, T, lmode, want_argmax, save_vw,
-                                                       use_sel != 0, /*use_d_pos0=*/true,
-                                                       do_ablate, false, ablate_capture_mode::writes);
+                if (gerr == cudaSuccess) {
+                    ent.n_syncs = run_tokens_batch_tp_impl(st, tokens, nullptr, pos0, T, lmode, want_argmax, save_vw,
+                                                           use_sel != 0, /*use_d_pos0=*/true,
+                                                           do_ablate, false, ablate_capture_mode::writes);
+                }
+                for (int di = 0; di < cap_n; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    const cudaError_t ee = cudaStreamEndCapture(devs_[(size_t) di].stream, &graphs[(size_t) di]);
+                    if (gerr == cudaSuccess && ee != cudaSuccess) { gerr = ee; }
+                }
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaStreamEndCapture(devs_[(size_t) di].stream, &graphs[(size_t) di]));
-                    NCCK(cudaGraphInstantiate(&ent.execs[di], graphs[(size_t) di], 0));
-                    NCCK(cudaGraphDestroy(graphs[(size_t) di]));
+                    if (gerr == cudaSuccess && graphs[(size_t) di]) {
+                        const cudaError_t ie = cudaGraphInstantiate(&ent.execs[di], graphs[(size_t) di], 0);
+                        if (ie != cudaSuccess) { gerr = ie; }
+                    }
+                    if (graphs[(size_t) di]) { (void) cudaGraphDestroy(graphs[(size_t) di]); }
                 }
-                it = tp_graphs_.emplace(key, ent).first;
+                if (gerr != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (int di = 0; di < tp_n_; ++di) {
+                        if (ent.execs[di]) {
+                            cudaSetDevice(devs_[(size_t) di].runtime);
+                            (void) cudaGraphExecDestroy(ent.execs[di]);
+                        }
+                    }
+                    if (!tp_graph_oom_) {
+                        std::fprintf(stderr, "nemochonk: TP graph capture/instantiate failed (%s); falling back to eager decode\n",
+                                     cudaGetErrorString(gerr));
+                    }
+                    tp_graph_oom_ = true;
+                    it = tp_graphs_.end();
+                } else {
+                    it = tp_graphs_.emplace(key, ent).first;
+                }
             }
-            const uint32_t seq_base = ar_seq_base_ + 1u;
-            ar_seq_base_ += std::max<uint32_t>(1u, it->second.n_syncs);
-            cudaSetDevice(devs_[0].runtime);
-            NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
-                                 cudaMemcpyHostToDevice, devs_[0].stream));
-            for (int di = 0; di < tp_n_; ++di) {
-                DevCtx & d = devs_[(size_t) di];
-                cudaSetDevice(d.runtime);
-                NCCK(cudaMemcpyAsync(d.ws.d_pos0, &pos0, sizeof(int64_t), cudaMemcpyHostToDevice, d.stream));
-                NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+            if (it != tp_graphs_.end()) {
+                const uint32_t seq_base = ar_seq_base_ + 1u;
+                ar_seq_base_ += std::max<uint32_t>(1u, it->second.n_syncs);
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, devs_[0].stream));
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    NCCK(cudaMemcpyAsync(d.ws.d_pos0, &pos0, sizeof(int64_t), cudaMemcpyHostToDevice, d.stream));
+                    NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    NCCK(cudaGraphLaunch(it->second.execs[di], d.stream));
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                }
+                ran_graph = true;
             }
-            for (int di = 0; di < tp_n_; ++di) {
-                DevCtx & d = devs_[(size_t) di];
-                cudaSetDevice(d.runtime);
-                NCCK(cudaGraphLaunch(it->second.execs[di], d.stream));
-            }
-            for (int di = 0; di < tp_n_; ++di) {
-                cudaSetDevice(devs_[(size_t) di].runtime);
-                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
-            }
-        } else {
+        }
+        if (!ran_graph) {
             const uint32_t seq_base = ar_seq_base_ + 1u;
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -35808,8 +35940,8 @@ class cuda_backend final : public backend {
 #endif
                                (T <= kVerifyWindow) &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
-        const bool use_pipe_graph = can_graph && !pipe_segs_.empty() && pipe_segs_[0].di == 0;
-        const bool use_mixed_graph = mixed_graph_on_ && !capturing && mixed_helper_ && mixed_flag_sync_ &&
+        const bool use_pipe_graph = can_graph && (!pipe_graph_oom_) && !pipe_segs_.empty() && pipe_segs_[0].di == 0;
+        const bool use_mixed_graph = mixed_graph_on_ && (!mixed_graph_oom_) && !capturing && mixed_helper_ && mixed_flag_sync_ &&
                                      (n_lead_devs_ == 1) && (embd == nullptr) && (!any_ssd_) &&
                                      !(any_ram_ && cpu_moe_) && (!token_embd_on_host_) && (!use_vram_stage_) &&
                                      (!promote_enabled_) && (T <= kVerifyWindow) &&
@@ -35869,6 +36001,7 @@ class cuda_backend final : public backend {
         if (!use_mixed_graph) {
             drain_mixed_helper_if_needed();
         }
+        bool ran_graph = false;
         if (use_mixed_graph) {
             TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k,
                            do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) st.kv_mode};
@@ -35882,68 +36015,102 @@ class cuda_backend final : public backend {
                 cudaSetDevice(d0.runtime);
                 NCCK(cudaStreamSynchronize(d0.stream));
                 MixedGraphEntry ent;
+                cudaError_t gerr = cudaSuccess;
                 // 1. Capture Helper's 28 MoE layers (coherent flag wait -> MXFP4 experts -> coherent flag signal)
                 cudaSetDevice(helper.runtime);
                 cudaGraph_t hgr = nullptr;
-                NCCK(cudaStreamBeginCapture(helper.stream, cudaStreamCaptureModeRelaxed));
-                for (uint32_t il = 0; il < n_layer_; ++il) {
-                    LayerGpu & l = layers_[il];
-                    if (l.has_helper && layer_can_flag_sync(l, T)) {
-                        enqueue_helper_moe_flag_ops(l, T, helper.stream);
+                gerr = cudaStreamBeginCapture(helper.stream, cudaStreamCaptureModeRelaxed);
+                if (gerr == cudaSuccess) {
+                    for (uint32_t il = 0; il < n_layer_; ++il) {
+                        LayerGpu & l = layers_[il];
+                        if (l.has_helper && layer_can_flag_sync(l, T)) {
+                            enqueue_helper_moe_flag_ops(l, T, helper.stream);
+                        }
                     }
+                    gerr = cudaStreamEndCapture(helper.stream, &hgr);
                 }
-                NCCK(cudaStreamEndCapture(helper.stream, &hgr));
-                NCCK(cudaGraphInstantiate(&ent.helper_exec, hgr, 0));
-                NCCK(cudaGraphDestroy(hgr));
+                if (gerr == cudaSuccess) {
+                    gerr = cudaGraphInstantiate(&ent.helper_exec, hgr, 0);
+                }
+                if (hgr) { (void) cudaGraphDestroy(hgr); }
                 // 2. Capture Lead's embed + 40 layers + head (coherent flag signal/wait, zero cross-GPU events)
-                cudaSetDevice(d0.runtime);
-                cudaGraph_t lgr = nullptr;
-                NCCK(cudaStreamBeginCapture(d0.stream, cudaStreamCaptureModeRelaxed));
-                if (token_embd_.type == T_Q8_0) {
-                    embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
-                        token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
-                } else if (token_embd_.type == T_Q6_K) {
-                    iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d0.ws.d_tokens,
-                                                    d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
-                } else if (token_embd_.type == T_BF16) {
-                    embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
-                        reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
-                        d0.ws.streams, (int) E_, (int) S_);
+                if (gerr == cudaSuccess) {
+                    cudaSetDevice(d0.runtime);
+                    cudaGraph_t lgr = nullptr;
+                    gerr = cudaStreamBeginCapture(d0.stream, cudaStreamCaptureModeRelaxed);
+                    if (gerr == cudaSuccess) {
+                        if (token_embd_.type == T_Q8_0) {
+                            embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                                token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
+                        } else if (token_embd_.type == T_Q6_K) {
+                            iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d0.ws.d_tokens,
+                                                            d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
+                        } else if (token_embd_.type == T_BF16) {
+                            embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                                reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
+                                d0.ws.streams, (int) E_, (int) S_);
+                        } else {
+                            embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                                reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
+                                d0.ws.streams, (int) E_, (int) S_);
+                        }
+                        for (uint32_t il = 0; il < n_layer_; ++il) {
+                            run_layer(layers_[il], st, d0.ws, pos0, T, save_vw, d0.stream, use_sel != 0,
+                                      /*use_d_pos0=*/true, /*use_flag_sync=*/true, /*lead_only_capture=*/true,
+                                      il, do_ablate, false, ablate_capture_mode::writes);
+                        }
+                        if (need_head) {
+                            run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d0.stream);
+                        }
+                        gerr = cudaStreamEndCapture(d0.stream, &lgr);
+                    }
+                    if (gerr == cudaSuccess) {
+                        gerr = cudaGraphInstantiate(&ent.lead_exec, lgr, 0);
+                    }
+                    if (lgr) { (void) cudaGraphDestroy(lgr); }
+                }
+                if (gerr != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    if (ent.helper_exec) {
+                        cudaSetDevice(helper.runtime);
+                        (void) cudaGraphExecDestroy(ent.helper_exec);
+                    }
+                    if (ent.lead_exec) {
+                        cudaSetDevice(d0.runtime);
+                        (void) cudaGraphExecDestroy(ent.lead_exec);
+                    }
+                    if (!mixed_graph_oom_) {
+                        std::fprintf(stderr, "nemochonk: mixed graph capture/instantiate failed (%s); falling back to eager decode\n",
+                                     cudaGetErrorString(gerr));
+                    }
+                    mixed_graph_oom_ = true;
+                    cudaSetDevice(d0.runtime);
+                    NCCK(cudaStreamSynchronize(d0.stream));
+                    it = mixed_graphs_.end();
                 } else {
-                    embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
-                        reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
-                        d0.ws.streams, (int) E_, (int) S_);
+                    it = mixed_graphs_.emplace(key, ent).first;
                 }
-                for (uint32_t il = 0; il < n_layer_; ++il) {
-                    run_layer(layers_[il], st, d0.ws, pos0, T, save_vw, d0.stream, use_sel != 0,
-                              /*use_d_pos0=*/true, /*use_flag_sync=*/true, /*lead_only_capture=*/true,
-                              il, do_ablate, false, ablate_capture_mode::writes);
-                }
-                if (need_head) {
-                    run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d0.stream);
-                }
-                NCCK(cudaStreamEndCapture(d0.stream, &lgr));
-                NCCK(cudaGraphInstantiate(&ent.lead_exec, lgr, 0));
-                NCCK(cudaGraphDestroy(lgr));
-                it = mixed_graphs_.emplace(key, ent).first;
             }
-            const uint32_t seq_no = ++mixed_flag_seq_;
-            *const_cast<volatile uint32_t *>(&h_mixed_flags_[mixed_seq_off_]) = seq_no;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            cudaSetDevice(devs_[0].runtime);
-            NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
-                                 cudaMemcpyHostToDevice, devs_[0].stream));
-            NCCK(cudaMemcpyAsync(devs_[0].ws.d_pos0, &pos0, sizeof(int64_t),
-                                 cudaMemcpyHostToDevice, devs_[0].stream));
-            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-            NCCK(cudaGraphLaunch(it->second.helper_exec, devs_[(size_t) helper_di_].stream));
-            mixed_graph_dirty_helper_ = true;
-            cudaSetDevice(devs_[0].runtime);
-            NCCK(cudaGraphLaunch(it->second.lead_exec, devs_[0].stream));
-            NCCK(cudaStreamSynchronize(devs_[0].stream));
-            for (auto & kv : st.kv) { kv.n = pos0 + T; }
-            st.len = pos0 + T;
-            used_graph_head = true;
+            if (it != mixed_graphs_.end()) {
+                const uint32_t seq_no = ++mixed_flag_seq_;
+                *const_cast<volatile uint32_t *>(&h_mixed_flags_[mixed_seq_off_]) = seq_no;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, devs_[0].stream));
+                NCCK(cudaMemcpyAsync(devs_[0].ws.d_pos0, &pos0, sizeof(int64_t),
+                                     cudaMemcpyHostToDevice, devs_[0].stream));
+                cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                NCCK(cudaGraphLaunch(it->second.helper_exec, devs_[(size_t) helper_di_].stream));
+                mixed_graph_dirty_helper_ = true;
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaGraphLaunch(it->second.lead_exec, devs_[0].stream));
+                NCCK(cudaStreamSynchronize(devs_[0].stream));
+                for (auto & kv : st.kv) { kv.n = pos0 + T; }
+                st.len = pos0 + T;
+                used_graph_head = true;
+                ran_graph = true;
+            }
         } else if (use_pipe_graph) {
             TpGraphKey key{&st, T, use_sel, save_vw ? (uint8_t) 1 : (uint8_t) 0, mode_k,
                            do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) st.kv_mode};
@@ -35954,102 +36121,138 @@ class cuda_backend final : public backend {
                 last_step_warmup_ = true;
                 PipeGraphEntry ent;
                 ent.execs.resize(pipe_segs_.size(), nullptr);
+                cudaError_t gerr = cudaSuccess;
                 for (size_t si = 0; si < pipe_segs_.size(); ++si) {
                     const PipeSeg & seg = pipe_segs_[si];
                     DevCtx & d = devs_[(size_t) seg.di];
                     cudaSetDevice(d.runtime);
                     cudaGraph_t gr = nullptr;
-                    NCCK(cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeRelaxed));
-                    if (si == 0) {
-                        if (token_embd_.type == T_Q8_0) {
-                            embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d.stream>>>(
-                                token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
-                        } else if (token_embd_.type == T_Q6_K) {
-                            iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_, T, d.stream);
-                        } else if (token_embd_.type == T_BF16) {
-                            embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
-                                reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
-                                d.ws.streams, (int) E_, (int) S_);
-                        } else {
-                            embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
-                                reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
-                                d.ws.streams, (int) E_, (int) S_);
+                    gerr = cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeRelaxed);
+                    if (gerr == cudaSuccess) {
+                        if (si == 0) {
+                            if (token_embd_.type == T_Q8_0) {
+                                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d.stream>>>(
+                                    token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                            } else if (token_embd_.type == T_Q6_K) {
+                                iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_, T, d.stream);
+                            } else if (token_embd_.type == T_BF16) {
+                                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
+                                    reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                                    d.ws.streams, (int) E_, (int) S_);
+                            } else {
+                                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
+                                    reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                                    d.ws.streams, (int) E_, (int) S_);
+                            }
+                        }
+                        for (uint32_t il = seg.il0; il < seg.il1; ++il) {
+                            run_layer(layers_[il], st, d.ws, pos0, T, save_vw, d.stream, use_sel != 0, /*use_d_pos0=*/true,
+                                      false, false, il, do_ablate, false, ablate_capture_mode::writes);
+                        }
+                        if (si + 1 == pipe_segs_.size() && fuse_head) {
+                            run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d.stream);
+                        }
+                        gerr = cudaStreamEndCapture(d.stream, &gr);
+                    }
+                    if (gerr == cudaSuccess) {
+                        gerr = cudaGraphInstantiate(&ent.execs[si], gr, 0);
+                    }
+                    if (gr) { (void) cudaGraphDestroy(gr); }
+                    if (gerr != cudaSuccess) { break; }
+                }
+                if (gerr == cudaSuccess && need_head && !fuse_head) {
+                    DevCtx & d0 = devs_[0];
+                    cudaSetDevice(d0.runtime);
+                    cudaGraph_t gr = nullptr;
+                    gerr = cudaStreamBeginCapture(d0.stream, cudaStreamCaptureModeRelaxed);
+                    if (gerr == cudaSuccess) {
+                        run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d0.stream);
+                        gerr = cudaStreamEndCapture(d0.stream, &gr);
+                    }
+                    if (gerr == cudaSuccess) {
+                        gerr = cudaGraphInstantiate(&ent.head_exec, gr, 0);
+                    }
+                    if (gr) { (void) cudaGraphDestroy(gr); }
+                }
+                if (gerr != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (size_t sj = 0; sj < ent.execs.size(); ++sj) {
+                        if (ent.execs[sj]) {
+                            cudaSetDevice(devs_[(size_t) pipe_segs_[sj].di].runtime);
+                            (void) cudaGraphExecDestroy(ent.execs[sj]);
                         }
                     }
-                    for (uint32_t il = seg.il0; il < seg.il1; ++il) {
-                        run_layer(layers_[il], st, d.ws, pos0, T, save_vw, d.stream, use_sel != 0, /*use_d_pos0=*/true,
-                                  false, false, il, do_ablate, false, ablate_capture_mode::writes);
+                    if (ent.head_exec) {
+                        cudaSetDevice(devs_[0].runtime);
+                        (void) cudaGraphExecDestroy(ent.head_exec);
                     }
-                    if (si + 1 == pipe_segs_.size() && fuse_head) {
-                        run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d.stream);
+                    if (!pipe_graph_oom_) {
+                        std::fprintf(stderr, "nemochonk: pipeline graph capture/instantiate failed (%s); falling back to eager decode\n",
+                                     cudaGetErrorString(gerr));
                     }
-                    NCCK(cudaStreamEndCapture(d.stream, &gr));
-                    NCCK(cudaGraphInstantiate(&ent.execs[si], gr, 0));
-                    NCCK(cudaGraphDestroy(gr));
+                    pipe_graph_oom_ = true;
+                    cudaSetDevice(devs_[0].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[0].stream));
+                    it = pipe_graphs_.end();
+                } else {
+                    it = pipe_graphs_.emplace(key, std::move(ent)).first;
+                }
+            }
+            if (it != pipe_graphs_.end()) {
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, devs_[0].stream));
+                for (size_t di = 0; di < devs_.size(); ++di) {
+                    cudaSetDevice(devs_[di].runtime);
+                    NCCK(cudaMemcpyAsync(devs_[di].ws.d_pos0, &pos0, sizeof(int64_t),
+                                         cudaMemcpyHostToDevice, devs_[di].stream));
+                }
+                for (size_t si = 0; si < pipe_segs_.size(); ++si) {
+                    const int di = pipe_segs_[si].di;
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    if (si > 0 && !pipe_p2p_) {
+                        NCCK(cudaMemcpyAsync(d.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, d.stream));
+                    }
+                    NCCK(cudaGraphLaunch(it->second.execs[si], d.stream));
+                    const bool more_seg = (si + 1 < pipe_segs_.size());
+                    const bool to_head  = (!more_seg && need_head && !fuse_head);
+                    if (more_seg || to_head) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                        if (pipe_p2p_) {
+                            const int dst_di = more_seg ? pipe_segs_[si + 1].di : 0;
+                            DevCtx & dst_d = devs_[(size_t) dst_di];
+                            NCCK(cudaMemcpyPeerAsync(dst_d.ws.streams, dst_d.runtime, d.ws.streams, d.runtime,
+                                                     stream_bytes, d.stream));
+                            NCCK(cudaEventRecord(d.ev_pack, d.stream));
+                            cudaSetDevice(dst_d.runtime);
+                            NCCK(cudaStreamWaitEvent(dst_d.stream, d.ev_pack, 0));
+                        } else
+#endif
+                        {
+                            NCCK(cudaMemcpyAsync(h_streams_, d.ws.streams, stream_bytes, cudaMemcpyDeviceToHost, d.stream));
+                            NCCK(cudaStreamSynchronize(d.stream));
+                        }
+                    } else {
+                        NCCK(cudaStreamSynchronize(d.stream));
+                    }
                 }
                 if (need_head && !fuse_head) {
                     DevCtx & d0 = devs_[0];
                     cudaSetDevice(d0.runtime);
-                    cudaGraph_t gr = nullptr;
-                    NCCK(cudaStreamBeginCapture(d0.stream, cudaStreamCaptureModeRelaxed));
-                    run_pipe_head_ops(st, T, lmode, want_argmax, save_vw, d0.stream);
-                    NCCK(cudaStreamEndCapture(d0.stream, &gr));
-                    NCCK(cudaGraphInstantiate(&ent.head_exec, gr, 0));
-                    NCCK(cudaGraphDestroy(gr));
-                }
-                it = pipe_graphs_.emplace(key, std::move(ent)).first;
-            }
-            cudaSetDevice(devs_[0].runtime);
-            NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
-                                 cudaMemcpyHostToDevice, devs_[0].stream));
-            for (size_t di = 0; di < devs_.size(); ++di) {
-                cudaSetDevice(devs_[di].runtime);
-                NCCK(cudaMemcpyAsync(devs_[di].ws.d_pos0, &pos0, sizeof(int64_t),
-                                     cudaMemcpyHostToDevice, devs_[di].stream));
-            }
-            for (size_t si = 0; si < pipe_segs_.size(); ++si) {
-                const int di = pipe_segs_[si].di;
-                DevCtx & d = devs_[(size_t) di];
-                cudaSetDevice(d.runtime);
-                if (si > 0 && !pipe_p2p_) {
-                    NCCK(cudaMemcpyAsync(d.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, d.stream));
-                }
-                NCCK(cudaGraphLaunch(it->second.execs[si], d.stream));
-                const bool more_seg = (si + 1 < pipe_segs_.size());
-                const bool to_head  = (!more_seg && need_head && !fuse_head);
-                if (more_seg || to_head) {
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-                    if (pipe_p2p_) {
-                        const int dst_di = more_seg ? pipe_segs_[si + 1].di : 0;
-                        DevCtx & dst_d = devs_[(size_t) dst_di];
-                        NCCK(cudaMemcpyPeerAsync(dst_d.ws.streams, dst_d.runtime, d.ws.streams, d.runtime,
-                                                 stream_bytes, d.stream));
-                        NCCK(cudaEventRecord(d.ev_pack, d.stream));
-                        cudaSetDevice(dst_d.runtime);
-                        NCCK(cudaStreamWaitEvent(dst_d.stream, d.ev_pack, 0));
-                    } else
-#endif
-                    {
-                        NCCK(cudaMemcpyAsync(h_streams_, d.ws.streams, stream_bytes, cudaMemcpyDeviceToHost, d.stream));
-                        NCCK(cudaStreamSynchronize(d.stream));
+                    if (!pipe_p2p_) {
+                        NCCK(cudaMemcpyAsync(d0.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, d0.stream));
                     }
-                } else {
-                    NCCK(cudaStreamSynchronize(d.stream));
+                    NCCK(cudaGraphLaunch(it->second.head_exec, d0.stream));
+                    NCCK(cudaStreamSynchronize(d0.stream));
                 }
+                for (auto & kv : st.kv) { kv.n = pos0 + T; }
+                st.len = pos0 + T;
+                used_graph_head = true;
+                ran_graph = true;
             }
-            if (need_head && !fuse_head) {
-                DevCtx & d0 = devs_[0];
-                cudaSetDevice(d0.runtime);
-                if (!pipe_p2p_) {
-                    NCCK(cudaMemcpyAsync(d0.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, d0.stream));
-                }
-                NCCK(cudaGraphLaunch(it->second.head_exec, d0.stream));
-                NCCK(cudaStreamSynchronize(d0.stream));
-            }
-            for (auto & kv : st.kv) { kv.n = pos0 + T; }
-            st.len = pos0 + T;
-            used_graph_head = true;
-        } else {
+        }
+        if (!ran_graph) {
             {
                 DevCtx & d = devs_[0];
                 cudaSetDevice(d.runtime);
