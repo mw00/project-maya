@@ -122,4 +122,33 @@ inline uint64_t uma_host_ram_budget(uint64_t ram_total, uint64_t ram_avail,
     return ram_pool > shared_planned ? (ram_pool - shared_planned) : 0;
 }
 
+// True when the CPU-MoE kernels support a MoE layer's dimensions (L, Fx) for the given quant class.
+// Mirrors the runtime CPU-MoE branch in nc_gpu_backend.cu so RAM budgeting and allocation stay in sync.
+inline bool cpu_moe_dims_supported(int64_t L, int64_t Fx, bool layer_iq) {
+    if (L <= 0 || Fx <= 0) {
+        return false;
+    }
+    return layer_iq ? ((L % 256 == 0) && (Fx % 256 == 0))
+                    : ((L % 32 == 0) && (Fx % 32 == 0));
+}
+
+// Apply OS/driver host-memory caps to an automatic RAM expert budget.
+// - Explicit user_ram_gb >= 0 bypasses automatic caps (user override wins).
+// - When any MoE layer's RAM experts use pinned host memory (cudaHostAlloc / hipHostMalloc),
+//   cap by pin_limit_bytes (e.g. half of physical RAM on Windows HIP, TTM pages_limit on Linux HIP).
+// - When every MoE layer's RAM experts use plain unpinned memory (CPU-MoE _aligned_malloc / posix_memalign),
+//   skip pin_limit_bytes so experts that fit in free RAM do not spill to SSD; still respect
+//   commit_limit_bytes (e.g. Windows available commit headroom) so we do not exhaust OS commit space.
+inline uint64_t apply_host_ram_caps(uint64_t ram_budget, int64_t user_ram_gb,
+                                    bool ram_experts_unpinned, uint64_t pin_limit_bytes,
+                                    uint64_t commit_limit_bytes = ~uint64_t{0}) {
+    if (user_ram_gb >= 0) {
+        return ram_budget;
+    }
+    if (!ram_experts_unpinned) {
+        ram_budget = std::min(ram_budget, pin_limit_bytes);
+    }
+    return std::min(ram_budget, commit_limit_bytes);
+}
+
 }  // namespace nc

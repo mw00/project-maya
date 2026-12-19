@@ -164,6 +164,59 @@ void test_unknown_sysfs_container_vs_windows() {
     check(pw.effective_free == 120 * GiB, "windows unknown carve-out: preserves driver_free");
 }
 
+void test_pin_limit_unpinned_cpu_moe_vs_pinned() {
+    // Issue #1865: discrete 24 GiB GPU on 64 GiB RAM (50 GiB avail).
+    // uma_host_ram_budget reserves 20% (10 GiB) -> 40 GiB budget.
+    // On Windows HIP, host_pin_limit_bytes() = min(64/2, avail_pf) - 2 GiB = 30 GiB.
+    nc::uma_dev_mem d0;
+    d0.integrated   = false;
+    d0.driver_free  = 23 * GiB;
+    d0.driver_total = 24 * GiB;
+
+    const uint64_t ram_total    = 64 * GiB;
+    const uint64_t ram_avail    = 50 * GiB;
+    const uint64_t pin_limit    = 30 * GiB;  // Windows HIP half-RAM - 2 GiB or Linux TTM pages_limit
+    const uint64_t commit_limit = 58 * GiB;  // Normal Windows commit headroom (RAM + pagefile)
+    const nc::uma_dev_plan p0   = nc::uma_plan_device(d0, ram_total, ram_avail);
+    const uint64_t base_budget  = nc::uma_host_ram_budget(ram_total, ram_avail, {p0}, {22 * GiB});
+    check(base_budget == 40 * GiB, "issue #1865: base budget keeps 20% OS headroom (40 GiB)");
+
+    // All MoE layers use plain unpinned CPU-MoE -> pin limit skipped, full 40 GiB kept.
+    check(nc::apply_host_ram_caps(base_budget, -1, /*ram_experts_unpinned=*/true, pin_limit, commit_limit) == 40 * GiB,
+          "issue #1865: unpinned CPU-MoE skips half-RAM pin limit");
+
+    // Any MoE layer uses pinned cudaHostAlloc (TP, mixed helper, MAYA_NC_CPU_MOE=0, or unsupported dims) -> capped.
+    check(nc::apply_host_ram_caps(base_budget, -1, /*ram_experts_unpinned=*/false, pin_limit, commit_limit) == 30 * GiB,
+          "issue #1865: pinned RAM experts keep pin limit");
+
+    // Tight Windows commit limit (e.g. pagefile disabled) still bounds unpinned CPU-MoE safely.
+    check(nc::apply_host_ram_caps(base_budget, -1, /*ram_experts_unpinned=*/true, pin_limit, 34 * GiB) == 34 * GiB,
+          "issue #1865: unpinned CPU-MoE still respects commit headroom");
+
+    // Linux HIP (no Windows commit limit, ~0ull) with TTM pages_limit: unpinned skips TTM pin cap, pinned keeps it.
+    check(nc::apply_host_ram_caps(base_budget, -1, /*ram_experts_unpinned=*/true, pin_limit) == 40 * GiB,
+          "issue #1865: Linux HIP unpinned CPU-MoE skips TTM pin limit");
+    check(nc::apply_host_ram_caps(base_budget, -1, /*ram_experts_unpinned=*/false, pin_limit) == 30 * GiB,
+          "issue #1865: Linux HIP pinned RAM keeps TTM pin limit");
+
+    // Explicit --ram-gb override always bypasses automatic pin/commit caps.
+    const uint64_t ovr_budget = nc::uma_host_ram_budget(ram_total, ram_avail, {p0}, {22 * GiB}, 45);
+    check(nc::apply_host_ram_caps(ovr_budget, 45, /*ram_experts_unpinned=*/false, pin_limit, 34 * GiB) == 45 * GiB,
+          "issue #1865: explicit --ram-gb bypasses automatic caps");
+
+    // CPU-MoE dimension gate matches MXFP4 (% 32) and IQ (% 256) requirements.
+    check(nc::cpu_moe_dims_supported(1024, 2048, false), "cpu_moe_dims: MXFP4 1024x2048 supported");
+    check(nc::cpu_moe_dims_supported(32, 32, false), "cpu_moe_dims: MXFP4 32x32 supported");
+    check(!nc::cpu_moe_dims_supported(48, 32, false), "cpu_moe_dims: MXFP4 non-multiple of 32 rejected");
+    check(!nc::cpu_moe_dims_supported(0, 32, false), "cpu_moe_dims: L=0 rejected");
+    check(!nc::cpu_moe_dims_supported(32, -32, false), "cpu_moe_dims: negative Fx rejected");
+    check(nc::cpu_moe_dims_supported(1024, 2048, true), "cpu_moe_dims: IQ 1024x2048 supported");
+    check(nc::cpu_moe_dims_supported(256, 256, true), "cpu_moe_dims: IQ 256x256 supported");
+    check(!nc::cpu_moe_dims_supported(128, 256, true), "cpu_moe_dims: IQ L%256!=0 rejected");
+    check(!nc::cpu_moe_dims_supported(256, 128, true), "cpu_moe_dims: IQ Fx%256!=0 rejected");
+    check(!nc::cpu_moe_dims_supported(0, 256, true), "cpu_moe_dims: IQ L=0 rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -173,6 +226,7 @@ int main() {
     test_mixed_apu_plus_discrete_gpu();
     test_pure_discrete_unchanged();
     test_unknown_sysfs_container_vs_windows();
+    test_pin_limit_unpinned_cpu_moe_vs_pinned();
     if (g_fail) {
         std::fprintf(stderr, "nc_test_uma_plan: %d failure(s)\n", g_fail);
         return 1;

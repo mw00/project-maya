@@ -16536,6 +16536,19 @@ static uint64_t host_pin_limit_bytes() {
 #endif
 }
 
+static uint64_t host_commit_limit_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        const uint64_t avail_pf = static_cast<uint64_t>(ms.ullAvailPageFile);
+        const uint64_t headroom = std::min<uint64_t>(2ull << 30, avail_pf / 8ull);
+        return avail_pf > headroom ? (avail_pf - headroom) : (avail_pf / 2ull);
+    }
+#endif
+    return std::numeric_limits<uint64_t>::max();
+}
+
 static std::string str_lower(std::string s) {
     for (char & c : s) { c = (char) std::tolower((unsigned char) c); }
     return s;
@@ -19037,8 +19050,7 @@ class cuda_backend final : public backend {
                             const uint32_t n_rem = n_exp_ - n_vram;
                             uint32_t try_ram = std::min(n_rem, std::min(ram_quota, (uint32_t) (ram_rem / pair_bytes)));
                             const bool layer_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
-                            const bool cpu_dim_ok = layer_iq ? ((L_ % 256 == 0) && (Fx_ % 256 == 0))
-                                                             : ((L_ % 32 == 0) && (Fx_ % 32 == 0));
+                            const bool cpu_dim_ok = cpu_moe_dims_supported(L_, Fx_, layer_iq);
                             auto ensure_moe_cpu_pools = [&]() {
                                 if (!moe_cpu_pools_.empty()) { return; }
                                 auto node_cpus = nc::numa_physical_cpus();
@@ -19776,9 +19788,22 @@ class cuda_backend final : public backend {
             if (kv_ram_planned_bytes_ > 0) {
                 ram_budget = ram_budget > kv_ram_planned_bytes_ ? (ram_budget - kv_ram_planned_bytes_) : 0ull;
             }
-            if (opt.ram_gb < 0) {
-                ram_budget = std::min(ram_budget, host_pin_limit_bytes());
+            // The pin limit (half of physical RAM on Windows HIP, TTM pages_limit on Linux HIP) only bounds
+            // cudaHostAlloc'd RAM experts. When every MoE layer's RAM experts take the CPU-MoE path (plain
+            // _aligned_malloc / posix_memalign, nothing pinned), the cap would only push experts that fit
+            // in free RAM onto the SSD tier.
+            bool ram_experts_unpinned = !tp_ && !mixed_helper_ && env_flag("MAYA_NC_CPU_MOE") != 0 && L_ > 0 && Fx_ > 0;
+            for (uint32_t il = 0; ram_experts_unpinned && il <= n_layer_; ++il) {
+                if (il == n_layer_ && !mtp_) { break; }
+                if (il >= m.layers.size()) { ram_experts_unpinned = false; break; }
+                const auto & lt = m.layers[il];
+                if (lt.ffn != ffn_kind::moe) { continue; }
+                if (!lt.ffn_up_exps || !lt.ffn_down_exps) { ram_experts_unpinned = false; break; }
+                const bool layer_iq = (lt.ffn_up_exps->type != T_MXFP4 || lt.ffn_down_exps->type != T_MXFP4);
+                ram_experts_unpinned = cpu_moe_dims_supported(L_, Fx_, layer_iq);
             }
+            ram_budget = apply_host_ram_caps(ram_budget, opt.ram_gb, ram_experts_unpinned,
+                                             host_pin_limit_bytes(), host_commit_limit_bytes());
             if (exp_ram_pct >= 0) {
                 const uint64_t pct_ram = mul_div_u64(total_exp_bytes, (uint64_t) exp_ram_pct, 100ull);
                 ram_budget = std::min(ram_budget, pct_ram);
