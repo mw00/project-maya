@@ -305,6 +305,19 @@ struct runner {
         k.v_off      = f.kl->v_off[(size_t) il];
         k.kp_off     = f.kl->kp_off.empty() ? 0 : f.kl->kp_off[(size_t) il];
         k.kv_type    = f.kl->kv_type;
+        k.k_bits     = f.kl->k_bits;
+        k.v_bits     = f.kl->v_bits;
+        k.k_q4       = f.kl->k_q4;
+        k.v_q4       = f.kl->v_q4;
+        k.tail       = f.kl->tail;
+        k.fit_iters  = f.kl->fit_iters;
+        if (f.kl->ring_slot_bytes) {
+            k.ring            = f.ring;
+            k.ring_cells      = f.kl->ring_cells;
+            k.ring_slot_bytes = f.kl->ring_slot_bytes;
+            k.ring_k_off      = f.kl->ring_k_off[(size_t) il];
+            k.ring_v_off      = f.kl->ring_v_off[(size_t) il];
+        }
         k.nkv        = (int32_t) hp.n_head_kv[(size_t) il];
         k.hd         = (int32_t) hp.head_dim;
         k.cell_pos   = f.cell_pos;
@@ -2045,6 +2058,9 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
 }
 
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st) {
+    if (f.ring && st.T > f.T_cap) {
+        throw q4::error("GPU backend: append exceeds the planned KV tail capacity");
+    }
     if (f.fb == nullptr) {
         throw q4::error("GPU backend: the device library has no fallback kernels");
     }

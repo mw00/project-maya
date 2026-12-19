@@ -320,7 +320,14 @@ class dev_backend final : public q4::backend {
         if (fb_ == nullptr) {
             throw error("GPU backend: the device library has no fallback kernels");
         }
-        if (opt.kv_type == "f32") {
+        if (opt.kv_override) {
+            const auto & cfg = *opt.kv_override;
+            kv_type_ = q4_plan_kv(hp, 0, 0, false, cfg, opt.n_ctx, 1).kv_type;
+            opt_.kv_type = q4::kv_name(cfg.k);
+            if (cfg.k != cfg.v) {
+                opt_.kv_type += "/" + q4::kv_name(cfg.v);
+            }
+        } else if (opt.kv_type == "f32") {
             kv_type_ = q4::T_F32;
         } else if (opt.kv_type == "f16") {
             kv_type_ = q4::T_F16;
@@ -506,7 +513,10 @@ class dev_backend final : public q4::backend {
         }
 
         // KV page cell size is model-global across all devices.
-        const q4_kv_layout kl_ref = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp_, kv_type_);
+        const q4_kv_layout kl_ref = plan_kv(0, (int32_t) hp.n_layer, mtp_);
+        if (opt.kv_override) {
+            throw error("GPU backend: extended KV requires integrated attention and state support");
+        }
         page_cells_               = kl_ref.page_cells;
         max_pg_                   = (int32_t) ((opt.n_ctx + page_cells_ - 1) / page_cells_);
         pages_.reset(new q4_kv_pages(n_s_ * max_pg_, page_cells_, n_s_, max_pg_));
@@ -662,7 +672,7 @@ class dev_backend final : public q4::backend {
             return s;
         };
         if (n_dev_ == 1) {
-            info_.description = di0.name + " (" + fmt_caps(parts_[0].di) + "), " + opt.kv_type + " KV, weights " +
+            info_.description = di0.name + " (" + fmt_caps(parts_[0].di) + "), " + opt_.kv_type + " KV, weights " +
                                 fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
         } else {
             info_.description = std::to_string(n_dev_) + " GPUs: ";
@@ -683,7 +693,7 @@ class dev_backend final : public q4::backend {
                 info_.description +=
                     " (" + fmt_mib((size_t) d < plan_.dev_bytes.size() ? plan_.dev_bytes[(size_t) d] : 0) + ")";
             }
-            info_.description += ", " + opt.kv_type + " KV";
+            info_.description += ", " + opt_.kv_type + " KV";
         }
         uint64_t n_tier[3] = {0, 0, 0};
         for (uint32_t il = 0; il < hp.n_layer && il < plan_.host.layers.size(); ++il) {
@@ -709,7 +719,7 @@ class dev_backend final : public q4::backend {
         info_.n_ctx         = opt.n_ctx;
         info_.n_seq_max     = n_s_;
         info_.n_threads     = 1;
-        info_.kv_type       = opt.kv_type;
+        info_.kv_type       = opt_.kv_type;
         info_.gpus          = n_dev_;
         info_.experts_total = (uint64_t) hp.n_layer * hp.n_expert;
         info_.experts_vram  = n_tier[0];
@@ -965,6 +975,7 @@ class dev_backend final : public q4::backend {
         uint64_t kv_per = 0;
         for (const dev_part & pt : parts_) {
             if (pt.has_attn && pt.kl.page_cells > 0) {
+                b.state_per_seq += pt.kl.ring_slot_bytes;
                 kv_per += pt.kl.page_bytes / (uint64_t) pt.kl.page_cells;
             }
         }
@@ -973,7 +984,8 @@ class dev_backend final : public q4::backend {
             if (seqs_[(size_t) s].used) {
                 const uint64_t np = (uint64_t) pages_->n_pages(s);
                 for (const dev_part & pt : parts_) {
-                    b.sequences += pt.sl.slot_bytes + (pt.has_attn ? np * pt.kl.page_bytes : 0) + pt.kraw_slot;
+                    b.sequences += pt.sl.slot_bytes + pt.kl.ring_slot_bytes + pt.kraw_slot +
+                                   (pt.has_attn ? np * pt.kl.page_bytes : 0);
                 }
             }
         }
@@ -2353,6 +2365,12 @@ class dev_backend final : public q4::backend {
         return fixed;
     }
 
+    q4_kv_layout plan_kv(int32_t first, int32_t end, bool mtp) const {
+        return opt_.kv_override
+                   ? q4_plan_kv(m_.hp(), first, end, mtp, *opt_.kv_override, opt_.n_ctx, Tc_)
+                   : q4_plan_kv(m_.hp(), first, end, mtp, kv_type_);
+    }
+
     q4_mem_need dev_need(const dev_part & pt, uint64_t rec_bytes, uint64_t kv_bytes) const {
         const q4::hparams & hp = m_.hp();
         const uint64_t      T  = (uint64_t) Tc_;
@@ -2368,7 +2386,7 @@ class dev_backend final : public q4::backend {
         n.n_seq = std::max<int32_t>(1, n_s_);
         n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
         const uint64_t win_bytes = win_cap_ >= 2 ? pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
-        n.fixed = rec_bytes * (uint64_t) pipe_slots_ + pt.sl.slot_bytes * (uint64_t) n_s_ + win_bytes +
+        n.fixed = rec_bytes * (uint64_t) pipe_slots_ + (pt.sl.slot_bytes + pt.kl.ring_slot_bytes) * n_s_ + win_bytes +
                   (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +
                   4 * (uint64_t) q4_dev_forward_ints(m_, Tc_, opt_.n_ctx) +
                   (pt.has_attn ? 12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx : 0) + 4 * T * k0 +
@@ -2957,9 +2975,9 @@ class dev_backend final : public q4::backend {
                             }
                         }
                         const q4_state_layout sl_d = q4_plan_state(hp, il0, il1, has_head_d, has_mtp_d, kv_type_);
-                        const q4_kv_layout    kl_d = q4_plan_kv(hp, il0, il1, has_mtp_d, kv_type_);
+                        const q4_kv_layout    kl_d = plan_kv(il0, il1, has_mtp_d);
                         const uint64_t        kv_d =
-                            has_attn_d ? kl_d.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0;
+                            has_attn_d ? (kl_d.page_bytes * max_pg_ + kl_d.ring_slot_bytes) * n_s_ : 0;
                         uint64_t need = dev_base_fixed(d, lay.bytes) + sl_d.slot_bytes * (uint64_t) n_s_ + kv_d +
                                         (has_head_d ? head_mtp : 0);
                         for (int32_t il = il0; il < il1; ++il) {
@@ -3020,9 +3038,9 @@ class dev_backend final : public q4::backend {
                                 kraw_d = align_up(kraw_d + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
                             }
                             const q4_state_layout sl_d = q4_plan_state(hp, il0, il1, has_head_d, has_mtp_d, kv_type_);
-                            const q4_kv_layout    kl_d = q4_plan_kv(hp, il0, il1, has_mtp_d, kv_type_);
+                            const q4_kv_layout    kl_d = plan_kv(il0, il1, has_mtp_d);
                             const uint64_t        kv_d =
-                                has_attn_d ? kl_d.page_bytes * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0;
+                                has_attn_d ? (kl_d.page_bytes * max_pg_ + kl_d.ring_slot_bytes) * n_s_ : 0;
                             const uint64_t win_d = win_cap_ >= 2 ? sl_d.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
                             const uint64_t attn_meta =
                                 has_attn_d ? (4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
@@ -3195,7 +3213,7 @@ class dev_backend final : public q4::backend {
                 }
             }
             pt.sl             = q4_plan_state(hp, pt.il0, pt.il1, pt.has_head, pt.has_mtp, kv_type_);
-            pt.kl             = q4_plan_kv(hp, pt.il0, pt.il1, pt.has_mtp, kv_type_);
+            pt.kl             = plan_kv(pt.il0, pt.il1, pt.has_mtp);
             total_slot_bytes_ += pt.sl.slot_bytes;
 
             uint64_t most = 0;
@@ -3489,6 +3507,13 @@ class dev_backend final : public q4::backend {
                 const uint64_t b_win = pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1);
                 pt.f.win             = static_cast<uint8_t *>(take(pt, b_win, "the verify window snapshots"));
                 ops_->fill(pt.L, pt.f.win, 0, (size_t) b_win);
+            }
+            // Keep the live precision window device-local, even if older pages spill to RAM.
+            if (pt.kl.ring_slot_bytes) {
+                const uint64_t bytes = pt.kl.ring_slot_bytes * n_s_;
+                pt.f.ring = static_cast<uint8_t *>(take(pt, bytes, "the FP16 KV tails"));
+                pt.kv_vram_bytes += bytes;
+                ops_->fill(pt.L, pt.f.ring, 0, (size_t) bytes);
             }
             if (pt.has_attn && kv_bytes[(size_t) d] > 0) {
                 const int32_t vp = kv_vram_pages[(size_t) d];
@@ -4174,6 +4199,11 @@ class dev_backend final : public q4::backend {
         const int64_t k0    = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
         const auto    fixed = [&](int32_t T) {
             uint64_t f = kv;
+            if (opt.kv_override) {
+                const auto kl = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, opt.mtp, *opt.kv_override, opt.n_ctx, T);
+                const uint64_t pages = ((uint64_t) opt.n_ctx + kl.page_cells - 1) / kl.page_cells;
+                f = (kl.page_bytes * pages + kl.ring_slot_bytes) * opt.n_seq_max;
+            }
             for (size_t d = 0; d < dis.size(); ++d) {
                 const bool head = d + 1 == dis.size();
                 for (uint64_t x :
