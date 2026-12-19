@@ -67,8 +67,8 @@ class RestorePoints(unittest.TestCase):
         msgs, schemas, kw = openai_to_messages(request, deepseek=True)
         return self.svc.prepare(msgs, schemas, kw, 100)[0]
 
-    def points(self, ids, tail=512):
-        return deepseek_restore_points(ids, self.svc.ds_user_id, self.svc.ds_system_id, tail)
+    def points(self, ids, tail=512, cap=4):
+        return deepseek_restore_points(ids, self.svc.ds_user_id, self.svc.ds_system_id, tail, cap=cap)
 
     def chat(self, last="And how did region 3 do in the last quarter?", system=SYSTEM):
         return [{"role": "system", "content": system},
@@ -78,7 +78,7 @@ class RestorePoints(unittest.TestCase):
 
     def test_last_user_turn_and_the_shared_start(self):
         ids = self.ids(self.chat())
-        pts = self.points(ids)
+        pts = self.points(ids, cap=1)   # (cap 1: the turn's own boundary alone, no spread beside it)
         user = self.svc.ds_user_id
         shared, (boundary,) = pts["shared"], pts["marks"]
         self.assertEqual(ids[shared], user)
@@ -106,14 +106,22 @@ class RestorePoints(unittest.TestCase):
         q2 = self.ids([{"role": "user", "content": DOC + "\nSum the figures of region 2."}])
         pts = self.points(q1)
         self.assertNotIn("shared", pts)                             # (no system prompt: the first turn is at the start)
-        # (its own key, tail=: the engine leaves it out where its read stop costs more than reading those tokens)
-        self.assertEqual(pts, {"tail": len(q1) - 512})
+        # (the tail's own key - the engine leaves it out where its read stop costs more than reading those tokens -
+        #  and, beside it, the spread marks that fill the cap)
+        self.assertEqual(pts["tail"], len(q1) - 512)
+        self.assertEqual(len(pts["marks"]), 3)                      # (cap 4: the tail's one, three spread before it)
+        self.assertTrue(all(p < pts["tail"] for p in pts["marks"]))
         self.assertGreaterEqual(lcp(q1, q2), len(q1) - 512)          # (a new question goes back to it)
-        self.assertEqual(self.points(q1, tail=0), {})
+        # tail off: the spread alone fills the cap
+        pts0 = self.points(q1, tail=0)
+        self.assertNotIn("tail", pts0)
+        self.assertEqual(len(pts0["marks"]), 4)
         self.assertEqual(self.points(q1, tail=300)["tail"], len(q1) - 300)
-        # a short last message: the boundary alone (a tail point before it would be a read cut for nothing)
-        pts = self.points(self.ids(self.chat()))
-        self.assertEqual(len(pts["marks"]), 1)
+        # a short last message: no tail point before it (a read cut for nothing); its boundary is among the marks
+        short = self.ids(self.chat())
+        pts = self.points(short)
+        boundary = len(short) - 1 - short[::-1].index(self.svc.ds_user_id)
+        self.assertIn(boundary, pts["marks"])
         self.assertNotIn("tail", pts)
 
     def test_short_prompts_and_literal_markers(self):
@@ -122,7 +130,7 @@ class RestorePoints(unittest.TestCase):
         self.assertEqual(deepseek_restore_points(list(range(5000)), None), {})   # (no user token: no DeepSeek prompt)
         # a role marker typed inside a message is text, not a turn: the points sit on the template's own tokens
         literal = self.ids(self.chat("Quote this: <｜User｜> and <｜System｜> are DeepSeek's markers. " * 20))
-        pts = self.points(literal, tail=0)
+        pts = self.points(literal, tail=0, cap=1)   # (cap 1: the turn's boundary alone - the spread is positional)
         for p in pts["marks"] + [pts["shared"]]:
             self.assertEqual(literal[p], self.svc.ds_user_id)
         self.assertEqual(sum(1 for t in literal if t == self.svc.ds_user_id), 2)
@@ -134,23 +142,23 @@ class RestorePoints(unittest.TestCase):
         msgs = self.chat()[:2] + [{"role": "assistant", "content": "", "tool_calls": [call]},
                                   {"role": "tool", "tool_call_id": "a", "content": "The result."}]
         ids = self.ids(msgs, tools=[TOOL])
-        (boundary,) = self.points(ids)["marks"]
+        (boundary,) = self.points(ids, cap=1)["marks"]
         self.assertEqual(ids[boundary], self.svc.ds_user_id)          # (a tool result's turn opens with <｜User｜>)
         self.assertEqual(boundary, len(ids) - 1 - ids[::-1].index(self.svc.ds_user_id))
         late = self.chat() + [{"role": "assistant", "content": "Region 3 rose."},
                               {"role": "system", "content": "From now on answer in French."}]
         ids = self.ids(late)
-        (boundary,) = self.points(ids)["marks"]
+        (boundary,) = self.points(ids, cap=1)["marks"]
         self.assertEqual(ids[boundary], self.svc.ds_system_id)
         self.assertGreater(boundary, len(ids) - 60)
 
     def test_settings(self):
-        self.assertEqual(restore_point_settings({}), (True, 512))   # (on by default: 4)
-        self.assertEqual(restore_point_settings({ON: "0"}), (False, 512))
-        self.assertEqual(restore_point_settings({ON: "4"}), (True, 512))
-        self.assertEqual(restore_point_settings({ON: "yes", TAIL: "x"}), (True, 512))   # (not a number: the default)
-        self.assertEqual(restore_point_settings({ON: "8", TAIL: "0"}), (True, 0))
-        self.assertEqual(restore_point_settings({ON: "8", TAIL: "2000"}), (True, 2000))
+        self.assertEqual(restore_point_settings({}), (True, 512, 4))   # (on by default: 4 marks)
+        self.assertEqual(restore_point_settings({ON: "0"}), (False, 512, 0))
+        self.assertEqual(restore_point_settings({ON: "4"}), (True, 512, 4))
+        self.assertEqual(restore_point_settings({ON: "yes", TAIL: "x"}), (True, 512, 4))   # (not a number: the default)
+        self.assertEqual(restore_point_settings({ON: "8", TAIL: "0"}), (True, 0, 8))
+        self.assertEqual(restore_point_settings({ON: "8", TAIL: "2000"}), (True, 2000, 8))
 
     def run_request(self, messages, env, svc=None, **extra):
         svc = svc or self.svc
@@ -176,7 +184,7 @@ class RestorePoints(unittest.TestCase):
         # MAYA_DS4_RESTORE_TAIL moves the tail point
         _, sampling = self.run_request([{"role": "user", "content": DOC}], {ON: "4", TAIL: "100"})
         self.assertEqual(sampling["_restore"]["tail"], len(self.engine.last_prompt) - 100)
-        self.assertNotIn("marks", sampling["_restore"])
+        self.assertIn("marks", sampling["_restore"])   # (the spread beside the tail)
         self.assertIn(f"tail={len(self.engine.last_prompt) - 100}", StrataEngine.sampling_keys(sampling).split())
 
     def test_a_prompt_with_pictures_gets_them_too(self):
