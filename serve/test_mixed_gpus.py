@@ -95,6 +95,71 @@ class TestMixedGpus(unittest.TestCase):
         self.assertFalse(e.mixed_on)
         self.assertIn("not on Windows" if os.name == "nt" else "--parallel", e.mixed_off)
 
+    def test_nemochonk_cuda_and_hip_both_directions(self):
+        nc_hip = {"exe": "/x/build-hip/maya-nemochonk", "backend": "hip", "args": ["--model", "/m.gguf"]}
+        nc_cuda = {"exe": "/x/build-cuda/maya-nemochonk", "backend": "cuda", "args": ["--model", "/m.gguf"]}
+        nc_sycl = {"exe": "/x/build-sycl/maya-nemochonk", "backend": "sycl", "args": ["--model", "/m.gguf"]}
+
+        real = (MG.nvidia_listed, MG.amd_listed, MG.windows, MG.Path.is_file, MG.AUTO)
+        try:
+            MG.Path.is_file = lambda self: True
+            MG.windows = lambda: False
+            MG.AUTO = True
+
+            # HIP lead + NVIDIA CUDA helper
+            MG.nvidia_listed = lambda: True
+            MG.amd_listed = lambda: False
+            m1 = MG.config_of(dict(nc_hip))
+            self.assertIsNotNone(m1)
+            self.assertEqual(m1["engine"], "maya-nemochonk")
+            self.assertEqual(m1["lead_backend"], "hip")
+            self.assertEqual(m1["helper_backend"], "cuda")
+            self.assertEqual(m1["mode"], "helper")
+            self.assertEqual(m1["experts"], "auto")
+            self.assertTrue(m1["exe"].endswith(os.path.join("build-cuda", "maya-nemochonk")))
+            self.assertIsNone(MG.why_not(dict(nc_hip)))
+
+            # CUDA lead + AMD HIP helper
+            MG.nvidia_listed = lambda: False
+            MG.amd_listed = lambda: True
+            m2 = MG.config_of(dict(nc_cuda))
+            self.assertIsNotNone(m2)
+            self.assertEqual(m2["engine"], "maya-nemochonk")
+            self.assertEqual(m2["lead_backend"], "cuda")
+            self.assertEqual(m2["helper_backend"], "hip")
+            self.assertEqual(m2["mode"], "helper")
+            self.assertEqual(m2["experts"], "auto")
+            self.assertTrue(m2["exe"].endswith(os.path.join("build-hip", "maya-nemochonk")))
+            self.assertIsNone(MG.why_not(dict(nc_cuda)))
+
+            # Expert placement mode override (cold / hot / invalid -> auto)
+            self.assertEqual(MG.config_of(dict(nc_cuda, mixed_gpus=True, mixed_helper_experts="cold"))["experts"], "cold")
+            self.assertEqual(MG.config_of(dict(nc_cuda, mixed_gpus=True, mixed_helper_experts="hot"))["experts"], "hot")
+            self.assertEqual(MG.config_of(dict(nc_cuda, mixed_gpus=True, mixed_helper_experts="bogus"))["experts"], "auto")
+
+            # Explicit mixed_gpus=False disables auto
+            self.assertIsNone(MG.config_of(dict(nc_cuda, mixed_gpus=False)))
+
+            # SYCL is NOT enabled (CUDA + AMD only)
+            self.assertIsNone(MG.config_of(dict(nc_sycl, mixed_gpus=True)))
+            self.assertIsNotNone(MG.why_not(dict(nc_sycl)))
+
+            # run_env_clean strips stale NC_RHELPER vars
+            cleaned = MG.run_env_clean({"MAYA_NC_RHELPER": "old", "MAYA_NC_RHELPER_SERVE": "old2",
+                                        "MAYA_NC_RHELPER_MODE": "cold", "KEEP_ME": "1"})
+            self.assertEqual(cleaned, {"KEEP_ME": "1"})
+        finally:
+            MG.nvidia_listed, MG.amd_listed, MG.windows, MG.Path.is_file, MG.AUTO = real
+
+    def test_nemochonk_missing_helper_falls_back(self):
+        cls = MG.engine_class(Base, lambda pid: None)
+        e = cls("/x/build-cuda/maya-nemochonk", ["--model", "/m.gguf"],
+                mixed={"engine": "maya-nemochonk", "lead_backend": "cuda", "helper_backend": "hip",
+                       "layers": "auto", "exe": "/nope/maya-nemochonk", "gpu": 0, "mode": "helper", "experts": "auto"})
+        self.assertEqual(e.started[0], "/x/build-cuda/maya-nemochonk")
+        self.assertFalse(e.mixed_on)
+        self.assertIn("not on Windows" if os.name == "nt" else "no HIP build", e.mixed_off)
+
 
 if __name__ == "__main__":
     unittest.main()
