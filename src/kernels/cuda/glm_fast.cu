@@ -4798,8 +4798,9 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             for (int i = 0; i < a.k; ++i)
                 if (s_pred[i] < 0 || s_pred[i] >= E) atomicMax(&bad, 2);
     }
-    // LOOKAHEAD: one warp per later layer, its top-k in registers (E <= 512; the same selection rule and ties)
+    // Lookahead: one warp per later layer, its top-k and confidence margin (score[r] - score[k]) in registers
     __shared__ short s_ah[kAhead][8];
+    __shared__ uint8_t s_ah_m[kAhead][8];
     if ((tid >> 5) < a.n_ahead) {
         const int w = tid >> 5;
         const float* lg = a.ahead_logits + (size_t) w * E;
@@ -4816,6 +4817,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             }
             v[j] = x;
         }
+        float sc_top[8] = {};
         for (int r = 0; r < a.k; ++r) {
             float bv = -INFINITY;
             int bi = 0x7fffffff;
@@ -4840,7 +4842,35 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             if (lane == 0) {
                 const bool valid = bi >= 0 && bi < E && isfinite(bv);
                 s_ah[w][r] = (short) (valid ? bi : -1);
+                sc_top[r] = valid ? bv : -INFINITY;
                 if (!valid) atomicMax(&bad, 3);
+            }
+        }
+        float sc_next = -INFINITY;
+        if (a.k < E) {
+            float bv = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                if (lane + 32 * j < E && v[j] > bv) bv = v[j];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                if (ov > bv) bv = ov;
+            }
+            sc_next = bv;
+        }
+        if (lane == 0) {
+            for (int r = 0; r < a.k && r < 8; ++r) {
+                uint8_t mq = 0;
+                if (s_ah[w][r] >= 0) {
+                    if (a.k >= E || !isfinite(sc_next)) {
+                        mq = 255;
+                    } else {
+                        const float diff = fminf(0.255f, fmaxf(0.0f, sc_top[r] - sc_next));
+                        mq = (uint8_t) (int) (diff * 1000.0f + 0.5f);
+                    }
+                }
+                s_ah_m[w][r] = mq;
             }
         }
     }
@@ -5292,6 +5322,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         } else if (tid >= 64 && tid < 64 + kAhead * 8) {
             const int d2 = (tid - 64) / 8, i = (tid - 64) % 8;
             q->ahead[d2][i] = d2 < a.n_ahead && i < a.k ? s_ah[d2][i] : (short) -1;
+            q->ahead_margin[d2][i] = d2 < a.n_ahead && i < a.k ? s_ah_m[d2][i] : (uint8_t) 0;
         } else if (tid >= 128 && tid < 144) {
             const int i = tid - 128;
             q->near_ids[i] = i < a.near_n ? (short) s_near[i] : (short) -1;
@@ -5321,7 +5352,10 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         }
         q->pf_n = s_npf;
         for (int d2 = 0; d2 < kAhead; ++d2)
-            for (int i = 0; i < 8; ++i) q->ahead[d2][i] = d2 < a.n_ahead && i < a.k ? s_ah[d2][i] : (short) -1;
+            for (int i = 0; i < 8; ++i) {
+                q->ahead[d2][i] = d2 < a.n_ahead && i < a.k ? s_ah[d2][i] : (short) -1;
+                q->ahead_margin[d2][i] = d2 < a.n_ahead && i < a.k ? s_ah_m[d2][i] : (uint8_t) 0;
+            }
         for (int i = 0; i < 16; ++i) q->near_ids[i] = i < a.near_n ? (short) s_near[i] : (short) -1;
         rq->layer = a.layer;
     }

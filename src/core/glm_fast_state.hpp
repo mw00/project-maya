@@ -632,25 +632,85 @@ struct Glm5Model::FastState {
     bool ahead_read = false;                   // MAYA_GLM_AHEAD_READ=0: predict and count only
     float* alog = nullptr;                     // kAhead x n_expert logits (device)
     std::vector<std::array<std::array<short, 8>, gf::kAhead>> ah_pred;   // per layer: the predictions d+1 layers early
-    struct AheadJob {
-        int rclass, rslot, il, e;
-        uint64_t tag;
+    // Cooperative chunked lookahead borrowing kRLookahead pinned slots directly from F->rc (zero-copy detach to kRNew).
+    // state: (tag << 2) | phase (0 = queued, 1 = active, 2 = complete, 3 = cancelled/aborted).
+    struct alignas(64) AhSlot {
+        std::atomic<uint64_t> state{3u};
+        std::atomic<unsigned int> claimed{0};
+        std::atomic<unsigned int> ready{0};
+        std::atomic<int> next_j{0};
+        std::atomic<int> active_readers{0};
+        std::atomic<unsigned int*> live_ready_ptr{nullptr};
+        int rclass = -1;
+        int rslot = -1;
+        uint64_t job_tag = 0;
+        uint64_t job_epoch_il = 0;
+        int job_il = -1;
+        int job_e = -1;
+        int job_key = -1;
+        int job_nb = 0;
+        int job_rch = 0;
+        int job_depth = 0;
+        uint64_t slot_gen = 0;
+        bool job_chunked = false;
     };
-    std::mutex ah_mu;                          // the job queue (never held with mu)
+    struct AhWork {
+        int slot;
+        uint64_t tag;
+        uint64_t epoch_il;
+        int nb;
+        uint8_t margin;
+    };
+    std::mutex ah_mu;                          // active work list and sleep/wake (leaf lock; may be acquired under mu)
     std::condition_variable ah_cv;
-    std::vector<AheadJob> ah_q;
+    std::vector<AhWork> ah_active;
     std::vector<std::thread> ah_th;
-    bool ah_quit = false;
+    std::atomic<bool> ah_quit{false};
+    std::atomic<bool> ah_demand_active{false};
+    std::atomic<uint64_t> ah_epoch_il{0};      // strictly monotonic (ah_tok_gen << 16) | uint64_t(il + 1)
     std::atomic<int> ah_inflight{0};
-    // per RAM class and slot, for kRLoad slots: tag << 2 | phase (0 queued, 1 reading, 2 landed) - a job reads only while
-    // the tag it carries is current (a slot freed and reused under it gets a new tag)
-    std::vector<std::unique_ptr<std::atomic<uint64_t>[]>> rload;
+    int ah_cap = 0;
+    int ah_cursor = 0;
+    int ah_last_il = -1;
+    uint64_t ah_gen = 0;
+    uint64_t ah_tok_gen = 1;
+    std::vector<int> ah_of;
+    std::unique_ptr<AhSlot[]> ah_slots;
     uint64_t ah_tag = 0;
-    // stats (the service thread)
+    bool ah_try_retire(int s, uint64_t tag, uint64_t new_phase) {
+        if (tag == 0) return false;
+        auto& slot = ah_slots[(size_t) s];
+        uint64_t cur = slot.state.load(std::memory_order_acquire);
+        while ((cur >> 2) == tag && ((cur & 3u) == 0u || (cur & 3u) == 1u)) {
+            if (slot.state.compare_exchange_weak(cur, (tag << 2) | new_phase,
+                                                 std::memory_order_seq_cst, std::memory_order_acquire)) {
+                ah_inflight.fetch_sub(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
+    // stats (service + atomic worker counters)
     uint64_t ah_routes = 0, ah_ov[gf::kAhead] = {0, 0, 0, 0}, ah_npred[gf::kAhead] = {0, 0, 0, 0};
     uint64_t ah_disk = 0, ah_disk_cov[gf::kAhead] = {0, 0, 0, 0}, ah_disk_any = 0;
     uint64_t ah_issued = 0, ah_used = 0, ah_waited = 0, ah_stolen = 0, ah_full = 0, ah_nofree = 0;
+    uint64_t ah_coop = 0, ah_coop_chunks_saved = 0, ah_coop_chunks_total = 0;
+    uint64_t ah_issued_d[gf::kAhead] = {0, 0, 0, 0}, ah_used_d[gf::kAhead] = {0, 0, 0, 0};
+    uint64_t ah_margin_skip = 0;
+    std::atomic<uint64_t> ah_aborted{0};
     std::atomic<uint64_t> ah_wait_us{0};
+    uint8_t* ah_pred_slab = nullptr;
+    size_t ah_pred_bytes = 0;
+    int ah_pred_depths = 0;
+    int ah_pred_type = 0;
+    std::vector<std::array<void*, gf::kAhead>> ah_pred_w;
+    std::vector<std::array<float*, gf::kAhead>> ah_pred_b;
+    FILE* ah_dump_f = nullptr;
+    uint32_t ah_dump_tok = 0;
+    uint32_t ah_dump_max = 2048;
+    int ah_dump_last_il = -1;
+    std::vector<float> ah_dump_xh, ah_dump_rh;
+    std::vector<uint16_t> ah_dump_x16, ah_dump_r16;
     void *sh_hq = nullptr, *hq = nullptr;
     float *dg = nullptr, *du = nullptr;
     void* dhq = nullptr;
@@ -854,8 +914,8 @@ struct Glm5Model::FastState {
     // ---- the RAM tier: pinned host slots per blob size class, holding experts that are NOT in VRAM
     //      (exclusive tiers).  rtab (on the device) points at HOLDING slots only.
     // kRPin: still the expert's live copy, being promoted (never a victim until the copy landed)
-    enum : char { kRFree = 0, kRHold = 1, kRRelease = 2, kRDemote = 3, kRNew = 4, kRLoad = 5, kRPin = 6,
-                  kRHelper = 7 };   // helper-owned UMA weights: readable by prefill, never a RAM-tier victim
+    enum : char { kRFree = 0, kRHold = 1, kRRelease = 2, kRDemote = 3, kRNew = 4, kRPin = 6,
+                  kRHelper = 7, kRLookahead = 10 };   // kRHelper: helper-owned UMA weights; kRLookahead: borrowed lookahead slot
     struct RamClass {
         size_t stride = 0;
         uint8_t* base = nullptr;   // the first piece (the only one unless per_part > 0)
@@ -882,7 +942,7 @@ struct Glm5Model::FastState {
         std::vector<uint64_t> tick;   // the route clock when a route last used it (or it arrived): eviction's recency
         std::vector<char> st;   // kRFree / kRHold / kRRelease (promoted: free at the boundary) /
                                 // kRDemote (a D2H landing) / kRNew (a disk read this token: rtab at the boundary) /
-                                // kRLoad (a LOOKAHEAD read, maybe still in flight: rload says; rtab once it landed)
+                                // kRLookahead (borrowed by cooperative lookahead; detached to kRNew on hit)
     };
     std::vector<RamClass> rc;
     std::vector<int> layer_rc;   // layer -> RAM class
@@ -1241,6 +1301,19 @@ namespace glmfast {
 /// this member's slice in place - gate and up rows [f0, f0 + ff), every down row's columns [f0, f0 + ff) - at the
 /// layout of Ly.gu_bytes / Ly.d_row (Ly.blob bytes).
 void tp_compact(uint8_t* blob, const Glm5Model::FastState::Layer& Ly, int n_embd);
+
+/// Free RAM slot reserve per class (includes active lookahead headroom when enabled).
+inline int ram_keep_free(const Glm5Model::FastState& F, const Glm5Model::FastState::RamClass& R) {
+    if (F.ram_resident || R.n <= 0) return 0;
+    const char* kf = getenv("MAYA_GLM_RAM_FREE");
+    int base = kf != nullptr ? std::min(std::max(1, std::atoi(kf)), std::max(1, R.n - 1))
+                             : std::min(16, std::max(1, R.n / 8));
+    if (base > 0 && F.ahead_read && F.ah_cap > 0) {
+        const int extra = std::min(F.ah_cap, std::max(4, R.n / 8));
+        base = std::min(std::max(base, R.n / 4), base + extra);
+    }
+    return base;
+}
 }  // namespace glmfast
 
 // KV streaming (Glm5Model::kv_stream_setup): per DSA layer of this part (the NextN block's too), its latent cache in
