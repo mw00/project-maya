@@ -2549,7 +2549,7 @@ __global__ void __launch_bounds__(1024) moe_sort_kernel(const int* __restrict__ 
 #endif
 }
 #if defined(MAYA_USE_HIP)
-// Multi-block O(N log^2 N) bitonic sort per expert: deterministic ascending token order across all CUs (T <= 4096).
+// Multi-block O(N log^2 N) bitonic sort per expert: deterministic ascending token order across all CUs (T <= 8192).
 __global__ void __launch_bounds__(256) moe_sort_order_kernel(const int* __restrict__ bounds, int* __restrict__ tok,
                                                              int* __restrict__ row_of, int n_used) {
     const int s = (int) blockIdx.x;
@@ -2564,7 +2564,7 @@ __global__ void __launch_bounds__(256) moe_sort_order_kernel(const int* __restri
         }
         return;
     }
-    __shared__ int sh[4096];
+    __shared__ int sh[8192];   // (an expert's rows: at most a row a token, T <= 8192)
     int m = 1;
     while (m < n) m <<= 1;
     for (int i = tid; i < m; i += 256) sh[i] = i < n ? tok[b0 + i] : 0x7fffffff;
@@ -4164,7 +4164,7 @@ void moe_sort(const int* ids, int T, int n_used, int n_exp, int* bounds, int* to
     }
     const int n_bins = slot ? n_slots : n_exp;
 #if defined(MAYA_USE_HIP)
-    const int fast = T <= 4096 ? 1 : 0;
+    const int fast = T <= 8192 ? 1 : 0;
     moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, n_bins, bounds, tok, row_of, n_used, slot, w, fast);
     if (fast && n_bins > 0) moe_sort_order_kernel<<<(unsigned) n_bins, 256, 0, s>>>(bounds, tok, row_of, n_used);
 #else
