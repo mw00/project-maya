@@ -61,6 +61,8 @@ namespace {
 constexpr int q4m_decode_nt         = 64;
 constexpr int q4m_gemv_small_nt     = 64;    // q4m_gemv64_*
 constexpr int q4m_gemv_small_rows   = 1024;  // outputs up to this many rows take it (measured on the M4 Max)
+constexpr int q4m_gemvmc_nt         = 64;    // q4m_gemvmc_q8_*
+constexpr int q4m_gemvmc_small_rows = 1024;  // q4m_gemvmc_q8: one row a 16-group up to this many outputs, else two
 constexpr int q4m_norm_row_nt       = 256;  // q4m_norm_row
 constexpr int q4m_hc_nt             = 256;
 constexpr int q4m_moe_nt            = 256;
@@ -86,6 +88,16 @@ constexpr int q4m_draft_pick_p2_nt  = 256;
 bool q4m_attn_heads() {
     static const bool on = [] {
         const char * e = std::getenv("MAYA_Q4M_ATTN");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+// MAYA_Q4M_MULTICOL=0: a GEMV of 2 to 8 columns over Q8_0 rows takes q4k_gemv again (q4m_gemvmc_q8 when unset); read
+// once, at the first launch. The same bits either way.
+bool multicol_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("MAYA_Q4M_MULTICOL");
         return e == nullptr || std::strcmp(e, "0") != 0;
     }();
     return on;
@@ -318,6 +330,19 @@ void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
     if (q4_gemv_tc(a.T) == 1 && a.w.n_out <= q4m_gemv_small_rows) {
         o.launch(l, typed("q4m_gemv64", a.w.type, 1).c_str(), q4m_grid{ cdiv(a.w.n_out, q4m_gemv_small_nt / 16), 1u, 1u },
                  q4m_gemv_small_nt, 0, a, &acc);
+        return;
+    }
+    // 2, 4 and 8 columns of Q8_0 rows (a verify step): q4m_gemvmc_q8 (metal/q4m_gemvmc.metal), the block by aligned
+    // word loads, x by float4 loads, each value decoded once for every column and each x value loaded once for the
+    // 16-group's rows: one row up to 1024 outputs, two wider (measured on the M4 Max at the decode shapes of
+    // Qwen4-35B-A3B). Needs n_in a multiple of 512 and every column's x 16-byte aligned.
+    const int tc = q4_gemv_tc(a.T);
+    if (tc > 1 && multicol_on() && a.w.type == q4::T_Q8_0 && a.w.experts == nullptr && a.w.n_in % 512 == 0 &&
+        ((uintptr_t) a.x & 15u) == 0u && a.ldx % 4 == 0) {
+        const int         r    = a.w.n_out > q4m_gemvmc_small_rows ? 2 : 1;
+        const std::string name = "q4m_gemvmc_q8_" + std::to_string(tc) + "_" + std::to_string(r);
+        o.launch(l, name.c_str(), q4m_grid{ cdiv(a.w.n_out, (int64_t) (q4m_gemvmc_nt / 16) * r), 1u, 1u },
+                 q4m_gemvmc_nt, 0, a, &acc);
         return;
     }
     o.launch(l, typed("q4m_gemv", a.w.type, q4_gemv_tc(a.T)).c_str(), q4m_grid{ cdiv(a.w.n_out, 16), 1u, 1u },

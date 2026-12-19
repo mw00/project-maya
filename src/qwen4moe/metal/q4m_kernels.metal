@@ -10,6 +10,7 @@
 #include "q4m_gdn.metal"
 #include "q4m_hc.metal"
 #include "q4m_head.metal"
+#include "q4m_gemvmc.metal"
 #include "q4m_mm.metal"
 #include "q4m_moe.metal"
 #include "q4m_norm.metal"
