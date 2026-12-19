@@ -3692,14 +3692,17 @@ __global__ void __launch_bounds__(1024) fetch_resolve_kernel(const int* __restri
         int g = 0, hit = 0, lane = 0;
         for (int j = 0; j < n_used; ++j) {
             const int i = tid * n_used + j, e = ent[i];
-            const bool res = fl.slot[e] >= 0;
-            const bool mine = res || k_gpu < 0 || g < k_gpu;
+            // host-backed helper: an expert owned by another unit is skipped entirely (own==nullptr on every mainline
+            // path: here is always true, byte-identical to the original).
+            const bool here = fl.own == nullptr || fl.own[e] == fl.unit;
+            const bool res = here && fl.slot[e] >= 0;
+            const bool mine = here && (res || k_gpu < 0 || g < k_gpu);
             if (!res && mine) ++g;
             if (!ahead) fs.who[i] = mine ? 0 : 1;
             if (mine) gpu_e[e] = 1;
             hit += res;
-            lane += !mine;
-            atomicAdd(&cnt[e], 1);
+            lane += here && !mine;
+            if (here) atomicAdd(&cnt[e], 1);
         }
         atomicAdd(&n_hit, hit);
         atomicAdd(&n_lane, lane);
