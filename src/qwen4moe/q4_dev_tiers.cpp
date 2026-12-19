@@ -168,6 +168,21 @@ uint64_t ring_bound(const q4::hparams & hp, const q4w_plan & q, int64_t t_cap) {
 
 }  // namespace
 
+void q4_stream_pins::reserve(uint64_t pages, uint64_t raw) {
+    if (pages > staging_limit() || raw > staging_limit() - pages) {
+        throw error("GPU backend: mapped streaming KV exceeds the pinned host memory budget of " + mib(limit));
+    }
+    mapped += pages + raw;
+}
+
+uint64_t q4_stream_pins::dma_size(uint64_t slot, uint64_t ring, uint64_t available) {
+    const uint64_t wanted = std::max<uint64_t>(slot, std::min<uint64_t>(256ull << 20, ring));
+    if (available < slot) {
+        throw error("GPU backend: no room to pin one expert staging slot");
+    }
+    return std::min(wanted, available) / slot * slot;
+}
+
 q4_mem_knobs q4_mem_knobs_env() {
     q4_mem_knobs k;
     if (const char * v = std::getenv("MAYA_Q4_GPU_VRAM_MIB"); v != nullptr && *v != 0) {
@@ -528,6 +543,10 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     } else if (s.kv_ram) {
         s.notes.push_back("KV pages in RAM: " + mib(need.kv) + " (pinned, read in place by the GPU)");
     }
+    if (k.streaming) {
+        s.streaming.limit = s.pin_budget;
+        s.streaming.reserve(kv_ram_bytes, s.kraw_ram ? need.kraw : 0);
+    }
     if (budget >= w_all && k.experts_vram_pct < 0) {  // every expert in VRAM
         s.budget      = UINT64_MAX;
         s.ram_experts = 0;
@@ -709,6 +728,12 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     if (any_integrated) {
         s.pin_budget = sub0(s.pin_budget, integrated_takes);
     }
+    if (k.streaming) {
+        s.streaming.limit = s.pin_budget;
+        for (size_t d = 0; d < needs.size(); ++d) {
+            s.streaming.reserve(s.kv_ram[d] ? needs[d].kv : 0, s.kraw_ram[d] ? needs[d].kraw : 0);
+        }
+    }
     if (all_fit) {
         s.budget.assign((size_t) n_dev, UINT64_MAX);
         s.ram_experts = 0;
@@ -769,17 +794,18 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
 // ---------------------------------------------------------------------------------------------------------------
 
 q4_expert_tiers::q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                                 int n_threads, uint64_t pin_cap)
-    : ops_(ops), plan_(plan), pin_cap_(pin_cap) {
+                                 int n_threads, uint64_t pin_cap, q4_stream_pins streaming)
+    : ops_(ops), plan_(plan), pin_cap_(std::min(pin_cap, streaming.staging_limit())) {
     try {
-        build(T_cap, hot, n_threads);
+        build(T_cap, hot, n_threads, pin_cap);
+        pin_cap_ = std::min(pin_cap, streaming.limit);  // map_alloc may now consume the reservation
     } catch (...) {
         release_all();  // no destructor runs for a constructor that throws
         throw;
     }
 }
 
-void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads) {
+void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads, uint64_t test_cap) {
     q4w_plan &          plan = plan_;
     const q4::hparams & hp   = plan.m->hp();
     n_expert_              = hp.n_expert;
@@ -857,7 +883,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     const bool   force_unpin = (unp_env != nullptr && std::atoi(unp_env) != 0);
     // SYCL Level Zero on WSL2 supports full multi-GiB pinned host USM (aligned_alloc_host) with zero-copy GPU reads
     // and full cached CPU bandwidth, so it stays on the standard pinned RAM tier unless MAYA_Q4_WSL2_UNPIN=1 is set.
-    const bool   wsl2_unpin  = (is_wsl2 && pin_cap_ == UINT64_MAX && (!sycl_be || force_unpin));
+    const bool   wsl2_unpin  = q4_stream_pins::plain_experts(is_wsl2, sycl_be, force_unpin, test_cap);
     use_swap_pin_            = (is_wsl2 && sycl_be && plan_.drop_mmap);
     if (wsl2_unpin) {
         unpinned_.assign(n_all, 0);
@@ -942,7 +968,9 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
                     vram_ring_bytes_ = need_bytes;
                     ring_in_vram_    = true;
                     ring_dev_        = 0;
-                    const uint64_t want_dma = std::max<uint64_t>(sb, std::min<uint64_t>(256ull << 20, need_bytes));
+                    const uint64_t want_dma = pin_cap_ == UINT64_MAX
+                        ? std::max<uint64_t>(sb, std::min<uint64_t>(256ull << 20, need_bytes))
+                        : q4_stream_pins::dma_size(sb, need_bytes, pin_cap_ - pinned_);
                     dma_buf_         = static_cast<uint8_t *>(pin(want_dma));
                     dma_bytes_       = want_dma;
                     ring_slots_      = use_slots;

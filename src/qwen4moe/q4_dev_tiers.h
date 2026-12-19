@@ -45,6 +45,8 @@ struct q4_mem_knobs {
     bool                  expert_tables    = false;  // q4w_options::expert_tables
     std::string           profile, profile_out;
 
+    bool streaming = false;
+
     uint64_t cap_for(int dev) const {
         if (!vram_caps.empty()) {
             return (size_t) dev < vram_caps.size() ? vram_caps[(size_t) dev] : vram_caps.back();
@@ -124,8 +126,22 @@ uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_se
 std::vector<int> q4_auto_select_devices(const std::vector<q4_dev_info> & probed, uint64_t need_bytes,
                                         uint64_t vram_reserve);
 
+// Streaming pages are allocated after expert staging, but must have first claim on pinned memory.
+struct q4_stream_pins {
+    uint64_t limit = UINT64_MAX;
+    uint64_t mapped = 0;
+
+    void reserve(uint64_t pages, uint64_t raw);
+    uint64_t staging_limit() const { return limit - mapped; }
+    static uint64_t dma_size(uint64_t slot, uint64_t ring, uint64_t available);
+    static bool plain_experts(bool wsl2, bool sycl, bool force, uint64_t test_cap) {
+        return wsl2 && test_cap == UINT64_MAX && (!sycl || force);
+    }
+};
+
 // The memory plan of one device: where the KV pages live and the weight plan over VRAM, RAM and the drive.
 struct q4_mem_split {
+    q4_stream_pins streaming;
     uint64_t                 usable      = 0;  // q4_dev_usable
     uint64_t                 budget      = UINT64_MAX;  // the weights' device budget given to the plan
     uint64_t                 ram_experts = 0;  // the RAM tier's budget given to the plan
@@ -147,6 +163,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
 
 // The memory plan of a multi-device backend (layer counts already chosen in wo.layer_counts).
 struct q4_mem_split_multi {
+    q4_stream_pins streaming;
     std::vector<uint64_t>    usable;
     std::vector<uint64_t>    budget;
     uint64_t                 ram_experts = 0;
@@ -190,7 +207,7 @@ class q4_expert_tiers {
     // hot: the plan's order (q4w_options::hot, empty: by index). pin_cap: the most bytes the tiers pin (an allocation
     // past it fails as a refused pin does; tests).
     q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX);
+                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX, q4_stream_pins streaming = {});
     ~q4_expert_tiers();
     q4_expert_tiers(const q4_expert_tiers &)             = delete;
     q4_expert_tiers & operator=(const q4_expert_tiers &) = delete;
@@ -324,7 +341,7 @@ class q4_expert_tiers {
     void   evict_ring(size_t x);
     void * alloc_host_plain(uint64_t bytes);
     void   write_table(const q4_launch & l, table & t);
-    void   build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads);
+    void   build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads, uint64_t test_cap);
     void * pin(uint64_t bytes, int register_dev = -1);  // pinned mapped host memory, within pin_cap_
     void   unpin(void * p);
     void   release_all() noexcept;

@@ -3,6 +3,7 @@
 #include "gpu/q4a_common.h"
 #include "q4_kv_config.h"
 #include "q4_model.h"
+#include "q4_dev_tiers.h"
 
 #include <cstdio>
 #include <vector>
@@ -10,6 +11,20 @@
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
 int main() {
+    constexpr uint64_t mb = 1ull << 20;
+    q4_stream_pins pins{896 * mb};
+    pins.reserve(384 * mb, 0);
+    pins.reserve(320 * mb, 64 * mb);
+    CHECK(pins.staging_limit() == 128 * mb);
+    CHECK(q4_stream_pins::plain_experts(true, false, false, UINT64_MAX));
+    CHECK(!q4_stream_pins::plain_experts(true, false, false, 896 * mb));
+    CHECK(q4_stream_pins::dma_size(3 * mb, 300 * mb, pins.staging_limit()) == 126 * mb);
+    pins.reserve(128 * mb, 0);  // all experts fit in VRAM, no staging needed
+    CHECK(pins.staging_limit() == 0);
+    try { pins.reserve(0, 1); return 1; } catch (const q4::error &) {}
+    try { pins.reserve(UINT64_MAX, 1); return 1; } catch (const q4::error &) {}
+    try { q4_stream_pins::dma_size(mb, mb, mb - 1); return 1; } catch (const q4::error &) {}
+
     using F = q4::kv_format;
     q4::hparams hp{};
     hp.n_layer = 2;

@@ -3046,6 +3046,7 @@ class dev_backend final : public q4::backend {
         const int64_t       k0    = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
         q4_mem_knobs        knobs = q4_mem_knobs_env();
         if (opt_.kv_resident) {
+            knobs.streaming = true;
             knobs.kv_ram = 1;
             knobs.kv_vram_ctx = -1;
         }
@@ -3469,6 +3470,7 @@ class dev_backend final : public q4::backend {
         // table too, or it can never give one up
         wo.expert_tables_partial = swap_on_;
 
+        q4_stream_pins           streaming;
         std::vector<bool>        kv_ram((size_t) n_dev_, false);
         std::vector<int32_t>     kv_vram_pages((size_t) n_dev_, 0);
         std::vector<int32_t>     kv_ram_pages((size_t) n_dev_, 0);
@@ -3479,6 +3481,7 @@ class dev_backend final : public q4::backend {
             wo.layer_counts.clear();
             const q4_mem_split ms =
                 q4_mem_plan(m_, wo, dis[0], opt_.vram_reserve + extra, opt_.ram_experts, needs[0], knobs, plan_);
+            streaming        = ms.streaming;
             kv_ram[0]        = ms.kv_ram;
             kv_vram_pages[0] = ms.kv_vram_pages;
             kv_ram_pages[0]  = ms.kv_ram_pages;
@@ -3488,6 +3491,7 @@ class dev_backend final : public q4::backend {
         } else {
             const q4_mem_split_multi ms = q4_mem_plan_multi(m_, wo, dis, opt_.vram_reserve + extra, opt_.ram_experts,
                                                             needs, knobs, plan_);
+            streaming     = ms.streaming;
             kv_ram        = ms.kv_ram;
             kv_vram_pages = ms.kv_vram_pages;
             kv_ram_pages  = ms.kv_ram_pages;
@@ -3506,7 +3510,7 @@ class dev_backend final : public q4::backend {
                              : ""));
         }
         validate_gpu_weights(plan_.dev);
-        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
+        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads, UINT64_MAX, streaming));
         // Placement by use has work only when an expert is outside VRAM: with every expert in VRAM no pick is logged,
         // nothing is counted and the profile kept beside the store is left as it is.
         if (swap_on_ && tiers_->n_ram() == 0) {
