@@ -32,6 +32,7 @@
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
+#include "q4_kv_state.h"
 #include "q4_threads.h"
 
 #include <algorithm>
@@ -174,6 +175,7 @@ struct st_reader {
 };
 
 struct st_view {
+    const uint8_t * tails = nullptr;
     int64_t         n     = 0;
     const uint8_t * cells = nullptr;
     struct mem {
@@ -992,6 +994,7 @@ class dev_backend final : public q4::backend {
         b.restore_points = (uint64_t) rps_.size() * total_slot_bytes_;
         uint64_t device_points = 0;
         for (const auto & entry : rps_) {
+            b.restore_points += entry.second.tails.size();
             const auto & slots = entry.second.dev_state;
             for (size_t d = 0; d < slots.size(); ++d) {
                 if (slots[d]) {
@@ -1074,6 +1077,9 @@ class dev_backend final : public q4::backend {
                 for (const auto & pr : pairs) {
                     ops_->copy(pt.L, page_addr(pt, pr.second), page_addr(pt, pr.first), (size_t) pt.kl.page_bytes);
                 }
+            }
+            if (pt.kl.ring_slot_bytes) {
+                ops_->copy(pt.L, ring_ptr(pt, dst), ring_ptr(pt, src), (size_t) pt.kl.ring_slot_bytes);
             }
             ops_->copy(pt.L, slot_ptr(pt, dst), slot_ptr(pt, src), (size_t) pt.sl.slot_bytes);
             if (pt.f.kraw != nullptr && nk > 0) {
@@ -1164,7 +1170,7 @@ class dev_backend final : public q4::backend {
         const int64_t n = seqs_[(size_t) seq].cells.size();
         st_writer     w{out};
         w.u32(k_state_magic);
-        w.u32(k_state_version);
+        put_version(w, k_state_version);
         put_geometry(w);
         put_mem(w, seq, n, false);
         w.u32((uint32_t) gdn_layers_.size());
@@ -1184,6 +1190,7 @@ class dev_backend final : public q4::backend {
             put_floats(w, pt, seq, pt.sl.last_h, m_.hp().hc_dim());
         }
         put_mem(w, seq, n, true);
+        save_tails(seq, n, out);
     }
 
     void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
@@ -1197,6 +1204,7 @@ class dev_backend final : public q4::backend {
         upload_pages(false);
         apply_state(seq, v);
         upload_kraw(seq, v);
+        load_tails(seq, v.n, v.tails);
         seqs_[(size_t) seq].cells = read_cells(v);
         if (v.n > 0) {
             std::vector<int32_t> cp((size_t) v.n * 3u);
@@ -1679,12 +1687,13 @@ class dev_backend final : public q4::backend {
                     parts_[0].f.snap_prev = nullptr;
                     rp_t r;
                     r.pos = len0 + done - 1;
+                    save_tails(seq, r.pos, r.tails);
                     r.state.resize(1);
                     r.dev_state.reserve(1);
                     r.dev_state.push_back(std::move(fused_snap));
                     const int32_t id = next_rp_++;
                     rps_[id]         = std::move(r);
-                    res.snaps.push_back(q4::restore_point{id, len0 + done - 1, total_slot_bytes_});
+                    res.snaps.push_back(q4::restore_point{id, len0 + done - 1, rp_bytes_at(len0 + done - 1)});
                     ++snap_i;
                 } else if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
                     res.snaps.push_back(rp_take(seq));
@@ -1747,6 +1756,7 @@ class dev_backend final : public q4::backend {
         }
         rp_t r;
         r.pos = len;
+        save_tails(seq, len, r.tails);
         r.state.resize((size_t) n_dev_);
         r.dev_state.reserve((size_t) n_dev_);
         const uint64_t keep = std::max<uint64_t>(opt_.vram_reserve, 512ull << 20);
@@ -1778,7 +1788,7 @@ class dev_backend final : public q4::backend {
         q4::restore_point p;
         p.id    = id;
         p.pos   = len;
-        p.bytes = total_slot_bytes_;
+        p.bytes = rp_bytes_at(len);
         return p;
     }
 
@@ -1794,6 +1804,7 @@ class dev_backend final : public q4::backend {
         if (S.cells.size() < it->second.pos) {
             throw error("seq_restore: the sequence holds fewer inputs than the restore point");
         }
+        load_tails(seq, it->second.pos, it->second.tails.data());
         for (int d = 0; d < n_dev_; ++d) {
             const dev_part & pt = parts_[(size_t) d];
             if ((size_t) d < it->second.dev_state.size() && it->second.dev_state[(size_t) d] != nullptr) {
@@ -1893,7 +1904,7 @@ class dev_backend final : public q4::backend {
         }
     }
 
-    uint64_t rp_bytes_at(int64_t) const override { return total_slot_bytes_; }
+    uint64_t rp_bytes_at(int64_t n) const override { return total_slot_bytes_ + tail_bytes(n); }
 
     void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
         const auto it = rps_.find(rp);
@@ -1916,7 +1927,7 @@ class dev_backend final : public q4::backend {
         };
         st_writer    w{out};
         w.u32(k_fixed_magic);
-        w.u32(k_fixed_version);
+        put_version(w, k_fixed_version);
         put_geometry(w);
         w.u64((uint64_t) r.pos);
         w.u32((uint32_t) gdn_layers_.size());
@@ -1935,6 +1946,7 @@ class dev_backend final : public q4::backend {
             const dev_part & pt = parts_[(size_t) head_dev_];
             put_slot_bytes(w, host_state(pt.dev), pt.sl.last_h, m_.hp().hc_dim());
         }
+        w.bytes(r.tails.data(), r.tails.size());
     }
 
     q4::restore_point rp_read(const uint8_t * data, size_t n) override {
@@ -1946,7 +1958,7 @@ class dev_backend final : public q4::backend {
         if (r.u32() != k_fixed_magic) {
             throw error("restore point: not a restore point of this engine");
         }
-        if (r.u32() != k_fixed_version) {
+        if (!match_version(r, k_fixed_version)) {
             throw error("restore point: unsupported version");
         }
         read_geometry(r);
@@ -1982,10 +1994,13 @@ class dev_backend final : public q4::backend {
             const dev_part & pt = parts_[(size_t) head_dev_];
             take_slot_bytes(r, p.state[(size_t) pt.dev], pt.sl.last_h, hp.hc_dim());
         }
+        const size_t bytes = (size_t) tail_bytes(pos);
+        const auto * tails = r.take(bytes);
         r.expect_end();
+        p.tails.assign(tails, tails + bytes);
         const int32_t id = next_rp_++;
         rps_[id]         = std::move(p);
-        return q4::restore_point{id, pos, total_slot_bytes_};
+        return q4::restore_point{id, pos, rp_bytes_at(pos)};
     }
 
     bool tap_layers(const std::vector<int32_t> & layers) override {
@@ -2054,6 +2069,10 @@ class dev_backend final : public q4::backend {
         seq_t &       S      = seqs_[(size_t) seq];
         const int64_t len    = S.cells.size();
         const int64_t V      = info_.n_vocab;
+        // Temporary MTP writes must not lap the retained rows of the committed prefix.
+        if (hp_dev.kl.ring_cells) {
+            n_max = std::min(n_max, 128);
+        }
         n_max                = (int32_t) std::min<int64_t>(n_max, info_.n_ctx - len);
         if (n_max <= 0 || !pages_->reserve(seq, len + n_max)) {
             return 0;
@@ -2243,6 +2262,7 @@ class dev_backend final : public q4::backend {
         }
     };
     struct rp_t {
+        std::vector<uint8_t> tails;
         int64_t                           pos  = 0;
         bool                              pool = true;
         std::vector<std::vector<uint8_t>> state;      // per device (host fallback or rp_read)
@@ -2416,6 +2436,101 @@ class dev_backend final : public q4::backend {
 
     // ---- state_io helpers ----------------------------------------------------------------------------------------
 
+    // The v1 record stays byte-for-byte unchanged for legacy layouts. Extended
+    // records identify the ordered formats even when the two spans have equal size.
+    void put_version(st_writer & w, uint32_t version) const {
+        w.u32(opt_.kv_override ? 2 : version);
+        if (opt_.kv_override) {
+            const auto & cfg = *opt_.kv_override;
+            w.u32((uint32_t) cfg.k);
+            w.u32((uint32_t) cfg.v);
+            w.u32((uint32_t) cfg.tail);
+            w.u32((uint32_t) cfg.fit_iters);
+            w.u32(m_.hp().head_dim);
+            for (const auto * layers : {&attn_layers_, &mtp_layers_}) {
+                w.u32((uint32_t) layers->size());
+                for (int32_t il : *layers) {
+                    w.u32((uint32_t) il);
+                    w.u32(m_.hp().n_head_kv[(size_t) il]);
+                }
+            }
+        }
+    }
+
+    bool match_version(st_reader & r, uint32_t version) const {
+        if (!opt_.kv_override) {
+            return r.u32() == version;
+        }
+        std::vector<uint8_t> expected;
+        st_writer w{expected};
+        put_version(w, version);
+        return std::memcmp(r.take(expected.size()), expected.data(), expected.size()) == 0;
+    }
+
+    uint64_t plane_bytes(int32_t il, int64_t n, bool value) const {
+        if (!opt_.kv_override) {
+            return (uint64_t) n * cell_kv_bytes(il);
+        }
+        const auto & cfg = *opt_.kv_override;
+        const auto format = value ? cfg.v : cfg.k;
+        const auto & hp = m_.hp();
+        const auto type = format == q4::kv_format::q4_0 ? q4::T_Q4_0 : kv_type_;
+        return q4::kv_plane_bytes(n, hp.n_head_kv[(size_t) il], hp.head_dim, q4::kvarn_bits(format),
+                                  q4::row_bytes(type, hp.head_dim));
+    }
+
+    static uint8_t * ring_ptr(const dev_part & pt, int32_t seq) {
+        return pt.f.ring + pt.kl.ring_slot_bytes * seq;
+    }
+
+    // Persist only live rows in layer order. Ring capacities and device splits
+    // may differ when loading. Restore points carry these rows independently
+    // because decoding beyond one revolution destroys the original FP16 data.
+    template<class Visit>
+    uint64_t visit_tails(int64_t n, Visit visit) const {
+        if (!opt_.kv_override || n <= 0) {
+            return 0;
+        }
+        const auto & cfg = *opt_.kv_override;
+        const int64_t first = q4::kv_saved_first(cfg, n);
+        if (first == n) {
+            return 0;
+        }
+        uint64_t bytes = 0;
+        for (const auto * layers : {&attn_layers_, &mtp_layers_}) {
+            for (int32_t il : *layers) {
+                const dev_part & pt = owner_of(il);
+                const auto & l = pt.kl;
+                const uint64_t row = uint64_t(m_.hp().head_dim) * m_.hp().n_head_kv[(size_t) il] * 2;
+                for (uint64_t base : {l.ring_k_off[(size_t) il], l.ring_v_off[(size_t) il]}) {
+                    q4::kv_ring_ranges(first, n, l.ring_cells, [&](uint64_t start, uint64_t count) {
+                        visit(pt, base + start * row, bytes, count * row);
+                        bytes += count * row;
+                    });
+                }
+            }
+        }
+        return bytes;
+    }
+
+    uint64_t tail_bytes(int64_t n) const {
+        return visit_tails(n, [](const dev_part &, uint64_t, uint64_t, uint64_t) {});
+    }
+
+    void save_tails(int32_t seq, int64_t n, std::vector<uint8_t> & out) const {
+        const size_t at = out.size();
+        out.resize(at + (size_t) tail_bytes(n));
+        visit_tails(n, [&](const dev_part & pt, uint64_t off, uint64_t dst, uint64_t size) {
+            ops_->copy(pt.L, out.data() + at + dst, ring_ptr(pt, seq) + off, (size_t) size);
+        });
+    }
+
+    void load_tails(int32_t seq, int64_t n, const uint8_t * data) const {
+        visit_tails(n, [&](const dev_part & pt, uint64_t off, uint64_t src, uint64_t size) {
+            ops_->copy(pt.L, ring_ptr(pt, seq) + off, data + src, (size_t) size);
+        });
+    }
+
     uint64_t cell_kv_bytes(int32_t il) const {
         return (uint64_t) m_.hp().n_head_kv[(size_t) il] * q4::row_bytes(kv_type_, (int64_t) m_.hp().head_dim);
     }
@@ -2516,14 +2631,16 @@ class dev_backend final : public q4::backend {
 
     void put_kv(st_writer & w, const dev_part & pt, int32_t seq, int64_t n, int32_t il, uint64_t off) const {
         const q4::hparams &  hp = m_.hp();
-        const uint64_t       cb = cell_kv_bytes(il);
+        const bool value = off == pt.kl.v_off[(size_t) il];
         const int32_t        pc = pt.kl.page_cells;
-        std::vector<uint8_t> h((size_t) ((uint64_t) pc * cb));
+        std::vector<uint8_t> h((size_t) plane_bytes(il, pc, value));
         w.u64((uint64_t) hp.head_dim * hp.n_head_kv[(size_t) il] * (uint64_t) n);
         for (int64_t c = 0; c < n; c += pc) {
             const int64_t k   = std::min<int64_t>(pc, n - c);
-            const size_t  len = (size_t) ((uint64_t) k * cb);
-            ops_->copy(pt.L, h.data(), page_ptr(pt, seq, c) + off, len);
+            const size_t  len = (size_t) plane_bytes(il, k, value);
+            if (len) {
+                ops_->copy(pt.L, h.data(), page_ptr(pt, seq, c) + off, len);
+            }
             w.bytes(h.data(), len);
         }
     }
@@ -2563,10 +2680,9 @@ class dev_backend final : public q4::backend {
         const q4::hparams & hp = m_.hp();
         uint64_t            b  = 8 + (uint64_t) n * 16 + 4;
         for (int32_t il : layers) {
-            const uint64_t cb = cell_kv_bytes(il);
             b += 8;
-            b += 8 + (uint64_t) n * cb;
-            b += 8 + (uint64_t) n * cb;
+            b += 8 + plane_bytes(il, n, false);
+            b += 8 + plane_bytes(il, n, true);
             if (plan_.dev.layers[(size_t) il].qsa) {
                 const uint64_t rb = kraw_row_bytes();
                 b += 8 + (uint64_t) n * rb;
@@ -2581,7 +2697,11 @@ class dev_backend final : public q4::backend {
     uint64_t state_bytes(int64_t n) const {
         const q4::hparams & hp = m_.hp();
         uint64_t            b  = 8 + 12 * 8 + 4;
-        b += mem_bytes(n, attn_layers_);
+        b += mem_bytes(n, attn_layers_) + tail_bytes(n);
+        if (opt_.kv_override) {
+            // Formats, tail, fit, head dimension, two layer counts, then (layer, heads).
+            b += 7 * 4 + 8 * (attn_layers_.size() + mtp_layers_.size());
+        }
         b += 4;
         for (size_t k = 0; k < gdn_layers_.size(); ++k) {
             b += 8 + hp.gdn_conv_state_floats() * 4;
@@ -2655,14 +2775,13 @@ class dev_backend final : public q4::backend {
             if ((int64_t) r.u64() != nkv) {
                 throw error(std::string(r.kind) + ": layer " + std::to_string(il) + " has an unexpected width");
             }
-            const uint64_t cb = cell_kv_bytes(il);
             const uint64_t nv = (uint64_t) n * (uint64_t) nkv;
             for (int which_kv = 0; which_kv < 2; ++which_kv) {
                 if (r.u64() != nv) {
                     throw error(std::string(r.kind) + ": layer " + std::to_string(il) + "'s " +
                                 (which_kv == 0 ? "K" : "V") + " has an unexpected size");
                 }
-                (which_kv == 0 ? m.k : m.v).push_back(r.take((size_t) ((uint64_t) n * cb)));
+                (which_kv == 0 ? m.k : m.v).push_back(r.take((size_t) plane_bytes(il, n, which_kv != 0)));
             }
             if (plan_.dev.layers[(size_t) il].qsa) {
                 if ((int64_t) r.u64() != n * (int64_t) hp.indexer_head_size) {
@@ -2693,7 +2812,7 @@ class dev_backend final : public q4::backend {
         if (r.u32() != k_state_magic) {
             throw error("sequence state: not a state of this engine");
         }
-        if (r.u32() != k_state_version) {
+        if (!match_version(r, k_state_version)) {
             throw error("sequence state: unsupported version");
         }
         read_geometry(r);
@@ -2733,6 +2852,7 @@ class dev_backend final : public q4::backend {
         } else if (r.u64() != 0 || r.u32() != 0) {
             throw error("sequence state: an MTP block's memory without MTP");
         }
+        v.tails = r.take((size_t) tail_bytes(n));
         r.expect_end();
         return v;
     }
@@ -2748,12 +2868,14 @@ class dev_backend final : public q4::backend {
     }
 
     void put_kv_dev(const dev_part & pt, int32_t seq, const uint8_t * src, int64_t n, int32_t il, uint64_t off) const {
-        const uint64_t cb = cell_kv_bytes(il);
+        const bool value = off == pt.kl.v_off[(size_t) il];
         const int32_t  pc = pt.kl.page_cells;
         for (int64_t c = 0; c < n; c += pc) {
             const int64_t k   = std::min<int64_t>(pc, n - c);
-            const size_t  len = (size_t) ((uint64_t) k * cb);
-            ops_->copy(pt.L, page_ptr(pt, seq, c) + off, src + (size_t) ((uint64_t) c * cb), len);
+            const size_t  len = (size_t) plane_bytes(il, k, value);
+            if (len) {
+                ops_->copy(pt.L, page_ptr(pt, seq, c) + off, src + plane_bytes(il, c, value), len);
+            }
         }
     }
 
@@ -6182,6 +6304,9 @@ class dev_backend final : public q4::backend {
         pages_->truncate(s, 0);
         upload_pages(false);
         for (const dev_part & pt : parts_) {
+            if (pt.kl.ring_slot_bytes) {
+                ops_->fill(pt.L, ring_ptr(pt, s), 0, (size_t) pt.kl.ring_slot_bytes);
+            }
             ops_->fill(pt.L, slot_ptr(pt, s), 0, (size_t) pt.sl.slot_bytes);
         }
         if (!taps_.empty()) {
