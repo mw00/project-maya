@@ -2,6 +2,7 @@
 //
 // Robustness unit tests for GGUF/mmproj/model/MMI1 parsers, serve_session error/parallel paths, and DirectFile.
 #include "nc_backend.h"
+#include "nc_convo.h"
 #include "nc_gguf.h"
 #include "nc_mmproj.h"
 #include "nc_model.h"
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -259,6 +261,7 @@ class MockBackend final : public nc::backend {
     }
     const nc::backend_info & info() const override { return info_; }
     nc::backend_memory memory() const override { return mem_; }
+    bool state_io() const override { return true; }
     nc::backend_counters counters() const override {
         ++counters_calls;
         if (fail_counters_after >= 0 && counters_calls > fail_counters_after) {
@@ -293,15 +296,66 @@ class MockBackend final : public nc::backend {
         }
         return r;
     }
-    nc::restore_point rp_take(int32_t seq) override { return nc::restore_point{++rp_id_, seq_lens_[(size_t) seq], 64}; }
+    nc::restore_point rp_take(int32_t seq) override {
+        const int32_t id = ++rp_id_;
+        const int64_t pos = seq_lens_[(size_t) seq];
+        rp_pos_[id] = pos;
+        return nc::restore_point{id, pos, 64};
+    }
     void rp_free(int32_t) override {}
-    void seq_restore(int32_t, int32_t) override {}
+    void seq_restore(int32_t seq, int32_t rp) override {
+        const auto it = rp_pos_.find(rp);
+        if (it == rp_pos_.end()) {
+            throw nc::error("unknown mock restore point");
+        }
+        seq_lens_[(size_t) seq] = it->second;
+    }
+    void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
+        out.clear();
+        const uint64_t n = (uint64_t) seq_lens_[(size_t) seq];
+        for (int i = 0; i < 8; ++i) {
+            out.push_back((uint8_t) (n >> (8 * i)));
+        }
+    }
+    void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
+        if (n != 8) {
+            throw nc::error("bad mock sequence state");
+        }
+        uint64_t len = 0;
+        for (int i = 0; i < 8; ++i) {
+            len |= (uint64_t) data[i] << (8 * i);
+        }
+        if (len > (uint64_t) info_.n_ctx) {
+            throw nc::error("mock sequence state is too long");
+        }
+        seq_lens_[(size_t) seq] = (int64_t) len;
+    }
+    void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
+        out.clear();
+        const uint64_t pos = (uint64_t) rp_pos_.at(rp);
+        for (int i = 0; i < 8; ++i) {
+            out.push_back((uint8_t) (pos >> (8 * i)));
+        }
+    }
+    nc::restore_point rp_read(const uint8_t * data, size_t n) override {
+        if (n != 8) {
+            throw nc::error("bad mock restore point");
+        }
+        uint64_t pos = 0;
+        for (int i = 0; i < 8; ++i) {
+            pos |= (uint64_t) data[i] << (8 * i);
+        }
+        const int32_t id = ++rp_id_;
+        rp_pos_[id] = (int64_t) pos;
+        return nc::restore_point{id, (int64_t) pos, 64};
+    }
 
   private:
     nc::backend_info     info_;
     nc::backend_memory   mem_;
     nc::backend_counters counters_;
     std::vector<int64_t> seq_lens_;
+    std::map<int32_t, int64_t> rp_pos_;
     int32_t              rp_id_ = 0;
 };
 
@@ -463,6 +517,128 @@ void test_serve_robustness() {
     }
 }
 
+void test_convo_kept_picture_state(const std::filesystem::path & dir) {
+    MockBackend be;
+    nc::convo_options o;
+    o.points_max = 0;  // (the reproduction needs only whole-history prefix matching)
+    o.every = 0;
+    o.keep_max = 4;
+    o.keep_min = 0;
+    o.file = (dir / "picture.ncslots").string();
+    o.key = "picture-test";
+    nc::convo cv(be, o, {});
+    auto run = [](nc::convo & cv, MockBackend & be, const std::vector<int32_t> & ids,
+                  const nc::picture_keys & pics) {
+        std::vector<int64_t> snaps;
+        const int64_t reused = cv.prepare(ids, nc::convo_marks(), snaps, false, pics);
+        nc::seq_input in;
+        in.n = (int64_t) ids.size() - reused;
+        in.tokens = ids.data() + reused;
+        nc::append_options ao;
+        ao.logits = nc::logits_mode::none;
+        const nc::append_result ar = be.append(cv.seq(), in, ao);
+        cv.read(ids, reused, ar.n_done, ar.snaps);
+        cv.set_picture_keys(pics, (int64_t) ids.size());
+        return reused;
+    };
+
+    const nc::picture_keys red{{111, 3}}, blue{{222, 3}};
+    const std::vector<int32_t> a{1, 2, 3, 4};       // red picture at id index 3
+    const std::vector<int32_t> b{1, 2, 9, 9};       // blue picture at id index 3
+    const std::vector<int32_t> c{1, 2, 3, 4, 6};    // blue picture at id index 3
+    check(run(cv, be, a, red) == 0, "convo_kept_picture_first_read");
+    check(run(cv, be, b, blue) == 0, "convo_kept_picture_second_read");
+    check(cv.kept() == 1, "convo_kept_picture_was_set_aside");
+    const int64_t reused = run(cv, be, c, blue);
+    check(reused == 0, "convo_kept_picture_cap_is_per_conversation", std::to_string(reused));
+
+    // A known live history still reuses normally, giving the reload check a matching control prompt.
+    std::vector<int32_t> d = c;
+    d.push_back(7);
+    check(run(cv, be, d, blue) == (int64_t) c.size(), "convo_kept_picture_known_full_reuse");
+
+    // The file format has no picture metadata: loaded conversations must not be reused blindly.
+    cv.save();
+    MockBackend loaded_be;
+    nc::convo loaded(loaded_be, o, {});
+    loaded.load();
+    check(loaded.kept() > 0, "convo_kept_picture_file_loaded");
+    d.push_back(8);
+    check(run(loaded, loaded_be, d, blue) == 0, "convo_kept_picture_file_metadata_unknown");
+}
+
+void test_convo_kept_picture_take_back() {
+    MockBackend be;
+    nc::convo_options o;
+    o.points_max = 0;
+    o.every = 0;
+    o.keep_max = 4;
+    o.keep_min = 0;
+    nc::convo cv(be, o, {});
+    auto run = [](nc::convo & cv, MockBackend & be, const std::vector<int32_t> & ids,
+                  const nc::picture_keys & pics) {
+        std::vector<int64_t> snaps;
+        const int64_t reused = cv.prepare(ids, nc::convo_marks(), snaps, false, pics);
+        nc::seq_input in;
+        in.n = (int64_t) ids.size() - reused;
+        in.tokens = ids.data() + reused;
+        nc::append_options ao;
+        ao.logits = nc::logits_mode::none;
+        const nc::append_result ar = be.append(cv.seq(), in, ao);
+        cv.read(ids, reused, ar.n_done, ar.snaps);
+        cv.set_picture_keys(pics, (int64_t) ids.size());
+        return reused;
+    };
+
+    const nc::picture_keys red{{111, 3}}, blue{{222, 3}};
+    const std::vector<int32_t> a{1, 2, 3, 4};
+    const std::vector<int32_t> b{9, 9, 9, 9};
+    std::vector<int32_t> c = a;
+    c.push_back(6);
+    std::vector<int32_t> d = c;
+    d.push_back(7);
+    check(run(cv, be, a, red) == 0, "convo_kept_take_back_first_read");
+    check(run(cv, be, b, blue) == 0, "convo_kept_take_back_second_read");
+    check(cv.kept() == 1, "convo_kept_take_back_was_set_aside");
+    check(run(cv, be, c, red) == (int64_t) a.size(), "convo_kept_take_back_known_metadata");
+    check(cv.live() == c, "convo_kept_take_back_restored_history");
+    check(cv.kept() == 1, "convo_kept_take_back_old_live_saved");
+    check(run(cv, be, d, red) == (int64_t) c.size(), "convo_kept_take_back_live_metadata");
+}
+
+void test_convo_picture_at_live_end() {
+    MockBackend be;
+    nc::convo_options o;
+    o.points_max = 8;
+    o.every = 0;
+    o.keep_max = 0;
+    nc::convo cv(be, o, {});
+    auto run = [](nc::convo & cv, MockBackend & be, const std::vector<int32_t> & ids,
+                  const nc::picture_keys & pics) {
+        std::vector<int64_t> snaps;
+        const int64_t reused = cv.prepare(ids, nc::convo_marks(), snaps, false, pics);
+        nc::seq_input in;
+        in.n = (int64_t) ids.size() - reused;
+        in.tokens = ids.data() + reused;
+        nc::append_options ao;
+        ao.logits = nc::logits_mode::none;
+        ao.snap_at = snaps;
+        const nc::append_result ar = be.append(cv.seq(), in, ao);
+        cv.read(ids, reused, ar.n_done, ar.snaps);
+        cv.set_picture_keys(pics, (int64_t) ids.size());
+        return reused;
+    };
+
+    const std::vector<int32_t> text{1, 2, 3, 4, 5, 6};
+    std::vector<int32_t> extended = text;
+    extended.insert(extended.end(), {10, 10, 10, 12, 10, 10, 10, 13, 7, 8});
+    const nc::picture_keys none;
+    const nc::picture_keys red{{111, 6}}, blue{{222, 6}};
+    check(run(cv, be, text, none) == 0, "convo_picture_at_end_text_read");
+    check(run(cv, be, extended, red) == (int64_t) text.size(), "convo_picture_at_end_initial_reuse");
+    check(run(cv, be, extended, blue) == (int64_t) text.size(), "convo_picture_at_end_boundary_reuse");
+}
+
 void test_direct_file_and_profile(const std::filesystem::path & dir) {
     std::vector<uint8_t> payload(8192);
     for (size_t i = 0; i < payload.size(); ++i) { payload[i] = (uint8_t) ((i * 37u + 13u) & 0xffu); }
@@ -501,6 +677,9 @@ int main() {
     test_mmproj_guards(dir);
     test_mmi1_guards();
     test_serve_robustness();
+    test_convo_kept_picture_state(dir);
+    test_convo_kept_picture_take_back();
+    test_convo_picture_at_live_end();
     test_direct_file_and_profile(dir);
 
     std::filesystem::remove_all(dir, ec);

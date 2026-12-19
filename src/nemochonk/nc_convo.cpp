@@ -125,6 +125,20 @@ uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc) {
     return ~crc;
 }
 
+int64_t picture_cap(const picture_keys & state, const picture_keys & prompt) {
+    const size_t m = std::min(state.size(), prompt.size());
+    for (size_t i = 0; i < m; ++i) {
+        if (state[i] != prompt[i]) {
+            return std::min(state[i].second, prompt[i].second);
+        }
+    }
+    if (state.size() != prompt.size()) {
+        const auto & longer = state.size() > prompt.size() ? state : prompt;
+        return longer[m].second;
+    }
+    return -1;
+}
+
 struct convo::impl {
     struct point {
         int32_t  id    = -1;
@@ -143,6 +157,8 @@ struct convo::impl {
         std::vector<int32_t>    hist;
         std::vector<uint8_t>    state;
         std::vector<kept_point> pts;
+        picture_keys            pics;         // (content digest, id-index start) per picture
+        bool                    pics_known = false;  // false: the file has no picture metadata; never reuse it
         uint64_t                used   = 0;
         bool                    pinned = false;
 
@@ -163,6 +179,8 @@ struct convo::impl {
 
     int32_t              seq = -1;
     std::vector<int32_t> live;
+    picture_keys         live_pics;       // the pictures the live state was read with
+    bool                 live_pics_known = false;
     std::vector<point>   pts;
     uint64_t             pts_bytes = 0;
     uint64_t             tick      = 0;
@@ -188,10 +206,25 @@ struct convo::impl {
         }
     }
 
+    void reset_live() {
+        live.clear();
+        live_pics.clear();
+        live_pics_known = false;
+    }
+
+    int64_t live_picture_cap(const picture_keys & pictures) const {
+        // An empty sequence has no picture state to protect, so use the prompt's first picture as a planning
+        // boundary even before its metadata has ever been recorded. A nonempty unknown state gets cap zero.
+        if (live.empty()) {
+            return picture_cap(picture_keys(), pictures);
+        }
+        return live_pics_known ? picture_cap(live_pics, pictures) : 0;
+    }
+
     int32_t get_seq() {
         if (seq < 0) {
             seq = be.seq_new();
-            live.clear();
+            reset_live();
         }
         return seq;
     }
@@ -309,10 +342,12 @@ struct convo::impl {
     }
 
     // --- where a prompt can go on from -------------------------------------------------------------------------
-    // the longest usable prefix of ids (shorter than ids) that a history and its points reach; *at_point: the
-    // position of the point used (-1: the history goes on as it is)
+    // The longest usable prefix of ids (shorter than ids) that a history and its points reach; *at_point: the
+    // position of the point used (-1: the history goes on as it is). cap: reuse never passes this id index
+    // (-1: none) - a prompt whose pictures differ from the history's may go on only up to the first differing one,
+    // because the picture rows share placeholder ids and the id compare cannot tell their content apart.
     static int64_t reach(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
-                         const std::vector<int32_t> & ids, int64_t * at_point) {
+                         const std::vector<int32_t> & ids, int64_t * at_point, int64_t cap = -1) {
         const int64_t n   = (int64_t) ids.size();
         const int64_t m   = std::min<int64_t>((int64_t) hist.size(), n);
         int64_t       lcp = 0;
@@ -320,12 +355,13 @@ struct convo::impl {
             ++lcp;
         }
         *at_point = -1;
-        if (lcp == (int64_t) hist.size() && lcp < n) {
-            return lcp;
+        if (lcp == (int64_t) hist.size() && lcp < n && (cap < 0 || cap >= lcp)) {
+            return lcp;  // the whole history goes on as it is (the cap does not bind)
         }
+        const int64_t match = cap < 0 ? lcp : std::min(lcp, cap);
         int64_t best = -1;
         for (int64_t p : positions) {
-            if (p <= lcp && p < n && p > best) {
+            if (p <= match && p < n && p > best) {
                 best = p;
             }
         }
@@ -408,6 +444,8 @@ struct convo::impl {
         kept_conv c;
         try {
             c.hist = live;
+            c.pics = live_pics;
+            c.pics_known = live_pics_known;
             be.seq_write(seq, c.state);
             for (const point & p : pts) {
                 kept_point k;
@@ -433,7 +471,7 @@ struct convo::impl {
         if (move) {
             free_all_points();
             be.seq_clear(seq);
-            live.clear();
+            reset_live();
             pinned = false;
         }
     }
@@ -448,6 +486,8 @@ struct convo::impl {
                 throw error(fmt("it holds %lld inputs, its history %zu", (long long) be.seq_len(seq), c.hist.size()));
             }
             live = c.hist;
+            live_pics = c.pics;
+            live_pics_known = c.pics_known;
             for (const kept_point & k : c.pts) {
                 const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
                 if (rp.pos > (int64_t) live.size()) {
@@ -458,7 +498,7 @@ struct convo::impl {
             }
         } catch (...) {
             free_all_points();
-            live.clear();
+            reset_live();
             try {
                 be.seq_clear(seq);
             } catch (...) {
@@ -472,7 +512,7 @@ struct convo::impl {
 
     // --- the prompt path ---------------------------------------------------------------------------------------
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & mk, std::vector<int64_t> & snap_at,
-                    bool cold) {
+                    bool cold, const picture_keys & pictures) {
         snap_at.clear();
         plan_roots.clear();
         plan_prot.clear();
@@ -482,17 +522,22 @@ struct convo::impl {
             p.prot = false;  // (the last prompt's; plan() marks this one's)
         }
         const int64_t n = (int64_t) ids.size();
+        int64_t live_cap = live_picture_cap(pictures);
 
         int64_t at_live = -1;
-        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live);
+        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live, live_cap);
 
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
         int64_t r_best = r_live;
         if (io && !cold) {
             for (size_t i = 0; i < kept.size(); ++i) {
+                if (!kept[i].pics_known) {
+                    continue;  // (a file-loaded conversation has no picture metadata: never restore it blindly)
+                }
                 int64_t       at = -1;
-                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at);
+                const int64_t cap = picture_cap(kept[i].pics, pictures);
+                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at, cap);
                 if (r > r_best || (r == r_best && best != SIZE_MAX && r > 0 && kept[i].used > kept[best].used)) {
                     best   = i;
                     r_best = r;
@@ -509,7 +554,7 @@ struct convo::impl {
             } else {
                 free_all_points();
                 be.seq_clear(seq);
-                live.clear();
+                reset_live();
                 pinned = false;
             }
             try {
@@ -517,7 +562,8 @@ struct convo::impl {
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
-            r_live = reach(live, live_positions(), ids, &at_live);
+            live_cap = live_picture_cap(pictures);
+            r_live = reach(live, live_positions(), ids, &at_live, live_cap);
             kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
         } else {
             int64_t root_at = 0;
@@ -532,7 +578,8 @@ struct convo::impl {
                 (pinned || ((int64_t) live.size() - r_live >= o.keep_min && o.keep_max > 0))) {
                 set_aside(r_live == 0);  // a copy, unless nothing of it is reused
                 pinned = false;          // (the copy holds the pin)
-                r_live = reach(live, live_positions(), ids, &at_live);
+                live_cap = live_picture_cap(pictures);
+                r_live = reach(live, live_positions(), ids, &at_live, live_cap);
             }
         }
 
@@ -546,29 +593,41 @@ struct convo::impl {
                 }
             }
             live.resize((size_t) at_live);
+            // The retained prefix is known to match this prompt up to at_live. Discard picture keys beyond
+            // the new length and plan against the resulting layout, not the pre-truncation conversation.
+            set_picture_keys(pictures, at_live);
+            live_cap = live_picture_cap(pictures);
             free_above(at_live);
         } else if (r_live == 0 && !live.empty()) {
             be.seq_clear(seq);
-            live.clear();
+            reset_live();
+            live_cap = live_picture_cap(pictures);
             free_all_points();
         } else if (live.empty()) {
+            live_cap = live_picture_cap(pictures);
             free_all_points();
         }
         const int64_t reused = (int64_t) live.size();
 
-        // len - 1, when the live state ends right there
+        // len - 1, and a picture starting exactly at the live length, when the state ends right there.
+        // The latter cannot be a snap_at point (append requires points above its starting length), so take it now.
         bool have = false;
         for (const point & p : pts) {
             have = have || p.pos == reused;
         }
-        if (reused > 0 && reused == n - 1 && !have) {
-            take_here(false, true);
+        bool picture_here = false;
+        for (const picture_key & p : pictures) {
+            picture_here = picture_here || p.second == reused;
         }
-        plan(ids, mk, reused, snap_at);
+        if (reused > 0 && (reused == n - 1 || picture_here) && !have) {
+            take_here(false, reused == n - 1);
+        }
+        plan(ids, mk, reused, snap_at, live_cap, pictures);
         return reused;
     }
 
-    void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, std::vector<int64_t> & at) {
+    void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, std::vector<int64_t> & at,
+              int64_t picture_mark, const picture_keys & pictures) {
         at.clear();
         if (!points_on()) {
             return;
@@ -609,6 +668,14 @@ struct convo::impl {
         }
         if (mk.tail > 0) {
             want(mk.tail, false);  // (the server's tail=<pos>: a position of this prompt, as marks and shared are)
+        }
+        if (picture_mark > 0) {
+            want(picture_mark, false);  // (the first differing picture: a later change can go back to its start)
+        }
+        for (const picture_key & p : pictures) {
+            if (p.second != picture_mark) {
+                want(p.second, false);  // (later pictures need their own boundaries after a cold or truncated read)
+            }
         }
         if (o.every > 0 && n >= 2) {
             int64_t p = ((n - 2) / o.every) * o.every;
@@ -670,8 +737,18 @@ struct convo::impl {
         }
     }
 
+    void set_picture_keys(const picture_keys & pictures, int64_t read_to) {
+        live_pics.clear();
+        for (const picture_key & p : pictures) {
+            if (p.second < read_to) {
+                live_pics.push_back(p);
+            }
+        }
+        live_pics_known = true;
+    }
+
     void drop() {
-        live.clear();
+        reset_live();
         pinned = false;
         free_all_points();
         if (seq >= 0) {
@@ -719,6 +796,8 @@ struct convo::impl {
             kept_conv c;
             try {
                 c.hist = live;
+                c.pics = live_pics;
+                c.pics_known = live_pics_known;
                 be.seq_write(seq, c.state);
                 for (const point & p : pts) {
                     kept_point k;
@@ -935,7 +1014,7 @@ struct convo::impl {
         }
         tick = std::max<uint64_t>(tick, n_rec);
         kept_limit(SIZE_MAX, 2);  // all save() wrote: the live conversation, keep_max kept ones and a pinned one
-        live.clear();
+        reset_live();
         say(fmt("maya-nemochonk: slots: read %zu conversation%s from ", taken, taken == 1 ? "" : "s") + o.file +
             (refused ? fmt(" (%zu refused)", refused) : std::string()));
     }
@@ -962,8 +1041,12 @@ int32_t convo::seq() {
 }
 
 int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
-                       bool cold) {
-    return p_->prepare(ids, m, snap_at, cold);
+                       bool cold, const picture_keys & pictures) {
+    return p_->prepare(ids, m, snap_at, cold, pictures);
+}
+
+void convo::set_picture_keys(const picture_keys & pictures, int64_t read_to) {
+    p_->set_picture_keys(pictures, read_to);
 }
 
 void convo::read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done,
