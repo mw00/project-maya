@@ -205,7 +205,8 @@ class q4_expert_tiers {
     const uint8_t * expert(const void * table, int64_t e) const;
 
     // pinned mapped host memory the device reads in place (the KV pages in RAM); freed with the tiers
-    void * map_alloc(uint64_t bytes);
+    // For registered pages return the alias on register_dev, which can differ from the host address.
+    void * map_alloc(uint64_t bytes, int register_dev = -1);
 
     // The CPU lane's view of the tables (q4_dev_lane_fitq.h): a FITQ expert tensor has a second device table in
     // the plan (q4w_tensor::lane_dtable), kept equal to the first but with the RAM tier's entries empty. A step
@@ -324,7 +325,7 @@ class q4_expert_tiers {
     void * alloc_host_plain(uint64_t bytes);
     void   write_table(const q4_launch & l, table & t);
     void   build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads);
-    void * pin(uint64_t bytes);  // pinned mapped host memory, within pin_cap_
+    void * pin(uint64_t bytes, int register_dev = -1);  // pinned mapped host memory, within pin_cap_
     void   unpin(void * p);
     void   release_all() noexcept;
 
@@ -337,7 +338,13 @@ class q4_expert_tiers {
     std::vector<uint64_t>                 layer_bytes_;  // per planned layer: one expert's bytes (all its tables)
     std::vector<q4w_tier>                 tier_;         // [n_planned * n_expert]
     std::vector<uint8_t>                  unpinned_;     // WSL2: 1 iff expert lives in plain unpinned host RAM
-    std::vector<std::pair<void *, uint64_t>> mapped_;    // host_mapped allocations and their bytes
+    struct mapping {
+        void *   ptr;
+        uint64_t bytes;
+        int      dev;
+        q4_mem   kind;
+    };
+    std::vector<mapping> mapped_;
     std::vector<std::pair<void *, uint64_t>> host_mem_;  // WSL2: plain unpinned host RAM chunks
     uint64_t                              pin_cap_ = UINT64_MAX, pinned_ = 0;
     uint32_t                              n_[3] = {0, 0, 0};

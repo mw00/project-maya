@@ -1813,8 +1813,11 @@ void q4_expert_tiers::release_all() noexcept {
     dma_bytes_ = 0;
     for (auto it = mapped_.rbegin(); it != mapped_.rend(); ++it) {
         try {
-            ops_.release(0, it->first, q4_mem::host_mapped);
+            ops_.release(it->dev, it->ptr, it->kind);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "maya-qwen4moe: mapped memory release failed: %s\n", e.what());
         } catch (...) {
+            std::fprintf(stderr, "maya-qwen4moe: mapped memory release failed\n");
         }
     }
     mapped_.clear();
@@ -1829,30 +1832,37 @@ void q4_expert_tiers::release_all() noexcept {
     host_mem_.clear();
 }
 
-void * q4_expert_tiers::pin(uint64_t bytes) {
+void * q4_expert_tiers::pin(uint64_t bytes, int register_dev) {
     const uint64_t n = std::max<uint64_t>(bytes, 16);
-    if (pin_cap_ != UINT64_MAX && pinned_ + n > pin_cap_) {
+    if (n > pin_cap_ - pinned_) {
         throw error("q4_expert_tiers: " + mib(n) + " more would pass the pin cap of " + mib(pin_cap_));
     }
-    void * p = ops_.alloc(0, (size_t) n, q4_mem::host_mapped);
-    mapped_.emplace_back(p, n);
+    const int dev = std::max(0, register_dev);
+    const q4_mem kind = register_dev < 0 ? q4_mem::host_mapped : q4_mem::host_registered;
+    void * p = ops_.alloc(dev, (size_t) n, kind);
+    try {
+        mapped_.push_back({p, n, dev, kind});
+    } catch (...) {
+        ops_.release(dev, p, kind);
+        throw;
+    }
     pinned_ += n;
     return p;
 }
 
 void q4_expert_tiers::unpin(void * p) {
     for (auto it = mapped_.begin(); it != mapped_.end(); ++it) {
-        if (it->first == p) {
-            pinned_ -= it->second;
+        if (it->ptr == p) {
+            ops_.release(it->dev, p, it->kind);
+            pinned_ -= it->bytes;
             mapped_.erase(it);
-            ops_.release(0, p, q4_mem::host_mapped);
             return;
         }
     }
 }
 
-void * q4_expert_tiers::map_alloc(uint64_t bytes) {
-    void * p = pin(bytes);
+void * q4_expert_tiers::map_alloc(uint64_t bytes, int register_dev) {
+    void * p = pin(bytes, register_dev);
     map_bytes_ += bytes;
     return p;
 }

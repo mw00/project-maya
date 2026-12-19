@@ -3716,7 +3716,8 @@ class dev_backend final : public q4::backend {
                     pages_->set_ordered(true);
                 } else {
                     pt.f.pages = static_cast<uint8_t *>(kv_ram[(size_t) d]
-                                                            ? tiers_->map_alloc(kv_bytes[(size_t) d])
+                                                            ? tiers_->map_alloc(kv_bytes[(size_t) d],
+                                                                opt_.kv_resident && opt_.kv_host_register ? d : -1)
                                                             : take(pt, kv_bytes[(size_t) d], "the KV pages"));
                     if (kv_ram[(size_t) d]) {
                         pt.kv_ram_bytes += kv_bytes[(size_t) d];

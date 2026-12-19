@@ -46,6 +46,7 @@ enum class q4_mem : uint8_t {
     device,       // device memory
     host_pinned,  // page-locked host memory (step records, logits slots, upload staging)
     host_mapped,  // host memory the device reads directly (an integrated GPU's weights that do not fit, the RAM tier)
+    host_registered,  // CUDA device alias of a registered host allocation, for streaming KV only
 };
 
 // What the host knows about one device. The fields up to dot_i8 are the design's (3.1); the ones after are G1's.
@@ -348,6 +349,7 @@ struct gpu_backend_options {
     std::string        cal_file, cal_model, cal_engine;
     int32_t kv_resident = 0; // positive: mapped KV with a bounded cache per slot and layer
     bool kv_prefetch = true;
+    bool kv_host_register = false;
     std::optional<kv_config> kv_override;             // resolved pair and tail when explicitly selected
     bool               cal_remeasure = false;         // measure again what the store has
 };
