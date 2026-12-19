@@ -42,6 +42,7 @@ class q4g_ops_base : public q4_dev_ops {
     void * alloc(int dev, size_t bytes, q4_mem kind) override;
     void   release(int dev, void * p, q4_mem kind) override;
 
+    void * mapped_host_base(void * mapping) const override;
     void copy(const q4_launch & l, void * dst, const void * src, size_t n) override;
     void copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) override;
     void fill(const q4_launch & l, void * dst, int byte, size_t n) override;

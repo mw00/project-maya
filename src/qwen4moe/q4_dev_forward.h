@@ -254,6 +254,8 @@ struct q4_fwd {
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
     uint8_t *       snap_prev = nullptr;  // optional fused restore-point snapshot at token T-2 (1 block of slot_bytes)
     uint8_t *       pages = nullptr;
+    uint8_t *       dma_host = nullptr;
+    const q4_kv_pages * dma_pages = nullptr;
     uint8_t *       clock_base = nullptr;
     bool            clock_prefetch = true;
     uint8_t *       ring = nullptr;       // FP16 precision windows for this partition's slots

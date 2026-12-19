@@ -729,7 +729,45 @@ struct runner {
                 p.idim    = (int32_t) d.idim;
             }
         }
+        // Stage only newly completed groups (standard formats produce a row per token).
+        // B_PART and B_ATT are first consumed after prep, so their storage is free until
+        // the compute queue has drained both plane copies. No extra device allocation.
+        const int unit = kv.k_bits ? 128 : 1;
+        const int first = st.n0 / unit, end = (st.n0 + st.T) / unit;
+        const auto stride = [&](bool value) -> uint64_t {
+            if (kv.k_bits) {
+                return uint64_t(kv.nkv) * (kv.hd / 128) * q4::kvarn::tile_bytes(value ? kv.v_bits : kv.k_bits);
+            }
+            const uint32_t type = (value ? kv.v_q4 : kv.k_q4) ? q4a_kv_q4_0 : kv.kv_type;
+            return uint64_t(kv.nkv) * q4a_kv_row_bytes(type, kv.hd);
+        };
+        if (f.dma_host && first < end) {
+            const uint64_t bytes = (stride(false) + stride(true)) * (end - first);
+            // Only the live step's prefix is ours. Unused scratch may hold lent experts.
+            const uint64_t att = uint64_t(st.T) * d.nq_max * sizeof(float);
+            const uint64_t part = uint64_t(std::min(st.T, q4a_attn_ta)) * (d.nq_max / hd) *
+                                  std::max(f.attn_slots_max, q4a_attn_slots) * (hd + 2) * sizeof(float);
+            if (bytes > std::max(att, part)) throw error("KV DMA: insufficient attention scratch");
+            p.dma_k = reinterpret_cast<uint8_t *>(B(bytes <= att ? B_ATT : B_PART));
+            p.dma_v = p.dma_k + stride(false) * (end - first);
+        }
         f.ops->attn_prep(f.L, p);
+        if (p.dma_k) {
+            const int per_page = kv.page_cells / unit;
+            for (int i = first; i < end;) {
+                const int page = f.dma_pages->page(st.slot, int64_t(i) * unit);
+                if (page < 0) throw error("KV DMA: missing destination page");
+                const int offset = i % per_page;
+                const int count = std::min(end - i, per_page - offset);
+                uint8_t * base = f.dma_host + uint64_t(page) * kv.page_bytes;
+                for (bool value : {false, true}) {
+                    const uint64_t n = stride(value);
+                    f.ops->copy(f.L, base + (value ? kv.v_off : kv.k_off) + offset * n,
+                                (value ? p.dma_v : p.dma_k) + (i - first) * n, size_t(count * n));
+                }
+                i += count;
+            }
+        }
         int32_t * const pools = f.dev_i32 + (int64_t) f.T_cap * d.k0;
         int32_t * const n_sel = pools + (int64_t) f.T_cap * d.n_top_max;
         if (L.qsa) {

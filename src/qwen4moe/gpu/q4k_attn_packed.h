@@ -87,8 +87,12 @@ Q4_DEV void seal_group(const q4_item & it, unsigned char * lds, const q4a_attn_p
     if (cell + width > st.n0 + st.T) return;
     const bool value = it.bz() != 0;
     const int slices = a.kv.hd / width, h = it.bx() / slices, i = it.bx() % slices;
+    const int bits = value ? a.kv.v_bits : a.kv.k_bits;
+    uint8_t * dst = a.dma_k ? (value ? a.dma_v : a.dma_k) +
+                    (uint64_t(it.by()) * a.kv.nkv * slices + it.bx()) * tile_bytes(bits)
+                    : q4a_kv_tile(a.kv, st.slot, cell, h, i, value);
     seal(it, lds, q4a_ring_row(a.kv, st.slot, cell, h, value) + i * width, a.kv.hd * a.kv.nkv,
-         q4a_kv_tile(a.kv, st.slot, cell, h, i, value), value ? a.kv.v_bits : a.kv.k_bits, a.kv.fit_iters);
+         dst, bits, a.kv.fit_iters);
 }
 
 // Each logical group of 32 lanes owns a head. Its four registers per slice

@@ -98,6 +98,9 @@ class q4_dev_ops {
     // then; the SYCL context waits for every queue).
     virtual void   release(int dev, void * p, q4_mem kind)    = 0;
 
+    // Original allocation for DMA to a registered mapping, whose GPU alias can differ.
+    virtual void * mapped_host_base(void * mapping) const { return mapping; }
+
     // ---- copies, any direction between device, pinned and mapped memory. A copy from or to pageable host memory
     // (any host address that alloc did not return) is synchronous: when it returns, the source may be reused and the
     // destination holds the bytes.
@@ -350,6 +353,7 @@ struct gpu_backend_options {
     int32_t kv_resident = 0; // positive: mapped KV with a bounded cache per slot and layer
     bool kv_prefetch = true;
     bool kv_host_register = false;
+    bool kv_host_dma = false;
     std::optional<kv_config> kv_override;             // resolved pair and tail when explicitly selected
     bool               cal_remeasure = false;         // measure again what the store has
 };

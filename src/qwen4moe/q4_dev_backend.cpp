@@ -392,7 +392,10 @@ class dev_backend final : public q4::backend {
         const char * graphs_env = std::getenv("MAYA_Q4_GPU_GRAPHS");
         for (int d = 0; d < n_dev_; ++d) {
             const q4_dev_info & di = dis[(size_t) d];
-            if (graphs_env != nullptr) {
+            // DMA destinations depend on live slot page assignments and the append's absolute offset.
+            if (opt.kv_resident && opt.kv_host_dma) {
+                parts_[(size_t) d].graphs = false;
+            } else if (graphs_env != nullptr) {
                 parts_[(size_t) d].graphs = di.graphs && std::atoi(graphs_env) != 0;
             } else {
                 parts_[(size_t) d].graphs = di.graphs && hip_graphs_default(di);
@@ -3725,6 +3728,10 @@ class dev_backend final : public q4::backend {
                                                             : take(pt, kv_bytes[(size_t) d], "the KV pages"));
                     if (kv_ram[(size_t) d]) {
                         pt.kv_ram_bytes += kv_bytes[(size_t) d];
+                        if (opt_.kv_resident && opt_.kv_host_dma) {
+                            pt.f.dma_host = static_cast<uint8_t *>(ops_->mapped_host_base(pt.f.pages));
+                            pt.f.dma_pages = pages_.get();
+                        }
                     } else {
                         pt.kv_vram_bytes += kv_bytes[(size_t) d];
                     }

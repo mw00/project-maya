@@ -250,6 +250,7 @@ struct args {
     int32_t              kv_resident = -1;  // omitted, distinct from explicit full residency
     bool                 kv_prefetch = true;
     bool                 kv_host_register = false;
+    bool                 kv_host_dma = false;
     std::string          drafting    = "auto";
     bool                 dflash2    = false;
     std::string          draft_model;
@@ -354,6 +355,7 @@ const char * const USAGE =
     "  --kv-streaming MODE      CUDA quantized QSA: on (4096 cells), off (full), auto (up to 32768 resident)\n"
     "  --kv-resident N          positive enables streaming unless off, rounded up to >=4096 in fours; 0 full\n"
     "  --kv-prefetch on|off     cache selected pools before they leave the FP16 tail (default on)\n"
+    "  --kv-host-dma on|off     DMA streamed KV writes on CUDA (eager, default off)\n"
     "  --kv-host-register on|off  register host storage for streamed CUDA pages (default off)\n"
     "                           KVarN, q4_0, k8v4 and tails require CUDA or HIP and 256-wide heads\n"
     "  --draft dflash2 --draft-model GGUF [--spec 2..8]\n"
@@ -529,11 +531,12 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return f + " needs a nonnegative cell count up to 2147483644";
             }
             a.kv_resident = (int32_t) n;
-        } else if (f == "--kv-prefetch" || f == "--kv-host-register") {
+        } else if (f == "--kv-prefetch" || f == "--kv-host-register" || f == "--kv-host-dma") {
             if (!value(v) || (v != "on" && v != "off")) {
                 return f + " needs on or off";
             }
             if (f == "--kv-prefetch") a.kv_prefetch = v == "on";
+            else if (f == "--kv-host-dma") a.kv_host_dma = v == "on";
             else a.kv_host_register = v == "on";
         } else if (f == "--kv-kvarn-iters") {
             if (!value(v) || (v != "8" && v != "16")) {
@@ -1199,6 +1202,7 @@ int run(int argc, char ** argv) {
         a.kv_resident = std::max(4096, (a.kv_resident + 3) / 4 * 4);
         say(strf("maya-qwen4moe: KV streaming, up to %d cells per layer per slot, prefetch %s",
                  a.kv_resident, a.kv_prefetch ? "on" : "off"));
+        if (a.kv_host_dma) say("maya-qwen4moe: streamed KV DMA writeback (eager)");
         if (a.kv_host_register) say("maya-qwen4moe: registered KV host backing");
     }
     if (cfg.tail || q4::kvarn_bits(cfg.k) || cfg.v == q4::kv_format::q4_0) {
@@ -1349,6 +1353,7 @@ int run(int argc, char ** argv) {
             g.kv_override   = a.kv_override;
             g.kv_resident   = a.kv_resident;
             g.kv_prefetch   = a.kv_prefetch;
+            g.kv_host_dma   = a.kv_host_dma && a.kv_resident > 0;
             g.kv_host_register = a.kv_host_register;
             g.mtp           = mtp;
             g.repeatable    = a.repeatable;  // the canonical paths only
@@ -1375,6 +1380,7 @@ int run(int argc, char ** argv) {
                 g.cal_model += "#kv" + a.kv;
             }
             if (g.kv_resident) g.cal_model += strf("#resident%d:%d", g.kv_resident, g.kv_prefetch);
+            if (g.kv_host_dma) g.cal_model += ":dma";
             if (g.kv_resident && g.kv_host_register) g.cal_model += ":register";
             g.cal_engine    = q4::engine_version();
             g.cal_remeasure = a.recalibrate;
@@ -1613,6 +1619,7 @@ int run(int argc, char ** argv) {
             rq.model_key += "#kv" + a.kv;
         }
         if (a.kv_resident) rq.model_key += strf("#resident%d:%d", a.kv_resident, a.kv_prefetch);
+        if (a.kv_resident && a.kv_host_dma) rq.model_key += ":dma";
         if (a.kv_resident && a.kv_host_register) rq.model_key += ":register";
         if (!a.mtp.empty()) {
             rq.model_key += "+" + q4::cal_model_key(a.mtp);

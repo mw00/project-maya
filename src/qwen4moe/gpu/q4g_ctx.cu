@@ -672,6 +672,13 @@ void q4g_ops_base::release(int dev, void * p, q4_mem kind) {
     }
 }
 
+void * q4g_ops_base::mapped_host_base(void * mapping) const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    const auto it = p_->allocs.find(reinterpret_cast<uintptr_t>(mapping));
+    if (it == p_->allocs.end()) throw q4::error("KV DMA: unknown host mapping");
+    return it->second.registered_base ? it->second.registered_base : mapping;
+}
+
 void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_t n) {
     if (n == 0) {
         return;

@@ -315,7 +315,13 @@ template <int NT, bool Packed = false> Q4_DEV void q4k_attn_prep(const q4_item &
             }
             if (a.kv.k_bits) return;  // a separate launch seals complete groups
         }
-        uint8_t * row = value ? q4a_v_row(a.kv, st.slot, cell, h) : q4a_k_row(a.kv, st.slot, cell, h);
+        uint8_t * row;
+        if (Packed && a.dma_k) {
+            const uint32_t type = (value ? a.kv.v_q4 : a.kv.k_q4) ? q4a_kv_q4_0 : a.kv.kv_type;
+            row = (value ? a.dma_v : a.dma_k) + (uint64_t(t) * a.kv.nkv + h) * q4a_kv_row_bytes(type, hd);
+        } else {
+            row = value ? q4a_v_row(a.kv, st.slot, cell, h) : q4a_k_row(a.kv, st.slot, cell, h);
+        }
         if (Packed && (value ? a.kv.v_q4 : a.kv.k_q4)) {
             q4k_pack_q4(it, buf, row, hd);
         } else {
