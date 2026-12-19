@@ -22067,9 +22067,9 @@ class cuda_backend final : public backend {
                                         host_plain_allocs_.push_back(l.dn_ram_parts[X]);
                                     }
 #if defined(MAYA_USE_HIP)
-                                    // Page-lock the arena (MAYA_NC_PIN_RAM=0: off) so the prompt's expert staging
+                                    // Page-lock the arena (opt-in, MAYA_NC_PIN_RAM=1) so the prompt's expert staging
                                     // copies DMA straight from it instead of through a bounce buffer.
-                                    if (env_flag("MAYA_NC_PIN_RAM") != 0) {
+                                    if (env_flag("MAYA_NC_PIN_RAM") == 1) {
                                         bool pin_ok = true;
                                         for (int X = 0; X < nh && pin_ok; ++X) {
                                             void * ps[2] = {l.up_ram_parts[X], l.dn_ram_parts[X]};
