@@ -3444,6 +3444,7 @@ class RequestStat:
 
     def __init__(self):
         self.first_token = None
+        self.status = {}                                # this request's phase, counts and answer tail
         self.spec_off = False                           # it asked for no drafting (spec=1)
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
@@ -3501,8 +3502,9 @@ class Service:
         self.cors_origins: list[str] = []
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
-        self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
-        self.latest_request: RequestStat | None = None  # the request that last got the engine
+        self._running: list[RequestStat] = []           # requests holding a place, in admission order, including prefill
+        self.current_requests: set[RequestStat] = set()  # those decoding now
+        self.latest_request: RequestStat | None = None  # newest request still holding a place
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -5128,9 +5130,32 @@ class Service:
             print(f"[maya] a malformed tool call, sent on as written instead of failing the answer "
                   f"({len(body)} characters): {body!r}", flush=True)
 
+    def _activate(self, stat):
+        """Show the newly admitted request in /status and /metrics. Called with status_lock held."""
+        self._running.append(stat)
+        self.active = len(self._running)
+        self.latest_request = stat
+        stat.status.update(busy=True, queued=self.status["queued"])
+        self.status = stat.status
+        if stat.first_token is not None:                # resuming after a fair slice
+            self.current_requests.add(stat)
+        self.touch_telemetry()
+
+    def _deactivate(self, stat):
+        """Restore the newest remaining request, keeping the shared queue count (status_lock held)."""
+        self.current_requests.discard(stat)
+        self._running.remove(stat)
+        self.active = len(self._running)
+        self.latest_request = self._running[-1] if self._running else None
+        if self.latest_request is None:
+            self.status["busy"] = False
+        else:
+            self.latest_request.status["queued"] = self.status["queued"]
+            self.status = self.latest_request.status
+
     def _note(self, n, evs, stat):
         with self.status_lock:
-            s = self.status
+            s = stat.status
             s["generated"] = n
             now = time.time()
             if stat.first_token is None:
@@ -5736,11 +5761,9 @@ class Service:
                     continue
                 break
             with self.status_lock:
-                mine = dict(self.status)
-                stat.clear()                            # queued again: not decoding, so no part of the live rate
-                self.active -= 1
+                stat.clear()
+                self._deactivate(stat)
                 hold[1] = False
-                self.status["busy"] = self.active > 0
                 self.status["queued"] += 1
             waiting = self.fifo.waiting()
             place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
@@ -5759,12 +5782,9 @@ class Service:
                 with self.status_lock:
                     self.status["queued"] -= 1
             with self.status_lock:
-                self.active += 1
-                self.touch_telemetry()
+                stat.status["generated"] = len(produced)
+                self._activate(stat)
                 hold[1] = True
-                self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
-                                                         "max_tokens") if k in mine},
-                                   generated=len(produced))
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
@@ -5911,13 +5931,11 @@ class Service:
                 self.ensure_engine()   # after an idle unload, or issue #27: it died in an earlier request
                 self.engine_for(self.alone_reason(sampling, emb))   # (two GPUs: what runs on the AMD GPU alone)
                 with self.status_lock:
-                    self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
-                                       started=time.time(), tool=None, tail="", max_tokens=max_new)
-                    self.latest_request = stat
-                    self.active += 1
-                    self.touch_telemetry()
+                    my_started = time.time()
+                    stat.status.update(phase="reading the prompt", prompt_tokens=len(ids), generated=0,
+                                       started=my_started, tool=None, tail="", max_tokens=max_new)
+                    self._activate(stat)
                     counted = hold[1] = True
-                    my_started = self.status["started"]
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
@@ -6432,7 +6450,6 @@ class Service:
                 Path(emb).unlink(missing_ok=True)
             book = None                                 # (the savings' count: after the lock, it writes a file)
             with self.status_lock:
-                self.current_requests.discard(stat)
                 if counted:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect);
                     # over all its engine calls (#1058: a continuation's DONE alone read the whole answer as cached)
@@ -6506,8 +6523,7 @@ class Service:
                     self.status["queued"] -= 1
                 if hold[1]:
                     hold[1] = False
-                    self.active -= 1
-                self.status["busy"] = self.active > 0
+                    self._deactivate(stat)
             if book is not None and self.savings is not None:
                 self.savings.add(*book[:3], who=book[3])
         was = parser.state

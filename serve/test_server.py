@@ -1690,6 +1690,31 @@ class LiveRateBursts(unittest.TestCase):
         live = svc.metrics()["live"]
         self.assertEqual((live["active"], live["writing"]), (3, 2))
 
+    def test_live_decode_returns_to_the_older_request(self):
+        """A short second answer finishes while the first is still decoding."""
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, ["the longer answer", "7"], max_context=CTX)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.fifo.set_capacity(2)
+        prompt = tok.encode("a longer prompt")
+        first = svc.run(prompt, False, None, 128, {}, threading.Event())
+        second = svc.run(tok.encode("hi"), False, None, 24, {}, threading.Event())
+        try:
+            for _ in range(4):
+                next(first)
+            next(second)
+            next(first)                                # must not overwrite the second request's count
+            self.assertEqual(svc.metrics()["live"]["generated"], 1)
+            list(second)
+            live = svc.metrics()["live"]
+            self.assertEqual((live["state"], live["active"], live["writing"]), ("generating", 1, 1))
+            self.assertEqual((live["prompt_tokens"], live["max_tokens"], live["generated"]), (len(prompt), 128, 5))
+            self.assertGreater(live["tok_s"], 0)
+        finally:
+            second.close()
+            first.close()
+        self.assertEqual(svc.metrics()["live"]["state"], "idle")
+
     def test_no_rate_once_a_request_has_left(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
