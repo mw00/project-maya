@@ -52,6 +52,32 @@ if(TARGET nc_test_rhelper)
 endif()
 
 find_package(Python3 COMPONENTS Interpreter)
+
+# The dense EXL3 kernels of src/nemochonk/gpu/nc_exl3_gpu.cu on the host (cuda_host/: the file's launches rewritten
+# for a C++ compiler, the device emulated with threads) - in a build without a GPU backend, where FP16 is a type.
+if(Python3_Interpreter_FOUND AND NOT MSVC AND NOT MAYA_ENABLE_CUDA AND NOT MAYA_ENABLE_HIP AND NOT MAYA_ENABLE_SYCL
+   AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_exl3_dense_host.cpp")
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("int main() { _Float16 h = (_Float16) 1.5f; return (int) (float) h - 1; }" NC_HAVE_FLOAT16)
+  if(NC_HAVE_FLOAT16)
+    set(_nc_host_cu "${CMAKE_CURRENT_BINARY_DIR}/nc_exl3_gpu_host.cpp")
+    add_custom_command(
+      OUTPUT "${_nc_host_cu}"
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/cuda_host/rewrite.py"
+              "${CMAKE_CURRENT_LIST_DIR}/../../src/nemochonk/gpu/nc_exl3_gpu.cu" "${_nc_host_cu}"
+      DEPENDS "${CMAKE_CURRENT_LIST_DIR}/cuda_host/rewrite.py"
+              "${CMAKE_CURRENT_LIST_DIR}/../../src/nemochonk/gpu/nc_exl3_gpu.cu"
+      VERBATIM)
+    add_executable(nc_test_exl3_dense_host "${CMAKE_CURRENT_LIST_DIR}/test_exl3_dense_host.cpp" "${_nc_host_cu}")
+    target_include_directories(nc_test_exl3_dense_host PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda_host"
+                               "${CMAKE_CURRENT_LIST_DIR}/../../src/nemochonk/gpu")
+    target_link_libraries(nc_test_exl3_dense_host PRIVATE nc_core)
+    target_compile_options(nc_test_exl3_dense_host PRIVATE -ffp-contract=off)
+    set_target_properties(nc_test_exl3_dense_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    add_test(NAME nc_test_exl3_dense_host COMMAND $<TARGET_FILE:nc_test_exl3_dense_host>)
+  endif()
+endif()
+
 if(Python3_Interpreter_FOUND)
   add_test(NAME nc_test_engine
            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_engine.py"

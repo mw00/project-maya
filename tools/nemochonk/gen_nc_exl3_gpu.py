@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Builds src/nemochonk/gpu/nc_exl3_gpu.cu from the shared EXL3 kernels' decode core + NemoChonk's experts."""
+"""Builds src/nemochonk/gpu/nc_exl3_gpu.cu from the shared EXL3 kernels' decode core + NemoChonk's experts and its
+dense matrices."""
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 src = (root / "src/kernels/cuda/exl3.cu").read_text().split("\n")
@@ -69,6 +70,11 @@ HEAD = r'''// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 // buffers of its MXFP4 and IQ kernels are not used.  The down kernels write the slot rows the engine's
 // moe_down_reduce_kernel adds up.
 //
+// And its dense matrices (pack_exl3.py --dense exl3; MAYA_NC_DENSE_EXL3): a matrix is one blob as well.  A decode
+// step's products (at most 8 rows) are block_gemv blocks again - several matrices of one input in a launch (a GDP
+// mixer's projections), a matrix of few outputs with its inputs split over more blocks, the squared ReLU and a row
+// permutation in the epilogue; a prompt batch decodes the matrix once into BF16 rows for the engine's GEMM kernels.
+//
 // Not built for Intel (SYCL): nc_exl3_gpu.h answers "not here" there.
 #include "nc_exl3_gpu.h"
 
@@ -126,6 +132,8 @@ TAIL = r'''
     } while (0)
 
 // ---------------------------------------------------------------- NemoChonk's routed experts
+constexpr int kNcDenseJobs = 8;       // the dense matrices of one launch at most
+
 struct KNc {
     const uint8_t* W;                 // expert e's blob: table ? table[e] (null: skipped) : W + e * stride
     const uint8_t* const* table;
@@ -492,6 +500,158 @@ __global__ void nc_fold_kernel(const KNc a) {
     a.y[pair * a.n_out + c] = v;
 }
 
+// ---------------------------------------------------------------- the dense matrices
+// A launch: up to kNcDenseJobs matrices, each its own input rows, output rows and blob, T <= kTok rows of each at once
+// (block_gemv's activations).  A job's blocks are its n_out / 128 output blocks times ns slices of its inputs: ns = 1
+// ends in the epilogue; ns > 1 (a matrix of few outputs - NemoChonk Flash's latent down is 12 blocks of 5632 inputs,
+// a sparse mixer's attn_k 2) writes the block's sums to part and nc_dense_reduce_kernel adds a block's ns slices in
+// order and runs the epilogue (the shared file's mv_reduce_kernel scheme).
+struct KDj {
+    const uint8_t* blob;              // the trellis at 0
+    const float* x;                   // [T][x_stride]
+    float* y;                         // [T][y_stride]
+    float* part;                      // (ns > 1) [T][ns][n_out]: the slices' sums
+    const int32_t* perm;              // [n_out]: the blob's output o is row perm[o] (null: o)
+    size_t svh, suh;                  // byte offsets in the blob
+    int n_in, n_out, ns, relu2;
+    int x_stride, y_stride;
+};
+struct KDense {
+    KDj j[kNcDenseJobs];
+    int blk_end[kNcDenseJobs];        // a job's last block + 1 (the reduce: its last output block + 1, split jobs only)
+    int T;
+};
+
+// one warp: an activation's 128 outputs of a block - (H(red) * svh), through the squared ReLU when the matrix feeds
+// one - to its row y: the columns c00 on, or the rows perm names
+__device__ __forceinline__ void nc_dense_out(const float* red, const uint16_t* svh, bool relu2, const int32_t* perm,
+                                             float* y, int c00) {
+    const int lane = threadIdx.x & 31;
+    const int c0 = lane * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = red[c0 + i];
+    had128(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float o = __fmul_rn(v[i], h2f(svh[c0 + i]));
+        if (relu2) o = nc_clamped_relu2(o);
+        if (perm != nullptr) y[perm[c0 + i]] = o;
+        else y[c00 + c0 + i] = o;
+    }
+}
+
+// grid (the jobs' blocks): job j's (output block, input slice) for the launch's T rows
+template <int K2, int cb, int Tok, bool NT = false>
+__global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) nc_dense_mv_kernel(const KDense b) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    int ji = 0;
+    while ((int) blockIdx.x >= b.blk_end[ji]) ++ji;
+    const KDj& J = b.j[ji];
+    const int local = (int) blockIdx.x - (ji > 0 ? b.blk_end[ji - 1] : 0);
+    const int g = local / J.ns, sp = local % J.ns;
+    const int nq = J.n_in / kCols;
+    const int k0 = (int) ((long long) sp * nq / J.ns) * kCols, k1 = (int) ((long long) (sp + 1) * nq / J.ns) * kCols;
+    const int warp = threadIdx.x >> 5;
+    const int nc = b.T;
+    const uint8_t* blob = blob_at((unsigned long long) (uintptr_t) J.blob);
+    Xin x;
+    if (warp < nc) x.f = J.x + (size_t) warp * J.x_stride;
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) blob, J.n_out / 16, g * 8, k0, k1, x,
+                                                           (const uint16_t*) (blob + J.suh), nc, sm);
+    if (J.ns == 1) {
+        if (warp < nc)
+            nc_dense_out(sm.out + warp * kCols, (const uint16_t*) (blob + J.svh) + g * kCols, J.relu2 != 0,
+                         J.perm != nullptr ? J.perm + g * kCols : nullptr, J.y + (size_t) warp * J.y_stride, g * kCols);
+        return;
+    }
+    const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
+    for (int c = half; c < nc; c += 2)
+        J.part[((size_t) c * J.ns + sp) * J.n_out + g * kCols + col] = sm.out[c * kCols + col];
+}
+
+// grid (the split jobs' output blocks, T), 128 threads: a block's ns slices added in order, then the epilogue
+__global__ void __launch_bounds__(kCols) nc_dense_reduce_kernel(const KDense b) {
+    __shared__ float out[kCols];
+    int ji = 0;
+    while ((int) blockIdx.x >= b.blk_end[ji]) ++ji;
+    const KDj& J = b.j[ji];
+    const int g = (int) blockIdx.x - (ji > 0 ? b.blk_end[ji - 1] : 0);
+    const int c = (int) blockIdx.y;
+    const float* p = J.part + (size_t) c * J.ns * J.n_out + g * kCols + threadIdx.x;
+    float s = p[0];
+    for (int i = 1; i < J.ns; ++i) s = __fadd_rn(s, p[(size_t) i * J.n_out]);
+    out[threadIdx.x] = s;
+    __syncthreads();
+    const uint8_t* blob = blob_at((unsigned long long) (uintptr_t) J.blob);
+    if (threadIdx.x < 32)
+        nc_dense_out(out, (const uint16_t*) (blob + J.svh) + g * kCols, J.relu2 != 0,
+                     J.perm != nullptr ? J.perm + g * kCols : nullptr, J.y + (size_t) c * J.y_stride, g * kCols);
+}
+
+// grid (n_out / 128, n_in / 128): the 128 x 128 block of the weight itself, W = diag(svh) H Wi^T H diag(suh), as
+// BF16 rows of n_in - dst[row][i], row = perm ? perm[o] : o (the shared file's recon_rows_kernel, with the permutation)
+template <int K2, int cb>
+__global__ void __launch_bounds__(kThreads) nc_dense_rows_kernel(const uint8_t* blob0, size_t svh_off, size_t suh_off,
+                                                                 int n_in, int n_out, const int32_t* perm,
+                                                                 uint16_t* dst) {
+    constexpr int W = 4 * K2;
+    constexpr int P = kCols + 2;   // padded row (halves)
+    __shared__ __half tile[kCols * P];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int nb = blockIdx.x, kb = blockIdx.y;
+    const uint8_t* blob = blob_at((unsigned long long) (uintptr_t) blob0);
+    const uint32_t* tr = (const uint32_t*) blob;
+    const uint16_t* svh = (const uint16_t*) (blob + svh_off);
+    const uint16_t* suh = (const uint16_t*) (blob + suh_off);
+    const int ld = n_out / 16;
+    // decode: warp w takes the block's 16-input slice w (8 tiles): tile[input][output]
+    {
+        const uint32_t* src = tr + ((size_t) (kb * 8 + warp) * ld + nb * 8) * W;
+        for (int t = 0; t < 8; ++t) {
+            uint32_t f[4];
+            frag8<K2, cb>(src + t * W, lane, f);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const __half2 h2 = u2h(f[i]);
+                const int r = warp * 16 + (lane & 3) * 2 + 8 * (i & 1);
+                const int c = t * 16 + (lane >> 2) + 8 * (i >> 1);
+                tile[r * P + c] = __low2half(h2);
+                tile[(r + 1) * P + c] = __high2half(h2);
+            }
+        }
+    }
+    __syncthreads();
+    // H along the outputs (each row of 128 is one block)
+    for (int r = warp; r < kCols; r += kWarps) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __half2float(tile[r * P + lane * 4 + i]);
+        had128(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) tile[r * P + lane * 4 + i] = __float2half_rn(v[i]);
+    }
+    __syncthreads();
+    // H along the inputs, the scales, the row
+    float su[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) su[i] = h2f(suh[kb * kCols + lane * 4 + i]);
+    for (int c = warp; c < kCols; c += kWarps) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __half2float(tile[(lane * 4 + i) * P + c]);
+        had128(v, lane);
+        const int o = nb * kCols + c;
+        const float sv = h2f(svh[o]);
+        uint16_t* d = dst + (size_t) (perm != nullptr ? perm[o] : o) * n_in + kb * kCols + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t u = __float_as_uint(v[i] * sv * su[i]);
+            d[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // BF16, round to nearest even
+        }
+    }
+}
+
 // ---------------------------------------------------------------- dispatch (the shared file's, mul1 only)
 // F<K2, 2>::run for K 1..8 (K2 = 2 K) and the half-integer K 1.5 / 2.5 / 3.5 (K2 3, 5, 7); false: nothing launched
 template <template <int, int> class F, typename... A>
@@ -508,23 +668,46 @@ bool dispatch(int K2, A&&... args) {
 #undef NC_EXL3_CASE
 }
 
+// the dense matrices' K: 4 .. 8 bits (K2 8 .. 16, even)
+template <template <int, int> class F, typename... A>
+bool dispatch_dense(int K2, A&&... args) {
+#define NC_EXL3_CASE(KK)                                                 \
+    case KK:                                                             \
+        F<KK, 2>::run(std::forward<A>(args)...);                         \
+        return true;
+    switch (K2) {
+        NC_EXL3_CASE(8) NC_EXL3_CASE(10) NC_EXL3_CASE(12) NC_EXL3_CASE(14) NC_EXL3_CASE(16)
+        default: return false;
+    }
+#undef NC_EXL3_CASE
+}
+
 #if defined(MAYA_USE_HIP)
 // MAYA_NC_EXL3_NT<dev>, else MAYA_NC_EXL3_NT (opt-in, AMD; the DS4 engine's DS4_EXL3_NT): the current device's expert
 // kernels read their weight tiles as nontemporal loads.  Only where a block reads its tiles once: the token kernels,
 // and a grouped batch whose groups fit one pass (T <= kTok).  Off by default
-static bool nc_exl3_nt() {
-    thread_local int known[64] = {};   // the flag + 1 once read
+// (name: MAYA_NC_DENSE_EXL3_NT is the same switch for the dense matrices' decode kernels, apart)
+static bool nc_exl3_nt_env(const char* name, int* known) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (known[dev] == 0) {
-        const char* v = std::getenv(("MAYA_NC_EXL3_NT" + std::to_string(dev)).c_str());
-        if (v == nullptr) v = std::getenv("MAYA_NC_EXL3_NT");
+        const char* v = std::getenv((name + std::to_string(dev)).c_str());
+        if (v == nullptr) v = std::getenv(name);
         known[dev] = 1 + ((v != nullptr && std::atoi(v) != 0) ? 1 : 0);
     }
     return known[dev] == 2;
 }
+static bool nc_exl3_nt() {
+    thread_local int known[64] = {};   // the flag + 1 once read
+    return nc_exl3_nt_env("MAYA_NC_EXL3_NT", known);
+}
+static bool nc_dense_nt() {
+    thread_local int known[64] = {};
+    return nc_exl3_nt_env("MAYA_NC_DENSE_EXL3_NT", known);
+}
 #else
 static bool nc_exl3_nt() { return false; }
+static bool nc_dense_nt() { return false; }
 #endif
 
 // MAYA_NC_EXL3_WMMA<dev>, else MAYA_NC_EXL3_WMMA (opt-in, gfx11): 16 or 32 - the pairs a pass of the current device's
@@ -627,6 +810,31 @@ template <int K2, int cb> struct RunDownGrpSplit {
         if (T <= 2) nc_down_grp_split_kernel<K2, cb, 2><<<grid, kThreads, 0, s>>>(a);
         else if (T <= 4) nc_down_grp_split_kernel<K2, cb, 4><<<grid, kThreads, 0, s>>>(a);
         else nc_down_grp_split_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+
+// (blocks sized for the launch's rows, as the grouped expert kernels')
+template <int K2, int cb> struct RunDenseMv {
+    static void run(const KDense& b, int blocks, cudaStream_t s) {
+        const dim3 grid((unsigned) blocks);
+        if (nc_dense_nt()) {
+            if (b.T <= 1) nc_dense_mv_kernel<K2, cb, 1, true><<<grid, kThreads, 0, s>>>(b);
+            else if (b.T <= 2) nc_dense_mv_kernel<K2, cb, 2, true><<<grid, kThreads, 0, s>>>(b);
+            else if (b.T <= 4) nc_dense_mv_kernel<K2, cb, 4, true><<<grid, kThreads, 0, s>>>(b);
+            else nc_dense_mv_kernel<K2, cb, kTok, true><<<grid, kThreads, 0, s>>>(b);
+            return;
+        }
+        if (b.T <= 1) nc_dense_mv_kernel<K2, cb, 1><<<grid, kThreads, 0, s>>>(b);
+        else if (b.T <= 2) nc_dense_mv_kernel<K2, cb, 2><<<grid, kThreads, 0, s>>>(b);
+        else if (b.T <= 4) nc_dense_mv_kernel<K2, cb, 4><<<grid, kThreads, 0, s>>>(b);
+        else nc_dense_mv_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(b);
+    }
+};
+template <int K2, int cb> struct RunDenseRows {
+    static void run(const uint8_t* blob, size_t svh, size_t suh, int n_in, int n_out, const int32_t* perm,
+                    uint16_t* dst, cudaStream_t s) {
+        const dim3 grid((unsigned) (n_out / kCols), (unsigned) (n_in / kCols));
+        nc_dense_rows_kernel<K2, cb><<<grid, kThreads, 0, s>>>(blob, svh, suh, n_in, n_out, perm, dst);
     }
 };
 
@@ -764,6 +972,100 @@ void exl3_gpu_launch_moe_down_grouped_split(uint32_t type, const uint8_t* W, con
     a.ns = ns;
     dispatch<RunDownGrpSplit>(nc_exl3_k2(type), a, T, max_u, reinterpret_cast<cudaStream_t>(stream));
     nc_fold(a, T, reinterpret_cast<cudaStream_t>(stream));
+    NC_EXL3_CK(cudaGetLastError());
+}
+
+bool exl3_gpu_dense_supported(uint32_t type, int64_t n_in, int64_t n_out) {
+    if (!nc_exl3_is(type) || !nc_exl3_dims_ok(type, n_in, n_out)) { return false; }
+    const int k2 = nc_exl3_k2(type);
+    // (ints in the kernels: the widths, and a matrix's tiles a row; the trellis words are read as uint32)
+    return k2 >= 8 && k2 <= 16 && k2 % 2 == 0 && n_in <= (1 << 24) && n_out <= (1 << 24) &&
+           (nc_exl3_row_bytes(type, n_in) * (uint64_t) n_out) % 4u == 0u;
+}
+
+int exl3_gpu_dense_max_jobs() { return kNcDenseJobs; }
+
+void exl3_gpu_launch_dense(const exl3_dense_job* jobs, int n_jobs, int T, int want_blocks, float* part,
+                           size_t part_floats, void* stream) {
+    if (n_jobs <= 0 || T <= 0) { return; }
+    if (T > kTok) { throw nc::error("nc_exl3_gpu: a dense launch takes at most 8 rows"); }
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    bool   done[64] = {};
+    size_t part_used = 0;
+    if (n_jobs > 64) { throw nc::error("nc_exl3_gpu: too many dense jobs"); }
+    for (int first = 0; first < n_jobs; ++first) {
+        if (done[first]) { continue; }
+        // a launch: the jobs of this one's K, kNcDenseJobs at most
+        const int k2 = nc_exl3_k2(jobs[first].type);
+        KDense b{}, r{};
+        b.T = r.T = T;
+        int n = 0, blocks = 0, rblocks = 0;
+        for (int i = first; i < n_jobs && n < kNcDenseJobs; ++i) {
+            const exl3_dense_job& q = jobs[i];
+            if (done[i] || nc_exl3_k2(q.type) != k2) { continue; }
+            if (!exl3_gpu_dense_supported(q.type, q.n_in, q.n_out)) {
+                throw nc::error("nc_exl3_gpu: dense matrix not covered (" + std::string(type_name(q.type)) + ", " +
+                                std::to_string(q.n_in) + " -> " + std::to_string(q.n_out) + ")");
+            }
+            done[i] = true;
+            KDj& J = b.j[n];
+            J.blob = q.blob;
+            J.x = q.x;
+            J.y = q.y;
+            J.perm = q.row_perm;
+            J.svh = (size_t) nc_exl3_svh_off(q.type, q.n_in, q.n_out);
+            J.suh = (size_t) nc_exl3_suh_off(q.type, q.n_in, q.n_out);
+            J.n_in = q.n_in;
+            J.n_out = q.n_out;
+            J.relu2 = q.relu2 ? 1 : 0;
+            J.x_stride = q.x_stride;
+            J.y_stride = q.y_stride;
+            // the split: enough slices of the inputs for want_blocks blocks, as far as the scratch goes
+            const int ob = q.n_out / kCols;
+            int       ns = 1;
+            if (want_blocks > ob && part != nullptr) {
+                ns = std::min(q.n_in / kCols, (want_blocks + ob - 1) / ob);
+                const size_t row = (size_t) T * (size_t) q.n_out;
+                const size_t fit = (part_floats - part_used) / row;
+                if ((size_t) ns > fit) { ns = (int) fit; }
+                if (ns < 2) { ns = 1; }
+            }
+            J.ns = ns;
+            if (ns > 1) {
+                J.part = part + part_used;
+                part_used += (size_t) T * (size_t) ns * (size_t) q.n_out;
+                rblocks += ob;
+            }
+            blocks += ob * ns;
+            b.blk_end[n] = blocks;
+            r.j[n] = J;
+            r.blk_end[n] = rblocks;
+            ++n;
+        }
+        for (int i = n; i < kNcDenseJobs; ++i) {   // (no block is past the last job: the kernels' search ends there)
+            b.blk_end[i] = blocks;
+            r.blk_end[i] = rblocks;
+        }
+        if (!dispatch_dense<RunDenseMv>(k2, b, blocks, s)) {
+            throw nc::error("nc_exl3_gpu: dense K not covered");
+        }
+        if (rblocks > 0) {
+            const dim3 grid((unsigned) rblocks, (unsigned) T);
+            nc_dense_reduce_kernel<<<grid, kCols, 0, s>>>(r);
+        }
+    }
+    NC_EXL3_CK(cudaGetLastError());
+}
+
+void exl3_gpu_launch_dense_rows(uint32_t type, const uint8_t* blob, int n_in, int n_out, const int32_t* row_perm,
+                                uint16_t* dst_bf16, void* stream) {
+    if (!exl3_gpu_dense_supported(type, n_in, n_out) ||
+        !dispatch_dense<RunDenseRows>(nc_exl3_k2(type), blob, (size_t) nc_exl3_svh_off(type, n_in, n_out),
+                                      (size_t) nc_exl3_suh_off(type, n_in, n_out), n_in, n_out, row_perm, dst_bf16,
+                                      reinterpret_cast<cudaStream_t>(stream))) {
+        throw nc::error("nc_exl3_gpu: dense matrix not covered (" + std::string(type_name(type)) + ", " +
+                        std::to_string(n_in) + " -> " + std::to_string(n_out) + ")");
+    }
     NC_EXL3_CK(cudaGetLastError());
 }
 

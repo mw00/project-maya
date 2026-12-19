@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
+// Project Maya - nemochonk
+//
+// The dense EXL3 kernels of src/nemochonk/gpu/nc_exl3_gpu.cu, run on the host (tests/nemochonk/cuda_host: the file's
+// portable device code compiled as C++, a block's threads as threads) against the scalar reference of nc_exl3.cpp:
+//   - exl3_gpu_launch_dense: 1 .. 8 rows, the block sizes for 1 / 2 / 4 / 8 rows, K 4 / 5 / 6 / 8, the squared ReLU,
+//     a row permutation, the input split with its reduce kernel, several matrices and two K in one call;
+//   - a row's result does not depend on the rows beside it (a window's token is the token path's, bit for bit);
+//   - exl3_gpu_launch_dense_rows: the matrix as BF16 rows, with and without the permutation.
+// The device rotates the input in FP16 where the reference keeps F32, so the comparison has a tolerance; what this
+// test pins down is the kernels' indexing - jobs, blocks, slices, rows - which no tolerance hides.
+#include "nc_exl3.h"
+#include "nc_exl3_gpu.h"
+#include "nc_gguf.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <vector>
+
+namespace {
+
+struct mat {
+    uint32_t             type = 0;
+    int                  n_in = 0, n_out = 0;
+    std::vector<uint8_t> blob;
+    std::vector<int32_t> perm;   // empty: none
+};
+
+uint16_t f16_bits(float f) {
+    const _Float16 h = (_Float16) f;
+    uint16_t       u;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+
+mat make_mat(std::mt19937 & rng, int K, int n_in, int n_out, bool with_perm) {
+    mat m;
+    m.type = nc_exl3_type(2 * K, n_in, n_out);
+    m.n_in = n_in;
+    m.n_out = n_out;
+    m.blob.assign((size_t) (nc_exl3_row_bytes(m.type, n_in) * (uint64_t) n_out), 0);
+    const size_t tb = (size_t) nc_exl3_trellis_bytes(m.type, n_in, n_out);
+    for (size_t i = 0; i < tb; ++i) { m.blob[i] = (uint8_t) (rng() & 0xffu); }   // (every bit pattern is a code)
+    std::uniform_real_distribution<float> sc(0.5f, 1.5f);
+    auto scales = [&](size_t off, int n) {
+        for (int i = 0; i < n; ++i) {
+            const uint16_t u = f16_bits((rng() & 1u) ? sc(rng) : -sc(rng));
+            std::memcpy(m.blob.data() + off + 2 * (size_t) i, &u, 2);
+        }
+    };
+    scales((size_t) nc_exl3_svh_off(m.type, n_in, n_out), n_out);
+    scales((size_t) nc_exl3_suh_off(m.type, n_in, n_out), n_in);
+    if (with_perm) {
+        m.perm.resize((size_t) n_out);
+        std::iota(m.perm.begin(), m.perm.end(), 0);
+        std::shuffle(m.perm.begin(), m.perm.end(), rng);
+    }
+    return m;
+}
+
+float relu2(float v) {
+    const float t = 16.0f * std::tanh(v / 16.0f);
+    const float r = std::max(t, 0.0f);
+    return r * r;
+}
+
+// the reference: y[t * ys + row] for the T rows of x
+std::vector<float> reference(const mat & m, const float * x, int xs, int T, bool act) {
+    std::vector<float> y0((size_t) T * (size_t) m.n_out), y((size_t) T * (size_t) m.n_out);
+    nc::exl3_matmul_ref(m.blob.data(), m.type, m.n_in, m.n_out, x, xs, T, y0.data(), m.n_out);
+    for (int t = 0; t < T; ++t) {
+        for (int o = 0; o < m.n_out; ++o) {
+            const float v = y0[(size_t) t * m.n_out + o];
+            y[(size_t) t * m.n_out + (m.perm.empty() ? o : m.perm[(size_t) o])] = act ? relu2(v) : v;
+        }
+    }
+    return y;
+}
+
+int g_fail = 0;
+
+float max_abs(const std::vector<float> & v) {
+    float m = 0.0f;
+    for (float f : v) { m = std::max(m, std::fabs(f)); }
+    return m;
+}
+
+void compare(const char * what, const std::vector<float> & got, const std::vector<float> & ref, float tol) {
+    float d = 0.0f;
+    bool  finite = true;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        finite = finite && std::isfinite(got[i]);
+        d = std::max(d, std::fabs(got[i] - ref[i]));
+    }
+    const float scale = std::max(1e-6f, max_abs(ref));
+    const bool  ok = finite && d <= tol * scale;
+    std::printf("%-58s maxdiff %.3e (scale %.3e)%s\n", what, d, scale, ok ? "" : "   FAILED");
+    if (!ok) { ++g_fail; }
+}
+
+struct job_spec {
+    const mat * m;
+    bool        act;
+};
+
+// one launch call of the jobs over the same T rows of x; each result against the reference
+std::vector<std::vector<float>> run_dense(const char * what, std::mt19937 & rng, const std::vector<job_spec> & js, int T,
+                                          int want_blocks, const std::vector<float> * x_given = nullptr) {
+    const int n_in = js[0].m->n_in;
+    const int xs = n_in + 3;   // (strides wider than the rows: the padding must stay untouched)
+    std::vector<float> x((size_t) T * xs, 0.0f);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    if (x_given) { x = *x_given; }
+    else { for (float & f : x) { f = nd(rng); } }
+    std::vector<std::vector<float>>  ys(js.size());
+    std::vector<nc::exl3_dense_job> jobs(js.size());
+    std::vector<float> part((size_t) 1 << 16, 0.0f);
+    for (size_t i = 0; i < js.size(); ++i) {
+        const mat & m = *js[i].m;
+        const int   ystr = m.n_out + 5;
+        ys[i].assign((size_t) T * ystr, -777.0f);
+        nc::exl3_dense_job & q = jobs[i];
+        q.type = m.type;
+        q.blob = m.blob.data();
+        q.n_in = m.n_in;
+        q.n_out = m.n_out;
+        q.x = x.data();
+        q.x_stride = xs;
+        q.y = ys[i].data();
+        q.y_stride = ystr;
+        q.row_perm = m.perm.empty() ? nullptr : m.perm.data();
+        q.relu2 = js[i].act;
+    }
+    nc::exl3_gpu_launch_dense(jobs.data(), (int) jobs.size(), T, want_blocks, part.data(), part.size(), nullptr);
+    std::vector<std::vector<float>> out(js.size());
+    for (size_t i = 0; i < js.size(); ++i) {
+        const mat & m = *js[i].m;
+        const int   ystr = m.n_out + 5;
+        out[i].resize((size_t) T * m.n_out);
+        bool pad_ok = true;
+        for (int t = 0; t < T; ++t) {
+            std::memcpy(out[i].data() + (size_t) t * m.n_out, ys[i].data() + (size_t) t * ystr,
+                        (size_t) m.n_out * sizeof(float));
+            for (int p = m.n_out; p < ystr; ++p) { pad_ok = pad_ok && ys[i][(size_t) t * ystr + p] == -777.0f; }
+        }
+        char name[160];
+        std::snprintf(name, sizeof(name), "%s [job %zu: K=%d %d->%d T=%d%s%s]", what, i, nc_exl3_k2(m.type) / 2,
+                      m.n_in, m.n_out, T, js[i].act ? " relu2" : "", m.perm.empty() ? "" : " perm");
+        compare(name, out[i], reference(m, x.data(), xs, T, js[i].act), 1e-2f);
+        if (!pad_ok) {
+            std::printf("%s: wrote past a row   FAILED\n", name);
+            ++g_fail;
+        }
+    }
+    return out;
+}
+
+void run_rows(const char * what, const mat & m) {
+    std::vector<uint16_t> dst((size_t) m.n_out * (size_t) m.n_in, 0);
+    nc::exl3_gpu_launch_dense_rows(m.type, m.blob.data(), m.n_in, m.n_out, m.perm.empty() ? nullptr : m.perm.data(),
+                                   dst.data(), nullptr);
+    std::vector<float> got(dst.size()), ref(dst.size());
+    for (size_t i = 0; i < dst.size(); ++i) {
+        const uint32_t u = (uint32_t) dst[i] << 16;
+        std::memcpy(&got[i], &u, 4);
+    }
+    std::vector<float> suh((size_t) m.n_in), svh((size_t) m.n_out), scratch((size_t) 128 * m.n_in),
+        rows((size_t) 128 * m.n_in);
+    nc::exl3_scales(m.blob.data(), m.type, m.n_in, m.n_out, suh.data(), svh.data());
+    for (int ob = 0; ob < m.n_out / 128; ++ob) {
+        nc::exl3_block_rows(m.blob.data(), m.type, m.n_in, m.n_out, ob * 128, suh.data(), svh.data(), scratch.data(),
+                            rows.data());
+        for (int c = 0; c < 128; ++c) {
+            const int r = m.perm.empty() ? ob * 128 + c : m.perm[(size_t) (ob * 128 + c)];
+            std::memcpy(ref.data() + (size_t) r * m.n_in, rows.data() + (size_t) c * m.n_in,
+                        (size_t) m.n_in * sizeof(float));
+        }
+    }
+    compare(what, got, ref, 1e-2f);
+}
+
+}  // namespace
+
+int main() {
+    std::mt19937 rng(20261219u);
+    const mat a5 = make_mat(rng, 5, 256, 256, false);
+    const mat p5 = make_mat(rng, 5, 256, 384, true);
+    const mat s6 = make_mat(rng, 6, 384, 128, false);
+    const mat q6 = make_mat(rng, 6, 256, 128, true);
+    const mat k4 = make_mat(rng, 4, 256, 128, false);
+    const mat k8 = make_mat(rng, 8, 128, 128, false);
+
+    if (!nc::exl3_gpu_dense_supported(a5.type, a5.n_in, a5.n_out) ||
+        nc::exl3_gpu_dense_supported(nc_exl3_type(6, 256, 256), 256, 256) ||   // (K = 3: not a dense K here)
+        nc::exl3_gpu_dense_supported(a5.type, 256, 200)) {                          // (not whole 128-blocks)
+        std::printf("exl3_gpu_dense_supported: wrong answer   FAILED\n");
+        ++g_fail;
+    }
+
+    run_dense("one row", rng, {{&a5, false}}, 1, 0);
+    run_dense("three rows, permuted", rng, {{&p5, false}}, 3, 0);
+    run_dense("eight rows, split in 3, relu2", rng, {{&s6, true}}, 8, 3);
+    run_dense("one row, K 4 (the shuffle decode)", rng, {{&k4, false}}, 1, 0);
+    run_dense("five rows, K 8", rng, {{&k8, true}}, 5, 0);
+    // a mixer's group: three matrices of one input and a second K, one of them split, permuted and activated
+    run_dense("two rows, four jobs, two K", rng, {{&a5, false}, {&p5, true}, {&q6, false}, {&k4, true}}, 2, 2);
+
+    // a row among others = the row alone
+    {
+        const int T = 8, xs = a5.n_in + 3;
+        std::vector<float> x((size_t) T * xs);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (float & f : x) { f = nd(rng); }
+        const auto all = run_dense("eight rows", rng, {{&a5, false}, {&p5, false}}, T, 0, &x);
+        for (int t : {0, 5, 7}) {
+            std::vector<float> x1(x.begin() + (size_t) t * xs, x.begin() + (size_t) (t + 1) * xs);
+            const auto one = run_dense("  its row alone", rng, {{&a5, false}, {&p5, false}}, 1, 0, &x1);
+            for (size_t j = 0; j < 2; ++j) {
+                const int n_out = j == 0 ? a5.n_out : p5.n_out;
+                if (std::memcmp(one[j].data(), all[j].data() + (size_t) t * n_out, (size_t) n_out * sizeof(float))) {
+                    std::printf("row %d of 8, job %zu: not the bits of the row alone   FAILED\n", t, j);
+                    ++g_fail;
+                }
+            }
+        }
+    }
+
+    run_rows("the matrix as BF16 rows [K=5 256->256]", a5);
+    run_rows("the matrix as BF16 rows [K=5 256->384 perm]", p5);
+    run_rows("the matrix as BF16 rows [K=6 384->128]", s6);
+
+    std::printf(g_fail ? "FAIL (%d)\n" : "PASS\n", g_fail);
+    return g_fail ? 1 : 0;
+}

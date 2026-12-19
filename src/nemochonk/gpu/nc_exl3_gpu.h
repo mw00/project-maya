@@ -68,9 +68,43 @@ void exl3_gpu_launch_moe_down_grouped_split(uint32_t type, const uint8_t * W, co
                                             const int32_t * ids, const float * wts, const float * x, float * slot_out,
                                             float * part, int ns, void * stream);
 
+// ---- the dense matrices (a 2-D EXL3 tensor: one blob; pack_exl3.py --dense exl3)
+
+// True when (type, n_in, n_out) is a dense EXL3 matrix these kernels take: K 4..8 bits, both widths multiples of 128.
+bool exl3_gpu_dense_supported(uint32_t type, int64_t n_in, int64_t n_out);
+
+// One matrix of a launch: y[t * y_stride + r(o)] = (W x[t * x_stride])[o] for the launch's T rows, through
+// clamped_relu2 when relu2; r(o) = row_perm[o] when the blob's outputs are not in the engine's row order (device
+// memory, n_out entries), else o.
+struct exl3_dense_job {
+    uint32_t        type = 0;
+    const uint8_t * blob = nullptr;
+    int             n_in = 0, n_out = 0;
+    const float *   x = nullptr;
+    int             x_stride = 0;
+    float *         y = nullptr;
+    int             y_stride = 0;
+    const int32_t * row_perm = nullptr;
+    bool            relu2 = false;
+};
+
+// The matrices one launch takes (more are launched in turn; so are matrices of different K).
+int exl3_gpu_dense_max_jobs();
+
+// At most 8 rows (T) of every job.  want_blocks > 0: a matrix of fewer 128-output blocks has its inputs split until
+// it launches about that many, the slices' sums in part ([part_floats] F32 scratch; as far as it goes) and a second
+// kernel adding them in a fixed order - the same values up to the order of the additions.  0 / no part: not split.
+void exl3_gpu_launch_dense(const exl3_dense_job * jobs, int n_jobs, int T, int want_blocks, float * part,
+                           size_t part_floats, void * stream);
+
+// The weight itself as BF16 rows (a prompt batch's GEMM operand): dst_bf16[r(o) * n_in + i] = W[o][i].
+void exl3_gpu_launch_dense_rows(uint32_t type, const uint8_t * blob, int n_in, int n_out, const int32_t * row_perm,
+                                uint16_t * dst_bf16, void * stream);
+
 #else
 
 inline bool exl3_gpu_expert_supported(uint32_t, int64_t, int64_t) { return false; }
+inline bool exl3_gpu_dense_supported(uint32_t, int64_t, int64_t) { return false; }
 
 #endif
 
