@@ -10,7 +10,11 @@ The output is a split GGUF in the layout of the official llama.cpp conversion (b
 
   <out>-00001-of-000NN.gguf   the metadata, the tokenizer and every tensor that is not a routed expert. Quantised
                               matrices are decoded and stored as Q8_0, the engine's dense type (--dense f32 keeps
-                              them exact, for tests).
+                              them exact, for tests). --dense exl3 instead keeps every quantised matrix the engine
+                              can run in that form (whole 128-blocks, an integer bitrate) as it is: a 2-D EXL3 blob
+                              (src/nemochonk/nc_exl3.h), a re-ordering of the source bytes like the experts, read back
+                              and compared with the source; the engine runs it natively or decodes it to Q8_0 at load
+                              (MAYA_NC_DENSE_EXL3). Float matrices, and quantised ones that do not fit, stay Q8_0.
   <out>-000II-of-000NN.gguf   one part a MoE block: blk.N.ffn_up_exps.weight and blk.N.ffn_down_exps.weight as EXL3
                               expert sets (src/nemochonk/nc_exl3.h). This is a re-ordering of the source bytes, not a
                               re-quantisation; every part is read back and compared with its source before it counts.
@@ -38,7 +42,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import exl3_format as F  # noqa: E402
 
 GGUF_ALIGN = 32
-T_F32, T_Q8_0 = 0, 8
+T_F32, T_Q8_0, T_I32 = 0, 8, 26
 (GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL, GV_STR, GV_ARR, GV_U64, GV_I64, GV_F64) = range(13)
 _GV_FMT = {GV_U8: "<B", GV_I8: "<b", GV_U16: "<H", GV_I16: "<h", GV_U32: "<I", GV_I32: "<i", GV_F32: "<f",
            GV_BOOL: "<B", GV_U64: "<Q", GV_I64: "<q", GV_F64: "<d"}
@@ -212,6 +216,8 @@ def read_gguf_kvs(path: pathlib.Path, prefix: str) -> list[bytes]:
 class Tensor:
     def __init__(self, name: str, ne: tuple, ttype: int, nbytes: int, produce):
         self.name, self.ne, self.type, self.nbytes, self.produce = name, tuple(int(x) for x in ne), ttype, nbytes, produce
+        self.verify = None          # (mm, offset): compares the written bytes with the source, or raises
+        self.extra: list = []       # tensors that go with this one (a row permutation)
 
 
 def write_part(path: pathlib.Path, kvs: list[bytes], tensors: list[Tensor]) -> int:
@@ -258,6 +264,11 @@ def reorder_updates(w: np.ndarray, heads: int, hh: int) -> np.ndarray:
     rows, cols = w.shape
     return np.ascontiguousarray(w.reshape(heads, hh, rows // (heads * hh), cols).transpose(1, 0, 2, 3)
                                 .reshape(rows, cols))
+
+
+def reorder_src_rows(rows: int, heads: int, hh: int) -> np.ndarray:
+    """reorder_updates as an index: row r of the result is row [r] of the source."""
+    return reorder_updates(np.arange(rows, dtype=np.int64).reshape(rows, 1), heads, hh)[:, 0]
 
 
 def sigmoid(x):
@@ -319,10 +330,80 @@ class Packer:
         fn.shape = tuple(shape)
         return self._f32(name, fn)
 
-    def matrix(self, name: str, base: str, quant: bool = True, tf=None, shape=None) -> Tensor:
-        """A matrix [n_out][n_in] as GGUF ne = {n_in, n_out}: Q8_0 (or F32). tf maps the whole float matrix."""
+    def exl3_k2(self, base: str, quant: bool) -> int | None:
+        """k2 when --dense exl3 keeps this matrix an EXL3 blob: an EXL3 set in the source of whole 128-blocks, an
+        integer bitrate and a type id that holds its scale vectors (nc_exl3.h: 6 bits of header bytes a row)."""
+        if self.dense != "exl3" or not quant or not self.src.is_exl3(base):
+            return None
+        kt, nt, words = self.src.t[base + ".trellis"][1]
+        n_in, n_out = kt * 16, nt * 16
+        if words % 16 or not 1 <= words // 16 <= 8 or n_in % 128 or n_out % 128 or F.hdr_for(n_in, n_out) > 63:
+            return None
+        return words // 8
+
+    def exl3_matrix(self, name: str, base: str, k2: int, reorder=None) -> Tensor:
+        """A quantised matrix as the engine's 2-D EXL3 blob, ne = {n_in, n_out}. reorder = (heads, hh) is
+        reorder_updates on its rows (outputs): whole 128-blocks move as tile columns and svh entries, which loses
+        nothing; smaller units cannot move inside a rotation block, so the blob stays in source order and an I32
+        tensor <name less .weight>.row_perm gives each source row's place, applied after the product."""
+        n_out, n_in = self.src.mat_shape(base)
+        src_of = None                # [n_out]: the source row at each engine row
+        by_block = True
+        if reorder is not None:
+            heads, hh = reorder
+            if n_out % (heads * hh):
+                raise SystemExit("%s: %d rows are no whole number of %d x %d groups" % (name, n_out, heads, hh))
+            src_of = reorder_src_rows(n_out, heads, hh)
+            by_block = (n_out // (heads * hh)) % 128 == 0
+            if np.array_equal(src_of, np.arange(n_out)):
+                src_of = None
+
+        def parts():
+            t, suh, svh = self.src.exl3_parts(base)
+            if src_of is not None and by_block:
+                t = np.ascontiguousarray(t[:, src_of[::16] // 16, :])
+                svh = np.ascontiguousarray(svh[src_of])
+            return t, suh, svh
+
+        def produce(write):
+            write(F.blob(*parts()).tobytes())
+            self.stats.append("%s exl3 K=%d%s" % (name, k2 // 2, "" if src_of is None else
+                                                  (", 128-blocks re-ordered" if by_block else ", row_perm")))
+
+        st = F.stride(k2, n_in, n_out)
+        out = Tensor(name, (n_in, n_out), F.type_id(k2, n_in, n_out), st, produce)
+
+        def verify(mm, off):
+            t, suh, svh = F.unblob(mm[off:off + st], k2, n_in, n_out)
+            t0, suh0, svh0 = parts()
+            if not (np.array_equal(t, t0) and np.array_equal(suh.view(np.uint16), np.asarray(suh0).view(np.uint16)) and
+                    np.array_equal(svh.view(np.uint16), np.asarray(svh0).view(np.uint16))):
+                raise SystemExit("%s differs from the source after writing" % name)
+        out.verify = verify
+        if src_of is not None and not by_block:
+            dst_of = np.argsort(src_of).astype("<i4")      # [n_out]: the engine row of each source row
+            pname = name[:-len(".weight")] + ".row_perm"
+            perm = Tensor(pname, (n_out,), T_I32, 4 * n_out, lambda write: write(dst_of.tobytes()))
+
+            def verify_perm(mm, off):
+                if not np.array_equal(np.frombuffer(bytes(mm[off:off + 4 * n_out]), dtype="<i4"), dst_of):
+                    raise SystemExit("%s differs after writing" % pname)
+            perm.verify = verify_perm
+            out.extra.append(perm)
+        return out
+
+    def matrix(self, name: str, base: str, quant: bool = True, tf=None, shape=None, reorder=None) -> Tensor:
+        """A matrix [n_out][n_in] as GGUF ne = {n_in, n_out}: Q8_0 (or F32; or, --dense exl3, the source's EXL3 set
+        as a blob). tf maps the whole float matrix; reorder = (heads, hh) is reorder_updates on its rows."""
+        k2 = self.exl3_k2(base, quant) if tf is None and shape is None else None
+        if k2 is not None:
+            return self.exl3_matrix(name, base, k2, reorder)
+        if reorder is not None:
+            if tf is not None:
+                raise SystemExit("%s: tf and reorder" % name)
+            tf = lambda w, r=reorder: reorder_updates(w, r[0], r[1])  # noqa: E731
         n_out, n_in = shape if shape is not None else self.src.mat_shape(base)
-        q8 = quant and self.dense == "q8_0"
+        q8 = quant and self.dense in ("q8_0", "exl3")
         if q8 and n_in % 32:
             raise SystemExit("%s: a row of %d is no whole number of Q8_0 blocks" % (name, n_in))
         nbytes = n_out * (n_in // 32 * 34 if q8 else n_in * 4)
@@ -432,10 +513,8 @@ class Packer:
             mix(g + "hc_attn_mix.weight", k("attention_connection.writer.discount.retention_logit"))
             if b["mix"] == "M":
                 T.append(self.matrix(g + "attn_q.weight", k("attention.wq", True)))
-                T.append(self.matrix(g + "attn_k.weight", k("attention.wk", True),
-                                     tf=lambda w: reorder_updates(w, hk, hh)))
-                T.append(self.matrix(g + "attn_v.weight", k("attention.wv", True),
-                                     tf=lambda w: reorder_updates(w, hv, hh)))
+                T.append(self.matrix(g + "attn_k.weight", k("attention.wk", True), reorder=(hk, hh)))
+                T.append(self.matrix(g + "attn_v.weight", k("attention.wv", True), reorder=(hv, hh)))
                 T.append(self.matrix(g + "attn_gate.weight", k("attention.wo_gate", True)))
                 T.append(self.matrix(g + "attn_output.weight", k("attention.wo", True)))
                 qn, kn, vn = (k("attention.%s_conv1d.weight" % c) for c in "qkv")
@@ -444,8 +523,7 @@ class Packer:
                 T.append(self.small(g + "ssm_conv1d.weight", (rows, ck), lambda qn=qn, kn=kn, vn=vn: np.concatenate(
                     [s.f32(qn), reorder_updates(s.f32(kn), hk, hh), reorder_updates(s.f32(vn), hv, hh)], axis=0)))
                 T.append(self.matrix(g + "ssm_alpha.weight", k("attention.w_decay", True)))
-                T.append(self.matrix(g + "ssm_beta.weight", k("attention.w_beta", True),
-                                     tf=lambda w: reorder_updates(w, hv, hh)))
+                T.append(self.matrix(g + "ssm_beta.weight", k("attention.w_beta", True), reorder=(hv, hh)))
                 an = k("attention.decay.A_log")
                 T.append(self.small(g + "ssm_a.weight", s.t[an][1],
                                     lambda an=an: -np.exp(s.f32(an).astype(np.float64))))
@@ -484,7 +562,7 @@ class Packer:
             T.append(self.matrix(g + "ffn_up_shexp.weight", k("shared_experts.w1", True)))
             T.append(self.matrix(g + "ffn_down_shexp.weight", k("shared_experts.w2", True)))
         del E, V, dsa
-        return T
+        return [x for t in T for x in [t] + t.extra]
 
     def moe_blocks(self) -> list[int]:
         return [bi for bi, b in enumerate(self.blocks) if b["ffn"] == "E"]
@@ -614,7 +692,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("source", type=pathlib.Path, help="directory with params.json and the safetensors shards")
     ap.add_argument("out", type=pathlib.Path, help="output prefix: <out>-00001-of-000NN.gguf ...")
-    ap.add_argument("--dense", choices=("q8_0", "f32"), default="q8_0")
+    ap.add_argument("--dense", choices=("q8_0", "f32", "exl3"), default="q8_0",
+                    help="exl3: quantised matrices stay EXL3 blobs where the engine can run them, Q8_0 otherwise")
     ap.add_argument("--meta-from", type=pathlib.Path,
                     help="a GGUF of the same model to copy the tokenizer.* keys from (any official one)")
     ap.add_argument("--tiny-tokenizer", action="store_true", help="synthetic tokenizer keys (test models)")
@@ -656,7 +735,8 @@ def main() -> int:
 
     if a.plan:
         for t in dense:
-            print("%-44s %-22s %s %d" % (t.name, list(t.ne), "q8_0" if t.type == T_Q8_0 else "f32", t.nbytes))
+            kind = {T_Q8_0: "q8_0", T_F32: "f32", T_I32: "i32"}.get(t.type, "exl3:0x%x" % t.type)
+            print("%-44s %-22s %s %d" % (t.name, list(t.ne), kind, t.nbytes))
         for bi in moe_blocks:
             for t in exp[bi]:
                 print("%-44s %-22s exl3:0x%x %d" % (t.name, list(t.ne), t.type, t.nbytes))
@@ -695,8 +775,21 @@ def main() -> int:
         kvs = pk.metadata(tok, name) + split(1)
         t0 = time.time()
         size = write_part(part_path(1), kvs, dense)
-        part_path(1).with_name(part_path(1).name + ".tmp").replace(part_path(1))
-        log("part 1: %d tensors, %.2f GiB, %.0f s" % (len(dense), size / 2 ** 30, time.time() - t0))
+        tmp1 = part_path(1).with_name(part_path(1).name + ".tmp")
+        n_ver = 0
+        if any(t.verify for t in dense):
+            mm = np.memmap(tmp1, dtype=np.uint8, mode="r")
+            try:
+                for t, off in zip(dense, tensor_data_offsets(kvs, dense)):
+                    if t.verify:
+                        t.verify(mm, off)
+                        n_ver += 1
+            finally:
+                del mm
+        tmp1.replace(part_path(1))
+        log("part 1: %d tensors, %.2f GiB, %.0f s%s" % (len(dense), size / 2 ** 30, time.time() - t0,
+                                                      ", %d EXL3 tensors verified against the source" % n_ver
+                                                      if n_ver else ""))
         (a.out.with_name(a.out.name + ".dense-stats.txt")).write_text("\n".join(pk.stats) + "\n")
         done.add("p1")
         save_state()
