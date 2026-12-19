@@ -19,6 +19,9 @@
 #include "hy4_tp_hot.hpp"
 #include "hy4_load_threads.hpp"
 
+#if defined(MAYA_HY4_RDNA_FUSED)
+#include "maya/prefill/moe_fused_rdna4.hpp"
+#endif
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "hy4_tp.hpp"
@@ -8292,6 +8295,39 @@ struct Model::Impl {
         a.tg = l.tg;
         a.td = l.td;
         a.act = iq::kActSwiglu;
+#if defined(MAYA_HY4_RDNA_FUSED)
+        // (HY4_RDNA_FUSED=1, a prompt's sets of HY4_FUSED_MIN_T tokens or more (default 256): the GLM prompt's fused int8
+        //  experts on the matrix cores - the rows rounded to int8 per 32 values in gp.sy until the down writes it, H
+        //  in gp.sh16's rows; answers change slightly)
+        if (rdna_fused_on() && T >= rdna_fused_min_t() && maya::prefill::rdna4::shape_ok(lat, l.ffe) &&
+            maya::prefill::rdna4::supported(l.tg, l.td)) {
+            const int rows = b[(size_t) ne];
+            void* tiles = rdna_tiles(rows, ne);
+            if (tiles != nullptr && rows > 0) {
+                maya::prefill::rdna4::Geometry geo;
+                geo.gu_type = l.tg;
+                geo.d_type = l.td;
+                geo.gu_row = iq::row_bytes(l.tg, lat);
+                geo.d_row = iq::row_bytes(l.td, l.ffe);
+                geo.gate_off = l.tr[0];
+                geo.up_off = l.tr[1];
+                geo.down_off = l.tr[2];
+                geo.limit = a.limit;
+                geo.n_embd = lat;
+                geo.n_ff = l.ffe;
+                geo.h_ld = (size_t) l.ffe * 2;
+                maya::prefill::rdna4::quantize_rows(gp.lat, lat, gp.stok, rows, lat, gp.sy, s);
+                maya::prefill::rdna4::experts_gate_up(a.wbase, a.stride, geo, ne, gp.bounds, b.data(), tiles, gp.sy, nullptr,
+                                                 gp.sh16, s);
+                part(gp, "experts: gate / up sets", T);
+                maya::prefill::rdna4::experts_down(a.wbase, a.stride, geo, ne, gp.bounds, b.data(), tiles, gp.sh16, gp.sy, s);
+                part(gp, "experts: down sets", T);
+                k::moe_combine(gp.sy, gp.srow, gp.rw, T, nu, lat, gp.latout, s, accumulate);
+                part(gp, "experts: combine", T);
+                return true;
+            }
+        }
+#endif
         // the busy experts (HY4_FAT_ROWS=N: of N rows or more, default 256; 0 off; NVIDIA): decoded to FP16 once
         // and multiplied by cuBLAS - the tiles run at ~27 TFLOP/s whatever an expert's rows, the library's GEMM at
         // ~48 with 512 rows (a V100, Hy4's 1536 x 1536 experts: 32 experts of 512 rows 8.4 -> 5.8 ms, the same at 256,
@@ -8355,6 +8391,37 @@ struct Model::Impl {
         return true;
     }
 
+#if defined(MAYA_HY4_RDNA_FUSED)
+    static bool rdna_fused_on() {
+        static const bool on = std::getenv("HY4_RDNA_FUSED") && std::atoi(std::getenv("HY4_RDNA_FUSED")) != 0 &&
+                               maya::prefill::rdna4::available();
+        return on;
+    }
+    static int rdna_fused_min_t() {
+        static const int n = std::getenv("HY4_FUSED_MIN_T") ? std::max(1, std::atoi(std::getenv("HY4_FUSED_MIN_T"))) : 256;
+        return n;
+    }
+    // the fused experts' tile list: (rows / 64 + experts) entries of int2, grown when a set needs more
+    void* rdna_tiles(int rows, int n_exp) {
+        const size_t need = ((size_t) rows / 64 + (size_t) n_exp + 8) * 2 * sizeof(int);
+        if (need > rdna_tiles_n) {
+            if (rdna_tiles_p != nullptr) {
+                cudaDeviceSynchronize();
+                cudaFree(rdna_tiles_p);
+            }
+            rdna_tiles_p = nullptr;
+            rdna_tiles_n = 0;
+            if (cudaMalloc(&rdna_tiles_p, need) != cudaSuccess) {
+                cudaGetLastError();
+                return nullptr;
+            }
+            rdna_tiles_n = need;
+        }
+        return rdna_tiles_p;
+    }
+    void* rdna_tiles_p = nullptr;
+    size_t rdna_tiles_n = 0;
+#endif
     static int fat_rows() {
         static const int n = std::getenv("HY4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("HY4_FAT_ROWS"))) : 0;
         return n;

@@ -2834,6 +2834,16 @@ if(MAYA_NATIVE_EXPERTS)
 
     # Maya's GLM batched prompt path calls MMQ and BLAS directly, as on CUDA.
     target_link_libraries(maya_engine PUBLIC maya_mmq ${_maya_gpu_blas_target})
+    # maya-hy4's prompt experts on the int8 matrix cores (HY4_RDNA_FUSED=1): the GLM prompt's fused kernels at Hy4's
+    # 1536 / 1536 shape, their one source beside the engine (it needs no more of ggml than ggml-base, linked already)
+    if(TARGET maya-hy4)
+      add_library(hy4_rdna_fused OBJECT src/prefill/moe_fused_rdna4.cu)
+      target_include_directories(hy4_rdna_fused PRIVATE "${_maya_gg}/include" "${_maya_gg}/src" "${_maya_mmq}"
+                                                         ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_compile_definitions(hy4_rdna_fused PRIVATE GGML_USE_HIP=1)
+      target_sources(maya-hy4 PRIVATE $<TARGET_OBJECTS:hy4_rdna_fused>)
+      target_compile_definitions(maya-hy4 PRIVATE MAYA_HY4_RDNA_FUSED=1)
+    endif()
     # Numerical diagnostic: synthetic layouts by default, optional first-expert IQ3_XXS/IQ4_NL check with a pack.
     add_executable(hip_prefill_mmq_parity tests/hip/prefill_mmq_parity.cpp)
     target_include_directories(hip_prefill_mmq_parity PRIVATE "${_maya_gg}/include")
