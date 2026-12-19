@@ -104,12 +104,28 @@ constexpr size_t k_stage_bytes = (size_t) 16 << 20;  // the staging ring of page
 constexpr size_t k_args_bytes  = (size_t) 4 << 20;   // the ring of argument structs above setBytes' 4 KiB
 constexpr size_t k_set_bytes   = 4096;               // setBytes' limit
 // A queue's work goes to the GPU in pieces, so the GPU starts while the host encodes the rest of a step: the open
-// command buffer is committed after k_piece_first dispatches once the queue has drained, and each later piece takes
-// k_piece_grow times the dispatches of the one before (up to k_piece_max). A fence orders a piece before the command
-// buffer after it: a wait for the queue's shared event there costs the GPU tens of microseconds a command buffer.
+// command buffer is committed after MAYA_Q4M_COMMIT dispatches (default k_piece_first; 0: one command buffer until
+// the queue drains, as before) once the queue has drained, and each later piece takes k_piece_grow times the
+// dispatches of the one before (up to k_piece_max). A fence orders a piece before the command buffer after it: a wait
+// for the queue's shared event there costs the GPU tens of microseconds a command buffer.
 constexpr uint32_t k_piece_first = 16;
 constexpr uint32_t k_piece_grow  = 4;
 constexpr uint32_t k_piece_max   = 1024;
+
+// MAYA_Q4M_COMMIT, read once at the context's start: the first piece's dispatches, 0 for none
+uint32_t piece_first_env() {
+    const char * e = std::getenv("MAYA_Q4M_COMMIT");
+    if (e == nullptr || *e == '\0') {
+        return k_piece_first;
+    }
+    char *              end = nullptr;
+    const unsigned long n   = std::strtoul(e, &end, 10);
+    if (*end != '\0' || *e == '-' || n > (1ul << 20)) {
+        ctx_fail(std::string("MAYA_Q4M_COMMIT=") + e + ": a whole number of dispatches up to 1048576 is needed " +
+                 "(0: one command buffer a step)");
+    }
+    return (uint32_t) n;
+}
 
 }  // namespace
 
@@ -119,6 +135,7 @@ struct q4m_ops_base::impl {
     id<MTLResidencySet>  resident;
     q4_dev_info          di;
     uint64_t             n_launches = 0, n_barriers = 0;
+    uint32_t             piece_first = 0;  // MAYA_Q4M_COMMIT
     // MAYA_Q4M_BARRIERS=0: a barrier between every two launches, whatever they name (q4m_ctx.h, "Order"); read once,
     // when the backend starts
     bool serial = [] {
@@ -163,7 +180,7 @@ struct q4m_ops_base::impl {
         id<MTLFence>                 fence;         // updated at the end of a piece, waited for after it
         bool                         after_piece = false;  // last is a piece: ev does not cover it yet
         uint32_t                     n_open = 0;    // dispatches encoded on cb
-        uint32_t                     piece  = k_piece_first;  // the dispatches cb takes before it is committed
+        uint32_t                     piece  = 0;    // the dispatches cb takes before it is committed
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> waits;  // to encode at the start of the next one
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> cb_waits;  // the other queue's values cb waits for
         mem_block                    args;          // the ring of large argument structs
@@ -458,7 +475,7 @@ struct q4m_ops_base::impl {
             check_cb(s.last);
             s.last = nil;
         }
-        s.piece    = k_piece_first;  // the GPU is idle: the next step's first piece starts it soon
+        s.piece    = piece_first;  // the GPU is idle: the next step's first piece starts it soon
         s.args_pos = 0;
         check_async();
     }
@@ -598,9 +615,10 @@ struct q4m_ops_base::impl {
             pl.s += cb.GPUEndTime - cb.GPUStartTime;
             ++pl.calls;
         }
-        if (s.cb != nil && ++s.n_open >= s.piece) {  // the GPU runs this piece while the host encodes the next
+        // a piece: the GPU runs it while the host encodes the next
+        if (piece_first != 0 && s.cb != nil && ++s.n_open >= s.piece) {
             commit_piece(s);
-            s.piece = std::min(s.piece * k_piece_grow, k_piece_max);
+            s.piece = std::max(piece_first, std::min(s.piece * k_piece_grow, k_piece_max));
         }
     }
 
@@ -733,7 +751,9 @@ q4m_ops_base::q4m_ops_base(const std::vector<int> & devices) : p_(new impl) {
         if (m.resident == nil) {
             ctx_fail("residency set: " + ns_err(err));
         }
+        m.piece_first = piece_first_env();
         for (auto & s : m.qs) {
+            s.piece = m.piece_first;
             s.q     = [m.dev newCommandQueue];
             s.ev    = [m.dev newSharedEvent];
             s.fence = [m.dev newFence];
