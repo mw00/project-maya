@@ -14,6 +14,7 @@
 #include "q4m_structs.h"
 
 #include <IOKit/IOKitLib.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -165,7 +166,14 @@ struct q4m_ops_base::impl {
     double   host_launch_s = 0.0, host_wait_s = 0.0;
     uint64_t n_commits = 0, n_drains = 0;
 
-    // allocations by GPU address and by CPU address (pinned memory is passed around by its CPU address)
+    // map_host on (MAYA_Q4M_NOCOPY unset or not 0)
+    bool map_on = [] {
+        const char * e = std::getenv("MAYA_Q4M_NOCOPY");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+
+    // allocations by GPU address and by CPU address (pinned memory is passed around by its CPU address); a buffer of
+    // map_host is kept by the GPU address map_host returned, with the bytes asked for (its own buffer is whole pages)
     std::map<uint64_t, mem_block> by_gpu;
     std::map<uint64_t, uint64_t>  cpu_to_gpu;
     bool                          resident_dirty = false;
@@ -875,6 +883,42 @@ void q4m_ops_base::release(int dev, void * p, q4_mem kind) {
         p_->resident_dirty = true;
         p_->by_gpu.erase(it);
         p_->commit_residency();
+    }
+}
+
+void * q4m_ops_base::map_host(int dev, const void * p, size_t n) {
+    if (dev != 0) {
+        ctx_fail("device " + std::to_string(dev) + ": a Mac has one GPU (device 0)");
+    }
+    if (!p_->map_on || p == nullptr || n == 0) {
+        return nullptr;
+    }
+    // the whole pages around the bytes: newBufferWithBytesNoCopy takes a page-aligned start and length, and the
+    // mapping holds those pages
+    const uintptr_t page = (uintptr_t) getpagesize();
+    const uintptr_t a    = (uintptr_t) p;
+    const uintptr_t base = a & ~(page - 1);
+    const uintptr_t end  = (a + n + page - 1) & ~(page - 1);
+    if (end - base > p_->di.max_alloc) {
+        return nullptr;
+    }
+    @autoreleasepool {
+        mem_block b;
+        b.buf = [p_->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(base)
+                                           length:(NSUInteger) (end - base)
+                                          options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                      deallocator:nil];
+        if (b.buf == nil) {
+            return nullptr;
+        }
+        b.gpu  = b.buf.gpuAddress + (uint64_t) (a - base);
+        b.cpu  = static_cast<uint8_t *>(b.buf.contents) + (a - base);
+        b.n    = n;
+        b.kind = q4_mem::device;
+        [p_->resident addAllocation:b.buf];
+        p_->resident_dirty = true;
+        p_->by_gpu.emplace(b.gpu, b);
+        return reinterpret_cast<void *>(b.gpu);
     }
 }
 

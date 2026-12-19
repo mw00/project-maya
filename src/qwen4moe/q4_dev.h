@@ -96,6 +96,16 @@ class q4_dev_ops {
     // nullptr: nothing. Work queued before the call that still uses p finishes first (CUDA and HIP free memory only
     // then; the SYCL context waits for every queue).
     virtual void   release(int dev, void * p, q4_mem kind)    = 0;
+    // Optional (unified memory): the device address of the host bytes [p, p + n), which the device then reads where
+    // they are, with no copy. The bytes lie inside one read-only file mapping of whole pages that stays mapped until
+    // the address is released; the device only reads them. release(dev, address, q4_mem::device) gives the address
+    // up and leaves the host memory to its owner. nullptr: not offered (the caller allocates and copies).
+    virtual void * map_host(int dev, const void * p, size_t n) {
+        (void) dev;
+        (void) p;
+        (void) n;
+        return nullptr;
+    }
 
     // ---- copies, any direction between device, pinned and mapped memory. A copy from or to pageable host memory
     // (any host address that alloc did not return) is synchronous: when it returns, the source may be reused and the

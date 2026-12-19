@@ -12,7 +12,11 @@
 //     never reads it directly (as on a discrete GPU);
 //   - alloc(host_pinned) returns the CPU address: host code writes step records and staging there and copies them;
 //   - alloc(host_mapped) is not offered (q4::error): the RAM tier needs one address for host and device, and on
-//     unified memory the device's memory is the host's already.
+//     unified memory the device's memory is the host's already;
+//   - map_host wraps the pages of a read-only file mapping (the GGUF's weights) in a buffer of their own
+//     (newBufferWithBytesNoCopy), resident like the others, and returns the GPU address of the first byte asked for:
+//     the weights are read where the file is mapped, with no second copy. MAYA_Q4M_NOCOPY=0 turns it off (the
+//     weights are then copied into device memory).
 // The context keeps every allocation by both addresses and translates them in copy and fill.
 //
 // Order. Every buffer is resident through one MTLResidencySet and untracked (no hazard tracking): the context orders
@@ -104,6 +108,7 @@ class q4m_ops_base : public q4_dev_ops {
 
     void * alloc(int dev, size_t bytes, q4_mem kind) override;
     void   release(int dev, void * p, q4_mem kind) override;
+    void * map_host(int dev, const void * p, size_t n) override;  // nullptr with MAYA_Q4M_NOCOPY=0
 
     void copy(const q4_launch & l, void * dst, const void * src, size_t n) override;
     void copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) override;  // throws: one GPU

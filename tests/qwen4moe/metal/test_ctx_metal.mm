@@ -3,16 +3,21 @@
 // test_ctx_metal.mm - the Metal device context (src/qwen4moe/metal/q4m_ctx.h; docs/qwen4moe/GPU_DESIGN.md 5.7): the
 // device's facts, memory of both kinds by its addresses, copies in every direction (pageable uploads through the
 // staging ring and around it, downloads, device to device, pinned), fills, the order of a queue across command
-// buffers, events between the two queues, the barriers inside a command buffer, refusals (host_mapped, a second
-// device, peers, graphs, a kernel the library lacks, too much group-local memory), and a kernel through launch.
-// Without a Metal GPU of family Apple7 on macOS 27 it skips (exit 77).
+// buffers, events between the two queues, the barriers inside a command buffer, a read-only file mapping read in place
+// (map_host), refusals (host_mapped, a second device, peers, graphs, a kernel the library lacks, too much group-local
+// memory), and a kernel through launch. Without a Metal GPU of family Apple7 on macOS 27 it skips (exit 77).
 
 #include "metal/q4m_args.h"
 #include "metal/q4m_ctx.h"
 
 #include "q4_gguf.h"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -204,6 +209,36 @@ int main() {
                                          std::to_string(war_b) + " in 10 rounds)");
         check(unnamed_ok && unnamed_b == 20, "barriers: a launch naming nothing, a barrier before and after (" +
                                                  std::to_string(unnamed_b) + " in 10 rounds)");
+    }
+
+    // map_host: a file mapped read-only, read by the device where it is (the weights' path), from an odd offset
+    {
+        const size_t fbytes = ((size_t) 1 << 20) + 777;  // whole pages and a tail
+        const auto   fsrc   = pattern(fbytes, 19);
+        const char * tmp    = std::getenv("TMPDIR");
+        std::string  path   = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/q4m_map_XXXXXX";
+        const int    fd     = mkstemp(path.data());
+        const bool   wrote  = fd >= 0 && write(fd, fsrc.data(), fbytes) == (ssize_t) fbytes;
+        void *       fm     = wrote ? mmap(nullptr, fbytes, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+        check(fm != MAP_FAILED, "map_host: a file mapped read-only");
+        if (fm != MAP_FAILED) {
+            const size_t   off = 4096 + 37, len = fbytes - off - 5;
+            const uint8_t * hp = static_cast<const uint8_t *>(fm) + off;
+            void *          dm = o.map_host(0, hp, len);
+            check(dm != nullptr && o.host_view(dm) == hp, "map_host: a GPU address for the bytes, the host's in view");
+            if (dm != nullptr) {
+                o.copy(lc, d0, dm, len);  // the device reads the mapping (a copy kernel)
+                std::vector<uint8_t> got(len, 0);
+                o.copy(lc, got.data(), d0, len);
+                check(std::memcmp(got.data(), fsrc.data() + off, len) == 0, "map_host: the device reads the file's bytes");
+                o.release(0, dm, q4_mem::device);
+            }
+            munmap(fm, fbytes);
+        }
+        if (fd >= 0) {
+            close(fd);
+            unlink(path.c_str());
+        }
     }
 
     // refusals

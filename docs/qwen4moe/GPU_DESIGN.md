@@ -417,7 +417,9 @@ One `q4g_ctx` (`q4g_ctx.cu`; SYCL: `q4s_ctx.cpp`) per device:
 
 `q4_dev_weights.cpp` turns `q4::model` into a plan: per tensor its device, its tier (6.2) and a descriptor; the upload
 copies the tensor's bytes from the mapped file unchanged (pinned staging chunks of 64 MiB, double-buffered on the copy
-queue). Merged tensors stay merged (`attn_qkv_gate`, `ffn_gate_up_exps`, `hc_down_inject`, `ssm_beta_alpha`); the
+queue). A device with `q4_dev_ops::map_host` (Metal: unified memory) reads those tensors in the mapped file instead: the
+upload hands it the file's ranges that hold them and copies nothing of them; converted and repacked tensors, FITQ and
+experts in per-expert slots are copied as before. Merged tensors stay merged (`attn_qkv_gate`, `ffn_gate_up_exps`, `hc_down_inject`, `ssm_beta_alpha`); the
 kernels take views of them exactly as the reference does (`view2d`, `q4_ref.cpp:105`, and its layer setup), so the
 split points are the reference's (for example `[gate | up]` rows of a merged expert, `q4_ref.cpp:1589`; `[beta |
 alpha]`, `q4_ref.cpp:1007`; `[down rows | inject rows]`, `q4_ref.cpp:771`).
@@ -1414,14 +1416,16 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   0 none), each ordered before the next by a fence that stands in for that barrier, so the GPU starts while the host
   encodes the rest; buffers shared, untracked and resident through one `MTLResidencySet`; `alloc(device)` returns the
   GPU address (what the structs hold), `alloc(host_pinned)` the CPU address, `host_mapped` is refused (unified memory:
-  device memory is RAM already). Copies and fills are kernels on the queue; pageable uploads go through a 16 MiB staging
-  ring. `graphs` is false (eager steps). A command buffer that waits for the other queue is committed once the host has
-  seen the values it waits for, so none waits for the other queue on the GPU: macOS's GPU watchdog fails a long such
-  wait (`kIOGPUCommandBufferCallbackErrorTimeout`; a wait for one command buffer of 6.7 s fails, of 3.5 s passes), and
-  the copy queue's PLE upload of a prompt step waits for the whole step before it (about 7 s at 512 tokens). A command
-  buffer that runs for seconds with no waiter passes (36 s measured). A failed command buffer sets its event value (a
-  piece, the value of the commit after it) from its completion handler, so later work and waits go on and the next check
-  throws its error.
+  device memory is RAM already). `map_host` wraps the pages of the mapped GGUF that hold the weights in buffers of their
+  own (`newBufferWithBytesNoCopy`, in the residency set), so the weights are read in the file's mapping and the start
+  copies none of them (3.3); `MAYA_Q4M_NOCOPY=0` copies them as on the other backends. Copies and fills are kernels on
+  the queue; pageable uploads go through a 16 MiB staging ring. `graphs` is false (eager steps). A command buffer that
+  waits for the other queue is committed once the host has seen the values it waits for, so none waits for the other
+  queue on the GPU: macOS's GPU watchdog fails a long such wait (`kIOGPUCommandBufferCallbackErrorTimeout`; a wait for
+  one command buffer of 6.7 s fails, of 3.5 s passes), and the copy queue's PLE upload of a prompt step waits for the
+  whole step before it (about 7 s at 512 tokens). A command buffer that runs for seconds with no waiter passes (36 s
+  measured). A failed command buffer sets its event value (a piece, the value of the commit after it) from its
+  completion handler, so later work and waits go on and the next check throws its error.
 - The launchers (`metal/q4m_launch.h`, `metal/q4m_backend.cpp`): plain C++ over `q4m_ops_base::launch`, with the
   grids, work-group sizes and group-local bytes of the CUDA launchers; they read the host side of the body headers
   through the emulation's definitions of the device names. FITQ and its 8-bit group-128 repack have no Metal kernels
