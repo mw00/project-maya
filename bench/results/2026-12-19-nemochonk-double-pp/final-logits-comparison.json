@@ -1,0 +1,72 @@
+{
+  "baseline_sha256": "8a7f2a39b65a44ee299f227804bd664a07e9716ef95abbd78334bcc5c292a0bc",
+  "candidate_sha256": "9155640ba691b410c61c41062b81613553988003e5f0e9e2bbf5033dedf78871",
+  "results": [
+    {
+      "fixture": "prompt-1000.ids",
+      "prefix": 128,
+      "baseline_top1": 1327,
+      "candidate_top1": 1327,
+      "kl_baseline_candidate": 0.0016787487691381157,
+      "kl_candidate_baseline": 0.0016657659119208405,
+      "total_variation": 0.021600031035969268,
+      "rms_logit_delta": 0.06380687875520401,
+      "finite": true
+    },
+    {
+      "fixture": "prompt-1000.ids",
+      "prefix": 513,
+      "baseline_top1": 159104,
+      "candidate_top1": 159104,
+      "kl_baseline_candidate": 0.0016481862962992484,
+      "kl_candidate_baseline": 0.0016276434609892214,
+      "total_variation": 0.02025093407683895,
+      "rms_logit_delta": 0.05546317247816827,
+      "finite": true
+    },
+    {
+      "fixture": "prompt-1000.ids",
+      "prefix": 1000,
+      "baseline_top1": 1312,
+      "candidate_top1": 1312,
+      "kl_baseline_candidate": 1.4343394899561632e-08,
+      "kl_candidate_baseline": 1.4001934038966172e-08,
+      "total_variation": 1.6097213352066567e-07,
+      "rms_logit_delta": 0.12890436617769216,
+      "finite": true
+    },
+    {
+      "fixture": "prompt-code-1000.ids",
+      "prefix": 128,
+      "baseline_top1": 7336,
+      "candidate_top1": 7336,
+      "kl_baseline_candidate": 0.003463161987144523,
+      "kl_candidate_baseline": 0.0035129498476069386,
+      "total_variation": 0.03263011693973745,
+      "rms_logit_delta": 0.0862659987566423,
+      "finite": true
+    },
+    {
+      "fixture": "prompt-code-1000.ids",
+      "prefix": 513,
+      "baseline_top1": 1041,
+      "candidate_top1": 1041,
+      "kl_baseline_candidate": 0.0006445133963544275,
+      "kl_candidate_baseline": 0.0006457392104592481,
+      "total_variation": 0.01545467533045221,
+      "rms_logit_delta": 0.10166723695604091,
+      "finite": true
+    },
+    {
+      "fixture": "prompt-code-1000.ids",
+      "prefix": 1000,
+      "baseline_top1": 129831,
+      "candidate_top1": 129831,
+      "kl_baseline_candidate": 0.00012617794736087884,
+      "kl_candidate_baseline": 0.00013405620040207877,
+      "total_variation": 0.0022635239424934703,
+      "rms_logit_delta": 0.14516945118718633,
+      "finite": true
+    }
+  ]
+}

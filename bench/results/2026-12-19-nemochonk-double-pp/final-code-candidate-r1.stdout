@@ -1,0 +1,295 @@
+INFO engine=0.1.0-dev+v1.2.30-8-g3fb7fee6 engine_kind=nemochonk arch=nemochonk context=32768 kv=f16 cpu_threads=12 backend=hip
+INFO experts=14336 expert_slots=5764 ram_slots=8572 vision=none spec=off mtp=0 lookup=0 logit_bias=1 starts=1 think_soft=1 logprobs=20 kv_cap=350.188 watchdog_s=1800 path=map eos=2
+VRAM dev=0 pci=0000:0e:00.0 integrated=0 total=25753026560 free=3439329280 weights=2496209020 kv=367198208 kv_ram=0 act=821292180 drafter=0 window=0 pool=17990320128 helper=0 tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=5764 ctx=32768 layers=0-40
+READY 32768 stop pause
+PP 999 1000 853.6 1170.3 0
+PP 1000 1000 877.6 1139.4 0
+T 129831
+T 2800
+T 1472
+T 6712
+T 29568
+T 44143
+T 1081
+T 6683
+STAT tok_s=54.63 ms_tok=18.305 vram_hit=0.7607 ram_fetch=58.625 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.210 kv_cap=350.188
+T 1073
+T 28186
+T 1010
+T 15851
+T 1266
+T 6712
+T 29568
+T 44143
+STAT tok_s=55.71 ms_tok=17.951 vram_hit=0.7165 ram_fetch=79.375 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.288 kv_cap=350.188
+T 1081
+T 209757
+T 1032
+T 2883
+T 1266
+T 1518
+T 51772
+T 154516
+STAT tok_s=57.42 ms_tok=17.416 vram_hit=0.7759 ram_fetch=62.750 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.366 kv_cap=350.188
+T 46947
+T 28573
+T 1338
+T 105217
+T 20400
+T 1041
+T 2267
+T 6163
+STAT tok_s=58.99 ms_tok=16.951 vram_hit=0.7982 ram_fetch=56.500 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.444 kv_cap=350.188
+T 42727
+T 86091
+T 8908
+T 1113
+T 2277
+T 1814
+T 1503
+T 1284
+STAT tok_s=60.31 ms_tok=16.582 vram_hit=0.8339 ram_fetch=46.500 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.522 kv_cap=350.188
+T 29568
+T 44143
+T 1081
+T 5507
+T 38718
+T 70171
+T 2630
+T 2471
+STAT tok_s=61.39 ms_tok=16.288 vram_hit=0.8612 ram_fetch=38.875 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.600 kv_cap=350.188
+T 1354
+T 1032
+T 1048
+T 1480
+T 1284
+T 29568
+T 44143
+T 1081
+STAT tok_s=61.79 ms_tok=16.185 vram_hit=0.8000 ram_fetch=56.000 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.678 kv_cap=350.188
+T 5507
+T 38718
+T 16295
+T 184254
+T 1050
+T 1354
+T 1032
+T 1049
+STAT tok_s=62.65 ms_tok=15.962 vram_hit=0.8603 ram_fetch=39.125 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.756 kv_cap=350.188
+T 1480
+T 1284
+T 29568
+T 44143
+T 1081
+T 5507
+T 38718
+T 16295
+STAT tok_s=63.12 ms_tok=15.842 vram_hit=0.8259 ram_fetch=48.750 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.835 kv_cap=350.188
+T 184254
+T 1050
+T 15466
+T 178641
+T 1354
+T 1032
+T 1050
+T 1480
+STAT tok_s=63.48 ms_tok=15.754 vram_hit=0.8156 ram_fetch=51.625 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.913 kv_cap=350.188
+T 1284
+T 29568
+T 44143
+T 1081
+T 5507
+T 38718
+T 16295
+T 1086
+STAT tok_s=63.96 ms_tok=15.635 vram_hit=0.8438 ram_fetch=43.750 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=70.991 kv_cap=350.188
+T 66562
+T 1078
+T 27409
+T 1354
+T 1032
+T 1051
+T 1480
+T 1284
+STAT tok_s=63.98 ms_tok=15.630 vram_hit=0.8071 ram_fetch=54.000 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.069 kv_cap=350.188
+T 29568
+T 44143
+T 1081
+T 5507
+T 38718
+T 16295
+T 1086
+T 66562
+STAT tok_s=64.14 ms_tok=15.592 vram_hit=0.8469 ram_fetch=42.875 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.147 kv_cap=350.188
+T 1078
+T 27409
+T 15466
+T 178641
+T 1354
+T 1032
+T 1052
+T 1480
+STAT tok_s=63.76 ms_tok=15.685 vram_hit=0.7915 ram_fetch=58.375 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.225 kv_cap=350.188
+T 1284
+T 29568
+T 44143
+T 1081
+T 5507
+T 38718
+T 16295
+T 184254
+STAT tok_s=63.85 ms_tok=15.662 vram_hit=0.8317 ram_fetch=47.125 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.303 kv_cap=350.188
+T 8824
+T 13720
+T 216420
+T 1354
+T 1032
+T 1053
+T 1480
+T 1284
+STAT tok_s=63.75 ms_tok=15.687 vram_hit=0.8299 ram_fetch=47.625 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.381 kv_cap=350.188
+T 29568
+T 44143
+T 1081
+T 5507
+T 38718
+T 66967
+T 1354
+T 1032
+STAT tok_s=63.83 ms_tok=15.666 vram_hit=0.8308 ram_fetch=47.375 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.460 kv_cap=350.188
+T 1054
+T 1010
+T 63154
+T 51772
+T 4556
+T 134688
+T 2663
+T 5687
+STAT tok_s=63.44 ms_tok=15.762 vram_hit=0.7562 ram_fetch=68.250 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.538 kv_cap=350.188
+T 2267
+T 6163
+T 4511
+T 86091
+T 8908
+T 1113
+T 2277
+T 1814
+STAT tok_s=63.59 ms_tok=15.725 vram_hit=0.8384 ram_fetch=45.250 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.616 kv_cap=350.188
+T 3153
+T 10000
+T 1503
+T 1284
+T 2870
+T 9401
+T 2620
+T 8908
+STAT tok_s=63.62 ms_tok=15.717 vram_hit=0.8067 ram_fetch=54.125 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.694 kv_cap=350.188
+T 1113
+T 1051
+T 2484
+T 7181
+T 3288
+T 86091
+T 8908
+T 1113
+STAT tok_s=63.89 ms_tok=15.651 vram_hit=0.8674 ram_fetch=37.125 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.772 kv_cap=350.188
+T 1051
+T 2484
+T 2277
+T 1549
+T 1119
+T 1044
+T 2227
+T 2105
+STAT tok_s=64.07 ms_tok=15.607 vram_hit=0.8406 ram_fetch=44.625 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.850 kv_cap=350.188
+T 1056
+T 2277
+T 1549
+T 1852
+T 1044
+T 2105
+T 2622
+T 2277
+STAT tok_s=63.93 ms_tok=15.642 vram_hit=0.7464 ram_fetch=71.000 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=71.928 kv_cap=350.188
+T 1549
+T 1808
+T 1044
+T 2105
+T 1309
+T 1462
+T 1284
+T 2870
+STAT tok_s=63.79 ms_tok=15.678 vram_hit=0.7540 ram_fetch=68.875 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.006 kv_cap=350.188
+T 9401
+T 2620
+T 8908
+T 1113
+T 1051
+T 1095
+T 8982
+T 1115
+STAT tok_s=63.99 ms_tok=15.628 vram_hit=0.8607 ram_fetch=39.000 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.085 kv_cap=350.188
+T 7181
+T 3288
+T 86091
+T 8908
+T 1113
+T 1051
+T 1095
+T 8982
+STAT tok_s=64.25 ms_tok=15.564 vram_hit=0.8817 ram_fetch=33.125 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.163 kv_cap=350.188
+T 1115
+T 2277
+T 1549
+T 1119
+T 1044
+T 2227
+T 2105
+T 1056
+STAT tok_s=64.29 ms_tok=15.555 vram_hit=0.8018 ram_fetch=55.500 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.241 kv_cap=350.188
+T 2277
+T 1549
+T 1852
+T 1044
+T 2105
+T 2622
+T 2277
+T 1549
+STAT tok_s=64.25 ms_tok=15.565 vram_hit=0.7647 ram_fetch=65.875 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.319 kv_cap=350.188
+T 1808
+T 1044
+T 2105
+T 1309
+T 1462
+T 1284
+T 2870
+T 9401
+STAT tok_s=64.23 ms_tok=15.569 vram_hit=0.7723 ram_fetch=63.750 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.397 kv_cap=350.188
+T 2620
+T 8908
+T 1113
+T 1050
+T 2484
+T 7181
+T 3288
+T 86091
+STAT tok_s=64.42 ms_tok=15.523 vram_hit=0.8558 ram_fetch=40.375 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.475 kv_cap=350.188
+T 8908
+T 1113
+T 1050
+T 2484
+T 2277
+T 1549
+T 1119
+T 1044
+STAT tok_s=64.60 ms_tok=15.480 vram_hit=0.8527 ram_fetch=41.250 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.553 kv_cap=350.188
+T 2227
+T 2105
+T 1056
+T 2277
+T 1549
+T 1852
+T 1044
+T 2105
+STAT tok_s=64.62 ms_tok=15.476 vram_hit=0.7786 ram_fetch=62.000 disk=0.000 promo=0.000 vram_used=5764 ram_used=8572 vram_gb=16.75 ram_gb=24.92 disk_gb=0.00 kv_used=72.631 kv_cap=350.188
+DONE 256 1000 877.7 3961.9 length 0 0 0 270677 351400

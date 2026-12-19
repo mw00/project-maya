@@ -1,0 +1,118 @@
+{
+  "baseline_commit": "3fb7fee60c36d8ca794bb46e4c835a0b53f9fc39",
+  "target_pp": 650,
+  "fixtures": {
+    "prose": {
+      "baseline": {
+        "runs": 3,
+        "files": [
+          "final-prose-baseline-r1.json",
+          "final-prose-baseline-r2.json",
+          "final-prose-baseline-r3.json"
+        ],
+        "pp": {
+          "median": 343.4537711224069,
+          "min": 299.1683120923832,
+          "max": 401.3324236465064,
+          "values": [
+            299.1683120923832,
+            343.4537711224069,
+            401.3324236465064
+          ]
+        },
+        "tg": {
+          "median": 26.876076092890436,
+          "min": 24.36656450476861,
+          "max": 26.98543208314886,
+          "values": [
+            24.36656450476861,
+            26.98543208314886,
+            26.876076092890436
+          ]
+        }
+      },
+      "candidate": {
+        "runs": 3,
+        "files": [
+          "final-prose-candidate-r1.json",
+          "final-prose-candidate-r2.json",
+          "final-prose-candidate-r3.json"
+        ],
+        "pp": {
+          "median": 1081.081081081081,
+          "min": 1012.5556905629809,
+          "max": 1134.1726210729273,
+          "values": [
+            1012.5556905629809,
+            1081.081081081081,
+            1134.1726210729273
+          ]
+        },
+        "tg": {
+          "median": 36.09751970557961,
+          "min": 31.163266299849056,
+          "max": 36.33524945000355,
+          "values": [
+            31.163266299849056,
+            36.33524945000355,
+            36.09751970557961
+          ]
+        }
+      },
+      "pp_speedup": 3.1476756756756754,
+      "tg_speedup": 1.3431097449202614,
+      "target_pp_all_runs": true,
+      "candidate_pp_min_over_baseline_max": 2.5229850141757795
+    },
+    "code": {
+      "baseline": {
+        "runs": 1,
+        "files": [
+          "final-code-baseline-r1.json"
+        ],
+        "pp": {
+          "median": 345.6977909911156,
+          "min": 345.6977909911156,
+          "max": 345.6977909911156,
+          "values": [
+            345.6977909911156
+          ]
+        },
+        "tg": {
+          "median": 53.43352118555625,
+          "min": 53.43352118555625,
+          "max": 53.43352118555625,
+          "values": [
+            53.43352118555625
+          ]
+        }
+      },
+      "candidate": {
+        "runs": 1,
+        "files": [
+          "final-code-candidate-r1.json"
+        ],
+        "pp": {
+          "median": 1139.3414606357526,
+          "min": 1139.3414606357526,
+          "max": 1139.3414606357526,
+          "values": [
+            1139.3414606357526
+          ]
+        },
+        "tg": {
+          "median": 64.61546227819986,
+          "min": 64.61546227819986,
+          "max": 64.61546227819986,
+          "values": [
+            64.61546227819986
+          ]
+        }
+      },
+      "pp_speedup": 3.295773043181041,
+      "tg_speedup": 1.2092682803705292,
+      "target_pp_all_runs": true,
+      "candidate_pp_min_over_baseline_max": 3.295773043181041
+    }
+  }
+}
