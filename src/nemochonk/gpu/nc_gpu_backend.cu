@@ -25861,7 +25861,7 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
-        if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
+        if (mixed_helper_ && !profile_path_.empty() && mixed_lookups_ > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
                    env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
@@ -27349,6 +27349,100 @@ class cuda_backend final : public backend {
     int         profile_save_s_ = 0;   // MAYA_NC_PROFILE_SAVE_S: 0 = only at a clean exit
     std::chrono::steady_clock::time_point profile_saved_at_{};
     uint64_t profile_saved_lookups_ = 0;
+    uint64_t mixed_lookups_ = 0, mixed_hits_ = 0;   // routed ids the mixed layout tallied / of them on a lead card
+
+    // MAYA_NC_ROUND_STATS=N (opt-in, a diagnostic): where a decode round's wall time goes in the pipeline / mixed
+    // layout. While on, a stream sync closes every phase of every block of a round of at most 8 rows - a round is
+    // slower than without it and a lead card no longer overlaps its own phases (the helper still runs beside them) -
+    // and every N rounds one stderr line gives the mean milliseconds a round per phase and where the routed ids were.
+    enum { RS_OUT, RS_EMBED, RS_READ, RS_ROUTE, RS_SSD, RS_GDP, RS_SPARSE, RS_DENSE, RS_SHEXP, RS_LEAD_EXP, RS_HELPER,
+           RS_LATENT_UP, RS_WRITE, RS_HOP, RS_HEAD, RS_MTP, RS_TALLY, RS_N };
+    int      rs_every_ = 0;
+    bool     rs_on_ = false;       // this round is timed
+    int      rs_ctx_ = RS_OUT;     // the phase the time before a drafter forward belongs to
+    uint64_t rs_rounds_ = 0, rs_rows_ = 0, rs_mtp_calls_ = 0, rs_mtp_rows_ = 0;
+    uint64_t rs_ids_[4] = {};      // routed ids of the timed rounds: lead VRAM, helper VRAM, RAM, SSD
+    uint64_t rs_ssd0_ = 0, rs_ssd_hit0_ = 0;
+    double   rs_us_[RS_N] = {};
+    std::chrono::steady_clock::time_point rs_t_{};
+    void rs_add(int ph) {
+        const auto now = std::chrono::steady_clock::now();
+        rs_us_[ph] += std::chrono::duration<double, std::micro>(now - rs_t_).count();
+        rs_t_ = now;
+    }
+    void rs_tick(int ph, cudaStream_t st) {
+        if (!rs_on_) { return; }
+        NCCK(cudaStreamSynchronize(st));
+        rs_add(ph);
+    }
+    void rs_begin(int T, bool plain) {
+        rs_on_ = rs_every_ > 0 && plain && T <= 8;
+        if (!rs_on_) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        // (the time since the last round ended: the sampler and the server; a longer gap is a prompt or idle time)
+        if (rs_rounds_ > 0 && now - rs_t_ < std::chrono::milliseconds(250)) { rs_add(RS_OUT); } else { rs_t_ = now; }
+        rs_ctx_ = RS_HEAD;
+    }
+    void rs_end(int T) {
+        if (!rs_on_) { return; }
+        rs_add(RS_TALLY);
+        rs_on_ = false;
+        rs_ctx_ = RS_OUT;
+        ++rs_rounds_;
+        rs_rows_ += (uint64_t) T;
+        if (rs_rounds_ < (uint64_t) rs_every_) { return; }
+        static const char * const names[RS_N] = {"out", "embed", "read", "route", "ssd", "gdp", "sparse", "dense", "shexp",
+                                                 "lead-exp", "helper", "latent-up", "write", "hop", "head", "mtp", "tally"};
+        double tot = 0.0;
+        for (double v : rs_us_) { tot += v; }
+        const double n = (double) rs_rounds_;
+        std::string line;
+        char buf[96];
+        for (int i = 0; i < RS_N; ++i) {
+            std::snprintf(buf, sizeof(buf), "%s%s %.2f", i ? " | " : "", names[i], rs_us_[i] / n / 1000.0);
+            line += buf;
+        }
+        const uint64_t ids = rs_ids_[0] + rs_ids_[1] + rs_ids_[2] + rs_ids_[3];
+        const double idn = ids ? (double) ids : 1.0;
+        std::fprintf(stderr,
+                     "maya-nemochonk: round stats: %llu rounds, %.2f rows a round, %.2f ms a round (timed: slower than "
+                     "untimed): %s; drafter %.2f calls / %.2f rows a round; routed ids a round %.1f: lead %.1f %% helper "
+                     "%.1f %% ram %.1f %% ssd %.1f %%; ssd ring lookups %.2f / misses %.2f a round\n",
+                     (unsigned long long) rs_rounds_, (double) rs_rows_ / n, tot / n / 1000.0, line.c_str(),
+                     (double) rs_mtp_calls_ / n, (double) rs_mtp_rows_ / n, (double) ids / n,
+                     100.0 * (double) rs_ids_[0] / idn, 100.0 * (double) rs_ids_[1] / idn,
+                     100.0 * (double) rs_ids_[2] / idn, 100.0 * (double) rs_ids_[3] / idn,
+                     (double) (ssd_lookups_ - rs_ssd0_) / n,
+                     (double) ((ssd_lookups_ - rs_ssd0_) - (ssd_hits_ - rs_ssd_hit0_)) / n);
+        rs_rounds_ = rs_rows_ = rs_mtp_calls_ = rs_mtp_rows_ = 0;
+        for (double & v : rs_us_) { v = 0.0; }
+        for (uint64_t & v : rs_ids_) { v = 0; }
+        rs_ssd0_ = ssd_lookups_;
+        rs_ssd_hit0_ = ssd_hits_;
+        rs_t_ = std::chrono::steady_clock::now();
+    }
+    // a drafter forward: the time before it goes to the phase it interrupts, its own to RS_MTP
+    struct RsMtp {
+        cuda_backend & b;
+        bool on, was_on;
+        RsMtp(cuda_backend & b_, int T) : b(b_), on(b_.rs_every_ > 0 && T <= 8 && b_.rs_rounds_ + (b_.rs_on_ ? 1u : 0u) > 0),
+                                          was_on(b_.rs_on_) {
+            b.rs_on_ = false;   // (its blocks may be captured into a graph: no phase syncs inside)
+            if (!on) { return; }
+            if (std::chrono::steady_clock::now() - b.rs_t_ < std::chrono::milliseconds(250)) { b.rs_add(b.rs_ctx_); }
+            else { b.rs_t_ = std::chrono::steady_clock::now(); }
+            ++b.rs_mtp_calls_;
+            b.rs_mtp_rows_ += (uint64_t) T;
+        }
+        ~RsMtp() {
+            if (on) {
+                cudaSetDevice(b.devs_[0].runtime);
+                cudaStreamSynchronize(b.devs_[0].stream);
+                b.rs_add(RS_MTP);
+            }
+            b.rs_on_ = was_on;
+        }
+    };
     std::vector<std::vector<uint64_t>> loaded_profile_hits_;
     struct HelperExchSlot {
         uint32_t * h_req = nullptr;  // packed [T*L floats | T*k int32 | T*k floats]
@@ -27414,13 +27508,14 @@ class cuda_backend final : public backend {
         const auto now = std::chrono::steady_clock::now();
         if (now - profile_saved_at_ < std::chrono::seconds(profile_save_s_)) { return; }
         profile_saved_at_ = now;
-        if (counters_.expert_lookups == profile_saved_lookups_) { return; }   // nothing routed since the last save
-        profile_saved_lookups_ = counters_.expert_lookups;
+        if (mixed_lookups_ == profile_saved_lookups_) { return; }   // nothing routed since the last save
+        profile_saved_lookups_ = mixed_lookups_;
         save_expert_profile();
     }
 
     void init_profile_path() {
         if (const char * ps = std::getenv("MAYA_NC_PROFILE_SAVE_S")) { profile_save_s_ = std::atoi(ps); }
+        if (const char * rs = std::getenv("MAYA_NC_ROUND_STATS")) { rs_every_ = std::max(0, std::atoi(rs)); }
         profile_saved_at_ = std::chrono::steady_clock::now();
         profile_path_ = nc_resolve_profile_path(std::getenv("MAYA_NC_PROFILE"),
                                                 m_.files().empty() ? std::string() : m_.files()[0]);
@@ -27663,9 +27758,14 @@ class cuda_backend final : public backend {
                 if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
                 ++l.mixed_exp_hits[(size_t) eid];
                 l.exp_score[(size_t) eid] += 1.0f;
-                ++counters_.expert_lookups;
+                ++mixed_lookups_;
                 if (l.exp_loc[(size_t) eid] == 0) {
-                    ++counters_.expert_hits;
+                    ++mixed_hits_;
+                }
+                if (rs_on_) {
+                    const uint8_t loc = l.exp_loc[(size_t) eid];
+                    const uint8_t tr = (size_t) eid < l.exp_tier.size() ? l.exp_tier[(size_t) eid] : (uint8_t) 2;
+                    ++rs_ids_[loc == 0 ? 0 : loc == 1 ? 1 : tr == 1 ? 2 : 3];
                 }
             }
         };
@@ -31338,7 +31438,9 @@ class cuda_backend final : public backend {
                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
         }
         NCCK(cudaGetLastError());
+        rs_tick(RS_ROUTE, st);
         stage_ssd_experts_if_needed(l, w, T, st);
+        rs_tick(RS_SSD, st);
         if (!fused_rl) {
             const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_) ||
                                   (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
@@ -31473,6 +31575,7 @@ class cuda_backend final : public backend {
 
         // 1. Run shared expert on Lead (still overlapping Helper)
         launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
+        rs_tick(RS_SHEXP, st);
 
         // 2. Run Lead's hot routed experts on Lead (still overlapping Helper; skipped on small-T when Helper runs all k)
         const bool mtp_split = use_flag_sync && layer_can_mtp_split(l, T);
@@ -31485,6 +31588,7 @@ class cuda_backend final : public backend {
                                     w, w.latent, w.router_ids, w.router_wts,
                                     mtp_split ? w.buf_a : w.routed, T, st, (int) l.n_lead_exp,
                                     nullptr, nullptr, nullptr, /*skip_reduce=*/mtp_split);
+            rs_tick(RS_LEAD_EXP, st);
         }
 
         // 3. Join Helper partial latent routed sum
@@ -31540,13 +31644,16 @@ class cuda_backend final : public backend {
             } else {
                 NCCK(cudaMemcpyAsync(w.routed, ex.h_out, lat_bytes, cudaMemcpyHostToDevice, st));
             }
+            rs_tick(RS_HELPER, st);
 
             // 4. Routed RMSNorm + latent_up + combine with shared expert (or leave split for fused wide_write_add2)
             launch_rmsnorm_bf16_gemm(w, routed_in, l.ffn_routed_norm, w.routed_norm,
                                      l.ffn_latent_up, w.routed_out, (int) L_, (int) E_, T, st);
         } else {
+            rs_tick(RS_HELPER, st);
             launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
         }
+        rs_tick(RS_LATENT_UP, st);
         if (combine_add) {
             add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
             NCCK(cudaGetLastError());
@@ -35841,6 +35948,7 @@ class cuda_backend final : public backend {
                 w.streams, l.hc_attn_read, l.attn_norm, w.x,
                 l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, (int) E_, (int) S_, rms_eps_, bf16_0, bf16_1);
             NCCK(cudaGetLastError());
+            rs_tick(RS_READ, st);
             if (l.has_helper && mixed_overlap_) {
                 helper_slot = exch_slot_;
                 exch_slot_ ^= 1;
@@ -35862,6 +35970,7 @@ class cuda_backend final : public backend {
             if (l.ffn == ffn_kind::moe) {
                 launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, T, st,
                                  early_sc && (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+                rs_tick(RS_READ, st);
                 if (l.has_helper && mixed_overlap_) {
                     helper_slot = exch_slot_;
                     exch_slot_ ^= 1;
@@ -35879,8 +35988,9 @@ class cuda_backend final : public backend {
                 }
             }
         }
-        if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); }
-        else { run_sparse(l, seq, w, pos0, T, st, use_sel, use_d_pos0); }
+        rs_tick(l.ffn == ffn_kind::moe ? RS_ROUTE : RS_READ, st);
+        if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); rs_tick(RS_GDP, st); }
+        else { run_sparse(l, seq, w, pos0, T, st, use_sel, use_d_pos0); rs_tick(RS_SPARSE, st); }
         if (cap_writes) {
             capture_gpu_row(l.di, w.mixer, T, st);
         } else if (layer_ablate) {
@@ -35922,8 +36032,10 @@ class cuda_backend final : public backend {
                 }
                 launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, T, st, ffn_bf16);
             }
+            rs_tick(RS_WRITE, st);
             if (l.ffn == ffn_kind::dense) {
                 launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, (int) l.ffn_width, T, st);
+                rs_tick(RS_DENSE, st);
             } else if (helper_slot >= 0) {
                 const bool fuse_ww = ((E_ & 3) == 0) && !layer_ablate && !cap_writes;
                 finish_helper_moe(l, w, T, helper_slot, st, !fuse_ww, use_flag_sync);
@@ -36000,6 +36112,7 @@ class cuda_backend final : public backend {
         Workspace & w = d.ws;
         const cudaStream_t st0 = mixed_helper_ ? d.stream : 0;
         cudaSetDevice(d.runtime);
+        RsMtp rs_scope(*this, T);
         if (embd) {
             NCCK(cudaMemcpyAsync(w.x, embd, (size_t) T * (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice, st0));
         } else if (T > 1 && !mtp_token_embd_on_host_) {
@@ -36202,6 +36315,7 @@ class cuda_backend final : public backend {
         const int64_t pos0 = st.mtp_kv.n;
         const cudaStream_t st0 = mtp_stream0();
         cudaSetDevice(d.runtime);
+        RsMtp rs_scope(*this, T);
 
         const int mg_env = env_flag("MAYA_NC_MTP_GRAPH");
         const int g_env  = env_flag("MAYA_NC_GRAPH");
@@ -39354,6 +39468,8 @@ class cuda_backend final : public backend {
             flush_mtp_pipe(st);
         }
         maybe_switch_kv_auto(st, T);
+        // (the round timer syncs streams: only where the blocks are launched one by one, never inside a graph capture)
+        rs_begin(T, !ablate && !use_pipe_graph && !use_mixed_graph && !use_layer_graph);
         if (use_pipe_graph || use_layer_graph) {
             // Drain any asynchronous legacy stream-0 work (prefill, MTP catch-up, restore) before non-blocking graph launch.
             for (size_t di = 0; di < devs_.size(); ++di) {
@@ -40155,6 +40271,10 @@ class cuda_backend final : public backend {
                 for (auto & kv : st.kv) { kv.n = pos0 + T; }
                 }
             } else {
+                if (rs_on_) {
+                    cudaSetDevice(devs_[(size_t) cur_di].runtime);
+                    rs_tick(RS_EMBED, mixed_helper_ ? devs_[(size_t) cur_di].stream : 0);
+                }
                 for (uint32_t il = 0; il < n_layer_; ++il) {
                     LayerGpu & l = layers_[il];
                     if (l.di != cur_di) {
@@ -40166,10 +40286,12 @@ class cuda_backend final : public backend {
                         const cudaStream_t new_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
                         cudaSetDevice(devs_[(size_t) cur_di].runtime);
                         NCCK(cudaMemcpyAsync(devs_[(size_t) cur_di].ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, new_st));
+                        rs_tick(RS_HOP, new_st);
                     }
                     const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
                     run_layer(l, st, devs_[(size_t) cur_di].ws, pos0, T, save_vw, cur_st, false, false,
                               use_ungraphed_flag, false, il, do_ablate, capturing, cap_mode);
+                    rs_tick(RS_WRITE, cur_st);
                 }
             }
             st.len = pos0 + T;
@@ -40331,15 +40453,18 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[(size_t) cur_di].runtime);
             NCCK(cudaStreamSynchronize(cur_st));
         }
+        if (rs_on_) { rs_add(RS_HEAD); }
         if (mixed_helper_) {
             process_expert_hits_and_rebalance(T);
         }
         maybe_promote_experts(T);
+        rs_end(T);
     }
 
     void sync_exp_stats() {
-        uint64_t hits = host_vram_hits_;
-        uint64_t lookups = host_vram_lookups_;
+        // (the mixed layout tallies its routed ids on the host: counted here, or every sync would drop them)
+        uint64_t hits = host_vram_hits_ + mixed_hits_;
+        uint64_t lookups = host_vram_lookups_ + mixed_lookups_;
         uint64_t ram_h = host_ram_hits_, ssd_h = host_ssd_hits_;
         if (any_offload_) {
             for (DevCtx & d : devs_) {

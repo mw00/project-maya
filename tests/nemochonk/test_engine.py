@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import gc
 import pathlib
+import shlex
 import struct
 import subprocess
 import sys
@@ -30,7 +31,7 @@ def run_serve_gen(engine: str, gguf: pathlib.Path, backend: str, mtp_arg: pathli
     cmd = [engine, "--serve", "--model", str(gguf), "--backend", backend, "--kv", "f32",
            "--max-context", "64", "--drafting", drafting, "--spec-min-p", "0"]
     if backend in ("cuda", "hip", "sycl"):
-        cmd += ["--gpus", "0"]
+        cmd += GPU_ARGS
     if mtp_arg is not None:
         cmd += ["--mtp", str(mtp_arg)]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -61,11 +62,17 @@ def run_serve_gen(engine: str, gguf: pathlib.Path, backend: str, mtp_arg: pathli
     return toks, dp_line
 
 
+GPU_ARGS = ["--gpus", "0"]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", default=str(ROOT / "build" / "maya-nemochonk"))
     ap.add_argument("--mtp-test", default=str(pathlib.Path(ROOT / "build" / "nc_test_mtp")))
+    ap.add_argument("--gpu-args", default="--gpus 0",
+                    help="the GPU placement the engine runs with (default '--gpus 0'), e.g. '--gpus 0,1,2 --expert-cache 0'")
     a = ap.parse_args()
+    GPU_ARGS[:] = shlex.split(a.gpu_args)
     with tempfile.TemporaryDirectory(prefix="nc-test-", ignore_cleanup_errors=True) as td:
         d = pathlib.Path(td)
         gguf, ckpt = d / "tiny.gguf", d / "ckpt"
@@ -79,7 +86,7 @@ def main() -> int:
             cmd = [a.engine, "--model", str(gguf), "--ids", "1,2,3,4,5", "-n", "0", "--kv", "f32",
                    "--dump-logits", str(out), "--max-context", "64"]
             if backend in ("cuda", "hip", "sycl"):
-                cmd += ["--backend", backend, "--gpus", "0"]
+                cmd += ["--backend", backend] + GPU_ARGS
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             b = out.read_bytes()
             nv, _ = struct.unpack("<II", b[:8])

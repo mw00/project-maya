@@ -22,9 +22,11 @@ import os
 import pathlib
 import shlex
 import struct
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -148,6 +150,56 @@ def engine_generate(engine: str, gguf: pathlib.Path, backend: str, ids: list[int
     raise EngineFailed("engine printed no ids line:\n" + out[-2000:])
 
 
+def serve_profile(engine: str, gguf: pathlib.Path, backend: str, gpu_args: list[str], env: dict,
+                  prof: pathlib.Path) -> str:
+    """The expert profile a server writes while it serves (MAYA_NC_PROFILE_SAVE_S): two requests more than the
+    interval apart, then SIGTERM - which ends the engine without its destructor, as a service manager's stop does.
+    Returns '' when the file is there with counts in it, else what is wrong."""
+    e = dict(os.environ)
+    e.update(env)
+    e.update({"MAYA_NC_PROFILE": str(prof), "MAYA_NC_PROFILE_SAVE_S": "1"})
+    cmd = [engine, "--serve", "--model", str(gguf), "--backend", backend] + gpu_args + [
+        "--kv", "f32", "--max-context", "128", "--drafting", "off"]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+    assert p.stdin is not None and p.stdout is not None
+
+    def until(prefix: str) -> bool:
+        while True:
+            line = p.stdout.readline()
+            if not line:
+                return False
+            if line.startswith(prefix):
+                return True
+
+    try:
+        if not until("READY "):
+            return "the server did not come up: " + (p.stderr.read() if p.stderr else "")[-1500:]
+        for i in range(2):
+            p.stdin.write("GEN 8 temperature=0 1,2,3,4,5\n")
+            p.stdin.flush()
+            if not until("DONE "):
+                return "no DONE for request %d" % (i + 1)
+            time.sleep(1.3)
+        p.stdin.write("GEN 2 temperature=0 1,2,3,4,5,6\n")     # (a request after the interval: the engine saves)
+        p.stdin.flush()
+        if not until("DONE "):
+            return "no DONE for the last request"
+    finally:
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    if not prof.is_file():
+        return "no profile file"
+    b = prof.read_bytes()
+    if b[:8] != b"NCEPROF1" or len(b) < 20:
+        return "not a profile (%d bytes)" % len(b)
+    counts = np.frombuffer(b[20:20 + (len(b) - 20) // 8 * 8], dtype="<u8")
+    return "" if int(counts.sum()) > 0 else "a profile with no counts (%d bytes)" % len(b)
+
+
 def parse_placement(text: str) -> tuple[str, list[str], dict]:
     """LABEL=[NAME=VALUE ...] [engine arguments]: a GPU placement to test - leading NAME=VALUE words are environment
     variables, the rest replaces the default '--gpus 0'."""
@@ -166,6 +218,9 @@ def main() -> int:
     ap.add_argument("--placement", action="append", default=[], metavar="LABEL=ARGS",
                     help="a GPU placement to test instead of '--gpus 0' (repeatable), e.g. "
                          "'mixed=--gpus 0,1,2 --expert-cache 0'; leading NAME=VALUE words are environment variables")
+    ap.add_argument("--profile-check", action="append", default=[], metavar="LABEL",
+                    help="on this placement (a lead + helper layout) also check that a server writes its expert "
+                         "profile while serving (repeatable)")
     a = ap.parse_args()
     placements = [parse_placement(t) for t in a.placement] or [("gpu0", ["--gpus", "0"], {})]
     with tempfile.TemporaryDirectory(prefix="nc-exl3-", ignore_cleanup_errors=True) as td:
@@ -217,6 +272,10 @@ def main() -> int:
                         print("%s greedy: %d of %d tokens as the cpu's" % (name, same_n, len(cpu_gen)))
                         good = good and same_n >= 1
                     good = good and len(gen) >= 12
+                    if backend != "cpu" and label in a.profile_check:
+                        why = serve_profile(a.engine, g32, backend, gpu_args, env, d / ("profile-%s.nc_eprof" % label))
+                        print("%s profile written while serving: %s" % (name, "yes" if not why else "NO - " + why))
+                        good = good and not why
                 except EngineFailed as e:      # (a placement that fails does not hide the others' results)
                     print("%s: %s" % (name, e))
                     good = False
