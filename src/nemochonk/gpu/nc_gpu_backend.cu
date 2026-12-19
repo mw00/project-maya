@@ -15999,6 +15999,7 @@ struct LayerGpu {
     bool has_host_stage = false;
     bool cpu_in_place = false;
     nc::PrefillStageCost prefill_stage_cost{};
+    bool ram_pinned = false;   // the RAM arena is page-locked: staging copies DMA straight from it
 
     // Mixed-GPU helper expert split (non-null when part of this MoE layer runs on helper_di_)
     const uint8_t ** helper_up_table_d = nullptr;
@@ -18364,6 +18365,27 @@ class cuda_backend final : public backend {
                                         host_plain_allocs_.push_back(l.up_ram_parts[X]);
                                         host_plain_allocs_.push_back(l.dn_ram_parts[X]);
                                     }
+#if defined(MAYA_USE_HIP)
+                                    // Page-lock the arena (opt-in, MAYA_NC_PIN_RAM=1) so the prompt's expert staging
+                                    // copies DMA straight from it instead of through a bounce buffer.
+                                    if (env_flag("MAYA_NC_PIN_RAM") == 1) {
+                                        bool pin_ok = true;
+                                        for (int X = 0; X < nh && pin_ok; ++X) {
+                                            void * ps[2] = {l.up_ram_parts[X], l.dn_ram_parts[X]};
+                                            const size_t bs[2] = {(size_t) n_ram * (size_t) up_ps, (size_t) n_ram * (size_t) dn_ps};
+                                            for (int q = 0; q < 2; ++q) {
+                                                if (cudaHostRegister(ps[q], bs[q], cudaHostRegisterPortable) == cudaSuccess) {
+                                                    host_registered_.push_back(ps[q]);
+                                                } else {
+                                                    (void) cudaGetLastError();
+                                                    pin_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        l.ram_pinned = pin_ok;
+                                    }
+#endif
                                     l.ram_n_parts    = nh;
                                     l.up_part_stride = up_ps;
                                     l.dn_part_stride = dn_ps;
@@ -21615,6 +21637,8 @@ class cuda_backend final : public backend {
         }
         plain_ram_allocs_.clear();
 #endif
+        for (void * pp : host_registered_) { (void) cudaHostUnregister(pp); }
+        host_registered_.clear();
         for (void * pp : host_plain_allocs_) {
 #ifdef _WIN32
             if (pp) { _aligned_free(pp); }
@@ -23302,6 +23326,7 @@ class cuda_backend final : public backend {
     std::vector<const uint8_t *> moe_c_up_ptrs_[nc::kMaxNumaPools];
     std::vector<const uint8_t *> moe_c_dn_ptrs_[nc::kMaxNumaPools];
     std::vector<void *> host_plain_allocs_;
+    std::vector<void *> host_registered_;
     int32_t * h_moe_ids_ = nullptr;
     float *   h_moe_wts_ = nullptr;
     float *   h_moe_lat_ = nullptr;
@@ -27276,7 +27301,10 @@ class cuda_backend final : public backend {
                                     (size_t) l.dn_part_stride);
                     }
                 };
-                if (parallel_copy && bc >= 2 && !moe_cpu_pool_ptrs_.empty() && moe_cpu_pool_ptrs_[0] != nullptr) {
+                static const bool pin_direct = env_flag("MAYA_NC_PIN_DIRECT") != 0;
+                const bool direct = pin_direct && l.ram_pinned && nh == 1;
+                if (direct) {
+                } else if (parallel_copy && bc >= 2 && !moe_cpu_pool_ptrs_.empty() && moe_cpu_pool_ptrs_[0] != nullptr) {
                     moe_cpu_pool_ptrs_[0]->parallel_for((int64_t) bc, [&](int64_t i0, int64_t i1) {
                         for (int64_t i = i0; i < i1; ++i) { copy_one((int) i); }
                     }, 1);
@@ -27292,10 +27320,22 @@ class cuda_backend final : public backend {
                     // GPU DMA waits in hardware for prior WMMA on d.stage_up_d[bank] (zero host wake-up bubble!).
                     NCCK(cudaStreamWaitEvent(d.copy_h2d_stream, d.ev_stage_done[bank], 0));
                 }
-                NCCK(cudaMemcpyAsync(d.stage_up_d[bank], h_stage_up_[bank], (size_t) bc * (size_t) l.up_stride,
-                                     cudaMemcpyHostToDevice, d.copy_h2d_stream));
-                NCCK(cudaMemcpyAsync(d.stage_dn_d[bank], h_stage_dn_[bank], (size_t) bc * (size_t) l.dn_stride,
-                                     cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                if (direct) {
+                    for (int i = 0; i < bc; ++i) {
+                        const size_t rslot = (size_t) moe_stage_rslots_[(size_t) (b + i)];
+                        NCCK(cudaMemcpyAsync(d.stage_up_d[bank] + (size_t) i * l.up_stride,
+                                             l.up_ram_parts[0] + rslot * l.up_part_stride, l.up_stride,
+                                             cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                        NCCK(cudaMemcpyAsync(d.stage_dn_d[bank] + (size_t) i * l.dn_stride,
+                                             l.dn_ram_parts[0] + rslot * l.dn_part_stride, l.dn_stride,
+                                             cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                    }
+                } else {
+                    NCCK(cudaMemcpyAsync(d.stage_up_d[bank], h_stage_up_[bank], (size_t) bc * (size_t) l.up_stride,
+                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                    NCCK(cudaMemcpyAsync(d.stage_dn_d[bank], h_stage_dn_[bank], (size_t) bc * (size_t) l.dn_stride,
+                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                }
                 NCCK(cudaMemcpyAsync(d.stage_meta_d[bank], h_stage_meta_[bank], kMetaInts * sizeof(int32_t),
                                      cudaMemcpyHostToDevice, d.copy_h2d_stream));
                 NCCK(cudaEventRecord(d.ev_stage_h2d[bank], d.copy_h2d_stream));
