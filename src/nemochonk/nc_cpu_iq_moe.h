@@ -27,6 +27,11 @@ struct CpuIqMoeScratch {
 // Returns human-readable name of the active runtime-selected CPU IQ SIMD tier ("AVX2+FMA" or "scalar").
 const char * iq_cpu_tier_name();
 
+// Compares every IQ3_S CPU tier this machine supports (AVX-512 BW+VNNI, AVX-512 VBMI) bit for bit against the
+// AVX2 tier on synthetic blocks (1-4 tokens, zero-block skipping on and off, odd row ranges). Returns the number of
+// mismatching outputs (0 = identical), or -1 when no AVX-512 tier is available. Prints details when verbose.
+int iq_cpu_tier_selftest(bool verbose);
+
 // True when `type` is supported by iq_moe_cpu_batch (all IQ/K expert types + MXFP4).
 bool iq_cpu_expert_supported(uint32_t type);
 
