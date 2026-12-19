@@ -341,6 +341,12 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_test_cpu_moe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  if(EXISTS "${_nc_root}/tests/nemochonk/test_iq_tiers.cpp")
+    add_executable(nc_test_iq_tiers "${_nc_root}/tests/nemochonk/test_iq_tiers.cpp")
+    target_link_libraries(nc_test_iq_tiers PRIVATE nc_core)
+    set_target_properties(nc_test_iq_tiers PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(EXISTS "${_nc_root}/tests/nemochonk/test_ablate.cpp")
     add_executable(nc_test_ablate "${_nc_root}/tests/nemochonk/test_ablate.cpp")
     target_link_libraries(nc_test_ablate PRIVATE nc_core)
