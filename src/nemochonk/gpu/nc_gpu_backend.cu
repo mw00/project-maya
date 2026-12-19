@@ -24587,6 +24587,12 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
+        tprof_report();
+        if (std::getenv("MAYA_NC_LEND_STATS")) {
+            std::fprintf(stderr, "maya-nemochonk: lending: %llu workspace swaps, %llu expert copies, %llu lent at exit\n",
+                         (unsigned long long) ws_swaps_, (unsigned long long) lend_copied_,
+                         (unsigned long long) lend_count_);
+        }
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
@@ -29902,6 +29908,10 @@ class cuda_backend final : public backend {
         }
     }
 
+    static bool cpu_decode_off(int T) {
+        static const bool off = env_flag("MAYA_NC_NO_CPU_DECODE") == 1;
+        return off && T <= kVerifyWindow + 1;
+    }
     bool can_cpu_moe_here(const LayerGpu & l, int T) const {
         const bool layer_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
         const bool dim_ok = layer_iq ? ((L_ % 256) == 0 && (Fx_ % 256) == 0)
@@ -29909,6 +29919,8 @@ class cuda_backend final : public backend {
         if (!cpu_moe_ || moe_cpu_pool_ptrs_.empty() || !dim_ok) { return false; }
         if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) { return false; }
         if (cpu_moe_max_t_ > 0 && T > cpu_moe_max_t_) { return false; }
+        static const bool no_cpu_decode = env_flag("MAYA_NC_NO_CPU_DECODE") == 1;
+        if (no_cpu_decode && T <= kVerifyWindow + 1) { return false; }
         return l.cpu_in_place || (l.n_ram > 0 && l.ram_n_parts > 0);
     }
 
@@ -30743,7 +30755,7 @@ class cuda_backend final : public backend {
         bool shexp_done = false;
 #if defined(MAYA_USE_HIP)
         if (!prefill_early && !l.has_host_stage && devs_[(size_t) l.di].sdma_slots == 0 &&
-            !(cpu_moe_ && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
+            !(cpu_moe_ && !cpu_decode_off(T) && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
               (L_ % 32) == 0 && (Fx_ % 32) == 0 && (cpu_moe_max_t_ <= 0 || T <= cpu_moe_max_t_)) &&
             has_prepped_bf16(w, w.ffn_in, T, (int) E_)) {
             launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
@@ -30805,7 +30817,7 @@ class cuda_backend final : public backend {
         }
         bool moe_done = false;
         bool moe_reduced = false;
-        if (cpu_moe_ && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
+        if (cpu_moe_ && !cpu_decode_off(T) && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
             (L_ % 32) == 0 && (Fx_ % 32) == 0 && (cpu_moe_max_t_ <= 0 || T <= cpu_moe_max_t_)) {
             if (!prefill_early) {
                 stage_ssd_experts_if_needed(l, w, T, st);
@@ -33023,6 +33035,56 @@ class cuda_backend final : public backend {
         run_sparse_kv(l, seq.kv[(size_t) l.sparse_index], w, pos0, T, st, use_sel, use_d_pos0, seq.kv_mode);
     }
 
+    // ---- MAYA_NC_TPROF=1: GPU time of decode steps (T <= 8) by phase, printed at exit ----
+    enum { TP_START = 0, TP_GDP, TP_MQA, TP_MOE, TP_DENSE, TP_NONE, TP_HEAD, TP_N };
+    int tprof_on_ = -1;
+    bool tprof_active_ = false;
+    std::vector<cudaEvent_t> tprof_ev_;
+    std::vector<int> tprof_tag_;
+    size_t tprof_n_ = 0;
+    double tprof_ms_[TP_N] = {};
+    uint64_t tprof_steps_ = 0;
+    void tprof_mark(int tag, cudaStream_t st) {
+        if (!tprof_active_) { return; }
+        if (tprof_n_ == tprof_ev_.size()) {
+            cudaEvent_t e;
+            NCCK(cudaEventCreate(&e));
+            tprof_ev_.push_back(e);
+            tprof_tag_.push_back(0);
+        }
+        NCCK(cudaEventRecord(tprof_ev_[tprof_n_], st));
+        tprof_tag_[tprof_n_++] = tag;
+    }
+    void tprof_begin(int T, cudaStream_t st) {
+        if (tprof_on_ < 0) { tprof_on_ = env_flag("MAYA_NC_TPROF") == 1 ? 1 : 0; }
+        tprof_active_ = tprof_on_ == 1 && T <= 8 && !tp_;
+        tprof_n_ = 0;
+        tprof_mark(TP_START, st);
+    }
+    void tprof_end() {
+        if (!tprof_active_ || tprof_n_ < 2) { tprof_active_ = false; return; }
+        NCCK(cudaEventSynchronize(tprof_ev_[tprof_n_ - 1]));
+        for (size_t i = 1; i < tprof_n_; ++i) {
+            float ms = 0.0f;
+            NCCK(cudaEventElapsedTime(&ms, tprof_ev_[i - 1], tprof_ev_[i]));
+            tprof_ms_[tprof_tag_[i]] += ms;
+        }
+        ++tprof_steps_;
+        tprof_active_ = false;
+    }
+    void tprof_report() const {
+        if (tprof_steps_ == 0) { return; }
+        static const char * names[TP_N] = {"start", "gdp", "mqa", "moe", "dense", "noffn", "head"};
+        double tot = 0;
+        for (int i = 1; i < TP_N; ++i) { tot += tprof_ms_[i]; }
+        std::fprintf(stderr, "maya-nemochonk: tprof %llu steps, %.3f ms a step:", (unsigned long long) tprof_steps_,
+                     tot / (double) tprof_steps_);
+        for (int i = 1; i < TP_N; ++i) {
+            std::fprintf(stderr, " %s %.3f", names[i], tprof_ms_[i] / (double) tprof_steps_);
+        }
+        std::fprintf(stderr, "\n");
+    }
+
     void run_layer(LayerGpu & l, SeqGpu & seq, Workspace & w, int64_t pos0, int T, bool save_vw,
                    cudaStream_t st = 0, bool use_sel = false, bool use_d_pos0 = false,
                    bool use_flag_sync = false, bool lead_only_capture = false,
@@ -33109,6 +33171,7 @@ class cuda_backend final : public backend {
         }
         if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); }
         else { run_sparse(l, seq, w, pos0, T, st, use_sel, use_d_pos0); }
+        tprof_mark(l.mixer == mixer_kind::gdp ? TP_GDP : TP_MQA, st);
         if (cap_writes) {
             capture_gpu_row(l.di, w.mixer, T, st);
         } else if (layer_ablate) {
@@ -36185,7 +36248,7 @@ class cuda_backend final : public backend {
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
         const bool can_graph = graph_on && !capturing && (embd == nullptr) && !(ws_lend_ && ws_big_active_) &&
-                               (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) &&
+                               (!any_ssd_) && !(any_ram_ && cpu_moe_ && !cpu_decode_off(T)) && (!mixed_helper_) &&
                                (!token_embd_on_host_) && (!use_vram_stage_) &&
 #if defined(MAYA_USE_HIP)
                                (!promote_enabled_) && (devs_[0].sdma_slots == 0) &&
@@ -36975,8 +37038,10 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemcpyAsync(devs_[(size_t) cur_di].ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, new_st));
                     }
                     const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
+                    if (il == 0) { tprof_begin(T, cur_st); }
                     run_layer(l, st, devs_[(size_t) cur_di].ws, pos0, T, save_vw, cur_st, false, false,
                               use_ungraphed_flag, false, il, do_ablate, capturing, cap_mode);
+                    tprof_mark(l.ffn == ffn_kind::moe ? TP_MOE : (l.ffn == ffn_kind::dense ? TP_DENSE : TP_NONE), cur_st);
                 }
             }
             st.len = pos0 + T;
@@ -37097,6 +37162,8 @@ class cuda_backend final : public backend {
                     }
                 }
             }
+            tprof_mark(TP_HEAD, st0);
+            tprof_end();
             bool ran_eager_mtp = false;
             if (mtp_) {
                 const bool can_defer_mtp = (tokens != nullptr && embd == nullptr && T <= kVerifyWindow &&
@@ -37526,6 +37593,20 @@ class cuda_backend final : public backend {
     }
 
     void lend_attach(SeqGpu & s) {
+        if (std::getenv("MAYA_NC_FAKEHIT")) {
+            // debug upper bound: every RAM expert reads VRAM slot 0's weights (wrong output, no misses)
+            for (auto & l : layers_) {
+                if (!lend_layer_ok(l) || !l.up_vram_d) { continue; }
+                for (size_t e = 0; e < n_exp_; ++e) {
+                    if (l.exp_tier[e] != 1u) { continue; }
+                    l.up_ptrs_h[e] = l.up_vram_d;
+                    l.dn_ptrs_h[e] = l.dn_vram_d;
+                    l.exp_tier[e] = 0u;
+                }
+                lend_upload_layer(l);
+            }
+            return;
+        }
         if (!lend_on()) { return; }
         const size_t S = lend_slot_bytes_;
         const size_t rbs[3] = {kv_row_bytes(kv_mode_, D_), kv_row_bytes(kv_mode_, Vd_), kv_row_bytes(kv_mode_, Id_)};
@@ -37753,7 +37834,7 @@ class cuda_backend final : public backend {
         std::swap(devs_[0].ws, devs_[0].ws_alt);
         ws_big_active_ = false;
         ++ws_swaps_;
-        if (!ws_regions_made_) {
+        if (!ws_regions_made_ && env_flag("MAYA_NC_WS_LEND") != 2) {
             ws_regions_made_ = true;
             const size_t S = lend_slot_bytes_;
             for (const auto & sp : devs_[0].ws_alt.spans) {
