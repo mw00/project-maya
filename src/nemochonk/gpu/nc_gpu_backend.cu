@@ -9606,7 +9606,7 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                    int score_stride, int T, int n_vis_base) {
     // RDNA4 reads 16-byte fragments from this union
-    __shared__ alignas(kHipFragElems == 8 ? 16 : 4) union {
+    alignas(kHipFragElems == 8 ? 16 : 4) __shared__ union {
         struct {
             _Float16 K[64 * 40];
             _Float16 Q[64 * 40];
