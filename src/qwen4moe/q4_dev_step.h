@@ -12,6 +12,8 @@
 
 #pragma once
 
+// The Metal compiler (src/qwen4moe/metal/) reads the step record's header only: q4_step, its flags, q4_none.
+#if !defined(__METAL_VERSION__)
 #include "q4_dev_ple.h"  // q4_ple_table
 
 #include <array>
@@ -27,6 +29,7 @@ class thread_pool;
 }  // namespace q4
 
 class q4_ple_cache;
+#endif  // !__METAL_VERSION__
 
 // ================================================================================================================
 // the step record (design 3.8)
@@ -65,6 +68,8 @@ struct q4_step {
 static_assert(sizeof(q4_step) == 60, "q4_step: the record header is 15 four-byte fields");
 
 constexpr uint32_t q4_step_header_bytes = 64;  // the header's room at the start of a record
+
+#if !defined(__METAL_VERSION__)
 
 // What a record has room for.
 struct q4_step_dims {
@@ -298,7 +303,11 @@ class q4_step_builder {
 // ================================================================================================================
 // the per-sequence state block and the KV pages (design 3.6, 3.7, 4.14)
 
+#endif  // !__METAL_VERSION__
+
 constexpr uint64_t q4_none = ~(uint64_t) 0;  // "not on this device"
+
+#if !defined(__METAL_VERSION__)
 
 // One slot of the per-sequence state block on one device (a sequence or a restore point), every part 256-byte
 // aligned: per GDN layer the conv window [cd][dc - 1] then the state [Hv][S][S] (row j value dim, column i key dim),
@@ -366,3 +375,4 @@ class q4_kv_pages {
     std::vector<int32_t> tab_, count_, free_;
     uint64_t             version_ = 0;
 };
+#endif  // !__METAL_VERSION__

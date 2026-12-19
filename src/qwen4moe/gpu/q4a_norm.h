@@ -17,7 +17,9 @@
 
 #pragma once
 
-#include <cstdint>
+#if !defined(__METAL_VERSION__)
+#    include <cstdint>
+#endif
 
 // RMSNorm (4.4): y = x * (1 / sqrt(mean(x * x) + eps)), then, each a separate rounding in this order, * w, * post,
 // * sigmoid(z), and the RoPE rotation of the first n_rot values. The mean square is the canonical dot product of the

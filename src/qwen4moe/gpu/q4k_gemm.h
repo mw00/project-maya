@@ -65,11 +65,20 @@ Q4_HD int q4k_gemm_round(int L) {
     return 16 * L;
 }
 
-// The staged x tile's column stride in floats: 16 segments of L + 1. Value k of a column's round sits at k + k / L, so
-// the 16 lanes, which read the same place of their 16 segments, read 16 different banks. At most 16 * 16 * 33 floats
-// (33.8 KB) for the tile.
+// The staged x tile's column stride in floats: 16 segments of L + Q4K_GEMM_PAD. Value k of a column's round sits at
+// k + (k / L) * Q4K_GEMM_PAD, so with the pad of one float the 16 lanes, which read the same place of their 16 segments,
+// read 16 different banks. At most 16 * 16 * 33 floats (33.8 KB) for the tile. Metal's 32 KiB of group-local memory
+// hold the 16 columns of 512 values only without the pad (Q4K_GEMM_PAD 0 there: the same values in the same order, the
+// same bits). A host compilation that launches the Metal kernels defines Q4K_GEMM_PAD 0 itself (metal/q4m_backend.cpp).
+#if !defined(Q4K_GEMM_PAD)
+#    if defined(Q4_GPU_METAL)
+#        define Q4K_GEMM_PAD 0
+#    else
+#        define Q4K_GEMM_PAD 1
+#    endif
+#endif
 Q4_HD int q4k_gemm_xcol(int L) {
-    return 16 * (L + 1);
+    return 16 * (L + Q4K_GEMM_PAD);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -154,7 +163,7 @@ Q4_DEV void q4k_gemm(const q4_item & it, unsigned char * lds, const q4a_mm & a) 
             const float * src = a.x + (int64_t) q4k_mm_col(a, ts) * a.ldx + e0;
             float *       dst = xs + (size_t) cS * (size_t) XC;
             for (int k = tid % 16; k < nr; k += 16) {
-                dst[k + k / L] = (cS < nlim && ts < a.T) ? src[k] : 0.0f;
+                dst[k + (k / L) * Q4K_GEMM_PAD] = (cS < nlim && ts < a.T) ? src[k] : 0.0f;
             }
         }
         q4_sync(it);
@@ -164,7 +173,7 @@ Q4_DEV void q4k_gemm(const q4_item & it, unsigned char * lds, const q4a_mm & a) 
         if (s < nseg && base != nullptr) {
             const int b0  = s * L;
             const int b1  = (n - b0 < L) ? n : b0 + L;
-            const int kx0 = l * (L + 1);  // the segment's place in the tile (b0 - e0 = l * L values in)
+            const int kx0 = l * (L + Q4K_GEMM_PAD);  // the segment's place in the tile (b0 - e0 = l * L values in)
             // rows past the end are guarded, not left with a break: the OpenCL CPU device's sub-group 32 build lost
             // stores of the row after such a break (a group of 16 whose 4 rows straddle n_out)
             Q4_UNROLL
@@ -448,6 +457,7 @@ Q4_DEV void q4k_gemm_f16(const q4_item & it, unsigned char * lds, const q4a_mm &
     }
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // ----------------------------------------------------------------------------------------------------------------
 // host side of the launchers (gpu/q4g_gemm.cu, sycl/q4s_gemm.cpp)
 
@@ -528,3 +538,4 @@ bool q4g_gemm_supported(uint32_t type);
 bool q4g_gemm_mma_supported();
 void q4g_gemm_check();
 #endif
+#endif  // !__METAL_VERSION__
