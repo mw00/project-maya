@@ -146,16 +146,26 @@ inline void q6k_values(const uint8_t* b, float* y) {
         }
 }
 
+// GGML Q2_0: 64 values in 18 bytes, FP16 scale followed by 2-bit codes.
+__device__ __forceinline__ float q20_value(const uint8_t* row, int e) {
+    const uint8_t* b = row + (size_t) (e / 64) * 18;
+    const int j = e % 64;
+    const float d = __half2float(__ushort_as_half((unsigned short) (b[0] | (b[1] << 8))));
+    const int q = (b[2 + j / 4] >> (2 * (j % 4))) & 3;
+    return __fmul_rn((float) (q - 1), d);
+}
+
 // value e of an Engram row in format fmt (1 Q6_K, 2 IQ4_NL, 3 Q5_K; the row's blocks from its start)
 __device__ __forceinline__ float eg_block_value(const uint8_t* __restrict__ row, int e, int fmt) {
-    return fmt == 1   ? q6k_value(row + (size_t) (e / 256) * kQ6kBytes, e % 256)
+    return fmt == 6   ? q20_value(row, e)
+           : fmt == 1   ? q6k_value(row + (size_t) (e / 256) * kQ6kBytes, e % 256)
            : fmt == 3 ? q5k_value(row + (size_t) (e / 256) * kQ5kBytes, e % 256)
                       : iq4nl_value(row + (size_t) (e / 32) * kIq4nlBytes, e % 32);
 }
 
 // the bytes of an Engram row of hd values in a GGUF block format (fmt as above), its scales inside
 inline uint32_t eg_block_row_bytes(int fmt, int hd) {
-    return (uint32_t) (fmt == 1 ? hd / 256 * kQ6kBytes : fmt == 3 ? hd / 256 * kQ5kBytes : hd / 32 * kIq4nlBytes);
+    return (uint32_t) (fmt == 6 ? hd / 64 * 18 : fmt == 1 ? hd / 256 * kQ6kBytes : fmt == 3 ? hd / 256 * kQ5kBytes : hd / 32 * kIq4nlBytes);
 }
 
 }  // namespace maya::ds4
