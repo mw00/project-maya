@@ -114,6 +114,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <utility>
 #include <vector>
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
 #endif
 
@@ -23272,11 +23273,44 @@ class cuda_backend final : public backend {
                 }
             }
 
+            // A unified-memory device takes its pool from the RAM that the file mappings fill as the load reads through
+            // them, and its driver's allocation fails rather than wait for the kernel to reclaim that cache (Radeon
+            // 8060S helper, 159 GiB of files in 124 GiB of RAM: out of memory with 67 GiB of mapped cache and 57 GiB
+            // of pool). A layer's transfers are complete when its upload returns, so its pages go back at once.
+            // MAYA_NC_LOAD_DROP_CACHE=0 keeps them.
+            bool drop_load_cache = false;
+#if defined(__linux__)
+            for (const auto & dv : devs_) { drop_load_cache = drop_load_cache || dv.integrated; }
+            drop_load_cache = drop_load_cache && env_flag("MAYA_NC_LOAD_DROP_CACHE") != 0;
+#endif
+            auto drop_loaded_cache = [&]() {
+#if defined(__linux__)
+                if (!drop_load_cache) { return; }
+                auto drop_file = [](const gguf_model_file & gf) {
+                    if (!gf.is_mapped()) { return; }
+                    for (size_t pi = 0; pi < gf.mapped_part_count() && pi < gf.n_parts(); ++pi) {
+                        const uint8_t * a = gf.part_data(pi);
+                        const uint64_t  n = gf.part_size(pi);
+                        if (!a || n == 0) { continue; }
+                        (void) madvise(const_cast<uint8_t *>(a), (size_t) n, MADV_DONTNEED);  // unmapped: evictable
+                        const int fd = ::open(gf.part_path(pi).c_str(), O_RDONLY | O_CLOEXEC);
+                        if (fd >= 0) {
+                            (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                            ::close(fd);
+                        }
+                    }
+                };
+                drop_file(m.file());
+                if (m.mtp_file()) { drop_file(*m.mtp_file()); }
+#endif
+            };
+
             layers_.resize(n_layer_);
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 const uint64_t b0_l = uploaded_vram;
                 upload_pipeline_layer(m.layers[il], il, layer_dev_[il], layers_[il],
                                       vram_exp_rem, ram_exp_rem, layer_vram_q[il], layer_ram_q[il]);
+                drop_loaded_cache();
                 const uint64_t delta_l = uploaded_vram - b0_l;
                 const LayerGpu & lg = layers_[il];
                 uint64_t exp_lead_b = 0, exp_help_b = 0;
@@ -23308,6 +23342,7 @@ class cuda_backend final : public backend {
                 const uint64_t b0_m = uploaded_vram;
                 upload_pipeline_layer(m.layers[n_layer_], n_layer_, 0, mtp_layer_,
                                       vram_exp_rem, ram_exp_rem, mtp_vram_q, mtp_ram_q);
+                drop_loaded_cache();
                 const uint64_t delta_m = uploaded_vram - b0_m;
                 uint64_t exp_help_b = 0;
                 if (mtp_layer_.ffn == ffn_kind::moe && mixed_helper_ && helper_di_ >= 0 &&
