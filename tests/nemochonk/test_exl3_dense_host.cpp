@@ -6,7 +6,9 @@
 //   - exl3_gpu_launch_dense: 1 .. 8 rows, the block sizes for 1 / 2 / 4 / 8 rows, K 4 / 5 / 6 / 8, the squared ReLU,
 //     a row permutation, the input split with its reduce kernel, several matrices and two K in one call;
 //   - a row's result does not depend on the rows beside it (a window's token is the token path's, bit for bit);
-//   - exl3_gpu_launch_dense_rows: the matrix as BF16 rows, with and without the permutation.
+//   - exl3_gpu_launch_dense_rows: the matrix as BF16 rows, with and without the permutation;
+//   - exl3_rows_part / exl3_cols_part (nc_exl3.h; a tensor-parallel card's share of a matrix): a part's product is
+//     the matrix's rows bit for bit, the parts of the inputs add up to it, and what is not whole blocks is refused.
 // The device rotates the input in FP16 where the reference keeps F32, so the comparison has a tolerance; what this
 // test pins down is the kernels' indexing - jobs, blocks, slices, rows - which no tolerance hides.
 #include "nc_exl3.h"
@@ -184,6 +186,72 @@ void run_rows(const char * what, const mat & m) {
     compare(what, got, ref, 1e-2f);
 }
 
+// a card's rows of a matrix (ranges of the engine's rows): the part's reference product = those rows of the whole's
+void check_rows_part(const char * what, std::mt19937 & rng, const mat & m, const std::vector<int64_t> & ranges, bool want) {
+    nc::exl3_part part;
+    const bool ok = nc::exl3_rows_part(m.blob.data(), m.type, m.n_in, m.n_out, m.perm.empty() ? nullptr : m.perm.data(),
+                                       ranges.data(), (int) ranges.size() / 2, part);
+    if (ok != want) {
+        std::printf("%-58s %s   FAILED\n", what, ok ? "cut, but not whole blocks" : "refused");
+        ++g_fail;
+        return;
+    }
+    if (!ok) {
+        std::printf("%-58s refused, as it must be\n", what);
+        return;
+    }
+    std::vector<float> x((size_t) m.n_in);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float & f : x) { f = nd(rng); }
+    const std::vector<float> full = reference(m, x.data(), m.n_in, 1, false);
+    mat pm;
+    pm.type = part.type;
+    pm.n_in = (int) part.n_in;
+    pm.n_out = (int) part.n_out;
+    pm.blob = part.blob;
+    pm.perm = part.row_perm;
+    const std::vector<float> got = reference(pm, x.data(), m.n_in, 1, false);
+    std::vector<float> want_rows;
+    for (size_t i = 0; i < ranges.size(); i += 2) {
+        want_rows.insert(want_rows.end(), full.begin() + ranges[i], full.begin() + ranges[i] + ranges[i + 1]);
+    }
+    const bool same = got.size() == want_rows.size() &&
+                      std::memcmp(got.data(), want_rows.data(), got.size() * sizeof(float)) == 0;
+    std::printf("%-58s %zu rows%s%s\n", what, got.size(), part.row_perm.empty() ? "" : ", permuted",
+                same ? "" : ": not the matrix's rows   FAILED");
+    if (!same) { ++g_fail; }
+}
+
+void check_cols_part(const char * what, std::mt19937 & rng, const mat & m) {
+    std::vector<float> x((size_t) m.n_in);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float & f : x) { f = nd(rng); }
+    const std::vector<float> full = reference(m, x.data(), m.n_in, 1, false);
+    std::vector<float> sum((size_t) m.n_out, 0.0f);
+    for (int64_t c0 = 0; c0 < m.n_in; c0 += 128) {
+        nc::exl3_part part;
+        if (!nc::exl3_cols_part(m.blob.data(), m.type, m.n_in, m.n_out, c0, 128, part)) {
+            std::printf("%-58s refused   FAILED\n", what);
+            ++g_fail;
+            return;
+        }
+        mat pm;
+        pm.type = part.type;
+        pm.n_in = 128;
+        pm.n_out = m.n_out;
+        pm.blob = part.blob;
+        pm.perm = m.perm;
+        const std::vector<float> y = reference(pm, x.data() + c0, 128, 1, false);
+        for (size_t i = 0; i < sum.size(); ++i) { sum[i] += y[i]; }
+    }
+    compare(what, sum, full, 1e-5f);
+    nc::exl3_part bad;
+    if (nc::exl3_cols_part(m.blob.data(), m.type, m.n_in, m.n_out, 64, 128, bad)) {
+        std::printf("%-58s cut off a block boundary   FAILED\n", what);
+        ++g_fail;
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -233,6 +301,27 @@ int main() {
     run_rows("the matrix as BF16 rows [K=5 256->256]", a5);
     run_rows("the matrix as BF16 rows [K=5 256->384 perm]", p5);
     run_rows("the matrix as BF16 rows [K=6 384->128]", s6);
+
+    // the parts a tensor-parallel card takes
+    {
+        // a GDP mixer's attn_v in the release's order - [head][r][64] - against the engine's [r][head][64]: 4 heads,
+        // 3 r, two cards of 2 heads each
+        mat v = make_mat(rng, 5, 256, 768, false);
+        v.perm.resize(768);
+        for (int h = 0; h < 4; ++h) {
+            for (int r = 0; r < 3; ++r) {
+                for (int i = 0; i < 64; ++i) { v.perm[(size_t) ((h * 3 + r) * 64 + i)] = (r * 4 + h) * 64 + i; }
+            }
+        }
+        check_rows_part("rows part: attn_v, heads 0-1", rng, v, {0, 128, 256, 128, 512, 128}, true);
+        check_rows_part("rows part: attn_v, heads 2-3", rng, v, {128, 128, 384, 128, 640, 128}, true);
+        check_rows_part("rows part: attn_v, heads 1-2", rng, v, {64, 128, 320, 128, 576, 128}, false);
+        check_rows_part("rows part: plain, second half", rng, p5, {0, 128}, false);   // (p5's rows are shuffled)
+        check_rows_part("rows part: plain, blocks 1-2", rng, a5, {128, 128}, true);
+        check_rows_part("rows part: off a block", rng, a5, {64, 128}, false);
+        check_cols_part("cols part: the inputs' blocks add up", rng, s6);
+        check_cols_part("cols part: with a row permutation", rng, p5);
+    }
 
     std::printf(g_fail ? "FAIL (%d)\n" : "PASS\n", g_fail);
     return g_fail ? 1 : 0;

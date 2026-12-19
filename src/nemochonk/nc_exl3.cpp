@@ -61,6 +61,81 @@ uint16_t f32_to_f16(float f) {   // round to nearest even
 
 }  // namespace
 
+bool exl3_rows_part(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, const int32_t * row_perm,
+                    const int64_t * ranges, int n_ranges, exl3_part & out) {
+    if (!nc_exl3_dims_ok(type, n_in, n_out)) { return false; }
+    // loc[o]: the part's row of the blob's output o, -1: not in the part
+    std::vector<int32_t> loc((size_t) n_out, -1), at((size_t) n_out, -1);   // at[engine row] = its number in the part
+    int64_t n_rows = 0;
+    for (int i = 0; i < n_ranges; ++i) {
+        const int64_t r0 = ranges[2 * i], n = ranges[2 * i + 1];
+        if (r0 < 0 || n < 0 || r0 + n > n_out) { return false; }
+        for (int64_t r = r0; r < r0 + n; ++r) {
+            if (at[(size_t) r] >= 0) { return false; }
+            at[(size_t) r] = (int32_t) n_rows++;
+        }
+    }
+    for (int64_t o = 0; o < n_out; ++o) { loc[(size_t) o] = at[(size_t) (row_perm ? row_perm[o] : o)]; }
+    if (n_rows <= 0 || (n_rows % 128) != 0) { return false; }
+    std::vector<int64_t> blocks;
+    for (int64_t b = 0; b < n_out / 128; ++b) {
+        int in = 0;
+        for (int c = 0; c < 128; ++c) { in += loc[(size_t) (b * 128 + c)] >= 0 ? 1 : 0; }
+        if (in != 0 && in != 128) { return false; }
+        if (in) { blocks.push_back(b); }
+    }
+    const int k2 = nc_exl3_k2(type);
+    out.type = nc_exl3_type(k2, n_in, n_rows);
+    out.n_in = n_in;
+    out.n_out = n_rows;
+    if (nc_exl3_hdr_for(n_in, n_rows) > 63) { return false; }
+    out.blob.assign((size_t) (nc_exl3_row_bytes(out.type, n_in) * (uint64_t) n_rows), 0);
+    out.row_perm.assign((size_t) n_rows, 0);
+    const size_t    tb = (size_t) (16 * k2);                                  // a tile
+    const uint8_t * svh = blob + nc_exl3_svh_off(type, n_in, n_out);
+    uint8_t *       svh_o = out.blob.data() + nc_exl3_svh_off(out.type, n_in, n_rows);
+    bool            in_order = true;
+    for (size_t j = 0; j < blocks.size(); ++j) {
+        const int64_t b = blocks[j];
+        for (int64_t it = 0; it < n_in / 16; ++it) {
+            std::memcpy(out.blob.data() + ((size_t) it * (size_t) (n_rows / 16) + j * 8) * tb,
+                        nc_exl3_tile(blob, k2, n_out, it, b * 8), 8 * tb);
+        }
+        std::memcpy(svh_o + j * 256, svh + (size_t) b * 256, 256);
+        for (int c = 0; c < 128; ++c) {
+            const int32_t r = loc[(size_t) (b * 128 + c)];
+            out.row_perm[j * 128 + (size_t) c] = r;
+            in_order = in_order && r == (int32_t) (j * 128 + (size_t) c);
+        }
+    }
+    std::memcpy(out.blob.data() + nc_exl3_suh_off(out.type, n_in, n_rows), blob + nc_exl3_suh_off(type, n_in, n_out),
+                (size_t) (2 * n_in));
+    if (in_order) { out.row_perm.clear(); }
+    return true;
+}
+
+bool exl3_cols_part(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t col0, int64_t n_cols,
+                    exl3_part & out) {
+    if (!nc_exl3_dims_ok(type, n_in, n_out) || col0 < 0 || n_cols <= 0 || col0 + n_cols > n_in ||
+        (col0 % 128) != 0 || (n_cols % 128) != 0 || nc_exl3_hdr_for(n_cols, n_out) > 63) {
+        return false;
+    }
+    const int k2 = nc_exl3_k2(type);
+    out.type = nc_exl3_type(k2, n_cols, n_out);
+    out.n_in = n_cols;
+    out.n_out = n_out;
+    out.row_perm.clear();
+    out.blob.assign((size_t) (nc_exl3_row_bytes(out.type, n_cols) * (uint64_t) n_out), 0);
+    // (the trellis is input tile row by input tile row: the part's rows are one run of it)
+    std::memcpy(out.blob.data(), nc_exl3_tile(blob, k2, n_out, col0 / 16, 0),
+                (size_t) nc_exl3_trellis_bytes(out.type, n_cols, n_out));
+    std::memcpy(out.blob.data() + nc_exl3_svh_off(out.type, n_cols, n_out), blob + nc_exl3_svh_off(type, n_in, n_out),
+                (size_t) (2 * n_out));
+    std::memcpy(out.blob.data() + nc_exl3_suh_off(out.type, n_cols, n_out),
+                blob + nc_exl3_suh_off(type, n_in, n_out) + 2 * col0, (size_t) (2 * n_cols));
+    return true;
+}
+
 void exl3_q8_0_row(const float * row, int64_t n_in, uint8_t * dst) {
     for (int64_t b = 0; b < n_in / 32; ++b) {
         const float * x = row + b * 32;

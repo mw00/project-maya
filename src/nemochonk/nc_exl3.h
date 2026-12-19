@@ -40,6 +40,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 // (host code only: the device kernels are gpu/nc_exl3_gpu.cu's own, the shared EXL3 decode core)
 #define NC_EXL3_FN inline
@@ -139,6 +140,22 @@ void exl3_block_out_n(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t
 // Whole reference product, T inputs: y[t * ys + o] = (W x[t * xs])[o]. Single-threaded.
 void exl3_matmul_ref(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, const float * x, int64_t xs,
                      int64_t T, float * y, int64_t ys);
+
+// A part of a dense EXL3 matrix as a matrix of its own (a tensor-parallel card's share): the rotations are per
+// 128-block on both sides, so whole 128-blocks of the outputs, or of the inputs, with their scales are a blob again.
+struct exl3_part {
+    std::vector<uint8_t> blob;
+    uint32_t             type = 0;
+    int64_t              n_in = 0, n_out = 0;
+    std::vector<int32_t> row_perm;   // the part's rows of its outputs; empty: in order
+};
+// The engine's rows [ranges[2 i], + ranges[2 i + 1]) for i < n_ranges, numbered in that order (row_perm: the matrix's
+// own permutation, or null).  False when those rows are not whole 128-blocks of the blob's outputs.
+bool exl3_rows_part(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, const int32_t * row_perm,
+                    const int64_t * ranges, int n_ranges, exl3_part & out);
+// The inputs [col0, col0 + n_cols), every output (row_perm stays the matrix's).  False when not whole 128-blocks.
+bool exl3_cols_part(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t col0, int64_t n_cols,
+                    exl3_part & out);
 
 // One row of float weights as GGUF Q8_0 blocks (n_in / 32 of them: d FP16, 32 int8), the way pack_exl3.py makes its
 // Q8_0 matrices (exl3_format.q8_0: d = fp16(max |x| / 127), q = rint(x / d)) - so a dense EXL3 matrix decoded at load
