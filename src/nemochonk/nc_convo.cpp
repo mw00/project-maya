@@ -579,19 +579,25 @@ struct convo::impl {
         live_pics            = filter_pics_before(live_pics, reused);
         pending_pics         = pics;
 
-        // len - 1, when the live state ends right there
+        // len - 1, and a picture starting exactly at the live length, when the state ends right there. The latter
+        // cannot be a snap_at point (append only takes points above its starting length), so take it now.
         bool have = false;
         for (const point & p : pts) {
             have = have || p.pos == reused;
         }
-        if (reused > 0 && reused == n - 1 && !have) {
-            take_here(false, true);
+        bool picture_here = false;
+        for (const picture_mark & p : pics) {
+            picture_here = picture_here || p.start == reused;
         }
-        plan(ids, mk, reused, snap_at);
+        if (reused > 0 && (reused == n - 1 || picture_here) && !have) {
+            take_here(false, reused == n - 1);
+        }
+        plan(ids, mk, reused, snap_at, picture_reuse_cap(live_pics, pics), pics);
         return reused;
     }
 
-    void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, std::vector<int64_t> & at) {
+    void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, std::vector<int64_t> & at,
+              int64_t picture_cap, const std::vector<picture_mark> & pics) {
         at.clear();
         if (!points_on()) {
             return;
@@ -632,6 +638,16 @@ struct convo::impl {
         }
         if (mk.tail > 0) {
             want(mk.tail, false);  // (the server's tail=<pos>: a position of this prompt, as marks and shared are)
+        }
+        // Picture boundaries: the first differing picture, and every picture after it, so a later content or
+        // position change can resume at that picture's start after a cold or truncated read.
+        if (picture_cap > 0) {
+            want(picture_cap, false);
+        }
+        for (const picture_mark & p : pics) {
+            if (p.start != picture_cap) {
+                want(p.start, false);
+            }
         }
         if (o.every > 0 && n >= 2) {
             int64_t p = ((n - 2) / o.every) * o.every;
