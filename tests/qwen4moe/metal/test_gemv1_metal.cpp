@@ -1,13 +1,13 @@
 // Project Maya - qwen4moe
 //
 // test_gemv1_metal.cpp - the T = 1 GEMV of Q8_0 rows on the Mac's GPU (metal/q4m_gemv1.metal, the decode column),
-// through q4_dev_ops::mm at T = 1 with MAYA_Q4M_GEMV unset (the kernel on):
+// through q4_dev_ops::mm at T = 1:
 //   canonical  n_out across work-group edges (40, 64, 260, 1100), n_in 512 .. 8192 (K = n_in / 512 odd and even), every
 //              epilogue (scale, col, scale_silu_lo with and without y2): bit for bit q4c_gemv_row (q4_canon.h) with the
 //              CPU twin of the epilogue; an x that is not 16-byte aligned and an n_in that is not a multiple of 512
-//              (the q4k_gemv path) the same; MAYA_Q4M_GEMV=0 the same bits
-//   bench      with Q4_GEMV1_BENCH=1 only: us per call at the decode shapes of Qwen4-35B-A3B, the kernel and the
-//              q4k_gemv path; weights rotated through 256 MB (no SLC reuse)
+//              (the q4k_gemv path) the same
+//   bench      with Q4_GEMV1_BENCH=1 only: us per call at the decode shapes of Qwen4-35B-A3B; weights rotated through
+//              256 MB (no SLC reuse)
 // Without an Apple7 GPU under macOS 27 it skips (exit 77). Run from anywhere.
 
 #include "metal/q4m_ctx.h"
@@ -91,12 +91,7 @@ struct dev_buf {
 
 const q4_launch L{ 0, q4_queue_compute };
 
-std::unique_ptr<q4_dev_ops> make_ops(const char * gemv) {
-    if (gemv != nullptr) {
-        setenv("MAYA_Q4M_GEMV", gemv, 1);
-    } else {
-        unsetenv("MAYA_Q4M_GEMV");
-    }
+std::unique_ptr<q4_dev_ops> make_ops() {
     q4::gpu_backend_options opt;
     return q4::make_gpu_dev_ops(opt);
 }
@@ -231,27 +226,12 @@ void test_canonical(q4_dev_ops & ops, int n_out, int n_in) {
                         " rows differ from q4c_gemv_row");
 }
 
-// MAYA_Q4M_GEMV=0: the same bits as the canonical dot (the q4k_gemv path)
-void test_switch(const char * value) {
-    std::unique_ptr<q4_dev_ops> ops = make_ops(value);
-    for (const auto & s : { std::pair<int, int>{ 260, 8192 }, std::pair<int, int>{ 1100, 2048 } }) {
-        problem            p(*ops, s.first, s.second);
-        std::vector<float> y, y2;
-        const q4a_mm       a = p.args(q4_epi_none, false, 0);
-        p.run(*ops, a, y, y2);
-        const size_t bad = p.epi_bad(a, p.plain, y, y2);
-        check(bad == 0, std::string("MAYA_Q4M_GEMV=") + value + ": " + shape_name(s.first, s.second) + ": " +
-                            std::to_string(bad) + " rows differ from q4c_gemv_row");
-    }
-}
-
 void bench() {
     const std::pair<int, int> shapes[] = { { 512, 2048 },  { 260, 8192 },  { 64, 2048 },   { 2048, 512 },
                                            { 2048, 4096 }, { 12288, 2048 }, { 8192, 2048 } };
-    const char *              names[]  = { "q4k_gemv (MAYA_Q4M_GEMV=0)", "q4m_gemv1c" };
-    for (int mode = 0; mode < 2; ++mode) {
-        std::unique_ptr<q4_dev_ops> ops = make_ops(mode == 0 ? "0" : nullptr);
-        std::printf("bench: %s\n", names[mode]);
+    {
+        std::unique_ptr<q4_dev_ops> ops = make_ops();
+        std::printf("bench: q4m_gemv1c\n");
         for (const auto & s : shapes) {
             const int      n_out = s.first, n_in = s.second;
             const uint64_t rb = q4::row_bytes(q4::T_Q8_0, n_in), bytes = rb * (uint64_t) n_out;
@@ -307,13 +287,12 @@ int main() {
         return 0;
     }
     {
-        std::unique_ptr<q4_dev_ops> ops = make_ops(nullptr);
+        std::unique_ptr<q4_dev_ops> ops = make_ops();
         for (const auto & s : { std::pair<int, int>{ 40, 512 }, { 64, 1024 }, { 37, 1536 }, { 260, 8192 },
                                 { 1100, 2048 }, { 300, 4096 }, { 40, 768 } }) {
             test_canonical(*ops, s.first, s.second);
         }
     }
-    test_switch("0");
     std::printf("test_gemv1_metal: %s (%d failures)\n", failures ? "FAILED" : "ok", failures);
     return failures ? 1 : 0;
 }

@@ -1,7 +1,7 @@
 // Project Maya - qwen4moe
 //
 // test_gemvmc_metal.cpp - the GEMV of 2 to 8 columns over Q8_0 rows on the Mac's GPU (metal/q4m_gemvmc.metal, a verify
-// step's projections), through q4_dev_ops::mm with MAYA_Q4M_MULTICOL unset (on):
+// step's projections), through q4_dev_ops::mm:
 //   canonical  T = 2, 3, 4, 5 and 8; n_out across work-group edges and both launches (40, 64, 1100, 33000 rows:
 //              one row a 16-group, then two), n_in 512 .. 4096; every epilogue (scale, col per launch
 //              column, scale_silu_lo with and without y2) and the cols gather / scatter: bit for bit q4c_gemv_row
@@ -229,7 +229,6 @@ int main() {
         std::printf("test_gemvmc_metal: no Metal GPU of family Apple7 under macOS 27 here: skipped\n");
         return 77;
     }
-    unsetenv("MAYA_Q4M_MULTICOL");
     q4::gpu_backend_options     opt;
     std::unique_ptr<q4_dev_ops> ops = q4::make_gpu_dev_ops(opt);
     for (const auto & s : { std::pair<int, int>{ 40, 512 }, { 64, 1024 }, { 37, 1536 }, { 1100, 2048 }, { 260, 4096 },

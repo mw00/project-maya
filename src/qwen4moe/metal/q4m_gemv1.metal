@@ -1,10 +1,10 @@
 // Project Maya - qwen4moe
 //
 // q4m_gemv1.metal - the GEMV of one column (T = 1: a decode step) over Q8_0 rows, for Apple GPUs, in place of the
-// shared q4k_gemv<NT, Q8_0, 1> (gpu/q4k_gemv.h) where it applies (q4m_gemv1 in metal/q4m_backend.cpp picks it;
-// MAYA_Q4M_GEMV=0 turns it off). At the decode shapes of
-// Qwen4-35B-A3B on the M4 Max, the shared body waits on its loads: a lane's block arrives in 2- or 4-byte pieces as
-// its address allows, so the lanes of a 16-group take both paths, and outputs of 64 to 512 rows ran at 20 to 150 GB/s.
+// shared q4k_gemv<NT, Q8_0, 1> (gpu/q4k_gemv.h) where it applies (q4m_gemv1 in metal/q4m_backend.cpp picks it). At the
+// decode shapes of Qwen4-35B-A3B on the M4 Max, the shared body waits on its loads: a lane's block arrives in 2- or
+// 4-byte pieces as its address allows, so the lanes of a 16-group take both paths, and outputs of 64 to 512 rows ran at
+// 20 to 150 GB/s.
 //
 //   q4m_gemv1c<NT>        the canonical path, bit for bit q4k_gemv (and q4c_gemv_row): the 16-group g of a work-group
 //                         owns row r = (NT / 16) * bx + g, lane l the segments l, l + 16, ... of one Q8_0 block each

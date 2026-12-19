@@ -84,40 +84,8 @@ constexpr int q4m_draft_pick_p1_nt  = 512;
 constexpr int q4m_draft_pick_p1_nb  = 64;
 constexpr int q4m_draft_pick_p2_nt  = 256;
 
-// MAYA_Q4M_ATTN (docs/qwen4moe/SWITCHES.md): 0 runs q4k_attn's own body (q4m_attn_canon); by default the Metal body
-// of metal/q4m_attn.metal (q4m_attn), which reads each K and V value once for all the query heads of its kv head.
-// Both give the same bits. Read once, at the backend's start (or at the first launch, for the kernel tests).
-bool q4m_attn_heads() {
-    static const bool on = [] {
-        const char * e = std::getenv("MAYA_Q4M_ATTN");
-        return e == nullptr || std::strcmp(e, "0") != 0;
-    }();
-    return on;
-}
-
-// MAYA_Q4M_MULTICOL=0: a GEMV of 2 to 8 columns over Q8_0 rows takes q4k_gemv again (q4m_gemvmc_q8 when unset); read
-// once, at the first launch. The same bits either way.
-bool multicol_on() {
-    static const bool on = [] {
-        const char * e = std::getenv("MAYA_Q4M_MULTICOL");
-        return e == nullptr || std::strcmp(e, "0") != 0;
-    }();
-    return on;
-}
-
 unsigned cdiv(int64_t n, int64_t d) {
     return (unsigned) ((n + d - 1) / d);
-}
-
-// MAYA_Q4M_MOE=0 turns off the Q6_K decode kernels of the routed experts (q4m_moe_up_q6w, q4m_moe_down_q6w; the same
-// bits as the generic ones): read once, at the program's start
-const bool q4m_moe_q6w_env = [] {
-    const char * e = std::getenv("MAYA_Q4M_MOE");
-    return e == nullptr || std::strcmp(e, "0") != 0;
-}();
-
-bool q4m_moe_q6w_on() {
-    return q4m_moe_q6w_env;
 }
 
 // a Q6_K expert weight whose dots run segments of 32 values (n_in >= 512) and whose blocks start at even addresses
@@ -339,7 +307,7 @@ void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
     // 16-group's rows: one row up to 1024 outputs, two wider (measured on the M4 Max at the decode shapes of
     // Qwen4-35B-A3B). Needs n_in a multiple of 512 and every column's x 16-byte aligned.
     const int tc = q4_gemv_tc(a.T);
-    if (tc > 1 && multicol_on() && a.w.type == q4::T_Q8_0 && a.w.experts == nullptr && a.w.n_in % 512 == 0 &&
+    if (tc > 1 && a.w.type == q4::T_Q8_0 && a.w.experts == nullptr && a.w.n_in % 512 == 0 &&
         ((uintptr_t) a.x & 15u) == 0u && a.ldx % 4 == 0) {
         const int         r    = a.w.n_out > q4m_gemvmc_small_rows ? 2 : 1;
         const std::string name = "q4m_gemvmc_q8_" + std::to_string(tc) + "_" + std::to_string(r);
@@ -537,7 +505,7 @@ void q4m_moe_up(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
     acc_rows(acc, a.sel, a.T, a.lsel, a.k_il, false);
     acc_rows(acc, a.act, (int64_t) a.T * a.k0, a.lda, a.n_ff, true);
     const bool merged = q4a_moe_merged(a);
-    if (q4m_moe_q6w_on() && q4m_q6w_weight(merged ? a.gate_up : a.gate, a.n_embd) &&
+    if (q4m_q6w_weight(merged ? a.gate_up : a.gate, a.n_embd) &&
         (merged || q4m_q6w_weight(a.up, a.n_embd)) && q4m_q6w_rows(a.cur, a.ldx)) {
         o.launch(l, "q4m_moe_up_q6w", q4m_grid{ cdiv(a.n_ff, q4m_moe_small_nt / 16), (unsigned) a.k_il, (unsigned) a.T },
                  q4m_moe_small_nt, 0, a, &acc);
@@ -563,7 +531,7 @@ void q4m_moe_down(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
         acc_rows(dec, a.sel, a.T, a.lsel, a.k_il, false);
         acc_rows(dec, a.act, slots, a.lda, a.n_ff, false);
         acc_rows(dec, a.lane, slots, a.ldlane, a.n_embd, true);
-        const bool        q6w  = q4m_moe_q6w_on() && q4m_q6w_weight(a.down, a.n_ff) && q4m_q6w_rows(a.act, a.lda);
+        const bool        q6w  = q4m_q6w_weight(a.down, a.n_ff) && q4m_q6w_rows(a.act, a.lda);
         const std::string name = q6w ? std::string("q4m_moe_down_q6w") : typed("q4m_moe_down_dec", a.down.type);
         o.launch(l, name.c_str(), q4m_grid{ cdiv(a.n_embd, 16), (unsigned) (a.T * a.k_il), 1u }, q4m_moe_nt, 0, a,
                  &dec);
@@ -627,8 +595,8 @@ void q4m_attn(q4m_ops_base & o, const q4_launch & l, const q4a_attn & a0, int ta
         q4a_attn  a = a0;
         const int n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
         a.t0        = t0;
-        o.launch(l, q4m_attn_heads() ? "q4m_attn" : "q4m_attn_canon",
-                 q4m_grid{ (unsigned) a.ns_max, (unsigned) a.kv.nkv, (unsigned) n }, q4m_attn_nt, (size_t) lds, a);
+        o.launch(l, "q4m_attn", q4m_grid{ (unsigned) a.ns_max, (unsigned) a.kv.nkv, (unsigned) n }, q4m_attn_nt,
+                 (size_t) lds, a);
         o.launch(l, "q4m_attn_merge", q4m_grid{ (unsigned) a.nh, (unsigned) n, 1u }, q4m_attn_nt,
                  (size_t) (q4a_attn_slots * 4), a);
     }
@@ -766,15 +734,13 @@ namespace {
 
 class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfast_ops {
   public:
-    explicit q4m_ops(const std::vector<int> & devices) : q4m_ops_base(devices), gemv1_(gemv1_switch()) {
-        (void) q4m_attn_heads();
-    }
+    explicit q4m_ops(const std::vector<int> & devices) : q4m_ops_base(devices) {}
 
-    // q4_dev_hcfast_ops: the combine and the norm in one launch with their bits (any mode, as the canonical pair),
-    // unless MAYA_Q4M_BARRIERS=0 asks for the launches as before; every other hook declines
+    // q4_dev_hcfast_ops: the combine and the norm in one launch with their bits (any mode, as the canonical pair);
+    // every other hook declines
     void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
         run("hc_combine_norm", [&] {
-            if (!barrier_each() && q4m_hc_combine_norm(*this, l, c, n)) {
+            if (q4m_hc_combine_norm(*this, l, c, n)) {
                 return;
             }
             q4m_hc_combine(*this, l, c);
@@ -837,7 +803,7 @@ class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfas
                         k.col_scale = a.col_scale + t0;
                     }
                 }
-                if (!gemv1_ || !q4m_gemv1(*this, l, k)) {
+                if (!q4m_gemv1(*this, l, k)) {
                     q4m_gemv(*this, l, k);
                 }
             }
@@ -898,20 +864,12 @@ class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfas
     void attn_merge(const q4_launch &, const q4a_attn &) override { not_built("attn_merge", "attn runs the merge"); }
 
   private:
-    // MAYA_Q4M_GEMV, read when the backend starts: the T = 1 Q8_0 kernel of metal/q4m_gemv1.metal. 0: off (q4k_gemv),
-    // unset (or anything else): on
-    static bool gemv1_switch() {
-        const char * e = std::getenv("MAYA_Q4M_GEMV");
-        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
-    }
-
     [[noreturn]] static void not_built(const char * fam, const char * why) {
         throw q4::error(std::string("Metal backend: the ") + fam + " kernels are not launched on their own (" + why +
                         ")");
     }
 
-    bool fast_  = false;  // the schedule's fast-path switch (the canonical bodies run either way, for now)
-    bool gemv1_ = true;   // MAYA_Q4M_GEMV
+    bool fast_ = false;  // the schedule's fast-path switch (the canonical bodies run either way, for now)
 };
 
 }  // namespace

@@ -15,8 +15,7 @@
 //     unified memory the device's memory is the host's already;
 //   - map_host wraps the pages of a read-only file mapping (the GGUF's weights) in a buffer of their own
 //     (newBufferWithBytesNoCopy), resident like the others, and returns the GPU address of the first byte asked for:
-//     the weights are read where the file is mapped, with no second copy. MAYA_Q4M_NOCOPY=0 turns it off (the
-//     weights are then copied into device memory).
+//     the weights are read where the file is mapped, with no second copy.
 // The context keeps every allocation by both addresses and translates them in copy and fill.
 //
 // Order. Every buffer is resident through one MTLResidencySet and untracked (no hazard tracking): the context orders
@@ -25,12 +24,10 @@
 // that names the memory it touches (q4m_access: byte ranges read and written) runs after a memory barrier only when it
 // reads what a launch since the last barrier writes, or writes what one of them reads or writes; a launch that names
 // nothing (the default) has a barrier before and after it. Copies and fills are kernels too (q4m_ctx.metal) and name
-// their ranges. MAYA_Q4M_BARRIERS=0 puts a barrier between every two launches and runs the backend's fused launches as
-// their separate ones (for finding a launcher whose ranges miss a byte, and for measuring the change). An event is a
-// value of the queue's shared event; a command buffer is committed at event_record and sync, and in pieces between them
-// (MAYA_Q4M_COMMIT), each ending where a launch needs a barrier, which the fence after it stands in for. A command
-// buffer that waits for the other queue is committed once the host has seen the values it waits for (macOS's GPU
-// watchdog fails a long wait for the other queue on the GPU).
+// their ranges. An event is a value of the queue's shared event; a command buffer is committed at event_record and
+// sync, and in pieces between them, each ending where a launch needs a barrier, which the fence after it stands in for.
+// A command buffer that waits for the other queue is committed once the host has seen the values it waits for (macOS's
+// GPU watchdog fails a long wait for the other queue on the GPU).
 //
 // Copies (q4_dev.h's contract): device, pinned memory in any direction: a kernel on the queue. From pageable host
 // memory: through a staging ring of pinned memory (asynchronous; the caller may reuse the source at once). To
@@ -108,7 +105,7 @@ class q4m_ops_base : public q4_dev_ops {
 
     void * alloc(int dev, size_t bytes, q4_mem kind) override;
     void   release(int dev, void * p, q4_mem kind) override;
-    void * map_host(int dev, const void * p, size_t n) override;  // nullptr with MAYA_Q4M_NOCOPY=0
+    void * map_host(int dev, const void * p, size_t n) override;
 
     void copy(const q4_launch & l, void * dst, const void * src, size_t n) override;
     void copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) override;  // throws: one GPU
@@ -143,8 +140,6 @@ class q4m_ops_base : public q4_dev_ops {
     // Kernels launched since the context was made (tests, benchmarks), and the memory barriers queued between them.
     uint64_t launches() const;
     uint64_t barriers() const;
-    // MAYA_Q4M_BARRIERS=0: a barrier after every launch, and the backend's fused launches as their separate ones
-    bool barrier_each() const;
     int      live_events() const;
 
   private:

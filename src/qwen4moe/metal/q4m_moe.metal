@@ -61,7 +61,7 @@ Q4_WTYPES(Q4M_MOE_DEC)
 
 // ---------------------------------------------------------------------------------------------------------------
 // The Q6_K expert passes of decode, for dots of 512 values and more (segments of 32): metal/q4m_backend.cpp takes
-// them for Q6_K experts whose x rows sit on 16 bytes, unless MAYA_Q4M_MOE=0. The arithmetic is q4k_moe_up's and
+// them for Q6_K experts whose x rows sit on 16 bytes. The arithmetic is q4k_moe_up's and
 // q4m_moe_down_dec's value for value (lane l's q4x_fma chain over the segments l, l + 16, ... in order, then
 // q4_sum16); the loads are reworked for an Apple GPU (measured on the M4 Max, 8 slots at n_embd 2048, n_ff 512:
 // gate/up from 111 to 39 us, down from 51 to 24 us):

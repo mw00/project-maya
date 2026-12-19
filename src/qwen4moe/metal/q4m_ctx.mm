@@ -105,29 +105,13 @@ constexpr size_t k_stage_bytes = (size_t) 16 << 20;  // the staging ring of page
 constexpr size_t k_args_bytes  = (size_t) 4 << 20;   // the ring of argument structs above setBytes' 4 KiB
 constexpr size_t k_set_bytes   = 4096;               // setBytes' limit
 // A queue's work goes to the GPU in pieces, so the GPU starts while the host encodes the rest of a step: the open
-// command buffer is committed at the first barrier after MAYA_Q4M_COMMIT dispatches (default k_piece_first; 0: one
-// command buffer until the queue drains, as before) once the queue has drained, and each later piece takes
-// k_piece_grow times the dispatches of the one before (up to k_piece_max). A fence orders a piece before the command
-// buffer after it, in the barrier's place: a wait for the queue's shared event there costs the GPU tens of
-// microseconds a command buffer.
+// command buffer is committed at the first barrier after k_piece_first dispatches once the queue has drained, and each
+// later piece takes k_piece_grow times the dispatches of the one before (up to k_piece_max). A fence orders a piece
+// before the command buffer after it, in the barrier's place: a wait for the queue's shared event there costs the GPU
+// tens of microseconds a command buffer.
 constexpr uint32_t k_piece_first = 16;
 constexpr uint32_t k_piece_grow  = 4;
 constexpr uint32_t k_piece_max   = 1024;
-
-// MAYA_Q4M_COMMIT, read once at the context's start: the first piece's dispatches, 0 for none
-uint32_t piece_first_env() {
-    const char * e = std::getenv("MAYA_Q4M_COMMIT");
-    if (e == nullptr || *e == '\0') {
-        return k_piece_first;
-    }
-    char *              end = nullptr;
-    const unsigned long n   = std::strtoul(e, &end, 10);
-    if (*end != '\0' || *e == '-' || n > (1ul << 20)) {
-        ctx_fail(std::string("MAYA_Q4M_COMMIT=") + e + ": a whole number of dispatches up to 1048576 is needed " +
-                 "(0: one command buffer a step)");
-    }
-    return (uint32_t) n;
-}
 
 }  // namespace
 
@@ -137,13 +121,6 @@ struct q4m_ops_base::impl {
     id<MTLResidencySet>  resident;
     q4_dev_info          di;
     uint64_t             n_launches = 0, n_barriers = 0;
-    uint32_t             piece_first = 0;  // MAYA_Q4M_COMMIT
-    // MAYA_Q4M_BARRIERS=0: a barrier between every two launches, whatever they name (q4m_ctx.h, "Order"); read once,
-    // when the backend starts
-    bool serial = [] {
-        const char * e = std::getenv("MAYA_Q4M_BARRIERS");
-        return e != nullptr && *e != '\0' && std::atoi(e) == 0;
-    }();
     std::unordered_map<std::string, id<MTLComputePipelineState>> pso;
 
     // Q4_PROF=1 (as on SYCL): every dispatch in a command buffer of its own, waited for, and its GPU time added to its
@@ -166,12 +143,6 @@ struct q4m_ops_base::impl {
     double   host_launch_s = 0.0, host_wait_s = 0.0;
     uint64_t n_commits = 0, n_drains = 0;
 
-    // map_host on (MAYA_Q4M_NOCOPY unset or not 0)
-    bool map_on = [] {
-        const char * e = std::getenv("MAYA_Q4M_NOCOPY");
-        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
-    }();
-
     // allocations by GPU address and by CPU address (pinned memory is passed around by its CPU address); a buffer of
     // map_host is kept by the GPU address map_host returned, with the bytes asked for (its own buffer is whole pages)
     std::map<uint64_t, mem_block> by_gpu;
@@ -189,7 +160,7 @@ struct q4m_ops_base::impl {
         id<MTLFence>                 fence;         // updated at the end of a piece, waited for after it
         bool                         after_piece = false;  // last is a piece: ev does not cover it yet
         uint32_t                     n_open = 0;    // dispatches encoded on cb
-        uint32_t                     piece  = 0;    // the dispatches cb takes before it is committed
+        uint32_t                     piece  = k_piece_first;  // the dispatches cb takes before it is committed
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> waits;  // to encode at the start of the next one
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> cb_waits;  // the other queue's values cb waits for
         mem_block                    args;          // the ring of large argument structs
@@ -371,10 +342,8 @@ struct q4m_ops_base::impl {
         // command buffer of 6.7 s fails, of 3.5 s passes), and the copy queue's PLE upload of a prompt step waits for
         // the whole step before it (about 7 s at 512 tokens: the second step of a 2,000-token prompt failed).
         // Every value event_wait names was committed by event_record, so it comes (a failed command buffer sets it).
-        if (host_waits) {
-            for (auto & w : s.cb_waits) {
-                wait_value(w.first, w.second);
-            }
+        for (auto & w : s.cb_waits) {
+            wait_value(w.first, w.second);
         }
         s.cb_waits.clear();
         // A failed command buffer (the GPU watchdog's timeout, a fault) signals nothing: its error is noted, and the
@@ -396,13 +365,6 @@ struct q4m_ops_base::impl {
         return v;
     }
 
-    // MAYA_Q4M_PREFILL_FIX=0: a command buffer waits for another queue's event on the GPU only (commit), as before
-    // the fix, for measuring it against the other Metal changes; read once, at the start
-    bool host_waits = [] {
-        const char * e = std::getenv("MAYA_Q4M_PREFILL_FIX");
-        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
-    }();
-
     // the host waits until ev reaches v: polled, first busily, then with sleeps (the GPU's work runs meanwhile)
     static void wait_value(id<MTLSharedEvent> ev, uint64_t v) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -422,10 +384,8 @@ struct q4m_ops_base::impl {
         s.enc = nil;
         pend_clear(s);  // the next command buffer starts after this one ends (its fence wait)
         // the other queue's values it waits for: on the host, as in commit
-        if (host_waits) {
-            for (auto & w : s.cb_waits) {
-                wait_value(w.first, w.second);
-            }
+        for (auto & w : s.cb_waits) {
+            wait_value(w.first, w.second);
         }
         s.cb_waits.clear();
         // A failed piece: its error is noted and the value of the commit after it (the first to signal one) is set,
@@ -484,7 +444,7 @@ struct q4m_ops_base::impl {
             check_cb(s.last);
             s.last = nil;
         }
-        s.piece    = piece_first;  // the GPU is idle: the next step's first piece starts it soon
+        s.piece    = k_piece_first;  // the GPU is idle: the next step's first piece starts it soon
         s.args_pos = 0;
         check_async();
     }
@@ -552,7 +512,7 @@ struct q4m_ops_base::impl {
     }
 
     void pend_add(queue_state & s, const q4m_access * acc) {
-        if (serial || acc == nullptr || acc->unnamed) {
+        if (acc == nullptr || acc->unnamed) {
             s.pend_all = true;
             return;
         }
@@ -576,9 +536,9 @@ struct q4m_ops_base::impl {
         // A piece: once the open command buffer holds its dispatches, it is committed where this launch needs a
         // barrier (the fence after the piece orders it as the barrier would), so the GPU runs it while the host
         // encodes the next, and launches that may overlap stay in one encoder.
-        if (piece_first != 0 && s.cb != nil && s.enc != nil && s.n_open >= s.piece && must_wait(s, acc)) {
+        if (s.cb != nil && s.enc != nil && s.n_open >= s.piece && must_wait(s, acc)) {
             commit_piece(s);
-            s.piece = std::max(piece_first, std::min(s.piece * k_piece_grow, k_piece_max));
+            s.piece = std::min(s.piece * k_piece_grow, k_piece_max);
         }
         id<MTLComputeCommandEncoder> enc = encoder(s);
         [enc setComputePipelineState:ps];
@@ -765,9 +725,7 @@ q4m_ops_base::q4m_ops_base(const std::vector<int> & devices) : p_(new impl) {
         if (m.resident == nil) {
             ctx_fail("residency set: " + ns_err(err));
         }
-        m.piece_first = piece_first_env();
         for (auto & s : m.qs) {
-            s.piece = m.piece_first;
             s.q     = [m.dev newCommandQueue];
             s.ev    = [m.dev newSharedEvent];
             s.fence = [m.dev newFence];
@@ -890,7 +848,7 @@ void * q4m_ops_base::map_host(int dev, const void * p, size_t n) {
     if (dev != 0) {
         ctx_fail("device " + std::to_string(dev) + ": a Mac has one GPU (device 0)");
     }
-    if (!p_->map_on || p == nullptr || n == 0) {
+    if (p == nullptr || n == 0) {
         return nullptr;
     }
     // the whole pages around the bytes: newBufferWithBytesNoCopy takes a page-aligned start and length, and the
@@ -1094,10 +1052,6 @@ uint64_t q4m_ops_base::launches() const {
 
 uint64_t q4m_ops_base::barriers() const {
     return p_->n_barriers;
-}
-
-bool q4m_ops_base::barrier_each() const {
-    return p_->serial;
 }
 
 int q4m_ops_base::live_events() const {

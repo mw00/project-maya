@@ -2,7 +2,7 @@
 //
 // q4m_gemvmc.metal - the GEMV of 2 to 8 columns (a verify step of drafts, a short prompt cut) over Q8_0 rows, for
 // Apple GPUs, in place of the shared q4k_gemv<NT, Q8_0, TC> (gpu/q4k_gemv.h) where it applies (q4m_gemv in
-// metal/q4m_backend.cpp picks it; MAYA_Q4M_MULTICOL=0 turns it off). Bit for bit q4k_gemv:
+// metal/q4m_backend.cpp picks it). Bit for bit q4k_gemv:
 //
 //   q4m_gemvmc_q8_<TC>_<R>   q4m_gemvmc_q8<64, TC, R>: the 16-group g of a work-group owns the R rows
 //                            R * (4 * bx + g) + k, lane l the segments l, l + 16, ... of one Q8_0 block each (n_in a

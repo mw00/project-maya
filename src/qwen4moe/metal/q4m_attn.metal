@@ -11,10 +11,10 @@ constant constexpr int q4m_qsa_pool_nt  = 64;   // gpu/q4g_qsa.cu's q4g_qsa_pool
 constant constexpr int q4m_qsa_score_nt = 256;  // gpu/q4g_qsa.cu's q4g_qsa_score_nt
 constant constexpr int q4m_qsa_topk_nt  = 512;  // gpu/q4g_qsa.cu's q4g_qsa_topk_nt
 
-// q4k_attn's work-group on an Apple GPU (MAYA_Q4M_ATTN, on by default): the same grid, partial slots, group-local
-// layout and arithmetic, with the two inner loops arranged so that each K and V value is read once for several query
-// heads of its kv head (grp = nh/nkv). q4k_attn gives a 16-group one (head, entry) dot at a time and a thread one
-// (head, column) chain at a time, so each value is read grp times. Here:
+// q4k_attn's work-group on an Apple GPU: the same grid, partial slots, group-local layout and arithmetic, with the two
+// inner loops arranged so that each K and V value is read once for several query heads of its kv head (grp = nh/nkv).
+// q4k_attn gives a 16-group one (head, entry) dot at a time and a thread one (head, column) chain at a time, so each
+// value is read grp times. Here:
 //   - the dots: a 16-group per (entry, block of HD heads); lane l runs q4k_kv_dot_t's fma chain over its segments
 //     for the block's heads at once (one load of each K value for all of them, 8 loads ahead), then q4_sum16 per
 //     head;
@@ -291,7 +291,6 @@ inline void q4m_attn_kt(const q4_item & it, unsigned char * lds, const q4a_attn 
 
 Q4M_ENTRY(q4m_attn_prep, q4m_attn_nt, q4a_attn_prep, q4k_attn_prep<q4m_attn_nt>)
 Q4M_ENTRY(q4m_attn, q4m_attn_nt, q4a_attn, q4m_attn_kt<q4m_attn_nt, 8, 8, 16>)
-Q4M_ENTRY(q4m_attn_canon, q4m_attn_nt, q4a_attn, q4k_attn<q4m_attn_nt>)  // MAYA_Q4M_ATTN=0
 Q4M_ENTRY(q4m_attn_merge, q4m_attn_nt, q4a_attn, q4k_attn_merge<q4m_attn_nt>)
 
 Q4M_ENTRY(q4m_qsa_pool, q4m_qsa_pool_nt, q4a_qsa_pool, q4k_qsa_pool<q4m_qsa_pool_nt>)
