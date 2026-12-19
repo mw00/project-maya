@@ -27443,6 +27443,7 @@ class cuda_backend final : public backend {
     int  exch_slot_ = 0;
     uint64_t rebalance_tokens_ = 0;
     uint64_t rebalance_every_ = 512;
+    bool     rebalance_prompt_ = [] { const char * v = std::getenv("MAYA_NC_REBALANCE_PROMPT"); return v != nullptr && std::atoi(v) != 0; }();
     uint64_t mixed_rebalance_swaps_ = 0;
     std::string profile_path_;
     int         profile_save_s_ = 0;   // MAYA_NC_PROFILE_SAVE_S: 0 = only at a clean exit
@@ -27949,6 +27950,10 @@ class cuda_backend final : public backend {
         }
         rebalance_tokens_ += (uint64_t) std::max(0, T);
         if (rebalance_every_ == 0) { return; }
+        // A prompt batch only counts. Swapping in it moves up to two experts a block over the link and uploads four
+        // tables a block - once a batch, 0.9 s of a 2,048-row batch on Flash - for a placement the batch itself is
+        // done with. The swaps wait for decode or the request boundary (MAYA_NC_REBALANCE_PROMPT=1: as before).
+        if (!force_boundary && T >= 16 && !rebalance_prompt_) { return; }
         const uint64_t thresh = force_boundary ? std::min<uint64_t>(64, rebalance_every_) : rebalance_every_;
         if (rebalance_tokens_ < thresh) { return; }
         rebalance_tokens_ = 0;
