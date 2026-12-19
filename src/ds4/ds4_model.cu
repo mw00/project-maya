@@ -15119,6 +15119,7 @@ struct Model::Impl {
         st.store_no_slot = c.no_slot.load(std::memory_order_relaxed);
         st.store_guesses = c.guesses.load(std::memory_order_relaxed);
         st.store_guess_used = c.guess_used.load(std::memory_order_relaxed);
+        st.store_guess_wasted = c.guess_wasted.load(std::memory_order_relaxed);
         st.store_cancelled = c.cancelled.load(std::memory_order_relaxed);
         st.store_put = c.put.load(std::memory_order_relaxed);
         st.store_evicted = c.evicted.load(std::memory_order_relaxed);
