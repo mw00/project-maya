@@ -16,6 +16,7 @@
 #include "q4_dev.h"  // make_gpu_backend (linked when Q4_WITH_CUDA, Q4_WITH_HIP or Q4_WITH_SYCL)
 #include "q4_dev_tiers.h"
 #include "q4_draft.h"
+#include "q4_dflash_drafter.h"
 #include "q4_draft_cal.h"
 #include "q4_gguf.h"
 #include "q4_kv_config.h"
@@ -246,6 +247,9 @@ struct args {
     std::optional<q4::kv_config> kv_override;
     bool                 kv_capabilities = false;
     std::string          drafting    = "auto";
+    bool                 dflash2    = false;
+    std::string          draft_model;
+    int                  draft_window = 0;
     float                spec_min_p  = 0.5f;   // --spec-min-p: the MTP draft's confidence floor
     bool                 spec_min_p_given = false;
     std::string          draft_ids;            // --draft-ids (else MAYA_Q4_DRAFT_IDS): what auto measures with
@@ -344,6 +348,8 @@ const char * const USAGE =
     "  --kv-kvarn-iters N       8 or 16 (default 16) fitting passes\n"
     "  --kv-capabilities        print build pair policy and constraints as JSON, then exit\n"
     "                           KVarN, q4_0, k8v4 and tails require CUDA or HIP and 256-wide heads\n"
+    "  --draft dflash2 --draft-model GGUF [--spec 2..8]\n"
+    "                           CPU proposals, GPU verification, greedy single-slot --ids/--tokens only\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
     "                           drafts checked in one step (greedy tokens unchanged): mtp = the MTP block inside the\n"
     "                           model file, lookup = the conversation's own text, on = both; auto (default): what\n"
@@ -519,6 +525,14 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!why.empty()) {
                 return why;
             }
+        } else if (f == "--draft") {
+            if (!value(v) || v != "dflash2") return "--draft needs dflash2";
+            a.dflash2 = true;
+        } else if (f == "--draft-model") {
+            if (!value(a.draft_model) || a.draft_model.empty()) return "--draft-model needs a GGUF file";
+        } else if (f == "--spec") {
+            if (!value(v) || !to_int(v, 2, 8, n)) return "--spec needs a window of 2..8";
+            a.draft_window = (int) n;
         } else if (f == "--drafting") {
             if (!value(v) || (v != "auto" && v != "on" && v != "off" && v != "mtp" && v != "lookup" &&
                               v != "mtp+lookup")) {
@@ -1131,6 +1145,16 @@ int run(int argc, char ** argv) {
     if (!bad.empty()) {
         return fail(bad, 2);
     }
+    if (a.dflash2 != !a.draft_model.empty() || (a.draft_window && !a.dflash2)) {
+        return fail("use --draft dflash2 --draft-model GGUF [--spec 2..8] together", 2);
+    }
+    if (a.dflash2 && (!a.ids_mode || a.serve || a.parts_check || a.parallel != 1 ||
+                      (a.temperature > 0 && !a.greedy) || !a.dump_logits.empty() ||
+                      !a.mtp.empty() || a.drafting != "auto" ||
+                      (a.backend != "cuda" && a.backend != "hip"))) {
+        return fail("DFlash2 needs greedy single-slot --ids or --tokens on CUDA/HIP without other drafting, "
+                    "--parts-check or --dump-logits", 2);
+    }
     q4::kv_config cfg;
     const auto kv_error = a.kv_options.resolve(a.max_context ? a.max_context : 32768, cfg);
     if (!kv_error.empty()) {
@@ -1567,7 +1591,7 @@ int run(int argc, char ** argv) {
     // the backend
     std::unique_ptr<q4::backend> be;
     try {
-        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup);  // (CPU: n_seq_max = --parallel, as before)
+        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup || a.dflash2);
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }
@@ -1799,7 +1823,15 @@ int run(int argc, char ** argv) {
             m->file().get("tokenizer.ggml.add_space_prefix", space_prefix);
         }
         try {
+            std::unique_ptr<q4::dflash_drafter> draft;
+            if (a.dflash2) {
+                draft.reset(new q4::dflash_drafter(*m, a.draft_model, threads));
+                if (!be->dflash_taps()) return fail("DFlash2 needs mixed HC feature capture", 1);
+                io.trained = draft.get();
+                if (a.draft_window) io.window = a.draft_window;
+            }
             const q4::ids_run_result r = q4::run_ids(*be, io);
+            if (!r.draft_stats.empty()) say("DFlash2: " + r.draft_stats);
             std::string              line = "ids ";
             for (size_t i = 0; i < r.out.size(); ++i) {
                 line += (i ? "," : "") + std::to_string(r.out[i]);

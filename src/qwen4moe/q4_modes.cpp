@@ -3,6 +3,7 @@
 // The engine's small modes besides --serve: see q4_modes.h.
 
 #include "q4_modes.h"
+#include "q4_draft.h"
 
 #include "q4_gguf.h"
 #include "q4_mmproj.h"
@@ -86,6 +87,9 @@ int32_t greedy_pick(const float * logits, uint32_t n_vocab) {
 }
 
 ids_run_result run_ids(backend & be, const ids_run_options & o) {
+    if (o.trained && (o.sampled || !o.dump_logits.empty() || o.window < 2 || o.window > 8)) {
+        throw error("--ids: trained proposals require greedy verification, window 2..8 and no logits dump");
+    }
     const backend_info & bi = be.info();
     if (o.ids.empty()) {
         throw error("--ids: no prompt ids");
@@ -174,7 +178,7 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         ao.cvec       = o.cvec;
         ao.ablate     = o.ablate;
         std::vector<int32_t> argmax_ids;
-        const bool           want_argmax = !smp && !dump.is_open() && bi.fast_greedy_argmax;
+        const bool           want_argmax = !o.trained && !smp && !dump.is_open() && bi.fast_greedy_argmax;
         if (want_argmax) {
             ao.logits_out = nullptr;
             ao.argmax_out = &argmax_ids;
@@ -193,8 +197,37 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         }
 
         const clk::time_point t1 = clk::now();
+        if (o.trained && o.n_predict > 0) {
+            sampler greedy((int32_t) bi.n_vocab);
+            greedy.reset(sampling_params{}, 0);
+            greedy.accept(o.ids.data(), o.ids.size());
+            auto live = o.ids;
+            decode_setup ds;
+            ds.be = &be;
+            ds.seq = seq;
+            ds.live = &live;
+            ds.smp = &greedy;
+            ds.end_mask = is_end.data();
+            ds.prompt = o.ids.data();
+            ds.n_prompt = o.ids.size();
+            ds.max_new = o.n_predict;
+            ds.cvec = o.cvec;
+            ds.ablate = o.ablate;
+            ds.stat_every = 0;
+            ds.draft.window = o.window;
+            ds.draft.n_min = o.window - 1;
+            ds.more.push_back(o.trained);
+            ds.emit = [](const std::string &) {};
+            ds.wrote = [&](int32_t id) { r.out.push_back(id); };
+            spec_decoder decoder(ds);
+            decoder.begin(logits.data());
+            while (!decoder.done()) decoder.round();
+            decoder.settle();
+            r.ended = is_end[(size_t) r.out.back()] != 0;
+            r.draft_stats = decoder.stats().dp_line("");
+        }
         logprob_out lp;  // (its vectors keep their capacity: one sample a token allocates nothing)
-        for (int64_t k = 0; k < o.n_predict; ++k) {
+        for (int64_t k = 0; !o.trained && k < o.n_predict; ++k) {
             const int32_t tok = !argmax_ids.empty()
                                     ? argmax_ids[0]
                                     : (smp ? smp->sample(logits.data(), &lp) : greedy_pick(logits.data(), bi.n_vocab));
