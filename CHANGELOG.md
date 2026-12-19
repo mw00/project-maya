@@ -4,6 +4,12 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## Unreleased
+
+- **Hy4-Flash on two GPUs, `--parallel` above 1:** what the first GPU hands to the second goes through host memory, so that a
+  prompt is read between the running answers on every PC, not only where the IOMMU translates. `HY4_PEER=1` keeps the
+  direct copy, and the start line then says that the answers stand while a prompt is read. One chat: unchanged.
+
 ## v1.2.35 - 2026-12-20
 
 Qwen4 adds opt-in asymmetric KVarN KV caches with a rolling FP16 tail, CUDA KV streaming, and experimental DFlash2 drafting. Intel Arc Pro B65 and B70 (Battlemage G31) gain ahead-of-time SYCL kernels and XMX support across engines, alongside hardened updater verification, multi-engine fixes, and 18 community benchmark rows.

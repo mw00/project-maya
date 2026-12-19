@@ -11827,7 +11827,8 @@ struct Model::Impl {
     // test copy over the very call arrives right (a PHB pair took peer copies and delivered 99.6% of the bytes wrong);
     // else through pinned host memory (hand_off), the same bytes.  HY4_HOST_STAGE=1: host memory for every hand-off;
     // HY4_PEER=1: peer copies tried (and tested) where the IOMMU translates too.  Tensor parallel hands nothing over
-    // between GPUs (the host sums): no peer access there.
+    // between GPUs (the host sums): no peer access there.  Several chats: host memory too, what a prompt read between
+    // the running answers needs (chats_weave) - not with HY4_PEER=1, nor where no prompt is read so
     bool peer_setup(std::string& err) {
         const size_t n = G.size();
         xfer.assign(n * n, kXDriver);
@@ -11845,12 +11846,17 @@ struct Model::Impl {
         const bool force_host = hs && std::atoi(hs) != 0, force_peer = hp && std::atoi(hp) != 0;
         std::vector<char> smmu(n, 0);
         for (size_t i = 0; i < n; ++i) smmu[i] = !force_host && !force_peer && iommu_translates(G[i].dev);
+        const char* ro = std::getenv("HY4_READ_ORDER");
+        const char* la = std::getenv("HY4_LAST_ALONE");
+        const bool weave = o.chats > 1 && rows_env() && chats_plan_why_not(true).empty() &&
+                           !(ro && std::string(ro) == "arrival") && !(la && *la && std::atoi(la) == 0);
         std::vector<std::string> why(n * n);   // (a hand-off through host memory: why)
         for (size_t a = 0; a < n; ++a)
             for (size_t b = 0; b < n; ++b) {
                 if (!used[a * n + b]) continue;
                 if (force_host) why[a * n + b] = "HY4_HOST_STAGE=1";
                 else if (smmu[a] || smmu[b]) why[a * n + b] = "the IOMMU translates the GPUs' DMA";
+                else if (weave && !force_peer) why[a * n + b] = "several chats: a prompt is read between answers";
             }
         // peer access as it always was (each GPU onto the one before it), between neighbours with a hand-off that may
         // be a peer copy
@@ -11962,6 +11968,8 @@ struct Model::Impl {
                     pb.ho_b = piece;
                 }
             }
+        if (weave && !say.empty() && std::find(xfer.begin(), xfer.end(), kXHost) == xfer.end())
+            say += " - no prompt is read between the running answers (HY4_PEER is set)";
         if (!say.empty()) info.push_back("INFO hand-offs between GPUs: " + say);
         return true;
     }
