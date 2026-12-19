@@ -3673,8 +3673,12 @@ class dev_backend final : public q4::backend {
                     all_sm70 = false;
                 }
             }
+            // MAYA_Q4_SHARD_HEAD=1: opt in on non-Volta GPUs too (sm_86/sm_120; default off there)
+            const char * fs_env      = std::getenv("MAYA_Q4_SHARD_HEAD");
+            const bool   force_shard = !opt_.repeatable && fs_env != nullptr && fs_env[0] != '\0' && fs_env[0] != '0';
             const q4::gguf_tensor * ot = m_.w().output;
-            if (all_sm70 && ot != nullptr && ot->type == q4::T_FITQ && ot->fq != nullptr && ot->fq->n_slices() == 1 &&
+            if ((all_sm70 || force_shard) && ot != nullptr && ot->type == q4::T_FITQ && ot->fq != nullptr &&
+                ot->fq->n_slices() == 1 &&
                 plan_.dev.output.data != nullptr && plan_.dev.output.fitq != nullptr &&
                 plan_.dev.output.n_out == (int32_t) hp.n_vocab && plan_.dev.output.n_in == (int32_t) hp.n_embd) {
                 const q4::fitq_matrix_desc & md = ot->fq->slice(0);
@@ -3725,7 +3729,8 @@ class dev_backend final : public q4::backend {
                         }
                     };
                     const char * sp_env = std::getenv("MAYA_Q4_V70_SPLIT_HEAD");
-                    const bool   sp_ok  = (sp_env == nullptr || sp_env[0] == '\0' || sp_env[0] != '0');
+                    // hi5|lo3 packed planes are read only by the Volta kernel path: pack on sm_70 only
+                    const bool sp_ok = all_sm70 && (sp_env == nullptr || sp_env[0] == '\0' || sp_env[0] != '0');
                     if (sp_ok) {
                         const uint64_t       b_hi4 = (uint64_t) V * (uint64_t) (E >> 1);
                         const uint64_t       b_b3  = (uint64_t) V * (uint64_t) (E >> 3);
@@ -3787,9 +3792,12 @@ class dev_backend final : public q4::backend {
                                 (d == head_dev_) ? 0ull
                                                  : (uint64_t) nrs[(size_t) d] * (uint64_t) E +
                                                        align_up((uint64_t) nrs[(size_t) d] * sizeof(uint16_t), 256);
+                            // the shard's own allocations (head_cur + head_logits + peer weights above),
+                            // plus small slack: checked against live free memory after this device's placement,
+                            // so a large fixed margin here would refuse shards that comfortably fit
                             const uint64_t need_d =
                                 peer_w + (uint64_t) out_cap_ * (uint64_t) (E + nrs[(size_t) d]) * 4ull +
-                                (256ull << 20);
+                                (16ull << 20);
                             if (ops_->info(d).mem_free <= need_d) {
                                 fits_all = false;
                             }
@@ -3876,6 +3884,9 @@ class dev_backend final : public q4::backend {
                             head_pin_      = static_cast<float *>(ops_->alloc(
                                 head_dev_, (size_t) head_pin_rows_ * (size_t) V * sizeof(float), q4_mem::host_pinned));
                             sharded_head_  = true;
+                            std::fprintf(stderr,
+                                         "maya-qwen4moe: output head row-sharded across %d GPUs (%s)\n", n_dev_,
+                                         all_sm70 ? "sm70" : "MAYA_Q4_SHARD_HEAD");
                         }
                     }
                 }
