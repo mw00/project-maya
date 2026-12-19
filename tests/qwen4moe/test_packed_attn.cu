@@ -29,7 +29,7 @@ struct allocations {
     }
 };
 
-template<bool Fast = false>
+template<bool Fast = false, int Batch = q4a_attn_ta>
 bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch = true, bool q8 = false) {
     constexpr int start = Fast ? 128 : 127, tcap = 136, test_cells = start + tcap, nh = Fast ? 8 : 2;
     allocations mem;
@@ -137,7 +137,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
         if (!run(512, false)) return false;
     } else
 #endif
-    q4g_attn(nullptr, a);
+    q4g_attn(nullptr, a, Batch);
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
     if (stream) {
         const q4::kv_clock::cache idle(kv.clock_layout, kv.clock_base);
@@ -154,7 +154,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
         if (cudaDeviceSynchronize() != cudaSuccess || live.lookup(0) >= 0 || live.lookup(31) >= 0) return false;
         st->n0 = start;
         st->T = tcap;
-        q4g_attn(nullptr, a);
+        q4g_attn(nullptr, a, Batch);
         if (cudaDeviceSynchronize() != cudaSuccess || live.lookup(0) < 0) return false;
     }
     for (int r = 0; r < test_cells; ++r) {
@@ -222,6 +222,8 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
 
 int main() {
     q4g_attn_check();
+    if (!check<false, 1>(6, 4, 128, false) || !check<false, 4>(3, 2, 0, false, true) ||
+        !check<false, 8>(0, 0, 0, true)) return 1;
 #if defined(Q4_TEST_PACKED_PF)
     q4g_attn_pf_check();
     if (!check<true>(6, 4, 128, false) || !check<true>(4, 4, 0, false) ||

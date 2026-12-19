@@ -42,21 +42,22 @@ static __global__ void Q4_LAUNCH_BOUNDS(512) q4k_seal_entry(q4a_attn_prep a) {
     q4::kvarn::seal_group(q4_item(), lds, a);
 }
 
-template<int K, int V>
-__global__ void Q4_LAUNCH_BOUNDS(64) q4k_packed_entry(q4a_attn a) {
+template<int NT, int K, int V>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_packed_entry(q4a_attn a) {
+    Q4_DYNAMIC_SMEM(float, scratch);
     if (a.pf_fallback && !*a.pf_fallback) return;
-    q4::kvarn::partial<K, V>(q4_item(), a);
+    q4::kvarn::partial<NT, K, V>(q4_item(), a, scratch);
 }
 
 using q4g_partial_fn = void (*)(q4a_attn);
 
-template<int I = 0> static q4g_partial_fn q4g_packed_fn(int k, int v) {
-    if (k == 0 && v == 0) return &q4k_packed_entry<0, 0>;
+template<int NT, int I = 0> static q4g_partial_fn q4g_packed_fn(int k, int v) {
+    if (k == 0 && v == 0) return &q4k_packed_entry<NT, 0, 0>;
     constexpr int K = 2 + I / 7, V = 2 + I % 7;
     if constexpr (q4::kvarn_pair(K, V)) {
-        if (k == K && v == V) return &q4k_packed_entry<K, V>;
+        if (k == K && v == V) return &q4k_packed_entry<NT, K, V>;
     }
-    if constexpr (I < 48) return q4g_packed_fn<I + 1>(k, v);
+    if constexpr (I < 48) return q4g_packed_fn<NT, I + 1>(k, v);
     else throw q4::error("attn: KVarN pair not compiled");
 }
 #endif
@@ -114,7 +115,14 @@ void q4g_attn(q4g_stream_t s, const q4a_attn & a0, int ta) {
     const uint64_t lds = q4k_attn_args_check(a0, ta);
 #if !defined(Q4_GPU_EMU)
     if (q4k_packed(a0.kv) && a0.kv.hd != 256) throw q4::error("packed KV requires head dimension 256");
-    auto * packed = q4k_packed(a0.kv) ? q4g_packed_fn(a0.kv.k_bits, a0.kv.v_bits) : nullptr;
+    auto * packed = q4k_packed(a0.kv) ? q4g_packed_fn<64>(a0.kv.k_bits, a0.kv.v_bits) : nullptr;
+#if defined(Q4_GPU_HIP)
+    // Keep the logical warps in a wave64 on the same selected row.
+    constexpr q4g_partial_fn decode = nullptr;
+#else
+    auto * decode = packed && (a0.nh / a0.kv.nkv) % 2 == 0
+                       ? q4g_packed_fn<256>(a0.kv.k_bits, a0.kv.v_bits) : nullptr;
+#endif
     q4g_clock_check(a0.kv);
 #else
     if (q4k_packed(a0.kv)) throw q4::error("packed KV requires CUDA or HIP");
@@ -133,8 +141,11 @@ void q4g_attn(q4g_stream_t s, const q4a_attn & a0, int ta) {
                 Q4_LAUNCH(gather, dim3(128u), dim3(128u), 0, s, a);
                 Q4G_CHECK(Q4G(GetLastError)());
             }
-            Q4_LAUNCH(packed, dim3((unsigned) a.ns_max, (unsigned) ((a.nh + 1) / 2), (unsigned) n),
-                      dim3(64u), 0, s, a);
+            const bool split = decode && n <= 8;
+            auto * kernel = split ? decode : packed;
+            const int blocks = (a.nh + 1) / 2;
+            Q4_LAUNCH(kernel, dim3((unsigned) a.ns_max, (unsigned) blocks, (unsigned) n),
+                      dim3(split ? 256u : 64u), split ? 8 * 258 * sizeof(float) : 0, s, a);
             Q4G_CHECK(Q4G(GetLastError)());
         } else
 #endif
@@ -160,9 +171,15 @@ void q4g_attn_check() {
     q4g_check_kernel(&q4k_invalidate_entry, 1, "CLOCK invalidate");
     q4g_check_kernel(&q4k_plan_entry, 1, "CLOCK plan");
     q4g_check_kernel(&q4k_gather_entry, 128, "CLOCK gather");
-    q4g_check_kernel(&q4k_packed_entry<0, 0>, 64, "standard packed attention");
+    q4g_check_kernel(&q4k_packed_entry<64, 0, 0>, 64, "standard packed attention");
+#if !defined(Q4_GPU_HIP)
+    q4g_check_kernel(&q4k_packed_entry<256, 0, 0>, 256, "standard packed decode");
+#endif
     q4::for_each_kvarn_pair([](int k, int v) {
-        q4g_check_kernel(q4g_packed_fn(k, v), 64, "KVarN attention");
+        q4g_check_kernel(q4g_packed_fn<64>(k, v), 64, "KVarN attention");
+#if !defined(Q4_GPU_HIP)
+        q4g_check_kernel(q4g_packed_fn<256>(k, v), 256, "KVarN decode");
+#endif
     });
 #endif
     q4g_check_kernel(&q4k_attn_prep_entry<q4g_attn_nt>, q4g_attn_nt, "q4k_attn_prep<256>");

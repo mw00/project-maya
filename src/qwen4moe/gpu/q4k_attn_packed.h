@@ -172,27 +172,40 @@ Q4_DEV int selected(const q4a_attn & a, int t, int rank, int e) {
 
 // Fold scores from the original and transformed bases in the same softmax.
 // Only the transformed subtotal needs an inverse Hadamard before the usual merge.
-template<int K, int V>
-Q4_DEV void partial(const q4_item & it, const q4a_attn & a) {
+template<int NT, int K, int V>
+Q4_DEV void partial(const q4_item & it, const q4a_attn & a, float * scratch) {
     const auto & st = *a.seq.step;
     const int s = it.bx(), y = it.bz(), t = a.t0 + y;
     if (t >= st.T) return;
     const int rank = st.n0 + t, kept = q4k_attn_kept(a, t, rank), ns = q4a_attn_ns(kept);
     if (s >= ns) return;
-    const int h0 = it.by() * 2 + it.tid() / 32;
+    // For short batches split 64-row chunks among eight warps and reuse
+    // their unpacked rows across two heads of the same GQA group.
+    const int warp = it.tid() / 32;
+    constexpr bool split = NT == 256;
+    constexpr int heads = split ? 2 : 1;
+    const int h0 = it.by() * 2 + (split ? 0 : warp);
     const int h = h0 < a.nh ? h0 : 0, head = h / (a.nh / a.kv.nkv), lane = it.tid() % 32;
     const float * src = a.q + (int64_t(t) * a.nh + h) * 256;
-    float q[8], rq[8], raw[8] = {}, rot[8] = {};
+    struct state {
+        float q[8], rq[8], raw[8], rot[8];
+        float m, sum;
+    };
+    state acc[heads] = {};
     Q4_UNROLL
-    for (int i = 0; i < 8; ++i) rq[i] = q[i] = src[32 * i + lane];
-    if constexpr (K) {
-        transform(it, rq);
-        transform(it, rq + 4);
+    for (int j = 0; j < heads; ++j) {
+        auto & z = acc[j];
+        z.m = q4k_ninf();
+        Q4_UNROLL
+        for (int i = 0; i < 8; ++i) z.rq[i] = z.q[i] = src[j * 256 + 32 * i + lane];
+        if constexpr (K) {
+            transform(it, z.rq);
+            transform(it, z.rq + 4);
+        }
     }
-    float m = q4k_ninf(), sum = 0.f;
     for (int base = s * 64; base < kept; base += ns * 64) {
         const int end = base + 64 < kept ? base + 64 : kept;
-        for (int e = base; e < end; ++e) {
+        for (int e = base + (split ? warp : 0); e < end; e += split ? 8 : 1) {
             const int cell = selected(a, t, rank, e);
             if (cell < 0) continue;
             const bool tail = q4a_in_tail(a.kv, rank, cell);
@@ -200,33 +213,69 @@ Q4_DEV void partial(const q4_item & it, const q4a_attn & a) {
             const int frame = a.kv.clock_base && !tail ? residency(a.kv, st.slot).lookup(cell / 4) : -1;
             load<K, false>(a.kv, st.slot, cell, head, lane, tail, key, frame);
             load<V, true>(a.kv, st.slot, cell, head, lane, tail, val, frame);
-            float dot = 0.f;
             Q4_UNROLL
-            for (int i = 0; i < 8; ++i) dot = q4x_fma(tail ? q[i] : rq[i], key[i], dot);
-            Q4_UNROLL
-            for (int d = 16; d; d /= 2) dot += q4_shfl_xor(it, dot, d);
-            const float score = dot * a.scale, next = fmaxf(m, score);
-            const float old = q4x_expf(m - next), w = q4x_expf(score - next);
-            sum = q4x_fma(sum, old, w);
-            m = next;
-            Q4_UNROLL
-            for (int i = 0; i < 8; ++i) {
-                raw[i] = q4x_fma(raw[i], old, !K || tail ? val[i] * w : 0.f);
-                if constexpr (K) rot[i] = q4x_fma(rot[i], old, tail ? 0.f : val[i] * w);
+            for (int j = 0; j < heads; ++j) {
+                auto & z = acc[j];
+                float dot = 0.f;
+                Q4_UNROLL
+                for (int i = 0; i < 8; ++i) dot = q4x_fma(tail ? z.q[i] : z.rq[i], key[i], dot);
+                Q4_UNROLL
+                for (int d = 16; d; d /= 2) dot += q4_shfl_xor(it, dot, d);
+                const float score = dot * a.scale, next = fmaxf(z.m, score);
+                const float old = q4x_expf(z.m - next), w = q4x_expf(score - next);
+                z.sum = q4x_fma(z.sum, old, w);
+                z.m = next;
+                Q4_UNROLL
+                for (int i = 0; i < 8; ++i) {
+                    z.raw[i] = q4x_fma(z.raw[i], old, !K || tail ? val[i] * w : 0.f);
+                    if constexpr (K) z.rot[i] = q4x_fma(z.rot[i], old, tail ? 0.f : val[i] * w);
+                }
             }
         }
     }
-    if constexpr (K) {
-        transform(it, rot);
-        transform(it, rot + 4);
-    }
-    if (h0 >= a.nh) return;
-    auto * out = a.part + ((int64_t(y) * a.nh + h) * q4a_attn_slots + s) * 258;
     Q4_UNROLL
-    for (int i = 0; i < 8; ++i) out[i * 32 + lane] = raw[i] + rot[i];
-    if (!lane) {
-        out[256] = m;
-        out[257] = sum;
+    for (int j = 0; j < heads; ++j) {
+        auto & z = acc[j];
+        if constexpr (K) {
+            transform(it, z.rot);
+            transform(it, z.rot + 4);
+        }
+        if (h0 >= a.nh) return;
+        auto * out = a.part + ((int64_t(y) * a.nh + h + j) * q4a_attn_slots + s) * 258;
+        if constexpr (split) {
+            if (j) q4_sync(it);
+            float * maxima = scratch + 8 * 256;
+            float * sums = maxima + 8;
+            Q4_UNROLL
+            for (int i = 0; i < 8; ++i) scratch[warp * 256 + i * 32 + lane] = z.raw[i] + z.rot[i];
+            if (!lane) {
+                maxima[warp] = z.m;
+                sums[warp] = z.sum;
+            }
+            q4_sync(it);
+            float peak = q4k_ninf();
+            Q4_UNROLL
+            for (int i = 0; i < 8; ++i) peak = fmaxf(peak, maxima[i]);
+            float total = 0.f, value = 0.f;
+            Q4_UNROLL
+            for (int i = 0; i < 8; ++i) {
+                const float w = sums[i] > 0.f ? q4x_expf(maxima[i] - peak) : 0.f;
+                value = q4x_fma(scratch[i * 256 + it.tid()], w, value);
+                total = q4x_fma(sums[i], w, total);
+            }
+            out[it.tid()] = value;
+            if (!it.tid()) {
+                out[256] = peak;
+                out[257] = total;
+            }
+        } else {
+            Q4_UNROLL
+            for (int i = 0; i < 8; ++i) out[i * 32 + lane] = z.raw[i] + z.rot[i];
+            if (!lane) {
+                out[256] = z.m;
+                out[257] = z.sum;
+            }
+        }
     }
 }
 
