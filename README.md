@@ -423,6 +423,15 @@ slowest while the caches fill with what you use.
   load, download and delete models from any app or script. A request for a model that is not loaded swaps to it, and
   `keep_alive` unloads it when idle. `/models/load`, `/models/unload` and `/models/sse` are on by default too
   (`"model_management": false` turns them off).
+- **OpenAI model picker and switching:** with model management on, `/v1/models` (also `/models`) lists prepared
+  configurations using their config filenames without `.json` as stable IDs, plus the current engine's legacy ID
+  when distinct. Each entry has its own context limit and loaded/unloaded state; quantizations sharing a display
+  name remain individually selectable. Send one of these IDs as `model` to `/v1/chat/completions`, `/v1/responses`
+  or `/v1/messages` to select it. For another model, Maya's normal launcher schedules the switch and answers
+  **503 with `Retry-After: 30`**; retry the original request after loading. This is a restart, not a stream that
+  waits across model loading. Direct `serve/server.py` starts cannot switch themselves (409); remote switches
+  retain the native management API-key rule. Existing arbitrary single-engine aliases still work unless they
+  identify another installed configuration. `"model_management": false` keeps the single-engine catalog/behavior.
 - **Thinking:** Off, Low, High (the default) or Max, in Settings or per request, and a **thinking budget** field that
   sets how many tokens the model may think before it answers.
 - **Loop guard:** on by default - an agent that repeats the same tool call with the same result is steered off it.

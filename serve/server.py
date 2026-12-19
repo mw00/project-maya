@@ -3518,6 +3518,7 @@ class Service:
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
         self.status_lock = threading.Lock()
+        self.model_restart_lock = threading.Lock()       # reserve one native model restart, never held for generation
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
@@ -4367,11 +4368,13 @@ class Service:
         return out
 
     def _restart_into(self, p: Path, why: str):
-        _, port = getattr(self, "listen", None) or ("127.0.0.1", None)
-        note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time()}
-        (self.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
-        self.model_restart = {"to": p.name, "why": why, "started": time.time()}
-        threading.Thread(target=self._restart_for_models, args=(p.name, why), daemon=True).start()
+        with self.model_restart_lock:
+            self._restart_busy()                         # two simultaneous API requests must not overwrite the note
+            _, port = getattr(self, "listen", None) or ("127.0.0.1", None)
+            note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time()}
+            (self.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
+            self.model_restart = {"to": p.name, "why": why, "started": time.time()}
+            threading.Thread(target=self._restart_for_models, args=(p.name, why), daemon=True).start()
 
     def _restart_for_models(self, name: str, why: str):
         time.sleep(0.5)                                  # (the answer to the page goes out first)
@@ -7443,21 +7446,32 @@ def make_handler(svc: Service):
             self.end_headers()
             self.answer_started = True
 
+        def _openai_target(self, name) -> bool:
+            """Route known installed config IDs; preserve arbitrary legacy single-engine aliases."""
+            if not getattr(svc, "model_management", False) or not svc.config_path:
+                return True
+            if model_api.find_config(svc.models_root(), name) is None:
+                return True
+            return self._mapi_target(name)
+
         def _mapi_target(self, name) -> bool:
             """The model a chat / generate names: True when it is the one running (or none named); otherwise the answer
             is sent - 404, or the swap to that installed model (Maya starts again with it: a 503 + Retry-After says so)."""
-            run = next((m for m in svc.model_listing() if m["running"]), None)
-            if not name or run is None:
+            if not name or not svc.config_path:
                 return True
             p = model_api.find_config(svc.models_root(), name)
             if p is None:
                 self._json(404, {"error": f"model '{name}' not found, try pulling it first"})
                 return False
-            if p.name == run["file"]:
+            if svc._is_running(p):
                 return True
             if not self._mapi_gate(manage=True):
                 return False
-            if not getattr(svc, "model_restart", None):
+            pending = getattr(svc, "model_restart", None)
+            if pending and pending["to"] != p.name:
+                self._json(409, {"error": "Maya is already switching to another model; retry when it is ready"})
+                return False
+            if not pending:
                 if not os.environ.get("MAYA_RESTART_ON_UPDATE"):
                     self._json(409, {"error": f"{p.name} is installed, but this server was not started by maya.sh or "
                                               "START-MAYA.bat, so it cannot switch models itself: start it with that model"})
@@ -7973,7 +7987,10 @@ def make_handler(svc: Service):
                                               ["text", "image", "video"] if isinstance(svc.vision, Vision) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
-                    self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
+                    entries = [model] if loaded or svc.unloaded else []
+                    if getattr(svc, "model_management", False) and svc.config_path:
+                        entries = model_api.openai_listing(svc.model_listing(), entries[0] if entries else None)
+                    self._json(200, {"object": "list", "data": entries})
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -8142,6 +8159,8 @@ def make_handler(svc: Service):
                     # with; /v1/responses checks its own `input` (serve/responses.py, whose message stays as is))
                     check_messages(req, "input" if path == "/v1/responses" else "messages",
                                    nonempty=path != "/v1/responses")
+                    if not self._openai_target(req.get("model")):
+                        return
                     # file parts (OpenAI file / Responses input_file / Anthropic document): their text, or a
                     # scanned PDF's pages as pictures, before anything reads the messages (serve/attach.py)
                     attach.expand_request(req, {"/v1/responses": "responses", "/v1/messages": "anthropic"}.get(
