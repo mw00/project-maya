@@ -16603,14 +16603,20 @@ __global__ void pack_cpu_moe_req_kernel(const int32_t * __restrict__ rids,
     if (done_flag != nullptr) {
 #if defined(MAYA_USE_SYCL)
         sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        __syncthreads();
+        if (tid == 0) {
+            sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+            const uint32_t s = (seq_in != nullptr) ? *seq_in : seq;
+            nc_sys_store_u32(done_flag, s);
+        }
 #else
         __threadfence_system();
-#endif
         __syncthreads();
         if (tid == 0) {
             const uint32_t s = (seq_in != nullptr) ? (nc_sys_load_u32(seq_in) + seq_off) : seq;
             nc_sys_store_u32(done_flag, s);
         }
+#endif
     }
 }
 
@@ -17397,6 +17403,8 @@ struct Workspace {
     uint8_t * embd_row_h = nullptr;
     int32_t * d_iota = nullptr;
     size_t    embd_row_cap = 0;
+    cudaEvent_t ev_embd_h2d = nullptr;
+    bool        embd_h2d_busy = false;
 #if defined(MAYA_USE_SYCL)
     bool     sycl_xmx_ok = false;
     bool     sycl_has_onemkl = false;
@@ -21723,6 +21731,7 @@ class cuda_backend final : public backend {
                 if (w.embd_row_cap > 0) {
                     if (cudaHostAlloc(&w.embd_row_h, w.embd_row_cap, cudaHostAllocDefault) == cudaSuccess) {
                         host_pinned_allocs_.push_back(w.embd_row_h);
+                        NCCK(cudaEventCreateWithFlags(&w.ev_embd_h2d, cudaEventDisableTiming));
                     } else {
                         (void) cudaGetLastError();
                         w.embd_row_h = nullptr;
@@ -23264,6 +23273,7 @@ class cuda_backend final : public backend {
             for (nc_sumexp_t * p : d.ws.allocs_d) { if (p) cudaFree(p); }
             for (int32_t * p : d.ws.allocs_i) { if (p) cudaFree(p); }
             if (d.ws.embd_row_d) { cudaFree(d.ws.embd_row_d); d.ws.embd_row_d = nullptr; }
+            if (d.ws.ev_embd_h2d) { cudaEventDestroy(d.ws.ev_embd_h2d); d.ws.ev_embd_h2d = nullptr; }
             if (d.ablate_dir) { cudaFree(d.ablate_dir); d.ablate_dir = nullptr; }
 #if defined(MAYA_USE_SYCL)
             for (int i = 0; i < 2; ++i) {
@@ -31165,11 +31175,19 @@ class cuda_backend final : public backend {
             }
         } else if (T > 1 && mtp_token_embd_on_host_ && w.embd_row_h != nullptr && w.d_iota != nullptr &&
                    (size_t) T * mtp_token_embd_.rb <= w.embd_row_cap) {
+            if (w.embd_h2d_busy && w.ev_embd_h2d) {
+                NCCK(cudaEventSynchronize(w.ev_embd_h2d));
+                w.embd_h2d_busy = false;
+            }
             const size_t rb = (size_t) mtp_token_embd_.rb;
             for (int t = 0; t < T; ++t) {
                 std::memcpy(w.embd_row_h + (size_t) t * rb, m_.token_embd->data + (size_t) tokens[t] * rb, rb);
             }
             NCCK(cudaMemcpyAsync(w.embd_row_d, w.embd_row_h, (size_t) T * rb, cudaMemcpyHostToDevice, st0));
+            if (w.ev_embd_h2d) {
+                NCCK(cudaEventRecord(w.ev_embd_h2d, st0));
+                w.embd_h2d_busy = true;
+            }
             if (mtp_token_embd_.type == T_Q8_0) {
                 embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
                     w.embd_row_d, mtp_token_embd_.rb, w.d_iota, w.x, (int) E_, 1);
@@ -31191,9 +31209,17 @@ class cuda_backend final : public backend {
                     uint8_t * dst_r = w.embd_row_d + (size_t) t * mtp_token_embd_.rb;
                     const uint8_t * src_r = m_.token_embd->data + (size_t) tokens[t] * mtp_token_embd_.rb;
                     if (w.embd_row_h != nullptr) {
+                        if (w.embd_h2d_busy && w.ev_embd_h2d) {
+                            NCCK(cudaEventSynchronize(w.ev_embd_h2d));
+                            w.embd_h2d_busy = false;
+                        }
                         uint8_t * pin_r = w.embd_row_h + (size_t) t * mtp_token_embd_.rb;
                         std::memcpy(pin_r, src_r, mtp_token_embd_.rb);
                         NCCK(cudaMemcpyAsync(dst_r, pin_r, mtp_token_embd_.rb, cudaMemcpyHostToDevice, st0));
+                        if (w.ev_embd_h2d) {
+                            NCCK(cudaEventRecord(w.ev_embd_h2d, st0));
+                            w.embd_h2d_busy = true;
+                        }
                     } else {
                         NCCK(cudaMemcpyAsync(dst_r, src_r, mtp_token_embd_.rb, cudaMemcpyHostToDevice, st0));
                     }
@@ -34042,6 +34068,10 @@ class cuda_backend final : public backend {
                     }
                 } else if (token_embd_on_host_ && T > 1 && d.ws.embd_row_h != nullptr && d.ws.d_iota != nullptr &&
                            (size_t) T * token_embd_.rb <= d.ws.embd_row_cap) {
+                    if (d.ws.embd_h2d_busy && d.ws.ev_embd_h2d) {
+                        NCCK(cudaEventSynchronize(d.ws.ev_embd_h2d));
+                        d.ws.embd_h2d_busy = false;
+                    }
                     const size_t rb = (size_t) token_embd_.rb;
                     for (int t = 0; t < T; ++t) {
                         std::memcpy(d.ws.embd_row_h + (size_t) t * rb,
@@ -34049,6 +34079,10 @@ class cuda_backend final : public backend {
                     }
                     NCCK(cudaMemcpyAsync(d.ws.embd_row_d, d.ws.embd_row_h, (size_t) T * rb,
                                          cudaMemcpyHostToDevice, st0));
+                    if (d.ws.ev_embd_h2d) {
+                        NCCK(cudaEventRecord(d.ws.ev_embd_h2d, st0));
+                        d.ws.embd_h2d_busy = true;
+                    }
                     if (token_embd_.type == T_Q8_0) {
                         embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
                             d.ws.embd_row_d, token_embd_.rb, d.ws.d_iota, d.ws.streams, (int) E_, (int) S_);
@@ -34075,9 +34109,17 @@ class cuda_backend final : public backend {
                             uint8_t * dst_r = d.ws.embd_row_d + (size_t) t * token_embd_.rb;
                             const uint8_t * src_r = m_.token_embd->data + (size_t) tokens[t] * token_embd_.rb;
                             if (d.ws.embd_row_h != nullptr) {
+                                if (d.ws.embd_h2d_busy && d.ws.ev_embd_h2d) {
+                                    NCCK(cudaEventSynchronize(d.ws.ev_embd_h2d));
+                                    d.ws.embd_h2d_busy = false;
+                                }
                                 uint8_t * pin_r = d.ws.embd_row_h + (size_t) t * token_embd_.rb;
                                 std::memcpy(pin_r, src_r, token_embd_.rb);
                                 NCCK(cudaMemcpyAsync(dst_r, pin_r, token_embd_.rb, cudaMemcpyHostToDevice, st0));
+                                if (d.ws.ev_embd_h2d) {
+                                    NCCK(cudaEventRecord(d.ws.ev_embd_h2d, st0));
+                                    d.ws.embd_h2d_busy = true;
+                                }
                             } else {
                                 NCCK(cudaMemcpyAsync(dst_r, src_r, token_embd_.rb, cudaMemcpyHostToDevice, st0));
                             }
