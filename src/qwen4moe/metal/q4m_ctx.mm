@@ -111,7 +111,12 @@ struct q4m_ops_base::impl {
     id<MTLLibrary>       lib;
     id<MTLResidencySet>  resident;
     q4_dev_info          di;
-    uint64_t             n_launches = 0;
+    uint64_t             n_launches = 0, n_barriers = 0;
+    // MAYA_Q4_METAL_SERIAL=1: a barrier between every two launches, whatever they name (q4m_ctx.h, "Order")
+    bool serial = [] {
+        const char * e = std::getenv("MAYA_Q4_METAL_SERIAL");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
     std::unordered_map<std::string, id<MTLComputePipelineState>> pso;
 
     // Q4_PROF=1 (as on SYCL): every dispatch in a command buffer of its own, waited for, and its GPU time added to its
@@ -150,6 +155,12 @@ struct q4m_ops_base::impl {
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> cb_waits;  // the other queue's values cb waits for
         mem_block                    args;          // the ring of large argument structs
         size_t                       args_pos = 0;
+        // the launches encoded since the last barrier (or since the encoder began): the ranges they named, whether
+        // one of them writes, whether one named nothing
+        std::vector<q4m_access::span> pend;
+        bool                          pend_write   = false;
+        bool                          pend_all     = false;
+        bool                          pend_weights = false;  // one of them reads weight rows it does not name
     };
     queue_state qs[q4_n_queues];
 
@@ -303,6 +314,7 @@ struct q4m_ops_base::impl {
             [s.enc endEncoding];
             s.enc = nil;
         }
+        pend_clear(s);  // the next command buffer starts after this one ends (its event wait)
         const uint64_t v = s.committed + 1;
         [s.cb encodeSignalEvent:s.ev value:v];
         // The other queue's values this command buffer waits for are waited for here, on the host, before it is
@@ -409,8 +421,50 @@ struct q4m_ops_base::impl {
         return it->second;
     }
 
+    static void pend_clear(queue_state & s) {
+        s.pend.clear();
+        s.pend_write   = false;
+        s.pend_all     = false;
+        s.pend_weights = false;
+    }
+
+    // Whether a launch touching acc (nullptr: memory it does not name) must wait for the launches since the last
+    // barrier: it reads what one of them writes, or writes what one of them reads or writes (q4m_ctx.h, "Order").
+    static bool must_wait(const queue_state & s, const q4m_access * acc) {
+        if (s.pend_all) {
+            return true;
+        }
+        if (acc == nullptr || acc->unnamed) {
+            return !s.pend.empty();
+        }
+        if ((acc->reads_weights && s.pend_write) || (acc->writes_weights && s.pend_weights)) {
+            return true;
+        }
+        for (int i = 0; i < acc->n; ++i) {
+            const q4m_access::span & a = acc->s[i];
+            for (const q4m_access::span & p : s.pend) {
+                if (a.lo < p.hi && p.lo < a.hi && (a.write || p.write)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void pend_add(queue_state & s, const q4m_access * acc) {
+        if (serial || acc == nullptr || acc->unnamed) {
+            s.pend_all = true;
+            return;
+        }
+        for (int i = 0; i < acc->n; ++i) {
+            s.pend.push_back(acc->s[i]);
+            s.pend_write = s.pend_write || acc->s[i].write;
+        }
+        s.pend_weights = s.pend_weights || acc->reads_weights;
+    }
+
     void dispatch(queue_state & s, const char * name, q4m_grid g, int nt, size_t lds, const void * args,
-                  size_t args_bytes) {
+                  size_t args_bytes, const q4m_access * acc) {
         if (g.x == 0 || g.y == 0 || g.z == 0) {
             return;
         }
@@ -448,8 +502,13 @@ struct q4m_ops_base::impl {
         if (lds > 0) {
             [enc setThreadgroupMemoryLength:(lds + 15) & ~(size_t) 15 atIndex:0];
         }
+        if (must_wait(s, acc)) {  // (after the ring's drain above, which ends the launches before it)
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            ++n_barriers;
+            pend_clear(s);
+        }
         [enc dispatchThreadgroups:MTLSizeMake(g.x, g.y, g.z) threadsPerThreadgroup:MTLSizeMake((NSUInteger) nt, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];  // the next call sees this one's writes (in order)
+        pend_add(s, acc);
         ++n_launches;
         if (prof && !prof_host) {
             id<MTLCommandBuffer> cb = s.cb;
@@ -469,9 +528,10 @@ struct q4m_ops_base::impl {
 
     void prof_print() {
         if (prof_host) {
-            std::fprintf(stderr, "prof host: %llu launches, %.1f ms encoding them, %llu command buffers, %llu drains "
-                                 "waiting %.1f ms\n", (unsigned long long) n_launches, host_launch_s * 1e3,
-                         (unsigned long long) n_commits, (unsigned long long) n_drains, host_wait_s * 1e3);
+            std::fprintf(stderr, "prof host: %llu launches, %llu barriers, %.1f ms encoding them, %llu command buffers, "
+                                 "%llu drains waiting %.1f ms\n", (unsigned long long) n_launches,
+                         (unsigned long long) n_barriers, host_launch_s * 1e3, (unsigned long long) n_commits,
+                         (unsigned long long) n_drains, host_wait_s * 1e3);
             return;
         }
         if (!prof || prof_by.empty()) {
@@ -502,7 +562,10 @@ struct q4m_ops_base::impl {
         a.dst = reinterpret_cast<uint8_t *>(dst_gpu);
         a.src = reinterpret_cast<const uint8_t *>(src_gpu);
         a.n   = n;
-        dispatch(s, "q4m_copy", bytes_grid(n), q4m_bytes_nt, 0, &a, sizeof a);
+        q4m_access acc;
+        acc.rd(a.src, n).wr(a.dst, n);
+        acc.writes_weights = true;
+        dispatch(s, "q4m_copy", bytes_grid(n), q4m_bytes_nt, 0, &a, sizeof a, &acc);
     }
 
     void init_library() {
@@ -769,7 +832,10 @@ void q4m_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
             a.dst  = reinterpret_cast<uint8_t *>(d.gpu);
             a.n    = n;
             a.byte = (uint32_t) (byte & 0xff);
-            p_->dispatch(s, "q4m_fill", impl::bytes_grid(n), q4m_bytes_nt, 0, &a, sizeof a);
+            q4m_access acc;
+            acc.wr(a.dst, n);
+            acc.writes_weights = true;
+            p_->dispatch(s, "q4m_fill", impl::bytes_grid(n), q4m_bytes_nt, 0, &a, sizeof a, &acc);
         } else {
             p_->drain(s);
             std::memset(dst, byte, n);
@@ -851,10 +917,10 @@ void q4m_ops_base::graph_free(int graph) {
 }
 
 void q4m_ops_base::launch(const q4_launch & l, const char * name, q4m_grid grid, int nt, size_t lds, const void * args,
-                          size_t args_bytes) {
+                          size_t args_bytes, const q4m_access * acc) {
     const auto t0 = std::chrono::steady_clock::now();
     @autoreleasepool {
-        p_->dispatch(p_->q(l), name, grid, nt, lds, args, args_bytes);
+        p_->dispatch(p_->q(l), name, grid, nt, lds, args, args_bytes, acc);
     }
     p_->host_launch_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -875,6 +941,10 @@ void * q4m_ops_base::host_view(const void * p) const {
 
 uint64_t q4m_ops_base::launches() const {
     return p_->n_launches;
+}
+
+uint64_t q4m_ops_base::barriers() const {
+    return p_->n_barriers;
 }
 
 int q4m_ops_base::live_events() const {

@@ -16,11 +16,15 @@
 // The context keeps every allocation by both addresses and translates them in copy and fill.
 //
 // Order. Every buffer is resident through one MTLResidencySet and untracked (no hazard tracking): the context orders
-// the work itself. Each queue encodes into one compute encoder with a memory barrier after every dispatch (copies and
-// fills are kernels too, q4m_ctx.metal), and each command buffer starts by waiting on its queue's shared event for
-// the one before it, so a queue runs its calls in order. An event is a value of the queue's shared event; a command
-// buffer is committed at event_record and sync. A command buffer that waits for the other queue is committed once the
-// host has seen the values it waits for (macOS's GPU watchdog fails a long wait for the other queue on the GPU).
+// the work itself. Each queue encodes into one concurrent compute encoder, and each command buffer starts by waiting
+// on its queue's shared event for the one before it, so a queue runs its calls in order. Within a command buffer a
+// launch that names the memory it touches (q4m_access: byte ranges read and written) runs after a memory barrier
+// only when it reads what a launch since the last barrier writes, or writes what one of them reads or writes; a
+// launch that names nothing (the default) has a barrier before and after it. Copies and fills are kernels too
+// (q4m_ctx.metal) and name their ranges. MAYA_Q4_METAL_SERIAL=1 puts a barrier between every two launches (for
+// finding a launcher whose ranges miss a byte). An event is a value of the queue's shared event; a command buffer is
+// committed at event_record and sync. A command buffer that waits for the other queue is committed once the host has
+// seen the values it waits for (macOS's GPU watchdog fails a long wait for the other queue on the GPU).
 //
 // Copies (q4_dev.h's contract): device, pinned memory in any direction: a kernel on the queue. From pageable host
 // memory: through a staging ring of pinned memory (asynchronous; the caller may reuse the source at once). To
@@ -44,6 +48,43 @@
 // memory, and the argument struct's bytes (set at buffer index 0).
 struct q4m_grid {
     unsigned x = 1, y = 1, z = 1;
+};
+
+// The memory one launch reads and writes, as byte ranges of GPU addresses (what the argument structs hold), for the
+// barriers of "Order" above. Each range must hold every byte the kernel may touch through that pointer: a range too
+// short lets two launches race. A launcher that cannot bound a pointer (rows chosen on the device by an index it
+// reads) sets unnamed, and the launch is ordered as one that names nothing.
+struct q4m_access {
+    struct span {
+        uint64_t lo = 0, hi = 0;  // [lo, hi)
+        bool     write = false;
+    };
+    static constexpr int cap = 12;
+    span s[cap];
+    int  n = 0;
+    bool unnamed = false;  // touches memory it does not name: a barrier before and after the launch
+    // reads the rows of a weight it does not name, through an expert table: after a barrier when a launch since the
+    // last one writes. Weights are written by copies and fills only (the upload, the tiers' expert copies), and the
+    // context's copies and fills set writes_weights: they wait for every launch with reads_weights since the barrier.
+    bool reads_weights  = false;
+    bool writes_weights = false;
+
+    q4m_access & rd(const void * p, uint64_t bytes) { return add(p, bytes, false); }
+    q4m_access & wr(const void * p, uint64_t bytes) { return add(p, bytes, true); }
+
+  private:
+    q4m_access & add(const void * p, uint64_t bytes, bool w) {
+        if (p == nullptr || bytes == 0) {
+            return *this;
+        }
+        if (n == cap) {
+            unnamed = true;
+            return *this;
+        }
+        const uint64_t a = (uint64_t) (uintptr_t) p;
+        s[n++]           = span{ a, a + bytes, w };
+        return *this;
+    }
 };
 
 class q4m_ops_base : public q4_dev_ops {
@@ -79,20 +120,22 @@ class q4m_ops_base : public q4_dev_ops {
 
     // ---- for the launchers (q4m_backend.mm) and the tests
     // Queue kernel `name` of the library on l. Throws q4::error when the library has no such kernel, when its
-    // pipeline does not run nt threads per work-group at SIMD width 32, or when lds passes the device's limit.
+    // pipeline does not run nt threads per work-group at SIMD width 32, or when lds passes the device's limit. acc:
+    // the memory the launch touches (q4m_access), or nullptr for a launch ordered after and before every other.
     void launch(const q4_launch & l, const char * name, q4m_grid grid, int nt, size_t lds, const void * args,
-                size_t args_bytes);
+                size_t args_bytes, const q4m_access * acc = nullptr);
     template <class A> void launch(const q4_launch & l, const char * name, q4m_grid grid, int nt, size_t lds,
-                                   const A & args) {
-        launch(l, name, grid, nt, lds, &args, sizeof(A));
+                                   const A & args, const q4m_access * acc = nullptr) {
+        launch(l, name, grid, nt, lds, &args, sizeof(A), acc);
     }
     // Whether the library has kernel `name` (the launchers' type switches ask before they launch).
     bool has_kernel(const char * name) const;
     // The CPU address of device or pinned memory at GPU or CPU address p (the tests read results in place after a
     // sync; nullptr when p is in no allocation).
     void * host_view(const void * p) const;
-    // Kernels launched since the context was made (tests, benchmarks).
+    // Kernels launched since the context was made (tests, benchmarks), and the memory barriers queued between them.
     uint64_t launches() const;
+    uint64_t barriers() const;
     int      live_events() const;
 
   private:

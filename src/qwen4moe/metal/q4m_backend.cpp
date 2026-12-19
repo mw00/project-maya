@@ -139,6 +139,109 @@ const char * elem_name(int32_t op) {
     }
 }
 
+// ---- the memory a launch touches (q4m_access, metal/q4m_ctx.h "Order"): each range bounds every byte the body may
+// read or write through that pointer, from the body's indexing. A family whose rows are chosen on the device (column
+// lists, tiles) or whose body these helpers do not describe names nothing, and runs between two barriers.
+
+// rows rows of n values of el bytes, one every ld values: from the first value to past the last
+void acc_rows(q4m_access & c, const void * p, int64_t rows, int64_t ld, int64_t n, bool write, uint64_t el = 4) {
+    if (p == nullptr || rows <= 0 || n <= 0) {
+        return;
+    }
+    if (ld < 0) {
+        c.unnamed = true;
+        return;
+    }
+    const uint64_t b = (uint64_t) ((rows - 1) * ld + n) * el;
+    if (write) {
+        c.wr(p, b);
+    } else {
+        c.rd(p, b);
+    }
+}
+
+// the rows of weight w a body reads: all n_rows rows of a 2-D weight; for a 3-D one of n_expert experts, every
+// expert at its stride, or through the expert table (q4m_access::reads_weights: the table's entries point anywhere)
+void acc_weight(q4m_access & c, const q4_wdesc & w, int64_t n_rows, int64_t n_expert = 0) {
+    if (w.fitq != nullptr) {
+        c.unnamed = true;
+    } else if (w.experts != nullptr) {
+        if (n_expert <= 0) {
+            c.unnamed = true;
+            return;
+        }
+        c.rd(w.experts, (uint64_t) n_expert * sizeof(const uint8_t *));
+        c.reads_weights = true;
+    } else if (w.expert_stride != 0) {
+        if (n_expert <= 0) {
+            c.unnamed = true;
+            return;
+        }
+        c.rd(w.data, (uint64_t) n_expert * w.expert_stride);
+    } else {
+        c.rd(w.data, (uint64_t) n_rows * w.row_bytes);
+    }
+}
+
+// a GEMV or a GEMM over contiguous columns (q4k_mm_store, q4k_mm_col: column t < T reads x row t, writes y row t)
+q4m_access acc_mm(const q4a_mm & a) {
+    q4m_access c;
+    if (a.cols != nullptr || a.tiles != nullptr || a.csx != nullptr || a.epi < q4_epi_none ||
+        a.epi > q4_epi_scale_silu_lo) {
+        c.unnamed = true;
+        return c;
+    }
+    acc_weight(c, a.w, a.w.n_out);
+    acc_rows(c, a.x, a.T, a.ldx, a.w.n_in, false);
+    if (a.epi == q4_epi_scale_silu_lo && a.y2 != nullptr) {  // rows < n_lo into y, the others into y2
+        acc_rows(c, a.y, a.T, a.ldy, a.n_lo, true);
+        acc_rows(c, a.y2, a.T, a.ldy2, a.w.n_out - a.n_lo, true);
+    } else {
+        acc_rows(c, a.y, a.T, a.ldy, a.w.n_out, true);
+    }
+    if (a.epi == q4_epi_col) {
+        c.rd(a.col_scale, (uint64_t) a.T * sizeof(float));
+    }
+    return c;
+}
+
+q4m_access acc_norm(const q4a_norm & a) {
+    q4m_access c;
+    acc_rows(c, a.x, a.rows, a.ldx, a.n, false);
+    acc_rows(c, a.y, a.rows, a.ldy, a.n, true);
+    acc_rows(c, a.w, a.w_groups, a.n, a.n, false);
+    acc_rows(c, a.z, a.rows, a.ldz, a.n, false);
+    if (a.rope != nullptr) {
+        if (a.rope_rows_per <= 0) {
+            c.unnamed = true;
+        } else {
+            acc_rows(c, a.rope, (a.rows + a.rope_rows_per - 1) / a.rope_rows_per, a.rope_ld, a.n_rot, false);
+        }
+    }
+    return c;
+}
+
+// the routed experts' gate/up and down weights: every kernel of the family asks the down table whether a slot's
+// expert is resident (q4m_expert_live)
+void acc_experts(q4m_access & c, const q4a_moe & a, bool gate_up) {
+    if (gate_up) {
+        if (q4a_moe_merged(a)) {
+            acc_weight(c, a.gate_up, 2 * (int64_t) a.n_ff, a.n_expert);
+        } else {
+            acc_weight(c, a.gate, a.n_ff, a.n_expert);
+            acc_weight(c, a.up, a.n_ff, a.n_expert);
+        }
+        if (a.down.experts != nullptr) {
+            c.rd(a.down.experts, (uint64_t) a.n_expert * sizeof(const uint8_t *));
+        }
+    } else {
+        acc_weight(c, a.down, a.n_embd, a.n_expert);
+    }
+    if (a.n_expert <= 0) {
+        c.unnamed = true;
+    }
+}
+
 // a launch: an exception that is not q4::error becomes one naming the family (3.9)
 template <class F> void run(const char * fam, F && f) {
     try {
@@ -173,15 +276,16 @@ void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
     if (a.w.n_out == 0) {
         return;
     }
+    const q4m_access acc = acc_mm(a);
     // a narrow output (a decode column): 64 threads a work-group, four rows each, so the rows spread over more of the
     // GPU's cores (q4m_gemv64_*: the same row per 16-group, the same bits)
     if (q4_gemv_tc(a.T) == 1 && a.w.n_out <= q4m_gemv_small_rows) {
         o.launch(l, typed("q4m_gemv64", a.w.type, 1).c_str(), q4m_grid{ cdiv(a.w.n_out, q4m_gemv_small_nt / 16), 1u, 1u },
-                 q4m_gemv_small_nt, 0, a);
+                 q4m_gemv_small_nt, 0, a, &acc);
         return;
     }
     o.launch(l, typed("q4m_gemv", a.w.type, q4_gemv_tc(a.T)).c_str(), q4m_grid{ cdiv(a.w.n_out, 16), 1u, 1u },
-             Q4_GEMV_NT, 0, a);
+             Q4_GEMV_NT, 0, a, &acc);
 }
 
 void q4m_gemm(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
@@ -192,7 +296,9 @@ void q4m_gemm(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
     // a grouped launch (4.7) has one work-group per 16-column block of every tile (<= 64 columns: four blocks)
     const unsigned gy  = a.tiles != nullptr ? (unsigned) (4 * a.n_tiles) : cdiv(a.T, 16);
     const size_t   lds = (size_t) 16 * (size_t) q4k_gemm_xcol(q4_seg_len(a.w.n_in)) * sizeof(float);
-    o.launch(l, typed("q4m_gemm", a.w.type).c_str(), q4m_grid{ cdiv(a.w.n_out, 16), gy, 1u }, Q4_GEMM_NT, lds, a);
+    const q4m_access acc = acc_mm(a);  // (a grouped launch names nothing: its tiles' columns come from the device)
+    o.launch(l, typed("q4m_gemm", a.w.type).c_str(), q4m_grid{ cdiv(a.w.n_out, 16), gy, 1u }, Q4_GEMM_NT, lds, a,
+             &acc);
 }
 
 void q4m_quant_q8(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
@@ -208,7 +314,8 @@ void q4m_norm(q4m_ops_base & o, const q4_launch & l, const q4a_norm & a) {
     if (a.rows == 0) {
         return;
     }
-    o.launch(l, "q4m_norm_row", q4m_grid{ (unsigned) a.rows, 1u, 1u }, q4m_norm_row_nt, 16, a);
+    const q4m_access acc = acc_norm(a);
+    o.launch(l, "q4m_norm_row", q4m_grid{ (unsigned) a.rows, 1u, 1u }, q4m_norm_row_nt, 16, a, &acc);
 }
 
 void q4m_rope(q4m_ops_base & o, const q4_launch & l, const q4a_rope & a) {
@@ -216,7 +323,15 @@ void q4m_rope(q4m_ops_base & o, const q4_launch & l, const q4a_rope & a) {
     if (a.rows == 0) {
         return;
     }
-    o.launch(l, "q4m_rope", q4m_grid{ q4a_rope_groups_x(a), q4a_rope_groups_y(a), 1u }, q4k_norm_nt, 0, a);
+    q4m_access acc;
+    acc_rows(acc, a.x, a.rows, a.ldx, a.n, false);
+    acc_rows(acc, a.y, a.rows, a.ldy, a.n, true);
+    if (a.rope_rows_per <= 0) {
+        acc.unnamed = true;
+    } else {
+        acc_rows(acc, a.rope, (a.rows + a.rope_rows_per - 1) / a.rope_rows_per, a.rope_ld, a.n_rot, false);
+    }
+    o.launch(l, "q4m_rope", q4m_grid{ q4a_rope_groups_x(a), q4a_rope_groups_y(a), 1u }, q4k_norm_nt, 0, a, &acc);
 }
 
 void q4m_elem(q4m_ops_base & o, const q4_launch & l, const q4a_elem & a) {
@@ -228,7 +343,11 @@ void q4m_elem(q4m_ops_base & o, const q4_launch & l, const q4a_elem & a) {
     if (name == nullptr) {
         throw q4::error("Metal backend: elem: unknown op " + std::to_string(a.op));
     }
-    o.launch(l, name, q4m_grid{ q4a_elem_groups_x(a), q4a_elem_groups_y(a), 1u }, q4k_elem_nt, 0, a);
+    q4m_access acc;
+    acc_rows(acc, a.a, a.rows, a.lda, a.n, false);
+    acc_rows(acc, a.b, a.rows, a.ldb, a.n, false);
+    acc_rows(acc, a.y, a.rows, a.ldy, a.n, true);
+    o.launch(l, name, q4m_grid{ q4a_elem_groups_x(a), q4a_elem_groups_y(a), 1u }, q4k_elem_nt, 0, a, &acc);
 }
 
 void q4m_steer(q4m_ops_base & o, const q4_launch & l, const q4a_steer & a) {
@@ -241,20 +360,38 @@ void q4m_steer(q4m_ops_base & o, const q4_launch & l, const q4a_steer & a) {
 
 void q4m_hc_up_mix(q4m_ops_base & o, const q4_launch & l, const q4a_hc_mix & a) {
     q4a_check_hc_mix(a);
+    const int64_t d = (int64_t) a.hc * a.n_embd;
+    q4m_access    acc;
+    acc_weight(acc, a.w_up, d);
+    acc_rows(acc, a.xn, a.T, a.ldx, d, false);
+    acc_rows(acc, a.lo, a.T, a.ldl, a.w_up.n_in, false);
+    acc_rows(acc, a.mixed, a.T, a.ldm, a.n_embd, true);
     o.launch(l, typed("q4m_hc_up_mix", a.w_up.type).c_str(), q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u },
-             q4m_hc_nt, 0, a);
+             q4m_hc_nt, 0, a, &acc);
 }
 
 void q4m_hc_combine(q4m_ops_base & o, const q4_launch & l, const q4a_hc_combine & a) {
     q4a_check_hc_combine(a);
     const int64_t n = (int64_t) a.T * a.hc * a.n_embd;
-    o.launch(l, "q4m_hc_combine", q4m_grid{ cdiv(n, q4m_hc_nt), 1u, 1u }, q4m_hc_nt, 0, a);
+    q4m_access    acc;  // res in place: one written range
+    acc_rows(acc, a.res, a.T, a.ldr, (int64_t) a.hc * a.n_embd, true);
+    acc_rows(acc, a.blk, a.T, a.ldb, a.n_embd, false);
+    acc_rows(acc, a.inject, a.T, a.hc, a.hc, false);
+    o.launch(l, "q4m_hc_combine", q4m_grid{ cdiv(n, q4m_hc_nt), 1u, 1u }, q4m_hc_nt, 0, a, &acc);
 }
 
 void q4m_router(q4m_ops_base & o, const q4_launch & l, const q4a_router & a) {
     q4a_check_router(a);
+    q4m_access acc;
+    acc_rows(acc, a.logits, a.T, a.ld, a.ne, false);
+    acc_rows(acc, a.sg_logit, a.T, 1, 1, false);
+    acc_rows(acc, a.sel, a.T, a.k0, a.k0, true);
+    acc_rows(acc, a.wts, a.T, a.k0, a.k0, true);
+    acc_rows(acc, a.sg, a.T, 1, 1, true);
+    acc_rows(acc, a.counts, 1, a.ne, a.ne, true);  // (atomic adds)
+    acc.unnamed = acc.unnamed || a.rot_x != nullptr || a.rot_fitq != nullptr;
     o.launch(l, "q4m_router", q4m_grid{ (unsigned) a.T, 1u, 1u }, q4m_moe_nt,
-             q4a_router_lds(q4m_moe_nt, a.ne, a.k0, a.n_groups), a);
+             q4a_router_lds(q4m_moe_nt, a.ne, a.k0, a.n_groups), a, &acc);
 }
 
 void q4m_moe_count(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
@@ -280,8 +417,13 @@ void q4m_moe_up(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
     if (a.k_il == 0) {
         return;
     }
+    q4m_access acc;  // slot t * k0 + j of token t < T, j < k_il: its act row of n_ff values
+    acc_experts(acc, a, true);
+    acc_rows(acc, a.cur, a.T, a.ldx, a.n_embd, false);
+    acc_rows(acc, a.sel, a.T, a.lsel, a.k_il, false);
+    acc_rows(acc, a.act, (int64_t) a.T * a.k0, a.lda, a.n_ff, true);
     o.launch(l, typed("q4m_moe_up", q4a_moe_gu_type(a)).c_str(),
-             q4m_grid{ cdiv(a.n_ff, 16), (unsigned) a.k_il, (unsigned) a.T }, q4m_moe_nt, 0, a);
+             q4m_grid{ cdiv(a.n_ff, 16), (unsigned) a.k_il, (unsigned) a.T }, q4m_moe_nt, 0, a, &acc);
 }
 
 // The slots' d rows in parallel into the lane buffer (q4m_moe_down_dec_*), then the combine in slot order
@@ -292,14 +434,28 @@ void q4m_moe_down(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
     if (a.k_il == 0) {
         return;
     }
+    const int64_t slots = (int64_t) a.T * a.k0;
     if (a.lane != nullptr && a.ldlane >= a.n_embd) {
+        q4m_access dec;  // the slots' d rows into the lane buffer
+        acc_experts(dec, a, false);
+        acc_rows(dec, a.sel, a.T, a.lsel, a.k_il, false);
+        acc_rows(dec, a.act, slots, a.lda, a.n_ff, false);
+        acc_rows(dec, a.lane, slots, a.ldlane, a.n_embd, true);
         o.launch(l, typed("q4m_moe_down_dec", a.down.type).c_str(),
-                 q4m_grid{ cdiv(a.n_embd, 16), (unsigned) (a.T * a.k_il), 1u }, q4m_moe_nt, 0, a);
-        o.launch(l, "q4m_moe_combine", q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u }, q4m_moe_nt, 0, a);
+                 q4m_grid{ cdiv(a.n_embd, 16), (unsigned) (a.T * a.k_il), 1u }, q4m_moe_nt, 0, a, &dec);
+        q4m_moe_combine(o, l, a);
         return;
     }
+    q4m_access acc;  // the dots and the slots' sum in one pass (the lane rows of absent experts read)
+    acc_experts(acc, a, false);
+    acc_rows(acc, a.sel, a.T, a.lsel, a.k_il, false);
+    acc_rows(acc, a.act, slots, a.lda, a.n_ff, false);
+    acc_rows(acc, a.lane, slots, a.ldlane, a.n_embd, false);
+    acc_rows(acc, a.wts, a.T, a.lwt, a.k_il, false);
+    acc_rows(acc, a.sh, a.T, a.ldh, a.n_embd, false);
+    acc_rows(acc, a.out, a.T, a.ldo, a.n_embd, true);
     o.launch(l, typed("q4m_moe_down", a.down.type).c_str(), q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u },
-             q4m_moe_nt, 0, a);
+             q4m_moe_nt, 0, a, &acc);
 }
 
 void q4m_moe_up_slots(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
@@ -325,7 +481,12 @@ void q4m_moe_combine(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
     if (a.k_il == 0) {
         return;
     }
-    o.launch(l, "q4m_moe_combine", q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u }, q4m_moe_nt, 0, a);
+    q4m_access acc;
+    acc_rows(acc, a.lane, (int64_t) a.T * a.k0, a.ldlane, a.n_embd, false);
+    acc_rows(acc, a.wts, a.T, a.lwt, a.k_il, false);
+    acc_rows(acc, a.sh, a.T, a.ldh, a.n_embd, false);
+    acc_rows(acc, a.out, a.T, a.ldo, a.n_embd, true);
+    o.launch(l, "q4m_moe_combine", q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u }, q4m_moe_nt, 0, a, &acc);
 }
 
 void q4m_attn_prep(q4m_ops_base & o, const q4_launch & l, const q4a_attn_prep & a) {
