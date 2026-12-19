@@ -960,6 +960,22 @@ uint64_t gguf_model_file::part_size(size_t i) const {
     return (i < parts_.size() && parts_[i]) ? parts_[i]->size() : 0;
 }
 
+bool gguf_model_file::is_mapped() const {
+    for (const auto & p : parts_) {
+        if (p && p->data() != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void gguf_model_file::unmap_files() {
+    parts_.clear();
+    for (gguf_tensor & t : tensors_) {
+        t.data = nullptr;
+    }
+}
+
 const gguf_kv * gguf_model_file::kv(const std::string & key) const {
     auto it = kv_index_.find(key);
     return it == kv_index_.end() ? nullptr : &kvs_[it->second];

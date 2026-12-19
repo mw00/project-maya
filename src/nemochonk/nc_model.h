@@ -173,6 +173,8 @@ class model {
     const gguf_model_file & file() const { return *file_; }
     gguf_model_file &       file() { return *file_; }
     const gguf_model_file * mtp_file() const { return mtp_file_.get(); }
+    void                    release_file_mappings();
+    bool                    has_file_mappings() const;
     bool                    has_mtp() const { return mtp_ok_; }
     const std::string &     mtp_note() const { return mtp_note_; }
     uint64_t                data_bytes() const { return data_bytes_; }

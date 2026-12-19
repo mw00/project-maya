@@ -837,6 +837,10 @@ int run(int argc, char ** argv) {
         }
     }
 
+    if (!be->needs_file_mappings()) {
+        m->release_file_mappings();
+    }
+
     bool ablate_loaded = false;
     if (!a.ablate_file.empty()) {
         try {

@@ -145,6 +145,10 @@ public:
     size_t              mapped_part_count() const { return parts_.size(); }
     const uint8_t *     part_data(size_t i) const;
     uint64_t            part_size(size_t i) const;
+    bool                is_mapped() const;
+    // Releases all OS file mappings (UnmapViewOfFile/CloseHandle on Windows, munmap on POSIX) and nulls every
+    // tensor's data pointer while keeping parsed metadata (KVs, shapes, paths, byte counts) intact. Idempotent.
+    void                unmap_files();
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
     const std::vector<std::string> & notes() const { return notes_; }

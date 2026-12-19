@@ -23,6 +23,10 @@ if(TARGET nc_test_ablate)
   add_test(NAME nc_test_ablate COMMAND $<TARGET_FILE:nc_test_ablate>)
 endif()
 
+if(TARGET nc_test_unmap_nossd)
+  add_test(NAME nc_test_unmap_nossd COMMAND $<TARGET_FILE:nc_test_unmap_nossd>)
+endif()
+
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME nc_test_engine

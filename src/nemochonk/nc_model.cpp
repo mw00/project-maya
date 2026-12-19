@@ -440,6 +440,9 @@ std::unique_ptr<gguf_model_file> open_mtp_file(const std::string & mpath, const 
 
 wmat wmat_of(const gguf_tensor & t, int64_t expert) {
     if (t.n_dims < 2) { throw error("tensor " + t.name + " is not a matrix"); }
+    if (t.nbytes > 0 && t.data == nullptr) {
+        throw error("tensor " + t.name + " file mapping has been released");
+    }
     wmat w;
     w.type = t.type;
     w.n_in = t.ne[0];
@@ -463,8 +466,20 @@ std::vector<float> tensor_f32(const gguf_tensor & t) {
     }
     std::vector<float> out((size_t) n);
     if (n == 0) { return out; }
+    if (t.data == nullptr) {
+        throw error("tensor " + t.name + " file mapping has been released");
+    }
     dequantize_row(t.type, t.data, out.data(), n);
     return out;
+}
+
+void model::release_file_mappings() {
+    if (file_) { file_->unmap_files(); }
+    if (mtp_file_) { mtp_file_->unmap_files(); }
+}
+
+bool model::has_file_mappings() const {
+    return (file_ && file_->is_mapped()) || (mtp_file_ && mtp_file_->is_mapped());
 }
 
 std::unique_ptr<model> model::load(const std::string & path, const model_load_options & opt) {

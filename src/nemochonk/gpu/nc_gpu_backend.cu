@@ -19240,6 +19240,8 @@ class cuda_backend final : public backend {
                                         const uint32_t e = ord[n_vram + j];
                                         l.exp_tier[e] = 1;
                                         l.backing_tier[e] = 1;
+                                        l.backing_up_h[e] = nullptr;
+                                        l.backing_dn_h[e] = nullptr;
                                         l.ram_slot_of[e] = (int32_t) j;
                                         l.ram_slot_eid[j] = e;
                                         l.up_ptrs_h[e] = nullptr;
@@ -22336,6 +22338,99 @@ class cuda_backend final : public backend {
             mem_.experts_ssd_bytes  = es_b;
         }
         rp_bytes_ = 100 + 16ull * gdp_count_ + state_per;
+        {
+            bool need_map = (env_flag("MAYA_NC_KEEP_MMAP") == 1) ||
+                            !host_regs_.regions.empty() ||
+                            token_embd_on_host_ ||
+                            mtp_token_embd_on_host_ ||
+                            mixed_helper_ ||
+                            any_ssd ||
+                            cpu_moe_tier2_ ||
+                            ablate_capture_on();
+            for (const DevCtx & d : devs_) {
+                if (d.uma_direct) { need_map = true; break; }
+            }
+            auto ptr_in_file = [](const uint8_t * p, const gguf_model_file * gf) -> bool {
+                if (!p || !gf) { return false; }
+                const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+                for (size_t i = 0; i < gf->mapped_part_count(); ++i) {
+                    const uint8_t * base = gf->part_data(i);
+                    const uint64_t  sz   = gf->part_size(i);
+                    if (!base || sz == 0) { continue; }
+                    const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+                    if (a >= b && (uint64_t) (a - b) < sz) { return true; }
+                }
+                return false;
+            };
+            auto check_layer = [&](const LayerGpu & l) {
+                if (need_map) { return; }
+                if (l.has_ssd || l.cpu_in_place || l.has_helper || l.has_host_stage) {
+                    need_map = true;
+                    return;
+                }
+                for (size_t e = 0; e < l.exp_tier.size(); ++e) {
+                    if (l.exp_tier[e] == 2u) { need_map = true; return; }
+                    if (l.exp_tier[e] == 1u) {
+                        if (l.ram_n_parts > 0) {
+                            if (e >= l.ram_slot_of.size() || l.ram_slot_of[e] < 0) {
+                                need_map = true;
+                                return;
+                            }
+                            for (int X = 0; X < l.ram_n_parts; ++X) {
+                                if (!l.up_ram_parts[X] || !l.dn_ram_parts[X]) {
+                                    need_map = true;
+                                    return;
+                                }
+                            }
+                        } else {
+                            const uint8_t * bu = e < l.backing_up_h.size() ? l.backing_up_h[e] : nullptr;
+                            const uint8_t * bd = e < l.backing_dn_h.size() ? l.backing_dn_h[e] : nullptr;
+                            if (!bu || !bd ||
+                                ptr_in_file(bu, &m_.file()) || ptr_in_file(bu, m_.mtp_file()) ||
+                                ptr_in_file(bd, &m_.file()) || ptr_in_file(bd, m_.mtp_file())) {
+                                need_map = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+            for (const auto & l : layers_) { check_layer(l); }
+            if (mtp_) { check_layer(mtp_layer_); }
+            for (const auto & lv : layers_tp_) {
+                for (const auto & l : lv) { check_layer(l); }
+            }
+            for (const auto & l : mtp_tp_) { check_layer(l); }
+            needs_file_mappings_ = need_map;
+            if (!needs_file_mappings_) {
+                auto detach_layer = [&](LayerGpu & l) {
+                    l.h_up_src = nullptr;
+                    l.h_dn_src = nullptr;
+                    l.up_df    = nullptr;
+                    l.dn_df    = nullptr;
+                    for (size_t e = 0; e < l.backing_up_h.size(); ++e) {
+                        if (ptr_in_file(l.backing_up_h[e], &m_.file()) ||
+                            ptr_in_file(l.backing_up_h[e], m_.mtp_file())) {
+                            l.backing_up_h[e] = nullptr;
+                        }
+                    }
+                    for (size_t e = 0; e < l.backing_dn_h.size(); ++e) {
+                        if (ptr_in_file(l.backing_dn_h[e], &m_.file()) ||
+                            ptr_in_file(l.backing_dn_h[e], m_.mtp_file())) {
+                            l.backing_dn_h[e] = nullptr;
+                        }
+                    }
+                };
+                for (auto & l : layers_) { detach_layer(l); }
+                if (mtp_) { detach_layer(mtp_layer_); }
+                for (auto & lv : layers_tp_) {
+                    for (auto & l : lv) { detach_layer(l); }
+                }
+                for (auto & l : mtp_tp_) { detach_layer(l); }
+                m_files_.clear();
+                mtp_files_.clear();
+            }
+        }
     }
 
     ~cuda_backend() override {
@@ -22539,6 +22634,7 @@ class cuda_backend final : public backend {
     }
 
     const backend_info & info() const override { return info_; }
+    bool needs_file_mappings() const override { return needs_file_mappings_; }
     backend_memory memory() const override {
         backend_memory r = mem_;
         r.sequences = 0;
@@ -23574,6 +23670,7 @@ class cuda_backend final : public backend {
 #endif
     bool token_embd_on_host_ = false;
     bool mtp_token_embd_on_host_ = false;
+    bool needs_file_mappings_ = true;
     uint8_t * token_embd_mapped_d_ = nullptr;
     bool use_vram_stage_ = false;
     bool hot_swap_ = false;
@@ -33884,12 +33981,14 @@ class cuda_backend final : public backend {
                 }
                 swapped += (int) bn;
             }
-        } else {
+        } else if (l.ram_n_parts == 0) {
         for (int i = 0; i < lim; ++i) {
             const uint32_t in_eid  = cands[(size_t) i];
             const uint32_t vslot   = vslots[(size_t) i];
             const uint32_t out_eid = (uint32_t) l.vram_slot_eid[vslot];
             if (l.exp_score_h[in_eid] <= l.exp_score_h[out_eid] + margin) { break; }
+            const bool is_ram_swap = (l.exp_tier[in_eid] == 1u && l.ram_slot_of[in_eid] >= 0 && l.up_ram_h && l.dn_ram_h);
+            if (!is_ram_swap && (!l.h_up_src || !l.h_dn_src)) { continue; }
             if (swapped == 0) {
                 if (d.stream) { NCCK(cudaStreamSynchronize(d.stream)); }
                 if (d.copy_h2d_stream) { NCCK(cudaStreamSynchronize(d.copy_h2d_stream)); }
@@ -33898,7 +33997,7 @@ class cuda_backend final : public backend {
 
             uint8_t * v_up = l.up_vram_d + (size_t) vslot * l.up_stride;
             uint8_t * v_dn = l.dn_vram_d + (size_t) vslot * l.dn_stride;
-            if (l.exp_tier[in_eid] == 1u && l.ram_slot_of[in_eid] >= 0 && l.up_ram_h && l.dn_ram_h) {
+            if (is_ram_swap) {
                 const int32_t rslot = l.ram_slot_of[in_eid];
                 uint8_t * r_up_h = l.up_ram_h + (size_t) rslot * l.up_stride;
                 uint8_t * r_dn_h = l.dn_ram_h + (size_t) rslot * l.dn_stride;
