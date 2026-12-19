@@ -11,6 +11,10 @@ set(NC_STANDALONE ON)
 enable_testing()
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/nemochonk.cmake")
 
+add_executable(nc_test_exl3 test_exl3.cpp)
+target_link_libraries(nc_test_exl3 PRIVATE nc_core)
+add_test(NAME nc_test_exl3 COMMAND nc_test_exl3)
+
 if(TARGET nc_test_uma_plan)
   add_test(NAME nc_test_uma_plan COMMAND $<TARGET_FILE:nc_test_uma_plan>)
 endif()

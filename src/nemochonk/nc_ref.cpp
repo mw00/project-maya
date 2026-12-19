@@ -4,6 +4,7 @@
 #include "nc_ref.h"
 
 #include "nc_ablate_capture.h"
+#include "nc_exl3.h"
 #include "nc_quant.h"
 #include "nc_steer.h"
 #include "nc_threads.h"
@@ -390,7 +391,15 @@ struct ref_engine::impl {
     // ---- arithmetic helpers --------------------------------------------------------------------------------------
 
     void decode_row(const wmat & w, int64_t row, float * dst) const {
-        if (w.type == T_F32) {
+        if (w.type == T_EXL3) {
+            int64_t source = row;
+            if (w.perm) {
+                const auto * p = std::find(w.perm, w.perm + w.n_out, row);
+                if (p == w.perm + w.n_out) { throw error("invalid EXL3 row permutation"); }
+                source = p - w.perm;
+            }
+            exl3_decode_row(*w.ex, source, dst);
+        } else if (w.type == T_F32) {
             std::memcpy(dst, w.row(row), (size_t) w.n_in * sizeof(float));
         } else {
             dequantize_row(w.type, w.row(row), dst, w.n_in);
@@ -401,6 +410,10 @@ struct ref_engine::impl {
     void matmul(const wmat & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys) {
         if (T <= 0 || w.n_out <= 0) { return; }
         const int64_t n_in = w.n_in, n_out = w.n_out;
+        if (w.type == T_EXL3) {
+            exl3_matmul(*w.ex, w.perm, x, xs, T, y, ys, tp);
+            return;
+        }
         tp.parallel_for(n_out, [&](int64_t b, int64_t e) {
             vecf buf;
             if (w.type != T_F32) { buf.resize((size_t) n_in); }
