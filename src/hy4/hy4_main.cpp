@@ -1232,94 +1232,71 @@ struct Slots {
     }
 };
 
-int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_more, float sure, int need,
-          const std::string& pack, const LookupArgs& la = LookupArgs{}) {
-    for (const auto& l : m.info_lines()) std::printf("NOTE %s\n", l.c_str());
-    const auto& st0 = m.stats();
-    std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "
-                "vram_slots=%d expert_slots=%d\n",
-                (long long) m.max_ctx(), st0.vram_gb, m.has_mtp() && n_draft > 0 ? 1 : 0, st0.experts_all,
-                st0.experts_vram, st0.experts_vram);
-    for (const auto& l : m.vram_lines()) std::printf("%s\n", l.c_str());   // (the web app's map of the GPUs)
-    if (m.has_dfly2()) std::printf("INFO dfly2=%d draft=%d\n", n_draft > 0 ? 1 : 0, n_draft);
-    if (!m.room_report().empty()) std::printf("INFO %s\n", m.room_report().c_str());   // (--room-report)
-    if (const hy4::VisionGeo* vg = m.vision())   // (serve/hy4_vision.py's Geometry.from_info)
-        std::printf("INFO vision=hy4 image_token=%d image_start=%d image_end=%d vision_patch=%d vision_merge=%d "
-                    "vision_max_pixels=%d vision_min_pixels=%d vision_room=%s vision_room_mib=%zu\n", vg->image_token,
-                    vg->image_start, vg->image_end, vg->patch, vg->merge, vg->max_pixels, vg->min_pixels,
-                    m.vision_room(), m.vision_room_bytes() >> 20);
-    else
-        for (const auto& l : m.info_lines())
-            if (l.rfind("NOTE vision off", 0) == 0) {   // (a tower that did not load: the dashboard says why)
-                std::printf("INFO vision=off\n");
-                break;
-            }
-    // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
-    //  what this one measured free beside it)
-    if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
-    Slots slots(m);
-    slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
-    std::printf("READY %lld stop\n", (long long) m.max_ctx());
+// (PR2) a pinned buffer unpinned before its vector frees it (shared by serve() and decode_round)
+struct Unpin {
+    void* p;
+    bool on;
+    ~Unpin() {
+        if (on) hy4::Model::unpin(p);
+    }
+};
+
+// (PR2) rid-less cancel DONE, used by serve()'s request validation and prefill_step()
+static void done_cancel(size_t n_ids) {
+    std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", n_ids);
     std::fflush(stdout);
-    std::fprintf(stderr, "maya hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, WRAP, "
-                         "QUIT\n");
-#if defined(SIGPIPE)
-    std::signal(SIGPIPE, SIG_IGN);
-#endif
-    // (never freed: its reader thread is detached and wakes at stdin's end, which can come after QUIT while the model
-    //  is still being torn down - a Lines on this stack would be gone by then and its mutex with it)
-    Lines& in = *new Lines;
-    in.start();
-    std::vector<int> state;   // the tokens in the caches, positions 0 ..
-    bool dirty = false;       // (the caches' conversation changed since it was taken back or set aside: Slots::put)
-    std::vector<Held> held;   // the pictures in the caches (their first image token's position, their pixels' hash)
-    struct Unpin {   // (a pinned buffer unpinned before its vector frees it)
-        void* p;
-        bool on;
-        ~Unpin() {
-            if (on) hy4::Model::unpin(p);
-        }
-    };
-    std::vector<float> lg((size_t) m.vocab());
-    Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
-    unsigned long long counter = 0;
-    std::string line, err;
-    auto done_cancel = [&](size_t n_ids) {
-        std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", n_ids);
-        std::fflush(stdout);
-    };
-    while (in.next(line)) {
-        if (line == "QUIT") break;
-        if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, WRAP and QUIT)\n",
-                        line.substr(0, line.find(' ')).c_str());
-            std::fflush(stdout);
-            continue;
-        }
-        (void) m.late_check(false);   // (#1026: what the requests before allocated, against the reserve)
-        in.stop.store(false);
-        in.wrap.store(false);
-        Req r;
-        if (!parse_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
-            std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n");
-            done_cancel(r.ids.size());
-            continue;
-        }
-        std::vector<Pic> pics;
-        if (!r.file.empty() && !read_pics(r.file, pics, err)) {
-            std::printf("ERR %s\n", err.c_str());
-            done_cancel(r.ids.size());
-            continue;
-        }
-        if ((long long) r.ids.size() + std::max(0LL, r.max_new) > m.max_ctx()) {
-            std::printf("ERR the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", r.ids.size(),
-                        r.max_new, (long long) m.max_ctx());
-            done_cancel(r.ids.size());
-            continue;
-        }
-        const double t0 = now() * 1e3;
+}
+
+// (PR2) one conversation's state. N=1 keeps a single instance on serve()'s stack; the
+// fields below are the ones a request's prefill and decode both touch (or that must survive
+// a decode re-entry once N>1 scheduling arrives). decode-only scratch stays local to decode_round().
+struct ConvState {
+    std::vector<int>   state;                 // :1273 the tokens in the caches, positions 0 ..
+    std::vector<Held>  held;                  // :1275 the pictures in the caches
+    bool               dirty = false;        // :1274 caches' conversation changed since put/take
+    Req                r;                     // :1302 this request
+    std::vector<Pic>   pics;                  // :1308 this request's pictures
+    std::string        err;                   // :1286 cross-stage scratch error string (per slot at N>1)
+    double             t0 = 0, t1 = 0;        // :1320 / :1410 prefill -> DONE/STAT
+    size_t             from = 0;             // :1322 shared prefix -> DONE
+    bool               ok = true, cancel = false;   // :1372 prefill outcome -> serve()
+    // decode state (kept per conversation so an answer can be re-entered at N>1)
+    std::mt19937_64    rng;                   // :1426
+    long long          produced = 0;         // :1427
+    long long          d_off = 0, d_acc = 0; // :1431
+    const char*        finish = "length";    // :1428
+    bool               in_think = false;     // :1429
+    int                tok = -1;             // :1430
+    long long          ex0 = 0, cpu0 = 0;    // :1434
+    double             eg0 = 0;              // :1435
+    Extra              extra;                // :1436
+    bool               spec = false;         // :1452
+    float              floor = 0;            // :1453
+    std::vector<int>   drafts;               // :1454
+    Weights            wts;                  // :1455
+    std::vector<float> confs;                // :1456
+    Lookup             lk;                   // :1458
+};
+
+// (PR2) prefill_step: the prompt path of one request, verbatim from serve() (:1320-1424).
+// Returns true to go on to decode, false when the request was finished early (ERR/cancel).
+enum PrefillStep { PF_OK = 1, PF_EARLY = 0 };
+static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
+                         std::vector<float>& lg, std::string& err) {
+    // aliases: bind every ConvState field to its original local name (body stays verbatim)
+    std::vector<int>&  state  = cs.state;
+    std::vector<Held>& held   = cs.held;
+    bool&              dirty  = cs.dirty;
+    Req&               r      = cs.r;
+    std::vector<Pic>&  pics   = cs.pics;
+    double&            t0     = cs.t0;
+    double&            t1     = cs.t1;
+    size_t&            from   = cs.from;
+    bool&              ok     = cs.ok;
+    bool&              cancel = cs.cancel;
+        t0 = now() * 1e3;
         // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
-        size_t from = 0;
+        from = 0;
         while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
         // (a picture before `from` in either the state or the request must be in both, at the same place)
         for (const Held& q : held)
@@ -1364,12 +1341,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 std::printf("ERR %s\n", err.c_str());
                 done_cancel(r.ids.size());
                 state.clear();   // (the caches' pictures are no longer known)
-                continue;
+                return PF_EARLY;   // (PR2) picture_rows error
             }
             for (const Pic& x : pics) held.push_back({x.start, x.hash});
             m.set_images(std::move(rows));
         }
-        bool ok = true, cancel = false;
+        ok = true; cancel = false;
         const int C = std::max(1, m.chunk());
         // (the prompt's last token read alone, on the token path, after the rest: a repeat of this request finds every
         //  token before it in the caches and reads that one alone too - the same row, the same first logits, so the
@@ -1407,33 +1384,66 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
         }
         dirty = true;   // (the caches' conversation is a new one now)
-        const double t1 = now() * 1e3;
+        t1 = now() * 1e3;
         if (!ok) {
             std::printf("ERR %s\n", err.c_str());
             done_cancel(r.ids.size());
             state.clear();
             held.clear();
             m.set_images({});
-            continue;
+            return PF_EARLY;   // (PR2) forward error
         }
         if (cancel) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), t1 - t0, from);
             std::fflush(stdout);
             m.set_images({});
-            continue;
+            return PF_EARLY;   // (PR2) cancel
         }
+    return PF_OK;   // (PR2) prefill done, go to decode
+}
+
+// (PR2) decode_round: one answer's decode loop, verbatim from serve() (:1425-1632).
+// The single `for(;;)` below is the only decode loop in the engine; N slots reuse this function.
+static void decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::vector<float>& lg,
+                         std::string& err, unsigned long long& counter, const std::vector<int>& eos,
+                         int n_draft, float floor0, int n_more, float sure, int need,
+                         const LookupArgs& la) {
+    // aliases: bind ConvState fields to original local names
+    Req&               r       = cs.r;
+    std::vector<int>&  state   = cs.state;
+    std::vector<Held>& held    = cs.held;
+    double&            t0      = cs.t0;
+    double&            t1      = cs.t1;
+    size_t&            from    = cs.from;
+    std::mt19937_64&   rng     = cs.rng;
+    long long&         produced= cs.produced;
+    long long&         d_off   = cs.d_off;
+    long long&         d_acc   = cs.d_acc;
+    const char*&       finish  = cs.finish;
+    bool&              in_think= cs.in_think;
+    int&               tok     = cs.tok;
+    long long&         ex0     = cs.ex0;
+    long long&         cpu0    = cs.cpu0;
+    double&            eg0     = cs.eg0;
+    Extra&             extra   = cs.extra;
+    bool&              spec    = cs.spec;
+    float&             floor   = cs.floor;
+    std::vector<int>&  drafts  = cs.drafts;
+    Weights&           wts     = cs.wts;
+    std::vector<float>& confs  = cs.confs;
+    Lookup&            lk      = cs.lk;
         ++counter;
-        std::mt19937_64 rng(r.seed != 0 ? r.seed : 0x9E3779B97F4A7C15ull * counter);
-        long long produced = 0;
-        const char* finish = "length";
-        bool in_think = r.think_budget > 0 && r.think_end >= 0;
-        int tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
-        long long d_off = 0, d_acc = 0;
+        rng = std::mt19937_64(r.seed != 0 ? r.seed : 0x9E3779B97F4A7C15ull * counter);
+        produced = 0;
+        finish = "length";
+        in_think = r.think_budget > 0 && r.think_end >= 0;
+        tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
+        d_off = 0; d_acc = 0;
         // the decode's own counts (the model's totals less what they were once the prompt was read): the routed
         // experts run, those of them on the CPU lane, the host's n-gram gathers
-        const long long ex0 = (long long) m.stats().experts, cpu0 = (long long) m.stats().cpu_experts;
-        const double eg0 = m.stats().engram_ms;
-        Extra extra;      // (when a step tries a draft more than the usual ones)
+        ex0 = (long long) m.stats().experts; cpu0 = (long long) m.stats().cpu_experts;
+        eg0 = m.stats().engram_ms;
+        // extra is a ConvState member (bound above)
         extra.n_more = n_more;
         extra.need = need;
         auto stat_line = [&]() {
@@ -1449,13 +1459,13 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                                        d_off);
             std::printf(" engram_ms=%.3f\n", produced > 0 ? d_eg / (double) produced : 0.0);
         };
-        const bool spec = m.has_draft() && n_draft > 0 && (r.spec < 0 || r.spec != 0);
-        const float floor = r.conf >= 0.0f ? r.conf : floor0;
-        std::vector<int> drafts;
-        Weights wts;   // (plain sampling's rows)
-        std::vector<float> confs;
+        spec = m.has_draft() && n_draft > 0 && (r.spec < 0 || r.spec != 0);
+        floor = r.conf >= 0.0f ? r.conf : floor0;
+        // drafts is a ConvState member (bound above)
+        // wts is a ConvState member (bound above)
+        // confs is a ConvState member (bound above)
         // (the copy drafts: on with the request's drafts - spec=0 turns both off - the text so far its history)
-        Lookup lk;
+        lk = Lookup{};   // (PR2) full per-request reset (start() does not clear off/acc/rounds)
         lk.on = la.on && la.cap_max > 0 && (r.spec < 0 || r.spec != 0);
         lk.cap_max = std::min(la.cap_max, hy4::k::kMaxWin - 1);
         lk.need = la.need;
@@ -1630,10 +1640,93 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                      r.ids.size(), from, r.ids.size() - from, t1 - t0,
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
+}
+
+int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_more, float sure, int need,
+          const std::string& pack, const LookupArgs& la = LookupArgs{}) {
+    for (const auto& l : m.info_lines()) std::printf("NOTE %s\n", l.c_str());
+    const auto& st0 = m.stats();
+    std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "
+                "vram_slots=%d expert_slots=%d\n",
+                (long long) m.max_ctx(), st0.vram_gb, m.has_mtp() && n_draft > 0 ? 1 : 0, st0.experts_all,
+                st0.experts_vram, st0.experts_vram);
+    for (const auto& l : m.vram_lines()) std::printf("%s\n", l.c_str());   // (the web app's map of the GPUs)
+    if (m.has_dfly2()) std::printf("INFO dfly2=%d draft=%d\n", n_draft > 0 ? 1 : 0, n_draft);
+    if (!m.room_report().empty()) std::printf("INFO %s\n", m.room_report().c_str());   // (--room-report)
+    if (const hy4::VisionGeo* vg = m.vision())   // (serve/hy4_vision.py's Geometry.from_info)
+        std::printf("INFO vision=hy4 image_token=%d image_start=%d image_end=%d vision_patch=%d vision_merge=%d "
+                    "vision_max_pixels=%d vision_min_pixels=%d vision_room=%s vision_room_mib=%zu\n", vg->image_token,
+                    vg->image_start, vg->image_end, vg->patch, vg->merge, vg->max_pixels, vg->min_pixels,
+                    m.vision_room(), m.vision_room_bytes() >> 20);
+    else
+        for (const auto& l : m.info_lines())
+            if (l.rfind("NOTE vision off", 0) == 0) {   // (a tower that did not load: the dashboard says why)
+                std::printf("INFO vision=off\n");
+                break;
+            }
+    // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
+    //  what this one measured free beside it)
+    if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
+    Slots slots(m);
+    slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
+    std::printf("READY %lld stop\n", (long long) m.max_ctx());
+    std::fflush(stdout);
+    std::fprintf(stderr, "maya hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, WRAP, "
+                         "QUIT\n");
+#if defined(SIGPIPE)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    // (never freed: its reader thread is detached and wakes at stdin's end, which can come after QUIT while the model
+    //  is still being torn down - a Lines on this stack would be gone by then and its mutex with it)
+    Lines& in = *new Lines;
+    in.start();
+    ConvState cs;   // (PR2) N=1: one conversation on serve()'s stack
+    std::vector<float> lg((size_t) m.vocab());
+    Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
+    unsigned long long counter = 0;
+    std::string line;   // (PR2) err now lives in ConvState
+    while (in.next(line)) {
+        std::string& err = cs.err;
+        if (line == "QUIT") break;
+        if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, WRAP and QUIT)\n",
+                        line.substr(0, line.find(' ')).c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        (void) m.late_check(false);   // (#1026: what the requests before allocated, against the reserve)
+        in.stop.store(false);
+        in.wrap.store(false);
+        Req& r = cs.r; r = Req{};   // (PR2) reset per request
+        // (PR2) baseline declared Extra/confs fresh in each request's decode segment. Reset them
+        // here (once per admitted request, NOT per decode_round re-entry -- N>1 must keep draft streak).
+        cs.extra = Extra{};
+        cs.confs.clear();
+        if (!parse_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
+            std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n");
+            done_cancel(r.ids.size());
+            continue;
+        }
+        std::vector<Pic>& pics = cs.pics; pics.clear();   // (PR2) reset per request
+        if (!r.file.empty() && !read_pics(r.file, pics, err)) {
+            std::printf("ERR %s\n", err.c_str());
+            done_cancel(r.ids.size());
+            continue;
+        }
+        if ((long long) r.ids.size() + std::max(0LL, r.max_new) > m.max_ctx()) {
+            std::printf("ERR the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", r.ids.size(),
+                        r.max_new, (long long) m.max_ctx());
+            done_cancel(r.ids.size());
+            continue;
+        }
+        // (PR2) prompt path, then decode -- same single loop as mainline v1.2.30
+        if (!prefill_step(cs, m, slots, in, lg, err)) continue;
+        decode_round(cs, m, in, lg, err, counter, eos, n_draft, floor0, n_more, sure, need, la);
     }
-    slots.finish(state, held, dirty);   // (QUIT: the kept conversations to the folder before the engine ends)
+    slots.finish(cs.state, cs.held, cs.dirty);
     return 0;
 }
+
 
 // --bench-lane (no GPU): the CPU lane's routed experts of one layer, n experts a call for one token, at several thread
 // counts - each call's experts picked at random, every expert read once first (the page cache)
