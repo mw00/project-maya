@@ -1283,6 +1283,9 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_128x128_k64_cuda_kernel
         const __half * __restrict__ Wd, const __half * __restrict__ x16,
         const float * __restrict__ x16_scale, float * __restrict__ y, int y_stride,
         int n_out, int n_in, int T, __half * __restrict__ y_h = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -1414,6 +1417,7 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_128x128_k64_cuda_kernel
             __syncwarp();
         }
     }
+#endif
 }
 
 // TF32 Tensor Core GEMM for F32 weight matrices (router, decay, beta, idx_proj) during prefill (T >= 32, n_in % 16 == 0).
@@ -4513,6 +4517,9 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_128x128_k64_cuda_kernel
         const uint16_t * __restrict__ W, const __half * __restrict__ x16,
         const float * __restrict__ x16_scale, float * __restrict__ y, int y_stride,
         int n_out, int n_in, int T, __half * __restrict__ y_h = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -4610,6 +4617,7 @@ __global__ __launch_bounds__(256, 2) void gemm_bf16_wmma_128x128_k64_cuda_kernel
             __syncwarp();
         }
     }
+#endif
 }
 #elif defined(MAYA_USE_HIP)
 // Native RDNA3/3.5/4 BF16 WMMA prefill kernel: 128x64 block tile (8 warps, 2x2 WMMA tiles per warp),
@@ -11583,6 +11591,9 @@ template <int MODE>
 __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                    int score_stride, int T, int n_vis_base) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ union {
         struct {
@@ -11698,6 +11709,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
         }
         __syncwarp();
     }
+#endif
 }
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
 __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
@@ -16244,6 +16256,9 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_128x64_k64_k
     const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ tile_u,
     const int32_t * __restrict__ tile_c0, const int32_t * __restrict__ d_n_items,
     const __half * __restrict__ x16, const float * __restrict__ x16_scale, __half * __restrict__ y_h) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -16410,6 +16425,7 @@ __global__ __launch_bounds__(256, 2) void moe_up_mxfp4_grouped_wmma_128x64_k64_k
         }
         if (!FLAT_TILES && c0 + 64 < c_end) { __syncthreads(); }
     }
+#endif
 }
 
 // 128x64x64 CUDA MXFP4 grouped WMMA Down kernel (Volta sm_70+, 27.6 KiB SMEM -> 2 CTAs/SM).
@@ -16420,6 +16436,9 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_128x6
     const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ tile_u,
     const int32_t * __restrict__ tile_c0, const int32_t * __restrict__ d_n_items,
     const float * __restrict__ wts, const __half * __restrict__ x_h, float * __restrict__ slot_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
+    __trap();
+#else
     using namespace nvcuda;
     __shared__ __align__(16) union {
         struct {
@@ -16577,6 +16596,7 @@ __global__ __launch_bounds__(256, 2) void moe_down_slot_mxfp4_grouped_wmma_128x6
         }
         if (!FLAT_TILES && c0 + 64 < c_end) { __syncthreads(); }
     }
+#endif
 }
 #endif
 
