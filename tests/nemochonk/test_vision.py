@@ -214,6 +214,62 @@ def run_serve_geni(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, backen
     return toks, info_line
 
 
+def check_image_prefix(engine, gguf, mmproj, backend, parallel, prompt, single, rgb1, rgb2, span2):
+    """Reuse the previous turn only when the images covering it are unchanged."""
+    cmd = [engine, "--serve", "--model", str(gguf), "--mmproj", str(mmproj), "--backend", backend,
+           "--kv", "f32", "--max-context", "128", "--drafting", "off", "--parallel", str(parallel)]
+    if backend != "cpu":
+        cmd += ["--gpus", "0"]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def request(ids, pictures, cold=False):
+            rid = "rid=1 " if parallel > 1 else ""
+            op = "GENI" if pictures else "GEN"
+            image = f"{pictures} " if pictures else ""
+            proc.stdin.write(f"{op} 4 {rid}temperature=0 cold={int(cold)} {image}{','.join(map(str, ids))}\n")
+            proc.stdin.flush()
+            tokens = []
+            for line in proc.stdout:
+                fields = line.split()
+                assert not line.startswith(("ERR ", "REFUSED ")), line
+                if line.startswith("T "):
+                    tokens.append(int(fields[-1]))
+                if line.startswith("DONE "):
+                    assert len(tokens) == 4, line
+                    return tokens, int(fields[-3])
+            raise AssertionError("engine ended before DONE")
+
+        assert any(line.startswith("READY ") for line in proc.stdout)
+        reply, reused = request(prompt, single)
+        assert reused == 0
+        prefix = prompt + reply + [5, 6]
+        extended = prefix + span2 + [4]
+        pair = single.with_name("append.mmi1")
+        write_mmi1(pair, [(2, rgb1), (len(prefix), rgb2)])
+        warm, reused = request(extended, pair)
+        assert len(prompt) <= reused <= len(prefix), (backend, parallel, reused)
+        assert request(extended, pair, cold=True) == (warm, 0)
+        # A client may omit generated reasoning, putting the next image before the old
+        # end. A differing text token still bounds reuse to an earlier restore point.
+        short = prompt + [5] + span2 + [4]
+        early = single.with_name("early.mmi1")
+        write_mmi1(early, [(2, rgb1), (len(prompt) + 1, rgb2)])
+        request(prompt, single)
+        warm, reused = request(short, early)
+        assert 0 < reused <= len(prompt), (backend, parallel, reused)
+        assert request(short, early, cold=True) == (warm, 0)
+        changed = single.with_name("changed.mmi1")
+        write_mmi1(changed, [(2, 255 - rgb1), (len(prefix), rgb2)])
+        request(prompt, single)
+        assert request(extended, changed)[1] == 0
+        assert request(extended, single)[1] == 0
+        # The second picture now overlaps identical placeholder IDs cached as ordinary text.
+        assert request(extended, pair)[1] == 0
+        assert request(extended, None)[1] == 0
+        proc.stdin.write("QUIT\n")
+        proc.stdin.flush()
+        assert proc.wait(timeout=30) == 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True)
@@ -305,6 +361,9 @@ def main() -> int:
             toks2_mtp, _ = run_serve_geni(a.engine, gguf, mmproj, be, "mtp", prompt2, mmi1_two, "spec=4 spec_mtp=1")
             print(f"[{be}] GENI two-img    MTP off={toks2_off} mtp={toks2_mtp}")
             assert toks2_off == toks2_mtp and len(toks2_off) == 8, (be, toks2_off, toks2_mtp)
+
+            for parallel in (1, 2):
+                check_image_prefix(a.engine, gguf, mmproj, be, parallel, prompt1, mmi1_single, rgb1, rgb2, span2)
 
     print("ALL VISION TESTS PASS")
     return 0
