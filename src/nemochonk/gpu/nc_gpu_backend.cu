@@ -32656,6 +32656,8 @@ class cuda_backend final : public backend {
 
     void lend_attach(SeqGpu & s) {
         if (!lend_on()) { return; }
+        // with K/V streaming the VRAM buffers are a window of kv_res_ rows in use as a ring: no tail to lend
+        if (kv_stream_on_) { return; }
         const size_t S = lend_slot_bytes_;
         const size_t rbs[3] = {kv_row_bytes(kv_mode_, D_), kv_row_bytes(kv_mode_, Vd_), kv_row_bytes(kv_mode_, Id_)};
         for (const auto & kv : s.kv) {
