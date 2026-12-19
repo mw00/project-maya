@@ -352,6 +352,10 @@ class dev_backend final : public q4::backend {
         std::vector<q4_dev_info> dis((size_t) n_dev_);
         for (int d = 0; d < n_dev_; ++d) {
             dis[(size_t) d]       = ops_->info(d);
+            if (opt.kv_override && (hp.head_dim != 256 ||
+                (dis[(size_t) d].backend != "cuda" && dis[(size_t) d].backend != "hip"))) {
+                throw error("GPU backend: extended KV requires CUDA or HIP with 256-wide heads");
+            }
             parts_[(size_t) d].dev = d;
             parts_[(size_t) d].di  = dis[(size_t) d];
             parts_[(size_t) d].L   = q4_launch{d, q4_queue_compute};
@@ -517,9 +521,6 @@ class dev_backend final : public q4::backend {
 
         // KV page cell size is model-global across all devices.
         const q4_kv_layout kl_ref = plan_kv(0, (int32_t) hp.n_layer, mtp_);
-        if (opt.kv_override) {
-            throw error("GPU backend: extended KV requires integrated attention and state support");
-        }
         page_cells_               = kl_ref.page_cells;
         max_pg_                   = (int32_t) ((opt.n_ctx + page_cells_ - 1) / page_cells_);
         pages_.reset(new q4_kv_pages(n_s_ * max_pg_, page_cells_, n_s_, max_pg_));
