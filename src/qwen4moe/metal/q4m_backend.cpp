@@ -15,8 +15,8 @@
 //
 // Metal's 32 KiB of group-local memory: the canonical GEMM's x tile drops its padding (Q4K_GEMM_PAD 0, gpu/q4k_gemm.h)
 // and gdn_wy runs the scan (the WY form's matrices take 34 KiB). The norm runs a row per work-group (q4m_norm_row).
-// All of these keep the bits. FITQ and its 8-bit group-128 repack have no Metal kernels yet: a model of them is
-// refused.
+// All of these keep the bits. FITQ and its 8-bit group-128 repack have no Metal kernels yet: make_gpu_backend refuses
+// a FITQ model before any upload.
 
 #if !defined(Q4_GPU_EMU)
 #    define Q4_GPU_EMU 1  // the host side of the body headers (see above); no body is compiled here
@@ -616,6 +616,11 @@ std::vector<q4_dev_info> probe_gpu_devices() {
 }
 
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt) {
+    // refused before the device, the kernel library and the weights' upload
+    if (m.file().is_fitq()) {
+        throw q4::error("Metal backend: the model has FITQ weights, and the Metal backend has no FITQ kernels: use a "
+                        "GGUF quant of the model");
+    }
     return make_dev_backend(m, opt, make_gpu_dev_ops(opt));
 }
 

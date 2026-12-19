@@ -160,7 +160,7 @@ jobs:
                   id<MTLDevice> d = MTLCreateSystemDefaultDevice();
                   if (d == nil || src == nil) { printf("no Metal device or no source\n"); return 2; }
                   MTLCompileOptions * o = [MTLCompileOptions new];
-                  o.languageVersion = MTLLanguageVersion4_1;
+                  o.languageVersion = (MTLLanguageVersion) ((4 << 16) + 1);  // 4.1 (the macOS 26 SDK lacks the name)
                   o.mathMode = MTLMathModeSafe;
                   o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
                   NSError * e = nil;
