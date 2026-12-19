@@ -7,6 +7,7 @@
 #include "q4_metal.h"  // first: the shared headers below need its limits
 #include "../gpu/q4k_elem.h"
 #include "../gpu/q4k_norm.h"
+#include "q4m_args.h"
 
 // One work-group of 256 threads a row (grid (rows)): the first 16-group sums the row's squares by the canonical
 // order with direct loads (q4k_sumsq16: the bits of the staged sum), the scale goes through group-local memory, and
@@ -51,6 +52,28 @@ inline void q4m_norm_row_body(const q4_item & it, unsigned char * lds, const q4a
     }
 }
 Q4M_ENTRY(q4m_norm_row, q4m_norm_row_nt, q4a_norm, q4m_norm_row_body)
+
+// hc_combine, then the grouped norm of the rows it wrote, in one launch (q4m_hc_combine_norm, metal/q4m_launch.h):
+// one work-group of 256 threads a row r = t * hc + s (grid (T * hc)). The row's combine with q4k_hc_combine's
+// arithmetic (w = 2 * sigmoid(inject), then blk * w, then that plus res), a barrier of the work-group that makes its
+// device writes visible to it, then q4m_norm_row_body over row r: the bits of the two launches, with one launch and
+// one buffer barrier fewer. The launcher checks that row r of the norm is stream s of token t of the combine.
+inline void q4m_hc_combine_norm_body(const q4_item & it, unsigned char * lds, const q4m_hc_norm_args & a) {
+    const q4a_hc_combine & c   = a.c;
+    const int64_t          r   = it.bx();
+    const int64_t          t   = r / c.hc;
+    const int64_t          s   = r - t * c.hc;
+    const float            w   = 2.0f * q4x_sigmoid(c.inject[t * c.hc + s]);
+    float *                res = c.res + t * c.ldr + s * c.n_embd;
+    const float *          blk = c.blk + t * c.ldb;
+    for (int i = it.tid(); i < c.n_embd; i += q4m_norm_row_nt) {
+        const float b = blk[i] * w;
+        res[i]        = b + res[i];
+    }
+    q4_sync(it);
+    q4m_norm_row_body(it, lds, a.n);
+}
+Q4M_ENTRY(q4m_hc_combine_norm, q4m_norm_row_nt, q4m_hc_norm_args, q4m_hc_combine_norm_body)
 Q4M_ENTRY(q4m_rope, q4k_norm_nt, q4a_rope, q4k_rope<q4k_norm_nt>)
 
 #define Q4M_ELEM(O) Q4M_ENTRY(q4m_elem_##O, q4k_elem_nt, q4a_elem, q4k_elem<q4k_elem_nt, q4_elem_##O>)

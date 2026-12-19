@@ -3,9 +3,9 @@
 // test_ctx_metal.mm - the Metal device context (src/qwen4moe/metal/q4m_ctx.h; docs/qwen4moe/GPU_DESIGN.md 5.7): the
 // device's facts, memory of both kinds by its addresses, copies in every direction (pageable uploads through the
 // staging ring and around it, downloads, device to device, pinned), fills, the order of a queue across command
-// buffers, events between the two queues, the barriers inside a command buffer, refusals (host_mapped, a second device, peers, graphs, a kernel the library
-// lacks, too much group-local memory), and a kernel through launch. Without a Metal GPU of family Apple7 on macOS 27
-// it skips (exit 77).
+// buffers, events between the two queues, the barriers inside a command buffer, refusals (host_mapped, a second
+// device, peers, graphs, a kernel the library lacks, too much group-local memory), and a kernel through launch.
+// Without a Metal GPU of family Apple7 on macOS 27 it skips (exit 77).
 
 #include "metal/q4m_args.h"
 #include "metal/q4m_ctx.h"

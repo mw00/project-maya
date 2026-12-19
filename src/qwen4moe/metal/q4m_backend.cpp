@@ -42,6 +42,8 @@
 #include "../gpu/q4k_qsa.h"
 #include "../gpu/q4k_selftest.h"
 #include "../q4_dev_forward.h"
+#include "../q4_dev_hcfast.h"
+#include "q4m_args.h"
 #include "q4m_ctx.h"
 #include "q4m_launch.h"
 
@@ -380,6 +382,40 @@ void q4m_hc_combine(q4m_ops_base & o, const q4_launch & l, const q4a_hc_combine 
     o.launch(l, "q4m_hc_combine", q4m_grid{ cdiv(n, q4m_hc_nt), 1u, 1u }, q4m_hc_nt, 0, a, &acc);
 }
 
+// Row r of the norm must be stream s of token t (r = t * hc + s): it reads the residual the combine writes, rows of
+// n_embd. The norm's output, z and rope stay apart from what the combine reads and writes, since another work-group
+// may still be combining its row while one writes its norm.
+bool q4m_hc_combine_norm(q4m_ops_base & o, const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) {
+    q4a_check_hc_combine(c);
+    q4a_check_norm(n);
+    const int64_t d = (int64_t) c.hc * c.n_embd;
+    if (c.T <= 0 || c.hc <= 0 || n.x != c.res || n.ldx != c.n_embd || c.ldr != d || n.n != c.n_embd ||
+        (int64_t) n.rows != (int64_t) c.T * c.hc || n.z != nullptr || n.rope != nullptr || n.y == nullptr) {
+        return false;
+    }
+    q4m_access cw, nw;  // the combine's ranges, the norm's output
+    acc_rows(cw, c.res, c.T, c.ldr, d, true);
+    acc_rows(cw, c.blk, c.T, c.ldb, c.n_embd, false);
+    acc_rows(cw, c.inject, c.T, c.hc, c.hc, false);
+    acc_rows(nw, n.y, n.rows, n.ldy, n.n, true);
+    if (cw.unnamed || nw.unnamed || nw.n != 1) {
+        return false;
+    }
+    for (int i = 0; i < cw.n; ++i) {
+        if (nw.s[0].lo < cw.s[i].hi && cw.s[i].lo < nw.s[0].hi) {
+            return false;
+        }
+    }
+    q4m_access acc = cw;
+    acc_rows(acc, n.y, n.rows, n.ldy, n.n, true);
+    acc_rows(acc, n.w, n.w_groups, n.n, n.n, false);
+    q4m_hc_norm_args a;
+    a.c = c;
+    a.n = n;
+    o.launch(l, "q4m_hc_combine_norm", q4m_grid{ (unsigned) n.rows, 1u, 1u }, q4m_norm_row_nt, 16, a, &acc);
+    return true;
+}
+
 void q4m_router(q4m_ops_base & o, const q4_launch & l, const q4a_router & a) {
     q4a_check_router(a);
     q4m_access acc;
@@ -640,9 +676,23 @@ namespace {
 // ================================================================================================================
 // the ops object: q4_dev_ops over the launchers above, and q4_dev_fb (the fallback kernels, the path switches)
 
-class q4m_ops final : public q4m_ops_base, public q4_dev_fb {
+class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfast_ops {
   public:
     explicit q4m_ops(const std::vector<int> & devices) : q4m_ops_base(devices) {}
+
+    // q4_dev_hcfast_ops: the combine and the norm in one launch with their bits (any mode, as the canonical pair),
+    // unless MAYA_Q4M_BARRIERS=0 asks for the launches as before; every other hook declines
+    void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
+        run("hc_combine_norm", [&] {
+            if (!barrier_each() && q4m_hc_combine_norm(*this, l, c, n)) {
+                return;
+            }
+            q4m_hc_combine(*this, l, c);
+            q4m_norm(*this, l, n);
+        });
+    }
+    bool shexp_gu_swiglu(const q4_launch &, const q4a_mm &, const q4a_mm &, float *) override { return false; }
+    bool gdn_step_t1(const q4_launch &, const q4a_gdn &) override { return false; }
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
         run("fallback", [&] {

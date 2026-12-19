@@ -112,10 +112,11 @@ struct q4m_ops_base::impl {
     id<MTLResidencySet>  resident;
     q4_dev_info          di;
     uint64_t             n_launches = 0, n_barriers = 0;
-    // MAYA_Q4_METAL_SERIAL=1: a barrier between every two launches, whatever they name (q4m_ctx.h, "Order")
+    // MAYA_Q4M_BARRIERS=0: a barrier between every two launches, whatever they name (q4m_ctx.h, "Order"); read once,
+    // when the backend starts
     bool serial = [] {
-        const char * e = std::getenv("MAYA_Q4_METAL_SERIAL");
-        return e != nullptr && std::atoi(e) != 0;
+        const char * e = std::getenv("MAYA_Q4M_BARRIERS");
+        return e != nullptr && *e != '\0' && std::atoi(e) == 0;
     }();
     std::unordered_map<std::string, id<MTLComputePipelineState>> pso;
 
@@ -528,8 +529,8 @@ struct q4m_ops_base::impl {
 
     void prof_print() {
         if (prof_host) {
-            std::fprintf(stderr, "prof host: %llu launches, %llu barriers, %.1f ms encoding them, %llu command buffers, "
-                                 "%llu drains waiting %.1f ms\n", (unsigned long long) n_launches,
+            std::fprintf(stderr, "prof host: %llu launches, %llu barriers, %.1f ms encoding them, %llu command "
+                                 "buffers, %llu drains waiting %.1f ms\n", (unsigned long long) n_launches,
                          (unsigned long long) n_barriers, host_launch_s * 1e3, (unsigned long long) n_commits,
                          (unsigned long long) n_drains, host_wait_s * 1e3);
             return;
@@ -945,6 +946,10 @@ uint64_t q4m_ops_base::launches() const {
 
 uint64_t q4m_ops_base::barriers() const {
     return p_->n_barriers;
+}
+
+bool q4m_ops_base::barrier_each() const {
+    return p_->serial;
 }
 
 int q4m_ops_base::live_events() const {

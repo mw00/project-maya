@@ -28,6 +28,9 @@ void q4m_elem(q4m_ops_base & o, const q4_launch & l, const q4a_elem & a);
 void q4m_steer(q4m_ops_base & o, const q4_launch & l, const q4a_steer & a);
 void q4m_hc_up_mix(q4m_ops_base & o, const q4_launch & l, const q4a_hc_mix & a);
 void q4m_hc_combine(q4m_ops_base & o, const q4_launch & l, const q4a_hc_combine & a);
+// hc_combine then the grouped norm of the rows it wrote, in one launch with the bits of the two (q4m_hc_combine_norm,
+// metal/q4m_norm.metal); false, with nothing queued, when n's rows are not the combine's streams
+bool q4m_hc_combine_norm(q4m_ops_base & o, const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n);
 void q4m_router(q4m_ops_base & o, const q4_launch & l, const q4a_router & a);
 void q4m_moe_count(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a);
 void q4m_moe_scan(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a);

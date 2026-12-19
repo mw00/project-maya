@@ -21,4 +21,5 @@
 #define Q4M_STRUCTS(X)                                                                                       \
     X(q4a_mm) X(q4a_decode) X(q4a_norm) X(q4a_rope) X(q4a_elem) X(q4a_steer) X(q4a_hc_mix) X(q4a_hc_combine)  \
     X(q4a_router) X(q4a_moe) X(q4a_attn_prep) X(q4a_attn) X(q4a_qsa_pool) X(q4a_qsa_sel)   \
-    X(q4a_gdn) X(q4a_ple) X(q4a_head) X(q4a_selftest) X(q4a_fb) X(q4m_copy_args) X(q4m_fill_args)
+    X(q4a_gdn) X(q4a_ple) X(q4a_head) X(q4a_selftest) X(q4a_fb) X(q4m_copy_args) X(q4m_fill_args)  \
+    X(q4m_hc_norm_args)
