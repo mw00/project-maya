@@ -444,6 +444,26 @@ slowest while the caches fill with what you use.
   drafter; DeepSeek's kept conversations, expert loading and Engram read-ahead; MiniMax's thinking levels:
   [docs/MODELS.md](docs/MODELS.md).
 
+## CLI Flags & Settings Reference
+
+Most common `./maya.sh` flags (Windows: `START-MAYA.bat`):
+
+| Flag | What it does |
+| --- | --- |
+| `--setup --model <id>` | Set up or switch to a specific model/quant (e.g. `glm-maya-s`, `deepseek-1214-maya-xs`, `nemochonk-maya-l`, `qwen4-fitq-4.0bpw`). |
+| `--context <N>` | Context length in tokens (setup flag; use with `--setup` to change an installed model). |
+| `--gpu <id>` / `--gpus <0,1,...>` | Pin to one GPU or split layers across multiple GPUs (up to 16). |
+| `--parallel <1-8>` | Answer up to N concurrent requests together (GLM, DeepSeek, MiniMax, Inkling 2 Mini, Qwen4, Mistral 5 Nano). |
+| `--kv <auto\|f16\|q8>` | KV cache precision (`--kv` for Mistral 5 Nano, `--qwen4moe-kv` for Qwen4). |
+| `--vram-reserve-mib <N>` | VRAM left free per GPU for the driver and desktop (e.g. `2048` on Windows if VRAM spills to RAM). |
+| `--drafting <measure\|on\|off\|mtp\|dfly2>` | Control speculative drafting without waiting for calibration. |
+| `--host 0.0.0.0 --port <N> --api-key <secret>` | Serve on your network with API key authentication. |
+| `--env KEY=VALUE` | Save an engine environment variable into the model's config (repeatable). |
+| `--calibrate` / `--bench` / `--report` | Tune CPU/PCIe lanes, run the standard speed benchmark, or write `maya-report.txt`. |
+
+- **Complete CLI flag & cross-engine support reference:** [docs/FLAGS.md](docs/FLAGS.md) (every launcher, server, and per-engine flag plus key environment variables).
+- **Exhaustive environment variables & config tuning:** [docs/SETTINGS.md](docs/SETTINGS.md).
+
 ## What you need
 
 | | |
