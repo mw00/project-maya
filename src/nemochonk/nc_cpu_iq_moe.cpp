@@ -196,6 +196,7 @@ constexpr int kMxfp4Codes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6,
 // ============================================================================
 struct IqTabs {
     alignas(64) int16_t  sc16_256[16][16];  // 2*s + 1 replicated across 16 int16 lanes
+    alignas(64) uint32_t hb256[256][8];     // IQ3_S high-bit mask << 8 for 8 grid indices (8 KiB L1 LUT)
     alignas(64) uint8_t  ctrl3[8][32];      // IQ3_XXS chunk c sign shuffle control
     alignas(64) uint8_t  ctrl2[8][32];      // IQ2_XXS chunk c sign shuffle control (kPos order)
     alignas(64) uint8_t  wctl2s[8][32];     // IQ2_S / IQ2_XS chunk c scale shuffle control
@@ -222,6 +223,9 @@ struct IqTabs {
             const int16_t v = (int16_t) (2 * s + 1);
             for (int k = 0; k < 16; ++k) { sc16_256[s][k] = v; }
             for (int k = 0; k < 32; ++k) { s512[s][k] = v; }
+        }
+        for (int hb = 0; hb < 256; ++hb) {
+            for (int k = 0; k < 8; ++k) { hb256[hb][k] = ((uint32_t) ((hb >> k) & 1)) << 8; }
         }
         for (int c = 0; c < 8; ++c) {
             for (int b = 0; b < 32; ++b) {
@@ -903,9 +907,8 @@ NC_IQ_TARGET(ATTR_STR) NC_IQ_FI void iq3s_chunk(                                
     const uint8_t * q  = blk + 2 + 8 * c;                                                                \
     const unsigned  hb = blk[66 + c];                                                                    \
     if constexpr (UseGather) {                                                                           \
-        const __m256i hbits = _mm256_slli_epi32(                                                         \
-            _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) hb), sub), _mm256_set1_epi32(1)), \
-            8);                                                                                          \
+        (void) sub;                                                                                      \
+        const __m256i hbits = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.hb256[hb]));         \
         const __m256i idx = _mm256_or_si256(                                                             \
             _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(q))), hbits);         \
         g = _mm256_i32gather_epi32(reinterpret_cast<const int *>(iq3s_grid), idx, 4);                    \
@@ -974,6 +977,44 @@ void rows_iq3s(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, fl
             }                                                                                            \
             out0[r - r0]     = hsum256(acc0);                                                            \
             out0[r - r0 + 1] = hsum256(acc1);                                                            \
+        }                                                                                                \
+    } else if constexpr (NT == 2) {                                                                      \
+        const IqQ8K * y0 = y[0], * y1 = y[1];                                                            \
+        float * o0 = ys[0], * o1 = ys[1];                                                                \
+        for (; r + 1 < r1; r += 2) {                                                                     \
+            const uint8_t * rp0 = w + (size_t) r * rb;                                                   \
+            const uint8_t * rp1 = rp0 + rb;                                                              \
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();                                 \
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();                                 \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                if constexpr (CheckNz) { if ((y0[sb].nz | y1[sb].nz) == 0) { continue; } }               \
+                const uint8_t * b0 = rp0 + (size_t) sb * 110u;                                           \
+                const uint8_t * b1 = rp1 + (size_t) sb * 110u;                                           \
+                _mm_prefetch(reinterpret_cast<const char *>(b0 + 440), _MM_HINT_T0);                     \
+                _mm_prefetch(reinterpret_cast<const char *>(b1 + 440), _MM_HINT_T0);                     \
+                __m256i s00 = _mm256_setzero_si256(), s01 = _mm256_setzero_si256();                      \
+                __m256i s10 = _mm256_setzero_si256(), s11 = _mm256_setzero_si256();                      \
+                const int8_t * q0 = y0[sb].qs, * q1 = y1[sb].qs;                                         \
+                for (int c = 0; c < 8; ++c) {                                                            \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q0 + 32 * c));\
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q1 + 32 * c));\
+                    __m256i g0, sg0, m0, g1, sg1, m1;                                                    \
+                    iq3s_chunk<UseGather>(b0, c, smask, bitsel, k7f, sub, T, g0, sg0, m0);               \
+                    iq3s_chunk<UseGather>(b1, c, smask, bitsel, k7f, sub, T, g1, sg1, m1);               \
+                    s00 = dacc(s00, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x0, sg0)), m0);            \
+                    s01 = dacc(s01, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x1, sg0)), m0);            \
+                    s10 = dacc(s10, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x0, sg1)), m1);            \
+                    s11 = dacc(s11, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x1, sg1)), m1);            \
+                }                                                                                        \
+                const float d0 = f16_hw(le16(b0)), d1 = f16_hw(le16(b1));                                \
+                const float dy0 = y0[sb].d, dy1 = y1[sb].d;                                              \
+                a00 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy0), _mm256_cvtepi32_ps(s00), a00);           \
+                a01 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy1), _mm256_cvtepi32_ps(s01), a01);           \
+                a10 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy0), _mm256_cvtepi32_ps(s10), a10);           \
+                a11 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy1), _mm256_cvtepi32_ps(s11), a11);           \
+            }                                                                                            \
+            o0[r - r0]     = hsum256(a00); o1[r - r0]     = hsum256(a01);                                \
+            o0[r - r0 + 1] = hsum256(a10); o1[r - r0 + 1] = hsum256(a11);                                \
         }                                                                                                \
     }                                                                                                    \
     for (; r < r1; ++r) {                                                                                \
