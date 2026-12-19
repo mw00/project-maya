@@ -59,6 +59,8 @@ void exl3_cpu_rows_vbmi2_k4(const Exl3Part& m, const float* const* xh, int n, in
                             float* const* acc);
 void exl3_cpu_rows_vbmi2_k5(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
                             float* const* acc);
+void exl3_cpu_rows_vbmi2_k6(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                            float* const* acc);
 void exl3_cpu_rows_vbmi2_k8(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
                             float* const* acc);
 }  // namespace detail
@@ -1305,6 +1307,9 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
         }
         if constexpr (K2 == 5) {
             if (use_vbmi2_k8()) { detail::exl3_cpu_rows_vbmi2_k5(m, xh, n, ks0, ks1, t0, t1, acc); return; }
+        }
+        if constexpr (K2 == 6) {
+            if (use_vbmi2_k8()) { detail::exl3_cpu_rows_vbmi2_k6(m, xh, n, ks0, ks1, t0, t1, acc); return; }
         }
         if constexpr (K2 == 8) {
             if (use_vbmi2_k8()) { detail::exl3_cpu_rows_vbmi2_k8(m, xh, n, ks0, ks1, t0, t1, acc); return; }

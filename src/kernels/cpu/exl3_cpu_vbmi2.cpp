@@ -1,4 +1,4 @@
-// src/kernels/cpu/exl3_cpu_vbmi2.cpp - specialized AVX-512 VNNI + VBMI2 EXL3 row kernels (K2=4, K2=5, K2=8).
+// src/kernels/cpu/exl3_cpu_vbmi2.cpp - specialized AVX-512 VNNI + VBMI2 EXL3 row kernels (K2=4, K2=5, K2=6, K2=8).
 // Kept in a separate TU so MSVC builds it with /arch:AVX512 without emitting AVX-512 in scalar/AVX2 paths.
 // Only called from exl3_cpu.cpp after runtime AVX-512 F/BW + VNNI + VBMI2 CPUID verification.
 #include "maya/kernels/cpu/exl3_cpu.hpp"
@@ -613,6 +613,209 @@ EXL3_AVX512_VBMI2 void rows_avx512_k5(const Exl3Part& m, const float* const* xh,
 }
 }  // namespace vnni_k5
 
+namespace vnni_k6 {
+// Specialized K2=6 (3.0 bpw, W=24 words/tile): 3 vpermt2d + 1 vpermd + 3 blends replace 32 vpermt2d.
+// Executes FMAs in exact r=0..15 order (bit-for-bit identical to scalar and generic VNNI).
+alignas(64) static constexpr int32_t kIx0[16] = {0, 3, 6, 9, 12, 15, 18, 21, 0, 3, 6, 9, 12, 15, 18, 21};
+alignas(64) static constexpr int32_t kIx1[16] = {1, 4, 7, 10, 13, 16, 19, 22, 1, 4, 7, 10, 13, 16, 19, 22};
+alignas(64) static constexpr int32_t kIx2[16] = {2, 5, 8, 11, 14, 17, 20, 23, 2, 5, 8, 11, 14, 17, 20, 23};
+alignas(64) static constexpr int32_t kIxr[16] = {7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6};
+alignas(64) static constexpr int32_t kSr[16][16] = {
+    {29, 29, 29, 29, 29, 29, 29, 29, 17, 17, 17, 17, 17, 17, 17, 17},
+    {26, 26, 26, 26, 26, 26, 26, 26, 14, 14, 14, 14, 14, 14, 14, 14},
+    {5, 5, 5, 5, 5, 5, 5, 5, 25, 25, 25, 25, 25, 25, 25, 25},
+    {2, 2, 2, 2, 2, 2, 2, 2, 22, 22, 22, 22, 22, 22, 22, 22},
+    {13, 13, 13, 13, 13, 13, 13, 13, 1, 1, 1, 1, 1, 1, 1, 1},
+    {10, 10, 10, 10, 10, 10, 10, 10, 30, 30, 30, 30, 30, 30, 30, 30},
+    {21, 21, 21, 21, 21, 21, 21, 21, 9, 9, 9, 9, 9, 9, 9, 9},
+    {18, 18, 18, 18, 18, 18, 18, 18, 6, 6, 6, 6, 6, 6, 6, 6},
+    {23, 23, 23, 23, 23, 23, 23, 23, 11, 11, 11, 11, 11, 11, 11, 11},
+    {20, 20, 20, 20, 20, 20, 20, 20, 8, 8, 8, 8, 8, 8, 8, 8},
+    {31, 31, 31, 31, 31, 31, 31, 31, 19, 19, 19, 19, 19, 19, 19, 19},
+    {28, 28, 28, 28, 28, 28, 28, 28, 16, 16, 16, 16, 16, 16, 16, 16},
+    {7, 7, 7, 7, 7, 7, 7, 7, 27, 27, 27, 27, 27, 27, 27, 27},
+    {4, 4, 4, 4, 4, 4, 4, 4, 24, 24, 24, 24, 24, 24, 24, 24},
+    {15, 15, 15, 15, 15, 15, 15, 15, 3, 3, 3, 3, 3, 3, 3, 3},
+    {12, 12, 12, 12, 12, 12, 12, 12, 0, 0, 0, 0, 0, 0, 0, 0},
+};
+
+template <int N>
+EXL3_AVX512_VBMI2 void rows_avx512_k6(const Exl3Part& m, const float* const* xh, int ks0, int ks1, int t0, int t1,
+                                      float* const* acc) {
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * 24;
+    const __m512i mult = _mm512_set1_epi32((int) kMul1);
+    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i low16 = _mm512_set1_epi32(0xffff);
+    const __m512i z = _mm512_setzero_si512();
+    if (ks0 >= ks1) {
+        for (int i = 0; i < N; ++i)
+            for (int c = 16 * t0; c < 16 * t1; c += 16) _mm512_storeu_ps(acc[i] + c, _mm512_setzero_ps());
+        return;
+    }
+    const int span = t1 - t0;
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words;
+    alignas(64) float xk[16][N];
+#define EXL3_K6_STEP1(lo, hi, r) do { \
+        const __m512i _st = _mm512_and_si512(_mm512_shrdv_epi32((lo), (hi), _mm512_load_si512(kSr[r])), low16); \
+        const __m512 _f = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32(_st, mult), ones)); \
+        const float* _xr = xkp + (r) * N; \
+        for (int _i = 0; _i < N; ++_i) a[_i] = _mm512_fmadd_ps(_f, _mm512_set1_ps(_xr[_i]), a[_i]); \
+    } while (0)
+#define EXL3_K6_STEP1_SRL(lo, r) do { \
+        const __m512i _st = _mm512_and_si512(_mm512_srlv_epi32((lo), _mm512_load_si512(kSr[r])), low16); \
+        const __m512 _f = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32(_st, mult), ones)); \
+        const float* _xr = xkp + (r) * N; \
+        for (int _i = 0; _i < N; ++_i) a[_i] = _mm512_fmadd_ps(_f, _mm512_set1_ps(_xr[_i]), a[_i]); \
+    } while (0)
+#define EXL3_K6_STEP2(loA, hiA, loB, hiB, r) do { \
+        const __m512i _sr = _mm512_load_si512(kSr[r]); \
+        const __m512i _sA = _mm512_and_si512(_mm512_shrdv_epi32((loA), (hiA), _sr), low16); \
+        const __m512i _sB = _mm512_and_si512(_mm512_shrdv_epi32((loB), (hiB), _sr), low16); \
+        const __m512 _fA = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32(_sA, mult), ones)); \
+        const __m512 _fB = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32(_sB, mult), ones)); \
+        const float* _xr = xkp + (r) * N; \
+        for (int _i = 0; _i < N; ++_i) { \
+            const __m512 _xv = _mm512_set1_ps(_xr[_i]); \
+            aA[_i] = _mm512_fmadd_ps(_fA, _xv, aA[_i]); \
+            aB[_i] = _mm512_fmadd_ps(_fB, _xv, aB[_i]); \
+        } \
+    } while (0)
+#define EXL3_K6_STEP2_SRL(loA, loB, r) do { \
+        const __m512i _sr = _mm512_load_si512(kSr[r]); \
+        const __m512i _sA = _mm512_and_si512(_mm512_srlv_epi32((loA), _sr), low16); \
+        const __m512i _sB = _mm512_and_si512(_mm512_srlv_epi32((loB), _sr), low16); \
+        const __m512 _fA = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32(_sA, mult), ones)); \
+        const __m512 _fB = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(z, _mm512_mullo_epi32(_sB, mult), ones)); \
+        const float* _xr = xkp + (r) * N; \
+        for (int _i = 0; _i < N; ++_i) { \
+            const __m512 _xv = _mm512_set1_ps(_xr[_i]); \
+            aA[_i] = _mm512_fmadd_ps(_fA, _xv, aA[_i]); \
+            aB[_i] = _mm512_fmadd_ps(_fB, _xv, aB[_i]); \
+        } \
+    } while (0)
+    const __m512i ix0 = _mm512_load_si512(kIx0);
+    const __m512i ix1 = _mm512_load_si512(kIx1);
+    const __m512i ix2 = _mm512_load_si512(kIx2);
+    const __m512i ixr = _mm512_load_si512(kIxr);
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        for (int r = 0; r < 16; ++r)
+            for (int i = 0; i < N; ++i) xk[r][i] = xh[i][ks * 16 + r];
+        const float* xkp = &xk[0][0];
+#if defined(__GNUC__) || defined(__clang__)
+        if constexpr (N >= 2) {
+            asm volatile("" : "+r"(xkp) : : "memory");
+        }
+#endif
+        int t = t0;
+        if constexpr (N <= 4) {
+            for (; t + 1 < t1; t += 2) {
+                const uint32_t* wA = row + (size_t) t * 24;
+                const uint32_t* wB = wA + 24;
+                const uint32_t* pf = t + 16 < t1 || span == ld ? wA + 16 * 24
+                                                               : row + row_words + (size_t) (t + 16 - span) * 24;
+                _mm_prefetch((const char*) pf, _MM_HINT_NTA);
+                _mm_prefetch((const char*) pf + 64, _MM_HINT_NTA);
+                _mm_prefetch((const char*) pf + 128, _MM_HINT_NTA);
+                __m512 aA[N], aB[N];
+                if (ks == ks0) {
+                    for (int i = 0; i < N; ++i) {
+                        aA[i] = _mm512_setzero_ps();
+                        aB[i] = _mm512_setzero_ps();
+                    }
+                } else {
+                    for (int i = 0; i < N; ++i) {
+                        aA[i] = _mm512_loadu_ps(acc[i] + t * 16);
+                        aB[i] = _mm512_loadu_ps(acc[i] + (t + 1) * 16);
+                    }
+                }
+                const __m512i pA0 = _mm512_loadu_si512(wA);
+                const __m512i pA1 = _mm512_maskz_loadu_epi32((__mmask16) 0x00FFu, wA + 16);
+                const __m512i pB0 = _mm512_loadu_si512(wB);
+                const __m512i pB1 = _mm512_maskz_loadu_epi32((__mmask16) 0x00FFu, wB + 16);
+                const __m512i A0 = _mm512_permutex2var_epi32(pA0, ix0, pA1);
+                const __m512i B0 = _mm512_permutex2var_epi32(pB0, ix0, pB1);
+                const __m512i A1 = _mm512_permutex2var_epi32(pA0, ix1, pA1);
+                const __m512i B1 = _mm512_permutex2var_epi32(pB0, ix1, pB1);
+                const __m512i A2 = _mm512_permutex2var_epi32(pA0, ix2, pA1);
+                const __m512i B2 = _mm512_permutex2var_epi32(pB0, ix2, pB1);
+                const __m512i Aw = _mm512_permutexvar_epi32(ixr, A2);
+                const __m512i Bw = _mm512_permutexvar_epi32(ixr, B2);
+                const __m512i A0w = _mm512_mask_blend_epi32(0x00FFu, A0, Aw);
+                const __m512i B0w = _mm512_mask_blend_epi32(0x00FFu, B0, Bw);
+                const __m512i A10 = _mm512_mask_blend_epi32(0x00FFu, A1, A0);
+                const __m512i B10 = _mm512_mask_blend_epi32(0x00FFu, B1, B0);
+                const __m512i A21 = _mm512_mask_blend_epi32(0x00FFu, A2, A1);
+                const __m512i B21 = _mm512_mask_blend_epi32(0x00FFu, B2, B1);
+                EXL3_K6_STEP2(A0, Aw, B0, Bw, 0);
+                EXL3_K6_STEP2(A0, A0w, B0, B0w, 1);
+                EXL3_K6_STEP2(A10, A0, B10, B0, 2);
+                EXL3_K6_STEP2(A10, A0, B10, B0, 3);
+                EXL3_K6_STEP2_SRL(A1, B1, 4);
+                EXL3_K6_STEP2(A21, A1, B21, B1, 5);
+                EXL3_K6_STEP2(A2, A21, B2, B21, 6);
+                EXL3_K6_STEP2(A2, A21, B2, B21, 7);
+                EXL3_K6_STEP2(A0, A0w, B0, B0w, 8);
+                EXL3_K6_STEP2(A0, A0w, B0, B0w, 9);
+                EXL3_K6_STEP2(A1, A0, B1, B0, 10);
+                EXL3_K6_STEP2(A1, A10, B1, B10, 11);
+                EXL3_K6_STEP2(A21, A1, B21, B1, 12);
+                EXL3_K6_STEP2(A21, A1, B21, B1, 13);
+                EXL3_K6_STEP2_SRL(A2, B2, 14);
+                EXL3_K6_STEP2_SRL(A2, B2, 15);
+                for (int i = 0; i < N; ++i) {
+                    _mm512_storeu_ps(acc[i] + t * 16, aA[i]);
+                    _mm512_storeu_ps(acc[i] + (t + 1) * 16, aB[i]);
+                }
+            }
+        }
+        for (; t < t1; ++t) {
+            const uint32_t* w = row + (size_t) t * 24;
+            const uint32_t* pf = t + 8 < t1 || span == ld ? w + 8 * 24
+                                                          : row + row_words + (size_t) (t + 8 - span) * 24;
+            _mm_prefetch((const char*) pf, _MM_HINT_NTA);
+            _mm_prefetch((const char*) pf + 64, _MM_HINT_NTA);
+            const __m512i p0 = _mm512_loadu_si512(w);
+            const __m512i p1 = _mm512_maskz_loadu_epi32((__mmask16) 0x00FFu, w + 16);
+            const __m512i V0 = _mm512_permutex2var_epi32(p0, ix0, p1);
+            const __m512i V1 = _mm512_permutex2var_epi32(p0, ix1, p1);
+            const __m512i V2 = _mm512_permutex2var_epi32(p0, ix2, p1);
+            const __m512i Vw = _mm512_permutexvar_epi32(ixr, V2);
+            const __m512i V0w = _mm512_mask_blend_epi32(0x00FFu, V0, Vw);
+            const __m512i V10 = _mm512_mask_blend_epi32(0x00FFu, V1, V0);
+            const __m512i V21 = _mm512_mask_blend_epi32(0x00FFu, V2, V1);
+            __m512 a[N];
+            if (ks == ks0) {
+                for (int i = 0; i < N; ++i) a[i] = _mm512_setzero_ps();
+            } else {
+                for (int i = 0; i < N; ++i) a[i] = _mm512_loadu_ps(acc[i] + t * 16);
+            }
+            EXL3_K6_STEP1(V0, Vw, 0);
+            EXL3_K6_STEP1(V0, V0w, 1);
+            EXL3_K6_STEP1(V10, V0, 2);
+            EXL3_K6_STEP1(V10, V0, 3);
+            EXL3_K6_STEP1_SRL(V1, 4);
+            EXL3_K6_STEP1(V21, V1, 5);
+            EXL3_K6_STEP1(V2, V21, 6);
+            EXL3_K6_STEP1(V2, V21, 7);
+            EXL3_K6_STEP1(V0, V0w, 8);
+            EXL3_K6_STEP1(V0, V0w, 9);
+            EXL3_K6_STEP1(V1, V0, 10);
+            EXL3_K6_STEP1(V1, V10, 11);
+            EXL3_K6_STEP1(V21, V1, 12);
+            EXL3_K6_STEP1(V21, V1, 13);
+            EXL3_K6_STEP1_SRL(V2, 14);
+            EXL3_K6_STEP1_SRL(V2, 15);
+            for (int i = 0; i < N; ++i) _mm512_storeu_ps(acc[i] + t * 16, a[i]);
+        }
+    }
+#undef EXL3_K6_STEP1
+#undef EXL3_K6_STEP1_SRL
+#undef EXL3_K6_STEP2
+#undef EXL3_K6_STEP2_SRL
+}
+}  // namespace vnni_k6
+
 }  // namespace
 
 void exl3_cpu_rows_vbmi2_k4(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
@@ -640,6 +843,20 @@ void exl3_cpu_rows_vbmi2_k5(const Exl3Part& m, const float* const* xh, int n, in
         case 6: vnni_k5::rows_avx512_k5<6>(m, xh, ks0, ks1, t0, t1, acc); return;
         case 7: vnni_k5::rows_avx512_k5<7>(m, xh, ks0, ks1, t0, t1, acc); return;
         default: vnni_k5::rows_avx512_k5<8>(m, xh, ks0, ks1, t0, t1, acc); return;
+    }
+}
+
+void exl3_cpu_rows_vbmi2_k6(const Exl3Part& m, const float* const* xh, int n, int ks0, int ks1, int t0, int t1,
+                            float* const* acc) {
+    switch (n) {
+        case 1: vnni_k6::rows_avx512_k6<1>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 2: vnni_k6::rows_avx512_k6<2>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 3: vnni_k6::rows_avx512_k6<3>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 4: vnni_k6::rows_avx512_k6<4>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 5: vnni_k6::rows_avx512_k6<5>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 6: vnni_k6::rows_avx512_k6<6>(m, xh, ks0, ks1, t0, t1, acc); return;
+        case 7: vnni_k6::rows_avx512_k6<7>(m, xh, ks0, ks1, t0, t1, acc); return;
+        default: vnni_k6::rows_avx512_k6<8>(m, xh, ks0, ks1, t0, t1, acc); return;
     }
 }
 
