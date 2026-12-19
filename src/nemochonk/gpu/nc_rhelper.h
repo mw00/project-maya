@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -35,7 +36,7 @@ struct NcRhJob {
     int32_t  layer_idx;  // 0..n_layer-1 for trunk, n_layer for MTP
     int32_t  T;          // active token count (1..max_T)
     uint32_t flags;      // bit 0: prefill (T > 8)
-    uint32_t pad;
+    uint32_t data_slot;  // 0..kNcRhSlots-1 index into slot_lat/ids/wts/out
 };
 
 struct alignas(64) NcRhHdr {
@@ -57,11 +58,14 @@ struct alignas(64) NcRhHdr {
     std::atomic<uint32_t> dead;          // Helper failed / exited unexpectedly
     uint32_t pad1;
 
-    alignas(64) std::atomic<uint64_t> job_seq;   // Incremented by Lead after writing job + input buffers
-    alignas(64) std::atomic<uint64_t> done_seq;  // Written by Helper after writing output buffer
+    alignas(64) std::atomic<uint64_t> job_seq;    // Incremented by Lead after writing job + input buffers
+    alignas(64) std::atomic<uint64_t> done_seq;   // Written by Helper after writing output buffer
+    alignas(64) std::atomic<uint32_t> pack_seq32; // Written by Lead GPU pack kernel (mapped zero-copy D2H)
+    std::atomic<uint32_t>             gpu_timeout; // Set by Lead GPU wait kernel if Helper timed out / died
 
     uint64_t helper_vram_bytes;
     uint64_t helper_exps_held;
+    uint64_t helper_pcie_exps;
     char     helper_desc[128];
 };
 
@@ -92,6 +96,18 @@ struct NcRhRegion {
     int32_t * slot_ids[kNcRhSlots] = {};
     float *   slot_wts[kNcRhSlots] = {};
     float *   slot_out[kNcRhSlots] = {};
+
+    // Optional GPU-mapped device pointers (via cudaHostRegisterMapped + cudaHostGetDevicePointer)
+    uint8_t *           dev_base        = nullptr;
+    volatile uint32_t * dev_pack_seq32  = nullptr;
+    volatile uint32_t * dev_dead        = nullptr;
+    volatile uint32_t * dev_gpu_timeout = nullptr;
+    volatile uint64_t * dev_job_seq     = nullptr;
+    volatile uint64_t * dev_done_seq    = nullptr;
+    float *             dev_slot_lat[kNcRhSlots] = {};
+    int32_t *           dev_slot_ids[kNcRhSlots] = {};
+    float *             dev_slot_wts[kNcRhSlots] = {};
+    float *             dev_slot_out[kNcRhSlots] = {};
 
     size_t off_lat[kNcRhSlots] = {};
     size_t off_ids[kNcRhSlots] = {};
@@ -147,6 +163,35 @@ struct NcRhRegion {
         }
     }
 
+    void bind_dev_ptrs(uint8_t * dbase) {
+        dev_base = dbase;
+        if (!dbase) {
+            dev_pack_seq32  = nullptr;
+            dev_dead        = nullptr;
+            dev_gpu_timeout = nullptr;
+            dev_job_seq     = nullptr;
+            dev_done_seq    = nullptr;
+            for (uint32_t s = 0; s < kNcRhSlots; ++s) {
+                dev_slot_lat[s] = nullptr;
+                dev_slot_ids[s] = nullptr;
+                dev_slot_wts[s] = nullptr;
+                dev_slot_out[s] = nullptr;
+            }
+            return;
+        }
+        dev_pack_seq32  = reinterpret_cast<volatile uint32_t *>(dbase + offsetof(NcRhHdr, pack_seq32));
+        dev_dead        = reinterpret_cast<volatile uint32_t *>(dbase + offsetof(NcRhHdr, dead));
+        dev_gpu_timeout = reinterpret_cast<volatile uint32_t *>(dbase + offsetof(NcRhHdr, gpu_timeout));
+        dev_job_seq     = reinterpret_cast<volatile uint64_t *>(dbase + offsetof(NcRhHdr, job_seq));
+        dev_done_seq    = reinterpret_cast<volatile uint64_t *>(dbase + offsetof(NcRhHdr, done_seq));
+        for (uint32_t s = 0; s < kNcRhSlots; ++s) {
+            dev_slot_lat[s] = reinterpret_cast<float *>(dbase + off_lat[s]);
+            dev_slot_ids[s] = reinterpret_cast<int32_t *>(dbase + off_ids[s]);
+            dev_slot_wts[s] = reinterpret_cast<float *>(dbase + off_wts[s]);
+            dev_slot_out[s] = reinterpret_cast<float *>(dbase + off_out[s]);
+        }
+    }
+
     bool open_lead(const std::string & shm_name, uint32_t n_layer, uint32_t n_exp, uint32_t L, uint32_t k,
                    uint32_t max_T, bool has_mtp, uint32_t mode, std::string & err) {
 #if defined(_WIN32)
@@ -199,6 +244,9 @@ struct NcRhRegion {
         hdr->dead.store(0u, std::memory_order_relaxed);
         hdr->job_seq.store(0ull, std::memory_order_relaxed);
         hdr->done_seq.store(0ull, std::memory_order_relaxed);
+        hdr->pack_seq32.store(0u, std::memory_order_relaxed);
+        hdr->gpu_timeout.store(0u, std::memory_order_relaxed);
+        hdr->helper_pcie_exps = 0ull;
         std::atomic_thread_fence(std::memory_order_release);
         hdr->magic = kNcRhMagic;
         return true;
@@ -292,6 +340,7 @@ struct NcRhRegion {
         bytes = 0;
         is_creator = false;
         pinned_gpu = false;
+        bind_dev_ptrs(nullptr);
     }
 };
 
