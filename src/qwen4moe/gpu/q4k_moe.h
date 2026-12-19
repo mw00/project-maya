@@ -431,72 +431,63 @@ Q4_DEV void q4k_moe_count(const q4_item & it, unsigned char * lds, const q4a_moe
     }
 }
 
-// grid (1): thread 0 turns counts[] into the experts' exclusive prefix sums, cuts each expert's slots into tiles of
-// at most 64 (tiles[n] = expert, first slot of its bucket, columns) and marks the unused tiles empty. Exact integer
-// work, so any order would do; the sequence of the experts is ascending.
+constexpr size_t q4k_moe_scan_lds(int nt) {
+    return (size_t) (2 * nt) * sizeof(int32_t);
+}
+
+// grid (1): parallel block prefix sums turn counts[] into the experts' exclusive offsets, cut each expert's slots into
+// tiles of at most tmax (64, or 128 when zero_counts == 2) in ascending expert order, and mark unused tiles empty.
 template <int NT>
 Q4_DEV void q4k_moe_scan(const q4_item & it, unsigned char * lds, const q4a_moe & a) {
     static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_moe_scan: 64 to Q4_NT_MAX threads, a multiple of 64");
-    (void) lds;
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    __shared__ int32_t s_n;
-    if (it.tid() == 0) {
-        const int tmax = (a.zero_counts == 2) ? 128 : 64;
-        int64_t   off  = 0;
-        int32_t   n    = 0;
-        for (int e = 0; e < a.n_expert; ++e) {
-            const int c = a.counts[e];
-            a.counts[e] = (int32_t) off;
-            for (int k = 0; k < c; k += tmax) {
-                if (n < a.n_tiles) {
-                    a.tiles[(int64_t) n * 3 + 0] = e;
-                    a.tiles[(int64_t) n * 3 + 1] = (int32_t) (off + k);
-                    a.tiles[(int64_t) n * 3 + 2] = c - k < tmax ? c - k : tmax;
+    const int32_t   tid   = it.tid();
+    const int32_t   tmax  = (a.zero_counts == 2) ? 128 : 64;
+    int32_t * const s_off = q4_lds_take<int32_t>(lds, (size_t) NT);
+    int32_t * const s_nt  = q4_lds_take<int32_t>(lds, (size_t) NT);
+    int32_t         base_off = 0;
+    int32_t         base_nt  = 0;
+
+    for (int32_t e0 = 0; e0 < a.n_expert; e0 += NT) {
+        const int32_t e    = e0 + tid;
+        const int32_t c    = e < a.n_expert ? a.counts[e] : 0;
+        const int32_t nt_e = c > 0 ? ((c + tmax - 1) / tmax) : 0;
+        s_off[tid]         = c;
+        s_nt[tid]          = nt_e;
+        q4_sync(it);
+        Q4_UNROLL
+        for (int32_t d = 1; d < NT; d <<= 1) {
+            const int32_t add_o = tid >= d ? s_off[tid - d] : 0;
+            const int32_t add_n = tid >= d ? s_nt[tid - d] : 0;
+            q4_sync(it);
+            s_off[tid] += add_o;
+            s_nt[tid]  += add_n;
+            q4_sync(it);
+        }
+        const int32_t my_off  = base_off + (tid > 0 ? s_off[tid - 1] : 0);
+        const int32_t my_tile = base_nt + (tid > 0 ? s_nt[tid - 1] : 0);
+        if (e < a.n_expert) {
+            a.counts[e] = my_off;
+            int32_t ti  = my_tile;
+            for (int32_t k = 0; k < c; k += tmax, ++ti) {
+                if (ti < a.n_tiles) {
+                    a.tiles[(int64_t) ti * 3 + 0] = e;
+                    a.tiles[(int64_t) ti * 3 + 1] = my_off + k;
+                    a.tiles[(int64_t) ti * 3 + 2] = c - k < tmax ? c - k : tmax;
                 }
-                ++n;
             }
-            off += c;
         }
-        if (a.n_tiles_used != nullptr) {
-            *a.n_tiles_used = n;
-        }
-        s_n = n;
+        base_off += s_off[NT - 1];
+        base_nt  += s_nt[NT - 1];
+        q4_sync(it);
     }
-    q4_sync(it);
-    const int32_t n = s_n;
-    for (int32_t k = n + it.tid(); k < a.n_tiles; k += NT) {
+    if (tid == 0 && a.n_tiles_used != nullptr) {
+        *a.n_tiles_used = base_nt;
+    }
+    for (int32_t k = base_nt + tid; k < a.n_tiles; k += NT) {
         a.tiles[(int64_t) k * 3 + 0] = -1;
         a.tiles[(int64_t) k * 3 + 1] = 0;
         a.tiles[(int64_t) k * 3 + 2] = 0;
     }
-#else
-    if (it.tid() != 0) {
-        return;
-    }
-    int64_t off = 0;
-    int32_t n   = 0;
-    for (int e = 0; e < a.n_expert; ++e) {
-        const int c = a.counts[e];
-        a.counts[e] = (int32_t) off;
-        for (int k = 0; k < c; k += 64) {
-            if (n < a.n_tiles) {
-                a.tiles[(int64_t) n * 3 + 0] = e;
-                a.tiles[(int64_t) n * 3 + 1] = (int32_t) (off + k);
-                a.tiles[(int64_t) n * 3 + 2] = c - k < 64 ? c - k : 64;
-            }
-            ++n;
-        }
-        off += c;
-    }
-    for (int32_t k = n; k < a.n_tiles; ++k) {
-        a.tiles[(int64_t) k * 3 + 0] = -1;
-        a.tiles[(int64_t) k * 3 + 1] = 0;
-        a.tiles[(int64_t) k * 3 + 2] = 0;
-    }
-    if (a.n_tiles_used != nullptr) {
-        *a.n_tiles_used = n;
-    }
-#endif
 }
 
 // grid (T): bucket[counts[e]++] = the slot, so the slots of one expert sit together in the order the atomics gave
@@ -507,9 +498,13 @@ Q4_DEV void q4k_moe_fill(const q4_item & it, unsigned char * lds, const q4a_moe 
     (void) lds;
     const int t = it.bx();
     for (int j = it.tid(); j < a.k_il; j += NT) {
-        const int e   = a.sel[(int64_t) t * a.lsel + j];
-        const int pos = q4_atomic_add(&a.counts[e], 1);
-        a.bucket[pos] = t * a.k0 + j;
+        const int e    = a.sel[(int64_t) t * a.lsel + j];
+        const int pos  = q4_atomic_add(&a.counts[e], 1);
+        const int slot = t * a.k0 + j;
+        a.bucket[pos]  = slot;
+        if (a.inv_bucket != nullptr) {
+            a.inv_bucket[slot] = pos;
+        }
     }
 }
 

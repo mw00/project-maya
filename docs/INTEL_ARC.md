@@ -4,8 +4,11 @@
 > `./maya.sh --backend intel` on Linux through WSL2 (setup picks `--backend intel` automatically on a PC with a
 > discrete Arc A/B-series card and no NVIDIA or supported AMD GPU). Built-in Intel Arc support currently covers
 > **Qwen4-35B-A3B**, **Inkling 2 Mini**, and (experimental) **GLM-5.3-Flash · Maya-XS**, **Hy4-Flash · Maya-XS** and
-> **DeepSeek V4.1 · Maya-XS / Maya-S**. Integrated Intel graphics are not supported. See
-> [README.md](../README.md#install) and [docs/SETUP.md](SETUP.md).
+> **DeepSeek V4.1 · Maya-XS / Maya-S**. Integrated Intel graphics are not supported. Qwen4-35B-A3B and
+> NemoChonk Nano split across several discrete Arc cards (the setup picks every usable card; `--gpu` / `--gpus`
+> choose): the layers run on one card each, activations passing between them through pinned host memory, with
+> tensor parallel not used there (a SYCL kernel cannot see another card's writes while it runs, which its
+> all-reduce needs). See [README.md](../README.md#install) and [docs/SETUP.md](SETUP.md).
 
 ## DeepSeek-V4.1-Flash on Intel Arc (experimental)
 
@@ -45,8 +48,8 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card, under
   answer (10-15 minutes on a B580; the setup says so); later starts take seconds.
 - **Speed:** with 64 GB of RAM most experts come from the SSD while the model answers, so the SSD sets the speed; with more
   RAM fewer experts are read from the SSD.
-- **Not yet:** more than one Intel GPU, and EXL3 quants (their kernels pass their tests on the B580; a whole EXL3 model
-  has not been run on Intel yet).
+- **Not yet:** more than one Intel GPU for DeepSeek, and EXL3 quants (their kernels pass their tests on the B580; a
+  whole EXL3 model has not been run on Intel yet).
 
 ## Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend (external)
 

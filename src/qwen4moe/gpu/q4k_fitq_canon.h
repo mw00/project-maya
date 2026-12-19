@@ -451,8 +451,8 @@ Q4_DEV void q4k_fitq_rot_in(const q4_item & it, unsigned char * lds, const q4a_f
 // ----------------------------------------------------------------------------------------------------------------
 // Stage 2 + 3: Exact canonical 16-lane dot product + fused inverse output FWHT + output signs
 
-Q4_DEV void q4k_fitq_store_epi(const q4a_mm & a, int r, int t, float v) {
-    const int ct = a.cols != nullptr ? a.cols[t] : t;
+Q4_DEV void q4k_fitq_store_epi(const q4a_mm & a, int r, int t, float v, bool contig_y = false) {
+    const int ct = (!contig_y && a.cols != nullptr) ? a.cols[t] : t;
     if (a.epi == q4_epi_bf16) {
         reinterpret_cast<uint16_t *>(a.y)[(int64_t) ct * a.ldy + r] = q4_f32_to_bf16(v);
         return;
@@ -485,13 +485,57 @@ Q4_DEV void q4k_fitq_store_epi(const q4a_mm & a, int r, int t, float v) {
     a.y[(int64_t) ct * a.ldy + r] = v;
 }
 
+// Vectorized 4-row FP32 store (128-bit aligned float4 store when aligned; bit-identical scalar fallback).
+Q4_DEV void q4k_fitq_store_epi4_f32(const q4a_mm & a, int r0, int t, float v0, float v1, float v2, float v3,
+                                    bool contig_y = false) {
+    const int ct = (!contig_y && a.cols != nullptr) ? a.cols[t] : t;
+    if (a.epi == q4_epi_scale) {
+        v0 = v0 * a.alpha;
+        v1 = v1 * a.alpha;
+        v2 = v2 * a.alpha;
+        v3 = v3 * a.alpha;
+    } else if (a.epi == q4_epi_col) {
+        const float cs = a.col_scale[t];
+        v0             = v0 * cs;
+        v1             = v1 * cs;
+        v2             = v2 * cs;
+        v3             = v3 * cs;
+    }
+    float * dst = a.y + (int64_t) ct * a.ldy + r0;
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+    if ((((uintptr_t) dst) & 15u) == 0u) {
+        *reinterpret_cast<float4 *>(dst) = make_float4(v0, v1, v2, v3);
+        return;
+    }
+#elif defined(Q4_GPU_SYCL)
+    if ((((uintptr_t) dst) & 15u) == 0u) {
+        *reinterpret_cast<sycl::float4 *>(dst) = sycl::float4{v0, v1, v2, v3};
+        return;
+    }
+#endif
+    dst[0] = v0;
+    dst[1] = v1;
+    dst[2] = v2;
+    dst[3] = v3;
+}
+
 // Vectorized 4-row compact BF16 store (64-bit aligned uint2 store when aligned; bit-identical scalar fallback).
-Q4_DEV void q4k_fitq_store_epi4_bf16(const q4a_mm & a, int r0, int t, float v0, float v1, float v2, float v3) {
-    const int      ct  = a.cols != nullptr ? a.cols[t] : t;
+Q4_DEV void q4k_fitq_store_epi4_bf16(const q4a_mm & a, int r0, int t, float v0, float v1, float v2, float v3,
+                                     bool contig_y = false) {
+    const int      ct  = (!contig_y && a.cols != nullptr) ? a.cols[t] : t;
     uint16_t *     dst = reinterpret_cast<uint16_t *>(a.y) + (int64_t) ct * a.ldy + r0;
     const uint32_t p0  = (uint32_t) q4_f32_to_bf16(v0) | ((uint32_t) q4_f32_to_bf16(v1) << 16);
     const uint32_t p1  = (uint32_t) q4_f32_to_bf16(v2) | ((uint32_t) q4_f32_to_bf16(v3) << 16);
-#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if ((((uintptr_t) dst) & 7u) == 0u) {
+        if (contig_y) {
+            asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" ::"l"(dst), "r"(p0), "r"(p1) : "memory");
+        } else {
+            *reinterpret_cast<uint2 *>(dst) = make_uint2(p0, p1);
+        }
+        return;
+    }
+#elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     if ((((uintptr_t) dst) & 7u) == 0u) {
         *reinterpret_cast<uint2 *>(dst) = make_uint2(p0, p1);
         return;

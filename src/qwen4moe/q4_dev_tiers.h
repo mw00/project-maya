@@ -241,8 +241,11 @@ class q4_expert_tiers {
     //             would otherwise keep trading experts that are about equally used.
     void     judge();
     double   lead_factor() const { return lead_mult_; }
-    uint64_t picks_vram() const { return picks_[0]; }  // picks served from VRAM since the tiers were made
-    uint64_t picks_other() const { return picks_[1]; } // ... from RAM or the drive
+    uint64_t picks_vram() const { return picks_[0]; }               // picks served from VRAM since the tiers were made
+    uint64_t picks_other() const { return picks_[1] + picks_[2]; }  // ... from RAM or the drive
+    uint64_t ram_fetches() const { return picks_[1]; }              // picks served from RAM
+    uint64_t file_picks() const { return picks_[2]; }               // picks whose home is the model file
+    uint64_t file_reads() const { return file_reads_; }             // actual file reads into the drive ring
     uint64_t swaps() const { return swaps_; }
     double   swap_seconds() const { return swap_s_; }
     double   swap_bus_seconds() const { return upload_s_; }  // of those, the experts crossing the bus
@@ -387,6 +390,6 @@ class q4_expert_tiers {
     uint8_t *                             swap_pin_       = nullptr;
     size_t                                swap_pin_bytes_ = 0;
     bool                                  use_swap_pin_   = false;
-    uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
+    uint64_t                              picks_[3] = {0, 0, 0}, file_reads_ = 0, swaps_ = 0;
     double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
 };

@@ -27,6 +27,12 @@ struct error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Thrown when a GPU probe times out with work potentially still in flight or hits a sticky/poisoned
+// context error; callers should avoid blocking GPU teardown / atexit sync on the suspect context.
+struct unsafe_gpu_error : error {
+    using error::error;
+};
+
 // GGUF metadata value types, numbered as in the file format.
 enum class gv : uint32_t {
     u8 = 0, i8 = 1, u16 = 2, i16 = 3, u32 = 4, i32 = 5, f32 = 6, boolean = 7,

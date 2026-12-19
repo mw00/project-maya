@@ -68,6 +68,30 @@ class HipCompat(unittest.TestCase):
                      "CUBLAS_GEMM_DEFAULT_TENSOR_OP", "CUDA_R_16F", "CUDA_R_32F"):
             self.assertIn(name, have)
 
+    def test_no_bad_shared_alignas_order_in_repo(self):
+        bad = C.bad_attr_order(REPO)
+        self.assertEqual(bad, [], "\n".join(f"{f}:{n}: {s} - put alignas(...) before __shared__"
+                                            for f, n, s in bad))
+
+    def test_bad_attr_order_catches_rocm72_clang21_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "include" / "maya" / "hip_compat").mkdir(parents=True)
+            (root / "src").mkdir()
+            (root / "src" / "k.cu").write_text(
+                "__global__ void k() {\n"
+                "    alignas(16) __shared__ float ok1[64];\n"
+                "    __shared__ __align__(16) float ok2[64];\n"
+                "    __shared__ alignas(16) float bad1[64];\n"
+                "    // __shared__ alignas(16) float comment_ignored[64];\n"
+                "#ifndef MAYA_USE_HIP\n"
+                "    __shared__ alignas(16) float cuda_only[64];\n"
+                "#endif\n"
+                "    __device__ [[maybe_unused]] int bad2;\n"
+                "}\n")
+            hits = [(f.replace("\\", "/"), n) for f, n, _ in C.bad_attr_order(root)]
+            self.assertEqual(hits, [("src/k.cu", 4), ("src/k.cu", 9)])
+
 
 if __name__ == "__main__":
     unittest.main()
