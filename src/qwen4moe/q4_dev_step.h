@@ -13,6 +13,7 @@
 #pragma once
 
 #include "q4_kv_clock.h"
+#include "q4_kv_config.h"
 #include "q4_dev_ple.h"  // q4_ple_table
 
 #include <array>
@@ -24,7 +25,6 @@
 namespace q4 {
 class model;
 struct hparams;
-struct kv_config;
 class thread_pool;
 }  // namespace q4
 
@@ -330,9 +330,7 @@ struct q4_kv_layout {
     uint32_t              kv_type    = 1;  // T_F16, T_Q8_0 or T_F32
     std::vector<uint64_t> k_off, v_off;    // per layer (n_layer_all entries; q4_none elsewhere)
     std::vector<uint64_t> kp_off;          // per QSA layer
-    int32_t k_bits = 0, v_bits = 0;        // KVarN bit widths, zero for standard formats
-    bool k_q4 = false, v_q4 = false;       // Q4_0 instead of kv_type
-    int32_t tail = 0, fit_iters = 16;
+    std::vector<q4::kv_config> formats;    // effective K/V formats and tail per attention layer
     uint64_t clock_slot_bytes = 0;
     std::vector<uint64_t> clock_off;
     std::vector<q4::kv_clock::layout> clocks;

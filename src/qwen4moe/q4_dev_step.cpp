@@ -1011,19 +1011,14 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
     using F = q4::kv_format;
     q4_kv_layout L;
     L.kv_type = cfg.k == F::f32 ? q4::T_F32 : cfg.k == F::f16 ? q4::T_F16 : q4::T_Q8_0;
-    L.k_bits = q4::kvarn_bits(cfg.k);
-    L.v_bits = q4::kvarn_bits(cfg.v);
-    L.k_q4 = cfg.k == F::q4_0;
-    L.v_q4 = cfg.v == F::q4_0;
-    L.tail = cfg.tail;
-    L.fit_iters = cfg.fit_iters;
-    if (L.k_bits && hp.head_dim % 128 != 0) {
+    const int bits = q4::kvarn_bits(cfg.k);
+    if (bits && hp.head_dim % 128 != 0) {
         fail("KVarN needs a multiple of 128 channels per head");
     }
-    if (L.k_bits || L.tail) {
+    if (bits || cfg.tail) {
         // Prep writes the whole batch before its first query. Reserve another group
         // for speculative rewind and, for KVarN, one for the open group.
-        const int64_t need = std::min(n_ctx, int64_t(max_append) + L.tail + 128 + (L.k_bits ? 128 : 0));
+        const int64_t need = std::min(n_ctx, int64_t(max_append) + cfg.tail + 128 + (bits ? 128 : 0));
         L.ring_cells = 1;
         while (L.ring_cells < need) {
             L.ring_cells *= 2;
@@ -1038,6 +1033,7 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
         L.clock_off.assign(hp.n_layer_all, q4_none);
         L.clocks.resize(hp.n_layer_all);
     }
+    L.formats.resize(hp.n_layer_all);
     L.k_off.assign(hp.n_layer_all, q4_none);
     L.v_off.assign(hp.n_layer_all, q4_none);
     L.kp_off.assign(hp.n_layer_all, q4_none);
@@ -1060,19 +1056,27 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
         if (hp.is_recr[il]) {
             continue;
         }
+        auto & format = L.formats[il];
+        format = cfg;
+        // Speculative MTP rows can be rewritten individually, even within a sealed group.
+        if (il >= hp.n_layer && bits) {
+            format.k = format.v = bits <= 4 ? F::q4_0 : F::q8;
+        }
+        const int kb = q4::kvarn_bits(format.k), vb = q4::kvarn_bits(format.v);
+        const bool k4 = format.k == F::q4_0, v4 = format.v == F::q4_0;
         if (resident) {
             auto & cache = L.clocks[il];
             cache = q4::kv_clock::layout::make((int)n_ctx, resident, hp.n_head_kv[il], hp.head_dim,
-                                                L.k_bits, L.v_bits, L.k_q4, L.v_q4);
+                                                kb, vb, k4, v4);
             if (!cache.bytes || !hp.is_qsa(il)) {
                 fail("KV streaming requires 256-wide QSA attention layers");
             }
             L.clock_off[il] = L.clock_slot_bytes;
             L.clock_slot_bytes += cache.bytes;
         }
-        L.k_off[il] = part(hp.n_head_kv[il] * span(L.k_bits, L.k_q4));
-        L.v_off[il] = part(hp.n_head_kv[il] * span(L.v_bits, L.v_q4));
-        if (L.ring_cells) {
+        L.k_off[il] = part(hp.n_head_kv[il] * span(kb, k4));
+        L.v_off[il] = part(hp.n_head_kv[il] * span(vb, v4));
+        if (kb || format.tail) {
             const uint64_t bytes = align_up(uint64_t(L.ring_cells) * hp.n_head_kv[il] * hp.head_dim * 2, 256);
             L.ring_k_off[il] = L.ring_slot_bytes;
             L.ring_v_off[il] = L.ring_slot_bytes + bytes;

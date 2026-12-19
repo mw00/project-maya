@@ -305,19 +305,20 @@ struct runner {
         k.v_off      = f.kl->v_off[(size_t) il];
         k.kp_off     = f.kl->kp_off.empty() ? 0 : f.kl->kp_off[(size_t) il];
         k.kv_type    = f.kl->kv_type;
-        k.k_bits     = f.kl->k_bits;
-        k.v_bits     = f.kl->v_bits;
-        k.k_q4       = f.kl->k_q4;
-        k.v_q4       = f.kl->v_q4;
-        k.tail       = f.kl->tail;
-        k.fit_iters  = f.kl->fit_iters;
+        const auto & cfg = f.kl->formats[(size_t) il];
+        k.k_bits     = q4::kvarn_bits(cfg.k);
+        k.v_bits     = q4::kvarn_bits(cfg.v);
+        k.k_q4       = cfg.k == q4::kv_format::q4_0;
+        k.v_q4       = cfg.v == q4::kv_format::q4_0;
+        k.tail       = cfg.tail;
+        k.fit_iters  = cfg.fit_iters;
         if (f.clock_base) {
             k.clock_base       = f.clock_base + f.kl->clock_off[(size_t) il];
             k.clock_slot_bytes = f.kl->clock_slot_bytes;
             k.clock_layout     = f.kl->clocks[(size_t) il];
             k.clock_prefetch   = f.clock_prefetch;
         }
-        if (f.kl->ring_slot_bytes) {
+        if (k.k_bits || k.tail) {
             k.ring            = f.ring;
             k.ring_cells      = f.kl->ring_cells;
             k.ring_slot_bytes = f.kl->ring_slot_bytes;

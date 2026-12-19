@@ -2494,7 +2494,11 @@ class dev_backend final : public q4::backend {
     // The v1 record stays byte-for-byte unchanged for legacy layouts. Extended
     // records identify the ordered formats even when the two spans have equal size.
     void put_version(st_writer & w, uint32_t version) const {
-        w.u32(opt_.kv_override ? 2 : version);
+        // v2 encoded MTP with the trunk tiles. v3 stores independently writable draft rows.
+        if (opt_.kv_override) {
+            version = q4::kvarn_bits(opt_.kv_override->k) && !mtp_layers_.empty() ? 3 : 2;
+        }
+        w.u32(version);
         if (opt_.kv_override) {
             const auto & cfg = *opt_.kv_override;
             w.u32((uint32_t) cfg.k);
@@ -2526,7 +2530,7 @@ class dev_backend final : public q4::backend {
         if (!opt_.kv_override) {
             return (uint64_t) n * cell_kv_bytes(il);
         }
-        const auto & cfg = *opt_.kv_override;
+        const auto & cfg = owner_of(il).kl.formats[(size_t) il];
         const auto format = value ? cfg.v : cfg.k;
         const auto & hp = m_.hp();
         const auto type = format == q4::kv_format::q4_0 ? q4::T_Q4_0 : kv_type_;
@@ -2546,16 +2550,15 @@ class dev_backend final : public q4::backend {
         if (!opt_.kv_override || n <= 0) {
             return 0;
         }
-        const auto & cfg = *opt_.kv_override;
-        const int64_t first = q4::kv_saved_first(cfg, n);
-        if (first == n) {
-            return 0;
-        }
         uint64_t bytes = 0;
         for (const auto * layers : {&attn_layers_, &mtp_layers_}) {
             for (int32_t il : *layers) {
                 const dev_part & pt = owner_of(il);
                 const auto & l = pt.kl;
+                const int64_t first = q4::kv_saved_first(l.formats[(size_t) il], n);
+                if (first == n) {
+                    continue;
+                }
                 const uint64_t row = uint64_t(m_.hp().head_dim) * m_.hp().n_head_kv[(size_t) il] * 2;
                 for (uint64_t base : {l.ring_k_off[(size_t) il], l.ring_v_off[(size_t) il]}) {
                     q4::kv_ring_ranges(first, n, l.ring_cells, [&](uint64_t start, uint64_t count) {
