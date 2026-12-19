@@ -27387,10 +27387,11 @@ class cuda_backend final : public backend {
     // slower than without it and a lead card no longer overlaps its own phases (the helper still runs beside them) -
     // and every N rounds one stderr line gives the mean milliseconds a round per phase and where the routed ids were.
     // A prompt batch (more than 8 rows) is timed the same way and gets a line of its own ("batch stats").
-    enum { RS_OUT, RS_EMBED, RS_READ, RS_ROUTE, RS_SSD, RS_GDP, RS_SPARSE, RS_DENSE, RS_SHEXP, RS_LEAD_EXP, RS_HELPER,
+    enum { RS_OUT, RS_EMBED, RS_READ, RS_ROUTE, RS_SSD, RS_GDP, RS_SPARSE, RS_DENSE, RS_SHEXP, RS_LEAD_UP, RS_LEAD_EXP, RS_HELPER,
            RS_LATENT_UP, RS_WRITE, RS_HOP, RS_HEAD, RS_MTP, RS_TALLY, RS_N };
     int      rs_every_ = 0;
     bool     rs_on_ = false;       // this round is timed
+    bool     rs_lead_split_ = false;   // the expert launch under way is a lead card's own: its up matrices get a phase
     int      rs_ctx_ = RS_OUT;     // the phase the time before a drafter forward belongs to
     uint64_t rs_rounds_ = 0, rs_rows_ = 0, rs_mtp_calls_ = 0, rs_mtp_rows_ = 0;
     uint64_t rs_ids_[4] = {};      // routed ids of the timed rounds: lead VRAM, helper VRAM, RAM, SSD
@@ -27435,7 +27436,7 @@ class cuda_backend final : public backend {
         rs_ctx_ = RS_OUT;
         if (rs_big_) {
             static const char * const bnames[RS_N] = {"out", "embed", "read", "route", "ssd", "gdp", "sparse", "dense", "shexp",
-                                                      "lead-exp", "helper", "latent-up", "write", "hop", "head", "mtp", "tally"};
+                                                      "lead-up", "lead-down", "helper", "latent-up", "write", "hop", "head", "mtp", "tally"};
             double tot = 0.0;
             std::string line;
             char buf[96];
@@ -27466,7 +27467,7 @@ class cuda_backend final : public backend {
         rs_rows_ += (uint64_t) T;
         if (rs_rounds_ < (uint64_t) rs_every_) { return; }
         static const char * const names[RS_N] = {"out", "embed", "read", "route", "ssd", "gdp", "sparse", "dense", "shexp",
-                                                 "lead-exp", "helper", "latent-up", "write", "hop", "head", "mtp", "tally"};
+                                                 "lead-up", "lead-down", "helper", "latent-up", "write", "hop", "head", "mtp", "tally"};
         double tot = 0.0;
         for (double v : rs_us_) { tot += v; }
         const double n = (double) rs_rounds_;
@@ -30992,12 +30993,14 @@ class cuda_backend final : public backend {
                 exl3_gpu_launch_moe_up_grouped(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
                                                (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
                                                w.moe_sorted_pairs, w.moe_n_uniq, latent_d, w.exp_up, st);
+                if (rs_lead_split_) { rs_tick(RS_LEAD_UP, st); }
                 exl3_gpu_launch_moe_down_grouped(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
                                                  (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
                                                  w.moe_sorted_pairs, w.moe_n_uniq, wts_d, w.exp_up, dn_slot_out, st);
             } else {
                 exl3_gpu_launch_moe_up(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
                                        ids_d, (int) k_, T, latent_d, w.exp_up, st);
+                if (rs_lead_split_) { rs_tick(RS_LEAD_UP, st); }
                 exl3_gpu_launch_moe_down(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
                                          ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, st);
             }
@@ -31658,10 +31661,12 @@ class cuda_backend final : public backend {
                                         (l.n_lead_exp + l.n_helper_exp) == n_exp_);
         const bool run_lead = l.has_lead_experts && !helper_all_decode;
         if (run_lead) {
+            rs_lead_split_ = rs_on_;
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
                                     w, w.latent, w.router_ids, w.router_wts,
                                     mtp_split ? w.buf_a : w.routed, T, st, (int) l.n_lead_exp,
                                     nullptr, nullptr, nullptr, /*skip_reduce=*/mtp_split);
+            rs_lead_split_ = false;
             rs_tick(RS_LEAD_EXP, st);
         }
 
