@@ -3394,3 +3394,24 @@ Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe
 | `MAYA_Q4_GPU_PEER` | unset (probe each GPU pair) | Multi-GPU CUDA / HIP: after enabling peer access between GPUs, `maya-qwen4moe` probes each pair with a 1 MiB round-trip copy and disables peer access in both directions when a PCIe fabric silently reads back zeros (ACS/IOMMU), staging copies through the host instead. `0` or `off` forces host-staged copies for every pair (same answers; useful for troubleshooting or A/B checks). Single-GPU runs ignore it |
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
+
+## NemoChonk Nano: lending idle VRAM to RAM experts (opt-in)
+
+With `MAYA_NC_LEND=1`, VRAM that is allocated but idle holds copies of the hottest RAM experts, which the GPU then
+computes like VRAM experts:
+
+- the unused tail of each conversation's K/V buffers (rows past its length plus a margin); a slot is given back,
+  by restoring the expert's table entry, before the conversation's rows reach it. Not used while the K/V cache
+  streams (`--kv-streaming`), whose VRAM buffers are a window used as a ring;
+- the prompt workspace, between prompts: a second, 64-row workspace runs decode steps, verify windows and drafting,
+  and the 2048-row one is lent until the next prompt of more than 16 tokens.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_LEND` | `0` | `1`: lend idle VRAM to RAM experts |
+| `MAYA_NC_KV_LEND` | `1` | `0`: leave the K/V tail out |
+| `MAYA_NC_WS_LEND` | `1` | `0`: leave the prompt workspace out (no decode workspace either) |
+| `MAYA_NC_KV_LEND_MARGIN` | `8192` | rows kept free past a conversation's length before its tail is lent |
+
+It raises expert hits, but it has not measured faster in tokens per second, hence opt-in. Graphs are not captured
+while the prompt workspace is active.
