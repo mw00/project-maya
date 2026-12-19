@@ -1578,6 +1578,8 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
         close();
         return false;
     }
+    std::fprintf(stderr, "glm helper link: ready (pid %d)\n", child_);
+    std::fflush(stderr);
     // A DISCRETE helper GPU (a Radeon card beside the lead, not an APU's graphics): it cannot read the shared RAM tier
     // in place, it keeps its experts in its own VRAM (kReserve answers how much) and the lead keeps its RAM copies as
     // its own - the in-process second card's ownership rules.  The prompt exchange needs the in-place reads: off.
