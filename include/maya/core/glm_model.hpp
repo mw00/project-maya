@@ -552,9 +552,13 @@ public:
         // EXL3 experts (exl3.txt, x_cb >= 0): expert e's part r (gate, up, down) piece j (trellis, suh, svh) lies at
         // x_off[9 e + 3 r + j] of shard x_shard[...]; the blob is [gate | up | down], a part [trellis | suh | svh]
         int x_cb = -1;
+        bool x_flat = false;     // verified canonical contiguous [gate|up|down] [trellis|suh|svh] store
+        bool x_stripe = false;   // verified 4K-aligned 2-shard intra-expert split [0, x_split) on x_s0, [x_split, blob) on x_s1
         int x_k2[3] = {0, 0, 0}, x_k[3] = {0, 0, 0}, x_n[3] = {0, 0, 0};   // x_k2: each part's bitrate as 2 K
         std::vector<int> x_shard;
         std::vector<uint64_t> x_off;
+        std::vector<int> x_s0, x_s1;
+        std::vector<uint64_t> x_off0, x_off1, x_split;
         size_t x_piece(int r, int j) const {
             return j == 0 ? (size_t) x_k[r] * (size_t) x_n[r] * (size_t) x_k2[r] / 16
                           : 2 * (size_t) (j == 1 ? x_k[r] : x_n[r]);

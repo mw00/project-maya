@@ -536,10 +536,9 @@ void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* d
 // 16 bytes divide it - llama.cpp's MMQ addresses expert e of a pool partition as base + e * stride in WHOLE blocks,
 // so the prompt path multiplies the resident experts where they lie.
 inline size_t expert_stride(size_t blob, int gu_type, int d_type) {
-    // an EXL3 blob: every piece is a multiple of 256 bytes, no ggml blocks to keep whole (the prompt path does not
-    // multiply these with MMQ)
+    // an EXL3 blob: 4K-aligned so direct unbuffered reads into prefill landing rings and staging buffers stay zero-bounce
     if (gu_type == maya::kernels::exl3::kTypeEXL3 || d_type == maya::kernels::exl3::kTypeEXL3)
-        return (blob + 255) / 256 * 256;
+        return (blob + 4095) / 4096 * 4096;
     size_t a = 16;
     const size_t b1 = ggml_type_size((ggml_type) gu_type), b2 = ggml_type_size((ggml_type) d_type);
     if (b1 > 0) a = std::lcm(a, b1);
@@ -1241,6 +1240,13 @@ namespace glmfast {
 /// this member's slice in place - gate and up rows [f0, f0 + ff), every down row's columns [f0, f0 + ff) - at the
 /// layout of Ly.gu_bytes / Ly.d_row (Ly.blob bytes).
 void tp_compact(uint8_t* blob, const Glm5Model::FastState::Layer& Ly, int n_embd);
+inline bool disk_interleave_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DISK_INTERLEAVE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
 }  // namespace glmfast
 
 // KV streaming (Glm5Model::kv_stream_setup): per DSA layer of this part (the NextN block's too), its latent cache in
