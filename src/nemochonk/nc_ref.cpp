@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -212,6 +213,35 @@ struct ref_engine::impl {
     std::vector<std::unique_ptr<seq_state>> seqs;
     steer_table ablate_tbl;
 
+    struct timer {
+        double * elapsed;
+        using clock = std::chrono::steady_clock;
+        clock::time_point start;
+        explicit timer(double * ms) : elapsed(ms), start(ms ? clock::now() : clock::time_point{}) {}
+        ~timer() {
+            if (elapsed) { *elapsed += std::chrono::duration<double, std::milli>(clock::now() - start).count(); }
+        }
+    };
+    struct phase_times {
+        int64_t tokens = 0;
+        double total = 0, gdp = 0, mqa = 0, ffn = 0, projection = 0, routed = 0;
+    };
+    phase_times profile[2];
+    phase_times * phase = nullptr;
+    const bool profiling = opt.exl3 && std::getenv("MAYA_NC_EXL3_PROFILE") != nullptr;
+
+    ~impl() {
+        if (!profiling) { return; }
+        for (int i = 0; i < 2; ++i) {
+            const auto & t = profile[i];
+            // GDP/MQA/FFN include their GPU projection time; the last two
+            // counters name the nested GPU paths, not additional wall time.
+            std::fprintf(stderr, "EXL3 %s %lld tokens: total %.1f ms, GDP %.1f, MQA %.1f, FFN %.1f, GPU projections %.1f, grouped routed %.1f\n",
+                         i ? "multi-token" : "one-token", (long long) t.tokens,
+                         t.total, t.gdp, t.mqa, t.ffn, t.projection, t.routed);
+        }
+    }
+
     impl(const model & mm, const ref_options & o) : m(mm), hp(mm.hp), mdl(mm), opt(o), tp(o.n_threads) {
         E = hp.n_embd;
         S = hp.hc_mult;
@@ -411,7 +441,10 @@ struct ref_engine::impl {
         if (T <= 0 || w.n_out <= 0) { return; }
         const int64_t n_in = w.n_in, n_out = w.n_out;
         if (w.type == T_EXL3) {
-            if (opt.exl3) { opt.exl3->matmul(*w.ex, w.perm, x, xs, T, y, ys); }
+            if (opt.exl3) {
+                const timer timed(phase ? &phase->projection : nullptr);
+                opt.exl3->matmul(*w.ex, w.perm, x, xs, T, y, ys);
+            }
             else { exl3_matmul(*w.ex, w.perm, x, xs, T, y, ys, tp); }
             return;
         }
@@ -476,6 +509,29 @@ struct ref_engine::impl {
         }
     }
 
+    struct projection {
+        const wmat & weight;
+        float * dst;
+        int64_t stride;
+    };
+    template <size_t N>
+    void project_same_input(const std::array<projection, N> & outputs, const float * x, int64_t xs, int64_t T) {
+        if (opt.exl3 && T <= 8) {
+            std::array<exl3_projection, N> jobs{};
+            bool supported = true;
+            for (size_t j = 0; j < N; ++j) {
+                const auto & o = outputs[j];
+                supported &= o.weight.ex != nullptr;
+                jobs[j] = {o.weight.ex, o.weight.perm, o.dst, o.stride};
+            }
+            if (supported) {
+                const timer timed(phase ? &phase->projection : nullptr);
+                if (opt.exl3->project(jobs.data(), (int) N, x, xs, (int) T)) { return; }
+            }
+        }
+        for (const auto & o : outputs) { matmul(o.weight, x, xs, T, o.dst, o.stride); }
+    }
+
     void gdp_forward(layer_ref & l, seq_state & st, int32_t seq, const float * x, int64_t T, float * out) {
         (void) seq;
         gdp_state & gs = st.gdp[(size_t) l.gdp_index];
@@ -487,63 +543,97 @@ struct ref_engine::impl {
         const int64_t h = G;      // 24
 
         std::vector<float> qkv((size_t) (T * ch));
-        matmul(l.wq, x, E, T, qkv.data(), ch);
-        matmul(l.wk, x, E, T, qkv.data() + d, ch);
-        matmul(l.wv, x, E, T, qkv.data() + d + R * d, ch);
         std::vector<float> gate((size_t) (T * dv));
-        matmul(l.wgate, x, E, T, gate.data(), dv);
+        project_same_input<4>({{{l.wq, qkv.data(), ch}, {l.wk, qkv.data() + d, ch},
+                                 {l.wv, qkv.data() + d + R * d, ch}, {l.wgate, gate.data(), dv}}}, x, E, T);
         std::vector<float> decay_log((size_t) (T * h));
         matmul(l.ssm_alpha, x, E, T, decay_log.data(), h);
         std::vector<float> beta_log((size_t) (T * h * R));
         matmul(l.ssm_beta, x, E, T, beta_log.data(), h * R);
 
-        std::vector<float> conv((size_t) ch), qn((size_t) K), kn((size_t) K);
         std::vector<float> o_all((size_t) (T * dv), 0.0f);
-        std::vector<float> hist_shift((size_t) ch);
-        for (int64_t t = 0; t < T; ++t) {
-            const float * cur = qkv.data() + t * ch;
-            // depthwise causal convolution (kernel 4) + SiLU
-            // hist layout: [oldest][channels], [middle][channels], [newest][channels]
-            float * h0 = gs.conv_hist.data();
-            float * h1 = h0 + ch;
-            float * h2 = h1 + ch;
-            for (int64_t c = 0; c < ch; ++c) {
-                const float * w = l.ssm_conv_w.data() + c * 4;
-                const float y = w[0] * h0[c] + w[1] * h1[c] + w[2] * h2[c] + w[3] * cur[c];
-                conv[(size_t) c] = siluf_(y);
-            }
-            // shift history: h0 <- h1, h1 <- h2, h2 <- cur
-            std::memcpy(hist_shift.data(), h1, (size_t) ch * sizeof(float));
-            std::memcpy(h0, hist_shift.data(), (size_t) ch * sizeof(float));
-            std::memcpy(hist_shift.data(), h2, (size_t) ch * sizeof(float));
-            std::memcpy(h1, hist_shift.data(), (size_t) ch * sizeof(float));
-            std::memcpy(h2, cur, (size_t) ch * sizeof(float));
-
+        auto head_step = [&](int64_t t, int64_t hh, const float * conv, float * qn, float * kn) {
             float * o_t = o_all.data() + t * dv;
-            for (int64_t hh = 0; hh < h; ++hh) {
-                // q: head-major [hh][K], normalized and scaled
-                l2_norm_row(conv.data() + hh * K, K, 1e-6f, qn.data());
-                for (int64_t i = 0; i < K; ++i) { qn[(size_t) i] *= 1.0f / std::sqrt((float) K); }
-                const float g = l.ssm_a[(size_t) hh] *
-                                softplusf_(decay_log[(size_t) (t * h + hh)] + l.ssm_dt[(size_t) hh]);
-                const float decay = std::exp(std::max(g, -80.0f));  // exp(g) where g is negative
-                float * sm = gs.s.data() + (size_t) (hh * v * K);
-                for (int64_t q = 0; q < v * K; ++q) { sm[q] *= decay; }
-                for (int64_t step = 0; step < R; ++step) {
-                    const float * kraw = conv.data() + d + step * d + hh * K;
-                    l2_norm_row(kraw, K, 1e-6f, kn.data());
-                    const float * vraw = conv.data() + d + R * d + step * dv + hh * v;
-                    const float beta = sigmoidf_(beta_log[(size_t) (t * h * R + step * h + hh)]);
-                    for (int64_t rr = 0; rr < v; ++rr) {
-                        float * srow = sm + rr * K;
-                        const float u = dot_f32(srow, kn.data(), K);
-                        const float delta = beta * (vraw[rr] - u);
-                        for (int64_t i = 0; i < K; ++i) { srow[i] += delta * kn[(size_t) i]; }
+            // q: head-major [hh][K], normalized and scaled
+            l2_norm_row(conv + hh * K, K, 1e-6f, qn);
+            for (int64_t i = 0; i < K; ++i) { qn[(size_t) i] *= 1.0f / std::sqrt((float) K); }
+            const float g = l.ssm_a[(size_t) hh] *
+                            softplusf_(decay_log[(size_t) (t * h + hh)] + l.ssm_dt[(size_t) hh]);
+            const float decay = std::exp(std::max(g, -80.0f));  // exp(g) where g is negative
+            float * sm = gs.s.data() + (size_t) (hh * v * K);
+            for (int64_t q = 0; q < v * K; ++q) { sm[q] *= decay; }
+            for (int64_t step = 0; step < R; ++step) {
+                const float * kraw = conv + d + step * d + hh * K;
+                l2_norm_row(kraw, K, 1e-6f, kn);
+                const float * vraw = conv + d + R * d + step * dv + hh * v;
+                const float beta = sigmoidf_(beta_log[(size_t) (t * h * R + step * h + hh)]);
+                for (int64_t rr = 0; rr < v; ++rr) {
+                    float * srow = sm + rr * K;
+                    const float u = dot_f32(srow, kn, K);
+                    const float delta = beta * (vraw[rr] - u);
+                    for (int64_t i = 0; i < K; ++i) { srow[i] += delta * kn[(size_t) i]; }
+                }
+            }
+            for (int64_t rr = 0; rr < v; ++rr) {
+                o_t[hh * v + rr] = dot_f32(sm + rr * K, qn, K);
+            }
+        };
+        static const bool parallel_prompt = [] {
+            const char * v = std::getenv("MAYA_NC_EXL3_PARALLEL_GDP");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (opt.exl3 && parallel_prompt && T >= 32) {
+            // Prompt convolutions are independent once the unmodified QKV rows
+            // and the previous three rows are available. Each recurrent head
+            // then scans time in order, writing only its own slice of state.
+            std::vector<float> convolved((size_t) (T * ch));
+            tp.parallel_for(T, [&](int64_t begin, int64_t end) {
+                for (int64_t t = begin; t < end; ++t) {
+                    const float * history[3];
+                    for (int j = 0; j < 3; ++j) {
+                        const int64_t row = t - 3 + j;
+                        history[j] = row < 0 ? gs.conv_hist.data() + (row + 3) * ch : qkv.data() + row * ch;
+                    }
+                    const float * cur = qkv.data() + t * ch;
+                    float * dst = convolved.data() + t * ch;
+                    for (int64_t c = 0; c < ch; ++c) {
+                        const float * w = l.ssm_conv_w.data() + c * 4;
+                        dst[c] = siluf_(w[0] * history[0][c] + w[1] * history[1][c] +
+                                        w[2] * history[2][c] + w[3] * cur[c]);
                     }
                 }
-                for (int64_t rr = 0; rr < v; ++rr) {
-                    o_t[hh * v + rr] = dot_f32(sm + rr * K, qn.data(), K);
+            }, 1);
+            tp.parallel_for(h, [&](int64_t begin, int64_t end) {
+                std::vector<float> qn((size_t) K), kn((size_t) K);
+                for (int64_t hh = begin; hh < end; ++hh) {
+                    for (int64_t t = 0; t < T; ++t) {
+                        head_step(t, hh, convolved.data() + t * ch, qn.data(), kn.data());
+                    }
                 }
+            }, 0);
+            std::memcpy(gs.conv_hist.data(), qkv.data() + (T - 3) * ch, (size_t) (3 * ch) * sizeof(float));
+        } else {
+            std::vector<float> conv((size_t) ch), qn((size_t) K), kn((size_t) K), hist_shift((size_t) ch);
+            for (int64_t t = 0; t < T; ++t) {
+                const float * cur = qkv.data() + t * ch;
+                // depthwise causal convolution (kernel 4) + SiLU
+                // hist layout: [oldest][channels], [middle][channels], [newest][channels]
+                float * h0 = gs.conv_hist.data();
+                float * h1 = h0 + ch;
+                float * h2 = h1 + ch;
+                for (int64_t c = 0; c < ch; ++c) {
+                    const float * w = l.ssm_conv_w.data() + c * 4;
+                    const float y = w[0] * h0[c] + w[1] * h1[c] + w[2] * h2[c] + w[3] * cur[c];
+                    conv[(size_t) c] = siluf_(y);
+                }
+                // shift history: h0 <- h1, h1 <- h2, h2 <- cur
+                std::memcpy(hist_shift.data(), h1, (size_t) ch * sizeof(float));
+                std::memcpy(h0, hist_shift.data(), (size_t) ch * sizeof(float));
+                std::memcpy(hist_shift.data(), h2, (size_t) ch * sizeof(float));
+                std::memcpy(h1, hist_shift.data(), (size_t) ch * sizeof(float));
+                std::memcpy(h2, cur, (size_t) ch * sizeof(float));
+
+                for (int64_t hh = 0; hh < h; ++hh) { head_step(t, hh, conv.data(), qn.data(), kn.data()); }
             }
         }
         // gated RMSNorm group_size=64(=Vh), norm_before_gate=false, then wo projection
@@ -577,9 +667,8 @@ struct ref_engine::impl {
         std::vector<float> q((size_t) (T * qdim));
         std::vector<float> k((size_t) (T * D));
         std::vector<float> v((size_t) (T * Vd));
-        matmul(l.wq, x, E, T, q.data(), qdim);
-        matmul(l.wk, x, E, T, k.data(), D);
-        matmul(l.wv, x, E, T, v.data(), Vd);
+        project_same_input<3>({{{l.wq, q.data(), qdim}, {l.wk, k.data(), D},
+                                 {l.wv, v.data(), Vd}}}, x, E, T);
 
         // indexer
         std::vector<float> qin((size_t) (T * E));
@@ -738,37 +827,46 @@ struct ref_engine::impl {
         std::vector<float> latent((size_t) (T * L));
         matmul(l.ffn_latent_down, shortcut_norm, E, T, latent.data(), L);
         std::vector<float> routed((size_t) (T * L), 0.0f);
-        // group slots by expert
-        std::vector<std::vector<std::pair<int64_t, float>>> buckets((size_t) n_exp);
-        for (int64_t t = 0; t < T; ++t) {
-            for (int64_t j = 0; j < k; ++j) {
-                const int32_t e = ids[(size_t) (t * k + j)];
-                buckets[(size_t) e].emplace_back(t, wts[(size_t) (t * k + j)]);
-            }
+        bool routed_on_device = false;
+        if (opt.exl3 && l.t->ffn_up_exps->ex && l.t->ffn_down_exps->ex &&
+            !l.t->ffn_up_exps->perm && !l.t->ffn_down_exps->perm) {
+            const timer timed(phase ? &phase->routed : nullptr);
+            routed_on_device = opt.exl3->routed(l.t->ffn_up_exps->ex, l.t->ffn_down_exps->ex, (int) n_exp,
+                                               latent.data(), (int) T, (int) k, ids.data(), wts.data(), routed.data());
         }
-        std::vector<float> xb, yb, zb;
-        for (int64_t e = 0; e < n_exp; ++e) {
-            auto & slots = buckets[(size_t) e];
-            if (slots.empty()) { continue; }
-            const int64_t nb = (int64_t) slots.size();
-            xb.resize((size_t) (nb * L));
-            for (int64_t i = 0; i < nb; ++i) {
-                const int64_t t = slots[(size_t) i].first;
-                std::memcpy(xb.data() + i * L, latent.data() + t * L, (size_t) L * sizeof(float));
+        if (!routed_on_device) {
+            // group slots by expert
+            std::vector<std::vector<std::pair<int64_t, float>>> buckets((size_t) n_exp);
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t j = 0; j < k; ++j) {
+                    const int32_t e = ids[(size_t) (t * k + j)];
+                    buckets[(size_t) e].emplace_back(t, wts[(size_t) (t * k + j)]);
+                }
             }
-            const wmat w1 = wmat_of(*l.t->ffn_up_exps, e);
-            const wmat w2 = wmat_of(*l.t->ffn_down_exps, e);
-            yb.resize((size_t) (nb * Fx));
-            matmul(w1, xb.data(), L, nb, yb.data(), Fx);
-            for (float & z : yb) { z = clamped_relu2f_(z, 16.0f); }
-            zb.resize((size_t) (nb * L));
-            matmul(w2, yb.data(), Fx, nb, zb.data(), L);
-            for (int64_t i = 0; i < nb; ++i) {
-                const int64_t t = slots[(size_t) i].first;
-                const float w = slots[(size_t) i].second;
-                float * dst = routed.data() + t * L;
-                const float * src = zb.data() + i * L;
-                for (int64_t d = 0; d < L; ++d) { dst[d] += w * src[d]; }
+            std::vector<float> xb, yb, zb;
+            for (int64_t e = 0; e < n_exp; ++e) {
+                auto & slots = buckets[(size_t) e];
+                if (slots.empty()) { continue; }
+                const int64_t nb = (int64_t) slots.size();
+                xb.resize((size_t) (nb * L));
+                for (int64_t i = 0; i < nb; ++i) {
+                    const int64_t t = slots[(size_t) i].first;
+                    std::memcpy(xb.data() + i * L, latent.data() + t * L, (size_t) L * sizeof(float));
+                }
+                const wmat w1 = wmat_of(*l.t->ffn_up_exps, e);
+                const wmat w2 = wmat_of(*l.t->ffn_down_exps, e);
+                yb.resize((size_t) (nb * Fx));
+                matmul(w1, xb.data(), L, nb, yb.data(), Fx);
+                for (float & z : yb) { z = clamped_relu2f_(z, 16.0f); }
+                zb.resize((size_t) (nb * L));
+                matmul(w2, yb.data(), Fx, nb, zb.data(), L);
+                for (int64_t i = 0; i < nb; ++i) {
+                    const int64_t t = slots[(size_t) i].first;
+                    const float w = slots[(size_t) i].second;
+                    float * dst = routed.data() + t * L;
+                    const float * src = zb.data() + i * L;
+                    for (int64_t d = 0; d < L; ++d) { dst[d] += w * src[d]; }
+                }
             }
         }
         std::vector<float> routed_norm((size_t) (T * L));
@@ -867,6 +965,9 @@ struct ref_engine::impl {
             }
             convert_seq_f16_to_q8(st);
         }
+        phase = profiling ? &profile[T > 1 ? 1 : 0] : nullptr;
+        if (phase) { phase->tokens += T; }
+        const timer total_time(phase ? &phase->total : nullptr);
         const bool capturing = ablate && ablate_capture_on();
         const ablate_capture_mode cap_mode = capturing ? ablate_capture_get_mode() : ablate_capture_mode::writes;
         const bool do_ablate = ablate && !capturing && ablate_tbl.n_embd == (int32_t) E &&
@@ -935,8 +1036,10 @@ struct ref_engine::impl {
                 wide_read(streams.data(), T, l.hc_moe_read, l.ffn_pre_exp_norm, shortcut.data());
             }
             if (l.mixer == mixer_kind::gdp) {
+                const timer timed(phase ? &phase->gdp : nullptr);
                 gdp_forward(l, st, 0, x.data(), T, mixer_out.data());
             } else {
+                const timer timed(phase ? &phase->mqa : nullptr);
                 sparse_forward(l, st, old_len, x.data(), T, mixer_out.data());
             }
             if (capturing && cap_mode == ablate_capture_mode::writes) {
@@ -951,6 +1054,7 @@ struct ref_engine::impl {
                                     : nullptr);
             }
             if (l.ffn != ffn_kind::none) {
+                const timer timed(phase ? &phase->ffn : nullptr);
                 wide_read(streams.data(), T, l.hc_ffn_read, l.ffn_norm, ffn_in.data());
                 if (l.ffn == ffn_kind::dense) {
                     const int64_t F = hp.n_ff[il];

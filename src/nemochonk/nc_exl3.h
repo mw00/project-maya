@@ -19,11 +19,22 @@ void exl3_matmul(const exl3_mat & m, const int32_t * perm, const float * x, int6
                  float * y, int64_t ys, thread_pool & tp);
 
 // Optional acceleration for packed projections in the reference forward pass.
+struct exl3_projection {
+    const exl3_mat * mat;
+    const int32_t * perm;
+    float * output;
+    int64_t stride;
+};
+
 class exl3_device {
 public:
     virtual ~exl3_device() = default;
     virtual void matmul(const exl3_mat & m, const int32_t * perm, const float * x, int64_t xs,
                         int64_t T, float * y, int64_t ys) = 0;
+    virtual bool project(const exl3_projection * jobs, int count, const float * x, int64_t xs, int tokens) = 0;
+    virtual bool routed(const exl3_mat * up, const exl3_mat * down, int experts,
+                        const float * latent, int tokens, int topk,
+                        const int32_t * ids, const float * weights, float * result) = 0;
     virtual const std::string & description() const = 0;
     virtual uint64_t bytes() const = 0;
 };

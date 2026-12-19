@@ -3477,3 +3477,16 @@ room for one matrix at a time even when the cap is zero. The token embedding tab
 is decoded to FP32 on the host at startup and uses about 3 GiB on the Preview export.
 This path supports the text trunk. EXL3 vision, MTP, and multiple GPU devices are
 outside the current implementation.
+
+On supported HIP devices, the EXL3 path batches routed experts and keeps the
+up projection, activation, down projection, and weighted sum on the GPU. Larger
+projections use tiled WMMA when available. Small attention projections that share
+an input are submitted together. The prompt's independent GDP heads run in
+parallel on the CPU, keeping the time order within each head.
+
+The packed cache can reuse storage from an evicted matrix of the same size.
+Small cache misses use a bounded pinned host staging ring and a separate HIP
+copy stream. These changes keep the same EXL3 weights. `MAYA_NC_EXL3_PROFILE=1`
+prints CPU scheduler phase timings. For A/B comparisons, setting any of
+`MAYA_NC_EXL3_GROUPED`, `MAYA_NC_EXL3_TILED`, `MAYA_NC_EXL3_ASYNC`,
+`MAYA_NC_EXL3_REUSE`, or `MAYA_NC_EXL3_PARALLEL_GDP` to `0` disables that path.
