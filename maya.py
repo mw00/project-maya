@@ -4953,8 +4953,9 @@ def refresh_engine(cfg: dict) -> None:
             fail("Maya's Intel engine changed with this update, but oneAPI's compiler or llama.cpp's source "
                  f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
                  "is not started", f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
-        compile_engine_intel({"oneapi": one, "gpus": [{"index": i} for i in cfg.get("gpu", [0])]}, llama, src,
-                             soft=True, target=target)
+        cards = {g["index"]: g for g in S.intel_gpus()}
+        gpus = [cards.get(i, {"index": i, "name": f"Intel GPU {i}", "vram_gb": 0.0}) for i in cfg.get("gpu", [0])]
+        compile_engine_intel({"oneapi": one, "gpus": gpus}, llama, src, soft=True, target=target)
         return
     if cfg.get("backend") == "metal":
         llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
