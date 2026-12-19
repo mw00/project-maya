@@ -1410,6 +1410,7 @@ struct serve_session::impl {
             l.flush();
         }) {
         const backend_info & bi = be.info();
+        dpol.set_repeatable(opt.repeatable);
         n_vocab                 = bi.n_vocab;
         n_ctx                   = context_of(be, opt);
         if (n_vocab == 0) {

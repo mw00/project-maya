@@ -19089,6 +19089,10 @@ class cuda_backend final : public backend {
         if (opt.mtp && !m.has_mtp()) {
             throw error("cuda backend: MTP was requested, but " + m.mtp_note());
         }
+        repeatable_ = opt.repeatable || (env_flag("MAYA_NC_REPEATABLE") == 1);
+        if (repeatable_) {
+            rebalance_every_ = 0;
+        }
 
 #if defined(MAYA_USE_HIP) && defined(__linux__)
         hip_linux_prefilter_visible_devices(opt);
@@ -19102,7 +19106,7 @@ class cuda_backend final : public backend {
             if (!::maya::sycl_compat::nc::discrete_ok(ierr)) { throw error(ierr); }
         }
         use_vram_stage_ = (env_flag("MAYA_NC_SYCL_ZERO_COPY") != 1);
-        hot_swap_ = use_vram_stage_ && (env_flag("MAYA_NC_HOT_SWAP") != 0);
+        hot_swap_ = !repeatable_ && use_vram_stage_ && (env_flag("MAYA_NC_HOT_SWAP") != 0);
 #endif
         std::vector<int> devs_list = opt.devices;
         if (devs_list.empty()) {
@@ -19492,7 +19496,7 @@ class cuda_backend final : public backend {
         }
 #if !defined(MAYA_USE_SYCL)
         // Measure sustained streaming DRAM read bandwidth (256 MiB > L2 cache on all GPUs) when running multi-GPU
-        if (devs_.size() > 1 && env_flag("MAYA_NC_BW_PROBE") != 0) {
+        if (!repeatable_ && devs_.size() > 1 && env_flag("MAYA_NC_BW_PROBE") != 0) {
             constexpr size_t kProbeBytes = 256ull << 20;
             constexpr int    kProbeN4    = (int) (kProbeBytes / sizeof(int4));
             for (size_t i = 0; i < devs_.size(); ++i) {
@@ -19988,6 +19992,7 @@ class cuda_backend final : public backend {
                         rebalance_every_ = (uint64_t) rv;
                     }
                 }
+                if (repeatable_) { rebalance_every_ = 0; }
                 init_profile_path();
                 load_expert_profile();
                 init_helper_exchange();
@@ -22255,7 +22260,7 @@ class cuda_backend final : public backend {
             // Keep runtime hot-cache swapping opt-in for cpu_moe_ (=1): swapping experts between
             // GPU and CPU SIMD mid-session causes synchronous T>=16 prompt stalls and breaks
             // greedy repeat-determinism / MTP off==on bit-exactness.
-            promote_enabled_ = !use_vram_stage_ && !mixed_helper_ && any_hybrid &&
+            promote_enabled_ = !repeatable_ && !use_vram_stage_ && !mixed_helper_ && any_hybrid &&
                                (cpu_moe_ ? (promote_env == 1) : (promote_env != 0));
             if (mixed_helper_) { init_mixed_flags(); }
         }
@@ -23924,8 +23929,23 @@ class cuda_backend final : public backend {
                         for (auto & g : groups) {
                             DevCtx & d = devs_[(size_t) g.di];
                             const LayerGpu * pl = g.rep;
-                            cudaSetDevice(d.runtime);
                             const int probe_banks = std::max(2, d.stage_banks);
+                            if (repeatable_) {
+                                const double exp_bytes = (double) (pl->up_stride + pl->dn_stride);
+                                const double per_exp_us = (exp_bytes / 6e3) + 50.0;
+                                if (d.pcie_gbps <= 0.0 && per_exp_us > 1.0) {
+                                    d.pcie_gbps = exp_bytes / (per_exp_us * 1e3);
+                                }
+                                g.cost.gpu_us_per_exp      = std::max(50.0, per_exp_us);
+                                g.cost.ring_experts        = probe_banks * DevCtx::kStageBatch;
+                                g.cost.batch_experts       = DevCtx::kStageBatch;
+                                g.cost.gpu_wmma_us_per_exp = 160.0;
+                                g.cost.head_us_per_tok     = 0.0;
+                                g.cost.cpu_us_per_exp      = 0.0;
+                                g.cost.cpu_us_per_pair     = 0.5;
+                                continue;
+                            }
+                            cudaSetDevice(d.runtime);
                             const int n_exp_rep = probe_banks * DevCtx::kStageBatch;
                             auto run_gpu_stage_probe = [&]() {
                                 for (int b = 0; b < probe_banks; ++b) {
@@ -25728,6 +25748,7 @@ class cuda_backend final : public backend {
     uint8_t * token_embd_mapped_d_ = nullptr;
     bool use_vram_stage_ = false;
     bool hot_swap_ = false;
+    bool repeatable_ = false;
     int wave_pair_cap_ = 2048;
     int64_t E_ = 0, S_ = 0, H_ = 0, D_ = 0, Vd_ = 0, Id_ = 0, Ih_ = 0, G_ = 0, K_ = 0, Vh_ = 0;
     int64_t GdpD_ = 0, GdpV_ = 0, R_ = 3, L_ = 0, Fx_ = 0, Fdense_ = 0;
@@ -36705,6 +36726,7 @@ class cuda_backend final : public backend {
         cudaSetDevice(d.runtime);
         h_exp_counts_tmp_.assign(n_exp_, 0u);
         if (l.exp_counts_d_dirty) {
+            if (d.stream) { NCCK(cudaStreamSynchronize(d.stream)); }
             NCCK(cudaMemcpy(h_exp_counts_tmp_.data(), l.exp_counts_d, (size_t) n_exp_ * sizeof(uint32_t),
                             cudaMemcpyDeviceToHost));
             NCCK(cudaMemset(l.exp_counts_d, 0, (size_t) n_exp_ * sizeof(uint32_t)));
@@ -36758,7 +36780,8 @@ class cuda_backend final : public backend {
         if (cands.empty()) { return; }
         std::sort(cands.begin(), cands.end(), [&](uint32_t a, uint32_t b) {
             if (l.exp_score_h[a] != l.exp_score_h[b]) { return l.exp_score_h[a] > l.exp_score_h[b]; }
-            return h_exp_counts_tmp_[a] > h_exp_counts_tmp_[b];
+            if (h_exp_counts_tmp_[a] != h_exp_counts_tmp_[b]) { return h_exp_counts_tmp_[a] > h_exp_counts_tmp_[b]; }
+            return a < b;
         });
 
         std::vector<uint32_t> vslots(l.n_vram_slots);
@@ -36767,7 +36790,8 @@ class cuda_backend final : public backend {
             const uint32_t ea = (uint32_t) l.vram_slot_eid[sa];
             const uint32_t eb = (uint32_t) l.vram_slot_eid[sb];
             if (l.exp_score_h[ea] != l.exp_score_h[eb]) { return l.exp_score_h[ea] < l.exp_score_h[eb]; }
-            return l.exp_last_seen_h[ea] < l.exp_last_seen_h[eb];
+            if (l.exp_last_seen_h[ea] != l.exp_last_seen_h[eb]) { return l.exp_last_seen_h[ea] < l.exp_last_seen_h[eb]; }
+            return ea < eb;
         });
 
         const uint32_t margin = (win_miss * 100ull > win_hits * 20ull) ? 0u : 4u;

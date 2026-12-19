@@ -96,7 +96,7 @@ const char * const USAGE =
     "  -n, --n-predict N        tokens to write (default 16)\n"
     "  --dump-logits F          write the logits rows (u32 n_vocab, u32 0, then float32 rows)\n"
     "  --temperature T, --top-p P, --top-k N, --min-p P, --seed N, --greedy, --print-text, --no-stop\n"
-    "  --repeatable             accepted (CPU is deterministic)\n"
+    "  --repeatable             deterministic mode across starts (fixed draft policy + prefill seeds; or MAYA_NC_REPEATABLE=1)\n"
     "  --info                   print what the model loader sees and exit\n"
     "  --backends               the compute backends this build carries, then exit\n"
     "  --version, --help        the version and Attribution Notice, or this text, then exit\n"
@@ -145,7 +145,7 @@ struct args {
     std::string dump_logits;
     std::string temperature_s;
     float       temperature = 0.0f;
-    bool        greedy = false, print_text = false, no_stop = false;
+    bool        greedy = false, print_text = false, no_stop = false, repeatable = false;
     nc::sampling_params sp;
     uint64_t    seed = 0;
     bool        seed_given = false;
@@ -376,7 +376,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--greedy") { a.greedy = true; }
         else if (f == "--print-text") { a.print_text = true; }
         else if (f == "--no-stop") { a.no_stop = true; }
-        else if (f == "--repeatable") { /* accepted */ }
+        else if (f == "--repeatable") { a.repeatable = true; }
         else if (f == "--ablate") {
             if (!value(a.ablate_file) || a.ablate_file.empty()) { return "--ablate needs a file"; }
         } else if (f == "--ablate-default") {
@@ -748,6 +748,11 @@ int run(int argc, char ** argv) {
                              (a.drafting == "lookup" || a.drafting == "mtp+lookup" || a.drafting == "on" ||
                               a.drafting == "auto");
 
+    const bool repeatable = a.repeatable || (env_i64("MAYA_NC_REPEATABLE", 0, 1, 0) != 0);
+    if (repeatable) {
+        say("maya-nemochonk: repeatable mode enabled (--repeatable / MAYA_NC_REPEATABLE=1)");
+    }
+
     std::unique_ptr<nc::backend> be;
     try {
         if (a.backend == "cpu") {
@@ -793,6 +798,7 @@ int run(int argc, char ** argv) {
             c.discrete_only = a.discrete_only;
             c.gpu_arch = a.gpu_arch;
             c.n_threads = a.cpu_threads;
+            c.repeatable = repeatable;
             be = nc::make_cuda_backend(*m, c);
 #endif
         }
@@ -1091,6 +1097,7 @@ int run(int argc, char ** argv) {
     so.draft.min_p = a.spec_min_p;
     so.draft.min_p_explicit = a.spec_min_p_given;
     so.draft.adaptive = (env_i64("MAYA_NC_DRAFT_POLICY", 0, 1, 1) != 0);
+    so.repeatable = repeatable;
     const int64_t env_spec_max = env_i64("MAYA_NC_SPEC_MAX", 1, nc::SPEC_MAX, 0);
     if (env_spec_max > 0) {
         so.draft.window = (int32_t) env_spec_max;

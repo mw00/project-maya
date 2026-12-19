@@ -347,6 +347,12 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_test_ablate PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  if(EXISTS "${_nc_root}/tests/nemochonk/test_draft_policy.cpp")
+    add_executable(nc_test_draft_policy "${_nc_root}/tests/nemochonk/test_draft_policy.cpp")
+    target_link_libraries(nc_test_draft_policy PRIVATE nc_core)
+    set_target_properties(nc_test_draft_policy PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(EXISTS "${_nc_root}/tests/nemochonk/test_unmap_nossd.cpp")
     add_executable(nc_test_unmap_nossd "${_nc_root}/tests/nemochonk/test_unmap_nossd.cpp")
     target_link_libraries(nc_test_unmap_nossd PRIVATE ${_nc_backend_libs} nc_core)

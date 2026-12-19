@@ -137,6 +137,7 @@ struct serve_options {
     // Drafting (8; nc_draft.h): the sources this start chose (INFO mtp=, lookup=; `spec` above names them) and the
     // settings a request starts from. A request's keys change the settings and can turn a source off, never on.
     draft_params         draft;
+    bool                 repeatable     = false;  // --repeatable / MAYA_NC_REPEATABLE=1: freeze draft_policy cost curve
 
     // --- pictures (3.3, GENI) -------------------------------------------------------------------------------------
     // The vision projector this start loaded (nullptr: text only, INFO vision=none). The tower runs in this process,
