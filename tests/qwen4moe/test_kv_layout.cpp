@@ -1,0 +1,76 @@
+// Project Maya - qwen4moe
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
+#include "gpu/q4a_common.h"
+#include "q4_kv_config.h"
+#include "q4_model.h"
+
+#include <cstdio>
+#include <vector>
+
+#define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); return 1; } } while (0)
+
+int main() {
+    using F = q4::kv_format;
+    q4::hparams hp{};
+    hp.n_layer = 2;
+    hp.n_layer_all = 3;
+    hp.head_dim = 256;
+    hp.n_head_kv = {2, 2, 2};
+    hp.is_recr = {true, false, false};
+    hp.kpool = 4;
+    hp.compress_ratios = {0, 4, 4};
+    hp.indexer_head_size = 128;
+    const q4::kv_config cfg{F::kvarn6, F::kvarn4, 128, 8};
+    const auto l = q4_plan_kv(hp, 1, 2, true, cfg, 8192, 512);
+    CHECK(l.page_cells == 256 && l.kv_type == q4a_kv_q8_0 && l.fit_iters == 8);
+    CHECK(l.k_off[0] == q4_none && l.k_off[1] == 0);
+    CHECK(l.v_off[1] == 8 * (768 + 2048 * 6));
+    CHECK(l.kp_off[1] == l.v_off[1] + 8 * (768 + 2048 * 4));
+    CHECK(l.k_off[2] == l.kp_off[1] + 64 * 136 && l.page_bytes == 2 * l.k_off[2]);
+    CHECK(l.ring_cells == 1024 && l.ring_slot_bytes == 4 * 1024 * 2 * 256 * 2);
+    CHECK(l.ring_k_off[2] == l.ring_slot_bytes / 2);
+    CHECK(q4_plan_kv(hp, 1, 2, false, cfg, 384, 512).ring_cells == 512);
+
+    const int32_t tab[] = {0, 1, 3, 2};
+    std::vector<uint8_t> pages(4 * l.page_bytes), ring(2 * l.ring_slot_bytes);
+    q4a_kv a{};
+    a.pages = pages.data();
+    a.page_bytes = l.page_bytes;
+    a.page_cells = l.page_cells;
+    a.page_tab = tab;
+    a.max_pages = 2;
+    a.k_off = l.k_off[1];
+    a.v_off = l.v_off[1];
+    a.k_bits = l.k_bits;
+    a.v_bits = l.v_bits;
+    a.nkv = 2;
+    a.hd = 256;
+    a.ring = ring.data();
+    a.ring_cells = l.ring_cells;
+    a.ring_slot_bytes = l.ring_slot_bytes;
+    a.ring_k_off = l.ring_k_off[1];
+    a.ring_v_off = l.ring_v_off[1];
+    a.tail = l.tail;
+    CHECK(q4a_kv_tile(a, 1, 511, 1, 1, true) + 8960 == a.pages + 2 * l.page_bytes + l.kp_off[1]);
+    CHECK(q4a_kv_tile(a, 1, 128, 0, 0, false) == a.pages + 3 * l.page_bytes + l.v_off[1] / 2);
+    CHECK(q4a_ring_row(a, 1, 2047, 1, true) + 256 ==
+          reinterpret_cast<uint16_t *>(a.ring + l.ring_slot_bytes + l.ring_k_off[2]));
+    for (int q = 0; q < 2048; ++q) {
+        for (int c = 0; c <= q + 1; ++c) {
+            CHECK(q4a_in_tail(a, q, c) == (c <= q && c >= cfg.tail_start(q)));
+        }
+    }
+
+    const auto mixed = q4_plan_kv(hp, 0, 2, false, {F::q8, F::q4_0, 128}, 8192, 512);
+    CHECK(mixed.v_off[1] == 512 * 272 && mixed.kp_off[1] == 512 * (272 + 144));
+    a.k_bits = a.v_bits = 0;
+    a.kv_type = mixed.kv_type;
+    a.v_q4 = mixed.v_q4;
+    a.v_off = mixed.v_off[1];
+    CHECK(q4a_v_row(a, 0, 255, 1) + 144 == a.pages + mixed.kp_off[1]);
+    CHECK(q4a_k_row(a, 0, 255, 1) + 272 == a.pages + mixed.v_off[1]);
+    CHECK(q4a_in_tail(a, 256, 129) && !q4a_in_tail(a, 256, 128));
+    const auto old = q4_plan_kv(hp, 1, 2, false, q4a_kv_f16);
+    CHECK(old.ring_slot_bytes == 0 && old.page_bytes == 2 * 512 * 512 + 64 * 256);
+    std::puts("KV page, ring and tail checks passed");
+}

@@ -13,12 +13,14 @@
 
 #pragma once
 
+#include "q4_kv_config.h"
 #include "q4_backend.h"   // q4::backend, q4::model, q4::error
 #include "q4_gpu_caps.h"  // q4_gpu_caps, MAYA_Q4_GPU_SCALE, MAYA_Q4_GPU_N_SM_OVERRIDE
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -344,6 +346,7 @@ struct gpu_backend_options {
     // The calibration store (q4_cal.h) for what the backend measures on this PC at its start, and the model's and
     // the engine's parts of a record's key there. An empty cal_file: measured at every start, kept nowhere.
     std::string        cal_file, cal_model, cal_engine;
+    std::optional<kv_config> kv_override;             // resolved pair and tail when explicitly selected
     bool               cal_remeasure = false;         // measure again what the store has
 };
 

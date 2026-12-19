@@ -23,6 +23,7 @@
 namespace q4 {
 class model;
 struct hparams;
+struct kv_config;
 class thread_pool;
 }  // namespace q4
 
@@ -320,18 +321,27 @@ q4_state_layout q4_plan_state(const q4::hparams & hp, int32_t il0, int32_t il1, 
                               uint32_t kv_type);
 
 // One KV page: page_cells cells of every attention layer of the device (and the MTP layer when it is there): K and V
-// [page_cells][nkv] rows of hd values of kv_type, and for QSA layers the pooled keys [page_cells / kp] rows of idim
-// values of kv_type (design 3.6: the indexer keys are kept in the KV type).
+// in separate spans. KVarN packs [group][head][slice] tiles, other formats store [cell][head] rows.
+// The QSA indexer uses kv_type independently of the K/V encoding.
 struct q4_kv_layout {
     int32_t               page_cells = 0;  // lcm(256, kp)
     uint64_t              page_bytes = 0;
     uint32_t              kv_type    = 1;  // T_F16, T_Q8_0 or T_F32
     std::vector<uint64_t> k_off, v_off;    // per layer (n_layer_all entries; q4_none elsewhere)
     std::vector<uint64_t> kp_off;          // per QSA layer
+    int32_t k_bits = 0, v_bits = 0;        // KVarN bit widths, zero for standard formats
+    bool k_q4 = false, v_q4 = false;       // Q4_0 instead of kv_type
+    int32_t tail = 0, fit_iters = 16;
+    uint32_t ring_cells = 0;
+    uint64_t ring_slot_bytes = 0;          // separate from page memory, one contiguous region per slot
+    std::vector<uint64_t> ring_k_off, ring_v_off;
 };
 
 // Throws q4::error for a KV type other than F16, Q8_0 or F32, or a head (or indexer head) size Q8_0 cannot hold.
 q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, uint32_t kv_type);
+
+q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, const q4::kv_config & cfg,
+                        int64_t n_ctx, int32_t max_append);
 
 // Bytes of one K or V row of hd values (F16, Q8_0 or F32).
 uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);

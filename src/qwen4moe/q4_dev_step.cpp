@@ -11,6 +11,7 @@
 #include "q4_dev_ple.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
+#include "q4_kvarn.h"
 #include "q4_quant.h"
 #include "q4_rope_math.h"
 #include "q4_threads.h"
@@ -985,14 +986,63 @@ uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd) {
 }
 
 q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, uint32_t kv_type) {
+    using F = q4::kv_format;
+    if (kv_type != q4::T_F32 && kv_type != q4::T_F16 && kv_type != q4::T_Q8_0) {
+        fail("unsupported KV type");
+    }
+    const F f = kv_type == q4::T_F32 ? F::f32 : kv_type == q4::T_F16 ? F::f16 : F::q8;
+    return q4_plan_kv(hp, il0, il1, mtp, {f, f}, 1, 1);
+}
+
+q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, const q4::kv_config & cfg,
+                        int64_t n_ctx, int32_t max_append) {
+    if (n_ctx < 1 || n_ctx > INT32_MAX || max_append < 1) {
+        fail("invalid KV context or append size");
+    }
+    q4::kv_options opts;
+    opts.base_k = cfg.k;
+    opts.base_v = cfg.v;
+    opts.tail = cfg.tail;
+    opts.fit_iters = cfg.fit_iters;
+    q4::kv_config checked;
+    if (const auto reason = opts.resolve(n_ctx, checked); !reason.empty()) {
+        fail(reason);
+    }
+    using F = q4::kv_format;
     q4_kv_layout L;
-    L.kv_type        = kv_type;
+    L.kv_type = cfg.k == F::f32 ? q4::T_F32 : cfg.k == F::f16 ? q4::T_F16 : q4::T_Q8_0;
+    L.k_bits = q4::kvarn_bits(cfg.k);
+    L.v_bits = q4::kvarn_bits(cfg.v);
+    L.k_q4 = cfg.k == F::q4_0;
+    L.v_q4 = cfg.v == F::q4_0;
+    L.tail = cfg.tail;
+    L.fit_iters = cfg.fit_iters;
+    if (L.k_bits && hp.head_dim % 128 != 0) {
+        fail("KVarN needs a multiple of 128 channels per head");
+    }
+    if (L.k_bits || L.tail) {
+        // Prep writes the whole batch before its first query. Reserve another group
+        // for speculative rewind and, for KVarN, one for the open group.
+        const int64_t need = std::min(n_ctx, int64_t(max_append) + L.tail + 128 + (L.k_bits ? 128 : 0));
+        L.ring_cells = 1;
+        while (L.ring_cells < need) {
+            L.ring_cells *= 2;
+        }
+    }
     const int32_t kp = has_qsa(hp) ? (int32_t) hp.kpool : 0;
     L.page_cells     = kp > 0 ? (int32_t) std::lcm(256, kp) : 256;
     L.k_off.assign(hp.n_layer_all, q4_none);
     L.v_off.assign(hp.n_layer_all, q4_none);
     L.kp_off.assign(hp.n_layer_all, q4_none);
-    const uint64_t rb   = q4_kv_row_bytes(kv_type, (int32_t) hp.head_dim);
+    L.ring_k_off.assign(hp.n_layer_all, q4_none);
+    L.ring_v_off.assign(hp.n_layer_all, q4_none);
+    const uint64_t rb = q4_kv_row_bytes(L.kv_type, (int32_t) hp.head_dim);
+    const auto span = [&](int bits, bool q4) -> uint64_t {
+        if (bits) {
+            return uint64_t(L.page_cells / 128) * (hp.head_dim / 128) * q4::kvarn::tile_bytes(bits);
+        }
+        return uint64_t(L.page_cells) * (q4 ? q4::row_bytes(q4::T_Q4_0, hp.head_dim) : rb);
+    };
     uint64_t       at   = 0;
     const auto     part = [&](uint64_t bytes) {
         const uint64_t off = at;
@@ -1003,13 +1053,18 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
         if (hp.is_recr[il]) {
             continue;
         }
-        const uint64_t kv = (uint64_t) L.page_cells * hp.n_head_kv[il] * rb;
-        L.k_off[il]       = part(kv);
-        L.v_off[il]       = part(kv);
+        L.k_off[il] = part(hp.n_head_kv[il] * span(L.k_bits, L.k_q4));
+        L.v_off[il] = part(hp.n_head_kv[il] * span(L.v_bits, L.v_q4));
+        if (L.ring_cells) {
+            const uint64_t bytes = align_up(uint64_t(L.ring_cells) * hp.n_head_kv[il] * hp.head_dim * 2, 256);
+            L.ring_k_off[il] = L.ring_slot_bytes;
+            L.ring_v_off[il] = L.ring_slot_bytes + bytes;
+            L.ring_slot_bytes += 2 * bytes;
+        }
         if (hp.is_qsa(il)) {
             // the pooled keys, in the KV type (3.6)
             L.kp_off[il] = part((uint64_t) (L.page_cells / kp) *
-                                q4_kv_row_bytes(kv_type, (int32_t) hp.indexer_head_size));
+                                q4_kv_row_bytes(L.kv_type, (int32_t) hp.indexer_head_size));
         }
     }
     L.page_bytes = std::max<uint64_t>(at, 256);

@@ -110,6 +110,8 @@ uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::
 
 // Estimate total VRAM bytes (trunk weights excluding PLE, KV cache, and per-card state/scratch margin) needed to keep
 // a model resident in VRAM for n_ctx / n_seq_max / kv_type / mtp.
+uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const q4::kv_config & cfg,
+                                bool mtp, int32_t max_append);
 uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const std::string & kv_type,
                                 bool mtp);
 
