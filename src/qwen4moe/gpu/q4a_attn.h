@@ -116,6 +116,7 @@ struct q4a_qsa_sel {
 // each kept when the causal position rule lets it through (q4_ref.cpp:1468-1481). q4k_attn_merge<256>, grid
 // (nh, Ta): the slots ascending, att = o/l, out = att*sigmoid(gate) (and pregate = att when set).
 struct q4a_attn {
+    const int *     pf_fallback = nullptr;  // device flag for bounded packed prefill scratch
     q4a_seq         seq;
     q4a_kv          kv;
     const float *   q    = nullptr;      // [T][nh][hd] (q4k_attn_prep)

@@ -1,7 +1,11 @@
 // Project Maya - qwen4moe
 // SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 // Standalone CUDA check, link q4g_attn.cu and q4_core with --fmad=false.
+// Define Q4_TEST_PACKED_PF and also link q4g_attn_pf.cu and the P4 stubs for SM80+ FA2.
 #include "gpu/q4k_attn.h"
+#if defined(Q4_TEST_PACKED_PF)
+#include "gpu/q4k_attn_pf.h"
+#endif
 #include "q4t_kvarn.h"
 
 #include <cstdio>
@@ -10,7 +14,7 @@
 namespace {
 using namespace q4::kvarn;
 using namespace q4::kvarn::reference;
-constexpr int hd = 256, test_cells = 263, start = 127, tcap = test_cells - start, nh = 2;
+constexpr int hd = 256;
 
 struct allocations {
     std::vector<void *> ptrs;
@@ -25,7 +29,9 @@ struct allocations {
     }
 };
 
+template<bool Fast = false>
 bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch = true, bool q8 = false) {
+    constexpr int start = Fast ? 128 : 127, tcap = 136, test_cells = start + tcap, nh = Fast ? 8 : 2;
     allocations mem;
     auto * st = mem.make<q4_step>(1);
     *st = {};
@@ -83,7 +89,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     for (int i = 0; i < tcap * nh * hd * 2; ++i) qg[i] = randf();
     for (int t = 0; t < tcap; ++t) {
         ns[t] = 32;
-        for (int j = 0; j < 32; ++j) pools[t * 32 + j] = j == 1 ? 0 : j;
+        for (int j = 0; j < 32; ++j) pools[t * 32 + j] = !Fast && j == 1 ? 0 : j;
     }
     p.k = keys;
     p.v = vals;
@@ -117,6 +123,20 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     a.pregate = mem.make<float>(tcap * nh * hd);
     a.part = mem.make<float>(q4a_attn_ta * nh * 64 * (hd + 2));
     q4g_attn_prep(nullptr, p);
+#if defined(Q4_TEST_PACKED_PF)
+    if constexpr (Fast) {
+        auto * scratch = mem.make<uint16_t>(64 + 512 * hd * 2);
+        const auto run = [&](int cap, bool fallback) {
+            return q4g_attn_pf_packed(nullptr, a, scratch, cap) && cudaDeviceSynchronize() == cudaSuccess &&
+                   (*reinterpret_cast<int *>(scratch) != 0) == fallback;
+        };
+        if (!run(128, true)) return false;
+        pools[1] = 0;
+        if (!run(512, true)) return false;
+        pools[1] = 1;
+        if (!run(512, false)) return false;
+    } else
+#endif
     q4g_attn(nullptr, a);
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
     if (stream) {
@@ -195,12 +215,18 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     }
     std::printf("K=%d V=%d q4=%d tail=%d stream=%d prefetch=%d q8=%d max_error=%.8g\n",
                 k, v, int(q4), tail, int(stream), int(prefetch), int(q8), err);
-    return err < 1.e-5;
+    // FA2 rounds Q, reconstructed K/V and softmax weights to FP16.
+    return err < (Fast ? 1.e-3 : 1.e-5);
 }
 } // namespace
 
 int main() {
     q4g_attn_check();
+#if defined(Q4_TEST_PACKED_PF)
+    q4g_attn_pf_check();
+    if (!check<true>(6, 4, 128, false) || !check<true>(4, 4, 0, false) ||
+        !check<true>(0, 0, 0, true)) return 1;
+#endif
     return check(6, 4, 128, false) && check(3, 2, 0, false) && check(8, 8, 128, false) &&
            check(0, 0, 128, false) && check(0, 0, 0, true) &&
            check(6, 4, 128, false, true) && check(3, 2, 0, false, true, false) &&

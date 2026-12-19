@@ -4,6 +4,7 @@
 
 #include "q4g_p4.h"
 #include "q4k_attn_pf.h"
+#include "q4k_attn_packed.h"
 
 namespace {
 
@@ -25,12 +26,14 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_NT)
 __global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_FA2_NT, 1)
     q4k_attn_pf_fa2_entry(const q4a_attn a, const uint16_t * kv_f16, int32_t cap_cells) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
+    if (a.pf_fallback && *a.pf_fallback) return;
     q4k_attn_pf_fa2(q4_item(), lds, a, kv_f16, cap_cells);
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(Q4_ATTNPF_FA2_SP_NT, 2)
     q4k_attn_pf_fa2_sp_entry(const q4a_attn a, const uint16_t * kv_f16, int32_t cap_cells) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
+    if (a.pf_fallback && *a.pf_fallback) return;
     q4k_attn_pf_fa2_sp(q4_item(), lds, a, kv_f16, cap_cells);
 }
 
@@ -59,6 +62,75 @@ bool q4g_attn_pf_fa2_sp_ok(const q4a_attn & a) {
 #endif
 
 }  // namespace
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+namespace {
+
+// Keep all decisions on the stream, including for captured prompt graphs.
+// FA2 compacts pool IDs into a bitmap. Fall back for any non-set input.
+__global__ void Q4_LAUNCH_BOUNDS(128) q4k_pf_validate(q4a_attn a, int cells, int * fallback) {
+    const q4_item it;
+    const auto & st = *a.seq.step;
+    const int t = it.bx();
+    if (t >= st.T) return;
+    bool bad = (st.n0 % 16 != 0 || st.n0 + st.T > cells);
+    const int n = a.n_sel[t], visible = (st.n0 + t + 1) / a.kp;
+    const auto * ids = a.pools + int64_t(t) * a.ld_pools;
+    if (n != q4_min(visible, a.ld_pools)) bad = true;
+    for (int j = it.tid(); j < n; j += 128)
+        if (ids[j] < 0 || ids[j] >= visible || (j && ids[j] <= ids[j-1])) bad = true;
+    if (bad) q4_atomic_add(fallback, 1);
+}
+
+template<int Bits, bool Value>
+__global__ void Q4_LAUNCH_BOUNDS(128) q4k_pf_unpack(q4a_attn a, uint16_t * dst, int cells) {
+    if (*a.pf_fallback) return;
+    const q4_item it;
+    const auto & st = *a.seq.step;
+    const int lane = it.tid() % 32, g = it.by();
+    const int end = st.n0 + st.T;
+    const int limit = Bits ? ((end - 1) / 128) * 128 - a.kv.tail : end;
+    for (int c = it.bx() * 4 + it.tid() / 32; c < limit; c += 1024) {
+        float x[8];
+        q4::kvarn::load<Bits, Value>(a.kv, st.slot, c, g, lane, false, x, -1);
+        if constexpr (Bits) {
+            q4::kvarn::transform(it, x);
+            q4::kvarn::transform(it, x + 4);
+        }
+        auto * row = dst + (int64_t(g) * cells + c) * 256;
+        Q4_UNROLL
+        for (int i = 0; i < 8; ++i) row[32 * i + lane] = q4_f32_to_f16(x[i]);
+    }
+}
+
+template<bool Value, int B = 8>
+void unpack(q4g_stream_t s, q4a_attn a, uint16_t * dst, int cells, int bits) {
+    if constexpr (B > 1) {
+        if (bits != B) return unpack<Value, (B == 2 ? 0 : B-1)>(s, a, dst, cells, bits);
+    }
+    auto * k = &q4k_pf_unpack<B, Value>;
+    Q4_LAUNCH(k, dim3(256u, (unsigned) a.kv.nkv), dim3(128u), 0, s, a, dst, cells);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+} // namespace
+
+bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch, int cells) {
+    if (!q4g_attn_pf_fa2_ok(in) || !q4g_attn_pf_fa2_sp_ok(in)) return false;
+    auto a = in;
+    int * fallback = reinterpret_cast<int *>(scratch);
+    a.pf_fallback = fallback;
+    auto * kv = scratch + 64;
+    Q4G_CHECK(Q4G(MemsetAsync)(fallback, 0, sizeof(int), s));
+    Q4_LAUNCH(q4k_pf_validate, dim3((unsigned) a.seq.T_cap), dim3(128u), 0, s, a, cells, fallback);
+    Q4G_CHECK(Q4G(GetLastError)());
+    unpack<false>(s, a, kv, cells, a.kv.k_bits);
+    unpack<true>(s, a, kv + int64_t(cells) * a.kv.nkv * 256, cells, a.kv.v_bits);
+    q4g_attn_pf(s, a, true, kv, cells);
+    q4g_attn(s, a);
+    return true;
+}
+#endif
 
 bool q4g_attn_pf_supported(const q4a_attn & a, bool kernels2) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
@@ -133,7 +205,7 @@ void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a, bool kernels2, uint16_t * k
                 const int32_t  max_blks = (kv_f16_cap_cells + 15) / 16;
                 const int32_t  target_b = n_cu > 0 ? n_cu * 4 : 256;
                 const unsigned gx       = (unsigned) (max_blks < target_b ? max_blks : target_b);
-                Q4_LAUNCH(q4k_attn_pf_deq_kv_entry, dim3(gx, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), 0u,
+                if (!a.pf_fallback) Q4_LAUNCH(q4k_attn_pf_deq_kv_entry, dim3(gx, (unsigned) a.kv.nkv, 1u), dim3((unsigned) Q4_ATTNPF_NT), 0u,
                           s, a, kv_f16, kv_f16_cap_cells, (int32_t) gx);
                 pre_kv   = kv_f16;
                 pre_caps = kv_f16_cap_cells;

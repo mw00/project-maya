@@ -44,6 +44,7 @@ static __global__ void Q4_LAUNCH_BOUNDS(512) q4k_seal_entry(q4a_attn_prep a) {
 
 template<int K, int V>
 __global__ void Q4_LAUNCH_BOUNDS(64) q4k_packed_entry(q4a_attn a) {
+    if (a.pf_fallback && !*a.pf_fallback) return;
     q4::kvarn::partial<K, V>(q4_item(), a);
 }
 
@@ -74,6 +75,7 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_entry(const q4a_
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_merge_entry(const q4a_attn a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
+    if (a.pf_fallback && !*a.pf_fallback) return;
     q4k_attn_merge<NT>(q4_item(), lds, a);
 }
 

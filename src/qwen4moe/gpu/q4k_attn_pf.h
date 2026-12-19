@@ -2889,7 +2889,16 @@ Q4_DEV void q4k_attnpf_load_kv_row_swz(uint16_t * dst_row, int row, const uint8_
 
 // Pre-dequantize Q8_0 KV cache rows [0 .. st.n0 + st.T - 1] once into contiguous FP16 scratch
 // K_f16[g][cell][256] and V_f16[g][cell][256] so FA2 streams KV via cp.async with zero redundant Q8_0 decode.
-Q4_DEV void q4k_attnpf_cp_kv_row_swz(uint16_t * dst_row, int row, const uint16_t * base_g, int cell, int b) {
+Q4_DEV void q4k_attnpf_cp_kv_row_swz(uint16_t * dst_row, int row, const uint16_t * base_g, int cell, int b,
+                                    const q4a_attn & a, int rank, int head, bool value) {
+    // Packed prefill starts at a multiple of 16. A whole FA2 query tile
+    // therefore agrees on which 128-row groups are still in the FP16 ring.
+    // Include cells visible to later queries in this group. FA2 masks
+    // future cells per query after the shared load.
+    if (a.pf_fallback && a.kv.k_bits && cell >= 0 && q4a_in_tail(a.kv, rank | 127, cell)) {
+        base_g = q4a_ring_row(a.kv, a.seq.step->slot, cell, head, value);
+        cell = 0;
+    }
     const bool       ok  = (cell >= 0);
     const uint16_t * src = ok ? (base_g + (int64_t) cell * Q4_ATTNPF_HD + b * 32) : base_g;
     Q4_UNROLL
@@ -2901,7 +2910,7 @@ Q4_DEV void q4k_attnpf_cp_kv_row_swz(uint16_t * dst_row, int row, const uint16_t
 // Dense FA2 32-key tile (NT = 256, BQ = 16, BM = 128, BK = 32, double-buffered K_smem + V_smem, full-rate FP16 MMA).
 // Assumes K_smem is already populated for tile c0; overlaps V_smem load with QK^T+Softmax and next K_smem load with PV!
 Q4_DEV void q4k_attnpf_fa2_dense_tile(const q4_item & it, const q4a_attn & a, const q4_step & st, int g, uint32_t kt,
-                                      int nc, int c0, int nc_nxt, int c0_nxt, int rk0, int rk1, const int32_t * qp0,
+                                      int nc, int c0, int nc_nxt, int c0_nxt, int tile_rank, int rk0, int rk1, const int32_t * qp0,
                                       const int32_t * qp1, const uint16_t * pre_k, const uint16_t * pre_v,
                                       const uint16_t * Q_hi, uint16_t * K_smem, uint16_t * V_smem,
                                       float (&o_reg)[32][4], float & m0, float & m1, float & l0, float & l1) {
@@ -2915,7 +2924,7 @@ Q4_DEV void q4k_attnpf_fa2_dense_tile(const q4_item & it, const q4a_attn & a, co
 
     // 1. Issue async V[32][256] load into V_smem BEFORE QK^T so V latency hides behind BOTH QK^T and Softmax!
     if (pre_v != nullptr) {
-        q4k_attnpf_cp_kv_row_swz(V_smem + r * Q4_ATTNPF_HD, r, pre_v, (r < nc) ? (c0 + r) : -1, b);
+        q4k_attnpf_cp_kv_row_swz(V_smem + r * Q4_ATTNPF_HD, r, pre_v, (r < nc) ? (c0 + r) : -1, b, a, tile_rank, g, true);
         q4k_attnpf_cp_commit();
     } else {
         const uint8_t * vr = (r < nc) ? q4a_v_row(a.kv, st.slot, c0 + r, g) : nullptr;
@@ -3073,7 +3082,7 @@ Q4_DEV void q4k_attnpf_fa2_dense_tile(const q4_item & it, const q4a_attn & a, co
     // 4. Prefetch next tile's K[32][256] into K_smem BEFORE PV so next K hides behind PV!
     if (nc_nxt > 0) {
         if (pre_k != nullptr) {
-            q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, (r < nc_nxt) ? (c0_nxt + r) : -1, b);
+            q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, (r < nc_nxt) ? (c0_nxt + r) : -1, b, a, tile_rank, g, false);
             q4k_attnpf_cp_commit();
         } else {
             const uint8_t * kr = (r < nc_nxt) ? q4a_k_row(a.kv, st.slot, c0_nxt + r, g) : nullptr;
@@ -3182,7 +3191,7 @@ Q4_DEV void q4k_attnpf_fa2_sp_tile(const q4_item & it, const q4a_attn & a, const
             cv = (r < nc) ? (c0 + r) : -1;
         }
         if (pre_v != nullptr) {
-            q4k_attnpf_cp_kv_row_swz(V_smem + r * Q4_ATTNPF_HD, r, pre_v, cv, b);
+            q4k_attnpf_cp_kv_row_swz(V_smem + r * Q4_ATTNPF_HD, r, pre_v, cv, b, a, qrank[0], g, true);
             q4k_attnpf_cp_commit();
         } else {
             const uint8_t * vr = (cv >= 0) ? q4a_v_row(a.kv, st.slot, cv, g) : nullptr;
@@ -3334,7 +3343,7 @@ Q4_DEV void q4k_attnpf_fa2_sp_tile(const q4_item & it, const q4a_attn & a, const
             ck_nxt = (r < nc_nxt) ? (c0_nxt + r) : -1;
         }
         if (pre_k != nullptr) {
-            q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, ck_nxt, b);
+            q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, ck_nxt, b, a, qrank[0], g, false);
             q4k_attnpf_cp_commit();
         } else {
             const uint8_t * kr = (ck_nxt >= 0) ? q4a_k_row(a.kv, st.slot, ck_nxt, g) : nullptr;
@@ -3494,7 +3503,7 @@ Q4_DEV void q4k_attn_pf_fa2(const q4_item & it, unsigned char * lds, const q4a_a
         const int r   = tid >> 3;
         const int b   = tid & 7;
         if (pre_k != nullptr) {
-            q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, (r < nc0) ? r : -1, b);
+            q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, (r < nc0) ? r : -1, b, a, st.n0 + t0, g, false);
             q4k_attnpf_cp_commit();
             q4k_attnpf_cp_wait0();
         } else {
@@ -3518,7 +3527,7 @@ Q4_DEV void q4k_attn_pf_fa2(const q4_item & it, unsigned char * lds, const q4a_a
         const int nc     = q4_min(rank_max + 1 - c0, Q4_ATTNPF_BK);
         const int c0_nxt = c0 + Q4_ATTNPF_BK;
         const int nc_nxt = (c0_nxt <= rank_max) ? q4_min(rank_max + 1 - c0_nxt, Q4_ATTNPF_BK) : 0;
-        q4k_attnpf_fa2_dense_tile(it, a, st, g, kt, nc, c0, nc_nxt, c0_nxt, rk0, rk1, qp0, qp1, pre_k, pre_v, Q_hi,
+        q4k_attnpf_fa2_dense_tile(it, a, st, g, kt, nc, c0, nc_nxt, c0_nxt, st.n0 + t0, rk0, rk1, qp0, qp1, pre_k, pre_v, Q_hi,
                                   K_smem, V_smem, o_reg, m0, m1, l0, l1);
     }
 
@@ -3763,7 +3772,7 @@ Q4_DEV void q4k_attn_pf_fa2_sp(const q4_item & it, unsigned char * lds, const q4
             const int pb  = r >> kp_sh;
             const int ck0 = (pb < n_act) ? (((p0 + (int) act_pool[pb]) << kp_sh) + (r & kp_mask)) : -1;
             if (pre_k != nullptr) {
-                q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, ck0, b);
+                q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, ck0, b, a, st.n0 + t0, g, false);
                 q4k_attnpf_cp_commit();
                 q4k_attnpf_cp_wait0();
             } else {
@@ -3799,7 +3808,7 @@ Q4_DEV void q4k_attn_pf_fa2_sp(const q4_item & it, unsigned char * lds, const q4
         const int nc0 = q4_min(tail_hi + 1 - tail_lo, Q4_ATTNPF_FA2_SP_BK);
         const int ck0 = (r < nc0) ? (tail_lo + r) : -1;
         if (pre_k != nullptr) {
-            q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, ck0, b);
+            q4k_attnpf_cp_kv_row_swz(K_smem + r * Q4_ATTNPF_HD, r, pre_k, ck0, b, a, st.n0 + t0, g, false);
             q4k_attnpf_cp_commit();
             q4k_attnpf_cp_wait0();
         } else {
@@ -3860,6 +3869,7 @@ Q4_DEV void q4k_attn_pf_fa2_sp(const q4_item & it, unsigned char * lds, const q4
 #endif
 }
 
+bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & a, uint16_t * scratch, int cells);
 bool q4g_attn_pf_supported(const q4a_attn & a, bool kernels2 = false);
 void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a, bool kernels2 = false, uint16_t * kv_f16 = nullptr,
                  int32_t kv_f16_cap_cells = 0, int32_t n_cu = 0);
