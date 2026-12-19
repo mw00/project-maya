@@ -91,6 +91,13 @@ std::string library_source() {
     return q4m_kernels_src;
 }
 
+// Metal Shading Language 4.1 by its value, so the file builds with the macOS 26 SDK too (GitHub's macos-latest
+// runners), which lacks MTLLanguageVersion4_1; the constructor refuses macOS before 27 at run time.
+constexpr MTLLanguageVersion k_msl_4_1 = (MTLLanguageVersion) ((4 << 16) + 1);
+#if defined(__MAC_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_0
+static_assert(k_msl_4_1 == MTLLanguageVersion4_1, "MTLLanguageVersion4_1 is (4 << 16) + 1");
+#endif
+
 constexpr size_t k_stage_bytes = (size_t) 16 << 20;  // the staging ring of pageable uploads
 constexpr size_t k_args_bytes  = (size_t) 4 << 20;   // the ring of argument structs above setBytes' 4 KiB
 constexpr size_t k_set_bytes   = 4096;               // setBytes' limit
@@ -440,7 +447,7 @@ struct q4m_ops_base::impl {
     void init_library() {
         const std::string    src = library_source();
         MTLCompileOptions * opt = [MTLCompileOptions new];
-        opt.languageVersion                = MTLLanguageVersion4_1;
+        opt.languageVersion                = k_msl_4_1;
         opt.mathMode                       = MTLMathModeSafe;
         opt.mathFloatingPointFunctions     = MTLMathFloatingPointFunctionsPrecise;
         NSError * err                      = nil;

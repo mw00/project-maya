@@ -2685,7 +2685,10 @@ int serve_session::run() {
     const backend_info & bi = P.be.info();
     if (!bi.vram.empty()) {
         constexpr double k_gib = (double) (1ull << 30);
-        const char *     tag   = bi.name == "hip" ? "HIP" : (bi.name == "sycl" ? "SYCL" : "CUDA");
+        const char *     tag   = bi.name == "hip"     ? "HIP"
+                                 : bi.name == "sycl"  ? "SYCL"
+                                 : bi.name == "metal" ? "Metal"
+                                                      : "CUDA";
         for (const backend_vram & v : bi.vram) {
             P.say(strf("%s%d VRAM before the expert pool: total %s GB, weights %s GB, state/KV (%lld ctx) %s GB",
                        tag, v.dev, num((double) v.total / k_gib, 2).c_str(),

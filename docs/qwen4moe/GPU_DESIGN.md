@@ -1415,14 +1415,13 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
 - The launchers (`metal/q4m_launch.h`, `metal/q4m_backend.cpp`): plain C++ over `q4m_ops_base::launch`, with the
   grids, work-group sizes and group-local bytes of the CUDA launchers; they read the host side of the body headers
   through the emulation's definitions of the device names. FITQ and its 8-bit group-128 repack have no Metal kernels
-  (refused); the backend runs the canonical bodies only.
+  (a FITQ model is refused before the upload); the backend runs the canonical bodies only.
 - 32 KiB of group-local memory (CUDA's launches assume 48): the canonical GEMM's x tile drops its pad
   (`Q4K_GEMM_PAD` 0: exactly 32 KiB for 16 columns of 512 values), and `gdn_wy` runs the scan (the WY form's
   matrices take 34 KiB). Each keeps the bits.
 - The norm runs a row per work-group of 256 threads (`q4m_norm_row`): one 16-group sums the squares in the canonical
   order (`q4k_sumsq16`), the whole group stores the values. `q4k_norm` leaves a row to one 16-group, which an Apple GPU
-  runs latency-bound (a row of 2048 values: 70 us against 12 us; the real model's decode went from 11.0 to 26.5 tok/s
-  on the M4 Max with the canonical bodies). The same bits.
+  runs latency-bound (a row of 2048 values: 70 us against 12 us). The same bits.
 - `Q4_PROF=1`: every dispatch in a command buffer of its own and a table of GPU time per kernel at the end (copies
   and fills by size class); `Q4_PROF=2`: the host's encoding and waiting time.
 - Subnormals: Apple GPUs flush FP32 subnormal inputs, intermediates and results to zero (measured on the M4 Max:
