@@ -144,6 +144,7 @@ struct kld_options {
     std::string save;             // --kld-save: this run's own log-probabilities in the same layout ("" none)
     int64_t     chunks = 0;       // --chunks: chunks to score; 0: every chunk of the file
     int64_t     chunk  = 512;     // prompt inputs per step
+    bool        tokens_only = false; // --kld-tokens: create a reference without comparing to one
 };
 
 struct kld_result {

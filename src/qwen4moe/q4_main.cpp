@@ -298,6 +298,7 @@ struct args {
     std::string ppl;
     std::string kld;
     std::string kld_save;
+    bool        kld_tokens = false;
     int64_t     chunks      = 0;  // --chunks: 0, every chunk of the reference file
     bool        bench_lane  = false;
     int64_t     bench_layer = -1;
@@ -395,7 +396,8 @@ const char * const USAGE =
     "  --kld FILE               KL divergence against a reference logits file (a --kl-divergence-base file: \"_logits_\",\n"
     "                           n_ctx, n_vocab, n_chunk, the chunks' tokens, then per row a float32 scale and min and a\n"
     "                           uint16 per logit): mean, median, p99 and max KL, top-1 agreement, both perplexities\n"
-    "  --kld-save OUT           with --kld: this run's own log-probabilities in the same layout, a reference for another\n"
+    "  --kld-tokens FILE        create a reference from tools/qwen4/kld_tokens.py output (requires --kld-save)\n"
+    "  --kld-save OUT           save this run's own log-probabilities in the same layout, a reference for another\n"
     "                           setting's --kld (two settings of this engine compared, the reference's noise left out)\n"
     "  --chunks N               with --kld: score the first N chunks of the file (default: all)\n"
     "  --bench-lane [LAYER]     the CPU lane's speed on the model's weights: one token through a layer's routed experts\n"
@@ -617,9 +619,13 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.ppl) || a.ppl.empty()) {
                 return "--ppl needs a file of sequences (a line of token ids each)";
             }
-        } else if (f == "--kld") {
+        } else if (f == "--kld" || f == "--kld-tokens") {
+            if (!a.kld.empty()) {
+                return "give just one --kld or --kld-tokens file";
+            }
+            a.kld_tokens = f == "--kld-tokens";
             if (!value(a.kld) || a.kld.empty()) {
-                return "--kld needs a reference logits file (a --kl-divergence-base file)";
+                return f + " needs a file";
             }
         } else if (f == "--kld-save") {
             if (!value(a.kld_save) || a.kld_save.empty()) {
@@ -1110,6 +1116,9 @@ int run(int argc, char ** argv) {
             return fail("one measurement at a time: --ppl, --kld, --bench-lane or --encode-image", 2);
         }
     }
+    if (a.kld_tokens && a.kld_save.empty()) {
+        return fail("--kld-tokens requires --kld-save", 2);
+    }
     if (!a.kld_save.empty() && a.kld.empty()) {
         return fail("--kld-save goes with --kld", 2);
     }
@@ -1554,10 +1563,16 @@ int run(int argc, char ** argv) {
         q4::kld_options ko;
         ko.path   = a.kld;
         ko.save   = a.kld_save;
+        ko.tokens_only = a.kld_tokens;
         ko.chunks = a.chunks;
         ko.chunk  = a.prefill_chunk;
         try {
             const q4::kld_result r = q4::run_kld(*be, ko);
+            if (ko.tokens_only) {
+                say(strf("maya-qwen4moe: saved %lld reference rows from %lld chunks to %s in %.1f s",
+                         (long long) r.scored, (long long) r.chunks, ko.save.c_str(), r.ms / 1000.0));
+                return 0;
+            }
             const double scored = r.scored > 0 ? (double) r.scored : 1.0;
             std::cout << strf("KLD over %lld positions of %lld chunks: mean %.6f, median %.6f, p99 %.6f, max %.6f\n",
                               (long long) r.scored, (long long) r.chunks, r.kl, r.median, r.p99, r.max)
