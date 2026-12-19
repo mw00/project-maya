@@ -18,4 +18,18 @@ void exl3_decode_row(const exl3_mat & m, int64_t row, float * dst);
 void exl3_matmul(const exl3_mat & m, const int32_t * perm, const float * x, int64_t xs, int64_t T,
                  float * y, int64_t ys, thread_pool & tp);
 
+// Optional acceleration for packed projections in the reference forward pass.
+class exl3_device {
+public:
+    virtual ~exl3_device() = default;
+    virtual void matmul(const exl3_mat & m, const int32_t * perm, const float * x, int64_t xs,
+                        int64_t T, float * y, int64_t ys) = 0;
+    virtual const std::string & description() const = 0;
+    virtual uint64_t bytes() const = 0;
+};
+
+#if defined(NC_WITH_HIP)
+std::shared_ptr<exl3_device> make_exl3_hip_device(int device, uint64_t reserve, uint64_t cache_cap);
+#endif
+
 }  // namespace nc

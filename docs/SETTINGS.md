@@ -3463,11 +3463,17 @@ unset.
 
 ## NemoChonk Nano EXL3 directories
 
-The CPU backend can open the NemoChonk Nano EXL3 safetensors export directly. Pass
-its directory to `--model`, select `--backend cpu`, and supply token IDs with
-`--ids`, `--tokens`, or the serve protocol. The loader reads the sharded tensor
-index and keeps packed EXL3 matrices backed by the mapped shards. It decodes the
-token embedding table to FP32 at startup, which uses about 3 GiB for the 262144 by
-3072 table in the Preview export. Use the export's tokenizer to produce the IDs.
-This path supports the text trunk. GPU EXL3 kernels, vision, and EXL3 MTP are
+NemoChonk can open the sharded Nano EXL3 safetensors export directly. Pass
+its directory to `--model` and use the export's tokenizer with `--ids`, `--tokens`,
+or the serve protocol. Select `--backend cpu` for the CPU path, or use a HIP build
+with `--backend hip --gpus 0` to run the packed EXL3 projections on one AMD GPU.
+The HIP path includes routed experts and the output head. It retains CPU attention,
+KV state, routing, and the unquantized operations in the reference scheduler.
+
+The HIP backend caches packed matrices in VRAM and uploads missing matrices from
+the mapped shards. `--reserve-gb` keeps device memory free (1 GiB by default).
+`--expert-cache` takes a limit in MiB for the packed matrix cache, including dense matrices, with
+room for one matrix at a time even when the cap is zero. The token embedding table
+is decoded to FP32 on the host at startup and uses about 3 GiB on the Preview export.
+This path supports the text trunk. EXL3 vision, MTP, and multiple GPU devices are
 outside the current implementation.

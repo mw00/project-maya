@@ -138,6 +138,7 @@ if(MAYA_NEMOCHONK)
     message(STATUS "maya-nemochonk: CUDA kernels for ${NC_CUDA_ARCHITECTURES}")
     list(APPEND _nc_backend_libs nc_gpu)
   elseif(_nc_gpu_sources AND MAYA_ENABLE_HIP)
+    list(APPEND _nc_gpu_sources "${_nc_root}/src/kernels/cuda/exl3.cu")
     set_source_files_properties(${_nc_gpu_sources} PROPERTIES LANGUAGE HIP)
     if(TARGET maya_hip_runtime)
       # Full Maya HIP build (cmake/hip_backend.cmake already enabled HIP and configured maya_hip_runtime).

@@ -411,7 +411,8 @@ struct ref_engine::impl {
         if (T <= 0 || w.n_out <= 0) { return; }
         const int64_t n_in = w.n_in, n_out = w.n_out;
         if (w.type == T_EXL3) {
-            exl3_matmul(*w.ex, w.perm, x, xs, T, y, ys, tp);
+            if (opt.exl3) { opt.exl3->matmul(*w.ex, w.perm, x, xs, T, y, ys); }
+            else { exl3_matmul(*w.ex, w.perm, x, xs, T, y, ys, tp); }
             return;
         }
         tp.parallel_for(n_out, [&](int64_t b, int64_t e) {

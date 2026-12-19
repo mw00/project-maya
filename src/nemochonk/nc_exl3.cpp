@@ -969,7 +969,7 @@ std::unique_ptr<gguf_model_file> open_exl3(const std::string & path) {
         owner->part_paths_.push_back(sh->path);
         owner->file_bytes_ += sh->size;
     }
-    owner->notes_.push_back("EXL3 safetensors model (CPU backend)");
+    owner->notes_.push_back("EXL3 safetensors text model");
     owner->version_ = 3;
     owner->fitq_ = std::move(bk);
     return owner;
