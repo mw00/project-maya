@@ -973,6 +973,7 @@ private:
                 if (best < 0 || h < bh) {
                     best = s;
                     bh = h;
+                    if (!for_guess && bh <= 0.0f) return best;   // heat is non-negative: first 0.0 wins ties
                 }
             }
             s = nx;

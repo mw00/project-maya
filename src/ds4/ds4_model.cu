@@ -12563,8 +12563,14 @@ struct Model::Impl {
         c.floor = (size_t) (std::max(0.0, store_env("DS4_STORE_FLOOR_GB", 4.0)) * 1e9);
         c.grow_room = std::max(c.floor, (size_t) (std::max(0.0, store_env("DS4_STORE_GROW_GB", 8.0)) * 1e9));
         c.policy = o.ssd_policy == 1 ? ExpertStore::kLfu : ExpertStore::kLru;
-        if (const char* v = ds4_env("DS4_STORE_POLICY"))   // (beside the flag's default)
-            if (o.ssd_policy == 0 && std::string(v) == "lfu") c.policy = ExpertStore::kLfu;
+        if (const char* v = ds4_env("DS4_STORE_POLICY")) {   // explicit env overrides CLI flag for A/B sweeps
+            const std::string pol(v);
+            if (pol == "lfu") c.policy = ExpertStore::kLfu;
+            else if (pol == "lru") c.policy = ExpertStore::kLru;
+        }
+        const double dec = store_env("DS4_STORE_DECAY", (double) c.decay);
+        if (std::isfinite(dec) && dec > 0.0 && dec <= 1.0) c.decay = (float) dec;
+        c.decay_every = std::max(0, (int) store_env("DS4_STORE_DECAY_EVERY", (double) c.decay_every));
         c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
 #if defined(_WIN32)
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
