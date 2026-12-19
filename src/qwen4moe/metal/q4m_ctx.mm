@@ -104,10 +104,11 @@ constexpr size_t k_stage_bytes = (size_t) 16 << 20;  // the staging ring of page
 constexpr size_t k_args_bytes  = (size_t) 4 << 20;   // the ring of argument structs above setBytes' 4 KiB
 constexpr size_t k_set_bytes   = 4096;               // setBytes' limit
 // A queue's work goes to the GPU in pieces, so the GPU starts while the host encodes the rest of a step: the open
-// command buffer is committed after MAYA_Q4M_COMMIT dispatches (default k_piece_first; 0: one command buffer until
-// the queue drains, as before) once the queue has drained, and each later piece takes k_piece_grow times the
-// dispatches of the one before (up to k_piece_max). A fence orders a piece before the command buffer after it: a wait
-// for the queue's shared event there costs the GPU tens of microseconds a command buffer.
+// command buffer is committed at the first barrier after MAYA_Q4M_COMMIT dispatches (default k_piece_first; 0: one
+// command buffer until the queue drains, as before) once the queue has drained, and each later piece takes
+// k_piece_grow times the dispatches of the one before (up to k_piece_max). A fence orders a piece before the command
+// buffer after it, in the barrier's place: a wait for the queue's shared event there costs the GPU tens of
+// microseconds a command buffer.
 constexpr uint32_t k_piece_first = 16;
 constexpr uint32_t k_piece_grow  = 4;
 constexpr uint32_t k_piece_max   = 1024;
@@ -563,7 +564,14 @@ struct q4m_ops_base::impl {
             ctx_fail(std::string("kernel ") + name + ": " + std::to_string(lds) + " bytes of group-local memory, the " +
                      "device has " + std::to_string(di.lds_max));
         }
-        id<MTLComputePipelineState>  ps  = pipeline(name, nt);
+        id<MTLComputePipelineState> ps = pipeline(name, nt);
+        // A piece: once the open command buffer holds its dispatches, it is committed where this launch needs a
+        // barrier (the fence after the piece orders it as the barrier would), so the GPU runs it while the host
+        // encodes the next, and launches that may overlap stay in one encoder.
+        if (piece_first != 0 && s.cb != nil && s.enc != nil && s.n_open >= s.piece && must_wait(s, acc)) {
+            commit_piece(s);
+            s.piece = std::max(piece_first, std::min(s.piece * k_piece_grow, k_piece_max));
+        }
         id<MTLComputeCommandEncoder> enc = encoder(s);
         [enc setComputePipelineState:ps];
         if (args_bytes <= k_set_bytes) {
@@ -615,10 +623,8 @@ struct q4m_ops_base::impl {
             pl.s += cb.GPUEndTime - cb.GPUStartTime;
             ++pl.calls;
         }
-        // a piece: the GPU runs it while the host encodes the next
-        if (piece_first != 0 && s.cb != nil && ++s.n_open >= s.piece) {
-            commit_piece(s);
-            s.piece = std::max(piece_first, std::min(s.piece * k_piece_grow, k_piece_max));
+        if (s.cb != nil) {
+            ++s.n_open;
         }
     }
 

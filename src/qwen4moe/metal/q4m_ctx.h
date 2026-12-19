@@ -16,16 +16,17 @@
 // The context keeps every allocation by both addresses and translates them in copy and fill.
 //
 // Order. Every buffer is resident through one MTLResidencySet and untracked (no hazard tracking): the context orders
-// the work itself. Each queue encodes into one concurrent compute encoder, and each command buffer starts by waiting
-// on its queue's shared event for the one before it, so a queue runs its calls in order. Within a command buffer a
-// launch that names the memory it touches (q4m_access: byte ranges read and written) runs after a memory barrier
-// only when it reads what a launch since the last barrier writes, or writes what one of them reads or writes; a
-// launch that names nothing (the default) has a barrier before and after it. Copies and fills are kernels too
-// (q4m_ctx.metal) and name their ranges. MAYA_Q4M_BARRIERS=0 puts a barrier between every two launches and runs the
-// backend's fused launches as their separate ones (for finding a launcher whose ranges miss a byte, and for
-// measuring the change). An event is a value of the queue's shared event; a command buffer is committed at
-// event_record and sync. A command buffer that waits for the other queue is committed once the host has seen the
-// values it waits for (macOS's GPU watchdog fails a long wait for the other queue on the GPU).
+// the work itself. Each queue encodes into one concurrent compute encoder, and each command buffer starts by waiting on
+// its queue's shared event for the one before it, so a queue runs its calls in order. Within a command buffer a launch
+// that names the memory it touches (q4m_access: byte ranges read and written) runs after a memory barrier only when it
+// reads what a launch since the last barrier writes, or writes what one of them reads or writes; a launch that names
+// nothing (the default) has a barrier before and after it. Copies and fills are kernels too (q4m_ctx.metal) and name
+// their ranges. MAYA_Q4M_BARRIERS=0 puts a barrier between every two launches and runs the backend's fused launches as
+// their separate ones (for finding a launcher whose ranges miss a byte, and for measuring the change). An event is a
+// value of the queue's shared event; a command buffer is committed at event_record and sync, and in pieces between them
+// (MAYA_Q4M_COMMIT), each ending where a launch needs a barrier, which the fence after it stands in for. A command
+// buffer that waits for the other queue is committed once the host has seen the values it waits for (macOS's GPU
+// watchdog fails a long wait for the other queue on the GPU).
 //
 // Copies (q4_dev.h's contract): device, pinned memory in any direction: a kernel on the queue. From pageable host
 // memory: through a staging ring of pinned memory (asynchronous; the caller may reuse the source at once). To
