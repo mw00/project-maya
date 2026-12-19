@@ -160,7 +160,8 @@ def serve_profile(engine: str, gguf: pathlib.Path, backend: str, gpu_args: list[
     e.update({"MAYA_NC_PROFILE": str(prof), "MAYA_NC_PROFILE_SAVE_S": "1"})
     cmd = [engine, "--serve", "--model", str(gguf), "--backend", backend] + gpu_args + [
         "--kv", "f32", "--max-context", "128", "--drafting", "off"]
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+    errf = prof.with_suffix(".stderr")          # (a file: a pipe nobody reads would block the engine when it fills)
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(errf, "w"), text=True, env=e)
     assert p.stdin is not None and p.stdout is not None
 
     def until(prefix: str) -> bool:
@@ -173,7 +174,7 @@ def serve_profile(engine: str, gguf: pathlib.Path, backend: str, gpu_args: list[
 
     try:
         if not until("READY "):
-            return "the server did not come up: " + (p.stderr.read() if p.stderr else "")[-1500:]
+            return "the server did not come up: " + errf.read_text(errors="replace")[-1500:]
         for i in range(2):
             p.stdin.write("GEN 8 temperature=0 1,2,3,4,5\n")
             p.stdin.flush()
