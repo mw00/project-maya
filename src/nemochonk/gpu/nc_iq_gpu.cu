@@ -937,8 +937,23 @@ __global__ void moe_down_slot_iq_grouped_dp4a_kernel(const uint8_t * __restrict_
 // ================================================================================================
 
 #if defined(MAYA_USE_HIP)
-using iq_hip_bf16v = short __attribute__((ext_vector_type(16)));
+#if defined(__GFX12__)
+inline constexpr int kIqHipFragElems = 8;
+#else
+inline constexpr int kIqHipFragElems = 16;
+#endif
+using iq_hip_bf16v = short __attribute__((ext_vector_type(kIqHipFragElems)));
 using iq_hip_f8v   = float __attribute__((ext_vector_type(8)));
+
+template <class V>
+__device__ __forceinline__ void iq_hip_load_frag(V * dst, const void * src) {
+#if defined(__GFX12__)
+    const int half = ((int) (threadIdx.x & 31) >> 4) * 16;
+    __builtin_memcpy(dst, static_cast<const char *>(src) + half, 16);
+#else
+    __builtin_memcpy(dst, src, 32);
+#endif
+}
 
 __device__ __forceinline__ void iq_hip_lds_sync() {
 #if defined(__GFX11__) || defined(__GFX12__)
@@ -960,12 +975,7 @@ __device__ __forceinline__ iq_hip_f8v iq_hip_wmma_bf16(iq_hip_bf16v a, iq_hip_bf
 #if defined(__GFX11__)
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #elif defined(__GFX12__)
-    using bf8v = short __attribute__((ext_vector_type(8)));
-    const int k0 = ((int) (threadIdx.x & 31) >> 4) * 8;
-    bf8v aa, bb;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) { aa[i] = a[k0 + i]; bb[i] = b[k0 + i]; }
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, bb, c);
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 #else
     __builtin_trap();
     return c;
@@ -1155,15 +1165,15 @@ __global__ __launch_bounds__(256, 2) void moe_iq_grouped_wmma_128x64_k64_kernel(
                 #pragma unroll
                 for (int kk = 0; kk < 64; kk += 16) {
                     iq_hip_bf16v a0, a1, b0;
-                    __builtin_memcpy(&b0, &sm_X[(c_base + l16) * 72 + kk], 32);
-                    __builtin_memcpy(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk], 32);
-                    __builtin_memcpy(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk], 32);
+                    iq_hip_load_frag(&b0, &sm_X[(c_base + l16) * 72 + kk]);
+                    iq_hip_load_frag(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk]);
+                    iq_hip_load_frag(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk]);
                     __builtin_amdgcn_sched_barrier(0);
                     fc00 = iq_hip_wmma_bf16(a0, b0, fc00);
                     fc10 = iq_hip_wmma_bf16(a1, b0, fc10);
                     if (do1) {
                         iq_hip_bf16v b1;
-                        __builtin_memcpy(&b1, &sm_X[(c_base + 16 + l16) * 72 + kk], 32);
+                        iq_hip_load_frag(&b1, &sm_X[(c_base + 16 + l16) * 72 + kk]);
                         fc01 = iq_hip_wmma_bf16(a0, b1, fc01);
                         fc11 = iq_hip_wmma_bf16(a1, b1, fc11);
                     }
