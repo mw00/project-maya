@@ -20,13 +20,22 @@ using wmma_f8 = float __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ wmma_f8 wmma_f16(wmma_h16 a, wmma_h16 b, wmma_f8 c) {
 #if defined(__GFX12__)
     using h8 = _Float16 __attribute__((ext_vector_type(8)));
-    const int k0 = (int) (threadIdx.x & 31) / 16 * 8;
-    h8 aa, bb;
+    using u8 = unsigned int __attribute__((ext_vector_type(8)));
+    using u4 = unsigned int __attribute__((ext_vector_type(4)));
+    const unsigned int mask = (unsigned int) __ballot((threadIdx.x & 16) != 0);
+    const u8 av = __builtin_bit_cast(u8, a), bv = __builtin_bit_cast(u8, b);
+    u4 ax, bx;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        aa[i] = a[k0 + i];
-        bb[i] = b[k0 + i];
+    for (int i = 0; i < 4; ++i) {
+        // Select packed pairs explicitly: LLVM otherwise canonicalizes the
+        // half-vector selection to expensive variable vector subscripts.
+        unsigned int x, y;
+        asm("v_cndmask_b32 %0, %1, %2, %3" : "=v"(x) : "v"(av[i]), "v"(av[4 + i]), "s"(mask));
+        asm("v_cndmask_b32 %0, %1, %2, %3" : "=v"(y) : "v"(bv[i]), "v"(bv[4 + i]), "s"(mask));
+        ax[i] = x;
+        bx[i] = y;
     }
+    const h8 aa = __builtin_bit_cast(h8, ax), bb = __builtin_bit_cast(h8, bx);
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(aa, bb, c);
 #else
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
