@@ -23262,11 +23262,19 @@ class cuda_backend final : public backend {
                 d.ssd_ring_slots = ssd_slots;
                 d.ssd_ring_up_stride = max_exp_up_stride;
                 d.ssd_ring_dn_stride = max_exp_dn_stride;
+                // A slot a block longer and whole blocks apart: an expert sits in it as far into a block as it sits
+                // in its file, so its blocks are read straight into the slot (DirectFile::read_at).  The lead +
+                // helper layout's ring (MAYA_NC_SSD_CONGRUENT=0: slots packed, every read through the bounce buffer)
+                ssd_ring_congruent_ = mixed_helper_ && helper_di_ >= 0 && helper_overflow_ && ssd_congruent_env_;
+                if (ssd_ring_congruent_) {
+                    d.ssd_ring_up_stride = ((max_exp_up_stride + 4095u) & ~(uint64_t) 4095u) + 4096u;
+                    d.ssd_ring_dn_stride = ((max_exp_dn_stride + 4095u) & ~(uint64_t) 4095u) + 4096u;
+                }
                 d.ssd_slot_owner.assign((size_t) ssd_slots, -1);
                 d.ssd_slot_used.assign((size_t) ssd_slots, 0);
-                NCCK(cudaHostAlloc(&d.ssd_ring_up_h, (size_t) ssd_slots * max_exp_up_stride,
+                NCCK(cudaHostAlloc(&d.ssd_ring_up_h, (size_t) ssd_slots * d.ssd_ring_up_stride,
                                    cudaHostAllocMapped | cudaHostAllocPortable));
-                NCCK(cudaHostAlloc(&d.ssd_ring_dn_h, (size_t) ssd_slots * max_exp_dn_stride,
+                NCCK(cudaHostAlloc(&d.ssd_ring_dn_h, (size_t) ssd_slots * d.ssd_ring_dn_stride,
                                    cudaHostAllocMapped | cudaHostAllocPortable));
                 NCCK(cudaHostGetDevicePointer(&d.ssd_ring_up_d, d.ssd_ring_up_h, 0));
                 NCCK(cudaHostGetDevicePointer(&d.ssd_ring_dn_d, d.ssd_ring_dn_h, 0));
@@ -27416,6 +27424,28 @@ class cuda_backend final : public backend {
     // MAYA_NC_HELPER_OVERFLOW (default on): in the lead + helper layout the experts that fit neither a lead card nor
     // the helper's pool (RAM tier, NVMe ring) are computed by the helper when it sits on unified memory.  0: by the
     // lead card, which reads them over its PCIe link (the layout as it was)
+    struct SsdSplit {
+        bool active = false;
+        LayerGpu * l = nullptr;
+        int T = 0, slot = 0;
+        cudaStream_t st = 0;
+        std::vector<tiers::SsdCopyJob> jobs;
+        std::vector<uint32_t> dirty;
+        std::vector<int32_t> miss;
+        const float * lat = nullptr;
+        const int32_t * ids = nullptr;
+        const float * wts = nullptr;
+        float * out = nullptr;
+        bool copy_out = false;
+        size_t lat_bytes = 0;
+    };
+    SsdSplit ssd_split_;
+    bool ssd_overlap_ = [] { const char * v = std::getenv("MAYA_NC_SSD_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }();
+    const uint8_t ** helper_delta_up_d_ = nullptr;
+    const uint8_t ** helper_delta_dn_d_ = nullptr;
+    std::vector<const uint8_t *> delta_up_h_, delta_dn_h_;
+    bool ssd_congruent_env_ = [] { const char * v = std::getenv("MAYA_NC_SSD_CONGRUENT"); return v == nullptr || std::atoi(v) != 0; }();
+    bool ssd_ring_congruent_ = false;
     bool helper_overflow_ = [] { const char * v = std::getenv("MAYA_NC_HELPER_OVERFLOW"); return v == nullptr || std::atoi(v) != 0; }();
     bool mixed_zerocopy_ = false;
     bool mixed_lead_zerocopy_ = false;
@@ -27936,12 +27966,15 @@ class cuda_backend final : public backend {
             if (ids > 0) {
                 const double idn = (double) ids;
                 std::fprintf(stderr, "maya-nemochonk: tier stats: %llu rows, routed ids %llu: lead %.1f %% helper %.1f %% "
-                             "ram %.1f %% ssd %.1f %%; ssd ring lookups %llu / misses %llu\n",
+                             "ram %.1f %% ssd %.1f %%; ssd ring lookups %llu / misses %llu; read direct %.0f MiB / "
+                             "bounce %.0f MiB\n",
                              (unsigned long long) ts_rows_, (unsigned long long) ids,
                              100.0 * (double) ts_ids_[0] / idn, 100.0 * (double) ts_ids_[1] / idn,
                              100.0 * (double) ts_ids_[2] / idn, 100.0 * (double) ts_ids_[3] / idn,
                              (unsigned long long) (ssd_lookups_ - ts_ssd0_),
-                             (unsigned long long) ((ssd_lookups_ - ts_ssd0_) - (ssd_hits_ - ts_hit0_)));
+                             (unsigned long long) ((ssd_lookups_ - ts_ssd0_) - (ssd_hits_ - ts_hit0_)),
+                             (double) tiers::DirectFile::direct_bytes().exchange(0) / 1048576.0,
+                             (double) tiers::DirectFile::bounce_bytes().exchange(0) / 1048576.0);
             }
             for (auto & v : ts_ids_) { v = 0; }
             ts_rows_ = 0;
@@ -31511,7 +31544,83 @@ class cuda_backend final : public backend {
     }
 
   private:
-    void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
+    // The reads of a staging call and the tables they change.  reads_first: the helper is still computing with the
+    // tables as they are (a split prompt batch, complete_ssd_split) - it is waited for after the reads, not before
+    void ssd_stage_commit(DevCtx & d, const std::vector<tiers::SsdCopyJob> & jobs,
+                          const std::vector<uint32_t> & dirty_layers, cudaStream_t st, bool reads_first) {
+        if (reads_first) { tiers::run_ssd_jobs(jobs, direct_io_ok_ && host_regs_.regions.empty()); }
+        // (the helper may still be reading a slot about to be reused: let it finish its queue first)
+        bool any_helper_tbl = false;
+        for (uint32_t li : dirty_layers) {
+            any_helper_tbl = any_helper_tbl || ((li == n_layer_) ? mtp_layer_ : layers_[li]).ovf_helper;
+        }
+        if (any_helper_tbl) {
+            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+            NCCK(cudaStreamSynchronize(devs_[(size_t) helper_di_].stream));
+            cudaSetDevice(d.runtime);
+        }
+        if (!reads_first) { tiers::run_ssd_jobs(jobs, direct_io_ok_ && host_regs_.regions.empty()); }
+        const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+        for (uint32_t li : dirty_layers) {
+            LayerGpu & dl = (li == n_layer_) ? mtp_layer_ : layers_[li];
+            if (dl.ovf_helper) {
+                cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_up_table_d), dl.helper_up_ptrs_h.data(), tbytes,
+                                cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_dn_table_d), dl.helper_dn_ptrs_h.data(), tbytes,
+                                cudaMemcpyHostToDevice));
+                cudaSetDevice(d.runtime);
+                continue;
+            }
+            NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.up_table_d), dl.up_ptrs_h.data(), tbytes,
+                                 cudaMemcpyHostToDevice, st));
+            NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.dn_table_d), dl.dn_ptrs_h.data(), tbytes,
+                                 cudaMemcpyHostToDevice, st));
+        }
+    }
+
+    // A split prompt batch (dispatch_moe_router_and_helper): the block's NVMe reads, run while the lead and the helper
+    // compute the experts they hold; then the helper's second pass - the experts just read, through a table of them
+    // alone - and the one sum over both passes' slot rows.
+    void complete_ssd_split() {
+        SsdSplit & p = ssd_split_;
+        if (!p.active) { return; }
+        p.active = false;
+        LayerGpu & l = *p.l;
+        DevCtx & lead   = devs_[(size_t) l.di];
+        DevCtx & helper = devs_[(size_t) helper_di_];
+        HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
+        ssd_stage_commit(lead, p.jobs, p.dirty, p.st, /*reads_first=*/true);
+        cudaSetDevice(helper.runtime);
+        Workspace & hw = helper.ws;
+        const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+        if (helper_delta_up_d_ == nullptr) {
+            NCCK(cudaMalloc(&helper_delta_up_d_, tbytes));
+            NCCK(cudaMalloc(&helper_delta_dn_d_, tbytes));
+        }
+        delta_up_h_.assign((size_t) n_exp_, nullptr);
+        delta_dn_h_.assign((size_t) n_exp_, nullptr);
+        for (int32_t eid : p.miss) {
+            delta_up_h_[(size_t) eid] = l.helper_up_ptrs_h[(size_t) eid];
+            delta_dn_h_[(size_t) eid] = l.helper_dn_ptrs_h[(size_t) eid];
+        }
+        // (the helper's queue is empty here: ssd_stage_commit waited for it)
+        NCCK(cudaMemcpy(helper_delta_up_d_, delta_up_h_.data(), tbytes, cudaMemcpyHostToDevice));
+        NCCK(cudaMemcpy(helper_delta_dn_d_, delta_dn_h_.data(), tbytes, cudaMemcpyHostToDevice));
+        launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, helper_delta_up_d_, helper_delta_dn_d_,
+                                hw, p.lat, p.ids, p.wts, hw.buf_a, p.T, helper.stream, (int) p.miss.size(),
+                                nullptr, nullptr, nullptr, /*skip_reduce=*/true);
+        moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) p.T, 1), 256, 0, helper.stream>>>(
+            hw.buf_a, p.out, (int) L_, (int) k_, p.ids, l.helper_up_table_d);
+        NCCK(cudaGetLastError());
+        if (p.copy_out) {
+            NCCK(cudaMemcpyAsync(ex.h_out, hw.routed, p.lat_bytes, cudaMemcpyDeviceToHost, helper.stream));
+        }
+        NCCK(cudaEventRecord(helper.ev_done[p.slot], helper.stream));
+        cudaSetDevice(lead.runtime);
+    }
+
+    void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st, SsdSplit * defer = nullptr) {
         if (!l.has_ssd) { return; }
         DevCtx & d = devs_[(size_t) l.di];
         const int n_sel = T * (int) k_;
@@ -31585,49 +31694,32 @@ class cuda_backend final : public backend {
                 l.ssd_slot[(size_t) eid] = best;
                 d.ssd_slot_owner[(size_t) best] = ((int64_t) l.layer_idx << 20) | (int64_t) eid;
                 d.ssd_slot_used[(size_t) best] = d.ssd_calls;
+                const uint64_t up_foff = l.up_file_off + (uint64_t) eid * l.up_stride;
+                const uint64_t dn_foff = l.dn_file_off + (uint64_t) eid * l.dn_stride;
+                // (the congruent ring: the expert as far into a block of its slot as into a block of its file)
+                const size_t up_at = (size_t) best * d.ssd_ring_up_stride + (ssd_ring_congruent_ ? (size_t) (up_foff & 4095u) : 0u);
+                const size_t dn_at = (size_t) best * d.ssd_ring_dn_stride + (ssd_ring_congruent_ ? (size_t) (dn_foff & 4095u) : 0u);
                 if (l.ovf_helper) {
-                    l.helper_up_ptrs_h[(size_t) eid] = d.ssd_ring_up_hd + (size_t) best * d.ssd_ring_up_stride;
-                    l.helper_dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_hd + (size_t) best * d.ssd_ring_dn_stride;
+                    l.helper_up_ptrs_h[(size_t) eid] = d.ssd_ring_up_hd + up_at;
+                    l.helper_dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_hd + dn_at;
                 } else {
-                    l.up_ptrs_h[(size_t) eid] = d.ssd_ring_up_d + (size_t) best * d.ssd_ring_up_stride;
-                    l.dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_d + (size_t) best * d.ssd_ring_dn_stride;
+                    l.up_ptrs_h[(size_t) eid] = d.ssd_ring_up_d + up_at;
+                    l.dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_d + dn_at;
                 }
                 mark_dirty(l.layer_idx);
-                jobs.push_back({d.ssd_ring_up_h + (size_t) best * d.ssd_ring_up_stride,
-                                l.h_up_src + (size_t) eid * l.up_stride,
-                                l.up_df, l.up_file_off + (uint64_t) eid * l.up_stride, (size_t) l.up_stride});
-                jobs.push_back({d.ssd_ring_dn_h + (size_t) best * d.ssd_ring_dn_stride,
-                                l.h_dn_src + (size_t) eid * l.dn_stride,
-                                l.dn_df, l.dn_file_off + (uint64_t) eid * l.dn_stride, (size_t) l.dn_stride});
+                jobs.push_back({d.ssd_ring_up_h + up_at, l.h_up_src + (size_t) eid * l.up_stride,
+                                l.up_df, up_foff, (size_t) l.up_stride});
+                jobs.push_back({d.ssd_ring_dn_h + dn_at, l.h_dn_src + (size_t) eid * l.dn_stride,
+                                l.dn_df, dn_foff, (size_t) l.dn_stride});
             }
-            // (the helper may still be reading a slot about to be reused: let it finish its queue first)
-            bool any_helper_tbl = false;
-            for (uint32_t li : dirty_layers) {
-                any_helper_tbl = any_helper_tbl || ((li == n_layer_) ? mtp_layer_ : layers_[li]).ovf_helper;
+            if (defer != nullptr && l.ovf_helper) {
+                defer->active = true;
+                defer->jobs   = std::move(jobs);
+                defer->dirty  = std::move(dirty_layers);
+                defer->miss   = std::move(miss);
+                return;
             }
-            if (any_helper_tbl) {
-                cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                NCCK(cudaStreamSynchronize(devs_[(size_t) helper_di_].stream));
-                cudaSetDevice(d.runtime);
-            }
-            tiers::run_ssd_jobs(jobs, direct_io_ok_ && host_regs_.regions.empty());
-            const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
-            for (uint32_t li : dirty_layers) {
-                LayerGpu & dl = (li == n_layer_) ? mtp_layer_ : layers_[li];
-                if (dl.ovf_helper) {
-                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_up_table_d), dl.helper_up_ptrs_h.data(), tbytes,
-                                    cudaMemcpyHostToDevice));
-                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_dn_table_d), dl.helper_dn_ptrs_h.data(), tbytes,
-                                    cudaMemcpyHostToDevice));
-                    cudaSetDevice(d.runtime);
-                    continue;
-                }
-                NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.up_table_d), dl.up_ptrs_h.data(), tbytes,
-                                     cudaMemcpyHostToDevice, st));
-                NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.dn_table_d), dl.dn_ptrs_h.data(), tbytes,
-                                     cudaMemcpyHostToDevice, st));
-            }
+            ssd_stage_commit(d, jobs, dirty_layers, st, /*reads_first=*/false);
         }
     }
 
@@ -31724,7 +31816,12 @@ class cuda_backend final : public backend {
         }
         NCCK(cudaGetLastError());
         rs_tick(RS_ROUTE, st);
-        stage_ssd_experts_if_needed(l, w, T, st);
+        complete_ssd_split();   // (a split nobody finished: nothing is left waiting on it)
+        // A prompt batch whose NVMe experts the helper computes: the reads wait for finish_helper_moe, where they run
+        // beside the lead's and the helper's work on the experts in memory (MAYA_NC_SSD_OVERLAP=0: read first)
+        const bool ssd_defer = ssd_overlap_ && T >= 9 && l.has_ssd && l.ovf_helper && exl3_layer(l) &&
+                               n_exp_ <= 512 && !use_flag_sync;
+        stage_ssd_experts_if_needed(l, w, T, st, ssd_defer ? &ssd_split_ : nullptr);
         rs_tick(RS_SSD, st);
         if (!fused_rl) {
             const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_) ||
@@ -31839,6 +31936,24 @@ class cuda_backend final : public backend {
             dn_all.expert_stride = l.dn_stride;
             launch_moe_experts_core(up_all, dn_all, nullptr, nullptr,
                                     hw, h_lat_d, h_ids_d, h_wts_d, h_out_d, T, helper.stream, (int) n_exp_, h_lat_bf16);
+        } else if (ssd_split_.active) {
+            // the experts the helper holds now, their slot rows left in hw.buf_a; the ones being read follow
+            launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.helper_up_table_d, l.helper_dn_table_d,
+                                    hw, h_lat_d, h_ids_d, h_wts_d, hw.buf_a, T, helper.stream,
+                                    (int) (l.n_helper_tbl > 0 ? l.n_helper_tbl : l.n_helper_exp), h_lat_bf16,
+                                    nullptr, nullptr, /*skip_reduce=*/true);
+            ssd_split_.l = &l;
+            ssd_split_.T = T;
+            ssd_split_.slot = slot;
+            ssd_split_.st = st;
+            ssd_split_.lat = h_lat_d;
+            ssd_split_.ids = h_ids_d;
+            ssd_split_.wts = h_wts_d;
+            ssd_split_.out = h_out_d;
+            ssd_split_.copy_out = !(mixed_zerocopy_ && ex.d_helper_req);
+            ssd_split_.lat_bytes = lat_bytes;
+            cudaSetDevice(lead.runtime);
+            return;
         } else {
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.helper_up_table_d, l.helper_dn_table_d,
                                     hw, h_lat_d, h_ids_d, h_wts_d, h_out_d, T, helper.stream,
@@ -31878,6 +31993,10 @@ class cuda_backend final : public backend {
                                     nullptr, nullptr, nullptr, /*skip_reduce=*/mtp_split);
             rs_lead_split_ = false;
             rs_tick(RS_LEAD_EXP, st);
+        }
+        if (ssd_split_.active) {   // the block's NVMe reads, beside the work queued above
+            complete_ssd_split();
+            rs_tick(RS_SSD, st);
         }
 
         // 3. Join Helper partial latent routed sum

@@ -256,6 +256,167 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_grp_kernel(const KNc a) {
     }
 }
 
+// ---------------------------------------------------------------- a prompt batch's experts on the matrix cores
+// gfx11 (RX 7900, Radeon 8060S): the grouped kernels with NR (16 or 32) pairs a pass instead of 8 - an expert's weights
+// read and decoded once for all of them - and the products as v_wmma_f32_16x16x16_f16 (the shared file's block_gemm_w,
+// its gfx11 branch: a warp's decoded tile through LDS into A's layout, lane m and m + 16 output m's 16 inputs; each 16
+// activations of the slice a B; D's element i output 2 i + lane / 16 of the tile for activation lane % 16).  The same
+// FP16 operands and F32 sums as block_gemv, grouped differently: the low bits differ from the 8-a-pass kernels', so
+// only prompt batches take it, and only on request (MAYA_NC_EXL3_WMMA).
+#if defined(MAYA_USE_HIP) && defined(__GFX11__)
+#define NC_EXL3_WMMA 1
+typedef _Float16 nc_h16 __attribute__((ext_vector_type(16)));
+typedef float nc_f8 __attribute__((ext_vector_type(8)));
+typedef uint32_t nc_u8 __attribute__((ext_vector_type(8)));
+constexpr int kNcXS = kCols + 8;   // an activation's pitch in xb (halves)
+constexpr int kNcWtP = 12;         // a decoded output row's pitch in wt (words: two 16-byte loads, distinct banks)
+template <int K2, int NR>
+struct NcWmmaSmem {
+    union {                        // (out is written once every warp has read xb's last chunk)
+        float out[NR * kCols];
+        __half xb[2 * NR * kNcXS];
+    };
+    uint32_t wt[kWarps * 16 * kNcWtP];
+    uint32_t stage[kWarps * 4 * K2];
+};
+
+// block_gemv for nc <= NR activations (warp w loads activations w, w + 8, ..: in[j] the one at w + 8 j) -
+// sm.out[n * kCols + o].  Ends with a __syncthreads (out complete)
+template <int K2, int cb, int NR>
+__device__ void nc_block_wmma(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Xin (&in)[NR / 8],
+                              const uint16_t* __restrict__ suh, int nc, NcWmmaSmem<K2, NR>& sm) {
+    constexpr int W = Words<K2>::W, R = Words<K2>::R, NJ = NR / 8, NB = NR / 16;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, m = lane & 15;
+    const size_t sstride = (size_t) ld * W;
+    const uint32_t* tile = tr + ((size_t) (k0 / 16) * ld + tc0 + warp) * W;
+    uint32_t* st = sm.stage + warp * W;
+    uint32_t* wt = sm.wt + warp * 16 * kNcWtP;
+    const int nq = (k1 - k0) / kCols;
+    uint32_t wc[8][R], wn[8][R];
+    float xv[NJ][4], xs[NJ][4];
+    load_tiles<K2>(tile, sstride, lane, wc);
+#pragma unroll
+    for (int j = 0; j < NJ; ++j)
+        if (warp + 8 * j < nc) chunk_load(in[j], suh, k0, lane, xv[j], xs[j]);
+    nc_f8 c[NB];
+#pragma unroll
+    for (int b = 0; b < NB; ++b) c[b] = nc_f8{};
+    for (int q = 0; q < nq; ++q) {
+        __half* xq = sm.xb + (q & 1) * (NR * kNcXS);
+#pragma unroll
+        for (int j = 0; j < NJ; ++j)
+            if (warp + 8 * j < nc) chunk_store(xv[j], xs[j], lane, xq + (warp + 8 * j) * kNcXS);
+        __syncthreads();
+        if (q + 1 < nq) {
+            load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+#pragma unroll
+            for (int j = 0; j < NJ; ++j)
+                if (warp + 8 * j < nc) chunk_load(in[j], suh, k0 + (q + 1) * kCols, lane, xv[j], xs[j]);
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            uint32_t f[4];
+            slice_frags<K2, cb>(wc[s], st, lane, f);
+            // f: outputs g (f[0], f[1]) and g + 8 (f[2], f[3]), inputs 2t, 2t + 1 (f[0], f[2]) / 2t + 8, 2t + 9
+            wt[g * kNcWtP + t] = f[0];
+            wt[g * kNcWtP + 4 + t] = f[1];
+            wt[(g + 8) * kNcWtP + t] = f[2];
+            wt[(g + 8) * kNcWtP + 4 + t] = f[3];
+            __syncwarp();
+            const uint4* wr = reinterpret_cast<const uint4*>(wt + m * kNcWtP);
+            const uint4 w0 = wr[0], w1 = wr[1];
+            const nc_u8 aw = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            __syncwarp();   // (wt: the next slice's)
+            const nc_h16 a = __builtin_bit_cast(nc_h16, aw);
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {   // (activations past nc: whatever xb holds - their outputs are not written)
+                const uint4* xr = reinterpret_cast<const uint4*>(xq + (b * 16 + m) * kNcXS + s * 16);
+                const uint4 x0 = xr[0], x1 = xr[1];
+                const nc_u8 bw = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+                c[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, __builtin_bit_cast(nc_h16, bw), c[b]);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s)
+#pragma unroll
+            for (int r = 0; r < R; ++r) wc[s][r] = wn[s][r];
+    }
+    __syncthreads();   // (out over xb: every warp past its last chunk)
+#pragma unroll
+    for (int b = 0; b < NB; ++b)
+        if (b * 16 + m < nc)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sm.out[(b * 16 + m) * kCols + warp * 16 + 2 * i + (lane >> 4)] = c[b][i];
+    __syncthreads();
+}
+
+// grid (n_out / 128, experts at most): nc_up_grp_kernel, NR pairs a pass
+template <int K2, int cb, int NR>
+__global__ void __launch_bounds__(kThreads) nc_up_grp_wmma_kernel(const KNc a) {
+    __shared__ __align__(32) NcWmmaSmem<K2, NR> sm;
+    const int g = blockIdx.x, u = blockIdx.y;
+    if (u >= *a.n_uniq) return;
+    const uint8_t* blob = nc_blob(a, a.uniq[u]);
+    if (blob == nullptr) return;
+    const int warp = threadIdx.x >> 5;
+    const int m0 = a.off[u], m1 = a.off[u + 1];
+    for (int mm = m0; mm < m1; mm += NR) {
+        const int nc = (m1 - mm) < NR ? (m1 - mm) : NR;
+        Xin x[NR / 8];
+        int pr[NR / 8];
+#pragma unroll
+        for (int j = 0; j < NR / 8; ++j) {
+            pr[j] = 0;
+            if (warp + 8 * j < nc) {
+                pr[j] = a.pairs[mm + warp + 8 * j];
+                x[j].f = a.x + (size_t) (pr[j] / a.k) * a.n_in;
+            }
+        }
+        nc_block_wmma<K2, cb, NR>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                  (const uint16_t*) (blob + a.suh), nc, sm);
+#pragma unroll
+        for (int j = 0; j < NR / 8; ++j)
+            if (warp + 8 * j < nc)
+                nc_block_out_relu2(sm.out + (warp + 8 * j) * kCols, (const uint16_t*) (blob + a.svh) + g * kCols,
+                                   a.y + (size_t) pr[j] * a.n_out + g * kCols);
+        __syncthreads();
+    }
+}
+
+// grid (n_out / 128, experts at most): nc_down_grp_kernel, NR pairs a pass
+template <int K2, int cb, int NR>
+__global__ void __launch_bounds__(kThreads) nc_down_grp_wmma_kernel(const KNc a) {
+    __shared__ __align__(32) NcWmmaSmem<K2, NR> sm;
+    const int g = blockIdx.x, u = blockIdx.y;
+    if (u >= *a.n_uniq) return;
+    const uint8_t* blob = nc_blob(a, a.uniq[u]);
+    if (blob == nullptr) return;
+    const int warp = threadIdx.x >> 5;
+    const int m0 = a.off[u], m1 = a.off[u + 1];
+    for (int mm = m0; mm < m1; mm += NR) {
+        const int nc = (m1 - mm) < NR ? (m1 - mm) : NR;
+        Xin x[NR / 8];
+        int pr[NR / 8];
+#pragma unroll
+        for (int j = 0; j < NR / 8; ++j) {
+            pr[j] = 0;
+            if (warp + 8 * j < nc) {
+                pr[j] = a.pairs[mm + warp + 8 * j];
+                x[j].f = a.x + (size_t) pr[j] * a.n_in;
+            }
+        }
+        nc_block_wmma<K2, cb, NR>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                  (const uint16_t*) (blob + a.suh), nc, sm);
+#pragma unroll
+        for (int j = 0; j < NR / 8; ++j)
+            if (warp + 8 * j < nc)
+                epilogue(sm.out + (warp + 8 * j) * kCols, (const uint16_t*) (blob + a.svh) + g * kCols, a.wts[pr[j]],
+                         nullptr, a.y + (size_t) pr[j] * a.n_out + g * kCols);
+        __syncthreads();
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- the down matrix of a few rows, split
 // A pick's down matrix is n_out / 128 blocks, each streaming all of its n_in inputs: a round of a few rows launches
 // too few blocks to fill a card (NemoChonk Flash: 1536 outputs = 12 blocks a pick, 7168 inputs each).  Split: a
@@ -358,6 +519,25 @@ static bool nc_exl3_nt() {
 static bool nc_exl3_nt() { return false; }
 #endif
 
+// MAYA_NC_EXL3_WMMA<dev>, else MAYA_NC_EXL3_WMMA (opt-in, gfx11): 16 or 32 - the pairs a pass of the current device's
+// grouped expert kernels in a prompt batch (more than kTok rows), on the matrix cores.  0 / unset: 8 a pass, as before
+static int nc_exl3_wmma() {
+#if defined(NC_EXL3_WMMA)
+    thread_local int known[64] = {};   // the rows + 1 once read
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (known[dev] == 0) {
+        const char* v = std::getenv(("MAYA_NC_EXL3_WMMA" + std::to_string(dev)).c_str());
+        if (v == nullptr) v = std::getenv("MAYA_NC_EXL3_WMMA");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        known[dev] = 1 + (n >= 32 ? 32 : n >= 16 ? 16 : 0);
+    }
+    return known[dev] - 1;
+#else
+    return 0;
+#endif
+}
+
 template <int K2, int cb> struct RunUp {
     static void run(const KNc& a, int T, cudaStream_t s) {
         const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) a.k, (unsigned) T);
@@ -377,6 +557,13 @@ template <int K2, int cb> struct RunDown {
 template <int K2, int cb> struct RunUpGrp {
     static void run(const KNc& a, int T, int max_u, cudaStream_t s) {
         const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) max_u);
+#if defined(NC_EXL3_WMMA)
+        if (T > kTok) {
+            const int nr = nc_exl3_wmma();
+            if (nr == 32) { nc_up_grp_wmma_kernel<K2, cb, 32><<<grid, kThreads, 0, s>>>(a); return; }
+            if (nr == 16) { nc_up_grp_wmma_kernel<K2, cb, 16><<<grid, kThreads, 0, s>>>(a); return; }
+        }
+#endif
         if (T <= kTok && nc_exl3_nt()) {
             if (T <= 2) nc_up_grp_kernel<K2, cb, 2, true><<<grid, kThreads, 0, s>>>(a);
             else if (T <= 4) nc_up_grp_kernel<K2, cb, 4, true><<<grid, kThreads, 0, s>>>(a);
@@ -391,6 +578,13 @@ template <int K2, int cb> struct RunUpGrp {
 template <int K2, int cb> struct RunDownGrp {
     static void run(const KNc& a, int T, int max_u, cudaStream_t s) {
         const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) max_u);
+#if defined(NC_EXL3_WMMA)
+        if (T > kTok) {
+            const int nr = nc_exl3_wmma();
+            if (nr == 32) { nc_down_grp_wmma_kernel<K2, cb, 32><<<grid, kThreads, 0, s>>>(a); return; }
+            if (nr == 16) { nc_down_grp_wmma_kernel<K2, cb, 16><<<grid, kThreads, 0, s>>>(a); return; }
+        }
+#endif
         if (T <= kTok && nc_exl3_nt()) {
             if (T <= 2) nc_down_grp_kernel<K2, cb, 2, true><<<grid, kThreads, 0, s>>>(a);
             else if (T <= 4) nc_down_grp_kernel<K2, cb, 4, true><<<grid, kThreads, 0, s>>>(a);
