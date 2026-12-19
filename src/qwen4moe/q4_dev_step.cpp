@@ -544,6 +544,12 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         active     = q4_step_plan(dims);
     }
 
+    const bool              do_tok     = !embd && opt_.tok_rows;
+    const q4::gguf_tensor * te         = do_tok ? m_.w().tok_embd : nullptr;
+    const uint64_t          te_rb      = do_tok ? q4::row_bytes(te->type, E) : 0;
+    const bool              do_tok_raw = do_tok && opt_.tok_raw_ok && T >= 32 && te != nullptr && te_rb > 0 &&
+                                         te_rb < (uint64_t) E * 4u;
+
     q4_step h;
     h.T     = (int32_t) T;
     h.n0    = (int32_t) n0;
@@ -554,6 +560,9 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         h.flags |= q4_step_embd;
     } else if (opt_.tok_rows) {
         h.flags |= q4_step_tok_rows;
+        if (do_tok_raw) {
+            h.flags |= q4_step_tok_raw;
+        }
     }
     h.n_pools       = kpool_ > 0 ? (int32_t) ((n0 + T) / kpool_) : 0;
     h.pool0         = kpool_ > 0 ? (int32_t) (n0 / kpool_) : 0;
@@ -582,11 +591,9 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     {
         auto *                  rope     = reinterpret_cast<float *>(rec + h.off_rope);
         auto *                  embd_dst = reinterpret_cast<float *>(rec + h.off_embd);
+        uint8_t *               embd_raw = rec + h.off_embd;
         auto *                  mtp_dst  = lay_.dims.mtp_embd ? reinterpret_cast<float *>(rec + lay_.off_mtp_embd) : nullptr;
-        const bool              do_tok   = !embd && opt_.tok_rows;
         const bool              do_mtp   = lay_.dims.mtp_embd && do_tok;
-        const q4::gguf_tensor * te       = do_tok ? m_.w().tok_embd : nullptr;
-        const uint64_t          te_rb    = do_tok ? q4::row_bytes(te->type, E) : 0;
         const q4::gguf_tensor * mte      = do_mtp ? m_.w().mtp_tok_embd : nullptr;
         const uint64_t          mte_rb   = do_mtp ? q4::row_bytes(mte->type, E) : 0;
 
@@ -595,7 +602,10 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
                 int32_t prope[4];
                 q4_input_pos(rp_, embd, pin_.data() + i * 4, prope);
                 q4_rope_row(rp_, prope, rope + i * n_rot);
-                if (do_tok) {
+                if (do_tok_raw) {
+                    std::memcpy(embd_raw + (uint64_t) i * te_rb, te->data + (uint64_t) in.tokens[i] * te_rb,
+                                (size_t) te_rb);
+                } else if (do_tok) {
                     q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * te_rb, embd_dst + i * E, E);
                 }
                 if (do_mtp) {
@@ -624,6 +634,8 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         if (embd) {
             n_embd_bytes = (size_t) (T * E) * 4;
             std::memcpy(embd_dst, in.embd, n_embd_bytes);
+        } else if (do_tok_raw) {
+            n_embd_bytes = (size_t) ((uint64_t) T * te_rb);
         } else if (do_tok) {
             n_embd_bytes = (size_t) (T * E) * 4;
         }

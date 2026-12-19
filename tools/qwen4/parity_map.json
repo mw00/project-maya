@@ -509,7 +509,8 @@
     "flag:--prefill-gemm",
     "flag:--prefill-tune",
     "flag:--no-prefill-tune",
-    "flag:--prefill-block"
+    "flag:--prefill-block",
+    "setting:MAYA_Q4_RES16"
    ],
    "status": "planned: GPU backend (G12), 4.1 (our own quantised GEMM / GEMM kernels for the prompt) and 3B (HIP with hipBLASLt, optional)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -873,7 +874,8 @@
    "feature": "The CPU threads the engine computes with (--cpu-threads); INFO cpu_threads",
    "covers": [
     "flag:--cpu-threads",
-    "key:cpu_threads"
+    "key:cpu_threads",
+    "setting:MAYA_Q4_POOL_SPIN_US"
    ],
    "status": "done",
    "qwen4moe": [
@@ -1175,7 +1177,8 @@
     "flag:--main-gpu",
     "flag:--tp-chunk",
     "flag:--tp-ffn-rows",
-    "setting:IK2_TP"
+    "setting:IK2_TP",
+    "key:split_tp"
    ],
    "status": "planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1276,6 +1279,8 @@
    "feature": "Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py",
    "covers": [
     "setting:MAYA_SYCL_MAX_ALLOC_MB",
+    "setting:MAYA_SYCL_MULTI_DEVICE",
+    "branch:maya.py:check_intel_pc",
     "branch:maya.py:compile_engine_intel",
     "branch:maya.py:intel_glm_asked",
     "branch:maya.py:intel_glm_cfg",
@@ -1415,9 +1420,13 @@
    "covers": [
     "flag:--suffix-draft",
     "flag:--lookup",
+    "flag:--lookup-max",
+    "flag:--lookup-match",
+    "flag:--lookup-hot",
     "flag:--lookahead",
     "key:lookup",
     "gen:lookup",
+    "setting:--lookup-max",
     "setting:MAYA_GLM_NGRAM_DRAFT",
     "setting:ngram",
     "setting:MAYA_DS4_LOOKUP_TRUST",

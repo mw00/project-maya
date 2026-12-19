@@ -136,11 +136,12 @@ void quant_blocks_scalar(const float * x, int b0, int b1, uint8_t * act, int k) 
             const float a = std::fabs(x[j]);
             if (a > am) { am = a; }
         }
-        const float sc = am * (1.0f / 127.0f);
         int8_t * lo = q + (b >> 2) * 128 + 16 * (b & 3);
         int8_t * hi = lo + 64;
         int32_t s = 0;
-        if (am > 0.0f) {
+        float sc = 0.0f;
+        if (am > 1e-30f) {
+            sc = am * (1.0f / 127.0f);
             const float inv = 127.0f / am;
             for (int j = 0; j < 16; ++j) {
                 int q0 = (int) std::lrintf(x[j] * inv);
@@ -245,11 +246,12 @@ void quant_blocks_avx2(const float * x, int b0, int b1, uint8_t * act, int k) {
         m2 = _mm_max_ps(m2, _mm_movehl_ps(m2, m2));
         m2 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
         const float am = _mm_cvtss_f32(m2);
-        const float sc = am * (1.0f / 127.0f);
         int8_t * lo = q + (b >> 2) * 128 + 16 * (b & 3);
         int8_t * hi = lo + 64;
         int32_t s = 0;
-        if (am > 0.0f) {
+        float sc = 0.0f;
+        if (am > 1e-30f) {
+            sc = am * (1.0f / 127.0f);
             const __m256 vinv = _mm256_set1_ps(127.0f / am);
             const __m256i q0 = _mm256_cvtps_epi32(_mm256_min_ps(vmax, _mm256_max_ps(vmin, _mm256_mul_ps(v0, vinv))));
             const __m256i q1 = _mm256_cvtps_epi32(_mm256_min_ps(vmax, _mm256_max_ps(vmin, _mm256_mul_ps(v1, vinv))));
@@ -313,7 +315,79 @@ void rows_n_avx2(const uint8_t * w, size_t rb, int k, int r0, int r1,
         xd[i] = reinterpret_cast<const float *>(act[i] + k);
         xc[i] = reinterpret_cast<const int32_t *>(act[i] + k + k / 8);
     }
-    for (int r = r0; r < r1; ++r) {
+    int r = r0;
+    if constexpr (N <= 2) {
+        // 2-row unroll for AVX2 decode (N=1..2): halves xq/xd/xc loads and fills both FMA ports.
+        for (; r + 1 < r1; r += 2) {
+            const uint8_t * p0 = w + (size_t) r * rb;
+            const uint8_t * p1 = p0 + rb;
+            __m256 acc0[N], acc1[N];
+            for (int i = 0; i < N; ++i) {
+                acc0[i] = _mm256_setzero_ps();
+                acc1[i] = _mm256_setzero_ps();
+            }
+            for (int G = 0; G < ng; ++G, p0 += 8 * kBlkBytes, p1 += 8 * kBlkBytes) {
+                if (CheckNz) {
+                    __m256 any = _mm256_loadu_ps(xd[0] + 8 * G);
+                    for (int i = 1; i < N; ++i) { any = _mm256_or_ps(any, _mm256_loadu_ps(xd[i] + 8 * G)); }
+                    if (_mm256_testz_si256(_mm256_castps_si256(any), _mm256_castps_si256(any))) { continue; }
+                }
+                _mm_prefetch(reinterpret_cast<const char *>(p0 + 256), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(p1 + 256), _MM_HINT_T0);
+                const __m256 dw0 = group_dw_avx2(p0, e8);
+                const __m256 dw1 = group_dw_avx2(p1, e8);
+                const int o = G * 256;
+                for (int i = 0; i < N; ++i) {
+                    const int8_t * x = xq[i] + o;
+                    __m256i s0_0, s0_1, s0_2, s0_3;
+                    __m256i s1_0, s1_1, s1_2, s1_3;
+                    {
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x));
+                        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + 64));
+                        const __m256i c0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 1))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 18)), 1);
+                        const __m256i c1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 1))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 18)), 1);
+                        s0_0 = pair_dot_avx2(_mm256_shuffle_epi8(lut, _mm256_and_si256(c0, m4)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c0, 4), m4)), x0, x1);
+                        s1_0 = pair_dot_avx2(_mm256_shuffle_epi8(lut, _mm256_and_si256(c1, m4)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c1, 4), m4)), x0, x1);
+                    }
+                    {
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + 32));
+                        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + 96));
+                        const __m256i c0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 2 * kBlkBytes + 1))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 2 * kBlkBytes + 18)), 1);
+                        const __m256i c1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 2 * kBlkBytes + 1))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 2 * kBlkBytes + 18)), 1);
+                        s0_1 = pair_dot_avx2(_mm256_shuffle_epi8(lut, _mm256_and_si256(c0, m4)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c0, 4), m4)), x0, x1);
+                        s1_1 = pair_dot_avx2(_mm256_shuffle_epi8(lut, _mm256_and_si256(c1, m4)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c1, 4), m4)), x0, x1);
+                    }
+                    {
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + 128));
+                        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + 192));
+                        const __m256i c0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 4 * kBlkBytes + 1))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 4 * kBlkBytes + 18)), 1);
+                        const __m256i c1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 4 * kBlkBytes + 1))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 4 * kBlkBytes + 18)), 1);
+                        s0_2 = pair_dot_avx2(_mm256_shuffle_epi8(lut, _mm256_and_si256(c0, m4)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c0, 4), m4)), x0, x1);
+                        s1_2 = pair_dot_avx2(_mm256_shuffle_epi8(lut, _mm256_and_si256(c1, m4)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c1, 4), m4)), x0, x1);
+                    }
+                    {
+                        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + 160));
+                        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x + 224));
+                        const __m256i c0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 6 * kBlkBytes + 1))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p0 + 6 * kBlkBytes + 18)), 1);
+                        const __m256i c1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 6 * kBlkBytes + 1))), _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + 6 * kBlkBytes + 18)), 1);
+                        s0_3 = pair_dot_avx2(_mm256_shuffle_epi8(lut, _mm256_and_si256(c0, m4)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c0, 4), m4)), x0, x1);
+                        s1_3 = pair_dot_avx2(_mm256_shuffle_epi8(lut, _mm256_and_si256(c1, m4)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(c1, 4), m4)), x0, x1);
+                    }
+                    const __m256i xci = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xc[i] + 8 * G));
+                    const __m256  xdi = _mm256_loadu_ps(xd[i] + 8 * G);
+                    const __m256i u0  = _mm256_hadd_epi32(_mm256_hadd_epi32(s0_0, s0_1), _mm256_hadd_epi32(s0_2, s0_3));
+                    const __m256i u1  = _mm256_hadd_epi32(_mm256_hadd_epi32(s1_0, s1_1), _mm256_hadd_epi32(s1_2, s1_3));
+                    acc0[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(u0, xci)), _mm256_mul_ps(dw0, xdi), acc0[i]);
+                    acc1[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(u1, xci)), _mm256_mul_ps(dw1, xdi), acc1[i]);
+                }
+            }
+            for (int i = 0; i < N; ++i) {
+                y[i][r - r0]     = hsum256(acc0[i]);
+                y[i][r + 1 - r0] = hsum256(acc1[i]);
+            }
+        }
+    }
+    for (; r < r1; ++r) {
         const uint8_t * p = w + (size_t) r * rb;
         __m256 acc[N];
         for (int i = 0; i < N; ++i) { acc[i] = _mm256_setzero_ps(); }
@@ -575,7 +649,81 @@ void rows_n_avx512(const uint8_t * w, size_t rb, int k, int r0, int r1,
         xd[i] = reinterpret_cast<const float *>(act[i] + k);
         xc[i] = reinterpret_cast<const int32_t *>(act[i] + k + k / 8);
     }
-    for (int r = r0; r < r1; ++r) {
+    int r = r0;
+    if constexpr (N <= 4) {
+        // 2-row unroll for Skylake-SP AVX-512BW (halves xq/xd/xc loads and fills both 512b FMA ports).
+        for (; r + 1 < r1; r += 2) {
+            const uint8_t * p0 = w + (size_t) r * rb;
+            const uint8_t * p1 = p0 + rb;
+            __m256 acc0[N], acc1[N];
+            for (int i = 0; i < N; ++i) {
+                acc0[i] = _mm256_setzero_ps();
+                acc1[i] = _mm256_setzero_ps();
+            }
+            for (int G = 0; G < ng; ++G, p0 += 8 * kBlkBytes, p1 += 8 * kBlkBytes) {
+                if (CheckNz) {
+                    __m256 any = _mm256_loadu_ps(xd[0] + 8 * G);
+                    for (int i = 1; i < N; ++i) { any = _mm256_or_ps(any, _mm256_loadu_ps(xd[i] + 8 * G)); }
+                    if (_mm256_testz_si256(_mm256_castps_si256(any), _mm256_castps_si256(any))) { continue; }
+                }
+                _mm_prefetch(reinterpret_cast<const char *>(p0 + 256), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(p1 + 256), _MM_HINT_T0);
+                const __m256 dw0 = group_dw_avx2(p0, e8);
+                const __m256 dw1 = group_dw_avx2(p1, e8);
+                __m512i h0_0[N], h0_1[N];
+                for (int qd = 0; qd < 2; ++qd) {
+                    const uint8_t * pq0 = p0 + 4 * qd * kBlkBytes;
+                    const uint8_t * pq1 = p1 + 4 * qd * kBlkBytes;
+                    __m512i c0 = _mm512_castsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i *>(pq0 + 1)));
+                    c0 = _mm512_inserti32x4(c0, _mm_loadu_si128(reinterpret_cast<const __m128i *>(pq0 + 18)), 1);
+                    c0 = _mm512_inserti32x4(c0, _mm_loadu_si128(reinterpret_cast<const __m128i *>(pq0 + 35)), 2);
+                    c0 = _mm512_inserti32x4(c0, _mm_loadu_si128(reinterpret_cast<const __m128i *>(pq0 + 52)), 3);
+                    const __m512i a01 = _mm512_shuffle_epi8(lut, _mm512_and_si512(c0, m4));
+                    const __m512i a02 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(c0, 4), m4));
+
+                    __m512i c1 = _mm512_castsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i *>(pq1 + 1)));
+                    c1 = _mm512_inserti32x4(c1, _mm_loadu_si128(reinterpret_cast<const __m128i *>(pq1 + 18)), 1);
+                    c1 = _mm512_inserti32x4(c1, _mm_loadu_si128(reinterpret_cast<const __m128i *>(pq1 + 35)), 2);
+                    c1 = _mm512_inserti32x4(c1, _mm_loadu_si128(reinterpret_cast<const __m128i *>(pq1 + 52)), 3);
+                    const __m512i a11 = _mm512_shuffle_epi8(lut, _mm512_and_si512(c1, m4));
+                    const __m512i a12 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(c1, 4), m4));
+
+                    const int o = (2 * G + qd) * 128;
+                    for (int i = 0; i < N; ++i) {
+                        const __m512i x1 = _mm512_loadu_si512(reinterpret_cast<const void *>(xq[i] + o));
+                        const __m512i x2 = _mm512_loadu_si512(reinterpret_cast<const void *>(xq[i] + o + 64));
+                        const __m512i s0 = quad_dot_avx512(a01, a02, x1, x2);
+                        const __m512i s1 = quad_dot_avx512(a11, a12, x1, x2);
+                        const __m512i h0 = _mm512_add_epi32(s0, _mm512_shuffle_epi32(s0, (_MM_PERM_ENUM) 0xB1));
+                        const __m512i h1 = _mm512_add_epi32(s1, _mm512_shuffle_epi32(s1, (_MM_PERM_ENUM) 0xB1));
+                        if (qd == 0) {
+                            h0_0[i] = h0;
+                            h0_1[i] = h1;
+                            continue;
+                        }
+                        const __m256i xci = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xc[i] + 8 * G));
+                        const __m256  xdi = _mm256_loadu_ps(xd[i] + 8 * G);
+                        const __m512i ta0 = _mm512_permutex2var_epi32(h0_0[i], pa, h0);
+                        const __m512i tb0 = _mm512_permutex2var_epi32(h0_0[i], pb, h0);
+                        const __m256i tot0 = _mm256_add_epi32(
+                            _mm256_add_epi32(_mm512_castsi512_si256(ta0), _mm512_castsi512_si256(tb0)), xci);
+                        acc0[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot0), _mm256_mul_ps(dw0, xdi), acc0[i]);
+
+                        const __m512i ta1 = _mm512_permutex2var_epi32(h0_1[i], pa, h1);
+                        const __m512i tb1 = _mm512_permutex2var_epi32(h0_1[i], pb, h1);
+                        const __m256i tot1 = _mm256_add_epi32(
+                            _mm256_add_epi32(_mm512_castsi512_si256(ta1), _mm512_castsi512_si256(tb1)), xci);
+                        acc1[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot1), _mm256_mul_ps(dw1, xdi), acc1[i]);
+                    }
+                }
+            }
+            for (int i = 0; i < N; ++i) {
+                y[i][r - r0]     = hsum256(acc0[i]);
+                y[i][r + 1 - r0] = hsum256(acc1[i]);
+            }
+        }
+    }
+    for (; r < r1; ++r) {
         const uint8_t * p = w + (size_t) r * rb;
         __m256 acc[N];
         for (int i = 0; i < N; ++i) { acc[i] = _mm256_setzero_ps(); }

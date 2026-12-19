@@ -6,6 +6,7 @@
 #include "nc_model.h"
 
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <string>
 #include <vector>
@@ -18,7 +19,9 @@ struct cuda_backend_options {
     int64_t             n_ctx     = 4096;
     int32_t             n_seq_max = 1;
     uint32_t            n_ubatch  = 512;
-    std::string         kv        = "f16";  // f16, q8, f32
+    std::string         kv        = "f16";  // auto, f16, q8, f32
+    std::string         kv_streaming = "auto";  // auto, on, off
+    int64_t             kv_resident  = 0;       // 0: auto, >0: resident VRAM ring rows per sparse layer
     uint64_t            vram_reserve = 512ull << 20;
     bool                mtp       = false;
     int64_t             expert_cache_mib = -1;  // -1: auto, 0: none in VRAM, >0: MiB cap across GPUs
@@ -30,5 +33,9 @@ struct cuda_backend_options {
 };
 
 std::unique_ptr<backend> make_cuda_backend(const model & m, const cuda_backend_options & opt);
+
+// Unit self-test: verifies GPU f16->q8 in-place conversion matches direct q8 write bit for bit.
+// Returns 0 on pass, >0 failure count on mismatch.
+int cuda_kv_convert_self_test(int device_id, std::ostream & out);
 
 }  // namespace nc

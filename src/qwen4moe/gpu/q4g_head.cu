@@ -21,6 +21,7 @@
 
 // the work-group sizes of the three launches (rule R4: the launchers launch exactly NT threads)
 constexpr int q4g_embed_nt      = 64;
+constexpr int q4g_embed_raw_nt  = 128;
 constexpr int q4g_mtp_in_nt     = 128;
 constexpr int q4g_draft_pick_nt    = 512;
 constexpr int q4g_draft_pick_p1_nt = 512;
@@ -32,6 +33,12 @@ constexpr int q4g_row_top_p2_nt    = 512;
 template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_embed_entry(const q4a_head a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_embed<NT, TYPE>(q4_item(), lds, a);
+}
+
+template <int NT, uint32_t TYPE>
+__global__ void Q4_LAUNCH_BOUNDS(NT)
+    q4k_embed_raw_entry(const uint8_t * raw, uint64_t row_bytes, int32_t T, int32_t n_embd, int32_t hc, float * res) {
+    q4k_embed_raw<NT, TYPE>(q4_item(), raw, row_bytes, T, n_embd, hc, res);
 }
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_mtp_in_entry(const q4a_head a) {
@@ -92,6 +99,33 @@ void q4g_embed(q4g_stream_t s, const q4a_head & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+bool q4g_embed_raw_supported(uint32_t type) {
+    int qk = 0, bytes = 0;
+    return q4d_block_of(type, qk, bytes) && type != q4::T_F32;
+}
+
+bool q4g_embed_raw(q4g_stream_t s, const uint8_t * raw, uint32_t type, uint64_t row_bytes, int32_t T, int32_t n_embd,
+                   int32_t hc, float * res) {
+    if (raw == nullptr || res == nullptr || T <= 0 || n_embd <= 0 || hc <= 0 || !q4g_embed_raw_supported(type)) {
+        return false;
+    }
+    void (*k)(const uint8_t *, uint64_t, int32_t, int32_t, int32_t, float *) = nullptr;
+    switch (type) {
+#define Q4_CASE(T)                                               \
+    case q4::T_##T:                                              \
+        k = &q4k_embed_raw_entry<q4g_embed_raw_nt, q4::T_##T>;   \
+        break;
+        Q4_WTYPES(Q4_CASE)
+#undef Q4_CASE
+        default:
+            return false;
+    }
+    Q4_LAUNCH(k, dim3((unsigned) T, 1u, 1u), dim3((unsigned) q4g_embed_raw_nt), 0, s, raw, row_bytes, T, n_embd, hc,
+              res);
+    Q4G_CHECK(Q4G(GetLastError)());
+    return true;
+}
+
 void q4g_mtp_in(q4g_stream_t s, const q4a_head & a) {
     q4a_check_mtp_in(a);
     const int T = a.seq.step->T;
@@ -143,8 +177,10 @@ void q4g_row_top(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n
 }
 
 void q4g_head_check() {
-#define Q4_CASE(T)                                                                                     \
-    q4g_check_kernel(&q4k_embed_entry<q4g_embed_nt, q4::T_##T>, q4g_embed_nt, "q4k_embed<" #T ">");
+#define Q4_CASE(T)                                                                                         \
+    q4g_check_kernel(&q4k_embed_entry<q4g_embed_nt, q4::T_##T>, q4g_embed_nt, "q4k_embed<" #T ">");        \
+    q4g_check_kernel(&q4k_embed_raw_entry<q4g_embed_raw_nt, q4::T_##T>, q4g_embed_raw_nt,                  \
+                     "q4k_embed_raw<" #T ">");
     Q4_WTYPES(Q4_CASE)
 #undef Q4_CASE
     q4g_check_kernel(&q4k_mtp_in_entry<q4g_mtp_in_nt>, q4g_mtp_in_nt, "q4k_mtp_in");

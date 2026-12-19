@@ -317,6 +317,12 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_test_uma_plan PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  if(EXISTS "${_nc_root}/tests/nemochonk/test_p2p_probe.cpp")
+    add_executable(nc_test_p2p_probe "${_nc_root}/tests/nemochonk/test_p2p_probe.cpp")
+    target_include_directories(nc_test_p2p_probe PRIVATE "${_nc_src}/gpu")
+    set_target_properties(nc_test_p2p_probe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(EXISTS "${_nc_root}/tests/nemochonk/test_robust.cpp")
     add_executable(nc_test_robust "${_nc_root}/tests/nemochonk/test_robust.cpp")
     target_link_libraries(nc_test_robust PRIVATE nc_core)
