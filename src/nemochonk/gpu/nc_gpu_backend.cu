@@ -21752,17 +21752,24 @@ class cuda_backend final : public backend {
                 kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) n_sp_di * kv_ram_layer_b;
             }
             const uint64_t act_b = d.ws.bytes + d.vram_stage;
+            uint64_t lent_b = 0;
+            for (const auto & r : lend_regions_) {
+                if (r.di != (int) di) { continue; }
+                for (const auto & sl : r.slots) {
+                    if (sl.layer >= 0) { lent_b += lend_slot_bytes_; ++slots; }
+                }
+            }
             char b[512];
             std::snprintf(
                 b, sizeof(b),
                 "VRAM dev=%d pci=%s integrated=%d total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu "
-                "drafter=%llu window=0 pool=%llu helper=%llu tail=0 borrow=0 vision=0 vision_own=0 prompt=0 "
+                "drafter=%llu window=0 pool=%llu helper=%llu tail=%llu borrow=0 vision=0 vision_own=0 prompt=0 "
                 "tp=0 tp_n=%d slots=%lld ctx=%lld layers=%d-%d",
                 d.runtime, pci, d.integrated ? 1 : 0, (unsigned long long) tot, (unsigned long long) fr,
                 (unsigned long long) d.vram_weights, (unsigned long long) kv_b, (unsigned long long) kv_ram_b,
                 (unsigned long long) act_b,
                 (unsigned long long) d.vram_drafter, (unsigned long long) d.vram_pool,
-                (unsigned long long) d.vram_helper, tp_ ? tp_n_ : 1, (long long) slots,
+                (unsigned long long) d.vram_helper, (unsigned long long) lent_b, tp_ ? tp_n_ : 1, (long long) slots,
                 (long long) report_ctx, la, lb);
             out.emplace_back(b);
         }
@@ -21786,11 +21793,13 @@ class cuda_backend final : public backend {
         if (id == (int32_t) seqs_.size()) { seqs_.emplace_back(); }
         seqs_[(size_t) id] = std::move(s);
         live_.push_back(id);
+        lend_attach(*seqs_[(size_t) id]);
         return id;
     }
     void seq_free(int32_t seq) override {
         need(seq);
         const SeqGpu * sp = seqs_[(size_t) seq].get();
+        lend_detach(sp);
         for (auto it = tp_graphs_.begin(); it != tp_graphs_.end(); ) {
             if (it->first.seq == sp) {
                 for (int d = 0; d < tp_n_; ++d) {
@@ -21920,12 +21929,14 @@ class cuda_backend final : public backend {
         if (mixed_helper_) {
             process_expert_hits_and_rebalance(0, /*force_boundary=*/true);
         }
+        lend_reset(s);
     }
     void seq_copy(int32_t src, int32_t dst) override {
         need(src); need(dst);
         const SeqGpu & a = *seqs_[(size_t) src];
         SeqGpu & b = *seqs_[(size_t) dst];
         if (&a == &b) { return; }
+        lend_reserve(b, a.len);
         b.len = a.len;
         b.kv_mode = a.kv_mode;
         for (size_t i = 0; i < a.gdp.size(); ++i) {
@@ -22018,6 +22029,7 @@ class cuda_backend final : public backend {
         if (opt.verify_window && (in.n < 2 || in.n > kVerifyWindow)) {
             throw error("append: invalid verify_window size");
         }
+        if (in.n > 0) { lend_reserve(st, len0 + in.n); }
         st.vw_active = false;
         append_result r;
         int64_t step = opt.chunk > 0 ? opt.chunk
@@ -32500,6 +32512,282 @@ class cuda_backend final : public backend {
                             cudaMemcpyHostToDevice));
             NCCK(cudaMemcpy(l.exp_tier_d, l.exp_tier.data(), (size_t) n_exp_, cudaMemcpyHostToDevice));
             exp_swaps_ += (uint64_t) swapped;
+        }
+    }
+
+    // ---- Lending the K/V cache's unused tail to RAM experts (MAYA_NC_KV_LEND=0 turns it off) ----
+    // Each sequence's K/V buffers are allocated for the whole context, but a conversation uses only the
+    // rows up to its length. The rest holds copies of the hottest RAM experts: the copy's pointer goes in
+    // the layer's expert table and its tier becomes 0, so the GPU computes it like a VRAM expert. The RAM
+    // copy stays where it is, so taking a slot back (when the context grows toward it) only puts the
+    // table and the tier back. A slot is used only above floor_off, which stays ahead of the rows written.
+    struct LendSlot {
+        size_t  off = 0;
+        int32_t layer = -1;  // -1: free
+        int32_t eid = -1;
+    };
+    struct LendRegion {
+        int        id = 0;
+        const SeqGpu * seq = nullptr;
+        int        di = 0;
+        uint8_t *  base = nullptr;
+        size_t     rb = 0;        // bytes per context row
+        size_t     floor_off = 0; // slots below this offset are not used
+        std::vector<LendSlot> slots;
+    };
+    std::vector<LendRegion> lend_regions_;
+    std::vector<int64_t>    lend_of_;  // [layer * n_exp + e] -> (region id << 24) | slot, or -1
+    int      lend_mode_ = -1;          // -1: not decided yet, 0: off, 1: on
+    int      lend_next_id_ = 0;
+    size_t   lend_slot_bytes_ = 0;
+    int64_t  lend_margin_rows_ = 8192;
+    uint64_t lend_count_ = 0;
+    uint64_t lend_copied_ = 0;
+    bool     lend_logged_ = false;
+
+    bool lend_layer_ok(const LayerGpu & l) const {
+        return l.ffn == ffn_kind::moe && l.ram_n_parts > 0 && !l.has_helper && l.up_table_d && l.dn_table_d &&
+               l.exp_tier_d && !l.exp_tier.empty() && !l.ram_slot_of.empty();
+    }
+
+    bool lend_on() {
+        if (lend_mode_ >= 0) { return lend_mode_ == 1; }
+        lend_mode_ = 0;
+        if (tp_ || mixed_helper_ || env_flag("MAYA_NC_KV_LEND") == 0) { return false; }
+        size_t sb = 0;
+        for (const auto & l : layers_) {
+            if (!lend_layer_ok(l)) { continue; }
+            const size_t s = ((l.up_stride + 255u) & ~size_t(255u)) + ((l.dn_stride + 255u) & ~size_t(255u));
+            sb = std::max(sb, s);
+        }
+        if (sb == 0) { return false; }
+        if (const char * m = std::getenv("MAYA_NC_KV_LEND_MARGIN")) {
+            const long long v = std::atoll(m);
+            if (v >= 0) { lend_margin_rows_ = (int64_t) v; }
+        }
+        lend_slot_bytes_ = sb;
+        lend_of_.assign((size_t) layers_.size() * (size_t) n_exp_, -1);
+        lend_mode_ = 1;
+        return true;
+    }
+
+    void lend_sync_all() {
+        for (const auto & d : devs_) {
+            cudaSetDevice(d.runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+    }
+
+    void lend_upload_layer(LayerGpu & l) {
+        cudaSetDevice(devs_[(size_t) l.di].runtime);
+        const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+        NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.up_table_d), l.up_ptrs_h.data(), tbytes,
+                        cudaMemcpyHostToDevice));
+        NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.dn_table_d), l.dn_ptrs_h.data(), tbytes,
+                        cudaMemcpyHostToDevice));
+        NCCK(cudaMemcpy(l.exp_tier_d, l.exp_tier.data(), (size_t) n_exp_, cudaMemcpyHostToDevice));
+    }
+
+    // Puts expert (il, e) back on its RAM copy. The caller has synced the devices and uploads the table.
+    void lend_drop(LendSlot & s, std::vector<uint8_t> & dirty) {
+        if (s.layer < 0) { return; }
+        LayerGpu & l = layers_[(size_t) s.layer];
+        const size_t e = (size_t) s.eid;
+        l.up_ptrs_h[e] = nullptr;
+        l.dn_ptrs_h[e] = nullptr;
+        l.exp_tier[e] = 1u;
+        lend_of_[(size_t) s.layer * (size_t) n_exp_ + e] = -1;
+        dirty[(size_t) s.layer] = 1;
+        s.layer = -1;
+        s.eid = -1;
+        --lend_count_;
+    }
+
+    void lend_attach(SeqGpu & s) {
+        if (!lend_on()) { return; }
+        const size_t S = lend_slot_bytes_;
+        const size_t rbs[3] = {kv_row_bytes(kv_mode_, D_), kv_row_bytes(kv_mode_, Vd_), kv_row_bytes(kv_mode_, Id_)};
+        for (const auto & kv : s.kv) {
+            uint8_t * bufs[3] = {kv.k, kv.v, kv.idx_k};
+            for (int b = 0; b < 3; ++b) {
+                if (!bufs[b] || rbs[b] == 0) { continue; }
+                LendRegion r;
+                r.id = ++lend_next_id_;
+                r.seq = &s;
+                r.di = kv.di;
+                r.base = bufs[b];
+                r.rb = rbs[b];
+                r.floor_off = (size_t) std::min<int64_t>(s.len + lend_margin_rows_, n_ctx_) * r.rb;
+                const size_t size = ((size_t) n_ctx_ * r.rb) & ~size_t(255u);
+                for (size_t top = size; top >= S && top - S >= r.floor_off; top -= S) {
+                    LendSlot sl;
+                    sl.off = top - S;
+                    r.slots.push_back(sl);
+                }
+                if (!r.slots.empty()) { lend_regions_.push_back(std::move(r)); }
+            }
+        }
+        lend_fill();
+    }
+
+    void lend_detach(const SeqGpu * s) {
+        if (lend_mode_ != 1) { return; }
+        bool any = false;
+        for (const auto & r : lend_regions_) {
+            if (r.seq == s) { any = true; break; }
+        }
+        if (!any) { return; }
+        lend_sync_all();
+        std::vector<uint8_t> dirty(layers_.size(), 0);
+        for (auto & r : lend_regions_) {
+            if (r.seq != s) { continue; }
+            for (auto & sl : r.slots) { lend_drop(sl, dirty); }
+        }
+        lend_regions_.erase(std::remove_if(lend_regions_.begin(), lend_regions_.end(),
+                                           [&](const LendRegion & r) { return r.seq == s; }),
+                            lend_regions_.end());
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            if (dirty[il]) { lend_upload_layer(layers_[il]); }
+        }
+    }
+
+    // The sequence is about to hold need_len rows: frees the slots the rows would reach.
+    void lend_reserve(const SeqGpu & s, int64_t need_len) {
+        if (lend_mode_ != 1 || lend_regions_.empty()) { return; }
+        bool synced = false;
+        std::vector<uint8_t> dirty;
+        for (auto & r : lend_regions_) {
+            if (r.seq != &s || (size_t) need_len * r.rb <= r.floor_off) { continue; }
+            r.floor_off = (size_t) std::min<int64_t>(need_len + lend_margin_rows_, n_ctx_) * r.rb;
+            for (auto & sl : r.slots) {
+                if (sl.off >= r.floor_off || sl.layer < 0) { continue; }
+                if (!synced) {
+                    lend_sync_all();
+                    dirty.assign(layers_.size(), 0);
+                    synced = true;
+                }
+                lend_drop(sl, dirty);
+            }
+        }
+        for (size_t il = 0; il < dirty.size(); ++il) {
+            if (dirty[il]) { lend_upload_layer(layers_[il]); }
+        }
+    }
+
+    // The sequence is empty again: all its slots can be used, then the lent set is brought up to date.
+    void lend_reset(const SeqGpu & s) {
+        if (lend_mode_ != 1) { return; }
+        for (auto & r : lend_regions_) {
+            if (r.seq == &s) { r.floor_off = (size_t) std::min<int64_t>(lend_margin_rows_, n_ctx_) * r.rb; }
+        }
+        lend_fill();
+    }
+
+    // Gives the usable slots to the RAM experts with the most hits (profile + this run), keeping the
+    // experts already lent on a tie, and copies only the experts that change.
+    void lend_fill() {
+        if (lend_mode_ != 1 || lend_regions_.empty()) { return; }
+        struct Cand { uint64_t score; int32_t il; int32_t e; bool lent; };
+        std::vector<Cand> cands;
+        const size_t ne = n_exp_;
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const LayerGpu & l = layers_[il];
+            if (!lend_layer_ok(l)) { continue; }
+            const bool has_prof = il < loaded_profile_hits_.size() && loaded_profile_hits_[il].size() == ne;
+            const size_t cb = (size_t) l.layer_idx * ne;
+            for (size_t e = 0; e < ne; ++e) {
+                const bool lent = lend_of_[il * ne + e] >= 0;
+                if (!lent && !(l.exp_tier[e] == 1u && l.ram_slot_of[e] >= 0)) { continue; }
+                uint64_t sc = has_prof ? loaded_profile_hits_[il][e] : 0;
+                if (cb + e < exp_counts_.size()) { sc += exp_counts_[cb + e]; }
+                cands.push_back({sc, (int32_t) il, (int32_t) e, lent});
+            }
+        }
+        size_t usable = 0;
+        for (const auto & r : lend_regions_) {
+            for (const auto & sl : r.slots) {
+                if (sl.off >= r.floor_off) { ++usable; }
+            }
+        }
+        const size_t n_want = std::min(usable, cands.size());
+        std::stable_sort(cands.begin(), cands.end(), [](const Cand & a, const Cand & b) {
+            if (a.score != b.score) { return a.score > b.score; }
+            return a.lent && !b.lent;
+        });
+        std::vector<uint8_t> want(layers_.size() * ne, 0);
+        size_t n_new = 0;
+        for (size_t i = 0; i < n_want; ++i) {
+            want[(size_t) cands[i].il * ne + (size_t) cands[i].e] = 1;
+            if (!cands[i].lent) { ++n_new; }
+        }
+        bool any_drop = false;
+        for (const auto & r : lend_regions_) {
+            for (const auto & sl : r.slots) {
+                if (sl.layer >= 0 && !want[(size_t) sl.layer * ne + (size_t) sl.eid]) { any_drop = true; }
+            }
+        }
+        if (n_new == 0 && !any_drop) { return; }
+        lend_sync_all();
+        std::vector<uint8_t> dirty(layers_.size(), 0);
+        for (auto & r : lend_regions_) {
+            for (auto & sl : r.slots) {
+                if (sl.layer >= 0 && !want[(size_t) sl.layer * ne + (size_t) sl.eid]) { lend_drop(sl, dirty); }
+            }
+        }
+        size_t ri = 0, si = 0;
+        auto next_free = [&]() -> std::pair<LendRegion *, size_t> {
+            for (; ri < lend_regions_.size(); ++ri, si = 0) {
+                LendRegion & r = lend_regions_[ri];
+                for (; si < r.slots.size(); ++si) {
+                    if (r.slots[si].layer < 0 && r.slots[si].off >= r.floor_off) { return {&r, si++}; }
+                }
+            }
+            return {nullptr, 0};
+        };
+        std::vector<uint8_t> tmp;
+        for (size_t i = 0; i < n_want; ++i) {
+            const Cand & c = cands[i];
+            if (c.lent) { continue; }
+            LayerGpu & l = layers_[(size_t) c.il];
+            auto fs = next_free();
+            LendRegion * r = fs.first;
+            if (!r || r->di != l.di) { break; }
+            LendSlot & sl = r->slots[fs.second];
+            const size_t rslot = (size_t) l.ram_slot_of[(size_t) c.e];
+            uint8_t * up_d = r->base + sl.off;
+            uint8_t * dn_d = up_d + ((l.up_stride + 255u) & ~size_t(255u));
+            cudaSetDevice(devs_[(size_t) l.di].runtime);
+            const int nh = l.ram_n_parts;
+            if (nh == 1) {
+                NCCK(cudaMemcpy(up_d, l.up_ram_parts[0] + rslot * l.up_part_stride, l.up_stride, cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(dn_d, l.dn_ram_parts[0] + rslot * l.dn_part_stride, l.dn_stride, cudaMemcpyHostToDevice));
+            } else {
+                // NUMA split: each node holds one contiguous piece of every expert
+                for (int X = 0; X < nh; ++X) {
+                    NCCK(cudaMemcpy(up_d + (size_t) X * l.up_part_stride, l.up_ram_parts[X] + rslot * l.up_part_stride,
+                                    l.up_part_stride, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(dn_d + (size_t) X * l.dn_part_stride, l.dn_ram_parts[X] + rslot * l.dn_part_stride,
+                                    l.dn_part_stride, cudaMemcpyHostToDevice));
+                }
+            }
+            sl.layer = c.il;
+            sl.eid = c.e;
+            l.up_ptrs_h[(size_t) c.e] = up_d;
+            l.dn_ptrs_h[(size_t) c.e] = dn_d;
+            l.exp_tier[(size_t) c.e] = 0u;
+            lend_of_[(size_t) c.il * ne + (size_t) c.e] = ((int64_t) r->id << 24) | (int64_t) fs.second;
+            dirty[(size_t) c.il] = 1;
+            ++lend_count_;
+            ++lend_copied_;
+        }
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            if (dirty[il]) { lend_upload_layer(layers_[il]); }
+        }
+        if (!lend_logged_ && lend_count_ > 0) {
+            lend_logged_ = true;
+            std::fprintf(stderr, "maya-nemochonk: %llu RAM experts lent to idle VRAM (%.2f GiB)\n",
+                         (unsigned long long) lend_count_,
+                         (double) (lend_count_ * lend_slot_bytes_) / (double) (1u << 30));
         }
     }
 
