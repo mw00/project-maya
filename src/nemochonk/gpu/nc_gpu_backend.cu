@@ -133,6 +133,11 @@ using nc::pdl_launch;
             std::string _msg = std::string(#call " failed: ") + cudaGetErrorString(_e);              \
             if (_e == cudaErrorMemoryAllocation) {                                                   \
                 _msg += " (out of GPU memory; try a smaller --max-context, --kv q8, or --reserve-gb)"; \
+                size_t _mf = 0, _mt = 0;                                                             \
+                if (cudaMemGetInfo(&_mf, &_mt) == cudaSuccess) {                                     \
+                    _msg += " [the device has " + std::to_string(_mf >> 20) + " MiB free of " +      \
+                            std::to_string(_mt >> 20) + "]";                                         \
+                }                                                                                    \
             }                                                                                        \
             throw nc::error(_msg);                                                                   \
         }                                                                                            \
@@ -20396,6 +20401,12 @@ class cuda_backend final : public backend {
         }
 #endif
         // Workspace + verify-window + CUDA allocator margin per device
+        // (MAYA_NC_WS_MARGIN_MIB adds to it on every GPU: for models whose workspace outgrows the fixed margins)
+        const uint64_t ws_margin_extra = [] {
+            const char * v = std::getenv("MAYA_NC_WS_MARGIN_MIB");
+            const long long n = v ? std::atoll(v) : 0;
+            return (n > 0 && n <= 16384) ? ((uint64_t) n << 20) : 0ull;
+        }();
         const uint64_t vw_max_bytes = (uint64_t) kVerifyWindow *
                                       ((uint64_t) 32 * (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float));
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
@@ -20409,16 +20420,16 @@ class cuda_backend final : public backend {
         const uint64_t volta_ws_extra = 0;
 #endif
 #if defined(MAYA_USE_SYCL)
-        const uint64_t ws_margin_0 = (E_ >= 2048 ? (768ull << 20) : (256ull << 20)) + vw_max_bytes;
+        const uint64_t ws_margin_0 = (E_ >= 2048 ? (768ull << 20) : (256ull << 20)) + vw_max_bytes + ws_margin_extra;
 #elif defined(MAYA_USE_HIP)
-        const uint64_t ws_margin_0 = (256ull << 20) + vw_max_bytes + volta_ws_extra;
+        const uint64_t ws_margin_0 = (256ull << 20) + vw_max_bytes + volta_ws_extra + ws_margin_extra;
 #else
         const uint64_t long_ctx_ws_extra = (n_ctx_ > 262144) ? (128ull << 20) : 0ull;
         const uint64_t ws_margin_0 = ((devs_[0].free_bytes > (10ull << 30)) ? (384ull << 20) : (256ull << 20)) +
-                                     vw_max_bytes + volta_ws_extra + long_ctx_ws_extra;
+                                     vw_max_bytes + volta_ws_extra + long_ctx_ws_extra + ws_margin_extra;
 #endif
-        const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes;
-        const uint64_t helper_ws_margin = (256ull << 20);
+        const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes + ws_margin_extra;
+        const uint64_t helper_ws_margin = (256ull << 20) + ws_margin_extra;
         uint64_t gpu0_fixed = global_bytes + ws_margin_0 + (mtp_ ? mtp_mand_bytes + kv_state_bytes : 0);
         uint64_t total_mand_est = 0;
         uint64_t total_full_est = mtp_ ? mtp_exp_bytes : 0;
@@ -23793,6 +23804,26 @@ class cuda_backend final : public backend {
             return true;
         };
         uint64_t idx_score_budget = idx_budget_lo;
+        if (mixed_helper_) {
+            // The lead + helper plan fixed the batch from an estimate before any weight went up. Check it against
+            // what the discrete GPUs really have left, and halve it until their workspaces fit.
+            const int bm_planned = batch_max_;
+            auto leads_fit = [&](int bm) -> bool {
+                for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
+                    if (devs_[di_idx].integrated) { continue; }
+                    if (ws_bytes_for_dev(di_idx, bm, idx_score_budget) > dev_avail[di_idx]) { return false; }
+                }
+                return true;
+            };
+            while (batch_max_ > 16 && !leads_fit(batch_max_)) { batch_max_ /= 2; }
+            for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
+                if (devs_[di_idx].integrated) { continue; }
+                std::fprintf(stderr, "maya-nemochonk: GPU%zu: %llu MiB left for a workspace of %llu MiB (batch %d%s)\n",
+                             di_idx, (unsigned long long) (dev_avail[di_idx] >> 20),
+                             (unsigned long long) (ws_bytes_for_dev(di_idx, batch_max_, idx_score_budget) >> 20),
+                             batch_max_, batch_max_ != bm_planned ? ", reduced to fit" : "");
+            }
+        }
         if (!mixed_helper_) {
 #if defined(MAYA_USE_HIP)
             if (pre_hip_batch_max > kBatchMax && !tp_ && !use_vram_stage_) {
