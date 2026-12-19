@@ -2845,6 +2845,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 
     void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override {
         pf_span pf(*this, l, PF_ATTN_PREP, a.seq.T_cap > 8);
+        if (q4k_packed(a.kv)) {
+            q4g_attn_prep(st(l), a);
+            return;
+        }
 #if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && gpu_caps(l.dev).warp == 32 &&
             q4g_attn_prep_fast_supported(a)) {
@@ -2902,6 +2906,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void attn(const q4_launch & l, const q4a_attn & a) override {
         pf_span pf(*this, l, PF_ATTN, a.seq.T_cap > 8);
+        if (q4k_packed(a.kv)) {
+            q4g_attn(st(l), a);
+            return;
+        }
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_attn_fast_supported(a)) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
             if (q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_p4_attn_dec(st(l), a)) {
