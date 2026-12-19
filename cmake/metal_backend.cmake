@@ -6,6 +6,7 @@
 #   -DMAYA_GGML_DIR=<llama.cpp>       a checkout at the pinned commit (default: fetched)
 #   -DMAYA_METAL_TESTS=OFF            leave out the parity tests (the setup does)
 #   -DMAYA_METAL_PORTABLE=ON          no -mcpu=native (a build for other Macs)
+#   -DMAYA_METAL_KERNEL_BENCH=ON      also build metal-kernel-bench (a microbench of ggml-metal's matrix kernels)
 if(NOT APPLE)
   message(FATAL_ERROR "MAYA_ENABLE_METAL builds for macOS on Apple Silicon")
 endif()
@@ -13,6 +14,7 @@ enable_language(C OBJC)
 
 option(MAYA_METAL_TESTS "Build maya-metal's parity tests" ON)
 option(MAYA_METAL_PORTABLE "Build maya-metal for any Apple Silicon Mac" OFF)
+option(MAYA_METAL_KERNEL_BENCH "Build metal-kernel-bench, a microbench of ggml-metal's matrix kernels" OFF)
 set(MAYA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: fetch the pinned commit)")
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -119,6 +121,13 @@ target_link_libraries(maya-metal PRIVATE maya_metal)
 
 add_executable(maya-metal-mm3 src/metal/mm3_main.cpp)
 target_link_libraries(maya-metal-mm3 PRIVATE maya_metal)
+
+# ggml-metal's matrix kernels one at a time at the model's shapes (a measuring tool, not a test: no model file, about
+# 1 GB of synthetic weights; it needs the GPU).  Off by default: -DMAYA_METAL_KERNEL_BENCH=ON builds it.
+if(MAYA_METAL_KERNEL_BENCH)
+  add_executable(metal-kernel-bench src/metal/metal_kernel_bench.cpp)
+  target_link_libraries(metal-kernel-bench PRIVATE ggml ggml-base ggml-cpu ggml-metal)
+endif()
 
 if(MAYA_METAL_TESTS)
   enable_testing()
