@@ -218,7 +218,19 @@ uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::
     if (di.integrated) {  // the device's memory is the host's: leave the system max(8 GiB, 8 % of RAM), and the
                           // reserve the user asked for
         const uint64_t keep = std::max<uint64_t>(8 * k_gib, mi.ram_total / 100 * 8);
-        u = std::min<uint64_t>(sub0(di.mem_free, vram_reserve), sub0(q4::os::usable_ram(mi), keep));
+        if (di.mem_total > mi.ram_total) {
+            // The device is shown more memory than the OS counts as RAM: one pool, reported twice. Windows on
+            // a unified-memory chip does exactly this - the RTX Spark N1X presents 110 GiB to CUDA and 30 GiB
+            // to the OS - so the host's figure is a slice of the device's bytes and must not cap the plan.
+            // q4g_ctx.cu's q4g_integrated_free applies the same rule (rt_total > ram_total: the device's own
+            // free figure, un-capped) and tests/qwen4moe/gpu/test_ctx.cpp asserts it: "31 GiB of RAM must not
+            // cap the carve-out". Capping here anyway made the plan depend on however much RAM happened to be
+            // free at the second of launch: one start kept 10134 of 10240 experts in VRAM, the next put all
+            // 10240 on the drive. Leave the system its margin beside the device's free memory instead.
+            u = sub0(di.mem_free, std::max(vram_reserve, keep));
+        } else {
+            u = std::min<uint64_t>(sub0(di.mem_free, vram_reserve), sub0(q4::os::usable_ram(mi), keep));
+        }
     } else {
         u = sub0(di.mem_free, vram_reserve);
     }
@@ -514,9 +526,12 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
                                                 (slots % 100) * (uint64_t) k.experts_vram_pct / 100);
     }
     s.pin_budget = pin_left(dev_other + std::min(budget, w_all));
+    const bool one_pool = di.integrated && di.mem_total > mi.ram_total;
     s.notes.push_back(std::string("device memory for the backend: ") + mib(s.usable) +
-                      (di.integrated ? " (integrated: min(GPU free - reserve, MemAvailable - max(8 GiB, 8 % of RAM)))"
-                                     : " (free less the reserve)") +
+                      (!di.integrated         ? " (free less the reserve)"
+                       : one_pool             ? " (integrated, one pool: GPU free less max(reserve, max(8 GiB, 8 % of RAM)); "
+                                                "the OS counts " + mib(mi.ram_total) + " of the same memory as RAM)"
+                                              : " (integrated: min(GPU free - reserve, MemAvailable - max(8 GiB, 8 % of RAM)))") +
                       (k.vram_cap > 0 ? ", capped by MAYA_Q4_GPU_VRAM_MIB" : ""));
     if (s.kv_vram_pages > 0 && s.kv_ram_pages > 0) {
         s.notes.push_back("KV pages hybrid: " + std::to_string(s.kv_vram_pages) + " in VRAM (" + mib(kv_vram_bytes) +
