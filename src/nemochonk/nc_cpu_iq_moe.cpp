@@ -1804,7 +1804,7 @@ NC_Z512_ATTR
 void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, int r1,
                   const uint8_t * const * acts, int c, float * const * ys, bool check_nz) {
     const int nb = k >> 8;
-    const IqQ8K * yp[4];
+    const IqQ8K * yp[8];
     for (int i = 0; i < c; ++i) { yp[i] = reinterpret_cast<const IqQ8K *>(acts[i]); }
     auto go = [&](auto fn_nz, auto fn_all) {
         if (check_nz) { fn_nz(); } else { fn_all(); }
@@ -1815,72 +1815,120 @@ void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, in
                 case 1: rows_iq3s_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq3s_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq3s_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq3s_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq3s_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq3s_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq3s_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq3s_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq3s_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq3s_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq3s_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq3s_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq3s_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq3s_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq3s_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq3s_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq3s_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq3s_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ3_XXS:
             go([&]{ switch (c) {
                 case 1: rows_iq3xxs_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq3xxs_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq3xxs_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq3xxs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq3xxs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq3xxs_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq3xxs_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq3xxs_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq3xxs_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq3xxs_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq3xxs_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq3xxs_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq3xxs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq3xxs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq3xxs_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq3xxs_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq3xxs_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq3xxs_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ2_S:
             go([&]{ switch (c) {
                 case 1: rows_iq2s_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2s_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2s_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2s_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq2s_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2s_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2s_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2s_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2s_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq2s_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2s_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2s_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2s_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq2s_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2s_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2s_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2s_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2s_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ2_XS:
             go([&]{ switch (c) {
                 case 1: rows_iq2xs_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2xs_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2xs_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2xs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq2xs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2xs_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2xs_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2xs_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2xs_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq2xs_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2xs_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2xs_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2xs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq2xs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2xs_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2xs_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2xs_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2xs_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ2_XXS:
             go([&]{ switch (c) {
                 case 1: rows_iq2xxs_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2xxs_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2xxs_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2xxs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq2xxs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2xxs_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2xxs_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2xxs_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2xxs_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq2xxs_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2xxs_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2xxs_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2xxs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq2xxs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2xxs_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2xxs_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2xxs_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2xxs_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ4_XS:
             go([&]{ switch (c) {
                 case 1: rows_iq4xs_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq4xs_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq4xs_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq4xs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq4xs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq4xs_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq4xs_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq4xs_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq4xs_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq4xs_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq4xs_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq4xs_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq4xs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq4xs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq4xs_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq4xs_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq4xs_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq4xs_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         default:
             rows_q8k_scalar(type, w, rb, k, r0, r1, acts, c, ys, check_nz);
@@ -2057,7 +2105,7 @@ IqCpuOps resolve_iq_ops() {
     const IqCpuOps ops_z512 = {
         "AVX-512-VBMI+VNNI", avx2::quant_q8k, avx2::quant_q80,
         avx512z::dispatch_q8k, rows_q80_scalar,
-        avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 8,
     };
 #endif
 
@@ -2252,9 +2300,9 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
             const int nr = r1 - r0;
             for (int c0 = p0; c0 < p1; c0 += c_step) {
                 const int c = std::min(c_step, p1 - c0);
-                const uint8_t * ap[4];
-                alignas(64) float ybuf[4][256];
-                float * yp[4];
+                const uint8_t * ap[8];
+                alignas(64) float ybuf[8][256];
+                float * yp[8];
                 for (int i = 0; i < c; ++i) {
                     ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
                     yp[i] = ybuf[i];
@@ -2284,8 +2332,8 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
             }
             for (int c0 = p0; c0 < p1; c0 += c_step) {
                 const int c = std::min(c_step, p1 - c0);
-                const uint8_t * ap[4];
-                float * yp[4];
+                const uint8_t * ap[8];
+                float * yp[8];
                 for (int i = 0; i < c; ++i) {
                     ap[i] = hq + (size_t) (c0 + i) * h_ab;
                     yp[i] = slot_out + (size_t) (c0 + i) * (size_t) L + (size_t) r0;
@@ -2351,9 +2399,9 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                     if (p0 >= p1 || !W) { continue; }
                     for (int c0 = p0; c0 < p1; c0 += c_step) {
                         const int c = std::min(c_step, p1 - c0);
-                        const uint8_t * ap[4];
-                        alignas(64) float ybuf[4][256];
-                        float * yp[4];
+                        const uint8_t * ap[8];
+                        alignas(64) float ybuf[8][256];
+                        float * yp[8];
                         for (int i = 0; i < c; ++i) {
                             ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
                             yp[i] = ybuf[i];
@@ -2380,7 +2428,7 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         std::function<void(int64_t, int64_t)> dn_fns[kMaxNumaPools];
         for (int X = 0; X < nh; ++X) {
             dn_fns[X] = [&, X](int64_t j0, int64_t j1) {
-                alignas(64) uint8_t abuf[4 * 6144];
+                alignas(64) uint8_t abuf[8 * 6144];
                 for (int64_t j = j0; j < j1; ++j) {
                     const int u  = ord[(int) (j / DB)];
                     const int b  = (int) (j % DB);
@@ -2400,8 +2448,8 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                     }
                     for (int c0 = p0; c0 < p1; c0 += c_step) {
                         const int c = std::min(c_step, p1 - c0);
-                        const uint8_t * ap[4];
-                        float * yp[4];
+                        const uint8_t * ap[8];
+                        float * yp[8];
                         for (int i = 0; i < c; ++i) {
                             const uint8_t * src = hq + (size_t) (c0 + i) * h_ab;
                             if (do_act_copy) {

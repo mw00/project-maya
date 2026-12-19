@@ -4929,6 +4929,36 @@ __global__ void embed_f32_rows_kernel(const float * __restrict__ rows, float * _
     }
 }
 
+__global__ void embed_q8_0_rows_kernel(const uint8_t * __restrict__ rows, uint64_t rb, float * __restrict__ streams,
+                                       int n_in, int n_streams) {
+    const int t = (int) blockIdx.y;
+    const int nb = n_in >> 5;
+    const uint8_t * row = rows + (size_t) t * rb;
+    float *         dst = streams + (size_t) t * (size_t) n_streams * (size_t) n_in;
+    for (int b = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; b < nb;
+         b += (int) gridDim.x * (int) blockDim.x) {
+        const uint8_t * blk = row + (size_t) b * 34u;
+        const float     d   = nc_load_f16(blk);
+        const int8_t *  q   = reinterpret_cast<const int8_t *>(blk + 2);
+        for (int j = 0; j < 32; ++j) {
+            const float val = d * (float) q[j];
+            for (int s = 0; s < n_streams; ++s) { dst[(size_t) s * (size_t) n_in + (size_t) b * 32u + (size_t) j] = val; }
+        }
+    }
+}
+
+__global__ void embed_bf16_rows_kernel(const uint16_t * __restrict__ rows, uint64_t rb, float * __restrict__ streams,
+                                       int n_in, int n_streams) {
+    const int t = (int) blockIdx.y;
+    const uint16_t * row = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(rows) + (size_t) t * rb);
+    float *          dst = streams + (size_t) t * (size_t) n_streams * (size_t) n_in;
+    for (int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; i < n_in;
+         i += (int) gridDim.x * (int) blockDim.x) {
+        const float val = nc_load_bf16(row[i]);
+        for (int s = 0; s < n_streams; ++s) { dst[(size_t) s * (size_t) n_in + (size_t) i] = val; }
+    }
+}
+
 __global__ void embed_row_q8_0_kernel(const uint8_t * __restrict__ row, float * __restrict__ dst, int n_in) {
     const int nb = n_in >> 5;
     for (int b = blockIdx.x * blockDim.x + threadIdx.x; b < nb; b += gridDim.x * blockDim.x) {
@@ -19008,9 +19038,10 @@ class cuda_backend final : public backend {
                                 const int phys_cores = nc::physical_core_count();
                                 const int logical_cpus = (int) std::thread::hardware_concurrency();
                                 int default_nt = phys_cores;
-                                if (layer_iq && nh == 1 && phys_cores > 0 && phys_cores <= 8 &&
-                                    logical_cpus >= phys_cores * 2) {
-                                    default_nt = std::max(phys_cores, logical_cpus - 2);
+                                if (nh == 1 && phys_cores > 0 && logical_cpus >= phys_cores * 2) {
+                                    // Use 1.5x physical cores on symmetric SMT CPUs (leaving >=25% logical headroom
+                                    // for OS, GPU driver, and PCIe staging to prevent spin-wait preemption).
+                                    default_nt = std::min(logical_cpus - 2, phys_cores + std::max(1, phys_cores / 2));
                                 }
                                 const int req_nt = opt.n_threads > 0 ? opt.n_threads : default_nt;
                                 const uint64_t numa_l_align = layer_iq ? 64u : 32u;
@@ -20990,6 +21021,12 @@ class cuda_backend final : public backend {
                 const size_t rb = (size_t) row_bytes(m.token_embd->type, m.token_embd->ne[0]);
                 w.embd_row_cap = (size_t) batch_max_ * rb;
                 NCCK(cudaMalloc(&w.embd_row_d, w.embd_row_cap ? w.embd_row_cap : 1u));
+                if (w.embd_row_cap > 0 && cudaHostAlloc(&h_embd_gather_, w.embd_row_cap, cudaHostAllocDefault) == cudaSuccess) {
+                    host_pinned_allocs_.push_back(h_embd_gather_);
+                } else {
+                    (void) cudaGetLastError();
+                    h_embd_gather_ = nullptr;
+                }
             }
 #if defined(MAYA_USE_SYCL)
             if (cublasCreate(&w.blas) != CUBLAS_STATUS_SUCCESS) {
@@ -21798,18 +21835,21 @@ class cuda_backend final : public backend {
                                         }
                                     };
                                     if (warmup) { run_once(); }
-                                    double rep_us[3] = {0.0, 0.0, 0.0};
-                                    for (int r = 0; r < 3; ++r) {
+                                    double rep_us[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+                                    for (int r = 0; r < 5; ++r) {
                                         const auto t0 = std::chrono::steady_clock::now();
                                         run_once();
                                         rep_us[r] = (double) std::chrono::duration_cast<std::chrono::microseconds>(
                                                         std::chrono::steady_clock::now() - t0).count();
                                     }
-                                    return median3(rep_us[0], rep_us[1], rep_us[2]);
+                                    std::sort(rep_us, rep_us + 5);
+                                    return rep_us[0];
                                 };
-                                const int m_lo = 4, m_hi = 16;
+                                // Warm and measure m_hi first so scratch buffers are faulted in before m_lo,
+                                // and align both densities to 8-token SIMD batch size.
+                                const int m_lo = 8, m_hi = 24;
+                                const double t_hi_us = bench_cpu_density(m_hi, /*warmup=*/true);
                                 const double t_lo_us = bench_cpu_density(m_lo, /*warmup=*/true);
-                                const double t_hi_us = bench_cpu_density(m_hi, /*warmup=*/false);
                                 nc::fit_prefill_cpu_cost(n_probe_u, n_probe_u * m_lo, t_lo_us,
                                                          n_probe_u * m_hi, t_hi_us, ce, cp);
                             }
@@ -24165,6 +24205,7 @@ class cuda_backend final : public backend {
     int32_t * h_vram_off_ = nullptr;
     int32_t * h_vram_pairs_ = nullptr;
     int32_t * h_vram_meta_ = nullptr;
+    uint8_t * h_embd_gather_ = nullptr;
     uint8_t * h_stage_up_[DevCtx::kStageMaxBanks] = {};
     uint8_t * h_stage_dn_[DevCtx::kStageMaxBanks] = {};
     int32_t * h_stage_meta_[DevCtx::kStageMaxBanks] = {};
@@ -30100,6 +30141,24 @@ class cuda_backend final : public backend {
             } else {
                 throw error("cuda backend: mtp_token_embd type is not supported");
             }
+        } else if (T > 1 && mtp_token_embd_on_host_ && h_embd_gather_ != nullptr &&
+                   (size_t) T * mtp_token_embd_.rb <= w.embd_row_cap &&
+                   (mtp_token_embd_.type == T_Q8_0 || mtp_token_embd_.type == T_BF16 || mtp_token_embd_.type == T_F32)) {
+            const size_t rb = mtp_token_embd_.rb;
+            for (int t = 0; t < T; ++t) {
+                std::memcpy(h_embd_gather_ + (size_t) t * rb, m_.token_embd->data + (size_t) tokens[t] * rb, rb);
+            }
+            NCCK(cudaMemcpyAsync(w.embd_row_d, h_embd_gather_, (size_t) T * rb, cudaMemcpyHostToDevice, st0));
+            if (mtp_token_embd_.type == T_Q8_0) {
+                embed_q8_0_rows_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    w.embd_row_d, rb, w.x, (int) E_, 1);
+            } else if (mtp_token_embd_.type == T_BF16) {
+                embed_bf16_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    reinterpret_cast<const uint16_t *>(w.embd_row_d), rb, w.x, (int) E_, 1);
+            } else {
+                embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                    reinterpret_cast<const float *>(w.embd_row_d), w.x, (int) E_, 1);
+            }
         } else {
             for (int t = 0; t < T; ++t) {
                 const uint8_t * row_d = nullptr;
@@ -32942,6 +33001,24 @@ class cuda_backend final : public backend {
                             d.ws.streams, (int) E_, (int) S_);
                     } else {
                         throw error("cuda backend: token_embd type is not supported");
+                    }
+                } else if (token_embd_on_host_ && T > 1 && h_embd_gather_ != nullptr &&
+                           (size_t) T * token_embd_.rb <= d.ws.embd_row_cap &&
+                           (token_embd_.type == T_Q8_0 || token_embd_.type == T_BF16 || token_embd_.type == T_F32)) {
+                    const size_t rb = token_embd_.rb;
+                    for (int t = 0; t < T; ++t) {
+                        std::memcpy(h_embd_gather_ + (size_t) t * rb, m_.token_embd->data + (size_t) tokens[t] * rb, rb);
+                    }
+                    NCCK(cudaMemcpyAsync(d.ws.embd_row_d, h_embd_gather_, (size_t) T * rb, cudaMemcpyHostToDevice, st0));
+                    if (token_embd_.type == T_Q8_0) {
+                        embed_q8_0_rows_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                            d.ws.embd_row_d, rb, d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_BF16) {
+                        embed_bf16_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                            reinterpret_cast<const uint16_t *>(d.ws.embd_row_d), rb, d.ws.streams, (int) E_, (int) S_);
+                    } else {
+                        embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
+                            reinterpret_cast<const float *>(d.ws.embd_row_d), d.ws.streams, (int) E_, (int) S_);
                     }
                 } else {
                     for (int t = 0; t < T; ++t) {
