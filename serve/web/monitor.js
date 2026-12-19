@@ -88,12 +88,11 @@ function Throughput({m}) {
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s_mean);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
   const spec = speculationView(m);
-  // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
-  // it; from 32 tokens on: a few tokens' speed says little)
-  const peak = m.totals && m.totals.peak_decode;
-  const when = peak ? new Date(peak.time * 1000) : null;
-  const at = when ? when.toLocaleString([], new Date().toDateString() === when.toDateString()
-    ? {hour: "2-digit", minute: "2-digit"} : {weekday: "short", hour: "2-digit", minute: "2-digit"}) : "";
+  // the highest Decode and prefill figures since Maya started - live or a finished answer's (the server's, kept as each
+  // reading beats it; from 32 tokens on: a few tokens' speed says little)
+  const peak = m.totals && m.totals.peak_decode, peakP = m.totals && m.totals.peak_prefill;
+  const at = (p) => { const w = p && new Date(p.time * 1000); return w ? w.toLocaleString([], new Date().toDateString() === w.toDateString()
+    ? {hour: "2-digit", minute: "2-digit"} : {weekday: "short", hour: "2-digit", minute: "2-digit"}) : ""; };
   // (as v1.1.52: the two figures side by side over one chart - decode the area and line, prefill the dashed line)
   return html`<section class="card card--wide tp" aria-label="Throughput">
     <div class="card__head"><span class="card__title">Throughput</span>${a || b ? html`<span class="card__sub">the last minute</span>` : null}</div>
@@ -101,11 +100,13 @@ function Throughput({m}) {
       <div class="speed"><span class="speed__label"><i class="key key--line"></i>Decode · ${many ? `${live.writing} writing` : gen ? "writing now" : live.state === "reading" ? "reading the prompt" : last ? "last request" : "waiting for a request"}</span>
         <div class="speed__row"><span class="speed__big num">${speed == null ? "–" : fmt(speed, 1)}<small>tok/s</small></span>
           ${/* the peak beside the live Decode (below it on a phone), small: a reference, not a second headline */ ""}
-          <span class="speed__peak num" title=${peak ? `The highest decode speed since Maya started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
+          <span class="speed__peak num" title=${peak ? `The highest decode speed since Maya started: ${fmt(peak.tok_s, 1)} tok/s at ${at(peak)}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
               : "The highest decode speed since Maya started. Live speeds and finished answers count, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}</span></div></div>
       <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading.">
         <span class="speed__label"><i class="key key--dash"></i>Prefill · ${pwhat}</span>
-        <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span></div></div>
+        <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span>
+          <span class="speed__peak num" title=${peakP ? `The highest prefill speed since Maya started: ${fmt(peakP.tok_s, 1)} tok/s at ${at(peakP)}, ${fmt(peakP.tokens)} tokens read. Live rates and finished prompts count, from 32 tokens on.`
+              : "The highest prefill speed since Maya started. Live rates and finished prompts count, from 32 tokens on."}>Peak ${peakP ? `${fmt(peakP.tok_s, 1)} tok/s` : "–"}</span></div></div>
     </div>
     <div class=${`spark-wrap${a || b ? "" : " is-empty"}`}>
       <svg class="spark spark--hero" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
