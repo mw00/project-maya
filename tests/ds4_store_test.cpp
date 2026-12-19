@@ -746,6 +746,26 @@ int main(int argc, char** argv) {
     test_pinned(m);
     test_queue(m);
     test_preload(m);
+    {   // preload heats and guess warm-slot guard (LFU)
+        Mk k;
+        k.slots = 2;
+        k.policy = ExpertStore::kLfu;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        const std::vector<std::pair<int, int>> list = {{0, 1}, {0, 2}};
+        const std::vector<float> heats = {4.0f, 2.0f};
+        EXPECT(st.preload(list, 0, &heats) == 2);
+        EXPECT(!st.guess(0, 3));   // both slots have heat >= 1.0: speculative guess must not evict them
+        EXPECT(st.has(0, 1) && st.has(0, 2));
+        // Demand read of (0, 3) still evicts the colder preloaded slot (0, 2) whose heat is 2.0 < 4.0.
+        const int d = 3;
+        ExpertStore::Hold h;
+        st.begin(0, &d, 1, h);
+        std::vector<int> out;
+        while (st.next(h, out, true)) {}
+        st.release(h);
+        EXPECT(st.has(0, 1) && st.has(0, 3) && !st.has(0, 2));
+    }
     test_shrink(m);
     test_split(m);
     test_put(m);
