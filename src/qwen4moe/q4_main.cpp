@@ -246,6 +246,9 @@ struct args {
     q4::kv_options       kv_options;
     std::optional<q4::kv_config> kv_override;
     bool                 kv_capabilities = false;
+    std::string          kv_streaming;
+    int32_t              kv_resident = -1;  // omitted, distinct from explicit full residency
+    bool                 kv_prefetch = true;
     std::string          drafting    = "auto";
     bool                 dflash2    = false;
     std::string          draft_model;
@@ -347,6 +350,9 @@ const char * const USAGE =
     "                           plus its open group, other formats default to zero)\n"
     "  --kv-kvarn-iters N       8 or 16 (default 16) fitting passes\n"
     "  --kv-capabilities        print build pair policy and constraints as JSON, then exit\n"
+    "  --kv-streaming MODE      CUDA quantized QSA: on (4096 cells), off (full), auto (up to 32768 resident)\n"
+    "  --kv-resident N          positive enables streaming unless off, rounded up to >=4096 in fours; 0 full\n"
+    "  --kv-prefetch on|off     cache selected pools before they leave the FP16 tail (default on)\n"
     "                           KVarN, q4_0, k8v4 and tails require CUDA or HIP and 256-wide heads\n"
     "  --draft dflash2 --draft-model GGUF [--spec 2..8]\n"
     "                           CPU proposals, GPU verification, greedy single-slot --ids/--tokens only\n"
@@ -385,7 +391,7 @@ const char * const USAGE =
     "  --gpus L, --reserve-gb G, --layer-split V   GPU placement: card ids (0,1), reserve per card in GiB, layer split\n"
     "                                              (auto, per-card counts like 20,20, or split boundaries; unused on CPU)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
-    "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
+    "  --vram-reserve-mib N, --expert-cache V, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
     "  --info                   print what the model loader sees and exit\n"
     "  --ids, --prompt-ids L    a one-shot greedy run over these prompt ids: stdout \"ids <id>,...\", the tokens\n"
@@ -511,6 +517,21 @@ std::string parse_args(int argc, char ** argv, args & a) {
             a.max_context = n;
         } else if (f == "--kv-capabilities") {
             a.kv_capabilities = true;
+        } else if (f == "--kv-streaming") {
+            if (!value(v) || (v != "on" && v != "off" && v != "auto")) {
+                return f + " needs on, off or auto";
+            }
+            a.kv_streaming = v;
+        } else if (f == "--kv-resident") {
+            if (!value(v) || !to_int(v, 0, INT32_MAX - 3, n)) {
+                return f + " needs a nonnegative cell count up to 2147483644";
+            }
+            a.kv_resident = (int32_t) n;
+        } else if (f == "--kv-prefetch") {
+            if (!value(v) || (v != "on" && v != "off")) {
+                return f + " needs on or off";
+            }
+            a.kv_prefetch = v == "on";
         } else if (f == "--kv-kvarn-iters") {
             if (!value(v) || (v != "8" && v != "16")) {
                 return f + " needs 8 or 16";
@@ -853,8 +874,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
             }
             a.gpu_only.push_back(f + " " + v);
-        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
-                   f == "--kv-resident" || f == "--dflash") {
+        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--dflash") {
             // The Models page takes an exe it does not know for GLM's and may write these into a maya-qwen4moe
             // config (serve/models.py apply()): taken with their value and ignored
             if (!value(v)) {
@@ -1090,7 +1110,7 @@ int run(int argc, char ** argv) {
     if (a.kv_capabilities && bad.empty()) {
         std::cout << R"({"packed_backend":)";
 #if defined(Q4_WITH_CUDA)
-        std::cout << R"("cuda")";
+        std::cout << R"("cuda","streaming":{"min_cells":4096,"alignment":4,"pool":4})";
 #elif defined(Q4_WITH_HIP)
         std::cout << R"("hip")";
 #else
@@ -1161,6 +1181,22 @@ int run(int argc, char ** argv) {
         return fail(kv_error, 2);
     }
     a.kv = q4::kv_name(cfg.k);
+    const bool streamable = a.backend == "cuda" && cfg.k != q4::kv_format::f16 && cfg.k != q4::kv_format::f32;
+    if (a.kv_streaming == "off") {
+        // The Models page can pass both GLM flags even when streaming is disabled.
+        a.glm_only.push_back("--kv-streaming off");
+        if (a.kv_resident >= 0) a.glm_only.push_back("--kv-resident " + std::to_string(a.kv_resident));
+        a.kv_resident = 0;
+    } else if (a.kv_resident < 0) {
+        const bool automatic = a.kv_streaming == "auto" && streamable && a.max_context > 32768;
+        a.kv_resident = a.kv_streaming == "on" ? 4096 : (automatic ? 32768 : 0);
+    }
+    if (a.kv_resident > 0) {
+        if (!streamable) return fail("KV streaming requires --backend cuda and q8, q4_0, k8v4 or KVarN", 2);
+        a.kv_resident = std::max(4096, (a.kv_resident + 3) / 4 * 4);
+        say(strf("maya-qwen4moe: KV streaming, up to %d cells per layer per slot, prefetch %s",
+                 a.kv_resident, a.kv_prefetch ? "on" : "off"));
+    }
     if (cfg.tail || q4::kvarn_bits(cfg.k) || cfg.v == q4::kv_format::q4_0) {
         if (a.backend != "cuda" && a.backend != "hip") {
             return fail("KVarN, q4_0, k8v4 and FP16 tails require --backend cuda or hip", 2);
@@ -1307,6 +1343,8 @@ int run(int argc, char ** argv) {
             g.n_seq_max     = std::max(1, a.parallel);
             g.kv_type       = a.kv;
             g.kv_override   = a.kv_override;
+            g.kv_resident   = a.kv_resident;
+            g.kv_prefetch   = a.kv_prefetch;
             g.mtp           = mtp;
             g.repeatable    = a.repeatable;  // the canonical paths only
             g.verify_window = with_win ? 8 : 0;
@@ -1319,8 +1357,8 @@ int run(int argc, char ** argv) {
                 // The default chunk may grow to 4096 when the device planner sees enough free memory.
                 const uint64_t need = g.kv_override
                     ? q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, *g.kv_override, g.mtp,
-                                             g.n_ubatch == 512 ? 4096 : (int32_t) g.n_ubatch)
-                    : q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, g.kv_type, g.mtp);
+                                             g.n_ubatch == 512 ? 4096 : (int32_t) g.n_ubatch, g.kv_resident)
+                    : q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, g.kv_type, g.mtp, g.kv_resident);
                 g.devices           = q4_auto_select_devices(q4::probe_gpu_devices(), need, g.vram_reserve);
             }
             g.layer_counts = a.layer_split_vals;
@@ -1331,6 +1369,7 @@ int run(int argc, char ** argv) {
             if (g.kv_override) {
                 g.cal_model += "#kv" + a.kv;
             }
+            if (g.kv_resident) g.cal_model += strf("#resident%d:%d", g.kv_resident, g.kv_prefetch);
             g.cal_engine    = q4::engine_version();
             g.cal_remeasure = a.recalibrate;
             return q4::make_gpu_backend(mm, g);
@@ -1567,6 +1606,7 @@ int run(int argc, char ** argv) {
         if (a.kv_override) {
             rq.model_key += "#kv" + a.kv;
         }
+        if (a.kv_resident) rq.model_key += strf("#resident%d:%d", a.kv_resident, a.kv_prefetch);
         if (!a.mtp.empty()) {
             rq.model_key += "+" + q4::cal_model_key(a.mtp);
         }
