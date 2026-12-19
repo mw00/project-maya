@@ -21113,6 +21113,42 @@ class cuda_backend final : public backend {
             if (*po) { profile_out_path_ = po; }
         }
         exp_counts_.assign((size_t) total_layers_all * (size_t) n_exp_, 0);
+
+        // A pageable host-to-device copy is pinned in place by the HIP runtime, and on a file mapping those pins stay:
+        // page cache nothing can reclaim, read back by the driver whenever the mapping is released (Radeon 8060S
+        // helper: the cache of every layer already placed came back after each release, 3 GiB more a layer). The
+        // uploads that read a mapping go through one pinned buffer of the engine's instead.
+        uint8_t * load_stage_h = nullptr;
+        bool      load_stage_tried = false;
+        auto load_h2d = [&](void * dst, const uint8_t * src, size_t n) {
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+            constexpr size_t kStage = 64ull << 20;
+            if (!load_stage_tried) {
+                load_stage_tried = true;
+                if (env_flag("MAYA_NC_LOAD_STAGE") != 0 &&
+                    cudaMallocHost(reinterpret_cast<void **>(&load_stage_h), kStage) == cudaSuccess) {
+                    host_pinned_allocs_.push_back(load_stage_h);
+                } else {
+                    (void) cudaGetLastError();
+                    load_stage_h = nullptr;
+                }
+            }
+            if (load_stage_h) {
+                const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+                for (size_t o = 0; o < n; o += kStage) {
+                    const size_t c = std::min(kStage, n - o);
+                    // (read ahead of the copy: this chunk and the next)
+                    const uintptr_t a0 = ((uintptr_t) (src + o)) & ~(pg - 1);
+                    const uintptr_t a1 = (uintptr_t) (src + std::min(n, o + 2 * kStage));
+                    (void) madvise((void *) a0, (size_t) (a1 - a0), MADV_WILLNEED);
+                    std::memcpy(load_stage_h, src + o, c);
+                    NCCK(cudaMemcpy(static_cast<uint8_t *>(dst) + o, load_stage_h, c, cudaMemcpyHostToDevice));
+                }
+                return;
+            }
+#endif
+            NCCK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice));
+        };
         auto upload_raw_dev = [&](const gguf_tensor & t, int di, uint64_t & up) -> uint8_t * {
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * p = nullptr;
@@ -21222,7 +21258,7 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * p = nullptr;
             NCCK(cudaMalloc(&p, nb ? nb : 1));
-            if (nb) { NCCK(cudaMemcpy(p, tp->data + (size_t) row0 * rb, nb, cudaMemcpyHostToDevice)); }
+            if (nb) { load_h2d(p, tp->data + (size_t) row0 * rb, nb); }
             allocs_.emplace_back(di, p);
             up += nb;
             dm.d = p;
