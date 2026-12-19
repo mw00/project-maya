@@ -6,6 +6,7 @@
 #if defined(Q4_TEST_PACKED_PF)
 #include "gpu/q4k_attn_pf.h"
 #endif
+#include "q4_kv_config.h"
 #include "q4t_kvarn.h"
 
 #include <cstdio>
@@ -31,7 +32,9 @@ struct allocations {
 
 template<bool Fast = false, int Batch = q4a_attn_ta>
 bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch = true, bool q8 = false) {
-    constexpr int start = Fast ? 128 : 127, tcap = 136, test_cells = start + tcap, nh = Fast ? 8 : 2;
+    constexpr int tcap = 136, nh = Fast ? 8 : 2;
+    // The first 128 selected cells leave the FP16 tail at rank tail + 128.
+    const int start = std::max(128, tail) - (Fast ? 0 : 1), test_cells = start + tcap;
     allocations mem;
     auto * st = mem.make<q4_step>(1);
     *st = {};
@@ -42,6 +45,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     auto & kv = p.kv;
     kv.hd = hd;
     kv.n_ctx = 512;
+    while (kv.n_ctx < test_cells) kv.n_ctx *= 2;
     kv.nkv = 1;
     kv.kv_type = q4a_kv_q8_0;
     kv.k_bits = k;
@@ -50,15 +54,16 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     kv.v_q4 = !v && !q8;
     kv.tail = tail;
     kv.page_cells = 256;
-    kv.max_pages = 2;
-    auto * pages = mem.make<int32_t>(4);
-    pages[0] = pages[1] = -1;
-    pages[2] = 1;
-    pages[3] = 0;
+    kv.max_pages = kv.n_ctx / kv.page_cells;
+    auto * pages = mem.make<int32_t>(2 * kv.max_pages);
+    for (int i = 0; i < kv.max_pages; ++i) {
+        pages[i] = -1;
+        pages[kv.max_pages + i] = kv.max_pages - 1 - i;
+    }
     kv.page_tab = pages;
     kv.v_off = k ? 4 * tile_bytes(k) : 256 * q4a_kv_row_bytes(q4 ? q4a_kv_q4_0 : q4a_kv_q8_0, hd);
     kv.page_bytes = kv.v_off + (v ? 4 * tile_bytes(v) : 256 * q4a_kv_row_bytes(q8 ? q4a_kv_q8_0 : q4a_kv_q4_0, hd));
-    kv.pages = mem.make<uint8_t>(2 * kv.page_bytes);
+    kv.pages = mem.make<uint8_t>(kv.max_pages * kv.page_bytes);
     if (stream) {
         kv.clock_layout = q4::kv_clock::layout::make(kv.n_ctx, 4096, 1, hd, k, v, q4, kv.v_q4);
         kv.clock_slot_bytes = kv.clock_layout.bytes;
@@ -66,8 +71,8 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
         std::fill_n(kv.clock_base, 2 * kv.clock_slot_bytes, uint8_t(0));
         kv.clock_prefetch = prefetch;
     }
-    kv.ring_cells = 512;
-    kv.ring_v_off = 512 * hd * 2;
+    kv.ring_cells = kv.n_ctx;
+    kv.ring_v_off = kv.ring_cells * hd * 2;
     kv.ring_slot_bytes = 2 * kv.ring_v_off;
     kv.ring = mem.make<uint8_t>(2 * kv.ring_slot_bytes);
     auto * keys = mem.make<float>(test_cells * hd);
@@ -125,16 +130,16 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     q4g_attn_prep(nullptr, p);
 #if defined(Q4_TEST_PACKED_PF)
     if constexpr (Fast) {
-        auto * scratch = mem.make<uint16_t>(64 + 512 * hd * 2);
+        auto * scratch = mem.make<uint16_t>(64 + kv.n_ctx * hd * 2);
         const auto run = [&](int cap, bool fallback) {
             return q4g_attn_pf_packed(nullptr, a, scratch, cap) && cudaDeviceSynchronize() == cudaSuccess &&
                    (*reinterpret_cast<int *>(scratch) != 0) == fallback;
         };
         if (!run(128, true)) return false;
         pools[1] = 0;
-        if (!run(512, true)) return false;
+        if (!run(kv.n_ctx, true)) return false;
         pools[1] = 1;
-        if (!run(512, false)) return false;
+        if (!run(kv.n_ctx, false)) return false;
     } else
 #endif
     q4g_attn(nullptr, a, Batch);
@@ -174,7 +179,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
         const int bits = isv ? v : k;
         if (bits) {
             matrix m;
-            for (int r = 0; r < 256; r += 128) {
+            for (int r = 0; r + 128 <= test_cells; r += 128) {
                 for (int i = 0; i < 2; ++i) {
                     if (!decode(q4a_kv_tile(kv, 1, r, 0, i, isv != 0), tile_bytes(bits), bits, m)) return false;
                     for (int j = 0; j < 128; ++j)
@@ -188,12 +193,14 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
             }
         }
     }
-    double err = 0;
-    for (int t : {0, 1, 2, 66, 128, 129, 135}) {
+    double err = 0, fp16_err = 0;
+    const auto rounded = [](float x) { return q4::fp16_to_fp32(q4::fp32_to_fp16(x)); };
+    for (int t : {0, 1, 2, 66, 127, 128, 129, 135}) {
         const int rank = t + start;
         for (int h = 0; h < nh; ++h) {
             const int offset = (t * nh + h) * hd;
             double sum = 0, out[hd] = {};
+            double fp16_sum = 0, fp16_out[hd] = {};
             for (int e = 0; e < 128 + (rank + 1) % 4; ++e) {
                 const int r = e < 128 ? pools[t * 32 + e / 4] * 4 + e % 4 : (rank + 1) / 4 * 4 + e - 128;
                 const bool raw = k ? r >= rank / 128 * 128 - tail : rank - r < tail;
@@ -205,33 +212,75 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
                 const double weight = std::exp(dot * a.scale);
                 sum += weight;
                 for (int i = 0; i < hd; ++i) out[i] += weight * read(1, i);
+                if constexpr (Fast) {
+                    // FA2 packs scaled Q and reconstructed KV into half. Model the
+                    // FP16 MMA score with two 8-channel partial sums per K16 step.
+                    // Keep softmax and the weighted sum independent in double.
+                    double score = 0;
+                    for (int i = 0; i < hd; ++i) {
+                        const float q = rounded(a.q[offset + i] * (a.scale * 1.44269504f));
+                        score += double(q) * rounded(read(0, i));
+                        if ((i + 1) % 8 == 0) score = rounded(float(score));
+                    }
+                    const double w = std::exp2(score);
+                    fp16_sum += w;
+                    for (int i = 0; i < hd; ++i) fp16_out[i] += w * rounded(read(1, i));
+                }
             }
             for (int i = 0; i < hd; ++i) {
                 const double diff = std::abs(out[i] / sum - a.pregate[offset + i]);
                 if (!std::isfinite(diff)) return false;
                 err = std::max(err, diff);
+                if constexpr (Fast) {
+                    const double delta = std::abs(fp16_out[i] / fp16_sum - a.pregate[offset + i]);
+                    if (!std::isfinite(delta)) return false;
+                    fp16_err = std::max(fp16_err, delta);
+                }
             }
         }
     }
-    std::printf("K=%d V=%d q4=%d tail=%d stream=%d prefetch=%d q8=%d max_error=%.8g\n",
-                k, v, int(q4), tail, int(stream), int(prefetch), int(q8), err);
-    // FA2 rounds Q, reconstructed K/V and softmax weights to FP16.
-    return err < (Fast ? 1.e-3 : 1.e-5);
+    std::printf("K=%d V=%d q4=%d tail=%d stream=%d prefetch=%d q8=%d fa2=%d max_error=%.8g fp16_error=%.8g\n",
+                k, v, int(q4), tail, int(stream), int(prefetch), int(q8), int(Fast), err, fp16_err);
+    if (!Fast) return err < 1.e-5;
+    // Preserve the original full-precision FA2 comparisons alongside the expanded FP16 matrix.
+    const bool original = q4 || (k == 6 && v == 4 && tail == 128) || (k == 4 && v == 4 && tail == 0);
+    return fp16_err < 1.e-3 && (!original || err < 1.e-3);
 }
 } // namespace
 
 int main() {
+    int count = 0;
+    const auto status = cudaGetDeviceCount(&count);
+    if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver || (status == cudaSuccess && !count)) {
+        std::fprintf(stderr, "CUDA device unavailable\n");
+        return 77;
+    }
+    if (status != cudaSuccess) return 1;
     q4g_attn_check();
     if (!check<false, 1>(6, 4, 128, false) || !check<false, 4>(3, 2, 0, false, true) ||
         !check<false, 8>(0, 0, 0, true)) return 1;
 #if defined(Q4_TEST_PACKED_PF)
-    q4g_attn_pf_check();
-    if (!check<true>(6, 4, 128, false) || !check<true>(4, 4, 0, false) ||
-        !check<true>(0, 0, 0, true)) return 1;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return 1;
+    if (prop.major >= 8) {
+        q4g_attn_pf_check();
+        if (!check<true>(0, 0, 0, true)) return 1;
+    }
 #endif
-    return check(6, 4, 128, false) && check(3, 2, 0, false) && check(8, 8, 128, false) &&
-           check(0, 0, 128, false) && check(0, 0, 0, true) &&
+    bool passed = true;
+    for (int k = 2; k <= 8; ++k) {
+        for (int v = 2; v <= 8; ++v) {
+            if (!q4::kvarn_pair(k, v)) continue;
+            for (int tail : {0, 128, 512, 2048}) {
+                if (!check(k, v, tail, false)) passed = false;
+#if defined(Q4_TEST_PACKED_PF)
+                if (prop.major >= 8 && !check<true>(k, v, tail, false)) passed = false;
+#endif
+            }
+        }
+    }
+    return check(0, 0, 128, false) && check(0, 0, 0, true) &&
            check(6, 4, 128, false, true) && check(3, 2, 0, false, true, false) &&
            check(0, 0, 128, false, true) && check(0, 0, 0, true, true) &&
-           check(0, 0, 0, false, true, false, true) ? 0 : 1;
+           check(0, 0, 0, false, true, false, true) && passed ? 0 : 1;
 }

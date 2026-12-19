@@ -19,6 +19,13 @@ __global__ void Q4_LAUNCH_BOUNDS(seal_threads) run(const uint16_t * input, uint8
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
 int main() {
+    int count = 0;
+    const auto status = cudaGetDeviceCount(&count);
+    if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver || (status == cudaSuccess && !count)) {
+        std::fprintf(stderr, "CUDA device unavailable\n");
+        return 77;
+    }
+    CHECK(status == cudaSuccess);
     uint16_t * input;
     uint8_t * result;
     CHECK(cudaMallocManaged(&input, width * pitch * sizeof(uint16_t)) == cudaSuccess);
