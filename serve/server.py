@@ -3445,6 +3445,11 @@ class RequestStat:
     def __init__(self):
         self.first_token = None
         self.spec_off = False                           # it asked for no drafting (spec=1)
+        self.generated = 0
+        self.phase = "reading the prompt"
+        self.prompt_tokens = 0
+        self.started = None
+        self.max_tokens = None
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -4517,7 +4522,7 @@ class Service:
             r = self.latest_request if self.latest_request in self.current_requests else None
         if not s.get("busy") or r is None:
             return 0.0
-        return s["generated"] / max(1e-6, time.time() - r.first_token)
+        return r.generated / max(RATE_MIN_SPAN_S, time.time() - r.first_token)
 
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
@@ -5132,6 +5137,7 @@ class Service:
         with self.status_lock:
             s = self.status
             s["generated"] = n
+            stat.generated = n
             now = time.time()
             if stat.first_token is None:
                 stat.first_token = now
@@ -5139,31 +5145,47 @@ class Service:
             stat.note(now, n)                           # this request's window over the last RATE_WINDOW_S
             for ev in evs:
                 if ev.kind == "reasoning":
-                    s["phase"] = "thinking"
+                    s["phase"] = stat.phase = "thinking"
                 elif ev.kind == "content":
-                    s["phase"] = "answering"
+                    s["phase"] = stat.phase = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
+                    s["phase"] = stat.phase = f"writing a tool call: {ev.call.name}"
+                    s["tool"] = ev.call.name
                 elif ev.kind == "tool_call":
-                    s["phase"] = "tool call complete"
+                    s["phase"] = stat.phase = "tool call complete"
                 s["tail"] = (s["tail"] + (ev.text or ""))[-600:]
 
-    def _progress(self, last_print, every=1.0):
+    def _progress(self, last_print, every=1.0, stat=None):
         """A progress line in the server window every `every` seconds while a request runs."""
         now = time.time()
         if now - last_print < every:
             return last_print
         with self.status_lock:
-            s = dict(self.status)
-            r = self.latest_request if self.latest_request in self.current_requests else None
-        el = now - s.get("started", now)
-        if r is None:
-            pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
+            if stat is not None:
+                started = stat.started if stat.started is not None else now
+                prompt_tokens = stat.prompt_tokens
+                max_tokens = stat.max_tokens
+                phase = stat.phase
+                generated = stat.generated
+                first_token = stat.first_token
+            else:
+                s = self.status
+                r = self.latest_request if self.latest_request in self.current_requests else None
+                started = s.get("started", now)
+                prompt_tokens = s.get("prompt_tokens", 0)
+                max_tokens = s.get("max_tokens")
+                phase = s.get("phase", "reading the prompt")
+                generated = r.generated if r is not None else s.get("generated", 0)
+                first_token = r.first_token if r is not None else None
+        el = now - started
+        if first_token is None:
+            own = getattr(self.engine, "own_progress", None)
+            pr = own() if stat is not None and callable(own) else getattr(self.engine, "progress", None)
+            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{prompt_tokens:,}"   # as read (#29)
             print(f"[maya] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
-            rate = s["generated"] / max(1e-6, now - r.first_token)
-            print(f"[maya] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
+            rate = generated / max(RATE_MIN_SPAN_S, now - first_token)
+            print(f"[maya] {phase}: {generated} of max {max_tokens} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
 
@@ -5918,6 +5940,9 @@ class Service:
                     self.touch_telemetry()
                     counted = hold[1] = True
                     my_started = self.status["started"]
+                    stat.started = my_started
+                    stat.prompt_tokens = len(ids)
+                    stat.max_tokens = max_new
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
@@ -6096,7 +6121,7 @@ class Service:
                 try:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
-                            last_print = self._progress(last_print)
+                            last_print = self._progress(last_print, stat=stat)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
                             pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
@@ -6299,7 +6324,7 @@ class Service:
                             reasoning_tokens += note_tokens if parser.noted else 0
                             note_tokens = 0
                         self._note(n, evs, stat)
-                        last_print = self._progress(last_print)
+                        last_print = self._progress(last_print, stat=stat)
                         for ev in evs:
                             if ev.kind == "content" and join is not None:
                                 # the continuation after a keep: in the client's text it starts a new paragraph (its
