@@ -197,6 +197,11 @@ void read_hparams(const gguf_model_file & f, const std::string & path, hparams &
         const uint32_t v_hdim  = get_u32(f, "nemochonk.params.gdp.v_head_dim");
         hp.ssm_inner_size      = hp.ssm_dt_rank * v_hdim;
         hp.hc_mult             = get_u32(f, "nemochonk.params.residual.wide_residual.num_residuals");
+        // a null bound is flattened to the string "null": no bound
+        if (const gguf_kv * lb = f.kv("nemochonk.params.gdp.decay.lower_bound"); lb && lb->type != gv::str) {
+            hp.ssm_decay_min     = get_f32(f, "nemochonk.params.gdp.decay.lower_bound");
+            hp.has_ssm_decay_min = true;
+        }
 
         hp.head_count_kv.resize(hp.n_layer_all, 0);
         n_ff.assign(hp.n_layer_all, 0);
