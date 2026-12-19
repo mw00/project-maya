@@ -24964,8 +24964,10 @@ class cuda_backend final : public backend {
             if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-            if (d.ws.w32) { cudaFree(d.ws.w32); d.ws.w32 = nullptr; }
-            if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
+            for (Workspace * ws : {&d.ws, &d.ws_alt}) {
+                if (ws->w32) { cudaFree(ws->w32); ws->w32 = nullptr; }
+                if (ws->blas) { cublasDestroy(ws->blas); ws->blas = nullptr; }
+            }
 #endif
             d.ws.allocs.clear();
             d.ws.allocs_d.clear();
