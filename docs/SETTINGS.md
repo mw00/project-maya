@@ -3410,6 +3410,38 @@ usual run-to-run differences. Try `0` if your CPU lane decodes slowly: on a 14-c
 Maya-M from 47.3 to 50.4 tok/s. Prefill is unchanged: prompts route to more than 64 distinct experts per layer, and
 those already take the two-pass path.
 
+## NemoChonk Nano: the RAM tier read in place (`MAYA_NC_RAM_ZERO_COPY`)
+
+The experts that fit neither in VRAM nor on the SSD tier run on the CPU from RAM. With one NUMA node the engine used
+to copy them out of the memory-mapped GGUF into its own heap, in slot order. The mapping stays open anyway (the token
+embeddings and the MTP block are read from it), so on Windows the experts sat in RAM twice: the copy, private memory
+charged to the commit limit (RAM + page file), and the mapped pages the copy had read, held in the engine's working
+set. With `MAYA_NC_RAM_ZERO_COPY` the RAM slots are the mapped expert tensors themselves: an expert's slot is its own
+id, its pages are read in at load as the copy did, and a VRAM-to-RAM swap of the hot-expert promotion
+(`MAYA_NC_EXP_PROMOTE=1`) copies nothing back, since the evicted expert's bytes are already in the file.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_RAM_ZERO_COPY` | `1` on Windows with the AMD (HIP) build, `0` elsewhere | `1`: the RAM tier reads the experts in place from the mapped GGUF (one NUMA node; several keep the copy). `0`: the copy, as before. |
+
+The answers are the same bytes either way (same weights, same kernels): short greedy answers were identical token for
+token; long prompts differ after a few dozen tokens between any two runs, as they do without it. Measured on an
+RX 9070 16 GB, Ryzen 7 5800X3D, 96 GB DDR4, Windows 11, NemoChonk MXFP4_MOE, 262K context, the same build both ways
+(1,934 experts in VRAM, 12,402 in RAM):
+
+| | Copy (`0`) | In place (`1`) |
+|---|---|---|
+| System commit after load | 76.3 GiB | 36.1 GiB |
+| Engine private memory | 40.8 GiB | 0.7 GiB |
+| Available RAM after load | 0.7 GiB | 29.3 GiB |
+| Decode, tok/s | 32.5-39.6 | 36.6-40.0 |
+| 26K-token prompt, tok/s | 686-737 | 717-749 |
+
+With `MAYA_NC_EXP_PROMOTE=1` on top (opt-in, as before), the same machine decoded 46.4-48.7 tok/s and read the
+26K prompt at 863 tok/s. The trade-off: the RAM experts are file-backed pages, so under heavy memory pressure Windows
+may drop some of them and the next token that needs one reads it from the drive again (slower for a moment, never
+wrong); the copy cannot be dropped, but it can push the whole PC to its commit limit.
+
 ## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
 
 When serving with `--parallel 1` (or switching conversations on a slot), setting `MAYA_NC_SLOT_KEEP=1` parks the
