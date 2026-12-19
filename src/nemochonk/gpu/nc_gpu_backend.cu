@@ -19566,6 +19566,7 @@ struct LayerGpu {
     bool     has_helper = false;
     bool     has_lead_experts = true;
     std::vector<uint8_t>  exp_loc;        // 0=Lead VRAM, 1=Helper VRAM, 2=RAM/SSD
+    std::vector<int8_t>   exp_lead;       // tensor-parallel leads + helper (the primary's): the card that holds it, -1
     std::vector<uint64_t> mixed_exp_hits; // cumulative hit count per expert (mixed helper)
     std::vector<float>    exp_score;    // decaying score for live hot-expert swapping
     int                   exch_idx = -1;
@@ -19953,7 +19954,10 @@ class cuda_backend final : public backend {
                 exl3_experts_ = true;
             }
         }
-        if (exl3_experts_ && env_flag("MAYA_NC_TP") == 1) {
+        // (MAYA_NC_TP_MIXED=1 keeps the experts whole, on the cards' and the helper's pointer tables: any type runs)
+        tp_mixed_ = (env_flag("MAYA_NC_TP_MIXED") == 1);
+        if (const char * v = std::getenv("MAYA_NC_TP_IDS_CHECK")) { tp_ids_check_ = std::max(0, std::atoi(v)); }
+        if (exl3_experts_ && env_flag("MAYA_NC_TP") == 1 && !tp_mixed_) {
             throw error("cuda backend: EXL3 routed experts do not run tensor-parallel (MAYA_NC_TP=1)");
         }
 
@@ -20507,7 +20511,7 @@ class cuda_backend final : public backend {
         const bool remote_helper_req = !opt.rhelper_name.empty();
         mixed_plan_options mopt_sel;
         parse_helper_env(mopt_sel.policy, mopt_sel.explicit_helper_runtime);
-        if (tp_env == 1 && mopt_sel.policy == helper_policy::auto_mode) {
+        if (tp_env == 1 && mopt_sel.policy == helper_policy::auto_mode && !tp_mixed_) {
             mopt_sel.policy = helper_policy::off;
         }
         mopt_sel = effective_local_mixed_plan_options(mopt_sel, remote_helper_req);
@@ -20732,6 +20736,13 @@ class cuda_backend final : public backend {
         // Mixed-GPU planning (discrete lead GPU(s) + unified-memory APU expert helper)
         mixed_plan_result mplan;
         uint64_t mixed_extra_ws = 0;
+        // (tensor-parallel leads + helper: what the expert plan, made after the slices are sized, takes from here)
+        mixed_model_costs    tpmx_mc;
+        mixed_plan_options   tpmx_opt;
+        tp_mixed_plan_result tpmx_plan;
+        if (tp_mixed_ && devs_.size() < 3) {
+            throw error("cuda backend: MAYA_NC_TP_MIXED=1 needs two or more lead cards and a helper GPU");
+        }
         if (devs_.size() > 1 && opt.rhelper_name.empty()) {
             std::vector<mixed_device_desc> md_devs(devs_.size());
             for (size_t i = 0; i < devs_.size(); ++i) {
@@ -20767,24 +20778,52 @@ class cuda_backend final : public backend {
             }
             const mixed_plan_options mopt = mopt_sel;
 
-            // Pre-reserve dynamic batch_max_ workspace headroom for HIP mixed-GPU prefill
-            // BEFORE plan_mixed_devices fills spare Lead VRAM with hot experts, using the exact
-            // same shared helper consulted by KV-streaming preflight.
-            const mixed_plan_with_batch_result mp = plan_mixed_devices_with_batch(md_devs, mc, mopt, mixed_bcfg);
-            mplan = mp.plan;
-            if (mplan.active) {
-                batch_max_     = mp.batch_max;
-                mixed_extra_ws = mp.applied_extra_ws_bytes;
+            // Who leads and who helps.  The pipeline layout takes the roles from its plan, which also deals the
+            // blocks to the leads; the tensor-parallel layout only picks the roles here (every lead runs every block)
+            std::vector<int> mx_leads;
+            int              mx_helper = -1;
+            int              mx_bm     = kBatchMax;
+            if (tp_mixed_) {
+                // (that layout: the batch from the env (MAYA_NC_BATCH_MAX), no growth search - its expert plan comes
+                // after the slices, and its workspace margin rides in tpmx_mc as before)
+                std::string why;
+                if (mopt.policy == helper_policy::off || mopt.explicit_layer_split ||
+                    !pick_mixed_roles(md_devs, mopt, mx_leads, mx_helper, why) || mx_leads.size() < 2) {
+                    throw error("cuda backend: MAYA_NC_TP_MIXED=1 needs two or more lead cards and a helper GPU"
+                                " (no MAYA_NC_HELPER=off, no explicit layer split)" +
+                                (why.empty() ? std::string() : ": " + why));
+                }
+                if (mixed_bcfg.enabled && mixed_bcfg.has_explicit_batch_max &&
+                    mixed_bcfg.explicit_batch_max >= kBatchMax && mixed_bcfg.explicit_batch_max <= mixed_bcfg.max_batch_max) {
+                    mx_bm = mixed_bcfg.explicit_batch_max;
+                }
+                tpmx_mc  = apply_mixed_batch_extra_ws(mc, mixed_batch_extra_ws_bytes(mixed_bcfg, mx_bm));
+                tpmx_opt = mopt;
+            } else {
+                // Pre-reserve dynamic batch_max_ workspace headroom for HIP mixed-GPU prefill
+                // BEFORE plan_mixed_devices fills spare Lead VRAM with hot experts, using the exact
+                // same shared helper consulted by KV-streaming preflight.
+                const mixed_plan_with_batch_result mp = plan_mixed_devices_with_batch(md_devs, mc, mopt, mixed_bcfg);
+                mplan = mp.plan;
+                if (mplan.active) {
+                    mx_leads       = mplan.lead_indices;
+                    mx_helper      = mplan.helper_index;
+                    mx_bm          = mp.batch_max;
+                    mixed_extra_ws = mp.applied_extra_ws_bytes;
+                }
+            }
+            if (mx_helper >= 0) {
+                batch_max_ = mx_bm;
                 std::vector<DevCtx> new_devs;
                 std::vector<uint64_t> new_bw;
                 new_devs.reserve(devs_.size());
                 new_bw.reserve(dev_bw.size());
-                for (int idx : mplan.lead_indices) {
+                for (int idx : mx_leads) {
                     new_devs.push_back(std::move(devs_[(size_t) idx]));
                     new_bw.push_back(dev_bw[(size_t) idx]);
                 }
-                new_devs.push_back(std::move(devs_[(size_t) mplan.helper_index]));
-                new_bw.push_back(dev_bw[(size_t) mplan.helper_index]);
+                new_devs.push_back(std::move(devs_[(size_t) mx_helper]));
+                new_bw.push_back(dev_bw[(size_t) mx_helper]);
                 devs_   = std::move(new_devs);
                 dev_bw  = std::move(new_bw);
                 name_.clear();
@@ -20793,7 +20832,7 @@ class cuda_backend final : public backend {
                     name_ += devs_[i].name + (i + 1 == devs_.size() ? " [helper]" : " [lead]");
                 }
                 mixed_helper_        = true;
-                n_lead_devs_         = (int) mplan.lead_indices.size();
+                n_lead_devs_         = (int) mx_leads.size();
                 helper_di_           = (int) devs_.size() - 1;
                 mixed_overlap_       = (env_flag("MAYA_NC_OVERLAP") != 0);
                 const char * sync_ev = std::getenv("MAYA_NC_HELPER_SYNC");
@@ -20817,6 +20856,13 @@ class cuda_backend final : public backend {
                     }
                 }
                 if (repeatable_) { rebalance_every_ = 0; }
+                if (tp_mixed_) {
+                    // The cards compute their own experts at every size of batch (the helper never takes a decode
+                    // round whole), and an expert stays where the load put it: a swap would have to move it between
+                    // two cards' tables and the helper's.  The zero-copy lead request works as on one lead
+                    mixed_decode_helper_all_ = false;
+                    rebalance_every_         = 0;
+                }
                 init_profile_path();
                 load_expert_profile();
                 init_helper_exchange();
@@ -20836,9 +20882,10 @@ class cuda_backend final : public backend {
 
         const bool force_offload = (opt.expert_cache_mib >= 0 || exp_vram_pct >= 0);
 
-        const int N_dev = (int) devs_.size();
+        // (the tensor-parallel members: every device, or the lead cards when a helper stands beside them)
+        const int N_dev = tp_mixed_ ? n_lead_devs_ : (int) devs_.size();
         bool tp_homog = true;
-        for (size_t i = 1; i < devs_.size(); ++i) {
+        for (size_t i = 1; i < (size_t) N_dev; ++i) {
             if (devs_[i].integrated != devs_[0].integrated) { tp_homog = false; break; }
 #if defined(MAYA_USE_HIP)
             if (devs_[i].arch != devs_[0].arch) { tp_homog = false; break; }
@@ -20881,14 +20928,19 @@ class cuda_backend final : public backend {
         const int64_t v_align  = (hp.n_vocab >= 256 * (uint32_t) N_dev && (hp.n_vocab % 256) == 0)
                                      ? 256
                                      : ((hp.n_vocab >= 32 * (uint32_t) N_dev && (hp.n_vocab % 32) == 0) ? 32 : 1);
-        const bool tp_dims_ok = (!mixed_helper_ && opt.rhelper_name.empty() && tp_homog && N_dev > 1 && N_dev <= kMaxTpDevs &&
-                                 opt.layer_counts.empty() && !force_offload &&
+        const bool tp_dims_ok = ((!mixed_helper_ || tp_mixed_) && opt.rhelper_name.empty() && tp_homog && N_dev > 1 &&
+                                 N_dev <= kMaxTpDevs && opt.layer_counts.empty() && (!force_offload || tp_mixed_) &&
                                  g_align > 0 && (G_ % g_align) == 0 && (G_ / g_align) >= N_dev &&
                                  h_align > 0 && (H_ % h_align) == 0 && (H_ / h_align) >= N_dev &&
                                  (Fx_ == 0 || ((Fx_ % fx_align) == 0 && (Fx_ / fx_align) >= N_dev)) &&
                                  (Fdense_ == 0 || ((Fdense_ % fd_align) == 0 && (Fdense_ / fd_align) >= N_dev)) &&
                                  (hp.n_vocab % (uint32_t) v_align) == 0 && (hp.n_vocab / (uint32_t) v_align) >= (uint32_t) N_dev);
-        if (tp_env != 0 && tp_dims_ok && !exl3_experts_) {
+        if (tp_mixed_ && !tp_dims_ok) {
+            throw error("cuda backend: MAYA_NC_TP_MIXED=1: the lead cards differ, or the model's widths do not split "
+                        "across them");
+        }
+        std::vector<uint64_t> tp_need_d;   // what the fit below counted a member: slices, replicated tensors, state
+        if ((tp_env != 0 || tp_mixed_) && tp_dims_ok && (!exl3_experts_ || tp_mixed_)) {
             uint64_t tp_s_gdp = 0, tp_s_sparse = 0, tp_s_dense = 0, tp_s_exp = 0, tp_s_vocab = 0;
             uint64_t tp_replicated_bytes = 0;
             uint32_t trunk_gdp = 0, trunk_sparse = 0;
@@ -20921,7 +20973,9 @@ class cuda_backend final : public backend {
                         add_r(lt.hc_moe_read); add_r(lt.ffn_pre_exp_norm); add_r(lt.ffn_exp_probs_b); add_r(lt.ffn_routed_norm);
                         add_r(lt.ffn_gate_inp); add_r(lt.ffn_latent_down); add_r(lt.ffn_latent_up);
                         add_to(tp_s_exp, lt.ffn_up_shexp); add_to(tp_s_exp, lt.ffn_down_shexp);
-                        add_to(tp_s_exp, lt.ffn_up_exps); add_to(tp_s_exp, lt.ffn_down_exps);
+                        if (!tp_mixed_) {   // (there the routed experts are whole and placed after the fit)
+                            add_to(tp_s_exp, lt.ffn_up_exps); add_to(tp_s_exp, lt.ffn_down_exps);
+                        }
                     }
                 }
             };
@@ -20984,6 +21038,8 @@ class cuda_backend final : public backend {
                     const uint64_t gdp_st_d = (uint64_t) trunk_gdp * (uint64_t) ((double) gdp_state_bytes * s_g);
                     const uint64_t vw_d     = (uint64_t) ((double) vw_max_bytes * s_g);
                     const uint64_t need_d   = sharded_d + gdp_st_d + vw_d + fixed_d[(size_t) d];
+                    tp_need_d.resize((size_t) N_dev);
+                    tp_need_d[(size_t) d] = need_d;
                     if (need_d > devs_[(size_t) d].budget) {
                         tp_fits = false;
                         if (devs_[(size_t) d].budget > fixed_d[(size_t) d] + (64ull << 20)) {
@@ -21026,6 +21082,7 @@ class cuda_backend final : public backend {
                 std::vector<uint64_t> fixed_m = fixed_d;
                 if (fixed_m[0] >= m.token_embd->nbytes) { fixed_m[0] -= m.token_embd->nbytes; }
                 std::vector<double> tp_wm((size_t) N_dev, 1.0);
+                std::vector<uint64_t> m_need((size_t) N_dev, 0);
                 std::vector<int64_t> mg0, mgn, mh0, mhn, mfx0, mfxn, mfd0, mfdn, mv0, mvn;
                 bool m_fits = false;
                 for (int iter = 0; iter < 12; ++iter) {
@@ -21050,6 +21107,7 @@ class cuda_backend final : public backend {
                         const uint64_t gdp_st_d = (uint64_t) trunk_gdp * (uint64_t) ((double) gdp_state_bytes * s_g);
                         const uint64_t vw_d     = (uint64_t) ((double) vw_max_bytes * s_g);
                         const uint64_t need_d   = sharded_d + gdp_st_d + vw_d + fixed_m[(size_t) d];
+                        m_need[(size_t) d] = need_d;
                         if (need_d > devs_[(size_t) d].budget) {
                             m_fits = false;
                             if (devs_[(size_t) d].budget > fixed_m[(size_t) d] + (64ull << 20)) {
@@ -21076,6 +21134,7 @@ class cuda_backend final : public backend {
                             ram_bytes_ += m.token_embd->nbytes;
                             token_embd_mapped_d_ = reinterpret_cast<uint8_t *>(d_emb);
                             tp_fits = true;
+                            tp_need_d = m_need;
                             tp_w = std::move(tp_wm);
                             g0v = std::move(mg0); gnv = std::move(mgn);
                             h0v = std::move(mh0); hnv = std::move(mhn);
@@ -21092,6 +21151,10 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
+            if (tp_mixed_ && !tp_fits) {
+                throw error("cuda backend: MAYA_NC_TP_MIXED=1: the sliced dense tensors, the replicated ones and the "
+                            "state do not fit the lead cards (lower --max-context)");
+            }
             if (tp_fits) {
                 tp_ = true;
                 tp_n_ = N_dev;
@@ -21108,7 +21171,10 @@ class cuda_backend final : public backend {
                 }
             }
         }
-        if (!tp_ && uma_direct_env != 0) {
+        if (tp_mixed_ && !tp_) {
+            throw error("cuda backend: MAYA_NC_TP_MIXED=1: the tensor-parallel layout did not come up");
+        }
+        if ((!tp_ || tp_mixed_) && uma_direct_env != 0) {   // (the helper reads its experts where the file is mapped)
             register_uma_direct_files(uma_direct_env == 1);
         }
 
@@ -22391,6 +22457,301 @@ class cuda_backend final : public backend {
         };
 
         if (tp_) {
+            // ---- Tensor-parallel leads + helper (MAYA_NC_TP_MIXED): the routed experts, whole ----------------------
+            // What the slices, the replicated tensors and the state left free on each card is its expert room; the
+            // plan (plan_tp_mixed) deals every block's experts to the cards, the helper's pool and the tiers.
+            std::vector<uint64_t> tpmx_lead_rem;
+            uint64_t tpmx_helper_rem = 0, tpmx_ram_rem = 0;
+            uint64_t tpmx_up_stride = 0, tpmx_dn_stride = 0;   // the largest expert of any block (the NVMe ring's slot)
+            if (tp_mixed_) {
+                tpmx_dev_slots_.assign(devs_.size(), 0);
+                tpmx_lead_rem.assign((size_t) tp_n_, 0);
+                for (int d = 0; d < tp_n_; ++d) {
+                    const uint64_t fixed = ((size_t) d < tp_need_d.size() ? tp_need_d[(size_t) d] : 0ull) +
+                                           (d == 0 ? tpmx_mc.ws_margin_0 : tpmx_mc.ws_margin_n);
+                    tpmx_lead_rem[(size_t) d] = devs_[(size_t) d].budget > fixed ? devs_[(size_t) d].budget - fixed : 0ull;
+                }
+                const uint64_t h_bud = devs_[(size_t) helper_di_].budget;
+                tpmx_helper_rem = h_bud > tpmx_mc.helper_ws_margin ? h_bud - tpmx_mc.helper_ws_margin : 0ull;
+                tpmx_plan = plan_tp_mixed(tpmx_lead_rem, tpmx_helper_rem, tpmx_mc, tpmx_opt);
+
+                // the host RAM left for the RAM tier, as the pipeline layout counts it
+                std::vector<uma_dev_plan> uma_plans(devs_.size());
+                std::vector<uint64_t>     dev_planned(devs_.size(), 0);
+                for (size_t d = 0; d < devs_.size(); ++d) { uma_plans[d] = devs_[d].uma_plan; }
+                for (int d = 0; d < tp_n_; ++d) {
+                    uint64_t exp_b = (uint64_t) tpmx_plan.mtp_lead_exp[(size_t) d] * tpmx_mc.mtp_pair_bytes;
+                    for (uint32_t il = 0; il < n_layer_; ++il) {
+                        exp_b += (uint64_t) tpmx_plan.lead_exp[(size_t) d][il] * tpmx_mc.layer_pair_bytes[il];
+                    }
+                    dev_planned[(size_t) d] = devs_[(size_t) d].budget - tpmx_lead_rem[(size_t) d] + exp_b;
+                }
+                {
+                    uint64_t exp_b = (uint64_t) tpmx_plan.mtp_helper_exp * tpmx_mc.mtp_pair_bytes;
+                    for (uint32_t il = 0; il < n_layer_; ++il) {
+                        exp_b += (uint64_t) tpmx_plan.helper_exp[il] * tpmx_mc.layer_pair_bytes[il];
+                    }
+                    dev_planned[(size_t) helper_di_] = tpmx_mc.helper_ws_margin + exp_b;
+                }
+                uint64_t ram_budget =
+                    uma_host_ram_budget(ram_total, ram_avail, uma_plans, dev_planned, opt.ram_gb, uma_headroom_ovr);
+                if (kv_ram_planned_bytes_ > 0) {
+                    ram_budget = ram_budget > kv_ram_planned_bytes_ ? (ram_budget - kv_ram_planned_bytes_) : 0ull;
+                }
+                ram_budget = apply_host_ram_caps(ram_budget, opt.ram_gb, /*ram_experts_unpinned=*/false,
+                                                 host_pin_limit_bytes(), host_commit_limit_bytes());
+                if (exp_ram_pct >= 0) {
+                    ram_budget = std::min(ram_budget, mul_div_u64(total_exp_bytes, (uint64_t) exp_ram_pct, 100ull));
+                }
+                if (env_flag("MAYA_NC_MMAP_EXPERTS") == 1) { ram_budget = 0; }
+                tpmx_ram_rem = ram_budget;
+
+                for (uint32_t il = 0; il <= n_layer_; ++il) {
+                    if (il == n_layer_ && !mtp_) { break; }
+                    const layer_tensors & lt = m.layers[il];
+                    if (lt.ffn != ffn_kind::moe || !lt.ffn_up_exps || !lt.ffn_down_exps) { continue; }
+                    tpmx_up_stride = std::max<uint64_t>(
+                        tpmx_up_stride, row_bytes(lt.ffn_up_exps->type, lt.ffn_up_exps->ne[0]) * (uint64_t) lt.ffn_up_exps->ne[1]);
+                    tpmx_dn_stride = std::max<uint64_t>(
+                        tpmx_dn_stride, row_bytes(lt.ffn_down_exps->type, lt.ffn_down_exps->ne[0]) * (uint64_t) lt.ffn_down_exps->ne[1]);
+                }
+            }
+            // One block's experts: lv[0], the first card's record, is the block's primary - the tiers, the helper's
+            // tables, the exchange slot, as a lead's layer in the pipeline layout; every card's record has the
+            // pointer tables of the experts that card holds.  The hot experts are dealt to the cards by rank, in
+            // turn, so that the experts a token picks split about evenly between the cards.
+            auto upload_tpmx_experts = [&](const layer_tensors & t, uint32_t il, std::vector<LayerGpu> & lv) {
+                LayerGpu & l = lv[0];
+                const uint64_t pair_bytes = l.up_stride + l.dn_stride;
+                std::vector<uint32_t> n_card((size_t) tp_n_, 0);
+                uint32_t n_on_cards = 0;
+                for (int di = 0; di < tp_n_; ++di) {
+                    const uint32_t want = t.is_mtp ? tpmx_plan.mtp_lead_exp[(size_t) di] : tpmx_plan.lead_exp[(size_t) di][il];
+                    const uint32_t n = (uint32_t) std::min<uint64_t>(
+                        std::min<uint32_t>(want, n_exp_ - n_on_cards), tpmx_lead_rem[(size_t) di] / pair_bytes);
+                    n_card[(size_t) di] = n;
+                    n_on_cards += n;
+                    tpmx_lead_rem[(size_t) di] -= (uint64_t) n * pair_bytes;
+                }
+                uint32_t n_helper = t.is_mtp ? tpmx_plan.mtp_helper_exp : tpmx_plan.helper_exp[il];
+                n_helper = (uint32_t) std::min<uint64_t>(std::min<uint32_t>(n_helper, n_exp_ - n_on_cards),
+                                                         tpmx_helper_rem / pair_bytes);
+                tpmx_helper_rem -= (uint64_t) n_helper * pair_bytes;
+
+                const size_t prof_idx = t.is_mtp ? (size_t) n_layer_ : (size_t) il;
+                std::vector<uint64_t> init_hits;
+                if (prof_idx < loaded_profile_hits_.size() && loaded_profile_hits_[prof_idx].size() == n_exp_) {
+                    init_hits = loaded_profile_hits_[prof_idx];
+                }
+                const std::vector<uint32_t> order = rank_experts_by_hits(n_exp_, init_hits);
+                const std::vector<int8_t>   owner = deal_ranked_to_leads(order, n_card);
+
+                l.has_helper   = true;
+                l.n_helper_exp = n_helper;
+                l.exp_tier.assign(n_exp_, 2);
+                l.exp_loc.assign(n_exp_, 2);
+                l.exp_lead.assign(n_exp_, (int8_t) -1);
+                l.ssd_slot.assign(n_exp_, -1);
+                l.mixed_exp_hits = init_hits.empty() ? std::vector<uint64_t>(n_exp_, 0) : init_hits;
+                l.exp_score.assign(n_exp_, 0.0f);
+                if (!init_hits.empty()) {
+                    uint64_t mx_h = 1;
+                    for (uint64_t h : init_hits) { if (h > mx_h) { mx_h = h; } }
+                    for (uint32_t e = 0; e < n_exp_; ++e) {
+                        l.exp_score[e] = 8.0f * (float) ((double) init_hits[e] / (double) mx_h);
+                    }
+                }
+                l.helper_up_ptrs_h.assign(n_exp_, nullptr);
+                l.helper_dn_ptrs_h.assign(n_exp_, nullptr);
+                l.ssd_gen.assign(n_exp_, 0);
+                auto & files_vec = (t.is_mtp && m.mtp_file() != nullptr) ? mtp_files_ : m_files_;
+                l.up_df = t.ffn_up_exps->part < files_vec.size() ? files_vec[t.ffn_up_exps->part].get() : nullptr;
+                l.dn_df = t.ffn_down_exps->part < files_vec.size() ? files_vec[t.ffn_down_exps->part].get() : nullptr;
+                l.up_file_off = t.ffn_up_exps->file_offset;
+                l.dn_file_off = t.ffn_down_exps->file_offset;
+
+                // 1) each card's experts, in its VRAM
+                for (int di = 0; di < tp_n_; ++di) {
+                    LayerGpu & lc = lv[(size_t) di];
+                    lc.up_ptrs_h.assign(n_exp_, nullptr);
+                    lc.dn_ptrs_h.assign(n_exp_, nullptr);
+                    lc.n_lead_exp       = n_card[(size_t) di];
+                    lc.n_lead_tbl       = n_card[(size_t) di];
+                    lc.has_lead_experts = n_card[(size_t) di] > 0;
+                    if (n_card[(size_t) di] == 0) { continue; }
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    const size_t ub = (size_t) n_card[(size_t) di] * l.up_stride;
+                    const size_t db = (size_t) n_card[(size_t) di] * l.dn_stride;
+                    uint8_t * up_vram_d = nullptr;
+                    uint8_t * dn_vram_d = nullptr;
+                    NCCK(cudaMalloc(&up_vram_d, ub));
+                    NCCK(cudaMalloc(&dn_vram_d, db));
+                    uint32_t j = 0;
+                    for (uint32_t r = 0; r < n_on_cards && j < n_card[(size_t) di]; ++r) {
+                        const uint32_t e = order[r];
+                        if (owner[e] != (int8_t) di) { continue; }
+                        load_h2d(up_vram_d + (size_t) j * l.up_stride, l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+                        load_h2d(dn_vram_d + (size_t) j * l.dn_stride, l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+                        lc.up_ptrs_h[e] = up_vram_d + (size_t) j * l.up_stride;
+                        lc.dn_ptrs_h[e] = dn_vram_d + (size_t) j * l.dn_stride;
+                        l.exp_tier[e]   = 0;
+                        l.exp_loc[e]    = 0;
+                        l.exp_lead[e]   = (int8_t) di;
+                        ++j;
+                    }
+                    allocs_.emplace_back(di, up_vram_d);
+                    allocs_.emplace_back(di, dn_vram_d);
+                    uploaded_vram += ub + db;
+                    if (t.is_mtp) { devs_[(size_t) di].vram_drafter += ub + db; }
+                    else          { devs_[(size_t) di].vram_pool += ub + db; }
+                    tpmx_dev_slots_[(size_t) di] += (int64_t) n_card[(size_t) di];
+                }
+                l.n_lead_exp = n_on_cards;   // (the primary's: every card's together, what the tiers count as "lead")
+                if (!t.is_mtp) { exp_vram_cnt += n_on_cards; }
+
+                // 2) the helper's pool: the next n_helper experts, read where the file is mapped or uploaded
+                cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                {
+                    uint8_t * h_up_dir = devs_[(size_t) helper_di_].uma_direct
+                                             ? lookup_direct_ptr(t.ffn_up_exps->data, t.ffn_up_exps->nbytes)
+                                             : nullptr;
+                    uint8_t * h_dn_dir = devs_[(size_t) helper_di_].uma_direct
+                                             ? lookup_direct_ptr(t.ffn_down_exps->data, t.ffn_down_exps->nbytes)
+                                             : nullptr;
+                    const size_t ub = (size_t) n_helper * l.up_stride;
+                    const size_t db = (size_t) n_helper * l.dn_stride;
+                    if (h_up_dir && h_dn_dir) {
+                        l.helper_up_direct = h_up_dir;
+                        l.helper_dn_direct = h_dn_dir;
+                        for (uint32_t j = 0; j < n_helper; ++j) {
+                            const uint32_t e = order[n_on_cards + j];
+                            l.exp_tier[e]         = 0;
+                            l.exp_loc[e]          = 1;
+                            l.helper_up_ptrs_h[e] = h_up_dir + (size_t) e * l.up_stride;
+                            l.helper_dn_ptrs_h[e] = h_dn_dir + (size_t) e * l.dn_stride;
+                        }
+                        uploaded_vram     += ub + db;
+                        uma_direct_bytes_ += ub + db;
+                    } else if (n_helper > 0) {
+                        uint8_t * h_up_d = nullptr;
+                        uint8_t * h_dn_d = nullptr;
+                        NCCK(cudaMalloc(&h_up_d, ub));
+                        NCCK(cudaMalloc(&h_dn_d, db));
+                        for (uint32_t j = 0; j < n_helper; ++j) {
+                            const uint32_t e = order[n_on_cards + j];
+                            load_h2d(h_up_d + (size_t) j * l.up_stride, l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+                            load_h2d(h_dn_d + (size_t) j * l.dn_stride, l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+                            l.exp_tier[e]         = 0;
+                            l.exp_loc[e]          = 1;
+                            l.helper_up_ptrs_h[e] = h_up_d + (size_t) j * l.up_stride;
+                            l.helper_dn_ptrs_h[e] = h_dn_d + (size_t) j * l.dn_stride;
+                        }
+                        allocs_.emplace_back(helper_di_, h_up_d);
+                        allocs_.emplace_back(helper_di_, h_dn_d);
+                        uploaded_vram += ub + db;
+                    }
+                    devs_[(size_t) helper_di_].vram_helper += ub + db;
+                    tpmx_dev_slots_[(size_t) helper_di_] += (int64_t) n_helper;
+                    if (!t.is_mtp) { exp_helper_cnt += n_helper; }
+                    const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+                    NCCK(cudaMalloc(reinterpret_cast<void **>(&l.helper_up_table_d), tbytes));
+                    NCCK(cudaMalloc(reinterpret_cast<void **>(&l.helper_dn_table_d), tbytes));
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_up_table_d),
+                                    l.helper_up_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_dn_table_d),
+                                    l.helper_dn_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+                    allocs_.emplace_back(helper_di_, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.helper_up_table_d)));
+                    allocs_.emplace_back(helper_di_, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.helper_dn_table_d)));
+                    uploaded_vram += 2u * tbytes;
+                }
+
+                // 3) the rest: the RAM tier, then the NVMe ring - the helper's when it sits on unified memory
+                //    (helper_overflow_), else the first card's, through its table
+                cudaSetDevice(devs_[0].runtime);
+                const uint32_t n_rem = n_exp_ - n_on_cards - n_helper;
+                l.ovf_helper   = helper_overflow_ && devs_[(size_t) helper_di_].integrated && n_rem > 0;
+                l.n_lead_tbl   = n_card[0] + (l.ovf_helper ? 0u : n_rem);
+                l.n_helper_tbl = n_helper + (l.ovf_helper ? n_rem : 0u);
+                uint32_t n_ram_here = 0;
+                if (n_rem > 0) {
+                    const uint32_t n_ram = (uint32_t) std::min<uint64_t>(n_rem, tpmx_ram_rem / pair_bytes);
+                    if (n_ram > 0) {
+                        uint8_t * up_ram_h = nullptr, * dn_ram_h = nullptr;
+                        uint8_t * up_ram_d = nullptr, * dn_ram_d = nullptr;
+                        const size_t ub = (size_t) n_ram * l.up_stride;
+                        const size_t db = (size_t) n_ram * l.dn_stride;
+                        if (cudaHostAlloc(&up_ram_h, ub, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                            cudaHostAlloc(&dn_ram_h, db, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                            if (l.ovf_helper) { cudaSetDevice(devs_[(size_t) helper_di_].runtime); }
+                            NCCK(cudaHostGetDevicePointer(&up_ram_d, up_ram_h, 0));
+                            NCCK(cudaHostGetDevicePointer(&dn_ram_d, dn_ram_h, 0));
+                            if (l.ovf_helper) { cudaSetDevice(devs_[0].runtime); }
+                            for (uint32_t j = 0; j < n_ram; ++j) {
+                                const uint32_t e = order[n_on_cards + n_helper + j];
+                                std::memcpy(up_ram_h + (size_t) j * l.up_stride,
+                                            l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+                                std::memcpy(dn_ram_h + (size_t) j * l.dn_stride,
+                                            l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+                                l.exp_tier[e] = 1;
+                                l.exp_loc[e]  = 2;
+                                if (l.ovf_helper) {
+                                    l.helper_up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
+                                    l.helper_dn_ptrs_h[e] = dn_ram_d + (size_t) j * l.dn_stride;
+                                } else {
+                                    l.up_ptrs_h[e] = up_ram_d + (size_t) j * l.up_stride;
+                                    l.dn_ptrs_h[e] = dn_ram_d + (size_t) j * l.dn_stride;
+                                }
+                            }
+                            host_pinned_allocs_.push_back(up_ram_h);
+                            host_pinned_allocs_.push_back(dn_ram_h);
+                            ram_bytes_pinned += ub + db;
+                            tpmx_ram_rem     -= (uint64_t) n_ram * pair_bytes;
+                            n_ram_here        = n_ram;
+                            if (!t.is_mtp) { exp_ram_cnt += n_ram; }
+                        } else {
+                            (void) cudaGetLastError();
+                            if (up_ram_h) { cudaFreeHost(up_ram_h); }
+                            if (dn_ram_h) { cudaFreeHost(dn_ram_h); }
+                        }
+                    }
+                }
+                uint32_t ssd_here = 0;
+                for (uint32_t e = 0; e < n_exp_; ++e) {
+                    if (l.exp_tier[e] == 2) { ++ssd_here; }
+                }
+                if (ssd_here > 0) {
+                    l.has_ssd = true;
+                    any_ssd = true;
+                    ssd_bytes_total += (uint64_t) ssd_here * pair_bytes;
+                    if (!t.is_mtp) { exp_ssd_cnt += ssd_here; }
+                }
+                l.has_lead_experts = (n_card[0] > 0 || (!l.ovf_helper && (n_ram_here > 0 || ssd_here > 0)));
+                const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+                if (l.ovf_helper && n_ram_here > 0) {   // (the helper's tables went up before the RAM tier)
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_up_table_d),
+                                    l.helper_up_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_dn_table_d),
+                                    l.helper_dn_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+                }
+                // 4) each card's pointer tables: an expert the card does not hold stays null in them
+                for (int di = 0; di < tp_n_; ++di) {
+                    LayerGpu & lc = lv[(size_t) di];
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaMalloc(reinterpret_cast<void **>(&lc.up_table_d), tbytes));
+                    NCCK(cudaMalloc(reinterpret_cast<void **>(&lc.dn_table_d), tbytes));
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(lc.up_table_d), lc.up_ptrs_h.data(), tbytes,
+                                    cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(lc.dn_table_d), lc.dn_ptrs_h.data(), tbytes,
+                                    cudaMemcpyHostToDevice));
+                    allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(lc.up_table_d)));
+                    allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(lc.dn_table_d)));
+                    uploaded_vram += 2u * tbytes;
+                }
+                cudaSetDevice(devs_[0].runtime);
+                l.exch_idx = alloc_helper_exch_slot();
+            };
+
             auto upload_tp_layer = [&](const layer_tensors & t, uint32_t il, int g_idx, int s_idx,
                                        std::vector<LayerGpu> & dst_vec) {
                 dst_vec.resize((size_t) tp_n_);
@@ -22465,11 +22826,15 @@ class cuda_backend final : public backend {
                             l.ffn_down = upload_col_slice(t.ffn_down, di, fd0_l[(size_t) di], fdn_l[(size_t) di], uploaded_vram);
                         } else {
                             if (!t.is_mtp) { l.hc_moe_read = upload_float_dev(*t.hc_moe_read, di, uploaded_vram); }
-                            if (!t.ffn_pre_exp_norm) {
+                            // (MAYA_NC_TP_MIXED runs such a block: its router then reads the FFN-normed state,
+                            //  run_mtp_batch_tp_impl)
+                            if (!t.ffn_pre_exp_norm && !(tp_mixed_ && t.is_mtp)) {
                                 throw error("cuda backend: an MTP block without a shortcut norm is not supported in "
                                             "tensor-parallel mode (--drafting off, or the pipeline layout)");
                             }
-                            l.ffn_pre_exp_norm = upload_float_dev(*t.ffn_pre_exp_norm, di, uploaded_vram);
+                            l.ffn_pre_exp_norm = t.ffn_pre_exp_norm
+                                                     ? upload_float_dev(*t.ffn_pre_exp_norm, di, uploaded_vram)
+                                                     : nullptr;
                             l.router_bias_d = upload_float_dev(*t.ffn_exp_probs_b, di, uploaded_vram);
                             l.ffn_routed_norm = upload_float_dev(*t.ffn_routed_norm, di, uploaded_vram);
                             l.ffn_gate_inp = upload_mat_dev(t.ffn_gate_inp, di, uploaded_vram);
@@ -22478,6 +22843,25 @@ class cuda_backend final : public backend {
                             l.ffn_up_shexp = upload_row_slice(t.ffn_up_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
                             l.ffn_down_shexp = upload_col_slice(t.ffn_down_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
 
+                            if (tp_mixed_) {
+                                // whole experts, on pointer tables (upload_tpmx_experts, once every card's record is
+                                // filled): here only what the launches read of the tensors
+                                auto exp_meta = [&](const gguf_tensor * tp) -> DevMat {
+                                    DevMat dm;
+                                    dm.type = tp->type;
+                                    dm.n_in = tp->ne[0];
+                                    dm.n_out = tp->ne[1];
+                                    dm.rb = row_bytes(tp->type, tp->ne[0]);
+                                    dm.expert_stride = dm.rb * (uint64_t) tp->ne[1];
+                                    return dm;
+                                };
+                                l.ffn_up_exps   = exp_meta(t.ffn_up_exps);
+                                l.ffn_down_exps = exp_meta(t.ffn_down_exps);
+                                l.up_stride     = l.ffn_up_exps.expert_stride;
+                                l.dn_stride     = l.ffn_down_exps.expert_stride;
+                                l.h_up_src      = t.ffn_up_exps->data;
+                                l.h_dn_src      = t.ffn_down_exps->data;
+                            } else {
                             // Sharded MXFP4 experts (weighted uneven shard per device)
                             const uint64_t up_rb = row_bytes(t.ffn_up_exps->type, L_);
                             const uint64_t up_st_full = up_rb * (uint64_t) Fx_;
@@ -22503,20 +22887,24 @@ class cuda_backend final : public backend {
                             allocs_.emplace_back(di, p_dn);
                             uploaded_vram += (uint64_t) n_exp_ * dn_st_loc;
                             l.ffn_down_exps = {p_dn, t.ffn_down_exps->type, sh.fx_n, L_, dn_rb_loc, dn_st_loc};
+                            }
                         }
                     }
                     const uint64_t d_di = uploaded_vram - b0_di;
                     if (t.is_mtp) {
                         devs_[(size_t) di].vram_drafter += d_di;
                     } else {
-                        const uint64_t exp_b = (t.ffn == ffn_kind::moe)
+                        // (tensor-parallel leads + helper: no expert went up yet, upload_tpmx_experts counts its own)
+                        const uint64_t exp_b = (t.ffn == ffn_kind::moe && !tp_mixed_)
                             ? (uint64_t) n_exp_ * (l.ffn_up_exps.expert_stride + l.ffn_down_exps.expert_stride)
                             : 0u;
                         devs_[(size_t) di].vram_pool += exp_b;
                         devs_[(size_t) di].vram_weights += (d_di > exp_b) ? (d_di - exp_b) : 0u;
                     }
                 }
-                if (host_regs_.regions.empty() && t.ffn == ffn_kind::moe) {
+                if (tp_mixed_ && t.ffn == ffn_kind::moe) {
+                    upload_tpmx_experts(t, il, dst_vec);
+                } else if (host_regs_.regions.empty() && t.ffn == ffn_kind::moe) {
                     if (t.ffn_up_exps && t.ffn_up_exps->data) {
                         tiers::drop_clean_pages(t.ffn_up_exps->data, t.ffn_up_exps->nbytes);
                     }
@@ -22534,7 +22922,7 @@ class cuda_backend final : public backend {
                 else { s_idx = (int) sparse_count_++; }
                 if (t.ffn == ffn_kind::moe) {
                     ++moe_layers;
-                    exp_vram_cnt += n_exp_;
+                    if (!tp_mixed_) { exp_vram_cnt += n_exp_; }   // (there upload_tpmx_experts counts the tiers)
                 }
                 total_model_bytes += layer_bytes[il];
                 upload_tp_layer(t, il, g_idx, s_idx, layers_tp_[il]);
@@ -22542,6 +22930,69 @@ class cuda_backend final : public backend {
             if (mtp_) {
                 total_model_bytes += mtp_mand_bytes + mtp_exp_bytes;
                 upload_tp_layer(m.layers[n_layer_], n_layer_, -1, -1, mtp_tp_);
+            }
+            if (tp_mixed_) {
+                // The NVMe tier's ring, on the first card (its slots are the helper's to read when the overflow is
+                // the helper's): as the pipeline layout sizes and maps it
+                any_ssd_ = any_ssd;
+                const int rids_slots = std::max<int>(batch_max_, pre_hip_batch_max) * (int) std::max<uint32_t>(1, k_);
+                if (any_ssd) {
+                    int ssd_slots = std::min<int>(rids_slots, (int) std::max<uint32_t>(1, n_exp_));
+                    if (const char * rv = std::getenv("MAYA_NC_SSD_RING_SLOTS")) {
+                        const int want = std::atoi(rv);
+                        uint32_t most = 0;
+                        for (uint32_t il = 0; il < n_layer_; ++il) {
+                            const LayerGpu & pl = layers_tp_[il][0];
+                            if (pl.ffn == ffn_kind::moe) { most = std::max(most, n_exp_ - std::min(n_exp_, pl.n_lead_exp + pl.n_helper_exp)); }
+                        }
+                        if (mtp_ && mtp_tp_[0].ffn == ffn_kind::moe) {
+                            most = std::max(most, n_exp_ - std::min(n_exp_, mtp_tp_[0].n_lead_exp + mtp_tp_[0].n_helper_exp));
+                        }
+                        const int floor_slots = (int) std::max<uint32_t>(16, most);
+                        if (want > 0) { ssd_slots = std::min(std::max(want, floor_slots), 8192); }
+                        std::fprintf(stderr, "maya-nemochonk: NVMe ring: %d expert slots a device (asked %d, floor %d)\n",
+                                     ssd_slots, want, floor_slots);
+                    }
+                    DevCtx & d = devs_[0];
+                    cudaSetDevice(d.runtime);
+                    d.ssd_ring_slots = ssd_slots;
+                    d.ssd_ring_up_stride = tpmx_up_stride;
+                    d.ssd_ring_dn_stride = tpmx_dn_stride;
+                    ssd_ring_congruent_ = helper_overflow_ && ssd_congruent_env_;
+                    if (ssd_ring_congruent_) {
+                        d.ssd_ring_up_stride = ((tpmx_up_stride + 4095u) & ~(uint64_t) 4095u) + 4096u;
+                        d.ssd_ring_dn_stride = ((tpmx_dn_stride + 4095u) & ~(uint64_t) 4095u) + 4096u;
+                    }
+                    d.ssd_slot_owner.assign((size_t) ssd_slots, -1);
+                    d.ssd_slot_used.assign((size_t) ssd_slots, 0);
+                    NCCK(cudaHostAlloc(&d.ssd_ring_up_h, (size_t) ssd_slots * d.ssd_ring_up_stride,
+                                       cudaHostAllocMapped | cudaHostAllocPortable));
+                    NCCK(cudaHostAlloc(&d.ssd_ring_dn_h, (size_t) ssd_slots * d.ssd_ring_dn_stride,
+                                       cudaHostAllocMapped | cudaHostAllocPortable));
+                    NCCK(cudaHostGetDevicePointer(&d.ssd_ring_up_d, d.ssd_ring_up_h, 0));
+                    NCCK(cudaHostGetDevicePointer(&d.ssd_ring_dn_d, d.ssd_ring_dn_h, 0));
+                    if (helper_overflow_) {
+                        cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                        NCCK(cudaHostGetDevicePointer(&d.ssd_ring_up_hd, d.ssd_ring_up_h, 0));
+                        NCCK(cudaHostGetDevicePointer(&d.ssd_ring_dn_hd, d.ssd_ring_dn_h, 0));
+                        cudaSetDevice(d.runtime);
+                    }
+                    host_pinned_allocs_.push_back(d.ssd_ring_up_h);
+                    host_pinned_allocs_.push_back(d.ssd_ring_dn_h);
+                    ram_bytes_ += (uint64_t) ssd_slots * (tpmx_up_stride + tpmx_dn_stride);
+                    h_rids_.resize((size_t) rids_slots);
+                }
+                std::string per_card;
+                for (int di = 0; di < tp_n_; ++di) {
+                    per_card += (di ? " + " : "") + std::to_string((long long) tpmx_dev_slots_[(size_t) di]);
+                }
+                std::fprintf(stderr,
+                             "maya-nemochonk: tp-mixed: %d lead cards tensor-parallel + helper GPU%d; whole experts "
+                             "(trunk + MTP): cards %s, helper %lld; trunk: %llu lead / %llu helper / %llu RAM / %llu "
+                             "NVMe\n",
+                             tp_n_, helper_di_, per_card.c_str(), (long long) tpmx_dev_slots_[(size_t) helper_di_],
+                             (unsigned long long) exp_vram_cnt, (unsigned long long) exp_helper_cnt,
+                             (unsigned long long) exp_ram_cnt, (unsigned long long) exp_ssd_cnt);
             }
             if (token_embd_mapped_d_ != nullptr) {
                 token_embd_.d             = token_embd_mapped_d_;
@@ -23723,7 +24174,7 @@ class cuda_backend final : public backend {
             const int64_t gv_w = tp_m ? d.sh.gdp_v : GdpV_;
             const int64_t ch_w = tp_m ? (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) : (int64_t) hp.gdp_channels();
             const int64_t h_w  = tp_m ? d.sh.h_n : H_;
-            const int64_t fx_w = tp_m ? d.sh.fx_n : Fx_;
+            const int64_t fx_w = (tp_m && !tp_mixed_) ? d.sh.fx_n : Fx_;   // (whole experts there: the full width)
             const int64_t fd_w = tp_m ? d.sh.fd_n : (int64_t) Fdense_;
             const size_t qkv_sz     = (size_t) std::max<int64_t>({ch_w, h_w * D_, h_w * Vd_, 2 * E_, 1});
             const size_t buf_sz     = (size_t) std::max<int64_t>({fd_w, fx_w, (int64_t) k_ * L_, 1});
@@ -24145,7 +24596,7 @@ class cuda_backend final : public backend {
             const int64_t gv_w  = tp_m ? d.sh.gdp_v : GdpV_;
             const int64_t ch_w  = tp_m ? (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) : (int64_t) hp.gdp_channels();
             const int64_t h_w   = tp_m ? d.sh.h_n : H_;
-            const int64_t fx_w  = tp_m ? d.sh.fx_n : Fx_;
+            const int64_t fx_w  = (tp_m && !tp_mixed_) ? d.sh.fx_n : Fx_;
             const int64_t fd_w  = tp_m ? d.sh.fd_n : (int64_t) Fdense_;
             const size_t qkv_sz = (size_t) std::max<int64_t>({ch_w, h_w * D_, h_w * Vd_, 2 * E_, 1});
             const size_t buf_sz = (size_t) std::max<int64_t>({fd_w, fx_w, (int64_t) k_ * L_, 1});
@@ -24544,7 +24995,9 @@ class cuda_backend final : public backend {
         if (tp_) {
             // Auto-detect full peer-to-peer access across selected GPUs (opt-out via MAYA_NC_AR_P2P=0)
             const int ar_p2p_env = env_flag("MAYA_NC_AR_P2P");
-            bool p2p_ok = (ar_p2p_env != 0);
+            // (MAYA_NC_TP_MIXED: the rows stay in host-mapped memory - a kernel of one card never spins on a flag
+            //  in the other card's VRAM while that card's host thread is in a driver call for the helper or the NVMe)
+            bool p2p_ok = (ar_p2p_env != 0) && !tp_mixed_;
             bool p2p_can = p2p_ok;
             std::vector<std::pair<int, int>> ar_newly_enabled;
             auto disable_ar_enabled = [&]() {
@@ -25702,6 +26155,11 @@ class cuda_backend final : public backend {
             desc += ar_p2p_ ? (ar_buf_.p2p_push ? ", P2P-push" : ", P2P") : ", host-AR";
             if (ar_p2p_vmm_) { desc += "-vmm"; }
             desc += ar_f16_ ? "-f16)" : "-f32)";
+            if (tp_mixed_) {
+                desc += " + helper [experts whole: " + std::to_string(exp_vram_cnt) + " lead VRAM, " +
+                        std::to_string(exp_helper_cnt) + " helper VRAM, " + std::to_string(exp_ram_cnt) + " RAM, " +
+                        std::to_string(exp_ssd_cnt) + " SSD]";
+            }
             if (mtp_) { desc += " +MTP"; }
             if (kv_auto_ || kv_stream_on_) {
                 desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
@@ -25830,7 +26288,19 @@ class cuda_backend final : public backend {
         mem_.ram_used = ram_bytes_;
         {
             uint64_t ev_b = 0, er_b = 0, es_b = 0;
-            if (tp_) {
+            if (tp_mixed_) {
+                for (const auto & lv : layers_tp_) {
+                    if (lv.empty() || lv[0].ffn != ffn_kind::moe) { continue; }
+                    const LayerGpu & l = lv[0];   // (the block's primary: every card's experts and the tiers)
+                    const uint64_t pb = l.up_stride + l.dn_stride;
+                    ev_b += (uint64_t) l.n_lead_exp * pb;
+                    er_b += (uint64_t) l.n_helper_exp * pb;
+                    for (uint8_t tr : l.exp_tier) {
+                        if (tr == 1u)      { er_b += pb; }
+                        else if (tr == 2u) { es_b += pb; }
+                    }
+                }
+            } else if (tp_) {
                 for (const auto & lv : layers_tp_) {
                     if (lv.empty() || lv[0].ffn != ffn_kind::moe) { continue; }
                     for (const auto & l : lv) {
@@ -26284,9 +26754,11 @@ class cuda_backend final : public backend {
                        ((uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_layer_b +
                         (uint64_t) gdp_count_ * (conv_b + s_b));
                 kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_ram_layer_b;
-                slots = (int64_t) info_.experts_total;
+                slots = tp_mixed_ ? (di < tpmx_dev_slots_.size() ? tpmx_dev_slots_[di] : 0) : (int64_t) info_.experts_total;
                 la = 0;
                 lb = (int) n_layer_;
+            } else if (tp_mixed_) {
+                slots = di < tpmx_dev_slots_.size() ? tpmx_dev_slots_[di] : 0;   // (the helper: its pool, no block)
             } else {
                 uint32_t n_sp_di = 0, n_gdp_di = 0;
                 bool has_l = false;
@@ -27422,6 +27894,16 @@ class cuda_backend final : public backend {
     }
 #endif
     int tp_n_ = 1;
+    // MAYA_NC_TP_MIXED=1: tensor-parallel lead cards beside the helper.  The devices [0, tp_n_) are the members -
+    // every one runs every block, its dense tensors sliced - and each holds whole routed experts of every block
+    // (its own pointer tables, layers_tp_[il][di]); the helper, devs_[helper_di_], computes the experts no card
+    // holds and is no member: no slice, no all-reduce.  tp_ and mixed_helper_ are both set.  The first card's layer
+    // record is the block's primary (prim_layer()): the tiers, the helper's tables, the exchange slot
+    bool tp_mixed_ = false;
+    std::vector<int64_t> tpmx_dev_slots_;   // whole routed experts a device holds, trunk + MTP (the VRAM report)
+    int      tp_ids_check_ = 0;        // MAYA_NC_TP_IDS_CHECK=N: the first N MoE blocks' routed ids, card against card
+    uint64_t tp_ids_checked_ = 0, tp_ids_bad_ = 0;
+    std::vector<int32_t> tp_ids_h_[2];
     // Mixed-GPU (discrete lead(s) + unified-memory helper) state
     bool mixed_helper_ = false;
     bool mixed_overlap_ = true;
@@ -27492,8 +27974,12 @@ class cuda_backend final : public backend {
     // and every N rounds one stderr line gives the mean milliseconds a round per phase and where the routed ids were.
     // A prompt batch (more than 8 rows) is timed the same way and gets a line of its own ("batch stats").
     // MAYA_NC_ROUND_STATS_FILE=path: the timer stays off until that file exists (one load, untimed then timed).
+    // RS_AR (the last phase of the line, "ar"): the all-reduces of the tensor-parallel leads + helper layout
+    // (MAYA_NC_TP_MIXED) - there every phase ends when every card is idle (tpmx_rs_sync), a lead card's own experts
+    // and the wait for the other cards' are "lead-down", and "write" is the read of the FFN input (the mixer's write
+    // is fused into its all-reduce).  0 in the pipeline layouts.
     enum { RS_OUT, RS_EMBED, RS_READ, RS_ROUTE, RS_SSD, RS_GDP, RS_SPARSE, RS_DENSE, RS_SHEXP, RS_LEAD_UP, RS_LEAD_EXP, RS_HELPER,
-           RS_LATENT_UP, RS_WRITE, RS_HOP, RS_HEAD, RS_MTP, RS_TALLY, RS_N };
+           RS_LATENT_UP, RS_WRITE, RS_HOP, RS_HEAD, RS_MTP, RS_TALLY, RS_AR, RS_N };
     int      rs_every_ = 0;
     bool     rs_on_ = false;       // this round is timed
     std::string rs_file_;          // MAYA_NC_ROUND_STATS_FILE; emptied once the file was seen
@@ -27551,7 +28037,8 @@ class cuda_backend final : public backend {
         rs_ctx_ = RS_OUT;
         if (rs_big_) {
             static const char * const bnames[RS_N] = {"out", "embed", "read", "route", "ssd", "gdp", "sparse", "dense", "shexp",
-                                                      "lead-up", "lead-down", "helper", "latent-up", "write", "hop", "head", "mtp", "tally"};
+                                                      "lead-up", "lead-down", "helper", "latent-up", "write", "hop", "head", "mtp", "tally",
+                                                      "ar"};
             double tot = 0.0;
             std::string line;
             char buf[96];
@@ -27582,7 +28069,8 @@ class cuda_backend final : public backend {
         rs_rows_ += (uint64_t) T;
         if (rs_rounds_ < (uint64_t) rs_every_) { return; }
         static const char * const names[RS_N] = {"out", "embed", "read", "route", "ssd", "gdp", "sparse", "dense", "shexp",
-                                                 "lead-up", "lead-down", "helper", "latent-up", "write", "hop", "head", "mtp", "tally"};
+                                                 "lead-up", "lead-down", "helper", "latent-up", "write", "hop", "head", "mtp", "tally",
+                                                 "ar"};
         double tot = 0.0;
         for (double v : rs_us_) { tot += v; }
         const double n = (double) rs_rounds_;
@@ -31981,15 +32469,21 @@ class cuda_backend final : public backend {
         cudaSetDevice(lead.runtime);
     }
 
+    // tp_partial (tensor-parallel leads + helper, tpmx_experts): l is the block's primary on the first card.  The
+    // shared expert is sliced across the cards and already launched, and the routed sum is not complete here - the
+    // other cards hold their partials - so this ends with w.routed = the first card's partial + the helper's sum,
+    // and the caller's pair all-reduce, routed norm and latent-up follow on every card.
     void finish_helper_moe(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st,
-                           bool combine_add = true, bool use_flag_sync = false) {
+                           bool combine_add = true, bool use_flag_sync = false, bool tp_partial = false) {
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
         HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
 
         // 1. Run shared expert on Lead (still overlapping Helper)
-        launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
-        rs_tick(RS_SHEXP, st);
+        if (!tp_partial) {
+            launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
+            rs_tick(RS_SHEXP, st);
+        }
 
         // 2. Run Lead's hot routed experts on Lead (still overlapping Helper; skipped on small-T when Helper runs all k)
         const bool mtp_split = use_flag_sync && layer_can_mtp_split(l, T);
@@ -32060,12 +32554,17 @@ class cuda_backend final : public backend {
                     add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, w.routed_norm, T * (int) L_);
                 }
                 NCCK(cudaGetLastError());
+            } else if (lead_zc && tp_partial) {   // (the pair all-reduce reads the card's partial from w.routed)
+                NCCK(cudaMemsetAsync(w.routed, 0, lat_bytes, st));
+                add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, ex.d_lead_out, T * (int) L_);
+                NCCK(cudaGetLastError());
             } else if (lead_zc) {
                 routed_in = ex.d_lead_out;
             } else {
                 NCCK(cudaMemcpyAsync(w.routed, ex.h_out, lat_bytes, cudaMemcpyHostToDevice, st));
             }
             rs_tick(RS_HELPER, st);
+            if (tp_partial) { return; }
 
             // 4. Routed RMSNorm + latent_up + combine with shared expert (or leave split for fused wide_write_add2)
             launch_rmsnorm_bf16_gemm(w, routed_in, l.ffn_routed_norm, w.routed_norm,
@@ -37827,6 +38326,153 @@ class cuda_backend final : public backend {
         run_moe_shexp_slice_tp_dev(di, l, w, 0, T, st);
     }
 
+    // ---- Tensor-parallel leads + helper (MAYA_NC_TP_MIXED): a MoE block's routed part ------------------------------
+    // Every card runs the block's dense tensors sliced, as in the tensor-parallel layout; the routed experts are
+    // whole.  Every card routes (the same ids on each: the same kernels on the same all-reduced state) and computes
+    // the picked experts it holds through its own pointer tables; the first card also talks to the helper, as the
+    // lead of a block does in the pipeline layout (dispatch_moe_router_and_helper, finish_helper_moe).  The block's
+    // pair all-reduce then sums the cards' partials - the helper's rides in the first card's.
+
+    // Round stats: a phase ends when every card's stream is idle.  All of a phase's launches are out before this - a
+    // card's all-reduce kernel waits for the other cards' - and the first card is the current device after it.
+    void tpmx_rs_sync(int ph) {
+        if (!rs_on_) { return; }
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+        }
+        cudaSetDevice(devs_[0].runtime);
+        rs_add(ph);
+    }
+
+    // The router and the latent on a card that is not the first: the launches of the first step of
+    // dispatch_moe_router_and_helper, in its order, on this card's copies of the matrices.
+    void route_moe_tp_peer(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
+        bool fused_rl = false;
+        if (T <= 8 && l.ffn_gate_inp.type == T_BF16 && l.ffn_latent_down.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 2;
+            p.W[0] = reinterpret_cast<const uint16_t *>(l.ffn_gate_inp.d);
+            p.y[0] = w.router_logits; p.n_out[0] = (int) l.ffn_gate_inp.n_out; p.y_stride[0] = (int) n_exp_;
+            p.W[1] = reinterpret_cast<const uint16_t *>(l.ffn_latent_down.d);
+            p.y[1] = w.latent;        p.n_out[1] = (int) l.ffn_latent_down.n_out; p.y_stride[1] = (int) L_;
+            p.cum_out[0] = 0; p.cum_out[1] = p.n_out[0]; p.cum_out[2] = p.n_out[0] + p.n_out[1];
+            fused_rl = try_launch_bf16_fused(w, p, w.shortcut, (int) E_, (int) E_, T, st);
+        }
+        if (!fused_rl) {
+            launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
+                        has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
+        }
+        if (n_exp_ <= 512) {
+            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+        } else {
+            router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                     m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                     m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+        }
+        NCCK(cudaGetLastError());
+        if (!fused_rl) {
+            const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_) ||
+                                  (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+                                   (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
+            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
+        }
+    }
+
+    // MAYA_NC_TP_IDS_CHECK=N: the routed ids of the first N MoE blocks, read back from every card and compared with
+    // the first card's.  The cards add their partial sums on the premise that they picked the same experts.
+    void tpmx_check_ids(const LayerGpu & l0, int T) {
+        const size_t n = (size_t) T * (size_t) k_;
+        tp_ids_h_[0].resize(n);
+        tp_ids_h_[1].resize(n);
+        cudaSetDevice(devs_[0].runtime);
+        NCCK(cudaMemcpyAsync(tp_ids_h_[0].data(), devs_[0].ws.router_ids, n * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, devs_[0].stream));
+        NCCK(cudaStreamSynchronize(devs_[0].stream));
+        for (int di = 1; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            NCCK(cudaMemcpyAsync(tp_ids_h_[1].data(), d.ws.router_ids, n * sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, d.stream));
+            NCCK(cudaStreamSynchronize(d.stream));
+            size_t bad = 0, first = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (tp_ids_h_[0][i] != tp_ids_h_[1][i]) {
+                    if (bad == 0) { first = i; }
+                    ++bad;
+                }
+            }
+            if (bad > 0) {
+                ++tp_ids_bad_;
+                std::fprintf(stderr,
+                             "maya-nemochonk: tp-mixed ids check: block %u%s, %d rows: card %d differs from card 0 in "
+                             "%zu of %zu routed ids (first: row %zu slot %zu, %d against %d)\n",
+                             (unsigned) l0.layer_idx, l0.is_mtp ? " (MTP)" : "", T, di, bad, n,
+                             first / (size_t) k_, first % (size_t) k_,
+                             (int) tp_ids_h_[1][first], (int) tp_ids_h_[0][first]);
+            }
+        }
+        cudaSetDevice(devs_[0].runtime);
+        if (++tp_ids_checked_ == (uint64_t) tp_ids_check_) {
+            std::fprintf(stderr, "maya-nemochonk: tp-mixed ids check: %llu MoE blocks compared, %llu with a difference\n",
+                         (unsigned long long) tp_ids_checked_, (unsigned long long) tp_ids_bad_);
+        }
+    }
+
+    // Step 1, once w.shortcut is on every card.  Every card routes; the first one also stages what the block picked
+    // from the NVMe tier and sends the helper its request.  The other cards go first: the first card's host thread
+    // may wait in here (the ids' read-back, an NVMe read), and nothing of theirs waits on it - no all-reduce of this
+    // block is queued yet.  Returns the exchange slot.
+    int tpmx_route(std::vector<LayerGpu> & lv, int T) {
+        for (int di = tp_n_ - 1; di >= 1; --di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            route_moe_tp_peer(lv[(size_t) di], d.ws, T, d.stream);
+        }
+        DevCtx & d0 = devs_[0];
+        cudaSetDevice(d0.runtime);
+        const int slot = exch_slot_;
+        exch_slot_ ^= 1;
+        dispatch_moe_router_and_helper(lv[0], d0.ws, T, slot, d0.stream);
+        if (tp_ids_check_ > 0 && tp_ids_checked_ < (uint64_t) tp_ids_check_) { tpmx_check_ids(lv[0], T); }
+        tpmx_rs_sync(RS_ROUTE);
+        return slot;
+    }
+
+    // Step 2, once w.ffn_in is on every card: each card's slice of the shared expert (w.ffn_out) and its own routed
+    // experts through its pointer tables (w.routed: a partial sum - moe_down_reduce_kernel leaves out the slots of
+    // the experts a table does not name); on the first card the helper's sum joins its partial.  The other cards
+    // again first: the first card's host thread may wait for the NVMe reads of a split batch.
+    void tpmx_experts(std::vector<LayerGpu> & lv, int T, int slot) {
+        for (int di = tp_n_ - 1; di >= 0; --di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            run_moe_shexp_slice_tp_dev(di, lv[(size_t) di], d.ws, 0, T, d.stream);
+        }
+        tpmx_rs_sync(RS_SHEXP);
+        for (int di = tp_n_ - 1; di >= 1; --di) {
+            DevCtx & d = devs_[(size_t) di];
+            LayerGpu & l = lv[(size_t) di];
+            Workspace & w = d.ws;
+            cudaSetDevice(d.runtime);
+            if (l.has_lead_experts) {
+                launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
+                                        w, w.latent, w.router_ids, w.router_wts, w.routed, T, d.stream,
+                                        (int) l.n_lead_tbl);
+            } else {
+                NCCK(cudaMemsetAsync(w.routed, 0, (size_t) T * (size_t) L_ * sizeof(float), d.stream));
+            }
+            NCCK(cudaGetLastError());
+        }
+        DevCtx & d0 = devs_[0];
+        cudaSetDevice(d0.runtime);
+        finish_helper_moe(lv[0], d0.ws, T, slot, d0.stream, /*combine_add=*/false, /*use_flag_sync=*/false,
+                          /*tp_partial=*/true);
+        tpmx_rs_sync(RS_LEAD_EXP);   // (what the other cards' experts took beyond the first card's and the helper's)
+    }
+
     uint32_t run_mtp_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
                                    int h_src_mode, bool want_h_out, bool want_logits, bool want_top,
                                    bool use_sel, bool use_d_pos0, bool want_full_logits = false) {
@@ -37931,8 +38577,14 @@ class cuda_backend final : public backend {
         static const bool mtp_p2p_ov_en = (env_flag("MAYA_NC_AR_OVERLAP") != 0 &&
                                            env_flag("MAYA_NC_TP_AR_OVERLAP") != 0 &&
                                            env_flag("MAYA_NC_P2P_AR_OVERLAP") != 0);
-        const bool ov_p2p_mtp_moe = mtp_p2p_ov_en && !use_dma_ar && ar_buf_.p2p_push &&
+        const bool ov_p2p_mtp_moe = mtp_p2p_ov_en && !use_dma_ar && ar_buf_.p2p_push && !tp_mixed_ &&
                                     (mtp_tp_[0].ffn == ffn_kind::moe) && (devs_[0].ar_stream != nullptr);
+        // Tensor-parallel leads + helper: the block's routed experts are whole (tpmx_route / tpmx_experts).  With a
+        // shortcut norm the router's input exists before the attention and the helper computes beside it; without
+        // one (NemoChonk Flash's MTP block) the router reads the FFN-normed state, after the attention's all-reduce.
+        const bool tpmx_moe      = tp_mixed_ && mtp_tp_[0].ffn == ffn_kind::moe;
+        const bool tpmx_shortcut = tpmx_moe && mtp_tp_[0].ffn_pre_exp_norm != nullptr;
+        int        tpmx_slot     = -1;
         for (int di = 0; di < tp_n_; ++di) {
             DevCtx & d = devs_[(size_t) di];
             LayerGpu & l = mtp_tp_[(size_t) di];
@@ -37952,9 +38604,21 @@ class cuda_backend final : public backend {
             }
             launch_gemm(w, l.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, d.stream);
             launch_rmsnorm(w.final_mixed, l.attn_norm, w.x, (int) E_, T, d.stream);
-            if (l.ffn == ffn_kind::moe) {
+            if (l.ffn == ffn_kind::moe && l.ffn_pre_exp_norm != nullptr) {
                 launch_rmsnorm(w.final_mixed, l.ffn_pre_exp_norm, w.shortcut, (int) E_, T, d.stream);
             }
+            if (tpmx_shortcut && di + 1 == tp_n_) {   // (w.shortcut is queued on every card: route, then the attention)
+                tpmx_slot = tpmx_route(mtp_tp_, T);
+                for (int dj = 0; dj < tp_n_; ++dj) {
+                    DevCtx & dd = devs_[(size_t) dj];
+                    cudaSetDevice(dd.runtime);
+                    run_sparse_kv_tp_dev(dj, mtp_tp_[(size_t) dj], st.mtp_kv_tp[(size_t) dj], dd.ws, pos0, T, use_sel,
+                                         use_d_pos0, dd.stream, st.kv_mode);
+                    NCCK(cudaGetLastError());   // (the all-reduce: the separate launch loop below, as without the helper)
+                }
+                continue;
+            }
+            if (tpmx_shortcut) { continue; }
             run_sparse_kv_tp_dev(di, l, st.mtp_kv_tp[(size_t) di], w, pos0, T, use_sel, use_d_pos0, d.stream, st.kv_mode);
             if (ov_p2p_mtp_moe) {
                 NCCK(cudaEventRecord(d.ev_ar_start, d.stream));
@@ -38064,10 +38728,19 @@ class cuda_backend final : public backend {
                     const int w_loc = (int) l.ffn_up.n_out;
                     launch_gemm(w, l.ffn_up, w.ffn_in, (int) E_, w.buf_a, w_loc, T, false, d.stream, /*relu2=*/true);
                     launch_gemm(w, l.ffn_down, w.buf_a, w_loc, w.ffn_out, (int) E_, T, false, d.stream);
+                } else if (tpmx_moe) {
+                    if (!tpmx_shortcut) {   // (the router's input: the FFN-normed state, as the pipeline layout)
+                        launch_rmsnorm(w.final_mixed, l.ffn_norm, w.shortcut, (int) E_, T, d.stream);
+                        if (w.x16_bf16_src == w.shortcut) { w.x16_bf16_src = nullptr; }   // (a BF16 copy of the old content)
+                    }
                 } else {
                     run_moe_tp_dev(di, l, w, T, d.stream);
                 }
                 NCCK(cudaGetLastError());
+            }
+            if (tpmx_moe) {   // (the routed experts, whole on the leads and the helper; the AR loops below as for MoE)
+                if (!tpmx_shortcut) { tpmx_slot = tpmx_route(mtp_tp_, T); }
+                tpmx_experts(mtp_tp_, T, tpmx_slot);
             }
             if (!use_dma_ar) {
                 for (int di = 0; di < tp_n_; ++di) {
@@ -38184,7 +38857,10 @@ class cuda_backend final : public backend {
                           float * p_top_out = nullptr, const float * embd = nullptr,
                           bool want_full_logits = false) {
         if (T <= 0) { return; }
-        if (!mtp_tp_.empty() && mtp_tp_[0].ffn == ffn_kind::moe && k_ > 0) {
+        // (round stats, tensor-parallel leads + helper: a drafter forward is one phase, no syncs inside.  Without
+        //  that layout no round is ever timed and this does nothing)
+        RsMtp rs_scope(*this, T);
+        if (!mtp_tp_.empty() && mtp_tp_[0].ffn == ffn_kind::moe && k_ > 0 && !tp_mixed_) {
             host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
             host_vram_lookups_ += (uint64_t) T * (uint64_t) k_;
         }
@@ -38197,7 +38873,7 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && (!mtp_graph_oom_) && (embd == nullptr) && (T <= kVerifyWindow) &&
+        const bool can_graph = graph_on && (!mtp_graph_oom_) && (embd == nullptr) && (T <= kVerifyWindow) && !tp_mixed_ &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
 #endif
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
@@ -38293,6 +38969,10 @@ class cuda_backend final : public backend {
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
                 NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+            }
+            if (tp_mixed_) {   // (the MTP block's routed ids: the tier tally, the profile)
+                cudaSetDevice(devs_[0].runtime);
+                process_expert_hits_and_rebalance(0);
             }
         }
         for (auto & kv : st.mtp_kv_tp) { kv.n = pos0 + T; }
@@ -38592,6 +39272,9 @@ class cuda_backend final : public backend {
             }
             ++sync_off;
         }
+        // (tensor-parallel leads + helper, round stats on: every phase of every block ends with the cards idle)
+        const bool rs_tp = tp_mixed_ && rs_on_;
+        if (rs_tp) { tpmx_rs_sync(RS_EMBED); }
 
         // 2. Run all trunk layers in parallel across all N devices using fused RS/AG or DMA AllReduce
         const bool cap_writes = capturing && cap_mode == ablate_capture_mode::writes;
@@ -38602,21 +39285,26 @@ class cuda_backend final : public backend {
             const bool layer_ablate = do_ablate && ablate_scale_[il] != 0.0f;
             const bool split_ww     = layer_ablate || cap_writes;
             const bool is_moe       = (layers_tp_[il][0].ffn == ffn_kind::moe);
-            const bool ov_moe_ar    = (ar_overlap_en && use_dma_ar && is_moe && !split_ww && !capturing);
+            // (tensor-parallel leads + helper: a prompt batch takes the plain path - the overlap pipelines below
+            //  interleave the sliced routed MoE with the all-reduces, and there the routed part is tpmx_route /
+            //  tpmx_experts with its waits on the helper)
+            const bool tpmx_moe     = tp_mixed_ && is_moe;
+            int        tpmx_slot    = -1;
+            const bool ov_moe_ar    = (ar_overlap_en && use_dma_ar && is_moe && !split_ww && !capturing && !tp_mixed_);
             const bool ov_p2p_moe   = (p2p_ar_overlap_en && !use_dma_ar && ar_buf_.p2p_push && is_moe &&
-                                       !split_ww && !capturing && devs_[0].ar_stream != nullptr);
+                                       !split_ww && !capturing && devs_[0].ar_stream != nullptr && !tp_mixed_);
             const bool ov_dense_ar  = (ar_overlap_en && use_dma_ar && layers_tp_[il][0].ffn == ffn_kind::dense &&
-                                       !split_ww && !capturing && T >= 256);
+                                       !split_ww && !capturing && T >= 256 && !tp_mixed_);
             if (capturing && cap_mode != ablate_capture_mode::writes) {
                 capture_gpu_streams(0, devs_[0].ws.streams,
                                     cap_mode == ablate_capture_mode::read ? m_.layers[il].hc_attn_read : nullptr, T,
                                     devs_[0].stream);
             }
-            for (int di = 0; di < tp_n_; ++di) {
+            // The block's reads on a card: w.x for the mixer and, in a MoE block, w.shortcut for the router
+            auto block_reads = [&](int di) {
                 DevCtx & d = devs_[(size_t) di];
                 LayerGpu & l = layers_tp_[il][(size_t) di];
                 Workspace & w = d.ws;
-                cudaSetDevice(d.runtime);
                 if (is_moe && (E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
                     wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), d.stream>>>(
                         w.streams, l.hc_attn_read, l.attn_norm, w.x,
@@ -38628,6 +39316,38 @@ class cuda_backend final : public backend {
                         launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, T, d.stream);
                     }
                 }
+            };
+            // The mixer's all-reduce on a card (the spin kernel; the DMA variant is driven from the host below)
+            auto mixer_ar = [&](int di) {
+                DevCtx & d = devs_[(size_t) di];
+                LayerGpu & l = layers_tp_[il][(size_t) di];
+                Workspace & w = d.ws;
+                if (!split_ww) {
+                    launch_tp_ar_kernel<1>(di, w, sync_off, w.mixer, te4, nullptr, 0,
+                                           w.streams, l.hc_attn_ret, l.hc_attn_write, e4, (int) S_, d.stream);
+                } else {
+                    launch_tp_ar_kernel<0>(di, w, sync_off, w.mixer, te4, nullptr, 0,
+                                           nullptr, nullptr, nullptr, 0, 0, d.stream);
+                }
+            };
+            if (tp_mixed_) {
+                // Every card's reads first, and in a MoE block the routing with the helper's request (tpmx_route):
+                // the helper computes beside the mixer, and the first card's host waits fall before any all-reduce
+                // of this block is queued.
+                for (int di = tp_n_ - 1; di >= 0; --di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    block_reads(di);
+                    NCCK(cudaGetLastError());
+                }
+                if (rs_tp) { tpmx_rs_sync(RS_READ); }
+                if (tpmx_moe) { tpmx_slot = tpmx_route(layers_tp_[il], T); }
+            }
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                LayerGpu & l = layers_tp_[il][(size_t) di];
+                Workspace & w = d.ws;
+                cudaSetDevice(d.runtime);
+                if (!tp_mixed_) { block_reads(di); }
                 if (l.mixer == mixer_kind::gdp) {
                     run_gdp_tp_dev(di, l, st, w, T, save_vw, d.stream);
                 } else {
@@ -38712,19 +39432,13 @@ class cuda_backend final : public backend {
                 sync_off += 3u;
                 continue;
             }
+            if (rs_tp) {   // (timed: the mixers end before the all-reduce starts)
+                tpmx_rs_sync(layers_tp_[il][0].mixer == mixer_kind::gdp ? RS_GDP : RS_SPARSE);
+            }
             if (!use_dma_ar) {
                 for (int di = 0; di < tp_n_; ++di) {
-                    DevCtx & d = devs_[(size_t) di];
-                    LayerGpu & l = layers_tp_[il][(size_t) di];
-                    Workspace & w = d.ws;
-                    cudaSetDevice(d.runtime);
-                    if (!split_ww) {
-                        launch_tp_ar_kernel<1>(di, w, sync_off, w.mixer, te4, nullptr, 0,
-                                               w.streams, l.hc_attn_ret, l.hc_attn_write, e4, (int) S_, d.stream);
-                    } else {
-                        launch_tp_ar_kernel<0>(di, w, sync_off, w.mixer, te4, nullptr, 0,
-                                               nullptr, nullptr, nullptr, 0, 0, d.stream);
-                    }
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    mixer_ar(di);
                     NCCK(cudaGetLastError());
                 }
             }
@@ -38907,6 +39621,7 @@ class cuda_backend final : public backend {
             } else {
                 ++sync_off;
             }
+            if (rs_tp) { tpmx_rs_sync(RS_AR); }
             if (split_ww) {
                 if (cap_writes) {
                     capture_gpu_row(0, devs_[0].ws.mixer, T, devs_[0].stream);
@@ -39007,10 +39722,17 @@ class cuda_backend final : public backend {
                     if (!is_moe) {
                         const int w_loc = (int) l.ffn_up.n_out;
                         launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, w_loc, T, d.stream);
-                    } else {
+                    } else if (!tpmx_moe) {
                         run_moe_tp_dev(di, l, w, T, d.stream);
                     }
                     NCCK(cudaGetLastError());
+                }
+                if (rs_tp && is_moe) { tpmx_rs_sync(RS_WRITE); }
+                if (tpmx_moe) {
+                    // Whole experts: the slices of the shared expert, each card's own routed experts and the
+                    // helper's sum (tpmx_experts), then the pair all-reduce over the cards' partials and, on every
+                    // card, the routed norm, the latent-up and the write - the loops below, as for the sliced experts.
+                    tpmx_experts(layers_tp_[il], T, tpmx_slot);
                 }
                 if (!use_dma_ar) {
                     for (int di = 0; di < tp_n_; ++di) {
@@ -39033,6 +39755,7 @@ class cuda_backend final : public backend {
                         NCCK(cudaGetLastError());
                     }
                 }
+                if (rs_tp && (!use_dma_ar || !is_moe)) { tpmx_rs_sync(is_moe ? RS_AR : RS_DENSE); }
                 if (!use_dma_ar && is_moe) {
                     for (int di = 0; di < tp_n_; ++di) {
                         DevCtx & d = devs_[(size_t) di];
@@ -39049,6 +39772,7 @@ class cuda_backend final : public backend {
                         }
                         NCCK(cudaGetLastError());
                     }
+                    if (rs_tp) { tpmx_rs_sync(RS_LATENT_UP); }
                 }
                 if (use_dma_ar) {
                     if (!is_moe) {
@@ -39077,6 +39801,7 @@ class cuda_backend final : public backend {
                             [&](int) -> float * { return nullptr; },
                             [&](int) -> const float * { return nullptr; },
                             [&](int) -> const float * { return nullptr; });
+                        if (rs_tp) { tpmx_rs_sync(RS_AR); }
                         for (int di = 0; di < tp_n_; ++di) {
                             DevCtx & d = devs_[(size_t) di];
                             LayerGpu & l = layers_tp_[il][(size_t) di];
@@ -39092,7 +39817,9 @@ class cuda_backend final : public backend {
                             }
                             NCCK(cudaGetLastError());
                         }
+                        if (rs_tp) { tpmx_rs_sync(RS_LATENT_UP); }
                     }
+                    if (rs_tp && !is_moe) { tpmx_rs_sync(RS_AR); }
                 } else {
                     ++sync_off;
                 }
@@ -39411,14 +40138,17 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
+        // (tensor-parallel leads + helper: no graph - a MoE block waits on the helper's events and, for the NVMe
+        //  tier, on the host)
         const bool can_graph = graph_on && (!tp_graph_oom_) && !capturing && (embd == nullptr) && (T <= kVerifyWindow) &&
+                               !tp_mixed_ &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
 #endif
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
         const uint8_t mode_k = (lmode == logits_mode::none) ? 0u
                              : (lmode == logits_mode::last ? (want_argmax ? 1u : 2u)
                                                            : (want_argmax ? 3u : 4u));
-        if (n_exp_ > 0 && k_ > 0 && info_.experts_total > 0) {
+        if (n_exp_ > 0 && k_ > 0 && info_.experts_total > 0 && !tp_mixed_) {   // (there the tally counts the tiers)
             const uint64_t n_moe = info_.experts_total / (uint64_t) n_exp_;
             host_vram_hits_    += (uint64_t) T * (uint64_t) k_ * n_moe;
             host_vram_lookups_ += (uint64_t) T * (uint64_t) k_ * n_moe;
@@ -39501,6 +40231,7 @@ class cuda_backend final : public backend {
             }
         }
         if (!ran_graph) {
+            if (tp_mixed_) { rs_begin(T, !ablate); }   // (MAYA_NC_ROUND_STATS: this round's phases are timed)
             const uint32_t seq_base = ar_seq_base_ + 1u;
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -39514,6 +40245,13 @@ class cuda_backend final : public backend {
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
                 NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+            }
+            if (tp_mixed_) {
+                // every card is idle: the blocks' routed ids are in the exchange slots - the tier tally, the profile
+                if (rs_on_) { rs_add(RS_HEAD); }
+                cudaSetDevice(devs_[0].runtime);
+                process_expert_hits_and_rebalance(T);
+                rs_end(T);
             }
         }
         for (auto & kv : st.kv) { kv.n = pos0 + T; }
