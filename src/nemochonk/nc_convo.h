@@ -10,9 +10,11 @@
 //   RESTORE POINTS (checkpoints). Planned before a prompt is read (prepare), in this order of priority: len - 1; the
 //   root (`shared=`, else where the prompt's second turn token is: the end of the system prompt); where its last turn
 //   token is (a next turn that drops the reasoning leaves the prompt there); the server's `marks=` and `tail=`; every
-//   `every` inputs (the latest first). Then one every `written_every` written tokens. At most points_max of them,
-//   holding at most points_bytes together: room is made BEFORE a point is taken (backend::rp_bytes_at), so the budget
-//   is never exceeded, not even during a read; the least recently used are given up first, a root point last.
+//   `every` inputs (the latest first). Picture boundaries are planned as well, so a later content or position
+//   change can resume at that picture's start when the budget allows. Then one every `written_every` written tokens.
+//   At most points_max of them, holding at most points_bytes together: room is made BEFORE a point is taken
+//   (backend::rp_bytes_at), so the budget is never exceeded, not even during a read; the least recently used are
+//   given up first, a root point last.
 //   KEPT CONVERSATIONS (backend::state_io). When a prompt continues a conversation set aside further than the live
 //   one, the live one is set aside (as bytes: seq_write + rp_write of its points) and the other taken back (seq_read +
 //   rp_read). A live conversation that a prompt would cut by keep_min tokens or more is set aside too (a copy). At
@@ -33,9 +35,17 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nc {
+
+using picture_key  = std::pair<uint64_t, int64_t>;  // (content digest, id-index start)
+using picture_keys = std::vector<picture_key>;
+
+// The id index reuse may not pass between two picture layouts: the first differing picture, or the first extra one.
+// -1 means the layouts are identical. Unknown picture metadata is handled by convo as a zero cap, never as -1.
+int64_t picture_cap(const picture_keys & state, const picture_keys & prompt);
 
 struct convo_options {
     int      points_max    = 8;           // restore points of the live conversation (0: none)
@@ -78,8 +88,13 @@ class convo {
     // there, and plans the points to take while ids[reused..] is read (snap_at, room made for them). Returns reused.
     // cold: reuse is off for this request (a cold measurement): nothing is restored and 0 is returned, while the
     // live conversation is still set aside (when keep is on, or pinned) and the prompt's points are planned as usual.
+    // pictures: the prompt's picture keys. Each live or kept conversation is capped against its own keys; unknown
+    // metadata means no reuse from that conversation. The caller supplies the keys known for this prompt.
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
-                    bool cold = false);
+                    bool cold = false, const picture_keys & pictures = picture_keys());
+    // After inputs have been appended: record the prompt's picture keys whose start is before read_to (the new
+    // live length). Later pictures are not in the live state yet and are left for a later append.
+    void set_picture_keys(const picture_keys & pictures, int64_t read_to);
     // After the append of ids[from..]: n_done of them were read; the points it took.
     void read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done, const std::vector<restore_point> & rps);
     // One written token was appended (the decode loop); takes the written_every point.
