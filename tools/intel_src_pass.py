@@ -505,6 +505,10 @@ LINE_PATCH = {
         (7115, "mv_q6_k(b.j, b.n, g_skip, s)) continue;",
          "mv_q6_k(b.j, b.n, g_skip, s)) continue; if (T == 12 && maya::sycl_compat::glm::mv_q4k(b.j, b.n, g_skip, s)) "
          "continue;"),
+        # (hc()'s hyper-connections in three wide launches, the same sums bit for bit: sycl_glm_hc_wide.cpp, asked in
+        #  front of the launcher's kernel; MAYA_GLM_INTEL_HC_WIDE)
+        (7417, "hc_kernel<<<blocks, HC_THREADS, 0, s>>>(a);",
+         "if (!maya::sycl_compat::glm::hc_wide(&a, s)) hc_kernel<<<blocks, HC_THREADS, 0, s>>>(a);"),
     ),
     "src/core/glm_fast_path.cu": (
         # (the RAM tier in ordinary memory - maya_glm_sycl.h, plain_tier_on: Windows' pinning budget does not size it,

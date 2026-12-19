@@ -694,6 +694,17 @@ bool mv_q4k(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cuda
 bool mv_q4k_forced(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
 }  // namespace maya::sycl_compat::glm
 
+// ---- hc()'s hyper-connections in three wide launches, the same sums bit for bit (src/platform/sycl_glm_hc_wide.cpp;
+// tools/intel_src_pass.py, LINE_PATCH: asked in hc() in front of the launcher's kernel)
+namespace maya::kernels::glmf {
+struct HcArgs;
+}
+namespace maya::sycl_compat::glm {
+bool hc_wide(const maya::kernels::glmf::HcArgs* a, cudaStream_t s);
+// the door without its setting (MAYA_GLM_INTEL_HC_WIDE), for the test
+bool hc_wide_forced(const maya::kernels::glmf::HcArgs* a, cudaStream_t s);
+}  // namespace maya::sycl_compat::glm
+
 // ---- the expert helper link (MAYA_GLM_EXPERT_HELPER=link: the HIP build's helper program, started by the lead).
 // maya takes the link's RAM tier as one block of shared memory and registers it for its card, and its loader lets
 // the link stand beside one trunk GPU only.  (tools/intel_src_pass.py, LINE_PATCH: glm_helper_link.cpp's block,
