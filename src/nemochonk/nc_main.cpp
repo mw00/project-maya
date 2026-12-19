@@ -711,6 +711,8 @@ int run(int argc, char ** argv) {
     nc::model_load_options mopt;
     mopt.mtp_path = a.mtp;
     mopt.require_mtp = (a.drafting == "mtp" || a.drafting == "mtp+lookup");
+    // (dense EXL3 matrices run as they are on the CPU backend; the others get them decoded to Q8_0)
+    mopt.dense_exl3_native = (a.backend == "cpu");
     try { m = nc::model::load(a.model, mopt); }
     catch (const std::exception & e) { return fail(e.what(), 1); }
     const nc::hparams & hp = m->hp;
@@ -751,6 +753,7 @@ int run(int argc, char ** argv) {
         std::cout << "\n";
         std::cout << "mtp " << (m->has_mtp() ? "usable" : "none") << (m->mtp_note().empty() ? "" : ": ")
                   << m->mtp_note() << "\n";
+        if (!m->dense_exl3_note().empty()) { std::cout << m->dense_exl3_note() << "\n"; }
         std::cout << "end ids " << (a.eos_given ? ids_and_texts(ends, vf) + " (--eos)" : ids_and_texts(ends, vf)) << "\n";
         std::cout << "cpu_threads_default " << nc::physical_core_count() << "\n";
         for (const std::string & o : odd) { std::cout << "note " << o << "\n"; }
@@ -888,6 +891,7 @@ int run(int argc, char ** argv) {
              a.model.c_str(), hp.arch.c_str(), hp.n_layer, n_gdp, n_sparse, n_dense, n_moe, n_none, hp.n_expert,
              hp.n_expert_used, hp.n_vocab, hp.n_ctx_train,
              m->has_mtp() ? (", " + m->mtp_note()).c_str() : ", no MTP block"));
+    if (!m->dense_exl3_note().empty()) { say("maya-nemochonk: " + m->dense_exl3_note()); }
     say(strf("maya-nemochonk: backend %s: %s; ready in %.2f s", bi.name.c_str(), bi.description.c_str(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count()));
 

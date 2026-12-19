@@ -288,6 +288,8 @@ struct ref_engine::impl {
             l.wq = wmat_of(t.wq);
             l.wk = wmat_of(t.wk);
             l.wv = wmat_of(t.wv);
+            l.wk.row_perm = row_perm_of(t.wk_perm);   // (dense EXL3 in the release's row order: nc_exl3.h)
+            l.wv.row_perm = row_perm_of(t.wv_perm);
             l.wo = wmat_of(t.wo);
             if (t.mixer == mixer_kind::gdp) {
                 l.gdp_index = (int) n_gdp++;
@@ -405,16 +407,25 @@ struct ref_engine::impl {
         if (T <= 0 || w.n_out <= 0) { return; }
         const int64_t n_in = w.n_in, n_out = w.n_out;
         if (nc_exl3_is(w.type)) {
-            // EXL3 routed experts (nc_exl3.h): the scalar reference, parallel over the 128-blocks of outputs
+            // EXL3 (nc_exl3.h; a routed expert or a dense matrix): the scalar reference, parallel over the 128-blocks
+            // of outputs, a block's columns decoded once for all T inputs
             vecf suh((size_t) n_in), svh((size_t) n_out), xh((size_t) (T * n_in));
             exl3_scales(w.data, w.type, n_in, n_out, suh.data(), svh.data());
             for (int64_t t = 0; t < T; ++t) { exl3_prep_x(suh.data(), x + t * xs, n_in, xh.data() + t * n_in); }
+            const int32_t * perm = w.row_perm;
             tp.parallel_for(n_out / 128, [&](int64_t b, int64_t e) {
-                vecf scratch((size_t) n_in);
+                vecf scratch((size_t) n_in), yb(perm ? (size_t) (T * 128) : 0);
                 for (int64_t ob = b; ob < e; ++ob) {
+                    if (perm == nullptr) {
+                        exl3_block_out_n(w.data, w.type, n_in, n_out, ob * 128, svh.data(), xh.data(), T,
+                                         scratch.data(), y + ob * 128, ys);
+                        continue;
+                    }
+                    // (the blob's outputs are in the release's order: each goes to its row of the engine's)
+                    exl3_block_out_n(w.data, w.type, n_in, n_out, ob * 128, svh.data(), xh.data(), T, scratch.data(),
+                                     yb.data(), 128);
                     for (int64_t t = 0; t < T; ++t) {
-                        exl3_block_out(w.data, w.type, n_in, n_out, ob * 128, svh.data(), xh.data() + t * n_in,
-                                       scratch.data(), y + t * ys + ob * 128);
+                        for (int c = 0; c < 128; ++c) { y[t * ys + perm[ob * 128 + c]] = yb[(size_t) (t * 128 + c)]; }
                     }
                 }
             });

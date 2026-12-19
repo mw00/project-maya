@@ -8,7 +8,12 @@ tests/nemochonk/ref_nemochonk.py run on the same weights decoded to floats:
 
   1) --dense f32: the engine must match the reference (the EXL3 experts are the only quantised part);
   2) --dense q8_0: the dense matrices are re-quantised, so only the argmax and a loose bound are checked;
-  3) a longer prompt and greedy generation, CPU against every GPU backend (the grouped and the per-token paths).
+  3) a longer prompt and greedy generation, CPU against every GPU backend (the grouped and the per-token paths);
+  4) --dense exl3: the dense EXL3 matrices stay EXL3 blobs. With MAYA_NC_DENSE_EXL3=1 the engine runs them as they
+     are and must match the reference on the same weights (the float matrices the pack still stores as Q8_0 are
+     rounded the same way for it); with the default it decodes them to Q8_0 at load and must give what the q8_0 pack
+     gives; and each family on its own (shexp,latent / head / gdp / sparse,ffn) must match the reference on that mix
+     (the other families' matrices rounded to Q8_0), so a family that is wrong shows alone.
 
 The CPU decodes in F32. The device kernels (gpu/nc_exl3_gpu.cu, the shared EXL3 decode core) rotate an expert's input
 in FP16 as exllamav3 does, so a GPU backend is held to the argmax and a bound of FP16 size, and its greedy tokens are
@@ -41,6 +46,10 @@ PACK = ROOT / "tools" / "nemochonk" / "pack_exl3.py"
 EXL3_DENSE = ("attention.wq", "attention.wk", "attention.wv", "attention.wo", "attention.wo_gate", "ffn.ffn.w1",
               "ffn.ffn.w2", "routed_expert_down_proj", "routed_expert_up_proj", "shared_experts.w1",
               "shared_experts.w2", "attention.indexer.wq_b")
+# the float matrices a pack stores as Q8_0 with --dense q8_0 and --dense exl3 alike
+Q8_FLOAT = ("tok_embeddings", "attention.w_decay", "attention.w_beta", "attention.indexer.wq_b",
+            "attention.indexer.wk")
+DENSE_FAMILIES = ("shexp,latent", "head", "gdp", "sparse,ffn")
 
 
 def tiny_params(pattern: str = "M-M*E*E*EME") -> dict:
@@ -57,7 +66,10 @@ def tiny_params(pattern: str = "M-M*E*E*EME") -> dict:
 
 
 def build_checkpoints(d: pathlib.Path, seed: int = 0, expert_bits: int = 3) -> tuple[pathlib.Path, pathlib.Path]:
-    """Writes d/exl3 (the EXL3 source for the pack tool) and d/ref (the same weights as floats, for the reference)."""
+    """Writes d/exl3 (the EXL3 source for the pack tool), d/ref (the same weights as floats, for the reference) and
+    d/refx (d/ref with the float matrices of Q8_FLOAT rounded to Q8_0: what a --dense exl3 pack computes with when
+    every EXL3 matrix runs natively) and, for each entry of DENSE_FAMILIES, d/refx-<families> (d/refx with the EXL3
+    matrices of every other family rounded to Q8_0 as well)."""
     params = tiny_params()
     tensors = S.make_weights(params, seed=seed)
     rng = np.random.default_rng(seed + 1000)
@@ -92,7 +104,50 @@ def build_checkpoints(d: pathlib.Path, seed: int = 0, expert_bits: int = 3) -> t
             continue
         src[name] = tensors[name]
         ref[name] = tensors[name]
-    for sub, tt in (("exl3", src), ("ref", ref)):
+    refx = dict(ref)
+    n_q8 = 0
+    for name, (dt, shape, raw) in ref.items():
+        base = name[:-len(".weight")] if name.endswith(".weight") else ""
+        if (base + ".trellis") in src or len(shape) != 2 or shape[1] % 32 or \
+                not (base == "tok_embeddings" or any(base.endswith("." + s) for s in Q8_FLOAT)):
+            continue
+        if dt == "BF16":
+            w = (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16).view(np.float32).reshape(shape)
+        else:
+            w = np.frombuffer(raw, dtype={"F32": "<f4", "F16": "<f2"}[dt]).astype(np.float32).reshape(shape)
+        wq = F.deq8_0(F.q8_0(w), shape[1]).reshape(shape)
+        refx[name] = ("F32", shape, wq.astype("<f4").tobytes())
+        n_q8 += 1
+    assert n_q8 > 4, n_q8
+
+    def family(base: str) -> str:
+        if base == "output":
+            return "head"
+        if base.endswith(".shared_experts.w1") or base.endswith(".shared_experts.w2"):
+            return "shexp"
+        if base.endswith("routed_expert_down_proj") or base.endswith("routed_expert_up_proj"):
+            return "latent"
+        if base.endswith(".ffn.ffn.w1") or base.endswith(".ffn.ffn.w2"):
+            return "ffn"
+        layer = base[:base.index(".attention.")]              # a mixer's: GDP layers have a decay projection
+        return "gdp" if (layer + ".attention.w_decay.weight") in ref else "sparse"
+
+    mixes = []
+    for fams in DENSE_FAMILIES:
+        mix = dict(refx)
+        n_fam = 0
+        for name, (dt, shape, raw) in refx.items():
+            base = name[:-len(".weight")] if name.endswith(".weight") else ""
+            if (base + ".trellis") not in src or (".experts." in name and ".shared_experts." not in name):
+                continue
+            if family(base) in fams.split(","):
+                n_fam += 1
+                continue
+            w = np.frombuffer(raw, dtype="<f4").reshape(shape)
+            mix[name] = ("F32", shape, F.deq8_0(F.q8_0(w), shape[1]).reshape(shape).astype("<f4").tobytes())
+        assert n_fam > 0, fams
+        mixes.append(("refx-" + fams, mix))
+    for sub, tt in [("exl3", src), ("ref", ref), ("refx", refx)] + mixes:
         (d / sub).mkdir(parents=True, exist_ok=True)
         (d / sub / "params.json").write_text(json.dumps(params, indent=2) + "\n")
         S._write_safetensors(d / sub / "model.safetensors", tt)
@@ -112,6 +167,9 @@ class EngineFailed(Exception):
     pass
 
 
+LAST_STDERR = [""]
+
+
 def run_engine(cmd: list[str], env: dict | None) -> str:
     e = None
     if env:
@@ -122,7 +180,17 @@ def run_engine(cmd: list[str], env: dict | None) -> str:
         raise EngineFailed("engine failed, exit %d (%s%s):\n%s" % (
             r.returncode, " ".join("%s=%s" % kv for kv in (env or {}).items()) + (" " if env else ""),
             " ".join(cmd), r.stderr[-4000:]))
+    LAST_STDERR[0] = r.stderr
     return r.stdout
+
+
+def dense_note() -> tuple[int, int]:
+    """(matrices native, matrices decoded to Q8_0) of the last engine run's 'dense EXL3:' line; (-1, -1) without one."""
+    for line in LAST_STDERR[0].splitlines():
+        if "dense EXL3:" in line:
+            w = line.split("dense EXL3:")[1].split()
+            return int(w[0]), int(line.split("),")[1].split()[0])
+    return -1, -1
 
 
 def engine_logits(engine: str, gguf: pathlib.Path, backend: str, ids: list[int], out: pathlib.Path,
@@ -230,15 +298,21 @@ def main() -> int:
         src, refdir = build_checkpoints(d)
         g32 = pack(src, d / "f32" / "tiny", "f32")
         gq8 = pack(src, d / "q8" / "tiny", "q8_0")
+        gx = pack(src, d / "x" / "tiny", "exl3")
         mref = R.NemoChonk(refdir)
+        mrefx = R.NemoChonk(d / "refx")
         short = [1, 2, 3, 4, 5]
         long = [1] + [3 + (7 * i) % 120 for i in range(39)]
         ref_s = mref.forward(short).astype(np.float32)[:, -1]
         ref_l = mref.forward(long).astype(np.float32)[:, -1]
+        refx_s = mrefx.forward(short).astype(np.float32)[:, -1]
+        refx_l = mrefx.forward(long).astype(np.float32)[:, -1]
         scale = float(np.max(np.abs(ref_s)))
         backends = subprocess.check_output([a.engine, "--backends"], text=True).split()
         ok = True
         cpu_gen = None
+        cpu_genx = None
+        ref_fam: dict[str, np.ndarray] = {}
         for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
             for label, gpu_args, env in ([("cpu", None, {})] if backend == "cpu" else placements):
                 name = backend if backend == "cpu" else "%s[%s]" % (backend, label)
@@ -263,6 +337,53 @@ def main() -> int:
                     #  0.073 on the CPU, with the EXL3-only sets exact to 1e-3 on every placement)
                     q8_tol = 0.05 if backend == "cpu" else 0.10
                     good = good and int(eng.argmax()) == int(ref_s.argmax()) and diff < q8_tol * max(1.0, scale)
+                    # --dense exl3, every family native: the reference on the same weights
+                    nat = dict(env, MAYA_NC_DENSE_EXL3="1")
+                    for tag, ids, ref in (("short", short, refx_s), ("long", long, refx_l)):
+                        eng = engine_logits(a.engine, gx, backend, ids, d / ("logits-%s-%s-x-%s.bin" % (backend, label, tag)),
+                                            gpu_args, nat)
+                        n_nat, n_dec = dense_note()
+                        diff = float(np.max(np.abs(eng - ref)))
+                        same = int(eng.argmax()) == int(ref.argmax())
+                        print("%s exl3 dense native %s (%d tokens): argmax ref=%d engine=%d maxdiff=%.3e (%d native, "
+                              "%d decoded)" % (name, tag, len(ids), ref.argmax(), eng.argmax(), diff, n_nat, n_dec))
+                        tol = 2e-3 if backend == "cpu" else 3e-2
+                        good = good and same and diff < tol * max(1.0, scale) and n_nat > 16 and n_dec == 0
+                    # the default: decoded to Q8_0 at load - the q8_0 pack's matrices (up to a last bit of the decode)
+                    for tag, ids in (("short", short), ("long", long)):
+                        eq8 = engine_logits(a.engine, gq8, backend, ids, d / ("logits-%s-%s-q8-%s.bin" % (backend, label, tag)),
+                                            gpu_args, env)
+                        eng = engine_logits(a.engine, gx, backend, ids, d / ("logits-%s-%s-xq-%s.bin" % (backend, label, tag)),
+                                            gpu_args, env)
+                        n_nat, n_dec = dense_note()
+                        diff = float(np.max(np.abs(eng - eq8)))
+                        print("%s exl3 dense decoded %s: maxdiff to the q8_0 pack %.3e (%d native, %d decoded)" %
+                              (name, tag, diff, n_nat, n_dec))
+                        good = good and diff < 1e-2 * max(1.0, scale) and n_nat == 0 and n_dec > 16
+                    # one family at a time, the rest decoded: the reference on that mix
+                    for fam in DENSE_FAMILIES:
+                        if fam not in ref_fam:
+                            ref_fam[fam] = R.NemoChonk(d / ("refx-" + fam)).forward(long).astype(np.float32)[:, -1]
+                        refm = ref_fam[fam]
+                        eng = engine_logits(a.engine, gx, backend, long, d / ("logits-%s-%s-x-%s.bin" % (backend, label, fam)),
+                                            gpu_args, dict(env, MAYA_NC_DENSE_EXL3=fam))
+                        n_nat, n_dec = dense_note()
+                        diff = float(np.max(np.abs(eng - refm)))
+                        print("%s exl3 dense native %s: argmax ref=%d engine=%d maxdiff=%.3e (%d native, %d decoded)" %
+                              (name, fam, refm.argmax(), eng.argmax(), diff, n_nat, n_dec))
+                        tol = 1e-2 if backend == "cpu" else 3e-2
+                        good = good and int(eng.argmax()) == int(refm.argmax()) and \
+                            diff < tol * max(1.0, scale) and n_nat > 0 and n_dec > 0
+                    genx = engine_generate(a.engine, gx, backend, long, 12, gpu_args, nat)
+                    print("%s exl3 dense native greedy: %s" % (name, genx))
+                    if backend == "cpu":
+                        cpu_genx = genx
+                    elif cpu_genx is not None:
+                        same_n = next((i for i, (x, y) in enumerate(zip(genx, cpu_genx)) if x != y),
+                                      min(len(genx), len(cpu_genx)))
+                        print("%s exl3 dense native greedy: %d of %d tokens as the cpu's" % (name, same_n, len(cpu_genx)))
+                        good = good and same_n >= 1
+                    good = good and len(genx) >= 12
                     gen = engine_generate(a.engine, g32, backend, long, 12, gpu_args, env)
                     print("%s greedy: %s" % (name, gen))
                     if backend == "cpu":

@@ -96,6 +96,10 @@ struct layer_tensors {
     const gguf_tensor * wk = nullptr;
     const gguf_tensor * wv = nullptr;
     const gguf_tensor * wo = nullptr;
+    // A dense EXL3 matrix (nc_exl3.h) whose rows the engine reads in another order than the blob's: I32 [n_out],
+    // the engine's row of each of the blob's outputs. Null for every other matrix.
+    const gguf_tensor * wk_perm = nullptr;
+    const gguf_tensor * wv_perm = nullptr;
 
     // GDP
     const gguf_tensor * wgate = nullptr;
@@ -145,6 +149,7 @@ struct wmat {
     int64_t n_out = 0;
     uint64_t rb = 0;
     uint64_t expert_stride = 0;
+    const int32_t * row_perm = nullptr;  // (dense EXL3) output o of the blob is row row_perm[o]; null: as stored
 
     const uint8_t * row(int64_t r) const { return data + (uint64_t) r * rb; }
 };
@@ -156,10 +161,36 @@ inline wmat wmat_of(const gguf_tensor * t, int64_t expert = 0) { return wmat_of(
 // Decodes a tensor's whole contents to FP32 (for small vectors and work buffers); throws on unsupported types.
 std::vector<float> tensor_f32(const gguf_tensor & t);
 
+// The row permutation of a dense EXL3 matrix (a layer_tensors *_perm tensor), or null.
+inline const int32_t * row_perm_of(const gguf_tensor * perm) {
+    return perm ? reinterpret_cast<const int32_t *>(perm->data) : nullptr;
+}
+
+// A dense (2-D) EXL3 matrix decoded to GGUF Q8_0 rows, n_out rows of n_in / 32 blocks, in the engine's row order
+// (row_perm: its I32 permutation tensor, or null). What the loader makes of the matrices MAYA_NC_DENSE_EXL3 does not
+// select, and what a backend makes of one it cannot run as it is. Throws nc::error.
+class thread_pool;
+std::vector<uint8_t> exl3_dense_q8_0(const gguf_tensor & t, const gguf_tensor * row_perm, thread_pool & pool);
+
+// MAYA_NC_DENSE_EXL3: the dense EXL3 families that run natively - unset or 0 none (every matrix decoded to Q8_0 at
+// load, as a pack with --dense q8_0 holds them), 1 all, or a comma list of
+//   shexp (the shared experts), latent (latent_down / latent_up), head (output), gdp (the GDP mixers' attn_q / attn_k /
+//   attn_v / attn_gate / attn_output), sparse (the sparse mixers' attn_q / attn_k / attn_v / attn_output and the
+//   indexer's attn_q_b), ffn (the dense FFNs' up / down).
+struct dense_exl3_families {
+    bool shexp = false, latent = false, head = false, gdp = false, sparse = false, ffn = false;
+    bool any() const { return shexp || latent || head || gdp || sparse || ffn; }
+    std::string str() const;
+};
+dense_exl3_families dense_exl3_from_env();
+
 struct model_load_options {
     std::string mtp_path;
     bool        require_mtp = false;
     bool        discover    = true;
+    // false: the backend to come runs no dense EXL3 matrix as it is - each one is decoded to Q8_0, whatever
+    // MAYA_NC_DENSE_EXL3 says.
+    bool        dense_exl3_native = true;
 };
 
 class model {
@@ -182,6 +213,10 @@ class model {
     bool                    has_file_mappings() const;
     bool                    has_mtp() const { return mtp_ok_; }
     const std::string &     mtp_note() const { return mtp_note_; }
+    // What became of the model's dense EXL3 matrices ("" when it has none): how many run natively, how many were
+    // decoded to Q8_0.
+    const std::string &     dense_exl3_note() const { return dense_exl3_note_; }
+    uint32_t                dense_exl3_native() const { return dense_exl3_native_; }
     uint64_t                data_bytes() const { return data_bytes_; }
     const std::vector<std::string> & files() const { return files_; }
 
@@ -191,6 +226,9 @@ class model {
     std::unique_ptr<gguf_model_file> mtp_file_;
     std::vector<std::unique_ptr<gguf_tensor>> synth_tensors_;
     std::vector<std::vector<uint8_t>>         synth_bufs_;
+    std::vector<size_t>                       realized_;   // synth_tensors_ / synth_bufs_ entries: decoded dense EXL3
+    std::string                      dense_exl3_note_;
+    uint32_t                         dense_exl3_native_ = 0;
     std::vector<std::string>         files_;
     uint64_t                         data_bytes_ = 0;
     bool                             mtp_ok_ = false;

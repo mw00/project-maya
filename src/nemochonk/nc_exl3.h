@@ -6,6 +6,12 @@
 // tools/nemochonk/pack_exl3.py writes, and the decode arithmetic, shared by the loader, the CPU reference (nc_ref),
 // the GPU kernels (gpu/nc_exl3_gpu.cu) and the tests.
 //
+// A dense matrix can be the same thing (pack_exl3.py --dense exl3): a 2-D tensor ne = {n_in, n_out} of the same type
+// id whose data is one blob. The loader keeps it (MAYA_NC_DENSE_EXL3 names the families that run natively) or decodes
+// it to Q8_0 rows (nc_model.h: exl3_dense_q8_0). A matrix whose rows the engine wants in another order than the
+// release's, in units smaller than a rotation block (the GDP mixer's attn_v), comes with an I32 tensor
+// <name less .weight>.row_perm [n_out]: row_perm[o] is the engine's row of the blob's output o.
+//
 // The weight. A linear layer y = W x with n_in inputs and n_out outputs (n_in, n_out multiples of 128) is stored as
 //   y = svh * H(Wi^T H(suh * x))
 // with suh [n_in], svh [n_out] FP16 scale-and-sign vectors, H the orthonormal 128-point Sylvester Hadamard transform
@@ -125,8 +131,23 @@ void exl3_prep_x(const float * suh, const float * x, int64_t n_in, float * xh);
 void exl3_block_out(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t o0, const float * svh,
                     const float * xh, float * scratch, float * y);
 
+// The same for T inputs, each column decoded once: y[t * ys + c] = (svh * H(Wi^T xh[t]))[o0 + c], xh: [T][n_in].
+// The sums of exl3_block_out, input by input. scratch: n_in floats.
+void exl3_block_out_n(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t o0, const float * svh,
+                      const float * xh, int64_t T, float * scratch, float * y, int64_t ys);
+
 // Whole reference product, T inputs: y[t * ys + o] = (W x[t * xs])[o]. Single-threaded.
 void exl3_matmul_ref(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, const float * x, int64_t xs,
                      int64_t T, float * y, int64_t ys);
+
+// One row of float weights as GGUF Q8_0 blocks (n_in / 32 of them: d FP16, 32 int8), the way pack_exl3.py makes its
+// Q8_0 matrices (exl3_format.q8_0: d = fp16(max |x| / 127), q = rint(x / d)) - so a dense EXL3 matrix decoded at load
+// is the matrix a --dense q8_0 pack holds, up to the last bit of the decode's float sums.
+void exl3_q8_0_row(const float * row, int64_t n_in, uint8_t * dst);
+
+// The weight itself, one 128-block of outputs: rows[c * n_in + i] = W[o0 + c][i] = svh[o0 + c] suh[i] (H Wi H)[i][c],
+// the GGUF row layout (suh, svh: exl3_scales). scratch: 128 n_in floats.
+void exl3_block_rows(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t o0, const float * suh,
+                     const float * svh, float * scratch, float * rows);
 
 }  // namespace nc
