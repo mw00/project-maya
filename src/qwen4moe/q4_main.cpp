@@ -18,6 +18,7 @@
 #include "q4_draft.h"
 #include "q4_draft_cal.h"
 #include "q4_gguf.h"
+#include "q4_kv_config.h"
 #include "q4_model.h"
 #include "q4_modes.h"
 #include "q4_serve.h"
@@ -241,6 +242,9 @@ struct args {
     std::string          mtp;                  // --mtp: a separate MTP drafter GGUF, in place of the model's MTP block
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
+    q4::kv_options       kv_options;
+    std::optional<q4::kv_config> kv_override;
+    bool                 kv_capabilities = false;
     std::string          drafting    = "auto";
     float                spec_min_p  = 0.5f;   // --spec-min-p: the MTP draft's confidence floor
     bool                 spec_min_p_given = false;
@@ -333,7 +337,13 @@ const char * const USAGE =
     "                           then be absent (llama.cpp's --ple)\n"
     "  --mtp FILE               a separate MTP drafter GGUF (MTP/mtp-*.gguf): replaces the model's built-in MTP block\n"
     "  --max-context, --ctx N   positions a conversation holds (default: the trained context, at most 32768)\n"
-    "  --kv f16|q8              KV cache format (fp16 = f16)\n"
+    "  --kv FORMAT              f16 (default, fp16), f32, q8 (int8), q4_0, k8v4 or kvarn2 through kvarn8\n"
+    "  --k FORMAT, --v FORMAT   override keys or values independently of flag order (also -k, -v)\n"
+    "  --kv-tail N              FP16 tokens in multiples of 128, also --kv-tail-tokens (KVarN defaults to 128\n"
+    "                           plus its open group, other formats default to zero)\n"
+    "  --kv-kvarn-iters N       8 or 16 (default 16) fitting passes\n"
+    "  --kv-capabilities        print build pair policy and constraints as JSON, then exit\n"
+    "                           KVarN, q4_0, k8v4 and tails require CUDA or HIP and 256-wide heads\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
     "                           drafts checked in one step (greedy tokens unchanged): mtp = the MTP block inside the\n"
     "                           model file, lookup = the conversation's own text, on = both; auto (default): what\n"
@@ -493,11 +503,22 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return f + " needs a number of positions from 16 up";
             }
             a.max_context = n;
-        } else if (f == "--kv") {
-            if (!value(v) || (v != "f16" && v != "fp16" && v != "q8")) {
-                return "--kv needs f16 or q8";
+        } else if (f == "--kv-capabilities") {
+            a.kv_capabilities = true;
+        } else if (f == "--kv-kvarn-iters") {
+            if (!value(v) || (v != "8" && v != "16")) {
+                return f + " needs 8 or 16";
             }
-            a.kv = v == "fp16" ? "f16" : v;
+            a.kv_options.fit_iters = v == "8" ? 8 : 16;
+        } else if (f == "--kv" || f == "--k" || f == "-k" || f == "--v" || f == "-v" ||
+                   f == "--kv-tail" || f == "--kv-tail-tokens") {
+            if (!value(v)) {
+                return f + " needs a value";
+            }
+            const auto why = a.kv_options.set(f == "-k" ? "--k" : f == "-v" ? "--v" : f, v);
+            if (!why.empty()) {
+                return why;
+            }
         } else if (f == "--drafting") {
             if (!value(v) || (v != "auto" && v != "on" && v != "off" && v != "mtp" && v != "lookup" &&
                               v != "mtp+lookup")) {
@@ -1052,6 +1073,24 @@ int run(int argc, char ** argv) {
         return 0;
     }
 
+    if (a.kv_capabilities && bad.empty()) {
+        std::cout << R"({"packed_backend":)";
+#if defined(Q4_WITH_CUDA)
+        std::cout << R"("cuda")";
+#elif defined(Q4_WITH_HIP)
+        std::cout << R"("hip")";
+#else
+        std::cout << "null";
+#endif
+        std::cout << R"(,"packed_head_dim":256,"tail_multiple":128,"fit_iters":[8,16],"kvarn_pairs":[)";
+        bool first = true;
+        q4::for_each_kvarn_pair([&](int k, int v) {
+            std::cout << (first ? "" : ",") << "[" << k << "," << v << "]";
+            first = false;
+        });
+        std::cout << "]}\n";
+        return 0;
+    }
     // the calibration store (q4_cal.h): what this PC measured for this model file. A flag given here wins; a record
     // for another PC, engine build, model file or backend is stale (cal_get reads it as absent) and nothing is said.
     q4::cal_record measured;
@@ -1091,6 +1130,22 @@ int run(int argc, char ** argv) {
     }
     if (!bad.empty()) {
         return fail(bad, 2);
+    }
+    q4::kv_config cfg;
+    const auto kv_error = a.kv_options.resolve(a.max_context ? a.max_context : 32768, cfg);
+    if (!kv_error.empty()) {
+        return fail(kv_error, 2);
+    }
+    a.kv = q4::kv_name(cfg.k);
+    if (cfg.tail || q4::kvarn_bits(cfg.k) || cfg.v == q4::kv_format::q4_0) {
+        if (a.backend != "cuda" && a.backend != "hip") {
+            return fail("KVarN, q4_0, k8v4 and FP16 tails require --backend cuda or hip", 2);
+        }
+        a.kv_override = cfg;
+        if (cfg.k != cfg.v) {
+            a.kv += "/" + q4::kv_name(cfg.v);
+        }
+        a.kv += strf(":tail%d:fit%d", cfg.tail, cfg.fit_iters);
     }
     if (a.sampler_test) {
         const int n_bad = q4::sampler_test(std::cout);
@@ -1226,7 +1281,8 @@ int run(int argc, char ** argv) {
                 g.n_ubatch = (uint32_t) std::min<int64_t>(a.prefill_chunk, 4096);
             }
             g.n_seq_max     = std::max(1, a.parallel);
-            g.kv_type       = a.kv;  // (the backend refuses a KV type it does not build yet)
+            g.kv_type       = a.kv;
+            g.kv_override   = a.kv_override;
             g.mtp           = mtp;
             g.repeatable    = a.repeatable;  // the canonical paths only
             g.verify_window = with_win ? 8 : 0;
@@ -1236,7 +1292,11 @@ int run(int argc, char ** argv) {
             if (!a.gpus_wanted.empty()) {
                 g.devices = a.gpus_wanted;
             } else if (!a.layer_split_given) {
-                const uint64_t need = q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, g.kv_type, g.mtp);
+                // The default chunk may grow to 4096 when the device planner sees enough free memory.
+                const uint64_t need = g.kv_override
+                    ? q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, *g.kv_override, g.mtp,
+                                             g.n_ubatch == 512 ? 4096 : (int32_t) g.n_ubatch)
+                    : q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, g.kv_type, g.mtp);
                 g.devices           = q4_auto_select_devices(q4::probe_gpu_devices(), need, g.vram_reserve);
             }
             g.layer_counts = a.layer_split_vals;
@@ -1244,6 +1304,9 @@ int run(int argc, char ** argv) {
                 g.cal_file = a.cal_file;
             }
             g.cal_model     = q4::cal_model_key(a.model);
+            if (g.kv_override) {
+                g.cal_model += "#kv" + a.kv;
+            }
             g.cal_engine    = q4::engine_version();
             g.cal_remeasure = a.recalibrate;
             return q4::make_gpu_backend(mm, g);
@@ -1419,6 +1482,10 @@ int run(int argc, char ** argv) {
                  "not work", (long long) ctx, hp.n_ctx_train));
     }
 
+    if (a.kv_override && (hp.head_dim != 256 || a.kv_override->tail > ctx)) {
+        return fail("packed KV requires 256-wide heads and a tail within the model context", 2);
+    }
+
     // the knobs (MAYA_Q4_SNAPSHOT_MIB's default is the backend's: one sequence at the full context)
     const int     snaps_env = (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
     const int     snaps     = a.prompt_cache >= 0 ? a.prompt_cache : snaps_env;  // (--prompt-cache wins)
@@ -1473,6 +1540,9 @@ int run(int argc, char ** argv) {
         rq.remeasure    = a.recalibrate;
         rq.n_ctx        = ctx;
         rq.model_key    = q4::cal_model_key(a.model);
+        if (a.kv_override) {
+            rq.model_key += "#kv" + a.kv;
+        }
         if (!a.mtp.empty()) {
             rq.model_key += "+" + q4::cal_model_key(a.mtp);
         }
@@ -1850,7 +1920,7 @@ int run(int argc, char ** argv) {
                            std::filesystem::u8path(a.model).filename().u8string().c_str(),
                            (unsigned long long) (ec ? 0 : fsz),
                            file_fingerprint(a.model, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
-                           bi.kv_type.c_str(), mtp_key.c_str());
+                           (a.kv_override ? a.kv : bi.kv_type).c_str(), mtp_key.c_str());
     }
 
     if (a.parallel > 1) {
