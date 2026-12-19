@@ -3463,30 +3463,33 @@ unset.
 
 ## NemoChonk Nano EXL3 directories
 
-NemoChonk can open the sharded Nano EXL3 safetensors export directly. Pass
-its directory to `--model` and use the export's tokenizer with `--ids`, `--tokens`,
-or the serve protocol. Select `--backend cpu` for the CPU path, or use a HIP build
-with `--backend hip --gpus 0` to run the packed EXL3 projections on one AMD GPU.
-The HIP path includes routed experts and the output head. It retains CPU attention,
-KV state, routing, and the unquantized operations in the reference scheduler.
+Pass the sharded Nano EXL3 safetensors directory to `--model` and use the export's
+tokenizer with `--ids`, `--tokens`, or the serve protocol. Select `--backend cpu`
+for CPU inference or `--backend hip --gpus 0` for one AMD GPU. The HIP scheduler
+keeps GDP state, sparse attention caches, routing, and the expert reduction on
+the device. The FP32 token embedding table uses about 3 GiB of host memory on
+the Preview export. EXL3 supports the text trunk on one GPU.
 
-The HIP backend caches packed matrices in VRAM and uploads missing matrices from
-the mapped shards. `--reserve-gb` keeps device memory free (1 GiB by default).
-`--expert-cache` takes a limit in MiB for the packed matrix cache, including dense matrices, with
-room for one matrix at a time even when the cap is zero. The token embedding table
-is decoded to FP32 on the host at startup and uses about 3 GiB on the Preview export.
-This path supports the text trunk. EXL3 vision, MTP, and multiple GPU devices are
-outside the current implementation.
+Packed dense projections are loaded at startup. The expert cache retains
+packed matrices and uses a separate HIP copy stream with a bounded pinned
+staging ring for misses. Decode submits small projections together, reads
+expert IDs while computing the shared expert, and submits resident routed
+experts before cold ones. Larger prefill groups use WMMA on supported GPUs.
+Nonresident prefill experts with up to 64 rows can use two reusable GPU
+staging buffers, leaving the resident cache available for frequently used
+experts. Decode uses eager launches while CPU-side miss scheduling is active.
 
-On supported HIP devices, the EXL3 path batches routed experts and keeps the
-up projection, activation, down projection, and weighted sum on the GPU. Larger
-projections use tiled WMMA when available. Small attention projections that share
-an input are submitted together. The prompt's independent GDP heads run in
-parallel on the CPU, keeping the time order within each head.
+`--reserve-gb` sets the HIP-memory reserve (8 GiB by default for EXL3).
+`--expert-cache` sets the packed expert cache limit in MiB. Dense projections
+and working buffers have their own allocations. The staging path keeps room
+for the active expert batch. Physical VRAM headroom can be measured with the
+benchmark watchdog.
 
-The packed cache can reuse storage from an evicted matrix of the same size.
-Small cache misses use a bounded pinned host staging ring and a separate HIP
-copy stream. These changes keep the same EXL3 weights. `MAYA_NC_EXL3_PROFILE=1`
-prints CPU scheduler phase timings. For A/B comparisons, setting any of
-`MAYA_NC_EXL3_GROUPED`, `MAYA_NC_EXL3_TILED`, `MAYA_NC_EXL3_ASYNC`,
-`MAYA_NC_EXL3_REUSE`, or `MAYA_NC_EXL3_PARALLEL_GDP` to `0` disables that path.
+`MAYA_NC_EXL3_PROFILE=1` prints routed cache statistics and
+`MAYA_NC_PPROF=1` prints prefill phase timings. Set
+`MAYA_NC_EXL3_PREFILL_STAGE=0` to fill the regular cache with prompt experts
+and `MAYA_NC_EXL3_BATCH_WMMA=0` to submit expert WMMA jobs individually.
+`MAYA_NC_EXL3_TILED=0`, `MAYA_NC_EXL3_ASYNC=0`, and
+`MAYA_NC_EXL3_REUSE=0` disable the relevant kernel or cache choices.
+`MAYA_NC_EXL3_REF=1` selects the HIP-accelerated reference scheduler for
+comparisons.

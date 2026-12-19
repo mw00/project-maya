@@ -668,6 +668,10 @@ int run(int argc, char ** argv) {
         return fail("--rhelper and --rhelper-serve cannot be used together", 2);
     }
     const bool is_exl3 = nc::exl3_is_dir(a.model);
+    if (is_exl3 && a.reserve_gb >= 0x1p34) { return fail("--reserve-gb is too large", 2); }
+    if (is_exl3 && (!a.rhelper.empty() || !a.rhelper_serve.empty())) {
+        return fail("--rhelper and --rhelper-serve are not supported with NemoChonk EXL3", 2);
+    }
     if (!a.info && is_exl3 && a.backend != "cpu") {
 #if defined(NC_WITH_HIP)
         if (a.backend != "hip" || a.gpus.size() > 1 || !a.layer_split.empty()) {
@@ -830,12 +834,13 @@ int run(int argc, char ** argv) {
         say("maya-nemochonk: repeatable mode enabled (--repeatable / MAYA_NC_REPEATABLE=1)");
     }
 
+    const bool exl3_ref = is_exl3 && a.backend == "hip" &&
+                         env_i64("MAYA_NC_EXL3_REF", 0, 1, 0) != 0;
     std::unique_ptr<nc::backend> be;
     try {
-        if (a.backend == "cpu" || is_exl3) {
+        if (a.backend == "cpu" || exl3_ref) {
             if (!a.rhelper.empty()) {
-                return fail(is_exl3 ? "--rhelper is not supported with NemoChonk EXL3"
-                                    : "--rhelper is supported for CUDA and HIP backends only", 2);
+                return fail("--rhelper is supported for CUDA and HIP backends only", 2);
             }
             nc::cpu_backend_options c;
             c.n_threads = threads;
@@ -847,8 +852,7 @@ int run(int argc, char ** argv) {
 #if defined(NC_WITH_HIP)
             if (is_exl3 && a.backend == "hip") {
                 constexpr uint64_t GiB = 1ull << 30;
-                if (a.reserve_gb >= 0x1p34) { return fail("--reserve-gb is too large", 2); }
-                const uint64_t reserve = a.reserve_gb_given ? (uint64_t) (a.reserve_gb * (double) GiB) : GiB;
+                const uint64_t reserve = a.reserve_gb_given ? (uint64_t) (a.reserve_gb * (double) GiB) : 8 * GiB;
                 c.exl3 = nc::make_exl3_hip_device(a.gpus.empty() ? 0 : a.gpus.front(), reserve,
                                                  a.expert_cache_mib < 0 ? UINT64_MAX : (uint64_t) a.expert_cache_mib << 20);
             }
@@ -873,6 +877,7 @@ int run(int argc, char ** argv) {
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
             nc::cuda_backend_options c;
             c.devices = a.gpus;
+            if (is_exl3 && c.devices.empty()) { c.devices.push_back(0); }
             c.layer_counts = a.layer_split;
             c.n_ctx = ctx;
             c.n_seq_max = std::max(1, a.parallel);
@@ -880,8 +885,8 @@ int run(int argc, char ** argv) {
             c.kv = a.kv;
             c.kv_streaming = a.kv_streaming;
             c.kv_resident = a.kv_resident;
-            c.vram_reserve_set = a.reserve_gb_given;
-            c.vram_reserve = (uint64_t) ((a.reserve_gb_given ? a.reserve_gb : 0.4) * (double) (1ull << 30));
+            c.vram_reserve_set = a.reserve_gb_given || is_exl3;
+            c.vram_reserve = (uint64_t) ((a.reserve_gb_given ? a.reserve_gb : (is_exl3 ? 8.0 : 0.4)) * (double) (1ull << 30));
             c.mtp = want_mtp;
             c.expert_cache_mib = a.expert_cache_mib;
             c.ram_gb = a.ram_gb;
