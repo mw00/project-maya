@@ -725,6 +725,174 @@ void test_pin_and_runtime_drain(const Model& m) {
     EXPECT(unmap_calls.load() == 3 && !st.pinned() && !st.has_pinned(0, 0));
 }
 
+void test_exl3_blob_and_dual_stripe(const std::string& dir) {
+    // Two size classes: layer 0 unaligned 1-file (10000 B), layer 1 4K-aligned 2-part stripe (18000 B, 12288 + 8192 B).
+    const std::string p_raw = dir + "/ds4_store_test_exl3_raw.bin";
+    const std::string p_s0 = dir + "/ds4_store_test_exl3_s0.bin";
+    const std::string p_s1 = dir + "/ds4_store_test_exl3_s1.bin";
+    constexpr int kExl3Exp = 6;
+    constexpr size_t kRawOff0 = 777, kRawLen = 10000, kRawStride = 10111;
+    constexpr size_t kDualBlob = 18000, kDualPad = 20480, kDualSplit = 12288;
+
+    std::vector<uint8_t> raw(kRawOff0 + (size_t) kExl3Exp * kRawStride, 0);
+    std::vector<uint8_t> s0((size_t) kExl3Exp * kDualSplit, 0);
+    std::vector<uint8_t> s1((size_t) kExl3Exp * (kDualPad - kDualSplit), 0);
+    auto byte_for = [](int layer, int e, size_t idx) -> uint8_t {
+        return (uint8_t) ((layer * 73 + e * 31 + (int) (idx * 17 + (idx >> 8))) & 0xff);
+    };
+    for (int e = 0; e < kExl3Exp; ++e) {
+        for (size_t i = 0; i < kRawLen; ++i) raw[kRawOff0 + (size_t) e * kRawStride + i] = byte_for(0, e, i);
+        for (size_t i = 0; i < kDualBlob; ++i) {
+            const uint8_t v = byte_for(1, e, i);
+            if (i < kDualSplit) s0[(size_t) e * kDualSplit + i] = v;
+            else s1[(size_t) e * (kDualPad - kDualSplit) + (i - kDualSplit)] = v;
+        }
+    }
+    auto write_all = [](const std::string& p, const std::vector<uint8_t>& v) {
+        std::FILE* f = std::fopen(p.c_str(), "wb");
+        if (f == nullptr) return false;
+        const bool ok = std::fwrite(v.data(), 1, v.size(), f) == v.size();
+        std::fclose(f);
+        return ok;
+    };
+    EXPECT(write_all(p_raw, raw) && write_all(p_s0, s0) && write_all(p_s1, s1));
+
+    ExpertStore::Files fl;
+    fl.paths = {p_raw, p_s0, p_s1};
+    fl.buf = {os::open_par(p_raw), os::open_par(p_s0), os::open_par(p_s1)};
+    fl.direct = {os::kBadFd, os::open_direct_par(p_s0), os::open_direct_par(p_s1)};
+    EXPECT(fl.buf[0] != os::kBadFd && fl.buf[1] != os::kBadFd && fl.buf[2] != os::kBadFd);
+
+    std::vector<ExpertStore::Geo> geo(2);
+    geo[0].n_exp = kExl3Exp;
+    geo[0].exl3_blob = true;
+    geo[0].blob_bytes = kRawLen;
+    geo[0].locs.resize(kExl3Exp);
+    for (int e = 0; e < kExl3Exp; ++e) {
+        geo[0].locs[e].file[0] = 0;
+        geo[0].locs[e].off[0] = kRawOff0 + (uint64_t) e * kRawStride;
+        geo[0].locs[e].len[0] = kRawLen;
+        geo[0].locs[e].dst_off[0] = 0;
+    }
+    geo[1].n_exp = kExl3Exp;
+    geo[1].exl3_blob = true;
+    geo[1].blob_bytes = kDualBlob;
+    geo[1].locs.resize(kExl3Exp);
+    for (int e = 0; e < kExl3Exp; ++e) {
+        geo[1].locs[e].file[0] = 1;
+        geo[1].locs[e].off[0] = (uint64_t) e * kDualSplit;
+        geo[1].locs[e].len[0] = kDualSplit;
+        geo[1].locs[e].dst_off[0] = 0;
+        geo[1].locs[e].file[1] = 2;
+        geo[1].locs[e].off[1] = (uint64_t) e * (kDualPad - kDualSplit);
+        geo[1].locs[e].len[1] = kDualPad - kDualSplit;
+        geo[1].locs[e].dst_off[1] = kDualSplit;
+    }
+    // Aligned class needs no extra padding beyond a 4K multiple.
+    EXPECT(ExpertStore::layer_slot_bytes(geo[1]) == kDualPad);
+
+    ExpertStore::Cfg cfg;
+    cfg.budget = 256 * 1024;
+    cfg.chunk_slots = 4;
+    cfg.readers = 4;
+    ExpertStore st;
+    std::string err;
+    EXPECT(st.init(cfg, geo, fl, err));
+    EXPECT(st.num_classes() == 2);
+
+    // Unaligned single-file EXL3 reads.
+    {
+        ExpertStore::Hold h;
+        const int es[3] = {0, 3, 5};
+        st.begin(0, es, 3, h);
+        std::vector<int> got;
+        int seen = 0;
+        while (st.next(h, got, true)) {
+            for (int i : got) {
+                const uint8_t* ptr = st.mat(h, i, 0);
+                EXPECT(ptr != nullptr);
+                bool eq = ptr != nullptr;
+                for (size_t b = 0; eq && b < kRawLen; ++b) eq = ptr[b] == byte_for(0, es[i], b);
+                EXPECT(eq);
+                ++seen;
+            }
+        }
+        EXPECT(seen == 3);
+        st.release(h);
+    }
+
+    // 4K-aligned 2-part striped EXL3 reads via direct I/O.
+    {
+        ExpertStore::Hold h;
+        const int es[4] = {0, 2, 4, 5};
+        st.begin(1, es, 4, h);
+        std::vector<int> got;
+        int seen = 0;
+        while (st.next(h, got, true)) {
+            for (int i : got) {
+                const uint8_t* ptr = st.mat(h, i, 0);
+                EXPECT(ptr != nullptr);
+                bool eq = ptr != nullptr;
+                for (size_t b = 0; eq && b < kDualBlob; ++b) eq = ptr[b] == byte_for(1, es[i], b);
+                EXPECT(eq);
+                ++seen;
+            }
+        }
+        EXPECT(seen == 4);
+        st.release(h);
+        if (fl.direct[1] != os::kBadFd && fl.direct[2] != os::kBadFd)
+            EXPECT(st.counts().direct_bytes.load() >= (int64_t) (4 * kDualPad));
+    }
+
+    // put() copies exact blob_bytes without reading past src[0].
+    {
+        std::vector<uint8_t> custom(kDualBlob);
+        for (size_t i = 0; i < kDualBlob; ++i) custom[i] = (uint8_t) ((i * 13 + 7) & 0xff);
+        const uint8_t* srcs[3] = {custom.data(), nullptr, nullptr};
+        EXPECT(st.put(1, 1, srcs));
+        const int sl = st.acquire(1, 1);
+        EXPECT(sl >= 0);
+        if (sl >= 0) {
+            EXPECT(std::memcmp(st.mat_of(sl, 0), custom.data(), kDualBlob) == 0);
+            st.unpin(sl);
+        }
+    }
+
+    // cancel_stale() handles 1-job and 2-job EXL3 guesses.
+    {
+        std::mutex block_mu;
+        std::condition_variable block_cv;
+        bool block_go = false;
+        std::atomic<int> in_read{0};
+        ExpertStore::Cfg cfg2 = cfg;
+        cfg2.readers = 1;
+        cfg2.before_read = [&](const ExpertStore::ReadNote&) {
+            in_read.fetch_add(1);
+            std::unique_lock<std::mutex> lk(block_mu);
+            block_cv.wait(lk, [&] { return block_go; });
+        };
+        ExpertStore st2;
+        EXPECT(st2.init(cfg2, geo, fl, err));
+        EXPECT(st2.guess(0, 0));   // occupies the sole reader
+        while (in_read.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT(st2.guess(0, 1));   // 1-job queued guess
+        EXPECT(st2.guess(1, 0));   // 2-job queued guess
+        const size_t c = st2.cancel_stale(1);
+        EXPECT(c == 2);
+        {
+            std::lock_guard<std::mutex> lk(block_mu);
+            block_go = true;
+        }
+        block_cv.notify_all();
+    }
+
+    for (os::fd_t f : fl.buf) os::close_fd(f);
+    for (os::fd_t f : fl.direct) os::close_fd(f);
+    std::remove(p_raw.c_str());
+    std::remove(p_s0.c_str());
+    std::remove(p_s1.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -751,6 +919,7 @@ int main(int argc, char** argv) {
     test_put(m);
     test_size_classes(dir);
     test_pin_and_runtime_drain(m);
+    test_exl3_blob_and_dual_stripe(dir);
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;
