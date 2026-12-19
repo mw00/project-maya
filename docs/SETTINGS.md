@@ -3394,3 +3394,18 @@ Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe
 | `MAYA_Q4_GPU_PEER` | unset (probe each GPU pair) | Multi-GPU CUDA / HIP: after enabling peer access between GPUs, `maya-qwen4moe` probes each pair with a 1 MiB round-trip copy and disables peer access in both directions when a PCIe fabric silently reads back zeros (ACS/IOMMU), staging copies through the host instead. `0` or `off` forces host-staged copies for every pair (same answers; useful for troubleshooting or A/B checks). Single-GPU runs ignore it |
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
+
+## NemoChonk Nano: FP32 decode kernels for K-quant experts (AMD)
+
+On AMD (HIP), decode steps and verify windows (up to 9 tokens) compute Q3_K up / Q4_K down experts, and one-token
+products of Q3_K and Q4_K dense matrices, with FP32 kernels that read the weights with 16-byte loads and take the
+inputs as floats, instead of quantizing them to int8 for the dp4a kernels. The experts' down kernel also sums the
+experts, so the reduce launch goes. These are the types of the community `Q3_K_M` GGUFs; Maya's own packs (IQ and
+MXFP4 experts) are not affected, nor is NVIDIA.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_FP32_MOE` | `1` | `0`: the int8 dp4a expert kernels as before |
+| `MAYA_NC_FP32_GEMV` | `1` | `0`: the int8 dp4a one-token GEMV for Q3_K / Q4_K matrices as before |
+
+The inputs are no longer rounded to int8, so the last bits of the logits change, and with them near-tied tokens.
