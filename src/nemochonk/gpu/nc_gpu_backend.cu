@@ -20210,9 +20210,9 @@ class cuda_backend final : public backend {
         }
 #if !defined(MAYA_USE_SYCL)
         // A decode workspace of a few rows, so the prompt one can lend its VRAM to experts between prompts
-        // (MAYA_NC_WS_LEND=0 turns it off; MAYA_NC_KV_LEND=0 turns off all lending).
+        // (on with MAYA_NC_LEND=1; MAYA_NC_WS_LEND=0 then leaves the workspace out).
         if (!tp_ && !mixed_helper_ && devs_.size() == 1 && env_flag("MAYA_NC_WS_LEND") != 0 &&
-            env_flag("MAYA_NC_KV_LEND") != 0 && batch_max_ > 4 * kWsSmallRows) {
+            env_flag("MAYA_NC_LEND") == 1 && batch_max_ > 4 * kWsSmallRows) {
             bool any_ram_moe = false;
             for (const auto & l : layers_) {
                 if (l.ffn == ffn_kind::moe && l.ram_n_parts > 0) { any_ram_moe = true; }
@@ -32562,7 +32562,7 @@ class cuda_backend final : public backend {
         }
     }
 
-    // ---- Lending the K/V cache's unused tail to RAM experts (MAYA_NC_KV_LEND=0 turns it off) ----
+    // ---- Lending the K/V cache's unused tail to RAM experts (MAYA_NC_LEND=1; MAYA_NC_KV_LEND=0 leaves the tail out) ----
     // Each sequence's K/V buffers are allocated for the whole context, but a conversation uses only the
     // rows up to its length. The rest holds copies of the hottest RAM experts: the copy's pointer goes in
     // the layer's expert table and its tier becomes 0, so the GPU computes it like a VRAM expert. The RAM
@@ -32604,7 +32604,7 @@ class cuda_backend final : public backend {
     bool lend_on() {
         if (lend_mode_ >= 0) { return lend_mode_ == 1; }
         lend_mode_ = 0;
-        if (tp_ || mixed_helper_ || env_flag("MAYA_NC_KV_LEND") == 0) { return false; }
+        if (tp_ || mixed_helper_ || env_flag("MAYA_NC_LEND") != 1) { return false; }
         size_t sb = 0;
         for (const auto & l : layers_) {
             if (!lend_layer_ok(l)) { continue; }
@@ -32657,7 +32657,7 @@ class cuda_backend final : public backend {
     void lend_attach(SeqGpu & s) {
         if (!lend_on()) { return; }
         // with K/V streaming the VRAM buffers are a window of kv_res_ rows in use as a ring: no tail to lend
-        if (kv_stream_on_) { return; }
+        if (kv_stream_on_ || env_flag("MAYA_NC_KV_LEND") == 0) { return; }
         const size_t S = lend_slot_bytes_;
         const size_t rbs[3] = {kv_row_bytes(kv_mode_, D_), kv_row_bytes(kv_mode_, Vd_), kv_row_bytes(kv_mode_, Id_)};
         for (const auto & kv : s.kv) {
