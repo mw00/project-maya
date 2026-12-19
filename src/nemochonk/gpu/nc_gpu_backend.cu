@@ -15037,6 +15037,12 @@ __device__ __forceinline__ uint32_t nc_sys_load_u32(const volatile uint32_t * p)
                              __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 #elif defined(MAYA_USE_SYCL)
     return *p;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    // Pascal: ptxas drops repeated ld.global.cv loads of one address, and with them nc_wait_flag's spin loop (its
+    // body is empty below sm_70, where there is no __nanosleep), so the TP all-reduce never waited. ld.volatile stays.
+    uint32_t r;
+    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
 #else
     uint32_t r;
     asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(r) : "l"(p));
