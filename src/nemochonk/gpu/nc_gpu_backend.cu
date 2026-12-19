@@ -35053,6 +35053,7 @@ class cuda_backend final : public backend {
                            do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) st.kv_mode};
             auto it = tp_graphs_.find(key);
             if (it == tp_graphs_.end()) {
+                last_step_warmup_ = true;
                 TpGraphEntry ent;
                 std::vector<cudaGraph_t> graphs((size_t) tp_n_, nullptr);
                 for (int di = 0; di < tp_n_; ++di) {
@@ -35457,6 +35458,7 @@ class cuda_backend final : public backend {
             auto it = mixed_graphs_.find(key);
             const bool need_head = (lmode != logits_mode::none || mtp_);
             if (it == mixed_graphs_.end()) {
+                last_step_warmup_ = true;
                 drain_mixed_helper_if_needed();
                 DevCtx & d0 = devs_[0];
                 DevCtx & helper = devs_[(size_t) helper_di_];
@@ -35997,6 +35999,7 @@ class cuda_backend final : public backend {
                     auto it = cpu_moe_layer_graphs_.find(lkey);
                     const bool cap_now = (it == cpu_moe_layer_graphs_.end());
                     if (cap_now) {
+                        last_step_warmup_ = true;
                         cudaSetDevice(devs_[(size_t) di].runtime);
                         NCCK(cudaStreamSynchronize(cur_st));
                         std::vector<int64_t> saved_kvn(st.kv.size());
