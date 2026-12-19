@@ -5449,36 +5449,6 @@ __global__ void embed_f32_rows_kernel(const float * __restrict__ rows, float * _
     }
 }
 
-__global__ void embed_q8_0_rows_kernel(const uint8_t * __restrict__ rows, uint64_t rb, float * __restrict__ streams,
-                                       int n_in, int n_streams) {
-    const int t = (int) blockIdx.y;
-    const int nb = n_in >> 5;
-    const uint8_t * row = rows + (size_t) t * rb;
-    float *         dst = streams + (size_t) t * (size_t) n_streams * (size_t) n_in;
-    for (int b = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; b < nb;
-         b += (int) gridDim.x * (int) blockDim.x) {
-        const uint8_t * blk = row + (size_t) b * 34u;
-        const float     d   = nc_load_f16(blk);
-        const int8_t *  q   = reinterpret_cast<const int8_t *>(blk + 2);
-        for (int j = 0; j < 32; ++j) {
-            const float val = d * (float) q[j];
-            for (int s = 0; s < n_streams; ++s) { dst[(size_t) s * (size_t) n_in + (size_t) b * 32u + (size_t) j] = val; }
-        }
-    }
-}
-
-__global__ void embed_bf16_rows_kernel(const uint16_t * __restrict__ rows, uint64_t rb, float * __restrict__ streams,
-                                       int n_in, int n_streams) {
-    const int t = (int) blockIdx.y;
-    const uint16_t * row = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(rows) + (size_t) t * rb);
-    float *          dst = streams + (size_t) t * (size_t) n_streams * (size_t) n_in;
-    for (int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; i < n_in;
-         i += (int) gridDim.x * (int) blockDim.x) {
-        const float val = nc_load_bf16(row[i]);
-        for (int s = 0; s < n_streams; ++s) { dst[(size_t) s * (size_t) n_in + (size_t) i] = val; }
-    }
-}
-
 __global__ void embed_row_q8_0_kernel(const uint8_t * __restrict__ row, float * __restrict__ dst, int n_in) {
     const int nb = n_in >> 5;
     for (int b = blockIdx.x * blockDim.x + threadIdx.x; b < nb; b += gridDim.x * blockDim.x) {
@@ -35722,7 +35692,6 @@ class cuda_backend final : public backend {
                             d.ws.streams, (int) E_, (int) S_);
                     } else {
                         throw error("cuda backend: token_embd type is not supported");
-                    }
                     }
                 } else {
                     for (int t = 0; t < T; ++t) {
