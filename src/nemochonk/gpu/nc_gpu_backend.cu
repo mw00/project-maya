@@ -6539,7 +6539,7 @@ __global__ void gdp_step_kernel(const float * __restrict__ conv, const float * _
                                 const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
                                 const float * __restrict__ dt_bias, float * __restrict__ S,
                                 float * __restrict__ o, int G, int K, int Vh,
-                                float * __restrict__ vw_s_dst) {
+                                float * __restrict__ vw_s_dst, float g_lb = -80.0f) {
     extern __shared__ float sh[];
     float * sm  = sh;
     float * qn  = sm + (size_t) Vh * K;
@@ -6566,7 +6566,7 @@ __global__ void gdp_step_kernel(const float * __restrict__ conv, const float * _
     const float dl = decay_log[head] + dt_bias[head];
     const float sp = dl > 20.0f ? dl : log1pf(expf(dl));
     const float g  = ssm_a[head] * sp;
-    const float dec = expf(g > -80.0f ? g : -80.0f);
+    const float dec = expf(g > g_lb ? g : g_lb);
     float *     Sh  = S + (size_t) head * Vh * K;
     for (int idx = tid; idx < Vh * K; idx += blockDim.x) { sm[idx] = Sh[idx] * dec; }
     __syncthreads();
@@ -6671,7 +6671,8 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
                                           const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
                                           const float * __restrict__ dt_bias, float * __restrict__ S,
                                           float * __restrict__ o, int G, int Vh, int T,
-                                          float * __restrict__ vw_s_dst, int pre_normed = 0) {
+                                          float * __restrict__ vw_s_dst, int pre_normed = 0,
+                                          float g_lb = -80.0f) {
 #if defined(MAYA_USE_HIP)
     // HIP 4-warp / 16-row-chunk specialization: K == 128, Vh <= 64, blockDim.x == 128 (4 warps, 4 rows/warp).
     // Grid is (G, ceil(Vh/16)) -> 64 blocks on 40 CUs instead of 16 blocks, half VGPRs, bit-identical reductions.
@@ -6705,7 +6706,7 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
         const float dl  = decay_log[(size_t) t * G + head] + dt_val;
         const float sp  = dl > 20.0f ? dl : log1pf(expf(dl));
         const float g   = a_val * sp;
-        const float dec = expf(g > -80.0f ? g : -80.0f);
+        const float dec = expf(g > g_lb ? g : g_lb);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             if (row_base + warp + j * 4 < Vh) {
@@ -6788,7 +6789,7 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
             const float   dl  = __ldg(&decay_log[(size_t) t * G + head]) + dt_val;
             const float   sp  = dl > 20.0f ? dl : log1pf(__expf(dl));
             const float   g   = a_val * sp;
-            const float   dec = __expf(g > -80.0f ? g : -80.0f);
+            const float   dec = __expf(g > g_lb ? g : g_lb);
             v0.x *= dec; v0.y *= dec; v0.z *= dec; v0.w *= dec;
             const float * bt = beta_log + (size_t) t * (G * 3);
             #pragma unroll
@@ -6826,7 +6827,7 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
                 const float dl  = __ldg(&decay_log[(size_t) t * G + head]) + dt_val;
                 const float sp  = dl > 20.0f ? dl : log1pf(expf(dl));
                 const float g   = a_val * sp;
-                const float dec = expf(g > -80.0f ? g : -80.0f);
+                const float dec = expf(g > g_lb ? g : g_lb);
                 v0.x *= dec; v0.y *= dec; v0.z *= dec; v0.w *= dec;
                 v1.x *= dec; v1.y *= dec; v1.z *= dec; v1.w *= dec;
                 const float * bt = beta_log + (size_t) t * (G * 3);
@@ -6865,7 +6866,7 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
             const float dl  = decay_log[(size_t) t * G + head] + dt_val;
             const float sp  = dl > 20.0f ? dl : log1pf(expf(dl));
             const float g   = a_val * sp;
-            const float dec = expf(g > -80.0f ? g : -80.0f);
+            const float dec = expf(g > g_lb ? g : g_lb);
             v0.x *= dec; v0.y *= dec; v0.z *= dec; v0.w *= dec;
             v1.x *= dec; v1.y *= dec; v1.z *= dec; v1.w *= dec;
             const float * bt = beta_log + (size_t) t * (G * 3);
@@ -6917,7 +6918,7 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
         const float dl  = decay_log[(size_t) t * G + head] + dt_val;
         const float sp  = dl > 20.0f ? dl : log1pf(expf(dl));
         const float g   = a_val * sp;
-        const float dec = expf(g > -80.0f ? g : -80.0f);
+        const float dec = expf(g > g_lb ? g : g_lb);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             if (r_beg + warp + j * 8 < r_end) {
@@ -7080,7 +7081,7 @@ static constexpr int    kGdpWyTcStateThreads = 256;
 __global__ void gdp_wy_mat_fp32_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
                                        const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
                                        const float * __restrict__ dt_bias, float * __restrict__ wy_base,
-                                       int G, int Vh, int T) {
+                                       int G, int Vh, int T, float g_lb = -80.0f) {
     __shared__ float sm[5200];  // 20.8 KiB: scratch [0..4800), meta [4800..5200)
     float * sm_gv = sm + 4800;  // 16
     float * sm_bv = sm_gv + 16; // 48
@@ -7157,7 +7158,7 @@ __global__ void gdp_wy_mat_fp32_kernel(const float * __restrict__ conv, const fl
             const float dl = decay_log[(size_t) (t0 + tid) * G + head] + dt_bias[head];
             const float sp = dl > 20.0f ? dl : log1pf(expf(dl));
             const float g  = ssm_a[head] * sp;
-            sm_gv[tid]     = g > -80.0f ? g : -80.0f;
+            sm_gv[tid]     = g > g_lb ? g : g_lb;
         } else {
             sm_gv[tid] = 0.0f;
         }
@@ -7762,7 +7763,7 @@ __global__ __launch_bounds__(256, 2) void gdp_wy_mat_tc_kernel(
         const float * __restrict__ conv, const float * __restrict__ decay_log,
         const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
         const float * __restrict__ dt_bias, float * __restrict__ wy_base,
-        int G, int Vh, int T) {
+        int G, int Vh, int T, float g_lb = -80.0f) {
     alignas(16) __shared__ _Float16 sm_H[64 * 136]; // 17408 B
     __shared__ float                sm_A[48 * 49];  //  9408 B
     __shared__ float                sm_gv[16];
@@ -7848,7 +7849,7 @@ __global__ __launch_bounds__(256, 2) void gdp_wy_mat_tc_kernel(
             const float dl = decay_log[(size_t) (t0 + tid) * G + head] + dt_bias[head];
             const float sp = dl > 20.0f ? dl : log1pf(expf(dl));
             const float g  = ssm_a[head] * sp;
-            sm_gv[tid]     = g > -80.0f ? g : -80.0f;
+            sm_gv[tid]     = g > g_lb ? g : g_lb;
         } else {
             sm_gv[tid] = 0.0f;
         }
@@ -8517,7 +8518,7 @@ __device__ __forceinline__ void nc_wmma_16x16_abt(const nc_tc_half_t * A, int ld
 __global__ void gdp_wy_mat_tc_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
                                      const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
                                      const float * __restrict__ dt_bias, float * __restrict__ wy_base,
-                                     int G, int Vh, int T) {
+                                     int G, int Vh, int T, float g_lb = -80.0f) {
     alignas(16) __shared__ nc_tc_half_t sm_H[64 * 136]; // 17408 B
     __shared__ float                    sm_A[48 * 49];  // 9408 B
     alignas(16) __shared__ float        sm_C[8 * 256];  // 8192 B
@@ -8601,7 +8602,7 @@ __global__ void gdp_wy_mat_tc_kernel(const float * __restrict__ conv, const floa
             const float dl = decay_log[(size_t) (t0 + tid) * G + head] + dt_bias[head];
             const float sp = dl > 20.0f ? dl : log1pf(expf(dl));
             const float g  = ssm_a[head] * sp;
-            sm_gv[tid]     = g > -80.0f ? g : -80.0f;
+            sm_gv[tid]     = g > g_lb ? g : g_lb;
         } else {
             sm_gv[tid] = 0.0f;
         }
@@ -19866,6 +19867,7 @@ class cuda_backend final : public backend {
         n_exp_ = hp.n_expert;
         k_ = hp.n_expert_used;
         rms_eps_ = hp.rms_eps;
+        gdp_g_lb_ = hp.gdp_log_decay_min();
         ln_eps_ = hp.ln_eps;
         attn_scale_ = 1.0f / std::sqrt((float) D_);
         idx_scale_ = 1.0f / (std::sqrt((float) Id_) * std::sqrt((float) Ih_));
@@ -27133,6 +27135,7 @@ class cuda_backend final : public backend {
     int64_t GdpD_ = 0, GdpV_ = 0, R_ = 3, L_ = 0, Fx_ = 0, Fdense_ = 0;
     uint32_t n_layer_ = 0, n_exp_ = 0, k_ = 0, topk_ = 0;
     float rms_eps_ = 0, ln_eps_ = 0, attn_scale_ = 0, idx_scale_ = 0;
+    float gdp_g_lb_ = -80.0f;  // hparams::gdp_log_decay_min(): the GDP log-decay lower bound
     int kv_mode_ = 0;
     bool kv_auto_ = false;
     int64_t kv_switch_ = 524288;
@@ -30495,7 +30498,7 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_SYCL)
                     if (use_tc) {
                         gdp_wy_mat_tc_kernel<<<dim3((unsigned) nch, (unsigned) G_, 1u), 256, 0, st>>>(
-                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) G_, (int) Vh_, Tw);
+                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) G_, (int) Vh_, Tw, gdp_g_lb_);
                         NCCK(cudaGetLastError());
                         gdp_wy_state_tc_kernel<<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 16), 1u), kGdpWyTcStateThreads, 0, st>>>(
                             w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
@@ -30504,7 +30507,7 @@ class cuda_backend final : public backend {
 #endif
                     {
                         gdp_wy_mat_fp32_kernel<<<dim3((unsigned) nch, (unsigned) G_, 1u), 256, 0, st>>>(
-                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) G_, (int) Vh_, Tw);
+                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) G_, (int) Vh_, Tw, gdp_g_lb_);
                         NCCK(cudaGetLastError());
 #if !defined(MAYA_USE_SYCL)
 #if !defined(MAYA_USE_HIP)
@@ -30532,7 +30535,7 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_HIP)
                 gdp_step_reg_batch_kernel<<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st>>>(
                     w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) G_, (int) Vh_, T,
-                    save_vw ? vw.s : nullptr, 0);
+                    save_vw ? vw.s : nullptr, 0, gdp_g_lb_);
 #else
                 const unsigned gy = (Vh_ == 64) ? (T >= 32 ? 8u : 4u) : 1u;
 #if defined(MAYA_USE_SYCL)
@@ -30548,7 +30551,7 @@ class cuda_backend final : public backend {
                 }
                 gdp_step_reg_batch_kernel<<<dim3((unsigned) G_, gy, 1u), 256, 0, st>>>(
                     w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) G_, (int) Vh_, T,
-                    save_vw ? vw.s : nullptr, pre_norm);
+                    save_vw ? vw.s : nullptr, pre_norm, gdp_g_lb_);
 #endif
                 NCCK(cudaGetLastError());
             }
@@ -30562,7 +30565,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaGetLastError());
                 gdp_step_kernel<<<(int) G_, 256, smem, st>>>(
                     w.conv, w.decay + (size_t) t * G_, w.beta + (size_t) t * (G_ * R_), l.ssm_a, l.ssm_dt, gs.s,
-                    w.o_all + (size_t) t * GdpV_, (int) G_, (int) K_, (int) Vh_, vw_s);
+                    w.o_all + (size_t) t * GdpV_, (int) G_, (int) K_, (int) Vh_, vw_s, gdp_g_lb_);
                 NCCK(cudaGetLastError());
             }
         }
@@ -36571,7 +36574,7 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_SYCL)
                     if (use_tc) {
                         gdp_wy_mat_tc_kernel<<<dim3((unsigned) nch, (unsigned) sh.g_n, 1u), 256, 0, st>>>(
-                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) sh.g_n, (int) Vh_, Tw);
+                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) sh.g_n, (int) Vh_, Tw, gdp_g_lb_);
                         NCCK(cudaGetLastError());
                         gdp_wy_state_tc_kernel<<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 16), 1u), kGdpWyTcStateThreads, 0, st>>>(
                             w.gdp_wy, gs.s, o_w, (int) sh.g_n, (int) Vh_, Tw);
@@ -36580,7 +36583,7 @@ class cuda_backend final : public backend {
 #endif
                     {
                         gdp_wy_mat_fp32_kernel<<<dim3((unsigned) nch, (unsigned) sh.g_n, 1u), 256, 0, st>>>(
-                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) sh.g_n, (int) Vh_, Tw);
+                            conv_w, decay_w, beta_w, l.ssm_a, l.ssm_dt, w.gdp_wy, (int) sh.g_n, (int) Vh_, Tw, gdp_g_lb_);
                         NCCK(cudaGetLastError());
 #if !defined(MAYA_USE_SYCL)
 #if !defined(MAYA_USE_HIP)
@@ -36608,7 +36611,7 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_HIP)
                 gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 16), 1u), 128, 0, st>>>(
                     w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) sh.g_n, (int) Vh_, T,
-                    save_vw ? vw.s : nullptr, 0);
+                    save_vw ? vw.s : nullptr, 0, gdp_g_lb_);
 #else
                 const unsigned gy = (Vh_ == 64) ? (T >= 32 ? 8u : 4u) : 1u;
 #if defined(MAYA_USE_SYCL)
@@ -36624,7 +36627,7 @@ class cuda_backend final : public backend {
                 }
                 gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, gy, 1u), 256, 0, st>>>(
                     w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) sh.g_n, (int) Vh_, T,
-                    save_vw ? vw.s : nullptr, pre_norm);
+                    save_vw ? vw.s : nullptr, pre_norm, gdp_g_lb_);
 #endif
                 NCCK(cudaGetLastError());
             }
@@ -36638,7 +36641,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaGetLastError());
                 gdp_step_kernel<<<(int) sh.g_n, 256, smem, st>>>(
                     w.conv, w.decay + (size_t) t * sh.g_n, w.beta + (size_t) t * (sh.g_n * R_), l.ssm_a, l.ssm_dt,
-                    gs.s, w.o_all + (size_t) t * sh.gdp_v, (int) sh.g_n, (int) K_, (int) Vh_, vw_s);
+                    gs.s, w.o_all + (size_t) t * sh.gdp_v, (int) sh.g_n, (int) K_, (int) Vh_, vw_s, gdp_g_lb_);
                 NCCK(cudaGetLastError());
             }
         }

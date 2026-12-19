@@ -51,8 +51,13 @@ struct hparams {
     uint32_t ssm_state_size = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_inner_size = 0;
+    // GDP: the lower bound of the log decay g = A * softplus(alpha + dt_bias), decay = exp(max(g, bound)). The model's
+    // own bound when it has one (mistral layout: params.gdp.decay.lower_bound, -20 for NemoChonk Flash; blk layout:
+    // ssm.decay_min); otherwise -80, the floor the engine has always used, so the models without a bound (Nano)
+    // compute what they always computed.
     float ssm_decay_min = 0.0f;
     bool has_ssm_decay_min = false;
+    float gdp_log_decay_min() const { return has_ssm_decay_min ? ssm_decay_min : -80.0f; }
 
     uint32_t hc_mult = 0;
 

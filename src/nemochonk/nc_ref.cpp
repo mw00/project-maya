@@ -159,6 +159,7 @@ struct ref_engine::impl {
     int64_t E = 0, S = 0, H = 0, D = 0, Vd = 0, gdp_vd = 0, Id = 0, Ih = 0, G = 0, K = 0, Vh = 0;
     int64_t L = 0, Fx = 0;
     float   rms_eps = 0.0f, ln_eps = 0.0f, attn_scale = 0.0f, idx_scale = 0.0f;
+    float   gdp_g_min = -80.0f;  // hparams::gdp_log_decay_min()
     uint32_t n_gdp = 0, n_sparse = 0;
     uint32_t kv_type = T_F32;
     bool    kv_auto = false;
@@ -226,6 +227,7 @@ struct ref_engine::impl {
         L = hp.moe_latent;
         Fx = hp.n_ff_exp_value;
         rms_eps = hp.rms_eps;
+        gdp_g_min = hp.gdp_log_decay_min();
         ln_eps = hp.ln_eps;
         attn_scale = 1.0f / std::sqrt((float) D);
         idx_scale = 1.0f / (std::sqrt((float) Id) * std::sqrt((float) Ih));
@@ -512,7 +514,7 @@ struct ref_engine::impl {
                 for (int64_t i = 0; i < K; ++i) { qn[(size_t) i] *= 1.0f / std::sqrt((float) K); }
                 const float g = l.ssm_a[(size_t) hh] *
                                 softplusf_(decay_log[(size_t) (t * h + hh)] + l.ssm_dt[(size_t) hh]);
-                const float decay = std::exp(std::max(g, -80.0f));  // exp(g) where g is negative
+                const float decay = std::exp(std::max(g, gdp_g_min));  // exp(g) where g is negative
                 float * sm = gs.s.data() + (size_t) (hh * v * K);
                 for (int64_t q = 0; q < v * K; ++q) { sm[q] *= decay; }
                 for (int64_t step = 0; step < R; ++step) {
