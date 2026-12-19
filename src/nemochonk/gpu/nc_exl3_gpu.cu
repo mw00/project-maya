@@ -1020,11 +1020,15 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_grp_kernel(const KNc a) {
 // activations of the slice a B; D's element i output 2 i + lane / 16 of the tile for activation lane % 16).  The same
 // FP16 operands and F32 sums as block_gemv, grouped differently: the low bits differ from the 8-a-pass kernels', so
 // only prompt batches take it, and only on request (MAYA_NC_EXL3_WMMA).
-#if defined(MAYA_USE_HIP) && defined(__GFX11__)
+// (the host launches them on a gfx11 device only - nc_exl3_wmma(); the device code of another GPU of the build, and the
+// host's own pass over this file, get an empty block: __GFX11__ is the device compile's macro)
+#if defined(MAYA_USE_HIP)
 #define NC_EXL3_WMMA 1
+#if defined(__GFX11__)
 typedef _Float16 nc_h16 __attribute__((ext_vector_type(16)));
 typedef float nc_f8 __attribute__((ext_vector_type(8)));
 typedef uint32_t nc_u8 __attribute__((ext_vector_type(8)));
+#endif
 constexpr int kNcXS = kCols + 8;   // an activation's pitch in xb (halves)
 constexpr int kNcWtP = 12;         // a decoded output row's pitch in wt (words: two 16-byte loads, distinct banks)
 template <int K2, int NR>
@@ -1042,6 +1046,9 @@ struct NcWmmaSmem {
 template <int K2, int cb, int NR>
 __device__ void nc_block_wmma(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Xin (&in)[NR / 8],
                               const uint16_t* __restrict__ suh, int nc, NcWmmaSmem<K2, NR>& sm) {
+#if !defined(__GFX11__)
+    (void) tr; (void) ld; (void) tc0; (void) k0; (void) k1; (void) in; (void) suh; (void) nc; (void) sm;
+#else
     constexpr int W = Words<K2>::W, R = Words<K2>::R, NJ = NR / 8, NB = NR / 16;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, m = lane & 15;
     const size_t sstride = (size_t) ld * W;
@@ -1105,6 +1112,7 @@ __device__ void nc_block_wmma(const uint32_t* __restrict__ tr, int ld, int tc0, 
 #pragma unroll
             for (int i = 0; i < 8; ++i) sm.out[(b * 16 + m) * kCols + warp * 16 + 2 * i + (lane >> 4)] = c[b][i];
     __syncthreads();
+#endif
 }
 
 // grid (n_out / 128, experts at most): nc_up_grp_kernel, NR pairs a pass
@@ -1287,7 +1295,10 @@ static int nc_exl3_wmma() {
         const char* v = std::getenv(("MAYA_NC_EXL3_WMMA" + std::to_string(dev)).c_str());
         if (v == nullptr) v = std::getenv("MAYA_NC_EXL3_WMMA");
         const int n = v != nullptr ? std::atoi(v) : 0;
-        known[dev] = 1 + (n >= 32 ? 32 : n >= 16 ? 16 : 0);
+        cudaDeviceProp p{};
+        const bool gfx11 = n >= 16 && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                           std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
+        known[dev] = 1 + (!gfx11 ? 0 : n >= 32 ? 32 : 16);
     }
     return known[dev] - 1;
 #else
