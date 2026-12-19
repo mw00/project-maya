@@ -171,7 +171,19 @@ void test_homogeneous_and_overrides() {
     auto p0 = nc::plan_mixed_devices({apu, d1}, mc, zero_lead);
     assert(p0.active && p0.total_lead_exp == 0 && p0.mtp_lead_exp == 0);
     assert(p0.total_helper_exp == 28ull * 512ull && p0.mtp_helper_exp == 512);
-    std::cout << "[PASS] Homogeneous & overrides (off / lead_exp_pct=0)\n";
+    // The MTP block's own cap: its fifth on the lead, the trunk blocks as without any cap
+    nc::mixed_plan_options mtp_cap;
+    mtp_cap.mtp_lead_exp_pct = 20;
+    auto pm = nc::plan_mixed_devices({apu, d1}, mc, mtp_cap);
+    auto pn = nc::plan_mixed_devices({apu, d1}, mc, {});
+    assert(pm.active && pm.mtp_lead_exp == 102 && pm.mtp_helper_exp == 410);
+    assert(pn.active && pn.mtp_lead_exp == 512 && pm.total_lead_exp >= pn.total_lead_exp);
+    nc::mixed_plan_options both_cap = mtp_cap;
+    both_cap.lead_exp_pct = 50;
+    auto pb = nc::plan_mixed_devices({apu, d1}, mc, both_cap);
+    assert(pb.active && pb.mtp_lead_exp == 102);
+    for (uint32_t il = 0; il < mc.n_layer; ++il) { assert(pb.layer_lead_exp[il] <= 256); }
+    std::cout << "[PASS] Homogeneous & overrides (off / lead_exp_pct=0 / mtp_lead_exp_pct)\n";
 }
 
 void test_hot_ranking() {

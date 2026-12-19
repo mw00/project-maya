@@ -51,6 +51,7 @@ struct mixed_plan_options {
     int           explicit_helper_runtime = -1;
     bool          explicit_layer_split    = false;
     int           lead_exp_pct            = -1;  // -1: auto (fill spare lead VRAM), 0..100: cap %
+    int           mtp_lead_exp_pct        = -1;  // the same cap for the MTP block alone (-1: lead_exp_pct decides)
     int64_t       expert_cache_mib        = -1;  // -1: auto, >=0: MiB cap across leads
 };
 
@@ -315,9 +316,12 @@ inline mixed_plan_result plan_mixed_devices(const std::vector<mixed_device_desc>
 
     // 1. Prioritize MTP routed experts on Lead 0 (keeps MTP drafting 100% local on fast discrete GPU).
     if (mc.mtp && mc.mtp_pair_bytes > 0 && mc.n_exp > 0) {
+        // (the MTP block runs once a drafted token, a trunk block every row: its own cap keeps lead 0's VRAM for the
+        //  trunk without holding every block of every lead card to the same share)
         uint32_t cap_n = mc.n_exp;
-        if (opt.lead_exp_pct >= 0) {
-            cap_n = (uint32_t) ((uint64_t) mc.n_exp * (uint64_t) opt.lead_exp_pct / 100ull);
+        const int mtp_pct = opt.mtp_lead_exp_pct >= 0 ? opt.mtp_lead_exp_pct : opt.lead_exp_pct;
+        if (mtp_pct >= 0) {
+            cap_n = (uint32_t) ((uint64_t) mc.n_exp * (uint64_t) std::min(mtp_pct, 100) / 100ull);
         }
         const uint32_t fit = (uint32_t) std::min<uint64_t>(cap_n, lead_rem[0] / mc.mtp_pair_bytes);
         res.mtp_lead_exp   = fit;

@@ -20513,6 +20513,9 @@ class cuda_backend final : public backend {
         mopt_sel = effective_local_mixed_plan_options(mopt_sel, remote_helper_req);
         mopt_sel.explicit_layer_split = !opt.layer_counts.empty();
         mopt_sel.lead_exp_pct         = env_pct("MAYA_NC_HELPER_EXPERTS_LEAD");
+        // MAYA_NC_MTP_EXPERTS_LEAD=pct: the share of the MTP block's experts on lead 0 (the cap above holds every
+        // block of every lead card to one share; this one leaves the trunk blocks uncapped)
+        mopt_sel.mtp_lead_exp_pct     = env_pct("MAYA_NC_MTP_EXPERTS_LEAD");
         mopt_sel.expert_cache_mib     = opt.expert_cache_mib;
 
         const size_t qkv_sz = (size_t) std::max<int64_t>({hp.gdp_channels(), H_ * D_, H_ * Vd_, 2 * E_, 1});
