@@ -7,7 +7,8 @@
 // and maya-ik2's copies of it, each with its model's expert): the codebooks, the input rotation, the block GEMV and
 // the epilogue are that file's between the BEGIN / END marks below (its lines 69-895 without kMaxKR and the FP16-row
 // input XinHalf, which only its dense and prompt paths use, and with [[maybe_unused]] on five helpers its other
-// kernels call; regenerate them from it when it changes).  The codebooks and the trellis window arithmetic follow exllamav3 (MIT, turboderp - exllamav3_ext/quant/
+// kernels call, and with its nontemporal
+// tile loads, NT, which that file does not have yet; tools/nemochonk/gen_nc_exl3_gpu.py writes this file from it).  The codebooks and the trellis window arithmetic follow exllamav3 (MIT, turboderp - exllamav3_ext/quant/
 // codebook.cuh, exl3_dq.cuh, hadamard_inner.cuh), and so does decoding a tile straight into tensor-core fragments.
 //
 // Around it, NemoChonk's routed expert - two matrices and a squared ReLU:
@@ -502,7 +503,9 @@ struct Words {
 };
 
 // the warp's tile of each of a chunk's 8 slices (slice s at tile0 + s sstride)
-template <int K2>
+// NT (MAYA_NC_EXL3_NT, AMD): the words as nontemporal loads - weights a decode step reads once; the same words, so
+// the same bits
+template <int K2, bool NT = false>
 __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, size_t sstride, int lane,
                                            uint32_t (&w)[8][Words<K2>::R]) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -514,7 +517,9 @@ __device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, s
 #if defined(MAYA_USE_HIP)
             // (AMD: every lane loads - a lane past the tile's words its last word again, a value no path reads - so no
             //  exec mask around each load and no select after it)
-            w[s][r] = __ldg(tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1));
+            const uint32_t* p = tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1);
+            if constexpr (NT) w[s][r] = __builtin_nontemporal_load(p);
+            else w[s][r] = __ldg(p);
 #else
             w[s][r] = (W % 32 == 0 || i < W) ? __ldcs(tile0 + (size_t) s * sstride + i) : 0u;
 #endif
@@ -672,7 +677,7 @@ struct BlockSmem<12, Tokens> {
 // no longer waits for its 8 slices of tile words too; those are needed only by the products after the barrier.
 // The same loads, the same bits
 // (kTag 1: the mixed kernels' own copy - sharing one with them changes how AMD compiles the others' arithmetic)
-template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok>
+template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok, bool NT = false>
 __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Input& x,
                            const uint16_t* __restrict__ suh, int nc, BlockSmem<K2, Tokens>& sm) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -697,7 +702,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     if constexpr (!kDeferX) {
         if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
     }
-    load_tiles<K2>(tile, sstride, lane, wc);
+    load_tiles<K2, NT>(tile, sstride, lane, wc);
 #if defined(EXL3_TC)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #else
@@ -727,7 +732,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
                 chunk_prefetch(x, suh, nxt, lane);
             }
 #endif
-            load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+            load_tiles<K2, NT>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
         }
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
@@ -917,7 +922,7 @@ __device__ __forceinline__ void nc_block_out_relu2(const float* red, const uint1
 }
 
 // grid (n_out / 128, k, T): pick (t, slot)'s up rows for 128 h values, with the activation
-template <int K2, int cb>
+template <int K2, int cb, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_up_kernel(const KNc a) {
     __shared__ __align__(16) BlockSmem<K2, 1> sm;
     const int g = blockIdx.x, slot = blockIdx.y, t = blockIdx.z;
@@ -927,14 +932,14 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_up_kernel(const KNc a) {
     const int warp = threadIdx.x >> 5;
     Xin x;
     x.f = a.x + (size_t) t * a.n_in;
-    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
-                                                     (const uint16_t*) (blob + a.suh), 1, sm);
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1, NT>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                                         (const uint16_t*) (blob + a.suh), 1, sm);
     if (warp == 0)
         nc_block_out_relu2(sm.out, (const uint16_t*) (blob + a.svh) + g * kCols, a.y + pair * a.n_out + g * kCols);
 }
 
 // grid (n_out / 128, k, T): pick (t, slot)'s down rows for 128 outputs, times its router weight, into its slot row
-template <int K2, int cb>
+template <int K2, int cb, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_kernel(const KNc a) {
     __shared__ __align__(16) BlockSmem<K2, 1> sm;
     const int g = blockIdx.x, slot = blockIdx.y, t = blockIdx.z;
@@ -944,8 +949,8 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_kernel(const KNc a) {
     const int warp = threadIdx.x >> 5;
     Xin x;
     x.f = a.x + pair * a.n_in;
-    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
-                                                     (const uint16_t*) (blob + a.suh), 1, sm);
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1, NT>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                                         (const uint16_t*) (blob + a.suh), 1, sm);
     if (warp == 0)
         epilogue(sm.out, (const uint16_t*) (blob + a.svh) + g * kCols, a.wts[pair], nullptr,
                  a.y + pair * a.n_out + g * kCols);
@@ -953,7 +958,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_kernel(const KNc a) {
 
 // grid (n_out / 128, experts at most): distinct expert blockIdx.y's up rows for 128 h values of each of its pairs, Tok
 // pairs a pass - the weights read and decoded once a pass
-template <int K2, int cb, int Tok>
+template <int K2, int cb, int Tok, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_up_grp_kernel(const KNc a) {
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     const int g = blockIdx.x, u = blockIdx.y;
@@ -970,8 +975,8 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_up_grp_kernel(const KNc a) {
             pr = a.pairs[mm + warp];
             x.f = a.x + (size_t) (pr / a.k) * a.n_in;
         }
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
-                                                           (const uint16_t*) (blob + a.suh), nc, sm);
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                                               (const uint16_t*) (blob + a.suh), nc, sm);
         if (warp < nc)
             nc_block_out_relu2(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh) + g * kCols,
                                a.y + (size_t) pr * a.n_out + g * kCols);
@@ -980,7 +985,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_up_grp_kernel(const KNc a) {
 }
 
 // grid (n_out / 128, experts at most): distinct expert blockIdx.y's down rows for 128 outputs of each of its pairs
-template <int K2, int cb, int Tok>
+template <int K2, int cb, int Tok, bool NT = false>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_grp_kernel(const KNc a) {
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     const int g = blockIdx.x, u = blockIdx.y;
@@ -997,8 +1002,8 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_grp_kernel(const KNc a) {
             pr = a.pairs[mm + warp];
             x.f = a.x + (size_t) pr * a.n_in;
         }
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
-                                                           (const uint16_t*) (blob + a.suh), nc, sm);
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                                               (const uint16_t*) (blob + a.suh), nc, sm);
         if (warp < nc)
             epilogue(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh) + g * kCols, a.wts[pr], nullptr,
                      a.y + (size_t) pr * a.n_out + g * kCols);
@@ -1022,14 +1027,37 @@ bool dispatch(int K2, A&&... args) {
 #undef NC_EXL3_CASE
 }
 
+#if defined(MAYA_USE_HIP)
+// MAYA_NC_EXL3_NT<dev>, else MAYA_NC_EXL3_NT (opt-in, AMD; the DS4 engine's DS4_EXL3_NT): the current device's expert
+// kernels read their weight tiles as nontemporal loads.  Only where a block reads its tiles once: the token kernels,
+// and a grouped batch whose groups fit one pass (T <= kTok).  Off by default
+static bool nc_exl3_nt() {
+    thread_local int known[64] = {};   // the flag + 1 once read
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (known[dev] == 0) {
+        const char* v = std::getenv(("MAYA_NC_EXL3_NT" + std::to_string(dev)).c_str());
+        if (v == nullptr) v = std::getenv("MAYA_NC_EXL3_NT");
+        known[dev] = 1 + ((v != nullptr && std::atoi(v) != 0) ? 1 : 0);
+    }
+    return known[dev] == 2;
+}
+#else
+static bool nc_exl3_nt() { return false; }
+#endif
+
 template <int K2, int cb> struct RunUp {
     static void run(const KNc& a, int T, cudaStream_t s) {
-        nc_up_kernel<K2, cb><<<dim3((unsigned) (a.n_out / kCols), (unsigned) a.k, (unsigned) T), kThreads, 0, s>>>(a);
+        const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) a.k, (unsigned) T);
+        if (nc_exl3_nt()) nc_up_kernel<K2, cb, true><<<grid, kThreads, 0, s>>>(a);
+        else nc_up_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a);
     }
 };
 template <int K2, int cb> struct RunDown {
     static void run(const KNc& a, int T, cudaStream_t s) {
-        nc_down_kernel<K2, cb><<<dim3((unsigned) (a.n_out / kCols), (unsigned) a.k, (unsigned) T), kThreads, 0, s>>>(a);
+        const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) a.k, (unsigned) T);
+        if (nc_exl3_nt()) nc_down_kernel<K2, cb, true><<<grid, kThreads, 0, s>>>(a);
+        else nc_down_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a);
     }
 };
 // a batch's groups hold at most its T pairs: blocks sized for 2 or 4 activations when T is that small (the shared
@@ -1037,6 +1065,12 @@ template <int K2, int cb> struct RunDown {
 template <int K2, int cb> struct RunUpGrp {
     static void run(const KNc& a, int T, int max_u, cudaStream_t s) {
         const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) max_u);
+        if (T <= kTok && nc_exl3_nt()) {
+            if (T <= 2) nc_up_grp_kernel<K2, cb, 2, true><<<grid, kThreads, 0, s>>>(a);
+            else if (T <= 4) nc_up_grp_kernel<K2, cb, 4, true><<<grid, kThreads, 0, s>>>(a);
+            else nc_up_grp_kernel<K2, cb, kTok, true><<<grid, kThreads, 0, s>>>(a);
+            return;
+        }
         if (T <= 2) nc_up_grp_kernel<K2, cb, 2><<<grid, kThreads, 0, s>>>(a);
         else if (T <= 4) nc_up_grp_kernel<K2, cb, 4><<<grid, kThreads, 0, s>>>(a);
         else nc_up_grp_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
@@ -1045,6 +1079,12 @@ template <int K2, int cb> struct RunUpGrp {
 template <int K2, int cb> struct RunDownGrp {
     static void run(const KNc& a, int T, int max_u, cudaStream_t s) {
         const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) max_u);
+        if (T <= kTok && nc_exl3_nt()) {
+            if (T <= 2) nc_down_grp_kernel<K2, cb, 2, true><<<grid, kThreads, 0, s>>>(a);
+            else if (T <= 4) nc_down_grp_kernel<K2, cb, 4, true><<<grid, kThreads, 0, s>>>(a);
+            else nc_down_grp_kernel<K2, cb, kTok, true><<<grid, kThreads, 0, s>>>(a);
+            return;
+        }
         if (T <= 2) nc_down_grp_kernel<K2, cb, 2><<<grid, kThreads, 0, s>>>(a);
         else if (T <= 4) nc_down_grp_kernel<K2, cb, 4><<<grid, kThreads, 0, s>>>(a);
         else nc_down_grp_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);

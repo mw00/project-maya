@@ -27245,6 +27245,7 @@ class cuda_backend final : public backend {
     std::string profile_path_;
     int         profile_save_s_ = 0;   // MAYA_NC_PROFILE_SAVE_S: 0 = only at a clean exit
     std::chrono::steady_clock::time_point profile_saved_at_{};
+    uint64_t profile_saved_lookups_ = 0;
     std::vector<std::vector<uint64_t>> loaded_profile_hits_;
     struct HelperExchSlot {
         uint32_t * h_req = nullptr;  // packed [T*L floats | T*k int32 | T*k floats]
@@ -27310,6 +27311,8 @@ class cuda_backend final : public backend {
         const auto now = std::chrono::steady_clock::now();
         if (now - profile_saved_at_ < std::chrono::seconds(profile_save_s_)) { return; }
         profile_saved_at_ = now;
+        if (counters_.expert_lookups == profile_saved_lookups_) { return; }   // nothing routed since the last save
+        profile_saved_lookups_ = counters_.expert_lookups;
         save_expert_profile();
     }
 
@@ -27355,8 +27358,10 @@ class cuda_backend final : public backend {
             return;
         }
         f.close();
-        std::remove(profile_path_.c_str());
-        std::rename(tmp.c_str(), profile_path_.c_str());
+#if defined(_WIN32)
+        std::remove(profile_path_.c_str());   // (rename does not replace there)
+#endif
+        std::rename(tmp.c_str(), profile_path_.c_str());   // (elsewhere it replaces in one step: a kill leaves a whole file)
     }
 
     // Saves NCEPROF1 expert profile for single-GPU offload using DS4_PROFILE_REFRESH's 80% recent / 20%
