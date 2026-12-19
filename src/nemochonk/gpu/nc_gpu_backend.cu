@@ -11027,6 +11027,129 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
         __syncwarp();
     }
 }
+
+// Wider m_t = 32 Tensor Core WMMA DSA indexer score kernel (64 keys x 128 query rows = 32 tokens x 4 heads).
+// Halves idx_k HBM2 reads vs m_t = 16 while executing bit-identical 16x16x16 WMMA chains.
+template <int MODE>
+__global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
+                                                   const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
+                                                   int score_stride, int T, int n_vis_base) {
+    using namespace nvcuda;
+    __shared__ union {
+        struct {
+            __half K[64 * 40];
+            __half Q[128 * 40];
+        } ab;
+        float C[8 * 256];
+    } sm;
+    __shared__ float s_w[32 * 4];
+
+    const int n0   = (int) blockIdx.x * 64;
+    const int t0   = (int) blockIdx.y * 32;
+    const int m_t  = (T - t0 < 32) ? (T - t0) : 32;
+    const int n_mx = n_vis_base + t0 + m_t - 1;
+    if (n0 >= n_mx) { return; }
+
+    const int tid   = (int) threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int w_row = warp & 3;   // 0..3 -> 4x16 = 64 keys
+    const int w_col = warp >> 2;  // 0..1 -> 2x64 = 128 query rows (32 tokens x 4 heads)
+
+    if (tid < 128) {
+        const int dt = tid >> 2;
+        const int h  = tid & 3;
+        s_w[tid] = (dt < m_t) ? idx_w[(size_t) (t0 + dt) * 4u + (size_t) h] : 0.0f;
+    }
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb0, fb1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc0, fc1, fc2, fc3;
+    wmma::fill_fragment(fc0, 0.0f);
+    wmma::fill_fragment(fc1, 0.0f);
+    wmma::fill_fragment(fc2, 0.0f);
+    wmma::fill_fragment(fc3, 0.0f);
+
+    const int q_rows = m_t * 4;
+    for (int b = 0; b < 4; ++b) {
+        // 256 threads load 64 keys x 32 half (1 uint4 each)
+        {
+            const int kr = tid >> 2;
+            const int c8 = (tid & 3) * 8;
+            const int gn = n0 + kr;
+            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+            if (gn < n_mx) {
+                if constexpr (MODE == 1) {
+                    kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) (b * 32 + c8) * 2u));
+                } else {
+                    kv = nc_load_kv_q8_8(idx_k_cache + (size_t) gn * 136u + (size_t) b * 34u, c8);
+                }
+            }
+            *reinterpret_cast<uint4 *>(sm.ab.K + kr * 40 + c8) = kv;
+        }
+        // 256 threads load 128 query rows x 32 float -> half (2 uint4 each)
+        #pragma unroll
+        for (int qp_i = 0; qp_i < 2; ++qp_i) {
+            const int qr = qp_i * 64 + (tid >> 2);
+            const int c8 = (tid & 3) * 8;
+            uint4 * dst4 = reinterpret_cast<uint4 *>(sm.ab.Q + qr * 40 + c8);
+            if (qr < q_rows) {
+                const float * qp = idx_q + (size_t) (t0 * 4 + qr) * 128u + (size_t) (b * 32 + c8);
+                const float4 f0 = __ldg(reinterpret_cast<const float4 *>(qp));
+                const float4 f1 = __ldg(reinterpret_cast<const float4 *>(qp + 4));
+                __half2 h[4];
+                h[0] = __float22half2_rn(make_float2(f0.x, f0.y));
+                h[1] = __float22half2_rn(make_float2(f0.z, f0.w));
+                h[2] = __float22half2_rn(make_float2(f1.x, f1.y));
+                h[3] = __float22half2_rn(make_float2(f1.z, f1.w));
+                *dst4 = *reinterpret_cast<const uint4 *>(h);
+            } else {
+                *dst4 = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            wmma::load_matrix_sync(fa, sm.ab.K + w_row * 16 * 40 + kk, 40);
+            wmma::load_matrix_sync(fb0, sm.ab.Q + (w_col * 64 +  0) * 40 + kk, 40);
+            wmma::load_matrix_sync(fb1, sm.ab.Q + (w_col * 64 + 16) * 40 + kk, 40);
+            wmma::mma_sync(fc0, fa, fb0, fc0);
+            wmma::mma_sync(fc1, fa, fb1, fc1);
+            wmma::load_matrix_sync(fb0, sm.ab.Q + (w_col * 64 + 32) * 40 + kk, 40);
+            wmma::load_matrix_sync(fb1, sm.ab.Q + (w_col * 64 + 48) * 40 + kk, 40);
+            wmma::mma_sync(fc2, fa, fb0, fc2);
+            wmma::mma_sync(fc3, fa, fb1, fc3);
+        }
+        __syncthreads();
+    }
+
+    float * warp_C = sm.C + warp * 256;
+    #pragma unroll
+    for (int sub = 0; sub < 4; ++sub) {
+        if (sub == 0)      { wmma::store_matrix_sync(warp_C, fc0, 16, wmma::mem_row_major); }
+        else if (sub == 1) { wmma::store_matrix_sync(warp_C, fc1, 16, wmma::mem_row_major); }
+        else if (sub == 2) { wmma::store_matrix_sync(warp_C, fc2, 16, wmma::mem_row_major); }
+        else               { wmma::store_matrix_sync(warp_C, fc3, 16, wmma::mem_row_major); }
+        __syncwarp();
+        for (int e = lane; e < 64; e += 32) {
+            const int kr  = e >> 2;
+            const int dt  = w_col * 16 + sub * 4 + (e & 3);
+            const int gn  = n0 + w_row * 16 + kr;
+            const int tok = t0 + dt;
+            if (dt < m_t && gn < n_vis_base + tok) {
+                const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
+                const float * w4 = s_w + dt * 4;
+                float sc = 0.0f;
+                if (d4[0] > 0.0f) { sc += w4[0] * d4[0]; }
+                if (d4[1] > 0.0f) { sc += w4[1] * d4[1]; }
+                if (d4[2] > 0.0f) { sc += w4[2] * d4[2]; }
+                if (d4[3] > 0.0f) { sc += w4[3] * d4[3]; }
+                scores[(size_t) tok * (size_t) score_stride + (size_t) gn] = sc;
+            }
+        }
+        __syncwarp();
+    }
+}
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
 __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
@@ -30376,15 +30499,28 @@ class cuda_backend final : public backend {
                     bool       fuse_p0  = false;
 #if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
                     if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2)) {
-                        const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 16), 1u);
-                        if (idx_mode == 1) {
-                            indexer_scores_wmma_128_kernel<1><<<igrid, 256, 0, st>>>(
-                                w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                        if (tb >= 24) {
+                            const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 32), 1u);
+                            if (idx_mode == 1) {
+                                indexer_scores_wmma_128_m32_kernel<1><<<igrid, 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            } else {
+                                indexer_scores_wmma_128_m32_kernel<2><<<igrid, 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            }
                         } else {
-                            indexer_scores_wmma_128_kernel<2><<<igrid, 256, 0, st>>>(
-                                w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 16), 1u);
+                            if (idx_mode == 1) {
+                                indexer_scores_wmma_128_kernel<1><<<igrid, 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            } else {
+                                indexer_scores_wmma_128_kernel<2><<<igrid, 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            }
                         }
                         NCCK(cudaGetLastError());
                     } else
