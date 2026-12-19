@@ -490,6 +490,16 @@ LINE_PATCH = {
          "maya::sycl_compat::glm::host_gate(s, d.wait_seq, &((const MoeResponse*) d.resp)->seq); moe_wait_fetch_kernel<<<"),
         (6640, "atomicAdd(&g_argmax_nonfinite, 1u);", "(void) 0;"),
         (9272, "cudaMemcpyFromSymbol(&n, g_argmax_nonfinite, sizeof n) != cudaSuccess", "true"),
+        # (the experts' gate and up launch fuses the shared expert's down product on one more row of blocks; its rows dot
+        #  with a type known at run time only, so the switch pastes every type's dot into the kernel beside the routed
+        #  experts' path, and that path pays: 29 spilled values against none.  Behind a call the switch leaves it - the
+        #  launch, its shapes and its sums are the same)
+        (1400, "}", "} __device__ __noinline__ float any_row_dot_nl(int type, const void* w, int row, const void* xq, "
+                       "const float* xf, int n_in, int lane) { return any_row_dot(type, w, row, xq, xf, n_in, lane); }", True),
+        (5728, "any_row_dot(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);",
+         "any_row_dot_nl(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);"),
+        (6036, "any_row_dot(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);",
+         "any_row_dot_nl(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);"),
     ),
     "src/core/glm_fast_path.cu": (
         # (the RAM tier in ordinary memory - maya_glm_sycl.h, plain_tier_on: Windows' pinning budget does not size it,
