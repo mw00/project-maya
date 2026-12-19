@@ -151,6 +151,52 @@ Q4_DEV void q4k_embed(const q4_item & it, unsigned char * lds, const q4a_head & 
     }
 }
 
+// Direct decode of host-gathered raw quantised token rows [T][row_bytes] into hc residual streams [T][hc][n_embd].
+// Bit-identical to CPU dequantize_row + q4fb_embed, while cutting host CPU work and PCIe H2D traffic by 2-7x.
+template <int NT, uint32_t TYPE>
+Q4_DEV void q4k_embed_raw(const q4_item & it, const uint8_t * raw, uint64_t row_bytes, int32_t T, int32_t n_embd,
+                          int32_t hc, float * res) {
+    using D         = q4d<TYPE>;
+    const int32_t t = it.bx();
+    if (t >= T) {
+        return;
+    }
+    const uint8_t * row  = raw + (uint64_t) t * row_bytes;
+    float *         dst0 = res + (int64_t) t * hc * n_embd;
+    const int32_t   nseg = (n_embd + 3) >> 2;
+    for (int32_t sg = it.tid(); sg < nseg; sg += NT) {
+        const int32_t e0 = sg << 2;
+        if (e0 + 4 <= n_embd) {
+            float v[4];
+            if constexpr (D::QK >= 4) {
+                D::template run<4>(row + (uint64_t) (e0 / D::QK) * D::BYTES, e0 % D::QK, v);
+            } else {
+                Q4_UNROLL for (int32_t j = 0; j < 4; ++j) {
+                    const int32_t ej = e0 + j;
+                    float         vj[1];
+                    D::template run<1>(row + (uint64_t) (ej / D::QK) * D::BYTES, ej % D::QK, vj);
+                    v[j] = vj[0];
+                }
+            }
+            for (int32_t s = 0; s < hc; ++s) {
+                float * p = dst0 + (int64_t) s * n_embd + e0;
+                p[0] = v[0];
+                p[1] = v[1];
+                p[2] = v[2];
+                p[3] = v[3];
+            }
+        } else {
+            for (int32_t e = e0; e < n_embd; ++e) {
+                float v1[1];
+                D::template run<1>(row + (uint64_t) (e / D::QK) * D::BYTES, e % D::QK, v1);
+                for (int32_t s = 0; s < hc; ++s) {
+                    dst0[(int64_t) s * n_embd + e] = v1[0];
+                }
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // mtp_in: the MTP block's input rows (4.11)
 

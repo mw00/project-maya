@@ -40,7 +40,7 @@ class cpu_backend final : public backend {
         info_.n_ctx = opt.n_ctx;
         info_.n_seq_max = opt.n_seq_max;
         info_.n_threads = ref_.n_threads();
-        info_.kv_type = opt.kv == "f16" ? "f16" : opt.kv == "q8" ? "q8" : "f32";
+        info_.kv_type = opt.kv == "auto" ? "auto" : opt.kv == "f16" ? "f16" : opt.kv == "q8" ? "q8" : "f32";
         uint64_t moe_layers = 0;
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             if (hp.n_ff_exp[il]) { ++moe_layers; }
@@ -280,10 +280,11 @@ class cpu_backend final : public backend {
         r.n_threads = o.n_threads;
         r.n_ubatch = o.n_ubatch;
         r.mtp = o.mtp;
-        if (o.kv == "f16") { r.kv_type = T_F16; }
+        if (o.kv == "auto") { r.kv_auto = true; r.kv_type = T_F16; }
+        else if (o.kv == "f16") { r.kv_type = T_F16; }
         else if (o.kv == "q8") { r.kv_type = T_Q8_0; }
         else if (o.kv == "f32") { r.kv_type = T_F32; }
-        else { throw error("--kv needs f16, q8 or f32"); }
+        else { throw error("--kv needs auto, f16, q8 or f32"); }
         return r;
     }
 

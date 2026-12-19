@@ -17,9 +17,11 @@ namespace nc {
 enum class ref_logits { none, last, all };
 
 struct ref_options {
-    int      n_threads = 0;     // 0: physical cores
+    int      n_threads = 0;      // 0: physical cores
     uint32_t n_ubatch  = 512;
-    uint32_t kv_type   = T_F32; // T_F32, T_F16 or T_Q8_0
+    uint32_t kv_type   = T_F32;  // T_F32, T_F16 or T_Q8_0 (starting type when kv_auto is true)
+    bool     kv_auto   = false;  // start f16, convert K/V in place to q8 past kv_switch (idx_k stays f16)
+    int64_t  kv_switch = 524288; // live-length threshold for kv_auto (overridable by MAYA_NC_KV_AUTO_THRESHOLD)
     bool     mtp       = false;
 };
 

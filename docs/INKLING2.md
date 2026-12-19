@@ -723,6 +723,32 @@ through host memory); the drafter is one GPU's.  Not done: the loop in the layer
 for a looped model), a second card for the KV cache (a million tokens is 16 GiB of it), the drafter's own launches
 as a graph (2-3 ms a step now).
 
+**An EXL3 quant of Inkling-2-Mini** (exllamav3's trellis format, mul1 codebook; `tools/ik2/pack_exl3.py` packs one -
+the routed experts, the attention linears and the head as EXL3 blobs - into the inkling2 GGUF the engine reads; the
+setup takes such a pack with `--model inkling-2-mini-exl3 --model-dir <its folder>`, nothing downloaded).  Every path
+above takes it: the resident path and its windows (drafting, the same tokens with it and without), `--parallel`, KV
+streaming and lending, the session cache, pictures, the offload path with drafting (mode A), lane parity
+(`IK2_LANE`: `src/ik2/ik2_exact_x3.h` - the codebook's FP16 weights, fused multiply-adds in four chains over the tile
+rows, the 128-point transforms in a fixed stage order - on the GPU, `off_gate_up_x3` / `off_down_x3`, and on the CPU
+lane's AVX-512 rows, the same bits: `IK2_X3_CHECK=1` compares them at the start), the split over 2 .. 8 cards (a
+token's and a verify window's experts on every card, the misses fetched over every card's link, lane parity there too),
+`IK2_PF_GPU1`, `IK2_DRAFT_GPU` (the drafter reads the EXL3 head as planar Q8_0).  `IK2_EP` / `IK2_TP` are refused as
+with a GGUF; `IK2_PART` stays off as with Mini's GGUF (whole experts); `IK2_CPU`'s cache-path lane has no EXL3 rows
+(a note).  NVIDIA only (the EXL3 kernels are not in the AMD / Intel builds).  A prompt's experts run as one grouped
+launch a visit (the set kernels over every expert's rows, each row rotated once, `IK2_EXL3_GROUP=0`: an expert at a
+time) - on the offload path in batches as AMD's path does.  Measured, our own 4.0 bpw quant (11.4 GiB of experts, 8-bit
+head) against the UD-Q4_K_XL GGUF on the same build: an RTX 3090, a 16K prompt 2,920 against 2,180 tok/s (`--chunk 8192`:
+3,190 / 2,911), DSpark code / edit / tool / prose 239 / 245 / 240 / 145 tok/s at a 262,144 context with an FP8 cache
+(the GGUF 206 on code); one RTX 5060 Ti at a 262,144 context (the offload path, lane parity): 80 against 49 tok/s,
+prompts 1,456 against 1,149; wikitext-2 against exllamav3's own forward KL 0.0030, the same top token 97.6%.
+
+**The drafter's vocabulary** (NVIDIA, Inkling-2-Mini's GGUFs and EXL3 packs alike): the setup points `IK2_DRAFT_VOCAB`
+at `data/draft-vocab-ik2mini.bin` - the 32,768 tokens most used in source code, docs and wikitext
+(`IK2_DRAFT_VOCAB_N`) - and, on a planar Q8_0 head (Maya-L's, an EXL3 pack's), 4,096 rows more for the conversation's
+own other tokens as they come (`IK2_DRAFT_VOCAB_DYN`, 0: none): a draft step reads those rows of the head instead of
+all 200,058.  The answers are the model's own either way (the target checks every draft); on a 3090, code 223 -> 232
+tok/s on the EXL3 pack, 198 -> 206 on the GGUF.
+
 ## 9. A checkpoint of the same family as an inkling2 GGUF (a converter, not a model we ship)
 
 `tools/ik2/checkpoint_gguf.py` converts a checkpoint in the original vendor format (the

@@ -39,6 +39,7 @@ enum : int32_t {
     q4_step_window     = 16,  // record intermediate state snapshots after inputs 0 .. T-2 on the device
     q4_step_win_rows   = 32,  // a window's norms run one token at a time (devices whose fast norm changes with the row count)
     q4_step_argmax     = 64,  // device-side greedy argmax over output head (skips full logit D2H)
+    q4_step_tok_raw    = 128, // off_embd holds raw quantised tok_embd rows [T][row_bytes] for GPU decode
 };
 
 // Built by the host, copied to the device once per step at the start of the record; the arrays follow it, 16-byte
@@ -220,6 +221,7 @@ struct q4_step_input {
 
 struct q4_step_options {
     bool              tok_rows     = false;    // decode token rows on the host into off_embd (3.3)
+    bool              tok_raw_ok   = false;    // allow compact raw tok_embd rows in off_embd for GPU decode (T >= 32)
     bool              mtp_tok_rows = false;    // decode separate MTP token rows into off_mtp_embd when mtp_tok_embd != tok_embd
     bool              zero_tail    = true;     // zero trailing padding past T (false for GPU decode hot path)
     bool              ple_prefetch = true;     // fetch and pin a step's PLE rows through the cache before the gather

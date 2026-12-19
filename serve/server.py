@@ -3407,8 +3407,8 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
-    if info.get("engine_kind") in ("ling", "nemochonk") and "spec" in info:
-        # (maya-ling / maya-nemochonk INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off/none;
+    if info.get("engine_kind") in ("ling", "nemochonk", "qwen4moe") and "spec" in info:
+        # (maya-ling / maya-nemochonk / maya-qwen4moe INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off/none;
         #  mtp= alone only says whether the draft block is loaded)
         return [{"mtp": "MTP", "lookup": "Lookup"}[p] for p in str(info["spec"]).split("+") if p in ("mtp", "lookup")]
     modes = []

@@ -74,7 +74,7 @@ QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one requ
                               "yet)"}
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): its GGUF read in place with --model, text only, one answer at a time
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
-NEMOCHONK_KV = ("f16", "q8")
+NEMOCHONK_KV = ("auto", "f16", "q8")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "reserve_gb", "prefill_chunk", "cpu_threads")
 NEMOCHONK_OFF = {"parallel": 1, "images": False}
 NEMOCHONK_NOT_YET = {"parallel": "Answers at once: NemoChonk answers one request at a time for now",
@@ -223,7 +223,7 @@ IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or more, up to 8 (the fir
 def ik2_max_gpus(cfg: dict) -> int:
     """The most GPUs the Models page offers an Inkling 2 config: two (Inkling-2-Mini); Inkling-2-Small: as many as its
     engine takes on NVIDIA here (tools/ik2_fit.max_gpus), two at least."""
-    if ik2_size(cfg) == "mini":
+    if not ik2_size(cfg).startswith("small"):   # (Inkling-2-Mini, its GGUF or an EXL3 pack)
         return 2
     return max(2, IK2F.max_gpus("cuda", os.name == "nt", "small")) if cfg.get("backend") != "hip" else 2
 
@@ -817,8 +817,8 @@ def settings_of(cfg: dict) -> dict:
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
-        kv = str(flag(args, "--kv", "f16")).lower()
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+        kv = str(flag(args, "--kv", "auto")).lower()
+        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
         out.update(images=nemochonk_pictures(cfg), parallel=1, kv=kv, draft=nemochonk_draft_of(args),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
@@ -1066,10 +1066,10 @@ def apply(cfg: dict, settings: dict) -> dict:
             elif not s.get("images") and cur_mm:
                 out["mmproj_off"] = cur_mm
                 args = drop_flag(args, "--mmproj")
-        kv = str(s.get("kv") or "f16").lower()
-        if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: F16 or Q8 (int8)")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+        kv = str(s.get("kv") or "auto").lower()
+        if kv not in ("auto", "f16", "fp16", "q8", "q8_0", "int8"):
+            raise ValueError("KV cache: auto, F16 or Q8 (int8)")
+        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
         args = set_flag(args, "--kv", kv)
         shown = nemochonk_draft_of(args)
         if "draft" in settings and settings["draft"] != shown:
@@ -1513,7 +1513,7 @@ def describe(path: Path, running: str | None) -> dict:
                                           if k != "need_gib"}
                                  for c in ctxs} for kv in IK2F.KV_BYTES} if vram else None,
                    ik2_kv_bytes=IK2F.KV_BYTES)
-        if size != "mini":   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
+        if size.startswith("small"):   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
             own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg),
                        ik2_verdict=ik2_small_verdicts(cfg, vram, ctxs))
     elif family(cfg) == "ling":

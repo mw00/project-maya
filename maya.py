@@ -915,6 +915,10 @@ IK2_DIR = "maya-ik2"                               # (in the model's folder: tok
 IK2_MODEL_NAME = "inkling-2-mini"
 IK2_MIN_CC = IK2F.MIN_CC
 IK2_PROFILE = ROOT / "data" / "expert-profile-ik2mini.bin"   # (the offload path's starting VRAM tier: maya-ik2's IK2_WARM)
+# (drafting: the drafter's drafts among Inkling-2-Mini's 32,768 most used tokens - this list, from source code, docs
+#  and wikitext - and the conversation's own other tokens: a draft step reads those rows of the head, not 200,058.
+#  maya-ik2's IK2_DRAFT_VOCAB, NVIDIA configs; the answers are the model's own either way)
+IK2_DRAFT_VOCAB = ROOT / "data" / "draft-vocab-ik2mini.bin"
 # Inkling-2-Small (594B) on the same engine and the same steps: one more file set of the family (maya_quants
 # IK2_SMALL_QUANT, tools/ik2/download.json's "small"), with its own name, folder, config, fit figures (ik2_fit "small")
 # and, where Maya has one, its own starting profile of the experts it picks most
@@ -982,8 +986,40 @@ NEMOCHONK_QUANTS = {k: Q.full_name("nemochonk", k) for f, k, _, _ in Q.QUANTS if
 NEMOCHONK_SAMPLING, NEMOCHONK_EFFORT = Q.MODEL_DEFAULTS["nemochonk"]
 NEMOCHONK_CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)
 NEMOCHONK_DEFAULT_CONTEXT = 32768
+NEMOCHONK_KV_AUTO_SWITCH = 524288
+# Per-sparse-layer KV byte rates for NemoChonk-Nano-95B (8 sparse trunk + 1 MTP = 9 sparse layers):
+# K (256) + V (256): 1024 B/tok in f16, 544 B/tok in q8_0; sparse indexer keys (128): 256 B/tok in f16, 136 B/tok in q8_0.
+NEMOCHONK_KV_F16_ROW = 1024
+NEMOCHONK_KV_Q8_ROW = 544
+NEMOCHONK_IDX_F16_ROW = 256
+NEMOCHONK_IDX_Q8_ROW = 136
 NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--ram-gb", "--expert-cache",
-                        "--layer-split", "--eos", "--spec-min-p")
+                        "--layer-split", "--eos", "--spec-min-p", "--kv-streaming", "--kv-resident")
+
+
+def nemochonk_normalize_kv(kv: str | None) -> str:
+    v = str(kv or "auto").lower()
+    if v in ("q8", "q8_0", "int8"):
+        return "q8"
+    if v in ("f16", "fp16"):
+        return "f16"
+    return "auto"
+
+
+def nemochonk_kv_bytes(ctx: int, kv: str = "auto", layers: int = 9) -> int:
+    """Planned KV + sparse-indexer cache bytes for NemoChonk at ctx tokens across `layers` sparse layers (8 trunk + 1 MTP).
+    In `auto` mode, K/V is sized for max(f16 at min(ctx, 512K), q8 at ctx) and indexer keys stay in f16."""
+    n = max(0, int(ctx))
+    mode = nemochonk_normalize_kv(kv)
+    if mode == "f16":
+        per_layer = n * (NEMOCHONK_KV_F16_ROW + NEMOCHONK_IDX_F16_ROW)
+    elif mode == "q8":
+        per_layer = n * (NEMOCHONK_KV_Q8_ROW + NEMOCHONK_IDX_Q8_ROW)
+    else:
+        kv_part = max(min(n, NEMOCHONK_KV_AUTO_SWITCH) * NEMOCHONK_KV_F16_ROW, n * NEMOCHONK_KV_Q8_ROW)
+        idx_part = n * NEMOCHONK_IDX_F16_ROW
+        per_layer = kv_part + idx_part
+    return int(layers) * per_layer
 
 
 def qwen4_min_cc(found: list) -> int:
@@ -1887,7 +1923,8 @@ INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
 INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN}, "
                      f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS / Maya-S as experiments, only for "
-                     f"now (a discrete Arc card, one GPU): set it up with --model {IK2_MODEL_NAME}, --model "
+                     f"now (a discrete Arc card; {QWEN4_SHOWN} and {NEMOCHONK_SHOWN} also across several): set it up "
+                     f"with --model {IK2_MODEL_NAME}, --model "
                      f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')}, "
                      f"--model {Q.setup_id('deepseek', '1214-maya-xs')} or --model {Q.setup_id('deepseek', '1214-maya-s')}")
 # DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quants Maya's team has run as whole models on an Arc card
@@ -2378,11 +2415,35 @@ def intel_ds4_runtime_ok() -> None:
              "in Maya's tests)", how)
 
 
-def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversation at a time") -> dict:
+def intel_gpus_asked(a, usable: list) -> list | None:
+    """The cards --gpu / --gpus name among the usable ones (None: none named).  --gpus takes card numbers as --check
+    shows them; a number that is not a usable card is refused in words."""
+    if getattr(a, "gpus", None):
+        try:
+            ids = [int(x) for x in str(a.gpus).split(",") if x.strip()]
+        except ValueError:
+            fail(f"--gpus takes GPU numbers as --check shows them, e.g. --gpus 0,1, not {a.gpus!r}")
+        byid = {g["index"]: g for g in usable}
+        if not ids or len(set(ids)) != len(ids) or any(i not in byid for i in ids):
+            fail(f"--gpus {a.gpus} is not a set of the cards Maya can use",
+                 "the cards that can be used: " + ", ".join(gpu_label(g) for g in usable))
+        return [byid[i] for i in ids]
+    if getattr(a, "gpu", None) is not None:
+        chosen = next((g for g in usable if g["index"] == a.gpu), None)
+        if chosen is None:
+            fail(f"--gpu {a.gpu} is not a discrete Arc card Maya can use",
+                 "the cards that can be used: " + ", ".join(gpu_label(g) for g in usable))
+        return [chosen]
+    return None
+
+
+def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversation at a time",
+                   family: str = "") -> dict:
     """The Intel backend's PC check: a discrete Arc card (S.intel_verdict: a processor's own Intel GPU is refused in
-    words), one GPU, Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
+    words), Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
     experts outside the VRAM are kept in.  Nothing asks nvidia-smi.  glm (GLM-5.3-Flash there): the RAM is only said
-    - what it means for that model is intel_glm_fit's line."""
+    - what it means for that model is intel_glm_fit's line.  family: Qwen4-35B-A3B and NemoChonk split the model
+    across every usable Arc card by default (--gpu / --gpus pick cards); the other Intel engines run one."""
     if not WIN and not sys.platform.startswith("linux"):
         fail("Maya's Intel backend runs on Windows and Linux")
     found = S.intel_gpus()
@@ -2396,15 +2457,13 @@ def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversatio
                   f"{S.INTEL_MIN_VRAM_GB:.0f} GB or more" +
                   ("; under WSL2 the card is asked from Windows (powershell.exe must be reachable from WSL)"
                    if S.is_wsl() and not found else ""))
-    if ik2_gpus_asked(a) > 1:
-        fail("Maya's Intel backend runs on one GPU for now: pick one (--gpu N)")
-    chosen = usable[0]
-    if a.gpu is not None:
-        chosen = next((g for g in usable if g["index"] == a.gpu), None)
-        if chosen is None:
-            fail(f"--gpu {a.gpu} is not a discrete Arc card Maya can use",
-                 "the cards that can be used: " + ", ".join(gpu_label(g) for g in usable))
-    ok(f"using {gpu_label(chosen)}" + (f", driver {chosen['driver']}" if chosen.get("driver") else "") +
+    multi = family in ("qwen4moe", "nemochonk")
+    if ik2_gpus_asked(a) > 1 and not multi:
+        fail("Maya's Intel backend runs this model on one GPU for now: pick one (--gpu N)")
+    asked = intel_gpus_asked(a, usable)
+    chosen = asked if asked else (usable if multi else usable[:1])
+    ok(f"using {', '.join(gpu_label(g) for g in chosen)}" +
+       (f", driver {chosen[0].get('driver')}" if chosen[0].get("driver") else "") +
        f"; experimental Intel backend: {what}")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
     if WIN and vcvars is None:
@@ -2424,7 +2483,7 @@ def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversatio
     else:
         ok(f"RAM: {total:.0f} GB ({avail:.0f} GB available now)")
     select_build_backend("intel")
-    return {"backend": "intel", "gpus": [chosen], "archs": [], "oneapi": one, "intel_found": found,
+    return {"backend": "intel", "gpus": chosen, "archs": [], "oneapi": one, "intel_found": found,
             "yes": bool(getattr(a, "yes", False) or getattr(a, "check", False))}
 
 
@@ -2880,8 +2939,10 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             return check_intel_pc(a, glm=True, what="pictures too, one conversation at a time")
         if not intel_runs(a, family):
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
-        # (Qwen4-35B-A3B: the RAM only said, as for GLM - what it means is its setup's fit line)
-        return check_intel_pc(a, glm=True) if family in ("qwen4moe", "nemochonk") else check_intel_pc(a)
+        # (Qwen4-35B-A3B and NemoChonk: one card or several; the RAM only said, as for GLM - what it means is its
+        #  setup's fit line)
+        return check_intel_pc(a, glm=True, family=family) if family in ("qwen4moe", "nemochonk") \
+            else check_intel_pc(a)
     if a.backend == "cpu":
         if family not in ("qwen4moe", "nemochonk"):
             fail(f"--backend cpu is only supported for {QWEN4_SHOWN} and {NEMOCHONK_SHOWN}",
@@ -14451,12 +14512,66 @@ def set_up_qwen(a, prev: dict) -> Path | None:
 
 
 # ------------------------------------------------------------------------------------------------ Inkling-2-Mini
+def ik2_exl3_pack(path: Path) -> bool:
+    """Whether a file is an EXL3 pack of Inkling-2-Mini (tools/ik2/pack_exl3.py: an inkling2 GGUF whose header has
+    inkling2.exl3.*) - the header's key/values read through, the vocabulary's strings skipped."""
+    from gguf_reader import GGUF_MAGIC, GGUF_META
+    try:
+        with open(path, "rb") as f:
+            def blob():
+                (n,) = struct.unpack("<Q", f.read(8))
+                if n > 1 << 20:
+                    raise ValueError("not a GGUF string")
+                return f.read(n)
+            magic, _, _, n_kv = struct.unpack("<IIQQ", f.read(24))
+            if magic != GGUF_MAGIC:
+                return False
+            arch = b""
+            for _ in range(min(n_kv, 4096)):
+                key = blob()
+                if key.startswith(b"inkling2.exl3."):
+                    return arch in (b"", b"inkling2")
+                kind, size = GGUF_META[struct.unpack("<I", f.read(4))[0]]
+                if kind == "string":
+                    val = blob()
+                    if key == b"general.architecture":
+                        arch = val
+                elif kind == "array":
+                    ekind, esize = GGUF_META[struct.unpack("<I", f.read(4))[0]]
+                    (count,) = struct.unpack("<Q", f.read(8))
+                    if esize is None:                  # (an array of strings: each its length and bytes)
+                        for _ in range(count):
+                            blob()
+                    else:
+                        f.seek(esize * count, 1)
+                else:
+                    f.seek(size, 1)
+    except (OSError, ValueError, KeyError, struct.error):
+        pass
+    return False
+
+
+def ik2_exl3_find(d: Path) -> Path | None:
+    """The EXL3 pack in folder d (the largest, where it holds more than one); None: none there."""
+    try:
+        found = [f for f in sorted(d.glob("*.gguf")) if f.is_file() and ik2_exl3_pack(f)]
+    except OSError:
+        return None
+    return max(found, key=lambda f: f.stat().st_size) if found else None
+
+
 def ik2_entry(key: str | None = None) -> dict:
     """Inkling-2-Mini's download as a MODELS entry (offer_download's form): tools/ik2/download.json's file set `key`
     (maya_quants.IK2_QUANT, Maya's Maya-L, the table's top - the default; maya_quants.IK2_UNSLOTH, unsloth's
-    UD-Q4_K_XL, under its "earlier")."""
-    man = read_json(IK2_MANIFEST)
+    UD-Q4_K_XL, under its "earlier"; maya_quants.IK2_EXL3: the user's own EXL3 pack - nothing to download, no
+    published files)."""
     key = key or Q.IK2_QUANT
+    if key == Q.IK2_EXL3:
+        return {"about": f"{IK2_SHOWN} as an EXL3 pack of your own (tools/ik2/pack_exl3.py); Apache 2.0",
+                "format": "ik2-exl3", "local": True, "repo": "", "revision": "", "folder": "", "files": {},
+                "sha256": {}, "sources": {}, "source_folders": {}, "gguf": "", "quant": key,
+                "whose": "an EXL3 pack (tools/ik2/pack_exl3.py)", "download_gb": 0.0}
+    man = read_json(IK2_MANIFEST)
     small = Q.ik2_small_key(key)                       # (Inkling-2-Small's file set: the table's "small")
     if small:
         man = man.get("small") or {}
@@ -14499,8 +14614,8 @@ def ik2_small_fits(vrams: list, ram_gb: float, apu: bool) -> bool:
 
 def ik2_quant_pick(a, d: Path, prev: dict, fits: bool = True) -> str:
     """The file set the setup uses: the one --model names (inkling-2-mini-maya-l / inkling-2-mini-ud-q4_k_xl); else
-    the one the config before ran (a setup again keeps unsloth's UD-Q4_K_XL where it was set up so - nothing
-    downloaded again); else unsloth's GGUF where its whole file is already in the model's folder and Maya's is not;
+    the one the config before ran (a setup again keeps unsloth's UD-Q4_K_XL or an EXL3 pack where it was set up so -
+    nothing downloaded again); else unsloth's GGUF where its whole file is already in the model's folder and Maya's is not;
     else Maya's Maya-L (Q.IK2_QUANT)."""
     asked = getattr(a, "ik2_quant", None)
     if asked and Q.ik2_small_key(asked) and getattr(a, "ik2_small_auto", False):
@@ -14509,15 +14624,17 @@ def ik2_quant_pick(a, d: Path, prev: dict, fits: bool = True) -> str:
         return asked
     if config_family(prev) == "ik2" and (prev.get("installer") or {}).get("ik2_quant"):
         was = Q.config_key(prev)
-        if was in (Q.IK2_QUANT, Q.IK2_UNSLOTH):       # (Inkling-2-Small's comes named: --model or the picker)
-            return was
+        if was in (Q.IK2_QUANT, Q.IK2_UNSLOTH, Q.IK2_EXL3):   # (Inkling-2-Small's comes named: --model or the picker;
+            return was                                      #  an EXL3 pack's setup again keeps the pack)
     if ik2_whole(ik2_entry(), d):
         return Q.IK2_QUANT
     return Q.IK2_UNSLOTH if ik2_whole(ik2_entry(Q.IK2_UNSLOTH), d) else Q.IK2_QUANT
 
 
 def ik2_whole(m: dict, d: Path) -> bool:
-    """Whether every GGUF shard of file set m is whole in d (its published size)."""
+    """Whether every GGUF shard of file set m is whole in d (its published size; an EXL3 pack: one there)."""
+    if m.get("local"):
+        return ik2_exl3_find(d) is not None
     return all((d / n).is_file() and file_incomplete(m, d / n) is None for n in m["files"])
 
 
@@ -14565,6 +14682,18 @@ def ik2_model_step(a, d: Path, models: Path) -> Path | None:
     key = getattr(a, "ik2_quant", None) or Q.IK2_QUANT   # (ik2_quant_pick's)
     step(5, f"the model ({Q.shown('ik2', key)})")
     m = ik2_entry(key)
+    if m.get("local"):   # (an EXL3 pack: the user's own file, found in the model's folder - nothing downloaded)
+        f = ik2_exl3_find(d)
+        if f is None:
+            fail(f"no EXL3 pack of {IK2_SHOWN} in {d}",
+                 "pack your EXL3 quant into that folder first: python tools/ik2/pack_exl3.py --quant <the EXL3 folder> "
+                 "--src <the release folder> --vocab-from <an Inkling-2-Mini GGUF> --out <folder>/<name>.gguf "
+                 "(docs/INKLING2.md), then pass --model-dir <folder>")
+        ok(f"{Q.shown('ik2', key)}: {f.name}, {f.stat().st_size / 1e9:.1f} GB in {d}")
+        if rotational(d):
+            warn(f"{d} is on a spinning hard disk: every start copies the whole model from it into VRAM - an NVMe SSD "
+                 "starts it in seconds (--models-dir)")
+        return f
     files = [d / m["gguf"]] + [d / n for n in m["files"] if n != m["gguf"]]   # (the first shard first; Small: 4)
     missing = [f for f in files if file_incomplete(m, f)]
     if missing and not offer_download(a, Q.shown("ik2", key, m["download_gb"]), d, files, m):
@@ -14819,6 +14948,8 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
         env.setdefault("IK2_WARM", seed)
     elif env.get("IK2_WARM") == seed:
         env.pop("IK2_WARM")
+    if not small and IK2_DRAFT_VOCAB.is_file() and pc.get("backend", "cuda") == "cuda":   # (NVIDIA: run there)
+        env.setdefault("IK2_DRAFT_VOCAB", str(IK2_DRAFT_VOCAB))
     env.update(parse_env(a.env))
     cfg["env"] = env
     if a.host:
@@ -14927,6 +15058,9 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     fits = ik2_small_fits([vram] + ([_ik2_gpu_gb(g) for g in pc["gpus"][1:]] if multi_ok else []),
                           mem_gb()[0], apu) if small else True
     a.ik2_quant = ik2_quant_pick(a, d, prev, fits)    # (Maya's Maya-L; an install of unsloth's keeps it)
+    if a.ik2_quant == Q.IK2_EXL3 and (amd or intel):   # (maya-ik2's EXL3 kernels: NVIDIA builds only)
+        fail(f"{IK2_SHOWN} as an EXL3 pack runs on NVIDIA GPUs only (maya-ik2's EXL3 kernels are CUDA's)",
+             "set up its GGUF instead: ./maya.sh --setup --model inkling-2-mini")
     size = ik2_size(a)                                 # (Small: its file set's own figures)
     m = ik2_entry(a.ik2_quant)
     if small:
@@ -16050,15 +16184,17 @@ def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: s
     - CUDA (V100 1/2/3 GPU & RTX): --backend cuda, --gpus 0..N-1 when N>1, --drafting off on 1-GPU offload else auto.
     - AMD HIP: --backend hip; Halo APU auto-detects UMA direct-read (no --reserve-gb); mixed APU + discrete passes all
       selected --gpus with no --layer-split so MAYA_NC_HELPER=auto engages; discrete AMD alone sets --reserve-gb >= 2.0.
-    - Intel Arc SYCL: --backend sycl --gpus 0, --drafting auto (ONEAPI_DEVICE_SELECTOR left unset)."""
+    - Intel Arc SYCL: --backend sycl, --gpus with the cards' own SYCL ordinals (one or several: the layer split auto),
+      --drafting auto (ONEAPI_DEVICE_SELECTOR left unset)."""
     backend = pc.get("backend", "cuda")
     eng_backend = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}.get(backend, "cpu")
     gpus = pc.get("gpus") or []
-    norm_kv = "q8" if str(kv or "f16").lower() in ("q8", "q8_0", "int8") else "f16"
+    norm_kv = nemochonk_normalize_kv(kv)
     args = ["--serve", "--backend", eng_backend, "--model", str(gguf),
             "--max-context", str(ctx), "--kv", norm_kv]
     if eng_backend == "sycl":
-        args += ["--gpus", "0"]
+        # (SYCL ordinals are the engine's own: no CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES renumbering applies)
+        args += ["--gpus", ",".join(str(int(g["index"])) for g in (gpus or [{"index": 0}]))]
     elif len(gpus) > 1:
         args += ["--gpus", ",".join(str(i) for i in range(len(gpus)))]
     if backend == "hip" and gpus:
@@ -16121,6 +16257,10 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     env.update(parse_env(getattr(a, "env", None) or []))
     if pc.get("backend") == "intel":                   # (Intel SYCL: leave ONEAPI_DEVICE_SELECTOR unset for auto Arc)
         env.pop("ONEAPI_DEVICE_SELECTOR", None)
+        if len(gpus) > 1 or any(g != 0 for g in gpus):  # (multi-card or non-zero SYCL ordinal needs device enumeration)
+            env["MAYA_SYCL_MULTI_DEVICE"] = "1"
+        else:
+            env.pop("MAYA_SYCL_MULTI_DEVICE", None)
     if env:
         cfg["env"] = env
     for k in ("host", "api_key"):
@@ -16276,20 +16416,21 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
         inst = prev.get("installer") or {}
     prev_args = [str(x) for x in (prev.get("args") or [])]
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "f16"
+    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "auto"
     models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
                    Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
          Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
     models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
     kv_given = getattr(a, "kv", None)
-    kv = "q8" if str(kv_given or "").lower() in ("q8", "q8_0", "int8") else "f16"
+    kv = nemochonk_normalize_kv(kv_given) if kv_given else "auto"
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
     if not kv_given and str(prev_kv).lower() in ("q8", "q8_0", "int8"):
-        ok("KV cache switched back from Q8 to F16 (pass --kv q8 to use Q8)")
+        ok("KV cache switched from Q8 to AUTO (F16 up to 512K, then Q8; pass --kv q8 to force Q8)")
     draft_given = getattr(a, "drafting", None)
     drafting = draft_given if draft_given in ("auto", "mtp", "off") else nemochonk_default_drafting(pc)
-    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache, drafting {drafting})")
+    kv_gib = nemochonk_kv_bytes(ctx, kv) / (1 << 30)
+    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
     ok(f"model folder: {d}")
 
     own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key) if getattr(a, "model_dir", None) else (None, None)
@@ -16568,6 +16709,9 @@ def main() -> int:
     ap.add_argument("--qwen4moe-kv", metavar="FORMAT",
                     help=f"{QWEN4_SHOWN}'s attention cache: q8 / int8 = Q8_0 rows (the default, about half the "
                          "memory of F16), f16 = F16 rows (the sharper cache)")
+    ap.add_argument("--kv", metavar="FORMAT",
+                    help=f"{NEMOCHONK_SHOWN}'s attention cache: auto = F16 up to 512K then in-place Q8 (the default), "
+                         "f16 = fixed F16 rows, q8 = fixed Q8_0 rows")
     ap.add_argument("--qwen4moe-engram", choices=list(Q4S.TABLES) + ["own"], metavar="TABLE",
                     help=f"{QWEN4_SHOWN}: the engram table the engine reads - by default the quant's own type, taken "
                          f"from the repo's engram/ folder (Maya's copy of it, read with --ple: the quant's own table "
@@ -16851,13 +16995,15 @@ def main() -> int:
             (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
+        nemo = not q4 and not hy4 and not ik2 and not ds4 and a.model == NEMOCHONK
         quant = choose_ds4_quant(a, prev) if ds4 else None
         if a.backend == "intel" and ds4:
             intel_ds4_runtime_ok()
             if quant not in INTEL_DS4_QUANTS:
                 fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
                      "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
-        pc = check_pc(a, "qwen4moe" if q4 else "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4 else "glm",
+        pc = check_pc(a, "qwen4moe" if q4 else "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4
+                      else "nemochonk" if nemo else "glm",
                       gguf=ds4 and quant != "exl3", ds4_quant=quant or "exl3")
         if q4:                                         # (the quant this PC is suggested, and where the engine computes)
             qwen4_check_preview(a, pc)
@@ -16871,12 +17017,17 @@ def main() -> int:
         elif q4:
             key = getattr(a, "qwen4moe_quant", None)
             where = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)   # (the folder it was found in)
-            say(f"This PC can run {QWEN4_SHOWN}" + (" on its Intel Arc card (experimental)" if a.backend == "intel" else
-                                                    "") + f". Run {ME}" +
+            say(f"This PC can run {QWEN4_SHOWN}" + ((" on its Intel Arc cards (experimental)" if len(pc["gpus"]) > 1
+                                                     else " on its Intel Arc card (experimental)")
+                                                    if a.backend == "intel" else "") + f". Run {ME}" +
                 (f" --backend {a.backend}" if a.backend in ("hip", "intel") else "") +
                 (f" --model {Q4S.setup_id(key)}" if key else " --model qwen4") +
                 (f" --model-dir {subprocess.list2cmdline([str(where)]) if WIN else shlex.quote(str(where))}"
                  if where else "") + " to set it up.")    # (cmd keeps single quotes: double quotes there)
+        elif a.backend == "intel" and nemo:
+            say(f"This PC can run {NEMOCHONK_SHOWN} on its Intel Arc "
+                f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "
+                f"--model nemochonk-maya-l to set it up.")
         elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
             say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
                 f"--model {INTEL_GLM_ID} to set it up.")

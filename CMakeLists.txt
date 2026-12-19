@@ -447,7 +447,7 @@ if(MAYA_ENABLE_SYCL)
   else()
     target_compile_options(maya-hy4 PRIVATE -include maya_hy4_sycl.h)
   endif()
-  target_link_libraries(maya-hy4 PRIVATE maya_sycl_runtime maya_kernels_cpu Threads::Threads
+  target_link_libraries(maya-hy4 PRIVATE maya_sycl_runtime maya_kernels_cpu maya_spec Threads::Threads
                                          "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
   if(WIN32)
     target_link_libraries(maya-hy4 PRIVATE dxgi)
@@ -1662,6 +1662,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   if((MAYA_ENABLE_CUDA AND (NOT WIN32 OR MAYA_IK2_WINDOWS) AND (_ik2_archs OR NOT _ik2_filter)) OR _ik2_hip)
     # (ik2_off.cu: the offload token path's GPU fetch - a tier of the experts in VRAM, the rest copied in by the GPU)
     add_library(ik2_kernels STATIC src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu)
+    if(NOT _ik2_hip)   # (EXL3 experts, src/ik2/ik2_exl3.cu - maya-ik2's own copy of the EXL3 kernels: NVIDIA for now)
+      target_sources(ik2_kernels PRIVATE src/ik2/ik2_exl3.cu)
+      set_source_files_properties(src/ik2/ik2_exl3.cu PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_compile_definitions(ik2_kernels PUBLIC IK2_EXL3=1)
+    endif()
     # (third_party/ggml: ggml's IQ3_XXS grid and IQ4_XS values, src/ik2/ik2_iq_tables.h)
     target_include_directories(ik2_kernels PUBLIC ${_maya_gpu_include_directories} include src/ik2 third_party/ggml)
     target_link_libraries(ik2_kernels PUBLIC ${_maya_gpu_runtime_target})
@@ -1784,7 +1789,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       endif()
       target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/mm3
                                                   third_party/ggml)
-      target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
+      target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads)
       # (DS4_IQ_MIN_FORMS: on AMD the K-quants' minimum term rounded one way in the token and the window kernels -
       #  ds4_iq.cu's kMinG ..; a verify window's rows are then the rows the tokens get one at a time)

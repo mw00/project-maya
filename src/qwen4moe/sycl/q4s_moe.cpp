@@ -108,7 +108,7 @@ template <int NT> void q4s_moe_count_t(sycl::queue & q, const q4a_moe & a) {
 
 template <int NT> void q4s_moe_scan_t(sycl::queue & q, const q4a_moe & a) {
     q.submit([&](sycl::handler & h) {
-        q4s_lds_acc lds(q4s_lds_size(0), h);
+        q4s_lds_acc lds(q4s_lds_size(q4k_moe_scan_lds(NT)), h);
         h.parallel_for<q4s_k_moe_scan<NT>>(q4s_range(1, 1, 1, (size_t) NT),
                                           [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
                                               q4k_moe_scan<NT>(q4_item(ndi), q4s_lds_ptr(lds), a);
