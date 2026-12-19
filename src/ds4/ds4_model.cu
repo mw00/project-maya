@@ -25629,7 +25629,8 @@ struct Model::Impl {
         if (first_mark >= 0) skip = std::min(skip, first_mark - keep);
         // the cone (cone_on): layer il's first row, from yl on (empty: none to leave out)
         std::vector<int> cone;
-        if (yl > 0 && cone_on() && keep == (g.nl - yl) * (g.win - 1) + g.win && yoco_one_gpu()) {
+        if (yl > 0 && cone_on() && keep == (g.nl - yl) * (g.win - 1) + g.win &&
+            (yoco_one_gpu() || (yoco_tp_group() && skip >= kYocoMin))) {
             for (int il = yl; il < g.nl; ++il)
                 cone.push_back(std::max(0, std::min(n, skip + (il - yl) * (g.win - 1))));
             if (cone[0] < g.win) cone[0] = 0;
@@ -25662,9 +25663,21 @@ struct Model::Impl {
                 cr = std::min(chunk, std::max(cmin, (want + 15) / 16 * 16));
             }
         }
-        auto part = [&](int a0, int a1) {   // rows [a0, a1) in equal chunks of at most `cr`
+        static const bool lead_chunk =
+            std::getenv("DS4_LEAD_CHUNK") != nullptr && std::atoi(std::getenv("DS4_LEAD_CHUNK")) != 0;
+        auto part = [&](int a0, int a1) {   // rows [a0, a1) in equal chunks of at most `cr` (or short lead + full chunk)
             if (a1 <= a0) return;
-            const int nc = (a1 - a0 + cr - 1) / cr, w = (a1 - a0 + nc - 1) / nc;
+            const int len = a1 - a0;
+            const int nc = (len + cr - 1) / cr;
+            if (lead_chunk && nc == 2 && cr == chunk) {
+                int lead = len - cr;
+                if (lead < 256 && len >= 512) lead = 256;
+                fp.ends.push_back(a0 + lead);
+                fp.ends.push_back(a1);
+                per = std::max(per, std::max(lead, len - lead));
+                return;
+            }
+            const int w = (len + nc - 1) / nc;
             for (int x = a0; x < a1; x += w) fp.ends.push_back(std::min(x + w, a1));
             per = std::max(per, w);
         };
@@ -25678,8 +25691,10 @@ struct Model::Impl {
             part(0, n);
             if (a > 0) {
                 fp.skip = yl;
-                fp.cut_k = a / per;
-                fp.cut_r = a - fp.cut_k * per;
+                int k = 0;
+                while (k < (int) fp.ends.size() && fp.ends[(size_t) k] <= a) ++k;
+                fp.cut_k = k;
+                fp.cut_r = a - (k > 0 ? fp.ends[(size_t) k - 1] : 0);
             }
         }
         if (!cone.empty()) {
