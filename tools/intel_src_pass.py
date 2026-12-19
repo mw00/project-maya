@@ -329,6 +329,10 @@ LINE_PATCH = {
          "::maya::sycl_compat::ds4::host_wait(s, seq_ptr, seq);"),
         (4846, "pdl_launch(wait_seq_pf_kernel, 1 + std::max(1, blocks), 256, 0, s, seq_ptr, seq, pf, stop, tok);",
          "(void) pf, (void) stop, (void) tok, (void) blocks; ::maya::sycl_compat::ds4::host_wait(s, seq_ptr, seq);"),
+        # The device can report more local memory than the SYCL build reserves. Each staged score/index pair
+        # takes 8 bytes. Larger merges already fall back to scanning all candidates.
+        (5467, "std::min(kMergeCap, (optin - 4096) / 8)",
+         "std::min({kMergeCap, (optin - 4096) / 8, MAYA_SYCL_DYN_SHARED_BYTES / 8})"),
         # (the packed attention's running max / sum: set by the first threads, read by all at the end - a row with no
         #  keys at all reads them with no barrier between; the barrier here, before anything else reads them)
         (2404, "float o0[G], o1[G];", "__syncthreads(); float o0[G], o1[G];"),
