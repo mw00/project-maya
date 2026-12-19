@@ -429,6 +429,19 @@ int64_t env_i64(const char * name, int64_t lo, int64_t hi, int64_t def) {
     return def;
 }
 
+int64_t env_i64_alias(const char * primary, const char * fallback, int64_t lo, int64_t hi, int64_t def) {
+    const char * e = std::getenv(primary);
+    if (e && *e) { return env_i64(primary, lo, hi, def); }
+    return env_i64(fallback, lo, hi, def);
+}
+
+const char * env_str_alias(const char * primary, const char * fallback) {
+    const char * e = std::getenv(primary);
+    if (e && *e) { return e; }
+    e = std::getenv(fallback);
+    return (e && *e) ? e : nullptr;
+}
+
 int32_t greedy_pick(const float * logits, uint32_t n_vocab) {
     int32_t best = -1;
     for (uint32_t i = 0; i < n_vocab; ++i) {
@@ -1060,14 +1073,14 @@ int run(int argc, char ** argv) {
     const int64_t  every = env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
     const int64_t  written = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
     const bool     no_reuse = env_i64("MAYA_Q4_NO_REUSE", 0, 1, 0) == 1;
-    const bool     keep_on = env_i64("MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
-    const int      keep_cap = (int) env_i64("MAYA_Q4_SLOT_CAP", 0, 64, 4);
-    const int64_t  keep_min = env_i64("MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
-    const int64_t  keep_mib = env_i64("MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
-    const int64_t  file_mib = env_i64("MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
+    const bool     keep_on = env_i64_alias("MAYA_NC_SLOT_KEEP", "MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
+    const int      keep_cap = (int) env_i64_alias("MAYA_NC_SLOT_CAP", "MAYA_Q4_SLOT_CAP", 0, 64, 4);
+    const int64_t  keep_min = env_i64_alias("MAYA_NC_SLOT_MIN", "MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
+    const int64_t  keep_mib = env_i64_alias("MAYA_NC_SLOT_MIB", "MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
+    const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
-    const char *   file_env = std::getenv("MAYA_Q4_SLOT_FILE");
-    const std::string keep_file = file_env && *file_env ? std::string(file_env) : a.model + ".ncslots";
+    const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
+    const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
 
     nc::serve_options so;
     so.arch = hp.arch;
@@ -1127,6 +1140,12 @@ int run(int argc, char ** argv) {
              "context %lld, kv %s (%s) %.2f GiB at the full context",
              snaps, (long long) mib_val, (long long) every, (long long) ctx, a.kv.c_str(), bi.kv_type.c_str(),
              (double) bm.kv_per_input * (double) ctx / (1u << 30)));
+    if (keep_on) {
+        say(strf("maya-nemochonk: env MAYA_NC_SLOT_KEEP=1 MAYA_NC_SLOT_CAP=%d MAYA_NC_SLOT_MIN=%lld "
+                 "MAYA_NC_SLOT_MIB=%lld MAYA_NC_SLOT_FILE=%s MAYA_NC_SLOT_FILE_MIB=%lld (state_io=%d)",
+                 keep_cap, (long long) keep_min, (long long) keep_mib, keep_file.c_str(),
+                 (long long) file_mib, be->state_io() ? 1 : 0));
+    }
     try {
         nc::serve_session s(*be, so, std::cin, std::cout, std::cerr);
         const int rc = s.run();

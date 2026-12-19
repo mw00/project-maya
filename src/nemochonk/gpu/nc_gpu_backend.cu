@@ -24921,6 +24921,7 @@ class cuda_backend final : public backend {
         SeqGpu & s = *seqs_[(size_t) seq];
         s.len = 0;
         s.kv_mode = kv_auto_ ? 1 : kv_mode_;
+        s.vw_active = false;
         for (auto & g : s.gdp) {
             cudaSetDevice(devs_[(size_t) g.di].runtime);
             NCCK(cudaMemset(g.conv_hist, 0, g.conv_bytes));
@@ -25234,20 +25235,24 @@ class cuda_backend final : public backend {
 
     restore_point rp_take(int32_t seq) override {
         need(seq);
+        drain_mixed_helper_if_needed();
         SeqGpu & st = *seqs_[(size_t) seq];
         if (mtp_) {
             if (tp_) { flush_mtp_tp(st); }
             else { flush_mtp_pipe(st); }
         }
         if (st.len <= 0) { throw error("a restore point needs a sequence that holds inputs"); }
-        RpData & d = rps_[next_rp_];
+        std::vector<uint8_t> bytes = serialize_fixed(st);
+        const int32_t id = next_rp_++;
+        RpData & d = rps_[id];
         d.pos = st.len;
-        d.bytes = serialize_fixed(st);
-        return restore_point{next_rp_++, st.len, (uint64_t) d.bytes.size()};
+        d.bytes = std::move(bytes);
+        return restore_point{id, st.len, (uint64_t) d.bytes.size()};
     }
     void rp_free(int32_t rp) override { rps_.erase(rp); }
     void seq_restore(int32_t seq, int32_t rp) override {
         need(seq);
+        drain_mixed_helper_if_needed();
         const auto it = rps_.find(rp);
         if (it == rps_.end()) { throw error(strf_("no restore point %d", rp)); }
         SeqGpu & st = *seqs_[(size_t) seq];
@@ -25255,12 +25260,45 @@ class cuda_backend final : public backend {
             throw error(strf_("restore point %d is at %lld, the sequence holds %lld inputs", rp,
                               (long long) it->second.pos, (long long) st.len));
         }
-        st.mtp_pend_toks.clear();
-        st.mtp_pend_from_pos0 = false;
         load_fixed(st, it->second.bytes);
     }
     uint64_t rp_bytes_at(int64_t) const override { return rp_bytes_; }
-    bool state_io() const override { return false; }
+    bool state_io() const override { return true; }
+    void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
+        need(seq);
+        auto * self = const_cast<cuda_backend *>(this);
+        self->drain_mixed_helper_if_needed();
+        SeqGpu & st = *seqs_[(size_t) seq];
+        if (mtp_) {
+            if (tp_) { self->flush_mtp_tp(st); }
+            else { self->flush_mtp_pipe(st); }
+        }
+        serialize_seq(st, out);
+    }
+    void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
+        need(seq);
+        drain_mixed_helper_if_needed();
+        SeqGpu & st = *seqs_[(size_t) seq];
+        load_seq(st, data, n);
+    }
+    void rp_write(int32_t rp, std::vector<uint8_t> & out) const override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) { throw error(strf_("no restore point %d", rp)); }
+        out.insert(out.end(), it->second.bytes.begin(), it->second.bytes.end());
+    }
+    restore_point rp_read(const uint8_t * data, size_t n) override {
+        if (!data && n) { throw error("restore point: no data"); }
+        const int64_t pos = validate_fixed(data, n);
+        if (pos <= 0 || pos > n_ctx_) {
+            throw error(strf_("restore point: at %lld inputs; the context holds %lld",
+                              (long long) pos, (long long) n_ctx_));
+        }
+        const int32_t id = next_rp_++;
+        RpData & d = rps_[id];
+        d.pos = pos;
+        d.bytes.assign(data, data + n);
+        return restore_point{id, pos, (uint64_t) n};
+    }
     bool last_step_warmup() const override { return last_step_warmup_; }
 
     int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
@@ -26885,24 +26923,18 @@ class cuda_backend final : public backend {
         s.kv.clear();
     }
 
-    // serialize GDP states (and MTP last_h) for a restore point (same NCRF v2 layout as the CPU engine)
-    std::vector<uint8_t> serialize_fixed(const SeqGpu & st) {
-        std::vector<uint8_t> out;
-        auto u32 = [&](uint32_t v) { out.insert(out.end(), (uint8_t *) &v, (uint8_t *) &v + 4); };
-        auto u64 = [&](uint64_t v) { out.insert(out.end(), (uint8_t *) &v, (uint8_t *) &v + 8); };
-        auto f32v = [&](const std::vector<float> & v) {
-            u64((uint64_t) v.size());
+    static constexpr uint32_t kGpuStateMagic   = 0x4753434Eu;  // "NCSG"
+    static constexpr uint32_t kGpuStateVersion = 1u;
+    static constexpr uint32_t kGpuFixedMagic   = 0x4652434Eu;  // "NCRF"
+    static constexpr uint32_t kGpuFixedVersion = 2u;
+
+    void append_gdp_bytes(const SeqGpu & st, std::vector<uint8_t> & out) const {
+        auto put_u64 = [&](uint64_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 8); };
+        auto put_f32v = [&](const std::vector<float> & v) {
+            put_u64((uint64_t) v.size());
             const uint8_t * p = reinterpret_cast<const uint8_t *>(v.data());
             out.insert(out.end(), p, p + v.size() * sizeof(float));
         };
-        u32(0x4652434Eu);  // NCRF
-        u32(2);
-        u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_); u64((uint64_t) gdp_count_);
-        u64((uint64_t) sparse_count_); u64((uint64_t) G_); u64((uint64_t) K_); u64((uint64_t) Vh_);
-        u64((uint64_t) D_); u64((uint64_t) Id_);
-        u32((uint32_t) st.kv_mode);
-        u32(mtp_ ? 1u : 0u);
-        u64((uint64_t) st.len);
         const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
         const size_t s_n = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
         std::vector<float> conv(conv_n), ss(s_n);
@@ -26933,75 +26965,29 @@ class cuda_backend final : public backend {
                         }
                     }
                 }
-                f32v(conv);
-                f32v(ss);
+                put_f32v(conv);
+                put_f32v(ss);
             }
         } else {
             for (const auto & g : st.gdp) {
                 cudaSetDevice(devs_[(size_t) g.di].runtime);
                 NCCK(cudaMemcpy(conv.data(), g.conv_hist, conv_n * sizeof(float), cudaMemcpyDeviceToHost));
                 NCCK(cudaMemcpy(ss.data(), g.s, s_n * sizeof(float), cudaMemcpyDeviceToHost));
-                f32v(conv);
-                f32v(ss);
+                put_f32v(conv);
+                put_f32v(ss);
             }
         }
-        if (mtp_) {
-            std::vector<float> lh((size_t) E_);
-            cudaSetDevice(devs_[0].runtime);
-            NCCK(cudaMemcpy(lh.data(), st.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
-            f32v(lh);
-        }
-        return out;
     }
-    void load_fixed(SeqGpu & st, const std::vector<uint8_t> & b) {
-        size_t off = 0;
-        auto rd32 = [&]() -> uint32_t {
-            if (off + 4 > b.size()) { throw error("restore point: truncated"); }
-            uint32_t v; std::memcpy(&v, b.data() + off, 4); off += 4; return v;
-        };
-        auto rd64 = [&]() -> uint64_t {
-            if (off + 8 > b.size()) { throw error("restore point: truncated"); }
-            uint64_t v; std::memcpy(&v, b.data() + off, 8); off += 8; return v;
-        };
-        auto rdvec = [&](std::vector<float> & v, uint64_t expect) {
-            if (rd64() != expect) { throw error("restore point: unexpected buffer size"); }
-            if (expect * 4 > b.size() - off) { throw error("restore point: truncated"); }
-            v.resize((size_t) expect);
-            if (expect) { std::memcpy(v.data(), b.data() + off, (size_t) expect * 4); }
-            off += (size_t) expect * 4;
-        };
-        if (rd32() != 0x4652434Eu || rd32() != 2) { throw error("restore point: bad magic or version"); }
-        for (int i = 0; i < 10; ++i) {
-            const uint64_t g = rd64();
-            const uint64_t want = i == 0 ? (uint64_t) E_ : i == 1 ? (uint64_t) S_ : i == 2 ? (uint64_t) n_layer_
-                                  : i == 3 ? (uint64_t) gdp_count_ : i == 4 ? (uint64_t) sparse_count_
-                                  : i == 5 ? (uint64_t) G_ : i == 6 ? (uint64_t) K_ : i == 7 ? (uint64_t) Vh_
-                                  : i == 8 ? (uint64_t) D_ : (uint64_t) Id_;
-            if (g != want) { throw error("restore point: another model geometry"); }
-        }
-        const int saved_kv_mode = (int) rd32();
-        if (kv_auto_) {
-            if (saved_kv_mode != 1 && saved_kv_mode != 2) { throw error("restore point: another KV type"); }
-        } else if (saved_kv_mode != kv_mode_) {
-            throw error("restore point: another KV type");
-        }
-        if (rd32() != (mtp_ ? 1u : 0u)) { throw error("restore point: MTP mode mismatch"); }
-        const uint64_t len = rd64();
-        if ((int64_t) len > st.len) { throw error("restore point: longer than the sequence"); }
-        if (kv_auto_ && st.kv_mode == 1 && saved_kv_mode == 2) {
-            convert_seq_f16_to_q8(st);
-        }
-        const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
-        const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
-        std::vector<float> conv((size_t) conv_n), ss((size_t) s_n);
+
+    void upload_gdp_bytes(SeqGpu & st, const uint8_t * data, const std::vector<std::pair<size_t, size_t>> & offs) {
+        const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
+        const size_t s_n = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
+        std::vector<float> conv(conv_n), ss(s_n);
         if (tp_) {
             const size_t ch_full = (size_t) (4 * GdpD_ + 3 * GdpV_);
             for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
-                uint64_t c = rd64();
-                if (c != conv_n) { throw error("restore point: unexpected conv size"); }
-                if (conv_n * 4 > b.size() - off) { throw error("restore point: truncated"); }
-                std::memcpy(conv.data(), b.data() + off, (size_t) conv_n * 4); off += (size_t) conv_n * 4;
-                rdvec(ss, s_n);
+                std::memcpy(conv.data(), data + offs[(size_t) gi].first, conv_n * sizeof(float));
+                std::memcpy(ss.data(), data + offs[(size_t) gi].second, s_n * sizeof(float));
                 for (int di = 0; di < tp_n_; ++di) {
                     const TpShard & sh = devs_[(size_t) di].sh;
                     const size_t ch_loc = (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v);
@@ -27030,32 +27016,127 @@ class cuda_backend final : public backend {
                 }
             }
         } else {
-            for (auto & g : st.gdp) {
-                uint64_t c = rd64();
-                if (c != conv_n) { throw error("restore point: unexpected conv size"); }
-                if (conv_n * 4 > b.size() - off) { throw error("restore point: truncated"); }
-                std::memcpy(conv.data(), b.data() + off, (size_t) conv_n * 4); off += (size_t) conv_n * 4;
-                rdvec(ss, s_n);
+            for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
+                auto & g = st.gdp[(size_t) gi];
                 cudaSetDevice(devs_[(size_t) g.di].runtime);
-                NCCK(cudaMemcpy(g.conv_hist, conv.data(), (size_t) conv_n * 4, cudaMemcpyHostToDevice));
-                NCCK(cudaMemcpy(g.s, ss.data(), (size_t) s_n * 4, cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(g.conv_hist, data + offs[(size_t) gi].first, conv_n * sizeof(float), cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(g.s, data + offs[(size_t) gi].second, s_n * sizeof(float), cudaMemcpyHostToDevice));
             }
         }
+    }
+
+    // serialize GDP states (and MTP last_h) for a restore point (NCRF v2 layout)
+    std::vector<uint8_t> serialize_fixed(const SeqGpu & st) const {
+        std::vector<uint8_t> out;
+        auto u32 = [&](uint32_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 4); };
+        auto u64 = [&](uint64_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 8); };
+        u32(kGpuFixedMagic);
+        u32(kGpuFixedVersion);
+        u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_); u64((uint64_t) gdp_count_);
+        u64((uint64_t) sparse_count_); u64((uint64_t) G_); u64((uint64_t) K_); u64((uint64_t) Vh_);
+        u64((uint64_t) D_); u64((uint64_t) Id_);
+        u32((uint32_t) st.kv_mode);
+        u32(mtp_ ? 1u : 0u);
+        u64((uint64_t) st.len);
+        append_gdp_bytes(st, out);
         if (mtp_) {
-            std::vector<float> lh;
-            rdvec(lh, (uint64_t) E_);
+            std::vector<float> lh((size_t) E_);
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaMemcpy(lh.data(), tp_ ? st.last_h_tp[0] : st.last_h,
+                            (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
+            u64((uint64_t) lh.size());
+            const uint8_t * p = reinterpret_cast<const uint8_t *>(lh.data());
+            out.insert(out.end(), p, p + lh.size() * sizeof(float));
+        }
+        return out;
+    }
+
+    int64_t validate_fixed(const uint8_t * data, size_t n, int * kv_mode_out = nullptr,
+                           std::vector<std::pair<size_t, size_t>> * gdp_offs = nullptr,
+                           size_t * lh_off_out = nullptr) const {
+        size_t off = 0;
+        auto rd32 = [&]() -> uint32_t {
+            if (n - off < 4u) { throw error("restore point: truncated"); }
+            uint32_t v; std::memcpy(&v, data + off, 4); off += 4; return v;
+        };
+        auto rd64 = [&]() -> uint64_t {
+            if (n - off < 8u) { throw error("restore point: truncated"); }
+            uint64_t v; std::memcpy(&v, data + off, 8); off += 8; return v;
+        };
+        if (rd32() != kGpuFixedMagic || rd32() != kGpuFixedVersion) {
+            throw error("restore point: bad magic or version");
+        }
+        const uint64_t want_geo[10] = {
+            (uint64_t) E_, (uint64_t) S_, (uint64_t) n_layer_, (uint64_t) gdp_count_,
+            (uint64_t) sparse_count_, (uint64_t) G_, (uint64_t) K_, (uint64_t) Vh_,
+            (uint64_t) D_, (uint64_t) Id_
+        };
+        for (int i = 0; i < 10; ++i) {
+            if (rd64() != want_geo[i]) { throw error("restore point: another model geometry"); }
+        }
+        const int saved_kv_mode = (int) rd32();
+        if (kv_auto_) {
+            if (saved_kv_mode != 1 && saved_kv_mode != 2) { throw error("restore point: another KV type"); }
+        } else if (saved_kv_mode != kv_mode_) {
+            throw error("restore point: another KV type");
+        }
+        if (rd32() != (mtp_ ? 1u : 0u)) { throw error("restore point: MTP mode mismatch"); }
+        const uint64_t len = rd64();
+        if (len > (uint64_t) INT32_MAX) { throw error("restore point: length out of range"); }
+        const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
+        const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
+        if (gdp_offs) { gdp_offs->clear(); gdp_offs->reserve(gdp_count_); }
+        for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
+            const uint64_t c = rd64();
+            if (c != conv_n) { throw error("restore point: unexpected conv size"); }
+            if (c > (uint64_t) (n - off) / 4u) { throw error("restore point: truncated"); }
+            const size_t c_off = off;
+            off += (size_t) c * 4u;
+            const uint64_t sc = rd64();
+            if (sc != s_n) { throw error("restore point: unexpected buffer size"); }
+            if (sc > (uint64_t) (n - off) / 4u) { throw error("restore point: truncated"); }
+            const size_t s_off = off;
+            off += (size_t) sc * 4u;
+            if (gdp_offs) { gdp_offs->emplace_back(c_off, s_off); }
+        }
+        if (mtp_) {
+            const uint64_t hlen = rd64();
+            if (hlen != (uint64_t) E_) { throw error("restore point: unexpected buffer size"); }
+            if (hlen > (uint64_t) (n - off) / 4u) { throw error("restore point: truncated"); }
+            if (lh_off_out) { *lh_off_out = off; }
+            off += (size_t) hlen * 4u;
+        }
+        if (off != n) { throw error("restore point: trailing bytes"); }
+        if (kv_mode_out) { *kv_mode_out = saved_kv_mode; }
+        return (int64_t) len;
+    }
+
+    void load_fixed(SeqGpu & st, const std::vector<uint8_t> & b) {
+        int saved_kv_mode = 0;
+        std::vector<std::pair<size_t, size_t>> gdp_offs;
+        size_t lh_off = 0;
+        const int64_t saved_len = validate_fixed(b.data(), b.size(), &saved_kv_mode, &gdp_offs, &lh_off);
+        if (saved_len > st.len) { throw error("restore point: longer than the sequence"); }
+        if (kv_auto_ && st.kv_mode == 1 && saved_kv_mode == 2) {
+            convert_seq_f16_to_q8(st);
+        }
+        upload_gdp_bytes(st, b.data(), gdp_offs);
+        if (mtp_) {
+            const uint8_t * lh_src = b.data() + lh_off;
             if (tp_) {
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaMemcpy(st.last_h_tp[(size_t) di], lh.data(), (size_t) E_ * 4, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(st.last_h_tp[(size_t) di], lh_src, (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
                 }
             } else {
                 cudaSetDevice(devs_[0].runtime);
-                NCCK(cudaMemcpy(st.last_h, lh.data(), (size_t) E_ * 4, cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(st.last_h, lh_src, (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
             }
         }
-        if (off != b.size()) { throw error("restore point: trailing bytes"); }
-        st.len = (int64_t) len;
+        st.mtp_pend_toks.clear();
+        st.mtp_pend_from_pos0 = false;
+        st.vw_active = false;
+        st.len = saved_len;
         for (auto & kv : st.kv) {
             cudaSetDevice(devs_[(size_t) kv.di].runtime);
             truncate_kv_st(kv, st.len, st.kv_mode, 0);
@@ -27078,6 +27159,321 @@ class cuda_backend final : public backend {
                 NCCK(cudaStreamSynchronize(0));
             }
         }
+    }
+
+    // serialize full GPU sequence state (GDP + native KV + optional MTP state) in NCSG v1 layout
+    void serialize_seq(const SeqGpu & st, std::vector<uint8_t> & out) const {
+        const size_t orig_sz = out.size();
+        const int64_t len = st.len;
+        if (len < 0 || len > n_ctx_) {
+            throw error("sequence state: invalid sequence length");
+        }
+        const int kv_m = st.kv_mode;
+        const int idx_m = idx_kv_mode();
+        const size_t rb_k = kv_row_bytes(kv_m, D_);
+        const size_t rb_v = kv_row_bytes(kv_m, Vd_);
+        const size_t rb_i = kv_row_bytes(idx_m, Id_);
+        const int64_t mn = mtp_ ? std::max<int64_t>(0, len - 1) : 0;
+
+        // Synchronize devices so host-mapped streaming/indexer buffers and device buffers are coherent.
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+
+        const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
+        const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
+        const uint64_t kv_layer_payload = 32ull + (uint64_t) len * (uint64_t) (rb_k + rb_v + rb_i);
+        const uint64_t gdp_layer_payload = 16ull + (conv_n + s_n) * 4ull;
+        uint64_t total_est = 4u * 6u + 8u * 12u
+                             + (uint64_t) gdp_count_ * gdp_layer_payload
+                             + (uint64_t) sparse_count_ * kv_layer_payload;
+        if (mtp_) {
+            total_est += 8ull + (uint64_t) E_ * 4ull
+                         + 32ull + (uint64_t) mn * (uint64_t) (rb_k + rb_v + rb_i);
+        }
+        try {
+            out.reserve(orig_sz + (size_t) total_est);
+            auto u32 = [&](uint32_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 4); };
+            auto u64 = [&](uint64_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 8); };
+            auto append_kv_one = [&](const SeqGpu::KvSt & kv, int64_t n_rows) {
+                if (kv.n < n_rows) {
+                    throw error("sequence state: internal K/V length shorter than sequence");
+                }
+                const size_t kb = (size_t) n_rows * rb_k;
+                const size_t vb = (size_t) n_rows * rb_v;
+                const size_t ib = (size_t) n_rows * rb_i;
+                u64((uint64_t) n_rows);
+                cudaSetDevice(devs_[(size_t) kv.di].runtime);
+                u64((uint64_t) kb);
+                if (kb > 0) {
+                    const size_t p = out.size();
+                    out.resize(p + kb);
+                    if (kv_stream_on_) {
+                        std::memcpy(out.data() + p, kv.h_k, kb);
+                    } else {
+                        NCCK(cudaMemcpy(out.data() + p, kv.k, kb, cudaMemcpyDeviceToHost));
+                    }
+                }
+                u64((uint64_t) vb);
+                if (vb > 0) {
+                    const size_t p = out.size();
+                    out.resize(p + vb);
+                    if (kv_stream_on_) {
+                        std::memcpy(out.data() + p, kv.h_v, vb);
+                    } else {
+                        NCCK(cudaMemcpy(out.data() + p, kv.v, vb, cudaMemcpyDeviceToHost));
+                    }
+                }
+                u64((uint64_t) ib);
+                if (ib > 0) {
+                    const size_t p = out.size();
+                    out.resize(p + ib);
+                    if (kv_idx_host_) {
+                        std::memcpy(out.data() + p, kv.h_idx_k, ib);
+                    } else {
+                        NCCK(cudaMemcpy(out.data() + p, kv.idx_k, ib, cudaMemcpyDeviceToHost));
+                    }
+                }
+            };
+
+            u32(kGpuStateMagic);
+            u32(kGpuStateVersion);
+            u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_);
+            u64((uint64_t) gdp_count_); u64((uint64_t) sparse_count_);
+            u64((uint64_t) G_); u64((uint64_t) K_); u64((uint64_t) Vh_);
+            u64((uint64_t) D_); u64((uint64_t) Vd_); u64((uint64_t) Id_);
+            u32((uint32_t) kv_m);
+            u32((uint32_t) idx_m);
+            u32(mtp_ ? 1u : 0u);
+            u32(0u);
+            u64((uint64_t) len);
+
+            append_gdp_bytes(st, out);
+
+            for (uint32_t si = 0; si < sparse_count_; ++si) {
+                const SeqGpu::KvSt & kv = tp_ ? st.kv[(size_t) si * (size_t) tp_n_] : st.kv[(size_t) si];
+                if (kv.n != len) {
+                    throw error("sequence state: internal K/V length mismatch");
+                }
+                append_kv_one(kv, len);
+            }
+
+            if (mtp_) {
+                const size_t lh_bytes = (size_t) E_ * sizeof(float);
+                u64((uint64_t) E_);
+                const size_t p = out.size();
+                out.resize(p + lh_bytes);
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaMemcpy(out.data() + p, tp_ ? st.last_h_tp[0] : st.last_h,
+                                lh_bytes, cudaMemcpyDeviceToHost));
+                const SeqGpu::KvSt & mkv = tp_ ? st.mtp_kv_tp[0] : st.mtp_kv;
+                append_kv_one(mkv, mn);
+            }
+        } catch (...) {
+            out.resize(orig_sz);
+            throw;
+        }
+    }
+
+    void upload_kv_bytes(SeqGpu::KvSt & kv, int64_t n_rows, const uint8_t * src_k, const uint8_t * src_v,
+                         const uint8_t * src_i, size_t rb_k, size_t rb_v, size_t rb_i) {
+        cudaSetDevice(devs_[(size_t) kv.di].runtime);
+        if (n_rows > 0) {
+            const size_t kb = (size_t) n_rows * rb_k;
+            const size_t vb = (size_t) n_rows * rb_v;
+            const size_t ib = (size_t) n_rows * rb_i;
+            if (kv_stream_on_) {
+                std::memcpy(kv.h_k, src_k, kb);
+                std::memcpy(kv.h_v, src_v, vb);
+                if (kv_res_ > 0) {
+                    const int64_t ring_lo = (n_rows > kv_res_) ? (n_rows - kv_res_) : 0;
+                    const int64_t count   = n_rows - ring_lo;
+                    const int64_t slot0   = ring_lo % kv_res_;
+                    const int64_t n1      = std::min<int64_t>(count, kv_res_ - slot0);
+                    const int64_t n2      = count - n1;
+                    NCCK(cudaMemcpy(kv.k + (size_t) slot0 * rb_k, kv.h_k + (size_t) ring_lo * rb_k,
+                                    (size_t) n1 * rb_k, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(kv.v + (size_t) slot0 * rb_v, kv.h_v + (size_t) ring_lo * rb_v,
+                                    (size_t) n1 * rb_v, cudaMemcpyHostToDevice));
+                    if (n2 > 0) {
+                        NCCK(cudaMemcpy(kv.k, kv.h_k + (size_t) (ring_lo + n1) * rb_k,
+                                        (size_t) n2 * rb_k, cudaMemcpyHostToDevice));
+                        NCCK(cudaMemcpy(kv.v, kv.h_v + (size_t) (ring_lo + n1) * rb_v,
+                                        (size_t) n2 * rb_v, cudaMemcpyHostToDevice));
+                    }
+                }
+            } else {
+                NCCK(cudaMemcpy(kv.k, src_k, kb, cudaMemcpyHostToDevice));
+                NCCK(cudaMemcpy(kv.v, src_v, vb, cudaMemcpyHostToDevice));
+            }
+            if (kv_idx_host_) {
+                std::memcpy(kv.h_idx_k, src_i, ib);
+            } else {
+                NCCK(cudaMemcpy(kv.idx_k, src_i, ib, cudaMemcpyHostToDevice));
+            }
+        }
+        kv.n = n_rows;
+    }
+
+    void load_seq(SeqGpu & st, const uint8_t * data, size_t n) {
+        if (!data && n) { throw error("sequence state: no data"); }
+        size_t off = 0;
+        auto rd32 = [&]() -> uint32_t {
+            if (n - off < 4u) { throw error("sequence state: truncated"); }
+            uint32_t v; std::memcpy(&v, data + off, 4); off += 4; return v;
+        };
+        auto rd64 = [&]() -> uint64_t {
+            if (n - off < 8u) { throw error("sequence state: truncated"); }
+            uint64_t v; std::memcpy(&v, data + off, 8); off += 8; return v;
+        };
+        auto take_bytes = [&](uint64_t expect, const char * what) -> size_t {
+            const uint64_t got = rd64();
+            if (got != expect) { throw error(std::string("sequence state: unexpected ") + what + " size"); }
+            if (got > (uint64_t) (n - off)) { throw error("sequence state: truncated"); }
+            const size_t pos = off;
+            off += (size_t) got;
+            return pos;
+        };
+
+        if (rd32() != kGpuStateMagic) { throw error("sequence state: not a state of this engine"); }
+        if (rd32() != kGpuStateVersion) { throw error("sequence state: unsupported version"); }
+        const uint64_t want_geo[11] = {
+            (uint64_t) E_, (uint64_t) S_, (uint64_t) n_layer_, (uint64_t) gdp_count_,
+            (uint64_t) sparse_count_, (uint64_t) G_, (uint64_t) K_, (uint64_t) Vh_,
+            (uint64_t) D_, (uint64_t) Vd_, (uint64_t) Id_
+        };
+        for (int i = 0; i < 11; ++i) {
+            if (rd64() != want_geo[i]) { throw error("sequence state: saved for a model of another geometry"); }
+        }
+        const int saved_kv_mode = (int) rd32();
+        if (kv_auto_) {
+            if (saved_kv_mode != 1 && saved_kv_mode != 2) {
+                throw error("sequence state: saved with another KV type");
+            }
+        } else if (saved_kv_mode != kv_mode_) {
+            throw error("sequence state: saved with another KV type");
+        }
+        const int saved_idx_mode = (int) rd32();
+        if (saved_idx_mode != idx_kv_mode()) {
+            throw error("sequence state: saved with another indexer KV type");
+        }
+        if (rd32() != (mtp_ ? 1u : 0u)) {
+            throw error("sequence state: saved with MTP " + std::string(mtp_ ? "off" : "on"));
+        }
+        if (rd32() != 0u) {
+            throw error("sequence state: unsupported flags");
+        }
+        const uint64_t len = rd64();
+        if (len > (uint64_t) n_ctx_) {
+            throw error(strf_("sequence state: it holds %llu inputs; the context holds %lld",
+                              (unsigned long long) len, (long long) n_ctx_));
+        }
+        const size_t rb_k = kv_row_bytes(saved_kv_mode, D_);
+        const size_t rb_v = kv_row_bytes(saved_kv_mode, Vd_);
+        const size_t rb_i = kv_row_bytes(saved_idx_mode, Id_);
+        const int64_t vram_rows = kv_stream_on_ ? kv_res_ : n_ctx_;
+        const int64_t ring_cnt  = kv_stream_on_ ? std::min<int64_t>((int64_t) len, kv_res_) : (int64_t) len;
+        if ((uint64_t) ring_cnt * (uint64_t) rb_k > kv_buf_bytes_for(vram_rows, D_) ||
+            (uint64_t) ring_cnt * (uint64_t) rb_v > kv_buf_bytes_for(vram_rows, Vd_) ||
+            (kv_stream_on_ && (len * (uint64_t) rb_k > kv_buf_bytes_for(n_ctx_, D_) ||
+                               len * (uint64_t) rb_v > kv_buf_bytes_for(n_ctx_, Vd_))) ||
+            len * (uint64_t) rb_i > idx_buf_bytes_for(n_ctx_)) {
+            throw error("sequence state: KV size exceeds allocated context capacity");
+        }
+
+        const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
+        const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
+        std::vector<std::pair<size_t, size_t>> gdp_offs;
+        gdp_offs.reserve(gdp_count_);
+        for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
+            const uint64_t c = rd64();
+            if (c != conv_n) { throw error("sequence state: unexpected GDP conv size"); }
+            if (c > (uint64_t) (n - off) / 4u) { throw error("sequence state: truncated"); }
+            const size_t c_off = off;
+            off += (size_t) c * 4u;
+            const uint64_t sc = rd64();
+            if (sc != s_n) { throw error("sequence state: unexpected GDP state size"); }
+            if (sc > (uint64_t) (n - off) / 4u) { throw error("sequence state: truncated"); }
+            const size_t s_off = off;
+            off += (size_t) sc * 4u;
+            gdp_offs.emplace_back(c_off, s_off);
+        }
+
+        struct KvOffs { size_t k = 0, v = 0, i = 0; };
+        std::vector<KvOffs> kv_offs;
+        kv_offs.reserve(sparse_count_);
+        const uint64_t expect_kb = len * (uint64_t) rb_k;
+        const uint64_t expect_vb = len * (uint64_t) rb_v;
+        const uint64_t expect_ib = len * (uint64_t) rb_i;
+        for (uint32_t si = 0; si < sparse_count_; ++si) {
+            if (rd64() != len) { throw error("sequence state: K/V length differs from the cell count"); }
+            KvOffs ko;
+            ko.k = take_bytes(expect_kb, "K");
+            ko.v = take_bytes(expect_vb, "V");
+            ko.i = take_bytes(expect_ib, "indexer K");
+            kv_offs.push_back(ko);
+        }
+
+        size_t lh_off = 0;
+        KvOffs mtp_offs{};
+        const uint64_t want_mn = len > 0 ? len - 1u : 0u;
+        if (mtp_) {
+            const uint64_t hlen = rd64();
+            if (hlen != (uint64_t) E_) { throw error("sequence state: unexpected MTP last_h size"); }
+            if (hlen > (uint64_t) (n - off) / 4u) { throw error("sequence state: truncated"); }
+            lh_off = off;
+            off += (size_t) hlen * 4u;
+            if (rd64() != want_mn) { throw error("sequence state: MTP K/V length mismatch"); }
+            mtp_offs.k = take_bytes(want_mn * (uint64_t) rb_k, "MTP K");
+            mtp_offs.v = take_bytes(want_mn * (uint64_t) rb_v, "MTP V");
+            mtp_offs.i = take_bytes(want_mn * (uint64_t) rb_i, "MTP indexer K");
+        }
+        if (off != n) { throw error("sequence state: trailing bytes"); }
+
+        // Phase 2: all bytes validated; synchronize devices before updating buffers.
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+        upload_gdp_bytes(st, data, gdp_offs);
+        for (uint32_t si = 0; si < sparse_count_; ++si) {
+            const uint8_t * sk = data + kv_offs[(size_t) si].k;
+            const uint8_t * sv = data + kv_offs[(size_t) si].v;
+            const uint8_t * si_ptr = data + kv_offs[(size_t) si].i;
+            if (tp_) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    upload_kv_bytes(st.kv[(size_t) si * (size_t) tp_n_ + (size_t) di],
+                                    (int64_t) len, sk, sv, si_ptr, rb_k, rb_v, rb_i);
+                }
+            } else {
+                upload_kv_bytes(st.kv[(size_t) si], (int64_t) len, sk, sv, si_ptr, rb_k, rb_v, rb_i);
+            }
+        }
+        if (mtp_) {
+            const uint8_t * lh_src = data + lh_off;
+            const uint8_t * mk = data + mtp_offs.k;
+            const uint8_t * mv = data + mtp_offs.v;
+            const uint8_t * mi = data + mtp_offs.i;
+            if (tp_) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaMemcpy(st.last_h_tp[(size_t) di], lh_src,
+                                    (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
+                    upload_kv_bytes(st.mtp_kv_tp[(size_t) di], (int64_t) want_mn,
+                                    mk, mv, mi, rb_k, rb_v, rb_i);
+                }
+            } else {
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaMemcpy(st.last_h, lh_src, (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
+                upload_kv_bytes(st.mtp_kv, (int64_t) want_mn, mk, mv, mi, rb_k, rb_v, rb_i);
+            }
+        }
+        st.len = (int64_t) len;
+        st.kv_mode = saved_kv_mode;
+        st.mtp_pend_toks.clear();
+        st.mtp_pend_from_pos0 = false;
+        st.vw_active = false;
     }
 
     // ---- kernels (current device must be the workspace's device)

@@ -3409,3 +3409,24 @@ usual run-to-run differences. Try `0` if your CPU lane decodes slowly: on a 14-c
 11,600 of the 14,300 routed experts in RAM) it raised Maya-L decode with drafting off from 28.8 to 49.2 tok/s, and
 Maya-M from 47.3 to 50.4 tok/s. Prefill is unchanged: prompts route to more than 64 distinct experts per layer, and
 those already take the two-pass path.
+
+## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
+
+When serving with `--parallel 1` (or switching conversations on a slot), setting `MAYA_NC_SLOT_KEEP=1` parks the
+switched-out conversation's full state (sparse-attention KV cache in its active F16/Q8/F32 format, indexer KV,
+GDP recurrent/conv state, optional MTP state, and restore points) in host RAM so resuming it later reads only the new
+turn's tokens instead of re-prefilling from token 0. On clean shutdown (`QUIT`), parked and live conversations are
+written with CRC-32 checksums to a `.ncslots` file on disk and reloaded on the next start when the model, engine
+version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, and SYCL), including `--kv auto`,
+`--kv-streaming on`, and multi-GPU TP/pipeline layouts.
+
+- `MAYA_NC_SLOT_KEEP` (default `0`): `1` enables RAM parking on conversation switches and `.ncslots` disk persistence across restarts.
+- `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
+- `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
+- `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).
+- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup.
+- `MAYA_NC_SLOT_FILE_MIB` (default `16384`): maximum size in MiB of the `.ncslots` file.
+
+The legacy `MAYA_Q4_SLOT_KEEP`, `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, and
+`MAYA_Q4_SLOT_FILE_MIB` names continue to work as fallbacks whenever the corresponding `MAYA_NC_SLOT_*` variable is
+unset.

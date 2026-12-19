@@ -39,4 +39,10 @@ if(Python3_Interpreter_FOUND)
                      --engine "$<TARGET_FILE:maya-nemochonk>"
              WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
   endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_slot_keep.py")
+    add_test(NAME nc_test_slot_keep
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_slot_keep.py"
+                     --engine "$<TARGET_FILE:maya-nemochonk>"
+             WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  endif()
 endif()

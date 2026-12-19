@@ -55,7 +55,7 @@ For the exhaustive list of low-level `MAYA_*` tuning variables and JSON config k
 | **VRAM reserve flag** | `--vram-reserve-mib` | `--reserve-mib` | `--reserve-gb` | `--reserve-gb` | Env | `--reserve-gb` | `--reserve-gb` | `--reserve-gb` | `--expert-gb` |
 | **Drafting** | MTP, DFlash2 (`--dflash`), suffix | DSpark (`--dspark`), suffix | DSpark (`--dspark`), suffix | MTP, DFly2 (`--drafting`), lookup | MTP / DSpark (`--draft`) | MTP (`--drafting`, `--spec-k`), lookup | MTP + lookup (`--drafting`) | MTP + lookup (`--drafting`) | MTP, DFlash2 (`--dflash`) |
 | **`--repeatable`** (deterministic parity) | Env / seed | Yes (v1.2.31+) | Deterministic cuBLAS | No | No | Yes | Yes | Accepted (compat) | No |
-| **Session parking (`*_SLOT_KEEP`)** | `MAYA_GLM_SLOT_KEEP` | `MAYA_DS4_SLOT_KEEP` | No | `MAYA_HY4_SLOT_KEEP` | No | `--restore-dir` | `MAYA_Q4_SLOT_KEEP` | `MAYA_Q4_SLOT_KEEP` (**CPU-only** until v1.2.32) | No |
+| **Session parking (`*_SLOT_KEEP`)** | `MAYA_GLM_SLOT_KEEP` | `MAYA_DS4_SLOT_KEEP` | No | `MAYA_HY4_SLOT_KEEP` | No | `--restore-dir` | `MAYA_Q4_SLOT_KEEP` | `MAYA_NC_SLOT_KEEP` (CPU + GPU) | No |
 | **Refusal ablation (`--ablate`)** | Yes | Yes | Yes | No | Yes | No | Yes | Yes | No |
 | **Vision (images)** | `--vision` (5.3-Flash) | `--vision` | `--vision` | `--vision` | `--image-token` | `--mmproj` / `--vision` | `--mmproj` | `--mmproj` | No (text only) |
 | **Backends** | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel (1214 exp.) | CUDA, HIP | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel | CUDA, HIP | CUDA, HIP, Intel, CPU | CUDA, HIP, Intel, CPU | Metal, CPU |
@@ -223,7 +223,7 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
   - `MAYA_NC_CPU_MOE`: Override automatic CPU-lane vs. PCIe expert streaming (`0` disables CPU MoE).
   - `MAYA_NC_HOT_SWAP`: Enable/disable dynamic hot-expert VRAM swapping (default `1` when staging).
   - `MAYA_NC_P2P_PROBE`: Control multi-GPU P2P round-trip probing.
-  - `MAYA_Q4_SLOT_KEEP=1`: Session parking across requests/restarts — **CPU backend only until v1.2.32** (GPU backend `state_io` is not yet implemented).
+  - `MAYA_NC_SLOT_KEEP=1` (plus `MAYA_NC_SLOT_CAP`, `MAYA_NC_SLOT_MIN`, `MAYA_NC_SLOT_MIB`, `MAYA_NC_SLOT_FILE`, `MAYA_NC_SLOT_FILE_MIB`; `MAYA_Q4_SLOT_*` aliases also accepted): Park idle conversations (KV cache + GDP recurrent state + restore points) in RAM on session switches and persist to `.ncslots` on disk across restarts (CPU, CUDA, HIP, and SYCL backends).
   - `id_slot`: Supported in API requests when running with `--parallel N` (**v1.2.31+**).
 
 ### `maya-qwen4moe` (Qwen4-35B-A3B)
@@ -319,7 +319,6 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 
 ## Known Current Limitations
 
-- **`maya-nemochonk` session parking (`MAYA_Q4_SLOT_KEEP=1`):** Supported on the CPU backend today; GPU session parking (`state_io` on CUDA/HIP/SYCL) is planned for **v1.2.32**.
 - **`id_slot` API slot pinning (v1.2.31+):** Currently supported on `maya-nemochonk` only; requests specifying `id_slot >= 0` on other engines return a clear HTTP 400 error rather than silently ignoring the slot.
 - **`--parallel N` restrictions:** Supported on GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash (disables KV streaming and DSpark while `N > 1`), Inkling 2 Mini (single-GPU all-VRAM only; disables drafting while `N > 1`), Qwen4-35B-A3B, and Mistral 5 Nano. Hy4-Flash, Ling-3.2-air, Inkling 2 Small, and Qwen-3.8-Flash-Next serve one request at a time.
 - **Intel Arc (`--backend intel`):** Discrete Arc GPUs (A/B-series, >=8 GB) only; integrated Intel graphics are not supported. On Linux/WSL2, `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` is auto-enabled by `maya.py` and `serve/server.py`.
