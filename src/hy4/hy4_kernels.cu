@@ -1300,15 +1300,25 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
                                                            const int* __restrict__ keys, int ldk,
                                                            const int* __restrict__ nk, float scale,
                                                            const float* __restrict__ sinks, float* __restrict__ out,
-                                                           int rb) {
+                                                           int rb, const int* __restrict__ pos, int window, int split) {
 #if defined(MAYA_RDNA_WMMA)
     using namespace maya::kernels;
     constexpr int NT = 256 * G, NQ = (kWR * 72 + NT - 1) / NT;   // (a tile: 16 rows x 72 16-byte words)
     constexpr int PS = kWR + 4;
     const int g = G == 1 ? 0 : (int) (threadIdx.x >> 8), lt = (int) (threadIdx.x & 255);
     const int hb = (blockIdx.x * G + g) * 16, t = blockIdx.y;
-    const int n = nk[t];
-    const int* kt = keys + (size_t) t * ldk;
+    // (keys: the token's list - the indexer's picks; null: its window's positions lo .. p, lo = p - window + 1, as
+    //  attn_prompt's mask - HY4_ATTN_WIN_WMMA's window layers)
+    int n, lo = 0;
+    const int* kt = nullptr;
+    if (keys) {
+        n = nk[t];
+        kt = keys + (size_t) t * ldk;
+    } else {
+        const int pt = pos[t];
+        lo = window > 0 ? max(0, pt - window + 1) : 0;
+        n = pt - lo + 1;
+    }
     __shared__ __align__(16) _Float16 tile[kWR * kWDS];
     __shared__ float sp_[G][8][kWR * kWR];
     __shared__ float pr_[G][16 * PS];
@@ -1348,7 +1358,7 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
         for (int k = 0; k < NQ; ++k) {
             const int i = (int) threadIdx.x + k * NT, r = i / 72, w = i % 72;
             if (i >= kWR * 72 || f0 + r >= n) continue;
-            const int p = kt[f0 + r], row = ring > 0 ? p % ring : p;
+            const int p = kt ? kt[f0 + r] : lo + f0 + r, row = ring > 0 ? p % ring : p;
             if (!Q8) {
                 nx[k] = ((const uint4*) cache_v)[(size_t) row * 72 + w];
             } else {
@@ -1405,7 +1415,7 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
                 kb[2 * e + 1] = __builtin_bit_cast(_Float16, (unsigned short) (w8[e] >> 16));
             }
             s = wmma_f16(qa[kk], kb, s);
-            s = wmma_f16(qb[kk], kb, s);
+            if (split) s = wmma_f16(qb[kk], kb, s);   // (split 0: F16 queries alone, as attn_prompt's GEMMs)
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) sp[wp][wmma_row(i, hi) * kWR + m16] = s[i];
@@ -1450,7 +1460,7 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
 #pragma unroll
             for (int r = 0; r < kWR; ++r) vb[r] = vc[r * kWDS];
             acc[nt] = wmma_f16(pa, vb, acc[nt]);
-            acc[nt] = wmma_f16(pb, vb, acc[nt]);
+            if (split) acc[nt] = wmma_f16(pb, vb, acc[nt]);
         }
         lds_sync();
     }
@@ -1465,7 +1475,7 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
         }
 #else
     (void) q, (void) H, (void) cache_v, (void) ring, (void) keys, (void) ldk, (void) nk, (void) scale, (void) sinks;
-    (void) out, (void) rb;
+    (void) out, (void) rb, (void) pos, (void) window, (void) split;
 #endif
 }
 #if !defined(MAYA_USE_HIP)
@@ -3592,13 +3602,43 @@ bool attention_wmma(const float* q, int T, int H, int kv_lora, int n_rot, const 
     const int rb = q8 ? (int) kv_q8_row_bytes(kv_lora, n_rot) : 0;
     const dim3 grid((unsigned) (H / (16 * G)), (unsigned) T);
     if (G == 2) {
-        if (q8) attn_wmma_kernel<true, 2><<<grid, 512, 0, s>>>(q, H, cache, ring, keys, ldk, nk, scale, sinks, out, rb);
-        else attn_wmma_kernel<false, 2><<<grid, 512, 0, s>>>(q, H, cache, ring, keys, ldk, nk, scale, sinks, out, rb);
+        if (q8) attn_wmma_kernel<true, 2><<<grid, 512, 0, s>>>(q, H, cache, ring, keys, ldk, nk, scale, sinks, out, rb, nullptr, 0, 1);
+        else attn_wmma_kernel<false, 2><<<grid, 512, 0, s>>>(q, H, cache, ring, keys, ldk, nk, scale, sinks, out, rb, nullptr, 0, 1);
     } else {
-        if (q8) attn_wmma_kernel<true, 1><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, nk, scale, sinks, out, rb);
-        else attn_wmma_kernel<false, 1><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, nk, scale, sinks, out, rb);
+        if (q8) attn_wmma_kernel<true, 1><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, nk, scale, sinks, out, rb, nullptr, 0, 1);
+        else attn_wmma_kernel<false, 1><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, nk, scale, sinks, out, rb, nullptr, 0, 1);
     }
     check("attention_wmma");
+    return true;
+}
+// HY4_ATTN_WIN_WMMA: a prompt chunk's sliding-window attention in one launch on RDNA's matrix cores - attn_wmma_kernel
+// over each token's window (pos[t] - window + 1 .. pos[t]) in place of attn_prompt's GEMMs and softmax a sub-batch of
+// kSub tokens at a time; the cache's rows (ring) must still hold every token's window (the caller's !wrapped()).
+// Within rounding of attn_prompt's sums (F16 queries and probabilities there, ~22-bit split here).
+bool attention_wmma_window(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring,
+                           const int* pos, int window, float scale, const float* sinks, float* out, cudaStream_t s,
+                           bool q8) {
+    static const int env = std::getenv("HY4_ATTN_WIN_WMMA") ? std::atoi(std::getenv("HY4_ATTN_WIN_WMMA")) : 0;
+    if (env == 0 || T <= 0 || kv_lora != 512 || n_rot != 64 || pos == nullptr || H % 16 != 0 || !attn_wmma_on())
+        return false;
+    static const int g1 = std::getenv("HY4_ATTN_WMMA_G") ? std::atoi(std::getenv("HY4_ATTN_WMMA_G")) : 0;
+    // (HY4_ATTN_WIN_F16=1: queries and probabilities as one F16 value - attn_prompt's precision, half the products)
+    static const int split = std::getenv("HY4_ATTN_WIN_F16") && std::atoi(std::getenv("HY4_ATTN_WIN_F16")) != 0 ? 0 : 1;
+    // (HY4_ATTN_WMMA_G=4 and 64 heads: one block a token - its window's tiles staged once for all of them)
+    const int G = g1 == 4 && H % 64 == 0 ? 4 : H % 32 == 0 && g1 != 1 ? 2 : 1;
+    const int rb = q8 ? (int) kv_q8_row_bytes(kv_lora, n_rot) : 0;
+    const dim3 grid((unsigned) (H / (16 * G)), (unsigned) T);
+    if (G == 4) {
+        if (q8) attn_wmma_kernel<true, 4><<<grid, 1024, 0, s>>>(q, H, cache, ring, nullptr, 0, nullptr, scale, sinks, out, rb, pos, window, split);
+        else attn_wmma_kernel<false, 4><<<grid, 1024, 0, s>>>(q, H, cache, ring, nullptr, 0, nullptr, scale, sinks, out, rb, pos, window, split);
+    } else if (G == 2) {
+        if (q8) attn_wmma_kernel<true, 2><<<grid, 512, 0, s>>>(q, H, cache, ring, nullptr, 0, nullptr, scale, sinks, out, rb, pos, window, split);
+        else attn_wmma_kernel<false, 2><<<grid, 512, 0, s>>>(q, H, cache, ring, nullptr, 0, nullptr, scale, sinks, out, rb, pos, window, split);
+    } else {
+        if (q8) attn_wmma_kernel<true, 1><<<grid, 256, 0, s>>>(q, H, cache, ring, nullptr, 0, nullptr, scale, sinks, out, rb, pos, window, split);
+        else attn_wmma_kernel<false, 1><<<grid, 256, 0, s>>>(q, H, cache, ring, nullptr, 0, nullptr, scale, sinks, out, rb, pos, window, split);
+    }
+    check("attention_wmma_window");
     return true;
 }
 bool sigmoid_mul(float* x, const float* g, size_t n, cudaStream_t s, Q8Out q8) {
