@@ -27286,6 +27286,11 @@ class cuda_backend final : public backend {
     bool hot_swap_ = false;
     bool repeatable_ = false;
     int wave_pair_cap_ = 2048;
+    // the fused stream read / write kernels (wide_read_rmsnorm2, wide_write_read_rmsnorm) keep up to 2 E floats in
+    // shared memory: 48 KiB holds E <= 6016 (Flash: 5632).  MAYA_NC_WIDE_FUSE_MAX_E lowers it (4096: the old bound)
+    int64_t wide_fuse_max_e_ = [] { const char * v = std::getenv("MAYA_NC_WIDE_FUSE_MAX_E");
+                                    const long x = v ? std::atol(v) : 6016;
+                                    return (int64_t) std::min<long>(std::max<long>(x, 0), 6016); }();
     int64_t E_ = 0, S_ = 0, H_ = 0, D_ = 0, Vd_ = 0, Id_ = 0, Ih_ = 0, G_ = 0, K_ = 0, Vh_ = 0;
     int64_t GdpD_ = 0, GdpV_ = 0, R_ = 3, L_ = 0, Fx_ = 0, Fdense_ = 0;
     uint32_t n_layer_ = 0, n_exp_ = 0, k_ = 0, topk_ = 0;
@@ -36081,7 +36086,7 @@ class cuda_backend final : public backend {
         uint64_t rhelper_seq = 0;
         bool cpu_early = false;
         bool prefill_early = false;
-        if (l.ffn == ffn_kind::moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+        if (l.ffn == ffn_kind::moe && (E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
             uint16_t * bf16_0 = nullptr;
             uint16_t * bf16_1 = nullptr;
 #if defined(MAYA_USE_HIP)
@@ -36170,7 +36175,7 @@ class cuda_backend final : public backend {
                                     && devs_[(size_t) l.di].sdma_slots == 0
 #endif
                                    )));
-            if (!cap_streams && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+            if (!cap_streams && (E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
                 uint16_t * bf16_out = nullptr;
 #if defined(MAYA_USE_HIP)
                 if (ffn_bf16 && w.has_wmma && T > 8 && (E_ % 32) == 0 && w.x16 != nullptr) {
@@ -38361,7 +38366,7 @@ class cuda_backend final : public backend {
                 LayerGpu & l = layers_tp_[il][(size_t) di];
                 Workspace & w = d.ws;
                 cudaSetDevice(d.runtime);
-                if (is_moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                if (is_moe && (E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
                     wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), d.stream>>>(
                         w.streams, l.hc_attn_read, l.attn_norm, w.x,
                         l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, (int) E_, (int) S_, rms_eps_,
@@ -40117,7 +40122,7 @@ class cuda_backend final : public backend {
                                 const uint32_t m_idx = (uint32_t) ent.cpu_moe_layers.size();
                                 ent.cpu_moe_layers.push_back(il);
                                 LayerGpu & nl = layers_[il];
-                                if ((E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                                if ((E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
                                     wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), cur_st>>>(
                                         cw.streams, nl.hc_attn_read, nl.attn_norm, cw.x,
                                         nl.hc_moe_read, nl.ffn_pre_exp_norm, cw.shortcut, (int) E_, (int) S_, rms_eps_, nullptr, nullptr);
@@ -40133,7 +40138,7 @@ class cuda_backend final : public backend {
                                 }
                                 if (nl.mixer == mixer_kind::gdp) { run_gdp(nl, st, cw, T, save_vw, cur_st); }
                                 else { run_sparse(nl, st, cw, pos0, T, cur_st, use_sel != 0, /*use_d_pos0=*/true); }
-                                if ((E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                                if ((E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
                                     wide_write_read_rmsnorm_kernel<<<T, 256, (size_t) E_ * sizeof(float), cur_st>>>(
                                         cw.streams, cw.mixer, nl.hc_attn_ret, nl.hc_attn_write,
                                         nl.hc_ffn_read, nl.ffn_norm, cw.ffn_in, (int) E_, (int) S_, rms_eps_, nullptr);
@@ -40299,7 +40304,7 @@ class cuda_backend final : public backend {
                         }
                         if (ends_with_pre) {
                             LayerGpu & nl = layers_[j_end];
-                            if ((E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                            if ((E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
                                 wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), cur_st>>>(
                                     cw.streams, nl.hc_attn_read, nl.attn_norm, cw.x,
                                     nl.hc_moe_read, nl.ffn_pre_exp_norm, cw.shortcut, (int) E_, (int) S_, rms_eps_, nullptr, nullptr);
@@ -40311,7 +40316,7 @@ class cuda_backend final : public backend {
                             dispatch_cpu_moe_early(nl, cw, T, cur_st, /*graph_seq=*/graph_seq_mode);
                             if (nl.mixer == mixer_kind::gdp) { run_gdp(nl, st, cw, T, save_vw, cur_st); }
                             else { run_sparse(nl, st, cw, pos0, T, cur_st, use_sel != 0, /*use_d_pos0=*/true); }
-                            if ((E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                            if ((E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
                                 wide_write_read_rmsnorm_kernel<<<T, 256, (size_t) E_ * sizeof(float), cur_st>>>(
                                     cw.streams, cw.mixer, nl.hc_attn_ret, nl.hc_attn_write,
                                     nl.hc_ffn_read, nl.ffn_norm, cw.ffn_in, (int) E_, (int) S_, rms_eps_, nullptr);
