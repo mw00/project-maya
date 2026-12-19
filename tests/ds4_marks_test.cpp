@@ -301,6 +301,19 @@ int main() {
         assert(cheap.add(10000.0, 20000, 450.0, 512) && cheap.add(10000.0, 20000, 460.0, 512));
         assert(cheap.measured() && !cheap.costly());
     }
+    {   // last_window_enabled (#1743 follow-up): explicit 0/1 wins; else --repeatable or MAYA_DS4_LANE_PARITY=1
+        using maya::ds4::last_window_enabled;
+        assert(!last_window_enabled(nullptr, false, nullptr));
+        assert(!last_window_enabled("", false, ""));
+        assert(!last_window_enabled("0", false, nullptr));
+        assert(!last_window_enabled("0", true, "1"));
+        assert(last_window_enabled("1", false, nullptr));
+        assert(last_window_enabled("1", false, "0"));
+        assert(last_window_enabled(nullptr, true, nullptr));
+        assert(last_window_enabled("", true, "0"));
+        assert(last_window_enabled(nullptr, false, "1"));
+        assert(!last_window_enabled(nullptr, false, "0"));
+    }
     std::printf("ds4_marks_test: ok\n");
     return 0;
 }

@@ -20059,7 +20059,7 @@ struct Model::Impl {
     // 32 GB card's experts).  Not where every expert of its layers fits in VRAM (no CPU lane), nor where the times file
     // says this GPU's split never streams (its start costs no VRAM then).
     bool lane_alloc(std::string& err) {
-        if (!pk.gguf || lane_env_off() || !moe_token_path || sync_decode) return true;
+        if (!pk.gguf || lane_env_off() || o.repeatable || !moe_token_path || sync_decode) return true;
         ln_file = lane_file();
         if (const char* v = std::getenv("DS4_STREAM_FORCE")) ln_force = v;
         ln_zc_all = std::getenv("DS4_STREAM_ZC_ALL") != nullptr && std::atoi(std::getenv("DS4_STREAM_ZC_ALL")) != 0;

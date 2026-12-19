@@ -42,6 +42,8 @@ struct Options {
     // (--profile-out) where save_profile() also writes what this run routed alone: the counts read at the load taken off
     std::string profile_out;
     bool expert_cache = true;         // experts move between VRAM and the CPU lane as they are used
+    bool repeatable = false;          // (--repeatable) deterministic parity: last-token decode window, pinned experts,
+                                      // no PCIe lane split, read-only expert profile
     // the CPU lane's experts read in place from the model's files, the page cache keeping what fits, instead of
     // copied into RAM: 1 on, 0 off, -1 (auto) where the RAM this process can get does not hold them
     int mmap_experts = -1;
