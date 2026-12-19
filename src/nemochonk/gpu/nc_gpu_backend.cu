@@ -16939,6 +16939,9 @@ struct DevCtx {
     cudaStream_t copy_d2h_stream = nullptr;
     cudaStream_t copy_h2d_stream = nullptr;
     cudaEvent_t  ev_pack = nullptr;
+    cudaEvent_t  ev_ids = nullptr;
+    cudaEvent_t  ev_vram_meta = nullptr;
+    cudaEvent_t  ev_moe_start = nullptr;
     cudaEvent_t  ev_d2h[4] = {nullptr, nullptr, nullptr, nullptr};
     cudaEvent_t  ev_h2d_done = nullptr;
     cudaEvent_t  ev_h2d_done1 = nullptr;
@@ -17434,6 +17437,9 @@ class cuda_backend final : public backend {
             NCCK(cudaStreamCreateWithFlags(&devs_[i].copy_d2h_stream, cudaStreamNonBlocking));
             NCCK(cudaStreamCreateWithFlags(&devs_[i].copy_h2d_stream, cudaStreamNonBlocking));
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_pack, cudaEventDisableTiming));
+            NCCK(cudaEventCreateWithFlags(&devs_[i].ev_ids, cudaEventDisableTiming));
+            NCCK(cudaEventCreateWithFlags(&devs_[i].ev_vram_meta, cudaEventDisableTiming));
+            NCCK(cudaEventCreateWithFlags(&devs_[i].ev_moe_start, cudaEventDisableTiming));
             for (int e = 0; e < 4; ++e) {
                 NCCK(cudaEventCreateWithFlags(&devs_[i].ev_d2h[e], cudaEventDisableTiming));
             }
@@ -20866,10 +20872,12 @@ class cuda_backend final : public backend {
                 w.router_wts  = w.take((size_t) batch_max_ * std::max<uint32_t>(1, k_));
                 w.router_ids  = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
             } else if (cpu_moe_) {
-                // Keep latent/router_wts/router_ids persistent across Mixer so prefill_early overlaps D2H & avoids restore
-                w.latent      = w.take((size_t) batch_max_ * L_);
-                w.router_wts  = w.take((size_t) batch_max_ * std::max<uint32_t>(1, k_));
-                w.router_ids  = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
+                // Keep latent/router_wts/router_ids/moe_sorted_pairs persistent across Mixer so prefill_early
+                // overlaps D2H and H2D metadata/staging copies on copy_h2d_stream without aliasing Mixer scratch.
+                w.latent           = w.take((size_t) batch_max_ * L_);
+                w.router_wts       = w.take((size_t) batch_max_ * std::max<uint32_t>(1, k_));
+                w.router_ids       = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
+                w.moe_sorted_pairs = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
             } else {
                 w.latent      = scratch + o_latent;
                 w.router_wts  = scratch + o_rwts;
@@ -22441,6 +22449,9 @@ class cuda_backend final : public backend {
             if (d.copy_d2h_stream) { cudaStreamDestroy(d.copy_d2h_stream); d.copy_d2h_stream = nullptr; }
             if (d.copy_h2d_stream) { cudaStreamDestroy(d.copy_h2d_stream); d.copy_h2d_stream = nullptr; }
             if (d.ev_pack) { cudaEventDestroy(d.ev_pack); d.ev_pack = nullptr; }
+            if (d.ev_ids) { cudaEventDestroy(d.ev_ids); d.ev_ids = nullptr; }
+            if (d.ev_vram_meta) { cudaEventDestroy(d.ev_vram_meta); d.ev_vram_meta = nullptr; }
+            if (d.ev_moe_start) { cudaEventDestroy(d.ev_moe_start); d.ev_moe_start = nullptr; }
             for (int e = 0; e < 4; ++e) {
                 if (d.ev_d2h[e]) { cudaEventDestroy(d.ev_d2h[e]); d.ev_d2h[e] = nullptr; }
             }
@@ -27141,6 +27152,9 @@ class cuda_backend final : public backend {
                              cudaMemcpyDeviceToHost, d2h_st));
         NCCK(cudaMemcpyAsync(h_moe_wts_, w.router_wts, (size_t) n_pairs * sizeof(float),
                              cudaMemcpyDeviceToHost, d2h_st));
+        if (d.ev_ids) {
+            NCCK(cudaEventRecord(d.ev_ids, d2h_st));
+        }
         NCCK(cudaMemcpyAsync(h_moe_lat_, w.latent, (size_t) T * (size_t) L_ * sizeof(float),
                              cudaMemcpyDeviceToHost, d2h_st));
         NCCK(cudaEventRecord(d.ev_pack, d2h_st));
@@ -28065,9 +28079,12 @@ class cuda_backend final : public backend {
             // 2. Overlap: immediately enqueue shared expert on GPU while D2H finishes and CPU prepares buckets
             launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
 #if !defined(MAYA_USE_SYCL)
+            const bool split_ids_sync = (prefill_early && d.ev_ids != nullptr);
             if (prefill_early) { (void) cudaStreamQuery(st); }
-#endif
+            NCCK(cudaEventSynchronize(split_ids_sync ? d.ev_ids : d.ev_pack));
+#else
             NCCK(cudaEventSynchronize(d.ev_pack));
+#endif
 
             // 3. Bucket pairs into GPU-side (tier 0 VRAM + tier 2 staged SSD) vs CPU-side (tier 1 RAM) (zero heap allocs)
             if (moe_g_cnt_.size() < (size_t) n_exp_) {
@@ -28187,6 +28204,35 @@ class cuda_backend final : public backend {
             if (picked_u < n_exp_) { flow_skipped_exps_ += (uint64_t) (n_exp_ - picked_u); }
 
             // 4. Prepare GPU buf_a + VRAM/SSD experts (and stage sorted pairs if GPU prefill staging is active)
+#if !defined(MAYA_USE_SYCL)
+            if (d.ev_moe_start && (n_gpu_u > 0 || n_stage_u > 0) && n_cpu_u > 0) {
+                // Mixer + Shared Expert are done on st before this point, so w.routed_norm is free for async H2D.
+                NCCK(cudaEventRecord(d.ev_moe_start, st));
+            }
+            // Submit small MoE index/pair metadata on copy_h2d_stream (not st!) so it never head-of-line blocks
+            // the GPU SDMA H2D queue behind Mixer + VRAM WMMA while Bank 0..N staging transfers run concurrently.
+            const bool async_meta_h2d = (cpu_moe_ && d.copy_h2d_stream != nullptr && d.ev_vram_meta != nullptr &&
+                                         (n_stage_u > 0 || prefill_early));
+            if (async_meta_h2d && (n_gpu_u > 0 || n_stage_u > 0)) {
+                if (n_gpu_u > 0) {
+                    NCCK(cudaMemcpyAsync(w.moe_uniq_eids, h_vram_uniq_, (size_t) n_gpu_u * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                    NCCK(cudaMemcpyAsync(w.moe_exp_off, h_vram_off_, (size_t) (n_gpu_u + 1) * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                    NCCK(cudaMemcpyAsync(w.moe_sorted_pairs, h_vram_pairs_, (size_t) g_tot * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                    h_vram_uniq_[n_exp_] = n_gpu_u;
+                    NCCK(cudaMemcpyAsync(w.moe_n_uniq, h_vram_uniq_ + n_exp_, sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                }
+                if (n_stage_u > 0) {
+                    NCCK(cudaMemcpyAsync(w.moe_sorted_pairs + g_tot, h_stage_pairs_, (size_t) s_tot * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                }
+                NCCK(cudaEventRecord(d.ev_vram_meta, d.copy_h2d_stream));
+                NCCK(cudaStreamWaitEvent(st, d.ev_vram_meta, 0));
+            }
+#endif
             if (n_gpu_u > 0 || n_stage_u > 0) {
                 NCCK(cudaMemsetAsync(w.buf_a, 0, (size_t) n_pairs * (size_t) L_ * sizeof(float), st));
             }
@@ -28208,14 +28254,20 @@ class cuda_backend final : public backend {
             }
 #endif
             if (n_gpu_u > 0) {
-                NCCK(cudaMemcpyAsync(w.moe_uniq_eids, h_vram_uniq_, (size_t) n_gpu_u * sizeof(int32_t),
-                                     cudaMemcpyHostToDevice, st));
-                NCCK(cudaMemcpyAsync(w.moe_exp_off, h_vram_off_, (size_t) (n_gpu_u + 1) * sizeof(int32_t),
-                                     cudaMemcpyHostToDevice, st));
-                NCCK(cudaMemcpyAsync(w.moe_sorted_pairs, h_vram_pairs_, (size_t) g_tot * sizeof(int32_t),
-                                     cudaMemcpyHostToDevice, st));
-                h_vram_uniq_[n_exp_] = n_gpu_u;
-                NCCK(cudaMemcpyAsync(w.moe_n_uniq, h_vram_uniq_ + n_exp_, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+#if !defined(MAYA_USE_SYCL)
+                if (!async_meta_h2d) {
+#endif
+                    NCCK(cudaMemcpyAsync(w.moe_uniq_eids, h_vram_uniq_, (size_t) n_gpu_u * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, st));
+                    NCCK(cudaMemcpyAsync(w.moe_exp_off, h_vram_off_, (size_t) (n_gpu_u + 1) * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, st));
+                    NCCK(cudaMemcpyAsync(w.moe_sorted_pairs, h_vram_pairs_, (size_t) g_tot * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, st));
+                    h_vram_uniq_[n_exp_] = n_gpu_u;
+                    NCCK(cudaMemcpyAsync(w.moe_n_uniq, h_vram_uniq_ + n_exp_, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+#if !defined(MAYA_USE_SYCL)
+                }
+#endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 const bool g_any_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
                 if (w.has_wmma && T >= 32 && (!g_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0))) {
@@ -28342,7 +28394,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaGetLastError());
             }
 #if !defined(MAYA_USE_SYCL)
-            if (n_stage_u > 0) {
+            if (n_stage_u > 0 && !async_meta_h2d) {
                 NCCK(cudaMemcpyAsync(w.moe_sorted_pairs + g_tot, h_stage_pairs_, (size_t) s_tot * sizeof(int32_t),
                                      cudaMemcpyHostToDevice, st));
             }
@@ -28486,15 +28538,11 @@ class cuda_backend final : public backend {
             if (n_stage_u > 0) {
                 stage_enqueue_batch(0, /*parallel_copy=*/true);
             }
-            const int last_stage_bank = (n_stage_u > 0)
-                ? (((n_stage_u - 1) / DevCtx::kStageBatch) % n_banks)
-                : 0;
             auto run_stage_feeder = [&](int start_b) {
                 cudaSetDevice(d.runtime);
                 for (int b = start_b; b < n_stage_u; b += DevCtx::kStageBatch) {
                     stage_enqueue_batch(b, /*parallel_copy=*/(n_cpu_u == 0));
                 }
-                NCCK(cudaEventSynchronize(d.ev_stage_done[last_stage_bank]));
             };
 
             std::thread stage_th;
@@ -28504,6 +28552,9 @@ class cuda_backend final : public backend {
                     try { run_stage_feeder(DevCtx::kStageBatch); }
                     catch (...) { stage_err = std::current_exception(); }
                 });
+            }
+            if (split_ids_sync) {
+                NCCK(cudaEventSynchronize(d.ev_pack));
             }
 #endif
             if (n_cpu_u > 0) {
@@ -28542,19 +28593,38 @@ class cuda_backend final : public backend {
             }
             if (n_cpu_u > 0) {
                 if (n_gpu_u > 0 || n_stage_u > 0) {
-                    NCCK(cudaMemcpyAsync(w.routed_norm, h_moe_routed_, (size_t) T * (size_t) L_ * sizeof(float),
-                                         cudaMemcpyHostToDevice, st));
-                    add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, w.routed_norm, T * (int) L_);
+#if !defined(MAYA_USE_SYCL)
+                    if (d.copy_h2d_stream && d.ev_moe_start) {
+                        NCCK(cudaStreamWaitEvent(d.copy_h2d_stream, d.ev_moe_start, 0));
+                        NCCK(cudaMemcpyAsync(w.routed_norm, h_moe_routed_, (size_t) T * (size_t) L_ * sizeof(float),
+                                             cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                        NCCK(cudaEventRecord(d.ev_h2d_done, d.copy_h2d_stream));
+                        NCCK(cudaStreamWaitEvent(st, d.ev_h2d_done, 0));
+                        add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, w.routed_norm, T * (int) L_);
+                    } else
+#endif
+                    {
+                        NCCK(cudaMemcpyAsync(w.routed_norm, h_moe_routed_, (size_t) T * (size_t) L_ * sizeof(float),
+                                             cudaMemcpyHostToDevice, st));
+                        add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, w.routed_norm, T * (int) L_);
+                        NCCK(cudaEventRecord(d.ev_h2d_done, st));
+                    }
                 } else {
                     NCCK(cudaMemcpyAsync(w.routed, h_moe_routed_, (size_t) T * (size_t) L_ * sizeof(float),
                                          cudaMemcpyHostToDevice, st));
+                    NCCK(cudaEventRecord(d.ev_h2d_done, st));
                 }
                 NCCK(cudaGetLastError());
-                NCCK(cudaEventRecord(d.ev_h2d_done, st));
                 last_moe_di_ = l.di;
             } else if (n_gpu_u == 0 && n_stage_u == 0) {
                 NCCK(cudaMemsetAsync(w.routed, 0, (size_t) T * (size_t) L_ * sizeof(float), st));
             }
+#if !defined(MAYA_USE_SYCL)
+            else if (n_stage_u > 0 && d.copy_h2d_stream) {
+                NCCK(cudaEventRecord(d.ev_h2d_done, d.copy_h2d_stream));
+                last_moe_di_ = l.di;
+            }
+#endif
 
             // 6. Post-routed norm + latent_up + combine with shared expert output already in w.ffn_out
             launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
