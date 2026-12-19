@@ -12729,10 +12729,26 @@ struct Model::Impl {
             }
             for (const auto& x : unseen)
                 if (store->covers(x.first)) list.push_back(x);
+            std::vector<float> heats;
+            if (!prof.empty()) {
+                uint32_t max_p = 0;
+                for (const auto& x : list) {
+                    const size_t idx = (size_t) x.first * g.n_exp + x.second;
+                    if (idx < prof.size() && prof[idx] > max_p) max_p = prof[idx];
+                }
+                if (max_p > 0) {
+                    heats.reserve(list.size());
+                    for (const auto& x : list) {
+                        const size_t idx = (size_t) x.first * g.n_exp + x.second;
+                        const uint32_t cnt = idx < prof.size() ? prof[idx] : 0u;
+                        heats.push_back(4.0f * (float) cnt / (float) max_p);
+                    }
+                }
+            }
             const double t0 = now_ms();
             struct RelPinSen { std::function<void()>& f; ~RelPinSen() { if (f) f(); } } rel_pin_guard{rel_pin_sen};
             if (arm_pin_sen) arm_pin_sen();
-            const size_t n = store->preload(list, 0);
+            const size_t n = store->preload(list, 0, heats.empty() ? nullptr : &heats);
             if (rel_pin_sen) rel_pin_sen();
             std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB, %.1f s) - the profile's hottest "
                                  "CPU-lane experts first (%zu)%s\n",
@@ -18744,8 +18760,8 @@ struct Model::Impl {
                 std::memset(rk, 0, 1024);
                 ahead_for[(size_t) j] = seq + (unsigned) a;
             }
-            for (int t = 0; t < T; ++t)
-                for (int i = 0; i < m; ++i) {
+            for (int i = 0; i < m; ++i)
+                for (int t = 0; t < T; ++t) {
                     const int e = r.ahead[t][(a - 1) * kAhead1 + i];
                     if (e < 0 || e >= n.n_exp || e >= (int) n.slot.size()) continue;
                     fl[e] |= a == 2 ? 4 : (i < n.k_exp ? 3 : 2);

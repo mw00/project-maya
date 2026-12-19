@@ -518,7 +518,7 @@ public:
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (where_[(size_t) layer][(size_t) e] >= 0) return false;
-        const int s = take_slot(cls_of_[(size_t) layer], true);
+        const int s = take_slot(cls_of_[(size_t) layer], true, true);
         if (s < 0) return false;
         fill(s, layer, e, true, 0, false);
         counts_.guesses.fetch_add(1, std::memory_order_relaxed);
@@ -564,7 +564,7 @@ public:
     /// Reads the experts of `list` (layer, expert; hottest first) into free slots - none given up for them - and
     /// returns once they are in: the first ones that fit, `leave` slots left over.  Each later one is put before the
     /// earlier ones in the policy's order, so the coldest is the first to give way.  Returns how many were read.
-    size_t preload(const std::vector<std::pair<int, int>>& list, size_t leave) {
+    size_t preload(const std::vector<std::pair<int, int>>& list, size_t leave, const std::vector<float>* heats = nullptr) {
         std::vector<int> mine;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -576,6 +576,8 @@ public:
                 const int s = take_slot(cls_of_[(size_t) layer], false);
                 if (s < 0) continue;
                 fill(s, layer, e, false, 0, true);
+                if (heats != nullptr && k < heats->size() && (*heats)[k] > heat_[(size_t) layer][(size_t) e])
+                    heat_[(size_t) layer][(size_t) e] = (*heats)[k];
                 mine.push_back(s);
             }
         }
@@ -953,9 +955,9 @@ private:
     }
     // the slot to give up in class k: the oldest unpinned read one (lru), or of those the lowest heat (lfu).
     // -1: none - or a landed read failed on the way and freed its slot (mu_ held)
-    int victim(int k) {
+    int victim(int k, bool for_guess = false) {
         SClass& sc = classes_[(size_t) k];
-        int best = -1;
+        int best = -1, best_g = -1;
         float bh = 0.0f;
         for (int s = sc.head; s >= 0;) {
             Slot& sp = slots_[(size_t) s];
@@ -966,6 +968,7 @@ private:
             }
             if (sp.state == kReady && sp.pin == 0) {
                 if (cfg_.policy == kLru) return s;
+                if (for_guess && sp.guess && best_g < 0) best_g = s;
                 const float h = heat_[(size_t) sp.layer][(size_t) sp.e];
                 if (best < 0 || h < bh) {
                     best = s;
@@ -974,15 +977,19 @@ private:
             }
             s = nx;
         }
+        if (for_guess) {
+            if (best_g >= 0) return best_g;   // recycle an unasked guess before touching a warm slot
+            if (best >= 0 && bh >= 1.0f) return -1;   // protect actively warm LFU slots from speculative guesses
+        }
         return best;
     }
     // a slot for a new expert of class k: a free one, a new chunk's, or (evict) one given up (mu_ held); -1: none
-    int take_slot(int k, bool evict) {
+    int take_slot(int k, bool evict, bool for_guess = false) {
         if (k < 0 || (size_t) k >= classes_.size()) return -1;
         SClass& sc = classes_[(size_t) k];
         if (sc.free.empty()) grow(k);
         if (sc.free.empty() && evict) {
-            const int v = victim(k);
+            const int v = victim(k, for_guess);
             if (v >= 0) {
                 if (slots_[(size_t) v].guess) counts_.guess_wasted.fetch_add(1, std::memory_order_relaxed);
                 counts_.evicted.fetch_add(1, std::memory_order_relaxed);
