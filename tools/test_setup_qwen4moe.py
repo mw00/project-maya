@@ -1145,6 +1145,22 @@ class Config(TempDir):
         self.assertEqual(cfg["installer"]["engram"], "Q8_0")
         self.assertEqual(Q4S.model_files(cfg)[1:], [files["table"], files["mtp"], files["mmproj"]])
 
+    def test_regenerate_custom_cache(self):
+        path, cfg = self.write(args(), build="")
+        profile = ["-k", "kvarn6", "--v", "kvarn4", "--kv-tail-tokens", "256", "--kv-kvarn-iters", "8",
+                   "--kv-streaming", "on", "--kv-resident", "4096", "--kv-prefetch", "off",
+                   "--kv-host-dma", "off", "--kv-host-register", "off"]
+        i = cfg["args"].index("--kv")
+        cfg["args"][i:i + 2] = profile
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertEqual(Q4S.kv_in_args(["--kv", "kvarn5"]), Q4S.DEFAULT_KV)
+        _, kept = self.write(args(), ctx=65536, build="")
+        self.assertEqual(kept["args"][i:i + len(profile)], profile)
+        self.assertNotIn("--kv", kept["args"])
+        _, reset = self.write(args(qwen4moe_kv="f16"), build="")
+        self.assertEqual(reset["args"][i:i + 2], ["--kv", "f16"])
+        self.assertFalse(Q4S.custom_kv_args(reset["args"]))
+
     def test_a_setup_again_keeps_the_users_choices(self):
         path, c1 = self.write(args(port=8099))
         c1["args"] += ["--cpu-threads", "12"]

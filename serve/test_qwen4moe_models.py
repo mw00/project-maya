@@ -222,6 +222,29 @@ class Writing(Base):
         self.assertEqual(M.apply(cfg, {})["args"], cfg["args"])
         self.assertEqual(M.apply(cfg, M.shown_settings(cfg))["args"], cfg["args"])
 
+    def test_custom_cache_survives_unrelated_settings(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models)
+        a = cfg["args"]
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"kv": "custom"})
+        for fmt in ("f32", "q4_0", "k8v4", *(f"kvarn{i}" for i in range(2, 9))):
+            a[a.index("--kv") + 1] = fmt
+            self.assertEqual(M.shown_settings(cfg)["kv"], "custom")
+            self.assertEqual(M.apply(cfg, {})["args"], a)
+        a[a.index("--kv") + 1] = "kvarn6"
+        a += ["-v", "kvarn4", "--kv-tail", "128"]
+        shown = M.shown_settings(cfg)
+        self.assertEqual(shown["kv"], "custom")
+        self.assertIn("custom", M.choices(cfg)["kv"])
+        self.assertEqual(M.apply(cfg, shown)["args"], a)
+        self.assertEqual(M.apply(cfg, {"context": 65536})["args"], M.set_flag(a, "--max-context", 65536))
+        reset = M.apply(cfg, {"kv": "q8"})["args"]
+        self.assertEqual(reset.count("--kv"), 1)
+        self.assertEqual(M.flag(reset, "--kv"), "q8")
+        self.assertNotIn("-v", reset)
+        self.assertNotIn("--kv-tail", reset)
+
     def test_only_the_engines_own_flags(self):
         quant_files(self.model)
         _, cfg = setup_config(self.root, self.models, gpus=(0, 1))
