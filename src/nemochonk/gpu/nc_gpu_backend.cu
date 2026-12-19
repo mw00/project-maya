@@ -27857,16 +27857,36 @@ class cuda_backend final : public backend {
                 if (l.exp_loc[(size_t) eid] == 0) {
                     ++mixed_hits_;
                 }
-                if (rs_on_) {
+                {
                     const uint8_t loc = l.exp_loc[(size_t) eid];
                     const uint8_t tr = (size_t) eid < l.exp_tier.size() ? l.exp_tier[(size_t) eid] : (uint8_t) 2;
-                    ++rs_ids_[loc == 0 ? 0 : loc == 1 ? 1 : tr == 1 ? 2 : 3];
+                    const int w = loc == 0 ? 0 : loc == 1 ? 1 : tr == 1 ? 2 : 3;
+                    ++ts_ids_[w];
+                    if (rs_on_) { ++rs_ids_[w]; }
                 }
             }
         };
         for (auto & l : layers_) { tally_layer(l); }
         if (mtp_) { tally_layer(mtp_layer_); }
 
+        ts_rows_ += (uint64_t) std::max(0, T);
+        if (force_boundary && ts_on_) {   // MAYA_NC_TIER_STATS=1: where a request's routed ids were, one line
+            const uint64_t ids = ts_ids_[0] + ts_ids_[1] + ts_ids_[2] + ts_ids_[3];
+            if (ids > 0) {
+                const double idn = (double) ids;
+                std::fprintf(stderr, "maya-nemochonk: tier stats: %llu rows, routed ids %llu: lead %.1f %% helper %.1f %% "
+                             "ram %.1f %% ssd %.1f %%; ssd ring lookups %llu / misses %llu\n",
+                             (unsigned long long) ts_rows_, (unsigned long long) ids,
+                             100.0 * (double) ts_ids_[0] / idn, 100.0 * (double) ts_ids_[1] / idn,
+                             100.0 * (double) ts_ids_[2] / idn, 100.0 * (double) ts_ids_[3] / idn,
+                             (unsigned long long) (ssd_lookups_ - ts_ssd0_),
+                             (unsigned long long) ((ssd_lookups_ - ts_ssd0_) - (ssd_hits_ - ts_hit0_)));
+            }
+            for (auto & v : ts_ids_) { v = 0; }
+            ts_rows_ = 0;
+            ts_ssd0_ = ssd_lookups_;
+            ts_hit0_ = ssd_hits_;
+        }
         rebalance_tokens_ += (uint64_t) std::max(0, T);
         if (rebalance_every_ == 0) { return; }
         const uint64_t thresh = force_boundary ? std::min<uint64_t>(64, rebalance_every_) : rebalance_every_;
@@ -28335,6 +28355,9 @@ class cuda_backend final : public backend {
     std::vector<uint64_t> exp_counts_;
     std::string profile_out_path_;
     uint64_t ssd_lookups_ = 0, ssd_hits_ = 0;
+    // MAYA_NC_TIER_STATS=1: a line a request (lead + helper layout) - where its routed ids were, the NVMe ring's misses
+    bool     ts_on_ = [] { const char * v = std::getenv("MAYA_NC_TIER_STATS"); return v != nullptr && std::atoi(v) != 0; }();
+    uint64_t ts_ids_[4] = {}, ts_rows_ = 0, ts_ssd0_ = 0, ts_hit0_ = 0;
     uint64_t flow_moe_calls_ = 0, flow_vram_exps_ = 0, flow_cpu_exps_ = 0, flow_staged_exps_ = 0, flow_skipped_exps_ = 0;
     std::vector<int> layer_dev_;
     std::vector<int32_t> live_;
