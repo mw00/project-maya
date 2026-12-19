@@ -51,6 +51,23 @@ void exl3_gpu_launch_moe_down_grouped(uint32_t type, const uint8_t * W, const ui
                                       const int32_t * sorted_pairs, const int32_t * d_n_uniq, const float * wts,
                                       const float * x, float * slot_out, void * stream);
 
+// The down matrix of a few rows (T <= 8), split: a pick's down matrix is only n_out / 128 blocks, each streaming all
+// n_in inputs - too few blocks in flight to fill a card.  Each block's inputs go in ns slices (one block a slice) into
+// partial slot rows, part: [T * k][ns][n_out] F32 scratch, which a second kernel adds into slot_out in a fixed order.
+// The same values as the launchers above up to the order of the additions.
+// exl3_gpu_down_split: the slices to use for `want` (0: not split - fewer than 2 fit, or part_floats is too small).
+int exl3_gpu_down_split(int n_in, int n_out, int k, int T, int want, size_t part_floats);
+void exl3_gpu_launch_moe_down_split(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                    uint64_t expert_stride, int n_in, int n_out, const int32_t * ids,
+                                    const float * wts, int k, int T, const float * x, float * slot_out, float * part,
+                                    int ns, void * stream);
+void exl3_gpu_launch_moe_down_grouped_split(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                            uint64_t expert_stride, int n_in, int n_out, int k, int T, int max_u,
+                                            const int32_t * uniq_eids, const int32_t * exp_off,
+                                            const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                            const int32_t * ids, const float * wts, const float * x, float * slot_out,
+                                            float * part, int ns, void * stream);
+
 #else
 
 inline bool exl3_gpu_expert_supported(uint32_t, int64_t, int64_t) { return false; }

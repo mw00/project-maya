@@ -137,6 +137,8 @@ struct KNc {
     size_t svh, suh;                  // byte offsets in a blob (the trellis is at 0)
     int k, n_in, n_out;
     const int32_t *uniq, *off, *pairs, *n_uniq;   // (grouped) moe_group_kernel's CSR
+    float* part;                      // (split down) [pairs][ns][n_out]: the slices' partial slot rows
+    int ns;                           // (split down) slices of a block's inputs
 };
 
 __device__ __forceinline__ const uint8_t* nc_blob(const KNc& a, int32_t eid) {
@@ -254,6 +256,73 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_grp_kernel(const KNc a) {
     }
 }
 
+// ---------------------------------------------------------------- the down matrix of a few rows, split
+// A pick's down matrix is n_out / 128 blocks, each streaming all of its n_in inputs: a round of a few rows launches
+// too few blocks to fill a card (NemoChonk Flash: 1536 outputs = 12 blocks a pick, 7168 inputs each).  Split: a
+// block's inputs in ns slices, one block a slice, each with the epilogue (it is linear) into a partial slot row;
+// nc_fold_kernel then adds a pair's ns partial rows in a fixed order.
+
+// grid (n_out / 128 * ns, k, T)
+template <int K2, int cb, bool NT = false>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_split_kernel(const KNc a) {
+    __shared__ __align__(16) BlockSmem<K2, 1> sm;
+    const int g = blockIdx.x / a.ns, sp = blockIdx.x % a.ns, slot = blockIdx.y, t = blockIdx.z;
+    const size_t pair = (size_t) t * a.k + slot;
+    const uint8_t* blob = nc_blob(a, a.ids[pair]);
+    if (blob == nullptr) return;
+    const int warp = threadIdx.x >> 5;
+    const int nq = a.n_in / kCols;
+    const int k0 = (int) ((long long) sp * nq / a.ns) * kCols, k1 = (int) ((long long) (sp + 1) * nq / a.ns) * kCols;
+    Xin x;
+    x.f = a.x + pair * a.n_in;
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1, NT>((const uint32_t*) blob, a.n_out / 16, g * 8, k0, k1, x,
+                                                         (const uint16_t*) (blob + a.suh), 1, sm);
+    if (warp == 0)
+        epilogue(sm.out, (const uint16_t*) (blob + a.svh) + g * kCols, a.wts[pair], nullptr,
+                 a.part + (pair * a.ns + sp) * a.n_out + g * kCols);
+}
+
+// grid (n_out / 128 * ns, experts at most)
+template <int K2, int cb, int Tok, bool NT = false>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_grp_split_kernel(const KNc a) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    const int g = blockIdx.x / a.ns, sp = blockIdx.x % a.ns, u = blockIdx.y;
+    if (u >= *a.n_uniq) return;
+    const uint8_t* blob = nc_blob(a, a.uniq[u]);
+    if (blob == nullptr) return;
+    const int warp = threadIdx.x >> 5;
+    const int nq = a.n_in / kCols;
+    const int k0 = (int) ((long long) sp * nq / a.ns) * kCols, k1 = (int) ((long long) (sp + 1) * nq / a.ns) * kCols;
+    const int m0 = a.off[u], m1 = a.off[u + 1];
+    for (int mm = m0; mm < m1; mm += Tok) {
+        const int nc = (m1 - mm) < Tok ? (m1 - mm) : Tok;
+        Xin x;
+        int pr = 0;
+        if (warp < nc) {
+            pr = a.pairs[mm + warp];
+            x.f = a.x + (size_t) pr * a.n_in;
+        }
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, NT>((const uint32_t*) blob, a.n_out / 16, g * 8, k0, k1, x,
+                                                               (const uint16_t*) (blob + a.suh), nc, sm);
+        if (warp < nc)
+            epilogue(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh) + g * kCols, a.wts[pr], nullptr,
+                     a.part + ((size_t) pr * a.ns + sp) * a.n_out + g * kCols);
+        __syncthreads();
+    }
+}
+
+// grid (ceil(n_out / 256), pairs): a present pair's slot row = its ns partial rows, added in order
+__global__ void nc_fold_kernel(const KNc a) {
+    const size_t pair = blockIdx.y;
+    if (nc_blob(a, a.ids[pair]) == nullptr) return;
+    const int c = (int) (blockIdx.x * 256u + threadIdx.x);
+    if (c >= a.n_out) return;
+    const float* p = a.part + pair * a.ns * a.n_out + c;
+    float v = p[0];
+    for (int s = 1; s < a.ns; ++s) v = __fadd_rn(v, p[(size_t) s * a.n_out]);
+    a.y[pair * a.n_out + c] = v;
+}
+
 // ---------------------------------------------------------------- dispatch (the shared file's, mul1 only)
 // F<K2, 2>::run for K 1..8 (K2 = 2 K) and the half-integer K 1.5 / 2.5 / 3.5 (K2 3, 5, 7); false: nothing launched
 template <template <int, int> class F, typename... A>
@@ -331,6 +400,28 @@ template <int K2, int cb> struct RunDownGrp {
         if (T <= 2) nc_down_grp_kernel<K2, cb, 2><<<grid, kThreads, 0, s>>>(a);
         else if (T <= 4) nc_down_grp_kernel<K2, cb, 4><<<grid, kThreads, 0, s>>>(a);
         else nc_down_grp_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+
+template <int K2, int cb> struct RunDownSplit {
+    static void run(const KNc& a, int T, cudaStream_t s) {
+        const dim3 grid((unsigned) (a.n_out / kCols * a.ns), (unsigned) a.k, (unsigned) T);
+        if (nc_exl3_nt()) nc_down_split_kernel<K2, cb, true><<<grid, kThreads, 0, s>>>(a);
+        else nc_down_split_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+template <int K2, int cb> struct RunDownGrpSplit {
+    static void run(const KNc& a, int T, int max_u, cudaStream_t s) {
+        const dim3 grid((unsigned) (a.n_out / kCols * a.ns), (unsigned) max_u);
+        if (T <= kTok && nc_exl3_nt()) {
+            if (T <= 2) nc_down_grp_split_kernel<K2, cb, 2, true><<<grid, kThreads, 0, s>>>(a);
+            else if (T <= 4) nc_down_grp_split_kernel<K2, cb, 4, true><<<grid, kThreads, 0, s>>>(a);
+            else nc_down_grp_split_kernel<K2, cb, kTok, true><<<grid, kThreads, 0, s>>>(a);
+            return;
+        }
+        if (T <= 2) nc_down_grp_split_kernel<K2, cb, 2><<<grid, kThreads, 0, s>>>(a);
+        else if (T <= 4) nc_down_grp_split_kernel<K2, cb, 4><<<grid, kThreads, 0, s>>>(a);
+        else nc_down_grp_split_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
     }
 };
 
@@ -417,6 +508,57 @@ void exl3_gpu_launch_moe_down_grouped(uint32_t type, const uint8_t* W, const uin
     a.x = x;
     a.y = slot_out;
     dispatch<RunDownGrp>(nc_exl3_k2(type), a, T, max_u, reinterpret_cast<cudaStream_t>(stream));
+    NC_EXL3_CK(cudaGetLastError());
+}
+
+int exl3_gpu_down_split(int n_in, int n_out, int k, int T, int want, size_t part_floats) {
+    if (want < 2 || T <= 0 || k <= 0) { return 0; }
+    const int ns = std::min(want, n_in / kCols);
+    if (ns < 2 || (size_t) ns * (size_t) T * (size_t) k * (size_t) n_out > part_floats) { return 0; }
+    return ns;
+}
+
+static void nc_fold(const KNc& a, int T, cudaStream_t s) {
+    const dim3 grid((unsigned) ((a.n_out + 255) / 256), (unsigned) (T * a.k));
+    nc_fold_kernel<<<grid, 256, 0, s>>>(a);
+}
+
+void exl3_gpu_launch_moe_down_split(uint32_t type, const uint8_t* W, const uint8_t* const* table,
+                                    uint64_t expert_stride, int n_in, int n_out, const int32_t* ids, const float* wts,
+                                    int k, int T, const float* x, float* slot_out, float* part, int ns, void* stream) {
+    if (T <= 0 || k <= 0) { return; }
+    KNc a = knc(type, W, table, expert_stride, n_in, n_out, k);
+    a.ids = ids;
+    a.wts = wts;
+    a.x = x;
+    a.y = slot_out;
+    a.part = part;
+    a.ns = ns;
+    dispatch<RunDownSplit>(nc_exl3_k2(type), a, T, reinterpret_cast<cudaStream_t>(stream));
+    nc_fold(a, T, reinterpret_cast<cudaStream_t>(stream));
+    NC_EXL3_CK(cudaGetLastError());
+}
+
+void exl3_gpu_launch_moe_down_grouped_split(uint32_t type, const uint8_t* W, const uint8_t* const* table,
+                                            uint64_t expert_stride, int n_in, int n_out, int k, int T, int max_u,
+                                            const int32_t* uniq_eids, const int32_t* exp_off,
+                                            const int32_t* sorted_pairs, const int32_t* d_n_uniq, const int32_t* ids,
+                                            const float* wts, const float* x, float* slot_out, float* part, int ns,
+                                            void* stream) {
+    if (T <= 0 || k <= 0 || max_u <= 0) { return; }
+    KNc a = knc(type, W, table, expert_stride, n_in, n_out, k);
+    a.uniq = uniq_eids;
+    a.off = exp_off;
+    a.pairs = sorted_pairs;
+    a.n_uniq = d_n_uniq;
+    a.ids = ids;
+    a.wts = wts;
+    a.x = x;
+    a.y = slot_out;
+    a.part = part;
+    a.ns = ns;
+    dispatch<RunDownGrpSplit>(nc_exl3_k2(type), a, T, max_u, reinterpret_cast<cudaStream_t>(stream));
+    nc_fold(a, T, reinterpret_cast<cudaStream_t>(stream));
     NC_EXL3_CK(cudaGetLastError());
 }
 

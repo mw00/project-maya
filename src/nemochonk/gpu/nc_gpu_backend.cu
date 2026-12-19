@@ -30983,6 +30983,21 @@ class cuda_backend final : public backend {
             // the down's slot rows [T k][L]. One pass for every tier a pointer table names; from group_min_t tokens
             // on, an expert's weights are decoded once for up to 8 of the tokens that picked it.
             if (latent_bf16 != nullptr) { throw error("cuda backend: EXL3 routed experts take the F32 latent"); }
+            // MAYA_NC_EXL3_DOWN_SPLIT=n (opt-in; _UMA for the unified-memory GPU): a round of at most 8 rows runs each
+            // down block's inputs in n slices - more blocks in flight (nc_exl3_gpu.h).  The partial rows go behind the
+            // up's output in w.exp_up
+            static const int dn_split_lead = [] { const char * v = std::getenv("MAYA_NC_EXL3_DOWN_SPLIT");
+                                                  return v ? std::atoi(v) : 0; }();
+            static const int dn_split_uma = [] { const char * v = std::getenv("MAYA_NC_EXL3_DOWN_SPLIT_UMA");
+                                                 return v ? std::atoi(v) : 0; }();
+            int dn_ns = 0;
+            float * dn_part = nullptr;
+            if (T <= 8 && T < batch_max_ && (w.integrated ? dn_split_uma : dn_split_lead) >= 2) {
+                const size_t up_fl = (size_t) T * (size_t) k_ * (size_t) Fx_;
+                dn_ns = exl3_gpu_down_split((int) Fx_, (int) L_, (int) k_, T, w.integrated ? dn_split_uma : dn_split_lead,
+                                            (size_t) batch_max_ * (size_t) k_ * (size_t) Fx_ - up_fl);
+                dn_part = w.exp_up + up_fl;
+            }
             if (T >= group_min_t && n_exp_ <= 512) {
                 const int n_pairs = T * (int) k_;
                 const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
@@ -30994,15 +31009,27 @@ class cuda_backend final : public backend {
                                                (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
                                                w.moe_sorted_pairs, w.moe_n_uniq, latent_d, w.exp_up, st);
                 if (rs_lead_split_) { rs_tick(RS_LEAD_UP, st); }
-                exl3_gpu_launch_moe_down_grouped(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
-                                                 (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
-                                                 w.moe_sorted_pairs, w.moe_n_uniq, wts_d, w.exp_up, dn_slot_out, st);
+                if (dn_ns >= 2) {
+                    exl3_gpu_launch_moe_down_grouped_split(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_,
+                                                           (int) L_, (int) k_, T, max_u, w.moe_uniq_eids,
+                                                           w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, ids_d,
+                                                           wts_d, w.exp_up, dn_slot_out, dn_part, dn_ns, st);
+                } else {
+                    exl3_gpu_launch_moe_down_grouped(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                                                     (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
+                                                     w.moe_sorted_pairs, w.moe_n_uniq, wts_d, w.exp_up, dn_slot_out, st);
+                }
             } else {
                 exl3_gpu_launch_moe_up(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
                                        ids_d, (int) k_, T, latent_d, w.exp_up, st);
                 if (rs_lead_split_) { rs_tick(RS_LEAD_UP, st); }
-                exl3_gpu_launch_moe_down(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
-                                         ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, st);
+                if (dn_ns >= 2) {
+                    exl3_gpu_launch_moe_down_split(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                                                   ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, dn_part, dn_ns, st);
+                } else {
+                    exl3_gpu_launch_moe_down(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                                             ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, st);
+                }
             }
             finish_moe_experts(up_tbl, w, ids_d, routed_out_d, T, st, signal_flag, signal_seq, skip_reduce);
             return;
