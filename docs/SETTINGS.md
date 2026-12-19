@@ -3395,14 +3395,16 @@ Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
 
-## NemoChonk Nano: page-locked RAM experts (AMD)
+## NemoChonk Nano: page-locked RAM experts (AMD, opt-in)
 
-On AMD (HIP) the RAM expert arena is page-locked (`cudaHostRegister`) after it is filled, and with one NUMA part the
-prompt's staged experts are copied to the GPU straight from it, with no pass through the pinned staging buffers.
+With `MAYA_NC_PIN_RAM=1` on AMD (HIP), the RAM expert arena is page-locked (`cudaHostRegister`) after it is filled,
+and with one NUMA part the prompt's staged experts are copied to the GPU straight from it, with no pass through the
+pinned staging buffers.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MAYA_NC_PIN_RAM` | `1` | `0`: the arena stays pageable (no registration, staging as before) |
+| `MAYA_NC_PIN_RAM` | `0` | `1`: page-lock the arena |
 | `MAYA_NC_PIN_DIRECT` | `1` | `0`: keep the arena pinned but stage through the staging buffers |
 
-Registering the arena takes a few seconds at load. Answers are unchanged: the same bytes reach the same kernels.
+Registering the arena takes a few seconds at load. Answers are unchanged: the same bytes reach the same kernels. On
+v1.2.30, whose staging copy already runs on the CPU pool, it measured within run-to-run noise, hence opt-in.
