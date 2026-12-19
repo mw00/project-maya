@@ -2344,6 +2344,7 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = next();
         else if (a == "--ids") ids_arg = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
+        else if (a == "--parallel") o.parallel = std::max(1, std::atoi(next().c_str()));   // (PR2) N conversations
         else if (a == "--gpus") o.gpus = parse_list(next());
         else if (a == "--max-context") o.max_ctx = std::atoll(next().c_str());
         else if (a == "--snap-every") o.snap_every = std::max(0, std::atoi(next().c_str()));   // (restore points)
