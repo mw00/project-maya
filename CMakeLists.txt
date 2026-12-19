@@ -501,7 +501,7 @@ if(MAYA_ENABLE_SYCL)
   # (the tests' copies too: their kernels and launches the CUDA way, as the engine's)
   # (a glob of the names: a source tree without its tests gets the engine alone)
   file(GLOB _ds4_sycl_tests RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} tests/ds4_gguf_test.cu tests/exl3_test.cu
-       tests/ds4_route_count_test.cu tests/ds4_multi_attn_test.cu)
+       tests/ds4_route_count_test.cu tests/ds4_multi_attn_test.cu tests/ds4_sycl_sparse_test.cu)
   execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
                           --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_ds4_sycl_tests}
                   RESULT_VARIABLE _ds4_sycl_pass)

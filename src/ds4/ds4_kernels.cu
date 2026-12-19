@@ -6,6 +6,9 @@
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
+#if defined(MAYA_USE_SYCL)
+#include "ds4_sycl_sparse.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -5929,6 +5932,11 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (few && attn_scr_fits(T, sel_stride, scr)) {
         pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
                    scr->cap, scr->rows);
+#if defined(MAYA_USE_SYCL)
+        if (sycl_sparse::enabled() && sycl_sparse::fits(T, heads, d, a, sel_stride, fin))
+            return sycl_sparse::attn(q, win + (size_t) a.win0[0] * d, scr->rows, a.nwin[0], a.nsel[0],
+                                     sink, heads, scale, out, s);
+#endif
 #if !defined(MAYA_USE_HIP)
         if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
             pdl_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
