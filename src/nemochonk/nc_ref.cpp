@@ -2,6 +2,7 @@
 //
 // FP32 CPU reference forward pass of the NemoChonk model over GGUF block formats (Q8_0, MXFP4, F16, F32, ...).
 #include "nc_ref.h"
+#include "nc_exl3.h"
 
 #include "nc_ablate_capture.h"
 #include "nc_quant.h"
@@ -403,6 +404,22 @@ struct ref_engine::impl {
     void matmul(const wmat & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys) {
         if (T <= 0 || w.n_out <= 0) { return; }
         const int64_t n_in = w.n_in, n_out = w.n_out;
+        if (nc_exl3_is(w.type)) {
+            // EXL3 routed experts (nc_exl3.h): the scalar reference, parallel over the 128-blocks of outputs
+            vecf suh((size_t) n_in), svh((size_t) n_out), xh((size_t) (T * n_in));
+            exl3_scales(w.data, w.type, n_in, n_out, suh.data(), svh.data());
+            for (int64_t t = 0; t < T; ++t) { exl3_prep_x(suh.data(), x + t * xs, n_in, xh.data() + t * n_in); }
+            tp.parallel_for(n_out / 128, [&](int64_t b, int64_t e) {
+                vecf scratch((size_t) n_in);
+                for (int64_t ob = b; ob < e; ++ob) {
+                    for (int64_t t = 0; t < T; ++t) {
+                        exl3_block_out(w.data, w.type, n_in, n_out, ob * 128, svh.data(), xh.data() + t * n_in,
+                                       scratch.data(), y + t * ys + ob * 128);
+                    }
+                }
+            });
+            return;
+        }
         tp.parallel_for(n_out, [&](int64_t b, int64_t e) {
             vecf buf;
             if (w.type != T_F32) { buf.resize((size_t) n_in); }

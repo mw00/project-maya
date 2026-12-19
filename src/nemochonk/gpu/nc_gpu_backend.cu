@@ -8,6 +8,8 @@
 #include "nc_cpu_iq_moe.h"
 #include "nc_cpu_moe.h"
 #include "nc_cuda.h"
+#include "nc_exl3.h"
+#include "nc_exl3_gpu.h"
 #include "nc_iq_gpu.h"
 #include "nc_mixed_plan.h"
 #include "nc_model.h"
@@ -19928,6 +19930,19 @@ class cuda_backend final : public backend {
         if (repeatable_) {
             rebalance_every_ = 0;
         }
+        // EXL3 routed experts (nc_exl3.h) run on the device kernels of nc_exl3_gpu.cu from VRAM, a helper's unified
+        // memory, mapped host memory and the SSD ring - whatever a pointer table names. The lanes that know only
+        // MXFP4 / IQ blobs stay off for the model: the CPU lane, tensor-parallel, SDMA staging and the tensor-core
+        // expert paths with their BF16 activations.
+        for (const auto & lt : m.layers) {
+            if (lt.ffn == ffn_kind::moe && lt.ffn_up_exps && lt.ffn_down_exps &&
+                (nc_exl3_is(lt.ffn_up_exps->type) || nc_exl3_is(lt.ffn_down_exps->type))) {
+                exl3_experts_ = true;
+            }
+        }
+        if (exl3_experts_ && env_flag("MAYA_NC_TP") == 1) {
+            throw error("cuda backend: EXL3 routed experts do not run tensor-parallel (MAYA_NC_TP=1)");
+        }
 
 #if defined(MAYA_USE_HIP) && defined(__linux__)
         hip_linux_prefilter_visible_devices(opt);
@@ -20124,7 +20139,7 @@ class cuda_backend final : public backend {
         std::vector<uint64_t> dev_bw(devs_list.size(), 1);
         const int no_wmma_env = env_flag("MAYA_NC_NO_WMMA");
 #if defined(MAYA_USE_HIP)
-        moe_wmma_enabled_ = (env_flag("MAYA_NC_NO_MOE_WMMA") != 1);
+        moe_wmma_enabled_ = (env_flag("MAYA_NC_NO_MOE_WMMA") != 1) && !exl3_experts_;
         {
             const char * gm = std::getenv("MAYA_NC_BF16_GEMV_MODE");
             if (gm && *gm) { bf16_gemv_mode_ = std::atoi(gm); }
@@ -20851,7 +20866,7 @@ class cuda_backend final : public backend {
                                  (Fx_ == 0 || ((Fx_ % fx_align) == 0 && (Fx_ / fx_align) >= N_dev)) &&
                                  (Fdense_ == 0 || ((Fdense_ % fd_align) == 0 && (Fdense_ / fd_align) >= N_dev)) &&
                                  (hp.n_vocab % (uint32_t) v_align) == 0 && (hp.n_vocab / (uint32_t) v_align) >= (uint32_t) N_dev);
-        if (tp_env != 0 && tp_dims_ok) {
+        if (tp_env != 0 && tp_dims_ok && !exl3_experts_) {
             uint64_t tp_s_gdp = 0, tp_s_sparse = 0, tp_s_dense = 0, tp_s_exp = 0, tp_s_vocab = 0;
             uint64_t tp_replicated_bytes = 0;
             uint32_t trunk_gdp = 0, trunk_sparse = 0;
@@ -21870,7 +21885,8 @@ class cuda_backend final : public backend {
                             const uint32_t n_rem = (uint32_t) rem_ord.size();
                             uint32_t try_ram = std::min(n_rem, std::min(ram_quota, (uint32_t) (ram_rem / pair_bytes)));
                             const bool layer_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
-                            const bool cpu_dim_ok = cpu_moe_dims_supported(L_, Fx_, layer_iq);
+                            const bool cpu_dim_ok = !nc_exl3_is(l.ffn_up_exps.type) && !nc_exl3_is(l.ffn_down_exps.type) &&
+                                                    cpu_moe_dims_supported(L_, Fx_, layer_iq);
                             auto ensure_moe_cpu_pools = [&]() {
                                 if (!moe_cpu_pools_.empty()) { return; }
                                 auto node_cpus = nc::numa_physical_cpus();
@@ -22692,7 +22708,7 @@ class cuda_backend final : public backend {
             }
 #if defined(MAYA_USE_HIP)
             const int sdma_env = env_flag("MAYA_NC_SDMA_STAGE");
-            if (sdma_env != 0 && !tp_ && !mixed_helper_ && opt.rhelper_name.empty() && !use_vram_stage_ &&
+            if (sdma_env != 0 && !tp_ && !mixed_helper_ && opt.rhelper_name.empty() && !use_vram_stage_ && !exl3_experts_ &&
                 devs_.size() == 1 && !devs_[0].integrated && !devs_[0].uma_direct &&
                 max_exp_pair_bytes > 0 && dev_exp_total[0] > vram_exp_rem[0]) {
                 const uint64_t pair_b = max_exp_pair_bytes;
@@ -22744,7 +22760,8 @@ class cuda_backend final : public backend {
             // cudaHostAlloc'd RAM experts. When every MoE layer's RAM experts take the CPU-MoE path (plain
             // _aligned_malloc / posix_memalign, nothing pinned), the cap would only push experts that fit
             // in free RAM onto the SSD tier.
-            bool ram_experts_unpinned = !tp_ && !mixed_helper_ && env_flag("MAYA_NC_CPU_MOE") != 0 && L_ > 0 && Fx_ > 0;
+            bool ram_experts_unpinned = !tp_ && !mixed_helper_ && !exl3_experts_ && env_flag("MAYA_NC_CPU_MOE") != 0 &&
+                                        L_ > 0 && Fx_ > 0;
             for (uint32_t il = 0; ram_experts_unpinned && il <= n_layer_; ++il) {
                 if (il == n_layer_ && !mtp_) { break; }
                 if (il >= m.layers.size()) { ram_experts_unpinned = false; break; }
@@ -23520,7 +23537,7 @@ class cuda_backend final : public backend {
         // from actual remaining VRAM headroom across all devices using the exact pooled workspace footprint.
         auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
         auto dev_uses_moe_wmma = [&](size_t di_idx, int64_t fx_w) -> bool {
-            if ((L_ % 32) != 0 || (fx_w % 32) != 0 || n_exp_ > 512) { return false; }
+            if ((L_ % 32) != 0 || (fx_w % 32) != 0 || n_exp_ > 512 || exl3_experts_) { return false; }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             return devs_[di_idx].has_wmma;
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
@@ -27213,6 +27230,7 @@ class cuda_backend final : public backend {
         cudaGraphExec_t lead_exec   = nullptr;
         cudaGraphExec_t helper_exec = nullptr;
     };
+    bool exl3_experts_ = false;  // a layer's routed experts are EXL3 blobs (nc_exl3.h)
 #if defined(MAYA_USE_HIP)
     bool moe_wmma_enabled_ = true;
     int  bf16_gemv_mode_   = 2;  // 0=base 2r/4r, 1=coop sw4 (__ldg), 2=coop sw4 + 128-bit NT (default)
@@ -30591,6 +30609,35 @@ class cuda_backend final : public backend {
                     has_prepped_bf16(w, w.onorm, T, (int) GdpV_), st);
     }
 
+    // The end of launch_moe_experts_core: the slot rows (w.buf_a) summed into routed_out_d, or - skip_reduce - left
+    // where the down kernels wrote them, and the mixed helper's flag raised when it asked for one.
+    void finish_moe_experts(const uint8_t * const * up_tbl, Workspace & w, const int32_t * ids_d,
+                            float * routed_out_d, int T, cudaStream_t st, volatile uint32_t * signal_flag,
+                            const uint32_t * signal_seq, bool skip_reduce) {
+        (void) signal_flag;
+        (void) signal_seq;
+        if (skip_reduce) {
+#if !defined(MAYA_USE_SYCL)
+            if (signal_flag != nullptr && signal_seq != nullptr) {
+                mixed_signal_flag_kernel<<<1, 1, 0, st>>>(signal_flag, signal_seq);
+                NCCK(cudaGetLastError());
+            }
+#endif
+            return;
+        }
+#if !defined(MAYA_USE_SYCL)
+        if (signal_flag != nullptr && signal_seq != nullptr && up_tbl == nullptr && T <= 8) {
+            moe_down_reduce_signal_kernel<<<1, 256, 0, st>>>(
+                w.buf_a, routed_out_d, (int) L_, (int) k_, T, signal_flag, signal_seq);
+        } else
+#endif
+        {
+            moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
+                w.buf_a, routed_out_d, (int) L_, (int) k_, up_tbl ? ids_d : nullptr, up_tbl);
+        }
+        NCCK(cudaGetLastError());
+    }
+
     void launch_moe_experts_core(const DevMat & up_m, const DevMat & dn_m,
                                  const uint8_t * const * up_tbl, const uint8_t * const * dn_tbl,
                                  Workspace & w, const float * latent_d, const int32_t * ids_d,
@@ -30631,6 +30678,35 @@ class cuda_backend final : public backend {
                               : ((up_tbl != nullptr && !mixed_helper_) ? 2
                                  : (mixed_helper_ && mixed_grp_mtp != 0) ? 2 : 9);
         float * dn_slot_out = skip_reduce ? routed_out_d : w.buf_a;
+#if NC_HAS_EXL3_GPU
+        if (nc_exl3_is(up_m.type) || nc_exl3_is(dn_m.type)) {
+            // EXL3 experts (nc_exl3_gpu.cu): F32 activations - the latent in, the up's output w.exp_up [T k][Fx],
+            // the down's slot rows [T k][L]. One pass for every tier a pointer table names; from group_min_t tokens
+            // on, an expert's weights are decoded once for up to 8 of the tokens that picked it.
+            if (latent_bf16 != nullptr) { throw error("cuda backend: EXL3 routed experts take the F32 latent"); }
+            if (T >= group_min_t && n_exp_ <= 512) {
+                const int n_pairs = T * (int) k_;
+                const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
+                const int max_u   = std::min<int>(cap_u, n_pairs);
+                moe_group_kernel<<<1, 256, 0, st>>>(ids_d, n_pairs, (int) n_exp_,
+                                                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl);
+                NCCK(cudaGetLastError());
+                exl3_gpu_launch_moe_up_grouped(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
+                                               (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
+                                               w.moe_sorted_pairs, w.moe_n_uniq, latent_d, w.exp_up, st);
+                exl3_gpu_launch_moe_down_grouped(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                                                 (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
+                                                 w.moe_sorted_pairs, w.moe_n_uniq, wts_d, w.exp_up, dn_slot_out, st);
+            } else {
+                exl3_gpu_launch_moe_up(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
+                                       ids_d, (int) k_, T, latent_d, w.exp_up, st);
+                exl3_gpu_launch_moe_down(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                                         ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, st);
+            }
+            finish_moe_experts(up_tbl, w, ids_d, routed_out_d, T, st, signal_flag, signal_seq, skip_reduce);
+            return;
+        }
+#endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         const bool cuda_any_iq = (up_m.type != T_MXFP4 || dn_m.type != T_MXFP4);
         const bool cuda_wmma_dim_ok = cuda_any_iq ? ((L_ % 256) == 0 && (Fx_ % 256) == 0) : ((L_ % 32) == 0 && (Fx_ % 32) == 0);
@@ -30951,26 +31027,7 @@ class cuda_backend final : public backend {
             }
         }
         NCCK(cudaGetLastError());
-        if (skip_reduce) {
-#if !defined(MAYA_USE_SYCL)
-            if (signal_flag != nullptr && signal_seq != nullptr) {
-                mixed_signal_flag_kernel<<<1, 1, 0, st>>>(signal_flag, signal_seq);
-                NCCK(cudaGetLastError());
-            }
-#endif
-            return;
-        }
-#if !defined(MAYA_USE_SYCL)
-        if (signal_flag != nullptr && signal_seq != nullptr && up_tbl == nullptr && T <= 8) {
-            moe_down_reduce_signal_kernel<<<1, 256, 0, st>>>(
-                w.buf_a, routed_out_d, (int) L_, (int) k_, T, signal_flag, signal_seq);
-        } else
-#endif
-        {
-            moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
-                w.buf_a, routed_out_d, (int) L_, (int) k_, up_tbl ? ids_d : nullptr, up_tbl);
-        }
-        NCCK(cudaGetLastError());
+        finish_moe_experts(up_tbl, w, ids_d, routed_out_d, T, st, signal_flag, signal_seq, skip_reduce);
     }
 
   private:
@@ -31122,7 +31179,7 @@ class cuda_backend final : public backend {
 
     void dispatch_moe_router_and_helper(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st,
                                         bool use_flag_sync = false, bool lead_only_capture = false) {
-        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+        if (!routed_experts_supported(l)) {
             throw error("cuda backend: unsupported routed expert type (" +
                         std::string(type_name(l.ffn_up_exps.type)) + "/" +
                         std::string(type_name(l.ffn_down_exps.type)) + ")");
@@ -31372,12 +31429,26 @@ class cuda_backend final : public backend {
         }
     }
 
+    static bool exl3_layer(const LayerGpu & l) {
+        return nc_exl3_is(l.ffn_up_exps.type) || nc_exl3_is(l.ffn_down_exps.type);
+    }
+
+    // The layer's routed experts are a type the device kernels take: MXFP4 / IQ (nc_iq_gpu), or EXL3 on both sides
+    bool routed_experts_supported(const LayerGpu & l) const {
+        if (exl3_layer(l)) {
+            return exl3_gpu_expert_supported(l.ffn_up_exps.type, L_, Fx_) &&
+                   exl3_gpu_expert_supported(l.ffn_down_exps.type, Fx_, L_);
+        }
+        return iq_gpu_expert_supported(l.ffn_up_exps.type) && iq_gpu_expert_supported(l.ffn_down_exps.type);
+    }
+
     bool can_cpu_moe_here(const LayerGpu & l, int T) const {
+        if (exl3_layer(l)) { return false; }
         const bool layer_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
         const bool dim_ok = layer_iq ? ((L_ % 256) == 0 && (Fx_ % 256) == 0)
                                      : ((L_ % 32) == 0 && (Fx_ % 32) == 0);
         if (!cpu_moe_ || moe_cpu_pool_ptrs_.empty() || !dim_ok) { return false; }
-        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) { return false; }
+        if (!routed_experts_supported(l)) { return false; }
         if (cpu_moe_max_t_ > 0 && T > cpu_moe_max_t_) { return false; }
         return l.cpu_in_place || (l.n_ram > 0 && l.ram_n_parts > 0);
     }
@@ -31403,7 +31474,7 @@ class cuda_backend final : public backend {
     // Dispatches router + latent_down + D2H on w.shortcut BEFORE run_gdp/run_sparse during prefill (T >= 128)
     // so CPU MoE and GPU PCIe staging run concurrently with the entire Mixer + Shared Expert + VRAM experts.
     void dispatch_cpu_moe_prefill_early(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
-        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+        if (!routed_experts_supported(l)) {
             throw error("cuda backend: unsupported routed expert type (" +
                         std::string(type_name(l.ffn_up_exps.type)) + "/" +
                         std::string(type_name(l.ffn_down_exps.type)) + ")");
@@ -31463,7 +31534,7 @@ class cuda_backend final : public backend {
     // computes RAM/mmap experts concurrently with the entire mixer + shared expert + VRAM experts.
     void dispatch_cpu_moe_early(LayerGpu & l, Workspace & w, int T, cudaStream_t st,
                                 bool graph_seq = false, uint32_t seq_off = 0u) {
-        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+        if (!routed_experts_supported(l)) {
             throw error("cuda backend: unsupported routed expert type (" +
                         std::string(type_name(l.ffn_up_exps.type)) + "/" +
                         std::string(type_name(l.ffn_down_exps.type)) + ")");
@@ -33357,7 +33428,7 @@ class cuda_backend final : public backend {
             if (!fused_rl) {
                 launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
             }
-            if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+            if (!routed_experts_supported(l)) {
                 throw error("cuda backend: unsupported routed expert type (" +
                             std::string(type_name(l.ffn_up_exps.type)) + "/" +
                             std::string(type_name(l.ffn_down_exps.type)) + ")");
@@ -36794,7 +36865,7 @@ class cuda_backend final : public backend {
                                    (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
             launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
         }
-        if (!iq_gpu_expert_supported(l.ffn_up_exps.type) || !iq_gpu_expert_supported(l.ffn_down_exps.type)) {
+        if (!routed_experts_supported(l)) {
             throw error("cuda backend: unsupported routed expert type in TP (" +
                         std::string(type_name(l.ffn_up_exps.type)) + "/" +
                         std::string(type_name(l.ffn_down_exps.type)) + ")");

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
+// Project Maya - nemochonk
+//
+// EXL3 routed experts on the device (CUDA / HIP): the kernels of gpu/nc_exl3_gpu.cu.  The format is ../nc_exl3.h;
+// the signatures follow nc_iq_gpu.h's, with F32 activations (x) in place of its int8 ones.  Expert e's blob is
+// table[e] when table is given (null: the pick is skipped) and W + e * expert_stride otherwise.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+// Not part of the Intel (SYCL) build: there no EXL3 type is supported and the launchers do not exist.
+#if defined(MAYA_USE_SYCL)
+#define NC_HAS_EXL3_GPU 0
+#else
+#define NC_HAS_EXL3_GPU 1
+#endif
+
+namespace nc {
+
+#if NC_HAS_EXL3_GPU
+
+// True when (type, n_in, n_out) is an EXL3 expert matrix these kernels take: K 1..8 or 1.5 / 2.5 / 3.5 bits (the mul1
+// codebook), both widths multiples of 128 and at most 8192.
+bool exl3_gpu_expert_supported(uint32_t type, int64_t n_in, int64_t n_out);
+
+// A token's picks, up with the fused clamped_relu2:
+//   y[(t * k + slot) * n_out + r] = clamped_relu2((W_up[ids[t * k + slot]] x[t])[r]),   x: [T][n_in] F32
+void exl3_gpu_launch_moe_up(uint32_t type, const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                            int n_in, int n_out, const int32_t * ids, int k, int T, const float * x, float * y,
+                            void * stream);
+
+// A token's picks, down times the router weight:
+//   slot_out[(t * k + slot) * n_out + r] = wts[t * k + slot] * (W_dn[ids[t * k + slot]] x[t * k + slot])[r],
+//   x: [T * k][n_in] F32 (the up's y)
+void exl3_gpu_launch_moe_down(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                              uint64_t expert_stride, int n_in, int n_out, const int32_t * ids, const float * wts,
+                              int k, int T, const float * x, float * slot_out, void * stream);
+
+// Grouped (moe_group_kernel's CSR over the pairs p = t * k + slot): each distinct expert's weights are read and
+// decoded once for up to 8 of its pairs at a time.  The same values as the token launchers', pair by pair.
+void exl3_gpu_launch_moe_up_grouped(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                    uint64_t expert_stride, int n_in, int n_out, int k, int T, int max_u,
+                                    const int32_t * uniq_eids, const int32_t * exp_off,
+                                    const int32_t * sorted_pairs, const int32_t * d_n_uniq, const float * x,
+                                    float * y, void * stream);
+
+void exl3_gpu_launch_moe_down_grouped(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                      uint64_t expert_stride, int n_in, int n_out, int k, int T, int max_u,
+                                      const int32_t * uniq_eids, const int32_t * exp_off,
+                                      const int32_t * sorted_pairs, const int32_t * d_n_uniq, const float * wts,
+                                      const float * x, float * slot_out, void * stream);
+
+#else
+
+inline bool exl3_gpu_expert_supported(uint32_t, int64_t, int64_t) { return false; }
+
+#endif
+
+}  // namespace nc

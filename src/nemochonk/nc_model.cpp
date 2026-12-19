@@ -1,5 +1,6 @@
 // Project Maya - nemochonk
 #include "nc_model.h"
+#include "nc_exl3.h"
 
 #include "nc_quant.h"
 
@@ -60,11 +61,23 @@ std::vector<uint32_t> get_arr_u32(const gguf_model_file & f, const std::string &
     return v;
 }
 
+// EXL3 (nc_exl3.h) is a routed-expert format only: {n_in, n_out, n_expert} with whole 128-blocks.
+bool exl3_expert_ok(const gguf_tensor & t, const std::string & name) {
+    if (!nc_exl3_is(t.type)) { return false; }
+    const bool exps = name.size() > 12 && (name.compare(name.size() - 12, 12, "_exps.weight") == 0 ||
+                                           name.find(".experts.w") != std::string::npos);
+    if (!exps || t.n_dims != 3 || !nc_exl3_dims_ok(t.type, t.ne[0], t.ne[1])) {
+        throw error("tensor " + name + " is EXL3, which this engine reads for routed experts only (" +
+                    t.shape_str() + ")");
+    }
+    return true;
+}
+
 const gguf_tensor & need_in(const gguf_model_file & f, const std::string & name, const std::vector<int64_t> & ne) {
     const gguf_tensor * t = f.tensor(name);
     if (!t) { throw error("missing tensor: " + name); }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (!quant_can_dequantize(t->type) && !exl3_expert_ok(*t, name)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -75,7 +88,7 @@ const gguf_tensor * opt_in(const gguf_model_file & f, const std::string & name, 
     const gguf_tensor * t = f.tensor(name);
     if (!t) { return nullptr; }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (!quant_can_dequantize(t->type) && !exl3_expert_ok(*t, name)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }

@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Parity test of maya-nemochonk on a tiny NemoChonk model with EXL3 routed experts (src/nemochonk/nc_exl3.h).
+
+Builds a tiny checkpoint in the layout of an exllamav3 quantisation of a Mistral 5 release (every routed expert and
+every 128-multiple dense matrix an EXL3 set of random trellis bits: any bit string is a valid encoding), packs it
+with tools/nemochonk/pack_exl3.py, and compares the engine's logits on every backend with
+tests/nemochonk/ref_nemochonk.py run on the same weights decoded to floats:
+
+  1) --dense f32: the engine must match the reference (the EXL3 experts are the only quantised part);
+  2) --dense q8_0: the dense matrices are re-quantised, so only the argmax and a loose bound are checked;
+  3) a longer prompt and greedy generation, CPU against every GPU backend (the grouped and the per-token paths).
+
+The CPU decodes in F32. The device kernels (gpu/nc_exl3_gpu.cu, the shared EXL3 decode core) rotate an expert's input
+in FP16 as exllamav3 does, so a GPU backend is held to the argmax and a bound of FP16 size, and its greedy tokens are
+compared with the CPU's from the first one on (a later near-tie may legitimately fall the other way).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import struct
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "nemochonk"))
+sys.path.insert(0, str(ROOT / "tests" / "nemochonk"))
+import exl3_format as F  # noqa: E402
+import ref_nemochonk as R  # noqa: E402
+import synth as S  # noqa: E402
+
+PACK = ROOT / "tools" / "nemochonk" / "pack_exl3.py"
+EXL3_DENSE = ("attention.wq", "attention.wk", "attention.wv", "attention.wo", "attention.wo_gate", "ffn.ffn.w1",
+              "ffn.ffn.w2", "routed_expert_down_proj", "routed_expert_up_proj", "shared_experts.w1",
+              "shared_experts.w2", "attention.indexer.wq_b")
+
+
+def tiny_params(pattern: str = "M-M*E*E*EME") -> dict:
+    sharing = ",".join("full" if c == "*" else "off" for c in pattern)
+    return S.make_params(
+        pattern=pattern, sharing=sharing,
+        dim=128, hidden_dim=256, head_dim=128, n_heads=2, n_kv_heads=1, vocab_size=128,
+        gdp_heads=2, gdp_qk_dim=128, gdp_v_dim=64, gdp_householders=3, gdp_conv=4,
+        index_topk=3, index_heads=2, index_dim=4,
+        moe_experts=8, moe_topk=3, moe_intermediate=256, moe_latent=128, moe_shared=1,
+        routed_scale=3.16, router_bias_space="logit", num_residuals=3, max_forget=0.1,
+        mtp=False,
+    )
+
+
+def build_checkpoints(d: pathlib.Path, seed: int = 0, expert_bits: int = 3) -> tuple[pathlib.Path, pathlib.Path]:
+    """Writes d/exl3 (the EXL3 source for the pack tool) and d/ref (the same weights as floats, for the reference)."""
+    params = tiny_params()
+    tensors = S.make_weights(params, seed=seed)
+    rng = np.random.default_rng(seed + 1000)
+    src: dict[str, tuple[str, tuple, bytes]] = {}
+    ref: dict[str, tuple[str, tuple, bytes]] = {}
+
+    def put_exl3(base: str, n_out: int, n_in: int, K: int, std: float) -> None:
+        t, suh, svh = F.random_set(rng, n_in, n_out, K, std)
+        src[base + ".trellis"] = ("I16", t.shape, t.astype("<i2").tobytes())
+        src[base + ".suh"] = ("F16", suh.shape, suh.astype("<f2").tobytes())
+        src[base + ".svh"] = ("F16", svh.shape, svh.astype("<f2").tobytes())
+        src[base + ".mul1"] = ("I32", (), struct.pack("<I", F.MUL1))
+        w = F.full(t, suh, svh)
+        ref[base + ".weight"] = ("F32", w.shape, w.astype("<f4").tobytes())
+
+    n_exl3 = 0
+    for name in sorted(tensors):
+        dt, shape, raw = tensors[name]
+        if ".experts." in name and ".shared_experts." not in name:
+            if name.endswith(".weight_scale"):
+                continue
+            base = name[:-len(".weight")]
+            n_out, half = shape                       # MXFP4: [rows][cols / 2]
+            put_exl3(base, n_out, half * 2, expert_bits, 1.0 / np.sqrt(half * 2))
+            n_exl3 += 1
+            continue
+        base = name[:-len(".weight")] if name.endswith(".weight") else None
+        if base is not None and len(shape) == 2 and shape[0] % 128 == 0 and shape[1] % 128 == 0 and \
+                (base == "output" or any(base.endswith("." + s) for s in EXL3_DENSE)):
+            put_exl3(base, shape[0], shape[1], 6 if base == "output" else 5, 1.0 / np.sqrt(shape[1]))
+            n_exl3 += 1
+            continue
+        src[name] = tensors[name]
+        ref[name] = tensors[name]
+    for sub, tt in (("exl3", src), ("ref", ref)):
+        (d / sub).mkdir(parents=True, exist_ok=True)
+        (d / sub / "params.json").write_text(json.dumps(params, indent=2) + "\n")
+        S._write_safetensors(d / sub / "model.safetensors", tt)
+    assert n_exl3 > 16
+    return d / "exl3", d / "ref"
+
+
+def pack(src: pathlib.Path, out: pathlib.Path, dense: str) -> pathlib.Path:
+    subprocess.run([sys.executable, "-I", str(PACK), str(src), str(out), "--dense", dense, "--tiny-tokenizer"],
+                   check=True, stdout=subprocess.DEVNULL)
+    first = sorted(out.parent.glob(out.name + "-00001-of-*.gguf"))
+    assert len(first) == 1, first
+    return first[0]
+
+
+def engine_logits(engine: str, gguf: pathlib.Path, backend: str, ids: list[int], out: pathlib.Path,
+                  extra: list[str] | None = None) -> np.ndarray:
+    cmd = [engine, "--model", str(gguf), "--ids", ",".join(map(str, ids)), "-n", "0", "--kv", "f32",
+           "--dump-logits", str(out), "--max-context", "128"]
+    if backend != "cpu":
+        cmd += ["--backend", backend, "--gpus", "0"]
+    cmd += extra or []
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        raise SystemExit("engine failed (%s):\n%s" % (" ".join(cmd), r.stderr[-4000:]))
+    b = out.read_bytes()
+    nv, _ = struct.unpack("<II", b[:8])
+    return np.frombuffer(b[8:], dtype="<f4").reshape(nv, -1)[:, -1]
+
+
+def engine_generate(engine: str, gguf: pathlib.Path, backend: str, ids: list[int], n: int) -> list[int]:
+    cmd = [engine, "--model", str(gguf), "--ids", ",".join(map(str, ids)), "-n", str(n), "--kv", "f32",
+           "--greedy", "--max-context", "128"]
+    if backend != "cpu":
+        cmd += ["--backend", backend, "--gpus", "0"]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        raise SystemExit("engine failed (%s):\n%s" % (" ".join(cmd), r.stderr[-4000:]))
+    for line in r.stdout.splitlines():
+        if line.startswith("ids"):
+            return [int(x) for x in line[3:].replace(",", " ").split()]
+    raise SystemExit("engine printed no ids line:\n" + r.stdout[-2000:])
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--engine", default=str(ROOT / "build" / "maya-nemochonk"))
+    ap.add_argument("--keep", default=None, help="build the models in this directory and keep them")
+    a = ap.parse_args()
+    with tempfile.TemporaryDirectory(prefix="nc-exl3-", ignore_cleanup_errors=True) as td:
+        d = pathlib.Path(a.keep) if a.keep else pathlib.Path(td)
+        d.mkdir(parents=True, exist_ok=True)
+        src, refdir = build_checkpoints(d)
+        g32 = pack(src, d / "f32" / "tiny", "f32")
+        gq8 = pack(src, d / "q8" / "tiny", "q8_0")
+        mref = R.NemoChonk(refdir)
+        short = [1, 2, 3, 4, 5]
+        long = [1] + [3 + (7 * i) % 120 for i in range(39)]
+        ref_s = mref.forward(short).astype(np.float32)[:, -1]
+        ref_l = mref.forward(long).astype(np.float32)[:, -1]
+        scale = float(np.max(np.abs(ref_s)))
+        backends = subprocess.check_output([a.engine, "--backends"], text=True).split()
+        ok = True
+        cpu_gen = None
+        for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
+            for tag, ids, ref in (("short", short, ref_s), ("long", long, ref_l)):
+                eng = engine_logits(a.engine, g32, backend, ids, d / ("logits-%s-%s.bin" % (backend, tag)))
+                diff = float(np.max(np.abs(eng - ref)))
+                same = int(eng.argmax()) == int(ref.argmax())
+                print("%s %s (%d tokens): argmax ref=%d engine=%d maxdiff=%.3e (logit scale %.2f)" %
+                      (backend, tag, len(ids), ref.argmax(), eng.argmax(), diff, scale))
+                tol = 2e-3 if backend == "cpu" else 3e-2
+                ok = ok and same and diff < tol * max(1.0, scale)
+            eng = engine_logits(a.engine, gq8, backend, short, d / ("logits-%s-q8.bin" % backend))
+            diff = float(np.max(np.abs(eng - ref_s)))
+            print("%s q8_0 dense: argmax ref=%d engine=%d maxdiff=%.3e" %
+                  (backend, ref_s.argmax(), eng.argmax(), diff))
+            ok = ok and int(eng.argmax()) == int(ref_s.argmax()) and diff < 0.05 * max(1.0, scale)
+            gen = engine_generate(a.engine, g32, backend, long, 12)
+            print("%s greedy: %s" % (backend, gen))
+            if backend == "cpu":
+                cpu_gen = gen
+            elif cpu_gen is not None:
+                same_n = next((i for i, (x, y) in enumerate(zip(gen, cpu_gen)) if x != y), min(len(gen), len(cpu_gen)))
+                print("%s greedy: %d of %d tokens as the cpu's" % (backend, same_n, len(cpu_gen)))
+                ok = ok and same_n >= 1
+            ok = ok and len(gen) >= 12
+        print("PASS" if ok else "FAIL")
+        return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

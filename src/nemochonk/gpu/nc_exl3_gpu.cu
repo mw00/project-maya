@@ -1,0 +1,1142 @@
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
+// Project Maya - nemochonk
+//
+// EXL3 routed experts on the device (the format: ../nc_exl3.h; the blobs: tools/nemochonk/pack_exl3.py).
+//
+// maya-nemochonk's own copy of the decode core of the shared EXL3 kernels (src/kernels/cuda/exl3.cu - as maya-mm3's
+// and maya-ik2's copies of it, each with its model's expert): the codebooks, the input rotation, the block GEMV and
+// the epilogue are that file's between the BEGIN / END marks below (its lines 69-895 without kMaxKR and the FP16-row
+// input XinHalf, which only its dense and prompt paths use, and with [[maybe_unused]] on five helpers its other
+// kernels call; regenerate them from it when it changes).  The codebooks and the trellis window arithmetic follow exllamav3 (MIT, turboderp - exllamav3_ext/quant/
+// codebook.cuh, exl3_dq.cuh, hadamard_inner.cuh), and so does decoding a tile straight into tensor-core fragments.
+//
+// Around it, NemoChonk's routed expert - two matrices and a squared ReLU:
+//   h   = clamped_relu2(up x)          up:   n_in = L (the latent), n_out = Fx
+//   out = sum over the picks of w * (down h)   down: n_in = Fx, n_out = L
+// An expert matrix is one blob (nc_exl3.h): the trellis as exllamav3 stores it, then svh, then suh.  Expert e's blob
+// is table[e] when the layer has a pointer table (null: not on this device - the pick is skipped, as the engine's
+// other expert kernels do) and W + e * stride otherwise, so VRAM, the helper's unified memory, pinned host memory and
+// the SSD staging ring all run the same kernels.
+//
+//   * a token's picks (T below the grouping threshold): grid (n_out / 128, k, T), a block = 128 outputs of one pick;
+//   * grouped (a verify window, a prompt batch): the engine's moe_group_kernel CSR - each distinct expert's weights are
+//     read and decoded once for up to 8 of the tokens that picked it (the shared file's win_* kernels' scheme).
+// Activations are F32 on both sides (the latent in, the up's output between): the engine's int8 / FP16 activation
+// buffers of its MXFP4 and IQ kernels are not used.  The down kernels write the slot rows the engine's
+// moe_down_reduce_kernel adds up.
+//
+// Not built for Intel (SYCL): nc_exl3_gpu.h answers "not here" there.
+#include "nc_exl3_gpu.h"
+
+#if NC_HAS_EXL3_GPU
+
+#include "nc_exl3.h"
+#include "nc_gguf.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#if !defined(MAYA_USE_HIP)
+#include <mma.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+// sm_60 (Tesla P100) has no dp4a instruction: the codebook's byte sum through vmad, as nc_iq_gpu.cu's
+[[maybe_unused]] __device__ __forceinline__ unsigned nc_exl3_dp4a_sm60(unsigned a, unsigned b, unsigned c) {
+    unsigned r = c;
+    asm("vmad.u32.u32.u32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.u32.u32.u32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
+    return r;
+}
+#define __dp4a(a, b, c) nc_exl3_dp4a_sm60((a), (b), (c))
+#endif
+#endif
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+namespace nc {
+namespace {
+
+// ================================================================================================
+// BEGIN src/kernels/cuda/exl3.cu (v1.2.31): constants, the codebooks, the rotation, the block GEMV, the epilogue
+// ================================================================================================
+constexpr int kThreads = 256, kWarps = 8;
+constexpr int kCols = 128;                // outputs per block: 8 tiles, one rotation block
+// a routed expert's widths at most (moe_* / win_*: a block streams its inputs through block_gemv's two 128-value chunk
+// buffers, so the shared memory does not grow with them; DeepSeek-V4.1's n_embd is 5120)
+constexpr int kMaxMoeK = 8192;
+constexpr float kHad = 0.088388347648f;   // 1 / sqrt(128)
+
+struct Q81 {   // the engine's q8_1 block (ggml block_q8_1): d, sum, 32 int8
+    __half2 ds;
+    int8_t qs[32];
+};
+
+// ---------------------------------------------------------------- the codebooks
+[[maybe_unused]] __device__ __forceinline__ uint32_t bytesum_plus(uint32_t x, uint32_t acc) {
+#if defined(MAYA_USE_HIP)
+    return __builtin_amdgcn_sad_u8(x, 0u, acc);   // (v_sad_u8: the bytes' |x - 0| summed onto acc, one instruction)
+#else
+    return __dp4a(x, 0x01010101u, acc);
+#endif
+}
+
+// codebook 2's two products -> the half2 (0x6400 + bytes of x0, 0x6400 + bytes of x1): on AMD the second byte sum goes
+// straight into the high half (v_sad_hi_u8: its sum << 16 onto the first's 0x6400 + sum : 0x6400) - no mask, no pack,
+// the same bits (a sum of 4 bytes is at most 1020: nothing carries into the high half)
+__device__ __forceinline__ __half2 bytesum2h(uint32_t x0, uint32_t x1) {
+#if defined(MAYA_USE_HIP)
+    const uint32_t pk = __builtin_amdgcn_sad_hi_u8(x1, 0u, __builtin_amdgcn_sad_u8(x0, 0u, 0x64006400u));
+    return *reinterpret_cast<const __half2*>(&pk);
+#else
+    const uint32_t a = bytesum_plus(x0, 0x6400u), b = bytesum_plus(x1, 0x6400u);
+    return __halves2half2(__ushort_as_half((unsigned short) a), __ushort_as_half((unsigned short) b));
+#endif
+}
+// two states -> two values, FP16 arithmetic as exllamav3's decode_3inst_2 (the tensor-core kernels take the half2)
+template <int cb>
+__device__ __forceinline__ __half2 decode2h(uint32_t s0, uint32_t s1) {
+    if constexpr (cb == 2) {
+        const __half2 h = bytesum2h(s0 * 0x83DCD12Du, s1 * 0x83DCD12Du);
+        return __hfma2(h, __half2half2(__ushort_as_half(0x1eee)), __half2half2(__ushort_as_half(0xc931)));
+    } else {
+        uint32_t x0 = cb == 1 ? s0 * 0xCBAC1FEDu : s0 * 89226354u + 64248484u;
+        uint32_t x1 = cb == 1 ? s1 * 0xCBAC1FEDu : s1 * 89226354u + 64248484u;
+        x0 = (x0 & 0x8fff8fffu) ^ 0x3b603b60u;
+        x1 = (x1 & 0x8fff8fffu) ^ 0x3b603b60u;
+        const __half2 lo = __halves2half2(__ushort_as_half((unsigned short) (x0 & 0xffffu)),
+                                          __ushort_as_half((unsigned short) (x1 & 0xffffu)));
+        const __half2 hi = __halves2half2(__ushort_as_half((unsigned short) (x0 >> 16)),
+                                          __ushort_as_half((unsigned short) (x1 >> 16)));
+        return __hadd2(lo, hi);
+    }
+}
+#if defined(MAYA_USE_HIP)
+// codebook 2's products s 0x83DCD12D (mod 2^32) of two 16-bit states - the LOW halves of s0 and s1, their high halves
+// not read - at full rate (AMD's 32-bit multiply is quarter rate): s 0x83DCD12D = s 0xD12D + (s 0x83DC mod 2^16) 2^16.
+// One byte permute packs the two states, two packed 16-bit multiplies by (0x83DC : 0) give each state's high part
+// already in the high half, and a 16 x 16 multiply-add each adds the low part.  The same products, so the same bits
+__device__ __forceinline__ void mul_3inst2(uint32_t s0, uint32_t s1, uint32_t& x0, uint32_t& x1) {
+    const uint32_t p = __builtin_amdgcn_perm(s1, s0, 0x05040100u);   // s1's low half : s0's low half
+    uint32_t h0, h1;
+    asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(h0) : "v"(p), "s"(0x83DC0000u));   // s0 0x83DC : 0
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(h1) : "v"(p), "s"(0x83DC0000u));                   // s1 0x83DC : 0
+    asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(x0) : "v"(p), "s"(0xD12Du), "v"(h0));
+    asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(x1) : "v"(p), "s"(0xD12Du), "v"(h1));
+}
+// decode2h<2> through mul_3inst2: the decode GEMV's (block_gemv's) - in the prompt's WMMA kernels it measured slower
+// than v_mul_lo_u32 (exl3_test --bench-set), so they keep decode2h
+__device__ __forceinline__ __half2 decode2h_pk(uint32_t s0, uint32_t s1) {
+    uint32_t x0, x1;
+    mul_3inst2(s0, s1, x0, x1);
+    const __half2 h = bytesum2h(x0, x1);   // (v_sad_hi_u8: no mask, no pack - the same bits)
+    return __hfma2(h, __half2half2(__ushort_as_half(0x1eee)), __half2half2(__ushort_as_half(0xc931)));
+}
+#endif
+template <int cb>
+__device__ __forceinline__ float2 decode2(uint32_t s0, uint32_t s1) {
+    return __half22float2(decode2h<cb>(s0, s1));
+}
+
+__device__ __forceinline__ uint32_t h2u(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
+[[maybe_unused]] __device__ __forceinline__ __half2 u2h(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
+
+// (hi : lo) >> s, the low 32 bits
+[[maybe_unused]] __device__ __forceinline__ uint32_t fsh(uint32_t lo, uint32_t hi, int s) {
+    return (uint32_t) ((((uint64_t) hi << 32) | (uint64_t) lo) >> s);
+}
+// the same for 0 <= s < 32: on AMD one funnel shift, v_alignbit_b32 at full rate (RDNA 3's 64-bit shift is half rate)
+__device__ __forceinline__ uint32_t fsh32(uint32_t lo, uint32_t hi, int s) {
+#if defined(MAYA_USE_HIP)
+    return __builtin_amdgcn_alignbit(hi, lo, (uint32_t) s);
+#elif defined(__CUDA_ARCH__)
+    return __funnelshift_r(lo, hi, (unsigned) s);
+#else
+    return fsh(lo, hi, s);
+#endif
+}
+
+// Step p's state is the 16-bit window ending at bit S(p) of the tile's MSB-first bit stream (w: its 4 K2 words, K2 =
+// 2 K), wrapping around the tile: S(p) = (p + 1) K for an integer K, floor((p + 1) K2 / 2) for exllamav3 1.6's
+// half-integer K = KA + 0.5 (steps of KA and KA + 1 bits alternating, even steps KA).  A lane decodes its 8 consecutive
+// steps lane * 8 .. + 7 together, the windows of a group of steps cut from one or two words with funnel shifts -
+// exllamav3's grouping per K (exl3_dq.cuh: dq8_aligned_*bits, dq8, dq4, dq2x2, dq8_half), which the steps' fixed
+// offsets keep within two words.  f[i]: steps 2i, 2i + 1 as FP16 values.
+// Step lane * 8 + j sits at tile row (lane & 3) * 2 + (j & 1) + 8 (j >> 1 & 1), column (lane >> 2) + 8 (j >> 2).
+// Pk: codebook 2 through decode2h_pk on AMD (the decode GEMV's; its states unmasked - it reads their low halves only)
+template <int cb, bool Pk = false>
+__device__ __forceinline__ void decode_states(const uint32_t (&s)[8], uint32_t (&f)[4]) {
+#if defined(MAYA_USE_HIP)
+    if constexpr (Pk && cb == 2) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) f[i] = h2u(decode2h_pk(s[2 * i], s[2 * i + 1]));
+        return;
+    }
+#endif
+#pragma unroll
+    for (int i = 0; i < 4; ++i) f[i] = h2u(decode2h<cb>(s[2 * i] & 0xffffu, s[2 * i + 1] & 0xffffu));
+}
+// K = 4: the lane's steps end in its own word b (word lane), the first three reach into a (word lane - 1)
+__device__ __forceinline__ void states4(uint32_t a, uint32_t b, uint32_t (&s)[8]) {
+    const uint32_t x = fsh32(b, a, 20);
+    s[0] = x >> 8;
+    s[1] = x >> 4;
+    s[2] = x;
+    s[3] = b >> 16;
+    s[4] = b >> 12;
+    s[5] = b >> 8;
+    s[6] = b >> 4;
+    s[7] = b;
+}
+#if !defined(MAYA_USE_HIP)
+// K = 6 (W = 48 words: w0_reg in lanes 0..31, w1_reg in lanes 0..15): exact frag8_int<6> windows via warp shuffle, no stage smem
+__device__ __forceinline__ void states6_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
+    const int q = lane >> 1;
+    const int odd = lane & 1;
+    const int idx0 = odd ? (3 * q + 1) : (q == 0 ? 47 : 3 * q - 1);
+    const int idx1 = 3 * q + 2 * odd;
+    const int idx2 = 3 * q + 1 + odd;
+    auto get_w = [&](int idx) -> uint32_t {
+        const uint32_t v0 = __shfl_sync(0xffffffffu, w0_reg, idx & 31);
+        const uint32_t v1 = __shfl_sync(0xffffffffu, w1_reg, idx & 15);
+        return idx < 32 ? v0 : v1;
+    };
+    const uint32_t w0 = get_w(idx0);
+    const uint32_t w1 = get_w(idx1);
+    const uint32_t w2 = get_w(idx2);
+    const int s2_0 = odd ? 24 : 8;
+    const uint32_t t0 = fsh32(w1, w0, s2_0), h0 = w0 >> s2_0;
+    s[3] = t0;
+    s[2] = fsh32(t0, h0, 6);
+    s[1] = fsh32(t0, h0, 12);
+    s[0] = fsh32(t0, h0, 18);
+    const uint32_t a1 = odd ? w0 : w1;
+    const int s2_1 = odd ? 0 : 16;
+    const uint32_t t1 = fsh32(w2, a1, s2_1), h1 = a1 >> s2_1;
+    s[7] = t1;
+    s[6] = fsh32(t1, h1, 6);
+    s[5] = fsh32(t1, h1, 12);
+    s[4] = fsh32(t1, h1, 18);
+}
+#endif
+// step p .. p + G - 1's windows (G = 4 or 2) from the two words that hold them
+template <int K, int G>
+__device__ __forceinline__ void states_group(const uint32_t* w, int p, uint32_t* s) {
+    constexpr int NW = 8 * K;
+    const int b0 = (p + 257) * K - 16, b2 = b0 + (G - 1) * K + 16;
+    const int i0 = b0 >> 5, i2 = (b2 - 1) >> 5, s2 = ((i2 + 1) << 5) - b2;
+    const uint32_t a = w[i0 % NW], b = w[i2 % NW];
+    // (a : b) >> (s2 + j K): (a : b) >> s2 once (s2 < 32: its low word t, its high word h), then shifts of (h : t) by
+    // j K < 32 - funnel shifts under 32 only, the same words
+    const uint32_t t = fsh32(b, a, s2), h = a >> s2;
+#pragma unroll
+    for (int j = 0; j < G; ++j) s[G - 1 - j] = j == 0 ? t : fsh32(t, h, j * K);
+}
+// an integer K
+template <int K, int cb, bool Pk = false>
+__device__ __forceinline__ void frag8_int(const uint32_t* w, int lane, uint32_t (&f)[4]) {
+    const int p = lane * 8;
+    uint32_t s[8];
+    if constexpr (K == 4) {
+        states4(w[(lane + 31) & 31], w[lane], s);
+    } else if constexpr (K == 1 || K == 2) {
+        // the 8 windows overlap in one 32-bit window: steps p + j end 8 - 1 - j K bits apart
+        constexpr int NW = 8 * K, per = 32 / (8 * K);   // lanes per word
+        const int i1 = lane / per, i0 = (i1 + NW - 1) % NW;
+        const uint32_t b = fsh32(w[i1], w[i0], (per - 1 - lane % per) * 8 * K);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = b >> ((7 - j) * K);
+    } else if constexpr (K == 3) {
+        // all 8 windows within two words: two funnel shifts, the rest by shifting
+        constexpr int NW = 24;
+        const int b1 = (p + 257) * 3, b0 = b1 - 16, b2 = b1 + 21;
+        const int i0 = b0 >> 5, i2 = (b2 - 1) >> 5, s2 = ((i2 + 1) << 5) - b2;
+        const uint32_t a = w[i0 % NW], b = w[i2 % NW];
+        const uint32_t hi = fsh32(b, a, s2), lo = fsh32(hi, a >> s2, 12);   // (s2 < 32; lo: (a : b) >> (s2 + 12))
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s[7 - j] = hi >> (3 * j);
+            s[3 - j] = lo >> (3 * j);
+        }
+    } else if constexpr (K == 7) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) states_group<K, 2>(w, p + 2 * g, s + 2 * g);
+    } else {   // 5, 6, 8
+        states_group<K, 4>(w, p, s);
+        states_group<K, 4>(w, p + 4, s + 4);
+    }
+    decode_states<cb, Pk>(s, f);
+}
+// a half-integer K (K2 = 2 KA + 1, mul1): exllamav3's dq8_half.  The lane's steps start even, so their windows end at
+// S(p + 7) = (p / 2 + 4) K2 and then KA + 1, KA, KA + 1, ... bits earlier; four windows span 18 + 3 KA <= 27 bits, one
+// funnel shift of two words each (steps 4..7 from window 7's end, 0..3 from window 3's, 2 K2 bits earlier)
+template <int K2, int cb, bool Pk = false>
+__device__ __forceinline__ void frag8_half(const uint32_t* w, int lane, uint32_t (&f)[4]) {
+    constexpr int KA = K2 / 2, NW = 4 * K2, span = 18 + 3 * KA;
+    const int e7 = (lane * 4 + 4) * K2 + 128 * K2;   // one ring on: no negative bit index
+    uint32_t s[8];
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int e = e7 - (1 - g) * 2 * K2;
+        const int hi = (e - 1) >> 5, lo = (e - span) >> 5, sh = ((hi + 1) << 5) - e;
+        const uint32_t x = fsh32(w[hi % NW], w[lo % NW], sh);   // the window ending at e in the low bits (sh < 32)
+        s[4 * g + 3] = x;
+        s[4 * g + 2] = x >> (KA + 1);
+        s[4 * g + 1] = x >> (2 * KA + 1);
+        s[4 * g + 0] = x >> (3 * KA + 2);
+    }
+    decode_states<cb, Pk>(s, f);
+}
+// K2 = 2 K: an even K2 is the integer K2 / 2, an odd one a half-integer K (mul1 only: exllamav3 has no other)
+template <int K2, int cb, bool Pk = false>
+__device__ __forceinline__ void frag8(const uint32_t* w, int lane, uint32_t (&f)[4]) {
+    if constexpr ((K2 & 1) != 0) {
+        static_assert(cb == 2 && K2 >= 3 && K2 <= 7, "a half-integer K: 1.5, 2.5 or 3.5, mul1");
+        frag8_half<K2, cb, Pk>(w, lane, f);
+    } else {
+        frag8_int<K2 / 2, cb, Pk>(w, lane, f);
+    }
+}
+
+// the lane's 8 steps as F32: v[j] = step lane * 8 + j
+template <int K2, int cb>
+__device__ __forceinline__ void decode8(const uint32_t* w, int lane, float* v) {
+    uint32_t f[4];
+    frag8<K2, cb>(w, lane, f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 d = __half22float2(u2h(f[i]));
+        v[2 * i] = d.x;
+        v[2 * i + 1] = d.y;
+    }
+}
+
+// ---------------------------------------------------------------- the rotation
+// the 128-point transform of the 128 values a warp holds 4 per lane (value lane * 4 + i), over sqrt(128)
+// a lane's value from lane ^ M (32-lane waves): on RDNA (gfx10 and later) in registers - DPP for 1 and 2 (quad_perm)
+// and 4 and 8 (row_xmask), v_permlanex16 for 16 - instead of ds_bpermute's LDS round trip each.  The same value moved,
+// so the same bits.  EXL3_XOR_BPERMUTE: the shuffle, as before
+template <int M>
+__device__ __forceinline__ float xor_lane(float v) {
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64) && !defined(EXL3_XOR_BPERMUTE) &&                          \
+    (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    const int x = __builtin_bit_cast(int, v);
+    int r;
+    if constexpr (M == 1) r = __builtin_amdgcn_update_dpp(0, x, 0xB1, 0xF, 0xF, false);         // quad_perm [1,0,3,2]
+    else if constexpr (M == 2) r = __builtin_amdgcn_update_dpp(0, x, 0x4E, 0xF, 0xF, false);    // quad_perm [2,3,0,1]
+    else if constexpr (M == 4) r = __builtin_amdgcn_update_dpp(0, x, 0x164, 0xF, 0xF, false);   // row_xmask:4
+    else if constexpr (M == 8) r = __builtin_amdgcn_update_dpp(0, x, 0x168, 0xF, 0xF, false);   // row_xmask:8
+    else {
+        static_assert(M == 16, "xor_lane: 1, 2, 4, 8 or 16");
+        r = (int) __builtin_amdgcn_permlanex16((unsigned) x, (unsigned) x, 0x76543210u, 0xFEDCBA98u, false, false);
+    }
+    return __builtin_bit_cast(float, r);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, M);
+#endif
+}
+template <int M>
+__device__ __forceinline__ void had_stage(float* v, int lane) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float o = xor_lane<M>(v[i]);
+        v[i] = (lane & M) ? o - v[i] : v[i] + o;
+    }
+}
+__device__ __forceinline__ void had128(float* v, int lane) {
+    const float s0 = v[0] + v[1], d0 = v[0] - v[1], s1 = v[2] + v[3], d1 = v[2] - v[3];
+    v[0] = s0 + s1;
+    v[1] = d0 + d1;
+    v[2] = s0 - s1;
+    v[3] = d0 - d1;
+    had_stage<1>(v, lane);
+    had_stage<2>(v, lane);
+    had_stage<4>(v, lane);
+    had_stage<8>(v, lane);
+    had_stage<16>(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= kHad;
+}
+
+__device__ __forceinline__ float h2f(uint16_t b) { return __half2float(__ushort_as_half(b)); }
+
+// an expert's blob from its address in the plan / group / expert tables (an integer) - on AMD straight into the global
+// address space, then generic: the loads through it stay global (vmcnt).  From a plain integer cast they were flat
+// loads, which count on lgkmcnt too, so every LDS wait of block_gemv's slice loop also waited for the next chunk's tile
+// loads it had issued ahead.  Expert blobs are never LDS or scratch: the same addresses, the same bits
+__device__ __forceinline__ const uint8_t* blob_at(unsigned long long v) {
+#if defined(MAYA_USE_HIP)
+    return (const uint8_t*) (const __attribute__((address_space(1))) uint8_t*) v;
+#else
+    return (const uint8_t*) v;
+#endif
+}
+
+// the activation a warp rotates into its block's FP16 chunks: F32 (f) or the engine's q8_1 blocks (q)
+struct Xin {
+    const float* f = nullptr;
+    const Q81* q = nullptr;
+};
+
+// the 128-input chunk of x from k0 on: the lane's 4 values and their suh ...
+__device__ __forceinline__ void chunk_load(const Xin& x, const uint16_t* __restrict__ suh, int k0, int lane,
+                                           float (&v)[4], float (&s)[4]) {
+    const int base = k0 + lane * 4;
+    if (x.f != nullptr) {
+        if (((uintptr_t) x.f & 15u) == 0u) {
+            const float4 f4 = *reinterpret_cast<const float4*>(x.f + base);
+            v[0] = f4.x;
+            v[1] = f4.y;
+            v[2] = f4.z;
+            v[3] = f4.w;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = x.f[base + i];
+        }
+    } else {
+        const Q81* b = x.q + base / 32;
+        const float d = __low2float(b->ds);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = d * (float) b->qs[base % 32 + i];
+    }
+    if (((uintptr_t) suh & 7u) == 0u) {
+        const uint2 u = *reinterpret_cast<const uint2*>(suh + base);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        s[0] = f0.x;
+        s[1] = f0.y;
+        s[2] = f1.x;
+        s[3] = f1.y;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] = h2f(suh[base + i]);
+    }
+}
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ void prefetch_l1(const void* p) {
+    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+}
+__device__ __forceinline__ void chunk_prefetch(const Xin& x, const uint16_t* __restrict__ suh, int k0, int lane) {
+    const int base = k0 + lane * 4;
+    if (x.f != nullptr) prefetch_l1(x.f + base);
+    else if (x.q != nullptr) prefetch_l1(x.q + base / 32);
+    prefetch_l1(suh + base);
+}
+#endif
+// ... and H(x * suh) of the chunk, FP16, into dst[0..127]
+__device__ __forceinline__ void chunk_store(float (&v)[4], const float (&s)[4], int lane, __half* dst) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= s[i];
+    had128(v, lane);
+    __half2* d = reinterpret_cast<__half2*>(dst + lane * 4);
+    d[0] = __floats2half2_rn(v[0], v[1]);
+    d[1] = __floats2half2_rn(v[2], v[3]);
+}
+
+// ---------------------------------------------------------------- the block GEMV
+// A block owns 128 outputs - 8 tiles, warp w the tile column tc0 + w through all of the block's inputs [k0, k1) - for
+// nc <= kTok activations at once.  Per 128-input chunk, warp c (< nc) scales activation c's chunk by suh and rotates
+// it into FP16 (xb, two buffers), then each warp decodes its tile of each of the chunk's 8 slices and multiplies it
+// with every activation: on sm_80 and later as one mma.m16n8k16 a tile (the decoded tile is the A operand - a lane's 8
+// steps are its A fragment - and the activations are the B operand's columns, as exllamav3's small-m GEMV and its
+// tensor-core GEMM decode tiles straight into fragments), F32 accumulation; elsewhere on the CUDA cores, in F32.  An
+// activation's sums do not depend on the other columns, so a window's token gets the token path's bits.  The next
+// chunk's tile words are loaded while this one is decoded.  out[c * 128 + i]: activation c's sum for output i.  Ends
+// with a __syncthreads (out complete).
+constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
+
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define EXL3_TC 1
+#endif
+
+// RDNA 3 / 4: v_dot2_f32_f16 - two FP16 products and their FP32 sum onto c in one instruction (no conversions)
+#if defined(MAYA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
+#define EXL3_DOT2 1
+typedef _Float16 exl3_h2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ float dot2_acc(uint32_t a, uint32_t b, float c) {
+    return __builtin_amdgcn_fdot2(__builtin_bit_cast(exl3_h2, a), __builtin_bit_cast(exl3_h2, b), c, false);
+}
+#endif
+
+#if !defined(EXL3_TC)
+// a lane's 4 weights of one column times the activation's 4 inputs, added to a (the CUDA-core product)
+[[maybe_unused]] __device__ __forceinline__ float dot4_acc(float a, const float* v, float x0, float x1, float x2, float x3) {
+    return __fadd_rn(a, __fmaf_rn(v[3], x3, __fmaf_rn(v[2], x2, __fmaf_rn(v[1], x1, __fmul_rn(v[0], x0)))));
+}
+#else
+__device__ __forceinline__ void mma_f32(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                        uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+#if defined(MAYA_USE_HIP)
+// Preserve the scalar fallback rounding tree when one-row specialization changes compiler scheduling.
+// Empty VGPR constraints prevent reassociation without adding arithmetic instructions.
+[[maybe_unused]] __device__ __forceinline__ float dot4_acc_exact(float a, const float* v, float x0, float x1, float x2, float x3) {
+    float p = __fmul_rn(v[0], x0);
+    asm volatile("" : "+v"(p));
+    p = __fmaf_rn(v[1], x1, p);
+    asm volatile("" : "+v"(p));
+    p = __fmaf_rn(v[2], x2, p);
+    asm volatile("" : "+v"(p));
+    p = __fmaf_rn(v[3], x3, p);
+    asm volatile("" : "+v"(p));
+    return __fadd_rn(a, p);
+}
+#endif
+// a tile's words, and a lane's share of them (word lane + 32 r)
+template <int K2>
+struct Words {
+    static constexpr int W = 4 * K2, R = (W + 31) / 32;
+};
+
+// the warp's tile of each of a chunk's 8 slices (slice s at tile0 + s sstride)
+template <int K2>
+__device__ __forceinline__ void load_tiles(const uint32_t* __restrict__ tile0, size_t sstride, int lane,
+                                           uint32_t (&w)[8][Words<K2>::R]) {
+    constexpr int W = Words<K2>::W, R = Words<K2>::R;
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int i = lane + 32 * r;
+#if defined(MAYA_USE_HIP)
+            // (AMD: every lane loads - a lane past the tile's words its last word again, a value no path reads - so no
+            //  exec mask around each load and no select after it)
+            w[s][r] = __ldg(tile0 + (size_t) s * sstride + ((W % 32 == 0 || i < W) ? i : W - 1));
+#else
+            w[s][r] = (W % 32 == 0 || i < W) ? __ldcs(tile0 + (size_t) s * sstride + i) : 0u;
+#endif
+        }
+}
+
+// one slice's fragment from the lane's words: K = 4 straight from the registers (the lane's steps end in its own word,
+// the first three reach into the previous lane's), other K (a half-integer one too) through the warp's stage (4 K2
+// words)
+template <int K2, int cb, bool Perm = false, bool Pk = false>
+__device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], uint32_t* st, int lane, uint32_t (&f)[4]) {
+#if defined(MAYA_USE_HIP) && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+    if constexpr (Perm && K2 == 4) {
+        // K = 2 without the stage: lane l's steps are in words l / 2 and l / 2 - 1 (the tile's last for l < 2), which
+        // lanes 0-15 hold - v_permlane16 within a row of 16 lanes, v_permlanex16 from the other row for lanes 16-31;
+        // no LDS round trip a slice.  The same words, so the same states and bits
+        const uint32_t v = w[0];
+        const uint32_t a0 = __builtin_amdgcn_permlane16(v, v, 0x33221100u, 0x77665544u, false, false);
+        const uint32_t a1 = __builtin_amdgcn_permlanex16(v, v, 0xBBAA9988u, 0xFFEEDDCCu, false, false);
+        const uint32_t b0 = __builtin_amdgcn_permlane16(v, v, 0x221100FFu, 0x66554433u, false, false);
+        const uint32_t b1 = __builtin_amdgcn_permlanex16(v, v, 0xAA998877u, 0xEEDDCCBBu, false, false);
+        const bool row1 = lane >= 16;
+        const uint32_t b = fsh32(row1 ? a1 : a0, row1 ? b1 : b0, (1 - (lane & 1)) * 16);
+        uint32_t s[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = b >> ((7 - j) * 2);
+        decode_states<cb>(s, f);
+        return;
+    }
+    if constexpr (Perm && (K2 & 1) != 0 && Words<K2>::R == 1) {
+        // a half-integer K without the stage: frag8_half's four words fetched from the lanes holding them (lane i
+        // holds word i) by ds_bpermute - no LDS write, no syncs.  The same words, so the same states and bits
+        constexpr int KA = K2 / 2, NW = 4 * K2, span = 18 + 3 * KA;
+        const int v = (int) w[0];
+        const int e7 = (lane * 4 + 4) * K2 + 128 * K2;   // (frag8_half's: one ring on, no negative bit index)
+        uint32_t s[8];
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int e = e7 - (1 - g) * 2 * K2;
+            const int hi = (e - 1) >> 5, lo = (e - span) >> 5, sh = ((hi + 1) << 5) - e;
+            const uint32_t whi = (uint32_t) __builtin_amdgcn_ds_bpermute((hi % NW) << 2, v);
+            const uint32_t wlo = (uint32_t) __builtin_amdgcn_ds_bpermute((lo % NW) << 2, v);
+            const uint32_t x = fsh32(whi, wlo, sh);   // (sh < 32)
+            s[4 * g + 3] = x;
+            s[4 * g + 2] = x >> (KA + 1);
+            s[4 * g + 1] = x >> (2 * KA + 1);
+            s[4 * g + 0] = x >> (3 * KA + 2);
+        }
+        decode_states<cb>(s, f);
+        return;
+    }
+#endif
+    if constexpr (K2 == 8) {
+        uint32_t s[8];
+        states4(__shfl_sync(0xffffffffu, w[0], (lane + 31) & 31), w[0], s);
+        decode_states<cb, Pk>(s, f);
+#if !defined(MAYA_USE_HIP)
+    } else if constexpr (K2 == 12) {
+        uint32_t s[8];
+        states6_shfl(w[0], w[1], lane, s);
+        decode_states<cb, Pk>(s, f);
+#endif
+    } else {
+        constexpr int W = Words<K2>::W, R = Words<K2>::R;
+        __syncwarp();
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (W % 32 == 0 || lane + 32 * r < W) st[lane + 32 * r] = w[r];
+        __syncwarp();
+        frag8<K2, cb, Pk>(st, lane, f);
+    }
+}
+
+// the blocks an SM keeps of the block_gemv kernels (their registers), as measured on an RTX 3090 and an RTX 5060 Ti:
+// the routed experts four at K <= 4 (a token's 8 experts, 256 blocks, are one wave on 82 SMs), two at wider codes;
+// mv two, three at K > 4 on sm_80 .. sm_90 (sm_120 spills at the 80 registers that takes).  Before sm_80 (the CUDA
+// cores' product, more registers) two; HIP reads the second bound differently and keeps its default.  (K2 = 2 K.)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+template <int K2>
+constexpr int kMinBlocksX = K2 == 8 ? 6 : K2 < 8 ? 4 : 2;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <int K2>
+constexpr int kMinBlocksX = K2 <= 8 ? 4 : 2;
+#else
+template <int K2>
+constexpr int kMinBlocksX = 2;
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+template <int K2>
+constexpr int kMinBlocksMv = K2 == 8 ? 6 : K2 < 8 ? 4 : 2;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1000
+template <int K2>
+constexpr int kMinBlocksMv = K2 <= 8 ? 2 : 3;
+#else
+template <int K2>
+constexpr int kMinBlocksMv = 2;
+#endif
+#if defined(MAYA_USE_HIP)
+#define EXL3_BOUNDS(n) __launch_bounds__(kThreads)
+#else
+#define EXL3_BOUNDS(n) __launch_bounds__(kThreads, n)
+#endif
+// HIP: the decode kernels' block_gemv (moe_*, win_*, and mv_kernel's for the dense matrices) inlined into the kernel.
+// Left to the compiler it can stay a call - it did in v1.1.52, and mv_kernel's still was in v1.1.57 - and a call's
+// arguments arrive in vector registers, so the block's activation count reads as per-lane and every `cc < nc` of the
+// token loop is a branch on the lane mask.  The same arithmetic, the same bits.
+#if defined(MAYA_USE_HIP)
+#define EXL3_DECODE_INLINE [[clang::always_inline]]
+#else
+#define EXL3_DECODE_INLINE
+#endif
+
+// the shared memory of a block_gemv block
+// H23: xb (+ stage when K2!=8) and out are never live at the same time; aliasing them cuts K2==8 smem from 9216 B -> 4096 B.
+template <int K2, int Tokens = kTok>
+struct BlockSmem {
+    union {
+        struct {
+            __half xb[2 * Tokens * kCols];       // two chunk buffers, kTok activations each
+            uint32_t stage[kWarps * 4 * K2];     // a tile per warp (K != 4)
+        };
+        float out[Tokens * kCols];
+    };
+};
+template <int Tokens>
+struct BlockSmem<8, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 8 (__shfl_sync)
+};
+#if !defined(MAYA_USE_HIP)
+template <int Tokens>
+struct BlockSmem<12, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 12 (__shfl_sync)
+};
+#endif
+
+// the block's warp index - on AMD with 32-lane waves the wave's, read into a scalar register: block_gemv's tile
+// addresses (tc0 + warp) are then the wave's too, a slice's load a scalar base and the lane's word offset instead of a
+// 64-bit vector address each, and `warp < nc` a scalar branch.  The same values: the same bits
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+#define EXL3_WARP() __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 5))
+#else
+#define EXL3_WARP() ((int) (threadIdx.x >> 5))
+#endif
+
+// The next chunk's input is loaded before its tile words: a wave's loads complete in issue order for its waits
+// (vmcnt), so the rotating warp's wait for its input - before the chunk store and the barrier every warp waits at -
+// no longer waits for its 8 slices of tile words too; those are needed only by the products after the barrier.
+// The same loads, the same bits
+// (kTag 1: the mixed kernels' own copy - sharing one with them changes how AMD compiles the others' arithmetic)
+template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok>
+__device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Input& x,
+                           const uint16_t* __restrict__ suh, int nc, BlockSmem<K2, Tokens>& sm) {
+    constexpr int W = Words<K2>::W, R = Words<K2>::R;
+    const int lane = threadIdx.x & 31, warp = EXL3_WARP(), g = lane >> 2, t = lane & 3;
+    const size_t sstride = (size_t) ld * W;
+    const uint32_t* tile = tr + ((size_t) (k0 / 16) * ld + tc0 + warp) * W;
+#if !defined(MAYA_USE_HIP)
+    constexpr bool kNoStage = (K2 == 8 || K2 == 12);
+#else
+    constexpr bool kNoStage = (K2 == 8);
+#endif
+    uint32_t* st = kNoStage ? nullptr : (sm.stage + warp * W);
+    const bool rot = warp < nc;
+    const int nq = (k1 - k0) / kCols;
+    uint32_t wc[8][R], wn[8][R];
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    constexpr bool kDeferX = (K2 == 8 || K2 == 12);
+#else
+    constexpr bool kDeferX = false;
+#endif
+    float xv[4], xs4[4];
+    if constexpr (!kDeferX) {
+        if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
+    }
+    load_tiles<K2>(tile, sstride, lane, wc);
+#if defined(EXL3_TC)
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#else
+    float acc[Tokens][2];
+#pragma unroll
+    for (int cc = 0; cc < Tokens; ++cc) acc[cc][0] = acc[cc][1] = 0.0f;
+#endif
+    for (int q = 0; q < nq; ++q) {
+        __half* xq = sm.xb + (q & 1) * (Tokens * kCols);
+        if constexpr (kDeferX) {
+            if (rot) {
+                float xvl[4], xsl[4];
+                chunk_load(x, suh, k0 + q * kCols, lane, xvl, xsl);
+                chunk_store(xvl, xsl, lane, xq + warp * kCols);
+            }
+        } else {
+            if (rot) chunk_store(xv, xs4, lane, xq + warp * kCols);
+        }
+        __syncthreads();
+        if (q + 1 < nq) {
+            const int nxt = k0 + (q + 1) * kCols;
+            if constexpr (!kDeferX) {
+                if (rot) chunk_load(x, suh, nxt, lane, xv, xs4);
+            }
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            else if (rot) {
+                chunk_prefetch(x, suh, nxt, lane);
+            }
+#endif
+            load_tiles<K2>(tile + (size_t) (q + 1) * 8 * sstride, sstride, lane, wn);
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            uint32_t f[4];
+            slice_frags<K2, cb, false, true>(wc[s], st, lane, f);   // (Pk: the decode GEMV's multiply)
+#if defined(EXL3_TC)
+            uint32_t b0 = 0u, b1 = 0u;
+            if (g < nc) {
+                const __half* xr = xq + g * kCols + s * 16 + 2 * t;
+                b0 = *reinterpret_cast<const uint32_t*>(xr);
+                b1 = *reinterpret_cast<const uint32_t*>(xr + 8);
+            }
+            // A: rows (outputs) g / g + 8, columns (inputs) 2t.. / 2t + 8..: steps 0,1 / 4,5 / 2,3 / 6,7
+            mma_f32(c, f[0], f[2], f[1], f[3], b0, b1);
+#elif defined(EXL3_DOT2)
+            // the pairs straight from FP16 (f[i]: steps 2i, 2i + 1; the activation's 2t, 2t + 1 / 2t + 8, 2t + 9)
+#pragma unroll
+            for (int cc = 0; cc < Tokens; ++cc)
+                if (cc < nc) {
+                    const __half* xr = xq + cc * kCols + s * 16 + 2 * t;
+                    const uint32_t xa = *reinterpret_cast<const uint32_t*>(xr);
+                    const uint32_t xb = *reinterpret_cast<const uint32_t*>(xr + 8);
+                    acc[cc][0] = dot2_acc(f[1], xb, dot2_acc(f[0], xa, acc[cc][0]));
+                    acc[cc][1] = dot2_acc(f[3], xb, dot2_acc(f[2], xa, acc[cc][1]));
+                }
+#else
+            float v[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 d = __half22float2(u2h(f[i]));
+                v[2 * i] = d.x;
+                v[2 * i + 1] = d.y;
+            }
+#pragma unroll
+            for (int cc = 0; cc < Tokens; ++cc)
+                if (cc < nc) {
+                    const __half* xr = xq + cc * kCols + s * 16 + 2 * t;
+                    const float x0 = __half2float(xr[0]), x1 = __half2float(xr[1]);
+                    const float x2 = __half2float(xr[8]), x3 = __half2float(xr[9]);
+                    #if defined(MAYA_USE_HIP)
+                    if constexpr (Tokens == 1) {
+                        acc[cc][0] = dot4_acc_exact(acc[cc][0], v, x0, x1, x2, x3);
+                        acc[cc][1] = dot4_acc_exact(acc[cc][1], v + 4, x0, x1, x2, x3);
+                    } else
+#endif
+                    {
+                        acc[cc][0] = dot4_acc(acc[cc][0], v, x0, x1, x2, x3);
+                        acc[cc][1] = dot4_acc(acc[cc][1], v + 4, x0, x1, x2, x3);
+                    }
+                }
+#endif
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s)
+#pragma unroll
+            for (int r = 0; r < R; ++r) wc[s][r] = wn[s][r];
+    }
+    __syncthreads();   // sm.out aliases sm.xb: ensure every warp finished reading sm.xb
+    const int o = warp * 16 + g;
+#if defined(EXL3_TC)
+    // c: the tile's outputs g (c[0], c[1]) and g + 8 (c[2], c[3]) for activations 2t (c[0], c[2]) and 2t + 1
+    if (2 * t < nc) {
+        sm.out[(2 * t) * kCols + o] = c[0];
+        sm.out[(2 * t) * kCols + o + 8] = c[2];
+    }
+    if (2 * t + 1 < nc) {
+        sm.out[(2 * t + 1) * kCols + o] = c[1];
+        sm.out[(2 * t + 1) * kCols + o + 8] = c[3];
+    }
+#else
+    // the 4 lanes of one g hold parts of the same two outputs
+#pragma unroll
+    for (int cc = 0; cc < Tokens; ++cc)
+        if (cc < nc) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                acc[cc][h] += xor_lane<1>(acc[cc][h]);
+                acc[cc][h] += xor_lane<2>(acc[cc][h]);
+            }
+            if (t == 0) {
+                sm.out[cc * kCols + o] = acc[cc][0];
+                sm.out[cc * kCols + o + 8] = acc[cc][1];
+            }
+        }
+#endif
+    __syncthreads();
+}
+
+// one warp: y[c] = alpha * (H(red) * svh)[c] + bias[c] for the block's 128 outputs
+__device__ __forceinline__ void epilogue(const float* red, const uint16_t* svh, float alpha, const float* bias,
+                                         float* y) {
+    const int lane = threadIdx.x & 31;
+    const int c0 = lane * 4;
+    float v[4], s[4], b[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = red[c0 + i];
+    had128(v, lane);
+    if (((uintptr_t) svh & 7u) == 0u) {
+        const uint2 u = *reinterpret_cast<const uint2*>(svh + c0);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        s[0] = f0.x;
+        s[1] = f0.y;
+        s[2] = f1.x;
+        s[3] = f1.y;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] = h2f(svh[c0 + i]);
+    }
+    if (bias != nullptr) {
+        if (((uintptr_t) bias & 15u) == 0u) {
+            const float4 b4 = *reinterpret_cast<const float4*>(bias + c0);
+            b[0] = b4.x;
+            b[1] = b4.y;
+            b[2] = b4.z;
+            b[3] = b4.w;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) b[i] = bias[c0 + i];
+        }
+    } else {
+        b[0] = b[1] = b[2] = b[3] = 0.0f;
+    }
+    if (((uintptr_t) y & 15u) == 0u) {
+        float4 o;
+        o.x = __fmaf_rn(__fmul_rn(alpha, v[0]), s[0], b[0]);
+        o.y = __fmaf_rn(__fmul_rn(alpha, v[1]), s[1], b[1]);
+        o.z = __fmaf_rn(__fmul_rn(alpha, v[2]), s[2], b[2]);
+        o.w = __fmaf_rn(__fmul_rn(alpha, v[3]), s[3], b[3]);
+        *reinterpret_cast<float4*>(y + c0) = o;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) y[c0 + i] = __fmaf_rn(__fmul_rn(alpha, v[i]), s[i], b[i]);
+    }
+}
+
+// ================================================================================================
+// END src/kernels/cuda/exl3.cu
+// ================================================================================================
+
+#define NC_EXL3_CK(call)                                                                               \
+    do {                                                                                               \
+        cudaError_t _e = (call);                                                                       \
+        if (_e != cudaSuccess) {                                                                       \
+            throw nc::error(std::string(#call " failed: ") + cudaGetErrorString(_e));                  \
+        }                                                                                              \
+    } while (0)
+
+// ---------------------------------------------------------------- NemoChonk's routed experts
+struct KNc {
+    const uint8_t* W;                 // expert e's blob: table ? table[e] (null: skipped) : W + e * stride
+    const uint8_t* const* table;
+    unsigned long long stride;
+    const int32_t* ids;               // [T k]: the picks (the token kernels)
+    const float* wts;                 // [T k]: the router weights (down)
+    const float* x;                   // up: [T][n_in]; down: [pairs][n_in] (the up's output)
+    float* y;                         // up: [pairs][n_out]; down: [pairs][n_out] slot rows
+    size_t svh, suh;                  // byte offsets in a blob (the trellis is at 0)
+    int k, n_in, n_out;
+    const int32_t *uniq, *off, *pairs, *n_uniq;   // (grouped) moe_group_kernel's CSR
+};
+
+__device__ __forceinline__ const uint8_t* nc_blob(const KNc& a, int32_t eid) {
+    const uint8_t* base = a.table != nullptr ? a.table[eid] : a.W + (unsigned long long) eid * a.stride;
+    return base != nullptr ? blob_at((unsigned long long) (uintptr_t) base) : nullptr;
+}
+
+// the engine's clamped squared ReLU (nc_iq_gpu.cu's iq_clamped_relu2, the same expression)
+__device__ __forceinline__ float nc_clamped_relu2(float v) {
+    const float tv = 16.0f * tanhf(v / 16.0f);
+    const float rv = fmaxf(tv, 0.0f);
+    return rv * rv;
+}
+
+// one warp: dst[c] = clamped_relu2((H(red) * svh)[c]) for the block's 128 outputs (the shared file's block_out with
+// the activation)
+__device__ __forceinline__ void nc_block_out_relu2(const float* red, const uint16_t* svh, float* dst) {
+    const int lane = threadIdx.x & 31;
+    const int c0 = lane * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = red[c0 + i];
+    had128(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[c0 + i] = nc_clamped_relu2(__fmul_rn(v[i], h2f(svh[c0 + i])));
+}
+
+// grid (n_out / 128, k, T): pick (t, slot)'s up rows for 128 h values, with the activation
+template <int K2, int cb>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_up_kernel(const KNc a) {
+    __shared__ __align__(16) BlockSmem<K2, 1> sm;
+    const int g = blockIdx.x, slot = blockIdx.y, t = blockIdx.z;
+    const size_t pair = (size_t) t * a.k + slot;
+    const uint8_t* blob = nc_blob(a, a.ids[pair]);
+    if (blob == nullptr) return;
+    const int warp = threadIdx.x >> 5;
+    Xin x;
+    x.f = a.x + (size_t) t * a.n_in;
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                                     (const uint16_t*) (blob + a.suh), 1, sm);
+    if (warp == 0)
+        nc_block_out_relu2(sm.out, (const uint16_t*) (blob + a.svh) + g * kCols, a.y + pair * a.n_out + g * kCols);
+}
+
+// grid (n_out / 128, k, T): pick (t, slot)'s down rows for 128 outputs, times its router weight, into its slot row
+template <int K2, int cb>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_kernel(const KNc a) {
+    __shared__ __align__(16) BlockSmem<K2, 1> sm;
+    const int g = blockIdx.x, slot = blockIdx.y, t = blockIdx.z;
+    const size_t pair = (size_t) t * a.k + slot;
+    const uint8_t* blob = nc_blob(a, a.ids[pair]);
+    if (blob == nullptr) return;
+    const int warp = threadIdx.x >> 5;
+    Xin x;
+    x.f = a.x + pair * a.n_in;
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                                     (const uint16_t*) (blob + a.suh), 1, sm);
+    if (warp == 0)
+        epilogue(sm.out, (const uint16_t*) (blob + a.svh) + g * kCols, a.wts[pair], nullptr,
+                 a.y + pair * a.n_out + g * kCols);
+}
+
+// grid (n_out / 128, experts at most): distinct expert blockIdx.y's up rows for 128 h values of each of its pairs, Tok
+// pairs a pass - the weights read and decoded once a pass
+template <int K2, int cb, int Tok>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_up_grp_kernel(const KNc a) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    const int g = blockIdx.x, u = blockIdx.y;
+    if (u >= *a.n_uniq) return;
+    const uint8_t* blob = nc_blob(a, a.uniq[u]);
+    if (blob == nullptr) return;
+    const int warp = threadIdx.x >> 5;
+    const int m0 = a.off[u], m1 = a.off[u + 1];
+    for (int mm = m0; mm < m1; mm += Tok) {
+        const int nc = (m1 - mm) < Tok ? (m1 - mm) : Tok;
+        Xin x;
+        int pr = 0;
+        if (warp < nc) {
+            pr = a.pairs[mm + warp];
+            x.f = a.x + (size_t) (pr / a.k) * a.n_in;
+        }
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                                           (const uint16_t*) (blob + a.suh), nc, sm);
+        if (warp < nc)
+            nc_block_out_relu2(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh) + g * kCols,
+                               a.y + (size_t) pr * a.n_out + g * kCols);
+        __syncthreads();
+    }
+}
+
+// grid (n_out / 128, experts at most): distinct expert blockIdx.y's down rows for 128 outputs of each of its pairs
+template <int K2, int cb, int Tok>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) nc_down_grp_kernel(const KNc a) {
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    const int g = blockIdx.x, u = blockIdx.y;
+    if (u >= *a.n_uniq) return;
+    const uint8_t* blob = nc_blob(a, a.uniq[u]);
+    if (blob == nullptr) return;
+    const int warp = threadIdx.x >> 5;
+    const int m0 = a.off[u], m1 = a.off[u + 1];
+    for (int mm = m0; mm < m1; mm += Tok) {
+        const int nc = (m1 - mm) < Tok ? (m1 - mm) : Tok;
+        Xin x;
+        int pr = 0;
+        if (warp < nc) {
+            pr = a.pairs[mm + warp];
+            x.f = a.x + (size_t) pr * a.n_in;
+        }
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) blob, a.n_out / 16, g * 8, 0, a.n_in, x,
+                                                           (const uint16_t*) (blob + a.suh), nc, sm);
+        if (warp < nc)
+            epilogue(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh) + g * kCols, a.wts[pr], nullptr,
+                     a.y + (size_t) pr * a.n_out + g * kCols);
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------- dispatch (the shared file's, mul1 only)
+// F<K2, 2>::run for K 1..8 (K2 = 2 K) and the half-integer K 1.5 / 2.5 / 3.5 (K2 3, 5, 7); false: nothing launched
+template <template <int, int> class F, typename... A>
+bool dispatch(int K2, A&&... args) {
+#define NC_EXL3_CASE(KK)                                                 \
+    case KK:                                                             \
+        F<KK, 2>::run(std::forward<A>(args)...);                         \
+        return true;
+    switch (K2) {
+        NC_EXL3_CASE(2) NC_EXL3_CASE(4) NC_EXL3_CASE(6) NC_EXL3_CASE(8) NC_EXL3_CASE(10) NC_EXL3_CASE(12)
+        NC_EXL3_CASE(14) NC_EXL3_CASE(16) NC_EXL3_CASE(3) NC_EXL3_CASE(5) NC_EXL3_CASE(7)
+        default: return false;
+    }
+#undef NC_EXL3_CASE
+}
+
+template <int K2, int cb> struct RunUp {
+    static void run(const KNc& a, int T, cudaStream_t s) {
+        nc_up_kernel<K2, cb><<<dim3((unsigned) (a.n_out / kCols), (unsigned) a.k, (unsigned) T), kThreads, 0, s>>>(a);
+    }
+};
+template <int K2, int cb> struct RunDown {
+    static void run(const KNc& a, int T, cudaStream_t s) {
+        nc_down_kernel<K2, cb><<<dim3((unsigned) (a.n_out / kCols), (unsigned) a.k, (unsigned) T), kThreads, 0, s>>>(a);
+    }
+};
+// a batch's groups hold at most its T pairs: blocks sized for 2 or 4 activations when T is that small (the shared
+// file's win_tok)
+template <int K2, int cb> struct RunUpGrp {
+    static void run(const KNc& a, int T, int max_u, cudaStream_t s) {
+        const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) max_u);
+        if (T <= 2) nc_up_grp_kernel<K2, cb, 2><<<grid, kThreads, 0, s>>>(a);
+        else if (T <= 4) nc_up_grp_kernel<K2, cb, 4><<<grid, kThreads, 0, s>>>(a);
+        else nc_up_grp_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+template <int K2, int cb> struct RunDownGrp {
+    static void run(const KNc& a, int T, int max_u, cudaStream_t s) {
+        const dim3 grid((unsigned) (a.n_out / kCols), (unsigned) max_u);
+        if (T <= 2) nc_down_grp_kernel<K2, cb, 2><<<grid, kThreads, 0, s>>>(a);
+        else if (T <= 4) nc_down_grp_kernel<K2, cb, 4><<<grid, kThreads, 0, s>>>(a);
+        else nc_down_grp_kernel<K2, cb, kTok><<<grid, kThreads, 0, s>>>(a);
+    }
+};
+
+KNc knc(uint32_t type, const uint8_t* W, const uint8_t* const* table, uint64_t stride, int n_in, int n_out, int k) {
+    if (!exl3_gpu_expert_supported(type, n_in, n_out)) {
+        throw nc::error("nc_exl3_gpu: routed expert not covered (" + std::string(type_name(type)) + ", " +
+                        std::to_string(n_in) + " -> " + std::to_string(n_out) + ")");
+    }
+    KNc a{};
+    a.W = W;
+    a.table = table;
+    a.stride = stride;
+    a.svh = (size_t) nc_exl3_svh_off(type, n_in, n_out);
+    a.suh = (size_t) nc_exl3_suh_off(type, n_in, n_out);
+    a.k = k;
+    a.n_in = n_in;
+    a.n_out = n_out;
+    return a;
+}
+
+}  // namespace
+
+bool exl3_gpu_expert_supported(uint32_t type, int64_t n_in, int64_t n_out) {
+    if (!nc_exl3_is(type) || !nc_exl3_dims_ok(type, n_in, n_out)) { return false; }
+    const int k2 = nc_exl3_k2(type);
+    // (the trellis words are read as uint32: a blob is 4-byte aligned - its stride a multiple of 4)
+    return k2 >= 2 && k2 <= 16 && (k2 % 2 == 0 || k2 == 3 || k2 == 5 || k2 == 7) && n_in <= kMaxMoeK &&
+           n_out <= kMaxMoeK && (nc_exl3_row_bytes(type, n_in) * (uint64_t) n_out) % 4u == 0u;
+}
+
+void exl3_gpu_launch_moe_up(uint32_t type, const uint8_t* W, const uint8_t* const* table, uint64_t expert_stride,
+                            int n_in, int n_out, const int32_t* ids, int k, int T, const float* x, float* y,
+                            void* stream) {
+    if (T <= 0 || k <= 0) { return; }
+    KNc a = knc(type, W, table, expert_stride, n_in, n_out, k);
+    a.ids = ids;
+    a.x = x;
+    a.y = y;
+    dispatch<RunUp>(nc_exl3_k2(type), a, T, reinterpret_cast<cudaStream_t>(stream));
+    NC_EXL3_CK(cudaGetLastError());
+}
+
+void exl3_gpu_launch_moe_down(uint32_t type, const uint8_t* W, const uint8_t* const* table, uint64_t expert_stride,
+                              int n_in, int n_out, const int32_t* ids, const float* wts, int k, int T,
+                              const float* x, float* slot_out, void* stream) {
+    if (T <= 0 || k <= 0) { return; }
+    KNc a = knc(type, W, table, expert_stride, n_in, n_out, k);
+    a.ids = ids;
+    a.wts = wts;
+    a.x = x;
+    a.y = slot_out;
+    dispatch<RunDown>(nc_exl3_k2(type), a, T, reinterpret_cast<cudaStream_t>(stream));
+    NC_EXL3_CK(cudaGetLastError());
+}
+
+void exl3_gpu_launch_moe_up_grouped(uint32_t type, const uint8_t* W, const uint8_t* const* table,
+                                    uint64_t expert_stride, int n_in, int n_out, int k, int T, int max_u,
+                                    const int32_t* uniq_eids, const int32_t* exp_off, const int32_t* sorted_pairs,
+                                    const int32_t* d_n_uniq, const float* x, float* y, void* stream) {
+    if (T <= 0 || k <= 0 || max_u <= 0) { return; }
+    KNc a = knc(type, W, table, expert_stride, n_in, n_out, k);
+    a.uniq = uniq_eids;
+    a.off = exp_off;
+    a.pairs = sorted_pairs;
+    a.n_uniq = d_n_uniq;
+    a.x = x;
+    a.y = y;
+    dispatch<RunUpGrp>(nc_exl3_k2(type), a, T, max_u, reinterpret_cast<cudaStream_t>(stream));
+    NC_EXL3_CK(cudaGetLastError());
+}
+
+void exl3_gpu_launch_moe_down_grouped(uint32_t type, const uint8_t* W, const uint8_t* const* table,
+                                      uint64_t expert_stride, int n_in, int n_out, int k, int T, int max_u,
+                                      const int32_t* uniq_eids, const int32_t* exp_off, const int32_t* sorted_pairs,
+                                      const int32_t* d_n_uniq, const float* wts, const float* x, float* slot_out,
+                                      void* stream) {
+    if (T <= 0 || k <= 0 || max_u <= 0) { return; }
+    KNc a = knc(type, W, table, expert_stride, n_in, n_out, k);
+    a.uniq = uniq_eids;
+    a.off = exp_off;
+    a.pairs = sorted_pairs;
+    a.n_uniq = d_n_uniq;
+    a.wts = wts;
+    a.x = x;
+    a.y = slot_out;
+    dispatch<RunDownGrp>(nc_exl3_k2(type), a, T, max_u, reinterpret_cast<cudaStream_t>(stream));
+    NC_EXL3_CK(cudaGetLastError());
+}
+
+}  // namespace nc
+
+#endif  // NC_HAS_EXL3_GPU
