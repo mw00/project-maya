@@ -3397,3 +3397,15 @@ Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe
 | `MAYA_Q4_GPU_PEER` | unset (probe each GPU pair) | Multi-GPU CUDA / HIP: after enabling peer access between GPUs, `maya-qwen4moe` probes each pair with a 1 MiB round-trip copy and disables peer access in both directions when a PCIe fabric silently reads back zeros (ACS/IOMMU), staging copies through the host instead. `0` or `off` forces host-staged copies for every pair (same answers; useful for troubleshooting or A/B checks). Single-GPU runs ignore it |
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
+
+## NemoChonk Nano: the CPU lane's flow pipeline
+
+On one socket, the CPU lane runs a layer's RAM experts as one "flow": a single barrier, with every thread taking the
+next up or down band as soon as it is ready. `MAYA_NC_CPU_FLOW=0` runs the same bands as two passes (all up bands,
+then all down bands) instead. The default (`1`) is today's behaviour.
+
+Each output row is still computed once, by the same kernel, so answers agree with the default within the engine's
+usual run-to-run differences. Try `0` if your CPU lane decodes slowly: on a 14-core Cascade Lake-X (i9-10940X, two RTX 30-series GPUs, about
+11,600 of the 14,300 routed experts in RAM) it raised Maya-L decode with drafting off from 28.8 to 49.2 tok/s, and
+Maya-M from 47.3 to 50.4 tok/s. Prefill is unchanged: prompts route to more than 64 distinct experts per layer, and
+those already take the two-pass path.

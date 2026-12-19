@@ -1183,7 +1183,13 @@ void mxfp4_moe_cpu_batch_impl(const MxCpuOps & ops,
     const int l_h  = L / nh;
     const int nt_p = std::max(1, pools[0]->size());
 
-    if (nh == 1 && n_uniq <= 64) {
+    // MAYA_NC_CPU_FLOW=0: take the two-pass up/down path below instead of the single-barrier flow pipeline.
+    // Same bands and kernels either way; only how the lane's threads are scheduled changes.
+    static const bool flow_on = [] {
+        const char * e = std::getenv("MAYA_NC_CPU_FLOW");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    if (nh == 1 && n_uniq <= 64 && flow_on) {
         // Single-socket flow pipeline (ds4 lesson): 1 thread-pool barrier per layer instead of 2.
         // As soon as all up bands of an expert finish, its down bands immediately enter ready_bits
         // while hq[p] is still hot in L1/L2 cache.
