@@ -1102,19 +1102,20 @@ void spec_decoder::cut(draft_proposal & p, bool trusted) const {
 void spec_decoder::record_round(size_t k, size_t kept) {
     if (adaptive_ && pol_ != nullptr && base_ == 0) {
         pol_->set_context((int64_t) s_.live->size());
+        const double v_ms = (s_.be != nullptr && s_.be->last_step_warmup()) ? 0.0 : last_verify_ms_;
         if (k == 0) {
             if (last_draft_steps_ > 0) {
-                pol_->observe_mtp(nullptr, 0, 0, last_draft_steps_, last_asked_k_, last_draft_ms_, last_verify_ms_);
+                pol_->observe_mtp(nullptr, 0, 0, last_draft_steps_, last_asked_k_, last_draft_ms_, v_ms);
             } else {
-                pol_->observe_verify(1, last_verify_ms_);
+                pol_->observe_verify(1, v_ms);
             }
         } else if (src_ == draft_source::mtp) {
             pol_->observe_mtp(prop_.step_p.empty() ? nullptr : prop_.step_p.data(), (int) k, (int) kept,
-                              last_draft_steps_, last_asked_k_, last_draft_ms_, last_verify_ms_);
+                              last_draft_steps_, last_asked_k_, last_draft_ms_, v_ms);
         } else if (src_ == draft_source::lookup) {
-            pol_->observe_lookup((int) k, (int) kept, last_match_, last_verify_ms_);
+            pol_->observe_lookup((int) k, (int) kept, last_match_, v_ms);
         } else {
-            pol_->observe_verify((int) k + 1, last_verify_ms_);
+            pol_->observe_verify((int) k + 1, v_ms);
         }
     }
     if (k > 0) {

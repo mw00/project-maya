@@ -16145,9 +16145,9 @@ __global__ void rmsnorm_add_wait_kernel(const float * __restrict__ a,
     if (threadIdx.x == 0u) {
         const uint32_t target = nc_sys_load_u32(seq_in) + seq_off;
         nc_wait_flag(done_flag, target);
-        __threadfence_system();
     }
     __syncthreads();
+    __threadfence_system();
     const int row = (int) blockIdx.x;
     const float *          ar = a + (size_t) row * n;
     const volatile float * br = b + (size_t) row * n;
@@ -16724,6 +16724,9 @@ struct Workspace {
     int64_t * d_pos0 = nullptr;
     uint32_t * d_seq = nullptr;
     int32_t * xq = nullptr, * lat_xq = nullptr;
+    const float * q8_x_src = nullptr;
+    int      q8_x_T = 0;
+    int      q8_x_nin = 0;
     uint32_t * helper_req = nullptr;
     int32_t * sel = nullptr;
     int32_t * part_id = nullptr, * id_scalar = nullptr;
@@ -23121,6 +23124,7 @@ class cuda_backend final : public backend {
     }
     uint64_t rp_bytes_at(int64_t) const override { return rp_bytes_; }
     bool state_io() const override { return false; }
+    bool last_step_warmup() const override { return last_step_warmup_; }
 
     int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
         std::vector<float> p;
@@ -24224,6 +24228,7 @@ class cuda_backend final : public backend {
     std::vector<int32_t> moe_ram_eids_, moe_stage_rslots_, moe_stage_off_;
     std::vector<uint8_t> moe_is_staged_;
     std::vector<int32_t> moe_ram_cnts_;
+    bool   last_step_warmup_ = false;
     bool   prefill_stage_ok_ = false;
     std::vector<uint32_t> hot_order_;
     std::vector<uint64_t> exp_counts_;
@@ -25039,6 +25044,7 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_HIP)
                 static const bool q8_lds_on = (env_flag("MAYA_NC_Q8_LDS") != 0);
                 if (q8_lds_on && bf16_gemv_mode_ > 0 && !ws->integrated && n_in <= 4096) {
+                    ws->q8_x_src = nullptr;
                     const int grid = std::min(blocks, std::max(1, ws->n_sm * 4));
                     if (bf16_gemv_mode_ == 2) {
                         if (relu2) { gemm_q8_0_packed_lds_nt_kernel<1, true, true><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, x, n_in, y, n_out, n_out, n_in); }
@@ -25048,9 +25054,10 @@ class cuda_backend final : public backend {
                         else       { gemm_q8_0_packed_lds_nt_kernel<1, false, false><<<grid, 256, 0, st>>>(w.q8_q, w.q8_d, x, n_in, y, n_out, n_out, n_in); }
                     }
                 } else if (q8_lds_on && bf16_gemv_mode_ > 0 && !ws->integrated && n_in > 4096) {
-                    if (!reuse_q) {
+                    if (!reuse_q || ws->q8_x_src != x || ws->q8_x_T != 1 || ws->q8_x_nin != n_in) {
                         quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(
                             x, n_in, ws->xq, ws->xd, n_in);
+                        ws->q8_x_src = x; ws->q8_x_T = 1; ws->q8_x_nin = n_in;
                     }
                     const int4 * xq4 = reinterpret_cast<const int4 *>(ws->xq);
                     const int grid = std::min(blocks, std::max(1, ws->n_sm * 4));
@@ -25064,10 +25071,11 @@ class cuda_backend final : public backend {
                 } else
 #endif
                 {
-                if (!reuse_q) {
+                if (!reuse_q || ws->q8_x_src != x || ws->q8_x_T != 1 || ws->q8_x_nin != n_in) {
                     pdl_launch(quant_x_q8_kernel, dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st,
                                x, n_in, ws->xq, ws->xd, n_in, (const int32_t *) nullptr,
                                (const uint8_t * const *) nullptr);
+                    ws->q8_x_src = x; ws->q8_x_T = 1; ws->q8_x_nin = n_in;
                 }
                 const int4 * xq4 = reinterpret_cast<const int4 *>(ws->xq);
                 if (relu2) {
@@ -25080,8 +25088,9 @@ class cuda_backend final : public backend {
                 }
 #endif
             } else if (ws != nullptr && (n_in % 128) == 0) {
-                if (!reuse_q) {
+                if (!reuse_q || ws->q8_x_src != x || ws->q8_x_T != 1 || ws->q8_x_nin != n_in) {
                     quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(x, n_in, ws->xq, ws->xd, n_in);
+                    ws->q8_x_src = x; ws->q8_x_T = 1; ws->q8_x_nin = n_in;
                 }
                 gemm_q8_0_dp4a_tile_kernel<1><<<blocks, 256, 0, st>>>(p, ws->xq, ws->xd, y, n_out, n_out, n_in);
                 if (relu2) { clamped_relu2_kernel<<<grid_for(n_out, 256), 256, 0, st>>>(y, n_out, 16.0f); }
@@ -25094,8 +25103,9 @@ class cuda_backend final : public backend {
             gemv_mxfp4_kernel<<<blocks, 256, 0, st>>>(p, x, y, n_out, n_in);
             if (relu2) { clamped_relu2_kernel<<<grid_for(n_out, 256), 256, 0, st>>>(y, n_out, 16.0f); }
         } else if (iq_gpu_is_iq_or_k(w.type) && ws != nullptr && (n_in % 256) == 0) {
-            if (!reuse_q) {
+            if (!reuse_q || ws->q8_x_src != x || ws->q8_x_T != 1 || ws->q8_x_nin != n_in) {
                 quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(x, n_in, ws->xq, ws->xd, n_in);
+                ws->q8_x_src = x; ws->q8_x_T = 1; ws->q8_x_nin = n_in;
             }
             iq_gpu_launch_dense_dp4a(w.type, p, ws->xq, ws->xd, y, n_out, n_out, n_in, 1, relu2, st);
         } else {
@@ -25112,6 +25122,7 @@ class cuda_backend final : public backend {
             return;
         }
         const int n_out = (int) w.n_out, n_in = (int) w.n_in;
+        if (!reuse_q) { ws.q8_x_src = nullptr; }
         auto apply_relu2 = [&](float * dst, int rows) {
             if (!relu2) { return; }
             if (y_stride == n_out) {
@@ -25572,6 +25583,7 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_HIP)
                     static const bool q8_lds_on = (env_flag("MAYA_NC_Q8_LDS") != 0);
                     if (q8_lds_on && bf16_gemv_mode_ > 0 && !ws.integrated && b <= 4 && n_in <= 4096) {
+                        ws.q8_x_src = nullptr;
                         const int grid = std::min(blocks, std::max(1, ws.n_sm * (b == 4 ? 3 : 4)));
                         if (bf16_gemv_mode_ == 2) {
                             if (relu2) {
@@ -25599,9 +25611,10 @@ class cuda_backend final : public backend {
                             }
                         }
                     } else if (q8_lds_on && bf16_gemv_mode_ > 0 && !ws.integrated && b <= 4 && n_in > 4096) {
-                        if (!reuse_q || T > 8 || t0 > 0) {
+                        if (!reuse_q || T > 8 || t0 > 0 || ws.q8_x_src != xb || ws.q8_x_T != b || ws.q8_x_nin != n_in) {
                             quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) b, 1u), 32, 0, st>>>(
                                 xb, x_stride, ws.xq, ws.xd, n_in);
+                            ws.q8_x_src = xb; ws.q8_x_T = b; ws.q8_x_nin = n_in;
                         }
                         const int4 * xq4 = reinterpret_cast<const int4 *>(ws.xq);
                         const int grid = std::min(blocks, std::max(1, ws.n_sm * 4));
@@ -25633,9 +25646,10 @@ class cuda_backend final : public backend {
                     } else
 #endif
                     {
-                    if (!reuse_q || T > 8 || t0 > 0) {
+                    if (!reuse_q || T > 8 || t0 > 0 || ws.q8_x_src != xb || ws.q8_x_T != b || ws.q8_x_nin != n_in) {
                         quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) b, 1u), 32, 0, st>>>(
                             xb, x_stride, ws.xq, ws.xd, n_in);
+                        ws.q8_x_src = xb; ws.q8_x_T = b; ws.q8_x_nin = n_in;
                     }
                     const int4 * xq4 = reinterpret_cast<const int4 *>(ws.xq);
                     if (relu2) {
@@ -25660,9 +25674,10 @@ class cuda_backend final : public backend {
                     }
 #endif
                 } else if ((n_in % 128) == 0 && b <= 8) {
-                    if (!reuse_q || T > 8 || t0 > 0) {
+                    if (!reuse_q || T > 8 || t0 > 0 || ws.q8_x_src != xb || ws.q8_x_T != b || ws.q8_x_nin != n_in) {
                         quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) b, 1u), 32, 0, st>>>(
                             xb, x_stride, ws.xq, ws.xd, n_in);
+                        ws.q8_x_src = xb; ws.q8_x_T = b; ws.q8_x_nin = n_in;
                     }
                     if (b == 1)      { gemm_q8_0_dp4a_tile_kernel<1><<<blocks, 256, 0, st>>>(w.d, ws.xq, ws.xd, yb, y_stride, n_out, n_in); }
                     else if (b == 2) { gemm_q8_0_dp4a_tile_kernel<2><<<blocks, 256, 0, st>>>(w.d, ws.xq, ws.xd, yb, y_stride, n_out, n_in); }
@@ -25690,9 +25705,10 @@ class cuda_backend final : public backend {
                     }
                 }
             } else if (iq_gpu_is_iq_or_k(w.type) && (n_in % 256) == 0) {
-                if (!reuse_q || T > 8 || t0 > 0) {
+                if (!reuse_q || T > 8 || t0 > 0 || ws.q8_x_src != xb || ws.q8_x_T != b || ws.q8_x_nin != n_in) {
                     quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) b, 1u), 32, 0, st>>>(
                         xb, x_stride, ws.xq, ws.xd, n_in);
+                    ws.q8_x_src = xb; ws.q8_x_T = b; ws.q8_x_nin = n_in;
                 }
                 iq_gpu_launch_dense_dp4a(w.type, w.d, ws.xq, ws.xd, yb, y_stride, n_out, n_in, b, relu2, st);
             } else {
@@ -25757,6 +25773,7 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_HIP)
         static const bool q8_lds_on = (env_flag("MAYA_NC_Q8_LDS") != 0);
         if (q8_lds_on && bf16_gemv_mode_ > 0 && !ws.integrated && T <= 4 && n_in <= 4096) {
+            ws.q8_x_src = nullptr;
             const int grid = std::min(cur_blk, std::max(1, ws.n_sm * (T == 4 ? 3 : 4)));
             if (bf16_gemv_mode_ == 2) {
                 if (T == 1)      { gemm_q8_0_packed_multi_lds_nt_kernel<1, true><<<grid, 256, 0, st>>>(mb, x, x_stride, n_in, cur_blk); }
@@ -25774,6 +25791,7 @@ class cuda_backend final : public backend {
         {
         pdl_launch(quant_x_q8_kernel, dim3((unsigned) (n_in >> 5), (unsigned) T, 1u), 32, 0, st,
                    x, x_stride, ws.xq, ws.xd, n_in, (const int32_t *) nullptr, (const uint8_t * const *) nullptr);
+        ws.q8_x_src = x; ws.q8_x_T = T; ws.q8_x_nin = n_in;
         const int4 * xq4 = reinterpret_cast<const int4 *>(ws.xq);
         if (T == 1)      { pdl_launch(gemm_q8_0_packed_multi_kernel<1>, cur_blk, 256, 0, st, mb, xq4, ws.xd, n_in); }
         else if (T == 2) { pdl_launch(gemm_q8_0_packed_multi_kernel<2>, cur_blk, 256, 0, st, mb, xq4, ws.xd, n_in); }
@@ -30229,6 +30247,10 @@ class cuda_backend final : public backend {
                 embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
                     reinterpret_cast<const float *>(w.embd_row_d), w.x, (int) E_, 1);
             }
+            // Wait for the H2D copy and embed unpack to finish reading h_embd_gather_ and w.embd_row_d
+            // before run_mtp_batch can return asynchronously on st0 and a later call reuses either buffer.
+            NCCK(cudaEventRecord(d.ev_h2d_done1, st0));
+            NCCK(cudaEventSynchronize(d.ev_h2d_done1));
         } else {
             for (int t = 0; t < T; ++t) {
                 const uint8_t * row_d = nullptr;
@@ -32780,6 +32802,7 @@ class cuda_backend final : public backend {
                           std::vector<top_nucleus> * nuc_out = nullptr,
                           int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
         if (T <= 0) { return; }
+        last_step_warmup_ = false;
         if (tp_) {
             run_tokens_batch_tp(st, tokens, embd, T, lmode, logits_out, save_vw, argmax_out, ablate,
                                 nuc_out, nuc_top_k, nuc_top_p, nuc_min_p);
@@ -32946,6 +32969,7 @@ class cuda_backend final : public backend {
             const bool need_head = (lmode != logits_mode::none || mtp_);
             const bool fuse_head = need_head && (pipe_segs_.back().di == 0);
             if (it == pipe_graphs_.end()) {
+                last_step_warmup_ = true;
                 PipeGraphEntry ent;
                 ent.execs.resize(pipe_segs_.size(), nullptr);
                 for (size_t si = 0; si < pipe_segs_.size(); ++si) {
@@ -33198,6 +33222,7 @@ class cuda_backend final : public backend {
                     auto it = cpu_moe_full_graphs_.find(fkey);
                     const bool cap_now = (it == cpu_moe_full_graphs_.end());
                     if (cap_now) {
+                        last_step_warmup_ = true;
                         cudaSetDevice(devs_[0].runtime);
                         NCCK(cudaStreamSynchronize(cur_st));
                         std::vector<int64_t> saved_kvn(st.kv.size());
