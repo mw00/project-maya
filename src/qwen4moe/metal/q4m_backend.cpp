@@ -80,6 +80,17 @@ constexpr int q4m_draft_pick_p1_nt  = 512;
 constexpr int q4m_draft_pick_p1_nb  = 64;
 constexpr int q4m_draft_pick_p2_nt  = 256;
 
+// MAYA_Q4M_ATTN (docs/qwen4moe/SWITCHES.md): 0 runs q4k_attn's own body (q4m_attn_canon); by default the Metal body
+// of metal/q4m_attn.metal (q4m_attn), which reads each K and V value once for all the query heads of its kv head.
+// Both give the same bits. Read once, at the backend's start (or at the first launch, for the kernel tests).
+bool q4m_attn_heads() {
+    static const bool on = [] {
+        const char * e = std::getenv("MAYA_Q4M_ATTN");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
 unsigned cdiv(int64_t n, int64_t d) {
     return (unsigned) ((n + d - 1) / d);
 }
@@ -539,8 +550,8 @@ void q4m_attn(q4m_ops_base & o, const q4_launch & l, const q4a_attn & a0, int ta
         q4a_attn  a = a0;
         const int n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
         a.t0        = t0;
-        o.launch(l, "q4m_attn", q4m_grid{ (unsigned) a.ns_max, (unsigned) a.kv.nkv, (unsigned) n }, q4m_attn_nt,
-                 (size_t) lds, a);
+        o.launch(l, q4m_attn_heads() ? "q4m_attn" : "q4m_attn_canon",
+                 q4m_grid{ (unsigned) a.ns_max, (unsigned) a.kv.nkv, (unsigned) n }, q4m_attn_nt, (size_t) lds, a);
         o.launch(l, "q4m_attn_merge", q4m_grid{ (unsigned) a.nh, (unsigned) n, 1u }, q4m_attn_nt,
                  (size_t) (q4a_attn_slots * 4), a);
     }
@@ -678,7 +689,7 @@ namespace {
 
 class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfast_ops {
   public:
-    explicit q4m_ops(const std::vector<int> & devices) : q4m_ops_base(devices) {}
+    explicit q4m_ops(const std::vector<int> & devices) : q4m_ops_base(devices) { (void) q4m_attn_heads(); }
 
     // q4_dev_hcfast_ops: the combine and the norm in one launch with their bits (any mode, as the canonical pair),
     // unless MAYA_Q4M_BARRIERS=0 asks for the launches as before; every other hook declines

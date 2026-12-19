@@ -52,6 +52,7 @@ otherwise. Placement by use is explained in plain words in [docs/QWEN4.md](../QW
 | `MAYA_Q4_GPU_MTP_Q4` | `1`, `0` | On a single CUDA GPU, convert an external Q8_0 drafter's separate output head to Q4_0 at load. Its hidden layers stay Q8_0. On supported HIP devices this can also convert the drafter's dense layers. Set `0` to keep the original weights. The main model verifies every draft. |
 | `MAYA_Q4_DENSE8_IMMA` | unset (as `MAYA_Q4_FITQ_IMMA`), `auto`, `on`, `off` | The same for the 8-bit dense layers (`MAYA_Q4_GPU_DENSE8`) |
 | `MAYA_Q4_SM75_TC` | `auto`, `on` / `1`, `off` / `0` | NVIDIA compute capability 7.5 (RTX 20, Quadro RTX, T4): the tensor-core kernels of this generation for the chunked DeltaNet prompt step and the attention scores, behind a self-check at the first FITQ load that compares them with the general path. They run when the check passes; on a failure the general path runs and the start line says `hmma1688:fallback`. `on` also reports when the card or the build cannot run them; `off` never uses them. A GGUF model keeps the general path. See [FITQ.md](FITQ.md), "RTX 20 class cards" |
+| `MAYA_Q4M_ATTN` | `1`, `0` | Metal: the attention kernel that reads each K and V value once for all the query heads of its kv head; `0` runs the canonical kernel's own body. The same bits either way, `--repeatable` included. Read once, at the backend's start |
 
 ## CPU
 
