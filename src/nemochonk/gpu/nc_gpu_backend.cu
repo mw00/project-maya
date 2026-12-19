@@ -16743,6 +16743,39 @@ __global__ void __launch_bounds__(512) fm_down_q4k_kernel(const uint8_t * W, con
         out[(size_t) t * n_out + r0 + threadIdx.x] = s;
     }
 }
+// one-token GEMV, Q3_K (TYPE 0) / Q4_K (TYPE 1) rows: 8 waves a group, RPW rows a wave in turn, each lane owning
+// whole 16-value segments, x staged in group memory. Optionally the clamped relu^2 of the output.
+template <int TYPE, int RPW, bool RELU2>
+__global__ void __launch_bounds__(256) fm_gemv_k_kernel(const uint8_t * W, int n_in, int n_out, const float * x,
+                                                        float * y) {
+    extern __shared__ float fm_xs[];
+    for (int i = threadIdx.x * 4; i < n_in; i += 1024) { *(float4 *) (fm_xs + i) = *(const float4 *) (x + i); }
+    __syncthreads();
+    constexpr int BB = TYPE == 0 ? 110 : 144;
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    const uint64_t rb = (uint64_t) (n_in >> 8) * BB;
+    const int S = n_in >> 4;
+    for (int q = 0; q < RPW; ++q) {
+        const int r = (blockIdx.x * 8 + wv) * RPW + q;
+        if (r >= n_out) { return; }
+        float acc = 0.0f;
+        for (int sg = lane; sg < S; sg += 32) {
+            float v[16];
+            const uint8_t * b = W + (uint64_t) r * rb + (uint64_t) (sg >> 4) * BB;
+            if (TYPE == 0) { fm_q3k_16(b, (sg & 15) * 16, v); } else { fm_q4k_16(b, (sg & 15) * 16, v); }
+            acc += fm_dot16(v, fm_xs + sg * 16);
+        }
+        acc = fm_wsum(acc);
+        if (lane == 0) {
+            if (RELU2) {
+                const float tv = 16.0f * tanhf(acc / 16.0f);
+                const float rv = fmaxf(tv, 0.0f);
+                acc = rv * rv;
+            }
+            y[r] = acc;
+        }
+    }
+}
 #endif
 
 __global__ void moe_down_reduce_kernel(const float * __restrict__ slot_out, float * __restrict__ out, int n_out,
@@ -27816,6 +27849,10 @@ class cuda_backend final : public backend {
     // ---- kernels (current device must be the workspace's device)
     static int grid_for(int n, int block) { return (n + block - 1) / block; }
 
+    static bool fp32_gemv_on() {
+        static const bool on = env_flag("MAYA_NC_FP32_GEMV") != 0;
+        return on;
+    }
     void launch_gemv(const DevMat & w, const float * x, float * y, int expert = -1, Workspace * ws = nullptr,
                      bool reuse_q = false, cudaStream_t st = 0, bool relu2 = false) {
         if (w.n_out <= 0 || w.n_in <= 0) { return; }
@@ -27984,7 +28021,27 @@ class cuda_backend final : public backend {
             if (n_in % 32) { throw error("MXFP4 matrix with n_in not a multiple of 32"); }
             gemv_mxfp4_kernel<<<blocks, 256, 0, st>>>(p, x, y, n_out, n_in);
             if (relu2) { clamped_relu2_kernel<<<grid_for(n_out, 256), 256, 0, st>>>(y, n_out, 16.0f); }
-        } else if (iq_gpu_is_iq_or_k(w.type) && ws != nullptr && (n_in % 256) == 0) {
+        }
+#if defined(MAYA_USE_HIP)
+        else if ((w.type == T_Q3_K || w.type == T_Q4_K) && fp32_gemv_on() && (n_in % 256) == 0 && n_in <= 16384) {
+            const size_t lds = (size_t) n_in * sizeof(float);
+            if (w.type == T_Q3_K) {
+                const dim3 g((unsigned) ((n_out + 7) / 8));
+                if (relu2) { fm_gemv_k_kernel<0, 1, true><<<g, 256, lds, st>>>(p, n_in, n_out, x, y); }
+                else       { fm_gemv_k_kernel<0, 1, false><<<g, 256, lds, st>>>(p, n_in, n_out, x, y); }
+            } else {
+                const dim3 g((unsigned) ((n_out + 15) / 16));
+                if (relu2) { fm_gemv_k_kernel<1, 2, true><<<g, 256, lds, st>>>(p, n_in, n_out, x, y); }
+                else       { fm_gemv_k_kernel<1, 2, false><<<g, 256, lds, st>>>(p, n_in, n_out, x, y); }
+            }
+            NCCK(cudaGetLastError());
+            if (ws != nullptr && !reuse_q) {  // later calls with reuse_q read the int8 x the dp4a path left
+                quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(x, n_in, ws->xq, ws->xd, n_in);
+                NCCK(cudaGetLastError());
+            }
+        }
+#endif
+        else if (iq_gpu_is_iq_or_k(w.type) && ws != nullptr && (n_in % 256) == 0) {
             if (!reuse_q || ws->q8_x_src != x || ws->q8_x_T != 1 || ws->q8_x_nin != n_in) {
                 quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(x, n_in, ws->xq, ws->xd, n_in);
                 ws->q8_x_src = x; ws->q8_x_T = 1; ws->q8_x_nin = n_in;
@@ -29103,6 +29160,7 @@ class cuda_backend final : public backend {
     void run_gdp(LayerGpu & l, SeqGpu & seq, Workspace & w, int T, bool save_vw, cudaStream_t st = 0) {
         auto & gs = seq.gdp[(size_t) l.gdp_index];
         const int ch = (int) m_.hp.gdp_channels();
+        tprof_mark(TP_PRE, st);
         bool fused_ok = false;
         if (T <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
             l.wgate.type == T_BF16 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
@@ -29156,6 +29214,7 @@ class cuda_backend final : public backend {
             launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, rq, st);
             launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, rq, st);
         }
+        tprof_mark(TP_GPROJ, st);
         const auto & vw = vw_gdp_[(size_t) l.gdp_index];
         if (K_ == 128 && Vh_ <= 64) {
             if (!save_vw && T > 16) {
@@ -29274,6 +29333,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaGetLastError());
             }
         }
+        tprof_mark(TP_GSCAN, st);
 #if defined(MAYA_USE_HIP)
         if (Vh_ == 64 && T > 8 && w.has_wmma && (l.wo.type == T_BF16 || l.wo.type == T_Q8_0) && (GdpV_ % 32) == 0 && w.x16 != nullptr) {
             gated_rmsnorm_fast64_kernel<<<grid_for(T * (int) G_, 8), 256, 0, st>>>(
@@ -33208,7 +33268,7 @@ class cuda_backend final : public backend {
     }
 
     // ---- MAYA_NC_TPROF=1: GPU time of decode steps (T <= 8) by phase, printed at exit ----
-    enum { TP_START = 0, TP_GDP, TP_MQA, TP_MOE, TP_DENSE, TP_NONE, TP_HEAD, TP_N };
+    enum { TP_START = 0, TP_GDP, TP_MQA, TP_MOE, TP_DENSE, TP_NONE, TP_HEAD, TP_PRE, TP_GPROJ, TP_GSCAN, TP_N };
     int tprof_on_ = -1;
     bool tprof_active_ = false;
     std::vector<cudaEvent_t> tprof_ev_;
@@ -33246,7 +33306,7 @@ class cuda_backend final : public backend {
     }
     void tprof_report() const {
         if (tprof_steps_ == 0) { return; }
-        static const char * names[TP_N] = {"start", "gdp", "mqa", "moe", "dense", "noffn", "head"};
+        static const char * names[TP_N] = {"start", "gdp-out", "mqa", "moe", "dense", "noffn", "head", "gdp-pre", "gdp-proj", "gdp-scan"};
         double tot = 0;
         for (int i = 1; i < TP_N; ++i) { tot += tprof_ms_[i]; }
         std::fprintf(stderr, "maya-nemochonk: tprof %llu steps, %.3f ms a step:", (unsigned long long) tprof_steps_,
