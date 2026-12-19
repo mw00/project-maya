@@ -2223,7 +2223,13 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     // When down uses q8_K (256-elem blocks), up bands MUST be 256 rows so each band produces 1 complete IqQ8K block.
     const int RB_q8k = 256;
 
-    if (nh == 1 && n_uniq <= 64) {
+    // MAYA_NC_CPU_FLOW=0: take the two-pass up/down path below instead of the single-barrier flow pipeline.
+    // Same bands and kernels either way; only how the lane's threads are scheduled changes.
+    static const bool flow_on = [] {
+        const char * e = std::getenv("MAYA_NC_CPU_FLOW");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    if (nh == 1 && n_uniq <= 64 && flow_on) {
         const int RB = dn_q8k ? RB_q8k : ((n_uniq <= 4) ? iq_lane_wave_rows(Fx, n_uniq, nt_p, 32, 64) : 64);
         const int GB = (Fx + RB - 1) / RB;
         const int RD = (n_uniq <= 4) ? iq_lane_wave_rows(L, n_uniq, nt_p, 16, 64)
