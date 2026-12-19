@@ -89,7 +89,14 @@ void iq_gpu_launch_moe_down_grouped_cuda_wmma(uint32_t type, const uint8_t * W, 
 void iq_gpu_dequant_to_f16(uint32_t type, const uint8_t * W, void * dst_f16,
                            int row0, int n_rows, int n_in, float w_scale, void * stream);
 
-// Dense / single-matrix dp4a GEMM for T <= 8 (supports Q6_K and all IQ/K types; optional fused clamped_relu2).
+// RDNA wave32 dense Q3_K/Q4_K/Q6_K prompt product, FP16 operands and FP32 accumulation.
+// Caller must establish device_has_hip_wmma; returns false without launching for unsupported shapes/backends.
+bool iq_gpu_launch_dense_prefill(uint32_t type, const uint8_t * W, const float * x, int x_stride,
+                                 float * y, int y_stride, int n_out, int n_in, int T,
+                                 bool relu2, void * stream);
+
+
+// Dense dp4a GEMM for T<=8, with optional fused clamped_relu2.
 void iq_gpu_launch_dense_dp4a(uint32_t type, const uint8_t * W, const void * xq, const float * xd,
                               float * y, int y_stride, int n_out, int n_in, int T,
                               bool relu2, void * stream);

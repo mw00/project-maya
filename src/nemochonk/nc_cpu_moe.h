@@ -60,6 +60,7 @@ struct PrefillStageCost {
     double head_us_per_tok     = 0.0;
     int    ring_experts        = 0;
     int    batch_experts       = 8;
+    int    wmma_probe_pairs    = 0;  // 0: legacy constant cost; otherwise scale above the measured density
 };
 
 // Fits two-term CPU prefill cost (per-expert weight streaming + per-pair compute) from two
@@ -107,6 +108,7 @@ inline int pick_prefill_stage_count(const int32_t * desc_counts, int n_ram, int 
     int best_k = 0;
     double best_t = std::max(hs_u, (double) n_ram * cpu_e + (double) total_pairs * cpu_p);
     int64_t staged_p = 0;
+    double batch_w = 0.0, completed_gpu = hs_u;
     for (int idx = 0; idx < n_ram; ++idx) {
         staged_p += desc_counts[idx];
         const int k = idx + 1;
@@ -116,8 +118,16 @@ inline int pick_prefill_stage_count(const int32_t * desc_counts, int n_ram, int 
             const double dma_wall = (k <= ring_e)
                 ? ((double) k * gpu_u)
                 : (std::max(hs_u, (double) ring_e * gpu_u) + (double) (k - ring_e) * gpu_u);
-            const double tail_w = (double) std::min(k, bat_e) * t_wmma;
-            t_gpu = std::max(hs_u + (double) k * t_wmma, dma_wall + tail_w);
+            if (cost.wmma_probe_pairs > 0) {
+                // FIFO batches wait for both their DMA and the preceding GPU batch.
+                // Below the probe density, fixed weight decoding still costs a tile.
+                batch_w += t_wmma * std::max(1.0, (double) desc_counts[idx] / cost.wmma_probe_pairs);
+                t_gpu = std::max(completed_gpu, dma_wall) + batch_w;
+                if (k % bat_e == 0) { completed_gpu = t_gpu; batch_w = 0.0; }
+            } else {
+                const double tail_w = (double) std::min(k, bat_e) * t_wmma;
+                t_gpu = std::max(hs_u + (double) k * t_wmma, dma_wall + tail_w);
+            }
         } else {
             t_gpu = (double) k * gpu_u;
         }

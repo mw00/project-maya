@@ -24254,27 +24254,44 @@ class cuda_backend final : public backend {
                             }
                             cudaSetDevice(d.runtime);
                             const int n_exp_rep = probe_banks * DevCtx::kStageBatch;
+                            // Match the runtime feeder: registered single-NUMA RAM uses direct
+                            // H2D copies. Measuring the bounce-buffer memcpy in that mode overprices
+                            // GPU staging and assigns too many prompt pairs to the CPU.
+                            const bool probe_direct = env_flag("MAYA_NC_PIN_DIRECT") != 0 &&
+                                                      pl->ram_pinned && pl->ram_n_parts == 1;
                             auto run_gpu_stage_probe = [&]() {
                                 for (int b = 0; b < probe_banks; ++b) {
-                                    for (int i = 0; i < DevCtx::kStageBatch; ++i) {
-                                        const int32_t rslot = (int32_t) ((b * DevCtx::kStageBatch + i) % (int) pl->n_ram);
-                                        uint8_t * dst_up = h_stage_up_[b] + (size_t) i * (size_t) pl->up_stride;
-                                        uint8_t * dst_dn = h_stage_dn_[b] + (size_t) i * (size_t) pl->dn_stride;
-                                        for (int X = 0; X < pl->ram_n_parts; ++X) {
-                                            std::memcpy(dst_up + (size_t) X * (size_t) pl->up_part_stride,
-                                                        pl->up_ram_parts[X] + (size_t) rslot * (size_t) pl->up_part_stride,
-                                                        (size_t) pl->up_part_stride);
-                                            std::memcpy(dst_dn + (size_t) X * (size_t) pl->dn_part_stride,
-                                                        pl->dn_ram_parts[X] + (size_t) rslot * (size_t) pl->dn_part_stride,
-                                                        (size_t) pl->dn_part_stride);
+                                    if (probe_direct) {
+                                        for (int i = 0; i < DevCtx::kStageBatch; ++i) {
+                                            const size_t slot = (size_t) ((b * DevCtx::kStageBatch + i) % (int) pl->n_ram);
+                                            NCCK(cudaMemcpyAsync(d.stage_up_d[b] + (size_t) i * pl->up_stride,
+                                                pl->up_ram_parts[0] + slot * pl->up_part_stride, pl->up_stride,
+                                                cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                                            NCCK(cudaMemcpyAsync(d.stage_dn_d[b] + (size_t) i * pl->dn_stride,
+                                                pl->dn_ram_parts[0] + slot * pl->dn_part_stride, pl->dn_stride,
+                                                cudaMemcpyHostToDevice, d.copy_h2d_stream));
                                         }
+                                    } else {
+                                        for (int i = 0; i < DevCtx::kStageBatch; ++i) {
+                                            const int32_t rslot = (int32_t) ((b * DevCtx::kStageBatch + i) % (int) pl->n_ram);
+                                            uint8_t * dst_up = h_stage_up_[b] + (size_t) i * (size_t) pl->up_stride;
+                                            uint8_t * dst_dn = h_stage_dn_[b] + (size_t) i * (size_t) pl->dn_stride;
+                                            for (int X = 0; X < pl->ram_n_parts; ++X) {
+                                                std::memcpy(dst_up + (size_t) X * (size_t) pl->up_part_stride,
+                                                            pl->up_ram_parts[X] + (size_t) rslot * (size_t) pl->up_part_stride,
+                                                            (size_t) pl->up_part_stride);
+                                                std::memcpy(dst_dn + (size_t) X * (size_t) pl->dn_part_stride,
+                                                            pl->dn_ram_parts[X] + (size_t) rslot * (size_t) pl->dn_part_stride,
+                                                            (size_t) pl->dn_part_stride);
+                                            }
+                                        }
+                                        NCCK(cudaMemcpyAsync(d.stage_up_d[b], h_stage_up_[b],
+                                                             (size_t) DevCtx::kStageBatch * (size_t) pl->up_stride,
+                                                             cudaMemcpyHostToDevice, d.copy_h2d_stream));
+                                        NCCK(cudaMemcpyAsync(d.stage_dn_d[b], h_stage_dn_[b],
+                                                             (size_t) DevCtx::kStageBatch * (size_t) pl->dn_stride,
+                                                             cudaMemcpyHostToDevice, d.copy_h2d_stream));
                                     }
-                                    NCCK(cudaMemcpyAsync(d.stage_up_d[b], h_stage_up_[b],
-                                                         (size_t) DevCtx::kStageBatch * (size_t) pl->up_stride,
-                                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
-                                    NCCK(cudaMemcpyAsync(d.stage_dn_d[b], h_stage_dn_[b],
-                                                         (size_t) DevCtx::kStageBatch * (size_t) pl->dn_stride,
-                                                         cudaMemcpyHostToDevice, d.copy_h2d_stream));
                                 }
                                 NCCK(cudaStreamSynchronize(d.copy_h2d_stream));
                             };
@@ -24314,7 +24331,7 @@ class cuda_backend final : public backend {
                                     const int T_wp    = std::min<int>(batch_max_, 128);
                                     const int k_eff   = (int) std::max<uint32_t>(1u, k_);
                                     const int n_p_max = T_wp * k_eff;
-                                    const int p_per_e = std::max<int>(1, n_p_max / bc);
+                                    const int p_per_e = std::min<int>(32, std::max<int>(1, n_p_max / bc));
                                     const int n_p     = bc * p_per_e;
                                     for (int i = 0; i < bc; ++i) { h_stage_meta_[0][i] = i; }
                                     for (int i = 0; i <= bc; ++i) { h_stage_meta_[0][kOffPos + i] = i * p_per_e; }
@@ -24428,6 +24445,7 @@ class cuda_backend final : public backend {
                                     }
                                     const double w_med = median3(w_rep[0], w_rep[1], w_rep[2]);
                                     g.cost.gpu_wmma_us_per_exp = std::min(600.0, std::max(30.0, w_med / (double) bc));
+                                    g.cost.wmma_probe_pairs = p_per_e;
                                     // Measure shared-expert dense GEMM once to calibrate Mixer+Shared+VRAM headstart per token
                                     const int T_hd = std::min<int>(batch_max_, 256);
                                     auto run_head_probe = [&]() {
@@ -24764,6 +24782,10 @@ class cuda_backend final : public backend {
 
     ~cuda_backend() override {
         tprof_report();
+        if (!tprof_ev_.empty()) {
+            cudaSetDevice(devs_[0].runtime);
+            for (auto e : tprof_ev_) { cudaEventDestroy(e); }
+        }
         if (std::getenv("MAYA_NC_LEND_STATS")) {
             std::fprintf(stderr, "maya-nemochonk: lending: %llu workspace swaps, %llu expert copies, %llu lent at exit\n",
                          (unsigned long long) ws_swaps_, (unsigned long long) lend_copied_,
@@ -28062,6 +28084,13 @@ class cuda_backend final : public backend {
         }
         const int n_out = (int) w.n_out, n_in = (int) w.n_in;
         if (!reuse_q) { ws.q8_x_src = nullptr; }
+#if defined(MAYA_USE_HIP)
+        static const bool kquant_prefill = env_flag("MAYA_NC_KQUANT_PREFILL") != 0;
+        if (kquant_prefill && ws.has_wmma &&
+            iq_gpu_launch_dense_prefill(w.type, w.d, x, x_stride, y, y_stride, n_out, n_in, T, relu2, st)) {
+            return;
+        }
+#endif
         auto apply_relu2 = [&](float * dst, int rows) {
             if (!relu2) { return; }
             if (y_stride == n_out) {
@@ -33267,7 +33296,7 @@ class cuda_backend final : public backend {
         run_sparse_kv(l, seq.kv[(size_t) l.sparse_index], w, pos0, T, st, use_sel, use_d_pos0, seq.kv_mode);
     }
 
-    // ---- MAYA_NC_TPROF=1: GPU time of decode steps (T <= 8) by phase, printed at exit ----
+    // GPU phase timings: MAYA_NC_TPROF=1 for decode (T<=8), MAYA_NC_PPROF=1 for prompts.
     enum { TP_START = 0, TP_GDP, TP_MQA, TP_MOE, TP_DENSE, TP_NONE, TP_HEAD, TP_PRE, TP_GPROJ, TP_GSCAN, TP_N };
     int tprof_on_ = -1;
     bool tprof_active_ = false;
@@ -33288,8 +33317,10 @@ class cuda_backend final : public backend {
         tprof_tag_[tprof_n_++] = tag;
     }
     void tprof_begin(int T, cudaStream_t st) {
-        if (tprof_on_ < 0) { tprof_on_ = env_flag("MAYA_NC_TPROF") == 1 ? 1 : 0; }
-        tprof_active_ = tprof_on_ == 1 && T <= 8 && !tp_;
+        if (tprof_on_ < 0) {
+            tprof_on_ = env_flag("MAYA_NC_PPROF") == 1 ? 2 : (env_flag("MAYA_NC_TPROF") == 1 ? 1 : 0);
+        }
+        tprof_active_ = !tp_ && ((tprof_on_ == 1 && T <= 8) || (tprof_on_ == 2 && T > 8));
         tprof_n_ = 0;
         tprof_mark(TP_START, st);
     }
@@ -33309,7 +33340,8 @@ class cuda_backend final : public backend {
         static const char * names[TP_N] = {"start", "gdp-out", "mqa", "moe", "dense", "noffn", "head", "gdp-pre", "gdp-proj", "gdp-scan"};
         double tot = 0;
         for (int i = 1; i < TP_N; ++i) { tot += tprof_ms_[i]; }
-        std::fprintf(stderr, "maya-nemochonk: tprof %llu steps, %.3f ms a step:", (unsigned long long) tprof_steps_,
+        std::fprintf(stderr, "maya-nemochonk: %s %llu steps, %.3f ms a step:",
+                     tprof_on_ == 2 ? "pprof" : "tprof", (unsigned long long) tprof_steps_,
                      tot / (double) tprof_steps_);
         for (int i = 1; i < TP_N; ++i) {
             std::fprintf(stderr, " %s %.3f", names[i], tprof_ms_[i] / (double) tprof_steps_);
@@ -37440,6 +37472,9 @@ class cuda_backend final : public backend {
         if (mixed_helper_) {
             process_expert_hits_and_rebalance(T);
         }
+        // Prompt appends normally request no logits; collect their timing before
+        // the next one-token head call resets the event range.
+        tprof_end();
         maybe_promote_experts(T);
     }
 
