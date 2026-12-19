@@ -467,6 +467,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     const long long pos0 = rl.on() ? (long long) m.pos() : 0;
     if (rl.on()) rl.made = -1;
     if (drafter) {
+        if (dc != nullptr) dc->alone.set_context(m.pos());
         std::vector<int> drafts;
         std::vector<float> conf;
         // (the lookup's proposal first: with one, the drafter makes its first row even past the cut - the lazy head
@@ -511,7 +512,6 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         if (lk != nullptr) lk->draft_ms = lk->draft_ms > 0.0 ? 0.9 * lk->draft_ms + 0.1 * (now_ms() - td) : now_ms() - td;
         const int made = (int) drafts.size();
         int keep = 0;
-        if (dc != nullptr) dc->alone.set_context(m.pos());
         if (dc != nullptr && cum_min < 0) {   // (the drafts under the floor; of those, the window that pays best)
             int n = 0;
             while (n < (int) drafts.size() && n < room - 1 && n < maya::spec::DraftPolicy::kMaxT - 1 &&
