@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
         for (float& v : x) v = (float) ((int) (rnd() % 40001) - 20000) / 9973.0f;
 
     size_t tot_cmp = 0, tot_diff = 0;
-    for (int k2 : {4, 5, 8}) {
+    for (int k2 : {4, 5, 6, 8}) {
         Counts ci, cf;
         run_set(k2, xi, true, ci);
         run_set(k2, xf, false, cf);
