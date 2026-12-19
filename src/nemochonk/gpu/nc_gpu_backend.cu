@@ -27030,12 +27030,18 @@ class cuda_backend final : public backend {
     static constexpr uint32_t kGpuFixedMagic   = 0x4652434Eu;  // "NCRF"
     static constexpr uint32_t kGpuFixedVersion = 2u;
 
+    static void append_raw_bytes(std::vector<uint8_t> & out, const void * p, size_t n) {
+        if (!n) { return; }
+        const size_t old = out.size();
+        out.resize(old + n);
+        std::memcpy(out.data() + old, p, n);
+    }
+
     void append_gdp_bytes(const SeqGpu & st, std::vector<uint8_t> & out) const {
-        auto put_u64 = [&](uint64_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 8); };
+        auto put_u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
         auto put_f32v = [&](const std::vector<float> & v) {
             put_u64((uint64_t) v.size());
-            const uint8_t * p = reinterpret_cast<const uint8_t *>(v.data());
-            out.insert(out.end(), p, p + v.size() * sizeof(float));
+            append_raw_bytes(out, v.data(), v.size() * sizeof(float));
         };
         const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
         const size_t s_n = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
@@ -27130,8 +27136,9 @@ class cuda_backend final : public backend {
     // serialize GDP states (and MTP last_h) for a restore point (NCRF v2 layout)
     std::vector<uint8_t> serialize_fixed(const SeqGpu & st) const {
         std::vector<uint8_t> out;
-        auto u32 = [&](uint32_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 4); };
-        auto u64 = [&](uint64_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 8); };
+        out.reserve(128);
+        auto u32 = [&](uint32_t v) { append_raw_bytes(out, &v, 4); };
+        auto u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
         u32(kGpuFixedMagic);
         u32(kGpuFixedVersion);
         u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_); u64((uint64_t) gdp_count_);
@@ -27147,8 +27154,7 @@ class cuda_backend final : public backend {
             NCCK(cudaMemcpy(lh.data(), tp_ ? st.last_h_tp[0] : st.last_h,
                             (size_t) E_ * sizeof(float), cudaMemcpyDeviceToHost));
             u64((uint64_t) lh.size());
-            const uint8_t * p = reinterpret_cast<const uint8_t *>(lh.data());
-            out.insert(out.end(), p, p + lh.size() * sizeof(float));
+            append_raw_bytes(out, lh.data(), lh.size() * sizeof(float));
         }
         return out;
     }
@@ -27296,8 +27302,8 @@ class cuda_backend final : public backend {
         }
         try {
             out.reserve(orig_sz + (size_t) total_est);
-            auto u32 = [&](uint32_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 4); };
-            auto u64 = [&](uint64_t v) { out.insert(out.end(), (const uint8_t *) &v, (const uint8_t *) &v + 8); };
+            auto u32 = [&](uint32_t v) { append_raw_bytes(out, &v, 4); };
+            auto u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
             auto append_kv_one = [&](const SeqGpu::KvSt & kv, int64_t n_rows) {
                 if (kv.n < n_rows) {
                     throw error("sequence state: internal K/V length shorter than sequence");
