@@ -21,6 +21,8 @@
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_attn.cpp"
 #    include "../../../src/qwen4moe/sycl/q4s_qsa.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_qsa_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
 #elif !defined(Q4T_LINKED_LAUNCHERS)
 #    include "../../../src/qwen4moe/gpu/q4g_attn.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_qsa.cu"
