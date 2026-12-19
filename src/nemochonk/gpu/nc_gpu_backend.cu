@@ -23229,11 +23229,23 @@ class cuda_backend final : public backend {
             const int rids_slots = std::max<int>(batch_max_, pre_hip_batch_max) * (int) std::max<uint32_t>(1, k_);
             int ssd_slots  = std::min<int>(rids_slots, (int) std::max<uint32_t>(1, n_exp_));
             // MAYA_NC_SSD_RING_SLOTS=n: the NVMe ring's expert slots a device (default: one block's experts).  The ring
-            // is the LRU cache of the NVMe tier: more slots, fewer reads when the text leaves the profile.  Never
-            // fewer than a block has experts (a batch can pick them all)
+            // is the LRU cache of the NVMe tier and pinned host memory: fewer slots leave that memory to the helper's
+            // pool (MAYA_NC_UMA_HEADROOM_GIB), where an expert stays.  Never fewer than the most experts one block
+            // can have on the NVMe (a batch can pick them all); without a lead + helper plan that is a whole block
             if (const char * rv = std::getenv("MAYA_NC_SSD_RING_SLOTS")) {
                 const int want = std::atoi(rv);
-                if (want > 0) { ssd_slots = std::min(std::max(want, (int) std::max<uint32_t>(1, n_exp_)), 8192); }
+                int floor_slots = (int) std::max<uint32_t>(1, n_exp_);
+                if (mplan.active && mplan.layer_lead_exp.size() == n_layer_ && mplan.layer_helper_exp.size() == n_layer_) {
+                    uint32_t most = mtp_is_moe ? n_exp_ - std::min(n_exp_, mplan.mtp_lead_exp + mplan.mtp_helper_exp) : 0u;
+                    for (uint32_t il = 0; il < n_layer_; ++il) {
+                        if (layer_pair_bytes[il] == 0) { continue; }
+                        most = std::max(most, n_exp_ - std::min(n_exp_, mplan.layer_lead_exp[il] + mplan.layer_helper_exp[il]));
+                    }
+                    floor_slots = (int) std::max<uint32_t>(16, most);
+                }
+                if (want > 0) { ssd_slots = std::min(std::max(want, floor_slots), 8192); }
+                std::fprintf(stderr, "maya-nemochonk: NVMe ring: %d expert slots a device (asked %d, floor %d)\n",
+                             ssd_slots, want, floor_slots);
             }
 #if defined(MAYA_USE_HIP)
             if (want_sdma_slots > 0) {
