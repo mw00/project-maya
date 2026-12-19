@@ -18582,6 +18582,8 @@ static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt
 
 static constexpr int kBatchMax = 64;
 static constexpr int kVerifyWindow = 8;
+static constexpr int kWsSmallRows = 64;      // rows of the decode workspace (decode, verify windows, MTP)
+static constexpr int kWsSmallAppend = 16;    // appends up to this many inputs run on the decode workspace
 
 struct DevMat {
     uint8_t *      d = nullptr;
@@ -18674,11 +18676,13 @@ struct Workspace {
     std::vector<nc_sumexp_t *> allocs_d;
     std::vector<int32_t *>     allocs_i;
     uint64_t                   bytes = 0;
+    std::vector<std::pair<uint8_t *, size_t>> spans;  // every allocation, for lending an idle workspace
     float * take(size_t floats) {
         float * p = nullptr;
         NCCK(cudaMalloc(&p, floats * sizeof(float)));
         NCCK(cudaMemset(p, 0, floats * sizeof(float)));
         allocs.push_back(p);
+        spans.emplace_back(reinterpret_cast<uint8_t *>(p), floats * sizeof(float));
         bytes += (uint64_t) floats * sizeof(float);
         return p;
     }
@@ -18687,6 +18691,7 @@ struct Workspace {
         NCCK(cudaMalloc(&p, n * sizeof(nc_sumexp_t)));
         NCCK(cudaMemset(p, 0, n * sizeof(nc_sumexp_t)));
         allocs_d.push_back(p);
+        spans.emplace_back(reinterpret_cast<uint8_t *>(p), n * sizeof(nc_sumexp_t));
         bytes += (uint64_t) n * sizeof(nc_sumexp_t);
         return p;
     }
@@ -18695,6 +18700,7 @@ struct Workspace {
         NCCK(cudaMalloc(&p, ints * sizeof(int32_t)));
         NCCK(cudaMemset(p, 0, ints * sizeof(int32_t)));
         allocs_i.push_back(p);
+        spans.emplace_back(reinterpret_cast<uint8_t *>(p), ints * sizeof(int32_t));
         bytes += (uint64_t) ints * sizeof(int32_t);
         return p;
     }
@@ -18884,6 +18890,7 @@ struct DevCtx {
     uint8_t *    h_ar_dma_out = nullptr;
     uint8_t *    h_ar_dma_out1 = nullptr;
     Workspace    ws;
+    Workspace    ws_alt;  // the workspace not in use: the prompt one during decode, or the decode one
     TpShard      sh;
     DevMat       output_tp;
     float *      output_norm_tp = nullptr;
@@ -22732,9 +22739,13 @@ class cuda_backend final : public backend {
             }
         }
 #endif
-        // workspaces per device (sized to each device's shard in TP mode + phase-pooled scratch arena to save VRAM)
-        for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
+        // workspaces per device (sized to each device's shard in TP mode + phase-pooled scratch arena to save VRAM).
+        // build_ws sizes one for batch_max_ rows; with ws_small it is the decode workspace of a few rows, whose
+        // batch_max_ and wave_pair_cap_ shadow the members (see ws_to_small).
+        auto build_ws = [&](size_t di_idx, Workspace & w, const int batch_max_, const bool ws_small) {
             DevCtx & d = devs_[di_idx];
+            const int wave_pair_cap_ = ws_small ? batch_max_ * (int) std::max<uint32_t>(1, k_) : this->wave_pair_cap_;
+            (void) wave_pair_cap_;
             const int64_t g_w   = tp_ ? d.sh.g_n : G_;
             const int64_t gv_w  = tp_ ? d.sh.gdp_v : GdpV_;
             const int64_t ch_w  = tp_ ? (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) : (int64_t) hp.gdp_channels();
@@ -22765,7 +22776,6 @@ class cuda_backend final : public backend {
                                    (size_t) std::min(batch_max_, 32) * std::max<uint32_t>(1, k_) * (size_t) fx_w)
                 : (size_t) batch_max_ * std::max<uint32_t>(1, k_) * (size_t) fx_w;
             cudaSetDevice(d.runtime);
-            Workspace & w = d.ws;
 #if defined(MAYA_USE_SYCL)
             w.streams = w.take((size_t) batch_max_ * S_ * E_);
             w.x = w.take((size_t) batch_max_ * E_);
@@ -23059,7 +23069,7 @@ class cuda_backend final : public backend {
                 }
             }
 #if !defined(MAYA_USE_SYCL)
-            if (tp_ || di_idx == 0) {
+            if (!ws_small && (tp_ || di_idx == 0)) {
                 NCCK(cudaHostAlloc(&d.h_nuc_max, (size_t) kVerifyWindow * sizeof(float), tp_mapped_flags));
                 NCCK(cudaHostAlloc(&d.h_nuc_nf, (size_t) kVerifyWindow * sizeof(uint32_t), tp_mapped_flags));
                 NCCK(cudaHostAlloc(&d.h_nuc_q40, (size_t) kVerifyWindow * sizeof(uint64_t), tp_mapped_flags));
@@ -23131,7 +23141,28 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
+        };
+        for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
+            build_ws(di_idx, devs_[di_idx].ws, batch_max_, false);
         }
+#if !defined(MAYA_USE_SYCL)
+        // A decode workspace of a few rows, so the prompt one can lend its VRAM to experts between prompts
+        // (MAYA_NC_WS_LEND=0 turns it off; MAYA_NC_KV_LEND=0 turns off all lending).
+        if (!tp_ && !mixed_helper_ && devs_.size() == 1 && env_flag("MAYA_NC_WS_LEND") != 0 &&
+            env_flag("MAYA_NC_KV_LEND") != 0 && batch_max_ > 4 * kWsSmallRows) {
+            bool any_ram_moe = false;
+            for (const auto & l : layers_) {
+                if (l.ffn == ffn_kind::moe && l.ram_n_parts > 0) { any_ram_moe = true; }
+            }
+            if (any_ram_moe) {
+                DevCtx & d = devs_[0];
+                d.ws_alt.has_wmma = d.ws.has_wmma;
+                d.ws_alt.integrated = d.ws.integrated;
+                build_ws(0, d.ws_alt, kWsSmallRows, true);
+                ws_lend_ = true;
+            }
+        }
+#endif
         if (tp_) {
             // Auto-detect full peer-to-peer access across selected GPUs (opt-out via MAYA_NC_AR_P2P=0)
             const int ar_p2p_env = env_flag("MAYA_NC_AR_P2P");
@@ -24713,6 +24744,13 @@ class cuda_backend final : public backend {
             d.ws.allocs.clear();
             d.ws.allocs_d.clear();
             d.ws.allocs_i.clear();
+            for (float * p : d.ws_alt.allocs) { if (p) cudaFree(p); }
+            for (nc_sumexp_t * p : d.ws_alt.allocs_d) { if (p) cudaFree(p); }
+            for (int32_t * p : d.ws_alt.allocs_i) { if (p) cudaFree(p); }
+            if (d.ws_alt.embd_row_d) { cudaFree(d.ws_alt.embd_row_d); d.ws_alt.embd_row_d = nullptr; }
+            d.ws_alt.allocs.clear();
+            d.ws_alt.allocs_d.clear();
+            d.ws_alt.allocs_i.clear();
         }
         for (auto & kv : allocs_) {
             cudaSetDevice(devs_[(size_t) kv.first].runtime);
@@ -25154,6 +25192,8 @@ class cuda_backend final : public backend {
             throw error("append: invalid verify_window size");
         }
         if (in.n > 0) { lend_reserve(st, len0 + in.n); }
+        if (in.n > kWsSmallAppend) { ws_to_big(); }
+        else if (in.n > 0) { ws_to_small(); }
         st.vw_active = false;
         append_result r;
         int64_t step = opt.chunk > 0 ? opt.chunk
@@ -25422,6 +25462,7 @@ class cuda_backend final : public backend {
         p_out.clear();
         need(seq);
         if (!mtp_ || n_max <= 0) { return 0; }
+        ws_to_small();
         SeqGpu & st = *seqs_[(size_t) seq];
         if (st.len <= 0) { throw error("draft: sequence is empty"); }
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
@@ -25547,6 +25588,7 @@ class cuda_backend final : public backend {
         p_top = 0.0f;
         need(seq);
         if (!mtp_) { return false; }
+        ws_to_small();
         SeqGpu & st = *seqs_[(size_t) seq];
         if (st.len <= 0) { return false; }
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
@@ -25605,6 +25647,7 @@ class cuda_backend final : public backend {
 #else
         need(seq);
         if (!mtp_) { return false; }
+        ws_to_small();
         SeqGpu & st = *seqs_[(size_t) seq];
         if (st.len <= 0) { return false; }
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
@@ -33134,6 +33177,7 @@ class cuda_backend final : public backend {
     void run_mtp_batch(SeqGpu & st, const int32_t * tokens, const float * embd, const float * h_in, int T,
                        bool want_h_out, float * h_out, bool want_logits) {
         if (T <= 0) { return; }
+        ws_check(T);
         DevCtx & d = devs_[0];
         Workspace & w = d.ws;
         const cudaStream_t st0 = mixed_helper_ ? d.stream : 0;
@@ -33313,6 +33357,7 @@ class cuda_backend final : public backend {
                             int32_t * best_out = nullptr, float * p_top_out = nullptr,
                             bool want_full_logits = true) {
         if (T <= 0) { return; }
+        ws_check(T);
         DevCtx & d = devs_[0];
         Workspace & w = d.ws;
         const int64_t pos0 = st.mtp_kv.n;
@@ -33330,7 +33375,7 @@ class cuda_backend final : public backend {
 #endif
         const bool mtp_all_vram = (mtp_layer_.ffn != ffn_kind::moe) ||
                                   (!mtp_layer_.has_helper && !mtp_layer_.up_table_d && mtp_layer_.exp_tier.empty());
-        const bool can_graph = mtp_graph_on && (!mtp_graph_oom_) && (T <= std::min(kVerifyWindow + 1, (int) batch_max_)) && (!mtp_token_embd_on_host_) &&
+        const bool can_graph = mtp_graph_on && !(ws_lend_ && ws_big_active_) && (!mtp_graph_oom_) && (T <= std::min(kVerifyWindow + 1, (int) batch_max_)) && (!mtp_token_embd_on_host_) &&
                                mtp_all_vram &&
 #if defined(MAYA_USE_HIP)
                                (d.sdma_slots == 0) &&
@@ -36081,6 +36126,7 @@ class cuda_backend final : public backend {
                           int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
         if (T <= 0) { return; }
         last_step_warmup_ = false;
+        ws_check(T);
         if (tp_) {
             run_tokens_batch_tp(st, tokens, embd, T, lmode, logits_out, save_vw, argmax_out, ablate,
                                 nuc_out, nuc_top_k, nuc_top_p, nuc_min_p);
@@ -36098,7 +36144,8 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && !capturing && (embd == nullptr) && (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) &&
+        const bool can_graph = graph_on && !capturing && (embd == nullptr) && !(ws_lend_ && ws_big_active_) &&
+                               (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) &&
                                (!token_embd_on_host_) && (!use_vram_stage_) &&
 #if defined(MAYA_USE_HIP)
                                (!promote_enabled_) && (devs_[0].sdma_slots == 0) &&
@@ -37357,8 +37404,12 @@ class cuda_backend final : public backend {
         uint8_t *  base = nullptr;
         size_t     rb = 0;        // bytes per context row
         size_t     floor_off = 0; // slots below this offset are not used
+        bool       ws = false;    // a prompt-workspace allocation: usable while the decode workspace runs
         std::vector<LendSlot> slots;
     };
+    bool lend_usable(const LendRegion & r, const LendSlot & sl) const {
+        return r.ws ? !ws_big_active_ : sl.off >= r.floor_off;
+    }
     std::vector<LendRegion> lend_regions_;
     std::vector<int64_t>    lend_of_;  // [layer * n_exp + e] -> (region id << 24) | slot, or -1
     int      lend_mode_ = -1;          // -1: not decided yet, 0: off, 1: on
@@ -37537,7 +37588,7 @@ class cuda_backend final : public backend {
         size_t usable = 0;
         for (const auto & r : lend_regions_) {
             for (const auto & sl : r.slots) {
-                if (sl.off >= r.floor_off) { ++usable; }
+                if (lend_usable(r, sl)) { ++usable; }
             }
         }
         const size_t n_want = std::min(usable, cands.size());
@@ -37570,7 +37621,7 @@ class cuda_backend final : public backend {
             for (; ri < lend_regions_.size(); ++ri, si = 0) {
                 LendRegion & r = lend_regions_[ri];
                 for (; si < r.slots.size(); ++si) {
-                    if (r.slots[si].layer < 0 && r.slots[si].off >= r.floor_off) { return {&r, si++}; }
+                    if (r.slots[si].layer < 0 && lend_usable(r, r.slots[si])) { return {&r, si++}; }
                 }
             }
             return {nullptr, 0};
@@ -37620,6 +37671,79 @@ class cuda_backend final : public backend {
                          (unsigned long long) lend_count_,
                          (double) (lend_count_ * lend_slot_bytes_) / (double) (1u << 30));
         }
+    }
+
+    // ---- The prompt workspace's VRAM lent to experts between prompts ----
+    // d.ws is the workspace in use; d.ws_alt the other one. The prompt workspace (batch_max_ rows) runs
+    // appends of more than kWsSmallAppend inputs; the decode workspace (kWsSmallRows rows) runs the rest, and
+    // while it does the prompt workspace's allocations hold experts. Swapping the two structs keeps every
+    // `Workspace & w = d.ws` valid, so it happens only at the entry points, with the devices idle.
+    bool ws_lend_ = false;
+    bool ws_big_active_ = true;
+    bool ws_regions_made_ = false;
+    uint64_t ws_swaps_ = 0;
+
+    void ws_check(int64_t T) const {
+        if (ws_lend_ && !ws_big_active_ && T > kWsSmallRows) {
+            throw error(strf_("cuda backend: %lld inputs on the decode workspace (%d rows)", (long long) T,
+                              kWsSmallRows));
+        }
+    }
+
+    void ws_to_big() {
+        if (!ws_lend_ || ws_big_active_) { return; }
+        lend_sync_all();
+        std::vector<uint8_t> dirty(layers_.size(), 0);
+        for (auto & r : lend_regions_) {
+            if (!r.ws) { continue; }
+            for (auto & sl : r.slots) { lend_drop(sl, dirty); }
+        }
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            if (dirty[il]) { lend_upload_layer(layers_[il]); }
+        }
+        std::swap(devs_[0].ws, devs_[0].ws_alt);
+        ws_big_active_ = true;
+        ++ws_swaps_;
+    }
+
+    void ws_to_small() {
+        if (!ws_lend_ || !ws_big_active_) { return; }
+        if (!lend_on()) { ws_lend_ = false; return; }
+        lend_sync_all();
+        std::swap(devs_[0].ws, devs_[0].ws_alt);
+        ws_big_active_ = false;
+        ++ws_swaps_;
+        if (!ws_regions_made_) {
+            ws_regions_made_ = true;
+            const size_t S = lend_slot_bytes_;
+            for (const auto & sp : devs_[0].ws_alt.spans) {
+                if (sp.second < S) { continue; }
+                LendRegion r;
+                r.id = ++lend_next_id_;
+                r.di = 0;
+                r.base = sp.first;
+                r.ws = true;
+                for (size_t top = sp.second & ~size_t(255u); top >= S; top -= S) {
+                    LendSlot sl;
+                    sl.off = top - S;
+                    r.slots.push_back(sl);
+                }
+                lend_regions_.push_back(std::move(r));
+            }
+            lend_fill();
+            uint64_t n_ws = 0, n_kv = 0;
+            for (const auto & r : lend_regions_) {
+                for (const auto & sl : r.slots) {
+                    if (sl.layer >= 0) { ++(r.ws ? n_ws : n_kv); }
+                }
+            }
+            std::fprintf(stderr, "maya-nemochonk: between prompts %llu RAM experts are lent to the prompt workspace "
+                                 "and %llu to the K/V cache's unused tail (%.2f GiB)\n",
+                         (unsigned long long) n_ws, (unsigned long long) n_kv,
+                         (double) ((n_ws + n_kv) * lend_slot_bytes_) / (double) (1u << 30));
+            return;
+        }
+        lend_fill();
     }
 
     void maybe_promote_experts(int T) {
