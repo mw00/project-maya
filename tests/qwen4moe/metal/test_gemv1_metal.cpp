@@ -6,8 +6,14 @@
 //              epilogue (scale, col, scale_silu_lo with and without y2): bit for bit q4c_gemv_row (q4_canon.h) with the
 //              CPU twin of the epilogue; an x that is not 16-byte aligned and an n_in that is not a multiple of 512
 //              (the q4k_gemv path) the same
-//   bench      with Q4_GEMV1_BENCH=1 only: us per call at the decode shapes of Qwen4-35B-A3B; weights rotated through
-//              256 MB (no SLC reuse)
+//   fast       set_fast(true): outputs of 1 .. 1024 rows (the fast kernel's; wider ones keep the canonical kernel) and
+//              n_in 256 .. 8192, against the canonical dot within
+//                |y - y_c| <= 2^-18 * sum_i |w_i x_i|
+//              (FP32 x, so only FP32 rounding: per thread fewer than n / 256 + 8 roundings of a block dot, the 32-lane
+//              simd_sum and the SG partial sums, each of terms bounded by sum |w_i x_i|); two launches give the same
+//              bits; the epilogues bit for bit their CPU twin applied to the kernel's own plain output
+//   bench      with Q4_GEMV1_BENCH=1 only: us per call at the decode shapes of Qwen4-35B-A3B, canonical and fast;
+//              weights rotated through 256 MB (no SLC reuse)
 // Without an Apple7 GPU under macOS 27 it skips (exit 77). Run from anywhere.
 
 #include "metal/q4m_ctx.h"
@@ -96,6 +102,14 @@ std::unique_ptr<q4_dev_ops> make_ops() {
     return q4::make_gpu_dev_ops(opt);
 }
 
+void set_fast(q4_dev_ops & ops, bool on) {
+    q4_dev_fb * fb = dynamic_cast<q4_dev_fb *>(&ops);
+    if (fb != nullptr) {
+        fb->set_fast_class(q4fast_attn);
+        fb->set_fast(on);
+    }
+}
+
 // The epilogue's CPU twin (gpu/q4k_gemv.h q4k_mm_store) on the dot v of row r (cs: the column's col_scale): the value,
 // and whether it goes to y2
 float epilogue(const q4a_mm & a, float cs, int r, float v, bool & to_y2) {
@@ -124,6 +138,7 @@ struct problem {
     std::vector<uint8_t> raw;
     std::vector<float>   x;      // n_in + 4 values (an x offset by one float reads 1 .. n_in)
     std::vector<float>   plain;  // q4c_gemv_row of every row with x (offset 0)
+    std::vector<float>   sabs;   // sum_i |w_i x_i| per row
     float                cs = 0.75f;
     dev_buf              w, dx, dy, dy2, dcs;
     problem(q4_dev_ops & ops, int o, int n)
@@ -137,8 +152,17 @@ struct problem {
         ops.copy(L, dx.p, x.data(), x.size() * 4);
         ops.copy(L, dcs.p, &cs, 4);
         plain.resize((size_t) o);
+        sabs.resize((size_t) o);
+        std::vector<float> dec((size_t) n);
         for (int r = 0; r < o; ++r) {
-            plain[(size_t) r] = q4c_gemv_row(q4::T_Q8_0, raw.data() + rb * (uint64_t) r, x.data(), n);
+            const uint8_t * row = raw.data() + rb * (uint64_t) r;
+            plain[(size_t) r]   = q4c_gemv_row(q4::T_Q8_0, row, x.data(), n);
+            q4::dequantize_row(q4::T_Q8_0, row, dec.data(), n);
+            double s = 0.0;
+            for (int i = 0; i < n; ++i) {
+                s += std::fabs((double) dec[(size_t) i] * (double) x[(size_t) i]);
+            }
+            sabs[(size_t) r] = (float) s;
         }
     }
     q4a_mm args(int epi, bool y2, int xoff) const {
@@ -226,12 +250,47 @@ void test_canonical(q4_dev_ops & ops, int n_out, int n_in) {
                         " rows differ from q4c_gemv_row");
 }
 
+void test_fast(q4_dev_ops & ops, int n_out, int n_in) {
+    problem            p(ops, n_out, n_in);
+    std::vector<float> y, y2, y_again, y2_again;
+    const q4a_mm       a0 = p.args(q4_epi_none, false, 0);
+    p.run(ops, a0, y, y2);
+    p.run(ops, a0, y_again, y2_again);
+    size_t same = 0, bad = 0;
+    double worst = 0.0;
+    for (int r = 0; r < n_out; ++r) {
+        same += same_bits(y[(size_t) r], y_again[(size_t) r]) ? 1 : 0;
+        const double err = std::fabs((double) y[(size_t) r] - (double) p.plain[(size_t) r]);
+        const double bar = 0x1p-18 * (double) p.sabs[(size_t) r] + 1e-30;
+        worst            = std::fmax(worst, err / bar);
+        bad += err <= bar ? 0 : 1;
+    }
+    char w[32];
+    std::snprintf(w, sizeof w, "%.3g", worst);
+    check(bad == 0, "fast " + shape_name(n_out, n_in) + ": " + std::to_string(bad) + " rows out of the bar (worst " +
+                        w + " of it)");
+    check(same == (size_t) n_out, "fast " + shape_name(n_out, n_in) + ": two launches, " +
+                                      std::to_string((size_t) n_out - same) + " rows differ");
+    for (const auto & e : k_epis) {
+        if (e[0] == q4_epi_none) {
+            continue;
+        }
+        const q4a_mm a = p.args(e[0], e[1] != 0, 0);
+        p.run(ops, a, y_again, y2_again);
+        const size_t eb = p.epi_bad(a, y, y_again, y2_again);
+        check(eb == 0, "fast " + shape_name(n_out, n_in) + " epi " + epi_name(e[0], e[1]) + ": " +
+                           std::to_string(eb) + " rows differ from the twin on the plain output");
+    }
+}
+
 void bench() {
     const std::pair<int, int> shapes[] = { { 512, 2048 },  { 260, 8192 },  { 64, 2048 },   { 2048, 512 },
                                            { 2048, 4096 }, { 12288, 2048 }, { 8192, 2048 } };
-    {
+    const char *              names[]  = { "canonical", "fast" };
+    for (int mode = 0; mode < 2; ++mode) {
         std::unique_ptr<q4_dev_ops> ops = make_ops();
-        std::printf("bench: q4m_gemv1c\n");
+        set_fast(*ops, mode == 1);
+        std::printf("bench: %s\n", names[mode]);
         for (const auto & s : shapes) {
             const int      n_out = s.first, n_in = s.second;
             const uint64_t rb = q4::row_bytes(q4::T_Q8_0, n_in), bytes = rb * (uint64_t) n_out;
@@ -288,9 +347,15 @@ int main() {
     }
     {
         std::unique_ptr<q4_dev_ops> ops = make_ops();
+        set_fast(*ops, false);
         for (const auto & s : { std::pair<int, int>{ 40, 512 }, { 64, 1024 }, { 37, 1536 }, { 260, 8192 },
                                 { 1100, 2048 }, { 300, 4096 }, { 40, 768 } }) {
             test_canonical(*ops, s.first, s.second);
+        }
+        set_fast(*ops, true);
+        for (const auto & s : { std::pair<int, int>{ 40, 256 }, { 64, 512 }, { 37, 768 }, { 1, 2048 },
+                                { 260, 8192 }, { 1024, 2048 }, { 513, 4096 }, { 2049, 512 } }) {
+            test_fast(*ops, s.first, s.second);
         }
     }
     std::printf("test_gemv1_metal: %s (%d failures)\n", failures ? "FAILED" : "ok", failures);

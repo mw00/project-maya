@@ -1428,7 +1428,8 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
 - The launchers (`metal/q4m_launch.h`, `metal/q4m_backend.cpp`): plain C++ over `q4m_ops_base::launch`, with the
   grids, work-group sizes and group-local bytes of the CUDA launchers; they read the host side of the body headers
   through the emulation's definitions of the device names. FITQ and its 8-bit group-128 repack have no Metal kernels
-  (a FITQ model is refused before the upload); the backend runs the canonical bodies only.
+  (a FITQ model is refused before the upload); the backend runs the canonical bodies, apart from the fast T = 1 Q8_0
+  GEMV below.
 - 32 KiB of group-local memory (CUDA's launches assume 48): the canonical GEMM's x tile drops its pad
   (`Q4K_GEMM_PAD` 0: exactly 32 KiB for 16 columns of 512 values), and `gdn_wy` runs the scan (the WY form's
   matrices take 34 KiB). Each keeps the bits.
@@ -1439,7 +1440,9 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   `q4m_gemv`): the shared `q4k_gemv` reads a lane's block in 2- or 4-byte pieces as the block's address allows, so the
   two halves of a 16-group take different paths, and outputs of a few hundred rows ran latency-bound. `q4m_gemv1c`
   keeps the canonical order and reads each block by aligned word loads that are the same in every lane, x by float4
-  loads (n_in a multiple of 512, x 16-byte aligned): the same bits.
+  loads (n_in a multiple of 512, x 16-byte aligned): the same bits. Under `set_fast`, outputs of at most 1024 rows take
+  `q4m_gemv1f` instead (ggml's layout: a row per work-group of four SIMD-groups, `simd_sum`, FP32 x; within
+  2^-18 * sum |w_i x_i| of the canonical dot).
 - `Q4_PROF=1`: every dispatch in a command buffer of its own and a table of GPU time per kernel at the end (copies
   and fills by size class); `Q4_PROF=2`: the host's encoding and waiting time.
 - Subnormals: Apple GPUs flush FP32 subnormal inputs, intermediates and results to zero (measured on the M4 Max:
@@ -1575,7 +1578,8 @@ section 8).
 On a Mac with an Apple7 GPU under macOS 27 (`MAYA_ENABLE_METAL`, `tests/qwen4moe/metal/`): `test_ctx_metal` (the
 context), `test_mm_metal` (every decoder, GEMV and GEMM of `Q4_WTYPES` bit for bit against `q4::dequantize_row` and
 `q4c_gemv_row`, the 128-thread norm), `test_backend_metal` (G12's suite against `make_cpu_backend`), and
-`test_gemv1_metal` (the T = 1 Q8_0 kernel of 5.7: bit for bit `q4c_gemv_row` with every epilogue), and
+`test_gemv1_metal` (the T = 1 Q8_0 kernels of 5.7: the canonical one bit for bit `q4c_gemv_row` with every epilogue,
+the fast one within its bar and the same bits twice), and
 `test_<family>_metal` for attn, decode, elem, gdn, gemm, gemv, hc, head, moe, norm, ple, qsa and selftest: the shared
 test sources with their host side built as the emulation and their kernels launched on the GPU through
 `tests/qwen4moe/metal/q4t_metal.h`. Without such a GPU every one of them exits 77 (skipped).

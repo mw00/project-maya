@@ -15,9 +15,9 @@
 //
 // Metal's 32 KiB of group-local memory: the canonical GEMM's x tile drops its padding (Q4K_GEMM_PAD 0, gpu/q4k_gemm.h)
 // and gdn_wy runs the scan (the WY form's matrices take 34 KiB). The norm runs a row per work-group (q4m_norm_row), and
-// a T = 1 GEMV of Q8_0 rows its own canonical kernel (q4m_gemv1, metal/q4m_gemv1.metal). All of these keep the bits.
-// FITQ and its 8-bit group-128 repack have no Metal kernels yet: make_gpu_backend refuses a FITQ model before any
-// upload.
+// a T = 1 GEMV of Q8_0 rows its own canonical kernel (q4m_gemv1, metal/q4m_gemv1.metal). All of these keep the bits;
+// under set_fast, a T = 1 GEMV of Q8_0 rows with at most 1024 outputs takes q4m_gemv1's fast kernel. FITQ and its
+// 8-bit group-128 repack have no Metal kernels yet: make_gpu_backend refuses a FITQ model before any upload.
 
 #if !defined(Q4_GPU_EMU)
 #    define Q4_GPU_EMU 1  // the host side of the body headers (see above); no body is compiled here
@@ -65,6 +65,7 @@ constexpr int q4m_gemv_small_rows   = 1024;  // outputs up to this many rows tak
 constexpr int q4m_gemvmc_nt         = 64;    // q4m_gemvmc_q8_*
 constexpr int q4m_gemvmc_small_rows = 1024;  // q4m_gemvmc_q8: one row a 16-group up to this many outputs, else two
 constexpr int q4m_gemv1c_nt         = 64;    // q4m_gemv1c_Q8_0 (four rows a work-group)
+constexpr int q4m_gemv1f_sg         = 4;     // q4m_gemv1f_Q8_0: SIMD-groups a work-group (one row)
 constexpr int q4m_norm_row_nt       = 256;  // q4m_norm_row
 constexpr int q4m_hc_nt             = 256;
 constexpr int q4m_moe_nt            = 256;
@@ -319,9 +320,14 @@ void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
              Q4_GEMV_NT, 0, a, &acc);
 }
 
-bool q4m_gemv1(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
+bool q4m_gemv1(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a, bool fast) {
     if (a.T != 1 || a.w.type != q4::T_Q8_0 || a.w.experts != nullptr || ((uintptr_t) a.x & 15u) != 0u ||
-        (a.cols != nullptr && a.ldx % 4 != 0) || a.w.n_in % 512 != 0) {
+        (a.cols != nullptr && a.ldx % 4 != 0)) {
+        return false;
+    }
+    // the fast kernel only where it measured faster than the canonical one: outputs of up to 1024 rows
+    fast = fast && a.w.n_out <= q4m_gemv_small_rows;
+    if (!fast && a.w.n_in % 512 != 0) {
         return false;
     }
     q4a_check_mm(a, "gemv");
@@ -329,6 +335,11 @@ bool q4m_gemv1(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
         return true;
     }
     const q4m_access acc = acc_mm(a);
+    if (fast) {
+        o.launch(l, "q4m_gemv1f_Q8_0", q4m_grid{ (unsigned) a.w.n_out, 1u, 1u }, 32 * q4m_gemv1f_sg,
+                 (size_t) q4m_gemv1f_sg * sizeof(float), a, &acc);
+        return true;
+    }
     o.launch(l, "q4m_gemv1c_Q8_0", q4m_grid{ cdiv(a.w.n_out, q4m_gemv1c_nt / 16), 1u, 1u }, q4m_gemv1c_nt, 0, a,
              &acc);
     return true;
@@ -803,7 +814,7 @@ class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfas
                         k.col_scale = a.col_scale + t0;
                     }
                 }
-                if (!q4m_gemv1(*this, l, k)) {
+                if (!q4m_gemv1(*this, l, k, fast_)) {
                     q4m_gemv(*this, l, k);
                 }
             }
@@ -869,7 +880,8 @@ class q4m_ops final : public q4m_ops_base, public q4_dev_fb, public q4_dev_hcfas
                         ")");
     }
 
-    bool fast_ = false;  // the schedule's fast-path switch (the canonical bodies run either way, for now)
+    bool fast_ = false;  // the schedule's fast-path switch (of the families here only the T = 1 Q8_0 GEMV has a fast
+                         // kernel: q4m_gemv1)
 };
 
 }  // namespace
