@@ -103,6 +103,13 @@ static_assert(k_msl_4_1 == MTLLanguageVersion4_1, "MTLLanguageVersion4_1 is (4 <
 constexpr size_t k_stage_bytes = (size_t) 16 << 20;  // the staging ring of pageable uploads
 constexpr size_t k_args_bytes  = (size_t) 4 << 20;   // the ring of argument structs above setBytes' 4 KiB
 constexpr size_t k_set_bytes   = 4096;               // setBytes' limit
+// A queue's work goes to the GPU in pieces, so the GPU starts while the host encodes the rest of a step: the open
+// command buffer is committed after k_piece_first dispatches once the queue has drained, and each later piece takes
+// k_piece_grow times the dispatches of the one before (up to k_piece_max). A fence orders a piece before the command
+// buffer after it: a wait for the queue's shared event there costs the GPU tens of microseconds a command buffer.
+constexpr uint32_t k_piece_first = 16;
+constexpr uint32_t k_piece_grow  = 4;
+constexpr uint32_t k_piece_max   = 1024;
 
 }  // namespace
 
@@ -152,6 +159,11 @@ struct q4m_ops_base::impl {
         id<MTLCommandBuffer>         cb;            // open command buffer, or nil
         id<MTLComputeCommandEncoder> enc;           // open encoder on cb, or nil
         id<MTLCommandBuffer>         last;          // the last committed one
+        std::vector<id<MTLCommandBuffer>> unchecked;  // committed before last and not yet checked for an error
+        id<MTLFence>                 fence;         // updated at the end of a piece, waited for after it
+        bool                         after_piece = false;  // last is a piece: ev does not cover it yet
+        uint32_t                     n_open = 0;    // dispatches encoded on cb
+        uint32_t                     piece  = k_piece_first;  // the dispatches cb takes before it is committed
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> waits;  // to encode at the start of the next one
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> cb_waits;  // the other queue's values cb waits for
         mem_block                    args;          // the ring of large argument structs
@@ -277,14 +289,18 @@ struct q4m_ops_base::impl {
 
     id<MTLComputeCommandEncoder> encoder(queue_state & s) {
         commit_residency();
+        bool wait_fence = false;
         if (s.cb == nil) {
             s.cb = [s.q commandBufferWithUnretainedReferences];
             if (s.cb == nil) {
                 ctx_fail("no command buffer");
             }
             // the queue's order: after the command buffer before this one (untracked buffers order nothing by
-            // themselves), and after the events event_wait asked for
-            if (s.committed > 0) {
+            // themselves; a piece by the fence, any other by the event), and after the events event_wait asked for
+            if (s.after_piece) {
+                wait_fence    = true;
+                s.after_piece = false;
+            } else if (s.committed > 0) {
                 [s.cb encodeWaitForEvent:s.ev value:s.committed];
             }
             for (auto & w : s.waits) {
@@ -298,6 +314,9 @@ struct q4m_ops_base::impl {
             if (s.enc == nil) {
                 ctx_fail("no compute encoder");
             }
+            if (wait_fence) {
+                [s.enc waitForFence:s.fence];
+            }
         }
         return s.enc;
     }
@@ -305,7 +324,9 @@ struct q4m_ops_base::impl {
     // Commit the open command buffer (signalling the queue's next event value); returns that value (or the last one).
     uint64_t commit(queue_state & s) {
         if (s.cb == nil) {
-            if (!s.waits.empty()) {  // waits with no work after them still order what comes later: encode them now
+            // waits with no work after them still order what comes later, and a piece needs the event's next value
+            // after it: encode them now
+            if (!s.waits.empty() || s.after_piece) {
                 encoder(s);
             } else {
                 return s.committed;
@@ -344,9 +365,7 @@ struct q4m_ops_base::impl {
           }
         }];
         [s.cb commit];
-        ++n_commits;
-        s.last      = s.cb;
-        s.cb        = nil;
+        committed_cb(s);
         s.committed = v;
         return v;
     }
@@ -370,6 +389,54 @@ struct q4m_ops_base::impl {
         }
     }
 
+    // Commit the open command buffer as a piece of the work: no event value, the fence orders what follows it.
+    void commit_piece(queue_state & s) {
+        [s.enc updateFence:s.fence];
+        [s.enc endEncoding];
+        s.enc = nil;
+        pend_clear(s);  // the next command buffer starts after this one ends (its fence wait)
+        // the other queue's values it waits for: on the host, as in commit
+        if (host_waits) {
+            for (auto & w : s.cb_waits) {
+                wait_value(w.first, w.second);
+            }
+        }
+        s.cb_waits.clear();
+        // A failed piece: its error is noted and the value of the commit after it (the first to signal one) is set,
+        // as in commit, in case the command buffers after it wait on its fence for ever.
+        id<MTLSharedEvent> ev   = s.ev;
+        const uint64_t     v    = s.committed + 1;
+        impl *             self = this;
+        [s.cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+          if (cb.status == MTLCommandBufferStatusError) {
+              self->note_error("a command buffer failed: " + ns_err(cb.error));
+              if (ev.signaledValue < v) {
+                  ev.signaledValue = v;
+              }
+          }
+        }];
+        [s.cb commit];
+        committed_cb(s);
+        s.after_piece = true;
+    }
+
+    void committed_cb(queue_state & s) {
+        ++n_commits;
+        if (s.last != nil) {
+            s.unchecked.push_back(s.last);
+            if (s.unchecked.size() >= 64) {  // a queue that has not drained for long: check the finished ones now
+                size_t k = 0;
+                while (k < s.unchecked.size() && s.unchecked[k].status >= MTLCommandBufferStatusCompleted) {
+                    check_cb(s.unchecked[k++]);
+                }
+                s.unchecked.erase(s.unchecked.begin(), s.unchecked.begin() + (std::ptrdiff_t) k);
+            }
+        }
+        s.last   = s.cb;
+        s.cb     = nil;
+        s.n_open = 0;
+    }
+
     void check_cb(id<MTLCommandBuffer> cb) {
         if (cb != nil && cb.status == MTLCommandBufferStatusError) {
             note_error("a command buffer failed: " + ns_err(cb.error));
@@ -383,9 +450,15 @@ struct q4m_ops_base::impl {
             [s.last waitUntilCompleted];
             host_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             ++n_drains;
+            for (id<MTLCommandBuffer> c : s.unchecked) {  // before last on the queue: finished, or about to be
+                [c waitUntilCompleted];
+                check_cb(c);
+            }
+            s.unchecked.clear();
             check_cb(s.last);
             s.last = nil;
         }
+        s.piece    = k_piece_first;  // the GPU is idle: the next step's first piece starts it soon
         s.args_pos = 0;
         check_async();
     }
@@ -525,6 +598,10 @@ struct q4m_ops_base::impl {
             pl.s += cb.GPUEndTime - cb.GPUStartTime;
             ++pl.calls;
         }
+        if (s.cb != nil && ++s.n_open >= s.piece) {  // the GPU runs this piece while the host encodes the next
+            commit_piece(s);
+            s.piece = std::min(s.piece * k_piece_grow, k_piece_max);
+        }
     }
 
     void prof_print() {
@@ -657,9 +734,10 @@ q4m_ops_base::q4m_ops_base(const std::vector<int> & devices) : p_(new impl) {
             ctx_fail("residency set: " + ns_err(err));
         }
         for (auto & s : m.qs) {
-            s.q  = [m.dev newCommandQueue];
-            s.ev = [m.dev newSharedEvent];
-            if (s.q == nil || s.ev == nil) {
+            s.q     = [m.dev newCommandQueue];
+            s.ev    = [m.dev newSharedEvent];
+            s.fence = [m.dev newFence];
+            if (s.q == nil || s.ev == nil || s.fence == nil) {
                 ctx_fail("no command queue");
             }
             [s.q addResidencySet:m.resident];
