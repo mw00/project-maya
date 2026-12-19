@@ -18748,6 +18748,9 @@ struct LayerGpu {
     uint8_t * dn_ram_parts[nc::kMaxNumaPools] = {};
     int       ram_n_parts = 0;
     uint64_t  up_part_stride = 0, dn_part_stride = 0;
+    // RAM tier read in place from the mapped GGUF (MAYA_NC_RAM_ZERO_COPY, the Windows default): up/dn_ram_parts[0]
+    // are the file's expert tensors, an expert's RAM slot is its own id, and nothing is ever written to them.
+    bool      ram_zero_copy = false;
     uint32_t  n_vram = 0, n_ram = 0;
     uint32_t  layer_idx = 0;
     const uint8_t * h_up_src = nullptr;
@@ -21170,11 +21173,46 @@ class cuda_backend final : public backend {
                                 const int nh = moe_numa_n_;
                                 const uint64_t up_ps = l.up_stride / (uint64_t) nh;
                                 const uint64_t dn_ps = l.dn_stride / (uint64_t) nh;
+                                // Zero-copy RAM tier: with one NUMA node the copy below is the file's expert bytes in
+                                // another order, and the mapping stays open anyway (embeddings on the host, the MTP
+                                // block).  On Windows the copy is private memory charged to the commit limit on top of
+                                // the mapped pages (~40 GiB twice for NemoChonk MXFP4), so there the RAM slots are the
+                                // file itself by default - on the AMD (HIP) build, the one measured; NVIDIA builds keep
+                                // the copy.  MAYA_NC_RAM_ZERO_COPY=0 restores the copy, =1 turns zero-copy on anywhere.
+#if defined(_WIN32) && defined(MAYA_USE_HIP)
+                                const bool zc_default = true;
+#else
+                                const bool zc_default = false;
+#endif
+                                const int  zc_env    = env_flag("MAYA_NC_RAM_ZERO_COPY");
+                                const bool zero_copy = (nh == 1) && l.h_up_src && l.h_dn_src &&
+                                                       (zc_env == 1 || (zc_env != 0 && zc_default));
                                 bool alloc_ok = true;
-                                for (int X = 0; X < nh; ++X) {
-                                    l.up_ram_parts[X] = alloc_aligned64((size_t) n_ram * (size_t) up_ps);
-                                    l.dn_ram_parts[X] = alloc_aligned64((size_t) n_ram * (size_t) dn_ps);
-                                    if (!l.up_ram_parts[X] || !l.dn_ram_parts[X]) { alloc_ok = false; break; }
+                                if (zero_copy) {
+                                    l.up_ram_parts[0] = const_cast<uint8_t *>(l.h_up_src);
+                                    l.dn_ram_parts[0] = const_cast<uint8_t *>(l.h_dn_src);
+                                } else {
+                                    for (int X = 0; X < nh; ++X) {
+                                        l.up_ram_parts[X] = alloc_aligned64((size_t) n_ram * (size_t) up_ps);
+                                        l.dn_ram_parts[X] = alloc_aligned64((size_t) n_ram * (size_t) dn_ps);
+                                        if (!l.up_ram_parts[X] || !l.dn_ram_parts[X]) { alloc_ok = false; break; }
+                                    }
+                                }
+                                if (alloc_ok && zero_copy) {
+                                    // Fault the RAM experts' pages in now, as the copy did, so the first tokens do not
+                                    // wait for the drive: one read per 4 KiB page, on the CPU pool.
+                                    std::atomic<uint64_t> sink{0};
+                                    moe_cpu_pools_[0]->parallel_for((int64_t) n_ram, [&](int64_t j0, int64_t j1) {
+                                        uint64_t acc = 0;
+                                        for (int64_t j = j0; j < j1; ++j) {
+                                            const uint32_t e = ord[n_vram + (uint32_t) j];
+                                            const volatile uint8_t * pu = l.h_up_src + (size_t) e * (size_t) l.up_stride;
+                                            const volatile uint8_t * pd = l.h_dn_src + (size_t) e * (size_t) l.dn_stride;
+                                            for (uint64_t o = 0; o < l.up_stride; o += 4096u) { acc += pu[o]; }
+                                            for (uint64_t o = 0; o < l.dn_stride; o += 4096u) { acc += pd[o]; }
+                                        }
+                                        sink.fetch_add(acc, std::memory_order_relaxed);
+                                    }, 1);
                                 }
                                 if (alloc_ok) {
                                     std::function<void(int64_t, int64_t)> copy_fns[nc::kMaxNumaPools];
@@ -21191,7 +21229,9 @@ class cuda_backend final : public backend {
                                             }
                                         };
                                     }
-                                    if (nh == 1) {
+                                    if (zero_copy) {
+                                        // (no copy: the slots are the mapped file, freed with the model)
+                                    } else if (nh == 1) {
                                         moe_cpu_pools_[0]->parallel_for((int64_t) n_ram, copy_fns[0], 1);
                                     } else {
                                         for (int X = 1; X < nh; ++X) { moe_cpu_pools_[(size_t) X]->start((int64_t) n_ram, copy_fns[X], 1); }
@@ -21200,10 +21240,13 @@ class cuda_backend final : public backend {
                                         moe_cpu_pools_[0]->wait();
                                         for (int X = 1; X < nh; ++X) { moe_cpu_pools_[(size_t) X]->wait(); }
                                     }
-                                    for (int X = 0; X < nh; ++X) {
-                                        host_plain_allocs_.push_back(l.up_ram_parts[X]);
-                                        host_plain_allocs_.push_back(l.dn_ram_parts[X]);
+                                    if (!zero_copy) {
+                                        for (int X = 0; X < nh; ++X) {
+                                            host_plain_allocs_.push_back(l.up_ram_parts[X]);
+                                            host_plain_allocs_.push_back(l.dn_ram_parts[X]);
+                                        }
                                     }
+                                    l.ram_zero_copy  = zero_copy;
                                     l.ram_n_parts    = nh;
                                     l.up_part_stride = up_ps;
                                     l.dn_part_stride = dn_ps;
@@ -21224,7 +21267,7 @@ class cuda_backend final : public backend {
                                         l.backing_tier[e] = 1;
                                         l.backing_up_h[e] = nullptr;
                                         l.backing_dn_h[e] = nullptr;
-                                        l.ram_slot_of[e] = (int32_t) j;
+                                        l.ram_slot_of[e] = zero_copy ? (int32_t) e : (int32_t) j;
                                         l.ram_slot_eid[j] = e;
                                         l.up_ptrs_h[e] = nullptr;
                                         l.dn_ptrs_h[e] = nullptr;
@@ -24464,7 +24507,7 @@ class cuda_backend final : public backend {
             };
             auto check_layer = [&](const LayerGpu & l) {
                 if (need_map) { return; }
-                if (l.has_ssd || l.cpu_in_place || l.has_helper || l.has_host_stage) {
+                if (l.has_ssd || l.cpu_in_place || l.has_helper || l.has_host_stage || l.ram_zero_copy) {
                     need_map = true;
                     return;
                 }
@@ -37192,8 +37235,10 @@ class cuda_backend final : public backend {
                     }
                     uint8_t * v_up = l.up_vram_d + (size_t) sp.vslot * l.up_stride;
                     uint8_t * v_dn = l.dn_vram_d + (size_t) sp.vslot * l.dn_stride;
-                    NCCK(cudaMemcpyAsync(d.swap_tmp_up_h + j * (size_t) l.up_stride, v_up, l.up_stride, cudaMemcpyDeviceToHost, 0));
-                    NCCK(cudaMemcpyAsync(d.swap_tmp_dn_h + j * (size_t) l.dn_stride, v_dn, l.dn_stride, cudaMemcpyDeviceToHost, 0));
+                    if (!l.ram_zero_copy) {   // (zero-copy: the evicted expert's bytes are already in the file)
+                        NCCK(cudaMemcpyAsync(d.swap_tmp_up_h + j * (size_t) l.up_stride, v_up, l.up_stride, cudaMemcpyDeviceToHost, 0));
+                        NCCK(cudaMemcpyAsync(d.swap_tmp_dn_h + j * (size_t) l.dn_stride, v_dn, l.dn_stride, cudaMemcpyDeviceToHost, 0));
+                    }
                 }
                 for (size_t j = 0; j < bn; ++j) {
                     const SwapPair & sp = batch[b0 + j];
@@ -37207,17 +37252,21 @@ class cuda_backend final : public backend {
                     const SwapPair & sp = batch[b0 + j];
                     const uint8_t * out_up = d.swap_tmp_up_h + j * (size_t) l.up_stride;
                     const uint8_t * out_dn = d.swap_tmp_dn_h + j * (size_t) l.dn_stride;
-                    for (int X = 0; X < nh; ++X) {
-                        std::memcpy(l.up_ram_parts[X] + (size_t) sp.rslot * up_ps, out_up + (size_t) X * up_ps, up_ps);
-                        std::memcpy(l.dn_ram_parts[X] + (size_t) sp.rslot * dn_ps, out_dn + (size_t) X * dn_ps, dn_ps);
+                    // zero-copy: the RAM slots are the read-only file, the evicted expert's slot is its own id
+                    const int32_t out_rslot = l.ram_zero_copy ? (int32_t) sp.out_eid : sp.rslot;
+                    if (!l.ram_zero_copy) {
+                        for (int X = 0; X < nh; ++X) {
+                            std::memcpy(l.up_ram_parts[X] + (size_t) sp.rslot * up_ps, out_up + (size_t) X * up_ps, up_ps);
+                            std::memcpy(l.dn_ram_parts[X] + (size_t) sp.rslot * dn_ps, out_dn + (size_t) X * dn_ps, dn_ps);
+                        }
                     }
                     uint8_t * v_up = l.up_vram_d + (size_t) sp.vslot * l.up_stride;
                     uint8_t * v_dn = l.dn_vram_d + (size_t) sp.vslot * l.dn_stride;
                     l.exp_tier[sp.out_eid] = 1u;
                     l.backing_tier[sp.out_eid] = 1u;
                     l.vram_slot_of[sp.out_eid] = -1;
-                    l.ram_slot_of[sp.out_eid] = sp.rslot;
-                    if ((size_t) sp.rslot < l.ram_slot_eid.size()) { l.ram_slot_eid[(size_t) sp.rslot] = sp.out_eid; }
+                    l.ram_slot_of[sp.out_eid] = out_rslot;
+                    if (!l.ram_zero_copy && (size_t) sp.rslot < l.ram_slot_eid.size()) { l.ram_slot_eid[(size_t) sp.rslot] = sp.out_eid; }
                     l.up_ptrs_h[sp.out_eid] = nullptr;
                     l.dn_ptrs_h[sp.out_eid] = nullptr;
 
