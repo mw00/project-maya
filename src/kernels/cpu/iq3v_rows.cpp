@@ -701,14 +701,16 @@ void pass_zt(int f, const uint8_t* w, size_t rb, int nb, const block_q8_K* const
     if (f == 0) rows3z<NT>(w, rb, nb, y, o, r0, r1);
     else if (f == 1) rows4z<NT>(w, rb, nb, y, o, r0, r1);
     else if (f == 2) rowsqz<NT>(w, rb, nb, y, o, r0, r1);
-    else if (f == 3) rows3sz<NT>(w, rb, nb, y, o, r0, r1);
-    else if (f == 4) rows3xxsg<NT>(w, rb, nb, y, o, r0, r1);
+    else rows3sz<NT>(w, rb, nb, y, o, r0, r1);
+}
+template <int NT>
+void pass_clxt(int f, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
+    if (f == 4) rows3xxsg<NT>(w, rb, nb, y, o, r0, r1);
     else if (f == 5) rows3sg<NT>(w, rb, nb, y, o, r0, r1);
     else if (f == 6) rows2xxsg<NT>(w, rb, nb, y, o, r0, r1);
     else rows2sg<NT>(w, rb, nb, y, o, r0, r1);
 }
-// the AVX-512 forms' rows for part 1's pass (f: 0 IQ3_XXS v5, 1 IQ4_XS v3, 2 Q4X v3, 3 IQ3_S v1,
-// 4 IQ3_XXS v6 CLX, 5 IQ3_S v2 CLX, 6 IQ2_XXS v4 CLX, 7 IQ2_S v4 CLX), nt 1-4 tokens
+// the AVX-512 forms' rows for part 1's pass (f: 0 IQ3_XXS v5, 1 IQ4_XS v3, 2 Q4X v3, 3 IQ3_S v1), nt 1-4 tokens
 void pass_z(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
             int r1) {
     switch (nt) {
@@ -718,25 +720,76 @@ void pass_z(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K
         default: pass_zt<4>(f, w, rb, nb, y, o, r0, r1); break;
     }
 }
+// Cascade Lake AVX-512 VNNI gather rows for part 1 (f: 4 IQ3_XXS v6, 5 IQ3_S v2, 6 IQ2_XXS v4, 7 IQ2_S v4), nt 1-8
+void pass_clx(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
+              int r1) {
+    switch (nt) {
+        case 1: pass_clxt<1>(f, w, rb, nb, y, o, r0, r1); break;
+        case 2: pass_clxt<2>(f, w, rb, nb, y, o, r0, r1); break;
+        case 3: pass_clxt<3>(f, w, rb, nb, y, o, r0, r1); break;
+        case 4: pass_clxt<4>(f, w, rb, nb, y, o, r0, r1); break;
+        case 5: pass_clxt<5>(f, w, rb, nb, y, o, r0, r1); break;
+        case 6: pass_clxt<6>(f, w, rb, nb, y, o, r0, r1); break;
+        case 7: pass_clxt<7>(f, w, rb, nb, y, o, r0, r1); break;
+        default: pass_clxt<8>(f, w, rb, nb, y, o, r0, r1); break;
+    }
+}
 }  // namespace maya::kernels::cpu::iq3v
 #else
 #if IQ3V_PART == 1
 }  // namespace
 void pass_z(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
             int r1);   // (iq3v_rows_z.cpp)
+void pass_clx(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
+              int r1);   // (iq3v_rows_z.cpp)
 namespace {
-#define IQ3V_ZROWS_F(zf, fn) pass_z((zf), NT, w, rb, nb, y, o, r0, r1)
+#define IQ3V_ZROWS(fn) pass_z(f, NT, w, rb, nb, y, o, r0, r1)
 #else
-#define IQ3V_ZROWS_F(zf, fn) fn<NT>(w, rb, nb, y, o, r0, r1)
+#define IQ3V_ZROWS(fn) fn<NT>(w, rb, nb, y, o, r0, r1)
+template <int NT>
+void pass_clxt(int f, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
+    if (f == 4) rows3xxsg<NT>(w, rb, nb, y, o, r0, r1);
+    else if (f == 5) rows3sg<NT>(w, rb, nb, y, o, r0, r1);
+    else if (f == 6) rows2xxsg<NT>(w, rb, nb, y, o, r0, r1);
+    else rows2sg<NT>(w, rb, nb, y, o, r0, r1);
+}
+void pass_clx(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
+              int r1) {
+    switch (nt) {
+        case 1: pass_clxt<1>(f, w, rb, nb, y, o, r0, r1); break;
+        case 2: pass_clxt<2>(f, w, rb, nb, y, o, r0, r1); break;
+        case 3: pass_clxt<3>(f, w, rb, nb, y, o, r0, r1); break;
+        case 4: pass_clxt<4>(f, w, rb, nb, y, o, r0, r1); break;
+        case 5: pass_clxt<5>(f, w, rb, nb, y, o, r0, r1); break;
+        case 6: pass_clxt<6>(f, w, rb, nb, y, o, r0, r1); break;
+        case 7: pass_clxt<7>(f, w, rb, nb, y, o, r0, r1); break;
+        default: pass_clxt<8>(f, w, rb, nb, y, o, r0, r1); break;
+    }
+}
 #endif
-#define IQ3V_ZROWS(fn) IQ3V_ZROWS_F(f, fn)
 
-// rows [r0, r1) of format f (0 IQ3_XXS, 1 IQ4_XS, 2 Q4X, 3 IQ3_S, 6 IQ2_XXS CLX, 7 IQ2_S CLX), form v, NT tokens
+// 8-token batching for Cascade Lake AVX-512 VNNI gather forms (32 ZMM registers hold 8 token accumulators without
+// spilling, halving weight DRAM reads and gather/pdep unpacks on 5-8 token verify windows and multi-stream batches)
+void rows_clx8(int f, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
+               int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const block_q8_K* y[8];
+        float* o[8];
+        const int c = nt - t0 < 8 ? nt - t0 : 8;
+        for (int t = 0; t < c; ++t) {
+            y[t] = (const block_q8_K*) act[t0 + t];
+            o[t] = out[t0 + t];
+        }
+        pass_clx(f, c, w, rb, nb, y, o, r0, r1);
+    }
+}
+
+// rows [r0, r1) of format f (0 IQ3_XXS, 1 IQ4_XS, 2 Q4X, 3 IQ3_S), form v, NT tokens
 template <int NT>
 void pass(int f, int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
     if (f == 0) {
         switch (v) {
-            case 6: return IQ3V_ZROWS_F(4, rows3xxsg);
             case 5: return IQ3V_ZROWS(rows3z);
 #if defined(IQ3V_AVXVNNI)
             case 2: return a2v::rows3g<NT>(w, rb, nb, y, o, r0, r1);
@@ -755,11 +808,8 @@ void pass(int f, int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* c
     }
     if (f == 3) {
         if (v == 1) return IQ3V_ZROWS(rows3sz);
-        if (v == 2) return IQ3V_ZROWS_F(5, rows3sg);
         return;
     }
-    if (f == 6) return IQ3V_ZROWS_F(6, rows2xxsg);
-    if (f == 7) return IQ3V_ZROWS_F(7, rows2sg);
     if (v == 3) return IQ3V_ZROWS(rowsqz);
 #if defined(IQ3V_AVXVNNI)
     if (v == 2) return a2v::rowsq<NT>(w, rb, nb, y, o, r0, r1);
@@ -790,23 +840,31 @@ void rows_f(int f, int v, const uint8_t* w, size_t rb, int n, const void* const*
 void rows_iq3xxs(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                  int r1) {
     if (v == 5 && !codes().ok) return;   // (the caller's check fails on these rows then)
-    if (v == 6 && !nibs3s().ok) return;
+    if (v == 6) {
+        if (!nibs3s().ok) return;
+        rows_clx8(4, w, rb, n, act, nt, out, r0, r1);
+        return;
+    }
     rows_f(0, v, w, rb, n, act, nt, out, r0, r1);
 }
 void rows_iq3s(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                int r1) {
     if ((v != 1 && v != 2) || !nibs3s().ok) return;   // (the caller's check fails on these rows then)
+    if (v == 2) {
+        rows_clx8(5, w, rb, n, act, nt, out, r0, r1);
+        return;
+    }
     rows_f(3, v, w, rb, n, act, nt, out, r0, r1);
 }
 void rows_iq2xxs_clx(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                      int r1) {
     if (!nibs3s().ok) return;
-    rows_f(6, 4, w, rb, n, act, nt, out, r0, r1);
+    rows_clx8(6, w, rb, n, act, nt, out, r0, r1);
 }
 void rows_iq2s_clx(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                    int r1) {
     if (!nibs3s().ok) return;
-    rows_f(7, 4, w, rb, n, act, nt, out, r0, r1);
+    rows_clx8(7, w, rb, n, act, nt, out, r0, r1);
 }
 void rows_iq4xs(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                 int r1) {
@@ -826,7 +884,6 @@ bool vnni_form() {
 
 }  // namespace maya::kernels::cpu::iq3v
 #undef IQ3V_ZROWS
-#undef IQ3V_ZROWS_F
 #endif  // IQ3V_PART == 2
 
 #else   // not x86-64: no forms (the caller never asks)
