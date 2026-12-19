@@ -841,6 +841,7 @@ constexpr size_t q4k_row_top_scratch_bytes(int n_rows) {
 }
 constexpr size_t q4k_row_top_out_bytes(int n_rows) { return (size_t) n_rows * (Q4A_ROW_K + 1) * sizeof(q4a_top); }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // ----------------------------------------------------------------------------------------------------------------
 // the checks of a launch (host side, before anything is queued): throws q4::error naming what is wrong
 
@@ -938,3 +939,4 @@ void q4g_argmax_rows(q4g_stream_t s, const float * logits, int32_t n_rows, int32
 #    endif
 void q4g_head_check();  // at context creation (rule R4)
 #endif
+#endif  // !__METAL_VERSION__

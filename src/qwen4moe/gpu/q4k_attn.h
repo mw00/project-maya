@@ -199,13 +199,13 @@ Q4_DEV void q4k_norm_rope16(const q4_item & it, float * buf, int n, bool on, flo
     }
     q4_sync(it);
     if (on && rope) {
-        const int half = n_rot / 2;
-        for (int ic = l; ic < half; ic += 16) {
+        const int n_half = n_rot / 2;
+        for (int ic = l; ic < n_half; ic += 16) {
             const float c = rope[2 * ic], s = rope[2 * ic + 1];
-            const float x0 = buf[ic], x1 = buf[ic + half];
+            const float x0 = buf[ic], x1 = buf[ic + n_half];
             const float a0 = x0 * c, a1 = x1 * s, b0 = x0 * s, b1 = x1 * c;
             buf[ic]        = a0 - a1;
-            buf[ic + half] = b0 + b1;
+            buf[ic + n_half] = b0 + b1;
         }
     }
     q4_sync(it);
@@ -494,6 +494,7 @@ template <int NT> Q4_DEV void q4k_attn_merge(const q4_item & it, unsigned char *
     }
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // host: the launchers' shape checks (q4::error before anything is queued); they return the group-local bytes
 inline void q4k_attn_kv_check(const q4a_kv & kv, const char * who) {
     const bool ok = (kv.kv_type == q4a_kv_f32 || kv.kv_type == q4a_kv_f16 ||
@@ -547,3 +548,4 @@ void q4g_attn_prep(q4g_stream_t s, const q4a_attn_prep & a);
 void q4g_attn(q4g_stream_t s, const q4a_attn & a, int ta = q4a_attn_ta);
 void q4g_attn_check();
 #endif
+#endif  // !__METAL_VERSION__
