@@ -2030,15 +2030,33 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.set_progress(nullptr);
         if (stopped || (!ok && m.cancelled())) {
             m.set_images({});
-            const bool back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
+            // STOP_KEEP (MAYA_DS4_STOP_KEEP, off unless set): a read stopped part way keeps what it read - to its
+            // last passed restore point, none: the conversation as before.  The client's own retry of the prompt
+            // (or a request sharing its start) then continues from there, not from the conversation's start: a
+            // read longer than the client's patience still finishes over its retries.  The kept part is held until
+            // another prompt takes the conversation (a picture the kept part read is encoded again: `held` keeps
+            // the conversation's own only).
+            static const bool stop_keep_read = [] {
+                const char* v = ds4_env("MAYA_DS4_STOP_KEEP");
+                return v != nullptr && std::strcmp(v, "0") != 0;
+            }();
+            int64_t back_at = (int64_t) from;
+            if (stop_keep_read)
+                for (size_t j = 0; j < P.next_cut; ++j)
+                    if ((int64_t) P.cuts[j].pos > back_at) back_at = (int64_t) P.cuts[j].pos;
+            const bool back = back_at > 0 && m.restore(back_at) && (size_t) m.pos() == (size_t) back_at;
             if (!back) {
                 m.reset();
                 held.clear();
             }
+            if (back_at != (int64_t) from)
+                std::fprintf(stderr, "maya ds4 serve: a read stopped at %zu of %zu tokens: %lld kept (STOP_KEEP)\n",
+                             P.done, total, (long long) back_at);
             std::fprintf(stderr, "maya ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
                          total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
             end_note();
-            std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), total, now_ms() - t0, back ? from : (size_t) 0);
+            std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), total, now_ms() - t0,
+                        back ? (size_t) back_at : (size_t) 0);
             std::fflush(stdout);
             return false;
         }
@@ -2326,6 +2344,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
+        // SERIALIZATION (MAYA_DS4_SERIAL_MIN, unset: off): GEN lines held for a request already reading a prompt
+        // this one shares that much of - both reading the same start halves each, and this one then continues the
+        // state that one leaves.  Kept apart from `waiting`: a held line never blocks one waiting for a place only.
+        std::deque<std::string> serial_waiting;
+        long long serial_last_log = -1;
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
         // the long prompts waiting whole for a place in that turn (READ_SLOTS below): a burst of them round-robins
         // a piece each, which makes every one's first token wait them all - the oldest READ_SLOTS read instead, one
@@ -2355,6 +2378,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                        : (size_t) m.feed_unit();
         const int read_rounds = env_count("MAYA_DS4_READ_ROUNDS", kReadRounds);
         const double read_share = std::min(env_count("MAYA_DS4_READ_SHARE", 0), kReadShareMax) / 100.0;
+        // MAYA_DS4_SERIAL_MIN=<tokens> (unset: off; 0: off too): a request sharing this many tokens (and half its
+        // own prompt) with one being read waits for that one's end instead of reading the same start beside it.
+        // (env_count would turn a 0 into the default - read it directly: 0 is the off switch)
+        const int serial_min = [&] {
+            const char* v = read_env("MAYA_DS4_SERIAL_MIN");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        }();
         // MAYA_DS4_READ_SLOTS=<n>: how many of the prompts being read take turns a piece at a time when several long
         // ones came at once (a burst of users each pouring a document in).  The pieces' round robin is fair, but fair
         // over many long prompts is every one's first token behind them all: 8 x 128K read a piece each finish
@@ -2547,19 +2577,21 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         };
         // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
-        const auto admit = [&](const std::string& ln) {
+        // true: the line is consumed (admitted, or refused); false: held for a request still reading - it went
+        // back to serial_waiting and is tried again when that one ends
+        const auto admit = [&](const std::string& ln) -> bool {
             const bool geni = ln.rfind("GENI ", 0) == 0;
             auto a = std::make_unique<Act>();
             Req& r = a->r;
             if (!parse_gen(ln, r, geni)) {
                 std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
                 std::fflush(stdout);
-                return;
+                return true;
             }
             if (r.rid < 0) {
                 std::printf("ERR this engine runs several conversations: GEN needs rid=<id>\n");
                 std::fflush(stdout);
-                return;
+                return true;
             }
             // the conversation: the idle one the prompt reuses the most of (its whole state continued, else a
             // checkpoint it can go back to), else an empty one, else the least recently used
@@ -2580,9 +2612,33 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                          : seq_used[(size_t) s] < seq_used[(size_t) best]));
                 if (better) best = s, best_u = u;
             }
+            // SERIALIZATION: a prompt that shares serial_min tokens (and half of itself) with one being read waits
+            // for that one's end - both reading the same start halves each, and this one then continues the state
+            // that one leaves (the conversation it frees, to its last restore point with STOP_KEEP).  Only when the
+            // shared run clearly beats what a free conversation offers (best_u): waiting for less is a loss.  A cold
+            // request reads from token 0 by ask: it does not wait.
+            if (serial_min > 0 && !r.cold) {
+                size_t shared = 0;
+                for (const std::unique_ptr<Act>& x : acts) {
+                    const std::vector<int>& xt = x->r.ids;
+                    const size_t lim = std::min(xt.size(), r.ids.size());
+                    size_t c = 0;
+                    while (c < lim && xt[c] == r.ids[c]) ++c;
+                    if (c >= (size_t) serial_min && c >= r.ids.size() / 2 && c > shared) shared = c;
+                }
+                if (shared > 0 && (best < 0 || (int64_t) shared > best_u + 4096)) {
+                    serial_waiting.push_back(ln);
+                    if (r.rid != serial_last_log) {
+                        serial_last_log = r.rid;
+                        std::fprintf(stderr, "ds4 serial: rid=%lld held - a reading request shares %zu of its %zu tokens\n",
+                                     r.rid, shared, r.ids.size());
+                    }
+                    return false;
+                }
+            }
             if (best < 0) {   // (the server gives each conversation one request: a request over that waits)
                 waiting.push_front(ln);
-                return;
+                return true;
             }
             bind(best);
             seq_used[(size_t) best] = ++use_clock;
@@ -2591,7 +2647,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
                 in.forget(rid);
                 end_if_broken();
-                return;
+                return true;
             }
             a->seq = best;
             a->reading = true;
@@ -2603,7 +2659,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (a->ended) {
                     in.forget(rid);
                     end_if_broken();
-                    return;
+                    return true;
                 }
             }
             seq_rid[(size_t) best] = rid;
@@ -2615,6 +2671,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             if (a->reading) join_read(a.get());
             acts.push_back(std::move(a));
+            return true;
         };
         // the loop's events (ds4_evt.hpp, rig's evt), run one at a time on this thread: the reader's lines, then the
         // turns - a token of every answer running (a round), or the next prompt's piece, in turn.  A line outranks a
@@ -2634,6 +2691,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             return rounds > 0 && rounds_ms >= piece_ms * read_share / (1.0 - read_share);
         };
         const auto admit_waiting = [&] {
+            // the held lines first: the one they waited for has ended and the state it left is theirs - another
+            // waiter would take the conversation (each is tried once a round: one still held goes to the back,
+            // and the rest are never blocked behind it)
+            const size_t sn = serial_waiting.size();
+            for (size_t i = 0; i < sn && !quit; ++i) {
+                if (std::find(seq_rid.begin(), seq_rid.end(), -1LL) == seq_rid.end()) break;
+                const std::string g = serial_waiting.front();
+                serial_waiting.pop_front();
+                if (!admit(g)) serial_waiting.push_back(g);
+                beat();
+            }
             while (!quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
                 const std::string g = waiting.front();
                 waiting.pop_front();
