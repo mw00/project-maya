@@ -27387,10 +27387,12 @@ class cuda_backend final : public backend {
     // slower than without it and a lead card no longer overlaps its own phases (the helper still runs beside them) -
     // and every N rounds one stderr line gives the mean milliseconds a round per phase and where the routed ids were.
     // A prompt batch (more than 8 rows) is timed the same way and gets a line of its own ("batch stats").
+    // MAYA_NC_ROUND_STATS_FILE=path: the timer stays off until that file exists (one load, untimed then timed).
     enum { RS_OUT, RS_EMBED, RS_READ, RS_ROUTE, RS_SSD, RS_GDP, RS_SPARSE, RS_DENSE, RS_SHEXP, RS_LEAD_UP, RS_LEAD_EXP, RS_HELPER,
            RS_LATENT_UP, RS_WRITE, RS_HOP, RS_HEAD, RS_MTP, RS_TALLY, RS_N };
     int      rs_every_ = 0;
     bool     rs_on_ = false;       // this round is timed
+    std::string rs_file_;          // MAYA_NC_ROUND_STATS_FILE; emptied once the file was seen
     bool     rs_lead_split_ = false;   // the expert launch under way is a lead card's own: its up matrices get a phase
     int      rs_ctx_ = RS_OUT;     // the phase the time before a drafter forward belongs to
     uint64_t rs_rounds_ = 0, rs_rows_ = 0, rs_mtp_calls_ = 0, rs_mtp_rows_ = 0;
@@ -27413,6 +27415,15 @@ class cuda_backend final : public backend {
     }
     void rs_begin(int T, bool plain) {
         rs_on_ = rs_every_ > 0 && plain;
+        if (rs_on_ && !rs_file_.empty()) {
+            if (std::FILE * f = std::fopen(rs_file_.c_str(), "rb")) {
+                std::fclose(f);
+                rs_file_.clear();
+                std::fprintf(stderr, "maya-nemochonk: round stats: on from here\n");
+            } else {
+                rs_on_ = false;
+            }
+        }
         rs_big_ = rs_on_ && T > 8;
         if (!rs_on_) { return; }
         const auto now = std::chrono::steady_clock::now();
@@ -27591,6 +27602,7 @@ class cuda_backend final : public backend {
     void init_profile_path() {
         if (const char * ps = std::getenv("MAYA_NC_PROFILE_SAVE_S")) { profile_save_s_ = std::atoi(ps); }
         if (const char * rs = std::getenv("MAYA_NC_ROUND_STATS")) { rs_every_ = std::max(0, std::atoi(rs)); }
+        if (const char * rf = std::getenv("MAYA_NC_ROUND_STATS_FILE")) { rs_file_ = rf; }
         profile_saved_at_ = std::chrono::steady_clock::now();
         profile_path_ = nc_resolve_profile_path(std::getenv("MAYA_NC_PROFILE"),
                                                 m_.files().empty() ? std::string() : m_.files()[0]);
