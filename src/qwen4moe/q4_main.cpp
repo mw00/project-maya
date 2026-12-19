@@ -255,6 +255,7 @@ struct args {
     bool                 dflash2    = false;
     std::string          draft_model;
     int                  draft_window = 0;
+    int                  dflash_tree = 0;
     float                spec_min_p  = 0.5f;   // --spec-min-p: the MTP draft's confidence floor
     bool                 spec_min_p_given = false;
     std::string          draft_ids;            // --draft-ids (else MAYA_Q4_DRAFT_IDS): what auto measures with
@@ -360,6 +361,7 @@ const char * const USAGE =
     "                           KVarN, q4_0, k8v4 and tails require CUDA or HIP and 256-wide heads\n"
     "  --draft dflash2 --draft-model GGUF [--spec 2..8]\n"
     "                           CPU proposals, GPU verification, greedy single-slot --ids/--tokens only\n"
+    "  --dflash-tree N          DFlash2 alternatives per level on one GPU, 0..4 (default 0, linear)\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
     "                           drafts checked in one step (greedy tokens unchanged): mtp = the MTP block inside the\n"
     "                           model file, lookup = the conversation's own text, on = both; auto (default): what\n"
@@ -560,6 +562,9 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--spec") {
             if (!value(v) || !to_int(v, 2, 8, n)) return "--spec needs a window of 2..8";
             a.draft_window = (int) n;
+        } else if (f == "--dflash-tree") {
+            if (!value(v) || !to_int(v, 0, 4, n)) return "--dflash-tree needs a width of 0..4";
+            a.dflash_tree = (int) n;
         } else if (f == "--drafting") {
             if (!value(v) || (v != "auto" && v != "on" && v != "off" && v != "mtp" && v != "lookup" &&
                               v != "mtp+lookup")) {
@@ -1171,6 +1176,9 @@ int run(int argc, char ** argv) {
     if (!bad.empty()) {
         return fail(bad, 2);
     }
+    if (a.dflash_tree && (!a.dflash2 || a.gpus_wanted.size() > 1)) {
+        return fail("--dflash-tree needs --draft dflash2 on one GPU", 2);
+    }
     if (a.dflash2 != !a.draft_model.empty() || (a.draft_window && !a.dflash2)) {
         return fail("use --draft dflash2 --draft-model GGUF [--spec 2..8] together", 2);
     }
@@ -1650,6 +1658,9 @@ int run(int argc, char ** argv) {
         return fail(e.what(), 1);
     }
     const q4::backend_info   bi = be->info();
+    if (a.dflash_tree && bi.gpus != 1) {
+        return fail("--dflash-tree needs one GPU (select one with --gpus)", 2);
+    }
     const q4::backend_memory bm = be->memory();
     // What the placement flags did, now that the backend is known: a start that was given cards uses the GPU backend
     // (or says why it cannot) - the line was printed before the backend existed and called every start the CPU one
@@ -1879,7 +1890,7 @@ int run(int argc, char ** argv) {
         try {
             std::unique_ptr<q4::dflash_drafter> draft;
             if (a.dflash2) {
-                draft.reset(new q4::dflash_drafter(*m, a.draft_model, threads));
+                draft.reset(new q4::dflash_drafter(*m, a.draft_model, threads, a.dflash_tree));
                 if (!be->dflash_taps()) return fail("DFlash2 needs mixed HC feature capture", 1);
                 io.trained = draft.get();
                 if (a.draft_window) io.window = a.draft_window;
