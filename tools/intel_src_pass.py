@@ -360,7 +360,7 @@ LINE_PATCH = {
         (520, 'asm volatile("" : "+v"(p));', "    ;", True),
         (522, 'asm volatile("" : "+v"(p));', "    ;", True),
         # (maya-ds4's EXL3 window: its wait for the host's answer - host_wait, as above)
-        (4159, "win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);",
+        (4209, "win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);",
          "::maya::sycl_compat::ds4::host_wait(s, a.wait_ptr, a.wait_val);"),
     ),
     "src/ds4/ds4_gguf.cu": (   # (the tensor-core Q8 GEMV's launches: a template call in the bytes argument, in
@@ -486,7 +486,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1683, 5100, 5363, 5784, 5808, 5956),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
-            "src/kernels/cuda/exl3.cu": (94, 105, 131, 167, 186, 385, 3085, 4263, 4291),
+            "src/kernels/cuda/exl3.cu": (94, 105, 131, 167, 186, 385, 3089, 4313, 4341),
             "src/ds4/ds4_gguf.cu": (1367, 1507),
             "src/ds4/ds4_model.cu": (1941, 2664, 4586, 4716, 4749, 4763, 4844, 6617, 6728, 7075, 7115, 7148, 7182,
                                      8545, 10711, 13529, 19484, 23159, 23206, 23268, 23318, 26117)}
