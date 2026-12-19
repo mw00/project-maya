@@ -683,6 +683,17 @@ bool prompt_attn_xmx(const float* q_abs, const uint16_t* lat, const int* cells, 
                      int n_head, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8);
 }  // namespace maya::sycl_compat::glm
 
+// ---- mv()'s one-column Q4_K product in the vector API, the same sums bit for bit (src/platform/sycl_glm_mv_q4k.cpp;
+// tools/intel_src_pass.py, LINE_PATCH: asked in mv() in front of the launcher's kernel for the type)
+namespace maya::kernels::glmf {
+struct MvJob;
+}
+namespace maya::sycl_compat::glm {
+bool mv_q4k(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
+// the door without its setting (MAYA_GLM_INTEL_MV_Q4K), for the test
+bool mv_q4k_forced(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
+}  // namespace maya::sycl_compat::glm
+
 // ---- the expert helper link (MAYA_GLM_EXPERT_HELPER=link: the HIP build's helper program, started by the lead).
 // maya takes the link's RAM tier as one block of shared memory and registers it for its card, and its loader lets
 // the link stand beside one trunk GPU only.  (tools/intel_src_pass.py, LINE_PATCH: glm_helper_link.cpp's block,

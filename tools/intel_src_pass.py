@@ -500,6 +500,11 @@ LINE_PATCH = {
          "any_row_dot_nl(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);"),
         (6036, "any_row_dot(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);",
          "any_row_dot_nl(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);"),
+        # (mv()'s one-column Q4_K product in the vector API, the same sums bit for bit: sycl_glm_mv_q4k.cpp, asked in
+        #  front of the launcher's kernel for the type; MAYA_GLM_INTEL_MV_Q4K)
+        (7115, "mv_q6_k(b.j, b.n, g_skip, s)) continue;",
+         "mv_q6_k(b.j, b.n, g_skip, s)) continue; if (T == 12 && maya::sycl_compat::glm::mv_q4k(b.j, b.n, g_skip, s)) "
+         "continue;"),
     ),
     "src/core/glm_fast_path.cu": (
         # (the RAM tier in ordinary memory - maya_glm_sycl.h, plain_tier_on: Windows' pinning budget does not size it,
