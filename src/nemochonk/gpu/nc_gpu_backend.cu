@@ -20760,7 +20760,13 @@ class cuda_backend final : public backend {
             mc.global_bytes     = global_bytes;
             mc.ws_margin_0      = ws_margin_0;
             mc.ws_margin_n      = ws_margin_n;
-            mc.helper_ws_margin = helper_ws_margin;
+            // KV streaming keeps the history in pinned host memory, allocated at the first request. Beside an integrated
+            // helper that memory comes out of the very RAM the helper's expert pool is planned into, so the pool gives
+            // it up here (354h: a 1M context's 6.4 GiB left the box under 3 GiB free, and the drafter's load failed)
+            bool any_integrated = false;
+            for (const auto & d : devs_) { any_integrated = any_integrated || d.integrated; }
+            kv_ram_in_helper_margin_ = any_integrated && kv_ram_planned_bytes_ > 0;
+            mc.helper_ws_margin = helper_ws_margin + (kv_ram_in_helper_margin_ ? kv_ram_planned_bytes_ : 0ull);
             mc.mtp              = mtp_;
             mc.mtp_mand_bytes   = mtp_ ? mtp_mand_bytes : 0ull;
             mc.mtp_exp_bytes    = mtp_ ? mtp_exp_bytes : 0ull;
@@ -22495,7 +22501,7 @@ class cuda_backend final : public backend {
                 }
                 uint64_t ram_budget =
                     uma_host_ram_budget(ram_total, ram_avail, uma_plans, dev_planned, opt.ram_gb, uma_headroom_ovr);
-                if (kv_ram_planned_bytes_ > 0) {
+                if (kv_ram_planned_bytes_ > 0 && !kv_ram_in_helper_margin_) {
                     ram_budget = ram_budget > kv_ram_planned_bytes_ ? (ram_budget - kv_ram_planned_bytes_) : 0ull;
                 }
                 ram_budget = apply_host_ram_caps(ram_budget, opt.ram_gb, /*ram_experts_unpinned=*/false,
@@ -23288,7 +23294,7 @@ class cuda_backend final : public backend {
             }
             uint64_t ram_budget =
                 uma_host_ram_budget(ram_total, ram_avail, uma_plans, dev_planned, opt.ram_gb, uma_headroom_ovr);
-            if (kv_ram_planned_bytes_ > 0) {
+            if (kv_ram_planned_bytes_ > 0 && !kv_ram_in_helper_margin_) {
                 ram_budget = ram_budget > kv_ram_planned_bytes_ ? (ram_budget - kv_ram_planned_bytes_) : 0ull;
             }
             // The pin limit (half of physical RAM on Windows HIP, TTM pages_limit on Linux HIP) only bounds
@@ -27844,6 +27850,7 @@ class cuda_backend final : public backend {
     int64_t kv_res_ = 0;
     bool kv_idx_host_ = false;
     uint64_t kv_ram_planned_bytes_ = 0;
+    bool     kv_ram_in_helper_margin_ = false;  // (the helper's pool already gave that RAM up: not the RAM tier too)
     std::string kv_str_;
     std::vector<DevCtx> devs_;
     std::vector<LayerGpu> layers_;
