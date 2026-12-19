@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
+import shlex
 import struct
 import subprocess
 import sys
@@ -104,40 +106,68 @@ def pack(src: pathlib.Path, out: pathlib.Path, dense: str) -> pathlib.Path:
     return first[0]
 
 
+class EngineFailed(Exception):
+    pass
+
+
+def run_engine(cmd: list[str], env: dict | None) -> str:
+    e = None
+    if env:
+        e = dict(os.environ)
+        e.update(env)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+    if r.returncode != 0:
+        raise EngineFailed("engine failed, exit %d (%s%s):\n%s" % (
+            r.returncode, " ".join("%s=%s" % kv for kv in (env or {}).items()) + (" " if env else ""),
+            " ".join(cmd), r.stderr[-4000:]))
+    return r.stdout
+
+
 def engine_logits(engine: str, gguf: pathlib.Path, backend: str, ids: list[int], out: pathlib.Path,
-                  extra: list[str] | None = None) -> np.ndarray:
+                  gpu_args: list[str] | None = None, env: dict | None = None) -> np.ndarray:
     cmd = [engine, "--model", str(gguf), "--ids", ",".join(map(str, ids)), "-n", "0", "--kv", "f32",
            "--dump-logits", str(out), "--max-context", "128"]
     if backend != "cpu":
-        cmd += ["--backend", backend, "--gpus", "0"]
-    cmd += extra or []
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if r.returncode != 0:
-        raise SystemExit("engine failed (%s):\n%s" % (" ".join(cmd), r.stderr[-4000:]))
+        cmd += ["--backend", backend] + (gpu_args if gpu_args is not None else ["--gpus", "0"])
+    run_engine(cmd, env)
     b = out.read_bytes()
     nv, _ = struct.unpack("<II", b[:8])
     return np.frombuffer(b[8:], dtype="<f4").reshape(nv, -1)[:, -1]
 
 
-def engine_generate(engine: str, gguf: pathlib.Path, backend: str, ids: list[int], n: int) -> list[int]:
+def engine_generate(engine: str, gguf: pathlib.Path, backend: str, ids: list[int], n: int,
+                    gpu_args: list[str] | None = None, env: dict | None = None) -> list[int]:
     cmd = [engine, "--model", str(gguf), "--ids", ",".join(map(str, ids)), "-n", str(n), "--kv", "f32",
            "--greedy", "--max-context", "128"]
     if backend != "cpu":
-        cmd += ["--backend", backend, "--gpus", "0"]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if r.returncode != 0:
-        raise SystemExit("engine failed (%s):\n%s" % (" ".join(cmd), r.stderr[-4000:]))
-    for line in r.stdout.splitlines():
+        cmd += ["--backend", backend] + (gpu_args if gpu_args is not None else ["--gpus", "0"])
+    out = run_engine(cmd, env)
+    for line in out.splitlines():
         if line.startswith("ids"):
             return [int(x) for x in line[3:].replace(",", " ").split()]
-    raise SystemExit("engine printed no ids line:\n" + r.stdout[-2000:])
+    raise EngineFailed("engine printed no ids line:\n" + out[-2000:])
+
+
+def parse_placement(text: str) -> tuple[str, list[str], dict]:
+    """LABEL=[NAME=VALUE ...] [engine arguments]: a GPU placement to test - leading NAME=VALUE words are environment
+    variables, the rest replaces the default '--gpus 0'."""
+    label, _, rest = text.partition("=")
+    words, env = shlex.split(rest), {}
+    while words and "=" in words[0] and not words[0].startswith("-"):
+        k, _, v = words.pop(0).partition("=")
+        env[k] = v
+    return label, words, env
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", default=str(ROOT / "build" / "maya-nemochonk"))
     ap.add_argument("--keep", default=None, help="build the models in this directory and keep them")
+    ap.add_argument("--placement", action="append", default=[], metavar="LABEL=ARGS",
+                    help="a GPU placement to test instead of '--gpus 0' (repeatable), e.g. "
+                         "'mixed=--gpus 0,1,2 --expert-cache 0'; leading NAME=VALUE words are environment variables")
     a = ap.parse_args()
+    placements = [parse_placement(t) for t in a.placement] or [("gpu0", ["--gpus", "0"], {})]
     with tempfile.TemporaryDirectory(prefix="nc-exl3-", ignore_cleanup_errors=True) as td:
         d = pathlib.Path(a.keep) if a.keep else pathlib.Path(td)
         d.mkdir(parents=True, exist_ok=True)
@@ -154,28 +184,40 @@ def main() -> int:
         ok = True
         cpu_gen = None
         for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
-            for tag, ids, ref in (("short", short, ref_s), ("long", long, ref_l)):
-                eng = engine_logits(a.engine, g32, backend, ids, d / ("logits-%s-%s.bin" % (backend, tag)))
-                diff = float(np.max(np.abs(eng - ref)))
-                same = int(eng.argmax()) == int(ref.argmax())
-                print("%s %s (%d tokens): argmax ref=%d engine=%d maxdiff=%.3e (logit scale %.2f)" %
-                      (backend, tag, len(ids), ref.argmax(), eng.argmax(), diff, scale))
-                tol = 2e-3 if backend == "cpu" else 3e-2
-                ok = ok and same and diff < tol * max(1.0, scale)
-            eng = engine_logits(a.engine, gq8, backend, short, d / ("logits-%s-q8.bin" % backend))
-            diff = float(np.max(np.abs(eng - ref_s)))
-            print("%s q8_0 dense: argmax ref=%d engine=%d maxdiff=%.3e" %
-                  (backend, ref_s.argmax(), eng.argmax(), diff))
-            ok = ok and int(eng.argmax()) == int(ref_s.argmax()) and diff < 0.05 * max(1.0, scale)
-            gen = engine_generate(a.engine, g32, backend, long, 12)
-            print("%s greedy: %s" % (backend, gen))
-            if backend == "cpu":
-                cpu_gen = gen
-            elif cpu_gen is not None:
-                same_n = next((i for i, (x, y) in enumerate(zip(gen, cpu_gen)) if x != y), min(len(gen), len(cpu_gen)))
-                print("%s greedy: %d of %d tokens as the cpu's" % (backend, same_n, len(cpu_gen)))
-                ok = ok and same_n >= 1
-            ok = ok and len(gen) >= 12
+            for label, gpu_args, env in ([("cpu", None, {})] if backend == "cpu" else placements):
+                name = backend if backend == "cpu" else "%s[%s]" % (backend, label)
+                good = True
+                try:
+                    for tag, ids, ref in (("short", short, ref_s), ("long", long, ref_l)):
+                        eng = engine_logits(a.engine, g32, backend, ids, d / ("logits-%s-%s-%s.bin" % (backend, label, tag)),
+                                            gpu_args, env)
+                        diff = float(np.max(np.abs(eng - ref)))
+                        same = int(eng.argmax()) == int(ref.argmax())
+                        print("%s %s (%d tokens): argmax ref=%d engine=%d maxdiff=%.3e (logit scale %.2f)" %
+                              (name, tag, len(ids), ref.argmax(), eng.argmax(), diff, scale))
+                        tol = 2e-3 if backend == "cpu" else 3e-2
+                        good = good and same and diff < tol * max(1.0, scale)
+                    eng = engine_logits(a.engine, gq8, backend, short, d / ("logits-%s-%s-q8.bin" % (backend, label)),
+                                        gpu_args, env)
+                    diff = float(np.max(np.abs(eng - ref_s)))
+                    print("%s q8_0 dense: argmax ref=%d engine=%d maxdiff=%.3e" %
+                          (name, ref_s.argmax(), eng.argmax(), diff))
+                    good = good and int(eng.argmax()) == int(ref_s.argmax()) and diff < 0.05 * max(1.0, scale)
+                    gen = engine_generate(a.engine, g32, backend, long, 12, gpu_args, env)
+                    print("%s greedy: %s" % (name, gen))
+                    if backend == "cpu":
+                        cpu_gen = gen
+                    elif cpu_gen is not None:
+                        same_n = next((i for i, (x, y) in enumerate(zip(gen, cpu_gen)) if x != y),
+                                      min(len(gen), len(cpu_gen)))
+                        print("%s greedy: %d of %d tokens as the cpu's" % (name, same_n, len(cpu_gen)))
+                        good = good and same_n >= 1
+                    good = good and len(gen) >= 12
+                except EngineFailed as e:      # (a placement that fails does not hide the others' results)
+                    print("%s: %s" % (name, e))
+                    good = False
+                print("%s: %s" % (name, "ok" if good else "FAILED"))
+                ok = ok and good
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
 
