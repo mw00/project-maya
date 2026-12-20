@@ -2137,11 +2137,15 @@ class DS41214EXL3(unittest.TestCase):
                 self.assertGreater(size, 0, (quant, name))
                 self.assertEqual(len(m["sha256"][name]), 64, (quant, name))
             for shard in ("model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"):
-                self.assertEqual(m["sources"][shard][0], "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+                self.assertEqual(m["sources"][shard][0], "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF")
                 self.assertEqual(len(m["sources"][shard][1]), 40)
                 # 1214 Engram shards have the same byte size as 1017's but different hashes
                 self.assertNotEqual(m["sha256"][shard], m1017["sha256"][shard])
-                self.assertNotIn(shard, m["source_folders"])
+                self.assertEqual(m["source_folders"].get(shard), "Engram-BF16")
+                self.assertEqual(
+                    maya.file_url(m, shard),
+                    f"https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/resolve/{m['sources'][shard][1]}/Engram-BF16/{shard}",
+                )
 
     def test_resolve_dir_and_config(self):
         for name, want in (

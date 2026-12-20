@@ -1,5 +1,5 @@
 {
- "_": "DeepSeek-V4.1-Flash-1214 at 3.5 bits for maya-ds4 (maya.py's DeepSeek setup): every file pinned to a revision, with its size and sha256. The EXL3 quant's repo has no Engram tables: they come from DeepSeek's base 1214 repo (deepseek-ai/DeepSeek-V4.1-Flash-1214; they changed in the 1214 release - 1017's tables must not be used). The repo's assets/ and encoding/ folders (its README's picture, DeepSeek's prompt-format reference) are not needed and not listed.",
+ "_": "DeepSeek-V4.1-Flash-1214 at 3.5 bits for maya-ds4 (maya.py's DeepSeek setup): every file pinned to a revision, with its size and sha256. The EXL3 quant's repo has no Engram tables: they come from Maya's own 1214 repo (peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF, folder Engram-BF16; they changed in the 1214 release - 1017's tables must not be used). The repo's assets/ and encoding/ folders (its README's picture, DeepSeek's prompt-format reference) are not needed and not listed.",
  "name": "DeepSeek-V4.1-Flash-1214",
  "repo": "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw",
  "revision": "b36649a8dac7a57674989fea542085fab65d1878",
@@ -231,8 +231,9 @@
   ]
  },
  "engram": {
-  "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-  "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+  "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+  "revision": "a868d1ecdeaa7d88e41385741642980992134234",
+  "folder": "Engram-BF16",
   "files": {
    "model-00047-of-00048.safetensors": [
     101535150936,
