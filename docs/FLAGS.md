@@ -219,6 +219,9 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 - **Key environment variables:**
   - `MAYA_NC_REPEATABLE=1` (**v1.2.32+**): Same as `--repeatable` (off by default, zero speed cost to default runs). Freezes `draft_policy` to its fixed cost curve, uses fixed prefill stage cost seeds, skips `MAYA_NC_BW_PROBE`, and disables runtime expert promotion/rebalancing/hot-swapping.
   - `MAYA_NC_CPU_FLOW=0` (**v1.2.31+**): Use the two-pass CPU-lane path (all up bands, then all down bands) instead of the default single-socket flow pipeline (`1`). Useful on multi-core CPUs where the flow pipeline decodes slowly; outputs match the default.
+  - `MAYA_NC_DROP_GGUF_CACHE=0` / `MAYA_NC_MLOCK_RAM=1`: Control Linux per-layer GGUF page-cache eviction (`MADV_PAGEOUT`, default `1` when 0 SSD experts) and opt-in `mlock()` of `2 MiB`-aligned CPU-MoE RAM expert buffers to prevent zram/swap thrashing.
+  - `MAYA_NC_PROFILE_ALLOC=1`: Opt-in critical-path non-uniform per-layer VRAM expert allocation using loaded profile counts (`.nc_eprof` / `MAYA_NC_EXPERT_PROFILE`).
+  - `MAYA_NC_PROMOTE_DECODE_ONLY=1` / `MAYA_NC_PREFILL_MAX_SWAPS=N`: Skip or cap synchronous prefill-chunk (`T >= 16`) expert swaps while keeping lazy decode promotion when `MAYA_NC_EXP_PROMOTE=1`.
   - `MAYA_NC_KV_AUTO_THRESHOLD`: Token threshold for `--kv auto` F16 → Q8 conversion (default `524288`).
   - `MAYA_NC_TP`: Control tensor parallelism on multi-GPU setups (`0` forces layer split, `1` enables TP).
   - `MAYA_NC_CPU_MOE`: Override automatic CPU-lane vs. PCIe expert streaming (`0` disables CPU MoE).
