@@ -2154,6 +2154,7 @@ class StrataEngine:
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
+        n_out = 0                                         # tokens yielded: 0 -> a request stopped early is still reading
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
         # logprobs: a token is held until its LP line, which the engine writes right after its T line (an engine that
         # writes none for it: the token goes on at the next other line, without them)
@@ -2165,6 +2166,7 @@ class StrataEngine:
                 except queue.Empty:
                     if lp_wait is not None:
                         t, lp_wait = lp_wait, None
+                        n_out += 1
                         yield t
                     if cancel.is_set():
                         return
@@ -2183,6 +2185,7 @@ class StrataEngine:
                 stall.clear()
                 if lp_wait is not None and not line.startswith("LP "):
                     t, lp_wait = lp_wait, None
+                    n_out += 1
                     yield t
                 if line.startswith("T "):
                     if cancel.is_set():
@@ -2193,10 +2196,12 @@ class StrataEngine:
                     if want_lp:
                         lp_wait = LpToken(engine_token(line[2:]))
                     else:
+                        n_out += 1
                         yield engine_token(line[2:])
                 elif line.startswith("LP "):
                     if lp_wait is not None:
                         t, lp_wait = lp_attach(lp_wait, line.split()[1:]), None
+                        n_out += 1
                         yield t
                 elif line.startswith("PP "):
                     f = line.split()
@@ -2233,7 +2238,13 @@ class StrataEngine:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
+                        # nothing yielded yet: the request was still READING its prompt (or had just finished).  PAUSE
+                        # keep keeps what was read with the conversation (the engine's kept state), so the client's
+                        # next turn - usually the same prompt, sent again - goes on from there; STOP would throw
+                        # the read away and the retry would read the whole prompt from token 0 again (a prompt whose
+                        # read is cut off by a client timeout started over on every retry)
+                        keep = n_out == 0 and self.can_pause
+                        self.proc.stdin.write("PAUSE keep\n" if keep else "STOP\n")
                         self.proc.stdin.flush()
                     except OSError:
                         pass
@@ -2360,6 +2371,7 @@ class StrataEngine:
             keys += f" slot={slot}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
+        n_out = 0                                         # tokens yielded: 0 -> a request stopped early is still reading
         try:
             try:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -2385,6 +2397,7 @@ class StrataEngine:
                     waited_from = time.monotonic()
                     if lp_wait is not None:
                         t, lp_wait = lp_wait, None
+                        n_out += 1
                         yield t
                     if cancel.is_set():
                         return
@@ -2419,6 +2432,7 @@ class StrataEngine:
                 f = line.split()
                 if lp_wait is not None and not line.startswith("LP "):
                     t, lp_wait = lp_wait, None
+                    n_out += 1
                     yield t
                 if line.startswith("T "):
                     if cancel.is_set():
@@ -2426,10 +2440,12 @@ class StrataEngine:
                     if want_lp:
                         lp_wait = LpToken(engine_token(f[2]))
                     else:
+                        n_out += 1
                         yield engine_token(f[2])
                 elif line.startswith("LP "):
                     if lp_wait is not None:
                         t, lp_wait = lp_attach(lp_wait, f[2:]), None
+                        n_out += 1
                         yield t
                 elif line.startswith("PP "):
                     if len(f) >= 4 and f[2].isdigit() and f[3].isdigit():
@@ -2453,7 +2469,12 @@ class StrataEngine:
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
                 try:
-                    self.proc.stdin.write(f"STOP {rid}\n")
+                    # nothing yielded yet: the request was still READING its prompt.  PAUSE <rid> keep stops it at its
+                    # next chunk and keeps what it read with the conversation, so the next turn (usually the same
+                    # prompt, sent again) goes on from there; a STOP would drop the read and the retry would start
+                    # over from token 0 (a long prompt cut off by a client timeout read itself again every time)
+                    keep = n_out == 0 and self.can_pause
+                    self.proc.stdin.write(f"PAUSE {rid} keep\n" if keep else f"STOP {rid}\n")
                     self.proc.stdin.flush()
                 except OSError:
                     pass
