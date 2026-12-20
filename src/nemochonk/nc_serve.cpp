@@ -953,11 +953,19 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     const std::string spec_str     = par_no_draft ? std::string("none") : token_safe(opt.spec);
     const bool        mtp_on       = !par_no_draft && opt.mtp;
     const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
-    std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
-                         "logit_bias=1 starts=1 think_soft=1 slot=1",
+    const backend_memory bm = be.memory();
+    const double gib = (double) (1ull << 30);
+    std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
-                         (unsigned long long) bi.experts_ram, opt.vision_proj ? "nemochonk" : "none",
-                         spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
+                         (unsigned long long) bi.experts_ram);
+    if (bi.experts_total > 0) {
+        l += strf(" vram_gb=%s ram_gb=%s",
+                  num((double) bm.experts_vram_bytes / gib, 2).c_str(),
+                  num((double) bm.experts_ram_bytes / gib, 2).c_str());
+    }
+    l += strf(" vision=%s spec=%s mtp=%d lookup=%d logit_bias=1 starts=1 think_soft=1 slot=1",
+              opt.vision_proj ? "nemochonk" : "none",
+              spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
     if (opt.vision_proj) {
         l += strf(" vision_patch=%d vision_merge=%d vision_max_size=%d", opt.vision_patch,
                   opt.vision_merge, opt.vision_max_size);

@@ -234,12 +234,62 @@ void test_convo_picture_prefix_reuse() {
     check(r6 == 22, "Turn 6 mid-prompt cancel before pic preserves clean prefix reuse (22)");
 }
 
+void test_convo_picture_boundary_points() {
+    nc::convo_options opt;
+    opt.points_max   = 8;
+    opt.points_bytes = 1024 * 1024;
+    opt.every        = 0;  // (no periodic points: only picture boundaries can serve the reuse)
+    opt.keep_max     = 0;
+
+    auto run_turn = [](nc::convo & cv, mock_backend & be, const std::vector<int32_t> & ids,
+                       const std::vector<nc::picture_mark> & pics, bool cold = false) -> int64_t {
+        std::vector<int64_t> snaps;
+        const int64_t reused = cv.prepare(ids, nc::convo_marks(), snaps, cold, pics);
+        const int64_t rem    = (int64_t) ids.size() - reused;
+        if (rem > 0) {
+            nc::seq_input in{rem, ids.data() + reused, nullptr};
+            nc::append_options ao{};
+            for (int64_t sp : snaps) {
+                if (sp > reused && sp <= (int64_t) ids.size()) { ao.snap_at.push_back(sp); }
+            }
+            const nc::append_result ar = be.append(cv.seq(), in, ao);
+            cv.read(ids, reused, ar.n_done, ar.snaps);
+        }
+        return reused;
+    };
+
+    const std::vector<int32_t> text{1, 2, 3, 4, 5, 6};
+    std::vector<int32_t> extended = text;
+    extended.insert(extended.end(), {10, 10, 10, 12, 10, 10, 10, 13, 7, 8});
+    const std::vector<nc::picture_mark> red{{6, 0x1111, 8}};
+    const std::vector<nc::picture_mark> blue{{6, 0x2222, 8}};
+
+    {
+        // A cold read plans a restore point at the picture start, so a later picture change resumes there.
+        mock_backend be;
+        nc::convo     cv(be, opt, [](const std::string &) {});
+        check(run_turn(cv, be, extended, red, /*cold=*/true) == 0, "boundary cold read starts at 0");
+        const int64_t r = run_turn(cv, be, extended, blue);
+        check(r == 6, "boundary cold read planned the picture start");
+    }
+    {
+        // A picture starting exactly at the live end takes its restore point, so a later change resumes there.
+        mock_backend be;
+        nc::convo     cv(be, opt, [](const std::string &) {});
+        check(run_turn(cv, be, text, {}) == 0, "boundary text read starts at 0");
+        check(run_turn(cv, be, extended, red) == 6, "boundary picture at live end reuses the text");
+        const int64_t r = run_turn(cv, be, extended, blue);
+        check(r == 6, "boundary picture at live end took its restore point");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_nested_thread_pool();
     test_picture_reuse_cap();
     test_convo_picture_prefix_reuse();
+    test_convo_picture_boundary_points();
     if (g_fail != 0) {
         std::cerr << g_fail << " check(s) FAILED\n";
         return 1;

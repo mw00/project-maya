@@ -15,6 +15,10 @@ if(TARGET nc_test_uma_plan)
   add_test(NAME nc_test_uma_plan COMMAND $<TARGET_FILE:nc_test_uma_plan>)
 endif()
 
+if(TARGET nc_test_kv_stream_plan)
+  add_test(NAME nc_test_kv_stream_plan COMMAND $<TARGET_FILE:nc_test_kv_stream_plan>)
+endif()
+
 if(TARGET nc_test_p2p_probe)
   add_test(NAME nc_test_p2p_probe COMMAND $<TARGET_FILE:nc_test_p2p_probe>)
 endif()
@@ -37,6 +41,14 @@ endif()
 
 if(TARGET nc_test_unmap_nossd)
   add_test(NAME nc_test_unmap_nossd COMMAND $<TARGET_FILE:nc_test_unmap_nossd>)
+endif()
+
+if(TARGET nc_test_tiers_io)
+  add_test(NAME nc_test_tiers_io COMMAND $<TARGET_FILE:nc_test_tiers_io>)
+endif()
+
+if(TARGET nc_test_rhelper)
+  add_test(NAME nc_test_rhelper COMMAND $<TARGET_FILE:nc_test_rhelper>)
 endif()
 
 find_package(Python3 COMPONENTS Interpreter)

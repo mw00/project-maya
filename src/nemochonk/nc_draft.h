@@ -57,6 +57,7 @@
 #include "nc_backend.h"
 #include "nc_sampler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -90,6 +91,9 @@ struct draft_params {
     bool    min_p_explicit      = false;
     bool    lookup_min_explicit = false;
     bool    adaptive            = true;
+    // Opt-in progressive sampled MTP confidence schedule (MAYA_NC_DRAFT_PROG_CONF=1): off by default,
+    // and never overrides explicit min_p or repeatable mode.
+    bool    progressive_conf    = false;
 
     bool on() const { return window > 1 && (mtp || lookup); }
 };
@@ -115,9 +119,26 @@ struct draft_query {
     // A request with a sample (temperature above 0): the drafter draws each draft from the head's own row through
     // this sampler (a copy of the request's, so the same settings and history; its distribution is the draft's q)
     // instead of proposing the head's top token, and draws from this generator. Null: a point-mass draft.
-    sampler * q_smp = nullptr;
-    rng256 *  rng   = nullptr;
+    sampler * q_smp            = nullptr;
+    rng256 *  rng              = nullptr;
+    bool      progressive_conf = false;  // opt-in step-dependent sampled MTP confidence schedule
 };
+
+// Effective per-step confidence threshold for sampled MTP drafting.
+// Honours p_min verbatim unless progressive_conf is explicitly opted in (step 0 capped at 0.22,
+// step 1 unchanged, step >= 2 floored at 0.65).
+static inline float sampled_mtp_step_min_p(int32_t step, float p_min, bool progressive_conf) {
+    if (!progressive_conf) {
+        return p_min;
+    }
+    if (step == 0) {
+        return std::min(p_min, 0.22f);
+    }
+    if (step == 1) {
+        return p_min;
+    }
+    return std::max(p_min, 0.65f);
+}
 
 struct draft_proposal {
     std::vector<int32_t> tokens;
@@ -194,6 +215,8 @@ class lookup_drafter final : public drafter {
     void         begin(const int32_t * prompt, size_t n) override;
     void         wrote(int32_t tok) override;
     void         propose(const draft_query & q, draft_proposal & out) override;
+    void         propose_after(const int32_t * tail, size_t n_tail, int32_t n_max,
+                               std::vector<int32_t> & ext, int32_t & match_len) const;
 
     int32_t last_match() const { return match_; }  // the suffix length the last proposal matched (0: none)
 

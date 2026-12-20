@@ -200,17 +200,29 @@ def tiers(m: dict, width: int):
     from RAM and the SSD - and the Monitor's advice when the numbers call for it."""
     t, eng = m.get("tiers") or {}, m.get("engine") or {}
     n, h = t.get("now"), t.get("history") or {}
+    q4 = eng.get("engine_kind") == "qwen4moe"
+    q4_gpu = q4 and str(eng.get("backend") or "cpu").lower() != "cpu"
+    if q4_gpu and any(eng.get(k) is not None for k in ("vram_slots", "expert_slots", "ram_slots")):
+        n = dict(n or {})
+        if n.get("vram_used") is None:
+            slots = eng.get("vram_slots")
+            n["vram_used"] = int(num(slots if slots is not None else eng.get("expert_slots")) or 0)
+            if n.get("vram_gb") is None:
+                n["vram_gb"] = eng.get("vram_gb")
+        if n.get("ram_used") is None:
+            n["ram_used"] = int(num(eng.get("ram_slots")) or 0)
+            if n.get("ram_gb") is None:
+                n["ram_gb"] = eng.get("ram_gb")
     if not n:
         if eng.get("engine_kind") == "ik2":            # (maya-ik2 writes no STAT lines: nothing comes later)
             return Text("Inkling 2 Mini's engine keeps its experts in VRAM where the card holds them; it reports no "
                         "tiers.", f"italic {MUTED}")
-        if eng.get("engine_kind") == "qwen4moe" and str(eng.get("backend") or "cpu").lower() == "cpu":
-            return Text("Qwen4-35B-A3B's engine computes on the CPU for now: every expert is read in place from the "
-                        "model file; it reports no tiers.", f"italic {MUTED}")   # (its CPU backend sends no STAT)
+        if q4 and not q4_gpu:
+            return Text("The Qwen4 CPU engine reads experts in place from the model file and reports no tiers.",
+                        f"italic {MUTED}")   # (its CPU backend sends no STAT)
         return Text("The engine tells where its experts live while it writes an answer.", f"italic {MUTED}")
     ds4 = eng.get("engine_kind") == "ds4"
     hy4 = eng.get("engine_kind") == "hy4"
-    q4 = eng.get("engine_kind") == "qwen4moe"
     tier = ds4 and int(eng.get("ram_experts") or 0) > 0
     if hy4:   # Hy4-Flash: the experts in VRAM (INFO vram_slots), the others in RAM for the CPU lane - none on the SSD
         vu = int(eng.get("vram_slots") or 0)

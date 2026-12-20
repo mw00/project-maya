@@ -252,7 +252,15 @@ public:
                float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0,
                int max_n = 0, float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0);
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
-                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
+                uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err,
+                std::vector<int>* accepted_out = nullptr, int max_out = 0);
+    /// True when DS4_TREE_SPEC is enabled and the last draft() populated high-EV alt branches for verify().
+    bool has_tree_draft() const;
+    /// Actual verify window size T and whether the last verify() ran as a tree (for accurate cost tracking).
+    int last_verify_T() const;
+    bool last_verify_was_tree() const;
+    /// Optional suffix-lookup alternative branch for the upcoming verify() tree (cleared after verify()).
+    void set_tree_lookup(const int* toks, int n, int match);
     /// A verify window's tokens at most (y and the drafts after it); verify() takes drafts from any source - those not
     /// the drafter's own draws as a point each (q 1)
     int verify_max() const;

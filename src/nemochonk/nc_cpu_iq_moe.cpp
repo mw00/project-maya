@@ -2535,7 +2535,11 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         return !(e && e[0] == '0' && e[1] == '\0');
     }();
     if (nh == 1 && n_uniq <= 64 && flow_on) {
-        const int RB = dn_q8k ? RB_q8k : ((n_uniq <= 4) ? iq_lane_wave_rows(Fx, n_uniq, nt_p, 32, 64) : 64);
+        const int n_sb_fx = Fx >> 8;
+        const bool split_q8k = dn_q8k && (n_uniq <= 4) && (n_sb_fx > 0) && (n_sb_fx <= 16) &&
+                               (n_uniq * n_sb_fx < nt_p * 2);
+        const int RB = split_q8k ? 64
+                     : (dn_q8k ? RB_q8k : ((n_uniq <= 4) ? iq_lane_wave_rows(Fx, n_uniq, nt_p, 32, 64) : 64));
         const int GB = (Fx + RB - 1) / RB;
         const int RD = (n_uniq <= 4) ? iq_lane_wave_rows(L, n_uniq, nt_p, 16, 64)
                                      : ((n_uniq <= 32) ? 32 : 64);
@@ -2543,7 +2547,14 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         const int J0 = n_uniq * GB;
         const int J2 = n_uniq * DB;
 
+        if (split_q8k) {
+            const size_t need_uf = (size_t) n_pairs * (size_t) Fx;
+            if (scratch.up_f.size() < need_uf) { scratch.up_f.resize(need_uf); }
+        }
+        float * up_f_buf = split_q8k ? scratch.up_f.data() : nullptr;
+
         alignas(64) std::atomic<int32_t>  up_rem[64];
+        alignas(64) std::atomic<int32_t>  sb_rem[64];
         alignas(64) std::atomic<int32_t>  dn_next[64];
         alignas(64) std::atomic<uint64_t> ready_bits{0};
         alignas(64) std::atomic<int32_t>  up_cursor{0};
@@ -2551,9 +2562,14 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         for (int idx = 0; idx < n_uniq; ++idx) {
             up_rem[idx].store(GB, std::memory_order_relaxed);
             dn_next[idx].store(0, std::memory_order_relaxed);
+            if (split_q8k) {
+                for (int sb = 0; sb < n_sb_fx; ++sb) {
+                    sb_rem[idx * n_sb_fx + sb].store(4, std::memory_order_relaxed);
+                }
+            }
         }
 
-        auto run_up_band = [&](int u, int b) {
+        auto run_up_band = [&](int idx, int u, int b) {
             const uint8_t * W = up_ptrs[0][u];
             const int p0 = exp_off[u];
             const int p1 = exp_off[u + 1];
@@ -2561,6 +2577,30 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
             const int r0 = b * RB;
             const int r1 = std::min(Fx, r0 + RB);
             const int nr = r1 - r0;
+            if (split_q8k) {
+                for (int c0 = p0; c0 < p1; c0 += c_step) {
+                    const int c = std::min(c_step, p1 - c0);
+                    const uint8_t * ap[8];
+                    float * yp[8];
+                    for (int i = 0; i < c; ++i) {
+                        ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
+                        yp[i] = up_f_buf + (size_t) (c0 + i) * (size_t) Fx + (size_t) r0;
+                    }
+                    up_rows(up_type, W, up_rb, L, r0, r1, ap, c, yp, false);
+                    for (int i = 0; i < c; ++i) {
+                        ops.act_relu2(yp[i], nr);
+                    }
+                }
+                const int sb = r0 >> 8;
+                if (sb_rem[idx * n_sb_fx + sb].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    for (int p = p0; p < p1; ++p) {
+                        const float * src_sb = up_f_buf + (size_t) p * (size_t) Fx + (size_t) (sb << 8);
+                        uint8_t * hdst = hq + (size_t) p * h_ab;
+                        ops.quant_q8k(src_sb, sb, sb + 1, hdst);
+                    }
+                }
+                return;
+            }
             for (int c0 = p0; c0 < p1; c0 += c_step) {
                 const int c = std::min(c_step, p1 - c0);
                 const uint8_t * ap[8];
@@ -2630,7 +2670,7 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                 if (j < J0) {
                     const int idx = j / GB;
                     const int b   = j % GB;
-                    run_up_band(ord[idx], b);
+                    run_up_band(idx, ord[idx], b);
                     if (up_rem[idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         ready_bits.fetch_or(uint64_t(1) << idx, std::memory_order_release);
                     }
