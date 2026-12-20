@@ -20090,6 +20090,11 @@ class cuda_backend final : public backend {
         }
         // (MAYA_NC_TP_MIXED=1 keeps the experts whole, on the cards' and the helper's pointer tables: any type runs)
         tp_mixed_ = (env_flag("MAYA_NC_TP_MIXED") == 1);
+        tpmx_late_part_ = tp_mixed_ && env_flag("MAYA_NC_MOE_LATE_PART") == 1;
+        if (tpmx_late_part_) {
+            std::fprintf(stderr, "nemochonk: MAYA_NC_MOE_LATE_PART: a decode MoE block's card partials are all-reduced "
+                                 "before the helper's answer is in; every card adds that answer after the all-reduce\n");
+        }
         if (const char * v = std::getenv("MAYA_NC_TP_IDS_CHECK")) { tp_ids_check_ = std::max(0, std::atoi(v)); }
         if (exl3_experts_ && env_flag("MAYA_NC_TP") == 1 && !tp_mixed_) {
             throw error("cuda backend: EXL3 routed experts do not run tensor-parallel (MAYA_NC_TP=1)");
@@ -28333,6 +28338,11 @@ class cuda_backend final : public backend {
     // holds and is no member: no slice, no all-reduce.  tp_ and mixed_helper_ are both set.  The first card's layer
     // record is the block's primary (prim_layer()): the tiers, the helper's tables, the exchange slot
     bool tp_mixed_ = false;
+    // MAYA_NC_MOE_LATE_PART=1 (with MAYA_NC_TP_MIXED=1): a round of at most 8 rows all-reduces the cards' routed
+    // partials without the helper's sum, and every card adds the helper's answer after the all-reduce, in the routed
+    // norm's launch (tpmx_routed_norm) - the second card no longer waits at the all-reduce for the helper and the first
+    // card.  The same sum in another order: the last bits differ
+    bool tpmx_late_part_ = false;
     std::vector<int64_t> tpmx_dev_slots_;   // whole routed experts a device holds, trunk + MTP (the VRAM report)
     int      tp_ids_check_ = 0;        // MAYA_NC_TP_IDS_CHECK=N: the first N MoE blocks' routed ids, card against card
     uint64_t tp_ids_checked_ = 0, tp_ids_bad_ = 0;
@@ -28652,6 +28662,7 @@ class cuda_backend final : public backend {
         float *    d_helper_out = nullptr;
         uint32_t * d_lead_req = nullptr;
         float *    d_lead_out = nullptr;
+        float *    d_tp_out[kMaxTpDevs] = {};   // (MAYA_NC_MOE_LATE_PART: h_out as each lead card reads it; null: copied)
     };
     std::vector<HelperExchSlot> exch_;
 
@@ -28875,6 +28886,16 @@ class cuda_backend final : public backend {
                 slot.d_lead_req = nullptr;
                 slot.d_lead_out = nullptr;
             }
+        }
+        if (tpmx_late_part_) {
+            for (int di = 0; di < tp_n_ && di < kMaxTpDevs; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                if (cudaHostGetDevicePointer(&slot.d_tp_out[di], slot.h_out, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    slot.d_tp_out[di] = nullptr;
+                }
+            }
+            cudaSetDevice(devs_[0].runtime);
         }
         if (mixed_zerocopy_) {
             cudaSetDevice(devs_[(size_t) helper_di_].runtime);
@@ -34614,8 +34635,11 @@ class cuda_backend final : public backend {
     // shared expert is sliced across the cards and already launched, and the routed sum is not complete here - the
     // other cards hold their partials - so this ends with w.routed = the first card's partial + the helper's sum,
     // and the caller's pair all-reduce, routed norm and latent-up follow on every card.
+    // tp_late (with tp_partial; MAYA_NC_MOE_LATE_PART): w.routed = the first card's partial alone - the helper's sum
+    // joins after the pair all-reduce, on every card (tpmx_routed_norm)
     void finish_helper_moe(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st,
-                           bool combine_add = true, bool use_flag_sync = false, bool tp_partial = false) {
+                           bool combine_add = true, bool use_flag_sync = false, bool tp_partial = false,
+                           bool tp_late = false) {
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
         HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
@@ -34649,6 +34673,10 @@ class cuda_backend final : public backend {
         if (ssd_late_.active) {    // the block's late NVMe check, before the helper's sum is waited for below
             resolve_ssd_late(lead);
             rs_tick(RS_SSD, st);
+        }
+        if (tp_partial && tp_late) {   // (the pair all-reduce reads the card's partial from w.routed)
+            if (!run_lead) { NCCK(cudaMemsetAsync(w.routed, 0, (size_t) T * (size_t) L_ * sizeof(float), st)); }
+            return;
         }
 
         // 3. Join Helper partial latent routed sum
@@ -40605,7 +40633,9 @@ class cuda_backend final : public backend {
     // experts through its pointer tables (w.routed: a partial sum - moe_down_reduce_kernel leaves out the slots of
     // the experts a table does not name); on the first card the helper's sum joins its partial.  The other cards
     // again first: the first card's host thread may wait for the NVMe reads of a split batch.
-    void tpmx_experts(std::vector<LayerGpu> & lv, int T, int slot) {
+    // Returns true when the helper's sum is left out of the partials (MAYA_NC_MOE_LATE_PART): the caller's routed norm
+    // after the all-reduce adds it on every card (tpmx_routed_norm)
+    bool tpmx_experts(std::vector<LayerGpu> & lv, int T, int slot) {
         for (int di = tp_n_ - 1; di >= 0; --di) {
             DevCtx & d = devs_[(size_t) di];
             cudaSetDevice(d.runtime);
@@ -40628,9 +40658,42 @@ class cuda_backend final : public backend {
         }
         DevCtx & d0 = devs_[0];
         cudaSetDevice(d0.runtime);
+        const bool late = tpmx_late_part_ && T <= 8;
         finish_helper_moe(lv[0], d0.ws, T, slot, d0.stream, /*combine_add=*/false, /*use_flag_sync=*/false,
-                          /*tp_partial=*/true);
+                          /*tp_partial=*/true, late);
         tpmx_rs_sync(RS_LEAD_EXP);   // (what the other cards' experts took beyond the first card's and the helper's)
+        return late;
+    }
+
+    // The routed norm of a MoE block on card di after the pair all-reduce.  late_slot >= 0 (MAYA_NC_MOE_LATE_PART):
+    // the helper's answer in that exchange slot is not in the all-reduced sum yet - the card's stream waits for the
+    // helper and the norm's launch adds it (rmsnorm_add_kernel: the answer read where the card maps the slot's host
+    // memory; else copied in first)
+    void tpmx_routed_norm(int di, LayerGpu & l, Workspace & w, int T, int late_slot, cudaStream_t st) {
+        if (late_slot < 0) {
+            launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
+            return;
+        }
+        DevCtx & helper = devs_[(size_t) helper_di_];
+        const HelperExchSlot & ex = exch_[(size_t) (l.is_mtp ? mtp_tp_[0] : layers_tp_[l.layer_idx][0]).exch_idx];
+        if (mixed_sync_host_) {
+            cudaSetDevice(helper.runtime);
+            NCCK(cudaEventSynchronize(helper.ev_done[late_slot]));
+            cudaSetDevice(devs_[(size_t) di].runtime);
+        } else {
+            NCCK(cudaStreamWaitEvent(st, helper.ev_done[late_slot], 0));
+        }
+        const float * ans = di < kMaxTpDevs ? ex.d_tp_out[di] : nullptr;
+        if (ans != nullptr) {
+            rmsnorm_add_kernel<<<T, 256, 0, st>>>(w.routed, ans, l.ffn_routed_norm, w.routed_norm, (int) L_, rms_eps_);
+        } else {
+            NCCK(cudaMemcpyAsync(w.routed_norm, ex.h_out, (size_t) T * (size_t) L_ * sizeof(float),
+                                 cudaMemcpyHostToDevice, st));
+            add_kernel<<<grid_for(T * (int) L_, 256), 256, 0, st>>>(w.routed, w.routed_norm, T * (int) L_);
+            NCCK(cudaGetLastError());
+            launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
+        }
+        NCCK(cudaGetLastError());
     }
 
     uint32_t run_mtp_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
@@ -40898,9 +40961,10 @@ class cuda_backend final : public backend {
                 }
                 NCCK(cudaGetLastError());
             }
+            int tpmx_late = -1;   // (MAYA_NC_MOE_LATE_PART: the exchange slot whose answer joins after the all-reduce)
             if (tpmx_moe) {   // (the routed experts, whole on the leads and the helper; the AR loops below as for MoE)
                 if (!tpmx_shortcut) { tpmx_slot = tpmx_route(mtp_tp_, T); }
-                tpmx_experts(mtp_tp_, T, tpmx_slot);
+                if (tpmx_experts(mtp_tp_, T, tpmx_slot)) { tpmx_late = tpmx_slot; }
             }
             if (!use_dma_ar) {
                 for (int di = 0; di < tp_n_; ++di) {
@@ -40921,7 +40985,7 @@ class cuda_backend final : public backend {
                     LayerGpu & l = mtp_tp_[(size_t) di];
                     Workspace & w = d.ws;
                     cudaSetDevice(d.runtime);
-                    launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
+                    tpmx_routed_norm(di, l, w, T, tpmx_late, d.stream);
                     launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
                     add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.ffn_out, w.routed_out, te);
                     add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.final_mixed, w.ffn_out, te);
@@ -40950,7 +41014,7 @@ class cuda_backend final : public backend {
                         LayerGpu & l = mtp_tp_[(size_t) di];
                         Workspace & w = d.ws;
                         cudaSetDevice(d.runtime);
-                        launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
+                        tpmx_routed_norm(di, l, w, T, tpmx_late, d.stream);
                         launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
                         add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.ffn_out, w.routed_out, te);
                         add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.final_mixed, w.ffn_out, te);
@@ -41450,6 +41514,7 @@ class cuda_backend final : public backend {
             //  tpmx_experts with its waits on the helper)
             const bool tpmx_moe     = tp_mixed_ && is_moe;
             int        tpmx_slot    = -1;
+            int        tpmx_late    = -1;   // (MAYA_NC_MOE_LATE_PART: the slot whose answer joins after the all-reduce)
             const bool ov_moe_ar    = (ar_overlap_en && use_dma_ar && is_moe && !split_ww && !capturing && !tp_mixed_);
             const bool ov_p2p_moe   = (p2p_ar_overlap_en && !use_dma_ar && ar_buf_.p2p_push && is_moe &&
                                        !split_ww && !capturing && devs_[0].ar_stream != nullptr && !tp_mixed_);
@@ -41892,7 +41957,7 @@ class cuda_backend final : public backend {
                     // Whole experts: the slices of the shared expert, each card's own routed experts and the
                     // helper's sum (tpmx_experts), then the pair all-reduce over the cards' partials and, on every
                     // card, the routed norm, the latent-up and the write - the loops below, as for the sliced experts.
-                    tpmx_experts(layers_tp_[il], T, tpmx_slot);
+                    if (tpmx_experts(layers_tp_[il], T, tpmx_slot)) { tpmx_late = tpmx_slot; }
                 }
                 if (!use_dma_ar) {
                     for (int di = 0; di < tp_n_; ++di) {
@@ -41922,7 +41987,7 @@ class cuda_backend final : public backend {
                         LayerGpu & l = layers_tp_[il][(size_t) di];
                         Workspace & w = d.ws;
                         cudaSetDevice(d.runtime);
-                        launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
+                        tpmx_routed_norm(di, l, w, T, tpmx_late, d.stream);
                         launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
                         if (!split_ww) {
                             wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
@@ -41967,7 +42032,7 @@ class cuda_backend final : public backend {
                             LayerGpu & l = layers_tp_[il][(size_t) di];
                             Workspace & w = d.ws;
                             cudaSetDevice(d.runtime);
-                            launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
+                            tpmx_routed_norm(di, l, w, T, tpmx_late, d.stream);
                             launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
                             if (!split_ww) {
                                 wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
