@@ -20713,6 +20713,9 @@ class cuda_backend final : public backend {
                 }
             }
             kpi.remote_helper_requested = remote_helper_req;
+            // MAYA_NC_KV_IDX_HOST=1: the indexer's keys of the whole context in pinned RAM too (at 1M they are 2.6 GiB
+            // of VRAM, on every tensor-parallel card) - opt-in, the sparse blocks then read them through the streaming path
+            kpi.idx_host_force = (env_flag("MAYA_NC_KV_IDX_HOST") == 1);
             populate_kv_stream_device_layout(
                 kpi, pre_devs, mopt_sel, gpu0_fixed, ws_margin_n, helper_ws_margin, &mixed_bcfg);
 

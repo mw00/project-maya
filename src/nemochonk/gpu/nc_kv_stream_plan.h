@@ -286,6 +286,7 @@ struct kv_stream_plan_input {
     bool     all_integrated   = false;
     bool     has_mixed_pair   = false;
     bool     force_offload    = false;   // explicit --expert-cache-mib / MAYA_NC_GPU_EXPERTS_VRAM
+    bool     idx_host_force   = false;   // MAYA_NC_KV_IDX_HOST=1: an explicit ring keeps the indexer keys in RAM
     int      kv_mode          = 1;       // 0: f32, 1: f16, 2: q8
     bool     kv_auto          = false;
     int64_t  kv_switch        = 524288;
@@ -922,6 +923,7 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
                     idx_host = true;
                 }
             }
+            if (in.idx_host_force) { idx_host = true; }
             fill_enable(R, idx_host, "explicit", false);
         }
         return out;
