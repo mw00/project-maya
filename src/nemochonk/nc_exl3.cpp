@@ -849,6 +849,58 @@ std::unique_ptr<gguf_model_file> open_exl3(const std::string & path) {
         src_ffn[s] = has_src(ps + "ffn.w1.trellis") ? '-'
                      : (has_src(ps + "ffn.gate.weight") ? 'E' : 0);
     }
+    auto add_moe = [&](const std::string & fp, const std::string & fs) {
+        add_vec(fp + "shortcut_moe_pre_norm.weight", fs + "ffn.shortcut_moe_pre_norm.weight");
+        add_matrix(fp + "gate.weight", fs + "ffn.gate.weight", n_exp, E);
+        add_vec(fp + "router_biases", fs + "ffn.router_biases");
+        add_exl3_view(fp + "routed_expert_down_proj.weight", fs + "ffn.routed_expert_down_proj");
+        add_exl3_view(fp + "routed_expert_up_proj.weight", fs + "ffn.routed_expert_up_proj");
+        add_vec(fp + "routed_expert_norm.weight", fs + "ffn.routed_expert_norm.weight");
+        add_exl3_view(fp + "shared_experts.w1.weight", fs + "ffn.shared_w1");
+        add_exl3_view(fp + "shared_experts.w2.weight", fs + "ffn.shared_w2");
+
+        std::vector<exl3_mat> up, down;
+        up.reserve((size_t) n_exp);
+        down.reserve((size_t) n_exp);
+        const uint8_t * up_data = nullptr;
+        const uint8_t * down_data = nullptr;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            const std::string base = fs + "ffn.experts." + std::to_string(e) + ".w";
+            auto add_one = [&](const std::string & src, std::vector<exl3_mat> & dst, const uint8_t ** first) {
+                const exl3_mat m = read_matrix(src);
+                if (!dst.empty() && (m.k != dst.front().k || m.n != dst.front().n)) {
+                    throw error(src + ": inconsistent expert shape");
+                }
+                if (*first == nullptr) { *first = reinterpret_cast<const uint8_t *>(m.trellis); }
+                dst.push_back(m);
+            };
+            add_one(base + "1", up, &up_data);
+            add_one(base + "2", down, &down_data);
+        }
+        if (up.empty() || down.empty()) { throw error(fs + " has no experts"); }
+        auto add_experts = [&](const std::string & name, std::vector<exl3_mat> & mats, const uint8_t * data) {
+            const int64_t k = mats.front().k, n = mats.front().n;
+            uint64_t bytes = 0;
+            for (const exl3_mat & m : mats) {
+                bytes += (uint64_t) (k / 16) * (uint64_t) (n / 16) * (uint64_t) (4 * m.k2) * 4u;
+            }
+            backing.mats.push_back(std::move(mats));
+            gguf_tensor t;
+            t.name = name;
+            t.n_dims = 3;
+            t.ne[0] = k;
+            t.ne[1] = n;
+            t.ne[2] = (int64_t) backing.mats.back().size();
+            t.type = T_EXL3;
+            t.data = data;
+            t.nbytes = bytes;
+            t.ex = backing.mats.back().data();
+            b.add_tensor(std::move(t));
+        };
+        add_experts(fp + "experts.w1.weight", up, up_data);
+        add_experts(fp + "experts.w2.weight", down, down_data);
+    };
+
     size_t src_cursor = 0;
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
         const block_map & bm = blocks[bi];
@@ -922,55 +974,32 @@ std::unique_ptr<gguf_model_file> open_exl3(const std::string & path) {
             continue;
         }
         add_vec(fp + "shortcut_moe_reader.read_logit", fs + "ffn.shortcut_moe_reader.read_logit");
-        add_vec(fp + "shortcut_moe_pre_norm.weight", fs + "ffn.shortcut_moe_pre_norm.weight");
-        add_matrix(fp + "gate.weight", fs + "ffn.gate.weight", n_exp, E);
-        add_vec(fp + "router_biases", fs + "ffn.router_biases");
-        add_exl3_view(fp + "routed_expert_down_proj.weight", fs + "ffn.routed_expert_down_proj");
-        add_exl3_view(fp + "routed_expert_up_proj.weight", fs + "ffn.routed_expert_up_proj");
-        add_vec(fp + "routed_expert_norm.weight", fs + "ffn.routed_expert_norm.weight");
-        add_exl3_view(fp + "shared_experts.w1.weight", fs + "ffn.shared_w1");
-        add_exl3_view(fp + "shared_experts.w2.weight", fs + "ffn.shared_w2");
+        add_moe(fp, fs);
+    }
 
-        std::vector<exl3_mat> up, down;
-        up.reserve((size_t) n_exp);
-        down.reserve((size_t) n_exp);
-        const uint8_t * up_data = nullptr;
-        const uint8_t * down_data = nullptr;
-        for (int64_t e = 0; e < n_exp; ++e) {
-            const std::string base = fs + "ffn.experts." + std::to_string(e) + ".w";
-            auto add_one = [&](const std::string & src, std::vector<exl3_mat> & dst, const uint8_t ** first) {
-                const exl3_mat m = read_matrix(src);
-                if (!dst.empty() && (m.k != dst.front().k || m.n != dst.front().n)) {
-                    throw error(src + ": inconsistent expert shape");
-                }
-                if (*first == nullptr) { *first = reinterpret_cast<const uint8_t *>(m.trellis); }
-                dst.push_back(m);
-            };
-            add_one(base + "1", up, &up_data);
-            add_one(base + "2", down, &down_data);
-        }
-        if (up.empty() || down.empty()) { throw error(fs + " has no experts"); }
-        auto add_experts = [&](const std::string & name, std::vector<exl3_mat> & mats, const uint8_t * data) {
-            const int64_t k = mats.front().k, n = mats.front().n;
-            uint64_t bytes = 0;
-            for (const exl3_mat & m : mats) {
-                bytes += (uint64_t) (k / 16) * (uint64_t) (n / 16) * (uint64_t) (4 * m.k2) * 4u;
-            }
-            backing.mats.push_back(std::move(mats));
-            gguf_tensor t;
-            t.name = name;
-            t.n_dims = 3;
-            t.ne[0] = k;
-            t.ne[1] = n;
-            t.ne[2] = (int64_t) backing.mats.back().size();
-            t.type = T_EXL3;
-            t.data = data;
-            t.nbytes = bytes;
-            t.ex = backing.mats.back().data();
-            b.add_tensor(std::move(t));
-        };
-        add_experts(fp + "experts.w1.weight", up, up_data);
-        add_experts(fp + "experts.w2.weight", down, down_data);
+    // The MTP block (one sparse-MQA layer with a MoE FFN, no wide-residual connections), under the
+    // Mistral-native names the model loader reads (mtp_linear, mtp_norm_*, mtp_layers.0.*).
+    if (has_src("mtp.fc.trellis") && has_src("mtp.layers.0.attention_norm.weight")) {
+        const std::string ms = "mtp.layers.0.";
+        const std::string mp = "mtp_layers.0.";
+        add_exl3_view("mtp_linear.weight", "mtp.fc");
+        add_vec("mtp_norm_e.weight", "mtp.pre_fc_norm_embedding.weight");
+        add_vec("mtp_norm_h.weight", "mtp.pre_fc_norm_hidden.weight");
+        add_vec("mtp_norm.weight", "mtp.norm.weight");
+        add_vec(mp + "attention_norm.weight", ms + "attention_norm.weight");
+        add_exl3_view(mp + "attention.wq.weight", ms + "mixer.q_proj");
+        add_exl3_view(mp + "attention.wk.weight", ms + "mixer.k_proj");
+        add_exl3_view(mp + "attention.wv.weight", ms + "mixer.v_proj");
+        add_exl3_view(mp + "attention.wo.weight", ms + "mixer.o_proj");
+        add_vec(mp + "attention.indexer.q_input_norm.weight", ms + "mixer.indexer_q_input_norm.weight");
+        add_vec(mp + "attention.indexer.q_input_norm.bias", ms + "mixer.indexer_q_input_norm.bias");
+        add_vec(mp + "attention.indexer.k_norm.weight", ms + "mixer.indexer_k_norm.weight");
+        add_vec(mp + "attention.indexer.k_norm.bias", ms + "mixer.indexer_k_norm.bias");
+        add_matrix(mp + "attention.indexer.wq_b.weight", ms + "mixer.indexer_wq_b.weight", idx_heads * idx_dim, E);
+        add_matrix(mp + "attention.indexer.wk.weight", ms + "mixer.indexer_wk.weight", idx_dim, E);
+        add_matrix(mp + "attention.indexer.weights_proj.weight", ms + "mixer.indexer_weights_proj.weight", idx_heads, E);
+        add_vec(mp + "ffn_norm.weight", ms + "ffn_norm.weight");
+        add_moe(mp, ms);
     }
 
     owner->path_ = path;
