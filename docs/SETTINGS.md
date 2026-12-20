@@ -3460,3 +3460,66 @@ unset.
 |---|---|---|
 | `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
 | `MAYA_NC_DRAFT_PROG_CONF=1` | `0` (off) | Opt-in progressive per-step confidence schedule for sampled MTP drafting (applied identically in both nucleus and full-row paths: step 1 capped at `0.22`, step 2 unchanged, step 3+ floored at `0.65`, still honouring `spec_n_min` free steps). Off by default so explicit and default `spec_min_p` thresholds are honoured verbatim; automatically ignored whenever `--spec-min-p` / `spec_min_p` is set explicitly or `--repeatable` / `MAYA_NC_REPEATABLE=1` is active. Note: enabling this changes the number of sampled draft proposals and therefore the RNG draw order for acceptance/residual sampling on fixed seeds, while preserving the exact target sampling distribution |
+
+## NemoChonk Nano EXL3 directories
+
+Pass the sharded Nano EXL3 safetensors directory to `--model` and use the export's
+tokenizer with `--ids`, `--tokens`, or the serve protocol. Select `--backend cpu`
+for CPU inference or `--backend hip --gpus 0` for one AMD GPU. The HIP scheduler
+keeps GDP state, sparse attention caches, routing, and the expert reduction on
+the device. The FP32 token embedding table uses about 3 GiB of host memory on
+the Preview export. EXL3 supports the text trunk on one GPU.
+
+Packed dense projections are loaded at startup. The expert cache retains
+packed matrices and uses a separate HIP copy stream with a bounded pinned
+staging ring for misses. Decode submits small projections together, reads
+expert IDs while computing the shared expert, and submits resident routed
+experts before cold ones. Larger prefill groups use WMMA on supported GPUs.
+Nonresident prefill experts with up to 64 rows can use two reusable GPU
+staging buffers, leaving the resident cache available for frequently used
+experts. Decode uses eager launches while CPU-side miss scheduling is active.
+
+`--reserve-gb` sets the HIP-memory reserve (8 GiB by default for EXL3).
+`--expert-cache` sets the packed expert cache limit in MiB. Dense projections
+and working buffers have their own allocations. The staging path keeps room
+for the active expert batch. Physical VRAM headroom can be measured with the
+benchmark watchdog.
+
+Set `MAYA_NC_EXL3_CPU_PREFILL=1` to run small cold expert groups on the
+CPU while HIP handles the other groups. `MAYA_NC_EXL3_CPU_PREFILL_ROWS`
+sets the maximum rows per CPU expert (8 by default). For profile-based
+warmup, use `MAYA_NC_EXPERT_PROFILE` with a profile captured using
+`MAYA_NC_EXPERT_PROFILE_OUT`. With
+`MAYA_NC_EXL3_PROFILE_PHASE=prefill` the profile records prompt routes.
+The warmed experts receive eviction priority protection during prefill.
+The cache can adapt normally from the first decode step.
+Set `MAYA_NC_EXL3_CPU_DECODE=1` to run a small number of first-use
+decode misses on the CPU. `MAYA_NC_EXL3_CPU_DECODE_LIMIT` sets the number of
+cold experts per layer that can use this lane (2 by default), and
+`MAYA_NC_EXL3_CPU_DECODE_USES` sets the number of uses before a cold expert
+can be moved to the GPU (1 by default).
+`MAYA_NC_EXL3_PROFILE_VRAM_PCT` controls the share of the packed cache
+budget used by profile warmup (60% by default). Warm weights share larger
+VRAM allocations to reduce per-matrix overhead.
+
+`MAYA_NC_EXL3_PROFILE=1` prints routed cache statistics, host packing,
+and expert dispatch timings. `MAYA_NC_PPROF=1` prints prefill phase timings. Set
+`MAYA_NC_EXL3_PREFILL_STAGE=0` to fill the regular cache with prompt experts
+and `MAYA_NC_EXL3_BATCH_WMMA=0` to submit expert WMMA jobs individually.
+`MAYA_NC_EXL3_WAVE_UPLOAD=0` switches from batched to per-matrix uploads.
+`MAYA_NC_EXL3_EARLY_ROUTE=0` schedules decode routing after attention.
+`MAYA_NC_EXL3_EARLY_PREFILL=1` starts prompt routing before attention,
+and `MAYA_NC_EXL3_BULK_WMMA=1` groups more resident prompt experts per launch.
+`MAYA_NC_EXL3_TILED=0`, `MAYA_NC_EXL3_ASYNC=0`, and
+`MAYA_NC_EXL3_REUSE=0` disable the relevant kernel or cache choices.
+`MAYA_NC_EXL3_REF=1` selects the HIP-accelerated reference scheduler for
+comparisons.
+
+`MAYA_NC_EXL3_GROUPED=0` submits small decode projections and routed
+experts one matrix at a time instead of as grouped jobs (on by default).
+`MAYA_NC_EXL3_PARALLEL_GDP=0` runs the reference scheduler's prompt GDP
+convolutions in one thread (on by default; prompts of 32 or more tokens).
+
+`MAYA_NC_EXL3_FAST_DECODE=1` runs a decode token's routed experts in one
+fused launch when all of them are resident and the CPU decode lane is off
+(off by default).

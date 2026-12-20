@@ -1830,6 +1830,76 @@ __device__ __forceinline__ void mix_gemv(int k2, const uint32_t* tr, int ld, int
     }
 }
 
+#if defined(MAYA_USE_HIP)
+struct Relu2Plan {
+    Relu2Pick picks[kMaxRelu2Experts];
+    int count, width, ff, splits, split_width;
+    const float* x;
+    const float* weights;
+    float* hidden;
+    float* partial;
+    float* out;
+};
+
+template <int cb, bool Up>
+__global__ void EXL3_BOUNDS(2) relu2_moe_project(Relu2Plan p) {
+    __shared__ __align__(16) MixSmem sm;
+    const int g = blockIdx.x, e = blockIdx.y, split = blockIdx.z;
+    const Mat& m = Up ? p.picks[e].up : p.picks[e].down;
+    Xin x;
+    x.f = Up ? p.x : p.hidden + (size_t) e * p.ff;
+    const int begin = Up ? 0 : split * p.split_width;
+    const int end = Up ? m.k : min(m.k, begin + p.split_width);
+    mix_gemv<cb>(m.k2, m.trellis, m.ld ? m.ld : m.n / 16, g * 8, begin, end, x, m.suh, 1, sm);
+    const int col = g * kCols;
+    const float* acc = mix_out(m.k2, sm);
+    if constexpr (Up) {
+        if (threadIdx.x < 32) {
+            float values[4];
+            block_out_r(acc, m.svh + col, values);
+            const int c = col + threadIdx.x * 4;
+            float* dst = p.hidden + (size_t) e * p.ff + c;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float act = fmaxf(0.0f, 16.0f * tanhf(values[j] * 0.0625f));
+                dst[j] = act * act;
+            }
+        }
+    } else {
+        split_store(acc, 1, [&](int) {
+            return p.partial + ((size_t) e * p.splits + split) * p.width + col;
+        });
+    }
+}
+
+__global__ void relu2_moe_reduce(Relu2Plan p) {
+    __shared__ float contributions[kMaxRelu2Experts][kCols];
+    const int col = blockIdx.x * kCols, warp = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    for (int e = warp; e < p.count; e += kWarps) {
+        float v[4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            for (int split = 0; split < p.splits; ++split) {
+                v[j] += p.partial[((size_t) e * p.splits + split) * p.width + col + lane * 4 + j];
+            }
+        }
+        had128(v, lane);
+        const uint16_t* scale = p.picks[e].down.svh + col + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { contributions[e][lane * 4 + j] = v[j] * h2f(scale[j]); }
+    }
+    __syncthreads();
+    if (threadIdx.x < kCols) {
+        float sum = 0.0f;
+        for (int e = 0; e < p.count; ++e) {
+            sum += p.weights[p.picks[e].slot] * contributions[e][threadIdx.x];
+        }
+        p.out[col + threadIdx.x] = sum;
+    }
+}
+#endif
+
 // moe_gate_up_kernel, each expert at its class's K
 template <int cb>
 __global__ void EXL3_BOUNDS(2) moe_gate_up_mix_kernel(const KMoe a, const KMix mx) {
@@ -4721,6 +4791,47 @@ static bool mixed_ok(const MixedLayouts& mx, const char* what) {
     }
     return ok;
 }
+
+#if defined(MAYA_USE_HIP)
+bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* weights, float* out, cudaStream_t s) {
+    if (count < 1 || count > kMaxRelu2Experts) { return false; }
+    const int width = picks[0].up.k, ff = picks[0].up.n, cb = picks[0].up.cb;
+    if (cb < 0 || cb > 2 || width <= 0 || ff <= 0 || width % kCols || ff % kCols) { return false; }
+    auto covered = [cb](const Mat& m) {
+        return m.cb == cb && (m.k2 == 2 || m.k2 == 4 || m.k2 == 6 || m.k2 == 8);
+    };
+    for (int e = 0; e < count; ++e) {
+        if (picks[e].up.k != width || picks[e].up.n != ff || picks[e].down.k != ff || picks[e].down.n != width ||
+            !covered(picks[e].up) || !covered(picks[e].down)) { return false; }
+    }
+    auto* sc = scratch(s);
+    if (sc == nullptr) { return false; }
+    Relu2Plan p{};
+    std::copy_n(picks, count, p.picks);
+    p.count = count;
+    p.width = width;
+    p.ff = ff;
+    p.split_width = 512;
+    p.splits = (ff + p.split_width - 1) / p.split_width;
+    if ((size_t) count * ff > kHFloats || (size_t) count * p.splits * width > kPartFloats) { return false; }
+    p.x = x;
+    p.weights = weights;
+    p.hidden = sc->h;
+    p.partial = sc->part;
+    p.out = out;
+    auto project = [&](auto codebook) {
+        constexpr int CB = decltype(codebook)::value;
+        relu2_moe_project<CB, true><<<dim3(ff / kCols, count), kThreads, 0, s>>>(p);
+        relu2_moe_project<CB, false><<<dim3(width / kCols, count, p.splits), kThreads, 0, s>>>(p);
+    };
+    if (cb == 0) { project(std::integral_constant<int, 0>{}); }
+    else if (cb == 1) { project(std::integral_constant<int, 1>{}); }
+    else { project(std::integral_constant<int, 2>{}); }
+    relu2_moe_reduce<<<width / kCols, kThreads, 0, s>>>(p);
+    launch_check("relu2_moe");
+    return true;
+}
+#endif
 
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s) {
     if (a.mix.n > 0) {   // (a mixed layer: the same arithmetic on every GPU, no legacy kernels)

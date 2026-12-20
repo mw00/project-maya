@@ -3,6 +3,7 @@
 // The CPU reference engine (nc_ref) behind the backend interface (nc_backend.h). Restore points are the uncuttable
 // GDP state; the cuttable K/V and indexer caches are cut back on restore.
 #include "nc_backend.h"
+#include "nc_exl3.h"
 #include "nc_model.h"
 #include "nc_ref.h"
 
@@ -34,7 +35,7 @@ class cpu_backend final : public backend {
         if (opt.n_ctx <= 0) { throw error("cpu backend: the context must hold at least one position"); }
         if (opt.n_seq_max <= 0) { throw error("cpu backend: n_seq_max must be at least 1"); }
         const hparams & hp = m.hp;
-        info_.name = "cpu";
+        info_.name = opt.exl3 ? "hip" : "cpu";
         info_.n_vocab = hp.n_vocab;
         info_.n_embd = hp.n_embd;
         info_.n_ctx = opt.n_ctx;
@@ -52,6 +53,7 @@ class cpu_backend final : public backend {
         info_.mtp = ref_.mtp_enabled();
         info_.description = strf("CPU, reference forward (nc_ref), %d threads, micro-batches of %u%s",
                                  info_.n_threads, opt.n_ubatch, info_.mtp ? "+MTP" : "");
+        if (opt.exl3) { info_.description = opt.exl3->description(); }
         mem_.weights = m.data_bytes();
         mem_.state_per_seq = ref_.state_per_seq_bytes();
         mem_.kv_per_input = ref_.kv_per_input_bytes();
@@ -74,6 +76,7 @@ class cpu_backend final : public backend {
         r.restore_points = 0;
         for (const auto & kv : rps_) { r.restore_points += kv.second.bytes.size(); }
         r.ram_used = r.weights + r.sequences + r.restore_points;
+        if (opt_.exl3) { r.vram_used = opt_.exl3->bytes(); }
         return r;
     }
     backend_counters counters() const override { return counters_; }
@@ -280,6 +283,7 @@ class cpu_backend final : public backend {
         r.n_threads = o.n_threads;
         r.n_ubatch = o.n_ubatch;
         r.mtp = o.mtp;
+        r.exl3 = o.exl3;
         if (o.kv == "auto") { r.kv_auto = true; r.kv_type = T_F16; }
         else if (o.kv == "f16") { r.kv_type = T_F16; }
         else if (o.kv == "q8") { r.kv_type = T_Q8_0; }

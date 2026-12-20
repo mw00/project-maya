@@ -23,6 +23,7 @@ struct ref_options {
     bool     kv_auto   = false;  // start f16, convert K/V in place to q8 past kv_switch (idx_k stays f16)
     int64_t  kv_switch = 524288; // live-length threshold for kv_auto (overridable by MAYA_NC_KV_AUTO_THRESHOLD)
     bool     mtp       = false;
+    std::shared_ptr<exl3_device> exl3;
 };
 
 struct ref_span {
