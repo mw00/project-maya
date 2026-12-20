@@ -99,7 +99,7 @@ struct kv_options {
             f = kv_format::f32;
         } else if (value == "q8" || value == "int8") {
             f = kv_format::q8;
-        } else if (value == "q4_0") {
+        } else if (value == "q4_0" || value == "q4") {
             f = kv_format::q4_0;
         } else if (value.size() == 6 && value.substr(0, 5) == "kvarn" && value[5] >= '2' && value[5] <= '8') {
             f = kv_format(int(kv_format::kvarn2) + (value[5] - '2'));

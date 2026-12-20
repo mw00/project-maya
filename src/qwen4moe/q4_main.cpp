@@ -347,7 +347,7 @@ const char * const USAGE =
     "                           then be absent (llama.cpp's --ple)\n"
     "  --mtp FILE               a separate MTP drafter GGUF (MTP/mtp-*.gguf): replaces the model's built-in MTP block\n"
     "  --max-context, --ctx N   positions a conversation holds (default: the trained context, at most 32768)\n"
-    "  --kv FORMAT              f16 (default, fp16), f32, q8 (int8), q4_0, k8v4 or kvarn2 through kvarn8\n"
+    "  --kv FORMAT              f16 (default, fp16), f32, q8 (int8), q4_0 (q4), k8v4 or kvarn2 through kvarn8\n"
     "  --k FORMAT, --v FORMAT   override keys or values independently of flag order (also -k, -v)\n"
     "  --kv-tail N              FP16 tokens in multiples of 128, also --kv-tail-tokens (KVarN defaults to 128\n"
     "                           plus its open group, other formats default to zero)\n"
@@ -1124,11 +1124,17 @@ int run(int argc, char ** argv) {
     if (a.kv_capabilities && bad.empty()) {
         std::cout << R"({"packed_backend":)";
 #if defined(Q4_WITH_CUDA)
-        std::cout << R"("cuda","streaming":{"min_cells":4096,"alignment":4,"pool":4})";
+        std::cout << R"("cuda","streaming":{"min_cells":4096,"alignment":4,"pool":4,"quantized_only":true})";
 #elif defined(Q4_WITH_HIP)
         std::cout << R"("hip")";
 #else
         std::cout << "null";
+#endif
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
+        std::cout << R"(,"packed_routes":{"formats":["q8","q4_0","k8v4","kvarn2","kvarn3","kvarn4","kvarn5","kvarn6","kvarn7","kvarn8"])"
+                  << R"(,"parallel_slots":true,"layer_split":true)"
+                  << R"(,"mtp":{"kvarn_key_bits_to_kv":{"2-4":"q4_0","5-8":"q8"},"same_tail":true})"
+                  << R"(,"dflash2":{"modes":["ids","tokens"],"greedy_only":true,"max_slots":1,"tree_max_gpus":1,"mtp":false}})";
 #endif
         std::cout << R"(,"packed_head_dim":256,"tail_multiple":128,"fit_iters":[8,16],"kvarn_pairs":[)";
         bool first = true;

@@ -23,6 +23,11 @@ int main() {
     CHECK(c.k == kv_format::q8 && c.v == kv_format::q4_0 && c.tail_start(128) == 1);
     CHECK(args.set("--k", "int8").empty() && args.set("--kv", "f16").empty() && args.set("--v", "q4_0").empty());
     CHECK(args.resolve(256, c).empty() && c.k == kv_format::q8 && c.v == kv_format::q4_0);
+    kv_options aliases;
+    CHECK(aliases.set("--k", "int8").empty() && aliases.set("--v", "q4").empty());
+    CHECK(aliases.resolve(256, c).empty() && c.k == kv_format::q8 && c.v == kv_format::q4_0 && c.tail == 0);
+    CHECK(aliases.set("--k", "q4").empty() && aliases.set("--v", "int8").empty());
+    CHECK(!aliases.resolve(256, c).empty());
     CHECK(args.set("--k", "kvarn6").empty() && !args.resolve(256, c).empty());
     CHECK(args.set("--v", "kvarn4").empty() && args.resolve(256, c).empty());
     CHECK(c.tail_start(0) == 0 && c.tail_start(255) == 0 && c.tail_start(256) == 128);

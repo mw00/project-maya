@@ -217,13 +217,16 @@ draft acceptance and divergence from FP16 KV.
 Setup offers `q8` and `f16`. The following options go directly to `maya-qwen4moe`. Run
 `maya-qwen4moe --kv-capabilities` without a model for the build's JSON list of key/value pairs.
 Check `packed_backend` first. A null value means the build has no packed GPU backend.
+CUDA and HIP builds list formats, parallel slots, layer splitting, MTP cache formats and DFlash2
+restrictions under `packed_routes`. Only CUDA reports `streaming`. These fields describe build
+support. The model and hardware must also meet the requirements below.
 
 ```sh
 maya-qwen4moe --backend cuda --model MODEL.gguf --serve --ctx 131072 --k kvarn6 --v kvarn4 --kv-tail 256 --kv-streaming on --parallel 2 --drafting mtp
 ```
 
 `--kv` sets both sides. The standalone default is `f16` (alias `fp16`). Other choices are `f32`, `q8` (alias
-`int8`), `q4_0`, `k8v4` (Q8 keys and Q4_0 values) and `kvarn2` through `kvarn8`. A side set by `--k` or
+`int8`), `q4_0` (alias `q4`), `k8v4` (equivalent to `--k int8 --v q4`) and `kvarn2` through `kvarn8`. A side set by `--k` or
 `--v` (also `-k`, `-v`) overrides the base in either argument order. Outside KVarN the only asymmetric pair is
 Q8/Q4_0. Q4_0, KVarN and nonzero precision tails require CUDA or HIP and 256-wide heads.
 
