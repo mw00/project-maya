@@ -6366,16 +6366,18 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_post_kernel(float* x, int n4
 }
 
 template <bool F16, bool kPost = false>
-__global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
-                                                      int mi, int slot, int slots, unsigned seq,
+__global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, float* rows_peer, size_t stride,
+                                                      unsigned* pflags, int mi, int slot, int slots, unsigned seq,
                                                       HcPost hp = HcPost()) {
     float4* x4 = (float4*) x;
     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
     const int lo = min(n4, (int) blockIdx.x * per), hi = min(n4, lo + per);
     const int np = (hi - lo + kAr2Piece - 1) / kAr2Piece;
     auto flag = [&](int m) { return pflags + (((size_t) m * slots + slot) * kAr2Blocks + blockIdx.x) * 16; };
-    float* mine = rows + ((size_t) mi * slots + slot) * stride;
-    const float* other = rows + ((size_t) (1 - mi) * slots + slot) * stride;
+    float* r0 = rows;
+    float* r1 = rows_peer != nullptr ? rows_peer : rows + (size_t) slots * stride;
+    float* mine = (mi == 0 ? r0 : r1) + (size_t) slot * stride;
+    const float* other = (mi == 0 ? r1 : r0) + (size_t) slot * stride;
     const unsigned base = seq << 12;
     for (int k = 0; k <= np; ++k) {
         if (k < np) {   // put piece k
@@ -8710,12 +8712,13 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
         const int slot = (int) (seq % (unsigned) a.slots);
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
+        const size_t ds = a.data_stride > 0 ? a.data_stride : a.stride;
         if (a.ar2 == 2)
-            raw_launch(ar2_kernel<true, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
-                       a.slots, seq, hp);
+            raw_launch(ar2_kernel<true, true>, blocks, kThreads, 0, s, x, n4, a.data, a.data_peer, ds, a.pflags, mi,
+                       slot, a.slots, seq, hp);
         else
-            raw_launch(ar2_kernel<false, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
-                       a.slots, seq, hp);
+            raw_launch(ar2_kernel<false, true>, blocks, kThreads, 0, s, x, n4, a.data, a.data_peer, ds, a.pflags, mi,
+                       slot, a.slots, seq, hp);
         return true;
     }
     static const bool f16 = [] {
@@ -8780,11 +8783,12 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2: the put and the sums in one pipelined launch)
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
+        const size_t ds = a.data_stride > 0 ? a.data_stride : a.stride;
         if (a.ar2 == 2)
-            raw_launch(ar2_kernel<true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+            raw_launch(ar2_kernel<true>, blocks, kThreads, 0, s, x, n4, a.data, a.data_peer, ds, a.pflags, mi, slot,
                        a.slots, seq, HcPost());   // (the kernel's defaulted tail, spelled out: a function pointer
         else   //  carries no defaults, and the hook needs the count the kernel itself takes)
-            raw_launch(ar2_kernel<false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+            raw_launch(ar2_kernel<false>, blocks, kThreads, 0, s, x, n4, a.data, a.data_peer, ds, a.pflags, mi, slot,
                        a.slots, seq, HcPost());
         return;
     }
