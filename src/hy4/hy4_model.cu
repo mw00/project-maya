@@ -12793,6 +12793,19 @@ bool Model::load(const Options& o, std::string& err) {
     }
     if (!m->load(o, err)) return false;
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
+    // (PR2) --parallel N: the extra conversations' cache sets, after the load's own allocations.  N=1 is a no-op;
+    // every path out of the warm-up below (HY4_NO_WARMUP, a token window too short, the ordinary end) calls this,
+    // so N>1 never serves with an empty session table.
+    auto pr2_slots = [&]() -> bool {
+        if (m->n_seq_ <= 1) return true;
+        if (m->spill()) {
+            err = "--parallel N: --kv-spill is not supported with multiple conversations (spill state is shared)";
+            return false;
+        }
+        if (!m->session_alloc(err)) return false;
+        if (!m->session_finish(err)) return false;
+        return true;
+    };
     // the GPU fetch's auto (Impl::Fetch): the lane, gpu and mix timed on the same short decode, the fastest kept (the
     // lane unless another is 3% faster) and remembered; then the state as loaded.  First the decode's tokens: a greedy
     // one from the BOS on the lane, untimed - it pays what only a PC's first decode of them pays (the Engram rows they
@@ -13173,11 +13186,11 @@ bool Model::load(const Options& o, std::string& err) {
         return true;
     };
     // (the restore points start after the warm-up and the measuring: their forwards are not a client's sequence)
-    if (std::getenv("HY4_NO_WARMUP")) return measure() && m->snap_setup(err);
+    if (std::getenv("HY4_NO_WARMUP")) return measure() && m->snap_setup(err) && pr2_slots();
     const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     const Stats keep = m->st;
     const int T = std::min<int64_t>(m->Tc, m->o.max_ctx - 8), V = m->g.n_vocab;
-    if (T < 2) return true;
+    if (T < 2) return pr2_slots();
     std::vector<int> ids((size_t) std::max(T, hy4::k::kMaxWin), m->g.bos >= 0 && m->g.bos < V ? m->g.bos : 0);
     std::vector<float> lg((size_t) hy4::k::kMaxWin * V);
     m->hot.quiet = true;   // (HY4_HOT: the warm-up's routes not counted)
@@ -13237,16 +13250,7 @@ bool Model::load(const Options& o, std::string& err) {
     if (!(measure() && measure_pc() && m->snap_setup(err) &&
           m->pp_init(err)))   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
         return false;
-    // (PR2) --parallel N: after all allocations, give each extra conversation its own cache/cursor set.
-    // n_seq_ was set at load()'s start (before plan()); N=1 makes both calls no-ops (byte-for-byte unchanged).
-    // (PR2) N>1 currently excludes KV spill (its per-slot bookkeeping is not in SessionState).
-    if (m->n_seq_ > 1 && m->spill()) {
-        err = "--parallel N: --kv-spill is not supported with multiple conversations (spill state is shared)";
-        return false;
-    }
-    if (!m->session_alloc(err)) return false;
-    if (!m->session_finish(err)) return false;
-    return true;
+    return pr2_slots();   // (PR2) --parallel N: after all allocations, each extra conversation's cache/cursor set
 }
 
 bool Model::resumable(int64_t pos) const {
