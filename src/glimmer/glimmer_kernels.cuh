@@ -41,52 +41,78 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
 __global__ void k_residual_rmsnorm(float* __restrict__ res, const float* __restrict__ branch,
                                    const float* __restrict__ post_w, const float* __restrict__ next_w,
                                    float* __restrict__ out_norm, int n_embd, float eps) {
+    // Optimized: float4 loads, register-cached branch/residual values (no re-reads),
+    // two block reductions (1024 threads). Numerics mirror the scalar version's op order.
     const int row = blockIdx.x;
-    float* rr = res + static_cast<size_t>(row) * n_embd;
-    const float* br = branch + static_cast<size_t>(row) * n_embd;
-    float* yr = out_norm + static_cast<size_t>(row) * n_embd;
+    float*       rr  = res + static_cast<size_t>(row) * n_embd;
+    const float* br  = branch + static_cast<size_t>(row) * n_embd;
+    float*       yr  = out_norm + static_cast<size_t>(row) * n_embd;
+    const int tid = threadIdx.x;
+    const int n4 = n_embd >> 2;
+    const float4* br4 = (const float4*) br;
+    float4* rr4 = (float4*) rr;
+    const float4* pw4 = (const float4*) post_w;
+    const float4* nw4 = (const float4*) next_w;
+    __shared__ float sred[32];
+    __shared__ float sscale;
 
-    __shared__ float warp_sum[32];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int nw = (blockDim.x + 31) >> 5;
+    float4 b0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 b1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float tmp = 0.0f;
+    if (tid < n4) { b0 = br4[tid]; tmp += b0.x*b0.x + b0.y*b0.y + b0.z*b0.z + b0.w*b0.w; }
+    if (tid + 1024 < n4) { b1 = br4[tid + 1024]; tmp += b1.x*b1.x + b1.y*b1.y + b1.z*b1.z + b1.w*b1.w; }
 
-    // 1. RMSNorm(branch) * post_w + res -> res
-    float bsum = 0.0f;
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-        const float v = br[i];
-        bsum += v * v;
-    }
-    for (int d = 16; d > 0; d >>= 1) bsum += __shfl_xor_sync(0xffffffffu, bsum, d);
-    if (lane == 0) warp_sum[warp] = bsum;
+    for (int d = 16; d > 0; d >>= 1) tmp += __shfl_xor_sync(0xffffffffu, tmp, d);
+    if ((tid & 31) == 0) sred[tid >> 5] = tmp;
     __syncthreads();
-    if (warp == 0) {
-        float tot = (lane < nw) ? warp_sum[lane] : 0.0f;
-        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
-        if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    if (tid < 32) {
+        float v = sred[tid];
+        for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        if (tid == 0) sscale = rsqrtf(v / static_cast<float>(n_embd) + eps);
     }
     __syncthreads();
-    const float binv = warp_sum[0];
+    const float binv = sscale;
 
+    float4 u0, u1;
     float rsum = 0.0f;
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-        const float updated = rr[i] + br[i] * binv * post_w[i];
-        rr[i] = updated;
-        rsum += updated * updated;
+    {
+        const float4 r0 = (tid < n4) ? rr4[tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 p0 = (tid < n4) ? pw4[tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        u0 = make_float4(r0.x + b0.x*binv*p0.x, r0.y + b0.y*binv*p0.y,
+                         r0.z + b0.z*binv*p0.z, r0.w + b0.w*binv*p0.w);
+        if (tid < n4) rr4[tid] = u0;
+        rsum += u0.x*u0.x + u0.y*u0.y + u0.z*u0.z + u0.w*u0.w;
     }
-    for (int d = 16; d > 0; d >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, d);
-    if (lane == 0) warp_sum[warp] = rsum;
-    __syncthreads();
-    if (warp == 0) {
-        float tot = (lane < nw) ? warp_sum[lane] : 0.0f;
-        for (int d = 16; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
-        if (lane == 0) warp_sum[0] = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    {
+        const int i1 = tid + 1024;
+        const float4 r1 = (i1 < n4) ? rr4[i1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 p1 = (i1 < n4) ? pw4[i1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        u1 = make_float4(r1.x + b1.x*binv*p1.x, r1.y + b1.y*binv*p1.y,
+                         r1.z + b1.z*binv*p1.z, r1.w + b1.w*binv*p1.w);
+        if (i1 < n4) rr4[i1] = u1;
+        rsum += u1.x*u1.x + u1.y*u1.y + u1.z*u1.z + u1.w*u1.w;
     }
-    __syncthreads();
-    const float rinv = warp_sum[0];
 
-    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-        yr[i] = rr[i] * rinv * next_w[i];
+    for (int d = 16; d > 0; d >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, d);
+    if ((tid & 31) == 0) sred[tid >> 5] = rsum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = sred[tid];
+        for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        if (tid == 0) sscale = rsqrtf(v / static_cast<float>(n_embd) + eps);
+    }
+    __syncthreads();
+    const float rinv = sscale;
+
+    float4* yr4 = (float4*) yr;
+    if (tid < n4) {
+        const float4 nw0 = nw4[tid];
+        yr4[tid] = make_float4(u0.x*rinv*nw0.x, u0.y*rinv*nw0.y, u0.z*rinv*nw0.z, u0.w*rinv*nw0.w);
+    }
+    if (tid + 1024 < n4) {
+        const int i1 = tid + 1024;
+        const float4 nw1 = nw4[i1];
+        yr4[i1] = make_float4(u1.x*rinv*nw1.x, u1.y*rinv*nw1.y, u1.z*rinv*nw1.z, u1.w*rinv*nw1.w);
     }
 }
 

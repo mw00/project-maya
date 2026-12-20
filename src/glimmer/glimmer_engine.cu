@@ -793,7 +793,7 @@ struct GlimmerEngine::Impl {
 
             project(w, lw.wo, w.attn_out, w.branch, T, false);
 
-            kernels::k_residual_rmsnorm<<<T, 256, 0, w.stream>>>(
+            kernels::k_residual_rmsnorm<<<T, 1024, 0, w.stream>>>(
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, H, cfg.rms_eps);
 
             // FFN: gate, up, SwiGLU, down
@@ -806,7 +806,7 @@ struct GlimmerEngine::Impl {
             const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
             const float* next_w = last ? model.output_norm.d_ptr
                                        : (cross ? lw.post_ffw_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr);
-            kernels::k_residual_rmsnorm<<<T, 256, 0, w.stream>>>(
+            kernels::k_residual_rmsnorm<<<T, 1024, 0, w.stream>>>(
                 w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, H, cfg.rms_eps);
 
             if (capture_taps && model.df_cfg.enabled &&
