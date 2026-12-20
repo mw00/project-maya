@@ -1095,8 +1095,12 @@ int run(int argc, char ** argv) {
                     be->append(seq, tin, tao);
                 }
             } else {
+                // MAYA_NC_FORCE_STEPS=K (a quality check of the decode path): the prompt's last K ids are fed one at a
+                // time, as decode steps (teacher forcing), and the logits of every step are dumped - K+1 rows that two
+                // configurations can be compared on position by position, unlike greedy outputs that part ways
+                const int64_t force_k = std::min<int64_t>(env_i64("MAYA_NC_FORCE_STEPS", 0, INT32_MAX, 0), n_prompt - 1);
                 nc::seq_input in;
-                in.n = n_prompt;
+                in.n = n_prompt - force_k;
                 in.tokens = prompt_ids.data();
                 nc::append_options ao;
                 ao.logits = nc::logits_mode::last;
@@ -1104,6 +1108,17 @@ int run(int argc, char ** argv) {
                 ao.chunk = a.prefill_chunk;
                 ao.ablate = ids_ablate;
                 be->append(seq, in, ao);
+                for (int64_t k = n_prompt - force_k; k < n_prompt; ++k) {
+                    finite_and_dump(k);
+                    nc::seq_input one;
+                    one.n = 1;
+                    one.tokens = prompt_ids.data() + k;
+                    nc::append_options ad;
+                    ad.logits = nc::logits_mode::last;
+                    ad.logits_out = &logits;
+                    ad.ablate = ids_ablate;
+                    be->append(seq, one, ad);
+                }
             }
             finite_and_dump(n_prompt);
             if (smp) { smp->accept(prompt_ids.data(), prompt_ids.size()); }
