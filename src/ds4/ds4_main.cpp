@@ -993,8 +993,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // rows did).  A conversation is taken back for a prompt whose pictures are the same at the same places; another
     // picture, or the same one elsewhere, shares no state past that place.
     const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
+    const int slot_shared_mode =
+        std::getenv("MAYA_DS4_SLOT_SHARED") != nullptr ? std::atoi(std::getenv("MAYA_DS4_SLOT_SHARED")) : 0;
+    const bool slot_shared = slot_shared_mode > 0;
+    const bool slot_shared_write = slot_shared_mode == 1;
     const bool slot_keep =
-        std::getenv("MAYA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("MAYA_DS4_SLOT_KEEP")) != 0;
+        slot_shared ||
+        (std::getenv("MAYA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("MAYA_DS4_SLOT_KEEP")) != 0);
     int slot_max = slot_keep ? std::max(0, (int) env_num("MAYA_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("MAYA_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("MAYA_DS4_SLOT_DAYS", 7);
@@ -1169,8 +1174,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch()).count();
+        const unsigned long pid_tag =
+#if defined(_WIN32)
+            0ul;
+#else
+            (unsigned long) ::getpid();
+#endif
         const std::string path =
-            (slot_dir / ("slot-" + std::to_string(stamp) + "-" + std::to_string(++slot_seq) + ".bin")).string();
+            (slot_dir / ("slot-" + std::to_string(stamp) + "-" + std::to_string(pid_tag) + "-" +
+                         std::to_string(++slot_seq) + ".bin")).string();
         {
             std::ofstream f(path + ".tmp", std::ios::binary | std::ios::trunc);
             f.write((const char*) s.data->data(), (std::streamsize) s.data->size());
@@ -1223,6 +1235,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         for (const auto& k : marks)
             slots.back().pics.push_back({k.start, 0, 0, k.hash, (size_t) k.len, {}});   // (start, hash, span: the
                                                                                        //  .meta keeps start and hash)
+        if (slot_shared_write) {
+            if (!slot_write_file(slots.back())) slot_drop(slots.size() - 1);
+            else slots.back().data.reset();
+        }
         while (true) {   // past either cap: the least recently used conversation in RAM to the folder, or gone
             int ram = 0, disk = 0;
             slot_count(ram, disk);
@@ -1257,8 +1273,31 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // the same picture (the tokens alone are all the image token, whatever the image).
     // slot_best: the one slot_take takes back - its index (SIZE_MAX: none) and the tokens it covers (len) - nothing
     // loaded (prompt_begin asks it first where the state itself continues: #1272)
+    const auto slot_rescan_shared = [&]() {
+        if (!slot_shared || slot_dir.empty()) return;
+        std::error_code ec;
+        if (!fs::is_directory(slot_dir, ec)) return;
+        for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
+            const std::string fn = de.path().filename().string(), p = de.path().string();
+            if (fn.rfind("slot-", 0) != 0 || fn.size() <= 10 || fn.compare(fn.size() - 5, 5, ".meta") != 0)
+                continue;
+            const std::string bin = p.substr(0, p.size() - 5) + ".bin";
+            bool known = false;
+            for (const Slot& s : slots) if (s.path == bin) { known = true; break; }
+            if (known) continue;
+            std::vector<int32_t> toks;
+            uint64_t bytes = 0;
+            std::vector<int64_t> cks;
+            std::vector<Pic> spics;
+            const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
+            if (meta_read(p, toks, bytes, cks, spics) && have == bytes && bytes > 0) {
+                slots.push_back({std::move(toks), bin, bytes, ++slot_clock, nullptr, std::move(cks), std::move(spics)});
+            }
+        }
+    };
     const auto slot_best = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
                                size_t& len) -> size_t {
+        slot_rescan_shared();
         size_t best = SIZE_MAX;
         len = 0;
         if (slot_max <= 0 || prompt.size() < 2) return best;
@@ -2192,6 +2231,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         long long produced = 0;
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
+        if (slot_shared_write && slot_max > 0 && r.max_new <= 1) slot_put(" (prefill handover)");
         long long d_off = 0, d_acc = 0;
         bool cool = false;
         if (dump_prefix != nullptr) {
