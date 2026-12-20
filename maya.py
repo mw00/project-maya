@@ -1006,6 +1006,18 @@ NEMOCHONK_IDX_F16_ROW = 256
 NEMOCHONK_IDX_Q8_ROW = 136
 NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--ram-gb", "--expert-cache",
                         "--layer-split", "--eos", "--spec-min-p", "--kv-streaming", "--kv-resident")
+# Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) on the same engine: Mia-AiLab's EXL3 quant at 3.0 bits, packed
+# on this machine into Maya's split GGUF (tools/nemochonk/pack_exl3.py), with TensorFold's calibrated EXL3 drafter
+# (tools/nemochonk/tf_mtp_pack.cpp, built as nc_tf_mtp_pack) - set_up_nemochonk_flash.  Its manifest pins every file and
+# carries the engine settings (its "env") the config gets.
+NEMOCHONK_FLASH = Q.NEMOCHONK_FLASH
+NEMOCHONK_FLASH_SHOWN = Q.NEMOCHONK_FLASH_SHOWN
+NEMOCHONK_FLASH_MANIFESTS = {k: ROOT / "tools" / "nemochonk" / f"download-{k}.json"
+                             for _, k, _, _ in Q.NEMOCHONK_FLASH_QUANTS}
+NEMOCHONK_FLASH_MODEL_NAME = "mistral-5-flash"
+NEMOCHONK_FLASH_PACK_SPARE_GB = 30                 # (disk the pack needs beside the download while it runs, --consume)
+NEMOCHONK_FLASH_PIN_TODO = "TODO(pins)"            # (a manifest value not filled yet: the row is not offered)
+NC_TF_MTP_PACK = "nc_tf_mtp_pack"                  # (the CMake target and program of tools/nemochonk/tf_mtp_pack.cpp)
 
 
 def nemochonk_normalize_kv(kv: str | None) -> str:
@@ -16591,8 +16603,12 @@ def nemochonk_tokenizer_step(a, home: Path, gguf: Path) -> Path:
 
 def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
                            models_root: Path, home: Path, mmproj: Path | None, prev: dict,
-                           key: str | None = "maya-l") -> Path:
-    """Write maya-nemochonk-maya-l.json (or maya-nemochonk.json for a user's own GGUF) and its run script."""
+                           key: str | None = "maya-l", mtp: Path | None = None, recipe_env: dict | None = None,
+                           model_name: str | None = None) -> Path:
+    """Write maya-nemochonk-maya-l.json (or maya-nemochonk.json for a user's own GGUF) and its run script.  Mistral 5
+    Flash's (maya-nemochonk-flash-exl3-3.0.json): mtp = its drafter file (--mtp), recipe_env = its manifest's engine
+    settings - written again at every setup, under the config's other settings from before and the user's --env (which
+    wins) - and model_name its own."""
     step(8, "the configuration and the start script")
     cfg_path = ROOT / f"{Q.config_stem('nemochonk', key)}.json"
     before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
@@ -16601,18 +16617,21 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     flags = nemochonk_engine_flags(NEMOCHONK_EXE)
     use_mmproj = mmproj if (mmproj is not None and not getattr(a, "no_vision", False)) else None
     args = nemochonk_platform_args(pc, gguf, ctx, kv, drafting, mmproj=use_mmproj, engine_flags=flags)
+    if mtp is not None:                                # (Mistral 5 Flash: its drafter is a file of its own)
+        args += ["--mtp", str(mtp)]
     kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "nemochonk", a.vram_reserve_mib)
         kept = [k for k in kept if not k.startswith("--reserve-gb ")]
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
-    quant_name = nemochonk_table(key) or "local"
+    quant_name = (Q.full_name("nemochonk", key) if Q.nemochonk_flash(key) else nemochonk_table(key)) or "local"
     inst = {"family": "nemochonk", "quant": quant_name, **({"nemochonk_quant": key} if key else {}),
-            "mtp": "builtin", "drafting": drafting}
+            "mtp": "file" if mtp is not None else "builtin", "drafting": drafting}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(NEMOCHONK_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
-           "model_name": old.get("model_name") or NEMOCHONK_MODEL_NAME, "port": getattr(a, "port", None) or 8080,
+           "model_name": old.get("model_name") or model_name or NEMOCHONK_MODEL_NAME,
+           "port": getattr(a, "port", None) or 8080,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": (meta or {}).get("lib_dirs") or old.get("lib_dirs") or [],
            "log": str(cfg_path.with_suffix(".log"))}
@@ -16622,6 +16641,13 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     set_mixed_gpus(cfg, getattr(a, "mixed_gpus", None))
     env = dict(old.get("env") or {})
+    if recipe_env:                                     # (Mistral 5 Flash's recipe: written again at every setup, under
+        was = (old.get("installer") or {}).get("recipe_env") or {}   # the user's own values - a recipe key the user
+        mine = {k: v for k, v in env.items()                         # changed after a setup, or set before the
+                if k in recipe_env and (k not in was or v != was[k])}   # recipe named it - and --env, which wins)
+        env.update(recipe_env)
+        env.update(mine)
+        cfg["installer"]["recipe_env"] = dict(recipe_env)
     env.update(parse_env(getattr(a, "env", None) or []))
     if pc.get("backend") == "intel":                   # (Intel SYCL: leave ONEAPI_DEVICE_SELECTOR unset for auto Arc)
         env.pop("ONEAPI_DEVICE_SELECTOR", None)
@@ -16740,6 +16766,8 @@ def choose_nemochonk_quant(a, prev: dict) -> str:
         return a.nemochonk_quant
     keys = [k for k in NEMOCHONK_QUANTS if nemochonk_published(k)]
     before = (prev.get("installer") or {}).get("nemochonk_quant")
+    if Q.nemochonk_flash(before) and not getattr(a, "model_dir", None):   # (Mistral 5 Flash set up before: again)
+        return before
     if getattr(a, "model_dir", None):
         gguf, _ = nemochonk_find_gguf_and_mmproj(Path(a.model_dir).expanduser().resolve())
         if gguf is not None:
@@ -16770,6 +16798,8 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     """NemoChonk-Nano-95B-A7B-Preview setup steps 1-8 (CUDA sm_70+, AMD HIP Halo/Mixed/XTX, Intel Arc SYCL)."""
     if config_family(prev) != "nemochonk":
         prev = {}
+    if Q.nemochonk_flash(getattr(a, "nemochonk_quant", None)):   # (Mistral 5 Flash: its own steps)
+        return set_up_nemochonk_flash(a, prev)
     inst = prev.get("installer") or {}
     a.gpus_before = prev.get("gpu")
 
@@ -16875,6 +16905,281 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     return cfg_path
 
 
+# ------------------------------------------------------------------------------------------------ Mistral 5 Flash
+def nemochonk_flash_manifest(key: str | None) -> dict:
+    """Mistral 5 Flash's manifest for a setup key (tools/nemochonk/download-<key>.json), {} when none."""
+    p = NEMOCHONK_FLASH_MANIFESTS.get(str(key or "").lower())
+    return read_json(p) if p is not None and p.is_file() else {}
+
+
+def _flash_pinned(*values) -> bool:
+    return all(isinstance(v, str) and v and not v.startswith(NEMOCHONK_FLASH_PIN_TODO) for v in values)
+
+
+def nemochonk_flash_published(key: str | None = "flash-exl3-3.0") -> bool:
+    """Whether the manifest pins every file: the quant's revision and each file's sha256, the drafter's two sources'
+    revisions and sha256 - a value still TODO(pins) keeps the row off the setup's list and the Models page."""
+    man = nemochonk_flash_manifest(key)
+    files = man.get("files") or {}
+    mtp = man.get("mtp") or {}
+    base, exp = mtp.get("base") or {}, mtp.get("experts") or {}
+    return bool(man.get("repo") and files and mtp.get("out") and (man.get("pack") or {}).get("name")) and \
+        _flash_pinned(man.get("revision"), *(str(v[1]) for v in files.values())) and \
+        all(_flash_pinned(x.get("repo"), x.get("revision"), x.get("file"), x.get("sha256")) and int(x.get("bytes") or 0) > 0
+            for x in (base, exp))
+
+
+def _flash_one(src: dict, what: str) -> dict:
+    """One of the drafter's sources in offer_download's form."""
+    return {"about": what, "repo": src["repo"], "revision": src["revision"], "folder": src.get("folder", ""),
+            "files": {src["file"]: int(src["bytes"])}, "sha256": {src["file"]: str(src["sha256"])},
+            "download_gb": int(src["bytes"]) / 1e9}
+
+
+def nemochonk_flash_entry(key: str = "flash-exl3-3.0") -> dict:
+    """Mistral 5 Flash in offer_download's form (the quant's files at the repo's top), with what the setup does after
+    the download: the pack (pack_name, dense), the drafter's two sources (mtp_base, mtp_experts) and its file
+    (mtp_out), the engine settings (env) and the gate (needs)."""
+    man = nemochonk_flash_manifest(key)
+    files = man.get("files") or {}
+    if not files or not nemochonk_flash_published(key):
+        fail(f"{NEMOCHONK_FLASH_MANIFESTS.get(key, key)} does not pin all of {Q.shown('nemochonk', key)}'s files yet",
+             f"{UPDATE_HOW}: a release with the pins offers it")
+    shards = {k: int(v[0]) for k, v in files.items() if k.endswith(".safetensors")}
+    mtp, pack = man["mtp"], man["pack"]
+    base = _flash_one(mtp["base"], f"ggml-org's MXFP4 MTP drafter of {NEMOCHONK_FLASH} (the drafter's base, and the "
+                                   "pack's tokenizer)")
+    exp = _flash_one(mtp["experts"], "TensorFold's calibrated EXL3 MTP experts (the drafter's routed experts)")
+    return {"about": f"{Q.shown('nemochonk', key)}: {NEMOCHONK_FLASH} in Mia-AiLab's EXL3 at 3.0 bits "
+                     f"({man.get('license', 'the repo license')})",
+            "format": man.get("format", "nemochonk-exl3"), "repo": man["repo"], "revision": man["revision"],
+            "folder": "", "dir": man.get("folder") or Q.full_name("nemochonk", key),
+            "files": {k: int(v[0]) for k, v in files.items()}, "sha256": {k: str(v[1]) for k, v in files.items()},
+            "download_gb": sum(int(v[0]) for v in files.values()) / 1e9,
+            "weights_gb": sum(shards.values()) / 1e9, "memory_gb": sum(shards.values()) / (1024 ** 3),
+            "pack_name": pack["name"], "dense": pack.get("dense", "exl3"),
+            "mtp_base": base, "mtp_experts": exp, "mtp_out": mtp["out"], "pack_spare_gb": NEMOCHONK_FLASH_PACK_SPARE_GB,
+            "env": {str(k): str(v) for k, v in (man.get("env") or {}).items()},
+            "needs": {"gpus": int((man.get("needs") or {}).get("gpus", 2)),
+                      "gpu_gb": float((man.get("needs") or {}).get("gpu_gb", 24))}}
+
+
+def nemochonk_flash_gate(a, pc: dict, m: dict, shown: str) -> None:
+    """Mistral 5 Flash needs two discrete GPUs of 24 GB or more (and a helper beside them: an APU or plenty of RAM):
+    fewer stops the setup before anything is downloaded or built, unless --force-fit."""
+    need = m["needs"]
+    big = [g for g in pc.get("gpus") or []           # (a 24 GB card that reports a little less: 5 % slack)
+           if not hip_unified_memory(g) and float(g.get("vram_gb") or 0) >= 0.95 * need["gpu_gb"]]
+    if pc.get("backend") in ("cuda", "hip") and len(big) >= need["gpus"]:
+        ok(f"{shown}: {len(big)} GPUs of {need['gpu_gb']:.0f} GB or more")
+        return
+    have = ", ".join(gpu_label(g) for g in pc.get("gpus") or []) or "none found"
+    msg = (f"{shown} needs at least {need['gpus']} discrete NVIDIA or AMD GPUs of {need['gpu_gb']:.0f} GB or more, "
+           f"and a helper beside them (a Ryzen AI Max APU, or RAM for the experts that do not fit) - this PC: {have}")
+    if getattr(a, "force_fit", False):
+        warn(msg + " (--force-fit: set up anyway)")
+        return
+    fail(msg, f"pass --force-fit to set it up anyway (it may not start), or pick a smaller model: {ME} --setup")
+
+
+def _flash_stat(p: Path) -> list:
+    st = p.stat()
+    return [st.st_size, st.st_mtime_ns]
+
+
+def nemochonk_flash_parts(prefix: Path) -> list:
+    """The pack's parts (<prefix>-00001-of-000NN.gguf ...) when all NN are there, else []."""
+    pat = re.compile(re.escape(prefix.name) + r"-\d{5}-of-(\d{5})\.gguf")
+    parts = sorted(p for p in prefix.parent.iterdir() if pat.fullmatch(p.name)) if prefix.parent.is_dir() else []
+    m = pat.fullmatch(parts[0].name) if parts else None
+    n = int(m.group(1)) if m else 0
+    want = [prefix.with_name(f"{prefix.name}-{i:05d}-of-{n:05d}.gguf") for i in range(1, n + 1)]
+    return want if n and all(p.is_file() for p in want) else []
+
+
+def _flash_stamp_path(p: Path) -> Path:
+    return p.with_name(p.name + ".maya-pack.json")
+
+
+def nemochonk_flash_pack_current(prefix: Path, m: dict) -> Path | None:
+    """The pack's first part when the pack is the one this download makes and nothing changed since it was written:
+    its record (<prefix>.maya-pack.json) names the same source revision and dense form, and every part has the size
+    and time the record says - stat only, nothing is read or hashed.  Else None."""
+    rec = read_json(_flash_stamp_path(prefix)) if _flash_stamp_path(prefix).is_file() else {}
+    parts = nemochonk_flash_parts(prefix)
+    if not parts or rec.get("repo") != m["repo"] or rec.get("revision") != m["revision"] or \
+            rec.get("dense") != m["dense"] or sorted(rec.get("parts") or {}) != sorted(p.name for p in parts):
+        return None
+    try:
+        if any(_flash_stat(p) != list(rec["parts"][p.name]) for p in parts):
+            return None
+    except OSError:
+        return None
+    return parts[0]
+
+
+def nemochonk_flash_pack_command(m: dict, src: Path, prefix: Path, meta_from: Path) -> list:
+    """tools/nemochonk/pack_exl3.py on the download: the experts' EXL3 bytes re-ordered into Maya's split GGUF, the
+    dense matrices in their own EXL3 form (m["dense"]), each source shard deleted once every part that needs it is
+    written and verified (--consume: the model never takes twice its size on the disk); a second run continues."""
+    return [sys.executable, "-I", str(ROOT / "tools" / "nemochonk" / "pack_exl3.py"), str(src), str(prefix),
+            "--dense", m["dense"], "--meta-from", str(meta_from), "--name", m["pack_name"], "--consume"]
+
+
+def nemochonk_flash_pack(m: dict, src: Path, prefix: Path, meta_from: Path, run_cmd=None) -> Path:
+    """Pack the download (nemochonk_flash_pack_command) and record the parts it wrote; the first part."""
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    say(f"  Converting the download into Maya's pack in {prefix.parent} - this takes a while and about "
+        f"{NEMOCHONK_FLASH_PACK_SPARE_GB} GB of disk beside the files while it runs; each source shard is deleted "
+        "once its parts are written and verified, and an interrupted run continues where it stopped.")
+    rc = (run_cmd or (lambda c: subprocess.run(c).returncode))(nemochonk_flash_pack_command(m, src, prefix, meta_from))
+    parts = nemochonk_flash_parts(prefix)
+    if rc != 0 or not parts:
+        fail(f"the pack of {m['pack_name']} did not finish" + (f" (code {rc})" if rc else " (parts missing)"),
+             f"the reason is above; run {ME} --setup again to continue it")
+    rec = {"repo": m["repo"], "revision": m["revision"], "dense": m["dense"],
+           "parts": {p.name: _flash_stat(p) for p in parts}, "written": time.strftime("%Y-%m-%d %H:%M")}
+    _flash_stamp_path(prefix).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+    ok(f"pack: {len(parts)} parts, {sum(p.stat().st_size for p in parts) / 1e9:.1f} GB in {prefix.parent}")
+    return parts[0]
+
+
+def nemochonk_flash_drafter_current(out: Path, m: dict) -> bool:
+    """Whether the drafter file is the one these two sources make and unchanged since (stat only, as the pack)."""
+    rec = read_json(_flash_stamp_path(out)) if _flash_stamp_path(out).is_file() else {}
+    src = {k: [m[k]["repo"], m[k]["revision"], next(iter(m[k]["files"]))] for k in ("mtp_base", "mtp_experts")}
+    try:
+        return out.is_file() and rec.get("sources") == src and list(rec.get("out") or []) == _flash_stat(out)
+    except OSError:
+        return False
+
+
+def nemochonk_flash_tool(a, run_cmd=None) -> Path:
+    """build/nc_tf_mtp_pack (tools/nemochonk/tf_mtp_pack.cpp) beside the engine: built once, by the engine's CMake
+    build (the target is configured with maya-nemochonk)."""
+    exe = NEMOCHONK_EXE.parent / (NC_TF_MTP_PACK + (".exe" if WIN else ""))
+    if exe.is_file() and not getattr(a, "rebuild", False):
+        return exe
+    cmake = pick_cmake()
+    if cmake is None:
+        fail("CMake 3.24 or newer was not found (the drafter's tool is built with it)", f"run {ME} --setup again")
+    say(f"  Compiling {NC_TF_MTP_PACK} (the drafter's converter) ...")
+    rc = (run_cmd or (lambda c: subprocess.run(c).returncode))(
+        [cmake, "--build", str(NEMOCHONK_EXE.parent), "--target", NC_TF_MTP_PACK, "-j", str(os.cpu_count() or 4)])
+    if rc != 0 or not exe.is_file():
+        fail(f"{NC_TF_MTP_PACK} was not built", "the compiler's reason is above")
+    return exe
+
+
+def nemochonk_flash_drafter(a, m: dict, base: Path, experts: Path, out: Path, run_cmd=None) -> Path:
+    """The drafter file: ggml-org's MTP sidecar with TensorFold's calibrated EXL3 routed experts
+    (nc_tf_mtp_pack --tf head-mtp.safetensors --base mtp-...-MXFP4.gguf --out mtp-...-TF-EXL3.gguf; the tool compares
+    a few experts with the base file's and stops on a layout mistake), recorded as the pack is."""
+    tool = nemochonk_flash_tool(a, run_cmd)
+    rc = (run_cmd or (lambda c: subprocess.run(c).returncode))(
+        [str(tool), "--tf", str(experts), "--base", str(base), "--out", str(out), "--check", "8"])
+    if rc != 0 or not out.is_file():
+        fail(f"the drafter {out.name} was not made" + (f" (code {rc})" if rc else ""), "the tool's reason is above")
+    rec = {"sources": {k: [m[k]["repo"], m[k]["revision"], next(iter(m[k]["files"]))] for k in ("mtp_base", "mtp_experts")},
+           "out": _flash_stat(out), "written": time.strftime("%Y-%m-%d %H:%M")}
+    _flash_stamp_path(out).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+    ok(f"drafter: {out.name} ({out.stat().st_size / 1e9:.2f} GB)")
+    return out
+
+
+def set_up_nemochonk_flash(a, prev: dict) -> Path | None:
+    """Mistral 5 Flash on maya-nemochonk: the PC (two GPUs of 24 GB or more, nemochonk_flash_gate), the choices, the
+    engine and the drafter's tool, the download (Mia-AiLab's EXL3 quant, ggml-org's MTP sidecar, TensorFold's EXL3
+    MTP experts - each pinned and checked), the pack and the drafter made on this machine (skipped when current, by
+    stat), the tokenizer, then maya-nemochonk-flash-exl3-3.0.json with the manifest's engine settings."""
+    key = a.nemochonk_quant
+    if (prev.get("installer") or {}).get("nemochonk_quant") != key:   # (its own config from before, if any)
+        prev = next((c for c in map(read_json, configs()) if config_family(c) == "nemochonk" and
+                     (c.get("installer") or {}).get("nemochonk_quant") == key), {})
+    inst = prev.get("installer") or {}
+    a.gpus_before = prev.get("gpu")
+    shown = Q.shown("nemochonk", key)
+    m = nemochonk_flash_entry(key)
+
+    pc = check_pc(a, "nemochonk")                      # 1
+    nemochonk_flash_gate(a, pc, m, shown)
+    step(2, "your choices")                            # 2
+    prev_args = [str(x) for x in (prev.get("args") or [])]
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
+                   Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
+    d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
+         Path(inst["model_dir"]) if inst.get("model_dir") else models_root / m["dir"])
+    kv_given = getattr(a, "kv", None)
+    kv = nemochonk_normalize_kv(kv_given) if kv_given else "auto"
+    ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
+    drafting = "off" if getattr(a, "drafting", None) == "off" else "mtp"
+    ok(f"model: {shown} ({context_label(ctx)}, {kv.upper()} cache, drafting {drafting}; "
+       f"~{m['weights_gb']:.0f} GB of weights)")
+    ok(f"model folder: {d}")
+
+    prefix = d / NEMOCHONK_DIR / m["pack_name"]
+    mtp_dir = d / "mtp"
+    base, experts = mtp_dir / next(iter(m["mtp_base"]["files"])), mtp_dir / next(iter(m["mtp_experts"]["files"]))
+    out = mtp_dir / m["mtp_out"]
+    first = nemochonk_flash_pack_current(prefix, m)
+    resuming = prefix.with_name(prefix.name + ".pack-state.json").is_file()   # (a pack under way: its shards consumed)
+    drafter_due = drafting != "off" and not nemochonk_flash_drafter_current(out, m)
+    groups = []                                        # (what, folder, files, download)
+    if first is None and not resuming:
+        later = (m["mtp_base"]["download_gb"] + (m["mtp_experts"]["download_gb"] if drafter_due else 0) +
+                 NEMOCHONK_FLASH_PACK_SPARE_GB)
+        groups.append((Q.shown("nemochonk", key, m["download_gb"]), d, [d / n for n in m["files"]],
+                       {**m, "also_gb": later, "also_what": "the drafter's files and the room the pack needs"}))
+    if first is None or drafter_due:                   # (the base: the pack's tokenizer and the drafter's base)
+        groups.append(("the drafter's base (ggml-org)", mtp_dir, [base], m["mtp_base"]))
+    if drafter_due:
+        groups.append(("the drafter's EXL3 experts (TensorFold)", mtp_dir, [experts], m["mtp_experts"]))
+    for i, (what, where, files, mm) in enumerate(groups):
+        if not preflight_download(a, what, where, files, mm, exe=NEMOCHONK_EXE if i == 0 else None):
+            return None
+    if not groups:
+        check_build_disk_space(NEMOCHONK_EXE, bool(getattr(a, "rebuild", False)))
+
+    llama = tools_step(a)                              # 3
+    meta = build_step(a, pc, llama, "maya-nemochonk")  # 4
+    if not NEMOCHONK_EXE.exists():
+        fail(f"the engine was not built ({NEMOCHONK_EXE})", "the reason is in the build's messages above")
+    explicit_mixed_off = (mixed_gpus_is_off(getattr(a, "mixed_gpus", None)) or
+                          (getattr(a, "mixed_gpus", None) is None and mixed_gpus_is_off(prev.get("mixed_gpus"))))
+    if not explicit_mixed_off:
+        mixed_builds(a, pc, llama, "maya-nemochonk")
+
+    step(5, f"the model ({shown})")                    # 5
+    for what, where, files, mm in groups:
+        missing = [x for x in files if file_incomplete(mm, x)]
+        if missing and not offer_download(a, what, where, missing, mm):
+            return None
+        for x in files:
+            if not sha256_checked(x, mm["sha256"][x.name]):
+                x.unlink(missing_ok=True)
+                fail(f"{x}: sha256 mismatch against {NEMOCHONK_FLASH_MANIFESTS[key].name} (removed)",
+                     "run the setup again")
+    if first is None:
+        first = nemochonk_flash_pack(m, d, prefix, base)
+    else:
+        ok(f"pack: up to date ({first.parent})")
+
+    tok = nemochonk_tokenizer_step(a, d, first)        # 6
+
+    step(7, "the drafter")                             # 7
+    mtp = None
+    if drafting == "off":
+        ok("skipped (--drafting off)")
+    else:
+        mtp = nemochonk_flash_drafter(a, m, base, experts, out) if drafter_due else out
+        if not drafter_due:
+            ok(f"drafter: up to date ({out.name})")
+
+    return write_config_nemochonk(a, pc, meta, first, tok, ctx, kv, drafting, models_root, d, None, prev, key,
+                                  mtp=mtp, recipe_env=m["env"], model_name=NEMOCHONK_FLASH_MODEL_NAME)
+
+
 QWEN4_HIDDEN = 2048   # Qwen4-35B-A3B's hidden size: the size of its refusal direction
 
 
@@ -16968,6 +17273,15 @@ def model_option(a) -> str | None:
         a.model = LING
         if key is not None:
             a.ling_quant = key
+        return None
+    if family == "nemochonk" and Q.nemochonk_flash(key):   # (Mistral 5 Flash: its own manifest)
+        given = getattr(a, "nemochonk_quant", None)
+        if given and given != key:
+            return (f"--model {a.model} is {Q.shown(family, key)}, but --nemochonk-quant says {given}: give one of them")
+        if not nemochonk_flash_published(key):
+            return (f"--model {a.model}: {Q.shown(family, key)} is not available yet "
+                    f"({NEMOCHONK_FLASH_MANIFESTS[key].name} does not pin all its files)")
+        a.model, a.nemochonk_quant = NEMOCHONK, key
         return None
     if family == "nemochonk":
         given = getattr(a, "nemochonk_quant", None)
@@ -17098,12 +17412,15 @@ def main() -> int:
                          "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "
                          "today takes --mmproj for the vision tower alone, so its server reads text only and nothing "
                          "is downloaded yet")
-    ap.add_argument("--nemochonk-quant", choices=list(NEMOCHONK_QUANTS),
+    ap.add_argument("--nemochonk-quant", choices=list(NEMOCHONK_QUANTS) + list(NEMOCHONK_FLASH_MANIFESTS),
                     help=f"{NEMOCHONK_SHOWN}'s files (Mistral 5 Nano Preview, all with built-in MTP): "
                          "maya-s = Maya-S (IQ2 experts + Q8_0 dense, ~39 GB), "
                          "maya-m = Maya-M (IQ3_S experts + Q8_0 dense, ~46 GB), "
                          "maya-l = Maya-L (lossless MXFP4 experts + BF16 dense, ~60 GB); "
-                         "the same as --model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l")
+                         "the same as --model nemochonk-maya-s / nemochonk-maya-m / nemochonk-maya-l; "
+                         f"flash-exl3-3.0 = {NEMOCHONK_FLASH_SHOWN} (Mia-AiLab's EXL3 3.0 bpw + TensorFold's EXL3 "
+                         "drafter, ~179 GB download, packed on this machine; two GPUs of 24 GB or more and a helper "
+                         "- the same as --model nemochonk-flash-exl3-3.0 or mistral-5-flash)")
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
@@ -17133,7 +17450,8 @@ def main() -> int:
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "
-                         "stopping before the download)")
+                         f"stopping before the download); {NEMOCHONK_FLASH_SHOWN}: set it up on a PC with fewer than "
+                         "two discrete GPUs of 24 GB")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the expert pool leaves free on each GPU for the driver, the desktop and other "
                          "programs (default 700; DeepSeek 600, MiniMax 1024, Hy4-Flash 715), kept in the config - given on a start "

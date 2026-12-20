@@ -570,5 +570,243 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertFalse(c["cyber-frost"]["installed"])
 
 
+FLASH = "nemochonk-flash-exl3-3.0"
+
+
+def flash_manifest(d: Path, **over) -> Path:
+    """A fake Mistral 5 Flash manifest (tools/nemochonk/download-flash-exl3-3.0.json's shape) with tiny files."""
+    man = {"repo": "Org/Flash-EXL3", "revision": "a" * 40, "folder": "Flash-EXL3", "format": "nemochonk-exl3",
+           "files": {"params.json": [10, "1" * 64], "model-00001-of-00002.safetensors": [100, "2" * 64],
+                     "model-00002-of-00002.safetensors": [100, "3" * 64]},
+           "pack": {"name": "Flash-EXL3-3.0bpw", "dense": "exl3"},
+           "mtp": {"base": {"repo": "ggml-org/X", "revision": "b" * 40, "file": "mtp-X-MXFP4.gguf", "bytes": 50,
+                            "sha256": "4" * 64},
+                   "experts": {"repo": "tf/X", "revision": "c" * 40, "file": "head-mtp.safetensors", "bytes": 20,
+                               "sha256": "5" * 64},
+                   "out": "mtp-X-TF-EXL3.gguf"},
+           "needs": {"gpus": 2, "gpu_gb": 24}, "env": {"MAYA_NC_TP_MIXED": "1", "MAYA_NC_EXL3_WMMA": "16"}}
+    man.update(over)
+    p = d / "download-flash-exl3-3.0.json"
+    p.write_text(json.dumps(man))
+    return p
+
+
+class NemoChonkFlash(unittest.TestCase):
+    """Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview, Mia-AiLab's EXL3 3.0 bpw + TensorFold's EXL3 drafter) on
+    maya-nemochonk: its row on the Models page (only once its manifest pins every file), its names, and the setup's
+    own steps - the download, the pack and the drafter made on the machine (skipped when current, by stat), the config
+    with the manifest's engine settings - with a fake manifest and stubbed tools, no real files."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        sys.path.insert(0, str(model_pull.ROOT))
+        import maya
+        self.maya = maya
+
+    def cat(self, backend="hip", ccs=()):
+        return {m["id"]: m for m in model_pull.catalog(self.root, {}, {"backend": backend}, list(ccs), other_sizes={})}
+
+    def test_the_real_manifest_is_offered_only_when_pinned(self):
+        """tools/nemochonk/download-flash-exl3-3.0.json: the recipe's engine settings, and offered exactly when no
+        value is still TODO(pins)."""
+        p = self.maya.NEMOCHONK_FLASH_MANIFESTS["flash-exl3-3.0"]
+        self.assertEqual(self.maya.nemochonk_flash_published("flash-exl3-3.0"), "TODO(pins)" not in p.read_text())
+        man = json.loads(p.read_text())
+        self.assertEqual(man["repo"], "Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw")
+        self.assertEqual(man["mtp"]["experts"]["repo"], "jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold")
+        self.assertEqual(man["env"]["MAYA_NC_DENSE_EXL3"], "1")
+        self.assertEqual(len(man["env"]), 22)
+        self.assertEqual(sum(1 for n in man["files"] if n.endswith(".safetensors")), 36)
+
+    def test_row_only_when_pinned(self):
+        with mock.patch.object(model_pull.sys, "platform", "linux"), \
+                mock.patch.object(model_pull, "_nemochonk_flash_downloads", return_value={}):
+            self.assertNotIn(FLASH, self.cat())
+            with self.assertRaises(ValueError):
+                model_pull.Puller(self.root, lambda i, c: []).start(FLASH, {"backend": "hip"})
+        mp = flash_manifest(self.root)
+        with mock.patch.object(model_pull.sys, "platform", "linux"), \
+                mock.patch.object(self.maya, "NEMOCHONK_FLASH_MANIFESTS", {"flash-exl3-3.0": mp}):
+            row = self.cat()[FLASH]
+            self.assertEqual((row["family"], row["group"], row["by"], row["section"]),
+                             ("nemochonk", "other", "Mia-AiLab", model_pull.NEMOCHONK_FLASH_SECTION))
+            self.assertEqual(row["name"], "Mistral 5 Flash · EXL3 3.0 bpw (Mia-AiLab) + EXL3 drafter (TensorFold)")
+            self.assertAlmostEqual(row["size_gb"], 0.0, places=1)             # (280 bytes: the three downloads)
+            self.assertIn("needs 2 GPUs of 24 GB or more and a helper", row["note"])
+            self.assertIn("converts the download into Maya's pack", row["note"])
+            self.assertFalse(row["installed"])
+            self.assertIn(FLASH, self.cat("cuda", (86,)))
+            self.assertIn(FLASH, self.cat("cuda", ()))                      # (no GPU readable: the setup says)
+            for backend, ccs in (("cuda", (61,)), ("intel", ()), ("metal", ())):
+                self.assertNotIn(FLASH, self.cat(backend, ccs), backend)
+            (self.root / "maya-nemochonk-flash-exl3-3.0.json").write_text(json.dumps(
+                {"exe": "/b/maya-nemochonk", "args": ["--model", "/m/p-00001-of-00003.gguf"],
+                 "installer": {"family": "nemochonk", "nemochonk_quant": "flash-exl3-3.0"}}))
+            self.assertTrue(self.cat()[FLASH]["installed"])
+            slot = model_pull.Puller(self.root, lambda i, c: [sys.executable, "-c", "print('ok')"])
+            slot.start(FLASH, {"backend": "hip"}).proc.wait(10)
+        with mock.patch.object(model_pull.sys, "platform", "win32"), \
+                mock.patch.object(self.maya, "NEMOCHONK_FLASH_MANIFESTS", {"flash-exl3-3.0": mp}):
+            self.assertNotIn(FLASH, self.cat())                             # (Linux only)
+        todo = flash_manifest(self.root, revision="TODO(pins)")
+        with mock.patch.object(model_pull.sys, "platform", "linux"), \
+                mock.patch.object(self.maya, "NEMOCHONK_FLASH_MANIFESTS", {"flash-exl3-3.0": todo}):
+            self.assertNotIn(FLASH, self.cat())
+        cmd = model_pull.setup_command(FLASH, {"installer": {"models_dir": "/m"}, "backend": "hip"})
+        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", FLASH])
+
+    def test_names_resolve(self):
+        Q = model_pull.Q
+        for n in (FLASH, "mistral-5-flash", "nemochonk-flash", "NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw"):
+            self.assertEqual(Q.resolve(n), ("nemochonk", "flash-exl3-3.0"), n)
+        self.assertEqual(Q.resolve("mistral-5-nano"), ("nemochonk", "maya-l"))
+        self.assertEqual(Q.config_stem("nemochonk", "flash-exl3-3.0"), "maya-nemochonk-flash-exl3-3.0")
+        a = argparse.Namespace(model="mistral-5-flash", ds4_quant=None, mm3_quant=None, nemochonk_quant=None)
+        with mock.patch.object(self.maya, "nemochonk_flash_published", return_value=False):
+            self.assertIn("not available yet", self.maya.model_option(a))
+        with mock.patch.object(self.maya, "nemochonk_flash_published", return_value=True):
+            self.assertIsNone(self.maya.model_option(a))
+        self.assertEqual((a.model, a.nemochonk_quant), (self.maya.NEMOCHONK, "flash-exl3-3.0"))
+
+    def setup_run(self, mp, pc, a, prev=None):
+        """set_up_nemochonk_flash with every tool stubbed: the downloads write files of the pinned sizes, the pack
+        writes three parts, cmake builds the drafter's tool, the tool writes the drafter."""
+        M, t = self.maya, self.root
+        exe = t / "build" / "maya-nemochonk"
+        exe.parent.mkdir(exist_ok=True)
+        exe.write_text("")
+        self.calls = []
+
+        def run(cmd, **_):
+            self.calls.append(cmd)
+            if any(str(c).endswith("pack_exl3.py") for c in cmd):
+                pre = Path(cmd[4])
+                pre.parent.mkdir(parents=True, exist_ok=True)
+                for i in (1, 2, 3):
+                    pre.with_name(f"{pre.name}-{i:05d}-of-00003.gguf").write_bytes(b"x" * i)
+            elif "--target" in cmd:
+                (exe.parent / M.NC_TF_MTP_PACK).write_text("")
+            else:
+                Path(cmd[cmd.index("--out") + 1]).write_bytes(b"d")
+            return argparse.Namespace(returncode=0)
+
+        def offer(_a, _what, where, files, mm):
+            where.mkdir(parents=True, exist_ok=True)
+            for f in files:
+                f.write_bytes(b"\0" * mm["files"][f.name])
+            return True
+        with mock.patch.object(M, "NEMOCHONK_FLASH_MANIFESTS", {"flash-exl3-3.0": mp}), \
+                mock.patch.object(M, "ROOT", t), mock.patch.object(M, "NEMOCHONK_EXE", exe), \
+                mock.patch.object(M, "check_pc", return_value=pc), mock.patch.object(M, "tools_step", return_value=t), \
+                mock.patch.object(M, "build_step", return_value={}), mock.patch.object(M, "mixed_builds", return_value=False), \
+                mock.patch.object(M, "preflight_download", return_value=True), \
+                mock.patch.object(M, "offer_download", side_effect=offer), \
+                mock.patch.object(M, "sha256_checked", return_value=True), \
+                mock.patch.object(M, "pick_cmake", return_value="cmake"), \
+                mock.patch.object(M, "nemochonk_tokenizer_step", return_value=t / "tok"), \
+                mock.patch.object(M, "nemochonk_engine_flags", return_value=set()), \
+                mock.patch.object(M.subprocess, "run", side_effect=run), \
+                mock.patch.object(M, "say"), mock.patch.object(M, "ok"), mock.patch.object(M, "step"), \
+                mock.patch.object(M, "warn"):
+            return M.set_up_nemochonk_flash(a, prev or {})
+
+    def args(self, **over):
+        a = dict(nemochonk_quant="flash-exl3-3.0", models_dir=str(self.root / "models"), model_dir=None, kv=None,
+                 context=131072, drafting=None, yes=True, download_model=True, rebuild=False, env=None,
+                 force_fit=False, mixed_gpus=None, port=None, host=None, api_key=None, vram_reserve_mib=None,
+                 no_vision=False)
+        a.update(over)
+        return argparse.Namespace(**a)
+
+    PC = {"backend": "hip", "gpus": [{"index": 0, "name": "RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100"},
+                                     {"index": 1, "name": "RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100"},
+                                     {"index": 2, "name": "Radeon 8060S", "vram_gb": 96.0, "arch": "gfx1151"}]}
+
+    def test_setup_packs_makes_the_drafter_and_writes_the_recipe(self):
+        mp = flash_manifest(self.root)
+        p = self.setup_run(mp, self.PC, self.args(env=["MAYA_NC_EXL3_WMMA=8", "MAYA_X=1"]))
+        self.assertEqual(p.name, "maya-nemochonk-flash-exl3-3.0.json")
+        cfg = json.loads(p.read_text())
+        d = self.root / "models" / "Flash-EXL3"
+        pack = d / "maya-nemochonk" / "Flash-EXL3-3.0bpw"
+        self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(pack) + "-00001-of-00003.gguf")
+        self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "mtp")
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(d / "mtp" / "mtp-X-TF-EXL3.gguf"))
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "0,1,2")
+        # (the manifest's settings, under the user's --env: theirs win)
+        self.assertEqual(cfg["env"], {"MAYA_NC_TP_MIXED": "1", "MAYA_NC_EXL3_WMMA": "8", "MAYA_X": "1"})
+        self.assertEqual((cfg["model_name"], cfg["installer"]["nemochonk_quant"], cfg["installer"]["mtp"]),
+                         ("mistral-5-flash", "flash-exl3-3.0", "file"))
+        self.assertEqual(model_pull.Q.config_label(cfg),
+                         "Mistral 5 Flash · EXL3 3.0 bpw (Mia-AiLab) + EXL3 drafter (TensorFold)")
+        pk = next(c for c in self.calls if str(c[2]).endswith("pack_exl3.py"))
+        self.assertEqual(pk[3:], [str(d), str(pack), "--dense", "exl3", "--meta-from", str(d / "mtp" / "mtp-X-MXFP4.gguf"),
+                                  "--name", "Flash-EXL3-3.0bpw", "--consume"])
+        tf = self.calls[-1]
+        self.assertEqual(tf[tf.index("--tf") + 1:tf.index("--tf") + 2], [str(d / "mtp" / "head-mtp.safetensors")])
+        self.assertEqual(len(self.calls), 3)                                 # (pack, the tool's build, the drafter)
+        # set up again: the pack and the drafter are current (stat only) - nothing downloaded, packed or made; the
+        # recipe written again, the user's earlier --env kept
+        p2 = self.setup_run(mp, self.PC, self.args())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(json.loads(p2.read_text())["env"]["MAYA_NC_EXL3_WMMA"], "8")
+        # a part that changed (its size): packed again
+        part = pack.with_name(pack.name + "-00002-of-00003.gguf")
+        part.write_bytes(b"changed")
+        self.setup_run(mp, self.PC, self.args())
+        self.assertEqual([str(c[2]).endswith("pack_exl3.py") for c in self.calls], [True])
+        # a new release: another source revision (packed again) and another recipe value - written, while the
+        # user's own value of a recipe key stays
+        mp = flash_manifest(self.root, revision="d" * 40, env={"MAYA_NC_TP_MIXED": "2", "MAYA_NC_EXL3_WMMA": "16"})
+        p3 = self.setup_run(mp, self.PC, self.args())
+        self.assertTrue(any(str(c[2]).endswith("pack_exl3.py") for c in self.calls if len(c) > 2))
+        self.assertEqual(json.loads(p3.read_text())["env"],
+                         {"MAYA_NC_TP_MIXED": "2", "MAYA_NC_EXL3_WMMA": "8", "MAYA_X": "1"})
+
+    def test_setup_without_drafting(self):
+        p = self.setup_run(flash_manifest(self.root), self.PC, self.args(drafting="off"))
+        cfg = json.loads(p.read_text())
+        self.assertNotIn("--mtp", cfg["args"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
+        self.assertEqual(len(self.calls), 1)                                 # (the pack alone)
+
+    def test_gate(self):
+        one = {"backend": "hip", "gpus": [{"index": 0, "name": "RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100"},
+                                          {"index": 1, "name": "Radeon 8060S", "vram_gb": 96.0, "arch": "gfx1151"}]}
+        with self.assertRaises(SystemExit):
+            self.setup_run(flash_manifest(self.root), one, self.args())
+        self.assertFalse((self.root / "models").exists())                    # (stopped before any download)
+        p = self.setup_run(flash_manifest(self.root), one, self.args(force_fit=True))
+        self.assertTrue(p.is_file())
+        near = {"backend": "cuda", "gpus": [{"index": i, "name": "RTX 3090", "vram_gb": 23.7, "arch": "86"}
+                                            for i in range(2)]}
+        self.assertTrue(self.setup_run(flash_manifest(self.root), near, self.args()).is_file())
+        small = {"backend": "cuda", "gpus": [{"index": i, "name": "RTX 4080", "vram_gb": 16.0, "arch": "89"}
+                                             for i in range(4)]}
+        with self.assertRaises(SystemExit):
+            self.setup_run(flash_manifest(self.root), small, self.args())
+
+    def test_switch_takes_the_config_and_its_settings_reach_the_engine(self):
+        """A Flash config as the setup writes it: listed with its drafter, a switch to it is taken, and its engine
+        settings are in the engine's environment."""
+        from serve import models as MD
+        from serve import server as SV
+        p = self.setup_run(flash_manifest(self.root), self.PC, self.args())
+        cfg = MD.read(p)
+        self.assertIsNone(MD.missing(cfg))
+        self.assertEqual(MD.nemochonk_draft_of(cfg["args"]), "mtp")
+        self.assertIn(Path(cfg["args"][cfg["args"].index("--mtp") + 1]), MD.nemochonk_files(cfg))
+        env = SV.child_env(cfg)
+        self.assertEqual((env["MAYA_NC_TP_MIXED"], env["MAYA_NC_EXL3_WMMA"]), ("1", "16"))
+        svc = mock.Mock(spec=Service)
+        svc._model_path.return_value = p
+        svc._is_running.return_value = False
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAYA_RESTART_ON_UPDATE", None)
+            out = Service.switch_model(svc, p.name)
+        self.assertEqual((out["to"], out["model"], out["restarts"]), (p.name, "mistral-5-flash", False))
+
+
 if __name__ == "__main__":
     unittest.main()

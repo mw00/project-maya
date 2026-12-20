@@ -1,0 +1,239 @@
+{
+ "_": "Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) on maya-nemochonk (maya.py's set_up_nemochonk_flash): Mia-AiLab's EXL3 quant at 3.0 bits, every file pinned to a revision with its size and sha256 (the repo's README.md is not needed and not listed). The setup packs it into Maya's split GGUF on this machine (tools/nemochonk/pack_exl3.py --dense exl3 --consume: each source shard is deleted once the parts that need it are written and verified) and builds the drafter from ggml-org's MXFP4 MTP sidecar (also the pack's tokenizer source) and TensorFold's calibrated EXL3 MTP experts (tools/nemochonk/tf_mtp_pack.cpp). The row is offered once every pin is filled: a value starting TODO(pins) keeps it off the setup's list and the Models page.",
+ "name": "NemoChonk-Flash-422B-A24B-Preview",
+ "format": "nemochonk-exl3",
+ "license": "the repo's LICENSE.md",
+ "repo": "Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw",
+ "revision": "049e2ade35e2faf982ccf68a7064fb4fa31823e9",
+ "folder": "NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw",
+ "files": {
+  "LICENSE.md": [
+   3010,
+   "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
+  ],
+  "config.json": [
+   3094,
+   "1cb4a7a57594c2f83503a7b982e56036396f7a6183e7cd72aed44c2c46b3b9e4"
+  ],
+  "model-00001-of-00036.safetensors": [
+   8006900136,
+   "a33da844200bb37e8af0deebcdf037cf16a829d072e76b6d6552280ee41fecb1"
+  ],
+  "model-00002-of-00036.safetensors": [
+   4432570519,
+   "7074f402517de825bce2d0a9a2393a0bf59d228cf7eb33f20e472d6e34f92541"
+  ],
+  "model-00003-of-00036.safetensors": [
+   4551886483,
+   "3094f94e0ff8979f7e2c3badc96b8e6d62fd6d39574479ba743cb4afbc29231e"
+  ],
+  "model-00004-of-00036.safetensors": [
+   4378719635,
+   "8a63d2fe4ebb8b7744e6b7ce5457f3e4d3aee43e10ec8a5a9f3b771cb3e7ab70"
+  ],
+  "model-00005-of-00036.safetensors": [
+   4432574672,
+   "fea18fbc3cd0f69d02156fb1f1ff0a119900033494d5de728a0877915b3006c6"
+  ],
+  "model-00006-of-00036.safetensors": [
+   4551890636,
+   "f4136826a3c44bb8ccbfdb604e4c5a0fc1bb0f53ff45c9c1b6926a95c165a67a"
+  ],
+  "model-00007-of-00036.safetensors": [
+   4378719635,
+   "6b2b8408bd11660db1223f815321e4d8834e6234196843ff4dd46023519fefd1"
+  ],
+  "model-00008-of-00036.safetensors": [
+   4432574672,
+   "fad8c271c117f5d278aa958adf12b44aaac45def413bb0335bab0e9885af0fab"
+  ],
+  "model-00009-of-00036.safetensors": [
+   4551890636,
+   "b1f2cbfc36c72e5aa04defd34673b824156d382a444f3dce4c4b46d0c24715f3"
+  ],
+  "model-00010-of-00036.safetensors": [
+   4378719635,
+   "e4dab7d73536950d36e55fc58c11896c05492fd364b09fe479d259cc882f5a62"
+  ],
+  "model-00011-of-00036.safetensors": [
+   4432574672,
+   "012711f5131ddf83d35e2bfa1abb90e27cfef807e978b14ff97c0a21bc0f6960"
+  ],
+  "model-00012-of-00036.safetensors": [
+   4551890636,
+   "a31cacf64c5b7fcab913e3a5270773d6f6232b5e7804036e1e138eb8189de2be"
+  ],
+  "model-00013-of-00036.safetensors": [
+   4378719635,
+   "f2a0bf416c3a9957b289ed6bdf4a657d7752c7ede275fcdcbe50a0c308d0c0a7"
+  ],
+  "model-00014-of-00036.safetensors": [
+   4432574672,
+   "e313d998102851529208ca8b1e4fa892749873dbc03d6c53ad50bd1cae052c68"
+  ],
+  "model-00015-of-00036.safetensors": [
+   4551890636,
+   "c3a6d0e0c2a34263f4e31d554ff8791b6c92014538b75b1e177bfb5654e9e68f"
+  ],
+  "model-00016-of-00036.safetensors": [
+   4378719635,
+   "56edbc8dee5f6d9219f9d4b8f9392fe4423afbaded6161f21c68dfc117d800ff"
+  ],
+  "model-00017-of-00036.safetensors": [
+   4432574672,
+   "44e1973c4fc8caa472b8dd31795eb1c97ef731668ae73dff98e79263e3dda0fd"
+  ],
+  "model-00018-of-00036.safetensors": [
+   4551890636,
+   "f17a580358172b2c2ca297497f8bcf2832ef16f2419b4569c6fcb1e8f0e23fb8"
+  ],
+  "model-00019-of-00036.safetensors": [
+   4378719635,
+   "e3f8f8ed64fbe25c7c1310b52575e3ef29017fad524c80c1c8b4839c07538fd0"
+  ],
+  "model-00020-of-00036.safetensors": [
+   4432574672,
+   "d9aff3800baa3f6fab68060b58cd5bda5a2879a9e66c0a21acd0a78a804b47be"
+  ],
+  "model-00021-of-00036.safetensors": [
+   4432574672,
+   "399b8eeb65ffdbb31c4f9d6dcf222fc4b03769350454e388d7da1726074bf199"
+  ],
+  "model-00022-of-00036.safetensors": [
+   4551890636,
+   "6b99f8d8d00deb3343eff3dd3725c44d2038ab70bd6be86c286af92b195dc2ec"
+  ],
+  "model-00023-of-00036.safetensors": [
+   4378719635,
+   "2dcf88269486c45fda45b3eeb037071309ebb835cad834f646caa418c2acde61"
+  ],
+  "model-00024-of-00036.safetensors": [
+   4432574672,
+   "2fdc60e8e09a96f5429c950507cf99b5489d69949b834230e36986f1e98b9248"
+  ],
+  "model-00025-of-00036.safetensors": [
+   4551890636,
+   "af597f0675d2c9f4bf09717f3d335b6e2ba7ad7bb7f719f2f7de71772f763955"
+  ],
+  "model-00026-of-00036.safetensors": [
+   4378719635,
+   "173b82fb55d63c1913b6868a46bad4d50f8b18affe983a9394c84e03861c1c53"
+  ],
+  "model-00027-of-00036.safetensors": [
+   4432574672,
+   "ed6c5dff890e2f549b7173db563d5ce398cac74be5c37023d8851c9c44b55a3d"
+  ],
+  "model-00028-of-00036.safetensors": [
+   4551890636,
+   "3228e7f98149cd67d4bec9f2675a4e0d44aa42288ec8442ea1812e93d1ab3db7"
+  ],
+  "model-00029-of-00036.safetensors": [
+   4378719635,
+   "0f1bcbc78e3e90d8461942f3705b50f219824463d08ea587e695b121ec4c3023"
+  ],
+  "model-00030-of-00036.safetensors": [
+   4432574672,
+   "ee29b30d74d4507b87dd4480241e761b24f81389d0e9566e3afa4003ac69a7ef"
+  ],
+  "model-00031-of-00036.safetensors": [
+   4551890636,
+   "bcd28e9851b6a3fdb4e99174564f4fe367811991bd52bfb597334e3018baa492"
+  ],
+  "model-00032-of-00036.safetensors": [
+   4378719635,
+   "0e06808136eac472c709369c2015094971b89a5ca574310800d776fbef6c5d26"
+  ],
+  "model-00033-of-00036.safetensors": [
+   4432574672,
+   "b3cdec768879e4f6f3513ffa04c446a5de0d1d825804bef415f6a61f0e84b9f1"
+  ],
+  "model-00034-of-00036.safetensors": [
+   4551890636,
+   "f4d2bb92ede7e05d33ee53a7e04a1fd3cadc0cf863f78b841be54b6f50706269"
+  ],
+  "model-00035-of-00036.safetensors": [
+   4378719635,
+   "6754ecf24560cab0910517f9d5e16a49eb2e863fe8799e4a0b37a2a1a65004b2"
+  ],
+  "model-00036-of-00036.safetensors": [
+   6096494807,
+   "eced976027e8cf669cd3db3332a936871cf326aa8ecc78d26e5dd08da7c0ec2c"
+  ],
+  "model.safetensors.index.json": [
+   11557924,
+   "7101dcbe0fa0fa314a1b8c26173cf007689965150adafce33f939954f53df2c3"
+  ],
+  "params.json": [
+   3619,
+   "3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65"
+  ],
+  "quantization_config.json": [
+   49769872,
+   "6f0d6e00e07d7ad527d0faee3eb2a80f2158b595e7321119d02f32cd74c40d94"
+  ],
+  "tekken.json": [
+   33528416,
+   "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+  ],
+  "tokenizer.json": [
+   36285806,
+   "e37a22576346b2e3d1d5257117fe356275e3197f176c7d4eab40144d985114e1"
+  ],
+  "tokenizer_config.json": [
+   177035,
+   "6c37f4664f91b708fcea05a0b80dcb62906baf0c0b052340141ed30c23a192c6"
+  ]
+ },
+ "pack": {
+  "_": "pack_exl3.py's output prefix and dense form (MAYA_NC_DENSE_EXL3=1 runs the dense matrices in it natively)",
+  "name": "NemoChonk-Flash-422B-A24B-EXL3-3.0bpw",
+  "dense": "exl3"
+ },
+ "mtp": {
+  "_": "The drafter: ggml-org's MXFP4 MTP sidecar with its routed experts replaced by TensorFold's calibrated EXL3 ones (up K 2, down K 1.5) - out is the file the engine reads with --mtp.",
+  "base": {
+   "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+   "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+   "file": "mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf",
+   "bytes": 9437354304,
+   "sha256": "93dcf84e61e6549af0ecdb3f218a8ad85c6e13410ad28ffb0d6078e63e4ebf02"
+  },
+  "experts": {
+   "repo": "jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold",
+   "revision": "TODO(pins)",
+   "file": "head-mtp.safetensors",
+   "bytes": 3803917608,
+   "sha256": "TODO(pins)"
+  },
+  "out": "mtp-NemoChonk-Flash-422B-A24B-TF-EXL3.gguf"
+ },
+ "needs": {
+  "_": "the setup's gate (--force-fit sets it up anyway): this many discrete GPUs of at least this many GB",
+  "gpus": 2,
+  "gpu_gb": 24
+ },
+ "env": {
+  "MAYA_NC_TP_MIXED": "1",
+  "MAYA_NC_SSD_KEEP_GIB": "auto",
+  "MAYA_NC_SSD_PREFETCH": "3",
+  "MAYA_NC_SSD_AHEAD": "0",
+  "MAYA_NC_SSD_LATE": "1",
+  "MAYA_NC_SSD_CACHED": "1",
+  "MAYA_NC_ROUTE_WMMA": "2",
+  "MAYA_NC_GDP_WY_T32": "0",
+  "MAYA_NC_KV_HOST_LAZY": "1024",
+  "MAYA_NC_SPARSE_ROWS": "256",
+  "MAYA_NC_IDX_WMMA8": "1",
+  "MAYA_NC_EXL3_WMMA": "16",
+  "MAYA_NC_DENSE_EXL3": "1",
+  "MAYA_NC_MOE_LATE_PART": "1",
+  "MAYA_NC_TP_FLAG_SYNC": "1",
+  "MAYA_NC_SETDEV_CACHE": "1",
+  "MAYA_NC_DECODE_NOSYNC": "1",
+  "MAYA_NC_PROMPT_SUBBATCH": "4",
+  "MAYA_NC_HELPER_DRAFT": "1",
+  "MAYA_NC_MTP_MIN_K": "1",
+  "MAYA_NC_TP_EXP_OVERLAP": "1",
+  "MAYA_NC_LAUNCH_FIRST": "1"
+ }
+}
