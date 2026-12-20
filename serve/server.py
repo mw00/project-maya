@@ -4434,12 +4434,22 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
+            extra_amd, extra_nv = None, None
+            if getattr(self.engine, "mixed_on", False):
+                mcfg = getattr(self.engine, "mixed_cfg", None) or {}
+                h_be = mcfg.get("helper_backend") or ("cuda" if getattr(self, "backend", None) == "hip" else "hip")
+                h_gpu = int(mcfg.get("gpu", 0) or 0)
+                if h_be == "hip":
+                    extra_amd = [h_gpu]
+                elif h_be == "cuda":
+                    extra_nv = [h_gpu]
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip",
                                        intel=getattr(self, "backend", None) == "intel",
+                                       extra_amd=extra_amd, extra_nv=extra_nv,
                                        busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
@@ -4595,11 +4605,15 @@ class Service:
         if not report:
             return None
         proc = getattr(self.engine, "proc", None)
+        part = getattr(self.engine, "part", None)
         v = self.vision
         vproc = getattr(v, "proc", None) if v is not None else None
         lent = v is not None and getattr(v, "lend", None) is not None and (vproc is not None or getattr(v, "owed", False))
         listed = {pid for c in cards or [] for pid in c.get("procs") or {}}
-        return gpu_map.view(report, cards, nvml_pids(proc.pid if proc is not None else None, listed),
+        eng_pids = set(nvml_pids(proc.pid if proc is not None else None, listed) or ())
+        if part is not None:
+            eng_pids |= set(nvml_pids(part.pid, listed) or ())
+        return gpu_map.view(report, cards, eng_pids or None,
                             nvml_pids(vproc.pid if vproc is not None else None, listed), lent)
 
     # the GLM engine's live STAT values (StrataEngine._parse_stat) exported as gauges: key -> help

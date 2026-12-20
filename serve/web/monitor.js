@@ -456,14 +456,18 @@ export const gpuName = (g) => {
   const short = raw.replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon (?=[A-Za-z])/, "");
   return short || raw;
 };
-export function gpuRestLabel(m) {
+export function gpuRestLabel(m, g = null) {
+  const gname = String((g && g.name) || "");
+  if (/\b(AMD|Radeon)\b/i.test(gname)) return "HIP and the rest";
+  if (/\bIntel\b/i.test(gname)) return "SYCL and the rest";
+  if (/\b(NVIDIA|GeForce|RTX|GTX|Tesla|Quadro|A100|H100|H200|B200|L40|V100)\b/i.test(gname)) return "CUDA and the rest";
   const be = String(((m || {}).hardware_static || {}).gpu_backend || ((m || {}).engine || {}).backend || "").toLowerCase();
   if (be === "hip" || be === "amd") return "HIP and the rest";
   if (be === "intel" || be === "sycl") return "SYCL and the rest";
   if (be === "cuda" || be === "nvidia") return "CUDA and the rest";
   const name = String(((m || {}).hardware_static || {}).gpu_name || "");
-  if (/\b(AMD|Radeon)\b/i.test(name)) return "HIP and the rest";
-  if (/\bIntel\b/i.test(name)) return "SYCL and the rest";
+  if (/\b(AMD|Radeon)\b/i.test(name) && !/\b(NVIDIA|GeForce|RTX)\b/i.test(name)) return "HIP and the rest";
+  if (/\bIntel\b/i.test(name) && !/\b(NVIDIA|GeForce|RTX)\b/i.test(name)) return "SYCL and the rest";
   return "CUDA and the rest";
 }
 export function gpuLinkLabel(r) {
@@ -570,10 +574,9 @@ function GpuMap({m}) {
   }
   if (!map || !map.length) return null;
   const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
-  const restLabel = gpuRestLabel(m);
   const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
   const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
-                                segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng, restLabel)}));
+                                segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng, gpuRestLabel(m, g))}));
   const isOpen = (r) => !plain && (one || r.key === open);
   const sum = (f) => map.reduce((a, g) => a + (f(g) || 0), 0);
   const total = sum((g) => g.total), used = sum((g) => g.total - (g.free || 0));
@@ -581,6 +584,7 @@ function GpuMap({m}) {
   // the key: each part's GB over all the GPUs
   const tot = {}, label = {};
   for (const r of rows) for (const s of r.segs) { tot[s.key] = (tot[s.key] || 0) + s.bytes; label[s.key] = s.label; }
+  if (new Set(rows.map((r) => gpuRestLabel(m, r.g))).size > 1) label.rest = "Driver and the rest";
   // what is happening now: a prompt borrows the pools' tails, the vision encoder GPU 0's
   const vis = map.find((g) => g.vision_lent);
   const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;
