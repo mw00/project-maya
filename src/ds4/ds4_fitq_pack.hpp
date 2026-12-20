@@ -61,6 +61,18 @@ struct FitqPackIndex {
                 name, &code_i, &file, &N, &K, &rin, &rout, &unit_d, &c256,
                 &ost, &nst, &osr, &nsr, &oos, &nos, &ois, &nis, &ibo, &obo);
             if (got < 17) continue;
+            if (code_i < -128 || code_i > 127 || !code_known((int8_t) code_i)) {
+                err = path + ": " + name + ": FITQ code id " + std::to_string(code_i) +
+                      " is not one this build reads (-1 plain8, 0..6 t2..t6)";
+                std::fclose(f);
+                return false;
+            }
+            if (code_i >= 0 && c256 != code_spec((int8_t) code_i)->centre256) {
+                err = path + ": " + name + ": centre256 " + std::to_string(c256) + " does not match code " +
+                      code_name((int8_t) code_i) + " (" + std::to_string(code_spec((int8_t) code_i)->centre256) + ")";
+                std::fclose(f);
+                return false;
+            }
             PackEntry e{};
             e.code            = (int8_t) code_i;
             e.file            = file;

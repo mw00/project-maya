@@ -3941,7 +3941,14 @@ __global__ void fitq_engram_packedrow_t4_kernel(const uint8_t* __restrict__ raw,
     }
 }
 
-// Dispatch macros for all 8 FITQ codes (-1..6)
+// A code id with no CUDA kernel reaching a launch: packs with unknown code ids are refused when they are loaded
+// (FitqPackIndex::load), so this is a caller's bug; stop rather than run the streams as another code.
+[[noreturn]] inline void fitq_bad_code(int code, const char* where) {
+    std::fprintf(stderr, "ds4_fitq: %s: FITQ code id %d has no CUDA kernel\n", where, code);
+    std::abort();
+}
+
+// Dispatch macros for the 8 FITQ 1.0 codes (-1..6) the CUDA kernels cover
 #define DISPATCH_FITQ_CODE(CODE_EXPR, FN, ...) \
     switch (CODE_EXPR) { \
         case -1: FN<-1>(__VA_ARGS__); break; \
@@ -3951,7 +3958,8 @@ __global__ void fitq_engram_packedrow_t4_kernel(const uint8_t* __restrict__ raw,
         case 3:  FN<3>(__VA_ARGS__); break;  \
         case 4:  FN<4>(__VA_ARGS__); break;  \
         case 5:  FN<5>(__VA_ARGS__); break;  \
-        default: FN<6>(__VA_ARGS__); break;  \
+        case 6:  FN<6>(__VA_ARGS__); break;  \
+        default: fitq_bad_code((int) (CODE_EXPR), #FN); \
     }
 
 template <int8_t Code>

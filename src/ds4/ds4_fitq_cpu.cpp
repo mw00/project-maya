@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__SYCL_DEVICE_ONLY__)
@@ -57,6 +59,13 @@ const CpuCaps& caps() {
 }
 
 // ---------------------------------------------------------------------------
+// An unknown code id reaching a strip kernel: packs are checked when they are loaded (FitqPackIndex::load), so this is
+// a caller's bug; stop rather than decode the streams as some other code.
+[[noreturn]] void bad_code(int8_t code, const char* where) {
+    std::fprintf(stderr, "maya-ds4: FITQ %s: unknown code id %d\n", where, (int) code);
+    std::abort();
+}
+
 // Portable scalar reference 16-row strip dot product
 void strip_scalar(int8_t code, const uint8_t* strip_data, int64_t K, const int8_t* a_q,
                   const int32_t* xsum, int64_t nt, int32_t* acc_out) {
@@ -663,12 +672,12 @@ FITQ_AVX512_ATTR static void strip_avx512_code(const uint8_t* strip_data, int64_
 FITQ_AVX512_ATTR static void strip_avx512(int8_t code, const uint8_t* strip_data, int64_t K, const int8_t* a_q,
                                           const int32_t* xsum, int64_t nt, int32_t* acc_out) {
     using Fn = void (*)(const uint8_t*, int64_t, const int8_t*, const int32_t*, int64_t, int32_t*);
-    static constexpr Fn kDispatch[8] = {
+    static constexpr Fn kDispatch[kNCodes + 1] = {
         &strip_avx512_code<-1>, &strip_avx512_code<0>, &strip_avx512_code<1>, &strip_avx512_code<2>,
         &strip_avx512_code<3>,  &strip_avx512_code<4>, &strip_avx512_code<5>, &strip_avx512_code<6>,
     };
-    const int idx = (code >= -1 && code <= 6) ? (int) code + 1 : 7;
-    kDispatch[idx](strip_data, K, a_q, xsum, nt, acc_out);
+    if (code < -1 || code >= kNCodes) bad_code(code, "strip_avx512");
+    kDispatch[(int) code + 1](strip_data, K, a_q, xsum, nt, acc_out);
 }
 
 // AVX-512 VNNI path (single vpdpbusd per quad!)
@@ -704,12 +713,12 @@ FITQ_VNNI_ATTR static void strip_avx512vnni_code(const uint8_t* strip_data, int6
 FITQ_VNNI_ATTR static void strip_avx512vnni(int8_t code, const uint8_t* strip_data, int64_t K, const int8_t* a_q,
                                             const int32_t* xsum, int64_t nt, int32_t* acc_out) {
     using Fn = void (*)(const uint8_t*, int64_t, const int8_t*, const int32_t*, int64_t, int32_t*);
-    static constexpr Fn kDispatch[8] = {
+    static constexpr Fn kDispatch[kNCodes + 1] = {
         &strip_avx512vnni_code<-1>, &strip_avx512vnni_code<0>, &strip_avx512vnni_code<1>, &strip_avx512vnni_code<2>,
         &strip_avx512vnni_code<3>,  &strip_avx512vnni_code<4>, &strip_avx512vnni_code<5>, &strip_avx512vnni_code<6>,
     };
-    const int idx = (code >= -1 && code <= 6) ? (int) code + 1 : 7;
-    kDispatch[idx](strip_data, K, a_q, xsum, nt, acc_out);
+    if (code < -1 || code >= kNCodes) bad_code(code, "strip_avx512vnni");
+    kDispatch[(int) code + 1](strip_data, K, a_q, xsum, nt, acc_out);
 }
 
 // AVX2 fallback (uses fast scalar tile decode + AVX2 maddubs/maddwd)
@@ -923,6 +932,7 @@ void cpu_swiglu_clamp(const float* g, const float* u, float* act, int32_t n, flo
 void cpu_strip_dot(int8_t code, const uint8_t* strip_data, int64_t K, const int8_t* a_q,
                    const int32_t* xsum, int64_t nt, int32_t* acc_out) {
 #if DS4_FITQ_X86 && (defined(__GNUC__) || defined(__clang__))
+    if (!code_known(code)) bad_code(code, "cpu_strip_dot");
     const int tier = cpu_tier();
     if (tier == 3) { strip_avx512vnni(code, strip_data, K, a_q, xsum, nt, acc_out); return; }
     if (tier == 2) { strip_avx512(code, strip_data, K, a_q, xsum, nt, acc_out); return; }

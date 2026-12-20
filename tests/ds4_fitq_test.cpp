@@ -7,7 +7,8 @@
 //   3. cpu_mat_a8 vs canonical FP32 matmul accuracy, and cpu_expert_mats == cpu_expert_blob bit-exactness
 //   4. Exact TP4 expert sharding (split128(2304, 4) = {512, 512, 640, 640}) via slice_expert_blob_tp & pack_expert_part_from_mmap
 //   5. quant_f32_to_mxfp4_row round-trip accuracy (used to compact exact-F32 MTP experts 52.9 GiB -> 7.0 GiB)
-//   6. Real host CPU throughput microbenchmark on DeepSeek-V4.1-Flash expert dimensions (D=5120, FF=2304, t3)
+//   6. The refusal of unknown code ids at pack load
+//   7. Real host CPU throughput microbenchmark on DeepSeek-V4.1-Flash expert dimensions (D=5120, FF=2304, t3)
 
 #include "ds4_fitq_cpu.hpp"
 #include "ds4_fitq_format.hpp"
@@ -389,6 +390,39 @@ static void test_mxfp4_compaction(std::mt19937& rng) {
     CHECK(rel_rmse < 0.14, "MXFP4 compaction rel_rmse too high: %.5f", rel_rmse);
 }
 
+// Unknown code ids are refused when a pack is loaded (no silent decode as another code)
+static void test_code_refusal() {
+    std::printf("[Test 6] FITQ code ids: unknown ids refused at pack load...\n");
+    CHECK(fq::code_known(fq::kPlain8) && fq::code_known(fq::kT2) && fq::code_known(fq::kT6), "code_known: known ids");
+    CHECK(!fq::code_known(7) && !fq::code_known(-2) && !fq::code_known(100), "code_known: unknown ids");
+    int8_t c = 0;
+    CHECK(!fq::find_code("t7", c) && !fq::find_code("FITQ_T7", c), "find_code refuses unknown names");
+    const char* dir = std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp";
+    const std::string path = std::string(dir) + "/ds4_fitq_test_" + std::to_string((long) std::rand()) + ".txt";
+    auto load = [&](const char* line, std::string& err) {
+        std::FILE* f = std::fopen(path.c_str(), "w");
+        if (!f) return false;
+        std::fputs(line, f);
+        std::fclose(f);
+        fq::FitqPackIndex idx;
+        const bool ok = idx.load(path, err);
+        std::remove(path.c_str());
+        return ok && idx.get("blk.0.w") != nullptr;
+    };
+    std::string err;
+    CHECK(load("f blk.0.w 0 0 32 256 1 1 0.03 32347 0 2048 2048 64 0 0 0 0 0 0\n", err), "t2 pack line loads: %s",
+          err.c_str());
+    err.clear();
+    CHECK(!load("f blk.0.w 7 0 32 256 1 1 0.0172 32347 0 1536 1536 64 0 0 0 0 0 0\n", err) &&
+              err.find("code id 7") != std::string::npos, "code id 7 refused: '%s'", err.c_str());
+    err.clear();
+    CHECK(!load("f blk.0.w -2 0 32 256 1 1 1.0 32347 0 2048 2048 64 0 0 0 0 0 0\n", err) &&
+              err.find("code id -2") != std::string::npos, "code id -2 refused: '%s'", err.c_str());
+    err.clear();
+    CHECK(!load("f blk.0.w 0 0 32 256 1 1 0.03 28800 0 2048 2048 64 0 0 0 0 0 0\n", err) &&
+              err.find("centre256") != std::string::npos, "t2 with t6's centre refused: '%s'", err.c_str());
+}
+
 static void bench_cpu_expert(std::mt19937& rng) {
     std::printf("[Bench] DeepSeek-V4.1-Flash routed expert CPU benchmark (%s, D=5120, FF=2304, t3)...\n",
                 fq::cpu_tier_name());
@@ -575,7 +609,8 @@ int main() {
     test_strip_dot_bit_exact(rng);
     test_mat_accuracy_and_tp4(rng);
     test_mxfp4_compaction(rng);
-    if (g_fails == 0) bench_cpu_expert(rng);
+    test_code_refusal();
+    if (g_fails == 0 && std::getenv("DS4_FITQ_TEST_NO_BENCH") == nullptr) bench_cpu_expert(rng);
 
     if (g_fails == 0) {
         std::printf("ALL ds4_fitq_test CHECKS PASSED!\n");
