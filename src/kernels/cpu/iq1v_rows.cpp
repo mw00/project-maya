@@ -683,14 +683,12 @@ IQ1V_Z512 IQ1V_FI __m256i tab4_z512(const uint64_t* t, size_t a, size_t b, size_
 }
 
 template <int NT, int P>
-IQ1V_Z512 IQ1V_FI void iq2xxs_pair(const uint8_t* qs, __m512i S, __m512i SC, __m512i ctlb, __m512i zero,
+IQ1V_Z512 IQ1V_FI void iq2xxs_pair(const uint8_t* qs, __mmask64 neg, __m512i SC, __m512i zero,
                                    const block_q8_K* const* y, int i, __m512i* acc) {
     const uint8_t* q = qs + 16 * P;
     const __m256i lo = tab4_z512(iq2xxs_grid, q[0], q[1], q[2], q[3]);
     const __m256i hi = tab4_z512(iq2xxs_grid, q[8], q[9], q[10], q[11]);
     const __m512i g = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-    const __m512i Sp = _mm512_permutexvar_epi64(_mm512_load_si512(kIq2Tabs.perm[P]), S);
-    const __mmask64 neg = _mm512_bitshuffle_epi64_mask(Sp, ctlb);
     const __m512i cv = _mm512_maskz_permutexvar_epi8(0x5555555555555555ull, _mm512_load_si512(kIq2Tabs.sc[P]), SC);
     for (int t = 0; t < NT; ++t) {
         const __m512i yv = _mm512_loadu_si512(y[t][i].qs + 64 * P);
@@ -700,9 +698,10 @@ IQ1V_Z512 IQ1V_FI void iq2xxs_pair(const uint8_t* qs, __m512i S, __m512i SC, __m
 }
 
 IQ1V_Z512 IQ1V_FI void iq2xxs_prep(const uint8_t* qs, __m512i fld, __m512i ks0, __m512i ks1, __m512i one,
-                                   __m512i& S, __m512i& SC) {
+                                   __m256i& M, __m512i& SC) {
     const __m512i R = _mm512_loadu_si512(qs);
-    S = _mm512_permutex2var_epi8(ks0, _mm512_multishift_epi64_epi8(fld, R), ks1);
+    const __m512i S = _mm512_permutex2var_epi8(ks0, _mm512_multishift_epi64_epi8(fld, R), ks1);
+    M = _mm512_cvtepi64_epi32(S);
     SC = _mm512_or_si512(_mm512_srli_epi64(R, 59), one);
 }
 
@@ -710,7 +709,6 @@ template <int NT>
 IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_strided(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y,
                                                  float* const* out, int nr) {
     const __m512i fld = _mm512_load_si512(kIq2Tabs.fld);
-    const __m512i ctlb = _mm512_load_si512(kIq2Tabs.bit);
     const __m512i ks0 = _mm512_loadu_si512(ksigns_iq2xs);
     const __m512i ks1 = _mm512_loadu_si512(ksigns_iq2xs + 64);
     const __m512i one = _mm512_set1_epi64(1), zero = _mm512_setzero_si512();
@@ -721,16 +719,19 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_strided(const uint8_t* w, size_t rb, in
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int bi = 0; bi < nb; ++bi) {
             const uint8_t* b = row + (size_t) bi * BB;
-            __m512i S, SC;
-            iq2xxs_prep(b + 2, fld, ks0, ks1, one, S, SC);
+            __m256i M;
+            __m512i SC;
+            iq2xxs_prep(b + 2, fld, ks0, ks1, one, M, SC);
+            const __m128i mlo = _mm256_castsi256_si128(M);
+            const __m128i mhi = _mm256_extracti128_si256(M, 1);
             uint16_t dh;
             std::memcpy(&dh, b, 2);
             __m512i a[NT];
             for (int t = 0; t < NT; ++t) a[t] = _mm512_setzero_si512();
-            iq2xxs_pair<NT, 0>(b + 2, S, SC, ctlb, zero, y, bi, a);
-            iq2xxs_pair<NT, 1>(b + 2, S, SC, ctlb, zero, y, bi, a);
-            iq2xxs_pair<NT, 2>(b + 2, S, SC, ctlb, zero, y, bi, a);
-            iq2xxs_pair<NT, 3>(b + 2, S, SC, ctlb, zero, y, bi, a);
+            iq2xxs_pair<NT, 0>(b + 2, _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mlo)), SC, zero, y, bi, a);
+            iq2xxs_pair<NT, 1>(b + 2, _cvtu64_mask64((uint64_t) _mm_extract_epi64(mlo, 1)), SC, zero, y, bi, a);
+            iq2xxs_pair<NT, 2>(b + 2, _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mhi)), SC, zero, y, bi, a);
+            iq2xxs_pair<NT, 3>(b + 2, _cvtu64_mask64((uint64_t) _mm_extract_epi64(mhi, 1)), SC, zero, y, bi, a);
             const float dx = h2f(dh);
             for (int t = 0; t < NT; ++t) {
                 const __m256i s = _mm256_add_epi32(_mm512_castsi512_si256(a[t]), _mm512_extracti64x4_epi64(a[t], 1));
@@ -758,7 +759,6 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_n(const uint8_t* w, size_t rb, int nb, 
         return;
     }
     const __m512i fld = _mm512_load_si512(kIq2Tabs.fld);
-    const __m512i ctlb = _mm512_load_si512(kIq2Tabs.bit);
     const __m512i ks0 = _mm512_loadu_si512(ksigns_iq2xs);
     const __m512i ks1 = _mm512_loadu_si512(ksigns_iq2xs + 64);
     const __m512i one = _mm512_set1_epi64(1), zero = _mm512_setzero_si512();
@@ -767,23 +767,30 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_n(const uint8_t* w, size_t rb, int nb, 
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     int i = 0, r = 0;
     if constexpr (NT <= 4) {
-        // Software-pipeline sign/scale prep 1 block ahead across the contiguous row stream
-        // (fits cleanly within 32 ZMMs with 0 ZMM/YMM stack spills on GCC/Clang).
-        __m512i nS, nSC;
-        iq2xxs_prep(blk + 2, fld, ks0, ks1, one, nS, nSC);
+        // Software-pipeline sign/scale prep 1 block ahead using vpmovqd direct 64-bit masks
+        // (eliminates 4x vpermq + 4x vpshufbitqmb Port-5 ops per block with 0 ZMM stack spills).
+        __m256i nM;
+        __m512i nSC;
+        iq2xxs_prep(blk + 2, fld, ks0, ks1, one, nM, nSC);
         for (long long b = 0; b < nbt; ++b, blk += BB) {
             _mm_prefetch((const char*) blk + 512, _MM_HINT_T0);
-            const __m512i S = nS, SC = nSC;
+            const __m128i mlo = _mm256_castsi256_si128(nM);
+            const __m128i mhi = _mm256_extracti128_si256(nM, 1);
+            const __mmask64 neg0 = _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mlo));
+            const __mmask64 neg1 = _cvtu64_mask64((uint64_t) _mm_extract_epi64(mlo, 1));
+            const __mmask64 neg2 = _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mhi));
+            const __mmask64 neg3 = _cvtu64_mask64((uint64_t) _mm_extract_epi64(mhi, 1));
+            const __m512i SC = nSC;
             const uint8_t* qs = blk + 2;
-            iq2xxs_prep(b + 1 < nbt ? qs + BB : qs, fld, ks0, ks1, one, nS, nSC);
+            iq2xxs_prep(b + 1 < nbt ? qs + BB : qs, fld, ks0, ks1, one, nM, nSC);
             uint16_t dh;
             std::memcpy(&dh, blk, 2);
             __m512i a[NT];
             for (int t = 0; t < NT; ++t) a[t] = _mm512_setzero_si512();
-            iq2xxs_pair<NT, 0>(qs, S, SC, ctlb, zero, y, i, a);
-            iq2xxs_pair<NT, 1>(qs, S, SC, ctlb, zero, y, i, a);
-            iq2xxs_pair<NT, 2>(qs, S, SC, ctlb, zero, y, i, a);
-            iq2xxs_pair<NT, 3>(qs, S, SC, ctlb, zero, y, i, a);
+            iq2xxs_pair<NT, 0>(qs, neg0, SC, zero, y, i, a);
+            iq2xxs_pair<NT, 1>(qs, neg1, SC, zero, y, i, a);
+            iq2xxs_pair<NT, 2>(qs, neg2, SC, zero, y, i, a);
+            iq2xxs_pair<NT, 3>(qs, neg3, SC, zero, y, i, a);
             const float dx = h2f(dh);
             for (int t = 0; t < NT; ++t) {
                 const __m256i s = _mm256_add_epi32(_mm512_castsi512_si256(a[t]), _mm512_extracti64x4_epi64(a[t], 1));
@@ -803,20 +810,23 @@ IQ1V_Z512 IQ1V_NOINLINE void iq2xxs_rows_n(const uint8_t* w, size_t rb, int nb, 
             }
         }
     } else {
-        // NT = 5, 6: keep S/SC non-pipelined to save 2 ZMMs and avoid ZMM stack spills.
+        // NT = 5, 6: keep M/SC non-pipelined to save ZMM registers and avoid spills.
         for (long long b = 0; b < nbt; ++b, blk += BB) {
             _mm_prefetch((const char*) blk + 512, _MM_HINT_T0);
             const uint8_t* qs = blk + 2;
-            __m512i S, SC;
-            iq2xxs_prep(qs, fld, ks0, ks1, one, S, SC);
+            __m256i M;
+            __m512i SC;
+            iq2xxs_prep(qs, fld, ks0, ks1, one, M, SC);
+            const __m128i mlo = _mm256_castsi256_si128(M);
+            const __m128i mhi = _mm256_extracti128_si256(M, 1);
             uint16_t dh;
             std::memcpy(&dh, blk, 2);
             __m512i a[NT];
             for (int t = 0; t < NT; ++t) a[t] = _mm512_setzero_si512();
-            iq2xxs_pair<NT, 0>(qs, S, SC, ctlb, zero, y, i, a);
-            iq2xxs_pair<NT, 1>(qs, S, SC, ctlb, zero, y, i, a);
-            iq2xxs_pair<NT, 2>(qs, S, SC, ctlb, zero, y, i, a);
-            iq2xxs_pair<NT, 3>(qs, S, SC, ctlb, zero, y, i, a);
+            iq2xxs_pair<NT, 0>(qs, _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mlo)), SC, zero, y, i, a);
+            iq2xxs_pair<NT, 1>(qs, _cvtu64_mask64((uint64_t) _mm_extract_epi64(mlo, 1)), SC, zero, y, i, a);
+            iq2xxs_pair<NT, 2>(qs, _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mhi)), SC, zero, y, i, a);
+            iq2xxs_pair<NT, 3>(qs, _cvtu64_mask64((uint64_t) _mm_extract_epi64(mhi, 1)), SC, zero, y, i, a);
             const float dx = h2f(dh);
             for (int t = 0; t < NT; ++t) {
                 const __m256i s = _mm256_add_epi32(_mm512_castsi512_si256(a[t]), _mm512_extracti64x4_epi64(a[t], 1));
