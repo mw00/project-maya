@@ -29038,6 +29038,13 @@ class cuda_backend final : public backend {
     uint64_t rebalance_tokens_ = 0;
     uint64_t rebalance_every_ = 512;
     bool     rebalance_prompt_ = [] { const char * v = std::getenv("MAYA_NC_REBALANCE_PROMPT"); return v != nullptr && std::atoi(v) != 0; }();
+    // MAYA_NC_MTP_PROMPT_LEAN=1 (opt-in): the drafter's pass over a prompt batch's rows (more than a decode round's 8)
+    // runs only what its keys need - the embedding, the eh projection, the attention norm, the projections and the
+    // key / value / indexer-key stores (run_mtp_batch_tp, kv_only).  Its attention, its MoE block (the helper's whole
+    // pool of drafter experts), the all-reduces and the final norm write only scratch nobody reads there: no hidden
+    // state out (want_h_out off), no logits.  The keys are the same kernels on the same inputs: bit-identical.
+    // Unset / 0: the whole block as before
+    bool     mtp_prompt_lean_ = (env_flag("MAYA_NC_MTP_PROMPT_LEAN") == 1);
     uint64_t mixed_rebalance_swaps_ = 0;
     std::string profile_path_;
     int         profile_save_s_ = 0;   // MAYA_NC_PROFILE_SAVE_S: 0 = only at a clean exit
@@ -41597,8 +41604,9 @@ class cuda_backend final : public backend {
                     has_prepped_bf16(w, w.onorm, T, (int) sh.gdp_v), st);
     }
 
+    // (kv_only: MAYA_NC_MTP_PROMPT_LEAN - the projections and the stores alone: no indexer query, no attention, no wo)
     void run_sparse_kv_tp_dev(int di, LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T,
-                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
+                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode, bool kv_only = false) {
         const TpShard & sh = devs_[(size_t) di].sh;
         const int qdim_loc = (int) (sh.h_n * D_);
         const int adim_loc = (int) (sh.h_n * Vd_);
@@ -41657,10 +41665,14 @@ class cuda_backend final : public backend {
             launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, true, st);
             launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, true, st);
         }
-        launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, (int) E_, T, st);
-        launch_gemm(w, l.idx_q_b, w.qin, (int) E_, w.idx_q, iqdim, T, false, st);
+        if (!kv_only) {
+            launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, (int) E_, T, st);
+            launch_gemm(w, l.idx_q_b, w.qin, (int) E_, w.idx_q, iqdim, T, false, st);
+        }
         launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, T, st);
-        scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, T * (int) Ih_);
+        if (!kv_only) {
+            scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, T * (int) Ih_);
+        }
         NCCK(cudaGetLastError());
 
         const int mode = kv_mode;
@@ -41676,6 +41688,7 @@ class cuda_backend final : public backend {
         kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
             kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, kv.hd_idx_k, kv.hd_idx_k ? idx_res_ : 0, T);
         NCCK(cudaGetLastError());
+        if (kv_only) { return; }
 
         run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode);
         launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);
@@ -42206,7 +42219,8 @@ class cuda_backend final : public backend {
 
     uint32_t run_mtp_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
                                    int h_src_mode, bool want_h_out, bool want_logits, bool want_top,
-                                   bool use_sel, bool use_d_pos0, bool want_full_logits = false) {
+                                   bool use_sel, bool use_d_pos0, bool want_full_logits = false,
+                                   bool kv_only = false) {
         uint32_t sync_off = 0;
         const bool use_dma_ar = want_tp_dma_ar(T, use_d_pos0);
         const int te  = T * (int) E_;
@@ -42335,6 +42349,13 @@ class cuda_backend final : public backend {
             }
             launch_gemm(w, l.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, d.stream);
             launch_rmsnorm(w.final_mixed, l.attn_norm, w.x, (int) E_, T, d.stream);
+            if (kv_only) {   // MAYA_NC_MTP_PROMPT_LEAN: the keys of these rows, nothing after them
+                run_sparse_kv_tp_dev(di, l, st.mtp_kv_tp[(size_t) di], w, pos0, T, use_sel, use_d_pos0, d.stream,
+                                     st.kv_mode, /*kv_only=*/true);
+                w.x16_bf16_src = nullptr;   // (the trunk's next GEMM converts its input afresh: no stale record)
+                NCCK(cudaGetLastError());
+                continue;
+            }
             if (l.ffn == ffn_kind::moe && l.ffn_pre_exp_norm != nullptr) {
                 launch_rmsnorm(w.final_mixed, l.ffn_pre_exp_norm, w.shortcut, (int) E_, T, d.stream);
             }
@@ -42356,6 +42377,7 @@ class cuda_backend final : public backend {
             }
             NCCK(cudaGetLastError());
         }
+        if (kv_only) { return sync_off; }   // (only the embedding's broadcast took a sync slot)
         if (ov_p2p_mtp_moe) {
             // Strictly separate every P2P AllReduce barrier launch loop from compute loops across all TP GPUs:
             // under CUDA_MODULE_LOADING=LAZY, launching a first-time compute kernel on one GPU can sync that
@@ -42587,8 +42609,18 @@ class cuda_backend final : public backend {
     void run_mtp_batch_tp(SeqGpu & st, const int32_t * tokens, int T, int h_src_mode, bool want_h_out,
                           bool want_logits, bool want_top, int32_t * best_id_out = nullptr,
                           float * p_top_out = nullptr, const float * embd = nullptr,
-                          bool want_full_logits = false) {
+                          bool want_full_logits = false, bool kv_only = false) {
         if (T <= 0) { return; }
+        // (kv_only: MAYA_NC_MTP_PROMPT_LEAN - a prompt batch's rows with no hidden state, logits or top out)
+        kv_only = kv_only && !want_h_out && !want_logits && !want_top && !want_full_logits;
+        if (kv_only) {
+            static bool noted = false;
+            if (!noted) {
+                noted = true;
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_MTP_PROMPT_LEAN=1: the drafter's prompt passes store "
+                             "their keys only (no attention, no MoE block)\n");
+            }
+        }
         // (round stats, tensor-parallel leads + helper: a drafter forward is one phase, no syncs inside.  Without
         //  that layout no round is ever timed and this does nothing)
         RsMtp rs_scope(*this, T);
@@ -42606,7 +42638,7 @@ class cuda_backend final : public backend {
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
         const bool can_graph = graph_on && (!mtp_graph_oom_) && (embd == nullptr) && (T <= kVerifyWindow) && !tp_mixed_ &&
-                               !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
+                               !kv_only && !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
 #endif
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
         const uint8_t flag_k  = (uint8_t) ((h_src_mode & 1) | (want_h_out ? 2 : 0));
@@ -42696,13 +42728,14 @@ class cuda_backend final : public backend {
             }
             const uint32_t used = run_mtp_batch_tp_impl(st, tokens, embd, pos0, T, h_src_mode, want_h_out,
                                                         want_logits, want_top, use_sel != 0, /*use_d_pos0=*/false,
-                                                        want_full_logits);
+                                                        want_full_logits, kv_only);
             ar_seq_base_ += std::max<uint32_t>(1u, used);
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
                 NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
             }
-            if (tp_mixed_) {   // (the MTP block's routed ids: the tier tally, the profile)
+            if (tp_mixed_ && !kv_only) {   // (the MTP block's routed ids: the tier tally, the profile.  kv_only: no
+                                           //  MoE block ran - nothing pending; the trunk's batch tallied its own)
                 cudaSetDevice(devs_[0].runtime);
                 process_expert_hits_and_rebalance(0);
             }
@@ -44234,7 +44267,8 @@ class cuda_backend final : public backend {
                                              cudaMemcpyDeviceToDevice, d.stream));
                     }
                     run_mtp_batch_tp(st, tokens ? tokens + 1 : nullptr, T - 1, /*h_src_mode=*/0, false, false, false,
-                                     nullptr, nullptr, embd ? embd + E_ : nullptr);
+                                     nullptr, nullptr, embd ? embd + E_ : nullptr, false,
+                                     /*kv_only=*/mtp_prompt_lean_ && T - 1 > 8);
                 }
             } else {
                 for (int di = 0; di < tp_n_; ++di) {
@@ -44247,7 +44281,8 @@ class cuda_backend final : public backend {
                                              cudaMemcpyDeviceToDevice, d.stream));
                     }
                 }
-                run_mtp_batch_tp(st, tokens, T, /*h_src_mode=*/0, false, false, false, nullptr, nullptr, embd);
+                run_mtp_batch_tp(st, tokens, T, /*h_src_mode=*/0, false, false, false, nullptr, nullptr, embd, false,
+                                 /*kv_only=*/mtp_prompt_lean_ && T > 8);
             }
         }
     }
