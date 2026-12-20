@@ -20791,7 +20791,10 @@ class cuda_backend final : public backend {
             int              mx_bm     = kBatchMax;
             if (tp_mixed_) {
                 // (that layout: the batch from the env (MAYA_NC_BATCH_MAX), no growth search - its expert plan comes
-                // after the slices, and its workspace margin rides in tpmx_mc as before)
+                // after the slices, and its workspace margin rides in tpmx_mc as before.  Without the env: 354h: at
+                // the 64 rows it started with, a 2K prompt was 36 batches, each paying the NVMe tier's misses and 92
+                // all-reduces: 117 tok/s against the pipeline layout's 334.  The largest batch the frontend sends;
+                // the experts take what the workspace leaves)
                 std::string why;
                 if (mopt.policy == helper_policy::off || mopt.explicit_layer_split ||
                     !pick_mixed_roles(md_devs, mopt, mx_leads, mx_helper, why) || mx_leads.size() < 2) {
@@ -20802,6 +20805,8 @@ class cuda_backend final : public backend {
                 if (mixed_bcfg.enabled && mixed_bcfg.has_explicit_batch_max &&
                     mixed_bcfg.explicit_batch_max >= kBatchMax && mixed_bcfg.explicit_batch_max <= mixed_bcfg.max_batch_max) {
                     mx_bm = mixed_bcfg.explicit_batch_max;
+                } else if (mixed_bcfg.enabled && !mixed_bcfg.has_explicit_batch_max) {
+                    mx_bm = std::max(kBatchMax, mixed_bcfg.target_batch_cap);
                 }
                 tpmx_mc  = apply_mixed_batch_extra_ws(mc, mixed_batch_extra_ws_bytes(mixed_bcfg, mx_bm));
                 tpmx_opt = mopt;
