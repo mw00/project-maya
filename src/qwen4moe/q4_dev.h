@@ -356,6 +356,7 @@ struct gpu_backend_options {
     bool kv_host_dma = false;
     std::optional<kv_config> kv_override;             // resolved pair and tail when explicitly selected
     bool               cal_remeasure = false;         // measure again what the store has
+    bool per_slot_verify = false; // reserve a rollback window per sequence for interleaved verification
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;

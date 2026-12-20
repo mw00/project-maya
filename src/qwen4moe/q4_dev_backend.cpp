@@ -31,6 +31,7 @@
 #include "q4_fitq.h"
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_tiers.h"
+#include "q4_dev_windows.h"
 #include "q4_model.h"
 #include "q4_kv_state.h"
 #include "q4_mixed_history.h"
@@ -485,6 +486,8 @@ class dev_backend final : public q4::backend {
         if (win_cap_ < 2) {
             win_cap_ = 0;
         }
+
+        windows_.reset(win_cap_, opt.per_slot_verify ? n_s_ : 1);
 
         // Pipeline depth and hop buffer capacity for multi-GPU prompt pipelining.
         pipe_slots_ = n_dev_ > 1 ? std::min(n_dev_ + 1, 4) : 1;
@@ -1075,6 +1078,7 @@ class dev_backend final : public q4::backend {
         if (src == dst) {
             return;
         }
+        windows_.invalidate(dst);
         const auto    pairs = pages_->copy(src, dst);
         reset_clock(dst);
         spare_kv_sync();
@@ -1112,10 +1116,6 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) dst].miss_floor  = seqs_[(size_t) src].miss_floor;
         seqs_[(size_t) dst].hit_streak  = seqs_[(size_t) src].hit_streak;
         seqs_[(size_t) dst].miss_streak = seqs_[(size_t) src].miss_streak;
-        if (win_seq_ == dst) {
-            win_seq_           = -1;
-            win_committed_len_ = -1;
-        }
         upload_pages(false);
     }
 
@@ -1208,6 +1208,7 @@ class dev_backend final : public q4::backend {
         if (!pages_->reserve(seq, v.n)) {
             throw error("GPU backend: no room in the KV pages for " + std::to_string(v.n) + " inputs");
         }
+        windows_.invalidate(seq);
         spare_kv_sync();
         reset_clock(seq);
         pages_->truncate(seq, v.n);
@@ -1233,10 +1234,6 @@ class dev_backend final : public q4::backend {
                                cp.size() * sizeof(int32_t));
                 }
             }
-        }
-        if (win_seq_ == seq) {
-            win_seq_           = -1;
-            win_committed_len_ = -1;
         }
         if (!taps_.empty()) {
             taps_[(size_t) seq].clear();
@@ -1306,7 +1303,7 @@ class dev_backend final : public q4::backend {
             if (in.embd != nullptr) {
                 throw error("append: verify window takes tokens only");
             }
-            if (win_cap_ < 2 || parts_[0].f.win == nullptr) {
+            if (win_cap_ < 2 || parts_[0].win_storage == nullptr) {
                 throw error("append: this backend has no verify window");
             }
             if (in.n < 2 || in.n > win_cap_) {
@@ -1328,8 +1325,7 @@ class dev_backend final : public q4::backend {
             }
             return res;
         }
-        win_seq_           = -1;
-        win_committed_len_ = -1;
+        windows_.begin_append(seq);
         if (!pages_->reserve(seq, len0 + in.n)) {
             throw error("append: no room in the KV pages");
         }
@@ -1574,7 +1570,7 @@ class dev_backend final : public q4::backend {
                 const bool stage_argmax = want_argmax && !split_head_ && n_out > 0 && bp4_ctrl_ == nullptr;
                 const bool step_win_commit =
                     n_dev_ == 1 && !split_head_ && opt.verify_window && want_argmax && win_commit_dev_ != nullptr &&
-                    parts_[0].f.win != nullptr && parts_[0].graphs && T >= 2 && T <= 8 && n_out == T && in.n == T &&
+                    parts_[0].win_storage != nullptr && parts_[0].graphs && T >= 2 && T <= 8 && n_out == T && in.n == T &&
                     !parts_[0].f.host_sel && !lane_step(parts_[0], (int32_t) T) &&
                     !(parts_[0].f.ablate && q4::ablate_capture_on()) &&
                     (attn_layers_.size() + mtp_layers_.size()) <= 16;
@@ -1741,11 +1737,7 @@ class dev_backend final : public q4::backend {
         pages_->truncate(seq, S.cells.size());
         upload_pages(false);
         if (opt.verify_window && res.n_done == in.n) {
-            win_seq_  = seq;
-            win_len0_ = len0;
-            win_len1_ = len0 + in.n;
-            win_committed_len_ =
-                (win_commit_used && win_commit_keep >= 1 && win_commit_keep <= in.n) ? (len0 + win_commit_keep) : -1;
+            windows_.publish(seq, len0, len0 + in.n, win_commit_used ? win_commit_keep : 0);
         }
         if (res.n_done == in.n && opt.argmax_out != nullptr && want_argmax) {
             *opt.argmax_out = std::move(argmax_rows);
@@ -1826,6 +1818,7 @@ class dev_backend final : public q4::backend {
         if (S.cells.size() < it->second.pos) {
             throw error("seq_restore: the sequence holds fewer inputs than the restore point");
         }
+        windows_.invalidate(seq);
         load_tails(seq, it->second.pos, it->second.tails.data());
         for (int d = 0; d < n_dev_; ++d) {
             const dev_part & pt = parts_[(size_t) d];
@@ -1863,34 +1856,21 @@ class dev_backend final : public q4::backend {
         }
         reset_clock(seq);
         pages_->truncate(seq, it->second.pos);
-        if (win_seq_ == seq) {
-            win_seq_           = -1;
-            win_committed_len_ = -1;
-        }
         upload_pages(false);
     }
 
     void window_keep(int32_t seq, int64_t len) override {
         check_seq(seq);
-        if (win_seq_ != seq) {
-            throw error("window_keep: no active verify window on sequence " + std::to_string(seq));
-        }
-        if (len <= win_len0_ || len > win_len1_) {
-            throw error("window_keep: length " + std::to_string(len) + " is outside the active verify window (" +
-                        std::to_string(win_len0_) + ", " + std::to_string(win_len1_) + "]");
-        }
-        const int64_t len0      = win_len0_;
-        const int64_t len1      = win_len1_;
-        const int64_t committed = win_committed_len_;
-        win_seq_                = -1;
-        win_committed_len_      = -1;
-        if (len == len1) {
+        const auto w = windows_.consume(seq, len, seqs_[(size_t) seq].cells.size());
+        const int64_t len0 = w.start;
+        if (len == w.end) {
             return;
         }
-        if (len != committed) {
+        if (len != w.committed) {
             const int64_t snap = len - len0 - 1;
             for (const dev_part & pt : parts_) {
-                ops_->copy(pt.L, slot_ptr(pt, seq), pt.f.win + (uint64_t) snap * pt.sl.slot_bytes,
+                ops_->copy(pt.L, slot_ptr(pt, seq),
+                           windows_.base(pt.win_storage, pt.sl.slot_bytes, seq) + (uint64_t) snap * pt.sl.slot_bytes,
                            (size_t) pt.sl.slot_bytes);
             }
             const int64_t kp = (int64_t) m_.hp().kpool;
@@ -2259,6 +2239,7 @@ class dev_backend final : public q4::backend {
         q4_state_layout       sl;
         q4_kv_layout          kl;
         q4_fwd                f;
+        uint8_t *             win_storage = nullptr;
         std::vector<uint64_t> kraw_off;
         uint64_t              kraw_slot = 0;
         uint64_t              kraw_need = 0;
@@ -2460,7 +2441,7 @@ class dev_backend final : public q4::backend {
         n.t_cap          = Tc_;
         n.n_seq = std::max<int32_t>(1, n_s_);
         n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
-        const uint64_t win_bytes = win_cap_ >= 2 ? pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
+        const uint64_t win_bytes = windows_.bytes(pt.sl.slot_bytes);
         n.fixed = rec_bytes * (uint64_t) pipe_slots_ + (pt.sl.slot_bytes + pt.kl.clock_slot_bytes + pt.kl.ring_slot_bytes) * n_s_ + win_bytes +
                   (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +
                   4 * (uint64_t) q4_dev_forward_ints(m_, Tc_, opt_.n_ctx) +
@@ -3164,6 +3145,7 @@ class dev_backend final : public q4::backend {
                         const uint64_t        kv_d =
                             has_attn_d ? kl_d.vram_per_slot(max_pg_) * n_s_ : 0;
                         uint64_t need = dev_base_fixed(d, lay.bytes) + sl_d.slot_bytes * (uint64_t) n_s_ + kv_d +
+                                        (opt_.per_slot_verify ? windows_.bytes(sl_d.slot_bytes) : 0) +
                                         (has_head_d ? head_mtp : 0);
                         for (int32_t il = il0; il < il1; ++il) {
                             need += lbytes[(size_t) il];
@@ -3226,7 +3208,7 @@ class dev_backend final : public q4::backend {
                             const q4_kv_layout    kl_d = plan_kv(il0, il1, has_mtp_d);
                             const uint64_t        kv_d =
                                 has_attn_d ? kl_d.vram_per_slot(max_pg_) * n_s_ : 0;
-                            const uint64_t win_d = win_cap_ >= 2 ? sl_d.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
+                            const uint64_t win_d = windows_.bytes(sl_d.slot_bytes);
                             const uint64_t attn_meta =
                                 has_attn_d ? (4 * (uint64_t) n_s_ * (uint64_t) max_pg_ +
                                               12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx)
@@ -3692,9 +3674,9 @@ class dev_backend final : public q4::backend {
             pt.kv_vram_bytes      += b_state;
             ops_->fill(pt.L, pt.f.state, 0, (size_t) b_state);
             if (win_cap_ >= 2) {
-                const uint64_t b_win = pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1);
-                pt.f.win             = static_cast<uint8_t *>(take(pt, b_win, "the verify window snapshots"));
-                ops_->fill(pt.L, pt.f.win, 0, (size_t) b_win);
+                const uint64_t b_win = windows_.bytes(pt.sl.slot_bytes);
+                pt.win_storage       = static_cast<uint8_t *>(take(pt, b_win, "the verify window snapshots"));
+                ops_->fill(pt.L, pt.win_storage, 0, (size_t) b_win);
             }
             // Keep the live precision window device-local, even if older pages spill to RAM.
             if (pt.kl.clock_slot_bytes) {
@@ -5494,6 +5476,10 @@ class dev_backend final : public q4::backend {
             spare_scratch_out(pt, st.T);
         }
         small_scope scratch(pt, small);
+        // The graph key includes st.slot. Forward and fused commit capture the same snapshot range.
+        if (st.flags & q4_step_window) {
+            pt.f.win = windows_.base(pt.win_storage, pt.sl.slot_bytes, st.slot);
+        }
         auto        emit_win_commit = [&]() {
             if (!do_win_commit) {
                 return;
@@ -6391,10 +6377,7 @@ class dev_backend final : public q4::backend {
     }
 
     void clear(int32_t s) {
-        if (win_seq_ == s) {
-            win_seq_           = -1;
-            win_committed_len_ = -1;
-        }
+        windows_.invalidate(s);
         seqs_[(size_t) s].cells.clear();
         if (mixed_) {
             mixed_->reset(0);
@@ -6526,9 +6509,7 @@ class dev_backend final : public q4::backend {
     int                              pipe_slots_ = 1, pipe_mb_env_ = -1;
     int32_t                          Tc_ = 1, hop_cap_ = 0, n_s_ = 1, page_cells_ = 256, max_pg_ = 1, out_cap_ = 1;
     int32_t                          win_cap_  = 0;
-    int32_t                          win_seq_  = -1;
-    int64_t                          win_len0_ = 0, win_len1_ = 0;
-    int64_t                          win_committed_len_ = -1;
+    q4_dev_windows                   windows_;
     uint32_t                         kv_type_   = q4::T_F16;
     uint32_t                         fast_mask_ = 0;
     int32_t                          prefill_   = -1;
