@@ -20,6 +20,21 @@ rows of the matrix in the engine's GEMM kernels (a prompt batch); the backend's 
 every family, and the long prompt is run again without the input split and through the decode kernels. A tensor-parallel
 placement (--placement 'tpmx=MAYA_NC_TP_MIXED=1 --gpus 0,1,2 ...') runs the same checks on the cards' shares.
 
+Reading a GPU's numbers. The tiny model picks: its sparse mixers read the top 3 keys of the indexer and its MoE
+layers route to the top 3 of 8 experts, and at 40 tokens both have near ties (the long prompt's last position has
+three indexer keys within 0.4 % of each other for the third place; the short prompt has one in the same layer). The
+exact paths never notice. A path that rounds - 8-bit activations into a Q8_0 matrix (a GPU's T <= 8 kernels), BF16
+activations and BF16 rows of a dense EXL3 matrix (its prompt kernels) - can take the other key, and the logits then
+differ by 0.6 .. 1 at a logit scale of 2.5 although every product is right to a fraction of a percent. Measured on
+the first HIP run and reproduced by rounding the reference the same way: 'decoded' against the q8_0 pack 0.647 on
+the short prompt is that one indexer pick (with the reference's pick forced, the rounded reference is within 0.083
+of the GPU's q8_0 logits and, unforced, within 0.13 of its decoded ones); the native long prompt fed in steps,
+0.8645 at every step size, is the last position's third key (the rounded reference with that key: 0.8658). So the
+dense checks' verdict is taken on a second tiny model that does not pick - every key read (index_topk 64), every
+expert routed (8 of 8) - where the same rounding stays small and steady (emulated over 12 prompts: decode kernels
+0.004 .. 0.018, BF16 rows 0.019 .. 0.057, Q8_0 with 8-bit activations 0.05 .. 0.15), and the same runs on the
+picking model are printed as information.
+
 The CPU decodes in F32. The device kernels (gpu/nc_exl3_gpu.cu, the shared EXL3 decode core) rotate an expert's input
 in FP16 as exllamav3 does, so a GPU backend is held to the argmax and a bound of FP16 size, and its greedy tokens are
 compared with the CPU's from the first one on (a later near-tie may legitimately fall the other way).
@@ -57,25 +72,27 @@ Q8_FLOAT = ("tok_embeddings", "attention.w_decay", "attention.w_beta", "attentio
 DENSE_FAMILIES = ("shexp,latent", "head", "gdp", "sparse,ffn")
 
 
-def tiny_params(pattern: str = "M-M*E*E*EME") -> dict:
+def tiny_params(pattern: str = "M-M*E*E*EME", picks: bool = True) -> dict:
+    """picks False: the model without discrete choices - the indexer keeps every key and every expert is routed."""
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
     return S.make_params(
         pattern=pattern, sharing=sharing,
         dim=128, hidden_dim=256, head_dim=128, n_heads=2, n_kv_heads=1, vocab_size=128,
         gdp_heads=2, gdp_qk_dim=128, gdp_v_dim=64, gdp_householders=3, gdp_conv=4,
-        index_topk=3, index_heads=2, index_dim=4,
-        moe_experts=8, moe_topk=3, moe_intermediate=256, moe_latent=128, moe_shared=1,
+        index_topk=3 if picks else 64, index_heads=2, index_dim=4,
+        moe_experts=8, moe_topk=3 if picks else 8, moe_intermediate=256, moe_latent=128, moe_shared=1,
         routed_scale=3.16, router_bias_space="logit", num_residuals=3, max_forget=0.1,
         mtp=False,
     )
 
 
-def build_checkpoints(d: pathlib.Path, seed: int = 0, expert_bits: int = 3) -> tuple[pathlib.Path, pathlib.Path]:
+def build_checkpoints(d: pathlib.Path, seed: int = 0, expert_bits: int = 3,
+                      picks: bool = True) -> tuple[pathlib.Path, pathlib.Path]:
     """Writes d/exl3 (the EXL3 source for the pack tool), d/ref (the same weights as floats, for the reference) and
     d/refx (d/ref with the float matrices of Q8_FLOAT rounded to Q8_0: what a --dense exl3 pack computes with when
     every EXL3 matrix runs natively) and, for each entry of DENSE_FAMILIES, d/refx-<families> (d/refx with the EXL3
     matrices of every other family rounded to Q8_0 as well)."""
-    params = tiny_params()
+    params = tiny_params(picks=picks)
     tensors = S.make_weights(params, seed=seed)
     rng = np.random.default_rng(seed + 1000)
     src: dict[str, tuple[str, tuple, bytes]] = {}
@@ -325,8 +342,21 @@ def main() -> int:
         ok = True
         dok = True
         cpu_gen = None
-        cpu_genx = None
-        ref_fam: dict[str, np.ndarray] = {}
+        # The dense EXL3 checks: judged on the model without picks (the module's note), printed for the picking one
+        dn_dir = d / "nopick"
+        dn_src, dn_ref = build_checkpoints(dn_dir, picks=False)
+        mdn, mdnx = R.NemoChonk(dn_ref), R.NemoChonk(dn_dir / "refx")
+        dense_sets = [
+            {"key": "np-", "label": "all keys, all experts", "verdict": True, "dir": dn_dir,
+             "gq8": pack(dn_src, dn_dir / "q8" / "tiny", "q8_0"), "gx": pack(dn_src, dn_dir / "x" / "tiny", "exl3"),
+             "ref_l": mdn.forward(long).astype(np.float32)[:, -1],
+             "refx_s": mdnx.forward(short).astype(np.float32)[:, -1],
+             "refx_l": mdnx.forward(long).astype(np.float32)[:, -1],
+             "scale": float(np.max(np.abs(mdn.forward(short).astype(np.float32)[:, -1]))),
+             "ref_fam": {}, "cpu_genx": None},
+            {"key": "", "label": "top-3 picks", "verdict": False, "dir": d, "gq8": gq8, "gx": gx,
+             "ref_l": ref_l, "refx_s": refx_s, "refx_l": refx_l, "scale": scale, "ref_fam": {}, "cpu_genx": None},
+        ]
         for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
             for label, gpu_args, env in ([("cpu", None, {})] if backend == "cpu" else placements):
                 name = backend if backend == "cpu" else "%s[%s]" % (backend, label)
@@ -355,89 +385,111 @@ def main() -> int:
                     # The dense EXL3 checks keep a verdict of their own (DENSE PASS / DENSE FAIL below): the engine
                     # without MAYA_NC_DENSE_EXL3 and a q8_0 pack is judged by the rest
                     good_pre, good, in_dense = good, True, True
-                    if backend in ("cuda", "hip"):
-                        # (information, no verdict: what a GPU's Q8_0 dense path - 8-bit activations - does to the
-                        #  long prompt, whole and 8 rows a step; the native lines below are read against these)
-                        for what, extra in (("whole", []), ("8 rows a step", ["--prefill-chunk", "8"])):
-                            eng = engine_logits(a.engine, gq8, backend, long, d / ("logits-%s-%s-q8-info.bin" % (backend, label)),
-                                                (gpu_args or ["--gpus", "0"]) + extra, env)
-                            print("%s q8_0 dense long, %s (info): maxdiff=%.3e" %
-                                  (name, what, float(np.max(np.abs(eng - ref_l)))))
-                        for what, extra in (("8 rows a step", ["--prefill-chunk", "8"]), ("5 rows a step", ["--prefill-chunk", "5"]),
-                                            ("1 row a step", ["--prefill-chunk", "1"])):
-                            eng = engine_logits(a.engine, gx, backend, long, d / ("logits-%s-%s-x-info.bin" % (backend, label)),
-                                                (gpu_args or ["--gpus", "0"]) + extra, dict(env, MAYA_NC_DENSE_EXL3="1"))
-                            print("%s exl3 dense native long, %s (info): maxdiff=%.3e" %
-                                  (name, what, float(np.max(np.abs(eng - refx_l)))))
-                    # --dense exl3, every family native: the reference on the same weights
-                    nat = dict(env, MAYA_NC_DENSE_EXL3="1")
-                    for tag, ids, ref in (("short", short, refx_s), ("long", long, refx_l)):
-                        eng = engine_logits(a.engine, gx, backend, ids, d / ("logits-%s-%s-x-%s.bin" % (backend, label, tag)),
-                                            gpu_args, nat)
-                        n_nat, n_dec = dense_note()
-                        diff = float(np.max(np.abs(eng - ref)))
-                        same = int(eng.argmax()) == int(ref.argmax())
-                        print("%s exl3 dense native %s (%d tokens): argmax ref=%d engine=%d maxdiff=%.3e (%d native, "
-                              "%d decoded)" % (name, tag, len(ids), ref.argmax(), eng.argmax(), diff, n_nat, n_dec))
-                        tol = 2e-3 if backend == "cpu" else 3e-2
-                        good = good and same and diff < tol * max(1.0, scale)
-                        if backend == "sycl":      # (no EXL3 dense kernels there: the loader decodes every matrix)
+                    for ms in dense_sets:
+                        V, dn = ms["verdict"], "%s %s" % (name, ms["label"])
+                        info = "" if V else " (info)"
+                        gq8_d, gx_d, dscale = ms["gq8"], ms["gx"], max(1.0, ms["scale"])
+                        fn = lambda what: d / ("logits-%s-%s-%s%s.bin" % (backend, label, ms["key"], what))
+                        gpu = backend in ("cuda", "hip")
+                        # what a path may differ by from the reference on the same weights, times the logit scale: the CPU is F32;
+                        # a GPU's decode kernels (T <= 8) rotate the input in FP16 and the pack's Q8_0 float matrices (decay, beta,
+                        # the indexer's) take 8-bit activations there; its prompt batches multiply BF16 rows by BF16 activations
+                        tol_dec = 2e-3 if not gpu else 1.5e-2
+                        tol_rows = 2e-3 if not gpu else 3e-2
+                        if gpu:
+                            # (information, no verdict: what a GPU's Q8_0 dense path does to the long prompt, whole - BF16
+                            #  activations - and 8 rows a step - 8-bit activations)
+                            for what, extra in (("whole", []), ("8 rows a step", ["--prefill-chunk", "8"])):
+                                eng = engine_logits(a.engine, gq8_d, backend, long, fn("q8-info"),
+                                                    (gpu_args or ["--gpus", "0"]) + extra, env)
+                                print("%s q8_0 dense long, %s (info): maxdiff=%.3e" %
+                                      (dn, what, float(np.max(np.abs(eng - ms["ref_l"])))))
+                        # --dense exl3, every family native: the reference on the same weights
+                        nat = dict(env, MAYA_NC_DENSE_EXL3="1")
+                        for tag, ids, ref, tol in (("short", short, ms["refx_s"], tol_dec), ("long", long, ms["refx_l"], tol_rows)):
+                            eng = engine_logits(a.engine, gx_d, backend, ids, fn("x-" + tag), gpu_args, nat)
+                            n_nat, n_dec = dense_note()
+                            diff = float(np.max(np.abs(eng - ref)))
+                            same = int(eng.argmax()) == int(ref.argmax())
+                            print("%s exl3 dense native %s (%d tokens)%s: argmax ref=%d engine=%d maxdiff=%.3e (tol %.1e; %d native, "
+                                  "%d decoded)" % (dn, tag, len(ids), info, ref.argmax(), eng.argmax(), diff, tol * dscale, n_nat,
+                                                   n_dec))
+                            if V:
+                                good = good and same and diff < tol * dscale
+                            if backend == "sycl":      # (no EXL3 dense kernels there: the loader decodes every matrix)
+                                good = good and n_nat == 0 and n_dec > 16
+                            else:
+                                good = good and n_nat > 16 and n_dec == 0
+                            if gpu:
+                                # the backend's own line: every family, on the devices that run dense tensors
+                                line = dense_gpu_note()
+                                print("%s exl3 dense native %s: %s" % (dn, tag, line or "NO 'dense EXL3 native' line"))
+                                good = good and all(f in line.split(";")[0] for f in
+                                                    ("head", "gdp", "sparse", "ffn", "latent", "shexp"))
+                        if gpu:
+                            # the decode kernels on the long prompt: fed in steps of 8 / 5 / 1 rows (a row's result does not
+                            # depend on the rows beside it: the three agree), without the input split, and as one batch 8 rows a
+                            # launch in place of the matrix's BF16 rows (a batch the backend takes that way when a workspace has
+                            # no room for them: the routed norm must then write F32 rows - 2.708 here when it did not)
+                            for what, extra, xenv in (("8 rows a step", ["--prefill-chunk", "8"], {}),
+                                                      ("5 rows a step", ["--prefill-chunk", "5"], {}),
+                                                      ("1 row a step", ["--prefill-chunk", "1"], {}),
+                                                      ("8 rows a step, no split", ["--prefill-chunk", "8"],
+                                                       {"MAYA_NC_DENSE_EXL3_SPLIT": "0"}),
+                                                      ("one batch, 8 rows a launch", [], {"MAYA_NC_DENSE_EXL3_ROWS_MIN": "64"}),
+                                                      ("one batch, 8 rows a launch, no split", [],
+                                                       {"MAYA_NC_DENSE_EXL3_ROWS_MIN": "64", "MAYA_NC_DENSE_EXL3_SPLIT": "0"})):
+                                eng = engine_logits(a.engine, gx_d, backend, long, fn("x-alt"),
+                                                    (gpu_args or ["--gpus", "0"]) + extra, dict(nat, **xenv))
+                                diff = float(np.max(np.abs(eng - ms["refx_l"])))
+                                print("%s exl3 dense native long, %s%s: argmax ref=%d engine=%d maxdiff=%.3e (tol %.1e)" %
+                                      (dn, what, info, ms["refx_l"].argmax(), eng.argmax(), diff, tol_dec * dscale))
+                                if V:
+                                    good = good and int(eng.argmax()) == int(ms["refx_l"].argmax()) and diff < tol_dec * dscale
+                        # the default: decoded to Q8_0 at load - the q8_0 pack's matrices up to a last bit of the decode
+                        # (the CPU: 1.4e-3).  On a GPU both runs go through the Q8_0 kernels, and rounding the
+                        # activations does not keep a small difference small: with a last-bit difference of that size
+                        # the reference rounded as the kernels round gives 0.055 .. 0.11 between the two runs with
+                        # 8-bit activations (T <= 8; the path's own error is 0.05 .. 0.15) and 0.016 .. 0.023 with BF16
+                        # ones (a prompt batch) at a logit scale of 2.5 .. 2.9 - the bound is that path's error, no less
+                        for tag, ids, tol_q8 in (("short", short, 5e-3 if not gpu else 6e-2),
+                                                 ("long", long, 5e-3 if not gpu else 3e-2)):
+                            eq8 = engine_logits(a.engine, gq8_d, backend, ids, fn("q8-" + tag), gpu_args, env)
+                            eng = engine_logits(a.engine, gx_d, backend, ids, fn("xq-" + tag), gpu_args, env)
+                            n_nat, n_dec = dense_note()
+                            diff = float(np.max(np.abs(eng - eq8)))
+                            print("%s exl3 dense decoded %s%s: maxdiff to the q8_0 pack %.3e (tol %.1e; %d native, %d decoded)" %
+                                  (dn, tag, info, diff, tol_q8 * dscale, n_nat, n_dec))
+                            if V:
+                                good = good and diff < tol_q8 * dscale
                             good = good and n_nat == 0 and n_dec > 16
-                        else:
-                            good = good and n_nat > 16 and n_dec == 0
-                        if backend in ("cuda", "hip"):
-                            # the backend's own line: every family, on the devices that run dense tensors
-                            line = dense_gpu_note()
-                            print("%s exl3 dense native %s: %s" % (name, tag, line or "NO 'dense EXL3 native' line"))
-                            good = good and all(f in line.split(";")[0] for f in
-                                                ("head", "gdp", "sparse", "ffn", "latent", "shexp"))
-                    if backend in ("cuda", "hip"):
-                        # the dense kernels' other paths on the same weights: no input split, and the prompt through
-                        # the decode kernels 8 rows at a time in place of the matrix's BF16 rows
-                        for what, extra in (("no split", {"MAYA_NC_DENSE_EXL3_SPLIT": "0"}),
-                                            ("prompt 8 rows at a time", {"MAYA_NC_DENSE_EXL3_ROWS_MIN": "64"})):
-                            eng = engine_logits(a.engine, gx, backend, long, d / ("logits-%s-%s-x-alt.bin" % (backend, label)),
-                                                gpu_args, dict(nat, **extra))
-                            diff = float(np.max(np.abs(eng - refx_l)))
-                            print("%s exl3 dense native long, %s: argmax ref=%d engine=%d maxdiff=%.3e" %
-                                  (name, what, refx_l.argmax(), eng.argmax(), diff))
-                            good = good and int(eng.argmax()) == int(refx_l.argmax()) and diff < 3e-2 * max(1.0, scale)
-                    # the default: decoded to Q8_0 at load - the q8_0 pack's matrices (up to a last bit of the decode)
-                    for tag, ids in (("short", short), ("long", long)):
-                        eq8 = engine_logits(a.engine, gq8, backend, ids, d / ("logits-%s-%s-q8-%s.bin" % (backend, label, tag)),
-                                            gpu_args, env)
-                        eng = engine_logits(a.engine, gx, backend, ids, d / ("logits-%s-%s-xq-%s.bin" % (backend, label, tag)),
-                                            gpu_args, env)
-                        n_nat, n_dec = dense_note()
-                        diff = float(np.max(np.abs(eng - eq8)))
-                        print("%s exl3 dense decoded %s: maxdiff to the q8_0 pack %.3e (%d native, %d decoded)" %
-                              (name, tag, diff, n_nat, n_dec))
-                        good = good and diff < 1e-2 * max(1.0, scale) and n_nat == 0 and n_dec > 16
-                        good = good and dense_gpu_note() == ""
-                    # one family at a time, the rest decoded: the reference on that mix
-                    for fam in DENSE_FAMILIES:
-                        if fam not in ref_fam:
-                            ref_fam[fam] = R.NemoChonk(d / ("refx-" + fam)).forward(long).astype(np.float32)[:, -1]
-                        refm = ref_fam[fam]
-                        eng = engine_logits(a.engine, gx, backend, long, d / ("logits-%s-%s-x-%s.bin" % (backend, label, fam)),
-                                            gpu_args, dict(env, MAYA_NC_DENSE_EXL3=fam))
-                        n_nat, n_dec = dense_note()
-                        diff = float(np.max(np.abs(eng - refm)))
-                        print("%s exl3 dense native %s: argmax ref=%d engine=%d maxdiff=%.3e (%d native, %d decoded)" %
-                              (name, fam, refm.argmax(), eng.argmax(), diff, n_nat, n_dec))
-                        tol = 1e-2 if backend == "cpu" else 3e-2
-                        good = good and int(eng.argmax()) == int(refm.argmax()) and diff < tol * max(1.0, scale)
-                        good = good and n_dec > 0 and (n_nat > 0 or backend == "sycl")
-                    genx = engine_generate(a.engine, gx, backend, long, 12, gpu_args, nat)
-                    print("%s exl3 dense native greedy: %s" % (name, genx))
-                    if backend == "cpu":
-                        cpu_genx = genx
-                    elif cpu_genx is not None:
-                        same_n = next((i for i, (x, y) in enumerate(zip(genx, cpu_genx)) if x != y),
-                                      min(len(genx), len(cpu_genx)))
-                        print("%s exl3 dense native greedy: %d of %d tokens as the cpu's" % (name, same_n, len(cpu_genx)))
-                        good = good and same_n >= 1
-                    good = good and len(genx) >= 12
+                            good = good and dense_gpu_note() == ""
+                        # one family at a time, the rest decoded: the reference on that mix
+                        for fam in DENSE_FAMILIES:
+                            if fam not in ms["ref_fam"]:
+                                ms["ref_fam"][fam] = R.NemoChonk(ms["dir"] / ("refx-" + fam)).forward(long).astype(np.float32)[:, -1]
+                            refm = ms["ref_fam"][fam]
+                            eng = engine_logits(a.engine, gx_d, backend, long, fn("x-" + fam), gpu_args,
+                                                dict(env, MAYA_NC_DENSE_EXL3=fam))
+                            n_nat, n_dec = dense_note()
+                            diff = float(np.max(np.abs(eng - refm)))
+                            tol = 1e-2 if not gpu else 3e-2
+                            print("%s exl3 dense native %s%s: argmax ref=%d engine=%d maxdiff=%.3e (tol %.1e; %d native, %d decoded)" %
+                                  (dn, fam, info, refm.argmax(), eng.argmax(), diff, tol * dscale, n_nat, n_dec))
+                            if V:
+                                good = good and int(eng.argmax()) == int(refm.argmax()) and diff < tol * dscale
+                            good = good and n_dec > 0 and (n_nat > 0 or backend == "sycl")
+                        genx = engine_generate(a.engine, gx_d, backend, long, 12, gpu_args, nat)
+                        print("%s exl3 dense native greedy: %s" % (dn, genx))
+                        if backend == "cpu":
+                            ms["cpu_genx"] = genx
+                        elif ms["cpu_genx"] is not None:
+                            same_n = next((i for i, (x, y) in enumerate(zip(genx, ms["cpu_genx"])) if x != y),
+                                          min(len(genx), len(ms["cpu_genx"])))
+                            print("%s exl3 dense native greedy: %d of %d tokens as the cpu's" % (dn, same_n, len(ms["cpu_genx"])))
+                            if V:
+                                good = good and same_n >= 1
+                        good = good and len(genx) >= 12
                     dgood, good, in_dense = good, good_pre, False
                     gen = engine_generate(a.engine, g32, backend, long, 12, gpu_args, env)
                     print("%s greedy: %s" % (name, gen))
