@@ -20743,6 +20743,34 @@ class cuda_backend final : public backend {
                 const long long v = std::strtoll(ie, &end, 10);
                 if (end != ie && v > 0) { idx_res_req = std::min<int64_t>((int64_t) v, (int64_t) n_ctx_); }
             }
+            // MAYA_NC_KV_RING_GROW=MIN,MAX: the VRAM ring (K/V, and the indexer keys' with MAYA_NC_KV_IDX_RESIDENT)
+            // starts at MIN positions and grows with the sequence up to MAX (kv_ring_fit).  The plan counts the
+            // ring at MIN; the experts that the growth room holds until then can be demoted (kv_ring_demote)
+            if (const char * ge = std::getenv("MAYA_NC_KV_RING_GROW"); ge && *ge) {
+                char * e1 = nullptr;
+                const long long a = std::strtoll(ge, &e1, 10);
+                long long b = 0;
+                if (e1 != ge && *e1 == ',') {
+                    char * e2 = nullptr;
+                    b = std::strtoll(e1 + 1, &e2, 10);
+                    if (e2 == e1 + 1) { b = 0; }
+                }
+                const long long bmax = std::min<long long>(b, (long long) n_ctx_);
+                if (a < 256 || bmax <= a) {
+                    std::fprintf(stderr, "nemochonk: MAYA_NC_KV_RING_GROW=%s ignored: it needs MIN,MAX positions with "
+                                         "256 <= MIN < MAX (MAX up to the context, %lld)\n", ge, (long long) n_ctx_);
+                } else if (n_seq_max_ > 1) {
+                    std::fprintf(stderr, "nemochonk: MAYA_NC_KV_RING_GROW ignored: one sequence only (--parallel 1); "
+                                         "the ring is sized for the one live sequence\n");
+                } else if (kv_stream_req == 0) {
+                    std::fprintf(stderr, "nemochonk: MAYA_NC_KV_RING_GROW ignored: it needs --kv-streaming on\n");
+                } else {
+                    ring_grow_min_  = (int64_t) a;
+                    ring_grow_max_  = (int64_t) bmax;
+                    kv_resident_req = ring_grow_min_;
+                    if (idx_res_req > 0) { idx_res_req = ring_grow_min_; }
+                }
+            }
             const uint64_t kpi_global_bytes =
                 ((token_embd_on_host_ || token_embd_mapped_d_ != nullptr) && m.token_embd &&
                  global_bytes >= m.token_embd->nbytes)
@@ -20851,6 +20879,19 @@ class cuda_backend final : public backend {
             if (idx_res_req > 0 && idx_res_ == 0) {
                 std::fprintf(stderr, "nemochonk: MAYA_NC_KV_IDX_RESIDENT=%lld not used: it needs the indexer keys in RAM "
                                      "(kv streaming with MAYA_NC_KV_IDX_HOST=1)\n", (long long) idx_res_req);
+            }
+            if (ring_grow_max_ > 0) {
+                if (!kv_stream_on_ || kv_res_ != ring_grow_min_) {
+                    std::fprintf(stderr, "nemochonk: MAYA_NC_KV_RING_GROW not used: kv streaming did not come up with "
+                                         "a ring of %lld positions\n", (long long) ring_grow_min_);
+                    ring_grow_min_ = ring_grow_max_ = 0;
+                } else {
+                    ring_kv_per_dev_ = n_kv_layers;
+                    std::fprintf(stderr, "nemochonk: kv ring grows %lld -> %lld positions with the sequence (%.2f GiB more "
+                                         "a card at the most)\n", (long long) ring_grow_min_, (long long) ring_grow_max_,
+                                 (double) ((ring_state_bytes(ring_grow_max_) - ring_state_bytes(ring_grow_min_)) *
+                                           n_kv_layers) / (double) (1ull << 30));
+                }
             }
         }
         int pre_hip_batch_max = kBatchMax;
@@ -22743,6 +22784,7 @@ class cuda_backend final : public backend {
             std::vector<uint64_t> tpmx_lead_rem;
             uint64_t tpmx_helper_rem = 0, tpmx_ram_rem = 0;
             uint64_t tpmx_up_stride = 0, tpmx_dn_stride = 0;   // the largest expert of any block (the NVMe ring's slot)
+            std::vector<double> ring_ev_frac;   // MAYA_NC_KV_RING_GROW: the share of a card's experts in demotable slabs
             if (tp_mixed_) {
                 tpmx_dev_slots_.assign(devs_.size(), 0);
                 tpmx_lead_rem.assign((size_t) tp_n_, 0);
@@ -22771,6 +22813,21 @@ class cuda_backend final : public backend {
                 const uint64_t h_bud = devs_[(size_t) helper_di_].budget;
                 tpmx_helper_rem = h_bud > tpmx_mc.helper_ws_margin ? h_bud - tpmx_mc.helper_ws_margin : 0ull;
                 tpmx_plan = plan_tp_mixed(tpmx_lead_rem, tpmx_helper_rem, tpmx_mc, tpmx_opt);
+                if (ring_grow_max_ > 0) {
+                    // The growth room (the ring at MAX less the ring at MIN, on every card) went to experts.  The
+                    // coldest of them, that share of every block on the card, sit in a slab of their own each, which
+                    // a grow can free whole (kv_ring_demote)
+                    const uint64_t g = (ring_state_bytes(ring_grow_max_) - ring_state_bytes(ring_grow_min_)) *
+                                       ring_kv_per_dev_;
+                    ring_ev_frac.assign((size_t) tp_n_, 0.0);
+                    for (int d = 0; d < tp_n_; ++d) {
+                        uint64_t exp_b = (uint64_t) tpmx_plan.mtp_lead_exp[(size_t) d] * tpmx_mc.mtp_pair_bytes;
+                        for (uint32_t il = 0; il < n_layer_; ++il) {
+                            exp_b += (uint64_t) tpmx_plan.lead_exp[(size_t) d][il] * tpmx_mc.layer_pair_bytes[il];
+                        }
+                        ring_ev_frac[(size_t) d] = exp_b > 0 ? std::min(1.0, (double) g / (double) exp_b) : 0.0;
+                    }
+                }
 
                 // the host RAM left for the RAM tier, as the pipeline layout counts it
                 std::vector<uma_dev_plan> uma_plans(devs_.size());
@@ -22879,25 +22936,52 @@ class cuda_backend final : public backend {
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     const size_t ub = (size_t) n_card[(size_t) di] * l.up_stride;
                     const size_t db = (size_t) n_card[(size_t) di] * l.dn_stride;
+                    // MAYA_NC_KV_RING_GROW: the card's coldest n_ev of the block go to a slab of their own (the
+                    // ring's growth room), the rest as before
+                    const uint32_t n_ev = (size_t) di < ring_ev_frac.size()
+                                              ? std::min<uint32_t>(n_card[(size_t) di],
+                                                                   (uint32_t) std::ceil(ring_ev_frac[(size_t) di] *
+                                                                                        (double) n_card[(size_t) di]))
+                                              : 0u;
+                    const uint32_t n_fix = n_card[(size_t) di] - n_ev;
                     uint8_t * up_vram_d = nullptr;
                     uint8_t * dn_vram_d = nullptr;
-                    NCCK(cudaMalloc(&up_vram_d, ub));
-                    NCCK(cudaMalloc(&dn_vram_d, db));
+                    if (n_fix > 0) {
+                        NCCK(cudaMalloc(&up_vram_d, (size_t) n_fix * l.up_stride));
+                        NCCK(cudaMalloc(&dn_vram_d, (size_t) n_fix * l.dn_stride));
+                    }
+                    RingEvSlab ev;
+                    if (n_ev > 0) {
+                        ev.blk    = il;
+                        ev.di     = di;
+                        ev.up_off = ((size_t) n_ev * l.up_stride + 255u) & ~(size_t) 255u;
+                        ev.bytes  = ev.up_off + (size_t) n_ev * l.dn_stride;
+                        ev.slot_eid.assign(n_ev, -1);
+                        NCCK(cudaMalloc(&ev.buf, ev.bytes));
+                    }
                     uint32_t j = 0;
                     for (uint32_t r = 0; r < n_on_cards && j < n_card[(size_t) di]; ++r) {
                         const uint32_t e = order[r];
                         if (owner[e] != (int8_t) di) { continue; }
-                        load_h2d(up_vram_d + (size_t) j * l.up_stride, l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
-                        load_h2d(dn_vram_d + (size_t) j * l.dn_stride, l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
-                        lc.up_ptrs_h[e] = up_vram_d + (size_t) j * l.up_stride;
-                        lc.dn_ptrs_h[e] = dn_vram_d + (size_t) j * l.dn_stride;
+                        uint8_t * up_at = j < n_fix ? up_vram_d + (size_t) j * l.up_stride
+                                                    : ev.buf + (size_t) (j - n_fix) * l.up_stride;
+                        uint8_t * dn_at = j < n_fix ? dn_vram_d + (size_t) j * l.dn_stride
+                                                    : ev.buf + ev.up_off + (size_t) (j - n_fix) * l.dn_stride;
+                        if (j >= n_fix) { ev.slot_eid[j - n_fix] = (int32_t) e; }
+                        load_h2d(up_at, l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+                        load_h2d(dn_at, l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+                        lc.up_ptrs_h[e] = up_at;
+                        lc.dn_ptrs_h[e] = dn_at;
                         l.exp_tier[e]   = 0;
                         l.exp_loc[e]    = 0;
                         l.exp_lead[e]   = (int8_t) di;
                         ++j;
                     }
-                    allocs_.emplace_back(di, up_vram_d);
-                    allocs_.emplace_back(di, dn_vram_d);
+                    if (n_fix > 0) {
+                        allocs_.emplace_back(di, up_vram_d);
+                        allocs_.emplace_back(di, dn_vram_d);
+                    }
+                    if (n_ev > 0) { ring_ev_.push_back(std::move(ev)); }
                     uploaded_vram += ub + db;
                     if (t.is_mtp) { devs_[(size_t) di].vram_drafter += ub + db; }
                     else          { devs_[(size_t) di].vram_pool += ub + db; }
@@ -26895,6 +26979,13 @@ class cuda_backend final : public backend {
         for (auto & s : seqs_) {
             if (s) { free_seq(*s); }
         }
+        for (RingEvSlab & s : ring_ev_) {   // (MAYA_NC_KV_RING_GROW: the demotable slabs still on the cards)
+            if (s.buf) {
+                cudaSetDevice(devs_[(size_t) s.di].runtime);
+                cudaFree(s.buf);
+                s.buf = nullptr;
+            }
+        }
         for (DevCtx & d : devs_) {
             cudaSetDevice(d.runtime);
             for (int i = 0; i < 2; ++i) {
@@ -27421,6 +27512,7 @@ class cuda_backend final : public backend {
         if (opt.verify_window && (in.n < 2 || in.n > kVerifyWindow)) {
             throw error("append: invalid verify_window size");
         }
+        kv_ring_fit(len0, len0 + in.n);   // (MAYA_NC_KV_RING_GROW: the ring sized to the sequence, between steps)
         st.vw_active = false;
         append_result r;
         int64_t step = opt.chunk > 0 ? opt.chunk
@@ -28177,6 +28269,25 @@ class cuda_backend final : public backend {
     int64_t kv_res_ = 0;
     bool kv_idx_host_ = false;
     int64_t idx_res_ = 0;  // MAYA_NC_KV_IDX_RESIDENT (with kv_idx_host_): the indexer keys' VRAM ring rows, 0 = none
+    // MAYA_NC_KV_RING_GROW=MIN,MAX: kv_res_ (and idx_res_ with the indexer ring) moves between MIN and MAX (kv_ring_fit)
+    int64_t  ring_grow_min_ = 0, ring_grow_max_ = 0;   // 0: off
+    int64_t  ring_grow_cap_ = 0;     // the most a grow reached when it could not reach what it wanted (0: MAX)
+    uint64_t ring_kv_per_dev_ = 0;   // the KV states of a sequence on one card (tensor-parallel: every sparse block's)
+    uint64_t ring_demoted_ = 0;      // experts demoted for the ring, now
+    // The coldest experts of a block on a card, in one allocation of their own: a grow frees it whole, its experts
+    // demoted; a shrink allocates it again and promotes them back.  slot_eid: the expert in a slot, -1 none
+    struct RingEvSlab {
+        uint32_t blk = 0;      // the block (n_layer_: the MTP block)
+        int      di = 0;       // the card
+        uint8_t * buf = nullptr;   // up slots, then (from up_off) down slots; null: freed, its experts demoted
+        size_t   up_off = 0, bytes = 0;
+        std::vector<int32_t> slot_eid;
+    };
+    std::vector<RingEvSlab> ring_ev_;
+    // one KV state's VRAM ring of R positions: K, V and, with the indexer ring, the indexer keys
+    uint64_t ring_state_bytes(int64_t R) const {
+        return kv_buf_bytes_for(R, D_) + kv_buf_bytes_for(R, Vd_) + (idx_res_ > 0 ? idx_buf_bytes_for(R) : 0ull);
+    }
     uint64_t kv_ram_planned_bytes_ = 0;
     bool     kv_ram_in_helper_margin_ = false;  // (the helper's pool already gave that RAM up: not the RAM tier too)
     std::string kv_str_;
@@ -29602,6 +29713,434 @@ class cuda_backend final : public backend {
         }
     }
 
+    // ---- MAYA_NC_KV_RING_GROW: the VRAM ring sized to the sequence --------------------------------------------------
+    // The ring is only where the kernels read the last kv_res_ rows from (every row is in pinned RAM too), so its size
+    // changes no arithmetic.  A resize runs between steps on the worker thread: every queue empty, the rings freed,
+    // allocated at the new size and filled from RAM (row r at slot r % R, the last min(n, R) rows of each state).
+    // The room of a grow comes from free VRAM first, then from the demotable slabs of the tensor-parallel leads +
+    // helper layout (kv_ring_demote); a shrink promotes their experts back.
+    std::vector<LayerGpu> & tpmx_block(uint32_t b) { return b == n_layer_ ? mtp_tp_ : layers_tp_[b]; }
+
+    // the ring for a sequence of n positions: MIN doubled until n and a margin fit, at most MAX
+    int64_t kv_ring_size_for(int64_t n) const {
+        const int64_t need = n + std::max<int64_t>(1024, n / 16);
+        int64_t r = ring_grow_min_;
+        while (r < need && r < ring_grow_max_) { r *= 2; }
+        return std::min(r, ring_grow_max_);
+    }
+
+    // Before an append takes the sequence from len0 to n_after positions: a grow when it outgrows the ring; back to
+    // the size for it when a request starts below MIN (a new conversation, one cut back)
+    void kv_ring_fit(int64_t len0, int64_t n_after) {
+        if (ring_grow_max_ <= 0) { return; }
+        int64_t want = kv_ring_size_for(n_after);
+        if (want > kv_res_) {
+            if (ring_grow_cap_ > 0) { want = std::min(want, ring_grow_cap_); }
+            if (want > kv_res_) { kv_ring_resize(want); }
+        } else if (want < kv_res_ && len0 < ring_grow_min_) {
+            kv_ring_resize(want);
+        }
+    }
+
+    // a block whose experts can leave the cards: the helper reads any of them where the file is mapped, or the block
+    // has an NVMe tier (the first card's ring) - where the swap of the pipeline layout and the load put them
+    bool ring_blk_demotable(uint32_t b) {
+        const LayerGpu & l = tpmx_block(b)[0];
+        return (l.helper_up_direct && l.helper_dn_direct) || (l.has_ssd && devs_[0].ssd_ring_slots > 0);
+    }
+
+    // the experts the freeing of slab s demotes: as many as it holds, the card's coldest of the block
+    std::vector<uint32_t> ring_slab_coldest(const RingEvSlab & s) {
+        const LayerGpu & l = tpmx_block(s.blk)[0];
+        std::vector<uint32_t> es;
+        for (uint32_t e = 0; e < n_exp_; ++e) {
+            if (l.exp_loc[e] == 0 && l.exp_lead[e] == (int8_t) s.di) { es.push_back(e); }
+        }
+        std::stable_sort(es.begin(), es.end(), [&](uint32_t a, uint32_t b) { return l.exp_score[a] < l.exp_score[b]; });
+        size_t n_used = 0;
+        for (int32_t e : s.slot_eid) { if (e >= 0) { ++n_used; } }
+        if (es.size() > n_used) { es.resize(n_used); }
+        return es;
+    }
+
+    // every card's and the helper's pointer tables of block b, from their host copies
+    void ring_upload_tables(uint32_t b) {
+        std::vector<LayerGpu> & lv = tpmx_block(b);
+        const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+        for (int di = 0; di < tp_n_ && di < (int) lv.size(); ++di) {
+            LayerGpu & lc = lv[(size_t) di];
+            if (!lc.up_table_d || !lc.dn_table_d) { continue; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaMemcpy(const_cast<const uint8_t **>(lc.up_table_d), lc.up_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+            NCCK(cudaMemcpy(const_cast<const uint8_t **>(lc.dn_table_d), lc.dn_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
+        }
+        LayerGpu & l = lv[0];
+        if (helper_di_ >= 0 && l.helper_up_table_d && l.helper_dn_table_d) {
+            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+            NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_up_table_d), l.helper_up_ptrs_h.data(), tbytes,
+                            cudaMemcpyHostToDevice));
+            NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_dn_table_d), l.helper_dn_ptrs_h.data(), tbytes,
+                            cudaMemcpyHostToDevice));
+        }
+        cudaSetDevice(devs_[0].runtime);
+    }
+
+    // Expert e of block lv leaves its card (the card's tables already name it no more): to the helper, which reads
+    // it where the file is mapped, as the pipeline layout's swap moves a cold expert; else to the NVMe tier, which
+    // stages it in the first card's ring when a block picks it - the card 0 table's, or the helper's when the
+    // overflow is the helper's.  The counts the grouped launches size their grids with grow by one.
+    void ring_demote_one(std::vector<LayerGpu> & lv, int di, uint32_t e) {
+        LayerGpu & l = lv[0];
+        l.exp_lead[e] = (int8_t) -1;
+        if (l.n_lead_exp > 0) { --l.n_lead_exp; }   // (the primary's: every card's together)
+        if (di > 0 && lv[(size_t) di].n_lead_exp > 0) { --lv[(size_t) di].n_lead_exp; }
+        if (l.helper_up_direct && l.helper_dn_direct) {
+            l.exp_loc[e]          = 1;
+            l.exp_tier[e]         = 0;
+            l.helper_up_ptrs_h[e] = l.helper_up_direct + (size_t) e * l.up_stride;
+            l.helper_dn_ptrs_h[e] = l.helper_dn_direct + (size_t) e * l.dn_stride;
+            ++l.n_helper_exp;
+            if (l.n_helper_tbl > 0) { ++l.n_helper_tbl; }
+        } else {
+            l.exp_loc[e]  = 2;
+            l.exp_tier[e] = 2;
+            l.ssd_slot[e] = -1;
+            if (l.ovf_helper) {
+                l.helper_up_ptrs_h[e] = nullptr;
+                l.helper_dn_ptrs_h[e] = nullptr;
+                ++l.n_helper_tbl;
+            } else {
+                l.up_ptrs_h[e] = nullptr;
+                l.dn_ptrs_h[e] = nullptr;
+                ++l.n_lead_tbl;
+                l.has_lead_experts = true;
+            }
+        }
+    }
+
+    // ... and back: off the helper or out of the NVMe tier (its ring slot given up), onto card di at up / dn
+    void ring_promote_one(std::vector<LayerGpu> & lv, int di, uint32_t e, uint8_t * up, uint8_t * dn) {
+        LayerGpu & l = lv[0];
+        if (l.exp_loc[e] == 1) {
+            l.helper_up_ptrs_h[e] = nullptr;
+            l.helper_dn_ptrs_h[e] = nullptr;
+            if (l.n_helper_exp > 0) { --l.n_helper_exp; }
+            if (l.n_helper_tbl > 0) { --l.n_helper_tbl; }
+        } else {
+            const int32_t sl = l.ssd_slot[e];
+            if (sl >= 0) {
+                devs_[0].ssd_slot_owner[(size_t) sl] = -1;
+                l.ssd_slot[e] = -1;
+            }
+            if (l.ovf_helper) {
+                l.helper_up_ptrs_h[e] = nullptr;
+                l.helper_dn_ptrs_h[e] = nullptr;
+                if (l.n_helper_tbl > 0) { --l.n_helper_tbl; }
+            } else {
+                l.up_ptrs_h[e] = nullptr;
+                l.dn_ptrs_h[e] = nullptr;
+                if (l.n_lead_tbl > 0) { --l.n_lead_tbl; }
+            }
+        }
+        cudaSetDevice(devs_[(size_t) di].runtime);
+        map_h2d(up, l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+        map_h2d(dn, l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+        LayerGpu & lc = lv[(size_t) di];
+        lc.up_ptrs_h[e] = up;
+        lc.dn_ptrs_h[e] = dn;
+        l.exp_loc[e]    = 0;
+        l.exp_tier[e]   = 0;
+        l.exp_lead[e]   = (int8_t) di;
+        ++l.n_lead_exp;
+        if (di > 0) { ++lv[(size_t) di].n_lead_exp; }
+    }
+
+    // Free slab s: the card's coldest experts of the block are the ones that leave.  A hot one in the slab first
+    // takes the place of a cold one outside it (its bytes copied there on the card), so the slab holds only cold
+    // ones; then they are demoted and the slab freed.  Returns its bytes.
+    uint64_t ring_free_slab(RingEvSlab & s, uint32_t & n_dem) {
+        std::vector<LayerGpu> & lv = tpmx_block(s.blk);
+        LayerGpu & l  = lv[0];
+        LayerGpu & lc = lv[(size_t) s.di];
+        const std::vector<uint32_t> cold = ring_slab_coldest(s);
+        std::vector<uint8_t> is_cold(n_exp_, 0), in_slab(n_exp_, 0);
+        for (uint32_t e : cold) { is_cold[e] = 1; }
+        for (int32_t e : s.slot_eid) { if (e >= 0) { in_slab[(size_t) e] = 1; } }
+        std::vector<uint32_t> cold_out;
+        for (uint32_t e : cold) { if (!in_slab[e]) { cold_out.push_back(e); } }
+        DevCtx & d = devs_[(size_t) s.di];
+        cudaSetDevice(d.runtime);
+        size_t k = 0;
+        for (size_t j = 0; j < s.slot_eid.size() && k < cold_out.size(); ++j) {
+            const int32_t h = s.slot_eid[j];
+            if (h < 0 || is_cold[(size_t) h]) { continue; }
+            const uint32_t c = cold_out[k++];
+            NCCK(cudaMemcpyAsync(const_cast<uint8_t *>(lc.up_ptrs_h[c]), lc.up_ptrs_h[(size_t) h], l.up_stride,
+                                 cudaMemcpyDeviceToDevice, d.stream));
+            NCCK(cudaMemcpyAsync(const_cast<uint8_t *>(lc.dn_ptrs_h[c]), lc.dn_ptrs_h[(size_t) h], l.dn_stride,
+                                 cudaMemcpyDeviceToDevice, d.stream));
+            lc.up_ptrs_h[(size_t) h] = lc.up_ptrs_h[c];
+            lc.dn_ptrs_h[(size_t) h] = lc.dn_ptrs_h[c];
+            s.slot_eid[j] = (int32_t) c;
+        }
+        NCCK(cudaStreamSynchronize(d.stream));
+        uint64_t n_used = 0;
+        for (int32_t e : s.slot_eid) {
+            if (e < 0) { continue; }
+            lc.up_ptrs_h[(size_t) e] = nullptr;
+            lc.dn_ptrs_h[(size_t) e] = nullptr;
+            ring_demote_one(lv, s.di, (uint32_t) e);
+            ++n_used;
+        }
+        NCCK(cudaFree(s.buf));
+        s.buf = nullptr;
+        n_dem += (uint32_t) n_used;
+        ring_demoted_ += n_used;
+        const uint64_t exp_b = n_used * (l.up_stride + l.dn_stride);
+        if ((size_t) s.di < tpmx_dev_slots_.size()) { tpmx_dev_slots_[(size_t) s.di] -= (int64_t) n_used; }
+        uint64_t & acct = l.is_mtp ? d.vram_drafter : d.vram_pool;
+        acct = acct > exp_b ? acct - exp_b : 0ull;
+        return s.bytes;
+    }
+
+    // the bytes the slabs on card di could give up
+    uint64_t ring_room(int di) {
+        uint64_t b = 0;
+        for (const RingEvSlab & s : ring_ev_) {
+            if (s.di == di && s.buf && ring_blk_demotable(s.blk)) { b += s.bytes; }
+        }
+        return b;
+    }
+
+    // Free at least need bytes on card di: the slabs whose freeing demotes the least used experts (their summed
+    // scores a byte) first.  Returns the bytes freed.
+    uint64_t kv_ring_demote(int di, uint64_t need, uint32_t & n_dem) {
+        std::vector<std::pair<double, size_t>> cands;
+        for (size_t i = 0; i < ring_ev_.size(); ++i) {
+            const RingEvSlab & s = ring_ev_[i];
+            if (s.di != di || !s.buf || !ring_blk_demotable(s.blk)) { continue; }
+            const LayerGpu & l = tpmx_block(s.blk)[0];
+            double c = 0.0;
+            for (uint32_t e : ring_slab_coldest(s)) { c += (double) l.exp_score[e]; }
+            cands.emplace_back(c / (double) std::max<size_t>(1, s.bytes), i);
+        }
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const std::pair<double, size_t> & a, const std::pair<double, size_t> & b) { return a.first < b.first; });
+        uint64_t freed = 0;
+        std::vector<uint32_t> dirty;
+        for (const auto & c : cands) {
+            if (freed >= need) { break; }
+            RingEvSlab & s = ring_ev_[c.second];
+            freed += ring_free_slab(s, n_dem);
+            if (std::find(dirty.begin(), dirty.end(), s.blk) == dirty.end()) { dirty.push_back(s.blk); }
+        }
+        for (uint32_t b : dirty) { ring_upload_tables(b); }
+        return freed;
+    }
+
+    // After a shrink: the freed slabs again, as long as the cards have the room, their experts promoted back
+    uint32_t kv_ring_promote(uint64_t reserve) {
+        uint32_t n_prom = 0;
+        std::vector<uint32_t> dirty;
+        for (RingEvSlab & s : ring_ev_) {
+            if (s.buf) { continue; }
+            DevCtx & d = devs_[(size_t) s.di];
+            cudaSetDevice(d.runtime);
+            size_t f = 0, t = 0;
+            if (cudaMemGetInfo(&f, &t) != cudaSuccess || (uint64_t) f < (uint64_t) s.bytes + reserve) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            uint8_t * buf = nullptr;
+            if (cudaMalloc(&buf, s.bytes) != cudaSuccess || !buf) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            std::vector<LayerGpu> & lv = tpmx_block(s.blk);
+            const LayerGpu & l = lv[0];
+            uint64_t n_used = 0;
+            for (size_t j = 0; j < s.slot_eid.size(); ++j) {
+                const int32_t e = s.slot_eid[j];
+                if (e < 0) { continue; }
+                ring_promote_one(lv, s.di, (uint32_t) e, buf + j * l.up_stride, buf + s.up_off + j * l.dn_stride);
+                ++n_used;
+            }
+            s.buf = buf;
+            n_prom += (uint32_t) n_used;
+            ring_demoted_ = ring_demoted_ > n_used ? ring_demoted_ - n_used : 0ull;
+            if ((size_t) s.di < tpmx_dev_slots_.size()) { tpmx_dev_slots_[(size_t) s.di] += (int64_t) n_used; }
+            (l.is_mtp ? d.vram_drafter : d.vram_pool) += n_used * (l.up_stride + l.dn_stride);
+            if (std::find(dirty.begin(), dirty.end(), s.blk) == dirty.end()) { dirty.push_back(s.blk); }
+        }
+        for (uint32_t b : dirty) { ring_upload_tables(b); }
+        return n_prom;
+    }
+
+    // the last min(n, R) rows of a state's RAM copy into its ring of R slots (row r at slot r % R)
+    static void ring_fill_from_host(uint8_t * ring, const uint8_t * host, int64_t n, int64_t R, size_t rb,
+                                    cudaStream_t st) {
+        if (n <= 0 || R <= 0 || !ring || !host) { return; }
+        const int64_t lo  = n > R ? n - R : 0;
+        const int64_t cnt = n - lo;
+        const int64_t s0  = lo % R;
+        const int64_t n1  = std::min<int64_t>(cnt, R - s0);
+        const int64_t n2  = cnt - n1;
+        NCCK(cudaMemcpyAsync(ring + (size_t) s0 * rb, host + (size_t) lo * rb, (size_t) n1 * rb,
+                             cudaMemcpyHostToDevice, st));
+        if (n2 > 0) {
+            NCCK(cudaMemcpyAsync(ring, host + (size_t) (lo + n1) * rb, (size_t) n2 * rb, cudaMemcpyHostToDevice, st));
+        }
+    }
+
+    void kv_ring_resize(int64_t want) {
+        const auto    t0    = std::chrono::steady_clock::now();
+        const int64_t old_r = kv_res_;
+        constexpr uint64_t kReserve = 256ull << 20;   // VRAM a card keeps free beside the ring
+        // every queue empty: the helper's, an open late NVMe check, every device
+        drain_mixed_helper_if_needed();
+        if (ssd_late_.active) { resolve_ssd_late(devs_[0]); }
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+        clear_tp_graphs();   // (a captured launch carries the ring's size and buffers)
+
+        // the live sequences' KV states (the MTP drafter's too: the same allocator), their row modes
+        struct St { SeqGpu::KvSt * kv; int mode; };
+        std::vector<St> sts;
+        for (int32_t id : live_) {
+            SeqGpu & s = *seqs_[(size_t) id];
+            for (auto & kv : s.kv) { sts.push_back({&kv, s.kv_mode}); }
+            if (mtp_) {
+                if (tp_) { for (auto & kv : s.mtp_kv_tp) { sts.push_back({&kv, s.kv_mode}); } }
+                else     { sts.push_back({&s.mtp_kv, s.kv_mode}); }
+            }
+        }
+        std::vector<uint64_t> n_st(devs_.size(), 0);
+        for (const St & x : sts) { ++n_st[(size_t) x.kv->di]; }
+        const uint64_t b_old = ring_state_bytes(old_r);
+        auto need_on = [&](size_t di, int64_t R) -> uint64_t {
+            const uint64_t b = ring_state_bytes(R);
+            return b > b_old ? n_st[di] * (b - b_old) : 0ull;
+        };
+
+        uint32_t n_dem = 0;
+        if (want > old_r) {
+            // the room: free VRAM beyond the reserve, then the demotable slabs.  A grow that does not fit them stops
+            // at the largest size that does, and no grow tries above that until a shrink
+            std::vector<uint64_t> avail(devs_.size(), 0), room(devs_.size(), 0);
+            for (size_t di = 0; di < devs_.size(); ++di) {
+                if (n_st[di] == 0) { continue; }
+                cudaSetDevice(devs_[di].runtime);
+                size_t f = 0, t = 0;
+                if (cudaMemGetInfo(&f, &t) != cudaSuccess) { (void) cudaGetLastError(); f = 0; }
+                avail[di] = (uint64_t) f > kReserve ? (uint64_t) f - kReserve : 0ull;
+                room[di]  = (tp_mixed_ && (int) di < tp_n_) ? ring_room((int) di) : 0ull;
+            }
+            auto fits = [&](int64_t R) {
+                for (size_t di = 0; di < devs_.size(); ++di) {
+                    if (n_st[di] > 0 && need_on(di, R) > avail[di] + room[di]) { return false; }
+                }
+                return true;
+            };
+            int64_t r = want;
+            while (r > old_r && !fits(r)) { r = (r / 2 > old_r) ? r / 2 : old_r; }
+            if (r < want) { ring_grow_cap_ = std::max(r, old_r); }
+            if (r <= old_r) {
+                std::fprintf(stderr, "maya-nemochonk: kv ring: stays at %lld positions (%lld wanted): the cards have "
+                                     "no room for it\n", (long long) old_r, (long long) want);
+                cudaSetDevice(devs_[0].runtime);
+                return;
+            }
+            want = r;
+            for (size_t di = 0; di < devs_.size(); ++di) {
+                const uint64_t need = need_on(di, want);
+                if (n_st[di] > 0 && need > avail[di]) { kv_ring_demote((int) di, need - avail[di], n_dem); }
+            }
+        }
+
+        // the rings at the new size: the old ones go first (their room is the new ones'), then the rows from RAM
+        for (const St & x : sts) {
+            SeqGpu::KvSt & kv = *x.kv;
+            cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            if (kv.k) { NCCK(cudaFree(kv.k)); kv.k = nullptr; }
+            if (kv.v) { NCCK(cudaFree(kv.v)); kv.v = nullptr; }
+            if (kv.hd_idx_k && kv.idx_k) { NCCK(cudaFree(kv.idx_k)); kv.idx_k = nullptr; }
+        }
+        auto alloc_rings = [&](int64_t R) -> bool {
+            const size_t kb = (size_t) kv_buf_bytes_for(R, D_);
+            const size_t vb = (size_t) kv_buf_bytes_for(R, Vd_);
+            const size_t ib = (size_t) idx_buf_bytes_for(R);
+            bool ok = true;
+            for (const St & x : sts) {
+                SeqGpu::KvSt & kv = *x.kv;
+                cudaSetDevice(devs_[(size_t) kv.di].runtime);
+                ok = ok && cudaMalloc(&kv.k, kb ? kb : 1u) == cudaSuccess;
+                ok = ok && cudaMalloc(&kv.v, vb ? vb : 1u) == cudaSuccess;
+                if (kv.hd_idx_k) { ok = ok && cudaMalloc(&kv.idx_k, ib ? ib : 1u) == cudaSuccess; }
+                if (!ok) { break; }
+                const cudaStream_t st = devs_[(size_t) kv.di].stream;
+                if (kb) { NCCK(cudaMemsetAsync(kv.k, 0, kb, st)); }
+                if (vb) { NCCK(cudaMemsetAsync(kv.v, 0, vb, st)); }
+                if (kv.hd_idx_k && ib) { NCCK(cudaMemsetAsync(kv.idx_k, 0, ib, st)); }
+            }
+            if (ok) { return true; }
+            (void) cudaGetLastError();
+            for (const St & x : sts) {
+                SeqGpu::KvSt & kv = *x.kv;
+                cudaSetDevice(devs_[(size_t) kv.di].runtime);
+                if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
+                if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
+                if (kv.hd_idx_k && kv.idx_k) { cudaFree(kv.idx_k); kv.idx_k = nullptr; }
+            }
+            return false;
+        };
+        if (!alloc_rings(want)) {
+            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld positions did not allocate; back to %lld\n",
+                         (long long) want, (long long) old_r);
+            want = old_r;
+            if (want > ring_grow_min_) { ring_grow_cap_ = want; }
+            if (!alloc_rings(want)) { throw error("cuda backend: the kv ring did not allocate again"); }
+        }
+        kv_res_ = want;
+        if (idx_res_ > 0) { idx_res_ = want; }
+        for (const St & x : sts) {
+            SeqGpu::KvSt & kv = *x.kv;
+            const cudaStream_t st = devs_[(size_t) kv.di].stream;
+            cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            ring_fill_from_host(kv.k, kv.h_k, kv.n, kv_res_, kv_row_bytes(x.mode, D_), st);
+            ring_fill_from_host(kv.v, kv.h_v, kv.n, kv_res_, kv_row_bytes(x.mode, Vd_), st);
+            if (kv.hd_idx_k) {
+                ring_fill_from_host(kv.idx_k, kv.h_idx_k, kv.n, idx_res_, kv_row_bytes(idx_kv_mode(), Id_), st);
+            }
+        }
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+        uint32_t n_prom = 0;
+        if (kv_res_ < old_r) {
+            ring_grow_cap_ = 0;
+            if (tp_mixed_ && ring_demoted_ > 0) { n_prom = kv_ring_promote(kReserve); }
+        }
+        uint64_t card_b = 0;
+        const uint64_t b_new = ring_state_bytes(kv_res_);
+        for (size_t di = 0; di < devs_.size(); ++di) { card_b = std::max(card_b, n_st[di] * b_new); }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (kv_res_ >= old_r) {
+            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld -> %lld positions, %u experts demoted (%llu off the "
+                                 "cards now), %.0f MiB a card, %.0f ms\n",
+                         (long long) old_r, (long long) kv_res_, n_dem, (unsigned long long) ring_demoted_,
+                         (double) card_b / 1048576.0, ms);
+        } else {
+            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld -> %lld positions, %u experts promoted (%llu off the "
+                                 "cards now), %.0f MiB a card, %.0f ms\n",
+                         (long long) old_r, (long long) kv_res_, n_prom, (unsigned long long) ring_demoted_,
+                         (double) card_b / 1048576.0, ms);
+        }
+        cudaSetDevice(devs_[0].runtime);
+    }
+
     void restore_kv_ring_slots(SeqGpu::KvSt & kv, int64_t keep_len, int64_t old_len, int mode, cudaStream_t stream = 0) {
         if (kv_stream_on_ && kv.hd_idx_k && idx_res_ > 0 && keep_len < old_len && keep_len > 0) {
             // MAYA_NC_KV_IDX_RESIDENT ring of the indexer keys: refill the slots the cut rows took, as for K/V
@@ -30415,6 +30954,15 @@ class cuda_backend final : public backend {
         }
         if (off != n) { throw error("sequence state: trailing bytes"); }
 
+        if (ring_grow_max_ > 0) {
+            // MAYA_NC_KV_RING_GROW: the ring sized for the state before its rows go up (the old rows are dropped
+            // first, so that a resize does not refill the ring with them)
+            st.len = 0;
+            for (auto & kv : st.kv) { kv.n = 0; }
+            st.mtp_kv.n = 0;
+            for (auto & kv : st.mtp_kv_tp) { kv.n = 0; }
+            kv_ring_fit(0, (int64_t) len);
+        }
         // Phase 2: all bytes validated; synchronize devices before updating buffers.
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
