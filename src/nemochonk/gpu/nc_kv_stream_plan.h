@@ -287,6 +287,7 @@ struct kv_stream_plan_input {
     bool     has_mixed_pair   = false;
     bool     force_offload    = false;   // explicit --expert-cache-mib / MAYA_NC_GPU_EXPERTS_VRAM
     bool     idx_host_force   = false;   // MAYA_NC_KV_IDX_HOST=1: an explicit ring keeps the indexer keys in RAM
+    int64_t  idx_resident_rows = 0;      // MAYA_NC_KV_IDX_RESIDENT: VRAM ring rows of the indexer keys kept in RAM
     int      kv_mode          = 1;       // 0: f32, 1: f16, 2: q8
     bool     kv_auto          = false;
     int64_t  kv_switch        = 524288;
@@ -882,7 +883,9 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
     auto kv_vram_per_layer = [&](int64_t R, bool idx_host) -> uint64_t {
         const uint64_t k_b = kv_stream_buf_bytes(R, in.d_k, in.kv_mode, in.kv_auto, in.kv_switch);
         const uint64_t v_b = kv_stream_buf_bytes(R, in.d_v, in.kv_mode, in.kv_auto, in.kv_switch);
-        const uint64_t i_b = idx_host ? 0ull : kv_full_i_b;
+        const uint64_t i_b = idx_host ? kv_stream_idx_buf_bytes(std::min<int64_t>(in.idx_resident_rows, in.n_ctx),
+                                                                in.d_idx, in.kv_mode, in.kv_auto)
+                                      : kv_full_i_b;
         return kv_stream_mul_sat(kv_stream_add_sat(kv_stream_add_sat(k_b, v_b), i_b),
                                  static_cast<uint64_t>(in.n_seq_max));
     };
