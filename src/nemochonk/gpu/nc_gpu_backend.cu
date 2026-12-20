@@ -127,6 +127,107 @@ using nc::nc_pdl_trigger;
 using nc::pdl_launch;
 #endif
 
+// MAYA_NC_HOST_CALLS=N (opt-in, diagnostics): the runtime calls the host makes, counted by kind - every call of
+// this file below goes through the wrappers here (the macros at the end of this block).  Kernel launches (<<<>>>) do
+// not pass through a name a macro can catch; the error checks after them (cudaGetLastError) are counted instead.
+// MAYA_NC_SETDEV_CACHE=1 (opt-in): inside a decode round of the tensor-parallel leads + helper layout the host
+// thread remembers its current device and skips a cudaSetDevice to the device that is current already (the round
+// sets nc_hc::t_cache_live and forgets the device at its start and end; nothing else in the round changes it).
+// Both off: one predictable branch a call, nothing else.
+namespace nc_hc {
+enum : int { SETDEV, SETDEV_SKIP, ERR_CHECK, MEMCPY_ASYNC, MEMCPY, MEMSET_ASYNC, EV_RECORD, STREAM_WAIT, EV_SYNC,
+             STREAM_SYNC, N };
+inline int env_int(const char * n) {
+    const char * v = std::getenv(n);
+    return (v != nullptr && *v != '\0') ? std::atoi(v) : 0;
+}
+const int  every        = env_int("MAYA_NC_HOST_CALLS");
+const bool on           = every > 0;
+const bool setdev_cache = env_int("MAYA_NC_SETDEV_CACHE") == 1;
+std::atomic<uint64_t> cnt[N];
+thread_local bool t_cache_live = false;   // (this thread runs a round where the cache holds)
+thread_local int  t_cur_dev    = -1;
+inline void add(int i) {
+    if (on) { cnt[i].fetch_add(1, std::memory_order_relaxed); }
+}
+// The cache's life: one round on this thread; the device is unknown at its start and forgotten at its end (also
+// when the round throws)
+struct CacheScope {
+    bool live;
+    explicit CacheScope(bool want) : live(want && setdev_cache) {
+        if (live) { t_cache_live = true; t_cur_dev = -1; }
+    }
+    ~CacheScope() {
+        if (live) { t_cache_live = false; t_cur_dev = -1; }
+    }
+    CacheScope(const CacheScope &) = delete;
+    CacheScope & operator=(const CacheScope &) = delete;
+};
+}   // namespace nc_hc
+
+#if !defined(MAYA_USE_SYCL)
+inline cudaError_t nc_hc_set_device(int d) {
+    if (nc_hc::t_cache_live && nc_hc::t_cur_dev == d) {
+        nc_hc::add(nc_hc::SETDEV_SKIP);
+        return cudaSuccess;
+    }
+    nc_hc::add(nc_hc::SETDEV);
+    const cudaError_t e = cudaSetDevice(d);
+    if (nc_hc::t_cache_live) { nc_hc::t_cur_dev = (e == cudaSuccess) ? d : -1; }
+    return e;
+}
+inline cudaError_t nc_hc_get_last_error() {
+    nc_hc::add(nc_hc::ERR_CHECK);
+    return cudaGetLastError();
+}
+inline cudaError_t nc_hc_memcpy_async(void * dst, const void * src, size_t n, cudaMemcpyKind k, cudaStream_t st = 0) {
+    nc_hc::add(nc_hc::MEMCPY_ASYNC);
+    return cudaMemcpyAsync(dst, src, n, k, st);
+}
+inline cudaError_t nc_hc_memcpy(void * dst, const void * src, size_t n, cudaMemcpyKind k) {
+    nc_hc::add(nc_hc::MEMCPY);
+    return cudaMemcpy(dst, src, n, k);
+}
+inline cudaError_t nc_hc_memset_async(void * dst, int v, size_t n, cudaStream_t st = 0) {
+    nc_hc::add(nc_hc::MEMSET_ASYNC);
+    return cudaMemsetAsync(dst, v, n, st);
+}
+inline cudaError_t nc_hc_event_record(cudaEvent_t ev, cudaStream_t st = 0) {
+    nc_hc::add(nc_hc::EV_RECORD);
+    return cudaEventRecord(ev, st);
+}
+inline cudaError_t nc_hc_stream_wait_event(cudaStream_t st, cudaEvent_t ev, unsigned int fl = 0) {
+    nc_hc::add(nc_hc::STREAM_WAIT);
+    return cudaStreamWaitEvent(st, ev, fl);
+}
+inline cudaError_t nc_hc_event_synchronize(cudaEvent_t ev) {
+    nc_hc::add(nc_hc::EV_SYNC);
+    return cudaEventSynchronize(ev);
+}
+inline cudaError_t nc_hc_stream_synchronize(cudaStream_t st) {
+    nc_hc::add(nc_hc::STREAM_SYNC);
+    return cudaStreamSynchronize(st);
+}
+#undef cudaSetDevice
+#undef cudaGetLastError
+#undef cudaMemcpyAsync
+#undef cudaMemcpy
+#undef cudaMemsetAsync
+#undef cudaEventRecord
+#undef cudaStreamWaitEvent
+#undef cudaEventSynchronize
+#undef cudaStreamSynchronize
+#define cudaSetDevice         nc_hc_set_device
+#define cudaGetLastError      nc_hc_get_last_error
+#define cudaMemcpyAsync       nc_hc_memcpy_async
+#define cudaMemcpy            nc_hc_memcpy
+#define cudaMemsetAsync       nc_hc_memset_async
+#define cudaEventRecord       nc_hc_event_record
+#define cudaStreamWaitEvent   nc_hc_stream_wait_event
+#define cudaEventSynchronize  nc_hc_event_synchronize
+#define cudaStreamSynchronize nc_hc_stream_synchronize
+#endif
+
 #define NCCK(call)                                                                                   \
     do {                                                                                             \
         cudaError_t _e = (call);                                                                     \
@@ -28829,6 +28930,44 @@ class cuda_backend final : public backend {
     std::vector<uint32_t>      rh_exp_score_;
     std::vector<uint32_t>      rh_last_seen_;
 
+    // MAYA_NC_HOST_CALLS=N: the counts of the runtime calls (nc_hc) of the decode rounds (at most 8 rows) of the
+    // tensor-parallel leads + helper layout, from the end of one round to the end of the next (the drafter's calls
+    // between two rounds count with the next one); one stderr line every N rows.  A prompt round's calls are dropped
+    uint64_t hc_base_[nc_hc::N] = {}, hc_sum_[nc_hc::N] = {};
+    uint64_t hc_rows_ = 0, hc_rounds_ = 0, hc_tpf0_ = 0, hc_oth0_ = 0;
+    void hc_round(int T) {
+        if (!nc_hc::on) { return; }
+        uint64_t now[nc_hc::N];
+        for (int i = 0; i < nc_hc::N; ++i) { now[i] = nc_hc::cnt[i].load(std::memory_order_relaxed); }
+        if (T >= 1 && T <= 8) {
+            for (int i = 0; i < nc_hc::N; ++i) { hc_sum_[i] += now[i] - hc_base_[i]; }
+            hc_rows_ += (uint64_t) T;
+            ++hc_rounds_;
+        }
+        for (int i = 0; i < nc_hc::N; ++i) { hc_base_[i] = now[i]; }
+        if (hc_rows_ < (uint64_t) nc_hc::every || hc_rounds_ == 0) { return; }
+        const double r = (double) hc_rows_, n = (double) hc_rounds_;
+        uint64_t tot = 0;
+        for (int i = 0; i < nc_hc::N; ++i) { tot += hc_sum_[i]; }
+        std::fprintf(stderr, "maya-nemochonk: host calls: %llu rounds, %llu rows; a row: set-device %.0f (skipped %.0f), "
+                             "error checks %.0f, memcpy-async %.0f, memcpy %.0f, memset-async %.0f, event-record %.0f, "
+                             "stream-wait %.0f, event-sync %.0f, stream-sync %.0f; a round: %.0f calls; helper "
+                             "exchange: %llu blocks by flag, %llu by event\n",
+                     (unsigned long long) hc_rounds_, (unsigned long long) hc_rows_,
+                     (double) hc_sum_[nc_hc::SETDEV] / r, (double) hc_sum_[nc_hc::SETDEV_SKIP] / r,
+                     (double) hc_sum_[nc_hc::ERR_CHECK] / r, (double) hc_sum_[nc_hc::MEMCPY_ASYNC] / r,
+                     (double) hc_sum_[nc_hc::MEMCPY] / r, (double) hc_sum_[nc_hc::MEMSET_ASYNC] / r,
+                     (double) hc_sum_[nc_hc::EV_RECORD] / r, (double) hc_sum_[nc_hc::STREAM_WAIT] / r,
+                     (double) hc_sum_[nc_hc::EV_SYNC] / r, (double) hc_sum_[nc_hc::STREAM_SYNC] / r,
+                     (double) (tot - hc_sum_[nc_hc::SETDEV_SKIP]) / n,
+                     (unsigned long long) (tpf_blocks_ - hc_tpf0_), (unsigned long long) (tpf_other_ - hc_oth0_));
+        for (int i = 0; i < nc_hc::N; ++i) { hc_sum_[i] = 0; }
+        hc_rows_ = 0;
+        hc_rounds_ = 0;
+        hc_tpf0_ = tpf_blocks_;
+        hc_oth0_ = tpf_other_;
+    }
+
     // MAYA_NC_PROFILE_SAVE_S=N (opt-in): the mixed layout's expert profile is also written every N seconds of use.
     // A server stopped with SIGTERM (a service manager's stop) never reaches the destructor's save, so without this
     // its next start places the experts by the profile of its last clean exit - or by none.
@@ -43149,6 +43288,7 @@ class cuda_backend final : public backend {
         }
         if (!ran_graph) {
             if (tp_mixed_) { rs_begin(T, !ablate); }   // (MAYA_NC_ROUND_STATS: this round's phases are timed)
+            const nc_hc::CacheScope hc_scope(tp_mixed_ && T <= 8);   // (MAYA_NC_SETDEV_CACHE)
             const uint32_t seq_base = ar_seq_base_ + 1u;
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -43169,6 +43309,7 @@ class cuda_backend final : public backend {
                 cudaSetDevice(devs_[0].runtime);
                 process_expert_hits_and_rebalance(T);
                 rs_end(T);
+                hc_round(T);   // (MAYA_NC_HOST_CALLS)
             }
         }
         for (auto & kv : st.kv) { kv.n = pos0 + T; }
