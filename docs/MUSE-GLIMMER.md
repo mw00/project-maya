@@ -7,7 +7,8 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
 
 > **Status: draft PR, not finished.**  Text chat, reasoning, tool calls, streaming, prompt-prefix reuse and **DFlash2
 > speculative decoding** work on CUDA (tested on 2× RTX 3090, Q8_0, 512K context, f16 KV: ~23–24 tok/s decode plain,
-> 58–106 tok/s decode with the drafter).  Vision and more than one conversation at a time are not implemented yet;
+> 58-106 tok/s decode with the drafter; up to four conversation caches are kept for switching between sessions).
+> Vision and simultaneous conversations (more than one request decoded at a time) are not implemented yet;
 > the server's `thinking_budget` is deliberately not applied (no thinking cap — the effort level in the prompt decides
 > how long it reasons); `maya.py --setup` does not yet offer the model (write the config by hand, below).  Hardware
 > testers welcome — open an issue or comment on the PR.
@@ -19,7 +20,10 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
   kernels llama.cpp uses — from the checkout in `third_party/llama.cpp`.  The conversation cache is llama.cpp's KV
   cache; a prompt that continues the previous one reads only its new tail (prefix reuse by token ids).  With
   `--draft <dflash.gguf>` it also runs DFlash2 speculative decoding: the drafter proposes 16-token blocks and the
-  target verifies them in one batched decode (sampling every emitted token itself).
+  target verifies them in one batched decode (sampling every emitted token itself).  Up to four conversation caches
+  (`--slots N`, default 4) are kept: the active one lives in the KV context, the others are parked in host RAM
+  (`llama_state_seq_get_data` / `set_data`) and matched by prompt prefix - switching between sessions restores a
+  session's cache instead of reading its prompt again (LRU beyond `--slots`; a brand-new session reads its prompt once).
 - **Build:** `cmake/glimmer.cmake` adds the `maya-glimmer` target, linked to a llama.cpp build
   (`MAYA_GLIMMER_LLAMA_DIR`).  `-DMAYA_GLIMMER_ONLY=ON` builds just this target.
 - **Chat format:** the model's own template (`tools/glimmer/chat_template.jinja`, copied from the GGUF) is the
@@ -196,6 +200,7 @@ here).
   `--flash-attn on|off|auto`, `--swa-full on|off`
 - `--draft F` — DFlash drafter GGUF (e.g. `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`): speculative decoding;
   `--draft-n N` draft tokens per block (default block_size-1 = 15; 0 disables); `--drafting auto|off`
+- `--slots N` - conversation caches kept for prefix reuse across sessions (default 4, 1..8); parked in host RAM
 - `--mmproj F` is accepted but image input is **not enabled** in this engine yet (text only).
 - `--ablate`, `--layer-split`, `--reserve-gb`, `--parallel > 1`: accepted/ignored (single conversation, no ablation).
 - `--info` prints what the loader sees; `--version`, `--licence`.
@@ -210,6 +215,9 @@ here).
   the model's own `to=self` / `<|eom|>` bounds and `/health` reports no budget support).  With a very small
   `max_tokens` (a couple of hundred) at `high`/`max` effort the answer can be cut inside the reasoning (empty content,
   `finish_reason: "length"`): use `reasoning_effort: low` / `medium`, or a larger cap.
+- **Concurrency:** one request is decoded at a time; `--slots` keeps several conversations' KV caches for fast
+  switching, not simultaneous decoding.  Parked states take host RAM (roughly the conversation's KV size: about
+  13 KB per cached token at f16 before SWA compression; a 40K-token conversation parked is ~0.5 GB).
 - **Setup/download:** `maya.py --setup` does not offer Muse Glimmer yet; the config above is written by hand.  A
   `tools/glimmer/download.json` and setup wiring are the next step for the PR.
 - **Reasoning strength:** the template's `high` (256) is verbose; `low` (8) or `medium` (32) can be tried per request.

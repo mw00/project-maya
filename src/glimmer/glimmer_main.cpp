@@ -108,6 +108,7 @@ struct options {
     std::string draft;                // Muse Glimmer DFlash drafter GGUF (empty: no speculative decoding)
     int         draft_n = -1;         // draft tokens per block (default: the drafter's block_size - 1)
     std::string drafting = "auto";    // auto | off
+    int         slots = 4;            // conversation slots: KV caches kept, matched by prompt prefix (LRU beyond)
 };
 
 static const char * USAGE =
@@ -130,6 +131,7 @@ static const char * USAGE =
     "  --draft F                DFlash drafter GGUF (dflash-Muse-Glimmer-1.5-30B-*.gguf): speculative decoding\n"
     "  --draft-n N              draft tokens per block, 1..block_size-1 (default: block_size-1)\n"
     "  --drafting auto|off      use the --draft drafter, or decode plain tokens (default auto)\n"
+    "  --slots N                conversation caches kept for prefix reuse across sessions (default 4, 1..8)\n"
     "  --parallel N             conversations at once (only 1 supported)\n"
     "  --ablate F | --ablate-default on|off   accepted (no ablation direction in this engine)\n"
     "  --layer-split L          accepted (llama.cpp splits the layers itself: --tensor-split)\n"
@@ -167,6 +169,12 @@ static bool parse_args(int argc, char ** argv, options & o, std::string & err) {
         }
         if (a == "--spec-min-p" || a == "--prompt-cache" || a == "--mixed-gpus") {
             if (i + 1 < argc) { ++i; }
+            continue;
+        }
+        if (a == "--slots") {
+            long long v = 0;
+            if (i + 1 >= argc || !to_int(argv[++i], v) || v < 1 || v > 8) { err = "--slots needs a number from 1 to 8"; return false; }
+            o.slots = (int) v;
             continue;
         }
         if (a == "--layer-split") { if (i + 1 < argc) { ++i; } continue; }    // llama.cpp splits: --tensor-split
@@ -272,7 +280,17 @@ struct engine_state {
     int32_t               n_vocab = 0;
     llama_batch           batch{};
     int                   batch_cap = 0;
-    std::vector<llama_token> seq;   // prompt + generated tokens the KV cache holds (sequence 0)
+    struct conv_slot {
+        std::vector<llama_token> toks;   // the prompt + generated tokens this conversation's KV cache holds
+        std::vector<uint8_t> tgt_state;  // parked target KV state (llama_state_seq_get_data, sequence 0)
+        std::vector<uint8_t> dft_state;  // parked drafter KV state
+        bool parked = false;
+        uint64_t used = 0;               // last use (LRU eviction)
+    };
+    std::vector<conv_slot> slots;        // conversation caches: the active one in the KV context, the others parked in RAM
+    int n_slots = 1;
+    int active_slot = -1;
+    uint64_t clock = 0;
     draft_state           draft;
 
     // the queue of stdin lines (a reader thread feeds it; the generation loop drains STOP between steps)
@@ -442,7 +460,8 @@ static llama_token sample_token(engine_state * S, const samp_params & sp, std::m
 
 // ---------------------------------------------------------------------------------------------------------------
 // decode: one token (or a chunk) through llama.cpp. positions are given explicitly (sequence 0)
-static bool decode_chunk(engine_state * S, const std::vector<llama_token> & ids, int off, int n, bool want_logits) {
+static bool decode_chunk(engine_state * S, const std::vector<llama_token> & ids, int off, int n, bool want_logits,
+                         llama_seq_id seq) {
     if (n <= 0) { return true; }
     if (n > S->batch_cap) { return false; }
     llama_batch & b = S->batch;
@@ -451,7 +470,7 @@ static bool decode_chunk(engine_state * S, const std::vector<llama_token> & ids,
         b.token[(size_t) i]    = ids[(size_t) (off + i)];
         b.pos[(size_t) i]      = (llama_pos) (off + i);
         b.n_seq_id[(size_t) i] = 1;
-        b.seq_id[(size_t) i][0] = 0;
+        b.seq_id[(size_t) i][0] = seq;
         b.logits[(size_t) i]   = (want_logits && i == n - 1) ? 1 : 0;
     }
     const int rc = llama_decode(S->ctx, b);
@@ -484,15 +503,19 @@ static bool load_draft(engine_state * S, const options & o, const llama_model_pa
     // pass; take the card with the most free memory now (the target model and context are already loaded)
     static std::vector<ggml_backend_dev_t> ddevs;
     {
-        ggml_backend_dev_t best = nullptr;
-        size_t best_free = 0;
+        ggml_backend_dev_t best = nullptr, any = nullptr;
+        size_t best_free = 0, any_free = 0;
+        bool first_gpu = true;                      // (GPU 0 usually draws the desktop: prefer another card when there is one)
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
             size_t fr = 0, tot = 0;
             ggml_backend_dev_memory(dev, &fr, &tot);
-            if (!best || fr > best_free) { best = dev; best_free = fr; }
+            if (!any || fr > any_free) { any = dev; any_free = fr; }
+            if (!first_gpu && (!best || fr > best_free)) { best = dev; best_free = fr; }
+            first_gpu = false;
         }
+        if (!best) { best = any; }
         if (best) {
             ddevs.clear();
             ddevs.push_back(best);
@@ -574,7 +597,7 @@ static bool load_draft(engine_state * S, const options & o, const llama_model_pa
 }
 
 // target layer inputs of the last target decode -> the drafter's KV cache (the positions start at start_pos)
-static bool draft_process(engine_state * S, int start_pos, int n_tokens) {
+static bool draft_process(engine_state * S, llama_seq_id seq, int start_pos, int n_tokens) {
     draft_state & D = S->draft;
     if (!D.enabled) {
         return true;
@@ -600,7 +623,7 @@ static bool draft_process(engine_state * S, int start_pos, int n_tokens) {
         for (int i = 0; i < n; ++i) {
             b.pos[i] = (llama_pos) (start_pos + off + i);
             b.n_seq_id[i] = 1;
-            b.seq_id[i][0] = 0;
+            b.seq_id[i][0] = seq;
             b.logits[i] = 0;
         }
         const int rc = llama_decode(D.ctx, b);
@@ -616,7 +639,7 @@ static bool draft_process(engine_state * S, int start_pos, int n_tokens) {
 
 // one draft block: noise = [id_last, <mask> * n_draft] at pos0.. ; DFlash2 reads its selector lattice, plain DFlash
 // takes the argmax of each row's logits
-static bool draft_generate(engine_state * S, llama_token id_last, llama_pos pos0, int n_draft,
+static bool draft_generate(engine_state * S, llama_seq_id seq, llama_token id_last, llama_pos pos0, int n_draft,
                            std::vector<llama_token> & out) {
     draft_state & D = S->draft;
     out.clear();
@@ -631,7 +654,7 @@ static bool draft_generate(engine_state * S, llama_token id_last, llama_pos pos0
         b.token[i] = i == 0 ? id_last : D.mask_token;
         b.pos[i] = pos0 + i;
         b.n_seq_id[i] = 1;
-        b.seq_id[i][0] = 0;
+        b.seq_id[i][0] = seq;
         b.logits[i] = D.is_dflash2 ? 0 : 1;
     }
     const int rc = llama_decode(D.ctx, b);
@@ -668,7 +691,7 @@ static bool draft_generate(engine_state * S, llama_token id_last, llama_pos pos0
     return true;
 }
 
-static bool decode_batch_all(engine_state * S, const llama_token * toks, int n, int off) {
+static bool decode_batch_all(engine_state * S, const llama_token * toks, int n, int off, llama_seq_id seq) {
     if (n <= 0) { return true; }
     if (n > S->batch_cap) { return false; }
     llama_batch & b = S->batch;
@@ -677,7 +700,7 @@ static bool decode_batch_all(engine_state * S, const llama_token * toks, int n, 
         b.token[(size_t) i]    = toks[i];
         b.pos[(size_t) i]      = (llama_pos) (off + i);
         b.n_seq_id[(size_t) i] = 1;
-        b.seq_id[(size_t) i][0] = 0;
+        b.seq_id[(size_t) i][0] = seq;
         b.logits[(size_t) i]   = 1;
     }
     const int rc = llama_decode(S->ctx, b);
@@ -770,20 +793,95 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
         return;
     }
 
-    // ----- prefix reuse: the longest prefix the KV cache already holds (the conversation cache) -----
-    int reused = 0;
-    {
-        const int lim = (int) std::min<size_t>(S->seq.size(), ids.size());
-        while (reused < lim && S->seq[(size_t) reused] == ids[(size_t) reused]) { ++reused; }
-        if (reused < (int) S->seq.size()) {
-            llama_memory_t mem = llama_get_memory(S->ctx);
-            llama_memory_seq_rm(mem, 0, (llama_pos) reused, -1);
-            if (S->draft.ctx) {
-                llama_memory_seq_rm(llama_get_memory(S->draft.ctx), 0, (llama_pos) reused, -1);
-            }
-            S->seq.resize((size_t) reused);
+    // ----- conversation slots: a prompt that continues a cached conversation (or shares a long prefix with one)
+    // uses that slot; the active conversation's KV state is parked in host memory when another runs and restored
+    // when it comes back (llama_state_seq_get_data / set_data), so switching sessions does not read them again -----
+    const int kMinReuse = 256;
+    int slot = -1, reused = 0;
+    bool matched = false;
+    for (int i = 0; i < S->n_slots; ++i) {
+        const auto & t = S->slots[(size_t) i].toks;
+        if (t.empty()) { continue; }
+        const int lim = (int) std::min<size_t>(t.size(), ids.size());
+        int c = 0;
+        while (c < lim && t[(size_t) c] == ids[(size_t) c]) { ++c; }
+        const bool usable = (c == (int) t.size()) || c >= kMinReuse;
+        if (usable && (c > reused || (c == reused && c > 0 &&
+                                      (slot < 0 || S->slots[(size_t) i].used > S->slots[(size_t) slot].used)))) {
+            slot = i;
+            reused = c;
+            matched = true;
         }
     }
+    if (!matched) {
+        // a new conversation: a slot unused so far, else the least recently used one
+        for (int i = 0; i < S->n_slots; ++i) { if (S->slots[(size_t) i].used == 0) { slot = i; break; } }
+        if (slot < 0) {
+            slot = 0;
+            for (int i = 1; i < S->n_slots; ++i) {
+                if (S->slots[(size_t) i].used < S->slots[(size_t) slot].used) { slot = i; }
+            }
+        }
+        reused = 0;
+    }
+    const int prev = S->active_slot;
+    if (slot != prev) {
+        if (prev >= 0) {
+            // park the active conversation's KV state in host memory
+            engine_state::conv_slot & a = S->slots[(size_t) prev];
+            const size_t nt = llama_state_seq_get_size(S->ctx, 0);
+            a.tgt_state.resize(nt);
+            if (nt > 0 && llama_state_seq_get_data(S->ctx, a.tgt_state.data(), nt, 0) > 0) {
+                a.parked = true;
+                if (S->draft.ctx) {
+                    const size_t nd = llama_state_seq_get_size(S->draft.ctx, 0);
+                    a.dft_state.resize(nd);
+                    if (nd == 0 || llama_state_seq_get_data(S->draft.ctx, a.dft_state.data(), nd, 0) == 0) {
+                        a.dft_state.clear();
+                    }
+                } else {
+                    a.dft_state.clear();
+                }
+            } else {
+                a.tgt_state.clear();
+                a.parked = false;
+                a.toks.clear();
+            }
+        }
+        // the KV context is free for another conversation: clear it, then restore the chosen slot's parked state
+        llama_memory_seq_rm(llama_get_memory(S->ctx), 0, 0, -1);
+        if (S->draft.ctx) { llama_memory_seq_rm(llama_get_memory(S->draft.ctx), 0, 0, -1); }
+        engine_state::conv_slot & c = S->slots[(size_t) slot];
+        bool restored = false;
+        if (matched && c.parked && !c.toks.empty() && !c.tgt_state.empty()) {
+            restored = llama_state_seq_set_data(S->ctx, c.tgt_state.data(), c.tgt_state.size(), 0) > 0;
+            if (restored && S->draft.ctx) {
+                if (c.dft_state.empty()) {
+                    restored = false;                  // (no drafter state for this conversation: read it again)
+                } else if (llama_state_seq_set_data(S->draft.ctx, c.dft_state.data(), c.dft_state.size(), 0) == 0) {
+                    restored = false;
+                }
+            }
+        }
+        if (!restored) {
+            reused = 0;
+            c.toks.clear();
+            c.parked = false;
+            c.tgt_state.clear();
+            c.dft_state.clear();
+            llama_memory_seq_rm(llama_get_memory(S->ctx), 0, 0, -1);
+            if (S->draft.ctx) { llama_memory_seq_rm(llama_get_memory(S->draft.ctx), 0, 0, -1); }
+        }
+        S->active_slot = slot;
+    }
+    auto & seqv = S->slots[(size_t) slot].toks;
+    if (reused < (int) seqv.size()) {
+        // a partial prefix: keep only the matching tokens in both caches
+        llama_memory_seq_rm(llama_get_memory(S->ctx), 0, (llama_pos) reused, -1);
+        if (S->draft.ctx) { llama_memory_seq_rm(llama_get_memory(S->draft.ctx), 0, (llama_pos) reused, -1); }
+        seqv.resize((size_t) reused);
+    }
+    S->slots[(size_t) slot].used = ++S->clock;
 
     const double t0 = now_ms();
     int done = 0;
@@ -792,15 +890,15 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
     while (reused + done < n_prompt) {
         const int off = reused + done;
         const int n = std::min<int>(S->chunk, n_prompt - off);
-        if (!decode_chunk(S, ids, off, n, true)) {
+        if (!decode_chunk(S, ids, off, n, true, 0)) {
             emit("ERR prompt decode failed\nDONE 0 " + std::to_string(n_prompt) + " 0.0 0.0 cancel 0 0 0 0 0\n");
             return;
         }
         if (S->draft.enabled) {
-            draft_process(S, off, n);              // (the drafter's KV cache gets these tokens' target features)
+            draft_process(S, 0, off, n);          // (the drafter's KV cache gets these tokens' target features)
         }
         done += n;
-        S->seq.assign(ids.begin(), ids.begin() + off + n);
+        seqv.assign(ids.begin(), ids.begin() + off + n);
         const double ms = now_ms() - t0;
         emit(fmt("PP %lld %lld %s %s %lld\n", (long long) (reused + done), (long long) n_prompt, fmt("%.1f", ms).c_str(),
                  fmt("%.1f", ms > 0.0 ? (double) done * 1000.0 / ms : 0.0).c_str(), (long long) reused));
@@ -850,12 +948,12 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
         std::vector<llama_token> draft;
         while (finish.empty() && n_gen < max_new) {
             const int left = (int) (max_new - n_gen);
-            const int off = (int) S->seq.size();
+            const int off = (int) seqv.size();
             int n_draft = left > 1 && S->draft.enabled ? std::min(S->draft.n_max, left - 1) : 0;
             draft.clear();
             if (n_draft > 0) {
                 const double td0 = now_ms();
-                const bool ok_draft = draft_generate(S, id_last, (llama_pos) off, n_draft, draft);
+                const bool ok_draft = draft_generate(S, 0, id_last, (llama_pos) off, n_draft, draft);
                 t_draft += now_ms() - td0;
                 if (!ok_draft) {
                     draft.clear();
@@ -872,8 +970,8 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             }
             if (n_draft <= 0) {
                 // plain single step: decode id_last, sample the next token
-                if (!decode_batch_all(S, &id_last, 1, off)) { finish = "cancel"; break; }
-                S->seq.push_back(id_last);
+                if (!decode_batch_all(S, &id_last, 1, off, 0)) { finish = "cancel"; break; }
+                seqv.push_back(id_last);
                 tok = sample_token(S, sp, rng, recent);
                 if (tok < 0 || tok >= S->n_vocab) { finish = "cancel"; break; }
                 emit(fmt("T %d\n", (int) tok));
@@ -892,7 +990,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             bt.insert(bt.end(), draft.begin(), draft.end());
             const int nv = (int) bt.size();
             const double tv0 = now_ms();
-            const bool ok_verify = decode_batch_all(S, bt.data(), nv, off);
+            const bool ok_verify = decode_batch_all(S, bt.data(), nv, off, 0);
             t_verify += now_ms() - tv0;
             if (!ok_verify) { finish = "cancel"; break; }
             int M = 0;                             // accepted draft tokens
@@ -936,13 +1034,13 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             // then the M accepted drafts) - rejected drafts were never pasted in
             const double ti0 = now_ms();
             if (S->draft.enabled) {
-                draft_process(S, off, M + 1);
+                draft_process(S, 0, off, M + 1);
             }
             t_inject += now_ms() - ti0;
             ++spec_blocks;
-            S->seq.resize((size_t) off);
-            S->seq.push_back(id_last);
-            for (int i = 0; i < M; ++i) { S->seq.push_back(draft[(size_t) i]); }
+            seqv.resize((size_t) off);
+            seqv.push_back(id_last);
+            for (int i = 0; i < M; ++i) { seqv.push_back(draft[(size_t) i]); }
             id_last = last;
             if (finish.empty() && poll_interrupt(S, quit)) { finish = "cancel"; }
         }
@@ -968,7 +1066,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             if (tok < 0 || tok >= S->n_vocab) { finish = "cancel"; break; }
             if (tok == sp.think_end || (sp.think_end_also >= 0 && tok == sp.think_end_also)) { think_closed = true; }
             emit(fmt("T %d\n", (int) tok));
-            S->seq.push_back(tok);
+            seqv.push_back(tok);
             recent.push_back(tok);
             ++n_gen;
             pending = true;
@@ -976,14 +1074,14 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             if (n_gen >= max_new) { finish = "length"; break; }
             if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
             // the next step decodes this token and asks for the logits of it
-            if (!decode_chunk(S, S->seq, (int) S->seq.size() - 1, 1, true)) {
+            if (!decode_chunk(S, seqv, (int) seqv.size() - 1, 1, true, 0)) {
                 finish = "cancel";
                 break;
             }
             pending = false;
             if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
         }
-        if (pending && !S->seq.empty()) { S->seq.pop_back(); }   // (keep S->seq exactly what the KV cache holds)
+        if (pending && !seqv.empty()) { seqv.pop_back(); }       // (keep the slot's tokens what its KV cache holds)
     }
     if (finish.empty()) { finish = "length"; }
     const double decode_ms = now_ms() - t_dec;
@@ -1043,6 +1141,8 @@ static bool load_model(engine_state * S, const options & o, std::string & err) {
     cp.n_batch        = (uint32_t) std::max(o.chunk, o.ubatch);
     cp.n_ubatch       = (uint32_t) o.ubatch;
     cp.n_seq_max      = 1;
+    S->n_slots        = std::max(1, std::min(8, o.slots));
+    S->slots.assign((size_t) S->n_slots, engine_state::conv_slot{});
     cp.n_threads      = o.threads;
     cp.n_threads_batch = o.threads;
     cp.flash_attn_type = (o.flash_attn == "off") ? LLAMA_FLASH_ATTN_TYPE_DISABLED
