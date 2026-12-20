@@ -590,6 +590,7 @@ struct Glm5Model::FastState {
     cudaStream_t cs_bak = nullptr;   // MAYA_GLM_KDA_BAK_PARALLEL: the recurrent-state backup's side stream
     cudaEvent_t ev_bak_go = nullptr, ev_bak_done = nullptr;   // its ordering against cs (spec_kda_copy)
     cudaEvent_t ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr, ev_pf = nullptr, ev_pf_prev = nullptr;
+    cudaEvent_t ev_moe_fork = nullptr, ev_moe_join = nullptr;
     int max_pf = 0;   // MAYA_GLM_PREFETCH_N: measured a net LOSS on Mercury (the window between routes is shorter than one fetch)
     std::atomic<uint64_t> prefetches{0};
     unsigned long long* pf_buf[2] = {nullptr, nullptr};   // [src 8 | dst 8] per layer parity
@@ -941,6 +942,7 @@ struct Glm5Model::FastState {
     uint32_t upd_g = 0;
     int n_keys = 0;
     uint8_t* scratch = nullptr;
+    int n_scratch = 8;   // active scratch slots per layer (8..gf::kWinScratchMax)
     // MAYA_GLM_GROUP_EXPERTS: rows 1 .. rows_group - 1's scratch slots, and every row's 8 slot pointers (device)
     uint8_t* rows_scratch = nullptr;
     unsigned long long* rows_scr = nullptr;
