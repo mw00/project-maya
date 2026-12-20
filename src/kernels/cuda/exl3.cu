@@ -1833,6 +1833,7 @@ __device__ __forceinline__ void mix_gemv(int k2, const uint32_t* tr, int ld, int
 #if defined(MAYA_USE_HIP)
 struct Relu2Plan {
     Relu2Pick picks[kMaxRelu2Experts];
+    const Relu2Pick* device_picks;
     int count, width, ff, splits, split_width;
     const float* x;
     const float* weights;
@@ -1841,11 +1842,17 @@ struct Relu2Plan {
     float* out;
 };
 
+__device__ __forceinline__ const Relu2Pick& relu2_pick(const Relu2Plan& plan, int e) {
+    return plan.device_picks ? plan.device_picks[e] : plan.picks[e];
+}
+
+
 template <int cb, bool Up>
 __global__ void EXL3_BOUNDS(2) relu2_moe_project(Relu2Plan p) {
     __shared__ __align__(16) MixSmem sm;
     const int g = blockIdx.x, e = blockIdx.y, split = blockIdx.z;
-    const Mat& m = Up ? p.picks[e].up : p.picks[e].down;
+    const auto& pick = relu2_pick(p, e);
+    const Mat& m = Up ? pick.up : pick.down;
     Xin x;
     x.f = Up ? p.x : p.hidden + (size_t) e * p.ff;
     const int begin = Up ? 0 : split * p.split_width;
@@ -1885,7 +1892,7 @@ __global__ void relu2_moe_reduce(Relu2Plan p) {
             }
         }
         had128(v, lane);
-        const uint16_t* scale = p.picks[e].down.svh + col + lane * 4;
+        const uint16_t* scale = relu2_pick(p, e).down.svh + col + lane * 4;
 #pragma unroll
         for (int j = 0; j < 4; ++j) { contributions[e][lane * 4 + j] = v[j] * h2f(scale[j]); }
     }
@@ -1893,7 +1900,7 @@ __global__ void relu2_moe_reduce(Relu2Plan p) {
     if (threadIdx.x < kCols) {
         float sum = 0.0f;
         for (int e = 0; e < p.count; ++e) {
-            sum += p.weights[p.picks[e].slot] * contributions[e][threadIdx.x];
+            sum += p.weights[relu2_pick(p, e).slot] * contributions[e][threadIdx.x];
         }
         p.out[col + threadIdx.x] = sum;
     }
@@ -4793,32 +4800,17 @@ static bool mixed_ok(const MixedLayouts& mx, const char* what) {
 }
 
 #if defined(MAYA_USE_HIP)
-bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* weights, float* out, cudaStream_t s) {
-    if (count < 1 || count > kMaxRelu2Experts) { return false; }
-    const int width = picks[0].up.k, ff = picks[0].up.n, cb = picks[0].up.cb;
-    if (cb < 0 || cb > 2 || width <= 0 || ff <= 0 || width % kCols || ff % kCols) { return false; }
-    auto covered = [cb](const Mat& m) {
-        return m.cb == cb && (m.k2 == 2 || m.k2 == 4 || m.k2 == 6 || m.k2 == 8);
-    };
-    for (int e = 0; e < count; ++e) {
-        if (picks[e].up.k != width || picks[e].up.n != ff || picks[e].down.k != ff || picks[e].down.n != width ||
-            !covered(picks[e].up) || !covered(picks[e].down)) { return false; }
-    }
+static bool launch_relu2_moe(Relu2Plan p, int cb, cudaStream_t s) {
+    if (p.count < 1 || p.count > kMaxRelu2Experts || cb < 0 || cb > 2 ||
+        p.width <= 0 || p.ff <= 0 || p.width % kCols || p.ff % kCols) { return false; }
     auto* sc = scratch(s);
     if (sc == nullptr) { return false; }
-    Relu2Plan p{};
-    std::copy_n(picks, count, p.picks);
-    p.count = count;
-    p.width = width;
-    p.ff = ff;
+    const int count = p.count, width = p.width, ff = p.ff;
     p.split_width = 512;
     p.splits = (ff + p.split_width - 1) / p.split_width;
     if ((size_t) count * ff > kHFloats || (size_t) count * p.splits * width > kPartFloats) { return false; }
-    p.x = x;
-    p.weights = weights;
     p.hidden = sc->h;
     p.partial = sc->part;
-    p.out = out;
     auto project = [&](auto codebook) {
         constexpr int CB = decltype(codebook)::value;
         relu2_moe_project<CB, true><<<dim3(ff / kCols, count), kThreads, 0, s>>>(p);
@@ -4830,6 +4822,41 @@ bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* w
     relu2_moe_reduce<<<width / kCols, kThreads, 0, s>>>(p);
     launch_check("relu2_moe");
     return true;
+}
+
+bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* weights, float* out, cudaStream_t s) {
+    if (count < 1 || count > kMaxRelu2Experts) { return false; }
+    const int width = picks[0].up.k, ff = picks[0].up.n, cb = picks[0].up.cb;
+    if (cb < 0 || cb > 2 || width <= 0 || ff <= 0 || width % kCols || ff % kCols) { return false; }
+    auto covered = [cb](const Mat& m) {
+        return m.cb == cb && (m.k2 == 2 || m.k2 == 4 || m.k2 == 6 || m.k2 == 8);
+    };
+    for (int e = 0; e < count; ++e) {
+        if (picks[e].up.k != width || picks[e].up.n != ff || picks[e].down.k != ff || picks[e].down.n != width ||
+            !covered(picks[e].up) || !covered(picks[e].down)) { return false; }
+    }
+    Relu2Plan p{};
+    std::copy_n(picks, count, p.picks);
+    p.count = count;
+    p.width = width;
+    p.ff = ff;
+    p.x = x;
+    p.weights = weights;
+    p.out = out;
+    return launch_relu2_moe(p, cb, s);
+}
+
+bool relu2_moe_device(const Relu2Pick* picks, int count, int width, int ff, int cb,
+                      const float* x, const float* weights, float* out, cudaStream_t s) {
+    Relu2Plan p{};
+    p.device_picks = picks;
+    p.count = count;
+    p.width = width;
+    p.ff = ff;
+    p.x = x;
+    p.weights = weights;
+    p.out = out;
+    return launch_relu2_moe(p, cb, s);
 }
 #endif
 

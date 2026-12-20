@@ -14,6 +14,13 @@ namespace nc {
 class gguf_model_file;
 struct exl3_mat;
 
+struct exl3_mapped_region {
+    void * data;
+    size_t bytes;
+};
+std::vector<exl3_mapped_region> exl3_model_mappings(const gguf_model_file & model);
+
+
 bool exl3_is_dir(const std::string & path);
 std::unique_ptr<gguf_model_file> open_exl3(const std::string & path);
 
@@ -38,6 +45,12 @@ public:
     virtual bool routed(const exl3_mat * up, const exl3_mat * down, int experts,
                         const float * latent, int tokens, int topk,
                         const int32_t * ids, const float * weights, float * result) = 0;
+    virtual bool enable_mapped_routes(const std::vector<exl3_mapped_region> & regions) = 0;
+    virtual bool mapped_routes_enabled() const = 0;
+    virtual bool mapped_routes_ready(size_t layers) const = 0;
+    virtual bool routed_from_device_ids(const exl3_mat * up, const exl3_mat * down, int experts,
+                                        const float * latent, int topk, const int32_t * ids,
+                                        const float * weights, float * result, void * stream) = 0;
     virtual size_t warm_experts(const std::vector<std::pair<const exl3_mat *, const exl3_mat *>> & ranked) = 0;
     virtual void warm_matrix(const exl3_mat & m, const int32_t * perm) = 0;
     virtual void read_routes_device(const int32_t * ids, int count, void * stream) = 0;

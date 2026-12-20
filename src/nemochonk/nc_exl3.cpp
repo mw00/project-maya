@@ -367,6 +367,15 @@ struct exl3_backing final : fitq_backing {
     std::deque<std::vector<exl3_mat>> mats;
 };
 
+std::vector<exl3_mapped_region> exl3_model_mappings(const gguf_model_file & model) {
+    std::vector<exl3_mapped_region> regions;
+    if (const auto * backing = dynamic_cast<const exl3_backing *>(model.fitq_.get())) {
+        regions.reserve(backing->shards.size());
+        for (const auto & shard : backing->shards) { regions.push_back({shard->base, shard->size}); }
+    }
+    return regions;
+}
+
 struct exl3_view_builder {
     gguf_model_file & m;
     exl3_backing & bk;

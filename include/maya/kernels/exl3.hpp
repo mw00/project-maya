@@ -84,6 +84,10 @@ struct Relu2Pick {
 };
 /// One token's routed EXL3 experts with NemoChonk's tanh-clamped squared ReLU.
 bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* weights, float* out, cudaStream_t s);
+/// The same product with a plan supplied by another GPU kernel.
+bool relu2_moe_device(const Relu2Pick* picks, int count, int width, int ff, int cb,
+                      const float* x, const float* weights, float* out, cudaStream_t s);
+
 #endif
 
 /// The calling thread's launches of mv(), moe_gate_up() and moe_down() read `flag` (a device int) first and do no work

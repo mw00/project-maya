@@ -85,6 +85,7 @@ struct gguf_kv {
     std::vector<std::string> strs;  // string array
 };
 
+struct exl3_mapped_region;
 struct fitq_tensor_desc;
 struct fitq_table_desc;
 struct exl3_mat {
@@ -203,6 +204,7 @@ private:
     friend struct fitq_view_builder;
     friend struct exl3_view_builder;
     friend std::unique_ptr<gguf_model_file> open_exl3(const std::string & path);
+    friend std::vector<exl3_mapped_region> exl3_model_mappings(const gguf_model_file & model);
 
     std::string                                  path_;
     uint32_t                                     version_    = 0;

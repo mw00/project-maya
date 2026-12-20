@@ -25674,6 +25674,15 @@ class cuda_backend final : public backend {
                 const auto loaded = exl3_->warm_experts(ranked);
                 if (loaded) { info_.description += " [" + std::to_string(loaded) + " profiled EXL3 experts]"; }
             }
+            const bool mapped_decode = env_flag("MAYA_NC_EXL3_MAPPED_DECODE") == 1 && profile_out_path_.empty();
+            if (mapped_decode || env_flag("MAYA_NC_EXL3_MAPPED_PREFILL") == 1) {
+                if (exl3_->enable_mapped_routes(exl3_model_mappings(m.file()))) {
+                    native_exl3_mapped_layers_ = moe_layers;
+                    info_.description += " [mapped EXL3 weights]";
+                } else {
+                    std::fprintf(stderr, "maya-nemochonk: EXL3 checkpoint mapping unavailable, using staged decode\n");
+                }
+            }
             info_.description += " [native EXL3]";
         }
 #endif
@@ -28220,6 +28229,8 @@ class cuda_backend final : public backend {
     }
 
     bool native_exl3_ = false;
+    size_t native_exl3_mapped_layers_ = 0;
+    bool native_exl3_graph_reported_ = false;
     std::shared_ptr<exl3_device> exl3_;
     std::vector<const gguf_tensor *> exl3_dense_;
 
@@ -32331,7 +32342,9 @@ class cuda_backend final : public backend {
                                                      m_.hp.expert_weights_scale, ids, weights);
         }
         NCCK(cudaGetLastError());
-        exl3_->read_routes_device(ids, T * (int) k_, st);
+        if (T != 1 || !exl3_->mapped_routes_enabled()) {
+            exl3_->read_routes_device(ids, T * (int) k_, st);
+        }
     }
 
 #if !defined(MAYA_USE_SYCL)
@@ -33435,7 +33448,8 @@ class cuda_backend final : public backend {
         if (l.ffn_up_exps.packed != nullptr) {
             float * latent = exl3_early ? w.ov_latent : w.latent;
             float * weights = exl3_early ? w.ov_rwts : w.router_wts;
-            if (!exl3_early) { dispatch_exl3_routes(l, w, T, st, latent, w.router_ids, weights); }
+            int32_t * ids = exl3_early ? w.ov_rids : w.router_ids;
+            if (!exl3_early) { dispatch_exl3_routes(l, w, T, st, latent, ids, weights); }
             launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st, true);
             launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) Fx_, w.ffn_out, (int) E_, T, false, st);
             static const char * profile_phase = std::getenv("MAYA_NC_EXL3_PROFILE_PHASE");
@@ -33444,8 +33458,15 @@ class cuda_backend final : public backend {
                                            std::strcmp(profile_phase, "prefill") == 0);
             uint64_t * counts = !profile_out_path_.empty() && collect
                                 ? exp_counts_.data() + (size_t) l.layer_idx * n_exp_ : nullptr;
-            exl3_->routed_device(l.ffn_up_exps.packed->ex, l.ffn_down_exps.packed->ex, (int) n_exp_,
-                                 latent, T, (int) k_, weights, w.routed, st, counts);
+            const auto * up = l.ffn_up_exps.packed->ex;
+            const auto * down = l.ffn_down_exps.packed->ex;
+            const bool mapped = T == 1 && exl3_->mapped_routes_enabled();
+            const bool done = mapped && exl3_->routed_from_device_ids(
+                up, down, (int) n_exp_, latent, (int) k_, ids, weights, w.routed, st);
+            if (!done) {
+                if (mapped) { exl3_->read_routes_device(ids, (int) k_, st); }
+                exl3_->routed_device(up, down, (int) n_exp_, latent, T, (int) k_, weights, w.routed, st, counts);
+            }
             launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
             launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
             if (combine_add) {
@@ -39218,8 +39239,12 @@ class cuda_backend final : public backend {
 #else
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
-        const bool can_graph = graph_on && !native_exl3_ && !capturing && (embd == nullptr) && (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) && (!rhelper_lead_) &&
-                               (!token_embd_on_host_) && (!use_vram_stage_) &&
+        const bool mapped_graph_candidate = graph_on && exl3_ && exl3_->mapped_routes_enabled();
+        const bool mapped_graph = mapped_graph_candidate && T == 1 &&
+                                  exl3_->mapped_routes_ready(native_exl3_mapped_layers_) &&
+                                  (!token_embd_on_host_ || (devs_[0].ws.embd_row_d && devs_[0].ws.d_iota));
+        const bool can_graph = graph_on && (!native_exl3_ || mapped_graph) && !capturing && (embd == nullptr) && (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) && (!rhelper_lead_) &&
+                               (!token_embd_on_host_ || mapped_graph) && (!use_vram_stage_) &&
 #if defined(MAYA_USE_HIP)
                                (!promote_enabled_) && (devs_[0].sdma_slots == 0) &&
 #endif
@@ -39284,12 +39309,13 @@ class cuda_backend final : public backend {
                                      (d_moe_pack_seq_h_ != nullptr) &&
                                      (T <= max_layer_graph_t) &&
                                      !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
-        const cudaStream_t st0 = (mixed_helper_ || use_layer_graph) ? devs_[0].stream : 0;
+        const bool mapped_eager = mapped_graph_candidate && T == 1;
+        const cudaStream_t st0 = (mixed_helper_ || use_layer_graph || mapped_eager) ? devs_[0].stream : 0;
         if (mtp_) {
             flush_mtp_pipe(st);
         }
         maybe_switch_kv_auto(st, T);
-        if (use_pipe_graph || use_layer_graph) {
+        if (use_pipe_graph || use_layer_graph || mapped_eager) {
             // Drain any asynchronous legacy stream-0 work (prefill, MTP catch-up, restore) before non-blocking graph launch.
             for (size_t di = 0; di < devs_.size(); ++di) {
                 cudaSetDevice(devs_[di].runtime);
@@ -39445,7 +39471,12 @@ class cuda_backend final : public backend {
                     gerr = cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeRelaxed);
                     if (gerr == cudaSuccess) {
                         if (si == 0) {
-                            if (token_embd_.type == T_Q8_0) {
+                            if (mapped_graph && token_embd_on_host_) {
+                                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), 1, 1),
+                                                          256, 0, d.stream>>>(
+                                    reinterpret_cast<const float *>(d.ws.embd_row_d), token_embd_.rb,
+                                    d.ws.d_iota, d.ws.streams, (int) E_, (int) S_);
+                            } else if (token_embd_.type == T_Q8_0) {
                                 embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d.stream>>>(
                                     token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
                             } else if (token_embd_.type == T_Q6_K) {
@@ -39511,12 +39542,26 @@ class cuda_backend final : public backend {
                     it = pipe_graphs_.end();
                 } else {
                     it = pipe_graphs_.emplace(key, std::move(ent)).first;
+                    if (mapped_graph && !native_exl3_graph_reported_) {
+                        std::fprintf(stderr, "maya-nemochonk: EXL3 mapped decode HIP graph enabled\n");
+                        native_exl3_graph_reported_ = true;
+                    }
                 }
             }
             if (it != pipe_graphs_.end()) {
                 cudaSetDevice(devs_[0].runtime);
-                NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
-                                     cudaMemcpyHostToDevice, devs_[0].stream));
+                if (mapped_graph && token_embd_on_host_) {
+                    auto & d0 = devs_[0];
+                    const uint8_t * src = m_.token_embd->data + (size_t) tokens[0] * token_embd_.rb;
+                    if (d0.ws.embd_row_h) {
+                        std::memcpy(d0.ws.embd_row_h, src, token_embd_.rb);
+                        src = d0.ws.embd_row_h;
+                    }
+                    NCCK(cudaMemcpyAsync(d0.ws.embd_row_d, src, token_embd_.rb, cudaMemcpyHostToDevice, d0.stream));
+                } else {
+                    NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, devs_[0].stream));
+                }
                 for (size_t di = 0; di < devs_.size(); ++di) {
                     cudaSetDevice(devs_[di].runtime);
                     NCCK(cudaMemcpyAsync(devs_[di].ws.d_pos0, &pos0, sizeof(int64_t),
@@ -40102,7 +40147,7 @@ class cuda_backend final : public backend {
                         cudaSetDevice(devs_[(size_t) cur_di].runtime);
                         NCCK(cudaMemcpyAsync(devs_[(size_t) cur_di].ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, new_st));
                     }
-                    const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
+                    const cudaStream_t cur_st = (mixed_helper_ || mapped_eager) ? devs_[(size_t) cur_di].stream : 0;
                     run_layer(l, st, devs_[(size_t) cur_di].ws, pos0, T, save_vw, cur_st, false, false,
                               use_ungraphed_flag, false, il, do_ablate, capturing, cap_mode);
                 }
@@ -40261,8 +40306,8 @@ class cuda_backend final : public backend {
                 cudaSetDevice(d.runtime);
                 NCCK(cudaStreamSynchronize(st0));
             }
-        } else if (mixed_helper_ || use_layer_graph || cur_di != 0 || embd != nullptr) {
-            const cudaStream_t cur_st = (mixed_helper_ || use_layer_graph) ? devs_[(size_t) cur_di].stream : 0;
+        } else if (mixed_helper_ || use_layer_graph || mapped_eager || cur_di != 0 || embd != nullptr) {
+            const cudaStream_t cur_st = (mixed_helper_ || use_layer_graph || mapped_eager) ? devs_[(size_t) cur_di].stream : 0;
             cudaSetDevice(devs_[(size_t) cur_di].runtime);
             NCCK(cudaStreamSynchronize(cur_st));
         }
