@@ -163,7 +163,7 @@ IQ2V_Z IQ2V_FI void prepz(const uint8_t* qs, __m512i fld, __m512i ks0, __m512i k
 }
 template <int NT>
 IQ2V_Z void rowsz(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
-    const __m512i fld = _mm512_load_si512(kT.fld), ctlb = _mm512_load_si512(kT.bit);
+    const __m512i fld = _mm512_load_si512(kT.fld);
     const __m512i ks0 = _mm512_loadu_si512(ksigns_iq2xs), ks1 = _mm512_loadu_si512(ksigns_iq2xs + 64);
     const __m512i one = _mm512_set1_epi64(1), zero = _mm512_setzero_si512();
     const __mmask64 mw = 0x5555555555555555ull;
@@ -173,22 +173,30 @@ IQ2V_Z void rowsz(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* 
     constexpr size_t BB = sizeof(block_iq2_xxs);
     __m512i nS, nSC;
     prepz(blk + 2, fld, ks0, ks1, one, nS, nSC);
+    __m256i nM = _mm512_cvtepi64_epi32(nS);
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     int i = 0, r = 0;
     for (long long b = 0; b < nbt; ++b, blk += BB) {
-        const __m512i S = nS, SC = nSC;
+        const __m128i mlo = _mm256_castsi256_si128(nM);
+        const __m128i mhi = _mm256_extracti128_si256(nM, 1);
+        const __mmask64 negs[4] = {
+            _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mlo)),
+            _cvtu64_mask64((uint64_t) _mm_extract_epi64(mlo, 1)),
+            _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(mhi)),
+            _cvtu64_mask64((uint64_t) _mm_extract_epi64(mhi, 1)),
+        };
+        const __m512i SC = nSC;
         const uint8_t* qs = blk + 2;
         prepz(b + 1 < nbt ? qs + BB : qs, fld, ks0, ks1, one, nS, nSC);
+        nM = _mm512_cvtepi64_epi32(nS);
         __m512i acc[NT];
         for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
         for (int p = 0; p < 4; ++p) {
             const uint8_t* q = qs + 16 * p;
             const __m512i g = _mm512_inserti64x4(_mm512_castsi256_si512(tab4(iq2xxs_grid, q[0], q[1], q[2], q[3])),
                                                  tab4(iq2xxs_grid, q[8], q[9], q[10], q[11]), 1);
-            const __m512i Sp = _mm512_permutexvar_epi64(
-                _mm512_set_epi64(2 * p + 1, 2 * p + 1, 2 * p + 1, 2 * p + 1, 2 * p, 2 * p, 2 * p, 2 * p), S);
-            const __mmask64 neg = _mm512_bitshuffle_epi64_mask(Sp, ctlb);
+            const __mmask64 neg = negs[p];
             const __m512i cv = _mm512_maskz_permutexvar_epi8(mw, _mm512_load_si512(kT.sc[p]), SC);
             for (int t = 0; t < NT; ++t) {
                 const __m512i q8 = _mm512_loadu_si512(y[t][i].qs + 64 * p);
