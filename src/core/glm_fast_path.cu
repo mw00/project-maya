@@ -2834,6 +2834,14 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
     return true;
 }
 
+// (the prompt path's FP16 lane for the helper link's self-check below: glm_prefill.cu, namespace glmpf)
+namespace glmpf {
+void* x3_blas_open(cudaStream_t s);
+void x3_blas_close(void* blas);
+bool f16_expert_row(void* blas, cudaStream_t s, uint16_t* w16, const uint8_t* blob, int gu_type, int d_type,
+                    size_t down_off, bool guard, float limit, int E, int nff, const float* x, float* gu, float* out);
+}  // namespace glmpf
+
 // MAYA_GLM_HELPER_CHECK=<n> (a load-time self-check, off by default): a SAMPLE of the expert helper's work for this
 // part - of each MoE layer it serves ([l0_, lt_)), up to n of the experts it owns (spread over them, n <= 8; not every
 // owned expert): their bytes against the pack's own - the RAM tier's slot, and, for a helper that keeps a copy of its
@@ -2842,7 +2850,9 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
 // layer split gives each part its own helper over its own layers; the split checks every part once all of them are open): a
 // byte that differs, or a sum beyond 1e-5 relative (MAYA_GLM_HELPER_CHECK_TOL: a helper of another maker's kernels is not
 // the same kernels - an MI50 beside a B60 differs by about 1e-4), fails the load.  Where the link has the prompt exchange
-// the same experts go through its call too, a row each, and the rows summed are held to the same two references - at
+// the same experts go through its call too, a row each, and the rows summed are held to the same two references - and
+// set against the lead's own prompt products of the same experts (the FP16 way the prompt path takes a matrix MMQ does
+// not cover: glm_prefill.cu's glmpf::f16_expert_row), which are set against the lead's decode sum in their turn - at
 // the call's own limit (MAYA_GLM_HELPER_CHECK_PROMPT_TOL, 0.1): the prompt products are not the decode call's, so the
 // call is held where a fault shows (a wrong expert, row or weight: a large factor), not where two products differ.
 // Nothing is vacuous: a part without a helper (no
@@ -2914,8 +2924,8 @@ bool Glm5Model::fast_helper_check(std::string& err) {
     // (a helper that keeps its own copy sends an expert back over the link for the comparison)
     std::vector<uint8_t> fetched(F->helper.holds_by_key() ? max_blob : 0);
     std::vector<float> pf_rows((size_t) per_layer * g.n_embd);   // (the prompt path's call: a row an expert)
-    int back = 0, prompt_layers = 0;
-    double worst_prompt = 0.0, worst_own = 0.0;
+    int back = 0, prompt_layers = 0, lead_layers = 0;
+    double worst_prompt = 0.0, worst_own = 0.0, worst_lead = 0.0, worst_against = 0.0;
     // (the input and the plans go on this part's stream, ordered with its kernels; the blobs come from pinned staging,
     // which cudaMemcpy finishes before it returns)
     if (!glmfast::cuda_ok(cudaMemcpyAsync(x_d, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, s),
@@ -3042,7 +3052,34 @@ bool Glm5Model::fast_helper_check(std::string& err) {
                                   "GLM helper check prompt result", err) ||
                 !glmfast::cuda_ok(cudaStreamSynchronize(s), "GLM helper check prompt", err))
                 return fail("");
-            double dp2 = 0.0, dd2 = 0.0, pr2 = 0.0;
+            // (the lead's own prompt products of the same experts on the same row)
+            std::vector<float> lead_rows((size_t) n * E, 0.0f);
+            uint16_t* w16 = nullptr;
+            float* gu_d = nullptr;
+            float* row_d = nullptr;
+            void* blas = glmpf::x3_blas_open(s);
+            bool lead_ok = blas != nullptr &&
+                           glmfast::cuda_ok(cudaMalloc((void**) &w16, ((size_t) 2 * g.n_ff_exp * E + (size_t) E) * 2),
+                                            "GLM helper check lead prompt weights", err) &&
+                           glmfast::cuda_ok(cudaMalloc((void**) &gu_d, (size_t) 2 * g.n_ff_exp * sizeof(float)),
+                                            "GLM helper check lead prompt rows", err) &&
+                           glmfast::cuda_ok(cudaMalloc((void**) &row_d, (size_t) E * sizeof(float)),
+                                            "GLM helper check lead prompt out", err);
+            for (int i = 0; lead_ok && i < n; ++i) {
+                lead_ok = glmpf::f16_expert_row(blas, s, w16, blobs + (size_t) i * max_blob, Ly.gu_type, Ly.d_type,
+                                                Ly.down_off, g.arch == GlmArch::GlmDsa, g.swiglu_exp, E, g.n_ff_exp, x_d,
+                                                gu_d, row_d) &&
+                         glmfast::cuda_ok(cudaMemcpyAsync(lead_rows.data() + (size_t) i * E, row_d,
+                                                          (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, s),
+                                          "GLM helper check lead prompt result", err);
+            }
+            lead_ok = lead_ok && glmfast::cuda_ok(cudaStreamSynchronize(s), "GLM helper check lead prompt", err);
+            if (blas != nullptr) glmpf::x3_blas_close(blas);
+            cudaFree(w16);
+            cudaFree(gu_d);
+            cudaFree(row_d);
+            if (!lead_ok) return fail("");
+            double dp2 = 0.0, dd2 = 0.0, pr2 = 0.0, dl2 = 0.0, da2 = 0.0, ll2 = 0.0;
             bool pfinite = true;
             for (int j = 0; j < E; ++j) {
                 double sum = 0.0;
@@ -3052,6 +3089,12 @@ bool Glm5Model::fast_helper_check(std::string& err) {
                 dp2 += dp * dp;
                 dd2 += dd * dd;
                 pr2 += (double) ref[(size_t) j] * (double) ref[(size_t) j];
+                double lead = 0.0;
+                for (int r = 0; r < n; ++r) lead += (double) w[r] * lead_rows[(size_t) r * E + j];
+                const double dl = lead - (double) ref[(size_t) j], da = sum - lead;
+                dl2 += dl * dl;
+                da2 += da * da;
+                ll2 += lead * lead;
             }
             const double rel_prompt = pr2 > 0.0 ? std::sqrt(dp2 / pr2) : (dp2 > 0.0 ? INFINITY : 0.0);
             const double rel_own = pr2 > 0.0 ? std::sqrt(dd2 / pr2) : (dd2 > 0.0 ? INFINITY : 0.0);
@@ -3062,6 +3105,15 @@ bool Glm5Model::fast_helper_check(std::string& err) {
             worst_prompt = std::max(worst_prompt, rel_prompt);
             worst_own = std::max(worst_own, rel_own);
             ++prompt_layers;
+            const double rel_lead = ll2 > 0.0 ? std::sqrt(dl2 / ll2) : (dl2 > 0.0 ? INFINITY : 0.0);
+            const double rel_against = ll2 > 0.0 ? std::sqrt(da2 / ll2) : (da2 > 0.0 ? INFINITY : 0.0);
+            std::fprintf(stderr, "glm helper check: CUDA%d layer %d: %d experts: the helper's prompt sum rel_L2 %.3g against "
+                             "the lead's decode sum and %.3g against the lead's own prompt sum; that one %.3g against the "
+                             "lead's decode sum; the helper's prompt sum against the helper's decode sum %.3g\n",
+                         dev_, il, n, rel_prompt, rel_against, rel_lead, rel_own);
+            worst_lead = std::max(worst_lead, rel_lead);
+            worst_against = std::max(worst_against, rel_against);
+            ++lead_layers;
         }
     }
     release();
@@ -3069,13 +3121,20 @@ bool Glm5Model::fast_helper_check(std::string& err) {
         std::fprintf(stderr, "glm helper check: CUDA%d part %d layers [%d, %d): the helper on CUDA%d owns NO expert (%d MoE "
                              "layers) - nothing checked\n", dev_, part_, l0_, lt_, F->helper.device(), moe_layers);
     else {
-        char prompt_s[200];
+        char prompt_s[420];
         if (prompt_layers == 0)
             std::snprintf(prompt_s, sizeof prompt_s, "; no prompt exchange on this link, the prompt path not checked");
         else
             std::snprintf(prompt_s, sizeof prompt_s, "; the prompt exchange's call on %d layers: max rel_L2 %.3g against the "
                                        "lead's kernels, %.3g against the helper's own decode call (limit %s)",
                           prompt_layers, worst_prompt, worst_own, ptol_s);
+        if (lead_layers > 0) {
+            const int at = (int) std::strlen(prompt_s);
+            std::snprintf(prompt_s + at, sizeof prompt_s - (size_t) at,
+                          "; the lead's own prompt products on %d layers: max rel_L2 %.3g against its decode sum, and the "
+                          "helper's prompt sum against them %.3g",
+                          lead_layers, worst_lead, worst_against);
+        }
         std::fprintf(stderr, "glm helper check: CUDA%d part %d layers [%d, %d): %d of %d MoE layers hold helper experts, %d "
                              "checked, a sample of %d experts (up to %d a layer): the pack's bytes (%d of them sent back over the "
                              "link), and the helper on CUDA%d vs CUDA%d's own kernels max rel_L2 %.3g (limit %s)%s\n",

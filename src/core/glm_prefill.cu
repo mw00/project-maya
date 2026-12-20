@@ -779,6 +779,36 @@ void x3_expert_rows(void* blas, cudaStream_t s, uint16_t* w16, int64_t w16_elems
     L.limit = limit;
     x3_run_blas(L, blob, 0, nrows, 0);
 }
+// The prompt path's FP16 lane for one expert over one row, for the helper link's self-check (glm_fast_path.cu's
+// fast_helper_check sets the helper's prompt rows against the lead's own): the way the path takes a matrix MMQ does
+// not cover (expert_f16) - the weights dequantized to FP16, the row in FP16, the two products on the BLAS with FP32
+// sums, the SwiGLU between, and glm-dsa's range guard on h as the path has it.  blas: x3_blas_open's; w16: at least
+// 2 * nff * E + E halves; gu: 2 * nff floats of scratch; out: the row's E floats.  False: a type without the lane,
+// or a product the BLAS refused (its line is printed).
+bool f16_expert_row(void* blas, cudaStream_t s, uint16_t* w16, const uint8_t* blob, int gu_type, int d_type,
+                    size_t down_off, bool guard, float limit, int E, int nff, const float* x, float* gu, float* out) {
+    const float one = 1.0f, zero = 0.0f;
+    const int64_t wgu = (int64_t) 2 * nff * E, wdn = (int64_t) E * nff;
+    if (!mmq::to_f16(gu_type, blob, w16, wgu, s)) return false;
+    uint16_t* X16 = w16 + wgu;
+    maya::kernels::exl3::rows_f16(x, E, nullptr, 1, E, X16, s);
+    cublasStatus_t st = cublasGemmEx((cublasHandle_t) blas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * nff, 1, E, &one, w16,
+                                     CUDA_R_16F, E, X16, CUDA_R_16F, E, &zero, gu, CUDA_R_32F, 2 * nff,
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    blas_ck(st, "gemm f16 expert gate/up");
+    if (st != CUBLAS_STATUS_SUCCESS) return false;
+    gb::swiglu_rows(gu, gu, 1, nff, limit, s, 2 * nff);
+    if (!mmq::to_f16(d_type, blob + down_off, w16, wdn, s)) return false;
+    uint16_t* H16 = w16 + wdn;
+    maya::kernels::exl3::rows_f16(gu, 2 * nff, nullptr, 1, nff, H16, s);
+    if (guard) glmd::f16_guard_rows(gu, 2 * nff, 0, 1, nff, 1, H16, s);
+    st = cublasGemmEx((cublasHandle_t) blas, CUBLAS_OP_T, CUBLAS_OP_N, E, 1, nff, &one, w16, CUDA_R_16F, nff, H16,
+                      CUDA_R_16F, nff, &zero, out, CUDA_R_32F, E, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    blas_ck(st, "gemm f16 expert down");
+    if (st != CUBLAS_STATUS_SUCCESS) return false;
+    if (guard) glmd::f16_guard_after(H16, nff, out, E, E, 1, 0.0f, s);
+    return true;
+}
 }  // namespace glmpf
 
 struct Glm5Model::PrefillState {
