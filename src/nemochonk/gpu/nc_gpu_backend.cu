@@ -24174,9 +24174,10 @@ class cuda_backend final : public backend {
             w.moe_tile_c0 = w.take_i(max_tiles_cap);
             w.moe_n_tiles = w.take_i(1);
             if (native_exl3_) {
-                w.ov_latent = w.take((size_t) std::max<int64_t>(1, L_));
-                w.ov_rwts = w.take((size_t) std::max<uint32_t>(1, k_));
-                w.ov_rids = w.take_i((size_t) std::max<uint32_t>(1, k_));
+                const size_t route_rows = env_flag("MAYA_NC_EXL3_EARLY_PREFILL") == 1 ? (size_t) batch_max_ : 1;
+                w.ov_latent = w.take(route_rows * (size_t) std::max<int64_t>(1, L_));
+                w.ov_rwts = w.take(route_rows * (size_t) std::max<uint32_t>(1, k_));
+                w.ov_rids = w.take_i(route_rows * (size_t) std::max<uint32_t>(1, k_));
             }
             if (cpu_moe_) {
                 w.ov_latent = w.take((size_t) kVerifyWindow * (size_t) std::max<int64_t>(L_, 1));
@@ -35829,7 +35830,9 @@ class cuda_backend final : public backend {
             }
         }
         static const bool early_routes = env_flag("MAYA_NC_EXL3_EARLY_ROUTE") != 0;
-        const bool exl3_early = early_routes && T == 1 && l.ffn_up_exps.packed != nullptr && w.ov_rids != nullptr;
+        static const bool early_prefill = env_flag("MAYA_NC_EXL3_EARLY_PREFILL") == 1;
+        const bool exl3_early = (T == 1 ? early_routes : early_prefill) &&
+                               l.ffn_up_exps.packed != nullptr && w.ov_rids != nullptr;
         if (exl3_early) { dispatch_exl3_routes(l, w, T, st, w.ov_latent, w.ov_rids, w.ov_rwts); }
         if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); }
         else { run_sparse(l, seq, w, pos0, T, st, use_sel, use_d_pos0); }

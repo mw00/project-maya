@@ -3494,7 +3494,13 @@ warmup, use `MAYA_NC_EXPERT_PROFILE` with a profile captured using
 The warmed experts receive eviction priority protection during prefill.
 The cache can adapt normally from the first decode step.
 Set `MAYA_NC_EXL3_CPU_DECODE=1` to run a small number of first-use
-decode misses on the CPU. Repeated choices can move into the GPU cache.
+decode misses on the CPU. `MAYA_NC_EXL3_CPU_DECODE_LIMIT` sets the number of
+cold experts per layer that can use this lane (2 by default), and
+`MAYA_NC_EXL3_CPU_DECODE_USES` sets the number of uses before a cold expert
+can be moved to the GPU (1 by default).
+`MAYA_NC_EXL3_PROFILE_VRAM_PCT` controls the share of the packed cache
+budget used by profile warmup (60% by default). Warm weights share larger
+VRAM allocations to reduce per-matrix overhead.
 
 `MAYA_NC_EXL3_PROFILE=1` prints routed cache statistics, host packing,
 and expert dispatch timings. `MAYA_NC_PPROF=1` prints prefill phase timings. Set
@@ -3502,6 +3508,8 @@ and expert dispatch timings. `MAYA_NC_PPROF=1` prints prefill phase timings. Set
 and `MAYA_NC_EXL3_BATCH_WMMA=0` to submit expert WMMA jobs individually.
 `MAYA_NC_EXL3_WAVE_UPLOAD=0` switches from batched to per-matrix uploads.
 `MAYA_NC_EXL3_EARLY_ROUTE=0` schedules decode routing after attention.
+`MAYA_NC_EXL3_EARLY_PREFILL=1` starts prompt routing before attention,
+and `MAYA_NC_EXL3_BULK_WMMA=1` groups more resident prompt experts per launch.
 `MAYA_NC_EXL3_TILED=0`, `MAYA_NC_EXL3_ASYNC=0`, and
 `MAYA_NC_EXL3_REUSE=0` disable the relevant kernel or cache choices.
 `MAYA_NC_EXL3_REF=1` selects the HIP-accelerated reference scheduler for

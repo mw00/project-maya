@@ -4,6 +4,7 @@
 #include "nc_gguf.h"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <array>
@@ -12,10 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <future>
 #include <list>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace nc {
@@ -30,14 +29,21 @@ void check(cudaError_t status, const char * op) {
 struct device_buffer {
     uint8_t * data = nullptr;
     size_t size = 0;
+    std::shared_ptr<device_buffer> slab;
     device_buffer() = default;
     device_buffer(const device_buffer &) = delete;
     device_buffer & operator=(const device_buffer &) = delete;
-    ~device_buffer() { if (data) { (void) cudaFree(data); } }
+    ~device_buffer() { if (data && !slab) { (void) cudaFree(data); } }
+    void swap(device_buffer & other) {
+        std::swap(data, other.data);
+        std::swap(size, other.size);
+        slab.swap(other.slab);
+    }
     void resize(size_t n) {
         if (n <= size) { return; }
         if (data) {
-            check(cudaFree(data), "free buffer");
+            if (slab) { slab.reset(); }
+            else { check(cudaFree(data), "free buffer"); }
             data = nullptr;
             size = 0;
         }
@@ -155,15 +161,29 @@ __global__ void scatter_projection(const float * src, float * dst, const int32_t
     if (i < rows * width) { dst[(i / width) * stride + perm[i % width]] = src[i]; }
 }
 
+constexpr int bulk_experts = 48;
+constexpr int bulk_rows = 1536;
+
+template<int MaxExperts>
 struct tile_group {
-    unsigned long long weights[x3::kMaxMvJobs];
-    int32_t bounds[x3::kMaxMvJobs + 1];
+    unsigned long long weights[MaxExperts];
+    int32_t bounds[MaxExperts + 1];
 };
 
-__global__ void set_tile_group(tile_group group, unsigned long long * weights, int32_t * bounds, int count) {
+template<int MaxExperts>
+__global__ void set_tile_group(tile_group<MaxExperts> group, unsigned long long * weights, int32_t * bounds, int count) {
     const int i = threadIdx.x;
     if (i < count) { weights[i] = group.weights[i]; }
     if (i <= count) { bounds[i] = group.bounds[i]; }
+}
+
+
+__global__ void expert_relu2_half(const float * hidden, uint16_t * half, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float h = fmaxf(0.0f, 16.0f * tanhf(hidden[i] * 0.0625f));
+        reinterpret_cast<__half *>(half)[i] = __float2half_rn(h * h);
+    }
 }
 
 __global__ void set_tile_bounds(int32_t * bounds, int rows) {
@@ -197,52 +217,88 @@ void cpu_product(const exl3_mat & m, const float * x, int rows, float * result, 
         partials[r] = result + (size_t) r * m.n;
     }
     if (rows <= x3cpu::kExl3CpuMaxN) {
-        std::array<std::array<float, 128>, x3cpu::kExl3CpuMaxN> accum{};
-        std::array<float *, x3cpu::kExl3CpuMaxN> bands{};
-        for (int r = 0; r < rows; ++r) { bands[r] = accum[r].data(); }
-        for (int col = 0; col < m.n; col += 128) {
-            x3cpu::exl3_cpu_band_acc_n(part, inputs.data(), rows, col, 0, m.k / 16, bands.data());
-            for (int r = 0; r < rows; ++r) {
-                x3cpu::exl3_cpu_band_out(part, bands[r], scratch.sums[r], col, partials[r] + col);
-            }
+        x3cpu::exl3_cpu_rows_acc_n(part, inputs.data(), rows, 0, m.k / 16, partials.data());
+    } else {
+        scratch.gemm.resize(x3cpu::exl3_cpu_gemm_scratch() + 16);
+        auto * tmp = reinterpret_cast<float *>(((uintptr_t) scratch.gemm.data() + 63) & ~uintptr_t(63));
+        std::array<float *, cpu_prefill_max_rows> bands{};
+        for (int col = 0; col < m.n; col += 512) {
+            for (int r = 0; r < rows; ++r) { bands[r] = partials[r] + col; }
+            x3cpu::exl3_cpu_band_gemm(part, inputs.data(), rows, col, std::min(4, (m.n - col) / 128), bands.data(), tmp);
         }
-        return;
-    }
-    scratch.gemm.resize(x3cpu::exl3_cpu_gemm_scratch() + 16);
-    auto * tmp = reinterpret_cast<float *>(((uintptr_t) scratch.gemm.data() + 63) & ~uintptr_t(63));
-    std::array<float *, cpu_prefill_max_rows> bands{};
-    for (int col = 0; col < m.n; col += 512) {
-        for (int r = 0; r < rows; ++r) { bands[r] = partials[r] + col; }
-        x3cpu::exl3_cpu_band_gemm(part, inputs.data(), rows, col, std::min(4, (m.n - col) / 128), bands.data(), tmp);
     }
     for (int r = 0; r < rows; ++r) {
         for (int col = 0; col < m.n; col += 128) {
-            std::array<float, 128> out;
-            x3cpu::exl3_cpu_band_out(part, partials[r] + col, scratch.sums[r], col, out.data());
-            std::copy(out.begin(), out.end(), partials[r] + col);
+            float * band = partials[r] + col;
+            x3cpu::exl3_cpu_band_out(part, band, scratch.sums[r], col, band);
         }
     }
 }
 
-void cpu_single_product(const exl3_mat & m, const float * x, float * result, thread_pool & pool) {
-    x3cpu::Exl3Part part{};
-    part.trellis = m.trellis;
-    part.suh = m.suh;
-    part.svh = m.svh;
-    part.k = m.k;
-    part.n = m.n;
-    part.k2 = m.k2;
-    std::vector<float> rotated(m.k);
-    const float sum = x3cpu::exl3_cpu_prepare(part, x, rotated.data());
-    pool.parallel_for(m.n / 128, [&](int64_t first, int64_t end) {
-        for (int64_t band = first; band < end; ++band) {
-            const int col = (int) band * 128;
+void cpu_single_batch(const exl3_mat * const * matrices, const float * const * x, float * const * result,
+                      int jobs, thread_pool & pool, bool relu2) {
+    constexpr int max_jobs = 8;
+    const int width = matrices[0]->k;
+    const int bands = matrices[0]->n / 128;
+    std::array<x3cpu::Exl3Part, max_jobs> parts{};
+    std::array<float, max_jobs> sums{};
+    thread_local std::vector<float> rotated;
+    rotated.resize((size_t) jobs * width);
+    for (int j = 0; j < jobs; ++j) {
+        const auto & m = *matrices[j];
+        auto & part = parts[j];
+        part.trellis = m.trellis;
+        part.suh = m.suh;
+        part.svh = m.svh;
+        part.k = m.k;
+        part.n = m.n;
+        part.k2 = m.k2;
+        sums[j] = x3cpu::exl3_cpu_prepare(part, x[j], rotated.data() + (size_t) j * width);
+    }
+    const float * prepared = rotated.data();
+    pool.parallel_for((int64_t) jobs * bands, [&](int64_t first, int64_t end) {
+        for (int64_t id = first; id < end; ++id) {
+            const int j = (int) (id / bands), col = (int) (id % bands) * 128;
+            const auto & part = parts[j];
             std::array<float, 128> acc;
-            x3cpu::exl3_cpu_band_acc(part, rotated.data(), col, 0, m.k / 16, acc.data());
-            x3cpu::exl3_cpu_band_out(part, acc.data(), sum, col, result + col);
+            x3cpu::exl3_cpu_band_acc(part, prepared + (size_t) j * width, col, 0, width / 16, acc.data());
+            auto * out = result[j] + col;
+            x3cpu::exl3_cpu_band_out(part, acc.data(), sums[j], col, out);
+            if (relu2) {
+                for (int i = 0; i < 128; ++i) {
+                    const float act = out[i] > 0.0f ? 16.0f * std::tanh(out[i] * 0.0625f) : 0.0f;
+                    out[i] = act * act;
+                }
+            }
         }
     }, 0);
 }
+
+class cpu_submission {
+public:
+    ~cpu_submission() {
+        // Keep work's captured buffers alive if GPU submission throws.
+        if (worker_) { try { wait(); } catch (...) {} }
+    }
+
+    template<class F>
+    void start(thread_pool & worker, F work) {
+        task_ = [work = std::move(work)](int64_t, int64_t) { work(); };
+        worker.start(1, task_);
+        worker_ = &worker;
+    }
+
+    bool active() const { return worker_ != nullptr; }
+
+    void wait() {
+        auto * worker = std::exchange(worker_, nullptr);
+        worker->wait();
+    }
+
+private:
+    thread_pool * worker_ = nullptr;
+    std::function<void(int64_t, int64_t)> task_;
+};
 
 bool enabled(const char * name) {
     const char * v = std::getenv(name);
@@ -276,6 +332,8 @@ public:
         async_ = enabled("MAYA_NC_EXL3_ASYNC") && uploads_.init();
         reuse_ = enabled("MAYA_NC_EXL3_REUSE");
         batch_wmma_ = enabled("MAYA_NC_EXL3_BATCH_WMMA");
+        const char * bulk = std::getenv("MAYA_NC_EXL3_BULK_WMMA");
+        bulk_wmma_ = bulk && std::atoi(bulk) != 0;
         const char * fast = std::getenv("MAYA_NC_EXL3_FAST_DECODE");
         fast_decode_ = fast && std::atoi(fast) != 0;
         wave_upload_ = enabled("MAYA_NC_EXL3_WAVE_UPLOAD");
@@ -283,6 +341,12 @@ public:
         cpu_prefill_ = cpu_prefill && std::atoi(cpu_prefill) != 0 && x3cpu::exl3_cpu_vector();
         const char * cpu_decode = std::getenv("MAYA_NC_EXL3_CPU_DECODE");
         cpu_decode_ = cpu_decode && std::atoi(cpu_decode) != 0 && x3cpu::exl3_cpu_vector();
+        if (const char * limit = std::getenv("MAYA_NC_EXL3_CPU_DECODE_LIMIT")) {
+            cpu_decode_limit_ = std::clamp(std::atoi(limit), 1, 8);
+        }
+        if (const char * uses = std::getenv("MAYA_NC_EXL3_CPU_DECODE_USES")) {
+            cpu_decode_uses_ = std::clamp(std::atoi(uses), 1, 8);
+        }
         if (const char * rows = std::getenv("MAYA_NC_EXL3_CPU_PREFILL_ROWS")) {
             cpu_prefill_rows_ = std::clamp(std::atoi(rows), 1, cpu_prefill_max_rows);
         }
@@ -340,7 +404,7 @@ public:
     }
     const std::string & description() const override { return description_; }
     uint64_t bytes() const override {
-        return weight_bytes_ + dense_bytes_ + projected_.size + group_input_.size + group_ptrs_.size +
+        return weight_bytes_ + dense_bytes_ + projected_.size + group_input_.size + group_ptrs_.size + bulk_ptrs_.size +
                prefill_banks_[0].storage.size + prefill_banks_[1].storage.size +
                input_.size + output_.size + tile_input_.size + tile_bounds_.size +
                latent_.size + metadata_.size + hidden_.size + expert_slots_.size;
@@ -438,16 +502,42 @@ public:
         size_t free = 0, total = 0;
         check(cudaMemGetInfo(&free, &total), "budget profiled expert residency");
         if (free <= reserve_) { return 0; }
-        const uint64_t limit = std::min<uint64_t>(cap_, free - reserve_) * 3 / 5;
+        const char * fraction = std::getenv("MAYA_NC_EXL3_PROFILE_VRAM_PCT");
+        const auto pct = (uint64_t) (fraction ? std::clamp(std::atoi(fraction), 0, 95) : 60);
+        const uint64_t budget = std::min<uint64_t>(cap_, free - reserve_);
+        const uint64_t limit = budget / 100 * pct;
+        constexpr uint64_t placement_margin = 16u << 20;
+        constexpr uint64_t slab_bytes = 64u << 20;
         size_t loaded = 0;
-        for (const auto & [up, down] : ranked) {
-            const size_t pair = packed_bytes(*up) + packed_bytes(*down);
-            if (weight_bytes_ + pair > limit) { break; }
-            (void) get(*up);
-            (void) get(*down);
-            index_.at(up)->profiled = true;
-            index_.at(down)->profiled = true;
-            ++loaded;
+        while (loaded < ranked.size() && weight_bytes_ < limit) {
+            check(cudaMemGetInfo(&free, &total), "check expert warmup capacity");
+            if (free <= reserve_ + placement_margin) { break; }
+            const uint64_t space = std::min({(uint64_t) free - reserve_ - placement_margin,
+                                              limit - weight_bytes_, slab_bytes});
+            size_t end = loaded, bytes = 0;
+            while (end < ranked.size()) {
+                const auto & [up, down] = ranked[end];
+                const size_t pair = packed_bytes(*up) + packed_bytes(*down);
+                if (pair > space - bytes) { break; }
+                bytes += pair;
+                ++end;
+            }
+            if (end == loaded) { break; }
+            auto slab = std::make_shared<device_buffer>();
+            slab->resize(bytes);
+            size_t offset = 0;
+            for (; loaded < end; ++loaded) {
+                const auto & [up, down] = ranked[loaded];
+                for (const auto * src : {up, down}) {
+                    device_buffer part;
+                    part.slab = slab;
+                    part.data = slab->data + offset;
+                    part.size = packed_bytes(*src);
+                    offset += part.size;
+                    load_weight(*src, part, false, false);
+                    index_.at(src)->profiled = true;
+                }
+            }
         }
         check(cudaStreamSynchronize(stream_), "finish warming profiled experts");
         protect_profiled_ = loaded != 0;
@@ -645,6 +735,15 @@ private:
             }
         }
         const int n_resident = (int) expert_order_.size();
+        int n_bulk = 0;
+        if (bulk_wmma_ && tiled_ && batch_wmma_ && device_io && tokens >= 128 && n_resident &&
+            cap_ >= (256u << 20) && bulk_compatible(up[0]) && bulk_compatible(down[0])) {
+            const auto until = std::stable_partition(expert_order_.begin(), expert_order_.end(), [&](int e) {
+                return counts_[e] >= 16 && counts_[e] <= tile_rows &&
+                       tile_compatible(up[0], up[e]) && tile_compatible(down[0], down[e]);
+            });
+            n_bulk = (int) (until - expert_order_.begin());
+        }
         const bool cpu_prefill = cpu_prefill_ && device_io && tokens >= 64;
         const bool cpu_decode = cpu_decode_ && device_io && tokens == 1;
         std::vector<int> cpu_experts;
@@ -654,11 +753,18 @@ private:
             const bool resident_up = device_io && index_.count(&up[e]) != 0;
             const bool resident_down = device_io && index_.count(&down[e]) != 0;
             if (resident_up && resident_down) { continue; }
-            const bool decode_first_use = cpu_decode && !resident_up && !resident_down &&
-                                          decode_seen_.insert(&up[e]).second;
-            if ((cpu_prefill || decode_first_use) && !resident_up && !resident_down &&
-                cpu_rows + counts_[e] <= pairs / 4 && counts_[e] <= cpu_prefill_rows_ &&
-                cpu_product_supported(up[e]) && cpu_product_supported(down[e])) {
+            const bool cpu_candidate = !resident_up && !resident_down &&
+                                       counts_[e] <= cpu_prefill_rows_ &&
+                                       cpu_product_supported(up[e]) && cpu_product_supported(down[e]);
+            bool use_cpu = cpu_candidate && cpu_prefill && cpu_rows + counts_[e] <= pairs / 4;
+            if (cpu_candidate && cpu_decode && cpu_rows + counts_[e] <= cpu_decode_limit_) {
+                auto & uses = decode_seen_[&up[e]];
+                if (uses < cpu_decode_uses_) {
+                    ++uses;
+                    use_cpu = true;
+                }
+            }
+            if (use_cpu) {
                 cpu_experts.push_back(e);
                 cpu_rows += counts_[e];
             } else {
@@ -689,25 +795,32 @@ private:
                 sum_order_[t * topk + token_counts_[t]++] = j;
             }
         }
-        std::future<void> cpu_task;
+        cpu_submission cpu_task;
         if (cpu_rows) {
             if (cpu_decode) { cpu_decode_rows_ += cpu_rows; }
             else { cpu_rows_ += cpu_rows; }
             prepare_cpu_prefill((size_t) tokens * width, (size_t) cpu_rows * width, latent);
-            cpu_task = std::async(std::launch::async, [&, gpu_pairs] {
+            cpu_task.start(*cpu_coordinator_, [&, gpu_pairs] {
                 check(cudaSetDevice(device_), "select CPU lane transfer device");
                 check(cudaStreamSynchronize(cpu_transfer_), "read CPU expert activations");
                 if (cpu_decode) {
-                    std::vector<float> hidden(ff);
-                    for (int e : cpu_experts) {
-                        cpu_single_product(up[e], cpu_input_, hidden.data(), *cpu_pool_);
-                        for (float & h : hidden) {
-                            const float act = std::max(0.0f, 16.0f * std::tanh(h * 0.0625f));
-                            h = act * act;
-                        }
-                        cpu_single_product(down[e], hidden.data(),
-                                           cpu_output_ + (size_t) (offsets_[e] - gpu_pairs) * width, *cpu_pool_);
+                    constexpr int max_jobs = 8;
+                    std::array<const exl3_mat *, max_jobs> up_mats{}, down_mats{};
+                    std::array<const float *, max_jobs> inputs{}, hidden_inputs{};
+                    std::array<float *, max_jobs> hidden_outputs{}, output{};
+                    thread_local std::vector<float> hidden;
+                    const int jobs = (int) cpu_experts.size();
+                    hidden.resize((size_t) jobs * ff);
+                    for (int i = 0; i < jobs; ++i) {
+                        const int e = cpu_experts[i];
+                        up_mats[i] = &up[e];
+                        down_mats[i] = &down[e];
+                        inputs[i] = cpu_input_;
+                        hidden_inputs[i] = hidden_outputs[i] = hidden.data() + (size_t) i * ff;
+                        output[i] = cpu_output_ + (size_t) (offsets_[e] - gpu_pairs) * width;
                     }
+                    cpu_single_batch(up_mats.data(), inputs.data(), hidden_outputs.data(), jobs, *cpu_pool_, true);
+                    cpu_single_batch(down_mats.data(), hidden_inputs.data(), output.data(), jobs, *cpu_pool_, false);
                     return;
                 }
                 cpu_pool_->parallel_for((int64_t) cpu_experts.size(), [&](int64_t first, int64_t end) {
@@ -724,7 +837,7 @@ private:
                         }
                         cpu_product(up[e], input.data(), rows, hidden.data(), scratch);
                         for (float & h : hidden) {
-                            const float act = std::max(0.0f, 16.0f * std::tanh(h * 0.0625f));
+                            const float act = h > 0.0f ? 16.0f * std::tanh(h * 0.0625f) : 0.0f;
                             h = act * act;
                         }
                         cpu_product(down[e], hidden.data(), rows,
@@ -739,16 +852,18 @@ private:
         const size_t latent_bytes = (size_t) tokens * width * sizeof(float);
         grow(metadata_, 2 * route_bytes + (device_io ? 0 : weight_bytes));
         if (!device_io) { grow(latent_, latent_bytes); }
-        grow(input_, (size_t) max_batch * width * sizeof(float));
-        grow(hidden_, (size_t) max_batch * ff * sizeof(float));
+        const int scratch_rows = n_bulk ? bulk_rows : max_batch;
+        grow(input_, (size_t) scratch_rows * width * sizeof(float));
+        grow(hidden_, (size_t) scratch_rows * ff * sizeof(float));
         grow(expert_slots_, (size_t) pairs * width * sizeof(float));
         if (!device_io) { grow(output_, latent_bytes); }
         const int min_tile_rows = device_io && batch_wmma_ ? 16 : tile_min;
         if (tiled_ && tokens >= min_tile_rows) {
             prepare_tiles(std::max(width, ff));
             if (device_io && batch_wmma_) {
-                grow(group_input_, (size_t) max_batch * std::max(width, ff) * sizeof(uint16_t));
-                grow(group_ptrs_, sizeof(tile_group));
+                grow(group_input_, (size_t) scratch_rows * std::max(width, ff) * sizeof(uint16_t));
+                grow(group_ptrs_, sizeof(tile_group<x3::kMaxMvJobs>));
+                if (n_bulk) { grow(bulk_ptrs_, sizeof(tile_group<bulk_experts>)); }
             }
         }
         auto * d_routes = reinterpret_cast<int32_t *>(metadata_.data);
@@ -794,6 +909,40 @@ private:
         std::array<x3::MvJob, x3::kMaxMvJobs> ups{}, downs{};
         size_t ordinal = 0;
         int pos = 0;
+        while (ordinal < (size_t) n_bulk) {
+            const int begin = pos;
+            int jobs = 0, max_rows = 0;
+            tile_group<bulk_experts> up_tiles{}, down_tiles{};
+            std::array<const exl3_mat *, 2 * bulk_experts> locked{};
+            x3::Mat up_shape{}, down_shape{};
+            while (ordinal < (size_t) n_bulk && jobs < bulk_experts) {
+                const int e = expert_order_[ordinal];
+                const int rows = counts_[e];
+                if (pos - begin + rows > bulk_rows) { break; }
+                if (!index_.count(&up[e])) { uploaded_[phase] += packed_bytes(up[e]); }
+                up_shape = get(up[e], locked.data(), 2 * jobs);
+                locked[2 * jobs] = &up[e];
+                if (!index_.count(&down[e])) { uploaded_[phase] += packed_bytes(down[e]); }
+                down_shape = get(down[e], locked.data(), 2 * jobs + 1);
+                locked[2 * jobs + 1] = &down[e];
+                up_tiles.weights[jobs] = reinterpret_cast<unsigned long long>(up_shape.trellis);
+                down_tiles.weights[jobs] = reinterpret_cast<unsigned long long>(down_shape.trellis);
+                pos += rows;
+                max_rows = std::max(max_rows, rows);
+                ++jobs;
+                up_tiles.bounds[jobs] = down_tiles.bounds[jobs] = pos - begin;
+                ++ordinal;
+            }
+            const int rows = pos - begin;
+            gather_expert_inputs<<<grid(rows * width), block_size, 0, stream_>>>(d_latent, d_routes, d_input, begin, rows, width, topk);
+            check(cudaGetLastError(), "gather bulk routed activations");
+            auto * half = reinterpret_cast<uint16_t *>(group_input_.data);
+            x3::rows_f16(d_input, width, nullptr, rows, width, half, stream_);
+            bulk_tile_product(up_tiles, up_shape, jobs, max_rows, half, d_hidden);
+            expert_relu2_half<<<grid(rows * ff), block_size, 0, stream_>>>(d_hidden, half, rows * ff);
+            check(cudaGetLastError(), "activate bulk routed rows");
+            bulk_tile_product(down_tiles, down_shape, jobs, max_rows, half, d_slots + (size_t) begin * width);
+        }
         while (pos < gpu_pairs) {
             const int begin = pos;
             int jobs = 0, locked = 0;
@@ -869,9 +1018,9 @@ private:
                 bank->used = true;
             }
         }
-        if (cpu_task.valid()) {
+        if (cpu_task.active()) {
             const auto start_wait = profile_ ? clock::now() : clock::time_point{};
-            cpu_task.get();
+            cpu_task.wait();
             if (profile_) {
                 double & wait = cpu_decode ? cpu_decode_wait_ms_ : cpu_wait_ms_;
                 wait += elapsed_ms(start_wait, clock::now());
@@ -924,7 +1073,7 @@ private:
     cudaStream_t stream_ = nullptr;
     uint64_t dense_bytes_ = 0;
     std::unordered_map<const exl3_mat *, std::unique_ptr<weight>> dense_;
-    device_buffer projected_, group_input_, group_ptrs_;
+    device_buffer projected_, group_input_, group_ptrs_, bulk_ptrs_;
     struct prefill_bank {
         device_buffer storage;
         uint8_t * host = nullptr;
@@ -955,6 +1104,9 @@ private:
 
     void prepare_cpu_prefill(size_t input, size_t output, const float * latent) {
         if (!cpu_pool_) { cpu_pool_ = std::make_unique<thread_pool>(std::min(8, physical_core_count())); }
+        if (!cpu_coordinator_) {
+            cpu_coordinator_ = std::make_unique<thread_pool>(1, std::vector<int>{}, 0, false);
+        }
         if (!cpu_transfer_) {
             check(cudaStreamCreateWithFlags(&cpu_transfer_, cudaStreamNonBlocking), "create CPU prefill transfer stream");
         }
@@ -969,8 +1121,9 @@ private:
     cudaStream_t cpu_transfer_ = nullptr;
     float * cpu_input_ = nullptr, * cpu_output_ = nullptr;
     size_t cpu_input_capacity_ = 0, cpu_output_capacity_ = 0;
-    std::unique_ptr<thread_pool> cpu_pool_;
-    std::unordered_set<const exl3_mat *> decode_seen_;
+    std::unique_ptr<thread_pool> cpu_pool_, cpu_coordinator_;
+    std::unordered_map<const exl3_mat *, uint8_t> decode_seen_;
+    int cpu_decode_limit_ = 2, cpu_decode_uses_ = 1;
     uint64_t cpu_rows_ = 0, cpu_decode_rows_ = 0;
     double cpu_wait_ms_ = 0, cpu_decode_wait_ms_ = 0;
 
@@ -982,7 +1135,7 @@ private:
     double pack_ms_ = 0, dma_ms_ = 0, route_wait_ms_ = 0, decode_submit_ms_ = 0;
     uint64_t wave_count_ = 0;
     bool wave_upload_ = false;
-    bool batch_wmma_ = false, prefill_stage_ = false, fast_decode_ = false;
+    bool batch_wmma_ = false, prefill_stage_ = false, fast_decode_ = false, bulk_wmma_ = false;
     std::array<prefill_bank, 2> prefill_banks_{};
     size_t prefill_next_ = 0;
     int32_t * route_ids_ = nullptr;
@@ -1112,9 +1265,40 @@ private:
         x3::set_down(a, half, m.k, y, ys ? ys : m.n, stream_);
         if (x3::launch_errors() != prior) { throw error("EXL3 HIP: tiled product launch failed"); }
     }
-    static bool tile_compatible(const x3::Mat & a, const x3::Mat & b) {
+    template<class Mat>
+    static bool tile_compatible(const Mat & a, const Mat & b) {
         return a.k == b.k && a.n == b.n && a.cb == b.cb && a.k2 == b.k2 &&
                a.ld == b.ld && a.ld == a.n / 16;
+    }
+
+    static bool bulk_compatible(const exl3_mat & m) {
+        return m.ld == m.n / 16 && m.cb >= 0 && m.cb <= 2 &&
+               (m.k2 == 2 || m.k2 == 4 || m.k2 == 6 || m.k2 == 8);
+    }
+
+    void bulk_tile_product(const tile_group<bulk_experts> & group, const x3::Mat & m, int count,
+                           int max_rows, const uint16_t * input, float * result) {
+        auto * ptrs = reinterpret_cast<unsigned long long *>(bulk_ptrs_.data);
+        auto * bounds = reinterpret_cast<int32_t *>(ptrs + bulk_experts);
+        set_tile_group<<<1, 64, 0, stream_>>>(group, ptrs, bounds, count);
+        check(cudaGetLastError(), "set bulk WMMA bounds");
+        x3::SetArgs a;
+        a.mix.n = 1;
+        a.mix.hi[0] = UINT64_MAX;
+        auto & layout = a.mix.lay[0];
+        layout.cb = m.cb;
+        for (int & k2 : layout.k2) { k2 = m.k2; }
+        layout.suh[2] = reinterpret_cast<const uint8_t *>(m.suh) - reinterpret_cast<const uint8_t *>(m.trellis);
+        layout.svh[2] = reinterpret_cast<const uint8_t *>(m.svh) - reinterpret_cast<const uint8_t *>(m.trellis);
+        a.eptr = ptrs;
+        a.n_exp = count;
+        a.bounds = bounds;
+        a.max_rows = max_rows;
+        a.n_embd = m.n;
+        a.n_ff = m.k;
+        const int prior = x3::launch_errors();
+        x3::set_down(a, input, m.k, result, m.n, stream_);
+        if (x3::launch_errors() != prior) { throw error("EXL3 HIP: bulk WMMA product launch failed"); }
     }
 
     bool launch_tile_group(const x3::MvJob * jobs, int count) {
@@ -1125,7 +1309,7 @@ private:
         layout.suh[2] = reinterpret_cast<const uint8_t *>(m.suh) - reinterpret_cast<const uint8_t *>(m.trellis);
         layout.svh[2] = reinterpret_cast<const uint8_t *>(m.svh) - reinterpret_cast<const uint8_t *>(m.trellis);
         if (!x3::mixed_supported(layout)) { return false; }
-        tile_group group{};
+        tile_group<x3::kMaxMvJobs> group{};
         int max_rows = 0;
         for (int j = 0; j < count; ++j) {
             group.weights[j] = reinterpret_cast<unsigned long long>(jobs[j].m->trellis);
@@ -1188,8 +1372,7 @@ private:
                 if (replacement && !replacement->data && it->storage.size == n) {
                     // The old work stays ordered on the compute stream. The next
                     // upload fences against it before overwriting the allocation.
-                    std::swap(replacement->data, it->storage.data);
-                    std::swap(replacement->size, it->storage.size);
+                    replacement->swap(it->storage);
                 } else {
                     check(cudaStreamSynchronize(stream_), "complete work before cache eviction");
                 }
@@ -1220,22 +1403,28 @@ private:
             weights_.splice(weights_.begin(), weights_, i->second);
             return i->second->mat;
         }
-        const size_t packed = x3::trellis_bytes_k2(src.k, src.n, src.k2);
-        const size_t up = (size_t) src.k * sizeof(uint16_t), down = (size_t) src.n * sizeof(uint16_t);
-        const size_t n = packed + up + down;
+        const size_t n = packed_bytes(src);
         // A cap below one matrix permits streaming that matrix by itself.
         device_buffer replacement;
         while (weight_bytes_ + n > cap_ && evict(keep, count, reuse_ ? &replacement : nullptr, n)) {}
+        if (reuse_ && !replacement.data) {
+            size_t free = 0, total = 0;
+            check(cudaMemGetInfo(&free, &total), "check expert cache room");
+            if (free <= reserve_ || n > free - reserve_) { (void) evict(keep, count, &replacement, n); }
+        }
         const bool reused = replacement.data != nullptr;
         if (!reused) { room(n, keep, count); }
+        return load_weight(src, replacement, reused, prior_uses_complete);
+    }
+
+    const x3::Mat & load_weight(const exl3_mat & src, device_buffer & storage, bool reused, bool prior_uses_complete) {
+        const size_t packed = x3::trellis_bytes_k2(src.k, src.n, src.k2);
+        const size_t up = (size_t) src.k * sizeof(uint16_t), down = (size_t) src.n * sizeof(uint16_t);
+        const size_t n = packed + up + down;
         auto item = weights_.emplace(weights_.begin(), &src);
         try {
-            if (reused) {
-                std::swap(item->storage.data, replacement.data);
-                std::swap(item->storage.size, replacement.size);
-            } else {
-                item->storage.resize(n);
-            }
+            item->storage.swap(storage);
+            if (!item->storage.data) { item->storage.resize(n); }
             uint8_t * base = item->storage.data;
             if (async_ && n <= weight_uploads::slot_bytes) {
                 uploads_.copy(base, src, packed, up, down, reused && !prior_uses_complete, stream_);
