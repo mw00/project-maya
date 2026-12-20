@@ -10,6 +10,7 @@
 #include "q4t_kvarn.h"
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -68,13 +69,14 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     kv.v_off = k ? 4 * tile_bytes(k) : 256 * q4a_kv_row_bytes(q4 ? q4a_kv_q4_0 : q4a_kv_q8_0, hd);
     kv.page_bytes = kv.v_off + (v ? 4 * tile_bytes(v) : 256 * q4a_kv_row_bytes(q8 ? q4a_kv_q8_0 : q4a_kv_q4_0, hd));
     kv.pages = mem.make<uint8_t>(kv.max_pages * kv.page_bytes);
-    if (stream) {
+    const auto enable_stream = [&](auto & kv) {
         kv.clock_layout = q4::kv_clock::layout::make(kv.n_ctx, 4096, 1, hd, k, v, q4, kv.v_q4);
         kv.clock_slot_bytes = kv.clock_layout.bytes;
         kv.clock_base = mem.make<uint8_t>(2 * kv.clock_slot_bytes);
         std::fill_n(kv.clock_base, 2 * kv.clock_slot_bytes, uint8_t(0));
         kv.clock_prefetch = prefetch;
-    }
+    };
+    if (stream) enable_stream(kv);
     kv.ring_cells = kv.n_ctx;
     kv.ring_v_off = kv.ring_cells * hd * 2;
     kv.ring_slot_bytes = 2 * kv.ring_v_off;
@@ -168,6 +170,43 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
 #endif
     q4g_attn(nullptr, a, Batch);
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    if (k && !stream) {
+        // Replay the resident selection unchanged, with a cold CLOCK for each policy.
+        auto streamed = a;
+        enable_stream(streamed.kv);
+        constexpr int count = tcap * nh * hd;
+        streamed.out = mem.make<float>(count);
+        streamed.pregate = mem.make<float>(count);
+#if defined(Q4_TEST_PACKED_PF)
+        auto * scratch = Fast ? mem.make<uint16_t>(64 + kv.n_ctx * hd * 2) : nullptr;
+#endif
+        for (bool fill_tail : {false, true}) {
+            auto & cache_kv = streamed.kv;
+            cache_kv.clock_prefetch = fill_tail;
+            std::fill_n(cache_kv.clock_base, 2 * cache_kv.clock_slot_bytes, uint8_t(0));
+            std::memset(streamed.out, 0xff, count * sizeof(float));
+            std::memset(streamed.pregate, 0xff, count * sizeof(float));
+#if defined(Q4_TEST_PACKED_PF)
+            if constexpr (Fast) {
+                if (!q4g_attn_pf_packed(nullptr, streamed, scratch, kv.n_ctx) ||
+                    cudaDeviceSynchronize() != cudaSuccess || *reinterpret_cast<int *>(scratch)) return false;
+            } else
+#endif
+            {
+                q4g_attn(nullptr, streamed, Batch);
+                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+            }
+            const q4::kv_clock::cache live(cache_kv.clock_layout, cache_kv.clock_base + cache_kv.clock_slot_bytes);
+            if (live.lookup(0) < 0 || std::memcmp(a.out, streamed.out, count * sizeof(float)) ||
+                std::memcmp(a.pregate, streamed.pregate, count * sizeof(float))) {
+                std::fprintf(stderr, "CLOCK parity failed K=%d V=%d tail=%d fa2=%d prefetch=%d\n",
+                             k, v, tail, int(Fast), int(fill_tail));
+                return false;
+            }
+        }
+        std::printf("CLOCK parity K=%d V=%d tail=%d fa2=%d prefetch=0,1 bytes=%zu per policy\n",
+                    k, v, tail, int(Fast), 2 * count * sizeof(float));
+    }
     if (stream && !Fast) {
         const q4::kv_clock::cache idle(kv.clock_layout, kv.clock_base);
         const q4::kv_clock::cache live(kv.clock_layout, kv.clock_base + kv.clock_slot_bytes);
