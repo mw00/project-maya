@@ -310,7 +310,7 @@ struct args {
 };
 
 // the Attribution Notice of the engine's licence (the Project Maya Attribution License 1.0; LICENSES.md quotes it):
-// --version prints it as its second line, as the licence's condition 2(b) asks of --version and --help
+// printed by --version and --help as the licence's condition 2(b) asks
 const char * const ATTRIBUTION_NOTICE =
     "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya";
 
@@ -1015,7 +1015,7 @@ int run(int argc, char ** argv) {
     args              a;
     const std::string bad = parse_args(argc, argv, a);
     if (a.help) {
-        std::cout << USAGE;
+        std::cout << USAGE << "\n" << ATTRIBUTION_NOTICE << "\n";
         std::cout.flush();
         return 0;
     }
