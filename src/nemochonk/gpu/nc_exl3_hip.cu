@@ -3,19 +3,25 @@
 #include "nc_exl3.h"
 #include "nc_gguf.h"
 #include "maya/kernels/exl3.hpp"
+#include "maya/kernels/cpu/exl3_cpu.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <list>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace nc {
 namespace {
 namespace x3 = maya::kernels::exl3;
+namespace x3cpu = maya::kernels::cpu;
 
 void check(cudaError_t status, const char * op) {
     if (status != cudaSuccess) { throw error(std::string("EXL3 HIP: ") + op + ": " + cudaGetErrorString(status)); }
@@ -73,6 +79,15 @@ public:
         slot.used = true;
         check(cudaStreamWaitEvent(compute, slot.ready, 0), "wait for packed matrix");
     }
+    void copy_wave(uint8_t * destination, const uint8_t * source, size_t bytes, cudaStream_t compute,
+                   cudaEvent_t last_use, cudaEvent_t uploaded, cudaEvent_t copy_start) {
+        if (last_use) { check(cudaStreamWaitEvent(stream_, last_use, 0), "wait for staging bank"); }
+        if (copy_start) { check(cudaEventRecord(copy_start, stream_), "time expert wave"); }
+        check(cudaMemcpyAsync(destination, source, bytes, cudaMemcpyHostToDevice, stream_), "upload expert wave");
+        check(cudaEventRecord(uploaded, stream_), "record expert wave upload");
+        check(cudaStreamWaitEvent(compute, uploaded, 0), "wait for expert wave");
+    }
+
 private:
     struct staging_slot {
         uint8_t * data = nullptr;
@@ -156,6 +171,79 @@ __global__ void set_tile_bounds(int32_t * bounds, int rows) {
     bounds[1] = rows;
 }
 
+constexpr int cpu_prefill_max_rows = 32;
+
+struct cpu_product_scratch {
+    std::vector<float> rotated;
+    std::vector<float> gemm;
+    std::array<float, cpu_prefill_max_rows> sums{};
+};
+
+void cpu_product(const exl3_mat & m, const float * x, int rows, float * result, cpu_product_scratch & scratch) {
+    x3cpu::Exl3Part part{};
+    part.trellis = m.trellis;
+    part.suh = m.suh;
+    part.svh = m.svh;
+    part.k = m.k;
+    part.n = m.n;
+    part.k2 = m.k2;
+    scratch.rotated.resize((size_t) rows * m.k);
+    std::array<const float *, cpu_prefill_max_rows> inputs{};
+    std::array<float *, cpu_prefill_max_rows> partials{};
+    for (int r = 0; r < rows; ++r) {
+        float * dst = scratch.rotated.data() + (size_t) r * m.k;
+        scratch.sums[r] = x3cpu::exl3_cpu_prepare(part, x + (size_t) r * m.k, dst);
+        inputs[r] = dst;
+        partials[r] = result + (size_t) r * m.n;
+    }
+    if (rows <= x3cpu::kExl3CpuMaxN) {
+        std::array<std::array<float, 128>, x3cpu::kExl3CpuMaxN> accum{};
+        std::array<float *, x3cpu::kExl3CpuMaxN> bands{};
+        for (int r = 0; r < rows; ++r) { bands[r] = accum[r].data(); }
+        for (int col = 0; col < m.n; col += 128) {
+            x3cpu::exl3_cpu_band_acc_n(part, inputs.data(), rows, col, 0, m.k / 16, bands.data());
+            for (int r = 0; r < rows; ++r) {
+                x3cpu::exl3_cpu_band_out(part, bands[r], scratch.sums[r], col, partials[r] + col);
+            }
+        }
+        return;
+    }
+    scratch.gemm.resize(x3cpu::exl3_cpu_gemm_scratch() + 16);
+    auto * tmp = reinterpret_cast<float *>(((uintptr_t) scratch.gemm.data() + 63) & ~uintptr_t(63));
+    std::array<float *, cpu_prefill_max_rows> bands{};
+    for (int col = 0; col < m.n; col += 512) {
+        for (int r = 0; r < rows; ++r) { bands[r] = partials[r] + col; }
+        x3cpu::exl3_cpu_band_gemm(part, inputs.data(), rows, col, std::min(4, (m.n - col) / 128), bands.data(), tmp);
+    }
+    for (int r = 0; r < rows; ++r) {
+        for (int col = 0; col < m.n; col += 128) {
+            std::array<float, 128> out;
+            x3cpu::exl3_cpu_band_out(part, partials[r] + col, scratch.sums[r], col, out.data());
+            std::copy(out.begin(), out.end(), partials[r] + col);
+        }
+    }
+}
+
+void cpu_single_product(const exl3_mat & m, const float * x, float * result, thread_pool & pool) {
+    x3cpu::Exl3Part part{};
+    part.trellis = m.trellis;
+    part.suh = m.suh;
+    part.svh = m.svh;
+    part.k = m.k;
+    part.n = m.n;
+    part.k2 = m.k2;
+    std::vector<float> rotated(m.k);
+    const float sum = x3cpu::exl3_cpu_prepare(part, x, rotated.data());
+    pool.parallel_for(m.n / 128, [&](int64_t first, int64_t end) {
+        for (int64_t band = first; band < end; ++band) {
+            const int col = (int) band * 128;
+            std::array<float, 128> acc;
+            x3cpu::exl3_cpu_band_acc(part, rotated.data(), col, 0, m.k / 16, acc.data());
+            x3cpu::exl3_cpu_band_out(part, acc.data(), sum, col, result + col);
+        }
+    }, 0);
+}
+
 bool enabled(const char * name) {
     const char * v = std::getenv(name);
     return v == nullptr || std::atoi(v) != 0;
@@ -168,6 +256,7 @@ class hip_exl3 final : public exl3_device {
         device_buffer storage;
         device_buffer permutation;
         x3::Mat mat;
+        bool profiled = false;
         explicit weight(const exl3_mat * k) : key(k) {}
     };
     using queue = std::list<weight>;
@@ -187,6 +276,18 @@ public:
         async_ = enabled("MAYA_NC_EXL3_ASYNC") && uploads_.init();
         reuse_ = enabled("MAYA_NC_EXL3_REUSE");
         batch_wmma_ = enabled("MAYA_NC_EXL3_BATCH_WMMA");
+        const char * fast = std::getenv("MAYA_NC_EXL3_FAST_DECODE");
+        fast_decode_ = fast && std::atoi(fast) != 0;
+        wave_upload_ = enabled("MAYA_NC_EXL3_WAVE_UPLOAD");
+        const char * cpu_prefill = std::getenv("MAYA_NC_EXL3_CPU_PREFILL");
+        cpu_prefill_ = cpu_prefill && std::atoi(cpu_prefill) != 0 && x3cpu::exl3_cpu_vector();
+        const char * cpu_decode = std::getenv("MAYA_NC_EXL3_CPU_DECODE");
+        cpu_decode_ = cpu_decode && std::atoi(cpu_decode) != 0 && x3cpu::exl3_cpu_vector();
+        if (const char * rows = std::getenv("MAYA_NC_EXL3_CPU_PREFILL_ROWS")) {
+            cpu_prefill_rows_ = std::clamp(std::atoi(rows), 1, cpu_prefill_max_rows);
+        }
+        const char * profile = std::getenv("MAYA_NC_EXL3_PROFILE");
+        profile_ = profile && std::atoi(profile) != 0;
         prefill_stage_ = enabled("MAYA_NC_EXL3_PREFILL_STAGE");
         description_ = std::string(properties.name) + ", native EXL3 projections with CPU attention and routing";
     }
@@ -195,16 +296,45 @@ public:
         (void) cudaStreamSynchronize(stream_);
         for (auto & bank : prefill_banks_) {
             if (bank.done) { (void) cudaEventDestroy(bank.done); }
+            if (bank.uploaded) {
+                (void) cudaEventSynchronize(bank.uploaded);
+                account_wave(bank);
+                (void) cudaEventDestroy(bank.uploaded);
+            }
+            if (bank.copy_start) { (void) cudaEventDestroy(bank.copy_start); }
+            if (bank.host) { (void) cudaFreeHost(bank.host); }
+
         }
+        if (cpu_transfer_) {
+            (void) cudaStreamSynchronize(cpu_transfer_);
+            (void) cudaStreamDestroy(cpu_transfer_);
+        }
+        if (cpu_input_) { (void) cudaFreeHost(cpu_input_); }
+        if (cpu_output_) { (void) cudaFreeHost(cpu_output_); }
         if (route_ready_) { (void) cudaEventDestroy(route_ready_); }
         if (route_ids_) { (void) cudaFreeHost(route_ids_); }
-        const char * profile = std::getenv("MAYA_NC_EXL3_PROFILE");
-        if (profile && std::atoi(profile) != 0) {
+        if (profile_) {
             for (int i = 0; i < 2; ++i) {
                 if (lookups_[i] == 0) { continue; }
                 std::fprintf(stderr, "EXL3 %s cache: %llu/%llu routed hits, %.2f GiB uploaded\n",
                              i == 0 ? "decode" : "prefill", (unsigned long long) hits_[i],
                              (unsigned long long) lookups_[i], (double) uploaded_[i] / (1ull << 30));
+            }
+            if (wave_count_) {
+                std::fprintf(stderr, "EXL3 waves: %llu uploads, %.1f ms host packing, %.1f ms H2D DMA\n",
+                             (unsigned long long) wave_count_, pack_ms_, dma_ms_);
+            }
+            if (cpu_rows_) {
+                std::fprintf(stderr, "EXL3 CPU prefill: %llu routes, %.1f ms finish waits\n",
+                             (unsigned long long) cpu_rows_, cpu_wait_ms_);
+            }
+            if (cpu_decode_rows_) {
+                std::fprintf(stderr, "EXL3 CPU decode: %llu cold routes, %.1f ms finish waits\n",
+                             (unsigned long long) cpu_decode_rows_, cpu_decode_wait_ms_);
+            }
+            if (lookups_[0]) {
+                std::fprintf(stderr, "EXL3 decode host: %.1f ms route waits, %.1f ms expert submissions\n",
+                             route_wait_ms_, decode_submit_ms_);
             }
         }
     }
@@ -304,6 +434,26 @@ public:
         return true;
     }
 
+    size_t warm_experts(const std::vector<std::pair<const exl3_mat *, const exl3_mat *>> & ranked) override {
+        size_t free = 0, total = 0;
+        check(cudaMemGetInfo(&free, &total), "budget profiled expert residency");
+        if (free <= reserve_) { return 0; }
+        const uint64_t limit = std::min<uint64_t>(cap_, free - reserve_) * 3 / 5;
+        size_t loaded = 0;
+        for (const auto & [up, down] : ranked) {
+            const size_t pair = packed_bytes(*up) + packed_bytes(*down);
+            if (weight_bytes_ + pair > limit) { break; }
+            (void) get(*up);
+            (void) get(*down);
+            index_.at(up)->profiled = true;
+            index_.at(down)->profiled = true;
+            ++loaded;
+        }
+        check(cudaStreamSynchronize(stream_), "finish warming profiled experts");
+        protect_profiled_ = loaded != 0;
+        return loaded;
+    }
+
     void warm_matrix(const exl3_mat & m, const int32_t * perm) override {
         (void) dense(m, perm);
     }
@@ -399,10 +549,26 @@ public:
     }
 
     void routed_device(const exl3_mat * up, const exl3_mat * down, int experts, const float * latent,
-                       int tokens, int topk, const float * weights, float * result, void * stream) override {
+                       int tokens, int topk, const float * weights, float * result, void * stream,
+                       uint64_t * route_counts) override {
         select_stream(stream);
+        const auto start = profile_ && tokens == 1 ? clock::now() : clock::time_point{};
         check(cudaEventSynchronize(route_ready_), "read expert routes");
-        launch_routed(up, down, experts, latent, tokens, topk, route_ids_, weights, result, true);
+        if (tokens == 1) { protect_profiled_ = false; }
+        if (route_counts) {
+            for (int i = 0; i < tokens * topk; ++i) {
+                const int expert = route_ids_[i];
+                if (expert >= 0 && expert < experts) { ++route_counts[expert]; }
+            }
+        }
+        const auto dispatch = start != clock::time_point{} ? clock::now() : start;
+        if (!(fast_decode_ && !cpu_decode_ && tokens == 1 && decode_routed(up, down, experts, latent, topk, route_ids_, weights, result))) {
+            launch_routed(up, down, experts, latent, tokens, topk, route_ids_, weights, result, true);
+        }
+        if (start != clock::time_point{}) {
+            route_wait_ms_ += elapsed_ms(start, dispatch);
+            decode_submit_ms_ += elapsed_ms(dispatch, clock::now());
+        }
     }
 
     bool routed(const exl3_mat * up, const exl3_mat * down, int experts, const float * latent,
@@ -414,6 +580,48 @@ public:
     }
 
 private:
+    bool decode_routed(const exl3_mat * up, const exl3_mat * down, int experts, const float * latent,
+                       int topk, const int32_t * ids, const float * weights, float * result) {
+        if (topk < 1 || topk > x3::kMaxRelu2Experts) { return false; }
+        std::array<int, x3::kMaxRelu2Experts> order{};
+        size_t active_bytes = 0;
+        const int cb = up[0].cb;
+        const auto covered = [cb](const exl3_mat & m) {
+            return m.cb == cb && (m.k2 == 2 || m.k2 == 4 || m.k2 == 6 || m.k2 == 8);
+        };
+        for (int i = 0; i < topk; ++i) {
+            const int e = ids[i];
+            if (e < 0 || e >= experts) { throw error("EXL3 HIP: invalid decode route"); }
+            if (!covered(up[e]) || !covered(down[e])) { return false; }
+            active_bytes += packed_bytes(up[e]) + packed_bytes(down[e]);
+            order[i] = i;
+        }
+        if (active_bytes > cap_) { return false; }
+        std::sort(order.begin(), order.begin() + topk, [&](int a, int b) { return ids[a] < ids[b]; });
+        std::array<const exl3_mat *, 2 * x3::kMaxRelu2Experts> keep{};
+        std::array<x3::Relu2Pick, x3::kMaxRelu2Experts> plan{};
+        uint64_t hits = 0, uploaded = 0;
+        int locked = 0;
+        for (int i = 0; i < topk; ++i) {
+            const int slot = order[i], e = ids[slot];
+            if (index_.count(&up[e]) && index_.count(&down[e])) { ++hits; }
+            if (!index_.count(&up[e])) { uploaded += packed_bytes(up[e]); }
+            plan[i].up = get(up[e], keep.data(), locked, true);
+            keep[locked++] = &up[e];
+            if (!index_.count(&down[e])) { uploaded += packed_bytes(down[e]); }
+            plan[i].down = get(down[e], keep.data(), locked, true);
+            keep[locked++] = &down[e];
+            plan[i].slot = slot;
+        }
+        const int prior = x3::launch_errors();
+        if (!x3::relu2_moe(plan.data(), topk, latent, weights, result, stream_)) { return false; }
+        if (x3::launch_errors() != prior) { throw error("EXL3 HIP: decode expert launch failed"); }
+        lookups_[0] += topk;
+        hits_[0] += hits;
+        uploaded_[0] += uploaded;
+        return true;
+    }
+
     void launch_routed(const exl3_mat * up, const exl3_mat * down, int experts, const float * latent,
                        int tokens, int topk, const int32_t * ids, const float * weights, float * result,
                        bool device_io) {
@@ -437,11 +645,28 @@ private:
             }
         }
         const int n_resident = (int) expert_order_.size();
+        const bool cpu_prefill = cpu_prefill_ && device_io && tokens >= 64;
+        const bool cpu_decode = cpu_decode_ && device_io && tokens == 1;
+        std::vector<int> cpu_experts;
+        int cpu_rows = 0;
         for (int e = 0; e < experts; ++e) {
-            if (counts_[e] && (!device_io || !index_.count(&up[e]) || !index_.count(&down[e]))) {
+            if (!counts_[e]) { continue; }
+            const bool resident_up = device_io && index_.count(&up[e]) != 0;
+            const bool resident_down = device_io && index_.count(&down[e]) != 0;
+            if (resident_up && resident_down) { continue; }
+            const bool decode_first_use = cpu_decode && !resident_up && !resident_down &&
+                                          decode_seen_.insert(&up[e]).second;
+            if ((cpu_prefill || decode_first_use) && !resident_up && !resident_down &&
+                cpu_rows + counts_[e] <= pairs / 4 && counts_[e] <= cpu_prefill_rows_ &&
+                cpu_product_supported(up[e]) && cpu_product_supported(down[e])) {
+                cpu_experts.push_back(e);
+                cpu_rows += counts_[e];
+            } else {
                 expert_order_.push_back(e);
             }
         }
+        expert_order_.insert(expert_order_.end(), cpu_experts.begin(), cpu_experts.end());
+        const int gpu_pairs = pairs - cpu_rows;
         offsets_.assign(experts, 0);
         int start = 0;
         for (int e : expert_order_) {
@@ -463,6 +688,50 @@ private:
                 const int t = routes_[j] / topk;
                 sum_order_[t * topk + token_counts_[t]++] = j;
             }
+        }
+        std::future<void> cpu_task;
+        if (cpu_rows) {
+            if (cpu_decode) { cpu_decode_rows_ += cpu_rows; }
+            else { cpu_rows_ += cpu_rows; }
+            prepare_cpu_prefill((size_t) tokens * width, (size_t) cpu_rows * width, latent);
+            cpu_task = std::async(std::launch::async, [&, gpu_pairs] {
+                check(cudaSetDevice(device_), "select CPU lane transfer device");
+                check(cudaStreamSynchronize(cpu_transfer_), "read CPU expert activations");
+                if (cpu_decode) {
+                    std::vector<float> hidden(ff);
+                    for (int e : cpu_experts) {
+                        cpu_single_product(up[e], cpu_input_, hidden.data(), *cpu_pool_);
+                        for (float & h : hidden) {
+                            const float act = std::max(0.0f, 16.0f * std::tanh(h * 0.0625f));
+                            h = act * act;
+                        }
+                        cpu_single_product(down[e], hidden.data(),
+                                           cpu_output_ + (size_t) (offsets_[e] - gpu_pairs) * width, *cpu_pool_);
+                    }
+                    return;
+                }
+                cpu_pool_->parallel_for((int64_t) cpu_experts.size(), [&](int64_t first, int64_t end) {
+                    thread_local cpu_product_scratch scratch;
+                    thread_local std::vector<float> input, hidden;
+                    for (int64_t j = first; j < end; ++j) {
+                        const int e = cpu_experts[j], rows = counts_[e], base = offsets_[e];
+                        input.resize((size_t) rows * width);
+                        hidden.resize((size_t) rows * ff);
+                        for (int r = 0; r < rows; ++r) {
+                            const int token = routes_[base + r] / topk;
+                            std::memcpy(input.data() + (size_t) r * width,
+                                        cpu_input_ + (size_t) token * width, (size_t) width * sizeof(float));
+                        }
+                        cpu_product(up[e], input.data(), rows, hidden.data(), scratch);
+                        for (float & h : hidden) {
+                            const float act = std::max(0.0f, 16.0f * std::tanh(h * 0.0625f));
+                            h = act * act;
+                        }
+                        cpu_product(down[e], hidden.data(), rows,
+                                    cpu_output_ + (size_t) (base - gpu_pairs) * width, scratch);
+                    }
+                }, 0);
+            });
         }
         constexpr int max_batch = x3::kMaxMvJobs * tile_rows;
         const size_t route_bytes = (size_t) pairs * sizeof(int32_t);
@@ -511,17 +780,31 @@ private:
             }
         }
         std::array<const exl3_mat *, 2 * x3::kMaxMvJobs> keep{};
+        std::array<const exl3_mat *, 2 * x3::kMaxRelu2Experts> decode_keep{};
+        int decode_locked = 0;
+        if (device_io && tokens == 1 && expert_order_.size() <= x3::kMaxRelu2Experts) {
+            uint64_t active = 0;
+            for (const int e : expert_order_) {
+                decode_keep[decode_locked++] = &up[e];
+                decode_keep[decode_locked++] = &down[e];
+                active += packed_bytes(up[e]) + packed_bytes(down[e]);
+            }
+            if (active > cap_) { decode_locked = 0; }
+        }
         std::array<x3::MvJob, x3::kMaxMvJobs> ups{}, downs{};
         size_t ordinal = 0;
         int pos = 0;
-        while (pos < pairs) {
+        while (pos < gpu_pairs) {
             const int begin = pos;
             int jobs = 0, locked = 0;
             uint64_t planned_bytes = 0;
             prefill_bank * bank = nullptr;
             size_t stage_offset = 0;
             std::array<x3::Mat, 2 * x3::kMaxMvJobs> staged{};
-            while (jobs < x3::kMaxMvJobs && pos < pairs) {
+            std::array<wave_matrix, 2 * x3::kMaxMvJobs> wave{};
+            int wave_count = 0;
+            bool wave_ready = false;
+            while (jobs < x3::kMaxMvJobs && pos < gpu_pairs) {
                 int e = expert_order_[ordinal];
                 if (pos == offsets_[e] + counts_[e]) {
                     ++ordinal;
@@ -543,12 +826,19 @@ private:
                     if (!bank->done) {
                         check(cudaEventCreateWithFlags(&bank->done, cudaEventDisableTiming), "create prefill staging event");
                     }
+                    wave_ready = wave_upload_ && prepare_wave(*bank, bank_bytes);
                 }
                 auto load = [&](const exl3_mat & m, bool miss, int j) -> const x3::Mat & {
                     if (miss) { uploaded_[phase] += packed_bytes(m); }
                     if (miss && transient) {
-                        staged[j] = stage_matrix(m, *bank, stage_offset);
+                        if (wave_ready) { wave[wave_count++] = {&m, stage_offset}; }
+                        staged[j] = stage_matrix(m, *bank, stage_offset, wave_ready);
                         return staged[j];
+                    }
+                    if (decode_locked) {
+                        // The route readback has fenced previous layers.
+                        // Preserve all of this layer's operands across groups.
+                        return get(m, decode_keep.data(), decode_locked, true);
                     }
                     const x3::Mat & loaded = get(m, keep.data(), locked);
                     keep[locked++] = &m;
@@ -566,6 +856,7 @@ private:
                 ++jobs;
                 pos += rows;
             }
+            if (wave_count) { upload_wave(*bank, wave.data(), wave_count, stage_offset); }
             const int rows = pos - begin;
             gather_expert_inputs<<<grid(rows * width), block_size, 0, stream_>>>(d_latent, d_routes, d_input, begin, rows, width, topk);
             check(cudaGetLastError(), "gather routed activations");
@@ -577,6 +868,15 @@ private:
                 check(cudaEventRecord(bank->done, stream_), "record prefill staging completion");
                 bank->used = true;
             }
+        }
+        if (cpu_task.valid()) {
+            const auto start_wait = profile_ ? clock::now() : clock::time_point{};
+            cpu_task.get();
+            if (profile_) {
+                double & wait = cpu_decode ? cpu_decode_wait_ms_ : cpu_wait_ms_;
+                wait += elapsed_ms(start_wait, clock::now());
+            }
+            copy(d_slots + (size_t) gpu_pairs * width, cpu_output_, (size_t) cpu_rows * width * sizeof(float));
         }
         reduce_expert_outputs<<<grid(tokens * width), block_size, 0, stream_>>>(
             d_slots, device_io ? weights : d_weights, d_order, d_result, tokens, width, topk,
@@ -627,10 +927,62 @@ private:
     device_buffer projected_, group_input_, group_ptrs_;
     struct prefill_bank {
         device_buffer storage;
-        cudaEvent_t done = nullptr;
-        bool used = false;
+        uint8_t * host = nullptr;
+        size_t host_bytes = 0;
+        cudaEvent_t done = nullptr, uploaded = nullptr, copy_start = nullptr;
+        bool used = false, wave_used = false;
     };
-    bool batch_wmma_ = false, prefill_stage_ = false;
+    struct wave_matrix {
+        const exl3_mat * mat;
+        size_t offset;
+    };
+    std::unique_ptr<thread_pool> pack_pool_;
+
+    static bool cpu_product_supported(const exl3_mat & m) {
+        return m.cb == 2 && m.k > 0 && m.n > 0 && m.k % 128 == 0 && m.n % 128 == 0 && m.ld == m.n / 16;
+    }
+
+    static void grow_pinned(float *& buffer, size_t & capacity, size_t n) {
+        if (n <= capacity) { return; }
+        if (buffer) {
+            check(cudaFreeHost(buffer), "resize CPU prefill buffer");
+            buffer = nullptr;
+            capacity = 0;
+        }
+        check(cudaHostAlloc(&buffer, n * sizeof(float), cudaHostAllocDefault), "allocate CPU prefill buffer");
+        capacity = n;
+    }
+
+    void prepare_cpu_prefill(size_t input, size_t output, const float * latent) {
+        if (!cpu_pool_) { cpu_pool_ = std::make_unique<thread_pool>(std::min(8, physical_core_count())); }
+        if (!cpu_transfer_) {
+            check(cudaStreamCreateWithFlags(&cpu_transfer_, cudaStreamNonBlocking), "create CPU prefill transfer stream");
+        }
+        grow_pinned(cpu_input_, cpu_input_capacity_, input);
+        grow_pinned(cpu_output_, cpu_output_capacity_, output);
+        check(cudaMemcpyAsync(cpu_input_, latent, input * sizeof(float), cudaMemcpyDeviceToHost, cpu_transfer_),
+              "read CPU prefill inputs");
+    }
+
+    bool cpu_prefill_ = false, cpu_decode_ = false;
+    int cpu_prefill_rows_ = x3cpu::kExl3CpuMaxN;
+    cudaStream_t cpu_transfer_ = nullptr;
+    float * cpu_input_ = nullptr, * cpu_output_ = nullptr;
+    size_t cpu_input_capacity_ = 0, cpu_output_capacity_ = 0;
+    std::unique_ptr<thread_pool> cpu_pool_;
+    std::unordered_set<const exl3_mat *> decode_seen_;
+    uint64_t cpu_rows_ = 0, cpu_decode_rows_ = 0;
+    double cpu_wait_ms_ = 0, cpu_decode_wait_ms_ = 0;
+
+    using clock = std::chrono::steady_clock;
+    static double elapsed_ms(clock::time_point start, clock::time_point end) {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    }
+    bool profile_ = false, protect_profiled_ = false;
+    double pack_ms_ = 0, dma_ms_ = 0, route_wait_ms_ = 0, decode_submit_ms_ = 0;
+    uint64_t wave_count_ = 0;
+    bool wave_upload_ = false;
+    bool batch_wmma_ = false, prefill_stage_ = false, fast_decode_ = false;
     std::array<prefill_bank, 2> prefill_banks_{};
     size_t prefill_next_ = 0;
     int32_t * route_ids_ = nullptr;
@@ -644,12 +996,70 @@ private:
     static size_t packed_bytes(const exl3_mat & m) {
         return x3::trellis_bytes_k2(m.k, m.n, m.k2) + (size_t) (m.k + m.n) * sizeof(uint16_t);
     }
-    x3::Mat stage_matrix(const exl3_mat & m, prefill_bank & bank, size_t & offset) {
+    void account_wave(prefill_bank & bank) {
+        float ms = 0;
+        if (bank.wave_used && bank.copy_start && cudaEventElapsedTime(&ms, bank.copy_start, bank.uploaded) == cudaSuccess) {
+            dma_ms_ += ms;
+            ++wave_count_;
+        }
+        bank.wave_used = false;
+    }
+
+    bool prepare_wave(prefill_bank & bank, size_t bytes) {
+        if (bank.wave_used) {
+            check(cudaEventSynchronize(bank.uploaded), "reuse pinned expert wave");
+            account_wave(bank);
+        }
+        if (bytes <= bank.host_bytes) { return true; }
+        if (bank.host) {
+            check(cudaFreeHost(bank.host), "free pinned expert wave");
+            bank.host = nullptr;
+            bank.host_bytes = 0;
+            bank.wave_used = false;
+        }
+        if (cudaHostAlloc(&bank.host, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            bank.host = nullptr;
+            (void) cudaGetLastError();
+            return false;
+        }
+        bank.host_bytes = bytes;
+        if (!bank.uploaded) {
+            check(cudaEventCreateWithFlags(&bank.uploaded, profile_ ? 0 : cudaEventDisableTiming), "create expert wave event");
+            if (profile_) { check(cudaEventCreateWithFlags(&bank.copy_start, 0), "create expert wave timer"); }
+        }
+        return true;
+    }
+
+    static void pack_matrix(uint8_t * dst, const exl3_mat & src) {
+        const size_t packed = x3::trellis_bytes_k2(src.k, src.n, src.k2);
+        const size_t up = (size_t) src.k * sizeof(uint16_t), down = (size_t) src.n * sizeof(uint16_t);
+        std::memcpy(dst, src.trellis, packed);
+        std::memcpy(dst + packed, src.suh, up);
+        std::memcpy(dst + packed + up, src.svh, down);
+    }
+
+    void upload_wave(prefill_bank & bank, const wave_matrix * wave, int count, size_t bytes) {
+        if (!pack_pool_) { pack_pool_ = std::make_unique<thread_pool>(std::min(4, physical_core_count())); }
+        const auto start = profile_ ? clock::now() : clock::time_point{};
+        pack_pool_->parallel_for(count, [&](int64_t first, int64_t end) {
+            for (int64_t i = first; i < end; ++i) {
+                pack_matrix(bank.host + wave[i].offset, *wave[i].mat);
+            }
+        });
+        if (profile_) { pack_ms_ += elapsed_ms(start, clock::now()); }
+        uploads_.copy_wave(bank.storage.data, bank.host, bytes, stream_,
+                           bank.used ? bank.done : nullptr, bank.uploaded, bank.copy_start);
+        bank.wave_used = true;
+    }
+
+    x3::Mat stage_matrix(const exl3_mat & m, prefill_bank & bank, size_t & offset, bool delayed) {
         const size_t packed = x3::trellis_bytes_k2(m.k, m.n, m.k2);
         const size_t up = (size_t) m.k * sizeof(uint16_t), down = (size_t) m.n * sizeof(uint16_t);
         uint8_t * base = bank.storage.data + offset;
         offset += packed + up + down;
-        uploads_.copy(base, m, packed, up, down, false, stream_, bank.used ? bank.done : nullptr);
+        if (!delayed) {
+            uploads_.copy(base, m, packed, up, down, false, stream_, bank.used ? bank.done : nullptr);
+        }
         return {reinterpret_cast<const uint32_t *>(base), reinterpret_cast<const uint16_t *>(base + packed),
                 reinterpret_cast<const uint16_t *>(base + packed + up), m.k, m.n, m.k2, m.cb, m.ld};
     }
@@ -769,22 +1179,24 @@ private:
 
     bool evict(const exl3_mat * const * keep = nullptr, int count = 0,
                device_buffer * replacement = nullptr, size_t n = 0) {
-        for (auto it = weights_.rbegin(); it != weights_.rend(); ++it) {
-            bool pinned = false;
-            for (int i = 0; i < count; ++i) { pinned |= it->key == keep[i]; }
-            if (pinned) { continue; }
-            weight_bytes_ -= it->storage.size;
-            if (replacement && !replacement->data && it->storage.size == n) {
-                // The old work stays ordered on the compute stream. The next
-                // upload fences against it before overwriting the allocation.
-                std::swap(replacement->data, it->storage.data);
-                std::swap(replacement->size, it->storage.size);
-            } else {
-                check(cudaStreamSynchronize(stream_), "complete work before cache eviction");
+        for (int pass = 0; pass < (protect_profiled_ ? 2 : 1); ++pass) {
+            for (auto it = weights_.rbegin(); it != weights_.rend(); ++it) {
+                bool pinned = false;
+                for (int i = 0; i < count; ++i) { pinned |= it->key == keep[i]; }
+                if (pinned || (protect_profiled_ && it->profiled && pass == 0)) { continue; }
+                weight_bytes_ -= it->storage.size;
+                if (replacement && !replacement->data && it->storage.size == n) {
+                    // The old work stays ordered on the compute stream. The next
+                    // upload fences against it before overwriting the allocation.
+                    std::swap(replacement->data, it->storage.data);
+                    std::swap(replacement->size, it->storage.size);
+                } else {
+                    check(cudaStreamSynchronize(stream_), "complete work before cache eviction");
+                }
+                index_.erase(it->key);
+                weights_.erase(std::prev(it.base()));
+                return true;
             }
-            index_.erase(it->key);
-            weights_.erase(std::prev(it.base()));
-            return true;
         }
         return false;
     }
@@ -801,7 +1213,8 @@ private:
         room(n);
         dst.resize(n);
     }
-    const x3::Mat & get(const exl3_mat & src, const exl3_mat * const * keep = nullptr, int count = 0) {
+    const x3::Mat & get(const exl3_mat & src, const exl3_mat * const * keep = nullptr, int count = 0,
+                        bool prior_uses_complete = false) {
         const auto i = index_.find(&src);
         if (i != index_.end()) {
             weights_.splice(weights_.begin(), weights_, i->second);
@@ -825,9 +1238,11 @@ private:
             }
             uint8_t * base = item->storage.data;
             if (async_ && n <= weight_uploads::slot_bytes) {
-                uploads_.copy(base, src, packed, up, down, reused, stream_);
+                uploads_.copy(base, src, packed, up, down, reused && !prior_uses_complete, stream_);
             } else {
-                if (reused) { check(cudaStreamSynchronize(stream_), "complete work before reusing device storage"); }
+                if (reused && !prior_uses_complete) {
+                    check(cudaStreamSynchronize(stream_), "complete work before reusing device storage");
+                }
                 check(cudaMemcpy(base, src.trellis, packed, cudaMemcpyHostToDevice), "upload packed trellis");
                 check(cudaMemcpy(base + packed, src.suh, up, cudaMemcpyHostToDevice), "upload input scales");
                 check(cudaMemcpy(base + packed + up, src.svh, down, cudaMemcpyHostToDevice), "upload output scales");

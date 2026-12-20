@@ -75,6 +75,17 @@ struct MvJob {
 constexpr int kMaxMvJobs = 8;
 constexpr int kMaxMvCols = 16;   // a job's activations at most
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
+#if defined(MAYA_USE_HIP)
+constexpr int kMaxRelu2Experts = 16;
+struct Relu2Pick {
+    Mat up;
+    Mat down;
+    int slot = 0;    // position in the device routing weights
+};
+/// One token's routed EXL3 experts with NemoChonk's tanh-clamped squared ReLU.
+bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* weights, float* out, cudaStream_t s);
+#endif
+
 /// The calling thread's launches of mv(), moe_gate_up() and moe_down() read `flag` (a device int) first and do no work
 /// while it is non-zero (glmf::set_skip's, which sets it: a pipelined window's tokens past a wrong draft); nullptr (the
 /// default): no check.  The flag changes only between launches (skip_gate, on the same stream).  (v1.1.8's kernels

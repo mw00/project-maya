@@ -21088,9 +21088,16 @@ class cuda_backend final : public backend {
 #endif
         const uint32_t total_layers_all = n_layer_ + (mtp_ ? 1u : 0u);
         if (const char * p = std::getenv("MAYA_NC_EXPERT_PROFILE")) {
-            hot_order_ = tiers::load_expert_hot_order(p, total_layers_all, n_exp_);
+            if (native_exl3_) {
+                const auto counts = tiers::load_expert_profile_counts(p, total_layers_all, n_exp_);
+                for (size_t pos = 0; pos < counts.size(); pos += n_exp_) {
+                    loaded_profile_hits_.emplace_back(counts.begin() + pos, counts.begin() + pos + n_exp_);
+                }
+            } else {
+                hot_order_ = tiers::load_expert_hot_order(p, total_layers_all, n_exp_);
+            }
         }
-        if (!tp_ && !mixed_helper_ && hot_order_.empty()) {
+        if (!tp_ && !mixed_helper_ && hot_order_.empty() && loaded_profile_hits_.empty()) {
             init_profile_path();
             load_expert_profile();
         }
@@ -24166,6 +24173,11 @@ class cuda_backend final : public backend {
             w.moe_tile_u  = w.take_i(max_tiles_cap);
             w.moe_tile_c0 = w.take_i(max_tiles_cap);
             w.moe_n_tiles = w.take_i(1);
+            if (native_exl3_) {
+                w.ov_latent = w.take((size_t) std::max<int64_t>(1, L_));
+                w.ov_rwts = w.take((size_t) std::max<uint32_t>(1, k_));
+                w.ov_rids = w.take_i((size_t) std::max<uint32_t>(1, k_));
+            }
             if (cpu_moe_) {
                 w.ov_latent = w.take((size_t) kVerifyWindow * (size_t) std::max<int64_t>(L_, 1));
                 w.ov_rwts   = w.take((size_t) kVerifyWindow * (size_t) std::max<uint32_t>(1, k_));
@@ -25639,6 +25651,28 @@ class cuda_backend final : public backend {
             const uint64_t cap = opt_.expert_cache_mib < 0 ? UINT64_MAX : (uint64_t) opt_.expert_cache_mib << 20;
             exl3_ = make_exl3_hip_device(devs_[0].runtime, opt_.vram_reserve, cap);
             for (const gguf_tensor * t : exl3_dense_) { exl3_->warm_matrix(*t->ex, t->perm); }
+            if (!loaded_profile_hits_.empty()) {
+                struct ranked_expert {
+                    uint64_t count;
+                    const exl3_mat * up, * down;
+                };
+                std::vector<ranked_expert> scores;
+                for (uint32_t l = 0; l < n_layer_; ++l) {
+                    const auto & layer = m.layers[l];
+                    if (layer.ffn != ffn_kind::moe) { continue; }
+                    for (uint32_t e = 0; e < n_exp_; ++e) {
+                        if (const uint64_t count = loaded_profile_hits_[l][e]) {
+                            scores.push_back({count, layer.ffn_up_exps->ex + e, layer.ffn_down_exps->ex + e});
+                        }
+                    }
+                }
+                std::stable_sort(scores.begin(), scores.end(), [](const auto & a, const auto & b) { return a.count > b.count; });
+                std::vector<std::pair<const exl3_mat *, const exl3_mat *>> ranked;
+                ranked.reserve(scores.size());
+                for (const auto & e : scores) { ranked.emplace_back(e.up, e.down); }
+                const auto loaded = exl3_->warm_experts(ranked);
+                if (loaded) { info_.description += " [" + std::to_string(loaded) + " profiled EXL3 experts]"; }
+            }
             info_.description += " [native EXL3]";
         }
 #endif
@@ -32282,6 +32316,23 @@ class cuda_backend final : public backend {
         return false;
     }
 
+    void dispatch_exl3_routes(LayerGpu & l, Workspace & w, int T, cudaStream_t st,
+                              float * latent, int32_t * ids, float * weights) {
+        launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
+        launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, latent, (int) L_, T, false, st);
+        if (n_exp_ <= 512) {
+            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                      m_.hp.router_bias_space == "logit",
+                                                      m_.hp.expert_weights_scale, ids, weights);
+        } else {
+            router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                     m_.hp.router_bias_space == "logit",
+                                                     m_.hp.expert_weights_scale, ids, weights);
+        }
+        NCCK(cudaGetLastError());
+        exl3_->read_routes_device(ids, T * (int) k_, st);
+    }
+
 #if !defined(MAYA_USE_SYCL)
     void dispatch_rhelper_early(LayerGpu & l, Workspace & w, int T, int & out_slot, uint64_t & out_seq,
                                 cudaStream_t st) {
@@ -33370,7 +33421,7 @@ class cuda_backend final : public backend {
 #endif
 
     void run_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st = 0, bool combine_add = true,
-                 bool prefill_early = false) {
+                 bool prefill_early = false, bool exl3_early = false) {
 #if !defined(MAYA_USE_SYCL)
         if (l.has_rhelper && !rhelper_dead_) {
             int rh_slot = 0;
@@ -33381,23 +33432,19 @@ class cuda_backend final : public backend {
         }
 #endif
         if (l.ffn_up_exps.packed != nullptr) {
-            launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
-            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
-            if (n_exp_ <= 512) {
-                router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
-                                                          m_.hp.router_bias_space == "logit",
-                                                          m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
-            } else {
-                router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
-                                                         m_.hp.router_bias_space == "logit",
-                                                         m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
-            }
-            NCCK(cudaGetLastError());
-            exl3_->read_routes_device(w.router_ids, T * (int) k_, st);
+            float * latent = exl3_early ? w.ov_latent : w.latent;
+            float * weights = exl3_early ? w.ov_rwts : w.router_wts;
+            if (!exl3_early) { dispatch_exl3_routes(l, w, T, st, latent, w.router_ids, weights); }
             launch_gemm(w, l.ffn_up_shexp, w.ffn_in, (int) E_, w.buf_a, (int) Fx_, T, false, st, true);
             launch_gemm(w, l.ffn_down_shexp, w.buf_a, (int) Fx_, w.ffn_out, (int) E_, T, false, st);
+            static const char * profile_phase = std::getenv("MAYA_NC_EXL3_PROFILE_PHASE");
+            const bool collect = !profile_phase || std::strcmp(profile_phase, "both") == 0 ||
+                                 (T == 1 ? std::strcmp(profile_phase, "decode") == 0 :
+                                           std::strcmp(profile_phase, "prefill") == 0);
+            uint64_t * counts = !profile_out_path_.empty() && collect
+                                ? exp_counts_.data() + (size_t) l.layer_idx * n_exp_ : nullptr;
             exl3_->routed_device(l.ffn_up_exps.packed->ex, l.ffn_down_exps.packed->ex, (int) n_exp_,
-                                 w.latent, T, (int) k_, w.router_wts, w.routed, st);
+                                 latent, T, (int) k_, weights, w.routed, st, counts);
             launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
             launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, st);
             if (combine_add) {
@@ -35781,6 +35828,9 @@ class cuda_backend final : public backend {
                 }
             }
         }
+        static const bool early_routes = env_flag("MAYA_NC_EXL3_EARLY_ROUTE") != 0;
+        const bool exl3_early = early_routes && T == 1 && l.ffn_up_exps.packed != nullptr && w.ov_rids != nullptr;
+        if (exl3_early) { dispatch_exl3_routes(l, w, T, st, w.ov_latent, w.ov_rids, w.ov_rwts); }
         if (l.mixer == mixer_kind::gdp) { run_gdp(l, seq, w, T, save_vw, st); }
         else { run_sparse(l, seq, w, pos0, T, st, use_sel, use_d_pos0); }
         if (cap_writes) {
@@ -35849,7 +35899,7 @@ class cuda_backend final : public backend {
                 }
             } else {
                 const bool fuse_ww = ((E_ & 3) == 0) && !layer_ablate && !cap_writes;
-                run_moe(l, w, T, st, !fuse_ww, prefill_early);
+                run_moe(l, w, T, st, !fuse_ww, prefill_early, exl3_early);
                 if (fuse_ww) {
                     const int e4 = (int) (E_ >> 2);
                     wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, st>>>(

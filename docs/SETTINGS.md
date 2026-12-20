@@ -3485,10 +3485,23 @@ and working buffers have their own allocations. The staging path keeps room
 for the active expert batch. Physical VRAM headroom can be measured with the
 benchmark watchdog.
 
-`MAYA_NC_EXL3_PROFILE=1` prints routed cache statistics and
-`MAYA_NC_PPROF=1` prints prefill phase timings. Set
+Set `MAYA_NC_EXL3_CPU_PREFILL=1` to run small cold expert groups on the
+CPU while HIP handles the other groups. `MAYA_NC_EXL3_CPU_PREFILL_ROWS`
+sets the maximum rows per CPU expert (8 by default). For profile-based
+warmup, use `MAYA_NC_EXPERT_PROFILE` with a profile captured using
+`MAYA_NC_EXPERT_PROFILE_OUT`. With
+`MAYA_NC_EXL3_PROFILE_PHASE=prefill` the profile records prompt routes.
+The warmed experts receive eviction priority protection during prefill.
+The cache can adapt normally from the first decode step.
+Set `MAYA_NC_EXL3_CPU_DECODE=1` to run a small number of first-use
+decode misses on the CPU. Repeated choices can move into the GPU cache.
+
+`MAYA_NC_EXL3_PROFILE=1` prints routed cache statistics, host packing,
+and expert dispatch timings. `MAYA_NC_PPROF=1` prints prefill phase timings. Set
 `MAYA_NC_EXL3_PREFILL_STAGE=0` to fill the regular cache with prompt experts
 and `MAYA_NC_EXL3_BATCH_WMMA=0` to submit expert WMMA jobs individually.
+`MAYA_NC_EXL3_WAVE_UPLOAD=0` switches from batched to per-matrix uploads.
+`MAYA_NC_EXL3_EARLY_ROUTE=0` schedules decode routing after attention.
 `MAYA_NC_EXL3_TILED=0`, `MAYA_NC_EXL3_ASYNC=0`, and
 `MAYA_NC_EXL3_REUSE=0` disable the relevant kernel or cache choices.
 `MAYA_NC_EXL3_REF=1` selects the HIP-accelerated reference scheduler for

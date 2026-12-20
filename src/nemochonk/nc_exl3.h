@@ -2,9 +2,12 @@
 
 #include "nc_threads.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace nc {
 
@@ -35,6 +38,7 @@ public:
     virtual bool routed(const exl3_mat * up, const exl3_mat * down, int experts,
                         const float * latent, int tokens, int topk,
                         const int32_t * ids, const float * weights, float * result) = 0;
+    virtual size_t warm_experts(const std::vector<std::pair<const exl3_mat *, const exl3_mat *>> & ranked) = 0;
     virtual void warm_matrix(const exl3_mat & m, const int32_t * perm) = 0;
     virtual void read_routes_device(const int32_t * ids, int count, void * stream) = 0;
     virtual bool project_device(const exl3_projection * jobs, int count,
@@ -42,7 +46,8 @@ public:
     virtual void matmul_device(const exl3_mat & m, const int32_t * perm, const float * x, int xs,
                                int tokens, float * y, int ys, void * stream) = 0;
     virtual void routed_device(const exl3_mat * up, const exl3_mat * down, int experts,
-                               const float * latent, int tokens, int topk, const float * weights, float * result, void * stream) = 0;
+                               const float * latent, int tokens, int topk, const float * weights, float * result,
+                               void * stream, uint64_t * route_counts = nullptr) = 0;
     virtual const std::string & description() const = 0;
     virtual uint64_t bytes() const = 0;
 };
