@@ -8051,7 +8051,6 @@ struct Model::Impl {
                     else
                         c.ring_parts = 4;
                 }
-                if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
             }
             const size_t down_b = flow_down_bytes((int) di);   // (the flow's down scratch, where it takes one)
             if (down_b > 0 && !dalloc(d, c.down, down_b, err)) return false;
@@ -8107,6 +8106,45 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&c.ev_bounds, cudaEventDisableTiming));
             d.prompt += d.scratch - s0;
             d.scratch = s0;
+        }
+        // Equalize prompt staging ring capacity across members of each TP group so every rank produces the exact
+        // same streamed batch count `nb` (prevents `nb <= P` branch divergence in moe_slab_on under uneven TP splits).
+        {
+            static const int cfg_parts = [] {
+                const char* e = std::getenv("DS4_RING_PARTS");
+                return e != nullptr ? std::atoi(e) : 0;
+            }();
+            for (const Group& G : groups) {
+                if (G.mem.size() <= 1) continue;
+                int min_rn = 0;
+                for (int di : G.mem) {
+                    const Chunk* cp = chunks[(size_t) di].get();
+                    if (cp != nullptr && cp->ring_stride > 0 && cp->ring_n > 0)
+                        min_rn = min_rn == 0 ? cp->ring_n : std::min(min_rn, cp->ring_n);
+                }
+                if (min_rn > 0) {
+                    const int rp = (cfg_parts == 4 || cfg_parts == 8) && min_rn >= cfg_parts && min_rn % cfg_parts == 0
+                                       ? cfg_parts
+                                       : 4;
+                    for (int di : G.mem) {
+                        Chunk* cp = chunks[(size_t) di].get();
+                        if (cp != nullptr && cp->ring_stride > 0) {
+                            cp->ring_n = min_rn;
+                            cp->ring_parts = rp;
+                        }
+                    }
+                }
+            }
+            for (size_t di = 0; di < devs.size(); ++di) {
+                Chunk* cp = chunks[di].get();
+                if (cp == nullptr || cp->ring_stride == 0 || cp->ring_n <= 0) continue;
+                Dev& d = devs[di];
+                cudaSetDevice(d.id);
+                const size_t s0 = d.scratch;
+                if (!dalloc(d, cp->ring, (size_t) cp->ring_n * cp->ring_stride, err)) return false;
+                d.prompt += d.scratch - s0;
+                d.scratch = s0;
+            }
         }
         for (Group& G : groups) {
             if (G.arb.nm <= 1 || G.arb.nm > 16 || chunk <= 0 || g.ix_src.empty()) continue;
@@ -29544,7 +29582,9 @@ struct Model::Impl {
                             yx.yc_bak.cap = 0;
                             yx.yc_bak.pinned = false;
                         }
-                        void* p = os::anon_alloc(full_b, node, 0, true);
+                        // Avoid MADV_HUGEPAGE on large YOCO backup buffers: under Linux defrag=madvise with tight
+                        // fragmented RAM, synchronous 2 MiB compaction across 9 threads stalls first prefill by minutes.
+                        void* p = os::anon_alloc(full_b, node, 0, false);
                         if (p == nullptr) { derr = "YOCO-VRAM backup alloc failed"; return; }
                         yx.yc_bak.ptr = (uint8_t*) p;
                         yx.yc_bak.cap = full_b;
