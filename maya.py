@@ -817,7 +817,8 @@ QWEN_QUANTS = ("q5_k_m", QWEN_UD)
 # file, and a picture's room (HY4_VISION_GIB while it is read) is lent by the engine's prompt buffers, idle then -
 # no VRAM is kept for pictures, so every card that runs the model reads them at full size (an 8 GB card's buffers at
 # its 256-token chunk: 1.0 GB).  It thinks at one level (high) or not at all (no_think); its sampling is its
-# generation_config.json's (maya_quants.MODEL_DEFAULTS["hy4"]); one request at a time.  Each Maya size in <models
+# generation_config.json's (maya_quants.MODEL_DEFAULTS["hy4"]); --parallel N answers N requests at once (a step each a
+# turn).  Each Maya size in <models
 # folder>/<its full name> (a layout of it: <name>-8GB), its config maya-hy4-flash-maya-xs.json; the Q4_K_M in <models
 # folder>/Hy4-flash, its config maya-hy4-flash.json.
 HY4 = Q.MODEL["hy4"]                               # "Hy4-Flash" (its id: the installer record, --model)
@@ -3324,14 +3325,16 @@ def setup_title(cfg: dict) -> str:
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
-# parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step)
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe")
+# parallel_ok); Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step); and
+# Hy4-Flash's (maya-hy4 --parallel: a cache set and answer state each, one decode step of each a turn; N above 1 takes
+# the layer split and refuses --tp above 1, --gpu-fetch, --snap-every, --kv-spill and HY4_SPLIT_HELPER)
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "hy4")
 
 
 def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
-    """Whether --parallel is a setting of this model: GLM-5.3-Flash, DeepSeek, MiniMax, and Inkling 2 Mini (from the
-    config when there is one, else from the setup's options) - not Inkling 2 Small, whose engine runs it only where
-    every expert stays on one GPU, which Maya has not run Small on."""
+    """Whether --parallel is a setting of this model: GLM-5.3-Flash, DeepSeek, MiniMax, Inkling 2 Mini, Qwen4-35B-A3B
+    and Hy4-Flash (from the config when there is one, else from the setup's options) - not Inkling 2 Small, whose
+    engine runs it only where every expert stays on one GPU, which Maya has not run Small on."""
     if family == "ik2":
         return Q.is_ik2_mini(cfg) if cfg is not None else not ik2_small(a)
     return family in PARALLEL_FAMILIES
@@ -3345,8 +3348,8 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else \
             NEMOCHONK_SHOWN if family == "nemochonk" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN} and "
-             f"{QWEN4_SHOWN}; {model} serves one request at a time",
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN}, "
+             f"{QWEN4_SHOWN} and {HY4}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
 
@@ -13551,8 +13554,11 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--vision", "off"]
     standard = fit["layout"] == HY4_STANDARD and (old.get("installer") or {}).get("layout", HY4_STANDARD) == HY4_STANDARD
     kept = keep_args(old.get("args") or [], args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
-                                                   "--draft-floor") +
+                                                   "--draft-floor", "--parallel") +
                      (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()))
+    if getattr(a, "parallel", None):                # (given now: written, and a later setup keeps it)
+        set_arg(args, "--parallel", a.parallel)
+        ok(f"answers at once: {a.parallel} (--parallel; each conversation its own caches, a step each in turn)")
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
         put = set_vram_reserve(args, "hy4", a.vram_reserve_mib)
@@ -16751,13 +16757,15 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
-                         "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
-                         "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
-                         "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
-                         "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
-                         "no drafting while N is above 1); Inkling 2 Small, Qwen-3.8-Flash-Next and Hy4-Flash serve "
-                         "one request at a time")
+                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Inkling 2 Mini and Hy4-Flash: "
+                         "answer up to N requests at once (1-8, default 1), kept in the config; each extra "
+                         "conversation keeps its own context in VRAM, which the expert cache gives up (GLM, DeepSeek, "
+                         "MiniMax, Qwen4: a token of each request together; MiniMax: no KV streaming and no DSpark "
+                         "while N is above 1; Inkling 2 Mini: where every expert stays in VRAM on one GPU, the "
+                         "context shared out between the N, no drafting while N is above 1; Hy4-Flash: one decode "
+                         "step of each conversation a turn, the layer split - no --tp above 1, --gpu-fetch, "
+                         "--snap-every, --kv-spill or HY4_SPLIT_HELPER while N is above 1); Inkling 2 Small and "
+                         "Qwen-3.8-Flash-Next serve one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "

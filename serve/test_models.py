@@ -622,7 +622,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.family({"exe": "C:/b/maya-hy4.exe", "args": ["--pack", "/p"]}), "hy4")   # (no installer)
         self.assertEqual(M.settings_of(cfg), {"context": 32768, "gpus": [0, 1], "env": {}, "ablate": False,
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
-                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
+                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto", "parallel": 1})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
                                           "ablate": {"available": False, "why": "not available for this model"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
@@ -658,8 +658,33 @@ class Settings(unittest.TestCase):
         for bad in ("f16", "int8"):
             with self.assertRaisesRegex(ValueError, "KV cache: auto or 8-bit"):
                 M.apply(cfg, {"kv": bad})
+        # Answers at once (--parallel): read 1 where the config names none, written where it changes, 1-8
+        self.assertEqual(M.settings_of(cfg)["parallel"], 1)
+        self.assertNotIn("--parallel", M.apply(cfg, {"cpu_threads": 24})["args"])
+        par2 = M.apply(cfg, {"parallel": 2})
+        self.assertEqual((M.flag(par2["args"], "--parallel"), M.settings_of(par2)["parallel"]), ("2", 2))
+        self.assertEqual(M.apply(par2, {"parallel": 1})["args"].count("--parallel"), 1)  # (still written, as 1)
+        self.assertEqual(M.flag(M.apply(par2, {"parallel": 1})["args"], "--parallel"), "1")
+        for bad in (0, 9, "two"):
+            with self.assertRaisesRegex(ValueError, "Answers at once"):
+                M.apply(cfg, {"parallel": bad})
+        # (--parallel N refuses what the engine refuses with it: --tp above 1, --gpu-fetch, --snap-every,
+        #  --kv-spill, HY4_FETCH / HY4_SPLIT_HELPER)
+        for badcfg, why in (
+                ({**cfg, "args": cfg["args"] + ["--gpu-fetch", "gpu"]}, "--gpu-fetch"),
+                ({**cfg, "args": cfg["args"] + ["--snap-every", "512"]}, "--snap-every"),
+                ({**cfg, "args": cfg["args"] + ["--kv-spill", "on"]}, "--kv-spill"),
+                ({**cfg, "args": cfg["args"] + ["--tp", "2"]}, "--tp above 1"),
+                ({**cfg, "env": {"HY4_FETCH": "gpu"}}, "HY4_FETCH"),
+                ({**cfg, "env": {"HY4_KV_GROW": "1"}}, "HY4_KV_GROW")):
+            with self.assertRaises(ValueError, msg=why) as e:
+                M.apply(badcfg, {"parallel": 2})
+            self.assertIn("Answers at once: not with", str(e.exception))
+            self.assertIn(why, str(e.exception))
+        n1 = M.apply({**cfg, "args": cfg["args"] + ["--gpu-fetch", "gpu"]}, {"parallel": 1})
+        self.assertNotIn("--parallel", n1["args"])   # (1 is always fine: nothing written, as it was)
         # what the engine does not have yet: a plain no, nothing written
-        for key, value, why in (("parallel", 2, "one request at a time"), ("draft", "mtp", "this pack has no MTP block"),
+        for key, value, why in (("draft", "mtp", "this pack has no MTP block"),
                                 ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),

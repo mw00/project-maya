@@ -96,7 +96,7 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
-HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
+HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv", "parallel")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
@@ -107,9 +107,8 @@ HY4_KV_Q8_BYTES = 13 * (512 + 512 // 32 * 2 + 64 * 2 + 128 * 2 // 4)
 HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2)}
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
-HY4_OFF = {"parallel": 1, "kv_streaming": False}
-HY4_NOT_YET = {"parallel": "Answers at once: Hy4-Flash answers one request at a time for now",
-               "kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
+HY4_OFF = {"kv_streaming": False}
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
@@ -794,7 +793,8 @@ def settings_of(cfg: dict) -> dict:
                    draft=hy4_draft_of(args),
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
-                   kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
+                   kv=flag(args, "--kv", "auto"),     # (the latent cache's rows: auto, the engine's default)
+                   parallel=_int(flag(args, "--parallel"), 1))   # (--parallel: n conversations in one engine)
         return out
     if family(cfg) == "ling":                          # (maya-ling's own defaults where the config names none)
         dr = ling_draft_of(args)
@@ -1142,6 +1142,33 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = drop_flag(args, "--tp")
         else:
             args = set_flag(args, "--tp", _num(s, "tp", 0, max(2, len(set(gpus))), "Tensor parallel", none_ok=False))
+        # (Answers at once: --parallel, n conversations in one engine - written where it changes, 1-8)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
+        if par > 1:   # (what the engine refuses with --parallel N: said here, not at the next start)
+            bad = []
+            tpv = flag(args, "--tp")
+            if tpv not in (None, "auto") and str(tpv) not in ("0", "1"):
+                bad.append("--tp above 1")
+            for fl in ("--gpu-fetch", "--snap-every", "--kv-spill"):
+                v = flag(args, fl)
+                if v is None:
+                    continue
+                if fl == "--gpu-fetch" and str(v).lower() in ("off", "0"):
+                    continue
+                if fl == "--snap-every" and str(v) in ("0", ""):
+                    continue
+                if fl == "--kv-spill" and str(v).lower() == "off":
+                    continue
+                bad.append(fl)
+            envc = out.get("env") or {}
+            if str(envc.get("HY4_FETCH", "off")).strip().lower() not in ("", "off", "0"):
+                bad.append("HY4_FETCH")
+            if str(envc.get("HY4_KV_GROW", "0")).strip().lower() not in ("", "0"):
+                bad.append("HY4_KV_GROW")
+            if bad:
+                raise ValueError("Answers at once: not with " + ", ".join(bad) +
+                                 " (the engine refuses --parallel there)")
         v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
         args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
         ch = _num(s, "prefill_chunk", 64, 65536, "Prompt chunk")
