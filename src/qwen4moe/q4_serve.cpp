@@ -2436,22 +2436,31 @@ struct serve_session::impl {
         s.dec->begin(s.logits.data());
     }
 
-    // Never yield between a draft proposal, its verify append and window_keep: the backend shares that scratch.
-    void draft_step(mslot & s) {
+    void draft_done(mslot & s) {
+        if (!s.dec->done()) {
+            return;
+        }
+        if (!s.dec->halt_code()) {
+            s.finish = s.dec->finish_word();
+        }
+        s.dec->settle();
+        slot_end(s);
+    }
+
+    void draft_step(mslot & s, std::vector<append_entry> & batch, std::vector<mslot *> & owners, bool group) {
         s.stopped_by = halted_rid(s.rid);
         if (s.stopped_by == halt::none && !out_broken) {
             if (!s.dec) {
                 s.fresh = false;
                 begin_drafts(s);
+            } else if (group) {
+                batch.push_back(s.dec->prepare_batch());
+                owners.push_back(&s);
+                return;
             } else {
                 s.dec->round();
             }
-            if (!s.dec->done()) {
-                return;
-            }
-            if (!s.dec->halt_code()) {
-                s.finish = s.dec->finish_word();
-            }
+            return draft_done(s);
         }
         if (s.dec) {
             s.dec->settle();
@@ -2579,15 +2588,44 @@ struct serve_session::impl {
                 }
             }
         }
+        // Only per-sequence windows survive another slot's verify. Keep the solo fast paths for one decoder.
+        const bool group = be.grouped_verify() &&
+                           std::count_if(slots.begin(), slots.end(), [](const auto & sp) { return !!sp->dec; }) > 1;
+        std::vector<append_entry> drafts;
+        owners.clear();
+        if (group) {
+            drafts.reserve(slots.size());
+            owners.reserve(slots.size());
+        }
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid < 0 || s.ph != mslot::ph::decode) {
                 continue;
             }
             if (s.r.draft.on()) {
-                run_step(s, [&] { draft_step(s); });
+                run_step(s, [&] { draft_step(s, drafts, owners, group); });
             } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });
+            }
+        }
+        if (!drafts.empty()) {
+            wd_req.store(owners.front()->rid);
+            const auto start = clk::now();
+            try {
+                be.append_batch(drafts);
+            } catch (const std::exception & e) {
+                for (auto * s : owners) slot_error(*s, e.what());
+                owners.clear();
+            } catch (...) {
+                for (auto * s : owners) slot_error(*s, "the grouped verify failed");
+                owners.clear();
+            }
+            const double ms = ms_between(start, clk::now());
+            for (auto * s : owners) {
+                run_step(*s, [&] {
+                    s->dec->finish_batch(ms);
+                    draft_done(*s);
+                });
             }
         }
         // the watchdog (1.6): a request it watched is over, and no other one is running, so there is nothing to watch

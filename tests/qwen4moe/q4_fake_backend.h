@@ -94,6 +94,7 @@ struct fake_options {
     bool     rp_sizes  = true;  // rp_take says what a point holds (false: 0, and the engine counts state_per_seq)
     bool     mtp       = false; // repeat the pending token
     int32_t  verify_window = 0;
+    bool     per_slot_verify = false;
 };
 
 class fake_backend final : public q4::backend {
@@ -178,10 +179,12 @@ class fake_backend final : public q4::backend {
     void seq_free(int32_t seq) override {
         get(seq);
         seqs_.erase(seq);
+        windows_.erase(seq);
     }
 
     void seq_clear(int32_t seq) override {
         get(seq) = seq_state();
+        windows_.erase(seq);
         ++clears;
     }
 
@@ -205,19 +208,26 @@ class fake_backend final : public q4::backend {
 
     void window_keep(int32_t seq, int64_t len) override {
         seq_state & s = get(seq);
-        if (seq != window_seq_ || len < window_base_ || len > (int64_t) s.toks.size()) {
+        if (!windows_.count(seq) || len < windows_.at(seq) || len > (int64_t) s.toks.size()) {
             throw q4::error("fake: wrong verify window");
         }
         s.toks.resize((size_t) len);
         s.h = fake_state(s.toks.data(), s.toks.size());
-        window_seq_ = -1;
+        windows_.erase(seq);
         ++window_keeps;
     }
 
     int64_t window_keeps = 0;
+    int64_t grouped_windows = 0;
+
+    bool grouped_verify() const override { return o_.per_slot_verify; }
+    void append_batch(const std::vector<q4::append_entry> & entries) override {
+        q4::backend::append_batch(entries);
+        if (windows_.size() > 1) ++grouped_windows;
+    }
 
     q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
-        if (window_seq_ >= 0) {
+        if (windows_.count(seq) || (!grouped_verify() && !windows_.empty())) {
             throw q4::error("fake: append before window_keep");
         }
         seq_state & s = get(seq);
@@ -286,8 +296,7 @@ class fake_backend final : public q4::backend {
         }
         r.n_done = done;
         if (opt.verify_window) {
-            window_seq_ = seq;
-            window_base_ = len0;
+            windows_[seq] = len0;
         }
         if (done == in.n && opt.logits_out && opt.logits != q4::logits_mode::none) {
             opt.logits_out->swap(rows);
@@ -401,8 +410,7 @@ class fake_backend final : public q4::backend {
     }
 
   private:
-    int32_t window_seq_  = -1;
-    int64_t window_base_ = 0;
+    std::map<int32_t, int64_t> windows_;
 
     void note_peak() {
         peak_rp_bytes = std::max(peak_rp_bytes, restore_bytes_held());

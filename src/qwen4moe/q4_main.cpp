@@ -1381,6 +1381,10 @@ int run(int argc, char ** argv) {
                 g.devices           = q4_auto_select_devices(q4::probe_gpu_devices(), need, g.vram_reserve);
             }
             g.layer_counts = a.layer_split_vals;
+            // Empty device lists select every device (e.g. --layer-split without --gpus).
+            g.per_slot_verify = a.serve && a.parallel > 1 && with_win && a.drafting != "auto" &&
+                                a.drafting != "off" &&
+                                (g.devices.empty() ? q4::probe_gpu_devices().size() : g.devices.size()) > 1;
             if (!a.ignore_cal) {  // what the backend measures on this PC at its start is kept with the rest
                 g.cal_file = a.cal_file;
             }
