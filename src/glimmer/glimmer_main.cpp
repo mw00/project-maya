@@ -532,6 +532,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
     std::string finish;
     int force_next = -1;      // a token the engine must write (think_budget)
     bool think_closed = false;
+    bool pending = false;     // the last sampled token is in S->seq but not in the KV cache yet (popped below)
     std::vector<llama_token> recent;  // generated tokens for the penalties (the prompt's tail is added once)
     {
         const int w = sp.penalty_last_n < 0 ? n_prompt : std::min<int>(n_prompt, sp.penalty_last_n);
@@ -557,6 +558,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
         S->seq.push_back(tok);
         recent.push_back(tok);
         ++n_gen;
+        pending = true;
         if (llama_vocab_is_eog(S->vocab, tok)) { finish = "stop"; break; }
         if (n_gen >= max_new) { finish = "length"; break; }
         if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
@@ -565,8 +567,10 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             finish = "cancel";
             break;
         }
+        pending = false;
         if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
     }
+    if (pending && !S->seq.empty()) { S->seq.pop_back(); }   // (keep S->seq exactly what the KV cache holds)
     if (finish.empty()) { finish = "length"; }
     const double decode_ms = now_ms() - t_dec;
     say(fmt("glimmer serve: prompt %lld tokens (%lld reused) in %.1f ms, %.1f tok/s; decode %lld tokens in %.1f ms, "

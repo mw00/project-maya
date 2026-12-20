@@ -22,7 +22,7 @@ import re
 import sys
 from pathlib import Path
 
-FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe", "nemochonk")
+FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe", "nemochonk", "glimmer")
 # ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `maya` engine's own Qwen path)
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
@@ -33,11 +33,11 @@ FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4mo
 QWEN4 = "qwen4moe"
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
          "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air",
-         QWEN4: "Qwen4-35B-A3B", "nemochonk": "NemoChonk-Nano-95B-A7B-Preview"}   # (NemoChonk: maya-nemochonk)
+         QWEN4: "Qwen4-35B-A3B", "nemochonk": "NemoChonk-Nano-95B-A7B-Preview", "glimmer": "Muse-Glimmer-1.5-30B"}   # (NemoChonk: maya-nemochonk)
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
          "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "hy4": "Hy4-Flash",
          "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air",
-         QWEN4: "Qwen4-35B-A3B", "nemochonk": "NemoChonk Nano 95B-A7B"}   # the model's name on screen (the chat header: serve/web/lib.js's
+         QWEN4: "Qwen4-35B-A3B", "nemochonk": "NemoChonk Nano 95B-A7B", "glimmer": "Muse Glimmer 1.5 30B"}   # the model's name on screen (the chat header: serve/web/lib.js's
                                                          # modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
 SEP = " · "
 
@@ -90,6 +90,9 @@ MODEL_DEFAULTS = {
     # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): mistralai/NemoChonk-Nano-95B-A7B-Preview card ("Recommended
     # sampling": temperature 1.0, top_p 1.0, min_p 0.005; reasoning_effort low / high / max, high default).
     "nemochonk": ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "high"),
+    # Muse Glimmer 1.5 30B (maya-glimmer): Meta's card - temperature 1.0, top_p 0.95, top_k 64; reasoning effort
+    # low / medium / high / xhigh, its template's default xhigh -> Maya's "max".
+    "glimmer": ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "max"),
 }
 GLM53 = "glm53"
 
@@ -672,6 +675,8 @@ def family_of(cfg: dict) -> str:
     "glm"."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "glimmer" or exe.startswith("maya-glimmer"):
+        return "glimmer"
     if inst.get("family") == "nemochonk" or exe.startswith("maya-nemochonk"):
         return "nemochonk"
     if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, the `maya` engine)

@@ -3778,6 +3778,10 @@ class Service:
                             (_special_ids("<｜hy_end%s｜>" % template.hy4_tag) +
                              _special_ids("<｜hy_start%s｜>" % template.hy4_tag)
                              if getattr(template, "hy4", False) else []))
+        if getattr(template, "glimmer", False):
+            # Muse Glimmer 1.5 ends its turn with <|eot|> (Maya's parser reads <|eom|> / <|eot|> itself); the engine
+            # stops at <|eot|> as its EOG token too, so without it here a finished turn came back as "length"
+            self.stop_ids |= set(_special_ids("<|eot|>") + _special_ids("<|end_of_text|>"))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
@@ -3824,6 +3828,8 @@ class Service:
         # <|observation|>), and its tokenizer names them by their GGUF keys - all of stop_ids then
         sid = getattr(tokenizer, "special_ids", None) or {}
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
+        if getattr(template, "glimmer", False):
+            self.eos_ids |= set(_special_ids("<|eot|>"))     # (a turn's own end: not a quoted marker in the reasoning)
         # Qwen4: the engine's own end set (INFO eos) is eos_ids and joins the stop ids; its turns: the restore points
         self.q4_turns = qwen4moe_chat.Turns(tokenizer) if getattr(template, "qwen4", False) else None
         if self.q4_turns is not None:
@@ -5142,6 +5148,10 @@ class Service:
                     starts = self._call_openings(tools)
             elif getattr(self.template, "nemochonk", False):
                 prefill = "[TOOL_CALLS]" + (f"{force}[ARGS]" if force else "")
+            elif getattr(self.template, "glimmer", False):
+                # Muse Glimmer 1.5: the recipient header of the call's message (a named tool's is complete; any tool's
+                # opens the recipient for the model to name); the ATEM call block follows from the model
+                prefill = " to=" + (force + "<|message|>" if force else "")
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
@@ -5360,7 +5370,8 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
                                                  qwen4=getattr(self.template, "qwen4", False),
-                                                 nemochonk=getattr(self.template, "nemochonk", False))
+                                                 nemochonk=getattr(self.template, "nemochonk", False),
+                                                 glimmer=getattr(self.template, "glimmer", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5789,6 +5800,8 @@ class Service:
             call_end = "</tool_calls%s>" % self.template.hy4_tag
         elif getattr(self.template, "nemochonk", False):
             call_end = "</s>"
+        elif getattr(self.template, "glimmer", False):
+            call_end = "</atem:function_calls>"
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -6161,7 +6174,8 @@ class Service:
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's; NemoChonk opens its reasoning itself with [THINK])
             nemochonk = getattr(self.template, "nemochonk", False)
-            t_init = False if (nemochonk and in_thinking is None) else (
+            glimmer = getattr(self.template, "glimmer", False)
+            t_init = False if ((nemochonk and in_thinking is None) or glimmer) else (
                 thinking if in_thinking is None else thinking and in_thinking)
             return OutputParser(thinking=t_init, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
@@ -6172,6 +6186,7 @@ class Service:
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 nemochonk=nemochonk,
+                                glimmer=glimmer,
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
@@ -7928,7 +7943,8 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -8279,7 +8295,8 @@ def make_handler(svc: Service):
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                     if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
+                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False) or \
+                            getattr(svc.template, "glimmer", False):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 # Hy4-flash alone: its two levels (the page offers these and no others)
@@ -8847,7 +8864,8 @@ def make_handler(svc: Service):
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -8885,7 +8903,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8998,7 +9017,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                         qwen4=getattr(svc.template, "qwen4", False),
-                                                        nemochonk=getattr(svc.template, "nemochonk", False))
+                                                        nemochonk=getattr(svc.template, "nemochonk", False),
+                                                        glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -9815,7 +9835,8 @@ def main() -> int:
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
         if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
+                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False) or \
+                getattr(svc.template, "glimmer", False):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
