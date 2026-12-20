@@ -3519,3 +3519,7 @@ comparisons.
 experts one matrix at a time instead of as grouped jobs (on by default).
 `MAYA_NC_EXL3_PARALLEL_GDP=0` runs the reference scheduler's prompt GDP
 convolutions in one thread (on by default; prompts of 32 or more tokens).
+
+`MAYA_NC_EXL3_FAST_DECODE=1` runs a decode token's routed experts in one
+fused launch when all of them are resident and the CPU decode lane is off
+(off by default).
