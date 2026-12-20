@@ -104,5 +104,52 @@ int main() {
             return 1;
         }
     }
+    constexpr int decode_width = 4608;
+    constexpr int decode_rows = 3;
+    const size_t decode_bytes = handoff::bytes(decode_rows, decode_width);
+    const size_t wire_bytes = handoff::bytes(1, decode_width);
+    uint8_t *decode[2]{}, *wire[2]{};
+    for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d));
+        check(cudaMalloc(&decode[d], decode_bytes));
+        check(cudaMalloc(&wire[d], wire_bytes));
+    }
+    auto decode_state = [&](int d, int row) {
+        auto* base = reinterpret_cast<float*>(decode[d]);
+        constexpr size_t stride = decode_rows * decode_width;
+        return handoff::State{base + row * decode_width, base + stride + row * decode_width,
+                               reinterpret_cast<int*>(base + (1 + handoff::kBanks) * stride) + row, stride};
+    };
+    std::vector<uint8_t> source(decode_bytes), baseline(decode_bytes), packed(decode_bytes);
+    for (size_t i = 0; i < source.size(); ++i)
+        source[i] = (uint8_t) (i * 73 + (i >> 7) * 19);
+    check(cudaSetDevice(1));
+    check(cudaMemsetAsync(decode[1], 0, decode_bytes, stream[1]));
+    check(cudaSetDevice(0));
+    check(cudaMemcpyAsync(decode[0], source.data(), decode_bytes, cudaMemcpyHostToDevice, stream[0]));
+    check(handoff::copy_peer(decode_state(0, 2), decode_state(1, 1), 1, decode_width,
+                             ready[0][0], received, stream[0], stream[1]));
+    check(cudaStreamSynchronize(stream[1]));
+    check(cudaMemcpy(baseline.data(), decode[1], decode_bytes, cudaMemcpyDeviceToHost));
+    check(cudaMemsetAsync(decode[1], 0, decode_bytes, stream[1]));
+    check(cudaSetDevice(0));
+    check(handoff::pack_decode(decode_state(0, 2), wire[0], decode_width, stream[0]));
+    check(cudaEventRecord(ready[0][0], stream[0]));
+    check(cudaMemsetAsync(decode[0], 0, decode_bytes, stream[0]));
+    check(cudaSetDevice(1));
+    check(cudaStreamWaitEvent(stream[1], ready[0][0], 0));
+    check(handoff::receive_packed_decode(decode_state(1, 1), wire[0], wire[1], decode_width, stream[1]));
+    check(cudaStreamSynchronize(stream[1]));
+    check(cudaMemcpy(packed.data(), decode[1], decode_bytes, cudaMemcpyDeviceToHost));
+    if (packed != baseline) {
+        std::fprintf(stderr, "Packed decode boundary differs from the individual peer copies\n");
+        return 1;
+    }
+    for (int d = 0; d < 2; ++d) {
+        check(cudaSetDevice(d));
+        check(cudaFree(decode[d]));
+        check(cudaFree(wire[d]));
+    }
+    std::puts("Packed decode boundary matches individual peer copies");
     std::puts("Peer and pinned boundary bytes agree for all tested bank masks and tail rows");
 }

@@ -11921,6 +11921,30 @@ void mv_q8p_cols(const int8_t* q, const uint16_t* d, int N, int K, const float* 
     // (K of 18 or 24 steps of 128 - Inkling 2's widths - and 2 .. 8 tokens: the straight-line kernel, loads ahead;
     //  IK2_COLS_AHEAD=0: the kernel below)
     static const bool ahead = !(getenv("IK2_COLS_AHEAD") && !atoi(getenv("IK2_COLS_AHEAD")));
+    static const bool ahead_4608 = [] {
+        const char* value = getenv("IK2_COLS_AHEAD_4608");
+        return value && atoi(value);
+    }();
+    if (ahead && ahead_4608 && K == 36 * 128 && T >= 2) {
+        // Keep fewer vocabulary rows per warp as the number of accumulators grows.
+        auto launch_head = [&]<int Tokens>() {
+            constexpr int warps = 4, rows = Tokens <= 4 ? 4 : 2;
+            const unsigned grid = (N + warps * rows - 1) / (warps * rows);
+            MAYA_LAUNCH(grid, warps * 32, s, mv_q8p_colsx_kernel<warps, rows, Tokens, 36>)(
+                q, d, N, K, x, x_ld, y, y_ld, a0, a1);
+        };
+        switch (T) {
+        case 2: launch_head.template operator()<2>(); break;
+        case 3: launch_head.template operator()<3>(); break;
+        case 4: launch_head.template operator()<4>(); break;
+        case 5: launch_head.template operator()<5>(); break;
+        case 6: launch_head.template operator()<6>(); break;
+        case 7: launch_head.template operator()<7>(); break;
+        case 8: launch_head.template operator()<8>(); break;
+        }
+        check("mv_q8p_colsx_4608");
+        return;
+    }
     if (ahead && T >= 2 && (K == 18 * 128 || K == 24 * 128)) {
         constexpr int W4 = 4, R4 = 4;
         const unsigned g4 = (unsigned) ((N + W4 * R4 - 1) / (W4 * R4));

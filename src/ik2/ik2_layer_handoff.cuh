@@ -35,6 +35,42 @@ inline size_t bytes(size_t rows, size_t width, unsigned packed_banks = 0) {
            packed * pfx_half::bytes(rows, width);
 }
 
+// Preserve the FP32 bits and position while putting all six spans on one peer copy.
+template<bool Pack>
+static __global__ void decode_boundary(State state, uint8_t* wire, int width) {
+    const int span = blockIdx.y;
+    const int vector = blockIdx.x * blockDim.x + threadIdx.x;
+    if (vector < width / 4) {
+        float* row = span == 0 ? state.hidden : state.banks + (span - 1) * state.bank_stride;
+        auto* live = reinterpret_cast<uint4*>(row);
+        auto* packed = reinterpret_cast<uint4*>(wire) + span * (width / 4);
+        if constexpr (Pack) packed[vector] = live[vector];
+        else live[vector] = packed[vector];
+    }
+    if (span == 0 && vector == 0) {
+        auto* position = reinterpret_cast<int*>(wire + (1 + kBanks) * (size_t) width * sizeof(float));
+        if constexpr (Pack) *position = *state.positions;
+        else *state.positions = *position;
+    }
+}
+
+inline cudaError_t pack_decode(State state, uint8_t* wire, int width, cudaStream_t stream) {
+    constexpr int threads = 128;
+    decode_boundary<true><<<dim3((width / 4 + threads - 1) / threads, 1 + kBanks), threads, 0, stream>>>(
+        state, wire, width);
+    return cudaGetLastError();
+}
+
+inline cudaError_t receive_packed_decode(State state, const uint8_t* source, uint8_t* scratch, int width,
+                                        cudaStream_t stream) {
+    const auto error = cudaMemcpyPeerAsync(scratch, 1, source, 0, bytes(1, width), stream);
+    if (error != cudaSuccess) return error;
+    constexpr int threads = 128;
+    decode_boundary<false><<<dim3((width / 4 + threads - 1) / threads, 1 + kBanks), threads, 0, stream>>>(
+        state, scratch, width);
+    return cudaGetLastError();
+}
+
 inline int tile_count(int rows, int tile) {
     const int tail = rows % tile;
     // Keep the final rows in the same wire format as the rest of the pass.

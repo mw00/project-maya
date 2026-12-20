@@ -11,6 +11,9 @@
 //     real model's seams cover them.)
 #include "../src/ik2/ik2_iq_tables.h"
 #include "../src/ik2/ik2_kernels.cuh"
+#ifndef MAYA_GPU_PORTABLE
+#include "../src/ik2/ik2_snapshot_copy.cuh"
+#endif
 
 #include <cuda_fp16.h>
 
@@ -3952,6 +3955,77 @@ void test_window_launches() {
 }
 
 #ifndef MAYA_GPU_PORTABLE
+void test_snapshot_copy() {
+    using namespace ik2::snapshot_copy;
+    constexpr int layers = 2, slots = 2, ring = 9, window = 7;
+    constexpr size_t row = 8192, conv_kv = 4096, hidden = 18432;
+    constexpr size_t conv_bytes = 6 * (conv_kv + hidden);
+    constexpr size_t live_layer = conv_bytes + 2 * ring * row;
+    constexpr size_t saved_layer = conv_bytes + 2 * window * row;
+    constexpr size_t live_size = slots * layers * live_layer;
+    constexpr size_t saved_size = slots * layers * saved_layer;
+    std::vector<uint8_t> input(live_size);
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = (uint8_t) (i * 17 + (i >> 11) * 37);
+    auto* live_data = dev(input);
+    auto* saved_data = dev_n<uint8_t>(saved_size);
+    auto buffers = [&](uint8_t* data, size_t layer_bytes, int ring_rows) {
+        std::vector<Buffers> entries(slots * layers);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            auto* base = data + i * layer_bytes;
+            entries[i] = {{base, base + 3 * conv_kv, base + 6 * conv_kv, base + 6 * conv_kv + 3 * hidden},
+                          {base + conv_bytes, base + conv_bytes + ring_rows * row}};
+        }
+        return dev(entries);
+    };
+    auto* live = buffers(live_data, live_layer, ring);
+    auto* saved = buffers(saved_data, saved_layer, window);
+    auto* ring_rows = dev(std::vector<int>{ring, 0});
+    const Table table{live, saved, ring_rows, layers};
+    constexpr int source = 1, target = 0, snapshot = 1;
+    for (int pos : {0, 3, 13}) {
+        CU(cudaMemset(saved_data, 0, saved_size));
+        CU(cudaMemcpy(live_data, input.data(), live_size, cudaMemcpyHostToDevice));
+        CU(run(table, source, snapshot, pos, window, row, conv_kv, hidden, true, 0));
+
+        std::vector<uint8_t> expected_saved(saved_size);
+        auto expected_live = input;
+        const int rows = std::min(window, pos);
+        for (int layer = 0; layer < layers; ++layer) {
+            const auto* src = input.data() + (source * layers + layer) * live_layer;
+            auto* sv = expected_saved.data() + (snapshot * layers + layer) * saved_layer;
+            auto* dst = expected_live.data() + (target * layers + layer) * live_layer;
+            std::memcpy(sv, src, conv_bytes);
+            std::memcpy(dst, src, conv_bytes);
+            if (layer == 0) {
+                for (int bank = 0; bank < 2; ++bank) {
+                    for (int i = 0; i < rows; ++i) {
+                        const int live_row = (pos - rows + i) % ring;
+                        const size_t live_off = conv_bytes + (bank * ring + live_row) * row;
+                        const size_t saved_off = conv_bytes + (bank * window + i) * row;
+                        std::memcpy(sv + saved_off, src + live_off, row);
+                        std::memcpy(dst + live_off, src + live_off, row);
+                    }
+                }
+            }
+        }
+        if (host(saved_data, saved_size) != expected_saved) {
+            ++g_fail;
+            std::printf("FAIL batched checkpoint save at position %d\n", pos);
+        }
+        CU(run(table, target, snapshot, pos, window, row, conv_kv, hidden, false, 0));
+        if (host(live_data, live_size) != expected_live) {
+            ++g_fail;
+            std::printf("FAIL batched checkpoint cross-slot restore at position %d\n", pos);
+        }
+    }
+    CU(cudaFree(live));
+    CU(cudaFree(saved));
+    CU(cudaFree(ring_rows));
+    CU(cudaFree(live_data));
+    CU(cudaFree(saved_data));
+}
+
 void test_pipeline_head_rows() {
     constexpr int C = 4608, N = 1029, max_rows = 8, output_stride = N + 7;
     std::vector<int8_t> q((size_t) N * C);
@@ -4222,6 +4296,10 @@ int main() {
         test_iq_prefill_grouped();
         return g_fail ? 1 : 0;
     }
+    if (getenv("IK2_TEST_SNAPSHOT_COPY_ONLY")) {
+        test_snapshot_copy();
+        return g_fail ? 1 : 0;
+    }
     if (getenv("IK2_TEST_PIPELINE_HEAD_ONLY")) {
         test_pipeline_head_rows();
         return g_fail ? 1 : 0;
@@ -4281,6 +4359,7 @@ int main() {
     test_iq_prefill_gemm(k::kIQ2_XXS, "IQ2_XXS", k::iq2_xxs_prefill_gemm);
     test_iq_prefill_gemm(k::kIQ1_S, "IQ1_S", k::iq1_s_prefill_gemm);
     test_iq_prefill_grouped();
+    test_snapshot_copy();
     test_pipeline_head_rows();
 #endif
 #ifdef MAYA_USE_SYCL

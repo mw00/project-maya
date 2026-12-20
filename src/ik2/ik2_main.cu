@@ -32,6 +32,7 @@
 #ifdef MAYA_IK2_KV_PAGES
 #include "ik2_kv_pages.hpp"
 #include "ik2_kv_admission.hpp"
+#include "ik2_snapshot_copy.cuh"
 #endif
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -11060,6 +11061,7 @@ struct LayerPipelineSlot {
     cudaEvent_t ready = nullptr, done = nullptr;
 };
 std::array<LayerPipelineSlot, kParMax> g_layer_slots;
+uint8_t* g_pipeline_peer_boundary = nullptr;
 struct PipelineHeadJob { int slot; OutMode mode; };
 float *g_pipeline_head_rows = nullptr, *g_pipeline_pack_rows = nullptr, *g_pipeline_pack_logits = nullptr;
 #endif
@@ -11198,6 +11200,12 @@ void pipeline_init(Model& M) {
         slot.input = dalloc<int>(2);
         CU(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
     }
+    const char* pack = getenv("IK2_PIPE_PEER_PACK");
+    if (g_layer_peer_received && C % 4 == 0 && pack && std::atoi(pack)) {
+        use_dev(1);
+        g_pipeline_peer_boundary = dalloc<uint8_t>(ik2::layer_handoff::bytes(1, C));
+        std::fprintf(stderr, "decode: one packed peer copy per layer-local boundary\n");
+    }
     const bool compact = pipeline_compact(), async = pipeline_async();
     if (!compact && !async) return;
     use_dev(1);
@@ -11253,6 +11261,15 @@ void pipeline_candidates(int slot_id, OutMode mode, int vocab, std::vector<std::
 }
 
 void pipeline_handoff(const Work& W, int width, uint8_t* slab, bool send) {
+    if (g_pipeline_peer_boundary) {
+        const ik2::layer_handoff::State boundary{W.h, W.blocks, W.pos, (size_t) W.blk_ld * width};
+        if (send) CU(ik2::layer_handoff::pack_decode(boundary, slab, width, g_s));
+        else {
+            // GPU 1 consumes each scratch payload on the same stream as its copy.
+            CU(ik2::layer_handoff::receive_packed_decode(boundary, slab, g_pipeline_peer_boundary, width, g_s));
+        }
+        return;
+    }
     const size_t row = (size_t) width * sizeof(float);
     auto copy = [&](void* device, size_t bytes) {
         if (g_layer_peer_received) {
@@ -18916,6 +18933,60 @@ int main(int argc, char** argv) {
             const size_t slot = (size_t) (&sn - snaps.data());
             return snapshot_slab[dev] + slot * snapshot_stride[dev] + snapshot_offset[l];
         };
+#ifdef MAYA_IK2_KV_PAGES
+        std::array<ik2::snapshot_copy::Table, 2> snapshot_tables{};
+        const char* snap_batch = getenv("IK2_SNAPSHOT_BATCH");
+        if (layer_pipeline && snapshot_vram && snap_batch && std::atoi(snap_batch) &&
+            (KD * kv_elem_b) % sizeof(uint4) == 0 && (C * sizeof(float)) % sizeof(uint4) == 0) {
+            using ik2::snapshot_copy::Buffers;
+            // Convolution buffers and sliding rings have stable addresses for the life of a slot.
+            // Full-layer pages can move or be shared separately from these snapshots.
+            for (int d = 0; d < 2; ++d) {
+                std::vector<size_t> visits;
+                std::vector<int> rings;
+                for (size_t v = 0; v < M.V.size(); ++v) {
+                    const auto& Vi = M.V[v];
+                    const auto& Ly = M.L[Vi.l];
+                    if (Ly.dev != d) continue;
+                    visits.push_back(v);
+                    rings.push_back(Ly.sliding && Vi.kv_cap < ctx ? Vi.kv_cap : 0);
+                }
+                if (visits.empty()) continue;
+                std::vector<Buffers> live(g_slots.size() * visits.size());
+                std::vector<Buffers> saved(snaps.size() * visits.size());
+                for (size_t i = 0; i < visits.size(); ++i) {
+                    const size_t v = visits[i];
+                    for (size_t slot = 0; slot < g_slots.size(); ++slot) {
+                        const auto& state = g_slots[slot][v];
+                        live[slot * visits.size() + i] = {
+                            {reinterpret_cast<uint8_t*>(state.h_k), reinterpret_cast<uint8_t*>(state.h_v),
+                             reinterpret_cast<uint8_t*>(state.h_attn), reinterpret_cast<uint8_t*>(state.h_mlp)},
+                            {rings[i] ? (g_kv_fp8 ? state.kc8 : reinterpret_cast<uint8_t*>(state.kc)) : nullptr,
+                             rings[i] ? (g_kv_fp8 ? state.vc8 : reinterpret_cast<uint8_t*>(state.vc)) : nullptr}
+                        };
+                    }
+                    for (size_t slot = 0; slot < snaps.size(); ++slot) {
+                        const auto* h = snaps[slot].h.data() + v * 4;
+                        auto& buffers = saved[slot * visits.size() + i];
+                        for (int conv = 0; conv < 4; ++conv)
+                            buffers.conv[conv] = reinterpret_cast<uint8_t*>(h[conv]);
+                        if (rings[i]) {
+                            buffers.kv[0] = snapshot_k(snaps[slot], v, d);
+                            buffers.kv[1] = buffers.kv[0] + kv_window_bytes;
+                        }
+                    }
+                }
+                use_dev(d);
+                auto upload = []<typename T>(const std::vector<T>& table) {
+                    auto* device = dalloc<T>(table.size());
+                    CU(cudaMemcpy(device, table.data(), table.size() * sizeof(T), cudaMemcpyHostToDevice));
+                    return device;
+                };
+                snapshot_tables[d] = {upload(live), upload(saved), upload(rings), (int) visits.size()};
+            }
+            std::printf("snapshots: batch device-local copies (IK2_SNAPSHOT_BATCH=1)\n");
+        }
+#endif
         int snap_next = 0;
         auto next_snapshot = [&]() {
             if (layer_pipeline) {
@@ -18930,6 +19001,19 @@ int main(int argc, char** argv) {
             return index;
         };
         auto snap_copy = [&](Snap& sn, bool save) {
+#ifdef MAYA_IK2_KV_PAGES
+            if (snapshot_tables[0].layers || snapshot_tables[1].layers) {
+                const int index = (int) (&sn - snaps.data());
+                for (int d = 0; d < 2; ++d) {
+                    if (!snapshot_tables[d].layers) continue;
+                    use_dev(d);
+                    CU(ik2::snapshot_copy::run(snapshot_tables[d], g_slot_cur, index, sn.pos, c.window,
+                                               KD * kv_elem_b, KD * sizeof(float), C * sizeof(float), save, g_s));
+                }
+                for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+                return;
+            }
+#endif
             const size_t cc[4] = {KD, KD, C, C};
             const cudaMemcpyKind kv_dir = snapshot_vram ? cudaMemcpyDeviceToDevice :
                 (save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice);
