@@ -30952,6 +30952,76 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+#if NC_HAS_EXL3_GPU
+    // EXL3 routed experts (the part of launch_moe_experts_core that needs the backend's members: the round timer, the
+    // end of the launch in finish_moe_experts)
+    void launch_moe_experts_exl3(const DevMat & up_m, const DevMat & dn_m,
+                                 const uint8_t * const * up_tbl, const uint8_t * const * dn_tbl,
+                                 Workspace & w, const float * latent_d, const int32_t * ids_d,
+                                 const float * wts_d, float * routed_out_d, int T, cudaStream_t st,
+                                 int max_owned, const short * latent_bf16,
+                                 volatile uint32_t * signal_flag, const uint32_t * signal_seq, bool skip_reduce) {
+        static const int mixed_grp_mtp = env_flag("MAYA_NC_MIXED_GROUP_MTP");
+        const int group_min_t = rhelper_lead_ ? 9
+                              : ((up_tbl != nullptr && !mixed_helper_) ? 2
+                                 : (mixed_helper_ && mixed_grp_mtp != 0) ? 2 : 9);
+        float * dn_slot_out = skip_reduce ? routed_out_d : w.buf_a;
+        // EXL3 experts (nc_exl3_gpu.cu): F32 activations - the latent in, the up's output w.exp_up [T k][Fx],
+        // the down's slot rows [T k][L]. One pass for every tier a pointer table names; from group_min_t tokens
+        // on, an expert's weights are decoded once for up to 8 of the tokens that picked it.
+        if (latent_bf16 != nullptr) { throw error("cuda backend: EXL3 routed experts take the F32 latent"); }
+        // MAYA_NC_EXL3_DOWN_SPLIT=n (opt-in; _UMA for the unified-memory GPU): a round of at most 8 rows runs each
+        // down block's inputs in n slices - more blocks in flight (nc_exl3_gpu.h).  The partial rows go behind the
+        // up's output in w.exp_up
+        static const int dn_split_lead = [] { const char * v = std::getenv("MAYA_NC_EXL3_DOWN_SPLIT");
+                                              return v ? std::atoi(v) : 0; }();
+        static const int dn_split_uma = [] { const char * v = std::getenv("MAYA_NC_EXL3_DOWN_SPLIT_UMA");
+                                             return v ? std::atoi(v) : 0; }();
+        int dn_ns = 0;
+        float * dn_part = nullptr;
+        const size_t up_fl = (size_t) T * (size_t) k_ * (size_t) Fx_;
+        if (T <= 8 && up_fl < w.exp_up_cap && (w.integrated ? dn_split_uma : dn_split_lead) >= 2) {
+            dn_ns = exl3_gpu_down_split((int) Fx_, (int) L_, (int) k_, T, w.integrated ? dn_split_uma : dn_split_lead,
+                                        w.exp_up_cap - up_fl);
+            dn_part = w.exp_up + up_fl;
+        }
+        if (T >= group_min_t && n_exp_ <= 512) {
+            const int n_pairs = T * (int) k_;
+            const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
+            const int max_u   = std::min<int>(cap_u, n_pairs);
+            moe_group_kernel<<<1, 256, 0, st>>>(ids_d, n_pairs, (int) n_exp_,
+                                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl);
+            NCCK(cudaGetLastError());
+            exl3_gpu_launch_moe_up_grouped(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
+                                           (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
+                                           w.moe_sorted_pairs, w.moe_n_uniq, latent_d, w.exp_up, st);
+            if (rs_lead_split_) { rs_tick(RS_LEAD_UP, st); }
+            if (dn_ns >= 2) {
+                exl3_gpu_launch_moe_down_grouped_split(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_,
+                                                       (int) L_, (int) k_, T, max_u, w.moe_uniq_eids,
+                                                       w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, ids_d,
+                                                       wts_d, w.exp_up, dn_slot_out, dn_part, dn_ns, st);
+            } else {
+                exl3_gpu_launch_moe_down_grouped(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                                                 (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
+                                                 w.moe_sorted_pairs, w.moe_n_uniq, wts_d, w.exp_up, dn_slot_out, st);
+            }
+        } else {
+            exl3_gpu_launch_moe_up(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
+                                   ids_d, (int) k_, T, latent_d, w.exp_up, st);
+            if (rs_lead_split_) { rs_tick(RS_LEAD_UP, st); }
+            if (dn_ns >= 2) {
+                exl3_gpu_launch_moe_down_split(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                                               ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, dn_part, dn_ns, st);
+            } else {
+                exl3_gpu_launch_moe_down(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                                         ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, st);
+            }
+        }
+        finish_moe_experts(up_tbl, w, ids_d, routed_out_d, T, st, signal_flag, signal_seq, skip_reduce);
+    }
+#endif
+
     void launch_moe_experts_core(const DevMat & up_m, const DevMat & dn_m,
                                  const uint8_t * const * up_tbl, const uint8_t * const * dn_tbl,
                                  Workspace & w, const float * latent_d, const int32_t * ids_d,
@@ -30960,6 +31030,13 @@ class cuda_backend final : public backend {
                                  volatile uint32_t * signal_flag = nullptr,
                                  const uint32_t * signal_seq = nullptr,
                                  bool skip_reduce = false) {
+#if NC_HAS_EXL3_GPU
+        if (nc_exl3_is(up_m.type) || nc_exl3_is(dn_m.type)) {
+            launch_moe_experts_exl3(up_m, dn_m, up_tbl, dn_tbl, w, latent_d, ids_d, wts_d, routed_out_d, T, st,
+                                    max_owned, latent_bf16, signal_flag, signal_seq, skip_reduce);
+            return;
+        }
+#endif
 #if defined(MAYA_USE_HIP)
         const bool wmma_en = moe_wmma_enabled_;
 #else
@@ -30993,61 +31070,9 @@ class cuda_backend final : public backend {
                                  : (mixed_helper_ && mixed_grp_mtp != 0) ? 2 : 9);
         float * dn_slot_out = skip_reduce ? routed_out_d : w.buf_a;
 #if NC_HAS_EXL3_GPU
+        // (EXL3 routed experts run through the member launch_moe_experts_exl3, from launch_moe_experts_core)
         if (nc_exl3_is(up_m.type) || nc_exl3_is(dn_m.type)) {
-            // EXL3 experts (nc_exl3_gpu.cu): F32 activations - the latent in, the up's output w.exp_up [T k][Fx],
-            // the down's slot rows [T k][L]. One pass for every tier a pointer table names; from group_min_t tokens
-            // on, an expert's weights are decoded once for up to 8 of the tokens that picked it.
-            if (latent_bf16 != nullptr) { throw error("cuda backend: EXL3 routed experts take the F32 latent"); }
-            // MAYA_NC_EXL3_DOWN_SPLIT=n (opt-in; _UMA for the unified-memory GPU): a round of at most 8 rows runs each
-            // down block's inputs in n slices - more blocks in flight (nc_exl3_gpu.h).  The partial rows go behind the
-            // up's output in w.exp_up
-            static const int dn_split_lead = [] { const char * v = std::getenv("MAYA_NC_EXL3_DOWN_SPLIT");
-                                                  return v ? std::atoi(v) : 0; }();
-            static const int dn_split_uma = [] { const char * v = std::getenv("MAYA_NC_EXL3_DOWN_SPLIT_UMA");
-                                                 return v ? std::atoi(v) : 0; }();
-            int dn_ns = 0;
-            float * dn_part = nullptr;
-            const size_t up_fl = (size_t) T * (size_t) k_ * (size_t) Fx_;
-            if (T <= 8 && up_fl < w.exp_up_cap && (w.integrated ? dn_split_uma : dn_split_lead) >= 2) {
-                dn_ns = exl3_gpu_down_split((int) Fx_, (int) L_, (int) k_, T, w.integrated ? dn_split_uma : dn_split_lead,
-                                            w.exp_up_cap - up_fl);
-                dn_part = w.exp_up + up_fl;
-            }
-            if (T >= group_min_t && n_exp_ <= 512) {
-                const int n_pairs = T * (int) k_;
-                const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
-                const int max_u   = std::min<int>(cap_u, n_pairs);
-                moe_group_kernel<<<1, 256, 0, st>>>(ids_d, n_pairs, (int) n_exp_,
-                                                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl);
-                NCCK(cudaGetLastError());
-                exl3_gpu_launch_moe_up_grouped(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
-                                               (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
-                                               w.moe_sorted_pairs, w.moe_n_uniq, latent_d, w.exp_up, st);
-                if (rs_lead_split_) { rs_tick(RS_LEAD_UP, st); }
-                if (dn_ns >= 2) {
-                    exl3_gpu_launch_moe_down_grouped_split(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_,
-                                                           (int) L_, (int) k_, T, max_u, w.moe_uniq_eids,
-                                                           w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, ids_d,
-                                                           wts_d, w.exp_up, dn_slot_out, dn_part, dn_ns, st);
-                } else {
-                    exl3_gpu_launch_moe_down_grouped(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
-                                                     (int) k_, T, max_u, w.moe_uniq_eids, w.moe_exp_off,
-                                                     w.moe_sorted_pairs, w.moe_n_uniq, wts_d, w.exp_up, dn_slot_out, st);
-                }
-            } else {
-                exl3_gpu_launch_moe_up(up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_,
-                                       ids_d, (int) k_, T, latent_d, w.exp_up, st);
-                if (rs_lead_split_) { rs_tick(RS_LEAD_UP, st); }
-                if (dn_ns >= 2) {
-                    exl3_gpu_launch_moe_down_split(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
-                                                   ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, dn_part, dn_ns, st);
-                } else {
-                    exl3_gpu_launch_moe_down(dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
-                                             ids_d, wts_d, (int) k_, T, w.exp_up, dn_slot_out, st);
-                }
-            }
-            finish_moe_experts(up_tbl, w, ids_d, routed_out_d, T, st, signal_flag, signal_seq, skip_reduce);
-            return;
+            throw error("cuda backend: EXL3 routed experts are not supported by the remote expert helper");
         }
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
@@ -31370,7 +31395,26 @@ class cuda_backend final : public backend {
             }
         }
         NCCK(cudaGetLastError());
-        finish_moe_experts(up_tbl, w, ids_d, routed_out_d, T, st, signal_flag, signal_seq, skip_reduce);
+        if (skip_reduce) {
+#if !defined(MAYA_USE_SYCL)
+            if (signal_flag != nullptr && signal_seq != nullptr) {
+                mixed_signal_flag_kernel<<<1, 1, 0, st>>>(signal_flag, signal_seq);
+                NCCK(cudaGetLastError());
+            }
+#endif
+            return;
+        }
+#if !defined(MAYA_USE_SYCL)
+        if (signal_flag != nullptr && signal_seq != nullptr && up_tbl == nullptr && T <= 8) {
+            moe_down_reduce_signal_kernel<<<1, 256, 0, st>>>(
+                w.buf_a, routed_out_d, (int) L_, (int) k_, T, signal_flag, signal_seq);
+        } else
+#endif
+        {
+            moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
+                w.buf_a, routed_out_d, (int) L_, (int) k_, up_tbl ? ids_d : nullptr, up_tbl);
+        }
+        NCCK(cudaGetLastError());
     }
 
   private:
