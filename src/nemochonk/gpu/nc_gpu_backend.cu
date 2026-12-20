@@ -28167,6 +28167,26 @@ class cuda_backend final : public backend {
     };
     SsdSplit ssd_split_;
     bool ssd_overlap_ = [] { const char * v = std::getenv("MAYA_NC_SSD_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }();
+    // MAYA_NC_SSD_LATE=1 (opt-in): the late NVMe check of a round of at most 8 rows.  The block's helper pass is
+    // launched with the helper's tables as they are, without the host reading the routed ids first; the ring's
+    // bookkeeping runs in finish_helper_moe on the ids of the exchange slot, and an expert that was not in the ring
+    // is read and computed there, in a second pass (resolve_ssd_late).  ssd_late_ is the one block between the two
+    struct SsdLate {
+        bool active = false;
+        LayerGpu * l = nullptr;
+        int T = 0, slot = 0;
+        cudaStream_t st = 0;
+        const int32_t * h_ids = nullptr;   // the routed ids in the exchange slot's host memory
+        const float * lat = nullptr;       // the helper's request, as its first pass read it
+        const int32_t * ids = nullptr;
+        const float * wts = nullptr;
+        float * out = nullptr;
+        bool copy_out = false;
+        size_t lat_bytes = 0;
+    };
+    SsdLate ssd_late_;
+    bool ssd_late_on_ = [] { const char * v = std::getenv("MAYA_NC_SSD_LATE"); return v != nullptr && std::atoi(v) == 1; }();
+    uint64_t ssd_late_blocks_ = 0, ssd_late_slow_ = 0;
     const uint8_t ** helper_delta_up_d_ = nullptr;
     const uint8_t ** helper_delta_dn_d_ = nullptr;
     std::vector<const uint8_t *> delta_up_h_, delta_dn_h_;
@@ -28731,7 +28751,13 @@ class cuda_backend final : public backend {
                              (unsigned long long) ((ssd_lookups_ - ts_ssd0_) - (ssd_hits_ - ts_hit0_)),
                              (double) tiers::DirectFile::direct_bytes().exchange(0) / 1048576.0,
                              (double) tiers::DirectFile::bounce_bytes().exchange(0) / 1048576.0);
+                if (ssd_late_on_) {   // MAYA_NC_SSD_LATE=1: the blocks checked late, and those that had to read
+                    std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: %llu blocks, %llu with a read\n",
+                                 (unsigned long long) ssd_late_blocks_, (unsigned long long) ssd_late_slow_);
+                }
             }
+            ssd_late_blocks_ = 0;
+            ssd_late_slow_ = 0;
             for (auto & v : ts_ids_) { v = 0; }
             ts_rows_ = 0;
             ts_ssd0_ = ssd_lookups_;
@@ -32564,6 +32590,53 @@ class cuda_backend final : public backend {
         cudaSetDevice(lead.runtime);
     }
 
+    // MAYA_NC_SSD_LATE: the NVMe check of the block whose helper pass is already queued (ssd_late_).
+    //
+    // What the first pass computed.  It ran through the helper's device tables as they were at its launch.  The
+    // device tables equal the host copies whenever no SsdSplit is open: every change of a host copy (ssd_ring_assign)
+    // is followed by ssd_stage_commit before anything else is launched on the helper, and an expert of the NVMe tier
+    // has a pointer there exactly while it owns a ring slot (ssd_slot >= 0) - null from the load on, null again from
+    // its eviction on.  So the pass computed the block's picks that were in the ring and skipped the others (a null
+    // entry: no kernel writes the pick's rows, the sum leaves its slot out), and l.ssd_slot still tells here which
+    // were which - PROVIDED no ring slot changed owner between the launch and this call.  That is the rule the callers
+    // keep: at most one block is open, and whatever assigns slots or launches a helper pass resolves it first
+    // (dispatch_moe_router_and_helper, stage_ssd_experts_if_needed).  Without it, a block B that evicts a slot the
+    // open block A's pass has already read would make A's check take the expert for missing and add it twice.
+    //
+    // The ids.  The lead's request (zero-copy: packed straight into the exchange slot's host memory; else copied
+    // there) is complete with the block's request event, which precedes the shared expert and the lead's own experts
+    // on its stream - so this waits for the router only, with the helper's pass and the lead's launches already out.
+    //
+    // A miss (rare; it may wait): ssd_stage_commit first lets the helper finish its queue - the first pass, which
+    // only waits for the request event - so no kernel can read a table entry or a slot's bytes while they change;
+    // a slot the block's own picks use is never the one evicted (ssd_ring_lookup marked them).  Then the reads, the
+    // tables, and helper_second_pass: the missing experts' rows into the first pass's slot rows (still in the
+    // helper's buf_a - nothing else was queued on the helper) and the sum again over every row the table names now.
+    // The sum is the one the early check's single pass makes, over the same rows in the same order.  The done event
+    // is recorded again; finish_helper_moe queues its wait for it after this call.
+    // `cur` is the device that is current at the call; it is current again after it.
+    void resolve_ssd_late(DevCtx & cur) {
+        SsdLate & p = ssd_late_;
+        if (!p.active) { return; }
+        p.active = false;
+        LayerGpu & l = *p.l;
+        DevCtx & lead = devs_[(size_t) l.di];
+        cudaSetDevice(lead.runtime);
+        NCCK(cudaEventSynchronize(lead.ev_req[p.slot]));
+        ++ssd_late_blocks_;
+        std::vector<int32_t> miss;
+        ssd_ring_lookup(l, p.h_ids, p.T * (int) k_, miss);
+        if (!miss.empty()) {
+            ++ssd_late_slow_;
+            std::vector<uint32_t> dirty_layers;
+            std::vector<tiers::SsdCopyJob> jobs;
+            ssd_ring_assign(l, miss, jobs, dirty_layers);
+            ssd_stage_commit(lead, jobs, dirty_layers, p.st, /*reads_first=*/false);
+            helper_second_pass(l, miss, p.lat, p.ids, p.wts, p.out, p.T, p.slot, p.copy_out, p.lat_bytes);
+        }
+        cudaSetDevice(cur.runtime);
+    }
+
     // The ring's bookkeeping for a block's routed ids, on the host: one lookup an NVMe-tier expert, the slots of the
     // ones in the ring marked used by this block (the LRU), the ones that are not in it listed once each in miss.
     void ssd_ring_lookup(LayerGpu & l, const int32_t * ids, int n_sel, std::vector<int32_t> & miss) {
@@ -32662,6 +32735,7 @@ class cuda_backend final : public backend {
     void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st, SsdSplit * defer = nullptr) {
         if (!l.has_ssd) { return; }
         DevCtx & d = devs_[(size_t) l.di];
+        resolve_ssd_late(d);   // (an open late check reads the ring's state as its pass saw it: before any change)
         const int n_sel = T * (int) k_;
         if ((int) h_rids_.size() < n_sel) { h_rids_.resize((size_t) n_sel); }
         NCCK(cudaMemcpyAsync(h_rids_.data(), w.router_ids, (size_t) n_sel * sizeof(int32_t),
@@ -32782,7 +32856,19 @@ class cuda_backend final : public backend {
         // beside the lead's and the helper's work on the experts in memory (MAYA_NC_SSD_OVERLAP=0: read first)
         const bool ssd_defer = ssd_overlap_ && T >= 9 && l.has_ssd && l.ovf_helper && exl3_layer(l) &&
                                n_exp_ <= 512 && !use_flag_sync;
-        stage_ssd_experts_if_needed(l, w, T, st, ssd_defer ? &ssd_split_ : nullptr);
+        resolve_ssd_late(lead);   // (a late check nobody finished; the helper's queue holds one open block at most)
+        // A round of at most 8 rows whose NVMe experts the helper computes, MAYA_NC_SSD_LATE=1: no read-back of the
+        // ids here.  The helper's pass goes out below as in a block without NVMe experts and the check follows in
+        // finish_helper_moe (resolve_ssd_late).  Not with the flag exchange (its helper pass is queued elsewhere, or
+        // captured in a graph), not when the helper runs every pick from its direct view (no tables), and only for
+        // EXL3 experts: their kernels are the ones known to leave a null entry's rows alone
+        const bool ssd_late = ssd_late_on_ && T <= 8 && l.has_ssd && l.ovf_helper && exl3_layer(l) && !use_flag_sync &&
+                              l.helper_up_table_d != nullptr && l.helper_dn_table_d != nullptr &&
+                              !(mixed_decode_helper_all_ && l.helper_up_direct != nullptr &&
+                                l.helper_dn_direct != nullptr && (l.n_lead_exp + l.n_helper_exp) == n_exp_);
+        if (!ssd_late) {
+            stage_ssd_experts_if_needed(l, w, T, st, ssd_defer ? &ssd_split_ : nullptr);
+        }
         rs_tick(RS_SSD, st);
         if (!fused_rl) {
             const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_) ||
@@ -32919,6 +33005,25 @@ class cuda_backend final : public backend {
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.helper_up_table_d, l.helper_dn_table_d,
                                     hw, h_lat_d, h_ids_d, h_wts_d, h_out_d, T, helper.stream,
                                     (int) (l.n_helper_tbl > 0 ? l.n_helper_tbl : l.n_helper_exp), h_lat_bf16);
+            if (ssd_late) {
+                // (this pass sums what the helper's tables name now and leaves its slot rows in hw.buf_a; an
+                //  expert that is not in the ring has a null entry - resolve_ssd_late adds it)
+                ssd_late_.active = true;
+                ssd_late_.l = &l;
+                ssd_late_.T = T;
+                ssd_late_.slot = slot;
+                ssd_late_.st = st;
+                ssd_late_.h_ids = reinterpret_cast<const int32_t *>(ex.h_req + n_lat_u);
+                ssd_late_.lat = h_lat_d;
+                ssd_late_.ids = h_ids_d;
+                ssd_late_.wts = h_wts_d;
+                ssd_late_.out = h_out_d;
+                ssd_late_.copy_out = !(mixed_zerocopy_ && ex.d_helper_req);
+                ssd_late_.lat_bytes = lat_bytes;
+            }
+        }
+        if (ssd_late && !ssd_late_.active) {   // (the staging was skipped for a pass that did not take the tables)
+            throw error("cuda backend: MAYA_NC_SSD_LATE: the helper pass of an NVMe block was not the table pass");
         }
         if (!(mixed_zerocopy_ && ex.d_helper_req)) {
             NCCK(cudaMemcpyAsync(ex.h_out, hw.routed, lat_bytes, cudaMemcpyDeviceToHost, helper.stream));
@@ -32963,6 +33068,10 @@ class cuda_backend final : public backend {
         }
         if (ssd_split_.active) {   // the block's NVMe reads, beside the work queued above
             complete_ssd_split();
+            rs_tick(RS_SSD, st);
+        }
+        if (ssd_late_.active) {    // the block's late NVMe check, before the helper's sum is waited for below
+            resolve_ssd_late(lead);
             rs_tick(RS_SSD, st);
         }
 
