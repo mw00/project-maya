@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <span>
 
-#if !defined(MAYA_GPU_PORTABLE) && CUDART_VERSION >= 13000
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_GPU_PORTABLE) && CUDART_VERSION >= 13000
 namespace ik2::decode_burst {
 
 inline constexpr int kMaxSteps = 16;
