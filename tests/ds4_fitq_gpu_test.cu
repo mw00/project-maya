@@ -620,6 +620,120 @@ int main() {
             cudaFree(dx); cudaFree(dh16); cudaFree(dy); cudaFree(dacc);
         }
 
+        // --- Test 6b: FITQ C-row chunked multi-expert prompt batches with scratch guard canaries ---
+        {
+            const int T = 64;
+            const int C = 64;   // per-launch scratch cap (C * FF halves for h16, C * D floats for y)
+            const int k_exp = 3; // 3 experts per token => 192 total rows across 6 experts (> C)
+            std::vector<std::vector<int>> exp_toks((size_t) n_exp);
+            std::vector<std::vector<float>> exp_ws((size_t) n_exp);
+            for (int t = 0; t < T; ++t) {
+                for (int k = 0; k < k_exp; ++k) {
+                    const int e = (t + k * 2) % n_exp;
+                    exp_toks[(size_t) e].push_back(t);
+                    exp_ws[(size_t) e].push_back(0.2f + 0.15f * (float) k);
+                }
+            }
+            std::vector<int> bounds{0}, row_tok;
+            std::vector<float> row_w;
+            for (int e = 0; e < n_exp; ++e) {
+                for (size_t r = 0; r < exp_toks[(size_t) e].size(); ++r) {
+                    row_tok.push_back(exp_toks[(size_t) e][r]);
+                    row_w.push_back(exp_ws[(size_t) e][r]);
+                }
+                bounds.push_back((int) row_tok.size());
+            }
+            std::vector<float> hx((size_t) T * D);
+            for (float& v : hx) v = nd(rng);
+
+            std::vector<float> href_acc((size_t) T * D, 0.0f);
+            fq::CpuExpertScratch scr;
+            for (int e = 0; e < n_exp; ++e) {
+                for (int r = bounds[e]; r < bounds[e + 1]; ++r) {
+                    const float* xp = hx.data() + (size_t) row_tok[r] * D;
+                    std::vector<float> ye((size_t) D);
+                    float* yp = ye.data();
+                    fq::cpu_expert_blob(hlay, hblobs.data() + (size_t) e * stride, D, FF, 10.0f, &xp, 1, &yp, scr);
+                    for (int d = 0; d < D; ++d) href_acc[(size_t) row_tok[r] * D + d] += row_w[r] * ye[d];
+                }
+            }
+
+            const size_t guard_elems = 1024;
+            const uint16_t h16_canary = 0xBEEFu;
+            const float y_canary = -99999.25f;
+            int *dbounds = nullptr, *drtok = nullptr;
+            uint16_t* dh16 = nullptr;
+            float *dx = nullptr, *dy = nullptr;
+            CK(cudaMalloc(&dbounds, bounds.size() * 4));
+            CK(cudaMalloc(&drtok, row_tok.size() * 4));
+            CK(cudaMalloc(&dx, hx.size() * 4));
+            CK(cudaMalloc(&dh16, ((size_t) C * FF + guard_elems) * 2));
+            CK(cudaMalloc(&dy, ((size_t) C * D + guard_elems) * 4));
+            CK(cudaMemcpy(dbounds, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(drtok, row_tok.data(), row_tok.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            std::vector<uint16_t> h16_guard(guard_elems, h16_canary);
+            std::vector<float> y_guard(guard_elems, y_canary);
+            CK(cudaMemcpy(dh16 + (size_t) C * FF, h16_guard.data(), guard_elems * 2, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dy + (size_t) C * D, y_guard.data(), guard_elems * 4, cudaMemcpyHostToDevice));
+
+            fq::set_prepare_x(dlay, dx, D, T, D, s);
+            std::vector<float> hgpu_acc((size_t) T * D, 0.0f);
+            std::vector<float> hbatch_y((size_t) C * D);
+            int i0 = 0;
+            while (i0 < n_exp) {
+                int j = i0 + 1;
+                while (j < n_exp && bounds[j + 1] - bounds[i0] <= C) ++j;
+                const int a = bounds[i0], nr = bounds[j] - a;
+                int mr = 0;
+                for (int e = i0; e < j; ++e) mr = std::max(mr, bounds[e + 1] - bounds[e]);
+                CHECK(nr <= C, "FITQ C-row batch exceeded C: %d > %d", nr, C);
+                if (nr > 0) {
+                    fq::SetArgs sa{};
+                    sa.wbase = dblobs + (size_t) i0 * stride;
+                    sa.stride = stride;
+                    sa.lay = dlay;
+                    sa.n_exp = j - i0;
+                    sa.bounds = dbounds + i0;
+                    sa.row0 = a;
+                    sa.nrows = nr;
+                    sa.max_rows = mr;
+                    sa.n_embd = D;
+                    sa.n_ff = FF;
+                    sa.limit = 10.0f;
+                    sa.x_prepared = true;
+                    fq::set_gate_up(sa, dx, D, drtok + a, dh16, FF, s);
+                    fq::set_down(sa, dh16, FF, dy, D, s);
+                    CK(cudaStreamSynchronize(s));
+                    CK(cudaMemcpy(hbatch_y.data(), dy, (size_t) nr * D * 4, cudaMemcpyDeviceToHost));
+                    for (int r = 0; r < nr; ++r) {
+                        const int tok = row_tok[(size_t) (a + r)];
+                        const float rw = row_w[(size_t) (a + r)];
+                        for (int d = 0; d < D; ++d)
+                            hgpu_acc[(size_t) tok * D + d] += rw * hbatch_y[(size_t) r * D + d];
+                    }
+                }
+                i0 = j;
+            }
+            std::vector<uint16_t> got_h16_g(guard_elems);
+            std::vector<float> got_y_g(guard_elems);
+            CK(cudaMemcpy(got_h16_g.data(), dh16 + (size_t) C * FF, guard_elems * 2, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(got_y_g.data(), dy + (size_t) C * D, guard_elems * 4, cudaMemcpyDeviceToHost));
+            int h16_corrupt = 0, y_corrupt = 0;
+            for (size_t g = 0; g < guard_elems; ++g) {
+                if (got_h16_g[g] != h16_canary) ++h16_corrupt;
+                if (got_y_g[g] != y_canary) ++y_corrupt;
+            }
+            double err_c = rel_rmse(hgpu_acc, href_acc);
+            std::printf("  [Test 6b] FITQ C-row multi-expert (T=%d, k=%d, C=%d): rel_rmse=%.6f, guard_corrupt=(%d,%d)\n",
+                        T, k_exp, C, err_c, h16_corrupt, y_corrupt);
+            CHECK(h16_corrupt == 0 && y_corrupt == 0, "FITQ C-row scratch guard corrupted: h16=%d y=%d",
+                  h16_corrupt, y_corrupt);
+            CHECK(err_c < 3e-3, "FITQ C-row multi-expert combine mismatch: %.6f", err_c);
+
+            cudaFree(dbounds); cudaFree(drtok); cudaFree(dx); cudaFree(dh16); cudaFree(dy);
+        }
+
         // -------------------------------------------------------------------
         // Test 8: Real DeepSeek-V4.1-Flash TP4 GPU Microbenchmark
         // -------------------------------------------------------------------

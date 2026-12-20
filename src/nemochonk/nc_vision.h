@@ -7,7 +7,9 @@
 #include "nc_mmproj.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -57,6 +59,16 @@ struct vision_options {
     int gpu_device = -1;  // >= 0: run vision tower on demand on this GPU (zero persistent VRAM), fallback to CPU
 };
 
+// Optional cancellation and layer-progress callbacks for vision encoding (used by nc_serve).
+struct vision_hooks {
+    std::function<bool()>                                           cancel;
+    std::function<void(int32_t layer_done, int32_t n_layers, const char * device)> progress;
+};
+
+struct vision_cancelled : std::runtime_error {
+    vision_cancelled() : std::runtime_error("vision encoding cancelled") {}
+};
+
 struct vision_output {
     int32_t width  = 0;
     int32_t height = 0;
@@ -86,13 +98,15 @@ class vision_tower {
     rgb_image prepare(const rgb_image & pic) const;
 
     // Encodes an RGB image (must be multiple of factor and <= max_image_size; call prepare() first if raw).
-    vision_output encode(const rgb_image & pic, int32_t p0 = 0);
+    vision_output encode(const rgb_image & pic, int32_t p0 = 0, const vision_hooks * hooks = nullptr);
 
     // Encodes pre-normalized float32 CHW pixels [3, height, width] directly (for exact reference parity).
-    vision_output encode_chw(const float * chw, int32_t width, int32_t height, int32_t p0 = 0);
+    vision_output encode_chw(const float * chw, int32_t width, int32_t height, int32_t p0 = 0,
+                             const vision_hooks * hooks = nullptr);
 
     // Force CPU reference path (for parity tests and fallback).
-    vision_output encode_chw_cpu(const float * chw, int32_t width, int32_t height, int32_t p0 = 0);
+    vision_output encode_chw_cpu(const float * chw, int32_t width, int32_t height, int32_t p0 = 0,
+                                 const vision_hooks * hooks = nullptr);
 
   private:
     struct impl;
@@ -100,7 +114,8 @@ class vision_tower {
 };
 
 using vision_gpu_encode_fn = bool (*)(const mmproj & mp, const float * chw, int32_t width, int32_t height,
-                                      int gpu_device, std::vector<float> & out_embd, std::string & err);
+                                      int gpu_device, std::vector<float> & out_embd, std::string & err,
+                                      const vision_hooks * hooks, bool * cancelled);
 
 // Registers the active GPU vision encoder (called from nc_main when built with CUDA/HIP/SYCL).
 // Kept decoupled from nc_core so CPU-only test binaries link without GPU runtime libraries.
@@ -110,8 +125,10 @@ void vision_set_gpu_encoder(vision_gpu_encode_fn fn);
 // On-demand GPU vision encoder (src/nemochonk/gpu/nc_vision_gpu.cu).
 // Allocates transient GPU buffers, streams mmproj weights layer-by-layer, frees all GPU memory before returning.
 // Returns true on success; on OOM or error writes `err` and returns false so caller can fall back to CPU.
+// On cancellation sets `*cancelled = true` (if non-null) and returns false without CPU fallback.
 bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, int32_t height, int gpu_device,
-                          std::vector<float> & out_embd, std::string & err);
+                          std::vector<float> & out_embd, std::string & err,
+                          const vision_hooks * hooks = nullptr, bool * cancelled = nullptr);
 #endif
 
 }  // namespace nc

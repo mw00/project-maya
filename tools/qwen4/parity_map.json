@@ -1464,7 +1464,8 @@
     "key:spec_min_p",
     "setting:IK2_DRAFT_ADAPT",
     "setting:IK2_DRAFT_CONF",
-    "setting:IK2_DRAFT_WIDTH"
+    "setting:IK2_DRAFT_WIDTH",
+    "setting:MAYA_NC_DRAFT_PROG_CONF"
    ],
    "status": "partial: the confidence floor (--spec-min-p, GEN spec_min_p, INFO spec_min_p), the joint cut (GEN spec_cum), the drafts offered whatever their confidence (GEN spec_n_min), the inputs one round checks (GEN spec) and an adaptive length are built (test_draft.cpp); the floor learned per PC by calibration: 3A (Draft length adapts, Calibration)",
    "qwen4moe": [

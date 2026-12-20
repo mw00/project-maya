@@ -280,7 +280,8 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
                 }
                 ++out.steps_run;
                 any_step = true;
-                if (i >= q.n_free && p_top < q.p_min) {
+                const float eff_p_min = sampled_mtp_step_min_p(i, q.p_min, q.progressive_conf);
+                if (i >= q.n_free && p_top < eff_p_min) {
                     break;
                 }
                 if (!q.q_smp->distribution_nucleus(tn, dist)) {
@@ -318,7 +319,8 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
             }
             ++out.steps_run;
             rows = true;
-            if (i >= q.n_free && p_top < q.p_min) {
+            const float eff_p_min = sampled_mtp_step_min_p(i, q.p_min, q.progressive_conf);
+            if (i >= q.n_free && p_top < eff_p_min) {
                 break;
             }
             q.q_smp->distribution(row.data(), dist);
@@ -527,6 +529,75 @@ void lookup_drafter::propose(const draft_query & q, draft_proposal & out) {
         }
         out.step_p.push_back(c);
         out.cum.push_back(c);
+    }
+}
+
+void lookup_drafter::propose_after(const int32_t * tail, size_t n_tail, int32_t n_max,
+                                   std::vector<int32_t> & ext, int32_t & match_len) const {
+    ext.clear();
+    match_len = 0;
+    if (n_max <= 0 || n_tail == 0 || table_.empty()) {
+        return;
+    }
+    const size_t N   = toks_.size();
+    const size_t tot = N + n_tail;
+    if (tot < (size_t) m_ + 1u) {
+        return;
+    }
+    auto at = [&](size_t idx) -> int32_t {
+        return idx < N ? toks_[idx] : tail[idx - N];
+    };
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (size_t i = tot - (size_t) m_; i < tot; ++i) {
+        h ^= (uint64_t) (uint32_t) at(i) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+    }
+    const uint64_t k = h | 1ull;
+    size_t         p = (size_t) (k & mask_);
+    int32_t        head = -1;
+    for (;;) {
+        const slot & s = table_[p];
+        if (s.key == 0) {
+            return;
+        }
+        if (s.key == k) {
+            head = s.pos;
+            break;
+        }
+        p = (p + 1u) & mask_;
+    }
+    constexpr int CAND_MAX  = 64;
+    constexpr int MATCH_MAX = 64;
+    int64_t       best      = -1;
+    int           best_len  = 0;
+    int           n_cand    = 0;
+    const int64_t e         = (int64_t) tot - 1;
+    for (int64_t c = head; c >= 0 && n_cand < CAND_MAX; c = prev_[(size_t) c]) {
+        int len = 0;
+        while (len < MATCH_MAX && c - len >= 0 && toks_[(size_t) (c - len)] == at((size_t) (e - len))) {
+            ++len;
+        }
+        if (len < m_) {
+            continue;
+        }
+        ++n_cand;
+        if (len > best_len) {
+            best_len = len;
+            best     = c;
+        }
+    }
+    if (best < 0 || best_len < 4) {
+        return;
+    }
+    match_len       = best_len;
+    const int64_t d = e - best;
+    if (d <= 0) {
+        return;
+    }
+    ext.resize((size_t) n_max);
+    for (int i = 0; i < n_max; ++i) {
+        ext[(size_t) i] = at((size_t) (best + 1 + (int64_t) i % d));
     }
 }
 
@@ -1398,7 +1469,8 @@ const spec_decoder::plan & spec_decoder::prepare() {
             if (lookup_) {
                 draft_query ql = q;
                 if (adaptive_ || dp_.lookup_trust) {
-                    ql.n_free = n;
+                    ql.n_max  = hard_max;
+                    ql.n_free = hard_max;
                     ql.p_min  = 0.0f;
                 }
                 lookup_->propose(ql, lk_);
@@ -1408,10 +1480,12 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 if (have_lk && use_pol) {
                     lk_take = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, dp_.mtp, dp_.lookup_trust);
                 } else if (have_lk && adaptive_ && q_smp_) {
-                    // Seed-deterministic lookup gate for sampled MTP: take strong matches (>= 6 tokens) without
-                    // depending on wall-clock timing.
+                    // Seed-deterministic lookup gate for sampled MTP: take strong matches (>= 4 tokens; >= 6 uses full
+                    // hard_max window) without depending on wall-clock timing.
                     if (dp_.lookup_trust || !dp_.mtp || last_match_ >= 6) {
-                        lk_take = std::min<int>(n, (int) lk_.tokens.size());
+                        lk_take = std::min<int>(hard_max, (int) lk_.tokens.size());
+                    } else if (last_match_ >= 4) {
+                        lk_take = std::min<int>(std::min<int>(hard_max, 4), (int) lk_.tokens.size());
                     }
                 }
             }
@@ -1422,6 +1496,8 @@ const spec_decoder::plan & spec_decoder::prepare() {
                        (dp_.lookup_trust || !dp_.mtp || rate(draft_source::lookup) >= rate(draft_source::mtp)));
             if (!lk_first && dp_.mtp) {
                 draft_query qm = q;
+                const bool is_repeatable = (pol_ != nullptr && pol_->repeatable());
+                qm.progressive_conf = dp_.progressive_conf && !dp_.min_p_explicit && !is_repeatable;
                 if (use_pol) {
                     const int k_cap = pol_->plan_mtp_ask(n, dp_.n_min);
                     // Combine platform ceiling k_cap with local burst momentum n_cur_ so hard tokens stay at 1-2
@@ -1446,6 +1522,32 @@ const spec_decoder::plan & spec_decoder::prepare() {
                         prop_.resize_to((size_t) std::max(0, keep_k), n_vocab_);
                     }
                     if (!prop_.tokens.empty()) {
+                        const bool can_chain_sparse = (q_smp_ != nullptr) && (prop_.q_sparse.size() == prop_.tokens.size());
+                        if (lookup_ && (!q_smp_ || can_chain_sparse) && (int32_t) prop_.tokens.size() < hard_max) {
+                            const int32_t rem = hard_max - (int32_t) prop_.tokens.size();
+                            std::vector<int32_t> tail_ext;
+                            int32_t tail_m = 0;
+                            lookup_->propose_after(prop_.tokens.data(), prop_.tokens.size(), rem, tail_ext, tail_m);
+                            int take_ext = 0;
+                            if (tail_m >= 4 && !tail_ext.empty()) {
+                                take_ext = use_pol
+                                    ? pol_->choose_lookup(rem, (int) tail_ext.size(), tail_m, /*mtp_on=*/false, dp_.lookup_trust)
+                                    : std::min<int>(rem, tail_m >= 6 ? (int) tail_ext.size() : std::min<int>(4, (int) tail_ext.size()));
+                            }
+                            if (take_ext > 0) {
+                                float c = prop_.cum.empty() ? 1.0f : prop_.cum.back();
+                                for (int i = 0; i < take_ext && i < (int) tail_ext.size(); ++i) {
+                                    const int32_t te = tail_ext[(size_t) i];
+                                    prop_.tokens.push_back(te);
+                                    prop_.step_p.push_back(1.0f);
+                                    prop_.cum.push_back(c);
+                                    if (can_chain_sparse) {
+                                        prop_.q_sparse.push_back({{te, 1.0}});
+                                    }
+                                }
+                                cut(prop_, true);
+                            }
+                        }
                         src_ = draft_source::mtp;
                     }
                 }
