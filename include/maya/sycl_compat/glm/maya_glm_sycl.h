@@ -259,10 +259,10 @@ inline void held_line(const Model& m) {
     const auto st = m.fast_stats();
     double dense = 0.0;
     for (const auto& r : m.vram_report()) dense += (double) r.weights / 1073741824.0;
-    const double drive = st.all_gb > st.pool_gb + st.ram_gb ? st.all_gb - st.pool_gb - st.ram_gb : 0.0;
     std::fprintf(stderr, "maya (Intel): the model is held: %.1f GiB in VRAM (dense weights %.1f, experts %.1f), %.1f GiB "
-                         "of experts in RAM, %.1f GiB of experts read from the drive when a token needs them\n",
-                 dense + st.pool_gb, dense, st.pool_gb, st.ram_gb, drive);
+                         "of experts in RAM, %.1f GiB of experts at the helper's, %.1f GiB of experts read from the drive "
+                         "when a token needs them\n",
+                 dense + st.pool_gb, dense, st.pool_gb, st.ram_gb, st.helper_gb, st.unheld_gb);
 }
 }  // namespace maya::sycl_compat::glm
 

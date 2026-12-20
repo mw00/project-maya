@@ -1176,6 +1176,9 @@ struct Glm5Model::FastState {
     bool ram_resident = false;   // MAYA_GLM_RAM_RESIDENT=1 / --glm-ram-resident: the RAM tier holds EVERY expert
     bool ram_resident_warm = false;   // set only after warm check verifies every expert is in VRAM/RAM
                                  // VRAM does not, nothing ever drops to disk; the start fails if the tier is small
+    bool helper_cover = false;   // MAYA_GLM_HELPER_COVER=1 and the helper holds every expert neither a pool nor the RAM
+                                 // tier does: the tier gives up only one of the helper's own copies, and an expert that
+                                 // finds no slot stays where it is (nothing falls to the drive)
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)
     // ---- MAYA_GLM_PROF=1: a cudaEvent after every launch, the gaps summed per kernel name (debug only)

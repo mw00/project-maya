@@ -2682,7 +2682,15 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         requested = std::max(requested, tier_bytes);
     }
     if (!F->helper.reserve(F->n_keys, requested, err)) return false;
-    std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return F->usage[(size_t) a] > F->usage[(size_t) b]; });
+    // MAYA_GLM_HELPER_COVER=1 (a discrete helper): an expert the RAM tier does not hold ranks before one it holds.  A
+    // model whose experts neither the pool nor the tier can hold whole has both ranks take the same most-used experts
+    // otherwise, and the rest are read from the drive for every token that routes them
+    const char* cv = F->helper.integrated() ? nullptr : std::getenv("MAYA_GLM_HELPER_COVER");
+    const bool cover = cv != nullptr && std::strcmp(cv, "1") == 0;
+    const auto unheld = [&](int key) { return cover && F->ram_of[(size_t) key] < 0; };
+    std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) {
+        return unheld(a) != unheld(b) ? unheld(a) : F->usage[(size_t) a] > F->usage[(size_t) b];
+    });
     int resident = 0;
     for (int key : ranked) {
         const int il = key / g_.n_expert, e = key % g_.n_expert;
@@ -2694,6 +2702,20 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         if (!F->helper.insert(key, host, F->L[(size_t) il].blob, R.stride, err)) return false;
         if (F->helper.integrated()) R.st[(size_t) rs] = FastState::kRHelper;
         ++resident;
+    }
+    // ... and once the helper holds every expert neither a pool nor the RAM tier does (counted key by key over the MoE
+    // layers), nothing falls to the drive any more: the boundary's victim is one of the helper's own copies and an
+    // expert that finds no slot stays in VRAM (fast_boundary); a prompt's lending parks the same way (glm_prefill.cu)
+    F->helper_cover = false;
+    if (cover) {
+        F->helper_cover = true;
+        for (int il = l0_; il < lt_ && F->helper_cover; ++il) {
+            if (!F->L[(size_t) il].moe) continue;   // (a dense layer's numbers name no experts)
+            for (int e = 0; e < g_.n_expert && F->helper_cover; ++e) {
+                const size_t key = (size_t) il * g_.n_expert + e;
+                if (F->slot_of[key] < 0 && F->ram_of[key] < 0 && !F->helper.owns((int) key)) F->helper_cover = false;
+            }
+        }
     }
     if (!glmfast::cuda_ok(cudaMalloc((void**) &F->helper_owned_d, (size_t) F->n_keys), "GLM helper ownership", err) ||
         !glmfast::cuda_ok(cudaMemcpy(F->helper_owned_d, F->helper.owners().data(), (size_t) F->n_keys,
@@ -2788,6 +2810,12 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
                      device, resident, (double) F->helper.used() / 1073741824.0,
                      F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)",
                      dev_, F->helper.pf_ready() ? "in-process exchange" : "unchanged");
+    if (cover)
+        std::fprintf(stderr, "glm helper: CUDA%d takes first the experts the RAM tier does not hold (MAYA_GLM_HELPER_COVER); "
+                             "%s\n", device,
+                     F->helper_cover ? "a pool, the tier or the helper holds every expert now, so from here on nothing "
+                                       "falls to the drive"
+                                     : "some experts are in none of them yet");
     return true;
 }
 
@@ -2965,7 +2993,15 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
         const auto& R = F->rc[(size_t) F->layer_rc[key / g_.n_expert]];
         if (R.st[(size_t) rs] != FastState::kRHold && R.st[(size_t) rs] != FastState::kRHelper) primary[key] = 0;
     }
-    const auto swaps = F->helper.swaps(F->cnt, primary, g_.n_expert, 8);
+    auto swaps = F->helper.swaps(F->cnt, primary, g_.n_expert, 8);
+    // the helper holds what the tier does not (MAYA_GLM_HELPER_COVER): an expert leaves it only while a pool or the RAM
+    // tier holds it too, so the expert coming in does not send another to the drive
+    if (F->helper_cover)
+        swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const GlmExpertHelper::Swap& s) {
+            if (primary[(size_t) s.out] >= 0) return false;
+            const int rs = F->ram_of[(size_t) s.out];
+            return rs < 0 || F->rc[(size_t) F->layer_rc[(size_t) s.out / g_.n_expert]].st[(size_t) rs] != FastState::kRHold;
+        }), swaps.end());
     if (!swaps.empty()) F->helper.peer_sync();
     for (const auto& s : swaps) {
         const int il = s.in / g_.n_expert;
@@ -5826,6 +5862,15 @@ Glm5Model::FastStats Glm5Model::fast_stats() const {
         s.pool_gb += (double) F->pool_bytes / 1073741824.0;
         s.ram_gb += (double) F->ram_bytes / 1073741824.0;
         s.all_gb += (double) F->all_bytes / 1073741824.0;
+        s.helper_gb += (double) F->helper.used() / 1073741824.0;
+        for (int il = m->l0_; il < m->lt_; ++il) {
+            if (!F->L[(size_t) il].moe || F->layer_rc[(size_t) il] < 0) continue;
+            const double stride = (double) F->rc[(size_t) F->layer_rc[(size_t) il]].stride / 1073741824.0;
+            for (int e = 0; e < g_.n_expert; ++e) {
+                const size_t key = (size_t) il * g_.n_expert + e;
+                if (F->slot_of[key] < 0 && F->ram_of[key] < 0 && !F->helper.owns((int) key)) s.unheld_gb += stride;
+            }
+        }
         for (const auto& P : F->lp)
             for (char c : P.st) s.pool_used += c == FastState::kResident;
         for (const auto& R : F->rc) {
@@ -6964,6 +7009,8 @@ bool Glm5Model::fast_boundary(std::string& err) {
         uint64_t bt = UINT64_MAX;
         for (int s = 0; s < R.n; ++s) {
             if (R.st[(size_t) s] != FastState::kRHold) continue;
+            // the helper holds what the tier does not: only one of its own copies gives its slot (none left: no victim)
+            if (F->helper_cover && !F->helper.owns(R.key[(size_t) s])) continue;
             const uint64_t t = R.tick[(size_t) s];
             if (t < bt) {
                 bt = t;
@@ -7136,6 +7183,16 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     rc_min = 0;
                     break;
                 }
+            if (rs < 0 && !F->ram_resident) {
+                rs = ram_victim(R);
+                if (rs >= 0) rc_min = F->cnt[(size_t) R.key[(size_t) rs]];
+            }
+            // the helper holds what the tier does not (MAYA_GLM_HELPER_COVER) and gives no slot - none free, none of
+            // its own copies, or none colder than this resident: the expert stays in VRAM too
+            if (F->helper_cover && !(rs >= 0 && (R.st[(size_t) rs] == FastState::kRFree || rc_min < bc))) {
+                ++F->diag_resident_skip;
+                break;
+            }
             if (rs < 0 && F->ram_resident) {
                 // no free RAM slot: keep the VRAM expert (nothing drops to disk); the spare is refilled later
                 ++F->diag_resident_skip;
@@ -7148,10 +7205,6 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 F->slot_of[(size_t) vkey] = -1;
             }
             ++P.evictions;
-            if (rs < 0) {
-                rs = ram_victim(R);
-                if (rs >= 0) rc_min = F->cnt[(size_t) R.key[(size_t) rs]];
-            }
             if (rs >= 0 && (R.st[(size_t) rs] == FastState::kRFree || rc_min < bc)) {
                 if (R.st[(size_t) rs] == FastState::kRHold) {
                     const int old = R.key[(size_t) rs];

@@ -356,6 +356,13 @@ if(MAYA_ENABLE_SYCL)
     target_link_libraries(sycl_hc_wide_parity PRIVATE glm_sycl_kernels)
     set_target_properties(sycl_hc_wide_parity PROPERTIES CXX_STANDARD 20)
   endif()
+  # (the prompt path's FP16 form of Q5_K against the tree's scalar dequantizer, bit for bit: built by name, as the
+  #  engines are - tests/sycl_q5k_f16_parity.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_q5k_f16_parity.cpp")
+    add_executable(sycl_q5k_f16_parity EXCLUDE_FROM_ALL tests/sycl_q5k_f16_parity.cpp)
+    target_link_libraries(sycl_q5k_f16_parity PRIVATE glm_sycl_engine)
+    set_target_properties(sycl_q5k_f16_parity PROPERTIES CXX_STANDARD 20)
+  endif()
   # (the prompt's copy stream's records through the CUDA-shaped calls: built by name, as the engines are -
   #  tests/sycl_copy_stream_test.cpp needs a GPU)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_copy_stream_test.cpp")

@@ -18,12 +18,12 @@ experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gf
 
 | Model | Quant | Download | Whole model | **Recommended (VRAM + RAM)** | Runs on |
 |---|---|---|---|---|---|
-| **GLM-5.3-Flash** | Maya-XS | 73 | ~80 | **88** (a 24 GB GPU + 64 GB RAM, at 128K context) | NVIDIA, AMD, Mac* |
+| **GLM-5.3-Flash** | Maya-XS | 73 | ~80 | **88** (a 24 GB GPU + 64 GB RAM, at 128K context) | NVIDIA, AMD, Mac*, Intel Arc (experimental) |
 | | Maya-S24 (for GPUs of 24 GB or less) | 95 | ~102 | **128** | NVIDIA, AMD, Mac* |
 | | Maya-S (default) | 97 | ~104 | **128** | NVIDIA, AMD, Mac* |
-| | Maya-M | 116 | ~124 | **160** | NVIDIA, AMD, Mac* |
+| | Maya-M | 116 | ~124 | **160** | NVIDIA, AMD, Mac*, Intel Arc (experimental) |
 | | Maya-M-Derisked (experimental) | 116 | ~124 | **160** | NVIDIA, AMD, Mac* |
-| | Maya-L | 156 | ~164 | **192** | NVIDIA, AMD, Mac* |
+| | Maya-L | 156 | ~164 | **192** | NVIDIA, AMD, Mac*, Intel Arc (experimental) |
 | | EXL3 3.05 bpw (turboderp) | 125 | ~133 | **160** | NVIDIA, AMD |
 | | EXL3 4.05 bpw (turboderp) | 165 | ~173 | **192** | NVIDIA, AMD |
 | **GLM-5.3 (744B)**, text only | Maya-XS | 170 | ~176 | **192** | NVIDIA (V100 and newer), AMD |

@@ -77,8 +77,9 @@ def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
     if fam == Q.QWEN4:                                 # (maya-qwen4moe: CUDA, HIP and SYCL; not on the Mac)
         return (sys.platform.startswith("linux") or sys.platform == "win32") and \
             (backend in ("hip", "intel") or not ccs or max(ccs) >= QWEN4_MIN_CC)
-    if backend == "intel":                             # (the Intel backend: Qwen4, Inkling-2-Mini, Hy4, GLM Maya-XS)
-        return (fam == "ik2" and not Q.ik2_small_key(key)) or fam == "hy4" or (fam == "glm" and key == "Maya-XS-IQ1_S")
+    if backend == "intel":                             # (the Intel backend: Qwen4, Inkling-2-Mini, Hy4, GLM's Maya-XS, Maya-M and Maya-L)
+        return (fam == "ik2" and not Q.ik2_small_key(key)) or fam == "hy4" or \
+            (fam == "glm" and key in ("Maya-XS-IQ1_S", "Maya-M", "Maya-L"))
     if fam in ("deepseek", "minimax") and backend != "hip" and ccs:   # (their EXL3 quants and DeepSeek's GGUFs:
         return max(ccs) >= EXL3_MIN_CC                                  # maya-ds4's / maya-mm3's kernels, V100 on)
     if fam == "qwen" and backend != "hip" and ccs:                     # (unsloth's Qwen GGUF: the setup's check_pc)
@@ -240,7 +241,7 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
                             "installed": (fam, key) in have,
                             "size_gb": round(float(hy4[key]["download_gb"]), 1) if hy4[key].get("download_gb") else None})
             continue
-        if backend == "intel" and not (fam == "glm" and key == "Maya-XS-IQ1_S"):
+        if backend == "intel" and not (fam == "glm" and key in ("Maya-XS-IQ1_S", "Maya-M", "Maya-L")):
             continue
         if fam == "deepseek" and key in Q.DS4_1214_QUANTS:
             ds1214 = _ds4_1214_download(key)

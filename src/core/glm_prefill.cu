@@ -2174,9 +2174,15 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
                 const auto use = [&](int k) { return F->usage.empty() ? 0u : F->usage[(size_t) k]; };
                 uint32_t bc = F->cnt[(size_t) key], bu = use(key);
                 uint64_t bt = F->lp[(size_t) il].tick[(size_t) s];
+                int any = -1;   // (the helper holds what the tier does not: one of its own copies gives its slot, whatever its use)
                 for (int s2 = 0; s2 < R.n; ++s2) {
                     if (R.st[(size_t) s2] != FastState::kRHold || parked[(size_t) R.key[(size_t) s2]]) continue;
                     const int k2 = R.key[(size_t) s2];
+                    // the helper holds what the tier does not: only one of its own copies gives its slot
+                    if (F->helper_cover) {
+                        if (!F->helper.owns(k2)) continue;
+                        if (any < 0) any = s2;
+                    }
                     const uint32_t c = F->cnt[(size_t) k2], u = use(k2);
                     const uint64_t t = R.tick[(size_t) s2];
                     if (c < bc || (lru_ties && c == bc && (t < bt || (t == bt && u < bu)))) {
@@ -2186,6 +2192,7 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
                         rs = s2;
                     }
                 }
+                if (rs < 0) rs = any;   // (no colder one among the helper's copies: the lent expert has no other home)
                 if (rs < 0) return false;
                 const int old = R.key[(size_t) rs];
                 upd(F->rtab_key((size_t) old), 0ull);
