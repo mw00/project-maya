@@ -236,6 +236,29 @@
   "MAYA_NC_TP_EXP_OVERLAP": "1",
   "MAYA_NC_LAUNCH_FIRST": "1",
   "MAYA_NC_DECODE_HELPER_ALL": "0",
-  "MAYA_NC_MTP_PROMPT_LEAN": "1"
+  "MAYA_NC_MTP_PROMPT_LEAN": "1",
+  "MAYA_NC_SETTLE_IDLE_MS": "500"
+ },
+ "contexts": [
+  131072,
+  1048576
+ ],
+ "default_context": 131072,
+ "long_context": {
+  "_": "Contexts above `above`: the engine arguments and settings added to the config (KV streaming with a 32K resident window, the KV ring growing from 32K to 256K, the indexer keys in host memory with a 32K resident window, 22 GiB of unified-memory headroom - at 1M the 9.4 GiB KV history is pinned RAM - and restore points sized as at 131K instead of a full context). At `above` and below none of them.",
+  "above": 131072,
+  "args": [
+   "--kv-streaming",
+   "on",
+   "--kv-resident",
+   "32768"
+  ],
+  "env": {
+   "MAYA_NC_UMA_HEADROOM_GIB": "22",
+   "MAYA_NC_KV_RING_GROW": "32768,262144",
+   "MAYA_NC_KV_IDX_HOST": "1",
+   "MAYA_NC_KV_IDX_RESIDENT": "32768",
+   "MAYA_Q4_SNAPSHOT_MIB": "1983"
+  }
  }
 }

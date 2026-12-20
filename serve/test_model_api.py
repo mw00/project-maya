@@ -584,7 +584,10 @@ def flash_manifest(d: Path, **over) -> Path:
                    "experts": {"repo": "tf/X", "revision": "c" * 40, "file": "head-mtp.safetensors", "bytes": 20,
                                "sha256": "5" * 64},
                    "out": "mtp-X-TF-EXL3.gguf"},
-           "needs": {"gpus": 2, "gpu_gb": 24}, "env": {"MAYA_NC_TP_MIXED": "1", "MAYA_NC_EXL3_WMMA": "16"}}
+           "needs": {"gpus": 2, "gpu_gb": 24}, "env": {"MAYA_NC_TP_MIXED": "1", "MAYA_NC_EXL3_WMMA": "16"},
+           "contexts": [131072, 1048576], "default_context": 131072,
+           "long_context": {"above": 131072, "args": ["--kv-streaming", "on", "--kv-resident", "32768"],
+                            "env": {"MAYA_NC_KV_IDX_HOST": "1", "MAYA_NC_UMA_HEADROOM_GIB": "22"}}}
     man.update(over)
     p = d / "download-flash-exl3-3.0.json"
     p.write_text(json.dumps(man))
@@ -616,7 +619,14 @@ class NemoChonkFlash(unittest.TestCase):
         self.assertEqual(man["repo"], "Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw")
         self.assertEqual(man["mtp"]["experts"]["repo"], "jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold")
         self.assertEqual(man["env"]["MAYA_NC_DENSE_EXL3"], "1")
-        self.assertEqual(len(man["env"]), 24)
+        self.assertEqual(len(man["env"]), 25)
+        self.assertEqual(man["env"]["MAYA_NC_SETTLE_IDLE_MS"], "500")
+        self.assertEqual((man["contexts"], man["default_context"], man["long_context"]["above"]),
+                         ([131072, 1048576], 131072, 131072))
+        self.assertEqual(man["long_context"]["args"], ["--kv-streaming", "on", "--kv-resident", "32768"])
+        self.assertEqual(man["long_context"]["env"], {
+            "MAYA_NC_UMA_HEADROOM_GIB": "22", "MAYA_NC_KV_RING_GROW": "32768,262144", "MAYA_NC_KV_IDX_HOST": "1",
+            "MAYA_NC_KV_IDX_RESIDENT": "32768", "MAYA_Q4_SNAPSHOT_MIB": "1983"})
         self.assertEqual(sum(1 for n in man["files"] if n.endswith(".safetensors")), 36)
 
     def test_row_only_when_pinned(self):
@@ -764,9 +774,34 @@ class NemoChonkFlash(unittest.TestCase):
         self.assertEqual(json.loads(p3.read_text())["env"],
                          {"MAYA_NC_TP_MIXED": "2", "MAYA_NC_EXL3_WMMA": "8", "MAYA_X": "1"})
 
-    def test_setup_without_drafting(self):
-        p = self.setup_run(flash_manifest(self.root), self.PC, self.args(drafting="off"))
+    def test_setup_at_1m_then_128k(self):
+        """1M: KV streaming with a 32K resident window and the long-context settings; at 128K none of them are
+        written - a setup again at 128K takes the earlier setup's ones out, the user's own stay."""
+        mp = flash_manifest(self.root)
+        p = self.setup_run(mp, self.PC, self.args(context=1048576))
         cfg = json.loads(p.read_text())
+        a = cfg["args"]
+        for flag, v in (("--max-context", "1048576"), ("--kv", "auto"), ("--kv-streaming", "on"),
+                        ("--kv-resident", "32768"), ("--drafting", "mtp")):
+            self.assertEqual(a[a.index(flag) + 1], v, flag)
+        self.assertIn("--mtp", a)
+        self.assertEqual(cfg["env"], {"MAYA_NC_TP_MIXED": "1", "MAYA_NC_EXL3_WMMA": "16", "MAYA_NC_KV_IDX_HOST": "1",
+                                      "MAYA_NC_UMA_HEADROOM_GIB": "22"})
+        cfg["env"]["MAYA_NC_UMA_HEADROOM_GIB"] = "26"                        # (the user's own value)
+        p.write_text(json.dumps(cfg))
+        p = self.setup_run(mp, self.PC, self.args(context=131072))
+        cfg = json.loads(p.read_text())
+        a = cfg["args"]
+        self.assertEqual(a[a.index("--max-context") + 1], "131072")
+        self.assertNotIn("--kv-streaming", a)
+        self.assertNotIn("--kv-resident", a)
+        self.assertEqual(cfg["env"], {"MAYA_NC_TP_MIXED": "1", "MAYA_NC_EXL3_WMMA": "16",
+                                      "MAYA_NC_UMA_HEADROOM_GIB": "26"})
+
+    def test_setup_without_drafting(self):
+        p = self.setup_run(flash_manifest(self.root), self.PC, self.args(drafting="off", context=None))
+        cfg = json.loads(p.read_text())
+        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "131072")   # (the default, --yes)
         self.assertNotIn("--mtp", cfg["args"])
         self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
         self.assertEqual(len(self.calls), 1)                                 # (the pack alone)

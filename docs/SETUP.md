@@ -70,7 +70,8 @@ It first asks which model to set up:
   (166 GB, plus 13 GB for the drafter) on `build/maya-nemochonk`: Linux, two discrete GPUs of 24 GB or more and a helper
   (refused on less unless `--force-fit`). Step 5 downloads and checks the files, then packs them on this machine
   (`tools/nemochonk/pack_exl3.py`, time and ~30 GB of temporary disk) and builds the drafter (`nc_tf_mtp_pack`); the
-  config is `maya-nemochonk-flash-exl3-3.0.json` with the manifest's engine settings (`--env` wins); text only.
+  config is `maya-nemochonk-flash-exl3-3.0.json` with the manifest's engine settings (`--env` wins); contexts 128K
+  (default) or 1M (KV streaming and the long-context settings added); text only.
   [MODELS.md](MODELS.md#mistral-5-flash-nemochonk-flash-422b-a24b-preview);
 - **MiniMax-M3.1-Flash** (`--model MiniMax-M3.1-Flash`) - [Mia-AiLab's EXL3 quant at 3.5 bits](https://huggingface.co/Mia-AiLab/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.5-bpw)
   (197 GB with MiniMax's DSpark drafter; every file pinned and checked, `tools/mm3/download.json`) on its own engine

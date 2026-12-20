@@ -16604,11 +16604,13 @@ def nemochonk_tokenizer_step(a, home: Path, gguf: Path) -> Path:
 def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
                            models_root: Path, home: Path, mmproj: Path | None, prev: dict,
                            key: str | None = "maya-l", mtp: Path | None = None, recipe_env: dict | None = None,
-                           model_name: str | None = None) -> Path:
+                           model_name: str | None = None, extra_args: list | None = None) -> Path:
     """Write maya-nemochonk-maya-l.json (or maya-nemochonk.json for a user's own GGUF) and its run script.  Mistral 5
     Flash's (maya-nemochonk-flash-exl3-3.0.json): mtp = its drafter file (--mtp), recipe_env = its manifest's engine
     settings - written again at every setup, under the config's other settings from before and the user's --env (which
-    wins) - and model_name its own."""
+    wins; a key an earlier setup wrote and this one does not, left as it was written, goes) - model_name its own, and
+    extra_args the arguments its context adds (--kv-streaming / --kv-resident: FLASH_CONTEXT_FLAGS, set by the
+    context, not kept from the config before)."""
     step(8, "the configuration and the start script")
     cfg_path = ROOT / f"{Q.config_stem('nemochonk', key)}.json"
     before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
@@ -16619,7 +16621,9 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     args = nemochonk_platform_args(pc, gguf, ctx, kv, drafting, mmproj=use_mmproj, engine_flags=flags)
     if mtp is not None:                                # (Mistral 5 Flash: its drafter is a file of its own)
         args += ["--mtp", str(mtp)]
-    kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
+    args += list(extra_args or [])
+    kept = keep_args([str(x) for x in old.get("args") or []], args,
+                     tuple(f for f in NEMOCHONK_KEPT_FLAGS if recipe_env is None or f not in FLASH_CONTEXT_FLAGS))
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "nemochonk", a.vram_reserve_mib)
         kept = [k for k in kept if not k.startswith("--reserve-gb ")]
@@ -16641,10 +16645,13 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     set_mixed_gpus(cfg, getattr(a, "mixed_gpus", None))
     env = dict(old.get("env") or {})
-    if recipe_env:                                     # (Mistral 5 Flash's recipe: written again at every setup, under
+    if recipe_env is not None:                         # (Mistral 5 Flash's recipe: written again at every setup, under
         was = (old.get("installer") or {}).get("recipe_env") or {}   # the user's own values - a recipe key the user
         mine = {k: v for k, v in env.items()                         # changed after a setup, or set before the
                 if k in recipe_env and (k not in was or v != was[k])}   # recipe named it - and --env, which wins)
+        for k, v in was.items():                       # (an earlier setup's key this context does not use, as written)
+            if k not in recipe_env and env.get(k) == v:
+                env.pop(k)
         env.update(recipe_env)
         env.update(mine)
         cfg["installer"]["recipe_env"] = dict(recipe_env)
@@ -16946,7 +16953,7 @@ def nemochonk_flash_entry(key: str = "flash-exl3-3.0") -> dict:
         fail(f"{NEMOCHONK_FLASH_MANIFESTS.get(key, key)} does not pin all of {Q.shown('nemochonk', key)}'s files yet",
              f"{UPDATE_HOW}: a release with the pins offers it")
     shards = {k: int(v[0]) for k, v in files.items() if k.endswith(".safetensors")}
-    mtp, pack = man["mtp"], man["pack"]
+    mtp, pack, long = man["mtp"], man["pack"], man.get("long_context") or {}
     base = _flash_one(mtp["base"], f"ggml-org's MXFP4 MTP drafter of {NEMOCHONK_FLASH} (the drafter's base, and the "
                                    "pack's tokenizer)")
     exp = _flash_one(mtp["experts"], "TensorFold's calibrated EXL3 MTP experts (the drafter's routed experts)")
@@ -16960,8 +16967,26 @@ def nemochonk_flash_entry(key: str = "flash-exl3-3.0") -> dict:
             "pack_name": pack["name"], "dense": pack.get("dense", "exl3"),
             "mtp_base": base, "mtp_experts": exp, "mtp_out": mtp["out"], "pack_spare_gb": NEMOCHONK_FLASH_PACK_SPARE_GB,
             "env": {str(k): str(v) for k, v in (man.get("env") or {}).items()},
+            "contexts": tuple(int(c) for c in man.get("contexts") or NEMOCHONK_CONTEXTS),
+            "default_context": int(man.get("default_context") or NEMOCHONK_DEFAULT_CONTEXT),
+            "long": {"above": int(long.get("above") or 0), "args": [str(x) for x in long.get("args") or []],
+                     "env": {str(k): str(v) for k, v in (long.get("env") or {}).items()}},
             "needs": {"gpus": int((man.get("needs") or {}).get("gpus", 2)),
                       "gpu_gb": float((man.get("needs") or {}).get("gpu_gb", 24))}}
+
+
+def nemochonk_flash_recipe(m: dict, ctx: int) -> tuple:
+    """(engine arguments, engine settings) the setup writes for Mistral 5 Flash at this context: the manifest's env,
+    and above its long_context's "above" (131072) also that section's arguments (KV streaming, the resident window) and
+    settings (the growing KV ring, the indexer keys in host memory, the unified-memory headroom, the restore points'
+    size)."""
+    long = m["long"]
+    if long["above"] and ctx > long["above"]:
+        return list(long["args"]), {**m["env"], **long["env"]}
+    return [], dict(m["env"])
+
+
+FLASH_CONTEXT_FLAGS = ("--kv-streaming", "--kv-resident")   # (the setup writes them by the context: never kept)
 
 
 def nemochonk_flash_gate(a, pc: dict, m: dict, shown: str) -> None:
@@ -17112,7 +17137,8 @@ def set_up_nemochonk_flash(a, prev: dict) -> Path | None:
          Path(inst["model_dir"]) if inst.get("model_dir") else models_root / m["dir"])
     kv_given = getattr(a, "kv", None)
     kv = nemochonk_normalize_kv(kv_given) if kv_given else "auto"
-    ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
+    ctx = choose_context(a, prev_ctx, list(m["contexts"]), m["default_context"])
+    extra_args, recipe_env = nemochonk_flash_recipe(m, ctx)
     drafting = "off" if getattr(a, "drafting", None) == "off" else "mtp"
     ok(f"model: {shown} ({context_label(ctx)}, {kv.upper()} cache, drafting {drafting}; "
        f"~{m['weights_gb']:.0f} GB of weights)")
@@ -17177,7 +17203,8 @@ def set_up_nemochonk_flash(a, prev: dict) -> Path | None:
             ok(f"drafter: up to date ({out.name})")
 
     return write_config_nemochonk(a, pc, meta, first, tok, ctx, kv, drafting, models_root, d, None, prev, key,
-                                  mtp=mtp, recipe_env=m["env"], model_name=NEMOCHONK_FLASH_MODEL_NAME)
+                                  mtp=mtp, recipe_env=recipe_env, model_name=NEMOCHONK_FLASH_MODEL_NAME,
+                                  extra_args=extra_args)
 
 
 QWEN4_HIDDEN = 2048   # Qwen4-35B-A3B's hidden size: the size of its refusal direction

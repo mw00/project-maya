@@ -454,6 +454,9 @@ Text only, one request at a time.
 - **Engine settings:** the manifest's `env` (tensor parallel over the two cards with the helper, native EXL3 dense
   matrices, the NVMe keep set and prefetch, the drafter on the helper) is written into
   `maya-nemochonk-flash-exl3-3.0.json`; your `--env` and your own later changes to those keys win.
+- **Context:** 128K (the default) or 1M. Above 128K the setup adds KV streaming with a 32K resident window
+  (`--kv-streaming on --kv-resident 32768`) and the manifest's `long_context` settings (the growing KV ring, the
+  indexer keys in host memory, 22 GiB of unified-memory headroom, restore points sized as at 128K); at 128K none of them.
 
 ## Community quants of GLM-5.3-Flash
 
