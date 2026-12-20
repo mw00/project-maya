@@ -20337,6 +20337,7 @@ class cuda_backend final : public backend {
         const uint32_t total_layers_all = n_layer_ + (mtp_ ? 1u : 0u);
         if (const char * p = std::getenv("MAYA_NC_EXPERT_PROFILE")) {
             hot_order_ = tiers::load_expert_hot_order(p, total_layers_all, n_exp_);
+            loaded_profile_hits_ = tiers::load_expert_profile_counts(p, total_layers_all, n_exp_);
         }
         if (!tp_ && !mixed_helper_ && hot_order_.empty()) {
             init_profile_path();
@@ -21162,7 +21163,8 @@ class cuda_backend final : public backend {
 #ifdef _WIN32
                                     p = _aligned_malloc(sz, 64u);
 #else
-                                    if (posix_memalign(&p, 64u, sz) != 0) { p = nullptr; }
+                                    const size_t align = (sz >= (2ull << 20)) ? (2ull << 20) : 64u;
+                                    if (posix_memalign(&p, align, sz) != 0) { p = nullptr; }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
                                     if (p && sz >= (2ull << 20)) { (void) madvise(p, sz, MADV_HUGEPAGE); }
 #endif
@@ -21179,33 +21181,85 @@ class cuda_backend final : public backend {
                                     if (!l.up_ram_parts[X] || !l.dn_ram_parts[X]) { alloc_ok = false; break; }
                                 }
                                 if (alloc_ok) {
-                                    std::function<void(int64_t, int64_t)> copy_fns[nc::kMaxNumaPools];
-                                    for (int X = 0; X < nh; ++X) {
-                                        copy_fns[X] = [&, X](int64_t j0, int64_t j1) {
-                                            for (int64_t j = j0; j < j1; ++j) {
-                                                const uint32_t e = ord[n_vram + (uint32_t) j];
-                                                std::memcpy(l.up_ram_parts[X] + (size_t) j * (size_t) up_ps,
-                                                            l.h_up_src + (size_t) e * (size_t) l.up_stride + (size_t) X * (size_t) up_ps,
-                                                            (size_t) up_ps);
-                                                std::memcpy(l.dn_ram_parts[X] + (size_t) j * (size_t) dn_ps,
-                                                            l.h_dn_src + (size_t) e * (size_t) l.dn_stride + (size_t) X * (size_t) dn_ps,
-                                                            (size_t) dn_ps);
-                                            }
-                                        };
+                                    // Populate ram_slot_of first so we can stream source GGUF tensors in ascending
+                                    // file order (sequential NVMe reads instead of random permuted-order seeks).
+                                    std::vector<int32_t> e_to_ram(n_exp_, -1);
+                                    for (uint32_t j = 0; j < n_ram; ++j) {
+                                        e_to_ram[ord[n_vram + j]] = (int32_t) j;
                                     }
-                                    if (nh == 1) {
-                                        moe_cpu_pools_[0]->parallel_for((int64_t) n_ram, copy_fns[0], 1);
-                                    } else {
-                                        for (int X = 1; X < nh; ++X) { moe_cpu_pools_[(size_t) X]->start((int64_t) n_ram, copy_fns[X], 1); }
-                                        moe_cpu_pools_[0]->start((int64_t) n_ram, copy_fns[0], 1);
-                                        moe_cpu_pools_[0]->help();
-                                        moe_cpu_pools_[0]->wait();
-                                        for (int X = 1; X < nh; ++X) { moe_cpu_pools_[(size_t) X]->wait(); }
-                                    }
+#if defined(__linux__) && defined(MADV_SEQUENTIAL)
+                                    auto hint_seq = [](const uint8_t * ptr, uint64_t nbytes) {
+                                        if (!ptr || nbytes < 8192u) { return; }
+                                        const uintptr_t pg = 4096u;
+                                        const uintptr_t a = reinterpret_cast<uintptr_t>(ptr) & ~(pg - 1u);
+                                        const uintptr_t b = (reinterpret_cast<uintptr_t>(ptr) + (uintptr_t) nbytes + pg - 1u) & ~(pg - 1u);
+                                        if (b > a) { (void) madvise(reinterpret_cast<void *>(a), (size_t) (b - a), MADV_SEQUENTIAL); }
+                                    };
+                                    hint_seq(l.h_up_src, (uint64_t) n_exp_ * l.up_stride);
+                                    hint_seq(l.h_dn_src, (uint64_t) n_exp_ * l.dn_stride);
+#endif
+                                    auto run_seq_copy = [&](bool is_dn) {
+                                        std::function<void(int64_t, int64_t)> copy_fns[nc::kMaxNumaPools];
+                                        for (int X = 0; X < nh; ++X) {
+                                            copy_fns[X] = [&, X, is_dn](int64_t e0, int64_t e1) {
+                                                const uint8_t * src_base = is_dn ? l.h_dn_src : l.h_up_src;
+                                                uint8_t * dst_base = is_dn ? l.dn_ram_parts[X] : l.up_ram_parts[X];
+                                                const uint64_t stride = is_dn ? l.dn_stride : l.up_stride;
+                                                const uint64_t ps = is_dn ? dn_ps : up_ps;
+                                                for (int64_t e = e0; e < e1; ++e) {
+                                                    const int32_t j = e_to_ram[(size_t) e];
+                                                    if (j < 0) { continue; }
+                                                    std::memcpy(dst_base + (size_t) j * (size_t) ps,
+                                                                src_base + (size_t) e * (size_t) stride + (size_t) X * (size_t) ps,
+                                                                (size_t) ps);
+                                                }
+                                            };
+                                        }
+                                        if (nh == 1) {
+                                            moe_cpu_pools_[0]->parallel_for((int64_t) n_exp_, copy_fns[0], 1);
+                                        } else {
+                                            for (int X = 1; X < nh; ++X) { moe_cpu_pools_[(size_t) X]->start((int64_t) n_exp_, copy_fns[X], 1); }
+                                            moe_cpu_pools_[0]->start((int64_t) n_exp_, copy_fns[0], 1);
+                                            moe_cpu_pools_[0]->help();
+                                            moe_cpu_pools_[0]->wait();
+                                            for (int X = 1; X < nh; ++X) { moe_cpu_pools_[(size_t) X]->wait(); }
+                                        }
+                                    };
+                                    run_seq_copy(false);
+                                    run_seq_copy(true);
                                     for (int X = 0; X < nh; ++X) {
                                         host_plain_allocs_.push_back(l.up_ram_parts[X]);
                                         host_plain_allocs_.push_back(l.dn_ram_parts[X]);
+#if defined(__linux__)
+                                        if (env_flag("MAYA_NC_MLOCK_RAM") == 1) {
+                                            (void) mlock(l.up_ram_parts[X], (size_t) n_ram * (size_t) up_ps);
+                                            (void) mlock(l.dn_ram_parts[X], (size_t) n_ram * (size_t) dn_ps);
+                                        }
+#endif
                                     }
+#if defined(__linux__)
+                                    // Evict already-copied clean GGUF file pages immediately layer-by-layer so Linux
+                                    // zram/swappiness does not swap out our anonymous RAM experts during model load.
+                                    if ((n_vram + n_ram) >= n_exp_ &&
+                                        env_flag("MAYA_NC_KEEP_MMAP") != 1 &&
+                                        env_flag("MAYA_NC_DROP_GGUF_CACHE") != 0) {
+                                        const int kMadvPageout =
+#ifdef MADV_PAGEOUT
+                                            MADV_PAGEOUT;
+#else
+                                            21;
+#endif
+                                        auto drop_file_pages = [&](const uint8_t * ptr, uint64_t nbytes) {
+                                            if (!ptr || nbytes < 8192u) { return; }
+                                            const uintptr_t pg = 4096u;
+                                            const uintptr_t a = (reinterpret_cast<uintptr_t>(ptr) + pg - 1u) & ~(pg - 1u);
+                                            const uintptr_t b = (reinterpret_cast<uintptr_t>(ptr) + (uintptr_t) nbytes) & ~(pg - 1u);
+                                            if (b > a) { (void) madvise(reinterpret_cast<void *>(a), (size_t) (b - a), kMadvPageout); }
+                                        };
+                                        drop_file_pages(l.h_up_src, (uint64_t) n_exp_ * l.up_stride);
+                                        drop_file_pages(l.h_dn_src, (uint64_t) n_exp_ * l.dn_stride);
+                                    }
+#endif
                                     l.ram_n_parts    = nh;
                                     l.up_part_stride = up_ps;
                                     l.dn_part_stride = dn_ps;
@@ -21898,6 +21952,93 @@ class cuda_backend final : public backend {
                     vram_exp_rem[0] < dev_exp_total[0] && dev_used_q[0] + mtp_pair_bytes <= vram_exp_rem[0]) {
                     ++mtp_vram_q;
                     dev_used_q[0] += mtp_pair_bytes;
+                }
+                // Optional profile-weighted critical-path VRAM allocation (MAYA_NC_PROFILE_ALLOC=1):
+                // redistributes the same total VRAM expert slots per GPU across offloaded MoE layers
+                // to minimize expected CPU-miss critical-path latency sum_l E[max(t_gpu, misses_l * t_exp)].
+                if (env_flag("MAYA_NC_PROFILE_ALLOC") == 1 && loaded_profile_hits_.size() >= n_layer_) {
+                    auto cp_layer_cost = [&](double p_hit) -> double {
+                        const double m = std::max(0.0, std::min(1.0, 1.0 - p_hit));
+                        const double h = 1.0 - m;
+                        const uint32_t ktop = (uint32_t) std::min<int64_t>(10, std::max<int64_t>(1, k_));
+                        static const double kComb10[11] = {1, 10, 45, 120, 210, 252, 210, 120, 45, 10, 1};
+                        double tot = 0.0;
+                        if (ktop == 10u) {
+                            double mp = 1.0;
+                            double hp[11];
+                            hp[0] = 1.0;
+                            for (int i = 1; i <= 10; ++i) { hp[i] = hp[i - 1] * h; }
+                            for (int k = 0; k <= 10; ++k) {
+                                const double pk = kComb10[k] * mp * hp[10 - k];
+                                tot += pk * std::max(0.18, (double) k * 0.14);
+                                mp *= m;
+                            }
+                        } else {
+                            tot = std::max(0.18, (double) ktop * m * 0.14);
+                        }
+                        return tot;
+                    };
+                    for (size_t d = 0; d < devs_.size(); ++d) {
+                        std::vector<uint32_t> off_layers;
+                        uint64_t budget_slots = 0;
+                        uint64_t common_pb = 0;
+                        bool uniform_pb = true;
+                        for (uint32_t il = 0; il < n_layer_; ++il) {
+                            if (m.layers[il].ffn != ffn_kind::moe || (size_t) layer_dev_[il] != d) { continue; }
+                            if (layer_vram_q[il] == 0 || layer_vram_q[il] >= n_exp_) { continue; }
+                            if (il >= loaded_profile_hits_.size() || loaded_profile_hits_[il].size() != n_exp_) {
+                                uniform_pb = false; break;
+                            }
+                            uint64_t s = 0;
+                            for (uint64_t c : loaded_profile_hits_[il]) { s += c; }
+                            if (s == 0) { uniform_pb = false; break; }
+                            if (common_pb == 0) { common_pb = layer_pair_bytes[il]; }
+                            else if (layer_pair_bytes[il] != common_pb) { uniform_pb = false; break; }
+                            off_layers.push_back(il);
+                            budget_slots += layer_vram_q[il];
+                        }
+                        if (!uniform_pb || off_layers.size() < 2 || budget_slots == 0) { continue; }
+                        const size_t nl_off = off_layers.size();
+                        std::vector<std::vector<double>> probs(nl_off, std::vector<double>(n_exp_, 0.0));
+                        for (size_t i = 0; i < nl_off; ++i) {
+                            const auto & cnt = loaded_profile_hits_[off_layers[i]];
+                            double s = 0.0;
+                            for (uint64_t c : cnt) { s += (double) c; }
+                            for (uint32_t e = 0; e < n_exp_; ++e) { probs[i][e] = (double) cnt[e] / s; }
+                            std::sort(probs[i].begin(), probs[i].end(), std::greater<double>());
+                        }
+                        const uint32_t floor_q = (uint32_t) std::min<uint64_t>(48u, budget_slots / (uint64_t) nl_off);
+                        std::vector<uint32_t> q(nl_off, floor_q);
+                        std::vector<double> ph(nl_off, 0.0), cur_c(nl_off, 0.0);
+                        uint64_t used_s = (uint64_t) floor_q * (uint64_t) nl_off;
+                        for (size_t i = 0; i < nl_off; ++i) {
+                            for (uint32_t j = 0; j < floor_q; ++j) { ph[i] += probs[i][j]; }
+                            cur_c[i] = cp_layer_cost(ph[i]);
+                        }
+                        while (used_s < budget_slots) {
+                            size_t best_i = nl_off;
+                            double best_g = -1.0;
+                            for (size_t i = 0; i < nl_off; ++i) {
+                                if (q[i] >= n_exp_) { continue; }
+                                const double g = cur_c[i] - cp_layer_cost(ph[i] + probs[i][q[i]]);
+                                if (g > best_g) { best_g = g; best_i = i; }
+                            }
+                            if (best_i == nl_off) { break; }
+                            ph[best_i] += probs[best_i][q[best_i]];
+                            ++q[best_i];
+                            ++used_s;
+                            cur_c[best_i] = cp_layer_cost(ph[best_i]);
+                        }
+                        uint32_t mn = n_exp_, mx = 0;
+                        for (size_t i = 0; i < nl_off; ++i) {
+                            layer_vram_q[off_layers[i]] = q[i];
+                            mn = std::min(mn, q[i]);
+                            mx = std::max(mx, q[i]);
+                        }
+                        std::fprintf(stderr,
+                                     "nemochonk: profile-weighted VRAM allocation on GPU%zu: %zu MoE layers, %llu slots (q=%u..%u)\n",
+                                     d, nl_off, (unsigned long long) used_s, mn, mx);
+                    }
                 }
             }
 
@@ -37473,7 +37614,16 @@ class cuda_backend final : public backend {
     void maybe_promote_experts(int T) {
         if (!promote_enabled_ || tp_) { return; }
         // Prefill chunks (T >= 16): warm all layers immediately so decode begins with hot experts in VRAM.
+        // MAYA_NC_PROMOTE_DECODE_ONLY=1 skips synchronous prefill swap stalls; decode still lazily warms up.
+        // MAYA_NC_PREFILL_MAX_SWAPS=N caps per-layer prefill swaps (0 = decode-only, default = 24..32).
         if (T >= 16) {
+            if (env_flag("MAYA_NC_PROMOTE_DECODE_ONLY") == 1) { return; }
+            int max_swaps = (T >= 128) ? std::min<int>(32, std::max<int>(16, T / 24)) : 24;
+            if (const char * ms_env = std::getenv("MAYA_NC_PREFILL_MAX_SWAPS")) {
+                const int cap = std::atoi(ms_env);
+                if (cap <= 0) { return; }
+                max_swaps = std::min<int>(max_swaps, cap);
+            }
             ++promote_step_;
             promote_tok_acc_ = 0;
             for (size_t di = 0; di < devs_.size(); ++di) {
@@ -37483,7 +37633,6 @@ class cuda_backend final : public backend {
                 if (devs_[di].copy_h2d_stream) { NCCK(cudaStreamSynchronize(devs_[di].copy_h2d_stream)); }
                 NCCK(cudaStreamSynchronize(0));
             }
-            const int max_swaps = (T >= 128) ? std::min<int>(32, std::max<int>(16, T / 24)) : 24;
             for (auto & l : layers_) { promote_layer(l, max_swaps); }
             if (mtp_) { promote_layer(mtp_layer_, max_swaps); }
             return;

@@ -3436,3 +3436,13 @@ unset.
 | Setting | Default | What it does |
 |---|---|---|
 | `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
+
+## NemoChonk Nano: Linux offload memory, profile-weighted VRAM, and prefill swap knobs
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_DROP_GGUF_CACHE` | `1` (Linux) | When all experts in a layer are copied into VRAM + RAM (0 SSD experts) and `MAYA_NC_KEEP_MMAP` is not `1`, immediately evicts that layer's clean GGUF source pages from the Linux page cache (`madvise(..., MADV_PAGEOUT)`) after sequential copying. Prevents Linux zram / high-swappiness systems (e.g. `swappiness=150`) from swapping out tens of GiB of anonymous CPU-MoE RAM experts during load; `0` disables |
+| `MAYA_NC_MLOCK_RAM` | `0` | Linux opt-in (`1`): calls `mlock()` on populated CPU-MoE RAM expert buffers (`2 MiB`-aligned for THP) so background memory pressure cannot page them into swap/zram later (no-op if `RLIMIT_MEMLOCK` refuses) |
+| `MAYA_NC_PROFILE_ALLOC` | `0` | Opt-in (`1`): redistributes each GPU's existing VRAM expert slot budget non-uniformly across offloaded MoE layers using loaded expert profile counts (`.nc_eprof` or `MAYA_NC_EXPERT_PROFILE`) to minimize expected CPU-miss critical-path latency (`E[max(t_gpu, misses * t_exp)]`). Zero extra VRAM; answers match within normal CPU/GPU lane differences |
+| `MAYA_NC_PROMOTE_DECODE_ONLY` | `0` | Opt-in (`1`): when runtime promotion (`MAYA_NC_EXP_PROMOTE=1`) is enabled, skips synchronous all-layer promotion swaps during prefill (`T >= 16`) while keeping lazy 1-layer/step promotion during decode |
+| `MAYA_NC_PREFILL_MAX_SWAPS` | unset (`24..32`) | Caps the maximum per-layer expert swaps performed during a `T >= 16` prefill chunk (`0` behaves like `MAYA_NC_PROMOTE_DECODE_ONLY=1`). Lets hybrid CPU-MoE setups trade warm-up swaps for faster prefill and short-prompt TTFT |
