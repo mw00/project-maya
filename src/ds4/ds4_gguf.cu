@@ -1134,6 +1134,85 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
                 a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
+// Vectorized float4 bit-exact mx_combine_kernel: 4x fewer blocks, shared plan_ptr/plan_w metadata,
+// and 128-bit coalesced reads of device partials and host-mapped CPU-lane partials.
+__global__ void __launch_bounds__(128) mx_combine_f4_kernel(const CombArgs a) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.y;
+    const int r4 = blockIdx.x * 128 + threadIdx.x;
+    __shared__ int s_pm, s_cf;
+    __shared__ unsigned char s_has[8];
+    __shared__ float s_w[8];
+    if (threadIdx.x == 0) {
+        s_pm = a.cpu_pmask != nullptr ? a.cpu_pmask[t] : 0;
+        s_cf = a.cpu_flag != nullptr ? a.cpu_flag[t] : 0;
+    }
+    if (threadIdx.x < a.k) {
+        const int e = t * 8 + threadIdx.x;
+        s_has[threadIdx.x] = a.plan_ptr[e] != 0ull ? 1 : 0;
+        s_w[threadIdx.x] = a.plan_w[e];
+    }
+    __syncthreads();
+    const int n4 = a.n_embd >> 2;
+    if (r4 >= n4) return;
+    const int pm = s_pm;
+    const int k = a.k;
+    float mx = 0.0f, my = 0.0f, mz = 0.0f, mw = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i >= k) break;
+        const float w = s_w[i];
+        float4 p;
+        if (s_has[i]) {
+            const int e = t * 8 + i;
+            p = ((const float4*) (a.part + (size_t) e * a.n_embd))[r4];
+        } else if ((pm >> i) & 1) {
+            const int e = t * 8 + i;
+            p = ((const float4*) (a.cpu_picks + (size_t) e * a.cpu_pick_stride))[r4];
+        } else {
+            p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        mx = __fmaf_rn(w, p.x, mx);
+        my = __fmaf_rn(w, p.y, my);
+        mz = __fmaf_rn(w, p.z, mz);
+        mw = __fmaf_rn(w, p.w, mw);
+    }
+    if (s_cf) {
+        const float4 cp = ((const float4*) (a.cpu_part + (size_t) t * a.cpu_stride))[r4];
+        mx = __fadd_rn(mx, cp.x);
+        my = __fadd_rn(my, cp.y);
+        mz = __fadd_rn(mz, cp.z);
+        mw = __fadd_rn(mw, cp.w);
+    }
+    if (a.sh_out != nullptr) {
+        const float4 sh = ((const float4*) (a.sh_out + (size_t) t * a.n_embd))[r4];
+        mx = __fadd_rn(mx, sh.x);
+        my = __fadd_rn(my, sh.y);
+        mz = __fadd_rn(mz, sh.z);
+        mw = __fadd_rn(mw, sh.w);
+    } else {
+        mx = __fadd_rn(mx, 0.0f);
+        my = __fadd_rn(my, 0.0f);
+        mz = __fadd_rn(mz, 0.0f);
+        mw = __fadd_rn(mw, 0.0f);
+    }
+    ((float4*) (a.out + (size_t) t * a.out_stride))[r4] = make_float4(mx, my, mz, mw);
+}
+
+static inline void launch_mx_combine(const CombArgs& c, int T, cudaStream_t s) {
+    auto a16 = [](const void* p) { return p == nullptr || (((uintptr_t) p) & 15u) == 0u; };
+    const bool f4 = (c.k <= 8) && ((c.n_embd & 3) == 0) && ((c.out_stride & 3) == 0) &&
+                    ((c.cpu_stride & 3) == 0) && ((c.cpu_pick_stride & 3) == 0) &&
+                    a16(c.part) && a16(c.cpu_part) && a16(c.cpu_picks) && a16(c.sh_out) && a16(c.out);
+    if (f4) {
+        const int n4 = c.n_embd >> 2;
+        pdl_launch(mx_combine_f4_kernel, dim3((unsigned) ((n4 + 127) / 128), (unsigned) T), 128, 0, s, c);
+    } else {
+        pdl_launch(mx_combine_kernel, dim3((unsigned) ((c.n_embd + 127) / 128), (unsigned) T), 128, 0, s, c);
+    }
+}
+
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     pdl_wait();
     if (threadIdx.x != 0) return;
@@ -2291,7 +2370,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     c.out_stride = (size_t) a.n_embd;
     c.k = a.k;
     c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
+    launch_mx_combine(c, 1, s);
     check("moe_down");
 }
 
@@ -2312,7 +2391,7 @@ bool win_experts_combine(const x3::WinArgs& a, cudaStream_t s) {
     c.out_stride = a.out_stride;
     c.k = a.k;
     c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    launch_mx_combine(c, a.T, s);
     check("win_experts_combine");
     return true;
 }
