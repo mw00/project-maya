@@ -554,6 +554,10 @@ public:
         const int file = b.reads[(size_t) job.rows[0]].file;
         const bool direct = file >= 0 && (size_t) file < direct_.size() && direct_[(size_t) file];
         bool ok = false;
+        if (file < 0 || file >= (int) paths_.size()) {   // (as read()'s fd(): a pack's row may name a
+            for (int i : job.rows) b.ok[(size_t) i] = 0; //  file that is not among the opened ones)
+            return;
+        }
         if (direct) {
             os::fd_t& u = ufds[(size_t) file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) file]);
