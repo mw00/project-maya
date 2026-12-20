@@ -281,6 +281,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `MAYA_PAR_MAX` | off | the server, every model: the most conversations at once it asks of the engine - a config's `--parallel` above it starts as this many, and the requests beyond it wait in the server's queue (for a card the model already fills, where one more conversation leaves the prompt path no room). Off (or `0`): `--parallel` as the config says |
 | `MAYA_MODEL_MANAGEMENT` | on | the server: llama.cpp's model management endpoints `POST /models/load`, `POST /models/unload` and `GET /models/sse`, for API clients and commands (load the model, free its GPU memory, watch its state). They need the API key when one is set. `0` = off (as `"model_management": false` in the config); off, they answer 404 |
 | `MAYA_IDLE_UNLOAD_S` | 0 (off) | the server: seconds without a request before the engine unloads (freeing GPU memory and pinned RAM; the next request loads it again). Used as the default fallback when `--idle-unload` and the run config's `"idle_unload_s"` are unset, so the setting carries across dashboard model switches (`os.execv`) and newly installed models |
+| `MAYA_SAVINGS_PATH` | `token-savings.json` beside the run config | Set a stable file path in the server environment to [keep savings across profile changes](#keep-savings-across-profile-changes). Set `off` to keep totals in memory only. |
 | `MAYA_WEB_UI` | on | the server: Maya's web page (`/`, `/web/*`, `/fonts/*`). `0` = off (as `"web_ui": false` in the config): an API-only server - those paths answer 404 as any unknown one, while `/v1/*`, `/v1/messages`, Maya's model API and `/health` answer as before; the page's data routes (`/settings`, `/metrics`, `/mcp`, `/api/*`, `/status`) need the API key when one is set, page or no page. A setup again keeps the config's `"web_ui"` |
 | `MAYA_NO_OPEN` | off | the launcher (`maya.py`): `1` / `true` / `yes` / `on` (in the environment, the config's `"env"` block, or `"MAYA_NO_OPEN"` in the config) stops the launcher from passing `--open`, so no browser tab is opened when the server becomes ready, while the web dashboard stays served as normal. Environment wins over config |
 | `MAYA_VIDEO_MAX_FRAMES` | 240 | the server (GLM): the most frames a video may give (read at 4 a second, so 240 = a minute); a longer video is refused before it is decoded, with its length in the message. Every frame takes an image's share of the context. Videos need ffmpeg and ffprobe installed |
@@ -326,6 +327,31 @@ tries a smaller chunk before falling back to one token at a time. For a fast GLM
 
 One card streams nearly every expert over PCIe for each chunk, so fewer, larger chunks pay off on long prompts. On a
 split, a prompt that fits one chunk runs the cards one after the other, while two or more keep both busy.
+
+## Keep savings across profile changes
+
+Set `MAYA_SAVINGS_PATH` in the environment that starts the server. Use a writable directory and
+one server process per ledger. Profiles use the config filename as their key, so give different
+profiles distinct filenames. A server restart resets the current run's figures and keeps the
+saved totals. If you already have one ledger, point the variable at that file.
+
+If separate config directories have independent histories, stop the server and run this once
+from the repository root. The destination directory must exist and support hard links.
+
+```sh
+export MAYA_SAVINGS_PATH="$HOME/maya-savings.json"
+python3 -m serve.import_savings "$MAYA_SAVINGS_PATH" \
+  /path/to/profile-a/token-savings.json /path/to/profile-b/token-savings.json
+```
+
+The command creates a new ledger and leaves the originals intact. It combines daily usage by
+client and model, preserves custom prices, and rejects conflicting prices, repeated profile
+keys and duplicate start times. Only use independent sources. It cannot detect every overlap
+between backups. If you use a service manager, set the same variable in the service before
+starting Maya again.
+
+If a request stops during prefill, Saved and Token usage count the confirmed progress and
+cache reuse. An interrupted request with no confirmed work adds nothing to either ledger.
 
 ## The expert pool's size
 
