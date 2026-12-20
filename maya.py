@@ -3327,7 +3327,8 @@ def setup_title(cfg: dict) -> str:
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
 # parallel_ok); Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step); and
 # Hy4-Flash's (maya-hy4 --parallel: a cache set and answer state each, one decode step of each a turn; N above 1 takes
-# the layer split and refuses --tp above 1, --gpu-fetch, --snap-every, --kv-spill and HY4_SPLIT_HELPER)
+# the layer split and refuses --tp above 1, --gpu-fetch, --snap-every, --kv-spill and HY4_KV_GROW; the helper split with
+# its host-backed helper (HY4_SPLIT_HELPER / HY4_HS_HOST) works with N too)
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "hy4")
 
 
@@ -16764,7 +16765,8 @@ def main() -> int:
                          "while N is above 1; Inkling 2 Mini: where every expert stays in VRAM on one GPU, the "
                          "context shared out between the N, no drafting while N is above 1; Hy4-Flash: one decode "
                          "step of each conversation a turn, the layer split - no --tp above 1, --gpu-fetch, "
-                         "--snap-every, --kv-spill or HY4_SPLIT_HELPER while N is above 1); Inkling 2 Small and "
+                         "--snap-every or --kv-spill while N is above 1, the helper split with its host-backed "
+                         "helper works with N too); Inkling 2 Small and "
                          "Qwen-3.8-Flash-Next serve one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "

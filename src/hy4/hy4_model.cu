@@ -11124,7 +11124,7 @@ struct Model::Impl {
         };
 
         // Helper split Lead + Peer HIP/CUDA Graph fast path for token windows (T <= W).
-        if (hs_graph_on && hs_on && !hs_host && T <= W && want >= 0 && want <= T && !prof && !wprof && !do_hs_prof && !dump &&
+        if (hs_graph_on && hs_on && !hs_host && n_seq_ <= 1 && T <= W && want >= 0 && want <= T && !prof && !wprof && !do_hs_prof && !dump &&
             !inject && !mtp_eager && !df.on && !head_tp && G[(size_t) hs_lead].heads_one >= 0) {
             bool all_unwrapped = true;
             for (const Layer& l : L)

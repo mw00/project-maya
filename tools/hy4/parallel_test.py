@@ -3,9 +3,9 @@
 
 The engine runs N conversations over the same decode loop (each its own caches and answer state); a request's lines
 carry its rid (`GEN ... rid=R`, `T R <tok>`, `PP R ...`, `DONE R ...`, `ERR R ...`; `STAT` stays engine-wide) and
-`STOP <rid>` ends one conversation.  This checks, on one `maya-hy4 --serve --parallel N` start (greedy, HY4_HOT=0,
-HY4_ROUTE=lane so the prompt route is not measured on the spot; HY4_HOT=1, which with N>1 keeps the experts where
-they were loaded - no swaps - while the routes still count):
+`STOP <rid>` ends one conversation.  This checks, on one `maya-hy4 --serve --parallel N` start (greedy,
+HY4_HOT=1: N>1 keeps the experts where they were loaded - no swaps - while the routes still count; HY4_ROUTE=lane
+so the prompt route is not measured on the spot):
 
   1. READY says `multi=N` (with `stop`, no `pause`);
   2. isolation: each prompt run ALONE (slot 0, one after another) and then all N at once gives the same token stream

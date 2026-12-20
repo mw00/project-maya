@@ -669,7 +669,7 @@ class Settings(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Answers at once"):
                 M.apply(cfg, {"parallel": bad})
         # (--parallel N refuses what the engine refuses with it: --tp above 1, --gpu-fetch, --snap-every,
-        #  --kv-spill, HY4_FETCH / HY4_SPLIT_HELPER)
+        #  --kv-spill, HY4_FETCH, HY4_KV_GROW)
         for badcfg, why in (
                 ({**cfg, "args": cfg["args"] + ["--gpu-fetch", "gpu"]}, "--gpu-fetch"),
                 ({**cfg, "args": cfg["args"] + ["--snap-every", "512"]}, "--snap-every"),
