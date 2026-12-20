@@ -412,15 +412,17 @@ __global__ void vis_gemm_bf16_f32_tiled_kernel(const uint16_t * __restrict__ W, 
 struct VisGpuArena {
     int                   dev = 0;
     cudaStream_t          stream = nullptr;
+    bool                  launched = false;
     std::vector<void *>   allocs;
 
     explicit VisGpuArena(int d) : dev(d) {}
 
     ~VisGpuArena() {
         (void) cudaSetDevice(dev);
-        if (stream) { (void) cudaStreamSynchronize(stream); }
+        if (stream && launched) { (void) cudaStreamSynchronize(stream); }
         for (void * p : allocs) { (void) cudaFree(p); }
         if (stream) { (void) cudaStreamDestroy(stream); }
+        (void) cudaGetLastError();
     }
 
     template <typename T>
@@ -434,6 +436,7 @@ struct VisGpuArena {
         void * p = nullptr;
         const cudaError_t e = cudaMalloc(&p, count * sizeof(T));
         if (e != cudaSuccess) {
+            (void) cudaGetLastError();
             err = std::string("cudaMalloc(") + std::to_string(count * sizeof(T)) + "): " + cudaGetErrorString(e);
             return false;
         }
@@ -501,7 +504,18 @@ bool run_bf16_gemm(const uint16_t * d_W, const float * d_X, int x_stride, float 
 }  // namespace
 
 bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, int32_t height, int gpu_device,
-                          std::vector<float> & out_embd, std::string & err) {
+                          std::vector<float> & out_embd, std::string & err,
+                          const vision_hooks * hooks, bool * cancelled) {
+    if (cancelled) { *cancelled = false; }
+    auto check_cancel = [&]() -> bool {
+        if (hooks && hooks->cancel && hooks->cancel()) {
+            if (cancelled) { *cancelled = true; }
+            err = "cancelled";
+            return true;
+        }
+        return false;
+    };
+    if (check_cancel()) { return false; }
     const mmproj_hparams & hp = mp.hp();
     const mmproj_tensors & w  = mp.w();
     const int ps     = (int) hp.patch_size;
@@ -537,12 +551,11 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     const int N_m      = ny * nx;
 
     cudaError_t ce = cudaSetDevice(gpu_device);
-    if (ce != cudaSuccess) { err = std::string("cudaSetDevice: ") + cudaGetErrorString(ce); return false; }
-
-    VisGpuArena arena(gpu_device);
-    ce = cudaStreamCreateWithFlags(&arena.stream, cudaStreamNonBlocking);
-    if (ce != cudaSuccess) { err = std::string("cudaStreamCreate: ") + cudaGetErrorString(ce); return false; }
-    cudaStream_t st = arena.stream;
+    if (ce != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("cudaSetDevice: ") + cudaGetErrorString(ce);
+        return false;
+    }
 
     // Reusable buffers sized for one image + streaming one block's weights (no PCIe re-uploads)
     const int ffn_chunk  = std::min(N, 512);
@@ -554,6 +567,42 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         (size_t) D * (size_t) m2 * (size_t) D,
         (size_t) n_out * (size_t) n_out,
     });
+    const int half = hd / 2;
+
+    // Decide GPU vs CPU up front from free VRAM (including the final adapter outputs d_mid/d_out)
+    // so tight-VRAM cards fall back cleanly before touching GPU allocations.
+    {
+        const size_t f32_elems =
+            (size_t) 3u * (size_t) height * (size_t) width +
+            (size_t) N * (size_t) patch_in +
+            (size_t) 6u * (size_t) N * (size_t) D +
+            (size_t) 2u * (size_t) ffn_chunk * (size_t) F +
+            (size_t) 2u * (size_t) N * (size_t) half +
+            (size_t) D + (size_t) n_out +
+            (size_t) 2u * (size_t) N_m * (size_t) n_out;
+        const size_t need_bytes = f32_elems * sizeof(float) + max_w_elems * sizeof(uint16_t);
+        const size_t headroom   = (size_t) 32u << 20;
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
+        if (me == cudaSuccess && total_b > 0 && free_b < need_bytes + headroom) {
+            (void) cudaGetLastError();
+            err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +
+                  std::to_string((need_bytes + headroom + ((size_t) 1u << 20) - 1u) >> 20) + " MiB)";
+            return false;
+        }
+        if (me != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    }
+
+    VisGpuArena arena(gpu_device);
+    ce = cudaStreamCreateWithFlags(&arena.stream, cudaStreamNonBlocking);
+    if (ce != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("cudaStreamCreate: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    cudaStream_t st = arena.stream;
 
     float *    d_chw       = nullptr;
     float *    d_patches   = nullptr;
@@ -569,9 +618,10 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     float *    d_sin       = nullptr;
     float *    d_norm_w    = nullptr;
     float *    d_bias_w    = nullptr;
+    float *    d_mid       = nullptr;
+    float *    d_out       = nullptr;
     uint16_t * d_w_buf     = nullptr;
 
-    const int half = hd / 2;
     if (!arena.alloc(d_chw, (size_t) 3u * (size_t) height * (size_t) width, err) ||
         !arena.alloc(d_patches, (size_t) N * (size_t) patch_in, err) ||
         !arena.alloc(d_x, (size_t) N * (size_t) D, err) ||
@@ -586,11 +636,14 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         !arena.alloc(d_sin, (size_t) N * (size_t) half, err) ||
         !arena.alloc(d_norm_w, (size_t) D, err) ||
         !arena.alloc(d_bias_w, (size_t) n_out, err) ||
+        !arena.alloc(d_mid, (size_t) N_m * (size_t) n_out, err) ||
+        !arena.alloc(d_out, (size_t) N_m * (size_t) n_out, err) ||
         !arena.alloc(d_w_buf, max_w_elems, err)) {
         return false;
     }
 
     // Upload CHW image and precompute 2D RoPE cos/sin on host (double precision -> float, zero FP64 on GPU)
+    arena.launched = true;
     ce = cudaMemcpyAsync(d_chw, chw, (size_t) 3u * (size_t) height * (size_t) width * sizeof(float),
                          cudaMemcpyHostToDevice, st);
     if (ce != cudaSuccess) { err = std::string("cudaMemcpyAsync(chw): ") + cudaGetErrorString(ce); return false; }
@@ -648,6 +701,7 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     // 2. 30 Transformer blocks (streaming weights one tensor at a time)
     const float attn_scale = 1.0f / std::sqrt((float) hd);
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        if (check_cancel()) { return false; }
         const mmproj_layer & l = w.layers[il];
 
         if (!upload_vec_f32(*l.attn_norm, d_norm_w, st, err)) { return false; }
@@ -695,7 +749,11 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         vis_add_kernel<<<vis_grid_for(N * D, 256), 256, 0, st>>>(d_x, d_attn_out, N * D);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) { err = std::string("vis_ffn: ") + cudaGetErrorString(ce); return false; }
+        if (hooks && hooks->progress) {
+            hooks->progress((int32_t) (il + 1u), (int32_t) hp.n_layer, "GPU");
+        }
     }
+    if (check_cancel()) { return false; }
 
     // 3. Pre-MM-projector RMSNorm
     if (w.pre_proj_norm) {
@@ -715,13 +773,7 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         d_adapter_in = d_h;
     }
 
-    // 5. Vision-language adapter: w_in -> GELU -> w_out
-    float * d_mid = nullptr;
-    float * d_out = nullptr;
-    if (!arena.alloc(d_mid, (size_t) N_m * (size_t) n_out, err) ||
-        !arena.alloc(d_out, (size_t) N_m * (size_t) n_out, err)) {
-        return false;
-    }
+    // 5. Vision-language adapter: w_in -> GELU -> w_out (d_mid/d_out already allocated up front)
     if (!do_gemm(*w.adapter_w_in, d_adapter_in, D, d_mid, n_out, n_out, D, N_m)) { return false; }
     const float * b_in_ptr = nullptr;
     if (w.adapter_b_in) {

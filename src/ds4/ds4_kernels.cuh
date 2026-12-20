@@ -7,12 +7,14 @@
 // known on the host and passed by value.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
 
 #include "maya/kernels/sampler.hpp"
 #include "ds4_logprobs.hpp"
+#include "ds4_topk_policy.hpp"
 
 #include <vector>
 
@@ -53,6 +55,7 @@ struct Finish {
     float eps = 1e-20f;
     int rd = 0, pos = 0, inverse = 0, vpp = 1, pos_step = 1;
     const float* freqs = nullptr;   // rd / 2 values
+    const int* pos_ptr = nullptr;   // optional device scalar overriding pos (for static CUDA-graph replay)
     int quant = 0;
     int pad0_ = 0;   // (the holes before the pointers as members: the graphs audit reads the bytes whole - #1728)
     uint16_t* dst = nullptr;
@@ -67,7 +70,7 @@ struct Finish {
     int8_t* q8 = nullptr;
     float* q8d = nullptr;
 };
-static_assert(sizeof(Finish) == 104, "Finish must have no implicit padding bytes (MAYA_DS4_GRAPHS' audit, #1728)");
+static_assert(sizeof(Finish) == 112, "Finish must have no implicit padding bytes (MAYA_DS4_GRAPHS' audit, #1728)");
 /// a packed FP4 row's bytes (Finish::pdst): len / 2 of codes, a scale byte a group (quant 2: 16 values, quant 3: 32)
 constexpr size_t fp4_row_bytes(int len, int quant) { return (size_t) len / 2 + (size_t) len / (quant == 2 ? 16 : 32); }
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s);
@@ -86,15 +89,26 @@ void hc_split(const float* mixes, const float* scale, const float* base, int hc,
 void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, unsigned* cnt,
                   const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre, float* post,
                   float* comb, cudaStream_t s);
-/// x[t][e] = sum_s mix[t][s] h[t][s][e], then x = rmsnorm(x) * w (w null: no norm).
-void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
+/// Half-precision BF16 fn variants (DS4_HC_BF16): halves hc_fn DRAM traffic and VRAM while accumulating in F32.
+void hc_mix_bf16(const float* h, const uint16_t* fn16, int hcdim, int n_mix, int T, float eps, float* mixes,
                  cudaStream_t s);
+void hc_mix_split_bf16(const float* h, const uint16_t* fn16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                       unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
+                       float* pre, float* post, float* comb, cudaStream_t s);
+/// x[t][e] = sum_s mix[t][s] h[t][s][e], then x = rmsnorm(x) * w (w null: no norm); x16 set: also writes FP16 x.
+void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
+                 cudaStream_t s, uint16_t* x16 = nullptr);
 /// out[t][k][e] = post[t][k] y[t][e] + sum_j comb[t][j][k] res[t][j][e]  (out must not alias res).
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
              float* out, cudaStream_t s);
 /// hc_post with out = res (h), the same arithmetic: a chunk keeps one copy of its streams.
+/// h_inv set (with eps): also computes rsqrt(mean(h_row^2) + eps) per token for hc_mix_scale_inv.
+/// next_x set (with next_pre, hc == 4, dim <= 8192): also fuses next sublayer's hc_pre_norm (+ FP16 next_x16)
+/// directly from the updated h values in registers, eliminating a full 671 MB DRAM read pass over h.
 void hc_post_inplace(const float* y, float* h, const float* post, const float* comb, int dim, int hc, int T,
-                     cudaStream_t s);
+                     cudaStream_t s, float* h_inv = nullptr, float eps = 0.0f,
+                     const float* next_pre = nullptr, const float* next_w = nullptr,
+                     float* next_x = nullptr, uint16_t* next_x16 = nullptr);
 /// (DS4_HC_FUSE) a decoded token's hc_split and hc_pre_norm (T 1, hc 4) in one launch - they share nothing, the norm
 /// reading the lagged mix (the split before this one's) - each block its old kernel's code: the split of mixes into
 /// pre / post / comb (pre_copy set: the 8 pre slots there too, the values for k < hc and pre's own bits for the rest,
@@ -122,6 +136,7 @@ void hc_split_pre_norm(const HcFuse& a, cudaStream_t s, int T = 1);
 /// block as it is - the same bits.  f.mixes the mixes' rows (32 apart), f.h = h; hc 4, n_mix <= 32, dim <= 8192.
 struct HcMsn {
     const float* fn = nullptr;
+    const uint16_t* fn16 = nullptr;
     int n_mix = 0;
     float mix_eps = 0.0f;
     unsigned* cnt = nullptr;
@@ -136,6 +151,11 @@ void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float*
 /// (DS4_HC_MIX_FUSED) fused chunk hc_mix + rms scale in one read of h (hcdim % 256 == 0, 1 <= n_mix <= 32).
 bool hc_mix_scale_chunk(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
                         cudaStream_t s);
+/// Scale mixes[t][0..n_mix-1] by precomputed h_inv[t] (from hc_post_inplace).
+void hc_mix_scale_inv(const float* h_inv, int n_mix, int T, float* mixes, cudaStream_t s);
+/// Convert n BF16 or IEEE F16 values to F32 (used for BF16/F16 router weight matrix before cublasSgemm).
+void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
+void f16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 
 /// y[t][r] = alpha * sum_k W[r][k] x[t][k], W F16 bits [n][k] (the indexer's weights_proj).
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s);
@@ -149,12 +169,13 @@ unsigned long long widen_bad_take();
 #endif
 void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, int T, float alpha, float* y, size_t ldy,
                    cudaStream_t s);
-/// The router's weights on the device: F32 (f), or the pack's BF16 rows as they are (h; half the bytes to read, each
-/// value widened to F32 exactly in the kernels - the same sums, so the same bits as an F32 copy of them).  One is set.
+/// The router's weights on the device: F32 (f), or the pack's BF16 (h) / IEEE F16 (f16) rows as they are (half the
+/// bytes to read, each value widened to F32 exactly in the kernels - the same sums, so the same bits as an F32 copy).
 struct GateW {
     const float* f = nullptr;
     const uint16_t* h = nullptr;
-    bool operator==(std::nullptr_t) const { return f == nullptr && h == nullptr; }
+    const uint16_t* f16 = nullptr;
+    bool operator==(std::nullptr_t) const { return f == nullptr && h == nullptr && f16 == nullptr; }
     bool operator!=(std::nullptr_t) const { return !(*this == nullptr); }
 };
 /// y[t ldy + r] = sum_k W[r][k] x[t][k] in F32 (W [n][k], k % 128 == 0): the router's logits, as DeepSeek's
@@ -216,11 +237,24 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 ///          gen 2: n = nn, k = cb             (index_score over the candidates)
 ///          gen 3: n = cb * blk, k = min(kcap, nn)   (the top-k of the candidates' scores)
 ///          gen 4: n = ceil(nn / blk), k = kcap      (the candidate blocks' top-k)
+/// Tree-verify compressed-KV pair descriptors (R == 2): each group g < ng pools (src0[g], src1[g]), where
+/// src0[g] < 0 reads committed kv_state[0]/score_state[0] and >= 0 reads kv[src0[g]]/score[src0[g]].
+struct TreePairs {
+    int src0[kWin] = {};
+    int src1[kWin] = {};
+    int ng = 0;
+};
+void compress_tree_r2(const float* kv, const float* score, const float* kv_state, const float* score_state,
+                      const TreePairs& tp, int d, const float* w, float eps, float* latent, cudaStream_t s);
+
 struct Rows {
     int n[kWin];
     int k[kWin];
     int gen = 0, R = 1, kcap = 0, ccap = 0, blk = 1;
     long long p0 = 0;
+    // Tree speculative verification key remap: for logical key p >= tree_g0, physical key is tree_g0 + tree_map[t][p - tree_g0].
+    int tree_on = 0, tree_g0 = 0;
+    int8_t tree_map[kWin][kWin] = {};
 };
 
 /// The indexer's scores, row t: out[t][i] = sum_h relu(q[t][h] . k[p]) w[t][h] for i < n (the widest query's), p = i, or
@@ -292,6 +326,9 @@ struct AttnRows {
     // position lo or later (0: the whole window - a truncated prompt's consumer layers see only its tail)
     int gen = 0, t0 = 0, win = 0, R = 0, kcap = 0;
     long long p0 = 0, lo = 0;
+    // Tree speculative verification window remap: for window index widx >= win, row is win + anc[t][widx - win].
+    int tree = 0;
+    int8_t anc[kWin][kWin] = {};
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
@@ -380,6 +417,19 @@ struct CompBatch {
     int n = 0;
 };
 void comp_restore_batch(const CompBatch& b, int64_t p0, int keep, int d, cudaStream_t s);
+/// Tree-verify winning path indices (length keep <= kWin).
+struct TreePath {
+    int p[kWin] = {};
+    int n = 0;
+};
+/// Packs ext[win .. win + T - 1] (BF16) into bak[0 .. T - 1] (kKvFp8) without touching the ring.
+void ext_to_bak(const uint16_t* ext, uint8_t* bak, int win, int T, int d, cudaStream_t s);
+/// Commits winning tree path rows bak[path.p[t]] -> ring[(p0 + t) % n] for t < path.n across up to kMaxRingBatch layers.
+void ring_commit_tree_batch(const RingBatch& b, int64_t p0, int n, const TreePath& path, int d, cudaStream_t s);
+/// Advances untouched compressor state (kv_state, score_state) with winning path rows kv[path.p[t]], score[path.p[t]].
+void comp_commit_tree_batch(const CompBatch& b, int64_t p0, const TreePath& path, int d, cudaStream_t s);
+/// In-place ascending compaction of winning tree ckv/ik rows: base[(g0 + j) * rb] = base[(g0 + gmap.p[j]) * rb].
+void compact_kv_rows(uint8_t* base, size_t rb, int64_t g0, const TreePath& gmap, cudaStream_t s);
 
 /// Engram.  rows: n FP8 E4M3 rows of hd values, scales n x (hd / 32) E8M0 -> out F32 [n * hd].  fmt 1 / 2 / 3: the rows are
 /// ggml Q6_K superblocks (210 bytes a 256 values), IQ4_NL blocks (18 a 32) or Q5_K superblocks (176 a 256) instead,
@@ -389,9 +439,15 @@ void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, f
 /// T tokens -> out F32 [T * cols][hd].
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s,
                         int fmt = 0);
+/// Same as engram_dequant_tok, rounding directly to FP16 (__float2half_rn) for column-outer GEMM reuse.
+void engram_dequant_tok_f16(const uint8_t* src, size_t per, int cols, int T, int hd, uint16_t* out, cudaStream_t s,
+                            int fmt = 0);
 /// h[t][k] += gate[t][k] * value[t] with the gate from the normalized dot of h[t][k] * w[k] * key[t][k]
 /// (kv[t] = [key hc x dim | value dim]).
 void engram_gate(float* h, const float* kv, const float* w, int hc, int dim, int T, float eps, cudaStream_t s);
+/// Single-stream version of engram_gate for stream k, taking key[T][dim] and val[T][dim] separately (bit-exact).
+void engram_gate_stream(float* h, const float* key, const float* val, const float* w, int hc, int k, int dim, int T,
+                        float eps, cudaStream_t s);
 
 /// out[r] = x[src[r]] for r < n (rows of cols floats).
 struct Gather {
@@ -484,6 +540,10 @@ struct RoutePair {
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
+/// Waits until *seq_ptr == seq, then computes out[r] = ((out[r] + (*cpu_flag ? cpu_part[r] : 0)) + sh_out[r])
+/// bit-for-bit identically to moe_down_kernel so moe_down can overlap with the CPU lane on T == 1.
+void wait_seq_add(const unsigned* seq_ptr, unsigned seq, const float* cpu_part, const int* cpu_flag,
+                  const float* sh_out, float* out, int dim, cudaStream_t s);
 /// (DS4_ATTN_PF) wait_seq with a read ahead beside it: block 0 waits for *seq_ptr == seq as wait_seq_kernel does, then
 /// writes tok to *stop (device memory; tok: a launch's own, the device's count of them - a seq can come again on another
 /// slot); blocks 1.. meanwhile read pf's ranges in order (all of them on range 0, then range 1, ...), 8 uint4 a thread
@@ -513,7 +573,7 @@ void signal_seq(unsigned* flag, unsigned seq, cudaStream_t s);
 /// slot vs[expert] (n_vs of them: the VRAM slots, then the experts streamed in), each slot's rows in token order:
 /// bounds[n_vs + 1], row_tok[r], pos[t][i] (the pick's sorted row, rows kPicks apart).
 void moe_sort(const int* idx, int T, int k, const int* vs, int n_vs, int* bounds, int* row_tok, int* pos,
-              cudaStream_t s);
+              cudaStream_t s, const float* rw = nullptr, float* row_w = nullptr);
 /// acc[t] += w[t][i] * y[pos[t][i] - r0] for each pick of t (in pick order) whose sorted row is in [r0, r1).
 /// (DS4_LANE_PARITY) moe_combine's sum exact and order-free: acc64 (2^-32 units) += round(w y 2^32) for each pick;
 /// moe_x_finish: acc[i] += acc64[i] 2^-32 (one F32 rounding) after the layer's last set
@@ -537,13 +597,30 @@ void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* 
 /// E row (E host-mapped) into erow.
 void markov_share(float* logits, const uint16_t* H, const uint16_t* erow, int vn, int R, cudaStream_t s);
 void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s);
+void argmax_share_rows(const float* rows, int n_rows, size_t ld, int vn, int v0, unsigned* slots, int slot_stride,
+                       unsigned seq, cudaStream_t s);
 void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow, int R,
                  cudaStream_t s);
 /// (DS4_MARKOV_Q8) markov_add / markov_share with the head as Q8_0 blocks (Hq: rows of R / 32 blocks of 34 bytes,
 /// an F16 scale and 32 int8 - ds4_markov_q8.hpp's; R % 32 == 0): half the bytes, the sums off by the quantisation.  A
 /// share's rows give markov_add_q8's bits for them.
+static constexpr int kMkArgMaxBlocks = 512;
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s);
 void markov_share_q8(float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int R, cudaStream_t s);
+void markov_share_q8_argmax(const float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int v0, int R,
+                            float* part_v, int* part_i, unsigned* cnt, unsigned* slot, unsigned seq, cudaStream_t s);
+void markov_share_argmax(const float* logits, const uint16_t* H, const uint16_t* erow, int vn, int v0, int R,
+                         float* part_v, int* part_i, unsigned* cnt, unsigned* slot, unsigned seq, cudaStream_t s);
+/// Clean-room top-3 fused markov_share + top-3 reduction (slot stride 8 unsigned: {v1,i1,v2,i2,v3,i3,seq,0}).
+/// part_v / part_i must hold 3 * kMkArgMaxBlocks elements; logits is read-only.
+void markov_share_q8_top3(const float* logits, const uint8_t* Hq, const uint16_t* erow, int vn, int v0, int R,
+                          float* part_v, int* part_i, unsigned* cnt, unsigned* slot, unsigned seq, cudaStream_t s);
+void markov_share_top3(const float* logits, const uint16_t* H, const uint16_t* erow, int vn, int v0, int R,
+                       float* part_v, int* part_i, unsigned* cnt, unsigned* slot, unsigned seq, cudaStream_t s);
+/// Merges nm members' top-3 slots (stride 8) -> optional *tok1 = i1, optional out_tok[0..2], optional out_val[0..2],
+/// and copies E[out_tok[pick_rank]] -> erow.
+void markov_pick_top3(const unsigned* slots, int nm, unsigned seq, int* tok1, int* out_tok, float* out_val,
+                      const uint16_t* E, uint16_t* erow, int R, int pick_rank, cudaStream_t s);
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);
@@ -573,6 +650,11 @@ void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s)
 /// set_flag: *flag = v after a system fence (a reader's acknowledgement).
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
+/// SM-free stream-wait / stream-write / H2D-DMA equivalents (CUDA 12.5+ cuStreamWaitValue32 / cuStreamWriteValue32);
+/// fall back cleanly to wait_flags / set_flag / xfer_get where driver stream memory ops are unavailable or DS4_DMA_SYNC=0.
+void wait_flags_dma(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);
+void set_flag_dma(unsigned* flag, unsigned v, cudaStream_t s);
+void xfer_get_dma(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s);
 /// A tensor-parallel group's all-reduce: host-mapped rows data[member][slot] (stride floats), flags[member][slot]
 /// (32 apart).  x (n floats, n % 4 == 0: this member's partial) -> the sum of the nm members' partials in member order,
 /// the same bits on every member; seq counts the group's all-reduces (the same on each member), slot = seq % slots.
@@ -589,12 +671,29 @@ struct ArGroup {
     // (2: FP16 on the wire)
     unsigned* pflags = nullptr;
     int ar2 = 0;
+    // small-buffer 1-shot all-gather cutoff (floats): 20480 cross-NUMA, 10240 same-NUMA
+    int ag_max_n = 20480;
 };
 constexpr int kArBlocks = 64;
 constexpr int kAr2Blocks = 64;
 constexpr int kAr2Piece = 8192;   // (float4s a piece: 128 KB of F32 rows, 64 KB on an FP16 wire)
 /// *pairs[2i] = pairs[2i + 1] for i < n (pairs: host-mapped or device memory): table entries set in one launch
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s);
+/// Single-launch gather of peer head-group logit shares from host-mapped staging directly into d.logits [rows][V].
+struct LogitsGather {
+    static constexpr int kMax = 15;
+    int n = 0;
+    int rows = 0;
+    int V = 0;
+    const float* src[kMax] = {};
+    int m0[kMax] = {};
+    int mn[kMax] = {};
+    const unsigned* flags = nullptr;
+    int flag_stride = 32;
+    unsigned seq = 0;
+    float* dst = nullptr;
+};
+void logits_gather(const LogitsGather& g, cudaStream_t s);
 /// A group of two with pflags (DS4_AR2): ar2_kernel, the put and the sums in one pipelined launch
 /// (DS4_AR_POST) hc_post's arguments for allreduce_post: out[t][k][e] = post[t][k] y[t][e] + sum_j comb[t][j][k] res[t][j][e]
 struct HcPost {
@@ -667,7 +766,7 @@ PeerCalibration calibrate_peer(const int ids[2], const ArGroup& host, const ArGr
 constexpr int kArPieces = 4;
 struct ArAux {
     cudaStream_t s2 = nullptr;
-    cudaEvent_t ev[1 + kArPieces] = {};
+    cudaEvent_t ev[2 * kArPieces] = {};
 };
 void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void* scratch, cudaStream_t s,
                    const ArAux* aux = nullptr);
@@ -675,7 +774,24 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
 /// kArPieces pieces, the group's HostReducer sums each piece once every member's is in (ar_host_sum: ar_rs16_kernel's
 /// arithmetic), each member reads the sums back with the SMs - a member's H2D the row once, where the reduce-scatter
 /// read it nearly twice.  The group's lead submits each all-reduce (seq, n) to the reducer as it enqueues it.
+/// Optional host-computed expert accumulation folded directly into HostReducer's FP32 sum before FP16 rounding
+/// (zero extra H2D traffic).  Untouched tokens have row_map[t] < 0 and skip acc reads completely.
+struct CpuAdd {
+    const float* acc = nullptr;                          // [n_touched][dim] FP32
+    const int* row_map = nullptr;                        // [T]: token -> index in acc, or -1
+    int dim = 0;                                         // elements per token row (D)
+    const std::atomic<uint64_t>* ready_seq = nullptr;    // waited until >= wait_seq before summing
+    const std::atomic<uint64_t>* failed_seq = nullptr;   // >= wait_seq means CPU job failed (do not sum partial)
+    const std::atomic<bool>* abort_flag = nullptr;       // set on real failure to abort CPU wait early
+    std::atomic<uint64_t>* done_seq = nullptr;           // published as wait_seq after job finishes or aborts
+    uint64_t wait_seq = 0;
+};
 void ar_host_sum(const uint16_t* const* rows, int nm, uint16_t* out, size_t i0, size_t i1);
+void ar_host_sum_add(const uint16_t* const* rows, int nm, uint16_t* out, size_t i0, size_t i1,
+                     const float* acc, const int* row_map, int dim);
+/// Fast runtime-dispatched FP16->FP32 conversion and weighted F32 accumulation (host C++ helpers for CPU prefill).
+void host_f16_to_f32(const uint16_t* src, float* dst, int n);
+void host_f32_weighted_acc(float* dst, const float* src, float w, int n, bool zero_first);
 /// pieces an all-reduce is cut in (DS4_AR_HOST_PIECES, 4; at most kArBlocks)
 int ar_host_pieces();
 class HostReducer {
@@ -685,7 +801,13 @@ public:
     HostReducer(const ArGroup& a, const std::vector<int>& devs, size_t max_n, int threads);
     ~HostReducer();
     bool ok() const;
-    void submit(unsigned seq, int n);
+    bool register_wait(unsigned seq);
+    void submit(unsigned seq, int n, const CpuAdd* add = nullptr, int row_elems = 0);
+    void abort_run();
+    void wake_aborted();
+    void reset_run();
+    void drain();
+    bool failed() const;
     uint16_t* row(int m, int slot) const;   // member m's FP16 partials, slot `slot` (host-mapped)
     uint16_t* sum(int slot) const;
     HostReducer(const HostReducer&) = delete;
@@ -694,7 +816,22 @@ private:
     struct Impl;
     Impl* p_;
 };
+/// Optional fused epilogue for allreduce_host (hc == 4, dim <= 8192): applies hc_post_inplace4 (+ h_inv + optional
+/// next_hc_pre_norm / next_x16) per piece directly from the reduced FP16 values, skipping the FP32 c.acc write/read.
+struct ArHcFused {
+    float* h = nullptr;
+    const float* post = nullptr;
+    const float* comb = nullptr;
+    float* h_inv = nullptr;
+    float eps = 0.0f;
+    const float* next_pre = nullptr;
+    const float* next_w = nullptr;
+    float* next_x = nullptr;
+    uint16_t* next_x16 = nullptr;
+    int dim = 0;
+};
 void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, int mi, unsigned seq, void* scratch,
-                    cudaStream_t s, const ArAux& aux);
+                    cudaStream_t s, const ArAux& aux, const ArHcFused* hc = nullptr, bool* hc_done = nullptr,
+                    cudaStream_t d2h_src_s = nullptr, int ev_slot = 0, bool input_is_f16 = false);
 
 }  // namespace maya::ds4

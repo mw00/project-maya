@@ -31,10 +31,13 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 # EXL3-sc_4.10bpw (maya.MODELS_BY_HAND).  /api/pull still accepts DS4_MANUAL when asked for by exact id.
 DS4_1214_UD_ORDER = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
                      "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
-DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"),
-             # (unsloth's listed GGUFs of DeepSeek-V4.1-Flash-1214, smallest first: maya.DS4_1214_UD_LISTED)
-             *((k, "unsloth") for k in DS4_1214_UD_ORDER if k not in Q.DS4_1214_RETIRED))
-DS4_MANUAL = (("gguf-q8", "unsloth"), ("gguf-q4", "unsloth"),
+DS4_OTHER = (("exl3-2.25", "turboderp"),
+             # (unsloth's listed GGUFs and LibertAIDAI's EXL3 quants of DeepSeek-V4.1-Flash-1214, smallest first:
+             #  maya.DS4_1214_UD_LISTED, maya.DS4_1214_EXL3)
+             *((k, "unsloth") for k in DS4_1214_UD_ORDER if k not in Q.DS4_1214_RETIRED),
+             ("1214-exl3", "LibertAIDAI"), ("1214-exl3-3.5", "LibertAIDAI"))
+DS4_MANUAL = (("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"),
+              ("gguf-q8", "unsloth"), ("gguf-q4", "unsloth"),
               ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"),
               ("gguf-q2_k_xl", "unsloth"), ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"),
               ("gguf-q3_k_xl", "unsloth"),
