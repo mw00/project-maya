@@ -20411,6 +20411,9 @@ class cuda_backend final : public backend {
             }
         }
         tpmx_late_part_ = tp_mixed_ && env_flag("MAYA_NC_MOE_LATE_PART") == 1;
+#if !defined(MAYA_USE_SYCL)
+        tpx_want_ = tp_mixed_ && env_flag("MAYA_NC_TP_EXP_OVERLAP") == 1;   // (the workspaces size for it below)
+#endif
         if (tpmx_late_part_) {
             std::fprintf(stderr, "nemochonk: MAYA_NC_MOE_LATE_PART: a decode MoE block's card partials are all-reduced "
                                  "before the helper's answer is in; every card adds that answer after the all-reduce\n");
@@ -25071,7 +25074,12 @@ class cuda_backend final : public backend {
                 : 0ull;
             const uint64_t nowmma_extra_b = 0ull;
 #endif
-            return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20) +
+            // MAYA_NC_TP_EXP_OVERLAP: a lead card's expert buffers outside the phase arena (the workspaces below)
+            const size_t ovl_fl = (tpx_want_ && tp_m && mixed_helper_)
+                ? align64((size_t) bm * buf_sz) + align64((size_t) bm * L_) + align64(exp_up_fl) +
+                  align64((size_t) bm * std::max<uint32_t>(1, k_))
+                : 0u;
+            return (uint64_t) (ded_fl + attn_fl + log_fl + ovl_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20) +
                    (d.dense_exl3_n > 0 ? dense_exl3_ws_bytes() : 0ull) +
                    ((d.has_wmma && dev_runs_split(di_idx)) ? split_ws_bytes(bm) : 0ull);
         };
@@ -25594,6 +25602,17 @@ class cuda_backend final : public backend {
                 w.latent      = w.take((size_t) batch_max_ * L_);
                 w.router_wts  = w.take((size_t) batch_max_ * std::max<uint32_t>(1, k_));
                 w.router_ids  = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
+                if (tpx_want_ && tp_m) {
+                    // MAYA_NC_TP_EXP_OVERLAP: the routed experts of a block run beside its mixer (tpmx_experts_early),
+                    // so what they write - the down slots (buf_a), the up rows (exp_up), the pair lists and the
+                    // partial sum (routed) - may not share the arena with the mixers' scratch (qkv, conv, gate, the
+                    // indexer's and the attention's rows, which buf_a / routed / exp_up overlay above).  The shared
+                    // expert's middle rows (buf_a) and the routed norm follow the join, as before
+                    w.buf_a            = w.take((size_t) batch_max_ * buf_sz);
+                    w.routed           = w.take((size_t) batch_max_ * L_);
+                    w.exp_up           = w.take(exp_up_fl);
+                    w.moe_sorted_pairs = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
+                }
             } else if (cpu_moe_) {
                 // Keep latent/router_wts/router_ids/moe_sorted_pairs persistent across Mixer so prefill_early
                 // overlaps D2H and H2D metadata/staging copies on copy_h2d_stream without aliasing Mixer scratch.
@@ -28854,6 +28873,7 @@ class cuda_backend final : public backend {
     // the FFN read; the card's stream waits for them before the shared expert (tpmx_experts).  tpx_early_: the cards
     // whose experts of the block in flight went out early (bit di)
     bool     tpx_ovl_ = false;
+    bool     tpx_want_ = false;   // (asked for, with MAYA_NC_TP_MIXED=1: a lead card's expert buffers leave the arena)
     uint32_t tpx_early_ = 0;
     uint64_t tpx_blocks_ = 0, tpx_plain_ = 0;   // (blocks that went early / MoE blocks that did not: timed, not EXL3)
     // MAYA_NC_LAUNCH_FIRST=1 (with MAYA_NC_PROMPT_SUBBATCH): between two sub-batches of a block the host waits for
@@ -29731,7 +29751,7 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_SYCL)
         std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP=1 ignored: not on SYCL\n");
 #else
-        if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || tp_n_ < 1 || tp_n_ > 32) {
+        if (!tpx_want_ || !tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || tp_n_ < 1 || tp_n_ > 32) {
             std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP=1 ignored: no tensor-parallel leads + helper "
                                  "layout\n");
             return;
