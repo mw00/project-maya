@@ -30298,9 +30298,109 @@ class cuda_backend final : public backend {
     // ---- kernels (current device must be the workspace's device)
     static int grid_for(int n, int block) { return (n + block - 1) / block; }
 
+    // ---- dense EXL3 matrices (nc_exl3.h; pack_exl3.py --dense exl3, MAYA_NC_DENSE_EXL3): d is the matrix's blob
+    // A decode step: at most 8 rows of each of up to 6 matrices (xs[i] -> ys[i]), the matrices of one K in one launch
+    // (a GDP mixer's projections of the same input).  A matrix of few 128-output blocks has its inputs split until it
+    // launches about MAYA_NC_DENSE_EXL3_SPLIT (default 2; 0: never) blocks a compute unit - sized for 8 rows, so
+    // a row's sums are added in the same order at every count of rows.
+    void launch_dense_exl3(Workspace * ws, const DevMat * const * mats, const float * const * xs, const int * x_strides,
+                           float * const * ys, const int * y_strides, const bool * relu2, int n, int T,
+                           cudaStream_t st) {
+#if NC_HAS_EXL3_GPU
+        if (n <= 0 || T <= 0) { return; }
+        if (n > 6 || T > 8) { throw error("cuda backend: a dense EXL3 launch takes 6 matrices of 8 rows at most"); }
+        static const int split = [] {
+            const char * v = std::getenv("MAYA_NC_DENSE_EXL3_SPLIT");
+            return (v && *v) ? std::max(0, std::min(std::atoi(v), 64)) : 2;
+        }();
+        int    want = (ws != nullptr && ws->exl3_part != nullptr) ? split * std::max(1, ws->n_sm) : 0;
+        size_t need = 0;
+        exl3_dense_job jobs[6];
+        for (int i = 0; i < n; ++i) {
+            const DevMat & w = *mats[i];
+            exl3_dense_job & q = jobs[i];
+            q.type = w.type;
+            q.blob = w.d;
+            q.n_in = (int) w.n_in;
+            q.n_out = (int) w.n_out;
+            q.x = xs[i];
+            q.x_stride = x_strides[i];
+            q.y = ys[i];
+            q.y_stride = y_strides[i];
+            q.row_perm = w.row_perm;
+            q.relu2 = relu2[i];
+            const int ob = q.n_out / 128;
+            if (want > ob) {
+                const int ns = std::min(q.n_in / 128, (want + ob - 1) / ob);
+                if (ns >= 2) { need += (size_t) 8 * (size_t) ns * (size_t) q.n_out; }
+            }
+        }
+        if (want > 0 && need > ws->exl3_part_cap) { want = 0; }
+        exl3_gpu_launch_dense(jobs, n, T, want, want > 0 ? ws->exl3_part : nullptr, want > 0 ? ws->exl3_part_cap : 0,
+                              st);
+        NCCK(cudaGetLastError());
+#else
+        (void) ws; (void) mats; (void) xs; (void) x_strides; (void) ys; (void) y_strides; (void) relu2; (void) n;
+        (void) T; (void) st;
+        throw error("cuda backend: dense EXL3 matrices are not part of this build");
+#endif
+    }
+    void launch_dense_exl3(Workspace * ws, const DevMat & w, const float * x, int x_stride, float * y, int y_stride,
+                           int T, cudaStream_t st, bool relu2) {
+        const DevMat * mp = &w;
+        launch_dense_exl3(ws, &mp, &x, &x_stride, &y, &y_stride, &relu2, 1, T, st);
+    }
+    // A prompt batch: the weight decoded once into the workspace's BF16 rows (exl3_gpu_launch_dense_rows) and the
+    // batch multiplied by launch_gemm's BF16 kernels - a matrix larger than the scratch in strips of its outputs.
+    // Batches of fewer than MAYA_NC_DENSE_EXL3_ROWS_MIN rows (default 9: none), and a workspace without the scratch,
+    // take the decode kernels 8 rows at a time instead.
+    void launch_dense_exl3_rows(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y,
+                                int y_stride, int T, bool reuse_q, cudaStream_t st, bool relu2) {
+#if NC_HAS_EXL3_GPU
+        static const int rows_min = [] {
+            const char * v = std::getenv("MAYA_NC_DENSE_EXL3_ROWS_MIN");
+            return (v && *v) ? std::max(9, std::atoi(v)) : 9;
+        }();
+        const int    n_in = (int) w.n_in, n_ob = (int) (w.n_out / 128);
+        const size_t fit = (ws.exl3_rows != nullptr) ? ws.exl3_rows_cap / ((size_t) 128 * (size_t) n_in) : 0u;
+        // (a matrix with a row permutation is decoded whole: its strips are not runs of rows)
+        if (T < rows_min || fit == 0 || (w.row_perm != nullptr && fit < (size_t) n_ob)) {
+            for (int t0 = 0; t0 < T; t0 += 8) {
+                launch_dense_exl3(&ws, w, x + (size_t) t0 * (size_t) x_stride, x_stride,
+                                  y + (size_t) t0 * (size_t) y_stride, y_stride, std::min(8, T - t0), st, relu2);
+            }
+            return;
+        }
+        const int strip = (int) std::min<size_t>(fit, (size_t) n_ob);
+        for (int ob = 0; ob < n_ob; ob += strip) {
+            const int nb = std::min(strip, n_ob - ob);
+            exl3_gpu_launch_dense_rows(w.type, w.d, n_in, (int) w.n_out, w.row_perm, ws.exl3_rows, st, ob, nb);
+            NCCK(cudaGetLastError());
+            DevMat r;
+            r.d = reinterpret_cast<uint8_t *>(ws.exl3_rows);
+            r.type = T_BF16;
+            r.n_in = n_in;
+            r.n_out = (int64_t) nb * 128;
+            r.rb = row_bytes(T_BF16, n_in);
+            r.expert_stride = r.rb * (uint64_t) r.n_out;
+            launch_gemm(ws, r, x, x_stride, y + (size_t) ob * 128u, y_stride, T, reuse_q || ob > 0, st, relu2);
+        }
+#else
+        (void) ws; (void) w; (void) x; (void) x_stride; (void) y; (void) y_stride; (void) T; (void) reuse_q; (void) st;
+        (void) relu2;
+        throw error("cuda backend: dense EXL3 matrices are not part of this build");
+#endif
+    }
+
     void launch_gemv(const DevMat & w, const float * x, float * y, int expert = -1, Workspace * ws = nullptr,
                      bool reuse_q = false, cudaStream_t st = 0, bool relu2 = false) {
         if (w.n_out <= 0 || w.n_in <= 0) { return; }
+        if (expert < 0 && nc_exl3_is(w.type)) {
+            // (no quantised copy of x is made: one a later matrix asks to reuse is not this x's)
+            if (ws != nullptr && !reuse_q) { ws->q8_x_src = nullptr; }
+            launch_dense_exl3(ws, w, x, (int) w.n_in, y, (int) w.n_out, 1, st, relu2);
+            return;
+        }
         const uint8_t * p = w.d + (expert >= 0 ? (uint64_t) expert * w.expert_stride : 0);
         const int       n_out = (int) w.n_out, n_in = (int) w.n_in;
         const int       blocks = grid_for(n_out, 8);
@@ -30495,6 +30595,12 @@ class cuda_backend final : public backend {
         }
         const int n_out = (int) w.n_out, n_in = (int) w.n_in;
         if (!reuse_q) { ws.q8_x_src = nullptr; }
+        if (nc_exl3_is(w.type)) {
+            // a dense EXL3 matrix: a decode step's rows from the blob, a prompt batch through its BF16 rows
+            if (T <= 8) { launch_dense_exl3(&ws, w, x, x_stride, y, y_stride, T, st, relu2); }
+            else { launch_dense_exl3_rows(ws, w, x, x_stride, y, y_stride, T, reuse_q, st, relu2); }
+            return;
+        }
         auto apply_relu2 = [&](float * dst, int rows) {
             if (!relu2) { return; }
             if (y_stride == n_out) {
@@ -31167,6 +31273,41 @@ class cuda_backend final : public backend {
                            const DevMat * const * mats, float * const * ys, const int * y_strides, int n_proj,
                            cudaStream_t st = 0) {
         if (T <= 0 || T > 8 || n_proj <= 1 || n_proj > 6 || (n_in % 32) != 0) { return false; }
+        // Dense EXL3 matrices among them (nc_exl3.h): those in a launch of their own (launch_dense_exl3), the others as
+        // before - fused when they are packed Q8_0, one by one when not
+        {
+            const DevMat * em[6];
+            const float *  ex[6];
+            float *        ey[6];
+            int            exs[6], eys[6];
+            const bool     er[6] = {false, false, false, false, false, false};
+            const DevMat * om[6];
+            float *        oy[6];
+            int            oys[6];
+            int            n_e = 0, n_o = 0;
+            for (int i = 0; i < n_proj; ++i) {
+                const DevMat & w = *mats[i];
+                if (nc_exl3_is(w.type)) {
+                    em[n_e] = &w; ex[n_e] = x; exs[n_e] = x_stride; ey[n_e] = ys[i]; eys[n_e] = y_strides[i];
+                    ++n_e;
+                } else {
+                    om[n_o] = &w; oy[n_o] = ys[i]; oys[n_o] = y_strides[i];
+                    ++n_o;
+                }
+            }
+            if (n_e > 0) {
+                for (int i = 0; i < n_proj; ++i) {
+                    if (mats[i]->n_in != n_in || mats[i]->n_out <= 0) { return false; }
+                }
+                launch_dense_exl3(&ws, em, ex, exs, ey, eys, er, n_e, T, st);
+                if (n_o < 2 || !launch_gemm_multi(ws, x, x_stride, n_in, T, om, oy, oys, n_o, st)) {
+                    for (int i = 0; i < n_o; ++i) {
+                        launch_gemm(ws, *om[i], x, x_stride, oy[i], oys[i], T, i > 0, st);
+                    }
+                }
+                return true;
+            }
+        }
         Q8MultiBatch mb{};
         mb.n_proj = n_proj;
         int cur_blk = 0;
@@ -31257,7 +31398,9 @@ class cuda_backend final : public backend {
     void launch_rmsnorm_bf16_gemm(Workspace & ws, const float * x, const float * nw, float * y_tmp,
                                   const DevMat & mat, float * out, int n_in, int n_out, int T, cudaStream_t st) {
 #if defined(MAYA_USE_HIP)
-        if (T > 8 && ws.has_wmma && (mat.type == T_BF16 || mat.type == T_Q8_0) && (n_in % 32) == 0 && ws.x16 != nullptr) {
+        // (a dense EXL3 matrix's prompt batch is a BF16 GEMM as well: launch_dense_exl3_rows)
+        if (T > 8 && ws.has_wmma && (mat.type == T_BF16 || mat.type == T_Q8_0 || nc_exl3_is(mat.type)) &&
+            (n_in % 32) == 0 && ws.x16 != nullptr) {
             rmsnorm_kernel<<<T, 256, 0, st>>>(x, nw, y_tmp, n_in, rms_eps_, reinterpret_cast<uint16_t *>(ws.x16));
             NCCK(cudaGetLastError());
             ws.x16_is_bf16  = true;
