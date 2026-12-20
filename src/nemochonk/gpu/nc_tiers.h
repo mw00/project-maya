@@ -1,7 +1,7 @@
 // Project Maya - nemochonk
 //
 // nc_tiers.h - Direct I/O file reader (O_DIRECT with automatic buffered fallback, or the page cache on request),
-// parallel SSD/RAM staging reads, a page-cache lookahead thread, and expert hot-order profile persistence for 3-tier MoE expert offloading (VRAM / pinned RAM / SSD).
+// parallel SSD/RAM staging reads, a page-cache lookahead thread, a ring prefetch thread, and expert hot-order profile persistence for 3-tier MoE expert offloading (VRAM / pinned RAM / SSD).
 #pragma once
 
 #include "nc_gguf.h"
@@ -802,6 +802,81 @@ class AheadReader {
     std::vector<Range>      q_;
     size_t                  head_ = 0;
     bool                    stop_ = false;
+    std::thread             th_;
+};
+
+// MAYA_NC_SSD_PREFETCH: one thread that runs ring reads (run_ssd_jobs) the main thread queued - a MoE block's NVMe
+// experts, into ring slots the main thread assigned and no pointer table names yet - while the cards and the helper
+// compute the blocks before it.  The main thread owns the ring's bookkeeping and the tables; this thread only copies
+// bytes.  wait() returns once everything posted so far is in the ring.  stop() finishes the batch it is in and drops
+// the rest (the owner calls it before the ring's memory goes).
+class RingReader {
+  public:
+    RingReader() = default;
+    RingReader(const RingReader &) = delete;
+    RingReader & operator=(const RingReader &) = delete;
+    ~RingReader() { stop(); }
+
+    void post(std::vector<SsdCopyJob> && jobs, bool drop_mmap, bool cached) {
+        if (jobs.empty()) { return; }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_) { return; }
+            if (!th_.joinable()) { th_ = std::thread([this]() { run(); }); }
+            drop_mmap_ = drop_mmap;
+            cached_    = cached;
+            for (SsdCopyJob & j : jobs) { q_.push_back(j); }
+        }
+        cv_.notify_one();
+    }
+    // true when it had to wait (something posted was still being read)
+    bool wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (q_.empty() && !busy_) { return false; }
+        done_cv_.wait(lk, [this]() { return (q_.empty() && !busy_) || stop_; });
+        return true;
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            q_.clear();
+        }
+        cv_.notify_one();
+        done_cv_.notify_all();
+        if (th_.joinable()) { th_.join(); }
+    }
+    // the bytes read (MAYA_NC_TIER_STATS)
+    static std::atomic<uint64_t> & read_bytes() { static std::atomic<uint64_t> v{0}; return v; }
+
+  private:
+    void run() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            cv_.wait(lk, [this]() { return stop_ || !q_.empty(); });
+            if (stop_) { return; }
+            std::vector<SsdCopyJob> batch;
+            batch.swap(q_);
+            const bool drop = drop_mmap_, cached = cached_;
+            busy_ = true;
+            lk.unlock();
+            uint64_t n = 0;
+            for (const SsdCopyJob & j : batch) { n += j.nbytes; }
+            run_ssd_jobs(batch, drop, cached);
+            read_bytes().fetch_add(n, std::memory_order_relaxed);
+            lk.lock();
+            busy_ = false;
+            if (q_.empty()) { done_cv_.notify_all(); }
+        }
+    }
+
+    std::mutex              mu_;
+    std::condition_variable cv_, done_cv_;
+    std::vector<SsdCopyJob> q_;
+    bool                    busy_ = false;
+    bool                    stop_ = false;
+    bool                    drop_mmap_ = true;
+    bool                    cached_ = false;
     std::thread             th_;
 };
 

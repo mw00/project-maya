@@ -26565,7 +26565,14 @@ class cuda_backend final : public backend {
                 desc += " + helper [experts whole: " + std::to_string(exp_vram_cnt) + " lead VRAM, " +
                         std::to_string(exp_helper_cnt) + " helper VRAM, " + std::to_string(exp_ram_cnt) + " RAM, " +
                         std::to_string(exp_ssd_cnt) + " SSD" +
-                        (exp_ssd_cnt > 0 ? std::string(ssd_cached_ ? (ssd_ahead_on_ ? " (page cache, ahead)" : " (page cache)") : "") : std::string()) + "]";
+                        (exp_ssd_cnt > 0 ? std::string(ssd_cached_ ? (ssd_ahead_on_ ? " (page cache, ahead)" : " (page cache)") : "") : std::string()) +
+                        (exp_ssd_cnt > 0 && ssd_pf_mode_ != 0
+                             ? std::string(ssd_pf_mode_ == 1 ? " (prompt prefetch: guess, " : " (prompt prefetch: whole block, ") +
+                                   std::to_string(devs_[0].ssd_ring_slots) + " ring slots, " +
+                                   std::to_string((unsigned long long) (((uint64_t) devs_[0].ssd_ring_slots *
+                                                                         (devs_[0].ssd_ring_up_stride + devs_[0].ssd_ring_dn_stride)) >> 20)) +
+                                   " MiB)"
+                             : std::string()) + "]";
             }
             if (mtp_) { desc += " +MTP"; }
             if (kv_auto_ || kv_stream_on_) {
@@ -26840,6 +26847,7 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
+        ssd_pf_rd_.stop();   // (MAYA_NC_SSD_PREFETCH: no ring write after this)
         if (mixed_helper_ && !profile_path_.empty() && mixed_lookups_ > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
@@ -28373,6 +28381,7 @@ class cuda_backend final : public backend {
         float * out = nullptr;
         bool copy_out = false;
         size_t lat_bytes = 0;
+        bool pf = false;   // MAYA_NC_SSD_PREFETCH: miss also holds picks the ring reader is reading - publish them first
     };
     SsdSplit ssd_split_;
     bool ssd_overlap_ = [] { const char * v = std::getenv("MAYA_NC_SSD_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }();
@@ -28425,6 +28434,30 @@ class cuda_backend final : public backend {
     SsdAheadGuess ssd_ahead_guess_;
     std::vector<uint8_t> ssd_ahead_mark_;   // (layer, expert) advised and not yet read
     uint64_t ssd_ahead_posted_ = 0, ssd_ahead_used_ = 0, ssd_ahead_unused_ = 0;
+    // MAYA_NC_SSD_PREFETCH=1|2 (opt-in, with MAYA_NC_TP_MIXED=1): in a prompt batch (T >= 9, the split NVMe path), once
+    // a MoE block's own NVMe reads are done, the next MoE block's NVMe experts are read into ring slots by a thread
+    // (tiers::RingReader, ssd_pf_post) while the cards and the helper compute; that block then finds them in the ring
+    // (ssd_pf_publish).  1: the guess (the next block's router on this block's MoE input, as MAYA_NC_SSD_AHEAD);
+    // 2: the next block's whole NVMe set.  0 / unset: off
+    int ssd_pf_mode_ = [] {
+        const char * v = std::getenv("MAYA_NC_SSD_PREFETCH");
+        const int m = v != nullptr ? std::atoi(v) : 0;
+        return (m == 1 || m == 2) ? m : 0;
+    }();
+    // A slot the reader is filling (or has filled, not yet published): owner and ssd_slot set, the tables' entries
+    // still null, never evicted (ssd_pf_slot_).  The layers whose entries the prefetch's evictions nulled on the host
+    // are uploaded at the publish (ssd_pf_dirty_): until then no pass of theirs runs (ssd_pf_post)
+    struct SsdPfEnt {
+        uint32_t layer = 0;
+        int32_t  eid = -1;
+        int32_t  slot = -1;
+    };
+    std::vector<SsdPfEnt> ssd_pf_pend_;
+    std::vector<uint32_t> ssd_pf_dirty_;
+    std::vector<uint8_t>  ssd_pf_slot_;   // (ring slot of the first card) 1: a pending prefetch
+    std::vector<uint8_t>  ssd_pf_mark_;   // (layer, expert) prefetched, not looked up since (the stats' "used")
+    uint64_t ssd_pf_posted_ = 0, ssd_pf_used_ = 0, ssd_pf_waits_ = 0;
+    double   ssd_pf_wait_ms_ = 0.0;
     const uint8_t ** helper_delta_up_d_ = nullptr;
     const uint8_t ** helper_delta_dn_d_ = nullptr;
     std::vector<const uint8_t *> delta_up_h_, delta_dn_h_;
@@ -28943,6 +28976,7 @@ class cuda_backend final : public backend {
     }
 
     void process_expert_hits_and_rebalance(int T, bool force_boundary = false) {
+        ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: nothing stays pending past a batch's blocks)
         if (!mixed_helper_) { return; }
         auto tally_layer = [&](LayerGpu & l) {
             if (!l.has_helper || !l.has_ids_pending || l.exch_idx < 0) { return; }
@@ -29003,7 +29037,20 @@ class cuda_backend final : public backend {
                                  (double) tiers::AheadReader::advised_bytes().exchange(0) / 1048576.0,
                                  (unsigned long long) ssd_ahead_used_, (unsigned long long) ssd_ahead_unused_);
                 }
+                if (ssd_pf_mode_ != 0) {   // MAYA_NC_SSD_PREFETCH: the ring reader
+                    std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe prefetch (%s): %llu experts into the ring "
+                                 "(%.0f MiB read), %llu picked; %llu blocks waited for it, %.0f ms\n",
+                                 ssd_pf_mode_ == 1 ? "guess" : "whole block",
+                                 (unsigned long long) ssd_pf_posted_,
+                                 (double) tiers::RingReader::read_bytes().exchange(0) / 1048576.0,
+                                 (unsigned long long) ssd_pf_used_, (unsigned long long) ssd_pf_waits_,
+                                 ssd_pf_wait_ms_);
+                }
             }
+            ssd_pf_posted_ = 0;
+            ssd_pf_used_ = 0;
+            ssd_pf_waits_ = 0;
+            ssd_pf_wait_ms_ = 0.0;
             ssd_late_blocks_ = 0;
             ssd_late_slow_ = 0;
             ssd_ahead_posted_ = 0;
@@ -29320,6 +29367,7 @@ class cuda_backend final : public backend {
     LoadStageBuf load_stage_;
     std::vector<std::unique_ptr<tiers::DirectFile>> m_files_, mtp_files_;
     tiers::AheadReader ssd_ahead_rd_;   // (declared after the files: stopped before they close)
+    tiers::RingReader  ssd_pf_rd_;      // MAYA_NC_SSD_PREFETCH (stopped first thing in the destructor: it writes the ring)
 
     void open_direct_files() {
         if (!m_files_.empty()) { return; }
@@ -29777,6 +29825,7 @@ class cuda_backend final : public backend {
     // Before an append takes the sequence from len0 to n_after positions: a grow when it outgrows the ring; back to
     // the size for it when a request starts below MIN (a new conversation, one cut back)
     void kv_ring_fit(int64_t len0, int64_t n_after) {
+        ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: the ring's owners may change below)
         if (ring_grow_max_ <= 0) { return; }
         int64_t want = kv_ring_size_for(n_after);
         if (want > kv_res_) {
@@ -33276,6 +33325,10 @@ class cuda_backend final : public backend {
         p.active = false;
         LayerGpu & l = *p.l;
         DevCtx & lead = devs_[(size_t) l.di];
+        if (p.pf) {   // MAYA_NC_SSD_PREFETCH: the ring reader's experts of this block (and any other pending) first
+            p.pf = false;
+            ssd_pf_publish(p.dirty);
+        }
         ssd_stage_commit(lead, p.jobs, p.dirty, p.st, /*reads_first=*/true);
         helper_second_pass(l, p.miss, p.lat, p.ids, p.wts, p.out, p.T, p.slot, p.copy_out, p.lat_bytes);
         ssd_ahead_post(l, p.T);
@@ -33354,6 +33407,7 @@ class cuda_backend final : public backend {
         cudaSetDevice(lead.runtime);
         NCCK(cudaEventSynchronize(lead.ev_req[p.slot]));
         ++ssd_late_blocks_;
+        ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: prompt batches only - nothing is pending in a round)
         std::vector<int32_t> miss;
         ssd_ring_lookup(l, p.h_ids, p.T * (int) k_, miss);
         if (!miss.empty()) {
@@ -33391,6 +33445,10 @@ class cuda_backend final : public backend {
             if (sl >= 0) {
                 ++ssd_hits_;
                 d.ssd_slot_used[(size_t) sl] = d.ssd_calls;
+                if (!ssd_pf_mark_.empty()) {   // MAYA_NC_SSD_PREFETCH: a prefetched expert picked
+                    uint8_t & mk = ssd_pf_mark_[(size_t) l.layer_idx * (size_t) n_exp_ + (size_t) eid];
+                    if (mk != 0) { mk = 0; ++ssd_pf_used_; }
+                }
             } else if (std::find(miss.begin(), miss.end(), eid) == miss.end()) {
                 miss.push_back(eid);
             } else {
@@ -33423,7 +33481,8 @@ class cuda_backend final : public backend {
             uint64_t best_used = UINT64_MAX;
             for (int s = 0; s < d.ssd_ring_slots; ++s) {
                 if (d.ssd_slot_owner[(size_t) s] < 0) { best = s; break; }
-                if (d.ssd_slot_used[(size_t) s] < d.ssd_calls && d.ssd_slot_used[(size_t) s] < best_used) {
+                if (d.ssd_slot_used[(size_t) s] < d.ssd_calls && d.ssd_slot_used[(size_t) s] < best_used &&
+                    !ssd_pf_busy(s)) {   // (MAYA_NC_SSD_PREFETCH: a slot the reader fills is not given up)
                     best = s;
                     best_used = d.ssd_slot_used[(size_t) s];
                 }
@@ -33470,9 +33529,23 @@ class cuda_backend final : public backend {
     }
 
     void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st, SsdSplit * defer = nullptr) {
-        if (!l.has_ssd) { return; }
+        if (!l.has_ssd) {
+            if (ssd_pf_mode_ == 2) { ssd_pf_post(l, T); }   // (MAYA_NC_SSD_PREFETCH=2: the next block's set needs no guess)
+            return;
+        }
         DevCtx & d = devs_[(size_t) l.di];
         resolve_ssd_late(d);   // (an open late check reads the ring's state as its pass saw it: before any change)
+        // MAYA_NC_SSD_PREFETCH: the reads the ring reader does for this block join its split - the picked ones go with
+        // the second pass, after complete_ssd_split waited for them.  Without a split they are published first.
+        // Pending reads for a later block stay pending (their slots are not given up; no table here names them) -
+        // unless the prefetch took slots of this block's (its device tables are stale until the publish: the drafter's
+        // block in the batch's head, a block run out of order)
+        const bool pf_mine = ssd_pf_pending_for(l.layer_idx);
+        const bool pf_here = pf_mine && defer != nullptr && l.ovf_helper;
+        if ((pf_mine && !pf_here) ||
+            std::find(ssd_pf_dirty_.begin(), ssd_pf_dirty_.end(), l.layer_idx) != ssd_pf_dirty_.end()) {
+            ssd_pf_finish();
+        }
         const int n_sel = T * (int) k_;
         if ((int) h_rids_.size() < n_sel) { h_rids_.resize((size_t) n_sel); }
         NCCK(cudaMemcpyAsync(h_rids_.data(), w.router_ids, (size_t) n_sel * sizeof(int32_t),
@@ -33480,12 +33553,16 @@ class cuda_backend final : public backend {
         NCCK(cudaStreamSynchronize(st));
         std::vector<int32_t> miss;
         ssd_ring_lookup(l, h_rids_.data(), n_sel, miss);
-        if (!miss.empty()) {
+        std::vector<int32_t> pf_picked;
+        if (pf_here) { ssd_pf_picked(l, h_rids_.data(), n_sel, pf_picked); }
+        if (!miss.empty() || !pf_picked.empty()) {
             std::vector<uint32_t> dirty_layers;
             std::vector<tiers::SsdCopyJob> jobs;
-            ssd_ring_assign(l, miss, jobs, dirty_layers);
+            if (!miss.empty()) { ssd_ring_assign(l, miss, jobs, dirty_layers); }
             if (defer != nullptr && l.ovf_helper) {
                 defer->active = true;
+                defer->pf     = !pf_picked.empty();
+                miss.insert(miss.end(), pf_picked.begin(), pf_picked.end());
                 defer->jobs   = std::move(jobs);
                 defer->dirty  = std::move(dirty_layers);
                 defer->miss   = std::move(miss);
@@ -33505,8 +33582,15 @@ class cuda_backend final : public backend {
     // next block on the same card that has them too.  Costs a router's work a block: one small GEMM and a top-k.
     void ssd_ahead_launch_guess(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
         ssd_ahead_guess_.layer = UINT32_MAX;
-        if (!ssd_ahead_on_ || !l.has_ssd || l.layer_idx + 1 >= n_prim_layers() || l.layer_idx >= n_layer_) { return; }
-        LayerGpu & nx = prim_layer(l.layer_idx + 1);
+        // (MAYA_NC_SSD_PREFETCH=1: the guess for its ring reads - a prompt batch, for the next block with routed
+        //  experts, which may lie past blocks without them)
+        const bool pf = ssd_pf_mode_ == 1 && T >= 9 && tp_mixed_;
+        if (!(ssd_ahead_on_ || pf) || !l.has_ssd || l.layer_idx + 1 >= n_prim_layers() || l.layer_idx >= n_layer_) {
+            return;
+        }
+        LayerGpu * nxp = pf ? ssd_next_moe(l) : &prim_layer(l.layer_idx + 1);
+        if (nxp == nullptr) { return; }
+        LayerGpu & nx = *nxp;
         // (a BF16 gate: its GEMV / GEMM writes no quantised copy of the input that a later matrix could reuse)
         if (nx.ffn != ffn_kind::moe || !nx.has_ssd || nx.di != l.di || nx.ffn_gate_inp.d == nullptr ||
             nx.ffn_gate_inp.type != T_BF16 || nx.ffn_gate_inp.n_out != (int64_t) n_exp_) {
@@ -33548,6 +33632,7 @@ class cuda_backend final : public backend {
     // what the thread has not reached yet.  Main thread only: the marks count the advised experts that were read
     // (ssd_ring_assign) and those posted again or never read.
     void ssd_ahead_post(const LayerGpu & cur, int T) {
+        if (ssd_pf_post(cur, T)) { return; }   // (MAYA_NC_SSD_PREFETCH: the next block is read into the ring instead)
         if (!ssd_ahead_on_) { return; }
         const bool guess = ssd_ahead_guess_.layer != UINT32_MAX && ssd_ahead_guess_.layer == cur.layer_idx + 1 &&
                            ssd_ahead_guess_.T == T;
@@ -33581,6 +33666,203 @@ class cuda_backend final : public backend {
             for (uint32_t e = 0; e < n_exp_; ++e) { add((int32_t) e); }
         }
         ssd_ahead_rd_.post(std::move(rs));
+    }
+
+    // MAYA_NC_SSD_PREFETCH: the next trunk block with routed experts after cur (blocks without them skipped), or null
+    LayerGpu * ssd_next_moe(const LayerGpu & cur) {
+        if (cur.layer_idx >= n_layer_) { return nullptr; }
+        const uint32_t n = std::min<uint32_t>(n_layer_, n_prim_layers());
+        for (uint32_t j = cur.layer_idx + 1; j < n; ++j) {
+            LayerGpu & nx = prim_layer(j);
+            if (nx.ffn == ffn_kind::moe) { return &nx; }
+        }
+        return nullptr;
+    }
+    // (a block whose prompt batches take the split NVMe path: the helper computes its NVMe experts, EXL3 kernels)
+    bool ssd_pf_layer_ok(const LayerGpu & l) const {
+        return l.ffn == ffn_kind::moe && l.has_ssd && l.ovf_helper && exl3_layer(l) && n_exp_ <= 512 &&
+               l.ssd_slot.size() >= (size_t) n_exp_ && l.exp_tier.size() >= (size_t) n_exp_;
+    }
+    bool ssd_pf_pending_for(uint32_t layer) const {
+        for (const SsdPfEnt & p : ssd_pf_pend_) {
+            if (p.layer == layer) { return true; }
+        }
+        return false;
+    }
+    bool ssd_pf_busy(int slot) const {
+        return (size_t) slot < ssd_pf_slot_.size() && ssd_pf_slot_[(size_t) slot] != 0;
+    }
+
+    // MAYA_NC_SSD_PREFETCH: after block cur's NVMe reads (none open, its tables up), the next MoE block's NVMe experts
+    // that are not in the ring - the guess (1) or all of them (2) - get ring slots and go to the reader thread.  The
+    // slots: free ones, else the least recently used that neither cur nor the next block owns and that no pending
+    // read holds; enough are left for cur's own later sub-batches (as many as cur has NVMe experts).  On the host:
+    // owners and ssd_slot set, the next block's table entries left null (published when its reads are waited for), the
+    // evicted experts' entries nulled with their layers kept for the publish.  No table is uploaded here and no helper
+    // pass runs on an evicted layer before the publish: until then only cur (its later sub-batches) and the next
+    // block's first pass run, and neither's slots are taken.  Returns false when it does nothing for this batch, so
+    // the page-cache lookahead (MAYA_NC_SSD_AHEAD) does as before.
+    bool ssd_pf_post(const LayerGpu & cur, int T) {
+        if (ssd_pf_mode_ == 0 || T < 9 || !tp_mixed_ || !ssd_overlap_ || cur.ffn != ffn_kind::moe) { return false; }
+        LayerGpu * nxp = ssd_next_moe(cur);
+        if (nxp == nullptr || !ssd_pf_layer_ok(*nxp) || nxp->di != cur.di) { return false; }
+        LayerGpu & nx = *nxp;
+        const bool guess = ssd_ahead_guess_.layer == nx.layer_idx && ssd_ahead_guess_.T == T;
+        if (guess) { ssd_ahead_guess_.layer = UINT32_MAX; }
+        if (ssd_pf_mode_ == 1 && !guess) { return false; }
+        DevCtx & d = devs_[(size_t) nx.di];
+        if (d.ssd_ring_slots <= 0 || d.ssd_ring_up_h == nullptr) { return false; }
+        if (ssd_pf_slot_.size() != (size_t) d.ssd_ring_slots) { ssd_pf_slot_.assign((size_t) d.ssd_ring_slots, 0); }
+        if (ssd_pf_mark_.empty()) { ssd_pf_mark_.assign((size_t) (n_layer_ + 1) * (size_t) n_exp_, 0); }
+        std::vector<int32_t> want;
+        std::vector<uint8_t> seen((size_t) n_exp_, 0);
+        auto add = [&](int32_t eid) {
+            if (eid < 0 || (uint32_t) eid >= n_exp_ || seen[(size_t) eid] != 0) { return; }
+            seen[(size_t) eid] = 1;
+            if (nx.exp_tier[(size_t) eid] != 2 || nx.ssd_slot[(size_t) eid] >= 0) { return; }
+            want.push_back(eid);
+        };
+        if (guess) {
+            const size_t n_sel = (size_t) T * (size_t) k_;
+            for (size_t i = 0; i < n_sel; ++i) { add(ssd_ahead_guess_.ids_h[i]); }
+        } else {
+            for (uint32_t e = 0; e < n_exp_; ++e) { add((int32_t) e); }
+        }
+        if (want.empty()) { return true; }
+        const uint32_t cur_li = cur.layer_idx, nx_li = nx.layer_idx;
+        auto evictable = [&](int s) {
+            const int64_t own = d.ssd_slot_owner[(size_t) s];
+            if (own < 0) { return true; }
+            const uint32_t oil = (uint32_t) (own >> 20);
+            return !ssd_pf_busy(s) && d.ssd_slot_used[(size_t) s] < d.ssd_calls && oil != cur_li && oil != nx_li;
+        };
+        int n_avail = 0;
+        for (int s = 0; s < d.ssd_ring_slots; ++s) { n_avail += evictable(s) ? 1 : 0; }
+        int reserve = 0;
+        for (uint32_t e = 0; e < n_exp_ && e < cur.exp_tier.size(); ++e) { reserve += cur.exp_tier[e] == 2 ? 1 : 0; }
+        const int room = std::max(0, n_avail - reserve);
+        if ((int) want.size() > room) { want.resize((size_t) room); }
+        if (want.empty()) { return true; }
+        std::vector<tiers::SsdCopyJob> jobs;
+        jobs.reserve(want.size() * 2u);
+        auto mark_dirty = [&](uint32_t li) {
+            if (std::find(ssd_pf_dirty_.begin(), ssd_pf_dirty_.end(), li) == ssd_pf_dirty_.end()) {
+                ssd_pf_dirty_.push_back(li);
+            }
+        };
+        for (int32_t eid : want) {
+            int best = -1;
+            uint64_t best_used = UINT64_MAX;
+            for (int s = 0; s < d.ssd_ring_slots; ++s) {
+                if (d.ssd_slot_owner[(size_t) s] < 0) { best = s; break; }
+                if (evictable(s) && d.ssd_slot_used[(size_t) s] < best_used) {
+                    best = s;
+                    best_used = d.ssd_slot_used[(size_t) s];
+                }
+            }
+            if (best < 0) { break; }
+            const int64_t old = d.ssd_slot_owner[(size_t) best];
+            if (old >= 0) {
+                const uint32_t oil = (uint32_t) (old >> 20);
+                const uint32_t oe  = (uint32_t) (old & 0xfffffu);
+                LayerGpu & ol = (oil == n_layer_) ? prim_mtp() : prim_layer(oil);
+                ol.ssd_slot[oe] = -1;
+                if (ol.ovf_helper) {
+                    ol.helper_up_ptrs_h[oe] = nullptr;
+                    ol.helper_dn_ptrs_h[oe] = nullptr;
+                } else {
+                    ol.up_ptrs_h[oe] = nullptr;
+                    ol.dn_ptrs_h[oe] = nullptr;
+                }
+                mark_dirty(oil);
+            }
+            nx.ssd_slot[(size_t) eid] = best;
+            d.ssd_slot_owner[(size_t) best] = ((int64_t) nx_li << 20) | (int64_t) eid;
+            d.ssd_slot_used[(size_t) best] = d.ssd_calls;
+            ssd_pf_slot_[(size_t) best] = 1;
+            ssd_pf_pend_.push_back({nx_li, eid, best});
+            ssd_pf_mark_[(size_t) nx_li * (size_t) n_exp_ + (size_t) eid] = 1;
+            ++ssd_pf_posted_;
+            const uint64_t up_foff = nx.up_file_off + (uint64_t) eid * nx.up_stride;
+            const uint64_t dn_foff = nx.dn_file_off + (uint64_t) eid * nx.dn_stride;
+            const size_t up_at = (size_t) best * d.ssd_ring_up_stride + (ssd_ring_congruent_ ? (size_t) (up_foff & 4095u) : 0u);
+            const size_t dn_at = (size_t) best * d.ssd_ring_dn_stride + (ssd_ring_congruent_ ? (size_t) (dn_foff & 4095u) : 0u);
+            jobs.push_back({d.ssd_ring_up_h + up_at, nx.h_up_src + (size_t) eid * nx.up_stride,
+                            nx.up_df, up_foff, (size_t) nx.up_stride});
+            jobs.push_back({d.ssd_ring_dn_h + dn_at, nx.h_dn_src + (size_t) eid * nx.dn_stride,
+                            nx.dn_df, dn_foff, (size_t) nx.dn_stride});
+        }
+        ssd_pf_rd_.post(std::move(jobs), direct_io_ok_, ssd_cached_);
+        return true;
+    }
+
+    // MAYA_NC_SSD_PREFETCH: block l's picks among its pending prefetched experts (their table entries are still null:
+    // the first pass skips them, the second pass computes them once they are published)
+    void ssd_pf_picked(const LayerGpu & l, const int32_t * ids, int n_sel, std::vector<int32_t> & out) {
+        std::vector<uint8_t> picked((size_t) n_exp_, 0);
+        for (int i = 0; i < n_sel; ++i) {
+            const int32_t eid = ids[i];
+            if (eid >= 0 && (uint32_t) eid < n_exp_) { picked[(size_t) eid] = 1; }
+        }
+        for (const SsdPfEnt & p : ssd_pf_pend_) {
+            if (p.layer == l.layer_idx && picked[(size_t) p.eid] != 0 && l.ssd_slot[(size_t) p.eid] == p.slot) {
+                out.push_back(p.eid);
+            }
+        }
+    }
+
+    // MAYA_NC_SSD_PREFETCH: wait for the reader, then every pending expert's table entries on the host (its slot's
+    // ring addresses) and the layers to upload into dirty - the prefetched ones and those its evictions changed.  The
+    // caller uploads them (ssd_stage_commit) before any helper pass reads those tables
+    void ssd_pf_publish(std::vector<uint32_t> & dirty) {
+        if (ssd_pf_pend_.empty() && ssd_pf_dirty_.empty()) { return; }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (ssd_pf_rd_.wait()) {
+            ++ssd_pf_waits_;
+            ssd_pf_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        auto mark_dirty = [&](uint32_t li) {
+            if (std::find(dirty.begin(), dirty.end(), li) == dirty.end()) { dirty.push_back(li); }
+        };
+        for (const SsdPfEnt & p : ssd_pf_pend_) {
+            if ((size_t) p.slot < ssd_pf_slot_.size()) { ssd_pf_slot_[(size_t) p.slot] = 0; }
+            LayerGpu & l = (p.layer == n_layer_) ? prim_mtp() : prim_layer(p.layer);
+            DevCtx & d = devs_[(size_t) l.di];
+            if (l.ssd_slot[(size_t) p.eid] != p.slot ||
+                d.ssd_slot_owner[(size_t) p.slot] != (((int64_t) p.layer << 20) | (int64_t) p.eid)) {
+                continue;   // (given up meanwhile: its entries stay null)
+            }
+            const uint64_t up_foff = l.up_file_off + (uint64_t) p.eid * l.up_stride;
+            const uint64_t dn_foff = l.dn_file_off + (uint64_t) p.eid * l.dn_stride;
+            const size_t up_at = (size_t) p.slot * d.ssd_ring_up_stride + (ssd_ring_congruent_ ? (size_t) (up_foff & 4095u) : 0u);
+            const size_t dn_at = (size_t) p.slot * d.ssd_ring_dn_stride + (ssd_ring_congruent_ ? (size_t) (dn_foff & 4095u) : 0u);
+            if (l.ovf_helper) {
+                l.helper_up_ptrs_h[(size_t) p.eid] = d.ssd_ring_up_hd + up_at;
+                l.helper_dn_ptrs_h[(size_t) p.eid] = d.ssd_ring_dn_hd + dn_at;
+            } else {
+                l.up_ptrs_h[(size_t) p.eid] = d.ssd_ring_up_d + up_at;
+                l.dn_ptrs_h[(size_t) p.eid] = d.ssd_ring_dn_d + dn_at;
+            }
+            mark_dirty(p.layer);
+        }
+        for (uint32_t li : ssd_pf_dirty_) { mark_dirty(li); }
+        ssd_pf_pend_.clear();
+        ssd_pf_dirty_.clear();
+    }
+
+    // MAYA_NC_SSD_PREFETCH: publish whatever is pending and upload the tables now (the helper's queue drained first)
+    void ssd_pf_finish() {
+        if (ssd_pf_pend_.empty() && ssd_pf_dirty_.empty()) { return; }
+        std::vector<uint32_t> dirty;
+        ssd_pf_publish(dirty);
+        if (!dirty.empty()) {
+            int prev = 0;
+            cudaGetDevice(&prev);
+            DevCtx & d0 = devs_[0];
+            cudaSetDevice(d0.runtime);
+            ssd_stage_commit(d0, {}, dirty, d0.stream, /*reads_first=*/false);
+            cudaSetDevice(prev);
+        }
     }
 
     bool layer_can_flag_sync(const LayerGpu & l, int T) const {
@@ -33691,7 +33973,7 @@ class cuda_backend final : public backend {
                               l.helper_up_table_d != nullptr && l.helper_dn_table_d != nullptr &&
                               !(mixed_decode_helper_all_ && l.helper_up_direct != nullptr &&
                                 l.helper_dn_direct != nullptr && (l.n_lead_exp + l.n_helper_exp) == n_exp_);
-        if (ssd_ahead_on_ && !use_flag_sync && !lead_only_capture) {
+        if ((ssd_ahead_on_ || (ssd_pf_mode_ == 1 && T >= 9 && tp_mixed_)) && !use_flag_sync && !lead_only_capture) {
             ssd_ahead_launch_guess(l, w, T, st);   // (after the open split / late check above: they read its buffer)
         }
         if (!ssd_late) {
@@ -43061,6 +43343,7 @@ class cuda_backend final : public backend {
     }
 
     void promote_layer(LayerGpu & l, int max_swaps) {
+        ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: the ring's owners may change below)
         if (l.ffn != ffn_kind::moe || l.n_vram_slots == 0 || l.n_vram_slots >= n_exp_ || !l.exp_counts_d) {
             return;
         }
