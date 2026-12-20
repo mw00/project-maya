@@ -25449,7 +25449,8 @@ class cuda_backend final : public backend {
                         st.mtp_pend_toks.clear();
                         st.mtp_pend_from_pos0 = false;
                         run_mtp_batch_tp(st, fused_toks.data(), k + 1, /*h_src_mode=*/0, /*want_h_out=*/true,
-                                         /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+                                         /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
+                                         /*embd=*/nullptr, /*want_full_logits=*/false);
                     } else {
                         if (i == 0) {
                             flush_mtp_tp(st);
@@ -25462,7 +25463,8 @@ class cuda_backend final : public backend {
                             }
                         }
                         run_mtp_batch_tp(st, &tok, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
-                                         /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+                                         /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
+                                         /*embd=*/nullptr, /*want_full_logits=*/false);
                     }
                     if (best < 0 || p_top < p_min) { break; }
                     out.push_back(best);
@@ -25557,7 +25559,8 @@ class cuda_backend final : public backend {
             }
             int32_t best = -1;
             run_mtp_batch_tp(st, &last, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
-                             /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+                             /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
+                             /*embd=*/nullptr, /*want_full_logits=*/true);
             if (best < 0) { return false; }
             row.resize((size_t) m_.hp.n_vocab);
             for (int di = 0; di < tp_n_; ++di) {
@@ -25626,7 +25629,8 @@ class cuda_backend final : public backend {
                 st.mtp_pend_toks.clear();
                 st.mtp_pend_from_pos0 = false;
                 run_mtp_batch_tp(st, fused_toks.data(), k + 1, /*h_src_mode=*/0, /*want_h_out=*/true,
-                                 /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+                                 /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
+                                 /*embd=*/nullptr, /*want_full_logits=*/true);
             } else {
                 if (first) {
                     flush_mtp_tp(st);
@@ -25640,7 +25644,8 @@ class cuda_backend final : public backend {
                     }
                 }
                 run_mtp_batch_tp(st, &last, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
-                                 /*want_logits=*/true, /*want_top=*/true, &best, &p_top);
+                                 /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
+                                 /*embd=*/nullptr, /*want_full_logits=*/true);
             }
             if (best < 0) { return false; }
             std::vector<top_nucleus> nucs;
@@ -34308,7 +34313,7 @@ class cuda_backend final : public backend {
 
     uint32_t run_mtp_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
                                    int h_src_mode, bool want_h_out, bool want_logits, bool want_top,
-                                   bool use_sel, bool use_d_pos0) {
+                                   bool use_sel, bool use_d_pos0, bool want_full_logits = false) {
         uint32_t sync_off = 0;
         const bool use_dma_ar = want_tp_dma_ar(T, use_d_pos0);
         const int te  = T * (int) E_;
@@ -34625,7 +34630,7 @@ class cuda_backend final : public backend {
                 const int nv_loc = (int) d.sh.v_n;
                 const int parts = std::min(256, std::max(1, (nv_loc + 255) / 256));
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-                if (want_top && !w.integrated && out_m.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
+                if (want_top && !want_full_logits && !w.integrated && out_m.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
                     gemv_bf16_output_fused_cuda_kernel<true><<<parts, 256, 0, d.stream>>>(
                         reinterpret_cast<const uint16_t *>(out_m.d), h_last, nv_loc, (int) E_,
                         w.part_max, w.part_id, w.part_sum);
@@ -34660,7 +34665,8 @@ class cuda_backend final : public backend {
 
     void run_mtp_batch_tp(SeqGpu & st, const int32_t * tokens, int T, int h_src_mode, bool want_h_out,
                           bool want_logits, bool want_top, int32_t * best_id_out = nullptr,
-                          float * p_top_out = nullptr, const float * embd = nullptr) {
+                          float * p_top_out = nullptr, const float * embd = nullptr,
+                          bool want_full_logits = false) {
         if (T <= 0) { return; }
         if (!mtp_tp_.empty() && mtp_tp_[0].ffn == ffn_kind::moe && k_ > 0) {
             host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
@@ -34680,7 +34686,8 @@ class cuda_backend final : public backend {
 #endif
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
         const uint8_t flag_k  = (uint8_t) ((h_src_mode & 1) | (want_h_out ? 2 : 0));
-        const uint8_t mode_k  = (uint8_t) ((want_logits ? 1 : 0) | (want_top ? 2 : 0));
+        const uint8_t mode_k  = (uint8_t) ((want_logits ? 1 : 0) | (want_top ? 2 : 0) |
+                                           (want_full_logits ? 4 : 0));
         bool ran_graph = false;
         if (can_graph) {
             TpGraphKey key{&st, T, use_sel, flag_k, mode_k, 0u, (uint8_t) st.kv_mode};
@@ -34698,7 +34705,8 @@ class cuda_backend final : public backend {
                 }
                 if (gerr == cudaSuccess) {
                     ent.n_syncs = run_mtp_batch_tp_impl(st, tokens, nullptr, pos0, T, h_src_mode, want_h_out,
-                                                        want_logits, want_top, use_sel != 0, /*use_d_pos0=*/true);
+                                                        want_logits, want_top, use_sel != 0, /*use_d_pos0=*/true,
+                                                        want_full_logits);
                 }
                 for (int di = 0; di < cap_n; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
@@ -34763,7 +34771,8 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
             }
             const uint32_t used = run_mtp_batch_tp_impl(st, tokens, embd, pos0, T, h_src_mode, want_h_out,
-                                                        want_logits, want_top, use_sel != 0, /*use_d_pos0=*/false);
+                                                        want_logits, want_top, use_sel != 0, /*use_d_pos0=*/false,
+                                                        want_full_logits);
             ar_seq_base_ += std::max<uint32_t>(1u, used);
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
