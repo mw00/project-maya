@@ -4,7 +4,7 @@
 //            [--drafting auto|on|off|mtp|dfly2 | --mtp | --dfly2 [--draft N] [--draft-floor P]] [--vram-experts F]
 //            [--lookup on|off [--lookup-max N] [--lookup-match N] [--lookup-hot N]]
 //            [--cpu-threads N] [--profile F] [--profile-out F]
-//            [--tp N|auto] [--main-gpu I] [--vision on|off] [--kv auto|f16|q8]
+//            [--tp N|auto] [--main-gpu I] [--vision on|off] [--kv auto|f16|q8|nvfp4|rq4]
 //            [--kv-streaming on|off|auto] [--kv-resident N] [--kv-spill on|off|auto] [--kv-spill-dir D]
 //            [--room-report] [--gpu-fetch off|auto|gpu|lane|K] [--parallel N]
 //
@@ -20,7 +20,9 @@
 //
 // --kv: the latent cache's rows - F16, or q8: the latent's 512 values int8 in blocks of 32 with an F16 scale, the
 // rotated part's 64 F16 (672 bytes a row against 1152), the indexer's per-position and pooled rows F16 (the reference's
-// own cache type) - about 58% of the VRAM a position; auto (the default) takes F16 wherever the context fits in VRAM
+// own cache type) - about 58% of the VRAM a position; nvfp4 or rq4: 4-bit latent rows (400 bytes a row, H256-rotated
+// with the rotated part's 64 F16 untouched; the indexer's rows stay F32), strictly opt-in and never chosen by auto;
+// auto (the default) takes F16 wherever the context fits in VRAM
 // with it and the 8-bit rows where it fits only with them - on one GPU, the layer split and tensor parallel (every
 // member holding the whole cache) alike; an INFO line says so.
 // The routed experts that do not fit in VRAM (or beyond --vram-experts, the share of each layer's kept there) run on
@@ -2705,11 +2707,11 @@ int main(int argc, char** argv) {
         else if (a == "--kv-spill-dir") o.kv_spill_dir = next();
         else if (a == "--kv") {
             const std::string v = next();
-            if (v != "auto" && v != "f16" && v != "q8") {
-                std::fprintf(stderr, "--kv: auto, f16 or q8\n");
+            if (v != "auto" && v != "f16" && v != "q8" && v != "nvfp4" && v != "rq4") {
+                std::fprintf(stderr, "--kv: auto, f16, q8, nvfp4 or rq4\n");
                 return 2;
             }
-            o.kv = v == "auto" ? -1 : v == "q8" ? 1 : 0;
+            o.kv = v == "auto" ? -1 : v == "q8" ? 1 : v == "nvfp4" ? 2 : v == "rq4" ? 3 : 0;
         }
         else if (a == "--encode-image") enc_rgb = next();
         else if (a == "--size") enc_size = next();
