@@ -79,6 +79,17 @@ if(Python3_Interpreter_FOUND AND NOT MSVC AND NOT MAYA_ENABLE_CUDA AND NOT MAYA_
     target_compile_options(nc_test_exl3_dense_host PRIVATE -ffp-contract=off)
     set_target_properties(nc_test_exl3_dense_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     add_test(NAME nc_test_exl3_dense_host COMMAND $<TARGET_FILE:nc_test_exl3_dense_host>)
+    # the expert kernels the same way, at the half-integer K too (1.5 / 2.5 / 3.5)
+    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_exl3_expert_host.cpp")
+      add_executable(nc_test_exl3_expert_host "${CMAKE_CURRENT_LIST_DIR}/test_exl3_expert_host.cpp" "${_nc_host_cu}")
+      target_include_directories(nc_test_exl3_expert_host PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda_host"
+                                 "${CMAKE_CURRENT_LIST_DIR}/../../src/nemochonk/gpu")
+      target_link_libraries(nc_test_exl3_expert_host PRIVATE nc_core)
+      target_compile_options(nc_test_exl3_expert_host PRIVATE -ffp-contract=off)
+      set_target_properties(nc_test_exl3_expert_host PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+                            CXX_EXTENSIONS OFF)
+      add_test(NAME nc_test_exl3_expert_host COMMAND $<TARGET_FILE:nc_test_exl3_expert_host>)
+    endif()
   endif()
 endif()
 

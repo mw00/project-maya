@@ -265,8 +265,7 @@ const char * type_name(uint32_t type) {
 uint64_t row_bytes(uint32_t type, int64_t ne0) {
     if (nc_exl3_is(type)) {
         // EXL3 expert sets (nc_exl3.h): the stride a "row"; the blob itself has no addressable rows
-        if (ne0 <= 0 || (ne0 % 128) != 0 || nc_exl3_k2(type) < 2 || nc_exl3_k2(type) > 16 ||
-            (nc_exl3_k2(type) & 1) != 0 || nc_exl3_hdr(type) < 3) {
+        if (ne0 <= 0 || (ne0 % 128) != 0 || !nc_exl3_k2_ok(nc_exl3_k2(type)) || nc_exl3_hdr(type) < 3) {
             throw error(fmt("EXL3 tensor type 0x%x does not fit a row of %" PRId64 " elements", type, ne0));
         }
         return nc_exl3_row_bytes(type, ne0);

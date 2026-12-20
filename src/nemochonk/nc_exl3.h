@@ -17,7 +17,9 @@
 // with suh [n_in], svh [n_out] FP16 scale-and-sign vectors, H the orthonormal 128-point Sylvester Hadamard transform
 // applied to each 128-block, and Wi [n_in][n_out] the inner matrix. Wi is cut into 16x16 tiles; a tile is a
 // tail-biting trellis of 256 steps of K bits (16 K int16 words, read as 8 K little-endian uint32 words, MSB first).
-// Step p's 16-bit state is the window ending at bit (p + 1) K modulo 256 K; its value is
+// Step p's 16-bit state is the window ending at bit S(p) = (p + 1) K modulo 256 K, for a half-integer K = KA + 0.5
+// (exllamav3 1.6's 1.5 / 2.5 / 3.5 bits) S(p) = floor((p + 1) 2 K / 2): steps of KA and KA + 1 bits alternating, even
+// steps KA (exllamav3's dq8_half, the GPU kernels' frag8_half); its value is
 //   (1024 + bytesum(state * 0x83DCD12D)) * fp16(0x1eee) + fp16(0xc931)  =  bytesum * NC_EXL3_C1 + NC_EXL3_C0
 // (the "mul1" codebook, the only one read here). Step p sits at tile row (input) r, column (output) c with
 //   p = (r & 1) | (r >> 3) << 1 | (c >> 3) << 2 | (r >> 1 & 3) << 3 | (c & 7) << 5.
@@ -25,7 +27,7 @@
 // half an FP16 ulp, about 60 dB under the quantisation noise), so the CPU reference and the GPU agree.
 //
 // The type id. A GGUF tensor of an EXL3 expert set has ne = {n_in, n_out, n_expert} like every other expert tensor and
-// the engine-internal type NC_EXL3_TYPE_BASE | hdr << 8 | k2 with k2 = 2 K (integer K only: k2 even) and hdr the
+// the engine-internal type NC_EXL3_TYPE_BASE | hdr << 8 | k2 with k2 = 2 K (K 1..8, or 1.5 / 2.5 / 3.5) and hdr the
 // per-row share of the scale vectors. row_bytes(type, n_in) = n_in k2 / 16 + hdr, so the usual
 // expert_stride = row_bytes * n_out holds and placement, tiering, staging and the SSD reads need to know nothing
 // more. The "rows" themselves are not addressable: an expert is one blob.
@@ -73,10 +75,15 @@ NC_EXL3_CONSTEXPR uint64_t nc_exl3_svh_off(uint32_t type, int64_t n_in, int64_t 
 NC_EXL3_CONSTEXPR uint64_t nc_exl3_suh_off(uint32_t type, int64_t n_in, int64_t n_out) {
     return nc_exl3_trellis_bytes(type, n_in, n_out) + 2u * (uint64_t) n_out;
 }
-// True when this engine can run the type on a matrix of these sizes (integer K 1..8, whole 128-blocks, a header
+// The bitrates this engine reads: K 1..8 (k2 even) and the half-integer 1.5 / 2.5 / 3.5 (k2 3, 5, 7: mul1 only, like
+// exllamav3, whose only codebook is the one read here). A tile is 16 k2 bytes, so a half-integer tile is whole words.
+NC_EXL3_CONSTEXPR bool nc_exl3_k2_ok(int k2) {
+    return (k2 >= 2 && k2 <= 16 && (k2 & 1) == 0) || k2 == 3 || k2 == 5 || k2 == 7;
+}
+// True when this engine can run the type on a matrix of these sizes (nc_exl3_k2_ok, whole 128-blocks, a header
 // that holds both scale vectors).
 NC_EXL3_CONSTEXPR bool nc_exl3_dims_ok(uint32_t type, int64_t n_in, int64_t n_out) {
-    return nc_exl3_is(type) && nc_exl3_k2(type) >= 2 && nc_exl3_k2(type) <= 16 && (nc_exl3_k2(type) & 1) == 0 &&
+    return nc_exl3_is(type) && nc_exl3_k2_ok(nc_exl3_k2(type)) &&
            n_in > 0 && n_out > 0 && (n_in % 128) == 0 && (n_out % 128) == 0 &&
            nc_exl3_hdr(type) == nc_exl3_hdr_for(n_in, n_out);
 }
@@ -86,10 +93,10 @@ NC_EXL3_CONSTEXPR int nc_exl3_step(int r, int c) {
     return (r & 1) | ((r >> 3) << 1) | ((c >> 3) << 2) | (((r >> 1) & 3) << 3) | ((c & 7) << 5);
 }
 
-// The 16-bit state of step p of a tile of 8 K uint32 words.
-NC_EXL3_FN uint32_t nc_exl3_state(const uint32_t * w, int K, int p) {
-    const int W  = 8 * K;
-    const int b1 = (p + 1) * K + 256 * K;          // one turn ahead, so the window never starts below bit 0
+// The 16-bit state of step p of a tile of 4 k2 uint32 words (k2 = 2 K; nc_exl3_k2_ok).
+NC_EXL3_FN uint32_t nc_exl3_state_k2(const uint32_t * w, int k2, int p) {
+    const int W  = 4 * k2;
+    const int b1 = ((p + 1) * k2) / 2 + 128 * k2;  // S(p), one turn ahead so the window never starts below bit 0
     int       i1 = ((b1 - 1) >> 5) - W;            // 0 .. W - 1
     int       i0 = (b1 - 16) >> 5;                 // W - 1 .. 2 W - 1
     const int sh = ((((b1 - 1) >> 5) + 1) << 5) - b1;
@@ -97,6 +104,9 @@ NC_EXL3_FN uint32_t nc_exl3_state(const uint32_t * w, int K, int p) {
     const uint64_t m = ((uint64_t) w[i0] << 32) | (uint64_t) w[i1];
     return (uint32_t) (m >> sh) & 0xFFFFu;
 }
+
+// The same for an integer K: a tile of 8 K uint32 words.
+NC_EXL3_FN uint32_t nc_exl3_state(const uint32_t * w, int K, int p) { return nc_exl3_state_k2(w, 2 * K, p); }
 
 // bytesum(state * mul1): the value is bytesum * NC_EXL3_C1 + NC_EXL3_C0.
 NC_EXL3_FN uint32_t nc_exl3_bytesum(uint32_t state) {

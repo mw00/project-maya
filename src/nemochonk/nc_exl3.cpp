@@ -169,7 +169,7 @@ void exl3_had128(float * v) {
 }
 
 void exl3_inner_col(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t o, float * dst) {
-    const int     k2 = nc_exl3_k2(type), K = k2 >> 1;
+    const int     k2 = nc_exl3_k2(type);
     const int64_t jt = o >> 4;
     const int     c  = (int) (o & 15);
     for (int64_t it = 0; it < (n_in >> 4); ++it) {
@@ -177,7 +177,7 @@ void exl3_inner_col(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n
         uint32_t        w[64];
         std::memcpy(w, tp, (size_t) (16 * k2));
         for (int r = 0; r < 16; ++r) {
-            dst[it * 16 + r] = nc_exl3_value(nc_exl3_state(w, K, nc_exl3_step(r, c)));
+            dst[it * 16 + r] = nc_exl3_value(nc_exl3_state_k2(w, k2, nc_exl3_step(r, c)));
         }
     }
 }
@@ -241,7 +241,7 @@ void exl3_block_out_n(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t
 
 void exl3_block_rows(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t o0, const float * suh,
                      const float * svh, float * scratch, float * rows) {
-    const int k2 = nc_exl3_k2(type), K = k2 >> 1;
+    const int k2 = nc_exl3_k2(type);
     float *   m = scratch;   // [n_in][128]: Wi[i][o0 + c]
     for (int64_t it = 0; it < (n_in >> 4); ++it) {
         for (int jt = 0; jt < 8; ++jt) {
@@ -249,7 +249,7 @@ void exl3_block_rows(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t 
             std::memcpy(w, nc_exl3_tile(blob, k2, n_out, it, (o0 >> 4) + jt), (size_t) (16 * k2));
             for (int r = 0; r < 16; ++r) {
                 float * d = m + (it * 16 + r) * 128 + jt * 16;
-                for (int c = 0; c < 16; ++c) { d[c] = nc_exl3_value(nc_exl3_state(w, K, nc_exl3_step(r, c))); }
+                for (int c = 0; c < 16; ++c) { d[c] = nc_exl3_value(nc_exl3_state_k2(w, k2, nc_exl3_step(r, c))); }
             }
         }
     }

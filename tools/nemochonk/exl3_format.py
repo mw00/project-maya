@@ -4,7 +4,8 @@
 The format is exllamav3's (include/maya/kernels/exl3.hpp): a linear layer y = W x is stored as
     y = svh * H(Wi^T H(suh * x))
 with Wi [n_in][n_out] cut in 16x16 tiles, each a tail-biting trellis of 256 K-bit steps (16 K int16 words), the
-"mul1" codebook, and H the orthonormal 128-point Hadamard transform of each 128-block. Only integer K is read.
+"mul1" codebook, and H the orthonormal 128-point Hadamard transform of each 128-block. K is 1..8 or a half-integer
+1.5 / 2.5 / 3.5 (exllamav3 1.6: step p's window ends at bit floor((p + 1) 2 K / 2), steps of KA and KA + 1 bits).
 
 Stdlib + numpy, so it runs under `python3 -I` anywhere.
 """
@@ -34,10 +35,16 @@ _ROW = (_P >> 3 & 3) * 2 + (_P & 1) + 8 * (_P >> 1 & 1)      # tile row (input) 
 _COL = (_P >> 5) + 8 * (_P >> 2 & 1)                         # tile column (output) of step p
 
 
+def k2_ok(k2: int) -> bool:
+    """The bitrates the engine reads (nc_exl3.h nc_exl3_k2_ok): K 1..8 and 1.5 / 2.5 / 3.5."""
+    return (2 <= k2 <= 16 and k2 % 2 == 0) or k2 in (3, 5, 7)
+
+
 def k2_of(words: int, what: str = "tensor") -> int:
-    """int16 words a tile -> k2 = 2 K. Integer K 1..8 only."""
-    if words % 16 or not 1 <= words // 16 <= 8:
-        raise SystemExit("%s: %d words a tile is not an integer EXL3 bitrate (16 K words, K 1..8)" % (what, words))
+    """int16 words a tile -> k2 = 2 K (16 K words: K 1..8 or 1.5 / 2.5 / 3.5)."""
+    if words % 8 or not k2_ok(words // 8):
+        raise SystemExit("%s: %d words a tile is not an EXL3 bitrate the engine reads (16 K words, K 1..8 or "
+                         "1.5 / 2.5 / 3.5)" % (what, words))
     return words // 8
 
 
@@ -59,8 +66,8 @@ def stride(k2: int, n_in: int, n_out: int) -> int:
 
 def states(words: np.ndarray, k2: int) -> np.ndarray:
     """(..., 4 k2) uint32 tile words -> (..., 256) 16-bit states in step order."""
-    K, W = k2 // 2, 4 * k2
-    b1 = (_P + 1) * K + 256 * K
+    W = 4 * k2
+    b1 = ((_P + 1) * k2) // 2 + 128 * k2            # S(p) one turn ahead: (p + 1) K, floor() for a half-integer K
     i1, i0 = (b1 - 1) >> 5, (b1 - 16) >> 5
     sh = ((i1 + 1) << 5) - b1
     m = (words[..., i0 % W].astype(np.uint64) << np.uint64(32)) | words[..., i1 % W].astype(np.uint64)
