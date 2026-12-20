@@ -17,6 +17,8 @@
 //        maya-glimmer --version | --help | --licence
 
 #include "llama.h"
+#include "llama-ext.h"     // staging API: DFlash target-layer inputs / nextn selector lattice (third_party/llama.cpp/src)
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -103,6 +105,9 @@ struct options {
     bool        swa_full = false;
     int         parallel = 1;
     std::string mmproj;
+    std::string draft;                // Muse Glimmer DFlash drafter GGUF (empty: no speculative decoding)
+    int         draft_n = -1;         // draft tokens per block (default: the drafter's block_size - 1)
+    std::string drafting = "auto";    // auto | off
 };
 
 static const char * USAGE =
@@ -122,8 +127,10 @@ static const char * USAGE =
     "  --flash-attn on|off|auto flash attention (default auto)\n"
     "  --swa-full on|off        full-size sliding-window KV cache (default off: a 2048-position ring per SWA layer)\n"
     "  --mmproj F               vision projector (accepted; image input is not enabled in this engine yet)\n"
+    "  --draft F                DFlash drafter GGUF (dflash-Muse-Glimmer-1.5-30B-*.gguf): speculative decoding\n"
+    "  --draft-n N              draft tokens per block, 1..block_size-1 (default: block_size-1)\n"
+    "  --drafting auto|off      use the --draft drafter, or decode plain tokens (default auto)\n"
     "  --parallel N             conversations at once (only 1 supported)\n"
-    "  --drafting MODE          accepted (no drafting in this engine)\n"
     "  --ablate F | --ablate-default on|off   accepted (no ablation direction in this engine)\n"
     "  --layer-split L          accepted (llama.cpp splits the layers itself: --tensor-split)\n"
     "  --reserve-gb F           accepted (ignored)\n"
@@ -147,7 +154,18 @@ static bool parse_args(int argc, char ** argv, options & o, std::string & err) {
             continue;
         }
         if (a == "--backend") { if (i + 1 < argc) { ++i; } continue; }        // cuda or cpu: llama.cpp decides itself
-        if (a == "--drafting" || a == "--draft" || a == "--spec-min-p" || a == "--prompt-cache" || a == "--mixed-gpus") {
+        if (a == "--drafting") { if (i + 1 < argc) { o.drafting = argv[++i]; } continue; }
+        if (a == "--draft" || a == "--draft-model") {
+            if (i + 1 < argc) { o.draft = argv[++i]; } else { err = a + " needs a file"; return false; }
+            continue;
+        }
+        if (a == "--draft-n") {
+            long long v = 0;
+            if (i + 1 >= argc || !to_int(argv[++i], v) || v < 0) { err = "--draft-n needs a number from 0 up"; return false; }
+            o.draft_n = (int) v;
+            continue;
+        }
+        if (a == "--spec-min-p" || a == "--prompt-cache" || a == "--mixed-gpus") {
             if (i + 1 < argc) { ++i; }
             continue;
         }
@@ -224,6 +242,27 @@ static const char * LICENCE_TEXT =
 
 // ---------------------------------------------------------------------------------------------------------------
 // the engine state
+struct draft_state {
+    bool                 enabled = false;
+    llama_model *        model = nullptr;          // the DFlash drafter (2.8B: 5 layers, SWA 2048, block diffusion)
+    llama_context *      ctx = nullptr;
+    const llama_vocab *  vocab = nullptr;
+    int                  n_embd_dec = 0;           // drafter hidden size (selector lattice row width)
+    int                  n_embd_tgt = 0;           // target hidden size
+    int                  n_embd_enc = 0;           // target_layers_n * n_embd_tgt (the drafter's injected input)
+    const int32_t *      target_layers = nullptr;
+    uint32_t             target_layers_n = 0;
+    int                  block_size = 16;
+    int                  selector_top_k = 0;       // DFlash2's selector lattice (0: plain DFlash)
+    int                  n_max = 0;                // draft tokens per block
+    int                  n_batch = 0;              // drafter context batch (also the injection chunk)
+    llama_token          mask_token = 0;
+    bool                 is_dflash2 = false;
+    bool                 causal_attn = false;
+    llama_batch          noise{};                  // [anchor, mask * n_draft]
+    llama_batch          inject{};                 // draft KV injection (embd = concatenated target layer inputs)
+};
+
 struct engine_state {
     int                   chunk = 2048;
     int                   ubatch = 512;
@@ -234,6 +273,7 @@ struct engine_state {
     llama_batch           batch{};
     int                   batch_cap = 0;
     std::vector<llama_token> seq;   // prompt + generated tokens the KV cache holds (sequence 0)
+    draft_state           draft;
 
     // the queue of stdin lines (a reader thread feeds it; the generation loop drains STOP between steps)
     std::mutex              q_mu;
@@ -315,13 +355,16 @@ static const float * logits_row(engine_state * S) {
     return logits;
 }
 
-static llama_token sample_token(engine_state * S, const samp_params & sp, std::mt19937 & rng,
-                                const std::vector<llama_token> & recent) {
-    const int n = S->n_vocab;
-    const float * src = logits_row(S);
-    std::vector<float> v(src, src + n);
+static llama_token sample_row(const float * src, int n, const samp_params & sp, std::mt19937 & rng,
+                              const std::vector<llama_token> & recent) {
+    static std::vector<float> vb;
+    static std::vector<std::pair<float, int>> cand;
+    static std::vector<double> p;
+    const float * v = src;
 
     if (sp.penalties_on()) {
+        vb.assign(src, src + n);
+        v = vb.data();
         const int win = sp.penalty_last_n < 0 ? (int) recent.size() : std::min<int>((int) recent.size(), sp.penalty_last_n);
         // count + apply in llama.cpp's way: repeat penalty scales, freq/present subtract
         std::vector<std::pair<llama_token, int>> counts;
@@ -334,11 +377,11 @@ static llama_token sample_token(engine_state * S, const samp_params & sp, std::m
             const int c = (int) (b - a);
             if (t >= 0 && t < n) {
                 if (sp.penalty_repeat != 1.0) {
-                    if (v[(size_t) t] <= 0) { v[(size_t) t] = (float) (v[(size_t) t] * sp.penalty_repeat); }
-                    else                    { v[(size_t) t] = (float) (v[(size_t) t] / sp.penalty_repeat); }
+                    if (vb[(size_t) t] <= 0) { vb[(size_t) t] = (float) (vb[(size_t) t] * sp.penalty_repeat); }
+                    else                     { vb[(size_t) t] = (float) (vb[(size_t) t] / sp.penalty_repeat); }
                 }
-                if (sp.penalty_freq != 0.0)    { v[(size_t) t] = (float) (v[(size_t) t] - sp.penalty_freq * c); }
-                if (sp.penalty_present != 0.0) { v[(size_t) t] = (float) (v[(size_t) t] - sp.penalty_present); }
+                if (sp.penalty_freq != 0.0)    { vb[(size_t) t] = (float) (vb[(size_t) t] - sp.penalty_freq * c); }
+                if (sp.penalty_present != 0.0) { vb[(size_t) t] = (float) (vb[(size_t) t] - sp.penalty_present); }
             }
             a = b;
         }
@@ -346,20 +389,26 @@ static llama_token sample_token(engine_state * S, const samp_params & sp, std::m
 
     if (sp.temperature <= 0.0) {  // greedy
         int best = 0;
-        for (int i = 1; i < n; ++i) { if (v[(size_t) i] > v[(size_t) best]) { best = i; } }
+        for (int i = 1; i < n; ++i) { if (v[i] > v[best]) { best = i; } }
         return (llama_token) best;
     }
 
     // order by logit, top_k, then temperature, then top_p, then min_p
-    std::vector<int> idx(n);
-    for (int i = 0; i < n; ++i) { idx[(size_t) i] = i; }
-    std::partial_sort(idx.begin(), idx.begin() + std::min<int>(n, sp.top_k > 0 ? sp.top_k : n), idx.end(),
-                      [&](int a, int b) { return v[(size_t) a] > v[(size_t) b]; });
+    // (top-k by nth_element over (logit, id) pairs: ~10x faster than a partial sort over 202k ids per token)
     const int k = sp.top_k > 0 ? std::min<int>(n, sp.top_k) : n;
-    const double mx = v[(size_t) idx[0]];
-    std::vector<double> p((size_t) k);
+    cand.resize((size_t) n);
+    for (int i = 0; i < n; ++i) { cand[(size_t) i] = { v[i], i }; }
+    const auto by_logit = [](const std::pair<float, int> & a, const std::pair<float, int> & b) {
+        return a.first > b.first;
+    };
+    if (k < n) {
+        std::nth_element(cand.begin(), cand.begin() + k, cand.end(), by_logit);
+    }
+    std::sort(cand.begin(), cand.begin() + k, by_logit);
+    const double mx = cand[0].first;
+    p.resize((size_t) k);
     double z = 0.0;
-    for (int i = 0; i < k; ++i) { p[(size_t) i] = std::exp((v[(size_t) idx[(size_t) i]] - mx) / sp.temperature); z += p[(size_t) i]; }
+    for (int i = 0; i < k; ++i) { p[(size_t) i] = std::exp((cand[(size_t) i].first - mx) / sp.temperature); z += p[(size_t) i]; }
     for (int i = 0; i < k; ++i) { p[(size_t) i] /= z; }
     // top_p: keep the smallest prefix whose mass reaches top_p
     int keep = k;
@@ -381,9 +430,14 @@ static llama_token sample_token(engine_state * S, const samp_params & sp, std::m
     double r = uni(rng) * tot;
     for (int i = 0; i < keep; ++i) {
         r -= p[(size_t) i];
-        if (r <= 0.0) { return (llama_token) idx[(size_t) i]; }
+        if (r <= 0.0) { return (llama_token) cand[(size_t) i].second; }
     }
-    return (llama_token) idx[(size_t) (keep - 1)];
+    return (llama_token) cand[(size_t) (keep - 1)].second;
+}
+
+static llama_token sample_token(engine_state * S, const samp_params & sp, std::mt19937 & rng,
+                                const std::vector<llama_token> & recent) {
+    return sample_row(logits_row(S), S->n_vocab, sp, rng, recent);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -399,6 +453,232 @@ static bool decode_chunk(engine_state * S, const std::vector<llama_token> & ids,
         b.n_seq_id[(size_t) i] = 1;
         b.seq_id[(size_t) i][0] = 0;
         b.logits[(size_t) i]   = (want_logits && i == n - 1) ? 1 : 0;
+    }
+    const int rc = llama_decode(S->ctx, b);
+    if (rc != 0) {
+        say(fmt("maya-glimmer: llama_decode failed (%d) at position %d (%d tokens)", rc, off, n));
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DFlash speculative decoding: the drafter (2.8B, 5 layers, SWA 2048, block diffusion) reads the target model's
+// layer inputs (target_layers: 2, 14, 26, 38, 50) into its own KV cache, drafts a whole block of tokens in one
+// forward pass, and the target verifies the block in one batched decode.  The target still samples every emitted
+// token itself (greedy or sampled), so the output distribution is the target's own; the drafter only saves decodes.
+static bool load_draft(engine_state * S, const options & o, const llama_model_params & mp, std::string & err) {
+    if (o.draft.empty() || o.drafting == "off" || o.drafting == "none" || o.drafting == "0" ||
+        o.drafting == "false") {
+        return true;                                   // (no drafter, or --drafting off)
+    }
+    draft_state & D = S->draft;
+    if (o.draft_n == 0) {
+        return true;                                   // (--draft-n 0: drafting off)
+    }
+    llama_model_params dmp = llama_model_default_params();
+    dmp.n_gpu_layers = o.ngl;
+    dmp.split_mode   = mp.split_mode;
+    dmp.tensor_split = mp.tensor_split;
+    // the drafter on one GPU: its 6 layers split across two cards cost a cross-device copy and sync on every draft
+    // pass; take the card with the most free memory now (the target model and context are already loaded)
+    static std::vector<ggml_backend_dev_t> ddevs;
+    {
+        ggml_backend_dev_t best = nullptr;
+        size_t best_free = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+            size_t fr = 0, tot = 0;
+            ggml_backend_dev_memory(dev, &fr, &tot);
+            if (!best || fr > best_free) { best = dev; best_free = fr; }
+        }
+        if (best) {
+            ddevs.clear();
+            ddevs.push_back(best);
+            ddevs.push_back(nullptr);
+            dmp.devices = ddevs.data();
+            dmp.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        }
+    }
+    D.model = llama_model_load_from_file(o.draft.c_str(), dmp);
+    if (!D.model) {
+        err = "could not load the draft model: " + o.draft;
+        return false;
+    }
+    D.vocab         = llama_model_get_vocab(D.model);
+    D.n_embd_dec    = (int) llama_model_n_embd(D.model);
+    D.n_embd_tgt    = (int) llama_model_n_embd(S->model);
+    D.target_layers = llama_model_target_layer_ids(D.model);
+    D.target_layers_n = llama_model_target_layer_ids_n(D.model);
+    if (!D.target_layers || D.target_layers_n == 0) {
+        err = "draft model has no target_layers: " + o.draft;
+        return false;
+    }
+    if ((int) llama_vocab_n_tokens(D.vocab) != S->n_vocab) {
+        err = "draft model's vocabulary differs from the model's: " + o.draft;
+        return false;
+    }
+    D.n_embd_enc = (int) D.target_layers_n * D.n_embd_tgt;
+    D.block_size = 16;
+    {
+        char buf[64] = {};
+        if (llama_model_meta_val_str(D.model, "dflash.block_size", buf, sizeof buf) >= 0) {
+            D.block_size = std::atoi(buf);
+        }
+        if (llama_model_meta_val_str(D.model, "dflash.attention.causal", buf, sizeof buf) >= 0) {
+            D.causal_attn = std::strcmp(buf, "true") == 0;
+        }
+    }
+    D.selector_top_k = llama_model_dflash_selector_top_k(D.model);
+    D.is_dflash2     = D.selector_top_k > 0;
+    D.mask_token     = llama_vocab_mask(D.vocab);
+    D.n_max = o.draft_n > 0 ? std::min(o.draft_n, D.block_size - 1) : D.block_size - 1;
+    if (D.n_max < 1) {
+        say("maya-glimmer: drafting: off (--draft-n 0)");
+        return true;
+    }
+
+    const int dbatch = std::max(32, o.ubatch > 0 ? o.ubatch : 512);
+    llama_context_params dcp = llama_context_default_params();
+    dcp.n_ctx          = (uint32_t) llama_n_ctx(S->ctx);
+    dcp.n_batch        = (uint32_t) dbatch;
+    dcp.n_ubatch       = (uint32_t) dbatch;
+    dcp.n_seq_max      = 1;
+    dcp.n_threads      = o.threads;
+    dcp.n_threads_batch = o.threads;
+    dcp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;   // (DFlash's block attention needs it: -fa on)
+    dcp.swa_full        = o.swa_full;
+    dcp.offload_kqv     = true;
+    dcp.ctx_other       = S->ctx;
+    dcp.n_rs_seq        = 0;
+    D.ctx = llama_init_from_model(D.model, dcp);
+    if (!D.ctx) {
+        err = "could not create the draft context";
+        return false;
+    }
+    for (uint32_t k = 0; k < D.target_layers_n; ++k) {
+        llama_set_embeddings_layer_inp(S->ctx, (uint32_t) D.target_layers[k], true);
+    }
+    llama_set_embeddings_nextn(D.ctx, true, /*masked*/ !D.is_dflash2);
+    llama_set_causal_attn(D.ctx, D.causal_attn);
+    D.noise = llama_batch_init(D.n_max + 1, 0, 1);
+    D.n_batch = dbatch;
+    D.inject  = llama_batch_init(dbatch, D.n_embd_enc, 1);
+    D.enabled = true;
+    // (bench's drafting_choice reads the first line: "drafting: ...")
+    say(fmt("drafting: DFlash%s block diffusion (%d-position block)", D.is_dflash2 ? "2" : "", D.block_size));
+    say(fmt("maya-glimmer: drafting: up to %d draft tokens, %u target layers, selector top-%d", D.n_max,
+            D.target_layers_n, D.selector_top_k));
+    return true;
+}
+
+// target layer inputs of the last target decode -> the drafter's KV cache (the positions start at start_pos)
+static bool draft_process(engine_state * S, int start_pos, int n_tokens) {
+    draft_state & D = S->draft;
+    if (!D.enabled) {
+        return true;
+    }
+    int off = 0;
+    while (off < n_tokens) {
+        const int n = std::min(D.n_batch, n_tokens - off);
+        llama_batch & b = D.inject;
+        b.n_tokens = n;
+        for (uint32_t k = 0; k < D.target_layers_n; ++k) {
+            const float * layer = llama_get_embeddings_layer_inp(S->ctx, (uint32_t) D.target_layers[k]);
+            if (!layer) {
+                say("maya-glimmer: draft: a target layer input was not extracted; drafting off");
+                D.enabled = false;
+                return false;
+            }
+            for (int i = 0; i < n; ++i) {
+                float * dst = b.embd + (size_t) i * D.n_embd_enc + (size_t) k * D.n_embd_tgt;
+                const float * src = layer + (size_t) (off + i) * D.n_embd_tgt;
+                std::memcpy(dst, src, (size_t) D.n_embd_tgt * sizeof(float));
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            b.pos[i] = (llama_pos) (start_pos + off + i);
+            b.n_seq_id[i] = 1;
+            b.seq_id[i][0] = 0;
+            b.logits[i] = 0;
+        }
+        const int rc = llama_decode(D.ctx, b);
+        if (rc != 0) {
+            say(fmt("maya-glimmer: draft injection decode failed (%d) at position %d; drafting off", rc, start_pos + off));
+            D.enabled = false;
+            return false;
+        }
+        off += n;
+    }
+    return true;
+}
+
+// one draft block: noise = [id_last, <mask> * n_draft] at pos0.. ; DFlash2 reads its selector lattice, plain DFlash
+// takes the argmax of each row's logits
+static bool draft_generate(engine_state * S, llama_token id_last, llama_pos pos0, int n_draft,
+                           std::vector<llama_token> & out) {
+    draft_state & D = S->draft;
+    out.clear();
+    if (!D.enabled || n_draft <= 0) {
+        return true;
+    }
+    n_draft = std::min(n_draft, D.n_max);
+    const int n = n_draft + 1;
+    llama_batch & b = D.noise;
+    b.n_tokens = n;
+    for (int i = 0; i < n; ++i) {
+        b.token[i] = i == 0 ? id_last : D.mask_token;
+        b.pos[i] = pos0 + i;
+        b.n_seq_id[i] = 1;
+        b.seq_id[i][0] = 0;
+        b.logits[i] = D.is_dflash2 ? 0 : 1;
+    }
+    const int rc = llama_decode(D.ctx, b);
+    if (rc != 0) {
+        say(fmt("maya-glimmer: draft decode failed (%d); drafting off", rc));
+        D.enabled = false;
+        return false;
+    }
+    if (D.is_dflash2) {
+        const float * lattice = llama_get_embeddings_nextn(D.ctx);
+        if (!lattice) {
+            say("maya-glimmer: draft produced no selector lattice; drafting off");
+            D.enabled = false;
+            return false;
+        }
+        int32_t predecessor = 0;
+        for (int i = 1; i < n; ++i) {
+            const float * row = lattice + (size_t) i * D.n_embd_dec;
+            const float * scores = row + D.selector_top_k + (size_t) predecessor * D.selector_top_k;
+            predecessor = (int32_t) (std::max_element(scores, scores + D.selector_top_k) - scores);
+            out.push_back((llama_token) row[predecessor]);
+        }
+    } else {
+        for (int i = 1; i < n; ++i) {
+            const float * row = llama_get_logits_ith(D.ctx, i);
+            llama_token best = 0;
+            float bv = -INFINITY;
+            for (int v = 0; v < S->n_vocab; ++v) {
+                if (row[v] > bv) { bv = row[v]; best = (llama_token) v; }
+            }
+            out.push_back(best);
+        }
+    }
+    return true;
+}
+
+static bool decode_batch_all(engine_state * S, const llama_token * toks, int n, int off) {
+    if (n <= 0) { return true; }
+    if (n > S->batch_cap) { return false; }
+    llama_batch & b = S->batch;
+    b.n_tokens = n;
+    for (int i = 0; i < n; ++i) {
+        b.token[(size_t) i]    = toks[i];
+        b.pos[(size_t) i]      = (llama_pos) (off + i);
+        b.n_seq_id[(size_t) i] = 1;
+        b.seq_id[(size_t) i][0] = 0;
+        b.logits[(size_t) i]   = 1;
     }
     const int rc = llama_decode(S->ctx, b);
     if (rc != 0) {
@@ -498,6 +778,9 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
         if (reused < (int) S->seq.size()) {
             llama_memory_t mem = llama_get_memory(S->ctx);
             llama_memory_seq_rm(mem, 0, (llama_pos) reused, -1);
+            if (S->draft.ctx) {
+                llama_memory_seq_rm(llama_get_memory(S->draft.ctx), 0, (llama_pos) reused, -1);
+            }
             S->seq.resize((size_t) reused);
         }
     }
@@ -512,6 +795,9 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
         if (!decode_chunk(S, ids, off, n, true)) {
             emit("ERR prompt decode failed\nDONE 0 " + std::to_string(n_prompt) + " 0.0 0.0 cancel 0 0 0 0 0\n");
             return;
+        }
+        if (S->draft.enabled) {
+            draft_process(S, off, n);              // (the drafter's KV cache gets these tokens' target features)
         }
         done += n;
         S->seq.assign(ids.begin(), ids.begin() + off + n);
@@ -530,55 +816,196 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
     std::mt19937 rng(sp.seed >= 0 ? (uint32_t) sp.seed : std::random_device{}());
     long long n_gen = 0;
     std::string finish;
-    int force_next = -1;      // a token the engine must write (think_budget)
-    bool think_closed = false;
-    bool pending = false;     // the last sampled token is in S->seq but not in the KV cache yet (popped below)
+    long long draft_accepted = 0, draft_offered = 0;
+    long long spec_blocks = 0;
+    double t_draft = 0.0, t_verify = 0.0, t_inject = 0.0, t_sample = 0.0;
+    long long n_samples = 0;
     std::vector<llama_token> recent;  // generated tokens for the penalties (the prompt's tail is added once)
     {
         const int w = sp.penalty_last_n < 0 ? n_prompt : std::min<int>(n_prompt, sp.penalty_last_n);
         if (sp.penalties_on() && w > 0) { recent.assign(ids.end() - w, ids.end()); }
     }
-    while (n_gen < max_new) {
-        llama_token tok = -1;
-        if (force_next >= 0) {
-            tok = (llama_token) force_next;
-            force_next = -1;
-        } else {
-            if (sp.think_budget > 0 && !think_closed && n_gen == sp.think_budget) {
-                // the budget is spent and think_end did not come: write it now (PROTOCOL 6.2)
-                if (sp.think_end >= 0) { tok = (llama_token) sp.think_end; think_closed = true; }
-                else { tok = sample_token(S, sp, rng, recent); }
-            } else {
-                tok = sample_token(S, sp, rng, recent);
-            }
-        }
-        if (tok < 0 || tok >= S->n_vocab) { finish = "cancel"; break; }
-        if (tok == sp.think_end || (sp.think_end_also >= 0 && tok == sp.think_end_also)) { think_closed = true; }
-        emit(fmt("T %d\n", (int) tok));
-        S->seq.push_back(tok);
-        recent.push_back(tok);
-        ++n_gen;
-        pending = true;
-        if (llama_vocab_is_eog(S->vocab, tok)) { finish = "stop"; break; }
-        if (n_gen >= max_new) { finish = "length"; break; }
-        if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
-        // the next step decodes this token and asks for the logits of it
-        if (!decode_chunk(S, S->seq, (int) S->seq.size() - 1, 1, true)) {
+    const double t_spec0 = now_ms();
+    double t_trim = 0.0;
+    bool spec_ran = false;
+    if (S->draft.enabled && sp.think_budget <= 0 && max_new > 1) {
+        // DFlash speculative decoding: the target samples every emitted token itself (the same sampler as the plain
+        // loop), so the answers are the target's own; a block of drafts accepted in one batched decode is the speed.
+        spec_ran = true;
+        const double ts0 = now_ms();
+        llama_token tok = sample_token(S, sp, rng, recent);
+        t_sample += now_ms() - ts0;
+        ++n_samples;
+        if (tok < 0 || tok >= S->n_vocab) {
             finish = "cancel";
-            break;
+        } else {
+            emit(fmt("T %d\n", (int) tok));
+            recent.push_back(tok);
+            ++n_gen;
+            if (llama_vocab_is_eog(S->vocab, tok)) { finish = "stop"; }
+            else if (n_gen >= max_new) { finish = "length"; }
+            else if (poll_interrupt(S, quit)) { finish = "cancel"; }
         }
-        pending = false;
-        if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
+        llama_token id_last = tok;                 // emitted, not decoded yet
+        std::vector<llama_token> draft;
+        while (finish.empty() && n_gen < max_new) {
+            const int left = (int) (max_new - n_gen);
+            const int off = (int) S->seq.size();
+            int n_draft = left > 1 && S->draft.enabled ? std::min(S->draft.n_max, left - 1) : 0;
+            draft.clear();
+            if (n_draft > 0) {
+                const double td0 = now_ms();
+                const bool ok_draft = draft_generate(S, id_last, (llama_pos) off, n_draft, draft);
+                t_draft += now_ms() - td0;
+                if (!ok_draft) {
+                    draft.clear();
+                }
+                if (S->draft.ctx) {
+                    // the noise block's draft-side KV is not kept: the verification batch injects the target
+                    // features at these positions instead
+                    const double tz0 = now_ms();
+                    llama_memory_seq_rm(llama_get_memory(S->draft.ctx), 0, (llama_pos) off, -1);
+                    t_trim += now_ms() - tz0;
+                }
+                if ((int) draft.size() > n_draft) { draft.resize((size_t) n_draft); }
+                n_draft = (int) draft.size();
+            }
+            if (n_draft <= 0) {
+                // plain single step: decode id_last, sample the next token
+                if (!decode_batch_all(S, &id_last, 1, off)) { finish = "cancel"; break; }
+                S->seq.push_back(id_last);
+                tok = sample_token(S, sp, rng, recent);
+                if (tok < 0 || tok >= S->n_vocab) { finish = "cancel"; break; }
+                emit(fmt("T %d\n", (int) tok));
+                recent.push_back(tok);
+                ++n_gen;
+                id_last = tok;
+                if (llama_vocab_is_eog(S->vocab, tok)) { finish = "stop"; break; }
+                if (n_gen >= max_new) { finish = "length"; break; }
+                if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
+                continue;
+            }
+            // verify [id_last, draft...] in one target decode; the same batch's layer inputs extend the drafter KV
+            std::vector<llama_token> bt;
+            bt.reserve(draft.size() + 1);
+            bt.push_back(id_last);
+            bt.insert(bt.end(), draft.begin(), draft.end());
+            const int nv = (int) bt.size();
+            const double tv0 = now_ms();
+            const bool ok_verify = decode_batch_all(S, bt.data(), nv, off);
+            t_verify += now_ms() - tv0;
+            if (!ok_verify) { finish = "cancel"; break; }
+            int M = 0;                             // accepted draft tokens
+            llama_token last = id_last;
+            std::vector<llama_token> emitted;
+            emitted.reserve((size_t) nv);
+            for (int i = 0; i < nv; ++i) {
+                const float * row = llama_get_logits_ith(S->ctx, i);
+                if (!row) { finish = "cancel"; break; }
+                const double ts1 = now_ms();
+                const llama_token a = sample_row(row, S->n_vocab, sp, rng, recent);
+                t_sample += now_ms() - ts1;
+                ++n_samples;
+                if (a < 0 || a >= S->n_vocab) { finish = "cancel"; break; }
+                emitted.push_back(a);
+                recent.push_back(a);
+                ++n_gen;
+                last = a;
+                if (llama_vocab_is_eog(S->vocab, a)) { finish = "stop"; break; }
+                if (n_gen >= max_new) { finish = "length"; break; }
+                if (i < n_draft) {
+                    if (a == draft[(size_t) i]) { ++M; continue; }
+                    break;                         // the target disagreed: the token it sampled is the next one
+                }
+                break;                             // all drafts accepted: a is the bonus token
+            }
+            if (!emitted.empty()) {
+                std::string tls;
+                tls.reserve(emitted.size() * 10);
+                for (llama_token x : emitted) { tls += fmt("T %d\n", (int) x); }
+                emit(tls);
+            }
+            draft_offered += n_draft;
+            draft_accepted += M;
+            // keep the KV caches exactly: the decoded prefix, id_last, the M accepted drafts
+            const int keep = off + 1 + M;
+            const double tt0 = now_ms();
+            llama_memory_seq_rm(llama_get_memory(S->ctx), 0, (llama_pos) keep, -1);
+            t_trim += now_ms() - tt0;
+            // only the accepted tokens' target features extend the drafter's KV (rows 0..M of the batch: id_last,
+            // then the M accepted drafts) - rejected drafts were never pasted in
+            const double ti0 = now_ms();
+            if (S->draft.enabled) {
+                draft_process(S, off, M + 1);
+            }
+            t_inject += now_ms() - ti0;
+            ++spec_blocks;
+            S->seq.resize((size_t) off);
+            S->seq.push_back(id_last);
+            for (int i = 0; i < M; ++i) { S->seq.push_back(draft[(size_t) i]); }
+            id_last = last;
+            if (finish.empty() && poll_interrupt(S, quit)) { finish = "cancel"; }
+        }
     }
-    if (pending && !S->seq.empty()) { S->seq.pop_back(); }   // (keep S->seq exactly what the KV cache holds)
+    if (!spec_ran) {
+        int force_next = -1;      // a token the engine must write (think_budget)
+        bool think_closed = false;
+        bool pending = false;     // the last sampled token is in S->seq but not in the KV cache yet (popped below)
+        while (n_gen < max_new) {
+            llama_token tok = -1;
+            if (force_next >= 0) {
+                tok = (llama_token) force_next;
+                force_next = -1;
+            } else {
+                if (sp.think_budget > 0 && !think_closed && n_gen == sp.think_budget) {
+                    // the budget is spent and think_end did not come: write it now (PROTOCOL 6.2)
+                    if (sp.think_end >= 0) { tok = (llama_token) sp.think_end; think_closed = true; }
+                    else { tok = sample_token(S, sp, rng, recent); }
+                } else {
+                    tok = sample_token(S, sp, rng, recent);
+                }
+            }
+            if (tok < 0 || tok >= S->n_vocab) { finish = "cancel"; break; }
+            if (tok == sp.think_end || (sp.think_end_also >= 0 && tok == sp.think_end_also)) { think_closed = true; }
+            emit(fmt("T %d\n", (int) tok));
+            S->seq.push_back(tok);
+            recent.push_back(tok);
+            ++n_gen;
+            pending = true;
+            if (llama_vocab_is_eog(S->vocab, tok)) { finish = "stop"; break; }
+            if (n_gen >= max_new) { finish = "length"; break; }
+            if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
+            // the next step decodes this token and asks for the logits of it
+            if (!decode_chunk(S, S->seq, (int) S->seq.size() - 1, 1, true)) {
+                finish = "cancel";
+                break;
+            }
+            pending = false;
+            if (poll_interrupt(S, quit)) { finish = "cancel"; break; }
+        }
+        if (pending && !S->seq.empty()) { S->seq.pop_back(); }   // (keep S->seq exactly what the KV cache holds)
+    }
     if (finish.empty()) { finish = "length"; }
     const double decode_ms = now_ms() - t_dec;
+    std::string draft_note;
+    if (draft_offered > 0) {
+        draft_note = fmt("; drafts %lld/%lld accepted", draft_accepted, draft_offered);
+        if (spec_blocks > 0) {
+            draft_note += fmt(", %.1f ms/block (draft %.1f, verify %.1f, inject %.1f)",
+                              (t_draft + t_verify + t_inject) / (double) spec_blocks,
+                              t_draft / (double) spec_blocks, t_verify / (double) spec_blocks,
+                              t_inject / (double) spec_blocks);
+            draft_note += fmt(", sample %.2f ms x %lld", t_sample / (double) n_samples, n_samples);
+            draft_note += fmt(", blocks %lld, trim %.1f ms, spec total %.0f ms", spec_blocks, t_trim, now_ms() - t_spec0);
+        }
+    }
     say(fmt("glimmer serve: prompt %lld tokens (%lld reused) in %.1f ms, %.1f tok/s; decode %lld tokens in %.1f ms, "
-            "%.1f tok/s; %s", (long long) n_prompt, (long long) reused, prompt_ms,
+            "%.1f tok/s; %s%s", (long long) n_prompt, (long long) reused, prompt_ms,
             prompt_ms > 0.0 ? (double) done * 1000.0 / prompt_ms : 0.0, n_gen, decode_ms,
-            decode_ms > 0.0 ? (double) n_gen * 1000.0 / decode_ms : 0.0, finish.c_str()));
-    emit(fmt("DONE %lld %lld %.1f %.1f %s 0 0 %lld 0 0\n", n_gen, (long long) n_prompt, prompt_ms, decode_ms,
-             finish.c_str(), (long long) reused));
+            decode_ms > 0.0 ? (double) n_gen * 1000.0 / decode_ms : 0.0, finish.c_str(),
+            draft_note.c_str()));
+    emit(fmt("DONE %lld %lld %.1f %.1f %s %lld %lld %lld 0 0\n", n_gen, (long long) n_prompt, prompt_ms, decode_ms,
+             finish.c_str(), draft_accepted, draft_offered, (long long) reused));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -635,6 +1062,9 @@ static bool load_model(engine_state * S, const options & o, std::string & err) {
     S->ubatch = o.ubatch;
     S->batch = llama_batch_init(std::max(o.chunk, 1), 0, 1);
     S->batch_cap = std::max(o.chunk, 1);
+    if (!load_draft(S, o, mp, err)) {
+        return false;
+    }
     return true;
 }
 
@@ -722,6 +1152,14 @@ int main(int argc, char ** argv) {
         // unknown control line: ignore (the server tolerates it)
     }
 
+    if (S.draft.ctx) {
+        llama_batch_free(S.draft.noise);
+        llama_batch_free(S.draft.inject);
+        llama_free(S.draft.ctx);
+    }
+    if (S.draft.model) {
+        llama_model_free(S.draft.model);
+    }
     llama_batch_free(S.batch);
     llama_free(S.ctx);
     llama_model_free(S.model);

@@ -5,17 +5,20 @@ Muse Glimmer 1.5 30B is Meta Superintelligence Labs' open-weight hybrid-attentio
 KV heads, head dim 128, SwiGLU, vocabulary 202,048, up to 1 M tokens of context, Apache-2.0).  This branch adds a Maya
 engine for it, **maya-glimmer**, and the server-side support its chat format needs.
 
-> **Status: draft PR, not finished.**  Text chat, reasoning, tool calls, streaming and prompt-prefix reuse work on
-> CUDA (tested on 2× RTX 3090, Q8_0, 512K context, f16 KV, ~23–24 tok/s decode).  Vision, drafting (DFlash-2/MTP),
-> more than one conversation at a time and `thinking_budget` are not implemented yet; `maya.py --setup` does not yet
-> offer the model (write the config by hand, below).  Hardware testers welcome — open an issue or comment on the PR.
+> **Status: draft PR, not finished.**  Text chat, reasoning, tool calls, streaming, prompt-prefix reuse and **DFlash2
+> speculative decoding** work on CUDA (tested on 2× RTX 3090, Q8_0, 512K context, f16 KV: ~23–24 tok/s decode plain,
+> 58–106 tok/s decode with the drafter).  Vision, more than one conversation at a time and `thinking_budget` are not
+> implemented yet; `maya.py --setup` does not yet offer the model (write the config by hand, below).  Hardware testers
+> welcome — open an issue or comment on the PR.
 
 ## What it is
 
 - **Engine:** `src/glimmer/glimmer_main.cpp` → `maya-glimmer`.  It speaks Maya's stdio protocol (`INFO / READY / GEN /
   PP / T / DONE / STOP`) and runs the model through **llama.cpp's muse-glimmer graph** — the same weights, quants and
   kernels llama.cpp uses — from the checkout in `third_party/llama.cpp`.  The conversation cache is llama.cpp's KV
-  cache; a prompt that continues the previous one reads only its new tail (prefix reuse by token ids).
+  cache; a prompt that continues the previous one reads only its new tail (prefix reuse by token ids).  With
+  `--draft <dflash.gguf>` it also runs DFlash2 speculative decoding: the drafter proposes 16-token blocks and the
+  target verifies them in one batched decode (sampling every emitted token itself).
 - **Build:** `cmake/glimmer.cmake` adds the `maya-glimmer` target, linked to a llama.cpp build
   (`MAYA_GLIMMER_LLAMA_DIR`).  `-DMAYA_GLIMMER_ONLY=ON` builds just this target.
 - **Chat format:** the model's own template (`tools/glimmer/chat_template.jinja`, copied from the GGUF) is the
@@ -83,6 +86,11 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
    That writes `<model-dir>/maya-glimmer/tokenizer/{vocab.json,merges.txt,token_type.json,tokenizer.json,
    chat_template.jinja}`.
 
+   **Optional drafter (DFlash2, for speculative decoding):** `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (2.96 GB) or
+   `-Q4_0.gguf` (1.57 GB) from `ggml-org/Muse-Glimmer-1.5-30B-GGUF`; put it anywhere and pass its path to
+   `--draft`.  The drafter is the base model's (2.8 B, 5 layers, SWA 2048, 16-position block diffusion); it also
+   drafts well for the uncensored weights (see the speeds below).  Without `--draft` the engine decodes plain.
+
 4. **Config** (`maya-glimmer.json`, git-ignored like Maya's other run configs).  Example for two 24 GB cards:
 
    ```json
@@ -92,7 +100,9 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
      "gpu": [0, 1],
      "args": ["--serve", "--model", "D:\\AI\\Models\\Muse-Glimmer-1.5-30B-Uncensored\\Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf",
               "--max-context", "524288", "--kv", "f16", "--gpu-layers", "999", "--tensor-split", "0.5,0.5",
-              "--prefill-chunk", "2048", "--ubatch", "512", "--cpu-threads", "8", "--flash-attn", "auto"],
+              "--prefill-chunk", "2048", "--ubatch", "512", "--cpu-threads", "8", "--flash-attn", "auto",
+              "--draft", "D:\\AI\\Models\\Muse-Glimmer-1.5-30B-Uncensored\\dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+              "--drafting", "auto"],
      "cwd": "D:\\AI\\project-maya",
      "tokenizer": "D:\\AI\\Models\\Muse-Glimmer-1.5-30B-Uncensored\\maya-glimmer\\tokenizer",
      "chat_template": "D:\\AI\\Models\\Muse-Glimmer-1.5-30B-Uncensored\\maya-glimmer\\tokenizer\\chat_template.jinja",
@@ -146,20 +156,47 @@ quiet-machine gate), context 16K, f16 KV:
 A quiet-machine `--bench` of the Q8_0 two-card config is still to do; hardware reports (other GPUs, quants, context
 sizes, throughput) are welcome.
 
+### With DFlash2 speculative decoding
+
+The same 2×3090 Q8_0 config with `--draft dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` (drafter on one card, 2.8 GiB; GPU
+memory 21.2 + 23.3 GiB in all at 512K f16 KV).  The drafter proposes a 16-token block per forward pass, seeded with
+the target model's layer inputs (layers 2, 14, 26, 38, 50); the target verifies the block in one batched decode and
+still samples every token it emits, so the output distribution is the target's own.  Greedy, `reasoning_effort: low`,
+short prompts through the API:
+
+| prompt | generated tokens | decode tok/s | drafts accepted | blocks |
+| --- | ---: | ---: | ---: | ---: |
+| "Name the largest planet …" | 43 | 81.1 | 37 / 75 (49%) | 5 |
+| "Write a haiku about winter …" | 200 | 71.7 | 159 / 600 (27%) | 40 |
+| "What is 17 * 23?" | 38 | 106.3 | 32 / 75 (43%) | 5 |
+| "Explain in two sentences why the sky is blue." | 113 | 57.7 | 84 / 420 (20%) | 28 |
+
+Prompt reading with the drafter (new tokens actually read, same prompts as the plain table above): 2K 1,727 tok/s,
+7.5K total 1,699, 14.8K 1,591, 29.4K 1,503 — about 7–26% slower than plain, since every prompt token also passes
+through the drafter's KV injection.  Decode on those 96-token generations: 43.5–48.8 tok/s against 21.9–22.7 plain.
+
+So decode is **2.5–4.7× faster** depending on how predictable the text is (acceptance 20–50% on this uncensored
+fine-tune with the base model's drafter), and prompt reading is 0–26% slower.  `--drafting off` (or no `--draft`)
+decodes plain; `--draft-n` (default 15) trades a larger verify batch for fewer drafting rounds (8 measured slower
+here).
+
 ## Engine options (`maya-glimmer --help`)
 
 - `--model F` — the GGUF; `--max-context N` — positions (default: trained context); `--kv f16|q8|q4`
 - `--gpus LIST`, `--tensor-split A,B`, `--ngl N`, `--prefill-chunk N`, `--ubatch N`, `--cpu-threads N`,
   `--flash-attn on|off|auto`, `--swa-full on|off`
+- `--draft F` — DFlash drafter GGUF (e.g. `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`): speculative decoding;
+  `--draft-n N` draft tokens per block (default block_size-1 = 15; 0 disables); `--drafting auto|off`
 - `--mmproj F` is accepted but image input is **not enabled** in this engine yet (text only).
-- `--drafting`, `--ablate`, `--layer-split`, `--reserve-gb`, `--parallel > 1`: accepted/ignored (single conversation,
-  no drafting, no ablation).
+- `--ablate`, `--layer-split`, `--reserve-gb`, `--parallel > 1`: accepted/ignored (single conversation, no ablation).
 - `--info` prints what the loader sees; `--version`, `--licence`.
 
 ## Known limits / next steps
 
 - **Vision:** ViT-G/14 perception encoder (mmproj) not wired in; `GENI` image prompts answer `ERR`.
-- **Drafting:** no DFlash-2 drafter yet; decode is plain autoregressive.
+- **Drafter:** the DFlash2 drafter is the base model's (2.8 B); on the uncensored weights acceptance is 20–50%,
+  content dependent.  Only `--draft-n` block length is tunable; a drafter fine-tuned on the uncensored weights
+  would likely accept more.
 - **Thinking budget:** the config's `thinking_budget` is not applied (the parser reads the model's own `to=self` /
   `<|eom|>` bounds; `/health` reports no budget support).  With a very small `max_tokens` (a couple of hundred) at
   `high`/`max` effort the answer can be cut inside the reasoning (empty content, `finish_reason: "length"`): use
