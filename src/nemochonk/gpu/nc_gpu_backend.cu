@@ -26844,10 +26844,12 @@ class cuda_backend final : public backend {
             }
         }
         load_stage_.release();
+        ssd_keep_setup();   // MAYA_NC_SSD_KEEP_GIB: the NVMe keep set, once the load has taken its memory
     }
 
     ~cuda_backend() override {
         ssd_pf_rd_.stop();   // (MAYA_NC_SSD_PREFETCH: no ring write after this)
+        ssd_keep_warm_.stop();   // (MAYA_NC_SSD_KEEP_WARM: no read of the files after this)
         if (mixed_helper_ && !profile_path_.empty() && mixed_lookups_ > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
@@ -29037,6 +29039,22 @@ class cuda_backend final : public backend {
                                  (double) tiers::AheadReader::advised_bytes().exchange(0) / 1048576.0,
                                  (unsigned long long) ssd_ahead_used_, (unsigned long long) ssd_ahead_unused_);
                 }
+                if (!ssd_keep_.empty()) {   // MAYA_NC_SSD_KEEP_GIB: the keep set's reads vs the other NVMe experts'
+                    const uint64_t kb = tiers::KeepStats::keep_bytes().exchange(0);
+                    const uint64_t kh = tiers::KeepStats::keep_hit().exchange(0);
+                    const uint64_t kf = tiers::KeepStats::keep_fast().exchange(0);
+                    const uint64_t ob = tiers::KeepStats::other_bytes().exchange(0);
+                    const uint64_t oh = tiers::KeepStats::other_hit().exchange(0);
+                    const uint64_t of = tiers::KeepStats::other_fast().exchange(0);
+                    auto pct = [](uint64_t a, uint64_t b) { return b > 0 ? 100.0 * (double) a / (double) b : 0.0; };
+                    std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe keep set: keep %.0f MiB, %.1f %% cached "
+                                 "(%.1f %% above 10 GB/s); other %.0f MiB, %.1f %% cached (%.1f %% above 10 GB/s), "
+                                 "%.0f MiB dropped; warmed %.0f MiB\n",
+                                 (double) kb / 1048576.0, pct(kh, kb), pct(kf, kb),
+                                 (double) ob / 1048576.0, pct(oh, ob), pct(of, ob),
+                                 (double) tiers::KeepStats::dropped().exchange(0) / 1048576.0,
+                                 (double) tiers::KeepStats::warmed().exchange(0) / 1048576.0);
+                }
                 {   // every NVMe-tier read of the window: the share above 10 GB/s is what the page cache held
                     const uint64_t rn = tiers::ReadStats::reads().exchange(0);
                     const uint64_t rb = tiers::ReadStats::bytes().exchange(0);
@@ -29387,6 +29405,15 @@ class cuda_backend final : public backend {
     std::vector<std::unique_ptr<tiers::DirectFile>> m_files_, mtp_files_;
     tiers::AheadReader ssd_ahead_rd_;   // (declared after the files: stopped before they close)
     tiers::RingReader  ssd_pf_rd_;      // MAYA_NC_SSD_PREFETCH (stopped first thing in the destructor: it writes the ring)
+    tiers::KeepWarmer  ssd_keep_warm_;  // MAYA_NC_SSD_KEEP_WARM (declared after the files: stopped before they close)
+    // MAYA_NC_SSD_KEEP_GIB: (layer, expert) in the NVMe keep set (ssd_keep_setup); empty: the knob is off
+    std::vector<uint8_t> ssd_keep_;
+    // the keep class of a ring read (tiers::SsdCopyJob::keep): -1 the knob off, 1 in the keep set, 0 not
+    int8_t ssd_keep_class(const LayerGpu & l, int32_t eid) const {
+        if (ssd_keep_.empty() || eid < 0) { return -1; }
+        const size_t i = (size_t) l.layer_idx * (size_t) n_exp_ + (size_t) eid;
+        return i < ssd_keep_.size() ? (int8_t) ssd_keep_[i] : (int8_t) 0;
+    }
 
     void open_direct_files() {
         if (!m_files_.empty()) { return; }
@@ -33441,6 +33468,121 @@ class cuda_backend final : public backend {
         cudaSetDevice(cur.runtime);
     }
 
+    // MAYA_NC_SSD_KEEP_GIB=<GiB>|auto (opt-in, with MAYA_NC_SSD_CACHED=1): the NVMe keep set, chosen once at the end
+    // of the load.  The candidates: every block's NVMe-tier experts (exp_tier 2) - the heat is the expert profile the
+    // placement used (loaded_profile_hits_, the hits it ranked the block's experts by), the rank the expert's place in
+    // that order (hot_order_ / rank_experts_by_hits) among the block's NVMe experts.  The hottest that fit the budget
+    // go in (tiers::select_keep_set); "auto" = MemAvailable now less MAYA_NC_SSD_KEEP_MARGIN_GIB (default 8); either
+    // capped by the NVMe set.  Their ring reads keep their pages cached; the other NVMe experts' reads drop theirs
+    // (run_ssd_jobs), so a scan over a set larger than the cache no longer evicts what the next step reads.
+    // MAYA_NC_SSD_KEEP_WARM=1: the warm thread reads the set into the cache once (tiers::KeepWarmer)
+    void ssd_keep_setup() {
+        ssd_keep_.clear();
+        const char * kv = std::getenv("MAYA_NC_SSD_KEEP_GIB");
+        if (kv == nullptr || *kv == 0 || std::strcmp(kv, "0") == 0 || !any_ssd_) { return; }
+        if (!ssd_cached_) {
+            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_SSD_KEEP_GIB ignored: it sorts the page-cache reads, which "
+                                 "only MAYA_NC_SSD_CACHED=1 makes\n");
+            return;
+        }
+        const bool is_auto = std::strcmp(kv, "auto") == 0;
+        const double want_gib = is_auto ? 0.0 : std::atof(kv);
+        if (!is_auto && !(want_gib > 0.0)) {
+            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_SSD_KEEP_GIB=%s ignored: a GiB figure or auto\n", kv);
+            return;
+        }
+        double margin_gib = 8.0;
+        if (const char * mv = std::getenv("MAYA_NC_SSD_KEEP_MARGIN_GIB")) {
+            if (*mv) { margin_gib = std::max(0.0, std::atof(mv)); }
+        }
+        const uint64_t margin = (uint64_t) (margin_gib * 1073741824.0);
+        const uint64_t avail = tiers::mem_available_bytes();
+
+        const uint32_t n_tot = n_layer_ + (mtp_ ? 1u : 0u);
+        std::vector<tiers::KeepCandidate> cand;
+        std::vector<const LayerGpu *> cand_l;
+        uint64_t set_bytes = 0;
+        auto add_layer = [&](const LayerGpu & l, uint32_t prof_idx) {
+            if (!l.has_ssd || l.exp_tier.size() != n_exp_ || l.layer_idx >= n_tot) { return; }
+            const std::vector<uint64_t> * hits = nullptr;
+            if (prof_idx < loaded_profile_hits_.size() && loaded_profile_hits_[prof_idx].size() == n_exp_) {
+                hits = &loaded_profile_hits_[prof_idx];
+            }
+            std::vector<uint32_t> order;
+            if (!tp_mixed_ && hot_order_.size() >= (size_t) (prof_idx + 1u) * (size_t) n_exp_) {
+                const size_t base = (size_t) prof_idx * (size_t) n_exp_;
+                order.resize(n_exp_);
+                for (uint32_t j = 0; j < n_exp_; ++j) { order[j] = hot_order_[base + j]; }
+            } else {
+                order = rank_experts_by_hits(n_exp_, hits != nullptr ? *hits : std::vector<uint64_t>());
+            }
+            uint32_t rank = 0;
+            for (uint32_t e : order) {
+                if (e >= n_exp_ || l.exp_tier[e] != 2) { continue; }
+                tiers::KeepCandidate c;
+                c.layer = l.layer_idx;
+                c.eid   = e;
+                c.bytes = l.up_stride + l.dn_stride;
+                c.hits  = hits != nullptr ? (*hits)[e] : 0u;
+                c.rank  = rank++;
+                cand.push_back(c);
+                cand_l.push_back(&l);
+                set_bytes += c.bytes;
+            }
+        };
+        for (uint32_t il = 0; il < n_prim_layers(); ++il) { add_layer(prim_layer(il), il); }
+        if (mtp_) { add_layer(prim_mtp(), n_layer_); }
+        if (cand.empty()) { return; }
+
+        uint64_t budget = 0;
+        if (is_auto) {
+            budget = (avail != UINT64_MAX && avail > margin) ? avail - margin : 0u;
+        } else {
+            budget = (uint64_t) (want_gib * 1073741824.0);
+        }
+        budget = std::min(budget, set_bytes);
+        const std::vector<size_t> pick = tiers::select_keep_set(cand, budget);
+        if (pick.empty()) {   // (an empty set would drop every NVMe read's pages: worse than the knob off)
+            std::fprintf(stderr, "maya-nemochonk: NVMe keep set: none fits (%.1f GiB of %.1f GiB, MemAvailable %.1f GiB, "
+                                 "margin %.1f GiB) - MAYA_NC_SSD_KEEP_GIB off\n",
+                         (double) budget / 1073741824.0, (double) set_bytes / 1073741824.0,
+                         avail == UINT64_MAX ? 0.0 : (double) avail / 1073741824.0, margin_gib);
+            return;
+        }
+        ssd_keep_.assign((size_t) n_tot * (size_t) n_exp_, 0);   // (non-empty: the knob is on - every read classed)
+        uint64_t kept = 0;
+        for (size_t i : pick) {
+            ssd_keep_[(size_t) cand[i].layer * (size_t) n_exp_ + (size_t) cand[i].eid] = 1;
+            kept += cand[i].bytes;
+        }
+        const double gib = 1073741824.0;
+        char why[96];
+        if (!is_auto) {
+            std::snprintf(why, sizeof(why), ", asked %.1f GiB", want_gib);
+        } else if (avail == UINT64_MAX) {
+            std::snprintf(why, sizeof(why), ", auto: MemAvailable unknown");
+        } else {
+            std::snprintf(why, sizeof(why), ", auto: MemAvailable less %.1f GiB", margin_gib);
+        }
+        const bool warm = env_flag("MAYA_NC_SSD_KEEP_WARM") == 1 && !pick.empty();
+        std::fprintf(stderr, "maya-nemochonk: NVMe keep set: %zu experts, %.1f GiB of %.1f GiB (MemAvailable %.1f GiB)"
+                             "%s; the other %zu experts' reads drop their pages%s\n",
+                     pick.size(), (double) kept / gib, (double) set_bytes / gib,
+                     avail == UINT64_MAX ? 0.0 : (double) avail / gib, why, cand.size() - pick.size(),
+                     warm ? "; warm thread on" : "");
+        if (warm) {
+            std::vector<tiers::KeepWarmer::Range> rs;
+            rs.reserve(pick.size() * 2u);
+            for (size_t i : pick) {   // (hottest first)
+                const LayerGpu & l = *cand_l[i];
+                const uint32_t e = cand[i].eid;
+                rs.push_back({l.up_df, l.up_file_off + (uint64_t) e * l.up_stride, (uint64_t) l.up_stride});
+                rs.push_back({l.dn_df, l.dn_file_off + (uint64_t) e * l.dn_stride, (uint64_t) l.dn_stride});
+            }
+            ssd_keep_warm_.start(std::move(rs), margin);
+        }
+    }
+
     // The ring's bookkeeping for a block's routed ids, on the host: one lookup an NVMe-tier expert, the slots of the
     // ones in the ring marked used by this block (the LRU), the ones that are not in it listed once each in miss.
     void ssd_ring_lookup(LayerGpu & l, const int32_t * ids, int n_sel, std::vector<int32_t> & miss) {
@@ -33540,10 +33682,11 @@ class cuda_backend final : public backend {
                 l.dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_d + dn_at;
             }
             mark_dirty(l.layer_idx);
+            const int8_t kc = ssd_keep_class(l, eid);   // (MAYA_NC_SSD_KEEP_GIB)
             jobs.push_back({d.ssd_ring_up_h + up_at, l.h_up_src + (size_t) eid * l.up_stride,
-                            l.up_df, up_foff, (size_t) l.up_stride});
+                            l.up_df, up_foff, (size_t) l.up_stride, kc});
             jobs.push_back({d.ssd_ring_dn_h + dn_at, l.h_dn_src + (size_t) eid * l.dn_stride,
-                            l.dn_df, dn_foff, (size_t) l.dn_stride});
+                            l.dn_df, dn_foff, (size_t) l.dn_stride, kc});
         }
     }
 
@@ -33806,10 +33949,11 @@ class cuda_backend final : public backend {
             const uint64_t dn_foff = nx.dn_file_off + (uint64_t) eid * nx.dn_stride;
             const size_t up_at = (size_t) best * d.ssd_ring_up_stride + (ssd_ring_congruent_ ? (size_t) (up_foff & 4095u) : 0u);
             const size_t dn_at = (size_t) best * d.ssd_ring_dn_stride + (ssd_ring_congruent_ ? (size_t) (dn_foff & 4095u) : 0u);
+            const int8_t kc = ssd_keep_class(nx, eid);   // (MAYA_NC_SSD_KEEP_GIB)
             jobs.push_back({d.ssd_ring_up_h + up_at, nx.h_up_src + (size_t) eid * nx.up_stride,
-                            nx.up_df, up_foff, (size_t) nx.up_stride});
+                            nx.up_df, up_foff, (size_t) nx.up_stride, kc});
             jobs.push_back({d.ssd_ring_dn_h + dn_at, nx.h_dn_src + (size_t) eid * nx.dn_stride,
-                            nx.dn_df, dn_foff, (size_t) nx.dn_stride});
+                            nx.dn_df, dn_foff, (size_t) nx.dn_stride, kc});
         }
         ssd_pf_rd_.post(std::move(jobs), direct_io_ok_, ssd_cached_);
         return true;
@@ -37817,10 +37961,11 @@ class cuda_backend final : public backend {
                         const size_t rpos = (size_t) b * (size_t) d.sdma_slots + si;
                         uint8_t * dst_h_up = d.ssd_ring_up_h + rpos * d.ssd_ring_up_stride;
                         uint8_t * dst_h_dn = d.ssd_ring_dn_h + rpos * d.ssd_ring_dn_stride;
+                        const int8_t kc = ssd_keep_class(l, eid);   // (MAYA_NC_SSD_KEEP_GIB)
                         ssd_jobs.push_back({dst_h_up, l.h_up_src + (size_t) eid * l.up_stride,
-                                            l.up_df, l.up_file_off + (uint64_t) eid * l.up_stride, (size_t) l.up_stride});
+                                            l.up_df, l.up_file_off + (uint64_t) eid * l.up_stride, (size_t) l.up_stride, kc});
                         ssd_jobs.push_back({dst_h_dn, l.h_dn_src + (size_t) eid * l.dn_stride,
-                                            l.dn_df, l.dn_file_off + (uint64_t) eid * l.dn_stride, (size_t) l.dn_stride});
+                                            l.dn_df, l.dn_file_off + (uint64_t) eid * l.dn_stride, (size_t) l.dn_stride, kc});
                         src_ups[si] = dst_h_up;
                         src_dns[si] = dst_h_dn;
                     }
