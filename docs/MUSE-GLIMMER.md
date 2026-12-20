@@ -161,7 +161,9 @@ sizes, throughput) are welcome.
 - **Vision:** ViT-G/14 perception encoder (mmproj) not wired in; `GENI` image prompts answer `ERR`.
 - **Drafting:** no DFlash-2 drafter yet; decode is plain autoregressive.
 - **Thinking budget:** the config's `thinking_budget` is not applied (the parser reads the model's own `to=self` /
-  `<|eom|>` bounds; `/health` reports no budget support).
+  `<|eom|>` bounds; `/health` reports no budget support).  With a very small `max_tokens` (a couple of hundred) at
+  `high`/`max` effort the answer can be cut inside the reasoning (empty content, `finish_reason: "length"`): use
+  `reasoning_effort: low` / `medium`, or a larger cap.
 - **Setup/download:** `maya.py --setup` does not offer Muse Glimmer yet; the config above is written by hand.  A
   `tools/glimmer/download.json` and setup wiring are the next step for the PR.
 - **Reasoning strength:** the template's `high` (256) is verbose; `low` (8) or `medium` (32) can be tried per request.
