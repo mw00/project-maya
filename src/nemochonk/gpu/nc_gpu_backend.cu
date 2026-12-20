@@ -95,6 +95,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -20970,7 +20971,38 @@ class cuda_backend final : public backend {
             bool any_integrated = false;
             for (const auto & d : devs_) { any_integrated = any_integrated || d.integrated; }
             kv_ram_in_helper_margin_ = any_integrated && kv_ram_planned_bytes_ > 0;
-            mc.helper_ws_margin = helper_ws_margin + (kv_ram_in_helper_margin_ ? kv_ram_planned_bytes_ : 0ull);
+            uint64_t kv_margin = kv_ram_planned_bytes_;
+            if (kv_ram_in_helper_margin_ && kv_lazy_on()) {
+                // MAYA_NC_KV_HOST_LAZY: the pool gives up the first chunk only - if its pool, the whole context's KV
+                // and the headroom still fit the RAM there is (the KV pages, unlike the page cache, are not taken
+                // back).  Else the pool gives up what that needs: the full context stays possible, only its RAM is
+                // not taken before the rows are there (and the page cache has it meanwhile)
+                const DevCtx * hd = nullptr;
+                for (const auto & d : devs_) { if (d.integrated && d.uma_plan.shares_ram) { hd = &d; break; } }
+                const uint64_t first = std::min<uint64_t>(kv_ram_planned_bytes_, kv_lazy_chunk_);
+                if (hd != nullptr && ram_avail != ~uint64_t{0}) {
+                    const uint64_t head = uma_headroom_bytes(ram_total, uma_headroom_ovr);
+                    const uint64_t res  = hd->free_bytes > hd->budget ? hd->free_bytes - hd->budget : 0ull;
+                    // the helper's RAM at the budget (pool + workspace + driver reserve), less its carve-out,
+                    // + the full KV + the headroom, against MemAvailable: what the pool must give up beyond first
+                    const uint64_t helper_ram = hd->budget + res > hd->uma_plan.dedicated_free
+                                                    ? hd->budget + res - hd->uma_plan.dedicated_free : 0ull;
+                    const uint64_t at_full = helper_ram + kv_ram_planned_bytes_ + head;
+                    const uint64_t over    = at_full > ram_avail ? at_full - ram_avail : 0ull;
+                    kv_margin = std::min<uint64_t>(kv_ram_planned_bytes_, std::max<uint64_t>(first, over));
+                    std::fprintf(stderr,
+                                 "maya-nemochonk: host kv lazy: helper pool gives up %.2f GiB for the KV (eager: %.2f GiB; "
+                                 "helper %.2f + full KV %.2f + headroom %.2f = %.2f GiB of %.2f GiB available%s)\n",
+                                 (double) kv_margin / (double) (1ull << 30),
+                                 (double) kv_ram_planned_bytes_ / (double) (1ull << 30),
+                                 (double) helper_ram / (double) (1ull << 30),
+                                 (double) kv_ram_planned_bytes_ / (double) (1ull << 30),
+                                 (double) head / (double) (1ull << 30), (double) at_full / (double) (1ull << 30),
+                                 (double) ram_avail / (double) (1ull << 30),
+                                 kv_margin >= kv_ram_planned_bytes_ ? ": no pool gain, the RAM goes to the page cache" : "");
+                }
+            }
+            mc.helper_ws_margin = helper_ws_margin + (kv_ram_in_helper_margin_ ? kv_margin : 0ull);
             mc.mtp              = mtp_;
             mc.mtp_mand_bytes   = mtp_ ? mtp_mand_bytes : 0ull;
             mc.mtp_exp_bytes    = mtp_ ? mtp_exp_bytes : 0ull;
@@ -26699,6 +26731,24 @@ class cuda_backend final : public backend {
                          : (uint64_t) (kv_row_bytes(kv_mode_, D_) + kv_row_bytes(kv_mode_, Vd_) +
                                        kv_row_bytes(idx_kv_mode(), Id_));
         mem_.kv_per_input = (uint64_t) (sparse_count_ * (uint32_t) tp_n_ + (mtp_ ? 1u : 0u)) * eff_kv_per_layer_tok;
+        if (kv_lazy_chunk_ > 0) {
+            if (kv_lazy_on()) {
+                const LzPlan lp = lz_plan();
+                std::fprintf(stderr, "maya-nemochonk: host kv lazy: reserved %.2f GiB, registered %.2f GiB, chunk %llu MiB "
+                                     "(%lld positions; %zu host KV states a sequence, %d sequences)\n",
+                             (double) (lp.n_st * lp.per) * (double) n_seq_max_ / (double) (1ull << 30),
+                             (double) lp.first * (double) n_seq_max_ / (double) (1ull << 30),
+                             (unsigned long long) (kv_lazy_chunk_ >> 20), (long long) lp.rows, lp.n_st, n_seq_max_);
+            } else {
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_KV_HOST_LAZY not used: %s\n",
+#if defined(__linux__) && !defined(MAYA_USE_SYCL)
+                             "the host keeps no KV (kv streaming off)"
+#else
+                             "it needs Linux and HIP/CUDA"
+#endif
+                );
+            }
+        }
         mem_.vram_used = weights_bytes_ + (rh_disc_vram ? rhelper_vram_bytes_ : 0ull);
         mem_.ram_used = ram_bytes_;
         {
@@ -27280,111 +27330,7 @@ class cuda_backend final : public backend {
     }
     void seq_free(int32_t seq) override {
         need(seq);
-        const SeqGpu * sp = seqs_[(size_t) seq].get();
-        for (auto it = tp_graphs_.begin(); it != tp_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                for (int d = 0; d < tp_n_; ++d) {
-                    if (it->second.execs[d]) {
-                        cudaSetDevice(devs_[(size_t) d].runtime);
-                        cudaGraphExecDestroy(it->second.execs[d]);
-                    }
-                }
-                it = tp_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = mtp_graphs_.begin(); it != mtp_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                for (int d = 0; d < tp_n_; ++d) {
-                    if (it->second.execs[d]) {
-                        cudaSetDevice(devs_[(size_t) d].runtime);
-                        cudaGraphExecDestroy(it->second.execs[d]);
-                    }
-                }
-                it = mtp_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = pipe_graphs_.begin(); it != pipe_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                for (size_t s = 0; s < it->second.execs.size(); ++s) {
-                    if (it->second.execs[s]) {
-                        const int di = s < pipe_segs_.size() ? pipe_segs_[s].di : 0;
-                        cudaSetDevice(devs_[(size_t) di].runtime);
-                        cudaGraphExecDestroy(it->second.execs[s]);
-                    }
-                }
-                if (it->second.head_exec) {
-                    cudaSetDevice(devs_[0].runtime);
-                    cudaGraphExecDestroy(it->second.head_exec);
-                }
-                it = pipe_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        drain_mixed_helper_if_needed();
-        for (auto it = mixed_graphs_.begin(); it != mixed_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                if (it->second.lead_exec) {
-                    cudaSetDevice(devs_[0].runtime);
-                    cudaGraphExecDestroy(it->second.lead_exec);
-                }
-                if (it->second.helper_exec && helper_di_ >= 0) {
-                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                    cudaGraphExecDestroy(it->second.helper_exec);
-                }
-                it = mixed_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = mtp_mixed_graphs_.begin(); it != mtp_mixed_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                if (it->second.lead_exec) {
-                    cudaSetDevice(devs_[0].runtime);
-                    cudaGraphExecDestroy(it->second.lead_exec);
-                }
-                if (it->second.helper_exec && helper_di_ >= 0) {
-                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                    cudaGraphExecDestroy(it->second.helper_exec);
-                }
-                it = mtp_mixed_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = mtp_pipe_graphs_.begin(); it != mtp_pipe_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                if (it->second) {
-                    cudaSetDevice(devs_[0].runtime);
-                    cudaGraphExecDestroy(it->second);
-                }
-                it = mtp_pipe_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = cpu_moe_layer_graphs_.begin(); it != cpu_moe_layer_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                cudaSetDevice(devs_[(size_t) it->second.di].runtime);
-                if (it->second.exec) { cudaGraphExecDestroy(it->second.exec); }
-                it = cpu_moe_layer_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = cpu_moe_full_graphs_.begin(); it != cpu_moe_full_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                cudaSetDevice(devs_[0].runtime);
-                if (it->second.exec) { cudaGraphExecDestroy(it->second.exec); }
-                it = cpu_moe_full_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        drop_seq_graphs(seqs_[(size_t) seq].get());
         free_seq(*seqs_[(size_t) seq]);
         seqs_[(size_t) seq].reset();
         live_.erase(std::find(live_.begin(), live_.end(), seq));
@@ -27406,6 +27352,7 @@ class cuda_backend final : public backend {
         for (auto & kv : s.mtp_kv_tp) { kv.n = 0; }
         s.mtp_pend_toks.clear();
         s.mtp_pend_from_pos0 = false;
+        kv_host_fit(s, 0, true);   // (MAYA_NC_KV_HOST_LAZY: the RAM past the first chunk back)
         if (tp_) {
             for (int di = 0; di < (int) s.last_h_tp.size(); ++di) {
                 if (s.last_h_tp[(size_t) di]) {
@@ -27428,6 +27375,7 @@ class cuda_backend final : public backend {
         if (&a == &b) { return; }
         b.len = a.len;
         b.kv_mode = a.kv_mode;
+        kv_host_fit(b, b.len, false);   // (MAYA_NC_KV_HOST_LAZY)
         for (size_t i = 0; i < a.gdp.size(); ++i) {
             const auto & ga = a.gdp[i];
             auto & gb = b.gdp[i];
@@ -27524,6 +27472,7 @@ class cuda_backend final : public backend {
         if (opt.verify_window && (in.n < 2 || in.n > kVerifyWindow)) {
             throw error("append: invalid verify_window size");
         }
+        kv_host_fit(st, len0 + in.n, false);   // (MAYA_NC_KV_HOST_LAZY: the rows this step writes registered first)
         kv_ring_fit(len0, len0 + in.n);   // (MAYA_NC_KV_RING_GROW: the ring sized to the sequence, between steps)
         st.vw_active = false;
         append_result r;
@@ -27797,6 +27746,7 @@ class cuda_backend final : public backend {
         if (!mtp_ || n_max <= 0) { return 0; }
         SeqGpu & st = *seqs_[(size_t) seq];
         if (st.len <= 0) { throw error("draft: sequence is empty"); }
+        kv_host_fit(st, st.len + n_max, false);   // (MAYA_NC_KV_HOST_LAZY: the draft's rows)
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
             throw error("draft: token " + std::to_string(last) + " is outside the vocabulary");
         }
@@ -27927,6 +27877,7 @@ class cuda_backend final : public backend {
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
             throw error("draft_row: token " + std::to_string(last) + " is outside the vocabulary");
         }
+        kv_host_fit(st, st.len + kVerifyWindow, false);   // (MAYA_NC_KV_HOST_LAZY: the draft's rows)
         if (tp_) {
             if (first) {
                 flush_mtp_tp(st);
@@ -27986,6 +27937,7 @@ class cuda_backend final : public backend {
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
             throw error("draft_nucleus: token " + std::to_string(last) + " is outside the vocabulary");
         }
+        kv_host_fit(st, st.len + kVerifyWindow, false);   // (MAYA_NC_KV_HOST_LAZY: the draft's rows)
         if (tp_) {
             int32_t best = -1;
             if (first && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
@@ -28105,6 +28057,9 @@ class cuda_backend final : public backend {
             uint8_t * h_k = nullptr, * h_v = nullptr, * hd_k = nullptr, * hd_v = nullptr, * h_idx_k = nullptr;
             uint8_t * hd_idx_k = nullptr;  // MAYA_NC_KV_IDX_RESIDENT: idx_k = VRAM ring, h_idx_k / hd_idx_k = all rows
             int64_t n = 0;
+            // MAYA_NC_KV_HOST_LAZY: the host buffers K, V, indexer keys - their room in the sequence's reservation
+            // (0: none) and the bytes from their start registered with the runtime now (one registration a buffer)
+            size_t lz_cap[3] = {0, 0, 0}, lz_reg[3] = {0, 0, 0};
         };
         std::vector<GdpSt> gdp;
         std::vector<KvSt> kv;
@@ -28119,6 +28074,12 @@ class cuda_backend final : public backend {
         bool    vw_active = false;
         int64_t vw_len0 = 0;
         int64_t vw_n = 0;
+        // MAYA_NC_KV_HOST_LAZY: one anonymous reservation for every host KV buffer of the sequence, and the rows
+        // every buffer's registration covers (a multiple of kv_lazy_rows_)
+        uint8_t * lz_map = nullptr;    // the mapping (lz_base: its first 2 MiB boundary)
+        uint8_t * lz_base = nullptr;
+        size_t    lz_bytes = 0;
+        int64_t   lz_rows = 0;
     };
     struct VwGdp {
         int     di = 0;
@@ -28302,6 +28263,20 @@ class cuda_backend final : public backend {
     }
     uint64_t kv_ram_planned_bytes_ = 0;
     bool     kv_ram_in_helper_margin_ = false;  // (the helper's pool already gave that RAM up: not the RAM tier too)
+    // MAYA_NC_KV_HOST_LAZY=<chunk MiB> (opt-in, Linux, with kv streaming): a sequence's host KV is one anonymous
+    // reservation (MAP_NORESERVE, never written = no RAM) registered with the runtime a chunk at a time as the
+    // sequence grows, and given back (unregistered past the live rows, MADV_DONTNEED) when it is cut back.  Values
+    // 1 .. 63 mean the default chunk, 1024 MiB.  0 / unset: the whole context pinned and zeroed at the first request
+    uint64_t kv_lazy_chunk_ = [] {
+        const char * v = std::getenv("MAYA_NC_KV_HOST_LAZY");
+        if (v == nullptr || *v == '\0') { return (uint64_t) 0; }
+        const long long mb = std::atoll(v);
+        if (mb <= 0) { return (uint64_t) 0; }
+        return (uint64_t) (mb < 64 ? 1024 : std::min<long long>(mb, 65536)) << 20;
+    }();
+    int64_t  kv_lazy_rows_ = 0;       // the rows of one chunk: every host buffer of a sequence, rows of the f16 width
+    bool     kv_lazy_full_ = false;   // a re-registration moved the device address: whole buffers from then on
+    bool     kv_lazy_said_ = false;   // (the device-pointer finding, printed once)
     std::string kv_str_;
     std::vector<DevCtx> devs_;
     std::vector<LayerGpu> layers_;
@@ -30390,6 +30365,288 @@ class cuda_backend final : public backend {
         }
     }
 
+    // the captured graphs of sequence sp (they carry its buffers' addresses)
+    void drop_seq_graphs(const SeqGpu * sp) {
+        for (auto it = tp_graphs_.begin(); it != tp_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                for (int d = 0; d < tp_n_; ++d) {
+                    if (it->second.execs[d]) {
+                        cudaSetDevice(devs_[(size_t) d].runtime);
+                        cudaGraphExecDestroy(it->second.execs[d]);
+                    }
+                }
+                it = tp_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = mtp_graphs_.begin(); it != mtp_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                for (int d = 0; d < tp_n_; ++d) {
+                    if (it->second.execs[d]) {
+                        cudaSetDevice(devs_[(size_t) d].runtime);
+                        cudaGraphExecDestroy(it->second.execs[d]);
+                    }
+                }
+                it = mtp_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = pipe_graphs_.begin(); it != pipe_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                for (size_t s = 0; s < it->second.execs.size(); ++s) {
+                    if (it->second.execs[s]) {
+                        const int di = s < pipe_segs_.size() ? pipe_segs_[s].di : 0;
+                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        cudaGraphExecDestroy(it->second.execs[s]);
+                    }
+                }
+                if (it->second.head_exec) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second.head_exec);
+                }
+                it = pipe_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        drain_mixed_helper_if_needed();
+        for (auto it = mixed_graphs_.begin(); it != mixed_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                if (it->second.lead_exec) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second.lead_exec);
+                }
+                if (it->second.helper_exec && helper_di_ >= 0) {
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    cudaGraphExecDestroy(it->second.helper_exec);
+                }
+                it = mixed_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = mtp_mixed_graphs_.begin(); it != mtp_mixed_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                if (it->second.lead_exec) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second.lead_exec);
+                }
+                if (it->second.helper_exec && helper_di_ >= 0) {
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    cudaGraphExecDestroy(it->second.helper_exec);
+                }
+                it = mtp_mixed_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = mtp_pipe_graphs_.begin(); it != mtp_pipe_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                if (it->second) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second);
+                }
+                it = mtp_pipe_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = cpu_moe_layer_graphs_.begin(); it != cpu_moe_layer_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                cudaSetDevice(devs_[(size_t) it->second.di].runtime);
+                if (it->second.exec) { cudaGraphExecDestroy(it->second.exec); }
+                it = cpu_moe_layer_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = cpu_moe_full_graphs_.begin(); it != cpu_moe_full_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                cudaSetDevice(devs_[0].runtime);
+                if (it->second.exec) { cudaGraphExecDestroy(it->second.exec); }
+                it = cpu_moe_full_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // ---- MAYA_NC_KV_HOST_LAZY: the host KV reserved, registered a chunk at a time --------------------------------------
+    // A buffer is ONE registration from its start: a grow (or a cut) unregisters it and registers the new length, so
+    // that a runtime copy from anywhere in its rows (the ring refill, a state's upload) lies inside one registered
+    // range, and the device address of row r stays base + r * row bytes.  Registering faults the pages in (the
+    // runtime maps them for the GPUs); the rest of the reservation holds no RAM.  The device pointer is read again
+    // after every registration: if it moved (the runtime did not give back the same address), the sequence's
+    // captured graphs go and every buffer is registered whole from then on (kv_lazy_full_), said once.
+    static constexpr size_t kLzAlign = 2ull << 20;   // a buffer's room and every registered length: whole 2 MiB
+    static constexpr int64_t kLzSlack = 1024;        // rows past the step's last registered too (drafts, padded tiles)
+    static size_t lz_align(size_t x) { return (x + kLzAlign - 1) / kLzAlign * kLzAlign; }
+    bool kv_lazy_on() const {
+#if defined(__linux__) && !defined(MAYA_USE_SYCL)
+        return kv_lazy_chunk_ > 0 && kv_stream_on_;
+#else
+        return false;
+#endif
+    }
+    // the reservation of s: lz_bytes from a 2 MiB boundary (anonymous, private, no swap reserved, no page touched)
+    void lz_reserve(SeqGpu & s, size_t bytes) {
+#if defined(__linux__) && !defined(MAYA_USE_SYCL)
+        void * p = ::mmap(nullptr, bytes + kLzAlign, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) {
+            throw error(strf_("cuda backend: MAYA_NC_KV_HOST_LAZY: reserving %.2f GiB of host KV failed (%s)",
+                              (double) bytes / (double) (1ull << 30), std::strerror(errno)));
+        }
+        s.lz_map   = static_cast<uint8_t *>(p);
+        s.lz_base  = s.lz_map + (lz_align((size_t) reinterpret_cast<uintptr_t>(s.lz_map)) -
+                                 (size_t) reinterpret_cast<uintptr_t>(s.lz_map));
+        s.lz_bytes = bytes;
+#else
+        (void) s; (void) bytes;
+        throw error("cuda backend: MAYA_NC_KV_HOST_LAZY needs Linux");
+#endif
+    }
+    void lz_unreserve(SeqGpu & s) {
+#if defined(__linux__) && !defined(MAYA_USE_SYCL)
+        if (s.lz_map) { (void) ::munmap(s.lz_map, s.lz_bytes + kLzAlign); }
+#endif
+        s.lz_map   = nullptr;
+        s.lz_base  = nullptr;
+        s.lz_bytes = 0;
+        s.lz_rows  = 0;
+    }
+    static uint8_t *& lz_host(SeqGpu::KvSt & kv, int b) { return b == 0 ? kv.h_k : b == 1 ? kv.h_v : kv.h_idx_k; }
+    // the pointer the kernels read buffer b through: the indexer keys' is idx_k itself without their VRAM ring
+    uint8_t *& lz_dev(SeqGpu::KvSt & kv, int b) {
+        return b == 0 ? kv.hd_k : b == 1 ? kv.hd_v : (idx_res_ > 0 ? kv.hd_idx_k : kv.idx_k);
+    }
+    size_t lz_row_bytes(const SeqGpu & s, int b) const {
+        return b == 0 ? kv_row_bytes(s.kv_mode, D_) : b == 1 ? kv_row_bytes(s.kv_mode, Vd_)
+                                                             : kv_row_bytes(idx_kv_mode(), Id_);
+    }
+    // one sequence's host KV: its buffers' count and room, a chunk's rows, the bytes the first registration takes
+    struct LzPlan { size_t n_st = 0, per = 0; int64_t rows = 0; uint64_t first = 0; };
+    LzPlan lz_plan() const {
+        LzPlan p;
+        const size_t hkb = (size_t) kv_buf_bytes_for(n_ctx_, D_), hvb = (size_t) kv_buf_bytes_for(n_ctx_, Vd_);
+        const size_t ib  = kv_idx_host_ ? (size_t) idx_buf_bytes_for(n_ctx_) : 0u;
+        p.n_st = (size_t) sparse_count_ * (size_t) tp_n_ + (mtp_ ? (tp_ ? (size_t) tp_n_ : 1u) : 0u);
+        p.per  = lz_align(hkb) + lz_align(hvb) + (ib ? lz_align(ib) : 0u);
+        const int    m  = kv_auto_ ? 1 : kv_mode_;
+        const size_t rk = kv_row_bytes(m, D_), rv = kv_row_bytes(m, Vd_);
+        const size_t ri = ib ? kv_row_bytes(idx_kv_mode(), Id_) : 0u;
+        const uint64_t bpr = (uint64_t) p.n_st * (uint64_t) (rk + rv + ri);
+        p.rows = std::min<int64_t>((int64_t) n_ctx_, std::max<int64_t>(256, bpr ? (int64_t) (kv_lazy_chunk_ / bpr) : 0));
+        const int64_t r0 = std::min<int64_t>((int64_t) n_ctx_, (kLzSlack + p.rows - 1) / std::max<int64_t>(1, p.rows) * p.rows);
+        p.first = (uint64_t) p.n_st * (std::min(lz_align(hkb), lz_align((size_t) r0 * rk)) +
+                                       std::min(lz_align(hvb), lz_align((size_t) r0 * rv)) +
+                                       (ib ? std::min(lz_align(ib), lz_align((size_t) r0 * ri)) : 0u));
+        return p;
+    }
+    template <class F> void lz_each_kv(SeqGpu & s, F && f) {
+        for (auto & kv : s.kv) { f(kv); }
+        if (mtp_) {
+            if (tp_) { for (auto & kv : s.mtp_kv_tp) { f(kv); } }
+            else     { f(s.mtp_kv); }
+        }
+    }
+    // every queue empty before a registration changes: the helper's, an open late NVMe check, every device
+    void kv_lazy_quiesce() {
+        ssd_pf_finish();
+        drain_mixed_helper_if_needed();
+        if (ssd_late_.active) { resolve_ssd_late(devs_[0]); }
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+    }
+    // buffer b of kv registered for exactly `want` bytes from its start (0: none); past it the pages go back to the
+    // kernel when the length shrinks.  Returns true when the device address moved
+    bool lz_set_reg(SeqGpu::KvSt & kv, int b, size_t want) {
+#if defined(__linux__) && !defined(MAYA_USE_SYCL)
+        uint8_t * h = lz_host(kv, b);
+        size_t & reg = kv.lz_reg[b];
+        const size_t old = reg;
+        if (!h || want == old) { return false; }
+        cudaSetDevice(devs_[(size_t) kv.di].runtime);
+        if (old > 0) {
+            NCCK(cudaHostUnregister(h));
+            reg = 0;
+        }
+        if (want < old) {
+            // (unregistered first: a registered range would be faulted back in by the driver's restore)
+            (void) ::madvise(h + want, kv.lz_cap[b] - want, MADV_DONTNEED);
+        }
+        if (want == 0) { lz_dev(kv, b) = nullptr; return false; }
+        cudaError_t err = cudaHostRegister(h, want, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (old > 0 && cudaHostRegister(h, old, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
+                reg = old;   // (as it was: the step fails, the sequence stays usable)
+            }
+            (void) cudaGetLastError();
+            throw error(strf_("cuda backend: MAYA_NC_KV_HOST_LAZY: registering %.0f MiB of host KV failed (%s)",
+                              (double) want / 1048576.0, cudaGetErrorString(err)));
+        }
+        reg = want;
+        uint8_t * dp = nullptr;
+        NCCK(cudaHostGetDevicePointer(&dp, h, 0));
+        if (!kv_lazy_said_) {
+            kv_lazy_said_ = true;
+            std::fprintf(stderr, "maya-nemochonk: host kv lazy: the registered KV's device pointer %s its host pointer%s\n",
+                         dp == h ? "is" : "is not", dp == h ? " (one address space)" : "");
+        }
+        uint8_t *& d = lz_dev(kv, b);
+        const bool moved = (d != nullptr && d != dp);
+        d = dp;
+        return moved;
+#else
+        (void) kv; (void) b; (void) want;
+        return false;
+#endif
+    }
+    // The registrations of sequence s cover `rows` rows (+ kLzSlack), in whole chunks: more when it grows; with
+    // `shrink` (a sequence cleared or cut back) fewer too, the RAM past them given back.  Between steps only
+    void kv_host_fit(SeqGpu & s, int64_t rows, bool shrink) {
+        if (!s.lz_base || kv_lazy_rows_ <= 0) { return; }
+        const int64_t need = std::min<int64_t>((int64_t) n_ctx_, std::max<int64_t>(0, rows) + kLzSlack);
+        int64_t want = kv_lazy_full_ ? (int64_t) n_ctx_
+                                     : std::min<int64_t>((int64_t) n_ctx_, (need + kv_lazy_rows_ - 1) / kv_lazy_rows_ * kv_lazy_rows_);
+        want = std::max<int64_t>(want, std::min<int64_t>(kv_lazy_rows_, (int64_t) n_ctx_));
+        if (want == s.lz_rows || (want < s.lz_rows && !shrink)) { return; }
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t old_rows = s.lz_rows;
+        if (old_rows > 0) { kv_lazy_quiesce(); }
+        bool moved = false;
+        uint64_t reg_b = 0;
+        lz_each_kv(s, [&](SeqGpu::KvSt & kv) {
+            for (int b = 0; b < 3; ++b) {
+                if (kv.lz_cap[b] == 0) { continue; }
+                const size_t w = std::min(kv.lz_cap[b], lz_align((size_t) want * lz_row_bytes(s, b)));
+                if (w > kv.lz_reg[b] || (shrink && w < kv.lz_reg[b])) { moved = lz_set_reg(kv, b, w) || moved; }
+                reg_b += kv.lz_reg[b];
+            }
+        });
+        s.lz_rows = want;
+        if (moved && !kv_lazy_full_) {
+            // the runtime gave a buffer another device address: no graph may keep the old one, and no further
+            // registration may move it again - the whole context from here on
+            std::fprintf(stderr, "maya-nemochonk: host kv lazy: a re-registration moved the device address; the "
+                                 "whole context is registered from now on\n");
+            drop_seq_graphs(&s);
+            kv_lazy_full_ = true;
+            kv_host_fit(s, n_ctx_, false);
+            return;
+        }
+        if (moved) { drop_seq_graphs(&s); }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "maya-nemochonk: host kv lazy: %lld -> %lld positions registered, %.2f of %.2f GiB, %.0f ms\n",
+                     (long long) old_rows, (long long) want, (double) reg_b / (double) (1ull << 30),
+                     (double) s.lz_bytes / (double) (1ull << 30), ms);
+        cudaSetDevice(devs_[0].runtime);
+    }
+
     void alloc_seq(SeqGpu & s) {
         s.kv_mode = kv_auto_ ? 1 : kv_mode_;
         s.gdp.resize((size_t) gdp_count_ * (size_t) tp_n_);
@@ -30400,6 +30657,21 @@ class cuda_backend final : public backend {
         const size_t ib = (size_t) idx_buf_bytes_for(n_ctx_);
         const size_t hkb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, D_) : 0u;
         const size_t hvb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, Vd_) : 0u;
+        // MAYA_NC_KV_HOST_LAZY: every host buffer gets its room (2 MiB aligned) in one reservation; nothing is
+        // written or registered here but the first chunk, at the end
+        const bool lazy = kv_lazy_on();
+        size_t lz_off = 0;
+        if (lazy) {
+            const LzPlan lp = lz_plan();
+            lz_reserve(s, lp.n_st * lp.per);
+            kv_lazy_rows_ = lp.rows;
+        }
+        auto lz_take = [&](SeqGpu::KvSt & kv, int b, size_t bytes) -> uint8_t * {
+            uint8_t * p = s.lz_base + lz_off;
+            kv.lz_cap[b] = lz_align(bytes);
+            lz_off += kv.lz_cap[b];
+            return p;
+        };
         auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di) {
             kv.di = di;
             kv.n = 0;
@@ -30413,7 +30685,10 @@ class cuda_backend final : public backend {
 #else
             const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable;
 #endif
-            if (kv_stream_on_) {
+            if (kv_stream_on_ && lazy) {   // (the device pointers come with the registration)
+                kv.h_k = lz_take(kv, 0, hkb);
+                kv.h_v = lz_take(kv, 1, hvb);
+            } else if (kv_stream_on_) {
                 NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, kv_host_flags));
                 NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, kv_host_flags));
                 NCCK(cudaHostGetDevicePointer(&kv.hd_k, kv.h_k, 0));
@@ -30424,11 +30699,17 @@ class cuda_backend final : public backend {
             if (kv_idx_host_ && idx_res_ > 0) {
                 // MAYA_NC_KV_IDX_RESIDENT: VRAM ring of idx_res_ rows + every row in pinned RAM (as K/V stream)
                 const size_t irb = (size_t) idx_buf_bytes_for(idx_res_);
-                NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
-                NCCK(cudaHostGetDevicePointer(&kv.hd_idx_k, kv.h_idx_k, 0));
-                if (ib) { std::memset(kv.h_idx_k, 0, ib); }
+                if (lazy) {
+                    kv.h_idx_k = lz_take(kv, 2, ib);
+                } else {
+                    NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
+                    NCCK(cudaHostGetDevicePointer(&kv.hd_idx_k, kv.h_idx_k, 0));
+                    if (ib) { std::memset(kv.h_idx_k, 0, ib); }
+                }
                 NCCK(cudaMalloc(&kv.idx_k, irb ? irb : 1u));
                 if (irb) { NCCK(cudaMemset(kv.idx_k, 0, irb)); }
+            } else if (kv_idx_host_ && lazy) {
+                kv.h_idx_k = lz_take(kv, 2, ib);
             } else if (kv_idx_host_) {
                 NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
                 NCCK(cudaHostGetDevicePointer(&kv.idx_k, kv.h_idx_k, 0));
@@ -30513,10 +30794,26 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemset(s.draft_h, 0, hb));
             }
         }
+        if (lazy) { kv_host_fit(s, 0, false); }   // (the first chunk: every buffer has its device pointer)
     }
     void free_seq(SeqGpu & s) {
         auto free_kv_one = [&](SeqGpu::KvSt & kv) {
             cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            if (kv.lz_cap[0] || kv.lz_cap[1] || kv.lz_cap[2]) {
+                // MAYA_NC_KV_HOST_LAZY: the registrations go; the reservation is unmapped below
+                for (int b = 0; b < 3; ++b) {
+                    if (kv.lz_reg[b] > 0 && lz_host(kv, b)) { (void) cudaHostUnregister(lz_host(kv, b)); }
+                    kv.lz_reg[b] = 0;
+                }
+                (void) cudaGetLastError();
+                kv.h_k = kv.h_v = kv.hd_k = kv.hd_v = nullptr;
+                if (kv.lz_cap[2]) {
+                    kv.h_idx_k = nullptr;
+                    if (idx_res_ > 0) { kv.hd_idx_k = nullptr; }   // (idx_k: the VRAM ring, freed below)
+                    else              { kv.idx_k = nullptr; }      // (idx_k was the mapping itself)
+                }
+                kv.lz_cap[0] = kv.lz_cap[1] = kv.lz_cap[2] = 0;
+            }
             if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
             if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
             if (kv.h_k) { cudaFreeHost(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
@@ -30564,6 +30861,7 @@ class cuda_backend final : public backend {
         }
         s.gdp.clear();
         s.kv.clear();
+        lz_unreserve(s);
     }
 
     static constexpr uint32_t kGpuStateMagic   = 0x4753434Eu;  // "NCSG"
@@ -30808,6 +31106,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaStreamSynchronize(0));
             }
         }
+        kv_host_fit(st, st.len, true);   // (MAYA_NC_KV_HOST_LAZY: cut back - the RAM past the live chunks back)
     }
 
     // serialize full GPU sequence state (GDP + native KV + optional MTP state) in NCSG v1 layout
@@ -31107,6 +31406,10 @@ class cuda_backend final : public backend {
         for (size_t di = 0; di < devs_.size(); ++di) {
             cudaSetDevice(devs_[di].runtime);
             NCCK(cudaDeviceSynchronize());
+        }
+        if (st.lz_base) {   // (MAYA_NC_KV_HOST_LAZY: the state's rows registered before their copies, in its row width)
+            st.kv_mode = saved_kv_mode;
+            kv_host_fit(st, (int64_t) len, true);
         }
         upload_gdp_bytes(st, data, gdp_offs);
         for (uint32_t si = 0; si < sparse_count_; ++si) {
