@@ -1073,14 +1073,35 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     // a .meta of this model -> its tokens, the slot's size and its pictures (false: foreign, damaged or not this
     // model's)
+    const auto slot_id_compat = [&](const std::string& peer_id) -> bool {
+        if (peer_id == slot_identity) return true;
+        if (!slot_shared) return false;
+        auto norm_mtp = [](const std::string& s, int& mtp_val) -> std::string {
+            mtp_val = -1;
+            const size_t k = s.find(" mtp=");
+            if (k == std::string::npos) return s;
+            const size_t v0 = k + 5, v1 = s.find(' ', v0);
+            if (v1 == std::string::npos) return s;
+            mtp_val = std::atoi(s.substr(v0, v1 - v0).c_str());
+            return s.substr(0, v0) + "*" + s.substr(v1);
+        };
+        int peer_mtp = -1, my_mtp = -1;
+        return norm_mtp(peer_id, peer_mtp) == norm_mtp(slot_identity, my_mtp) && peer_mtp == 0 && my_mtp > 0;
+    };
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
                                std::vector<int64_t>& cks, std::vector<Pic>& pics) -> bool {
         std::ifstream f(path, std::ios::binary);
         uint64_t m0 = 0, il = 0, nt = 0, nc = 0, np = 0, m1 = 0;
-        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8) || il != slot_identity.size())
+        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8) || il == 0 || il > (1u << 20))
             return false;
         std::string id(il, '\0');
-        if (!f.read(id.data(), (std::streamsize) il) || id != slot_identity) return false;
+        if (!f.read(id.data(), (std::streamsize) il)) return false;
+        if (!slot_id_compat(id)) {
+            if (slot_shared)
+                std::fprintf(stderr, "ds4 slots: rejected peer %s identity mismatch\n  peer=%s\n  mine=%s\n",
+                             path.c_str(), id.c_str(), slot_identity.c_str());
+            return false;
+        }
         if (!f.read((char*) &bytes, 8) || !f.read((char*) &nt, 8) || nt == 0 || nt > (uint64_t) m.max_context())
             return false;
         toks.resize(nt);
