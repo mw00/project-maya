@@ -694,6 +694,19 @@ bool mv_q4k(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cuda
 bool mv_q4k_forced(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
 }  // namespace maya::sycl_compat::glm
 
+// ---- mv()'s one-column Q6_K product in the vector API, the same sums bit for bit (src/platform/sycl_glm_mv_q6k.cpp;
+// tools/intel_src_pass.py, LINE_PATCH: asked in mv() in front of the launcher's kernel for the type)
+namespace maya::kernels::glmf {
+struct MvJob;
+}
+namespace maya::sycl_compat::glm {
+// the least weights a job of the Q6_K door has, in bytes: under it mv()'s own kernel is the faster way on the whole
+constexpr int64_t kMvQ6kMinBytes = 10'000'000;
+bool mv_q6k(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
+// the door without its setting (MAYA_GLM_INTEL_MV_Q6K), for the test
+bool mv_q6k_forced(const maya::kernels::glmf::MvJob* jobs, int n, const int* skip, cudaStream_t s);
+}  // namespace maya::sycl_compat::glm
+
 // ---- hc()'s hyper-connections in three wide launches, the same sums bit for bit (src/platform/sycl_glm_hc_wide.cpp;
 // tools/intel_src_pass.py, LINE_PATCH: asked in hc() in front of the launcher's kernel)
 namespace maya::kernels::glmf {

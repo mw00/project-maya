@@ -329,6 +329,7 @@ if(MAYA_ENABLE_SYCL)
                                                        src/platform/sycl_glm_prompt_attn.cpp
                                                        src/platform/sycl_glm_prompt_attn_xmx.cpp
                                                        src/platform/sycl_glm_mv_q4k.cpp
+                                                       src/platform/sycl_glm_mv_q6k.cpp
                                                        src/platform/sycl_glm_hc_wide.cpp
                                                        src/kernels/cuda/glm_v100_stub.cpp)
   # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
@@ -348,6 +349,13 @@ if(MAYA_ENABLE_SYCL)
     add_executable(sycl_mv_q4k_parity EXCLUDE_FROM_ALL tests/sycl_mv_q4k_parity.cpp)
     target_link_libraries(sycl_mv_q4k_parity PRIVATE glm_sycl_kernels)
     set_target_properties(sycl_mv_q4k_parity PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (mv()'s Q6_K product in the vector API against mv()'s own kernel, bit for bit: built by name, as the engines are
+  #  - tests/sycl_mv_q6k_parity.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_mv_q6k_parity.cpp")
+    add_executable(sycl_mv_q6k_parity EXCLUDE_FROM_ALL tests/sycl_mv_q6k_parity.cpp)
+    target_link_libraries(sycl_mv_q6k_parity PRIVATE glm_sycl_kernels)
+    set_target_properties(sycl_mv_q6k_parity PROPERTIES CXX_STANDARD 20)
   endif()
   # (hc()'s hyper-connections in three wide launches against hc()'s own kernel, bit for bit: built by name, as the
   #  engines are - tests/sycl_hc_wide_parity.cpp needs a GPU)

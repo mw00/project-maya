@@ -500,11 +500,12 @@ LINE_PATCH = {
          "any_row_dot_nl(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);"),
         (6036, "any_row_dot(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);",
          "any_row_dot_nl(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);"),
-        # (mv()'s one-column Q4_K product in the vector API, the same sums bit for bit: sycl_glm_mv_q4k.cpp, asked in
-        #  front of the launcher's kernel for the type; MAYA_GLM_INTEL_MV_Q4K)
+        # (mv()'s one-column Q6_K and Q4_K products in kernels of the vector API, the same sums bit for bit:
+        #  sycl_glm_mv_q6k.cpp / sycl_glm_mv_q4k.cpp, asked in front of the launcher's kernel for the type;
+        #  MAYA_GLM_INTEL_MV_Q6K / MAYA_GLM_INTEL_MV_Q4K)
         (7115, "mv_q6_k(b.j, b.n, g_skip, s)) continue;",
-         "mv_q6_k(b.j, b.n, g_skip, s)) continue; if (T == 12 && maya::sycl_compat::glm::mv_q4k(b.j, b.n, g_skip, s)) "
-         "continue;"),
+         "mv_q6_k(b.j, b.n, g_skip, s)) continue; if (T == 14 && maya::sycl_compat::glm::mv_q6k(b.j, b.n, g_skip, s)) "
+         "continue; if (T == 12 && maya::sycl_compat::glm::mv_q4k(b.j, b.n, g_skip, s)) continue;"),
         # (hc()'s hyper-connections in three wide launches, the same sums bit for bit: sycl_glm_hc_wide.cpp, asked in
         #  front of the launcher's kernel; MAYA_GLM_INTEL_HC_WIDE)
         (7417, "hc_kernel<<<blocks, HC_THREADS, 0, s>>>(a);",
