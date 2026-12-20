@@ -2268,6 +2268,9 @@ struct Model::Impl {
     // DS4_ATTN_WMMA_DEC=1|2 (opt-in): route decode sparse attention on FP4 KV caches to the RDNA3/4 WMMA kernel
     // (16 heads/block sharing each unpacked KV row in LDS, skipping unpack_sel_kernel); 1: T >= 2, 2: T >= 1.
     int attn_wmma_dec = ds4_env("DS4_ATTN_WMMA_DEC") != nullptr ? std::atoi(ds4_env("DS4_ATTN_WMMA_DEC")) : 0;
+    // DS4_ATTN_V7_DEC=0|1|2 (default 1 on CUDA sm_7x): route decode / multi-conversation sparse attention on FP4 KV
+    // caches to the Split-K Volta/Turing FP16 tensor-core kernel when total KV rows cross the measured speedup point.
+    int attn_v7_dec = ds4_env("DS4_ATTN_V7_DEC") != nullptr ? std::atoi(ds4_env("DS4_ATTN_V7_DEC")) : 1;
     // DS4_ATTN_PF=<mask> (with DS4_MOE_LATE_PART): the late answer's wait (wait_seq_pf) reads the next layer's dense
     // weights on the device ahead into the Infinity Cache while the card waits - mask 1 the attention's GEMVs (wq_a, wkv,
     // wq_b, wo_a, wo_b), 2 the compressor's, the indexer's and the router's too, 4 the shared expert's; the same results
@@ -34366,12 +34369,19 @@ struct Model::Impl {
             ar.nsel[t] = nsel[t];
         }
         (void) A;
-        int max_nsel = 0;
-        for (int t = 0; t < T; ++t) max_nsel = std::max(max_nsel, nsel[t]);
+        int max_nsel = 0, max_tot = 0;
+        for (int t = 0; t < T; ++t) {
+            max_nsel = std::max(max_nsel, nsel[t]);
+            max_tot = std::max(max_tot, ar.nwin[t] + ar.nsel[t]);
+        }
         const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
                              (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                   : T >= (attn_wmma_dec >= 2 ? 1 : 2));
-        const int sp_mode = wmma_ok ? kAttnWmma : 0;
+        const bool v7_ok = attn_v7_dec > 0 && ckv_fmt == kKvFp4 && max_tot <= 640 && sparse_attn_v7_ready(NHL, HD) &&
+                           (attn_v7_dec >= 2 ? max_tot > 0
+                                             : (T == 1 ? max_tot >= 224
+                                                       : (max_tot >= 160 || (max_tot >= 128 && T >= 10))));
+        const int sp_mode = (wmma_ok || v7_ok) ? kAttnWmma : 0;
         sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                     1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr);
         Finish fo;
@@ -34489,12 +34499,19 @@ struct Model::Impl {
             fo.inverse = 1;
             fo.quant = 1;
             bool fd = false;   // (DS4_FIN_FOLD: the few-queries kernel finished the output itself)
-            int max_nsel = 0;
-            for (int t = 0; t < T; ++t) max_nsel = std::max(max_nsel, ar.nsel[t]);
+            int max_nsel = 0, max_tot = 0;
+            for (int t = 0; t < T; ++t) {
+                max_nsel = std::max(max_nsel, ar.nsel[t]);
+                max_tot = std::max(max_tot, ar.nwin[t] + ar.nsel[t]);
+            }
             const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
                                  (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                       : T >= (attn_wmma_dec >= 2 ? 1 : 2));
-            const int sp_mode = wmma_ok ? kAttnWmma : 0;
+            const bool v7_ok = attn_v7_dec > 0 && ckv_fmt == kKvFp4 && max_tot <= 640 && sparse_attn_v7_ready(NHL, HD) &&
+                               (attn_v7_dec >= 2 ? max_tot > 0
+                                                 : (T == 1 ? max_tot >= 224
+                                                           : (max_tot >= 160 || (max_tot >= 128 && T >= 10))));
+            const int sp_mode = (wmma_ok || v7_ok) ? kAttnWmma : 0;
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr,
                         (!ttree && fin_fold) ? &fo : nullptr, &fd);
@@ -34690,11 +34707,17 @@ struct Model::Impl {
                 float* qb = d.q + (size_t) b.r0 * HQ;
                 float* ob = d.o + (size_t) b.r0 * HQ;
                 int* sel = d.topk + (size_t) b.r0 * ts;
+                int max_tot = 0;
+                for (int t = 0; t < b.n; ++t) max_tot = std::max(max_tot, a.nwin[t] + a.nsel[t]);
+                const bool v7_ok = attn_v7_dec > 0 && max_tot <= 640 && sparse_attn_v7_ready(NHL, HD) &&
+                                   (attn_v7_dec >= 2 ? max_tot > 0
+                                                     : (b.n == 1 ? max_tot >= 224
+                                                                 : (max_tot >= 160 || (max_tot >= 128 && b.n >= 10))));
                 if (b.cls == 0)
-                    sparse_attn(qb, d.mext, c.ckv[0], sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, kKvFp4, 0,
-                                &d.attn_scr);
+                    sparse_attn(qb, d.mext, c.ckv[0], sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, kKvFp4,
+                                v7_ok ? kAttnWmma : 0, &d.attn_scr);
                 else if (!sparse_attn_rows(qb, d.mext, c, sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, b.cls == 1,
-                                           &d.mscr)) {
+                                           &d.mscr, v7_ok)) {
                     err = "DS4_MULTI_ATTN: the rows' attention refused";
                     return false;
                 }
