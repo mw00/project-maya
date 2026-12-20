@@ -3493,3 +3493,8 @@ and `MAYA_NC_EXL3_BATCH_WMMA=0` to submit expert WMMA jobs individually.
 `MAYA_NC_EXL3_REUSE=0` disable the relevant kernel or cache choices.
 `MAYA_NC_EXL3_REF=1` selects the HIP-accelerated reference scheduler for
 comparisons.
+
+`MAYA_NC_EXL3_GROUPED=0` submits small decode projections and routed
+experts one matrix at a time instead of as grouped jobs (on by default).
+`MAYA_NC_EXL3_PARALLEL_GDP=0` runs the reference scheduler's prompt GDP
+convolutions in one thread (on by default; prompts of 32 or more tokens).
