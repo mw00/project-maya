@@ -26564,7 +26564,8 @@ class cuda_backend final : public backend {
             if (tp_mixed_) {
                 desc += " + helper [experts whole: " + std::to_string(exp_vram_cnt) + " lead VRAM, " +
                         std::to_string(exp_helper_cnt) + " helper VRAM, " + std::to_string(exp_ram_cnt) + " RAM, " +
-                        std::to_string(exp_ssd_cnt) + " SSD]";
+                        std::to_string(exp_ssd_cnt) + " SSD" +
+                        (exp_ssd_cnt > 0 ? std::string(ssd_cached_ ? (ssd_ahead_on_ ? " (page cache, ahead)" : " (page cache)") : "") : std::string()) + "]";
             }
             if (mtp_) { desc += " +MTP"; }
             if (kv_auto_ || kv_stream_on_) {
