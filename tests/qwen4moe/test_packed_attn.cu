@@ -34,7 +34,11 @@ template<bool Fast = false, int Batch = q4a_attn_ta>
 bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch = true, bool q8 = false) {
     constexpr int tcap = 136, nh = Fast ? 8 : 2;
     // The first 128 selected cells leave the FP16 tail at rank tail + 128.
-    const int start = std::max(128, tail) - (Fast ? 0 : 1), test_cells = start + tcap;
+    // Cross two 1024-cell windows with an unaligned append and disjoint
+    // selections from the prefix and the latest complete pools.
+    const bool multiwindow = Fast && stream;
+    const int start = multiwindow ? 2045 : std::max(128, tail) - (Fast ? 0 : 1);
+    const int test_cells = start + tcap;
     allocations mem;
     auto * st = mem.make<q4_step>(1);
     *st = {};
@@ -94,7 +98,10 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     for (int i = 0; i < tcap * nh * hd * 2; ++i) qg[i] = randf();
     for (int t = 0; t < tcap; ++t) {
         ns[t] = 32;
-        for (int j = 0; j < 32; ++j) pools[t * 32 + j] = !Fast && j == 1 ? 0 : j;
+        for (int j = 0; j < 32; ++j) {
+            pools[t * 32 + j] = !Fast && j == 1 ? 0 : j;
+            if (multiwindow && j >= 16) pools[t * 32 + j] = (start + t + 1) / 4 - 32 + j;
+        }
     }
     p.k = keys;
     p.v = vals;
@@ -130,21 +137,30 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     q4g_attn_prep(nullptr, p);
 #if defined(Q4_TEST_PACKED_PF)
     if constexpr (Fast) {
-        auto * scratch = mem.make<uint16_t>(64 + kv.n_ctx * hd * 2);
+        const int capacity = multiwindow ? 1050 : kv.n_ctx;
+        auto * scratch = mem.make<uint16_t>(64 + capacity * hd * 2);
         const auto run = [&](int cap, bool fallback) {
             return q4g_attn_pf_packed(nullptr, a, scratch, cap) && cudaDeviceSynchronize() == cudaSuccess &&
                    (*reinterpret_cast<int *>(scratch) != 0) == fallback;
         };
         if (!run(128, true)) return false;
         pools[1] = 0;
-        if (!run(kv.n_ctx, true)) return false;
+        if (!run(capacity, true)) return false;
         pools[1] = 1;
-        if (!run(kv.n_ctx, false)) return false;
+        // Discard any CLOCK fills by the two fallback invocations.
+        if (stream) std::fill_n(kv.clock_base, 2 * kv.clock_slot_bytes, uint8_t(0));
+        if (!run(capacity, false)) return false;
+        if (stream) {
+            const q4::kv_clock::cache idle(kv.clock_layout, kv.clock_base);
+            const q4::kv_clock::cache live(kv.clock_layout, kv.clock_base + kv.clock_slot_bytes);
+            // Pool 512 is sealed but still in the 128-cell tail for every query selecting it.
+            if (idle.lookup(0) >= 0 || live.lookup(0) < 0 || (live.lookup(512) >= 0) != prefetch) return false;
+        }
     } else
 #endif
     q4g_attn(nullptr, a, Batch);
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
-    if (stream) {
+    if (stream && !Fast) {
         const q4::kv_clock::cache idle(kv.clock_layout, kv.clock_base);
         const q4::kv_clock::cache live(kv.clock_layout, kv.clock_base + kv.clock_slot_bytes);
         if (idle.lookup(0) >= 0 || live.lookup(0) < 0 || live.lookup(1) >= 0 || live.lookup(31) < 0) return false;
@@ -265,6 +281,8 @@ int main() {
     if (prop.major >= 8) {
         q4g_attn_pf_check();
         if (!check<true>(0, 0, 0, true)) return 1;
+        for (bool prefetch : {false, true})
+            if (!check<true>(6, 4, 128, false, true, prefetch)) return 1;
     }
 #endif
     bool passed = true;
