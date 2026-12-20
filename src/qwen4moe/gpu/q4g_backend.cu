@@ -2909,7 +2909,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (q4k_packed(a.kv)) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
             if (tls().prompt_fast && gemmtc_ && tls().kernels2 && a.seq.T_cap >= 64 &&
-                a.kp == 4 && (a.kv.k_bits || !a.kv.tail) && q4g_attn_pf_supported(a, true)) {
+                a.kp == 4 && q4g_attn_pf_supported(a, true)) {
                 const uint64_t words = 2ull * a.kv.nkv * Q4_ATTNPF_HD;
                 const uint64_t want = std::min<uint64_t>(words * a.kv.n_ctx + 64, 16ull << 20);
                 const auto & tb = tc_buf(l.dev, want, 0, 0, 0, 0, false);

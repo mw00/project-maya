@@ -100,7 +100,15 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
         ns[t] = 32;
         for (int j = 0; j < 32; ++j) {
             pools[t * 32 + j] = !Fast && j == 1 ? 0 : j;
-            if (multiwindow && j >= 16) pools[t * 32 + j] = (start + t + 1) / 4 - 32 + j;
+            if constexpr (Fast) {
+                if (stream && j >= 16) pools[t * 32 + j] = (start + t + 1) / 4 - 32 + j;
+                // Exercise each side of a moving standard-format cutoff, including
+                // selections that omit one of the two crossing pools.
+                if (stream && !k && tail == 128 && t < 100 && (j == 14 || j == 15)) {
+                    const int cut = ((start + t) / 8 * 8 - tail) / 4;
+                    pools[t * 32 + j] = cut + j - 14 + (t % 3 - 1);
+                }
+            }
         }
     }
     p.k = keys;
@@ -281,6 +289,11 @@ int main() {
     if (prop.major >= 8) {
         q4g_attn_pf_check();
         if (!check<true>(0, 0, 0, true)) return 1;
+        for (bool q4 : {false, true}) {
+            if (!check<true>(0, 0, 128, q4) || !check<true>(0, 0, 512, q4)) return 1;
+            for (bool prefetch : {false, true})
+                if (!check<true>(0, 0, 128, q4, true, prefetch)) return 1;
+        }
         for (bool prefetch : {false, true})
             if (!check<true>(6, 4, 128, false, true, prefetch)) return 1;
     }

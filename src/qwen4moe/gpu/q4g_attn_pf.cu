@@ -124,6 +124,7 @@ void unpack(q4g_stream_t s, q4a_attn a, uint16_t * dst, int cells, int bits, int
 
 bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch, int cells) {
     if (in.kp != 4 || !scratch || cells <= 0 || !q4g_attn_pf_fa2_ok(in) || !q4g_attn_pf_fa2_sp_ok(in)) return false;
+    if (!in.kv.k_bits && in.kv.tail % Q4_ATTNPF_FA2_SP_BQ) return false;
     auto a = in;
     int * fallback = reinterpret_cast<int *>(scratch);
     a.pf_fallback = fallback;
