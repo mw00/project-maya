@@ -25652,6 +25652,57 @@ class cuda_backend final : public backend {
             }
 #endif
         }
+        // MAYA_NC_PROMPT_SUBBATCH=S (2..8): S - 1 more buffers of a batch's rows' streams on every tensor-parallel card
+        // of the MAYA_NC_TP_MIXED layout, for the layer-major prompt step (run_prompt_layer_major_tp).  They come after
+        // the expert room and the workspaces: when they do not fit, the knob is off (said on stderr) - lower
+        // MAYA_NC_TP_MIXED_ROOM_MIB by what the line asks for
+        if (const char * sv = std::getenv("MAYA_NC_PROMPT_SUBBATCH")) {
+            const int want = std::atoi(sv);
+            const size_t sb_bytes = (size_t) std::max(batch_max_, 1) * (size_t) S_ * (size_t) E_ * sizeof(float);
+            if (want >= 2 && want <= 8 && tp_ && tp_mixed_ && tp_n_ >= 1 && batch_max_ >= 16) {
+                lm_streams_.assign((size_t) want, std::vector<float *>((size_t) tp_n_, nullptr));
+                bool ok = true;
+                for (int di = 0; di < tp_n_ && ok; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    lm_streams_[0][(size_t) di] = d.ws.streams;
+                    cudaSetDevice(d.runtime);
+                    for (int sb = 1; sb < want && ok; ++sb) {
+                        void * p = nullptr;
+                        if (cudaMalloc(&p, sb_bytes) != cudaSuccess) {
+                            cudaGetLastError();
+                            ok = false;
+                        } else {
+                            lm_streams_[(size_t) sb][(size_t) di] = reinterpret_cast<float *>(p);
+                        }
+                    }
+                }
+                if (ok) {
+                    lm_S_ = want;
+                    std::fprintf(stderr, "maya-nemochonk: prompt sub-batches: up to %d batches of %d rows a step, "
+                                 "layer-major (MAYA_NC_PROMPT_SUBBATCH); %d more stream buffers of %llu MiB, "
+                                 "%llu MiB a card\n", want, batch_max_, want - 1,
+                                 (unsigned long long) (sb_bytes >> 20),
+                                 (unsigned long long) (((size_t) (want - 1) * sb_bytes) >> 20));
+                } else {
+                    for (size_t sb = 1; sb < lm_streams_.size(); ++sb) {
+                        for (int di = 0; di < tp_n_; ++di) {
+                            if (lm_streams_[sb][(size_t) di] != nullptr) {
+                                cudaSetDevice(devs_[(size_t) di].runtime);
+                                cudaFree(lm_streams_[sb][(size_t) di]);
+                            }
+                        }
+                    }
+                    lm_streams_.clear();
+                    std::fprintf(stderr, "maya-nemochonk: prompt sub-batches OFF: %d more stream buffers of %llu MiB "
+                                 "(%llu MiB a card) do not fit - lower MAYA_NC_TP_MIXED_ROOM_MIB by that much\n",
+                                 want - 1, (unsigned long long) (sb_bytes >> 20),
+                                 (unsigned long long) (((size_t) (want - 1) * sb_bytes) >> 20));
+                }
+            } else if (want != 0) {
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_PROMPT_SUBBATCH=%s ignored (2..8, with MAYA_NC_TP_MIXED=1 "
+                             "only)\n", sv);
+            }
+        }
         if (dense_exl3_n_ > 0) {
             // (the proof that the pack's dense EXL3 matrices run as they are: MAYA_NC_DENSE_EXL3)
             std::string per;
@@ -26960,6 +27011,9 @@ class cuda_backend final : public backend {
             info_.preferred_prefill_chunk = batch_max_;
         }
 #endif
+        if (lm_S_ >= 2) {   // (MAYA_NC_PROMPT_SUBBATCH: a step of S batches - unless --prefill-chunk says otherwise)
+            info_.preferred_prefill_chunk = (int64_t) lm_S_ * (int64_t) batch_max_;
+        }
         mem_.weights = total_model_bytes;
         const uint64_t state_per = (uint64_t) gdp_count_ *
                                    (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) +
@@ -27718,7 +27772,8 @@ class cuda_backend final : public backend {
         int64_t step = opt.chunk > 0 ? opt.chunk
                                      : std::max<int64_t>({1, (int64_t) opt_.n_ubatch, (int64_t) batch_max_});
         if (opt.progress && batch_max_ > 0 && step > batch_max_) {
-            step = batch_max_;
+            // (MAYA_NC_PROMPT_SUBBATCH: a step of up to S batches, which run layer-major)
+            step = lm_S_ >= 2 ? std::min<int64_t>(step, (int64_t) lm_S_ * (int64_t) batch_max_) : batch_max_;
         }
 #if defined(MAYA_USE_HIP)
         if (devs_.size() == 1 && devs_[0].uma_direct && batch_max_ > step &&
@@ -27745,6 +27800,11 @@ class cuda_backend final : public backend {
                                opt.top_k <= top_nucleus::kMax && opt.logits != logits_mode::none && in.n <= kVerifyWindow);
         if (opt.nucleus_out) { opt.nucleus_out->clear(); }
         if (opt.top_out) { opt.top_out->clear(); }
+        // MAYA_NC_PROMPT_SUBBATCH: the batches of a step run up to S at a time layer-major - a plain prompt only (no
+        // verify window, no ablation, the last row's logits or none; MAYA_NC_REBALANCE_PROMPT=1 moves experts between
+        // a step's batches batch-major, so it keeps the batch-major order)
+        const bool lm_ok = lm_S_ >= 2 && tp_ && tp_mixed_ && !opt.verify_window && !opt.ablate &&
+                           opt.logits != logits_mode::all && !want_nuc && !want_top && !rebalance_prompt_;
         while (done < in.n) {
             int64_t end = std::min(in.n, done + step);
             if (si < opt.snap_at.size()) { end = std::min(end, opt.snap_at[si] - len0); }
@@ -27755,6 +27815,29 @@ class cuda_backend final : public backend {
             const bool last_chunk = end == in.n;
             int64_t cur = done;
             while (cur < end) {
+                if (lm_ok && end - cur > batch_max_) {
+                    int     lm_T[8];
+                    int     ns = 0;
+                    int64_t c  = cur;
+                    while (ns < lm_S_ && c < end) {
+                        lm_T[ns] = (int) std::min<int64_t>(end - c, batch_max_);
+                        c += lm_T[ns++];
+                    }
+                    const logits_mode g_mode =
+                        (opt.logits == logits_mode::last && last_chunk && c == end) ? logits_mode::last : logits_mode::none;
+                    const bool g_argmax = want_argmax && g_mode != logits_mode::none;
+                    std::vector<int32_t> argmax_tmp;
+                    run_prompt_layer_major_tp(st, in.tokens ? in.tokens + cur : nullptr, in.embd ? in.embd + cur * E_ : nullptr,
+                                              lm_T, ns, g_mode, logits_tmp_, g_argmax ? &argmax_tmp : nullptr);
+                    if (g_argmax) {
+                        opt.argmax_out->insert(opt.argmax_out->end(), argmax_tmp.begin(), argmax_tmp.end());
+                    } else if (g_mode != logits_mode::none && !logits_tmp_.empty()) {
+                        rows_.insert(rows_.end(), logits_tmp_.begin(), logits_tmp_.end());
+                    }
+                    counters_.inputs += (uint64_t) (c - cur);
+                    cur = c;
+                    continue;
+                }
                 const int64_t tb = std::min<int64_t>(end - cur, batch_max_);
                 const bool sub_last = last_chunk && (cur + tb == end);
                 const logits_mode sub_mode =
@@ -28577,6 +28660,11 @@ class cuda_backend final : public backend {
     // norm's launch (tpmx_routed_norm) - the second card no longer waits at the all-reduce for the helper and the first
     // card.  The same sum in another order: the last bits differ
     bool tpmx_late_part_ = false;
+    // MAYA_NC_PROMPT_SUBBATCH=S (2..8; with MAYA_NC_TP_MIXED=1): a prompt step of several batches runs up to S of them
+    // layer-major (run_prompt_layer_major_tp).  lm_streams_[s][di]: sub-batch s's rows' streams on card di - [0] is
+    // the workspace's own, the others are allocated at load only when the knob is on.  0: off
+    int lm_S_ = 0;
+    std::vector<std::vector<float *>> lm_streams_;
     std::vector<int64_t> tpmx_dev_slots_;   // whole routed experts a device holds, trunk + MTP (the VRAM report)
     int      tp_ids_check_ = 0;        // MAYA_NC_TP_IDS_CHECK=N: the first N MoE blocks' routed ids, card against card
     uint64_t tp_ids_checked_ = 0, tp_ids_bad_ = 0;
@@ -29518,39 +29606,41 @@ class cuda_backend final : public backend {
         }
     }
 
+    // The tally of a block's routed ids that wait in its exchange slot (the lead's last request): the expert hits, the
+    // scores the rebalance reads, the tier counters.  The request's copy to the slot must be complete.
+    void tally_layer_ids(LayerGpu & l) {
+        if (!l.has_helper || !l.has_ids_pending || l.exch_idx < 0) { return; }
+        l.has_ids_pending = false;
+        const size_t lat_u32 = l.last_req_bf16
+                                   ? ((size_t) l.last_T_recorded * (size_t) L_ / 2u)
+                                   : ((size_t) l.last_T_recorded * (size_t) L_);
+        const int32_t * ids = reinterpret_cast<const int32_t *>(
+            exch_[(size_t) l.exch_idx].h_req + lat_u32);
+        const int n = l.last_T_recorded * (int) k_;
+        if (settle_on_) { settle_tally(l, ids, n, l.last_T_recorded); }   // (MAYA_NC_SETTLE_IDLE_MS)
+        for (int i = 0; i < n; ++i) {
+            const int32_t eid = ids[i];
+            if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
+            ++l.mixed_exp_hits[(size_t) eid];
+            l.exp_score[(size_t) eid] += 1.0f;
+            ++mixed_lookups_;
+            if (l.exp_loc[(size_t) eid] == 0) {
+                ++mixed_hits_;
+            }
+            {
+                const uint8_t loc = l.exp_loc[(size_t) eid];
+                const uint8_t tr = (size_t) eid < l.exp_tier.size() ? l.exp_tier[(size_t) eid] : (uint8_t) 2;
+                const int w = loc == 0 ? 0 : loc == 1 ? 1 : tr == 1 ? 2 : 3;
+                ++ts_ids_[w];
+                if (rs_on_) { ++rs_ids_[w]; }
+            }
+        }
+    }
     void process_expert_hits_and_rebalance(int T, bool force_boundary = false) {
         ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: nothing stays pending past a batch's blocks)
         if (!mixed_helper_) { return; }
-        auto tally_layer = [&](LayerGpu & l) {
-            if (!l.has_helper || !l.has_ids_pending || l.exch_idx < 0) { return; }
-            l.has_ids_pending = false;
-            const size_t lat_u32 = l.last_req_bf16
-                                       ? ((size_t) l.last_T_recorded * (size_t) L_ / 2u)
-                                       : ((size_t) l.last_T_recorded * (size_t) L_);
-            const int32_t * ids = reinterpret_cast<const int32_t *>(
-                exch_[(size_t) l.exch_idx].h_req + lat_u32);
-            const int n = l.last_T_recorded * (int) k_;
-            if (settle_on_) { settle_tally(l, ids, n, l.last_T_recorded); }   // (MAYA_NC_SETTLE_IDLE_MS)
-            for (int i = 0; i < n; ++i) {
-                const int32_t eid = ids[i];
-                if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
-                ++l.mixed_exp_hits[(size_t) eid];
-                l.exp_score[(size_t) eid] += 1.0f;
-                ++mixed_lookups_;
-                if (l.exp_loc[(size_t) eid] == 0) {
-                    ++mixed_hits_;
-                }
-                {
-                    const uint8_t loc = l.exp_loc[(size_t) eid];
-                    const uint8_t tr = (size_t) eid < l.exp_tier.size() ? l.exp_tier[(size_t) eid] : (uint8_t) 2;
-                    const int w = loc == 0 ? 0 : loc == 1 ? 1 : tr == 1 ? 2 : 3;
-                    ++ts_ids_[w];
-                    if (rs_on_) { ++rs_ids_[w]; }
-                }
-            }
-        };
-        for (uint32_t il = 0; il < n_prim_layers(); ++il) { tally_layer(prim_layer(il)); }
-        if (mtp_) { tally_layer(prim_mtp()); }
+        for (uint32_t il = 0; il < n_prim_layers(); ++il) { tally_layer_ids(prim_layer(il)); }
+        if (mtp_) { tally_layer_ids(prim_mtp()); }
         if (settle_on_ && T > 0 && T <= 8) { settle_decay(T); }
 
         ts_rows_ += (uint64_t) std::max(0, T);
@@ -42521,8 +42611,13 @@ class cuda_backend final : public backend {
     uint32_t run_tokens_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
                                       logits_mode lmode, bool want_argmax, bool save_vw,
                                       bool use_sel, bool use_d_pos0,
-                                      bool do_ablate, bool capturing, ablate_capture_mode cap_mode) {
-        uint32_t sync_off = 0;
+                                      bool do_ablate, bool capturing, ablate_capture_mode cap_mode,
+                                      uint32_t il_lo = 0, uint32_t il_hi = UINT32_MAX, bool do_head = true,
+                                      uint32_t sync_off0 = 0) {
+        // (il_lo, il_hi, do_head, sync_off0: MAYA_NC_PROMPT_SUBBATCH's layer-major step runs the blocks [il_lo, il_hi)
+        //  of a sub-batch per call - the embedding with the first block, the head on its own - and goes on with the
+        //  all-reduces' sequence where its last call ended; the defaults are one whole batch)
+        uint32_t sync_off = sync_off0;
         const int n_streams_tot = T * (int) S_ * (int) E_;
         const int n_streams_f4  = n_streams_tot >> 2;
         const bool use_dma_ar   = want_tp_dma_ar(T, use_d_pos0);
@@ -42532,7 +42627,9 @@ class cuda_backend final : public backend {
         const int tl4 = tl >> 2;
         const int e4  = (int) (E_ >> 2);
         // 1. Embed on GPU 0 and broadcast w.streams to all GPUs
-        if (use_dma_ar) {
+        if (il_lo > 0) {
+            // (a later block of a layer-major step: the rows' streams are on every card)
+        } else if (use_dma_ar) {
             DevCtx & d0 = devs_[0];
             cudaSetDevice(d0.runtime);
             if (embd) {
@@ -42625,15 +42722,15 @@ class cuda_backend final : public backend {
         }
         // (tensor-parallel leads + helper, round stats on: every phase of every block ends with the cards idle)
         const bool rs_tp = tp_mixed_ && rs_on_;
-        if (rs_tp) { tpmx_rs_sync(RS_EMBED); }
+        if (rs_tp && il_lo == 0) { tpmx_rs_sync(RS_EMBED); }
 
         // 2. Run all trunk layers in parallel across all N devices using fused RS/AG or DMA AllReduce
         const bool cap_writes = capturing && cap_mode == ablate_capture_mode::writes;
         static const bool ar_overlap_en = (env_flag("MAYA_NC_AR_OVERLAP") != 0 &&
                                            env_flag("MAYA_NC_TP_AR_OVERLAP") != 0);
         static const bool p2p_ar_overlap_en = (ar_overlap_en && env_flag("MAYA_NC_P2P_AR_OVERLAP") != 0);
-        for (uint32_t il = 0; il < n_layer_; ++il) {
-            if (il > 0) { ns_check_launches(il - 1u); }   // (MAYA_NC_DECODE_NOSYNC: the block before, one check)
+        for (uint32_t il = il_lo; il < std::min<uint32_t>(il_hi, n_layer_); ++il) {
+            if (il > il_lo) { ns_check_launches(il - 1u); }   // (MAYA_NC_DECODE_NOSYNC: the block before, one check)
             const bool layer_ablate = do_ablate && ablate_scale_[il] != 0.0f;
             const bool split_ww     = layer_ablate || cap_writes;
             const bool is_moe       = (layers_tp_[il][0].ffn == ffn_kind::moe);
@@ -43197,10 +43294,12 @@ class cuda_backend final : public backend {
                 capture_gpu_zero(T);
             }
         }
-        if (n_layer_ > 0) { ns_check_launches(n_layer_ - 1u); }   // (MAYA_NC_DECODE_NOSYNC: the last block)
+        if (std::min<uint32_t>(il_hi, n_layer_) > il_lo) {   // (MAYA_NC_DECODE_NOSYNC: the last block)
+            ns_check_launches(std::min<uint32_t>(il_hi, n_layer_) - 1u);
+        }
 
         // 3. Head norm + MTP hidden save + sharded output_
-        if (lmode != logits_mode::none || mtp_) {
+        if (do_head && (lmode != logits_mode::none || mtp_)) {
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
                 cudaSetDevice(d.runtime);
@@ -43461,11 +43560,96 @@ class cuda_backend final : public backend {
 #endif
     }
 
+    // MAYA_NC_PROMPT_SUBBATCH=S: up to S batches of one prompt step in the tensor-parallel leads + helper layout,
+    // layer-major - every block runs on each sub-batch in turn before the next block starts.  The NVMe experts a block's
+    // first sub-batch reads into the ring are then still there for the others: the ring has at least as many slots as
+    // a block has NVMe-tier experts and no other block runs in between, so a later sub-batch's misses evict slots of
+    // earlier blocks (LRU) first.  A sub-batch runs the kernels and the rows of the batch it is batch-major, on the
+    // same inputs: block l of sub-batch s finds the recurrent state and the keys of block l as sub-batch s-1 left them,
+    // as batch-major, and the rest of a block's state is the batch's own - its rows' streams, which get a buffer per
+    // sub-batch (lm_streams_), and the workspace, which a block rewrites before it reads it.  The all-reduces form one
+    // sequence (their two slots alternate as in one batch-major call); a block's routed ids are tallied before the next
+    // sub-batch's request takes the block's exchange slot.  The heads, the tally's rest, the logits and the drafter's
+    // rows then follow sub-batch by sub-batch as batch-major (run_tokens_batch_tp, head_only).  Ts: the sub-batches'
+    // rows (each at most batch_max_); the last one gets last_mode, the others none.
+    void run_prompt_layer_major_tp(SeqGpu & st, const int32_t * tokens, const float * embd, const int * Ts, int ns,
+                                   logits_mode last_mode, std::vector<float> & logits_out,
+                                   std::vector<int32_t> * argmax_out) {
+        last_step_warmup_ = false;
+        if (mtp_) { flush_mtp_tp(st); }
+        int64_t total = 0;
+        for (int s = 0; s < ns; ++s) { total += Ts[s]; }
+        // (a step never crosses the --kv auto switch - append ends its chunks there - so the switch falls at its
+        //  start or not at all, as at its first batch batch-major)
+        maybe_switch_kv_auto(st, total);
+        const int64_t len0 = st.len;
+        struct streams_guard_t {
+            cuda_backend & be;
+            ~streams_guard_t() {
+                for (int di = 0; di < be.tp_n_; ++di) {
+                    be.devs_[(size_t) di].ws.streams = be.lm_streams_[0][(size_t) di];
+                }
+            }
+        } streams_guard{*this};
+        auto use_streams = [&](int s) {
+            for (int di = 0; di < tp_n_; ++di) {
+                devs_[(size_t) di].ws.streams = lm_streams_[(size_t) s][(size_t) di];
+            }
+        };
+        rs_begin((int) total, true);
+        const uint32_t seq_base = ar_seq_base_ + 1u;
+        for (int di = 0; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+        }
+        uint32_t sync_off = 0;
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            int64_t off = 0;
+            for (int s = 0; s < ns; ++s) {
+                use_streams(s);
+                const int64_t pos0 = len0 + off;
+                sync_off = run_tokens_batch_tp_impl(st, tokens ? tokens + off : nullptr,
+                                                    embd ? embd + off * (int64_t) E_ : nullptr, pos0, Ts[s],
+                                                    logits_mode::none, false, false,
+                                                    /*use_sel=*/pos0 + 1 > (int64_t) topk_, /*use_d_pos0=*/false,
+                                                    false, false, ablate_capture_mode::writes,
+                                                    il, il + 1u, /*do_head=*/false, sync_off);
+                // (the next sub-batch's request goes to this block's exchange slot: these ids are counted first)
+                LayerGpu & pl = prim_layer(il);
+                if (mixed_helper_ && s + 1 < ns && pl.has_ids_pending) {
+                    cudaSetDevice(devs_[0].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[0].stream));
+                    tally_layer_ids(pl);
+                }
+                off += Ts[s];
+            }
+        }
+        ar_seq_base_ += std::max<uint32_t>(1u, sync_off);
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+        }
+        int64_t off = 0;
+        for (int s = 0; s < ns; ++s) {
+            use_streams(s);
+            const bool last = (s + 1 == ns);
+            run_tokens_batch_tp(st, tokens ? tokens + off : nullptr, embd ? embd + off * (int64_t) E_ : nullptr, Ts[s],
+                                last ? last_mode : logits_mode::none, logits_out, false, last ? argmax_out : nullptr,
+                                false, nullptr, 0, 1.0f, 0.0f, /*head_only=*/true);
+            off += Ts[s];
+        }
+        rs_end((int) total);
+    }
+
     void run_tokens_batch_tp(SeqGpu & st, const int32_t * tokens, const float * embd, int T, logits_mode lmode,
                              std::vector<float> & logits_out, bool save_vw,
                              std::vector<int32_t> * argmax_out, bool ablate = false,
                              std::vector<top_nucleus> * nuc_out = nullptr,
-                             int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
+                             int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f,
+                             bool head_only = false) {
+        // (head_only: MAYA_NC_PROMPT_SUBBATCH - the blocks of these rows ran layer-major (run_prompt_layer_major_tp);
+        //  this call is the rest of their batch: the drafter's state, the head, the tally, the logits, the drafter)
         const bool capturing = ablate && ablate_capture_on();
         const ablate_capture_mode cap_mode = capturing ? ablate_capture_get_mode() : ablate_capture_mode::writes;
         const bool do_ablate = ablate && !capturing && ablate_set_;
@@ -43496,7 +43680,7 @@ class cuda_backend final : public backend {
         // (tensor-parallel leads + helper: no graph - a MoE block waits on the helper's events and, for the NVMe
         //  tier, on the host)
         const bool can_graph = graph_on && (!tp_graph_oom_) && !capturing && (embd == nullptr) && (T <= kVerifyWindow) &&
-                               !tp_mixed_ &&
+                               !tp_mixed_ && !head_only &&
                                !(pos0 < (int64_t) topk_ && pos0 + T > (int64_t) topk_);
 #endif
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
@@ -43586,7 +43770,7 @@ class cuda_backend final : public backend {
             }
         }
         if (!ran_graph) {
-            if (tp_mixed_) { rs_begin(T, !ablate); }   // (MAYA_NC_ROUND_STATS: this round's phases are timed)
+            if (tp_mixed_ && !head_only) { rs_begin(T, !ablate); }   // (MAYA_NC_ROUND_STATS: this round's phases are timed)
             const nc_hc::CacheScope hc_scope(tp_mixed_ && T <= 8);   // (MAYA_NC_SETDEV_CACHE)
             const NsRound ns_scope(*this, tp_mixed_ && T <= 8);       // (MAYA_NC_DECODE_NOSYNC)
             const uint32_t seq_base = ar_seq_base_ + 1u;
@@ -43597,7 +43781,7 @@ class cuda_backend final : public backend {
             }
             const uint32_t used = run_tokens_batch_tp_impl(st, tokens, embd, pos0, T, lmode, want_argmax, save_vw,
                                                            use_sel != 0, /*use_d_pos0=*/false,
-                                                           do_ablate, capturing, cap_mode);
+                                                           do_ablate, capturing, cap_mode, head_only ? n_layer_ : 0u);
             ar_seq_base_ += std::max<uint32_t>(1u, used);
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
@@ -43608,7 +43792,7 @@ class cuda_backend final : public backend {
                 if (rs_on_) { rs_add(RS_HEAD); }
                 cudaSetDevice(devs_[0].runtime);
                 process_expert_hits_and_rebalance(T);
-                rs_end(T);
+                if (!head_only) { rs_end(T); }
                 hc_round(T);   // (MAYA_NC_HOST_CALLS)
             }
         }
