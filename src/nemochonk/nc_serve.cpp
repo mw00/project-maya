@@ -790,6 +790,18 @@ struct channel {
         std::lock_guard<std::mutex> lk(m);
         return ended && q.empty();
     }
+
+    // A line or the end of input waits (the engine's idle work stops for it)
+    bool waiting() {
+        std::lock_guard<std::mutex> lk(m);
+        return !q.empty() || ended;
+    }
+
+    // Waits up to ms for a line or the end of input: true when one came
+    bool wait_for(double ms) {
+        std::unique_lock<std::mutex> lk(m);
+        return cv.wait_for(lk, std::chrono::duration<double, std::milli>(ms), [&] { return !q.empty() || ended; });
+    }
 };
 
 // The rid= of a GEN line, in the several-conversation mode: the field after the command word that starts `rid=`, its
@@ -2736,6 +2748,21 @@ struct serve_session::impl {
         s.used    = ++use_clock;
     }
 
+    // Before the worker waits for a line: the backend's idle work (backend::idle_quiet_ms, e.g. MAYA_NC_SETTLE_IDLE_MS),
+    // once that long has passed without one, until it is done or a line comes
+    void idle_work() {
+        const double quiet = be.idle_quiet_ms();
+        if (quiet <= 0.0 || ch->wait_for(quiet)) {
+            return;
+        }
+        try {
+            while (be.idle_work([this] { return ch->waiting(); })) {
+            }
+        } catch (const std::exception & e) {
+            say(std::string("nemochonk serve: idle work failed: ") + e.what());
+        }
+    }
+
     // The worker with several conversations: the lines that wait, then a turn
     int work_multi() {
         for (;;) {
@@ -2762,6 +2789,7 @@ struct serve_session::impl {
                     return out_broken ? 1 : 0;
                 }
                 channel::item w;
+                idle_work();
                 if (!ch->pop(w)) {
                     return out_broken ? 1 : 0;
                 }
@@ -2781,7 +2809,7 @@ struct serve_session::impl {
             return work_multi();
         }
         channel::item it;
-        while (!out_broken && ch->pop(it)) {
+        while (!out_broken && (idle_work(), ch->pop(it))) {
             if (it.index > 0) {
                 gen(it.line, it.index);
             } else {
