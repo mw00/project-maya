@@ -19954,6 +19954,7 @@ struct LayerGpu {
     int                   last_T_recorded = 0;
     bool                  has_ids_pending = false;
     bool                  last_req_bf16   = false;
+    int                   last_req_slot   = -1;   // (the request's event: the lead's ev_req[slot]; -1: went by flag)
 
     // Cross-vendor CUDA/HIP POSIX SHM remote helper (exp_tier == 3 VRAM, 4 PCIe decode) & Lead PCIe decode (5)
     bool                         has_rhelper    = false;
@@ -24943,7 +24944,7 @@ class cuda_backend final : public backend {
         // MAYA_NC_TP_FLAG_SYNC: after the tensor-parallel load (the exchange slots exist then; init_helper_exchange)
         if (tp_ && tp_mixed_) { init_tp_flags(); }
         if (tp_ && tp_mixed_) { init_decode_nosync(); }   // (MAYA_NC_DECODE_NOSYNC)
-        if (tp_ && tp_mixed_) { init_exp_overlap(); }     // (MAYA_NC_TP_EXP_OVERLAP)
+        if (tp_ && tp_mixed_) { init_exp_overlap(); }     // (MAYA_NC_TP_EXP_OVERLAP, MAYA_NC_LAUNCH_FIRST)
         report_tp_nvme_blocks();
         weights_bytes_ = uploaded_vram;
         ram_bytes_ += ram_bytes_pinned;
@@ -28855,6 +28856,9 @@ class cuda_backend final : public backend {
     bool     tpx_ovl_ = false;
     uint32_t tpx_early_ = 0;
     uint64_t tpx_blocks_ = 0, tpx_plain_ = 0;   // (blocks that went early / MoE blocks that did not: timed, not EXL3)
+    // MAYA_NC_LAUNCH_FIRST=1 (with MAYA_NC_PROMPT_SUBBATCH): between two sub-batches of a block the host waits for
+    // the first card's request (the ids it counts) instead of draining the first card's stream
+    bool     lm_launch_first_ = false;
     // MAYA_NC_PROMPT_SUBBATCH=S (2..16; with MAYA_NC_TP_MIXED=1): a prompt step of several batches runs up to S of them
     // layer-major (run_prompt_layer_major_tp).  lm_streams_[s][di]: sub-batch s's rows' streams on card di - [0] is
     // the workspace's own, the others are allocated at load only when the knob is on.  0: off.  A sub-batch needs its
@@ -29710,8 +29714,19 @@ class cuda_backend final : public backend {
 #endif
     }
     // MAYA_NC_TP_EXP_OVERLAP=1: one more stream and two events on every lead card, made here once (no launch makes or
-    // frees any)
+    // frees any).  MAYA_NC_LAUNCH_FIRST=1: a switch only
     void init_exp_overlap() {
+        if (env_flag("MAYA_NC_LAUNCH_FIRST") == 1) {
+            if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0) {
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_LAUNCH_FIRST=1 ignored: no tensor-parallel leads + helper "
+                                     "layout\n");
+            } else {
+                lm_launch_first_ = true;
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_LAUNCH_FIRST: between a layer-major step's sub-batches "
+                                     "(MAYA_NC_PROMPT_SUBBATCH) the host waits for the first card's request, not for "
+                                     "its whole stream\n");
+            }
+        }
         if (env_flag("MAYA_NC_TP_EXP_OVERLAP") != 1) { return; }
 #if defined(MAYA_USE_SYCL)
         std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP=1 ignored: not on SYCL\n");
@@ -35864,6 +35879,7 @@ class cuda_backend final : public backend {
                 l.last_T_recorded = T;
                 l.has_ids_pending = true;
                 l.last_req_bf16   = false;
+                l.last_req_slot   = -1;
                 cudaSetDevice(helper.runtime);
                 enqueue_helper_moe_flag_ops(l, T, helper.stream);
                 mixed_graph_dirty_helper_ = true;
@@ -35916,6 +35932,7 @@ class cuda_backend final : public backend {
         l.last_T_recorded = T;
         l.has_ids_pending = true;
         l.last_req_bf16   = req_bf16;
+        l.last_req_slot   = slot;
         NCCK(cudaEventRecord(lead.ev_req[slot], st));
 
         // 3. Enqueue Helper's offloaded routed experts on helper.stream
@@ -36085,6 +36102,7 @@ class cuda_backend final : public backend {
         l.last_T_recorded = T;
         l.has_ids_pending = true;
         l.last_req_bf16   = false;
+        l.last_req_slot   = -1;
 
         cudaSetDevice(helper.runtime);
         Workspace & hw = helper.ws;
@@ -44080,11 +44098,22 @@ class cuda_backend final : public backend {
                                                     /*use_sel=*/pos0 + 1 > (int64_t) topk_, /*use_d_pos0=*/false,
                                                     false, false, ablate_capture_mode::writes,
                                                     il, il + 1u, /*do_head=*/false, sync_off);
-                // (the next sub-batch's request goes to this block's exchange slot: these ids are counted first)
+                // (the next sub-batch's request goes to this block's exchange slot: these ids are counted first.
+                //  MAYA_NC_LAUNCH_FIRST=1: the host waits for the request alone - the ids are in the slot's host
+                //  memory once its event is - and queues the next sub-batch while the card computes the rest of the
+                //  block; the slot's next writer, the next sub-batch's request, is queued after the tally and runs
+                //  behind this block on the card's stream as before)
                 LayerGpu & pl = prim_layer(il);
                 if (mixed_helper_ && s + 1 < ns && pl.has_ids_pending) {
-                    cudaSetDevice(devs_[0].runtime);
-                    NCCK(cudaStreamSynchronize(devs_[0].stream));
+                    DevCtx & dl = devs_[(size_t) (pl.di >= 0 && pl.di < (int) devs_.size() ? pl.di : 0)];
+                    cudaSetDevice(dl.runtime);
+                    if (lm_launch_first_ && pl.last_req_slot >= 0 && pl.last_req_slot < 2 &&
+                        dl.ev_req[pl.last_req_slot] != nullptr) {
+                        NCCK(cudaEventSynchronize(dl.ev_req[pl.last_req_slot]));
+                    } else {
+                        cudaSetDevice(devs_[0].runtime);
+                        NCCK(cudaStreamSynchronize(devs_[0].stream));
+                    }
                     tally_layer_ids(pl);
                 }
                 off += Ts[s];
