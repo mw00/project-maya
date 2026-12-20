@@ -8390,11 +8390,12 @@ def make_handler(svc: Service):
 
         def _update(self):
             # It replaces the server's files and restarts it for every client: only the app's own page
-            self._body()
+            body = self._body()
             if not self._own_page("an update can be started"):
                 return
             try:
-                state = svc.updater.start(svc)
+                req = json.loads(body or b"{}")
+                state = svc.updater.start(svc, expected=req)
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return

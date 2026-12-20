@@ -386,16 +386,28 @@ export async function loadUpdate(force = false) {
   return S.update;
 }
 export async function startUpdate() {
-  const v = S.update && S.update.latest && S.update.latest.version;
-  if (!v) return;
+  const u = S.update;
+  const offer = u && u.offer;
+  const v = (offer && offer.version) || (u && u.latest && u.latest.version);
+  if (!v || !offer || u.error || !u.can_update) return;
+  const safeRepo = offer.repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(offer.repo) ? offer.repo : "";
+  const src = safeRepo ? ` from <b>${safeRepo}</b>` : "";
   const ok = await confirmDialog(`Update Project Maya to v${v}?`,
-    "<p>Only Maya's code is updated: <b>the model is not downloaded again</b>, and its files, your settings and the " +
+    `<p>Only Maya's code is updated${src}: <b>the model is not downloaded again</b>, and its files, your settings and the ` +
     "chats in this browser stay.</p><p>Maya finishes the answer it is writing, downloads the new code (git), compiles " +
     "only the engine files that changed (usually a few minutes; the terminal shows the progress) and loads the model " +
     "again. Apps using the API are asked to try again meanwhile.</p>", `Update to v${v}`);
   if (!ok) return;
   try {
-    await api("api/update", {method: "POST", body: {}});
+    await api("api/update", {method: "POST", body: {
+      version: offer.version,
+      tag: offer.tag,
+      repo: offer.repo,
+      transport: offer.transport,
+      verified: !!offer.verified,
+      verified_repo: offer.verified_repo ?? null,
+      token: offer.token,
+    }});
   } catch (e) {
     toast("error", "The update did not start", e.message, 9000);
     loadUpdate();
