@@ -17,6 +17,10 @@
 #include <limits>
 #include <string>
 #include <vector>
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include <immintrin.h>
+#define NC_VIS_HAVE_AVX2_DISPATCH 1
+#endif
 
 namespace nc {
 namespace {
@@ -67,69 +71,187 @@ void rms_norm_rows(thread_pool & tp, const float * x, const float * w, int64_t n
     }, 1);
 }
 
+inline void check_vision_cancel(const vision_hooks * hooks) {
+    if (hooks && hooks->cancel && hooks->cancel()) {
+        throw vision_cancelled();
+    }
+}
+
+#ifdef NC_VIS_HAVE_AVX2_DISPATCH
+__attribute__((target("avx2,fma")))
+inline float vis_hsum256_ps(__m256 v) {
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 s4 = _mm_add_ps(lo, hi);
+    const __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    const __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    return _mm_cvtss_f32(s1);
+}
+
+__attribute__((target("avx2,fma")))
+void matmul_bf16_tile_avx2(const uint16_t * wb, const float * X, int64_t K, int64_t t0, int64_t t1,
+                           float * Y, int64_t N, int64_t o0, int64_t o1, const float * bias) {
+    for (int64_t o = o0; o < o1; ++o) {
+        const uint16_t * wr = wb + o * K;
+        const float bv = bias ? bias[o] : 0.0f;
+        int64_t t = t0;
+        for (; t + 4 <= t1; t += 4) {
+            const float * x0 = X + (t + 0) * K;
+            const float * x1 = X + (t + 1) * K;
+            const float * x2 = X + (t + 2) * K;
+            const float * x3 = X + (t + 3) * K;
+            __m256 a0 = _mm256_setzero_ps();
+            __m256 a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps();
+            __m256 a3 = _mm256_setzero_ps();
+            int64_t k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m128i w16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(wr + k));
+                const __m256  wv  = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w16), 16));
+                a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + k), a0);
+                a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + k), a1);
+                a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + k), a2);
+                a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + k), a3);
+            }
+            float s0 = vis_hsum256_ps(a0);
+            float s1 = vis_hsum256_ps(a1);
+            float s2 = vis_hsum256_ps(a2);
+            float s3 = vis_hsum256_ps(a3);
+            for (; k < K; ++k) {
+                const float wv = bf16_to_f32(wr[k]);
+                s0 += wv * x0[k];
+                s1 += wv * x1[k];
+                s2 += wv * x2[k];
+                s3 += wv * x3[k];
+            }
+            Y[(t + 0) * N + o] = s0 + bv;
+            Y[(t + 1) * N + o] = s1 + bv;
+            Y[(t + 2) * N + o] = s2 + bv;
+            Y[(t + 3) * N + o] = s3 + bv;
+        }
+        for (; t < t1; ++t) {
+            const float * xt = X + t * K;
+            __m256 a0 = _mm256_setzero_ps();
+            int64_t k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m128i w16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(wr + k));
+                const __m256  wv  = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w16), 16));
+                a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xt + k), a0);
+            }
+            float s = vis_hsum256_ps(a0);
+            for (; k < K; ++k) { s += bf16_to_f32(wr[k]) * xt[k]; }
+            Y[t * N + o] = s + bv;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+float dot_f32_avx2(const float * a, const float * b, int64_t n) {
+    __m256 acc = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    }
+    float s = vis_hsum256_ps(acc);
+    for (; i < n; ++i) { s += a[i] * b[i]; }
+    return s;
+}
+
+__attribute__((target("avx2,fma")))
+void axpy_f32_avx2(float p, const float * x, float * y, int64_t n) {
+    const __m256 vp = _mm256_set1_ps(p);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(vp, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < n; ++i) { y[i] += p * x[i]; }
+}
+#endif
+
 // Y[T, N] = X[T, K] @ W[N, K]^T  (W stored as GGUF rows: N rows of K elements)
+// Cache-tiled along T so X[t0..t1, :] stays hot in L2/L3 across all N weight rows,
+// with cancellation checks between tiles so STOP ends promptly even on large images.
 void matmul_cpu(thread_pool & tp, const gguf_tensor & W, const float * X, int64_t K, int64_t T, float * Y, int64_t N,
-                const float * bias = nullptr) {
+                const float * bias = nullptr, const vision_hooks * hooks = nullptr) {
     const uint64_t rb = row_bytes(W.type, K);
+    constexpr int64_t kTileT = 64;
     if (W.type == T_BF16) {
         const uint16_t * wb = reinterpret_cast<const uint16_t *>(W.data);
-        tp.parallel_for(N, [&](int64_t o0, int64_t o1) {
-            for (int64_t o = o0; o < o1; ++o) {
-                const uint16_t * wr = wb + o * K;
-                const float bv = bias ? bias[o] : 0.0f;
-                int64_t t = 0;
-                for (; t + 4 <= T; t += 4) {
-                    const float * x0 = X + (t + 0) * K;
-                    const float * x1 = X + (t + 1) * K;
-                    const float * x2 = X + (t + 2) * K;
-                    const float * x3 = X + (t + 3) * K;
-                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-                    for (int64_t k = 0; k < K; ++k) {
-                        const float wv = bf16_to_f32(wr[k]);
-                        s0 += wv * x0[k];
-                        s1 += wv * x1[k];
-                        s2 += wv * x2[k];
-                        s3 += wv * x3[k];
-                    }
-                    Y[(t + 0) * N + o] = s0 + bv;
-                    Y[(t + 1) * N + o] = s1 + bv;
-                    Y[(t + 2) * N + o] = s2 + bv;
-                    Y[(t + 3) * N + o] = s3 + bv;
+#ifdef NC_VIS_HAVE_AVX2_DISPATCH
+        static const bool use_avx2 = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+#endif
+        for (int64_t t0 = 0; t0 < T; t0 += kTileT) {
+            check_vision_cancel(hooks);
+            const int64_t t1 = std::min(T, t0 + kTileT);
+            tp.parallel_for(N, [&](int64_t o0, int64_t o1) {
+#ifdef NC_VIS_HAVE_AVX2_DISPATCH
+                if (use_avx2) {
+                    matmul_bf16_tile_avx2(wb, X, K, t0, t1, Y, N, o0, o1, bias);
+                    return;
                 }
-                for (; t < T; ++t) {
-                    const float * xt = X + t * K;
-                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-                    int64_t k = 0;
-                    for (; k + 4 <= K; k += 4) {
-                        s0 += bf16_to_f32(wr[k + 0]) * xt[k + 0];
-                        s1 += bf16_to_f32(wr[k + 1]) * xt[k + 1];
-                        s2 += bf16_to_f32(wr[k + 2]) * xt[k + 2];
-                        s3 += bf16_to_f32(wr[k + 3]) * xt[k + 3];
+#endif
+                for (int64_t o = o0; o < o1; ++o) {
+                    const uint16_t * wr = wb + o * K;
+                    const float bv = bias ? bias[o] : 0.0f;
+                    int64_t t = t0;
+                    for (; t + 4 <= t1; t += 4) {
+                        const float * x0 = X + (t + 0) * K;
+                        const float * x1 = X + (t + 1) * K;
+                        const float * x2 = X + (t + 2) * K;
+                        const float * x3 = X + (t + 3) * K;
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                        for (int64_t k = 0; k < K; ++k) {
+                            const float wv = bf16_to_f32(wr[k]);
+                            s0 += wv * x0[k];
+                            s1 += wv * x1[k];
+                            s2 += wv * x2[k];
+                            s3 += wv * x3[k];
+                        }
+                        Y[(t + 0) * N + o] = s0 + bv;
+                        Y[(t + 1) * N + o] = s1 + bv;
+                        Y[(t + 2) * N + o] = s2 + bv;
+                        Y[(t + 3) * N + o] = s3 + bv;
                     }
-                    float s = (s0 + s1) + (s2 + s3);
-                    for (; k < K; ++k) { s += bf16_to_f32(wr[k]) * xt[k]; }
-                    Y[t * N + o] = s + bv;
+                    for (; t < t1; ++t) {
+                        const float * xt = X + t * K;
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                        int64_t k = 0;
+                        for (; k + 4 <= K; k += 4) {
+                            s0 += bf16_to_f32(wr[k + 0]) * xt[k + 0];
+                            s1 += bf16_to_f32(wr[k + 1]) * xt[k + 1];
+                            s2 += bf16_to_f32(wr[k + 2]) * xt[k + 2];
+                            s3 += bf16_to_f32(wr[k + 3]) * xt[k + 3];
+                        }
+                        float s = (s0 + s1) + (s2 + s3);
+                        for (; k < K; ++k) { s += bf16_to_f32(wr[k]) * xt[k]; }
+                        Y[t * N + o] = s + bv;
+                    }
                 }
-            }
-        }, 1);
+            }, 8);
+        }
         return;
     }
     if (W.type == T_F32) {
         const float * wf = reinterpret_cast<const float *>(W.data);
-        tp.parallel_for(N, [&](int64_t o0, int64_t o1) {
-            for (int64_t o = o0; o < o1; ++o) {
-                const float * wr = wf + o * K;
-                const float bv = bias ? bias[o] : 0.0f;
-                for (int64_t t = 0; t < T; ++t) {
-                    const float * xt = X + t * K;
-                    float s = 0.0f;
-                    for (int64_t k = 0; k < K; ++k) { s += wr[k] * xt[k]; }
-                    Y[t * N + o] = s + bv;
+        for (int64_t t0 = 0; t0 < T; t0 += kTileT) {
+            check_vision_cancel(hooks);
+            const int64_t t1 = std::min(T, t0 + kTileT);
+            tp.parallel_for(N, [&](int64_t o0, int64_t o1) {
+                for (int64_t o = o0; o < o1; ++o) {
+                    const float * wr = wf + o * K;
+                    const float bv = bias ? bias[o] : 0.0f;
+                    for (int64_t t = t0; t < t1; ++t) {
+                        const float * xt = X + t * K;
+                        float s = 0.0f;
+                        for (int64_t k = 0; k < K; ++k) { s += wr[k] * xt[k]; }
+                        Y[t * N + o] = s + bv;
+                    }
                 }
-            }
-        }, 1);
+            }, 8);
+        }
         return;
     }
+    check_vision_cancel(hooks);
     tp.parallel_for(N, [&](int64_t o0, int64_t o1) {
         std::vector<float> wr((size_t) K);
         for (int64_t o = o0; o < o1; ++o) {
@@ -394,7 +516,9 @@ struct vision_tower::impl {
         return out;
     }
 
-    std::vector<float> run_cpu(const float * chw, int32_t width, int32_t height) {
+    std::vector<float> run_cpu(const float * chw, int32_t width, int32_t height,
+                               const vision_hooks * hooks = nullptr) {
+        check_vision_cancel(hooks);
         const mmproj_hparams & hp = mp.hp();
         const mmproj_tensors & w  = mp.w();
         const int64_t ps     = (int64_t) hp.patch_size;
@@ -435,7 +559,7 @@ struct vision_tower::impl {
         // 2. Patch conv linear + ln_pre
         std::vector<float> x((size_t) (N * D));
         std::vector<float> h((size_t) (N * D));
-        matmul_cpu(tp, *w.patch_conv, patches.data(), patch_in, N, h.data(), D);
+        matmul_cpu(tp, *w.patch_conv, patches.data(), patch_in, N, h.data(), D, nullptr, hooks);
         rms_norm_rows(tp, h.data(), ln_pre_w.data(), N, D, hp.eps, x.data());
 
         // 3. Precompute 2D RoPE cos/sin table: [N, hd/2]
@@ -495,23 +619,31 @@ struct vision_tower::impl {
         };
 
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            check_vision_cancel(hooks);
             const mmproj_layer & l = w.layers[il];
 
             // Pre-attention RMSNorm
             rms_norm_rows(tp, x.data(), norms[il].attn_norm.data(), N, D, hp.eps, h.data());
 
             // Q, K, V projections + 2D RoPE
-            matmul_cpu(tp, *l.wq, h.data(), D, N, q.data(), D);
-            matmul_cpu(tp, *l.wk, h.data(), D, N, k.data(), D);
-            matmul_cpu(tp, *l.wv, h.data(), D, N, v.data(), D);
+            matmul_cpu(tp, *l.wq, h.data(), D, N, q.data(), D, nullptr, hooks);
+            matmul_cpu(tp, *l.wk, h.data(), D, N, k.data(), D, nullptr, hooks);
+            matmul_cpu(tp, *l.wv, h.data(), D, N, v.data(), D, nullptr, hooks);
             apply_rope_2d(q.data());
             apply_rope_2d(k.data());
+            check_vision_cancel(hooks);
 
             // Full bidirectional self-attention over all N patches of this image
             const int64_t total_hq = H * N;
+#ifdef NC_VIS_HAVE_AVX2_DISPATCH
+            static const bool use_attn_avx2 = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
+#endif
             tp.parallel_for(total_hq, [&](int64_t job0, int64_t job1) {
                 std::vector<float> scores((size_t) N);
                 for (int64_t job = job0; job < job1; ++job) {
+                    if ((job & 15) == 0 && hooks && hooks->cancel && hooks->cancel()) {
+                        return;
+                    }
                     const int64_t hi = job / N;
                     const int64_t qi = job % N;
                     const float * qv = q.data() + qi * D + hi * hd;
@@ -519,7 +651,14 @@ struct vision_tower::impl {
                     for (int64_t ki = 0; ki < N; ++ki) {
                         const float * kv = k.data() + ki * D + hi * hd;
                         float dot = 0.0f;
-                        for (int64_t d = 0; d < hd; ++d) { dot += qv[d] * kv[d]; }
+#ifdef NC_VIS_HAVE_AVX2_DISPATCH
+                        if (use_attn_avx2) {
+                            dot = dot_f32_avx2(qv, kv, hd);
+                        } else
+#endif
+                        {
+                            for (int64_t d = 0; d < hd; ++d) { dot += qv[d] * kv[d]; }
+                        }
                         const float sc = dot * attn_scale;
                         scores[(size_t) ki] = sc;
                         if (sc > mx) { mx = sc; }
@@ -536,24 +675,37 @@ struct vision_tower::impl {
                     for (int64_t ki = 0; ki < N; ++ki) {
                         const float p = scores[(size_t) ki] * inv;
                         const float * vv = v.data() + ki * D + hi * hd;
-                        for (int64_t d = 0; d < hd; ++d) { ov[d] += p * vv[d]; }
+#ifdef NC_VIS_HAVE_AVX2_DISPATCH
+                        if (use_attn_avx2) {
+                            axpy_f32_avx2(p, vv, ov, hd);
+                        } else
+#endif
+                        {
+                            for (int64_t d = 0; d < hd; ++d) { ov[d] += p * vv[d]; }
+                        }
                     }
                 }
             }, 1);
+            check_vision_cancel(hooks);
 
-            matmul_cpu(tp, *l.wo, attn_out.data(), D, N, proj_out.data(), D);
+            matmul_cpu(tp, *l.wo, attn_out.data(), D, N, proj_out.data(), D, nullptr, hooks);
             for (int64_t i = 0; i < N * D; ++i) { x[(size_t) i] += proj_out[(size_t) i]; }
 
             // Pre-FFN RMSNorm + SwiGLU FFN
             rms_norm_rows(tp, x.data(), norms[il].ffn_norm.data(), N, D, hp.eps, h.data());
-            matmul_cpu(tp, *l.w1, h.data(), D, N, gate.data(), F);
-            matmul_cpu(tp, *l.w3, h.data(), D, N, up.data(), F);
+            matmul_cpu(tp, *l.w1, h.data(), D, N, gate.data(), F, nullptr, hooks);
+            matmul_cpu(tp, *l.w3, h.data(), D, N, up.data(), F, nullptr, hooks);
             tp.parallel_for(N * F, [&](int64_t i0, int64_t i1) {
                 for (int64_t i = i0; i < i1; ++i) { gate[(size_t) i] = siluf(gate[(size_t) i]) * up[(size_t) i]; }
             }, 1024);
-            matmul_cpu(tp, *l.w2, gate.data(), F, N, proj_out.data(), D);
+            matmul_cpu(tp, *l.w2, gate.data(), F, N, proj_out.data(), D, nullptr, hooks);
             for (int64_t i = 0; i < N * D; ++i) { x[(size_t) i] += proj_out[(size_t) i]; }
+
+            if (hooks && hooks->progress) {
+                hooks->progress((int32_t) (il + 1u), (int32_t) hp.n_layer, "CPU");
+            }
         }
+        check_vision_cancel(hooks);
 
         // 5. Pre-MM-projector RMSNorm (before patch_merger!)
         if (!pre_proj_norm_w.empty()) {
@@ -586,7 +738,7 @@ struct vision_tower::impl {
                 }
             }, 1);
             feat_m.resize((size_t) (N_m * D));
-            matmul_cpu(tp, *w.patch_merger, merged.data(), D * m2, N_m, feat_m.data(), D);
+            matmul_cpu(tp, *w.patch_merger, merged.data(), D * m2, N_m, feat_m.data(), D, nullptr, hooks);
             adapter_in = feat_m.data();
         } else {
             adapter_in = x.data();
@@ -596,7 +748,7 @@ struct vision_tower::impl {
         const int64_t n_out = (int64_t) hp.n_out;
         std::vector<float> mid((size_t) (N_m * n_out));
         matmul_cpu(tp, *w.adapter_w_in, adapter_in, D, N_m, mid.data(), n_out,
-                   adapter_b_in.empty() ? nullptr : adapter_b_in.data());
+                   adapter_b_in.empty() ? nullptr : adapter_b_in.data(), hooks);
         tp.parallel_for(N_m * n_out, [&](int64_t i0, int64_t i1) {
             if (hp.gelu_tanh) {
                 for (int64_t i = i0; i < i1; ++i) { mid[(size_t) i] = gelu_tanhf(mid[(size_t) i]); }
@@ -606,7 +758,7 @@ struct vision_tower::impl {
         }, 1024);
         std::vector<float> embd((size_t) (N_m * n_out));
         matmul_cpu(tp, *w.adapter_w_out, mid.data(), n_out, N_m, embd.data(), n_out,
-                   adapter_b_out.empty() ? nullptr : adapter_b_out.data());
+                   adapter_b_out.empty() ? nullptr : adapter_b_out.data(), hooks);
         return embd;
     }
 };
@@ -634,23 +786,31 @@ void vision_set_gpu_encoder(vision_gpu_encode_fn fn) {
     g_vision_gpu_encode = fn;
 }
 
-vision_output vision_tower::encode_chw_cpu(const float * chw, int32_t width, int32_t height, int32_t p0) {
-    return p_->make_output(width, height, p0, p_->run_cpu(chw, width, height));
+vision_output vision_tower::encode_chw_cpu(const float * chw, int32_t width, int32_t height, int32_t p0,
+                                           const vision_hooks * hooks) {
+    return p_->make_output(width, height, p0, p_->run_cpu(chw, width, height, hooks));
 }
 
-vision_output vision_tower::encode_chw(const float * chw, int32_t width, int32_t height, int32_t p0) {
+vision_output vision_tower::encode_chw(const float * chw, int32_t width, int32_t height, int32_t p0,
+                                       const vision_hooks * hooks) {
+    check_vision_cancel(hooks);
     if (p_->opt.gpu_device >= 0 && g_vision_gpu_encode != nullptr) {
         std::vector<float> embd;
         std::string err;
-        if (g_vision_gpu_encode(p_->mp, chw, width, height, p_->opt.gpu_device, embd, err)) {
+        bool cancelled = false;
+        if (g_vision_gpu_encode(p_->mp, chw, width, height, p_->opt.gpu_device, embd, err, hooks, &cancelled)) {
             return p_->make_output(width, height, p0, std::move(embd));
+        }
+        if (cancelled) {
+            throw vision_cancelled();
         }
         std::fprintf(stderr, "maya-nemochonk: vision GPU path fell back to CPU (%s)\n", err.c_str());
     }
-    return encode_chw_cpu(chw, width, height, p0);
+    return encode_chw_cpu(chw, width, height, p0, hooks);
 }
 
-vision_output vision_tower::encode(const rgb_image & pic, int32_t p0) {
+vision_output vision_tower::encode(const rgb_image & pic, int32_t p0, const vision_hooks * hooks) {
+    check_vision_cancel(hooks);
     const mmproj_hparams & hp = p_->mp.hp();
     const int32_t factor = (int32_t) hp.factor();
     const int32_t max_sz = (int32_t) hp.image_size;
@@ -669,6 +829,7 @@ vision_output vision_tower::encode(const rgb_image & pic, int32_t p0) {
         w = tgt.width;
         h = tgt.height;
     }
+    check_vision_cancel(hooks);
     std::vector<float> chw((size_t) 3u * (size_t) h * (size_t) w);
     const size_t plane = (size_t) h * (size_t) w;
     for (int c = 0; c < 3; ++c) {
@@ -679,7 +840,7 @@ vision_output vision_tower::encode(const rgb_image & pic, int32_t p0) {
             dst[i] = (rgb_f32[i * 3u + (size_t) c] * (1.0f / 255.0f) - mean) * inv_std;
         }
     }
-    return encode_chw(chw.data(), w, h, p0);
+    return encode_chw(chw.data(), w, h, p0, hooks);
 }
 
 }  // namespace nc

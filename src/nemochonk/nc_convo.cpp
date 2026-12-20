@@ -140,11 +140,12 @@ struct convo::impl {
         std::vector<uint8_t> bytes;
     };
     struct kept_conv {
-        std::vector<int32_t>    hist;
-        std::vector<uint8_t>    state;
-        std::vector<kept_point> pts;
-        uint64_t                used   = 0;
-        bool                    pinned = false;
+        std::vector<int32_t>      hist;
+        std::vector<picture_mark> pics;
+        std::vector<uint8_t>      state;
+        std::vector<kept_point>   pts;
+        uint64_t                  used   = 0;
+        bool                      pinned = false;
 
         uint64_t bytes() const {
             uint64_t b = state.size() + hist.size() * sizeof(int32_t);
@@ -161,9 +162,11 @@ struct convo::impl {
     bool          io       = false;
     uint64_t      fallback = 1;  // a point's size when the backend does not say
 
-    int32_t              seq = -1;
-    std::vector<int32_t> live;
-    std::vector<point>   pts;
+    int32_t                   seq = -1;
+    std::vector<int32_t>      live;
+    std::vector<picture_mark> live_pics;
+    std::vector<picture_mark> pending_pics;
+    std::vector<point>        pts;
     uint64_t             pts_bytes = 0;
     uint64_t             tick      = 0;
     bool                 pinned    = false;
@@ -308,13 +311,24 @@ struct convo::impl {
         add_point(be.rp_take(get_seq()), root, prot, passes);
     }
 
+    static std::vector<picture_mark> filter_pics_before(const std::vector<picture_mark> & pics, int64_t len) {
+        std::vector<picture_mark> out;
+        for (const picture_mark & p : pics) {
+            if (p.start < len) {
+                out.push_back(p);
+            }
+        }
+        return out;
+    }
+
     // --- where a prompt can go on from -------------------------------------------------------------------------
-    // the longest usable prefix of ids (shorter than ids) that a history and its points reach; *at_point: the
-    // position of the point used (-1: the history goes on as it is)
+    // the longest usable prefix of ids (shorter than ids, and not past reuse_cap) that a history and its points reach;
+    // *at_point: the position of the point used (-1: the history goes on as it is)
     static int64_t reach(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
-                         const std::vector<int32_t> & ids, int64_t * at_point) {
+                         const std::vector<int32_t> & ids, int64_t * at_point, int64_t reuse_cap = INT64_MAX) {
         const int64_t n   = (int64_t) ids.size();
-        const int64_t m   = std::min<int64_t>((int64_t) hist.size(), n);
+        const int64_t cap = std::max<int64_t>(0, std::min<int64_t>(reuse_cap, n));
+        const int64_t m   = std::min<int64_t>((int64_t) hist.size(), cap);
         int64_t       lcp = 0;
         while (lcp < m && hist[(size_t) lcp] == ids[(size_t) lcp]) {
             ++lcp;
@@ -408,6 +422,7 @@ struct convo::impl {
         kept_conv c;
         try {
             c.hist = live;
+            c.pics = filter_pics_before(live_pics, (int64_t) live.size());
             be.seq_write(seq, c.state);
             for (const point & p : pts) {
                 kept_point k;
@@ -434,6 +449,7 @@ struct convo::impl {
             free_all_points();
             be.seq_clear(seq);
             live.clear();
+            live_pics.clear();
             pinned = false;
         }
     }
@@ -448,6 +464,7 @@ struct convo::impl {
                 throw error(fmt("it holds %lld inputs, its history %zu", (long long) be.seq_len(seq), c.hist.size()));
             }
             live = c.hist;
+            live_pics = filter_pics_before(c.pics, (int64_t) live.size());
             for (const kept_point & k : c.pts) {
                 const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
                 if (rp.pos > (int64_t) live.size()) {
@@ -459,6 +476,7 @@ struct convo::impl {
         } catch (...) {
             free_all_points();
             live.clear();
+            live_pics.clear();
             try {
                 be.seq_clear(seq);
             } catch (...) {
@@ -472,7 +490,7 @@ struct convo::impl {
 
     // --- the prompt path ---------------------------------------------------------------------------------------
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & mk, std::vector<int64_t> & snap_at,
-                    bool cold) {
+                    bool cold, const std::vector<picture_mark> & pics) {
         snap_at.clear();
         plan_roots.clear();
         plan_prot.clear();
@@ -484,7 +502,7 @@ struct convo::impl {
         const int64_t n = (int64_t) ids.size();
 
         int64_t at_live = -1;
-        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live);
+        int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
 
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
@@ -492,7 +510,8 @@ struct convo::impl {
         if (io && !cold) {
             for (size_t i = 0; i < kept.size(); ++i) {
                 int64_t       at = -1;
-                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at);
+                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at,
+                                         picture_reuse_cap(kept[i].pics, pics));
                 if (r > r_best || (r == r_best && best != SIZE_MAX && r > 0 && kept[i].used > kept[best].used)) {
                     best   = i;
                     r_best = r;
@@ -510,6 +529,7 @@ struct convo::impl {
                 free_all_points();
                 be.seq_clear(seq);
                 live.clear();
+                live_pics.clear();
                 pinned = false;
             }
             try {
@@ -517,7 +537,7 @@ struct convo::impl {
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
-            r_live = reach(live, live_positions(), ids, &at_live);
+            r_live = reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
             kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
         } else {
             int64_t root_at = 0;
@@ -532,7 +552,7 @@ struct convo::impl {
                 (pinned || ((int64_t) live.size() - r_live >= o.keep_min && o.keep_max > 0))) {
                 set_aside(r_live == 0);  // a copy, unless nothing of it is reused
                 pinned = false;          // (the copy holds the pin)
-                r_live = reach(live, live_positions(), ids, &at_live);
+                r_live = reach(live, live_positions(), ids, &at_live, picture_reuse_cap(live_pics, pics));
             }
         }
 
@@ -550,11 +570,14 @@ struct convo::impl {
         } else if (r_live == 0 && !live.empty()) {
             be.seq_clear(seq);
             live.clear();
+            live_pics.clear();
             free_all_points();
         } else if (live.empty()) {
             free_all_points();
         }
         const int64_t reused = (int64_t) live.size();
+        live_pics            = filter_pics_before(live_pics, reused);
+        pending_pics         = pics;
 
         // len - 1, when the live state ends right there
         bool have = false;
@@ -645,6 +668,7 @@ struct convo::impl {
 
     void read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done, const std::vector<restore_point> & rps) {
         live.insert(live.end(), ids.begin() + (ptrdiff_t) from, ids.begin() + (ptrdiff_t) (from + n_done));
+        live_pics = filter_pics_before(pending_pics, (int64_t) live.size());
         for (size_t i = 0; i < rps.size(); ++i) {
             const bool root = std::find(plan_roots.begin(), plan_roots.end(), rps[i].pos) != plan_roots.end();
             const bool prot = std::find(plan_prot.begin(), plan_prot.end(), rps[i].pos) != plan_prot.end();
@@ -672,6 +696,8 @@ struct convo::impl {
 
     void drop() {
         live.clear();
+        live_pics.clear();
+        pending_pics.clear();
         pinned = false;
         free_all_points();
         if (seq >= 0) {
@@ -715,7 +741,7 @@ struct convo::impl {
             return;
         }
         std::vector<kept_conv> all;
-        if (!live.empty() && seq >= 0) {
+        if (!live.empty() && seq >= 0 && live_pics.empty()) {
             kept_conv c;
             try {
                 c.hist = live;
@@ -770,7 +796,9 @@ struct convo::impl {
             add(c);
         }
         for (size_t i : order) {
-            add(kept[i]);
+            if (kept[i].pics.empty()) {
+                add(kept[i]);
+            }
         }
         put_u32(head, (uint32_t) recs.size());
         put_u32(head, crc32_of(head.data(), head.size()));
@@ -962,8 +990,8 @@ int32_t convo::seq() {
 }
 
 int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
-                       bool cold) {
-    return p_->prepare(ids, m, snap_at, cold);
+                       bool cold, const std::vector<picture_mark> & pics) {
+    return p_->prepare(ids, m, snap_at, cold, pics);
 }
 
 void convo::read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done,

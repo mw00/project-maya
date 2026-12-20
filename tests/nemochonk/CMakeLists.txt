@@ -27,6 +27,10 @@ if(TARGET nc_test_draft_policy)
   add_test(NAME nc_test_draft_policy COMMAND $<TARGET_FILE:nc_test_draft_policy>)
 endif()
 
+if(TARGET nc_test_vision_prefix)
+  add_test(NAME nc_test_vision_prefix COMMAND $<TARGET_FILE:nc_test_vision_prefix>)
+endif()
+
 if(TARGET nc_test_unmap_nossd)
   add_test(NAME nc_test_unmap_nossd COMMAND $<TARGET_FILE:nc_test_unmap_nossd>)
 endif()

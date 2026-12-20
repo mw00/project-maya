@@ -594,6 +594,7 @@ struct prompt_plan {
     std::vector<std::shared_ptr<const vision_output>> held;       // the pictures the pieces point into
     std::vector<std::vector<float>>                   spliced;    // spliced [IMG]/[IMG_BREAK]/[IMG_END] rows
     std::vector<int32_t>                              token_pos;  // every token's position (a picture was read)
+    std::vector<picture_mark>                         pictures;   // [{start, digest, span_len}] for prefix reuse cap
     std::string                                       signature;  // the pictures and where they sit ("" : none)
     int64_t                                           n = 0;
     // The position the first token of the answer takes (-1: linear, one past the sequence's last position).
@@ -1348,9 +1349,6 @@ struct serve_session::impl {
     std::map<std::string, cached_picture> pictures_;
     uint64_t                              pictures_bytes = 0;
     uint64_t                              picture_clock  = 0;
-    // The pictures the live conversation's state was read with: a prompt whose pictures differ (same ids, other
-    // pixels, or the same picture somewhere else) cannot go on from that state, so it is read from the start.
-    std::string                           last_picture_sig;
 
     // Several conversations (--parallel, 3.4): a slot per conversation, each with its own sequence (its own convo),
     // sampler, end set, logits and request. One thread drives them (the worker), a step each in turn.
@@ -1376,7 +1374,6 @@ struct serve_session::impl {
         std::vector<std::pair<int32_t, float>>  st_keep;
         std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
         prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
-        std::string                             picture_sig; // the pictures its state was read with
         bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
@@ -1678,20 +1675,51 @@ struct serve_session::impl {
 
     // A picture's rows at the text position p0: the same arithmetic as --encode-image (the tower's own prepare(), then
     // encode()), kept by the picture's pixels and p0. A miss runs the tower - the one slow step of a request with a
-    // picture, said on a NOTE line so the server's log and the watchdog see it.
-    std::shared_ptr<const vision_output> rows_for(const rgb_image & pic, int32_t p0) {
+    // picture, said on NOTE / PP lines so the server's log, heartbeat and watchdog see progress, and STOP is checked
+    // between tower layers.
+    std::shared_ptr<const vision_output> rows_for(const rgb_image & pic, int32_t p0, size_t pic_idx, size_t pic_total,
+                                                  int64_t prompt_n, clk::time_point req_t0, int64_t rid,
+                                                  const std::function<bool()> & cancel_fn) {
+        if (cancel_fn && cancel_fn()) {
+            throw vision_cancelled();
+        }
         const std::string key = strf("%016llx", (unsigned long long) picture_digest(pic));
         const auto        it  = pictures_.find(key);
         if (it != pictures_.end()) {
             it->second.used = ++picture_clock;
             return it->second.out;
         }
+        auto emit_vis_pp = [&]() {
+            const double ms = ms_between(req_t0, clk::now());
+            if (rid >= 0) {
+                emit(strf("PP %lld 0 %lld %s 0.0 0\n", (long long) rid, (long long) prompt_n, num(ms, 1).c_str()));
+            } else {
+                emit(strf("PP 0 %lld %s 0.0 0\n", (long long) prompt_n, num(ms, 1).c_str()));
+            }
+        };
         const image_size tgt = vision_target_size(pic.width, pic.height, (int32_t) opt.vision_proj->hp().factor(),
                                                   (int32_t) opt.vision_proj->hp().image_size);
         emit(strf("NOTE the vision tower reads a picture of %d x %d pixels (%d x %d after the resize) at position "
-                  "%d\n", pic.width, pic.height, tgt.width, tgt.height, (int) p0));
-        const clk::time_point          t0 = clk::now();
-        std::shared_ptr<vision_output> out(new vision_output(tower().encode(pic, p0)));
+                  "%d (picture %zu/%zu)\n", pic.width, pic.height, tgt.width, tgt.height, (int) p0,
+                  pic_idx + 1, pic_total));
+        emit_vis_pp();
+        const clk::time_point t0 = clk::now();
+        clk::time_point last_prog = t0;
+        vision_hooks hooks;
+        hooks.cancel = cancel_fn;
+        hooks.progress = [&](int32_t done, int32_t total, const char * dev) {
+            wd_last.store(now_ns());
+            const clk::time_point now = clk::now();
+            const double since = std::chrono::duration<double>(now - last_prog).count();
+            if (since >= 2.0 || (done == total && std::chrono::duration<double>(now - t0).count() >= 2.0)) {
+                last_prog = now;
+                const double sec = std::chrono::duration<double>(now - t0).count();
+                emit(strf("NOTE encoding picture %zu/%zu (%s): layer %d/%d (%s s)\n",
+                          pic_idx + 1, pic_total, dev ? dev : "CPU", (int) done, (int) total, num(sec, 1).c_str()));
+                emit_vis_pp();
+            }
+        };
+        std::shared_ptr<vision_output> out(new vision_output(tower().encode(pic, p0, &hooks)));
         const double                   ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         if (out->n_rows() <= 0 || (int64_t) out->embd.size() != out->n_rows() * out->n_embd ||
             (int64_t) out->pos.size() != out->n_rows() * 4) {
@@ -1722,13 +1750,17 @@ struct serve_session::impl {
         say(strf("maya-nemochonk: vision: picture %d x %d, %lld rows of %d read in %s ms at position %d; the text "
                  "after it continues at %d", out->width, out->height, (long long) out->n_rows(), out->n_embd,
                  num(ms, 1).c_str(), (int) p0, (int) (p0 + out->n_pos)));
+        emit_vis_pp();
         return out;
     }
 
     // Lays the request's prompt out (prompt_plan): text tokens, a picture's rows at the positions mtmd gives them,
     // text again. Returns "" or the reason the request is refused. A prompt without pictures is one token piece and
-    // no positions, as every request was before.
-    std::string plan_prompt(const gen_req & r, prompt_plan & plan) {
+    // no positions, as every request was before. If cancelled via STOP during vision encoding, sets *cancelled = true
+    // and returns "".
+    std::string plan_prompt(const gen_req & r, prompt_plan & plan, clk::time_point req_t0, int64_t rid,
+                            const std::function<bool()> & cancel_fn, bool * cancelled = nullptr) {
+        if (cancelled) { *cancelled = false; }
         plan = prompt_plan();
         plan.n = (int64_t) r.ids.size();
         if (!r.geni) {
@@ -1754,11 +1786,16 @@ struct serve_session::impl {
                   [](const mmi1_picture & a, const mmi1_picture & b) { return a.start < b.start; });
         const int64_t n_embd = (int64_t) be.info().n_embd;
         plan.spliced.reserve(pics.size());
+        plan.pictures.reserve(pics.size());
         plan.token_pos.resize((size_t) plan.n);  // every input's t position (the text's are the tokens' positions)
         int64_t next   = 0;                      // the position the next input gets
         int64_t cursor = 0;
         std::string sig;
         for (size_t i = 0; i < pics.size(); ++i) {
+            if (cancel_fn && cancel_fn()) {
+                if (cancelled) { *cancelled = true; }
+                return "";
+            }
             const mmi1_picture & p = pics[i];
             if (p.start < cursor || p.start >= plan.n) {
                 return strf("GENI: picture %zu is placed at %lld: it must lie inside the prompt's %lld ids and after "
@@ -1775,7 +1812,10 @@ struct serve_session::impl {
             }
             std::shared_ptr<const vision_output> out;
             try {
-                out = rows_for(p.image, (int32_t) next);
+                out = rows_for(p.image, (int32_t) next, i, pics.size(), plan.n, req_t0, rid, cancel_fn);
+            } catch (const vision_cancelled &) {
+                if (cancelled) { *cancelled = true; }
+                return "";
             } catch (const std::exception & e) {
                 return std::string("GENI: ") + e.what();
             }
@@ -1836,7 +1876,9 @@ struct serve_session::impl {
                 plan.pieces.push_back(prompt_plan::piece{p.start, rows, nullptr, out->embd.data(), nullptr});
             }
             plan.held.push_back(out);
-            sig += strf("%016llx@%lld;", (unsigned long long) picture_digest(p.image), (long long) next);
+            const uint64_t digest = picture_digest(p.image);
+            plan.pictures.push_back(picture_mark{p.start, digest, span_len});
+            sig += strf("%016llx@%lld;", (unsigned long long) digest, (long long) next);
             if (span_len > INT32_MAX - next) {
                 return strf("GENI: picture %zu does not fit the positions an answer has", i + 1);
             }
@@ -1885,20 +1927,27 @@ struct serve_session::impl {
             return;
         }
         // the prompt's layout: text tokens, a picture's rows, text again (3.3). A picture is read by the tower here,
-        // before anything is read into the model.
+        // before anything is read into the model; STOP is checked between pictures and tower layers.
         prompt_plan plan;
-        why = plan_prompt(r, plan);
-        if (!why.empty()) {
-            refuse(why, r.n_ids, idx);
-            return;
+        bool        plan_cancelled = false;
+        halt        stopped_by     = halted(idx);  // a STOP that came with its GEN: nothing is read
+        if (stopped_by == halt::none) {
+            auto vis_cancel = [&]() {
+                stopped_by = halted(idx);
+                return stopped_by != halt::none || out_broken;
+            };
+            why = plan_prompt(r, plan, t0, -1, vis_cancel, &plan_cancelled);
+            if (!why.empty()) {
+                refuse(why, r.n_ids, idx);
+                return;
+            }
         }
 
         const int64_t          n = (int64_t) r.ids.size();
         const backend_counters c0 = be.counters();
         int64_t                n_gen = 0, reused = 0, read = 0;
-        double                 prompt_ms = 0.0, decode_ms = 0.0;
+        double                 prompt_ms = plan_cancelled ? ms_between(t0, clk::now()) : 0.0, decode_ms = 0.0;
         const char *           finish = "cancel";
-        halt                   stopped_by = halt::none;
         std::string            err;
         clk::time_point        t_dec = t0;
         const bool             want_lp = r.logprobs >= 0;
@@ -1915,18 +1964,16 @@ struct serve_session::impl {
         }
 
         try {
-            stopped_by = halted(idx);  // a STOP that came with its GEN: nothing is read
-            if (stopped_by == halt::none) {
+            if (!plan_cancelled && stopped_by == halt::none) {
+                stopped_by = halted(idx);
+            }
+            if (!plan_cancelled && stopped_by == halt::none) {
                 // where it goes on from, and the restore points to take while it is read (room made for them)
                 append_options ao;
                 ao.cvec   = cvec_on;
                 ao.ablate = ablate_on;
                 cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
-                // (a prompt whose pictures are not the ones its state was read with cannot go on from that state)
-                const bool pictures_differ = (plan.has_pictures() || !last_picture_sig.empty()) &&
-                                             plan.signature != last_picture_sig;
-                reused            = cv.prepare(r.ids, r.marks, ao.snap_at,
-                                               opt.no_reuse || r.cold || pictures_differ);
+                reused = cv.prepare(r.ids, r.marks, ao.snap_at, opt.no_reuse || r.cold, plan.pictures);
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
                 const int32_t seq = cv.seq();
 
@@ -1972,7 +2019,6 @@ struct serve_session::impl {
                 }
                 prompt_ms = ms_between(t0, clk::now());
                 t_dec     = clk::now();
-                last_picture_sig = plan.signature;
 
                 if (stopped_by == halt::none && !out_broken && read == n - reused) {
                     if (logits.size() != n_vocab) {
@@ -2338,11 +2384,8 @@ struct serve_session::impl {
         if (!s.prepared) {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
-            // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
-            const bool other = (s.plan.has_pictures() || !s.picture_sig.empty()) && s.plan.signature != s.picture_sig;
-            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
+            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold, s.plan.pictures);
             s.prepared = true;
-            s.picture_sig = s.plan.signature;
         }
         const int64_t total = (int64_t) s.r.ids.size() - s.reused;
         const int64_t off   = s.reused + s.off;  // the id index the next input is
@@ -2614,9 +2657,22 @@ struct serve_session::impl {
         }
         s.rid      = rid;
         s.r        = std::move(tmp);
+        const clk::time_point admit_t0 = clk::now();
         // the prompt's layout (3.3): a picture is read by the tower here, before the slot is taken
         s.plan          = prompt_plan();
-        const std::string plan_why = plan_prompt(s.r, s.plan);
+        bool plan_cancelled = false;
+        auto vis_cancel = [&]() { return halted_rid(rid) != halt::none || out_broken; };
+        const std::string plan_why = plan_prompt(s.r, s.plan, admit_t0, rid, vis_cancel, &plan_cancelled);
+        if (plan_cancelled) {
+            const int64_t n_ids = (int64_t) s.r.ids.size();
+            const double  ms    = ms_between(admit_t0, clk::now());
+            s.r                 = gen_req();
+            s.rid               = -1;
+            ch->done_rid(rid);
+            emit(strf("DONE %lld 0 %lld %s 0.0 cancel 0 0 0 0 0\n",
+                      (long long) rid, (long long) n_ids, num(ms, 1).c_str()));
+            return;
+        }
         if (!plan_why.empty()) {
             const int64_t n_ids = s.r.n_ids;
             s.r                 = gen_req();
