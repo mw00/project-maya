@@ -5203,6 +5203,8 @@ class Service:
             body = parser.malformed.pop(0)
             print(f"[maya] a malformed tool call, sent on as written instead of failing the answer "
                   f"({len(body)} characters): {body!r}", flush=True)
+        while getattr(parser, "implied", None):
+            print(f"[maya] {parser.implied.pop(0)}", flush=True)
 
     def _note(self, n, evs, stat):
         with self.status_lock:
