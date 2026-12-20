@@ -2395,6 +2395,38 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     const int errs0 = mmq::launch_errors();
     auto& mq = *(mmq::Context*) pf_mq_;
     cudaStream_t s = stream_;
+    // MAYA_GLM_PF_STREAMS (default 1, at most 4): a window's products round-robin over that many streams.  A product
+    // of 9 rows or more is 32 blocks, and one stream runs a window's one after another while the card's other compute
+    // units wait; each writes its own rows of GU or of the sum, so their order among themselves is free.
+    struct Sides { int device = -1; bool ok = false; cudaStream_t s[3] = {}; cudaEvent_t go = nullptr, done[3] = {}; };
+    static Sides sides;
+    static const int pf_streams = [] {
+        const char* v = std::getenv("MAYA_GLM_PF_STREAMS");
+        return v == nullptr ? 1 : std::max(1, std::min(4, std::atoi(v)));
+    }();
+    if (pf_streams > 1 && !sides.ok && sides.device != device_) {
+        sides.device = device_;
+        sides.ok = cudaEventCreate(&sides.go) == cudaSuccess;
+        for (int i = 0; i < pf_streams - 1 && sides.ok; ++i)
+            sides.ok = cudaStreamCreateWithFlags(&sides.s[i], cudaStreamNonBlocking) == cudaSuccess &&
+                       cudaEventCreate(&sides.done[i]) == cudaSuccess;
+        if (!sides.ok)   // (the call runs on the one stream as before)
+            std::fprintf(stderr, "GLM expert helper: the side streams were not made (%s): one stream\n",
+                         cudaGetErrorString(cudaGetLastError()));
+    }
+    const int ns = sides.ok ? pf_streams : 1;
+    cudaStream_t st[4] = {s, s, s, s};   // (the main stream first)
+    for (int i = 1; i < ns; ++i) st[i] = sides.s[i - 1];
+    const auto fan_out = [&] {   // the main stream's quantize, made for the other streams before their products
+        if (ns == 1) return;
+        cudaEventRecord(sides.go, s);
+        for (int i = 1; i < ns; ++i) cudaStreamWaitEvent(st[i], sides.go, 0);
+    };
+    const auto fan_in = [&] {   // (and their products' ends, waited for by it before the SwiGLU or its synchronize)
+        if (ns == 1) return;
+        for (int i = 1; i < ns; ++i) cudaEventRecord(sides.done[i - 1], st[i]);
+        for (int i = 1; i < ns; ++i) cudaStreamWaitEvent(s, sides.done[i - 1], 0);
+    };
     // MAYA_GLM_PF_PROF=1 (measure only): this call's host enqueue time against its wait, and the experts by rows
     static const bool pf_prof = std::getenv("MAYA_GLM_PF_PROF") != nullptr && std::atoi(std::getenv("MAYA_GLM_PF_PROF")) != 0;
     static double pp_enq = 0.0, pp_wait = 0.0;
@@ -2552,6 +2584,8 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         mmq::quantize(x_d, rtok_d + a, Xq, gu_type, E, E, nr, s);
         glmpf::mmq_clamp(dsa, Xq, nr, E, gu_type, s);
+        int pi = 0;
+        fan_out();
         for (const auto& pc : ps) {
             mmq::Product P;
             P.w = dev_of[(size_t) pc.j];
@@ -2567,8 +2601,9 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             P.max_rows = pc.hi - pc.lo;
             P.dst = GU;
             P.ld_dst = 2 * (int64_t) nff;
-            mq.run(P, s);
+            mq.run(P, st[pi++ % ns]);
         }
+        fan_in();
         gb::swiglu_rows(GU, GU, nr, nff, limit, s, 2 * nff);
 #if defined(MAYA_HIP_PREFILL_FUSED)
         if (fused) {   // (mode 2: H rounded as the fused gate/up writes it, the down in one launch)
@@ -2578,6 +2613,8 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         if (!fused) mmq::quantize(GU, nullptr, Hq, d_type, nff, 2 * (int64_t) nff, nr, s);
         if (!fused) glmpf::mmq_clamp(dsa, Hq, nr, nff, d_type, s);
+        pi = 0;
+        fan_out();
         for (const auto& pc : ps) {
             if (fused) break;
             mmq::Product D;
@@ -2594,8 +2631,9 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             D.max_rows = pc.hi - pc.lo;
             D.dst = OUTP;
             D.ld_dst = E;
-            mq.run(D, s);
+            mq.run(D, st[pi++ % ns]);
         }
+        fan_in();
         gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
         a = b;
         if (2 * (bp + n + 2) > 2 * (hlink::kPfMaxExperts + 8192)) {   // (the bounds table is reused from its start)
