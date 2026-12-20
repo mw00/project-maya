@@ -1,15 +1,19 @@
 // Project Maya - nemochonk
 #include "nc_model.h"
+#include "nc_exl3.h"
 
 #include "nc_quant.h"
+#include "nc_threads.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <sstream>
 
 namespace nc {
@@ -60,11 +64,24 @@ std::vector<uint32_t> get_arr_u32(const gguf_model_file & f, const std::string &
     return v;
 }
 
+// EXL3 (nc_exl3.h): a routed-expert set {n_in, n_out, n_expert}, or a dense matrix {n_in, n_out} (pack_exl3.py
+// --dense exl3; model::load keeps it or decodes it to Q8_0), of whole 128-blocks.
+bool exl3_expert_ok(const gguf_tensor & t, const std::string & name) {
+    if (!nc_exl3_is(t.type)) { return false; }
+    const bool exps = name.size() > 12 && (name.compare(name.size() - 12, 12, "_exps.weight") == 0 ||
+                                           name.find(".experts.w") != std::string::npos);
+    if (t.n_dims != (exps ? 3u : 2u) || !nc_exl3_dims_ok(t.type, t.ne[0], t.ne[1])) {
+        throw error("tensor " + name + " is EXL3, which this engine reads for routed experts and for matrices of "
+                    "whole 128-blocks only (" + t.shape_str() + ")");
+    }
+    return true;
+}
+
 const gguf_tensor & need_in(const gguf_model_file & f, const std::string & name, const std::vector<int64_t> & ne) {
     const gguf_tensor * t = f.tensor(name);
     if (!t) { throw error("missing tensor: " + name); }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (!quant_can_dequantize(t->type) && !exl3_expert_ok(*t, name)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -75,7 +92,7 @@ const gguf_tensor * opt_in(const gguf_model_file & f, const std::string & name, 
     const gguf_tensor * t = f.tensor(name);
     if (!t) { return nullptr; }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (!quant_can_dequantize(t->type) && !exl3_expert_ok(*t, name)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -197,6 +214,11 @@ void read_hparams(const gguf_model_file & f, const std::string & path, hparams &
         const uint32_t v_hdim  = get_u32(f, "nemochonk.params.gdp.v_head_dim");
         hp.ssm_inner_size      = hp.ssm_dt_rank * v_hdim;
         hp.hc_mult             = get_u32(f, "nemochonk.params.residual.wide_residual.num_residuals");
+        // a null bound is flattened to the string "null": no bound
+        if (const gguf_kv * lb = f.kv("nemochonk.params.gdp.decay.lower_bound"); lb && lb->type != gv::str) {
+            hp.ssm_decay_min     = get_f32(f, "nemochonk.params.gdp.decay.lower_bound");
+            hp.has_ssm_decay_min = true;
+        }
 
         hp.head_count_kv.resize(hp.n_layer_all, 0);
         n_ff.assign(hp.n_layer_all, 0);
@@ -369,7 +391,10 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
                 l.hc_moe_read = &need_in(f, p + "hc_moe_read.weight", {S});
                 check_float_vector(*l.hc_moe_read, "tensor");
             }
-            l.ffn_pre_exp_norm = &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
+            // (an MTP block without mtp.shortcut_moe - NemoChonk Flash - has no shortcut norm: its router and routed
+            //  experts read the FFN-normed state, like the shared experts)
+            l.ffn_pre_exp_norm = is_mtp ? opt_in(f, p + "ffn_pre_exp_norm.weight", {E})
+                                        : &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
             l.ffn_gate_inp = &need_in(f, p + "ffn_gate_inp.weight", {E, hp.n_expert});
             l.ffn_exp_probs_b = &need_in(f, p + "exp_probs_b.bias", {hp.n_expert});
             l.ffn_latent_down = &need_in(f, p + "ffn_latent_down.weight", {E, L});
@@ -379,7 +404,7 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
             l.ffn_down_exps = &need_in(f, p + "ffn_down_exps.weight", {F, L, hp.n_expert});
             l.ffn_up_shexp = &need_in(f, p + "ffn_up_shexp.weight", {E, F});
             l.ffn_down_shexp = &need_in(f, p + "ffn_down_shexp.weight", {F, E});
-            check_float_vector(*l.ffn_pre_exp_norm, "tensor");
+            if (l.ffn_pre_exp_norm) { check_float_vector(*l.ffn_pre_exp_norm, "tensor"); }
             check_float_vector(*l.ffn_exp_probs_b, "tensor");
             check_float_vector(*l.ffn_routed_norm, "tensor");
         }
@@ -476,6 +501,76 @@ std::vector<float> tensor_f32(const gguf_tensor & t) {
 void model::release_file_mappings() {
     if (file_) { file_->unmap_files(); }
     if (mtp_file_) { mtp_file_->unmap_files(); }
+    // (the decoded dense EXL3 matrices are copies of file data too: gone with the mappings)
+    for (size_t i : realized_) {
+        synth_tensors_[i]->data = nullptr;
+        std::vector<uint8_t>().swap(synth_bufs_[i]);
+    }
+    realized_.clear();
+}
+
+std::string dense_exl3_families::str() const {
+    std::string s;
+    auto add = [&](bool on, const char * n) { if (on) { s += (s.empty() ? "" : ","); s += n; } };
+    add(shexp, "shexp"); add(latent, "latent"); add(head, "head"); add(gdp, "gdp"); add(sparse, "sparse");
+    add(ffn, "ffn");
+    return s;
+}
+
+dense_exl3_families dense_exl3_from_env() {
+    dense_exl3_families f;
+    const char * e = std::getenv("MAYA_NC_DENSE_EXL3");
+    if (e == nullptr || *e == '\0') { return f; }
+    const std::string v(e);
+    if (v == "0") { return f; }
+    if (v == "1" || v == "all") {
+        f.shexp = f.latent = f.head = f.gdp = f.sparse = f.ffn = true;
+        return f;
+    }
+    size_t a = 0;
+    while (a <= v.size()) {
+        size_t b = v.find(',', a);
+        if (b == std::string::npos) { b = v.size(); }
+        const std::string w = v.substr(a, b - a);
+        if (w == "shexp") { f.shexp = true; }
+        else if (w == "latent") { f.latent = true; }
+        else if (w == "head") { f.head = true; }
+        else if (w == "gdp") { f.gdp = true; }
+        else if (w == "sparse") { f.sparse = true; }
+        else if (w == "ffn") { f.ffn = true; }
+        else if (!w.empty()) {
+            throw error("MAYA_NC_DENSE_EXL3: unknown family \"" + w +
+                        "\" (0, 1, or a comma list of shexp, latent, head, gdp, sparse, ffn)");
+        }
+        a = b + 1;
+    }
+    return f;
+}
+
+std::vector<uint8_t> exl3_dense_q8_0(const gguf_tensor & t, const gguf_tensor * row_perm, thread_pool & pool) {
+    const int64_t n_in = t.ne[0], n_out = t.ne[1];
+    if (t.n_dims != 2 || !nc_exl3_dims_ok(t.type, n_in, n_out)) {
+        throw error("tensor " + t.name + " is not a dense EXL3 matrix (" + t.shape_str() + ")");
+    }
+    if (t.data == nullptr || (row_perm != nullptr && row_perm->data == nullptr)) {
+        throw error("tensor " + t.name + " file mapping has been released");
+    }
+    const int32_t * perm = row_perm_of(row_perm);
+    const uint64_t  rb = row_bytes(T_Q8_0, n_in);
+    std::vector<uint8_t> out((size_t) ((uint64_t) n_out * rb));
+    std::vector<float>   suh((size_t) n_in), svh((size_t) n_out);
+    exl3_scales(t.data, t.type, n_in, n_out, suh.data(), svh.data());
+    pool.parallel_for(n_out / 128, [&](int64_t b, int64_t e) {
+        std::vector<float> scratch((size_t) (128 * n_in)), rows((size_t) (128 * n_in));
+        for (int64_t ob = b; ob < e; ++ob) {
+            exl3_block_rows(t.data, t.type, n_in, n_out, ob * 128, suh.data(), svh.data(), scratch.data(), rows.data());
+            for (int c = 0; c < 128; ++c) {
+                const int64_t r = perm ? (int64_t) perm[ob * 128 + c] : ob * 128 + c;
+                exl3_q8_0_row(rows.data() + (size_t) c * (size_t) n_in, n_in, out.data() + (uint64_t) r * rb);
+            }
+        }
+    });
+    return out;
 }
 
 bool model::has_file_mappings() const {
@@ -546,6 +641,10 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         const int64_t n_out = src.ne[1];
         if (n_out % (heads * hh) != 0) { throw error("cannot reorder rows of " + src.name); }
         const int64_t sub = n_out / (heads * hh);
+        if (nc_exl3_is(src.type)) {
+            throw error("tensor " + src.name + " is EXL3: a release-layout model's dense matrices must be floats "
+                        "(pack it with tools/nemochonk/pack_exl3.py)");
+        }
         const uint64_t rb = row_bytes(src.type, n_in);
         std::vector<uint8_t> buf((size_t) ((uint64_t) n_out * rb));
         for (int64_t r = 0; r < hh; ++r) {
@@ -847,11 +946,28 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         } else {
             layer_tensors mtp_l;
             load_sparse_and_ffn(*mf, mhp, mhp.n_layer, /*is_mtp=*/true, mtp_l);
-            if (const gguf_tensor * te = opt_in(*mf, "token_embd.weight", {E, hp.n_vocab})) {
+            // MAYA_NC_MTP_SHARE=1: the drafter drafts with the trunk's token embedding and output head, not the
+            // copies in its file (a drafter file carries both: 2 x vocab x embedding, 3.1 GB at Q8_0 for Flash, the
+            // memory of ~380 experts). Every draft is checked by the trunk, so the output is the same either way;
+            // only the share of accepted drafts can move.  MAYA_NC_HELPER_DRAFT=1 with MAYA_NC_TP_MIXED=1 shares them
+            // too (the drafter's own copies would be the cards' largest drafter cost), unless MAYA_NC_MTP_SHARE says
+            // otherwise (0: the file's own copies).
+            auto env_is = [](const char * k, int v) {
+                const char * e = std::getenv(k);
+                return e != nullptr && *e != '\0' && std::atoi(e) == v;
+            };
+            const char * share_env = std::getenv("MAYA_NC_MTP_SHARE");
+            const bool   share_hd  = env_is("MAYA_NC_HELPER_DRAFT", 1) && env_is("MAYA_NC_TP_MIXED", 1);
+            const bool   share     = (share_env != nullptr && *share_env != '\0') ? std::atoi(share_env) == 1 : share_hd;
+            if (const gguf_tensor * te = share ? nullptr : opt_in(*mf, "token_embd.weight", {E, hp.n_vocab})) {
                 m->mtp_token_embd = te;
             }
-            if (const gguf_tensor * to = opt_in(*mf, "output.weight", {E, hp.n_vocab})) {
+            if (const gguf_tensor * to = share ? nullptr : opt_in(*mf, "output.weight", {E, hp.n_vocab})) {
                 m->mtp_output = to;
+            }
+            if (share) {
+                std::fprintf(stderr, "maya-nemochonk: MTP drafter with the trunk's token embedding and output head "
+                                     "(%s)\n", share_hd && share_env == nullptr ? "MAYA_NC_HELPER_DRAFT=1" : "MAYA_NC_MTP_SHARE=1");
             }
             hp.n_nextn = 1;
             hp.n_layer_all = hp.n_layer + 1;
@@ -879,6 +995,102 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         m->mtp_note_ = why;
         if (opt.require_mtp) {
             throw error(path + ": MTP drafting was requested, but " + why);
+        }
+    }
+
+    // Dense EXL3 matrices (nc_exl3.h; pack_exl3.py --dense exl3). A family MAYA_NC_DENSE_EXL3 selects stays as it is,
+    // for the backend to run natively; every other one is decoded here to Q8_0 rows - what a --dense q8_0 pack holds -
+    // so each backend sees the same types. The MTP block's and the matrices of no family are always decoded.
+    {
+        const dense_exl3_families sel = opt.dense_exl3_native ? dense_exl3_from_env() : dense_exl3_families{};
+        std::map<const gguf_tensor *, const gguf_tensor *> done;
+        std::unique_ptr<thread_pool> pool;
+        uint32_t n_native = 0, n_real = 0;
+        uint64_t b_native = 0, b_real = 0;
+        auto perm_of = [&](const gguf_tensor & t) -> const gguf_tensor * {
+            if (!ends_with(t.name, ".weight")) { return nullptr; }
+            const std::string pn = t.name.substr(0, t.name.size() - 7) + ".row_perm";
+            const gguf_model_file * own = (f.tensor(t.name) == &t) ? &f : m->mtp_file_.get();
+            const gguf_tensor * p = own ? own->tensor(pn) : nullptr;
+            if (!p) { return nullptr; }
+            const int64_t n_out = t.ne[1];
+            if (p->type != T_I32 || p->n_dims != 1 || p->ne[0] != n_out || p->data == nullptr) {
+                throw error("tensor " + pn + " is not an I32 row permutation of " + t.name);
+            }
+            const int32_t * v = reinterpret_cast<const int32_t *>(p->data);
+            std::vector<uint8_t> seen((size_t) n_out, 0);
+            for (int64_t i = 0; i < n_out; ++i) {
+                if (v[i] < 0 || v[i] >= n_out || seen[(size_t) v[i]]) {
+                    throw error("tensor " + pn + " is not a permutation of " + std::to_string(n_out) + " rows");
+                }
+                seen[(size_t) v[i]] = 1;
+            }
+            return p;
+        };
+        // p: a matrix of the model; native: its family is selected; perm_slot: where its row permutation goes
+        auto take = [&](const gguf_tensor *& p, bool native, const gguf_tensor ** perm_slot = nullptr) {
+            if (!p || !nc_exl3_is(p->type) || p->n_dims != 2) { return; }
+            auto it = done.find(p);
+            if (it != done.end()) {
+                p = it->second;
+                return;
+            }
+            const gguf_tensor * src = p;
+            const gguf_tensor * perm = perm_of(*src);
+            if (native && (perm == nullptr || perm_slot != nullptr) &&
+                (opt.dense_exl3_ok == nullptr || opt.dense_exl3_ok(src->type, src->ne[0], src->ne[1]))) {
+                if (perm_slot) { *perm_slot = perm; }
+                ++n_native;
+                b_native += src->nbytes;
+            } else {
+                if (!pool) { pool = std::make_unique<thread_pool>(); }
+                p = add_synth(src->name, T_Q8_0, {src->ne[0], src->ne[1]}, exl3_dense_q8_0(*src, perm, *pool));
+                m->realized_.push_back(m->synth_tensors_.size() - 1);
+                ++n_real;
+                b_real += p->nbytes;
+            }
+            done[src] = p;
+        };
+        const bool mtp_head_shared = (m->mtp_output == m->output);
+        const bool mtp_embd_shared = (m->mtp_token_embd == m->token_embd);
+        take(m->output, sel.head);
+        if (mtp_head_shared) { m->mtp_output = m->output; }
+        else { take(m->mtp_output, false); }
+        take(m->token_embd, false);
+        if (mtp_embd_shared) { m->mtp_token_embd = m->token_embd; }
+        else { take(m->mtp_token_embd, false); }
+        for (layer_tensors & l : m->layers) {
+            const bool trunk = !l.is_mtp;
+            const bool mix = trunk && (l.mixer == mixer_kind::gdp ? sel.gdp : sel.sparse);
+            take(l.nextn_eh_proj, false);
+            take(l.wq, mix);
+            take(l.wk, mix, &l.wk_perm);
+            take(l.wv, mix, &l.wv_perm);
+            take(l.wo, mix);
+            take(l.wgate, mix);
+            take(l.ssm_alpha, false);
+            take(l.ssm_beta, false);
+            take(l.idx_q_b, mix);
+            take(l.idx_k, false);
+            take(l.idx_proj, false);
+            take(l.ffn_up, trunk && sel.ffn);
+            take(l.ffn_down, trunk && sel.ffn);
+            take(l.ffn_gate_inp, false);
+            take(l.ffn_latent_down, trunk && sel.latent);
+            take(l.ffn_latent_up, trunk && sel.latent);
+            take(l.ffn_up_shexp, trunk && sel.shexp);
+            take(l.ffn_down_shexp, trunk && sel.shexp);
+        }
+        if (n_native + n_real > 0) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "dense EXL3: %u matrices native (%s; %.2f GiB), %u decoded to Q8_0 "
+                          "(%.2f GiB)", n_native,
+                          sel.any() ? sel.str().c_str()
+                                    : (opt.dense_exl3_native ? "MAYA_NC_DENSE_EXL3 selects none"
+                                                             : "this backend decodes them all"),
+                          (double) b_native / (double) (1u << 30), n_real, (double) b_real / (double) (1u << 30));
+            m->dense_exl3_note_ = buf;
+            m->dense_exl3_native_ = n_native;
         }
     }
     return m;
