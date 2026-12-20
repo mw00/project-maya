@@ -37,6 +37,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -206,6 +207,21 @@ __device__ __forceinline__ void states4(uint32_t a, uint32_t b, uint32_t (&s)[8]
     s[7] = b;
 }
 #if !defined(MAYA_USE_HIP)
+// K = 3 (W = 24 words: w0_reg in lanes 0..23): exact frag8_int<3> windows via warp shuffle, no stage smem
+__device__ __forceinline__ void states3_shfl(uint32_t w0_reg, int lane, uint32_t (&s)[8]) {
+    const int q = lane >> 2, rem = lane & 3;
+    const int idx2 = 3 * q + (rem == 3 ? 2 : rem);
+    const int idx0 = idx2 == 0 ? 23 : idx2 - 1;
+    const int s2 = ((lane + 1) & 3) << 3;
+    const uint32_t a = __shfl_sync(0xffffffffu, w0_reg, idx0);
+    const uint32_t b = __shfl_sync(0xffffffffu, w0_reg, idx2);
+    const uint32_t hi = fsh32(b, a, s2), lo = fsh32(hi, a >> s2, 12);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s[7 - j] = hi >> (3 * j);
+        s[3 - j] = lo >> (3 * j);
+    }
+}
 // K = 6 (W = 48 words: w0_reg in lanes 0..31, w1_reg in lanes 0..15): exact frag8_int<6> windows via warp shuffle, no stage smem
 __device__ __forceinline__ void states6_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
     const int q = lane >> 1;
@@ -234,6 +250,74 @@ __device__ __forceinline__ void states6_shfl(uint32_t w0_reg, uint32_t w1_reg, i
     s[6] = fsh32(t1, h1, 6);
     s[5] = fsh32(t1, h1, 12);
     s[4] = fsh32(t1, h1, 18);
+}
+// Clean-room K = 5 (W = 40 words: w0_reg in lanes 0..31, w1_reg in lanes 0..7): exact frag8_int<5> via warp shuffle.
+__device__ __forceinline__ void states5_shfl(uint32_t w0_reg, uint32_t w1_reg, int lane, uint32_t (&s)[8]) {
+    const int p = lane * 8;
+    const int b0 = (p + 257) * 5 - 16;
+    const int b2_0 = b0 + 31;
+    const int b0_1 = b0 + 20;
+    const int b2_1 = b0 + 51;
+    const int base = b0 >> 5;
+    const int idx0 = base % 40;
+    const int idx1 = (idx0 + 1 >= 40) ? (idx0 - 39) : (idx0 + 1);
+    const int idx2 = (idx1 + 1 >= 40) ? (idx1 - 39) : (idx1 + 1);
+    auto get_w = [&](int idx) -> uint32_t {
+        const uint32_t v0 = __shfl_sync(0xffffffffu, w0_reg, idx & 31);
+        const uint32_t v1 = __shfl_sync(0xffffffffu, w1_reg, idx & 7);
+        return idx < 32 ? v0 : v1;
+    };
+    const uint32_t w0 = get_w(idx0);
+    const uint32_t w1 = get_w(idx1);
+    const uint32_t w2 = get_w(idx2);
+    const int i2_0 = (b2_0 - 1) >> 5;
+    const uint32_t b0w = (i2_0 != base) ? w1 : w0;
+    const int s2_0 = ((i2_0 + 1) << 5) - b2_0;
+    const uint32_t t0 = fsh32(b0w, w0, s2_0), h0 = w0 >> s2_0;
+    s[3] = t0;
+    s[2] = fsh32(t0, h0, 5);
+    s[1] = fsh32(t0, h0, 10);
+    s[0] = fsh32(t0, h0, 15);
+    const int i0_1 = b0_1 >> 5;
+    const int i2_1 = (b2_1 - 1) >> 5;
+    const uint32_t a1 = (i0_1 != base) ? w1 : w0;
+    const uint32_t b1w = (i2_1 - base == 2) ? w2 : w1;
+    const int s2_1 = ((i2_1 + 1) << 5) - b2_1;
+    const uint32_t t1 = fsh32(b1w, a1, s2_1), h1 = a1 >> s2_1;
+    s[7] = t1;
+    s[6] = fsh32(t1, h1, 5);
+    s[5] = fsh32(t1, h1, 10);
+    s[4] = fsh32(t1, h1, 15);
+}
+// Clean-room warp-shuffle state extractor for half-integer K2 in {3, 5, 7} (1.5, 2.5, 3.5 bpw EXL3).
+// All NW = 4 * K2 <= 28 words reside in register w0_reg across lanes 0..NW-1 (R == 1); each lane's two
+// 4-step windows span at most 3 consecutive ring words (lo0, lo0+1, lo0+2 mod NW), eliminating SMEM staging.
+template <int K2>
+__device__ __forceinline__ void states_half_shfl(uint32_t w0_reg, int lane, uint32_t (&s)[8]) {
+    constexpr int KA = K2 / 2, NW = 4 * K2, span = 18 + 3 * KA;
+    const int e7 = (lane * 4 + 4) * K2 + 128 * K2;
+    const int e0 = e7 - 2 * K2;
+    const int lo0 = (e0 - span) >> 5, hi0 = (e0 - 1) >> 5;
+    const int lo1 = (e7 - span) >> 5, hi1 = (e7 - 1) >> 5;
+    const int i0 = lo0 % NW;
+    const int i1 = (i0 + 1 >= NW) ? (i0 + 1 - NW) : (i0 + 1);
+    const int i2 = (i1 + 1 >= NW) ? (i1 + 1 - NW) : (i1 + 1);
+    const uint32_t w0 = __shfl_sync(0xffffffffu, w0_reg, i0);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, w0_reg, i1);
+    const uint32_t w2 = (K2 > 3) ? __shfl_sync(0xffffffffu, w0_reg, i2) : w1;
+    const uint32_t whi0 = (hi0 != lo0) ? w1 : w0;
+    const uint32_t wlo1 = (lo1 != lo0) ? w1 : w0;
+    const uint32_t whi1 = (hi1 - lo0 == 2) ? w2 : ((hi1 != lo0) ? w1 : w0);
+    const uint32_t x0 = fsh32(whi0, w0, ((hi0 + 1) << 5) - e0);
+    const uint32_t x1 = fsh32(whi1, wlo1, ((hi1 + 1) << 5) - e7);
+    s[3] = x0;
+    s[2] = x0 >> (KA + 1);
+    s[1] = x0 >> (2 * KA + 1);
+    s[0] = x0 >> (3 * KA + 2);
+    s[7] = x1;
+    s[6] = x1 >> (KA + 1);
+    s[5] = x1 >> (2 * KA + 1);
+    s[4] = x1 >> (3 * KA + 2);
 }
 #endif
 // step p .. p + G - 1's windows (G = 4 or 2) from the two words that hold them
@@ -600,6 +684,18 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
         states4(__shfl_sync(0xffffffffu, w[0], (lane + 31) & 31), w[0], s);
         decode_states<cb, Pk>(s, f);
 #if !defined(MAYA_USE_HIP)
+    } else if constexpr (K2 == 3 || K2 == 5 || K2 == 7) {
+        uint32_t s[8];
+        states_half_shfl<K2>(w[0], lane, s);
+        decode_states<cb, Pk>(s, f);
+    } else if constexpr (K2 == 6) {
+        uint32_t s[8];
+        states3_shfl(w[0], lane, s);
+        decode_states<cb, Pk>(s, f);
+    } else if constexpr (K2 == 10) {
+        uint32_t s[8];
+        states5_shfl(w[0], w[1], lane, s);
+        decode_states<cb, Pk>(s, f);
     } else if constexpr (K2 == 12) {
         uint32_t s[8];
         states6_shfl(w[0], w[1], lane, s);
@@ -632,7 +728,7 @@ constexpr int kMinBlocksX = 2;
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 template <int K2>
-constexpr int kMinBlocksMv = K2 == 8 ? 6 : K2 < 8 ? 4 : 2;
+constexpr int kMinBlocksMv = K2 == 8 ? 5 : K2 < 8 ? 4 : 2;
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1000
 template <int K2>
 constexpr int kMinBlocksMv = K2 <= 8 ? 2 : 3;
@@ -677,6 +773,46 @@ struct BlockSmem<8, Tokens> {
 };
 #if !defined(MAYA_USE_HIP)
 template <int Tokens>
+struct BlockSmem<3, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 3 (__shfl_sync)
+};
+template <int Tokens>
+struct BlockSmem<5, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 5 (__shfl_sync)
+};
+template <int Tokens>
+struct BlockSmem<6, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 6 (__shfl_sync)
+};
+template <int Tokens>
+struct BlockSmem<7, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 7 (__shfl_sync)
+};
+template <int Tokens>
+struct BlockSmem<10, Tokens> {
+    union {
+        __half xb[2 * Tokens * kCols];
+        float out[Tokens * kCols];
+    };
+    static constexpr uint32_t* stage = nullptr;  // unused for K2 == 10 (__shfl_sync)
+};
+template <int Tokens>
 struct BlockSmem<12, Tokens> {
     union {
         __half xb[2 * Tokens * kCols];
@@ -695,12 +831,32 @@ struct BlockSmem<12, Tokens> {
 #define EXL3_WARP() ((int) (threadIdx.x >> 5))
 #endif
 
+#if !defined(MAYA_USE_HIP)
+// Programmatic Dependent Launch (PDL2) helpers for Hopper/Blackwell (sm_90+).
+// Read-only EXL3 weights may be prefetched before exl3_pdl_wait(); producer-written activations and dynamic routing
+// tables are read strictly after exl3_pdl_wait(). exl3_pdl_trigger() is issued just before epilogue writes so the
+// dependent kernel can begin staging its own weights while outputs retire.
+__device__ __forceinline__ void exl3_pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void exl3_pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+#else
+__device__ __forceinline__ void exl3_pdl_wait() {}
+__device__ __forceinline__ void exl3_pdl_trigger() {}
+#endif
+
 // The next chunk's input is loaded before its tile words: a wave's loads complete in issue order for its waits
 // (vmcnt), so the rotating warp's wait for its input - before the chunk store and the barrier every warp waits at -
 // no longer waits for its 8 slices of tile words too; those are needed only by the products after the barrier.
 // The same loads, the same bits
 // (kTag 1: the mixed kernels' own copy - sharing one with them changes how AMD compiles the others' arithmetic)
-template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok>
+template <int K2, int cb, class Input = Xin, int kTag = 0, int Tokens = kTok, bool kPdlWait = false>
 __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int k0, int k1, const Input& x,
                            const uint16_t* __restrict__ suh, int nc, BlockSmem<K2, Tokens>& sm) {
     constexpr int W = Words<K2>::W, R = Words<K2>::R;
@@ -708,7 +864,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     const size_t sstride = (size_t) ld * W;
     const uint32_t* tile = tr + ((size_t) (k0 / 16) * ld + tc0 + warp) * W;
 #if !defined(MAYA_USE_HIP)
-    constexpr bool kNoStage = (K2 == 8 || K2 == 12);
+    constexpr bool kNoStage = (K2 == 3 || K2 == 5 || K2 == 6 || K2 == 7 || K2 == 8 || K2 == 10 || K2 == 12);
 #else
     constexpr bool kNoStage = (K2 == 8);
 #endif
@@ -717,15 +873,24 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     const int nq = (k1 - k0) / kCols;
     uint32_t wc[8][R], wn[8][R];
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    constexpr bool kDeferX = (K2 == 8 || K2 == 12);
+    constexpr bool kDeferX = (K2 == 3 || K2 == 5 || K2 == 6 || K2 == 7 || K2 == 8 || K2 == 10 || K2 == 12);
 #else
     constexpr bool kDeferX = false;
 #endif
     float xv[4], xs4[4];
-    if constexpr (!kDeferX) {
-        if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
+    if constexpr (kPdlWait) {
+        // PDL2: kick off first 8 read-only EXL3 weight tiles before waiting for the preceding kernel's activation write.
+        load_tiles<K2>(tile, sstride, lane, wc);
+        exl3_pdl_wait();
+        if constexpr (!kDeferX) {
+            if (rot) chunk_load(x, suh, k0, lane, xv, xs4);
+        }
+    } else {
+        if constexpr (!kDeferX) {
+            if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
+        }
+        load_tiles<K2>(tile, sstride, lane, wc);
     }
-    load_tiles<K2>(tile, sstride, lane, wc);
 #if defined(EXL3_TC)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #else
@@ -941,15 +1106,21 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
     const int warp = threadIdx.x >> 5;
     // a skipped token (set_skip): no work.  The flag changes only between launches (skip_gate, on the same stream), so
     // every block of the launch returns and no split counter moves
-    if (b.skip != nullptr && *b.skip) return;
+    if (b.skip != nullptr) {
+        exl3_pdl_wait();
+        if (*b.skip) return;
+    }
+    constexpr bool kMvPdl2 = (K2 != 6 && K2 != 8);
+    if constexpr (!kMvPdl2) exl3_pdl_wait();
     Xin x;
     if (warp < nc) {
         if (J.xf != nullptr) x.f = J.xf + warp * J.xf_cs;
         else x.q = (const Q81*) ((const uint8_t*) J.xq + warp * J.xq_cs);
     }
-    EXL3_DECODE_INLINE block_gemv<K2, cb>(J.tr, J.ld, g * 8, k0, k1, x, J.suh, nc, sm);
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Single ? 1 : kTok, kMvPdl2>(J.tr, J.ld, g * 8, k0, k1, x, J.suh, nc, sm);
     const float* bias = J.bias != nullptr ? J.bias + g * kCols : nullptr;
     if (J.S == 1) {
+        exl3_pdl_trigger();
         if (warp < nc)
             epilogue(sm.out + warp * kCols, J.svh + g * kCols, J.alpha, bias, J.y + warp * J.y_cs + g * kCols);
         return;
@@ -986,6 +1157,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) mv_kernel(const KBatch b) {
         }
     }
     __syncthreads();
+    exl3_pdl_trigger();
     if (warp < nc)
         epilogue(sm.out + warp * kCols, J.svh + g * kCols, J.alpha, bias, J.y + warp * J.y_cs + g * kCols);
     if (threadIdx.x == 0) J.cnt[g] = 0u;
@@ -1047,9 +1219,10 @@ struct KMoe {
     int k, n_embd, n_ff;
     float limit;
     const int* skip;     // set_skip's flag (nullptr: none)
+    float* xp;           // gS / dS > 1: the input splits' partial sums
+    int gS, gkr;         // gate / up: the input splits and their width (1, the whole input: none)
 #if defined(MAYA_USE_HIP)
-    float* xp;           // gS / dS > 1: the input splits' partial sums (xsplit, AMD)
-    int gS, gkr, dS, dkr;   // gate / up and down: the input splits and their width (1, the whole input: none)
+    int dS, dkr;         // down: the input splits and their width (AMD)
 #endif
 };
 
@@ -1131,7 +1304,6 @@ __device__ __forceinline__ float combine(const float* plan_w, const float* p, in
     if (cpu_part != nullptr) m = __fadd_rn(m, *cpu_part);
     return __fadd_rn(m, sh);
 }
-#if defined(MAYA_USE_HIP)
 // an input split's sums for one output in split order (p: split 0's, the next split's `stride` floats on), the loads
 // 8 at a time ahead of their adds
 __device__ __forceinline__ float split_sum(const float* p, int S, size_t stride) {
@@ -1152,12 +1324,12 @@ template <class Row>
 __device__ __forceinline__ void split_store(const float* out, int nc, Row row) {
     for (int i = threadIdx.x; i < nc * kCols; i += kThreads) row(i / kCols)[i % kCols] = out[i];
 }
-#endif
 
 // grid (n_ff / 128, k, 2): expert blockIdx.y's gate (z 0, into h) or up (z 1, into u) for 128 h values; the pair's
 // second block to finish turns them into the clamped swiglu, in h
 template <int K2, int cb>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
+    exl3_pdl_wait();
     __shared__ __align__(16) BlockSmem<K2, 1> sm;
     __shared__ int last;
 #if defined(EXL3_SEP_DEV)
@@ -1186,10 +1358,49 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
     const size_t row = (size_t) ei * a.n_ff + g * kCols;
     if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[r]) + g * kCols, (r == 0 ? a.h : a.u) + row);
     if (!pair_last(a.cnt_gu + ei * (a.n_ff / kCols) + g, last)) return;
+    exl3_pdl_trigger();
     if (threadIdx.x < kCols)
         a.h[row + threadIdx.x] = swiglu(*(volatile const float*) &a.h[row + threadIdx.x],
                                         *(volatile const float*) &a.u[row + threadIdx.x], a.limit);
 }
+#if !defined(MAYA_USE_HIP)
+// Split-K gate/up for small grids (e.g. TP4 where (n_ff/128)*k*2 < 4*sms): saturates SMs, then fused reduce+block_out+swiglu.
+template <int K2, int cb>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_sk_kernel(const KMoe a) {
+    exl3_pdl_wait();
+    __shared__ __align__(16) BlockSmem<K2, 1> sm;
+    const int ei = blockIdx.y, g = blockIdx.x, r = (int) blockIdx.z / a.gS, sp = (int) blockIdx.z % a.gS;
+    const unsigned long long ptr = a.plan_ptr[ei];
+    if (ptr == 0ull) return;
+    if (a.skip != nullptr && *a.skip) return;
+    const uint8_t* blob = blob_at(ptr);
+    Xin x;
+    x.f = a.x;
+    EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[r]), a.n_ff / 16, g * 8, sp * a.gkr,
+                                                     min(a.n_embd, (sp + 1) * a.gkr), x, (const uint16_t*) (blob + a.suh[r]),
+                                                     1, sm);
+    exl3_pdl_trigger();
+    split_store(sm.out, 1, [&](int) { return a.xp + (((size_t) ei * 2 + r) * a.gS + sp) * a.n_ff + g * kCols; });
+}
+__global__ void __launch_bounds__(kCols) moe_gu_red_swiglu_kernel(const KMoe a) {
+    exl3_pdl_wait();
+    __shared__ float red[2][kCols];
+    __shared__ float out[2][kCols];
+    const int ei = blockIdx.y, g = blockIdx.x, warp = threadIdx.x >> 5;
+    const unsigned long long ptr = a.plan_ptr[ei];
+    if (ptr == 0ull) return;
+    if (a.skip != nullptr && *a.skip) return;
+    for (int r = 0; r < 2; ++r)
+        red[r][threadIdx.x] =
+            split_sum(a.xp + ((size_t) ei * 2 + r) * a.gS * a.n_ff + g * kCols + threadIdx.x, a.gS, a.n_ff);
+    __syncthreads();
+    const uint8_t* blob = blob_at(ptr);
+    if (warp < 2) block_out(red[warp], (const uint16_t*) (blob + a.svh[warp]) + g * kCols, out[warp]);
+    __syncthreads();
+    exl3_pdl_trigger();
+    a.h[(size_t) ei * a.n_ff + g * kCols + threadIdx.x] = swiglu(out[0][threadIdx.x], out[1][threadIdx.x], a.limit);
+}
+#endif
 
 // grid (n_embd / 128, k): expert blockIdx.y's down rows for 128 outputs; the last block of each output block adds
 // the experts up in plan order (as the engine's moe_down), then the CPU lane's part and the shared expert
@@ -1218,12 +1429,13 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
             return;
         }
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0,
-                                                         a.n_ff, x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1, true>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0,
+                                                               a.n_ff, x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
 #endif
         if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[2]) + g * kCols, part);
-    } else if (threadIdx.x < kCols) {
-        part[threadIdx.x] = 0.0f;
+    } else {
+        exl3_pdl_wait();
+        if (threadIdx.x < kCols) part[threadIdx.x] = 0.0f;
     }
 #if defined(EXL3_SEP_DEV)
     return;   // (moe_combine_kernel)
@@ -1234,6 +1446,7 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
     __syncthreads();
     if (!last) return;
     __threadfence();
+    exl3_pdl_trigger();
     if (threadIdx.x < kCols) {
         const int r = g * kCols + threadIdx.x;
         float m = 0.0f;
@@ -1270,9 +1483,10 @@ struct KWin {
     size_t suh[3], svh[3], tr[3];
     int T, k, n_embd, n_ff;
     float limit;
+    float* xp;           // gS > 1: input splits' partial sums
+    int gS, gkr;
 #if defined(MAYA_USE_HIP)
-    float* xp;           // (KMoe's)
-    int gS, gkr, dS, dkr;
+    int dS, dkr;
 #endif
 };
 
@@ -1280,6 +1494,7 @@ struct KWin {
 // each of its entries, kTok entries a pass; the pair's second block to finish turns them into the clamped swiglu
 template <int K2, int cb, int Tok = kTok>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
+    exl3_pdl_wait();
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     __shared__ int last;
 #if defined(EXL3_SEP_DEV)
@@ -1322,10 +1537,65 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_kernel(const KWin a) {
         }
     }
 }
+#if !defined(MAYA_USE_HIP)
+// Matching split-K win_gu + fused reduce+block_out+swiglu (bit-for-bit identical to moe_gate_up_sk_kernel).
+template <int K2, int cb, int Tok = kTok>
+__global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_gu_sk_kernel(const KWin a) {
+    exl3_pdl_wait();
+    __shared__ __align__(16) BlockSmem<K2, Tok> sm;
+    const int grp = blockIdx.z, g = blockIdx.x, r = (int) blockIdx.y / a.gS, sp = (int) blockIdx.y % a.gS;
+    if (grp >= *a.n_groups) return;
+    const uint8_t* blob = blob_at(a.grp_ptr[grp]);
+    const int warp = threadIdx.x >> 5;
+    const int m0 = a.grp_start[grp], m1 = a.grp_start[grp + 1];
+    const int k0 = sp * a.gkr, k1 = min(a.n_embd, k0 + a.gkr);
+    const size_t x_off = ((size_t) r * a.gS + sp) * a.n_ff + g * kCols;
+    const size_t x_ent_stride = (size_t) 2 * a.gS * a.n_ff;
+    const uint32_t* tr_p = (const uint32_t*) (blob + a.tr[r]);
+    const uint16_t* suh_p = (const uint16_t*) (blob + a.suh[r]);
+    for (int mm = m0; mm < m1; mm += Tok) {
+        const int nc = min(Tok, m1 - mm);
+        Xin x;
+        if (warp < nc) x.f = a.x + (size_t) (a.grp_ent[mm + warp] >> 3) * a.x_stride;
+        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>(tr_p, a.n_ff / 16, g * 8, k0, k1, x, suh_p, nc, sm);
+        if (mm + Tok >= m1) exl3_pdl_trigger();
+        split_store(sm.out, nc, [&](int c) {
+            return a.xp + (size_t) a.grp_ent[mm + c] * x_ent_stride + x_off;
+        });
+        __syncthreads();
+    }
+}
+__global__ void __launch_bounds__(kCols) win_gu_red_swiglu_kernel(const KWin a) {
+    exl3_pdl_wait();
+    __shared__ float red[2][kCols];
+    __shared__ float out[2][kCols];
+    const int grp = blockIdx.y, g = blockIdx.x, warp = threadIdx.x >> 5;
+    if (grp >= *a.n_groups) return;
+    const uint8_t* blob = blob_at(a.grp_ptr[grp]);
+    for (int m = a.grp_start[grp]; m < a.grp_start[grp + 1]; ++m) {
+        const int ent = a.grp_ent[m];
+        for (int r = 0; r < 2; ++r)
+            red[r][threadIdx.x] =
+                split_sum(a.xp + ((size_t) ent * 2 + r) * a.gS * a.n_ff + g * kCols + threadIdx.x, a.gS, a.n_ff);
+        __syncthreads();
+        if (warp < 2) block_out(red[warp], (const uint16_t*) (blob + a.svh[warp]) + g * kCols, out[warp]);
+        __syncthreads();
+        if (m + 1 == a.grp_start[grp + 1]) exl3_pdl_trigger();
+        a.h[(size_t) ent * a.n_ff + g * kCols + threadIdx.x] = swiglu(out[0][threadIdx.x], out[1][threadIdx.x], a.limit);
+        __syncthreads();
+    }
+}
+#endif
 
 // grid (n_embd / 128, groups at most): group blockIdx.y's down rows for 128 outputs of each entry into its part rows
 template <int K2, int cb, int Tok = kTok>
 __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
+#if !defined(MAYA_USE_HIP) && !defined(EXL3_SEP_DEV)
+    constexpr bool kDownPdl2 = true;
+#else
+    constexpr bool kDownPdl2 = false;
+#endif
+    if constexpr (!kDownPdl2) exl3_pdl_wait();
     __shared__ __align__(16) BlockSmem<K2, Tok> sm;
     const int grp = blockIdx.y, g = blockIdx.x;
 #if defined(EXL3_SEP_DEV)
@@ -1348,8 +1618,21 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
             });
         else if (warp < nc)
 #else
-        EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
-                                             (const uint16_t*) (blob + a.suh[2]), nc, sm);
+        if constexpr (kDownPdl2) {
+            if (mm == m0) {
+                EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, true>((const uint32_t*) (blob + a.tr[2]),
+                                                                         a.n_embd / 16, g * 8, 0, a.n_ff, x,
+                                                                         (const uint16_t*) (blob + a.suh[2]), nc, sm);
+            } else {
+                EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok, false>((const uint32_t*) (blob + a.tr[2]),
+                                                                          a.n_embd / 16, g * 8, 0, a.n_ff, x,
+                                                                          (const uint16_t*) (blob + a.suh[2]), nc, sm);
+            }
+        } else {
+            EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, Tok>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0, a.n_ff, x,
+                                                 (const uint16_t*) (blob + a.suh[2]), nc, sm);
+        }
+        if (mm + Tok >= m1) exl3_pdl_trigger();
         if (warp < nc)
 #endif
             block_out(sm.out + warp * kCols, (const uint16_t*) (blob + a.svh[2]) + g * kCols,
@@ -1360,6 +1643,8 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) win_down_kernel(const KWin a) {
 
 // grid (n_embd / 128, T): each token's outputs, moe_down_kernel's combine (an entry off the device adds 0)
 __global__ void __launch_bounds__(kCols) win_combine_kernel(const KWin a) {
+    exl3_pdl_wait();
+    exl3_pdl_trigger();
     const int t = blockIdx.y, r = blockIdx.x * kCols + threadIdx.x;
     float m = 0.0f;
     for (int i = 0; i < a.k; ++i) {
@@ -1599,6 +1884,7 @@ __global__ void EXL3_BOUNDS(2) moe_down_mix_kernel(const KMoe a, const KMix mx) 
     __syncthreads();
     if (!last) return;
     __threadfence();
+    exl3_pdl_trigger();
     if (threadIdx.x < kCols) {
         const int r = g * kCols + threadIdx.x;
         float p[8];
@@ -1682,6 +1968,45 @@ __device__ __forceinline__ uint32_t ld_trellis_u32(const uint32_t* p) {
 #endif
 }
 
+template <int K2>
+constexpr bool kReconShfl =
+#if defined(MAYA_USE_HIP)
+    (K2 == 8);
+#else
+    (K2 == 3 || K2 == 5 || K2 == 6 || K2 == 7 || K2 == 8 || K2 == 10 || K2 == 12);
+#endif
+
+template <int K2>
+__device__ __forceinline__ void recon_load_tile(const uint32_t* __restrict__ p, int lane,
+                                                uint32_t (&w)[Words<K2>::R]) {
+    constexpr int W = Words<K2>::W, R = Words<K2>::R;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int i = lane + 32 * r;
+        w[r] = (W % 32 == 0 || i < W) ? ld_trellis_u32(p + i) : 0u;
+    }
+}
+
+template <int K2, int cb>
+__device__ __forceinline__ void recon_decode_shfl(const uint32_t (&w)[Words<K2>::R], int lane, uint32_t (&f)[4]) {
+    uint32_t s[8];
+    if constexpr (K2 == 8) {
+        const uint32_t w_prev = __shfl_sync(0xffffffffu, w[0], (lane + 31) & 31);
+        states4(w_prev, w[0], s);
+#if !defined(MAYA_USE_HIP)
+    } else if constexpr (K2 == 3 || K2 == 5 || K2 == 7) {
+        states_half_shfl<K2>(w[0], lane, s);
+    } else if constexpr (K2 == 6) {
+        states3_shfl(w[0], lane, s);
+    } else if constexpr (K2 == 10) {
+        states5_shfl(w[0], w[1], lane, s);
+    } else if constexpr (K2 == 12) {
+        states6_shfl(w[0], w[1], lane, s);
+#endif
+    }
+    decode_states<cb, false>(s, f);
+}
+
 __device__ __forceinline__ void load_h16_4(const uint16_t* __restrict__ p, float (&sc)[4]) {
     if (((uintptr_t) p & 7u) == 0u) {
         const uint2 u = *reinterpret_cast<const uint2*>(p);
@@ -1709,17 +2034,16 @@ __global__ void __launch_bounds__(kThreads) recon_rows_kernel(const uint32_t* __
     // decode: warp w takes the 16-row slices w (8 tiles each)
     for (int ks = warp; ks < 8; ks += kWarps) {
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
-        uint32_t w_cur = 0u;
-        if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
+        uint32_t w_cur[Words<K2>::R];
+        if constexpr (kReconShfl<K2>) recon_load_tile<K2>(src, lane, w_cur);
         for (int t = 0; t < 8; ++t) {
             uint32_t f[4];
-            if constexpr (K2 == 8) {
-                const uint32_t w_next = (t + 1 < 8) ? ld_trellis_u32(src + (t + 1) * W + lane) : 0u;
-                const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
-                uint32_t s[8];
-                states4(w_prev, w_cur, s);
-                decode_states<cb, false>(s, f);
-                w_cur = w_next;
+            if constexpr (kReconShfl<K2>) {
+                uint32_t w_next[Words<K2>::R];
+                if (t + 1 < 8) recon_load_tile<K2>(src + (t + 1) * W, lane, w_next);
+                recon_decode_shfl<K2, cb>(w_cur, lane, f);
+#pragma unroll
+                for (int r = 0; r < Words<K2>::R; ++r) w_cur[r] = w_next[r];
             } else {
                 frag8<K2, cb>(src + t * W, lane, f);
             }
@@ -1804,18 +2128,17 @@ __global__ void __launch_bounds__(kThreads) inner_rows_kernel(const uint32_t* __
     for (int ks = warp; ks < 8; ks += kWarps) {
         const uint32_t* src = tr + ((size_t) (kb * 8 + ks) * ld + nb * 8) * W;
         const int r = ks * 16 + 2 * t;
-        uint32_t w_cur = 0u;
-        if constexpr (K2 == 8) w_cur = ld_trellis_u32(src + lane);
+        uint32_t w_cur[Words<K2>::R];
+        if constexpr (kReconShfl<K2>) recon_load_tile<K2>(src, lane, w_cur);
 #pragma unroll
         for (int tc = 0; tc < 8; ++tc) {
             uint32_t f[4];
-            if constexpr (K2 == 8) {
-                const uint32_t w_next = (tc + 1 < 8) ? ld_trellis_u32(src + (tc + 1) * W + lane) : 0u;
-                const uint32_t w_prev = __shfl_sync(0xffffffffu, w_cur, (lane + 31) & 31);
-                uint32_t s[8];
-                states4(w_prev, w_cur, s);
-                decode_states<cb, false>(s, f);
-                w_cur = w_next;
+            if constexpr (kReconShfl<K2>) {
+                uint32_t w_next[Words<K2>::R];
+                if (tc + 1 < 8) recon_load_tile<K2>(src + (tc + 1) * W, lane, w_next);
+                recon_decode_shfl<K2, cb>(w_cur, lane, f);
+#pragma unroll
+                for (int ri = 0; ri < Words<K2>::R; ++ri) w_cur[ri] = w_next[ri];
             } else {
                 frag8<K2, cb>(src + tc * W, lane, f);
             }
@@ -1958,7 +2281,7 @@ __global__ void rows_f16_kernel(const float* __restrict__ x, int ldx, const int*
 #if !defined(MAYA_USE_HIP)
 namespace tc {
 
-constexpr int BM = 64, MT = BM / 16, AP = 136;   // rows a block, its m-tiles, the A rows' pitch (halves)
+constexpr int BM = 32, AP = 136;   // default rows a block, the A rows' pitch (halves)
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1977,12 +2300,39 @@ __device__ __forceinline__ void tile_frags(const uint32_t* st, int lane, uint32_
     for (int i = 0; i < 4; ++i) b[i] = f[i];
 }
 
-// K2 == 8 (K = 4, 32 words/tile): decode one pre-fetched trellis word per lane via warp shuffle (zero SMEM stage)
-template <int cb>
-__device__ __forceinline__ void decode_k2_8_word(uint32_t w_me, int lane, uint32_t* b) {
-    const uint32_t w_prev = __shfl_sync(0xffffffffu, w_me, (lane + 31) & 31);
+// K2 <= 8 (W = 4 * K2 <= 32 words/tile): decode one pre-fetched trellis word per lane via warp shuffle (zero SMEM stage)
+template <int K2, int cb>
+__device__ __forceinline__ void decode_shfl_word(uint32_t w_me, int lane, uint32_t* b) {
     uint32_t s[8];
-    states4(w_prev, w_me, s);
+    if constexpr (K2 == 8) {
+        const uint32_t w_prev = __shfl_sync(0xffffffffu, w_me, (lane + 31) & 31);
+        states4(w_prev, w_me, s);
+    } else if constexpr (K2 == 6) {
+        states3_shfl(w_me, lane, s);
+    } else if constexpr (K2 == 2 || K2 == 4) {
+        constexpr int K = K2 / 2, NW = 8 * K, per = 32 / (8 * K);
+        const int i1 = lane / per, i0 = (i1 + NW - 1) % NW;
+        const uint32_t w1 = __shfl_sync(0xffffffffu, w_me, i1);
+        const uint32_t w0 = __shfl_sync(0xffffffffu, w_me, i0);
+        const uint32_t bw = fsh32(w1, w0, (per - 1 - lane % per) * 8 * K);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = bw >> ((7 - j) * K);
+    } else {   // half-integer K2 == 3, 5, 7 (mul1)
+        constexpr int KA = K2 / 2, NW = 4 * K2, span = 18 + 3 * KA;
+        const int e7 = (lane * 4 + 4) * K2 + 128 * K2;
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int e = e7 - (1 - g) * 2 * K2;
+            const int hi = (e - 1) >> 5, lo = (e - span) >> 5, sh = ((hi + 1) << 5) - e;
+            const uint32_t whi = __shfl_sync(0xffffffffu, w_me, hi % NW);
+            const uint32_t wlo = __shfl_sync(0xffffffffu, w_me, lo % NW);
+            const uint32_t x = fsh32(whi, wlo, sh);
+            s[4 * g + 3] = x;
+            s[4 * g + 2] = x >> (KA + 1);
+            s[4 * g + 1] = x >> (2 * KA + 1);
+            s[4 * g + 0] = x >> (3 * KA + 2);
+        }
+    }
     uint32_t f[4];
     decode_states<cb, false>(s, f);
 #pragma unroll
@@ -2030,6 +2380,7 @@ __device__ __forceinline__ void load_x4(const float* __restrict__ xf, const int*
 
 // A[r][j] = FP16(H(x_r * suh)[j]), j < 128, for the block's rows (zero past nrows).  x_r: F32 row idx[r] of xf (ldx)
 // when xf is given, else FP16 row r of xh (ldx).  Every warp, BM / 8 rows each.
+template <int BM_T>
 __device__ __forceinline__ void load_a(const float* __restrict__ xf, const int* __restrict__ idx,
                                        const __half* __restrict__ xh, int ldx, int r0, int nrows, int k0,
                                        const uint16_t* __restrict__ suh, __half* A) {
@@ -2037,7 +2388,7 @@ __device__ __forceinline__ void load_a(const float* __restrict__ xf, const int* 
     const int c = k0 + lane * 4;
     float sc[4];
     load_suh4(suh + c, sc);
-    for (int rr = warp; rr < BM; rr += kWarps) {
+    for (int rr = warp; rr < BM_T; rr += kWarps) {
         float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const int r = r0 + rr;
         if (rr < nrows) {
@@ -2052,6 +2403,7 @@ __device__ __forceinline__ void load_a(const float* __restrict__ xf, const int* 
 }
 
 // Fused gate + up A-tile load: reads each scattered activation row once and rotates with both suh0 and suh1.
+template <int BM_T>
 __device__ __forceinline__ void load_a_pair(const float* __restrict__ xf, const int* __restrict__ idx,
                                             const __half* __restrict__ xh, int ldx, int r0, int nrows, int k0,
                                             const uint16_t* __restrict__ suh0, const uint16_t* __restrict__ suh1,
@@ -2061,7 +2413,7 @@ __device__ __forceinline__ void load_a_pair(const float* __restrict__ xf, const 
     float sc0[4], sc1[4];
     load_suh4(suh0 + c, sc0);
     load_suh4(suh1 + c, sc1);
-    for (int rr = warp; rr < BM; rr += kWarps) {
+    for (int rr = warp; rr < BM_T; rr += kWarps) {
         float v0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float v1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const int r = r0 + rr;
@@ -2101,11 +2453,12 @@ __device__ __forceinline__ void a_frags(const __half* A, int mt, int s, int lane
 #endif
 }
 
-// acc (this warp's 16 columns of the block's BM rows) -> T[BM][128] F32
-__device__ __forceinline__ void store_acc(const float (&acc)[MT][2][4], float* T) {
+// acc (this warp's 16 columns of the block's BM_T rows) -> T[BM_T][128] F32
+template <int MT_T>
+__device__ __forceinline__ void store_acc(const float (&acc)[MT_T][2][4], float* T) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
+    for (int mt = 0; mt < MT_T; ++mt)
 #pragma unroll
         for (int ns = 0; ns < 2; ++ns) {
             const int c = warp * 16 + ns * 8 + 2 * t, r = mt * 16 + g;
@@ -2132,21 +2485,28 @@ struct GArgs {
     __half* h;                // ... or (gate/up) the swiglu as FP16 rows (ldh)
     int ldh;
     float limit;
+    const int* acc_tok;       // optional fused MoE down atomicAdd target token & weight (indexed by local row)
+    const float* acc_w;
+    int pre_rot_down;         // 1: set_gate_up pre-rotates h16 with suh[2] + had128; set_down loads raw uint4s
 };
 
 // one matrix: y = beta y + H(H(x * suh) W') * svh.  grid (row blocks, n / 128, experts)
-template <int K2, int cb>
-__global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
+template <int K2, int cb, int BM_T = BM, bool kPreRot = false, bool kSwizzle = false>
+__global__ void __launch_bounds__(kThreads, 2) gemm_kernel(const GArgs a) {
+    constexpr int MT_T = BM_T / 16;
     constexpr int W = 4 * K2;
-    constexpr int kStageWords = (K2 == 8) ? 1 : 64;
-    __shared__ __align__(16) unsigned char sm[BM * 128 * 4];   // A (BM x AP halves), then the F32 tile
+    constexpr bool kShfl = (K2 <= 8);
+    constexpr int kStageWords = kShfl ? 1 : 64;
+    __shared__ __align__(16) unsigned char sm[BM_T * 128 * 4];   // A (BM_T x AP halves), then the F32 tile
     __shared__ uint32_t stage[kWarps][kStageWords];
     __half* A = reinterpret_cast<__half*>(sm);
     float* T = reinterpret_cast<float*>(sm);
-    const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
+    const int e = blockIdx.z;
+    const int g = kSwizzle ? blockIdx.x : blockIdx.y;
+    const int rb = kSwizzle ? blockIdx.y : blockIdx.x;
     const int e0 = a.bounds != nullptr ? a.bounds[e] - a.row0 : 0;
     const int ne = a.bounds != nullptr ? a.bounds[e + 1] - a.bounds[e] : a.m;
-    const int r0 = e0 + rb * BM, nrows = min(BM, ne - rb * BM);
+    const int r0 = e0 + rb * BM_T, nrows = min(BM_T, ne - rb * BM_T);
     if (nrows <= 0) return;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
     const uint32_t* tr = (const uint32_t*) (blob + a.tr[0]);
@@ -2157,24 +2517,36 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
     const uint32_t* tr_lane = tr + (size_t) (g * 8 + warp) * W + lane;
     const int ks_end = a.k / 16;
     uint32_t w_cur = 0u;
-    if constexpr (K2 == 8) {
-        if (ks_end > 0) w_cur = __ldcs(tr_lane);
+    if constexpr (kShfl) {
+        if (ks_end > 0 && (W == 32 || lane < W)) w_cur = __ldg(tr_lane);
     }
-    float acc[MT][2][4] = {};
+    float acc[MT_T][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
-        load_a(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh, A);
+        if constexpr (kPreRot) {
+            const int r_in = threadIdx.x >> 4, c8 = (threadIdx.x & 15) * 8;
+#pragma unroll
+            for (int rr = r_in; rr < BM_T; rr += 16) {
+                const uint4 v = (rr < nrows)
+                                    ? *reinterpret_cast<const uint4*>(a.xh + (size_t) (r0 + rr) * a.ldx + k0 + c8)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(A + rr * AP + c8) = v;
+            }
+        } else {
+            load_a<BM_T>(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh, A);
+        }
         __syncthreads();
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
             const int ks = k0 / 16 + s;
             uint32_t b[4];
-            if constexpr (K2 == 8) {
+            if constexpr (kShfl) {
                 const int ks_next = ks + 1;
-                const uint32_t w_next = (ks_next < ks_end) ? __ldcs(tr_lane + (size_t) ks_next * s_step) : 0u;
-                decode_k2_8_word<cb>(w_cur, lane, b);
+                const uint32_t w_next =
+                    (ks_next < ks_end && (W == 32 || lane < W)) ? __ldg(tr_lane + (size_t) ks_next * s_step) : 0u;
+                decode_shfl_word<K2, cb>(w_cur, lane, b);
 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
+                for (int mt = 0; mt < MT_T; ++mt) {
                     uint32_t af[4];
                     a_frags(A, mt, s, lane, af);
                     mma16816(acc[mt][0], af, b[0], b[1]);
@@ -2188,7 +2560,7 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
                 __syncwarp();
                 tile_frags<K2, cb>(stage[warp], lane, b);
 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
+                for (int mt = 0; mt < MT_T; ++mt) {
                     uint32_t af[4];
                     a_frags(A, mt, s, lane, af);
                     mma16816(acc[mt][0], af, b[0], b[1]);
@@ -2198,7 +2570,7 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
         }
     }
     __syncthreads();
-    store_acc(acc, T);
+    store_acc<MT_T>(acc, T);
     __syncthreads();
     float sv[4];
     load_suh4(svh + g * 128 + lane * 4, sv);
@@ -2206,34 +2578,48 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const GArgs a) {
         const float4 f4 = *reinterpret_cast<const float4*>(&T[rr * 128 + lane * 4]);
         float v[4] = {f4.x, f4.y, f4.z, f4.w};
         had128(v, lane);
-        float* yr = a.y + (size_t) (r0 + rr) * a.ldy + g * 128 + lane * 4;
-        if (a.beta == 0.0f && ((uintptr_t) yr & 15u) == 0u) {
-            *reinterpret_cast<float4*>(yr) = make_float4(v[0] * sv[0], v[1] * sv[1], v[2] * sv[2], v[3] * sv[3]);
-        } else {
+        if (a.acc_tok != nullptr) {
+            const int tok = a.acc_tok[r0 + rr];
+            const float w = a.acc_w[r0 + rr];
+            float* yr = a.y + (size_t) tok * a.ldy + g * 128 + lane * 4;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float o = v[i] * sv[i];
-                yr[i] = a.beta != 0.0f ? a.beta * yr[i] + o : o;
+            for (int i = 0; i < 4; ++i) atomicAdd(yr + i, w * (v[i] * sv[i]));
+        } else {
+            float* yr = a.y + (size_t) (r0 + rr) * a.ldy + g * 128 + lane * 4;
+            if (a.beta == 0.0f && ((uintptr_t) yr & 15u) == 0u) {
+                *reinterpret_cast<float4*>(yr) = make_float4(v[0] * sv[0], v[1] * sv[1], v[2] * sv[2], v[3] * sv[3]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float o = v[i] * sv[i];
+                    yr[i] = a.beta != 0.0f ? a.beta * yr[i] + o : o;
+                }
             }
         }
     }
 }
 
 // gate and up (matrices 0 and 1) over the same rows, the clamped swiglu, FP16 h.  grid (row blocks, n / 128, experts)
-template <int K2, int cb>
-__global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
+// or swizzled (n / 128, row blocks, experts) when kSwizzle == true (keeps c.x hot in L2 across g = 0..3).
+template <int K2, int cb, int BM_T = BM, bool kSwizzle = false>
+__global__ void __launch_bounds__(kThreads, BM_T <= 48 ? 2 : 1) gate_up_kernel(const GArgs a) {
+    constexpr int MT_T = BM_T / 16;
+    constexpr int R_PER_W = BM_T / kWarps;
     constexpr int W = 4 * K2;
-    constexpr int kStageWords = (K2 == 8) ? 1 : 64;
-    constexpr size_t kASize = (size_t) 2 * BM * AP * sizeof(__half);
-    constexpr size_t kTSize = (size_t) BM * 128 * sizeof(float);
+    constexpr bool kShfl = (K2 <= 8);
+    constexpr int kStageWords = kShfl ? 1 : 64;
+    constexpr size_t kASize = (size_t) 2 * BM_T * AP * sizeof(__half);
+    constexpr size_t kTSize = (size_t) BM_T * 128 * sizeof(float);
     constexpr size_t kSmBytes = kASize > kTSize ? kASize : kTSize;
     __shared__ __align__(16) unsigned char sm[kSmBytes];   // A_g, A_u, then sequential F32 T
     __shared__ uint32_t stage[kWarps][kStageWords];
-    __half* A[2] = {reinterpret_cast<__half*>(sm), reinterpret_cast<__half*>(sm) + BM * AP};
+    __half* A[2] = {reinterpret_cast<__half*>(sm), reinterpret_cast<__half*>(sm) + BM_T * AP};
     float* T = reinterpret_cast<float*>(sm);
-    const int e = blockIdx.z, rb = blockIdx.x, g = blockIdx.y;
+    const int e = blockIdx.z;
+    const int g = kSwizzle ? blockIdx.x : blockIdx.y;
+    const int rb = kSwizzle ? blockIdx.y : blockIdx.x;
     const int e0 = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
-    const int r0 = e0 + rb * BM, nrows = min(BM, ne - rb * BM);
+    const int r0 = e0 + rb * BM_T, nrows = min(BM_T, ne - rb * BM_T);
     if (nrows <= 0) return;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
     const uint16_t* suh0 = (const uint16_t*) (blob + a.suh[0]);
@@ -2245,37 +2631,86 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     const uint32_t* tr1_lane = (const uint32_t*) (blob + a.tr[1]) + (size_t) (g * 8 + warp) * W + lane;
     const int ks_end = a.k / 16;
     uint32_t w0_cur = 0u, w1_cur = 0u;
-    if constexpr (K2 == 8) {
-        if (ks_end > 0) {
-            w0_cur = __ldcs(tr0_lane);
-            w1_cur = __ldcs(tr1_lane);
+    if constexpr (kShfl) {
+        if (ks_end > 0 && (W == 32 || lane < W)) {
+            w0_cur = __ldg(tr0_lane);
+            w1_cur = __ldg(tr1_lane);
         }
     }
-    float acc[2][MT][2][4] = {};
+    int tok_r[R_PER_W];
+#pragma unroll
+    for (int ri = 0; ri < R_PER_W; ++ri) {
+        const int rr = warp + ri * kWarps;
+        tok_r[ri] = (rr < nrows && a.xf != nullptr) ? a.idx[r0 + rr] : 0;
+    }
+    float acc[2][MT_T][2][4] = {};
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
-        load_a_pair(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh0, suh1, A[0], A[1]);
+        const int c = k0 + lane * 4;
+        float sc0[4], sc1[4];
+        load_suh4(suh0 + c, sc0);
+        load_suh4(suh1 + c, sc1);
+        float xbuf[R_PER_W][4];
+#pragma unroll
+        for (int ri = 0; ri < R_PER_W; ++ri) {
+            const int rr = warp + ri * kWarps;
+            if (rr < nrows) {
+                if (a.xf != nullptr) {
+                    const float* src = a.xf + (size_t) tok_r[ri] * a.ldx + c;
+                    if (((uintptr_t) src & 15u) == 0u) {
+                        const float4 f4 = __ldg(reinterpret_cast<const float4*>(src));
+                        xbuf[ri][0] = f4.x; xbuf[ri][1] = f4.y; xbuf[ri][2] = f4.z; xbuf[ri][3] = f4.w;
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) xbuf[ri][i] = src[i];
+                    }
+                } else {
+                    load_x4(nullptr, nullptr, a.xh, a.ldx, r0 + rr, c, xbuf[ri]);
+                }
+            }
+        }
+#pragma unroll
+        for (int ri = 0; ri < R_PER_W; ++ri) {
+            const int rr = warp + ri * kWarps;
+            float v0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float v1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (rr < nrows) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    v0[i] = xbuf[ri][i] * sc0[i];
+                    v1[i] = xbuf[ri][i] * sc1[i];
+                }
+                had128(v0, lane);
+                had128(v1, lane);
+            }
+            __half2 h0[2] = {__floats2half2_rn(v0[0], v0[1]), __floats2half2_rn(v0[2], v0[3])};
+            *reinterpret_cast<uint2*>(&A[0][rr * AP + lane * 4]) = *reinterpret_cast<const uint2*>(h0);
+            __half2 h1[2] = {__floats2half2_rn(v1[0], v1[1]), __floats2half2_rn(v1[2], v1[3])};
+            *reinterpret_cast<uint2*>(&A[1][rr * AP + lane * 4]) = *reinterpret_cast<const uint2*>(h1);
+        }
         __syncthreads();
 #pragma unroll 1
         for (int s = 0; s < 8; ++s) {
             const int ks = k0 / 16 + s;
-            if constexpr (K2 == 8) {
+            if constexpr (kShfl) {
                 const int ks_next = ks + 1;
-                const uint32_t w0_next = (ks_next < ks_end) ? __ldcs(tr0_lane + (size_t) ks_next * s_step0) : 0u;
-                const uint32_t w1_next = (ks_next < ks_end) ? __ldcs(tr1_lane + (size_t) ks_next * s_step1) : 0u;
+                const uint32_t w0_next =
+                    (ks_next < ks_end && (W == 32 || lane < W)) ? __ldg(tr0_lane + (size_t) ks_next * s_step0) : 0u;
+                const uint32_t w1_next =
+                    (ks_next < ks_end && (W == 32 || lane < W)) ? __ldg(tr1_lane + (size_t) ks_next * s_step1) : 0u;
                 uint32_t b0[4];
-                decode_k2_8_word<cb>(w0_cur, lane, b0);
+                decode_shfl_word<K2, cb>(w0_cur, lane, b0);
 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
+                for (int mt = 0; mt < MT_T; ++mt) {
                     uint32_t af[4];
                     a_frags(A[0], mt, s, lane, af);
                     mma16816(acc[0][mt][0], af, b0[0], b0[1]);
                     mma16816(acc[0][mt][1], af, b0[2], b0[3]);
                 }
                 uint32_t b1[4];
-                decode_k2_8_word<cb>(w1_cur, lane, b1);
+                decode_shfl_word<K2, cb>(w1_cur, lane, b1);
 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
+                for (int mt = 0; mt < MT_T; ++mt) {
                     uint32_t af[4];
                     a_frags(A[1], mt, s, lane, af);
                     mma16816(acc[1][mt][0], af, b1[0], b1[1]);
@@ -2293,7 +2728,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
                     __syncwarp();
                     tile_frags<K2, cb>(stage[warp], lane, b);
 #pragma unroll
-                    for (int mt = 0; mt < MT; ++mt) {
+                    for (int mt = 0; mt < MT_T; ++mt) {
                         uint32_t af[4];
                         a_frags(A[m], mt, s, lane, af);
                         mma16816(acc[m][mt][0], af, b[0], b[1]);
@@ -2305,15 +2740,19 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
     }
     const uint16_t* svg = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[0]) + g * 128;
     const uint16_t* svu = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.svh[1]) + g * 128;
-    float sv_g[4], sv_u[4];
+    float sv_g[4], sv_u[4], su_d[4];
     load_suh4(svg + lane * 4, sv_g);
     load_suh4(svu + lane * 4, sv_u);
-    float gv_reg[BM / kWarps][4];
+    if (a.pre_rot_down) {
+        const uint16_t* sud = (const uint16_t*) (a.wbase + (size_t) e * a.stride + a.suh[2]) + g * 128;
+        load_suh4(sud + lane * 4, su_d);
+    }
+    float gv_reg[BM_T / kWarps][4];
     __syncthreads();
-    store_acc(acc[0], T);
+    store_acc<MT_T>(acc[0], T);
     __syncthreads();
 #pragma unroll
-    for (int ri = 0; ri < BM / kWarps; ++ri) {
+    for (int ri = 0; ri < BM_T / kWarps; ++ri) {
         const int rr = warp + ri * kWarps;
         if (rr < nrows) {
             const float4 f4 = *reinterpret_cast<const float4*>(&T[rr * 128 + lane * 4]);
@@ -2328,10 +2767,10 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
         }
     }
     __syncthreads();
-    store_acc(acc[1], T);
+    store_acc<MT_T>(acc[1], T);
     __syncthreads();
 #pragma unroll
-    for (int ri = 0; ri < BM / kWarps; ++ri) {
+    for (int ri = 0; ri < BM_T / kWarps; ++ri) {
         const int rr = warp + ri * kWarps;
         if (rr < nrows) {
             const float4 f4 = *reinterpret_cast<const float4*>(&T[rr * 128 + lane * 4]);
@@ -2344,6 +2783,14 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const GArgs a) {
                 float uv = vu[i] * sv_u[i];
                 if (a.limit > 0.0f) uv = fminf(fmaxf(uv, -a.limit), a.limit);
                 out[i] = gv_reg[ri][i] * uv;
+            }
+            if (a.pre_rot_down) {
+                // Bit-exact match with FP16 h16 intermediate + down's load_a(suh[2], had128) performed once instead of D/128 times.
+                const __half2 t0 = __floats2half2_rn(out[0], out[1]), t1 = __floats2half2_rn(out[2], out[3]);
+                const float2 f0 = __half22float2(t0), f1 = __half22float2(t1);
+                out[0] = f0.x * su_d[0]; out[1] = f0.y * su_d[1];
+                out[2] = f1.x * su_d[2]; out[3] = f1.y * su_d[3];
+                had128(out, lane);
             }
             if (((uintptr_t) hr & 7u) == 0u) {
                 __half2 h2[2] = {__floats2half2_rn(out[0], out[1]), __floats2half2_rn(out[2], out[3])};
@@ -3300,7 +3747,10 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
     int ji = 0;
     while ((int) blockIdx.x >= b.blk_end[ji]) ++ji;
     const KJob& J = b.j[ji];
-    if (b.skip != nullptr && *b.skip) return;
+    if (b.skip != nullptr) {
+        exl3_pdl_wait();
+        if (*b.skip) return;
+    }
     const int nc = J.nc;
     const int local = (int) blockIdx.x - (ji > 0 ? b.blk_end[ji - 1] : 0);
     const int g = local / J.S, sp = local % J.S;
@@ -3313,6 +3763,7 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
     const uint32_t* tile = J.tr + ((size_t) (k0 / 16) * J.ld + (g * 8 + warp)) * W;
     const int nq = (k1 - k0) / kCols;
     const int n_slices = nq * 8;
+    if constexpr (MinB >= 5) exl3_pdl_wait();
     uint32_t pf[PF][2];
 #pragma unroll
     for (int d = 0; d < PF; ++d) {
@@ -3322,6 +3773,8 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
             pf[d][1] = lane < 16 ? __ldcs(p + 32) : 0u;
         }
     }
+    // PDL2: weight prefetch above is read-only; wait for preceding activation writes before reading J.xf/J.xq.
+    if constexpr (MinB < 5) exl3_pdl_wait();
     constexpr int n_batches = (Tokens + 7) / 8;
     float c[n_batches][4];
 #pragma unroll
@@ -3395,6 +3848,7 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
 
     const float* bias = J.bias != nullptr ? J.bias + g * kCols : nullptr;
     if (J.S == 1) {
+        exl3_pdl_trigger();
         for (int act = warp; act < nc; act += kWarps)
             epilogue(sm.out + act * kCols, J.svh + g * kCols, J.alpha, bias, J.y + act * J.y_cs + g * kCols);
         return;
@@ -3428,6 +3882,7 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
         }
     }
     __syncthreads();
+    exl3_pdl_trigger();
     for (int act = warp; act < nc; act += kWarps)
         epilogue(sm.out + act * kCols, J.svh + g * kCols, J.alpha, bias, J.y + act * J.y_cs + g * kCols);
     if (threadIdx.x == 0) J.cnt[g] = 0u;
@@ -3435,6 +3890,103 @@ __global__ void __launch_bounds__(kThreads, MinB) mv_kernel_k12_v2(const KBatch 
 #endif
 
 #if !defined(MAYA_USE_HIP)
+using Exl3LaunchHook = void (*)(const void* kernel, dim3 grid, dim3 block, size_t smem, cudaStream_t s,
+                                int n, const unsigned short* sizes, void* const* vals);
+Exl3LaunchHook g_exl3_launch_hook = nullptr;
+
+// Per-device PDL eligibility for EXL3 decode kernels (cc >= 9.0, opt-out via EXL3_PDL=0 or DS4_PDL=0).
+inline bool exl3_pdl_on() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+    static const bool env_on = [] {
+        if (const char* e = std::getenv("EXL3_PDL"); e != nullptr && std::atoi(e) == 0) return false;
+        if (const char* e = std::getenv("DS4_PDL"); e != nullptr && std::atoi(e) == 0) return false;
+        return true;
+    }();
+    if (!env_on) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static std::atomic<int8_t> cached[64];
+    int8_t v = cached[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int maj = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 9;
+        v = ok ? 1 : -1;
+        cached[dev].store(v, std::memory_order_relaxed);
+    }
+    return v > 0;
+#else
+    return false;
+#endif
+}
+
+template <class... P, class... A>
+inline void exl3_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A&&... args) {
+    if (g_exl3_launch_hook != nullptr) {
+        std::tuple<P...> staged(std::forward<A>(args)...);
+        const unsigned short sz[sizeof...(P)] = {(unsigned short) sizeof(P)...};
+        void* vp[sizeof...(P)];
+        [&]<size_t... I>(std::index_sequence<I...>) {
+            ((vp[I] = &std::get<I>(staged)), ...);
+        }(std::index_sequence_for<P...>{});
+        const void* kp = nullptr;
+        std::memcpy(&kp, &kernel, sizeof kp);
+        g_exl3_launch_hook(kp, grid, block, smem, s, (int) sizeof...(P), sz, vp);
+    } else {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+        if (exl3_pdl_on()) {
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            attr.val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t cfg{};
+            cfg.gridDim = grid;
+            cfg.blockDim = block;
+            cfg.dynamicSmemBytes = smem;
+            cfg.stream = s;
+            cfg.attrs = &attr;
+            cfg.numAttrs = 1;
+            cudaLaunchKernelEx(&cfg, kernel, static_cast<P>(std::forward<A>(args))...);
+            return;
+        }
+#endif
+        kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);
+    }
+}
+
+// Launch hook-compatible without PDL (for host-spinning wait kernels like win_wait_kernel).
+template <class... P, class... A>
+inline void exl3_launch_nopdl(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A&&... args) {
+    if (g_exl3_launch_hook != nullptr) {
+        std::tuple<P...> staged(std::forward<A>(args)...);
+        const unsigned short sz[sizeof...(P)] = {(unsigned short) sizeof(P)...};
+        void* vp[sizeof...(P)];
+        [&]<size_t... I>(std::index_sequence<I...>) {
+            ((vp[I] = &std::get<I>(staged)), ...);
+        }(std::index_sequence_for<P...>{});
+        const void* kp = nullptr;
+        std::memcpy(&kp, &kernel, sizeof kp);
+        g_exl3_launch_hook(kp, grid, block, smem, s, (int) sizeof...(P), sz, vp);
+    } else {
+        kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);
+    }
+}
+
+static int cached_dev_major() {
+    static std::atomic<int> cache[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        return major;
+    }
+    int m = cache[dev].load(std::memory_order_acquire);
+    if (m == 0) {
+        cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev);
+        cache[dev].store(m > 0 ? m : -1, std::memory_order_release);
+    }
+    return m > 0 ? m : 0;
+}
+
 // mv_kernel_k12_v2 by default only on the cards it was measured on (sm_120 and newer); MAYA_EXL3_MV12_OPT=1 turns it
 // on for every sm_80+ card, MAYA_EXL3_MV12_OPT=0 off everywhere. (Other cards keep the generic mv_kernel<12, 2>.)
 static bool mv12_opt_on() {
@@ -3443,13 +3995,11 @@ static bool mv12_opt_on() {
         return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
     }();
     if (env >= 0) return env == 1;
-    int dev = 0, major = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    return major >= 12;
+    return cached_dev_major() >= 12;
 }
 #endif
 
+int sm_count();
 template <int K2, int cb> struct RunMv {
     static void run(const KBatch& b, int blocks, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
@@ -3466,19 +4016,31 @@ template <int K2, int cb> struct RunMv {
             if (mv12_opt_on() && mma_supported()) {
                 int max_nc = 1;
                 for (int q = 0; q < b.n; ++q) max_nc = std::max(max_nc, b.j[q].nc);
-                if (blocks >= 300 && max_nc <= 12) {
-                    if (max_nc > 8) mv_kernel_k12_v2<2, 16, 2, true, 5><<<blocks, kThreads, 0, s>>>(b);
-                    else            mv_kernel_k12_v2<2,  8, 2, true, 5><<<blocks, kThreads, 0, s>>>(b);
+                // On 36-SM cards (e.g. RTX 5060 Ti), 3 blocks/SM = 108/wave spills 112..180 blocks into a 2nd tail wave,
+                // whereas 5 blocks/SM = 180/wave runs them in a single wave. MAYA_EXL3_MV12_MINB5 overrides the cutoff.
+                static const int minb5_env = [] {
+                    const char* v = std::getenv("MAYA_EXL3_MV12_MINB5");
+                    return v == nullptr ? -1 : std::atoi(v);
+                }();
+                const int sms = sm_count();
+                const int w3 = (blocks + 3 * sms - 1) / (3 * sms);
+                const int w5 = (blocks + 5 * sms - 1) / (5 * sms);
+                const bool use_5b = (minb5_env >= 0) ? (minb5_env > 0 && blocks >= minb5_env) : (w5 < w3);
+                if (use_5b && max_nc <= 12) {
+                    if (max_nc > 8) exl3_launch(mv_kernel_k12_v2<2, 16, 2, true, 5>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    else            exl3_launch(mv_kernel_k12_v2<2,  8, 2, true, 5>, dim3(blocks), dim3(kThreads), 0, s, b);
                 } else {
-                    if (max_nc > 16)     mv_kernel_k12_v2<2, 32, 2, true, 3><<<blocks, kThreads, 0, s>>>(b);
-                    else if (max_nc > 8) mv_kernel_k12_v2<2, 16, 4, false, 3><<<blocks, kThreads, 0, s>>>(b);
-                    else                 mv_kernel_k12_v2<2,  8, 4, false, 3><<<blocks, kThreads, 0, s>>>(b);
+                    if (max_nc > 16)     exl3_launch(mv_kernel_k12_v2<2, 32, 2, true, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    else if (max_nc > 8) exl3_launch(mv_kernel_k12_v2<2, 16, 4, false, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
+                    else                 exl3_launch(mv_kernel_k12_v2<2,  8, 4, false, 3>, dim3(blocks), dim3(kThreads), 0, s, b);
                 }
                 return;
             }
         }
-#endif
+        exl3_launch(mv_kernel<K2, cb, false>, dim3(blocks), dim3(kThreads), 0, s, b);
+#else
         mv_kernel<K2, cb><<<blocks, kThreads, 0, s>>>(b);
+#endif
     }
 };
 // AMD: the experts' launches with their input split (xsplit) - its blocks' z and the kernel that adds them up
@@ -3517,7 +4079,17 @@ template <int K2, int cb> struct RunWin {
 #else
             const dim3 grid((unsigned) (a.n_ff / kCols), 2u, (unsigned) groups);
 #endif
+#if !defined(MAYA_USE_HIP)
+            if (a.gS > 1) {
+                const dim3 gsk((unsigned) (a.n_ff / kCols), (unsigned) (2 * a.gS), (unsigned) groups);
+                exl3_launch(win_gu_sk_kernel<K2, cb, decltype(tk)::value>, gsk, dim3(kThreads), 0, s, a);
+                exl3_launch(win_gu_red_swiglu_kernel, dim3((unsigned) (a.n_ff / kCols), (unsigned) groups), dim3(kCols), 0, s, a);
+            } else {
+                exl3_launch(win_gu_kernel<K2, cb, decltype(tk)::value>, grid, dim3(kThreads), 0, s, a);
+            }
+#else
             win_gu_kernel<K2, cb, decltype(tk)::value><<<grid, kThreads, 0, s>>>(a);
+#endif
         });
         EXL3_XS_RED(a.gS > 1, win_gu_red_kernel, dim3((unsigned) (a.n_ff / kCols), (unsigned) groups), a, s);
         EXL3_WIN_SWIGLU(a, groups, s);
@@ -3526,22 +4098,42 @@ template <int K2, int cb> struct RunWin {
 template <int K2, int cb> struct RunWinDown {
     static void run(const KWin& a, int groups, cudaStream_t s) {
         win_tok<K2, cb>(a.T, [&](auto tk) {
-            win_down_kernel<K2, cb, decltype(tk)::value>
-                <<<dim3((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS)), kThreads, 0, s>>>(a);
+            const dim3 grid((unsigned) (a.n_embd / kCols), (unsigned) groups, EXL3_XS((unsigned) a.dS));
+#if !defined(MAYA_USE_HIP)
+            exl3_launch(win_down_kernel<K2, cb, decltype(tk)::value>, grid, dim3(kThreads), 0, s, a);
+#else
+            win_down_kernel<K2, cb, decltype(tk)::value><<<grid, kThreads, 0, s>>>(a);
+#endif
         });
         EXL3_XS_RED(a.dS > 1, win_down_red_kernel, dim3((unsigned) (a.n_embd / kCols), (unsigned) groups), a, s);
     }
 };
 template <int K2, int cb> struct RunGU {
     static void run(const KMoe& a, cudaStream_t s) {
-        moe_gate_up_kernel<K2, cb><<<dim3((unsigned) (a.n_ff / kCols), (unsigned) a.k, 2u * EXL3_XS(a.gS)), kThreads, 0, s>>>(a);
+        const dim3 grid((unsigned) (a.n_ff / kCols), (unsigned) a.k, 2u * EXL3_XS(a.gS));
+#if !defined(MAYA_USE_HIP)
+        if (a.gS > 1) {
+            const dim3 gsk((unsigned) (a.n_ff / kCols), (unsigned) a.k, (unsigned) (2 * a.gS));
+            exl3_launch(moe_gate_up_sk_kernel<K2, cb>, gsk, dim3(kThreads), 0, s, a);
+            exl3_launch(moe_gu_red_swiglu_kernel, dim3((unsigned) (a.n_ff / kCols), (unsigned) a.k), dim3(kCols), 0, s, a);
+        } else {
+            exl3_launch(moe_gate_up_kernel<K2, cb>, grid, dim3(kThreads), 0, s, a);
+        }
+#else
+        moe_gate_up_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a);
+#endif
         EXL3_XS_RED(a.gS > 1, moe_gu_red_kernel, dim3((unsigned) (a.n_ff / kCols), (unsigned) a.k), a, s);
         EXL3_MOE_SWIGLU(a, s);
     }
 };
 template <int K2, int cb> struct RunDown {
     static void run(const KMoe& a, cudaStream_t s) {
-        moe_down_kernel<K2, cb><<<dim3((unsigned) (a.n_embd / kCols), (unsigned) a.k, EXL3_XS((unsigned) a.dS)), kThreads, 0, s>>>(a);
+        const dim3 grid((unsigned) (a.n_embd / kCols), (unsigned) a.k, EXL3_XS((unsigned) a.dS));
+#if !defined(MAYA_USE_HIP)
+        exl3_launch(moe_down_kernel<K2, cb>, grid, dim3(kThreads), 0, s, a);
+#else
+        moe_down_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a);
+#endif
         EXL3_XS_RED(a.dS > 1, moe_down_red_kernel, dim3((unsigned) (a.n_embd / kCols), (unsigned) a.k), a, s);
         EXL3_MOE_COMBINE(a, s);
     }
@@ -3554,11 +4146,55 @@ template <int K2, int cb> struct RunRows {
 };
 #if !defined(MAYA_USE_HIP)
 template <int K2, int cb> struct RunGemm {
-    static void run(const tc::GArgs& a, dim3 grid, cudaStream_t s) { tc::gemm_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a); }
+    static void run(const tc::GArgs& a, int max_rows, int cols, int n_exp, cudaStream_t s) {
+        static const int force_bm = [] {
+            const char* e = std::getenv("DS4_EXL3_BM");
+            return e != nullptr ? std::atoi(e) : 0;
+        }();
+        if constexpr (K2 <= 8) {
+            if (a.pre_rot_down) {
+                const int bm = force_bm == 16 ? 16 : (force_bm == 32 ? 32 : (force_bm == 64 ? 64 : (max_rows <= 16 ? 16 : 32)));
+                if (bm == 32) {
+                    const dim3 grid((unsigned) (cols / kCols), (unsigned) ((max_rows + 31) / 32), (unsigned) n_exp);
+                    tc::gemm_kernel<K2, cb, 32, true, true><<<grid, kThreads, 0, s>>>(a);
+                } else if (bm == 16) {
+                    const dim3 grid((unsigned) ((max_rows + 15) / 16), (unsigned) (cols / kCols), (unsigned) n_exp);
+                    tc::gemm_kernel<K2, cb, 16, true, false><<<grid, kThreads, 0, s>>>(a);
+                } else {
+                    const dim3 grid((unsigned) ((max_rows + 63) / 64), (unsigned) (cols / kCols), (unsigned) n_exp);
+                    tc::gemm_kernel<K2, cb, 64, true, false><<<grid, kThreads, 0, s>>>(a);
+                }
+                return;
+            }
+        }
+        const int bm = force_bm == 16 ? 16 : (force_bm == 32 ? 32 : (max_rows <= 16 ? 16 : 32));
+        const dim3 grid((unsigned) ((max_rows + bm - 1) / bm), (unsigned) (cols / kCols), (unsigned) n_exp);
+        if (bm == 16) tc::gemm_kernel<K2, cb, 16, false><<<grid, kThreads, 0, s>>>(a);
+        else tc::gemm_kernel<K2, cb, 32, false><<<grid, kThreads, 0, s>>>(a);
+    }
 };
 template <int K2, int cb> struct RunGateUp {
-    static void run(const tc::GArgs& a, dim3 grid, cudaStream_t s) {
-        tc::gate_up_kernel<K2, cb><<<grid, kThreads, 0, s>>>(a);
+    static void run(const tc::GArgs& a, int max_rows, int cols, int n_exp, cudaStream_t s) {
+        static const int force_bm = [] {
+            const char* e = std::getenv("DS4_EXL3_BM");
+            return e != nullptr ? std::atoi(e) : 0;
+        }();
+        if constexpr (K2 <= 8) {
+            const int bm = force_bm == 16 ? 16 : (force_bm == 32 ? 32 : (force_bm == 48 ? 48 : (max_rows <= 16 ? 16 : (max_rows > 64 ? 48 : 32))));
+            if (bm == 48) {
+                const dim3 grid((unsigned) (cols / kCols), (unsigned) ((max_rows + 47) / 48), (unsigned) n_exp);
+                tc::gate_up_kernel<K2, cb, 48, true><<<grid, kThreads, 0, s>>>(a);
+                return;
+            }
+            const dim3 grid((unsigned) ((max_rows + bm - 1) / bm), (unsigned) (cols / kCols), (unsigned) n_exp);
+            if (bm == 16) tc::gate_up_kernel<K2, cb, 16, false><<<grid, kThreads, 0, s>>>(a);
+            else tc::gate_up_kernel<K2, cb, 32, false><<<grid, kThreads, 0, s>>>(a);
+            return;
+        }
+        const int bm = force_bm == 16 ? 16 : (force_bm == 32 ? 32 : (max_rows <= 16 ? 16 : 32));
+        const dim3 grid((unsigned) ((max_rows + bm - 1) / bm), (unsigned) (cols / kCols), (unsigned) n_exp);
+        if (bm == 16) tc::gate_up_kernel<K2, cb, 16, false><<<grid, kThreads, 0, s>>>(a);
+        else tc::gate_up_kernel<K2, cb, 32, false><<<grid, kThreads, 0, s>>>(a);
     }
 };
 #endif
@@ -3640,8 +4276,18 @@ Scratch* scratch(cudaStream_t s) {
 }
 
 int sm_count() {
-    int dev = 0, sms = 0;
+    static std::atomic<int> cache[64];
+    int dev = 0;
     cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64) {
+        int sms = cache[dev].load(std::memory_order_acquire);
+        if (sms > 0) return sms;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        sms = std::max(1, sms);
+        cache[dev].store(sms, std::memory_order_release);
+        return sms;
+    }
+    int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     return std::max(1, sms);
 }
@@ -3713,6 +4359,22 @@ bool use_legacy() {
 // per device and bitrate
 template <int K2, int cb> struct OccMv {
     static void run(int& n) {
+#if !defined(MAYA_USE_HIP)
+        if constexpr (K2 == 12 && cb == 2) {
+            static const bool occ12 = [] {
+                const char* v = std::getenv("MAYA_EXL3_MV12_OCC");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (occ12 && mv12_opt_on() && mma_supported()) {
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, mv_kernel_k12_v2<2, 8, 4, false, 3>, kThreads,
+                                                                  0) != cudaSuccess) {
+                    cudaGetLastError();
+                    n = 3;
+                }
+                return;
+            }
+        }
+#endif
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, mv_kernel<K2, cb>, kThreads, 0) != cudaSuccess) {
             cudaGetLastError();
             n = 2;
@@ -4009,6 +4671,27 @@ static bool moe_args(const MoeArgs& a, KMoe& m, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
     return xsplit_set(a.k, a.n_embd, a.n_ff, sc->xp, m.xp, m.gS, m.gkr, m.dS, m.dkr);
 #else
+    m.xp = sc->part;
+    m.gS = 1;
+    m.gkr = a.n_embd;
+    if (a.mix.n == 0) {
+        static const int env_s = [] {
+            const char* v = std::getenv("MAYA_EXL3_GU_SPLIT");
+            return v == nullptr ? -1 : std::atoi(v);
+        }();
+        if (env_s != 0 && env_s != 1 && a.n_embd >= 2048 && (a.n_embd % kCols) == 0) {
+            const int sms = sm_count();
+            const int base_blocks = (a.n_ff / kCols) * a.k * 2;
+            int want = 1;
+            if (env_s > 1) want = env_s;
+            else if (base_blocks < 4 * sms) want = (base_blocks * 2 < 4 * sms && a.n_embd >= 4096) ? 4 : 2;
+            while (want > 1 && (size_t) 128 * 2 * (size_t) want * (size_t) a.n_ff > kPartFloats) want >>= 1;
+            if (want > 1) {
+                m.gkr = ((a.n_embd + want - 1) / want + kCols - 1) / kCols * kCols;
+                m.gS = (a.n_embd + m.gkr - 1) / m.gkr;
+            }
+        }
+    }
     return true;
 #endif
 }
@@ -4141,6 +4824,28 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     w.limit = a.limit;
 #if defined(MAYA_USE_HIP)
     if (!xsplit_set(a.T * 8, a.n_embd, a.n_ff, sc->xp, w.xp, w.gS, w.gkr, w.dS, w.dkr)) return false;
+#else
+    w.xp = sc->part;
+    w.gS = 1;
+    w.gkr = a.n_embd;
+    if (a.mix.n == 0) {
+        static const int env_s = [] {
+            const char* v = std::getenv("MAYA_EXL3_GU_SPLIT");
+            return v == nullptr ? -1 : std::atoi(v);
+        }();
+        if (env_s != 0 && env_s != 1 && a.n_embd >= 2048 && (a.n_embd % kCols) == 0) {
+            const int sms = sm_count();
+            const int base_blocks = (a.n_ff / kCols) * a.k * 2;
+            int want = 1;
+            if (env_s > 1) want = env_s;
+            else if (base_blocks < 4 * sms) want = (base_blocks * 2 < 4 * sms && a.n_embd >= 4096) ? 4 : 2;
+            while (want > 1 && (size_t) 128 * 2 * (size_t) want * (size_t) a.n_ff > kPartFloats) want >>= 1;
+            if (want > 1) {
+                w.gkr = ((a.n_embd + want - 1) / want + kCols - 1) / kCols * kCols;
+                w.gS = (a.n_embd + w.gkr - 1) / w.gkr;
+            }
+        }
+    }
 #endif
     if (a.do_experts) {
         if (a.mix.n > 0) {
@@ -4156,8 +4861,13 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
         }
     }
     if (a.do_combine) {
+#if !defined(MAYA_USE_HIP)
+        if (a.wait_ptr != nullptr) exl3_launch_nopdl(win_wait_kernel, dim3(1), dim3(32), 0, s, a.wait_ptr, a.wait_val);
+        exl3_launch(win_combine_kernel, dim3((unsigned) (a.n_embd / kCols), (unsigned) a.T), dim3(kCols), 0, s, w);
+#else
         if (a.wait_ptr != nullptr) win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);
         win_combine_kernel<<<dim3((unsigned) (a.n_embd / kCols), (unsigned) a.T), kCols, 0, s>>>(w);
+#endif
     }
     launch_check("win_experts");
     return true;
@@ -4329,10 +5039,7 @@ bool mma_supported() {
 #if defined(MAYA_USE_HIP)
     return false;
 #else
-    int dev = 0, major = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    return major >= 8;
+    return cached_dev_major() >= 8;
 #endif
 }
 
@@ -4405,8 +5112,9 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
     a.h = (__half*) h16;
     a.ldh = ldh;
     a.limit = sa.limit;
-    const dim3 grid((unsigned) ((sa.max_rows + tc::BM - 1) / tc::BM), (unsigned) (sa.n_ff / kCols), (unsigned) sa.n_exp);
-    if (!dispatch<RunGateUp>(sa.lay.k2[0], sa.lay.cb, a, grid, s))
+    a.suh[2] = sa.lay.suh[2];
+    a.pre_rot_down = (sa.pre_rot_down && sa.lay.k2[2] <= 8 && (sa.n_ff & 7) == 0 && (((uintptr_t) h16) & 15u) == 0u) ? 1 : 0;
+    if (!dispatch<RunGateUp>(sa.lay.k2[0], sa.lay.cb, a, sa.max_rows, sa.n_ff, sa.n_exp, s))
         std::fprintf(stderr, "exl3 set_gate_up: K %g cb %d\n", sa.lay.k2[0] / 2.0, sa.lay.cb);
     launch_check("set_gate_up");
 #else
@@ -4480,8 +5188,10 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
     a.ldx = ldh;
     a.y = y;
     a.ldy = ldy;
-    const dim3 grid((unsigned) ((sa.max_rows + tc::BM - 1) / tc::BM), (unsigned) (sa.n_embd / kCols), (unsigned) sa.n_exp);
-    if (!dispatch<RunGemm>(sa.lay.k2[2], sa.lay.cb, a, grid, s))
+    a.acc_tok = sa.acc_tok;
+    a.acc_w = sa.acc_w;
+    a.pre_rot_down = (sa.pre_rot_down && sa.lay.k2[2] <= 8 && (sa.n_ff & 7) == 0 && (((uintptr_t) h16) & 15u) == 0u) ? 1 : 0;
+    if (!dispatch<RunGemm>(sa.lay.k2[2], sa.lay.cb, a, sa.max_rows, sa.n_embd, sa.n_exp, s))
         std::fprintf(stderr, "exl3 set_down: K %g cb %d\n", sa.lay.k2[2] / 2.0, sa.lay.cb);
     launch_check("set_down");
 #else
@@ -4522,8 +5232,7 @@ void gemm_rows(const Mat& m, const uint16_t* x16, int ldx, int rows, float* y, i
     a.y = y;
     a.ldy = ldy;
     a.beta = beta;
-    const dim3 grid((unsigned) ((rows + tc::BM - 1) / tc::BM), (unsigned) (m.n / kCols), 1);
-    if (!supported(m) || !dispatch<RunGemm>(m.k2, m.cb, a, grid, s)) {
+    if (!supported(m) || !dispatch<RunGemm>(m.k2, m.cb, a, rows, m.n, 1, s)) {
         std::fprintf(stderr, "exl3 gemm_rows: unsupported matrix\n");
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -4606,5 +5315,12 @@ void reconstruct_inner(const Mat& m, uint16_t* dst, cudaStream_t s) {
     }
     launch_check("reconstruct_inner");
 }
+
+#if !defined(MAYA_USE_HIP)
+extern "C" void exl3_install_launch_hook(void (*h)(const void*, dim3, dim3, size_t, cudaStream_t, int,
+                                                   const unsigned short*, void* const*)) {
+    g_exl3_launch_hook = h;
+}
+#endif
 
 }  // namespace maya::kernels::exl3

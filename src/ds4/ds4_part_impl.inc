@@ -85,6 +85,7 @@ struct PartRows {
     const uint8_t* hand = nullptr;
     int T = 0, r0 = 0;   // the hand-off's rows: [r0, T) of the window / chunk
     int k = -1;
+    int front_ok = 0;    // (end frame k == -1: 1 = front completed ok, 0 = front failed/stopped)
 };
 const PartRows* part_cur = nullptr;
 const FeedPlan* part_plan_force = nullptr;
@@ -287,19 +288,12 @@ bool part_reply(std::vector<uint8_t>& out, std::string& err, int timeout_ms = -1
         part_lost(err);
         return false;
     }
-    part::Reader r(out);
-    const int32_t st = r.get<int32_t>();
-    if (st != 0) {
-        err = "pool: the part failed: " + r.str();
+    double busy_ms = 0;
+    if (!part::parse_reply_envelope(out, busy_ms, err)) {
         part_lost(err);
         return false;
     }
-    if (out.size() >= 12) {   // (the part's busy time, after the status: taken out here)
-        double b = 0;
-        std::memcpy(&b, out.data() + 4, 8);
-        part_remote_ms += b;
-        out.erase(out.begin() + 4, out.begin() + 12);
-    }
+    part_remote_ms += busy_ms;
     ++part_waits;
     return true;
 }
@@ -737,7 +731,16 @@ void part_tx_loop() {
         }
         const int sl = (int) j[1];
         if (!ptx.bad.load()) {
-            if (cudaEventSynchronize(ptx.ev[sl]) != cudaSuccess) {
+            const auto ev_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(part_timeout_ms * 6);
+            cudaError_t ev_err = cudaErrorNotReady;
+            for (;;) {
+                ev_err = cudaEventQuery(ptx.ev[sl]);
+                if (ev_err != cudaErrorNotReady) break;
+                if (any_run_abort_signal() || std::chrono::steady_clock::now() >= ev_deadline) break;
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            if (ev_err != cudaSuccess) {
+                if (ev_err != cudaErrorNotReady) (void) cudaGetLastError();
                 ptx.err = "pool: a chunk's rows could not be read back";
                 ptx.bad.store(true);
             } else {
@@ -815,25 +818,34 @@ bool part_chunk_out(Dev& d, int di, Chunk& c, const Run& run, int k, cudaStream_
     (void) d;
     return true;
 }
-// the front's run over (any way): the sender drained, the end said (took: the tokens the run took), the part's answer
-bool part_chunks_end(int took, bool ok_here, std::string& err) {
+// Drain the front's row-sender thread after workers complete, before local cleanup/snapshots finish.
+bool part_chunks_flush(std::string& err) {
     {
         std::lock_guard<std::mutex> lk(ptx.mu);
         ptx.done = true;
     }
     ptx.cv.notify_one();
-    if (ptx.th.joinable()) ptx.th.join();
-    part_net_ms += ptx.send_ms;
+    if (ptx.th.joinable()) {
+        ptx.th.join();
+        part_net_ms += ptx.send_ms;
+    }
     if (ptx.bad.load()) {
         err = ptx.err;
         part_lost(err);
         return false;
     }
+    return true;
+}
+// the front's run over (any way): the sender drained, the final status sent (took: the tokens taken, or -1 on failure),
+// and the part's reply verified against ok_here
+bool part_chunks_end(int took, bool ok_here, std::string& err) {
+    if (!part_chunks_flush(err)) return false;
     part::Writer w;
     w.put<int32_t>(-1);
-    w.put<int32_t>(took);
+    w.put<int32_t>(ok_here ? took : -1);
     w.put<int32_t>(ok_here ? 1 : 0);
     if (!part_send(part::kChunk, w)) {
+        part_failed = true;
         err = "pool: the link failed";
         return false;
     }
@@ -841,9 +853,8 @@ bool part_chunks_end(int took, bool ok_here, std::string& err) {
     if (!part_reply(rep, err, part_timeout_ms * 6)) return false;
     part::Reader r(rep);
     (void) r.get<int32_t>();
-    const int32_t their = r.get<int32_t>();   // 1: read, 0: stopped (as this side was)
-    if (ok_here && their != 1) {
-        err = "pool: the part did not finish the run";
+    const int32_t their = r.get<int32_t>();   // 1: committed, 0: rolled back / invalidated
+    if (!part::validate_pool_chunk_reply(ok_here, their, r.bad, err, r.at != r.n)) {
         part_lost(err);
         return false;
     }
@@ -868,11 +879,18 @@ bool part_chunk_in(int k, std::string& err) {
         err = kHalted;
         return false;
     }
+    if (prx_chunks.front()->k == -2) {   // (link closed: left in queue so session loop invalidates before exiting)
+        err = "pool: the link closed";
+        return false;
+    }
+    if (prx_chunks.front()->k == -3) {   // (malformed frame: preserved in queue as a terminal error for session loop)
+        err = "pool: malformed chunk or end frame from the front";
+        return false;
+    }
     std::unique_ptr<PartRows> f = std::move(prx_chunks.front());
     prx_chunks.pop_front();
     if (f->k != k) {
-        err = f->k == -2 ? "pool: the link closed" : "pool: chunk " + std::to_string(f->k) + " where " +
-                                                         std::to_string(k) + " was due";
+        err = "pool: chunk " + std::to_string(f->k) + " where " + std::to_string(k) + " was due";
         return false;
     }
     prx_recycle(prx_hold[k % 2]);
@@ -932,10 +950,14 @@ void part_reader_loop() {
             f->buf = std::move(b);
             part::Reader r(f->buf);
             f->k = r.get<int32_t>();
-            if (f->k >= 0) {
+            if (r.bad) {
+                f->k = -3;
+            } else if (f->k >= 0) {
                 if (!part_rows_parse(r, *f)) f->k = -3;
-            } else {   // (the run's end: the front's tokens taken, its own run done)
-                f->T = r.get<int32_t>();
+            } else if (f->k == -1) {   // (the run's end: the front's tokens taken and completion status)
+                if (!part::parse_chunk_end_frame(r, f->T, f->front_ok)) f->k = -3;
+            } else {
+                f->k = -3;
             }
             prx_chunks.push_back(std::move(f));
         } else {
@@ -1018,6 +1040,23 @@ std::string part_session() {
         std::string err;
         part::Writer w;
         bool reply = false, ok = true;
+        bool chunks_rollback_armed = false;
+        int64_t chunks_pos_before = pos;
+        auto invalidate_chunks_state = [&](int64_t p_before) {
+            if (pos > p_before) pos = p_before;
+            if (toks.size() > (size_t) p_before) toks.resize((size_t) p_before);
+            if (ctoks.size() > (size_t) p_before) ctoks.resize((size_t) p_before);
+            for (Check& o2 : ck)
+                if (o2.pos > p_before) o2.pos = -1;
+            mk.erase(std::remove_if(mk.begin(), mk.end(), [p_before](const Check& x) { return x.pos > p_before; }),
+                     mk.end());
+            n_logits = 0;
+            logits_all = false;
+            chunk_logits.clear();
+            fed_n = 0;
+            slot_held = false;
+            state_dirty = true;
+        };
         switch (op) {
         case part::kHello: {
             reply = true;
@@ -1158,6 +1197,8 @@ std::string part_session() {
                 inner.push_back({a, r.get<uint8_t>() != 0});
             }
             const int64_t p0 = r.get<int64_t>();
+            const int64_t pos_before = pos;
+            chunks_pos_before = pos_before;
             const uint8_t* tq = r.bytes((size_t) std::max(0, n) * 4);
             bool run_ok = false;
             if (r.bad || tq == nullptr) ok = false, err = "a bad run of chunks";
@@ -1187,11 +1228,13 @@ std::string part_session() {
             prx_wait_ms = prx_copy_ms = 0;
             // the front's end of the run: wait for it (its chunks this run did not take dropped)
             int took = -1, front_ok = 0;
+            part::PoolChunkEndEvent end_ev = part::PoolChunkEndEvent::kTimeout;
             for (;;) {
                 std::unique_lock<std::mutex> lk(prx_mu);
                 const bool got = prx_cv.wait_for(lk, std::chrono::milliseconds(part_timeout_ms * 6),
                                                  [this] { return !prx_chunks.empty(); });
                 if (!got) {
+                    end_ev = part::PoolChunkEndEvent::kTimeout;
                     if (ok) ok = false, err = "pool: no end of the run from the front";
                     break;
                 }
@@ -1199,21 +1242,38 @@ std::string part_session() {
                 prx_chunks.pop_front();
                 if (f->k == -1) {
                     took = f->T;
-                    front_ok = 1;
+                    front_ok = f->front_ok;
+                    end_ev = part::PoolChunkEndEvent::kValidEnd;
                     break;
                 }
-                if (f->k == -2) return "the link closed";
+                if (f->k == -2) {
+                    end_ev = part::PoolChunkEndEvent::kDisconnect;
+                    break;
+                }
+                if (f->k == -3) {
+                    end_ev = part::PoolChunkEndEvent::kMalformed;
+                    if (ok) ok = false, err = "pool: malformed chunk or end frame from the front";
+                    break;
+                }
             }
-            (void) took;
-            (void) front_ok;
+            if (end_ev != part::PoolChunkEndEvent::kDisconnect && !pc->ok())
+                end_ev = part::PoolChunkEndEvent::kDisconnect;
+            const part::PoolChunkEndDecision dec =
+                part::decide_pool_chunk_end(end_ev, took, front_ok, n, run_ok, ok && fail.empty());
+            if (dec.invalidate) {
+                invalidate_chunks_state(pos_before);
+                run_ok = false;
+            } else {
+                chunks_rollback_armed = true;
+            }
             {
                 std::lock_guard<std::mutex> lk(prx_mu);
                 prx_recycle(prx_hold[0]);
                 prx_recycle(prx_hold[1]);
             }
-            if (!pc->ok()) return "the link closed";
-            if (ok && fail.empty()) {
-                w.put<int32_t>(run_ok ? 1 : 0);
+            if (dec.disconnect) return "the link closed";
+            if (!dec.session_error) {
+                w.put<int32_t>(dec.reply_value);
             }
             reply = true;
             break;
@@ -1285,9 +1345,14 @@ std::string part_session() {
             std::fprintf(stderr, "ds4 pool: %s\n", fail.c_str());
             std::fflush(stderr);
         }
-        if (reply && !pc->ok()) return "the link closed";
-        if (reply && !part_reply_send(fail.empty() ? 0 : 1, fail, fail.empty() ? &w : nullptr))
+        if (reply && !pc->ok()) {
+            if (chunks_rollback_armed) invalidate_chunks_state(chunks_pos_before);
+            return "the link closed";
+        }
+        if (reply && !part_reply_send(fail.empty() ? 0 : 1, fail, fail.empty() ? &w : nullptr)) {
+            if (chunks_rollback_armed) invalidate_chunks_state(chunks_pos_before);
             return "the link closed while answering";
+        }
         if (reply) pp_mark(9);
         pp_redirect = -1;
     }

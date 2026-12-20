@@ -245,6 +245,36 @@ void test_model_backends(const std::string & model_path) {
         }
     }
 
+    // Case A2: 0 SSD experts with MAYA_NC_DIRECT_IO=0 (mmap + drop_clean_pages fallback) matches CPU logits
+    {
+        auto m_nodio = nc::model::load(model_path);
+        set_env_var("MAYA_NC_KEEP_MMAP", nullptr);
+        set_env_var("MAYA_NC_DIRECT_IO", "0");
+        nc::cuda_backend_options gopt;
+        gopt.devices   = {0};
+        gopt.n_ctx     = 64;
+        gopt.n_seq_max = 1;
+        gopt.kv        = "f32";
+        auto gpu_be = nc::make_cuda_backend(*m_nodio, gopt);
+        const auto bi = gpu_be->info();
+        const bool is_uma_direct = bi.description.find("UMA direct-read") != std::string::npos;
+        const bool zero_ssd = (bi.experts_vram + bi.experts_ram >= bi.experts_total);
+        if (zero_ssd && !is_uma_direct) {
+            check(!gpu_be->needs_file_mappings(), "gpu 0-SSD (MAYA_NC_DIRECT_IO=0) reports needs_file_mappings == false");
+            m_nodio->release_file_mappings();
+            check(!m_nodio->has_file_mappings(), "model mappings released when 0 SSD experts (MAYA_NC_DIRECT_IO=0)");
+            std::vector<float> gpu_logits;
+            run_gpu_once(*gpu_be, gpu_logits);
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < std::min(cpu_logits.size(), gpu_logits.size()); ++i) {
+                max_diff = std::max(max_diff, std::fabs(cpu_logits[i] - gpu_logits[i]));
+            }
+            check(max_diff < 5e-2f, "gpu 0-SSD (MAYA_NC_DIRECT_IO=0) unmapped logits match cpu ref",
+                  "max_diff=" + std::to_string(max_diff));
+        }
+        set_env_var("MAYA_NC_DIRECT_IO", nullptr);
+    }
+
     // Case B: MAYA_NC_KEEP_MMAP=1 opt-out keeps mappings open
     {
         auto m2 = nc::model::load(model_path);

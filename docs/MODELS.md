@@ -92,13 +92,10 @@ results. See [the prompt format notes](deepseek-prompt-format.md) for API detail
 | **[DeepSeek V4.1 · Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF)** (`deepseek-maya-s`), Project Maya's own quant (default): the experts in 2-3 bits, 92.6% the same next token as the original | 340 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | **[DeepSeek V4.1 · Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF)** (`deepseek-maya-xs`): the experts in ~1.6 bits, with its own 2-bit drafter - the whole model in a 128 GB PC's memory (the Engram tables stay on the SSD) | 277 GB, with the Engram tables (Q6_K) | the same |
 | turboderp's [EXL3 2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw) + the same Engram tables (`--ds4-quant exl3-2.25`: the smallest EXL3, ~160 GB of VRAM + RAM; its vision tower is DeepSeek's own, shared with the GGUFs) | 362 GB | the same |
-| LibertAIDAI's [EXL3 2.9 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) + DeepSeek's Engram tables | 414 GB | NVIDIA from Volta (V100) on; pictures from RTX 30 / A100 on; and AMD |
-| LibertAIDAI's [EXL3 3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) + the same Engram tables (`--ds4-quant exl3-3.5`: closer to the original, ~280 GB of VRAM + RAM) | 461 GB | the same |
 
-Third-party 1017 GGUFs (unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G / Mix-256G) are no longer listed
+Third-party 1017 GGUFs (unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G / Mix-256G) and LibertAIDAI's 1017 EXL3 quants (`exl3` / `exl3-3.5`) are no longer listed
 in the setup picker or the Models page; they still work when added by name (`--ds4-quant`) or by hand, and existing
-installs keep working. For a new install, use DeepSeek-V4.1-Flash-1214 below (Maya's own files, with the
-refusal-direction switch).
+installs keep working. For a new install, use DeepSeek-V4.1-Flash-1214 below (Maya's own files, unsloth's GGUFs, or LibertAIDAI's 1214 EXL3 quants).
 
 ### DeepSeek-V4.1-Flash-1214
 
@@ -127,6 +124,8 @@ DeepSeek's own (temperature 1.0, top-p 1.0); a request that names its own values
 | **[DeepSeek V4.1 1214 · Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-m`): experts in ~2.5 bits (IQ3_XXS / IQ2_XXS), dense weights Q8_0; about 177 GB of VRAM + RAM | 338 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | unsloth's UD-Q4_K_XL (`deepseek-1214-ud-q4_k_xl`): about 298 GB of VRAM + RAM | 459 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | unsloth's UD-Q8_K_XL (`deepseek-1214-ud-q8_k_xl`) - DeepSeek's own formats: about 306 GB of VRAM + RAM | 467 GB, with Maya's n-gram tables | the same |
+| LibertAIDAI's [EXL3 2.9 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw) + DeepSeek's 1214 Engram tables (`deepseek-1214-exl3-2.9bpw` / `--ds4-quant 1214-exl3`: ~230 GB of VRAM + RAM; built-in DSpark drafter and BF16 vision tower) | 414 GB | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
+| LibertAIDAI's [EXL3 3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw) + the same 1214 Engram tables (`deepseek-1214-exl3-3.5bpw` / `--ds4-quant 1214-exl3-3.5`: closer to the original, ~280 GB of VRAM + RAM) | 461 GB | the same |
 
 unsloth's `BF16/` and `Q8_0/` folders are not listed: their model files are the same bytes as UD-Q8_K_XL's and only
 their n-gram table differs, and the setup reads Maya's tables for every variant. A folder set up by hand with its own

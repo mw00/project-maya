@@ -20,8 +20,8 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 800 rows of its setting tables name a setting (ds4 250, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 55); 1 more names none and is not an item (`Models page: Refusal ablation`). 691 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (691).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 171, serve/server.py 20, serve/models.py 60.
+- docs/SETTINGS.md: 823 rows of its setting tables name a setting (ds4 272, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 714 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (714).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 175, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 
@@ -50,7 +50,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `encode-image` | A picture encoded alone, for its check (--encode-image, --dump-image, --size, ling --vision-dump-emb), and pictures given to a run on the command line (--images) | ds4, mm3, hy4, ling | partial: a picture is encoded and its tensors dumped through the tower's own API (q4_vision.h vision_tower and vision_dump_fn; tests/qwen4moe/test_vision.cpp) and mmi1 picture files are read (vision_read_mmi1); the command-line switches --encode-image, --dump-image, --size and --images are 4.9 | `file:src/qwen4moe/q4_vision.h`, `file:tests/qwen4moe/test_vision.cpp` | `tests/qwen4moe/test_vision.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `end-ids` | The end ids: --eos replaces the set, INFO eos lists it, the answer ends at one | maya, ds4, mm3, hy4, ik2 | done | `--eos`, `key:eos` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
 | `engine-name-info` | INFO model=: the model's name sent by the engine | mm3, hy4, ik2, ling | n/a: an INFO model= replaces the server's own model name (PROTOCOL.md section 2); maya-qwen4moe does not send the server's names | - | - | - | - | - | - | - |
-| `exl3-internals` | The EXL3 quants' kernel switches (GLM, DeepSeek and MiniMax EXL3 packs) | - | n/a: the EXL3 format's own kernels; maya-qwen4moe reads the GGUF quants (4.1) | - | - | - | - | - | - | - |
+| `exl3-internals` | The EXL3 quants' kernel switches (GLM, DeepSeek and MiniMax EXL3 packs) | ds4 | n/a: the EXL3 format's own kernels; maya-qwen4moe reads the GGUF quants (4.1) | - | - | - | - | - | - | - |
 | `expert-hot-cache` | The hot cache: experts promoted into VRAM as routing shows them hot, swaps between tiers (--adapt-every, --adapt-swaps, mm3 --no-promote / --promote-lag, ling --no-promo) | maya, ds4, mm3, hy4, ik2, ling | planned: GPU backend (G12), 3A (a hot cache) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `expert-in-place` | Experts read in place from the mmap'd GGUF (--mmap-experts on\|off\|auto, maya's --experts-from-gguf, --resident-cpu-experts) | maya, ds4 | partial: every weight, the experts included, is read in place from the GGUF's mapping on the CPU path (src/qwen4moe/q4_gguf.h mapped_file; tests/qwen4moe/test_gguf.cpp, test_files.cpp); --mmap-experts on\|off\|auto and the choice of what stays resident belong to the expert tiers: GPU backend (G12), 3A | `file:src/qwen4moe/q4_gguf.h` | `tests/qwen4moe/test_gguf.cpp`, `tests/qwen4moe/test_files.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `expert-parallel` | Expert-parallel prefill (ling --ep / --no-ep) | ik2, ling | planned: GPU backend (G12), 3A (Multi-GPU: expert-parallel prefill --ep, as maya-ling) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
@@ -250,7 +250,7 @@ How long a draft runs: a confidence floor, a cumulative cut, more drafts after a
 
 - Flags: `--draft` (hy4), `--draft-cum` (ling), `--draft-floor` (hy4, ling), `--draft-more` (hy4), `--draft-streak` (hy4), `--draft-sure` (hy4), `--draft-trial` (hy4), `--spec` (maya), `--spec-k` (ling), `--spec-min-p` (maya)
 - INFO / STAT keys: `spec_min_p` (maya)
-- docs/SETTINGS.md: 11 rows: `--draft`, `--draft-floor`, `--draft-more`, `--draft-streak`, `--draft-sure`, `--spec`, `--spec`, `--spec-min-p`, `IK2_DRAFT_ADAPT, IK2_DRAFT_PROBE, IK2_DRAFT_PROBE_W, IK2_DRAFT_DECAY, IK2_DRAFT_POS_DECAY, IK2_DRAFT_POLICY`, `IK2_DRAFT_CONF, IK2_DRAFT_REST`, `IK2_DRAFT_WIDTH`
+- docs/SETTINGS.md: 12 rows: `--draft`, `--draft-floor`, `--draft-more`, `--draft-streak`, `--draft-sure`, `--spec`, `--spec`, `--spec-min-p`, `IK2_DRAFT_ADAPT, IK2_DRAFT_PROBE, IK2_DRAFT_PROBE_W, IK2_DRAFT_DECAY, IK2_DRAFT_POS_DECAY, IK2_DRAFT_POLICY`, `IK2_DRAFT_CONF, IK2_DRAFT_REST`, `IK2_DRAFT_WIDTH`, `MAYA_NC_DRAFT_PROG_CONF`
 
 ### draft-stats
 
@@ -270,7 +270,7 @@ Drafting chosen at the start: --drafting auto\|on\|off (measured on the model's 
 
 maya-ds4's own switches: kernels, launches, streams, tensor-parallel internals, loading, traces
 
-- docs/SETTINGS.md: 125 rows: `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_FAST_IQ1S, DS4_FAST_IQ1M, DS4_FAST_IQ2XXS`, `DS4_FLOW_COPY_DMA`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IO_IOCP`, `DS4_IO_QD`, `DS4_IO_QD_PRE`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_LEAD_CHUNK`, `DS4_MX_FAST_FMA`, `DS4_MX_FMA_UNGUARDED`, `DS4_MX_FMA_VERIFY`, `DS4_MX_SSSE3`, `DS4_PEER_AR_PROBE_MS`, `DS4_PIN_HEADROOM_GB`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TURN_TRACE`, `DS4_XFER_TIMEOUT_S`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_BATCH_MARKED_TAIL`, `MAYA_DS4_BF16_ROWS`, `MAYA_DS4_BF16_TC`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_FLY_MIN_P`, `MAYA_DS4_FLY_STATS`, `MAYA_DS4_FLY_TOPK`, `MAYA_DS4_FLY_WINDOW`, `MAYA_DS4_GRAPHS`, `MAYA_DS4_GRAPHS_DEBUG`, `MAYA_DS4_GRAPHS_FUSE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HIP_PEER_AR_DECODE`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LAST_WINDOW`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_READAHEAD_PICKED`, `MAYA_DS4_REUSE_CHECK`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_ROUTE_PRIOR, DS4_ROUTE_PRIOR`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_ERROR`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
+- docs/SETTINGS.md: 145 rows: `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_HOST_PIN`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_ATTN_SM120A`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_EG_Q8`, `DS4_EG_TP`, `DS4_FAST_IQ1S, DS4_FAST_IQ1M, DS4_FAST_IQ2XXS`, `DS4_FLOW_COPY_DMA`, `DS4_FUSED_MOE_ACC`, `DS4_GATE_BLAS`, `DS4_HC_BF16`, `DS4_HC_INV_REUSE`, `DS4_INDEX_SM120A`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IO_IOCP`, `DS4_IO_QD`, `DS4_IO_QD_PRE`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_LEAD_CHUNK`, `DS4_MOE_SLAB_AR`, `DS4_MOE_T1_OL`, `DS4_MTP_GRAPH`, `DS4_MX_FAST_FMA`, `DS4_MX_FMA_UNGUARDED`, `DS4_MX_FMA_VERIFY`, `DS4_MX_SSSE3`, `DS4_PEER_AR_PROBE_MS`, `DS4_PIN_HEADROOM_GB`, `DS4_PREFILL_CPU_EXPERTS`, `DS4_PREROT_DOWN`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_SFX_EXT`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_ROT_BAL`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TREE_SPEC`, `DS4_TURN_TRACE`, `DS4_UNPACK_SM120A`, `DS4_XFER_TIMEOUT_S`, `DS4_YOCO_CACHE`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_BATCH_MARKED_TAIL`, `MAYA_DS4_BF16_ROWS`, `MAYA_DS4_BF16_TC`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_FLY_MIN_P`, `MAYA_DS4_FLY_STATS`, `MAYA_DS4_FLY_TOPK`, `MAYA_DS4_FLY_WINDOW`, `MAYA_DS4_GRAPHS`, `MAYA_DS4_GRAPHS_DEBUG`, `MAYA_DS4_GRAPHS_FUSE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HIP_PEER_AR_DECODE`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LAST_WINDOW`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MTP_QUANT, DS4_MTP_QUANT`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_READAHEAD_PICKED`, `MAYA_DS4_REUSE_CHECK`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_ROUTE_PRIOR, DS4_ROUTE_PRIOR`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_ERROR`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
 
 ### dump-logits
 
@@ -303,7 +303,7 @@ INFO model=: the model's name sent by the engine
 
 The EXL3 quants' kernel switches (GLM, DeepSeek and MiniMax EXL3 packs)
 
-- docs/SETTINGS.md: 12 rows: `EXL3_WMMA`, `EXL3_WMMA_GFX12`, `EXL3_WMMA_GFX950`, `EXL3_WMMA_ROWS`, `EXL3_WMMA_SHAPE`, `MAYA_EXL3_GU_SPLIT`, `MAYA_EXL3_HIP_SCALAR_DOWN_MIN_ROWS`, `MAYA_EXL3_HIP_SCALAR_GU_MIN_ROWS`, `MAYA_EXL3_HIP_SCALAR_ROWS`, `MAYA_EXL3_MV12_OPT`, `MAYA_EXL3_WIN_TOK`, `MAYA_EXL3_WMMA`
+- docs/SETTINGS.md: 14 rows: `EXL3_WMMA`, `EXL3_WMMA_GFX12`, `EXL3_WMMA_GFX950`, `EXL3_WMMA_ROWS`, `EXL3_WMMA_SHAPE`, `MAYA_EXL3_GU_SPLIT`, `MAYA_EXL3_HIP_SCALAR_DOWN_MIN_ROWS`, `MAYA_EXL3_HIP_SCALAR_GU_MIN_ROWS`, `MAYA_EXL3_HIP_SCALAR_ROWS`, `MAYA_EXL3_MV12_MINB5`, `MAYA_EXL3_MV12_OCC`, `MAYA_EXL3_MV12_OPT`, `MAYA_EXL3_WIN_TOK`, `MAYA_EXL3_WMMA`
 
 ### expert-hot-cache
 
@@ -598,7 +598,7 @@ Mixed AMD + NVIDIA GPUs (Linux): the HIP build with a CUDA twin, the plan of lay
 
 - Flags: `--mixed-plan` (ds4)
 - docs/SETTINGS.md: 2 rows: `"mixed_gpus", --mixed-gpus`, `"mixed_helper_experts", "mixed_helper_cpus"`
-- Branches: 11 in `maya.py:link_calibration`, `maya.py:mixed_family`, `maya.py:mixed_why_not`, `maya.py:needs_link_calibration`, `maya.py:refresh_mixed_builds`, `maya.py:set_mixed_gpus`, `serve/server.py:ds4_one_gpu_switch_note`
+- Branches: 15 in `maya.py:link_calibration`, `maya.py:mixed_family`, `maya.py:mixed_why_not`, `maya.py:needs_link_calibration`, `maya.py:refresh_mixed_builds`, `maya.py:set_mixed_gpus`, `serve/server.py:ds4_one_gpu_switch_note`
 
 ### mm3-ab
 
@@ -1735,10 +1735,10 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `MAYA_DS4_PROMPT_SKIP` | ds4 | fast-prefill-config |
 | `"fast_prefill", --fast-prefill` | ds4 | fast-prefill-config |
-| `DS4_LEAD_CHUNK` | ds4 | ds4-internals |
 | `"mixed_gpus", --mixed-gpus` | ds4 | mixed-vendors |
 | `"mixed_helper_experts", "mixed_helper_cpus"` | ds4 | mixed-vendors |
 | `MAYA_DS4_YOCO_TP` | ds4 | fast-prefill-config |
+| `DS4_LEAD_CHUNK` | ds4 | ds4-internals |
 | `MAYA_DS4_DSPARK_CUM` | ds4 | other-drafters |
 | `MAYA_DS4_FLY_WINDOW` | ds4 | ds4-internals |
 | `MAYA_DS4_FLY_TOPK` | ds4 | ds4-internals |
@@ -1993,6 +1993,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_DRAFT_DEV` | ds4 | other-drafters |
 | `MAYA_DS4_DRAFT_VRAM` | ds4 | other-drafters |
 | `MAYA_DS4_MARKOV_Q8` | ds4 | other-drafters |
+| `MAYA_DS4_MTP_QUANT, DS4_MTP_QUANT` | ds4 | ds4-internals |
 | `MAYA_DS4_DRAFT_GPU` | ds4 | other-drafters |
 
 #### RDNA4 EXL3 matrix prefill
@@ -2214,6 +2215,27 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `DS4_INDEX_TC` | ds4 | ds4-internals |
 | `DS4_INDEX_TC_GFX12` | ds4 | ds4-internals |
+| `DS4_INDEX_SM120A` | ds4 | ds4-internals |
+| `DS4_UNPACK_SM120A` | ds4 | ds4-internals |
+| `DS4_ATTN_SM120A` | ds4 | ds4-internals |
+| `DS4_FUSED_MOE_ACC` | ds4 | ds4-internals |
+| `DS4_PREROT_DOWN` | ds4 | ds4-internals |
+| `DS4_MOE_SLAB_AR` | ds4 | ds4-internals |
+| `DS4_EG_Q8` | ds4 | ds4-internals |
+| `DS4_HC_BF16` | ds4 | ds4-internals |
+| `DS4_HC_INV_REUSE` | ds4 | ds4-internals |
+| `DS4_EG_TP` | ds4 | ds4-internals |
+| `DS4_GATE_BLAS` | ds4 | ds4-internals |
+| `DS4_PREFILL_CPU_EXPERTS` | ds4 | ds4-internals |
+| `DS4_AR_HOST_PIN` | ds4 | ds4-internals |
+| `DS4_YOCO_CACHE` | ds4 | ds4-internals |
+| `DS4_TREE_SPEC` | ds4 | ds4-internals |
+| `DS4_SFX_EXT` | ds4 | ds4-internals |
+| `DS4_MTP_GRAPH` | ds4 | ds4-internals |
+| `DS4_MOE_T1_OL` | ds4 | ds4-internals |
+| `DS4_TP_ROT_BAL` | ds4 | ds4-internals |
+| `MAYA_EXL3_MV12_MINB5` | ds4 | exl3-internals |
+| `MAYA_EXL3_MV12_OCC` | ds4 | exl3-internals |
 | `DS4_ROUTER_ROWS` | ds4 | ds4-internals |
 
 #### Qwen-3.8-Flash-Next (CYBER-FROST)
@@ -2509,6 +2531,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | Setting | Engine | Row |
 | --- | --- | --- |
 | `--repeatable, MAYA_NC_REPEATABLE` | shared | repeatable |
+| `MAYA_NC_DRAFT_PROG_CONF` | shared | draft-length |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 
@@ -2573,8 +2596,9 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `check_parallel` | `family == "nemochonk" [family]` | - | parallel |
 | `maya.py` | `choose_model` | `getattr(a, "model_dir", None) and exl3_folder_family(a.model_dir) == "glm" [family]` | maya | launcher-setup |
 | `maya.py` | `compile_engine_qwen4moe_cpu` | `t != target and t in ("maya-qwen4moe", "maya-nemochonk") and was.get("backend") == "cpu" and was.get("src") == src and exe_for_target(t).exists() [program]` | qwen4moe | launcher-other-families |
-| `maya.py` | `refresh_mixed_builds` | `WIN or cfg.get("backend") != "hip" or cfg.get("mixed_gpus") is False or mixed_family(cfg) is None or \ not (ROOT / "build-cuda" / "MAYA-BUILD.json").exists() or cfg.get("mixed_exe") [family]` | - | mixed-vendors |
-| `maya.py` | `refresh_mixed_builds` | `{"deepseek": "maya-ds4", "qwen4moe": "maya-qwen4moe"}.get(mixed_family(cfg), "maya") [lookup]` | ds4, maya, qwen4moe | mixed-vendors |
+| `maya.py` | `refresh_mixed_builds` | `WIN or mixed_gpus_is_off(cfg.get("mixed_gpus")) or fam is None or cfg.get("mixed_exe") [family]` | - | mixed-vendors |
+| `maya.py` | `refresh_mixed_builds` | `fam != "nemochonk" [family]` | - | mixed-vendors |
+| `maya.py` | `refresh_mixed_builds` | `{"deepseek": "maya-ds4", "qwen4moe": "maya-qwen4moe", "nemochonk": "maya-nemochonk"}.get(fam, "maya") [lookup]` | ds4, maya, qwen4moe | mixed-vendors |
 | `maya.py` | `set_drafting` | `fam == "qwen4moe" [family]` | qwen4moe | drafting-mode |
 | `maya.py` | `set_drafting` | `fam == "ling" [family]` | ling | drafting-mode |
 | `maya.py` | `set_drafting` | `fam == "ik2" [family]` | ik2 | drafting-mode |
@@ -2608,13 +2632,16 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `speed_calibration` | `config_family(cfg) in ("deepseek", "minimax") [family]` | ds4, mm3 | calibration |
 | `maya.py` | `hy4_both_drafters` | `config_family(cfg) == "hy4" [family]` | hy4 | drafting-mode |
 | `maya.py` | `glm_draft_length_candidate` | `config_family(cfg) != "glm" or cfg.get("backend") != "cuda" or parallel_of(cfg) > 1 [family]` | maya | launcher-other-families |
-| `maya.py` | `mixed_family` | `fam in ("deepseek", "qwen4moe") [family]` | ds4, qwen4moe | mixed-vendors |
+| `maya.py` | `mixed_family` | `fam in ("deepseek", "qwen4moe", "nemochonk") [family]` | ds4, qwen4moe | mixed-vendors |
 | `maya.py` | `mixed_why_not` | `fam == "glm" [family]` | maya | mixed-vendors |
-| `maya.py` | `mixed_why_not` | `fam in ("deepseek", "qwen4moe") [family]` | ds4, qwen4moe | mixed-vendors |
-| `maya.py` | `set_mixed_gpus` | `mixed_family(cfg) == "qwen4moe" [family]` | qwen4moe | mixed-vendors |
-| `maya.py` | `set_mixed_gpus` | `mixed_family(cfg) == "glm" [family]` | maya | mixed-vendors |
-| `maya.py` | `needs_link_calibration` | `not G53_BOTH_AUTO and mixed_family(cfg) == "glm" and G53.config_is_glm_dsa(cfg) [family]` | maya | mixed-vendors |
-| `maya.py` | `needs_link_calibration` | `mixed_family(cfg) is not None [family]` | - | mixed-vendors |
+| `maya.py` | `mixed_why_not` | `fam in ("deepseek", "qwen4moe", "nemochonk") [family]` | ds4, qwen4moe | mixed-vendors |
+| `maya.py` | `set_mixed_gpus` | `fam == "qwen4moe" [family]` | qwen4moe | mixed-vendors |
+| `maya.py` | `set_mixed_gpus` | `fam == "glm" [family]` | maya | mixed-vendors |
+| `maya.py` | `set_mixed_gpus` | `fam == "nemochonk" [family]` | - | mixed-vendors |
+| `maya.py` | `needs_link_calibration` | `fam == "nemochonk" [family]` | - | mixed-vendors |
+| `maya.py` | `needs_link_calibration` | `not G53_BOTH_AUTO and fam == "glm" and G53.config_is_glm_dsa(cfg) [family]` | maya | mixed-vendors |
+| `maya.py` | `needs_link_calibration` | `fam is not None [family]` | - | mixed-vendors |
+| `maya.py` | `link_calibration` | `mixed_family(cfg) == "nemochonk" [family]` | - | mixed-vendors |
 | `maya.py` | `link_calibration` | `mixed_family(cfg) == "glm" [family]` | maya | mixed-vendors |
 | `maya.py` | `needs_prefill_calibration` | `config_family(cfg) == "minimax" [family]` | mm3 | calibration |
 | `maya.py` | `speed_calibration_ds4` | `config_family(cfg) == "minimax" and parallel_of(cfg) > 1 [family]` | mm3 | calibration |

@@ -3560,6 +3560,65 @@ class EngineEndTests(unittest.TestCase):
                                                     "the engine so the server starts it again (issue #29, #539)\n"))
         self.assertIn("running out of RAM", self.note("ds4: something else\n", returncode=-9))
 
+    def test_gpu_vram_oom_is_not_mislabeled_as_system_ram(self):
+        # #1912: GPU VRAM OOM exits with code 1; death_note must report GPU VRAM OOM, not a system RAM kill.
+        from serve.server import gpu_oom_line
+        cases = (
+            "ds4: cudaMalloc 8 MiB on CUDA0 failed (out of memory; 2 MiB of 24576 MiB free - this GPU is full: raise --reserve-mib or leave it out of the GPU list)\n",
+            "sample_tokens launch: out of memory\n",
+            "exl3: scratch did not allocate\n",
+            "hipMalloc failed: hipErrorOutOfMemory\n",
+            "maya-ds4: cudaMalloc 16 MiB on CUDA0 failed (cudaErrorMemoryAllocation)\n",
+            "sycl: allocation failed: ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY\n",
+        )
+        for line in cases:
+            with self.subTest(line=line.strip()):
+                self.assertEqual(gpu_oom_line(line), line.strip())
+                n = self.note("[maya] reading the prompt: 198,898 of 198,898 tokens, 198 s so far\n" + line, returncode=1)
+                self.assertIn("out of GPU VRAM", n)
+                self.assertIn(line.strip(), n)
+                self.assertNotIn("The usual cause is running out of RAM", n)
+        # Prior server RAM-hint text or host allocation failures must not be misread as GPU VRAM OOM.
+        ram_hint = ("09:32:36 [maya] the engine stopped unexpectedly (exit code 1). The usual cause is running out of RAM: "
+                    "Linux then ends the biggest program (check: sudo dmesg | grep -i -E 'killed process|out of memory')\n")
+        self.assertEqual(gpu_oom_line(ram_hint), "")
+        self.assertIn("running out of RAM", self.note(ram_hint, returncode=1))
+        for non_gpu_oom in (
+            "terminate called after throwing an instance of 'std::bad_alloc'\n",
+            "ds4: host memory allocation failed: out of memory\n",
+            "ds4: cudaHostAlloc failed: out of memory\n",
+            "sycl: ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY\n",
+            "ds4: cudaMalloc 8 MiB failed (invalid argument)\n",
+            "ds4: free VRAM (MiB) before -> after the failed pin: 0 -> 0 - WARNING: a GPU is left near empty and requests can fail with out of memory; set DS4_COPY_PIN=0 in the config's \"env\" (#794)\n",
+        ):
+            with self.subTest(non_gpu_oom=non_gpu_oom.strip()):
+                self.assertEqual(gpu_oom_line(non_gpu_oom), "")
+        # Definitive crash codes (SIGSEGV / Windows access violation) take priority over earlier warnings/OOM lines.
+        warn_then_crash = (
+            "ds4: free VRAM (MiB) before -> after the failed pin: 0 -> 0 - WARNING: a GPU is left near empty and "
+            "requests can fail with out of memory; set DS4_COPY_PIN=0 in the config's \"env\" (#794)\n"
+            "sample_tokens launch: out of memory\n"
+            "[maya] reading the prompt: 4,096 tokens, 3 s so far\n"
+        )
+        n_segv = self.note(warn_then_crash, returncode=-11)
+        self.assertIn("segmentation fault (SIGSEGV)", n_segv)
+        self.assertNotIn("out of GPU VRAM", n_segv)
+        n_av = self.note(warn_then_crash, returncode=-1073741819)
+        self.assertIn("access violation (0xC0000005)", n_av)
+        self.assertNotIn("out of GPU VRAM", n_av)
+        # Later terminal exit-1 engine diagnostic takes priority over an earlier recovered warning or earlier request OOM.
+        earlier_then_exit1 = (
+            "ds4: cudaMalloc 8 MiB on CUDA0 failed (out of memory)\n"
+            "[maya] done: 64 tokens in 2 s (32.0 tok/s)\n"
+            "maya-ds4: unexpected pack header\n"
+        )
+        n_exit1 = self.note(earlier_then_exit1, returncode=1)
+        self.assertIn("stopped itself with an error", n_exit1)
+        self.assertIn("maya-ds4: unexpected pack header", n_exit1)
+        self.assertNotIn("out of GPU VRAM", n_exit1)
+        # SIGKILL (-9) stays Linux's system RAM OOM killer even if an earlier GPU line is still in the tail.
+        self.assertIn("running out of RAM", self.note("sample_tokens launch: out of memory\n", returncode=-9))
+
 
 class Ds4OneGpuSwitchNote(unittest.TestCase):
     """#1120: DS4_STREAM_WIN / DS4_LAND set by hand for DeepSeek on one AMD GPU: the start says they do not apply."""
