@@ -474,6 +474,34 @@ void test_direct_file_and_profile(const std::filesystem::path & dir) {
     check(df.read_at(got.data(), got.size(), 123), "direct_file_unaligned_read");
     check(std::memcmp(got.data(), payload.data() + 123, got.size()) == 0, "direct_file_data_match");
     check(!df.read_at(got.data(), 10, payload.size() - 5), "direct_file_oob_rejected");
+    // MAYA_NC_SSD_CACHED: the page-cache path reads the same bytes (twice: cold, then cached)
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<uint8_t> c(3000, 0);
+        check(df.read_cached(c.data(), c.size(), 4001), "cached_read");
+        check(std::memcmp(c.data(), payload.data() + 4001, c.size()) == 0, "cached_read_data_match");
+    }
+    check(!df.read_cached(got.data(), 10, payload.size() - 5), "cached_read_oob_rejected");
+    {
+        std::vector<uint8_t> a(4096, 0), b(4096, 0);
+        std::vector<nc::tiers::SsdCopyJob> jobs;
+        for (int i = 0; i < 4; ++i) {
+            jobs.push_back({a.data() + i * 1024, payload.data() + 100 + i * 1024, &df, (uint64_t) (100 + i * 1024), 1024});
+        }
+        nc::tiers::run_ssd_jobs(jobs, true, /*cached=*/true);
+        check(std::memcmp(a.data(), payload.data() + 100, a.size()) == 0, "ssd_jobs_cached_match");
+        for (auto & j : jobs) { j.dst = b.data() + (j.dst - a.data()); }
+        nc::tiers::run_ssd_jobs(jobs, true, /*cached=*/false);
+        check(std::memcmp(a.data(), b.data(), a.size()) == 0, "ssd_jobs_cached_equals_direct");
+    }
+    {   // MAYA_NC_SSD_AHEAD: posts replace each other, stop joins, a post after stop is dropped
+        nc::tiers::AheadReader ar;
+        ar.post({{&df, 0, 4096}, {&df, 4096, 4096}});
+        ar.post({{&df, 1000, 100}});
+        ar.stop();
+        ar.post({{&df, 0, 10}});
+        check(df.read_cached(got.data(), got.size(), 123) &&
+              std::memcmp(got.data(), payload.data() + 123, got.size()) == 0, "ahead_then_cached_read");
+    }
     df.close();
 
     // save_expert_profile with undersized counts must not read OOB

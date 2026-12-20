@@ -1,7 +1,7 @@
 // Project Maya - nemochonk
 //
-// nc_tiers.h - Direct I/O file reader (O_DIRECT with automatic buffered fallback), parallel SSD/RAM staging reads,
-// and expert hot-order profile persistence for 3-tier MoE expert offloading (VRAM / pinned RAM / SSD).
+// nc_tiers.h - Direct I/O file reader (O_DIRECT with automatic buffered fallback, or the page cache on request),
+// parallel SSD/RAM staging reads, a page-cache lookahead thread, and expert hot-order profile persistence for 3-tier MoE expert offloading (VRAM / pinned RAM / SSD).
 #pragma once
 
 #include "nc_gguf.h"
@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #if defined(__linux__) && defined(STATX_DIOALIGN)
 #include <sys/syscall.h>
@@ -291,6 +293,71 @@ class DirectFile {
     static std::atomic<uint64_t> & direct_bytes() { static std::atomic<uint64_t> v{0}; return v; }
     static std::atomic<uint64_t> & bounce_bytes() { static std::atomic<uint64_t> v{0}; return v; }
     size_t alignment() const { return align_; }
+    // MAYA_NC_SSD_CACHED: the bytes read through the page cache - those it already held / those read from the disk
+    static std::atomic<uint64_t> & cached_hit_bytes() { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & cached_disk_bytes() { static std::atomic<uint64_t> v{0}; return v; }
+
+    // MAYA_NC_SSD_CACHED: the same bytes as read_at, through the page cache (a buffered descriptor of the file, opened
+    // once beside an O_DIRECT one).  What the cache holds is copied without waiting (RWF_NOWAIT, Linux); for the rest
+    // the kernel is asked to read the whole range at once (advise_willneed - many requests in flight, as one O_DIRECT
+    // read has) and then waited for.  The pages stay cached (no DONTNEED): the LRU keeps the hot ones in free RAM,
+    // and the kernel takes them back when anything needs the memory - they count as MemAvailable.
+    bool read_cached(void * dst, size_t n, uint64_t offset) {
+        if (n == 0) { return true; }
+#ifdef _WIN32
+        (void) dst;
+        (void) offset;
+        return false;
+#else
+        if (fd_ < 0 || offset >= size_ || n > size_ - offset) { return false; }
+        const int f = cached_fd();
+        if (f < 0) { return false; }
+        uint8_t * out = static_cast<uint8_t *>(dst);
+        size_t done = 0;
+#if defined(__linux__) && defined(RWF_NOWAIT)
+        while (done < n) {
+            struct iovec iv{out + done, n - done};
+            const ssize_t r = ::preadv2(f, &iv, 1, (off_t) (offset + done), RWF_NOWAIT);
+            if (r <= 0) { break; }   // (EAGAIN: the next page is not cached; anything else: the plain path below)
+            done += (size_t) r;
+        }
+        cached_hit_bytes().fetch_add(done, std::memory_order_relaxed);
+#endif
+        if (done == n) { return true; }
+        advise_willneed(offset + done, n - done);
+        const size_t miss = n - done;
+        while (done < n) {
+            const ssize_t r = ::pread(f, out + done, n - done, (off_t) (offset + done));
+            if (r < 0) {
+                if (errno == EINTR) { continue; }
+                return false;
+            }
+            if (r == 0) { break; }
+            done += (size_t) r;
+        }
+        cached_disk_bytes().fetch_add(miss, std::memory_order_relaxed);
+        return done == n;
+#endif
+    }
+
+    // Ask the kernel to read [off, off + n) into the page cache and return (POSIX_FADV_WILLNEED).  The kernel reads at
+    // most a readahead window (read_ahead_kb / the device's largest request) a call, so the range goes in pieces of
+    // 128 KiB, every piece's I/O submitted before the first completes.  Not on Linux: nothing.
+    void advise_willneed(uint64_t off, uint64_t n) {
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+        if (n == 0 || fd_ < 0) { return; }
+        const int f = cached_fd();
+        if (f < 0) { return; }
+        constexpr uint64_t kPiece = 128u << 10;
+        const uint64_t end = std::min<uint64_t>(off + n, size_);
+        for (uint64_t o = off - (off % 4096u); o < end; o += kPiece) {
+            (void) ::posix_fadvise(f, (off_t) o, (off_t) std::min<uint64_t>(kPiece, end - o), POSIX_FADV_WILLNEED);
+        }
+#else
+        (void) off;
+        (void) n;
+#endif
+    }
 
     // Test-only fault injection hooks (no-ops unless explicitly configured by unit tests).
     // fail_mode: 0 = off, 1 = immediate unsupported direct error, 2 = pending unsupported direct error.
@@ -514,6 +581,22 @@ class DirectFile {
     std::wstring wpath_;
     std::mutex   mu_;
 #else
+    // The descriptor of the page-cache path: the buffered one (opened once), told the reads are random so a read
+    // brings in its own range and no readahead window past it (the next expert in the file is rarely the next read)
+    int cached_fd() {
+        const int f = buffered_fd();
+        if (f >= 0 && f != fd_) {
+            std::call_once(random_once_, [f]() {
+#if defined(__linux__) && defined(POSIX_FADV_RANDOM)
+                (void) ::posix_fadvise(f, 0, 0, POSIX_FADV_RANDOM);
+#else
+                (void) f;
+#endif
+            });
+        }
+        return f;
+    }
+
     int buffered_fd() {
         // Primary descriptor's original O_DIRECT mode is immutable: only reuse fd_ if opened buffered.
         if (!fd_direct_) { return fd_; }
@@ -585,6 +668,7 @@ class DirectFile {
     int        bfd_       = -1;
     bool       fd_direct_ = false;
     std::mutex mu_;
+    std::once_flag random_once_;
 #endif
     std::string         path_;
     uint64_t            size_ = 0;
@@ -621,14 +705,17 @@ struct SsdCopyJob {
     size_t          nbytes = 0;
 };
 
-inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap) {
+// cached (MAYA_NC_SSD_CACHED): the reads go through the page cache (DirectFile::read_cached) and the mapped fallback
+// keeps its pages - drop_mmap is then not applied
+inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, bool cached = false) {
     if (jobs.empty()) { return; }
-    auto run_one = [drop_mmap](const SsdCopyJob & j) {
-        if (j.df && j.df->is_open() && j.df->read_at(j.dst, j.nbytes, j.file_off)) {
+    auto run_one = [drop_mmap, cached](const SsdCopyJob & j) {
+        if (j.df && j.df->is_open() &&
+            (cached ? j.df->read_cached(j.dst, j.nbytes, j.file_off) : j.df->read_at(j.dst, j.nbytes, j.file_off))) {
             return;
         }
         std::memcpy(j.dst, j.mmap_src, j.nbytes);
-        if (drop_mmap) { drop_clean_pages(j.mmap_src, j.nbytes); }
+        if (drop_mmap && !cached) { drop_clean_pages(j.mmap_src, j.nbytes); }
     };
     if (jobs.size() < 4) {
         for (const auto & j : jobs) { run_one(j); }
@@ -653,6 +740,70 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap) {
     }
     for (auto & x : th) { x.join(); }
 }
+
+// MAYA_NC_SSD_AHEAD: one thread that asks the kernel to read file ranges into the page cache (advise_willneed) - the
+// experts a block is expected to read, while the block before it computes.  Nothing waits for it: post() replaces
+// whatever is still queued (a newer block's ranges make an older block's moot - that block is reading its own now),
+// and a range it never reaches, or reads for nothing, costs only the bandwidth.  It touches no ring slot and no
+// pointer table; the reads that fill the ring stay where they were (run_ssd_jobs), and find the pages cached.
+class AheadReader {
+  public:
+    struct Range {
+        DirectFile * df  = nullptr;
+        uint64_t     off = 0;
+        uint64_t     n   = 0;
+    };
+    AheadReader() = default;
+    AheadReader(const AheadReader &) = delete;
+    AheadReader & operator=(const AheadReader &) = delete;
+    ~AheadReader() { stop(); }
+
+    void post(std::vector<Range> && rs) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_) { return; }
+            if (!th_.joinable()) { th_ = std::thread([this]() { run(); }); }
+            q_    = std::move(rs);
+            head_ = 0;
+        }
+        cv_.notify_one();
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            q_.clear();
+            head_ = 0;
+        }
+        cv_.notify_one();
+        if (th_.joinable()) { th_.join(); }
+    }
+    // the bytes advised (MAYA_NC_TIER_STATS)
+    static std::atomic<uint64_t> & advised_bytes() { static std::atomic<uint64_t> v{0}; return v; }
+
+  private:
+    void run() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            cv_.wait(lk, [this]() { return stop_ || head_ < q_.size(); });
+            if (stop_) { return; }
+            const Range r = q_[head_++];
+            lk.unlock();
+            if (r.df != nullptr && r.df->is_open()) {
+                r.df->advise_willneed(r.off, r.n);
+                advised_bytes().fetch_add(r.n, std::memory_order_relaxed);
+            }
+            lk.lock();
+        }
+    }
+
+    std::mutex              mu_;
+    std::condition_variable cv_;
+    std::vector<Range>      q_;
+    size_t                  head_ = 0;
+    bool                    stop_ = false;
+    std::thread             th_;
+};
 
 inline std::vector<uint32_t> load_expert_hot_order(const std::string & path, uint32_t n_layers, uint32_t n_expert) {
     if (path.empty() || n_layers == 0 || n_expert == 0) { return {}; }
