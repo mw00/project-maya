@@ -16224,8 +16224,15 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
     kept = keep_args([str(x) for x in old.get("args") or []], args, Q4S.KEPT_FLAGS)
     profile = Q4S.custom_kv_args(old.get("args"))
     if profile and not getattr(a, "qwen4moe_kv", None):
-        i = args.index("--kv")
-        args[i:i + 2] = profile
+        has_fmt = any(x in Q4S.KV_FORMAT_FLAGS for x in profile[::2])
+        if "--kv" in args:
+            i = args.index("--kv")
+            if has_fmt:
+                args[i:i + 2] = profile
+            else:
+                args[i + 2:i + 2] = profile
+        else:
+            args.extend(profile)
         kept.append("custom KV cache")
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026: given now, it wins over the config before's)
         put = set_vram_reserve(args, "qwen4moe", a.vram_reserve_mib)

@@ -77,6 +77,7 @@ Q4_DEV void gather(const q4_item & it, const q4a_attn & a, int blocks) {
             }
         }
         // Publication is observed only by later kernels on this stream.
+        q4_sync(it);
         if (!it.tid()) cache.publish(f);
     }
 }

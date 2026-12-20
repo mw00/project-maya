@@ -194,7 +194,8 @@ Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input
         }
         Q4_UNROLL
         for (int j = 0; j < 4; ++j) {
-            const int code = step > 0.f ? int(roundf((x[i][j] - lo) / step)) : 0;
+            const float scaled = step > 0.f ? (x[i][j] - lo) / step : 0.f;
+            const int code = q4_min(levels, q4_max(0, int(roundf(fminf(float(levels), fmaxf(0.f, scaled))))));
             for (int p = 0; p < bits; ++p) {
                 const auto mask = q4_ballot(it, (code >> p) & 1);
                 if (!lane) {

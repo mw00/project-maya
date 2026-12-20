@@ -581,13 +581,36 @@ def kv_of(value, prev=None) -> str:
 # including per-side overrides which would otherwise take precedence over --kv.
 KV_PROFILE_FLAGS = ("--kv", "--k", "-k", "--v", "-v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters",
                     "--kv-streaming", "--kv-resident", "--kv-prefetch", "--kv-host-dma", "--kv-host-register")
+KV_FORMAT_FLAGS = ("--kv", "--k", "-k", "--v", "-v")
 
 
 def custom_kv_args(args) -> list:
     """Engine-only profile in its original order, or [] for the setup's ordinary Q8/F16 settings."""
     a = [str(x) for x in args or []]
-    pairs = [(flag, a[i + 1]) for i, flag in enumerate(a[:-1]) if flag in KV_PROFILE_FLAGS]
-    if any(f != "--kv" or v in ("f32", "q4_0", "k8v4") or re.fullmatch("kvarn[2-8]", v) for f, v in pairs):
+    pairs = []
+    i = 0
+    while i < len(a):
+        if a[i] in KV_PROFILE_FLAGS and i + 1 < len(a):
+            pairs.append((a[i], a[i + 1]))
+            i += 2
+        else:
+            i += 1
+    streaming_off = False
+    for f, v in pairs:
+        if f == "--kv-streaming":
+            streaming_off = v.lower() == "off"
+
+    def is_custom(flag: str, val: str) -> bool:
+        lv = val.lower()
+        if flag == "--kv":
+            return lv in ("f32", "q4_0", "q4", "k8v4") or bool(re.fullmatch(r"kvarn[2-8]", lv))
+        if flag == "--kv-streaming" and lv == "off":
+            return False
+        if flag == "--kv-resident" and (streaming_off or lv == "0"):
+            return False
+        return True
+
+    if any(is_custom(f, v) for f, v in pairs):
         return [x for pair in pairs for x in pair]
     return []
 

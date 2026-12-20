@@ -228,10 +228,14 @@ class Writing(Base):
         a = cfg["args"]
         with self.assertRaises(ValueError):
             M.apply(cfg, {"kv": "custom"})
-        for fmt in ("f32", "q4_0", "k8v4", *(f"kvarn{i}" for i in range(2, 9))):
+        for fmt in ("f32", "q4_0", "q4", "k8v4", *(f"kvarn{i}" for i in range(2, 9))):
             a[a.index("--kv") + 1] = fmt
             self.assertEqual(M.shown_settings(cfg)["kv"], "custom")
             self.assertEqual(M.apply(cfg, {})["args"], a)
+        legacy = dict(cfg, args=list(a) + ["--kv-streaming", "off", "--kv-resident", "4096"])
+        legacy["args"][legacy["args"].index("--kv") + 1] = "q8"
+        self.assertEqual(M.shown_settings(legacy)["kv"], "q8")
+        self.assertNotIn("custom", M.choices(legacy)["kv"])
         a[a.index("--kv") + 1] = "kvarn6"
         a += ["-v", "kvarn4", "--kv-tail", "128"]
         shown = M.shown_settings(cfg)

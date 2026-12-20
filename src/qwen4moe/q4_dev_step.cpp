@@ -1040,9 +1040,9 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
     L.ring_k_off.assign(hp.n_layer_all, q4_none);
     L.ring_v_off.assign(hp.n_layer_all, q4_none);
     const uint64_t rb = q4_kv_row_bytes(L.kv_type, (int32_t) hp.head_dim);
-    const auto span = [&](int bits, bool q4) -> uint64_t {
-        if (bits) {
-            return uint64_t(L.page_cells / 128) * (hp.head_dim / 128) * q4::kvarn::tile_bytes(bits);
+    const auto span = [&](int plane_bits, bool q4) -> uint64_t {
+        if (plane_bits) {
+            return uint64_t(L.page_cells / 128) * (hp.head_dim / 128) * q4::kvarn::tile_bytes(plane_bits);
         }
         return uint64_t(L.page_cells) * (q4 ? q4::row_bytes(q4::T_Q4_0, hp.head_dim) : rb);
     };

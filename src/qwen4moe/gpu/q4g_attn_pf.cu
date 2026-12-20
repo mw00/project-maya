@@ -141,7 +141,7 @@ bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch,
         const int window = int((int64_t(cells) * words - extra) / words / 1024) * 1024;
         if (window > 0) {
             cells = window;
-            stats = reinterpret_cast<float2 *>(kv + cells * words);
+            stats = reinterpret_cast<float2 *>(kv + int64_t(cells) * words);
             used = reinterpret_cast<unsigned *>(stats + int64_t(a.seq.T_cap) * a.nh);
             Q4G_CHECK(Q4G(MemsetAsync)(used, 0, bitmap * sizeof(unsigned), s));
         }
@@ -156,7 +156,7 @@ bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch,
     const unsigned sparse = (a.seq.T_cap + Q4_ATTNPF_FA2_SP_BQ - 1) / Q4_ATTNPF_FA2_SP_BQ + 1;
     for (int first = 0; first < a.kv.n_ctx; first += cells) {
         unpack<false>(s, a, kv, cells, a.kv.k_bits, first, used);
-        unpack<true>(s, a, kv + cells * words / 2, cells, a.kv.v_bits, first, used);
+        unpack<true>(s, a, kv + int64_t(cells) * words / 2, cells, a.kv.v_bits, first, used);
         if (!first) {
             Q4_LAUNCH(q4k_attn_pf_fa2_entry, dim3(dense, heads), dim3(Q4_ATTNPF_FA2_NT),
                       q4k_attn_pf_fa2_lds(), s, a, kv, cells);

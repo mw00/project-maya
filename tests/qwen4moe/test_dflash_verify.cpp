@@ -98,6 +98,24 @@ int main() {
     const auto stop = q4::run_ids(be, o);
     const auto end = std::find(want.begin(), want.end(), want[3]);
     if (!stop.ended || stop.out != std::vector<int32_t>(want.begin(), end + 1)) return 1;
+    // Zero-token and single-token exits with a trained drafter must handle empty/short outputs safely.
+    {
+        q4::ids_run_options zero = o;
+        zero.n_predict = 0;
+        zero.end_ids.clear();
+        const auto empty_res = q4::run_ids(be, zero);
+        if (!empty_res.out.empty() || empty_res.ended) return 4;
+
+        q4::ids_run_options one = o;
+        one.n_predict = 1;
+        one.end_ids.clear();
+        const auto one_len = q4::run_ids(be, one);
+        if (one_len.out.size() != 1 || one_len.out[0] != want[0] || one_len.ended) return 4;
+
+        one.end_ids = {want[0]};
+        const auto one_stop = q4::run_ids(be, one);
+        if (one_stop.out.size() != 1 || one_stop.out[0] != want[0] || !one_stop.ended) return 4;
+    }
     branches b;
     o.trained = &b;
     for (int width = 0; width <= 4; ++width) {

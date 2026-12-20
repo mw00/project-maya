@@ -1,4 +1,5 @@
 // Project Maya - qwen4moe
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 #pragma once
 
 #include "q4_gguf.h"

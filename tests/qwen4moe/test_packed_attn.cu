@@ -21,13 +21,21 @@ constexpr int hd = 256;
 struct allocations {
     std::vector<void *> ptrs;
     template<class T> T * make(size_t count) {
-        T * p;
+        void * p = nullptr;
+#if defined(Q4_GPU_HIP)
+        if (q4g_malloc_host_mapped(&p, count * sizeof(T)) != Q4G(Success)) throw q4::error("allocation");
+#else
         if (cudaMallocManaged(&p, count * sizeof(T)) != cudaSuccess) throw q4::error("allocation");
+#endif
         ptrs.push_back(p);
-        return p;
+        return static_cast<T *>(p);
     }
     ~allocations() {
-        for (auto p : ptrs) cudaFree(p);
+#if defined(Q4_GPU_HIP)
+        for (auto p : ptrs) (void) q4g_free_host(p);
+#else
+        for (auto p : ptrs) (void) cudaFree(p);
+#endif
     }
 };
 
@@ -119,7 +127,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     p.eps = 1.e-6f;
     p.ldk = p.ldv = hd;
     q4g_attn_prep(nullptr, p); // KV-only prefix
-    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    if (Q4G(DeviceSynchronize)() != Q4G(Success)) return false;
     st->n0 = start;
     st->T = p.seq.T_cap = tcap;
     p.k += start * hd;
@@ -169,7 +177,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     } else
 #endif
     q4g_attn(nullptr, a, Batch);
-    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    if (Q4G(DeviceSynchronize)() != Q4G(Success)) return false;
     if (k && !stream) {
         // Replay the resident selection unchanged, with a cold CLOCK for each policy.
         auto streamed = a;
@@ -194,7 +202,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
 #endif
             {
                 q4g_attn(nullptr, streamed, Batch);
-                if (cudaDeviceSynchronize() != cudaSuccess) return false;
+                if (Q4G(DeviceSynchronize)() != Q4G(Success)) return false;
             }
             const q4::kv_clock::cache live(cache_kv.clock_layout, cache_kv.clock_base + cache_kv.clock_slot_bytes);
             if (live.lookup(0) < 0 || std::memcmp(a.out, streamed.out, count * sizeof(float)) ||
@@ -219,11 +227,11 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
         st->n0 = 0;
         st->T = 128;
         q4g_attn_prep(nullptr, rewrite);
-        if (cudaDeviceSynchronize() != cudaSuccess || live.lookup(0) >= 0 || live.lookup(31) >= 0) return false;
+        if (Q4G(DeviceSynchronize)() != Q4G(Success) || live.lookup(0) >= 0 || live.lookup(31) >= 0) return false;
         st->n0 = start;
         st->T = tcap;
         q4g_attn(nullptr, a, Batch);
-        if (cudaDeviceSynchronize() != cudaSuccess || live.lookup(0) < 0) return false;
+        if (Q4G(DeviceSynchronize)() != Q4G(Success) || live.lookup(0) < 0) return false;
     }
     for (int r = 0; r < test_cells; ++r) {
         double ss = 0;
@@ -313,12 +321,12 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
 
 int main() {
     int count = 0;
-    const auto status = cudaGetDeviceCount(&count);
-    if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver || (status == cudaSuccess && !count)) {
-        std::fprintf(stderr, "CUDA device unavailable\n");
+    const auto status = Q4G(GetDeviceCount)(&count);
+    if (status == Q4G(ErrorNoDevice) || status == Q4G(ErrorInsufficientDriver) || (status == Q4G(Success) && !count)) {
+        std::fprintf(stderr, "GPU device unavailable\n");
         return 77;
     }
-    if (status != cudaSuccess) return 1;
+    if (status != Q4G(Success)) return 1;
     q4g_attn_check();
     if (!check<false, 1>(6, 4, 128, false) || !check<false, 4>(3, 2, 0, false, true) ||
         !check<false, 8>(0, 0, 0, true)) return 1;

@@ -1,4 +1,5 @@
 // Project Maya - qwen4moe
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 #include "q4_dev_windows.h"
 
 #include <cstdio>

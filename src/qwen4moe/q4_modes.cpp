@@ -223,7 +223,8 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
             decoder.begin(logits.data());
             while (!decoder.done()) decoder.round();
             decoder.settle();
-            r.ended = is_end[(size_t) r.out.back()] != 0;
+            r.ended = !r.out.empty() && r.out.back() >= 0 && (size_t) r.out.back() < is_end.size() &&
+                      is_end[(size_t) r.out.back()] != 0;
             r.draft_stats = decoder.stats().dp_line("");
         }
         logprob_out lp;  // (its vectors keep their capacity: one sample a token allocates nothing)
