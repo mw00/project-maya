@@ -23014,6 +23014,7 @@ struct Model::Impl {
         double t_dev = 0;            // (in place) the device's own time for the pull, ms (0: not seen)
         LaneCls* cls = nullptr;      // (decode's: its class, its experts all in RAM - lane_note times the stream lane)
         bool warm = false;
+        bool direct_ready = false;   // all slots already resident & marked ready in lane_publish (no ln_pool wakeup)
         int ab = -1;                 // (decode's check, lane_ab: the request's kind; its start, its CPU lane's end)
         double t_start = 0, t_cpu = 0;
         LaneJob() {
@@ -23136,7 +23137,7 @@ struct Model::Impl {
             if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, d.id) != cudaSuccess) cudaGetLastError();
             if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d.id) != cudaSuccess) cudaGetLastError();
             D.integrated = integ != 0;
-            D.blocks = std::max(1, std::min(128, sms));
+            D.blocks = std::max(1, std::min(32, sms));   // 32 blocks saturate PCIe 5.0 (53.3 GB/s) without filling all SMs
         }
         return true;
     }
@@ -23167,27 +23168,29 @@ struct Model::Impl {
         const int ss = !held && store_reads(l, e) ? store->acquire(l.il, e) : -1;
         bool ok = !held || zc || (is_exl3 ? exl3_flat.read_blob(l.il, e, stg, ln_stride) : read_mx(l, e, stg));
         bool flat_read_done = false;
-        for (int r = 0; r < 3; ++r) {
-            if (ok && !held && ss >= 0) {
-                if (is_exl3) std::memcpy(stg + lm.off[r], store->mat_of(ss, 0) + lm.off[r], lm.bytes[r]);
-                else std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
-            } else if (ok && !held) {
-                if (is_exl3) {
-                    if (!flat_read_done) {
-                        ok = exl3_flat.read_blob(l.il, e, stg, ln_stride);
-                        flat_read_done = true;
+        if (!zc) {
+            for (int r = 0; r < 3; ++r) {
+                if (ok && !held && ss >= 0) {
+                    if (is_exl3) std::memcpy(stg + lm.off[r], store->mat_of(ss, 0) + lm.off[r], lm.bytes[r]);
+                    else std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
+                } else if (ok && !held) {
+                    if (is_exl3) {
+                        if (!flat_read_done) {
+                            ok = exl3_flat.read_blob(l.il, e, stg, ln_stride);
+                            flat_read_done = true;
+                        }
+                    } else {
+                        ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
+                                        stg + l.lay.trellis[r]);
                     }
-                } else {
-                    ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
-                                    stg + l.lay.trellis[r]);
                 }
+                if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
+                    J.bad.fetch_or(1u << i);
+                    *(volatile unsigned*) &J.pull->bad[i] = 1u;
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile unsigned*) &J.pull->ready[i][r] = J.seq;
             }
-            if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
-                J.bad.fetch_or(1u << i);
-                *(volatile unsigned*) &J.pull->bad[i] = 1u;
-            }
-            std::atomic_thread_fence(std::memory_order_release);
-            *(volatile unsigned*) &J.pull->ready[i][r] = J.seq;
         }
         if (ss >= 0) store->unpin(ss);
         if (J.left.fetch_sub(1, std::memory_order_acq_rel) != 1 || ln_no_done.load()) return;
@@ -23239,11 +23242,12 @@ struct Model::Impl {
     // n experts of layer l read into the pinned slots slot[q] <- expert ex[q] for pull P (seq); lane_wait: until the
     // reads are done (one batch at a time), the picks that failed (their bits)
     void lane_go(const Layer& l, int di, int n, const int* slot, const int* ex, pcie::Pull* P, unsigned seq,
-                 LaneCls* cls = nullptr, bool warm = false) {
+                 LaneCls* cls = nullptr, bool warm = false, bool direct_ready = false) {
         LaneJob& J = ln_job;
         J.l = &l;
         J.cls = cls;
         J.warm = warm;
+        J.direct_ready = direct_ready && !ln_no_done.load();
         J.di = di;
         J.n = n;
         J.pull = P;
@@ -23254,10 +23258,33 @@ struct Model::Impl {
         J.t0 = now_ms();
         J.t_done = 0;
         J.t_dev = 0;
-        if (n > 0) ln_pool->start(n, ln_fn);
+        if (n > 0 && !J.direct_ready) ln_pool->start(n, ln_fn);
     }
     unsigned lane_wait() {
-        if (ln_job.n > 0) ln_pool->wait();
+        if (ln_job.n > 0) {
+            if (ln_job.direct_ready) {
+                const double t = now_ms();
+                for (int it = 0; *(volatile unsigned*) &ln_job.pull->done != ln_job.seq; ++it) {
+                    if (now_ms() - t > 200.0) {
+                        ln_no_done.store(true);
+                        std::fprintf(stderr, "ds4: PCIe lane: the device's pull of streamed experts not seen by the host - "
+                                             "decode times the CPU lane alone\n");
+                        break;
+                    }
+                    if (it < 64) cpu_relax();
+                    else std::this_thread::yield();
+                }
+                if (*(volatile unsigned*) &ln_job.pull->done == ln_job.seq) {
+                    ln_job.t_done = now_ms();
+                    const volatile pcie::Pull* vp = ln_job.pull;
+                    const unsigned long long tb = vp->t_beg, te = vp->t_end;
+                    ln_job.t_dev = te > tb ? (double) (te - tb) / 1e6 : 0.0;
+                }
+            } else {
+                ln_pool->wait();
+            }
+        }
+        ln_job.direct_ready = false;
         ln_job.n = 0;
         if (store) {
             for (int k = 0; k < pcie::kSlots; ++k) {
@@ -23301,11 +23328,15 @@ struct Model::Impl {
                                                 : 0ull);
             P->dst[i] = on && dst != nullptr ? dst[i] : 0ull;
             P->bad[i] = 0u;
+            if (on && (zc || sto_s >= 0)) {
+                for (int r = 0; r < 3; ++r) P->ready[i][r] = seq;
+            }
         }
         for (int e = 0; e < pcie::kPullEnt; ++e) P->ent[e] = went != nullptr ? went[e] : (signed char) -1;
         std::atomic_thread_fence(std::memory_order_release);
         *(volatile unsigned*) &P->seq = seq;
     }
+
 
     // expert e of layer l in RAM now (the RAM tier, or its pages in the page cache: two sampled pages, of its gate and
     // of its down - an expert's pages come and go together).  (Windows: the engine's working set - a page on the standby
@@ -23446,11 +23477,11 @@ struct Model::Impl {
         st.stream_experts += ns;
         if (ns > 0) {
             bool all_warm = (cold & m) == 0u;
-            if (all_warm && ln_zc && store && store->pinned()) {
-                for (int q = 0; q < ns; ++q)
-                    if (!zc_ok(l, ex[q]) && ln_job.sto[slot[q]] < 0) { all_warm = false; break; }
-            }
-            lane_go(l, C.dev, ns, slot, ex, P, seq, ln_force.empty() ? &C : nullptr, all_warm);
+            bool all_pre = true;
+            for (int q = 0; q < ns; ++q)
+                if (!zc_ok(l, ex[q]) && ln_job.sto[slot[q]] < 0) { all_pre = false; break; }
+            if (all_warm && ln_zc && store && store->pinned() && !all_pre) all_warm = false;
+            lane_go(l, C.dev, ns, slot, ex, P, seq, ln_force.empty() ? &C : nullptr, all_warm, all_pre);
             ln_job.ab = lt.ab_split ? lt.ab : -1;
             ln_job.t_start = lt.t0;
             ln_job.t_cpu = 0;
@@ -23544,7 +23575,14 @@ struct Model::Impl {
         // (tok_ab_off is the whole-step check's turn of a token's step - set by step(), so a window would keep the
         // last token's turn: only its verdict, unless the lane pulls in place, which is what that check guards against)
         const bool off = !ln_zc && (tok_ab.verdict < 0 || A.verdict < 0);
-        if (k.ok() && !off && ln_force.empty()) {
+        static const int max_cold = [] {
+            if (const char* v = ds4_env("DS4_STREAM_MAX_COLD")) return std::atoi(v);
+            const char* v = ds4_env("DS4_STREAM_WARM_ONLY");
+            return (v != nullptr && std::atoi(v) != 0) ? 0 : -1;
+        }();
+        // When misses are read from NVMe concurrently, streaming warm RAM hits off CPU shortens hit compute so CPU
+        // finishes early and stalls on NVMe anyway while PCIe zero-copy competes for DRAM bandwidth.
+        if (k.ok() && !off && ln_force.empty() && (max_cold < 0 || n_cold <= max_cold)) {
             double bt = 1e30;
             const int top = std::min({(int) ex.size(), D.slots, ln_win_max});
             for (int s_ = 0; s_ <= top; ++s_) {
@@ -23583,12 +23621,11 @@ struct Model::Impl {
         C.n_stream += ns;
         st.stream_experts += ns;
         if (ns > 0) {
-            bool all_zc = ln_zc;
-            if (all_zc && store && store->pinned()) {
-                for (int q = 0; q < ns; ++q)
-                    if (!zc_ok(l, exq[q]) && ln_job.sto[slot[q]] < 0) { all_zc = false; break; }
-            }
-            lane_go(l, C.dev, ns, slot, exq, P, seq, ln_zc ? &C : nullptr, all_zc);   // (in place: the device's time)
+            bool all_pre = true;
+            for (int q = 0; q < ns; ++q)
+                if (!zc_ok(l, exq[q]) && ln_job.sto[slot[q]] < 0) { all_pre = false; break; }
+            const bool all_zc = ln_zc && all_pre;
+            lane_go(l, C.dev, ns, slot, exq, P, seq, ln_zc ? &C : nullptr, all_zc, all_pre);   // (in place: the device's time)
             ln_job.ab = -1;
             ln_job.t_start = lt.t0;
             ln_job.t_cpu = 0;
@@ -23798,10 +23835,13 @@ struct Model::Impl {
         int slot[kPicks], se[kPicks];
         for (int q = 0; q < n; ++q) slot[q] = q, se[q] = ex[q];
         lane_publish(ln_cal_pull, seq, D, (1u << n) - 1u, &l, se);
+        bool all_pre = true;
+        for (int q = 0; q < n; ++q)
+            if (!zc_ok(l, ex[q]) && ln_job.sto[slot[q]] < 0) { all_pre = false; break; }
         cudaSetDevice(devs[(size_t) di].id);
         pcie::stream_fetch(ln_cal_pull, seq, D.cflag, D.vram, D.stride, lane_mats(l), !D.direct, plan, plan2,
                            std::max(n, 1), D.blocks, D.cs);
-        lane_go(l, di, n, slot, ex, ln_cal_pull, seq);
+        lane_go(l, di, n, slot, ex, ln_cal_pull, seq, nullptr, false, all_pre);
         const bool ok = cudaStreamSynchronize(D.cs) == cudaSuccess;
         const unsigned bad = lane_wait();
         if (!ok) cudaGetLastError();
