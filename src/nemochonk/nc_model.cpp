@@ -1,5 +1,6 @@
 // Project Maya - nemochonk
 #include "nc_model.h"
+#include "nc_exl3.h"
 
 #include "nc_quant.h"
 
@@ -60,11 +61,23 @@ std::vector<uint32_t> get_arr_u32(const gguf_model_file & f, const std::string &
     return v;
 }
 
+// EXL3 (nc_exl3.h) is a routed-expert format only: {n_in, n_out, n_expert} with whole 128-blocks.
+bool exl3_expert_ok(const gguf_tensor & t, const std::string & name) {
+    if (!nc_exl3_is(t.type)) { return false; }
+    const bool exps = name.size() > 12 && (name.compare(name.size() - 12, 12, "_exps.weight") == 0 ||
+                                           name.find(".experts.w") != std::string::npos);
+    if (!exps || t.n_dims != 3 || !nc_exl3_dims_ok(t.type, t.ne[0], t.ne[1])) {
+        throw error("tensor " + name + " is EXL3, which this engine reads for routed experts only (" +
+                    t.shape_str() + ")");
+    }
+    return true;
+}
+
 const gguf_tensor & need_in(const gguf_model_file & f, const std::string & name, const std::vector<int64_t> & ne) {
     const gguf_tensor * t = f.tensor(name);
     if (!t) { throw error("missing tensor: " + name); }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (!quant_can_dequantize(t->type) && !exl3_expert_ok(*t, name)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -75,7 +88,7 @@ const gguf_tensor * opt_in(const gguf_model_file & f, const std::string & name, 
     const gguf_tensor * t = f.tensor(name);
     if (!t) { return nullptr; }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (!quant_can_dequantize(t->type) && !exl3_expert_ok(*t, name)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -197,6 +210,11 @@ void read_hparams(const gguf_model_file & f, const std::string & path, hparams &
         const uint32_t v_hdim  = get_u32(f, "nemochonk.params.gdp.v_head_dim");
         hp.ssm_inner_size      = hp.ssm_dt_rank * v_hdim;
         hp.hc_mult             = get_u32(f, "nemochonk.params.residual.wide_residual.num_residuals");
+        // a null bound is flattened to the string "null": no bound
+        if (const gguf_kv * lb = f.kv("nemochonk.params.gdp.decay.lower_bound"); lb && lb->type != gv::str) {
+            hp.ssm_decay_min     = get_f32(f, "nemochonk.params.gdp.decay.lower_bound");
+            hp.has_ssm_decay_min = true;
+        }
 
         hp.head_count_kv.resize(hp.n_layer_all, 0);
         n_ff.assign(hp.n_layer_all, 0);
@@ -369,7 +387,10 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
                 l.hc_moe_read = &need_in(f, p + "hc_moe_read.weight", {S});
                 check_float_vector(*l.hc_moe_read, "tensor");
             }
-            l.ffn_pre_exp_norm = &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
+            // (an MTP block without mtp.shortcut_moe - NemoChonk Flash - has no shortcut norm: its router and routed
+            //  experts read the FFN-normed state, like the shared experts)
+            l.ffn_pre_exp_norm = is_mtp ? opt_in(f, p + "ffn_pre_exp_norm.weight", {E})
+                                        : &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
             l.ffn_gate_inp = &need_in(f, p + "ffn_gate_inp.weight", {E, hp.n_expert});
             l.ffn_exp_probs_b = &need_in(f, p + "exp_probs_b.bias", {hp.n_expert});
             l.ffn_latent_down = &need_in(f, p + "ffn_latent_down.weight", {E, L});
@@ -379,7 +400,7 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
             l.ffn_down_exps = &need_in(f, p + "ffn_down_exps.weight", {F, L, hp.n_expert});
             l.ffn_up_shexp = &need_in(f, p + "ffn_up_shexp.weight", {E, F});
             l.ffn_down_shexp = &need_in(f, p + "ffn_down_shexp.weight", {F, E});
-            check_float_vector(*l.ffn_pre_exp_norm, "tensor");
+            if (l.ffn_pre_exp_norm) { check_float_vector(*l.ffn_pre_exp_norm, "tensor"); }
             check_float_vector(*l.ffn_exp_probs_b, "tensor");
             check_float_vector(*l.ffn_routed_norm, "tensor");
         }

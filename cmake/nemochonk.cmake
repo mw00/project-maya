@@ -199,12 +199,17 @@ if(MAYA_NEMOCHONK)
       message(STATUS "maya-nemochonk: standalone HIP kernels for ${CMAKE_HIP_ARCHITECTURES}")
     endif()
     target_compile_options(nc_gpu PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off -Wdouble-promotion>)
+    # The EXL3 experts' decode core is the shared kernels' (src/kernels/cuda/exl3.cu), built as that file is:
+    # multiply-adds fused where the source writes them (after the target's option, so this one holds)
+    set_source_files_properties("${_nc_src}/gpu/nc_exl3_gpu.cu" PROPERTIES COMPILE_OPTIONS "-ffp-contract=on")
     set_target_properties(nc_gpu PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON HIP_EXTENSIONS OFF)
     list(APPEND _nc_backend_libs nc_gpu)
   elseif(_nc_gpu_sources AND MAYA_ENABLE_SYCL)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     set(_nc_sycl_out "${CMAKE_BINARY_DIR}/intel_src")
     file(GLOB _nc_sycl_rel RELATIVE "${_nc_root}" "${_nc_src}/gpu/*.cu")
+    # (EXL3 routed experts are not part of the Intel build: gpu/nc_exl3_gpu.h answers "not here")
+    list(FILTER _nc_sycl_rel EXCLUDE REGEX "nc_exl3_gpu\\.cu$")
     execute_process(COMMAND ${Python3_EXECUTABLE} "${_nc_root}/tools/intel_src_pass.py"
                             --root "${_nc_root}" --out "${_nc_sycl_out}" ${_nc_sycl_rel}
                     RESULT_VARIABLE _nc_sycl_pass)

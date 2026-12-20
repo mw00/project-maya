@@ -57,6 +57,12 @@ if(Python3_Interpreter_FOUND)
            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_engine.py"
                    --engine "$<TARGET_FILE:maya-nemochonk>"
            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_exl3_engine.py")
+    add_test(NAME nc_test_exl3_engine
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_exl3_engine.py"
+                     --engine "$<TARGET_FILE:maya-nemochonk>"
+             WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  endif()
   if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_ablate_engine.py")
     add_test(NAME nc_test_ablate_engine
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_ablate_engine.py"

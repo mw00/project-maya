@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
+// Project Maya - nemochonk
+//
+// EXL3 routed experts: exllamav3's trellis quantisation (the format in include/maya/kernels/exl3.hpp), read by this
+// engine as one more routed-expert tensor type. This header is the whole format: the type ids, the per-expert blob
+// tools/nemochonk/pack_exl3.py writes, and the decode arithmetic, shared by the loader, the CPU reference (nc_ref),
+// the GPU kernels (gpu/nc_exl3_gpu.cu) and the tests.
+//
+// The weight. A linear layer y = W x with n_in inputs and n_out outputs (n_in, n_out multiples of 128) is stored as
+//   y = svh * H(Wi^T H(suh * x))
+// with suh [n_in], svh [n_out] FP16 scale-and-sign vectors, H the orthonormal 128-point Sylvester Hadamard transform
+// applied to each 128-block, and Wi [n_in][n_out] the inner matrix. Wi is cut into 16x16 tiles; a tile is a
+// tail-biting trellis of 256 steps of K bits (16 K int16 words, read as 8 K little-endian uint32 words, MSB first).
+// Step p's 16-bit state is the window ending at bit (p + 1) K modulo 256 K; its value is
+//   (1024 + bytesum(state * 0x83DCD12D)) * fp16(0x1eee) + fp16(0xc931)  =  bytesum * NC_EXL3_C1 + NC_EXL3_C0
+// (the "mul1" codebook, the only one read here). Step p sits at tile row (input) r, column (output) c with
+//   p = (r & 1) | (r >> 3) << 1 | (c >> 3) << 2 | (r >> 1 & 3) << 3 | (c & 7) << 5.
+// exllamav3 rounds each value to FP16; this engine keeps the exact product on every path (the difference is at most
+// half an FP16 ulp, about 60 dB under the quantisation noise), so the CPU reference and the GPU agree.
+//
+// The type id. A GGUF tensor of an EXL3 expert set has ne = {n_in, n_out, n_expert} like every other expert tensor and
+// the engine-internal type NC_EXL3_TYPE_BASE | hdr << 8 | k2 with k2 = 2 K (integer K only: k2 even) and hdr the
+// per-row share of the scale vectors. row_bytes(type, n_in) = n_in k2 / 16 + hdr, so the usual
+// expert_stride = row_bytes * n_out holds and placement, tiering, staging and the SSD reads need to know nothing
+// more. The "rows" themselves are not addressable: an expert is one blob.
+//
+// The blob of one expert matrix (expert_stride bytes, 4-byte aligned):
+//   [0, n_in n_out k2 / 16)   the trellis as exllamav3 stores it, [n_in / 16][n_out / 16][8 k2 int16]: tile
+//                             (it, jt) = Wi[it*16 .. +16][jt*16 .. +16] at ((it * n_out / 16) + jt) * 16 k2 bytes
+//   then 2 n_out bytes        svh, FP16
+//   then 2 n_in bytes         suh, FP16
+//   then zero padding to expert_stride.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+// (host code only: the device kernels are gpu/nc_exl3_gpu.cu's own, the shared EXL3 decode core)
+#define NC_EXL3_FN inline
+#define NC_EXL3_CONSTEXPR inline constexpr
+
+constexpr uint32_t NC_EXL3_TYPE_BASE = 0x4000u;      // ids 0x4000 .. 0x7fff: BASE | hdr << 8 | k2
+constexpr uint32_t NC_EXL3_MUL1      = 0x83DCD12Du;
+constexpr float    NC_EXL3_C1        = 1774.0f / 262144.0f;   // fp16(0x1eee)
+constexpr float    NC_EXL3_C0        = -3.453125f;            // 1024 fp16(0x1eee) + fp16(0xc931)
+
+NC_EXL3_CONSTEXPR bool nc_exl3_is(uint32_t type) { return (type & ~0x3FFFu) == NC_EXL3_TYPE_BASE; }
+NC_EXL3_CONSTEXPR int  nc_exl3_k2(uint32_t type) { return (int) (type & 0xFFu); }
+NC_EXL3_CONSTEXPR int  nc_exl3_hdr(uint32_t type) { return (int) ((type >> 8) & 0x3Fu); }
+// Header bytes a row for an n_in x n_out matrix: the two scale vectors spread over the n_out rows.
+NC_EXL3_CONSTEXPR int nc_exl3_hdr_for(int64_t n_in, int64_t n_out) {
+    return (int) ((2 * n_out + 2 * n_in + n_out - 1) / n_out);
+}
+NC_EXL3_CONSTEXPR uint32_t nc_exl3_type(int k2, int64_t n_in, int64_t n_out) {
+    return NC_EXL3_TYPE_BASE | ((uint32_t) nc_exl3_hdr_for(n_in, n_out) << 8) | (uint32_t) k2;
+}
+NC_EXL3_CONSTEXPR uint64_t nc_exl3_row_bytes(uint32_t type, int64_t n_in) {
+    return (uint64_t) n_in * (uint64_t) nc_exl3_k2(type) / 16u + (uint64_t) nc_exl3_hdr(type);
+}
+NC_EXL3_CONSTEXPR uint64_t nc_exl3_trellis_bytes(uint32_t type, int64_t n_in, int64_t n_out) {
+    return (uint64_t) n_in * (uint64_t) n_out * (uint64_t) nc_exl3_k2(type) / 16u;
+}
+NC_EXL3_CONSTEXPR uint64_t nc_exl3_svh_off(uint32_t type, int64_t n_in, int64_t n_out) {
+    return nc_exl3_trellis_bytes(type, n_in, n_out);
+}
+NC_EXL3_CONSTEXPR uint64_t nc_exl3_suh_off(uint32_t type, int64_t n_in, int64_t n_out) {
+    return nc_exl3_trellis_bytes(type, n_in, n_out) + 2u * (uint64_t) n_out;
+}
+// True when this engine can run the type on a matrix of these sizes (integer K 1..8, whole 128-blocks, a header
+// that holds both scale vectors).
+NC_EXL3_CONSTEXPR bool nc_exl3_dims_ok(uint32_t type, int64_t n_in, int64_t n_out) {
+    return nc_exl3_is(type) && nc_exl3_k2(type) >= 2 && nc_exl3_k2(type) <= 16 && (nc_exl3_k2(type) & 1) == 0 &&
+           n_in > 0 && n_out > 0 && (n_in % 128) == 0 && (n_out % 128) == 0 &&
+           nc_exl3_hdr(type) == nc_exl3_hdr_for(n_in, n_out);
+}
+
+// Step index of tile row (input) r, column (output) c.
+NC_EXL3_CONSTEXPR int nc_exl3_step(int r, int c) {
+    return (r & 1) | ((r >> 3) << 1) | ((c >> 3) << 2) | (((r >> 1) & 3) << 3) | ((c & 7) << 5);
+}
+
+// The 16-bit state of step p of a tile of 8 K uint32 words.
+NC_EXL3_FN uint32_t nc_exl3_state(const uint32_t * w, int K, int p) {
+    const int W  = 8 * K;
+    const int b1 = (p + 1) * K + 256 * K;          // one turn ahead, so the window never starts below bit 0
+    int       i1 = ((b1 - 1) >> 5) - W;            // 0 .. W - 1
+    int       i0 = (b1 - 16) >> 5;                 // W - 1 .. 2 W - 1
+    const int sh = ((((b1 - 1) >> 5) + 1) << 5) - b1;
+    if (i0 >= W) { i0 -= W; }
+    const uint64_t m = ((uint64_t) w[i0] << 32) | (uint64_t) w[i1];
+    return (uint32_t) (m >> sh) & 0xFFFFu;
+}
+
+// bytesum(state * mul1): the value is bytesum * NC_EXL3_C1 + NC_EXL3_C0.
+NC_EXL3_FN uint32_t nc_exl3_bytesum(uint32_t state) {
+    const uint32_t x = state * NC_EXL3_MUL1;
+    const uint32_t y = (x & 0x00FF00FFu) + ((x >> 8) & 0x00FF00FFu);
+    return (y + (y >> 16)) & 0x7FFu;
+}
+
+NC_EXL3_FN float nc_exl3_value(uint32_t state) {
+    return (float) nc_exl3_bytesum(state) * NC_EXL3_C1 + NC_EXL3_C0;
+}
+
+// The tile (it, jt) of an expert blob: inputs it*16 .. +16, outputs jt*16 .. +16.
+NC_EXL3_FN const uint32_t * nc_exl3_tile(const uint8_t * blob, int k2, int64_t n_out, int64_t it, int64_t jt) {
+    return (const uint32_t *) (blob + ((uint64_t) it * (uint64_t) (n_out >> 4) + (uint64_t) jt) * (uint64_t) (16 * k2));
+}
+
+namespace nc {
+
+// In-place orthonormal 128-point Hadamard transform (Sylvester order).
+void exl3_had128(float * v);
+
+// Inner-matrix column of output o: dst[i] = Wi[i][o], n_in values.
+void exl3_inner_col(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t o, float * dst);
+
+// The scale vectors as float.
+void exl3_scales(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, float * suh, float * svh);
+
+// xh[i] = H(suh * x): the input side of the product, n_in values. x and xh may not overlap.
+void exl3_prep_x(const float * suh, const float * x, int64_t n_in, float * xh);
+
+// Reference product for one 128-block of outputs: y[o0 .. o0 + 128) = svh * H(Wi^T xh). scratch: n_in floats.
+void exl3_block_out(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, int64_t o0, const float * svh,
+                    const float * xh, float * scratch, float * y);
+
+// Whole reference product, T inputs: y[t * ys + o] = (W x[t * xs])[o]. Single-threaded.
+void exl3_matmul_ref(const uint8_t * blob, uint32_t type, int64_t n_in, int64_t n_out, const float * x, int64_t xs,
+                     int64_t T, float * y, int64_t ys);
+
+}  // namespace nc
