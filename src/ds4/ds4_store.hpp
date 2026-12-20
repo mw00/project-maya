@@ -407,42 +407,47 @@ public:
         h.st.assign((size_t) n, kNone);
         h.given.assign((size_t) n, 0);
         if (!covers(layer)) return;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (int i = 0; i < n; ++i) {
-            const int e = es[i];
-            if (e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
-            ask(layer, e);
-            int s = where_[(size_t) layer][(size_t) e];
-            if (s >= 0) {
-                settle(s);   // (a failed read lets its slot go)
-                s = where_[(size_t) layer][(size_t) e];
-            }
-            if (s >= 0) {
-                Slot& sp = slots_[(size_t) s];
-                if (sp.guess) {
-                    counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
-                    sp.guess = false;
-                    if (sp.state == kLoading) promote(s);
-                } else if (sp.state == kReady) {
-                    counts_.hits.fetch_add(1, std::memory_order_relaxed);
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int i = 0; i < n; ++i) {
+                const int e = es[i];
+                if (e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
+                ask(layer, e);
+                int s = where_[(size_t) layer][(size_t) e];
+                if (s >= 0) {
+                    settle(s);   // (a failed read lets its slot go)
+                    s = where_[(size_t) layer][(size_t) e];
                 }
-                ++sp.pin;
-                unlink(s);
-                link_back(s);
+                if (s >= 0) {
+                    Slot& sp = slots_[(size_t) s];
+                    if (sp.guess) {
+                        counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
+                        sp.guess = false;
+                        if (sp.state == kLoading) promote(s);
+                    } else if (sp.state == kReady) {
+                        counts_.hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++sp.pin;
+                    unlink(s);
+                    link_back(s);
+                    h.slot[(size_t) i] = s;
+                    h.st[(size_t) i] = sp.state == kReady ? kHit : kMiss;
+                    continue;
+                }
+                counts_.misses.fetch_add(1, std::memory_order_relaxed);
+                s = take_slot(cls_of_[(size_t) layer], true);
+                if (s < 0) {
+                    counts_.no_slot.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                fill(s, layer, e, false, 1, false, false);
+                queued = true;
                 h.slot[(size_t) i] = s;
-                h.st[(size_t) i] = sp.state == kReady ? kHit : kMiss;
-                continue;
+                h.st[(size_t) i] = kMiss;
             }
-            counts_.misses.fetch_add(1, std::memory_order_relaxed);
-            s = take_slot(cls_of_[(size_t) layer], true);
-            if (s < 0) {
-                counts_.no_slot.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            fill(s, layer, e, false, 1, false);
-            h.slot[(size_t) i] = s;
-            h.st[(size_t) i] = kMiss;
         }
+        if (queued) q_cv_.notify_all();
     }
     /// The hold's experts not handed out yet that can be computed now, into `out`: the held ones and the ones without
     /// a slot at once, a miss once its read has landed (failed: kNone, read it in place).  wait: until there is at least
@@ -575,12 +580,13 @@ public:
                 if (where_[(size_t) layer][(size_t) e] >= 0) continue;
                 const int s = take_slot(cls_of_[(size_t) layer], false);
                 if (s < 0) continue;
-                fill(s, layer, e, false, 0, true);
+                fill(s, layer, e, false, 0, true, false);
                 if (heats != nullptr && k < heats->size() && (*heats)[k] > heat_[(size_t) layer][(size_t) e])
                     heat_[(size_t) layer][(size_t) e] = (*heats)[k];
                 mine.push_back(s);
             }
         }
+        if (!mine.empty()) q_cv_.notify_all();
         for (;;) {
             uint64_t seen;
             {
@@ -878,7 +884,7 @@ private:
         q_cv_.notify_all();
     }
     // slot s takes (layer, e): its three reads queued (mu_ held).  front: first in the policy's order (preload)
-    void fill(int s, int layer, int e, bool guess, int pin, bool front) {
+    void fill(int s, int layer, int e, bool guess, int pin, bool front, bool notify = true) {
         Slot& sp = slots_[(size_t) s];
         sp.layer = layer;
         sp.e = e;
@@ -908,7 +914,7 @@ private:
                 (guess ? guess_q_ : demand_q_).push_back(j);
             }
         }
-        q_cv_.notify_all();
+        if (notify) q_cv_.notify_all();
         counts_.bytes.fetch_add((int64_t) (g.bytes[0] + g.bytes[1] + g.bytes[2]), std::memory_order_relaxed);
     }
     // a chunk more for class k, while the budget and the free RAM allow (mu_ held)
@@ -1125,8 +1131,7 @@ private:
             const bool ok = read(j, own, tried);
             Slot& sp = slots_[(size_t) j.slot];
             if (!ok) sp.bad.store(true, std::memory_order_release);
-            sp.left.fetch_sub(1, std::memory_order_acq_rel);
-            landed();
+            if (sp.left.fetch_sub(1, std::memory_order_acq_rel) == 1) landed();
         }
         for (os::fd_t f : own) os::close_fd(f);
     }
