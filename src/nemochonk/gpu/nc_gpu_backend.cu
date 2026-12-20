@@ -20397,17 +20397,24 @@ class cuda_backend final : public backend {
                 if (buf) { cudaFree(buf); }
                 if (sink) { cudaFree(sink); }
             }
-            // Identical GPUs (same model name) have identical hardware bandwidth; equalize so transient
-            // P0/P8 clock jitter during the 1 ms probe cannot tilt balanced splits unevenly.
-            bool all_same_name = true;
-            for (size_t i = 1; i < devs_.size(); ++i) {
-                if (devs_[i].name != devs_[0].name) { all_same_name = false; break; }
-            }
-            if (all_same_name) {
-                uint64_t bw_sum = 0;
-                for (uint64_t v : dev_bw) { bw_sum += v; }
-                const uint64_t bw_avg = std::max<uint64_t>(1ull, bw_sum / (uint64_t) devs_.size());
-                for (uint64_t & v : dev_bw) { v = bw_avg; }
+            // Identical GPUs (same model name) have identical hardware bandwidth; equalize each group of them so
+            // transient P0/P8 clock jitter during the 1 ms probe cannot tilt balanced splits unevenly.  (Per group:
+            // two lead cards beside a different helper GPU are such a group - their raw probes split the
+            // MAYA_NC_TP_MIXED dense slices 54/46 or 61/39 from run to run.)
+            for (size_t i = 0; i < devs_.size(); ++i) {
+                bool seen = false;
+                for (size_t j = 0; j < i; ++j) {
+                    if (devs_[j].name == devs_[i].name) { seen = true; break; }
+                }
+                if (seen) { continue; }
+                uint64_t bw_sum = 0, n_same = 0;
+                for (size_t j = i; j < devs_.size(); ++j) {
+                    if (devs_[j].name == devs_[i].name) { bw_sum += dev_bw[j]; ++n_same; }
+                }
+                const uint64_t bw_avg = std::max<uint64_t>(1ull, bw_sum / n_same);
+                for (size_t j = i; j < devs_.size(); ++j) {
+                    if (devs_[j].name == devs_[i].name) { dev_bw[j] = bw_avg; }
+                }
             }
         }
 #endif
