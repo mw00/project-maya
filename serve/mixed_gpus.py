@@ -28,6 +28,7 @@ from pathlib import Path
 
 PLAN_TIMEOUT_S = 180
 PLAN_SETTLE_S = 90   # (back on both GPUs: how long the NVIDIA card may take to free the front's memory)
+SPLIT_HOST = "127.0.0.1"   # the split's two engines always run on the same PC
 # found two GPUs and no "mixed_gpus" in the config: on by itself only where it is faster at decode too (the owner's
 # rule): the helper layout (MODE) is - decode and prompts both measured faster (below); the split's decode is not.
 # (False: a config without "mixed_gpus" runs on the AMD GPU alone and the start says both are available)
@@ -212,7 +213,7 @@ def set_flag(args: list[str], flag: str, value: str, keep: bool = False) -> list
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
+        s.bind((SPLIT_HOST, 0))
         return s.getsockname()[1]
 
 
@@ -314,14 +315,15 @@ def engine_class(base, wait_gpu_release):
             if k < 1:
                 raise Unavailable("the NVIDIA card has no room for one layer with its experts")
             port = free_port()
+            part_env = dict(os.environ if env is None else env, MAYA_POOL_BIND=SPLIT_HOST, MAYA_POOL_PEER=SPLIT_HOST)
             part_log = (str(Path(log).with_suffix("")) + ".part.log") if log else os.devnull
             self.part_log = part_log
             with open(part_log, "a", encoding="utf-8") as plog:
                 self.part = subprocess.Popen([exe, *common, "--part-from", str(k), "--part-serve", str(port)], cwd=cwd,
-                                             stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=env,
+                                             stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=part_env,
                                              preexec_fn=end_with_parent if os.name != "nt" else None)
             front = strip_flags(common, {"--reserve-mib": 1})
-            front = set_flag(front, "--remote-part", f"127.0.0.1:{port}")
+            front = set_flag(front, "--remote-part", f"{SPLIT_HOST}:{port}")
             front = set_flag(front, "--mmap-experts", "on")   # (its own experts all in VRAM: none copied into RAM)
             front = set_flag(front, "--prefill-chunk", "4096", keep=True)   # (measured: 1024 read slower through it)
             fenv["MAYA_MIXED_FRONT"] = str(k)
