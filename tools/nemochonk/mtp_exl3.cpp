@@ -758,8 +758,11 @@ summary convert(const options & op) {
     for (const auto & p : plan) {
         const gguf_tinfo & t = g.t[p.src];
         put_str(hdr, t.name);
-        put_u32(hdr, t.n_dims);
-        for (uint32_t d = 0; d < t.n_dims; ++d) { put_u64(hdr, (uint64_t) t.ne[d]); }
+        // (the real dims: ggml-org writes trailing ones, and the engine reads an EXL3 expert set only as 3 dims)
+        uint32_t nd = t.n_dims;
+        while (nd > 1 && t.ne[nd - 1] == 1) { --nd; }
+        put_u32(hdr, nd);
+        for (uint32_t d = 0; d < nd; ++d) { put_u64(hdr, (uint64_t) t.ne[d]); }
         put_u32(hdr, p.type);
         put_u64(hdr, p.offset);
     }
