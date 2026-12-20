@@ -52,6 +52,7 @@ struct mixed_plan_options {
     bool          explicit_layer_split    = false;
     int           lead_exp_pct            = -1;  // -1: auto (fill spare lead VRAM), 0..100: cap %
     int           mtp_lead_exp_pct        = -1;  // the same cap for the MTP block alone (-1: lead_exp_pct decides)
+    int           mtp_pool_exp_pct        = -1;  // plan_tp_mixed: cap % of the MTP block's experts in the helper's pool
     int64_t       expert_cache_mib        = -1;  // -1: auto, >=0: MiB cap across leads
 };
 
@@ -525,10 +526,13 @@ inline tp_mixed_plan_result plan_tp_mixed(const std::vector<uint64_t> & lead_fre
         }
     }
 
-    // 3. The helper's pool: the MTP block's spill, then the trunk blocks' rest evenly.
+    // 3. The helper's pool: the MTP block's spill, then the trunk blocks' rest evenly.  (mtp_pool_exp_pct: at most
+    //    that share of the MTP block in the pool - its colder experts go to the tiers, the pool's bytes to the trunk)
     uint64_t helper_avail = helper_free_bytes;
     if (mtp_moe && mtp_on_leads < mc.n_exp) {
-        const uint32_t take = (uint32_t) std::min<uint64_t>(mc.n_exp - mtp_on_leads, helper_avail / mc.mtp_pair_bytes);
+        uint32_t want = mc.n_exp - mtp_on_leads;
+        if (opt.mtp_pool_exp_pct >= 0) { want = std::min(want, pct_share(opt.mtp_pool_exp_pct)); }
+        const uint32_t take = (uint32_t) std::min<uint64_t>(want, helper_avail / mc.mtp_pair_bytes);
         res.mtp_helper_exp  = take;
         helper_avail       -= (uint64_t) take * mc.mtp_pair_bytes;
     }

@@ -363,6 +363,13 @@ void test_tp_mixed_plan() {
         // a pool smaller than the drafter: it takes what fits, the trunk gets none of the pool
         const auto q = nc::plan_tp_mixed(lead_free, 2ull * GiB, mh, o);
         assert(q.mtp_helper_exp == (uint32_t) ((2ull * GiB) / mh.mtp_pair_bytes) && q.total_helper_exp == 0);
+        // MAYA_NC_MTP_EXPERTS_POOL=75: 384 of the drafter's experts in the pool, its other 128 to the tiers, and
+        // their bytes to the trunk's experts
+        o.mtp_pool_exp_pct = 75;
+        const auto r = nc::plan_tp_mixed(lead_free, helper_free, mh, o);
+        assert(r.mtp_helper_exp == 384 && r.total_lead_exp == p0.total_lead_exp);
+        assert(r.total_helper_exp == (helper_free - 384ull * mh.mtp_pair_bytes) / pb);
+        assert(r.total_helper_exp > p.total_helper_exp);
     }
     std::cout << "[PASS] Tensor-parallel leads + helper (plan_tp_mixed)\n";
 }
