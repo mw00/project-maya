@@ -4177,26 +4177,41 @@ struct Model::Impl {
         return true;
     }
 
+    static bool parse_mtp_quant(const char* mv, bool allow_off, int& ty, std::string& tag, std::string& err) {
+        if (mv == nullptr || *mv == '\0') return false;
+        std::string s(mv);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (allow_off && (s == "none" || s == "off" || s == "0" || s == "exl3")) return false;
+        if (s == "mxfp4" || s == "4") { ty = gg::kTypeMXFP4; tag = "mxfp4"; return true; }
+        if (s == "q2_k" || s == "q2") { ty = gg::iq::kQ2_K; tag = "q2_k"; return true; }
+        if (s == "iq2_xxs" || s == "iq2") { ty = gg::iq::kIQ2_XXS; tag = "iq2_xxs"; return true; }
+        if (s == "iq2_xs") { ty = gg::iq::kIQ2_XS; tag = "iq2_xs"; return true; }
+        if (s == "iq2_s") { ty = gg::iq::kIQ2_S; tag = "iq2_s"; return true; }
+        if (s == "iq3_xxs") { ty = gg::iq::kIQ3_XXS; tag = "iq3_xxs"; return true; }
+        if (s == "iq3_s") { ty = gg::iq::kIQ3_S; tag = "iq3_s"; return true; }
+        if (s == "q3_k" || s == "q3") { ty = gg::iq::kQ3_K; tag = "q3_k"; return true; }
+        if (s == "iq4_xs") { ty = gg::iq::kIQ4_XS; tag = "iq4_xs"; return true; }
+        err = "DS4_MTP_QUANT=" + s +
+              " not supported (use mxfp4, q2_k, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q3_k, or iq4_xs)";
+        return false;
+    }
+
+    static bool mtp_quant_requested() {
+        int ty = 0;
+        std::string tag, err;
+        return parse_mtp_quant(ds4_env("DS4_MTP_QUANT"), true, ty, tag, err);
+    }
+
     // Compact exact-F32 MTP routed experts (e.g. AdrienBrault model.fitq: 52.8 GiB F32) to MXFP4 (default, ~7.2 GB)
-    // or a lower-bit ggml type via DS4_MTP_QUANT=q2_k|iq2_xxs|iq2_s|iq3_xxs|q3_k (cached under <pack>/mtp-<tag>-L<il>.bin).
+    // or a lower-bit ggml type via DS4_MTP_QUANT=q2_k|iq2_xxs|iq2_xs|iq2_s|iq3_xxs|iq3_s|q3_k|iq4_xs
+    // (cached under <pack>/mtp-<tag>-L<il>.bin).
     bool expert_layout_mtp_f32(Layer& l, std::string& err) {
         const std::string P = l.name + "ffn.experts.";
         const char* parts[3] = {"w1", "w3", "w2"};
         int ty = gg::kTypeMXFP4;
         std::string tag = "mxfp4";
         if (const char* mv = ds4_env("DS4_MTP_QUANT"); mv != nullptr && *mv != '\0') {
-            std::string s(mv);
-            for (char& c : s) c = (char) std::tolower((unsigned char) c);
-            if (s == "mxfp4" || s == "4") { ty = gg::kTypeMXFP4; tag = "mxfp4"; }
-            else if (s == "q2_k" || s == "q2") { ty = gg::iq::kQ2_K; tag = "q2_k"; }
-            else if (s == "iq2_xxs" || s == "iq2") { ty = gg::iq::kIQ2_XXS; tag = "iq2_xxs"; }
-            else if (s == "iq2_s") { ty = gg::iq::kIQ2_S; tag = "iq2_s"; }
-            else if (s == "iq3_xxs") { ty = gg::iq::kIQ3_XXS; tag = "iq3_xxs"; }
-            else if (s == "q3_k" || s == "q3") { ty = gg::iq::kQ3_K; tag = "q3_k"; }
-            else {
-                err = "DS4_MTP_QUANT=" + s + " not supported (use mxfp4, q2_k, iq2_xxs, iq2_s, iq3_xxs, or q3_k)";
-                return false;
-            }
+            if (!parse_mtp_quant(mv, false, ty, tag, err)) return false;
         }
         const size_t part_b[3] = {
             (size_t) g.ff * gg::type_row_bytes(ty, g.dim),
@@ -4234,7 +4249,8 @@ struct Model::Impl {
             if (ty != gg::kTypeMXFP4) {
                 if (!gg::f32_quant_init(ty, g.dim, err) || !gg::f32_quant_init(ty, g.ff, err)) return false;
             }
-            const bool need_imat = ty == gg::iq::kIQ2_XXS || ty == gg::iq::kIQ2_S || ty == gg::iq::kIQ3_XXS;
+            const bool need_imat = ty == gg::iq::kIQ2_XXS || ty == gg::iq::kIQ2_XS || ty == gg::iq::kIQ2_S ||
+                                   ty == gg::iq::kIQ3_XXS || ty == gg::iq::kIQ3_S;
             const std::vector<float> imat(need_imat ? (size_t) std::max(g.ff, g.dim) : 0u, 1.0f);
             std::fprintf(stderr, "ds4: compacting %s exact-F32 MTP experts -> %s (%.2f GiB -> %.2f GiB, cached at %s)...\n",
                          l.name.c_str(), tag.c_str(),
@@ -4295,6 +4311,201 @@ struct Model::Impl {
         return true;
     }
 
+    // Re-quantize EXL3 MTP routed experts (e.g. 6-bit EXL3 -> IQ2_XXS / IQ2_S / IQ3_XXS / Q2_K / Q3_K / MXFP4)
+    // via DS4_MTP_QUANT=<type> to free VRAM on the drafter GPU (cached under <pack>/mtp-<tag>-L<il>.bin).
+    bool expert_layout_mtp_exl3(Layer& l, int ty, const std::string& tag, std::string& err) {
+        const std::string P = l.name + "ffn.experts.";
+        const char* parts[3] = {"w1", "w3", "w2"};
+        const size_t part_b[3] = {
+            (size_t) g.ff * gg::type_row_bytes(ty, g.dim),
+            (size_t) g.ff * gg::type_row_bytes(ty, g.dim),
+            (size_t) g.dim * gg::type_row_bytes(ty, g.ff),
+        };
+        size_t off = 0;
+        for (int r = 0; r < 3; ++r) {
+            l.lay.trellis[r] = off;
+            l.lay.suh[r] = l.lay.svh[r] = off;
+            l.lay.gg_type[r] = ty;
+            off += align256(part_b[r]);
+        }
+        l.lay.fmt = gg::kFmtMXFP4;
+        l.n_cls = 1;
+        std::string why;
+        if (!lane_fmt_ok(l, why)) {
+            err = P + ": MTP quant " + tag + " unsupported on CPU lane: " + why;
+            return false;
+        }
+        l.blob = off;
+        const size_t total_b = (size_t) l.n_exp * l.blob;
+
+        const uint64_t magic = 0x33584D4Dull ^ (uint64_t) ty;
+        const std::string cpath = o.pack + "/mtp-" + tag + "-L" + std::to_string(l.il) + ".bin";
+        auto buf = std::make_shared<std::vector<uint8_t>>(total_b);
+        bool loaded_cache = false;
+        if (std::FILE* f = std::fopen(cpath.c_str(), "rb")) {
+            uint64_t hdr[2] = {};
+            if (std::fread(hdr, 8, 2, f) == 2 && hdr[0] == magic && hdr[1] == (uint64_t) total_b) {
+                loaded_cache = std::fread(buf->data(), 1, total_b, f) == total_b;
+            }
+            std::fclose(f);
+        }
+        if (loaded_cache) {
+            std::fprintf(stderr, "ds4: loaded cached %s MTP experts (%s, %.2f GiB from %s)\n",
+                         l.name.c_str(), tag.c_str(),
+                         (double) total_b / (1024.0 * 1024.0 * 1024.0), cpath.c_str());
+        } else {
+            if (devs.empty()) {
+                err = P + ": DS4_MTP_QUANT on EXL3 requires an active GPU to reconstruct MTP matrices";
+                return false;
+            }
+            if (ty != gg::kTypeMXFP4) {
+                if (!gg::f32_quant_init(ty, g.dim, err) || !gg::f32_quant_init(ty, g.ff, err)) return false;
+            }
+            const bool need_imat = ty == gg::iq::kIQ2_XXS || ty == gg::iq::kIQ2_XS || ty == gg::iq::kIQ2_S ||
+                                   ty == gg::iq::kIQ3_XXS || ty == gg::iq::kIQ3_S;
+            const std::vector<float> imat(need_imat ? (size_t) std::max(g.ff, g.dim) : 0u, 1.0f);
+
+            size_t max_tr = 0, max_suh = 0, max_svh = 0, src_b = 0;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const std::string E = P + std::to_string(e) + ".";
+                for (int r = 0; r < 3; ++r) {
+                    const Tensor* tr = pk.get(E + parts[r] + ".trellis");
+                    const Tensor* suh = pk.get(E + parts[r] + ".suh");
+                    const Tensor* svh = pk.get(E + parts[r] + ".svh");
+                    if (tr == nullptr || suh == nullptr || svh == nullptr || pk.get(E + parts[r] + ".mul1") == nullptr) {
+                        err = E + parts[r] + ": not an EXL3 (mul1) matrix";
+                        return false;
+                    }
+                    if (tr->shape.size() < 3 || tr->shape[2] % 8 != 0 || !x3::k2_supported((int) tr->shape[2] / 8, 2)) {
+                        err = E + parts[r] + ": unsupported EXL3 trellis shape for DS4_MTP_QUANT";
+                        return false;
+                    }
+                    max_tr = std::max<size_t>(max_tr, tr->bytes);
+                    max_suh = std::max<size_t>(max_suh, suh->bytes);
+                    max_svh = std::max<size_t>(max_svh, svh->bytes);
+                    src_b += (size_t) tr->bytes + (size_t) suh->bytes + (size_t) svh->bytes;
+                }
+            }
+            const double t0 = now_ms();
+            std::fprintf(stderr, "ds4: compacting %s EXL3 MTP experts -> %s (%.2f GiB -> %.2f GiB, cached at %s)...\n",
+                         l.name.c_str(), tag.c_str(),
+                         (double) src_b / (1024.0 * 1024.0 * 1024.0),
+                         (double) total_b / (1024.0 * 1024.0 * 1024.0), cpath.c_str());
+
+            const size_t mat_elems = (size_t) g.dim * (size_t) g.ff;
+            uint32_t* d_tr = nullptr;
+            uint16_t *d_suh = nullptr, *d_svh = nullptr, *d_f16 = nullptr;
+            auto cleanup = [&] {
+                if (d_tr) cudaFree(d_tr);
+                if (d_suh) cudaFree(d_suh);
+                if (d_svh) cudaFree(d_svh);
+                if (d_f16) cudaFree(d_f16);
+            };
+            const Dev& d0 = devs[0];
+            if (cudaSetDevice(d0.id) != cudaSuccess ||
+                cudaMalloc((void**) &d_tr, max_tr) != cudaSuccess ||
+                cudaMalloc((void**) &d_suh, max_suh) != cudaSuccess ||
+                cudaMalloc((void**) &d_svh, max_svh) != cudaSuccess ||
+                cudaMalloc((void**) &d_f16, mat_elems * sizeof(uint16_t)) != cudaSuccess) {
+                cleanup();
+                err = P + ": temporary GPU allocation failed during DS4_MTP_QUANT";
+                return false;
+            }
+            std::vector<uint8_t> h_tr(max_tr), h_suh(max_suh), h_svh(max_svh);
+            constexpr int kBatch = 16;
+            const int nth = std::min(16, std::max(1, (int) std::thread::hardware_concurrency()));
+            std::vector<uint16_t> batch_f16((size_t) kBatch * 3u * mat_elems);
+
+            for (int e0 = 0; e0 < l.n_exp; e0 += kBatch) {
+                const int nb = std::min(kBatch, l.n_exp - e0);
+                for (int bi = 0; bi < nb; ++bi) {
+                    const int e = e0 + bi;
+                    const std::string E = P + std::to_string(e) + ".";
+                    for (int r = 0; r < 3; ++r) {
+                        const Tensor* tr = pk.get(E + parts[r] + ".trellis");
+                        const Tensor* suh = pk.get(E + parts[r] + ".suh");
+                        const Tensor* svh = pk.get(E + parts[r] + ".svh");
+                        const int k = r < 2 ? g.dim : g.ff, n = r < 2 ? g.ff : g.dim;
+                        if (!pk.read(*tr, h_tr.data()) || !pk.read(*suh, h_suh.data()) || !pk.read(*svh, h_svh.data())) {
+                            cleanup();
+                            err = E + parts[r] + ": read failed during DS4_MTP_QUANT";
+                            return false;
+                        }
+                        if (cudaMemcpyAsync(d_tr, h_tr.data(), tr->bytes, cudaMemcpyHostToDevice, d0.st) != cudaSuccess ||
+                            cudaMemcpyAsync(d_suh, h_suh.data(), suh->bytes, cudaMemcpyHostToDevice, d0.st) != cudaSuccess ||
+                            cudaMemcpyAsync(d_svh, h_svh.data(), svh->bytes, cudaMemcpyHostToDevice, d0.st) != cudaSuccess) {
+                            cleanup();
+                            err = E + parts[r] + ": H2D copy failed during DS4_MTP_QUANT";
+                            return false;
+                        }
+                        x3::Mat m{};
+                        m.trellis = d_tr;
+                        m.suh = d_suh;
+                        m.svh = d_svh;
+                        m.k = k;
+                        m.n = n;
+                        m.k2 = (int) tr->shape[2] / 8;
+                        m.cb = 2;
+                        m.ld = 0;
+                        x3::reconstruct_rows(m, d_f16, false, d0.st);
+                        uint16_t* dst16 = batch_f16.data() + ((size_t) bi * 3u + (size_t) r) * mat_elems;
+                        if (cudaMemcpyAsync(dst16, d_f16, (size_t) n * (size_t) k * sizeof(uint16_t),
+                                            cudaMemcpyDeviceToHost, d0.st) != cudaSuccess ||
+                            cudaStreamSynchronize(d0.st) != cudaSuccess) {
+                            cleanup();
+                            err = E + parts[r] + ": D2H copy/sync failed during DS4_MTP_QUANT";
+                            return false;
+                        }
+                    }
+                }
+                std::atomic<int> next_j{0};
+                const int nj = nb * 3;
+                std::vector<std::thread> th;
+                th.reserve((size_t) nth);
+                for (int ti = 0; ti < nth; ++ti) {
+                    th.emplace_back([&] {
+                        std::vector<float> ftmp(mat_elems);
+                        for (;;) {
+                            const int j = next_j.fetch_add(1);
+                            if (j >= nj) break;
+                            const int bi = j / 3, r = j % 3, e = e0 + bi;
+                            const int n = r < 2 ? g.ff : g.dim, k = r < 2 ? g.dim : g.ff;
+                            const size_t nel = (size_t) n * (size_t) k;
+                            const uint16_t* src16 = batch_f16.data() + (size_t) j * mat_elems;
+                            for (size_t i = 0; i < nel; ++i) ftmp[i] = f16_to_f32(src16[i]);
+                            uint8_t* dst = buf->data() + (size_t) e * l.blob + l.lay.trellis[r];
+                            if (ty == gg::kTypeMXFP4) {
+                                const size_t rb = gg::mx_row_bytes(k);
+                                for (int row = 0; row < n; ++row)
+                                    fq::quant_f32_to_mxfp4_row(ftmp.data() + (size_t) row * (size_t) k, k,
+                                                               dst + (size_t) row * rb);
+                            } else {
+                                gg::f32_quant_rows(ty, ftmp.data(), n, k, dst, need_imat ? imat.data() : nullptr);
+                            }
+                        }
+                    });
+                }
+                for (auto& t : th) t.join();
+            }
+            cleanup();
+            std::fprintf(stderr, "ds4: compacted %s EXL3 MTP experts -> %s in %.1f s\n",
+                         l.name.c_str(), tag.c_str(), (now_ms() - t0) / 1000.0);
+            const std::string tmp = cpath + ".tmp";
+            if (std::FILE* f = std::fopen(tmp.c_str(), "wb")) {
+                const uint64_t hdr[2] = {magic, (uint64_t) total_b};
+                const bool wr = std::fwrite(hdr, 8, 2, f) == 2 && std::fwrite(buf->data(), 1, total_b, f) == total_b;
+                std::fclose(f);
+                if (!wr || !os::replace_file(tmp, cpath)) std::remove(tmp.c_str());
+            }
+        }
+        l.mtp_mxfp4_buf = std::move(buf);
+        // Set synthetic file offsets (handled by read_mx via l.mtp_mxfp4_buf)
+        l.mx_file[0] = l.mx_file[1] = l.mx_file[2] = -2;
+        l.mx_off[0] = l.lay.trellis[0]; l.mx_off[1] = l.lay.trellis[1]; l.mx_off[2] = l.lay.trellis[2];
+        l.mx_stride[0] = l.mx_stride[1] = l.mx_stride[2] = l.blob;
+        return true;
+    }
+
     bool expert_layout(Layer& l, std::string& err) {
         if (pk.fitq_idx.get(l.name + "ffn.experts.0.w1") != nullptr)
             return expert_layout_fitq(l, err);
@@ -4302,6 +4513,15 @@ struct Model::Impl {
             return expert_layout_mtp_f32(l, err);
         if (const Tensor* t = pk.get(l.name + "ffn.experts.0.w1.weight"); t != nullptr && gg_type_of(t->dtype) > 0)
             return expert_layout_mx(l, err);
+        if (l.mtp) {
+            if (const char* mv = ds4_env("DS4_MTP_QUANT"); mv != nullptr && *mv != '\0') {
+                int ty = 0;
+                std::string tag;
+                if (parse_mtp_quant(mv, true, ty, tag, err))
+                    return expert_layout_mtp_exl3(l, ty, tag, err);
+                if (!err.empty()) return false;
+            }
+        }
         const std::string P = l.name + "ffn.experts.";
         const char* parts[3] = {"w1", "w3", "w2"};   // gate, up, down
         const char* pieces[3] = {".trellis", ".suh", ".svh"};
@@ -4636,7 +4856,8 @@ struct Model::Impl {
 #endif
                     );
             }
-            if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
+            const bool need_gg = pk.gguf || pk.fitq || (o.dspark && mtp_quant_requested());
+            if (!x3::prepare(d.st) || (need_gg && !gg::prepare(d.st))) {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
                 return false;
             }
@@ -11911,18 +12132,64 @@ struct Model::Impl {
         // (file_experts) the CPU lane's experts are not copied: the most-routed of them (the profile's share of their
         // layer) are read once, up to warm_bytes, so the page cache starts with them, and the VRAM ones' pages are
         // dropped from it again
+        // Upload any quantized MTP layers (DS4_MTP_QUANT on EXL3 packs, backed by l.mtp_mxfp4_buf) directly.
+        {
+            size_t mx_maxb = 0;
+            for (const Layer& l : L)
+                if (l.lay.fmt == gg::kFmtMXFP4) mx_maxb = std::max(mx_maxb, l.blob);
+            if (mx_maxb > 0) {
+                uint8_t *stage = nullptr, *stage2 = nullptr;
+                cudaHostAlloc((void**) &stage, mx_maxb, cudaHostAllocPortable);
+                cudaHostAlloc((void**) &stage2, mx_maxb, cudaHostAllocPortable);
+                bool ok = stage != nullptr && stage2 != nullptr;
+                std::string why = ok ? "" : "pinned staging alloc failed";
+                int cur_dev = -1;
+                for (const Layer& l : L) {
+                    if (l.lay.fmt != gg::kFmtMXFP4 || !ok) continue;
+                    for (int e = 0; e < l.n_exp && ok; ++e) {
+                        if (!helper_owned(l, e) && l.slot[(size_t) e] < 0) continue;
+                        if (!(ok = read_mx(l, e, stage))) { why = "read_mx failed"; break; }
+                        if (helper_owned(l, e)) {
+                            if (cur_dev != helper_id) { cudaSetDevice(helper_id); cur_dev = helper_id; }
+                            const cudaError_t ce = cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice);
+                            if (!(ok = (ce == cudaSuccess))) { why = cudaGetErrorString(ce); break; }
+                        }
+                        if (l.slot[(size_t) e] >= 0) {
+                            for (int m = 0; m < l.nm && ok; ++m) {
+                                const Layer& x = member(l, m);
+                                const Dev& d = devs[(size_t) x.dev];
+                                if (cur_dev != d.id) { cudaSetDevice(d.id); cur_dev = d.id; }
+                                if (l.nm > 1) blob_to_half(l, stage, m, stage2);
+                                const cudaError_t ce = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)),
+                                                                  l.nm > 1 ? stage2 : stage, unit(x), cudaMemcpyHostToDevice);
+                                if (!(ok = (ce == cudaSuccess))) why = cudaGetErrorString(ce);
+                            }
+                        }
+                    }
+                }
+                if (stage) cudaFreeHost(stage);
+                if (stage2) cudaFreeHost(stage2);
+                if (!ok) {
+                    err = "uploading quantized MTP experts: " + why;
+                    return false;
+                }
+            }
+        }
         struct Job {
             int layer, e;
         };
         std::vector<Job> jobs;
-        for (const Layer& l : L)
+        for (const Layer& l : L) {
+            if (l.lay.fmt == gg::kFmtMXFP4) continue;
             for (int e = 0; e < l.n_exp; ++e)
                 if (!file_experts || l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e});
+        }
         uint64_t warm = 0;
         if (file_experts) {
             std::vector<std::pair<double, Job>> cand;
             uint64_t cand_need = 0;
             for (const Layer& l : L) {
+                if (l.lay.fmt == gg::kFmtMXFP4) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];

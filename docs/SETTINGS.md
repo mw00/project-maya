@@ -1958,6 +1958,7 @@ choices. Opt-in until measured on GPUs.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_MARKOV_Q8` | off (0) | `1`: the DSpark markov head as Q8_0 blocks (half its bytes and memory; the drafts may change, the verified answers do not) |
+| `MAYA_DS4_MTP_QUANT` (`DS4_MTP_QUANT`) | `mxfp4` on F32 FITQ drafters; off (native EXL3) on EXL3 packs | re-quantizes DSpark routed experts (`mtp.*.ffn.experts.*`) on first load into `mxfp4`, `q2_k`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `q3_k`, or `iq4_xs` and caches them under `<pack>/mtp-<tag>-L<il>.bin` (on EXL3 3.5 bpw, `iq2_xxs` shrinks the 6-bit DSpark experts from 10.21 GB to 3.50 GB, freeing 6.71 GB of VRAM on the drafter GPU for extra trunk experts; every draft is still verified by the trunk) |
 
 `MAYA_DS4_DRAFT_GPU` instead names the GPU IDs printed at startup, including GPUs in different target TP groups.
 For a target split over a two-card group and a third card, `2` puts every drafter block on GPU 2; `0,1,2` puts one
