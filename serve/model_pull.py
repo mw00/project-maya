@@ -32,6 +32,7 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 DS4_1214_UD_ORDER = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
                      "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
 DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"),
+             ("1214-exl3", "LibertAIDAI"),
              # (unsloth's listed GGUFs of DeepSeek-V4.1-Flash-1214, smallest first: maya.DS4_1214_UD_LISTED)
              *((k, "unsloth") for k in DS4_1214_UD_ORDER if k not in Q.DS4_1214_RETIRED))
 DS4_MANUAL = (("gguf-q8", "unsloth"), ("gguf-q4", "unsloth"),
@@ -283,8 +284,10 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     for ident, fam, key, by in OTHER:
         if not _offered(fam, key, backend, ccs):
             continue
+        note = ("LibertAIDAI's EXL3 quant at 2.9 bits; reads pictures" if fam == "deepseek" and key == "1214-exl3"
+                else _note(fam, key, backend))
         out.append({"id": ident, "family": fam, "name": _other_name(fam, key), "group": "other", "by": by,
-                    "note": _note(fam, key, backend), "installed": (fam, key) in have,
+                    "note": note, "installed": (fam, key) in have,
                     "size_gb": sizes.get(key) if fam == "glm" else extra.get(ident),
                     **({"section": DS4_1214_SECTION} if fam == "deepseek" and key in Q.DS4_1214_QUANTS else {})})
     # GLM-5.3 (744B, glm-dsa): its downloads (maya.G53_MODELS) - NVIDIA from V100 on and AMD, not

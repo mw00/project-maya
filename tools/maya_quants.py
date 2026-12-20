@@ -437,7 +437,7 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "gguf-iq3_xxs"): "UD-IQ3_XXS", ("deepseek", "gguf-iq3_s"): "UD-IQ3_S",
           ("deepseek", "gguf-q3_k_xl"): "UD-Q3_K_XL",
           ("deepseek", "exl3-2.25"): "EXL3 2.25 bpw", ("deepseek", "exl3"): "EXL3 2.9 bpw",
-          ("deepseek", "exl3-3.5"): "EXL3 3.5 bpw",
+          ("deepseek", "exl3-3.5"): "EXL3 3.5 bpw", ("deepseek", "1214-exl3"): "EXL3 2.9 bpw",
           ("deepseek", "abliterated-128g"): "orcarouter Abliterated Mix-128G",
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
           ("deepseek", "gguf"): "GGUF", ("deepseek", "1214-gguf"): "GGUF",
@@ -462,7 +462,10 @@ DS4_1214_SHOWN = "DeepSeek V4.1 1214"
 DS4_1214_UD_QUANTS = tuple(("deepseek", f"1214-gguf-{k}", n, f"deepseek-1214-{n.lower()}") for k, n in (
     ("q8", "UD-Q8_K_XL"), ("q4", "UD-Q4_K_XL"), ("iq1_s", "UD-IQ1_S"), ("iq1_m", "UD-IQ1_M"), ("iq2_xxs", "UD-IQ2_XXS"),
     ("q2_k_xl", "UD-Q2_K_XL"), ("iq3_xxs", "UD-IQ3_XXS"), ("iq3_s", "UD-IQ3_S"), ("q3_k_xl", "UD-Q3_K_XL")))
-DS4_1214_QUANTS = ("1214-maya-xs", "1214-maya-s", "1214-maya-m") + tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
+# (a 1214 file set that is not one of Maya's tiers: its setup id, setup_id / config_stem read it)
+DS4_1214_OTHER_QUANTS = (("deepseek", "1214-exl3", "EXL3 2.9bpw", "deepseek-1214-exl3"),)
+DS4_1214_QUANTS = ("1214-maya-xs", "1214-maya-s", "1214-maya-m") + tuple(k for _, k, _, _ in DS4_1214_OTHER_QUANTS) + \
+                  tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
 # DeepSeek-V4.1-Flash-1214 by the model's own names: the model, its files then asked (Maya-XS / Maya-S / Maya-M on top -
 # maya.choose_ds4_1214_quant); resolve gives it as ("deepseek", DS4_1214_MODEL_KEY).
 DS4_1214_MODEL_KEY = "1214"
@@ -470,6 +473,9 @@ DS4_1214_MODEL_ALIASES = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "dee
 DS4_1214_ALIASES = ("deepseek-v4.1-flash-1214-maya-xs", "deepseek-v4.1-1214-maya-xs", "ds1214-maya-xs")
 DS4_1214_S_ALIASES = ("deepseek-v4.1-flash-1214-maya-s", "deepseek-v4.1-1214-maya-s", "ds1214-maya-s")
 DS4_1214_M_ALIASES = ("deepseek-v4.1-flash-1214-maya-m", "deepseek-v4.1-1214-maya-m", "ds1214-maya-m")
+# LibertAIDAI's 1214 EXL3 quant (the setup's --ds4-quant 1214-exl3): its setup id and the model's names
+DS4_1214_EXL3_ALIASES = ("deepseek-1214-exl3", "deepseek-v4.1-flash-1214-exl3", "deepseek-v4.1-1214-exl3",
+                         "ds1214-exl3")
 # Other publishers' DeepSeek-V4.1-Flash-1017 GGUFs (unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G /
 # Mix-256G) are no longer listed in the setup picker or the Models page (the owner, 16-17 Dec 2026); they still work
 # when added by name or by hand, and existing installs keep working.
@@ -487,6 +493,7 @@ MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s")
 SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-m"): DS4_1214_SHOWN,
+             ("deepseek", "1214-exl3"): DS4_1214_SHOWN,
              ("deepseek", "1214-gguf"): DS4_1214_SHOWN,
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_UD_QUANTS},
              ("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
@@ -546,7 +553,8 @@ def tier(family: str, key: str | None) -> str | None:
 
 def setup_id(family: str, key: str | None) -> str | None:
     """A Maya quant's setup id ("minimax-maya-xs"; unsloth's Qwen4 quants too, "qwen4-ud-q4_k_xl"), or None."""
-    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS, *DS4_1214_UD_QUANTS) if f == family and k == key), None)
+    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS, *DS4_1214_UD_QUANTS, *DS4_1214_OTHER_QUANTS)
+                 if f == family and k == key), None)
 
 
 def full_name(family: str, key: str | None) -> str | None:
@@ -610,6 +618,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "deepseek", "1214-maya-s"
     if low in DS4_1214_M_ALIASES:
         return "deepseek", "1214-maya-m"
+    if low in DS4_1214_EXL3_ALIASES:
+        return "deepseek", "1214-exl3"
     if low in DS4_1214_MODEL_ALIASES:                  # (the 1214 model itself: its files asked)
         return "deepseek", DS4_1214_MODEL_KEY
     for f, k, _, i in DS4_1214_UD_QUANTS:              # (unsloth's 1214 GGUFs: their setup ids and full names)

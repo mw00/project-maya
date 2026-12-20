@@ -350,6 +350,96 @@ def fake_pc(root: Path) -> list:
             patch.object(maya.S, "ram_gb", return_value=183.0), patch.object(maya, "CAL_STORE", root / "cal.json")]
 
 
+class Quant1214(unittest.TestCase):
+    """LibertAIDAI's DeepSeek-V4.1-Flash-1214 EXL3 quant at 2.9 bits: its own pinned manifest, the Engram tables from
+    DeepSeek's 1214 repo (they differ from 1017's), 1214's own BF16 vision tower for pictures, listed where EXL3 runs."""
+
+    def test_every_file_pinned(self):
+        m = maya.ds4_model("1214-exl3")
+        man = json.loads(maya.DS4_EXL3["1214-exl3"]["manifest"].read_text(encoding="utf-8"))
+        self.assertEqual(man["repo"], "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw")
+        self.assertEqual(man["revision"], "014871e1a8cb08053af54f803dca48f638f70a8d")
+        for n in ["config.json", "exl3_k_map.json", "model.safetensors.index.json", "tokenizer.json",
+                  "chat_template.jinja"] + [f"model-{i:05d}-of-00045.safetensors" for i in range(1, 46)] + \
+                 ["model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"]:
+            self.assertIn(n, m["files"])
+        for n, size in m["files"].items():
+            self.assertNotIn("/", n)
+            self.assertGreater(size, 0)
+            self.assertRegex(m["sha256"][n], r"^[0-9a-f]{64}$")
+        weights = sum(v for n, v in m["files"].items() if n not in m["sources"]) / 1e9
+        self.assertAlmostEqual(weights, 211.1, delta=0.1)
+        self.assertEqual(round(weights), maya.DS4_EXL3["1214-exl3"]["weights_gb"])
+        self.assertAlmostEqual(m["download_gb"], 414.1, delta=0.5)
+        self.assertIn("DeepSeek-V4.1-Flash-1214 in LibertAIDAI's EXL3 quant at 2.9 bits", m["about"])
+        self.assertIn("and vision tower", m["about"])      # (its own, BF16)
+        u = maya.file_url(m, "model-00001-of-00045.safetensors")
+        self.assertTrue(u.startswith("https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw/resolve/"
+                                     "014871e1a8cb08053af54f803dca48f638f70a8d/"))
+        u = maya.file_url(m, "model-00047-of-00048.safetensors")
+        self.assertTrue(u.startswith("https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/"
+                                     "1589ebaad349c28fa53ee02584ff0b48c1728522/"))
+        e29 = maya.ds4_model("exl3")
+        for n in m["sources"]:                             # (1214's tables are not 1017's)
+            self.assertNotEqual((m["files"][n], m["sha256"][n]), (e29["files"].get(n), e29["sha256"].get(n)))
+
+    def test_memory_and_folder(self):
+        q = maya.DS4_EXL3["1214-exl3"]
+        self.assertEqual((q["bits"], q["by"]), ("2.9", "LibertAIDAI"))
+        self.assertIsNone(q.get("tower"))                    # (its own tower is BF16)
+        self.assertGreater(q["memory_gb"], q["weights_gb"])
+        self.assertEqual(maya.ds4_memory_gb("1214-exl3"), float(q["memory_gb"]))
+        models = Path("/models")
+        self.assertEqual(maya.ds4_dir(args(), models, {}, "1214-exl3"),
+                         models / "DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw")
+        self.assertEqual(maya.Q.OTHERS[("deepseek", "1214-exl3")], "EXL3 2.9 bpw")
+        self.assertEqual(maya.Q.shown("deepseek", "1214-exl3", 414), "DeepSeek V4.1 1214 · EXL3 2.9 bpw (414 GB)")
+        self.assertEqual(maya.Q.setup_id("deepseek", "1214-exl3"), "deepseek-1214-exl3")
+        self.assertEqual(maya.Q.resolve("deepseek-1214-exl3"), ("deepseek", "1214-exl3"))
+        self.assertEqual(maya.Q.config_stem("deepseek", "1214-exl3"), "maya-deepseek-1214-exl3")
+
+    def test_offered_only_where_exl3_runs(self):
+        def offered(gpus, backend="cuda"):
+            rows = []
+
+            def pick(title, intro, opts, default, yes, *x):
+                rows.extend(opts)
+                return default
+            with patch.object(maya.S, "gpus", return_value=gpus), patch.object(maya, "choose", pick), \
+                    patch.object(maya.S, "UI", None), patch.object(maya, "mem_gb", return_value=(512.0, 512.0)):
+                maya.choose_ds4_1214_quant(args(backend=backend, ds4_1214=True), {})
+            return [r for r in rows if r[0].startswith("DeepSeek V4.1 1214 · EXL3")]
+        ex = offered([{"arch": 86}, {"arch": 70}])
+        self.assertEqual(len(ex), 1)
+        self.assertRegex(ex[0][0], r"^DeepSeek V4\.1 1214 · EXL3 2\.9 bpw \(414 GB\)$")
+        self.assertIn("LibertAIDAI", ex[0][2])
+        self.assertEqual(len(offered([{"arch": 70}])), 1)                  # (Volta)
+        self.assertEqual(offered([{"arch": 61}]), [])                       # (Pascal: no EXL3)
+        self.assertEqual(len(offered([], backend="hip")), 1)
+        self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="1214-exl3"), {}), "1214-exl3")   # (asked by name)
+
+    def test_config(self):
+        models = Path("/models")
+        d = Path(tempfile.mkdtemp())
+        quiet = [patch.object(maya, "ROOT", d), patch.object(maya, "say", lambda *a: None),
+                 patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None)]
+        for q in quiet:
+            q.start()
+        try:
+            p = maya.write_config_ds4(args(), {"gpus": [{"index": 0}, {"index": 1}]}, {}, d / "maya-ds4", 65536,
+                                      models, d, "1214-exl3")
+        finally:
+            for q in quiet:
+                q.stop()
+        self.assertEqual(p.name, "maya-deepseek-1214-exl3.json")
+        c = json.loads(p.read_text())
+        self.assertEqual(c["installer"]["ds4_quant"], "1214-exl3")
+        self.assertEqual(c["installer"]["quant"], maya.DS4_1214)
+        self.assertEqual(c["model_name"], maya.DS4_1214_MODEL_NAME)
+        self.assertEqual(maya.flag_value(c["args"], "--tp"), "2")
+        self.assertNotIn("--vision", c["args"])
+
+
 class Config(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
