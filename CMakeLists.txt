@@ -1,4 +1,4 @@
-﻿# Maya engine - top-level build (P1.S1).
+# Maya engine - top-level build (P1.S1).
 #
 # Targets (phase-1 Ă‚Â§P1.S1): `maya_artifact` (no CUDA dependency), `tests`.  `maya_plan` and the C++
 # `strata-pack` are added when their sources exist - a target with no sources would make the build graph
@@ -3097,6 +3097,8 @@ include(cmake/glm_dsa.cmake OPTIONAL)
 include(cmake/qwen4moe.cmake)
 # the NemoChonk engine (maya-nemochonk)
 include(cmake/nemochonk.cmake)
+# the Muse Glimmer engine (maya-glimmer)
+include(cmake/glimmer.cmake OPTIONAL)
 if(MAYA_CPU_X86 AND MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Clang")
   # (icx / clang-cl on Windows take MSVC's switches but, as clang, want each instruction set named:
   #  /arch:AVX512 has no VNNI / VBMI / BITALG, /arch:AVX2 has no AVX-VNNI, /arch:AVX has no F16C)
