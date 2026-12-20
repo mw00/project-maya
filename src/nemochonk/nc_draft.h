@@ -194,6 +194,8 @@ class lookup_drafter final : public drafter {
     void         begin(const int32_t * prompt, size_t n) override;
     void         wrote(int32_t tok) override;
     void         propose(const draft_query & q, draft_proposal & out) override;
+    void         propose_after(const int32_t * tail, size_t n_tail, int32_t n_max,
+                               std::vector<int32_t> & ext, int32_t & match_len) const;
 
     int32_t last_match() const { return match_; }  // the suffix length the last proposal matched (0: none)
 

@@ -23,9 +23,10 @@
 
 namespace nc {
 
-static constexpr uint32_t kNcRhMagic   = 0x4E435248u;  // "NCRH"
-static constexpr uint32_t kNcRhVersion = 1u;
-static constexpr uint32_t kNcRhSlots   = 2u;
+static constexpr uint32_t kNcRhMagic    = 0x4E435248u;  // "NCRH"
+static constexpr uint32_t kNcRhVersion  = 2u;
+static constexpr uint32_t kNcRhSlots    = 2u;
+static constexpr uint32_t kNcRhJobSlots = 64u;
 
 enum NcRhMode : uint32_t {
     NC_RH_MODE_COLD = 0u,  // Helper loads experts that did not fit in Lead VRAM (complementary VRAM extension)
@@ -60,6 +61,11 @@ struct alignas(64) NcRhHdr {
 
     alignas(64) std::atomic<uint64_t> job_seq;    // Incremented by Lead after writing job + input buffers
     alignas(64) std::atomic<uint64_t> done_seq;   // Written by Helper after writing output buffer
+    alignas(64) std::atomic<uint64_t> graph_job_base; // Base job_seq for full-graph multi-layer dispatch
+    alignas(64) std::atomic<uint64_t> pass_seq;   // Incremented by Lead once per full-pass graph launch
+    uint32_t                          pass_T;
+    uint32_t                          pass_n_layers;
+    int32_t                           pass_layers[kNcRhJobSlots];
     alignas(64) std::atomic<uint32_t> pack_seq32; // Written by Lead GPU pack kernel (mapped zero-copy D2H)
     std::atomic<uint32_t>             gpu_timeout; // Set by Lead GPU wait kernel if Helper timed out / died
 
@@ -111,10 +117,12 @@ struct NcRhRegion {
     // Optional GPU-mapped device pointers (via cudaHostRegisterMapped + cudaHostGetDevicePointer)
     uint8_t *           dev_base        = nullptr;
     volatile uint32_t * dev_pack_seq32  = nullptr;
+    volatile uint32_t * dev_quit        = nullptr;
     volatile uint32_t * dev_dead        = nullptr;
     volatile uint32_t * dev_gpu_timeout = nullptr;
-    volatile uint64_t * dev_job_seq     = nullptr;
-    volatile uint64_t * dev_done_seq    = nullptr;
+    volatile uint64_t * dev_job_seq        = nullptr;
+    volatile uint64_t * dev_done_seq       = nullptr;
+    volatile uint64_t * dev_graph_job_base = nullptr;
     float *             dev_slot_lat[kNcRhSlots] = {};
     int32_t *           dev_slot_ids[kNcRhSlots] = {};
     float *             dev_slot_wts[kNcRhSlots] = {};
@@ -133,7 +141,7 @@ struct NcRhRegion {
                                  size_t o_wts[kNcRhSlots], size_t o_out[kNcRhSlots]) {
         size_t off = align_page(sizeof(NcRhHdr));
         o_jobs     = off;
-        off       += align_page(sizeof(NcRhJob) * kNcRhSlots);
+        off       += align_page(sizeof(NcRhJob) * kNcRhJobSlots);
         const size_t mask_b = (size_t) (n_layer + 1u) * (size_t) n_exp;
         o_lmask    = off;
         off       += align_page(mask_b);
@@ -178,10 +186,12 @@ struct NcRhRegion {
         dev_base = dbase;
         if (!dbase) {
             dev_pack_seq32  = nullptr;
+            dev_quit        = nullptr;
             dev_dead        = nullptr;
             dev_gpu_timeout = nullptr;
-            dev_job_seq     = nullptr;
-            dev_done_seq    = nullptr;
+            dev_job_seq        = nullptr;
+            dev_done_seq       = nullptr;
+            dev_graph_job_base = nullptr;
             for (uint32_t s = 0; s < kNcRhSlots; ++s) {
                 dev_slot_lat[s] = nullptr;
                 dev_slot_ids[s] = nullptr;
@@ -191,10 +201,12 @@ struct NcRhRegion {
             return;
         }
         dev_pack_seq32  = reinterpret_cast<volatile uint32_t *>(dbase + offsetof(NcRhHdr, pack_seq32));
+        dev_quit        = reinterpret_cast<volatile uint32_t *>(dbase + offsetof(NcRhHdr, quit));
         dev_dead        = reinterpret_cast<volatile uint32_t *>(dbase + offsetof(NcRhHdr, dead));
         dev_gpu_timeout = reinterpret_cast<volatile uint32_t *>(dbase + offsetof(NcRhHdr, gpu_timeout));
-        dev_job_seq     = reinterpret_cast<volatile uint64_t *>(dbase + offsetof(NcRhHdr, job_seq));
-        dev_done_seq    = reinterpret_cast<volatile uint64_t *>(dbase + offsetof(NcRhHdr, done_seq));
+        dev_job_seq        = reinterpret_cast<volatile uint64_t *>(dbase + offsetof(NcRhHdr, job_seq));
+        dev_done_seq       = reinterpret_cast<volatile uint64_t *>(dbase + offsetof(NcRhHdr, done_seq));
+        dev_graph_job_base = reinterpret_cast<volatile uint64_t *>(dbase + offsetof(NcRhHdr, graph_job_base));
         for (uint32_t s = 0; s < kNcRhSlots; ++s) {
             dev_slot_lat[s] = reinterpret_cast<float *>(dbase + off_lat[s]);
             dev_slot_ids[s] = reinterpret_cast<int32_t *>(dbase + off_ids[s]);
