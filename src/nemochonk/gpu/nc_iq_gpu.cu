@@ -1916,6 +1916,83 @@ __global__ __launch_bounds__(256) void moe_iq_tiled_dp4a_kernel(
 }
 #endif
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// Decode and MTP verify (T <= 8) on CUDA GPUs without WMMA, IQ3_S experts in VRAM: a block copies ROWS consecutive rows
+// of one routed expert (contiguous bytes) into shared memory with 16-byte loads, then each warp unpacks a row once
+// (codebook in shared memory) and dots it with every (token, expert) pair routed to that expert. The per-pair kernels
+// re-read and re-unpack an expert for every token of a verify window, and their scattered byte loads leave the P40 at
+// ~100 GB/s; a 6-token window here costs about half as much. Same int8 products and order as iq_dot8_dp4a per 32 values.
+template <int NB, int ROWS, bool DOWN>
+__global__ __launch_bounds__(256) void moe_iq3s_staged_dp4a_kernel(
+        const uint8_t * __restrict__ W, uint64_t expert_stride, int n_out, int k,
+        const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+        const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+        const float * __restrict__ wts, const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        float * __restrict__ y, bool wave_local) {
+    constexpr int B = 110, RB = NB * B, BYTES = ROWS * RB, N16 = BYTES / 16, n_in = NB * 256;
+    static_assert(BYTES % 16 == 0, "a tile is a whole number of 16-byte words");
+    extern __shared__ int4 s_rows[];
+    __shared__ uint32_t s_tab[512];
+    const int u = (int) blockIdx.y;
+    if (u >= *d_n_uniq) { return; }
+    const int tid = (int) threadIdx.x;
+    for (int i = tid; i < 512; i += 256) { s_tab[i] = iq_ldg_u32(&iq3s_grid[i]); }
+    const int4 * src = reinterpret_cast<const int4 *>(W + (uint64_t) uniq_eids[u] * expert_stride + (size_t) blockIdx.x * BYTES);
+    #pragma unroll 4
+    for (int i = tid; i < N16; i += 256) { s_rows[i] = __ldg(&src[i]); }
+    __syncthreads();
+    const uint8_t * s8 = reinterpret_cast<const uint8_t *>(s_rows);
+    const int warp = tid >> 5, lane = tid & 31, ib = lane >> 2, l = lane & 3;
+    const int p0 = exp_off[u], p1 = exp_off[u + 1];
+    for (int rr = warp; rr < ROWS; rr += 8) {
+        int32_t wl[NB], wh[NB];
+        float   db[NB];
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            const uint8_t * blk = s8 + rr * RB + b * B;
+            const float    d  = __half2float(*reinterpret_cast<const __half *>(blk));
+            const uint32_t sc = blk[106 + (ib >> 1)];
+            db[b] = d * (float) (1 + 2 * (int) ((ib & 1) ? (sc >> 4) : (sc & 15u)));
+            const uint32_t q2 = *reinterpret_cast<const uint16_t *>(blk + 2 + 8 * ib + 2 * l);
+            const uint32_t hb = blk[66 + ib], sg = blk[74 + 4 * ib + l];
+            wl[b] = iq_sgn4(s_tab[(q2 & 255u) | ((hb << (8 - 2 * l)) & 256u)], sg);
+            wh[b] = iq_sgn4(s_tab[(q2 >> 8) | ((hb << (7 - 2 * l)) & 256u)], sg >> 4);
+        }
+        const int row = (int) blockIdx.x * ROWS + rr;
+        for (int c = p0; c < p1; ++c) {
+            const int32_t pr    = sorted_pairs[c];
+            const int     in_i  = DOWN ? (wave_local ? c : pr) : pr / k;
+            const int     out_i = DOWN ? pr : (wave_local ? c : pr);
+            const int32_t * xt  = reinterpret_cast<const int32_t *>(xq + (size_t) in_i * n_in);
+            const float *   dt  = xd + (size_t) in_i * (n_in >> 5);
+            float acc = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                const int  bi = b * 8 + ib;
+                const int2 xv = __ldg(reinterpret_cast<const int2 *>(xt + bi * 8 + 2 * l));
+                int32_t dp = __dp4a(wl[b], xv.x, 0);
+                dp         = __dp4a(wh[b], xv.y, dp);
+                acc += (db[b] * __ldg(&dt[bi])) * (float) dp;
+            }
+            acc = iq_warp_sum(acc);
+            if (lane == 0) { y[(size_t) out_i * (size_t) n_out + (size_t) row] = DOWN ? wts[pr] * acc : iq_clamped_relu2(acc); }
+        }
+    }
+}
+
+template <int NB, int ROWS, bool DOWN>
+static void launch_iq3s_staged(const uint8_t * W, uint64_t expert_stride, int n_out, int k, int max_u,
+                               const int32_t * uniq_eids, const int32_t * exp_off, const int32_t * sorted_pairs,
+                               const int32_t * d_n_uniq, const float * wts, const void * xq, const float * xd,
+                               float * y, bool wave_local, cudaStream_t st) {
+    const dim3 grid((unsigned) (n_out / ROWS), (unsigned) max_u, 1u);
+    moe_iq3s_staged_dp4a_kernel<NB, ROWS, DOWN><<<grid, 256, (size_t) ROWS * NB * 110, st>>>(
+        W, expert_stride, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts,
+        static_cast<const int8_t *>(xq), xd, y, wave_local);
+    NC_IQ_CK(cudaGetLastError());
+}
+#endif
+
 // Dispatch macro across all 10 supported IQ/K super-block types.
 #define NC_IQ_DISPATCH(TYPE, FN, ...)                                          \
     switch (TYPE) {                                                            \
@@ -2428,6 +2505,41 @@ void iq_gpu_d2h(void * dst, const void * src, size_t bytes) {
 
 void iq_gpu_sync() { NC_IQ_CK(cudaDeviceSynchronize()); }
 
+
+bool iq_gpu_staged_supported(uint32_t type, bool down, int n_in, int n_out, const uint8_t * W,
+                             const uint8_t * const * table, uint64_t expert_stride) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (type != T_IQ3_S || table != nullptr || ((uintptr_t) W & 15u) != 0 || (expert_stride & 15u) != 0) { return false; }
+    if (down) { return (n_in == 2048 || n_in == 4096) && (n_out % 16) == 0; }
+    return n_in == 768 && (n_out % 32) == 0;
+#else
+    (void) type; (void) down; (void) n_in; (void) n_out; (void) W; (void) table; (void) expert_stride;
+    return false;
+#endif
+}
+
+void iq_gpu_launch_moe_staged_dp4a(bool down, const uint8_t * W, uint64_t expert_stride, int n_in, int n_out, int k,
+                                   int max_u, const int32_t * uniq_eids, const int32_t * exp_off,
+                                   const int32_t * sorted_pairs, const int32_t * d_n_uniq, const float * wts,
+                                   const void * xq, const float * xd, float * y, bool wave_local, void * stream) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (!down) {
+        launch_iq3s_staged<3, 32, false>(W, expert_stride, n_out, k, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                                         nullptr, xq, xd, y, wave_local, st);
+    } else if (n_in == 2048) {
+        launch_iq3s_staged<8, 16, true>(W, expert_stride, n_out, k, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                                        wts, xq, xd, y, wave_local, st);
+    } else {
+        launch_iq3s_staged<16, 16, true>(W, expert_stride, n_out, k, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                                         wts, xq, xd, y, wave_local, st);
+    }
+#else
+    (void) down; (void) W; (void) expert_stride; (void) n_in; (void) n_out; (void) k; (void) max_u; (void) uniq_eids;
+    (void) exp_off; (void) sorted_pairs; (void) d_n_uniq; (void) wts; (void) xq; (void) xd; (void) y; (void) wave_local;
+    (void) stream;
+#endif
+}
 
 bool iq_gpu_tiled_supported(uint32_t type) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
