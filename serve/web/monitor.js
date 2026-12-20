@@ -513,9 +513,11 @@ function gpuLayers(g, eng) {
 }
 // the KV cache streams from RAM only beyond its VRAM window (DeepSeek's engine: a window as long as the context)
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
-function gpuSegs(g, eng, restLabel = "CUDA and the rest") {
+// (maya-glimmer is a dense model: its VRAM lines have no expert pool - the pool row is not drawn for it)
+const denseEngine = (eng) => !!(eng && eng.engine_kind === "glimmer");
+export function gpuSegs(g, eng, restLabel = "CUDA and the rest") {
   const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP" : dsparkEngine(eng) ? "DSpark" : "";
-  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
+  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || (d.key === "pool" && !denseEngine(eng)) || d.key === "kv")
     .map((d) => ({key: d.key, bytes: p[d.key] || 0,
                   label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.key === "rest" ? restLabel : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
@@ -541,13 +543,13 @@ function gpuDetail(g, segs, m) {
   const inUse = live.state !== "idle" ? (live.prompt_tokens || 0) + (live.generated || 0)
               : last ? (last.prompt_tokens || 0) + (last.output_tokens || 0) : 0;
   const sub = {
-    weights: "attention, shared experts and the other dense tensors",
+    weights: denseEngine(eng) ? "attention, FFN and the other dense tensors" : "attention, shared experts and the other dense tensors",
     kv: (kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
         (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : ""),
-    act: "one token's working buffers",
+    act: denseEngine(eng) ? "llama.cpp's compute buffers: a prompt chunk and the drafts' verify batch" : "one token's working buffers",
     prompt: "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
-    drafter: [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
+    drafter: [g.drafter ? `${denseEngine(eng) ? "weights and its KV cache" : "weights"} ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
     pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
     helper: "separate helper expert pool; CPU backing available for fallback",
     vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",

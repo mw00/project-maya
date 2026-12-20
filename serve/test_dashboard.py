@@ -904,6 +904,25 @@ console.log(JSON.stringify({
         self.assertIn("GB of GPU 1 sit idle", got["both"])
         self.assertTrue(got["plain"].endswith("GB of GPU 0 are free: a restart gives the pools about 400 more experts."))
 
+    def test_glimmer_gpu_map_draws_no_expert_pool(self):
+        # maya-glimmer is dense (no routed experts): its VRAM lines carry weights / KV / compute buffers / drafter and
+        # no pool - the GPU map draws no Expert pool row for it (an engine with experts still gets one), and its
+        # drafter is named DFlash2
+        got = self.node("""
+const {gpuSegs} = await import(web + "/monitor.js");
+const G = 2 ** 30;
+const gl = {engine_kind: "glimmer", dflash: 1, max_context: 524288};
+const g = {dev: 0, total: 24 * G, free: 1 * G, ctx: 524288, layers: [0, 27], slots: 0,
+           parts: {weights: 13 * G, kv: 3 * G, act: 4 * G, drafter: 3 * G, pool: 0, rest: 1 * G}};
+const segs = gpuSegs(g, gl);
+const other = gpuSegs({dev: 0, total: 24 * G, free: 4 * G, parts: {weights: G, kv: 0, pool: 9 * G}}, {engine_kind: "glm-fast"});
+console.log(JSON.stringify({keys: segs.map((s) => s.key), labels: segs.map((s) => s.label),
+  other: other.map((s) => s.key)}));""")
+        self.assertEqual(got["keys"], ["weights", "kv", "act", "drafter", "rest", "free"])
+        self.assertEqual(got["labels"][0], "Model weights")
+        self.assertEqual(got["labels"][3], "Drafter (DFlash2)")
+        self.assertIn("pool", got["other"])
+
     def test_amd_tb_apu_labels_and_names(self):
         # "What fills the GPUs" on AMD/Thunderbolt/APU vs NVIDIA: TB link format, built-in APU, HIP vs CUDA rest label,
         # and AMD card names never stripped to an empty string

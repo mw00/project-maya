@@ -109,6 +109,7 @@ struct options {
     int         draft_n = -1;         // draft tokens per block (default: the drafter's block_size - 1)
     std::string drafting = "auto";    // auto | off
     int         slots = 4;            // conversation slots: KV caches kept, matched by prompt prefix (LRU beyond)
+    int         stat_every = 8;       // a STAT line every N generated tokens (0: none) - the Monitor's live figures
 };
 
 static const char * USAGE =
@@ -132,6 +133,7 @@ static const char * USAGE =
     "  --draft-n N              draft tokens per block, 1..block_size-1 (default: block_size-1)\n"
     "  --drafting auto|off      use the --draft drafter, or decode plain tokens (default auto)\n"
     "  --slots N                conversation caches kept for prefix reuse across sessions (default 4, 1..8)\n"
+    "  --stat-every N           a STAT line (live decode rate, DFlash2 drafts kept) every N tokens (default 8, 0: none)\n"
     "  --parallel N             conversations at once (only 1 supported)\n"
     "  --ablate F | --ablate-default on|off   accepted (no ablation direction in this engine)\n"
     "  --layer-split L          accepted (llama.cpp splits the layers itself: --tensor-split)\n"
@@ -175,6 +177,12 @@ static bool parse_args(int argc, char ** argv, options & o, std::string & err) {
             long long v = 0;
             if (i + 1 >= argc || !to_int(argv[++i], v) || v < 1 || v > 8) { err = "--slots needs a number from 1 to 8"; return false; }
             o.slots = (int) v;
+            continue;
+        }
+        if (a == "--stat-every") {
+            long long v = 0;
+            if (i + 1 >= argc || !to_int(argv[++i], v) || v < 0) { err = "--stat-every needs a number from 0 up"; return false; }
+            o.stat_every = (int) v;
             continue;
         }
         if (a == "--layer-split") { if (i + 1 < argc) { ++i; } continue; }    // llama.cpp splits: --tensor-split
@@ -274,6 +282,7 @@ struct draft_state {
 struct engine_state {
     int                   chunk = 2048;
     int                   ubatch = 512;
+    int                   stat_every = 8;    // a STAT line every N generated tokens (0: none)
     llama_model *         model = nullptr;
     llama_context *       ctx = nullptr;
     const llama_vocab *   vocab = nullptr;
@@ -292,6 +301,10 @@ struct engine_state {
     int active_slot = -1;
     uint64_t clock = 0;
     draft_state           draft;
+    // the Monitor's map of the GPUs (VRAM lines): each GPU's free bytes before the target model loaded (llama.cpp's
+    // default layer split weighs the devices by them) and --tensor-split as given (empty: by free memory)
+    std::vector<size_t> gpu_free_before;
+    std::vector<float>  split;
 
     // the queue of stdin lines (a reader thread feeds it; the generation loop drains STOP between steps)
     std::mutex              q_mu;
@@ -926,6 +939,20 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
     const double t_spec0 = now_ms();
     double t_trim = 0.0;
     bool spec_ran = false;
+    // STAT, every stat_every tokens: the decode rate over this request and, while DFlash2 drafts, the drafts it kept
+    // of those offered (the Monitor's live Speculation figure: serve/web/server.js speculationView, the GLM protocol's
+    // STAT line)
+    const int stat_every = S->stat_every > 0 ? S->stat_every : 0;
+    auto stat_text = [&]() -> std::string {
+        const double ms = now_ms() - t_dec;
+        std::string st = fmt("STAT tok_s=%.2f ms_tok=%.3f",
+                             ms > 0.0 ? (double) n_gen * 1000.0 / ms : 0.0,
+                             n_gen > 0 ? ms / (double) n_gen : 0.0);
+        if (spec_ran) {
+            st += fmt(" draft_acc=%lld draft_off=%lld", draft_accepted, draft_offered);
+        }
+        return st + "\n";
+    };
     if (S->draft.enabled && sp.think_budget <= 0 && max_new > 1) {
         // DFlash speculative decoding: the target samples every emitted token itself (the same sampler as the plain
         // loop), so the answers are the target's own; a block of drafts accepted in one batched decode is the speed.
@@ -940,6 +967,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             emit(fmt("T %d\n", (int) tok));
             recent.push_back(tok);
             ++n_gen;
+            if (stat_every > 0 && n_gen % stat_every == 0) { emit(stat_text()); }
             if (llama_vocab_is_eog(S->vocab, tok)) { finish = "stop"; }
             else if (n_gen >= max_new) { finish = "length"; }
             else if (poll_interrupt(S, quit)) { finish = "cancel"; }
@@ -977,6 +1005,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
                 emit(fmt("T %d\n", (int) tok));
                 recent.push_back(tok);
                 ++n_gen;
+                if (stat_every > 0 && n_gen % stat_every == 0) { emit(stat_text()); }
                 id_last = tok;
                 if (llama_vocab_is_eog(S->vocab, tok)) { finish = "stop"; break; }
                 if (n_gen >= max_new) { finish = "length"; break; }
@@ -994,6 +1023,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             t_verify += now_ms() - tv0;
             if (!ok_verify) { finish = "cancel"; break; }
             int M = 0;                             // accepted draft tokens
+            const long long n_gen_before = n_gen;
             llama_token last = id_last;
             std::vector<llama_token> emitted;
             emitted.reserve((size_t) nv);
@@ -1017,14 +1047,15 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
                 }
                 break;                             // all drafts accepted: a is the bonus token
             }
-            if (!emitted.empty()) {
-                std::string tls;
-                tls.reserve(emitted.size() * 10);
-                for (llama_token x : emitted) { tls += fmt("T %d\n", (int) x); }
-                emit(tls);
-            }
             draft_offered += n_draft;
             draft_accepted += M;
+            if (!emitted.empty()) {
+                std::string tls;
+                tls.reserve(emitted.size() * 12);
+                for (llama_token x : emitted) { tls += fmt("T %d\n", (int) x); }
+                if (stat_every > 0 && n_gen / stat_every != n_gen_before / stat_every) { tls += stat_text(); }
+                emit(tls);
+            }
             // keep the KV caches exactly: the decoded prefix, id_last, the M accepted drafts
             const int keep = off + 1 + M;
             const double tt0 = now_ms();
@@ -1069,6 +1100,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             seqv.push_back(tok);
             recent.push_back(tok);
             ++n_gen;
+            if (stat_every > 0 && n_gen % stat_every == 0) { emit(stat_text()); }
             pending = true;
             if (llama_vocab_is_eog(S->vocab, tok)) { finish = "stop"; break; }
             if (n_gen >= max_new) { finish = "length"; break; }
@@ -1107,6 +1139,120 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// the Monitor's map of the GPUs (serve/gpu_map.py): what each part of the model holds on each card, from llama.cpp's
+// own accounting (llama_get_memory_breakdown: the model's weights, the KV cache and the compute buffers each buffer
+// type holds) and the layers llama.cpp gave each device (the split arithmetic of llama_model_base::load_tensors)
+struct gpu_vram {
+    int         dev = 0;
+    std::string pci;
+    bool        integrated = false;
+    size_t      total = 0, free = 0;
+    size_t      weights = 0, kv = 0, act = 0, drafter = 0;
+    int         layer_a = -1, layer_b = -1;   // [a, b) in the model's numbering; -1: no layers
+};
+
+static int model_device_index(engine_state * S, ggml_backend_dev_t dev) {
+    if (!dev) { return -1; }
+    const int n = llama_model_n_devices(S->model);
+    for (int i = 0; i < n; ++i) {
+        if (llama_model_get_device(S->model, i) == dev) { return i; }
+    }
+    return -1;
+}
+
+// one context's memory onto the GPUs: the target's (weights, KV cache, compute buffers) or the drafter's, all three
+// parts as the drafter's; a buffer type that is no model device's (the CPU's, the host-mapped token embedding table
+// and the other host buffers: read from RAM) adds to `host`
+static void add_context_memory(engine_state * S, llama_context * ctx, bool is_draft, std::vector<gpu_vram> & g,
+                               size_t & host) {
+    if (!ctx) { return; }
+    const llama_memory_breakdown mb = llama_get_memory_breakdown(ctx);
+    for (const auto & e : mb) {
+        const llama_memory_breakdown_data & d = e.second;
+        const int i = model_device_index(S, ggml_backend_buft_get_device(e.first));
+        if (i < 0 || i >= (int) g.size()) {
+            host += d.model + d.context + d.compute;
+            continue;
+        }
+        if (is_draft) {
+            g[(size_t) i].drafter += d.model + d.context + d.compute;
+        } else {
+            g[(size_t) i].weights += d.model;
+            g[(size_t) i].kv      += d.context;
+            g[(size_t) i].act     += d.compute;
+        }
+    }
+}
+
+// the layers llama.cpp puts on each device: cumulative splits of --tensor-split, or of the devices' free memory when
+// none was given; the model's layers and its output layer (n_layer + 1) share the GPUs by those splits
+static void assign_layers(engine_state * S, const options & o, std::vector<gpu_vram> & g) {
+    const int n_dev = (int) g.size();
+    if (n_dev <= 0) { return; }
+    const int n_layer_all    = (int) llama_model_n_layer(S->model);
+    const int n_gl           = (int) o.ngl;
+    const int i_gpu_start    = std::max(n_layer_all + 1 - n_gl, 0);
+    const int act_gpu_layers = std::min(n_gl, n_layer_all + 1);
+    if (act_gpu_layers <= 0) { return; }
+    std::vector<float> splits((size_t) n_dev, 1.0f);
+    for (int i = 0; i < n_dev; ++i) {
+        splits[(size_t) i] = i < (int) S->split.size() && S->split[(size_t) i] > 0.0f
+                                 ? S->split[(size_t) i]
+                                 : (i < (int) S->gpu_free_before.size()
+                                        ? (float) S->gpu_free_before[(size_t) i] : 1.0f);
+    }
+    float sum = 0.0f;
+    for (int i = 0; i < n_dev; ++i) { sum += splits[(size_t) i]; splits[(size_t) i] = sum; }
+    for (int i = 0; i < n_dev; ++i) { splits[(size_t) i] /= sum; }
+    for (int il = 0; il < n_layer_all; ++il) {
+        if (il < i_gpu_start) { continue; }
+        const float x = (float) (il - i_gpu_start) / (float) act_gpu_layers;
+        const int d = (int) (std::upper_bound(splits.begin(), splits.end(), x) - splits.begin());
+        if (d >= 0 && d < n_dev) {
+            gpu_vram & r = g[(size_t) d];
+            if (r.layer_a < 0) { r.layer_a = il; }
+            r.layer_b = il + 1;
+        }
+    }
+}
+
+// the VRAM lines before READY: what each part of the model holds on each card, measured now (the Monitor's "What fills
+// the GPU" card, the GLM engine's VramReport format: serve/gpu_map.py)
+static void emit_vram_lines(engine_state * S, const options & o) {
+    const int n_dev = llama_model_n_devices(S->model);
+    std::vector<gpu_vram> g((size_t) std::max(n_dev, 0));
+    for (int i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t dev = llama_model_get_device(S->model, i);
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(dev, &props);
+        gpu_vram & r = g[(size_t) i];
+        r.dev        = i;
+        r.pci        = props.device_id ? props.device_id : "";
+        r.integrated = props.type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        r.total      = props.memory_total;
+        r.free       = props.memory_free;
+    }
+    size_t host = 0;
+    add_context_memory(S, S->ctx, false, g, host);
+    add_context_memory(S, S->draft.ctx, true, g, host);
+    assign_layers(S, o, g);
+    std::string out;
+    for (const gpu_vram & r : g) {
+        out += fmt("VRAM dev=%d pci=%s%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=0 act=%llu drafter=%llu "
+                   "window=0 pool=0 tail=0 borrow=0 vision=0 slots=0 ctx=%lld layers=%d-%d\n",
+                   r.dev, r.pci.empty() ? "-" : r.pci.c_str(), r.integrated ? " integrated=1" : "",
+                   (unsigned long long) r.total, (unsigned long long) r.free, (unsigned long long) r.weights,
+                   (unsigned long long) r.kv, (unsigned long long) r.act, (unsigned long long) r.drafter,
+                   (long long) llama_n_ctx(S->ctx), r.layer_a, r.layer_b);
+    }
+    emit(out);
+    if (host > 0) {
+        say(fmt("maya-glimmer: %.2f GiB of weights on the host (RAM): the token embedding table and the CPU-side "
+                "buffers, one row looked up per token", (double) host / (double) (1ull << 30)));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // model + context
 static bool load_model(engine_state * S, const options & o, std::string & err) {
     llama_model_params mp = llama_model_default_params();
@@ -1126,6 +1272,19 @@ static bool load_model(engine_state * S, const options & o, std::string & err) {
             a = b + 1;
         }
         if (!ts.empty()) { mp.tensor_split = ts.data(); }
+    }
+    S->split = ts;
+
+    // the GPUs' free memory before the model loads: llama.cpp's default layer split (no --tensor-split) weighs the
+    // devices by it, and the Monitor's map (assign_layers) repeats the split
+    S->gpu_free_before.clear();
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type t = ggml_backend_dev_type(dev);
+        if (t != GGML_BACKEND_DEVICE_TYPE_GPU && t != GGML_BACKEND_DEVICE_TYPE_IGPU) { continue; }
+        size_t fr = 0, tot = 0;
+        ggml_backend_dev_memory(dev, &fr, &tot);
+        S->gpu_free_before.push_back(fr);
     }
 
     S->model = llama_model_load_from_file(o.model.c_str(), mp);
@@ -1160,6 +1319,7 @@ static bool load_model(engine_state * S, const options & o, std::string & err) {
 
     S->chunk = o.chunk;
     S->ubatch = o.ubatch;
+    S->stat_every = o.stat_every;
     S->batch = llama_batch_init(std::max(o.chunk, 1), 0, 1);
     S->batch_cap = std::max(o.chunk, 1);
     if (!load_draft(S, o, mp, err)) {
@@ -1229,6 +1389,7 @@ int main(int argc, char ** argv) {
     if (!o.mmproj.empty()) {
         say("maya-glimmer: " + o.mmproj + ": image input is not enabled in this engine yet (text only)");
     }
+    emit_vram_lines(&S, o);
     say(fmt("maya-glimmer: session is up (serve, context %d)", n_ctx));
     emit(fmt("READY %d stop\n", n_ctx));
 

@@ -24,6 +24,10 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
   (`--slots N`, default 4) are kept: the active one lives in the KV context, the others are parked in host RAM
   (`llama_state_seq_get_data` / `set_data`) and matched by prompt prefix - switching between sessions restores a
   session's cache instead of reading its prompt again (LRU beyond `--slots`; a brand-new session reads its prompt once).
+  It also reports the Monitor's figures: the GPU map ("What fills the GPU") from `VRAM` lines measured at load
+  (llama.cpp's `llama_get_memory_breakdown`: each GPU's model weights, KV cache, compute buffers and the DFlash2
+  drafter, with the layers each card holds) and `STAT tok_s=.. ms_tok=.. draft_acc=.. draft_off=..` every
+  `--stat-every` (8) tokens for the live decode rate and the Speculation card.
 - **Build:** `cmake/glimmer.cmake` adds the `maya-glimmer` target, linked to a llama.cpp build
   (`MAYA_GLIMMER_LLAMA_DIR`).  `-DMAYA_GLIMMER_ONLY=ON` builds just this target.
 - **Chat format:** the model's own template (`tools/glimmer/chat_template.jinja`, copied from the GGUF) is the
@@ -201,6 +205,7 @@ here).
 - `--draft F` — DFlash drafter GGUF (e.g. `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`): speculative decoding;
   `--draft-n N` draft tokens per block (default block_size-1 = 15; 0 disables); `--drafting auto|off`
 - `--slots N` - conversation caches kept for prefix reuse across sessions (default 4, 1..8); parked in host RAM
+- `--stat-every N` - a STAT line (live decode rate, DFlash2 drafts kept) every N generated tokens (default 8; 0: none)
 - `--mmproj F` is accepted but image input is **not enabled** in this engine yet (text only).
 - `--ablate`, `--layer-split`, `--reserve-gb`, `--parallel > 1`: accepted/ignored (single conversation, no ablation).
 - `--info` prints what the loader sees; `--version`, `--licence`.
