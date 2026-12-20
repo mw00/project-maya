@@ -10229,7 +10229,7 @@ struct Model::Impl {
                 // (the RAM store holds a file item's expert: copied out of its slot by io as a RAM-tier one is - the
                 //  same bytes, no read - and pinned until the copy has landed; DS4_STORE_FLOW=0: read as before)
                 if (store_flow && it.ram == nullptr && it.hsrc == nullptr && it.keep == nullptr && store_reads(l, it.e))
-                    it.sto = store->acquire(l.il, it.e);
+                    it.sto = store->acquire(l.il, it.e, false);
                 int nj = 0;
                 for (int r = 0; r < 3; ++r) {
                     if (it.sto >= 0) {
@@ -12562,15 +12562,20 @@ struct Model::Impl {
         c.budget = (size_t) bytes;
         c.floor = (size_t) (std::max(0.0, store_env("DS4_STORE_FLOOR_GB", 4.0)) * 1e9);
         c.grow_room = std::max(c.floor, (size_t) (std::max(0.0, store_env("DS4_STORE_GROW_GB", 8.0)) * 1e9));
-        c.policy = o.ssd_policy == 1 ? ExpertStore::kLfu : ExpertStore::kLru;
+        c.policy = o.ssd_policy == 2 ? ExpertStore::kHyp
+                 : o.ssd_policy == 1 ? ExpertStore::kLfu
+                                     : ExpertStore::kLru;
         if (const char* v = ds4_env("DS4_STORE_POLICY")) {   // explicit env overrides CLI flag for A/B sweeps
             const std::string pol(v);
-            if (pol == "lfu") c.policy = ExpertStore::kLfu;
+            if (pol == "hyp" || pol == "hyperbolic") c.policy = ExpertStore::kHyp;
+            else if (pol == "lfu") c.policy = ExpertStore::kLfu;
             else if (pol == "lru") c.policy = ExpertStore::kLru;
         }
-        const double dec = store_env("DS4_STORE_DECAY", (double) c.decay);
+        const double def_dec = c.policy == ExpertStore::kHyp ? 0.98 : (double) c.decay;
+        const double dec = store_env("DS4_STORE_DECAY", def_dec);
         if (std::isfinite(dec) && dec > 0.0 && dec <= 1.0) c.decay = (float) dec;
         c.decay_every = std::max(0, (int) store_env("DS4_STORE_DECAY_EVERY", (double) c.decay_every));
+        c.hyp_k = std::max(1, std::min(256, (int) store_env("DS4_STORE_HYP_K", (double) c.hyp_k)));
         c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
 #if defined(_WIN32)
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
@@ -12716,7 +12721,7 @@ struct Model::Impl {
         std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts across %zu size classes (avg %.1f MB, %.1f GB; "
                              "the CPU lane reads %zu in place), %s, %d readers, %s; below %.1f GB of free RAM it gives RAM back\n",
                      store->slots_max(), store->num_classes(), avg_sb / 1e6, store->budget_bytes() / 1e9, lane,
-                     c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
+                     c.policy == ExpertStore::kHyp ? "hyp" : c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
                      direct ? "reads past the page cache" : "reads through the page cache (no unbuffered handle)",
                      c.floor / 1e9);
         if (store_env("DS4_STORE_PRELOAD", 1.0) != 0) {

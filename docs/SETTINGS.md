@@ -1357,7 +1357,7 @@ any other I/O. `--ssd-cache` gives that RAM to a store of whole experts instead:
   unbuffered reads fail - some USB bridges refuse them - is read through the page cache from then on, and the log says
   so; on Windows through the files' ordinary handles, so there the page cache still sees the reads - see
   `DS4_STORE_UNBUFFERED`);
-- when it is full, `--ssd-policy` decides which expert gives way: `lru` the least recently asked for, `lfu` the least
+- when it is full, `--ssd-policy` decides which expert gives way: `lru` the least recently asked for, `hyp` the lowest heat divided by age since last ask, `lfu` the least
   asked for lately (its count decays); never one a token is computing;
 - at load it is filled with the profile's hottest CPU-lane experts, then (`DS4_STORE_SPARE`) with the VRAM experts the
   profile counts least - the ones the expert cache gives back to the CPU lane first - and an expert that leaves VRAM is
@@ -1387,9 +1387,10 @@ The `DS4_STORE_*` settings go in a config's `"env"`, or as `MAYA_DS4_STORE_*` in
 | Setting | Default | |
 | --- | --- | --- |
 | `--ssd-cache GB\|auto\|off` (or `DS4_STORE_GB`) | off | the store's size in GB, at most every expert it could hold; `auto`: the free RAM at load (after VRAM's experts and any RAM copies) less `DS4_STORE_ROOM_GB`, not started under 4 GB |
-| `--ssd-policy lru\|lfu` (or `DS4_STORE_POLICY`) | `lru` | which expert gives way when it is full |
-| `DS4_STORE_DECAY` | `0.9` | LFU heat multiplier applied every `DS4_STORE_DECAY_EVERY` asks of a layer (valid range `(0, 1]`). |
-| `DS4_STORE_DECAY_EVERY` | `256` | Number of asks in a layer between LFU heat decays (`0` disables decay). |
+| `--ssd-policy lru\|lfu\|hyp` (or `DS4_STORE_POLICY`) | `lru` | which expert gives way when it is full (`hyp` / `hyperbolic`: sampled hyperbolic decay score) |
+| `DS4_STORE_DECAY` | `0.9` (`0.98` for `hyp`) | heat multiplier applied every `DS4_STORE_DECAY_EVERY` asks of a layer (valid range `(0, 1]`). |
+| `DS4_STORE_DECAY_EVERY` | `256` | Number of asks in a layer between heat decays (`0` disables decay). |
+| `DS4_STORE_HYP_K` | `64` | Number of random slots sampled per eviction under `hyp` (1 to 256). |
 | `DS4_STORE_ROOM_GB` | 12 | `auto` leaves this much of the free RAM to the system and the owner's programs |
 | `DS4_STORE_FLOOR_GB` | 4 | below this much free RAM the store gives chunks back |
 | `DS4_STORE_GROW_GB` | 8 | a new chunk only while this much RAM stays free beside it |

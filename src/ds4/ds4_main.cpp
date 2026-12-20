@@ -136,7 +136,7 @@ void usage() {
                  "           [--suffix-draft N]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
                  "           [--parallel N (--serve: N conversations at once)]\n"
-                 "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu]]   (the in-place experts in a RAM store; opt-in)\n"
+                 "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu|hyp]]   (the in-place experts in a RAM store; opt-in)\n"
                  "           [--ablate DIRECTION.gguf|ADAPTER.gguf [--ablate-layer N] [--ablate-scale F]\n"
                  "            [--ablate-default on|off]]   (--serve: GEN ablate=0|1 per request)\n"
                  "           (--ids I,J,... | @FILE [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
@@ -4563,11 +4563,11 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--ssd-policy") {
             const std::string v = val("--ssd-policy");
-            if (v != "lru" && v != "lfu") {
-                std::fprintf(stderr, "--ssd-policy needs lru or lfu, not \"%s\"\n", v.c_str());
+            if (v != "lru" && v != "lfu" && v != "hyp" && v != "hyperbolic") {
+                std::fprintf(stderr, "--ssd-policy needs lru, lfu, or hyp, not \"%s\"\n", v.c_str());
                 return 2;
             }
-            o.ssd_policy = v == "lfu" ? 1 : 0;
+            o.ssd_policy = (v == "hyp" || v == "hyperbolic") ? 2 : v == "lfu" ? 1 : 0;
         } else if (a == "--experts") o.experts = (int) num("--experts", 1, 256, true);
         else if (a == "--images") images = val("--images");
         else if (a == "--encode-image") enc_rgb = val("--encode-image");
