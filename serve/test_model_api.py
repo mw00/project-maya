@@ -616,7 +616,7 @@ class NemoChonkFlash(unittest.TestCase):
         self.assertEqual(man["repo"], "Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw")
         self.assertEqual(man["mtp"]["experts"]["repo"], "jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold")
         self.assertEqual(man["env"]["MAYA_NC_DENSE_EXL3"], "1")
-        self.assertEqual(len(man["env"]), 22)
+        self.assertEqual(len(man["env"]), 23)
         self.assertEqual(sum(1 for n in man["files"] if n.endswith(".safetensors")), 36)
 
     def test_row_only_when_pinned(self):

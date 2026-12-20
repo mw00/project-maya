@@ -1,5 +1,5 @@
 {
- "_": "Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) on maya-nemochonk (maya.py's set_up_nemochonk_flash): Mia-AiLab's EXL3 quant at 3.0 bits, every file pinned to a revision with its size and sha256 (the repo's README.md is not needed and not listed). The setup packs it into Maya's split GGUF on this machine (tools/nemochonk/pack_exl3.py --dense exl3 --consume: each source shard is deleted once the parts that need it are written and verified) and builds the drafter from ggml-org's MXFP4 MTP sidecar (also the pack's tokenizer source) and TensorFold's calibrated EXL3 MTP experts (tools/nemochonk/tf_mtp_pack.cpp). The row is offered once every pin is filled: a value starting TODO(pins) keeps it off the setup's list and the Models page.",
+ "_": "Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) on maya-nemochonk (maya.py's set_up_nemochonk_flash): Mia-AiLab's EXL3 quant at 3.0 bits, every file pinned to a revision with its size and sha256 (the repo's README.md is not needed and not listed). The setup packs it into Maya's split GGUF on this machine (tools/nemochonk/pack_exl3.py --dense exl3 --consume: each source shard is deleted once the parts that need it are written and verified) and builds the drafter from ggml-org's MXFP4 MTP sidecar (also the pack's tokenizer source) and TensorFold's calibrated EXL3 MTP experts (tools/nemochonk/tf_mtp_pack.cpp). The row is offered once every pin is filled: a pin left as a TODO placeholder keeps it off the setup's list and the Models page.",
  "name": "NemoChonk-Flash-422B-A24B-Preview",
  "format": "nemochonk-exl3",
  "license": "the repo's LICENSE.md",
@@ -200,10 +200,10 @@
   },
   "experts": {
    "repo": "jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold",
-   "revision": "TODO(pins)",
+   "revision": "a7e493922a446aff79e747df55be4edbe2600685",
    "file": "head-mtp.safetensors",
    "bytes": 3803917608,
-   "sha256": "TODO(pins)"
+   "sha256": "c13c3232a62cb5e390fccf2f6fe5480e9564957224a7c7890bb0c34c6c46d6dc"
   },
   "out": "mtp-NemoChonk-Flash-422B-A24B-TF-EXL3.gguf"
  },
@@ -234,6 +234,7 @@
   "MAYA_NC_HELPER_DRAFT": "1",
   "MAYA_NC_MTP_MIN_K": "1",
   "MAYA_NC_TP_EXP_OVERLAP": "1",
-  "MAYA_NC_LAUNCH_FIRST": "1"
+  "MAYA_NC_LAUNCH_FIRST": "1",
+  "MAYA_NC_DECODE_HELPER_ALL": "0"
  }
 }
