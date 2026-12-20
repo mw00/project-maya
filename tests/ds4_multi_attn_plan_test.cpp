@@ -155,9 +155,14 @@ int main() {
     check_plan({3, 3, 3, 3}, {10, 200, 125, 4096}, win, false);
     check_plan({9, 1}, {120, 7}, win, false);
     check_plan({16}, {3}, win, false);
+    // 32-row verify windows (4x6 and 8x4) and 20-25 row drafter blocks
+    check_plan({6, 6, 6, 6}, {10, 200, 125, 4096}, win, false);
+    check_plan({4, 4, 4, 4, 4, 4, 4, 4}, {10, 125, 128, 512, 1000, 4096, 65536, 131072}, win, false);
     // drafter blocks
     check_plan({4, 4, 4}, {0, 60, 3000}, win, true);
     check_plan({5, 5, 5}, {127, 128, 129}, win, true);
+    check_plan({5, 5, 5, 5}, {0, 60, 127, 3000}, win, true);
+    check_plan({5, 5, 5, 5, 5}, {0, 60, 127, 128, 3000}, win, true);
 
     std::mt19937 rng(1234);
     for (int it = 0; it < 20000; ++it) {

@@ -2087,7 +2087,9 @@ struct Model::Impl {
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
-    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 16;   // windows up to this (16 = every window: a row's bits no longer depend on its window's size; 8 before - windows of 9-16 took the host-routed path, another rounding)
+    static constexpr int kScoresRows = 16;   // d.scores / d.bm row cap (saves 75 MB/GPU at 1M ctx; indexer slices T > 16)
+    static_assert(pcie::kPullEnt == kWin * kPicks, "pcie::kPullEnt must match kWin * kPicks");
+    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : kWin;   // windows up to this (kWin = every window: a row's bits no longer depend on its window's size)
     // a layer on one GPU with every expert in its VRAM leaves the host out of its decode: no CPU lane part to wait
     // for, so no mailbox seq and no wait - each wait is a round trip through the host (on Windows HIP, ~1 ms a
     // layer).  DS4_HOST_FREE=0: every layer through the host as before (the same tokens either way)
@@ -5635,11 +5637,11 @@ struct Model::Impl {
                       dalloc(d, d.kvr, W * g.hd, err) && dalloc(d, d.ckr, W * g.hd, err) &&
                       dalloc(d, d.cgr, W * g.hd, err) && dalloc(d, d.latent, W * g.hd, err) &&
                       dalloc(d, d.ikr, W * g.ix_hd, err) && dalloc(d, d.iq, W * g.ix_heads * g.ix_hd, err) &&
-                      dalloc(d, d.iw, W * 64, err) && dalloc(d, d.scores, W * cap, err) &&
+                      dalloc(d, d.iw, W * 64, err) && dalloc(d, d.scores, (size_t) kScoresRows * cap, err) &&
                       dalloc(d, d.tks.val, kTksRows * tks_p() * g.ix_topk, err) &&
                       dalloc(d, d.tks.idx, kTksRows * tks_p() * g.ix_topk, err) &&
                       dalloc(d, d.tks.cnt, kTksRows * tks_p(), err) && dalloc(d, d.tks.kth, kTksRows * tks_p(), err) &&
-                      dalloc(d, d.bm, W * bm_stride(), err) && dalloc(d, d.o, W * g.heads * g.hd, err) &&
+                      dalloc(d, d.bm, (size_t) kScoresRows * bm_stride(), err) && dalloc(d, d.o, W * g.heads * g.hd, err) &&
                       dalloc(d, d.oa, W * g.o_groups * g.o_lora, err) && dalloc(d, d.ao, W * D, err) &&
                       dalloc(d, d.mix, W * 32, err) && dalloc(d, d.a_pre, W * 8, err) && dalloc(d, d.a_post, W * 8, err) &&
                       dalloc(d, d.a_comb, W * 64, err) && dalloc(d, d.f_pre, W * 8, err) &&
@@ -5690,7 +5692,7 @@ struct Model::Impl {
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
-            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, (size_t) 4 * kWin, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
@@ -21159,7 +21161,7 @@ struct Model::Impl {
     // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's.  The two cannot share a launch (gg::mv's
     // jobs are dense only: it refuses fmt 0), so a list with both is split - an EXL3 pack whose attn.wq_a / wkv /
     // compressor.wkv are not all one kind (Mia-AiLab's 1214 v3: 11 matrices kept F16) sends one launch each.
-    static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
+    static bool mv_any_one(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
         bool has_fq = false, has_other = false;
         for (int i = 0; i < n; ++i) {
             if (j[i].m->fmt == fq::kFmtFITQ) has_fq = true;
@@ -21184,6 +21186,38 @@ struct Model::Impl {
                 return p != nullptr ? gg::mv(dense, nd, s, p) : gg::mv(dense, nd, s);
             },
             [s](const x3::MvJob* exl3, int ne) { return x3::mv(exl3, ne, s); });
+    }
+    static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
+        int max_c = 0;
+        for (int i = 0; i < n; ++i) max_c = std::max(max_c, j[i].ncol);
+        if (max_c <= x3::kMaxMvCols) return mv_any_one(j, n, s, pre);
+        for (int c0 = 0; c0 < max_c; c0 += x3::kMaxMvCols) {
+            x3::MvJob sub[x3::kMaxMvJobs];
+            int ns = 0;
+            int slice_c = 0;
+            for (int i = 0; i < n; ++i) {
+                if (j[i].ncol <= c0) continue;
+                const int nc = std::min(x3::kMaxMvCols, j[i].ncol - c0);
+                x3::MvJob q = j[i];
+                q.xf = j[i].xf + (size_t) c0 * j[i].xf_cs;
+                q.y = j[i].y + (size_t) c0 * j[i].y_cs;
+                q.ncol = nc;
+                sub[ns++] = q;
+                slice_c = std::max(slice_c, nc);
+            }
+            gg::PreQ8 sp{};
+            const gg::PreQ8* spp = nullptr;
+            if (pre != nullptr && c0 + slice_c <= pre->rows) {
+                sp = *pre;
+                sp.x = pre->x + (size_t) c0 * (size_t) pre->k;
+                sp.q = pre->q + (size_t) c0 * (size_t) pre->k;
+                sp.d = pre->d + (size_t) c0 * (size_t) (pre->k / 32);
+                sp.rows = slice_c;
+                spp = &sp;
+            }
+            if (ns > 0 && !mv_any_one(sub, ns, s, spp)) return false;
+        }
+        return true;
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
@@ -21674,9 +21708,14 @@ struct Model::Impl {
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
+    int win_max() const {
+        for (const Layer& l : L)
+            if (l.n_exp > 0 && l.lay.fmt == 0) return std::min(kWin, 16);   // EXL3 win_experts scratch cap
+        return kWin;
+    }
     bool can_draft_multi(const int* sv, int n) const {
-        const int T = g.d_block;
-        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
+        const int T = g.d_block, wm = win_max();
+        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > wm || n * (T + 1) > wm + 2 ||
             dump_d != nullptr || lend_broken)
             return false;
         for (int c = 0; c < n; ++c) {
@@ -22104,8 +22143,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, T, sp, h);
-            maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 2 * kWin, hd.st);   // (the T rows at once)
+            CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -22128,7 +22167,7 @@ struct Model::Impl {
                                    cudaMemcpyHostToDevice, hd.st));
             }
             for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
-            CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(cudaMemcpyAsync(d_ints + 3 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -22140,8 +22179,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, n, sp, h);
-            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 3 * kWin, d_ints + 2 * kWin, hd.st, hr, h);
+            CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -24570,8 +24609,9 @@ struct Model::Impl {
         logits_all = false;
         const bool every = logits_rows > kWin;
         std::vector<float> acc, row;
-        for (int a = 0; a < n; a += kWin) {
-            const int T = std::min(kWin, n - a);
+        const int wm = win_max();
+        for (int a = 0; a < n; a += wm) {
+            const int T = std::min(wm, n - a);
             if (!forward(tokens + a, T, every ? T : (a + T == n ? logits_rows : 0), err)) return false;
             if (every) {
                 if (!logits(row)) {
@@ -27913,56 +27953,70 @@ struct Model::Impl {
                     bool restrict_ = false;
                     for (int t = 0; t < T; ++t)
                         restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
-                    if (l.uses_cand && restrict_) {
-                        Rows cl{};   // the candidate positions of each query: its blocks x blk
-                        int nmax = 0;
-                        for (int t = 0; t < T; ++t) {
-                            cl.n[t] = lim.n[t];
-                            cl.k[t] = wp.cand[l.il][r0 + t];
-                            nmax = std::max(nmax, wp.cand[l.il][r0 + t] * g.cand_blk);
+                    for (int b0 = 0; b0 < T; b0 += kScoresRows) {
+                        const int nb = std::min(kScoresRows, T - b0);
+                        const float* iq_b = d.iq + (size_t) b0 * (size_t) g.ix_heads * g.ix_hd;
+                        const float* iw_b = d.iw + (size_t) b0 * 64;
+                        int* cand_b = cand_r + (size_t) b0 * cand_stride();
+                        int* topk_b = topk_r + (size_t) b0 * topk_stride();
+                        Rows lim_b{};
+                        int clen_b = 0;
+                        for (int t = 0; t < nb; ++t) {
+                            lim_b.n[t] = lim.n[b0 + t];
+                            lim_b.k[t] = lim.k[b0 + t];
+                            clen_b = std::max(clen_b, lim_b.n[t]);
                         }
-                        index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
-                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
-                        if (index_check)
-                            index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
-                        Rows tr{};
-                        for (int t = 0; t < T; ++t) {
-                            tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
-                            tr.k[t] = lim.k[t];
-                        }
-                        topk(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s,
-                             &d.tks);
-                    } else {
-                        index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
-                                    lim, d.scores, ss, s);
-                        if (index_check)
-                            index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
-                        if (l.cand_src) {
-                            Rows cr{};
-                            for (int t = 0; t < T; ++t) {
-                                cr.n[t] = lim.n[t];
-                                cr.k[t] = g.cand_topk;
+                        if (l.uses_cand && restrict_) {
+                            Rows cl{};   // the candidate positions of each query: its blocks x blk
+                            int nmax = 0;
+                            for (int t = 0; t < nb; ++t) {
+                                cl.n[t] = lim_b.n[t];
+                                cl.k[t] = wp.cand[l.il][r0 + b0 + t];
+                                nmax = std::max(nmax, wp.cand[l.il][r0 + b0 + t] * g.cand_blk);
                             }
-                            cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_r,
-                                        (int) cand_stride(), s);
-                        }
-                        topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s, &d.tks);
-                        if (topk_check) {   // (into cand_r's rows past the window's: scratch here)
-                            const size_t nw = (size_t) T * topk_stride();
-                            std::vector<int> tkc_a(nw), tkc_b(nw);
-                            CK(cudaMemcpyAsync(tkc_a.data(), topk_r, nw * 4, cudaMemcpyDeviceToHost, s));
-                            topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s);
-                            CK(cudaMemcpyAsync(tkc_b.data(), topk_r, nw * 4, cudaMemcpyDeviceToHost, s));
-                            CK(cudaStreamSynchronize(s));
-                            bool bad = false;
-                            for (int t = 0; t < T; ++t)
-                                bad = bad || std::memcmp(tkc_a.data() + (size_t) t * topk_stride(),
-                                                         tkc_b.data() + (size_t) t * topk_stride(), (size_t) lim.k[t] * 4) != 0;
-                            if (bad) ++tkc_bad;
-                            const long long nc = ++tkc_calls;
-                            if (nc % 256 == 0 || bad)
-                                std::fprintf(stderr, "topk check: %lld calls, %lld differed (layer %d, n %d)\n", nc,
-                                             tkc_bad.load(), l.il, lim.n[0]);
+                            index_score(iq_b, iw_b, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nb, nmax, cand_b,
+                                        (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
+                            if (index_check)
+                                index_check_rows(d, l.il, iq_b, iw_b, (*A.ik)[(size_t) l.dev], nb, nmax, cand_b, g.cand_blk, cl, ss, s);
+                            Rows tr{};
+                            for (int t = 0; t < nb; ++t) {
+                                tr.n[t] = wp.cand[l.il][r0 + b0 + t] * g.cand_blk;
+                                tr.k[t] = lim_b.k[t];
+                            }
+                            topk(d.scores, ss, nb, tr, cand_b, (int) cand_stride(), g.cand_blk, topk_b, (int) topk_stride(), s,
+                                 &d.tks);
+                        } else {
+                            index_score(iq_b, iw_b, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nb, clen_b, nullptr, 0, 1,
+                                        lim_b, d.scores, ss, s);
+                            if (index_check)
+                                index_check_rows(d, l.il, iq_b, iw_b, (*A.ik)[(size_t) l.dev], nb, clen_b, nullptr, 1, lim_b, ss, s);
+                            if (l.cand_src) {
+                                Rows cr{};
+                                for (int t = 0; t < nb; ++t) {
+                                    cr.n[t] = lim_b.n[t];
+                                    cr.k[t] = g.cand_topk;
+                                }
+                                cand_blocks(d.scores, ss, nb, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_b,
+                                            (int) cand_stride(), s);
+                            }
+                            topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s, &d.tks);
+                            if (topk_check) {   // (into cand_r's rows past the window's: scratch here)
+                                const size_t nw = (size_t) nb * topk_stride();
+                                std::vector<int> tkc_a(nw), tkc_b(nw);
+                                CK(cudaMemcpyAsync(tkc_a.data(), topk_b, nw * 4, cudaMemcpyDeviceToHost, s));
+                                topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s);
+                                CK(cudaMemcpyAsync(tkc_b.data(), topk_b, nw * 4, cudaMemcpyDeviceToHost, s));
+                                CK(cudaStreamSynchronize(s));
+                                bool bad = false;
+                                for (int t = 0; t < nb; ++t)
+                                    bad = bad || std::memcmp(tkc_a.data() + (size_t) t * topk_stride(),
+                                                             tkc_b.data() + (size_t) t * topk_stride(), (size_t) lim_b.k[t] * 4) != 0;
+                                if (bad) ++tkc_bad;
+                                const long long nc = ++tkc_calls;
+                                if (nc % 256 == 0 || bad)
+                                    std::fprintf(stderr, "topk check: %lld calls, %lld differed (layer %d, n %d)\n", nc,
+                                                 tkc_bad.load(), l.il, lim_b.n[0]);
+                            }
                         }
                     }
                 }
@@ -28198,36 +28252,49 @@ struct Model::Impl {
         gemv_f16_rows(l.i_wproj, d.x, (size_t) D, g.ix_heads, D, T,
                       1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
         // the runs' keys a row each, in the launch's arguments (#1743: a pinned array refilled before its upload ran)
-        KeyRows krows{};
-        for (int t = 0; t < T; ++t)
-            krows.p[t] = (*attn_seq(L0, mi, mp.run[mp.row_run[t]].seq).ik)[(size_t) l.dev];
-        if (l.uses_cand && restrict_) {
-            Rows cl;   // the candidate positions of each query: its blocks x blk
-            Rows tr;
-            int nmax = 0;
-            for (int t = 0; t < T; ++t) {
-                cl.n[t] = lim.n[t];
-                cl.k[t] = wp.cand[l.il][t];
-                tr.n[t] = wp.cand[l.il][t] * g.cand_blk;
-                tr.k[t] = lim.k[t];
-                nmax = std::max(nmax, wp.cand[l.il][t] * g.cand_blk);
+        for (int b0 = 0; b0 < T; b0 += kScoresRows) {
+            const int nb = std::min(kScoresRows, T - b0);
+            const float* iq_b = d.iq + (size_t) b0 * (size_t) g.ix_heads * g.ix_hd;
+            const float* iw_b = d.iw + (size_t) b0 * 64;
+            int* cand_b = d.cand + (size_t) b0 * cand_stride();
+            int* topk_b = d.topk + (size_t) b0 * topk_stride();
+            KeyRows krows{};
+            Rows lim_b{};
+            int clen_b = 0;
+            for (int t = 0; t < nb; ++t) {
+                krows.p[t] = (*attn_seq(L0, mi, mp.run[mp.row_run[b0 + t]].seq).ik)[(size_t) l.dev];
+                lim_b.n[t] = lim.n[b0 + t];
+                lim_b.k[t] = lim.k[b0 + t];
+                clen_b = std::max(clen_b, lim_b.n[t]);
             }
-            index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, nmax, d.cand, (int) cand_stride(),
-                             g.cand_blk, cl, d.scores, ss, s);
-            topk(d.scores, ss, T, tr, d.cand, (int) cand_stride(), g.cand_blk, d.topk, (int) topk_stride(), s, &d.tks);
-        } else {
-            index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1, lim, d.scores, ss,
-                             s);
-            if (l.cand_src) {
-                Rows cr;
-                for (int t = 0; t < T; ++t) {
-                    cr.n[t] = lim.n[t];
-                    cr.k[t] = g.cand_topk;
+            if (l.uses_cand && restrict_) {
+                Rows cl{};   // the candidate positions of each query: its blocks x blk
+                Rows tr{};
+                int nmax = 0;
+                for (int t = 0; t < nb; ++t) {
+                    cl.n[t] = lim_b.n[t];
+                    cl.k[t] = wp.cand[l.il][b0 + t];
+                    tr.n[t] = wp.cand[l.il][b0 + t] * g.cand_blk;
+                    tr.k[t] = lim_b.k[t];
+                    nmax = std::max(nmax, wp.cand[l.il][b0 + t] * g.cand_blk);
                 }
-                cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), d.cand, (int) cand_stride(),
-                            s);
+                index_score_rows(iq_b, iw_b, krows, g.ix_heads, g.ix_hd, nb, nmax, cand_b, (int) cand_stride(),
+                                 g.cand_blk, cl, d.scores, ss, s);
+                topk(d.scores, ss, nb, tr, cand_b, (int) cand_stride(), g.cand_blk, topk_b, (int) topk_stride(), s, &d.tks);
+            } else {
+                index_score_rows(iq_b, iw_b, krows, g.ix_heads, g.ix_hd, nb, clen_b, nullptr, 0, 1, lim_b, d.scores, ss,
+                                 s);
+                if (l.cand_src) {
+                    Rows cr{};
+                    for (int t = 0; t < nb; ++t) {
+                        cr.n[t] = lim_b.n[t];
+                        cr.k[t] = g.cand_topk;
+                    }
+                    cand_blocks(d.scores, ss, nb, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_b, (int) cand_stride(),
+                                s);
+                }
+                topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s, &d.tks);
             }
-            topk(d.scores, ss, T, lim, nullptr, 0, 1, d.topk, (int) topk_stride(), s, &d.tks);
         }
         return true;
     }
@@ -29509,9 +29576,10 @@ struct Model::Impl {
             err = kLendBroken;
             return false;
         }
+        const int wm = win_max();
         int T = 0;
-        for (int i = 0; i < n; ++i) T += lens[i] > 0 ? lens[i] : kWin + 1;
-        if (n < 1 || T > kWin) {
+        for (int i = 0; i < n; ++i) T += lens[i] > 0 ? lens[i] : wm + 1;
+        if (n < 1 || T > wm) {
             err = "a multi step of " + std::to_string(T) + " rows";
             return false;
         }
@@ -29681,8 +29749,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
-            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 2 * kWin, hd.st);
+            CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd);
@@ -29706,11 +29774,11 @@ struct Model::Impl {
                 }
                 CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
                                    cudaMemcpyHostToDevice, hd.st));
-                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+                CK(cudaMemcpyAsync(d_ints + 3 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 3 * kWin, d_ints + 2 * kWin, hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + 2 * kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
@@ -30373,7 +30441,7 @@ bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, 
     return pool_guard(p, p0, false, err,
                       [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err); });
 }
-int Model::verify_max() const { return kWin; }
+int Model::verify_max() const { return p_->win_max(); }
 bool Model::drafts_sampled() const { return p_->drafts_q; }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }

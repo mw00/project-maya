@@ -10,7 +10,7 @@
 
 namespace maya::ds4 {
 
-constexpr int kMaRows = 16;   // a multi step's rows at most (kWin)
+constexpr int kMaRows = 32;   // a multi step's rows at most (kWin)
 
 struct MaRun {
     int seq = 0, r0 = 0, n = 0;   // the conversation, its first row, its rows
