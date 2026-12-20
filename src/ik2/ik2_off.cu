@@ -5,6 +5,9 @@
 #ifdef MAYA_USE_HIP
 #include <hip/hip_fp16.h>
 #endif
+#ifdef IK2_EXL3
+#include "ik2_exact_x3.h"
+#endif
 
 namespace ik2::k {
 namespace {
@@ -325,7 +328,8 @@ __device__ void part_guard(const OffStage& st, int* guard) {
 
 __global__ void off_part_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
                                      const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
-                                     const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int* guard) {
+                                     const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int* guard,
+                                     bool resident) {
     const int lane = threadIdx.x;
     part_guard(st, guard);
     uint32_t seq = 0;
@@ -333,8 +337,14 @@ __global__ void off_part_plan_kernel(const uint8_t** blob, const int* __restrict
     seq = __shfl_sync(0xffffffffu, seq, 0);
     int n_fetch = 0, n_stage = 0, n_mine = 0;
     for (int i = 0; i < K; ++i) {
-        if (blob[i] != mark) {
-            if (lane == 0) pblob[i] = nullptr;
+        const uint8_t* b = blob[i];
+        __syncwarp();
+        if (b != mark) {
+            if (lane == 0) {
+                const bool own = resident && (uintptr_t) b > 2u;   // (its own part: no mark, kHeldElsewhere, null)
+                pblob[i] = own ? b : nullptr;
+                if (own) blob[i] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere)
+            }
             __syncwarp();
             continue;
         }
@@ -371,7 +381,7 @@ __global__ void off_part_plan_win_kernel(const uint8_t** blob, const int* __rest
                                          int GM, const int* __restrict__ top, int S, int key0, const uint8_t* host,
                                          size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
                                          const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap,
-                                         int* guard) {
+                                         int* guard, bool resident) {
     const int lane = threadIdx.x;
     part_guard(st, guard);
     uint32_t seq = 0;
@@ -381,8 +391,14 @@ __global__ void off_part_plan_win_kernel(const uint8_t** blob, const int* __rest
     for (int g = 0; g < S; ++g) {
         const int ng = n[g];
         if (ng == 0) break;   // (past the last group)
-        const bool mine = blob[g] == mark;
+        const uint8_t* b = blob[g];
+        const bool mine = b == mark;
         __syncwarp();
+        if (!mine && resident && (uintptr_t) b > 2u) {   // (its own part, resident: no slot taken)
+            if (lane == 0) pblob[g] = b, blob[g] = (const uint8_t*) (uintptr_t) 1;   // (k::kHeldElsewhere)
+            __syncwarp();
+            continue;
+        }
         if (!mine || n_part >= cap) {
             if (lane == 0) {
                 pblob[g] = nullptr;
@@ -445,25 +461,46 @@ __global__ void off_fetch_copy_part_kernel(const OffFetch* __restrict__ fl, OffP
     }
 }
 
-// every GPU's part of h [K][Fd] (src[j], read where it is: peer pointers) into h [K][F] at column j Fd
-__global__ void part_gather_h_kernel(OffPtrs src, int nf, int Fd, int F, uint16_t* __restrict__ h) {
+// column i of a whole row: its part j (src.o[j] <= i < src.o[j + 1]), the column in that part, the part's width
+__device__ __forceinline__ int part_of(const OffPtrs& src, int nf, int i, int& col, int& w) {
+    int j = 0;
+    while (j + 1 < nf && i >= src.o[j + 1]) ++j;
+    col = i - src.o[j], w = src.o[j + 1] - src.o[j];
+    return j;
+}
+// every GPU's part of h [K][Fd_j] (src[j], read where it is) into h [K][F] at its columns
+__global__ void part_gather_h_kernel(OffPtrs src, int nf, int F, uint16_t* __restrict__ h) {
     const int k = blockIdx.y;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nf * Fd; i += gridDim.x * blockDim.x) {
-        const int j = i / Fd, f = i - j * Fd;
-        h[(size_t) k * F + i] = ((const uint16_t*) src.p[j])[(size_t) k * Fd + f];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < F; i += gridDim.x * blockDim.x) {
+        int f, w;
+        const int j = part_of(src, nf, i, f, w);
+        h[(size_t) k * F + i] = ((const uint16_t*) src.p[j])[(size_t) k * w + f];
     }
 }
-// the rows other GPUs made (blob kHeldElsewhere): a part pick's (hold mark) from every GPU's part of y [K][Cd]
-// (src[j]) at column j Cd, a whole pick's (hold 1 + p) from peer p's rows [K][C] (whole.p[p])
-__global__ void part_take_y_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, int C, const uint8_t* const* blob,
+__global__ void part_gather_h_v8_kernel(OffPtrs src, int nf, int F, uint16_t* __restrict__ h) {
+    const int k = blockIdx.y;
+    const int n8 = F >> 3;
+    uint4* dst = (uint4*) (h + (size_t) k * F);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += gridDim.x * blockDim.x) {
+        int f, w;
+        const int j = part_of(src, nf, i << 3, f, w);
+        const uint4* sp = (const uint4*) ((const uint16_t*) src.p[j] + (size_t) k * w);
+        dst[i] = sp[f >> 3];
+    }
+}
+// the rows other GPUs made (blob kHeldElsewhere, or blob == nullptr when all picks are parts): a part pick's
+// (hold mark) from every GPU's part of y [K][Cd_j] (src[j]) at its columns, a whole pick's (hold 1 + p) from peer p's
+// rows [K][C] (whole.p[p])
+__global__ void part_take_y_kernel(OffPtrs src, OffPtrs whole, int nf, int C, const uint8_t* const* blob,
                                    const int* top, const uint8_t* hold, int mark, float* __restrict__ y) {
     const int s = blockIdx.y;
-    if ((uintptr_t) blob[s] != 1u) return;
-    const int h = hold[top[s]];
+    if (blob && (uintptr_t) blob[s] != 1u) return;
+    const int h = blob ? hold[top[s]] : mark;
     if (h == mark) {
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x) {
-            const int j = i / Cd, c = i - j * Cd;
-            y[(size_t) s * C + i] = ((const float*) src.p[j])[(size_t) s * Cd + c];
+            int c, w;
+            const int j = part_of(src, nf, i, c, w);
+            y[(size_t) s * C + i] = ((const float*) src.p[j])[(size_t) s * w + c];
         }
     } else if (h >= 1 && h < nf) {
         const float* w = (const float*) whole.p[h - 1];
@@ -471,17 +508,54 @@ __global__ void part_take_y_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, i
             y[(size_t) s * C + i] = w[(size_t) s * C + i];
     }
 }
-// the window's: a part group's members' rows of h [S][F] (pblob [g] set) from every GPU's part [S][Fd]
-__global__ void part_gather_h_win_kernel(OffPtrs src, int nf, int Fd, int F, const uint8_t* const* pblob,
+__global__ void part_take_y_v4_kernel(OffPtrs src, OffPtrs whole, int nf, int C, const uint8_t* const* blob,
+                                      const int* top, const uint8_t* hold, int mark, float* __restrict__ y) {
+    const int s = blockIdx.y;
+    if (blob && (uintptr_t) blob[s] != 1u) return;
+    const int h = blob ? hold[top[s]] : mark;
+    const int n4 = C >> 2;
+    float4* dst = (float4*) (y + (size_t) s * C);
+    if (h == mark) {
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+            int c, w;
+            const int j = part_of(src, nf, i << 2, c, w);
+            const float4* sp = (const float4*) ((const float*) src.p[j] + (size_t) s * w);
+            dst[i] = sp[c >> 2];
+        }
+    } else if (h >= 1 && h < nf) {
+        const float4* wp = (const float4*) ((const float*) whole.p[h - 1] + (size_t) s * C);
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) dst[i] = wp[i];
+    }
+}
+// the window's: a part group's members' rows of h [S][F] (pblob [g] set) from every GPU's part [S][Fd_j]
+__global__ void part_gather_h_win_kernel(OffPtrs src, int nf, int F, const uint8_t* const* pblob,
                                          const int* __restrict__ n, const int* __restrict__ row, int GM,
                                          uint16_t* __restrict__ h) {
     const int g = blockIdx.y, ng = n[g];
     if (ng <= 0 || !pblob[g]) return;
     for (int m = 0; m < ng; ++m) {
         const size_t r = (size_t) row[g * GM + m];
-        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < nf * Fd; i += gridDim.x * blockDim.x) {
-            const int j = i / Fd, f = i - j * Fd;
-            h[r * F + i] = ((const uint16_t*) src.p[j])[r * Fd + f];
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < F; i += gridDim.x * blockDim.x) {
+            int f, w;
+            const int j = part_of(src, nf, i, f, w);
+            h[r * F + i] = ((const uint16_t*) src.p[j])[r * w + f];
+        }
+    }
+}
+__global__ void part_gather_h_win_v8_kernel(OffPtrs src, int nf, int F, const uint8_t* const* pblob,
+                                            const int* __restrict__ n, const int* __restrict__ row, int GM,
+                                            uint16_t* __restrict__ h) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0 || !pblob[g]) return;
+    const int n8 = F >> 3;
+    for (int m = 0; m < ng; ++m) {
+        const size_t r = (size_t) row[g * GM + m];
+        uint4* dst = (uint4*) (h + r * F);
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += gridDim.x * blockDim.x) {
+            int f, w;
+            const int j = part_of(src, nf, i << 3, f, w);
+            const uint4* sp = (const uint4*) ((const uint16_t*) src.p[j] + r * w);
+            dst[i] = sp[f >> 3];
         }
     }
 }
@@ -496,27 +570,73 @@ __global__ void group_picks_kernel(const uint8_t* const* blob, const int* __rest
         }
     }
 }
-// the window's take (GPU 0's groups): a kHeldElsewhere group's members' rows - in parts (hold mark) from every GPU's
-// part of y [S][Cd], held by peer p (hold 1 + p) from its rows [S][C]
-__global__ void part_take_win_kernel(OffPtrs src, OffPtrs whole, int nf, int Cd, int C, const uint8_t* const* blob,
+// the window's take (GPU 0's groups): a kHeldElsewhere group's members' rows (or all non-empty groups when blob is null)
+// - in parts (hold mark) from every GPU's part of y [S][Cd], held by peer p (hold 1 + p) from its rows [S][C]
+__global__ void part_take_win_kernel(OffPtrs src, OffPtrs whole, int nf, int C, const uint8_t* const* blob,
                                      const int* __restrict__ n, const int* __restrict__ row, int GM,
                                      const int* __restrict__ top, const uint8_t* hold, int mark,
                                      float* __restrict__ y) {
     const int g = blockIdx.y, ng = n[g];
-    if (ng <= 0 || (uintptr_t) blob[g] != 1u) return;
-    const int h = hold[top[row[g * GM]]];
+    if (ng <= 0 || (blob && (uintptr_t) blob[g] != 1u)) return;
+    const int h = blob ? hold[top[row[g * GM]]] : mark;
     if (h != mark && (h < 1 || h >= nf)) return;
     for (int m = 0; m < ng; ++m) {
         const size_t s = (size_t) row[g * GM + m];
         if (h == mark) {
             for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x) {
-                const int j = i / Cd, c = i - j * Cd;
-                y[s * C + i] = ((const float*) src.p[j])[s * Cd + c];
+                int c, w;
+                const int j = part_of(src, nf, i, c, w);
+                y[s * C + i] = ((const float*) src.p[j])[s * w + c];
             }
         } else {
             const float* w = (const float*) whole.p[h - 1];
             for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < C; i += gridDim.x * blockDim.x)
                 y[s * C + i] = w[s * C + i];
+        }
+    }
+}
+__global__ void part_take_win_v4_kernel(OffPtrs src, OffPtrs whole, int nf, int C, const uint8_t* const* blob,
+                                        const int* __restrict__ n, const int* __restrict__ row, int GM,
+                                        const int* __restrict__ top, const uint8_t* hold, int mark,
+                                        float* __restrict__ y) {
+    const int g = blockIdx.y, ng = n[g];
+    if (ng <= 0 || (blob && (uintptr_t) blob[g] != 1u)) return;
+    const int h = blob ? hold[top[row[g * GM]]] : mark;
+    if (h != mark && (h < 1 || h >= nf)) return;
+    const int n4 = C >> 2;
+    for (int m = 0; m < ng; ++m) {
+        const size_t s = (size_t) row[g * GM + m];
+        float4* dst = (float4*) (y + s * C);
+        if (h == mark) {
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+                int c, w;
+                const int j = part_of(src, nf, i << 2, c, w);
+                const float4* sp = (const float4*) ((const float*) src.p[j] + s * w);
+                dst[i] = sp[c >> 2];
+            }
+        } else {
+            const float4* wp = (const float4*) ((const float*) whole.p[h - 1] + s * C);
+            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) dst[i] = wp[i];
+        }
+    }
+}
+// Reassemble one whole expert into dst from nf GPUs' resident VRAM parts (inverse of off_fetch_copy_part).
+__global__ void part_reassemble_kernel(OffPtrs src, OffParts parts, int nf, uint8_t* __restrict__ dst) {
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t t0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (int d = 0; d < nf; ++d) {
+        const uint8_t* sp = (const uint8_t*) src.p[d];
+        const OffPart& p = parts.p[d];
+        for (int r = 0; r < 3; ++r) {
+            const uint4* s = (const uint4*) (sp + p.doff[r]);
+            uint4* o = (uint4*) (dst + p.so[r]);
+            const size_t n16 = p.n16[r];
+            size_t i = t0;
+            for (; i + 3 * stride < n16; i += 4 * stride) {
+                const uint4 a = s[i], b = s[i + stride], c = s[i + 2 * stride], q = s[i + 3 * stride];
+                o[i] = a, o[i + stride] = b, o[i + 2 * stride] = c, o[i + 3 * stride] = q;
+            }
+            for (; i < n16; i += stride) o[i] = s[i];
         }
     }
 }
@@ -758,6 +878,181 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
     if ((threadIdx.x & 3) == 0 && r < C) y[(size_t) slot * C + r] = d;
 }
 
+#ifdef IK2_EXL3   // (an EXL3 pack's experts: the NVIDIA builds that have its kernels)
+// ---- EXL3 experts in the exact lane's arithmetic (ik2_exact_x3.h).  A block: 128 outputs of NR matrices of one slot
+// (gate and up: NR 2, then the SwiGLU; down: NR 1), four threads an output - thread (g, j, t): matrix g, chain j, output
+// t, its chain the tile rows kt = j mod 4 in order - the four tile rows of a step staged in shared memory (the next
+// step's words already in the threads' registers), the chains added (c0 + c1) + (c2 + c3), and each matrix's two
+// transforms by its group's warps (128 values a warp, 4 a lane).  The header's sums, bit for bit.
+// the 128-point transform of the 128 values a warp holds (value 4 lane + j in v[j]), each stage's pairs made as
+// fwht128's: h = 1, 2 in the lane's registers, 4 .. 64 with lane ^ (h / 4)
+__device__ __forceinline__ void x3_fwht_warp(float (&v)[4], int lane) {
+    float a = v[0], b = v[1], c = v[2], d = v[3];
+    const float s0 = x::add(a, b), d0 = x::sub(a, b), s1 = x::add(c, d), d1 = x::sub(c, d);
+    v[0] = x::add(s0, s1), v[1] = x::add(d0, d1), v[2] = x::sub(s0, s1), v[3] = x::sub(d0, d1);
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const bool hi = (lane & m) != 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[j], m);
+            v[j] = hi ? x::sub(o, v[j]) : x::add(v[j], o);
+        }
+    }
+}
+// a state's weight (x3x::wt): the byte sum one dp4a on NVIDIA (the same integer)
+__device__ __forceinline__ float x3_wt(uint32_t st) {
+#if defined(__CUDA_ARCH__)
+    const int q = (int) __dp4a(st * x3x::kMul1, 0x01010101u, 1024u);
+    return x3x::round_h(x::fma((float) q, x3x::kKInv, x3x::kKBias));
+#else
+    return x3x::wt(st);
+#endif
+}
+constexpr int kX3Words = 4 * 8 * 64;   // a step's staged words a matrix at most (4 tile rows of 8 tiles, K2 <= 16)
+template <int NR>
+__global__ void __launch_bounds__(512 * NR) off_x3_kernel(const uint8_t* const* blob, const int* cls, OffX3 lay, int r0,
+                                                         const float* __restrict__ xin, size_t x_stride, int k, int n,
+                                                         const float* __restrict__ sg, const float* __restrict__ su,
+                                                         float gcap, float ucap, float* __restrict__ out) {
+    const int slot = blockIdx.y;
+    const uint8_t* base = blob[slot];
+    if (cls[slot] || (uintptr_t) base <= 1u) return;
+    const int g = threadIdx.x >> 9, gt = threadIdx.x & 511, j = gt >> 7, t = gt & 127, lane = threadIdx.x & 31;
+    const int gw = gt >> 5;   // (the group's warp, 0 .. 15)
+    const int role = r0 + g, K2 = lay.k2[role], nw = 4 * K2;
+    MAYA_SHARED_DYN(float, sm);
+    float* xr = sm + (size_t) g * k;                                     // [NR][k] the rotated input
+    float* zp = sm + (size_t) NR * k + (size_t) g * 512;                  // [NR][4][128] the chains' sums
+    uint32_t* tw = (uint32_t*) (sm + (size_t) NR * (k + 512)) + (size_t) g * kX3Words;   // [NR][4 rows][8][nw]
+    const float* xv = xin + (size_t) slot * x_stride;
+    const uint16_t* suh = (const uint16_t*) (base + lay.suh[role]);
+    for (int b = gw; b < k / 128; b += 16) {   // the input rotation, a block of 128 a warp
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = x::mul(xv[b * 128 + 4 * lane + i], x::h2f(suh[b * 128 + 4 * lane + i]));
+        x3_fwht_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) xr[b * 128 + 4 * lane + i] = x::mul(v[i], x3x::kRScale);
+    }
+    // the thread's 16 windows (rows r of its column): word wi, the next word, the shift - packed, loop-invariant
+    const int c = t & 15, tc = t >> 4, R = 128 * K2;
+    uint32_t pk[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        int b0 = x3x::ring_end(K2, x3x::tile_pos(r, c)) - 16;
+        if (b0 < 0) b0 += R;
+        const int wi = b0 >> 5, wn = wi + 1 == nw ? 0 : wi + 1;
+        pk[r] = (uint32_t) wi | ((uint32_t) wn << 8) | ((uint32_t) (48 - (b0 & 31)) << 16);
+    }
+    const uint32_t* tr = (const uint32_t*) (base + lay.tr[role]) + (size_t) blockIdx.x * 8 * nw;
+    const size_t row_w = (size_t) (n / 16) * nw;
+    const int sw = 8 * nw;   // (a tile row's words in the block's 8 columns)
+    const int kts = k / 16;
+    // the step's words a thread loads: 4 rows x sw words over the group's 512 threads (at most 4 each)
+    uint32_t nxt0, nxt1, nxt2, nxt3;   // (named, not an array a lambda takes by reference: in registers)
+#define X3_FETCH(kt0_)                                                                                                   \
+    do {                                                                                                               \
+        const int i0 = gt, i1 = gt + 512, i2 = gt + 1024, i3 = gt + 1536;                                              \
+        nxt0 = i0 < 4 * sw && (kt0_) + i0 / sw < kts ? tr[(size_t) ((kt0_) + i0 / sw) * row_w + i0 % sw] : 0u;          \
+        nxt1 = i1 < 4 * sw && (kt0_) + i1 / sw < kts ? tr[(size_t) ((kt0_) + i1 / sw) * row_w + i1 % sw] : 0u;          \
+        nxt2 = i2 < 4 * sw && (kt0_) + i2 / sw < kts ? tr[(size_t) ((kt0_) + i2 / sw) * row_w + i2 % sw] : 0u;          \
+        nxt3 = i3 < 4 * sw && (kt0_) + i3 / sw < kts ? tr[(size_t) ((kt0_) + i3 / sw) * row_w + i3 % sw] : 0u;          \
+    } while (0)
+    float acc = 0.0f;
+    if (lay.k2[r0] == 8 && (NR == 1 || lay.k2[r0 + 1] == 8)) {   // (block-uniform: barriers in both branches) (4-bit tiles: the thread's 16 states come from words 4 (c & 7) - 1 .. 4 (c & 7) + 3 of its tile -
+                     //  ring lanes 4 (c & 7) .. + 3 hold its column - read into registers, each state cut out by shifts
+                     //  its row fixes; the chain's next tile row loaded while this one is summed.  The same states.)
+        __syncthreads();   // (xr written)
+        const int wb = 4 * (c & 7), hi = c >> 3;
+        const uint32_t* tp = tr + (size_t) tc * 32;
+        uint4 q4 = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t qm = 0u;
+        int kt = j;
+        if (kt < kts) {
+            const uint32_t* w = tp + (size_t) kt * row_w;
+            q4 = *(const uint4*) (w + wb);
+            qm = w[(wb + 31) & 31];
+        }
+        for (; kt < kts; kt += 4) {
+            const uint32_t W0 = qm, W1 = q4.x, W2 = q4.y, W3 = q4.z, W4 = q4.w;
+            if (kt + 4 < kts) {
+                const uint32_t* w = tp + (size_t) (kt + 4) * row_w;
+                q4 = *(const uint4*) (w + wb);
+                qm = w[(wb + 31) & 31];
+            }
+            const float4* xk4 = (const float4*) (xr + 16 * kt);
+#pragma unroll
+            for (int r4 = 0; r4 < 4; ++r4) {
+                const float4 xv4 = xk4[r4];
+                const float xs[4] = {xv4.x, xv4.y, xv4.z, xv4.w};
+#pragma unroll
+                for (int rq = 0; rq < 4; ++rq) {
+                    const int r = r4 * 4 + rq, d = (r & 7) >> 1;
+                    const uint32_t Wa = d == 0 ? W0 : d == 1 ? W1 : d == 2 ? W2 : W3;   // (word t - 1)
+                    const uint32_t Wb = d == 0 ? W1 : d == 1 ? W2 : d == 2 ? W3 : W4;   // (word t, t = wb + d)
+                    const int jl = (r & 1) | ((r >> 3) << 1);   // (the position's step in its ring lane, c < 8; + 4 else)
+                    const uint32_t s_lo = jl >= 3 ? (Wb >> (28 - 4 * jl))
+                                                  : (uint32_t) ((((uint64_t) Wa << 32) | Wb) >> (28 - 4 * jl));
+                    const uint32_t s_hi = Wb >> (12 - 4 * jl);
+                    acc = x::fma(x3_wt((hi ? s_hi : s_lo) & 0xffffu), xs[rq], acc);
+                }
+            }
+        }
+    } else {
+    X3_FETCH(0);
+    for (int kt0 = 0; kt0 < kts; kt0 += 4) {
+        __syncthreads();   // (the step before read its tiles; the rotation's xr written)
+        if (gt < 4 * sw) tw[(gt / sw) * 512 + gt % sw] = nxt0;
+        if (gt + 512 < 4 * sw) tw[((gt + 512) / sw) * 512 + (gt + 512) % sw] = nxt1;
+        if (gt + 1024 < 4 * sw) tw[((gt + 1024) / sw) * 512 + (gt + 1024) % sw] = nxt2;
+        if (gt + 1536 < 4 * sw) tw[((gt + 1536) / sw) * 512 + (gt + 1536) % sw] = nxt3;
+        __syncthreads();
+        if (kt0 + 4 < kts) X3_FETCH(kt0 + 4);
+        const int kt = kt0 + j;
+        if (kt < kts) {
+            const uint32_t* w = tw + j * 512 + tc * nw;
+            const float* xk = xr + 16 * kt;
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const uint64_t v = ((uint64_t) w[pk[r] & 0xffu] << 32) | w[(pk[r] >> 8) & 0xffu];
+                const uint32_t st = (uint32_t) (v >> (pk[r] >> 16)) & 0xffffu;
+                acc = x::fma(x3_wt(st), xk[r], acc);
+            }
+        }
+    }
+    }
+#undef X3_FETCH
+    zp[j * 128 + t] = acc;
+    __syncthreads();
+    float* zs = zp;   // (z in chain 0's row: (c0 + c1) + (c2 + c3))
+    if (j == 0) zs[t] = x::add(x::add(zp[t], zp[128 + t]), x::add(zp[256 + t], zp[384 + t]));
+    __syncthreads();
+    const int n0 = blockIdx.x * 128;
+    if (gw == 0) {   // (the output transform: its group's first warp)
+        const uint16_t* svh = (const uint16_t*) (base + lay.svh[role]);
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = zs[4 * lane + i];
+        x3_fwht_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float y = x::mul(x::mul(v[i], x3x::kRScale), x::h2f(svh[n0 + 4 * lane + i]));
+            if constexpr (NR == 1) out[(size_t) slot * n + n0 + 4 * lane + i] = y;
+            else zs[4 * lane + i] = y;
+        }
+    }
+    if constexpr (NR == 2) {   // (gate's and up's outputs: the SwiGLU, as the GGUF experts' exact kernel)
+        __syncthreads();
+        if (g == 0 && j == 0) {
+            const float* zu = sm + (size_t) NR * k + 512;
+            out[(size_t) slot * n + n0 + t] = x::swiglu(x::mul(zs[t], sg[slot]), x::mul(zu[t], su[slot]), gcap, ucap);
+        }
+    }
+}
+
+#endif
+
 // nanoseconds, for the lane's 20 s guard
 __device__ __forceinline__ unsigned long long globaltimer() {
 #ifdef MAYA_USE_HIP   // (AMD: no PTX timer - the constant 100 MHz wall clock of RDNA 3 / 4, 10 ns a tick)
@@ -846,29 +1141,69 @@ void off_hfetch_plan(const uint8_t** blob, const int* top, int K, int key0, cons
 
 void off_part_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, const uint8_t* mark, const uint8_t** pblob,
-                   size_t pbytes, cudaStream_t s, int* guard) {
-    MAYA_LAUNCH(1, 32, s, off_part_plan_kernel)(blob, top, K, key0, host, hstride, st, fl, cnt, mark, pblob, pbytes, guard);
+                   size_t pbytes, cudaStream_t s, int* guard, bool resident) {
+    MAYA_LAUNCH(1, 32, s, off_part_plan_kernel)(blob, top, K, key0, host, hstride, st, fl, cnt, mark, pblob, pbytes, guard,
+                                                resident);
 }
 
 void off_part_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
                        const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, int n_fl, OffCount* cnt,
-                       const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap, int* guard, cudaStream_t s) {
+                       const uint8_t* mark, const uint8_t** pblob, size_t pbytes, int cap, int* guard, cudaStream_t s,
+                       bool resident) {
     MAYA_LAUNCH(1, 32, s, off_part_plan_win_kernel)(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, mark,
-                                              pblob, pbytes, cap, guard);
+                                                    pblob, pbytes, cap, guard, resident);
 }
 
 void off_fetch_copy_part(const OffFetch* fl, const OffPart& p, int blocks, cudaStream_t s, int n_fl) {
     MAYA_LAUNCH(blocks, 256, s, off_fetch_copy_part_kernel)(fl, p, n_fl);
 }
 
-void part_gather_h(const OffPtrs& src, int nf, int K, int Fd, int F, uint16_t* h, cudaStream_t s) {
-    MAYA_LAUNCH(dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) K), 256, s, part_gather_h_kernel)(src, nf, Fd, F, h);
+static bool ptrs_aligned16(const OffPtrs& src, int nf, int step) {
+    for (int j = 0; j <= nf; ++j)
+        if (src.o[j] % step) return false;
+    for (int j = 0; j < nf; ++j)
+        if (((uintptr_t) src.p[j]) & 15u) return false;
+    return true;
+}
+static bool whole_aligned16(const OffPtrs& whole, int nf) {
+    for (int p = 0; p + 1 < nf; ++p)
+        if (whole.p[p] && (((uintptr_t) whole.p[p]) & 15u)) return false;
+    return true;
 }
 
-void part_gather_h_win(const OffPtrs& src, int nf, int S, int Fd, int F, const uint8_t* const* pblob, const int* n,
+void part_gather_h(const OffPtrs& src, int nf, int K, int F, uint16_t* h, cudaStream_t s) {
+    if ((F & 7) == 0 && (((uintptr_t) h) & 15u) == 0 && ptrs_aligned16(src, nf, 8)) {
+        const int n8 = F >> 3;
+        MAYA_LAUNCH(dim3((unsigned) ((n8 + 255) / 256), (unsigned) K), 256, s, part_gather_h_v8_kernel)(src, nf, F, h);
+    } else {
+        MAYA_LAUNCH(dim3((unsigned) ((F + 255) / 256), (unsigned) K), 256, s, part_gather_h_kernel)(src, nf, F, h);
+    }
+}
+
+void part_gather_h_win(const OffPtrs& src, int nf, int S, int F, const uint8_t* const* pblob, const int* n,
                        const int* row, int GM, uint16_t* h, cudaStream_t s) {
-    MAYA_LAUNCH(dim3((unsigned) ((nf * Fd + 255) / 256), (unsigned) S), 256, s, part_gather_h_win_kernel)(src, nf, Fd, F,
-                                                                                                   pblob, n, row, GM, h);
+    if ((F & 7) == 0 && (((uintptr_t) h) & 15u) == 0 && ptrs_aligned16(src, nf, 8)) {
+        const int n8 = F >> 3;
+        MAYA_LAUNCH(dim3((unsigned) ((n8 + 255) / 256), (unsigned) S), 256, s, part_gather_h_win_v8_kernel)(
+            src, nf, F, pblob, n, row, GM, h);
+    } else {
+        MAYA_LAUNCH(dim3((unsigned) ((F + 255) / 256), (unsigned) S), 256, s, part_gather_h_win_kernel)(
+            src, nf, F, pblob, n, row, GM, h);
+    }
+}
+
+__global__ void part_push_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, size_t n16) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (size_t) gridDim.x * blockDim.x)
+        dst[i] = src[i];
+}
+void part_push(const void* src, void* dst, size_t n16, cudaStream_t s) {
+    if (n16 == 0) return;
+    const unsigned g = (unsigned) std::min<size_t>(64, (n16 + 255) / 256);
+    MAYA_LAUNCH(g, 256, s, part_push_kernel)((const uint4*) src, (uint4*) dst, n16);
+}
+void part_reassemble(const OffPtrs& src, const OffParts& parts, int nf, uint8_t* dst, int blocks, cudaStream_t s) {
+    if (nf <= 0 || blocks <= 0) return;
+    MAYA_LAUNCH(blocks, 256, s, part_reassemble_kernel)(src, parts, nf, dst);
 }
 
 void group_picks(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int GM, int S,
@@ -876,17 +1211,31 @@ void group_picks(const uint8_t* const* blob, const int* n, const int* tok, const
     MAYA_LAUNCH(1, 64, s, group_picks_kernel)(blob, n, tok, row, GM, S, pblob, ptok);
 }
 
-void part_take_win(const OffPtrs& src, const OffPtrs& whole, int nf, int S, int Cd, int C, const uint8_t* const* blob,
+void part_take_win(const OffPtrs& src, const OffPtrs& whole, int nf, int S, int C, const uint8_t* const* blob,
                    const int* n, const int* row, int GM, const int* top, const uint8_t* hold, int mark, float* y,
                    cudaStream_t s) {
-    MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, s, part_take_win_kernel)(src, whole, nf, Cd, C, blob, n,
-                                                                                           row, GM, top, hold, mark, y);
+    if ((C & 3) == 0 && (((uintptr_t) y) & 15u) == 0 && ptrs_aligned16(src, nf, 4) &&
+        (!blob || whole_aligned16(whole, nf))) {
+        const int n4 = C >> 2;
+        MAYA_LAUNCH(dim3((unsigned) ((n4 + 255) / 256), (unsigned) S), 256, s, part_take_win_v4_kernel)(
+            src, whole, nf, C, blob, n, row, GM, top, hold, mark, y);
+    } else {
+        MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) S), 256, s, part_take_win_kernel)(
+            src, whole, nf, C, blob, n, row, GM, top, hold, mark, y);
+    }
 }
 
-void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int Cd, int C, const uint8_t* const* blob,
+void part_take_y(const OffPtrs& src, const OffPtrs& whole, int nf, int K, int C, const uint8_t* const* blob,
                  const int* top, const uint8_t* hold, int mark, float* y, cudaStream_t s) {
-    MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) K), 256, s, part_take_y_kernel)(src, whole, nf, Cd, C, blob, top,
-                                                                                         hold, mark, y);
+    if ((C & 3) == 0 && (((uintptr_t) y) & 15u) == 0 && ptrs_aligned16(src, nf, 4) &&
+        (!blob || whole_aligned16(whole, nf))) {
+        const int n4 = C >> 2;
+        MAYA_LAUNCH(dim3((unsigned) ((n4 + 255) / 256), (unsigned) K), 256, s, part_take_y_v4_kernel)(
+            src, whole, nf, C, blob, top, hold, mark, y);
+    } else {
+        MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) K), 256, s, part_take_y_kernel)(
+            src, whole, nf, C, blob, top, hold, mark, y);
+    }
 }
 
 void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
@@ -918,6 +1267,24 @@ void off_down_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_
     else
         MAYA_LAUNCH_DYN(g, 256, (size_t) F * 4, s, off_down_x_kernel<false>)(blob, cls, ty, off_down, h, C, F, y);
 }
+
+#ifdef IK2_EXL3
+void off_gate_up_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3& lay, const float* x, int C, int F,
+                    const float* sg, const float* su, float gcap, float ucap, float* h, cudaStream_t s) {
+    const size_t sm = ((size_t) 2 * (C + 512) + (size_t) 2 * kX3Words) * 4;
+    if (sm > 48 * 1024)   // (a model wider than Mini's: the device's room asked for, on the current GPU)
+        cudaFuncSetAttribute(off_x3_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+    MAYA_LAUNCH_DYN(dim3(F / 128, K), 1024, sm, s, off_x3_kernel<2>)(blob, cls, lay, 0, x, 0, C, F, sg, su, gcap, ucap, h);
+}
+void off_down_x3(const uint8_t* const* blob, const int* cls, int K, const OffX3& lay, const float* h, int C, int F,
+                 float* y, cudaStream_t s) {
+    const size_t sm = ((size_t) (F + 512) + (size_t) kX3Words) * 4;
+    if (sm > 48 * 1024)   // (a model wider than Mini's, as off_gate_up_x3)
+        cudaFuncSetAttribute(off_x3_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
+    MAYA_LAUNCH_DYN(dim3(C / 128, K), 512, sm, s, off_x3_kernel<1>)(blob, cls, lay, 2, h, (size_t) F, F, C, nullptr,
+                                                                    nullptr, 0.0f, 0.0f, y);
+}
+#endif
 
 void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStream_t s) {
     MAYA_LAUNCH(1, 256, s, off_lane_wait_kernel)(ls, done, C, y);

@@ -785,12 +785,48 @@ EXL3_AVX2_INLINE void half_pairs(const uint32_t* w, __m256i (&P)[K2]) {
     }
 }
 
-// group G's span: the 32 bits ending at each column's window 3, (b >> sr) | (a << (32 - sr)) per lane
-template <int K2, int G>
+// group G's span: the 32 bits ending at each column's window 3, (b >> sr) | (a << (32 - sr)) per lane.
+// On K2 = 3, 5, 7, even and odd columns always differ by exactly 16 bits (sr = s or s + 16 with 0 <= s < 16).
+// When S is enabled (MAYA_EXL3_AVX2_SHUF=1), fold the 16-bit halfword difference on port 5 first and finish with
+// immediate shifts (vpsrld/vpslld, 1 P0 uop each) instead of per-lane variable shifts (vpsrlvd/vpsllvd, 3 P0 uops each)
+// — and zero shifts when s == 0 (g = 7) or s == 8 (g = 3, pure byte shuffles on port 5).
+template <int K2, int G, bool S = false>
 EXL3_AVX2_INLINE __m256i half_span(const __m256i (&P)[K2]) {
     constexpr const HalfTab<K2>& T = kHalfTab<K2>;
     const __m256i a = _mm256_permutevar8x32_epi32(P[T.pa[G]], _mm256_loadu_si256((const __m256i*) T.ia[G]));
     const __m256i b = _mm256_permutevar8x32_epi32(P[T.pb[G]], _mm256_loadu_si256((const __m256i*) T.ib[G]));
+    if constexpr (S) {
+        constexpr int sr0 = T.sr[G][0], sr1 = T.sr[G][1];
+        constexpr bool alt16 = ((sr0 ^ sr1) == 16) && (T.sr[G][2] == sr0) && (T.sr[G][3] == sr1) &&
+                               (T.sr[G][4] == sr0) && (T.sr[G][5] == sr1) && (T.sr[G][6] == sr0) && (T.sr[G][7] == sr1);
+        if constexpr (alt16) {
+            constexpr int s = sr0 & 15;
+            constexpr int ge_mask = (sr0 >= 16) ? 0x55 : 0xAA;   // 32-bit lane mask where sr == s + 16
+            const __m256i sw16 = _mm256_setr_epi8(
+                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+            const __m256i b_sw = _mm256_shuffle_epi8(b, sw16);
+            const __m256i a_sw = _mm256_shuffle_epi8(a, sw16);
+            const __m256i t = _mm256_blend_epi16(b_sw, a_sw, 0xAA);   // [b_hi, a_lo]
+            const __m256i lo = _mm256_blend_epi32(b, t, ge_mask);
+            if constexpr (s == 0) {
+                return lo;
+            } else if constexpr (s == 8) {
+                const __m256i hi = _mm256_blend_epi32(a, a_sw, ge_mask);
+                constexpr char z = (char) 0x80;
+                const __m256i sh_lo = _mm256_setr_epi8(
+                    1, 2, 3, z, 5, 6, 7, z, 9, 10, 11, z, 13, 14, 15, z,
+                    1, 2, 3, z, 5, 6, 7, z, 9, 10, 11, z, 13, 14, 15, z);
+                const __m256i sh_hi = _mm256_setr_epi8(
+                    z, z, z, 0, z, z, z, 4, z, z, z, 8, z, z, z, 12,
+                    z, z, z, 0, z, z, z, 4, z, z, z, 8, z, z, z, 12);
+                return _mm256_or_si256(_mm256_shuffle_epi8(lo, sh_lo), _mm256_shuffle_epi8(hi, sh_hi));
+            } else {
+                const __m256i hi = _mm256_blend_epi32(a, a_sw, ge_mask);
+                return _mm256_or_si256(_mm256_srli_epi32(lo, s), _mm256_slli_epi32(hi, 32 - s));
+            }
+        }
+    }
     return _mm256_or_si256(_mm256_srlv_epi32(b, _mm256_loadu_si256((const __m256i*) T.sr[G])),
                            _mm256_sllv_epi32(a, _mm256_loadu_si256((const __m256i*) T.sl[G])));
 }
@@ -801,7 +837,7 @@ struct Avx2TileHalf {
     __m256i X[8];   // group g = 2 l + h
     template <int... G>
     EXL3_AVX2_INLINE void spans(const __m256i (&P)[K2], std::integer_sequence<int, G...>) {
-        ((X[G] = half_span<K2, G>(P)), ...);
+        ((X[G] = half_span<K2, G, S>(P)), ...);
     }
     EXL3_AVX2_INLINE void load(const uint32_t* w) {
         __m256i P[K2];
@@ -842,8 +878,7 @@ using Avx2Tile = typename Avx2TileSel<K2, S>::type;
 template <int K2>
 constexpr bool avx2_shuf_any() {
     if constexpr ((K2 & 1) != 0) {
-        for (int jj = 0; jj < 4; ++jj)
-            if (kHalfTab<K2>.dsh[jj] == 8 || kHalfTab<K2>.dsh[jj] == 16) return true;
+        return true;   // half_span immediate-shift / port-5 fold on K2 = 3, 5, 7
     } else {
         constexpr const Avx2Tab<K2 / 2>& T = kAvx2Tab<K2 / 2>;
         for (int r = 0; r < 16; ++r)

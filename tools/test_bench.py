@@ -101,8 +101,52 @@ class BenchRequests(unittest.TestCase):
         self.assertIn("hi", s)
 
     def test_gen_line(self):
-        self.assertEqual(maya.bench_gen_line(256, [1, 2], False), "GEN 256 temperature=0 1,2\n")
-        self.assertEqual(maya.bench_gen_line(256, [1, 2], True), "GEN 256 temperature=0 rid=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], False), "GEN 256 temperature=0 cold=1 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], True), "GEN 256 temperature=0 cold=1 rid=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], False, cold=False), "GEN 256 temperature=0 1,2\n")
+        self.assertEqual(maya.bench_gen_line(256, [1, 2], True, cold=False), "GEN 256 temperature=0 rid=0 1,2\n")
+
+    def test_cold_env_disables_slot_caches_and_reuse(self):
+        src = {"KEEP_ME": "yes", "MAYA_Q4_SLOT_KEEP": "1", "MAYA_Q4_NO_REUSE": "0", "MAYA_DS4_SLOT_KEEP": "1",
+               "MAYA_GLM_SLOT_KEEP": "1", "MAYA_GLM_SLOTS": "4", "MAYA_GLM_NO_REUSE": "0", "MAYA_HY4_SLOT_KEEP": "1"}
+        got = MB.cold_env(src)
+        self.assertEqual(src["MAYA_Q4_SLOT_KEEP"], "1")   # (caller's dict untouched)
+        self.assertEqual(got["KEEP_ME"], "yes")
+        for k, v in MB.COLD_ENV.items():
+            self.assertEqual(got[k], v)
+
+    def test_run_session_sends_cold_and_labels_reuse(self):
+        # (a stand-in engine that records every GEN line and reports reuse when the prompt is > 10 tokens)
+        code = ("import sys\n"
+                "print('READY', flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    s = line.strip()\n"
+                "    if s == 'QUIT': break\n"
+                "    print('SEEN ' + s, file=sys.stderr, flush=True)\n"
+                "    p = s.split()\n"
+                "    n_new = int(p[1])\n"
+                "    n_in = len(p[-1].split(','))\n"
+                "    reused = n_in - 1 if n_in >= 2048 else (n_in - 1 if n_new == 256 else 0)\n"
+                "    for i in range(n_new): print(f'T {i}', flush=True)\n"
+                "    print(f'DONE {n_new} {n_in} 100.0 1000.0 length 0 0 {reused}', flush=True)\n")
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "maya-bench.log"
+            said = []
+            run = MB.run_session(([sys.executable, "-c", code], None, td, log),
+                                 [[1, 2, 3, 4]], {2048: [list(range(2048))]}, [1, 2], "", said.append,
+                                 decode_tokens=256)
+            seen = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.startswith("SEEN ")]
+            self.assertEqual(len(seen), 3)
+            self.assertTrue(all(" cold=1 " in ln for ln in seen), seen)
+            self.assertEqual(run["reused"], 2047)
+            self.assertTrue(any("3 prompt reused" in ln for ln in said), said)
+            self.assertTrue(any("1 read, 2047 reused of 2048 tokens" in ln for ln in said), said)
+            res = MB.summarize([run], {2048: [list(range(2048))]})
+            txt = maya.bench_text("1.2.16", Path("c.json"), {"gpu": [0]}, 32768, "GPU", res, "MTP", [run], 0.0, 0.0)
+            self.assertTrue(any("prompt reuse seen: not cold" in ln for ln in txt), txt)
+            cold_txt = maya.bench_text("1.2.16", Path("c.json"), {"gpu": [0]}, 32768, "GPU", res, "MTP",
+                                       [dict(run, reused=0)], 0.0, 0.0)
+            self.assertFalse(any("prompt reuse seen" in ln for ln in cold_txt), cold_txt)
 
     def test_reply(self):
         self.assertEqual(maya.bench_reply("DONE 256 9 1.0 2.0 length\n", False)[:2], ["DONE", "256"])
@@ -144,6 +188,17 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(MB.stats([61.5, 60.8, 61.2]), (61.2, 60.8, 61.5))
         self.assertEqual(MB.stats([]), (0.0, 0.0, 0.0))
         self.assertEqual(MB.fmt_stats((61.2, 60.8, 61.5)), "61.2 (60.8-61.5)")
+
+    def test_gpu_summary_on_a_mac_names_the_chip_and_macos(self):
+        mac = [{"index": 0, "name": "Apple M4 Max", "vram_gb": 108.8, "unified_gb": 128.0, "vendor": "apple"}]
+        with patch.object(MB.platform, "mac_ver", return_value=("27.3", ("", "", ""), "arm64")):
+            self.assertEqual(MB.gpu_summary("metal", mac), ("Apple M4 Max 128 GB", "macOS 27.3"))
+            self.assertEqual(MB.gpu_summary("metal", []), ("Apple GPU", "macOS 27.3"))
+        with patch.object(MB.platform, "mac_ver", return_value=("", ("", "", ""), "")):
+            self.assertEqual(MB.gpu_summary("metal", mac[:1]), ("Apple M4 Max 128 GB", "?"))
+        self.assertEqual(MB.gpu_summary("cuda", []), ("?", "?"))
+        self.assertEqual(MB.gpu_summary("cuda", [{"name": "Tesla V100-PCIE-32GB", "driver": "580.178.04"}] * 3),
+                         ("3x Tesla V100-PCIE-32GB", "580.178.04"))
 
     def test_record_round_trip(self):
         r = {"machine": "jupiter", "gpus": "3x Tesla V100-PCIE-32GB", "driver": "580.178.04",
@@ -218,6 +273,30 @@ class BenchStandard(unittest.TestCase):
             with patch.object(MB, "on_windows", return_value=False):
                 self.assertEqual(MB.machine_quiet("cuda", [0]), ["GPU 0 is in use (pid 1780 dwm.exe)",
                                                                  "GPU 0 is in use (pid 10680 notes.exe)"])
+
+    def test_machine_quiet_reads_the_mac_gpu(self):
+        # (ioreg's answer as an M4 Max gives it; a job working in bursts shows in one reading of four)
+        def ioreg(pct):
+            return ('+-o AGXAcceleratorG16X  <class AGXAcceleratorG16X, registered, matched, active, busy 0>\n'
+                    '      "PerformanceStatistics" = {"Tiler Utilization %"=4,"Renderer Utilization %"=70,'
+                    f'"Device Utilization %"={pct},"SplitSceneCount"=0}}\n')
+        self.assertEqual(MB.metal_utilization(ioreg(82)), 82)
+        self.assertIsNone(MB.metal_utilization(""))
+        self.assertEqual(MB.gpus_busy_metal([6, 7, 19, None]), [])
+        self.assertEqual(MB.gpus_busy_metal([None, None]), [])
+        self.assertEqual(MB.gpus_busy_metal([6, 82, None, 7]), [(0, "82% busy, the highest of 3 readings")])
+        for answers, want in (([6, 7, 6, 7], []),
+                              ([6, 82, 7, 6], ["GPU 0 is in use (82% busy, the highest of 4 readings)"])):
+            asked = []
+            with patch.object(MB, "_out", side_effect=lambda cmd, timeout=15: asked.append(cmd) or
+                              ioreg(answers[len(asked) - 1])), \
+                    patch.object(MB.time, "sleep") as slept, patch.object(MB, "cpu_load_now", return_value=None), \
+                    patch.object(MB, "held_locks", return_value=[]), patch.object(MB, "HOT_FLAGS", ()), \
+                    patch.dict(MB.os.environ, {"MAYA_HOT_FLAG": ""}):
+                self.assertEqual(MB.machine_quiet("metal", [0]), want)
+            self.assertEqual(len(asked), MB.METAL_READS)
+            self.assertEqual(asked[0][0], "ioreg")
+            self.assertEqual(slept.call_count, MB.METAL_READS - 1)
 
     def test_busy_gpus_linux_stays_strict(self):
         # (Linux: any compute app on our GPU counts, whatever its name or memory; memory in use alone does not)

@@ -13,7 +13,7 @@
 # parent build's CMAKE_CUDA_ARCHITECTURES; pass "all" for the release set 70;75;80;86;89;90, plus 100;120 from
 # CUDA 12.8, without 70 from CUDA 13; headless machines with no local GPU fall back to "all"), Q4_CUDA_NVCC_THREADS
 # (nvcc --threads when building >1 CUDA arch; default: up to 4), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;
-# gfx950 (not on Windows); gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
+# gfx950 (not on Windows); gfx1030;gfx1031;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
 # Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
 # under ASan and UBSan).
 # -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
@@ -418,7 +418,7 @@ if(MAYA_QWEN4MOE)
       if(_q4_hip_archs_given)
         set(Q4_HIP_ARCHITECTURES "${_q4_hip_archs_given}")
       else()
-        set(_q4_hip_want gfx1030 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201)
+        set(_q4_hip_want gfx1030 gfx1031 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201)
         if(NOT WIN32)
           set(_q4_hip_want gfx906 gfx90a gfx942 gfx950 ${_q4_hip_want})
         endif()
@@ -555,6 +555,46 @@ if(MAYA_QWEN4MOE)
       target_link_libraries(q4_sycl PUBLIC optimized sycl)
     endif()
     list(APPEND _q4_backend_libs q4_sycl)
+  endif()
+
+  # Apple: the Metal backend (src/qwen4moe/metal; docs/qwen4moe/GPU_DESIGN.md 5.7) with MAYA_ENABLE_METAL on macOS. The
+  # library q4_metal: the device context (metal/q4m_ctx.mm, Objective-C++ with ARC), the launchers (metal/q4m_backend.cpp,
+  # plain C++) and the kernel library's source, which tools/qwen4/metal_flatten.py makes of metal/q4m_kernels.metal and
+  # the shared bodies it includes, embedded as C++ (q4m_kernels_src.cpp); the backend compiles it with the Metal runtime
+  # compiler at its start (Metal Shading Language 4.1, so macOS 27 or newer, on an Apple7 GPU or newer: M1 and later),
+  # and Metal caches the result. Building needs no Metal toolchain: the runtime compiler is part of macOS.
+  file(GLOB _q4_metal_sources CONFIGURE_DEPENDS "${_q4_src}/metal/*.mm" "${_q4_src}/metal/*.cpp")
+  if(APPLE AND MAYA_ENABLE_METAL AND _q4_metal_sources)
+    if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP OR MAYA_ENABLE_SYCL)
+      message(FATAL_ERROR "qwen4moe: the Metal backend is its own; enable only one of CUDA, HIP, SYCL and Metal")
+    endif()
+    enable_language(OBJCXX)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(_q4_metal_flat "${_q4_gen}/q4m_kernels_src.cpp")
+    file(GLOB _q4_metal_deps CONFIGURE_DEPENDS "${_q4_src}/metal/*.metal" "${_q4_src}/metal/*.h" "${_q4_src}/gpu/*.h"
+                                               "${_q4_src}/*.h")
+    add_custom_command(
+      OUTPUT "${_q4_metal_flat}"
+      COMMAND "${Python3_EXECUTABLE}" "${_q4_root}/tools/qwen4/metal_flatten.py" "${_q4_src}/metal/q4m_kernels.metal"
+              -I "${_q4_src}" --root "${_q4_root}" --cpp q4m_kernels_src -o "${_q4_metal_flat}"
+      DEPENDS "${_q4_root}/tools/qwen4/metal_flatten.py" ${_q4_metal_deps}
+      COMMENT "qwen4moe Metal: the kernel library's source (metal_flatten.py)"
+      VERBATIM)
+    add_library(q4_metal STATIC ${_q4_metal_sources} "${_q4_metal_flat}")
+    target_include_directories(q4_metal PUBLIC "${_q4_src}" "${_q4_src}/metal" PRIVATE "${_q4_src}/gpu")
+    target_compile_definitions(q4_metal PUBLIC Q4_WITH_METAL=1)
+    set_target_properties(q4_metal PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
+                                              OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
+    # the launchers read the body headers' host side through the CPU emulation's names (q4m_backend.cpp): its fibers
+    # need the X/Open ucontext declarations, which macOS gives with _XOPEN_SOURCE (and the rest of Darwin with
+    # _DARWIN_C_SOURCE)
+    set_source_files_properties("${_q4_src}/metal/q4m_backend.cpp" PROPERTIES
+                                COMPILE_DEFINITIONS "_XOPEN_SOURCE=700;_DARWIN_C_SOURCE"
+                                COMPILE_OPTIONS "-Wno-deprecated-declarations")
+    target_compile_options(q4_metal PRIVATE -Wall -Wextra -ffp-contract=off
+                                            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+    target_link_libraries(q4_metal PUBLIC q4_core "-framework Metal" "-framework Foundation" "-framework IOKit")
+    list(APPEND _q4_backend_libs q4_metal)
   endif()
 
   if(EXISTS "${_q4_src}/q4_main.cpp")
@@ -811,6 +851,14 @@ if(MAYA_QWEN4MOE)
         endforeach()
       endforeach()
     endif()
+    # CUDA-only dispatch is absent from the emulation. Match the backend's virtual architecture even for PTX-only builds.
+    if(MAYA_ENABLE_CUDA AND TARGET q4_gpu AND EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_dec_multi.cu")
+      add_executable(q4_real_dec_multi "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_dec_multi.cu")
+      set_target_properties(q4_real_dec_multi PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}" CUDA_STANDARD 17)
+      target_link_libraries(q4_real_dec_multi PRIVATE q4_gpu q4_core)
+      add_test(NAME q4_gpu_test_dec_multi_device COMMAND q4_real_dec_multi)
+      set_tests_properties(q4_gpu_test_dec_multi_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    endif()
     if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND UNIX AND EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_tiers.cpp")
       add_executable(q4_real_tiers "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_tiers.cpp")
       target_include_directories(q4_real_tiers PRIVATE "${_q4_root}/tests/qwen4moe" "${_q4_root}/tests/qwen4moe/gpu")
@@ -831,6 +879,33 @@ if(MAYA_QWEN4MOE)
       add_test(NAME q4_gpu_test_row_top_device COMMAND q4_real_row_top --skip-if-no-device
                WORKING_DIRECTORY "${_q4_root}")
       set_tests_properties(q4_gpu_test_row_top_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
+    # The Metal twins: each tests/qwen4moe/metal/test_<name>_metal.{mm,cpp} on the Mac's GPU, linking q4_metal
+    # (q4_metal_test_<name>); without an Apple7 GPU under macOS 27 a test skips (exit 77). Run from the repository root
+    # (the tiny models of bench/qwen4moe).
+    if(TARGET q4_metal)
+      file(GLOB _q4_metal_tests CONFIGURE_DEPENDS "${_q4_root}/tests/qwen4moe/metal/test_*.mm"
+                                                  "${_q4_root}/tests/qwen4moe/metal/test_*.cpp")
+      foreach(_t ${_q4_metal_tests})
+        get_filename_component(_n "${_t}" NAME_WE)
+        string(REGEX REPLACE "_metal$" "" _n "${_n}")
+        set(_tg q4_metal_${_n})
+        if(NOT TARGET ${_tg})
+          add_executable(${_tg} "${_t}")
+          target_include_directories(${_tg} PRIVATE "${_q4_src}/gpu" "${_q4_root}/tests/qwen4moe/gpu"
+                                     "${_q4_root}/tests/qwen4moe")
+          # the kernel tests' twins compile their host side as the emulation (q4t_metal.h): its ucontext needs these
+          target_compile_definitions(${_tg} PRIVATE _XOPEN_SOURCE=700 _DARWIN_C_SOURCE)
+          target_compile_options(${_tg} PRIVATE -ffp-contract=off -Wno-deprecated-declarations
+                                                $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+          target_link_libraries(${_tg} PRIVATE q4_metal q4_core)
+          add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
+          set_tests_properties(${_tg} PROPERTIES SKIP_RETURN_CODE 77)
+          if(_n STREQUAL "test_backend" OR _n STREQUAL "test_same_bits")
+            set_tests_properties(${_tg} PROPERTIES TIMEOUT 3600)
+          endif()
+        endif()
+      endforeach()
     endif()
     if(MAYA_ENABLE_SYCL)
       file(GLOB _q4_sycl_tests CONFIGURE_DEPENDS "${_q4_root}/tests/qwen4moe/sycl/test_*.cpp")

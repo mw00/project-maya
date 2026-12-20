@@ -45,7 +45,8 @@ struct q4_fitq_slice_desc {
     int32_t          row_block     = 0;           // rows_map block size (0 if rows_map == nullptr)
     int8_t           code          = -1;          // -1 = plain8, 0..6 = t2..t6
     uint8_t          shared_in     = 0;           // 1 when all slices of a 3-D expert tensor share in_signs & rot_in
-    uint8_t          pad_[2]       = {0, 0};
+    uint8_t          repacked      = 0;           // 1 when stream payload is repacked in warp-tile IMMA order [N/128][K/64][W/4][32][u4]
+    uint8_t          pad_          = 0;
 };
 
 // One weight on a device: n_out rows of n_in values of `type`, in the GGUF block layout. A 2-D weight has
@@ -68,6 +69,7 @@ struct q4_wdesc {
     uint8_t                    fitq_shared_in = 0;        // T_FITQ 3-D: 1 if all slices share in_signs & rot_in
     uint8_t                    fitq_code_mask = 0;        // T_FITQ bitmask of present codes: bit (code + 1) for code in [-1..6]
     int8_t                     fitq_dom_code  = -2;       // T_FITQ most frequent slice code ([-1..6]), or -2 if unset
+    uint8_t                    fitq_repacked  = 0;        // T_FITQ 1 when all resident slices are warp-tile IMMA repacked
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t

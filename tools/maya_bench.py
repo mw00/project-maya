@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -60,9 +61,30 @@ def fmt_stats(s, digits=1) -> str:
     return f"{m:.{digits}f} ({lo:.{digits}f}-{hi:.{digits}f})"
 
 
-def gen_line(n_new: int, ids, multi: bool) -> str:
-    """The GEN line: an engine that runs several conversations (READY ... multi=<n>) takes a request with its id."""
-    return f"GEN {n_new} temperature=0{' rid=0' if multi else ''} " + ",".join(map(str, ids)) + "\n"
+# --bench measures cold prompts and must never read back or overwrite a user's kept conversation slots on disk
+# (#1713: MAYA_Q4_SLOT_KEEP=1 took back the previous bench's prompts; the same applies to ds4, GLM and Hy4).
+COLD_ENV = {
+    "MAYA_Q4_SLOT_KEEP": "0",
+    "MAYA_Q4_NO_REUSE": "1",
+    "MAYA_DS4_SLOT_KEEP": "0",
+    "MAYA_GLM_SLOT_KEEP": "0",
+    "MAYA_GLM_SLOTS": "0",
+    "MAYA_GLM_NO_REUSE": "1",
+    "MAYA_HY4_SLOT_KEEP": "0",
+}
+
+
+def cold_env(env: dict | None) -> dict:
+    """An engine environment for --bench: the caller's environment with persistent slot caches and prefix reuse off."""
+    out = dict(os.environ if env is None else env)
+    out.update(COLD_ENV)
+    return out
+
+
+def gen_line(n_new: int, ids, multi: bool, cold: bool = True) -> str:
+    """The GEN line: greedy, cold (no prompt/slot reuse unless cold=False), and rid=0 for a multi-conversation engine."""
+    return (f"GEN {n_new} temperature=0{' cold=1' if cold else ''}{' rid=0' if multi else ''} "
+            + ",".join(map(str, ids)) + "\n")
 
 
 def reply_fields(line: str, multi: bool):
@@ -281,6 +303,29 @@ def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) 
     return out
 
 
+# (a Mac has one GPU and no list of the programs on it without sudo: the I/O registry's utilization is what is read.
+#  The figure is a short average, and a job that works in bursts reads 82, 6, 7 one second apart - so several
+#  readings, and the highest one counts.  The desktop alone reads under 10.)
+METAL_BUSY_PCT = 20       # (the AMD check's line)
+METAL_READS = 4
+METAL_READ_GAP = 0.5      # seconds between two readings
+
+
+def metal_utilization(ioreg_txt: str):
+    """The Mac GPU's 'Device Utilization %' in `ioreg -r -d 1 -w 0 -c IOAccelerator`'s answer; None when it has none."""
+    found = re.findall(r'"Device Utilization %"\s*=\s*(\d+)', ioreg_txt or "")
+    return max(int(x) for x in found) if found else None
+
+
+def gpus_busy_metal(reads) -> list:
+    """[(0, '82% busy, the highest of 4 readings')] when the highest reading is 20 or more; a reading of None (ioreg
+    gave no figure) is left out, and with no figure at all the GPU counts as quiet, as before this check."""
+    got = [r for r in reads if r is not None]
+    if not got or max(got) < METAL_BUSY_PCT:
+        return []
+    return [(0, f"{max(got)}% busy, the highest of {len(got)} readings")]
+
+
 def lock_names(backend: str, gpus) -> list:
     """The lock files our run takes: gpu<N> for each NVIDIA GPU it uses, radeon on AMD."""
     if backend == "hip":
@@ -359,7 +404,12 @@ def machine_quiet(backend: str, gpus, lock_note="", lock_ok: bool = False) -> li
         except (ValueError, AttributeError):
             pass
     elif backend == "metal":
-        busy = []
+        reads = []
+        for i in range(METAL_READS):
+            if i:
+                time.sleep(METAL_READ_GAP)
+            reads.append(metal_utilization(_out(["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])))
+        busy = gpus_busy_metal(reads)
     else:
         # (compute apps name their GPU by bus id: mapped to nvidia-smi's index first)
         idx, util = {}, []
@@ -434,10 +484,16 @@ def release_locks(taken, note):
 
 
 def gpu_summary(backend: str, found) -> tuple:
-    """('3x Tesla V100-PCIE-32GB', driver) of the GPUs a run uses."""
+    """('3x Tesla V100-PCIE-32GB', driver) of the GPUs a run uses.  On a Mac: the chip with its unified memory
+    ('Apple M4 Max 128 GB') and the macOS release in the driver's place ('macOS 27.3')."""
+    if backend == "metal":
+        g = found[0] if found else {}
+        name, gb = g.get("name") or "Apple GPU", float(g.get("unified_gb") or 0)
+        ver = platform.mac_ver()[0]
+        return (f"{name} {gb:.0f} GB" if gb > 0 else name), (f"macOS {ver}" if ver else "?")
     names = [g.get("name", "?") for g in found]
     if not names:
-        return ("Apple GPU" if backend == "metal" else "?"), "?"
+        return "?", "?"
     groups = []
     for n in dict.fromkeys(names):
         c = names.count(n)
@@ -482,9 +538,9 @@ class Session:
             self.log.flush()
         self.load_s = time.time() - self.t0
 
-    def gen(self, ids, n_new):
+    def gen(self, ids, n_new, cold: bool = True):
         """(DONE fields as a dict, the answer's tokens); raises on ERR."""
-        self.p.stdin.write(gen_line(n_new, ids, self.multi))
+        self.p.stdin.write(gen_line(n_new, ids, self.multi, cold=cold))
         self.p.stdin.flush()
         toks = []
         while True:
@@ -677,7 +733,8 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
             d, tk = s.gen(ids, decode_tokens)
             answers.append(d)
             toks[f"decode {i + 1}"] = tk
-            say(f"  {label}decode  {decode_speed(d):6.1f} tokens/s  ({d['produced']} tokens)")
+            reused_note = f", {d['reused']} prompt reused" if d["reused"] else ""
+            say(f"  {label}decode  {decode_speed(d):6.1f} tokens/s  ({d['produced']} tokens{reused_note})")
         ph["decode"] = time.time() - t
         t = time.time()
         reads, reused = {n: [] for n in prompts}, 0
@@ -687,7 +744,9 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
                 reads[n].append(prompt_speed(d))
                 reused += d["reused"]
                 toks[f"prompt {n // 1024}K #{k + 1}"] = tk
-                say(f"  {label}prompt  {reads[n][-1]:6.0f} tokens/s  ({n} tokens)")
+                read = d["prompt"] - d["reused"]
+                note = f"{read} read, {d['reused']} reused of {n} tokens" if d["reused"] else f"{n} tokens"
+                say(f"  {label}prompt  {reads[n][-1]:6.0f} tokens/s  ({note})")
         ph["prompts"] = time.time() - t
         lines = s.lines
     finally:

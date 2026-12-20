@@ -30,6 +30,8 @@
 
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_norm.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_norm_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_norm.cu"
 #endif
@@ -157,6 +159,9 @@ std::vector<float> norm_dev(const norm_case & c, bool direct = false) {
     a.rope_ld       = c.rope_ld;
     a.rope_rows_per = c.rope_rows_per;
     a.n_rot         = c.n_rot;
+#if defined(Q4_TEST_METAL)
+    direct = false;  // a test kernel does not run on Metal: the launcher's entry point instead
+#endif
     if (direct) {
         q4t::launch_ok("norm direct", norm_direct{ a }, (unsigned) ((c.rows + 15) / 16), 1, 1, 256, 0);
     } else {
@@ -430,6 +435,12 @@ Q4T_CASE(canonical) {
 }
 
 Q4T_CASE(special_values) {
+#if defined(Q4_TEST_METAL)
+    // Apple GPUs flush FP32 subnormals, inputs, intermediates and results, to zero (docs/qwen4moe/GPU_DESIGN.md 5.7):
+    // the canonical bits hold wherever no value of the computation is subnormal, which these cases plant on purpose
+    q4t::note("special values: subnormal inputs and intermediates are flushed on Metal; not run");
+    return;
+#endif
     q4t::rng  r(23);
     const int n = 48, rows = 10;
     norm_case c;
@@ -545,6 +556,11 @@ Q4T_CASE(rope_rows_walk) {
         f.a.x    = dx.p;
         f.a.y    = dy.p;
         f.a.rope = dr.p;
+#if defined(Q4_TEST_METAL)
+        (void) f;
+        q4t::note("rope small grid: a test kernel, not run on Metal");
+        break;
+#endif
         if (q4t::launch_ok("rope small grid", f, q4a_rope_groups_x(f.a), gy, 1, q4k_norm_nt)) {
             q4t::check_bits("rope rows 70 on " + std::to_string(gy) + " work-groups along y", dy.download(), hy);
         }

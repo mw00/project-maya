@@ -108,6 +108,20 @@ inline bool q4_kv_to_ram(uint64_t kv, uint64_t shortfall, bool must, int64_t n_s
 uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::os::memory_info & mi,
                        uint64_t vram_cap = 0);
 
+// Estimate total VRAM bytes (trunk weights excluding PLE, KV cache, and per-card state/scratch margin) needed to keep
+// a model resident in VRAM for n_ctx / n_seq_max / kv_type / mtp.
+uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const std::string & kv_type,
+                                bool mtp);
+
+// Automatic device selection when --gpus and --layer-split are omitted:
+// - If device 0 alone fits `need_bytes` within its usable memory (mem_total - vram_reserve), returns {0} so single-GPU
+//   paths stay unchanged.
+// - Otherwise picks the smallest set of compatible devices (starting with device 0, skipping tiny display cards < 4 GiB
+//   or < 25% of the largest discrete GPU, and skipping integrated GPUs beside discrete GPUs) whose combined usable
+//   memory fits `need_bytes`, up to all compatible devices.
+std::vector<int> q4_auto_select_devices(const std::vector<q4_dev_info> & probed, uint64_t need_bytes,
+                                        uint64_t vram_reserve);
+
 // The memory plan of one device: where the KV pages live and the weight plan over VRAM, RAM and the drive.
 struct q4_mem_split {
     uint64_t                 usable      = 0;  // q4_dev_usable
@@ -227,8 +241,11 @@ class q4_expert_tiers {
     //             would otherwise keep trading experts that are about equally used.
     void     judge();
     double   lead_factor() const { return lead_mult_; }
-    uint64_t picks_vram() const { return picks_[0]; }  // picks served from VRAM since the tiers were made
-    uint64_t picks_other() const { return picks_[1]; } // ... from RAM or the drive
+    uint64_t picks_vram() const { return picks_[0]; }               // picks served from VRAM since the tiers were made
+    uint64_t picks_other() const { return picks_[1] + picks_[2]; }  // ... from RAM or the drive
+    uint64_t ram_fetches() const { return picks_[1]; }              // picks served from RAM
+    uint64_t file_picks() const { return picks_[2]; }               // picks whose home is the model file
+    uint64_t file_reads() const { return file_reads_; }             // actual file reads into the drive ring
     uint64_t swaps() const { return swaps_; }
     double   swap_seconds() const { return swap_s_; }
     double   swap_bus_seconds() const { return upload_s_; }  // of those, the experts crossing the bus
@@ -373,6 +390,6 @@ class q4_expert_tiers {
     uint8_t *                             swap_pin_       = nullptr;
     size_t                                swap_pin_bytes_ = 0;
     bool                                  use_swap_pin_   = false;
-    uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
+    uint64_t                              picks_[3] = {0, 0, 0}, file_reads_ = 0, swaps_ = 0;
     double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
 };

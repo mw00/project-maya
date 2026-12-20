@@ -69,6 +69,9 @@ void q4g_gdn_conv(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_prep(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_scan(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_wy(q4g_stream_t s, const q4a_gdn & a);
+bool q4g_embed_raw_supported(uint32_t type);
+bool q4g_embed_raw(q4g_stream_t s, const uint8_t * raw, uint32_t type, uint64_t row_bytes, int32_t T, int32_t n_embd,
+                   int32_t hc, float * res);
 // the tensor-core HC, QSA and GDN prompt paths below are tuned and checked on NVIDIA cards only
 #if defined(Q4_GPU_CUDA)
 constexpr bool q4g_nv_only = true;
@@ -100,25 +103,46 @@ void q4g_pf_check();
 void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                  bool fast);
 void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
-                                  const q4_gpu_caps * caps, int32_t tile_max = 64);
+                                  const q4_gpu_caps * caps, int32_t tile_max, bool contig_act,
+                                  bool * out_contig_y, bool swiglu_f32);
 bool q4g_fitq_v70_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps);
+bool q4g_fitq_imma_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 void q4g_fitq_mm_bp4_hip(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                          const q4_gpu_caps * caps, int32_t full_n_out, float max_lo_n2, void * ctrl_dev,
                          bool do_argmax, bool hi4_only = false);
+#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+void q4g_fitq_mm_bp4_cuda(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
+                          const q4_gpu_caps * caps, int32_t full_n_out, float max_lo_n2, void * ctrl_dev,
+                          bool do_argmax, bool hi4_only = false);
+bool q4g_fitq_cu_mm_pair_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, float * scratch,
+                              uint64_t scratch_floats, const q4_gpu_caps * caps);
+bool q4g_fitq_cu_mm_pair_bf16_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, const q4a_mm & b0,
+                                   const q4a_mm & b1, float * scratch, uint64_t scratch_floats,
+                                   const q4_gpu_caps * caps);
+bool q4g_fitq_gdn_out_mm_fast(q4g_stream_t s, const q4a_gdn & g, const q4a_mm & a, float * scratch,
+                              uint64_t scratch_floats, const q4_gpu_caps * caps);
+bool q4g_fitq_mm_pair_imma_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, float * scratch,
+                                uint64_t scratch_floats, const q4_gpu_caps * caps);
 #endif
 void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                     const q4_gpu_caps * caps, bool fast);
+                     const q4_gpu_caps * caps, bool fast, bool skip_up_group, bool skip_up_rot);
 void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                        const q4_gpu_caps * caps, bool fast);
 bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                        const q4_gpu_caps * caps, bool fast, bool bf16_out = false);
+                        const q4_gpu_caps * caps, bool fast, bool bf16_out = false, bool * out_contig_act = nullptr,
+                        bool * out_f32_swiglu = nullptr);
 bool q4g_fitq_moe_pf_down_can_bf16(const q4a_moe & a, const q4_gpu_caps * caps);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 bool q4g_fitq_amd_mm_pair_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, const q4_gpu_caps * caps);
 bool q4g_fitq_moe_down_hc(q4g_stream_t s, const q4a_moe & a, const float * hc_inj, float * scratch,
                           uint64_t scratch_floats, const q4_gpu_caps * caps, bool fast);
 void q4g_window_commit_hip(q4g_stream_t s, const q4a_win_commit & a);
+#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+bool q4g_fitq_router_top8_imma_group(q4g_stream_t s, const q4a_router & a, float * scratch, uint64_t scratch_floats,
+                                     const q4_gpu_caps * caps, bool * out_did_rot = nullptr);
+bool q4g_fitq_moe_down_hc_norm(q4g_stream_t s, const q4a_moe & a, const q4a_hc_combine & hc_c, const q4a_norm & hc_n,
+                               float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps, bool fast);
 #endif
 bool q4g_fitq_cu_dec_supported();
 bool q4g_fitq_tc_f16_supported();
@@ -584,8 +608,27 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
     uint64_t kernels2_launches() const override { return kernels2_launches_.load(std::memory_order_relaxed); }
     void sync(const q4_launch & l) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        ensure_blk_f32(l);
+        ensure_hc_xn_materialized(l);
+        ensure_res_f32(l);
+        tls().hc_i8.x = nullptr;
+#endif
         q4g_ops_base::sync(l);
         pf_fold();
+    }
+    void copy(const q4_launch & l, void * dst, const void * src, size_t n) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        ensure_blk_f32(l);
+        ensure_hc_xn_materialized(l);
+        if (res16_overlaps(l.dev, src, n) || res16_overlaps(l.dev, dst, n)) {
+            ensure_res_f32(l);
+        }
+        tls().hc_i8.x = nullptr;
+#endif
+        q4g_ops_base::copy(l, dst, src, n);
     }
     q4_dev_info info(int dev) const override {
         q4_dev_info di = q4g_ops_base::info(dev);
@@ -692,6 +735,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        if (res16_overlaps(l.dev, a.a, sizeof(float)) || res16_overlaps(l.dev, a.b, sizeof(float)) ||
+            res16_overlaps(l.dev, a.y, sizeof(float))) {
+            ensure_res_f32(l);
+        }
         if (a.op == q4fb_moe_x && tls().prompt_fast && gemmtc_ && gemm_env() == 0 && a.k0 > 1 && a.k0 == a.k_il &&
             a.seq.T_cap * a.k_il >= pftc_min_t(l.dev) && dev_pf_tc(l.dev)) {
             tls().moe_x.valid   = true;
@@ -709,7 +757,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 
     void mm(const q4_launch & l, const q4a_mm & a) override {
         q4g_dense8_note(a.w);
-#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
+#if defined(Q4_GPU_CUDA)
+        flush_deferred_moe_comb(l);
+        tls().hc_i8.x = nullptr;
+#endif
         ensure_hc_xn_materialized(l);
 #endif
         const q4g_stream_t s = st(l);
@@ -743,10 +795,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
 #elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-            if (q4g_p4_compiled() && q4g_p4_cur_dev() && l.dev >= 0 && (size_t) l.dev < bp4_.size() &&
-                bp4_[(size_t) l.dev].dptr != nullptr && a.w.data == bp4_[(size_t) l.dev].dptr) {
+            if (l.dev >= 0 && (size_t) l.dev < bp4_.size() && bp4_[(size_t) l.dev].dptr != nullptr &&
+                a.w.data == bp4_[(size_t) l.dev].dptr) {
                 const bp4_head_info & bh = bp4_[(size_t) l.dev];
-                if (q4g_p4_fitq_mm_bp4(s, a, buf, cap_f, bh.n_out, bh.max_lo_n2, bh.ctrl, tls().head_argmax)) {
+                if (q4g_p4_compiled() && q4g_p4_cur_dev()) {
+                    if (q4g_p4_fitq_mm_bp4(s, a, buf, cap_f, bh.n_out, bh.max_lo_n2, bh.ctrl, tls().head_argmax)) {
+                        return;
+                    }
+                } else {
+                    q4g_fitq_mm_bp4_cuda(s, a, buf, cap_f, &gc, bh.n_out, bh.max_lo_n2, bh.ctrl, tls().head_argmax,
+                                         tls().head_hi4);
                     return;
                 }
             }
@@ -789,7 +847,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                         k.col_scale = a.col_scale + t0;
                     }
                     q4g_quant_i8g128(s, k.x, k.ldx, k.T, k.w.n_in, xq);
-                    q4g_i8g128_imma_mm(s, k, xq, &gc);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                    if (t0 == 0 && k.T == a.T && a.ldx == a.w.n_in) {
+                        tls().hc_i8 = {a.x, xq, a.T, a.w.n_in, l.dev};
+                    }
+#endif
+                    q4g_i8g128_imma_mm(s, k, xq, &gc, tls().prompt_fast);
                     if (tls().kernels2) {
                         kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                         q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
@@ -797,6 +860,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 }
                 return;
             }
+        }
+        if (gemm_k != 4 && a.T > 8 && a.w.n_out == 1 && a.w.type == q4::T_BF16 && (a.w.n_in & 3) == 0 &&
+            a.epi == q4_epi_none && a.cols == nullptr && a.tiles == nullptr &&
+            (tls().prompt_fast || any_fast_.load(std::memory_order_relaxed))) {
+            pf_span pf(*this, l, PF_GEMM, true);
+            q4g_bf16_row1_pf(s, a);
+            return;
         }
         if (gemm_k != 4 && a.T > 8 && a.cols == nullptr && a.tiles == nullptr &&
             (q4g_gemm_supported(a.w.type) || a.w.type == q4::T_I8G128)) {
@@ -814,7 +884,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #else
             const bool tc_ok         = any_fast_.load(std::memory_order_relaxed) && tls().prompt_fast && gemmtc_ &&
                                        gemm_k == 0 && a.T >= tc_min_t(l.dev) && dev_gemm_tc(l.dev);
-            const bool small_batched = false;
+            const bool small_batched = q4g_nv_only && !tc_ok && decmm_ && tls().fast && a.w.type == q4::T_Q8_0 &&
+                                       a.T <= 32 && tls().fast_cls != q4fast_head && gpu_caps(l.dev).cc >= 70;
             const bool ok            = tls().fast && tls().prompt_fast && dev_gemm_mma(l.dev);  // a mask class, while the prompt path runs
 #endif
             if (!small_batched && (a.w.type != q4::T_I8G128 || tc_ok)) {
@@ -993,6 +1064,29 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
         }
         canonical = a.w.type == q4::T_Q8_0;  // the direct FP32 decoder is faster than staged integer codes on AMD
+#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (decmm_ && tls().fast && a.w.type == q4::T_Q8_0 && a.T > 8 && a.T <= 32 && tls().fast_cls != q4fast_head &&
+            a.cols == nullptr && a.tiles == nullptr) {
+            q4a_mm t8 = a;
+            t8.T      = 8;
+            if (q4g_dec_mm_supported(t8)) {
+                pf_span pf(*this, l, PF_GEMV, true);
+                for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+                    q4a_mm k = a;
+                    k.T      = a.T - t0 < 8 ? a.T - t0 : 8;
+                    k.x      = a.x + (int64_t) t0 * a.ldx;
+                    k.y      = a.y + (int64_t) t0 * a.ldy;
+                    if (a.y2 != nullptr) {
+                        k.y2 = a.y2 + (int64_t) t0 * a.ldy2;
+                    }
+                    if (a.col_scale != nullptr) {
+                        k.col_scale = a.col_scale + t0;
+                    }
+                    q4g_dec_mm(s, k);
+                }
+                return;
+            }
+        }
 #endif
         // Dense 8-bit group-128 decode GEMV (MAYA_Q4_GPU_DENSE8, handles any T in strips of 8).
         if (a.w.type == q4::T_I8G128 && a.cols == nullptr && a.tiles == nullptr) {
@@ -1013,7 +1107,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 const char * e = std::getenv("MAYA_Q4_P4_DEC_DP4A");
                 return e == nullptr || std::atoi(e) != 0;
             }();
-            if (p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
+            if (decmm_ && p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
                 any_fast_.load(std::memory_order_relaxed) && a.T <= 8 &&
                 tls().fast_cls != q4fast_router && tls().fast_cls != q4fast_head &&
                 q4g_p4_compiled() && q4g_p4_cur_dev()) {
@@ -1097,6 +1191,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
         }
+        bool gdn_wide_q8_fast = false;
 #if defined(Q4_GPU_HIP)
         if (!canonical && decmm_ && (tls().fast || (a.T > 8 && tls().prompt_fast)) && a.w.type != q4::T_Q4_0 &&
             (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1))) {
@@ -1121,13 +1216,45 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
         }
 #else
-        if (!canonical && decmm_ && tls().fast &&
-            (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4g_dec_mm_supported(a)) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (!canonical && decmm_ && tls().fast && a.w.type == q4::T_Q8_0 && a.T >= 2 && a.T <= 16 && gpu_caps(l.dev).cc >= 70 &&
+            a.w.n_out >= 1024 && (a.w.n_in % 32) == 0 && a.cols == nullptr && a.tiles == nullptr &&
+            tls().fast_cls != q4fast_head) {
+            pf_span       pf(*this, l, PF_GEMV, a.T > 8);
+            const int64_t ldq = q4_q8_row_floats(a.w.n_in);
+            float *       q8  = q8_buf(l.dev, (uint64_t) ldq * (uint64_t) a.T);
+            q4a_mm        q   = a;
+            q.y               = q8;
+            q.ldy             = (int32_t) ldq;
+            q4g_quant_q8(s, q);
+            q4a_mm k = a;
+            k.x      = q8;
+            k.ldx    = (int32_t) ldq;
+            q4g_dec_q8_0_q8x_t16(s, k);
+            return;
+        }
+#endif
+        // Route wide GDN Q8_0 projections (qkv_gate 10240x2048, ssm_out 2048x4096) at T <= 4 through
+        // P=1 zero-LDS dp4a q4k_gemvf_direct — ~2.3x faster than FP32-FMA dec_q8_0 while keeping
+        // decode-path KLD ~0.0011 (100% top-1) and PPL delta <= 0.06%.
+        gdn_wide_q8_fast = !canonical && !tls().fast && tls().fast_cls == q4fast_gdn &&
+                           any_fast_.load(std::memory_order_relaxed) && a.w.type == q4::T_Q8_0 && a.T >= 1 &&
+                           a.T <= 4 && a.cols == nullptr && a.tiles == nullptr && a.w.n_out >= 2048 &&
+                           (a.w.n_in % 256) == 0 && a.x != nullptr && a.y != nullptr;
+        const bool gdn_wide_q8 = !canonical && !gdn_wide_q8_fast && !tls().fast && tls().fast_cls == q4fast_gdn &&
+                                 any_fast_.load(std::memory_order_relaxed) && a.w.type == q4::T_Q8_0 && a.T >= 1 &&
+                                 a.T <= 8 && a.cols == nullptr && a.tiles == nullptr && a.w.n_out > 0 && a.w.n_in > 0 &&
+                                 (a.w.n_in % 32) == 0 && (a.w.n_in / 32) >= 32 && a.x != nullptr && a.y != nullptr;
+        if (!canonical && decmm_ && !gdn_wide_q8_fast &&
+            ((tls().fast && (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) &&
+              q4g_dec_mm_supported(a)) ||
+             gdn_wide_q8)) {
             q4g_dec_mm(s, a, gpu_caps(l.dev).scale_n_cu());
             return;
         }
 #endif
-        const bool gfast = !canonical && tls().fast && a.cols == nullptr && a.w.n_in % 32 == 0 &&
+        const int  P_eff = gdn_wide_q8_fast ? 1 : P;
+        const bool gfast = !canonical && (tls().fast || gdn_wide_q8_fast) && a.cols == nullptr && a.w.n_in % 32 == 0 &&
                            q4g_gemv_fast_supported(a.w.type);
         const bool fast = !canonical && !gfast && tls().fast && a.cols == nullptr && a.w.n_in % 32 == 0 &&
                           q4g_gemv_q8_supported(a.w.type);
@@ -1136,12 +1263,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span    pf(*this, l, PF_GEMV, a.T > 8);
         q4a_mm     c     = a;
         if (gfast && q4f_quantised(a.w.type)) {  // the activation codes once for every column (q4k_quantf)
-            const int64_t ldq = q4_xq_row_floats(a.w.n_in, P);
+            const int64_t ldq = q4_xq_row_floats(a.w.n_in, P_eff);
             float *       qx  = q8_buf(l.dev, (uint64_t) ldq * (uint64_t) a.T);
             q4a_mm        q   = a;
             q.y               = qx;
             q.ldy             = (int32_t) ldq;
-            q4g_quant_fast(s, q, P);
+            q4g_quant_fast(s, q, P_eff);
             c.x   = qx;
             c.ldx = (int32_t) ldq;
         } else if (fast) {
@@ -1170,7 +1297,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 }
             }
             if (gfast) {
-                q4g_gemv_fast(s, k, P, 0, 0, gpu_caps(l.dev).scale_n_cu());
+                q4g_gemv_fast(s, k, P_eff, 0, 0, gpu_caps(l.dev).scale_n_cu());
             } else if (xfast) {
                 q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && smem_tiled_decode(l.dev), gpu_caps(l.dev).scale_n_cu());
             } else if (fast) {
@@ -1186,10 +1313,64 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_dense8_note(a[i].w);
         }
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if (multi_ && a != nullptr && n == 4 && a[0].T <= 8 &&
+            a[0].w.type == q4::T_FITQ && a[1].w.type == q4::T_FITQ &&
+            (a[2].w.type == q4::T_BF16 || a[2].w.type == q4::T_I8G128) &&
+            (a[3].w.type == q4::T_BF16 || a[3].w.type == q4::T_I8G128)) {
+            mm_multi(l, a, 2);
+            mm_multi(l, a + 2, 2);
+            return;
+        }
         if (multi_ && a != nullptr && n == 2 && a[0].T <= 8 && a[0].w.type == q4::T_FITQ && a[1].w.type == q4::T_FITQ &&
             fitq_fast_ && (tls().fast || ((tls().fast_cls & q4fast_gdn) != 0 && any_fast_.load(std::memory_order_relaxed)))) {
             const q4_gpu_caps & gc = gpu_caps(l.dev);
             if (gc.sched_units() >= 32 && q4g_fitq_amd_mm_pair_fast(s_cur, a[0], a[1], &gc)) {
+                return;
+            }
+        }
+#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (multi_ && a != nullptr && n == 4 && a[0].T > 8 &&
+            a[0].w.type == q4::T_FITQ && a[1].w.type == q4::T_FITQ &&
+            a[2].w.type == q4::T_I8G128 && a[3].w.type == q4::T_I8G128) {
+            mm_multi(l, a, 2);
+            mm_multi(l, a + 2, 2);
+            return;
+        }
+        if (multi_ && a != nullptr && n == 2 && a[0].T > 16 &&
+            a[0].w.type == q4::T_FITQ && a[1].w.type == q4::T_FITQ && fitq_fast_ && tls().prompt_fast) {
+            flush_deferred_moe_comb(l);
+            tls().hc_i8.x = nullptr;
+            ensure_hc_xn_materialized(l);
+            const q4_gpu_caps & gc    = gpu_caps(l.dev);
+            const uint64_t      min_f = q4_fitq_mm_min_floats(a[0].T, a[0].w.n_in, a[0].w.n_out, a[0].w.fitq_rot_out,
+                                                              false, true, &gc);
+            uint64_t            cap_f = 0;
+            float *             buf   = fitq_buf(l.dev, min_f, cap_f);
+            pf_span             pf(*this, l, PF_GEMM, true);
+            if (q4g_fitq_mm_pair_imma_fast(s_cur, a[0], a[1], buf, cap_f, &gc)) {
+                return;
+            }
+        }
+        if (multi_ && a != nullptr && n == 4 && a[0].T <= 8 &&
+            a[0].w.type == q4::T_FITQ && a[1].w.type == q4::T_FITQ &&
+            (a[2].w.type == q4::T_BF16 || a[2].w.type == q4::T_I8G128) &&
+            (a[3].w.type == q4::T_BF16 || a[3].w.type == q4::T_I8G128) &&
+            fitq_fast_ && (size_t) l.dev < fitq_.size() && fitq_[(size_t) l.dev] != nullptr &&
+            (tls().fast || ((tls().fast_cls & q4fast_gdn) != 0 && any_fast_.load(std::memory_order_relaxed)))) {
+            const q4_gpu_caps & gc = gpu_caps(l.dev);
+            if (q4g_fitq_cu_mm_pair_bf16_fast(s_cur, a[0], a[1], a[2], a[3], fitq_[(size_t) l.dev],
+                                              fitq_n_[(size_t) l.dev], &gc)) {
+                return;
+            }
+            mm_multi(l, a, 2);
+            mm_multi(l, a + 2, 2);
+            return;
+        }
+        if (multi_ && a != nullptr && n == 2 && a[0].T <= 8 && a[0].w.type == q4::T_FITQ && a[1].w.type == q4::T_FITQ &&
+            fitq_fast_ && (size_t) l.dev < fitq_.size() && fitq_[(size_t) l.dev] != nullptr &&
+            (tls().fast || ((tls().fast_cls & q4fast_gdn) != 0 && any_fast_.load(std::memory_order_relaxed)))) {
+            const q4_gpu_caps & gc = gpu_caps(l.dev);
+            if (q4g_fitq_cu_mm_pair_fast(s_cur, a[0], a[1], fitq_[(size_t) l.dev], fitq_n_[(size_t) l.dev], &gc)) {
                 return;
             }
         }
@@ -1219,7 +1400,38 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     uint8_t * xq = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) max_t));
                     for (int32_t t0 = 0; t0 < a[0].T; t0 += max_t) {
                         const int32_t ts = a[0].T - t0 < max_t ? a[0].T - t0 : max_t;
-                        q4g_quant_i8g128(s_cur, a[0].x + (int64_t) t0 * a[0].ldx, a[0].ldx, ts, a[0].w.n_in, xq);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                        const bool hit_hc_i8 =
+                            (t0 == 0 && ts == a[0].T && tls().hc_i8.x == a[0].x && tls().hc_i8.xq == xq &&
+                             tls().hc_i8.T == a[0].T && tls().hc_i8.n_in == a[0].w.n_in && tls().hc_i8.dev == l.dev);
+                        tls().hc_i8.x = nullptr;
+                        if (!hit_hc_i8) {
+                            if (tls().hc_xn.xn == a[0].x && tls().hc_xn.dev == l.dev) {
+                                ensure_hc_xn_materialized(l);
+                            }
+                            q4g_quant_i8g128(s_cur, a[0].x + (int64_t) t0 * a[0].ldx, a[0].ldx, ts, a[0].w.n_in, xq);
+                        }
+#else
+                        {
+                            q4g_quant_i8g128(s_cur, a[0].x + (int64_t) t0 * a[0].ldx, a[0].ldx, ts, a[0].w.n_in, xq);
+                        }
+#endif
+                        if (n == 2) {
+                            q4a_mm k0 = a[0], k1 = a[1];
+                            k0.T = ts; k0.x = a[0].x + (int64_t) t0 * a[0].ldx; k0.y = a[0].y + (int64_t) t0 * a[0].ldy;
+                            k1.T = ts; k1.x = a[1].x + (int64_t) t0 * a[1].ldx; k1.y = a[1].y + (int64_t) t0 * a[1].ldy;
+                            if (a[0].y2 != nullptr) { k0.y2 = a[0].y2 + (int64_t) t0 * a[0].ldy2; }
+                            if (a[1].y2 != nullptr) { k1.y2 = a[1].y2 + (int64_t) t0 * a[1].ldy2; }
+                            if (a[0].col_scale != nullptr) { k0.col_scale = a[0].col_scale + t0; }
+                            if (a[1].col_scale != nullptr) { k1.col_scale = a[1].col_scale + t0; }
+                            if (q4g_i8g128_imma_mm_pair(s_cur, k0, k1, xq, &gc, tls().prompt_fast)) {
+                                if (tls().kernels2) {
+                                    kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                                    q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                                }
+                                continue;
+                            }
+                        }
                         for (int i = 0; i < n; ++i) {
                             q4a_mm k = a[i];
                             k.T      = ts;
@@ -1231,7 +1443,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                             if (a[i].col_scale != nullptr) {
                                 k.col_scale = a[i].col_scale + t0;
                             }
-                            q4g_i8g128_imma_mm(s_cur, k, xq, &gc);
+                            q4g_i8g128_imma_mm(s_cur, k, xq, &gc, tls().prompt_fast);
                             if (tls().kernels2) {
                                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
@@ -1242,6 +1454,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 }
             }
         }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        tls().hc_i8.x = nullptr;
+        ensure_hc_xn_materialized(l);
+#endif
 #if defined(Q4_GPU_HIP)
         const bool tc_m_ok = a != nullptr && n >= 2 && a[0].T >= 32 && gemmtc_ && gemm_env() == 0 && tls().prompt_fast &&
                              (tls().fast || tls().prompt_fast) && dev_gemm_tc(l.dev);
@@ -1412,7 +1629,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 const char * e = std::getenv("MAYA_Q4_P4_DEC_DP4A");
                 return e == nullptr || std::atoi(e) != 0;
             }();
-            if (p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
+            if (decmm_ && p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
                 any_fast_.load(std::memory_order_relaxed) &&
                 tls().fast_cls != q4fast_router && tls().fast_cls != q4fast_head &&
                 q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_dec_i8g128_multi_supported(a, n)) {
@@ -1454,7 +1671,24 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 } else
 #endif
                 {
-                    q4g_dec_mixed_v2_multi(s_cur, a, n, gpu_caps(l.dev).n_cu);
+                    float *    sk_part   = nullptr;
+                    uint32_t * sk_done   = nullptr;
+                    int32_t    sk_cap_rt = 0;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                    if ((size_t) l.dev < fitq_.size() && fitq_[(size_t) l.dev] != nullptr &&
+                        fitq_n_[(size_t) l.dev] > 0) {
+                        const auto skv = q4_fitq_carve_splitk(fitq_[(size_t) l.dev], fitq_n_[(size_t) l.dev],
+                                                              &gpu_caps(l.dev));
+                        if (skv.done_cnt != nullptr && fitq_n_[(size_t) l.dev] > skv.reserved_floats) {
+                            const uint64_t avail = fitq_n_[(size_t) l.dev] - skv.reserved_floats;
+                            const int32_t  cap_p = (int32_t) (avail / (8ull * 16ull * 4ull));
+                            sk_part              = fitq_[(size_t) l.dev] + skv.reserved_floats;
+                            sk_done              = skv.done_cnt;
+                            sk_cap_rt            = std::min<int32_t>(skv.cap_slabs, cap_p);
+                        }
+                    }
+#endif
+                    q4g_dec_mixed_v2_multi(s_cur, a, n, gpu_caps(l.dev).n_cu, sk_part, sk_done, sk_cap_rt);
                 }
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
@@ -1491,7 +1725,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
 #else
-        if (decmm_ && multi_ && tls().fast && tls().fast_cls != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
+        if (decmm_ && multi_ &&
+            (tls().fast || (tls().fast_cls == q4fast_gdn && any_fast_.load(std::memory_order_relaxed))) &&
+            tls().fast_cls != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
             q4g_dec_mm_multi(s_cur, a, n, gpu_caps(l.dev).scale_n_cu());
             return;
         }
@@ -1524,6 +1760,22 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
     void norm(const q4_launch & l, const q4a_norm & a) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        if (res16_overlaps(l.dev, a.x, sizeof(float)) || res16_overlaps(l.dev, a.y, sizeof(float))) {
+            ensure_res_f32(l);
+        }
+        if (tls().hc_i8.x == a.y && tls().hc_i8.dev == l.dev) {
+            tls().hc_i8.x = nullptr;
+        }
+        if (tls().hc_xn.xn != nullptr && tls().hc_xn.dev == l.dev) {
+            if (tls().hc_xn.xn == a.x) {
+                ensure_hc_xn_materialized(l);
+            } else if (tls().hc_xn.xn == a.y) {
+                tls().hc_xn = {};
+            }
+        }
+#endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         ensure_hc_xn_materialized(l);
 #endif
@@ -1544,6 +1796,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void rope(const q4_launch & l, const q4a_rope & a) override { q4g_rope(st(l), a); }
     void elem(const q4_launch & l, const q4a_elem & a) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        if (tls().hc_i8.x == a.y && tls().hc_i8.dev == l.dev) {
+            tls().hc_i8.x = nullptr;
+        }
+        if (tls().hc_xn.xn != nullptr && tls().hc_xn.dev == l.dev) {
+            ensure_hc_xn_materialized(l);
+        }
+#endif
         pf_span pf(*this, l, PF_ELEM, a.rows > 8);
         q4g_elem(st(l), a);
     }
@@ -1638,6 +1899,28 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             if (max_t > 0) {
                 const q4_gpu_caps & gc = gpu_caps(l.dev);
                 uint8_t *           xq = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) max_t));
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                const bool use_recomp =
+                    (tls().hc_xn.xn == a.mix.xn && tls().hc_xn.dev == l.dev && tls().hc_xn.T == a.mix.T &&
+                     tls().hc_xn.hc == a.mix.hc && tls().hc_xn.n_embd == a.mix.n_embd);
+                const float * rc_res  = use_recomp ? tls().hc_xn.res : nullptr;
+                const float * rc_nw   = use_recomp ? tls().hc_xn.nw : nullptr;
+                const int32_t rc_ldr     = use_recomp ? tls().hc_xn.ldr : 0;
+                const int32_t rc_wg      = use_recomp ? tls().hc_xn.w_groups : 1;
+                const int32_t rc_res_fmt =
+                    (use_recomp && tls().res16.res == rc_res && tls().res16.dev == l.dev) ? tls().res16.fmt : 0;
+                if (!use_recomp && tls().hc_xn.xn == a.mix.xn && tls().hc_xn.dev == l.dev) {
+                    ensure_hc_xn_materialized(l);
+                }
+                tls().hc_xn = {};
+#else
+                const bool    use_recomp = false;
+                const float * rc_res     = nullptr;
+                const float * rc_nw      = nullptr;
+                const int32_t rc_ldr     = 0;
+                const int32_t rc_wg      = 1;
+                const int32_t rc_res_fmt = 0;
+#endif
                 for (int32_t t0 = 0; t0 < a.mix.T; t0 += max_t) {
                     q4a_hc_mix k = a.mix;
                     k.T          = a.mix.T - t0 < max_t ? a.mix.T - t0 : max_t;
@@ -1645,7 +1928,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     k.xn         = a.mix.xn + (int64_t) t0 * a.mix.ldx;
                     k.mixed      = a.mix.mixed + (int64_t) t0 * a.mix.ldm;
                     q4g_quant_i8g128(s, k.lo, k.ldl, k.T, k.w_up.n_in, xq);
-                    q4g_i8g128_imma_hc_mix4(s, k, xq, &gc);
+                    q4g_i8g128_imma_hc_mix4(s, k, xq, &gc,
+                                            use_recomp ? (rc_res + (int64_t) t0 * rc_ldr) : nullptr, rc_nw,
+                                            use_recomp ? (a.mix.xn + (int64_t) t0 * 4) : nullptr, rc_ldr, rc_wg,
+                                            tls().prompt_fast, rc_res_fmt);
                     if (tls().kernels2) {
                         kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                         q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
@@ -1654,6 +1940,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
         }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        ensure_hc_xn_materialized(l);
+#endif
 #if defined(Q4_GPU_HIP)
         const bool hc_tc_ok = a.mix.T >= 32 && tls().prompt_fast && gemmtc_ && gemm_env() == 0 &&
                               (q4g_gemm_supported(a.mix.w_up.type) || a.mix.w_up.type == q4::T_I8G128) &&
@@ -1752,19 +2041,112 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4g_hc_up_mix(s, a.mix);
     }
     void hc_combine(const q4_launch & l, const q4a_hc & a) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        ensure_blk_f32(l);
+        ensure_hc_xn_materialized(l);
+        ensure_res_f32(l);
+        tls().hc_i8.x = nullptr;
+#endif
         pf_span pf(*this, l, PF_HC_COMB, a.combine.T > 8);
         q4g_hc_combine(st(l), a.combine, q4g_nv_only && tls().prompt_fast);
     }
     void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        tls().hc_xn = {};
+#endif
         if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast) &&
             q4g_hc_combine_norm_supported(c, n, tls().kernels2)) {
 #if !defined(Q4_GPU_HIP)
             if (tls().kernels2) {
-                q4g_hc_combine_norm_v2(st(l), c, n);
+                uint16_t * xq_p    = nullptr;
+                int32_t    xq_rb   = 0;
+                bool       skip_xn = false;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                tls().hc_i8.x = nullptr;
+                const q4_gpu_caps & gc = gpu_caps(l.dev);
+                if (gc.cc >= 80 && (gc.i8g128_imma_state == 2 || gc.i8g128_imma_state == 4) &&
+                    c.hc == 4 && c.T > 8 && c.n_embd > 0 && (c.n_embd & 127) == 0 && c.n_embd <= 2048 &&
+                    n.ldy == c.n_embd && (size_t) l.dev < q8_n_.size()) {
+                    const uint64_t rb    = q4_i8g128_row_bytes(c.hc * c.n_embd);
+                    const uint64_t needf = (rb / sizeof(float)) * (uint64_t) c.T;
+                    if (q8_n_[(size_t) l.dev] >= needf) {
+                        uint8_t * xq = reinterpret_cast<uint8_t *>(q8_buf(l.dev, needf));
+                        xq_p         = reinterpret_cast<uint16_t *>(xq);
+                        xq_rb        = (int32_t) rb;
+                        tls().hc_i8  = {n.y, xq, c.T, c.hc * c.n_embd, l.dev};
+                        if ((n.w_groups == 1 || n.w_groups == 4) && c.ldr == 4 * c.n_embd &&
+                            ((uintptr_t) c.res & 15u) == 0u && ((uintptr_t) n.y & 15u) == 0u &&
+                            (n.w == nullptr || ((uintptr_t) n.w & 15u) == 0u)) {
+                            skip_xn     = true;
+                            tls().hc_xn = {n.y, c.res, n.w, c.ldr, n.w_groups, c.T, c.hc, c.n_embd, n.eps, l.dev};
+                        }
+                    }
+                }
+                int32_t res_in_fmt  = 0;
+                int32_t res_out_fmt = 0;
+                if (tls().res16.res != nullptr && tls().res16.dev == l.dev) {
+                    if (tls().res16.res == c.res && tls().res16.T == c.T && tls().res16.ldr == c.ldr &&
+                        tls().res16.E == c.n_embd && tls().res16.hc == c.hc) {
+                        res_in_fmt = tls().res16.fmt;
+                    } else {
+                        ensure_res_f32(l);
+                    }
+                }
+                if (tls().prompt_fast && res16_mode_ > 0 && skip_xn && c.hc == 4 && c.T > 8 && c.n_embd <= 2048 &&
+                    c.ldr == 4 * c.n_embd && ((uintptr_t) c.res & 15u) == 0u) {
+                    res_out_fmt = res16_mode_;
+                } else if (res_in_fmt > 0) {
+                    ensure_res_f32(l);
+                    res_in_fmt = 0;
+                }
+                if (tls().moe_comb.valid) {
+                    const auto mc = tls().moe_comb;
+                    if (mc.dev == l.dev && mc.fb.y == c.blk && mc.fb.op == q4fb_moe_comb_bf16 &&
+                        mc.fb.n == c.n_embd && c.hc == 4 && c.T > 8 && c.n_embd <= 2048) {
+                        tls().moe_comb.valid = false;
+                        q4g_moe_comb_hc_norm_v2(st(l), mc.fb, c, n, xq_p, xq_rb, skip_xn, res_in_fmt, res_out_fmt);
+                        if (res_out_fmt > 0) {
+                            tls().res16 = {c.res, c.T, c.ldr, c.n_embd, c.hc, l.dev, res_out_fmt};
+                        } else {
+                            tls().res16 = {};
+                        }
+                        kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                        q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    flush_deferred_moe_comb(l);
+                }
+                const bool blk_bf16 = (tls().blk_bf16.ptr != nullptr && tls().blk_bf16.dev == l.dev &&
+                                       tls().blk_bf16.ptr == c.blk && tls().blk_bf16.T == c.T &&
+                                       tls().blk_bf16.E == c.n_embd && c.hc == 4 && c.T > 8 &&
+                                       xq_p != nullptr && xq_rb > 0);
+                if (blk_bf16) {
+                    tls().blk_bf16 = {};
+                } else {
+                    ensure_blk_f32(l);
+                }
+                q4g_hc_combine_norm_v2(st(l), c, n, xq_p, xq_rb, skip_xn, res_in_fmt, res_out_fmt, blk_bf16);
+                if (res_out_fmt > 0) {
+                    tls().res16 = {c.res, c.T, c.ldr, c.n_embd, c.hc, l.dev, res_out_fmt};
+                } else {
+                    tls().res16 = {};
+                }
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                 return;
+#else
+                q4g_hc_combine_norm_v2(st(l), c, n, xq_p, xq_rb, skip_xn);
+                kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                return;
+#endif
             }
+#endif
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            flush_deferred_moe_comb(l);
+            ensure_blk_f32(l);
+            ensure_res_f32(l);
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
             if (tls().kernels2 && c.hc == 4 && c.T >= 32 && gemmtc_ && gemm_env() == 0 && dev_gemm_tc(l.dev)) {
@@ -1868,6 +2250,20 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return true;
     }
     void set_head_hi4(bool on) override { tls().head_hi4 = on; }
+#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    bool fitq_moe_down_hc_norm(const q4_launch & l, const q4a_moe & a, const q4a_hc_combine & c,
+                               const q4a_norm & n) override {
+        if (a.down.type != q4::T_FITQ || !hcfast_ || !fitq_fast_ || !tls().fast) {
+            return false;
+        }
+        const q4_gpu_caps & gc = gpu_caps(l.dev);
+        pf_span        pf(*this, l, PF_MOE_DOWN, a.T > 8);
+        const uint64_t min_f = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_ff, a.n_embd, true, &gc);
+        uint64_t       cap_f = 0;
+        float *        buf   = fitq_buf(l.dev, min_f, cap_f);
+        return q4g_fitq_moe_down_hc_norm(st(l), a, c, n, buf, cap_f, &gc, true);
+    }
+    void set_head_hi4(bool on) override { tls().head_hi4 = on; }
 #endif
     bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) override {
         q4g_dense8_note(gate.w);
@@ -1877,6 +2273,65 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return true;
         }
         return false;
+    }
+    bool shexp_pf_fused(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, const q4a_mm & down) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && Q4K_I8G128_IMMA_HOST_ENABLED
+        q4g_dense8_note(gate.w);
+        q4g_dense8_note(up.w);
+        q4g_dense8_note(down.w);
+        if (!tls().prompt_fast || !tls().fast || gate.T < 32 || gate.w.type != q4::T_I8G128 ||
+            up.w.type != q4::T_I8G128 || down.w.type != q4::T_I8G128 || gate.w.n_out != up.w.n_out ||
+            gate.w.n_out != down.w.n_in || (gate.w.n_out & 127) != 0 || gate.x != up.x || gate.ldx != up.ldx ||
+            down.x == nullptr || (((uintptr_t) down.x) & 15u) != 0u) {
+            return false;
+        }
+        const q4_gpu_caps & gc = gpu_caps(l.dev);
+        q4g_stream_t        s  = st(l);
+        if (!q4g_i8g128_imma_mm_supported(s, gate, &gc) || !q4g_i8g128_imma_mm_supported(s, up, &gc) ||
+            !q4g_i8g128_imma_mm_supported(s, down, &gc)) {
+            return false;
+        }
+        const uint64_t rb_in  = q4_i8g128_row_bytes(gate.w.n_in);
+        const uint64_t rb_sh  = q4_i8g128_row_bytes(gate.w.n_out);
+        if (rb_sh > (uint64_t) gate.w.n_out * sizeof(float)) {
+            return false;
+        }
+        const uint64_t rfl    = (rb_in + sizeof(float) - 1) / sizeof(float);
+        const uint64_t cap_fl = (16ULL << 20) / sizeof(float);
+        const int32_t  max_t  = (int32_t) std::max<uint64_t>(1, cap_fl / std::max<uint64_t>(1, rfl));
+        uint8_t *      xq     = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) std::min(gate.T, max_t)));
+        uint8_t *      yq_sh  = reinterpret_cast<uint8_t *>(const_cast<float *>(down.x));
+        pf_span        pf(*this, l, PF_GEMM, true);
+        for (int32_t t0 = 0; t0 < gate.T; t0 += max_t) {
+            const int32_t ts = std::min(gate.T - t0, max_t);
+            q4a_mm        kg = gate, ku = up, kd = down;
+            kg.T = ku.T = kd.T = ts;
+            kg.x = ku.x        = gate.x + (int64_t) t0 * gate.ldx;
+            kd.y               = down.y + (int64_t) t0 * down.ldy;
+            if (down.col_scale != nullptr) {
+                kd.col_scale = down.col_scale + t0;
+            }
+            const bool hit_hc_i8 =
+                (t0 == 0 && ts == gate.T && gate.ldx == gate.w.n_in && tls().hc_i8.x == gate.x &&
+                 tls().hc_i8.xq == xq && tls().hc_i8.T == gate.T && tls().hc_i8.n_in == gate.w.n_in &&
+                 tls().hc_i8.dev == l.dev);
+            tls().hc_i8.x = nullptr;
+            if (!hit_hc_i8) {
+                q4g_quant_i8g128(s, kg.x, kg.ldx, ts, kg.w.n_in, xq);
+            }
+            if (!q4g_i8g128_imma_gu_swiglu_q(s, kg, ku, xq, yq_sh, &gc, true)) {
+                return false;
+            }
+            q4g_i8g128_imma_mm(s, kd, yq_sh, &gc, true);
+        }
+        return true;
+#else
+        (void) l;
+        (void) gate;
+        (void) up;
+        (void) down;
+        return false;
+#endif
     }
     bool shexp_down_swiglu(const q4_launch & l, const q4a_mm & down, const float * shgu, int32_t ld_shgu) override {
         q4g_dense8_note(down.w);
@@ -1924,6 +2379,58 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         return false;
     }
+    bool gdn_pf_compact_ok(const q4_launch & l, const q4a_gdn & g) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        const q4_gpu_caps & gc = gpu_caps(l.dev);
+        if (!tls().prompt_fast || !gdnfast_ || !gemmtc_ || !fitq_fast_ || g.seq.T_cap <= 16 || g.st.win != nullptr ||
+            (!gc.has_sm80_mma && !gc.has_hmma1688) || (gc.fitq_imma_state != 2 && gc.fitq_imma_state != 4)) {
+            return false;
+        }
+        if (!q4g_gdn_conv_prep_pf_supported(g) || !q4g_gdn_wy_tc_supported(g, tls().kernels2)) {
+            return false;
+        }
+        const uint64_t ch_b = q4k_gdn_wy_tc_chunk_bytes(g.Hk, g.Hv, g.S);
+        return ch_b <= (64ULL << 20);
+#else
+        (void) l;
+        (void) g;
+        return false;
+#endif
+    }
+    bool gdn_out_rot_mm(const q4_launch & l, const q4a_gdn & g, const q4a_mm & a) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (!tls().prompt_fast || !gdnfast_ || !fitq_fast_ || a.w.type != q4::T_FITQ || a.T <= 16 ||
+            g.st.win != nullptr) {
+            return false;
+        }
+        const q4_gpu_caps & gc    = gpu_caps(l.dev);
+        const uint64_t      min_f = q4_fitq_mm_min_floats(a.T, a.w.n_in, a.w.n_out, a.w.fitq_rot_out, false, true, &gc);
+        uint64_t            cap_f = 0;
+        float *             buf   = fitq_buf(l.dev, min_f, cap_f);
+        pf_span             pf(*this, l, PF_GEMM, true);
+        q4a_mm              ab         = a;
+        const uint64_t hc_q8_need =
+            (q4_i8g128_row_bytes(4 * a.w.n_out) / sizeof(float)) * (uint64_t) a.T;
+        const bool want_bf16 = hcfast_ && tls().kernels2 && res16_mode_ > 0 && a.epi == q4_epi_none &&
+                               gc.cc >= 80 && (gc.i8g128_imma_state == 2 || gc.i8g128_imma_state == 4) &&
+                               (size_t) l.dev < q8_n_.size() && q8_n_[(size_t) l.dev] >= hc_q8_need &&
+                               a.w.n_out <= 2048 && (a.w.n_out & 127) == 0 && a.y != nullptr &&
+                               (((uintptr_t) a.y & 15u) == 0u) && a.ldy == a.w.n_out;
+        if (want_bf16) {
+            ab.epi = q4_epi_bf16;
+        }
+        const bool ok = q4g_fitq_gdn_out_mm_fast(st(l), g, ab, buf, cap_f, &gc);
+        if (ok && want_bf16) {
+            tls().blk_bf16 = {a.y, a.T, a.w.n_out, l.dev};
+        }
+        return ok;
+#else
+        (void) l;
+        (void) g;
+        (void) a;
+        return false;
+#endif
+    }
     bool moe_pf_up_bf16(const q4_launch & l, const q4a_moe & e) override {
 #if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
         if (q4_moe_bf16_mode() < 1 || !q4a_moe_merged(e) || e.gate_up.type != q4::T_FITQ ||
@@ -1948,7 +2455,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         uint64_t cap_f = 0;
         float *  buf   = fitq_buf(l.dev, min_f, cap_f);
         pf_span  pf(*this, l, PF_GEMM_GROUP, true);
-        return q4g_fitq_moe_pf_up(st(l), e, buf, cap_f, &gc, true, true);
+        bool     contig_act = false;
+        bool     f32_swiglu = false;
+        const bool ok = q4g_fitq_moe_pf_up(st(l), e, buf, cap_f, &gc, true, true, &contig_act, &f32_swiglu);
+#    if defined(Q4_GPU_CUDA)
+        tls().moe_act_contig     = ok && contig_act;
+        tls().moe_act_f32_swiglu = ok && f32_swiglu;
+#    else
+        (void) contig_act;
+        (void) f32_swiglu;
+#    endif
+        return ok;
 #else
         (void) l;
         (void) e;
@@ -1962,7 +2479,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         const q4_gpu_caps & gc        = gpu_caps(l.dev);
         const bool          down_bf16 = (q4_moe_bf16_mode() >= 2) && q4g_fitq_moe_pf_down_can_bf16(e, &gc);
-        const bool          v70_t128  = q4g_fitq_v70_tile128_ok(e, &gc);
+        const bool          use_t128  = q4g_fitq_v70_tile128_ok(e, &gc) || q4g_fitq_imma_tile128_ok(e, &gc);
         q4a_mm              a{};
         a.w       = e.down;
         a.x       = e.act;
@@ -1973,17 +2490,37 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         a.epi     = down_bf16 ? q4_epi_bf16 : q4_epi_none;
         a.cols    = e.bucket;
         a.tiles   = e.tiles;
-        a.n_tiles = v70_t128 ? std::min<int32_t>(e.n_tiles, e.n_expert + (e.T * e.k_il) / 128) : e.n_tiles;
+        a.n_tiles = use_t128 ? std::min<int32_t>(e.n_tiles, e.n_expert + (e.T * e.k_il) / 128) : e.n_tiles;
         const uint64_t min_f =
             q4_fitq_mm_min_floats(a.T, a.w.n_in, a.w.n_out, a.w.fitq_rot_out, true, true, &gc);
         uint64_t cap_f = 0;
         float *  buf   = fitq_buf(l.dev, min_f, cap_f);
+        bool contig_down = false;
         {
-            pf_span pf(*this, l, PF_GEMM_GROUP, true);
-            q4g_fitq_mm_fast_swiglu_bf16(st(l), a, buf, cap_f, &gc, v70_t128 ? 128 : 64);
+            pf_span    pf(*this, l, PF_GEMM_GROUP, true);
+#    if defined(Q4_GPU_CUDA)
+            const bool contig_act    = tls().moe_act_contig;
+            const bool f32_swiglu    = tls().moe_act_f32_swiglu;
+            tls().moe_act_contig     = false;
+            tls().moe_act_f32_swiglu = false;
+#    else
+            const bool contig_act    = false;
+            const bool f32_swiglu    = false;
+#    endif
+            q4g_fitq_mm_fast_swiglu_bf16(st(l), a, buf, cap_f, &gc, use_t128 ? 128 : 64, contig_act,
+                                         (down_bf16 && e.inv_bucket != nullptr) ? &contig_down : nullptr, f32_swiglu);
         }
         q4a_fb c = comb;
         c.op     = down_bf16 ? q4fb_moe_comb_bf16 : q4fb_moe_comb;
+        c.idx    = contig_down ? e.inv_bucket : nullptr;
+#    if defined(Q4_GPU_CUDA)
+        flush_deferred_moe_comb(l);
+        if (down_bf16 && tls().kernels2 && e.T > 8 && (c.n & 3) == 0 && c.n <= 2048 && c.k_il > 0 &&
+            c.wts != nullptr && (((uintptr_t) c.a & 7u) == 0u) && (((uintptr_t) c.b & 15u) == 0u)) {
+            tls().moe_comb = {true, l.dev, l, c};
+            return true;
+        }
+#    endif
         {
             pf_span pf(*this, l, PF_FB, true);
             q4fb_launch(st(l), c);
@@ -2073,6 +2610,29 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void router(const q4_launch & l, const q4a_router & a) override {
         pf_span pf(*this, l, PF_ROUTER, a.T > 8);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        tls().moe_grp_sel  = nullptr;
+        tls().moe_grp_t    = 0;
+        tls().moe_rot_fitq = nullptr;
+        tls().moe_rot_x    = nullptr;
+        tls().moe_rot_t    = 0;
+        bool did_rot       = false;
+        if (tls().kernels2 && attnfast_ && fitq_fast_ && any_fast_.load(std::memory_order_relaxed) &&
+            (size_t) l.dev < fitq_.size() && fitq_[(size_t) l.dev] != nullptr && fitq_n_[(size_t) l.dev] > 0 &&
+            q4g_fitq_router_top8_imma_group(st(l), a, fitq_[(size_t) l.dev], fitq_n_[(size_t) l.dev],
+                                            &gpu_caps(l.dev), &did_rot)) {
+            tls().moe_grp_sel = a.sel;
+            tls().moe_grp_t   = a.T;
+            if (did_rot) {
+                tls().moe_rot_fitq = a.rot_fitq;
+                tls().moe_rot_x    = a.rot_x;
+                tls().moe_rot_t    = a.T;
+            }
+            kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+            q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+#endif
         if (tls().kernels2 && attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_router_v2_supported(a)) {
             q4g_router_v2(st(l), a);
             kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
@@ -2094,7 +2654,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span pf(*this, l, PF_MOE_DISP, a.T > 8);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         if (fitq_fast_ && (tls().fast || tls().prompt_fast) && q4_moe_bf16_mode() >= 1 &&
-            q4g_fitq_v70_tile128_ok(a, &gpu_caps(l.dev))) {
+            (q4g_fitq_v70_tile128_ok(a, &gpu_caps(l.dev)) || q4g_fitq_imma_tile128_ok(a, &gpu_caps(l.dev)))) {
             q4a_moe a128    = a;
             a128.zero_counts = 2;
             q4g_moe_scan(st(l), a128);
@@ -2120,7 +2680,19 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             const uint64_t      min_f    = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_embd, 2 * a.n_ff, use_fast, &gc);
             uint64_t            cap_f    = 0;
             float *             buf      = fitq_buf(l.dev, min_f, cap_f);
-            q4g_fitq_moe_up(s, a, buf, cap_f, &gc, use_fast);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            const bool skip_grp = (tls().moe_grp_sel == a.sel && tls().moe_grp_t == a.T);
+            const bool skip_rot = (mr && a.gate_up.fitq != nullptr && tls().moe_rot_fitq == a.gate_up.fitq &&
+                                   tls().moe_rot_x == a.cur && tls().moe_rot_t == a.T);
+            tls().moe_grp_sel   = nullptr;
+            tls().moe_grp_t     = 0;
+            tls().moe_rot_fitq  = nullptr;
+            tls().moe_rot_x     = nullptr;
+            tls().moe_rot_t     = 0;
+            q4g_fitq_moe_up(s, a, buf, cap_f, &gc, use_fast, skip_grp, skip_rot);
+#else
+            q4g_fitq_moe_up(s, a, buf, cap_f, &gc, use_fast, false, false);
+#endif
             return;
         }
         const q4_wdesc     w  = mr ? a.gate_up : a.gate;
@@ -2322,7 +2894,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
 #endif
-            q4g_qsa_score_fast(st(l), a.sel, a.max_pools);
+            q4g_qsa_score_fast(st(l), a.sel, a.max_pools, gpu_caps(l.dev).n_cu);
             return;
         }
 #endif
@@ -2340,20 +2912,44 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
         if (tls().prompt_fast && gemmtc_ && q4g_attn_pf_supported(a, tls().kernels2)) {
+            uint16_t * kv_f16   = nullptr;
+            int32_t    kv_cells = 0;
             if (tls().kernels2 && a.kv.kv_type != q4a_kv_f32) {
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                if (a.kv.kv_type == q4a_kv_q8_0 && a.seq.T_cap >= 64 && a.kv.nkv > 0 && a.kv.hd == Q4_ATTNPF_HD) {
+                    const uint64_t per_cell = 2ull * (uint64_t) a.kv.nkv * (uint64_t) Q4_ATTNPF_HD;
+                    const uint64_t max_w    = 16ull << 20;  // <= 32 MiB shared with gdn_wy_tc scratch
+                    const uint64_t want_w   = std::min<uint64_t>((uint64_t) a.kv.n_ctx * per_cell, max_w);
+                    const q4g_tc_bufs & tb  = tc_buf(l.dev, want_w, 0, 0, 0, 0, false);
+                    if (tb.w16 != nullptr && tb.cap_w16 >= per_cell) {
+                        kv_f16   = tb.w16;
+                        kv_cells = (int32_t) std::min<uint64_t>(tb.cap_w16 / per_cell, (uint64_t) a.kv.n_ctx);
+                    }
+                }
+#endif
             }
-            q4g_attn_pf(st(l), a, tls().kernels2);
+            q4g_attn_pf(st(l), a, tls().kernels2, kv_f16, kv_cells, gpu_caps(l.dev).n_cu);
             return;
         }
         q4g_attn(st(l), a);
     }
     void ple_gate(const q4_launch & l, const q4a_ple & a) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        ensure_hc_xn_materialized(l);
+        ensure_res_f32(l);
+#endif
         pf_span pf(*this, l, PF_PLE, a.seq.T_cap > 8);
         q4g_ple_gate(st(l), a);
     }
     void ple_conv(const q4_launch & l, const q4a_ple & a) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        flush_deferred_moe_comb(l);
+        ensure_hc_xn_materialized(l);
+        ensure_res_f32(l);
+#endif
         pf_span pf(*this, l, PF_PLE, a.seq.T_cap > 8);
         q4g_ple_conv(st(l), a);
     }
@@ -2371,16 +2967,33 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_gdn_wy_tc_supported(a, tls().kernels2)) {
             const uint64_t ch_b    = q4k_gdn_wy_tc_chunk_bytes(a.Hk, a.Hv, a.S);
             const uint64_t nch     = ((uint64_t) a.seq.T_cap + Q4A_GDN_WY_C - 1u) / Q4A_GDN_WY_C;
-            const uint64_t need_w  = (nch * ch_b + 1u) / 2u;
+            const uint64_t need_b  = nch * ch_b;
+            const uint64_t need_w  = (need_b + 1u) / 2u;
             const uint64_t req_w   = std::min<uint64_t>(need_w, 32ULL << 20);
             const q4g_tc_bufs & tb = tc_buf(l.dev, req_w, 0, 0, 0, 0, false);
-            const uint64_t cap_b   = tb.cap_w16 * sizeof(uint16_t);
+            const uint64_t cap_w   = tb.cap_w16 * sizeof(uint16_t);
+            const uint64_t cap_x   = tb.x16 != nullptr ? (tb.cap_x16 * sizeof(uint16_t)) : 0u;
+            const bool     use_x16 = (cap_x > cap_w && cap_w < need_b);
+            if (use_x16) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+                if (tls().hc_i8.xq == reinterpret_cast<uint8_t *>(tb.x16)) {
+                    tls().hc_i8 = {};
+                }
+#endif
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+                if (tls().hc_bf16.x16 == tb.x16) {
+                    tls().hc_bf16 = {};
+                }
+#endif
+            }
+            float * const  wy_p  = reinterpret_cast<float *>(use_x16 ? tb.x16 : tb.w16);
+            const uint64_t cap_b = use_x16 ? cap_x : cap_w;
             if (cap_b >= ch_b) {
                 if (tls().kernels2 && !gpu_caps(l.dev).has_sm80_mma) {
                     kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                     q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                 }
-                q4g_gdn_wy_tc(st(l), a, reinterpret_cast<float *>(tb.w16), cap_b / sizeof(float), &gpu_caps(l.dev));
+                q4g_gdn_wy_tc(st(l), a, wy_p, cap_b / sizeof(float), &gpu_caps(l.dev));
                 return;
             }
         }
@@ -2403,7 +3016,26 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void name(const q4_launch &, const arg &) override { not_built(#name, pkg); }
     Q4G_NOT_BUILT(qsa_topk, q4a_qsa, "G8 (qsa_score runs the top-k)")
     Q4G_NOT_BUILT(attn_merge, q4a_attn, "G8 (attn runs the merge)")
-    void embed(const q4_launch & l, const q4a_head & a) override { q4g_embed(st(l), a); }
+    void embed(const q4_launch & l, const q4a_head & a) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        tls().res16    = {};
+        tls().hc_xn    = {};
+        tls().hc_i8.x  = nullptr;
+        tls().blk_bf16 = {};
+#endif
+        q4g_embed(st(l), a);
+    }
+    bool embed_raw_supported(uint32_t type) const override { return q4g_embed_raw_supported(type); }
+    bool embed_raw(const q4_launch & l, const uint8_t * raw, uint32_t type, uint64_t row_bytes, int32_t T,
+                   int32_t n_embd, int32_t hc, float * res) override {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        tls().res16    = {};
+        tls().hc_xn    = {};
+        tls().hc_i8.x  = nullptr;
+        tls().blk_bf16 = {};
+#endif
+        return q4g_embed_raw(st(l), raw, type, row_bytes, T, n_embd, hc, res);
+    }
     void mtp_in(const q4_launch & l, const q4a_head & a) override { q4g_mtp_in(st(l), a); }
     void draft_pick(const q4_launch & l, const q4a_head & a) override { q4g_draft_pick(st(l), a); }
     bool top_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k, void * scratch,
@@ -2411,19 +3043,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4g_row_top(st(l), logits, n_rows, n_vocab, k, scratch, out_dev);
         return true;
     }
-#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
     bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
                      int32_t * out_dev) override {
-        q4g_hip_argmax_rows(st(l), logits, n_rows, n_vocab, scratch, out_dev);
-        return true;
-    }
-#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
-                     int32_t * out_dev) override {
+#if defined(Q4_GPU_CUDA)
         if (q4g_p4_compiled() && q4g_p4_cur_dev()) {
             return q4g_p4_argmax_rows(st(l), logits, n_rows, n_vocab, scratch, out_dev);
         }
-        return false;
+#endif
+        q4g_argmax_rows(st(l), logits, n_rows, n_vocab, scratch, out_dev, gpu_caps(l.dev).n_cu);
+        return true;
     }
 #endif
 #undef Q4G_NOT_BUILT
@@ -2456,6 +3085,65 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         h = {};
     }
 #endif
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    bool res16_overlaps(int dev, const void * ptr, size_t n) const {
+        const auto & r = tls().res16;
+        if (r.res == nullptr || r.dev != dev || ptr == nullptr || n == 0) {
+            return false;
+        }
+        const uintptr_t lo  = (uintptr_t) r.res;
+        const uintptr_t hi  = lo + (uintptr_t) ((size_t) r.T * (size_t) r.ldr * sizeof(float));
+        const uintptr_t p0  = (uintptr_t) ptr;
+        const uintptr_t p1  = p0 + n;
+        return p0 < hi && p1 > lo;
+    }
+    void ensure_res_f32(const q4_launch & l) {
+        auto & r = tls().res16;
+        if (r.res != nullptr && r.dev == l.dev) {
+            q4g_res16_to_f32(st(l), r.res, r.ldr, r.T, r.E, r.hc, r.fmt);
+            r = {};
+        }
+    }
+    void ensure_blk_f32(const q4_launch & l) {
+        auto & b = tls().blk_bf16;
+        if (b.ptr != nullptr && b.dev == l.dev) {
+            q4g_res16_to_f32(st(l), b.ptr, b.E, b.T, b.E, 1, 1);
+            b = {};
+        }
+    }
+    void ensure_hc_xn_materialized(const q4_launch & l) {
+        auto & h = tls().hc_xn;
+        if (h.xn != nullptr && h.dev == l.dev) {
+            ensure_res_f32(l);
+            q4a_norm na{};
+            na.x        = h.res;
+            na.ldx      = h.n_embd;
+            na.y        = h.xn;
+            na.ldy      = h.n_embd;
+            na.rows     = h.T * h.hc;
+            na.n        = h.n_embd;
+            na.w        = h.nw;
+            na.w_groups = h.w_groups;
+            na.eps      = h.eps;
+            if (hcfast_ && q4g_norm_fast_supported(na, true)) {
+                q4g_norm_fast_v2(st(l), na);
+            } else {
+                q4g_norm(st(l), na);
+            }
+        }
+        h = {};
+    }
+    void flush_deferred_moe_comb(const q4_launch & l) {
+        auto & mc = tls().moe_comb;
+        if (mc.valid && mc.dev == l.dev) {
+            const q4a_fb    c  = mc.fb;
+            const q4_launch ml = mc.l;
+            mc.valid           = false;
+            pf_span pf(*this, ml, PF_FB, c.seq.T_cap > 8);
+            q4fb_launch(st(ml), c);
+        }
+    }
+#endif
 #if !defined(Q4_GPU_HIP)
     // Short-prompt TC thresholds on CUDA: keep v1.2.6 cutoffs (128 dense, 2048 MoE slots = 256 tokens at k_il=8)
     // when scaling is off so <=80-SM cards stay bit-identical to v1.2.6; lower when scaling is active (or overridden).
@@ -2469,7 +3157,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (pftc_min_t_env_ > 0) {
             return pftc_min_t_env_;
         }
-        return gpu_caps(dev).scale_enabled ? 512 : 2048;
+        return (gpu_caps(dev).scale_enabled || gpu_caps(dev).n_cu >= 80) ? 512 : 2048;
     }
 #endif
     // Capability-based NVIDIA kernel selection (#1567): gated by compute capability and per-SM shared memory
@@ -2486,7 +3174,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     bool fast_hc_rank256(int dev) const {
 #if defined(Q4_GPU_CUDA)
-        return gpu_caps(dev).cc >= 80;
+        return gpu_caps(dev).cc >= 70;
 #else
         (void) dev;
         return false;
@@ -2590,9 +3278,18 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     // the classes whose fast GEMV runs at prec 2: the default set of q4_dev_forward.h, MAYA_Q4_GPU_FASTP2=<mask>
     // overrides it (the per-class A/B)
     static uint32_t fast_prec2_env() {
-        static const uint32_t m = [] {
+        static const uint32_t m = []() -> uint32_t {
             const char * e = std::getenv("MAYA_Q4_GPU_FASTP2");
-            return e != nullptr ? (uint32_t) std::strtoul(e, nullptr, 0) : q4_fast_prec2_default;
+            if (e != nullptr) {
+                return (uint32_t) std::strtoul(e, nullptr, 0);
+            }
+#if defined(Q4_GPU_CUDA)
+            // On CUDA, routed experts and the output head use 8-bit Q8_1 activations (P=1) for ~2x lower dp4a/LDS
+            // pressure while keeping decode-path PPL delta <= +0.04% and KLD < 0.001; all other classes stay P=2.
+            return q4_fast_prec2_default & ~(uint32_t) (q4fast_experts | q4fast_head);
+#else
+            return q4_fast_prec2_default;
+#endif
         }();
         return m;
     }
@@ -2614,12 +3311,59 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         uint32_t fast_cls    = 0;      // the class of the next mm calls (q4fast_*; 0: unknown)
 #if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
         bool head_argmax = false;
+        bool            head_hi4    = false;
+        const int32_t *            moe_grp_sel  = nullptr;
+        int32_t                    moe_grp_t    = 0;
+        const q4_fitq_slice_desc * moe_rot_fitq = nullptr;
+        const float *              moe_rot_x    = nullptr;
+        int32_t                    moe_rot_t    = 0;
 #endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         deferred_moe_x moe_x{};
+        struct hc_i8_cache {
+            const float * x    = nullptr;
+            uint8_t *     xq   = nullptr;
+            int32_t       T    = 0;
+            int32_t       n_in = 0;
+            int           dev  = -1;
+        } hc_i8{};
+        struct hc_xn_cache {
+            float *       xn       = nullptr;
+            const float * res      = nullptr;
+            const float * nw       = nullptr;
+            int32_t       ldr      = 0;
+            int32_t       w_groups = 1;
+            int32_t       T        = 0;
+            int32_t       hc       = 0;
+            int32_t       n_embd   = 0;
+            float         eps      = 0.0f;
+            int           dev      = -1;
+        } hc_xn{};
+        struct deferred_moe_comb {
+            bool      valid = false;
+            int       dev   = -1;
+            q4_launch l{};
+            q4a_fb    fb{};
+        } moe_comb{};
+        struct res16_state {
+            float * res = nullptr;
+            int32_t T   = 0;
+            int32_t ldr = 0;
+            int32_t E   = 0;
+            int32_t hc  = 0;
+            int     dev = -1;
+            int32_t fmt = 0;  // 1 = BF16, 2 = FP16
+        } res16{};
+        struct blk_bf16_state {
+            float * ptr = nullptr;
+            int32_t T   = 0;
+            int32_t E   = 0;
+            int     dev = -1;
+        } blk_bf16{};
+        bool moe_act_contig     = false;
+        bool moe_act_f32_swiglu = false;
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-        bool head_hi4    = false;
         struct hc_bf16_cache {
             float *    x         = nullptr;
             uint16_t * x16       = nullptr;
@@ -2706,6 +3450,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool                  fitq_fast_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_FITQ_FAST");
         return e == nullptr || std::atoi(e) != 0;
+    }();
+    int32_t               res16_mode_ = [] {
+        const char * e = std::getenv("MAYA_Q4_RES16");
+        if (e == nullptr || *e == '\0' || std::strcmp(e, "fp16") == 0 || std::strcmp(e, "2") == 0) {
+            return 2;
+        }
+        if (std::strcmp(e, "bf16") == 0 || std::strcmp(e, "1") == 0) {
+            return 1;
+        }
+        return 0;
     }();
     uint32_t              prec2_    = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2 (bit-for-bit closer)
     const q4g_tc_bufs & tc_buf(int dev, uint64_t need_w16, uint64_t need_x16, uint64_t need_wr, uint64_t need_cs,
@@ -2795,6 +3549,10 @@ namespace q4 {
 
 std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt) {
     return std::unique_ptr<q4_dev_ops>(new q4g_ops(opt.devices, opt.repeatable));
+}
+
+std::vector<q4_dev_info> probe_gpu_devices() {
+    return q4g_probe_devices();
 }
 
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt) {

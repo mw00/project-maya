@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import pathlib
 import struct
 import subprocess
@@ -17,7 +18,7 @@ PACK = HERE / "ds4" / "pack_gguf.py"
 ARCH = "deepseek41"
 
 # ggml type -> (values a block, bytes a block)
-BLOCK = {0: (1, 4), 14: (256, 210), 20: (32, 18), 30: (1, 2)}
+BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2)}
 D, HD, ROWS = 256, 256, 64
 
 
@@ -284,6 +285,63 @@ class PackGgufEngramTest(unittest.TestCase):
             p2 = run_pack("--model", str(m), "--engram", str(empty_eg), "--out", str(root / "out2"))
             self.assertNotEqual(p2.returncode, 0)
             self.assertIn("no Engram tensors used", p2.stderr)
+
+
+class PackGgufTablesAndPlanTest(unittest.TestCase):
+    """unsloth's 1214 layouts: a table type the engine cannot read is refused with the way round it; the pack planned from
+    header prefixes (--sizes, --dry-run) as from the whole files."""
+
+    def model(self, root: pathlib.Path, table_type: int) -> pathlib.Path:
+        m = root / "ud"
+        write_gguf(m / "model-00001-of-00002.gguf", base_kv(split_count=2), trunk_tensors())
+        write_gguf(m / "model-00002-of-00002.gguf", {"split.no": (4, 1)}, [("blk.1.engram_embd.weight", table_type,
+                                                                            [HD, ROWS])])
+        return m
+
+    def test_q8_0_and_bf16_tables_refused_with_the_fix(self):
+        for typ, name in ((8, "Q8_0"), (30, "BF16")):
+            with self.subTest(table=name), tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                m = self.model(root, typ)
+                p = run_pack("--model", str(m), "--out", str(root / "out"))
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("is in %s - the engine reads tables in Q6_K, Q5_K, IQ4_NL, MXFP8" % name, p.stderr)
+                self.assertIn("--without model-00002-of-00002.gguf", p.stderr)
+                self.assertFalse((root / "out" / "tensors.txt").exists())
+                # the way round it: Maya's Q6_K tables (here: a Q6_K table GGUF) in place of the shard
+                eg = root / "tables" / "t-00001-of-00001.gguf"
+                write_gguf(eg, {"split.no": (4, 0)}, [("blk.1.engram_embd.weight", 14, [HD, ROWS])])
+                p = run_pack("--model", str(m), "--out", str(root / "out"), "--shards", "model-00001-of-00002.gguf",
+                             "--without", "model-00002-of-00002.gguf", "--engram", str(eg.parent))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(parse_tensors_txt(root / "out" / "tensors.txt")[1]["layers.1.engram.embed.weight"][0],
+                                 "Q6_K")
+
+    def test_plan_from_header_prefixes_equals_the_whole_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = self.model(root, 14)
+            whole = run_pack("--model", str(m), "--dry-run")
+            self.assertEqual(whole.returncode, 0, whole.stderr)
+            self.assertIn("DRY RUN ud:", whole.stdout)
+            self.assertFalse((m / "maya-ds4").exists())   # (nothing written)
+            pre = root / "prefix" / "ud"
+            pre.mkdir(parents=True)
+            sizes = {}
+            sys.path.insert(0, str(PACK.parent))
+            import pack_gguf   # noqa: E402
+            for f in sorted(m.glob("*.gguf")):
+                b = f.read_bytes()
+                sizes[f.name] = len(b)
+                (pre / f.name).write_bytes(b[:pack_gguf.Gguf(f).data_start])   # (the header alone)
+            (root / "sizes.json").write_text(json.dumps(sizes))
+            plan = run_pack("--model", str(pre), "--dry-run", "--sizes", str(root / "sizes.json"))
+            self.assertEqual(plan.returncode, 0, plan.stderr)
+            self.assertEqual(plan.stdout.replace(str(pre), "M"), whole.stdout.replace(str(m), "M"))
+            self.assertNotEqual(run_pack("--model", str(pre), "--sizes", str(root / "sizes.json")).returncode, 0)
+            (pre / "model-00001-of-00002.gguf").write_bytes((m / "model-00001-of-00002.gguf").read_bytes()[:100])
+            cut = run_pack("--model", str(pre), "--dry-run", "--sizes", str(root / "sizes.json"))
+            self.assertIn("header ends past the bytes there", cut.stderr)
 
 
 if __name__ == "__main__":

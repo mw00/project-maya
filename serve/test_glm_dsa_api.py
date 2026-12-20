@@ -493,7 +493,7 @@ REAL_VRAM = "dev pci total free weights kv kv_ram act drafter window pool tail b
 # the Windows-APU line (INFO gpu_commit_capped_gb / pagefile_hint_gb: printed beside the first only when the page file
 # keeps experts off the GPU), Inkling 2's CPU lane (INFO lane=0: its mode without one) - and the server's own max_context
 NOT_GLM_INFO = {"engram_lookups", "helper_allocated_bytes", "helper_slots", "gpu_commit_capped_gb", "pagefile_hint_gb",
-                "max_context", "lane"}
+                "max_context", "lane", "ram_experts"}
 
 
 def printf_keys(src: str, start: str, must: str = "") -> list[list[str]]:

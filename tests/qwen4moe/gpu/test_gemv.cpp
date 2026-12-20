@@ -23,6 +23,8 @@
 
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_gemv.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_gemv_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_gemv.cu"
 #endif
@@ -532,6 +534,10 @@ void twin_quant(const float * x, int64_t n, std::vector<float> & out) {
 }
 
 Q4T_CASE(fast_q8) {
+#if defined(Q4_TEST_METAL)
+    q4t::note("fast_q8: not built on Metal (the canonical path only)");
+    return;
+#endif
     q4t::rng r(0x6e3d0003);
     size_t   bad_q = 0, n_q = 0;
     for (uint32_t t : q8_types()) {

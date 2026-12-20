@@ -10,8 +10,9 @@
 #
 #   job     toolchain                                                    targets
 #   cpu     MSVC (Visual Studio 2022), Ninja                             -
-#   cuda12  CUDA 12.9 (NVIDIA's redistributable archives), MSVC, Ninja   sm_70 sm_120
-#   cuda13  CUDA 13.5, the same way                                      sm_80 sm_100
+#   cuda12    CUDA 12.9 (NVIDIA's redistributable archives), MSVC, Ninja   sm_70 sm_120
+#   cuda13    CUDA 13.5, the same way                                      sm_80 sm_100
+#   ds4-cuda  CUDA 12.9 (+ libcublas, cuda_profiler_api), MSVC, Ninja      sm_86 (maya-ds4.exe compile + link)
 #   hip     ROCm 10.0.0 for Windows (the HIP SDK, AMD's wheels), Ninja   gfx1151 gfx1100 gfx1201
 #   sycl    oneAPI DPC++/C++ 2026.2 (icx), Intel's installer, cached     spir64
 #
@@ -79,7 +80,7 @@ on:
       backend:
         description: "Backends to build"
         type: choice
-        options: [all, cpu, cuda, hip, sycl]
+        options: [all, cpu, cuda, ds4, hip, sycl]
         default: all
 
 permissions:
@@ -286,6 +287,84 @@ jobs:
             $line = Get-Content -LiteralPath $file -TotalCount 1
           }
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "$line [windows-2022, $env:TOOLCHAIN]"
+
+  ds4-cuda:
+    name: ds4-cuda (maya-ds4, CUDA 12.9, compile + link)
+    needs: gate
+    if: >-
+      needs.gate.outputs.run == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.backend == 'all' || inputs.backend == 'cuda' || inputs.backend == 'ds4')
+    runs-on: windows-2022
+    timeout-minutes: 45
+    concurrency:
+      group: qwen4moe-windows-build-ds4-cuda-${{ github.head_ref || github.ref_name }}
+      cancel-in-progress: true
+    env:
+      CUDA_VERSION: "12.9"
+      TARGETS: "86"
+      ARCHIVES: >-
+        cuda_cudart/12.9.79 cuda_nvcc/12.9.86 cuda_cccl/12.9.27 libcublas/12.9.1.4 cuda_profiler_api/12.9.79
+    steps:
+      - uses: actions/checkout@v4
+      - name: CUDA 12.9 + cuBLAS (NVIDIA's redistributable archives)
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$env:CUDA_VERSION"
+          $null = New-Item -ItemType Directory -Force -Path $dir
+          choco install unzip -y
+          $dl = Join-Path $env:RUNNER_TEMP 'cuda-ds4-archives'
+          $null = New-Item -ItemType Directory -Force -Path $dl
+          $unpacked = @()
+          foreach ($a in $env:ARCHIVES.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)) {
+            $name, $ver = $a.Split('/')
+            $base = "$name-windows-x86_64-$ver-archive"
+            $url = "https://developer.download.nvidia.com/compute/cuda/redist/$name/windows-x86_64/$base.zip"
+            Write-Host "downloading $url"
+            curl.exe --fail --silent --show-error --location --retry 5 --retry-delay 5 --output "$dl\$base.zip" $url
+            if ($LASTEXITCODE -ne 0) { throw "download of $base.zip failed (curl exit $LASTEXITCODE)" }
+            $unpacked += $base
+          }
+          Push-Location $dl
+          unzip -q '*.zip' -d $dir
+          if ($LASTEXITCODE -ne 0) { throw "unzip failed (exit $LASTEXITCODE)" }
+          Pop-Location
+          foreach ($base in $unpacked) {
+            xcopy "$dir\$base\*" $dir /E /I /H /Y /Q
+            if ($LASTEXITCODE -ne 0) { throw "xcopy of $base failed (exit $LASTEXITCODE)" }
+          }
+          Remove-Item -LiteralPath $dl -Recurse -Force
+          "$dir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH_V12_9=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Ninja
+        run: choco install ninja
+      - name: Build maya-ds4.exe (MSVC + nvcc)
+        shell: cmd
+        run: |
+          setlocal
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (echo VS 2022 Build Tools not found & exit /b 1)
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          set "BDIR=%RUNNER_TEMP%\build-ds4-cuda"
+          cmake -S . -B "%BDIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=%TARGETS% -DMAYA_BUILD_TESTS=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build "%BDIR%" --target maya-ds4 --parallel 4
+          if errorlevel 1 exit /b 1
+          if not exist "%BDIR%\maya-ds4.exe" (echo maya-ds4.exe missing & exit /b 1)
+      - name: Job summary
+        if: ${{ always() }}
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'build-ds4-cuda\maya-ds4.exe'
+          if (Test-Path -LiteralPath $exe) {
+            $mb = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 1)
+            $line = "**ds4-cuda**: maya-ds4.exe built ($mb MB, sm_$env:TARGETS) [windows-2022, CUDA $env:CUDA_VERSION]"
+          } else {
+            $line = "**ds4-cuda**: failed (maya-ds4.exe not produced) [windows-2022, CUDA $env:CUDA_VERSION]"
+          }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $line
 
   hip:
     name: hip (ROCm for Windows, compile only)

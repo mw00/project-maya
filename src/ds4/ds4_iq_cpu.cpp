@@ -1563,12 +1563,13 @@ bool own(int type) {
         default: return false;
     }
     static int mode = -1;   // DS4_IQ_OWN: -1 measured, 0 never, 1 always
-    static bool force_avx2 = false, force_gather = false;
+    static bool force_avx2 = false, avx2_off = false, force_gather = false;
     static const bool allowed = [] {
         const char* v = std::getenv("DS4_IQ_OWN");
         mode = v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
         const char* a2 = std::getenv("DS4_IQ_AVX2");
         force_avx2 = a2 != nullptr && std::atoi(a2) != 0;
+        avx2_off = a2 != nullptr && std::atoi(a2) == 0;
         const char* gt = std::getenv("DS4_IQ_GATHER");
         force_gather = gt != nullptr && std::atoi(gt) != 0;
         g_codes_ok = build_codes3();   // (the 512-bit rows' tables; without them those rows are not used)
@@ -1581,8 +1582,6 @@ bool own(int type) {
     // (IQ2 on an AVX-512 CPU: timed against the GLM lane's AVX-512 rows like any native rows - on Sun's Zen 5 the
     //  blend form ran a lane call of IQ2_XXS 11 % faster at one thread, 6 % at 16; DS4_IQ_AVX2=0: the AVX-512 rows
     //  without timing, as before.  IQ1_S has no such rows)
-    const char* a2v = std::getenv("DS4_IQ_AVX2");
-    const bool avx2_off = a2v != nullptr && std::atoi(a2v) == 0;
     if (!allowed || ((k == 2 || k == 3) && isa().w512 && avx2_off && !force_avx2) || (k == 4 && !isa().f16c) ||
         ((k == 5 || k == 6) && x512_from(type) == 0))
         return false;
@@ -2353,6 +2352,20 @@ bool dense_requant(const uint8_t* q8, int n, int k, int type, std::vector<uint8_
     for (auto& x : th) x.join();
     return true;
 }
+
+bool f32_quant_init(int type, int k, std::string& err) {
+    const ggml_type t = (ggml_type) type;
+    if (type < 0 || type >= GGML_TYPE_COUNT || ggml_blck_size(t) <= 0 || k % ggml_blck_size(t) != 0) {
+        err = "row width " + std::to_string(k) + " does not divide ggml type " + std::to_string(type);
+        return false;
+    }
+    ggml_quantize_init(t);
+    return true;
+}
+
+void f32_quant_rows(int type, const float* src, int n, int k, uint8_t* dst, const float* imat) {
+    ggml_quantize_chunk((ggml_type) type, src, dst, 0, n, k, imat);
+}
 #else
 bool iq_cpu_fmt(int, int, int, int, IqCpu&, std::string& err) {
     err = "this build has no ggml-cpu (MAYA_NATIVE_EXPERTS=OFF): the low-bit experts' CPU lane is not in it";
@@ -2378,6 +2391,11 @@ bool dense_requant(const uint8_t*, int, int, int, std::vector<uint8_t>&, std::st
     err = "this build has no ggml (MAYA_NATIVE_EXPERTS=OFF)";
     return false;
 }
+bool f32_quant_init(int, int, std::string& err) {
+    err = "this build has no ggml (MAYA_NATIVE_EXPERTS=OFF)";
+    return false;
+}
+void f32_quant_rows(int, const float*, int, int, uint8_t*, const float*) {}
 #endif
 
 }  // namespace maya::ds4::gguf

@@ -44,6 +44,22 @@ class HipCompat(unittest.TestCase):
                 "}\n")
             self.assertEqual([(n, name) for _, n, name in C.unmapped(root)], [(3, "cudaDeviceGetPCIBusId")])
 
+    def test_cuda_only_targets_are_skipped(self):
+        for rel in C.CUDA_ONLY_FILES:
+            self.assertTrue((REPO / rel).is_file(), f"missing CUDA-only entry: {rel}")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            compat = root / "include" / "maya" / "hip_compat"
+            compat.mkdir(parents=True)
+            (compat / "cuda_runtime.h").write_text("#define cudaMalloc hipMalloc\n")
+            cu_only = root / "tests" / "qwen4moe" / "gpu_real" / "q4_real_dec_multi.cu"
+            cu_only.parent.mkdir(parents=True)
+            cu_only.write_text("void f() { cudaFuncAttributes a{}; cudaFuncGetAttributes(&a, k); }\n")
+            other = root / "tests" / "other.cu"
+            other.write_text("void g() { cudaErrorNoDevice; }\n")
+            self.assertEqual([(f.replace("\\", "/"), n, name) for f, n, name in C.unmapped(root)],
+                             [("tests/other.cu", 1, "cudaErrorNoDevice")])
+
     def test_glm_dsa_prompt_gemms_are_mapped(self):
         # the glm-dsa prompt path (src/core/glm_prefill_dsa.cu) builds on HIP: its absorbed MLA products are
         # strided-batched GemmEx calls, mapped like Maya's own GemmEx
@@ -51,6 +67,30 @@ class HipCompat(unittest.TestCase):
         for name in ("cublasGemmStridedBatchedEx", "cublasGemmEx", "cublasSgemmStridedBatched", "CUBLAS_COMPUTE_32F",
                      "CUBLAS_GEMM_DEFAULT_TENSOR_OP", "CUDA_R_16F", "CUDA_R_32F"):
             self.assertIn(name, have)
+
+    def test_no_bad_shared_alignas_order_in_repo(self):
+        bad = C.bad_attr_order(REPO)
+        self.assertEqual(bad, [], "\n".join(f"{f}:{n}: {s} - put alignas(...) before __shared__"
+                                            for f, n, s in bad))
+
+    def test_bad_attr_order_catches_rocm72_clang21_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "include" / "maya" / "hip_compat").mkdir(parents=True)
+            (root / "src").mkdir()
+            (root / "src" / "k.cu").write_text(
+                "__global__ void k() {\n"
+                "    alignas(16) __shared__ float ok1[64];\n"
+                "    __shared__ __align__(16) float ok2[64];\n"
+                "    __shared__ alignas(16) float bad1[64];\n"
+                "    // __shared__ alignas(16) float comment_ignored[64];\n"
+                "#ifndef MAYA_USE_HIP\n"
+                "    __shared__ alignas(16) float cuda_only[64];\n"
+                "#endif\n"
+                "    __device__ [[maybe_unused]] int bad2;\n"
+                "}\n")
+            hits = [(f.replace("\\", "/"), n) for f, n, _ in C.bad_attr_order(root)]
+            self.assertEqual(hits, [("src/k.cu", 4), ("src/k.cu", 9)])
 
 
 if __name__ == "__main__":

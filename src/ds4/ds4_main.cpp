@@ -131,7 +131,7 @@ std::vector<int> parse_ids(const std::string& s) {
 void usage() {
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
-                 "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--verbose]\n"
+                 "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--repeatable] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none] [--dspark-conf F]\n"
                  "           [--suffix-draft N]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
@@ -857,7 +857,7 @@ void start_watchdog(const maya::ds4::Model& m) {
 std::vector<int> g_vram_gpus;   // --gpus (empty: every visible GPU): the cards the prompt line's free VRAM is asked of
 
 int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
-          Lookup* lk, DraftCost* dc) {
+          Lookup* lk, DraftCost* dc, bool repeatable = false) {
     const maya::ds4::Stats s_serve0 = m.stats();   // (DS4_PROF: the whole serve's windows, the shutdown line)
     std::vector<int> eos = parse_ids(eos_list);
     // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
@@ -1511,8 +1511,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the SSD) and, a token, the CPU lane's experts from the SSD (the storage's reads over an expert's bytes, at
         // most the CPU lane's) and from RAM (the rest of them)
         const maya::ds4::Model::Tiers tr = m.tiers();
-        std::snprintf(b, sizeof b, " vram_used=%d ram_used=%d cpu_n=%d vram_gb=%.2f ram_gb=%.2f disk_gb=%.2f",
-                      tr.vram, tr.ram, tr.cpu, tr.vram_gb, tr.ram_gb, tr.disk_gb);
+        std::snprintf(b, sizeof b, " vram_used=%d ram_used=%d cpu_n=%d vram_gb=%.2f ram_gb=%.2f disk_gb=%.2f ram_kind=%s",
+                      tr.vram, tr.ram, tr.cpu, tr.vram_gb, tr.ram_gb, tr.disk_gb, tr.ram_cached ? "cache" : "owned");
         out += b;
         std::snprintf(b, sizeof b, " eg_cache_rows=%lld eg_cache_cap=%lld eg_cache_row_bytes=%lld eg_lookup_rows=%lld",
                       (long long) s.eg_cached, (long long) s.eg_cache_cap, (long long) s.eg_cache_row_bytes,
@@ -1918,8 +1918,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fflush(stdout);
         };
         m.set_progress(progress);
-        // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)
-        static const bool last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
+        // (MAYA_DS4_LAST_WINDOW / DS4_LAST_WINDOW: run the prompt's final token in its own 1-token window after
+        //  checkpoint 1 so cold prefills and warm prefix-reused runs evaluate token P-1 on the exact same decode path;
+        //  auto-enabled under --repeatable or MAYA_DS4_LANE_PARITY=1 unless explicitly set to 0)
+        const bool last_window =
+            maya::ds4::last_window_enabled(ds4_env("DS4_LAST_WINDOW"), repeatable, ds4_env("DS4_LANE_PARITY"));
         static const bool batch_marked_tail = [] {
             const char* v = ds4_env("DS4_BATCH_MARKED_TAIL");
             return v != nullptr && std::strcmp(v, "1") == 0;
@@ -1946,12 +1949,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             //  apart for new conversations - prefix_keep keeps the state the model holds then)
             const bool start_kept = prefix_max > 0 && P.from == 0 && P.next_cut == 0 && P.next_cut < P.cuts.size() &&
                                     P.cuts[0].shared && (size_t) P.cuts[0].pos >= prefix_min;
-            if (P.next_cut < P.cuts.size() && !last_window && !start_kept && rest <= (size_t) m.feed_unit() &&
+            if (P.next_cut < P.cuts.size() && !start_kept && rest <= (size_t) m.feed_unit() &&
                 rest <= piece - (P.done - start)) {
-                std::vector<int64_t> rel;
-                for (size_t j = P.next_cut; j < P.cuts.size(); ++j) rel.push_back(P.cuts[j].pos - (int64_t) P.done);
-                if (m.marks_inside((int) rest, rel))
-                    for (size_t j = P.next_cut; j < P.cuts.size(); ++j) inner.push_back({P.cuts[j].pos, P.cuts[j].shared});
+                const size_t span = last_window ? (rest > 1 ? rest - 1 : 0) : rest;
+                if (span >= 2 && P.cuts.back().pos < (int64_t) (P.done + span - 1)) {
+                    std::vector<int64_t> rel;
+                    for (size_t j = P.next_cut; j < P.cuts.size(); ++j) rel.push_back(P.cuts[j].pos - (int64_t) P.done);
+                    if (m.marks_inside((int) span, rel))
+                        for (size_t j = P.next_cut; j < P.cuts.size(); ++j)
+                            inner.push_back({P.cuts[j].pos, P.cuts[j].shared});
+                }
             }
             if (!inner.empty()) {
                 n = rest;
@@ -1972,10 +1979,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             size_t took = n;   // (fewer: a yield - the model ended the run early, the rest a later piece's)
             const double f0 = P.tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
             if (!inner.empty()) {
-                ok = m.feed_marks(r.ids.data() + P.done, (int) n, fin ? 1 : 0, fin ? 1 : -1, inner, err);
-                if (ok) {
-                    took = (size_t) m.fed();
-                    if (!fin && inner.front().first < (int64_t) (P.done + took)) P.tail_batched = true;
+                if (fin && last_window) {
+                    ok = m.feed_marks(r.ids.data() + P.done, (int) n - 1, 0, -1, inner, err);
+                    if (ok && (size_t) m.fed() < n - 1) took = (size_t) m.fed();
+                    else if (ok) {
+                        m.checkpoint(1);
+                        ok = m.feed(r.ids.data() + P.done + n - 1, 1, 1, err);
+                    }
+                } else {
+                    ok = m.feed_marks(r.ids.data() + P.done, (int) n, fin ? 1 : 0, fin ? 1 : -1, inner, err);
+                    if (ok) {
+                        took = (size_t) m.fed();
+                        if (!fin && inner.front().first < (int64_t) (P.done + took)) P.tail_batched = true;
+                    }
                 }
                 // (the points the read went past: kept by it)
                 while (ok && P.next_cut < P.cuts.size() && (size_t) P.cuts[P.next_cut].pos < P.done + took) ++P.next_cut;
@@ -2894,7 +2910,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (nd > 1 && !one_pass && m.draft_block() >= 1)
                     for (cap = std::min(nd, m.verify_max() / m.draft_block()); cap >= 2; --cap)
                         if (cap * (m.draft_block() + 1) <= m.verify_max() + 2) break;
-                if (nd > 1 && !one_pass && cap < 2) {   // (no group a pass holds - a drafter pass each cost more
+                // MAYA_DS4_DRAFT_MAX=<n> (opt-in, 0: no limit): at most n conversations draft in a step. With more
+                // wanting a draft the round drops every draft (a token of each), as when no group fits a pass - the
+                // cost gate under --parallel: on a TP4 host with a CPU lane, grouped drafting gained 38% at one
+                // conversation but cost 8-21% aggregate at 4-8 conversations
+                const char* dmax = ds4_env("DS4_DRAFT_MAX");
+                const int draft_max = dmax != nullptr ? std::atoi(dmax) : 0;
+                if (draft_max > 0 && nd > draft_max) {
+                    for (int j : dix) tried[(size_t) j] = 0;
+                } else if (nd > 1 && !one_pass && cap < 2) {   // (no group a pass holds - a drafter pass each cost more
                     for (int j : dix) tried[(size_t) j] = 0;   //  than their drafts won, so a token of each)
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
@@ -4209,6 +4233,11 @@ int main(int argc, char** argv) {
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
         else if (a == "--eos") eos = val("--eos");
         else if (a == "--no-expert-cache") o.expert_cache = false;
+        else if (a == "--repeatable") {
+            o.repeatable = true;
+            o.expert_cache = false;
+            o.profile_readonly = true;
+        }
         else if (a == "--dspark") {
             const std::string v = val("--dspark");
             spec = v != "off";
@@ -4314,6 +4343,8 @@ int main(int argc, char** argv) {
         }
     }
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
+    if (o.repeatable)
+        std::fprintf(stderr, "ds4: --repeatable: last-token decode window on, expert placement pinned (no cache swaps or PCIe lane split, profile read-only)\n");
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
         if (o.pack.empty()) {
             usage();
@@ -4413,7 +4444,11 @@ int main(int argc, char** argv) {
     //  two stretches changes the arithmetic an expert runs in (measured, TP2, eager against eager: with swaps
     //  free the two stretches of one state diverge ~3 of 8 times, with the swap rule beyond every expert's heat
     //  0 of 8) - the check compares engines, not placements.  Set here, before the engine reads the rule)
+#if defined(_WIN32)
+    if (graphs_check > 0) _putenv_s("DS4_CACHE_MARGIN", "1e9");
+#else
     if (graphs_check > 0) setenv("DS4_CACHE_MARGIN", "1e9", 1);
+#endif
     maya::ds4::Model m;
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
@@ -4429,12 +4464,23 @@ int main(int argc, char** argv) {
     if (suffix_draft > 0)
         lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);
     std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
-    if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
-        dc = std::make_unique<DraftCost>(m.verify_max());
-        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (opt-in; the "
-                             "same tokens)\n");
-    } else if (ds4_env("DS4_DRAFT_COST") != nullptr && std::atoi(ds4_env("DS4_DRAFT_COST")) != 0)
-        std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
+    {
+        const char* v = ds4_env("DS4_DRAFT_COST");
+#if defined(MAYA_USE_HIP)
+        // Adaptive HIP default: enable when all experts are GPU-resident (ram == 0 && cpu == 0) so draft-length sizing
+        // cannot perturb CPU-lane vs GPU-slot promotions; explicit DS4_DRAFT_COST=0/1 always overrides.
+        const auto t_info = m.tiers();
+        const bool dc_on = v == nullptr || v[0] == '\0' ? (t_info.cpu == 0 && t_info.ram == 0) : (std::atoi(v) != 0);
+#else
+        const bool dc_on = v != nullptr && std::atoi(v) != 0;
+#endif
+        if (dc_on && m.draft_block() > 0) {
+            dc = std::make_unique<DraftCost>(m.verify_max());
+            std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (the "
+                                 "same tokens; DS4_DRAFT_COST=0: off)\n");
+        } else if (v != nullptr && std::atoi(v) != 0)
+            std::fprintf(stderr, "maya-ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
+    }
     if (ds4_env("DS4_RHELPER_SERVE") != nullptr) {   // MAYA_MIXED_HELPER: a lead engine's experts, then the end
         if (!m.rhelper_serve(err)) {
             std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
@@ -4451,7 +4497,7 @@ int main(int argc, char** argv) {
     }
     if (serve_mode) {
         g_vram_gpus = o.gpus;
-        return serve(m, eos, spec, o.dspark_conf, o.pack, lk.get(), dc.get());
+        return serve(m, eos, spec, o.dspark_conf, o.pack, lk.get(), dc.get(), o.repeatable);
     }
     if (!prof_run.empty()) return profile_run(m, prof_run, o.profile_out);
     if (!spec_eval_path.empty()) return spec_eval(m, spec_eval_path, n > 0 ? n : 256, temp, cli_seed);

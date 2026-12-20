@@ -189,7 +189,7 @@ double rel(const std::vector<float> & y, const std::vector<float> & ref) {
     return std::sqrt(d2 / std::max(r2, 1e-30));
 }
 
-q4_gpu_caps caps_with_8bit_tc() {  // a device that has the 8-bit matrix instruction
+[[maybe_unused]] q4_gpu_caps caps_with_8bit_tc() {  // only emulation widths with the matrix instruction
     q4_gpu_caps c{};
     c.n_cu           = 80;
     c.warp           = Q4_WARP;  // (the sub-group width of this build)

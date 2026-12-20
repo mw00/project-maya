@@ -35,6 +35,9 @@ IDS = {
     "glm-maya-m": ("glm", "Maya-M", "GLM-5.3-Flash · Maya-M"),
     "glm-maya-m-derisked": ("glm", "Maya-M-Derisked", "GLM-5.3-Flash · Maya-M-Derisked"),
     "glm-maya-l": ("glm", "Maya-L", "GLM-5.3-Flash · Maya-L"),
+    "deepseek-1214-maya-xs": ("deepseek", "1214-maya-xs", "DeepSeek V4.1 1214 · Maya-XS"),
+    "deepseek-1214-maya-s": ("deepseek", "1214-maya-s", "DeepSeek V4.1 1214 · Maya-S"),
+    "deepseek-1214-maya-m": ("deepseek", "1214-maya-m", "DeepSeek V4.1 1214 · Maya-M"),
     "deepseek-maya-xs": ("deepseek", "maya-xs", "DeepSeek V4.1 · Maya-XS"),
     "deepseek-maya-s": ("deepseek", "maya-s", "DeepSeek V4.1 · Maya-S"),
     "deepseek-maya-m": ("deepseek", "maya-m", "DeepSeek V4.1 · Maya-M"),
@@ -48,6 +51,9 @@ IDS = {
     "ling-3.2-air-maya-s": ("ling", "maya-s", "Ling-3.2-air · Maya-S"),
     "ling-3.2-air-maya-m": ("ling", "maya-m", "Ling-3.2-air · Maya-M"),
     "ling-3.2-air-maya-l": ("ling", "maya-l", "Ling-3.2-air · Maya-L"),
+    "nemochonk-maya-s": ("nemochonk", "maya-s", "NemoChonk Nano 95B-A7B · Maya-S"),
+    "nemochonk-maya-m": ("nemochonk", "maya-m", "NemoChonk Nano 95B-A7B · Maya-M"),
+    "nemochonk-maya-l": ("nemochonk", "maya-l", "NemoChonk Nano 95B-A7B · Maya-L"),
 }
 
 
@@ -67,6 +73,8 @@ class ModelDefaults(unittest.TestCase):
         self.assertEqual(Q.MODEL_DEFAULTS["deepseek"], ({"temperature": 1.0, "top_p": 1.0}, "high"))
         self.assertEqual(Q.MODEL_DEFAULTS["minimax"], ({"temperature": 1.0, "top_p": 0.95}, "auto"))
         self.assertEqual(Q.MODEL_DEFAULTS["qwen"], ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"))
+        self.assertEqual(Q.MODEL_DEFAULTS["nemochonk"], ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "high"))
+        self.assertEqual((maya.NEMOCHONK_SAMPLING, maya.NEMOCHONK_EFFORT), Q.MODEL_DEFAULTS["nemochonk"])
         self.assertEqual((maya.QWEN_SAMPLING, maya.QWEN_EFFORT), Q.MODEL_DEFAULTS["qwen"])
         self.assertEqual(Q.model_defaults({"exe": "/b/maya", "args": ["--pack", "/p", "--ple-gguf", "/g"]}),
                          ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"))
@@ -114,7 +122,8 @@ class Aliases(unittest.TestCase):
 
     def test_shown_never_a_bare_tier(self):
         for family, key, _ in IDS.values():
-            self.assertTrue(Q.shown(family, key).startswith(Q.SHOWN[family] + " · "))
+            base = Q.SHOWN_KEY.get((family, key), Q.SHOWN[family])
+            self.assertTrue(Q.shown(family, key).startswith(base + " · "))
         self.assertEqual(Q.shown("minimax", "gguf-xs", 92.98), "MiniMax M3.1 · Maya-XS (93 GB)")
         self.assertEqual(Q.shown("deepseek", "gguf-q8"), "DeepSeek V4.1 · UD-Q8_K_XL")
         self.assertEqual(Q.shown("minimax", "exl3"), "MiniMax M3.1 · EXL3 3.5 bpw")
@@ -224,6 +233,53 @@ class OldConfigs(unittest.TestCase):
             "--pack", "/m/DeepSeek-V4.1-Flash-1017-EXL3-2.25bpw/maya-ds4"], "installer": {"ds4_quant": "exl3"}}),
             "DeepSeek V4.1 · EXL3 2.25 bpw")
         self.assertIsNone(Q.config_label({"exe": "/b/maya", "args": [], "model_name": "qwen3.8-flash-next"}))
+
+    def test_ds4_gguf_without_ds4_quant_never_labels_exl3(self):
+        """#1813: a hand-made DeepSeek GGUF pack without installer.ds4_quant takes its label from the real model
+        (ds4.txt format/model_name/model_dir), never falling back to EXL3 or reading bpw from the folder name."""
+        with tempfile.TemporaryDirectory() as d:
+            # Hand-made GGUF pack whose folder happens to contain "2.9bpw" and has no installer.ds4_quant
+            p1 = Path(d) / "custom-2.9bpw" / "maya-ds4"
+            p1.mkdir(parents=True)
+            (p1 / "ds4.txt").write_text("format gguf\nmodel_dir /m/custom-2.9bpw\n", encoding="utf-8")
+            c1 = {"exe": "/b/maya-ds4", "args": ["--pack", str(p1)], "installer": {"family": "deepseek"}}
+            self.assertEqual(Q.config_key(c1), "gguf")
+            self.assertIsNone(Q.exl3_bits(c1))
+            self.assertEqual(Q.config_label(c1), "DeepSeek V4.1 · GGUF")
+
+            # Hand-made 1214 Maya-XS GGUF pack without installer.ds4_quant: ds4.txt model_name resolves the real quant
+            p2 = Path(d) / "ds4-hand" / "maya-ds4"
+            p2.mkdir(parents=True)
+            (p2 / "ds4.txt").write_text(
+                "format gguf\nmodel_name DeepSeek-V4.1-Flash-1214-Maya-XS\nmodel_dir /m/ds4-hand\n",
+                encoding="utf-8",
+            )
+            c2 = {"exe": "/b/maya-ds4", "args": ["--pack", str(p2)], "installer": {"family": "deepseek"}}
+            self.assertEqual(Q.config_key(c2), "1214-maya-xs")
+            self.assertEqual(Q.config_label(c2), "DeepSeek V4.1 1214 · Maya-XS")
+
+            # Hand-made 1214 custom GGUF pack without a catalog match -> DeepSeek V4.1 1214 · GGUF
+            p3 = Path(d) / "DeepSeek-V4.1-Flash-1214-Custom" / "maya-ds4"
+            p3.mkdir(parents=True)
+            (p3 / "ds4.txt").write_text("format gguf\nmodel_name DeepSeek-V4.1-Flash-1214-Custom\n", encoding="utf-8")
+            c3 = {"exe": "/b/maya-ds4", "args": ["--pack", str(p3)], "installer": {}}
+            self.assertEqual(Q.config_key(c3), "1214-gguf")
+            self.assertEqual(Q.config_label(c3), "DeepSeek V4.1 1214 · GGUF")
+
+            # Hand-made 1017 UD-Q8_K_XL GGUF pack without installer.ds4_quant
+            p4 = Path(d) / "UD-Q8_K_XL" / "maya-ds4"
+            p4.mkdir(parents=True)
+            (p4 / "ds4.txt").write_text("format gguf\nmodel_dir /m/DeepSeek-V4.1-Flash-1017-GGUF/UD-Q8_K_XL\n", encoding="utf-8")
+            c4 = {"exe": "/b/maya-ds4", "args": ["--pack", str(p4)], "installer": {"family": "deepseek"}}
+            self.assertEqual(Q.config_key(c4), "gguf-q8")
+            self.assertEqual(Q.config_label(c4), "DeepSeek V4.1 · UD-Q8_K_XL")
+
+            # Even without ds4.txt on disk, a GGUF folder name without ds4_quant does not mislabel as EXL3
+            c5 = {"exe": "/b/maya-ds4", "args": ["--pack", "/m/DeepSeek-V4.1-Flash-1214-GGUF-2.9bpw/maya-ds4"],
+                  "installer": {"family": "deepseek"}}
+            self.assertEqual(Q.config_key(c5), "1214-gguf")
+            self.assertIsNone(Q.exl3_bits(c5))
+            self.assertEqual(Q.config_label(c5), "DeepSeek V4.1 1214 · GGUF")
 
     def test_the_next_setups_default(self):
         """A setup again offers what the config before has, under its new name."""

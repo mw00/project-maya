@@ -23,6 +23,7 @@
 #endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "maya/core/glm_ampere_safety.hpp"
 #include "maya/kernels/dp4a.hpp"   // sm_60: __dp4a -> the vmad fallback
 
 #define GGML_COMMON_DECL_CUDA
@@ -4882,6 +4883,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
 #if defined(MAYA_USE_HIP)
             if (a.d.peer_req != nullptr) {
                 auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+                if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
                 pr->ne = 0;
                 __threadfence_system();
                 pr->seq = seq;
@@ -5191,7 +5193,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         *a.d.seq = seq;
         s_seq = seq;
         *a.d.wait_seq = mask ? seq : 0u;
+#if defined(MAYA_USE_HIP)
+        if (a.d.cpu_seq != nullptr) {
+            if (a.d.peer_req != nullptr && !cpu) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
+            else *a.d.cpu_seq = cpu ? seq : 0u;
+        }
+#else
         if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = cpu ? seq : 0u;
+#endif
         *a.d.cpu_flag = 0;
         pt[3] = clock64();   // the prefetch and the sequence
         if (a.prof != nullptr) {
@@ -7326,12 +7335,21 @@ static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
     return mode;
 }
 
-#if defined(MAYA_USE_HIP)
 static bool hc_stream_capturing(cudaStream_t s) {
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     return cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
 }
+
+static bool hc_coop_graph_allowed() {
+    static const bool allow = [] {
+#if defined(MAYA_USE_HIP)
+        return maya::core::glm_hc_coop_graph_allowed(true, std::getenv("MAYA_GLM_HC_COOP_GRAPH"));
+#else
+        return maya::core::glm_hc_coop_graph_allowed(false, std::getenv("MAYA_GLM_HC_COOP_GRAPH"));
 #endif
+    }();
+    return allow;
+}
 
 // freeze-1447: a grid-wide spin barrier is only sound when the whole grid is coresident - a normal launch
 // guarantees nothing about block scheduling order or SM availability (the residency check above runs once at
@@ -7341,10 +7359,9 @@ static bool hc_stream_capturing(cudaStream_t s) {
 // coresident the launch is refused and we fall back to hc_kernel below, the barrier-free reference path.
 static bool coop_barrier_launch(void const* fn, dim3 grid, void** args, cudaStream_t s, char const* who,
                                 bool is_rows = false) {
-#if defined(MAYA_USE_HIP)
-    // HIP graph capture does not reliably support hipLaunchCooperativeKernel and a failed call invalidates capture.
-    if (hc_stream_capturing(s)) return false;
-#endif
+    // HIP graph capture (and CUDA when MAYA_GLM_HC_COOP_GRAPH=0) routes through hc_kernel instead of
+    // capturing a cooperative grid-barrier launch.
+    if (!hc_coop_graph_allowed() && hc_stream_capturing(s)) return false;
     cudaError_t const err = cudaLaunchCooperativeKernel(fn, grid, dim3(HC_THREADS), args, 0, s);
     if (err == cudaSuccess) return true;
     cudaGetLastError();

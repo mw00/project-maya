@@ -130,8 +130,35 @@ inline void direct_forget(int fd) {   // (the descriptor closed: its number may 
 #endif
 inline bool pread_direct(fd_t f, void* dst, uint64_t n, uint64_t off) {
 #if defined(_WIN32)
-    (void) f, (void) dst, (void) n, (void) off;
-    return false;
+    if (f == kBadFd || dst == nullptr || n == 0) return false;
+    if (((uintptr_t) dst & (kDirectAlign - 1)) != 0 || off > UINT64_MAX - n) return false;
+    const uint64_t a0 = off & ~(kDirectAlign - 1), need = direct_span(off, n), want = (off - a0) + n;
+    struct Ev {
+        HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ~Ev() {
+            if (h != nullptr) CloseHandle(h);
+        }
+    };
+    static thread_local Ev ev;
+    if (ev.h == nullptr) return false;
+    uint8_t* p = (uint8_t*) dst;
+    uint64_t got = 0;
+    while (got < need) {
+        const DWORD chunk = (DWORD) std::min<uint64_t>(need - got, 1ull << 30);
+        const uint64_t cur = a0 + got;
+        OVERLAPPED ov{};
+        ov.Offset = (DWORD) (cur & 0xffffffffu);
+        ov.OffsetHigh = (DWORD) (cur >> 32);
+        ov.hEvent = ev.h;
+        ResetEvent(ev.h);
+        DWORD r = 0;
+        if (!ReadFile((HANDLE) f, p + got, chunk, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) return false;
+        if (!GetOverlappedResult((HANDLE) f, &ov, &r, TRUE)) return false;
+        if (r == 0) break;
+        got += (uint64_t) r;
+        if ((uint64_t) r % kDirectAlign != 0) break;
+    }
+    return got >= want;
 #else
     if (direct_is_refused((int) f)) return false;
     const uint64_t a0 = off & ~(kDirectAlign - 1), need = direct_span(off, n), want = (off - a0) + n;
@@ -181,6 +208,16 @@ inline fd_t open_unbuffered(const std::string& path) {
 #else
     (void) path;
     return kBadFd;
+#endif
+}
+/// Windows: shared overlapped unbuffered handle for concurrent pread_direct() / IOCP across IoQueue threads
+inline fd_t open_direct_par(const std::string& path) {
+#if defined(_WIN32)
+    HANDLE h = CreateFileW(wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+    return h == INVALID_HANDLE_VALUE ? kBadFd : (fd_t) h;
+#else
+    return open_direct(path);
 #endif
 }
 /// [off, off + n) through open_unbuffered's handle (one thread's) into buf, kDirectAlign-aligned and at least

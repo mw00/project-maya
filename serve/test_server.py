@@ -839,6 +839,34 @@ class RequestChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             svc.check_request({"ignore_eos": True, "max_tokens": 8})
 
+    def test_id_slot(self):
+        """id_slot pins a request to one conversation on engines that advertise INFO slot=1; unsupported engines
+        return a clear 400 error, out-of-range / invalid values are refused, and absent / -1 stays unchanged."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        # absent / None / -1: unchanged on any engine
+        svc.engine.info = {"engine_kind": "qwen4moe"}
+        for ok in ({}, {"id_slot": None}, {"id_slot": -1}):
+            svc.check_request(dict(ok))
+        # unsupported engine: clear error naming the engine
+        with self.assertRaises(ValueError) as cm:
+            svc.check_request({"id_slot": 0})
+        self.assertIn("id_slot is not supported by qwen4moe", str(cm.exception))
+        svc.engine.info = {"engine": "maya-ds4"}
+        with self.assertRaises(ValueError) as cm:
+            svc.check_request({"id_slot": 1})
+        self.assertIn("id_slot is not supported by maya-ds4", str(cm.exception))
+        # supported engine (INFO slot=1, multi=2): 0 and 1 accepted
+        svc.engine.info = {"engine_kind": "nemochonk", "slot": 1}
+        svc.engine.multi = 2
+        svc.check_request({"id_slot": 0})
+        svc.check_request({"id_slot": 1})
+        # out of range (including > 1023) and invalid types: refused
+        for bad in ({"id_slot": 2}, {"id_slot": 2000}, {"id_slot": -2}, {"id_slot": True},
+                    {"id_slot": "1"}, {"id_slot": 1.0}):
+            with self.assertRaises(ValueError):
+                svc.check_request(dict(bad))
+
 
 class SamplerEnds(unittest.TestCase):
     def test_a_closed_server_stops_its_sampler(self):
@@ -1412,14 +1440,14 @@ class EngineEndsItself(unittest.TestCase):
             self.assertEqual((out, done["finish"]), ("hi", "length"), finish)   # (no end token: the server's length)
 
     def test_asked_stops_are_not_errors(self):
-        for how in ("stop", "pause", "cancel"):
+        for how in ("cut", "pause", "cancel"):
             eng = self.engine(["T 104\n", "T 105\n", "DONE 2 3 1.0 1.0 cancel 0 0 0 0 0\n"])
             cancel = threading.Event()
             got = []
             for t in eng.generate([1, 2, 3], 16, {}, cancel):
                 got.append(t)
                 if len(got) == 1:
-                    {"stop": eng.stop, "pause": eng.pause, "cancel": cancel.set}[how]()
+                    {"cut": eng.cut, "pause": eng.pause, "cancel": cancel.set}[how]()
             self.assertEqual(eng.last.get("finish") if how != "cancel" else "cancel", "cancel", how)
             # a pause is per request: the next one's own "cancel" is an error again
             if how == "pause":

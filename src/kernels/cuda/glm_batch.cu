@@ -54,6 +54,7 @@
 #include <vector>
 
 #if !defined(MAYA_USE_HIP)
+#include "maya/core/glm_ampere_safety.hpp"
 #include "glm_prompt_dsa.cuh"   // dsa_indexer below
 #endif
 

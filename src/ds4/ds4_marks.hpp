@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -145,6 +146,16 @@ inline int mark_victim(const std::vector<MarkUse>& v) {
         if (b >= 0) return b;
     }
     return -1;
+}
+
+// Whether a serve prompt's final token runs in its own 1-token decode window after checkpoint 1
+// (MAYA_DS4_LAST_WINDOW / DS4_LAST_WINDOW), so cold prefills and warm prefix-reused runs evaluate token P-1 on the
+// exact same decode path instead of mixing chunked FP16 prefill with 1-token decode (#1743 follow-up).
+// Explicit env wins (0/1); otherwise auto-enabled under --repeatable or MAYA_DS4_LANE_PARITY=1.
+inline bool last_window_enabled(const char* env_last_window, bool repeatable, const char* env_lane_parity) {
+    if (env_last_window != nullptr && env_last_window[0] != '\0') return std::atoi(env_last_window) != 0;
+    if (repeatable) return true;
+    return env_lane_parity != nullptr && env_lane_parity[0] != '\0' && std::atoi(env_lane_parity) != 0;
 }
 
 }  // namespace maya::ds4

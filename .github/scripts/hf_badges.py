@@ -12,11 +12,13 @@ BADGES = [
     )),
     ("glm53", "GLM-5.3 Maya downloads", ("peasantsmith/GLM-5.3-Maya-GGUF",)),
     ("deepseek", "DeepSeek-V4.1-Flash Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",)),
+    ("deepseek1214", "DeepSeek-V4.1-Flash-1214 Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",)),
     ("minimax", "MiniMax-M3.1-Flash Maya downloads", ("peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF",)),
     ("hy4", "Hy4-Flash Maya downloads", ("peasantsmith/Hy4-Flash-Maya-GGUF",)),
     ("inkling", "Inkling 2 Mini Maya downloads", ("peasantsmith/Inkling-2-Mini-Maya-GGUF",)),
     ("inkling-small", "Inkling 2 Small downloads", ("peasantsmith/Inkling-2-Small-GGUF",)),
     ("ling", "Ling-3.2-air Maya downloads", ("peasantsmith/Ling-3.2-air-Maya-GGUF",)),
+    ("nemochonk", "Mistral 5 Nano Maya downloads", ("peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",)),
     ("qwen4", "Qwen4-35B-A3B Maya downloads", (
         "peasantsmith/Qwen4-35B-A3B-FITQ",
         "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",

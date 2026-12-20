@@ -47,6 +47,9 @@ otherwise. Placement by use is explained in plain words in [docs/QWEN4.md](../QW
 | `MAYA_Q4_GPU_DRAFT_VOCAB` | `auto`, `off` / `0`, a number | MTP drafting: the drafter scores only as much of the vocabulary as the recent text needs and widens when a token falls outside; `off` scores all of it, a number fixes the size (rounded up to 128). Only with `MAYA_Q4_GPU_KERNELS2` on. Same answers: every draft is checked by the model |
 | `MAYA_Q4_GPU_MOE_WIDE` | `1`, `0` | GGUF, NVIDIA and AMD: the fast decode kernels for the wider expert quants (IQ4_XS, IQ4_NL, Q5_K, Q6_K, Q8_0); `0` turns them off. Never under `--repeatable` |
 | `MAYA_Q4_FITQ_IMMA` | `auto`, `on` / `1`, `off` / `0` | NVIDIA compute capability 8.0 and newer: FITQ's 8-bit products on the integer tensor cores, with the same bits as the 8-bit path without them. Each GPU runs a short self-check at the first FITQ load and falls back to that path when the check fails or the card is older; `on` also reports such a fall-back, `off` never uses them |
+| `MAYA_Q4_FITQ_REPACK` | `1`, `0` | CUDA: arrange eligible FITQ weights in tensor-core tile order during upload when every device passes the IMMA check. Experts keep their file layout if any are outside VRAM. Set `0` to keep the file layout for all weights. The model on disk is unchanged. |
+| `MAYA_Q4_GPU_BP_HEAD` | `1`, `0` | On supported single GPUs, split an eligible FITQ 8-bit output head into high and low bits at load. Greedy decoding can skip the low bits for rows that cannot win. Set `0` to keep the original layout. |
+| `MAYA_Q4_GPU_MTP_Q4` | `1`, `0` | On a single CUDA GPU, convert an external Q8_0 drafter's separate output head to Q4_0 at load. Its hidden layers stay Q8_0. On supported HIP devices this can also convert the drafter's dense layers. Set `0` to keep the original weights. The main model verifies every draft. |
 | `MAYA_Q4_DENSE8_IMMA` | unset (as `MAYA_Q4_FITQ_IMMA`), `auto`, `on`, `off` | The same for the 8-bit dense layers (`MAYA_Q4_GPU_DENSE8`) |
 | `MAYA_Q4_SM75_TC` | `auto`, `on` / `1`, `off` / `0` | NVIDIA compute capability 7.5 (RTX 20, Quadro RTX, T4): the tensor-core kernels of this generation for the chunked DeltaNet prompt step and the attention scores, behind a self-check at the first FITQ load that compares them with the general path. They run when the check passes; on a failure the general path runs and the start line says `hmma1688:fallback`. `on` also reports when the card or the build cannot run them; `off` never uses them. A GGUF model keeps the general path. See [FITQ.md](FITQ.md), "RTX 20 class cards" |
 
@@ -95,11 +98,14 @@ are what the engine runs.
 | `MAYA_Q4_GPU_UBATCH` | The prompt chunk, 1 to 4096 tokens (default: from the card's memory; for a FITQ model whose experts are placed by use the engine picks the largest of 512, 1024 and 2048 that fits, keeps the pick in the calibration file and uses it again at later starts, and the start line names it) |
 | `MAYA_Q4_GPU_WINDOW` | The drafting check window (at most 16) |
 | `MAYA_Q4_GPU_PIPE_MB` | Several GPUs: the prompt pipeline's hop size |
+| `MAYA_Q4_GPU_PEER` | Several GPUs (CUDA / HIP): `0` or `off` forces host-staged cross-GPU copies instead of peer-to-peer copies (default: probes each GPU pair with a 1 MiB round-trip copy after enabling peer access and falls back to host staging when the fabric reads zeros) |
 | `MAYA_Q4_GPU_GEMM` | `canon`, `f16`, `mma` or `gemv`: one prompt product body for every matrix |
 | `MAYA_Q4_GPU_GEMMTC` | `0`: no tensor-core prompt products |
 | `MAYA_Q4_GPU_TC_MIN_T`, `MAYA_Q4_GPU_PFTC_MIN_T`, `MAYA_Q4_FITQ_TC_MIN_T`, `MAYA_Q4_GPU_FITQ_MMA_MIN_T` | From how many tokens a prompt product takes the matrix units (default: from the GPU's capabilities) |
 | `MAYA_Q4_GPU_FASTPREC`, `MAYA_Q4_GPU_FASTP2` | The precision of the decode fast path's activations, overall or by class |
 | `MAYA_Q4_GPU_MULTI`, `MAYA_Q4_GPU_DECMM`, `MAYA_Q4_GPU_GDNX`, `MAYA_Q4_GPU_GDNFAST`, `MAYA_Q4_GPU_HCFAST`, `MAYA_Q4_GPU_ATTNFAST` | `0` turns off one fused or fast kernel family (default on) |
+| `MAYA_Q4_RES16` | CUDA prompt fast path: `2` / `fp16` (default) or `1` / `bf16` stores the prefill residual in 16-bit; `0` keeps FP32 (ignored under `--repeatable`) |
+| `MAYA_Q4_POOL_SPIN_US` | Opt-in microseconds (`0..1000000`, default `0`) the CPU thread pool spins before sleeping between jobs |
 | `MAYA_Q4_GPU_CSX`, `MAYA_Q4_GPU_GEMMW`, `MAYA_Q4_GPU_HC16`, `MAYA_Q4_GPU_PF` | AMD: `0` (or `f16` for `PF`) keeps the older body of one prompt kernel |
 | `MAYA_Q4_GPU_EXPERT_LEND_CHECK` | `1`: after every step, compares each expert staged in lent VRAM with its RAM copy and stops on a difference |
 | `MAYA_Q4_GPU_RAM_EXPERTS_STATS` | `1`: what the RAM-held experts cost, and the share of expert picks served from VRAM, at the end; `2`: also as the model runs |

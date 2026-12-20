@@ -26,12 +26,20 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 
 # The other files the setup offers, each asked for by its own flag (maya.py: --ds4-quant, --mm3-quant, a GLM download
 # by its name): (catalog id, family, the setup's key, who made them).  The Models page lists them under "Other quants".
-# Left out as the setup's own list leaves them out: DeepSeek's UD-Q4_K_XL (maya.DS4_BY_HAND) and GLM's
-# EXL3-sc_4.10bpw (maya.MODELS_BY_HAND) - a command line still takes them.
-DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"), ("gguf-q8", "unsloth"),
-             ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"), ("gguf-q2_k_xl", "unsloth"),
-             ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"), ("gguf-q3_k_xl", "unsloth"),
-             ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"))
+# Left out of /api/catalog as the setup's picker leaves them out: other publishers' DeepSeek-V4.1-Flash-1017 GGUFs
+# (maya.DS4_1017_RETIRED), unsloth's low-bit DeepSeek-V4.1-Flash-1214 GGUFs (maya.DS4_1214_RETIRED), and GLM's
+# EXL3-sc_4.10bpw (maya.MODELS_BY_HAND).  /api/pull still accepts DS4_MANUAL when asked for by exact id.
+DS4_1214_UD_ORDER = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
+                     "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
+DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"),
+             # (unsloth's listed GGUFs of DeepSeek-V4.1-Flash-1214, smallest first: maya.DS4_1214_UD_LISTED)
+             *((k, "unsloth") for k in DS4_1214_UD_ORDER if k not in Q.DS4_1214_RETIRED))
+DS4_MANUAL = (("gguf-q8", "unsloth"), ("gguf-q4", "unsloth"),
+              ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"),
+              ("gguf-q2_k_xl", "unsloth"), ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"),
+              ("gguf-q3_k_xl", "unsloth"),
+              ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"),
+              *((k, "unsloth") for k in DS4_1214_UD_ORDER if k in Q.DS4_1214_RETIRED))
 GLM_EXL3 = ("EXL3-3.05bpw", "EXL3-4.05bpw")
 # (Qwen3.8-Flash-Next itself: unsloth's UD-IQ2_XS only - its other UD quants run on the same code but are not listed;
 #  the setup id: maya_quants.QWEN_UD_IDS[0])
@@ -44,9 +52,15 @@ IK2_OTHER = (("inkling-2-mini-ud-q4_k_xl", "ik2", Q.IK2_UNSLOTH, "unsloth"),)
 IK2_SMALL = (Q.IK2_SMALL_IDS[0], "ik2", Q.IK2_SMALL_QUANT, "peasantsmith")
 # (its smaller GGUF, IQ1_S-mix, 129.7 GB - the setup's where the IQ2_XXS-mix does not fit: its own row, its own id)
 IK2_SMALL_IQ1S = ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S, "peasantsmith")
-OTHER = tuple([(f"deepseek-{k}", "deepseek", k, by) for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
+# DeepSeek-V4.1-Flash-1214's rows: a section of their own on the page (the owner, 15 Dec 2026: its own option wherever
+# a model is picked), Maya's Maya-XS first and recommended, unsloth's GGUFs below it - ids the setup's own --model ids
+DS4_1214_SECTION = "deepseek-1214"
+OTHER = tuple([(Q.setup_id("deepseek", k) if k in Q.DS4_1214_QUANTS else f"deepseek-{k}", "deepseek", k, by)
+               for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
               [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER) + list(IK2_OTHER))
-GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gated: the setup sends the user's HF token)
+MANUAL_OTHER = tuple((Q.setup_id("deepseek", k) if k in Q.DS4_1214_QUANTS else f"deepseek-{k}", "deepseek", k, by)
+                     for k, by in DS4_MANUAL)
+GATED = ()                                           # (no gated repos currently listed in OTHER)
 EXL3_MIN_CC = 70                                     # (maya.DS4_MIN_CC / mm3_min_cc: the EXL3 quants from V100 on)
 QWEN_MIN_CC = 70                                     # (maya.QWEN_MIN_CC: the Qwen path from V100 on)
 IK2_MIN_CC = 70                                      # (maya.IK2_MIN_CC: maya-ik2's kernels, V100 / RTX 20 on)
@@ -193,6 +207,9 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     lin, win = sys.platform.startswith("linux"), sys.platform == "win32"
     ling = _ling_downloads() if (backend == "hip" and lin) or (
         backend == "cuda" and (lin or win) and (not ccs or max(ccs) >= LING_MIN_CC)) else {}
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): lossless Maya-L on CUDA (V100+), AMD HIP, and Intel Arc SYCL
+    nc = _nemochonk_downloads() if backend != "metal" and (
+        backend in ("hip", "intel") or ((lin or win) and (not ccs or max(ccs) >= NEMOCHONK_MIN_CC))) else {}
     # Qwen4-35B-A3B (maya-qwen4moe): unsloth's and ISTA-DASLab's quants the download manifest lists, once the setup
     # sets the model up - by their makers, under "Other quants" (none is Maya's own, Q.QWEN4_QUANTS)
     q4 = _qwen4_downloads() if _offered(Q.QWEN4, "", backend, ccs) else {}
@@ -219,6 +236,16 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
                             "installed": (fam, key) in have,
                             "size_gb": round(float(ling[key]["download_gb"]), 1)})
             continue
+        if fam == "nemochonk":
+            if key in nc:
+                hw = ("Intel Arc" if backend == "intel" else "AMD" if backend == "hip"
+                      else "CPU" if backend == "cpu" else "NVIDIA")
+                kind = {"maya-l": "MXFP4 + BF16", "maya-m": "IQ3_S experts", "maya-s": "IQ2 experts"}.get(key, "GGUF")
+                note = f"{hw}; {kind}, MTP built in; reads pictures; one answer at a time"
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
+                            "note": note, "installed": (fam, key) in have,
+                            "size_gb": round(float(nc[key]["download_gb"]), 1)})
+            continue
         if fam == "hy4":
             if key in hy4:
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
@@ -227,6 +254,16 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
                             "size_gb": round(float(hy4[key]["download_gb"]), 1) if hy4[key].get("download_gb") else None})
             continue
         if backend == "intel" and not (fam == "glm" and key == "Maya-XS-IQ1_S"):
+            continue
+        if fam == "deepseek" and key in Q.DS4_1214_QUANTS:
+            ds1214 = _ds4_1214_download(key)
+            if ds1214 is not None and _offered(fam, key, backend, ccs):
+                note = ("reads pictures; ~172 GB of weights in memory" if key == "1214-maya-m" else
+                        "reads pictures; ~149 GB of weights in memory" if key == "1214-maya-s" else "reads pictures")
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
+                            "note": note, "installed": (fam, key) in have,
+                            "size_gb": round(float(ds1214["download_gb"]), 1), "section": DS4_1214_SECTION,
+                            "recommended": key == "1214-maya-xs"})
             continue
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                     "note": "experimental on Intel GPUs; text only" if backend == "intel" else "",
@@ -248,7 +285,8 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
             continue
         out.append({"id": ident, "family": fam, "name": _other_name(fam, key), "group": "other", "by": by,
                     "note": _note(fam, key, backend), "installed": (fam, key) in have,
-                    "size_gb": sizes.get(key) if fam == "glm" else extra.get(ident)})
+                    "size_gb": sizes.get(key) if fam == "glm" else extra.get(ident),
+                    **({"section": DS4_1214_SECTION} if fam == "deepseek" and key in Q.DS4_1214_QUANTS else {})})
     # GLM-5.3 (744B, glm-dsa): its downloads (maya.G53_MODELS) - NVIDIA from V100 on and AMD, not
     # on Metal; the id is the setup's --model name in lower case (Puller.start lowers what it is given); Maya's own
     # quant of it ("maya": GLM-5.3-Maya-XS) among Maya's, the others by their makers
@@ -276,6 +314,16 @@ def _g53_downloads() -> dict:
 
 
 HY4_MIN_CC = 70                                      # (maya.HY4_MIN_CC: maya-hy4's kernels, V100 on)
+
+
+def _ds4_1214_download(key: str) -> dict | None:
+    """DeepSeek-V4.1-Flash-1214 Maya quant download info when pinned (maya.ds4_maya_published), else None."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya
+        return maya.ds4_gguf_model(key) if maya.ds4_maya_published(key) else None
+    except (Exception, SystemExit):  # noqa: BLE001
+        return None
 
 
 def _hy4_downloads() -> dict:
@@ -309,6 +357,7 @@ def _qwen4_downloads() -> dict:
 
 
 LING_MIN_CC = 70                                     # (tools/ling_fit.py MIN_CC: maya-ling's kernels, V100 / RTX 20 on)
+NEMOCHONK_MIN_CC = 60                                # (maya-nemochonk CUDA kernels: Pascal-only rigs build sm_6x SIMT paths; sm_70+ adds WMMA)
 
 
 def _ling_downloads() -> dict:
@@ -318,6 +367,16 @@ def _ling_downloads() -> dict:
         sys.path.insert(0, str(ROOT))
         import maya                                    # (the setup's own table; nothing runs on import)
         return {k: maya.ling_entry(k) for k in maya.LING_QUANTS if maya.ling_published(k)}
+    except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
+        return {}
+
+
+def _nemochonk_downloads() -> dict:
+    """NemoChonk-Nano-95B-A7B-Preview's downloads, by the setup's key ("maya-l"), from tools/nemochonk/download.json."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya
+        return {k: maya.nemochonk_entry(k) for k in maya.NEMOCHONK_QUANTS if maya.nemochonk_published(k)}
     except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
         return {}
 
@@ -345,7 +404,8 @@ def _other_sizes() -> dict:
                 gb = maya.ds4_gguf_model(key)["download_gb"] + maya.ds4_abl_engram_gb()
             elif fam == "deepseek":
                 mk, t = maya.ds4_gguf_model(key), maya.ds4_own_table(key)
-                gb = mk["download_gb"] - mk["files"].get(t, 0) / 1e9 + maya.ds4_abl_engram_gb() if t else mk["download_gb"]
+                tables = maya.ds4_1214_tables_gb() if maya.ds4_1214_ud(key) else maya.ds4_abl_engram_gb()
+                gb = mk["download_gb"] - mk["files"].get(t, 0) / 1e9 + tables if t else mk["download_gb"]
             elif fam == "minimax":
                 gb = maya.mm3_models()[0]["download_gb"]
             elif fam == "qwen":                        # (its files and the vision tower the setup fetches with them)
@@ -375,12 +435,14 @@ def _glm_sizes() -> dict:
 def setup_command(model_id: str, cfg: dict | None) -> list:
     """The setup run that downloads `model_id` the way this install was set up (its models folder and backend)."""
     inst = (cfg or {}).get("installer") or {}
-    other = next(((fam, key) for i, fam, key, _ in OTHER if i == model_id), None)
+    other = next(((fam, key) for i, fam, key, _ in (*OTHER, *MANUAL_OTHER) if i == model_id), None)
     if other is None:
         which = ["--model", model_id]
     elif other[0] == "glm":                            # (a GLM download by its name)
         which = ["--model", other[1]]
     elif other[0] in ("qwen", "ik2"):                  # (their setup ids: maya_quants.QWEN_UD_IDS, IK2_IDS)
+        which = ["--model", model_id]
+    elif other[0] == "deepseek" and other[1] in Q.DS4_1214_QUANTS:   # (DeepSeek-V4.1-Flash-1214's: its setup id)
         which = ["--model", model_id]
     else:                                              # (the model, its files by --ds4-quant / --mm3-quant)
         which = ["--model", Q.MODEL[other[0]], "--ds4-quant" if other[0] == "deepseek" else "--mm3-quant", other[1]]
@@ -473,9 +535,12 @@ class Puller:
 
     def start(self, ident: str, cfg: dict | None) -> Pull:
         known = {c["id"] for c in catalog(self.root, {}, cfg, other_sizes={})}
+        backend = (cfg or {}).get("backend") or "cuda"
+        ccs = _nvidia_ccs(backend)
+        manual = {i for i, fam, key, _ in MANUAL_OTHER if _offered(fam, key, backend, ccs)}
         ident = str(ident or "").strip().lower()
         ident = ident.removesuffix(":latest")
-        if ident not in known:
+        if ident not in known and ident not in manual:
             raise ValueError(f"{ident!r} is not in Maya's catalog (GET /api/catalog lists the ids)")
         with self._lock:
             if self.current is not None and self.current.active():

@@ -178,6 +178,7 @@ public:
     void peer_open_draft(const maya::kernels::glm_hip_mb::PeerLayerDesc& draft_layer);
     bool peer_launch(int T, uint32_t base_seq, std::string& err);
     bool peer_launch_draft(uint32_t seq, std::string& err);
+    void peer_sync();
     void peer_abort();
     bool peer_ready() const { return peer_mb_host_ != nullptr && !peer_layers_.empty(); }
     bool peer_draft_ready() const { return peer_mb_host_ != nullptr && peer_draft_ready_; }
@@ -335,6 +336,7 @@ private:
     CapturedGraph peer_graph_[maya::kernels::glm_hip_mb::kMaxTok + 1];
     CapturedGraph peer_draft_graph_;
     bool peer_graph_failed_ = false;
+    bool peer_in_flight_ = false;
     void peer_close();
 
     // MAYA_GLM_PROF: each call's host time and its stages' GPU time, summed; printed when the helper closes

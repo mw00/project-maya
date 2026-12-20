@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cuda_fp16.h>
 #include <mutex>
 
@@ -369,6 +370,22 @@ float* mla_hip_part(int dev, size_t need_floats) {
     return buf[dev];
 }
 
+bool rdna_wmma_gpu() {
+#if !defined(MAYA_HAS_WMMA) || !MAYA_HAS_WMMA
+    return false;
+#else
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static int cache[64] = {};
+    if (cache[dev] != 0) return cache[dev] > 0;
+    cudaDeviceProp p{};
+    const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                    (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0);
+    cache[dev] = ok ? 1 : -1;
+    return ok;
+#endif
+}
+
 } // namespace
 
 bool enabled() {
@@ -384,7 +401,7 @@ bool attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat,
                   int n_head, int qk_nope, int kv_lora,
                   float* ctx, int64_t ctx_stride, cudaStream_t s, bool lat_q8) {
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
-    if (!enabled() || kv_lora != kKv || T < 1 || T > 4 || n_head <= 0 || n_head > 128 || (n_head & 15) != 0)
+    if (!enabled() || !rdna_wmma_gpu() || kv_lora != kKv || T < 1 || T > 4 || n_head <= 0 || n_head > 128 || (n_head & 15) != 0)
         return false;
     int max_sel = 0;
     MlaBatchDesc desc{};

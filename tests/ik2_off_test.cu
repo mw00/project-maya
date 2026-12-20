@@ -4,8 +4,15 @@
 //     IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M experts at Small's, and real ones (IK2_OFF_TEST_EXPERTS);
 //   * ik2_exact.h's exp / tanh / swiglu / FP16 rounding: the GPU's bits against the host's over a sweep;
 //   * the GPU fetch: off_fetch_plan + off_fetch_copy fill staging with the host bytes, reuse a staged expert, and
-//     never evict a slot the visit uses.
+//     never evict a slot the visit uses;
+//   * the parts (IK2_PART, IK2_SPLIT_TP): the gather of h and the take of y with parts of unequal widths, from VRAM
+//     and from mapped host memory, part_push, and off_part_plan's resident parts;
+//   * EXL3 experts (an NVIDIA build's, IK2_EXL3): the GPU's off_gate_up_x3 / off_down_x3 and the CPU's x3_expert in
+//     every form this machine runs against ik2_exact_x3.h's reference, bit for bit, on random trellises.
 #include "ik2_exact.h"
+#ifdef IK2_EXL3
+#include "ik2_exact_x3.h"
+#endif
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
 
@@ -391,6 +398,329 @@ static int bench(int argc, char** argv) {
     return 0;
 }
 
+// The parts (IK2_PART / IK2_SPLIT_TP): part_gather_h and part_take_y with parts of unequal widths, read from VRAM and
+// from host memory the GPU maps; part_push; off_part_plan's resident parts beside the misses it fetches.
+static void test_parts() {
+    const int nf = 3, K = 8, F = 256, C = 320;
+    const int fo[4] = {0, 64, 192, 256}, co[4] = {0, 128, 192, 320};
+    std::mt19937 g(77);
+    std::uniform_int_distribution<int> bits(0, 65535);
+    k::OffPtrs hs{}, ys{}, whole{};
+    std::vector<std::vector<uint16_t>> hp(nf);
+    std::vector<std::vector<float>> yp(nf);
+    std::vector<void*> frees, hfrees;
+    for (int j = 0; j < nf; ++j) {
+        const int w = fo[j + 1] - fo[j], wc = co[j + 1] - co[j];
+        hp[j].resize((size_t) K * w), yp[j].resize((size_t) K * wc);
+        for (auto& v : hp[j]) v = (uint16_t) bits(g);
+        for (auto& v : yp[j]) v = (float) bits(g) - 30000.0f;
+        void *hd = nullptr, *yd = nullptr;
+        if (j == 0) {   // (part 0 in VRAM, the others in host memory the GPU maps - IK2_SPLIT_TP's exchange)
+            CK(cudaMalloc(&hd, hp[j].size() * 2));
+            CK(cudaMalloc(&yd, yp[j].size() * 4));
+            CK(cudaMemcpy(hd, hp[j].data(), hp[j].size() * 2, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(yd, yp[j].data(), yp[j].size() * 4, cudaMemcpyHostToDevice));
+            frees.push_back(hd), frees.push_back(yd);
+        } else {
+            CK(cudaHostAlloc(&hd, hp[j].size() * 2, cudaHostAllocMapped | cudaHostAllocPortable));
+            CK(cudaHostAlloc(&yd, yp[j].size() * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memcpy(hd, hp[j].data(), hp[j].size() * 2), std::memcpy(yd, yp[j].data(), yp[j].size() * 4);
+            hfrees.push_back(hd), hfrees.push_back(yd);
+        }
+        hs.p[j] = hd, ys.p[j] = yd;
+    }
+    for (int j = 0; j <= nf; ++j) hs.o[j] = fo[j], ys.o[j] = co[j];
+    uint16_t* h = nullptr;
+    CK(cudaMalloc(&h, (size_t) K * F * 2));
+    k::part_gather_h(hs, nf, K, F, h, nullptr);
+    std::vector<uint16_t> hg((size_t) K * F);
+    CK(cudaMemcpy(hg.data(), h, hg.size() * 2, cudaMemcpyDeviceToHost));
+    int bad = 0;
+    for (int r = 0; r < K; ++r)
+        for (int j = 0; j < nf; ++j)
+            for (int f = fo[j]; f < fo[j + 1]; ++f)
+                bad += hg[(size_t) r * F + f] != hp[j][(size_t) r * (fo[j + 1] - fo[j]) + f - fo[j]];
+    check(bad == 0, "parts: part_gather_h, parts of unequal widths from VRAM and mapped host memory");
+    // the take: picks 0, 3, 5 in parts (hold mark), pick 6 a peer's whole rows (hold 1 + 0), the rest left alone
+    const int mark = 0xFE;
+    std::vector<const uint8_t*> bl(K, (const uint8_t*) (uintptr_t) 1);
+    bl[7] = (const uint8_t*) (uintptr_t) 0x1000;
+    std::vector<int> top(K);
+    std::vector<uint8_t> hold(16, 0);
+    for (int s = 0; s < K; ++s) top[s] = s;
+    for (int s : {0, 3, 5}) hold[s] = mark;
+    hold[6] = 1;
+    std::vector<float> wh((size_t) K * C);
+    for (auto& v : wh) v = (float) bits(g);
+    float *wd = nullptr, *y = nullptr;
+    CK(cudaMalloc(&wd, wh.size() * 4));
+    CK(cudaMalloc(&y, wh.size() * 4));
+    CK(cudaMemcpy(wd, wh.data(), wh.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemset(y, 0, wh.size() * 4));
+    whole.p[0] = wd;
+    const uint8_t** bd = nullptr;
+    int* td = nullptr;
+    uint8_t* hd = nullptr;
+    CK(cudaMalloc(&bd, K * sizeof(void*)));
+    CK(cudaMalloc(&td, K * 4));
+    CK(cudaMalloc(&hd, hold.size()));
+    CK(cudaMemcpy(bd, bl.data(), K * sizeof(void*), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(td, top.data(), K * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(hd, hold.data(), hold.size(), cudaMemcpyHostToDevice));
+    k::part_take_y(ys, whole, nf, K, C, bd, td, hd, mark, y, nullptr);
+    std::vector<float> yg((size_t) K * C);
+    CK(cudaMemcpy(yg.data(), y, yg.size() * 4, cudaMemcpyDeviceToHost));
+    bad = 0;
+    for (int s = 0; s < K; ++s)
+        for (int i = 0; i < C; ++i) {
+            float want = 0.0f;
+            if (hold[s] == mark) {
+                int j = 0;
+                while (j + 1 < nf && i >= co[j + 1]) ++j;
+                want = yp[j][(size_t) s * (co[j + 1] - co[j]) + i - co[j]];
+            } else if (s == 6) {
+                want = wh[(size_t) s * C + i];
+            }
+            bad += yg[(size_t) s * C + i] != want;
+        }
+    check(bad == 0, "parts: part_take_y, parts of unequal widths and a peer's whole rows; the others' rows left");
+    // part_take_y with blob == nullptr (IK2_SPLIT_TP all_res): every pick taken from parts
+    CK(cudaMemset(y, 0, wh.size() * 4));
+    k::part_take_y(ys, whole, nf, K, C, nullptr, td, hd, mark, y, nullptr);
+    CK(cudaMemcpy(yg.data(), y, yg.size() * 4, cudaMemcpyDeviceToHost));
+    bad = 0;
+    for (int s = 0; s < K; ++s)
+        for (int i = 0; i < C; ++i) {
+            int j = 0;
+            while (j + 1 < nf && i >= co[j + 1]) ++j;
+            bad += yg[(size_t) s * C + i] != yp[j][(size_t) s * (co[j + 1] - co[j]) + i - co[j]];
+        }
+    check(bad == 0, "parts: part_take_y all-resident (blob=null) takes every pick from parts");
+    // part_reassemble: inverse of off_fetch_copy_part across unequal-width parts (IK2_SPLIT_TP prefill)
+    {
+        const size_t rb[3] = {64, 64, 48};   // bytes per row (gate, up, down)
+        const size_t eb[3] = {(size_t) F * rb[0], (size_t) F * rb[1], (size_t) C * rb[2]};
+        const size_t tot = eb[0] + eb[1] + eb[2];
+        std::vector<uint8_t> exp_ref(tot);
+        for (size_t i = 0; i < tot; ++i) exp_ref[i] = (uint8_t) (bits(g) & 0xff);
+        k::OffPtrs rsrc{};
+        k::OffParts rparts{};
+        std::vector<void*> rfrees;
+        for (int j = 0; j < nf; ++j) {
+            const size_t len[3] = {(size_t) (fo[j + 1] - fo[j]) * rb[0], (size_t) (fo[j + 1] - fo[j]) * rb[1],
+                                   (size_t) (co[j + 1] - co[j]) * rb[2]};
+            const size_t so[3] = {(size_t) fo[j] * rb[0], eb[0] + (size_t) fo[j] * rb[1],
+                                  eb[0] + eb[1] + (size_t) co[j] * rb[2]};
+            const size_t doff[3] = {0, len[0], len[0] + len[1]};
+            const size_t pb = len[0] + len[1] + len[2];
+            std::vector<uint8_t> part_h(pb);
+            for (int r = 0; r < 3; ++r) {
+                std::memcpy(part_h.data() + doff[r], exp_ref.data() + so[r], len[r]);
+                rparts.p[j].so[r] = so[r];
+                rparts.p[j].doff[r] = doff[r];
+                rparts.p[j].n16[r] = len[r] / 16;
+            }
+            void* pd = nullptr;
+            CK(cudaMalloc(&pd, pb));
+            CK(cudaMemcpy(pd, part_h.data(), pb, cudaMemcpyHostToDevice));
+            rsrc.p[j] = pd;
+            rfrees.push_back(pd);
+        }
+        uint8_t* rdst = nullptr;
+        CK(cudaMalloc(&rdst, tot));
+        CK(cudaMemset(rdst, 0, tot));
+        k::part_reassemble(rsrc, rparts, nf, rdst, 16, nullptr);
+        std::vector<uint8_t> exp_got(tot);
+        CK(cudaMemcpy(exp_got.data(), rdst, tot, cudaMemcpyDeviceToHost));
+        check(exp_got == exp_ref, "parts: part_reassemble reconstructs whole expert byte-for-byte");
+        cudaFree(rdst);
+        for (void* p : rfrees) cudaFree(p);
+    }
+    // part_push: VRAM to host memory the GPU maps, 16 bytes at a time
+    uint8_t* pm = nullptr;
+    CK(cudaHostAlloc(&pm, (size_t) K * F * 2, cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset(pm, 0, (size_t) K * F * 2);
+    k::part_push(h, pm, (size_t) K * F * 2 / 16, nullptr);
+    CK(cudaDeviceSynchronize());
+    check(!std::memcmp(pm, hg.data(), hg.size() * 2), "parts: part_push copies every 16-byte word");
+    // off_part_plan, resident: its own parts as they are (pblob the block, blob kHeldElsewhere), a mark fetched into
+    // staging, a null (not its) left; the counters count only the misses
+    const size_t sb = 4096;
+    const int NST = 4;
+    std::vector<uint8_t> hostb((size_t) 16 * sb, 7);
+    uint8_t *hpin = nullptr, *hdev = nullptr;
+    CK(cudaHostAlloc(&hpin, hostb.size(), cudaHostAllocMapped));
+    std::memcpy(hpin, hostb.data(), hostb.size());
+    CK(cudaHostGetDevicePointer((void**) &hdev, hpin, 0));
+    k::OffStage st;
+    st.sb = sb, st.n = NST;
+    CK(cudaMalloc(&st.data, NST * sb));
+    CK(cudaMalloc(&st.tag, NST * 4));
+    CK(cudaMalloc(&st.used, NST * 4));
+    CK(cudaMalloc(&st.hand, 4));
+    CK(cudaMemset(st.tag, 0xff, NST * 4));
+    CK(cudaMemset(st.used, 0, NST * 4));
+    CK(cudaMemset(st.hand, 0, 4));
+    k::OffFetch* fl = nullptr;
+    k::OffCount* cnt = nullptr;
+    const uint8_t** pb = nullptr;
+    CK(cudaMalloc(&fl, sizeof(k::OffFetch)));
+    CK(cudaMalloc(&cnt, sizeof(k::OffCount)));
+    CK(cudaMemset(cnt, 0, sizeof(k::OffCount)));
+    CK(cudaMalloc(&pb, K * sizeof(void*)));
+    const uint8_t* fetch_here = (const uint8_t*) (uintptr_t) 2;
+    std::vector<const uint8_t*> b2(K, nullptr);
+    for (int s = 0; s < K; ++s)
+        b2[s] = s % 3 == 0 ? fetch_here : s % 3 == 1 ? (const uint8_t*) (uintptr_t) (0x10000 + s * 256) : nullptr;
+    CK(cudaMemcpy(bd, b2.data(), K * sizeof(void*), cudaMemcpyHostToDevice));
+    k::off_part_plan(bd, td, K, 0, hdev, sb, st, fl, cnt, fetch_here, pb, 1024, nullptr, nullptr, true);
+    std::vector<const uint8_t*> bo(K), po(K);
+    CK(cudaMemcpy(bo.data(), bd, K * sizeof(void*), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(po.data(), pb, K * sizeof(void*), cudaMemcpyDeviceToHost));
+    k::OffFetch flh{};
+    k::OffCount ch{};
+    CK(cudaMemcpy(&flh, fl, sizeof flh, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&ch, cnt, sizeof ch, cudaMemcpyDeviceToHost));
+    bad = 0;
+    for (int s = 0; s < K; ++s) {
+        if (s % 3 == 1) bad += po[s] != b2[s] || (uintptr_t) bo[s] != 1u;   // (resident: its block, kHeldElsewhere)
+        else if (s % 3 == 0) bad += !po[s] || (uintptr_t) bo[s] != 1u;       // (a miss: a staging slot)
+        else bad += po[s] != nullptr || bo[s] != nullptr;                    // (not its: left)
+    }
+    check(bad == 0 && flh.n == 3 && ch.picks == 3 && ch.fetched == 3,
+          "parts: off_part_plan's resident parts beside its misses");
+    for (void* p : frees) cudaFree(p);
+    for (void* p : hfrees) cudaFreeHost(p);
+    cudaFree(h), cudaFree(wd), cudaFree(y), cudaFree(bd), cudaFree(td), cudaFree(hd), cudaFreeHost(pm);
+    cudaFreeHost(hpin), cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand), cudaFree(fl);
+    cudaFree(cnt), cudaFree(pb);
+}
+
+#ifdef IK2_EXL3
+// EXL3 experts in a pack's layout (each role - gate, up, down - its FP16 suh | FP16 svh | trellis, each part on a 256-byte
+// boundary): random signs and scales, random trellis words; K slots, the last one the CPU's (left alone by the GPU)
+static void test_x3(int C, int F, int K, int k2_gu, int k2_dn, unsigned seed) {
+    namespace x3 = ik2::x3x;
+    std::mt19937 g(seed);
+    auto up = [](size_t v) { return (v + 255) / 256 * 256; };
+    ik2::lane::LayerW lw{};
+    k::OffX3 lay{};
+    size_t eb = 0;
+    for (int r = 0; r < 3; ++r) {
+        const size_t kk = r < 2 ? C : F, nn = r < 2 ? F : C;
+        const int k2 = r < 2 ? k2_gu : k2_dn;
+        lw.x3_suh[r] = lay.suh[r] = eb;
+        lw.x3_svh[r] = lay.svh[r] = eb + up(kk * 2);
+        lw.x3_tr[r] = lay.tr[r] = eb + up(kk * 2) + up(nn * 2);
+        lw.x3_k2[r] = lay.k2[r] = k2;
+        eb += up(kk * 2) + up(nn * 2) + up(kk / 16 * (nn / 16) * 16 * (size_t) k2);
+    }
+    lw.x3 = true;
+    std::vector<std::vector<uint8_t>> ex(K, std::vector<uint8_t>(eb, 0));
+    for (auto& e : ex)
+        for (int r = 0; r < 3; ++r) {
+            const size_t kk = r < 2 ? C : F, nn = r < 2 ? F : C, tw = kk / 16 * (nn / 16) * 4 * (size_t) lay.k2[r];
+            uint16_t* su_ = (uint16_t*) (e.data() + lay.suh[r]);
+            uint16_t* sv_ = (uint16_t*) (e.data() + lay.svh[r]);
+            uint32_t* tr = (uint32_t*) (e.data() + lay.tr[r]);
+            for (size_t i = 0; i < kk; ++i) su_[i] = (uint16_t) ((g() & 1) << 15 | (0x3800 + g() % 0x800));   // (+-[0.5, 2))
+            for (size_t i = 0; i < nn; ++i) sv_[i] = (uint16_t) ((g() & 1) << 15 | (0x2000 + g() % 0x800));   // (+-[2^-7, 2^-6))
+            for (size_t i = 0; i < tw; ++i) tr[i] = (uint32_t) g();
+        }
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> xv(C), sg(K, 1.0f), su(K, 1.0f);
+    for (int i = 0; i < C; ++i) xv[i] = (i % 97 == 0) ? 0.0f : nd(g) * (i % 13 == 0 ? 8.0f : 1.0f);
+    const float gcap = 4.0f, ucap = 25.0f;
+    // the reference (ik2_exact_x3.h's mat_ref; the expert scales 1, as an EXL3 pack's)
+    auto ref = [&](const std::vector<float>& sgv, const std::vector<float>& suv, std::vector<float>& h, std::vector<float>& y) {
+        h.assign((size_t) K * F, 0.0f), y.assign((size_t) K * C, 0.0f);
+        std::vector<float> xr(std::max(C, F)), gg(F), uu(F);
+        for (int s = 0; s < K; ++s) {
+            const uint8_t* e = ex[s].data();
+            auto mat = [&](int r, const float* in, int kin, int nout, float* out) {
+                x3::mat_ref((const uint32_t*) (e + lay.tr[r]), (const uint16_t*) (e + lay.suh[r]),
+                            (const uint16_t*) (e + lay.svh[r]), kin, nout, lay.k2[r], in, xr.data(), out);
+            };
+            mat(0, xv.data(), C, F, gg.data());
+            mat(1, xv.data(), C, F, uu.data());
+            for (int f = 0; f < F; ++f) h[(size_t) s * F + f] = x::swiglu(x::mul(gg[f], sgv[s]), x::mul(uu[f], suv[s]), gcap, ucap);
+            mat(2, h.data() + (size_t) s * F, F, C, y.data() + (size_t) s * C);
+        }
+    };
+    std::vector<float> h_ref, y_ref;
+    ref(sg, su, h_ref, y_ref);
+    char what[200];
+    for (const char* f : {"scalar", "avx2", "avx512"}) {   // (x3_expert: AVX-512 where the CPU has it and K2 <= 8)
+        if (!ik2::lane::rows_force(f)) {
+            std::printf("  (%s: not on this CPU)\n", f);
+            continue;
+        }
+        int bad = 0;
+        std::vector<float> h(F), y(C);
+        for (int s = 0; s < K; ++s) {
+            ik2::lane::x3_expert(lw, ex[s].data(), xv.data(), C, F, gcap, ucap, h.data(), y.data());
+            bad += std::memcmp(h.data(), h_ref.data() + (size_t) s * F, (size_t) F * 4) != 0;
+            bad += std::memcmp(y.data(), y_ref.data() + (size_t) s * C, (size_t) C * 4) != 0;
+        }
+        std::snprintf(what, sizeof what, "CPU %s x3_expert = the reference (EXL3 K2 %d / %d, %d x %d)", f, k2_gu, k2_dn, C, F);
+        check(bad == 0, what);
+    }
+    ik2::lane::rows_force("avx512") || ik2::lane::rows_force("avx2");
+    // the GPU: the scales 1 (an EXL3 pack's), then others (the kernels' own multiplies)
+    uint8_t* dex = nullptr;
+    CK(cudaMalloc(&dex, eb * K));
+    std::vector<const uint8_t*> blob(K);
+    for (int s = 0; s < K; ++s) {
+        CK(cudaMemcpy(dex + eb * s, ex[s].data(), eb, cudaMemcpyHostToDevice));
+        blob[s] = dex + eb * s;
+    }
+    const uint8_t** dblob;
+    int* dcls;
+    float *dx, *dsg, *dsu, *dh, *dy;
+    CK(cudaMalloc(&dblob, K * sizeof(void*)));
+    CK(cudaMalloc(&dcls, K * 4));
+    CK(cudaMalloc(&dx, C * 4));
+    CK(cudaMalloc(&dsg, K * 4));
+    CK(cudaMalloc(&dsu, K * 4));
+    CK(cudaMalloc(&dh, (size_t) K * F * 4));
+    CK(cudaMalloc(&dy, (size_t) K * C * 4));
+    std::vector<int> cls(K, 0);
+    cls[K - 1] = 1;
+    CK(cudaMemcpy(dblob, blob.data(), K * sizeof(void*), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dcls, cls.data(), K * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx, xv.data(), C * 4, cudaMemcpyHostToDevice));
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            for (int s = 0; s < K; ++s) sg[s] = 0.5f + 0.1f * s, su[s] = 1.5f - 0.05f * s;
+            ref(sg, su, h_ref, y_ref);
+        }
+        CK(cudaMemcpy(dsg, sg.data(), K * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dsu, su.data(), K * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemset(dh, 0x7f, (size_t) K * F * 4));
+        CK(cudaMemset(dy, 0x7f, (size_t) K * C * 4));
+        k::off_gate_up_x3(dblob, dcls, K, lay, dx, C, F, dsg, dsu, gcap, ucap, dh, nullptr);
+        k::off_down_x3(dblob, dcls, K, lay, dh, C, F, dy, nullptr);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> h((size_t) K * F), y((size_t) K * C);
+        CK(cudaMemcpy(h.data(), dh, h.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+        const size_t nh = (size_t) (K - 1) * F, ny = (size_t) (K - 1) * C;
+        int dh_n = 0, dy_n = 0;
+        for (size_t i = 0; i < nh; ++i) dh_n += std::memcmp(&h[i], &h_ref[i], 4) != 0;
+        for (size_t i = 0; i < ny; ++i) dy_n += std::memcmp(&y[i], &y_ref[i], 4) != 0;
+        std::snprintf(what, sizeof what, "GPU EXL3 gate/up/SwiGLU = the reference bit for bit (K2 %d, %s: %d of %zu differ)",
+                      k2_gu, pass ? "scales" : "scales 1", dh_n, nh);
+        check(dh_n == 0, what);
+        std::snprintf(what, sizeof what, "GPU EXL3 down = the reference bit for bit (K2 %d, %s: %d of %zu differ)", k2_dn,
+                      pass ? "scales" : "scales 1", dy_n, ny);
+        check(dy_n == 0, what);
+        uint32_t u;
+        std::memcpy(&u, &y[ny], 4);
+        check(u == 0x7f7f7f7fu, "GPU EXL3: the CPU's slot left alone");
+    }
+    cudaFree(dex), cudaFree(dblob), cudaFree(dcls), cudaFree(dx), cudaFree(dsg), cudaFree(dsu), cudaFree(dh), cudaFree(dy);
+}
+#endif
 int main(int argc, char** argv) {
     if (argc > 1 && !std::strcmp(argv[1], "bench")) return bench(argc, argv);
     std::printf("ik2_off_test: the CPU's rows here: %s\n", ik2::lane::rows_form());
@@ -425,6 +755,11 @@ int main(int argc, char** argv) {
         std::printf("  (real experts: %d read)\n", n_real);
     }
     test_fetch();
+    test_parts();
+#ifdef IK2_EXL3
+    test_x3(2304, 1152, 4, 8, 8, 7);    // (Inkling-2-Mini's experts at 4 bits, the AVX-512 form's K2)
+    test_x3(256, 256, 3, 5, 16, 8);     // (2.5 bits - the odd K2's extra bit - and 8 bits: the scalar form's)
+#endif
     std::printf("ik2_off_test: %d ok, %d FAIL\n", g_ok, g_fail);
     return g_fail ? 1 : 0;
 }

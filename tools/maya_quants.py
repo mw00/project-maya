@@ -22,7 +22,7 @@ import re
 import sys
 from pathlib import Path
 
-FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe")
+FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4moe", "nemochonk")
 # ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `maya` engine's own Qwen path)
 # ("ik2": thinkingmachines' Inkling 2 on maya-ik2 - Inkling-2-Mini, and the 594B Inkling-2-Small on the same engine:
 #  its files are one more file set of the family, IK2_SMALL_QUANT; its name IK2_SMALL / IK2_SMALL_SHOWN)
@@ -33,11 +33,11 @@ FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "ling", "qwen4mo
 QWEN4 = "qwen4moe"
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
          "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash", "ik2": "Inkling-2-Mini", "ling": "Ling-3.2-air",
-         QWEN4: "Qwen4-35B-A3B"}   # ("hy4": Tencent's Hy4-flash, on maya-hy4; Qwen4: its GGUFs' general.name)
+         QWEN4: "Qwen4-35B-A3B", "nemochonk": "NemoChonk-Nano-95B-A7B-Preview"}   # (NemoChonk: maya-nemochonk)
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
          "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "hy4": "Hy4-Flash",
          "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air",
-         QWEN4: "Qwen4-35B-A3B"}   # the model's name on screen (the chat header: serve/web/lib.js's
+         QWEN4: "Qwen4-35B-A3B", "nemochonk": "NemoChonk Nano 95B-A7B"}   # the model's name on screen (the chat header: serve/web/lib.js's
                                                          # modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
 SEP = " · "
 
@@ -87,6 +87,9 @@ MODEL_DEFAULTS = {
     # high ("By default, Qwen4 operates in thinking mode reasoning_effort=high"; the page offers none / low / high /
     # max, max the template's xhigh - docs/QWEN4MOE_PLAN.md, section 3A)
     QWEN4: ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"),
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): mistralai/NemoChonk-Nano-95B-A7B-Preview card ("Recommended
+    # sampling": temperature 1.0, top_p 1.0, min_p 0.005; reasoning_effort low / high / max, high default).
+    "nemochonk": ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "high"),
 }
 GLM53 = "glm53"
 
@@ -97,7 +100,11 @@ GLM53 = "glm53"
 QUANT_SAMPLING = {("glm", "Maya-XS"): {"temperature": 0.7, "top_p": 0.95, "min_p": 0.05},
                   # Qwen3.8-Flash-Next itself (unsloth's UD-IQ2_XS, by its installer "quant"): Qwen/Qwen3.8-Flash-Next's
                   # card, thinking mode - temperature 1.0, top_p 0.95, top_k 20, min_p 0
-                  ("qwen", "Qwen3.8-Flash-Next-UD-IQ2_XS"): {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}}
+                  ("qwen", "Qwen3.8-Flash-Next-UD-IQ2_XS"): {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+                  # DeepSeek-V4.1-Flash-1214 Maya-XS (the owner, 15 Dec 2026: "for Maya XS, set the balanced mode as the
+                  # default"): the web page's Balanced preset (serve/web/state.js PRESETS.balanced).  By its setup
+                  # key: unsloth's 1214 files and 1017's Maya-XS keep DeepSeek's own (MODEL_DEFAULTS["deepseek"])
+                  ("deepseek", "1214-maya-xs"): {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}}
 
 
 def model_defaults(cfg: dict) -> tuple:
@@ -105,7 +112,8 @@ def model_defaults(cfg: dict) -> tuple:
     quant's own sampling where it has one: QUANT_SAMPLING), copies."""
     key = model_key(cfg)
     sampling, effort = MODEL_DEFAULTS.get(key, MODEL_DEFAULTS["glm"])
-    return dict(QUANT_SAMPLING.get((key, tier_of(cfg)), sampling)), effort
+    own = QUANT_SAMPLING.get((key, config_key(cfg))) or QUANT_SAMPLING.get((key, tier_of(cfg)), sampling)
+    return dict(own), effort
 
 
 _g53 = None
@@ -235,7 +243,7 @@ def check_thinking_budget(value) -> int:
 GGML_BLOCKS = {"IQ1_S": (256, 50), "IQ1_M": (256, 56), "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82),
                "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ4_XS": (256, 136), "IQ4_NL": (32, 18), "Q2_K": (256, 84),
                "Q3_K": (256, 110), "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210), "Q8_0": (32, 34),
-               "BF16": (1, 2), "F16": (1, 2)}
+               "MXFP4": (32, 17), "BF16": (1, 2), "F16": (1, 2)}
 
 
 # The Qwen4 engine's setup module imports nothing of Maya's (clean room): this table is handed to it here, and its
@@ -397,6 +405,9 @@ QUANTS = (
     ("glm", "Maya-M", "Maya-M", "glm-maya-m"),
     ("glm", "Maya-M-Derisked", "Maya-M-Derisked", "glm-maya-m-derisked"),
     ("glm", "Maya-L", "Maya-L", "glm-maya-l"),
+    ("deepseek", "1214-maya-xs", "Maya-XS", "deepseek-1214-maya-xs"),
+    ("deepseek", "1214-maya-s", "Maya-S", "deepseek-1214-maya-s"),
+    ("deepseek", "1214-maya-m", "Maya-M", "deepseek-1214-maya-m"),
     ("deepseek", "maya-xs", "Maya-XS", "deepseek-maya-xs"),
     ("deepseek", "maya-s", "Maya-S", "deepseek-maya-s"),
     ("deepseek", "maya-m", "Maya-M", "deepseek-maya-m"),
@@ -411,6 +422,11 @@ QUANTS = (
     ("ling", "maya-s", "Maya-S", "ling-3.2-air-maya-s"),
     ("ling", "maya-m", "Maya-M", "ling-3.2-air-maya-m"),
     ("ling", "maya-l", "Maya-L", "ling-3.2-air-maya-l"),
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): Maya-S (IQ2 mix), Maya-M (IQ3_S), Maya-L (MXFP4 + BF16);
+    # a size is offered once tools/nemochonk/download.json lists its files.
+    ("nemochonk", "maya-s", "Maya-S", "nemochonk-maya-s"),
+    ("nemochonk", "maya-m", "Maya-M", "nemochonk-maya-m"),
+    ("nemochonk", "maya-l", "Maya-L", "nemochonk-maya-l"),
 )
 # the other files the setup offers, as shown after the model's name (a GLM download not listed: its own name); also
 # the ones an install can still have though the list no longer offers them (DeepSeek's UD-Q4_K_XL: maya.DS4_BY_HAND)
@@ -424,16 +440,56 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "exl3-3.5"): "EXL3 3.5 bpw",
           ("deepseek", "abliterated-128g"): "orcarouter Abliterated Mix-128G",
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
+          ("deepseek", "gguf"): "GGUF", ("deepseek", "1214-gguf"): "GGUF",
           ("minimax", "exl3"): "EXL3 3.5 bpw", ("qwen", "q5_k_m"): "Q5_K_M",
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: maya.QWEN_UD)
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
           ("ik2", "maya-l"): "Maya-L",                  # (Maya's GGUF of Inkling-2-Mini, the setup's since v1.1.82)
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
+          ("ik2", "exl3"): "EXL3",                      # (an EXL3 quant packed by tools/ik2/pack_exl3.py: the user's)
           ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix",        # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
           ("ik2", "iq1_s-mix"): "IQ1_S-mix",            # (its smaller GGUF, the same repo: 129.7 GB)
-          **{(QWEN4, n.lower()): n for n in QWEN4_NAMES.values()}}   # (unsloth's 23 GGUFs, ISTA's, the FITQ ones)
+          **{(QWEN4, n.lower()): n for n in QWEN4_NAMES.values()},   # (unsloth's 23 GGUFs, ISTA's, the FITQ ones)
+          **{("deepseek", f"1214-gguf-{k}"): f"unsloth {n}" for k, n in (   # (unsloth's GGUFs of DeepSeek-V4.1-Flash-1214:
+              ("q8", "UD-Q8_K_XL"), ("q4", "UD-Q4_K_XL"), ("iq1_s", "UD-IQ1_S"), ("iq1_m", "UD-IQ1_M"),   # DS4_1214_UD_QUANTS)
+              ("iq2_xxs", "UD-IQ2_XXS"), ("q2_k_xl", "UD-Q2_K_XL"), ("iq3_xxs", "UD-IQ3_XXS"), ("iq3_s", "UD-IQ3_S"),
+              ("q3_k_xl", "UD-Q3_K_XL"))}}
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
-SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
+DS4_1214 = "DeepSeek-V4.1-Flash-1214"
+DS4_1214_SHOWN = "DeepSeek V4.1 1214"
+# unsloth's GGUFs of DeepSeek-V4.1-Flash-1214 (maya.DS4_1214_UD, tools/ds4/download_1214.json's "unsloth"): (family, the
+# setup's key, unsloth's name for them, the setup id) - read by setup_id / full_name / resolve as Qwen4's are
+DS4_1214_UD_QUANTS = tuple(("deepseek", f"1214-gguf-{k}", n, f"deepseek-1214-{n.lower()}") for k, n in (
+    ("q8", "UD-Q8_K_XL"), ("q4", "UD-Q4_K_XL"), ("iq1_s", "UD-IQ1_S"), ("iq1_m", "UD-IQ1_M"), ("iq2_xxs", "UD-IQ2_XXS"),
+    ("q2_k_xl", "UD-Q2_K_XL"), ("iq3_xxs", "UD-IQ3_XXS"), ("iq3_s", "UD-IQ3_S"), ("q3_k_xl", "UD-Q3_K_XL")))
+DS4_1214_QUANTS = ("1214-maya-xs", "1214-maya-s", "1214-maya-m") + tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
+# DeepSeek-V4.1-Flash-1214 by the model's own names: the model, its files then asked (Maya-XS / Maya-S / Maya-M on top -
+# maya.choose_ds4_1214_quant); resolve gives it as ("deepseek", DS4_1214_MODEL_KEY).
+DS4_1214_MODEL_KEY = "1214"
+DS4_1214_MODEL_ALIASES = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214")
+DS4_1214_ALIASES = ("deepseek-v4.1-flash-1214-maya-xs", "deepseek-v4.1-1214-maya-xs", "ds1214-maya-xs")
+DS4_1214_S_ALIASES = ("deepseek-v4.1-flash-1214-maya-s", "deepseek-v4.1-1214-maya-s", "ds1214-maya-s")
+DS4_1214_M_ALIASES = ("deepseek-v4.1-flash-1214-maya-m", "deepseek-v4.1-1214-maya-m", "ds1214-maya-m")
+# Other publishers' DeepSeek-V4.1-Flash-1017 GGUFs (unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G /
+# Mix-256G) are no longer listed in the setup picker or the Models page (the owner, 16-17 Dec 2026); they still work
+# when added by name or by hand, and existing installs keep working.
+DS4_1017_RETIRED = ("gguf-q8", "gguf-q4", "gguf-iq1_s", "gguf-iq1_m", "gguf-iq2_xxs", "gguf-q2_k_xl",
+                    "gguf-iq3_xxs", "gguf-iq3_s", "gguf-q3_k_xl", "abliterated-128g", "abliterated-256g",
+                    "abliterated")
+# unsloth's low- and 3-bit DeepSeek-V4.1-Flash-1214 GGUFs (IQ1 / IQ2 / Q2_K_XL / IQ3 / Q3_K_XL) are no longer listed
+# in the setup picker or the Models page (the owner, 17 Dec 2026); they still work when added by name or by hand, and
+# existing installs keep working.
+DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
+                    "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl")
+DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
+MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214,
+             ("deepseek", "1214-maya-m"): DS4_1214}
+SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
+             ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
+             ("deepseek", "1214-maya-m"): DS4_1214_SHOWN,
+             ("deepseek", "1214-gguf"): DS4_1214_SHOWN,
+             **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_UD_QUANTS},
+             ("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
              ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by
@@ -449,7 +505,11 @@ HY4_IDS = ("hy4-flash-q4_k_m", "hy4-q4_k_m")
 # set by its own id (IK2_FILE_IDS)
 IK2_QUANT = "maya-l"
 IK2_UNSLOTH = "ud-q4_k_xl"
-IK2_FILE_IDS = {"inkling-2-mini-maya-l": IK2_QUANT, "inkling-2-mini-ud-q4_k_xl": IK2_UNSLOTH}
+# (an EXL3 quant of Inkling-2-Mini packed for maya-ik2 by tools/ik2/pack_exl3.py: the user's own pack, nothing
+#  downloaded - --model inkling-2-mini-exl3 with --model-dir its folder)
+IK2_EXL3 = "exl3"
+IK2_FILE_IDS = {"inkling-2-mini-maya-l": IK2_QUANT, "inkling-2-mini-ud-q4_k_xl": IK2_UNSLOTH,
+                "inkling-2-mini-exl3": IK2_EXL3}
 IK2_IDS = ("inkling-2-mini", "inkling2-mini", "ik2-mini", *IK2_FILE_IDS)
 # Inkling-2-Small (594B, the same engine and family): its GGUF (peasantsmith/Inkling-2-Small-GGUF, tools/ik2/
 # download.json's "small") - one more file set of the family, with its own name, config and defaults (model_key "ik2")
@@ -473,7 +533,8 @@ def ik2_small_key(key) -> bool:
 def ik2_fit_size(key) -> str:
     """tools/ik2_fit.py's size of an Inkling 2 file set: "mini", "small" (IQ2_XXS-mix) or "small-iq1s" (IQ1_S-mix)."""
     k = str(key or "").lower()
-    return "small-iq1s" if k == IK2_SMALL_IQ1S else "small" if k in IK2_SMALL_QUANTS else "mini"
+    return ("small-iq1s" if k == IK2_SMALL_IQ1S else "small" if k in IK2_SMALL_QUANTS else
+            "mini-exl3" if k == IK2_EXL3 else "mini")
 # --mm3-quant also takes the tier as DeepSeek's --ds4-quant does (maya-xs), beside its first names (gguf-xs)
 MM3_QUANT_ALIASES = {"maya-xs": "gguf-xs", "maya-s": "gguf-s"}
 
@@ -485,7 +546,7 @@ def tier(family: str, key: str | None) -> str | None:
 
 def setup_id(family: str, key: str | None) -> str | None:
     """A Maya quant's setup id ("minimax-maya-xs"; unsloth's Qwen4 quants too, "qwen4-ud-q4_k_xl"), or None."""
-    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS) if f == family and k == key), None)
+    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS, *DS4_1214_UD_QUANTS) if f == family and k == key), None)
 
 
 def full_name(family: str, key: str | None) -> str | None:
@@ -493,8 +554,11 @@ def full_name(family: str, key: str | None) -> str | None:
     own, "Qwen4-35B-A3B-UD-Q4_K_XL"), or None."""
     if family == QWEN4:
         return f"{MODEL[family]}-{QWEN4_NAMES[key]}" if key in QWEN4_NAMES else None
+    ud = next((n for f, k, n, _ in DS4_1214_UD_QUANTS if f == family and k == key), None)
+    if ud:                                             # (unsloth's 1214 GGUFs: "DeepSeek-V4.1-Flash-1214-UD-IQ1_S")
+        return f"{DS4_1214}-{ud}"
     t = tier(family, key)
-    return f"{MODEL[family]}-{t}" if t else None
+    return f"{MODEL_KEY.get((family, key), MODEL[family])}-{t}" if t else None
 
 
 def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
@@ -509,6 +573,8 @@ def config_stem(family: str, key: str | None) -> str | None:
     """A Maya quant's config name under the scheme (maya-minimax-maya-xs), or None where the config keeps the name it
     always had (GLM's maya-<download>.json, DeepSeek's maya-ds4.json, MiniMax's EXL3 maya-mm3.json - installs and
     their run scripts point at them; a second DeepSeek quant beside the first: maya.ds4_config_path's own name).  MiniMax's GGUFs, new with the scheme, are the first named by it."""
+    if family == "deepseek" and key in DS4_1214_QUANTS:
+        return f"maya-{setup_id(family, key)}"
     if family == "qwen":
         return "maya-qwen-ud-iq2_xs" if key == "ud-iq2_xs" else "maya-cyber-frost"
     if family == "hy4" and key == "q4_k_m":            # (AngelSlim's Q4_K_M: the config's name since its first setup)
@@ -520,6 +586,8 @@ def config_stem(family: str, key: str | None) -> str | None:
     if family == QWEN4:                                # (unsloth's quant by its key; a GGUF of the user's own: one -
         k = str(key or "").lower()                     #  never None: the setup writes f"{config_stem(...)}.json")
         return f"maya-qwen4-{k}" if k in QWEN4_NAMES else "maya-qwen4"
+    if family == "nemochonk":
+        return f"maya-{setup_id(family, key)}" if setup_id(family, key) else "maya-nemochonk"
     return f"maya-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
 
 
@@ -536,6 +604,17 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     for k in glm_downloads:
         if low == k.lower():
             return "glm", k
+    if low in DS4_1214_ALIASES:
+        return "deepseek", "1214-maya-xs"
+    if low in DS4_1214_S_ALIASES:
+        return "deepseek", "1214-maya-s"
+    if low in DS4_1214_M_ALIASES:
+        return "deepseek", "1214-maya-m"
+    if low in DS4_1214_MODEL_ALIASES:                  # (the 1214 model itself: its files asked)
+        return "deepseek", DS4_1214_MODEL_KEY
+    for f, k, _, i in DS4_1214_UD_QUANTS:              # (unsloth's 1214 GGUFs: their setup ids and full names)
+        if low in (i, full_name(f, k).lower()):
+            return f, k
     if low in QWEN_IDS:
         return "qwen", "q5_k_m"
     if low in QWEN_UD_IDS:
@@ -557,6 +636,9 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     for f in ("deepseek", "minimax", "qwen", "hy4", QWEN4):
         if low == MODEL[f].lower():
             return f, None
+    if low in ("nemochonk", "nemochonk-nano", "nemochonk-nano-95b", "nemochonk-nano-95b-a7b",
+               "nemochonk-nano-95b-a7b-preview", "mistral-5-nano", "mistral5-nano"):
+        return "nemochonk", "maya-l"
     return None
 
 
@@ -569,6 +651,8 @@ def family_of(cfg: dict) -> str:
     "glm"."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "nemochonk" or exe.startswith("maya-nemochonk"):
+        return "nemochonk"
     if inst.get("family") == QWEN4 or exe.startswith("maya-qwen4moe"):   # (before "qwen": Qwen3.8's, the `maya` engine)
         return QWEN4
     if inst.get("family") == "hy4" or exe.startswith("maya-hy4"):
@@ -586,6 +670,85 @@ def family_of(cfg: dict) -> str:
         exe.startswith(("maya-ds4", "strata-ds4")) else "glm"   # (the engine's name before v1.1.16)
 
 
+def _ds4_pack_info(cfg: dict) -> dict[str, str]:
+    """Format and model lines read from a DeepSeek pack's ds4.txt (format, model_name, model_dir)."""
+    args = [str(a) for a in cfg.get("args") or []]
+    pack = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--pack"), None)
+    if not pack:
+        return {}
+    info: dict[str, str] = {"pack": pack}
+    try:
+        with open(Path(pack) / "ds4.txt", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.strip().partition(" ")
+                if k in ("format", "model_name", "model_dir") and v.strip():
+                    info[k] = v.strip()
+    except OSError:
+        pass
+    return info
+
+
+def _ds4_match_quant(text: str, is_1214: bool) -> str | None:
+    """Match a known DeepSeek quant key from a model name or folder name, or None."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    hit = resolve(s)
+    if hit and hit[0] == "deepseek" and hit[1] and hit[1] != DS4_1214_MODEL_KEY:
+        return hit[1]
+    use_1214 = is_1214 or "1214" in low
+    for k, name in (
+        ("q8", "ud-q8_k_xl"), ("q4", "ud-q4_k_xl"), ("iq1_s", "ud-iq1_s"), ("iq1_m", "ud-iq1_m"),
+        ("iq2_xxs", "ud-iq2_xxs"), ("q2_k_xl", "ud-q2_k_xl"), ("iq3_xxs", "ud-iq3_xxs"),
+        ("iq3_s", "ud-iq3_s"), ("q3_k_xl", "ud-q3_k_xl"),
+    ):
+        if name in low:
+            return f"1214-gguf-{k}" if use_1214 else f"gguf-{k}"
+    norm = low.replace("_", "-")
+    for key in ("maya-xs", "maya-s", "maya-m"):
+        if key in norm:
+            if use_1214:
+                return f"1214-{key}" if f"1214-{key}" in DS4_1214_QUANTS else None
+            return key
+    if "mix-128g" in norm:
+        return "abliterated-128g"
+    if "mix-256g" in norm:
+        return "abliterated-256g"
+    return None
+
+
+def _ds4_fallback_key(cfg: dict) -> str:
+    """Infer a DeepSeek quant key when installer.ds4_quant is missing (#1813).
+
+    Reads the real pack's ds4.txt (format gguf, model_name, model_dir) and config paths before falling back to
+    legacy "exl3", so a GGUF pack is never mislabelled as EXL3 or given a bpw from its folder name.
+    """
+    inst = cfg.get("installer") or {}
+    info = _ds4_pack_info(cfg)
+    pack = info.get("pack")
+    candidates = [
+        info.get("model_name"),
+        Path(info["model_dir"]).name if info.get("model_dir") else None,
+        inst.get("quant"),
+        Path(str(inst["model_dir"])).name if inst.get("model_dir") else None,
+        Path(pack).parent.name if pack else None,
+    ]
+    all_text = " ".join(str(x) for x in (
+        info.get("model_name"), info.get("model_dir"), inst.get("quant"),
+        inst.get("model_dir"), pack, cfg.get("model_name"),
+    ) if x).lower()
+    is_1214 = "1214" in all_text
+    is_gguf = info.get("format", "").lower() == "gguf"
+    for cand in candidates:
+        matched = _ds4_match_quant(cand or "", is_1214)
+        if matched:
+            return matched
+    if is_gguf or ("gguf" in all_text and "exl3" not in all_text):
+        return "1214-gguf" if is_1214 else "gguf"
+    return "exl3"
+
+
 def config_key(cfg: dict) -> str | None:
     """The setup's key of a config's files, from its installer record (configs of every release: DeepSeek's and
     MiniMax's before their quants were recorded are the EXL3 quant's); None for a config the setup did not write."""
@@ -594,7 +757,7 @@ def config_key(cfg: dict) -> str | None:
         return None
     fam = family_of(cfg)
     if fam == "deepseek":
-        return inst.get("ds4_quant") or "exl3"
+        return inst.get("ds4_quant") or _ds4_fallback_key(cfg)
     if fam == "minimax":
         return inst.get("mm3_quant") or "exl3"
     if fam == "hy4":
@@ -611,6 +774,8 @@ def config_key(cfg: dict) -> str | None:
         q = inst.get("qwen4moe_quant")                 #  a GGUF of the user's own: none)
         hit = resolve(str(q)) if q else None           # (a full name: "Qwen4-35B-A3B-UD-Q4_K_XL")
         return hit[1] if hit and hit[0] == QWEN4 else (qwen4_key(str(q)) or str(q).lower()) if q else None
+    if fam == "nemochonk":
+        return str(inst.get("nemochonk_quant") or inst.get("quant") or "maya-l").lower()
     return inst.get("quant")
 
 
@@ -622,6 +787,8 @@ def exl3_bits(cfg: dict) -> str | None:
     quant of other bits than the setup's, set up by hand under the "exl3" key), else None - the setup's own label then."""
     fam, key = family_of(cfg), config_key(cfg)
     if fam not in ("deepseek", "minimax") or not str(key).lower().startswith("exl3"):
+        return None
+    if fam == "deepseek" and _ds4_pack_info(cfg).get("format", "").lower() == "gguf":
         return None
     inst = cfg.get("installer") or {}
     args = [str(a) for a in cfg.get("args") or []]
@@ -652,5 +819,24 @@ def glm53_quant(key) -> str | None:
         return None
     key = str(key)
     return key[len("GLM-5.3-"):] if key.lower().startswith("glm-5.3-") and len(key) > len("GLM-5.3-") else key
+
+
+def retired_notice(cfg: dict, manual: bool = False) -> str | None:
+    """One plain line for a quant no longer listed in the setup picker or the Models page, else None.
+    manual=True: explicitly added by name on the command line; manual=False: existing install starting."""
+    if not isinstance(cfg, dict) or family_of(cfg) != "deepseek":
+        return None
+    key = str(config_key(cfg) or "").lower()
+    if key not in DS4_RETIRED and str(cfg.get("model_name") or "").lower() != "deepseek-v4.1-flash-abliterated":
+        return None
+    name = config_label(cfg) or str(cfg.get("model_name") or "this DeepSeek GGUF")
+    if manual:
+        return f"{name}: not in the picker any more; added because you asked for it by name."
+    if key in DS4_1214_RETIRED:
+        return (f"{name} is no longer listed in the setup picker or the Models page (your existing install keeps "
+                f"working); {DS4_1214} Maya-XS, Maya-S and Maya-M are Maya's own files for this range.")
+    return (f"{name} is no longer listed in the setup picker or the Models page (your existing install keeps working); "
+            f"{DS4_1214} (Maya's own files, with the refusal-direction switch) is the current one.")
+
 
 

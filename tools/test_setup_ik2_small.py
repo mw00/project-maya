@@ -659,6 +659,18 @@ class SmallerFile(unittest.TestCase):
         self.assertFalse(maya.ik2_small_fits([120.0], 0.0, True))       # (a 128 GB APU)
         self.assertTrue(maya.ik2_small_fits([176.0], 0.0, True))
 
+    def test_ik2_whole_requires_all_shards(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            m = {"gguf": "m-00001-of-00003.gguf",
+                 "files": {"m-00001-of-00003.gguf": 10, "m-00002-of-00003.gguf": 20, "m-00003-of-00003.gguf": 30}}
+            (d / "m-00001-of-00003.gguf").write_bytes(b"x" * 10)
+            self.assertFalse(maya.ik2_whole(m, d))                       # (only part 1 of 3)
+            (d / "m-00002-of-00003.gguf").write_bytes(b"x" * 20)
+            self.assertFalse(maya.ik2_whole(m, d))                       # (part 3 still missing)
+            (d / "m-00003-of-00003.gguf").write_bytes(b"x" * 30)
+            self.assertTrue(maya.ik2_whole(m, d))                        # (all 3 parts whole)
+
     def test_models_page_row(self):
         from serve import model_pull as P
         self.assertEqual(P.IK2_SMALL_IQ1S[:3], ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S))
@@ -687,8 +699,14 @@ class AmdTwoGpuSplit(unittest.TestCase):
         halo = {"arch": "gfx1151", "vram_gb": 0.5, "unified_memory": True, "memory_gb": 168.3}
         self.assertIsNone(F.unsupported("hip", False, 2, [xtx, halo], 187.0, model="small"))
         self.assertIsNone(F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1201", "vram_gb": 32.0}], 128.0, model="small"))
+        self.assertIsNone(F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1200", "vram_gb": 16.0}], 128.0, model="small"))
+        self.assertIsNone(F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1030", "vram_gb": 16.0}], 187.0, model="small"))
+        self.assertIsNone(F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1031", "vram_gb": 12.0}], 187.0, model="small"))
+        self.assertIn("12 GB of VRAM or more", F.unsupported("hip", False, 1, [{"arch": "gfx1200", "vram_gb": 8.0}], 187.0, model="small"))
+        self.assertIn("12 GB of VRAM or more", F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1200", "vram_gb": 8.0}], 187.0, model="small"))
         self.assertIn("one or two GPUs", F.unsupported("hip", False, 3, [], 187.0, model="small"))
-        self.assertIn("RDNA 3", F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1030", "vram_gb": 16.0}], 187.0, model="small"))
+        self.assertIn("RDNA 2", F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1036", "vram_gb": 16.0}], 187.0, model="small"))
+        self.assertIn("RDNA 2", F.unsupported("hip", False, 2, [xtx, {"arch": "gfx942", "vram_gb": 192.0}], 187.0, model="small"))
         self.assertIsNone(F.drafting_off_reason(None, 24.0, 65536, "fp8", hip=True, apu=False, gpus2=True, model="small"))
 
     def test_write_config_and_setup_write_two_gpu_amd_split(self):

@@ -805,6 +805,152 @@ class LongCycle(unittest.TestCase):
         self.assertIsNone(LG.tool_repeat(self.messages(broken)))
 
 
+class MultiToolBatch(unittest.TestCase):
+    """#1777: a repeated batch of width >= 2 calls in one assistant turn (even when width * TOOL_BLOCK > TOOL_WINDOW
+    or when one call's result varies while another stays stuck) gets the same note-then-block progression."""
+
+    @staticmethod
+    def batch_messages(rounds, user="Inspect the project."):
+        from serve.frontend import openai_to_messages
+        msgs = [{"role": "user", "content": user}]
+        cid = 0
+        for batch in rounds:
+            if isinstance(batch, dict):
+                msgs.append(batch)
+                continue
+            calls = []
+            results = []
+            for item in batch:
+                if len(item) == 3:
+                    name, cmd, out = item
+                else:
+                    name, cmd, out = "bash", item[0], item[1]
+                cid += 1
+                calls.append({"id": f"c{cid}", "type": "function",
+                              "function": {"name": name, "arguments": json.dumps({"command": cmd})}})
+                results.append({"role": "tool", "tool_call_id": f"c{cid}", "content": out})
+            msgs.append({"role": "assistant", "content": "", "tool_calls": calls})
+            msgs.extend(results)
+        return openai_to_messages({"messages": msgs, "tools": [
+            {"type": "function", "function": {"name": "bash", "parameters": {}}},
+            {"type": "function", "function": {"name": "read", "parameters": {}}},
+            {"type": "function", "function": {"name": "grep", "parameters": {}}},
+        ]})[0]
+
+    @staticmethod
+    def repro_rounds(width, count, vary_last=False):
+        out = []
+        for n in range(1, count + 1):
+            batch = []
+            for i in range(width):
+                res = f"result-{i}"
+                if vary_last and i == width - 1:
+                    res += " " + chr(64 + n)
+                batch.append((f"check-{i}", res))
+            out.append(batch)
+        return out
+
+    def test_issue_1777_repro_widths_and_progression(self):
+        for width in (2, 3, 4, 6, 12):
+            for vary_last in (False, True):
+                with self.subTest(width=width, vary_last=vary_last):
+                    first_warn = first_block = None
+                    notes = []
+                    for n in range(1, 8):
+                        msgs = self.batch_messages(self.repro_rounds(width, n, vary_last=vary_last))
+                        rep = LG.tool_repeat(msgs)
+                        blk = LG.tool_blocked(msgs)
+                        if rep is not None and first_warn is None:
+                            first_warn = n
+                        if blk and first_block is None:
+                            first_block = n
+                        if LG.TOOL_REPS <= n <= LG.TOOL_BLOCK:
+                            self.assertEqual(rep, LG.ToolRepeat("bash", n))
+                            notes.append(LG.tool_note(rep))
+                        if n < LG.TOOL_BLOCK:
+                            self.assertEqual(blk, {})
+                        else:
+                            expected = width - 1 if vary_last else width
+                            self.assertEqual(len(blk), expected)
+                            self.assertTrue(all(v == LG.ToolRepeat("bash", n) for v in blk.values()))
+                    self.assertEqual((first_warn, first_block), (LG.TOOL_REPS, LG.TOOL_BLOCK))
+                    self.assertEqual(len(set(notes)), LG.TOOL_NUDGES)
+                    self.assertIn("blocked", notes[-1])
+
+    def test_mixed_tools_and_gist_stuck_call(self):
+        # stuck first call ("read"), second call ("bash") stuck on gist only, last call ("grep") varying text
+        rounds = [[("read", "cfg.toml", "v1"),
+                   ("bash", "probe", f"bytes received: {10 + n}"),
+                   ("grep", "todo", f"match {chr(64 + n)}")]
+                  for n in range(1, 6)]
+        msgs = self.batch_messages(rounds)
+        rep = LG.tool_repeat(msgs)
+        self.assertIsNotNone(rep)
+        self.assertIn(rep.name, ("read", "bash"))
+        self.assertEqual(rep.times, 5)
+        blk = LG.tool_blocked(msgs)
+        self.assertEqual(set(blk), {("read", LG.args_key({"command": "cfg.toml"})),
+                                     ("bash", LG.args_key({"command": "probe"}))})
+        # when every call in the batch returns genuinely different text, nothing triggers
+        moving = [[(f"check-{i}", f"output {i} {chr(64 + n)}") for i in range(4)] for n in range(1, 8)]
+        self.assertIsNone(LG.tool_repeat(self.batch_messages(moving)))
+        self.assertEqual(LG.tool_blocked(self.batch_messages(moving)), {})
+
+    def test_sleep_poll_exemption_and_hung_sleep(self):
+        polls = [[("sleep 30; tail -1 train.log", f"step {n}00/900"),
+                  ("nvidia-smi --query-gpu=utilization.gpu", f"{80 + n}%"),
+                  ("wc -l train.log", f"{100 + n} lines")]
+                 for n in range(1, 7)]
+        self.assertIsNone(LG.tool_repeat(self.batch_messages(polls)))
+        self.assertEqual(LG.tool_blocked(self.batch_messages(polls)), {})
+        # a sleep batch whose exact outputs freeze is still caught
+        hung = [[("sleep 30; tail -1 train.log", "step 100/900"),
+                 ("nvidia-smi --query-gpu=utilization.gpu", "80%"),
+                 ("wc -l train.log", "100 lines")]
+                for _ in range(5)]
+        self.assertEqual(LG.tool_repeat(self.batch_messages(hung)), LG.ToolRepeat("bash", 5))
+        self.assertEqual(len(LG.tool_blocked(self.batch_messages(hung))), 3)
+
+    def test_intervening_turns_order_and_user_messages(self):
+        base = self.repro_rounds(3, 4, vary_last=True)
+        # intervening different batch resets the consecutive run
+        after_diff = base + [[("other-0", "x"), ("other-1", "y")]] + self.repro_rounds(3, 2, vary_last=True)
+        self.assertIsNone(LG.tool_repeat(self.batch_messages(after_diff)))
+        self.assertEqual(LG.tool_blocked(self.batch_messages(after_diff)), {})
+        # intervening edit (single call) resets the consecutive run
+        after_edit = base + [[("sed -i 1s/a/b/ f.rs", "")]] + self.repro_rounds(3, 2, vary_last=True)
+        self.assertIsNone(LG.tool_repeat(self.batch_messages(after_edit)))
+        self.assertEqual(LG.tool_blocked(self.batch_messages(after_edit)), {})
+        # intervening text-only assistant turn resets the consecutive run
+        after_text = base + [{"role": "assistant", "content": "Thinking differently."}] + \
+            self.repro_rounds(3, 2, vary_last=True)
+        self.assertIsNone(LG.tool_repeat(self.batch_messages(after_text)))
+        # reordered batch breaks the consecutive sequence (using width=6 so single-call window does not mask it)
+        six = self.repro_rounds(6, 2, vary_last=True)
+        reordered = six + [list(reversed(six[0]))] + six
+        self.assertIsNone(LG.tool_repeat(self.batch_messages(reordered)))
+        self.assertEqual(LG.tool_blocked(self.batch_messages(reordered)), {})
+        # "continue" keeps the block; a real user message clears it
+        five = self.repro_rounds(3, LG.TOOL_BLOCK, vary_last=True)
+        msgs_cont = self.batch_messages(five) + [{"role": "user", "content": "continue"}]
+        self.assertEqual(len(LG.tool_blocked(msgs_cont)), 2)
+        msgs_user = self.batch_messages(five) + [{"role": "user", "content": "try reading Cargo.toml instead"}]
+        self.assertEqual(LG.tool_blocked(msgs_user), {})
+
+    def test_server_prepare_notes_repeated_batch(self):
+        from serve.frontend import openai_to_messages
+        svc = Server().service(LoopingEngine(Tok(), HEAD, BLOCK))
+        seen = []
+        render = svc.render_ids
+        svc.render_ids = lambda messages, *a, **k: seen.append(messages) or render(messages, *a, **k)
+        msgs = self.batch_messages(self.repro_rounds(3, 3, vary_last=True))
+        _, tools, kw = openai_to_messages({"messages": [], "tools": [
+            {"type": "function", "function": {"name": "bash", "parameters": {}}}]})
+        svc.prepare(msgs, tools, dict(kw), 100)
+        self.assertEqual(seen[-1][-1], {"role": "user", "content": LG.tool_note(LG.ToolRepeat("bash", 3))})
+        self.assertEqual(svc.metrics()["loop_guard"]["tool_repeats"], 1)
+
+
 class ToolBlock(unittest.TestCase):
     """After TOOL_NUDGES notes the model wrote the same call again (GLM-5.3: "the loop guard is right, act
     differently" - and the same grep, ten more times): that call is blocked - it never reaches the client, the server

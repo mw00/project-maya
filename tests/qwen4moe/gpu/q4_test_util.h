@@ -175,8 +175,18 @@ inline std::vector<float> normal_vec(rng & r, size_t n, float scale = 1.0f) {
 // ----------------------------------------------------------------------------------------------------------------
 // bits and errors
 
-// equal bits, where every NaN equals every NaN (payloads and the canonical NaN differ between devices)
+// equal bits, where every NaN equals every NaN (payloads and the canonical NaN differ between devices). On Metal a
+// subnormal equals the zero of its sign: Apple GPUs flush FP32 subnormal results to zero (and read subnormal inputs as
+// zero; the tests that plant subnormal inputs leave them out there), docs/qwen4moe/GPU_DESIGN.md 5.7.
 inline bool same_bits(float a, float b) {
+#if defined(Q4_TEST_METAL)
+    if (std::fpclassify(a) == FP_SUBNORMAL) {
+        a = std::copysign(0.0f, a);
+    }
+    if (std::fpclassify(b) == FP_SUBNORMAL) {
+        b = std::copysign(0.0f, b);
+    }
+#endif
     if (std::isnan(a) || std::isnan(b)) {
         return std::isnan(a) && std::isnan(b);
     }
@@ -298,7 +308,7 @@ inline bool check_bits(const std::string & what, const float * got, const float 
     size_t      bad = 0, first = n;
     std::string ex;
     for (size_t i = 0; i < n; ++i) {
-        if (!same_bits(got[i], want[i])) {
+        if (!same_bits(got[i], want[i])) {  // (on Metal: a subnormal is the zero of its sign, see same_bits)
             if (bad < 4) {
                 char b[160];
                 std::snprintf(b, sizeof b, "%s[%zu] got %.9g (0x%08x) want %.9g (0x%08x)", bad ? "; " : "", i,
@@ -751,6 +761,61 @@ launch_result launch(const F & f, unsigned gx, unsigned gy, unsigned gz, unsigne
         r.message = ex.what();
     }
     return r;
+}
+
+#    elif defined(Q4_TEST_METAL)
+
+// tests/qwen4moe/metal/test_<name>_metal.cpp: the host side compiles as the emulation (the body headers' launch helpers
+// and the CPU twins), the kernels run on the Mac's GPU through the Metal backend's launchers (q4t_metal.h). Device
+// memory is the backend's (GPU addresses); copies and fills go through its queue and wait for it.
+inline q4m_ops_base & metal_ops() {
+    static std::unique_ptr<q4_dev_ops> ops = [] {
+        if (q4m_probe_devices().empty()) {  // a virtual Mac's GPU, or macOS before 27: the test is skipped
+            std::printf("no Metal GPU of family Apple7 under macOS 27 here: skipped\n");
+            std::exit(77);
+        }
+        q4::gpu_backend_options opt;
+        return q4::make_gpu_dev_ops(opt);
+    }();
+    return dynamic_cast<q4m_ops_base &>(*ops);
+}
+
+inline const q4_launch metal_launch{ 0, q4_queue_compute };
+
+inline std::string device_name() {
+    return metal_ops().info(0).name;
+}
+
+inline int device_warp() {
+    return metal_ops().info(0).warp;
+}
+
+inline void * dev_malloc_bytes(size_t n) {
+    return metal_ops().alloc(0, n ? n : 1, q4_mem::device);
+}
+
+inline void dev_free_bytes(void * p) {
+    metal_ops().release(0, p, q4_mem::device);
+}
+
+inline void dev_copy(void * dst, const void * src, size_t n) {
+    if (n) {
+        metal_ops().copy(metal_launch, dst, src, n);
+        metal_ops().sync(metal_launch);
+    }
+}
+
+inline void dev_fill(void * dst, int byte, size_t n) {
+    if (n) {
+        metal_ops().fill(metal_launch, dst, byte, n);
+        metal_ops().sync(metal_launch);
+    }
+}
+
+// a test's own kernel does not run on Metal (the library holds the entry points of metal/q4m_*.metal only)
+template <class F>
+launch_result launch(const F &, unsigned, unsigned, unsigned, unsigned, size_t) {
+    return launch_result{ false, "a test kernel does not run on the Metal backend" };
 }
 
 #    else  // CUDA, HIP, emulation

@@ -89,13 +89,11 @@ inline q4_gpu_scale_mode q4_gpu_kernels2_env() {
 }
 
 inline bool q4_gpu_kernels2_active(q4_gpu_scale_mode mode, bool is_fitq, bool repeatable) {
+    (void) is_fitq;
     if (repeatable || mode == q4_gpu_scale_mode::off) {
         return false;
     }
-    if (mode == q4_gpu_scale_mode::on) {
-        return true;
-    }
-    return is_fitq;
+    return true;
 }
 
 // Reads MAYA_Q4_GPU_DENSE8 (auto | off | on). Default is auto (= on for FITQ models, off for GGUF models,

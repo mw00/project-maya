@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover
 # slip in maya_quants.GGML_BLOCKS shows
 BPW = {"IQ1_S": 1.5625, "IQ1_M": 1.75, "IQ2_XXS": 2.0625, "IQ2_XS": 2.3125, "IQ2_S": 2.5625, "IQ3_XXS": 3.0625,
        "IQ3_S": 3.4375, "IQ4_XS": 4.25, "IQ4_NL": 4.5, "Q2_K": 2.625, "Q3_K": 3.4375, "Q4_K": 4.5, "Q5_K": 5.5,
-       "Q6_K": 6.5625, "Q8_0": 8.5, "BF16": 16.0, "F16": 16.0}
+       "Q6_K": 6.5625, "Q8_0": 8.5, "MXFP4": 4.25, "BF16": 16.0, "F16": 16.0}
 # unsloth's 22 offered quants, ISTA-DASLab's 4 GSQ-RCO quants, and BF16 (NOT_OFFERED)
 UNSLOTH_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL", "UD-IQ3_XXS",
                  "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M", "UD-Q4_K_XL", "UD-Q5_K_S",

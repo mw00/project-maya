@@ -304,10 +304,11 @@ class OtherQuantsTest(unittest.TestCase):
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
         ds4 = {k for k, _ in model_pull.DS4_OTHER}
-        self.assertEqual(ds4, set(maya.DS4_QUANTS) - set(maya.DS4_MAYA) - set(maya.DS4_BY_HAND))
+        self.assertEqual(ds4, set(maya.DS4_QUANTS) - set(maya.DS4_MAYA) - set(maya.DS4_RETIRED))
+        self.assertEqual({k for k, _ in model_pull.DS4_MANUAL}, set(maya.DS4_RETIRED))
         self.assertEqual(set(model_pull.GLM_EXL3), {k for k in maya.MODELS if maya.is_exl3(k)} - set(maya.MODELS_BY_HAND))
         self.assertIn("exl3", maya.MM3_QUANTS)
-        self.assertEqual(set(model_pull.GATED), set(maya.DS4_ABL))
+        self.assertEqual(set(model_pull.GATED), set())
 
     def test_groups_names_and_notes(self):
         c = {m["id"]: m for m in self.cat()}
@@ -315,11 +316,22 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertEqual(c["deepseek-exl3"]["group"], "other")
         self.assertEqual(c["deepseek-exl3"]["name"], "DeepSeek V4.1 · EXL3 2.9 bpw")
         self.assertEqual(c["deepseek-exl3-3.5"]["by"], "LibertAIDAI")
-        self.assertEqual(c["deepseek-gguf-q8"]["name"], "DeepSeek V4.1 · UD-Q8_K_XL")
-        self.assertIn("deepseek-gguf-iq1_s", c)
-        self.assertNotIn("deepseek-gguf-q4", c)                   # (by hand only, as in the setup's list)
+        self.assertIn("deepseek-maya-s", c)
+        self.assertIn("deepseek-maya-xs", c)
+        self.assertIn("deepseek-exl3-2.25", c)
+        self.assertIn("deepseek-1214-maya-xs", c)
+        self.assertIn("deepseek-1214-maya-s", c)
+        self.assertIn("deepseek-1214-maya-m", c)
+        self.assertIn("deepseek-1214-ud-q8_k_xl", c)
+        for hidden in ("deepseek-gguf-q8", "deepseek-gguf-q4", "deepseek-gguf-iq1_s", "deepseek-gguf-iq1_m",
+                       "deepseek-gguf-iq2_xxs", "deepseek-gguf-q2_k_xl", "deepseek-gguf-iq3_xxs",
+                       "deepseek-gguf-iq3_s", "deepseek-gguf-q3_k_xl",
+                       "deepseek-abliterated-128g", "deepseek-abliterated-256g",
+                       "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
+                       "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl",
+                       "deepseek-1214-ud-iq3_xxs", "deepseek-1214-ud-iq3_s", "deepseek-1214-ud-q3_k_xl"):
+            self.assertNotIn(hidden, c)
         self.assertNotIn("glm-exl3-sc_4.10bpw", c)
-        self.assertIn("HF_TOKEN", c["deepseek-abliterated-128g"]["note"])
         self.assertEqual(c["minimax-exl3"]["name"], "MiniMax M3.1 · EXL3 3.5 bpw")
         self.assertEqual(c["glm-exl3-3.05bpw"]["name"], "GLM-5.3-Flash · EXL3 3.05 bpw")
         self.assertEqual(c["deepseek-exl3"]["note"], "")
@@ -331,12 +343,16 @@ class OtherQuantsTest(unittest.TestCase):
         old = {m["id"] for m in self.cat(ccs=(61,))}             # (Pascal only: no EXL3, no DeepSeek GGUFs)
         self.assertNotIn("deepseek-exl3", old)
         self.assertNotIn("minimax-exl3", old)
-        self.assertNotIn("deepseek-gguf-q8", old)
+        self.assertNotIn("deepseek-1214-maya-m", old)
+        self.assertNotIn("deepseek-1214-ud-q8_k_xl", old)
         self.assertIn("glm-exl3-3.05bpw", old)
         self.assertIn("deepseek-exl3", {m["id"] for m in self.cat(ccs=())})   # (no GPU readable: the setup's check says)
         amd = {m["id"]: m for m in self.cat("hip", ())}
+        self.assertIn("deepseek-1214-maya-m", amd)
         self.assertEqual(amd["deepseek-exl3"]["note"], "")
         self.assertEqual(amd["minimax-exl3"]["note"], "")
+        intel = {m["id"] for m in self.cat("intel", ())}
+        self.assertNotIn("deepseek-1214-maya-m", intel)
         self.assertEqual({m["group"] for m in self.cat("metal", ())}, {"maya"})
 
     def test_installed(self):
@@ -352,6 +368,7 @@ class OtherQuantsTest(unittest.TestCase):
             return cmd[cmd.index("--model"):cmd.index("--download-model")], cmd
         self.assertEqual(which("deepseek-exl3")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "exl3"])
         self.assertEqual(which("deepseek-exl3-3.5")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "exl3-3.5"])
+        self.assertEqual(which("deepseek-1214-ud-iq3_s")[0], ["--model", "deepseek-1214-ud-iq3_s"])
         self.assertEqual(which("deepseek-gguf-iq3_s")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "gguf-iq3_s"])
         self.assertEqual(which("deepseek-abliterated-256g")[0],
                          ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "abliterated-256g"])
@@ -366,7 +383,7 @@ class OtherQuantsTest(unittest.TestCase):
         """maya.py's own argument check takes each command's --model / --ds4-quant / --mm3-quant."""
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
-        for ident, fam, key, _ in model_pull.OTHER:
+        for ident, fam, key, _ in (*model_pull.OTHER, *model_pull.MANUAL_OTHER):
             cmd = model_pull.setup_command(ident, None)
             a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], ds4_quant=None, mm3_quant=None)
             if "--ds4-quant" in cmd:
@@ -425,8 +442,25 @@ class OtherQuantsTest(unittest.TestCase):
         slot = model_pull.Puller(self.root, lambda ident, cfg: [sys.executable, "-c", "print('ok')"])
         p = slot.start("deepseek-exl3", {"backend": "cuda"})
         p.proc.wait(10)
+        # Hidden 1017 & low-bit 1214 GGUFs stay out of /api/catalog, but /api/pull accepts exact manual ids on supported backends.
+        with mock.patch.object(model_pull, "_nvidia_ccs", return_value=[86]):
+            for ident in ("deepseek-gguf-q4", "deepseek-gguf-q8", "deepseek-gguf-iq1_m",
+                          "deepseek-abliterated-128g", "deepseek-abliterated-256g",
+                          "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
+                          "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl",
+                          "deepseek-1214-ud-iq3_xxs", "deepseek-1214-ud-iq3_s", "deepseek-1214-ud-q3_k_xl"):
+                p = slot.start(ident, {"backend": "cuda"})
+                p.proc.wait(10)
+                t0 = time.monotonic()
+                while p.active() and time.monotonic() - t0 < 5.0:
+                    time.sleep(0.02)
+                self.assertEqual(p.snapshot()["state"], "success", ident)
         with self.assertRaises(ValueError):
-            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-q4", None)
+            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-q8", {"backend": "metal"})
+        with self.assertRaises(ValueError):
+            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-1214-ud-iq1_s", {"backend": "intel"})
+        with self.assertRaises(ValueError):
+            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-nope", None)
 
     def test_inkling_2_mini_note(self):
         """Inkling-2-Mini (maya-ik2): Maya's Maya-L among Maya's, unsloth's UD-Q4_K_XL (the setup's file before

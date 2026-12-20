@@ -3,6 +3,7 @@
 // Not a public header: glm_model.cu also uses it to reset request-local routing errors.
 #pragma once
 
+#include "maya/core/glm_event_wait.hpp"
 #include "maya/core/glm_model.hpp"
 #include "maya/core/remote_experts.hpp"
 #include "maya/kernels/glm_fast.hpp"
@@ -63,14 +64,9 @@ inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 inline bool wait_event(cudaEvent_t ev, const char* what, std::string& err) {
-    // (a short spin for the wait's first microseconds, then a sleep backoff - the yield-only loop once burned a
-    // whole core per draft round while the NextN chain ran)
-    cudaError_t e = cudaErrorNotReady;
-    for (int i = 0; e == cudaErrorNotReady; ++i) {
-        e = cudaEventQuery(ev);
-        if (i < 8) std::this_thread::yield();
-        else std::this_thread::sleep_for(std::chrono::microseconds(50));
-    }
+    // (a short spin for the wait's first microseconds, then a 50 us sleep backoff on POSIX;
+    // Windows yields instead of sleeping so OS timer granularity cannot stall multi-GPU decode, #1696)
+    const cudaError_t e = poll_event_wait([ev] { return cudaEventQuery(ev); }, cudaErrorNotReady);
     return cuda_ok(e, what, err);
 }
 // MAYA_GLM_DET_TRACE=1 (debug): "DT ..." lines on stderr - hashes of the placement at every boundary and of each

@@ -32,8 +32,9 @@
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
 // Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>; through
-// tests/qwen4moe/sycl/test_backend_sycl.cpp the same checks on the SYCL backend, q4_sycl_test_backend_sg<SG>). Usage: run
-// from the repository root.
+// tests/qwen4moe/sycl/test_backend_sycl.cpp the same checks on the SYCL backend, q4_sycl_test_backend_sg<SG>; through
+// tests/qwen4moe/metal/test_backend_metal.cpp on the Metal backend, q4_metal_test_backend). Usage: run from the
+// repository root.
 
 #if defined(SYCL_LANGUAGE_VERSION)  // tests/qwen4moe/sycl/test_backend_sycl.cpp: the SYCL twins
 #    if !defined(Q4_GPU_SYCL)
@@ -60,6 +61,10 @@
 #    include "sycl/q4s_fitq.cpp"
 #    include "sycl/q4s_k2_dec.cpp"
 #    include "sycl/q4s_backend.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_backend_metal.cpp: the Metal backend, linked (q4_metal)
+#    include "metal/q4m_ctx.h"      // q4m_probe_devices
+#    include "metal/q4m_structs.h"  // the argument structs (gpu/q4a_*.h)
+#    include "q4_dev_forward.h"
 #else
 #    include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
 #    include "gpu/q4g_attn.cu"
@@ -106,6 +111,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#    include <process.h>
+#else
+#    include <unistd.h>
+#endif
 
 namespace {
 
@@ -397,8 +407,13 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
     if (tmp == nullptr || *tmp == '\0') {
         tmp = std::getenv("TMP");
     }
+#if defined(_WIN32)
+    const auto pid = ::_getpid();
+#else
+    const auto pid = ::getpid();
+#endif
     const std::string file = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/q4-kept-" +
-                             std::to_string((unsigned long) ::getpid()) + ".q4slots";
+                             std::to_string(pid) + ".q4slots";
     std::remove(file.c_str());
     q4::convo_options o;
     o.points_max = 4;
@@ -1168,7 +1183,35 @@ void test_multi_gpu(const std::string & name) {
         CHECK(compare(rh, r1_prompt, V).same, "multi 2-GPU hybrid VRAM+RAM differs from 1-GPU");
     }
 
-    std::printf("%s: multi-GPU (%d emu devices) auto/manual/boundary/pipeline/state_io/restore/window/MTP/hybrid ok\n",
+    // 2-GPU fast mode (repeatable=false) + q8/f16 KV + pipelined prompt vs 1-GPU fast mode (same chunk!)
+    if (hp.n_embd % 32 == 0 && !hp.n_ff_exp.empty() && hp.n_ff_exp[0] % 32 == 0) {
+        q4::gpu_backend_options of1 = o1;
+        of1.kv_type                 = hp.head_dim >= 32 ? "q8" : "f16";
+        of1.repeatable              = false;
+        of1.mtp                     = false;
+        auto          gf1           = q4::make_gpu_backend(*m, of1);
+        const int32_t sf1           = gf1->seq_new();
+        const std::vector<float> rf1 = append(*gf1, sf1, prompt, q4::logits_mode::last, 3);
+        const int32_t            t1  = greedy(rf1, V);
+        const std::vector<float> df1 = append(*gf1, sf1, {t1}, q4::logits_mode::last);
+
+        q4::gpu_backend_options of2 = of1;
+        of2.devices                 = {0, 1};
+        auto          gf2           = q4::make_gpu_backend(*m, of2);
+        const int32_t sf2           = gf2->seq_new();
+        const std::vector<float> rf2 = append(*gf2, sf2, prompt, q4::logits_mode::last, 3);
+        const row_cmp            cp  = compare(rf2, rf1, V);
+        CHECK(cp.same, "multi 2-GPU fast q8 KV pipelined prompt differs from 1-GPU (rel=%.2e maxr=%.2e)", cp.rel,
+              cp.maxr);
+        const int32_t t2 = greedy(rf2, V);
+        CHECK(t2 == t1, "multi 2-GPU fast q8 KV greedy token (%d) != 1-GPU (%d)", t2, t1);
+        const std::vector<float> df2 = append(*gf2, sf2, {t2}, q4::logits_mode::last);
+        const row_cmp            cd  = compare(df2, df1, V);
+        CHECK(cd.same, "multi 2-GPU fast q8 KV decode differs from 1-GPU (rel=%.2e maxr=%.2e)", cd.rel, cd.maxr);
+        std::printf("  multi: 2-GPU fast + %s KV ok\n", of1.kv_type.c_str());
+    }
+
+    std::printf("%s: multi-GPU (%d emu devices) auto/manual/boundary/pipeline/state_io/restore/window/MTP/hybrid/fast-q8 ok\n",
                 name.c_str(), n_emu);
 }
 #endif
@@ -1283,7 +1326,7 @@ void test_verify_window_norm() {
     opt.devices = {0};
     auto        ops_fast  = q4::make_gpu_dev_ops(opt);
     auto        ops_canon = q4::make_gpu_dev_ops(opt);
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
     CHECK(q4g_fitq_imma_launch_count() == 0ull, "GGUF backend start must launch zero FITQ IMMA kernels");
     CHECK(ops_fast->info(0).caps.fitq_imma_state == 0, "GGUF backend start must leave fitq_imma_state == 0");
     CHECK(q4g_i8g128_imma_launch_count() == 0ull, "GGUF backend start must launch zero T_I8G128 IMMA kernels");
@@ -1388,7 +1431,7 @@ void test_verify_window_norm() {
               "verify_window_norm E=%d T=%d hc=%d g=%d w=%d: single launch differs from per-token split", s.E, s.T,
               s.hc, s.w_groups, (int) s.has_w);
 
-#if !defined(Q4_GPU_HIP) && !defined(SYCL_LANGUAGE_VERSION)
+#if !defined(Q4_GPU_HIP) && !defined(SYCL_LANGUAGE_VERSION) && !defined(Q4_TEST_METAL)
         // 3. Non-window multi-row norm (rows > 8, !scale_enabled) stays bit-identical to canonical (--repeatable),
         //    while single-launch verify-window norm genuinely runs the fast norm (differs from canonical at E=2048).
         if (!scale_on && rows > 8) {
@@ -1444,7 +1487,7 @@ void test_verify_window_norm() {
 // Verify T=1 vs window (T=4) bit-for-bit parity in q4g_dec_mm, q4g_shexp_gu_swiglu, and q4g_gemv_exact across
 // every lane-group count the scaled planners can return (scale_cu in {0, 36, 80, 82, 96, 108, 128, 170}).
 void test_dec_mm_and_gemvx_t1_vs_window() {
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
     q4::gpu_backend_options opt{};
     opt.devices = {0};
     auto   ops  = q4::make_gpu_dev_ops(opt);
@@ -1661,7 +1704,7 @@ void test_dec_mm_and_gemvx_t1_vs_window() {
 // Verify T=1 vs verify-window (T=4) bit-for-bit parity on a long KV range (2,600 positions, > 64 chunks so slots
 // fold multiple chunks) for q4g_attn_fast (fast_slots=64 and 128) and canonical q4g_attn with Q8_0 KV.
 void test_long_kv_window_parity() {
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
     q4::gpu_backend_options opt{};
     opt.devices = {0};
     auto   ops  = q4::make_gpu_dev_ops(opt);
@@ -1861,19 +1904,24 @@ void test_long_kv_window_parity() {
 #endif
 }
 
-// Verify MAYA_Q4_GPU_KERNELS2 policy (auto = on for FITQ, off for GGUF; off disables; --repeatable disables),
-// prove GGUF models launch zero kernels2 kernels in auto mode, and verify dec_bf16_v2 + hc_up_mix_bf16_v2 against
-// canonical kernels with 0-bit parity across T=1 vs T=4 and n_cu=36 vs 170.
+// Verify MAYA_Q4_GPU_KERNELS2 policy (auto = on for FITQ and GGUF; off disables; --repeatable disables),
+// prove GGUF models launch kernels2 kernels in auto mode (and zero with off / --repeatable) while keeping
+// IMMA and 8-bit layers at zero, and verify dec_bf16_v2 + hc_up_mix_bf16_v2 against canonical kernels with
+// 0-bit parity across T=1 vs T=4 and n_cu=36 vs 170.
 void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
-#if !defined(Q4_GPU_SYCL)
-    CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/false),
-          "kernels2 auto must be off for GGUF");
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
+    CHECK(q4_gpu_kernels2_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/false),
+          "kernels2 auto must be on for GGUF");
     CHECK(q4_gpu_kernels2_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/true, /*repeatable=*/false),
           "kernels2 auto must be on for FITQ");
+    CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::off, /*is_fitq=*/false, /*repeatable=*/false),
+          "kernels2 off must disable GGUF");
     CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::off, /*is_fitq=*/true, /*repeatable=*/false),
           "kernels2 off must disable FITQ");
     CHECK(q4_gpu_kernels2_active(q4_gpu_scale_mode::on, /*is_fitq=*/false, /*repeatable=*/false),
           "kernels2 on must enable GGUF");
+    CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/true),
+          "kernels2 auto must stay off under --repeatable for GGUF");
     CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::on, /*is_fitq=*/true, /*repeatable=*/true),
           "kernels2 must stay off under --repeatable");
     CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/false),
@@ -1882,7 +1930,8 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
           "8-bit layers must stay off under --repeatable");
 
     // 1. Run a real GGUF model in auto mode (fast path ON): verify its plan holds no 8-bit tensor, run a prompt > 8
-    //    tokens + decode step, assert zero kernels2 / IMMA / 8-bit launches, and verify KERNELS2=on moves the counter.
+    //    tokens + decode step, assert kernels2 runs in auto (matching on) while IMMA / 8-bit stay at zero, and verify
+    //    KERNELS2=off and --repeatable launch zero kernels2 kernels.
     if (!gguf_name.empty()) {
         std::string path = "bench/qwen4moe/" + gguf_name + ".gguf";
         {
@@ -1934,7 +1983,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
                 CHECK(n_d8 == 0u, "GGUF plan in auto mode must hold zero 8-bit tensors (got %zu)", n_d8);
             }
 
-            auto run = [&](const char * k2) -> uint64_t {
+            auto run = [&](const char * k2, bool repeatable = false) -> uint64_t {
                 set_env("MAYA_Q4_GPU_KERNELS2", k2);
                 q4::gpu_backend_options go;
                 go.devices    = {0};
@@ -1942,7 +1991,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
                 go.n_seq_max  = 2;
                 go.n_ubatch   = 32;
                 go.kv_type    = "f32";
-                go.repeatable = false;
+                go.repeatable = repeatable;
                 go.mtp        = false;
                 const uint64_t k2_before = q4g_kernels2_launch_count();
                 auto           g         = q4::make_gpu_backend(*m, go);
@@ -1955,7 +2004,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             const uint64_t fitq_imma_before = q4g_fitq_imma_launch_count();
             const uint64_t i8_imma_before   = q4g_i8g128_imma_launch_count();
             const uint64_t k2_auto          = run(nullptr);
-            CHECK(k2_auto == 0u, "GGUF model in auto mode must launch zero kernels2 kernels (got %llu)",
+            CHECK(k2_auto > 0u, "GGUF model in auto mode must launch kernels2 kernels (got %llu)",
                   (unsigned long long) k2_auto);
             CHECK(q4g_fitq_imma_launch_count() == fitq_imma_before,
                   "GGUF model in auto mode must launch zero FITQ IMMA kernels");
@@ -1964,15 +2013,23 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             CHECK(q4g_dense8_launch_count() == d8_before,
                   "GGUF model in auto mode must launch zero 8-bit decode/prompt kernels (got %llu)",
                   (unsigned long long) (q4g_dense8_launch_count() - d8_before));
+            const uint64_t k2_off = run("off");
+            CHECK(k2_off == 0u, "GGUF model with MAYA_Q4_GPU_KERNELS2=off must launch zero kernels2 kernels (got %llu)",
+                  (unsigned long long) k2_off);
+            const uint64_t k2_rep = run(nullptr, true);
+            CHECK(k2_rep == 0u, "GGUF model under --repeatable must launch zero kernels2 kernels (got %llu)",
+                  (unsigned long long) k2_rep);
             const uint64_t k2_on = run("on");
-            CHECK(k2_on > 0u, "GGUF model with MAYA_Q4_GPU_KERNELS2=on must launch kernels2 kernels");
+            CHECK(k2_on == k2_auto,
+                  "GGUF model with MAYA_Q4_GPU_KERNELS2=on must match auto kernels2 launches (on=%llu, auto=%llu)",
+                  (unsigned long long) k2_on, (unsigned long long) k2_auto);
             CHECK(q4g_dense8_launch_count() == d8_before, "MAYA_Q4_GPU_KERNELS2=on must not make an 8-bit layer");
             set_env("MAYA_Q4_GPU_FAST", fast0.first ? fast0.second.c_str() : nullptr);
             set_env("MAYA_Q4_GPU_KERNELS2", k2_0.first ? k2_0.second.c_str() : nullptr);
             set_env("MAYA_Q4_GPU_DENSE8", d8_0.first ? d8_0.second.c_str() : nullptr);
-            std::printf("  kernels2 gguf zero-launch: ok (%s: plan 8-bit 0; prompt 12 + decode 1; auto: k2 0, IMMA 0, "
-                        "8-bit 0; on: k2 %llu)\n",
-                        gguf_name.c_str(), (unsigned long long) k2_on);
+            std::printf("  kernels2 gguf auto/off: ok (%s: plan 8-bit 0; prompt 12 + decode 1; auto: k2 %llu, IMMA 0, "
+                        "8-bit 0; off: k2 0; rep: k2 0; on: k2 %llu)\n",
+                        gguf_name.c_str(), (unsigned long long) k2_auto, (unsigned long long) k2_on);
         }
     }
 
@@ -2575,7 +2632,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         ops->release(0, dm2, q4_mem::device);
     }
     std::printf("  kernels2_gguf_zero_and_parity: ok\n");
-#else
+#elif defined(Q4_GPU_SYCL)
     auto set_k2_env = [](const char * v) {
 #    if defined(_WIN32)
         _putenv_s("MAYA_Q4_GPU_KERNELS2", v != nullptr ? v : "");
@@ -2592,13 +2649,15 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
     const std::string saved_k2   = had_k2 ? std::string(saved_k2_p) : std::string();
 
     set_k2_env("auto");
-    CHECK(!q4_gpu_kernels2_active(q4_gpu_kernels2_env(), false, false), "kernels2 auto must be OFF for GGUF");
+    CHECK(q4_gpu_kernels2_active(q4_gpu_kernels2_env(), false, false), "kernels2 auto must be ON for GGUF");
     CHECK(q4_gpu_kernels2_active(q4_gpu_kernels2_env(), true, false), "kernels2 auto must be ON for FITQ");
+    CHECK(!q4_gpu_kernels2_active(q4_gpu_kernels2_env(), false, true), "kernels2 auto must be OFF under repeatable for GGUF");
     CHECK(!q4_gpu_kernels2_active(q4_gpu_kernels2_env(), true, true), "kernels2 auto must be OFF under repeatable");
     set_k2_env("on");
     CHECK(q4_gpu_kernels2_active(q4_gpu_kernels2_env(), false, false), "kernels2 on must be ON for GGUF");
     CHECK(!q4_gpu_kernels2_active(q4_gpu_kernels2_env(), false, true), "kernels2 on must be OFF under repeatable");
     set_k2_env("off");
+    CHECK(!q4_gpu_kernels2_active(q4_gpu_kernels2_env(), false, false), "kernels2 off must be OFF for GGUF");
     CHECK(!q4_gpu_kernels2_active(q4_gpu_kernels2_env(), true, false), "kernels2 off must be OFF for FITQ");
 
     // DENSE8 policy: auto = ON for FITQ, OFF for GGUF, never under --repeatable.
@@ -2710,8 +2769,8 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         }
     }
 
-    // Run a real GGUF model through SYCL in auto mode (repeatable=false) and assert 0 kernels2 launches.
-    set_k2_env("auto");
+    // Run a real GGUF model through SYCL in auto, off, repeatable and on modes:
+    // auto must match on (>0 launches), while off and repeatable must launch 0 kernels2 kernels.
     if (!gguf_name.empty()) {
         std::string gpath = gguf_name;
         {
@@ -2723,34 +2782,52 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         std::ifstream fg(gpath, std::ios::binary);
         if (!fg.good()) {
             ++g_skip;
-            std::printf("  sycl kernels2 gguf-auto isolation: skipped: bench/qwen4moe/%s.gguf not found\n",
+            std::printf("  sycl kernels2 gguf auto/off: skipped: bench/qwen4moe/%s.gguf not found\n",
                         gguf_name.c_str());
         } else {
-            auto m = q4::model::load(gpath);
-            q4::gpu_backend_options go;
-            go.devices    = {0};
-            go.n_ctx      = 256;
-            go.n_seq_max  = 2;
-            go.n_ubatch   = 64;
-            go.kv_type    = "f32";
-            go.repeatable = false;
-            go.mtp        = false;
-            auto           ops = q4::make_gpu_dev_ops(go);
-            q4_dev_fb *    fb  = dynamic_cast<q4_dev_fb *>(ops.get());
-            auto           gpu = q4::make_dev_backend(*m, go, std::move(ops));
-            const int64_t  V   = m->hp().n_vocab;
-            const int32_t  s   = gpu->seq_new();
-            const auto     p   = tokens(10, (uint32_t) V, 7);
-            (void) append(*gpu, s, p, q4::logits_mode::last);
-            (void) append(*gpu, s, {p[0]}, q4::logits_mode::last);
-            const uint64_t launches = fb != nullptr ? fb->kernels2_launches() : 0u;
-            CHECK(fb != nullptr && launches == 0u,
-                  "SYCL GGUF in MAYA_Q4_GPU_KERNELS2=auto launched %llu kernels2 kernels (expected 0)",
-                  (unsigned long long) launches);
-            std::printf("  sycl kernels2 gguf-auto isolation: ok (launches=%llu)\n", (unsigned long long) launches);
+            auto m      = q4::model::load(gpath);
+            auto run_sy = [&](const char * mode, bool repeatable) -> uint64_t {
+                set_k2_env(mode);
+                q4::gpu_backend_options go;
+                go.devices    = {0};
+                go.n_ctx      = 256;
+                go.n_seq_max  = 2;
+                go.n_ubatch   = 64;
+                go.kv_type    = "f32";
+                go.repeatable = repeatable;
+                go.mtp        = false;
+                auto          ops = q4::make_gpu_dev_ops(go);
+                q4_dev_fb *   fb  = dynamic_cast<q4_dev_fb *>(ops.get());
+                CHECK(fb != nullptr, "SYCL kernels2 gguf check: q4_dev_fb missing");
+                auto          gpu = q4::make_dev_backend(*m, go, std::move(ops));
+                const int64_t V   = m->hp().n_vocab;
+                const int32_t s   = gpu->seq_new();
+                const auto    p   = tokens(10, (uint32_t) V, 7);
+                (void) append(*gpu, s, p, q4::logits_mode::last);
+                (void) append(*gpu, s, {p[0]}, q4::logits_mode::last);
+                return fb != nullptr ? fb->kernels2_launches() : 0u;
+            };
+            const uint64_t l_auto = run_sy("auto", false);
+            const uint64_t l_on   = run_sy("on", false);
+            const uint64_t l_off  = run_sy("off", false);
+            const uint64_t l_rep  = run_sy("auto", true);
+            CHECK(l_auto > 0u, "SYCL GGUF in MAYA_Q4_GPU_KERNELS2=auto must launch kernels2 kernels (got %llu)",
+                  (unsigned long long) l_auto);
+            CHECK(l_auto == l_on,
+                  "SYCL GGUF auto kernels2 launches (%llu) must match on (%llu)",
+                  (unsigned long long) l_auto, (unsigned long long) l_on);
+            CHECK(l_off == 0u, "SYCL GGUF in MAYA_Q4_GPU_KERNELS2=off launched %llu kernels2 kernels (expected 0)",
+                  (unsigned long long) l_off);
+            CHECK(l_rep == 0u, "SYCL GGUF under --repeatable launched %llu kernels2 kernels (expected 0)",
+                  (unsigned long long) l_rep);
+            std::printf("  sycl kernels2 gguf auto/off: ok (auto=%llu, on=%llu, off=%llu, rep=%llu)\n",
+                        (unsigned long long) l_auto, (unsigned long long) l_on, (unsigned long long) l_off,
+                        (unsigned long long) l_rep);
         }
     }
     set_k2_env(had_k2 ? saved_k2.c_str() : nullptr);
+#else  // Metal: no kernels2 or dense8 bodies (the canonical paths only)
+    (void) gguf_name;
 #endif
 }
 
@@ -2763,7 +2840,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
 //      (<64,128,256> vs <32,64,128>) -> 0-bit identical outputs.
 //   6. End-to-end q4g_ops::reserve_fitq() + mm / mm_multi / hc_up_mix dispatch -> 0-bit identical to portable decode path.
 void test_i8g128_imma() {
-#if !defined(Q4_GPU_SYCL) && Q4K_I8G128_IMMA_HOST_ENABLED
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL) && Q4K_I8G128_IMMA_HOST_ENABLED
     q4g_i8g128_imma_test_reset();
 
     // 1. Self-check & declarative coverage manifest guard.
@@ -3387,6 +3464,12 @@ void test_sm75_tc() {
 
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(Q4_TEST_METAL)
+    if (q4m_probe_devices().empty()) {
+        std::printf("test_backend: no Metal GPU of family Apple7 under macOS 27 here: skipped\n");
+        return 77;
+    }
+#endif
     // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
     bool                     multi_only      = false;
     bool                     separate_mtp    = false;

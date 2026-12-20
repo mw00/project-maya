@@ -48,6 +48,13 @@ template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_i8g
     q4k_hc_up_mix_i8g128<NT, TC>(q4_item(), lds, a);
 }
 
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_i8g128_mr2_entry(const q4a_hc_mix a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_up_mix_i8g128_mr2<NT, TC>(q4_item(), lds, a);
+}
+#endif
+
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_norm_fast_v2_entry(const q4a_norm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_norm_fast_v2<NT>(q4_item(), lds, a);
@@ -55,10 +62,29 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_norm_fast_v2_entry(co
 
 template <int NT>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_norm_v2_entry(const q4a_hc_combine c, const q4a_norm n,
-                                                                  uint16_t * x16, int32_t ldk) {
+                                                                  uint16_t * x16, int32_t ldk, bool skip_xn,
+                                                                  int32_t res_in_fmt, int32_t res_out_fmt,
+                                                                  bool blk_bf16) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_hc_combine_norm_v2<NT>(q4_item(), lds, c, n, x16, ldk);
+    q4k_hc_combine_norm_v2<NT>(q4_item(), lds, c, n, x16, ldk, skip_xn, res_in_fmt, res_out_fmt, blk_bf16);
 }
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moe_comb_hc_norm_v2_entry(const q4a_fb comb, const q4a_hc_combine c,
+                                                                   const q4a_norm n, uint16_t * x16, int32_t ldk,
+                                                                   bool skip_xn, int32_t res_in_fmt,
+                                                                   int32_t res_out_fmt) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moe_comb_hc_norm_v2<NT>(q4_item(), lds, comb, c, n, x16, ldk, skip_xn, res_in_fmt, res_out_fmt);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT)
+    q4k_res16_to_f32_entry(float * res, int32_t ldr, int32_t T, int32_t E, int32_t hc, int32_t in_fmt) {
+    q4k_res16_to_f32<NT>(q4_item(), res, ldr, T, E, hc, in_fmt);
+}
+#endif
 
 #if defined(Q4_GPU_CUDA)
 template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_q4k_hw16_entry(const q4a_hc_mix a) {
@@ -242,6 +268,32 @@ void q4g_hc_up_mix_i8g128(q4g_stream_t s, const q4a_hc_mix & a, int n_cu) {
     const int    epb  = nt / 32;
     const int    gx   = (a.n_embd + epb - 1) / epb;
     const size_t lds  = (size_t) tc * (size_t) q4_i8g128_row_bytes(a.w_up.n_in);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (a.w_up.n_in == 256 && nt == 256 && n_cu > 0 && (gx / 2) >= n_cu) {
+        const int gx256  = (a.n_embd + 15) / 16;
+        const int nt2    = (gx256 < 2 * n_cu) ? 128 : 256;
+        const int gx2    = (nt2 == 128) ? ((a.n_embd + 7) / 8) : gx256;
+        void (*k2)(const q4a_hc_mix) = nullptr;
+        if (nt2 == 128) {
+            switch (tc) {
+                case 1: k2 = &q4k_hc_up_mix_i8g128_mr2_entry<128, 1>; break;
+                case 2: k2 = &q4k_hc_up_mix_i8g128_mr2_entry<128, 2>; break;
+                case 4: k2 = &q4k_hc_up_mix_i8g128_mr2_entry<128, 4>; break;
+                default: k2 = &q4k_hc_up_mix_i8g128_mr2_entry<128, 8>; break;
+            }
+        } else {
+            switch (tc) {
+                case 1: k2 = &q4k_hc_up_mix_i8g128_mr2_entry<256, 1>; break;
+                case 2: k2 = &q4k_hc_up_mix_i8g128_mr2_entry<256, 2>; break;
+                case 4: k2 = &q4k_hc_up_mix_i8g128_mr2_entry<256, 4>; break;
+                default: k2 = &q4k_hc_up_mix_i8g128_mr2_entry<256, 8>; break;
+            }
+        }
+        Q4_LAUNCH(k2, dim3((unsigned) gx2, 1u, 1u), dim3((unsigned) nt2), lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+#endif
     void (*k)(const q4a_hc_mix) = nullptr;
 #define Q4_HC_I8_PICK(TC)                                                                          \
     k = (nt == 128) ? &q4k_hc_up_mix_i8g128_entry<128, TC> : &q4k_hc_up_mix_i8g128_entry<256, TC>;
@@ -367,14 +419,44 @@ void q4g_norm_fast_v2(q4g_stream_t s, const q4a_norm & a) {
 }
 
 void q4g_hc_combine_norm_v2(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n,
-                            uint16_t * x16, int32_t ldk) {
+                            uint16_t * x16, int32_t ldk, bool skip_xn, int32_t res_in_fmt, int32_t res_out_fmt,
+                            bool blk_bf16) {
     q4a_check_hc_combine(c);
     q4a_check_norm(n);
-    auto *         k  = &q4k_hc_combine_norm_v2_entry<q4k_hcfast_nt>;
-    const unsigned gx = (c.hc == 4 && c.T > 8) ? (unsigned) c.T : (unsigned) n.rows;
-    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, c, n, x16, ldk);
+    auto * k = &q4k_hc_combine_norm_v2_entry<q4k_hcfast_nt>;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    const bool     one_tok = (c.hc == 4 && c.T > 8 && x16 != nullptr && ldk > 0);
+    const unsigned gx      = one_tok ? (unsigned) c.T : (unsigned) n.rows;
+    const size_t   lds     = (one_tok ? 64u : 16u) * sizeof(float);
+#else
+    const unsigned gx      = (c.hc == 4 && c.T > 8) ? (unsigned) c.T : (unsigned) n.rows;
+    const size_t   lds     = 16u * sizeof(float);
+#endif
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), lds, s, c, n, x16, ldk, skip_xn, res_in_fmt,
+              res_out_fmt, blk_bf16);
     Q4G_CHECK(Q4G(GetLastError)());
 }
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+void q4g_moe_comb_hc_norm_v2(q4g_stream_t s, const q4a_fb & comb, const q4a_hc_combine & c, const q4a_norm & n,
+                             uint16_t * x16, int32_t ldk, bool skip_xn, int32_t res_in_fmt, int32_t res_out_fmt) {
+    q4a_check_hc_combine(c);
+    q4a_check_norm(n);
+    auto * k = &q4k_moe_comb_hc_norm_v2_entry<q4k_hcfast_nt>;
+    Q4_LAUNCH(k, dim3((unsigned) c.T, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 64u * sizeof(float), s, comb, c, n, x16,
+              ldk, skip_xn, res_in_fmt, res_out_fmt);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_res16_to_f32(q4g_stream_t s, float * res, int32_t ldr, int32_t T, int32_t E, int32_t hc, int32_t in_fmt) {
+    if (res == nullptr || T <= 0 || E <= 0 || hc <= 0 || in_fmt <= 0) {
+        return;
+    }
+    auto * k = &q4k_res16_to_f32_entry<q4k_hcfast_nt>;
+    Q4_LAUNCH(k, dim3((unsigned) T, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 0, s, res, ldr, T, E, hc, in_fmt);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+#endif
 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 void q4g_hc_combine_norm_bf16_only(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n, uint16_t * x16,
@@ -395,6 +477,21 @@ void q4g_bf16_to_f32_rows(q4g_stream_t s, const uint16_t * src, int32_t lds16, f
     Q4G_CHECK(Q4G(GetLastError)());
 }
 #endif
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_bf16_row1_pf_entry(const q4a_mm a) {
+    q4k_bf16_row1_pf<NT>(q4_item(), a);
+}
+
+void q4g_bf16_row1_pf(q4g_stream_t s, const q4a_mm & a) {
+    if (a.T <= 0 || a.w.n_out != 1 || a.w.n_in <= 0 || (a.w.n_in & 3) != 0 || a.w.type != q4::T_BF16 ||
+        a.w.data == nullptr || a.x == nullptr || a.y == nullptr) {
+        throw q4::error("q4g_bf16_row1_pf: invalid arguments");
+    }
+    const unsigned gx = (unsigned) ((a.T + 15) / 16);
+    auto *         k  = &q4k_bf16_row1_pf_entry<q4k_hcfast_nt>;
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 0u, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
 
 void q4g_hcfast_check() {
 #if defined(Q4_GPU_CUDA)
@@ -431,6 +528,11 @@ void q4g_hcfast_check() {
     q4g_check_kernel(&q4k_hc_up_mix_i8g128_entry<256, 8>, 256, "q4k_hc_up_mix_i8g128<256, 8>");
     q4g_check_kernel(&q4k_norm_fast_v2_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_norm_fast_v2<256>");
     q4g_check_kernel(&q4k_hc_combine_norm_v2_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_hc_combine_norm_v2<256>");
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    q4g_check_kernel(&q4k_moe_comb_hc_norm_v2_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_moe_comb_hc_norm_v2<256>");
+    q4g_check_kernel(&q4k_res16_to_f32_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_res16_to_f32<256>");
+#endif
+    q4g_check_kernel(&q4k_bf16_row1_pf_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_bf16_row1_pf<256>");
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_hc_norm_down_inj_i8g128_entry<1>, 256, "q4k_hc_norm_down_inj_i8g128<1>");
     q4g_check_kernel(&q4k_hc_norm_down_inj_i8g128_entry<2>, 256, "q4k_hc_norm_down_inj_i8g128<2>");

@@ -75,6 +75,38 @@ class AblateStep(unittest.TestCase):
                                      base + "DeepSeek-V4.1-Flash-refusal-direction.gguf"])
         self.assertIn("ablate", json.loads(self.cfg.read_text()))
 
+    def test_1214_asks_the_hub_for_bin_and_saves_gguf(self):
+        """DeepSeek-V4.1-Flash-1214's direction is stored on the Hub as .bin (the model box keeps describing the model);
+        it is asked under that name and saved as .gguf; 1017's, GLM's and Qwen4's names are unchanged; absent: silent."""
+        good = AF.write_direction(self.d / "good1214.gguf", np.ones(16), "DeepSeek-V4.1-Flash-1214", "Maya-XS", 30)
+        with self.curl(good), patch.object(maya.shutil, "which", return_value="curl"), patch.object(maya, "ok"), \
+                patch.object(maya, "ablate_pin", return_value=None):
+            maya.ablate_step(self.cfg, "deepseek-1214", self.models)
+        f = self.models / "refusal-directions" / "DeepSeek-V4.1-Flash-1214-refusal-direction.gguf"
+        self.assertTrue(f.is_file())
+        self.assertEqual(self.urls, ["https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/resolve/main/"
+                                     "refusal-directions/DeepSeek-V4.1-Flash-1214-refusal-direction.bin"])
+        self.assertEqual(json.loads(self.cfg.read_text())["ablate"]["file"], str(f))
+        for key, url in (("deepseek", "DeepSeek-V4.1-Flash-1017-Maya-GGUF/resolve/main/refusal-directions/"
+                                      "DeepSeek-V4.1-Flash-refusal-direction.gguf"),
+                         ("glm", "GLM-5.3-Flash-Maya-GGUF/resolve/main/refusal-directions/"
+                                 "GLM-5.3-Flash-refusal-direction.gguf")):
+            self.urls.clear()
+            with self.curl(None, 22), patch.object(maya.shutil, "which", return_value="curl"), patch.object(maya, "ok"):
+                self.assertIsNone(maya.fetch_ablate_direction(key, self.d / ("m-" + key)))
+            self.assertEqual(self.urls[0], "https://huggingface.co/peasantsmith/" + url)
+        self.assertNotIn("qwen4moe", maya.ABLATE_HUB_NAMES)
+        # absent on the Hub: no file, no config entry, nothing said
+        self.urls.clear()
+        cfg = self.d / "maya-1214.json"
+        cfg.write_text(json.dumps({"installer": {"family": "deepseek"}, "args": ["--pack", "/p"]}))
+        with self.curl(None, 22), patch.object(maya.shutil, "which", return_value="curl"), \
+                patch.object(maya, "ok"), patch.object(maya, "warn") as w, patch.object(maya, "ablate_pin", return_value=None):
+            maya.ablate_step(cfg, "deepseek-1214", self.d / "m-absent")
+        self.assertNotIn("ablate", json.loads(cfg.read_text()))
+        self.assertFalse(w.called)
+        self.assertTrue(all(u.endswith(".bin") for u in self.urls), self.urls)
+
     def test_a_repo_without_one_changes_nothing(self):
         cfg = self.step(None, 22)
         self.assertNotIn("ablate", cfg)
@@ -106,7 +138,10 @@ class AblateStep(unittest.TestCase):
         self.assertEqual(json.loads(self.cfg.read_text())["ablate"], {"file": str(self.good)})
 
     def test_every_model_has_its_own_repo_and_name(self):
-        self.assertEqual(set(maya.ABLATE_DIRECTIONS), {"glm", "glm-dsa", "deepseek", "minimax", "ik2", "qwen4moe"})
+        self.assertEqual(set(maya.ABLATE_DIRECTIONS), {"glm", "glm-dsa", "deepseek", "deepseek-1214", "minimax", "ik2",
+                                                     "qwen4moe", "nemochonk"})
+        self.assertEqual(maya.ABLATE_DIRECTIONS["deepseek-1214"],   # (1214: its own direction file, its own repo)
+                         ("DeepSeek-V4.1-Flash-1214", "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"))
         for model, repo in maya.ABLATE_DIRECTIONS.values():
             self.assertTrue(repo.startswith("peasantsmith/") and repo.endswith("-Maya-GGUF"), repo)
             self.assertTrue(repo.split("/")[1].startswith(model), (model, repo))
