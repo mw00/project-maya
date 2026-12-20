@@ -624,6 +624,7 @@ class Settings(unittest.TestCase):
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
                                               "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
+                                          "kv": ["auto", "q8", "nvfp4", "rq4"],
                                           "ablate": {"available": False, "why": "not available for this model"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
         before = list(cfg["args"])
@@ -653,14 +654,18 @@ class Settings(unittest.TestCase):
         self.assertEqual([x for x in q8["args"] if x not in ("--kv", "q8")], before)
         self.assertEqual(M.apply(M.apply(q8, {"draft": "none"}), {})["args"], q8["args"])   # (drafting: rows kept)
         self.assertEqual(M.apply(q8, {"kv": "auto"})["args"], before)
+        for fmt in ("nvfp4", "rq4"):
+            c = M.apply(cfg, {"kv": fmt})
+            self.assertEqual((M.flag(c["args"], "--kv"), M.settings_of(c)["kv"]), (fmt, fmt))
+            self.assertEqual(M.apply(c, {"kv": "auto"})["args"], before)
         f16 = {**cfg, "args": before + ["--kv", "f16"]}
         self.assertEqual(M.flag(M.apply(f16, M.settings_of(f16))["args"], "--kv"), "f16")
         for bad in ("f16", "int8"):
-            with self.assertRaisesRegex(ValueError, "KV cache: auto or 8-bit"):
+            with self.assertRaisesRegex(ValueError, "KV cache: auto, 8-bit, NVFP4 or RQ4"):
                 M.apply(cfg, {"kv": bad})
         # what the engine does not have yet: a plain no, nothing written
         for key, value, why in (("parallel", 2, "one request at a time"), ("draft", "mtp", "this pack has no MTP block"),
-                                ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
+                                ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "NVFP4 or RQ4"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),
                                 ("ablate", True, "Refusal ablation: not available for this model")):
@@ -1038,6 +1043,15 @@ class Settings(unittest.TestCase):
                                                     r"for them - the largest that fits is 8192"):
                 M.apply(f16, {"context": 16384})
             self.assertEqual((M.hy4_room(small)["contexts_q8"], M.hy4_room(f16)["contexts_q8"]), ([16384], []))
+            nv4 = dict(small, args=small["args"] + ["--kv", "nvfp4"])
+            self.assertEqual(M.hy4_room(nv4)["contexts"], [4096, 8192, 16384, 32768])
+            self.assertEqual(M.hy4_room(nv4)["contexts_q8"], [])
+            self.assertEqual(M.flag(M.apply(nv4, {"context": 32768})["args"], "--kv"), "nvfp4")
+            with self.assertRaisesRegex(ValueError, "largest that fits is 16384"):
+                M.apply(nv4, {"kv": "q8", "context": 32768})
+            nv4_32 = dict(nv4, args=[("32768" if a == "8192" else a) for a in nv4["args"]])
+            with self.assertRaisesRegex(ValueError, "largest that fits is 16384"):
+                M.apply(nv4_32, {"kv": "q8"})          # (same context, only the KV format grows)
             self.assertEqual(M.flag(M.apply(small, {"context": 8192})["args"], "--max-context"), "8192")
             self.assertEqual(M.flag(M.apply(small, {"context": 4096})["args"], "--max-context"), "4096")
             self.assertEqual(M.apply(small, M.settings_of(small)), small)
@@ -1224,6 +1238,72 @@ console.log(JSON.stringify(r));"""
         self.assertEqual(json.loads(out.stdout), {"auto": False, "two": False, "empty": False, "zero": False,
                                                   "word": True, "ctxAuto": True, "other": True,
                                                   "dec": False, "decBad": True})
+
+
+@unittest.skipUnless(__import__("shutil").which("node"), "Node.js is not installed")
+class Hy4PageFields(unittest.TestCase):
+    """The Models page offers Hy4's 4-bit KV rows and counts their 400-byte rows in the Context size line."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        import subprocess
+        script = r"""
+import fs from "node:fs";
+import path from "node:path";
+import {pathToFileURL} from "node:url";
+const noop = () => {};
+const el = new Proxy({}, {get: (t, k) => (k in t ? t[k] : k === "dataset" || k === "style" ? (t[k] = {})
+  : k === "classList" ? (t[k] = {add: noop, remove: noop, toggle: noop}) : noop)});
+globalThis.matchMedia = () => ({matches: false, addEventListener: noop, addListener: noop});
+globalThis.localStorage = {getItem: () => null, setItem: noop, removeItem: noop};
+globalThis.sessionStorage = globalThis.localStorage;
+globalThis.document = {documentElement: el, body: el, head: el, addEventListener: noop, querySelector: () => null,
+                       createElement: () => el};
+globalThis.window = globalThis; globalThis.addEventListener = noop;
+globalThis.location = {href: "http://x/", hash: "", search: "", pathname: "/"};
+const web = process.argv[2];
+fs.appendFileSync(path.join(web, "models.js"), "\nexport {fieldsOf};\n");
+const M = await import(pathToFileURL(path.join(web, "models.js")).href);
+const ser = (v) => v == null || typeof v === "boolean" ? null : Array.isArray(v) ? v.map(ser)
+  : typeof v === "function" ? "fn" : typeof v !== "object" ? v
+  : "type" in v && "props" in v ? {t: typeof v.type === "function" ? v.type.name : v.type,
+                                   p: Object.fromEntries(Object.entries(v.props || {}).map(([k, x]) => [k, ser(x)]))}
+  : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, ser(x)]));
+const s = {context: 131072, gpus: [0], env: {}, images: false, draft: "none", tp: "auto", reserve_gb: null,
+           prefill_chunk: null, cpu_threads: null, kv: "nvfp4"};
+const base = {file: "maya-hy4.json", running: false, backend: "cuda", family: "hy4", model: "Hy4-flash",
+              quant: "Maya-XS", settings: s, choices: {draft: ["none"], images: false,
+              kv: ["auto", "f16", "q8", "nvfp4", "rq4"]}, context_range: {min: 4096, max: 262144, tested: 262144}};
+M.MS.data = {gpus: [{index: 0, name: "GPU", vram_gb: 32}]};
+const out = {};
+for (const kv of ["q8", "nvfp4", "rq4"]) out[kv] = ser(M.fieldsOf(base, {...s, kv}));
+console.log(JSON.stringify(out));
+"""
+        with tempfile.TemporaryDirectory() as t:
+            web = Path(t) / "web"
+            shutil.copytree(ROOT / "serve" / "web", web)
+            (Path(t) / "t.mjs").write_text(script, encoding="utf-8")
+            r = subprocess.run(["node", str(Path(t) / "t.mjs"), str(web)], capture_output=True, encoding="utf-8",
+                               timeout=120)
+        if r.returncode != 0:
+            raise AssertionError(r.stderr[-2000:])
+        cls.got = json.loads(r.stdout.strip().splitlines()[-1])
+
+    @staticmethod
+    def rows_of(fields):
+        return {r["p"]["label"]: r["p"] for s in fields for r in s["rows"] if isinstance(r, dict)}
+
+    def test_kv_options_and_context_bytes(self):
+        row = self.rows_of(self.got["nvfp4"])["KV cache"]
+        ids = [o["id"] for o in row["children"]["p"]["options"]]
+        self.assertEqual(ids, ["auto", "q8", "nvfp4", "rq4"])
+        self.assertNotEqual(json.dumps(self.rows_of(self.got["nvfp4"])["Context size"]),
+                            json.dumps(self.rows_of(self.got["q8"])["Context size"]))
+        self.assertEqual(json.dumps(self.rows_of(self.got["nvfp4"])["Context size"]),
+                         json.dumps(self.rows_of(self.got["rq4"])["Context size"]))
+        self.assertIn("0.8 GB", json.dumps(self.rows_of(self.got["nvfp4"])["Context size"]))
+
 
 
 class Served(unittest.TestCase):

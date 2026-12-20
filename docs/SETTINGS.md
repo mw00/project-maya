@@ -2893,15 +2893,21 @@ With an expert profile (`--profile`) each layer keeps its most routed experts in
 parallel. The sliding-window layers keep a ring of their 512 positions and 16K more. `--kv q8` keeps them in 8 bits
 instead: the latent's 512 values as int8 in blocks of 32 with an F16 scale and the rotated 64 in F16 (672 bytes a row
 against 1152), the indexer's per-position rows and pooled keys in F16 (the reference's own cache type) - about 9.6 KB
-a token, the sliding-window rings too. `--kv auto`, the default, takes F16 wherever the context fits in VRAM with it
+a token, the sliding-window rings too. `--kv nvfp4` and `--kv rq4` keep the 512 latent values in 4-bit rows (400 bytes a
+row, H256-rotated, the rotated 64 still F16, the indexer's rows F32) - about 6.7 KB a token; they are lossy and strictly
+opt-in (the default `--kv auto` never chooses them, and 4-bit answers/wording can differ from F16/q8, not only in the
+last bits). `HY4_ATTN_4BIT_FAST=1` turns on the 4-bit warp-register dequantization and Q/O H256 basis-shift paths; the
+default is the legacy block-per-row path. `HY4_ATTN_FLASH=1` with `HY4_ATTN_4BIT_FAST=1` (or `HY4_ATTN_FLASH_4BIT=1`)
+enables 4-bit prompt flash; `HY4_ATTN_TC=1` keeps the 4-bit token path on the legacy TC kernel. `--kv auto`, the
+default, takes F16 wherever the context fits in VRAM with it
 and the 8-bit rows where it fits only with them (an INFO line says so) - on one GPU, on the layer split and on tensor
 parallel alike: on eight 16 GB members 256K fits only so, on an 8 GB card 16K and 32K. Pictures take no part in
 it: their room is lent by the prompt buffers (see "Pictures" below), so the rows are those of a start without
 pictures. (Only where a hand-set tiny `--chunk` leaves buffers smaller than a picture's room does the engine add
 what is missing, and then pictures go before the rows' precision: F16 rows and the largest picture; 8-bit rows and
 it; F16, then 8-bit rows and a smaller picture.) A start that fits with F16 rows is never
-changed; `--kv f16` and `--kv q8` force one. The setup's fit and the Models page count on the same choice and do not
-name it: it is the engine's, said in its log. The prompt path
+changed; `--kv f16`, `--kv q8`, `--kv nvfp4` and `--kv rq4` force one. The setup's fit and the Models page count on the
+same choices (auto's F16/8-bit rows and the explicit formats); the engine's log says what it chose. The prompt path
 dequantizes the rows a layer's chunk reads into an F16 scratch once; the token path's attention reads the 8-bit rows
 directly. Their KL divergence against the reference, F16 rows / 8-bit rows: 0.143 / 0.140 (512-token chunks), 0.200 /
 0.193 (2048), 0.239 / 0.256 (4096) - the model moves about this much with any small change of its arithmetic (F32
@@ -3046,7 +3052,7 @@ Engine options, in the config's `"args"`:
 | `--draft-sure` | 0.8 | with `--draft-more`: the block's probability each draft of the step needs before one more is drafted |
 | `--draft-streak` | 1 | with `--draft-more`: the steps in a row with all their drafts kept that an added draft needs (`0`: none) |
 | `--eos` | the GGUF's | the token ids that end an answer |
-| `--kv` | `auto` | the latent cache's rows: `f16`, `q8` (8 bits: 58% of the VRAM a position), or `auto` - F16 where the context fits in VRAM with it, the 8-bit rows where it fits only with them (any layout: one GPU, the layer split, tensor parallel) |
+| `--kv` | `auto` | the latent cache's rows: `f16`, `q8` (8 bits: 58% of the VRAM a position), `nvfp4` or `rq4` (4-bit latent rows: 400 B a row, H256-rotated, the rotated k_pe part F16, the indexer's rows F32; strictly opt-in and never chosen by `auto`), or `auto` - F16 where the context fits in VRAM with it, the 8-bit rows where it fits only with them (any layout: one GPU, the layer split, tensor parallel). 4-bit latent rows are lossy: answers and wording can differ from F16/q8 |
 | `--snap-every` | 0 (off) | restore points every N positions (a multiple of 4, at least 512): a prompt that leaves the conversation where the rings no longer reach is read from the latest one before it instead of from 0 (above) |
 | `--vision` | on when the pack has the tower | `off`: text only, and no room kept for pictures on the main GPU; `on`: an error when the pack has no tower |
 | `--images` | - | with `--ids`: a pictures file (the server's GENI file, `MMI1`) for the prompt's image spans |
@@ -3093,6 +3099,8 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_EG_RANDOM` | on (Linux) | the Engram table's mapping is marked random access, so a lookup's page fault reads only its own page instead of the kernel's read-around (which pushed the CPU lane's experts out of RAM). The same rows, the same tokens. `0`: the kernel's default |
 | `HY4_EG_WILLNEED` | on (Linux) | the Engram rows a token window or a prompt chunk will read have their pages asked for first, all at once, so a cold table is read side by side instead of one page after another. The same rows, the same tokens. `0`: as before |
 | `HY4_ATTN_TC`, `HY4_ATTN_FLASH`, `HY4_SOFTMAX_WARP`, `HY4_ATTN_PAD8` | off | NVIDIA Volta and newer: the attention on the tensor cores - a token window's (`HY4_ATTN_TC`), a prompt's in one pass (`HY4_ATTN_FLASH`), a warp a row softmax (`HY4_SOFTMAX_WARP`) and the keys padded to a multiple of 8 (`HY4_ATTN_PAD8`). Faster prompts and decode on a V100; the answers can differ in the last bits. `1`: on |
+| `HY4_ATTN_4BIT_FAST` | off | 4-bit latent cache (`--kv nvfp4` / `rq4`) fast paths: warp-register dequantization and Q/O H256 basis shift for the token/prompt attention and `kv_deq`. `1`: on; off keeps the legacy block-per-row 4-bit path (F16/q8 unaffected) |
+| `HY4_ATTN_FLASH_4BIT` | off | 4-bit prompt flash override (`--kv nvfp4` / `rq4` with `HY4_ATTN_FLASH=1`): when unset it follows `HY4_ATTN_4BIT_FAST`; `0` disables 4-bit flash only (4-bit fast token paths stay on). 4-bit flash is always the fast path; `attn_tc_kernel` 4-bit remains legacy |
 | `HY4_KV_GROW` | off (`1`: on) | one GPU, the latent cache in VRAM (no KV streaming, no tensor parallel): between answers the cache's room past the conversation (and 16,384 more positions) holds the layer's most routed experts of the CPU lane; a window that would write a row inside that room first gives the slots back (no copies), so the cache still holds every position. The experts in VRAM change between answers only, but an expert that moves between the VRAM and the CPU lane changes the answers' last bits, so answers can differ from those with it off |
 | `HY4_STREAM_PIPE` | off (`1`: on) | prompts with experts streamed from the model's file (where `HY4_PSTREAM` is not taken: two GPUs, RAM short, `HY4_FETCH`): the streamed experts go in two halves in flight, so the copy from RAM, the bus and the GPU's sets overlap. The answers can differ in the last bits from one pass at a time. `0`: off, one pass at a time |
 | `HY4_FAT_ROWS` | 0 (off) | prompts: an expert routed to at least this many rows of a chunk runs as cuBLAS FP16 GEMMs (e.g. `256`). The answers can differ in the last bits. `HY4_ATTN_SUB=N` (off by default) reads a prompt's attention in sub-chunks of N rows, with the layer's dense matrices decoded to F16 once for its sub-chunks (`HY4_WCACHE=0`: decoded a GEMM at a time) |

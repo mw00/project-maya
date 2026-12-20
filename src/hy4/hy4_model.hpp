@@ -50,7 +50,8 @@ struct Options {
                                   // longer reach reads from the last point before the split instead of from 0 (0: none)
     std::vector<int> layer_split; // the first layer of each GPU after the first (empty: fill each GPU in turn)
     int kv = -1;                  // the latent cache's rows: 0 F16, 1 8-bit (the latent int8 in blocks of 32 with F16
-                                  // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), -1
+                                  // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), 2 NVFP4,
+                                  // 3 RQ4 (4-bit, 400B rows; strictly opt-in, auto never chooses them), -1
                                   // auto - F16 where the context fits in VRAM with it, 8-bit rows where it fits
                                   // only with them (any layout: one GPU, the layer split, tensor parallel)
     int kv_streaming = -1;        // KV streaming: 0 off, 1 on, -1 auto (the default) - on where the context does not

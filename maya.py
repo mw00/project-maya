@@ -865,6 +865,19 @@ HY4_DEFAULT_CONTEXT = 65536
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)
 # (a latent row in the engine's 8-bit rows: the 512 values int8 in blocks of 32 with an F16 scale, the rope part F16)
 HY4_KV_Q8_ROW = 512 + 512 // 32 * 2 + 64 * 2
+# (4-bit latent rows: nvfp4 / rq4 are 400 bytes a row; the indexer's rows stay F32 - the 13 global layers' cache a token)
+HY4_KV_4BIT_ROW = 400
+HY4_KV_ROW_BYTES = {"f16": (512 + 64) * 2, "q8": HY4_KV_Q8_ROW, "nvfp4": HY4_KV_4BIT_ROW, "rq4": HY4_KV_4BIT_ROW}
+HY4_KV_POOL_BYTES = {"f16": 4, "q8": 2, "nvfp4": 4, "rq4": 4}
+HY4_KV_FMT_BYTES = {f: 13 * (r + 128 * HY4_KV_POOL_BYTES[f] // 4) for f, r in HY4_KV_ROW_BYTES.items()}
+
+
+def hy4_kv_fmt(kv: bool | str | None = False) -> str:
+    """The cache row format code: a legacy bool (True -> q8, False -> f16) or a name (f16/q8/nvfp4/rq4)."""
+    if isinstance(kv, bool):
+        return "q8" if kv else "f16"
+    k = str(kv or "f16").lower()
+    return k if k in HY4_KV_ROW_BYTES else "f16"
 HY4_MODEL_NAME = "hy4-flash"
 HY4_SAMPLING, HY4_EFFORT = Q.MODEL_DEFAULTS["hy4"]  # (Tencent's card: temperature 0.9, top-p 1.0; its template's High)
 HY4_PROFILE = ROOT / "data" / "expert-profile-hy4.bin"
@@ -12392,16 +12405,18 @@ def hy4_q4_contexts(gpus: list) -> list:
     return HY4_Q4_CONTEXTS + [c for c in HY4_Q4_LONG if c * per / 2**30 <= HY4_Q4_LONG_SHARE * vram]
 
 
-def hy4_cache_bytes(ctx: int, chunk: int, q8: bool = False, resident: int = 0) -> int:
+def hy4_cache_bytes(ctx: int, chunk: int, q8: bool | str = False, resident: int = 0) -> int:
     """The bytes of maya-hy4's caches in VRAM at a context (src/hy4/hy4_model.cu's plan): the window layers' ring of
     latents (the newest 512 + max(16384, chunk) positions), the global layers' latents and pooled keys for every
     position, and the ring's hidden states.  q8: with the latent cache in 8-bit rows (the engine's --kv q8, and its
-    --kv auto where F16 rows do not fit: 672 bytes a row against 1152, the indexer's rows F16 against F32).
+    --kv auto where F16 rows do not fit: 672 bytes a row against 1152, the indexer's rows F16 against F32); a format
+    name (f16/q8/nvfp4/rq4) selects those rows directly (4-bit rows are 400 bytes, the indexer's rows F32).
     resident: with KV streaming (the engine's --kv-streaming) - the global layers' latents a ring of that many
     positions (a chunk's at least) with a tag each, the others in RAM (hy4_stream_ram_gib), and the picked rows'
     buffer; a context no larger than the ring is not streamed."""
     ring = min(ctx, 512 + max(16384, chunk))
-    row, pool = (HY4_KV_Q8_ROW, 2) if q8 else (576 * 2, 4)
+    fmt = hy4_kv_fmt(q8)
+    row, pool = HY4_KV_ROW_BYTES[fmt], HY4_KV_POOL_BYTES[fmt]
     res = max(int(resident), chunk) if resident else 0
     if res and ctx > res:
         rows = res * (row + 4)
@@ -12411,12 +12426,13 @@ def hy4_cache_bytes(ctx: int, chunk: int, q8: bool = False, resident: int = 0) -
     return 29 * ring * row + 13 * (rows + (ctx // 4 + 1) * 128 * pool + ring * 2 * 128 * pool) + ring * 3072 * 4 + pick
 
 
-def hy4_stream_ram_gib(ctx: int, q8: bool = False) -> float:
+def hy4_stream_ram_gib(ctx: int, q8: bool | str = False) -> float:
     """KV streaming's RAM (GiB, pinned): every position's latent row of the 13 global layers."""
-    return 13 * ctx * (HY4_KV_Q8_ROW if q8 else 576 * 2) / 2**30
+    fmt = hy4_kv_fmt(q8)
+    return 13 * ctx * HY4_KV_ROW_BYTES[fmt] / 2**30
 
 
-def hy4_stream_need_gib(plan: dict, ctx: int, q8: bool = False, resident: int | None = None) -> float:
+def hy4_stream_need_gib(plan: dict, ctx: int, q8: bool | str = False, resident: int | None = None) -> float:
     """hy4_fit_need_gib with KV streaming: less the global layers' rows that leave the VRAM."""
     chunk = int(plan.get("chunk") or 1024)
     res = HY4_KV_RESIDENT if resident is None else resident
@@ -12427,15 +12443,16 @@ def hy4_stream_need_gib(plan: dict, ctx: int, q8: bool = False, resident: int | 
 def hy4_stream_rows(plan: dict, ctx: int, usable: float, ram_gib: float | None, kv: str | None = None) -> tuple | None:
     """A context that fits the VRAM only with KV streaming, as the engine's --kv-streaming auto takes it:
     (rows, ring) - "f16" then "q8", with the ring of HY4_KV_RESIDENT positions and then a prompt chunk's - where the
-    RAM left for the rows (ram_gib) holds them; None: no RAM figure given, or it fits neither way.  kv "f16" / "q8":
-    those rows only (the engine's --kv f16 / q8)."""
+    RAM left for the rows (ram_gib) holds them; None: no RAM figure given, or it fits neither way.  kv "f16" / "q8" /
+    "nvfp4" / "rq4": those rows only (the engine's --kv with that format)."""
     if ram_gib is None:
         return None
+    fmts = (kv,) if kv in HY4_KV_ROW_BYTES else ("f16", "q8")
     for res in (HY4_KV_RESIDENT, 1):
-        for q8 in ((kv == "q8",) if kv in ("f16", "q8") else (False, True)):
-            if hy4_stream_need_gib(plan, ctx, q8, res) <= usable:
+        for fmt in fmts:
+            if hy4_stream_need_gib(plan, ctx, fmt, res) <= usable:
                 # (the engine stops at the first that fits the VRAM: the RAM must hold that one's rows)
-                return ("q8" if q8 else "f16", res) if hy4_stream_ram_gib(ctx, q8) <= ram_gib else None
+                return (fmt, res) if hy4_stream_ram_gib(ctx, fmt) <= ram_gib else None
     return None
 
 
@@ -12452,49 +12469,62 @@ def hy4_config_stream(quant: str, layout: str, ctx: int, usable: float, ram_gib:
                       kv: str | None = None) -> tuple | None:
     """hy4_stream_rows for a size already set up, counted as hy4_config_need_gib counts it (the Models page's
     serve/models.py hy4_room): (rows, positions kept in VRAM, VRAM GiB) where the context fits its cards only with KV
-    streaming and the RAM left for the rows (ram_gib: hy4_ram_for_rows) holds them; kv "f16" / "q8": the config's own
-    rows only."""
+    streaming and the RAM left for the rows (ram_gib: hy4_ram_for_rows) holds them; kv "f16" / "q8" / "nvfp4" /
+    "rq4": the config's own rows only."""
     if ram_gib is None:
         return None
     plan = (hy4_layouts(hy4_quant_table(quant)).get(layout or HY4_STANDARD) or {}).get("plan") or {}
     ch = int(chunk or plan.get("chunk") or 1024)
+    fmts = (kv,) if kv in HY4_KV_ROW_BYTES else ("f16", "q8")
     for res in (HY4_KV_RESIDENT, 1):
-        for q8 in ((kv == "q8",) if kv in ("f16", "q8") else (False, True)):
-            base = hy4_config_need_gib(quant, layout, ctx, chunk=chunk, reserve_gb=reserve_gb, q8=q8, mtp=mtp)
+        for fmt in fmts:
+            base = hy4_config_need_gib(quant, layout, ctx, chunk=chunk, reserve_gb=reserve_gb, q8=fmt, mtp=mtp)
             if base is None:
                 return None
-            need = base - (hy4_cache_bytes(ctx, ch, q8) - hy4_cache_bytes(ctx, ch, q8, res)) / 2**30
+            need = base - (hy4_cache_bytes(ctx, ch, fmt) - hy4_cache_bytes(ctx, ch, fmt, res)) / 2**30
             if need <= usable:
-                return ("q8" if q8 else "f16", max(res, ch), need) if hy4_stream_ram_gib(ctx, q8) <= ram_gib else None
+                return (fmt, max(res, ch), need) if hy4_stream_ram_gib(ctx, fmt) <= ram_gib else None
     return None
 
 
-def hy4_need_gib(plan: dict, ctx: int, q8: bool = False) -> float:
+def hy4_need_gib(plan: dict, ctx: int, q8: bool | str = False) -> float:
     """The VRAM (GiB, its reserve included) maya-hy4 needs at a context for everything that is not a routed expert -
     these parts have no RAM fallback.  From the plan's table ("need_gib", by context); a context it does not list:
     the nearest one below it (else its smallest) plus what the caches grow by (hy4_cache_bytes).  q8: with the
     latent cache in 8-bit rows - the plan's own table for them ("need_gib_q8": measured on a card), else the F16
-    figure less what the 8-bit rows save at that context."""
+    figure less what the 8-bit rows save at that context; nvfp4/rq4: likewise with the 4-bit rows (no table)."""
     table = {int(k): float(v) for k, v in (plan.get("need_gib") or {}).items()}
     if not table:
         return 0.0
     chunk = int(plan.get("chunk") or 1024)
-    if q8:
+    fmt = hy4_kv_fmt(q8)
+    if fmt == "q8":
         table8 = {int(k): float(v) for k, v in (plan.get("need_gib_q8") or {}).items()}
         if ctx in table8:
             return table8[ctx]
-        return hy4_need_gib(plan, ctx) - (hy4_cache_bytes(ctx, chunk) - hy4_cache_bytes(ctx, chunk, True)) / 2**30
+        return hy4_need_gib(plan, ctx) - (hy4_cache_bytes(ctx, chunk) - hy4_cache_bytes(ctx, chunk, "q8")) / 2**30
+    if fmt in ("nvfp4", "rq4"):
+        table8 = {int(k): float(v) for k, v in (plan.get("need_gib_q8") or {}).items()}
+        if ctx in table8:
+            return table8[ctx] - (hy4_cache_bytes(ctx, chunk, "q8") - hy4_cache_bytes(ctx, chunk, fmt)) / 2**30
+        return hy4_need_gib(plan, ctx) - (hy4_cache_bytes(ctx, chunk) - hy4_cache_bytes(ctx, chunk, fmt)) / 2**30
     if ctx in table:
         return table[ctx]
     base = max((c for c in table if c <= ctx), default=min(table))
     return table[base] + (hy4_cache_bytes(ctx, chunk) - hy4_cache_bytes(base, chunk)) / 2**30
 
 
-def hy4_fit_need_gib(plan: dict, ctx: int, q8: bool = False) -> float:
+def hy4_fit_need_gib(plan: dict, ctx: int, q8: bool | str = False) -> float:
     """hy4_need_gib as the fit counts it: a context the plan's table does not list (worked out, not measured on a
     card) with HY4_FIT_MARGIN_GIB on top."""
-    listed = plan.get("need_gib_q8" if q8 else "need_gib") or {}
-    return hy4_need_gib(plan, ctx, q8) + (0.0 if str(ctx) in listed else HY4_FIT_MARGIN_GIB)
+    fmt = hy4_kv_fmt(q8)
+    if fmt == "q8":
+        listed = plan.get("need_gib_q8") or {}
+    elif fmt in ("nvfp4", "rq4"):
+        listed = {**(plan.get("need_gib") or {}), **(plan.get("need_gib_q8") or {})}
+    else:
+        listed = plan.get("need_gib") or {}
+    return hy4_need_gib(plan, ctx, fmt) + (0.0 if str(ctx) in listed else HY4_FIT_MARGIN_GIB)
 
 
 def hy4_kv_rows(need_f16: float, need_q8: float, usable: float, kv: str | None = None) -> str | None:
@@ -12509,13 +12539,14 @@ def hy4_kv_rows(need_f16: float, need_q8: float, usable: float, kv: str | None =
 
 
 def hy4_config_need_gib(quant: str, layout: str, ctx: int, chunk: int | None = None,
-                        reserve_gb: float | None = None, q8: bool = False, mtp: bool = False,
+                        reserve_gb: float | None = None, q8: bool | str = False, mtp: bool = False,
                         dfly2: bool = False, margin: bool = True) -> float | None:
     """The VRAM (GiB) a size already set up needs at a context, as hy4_fit counts it (the dashboard's Models page
     asks before it writes a context into a config - serve/models.py's hy4_room): its layout's plan
     (hy4_fit_need_gib), a prompt chunk above the plan's as hy4_fit doubles it (HY4_CHUNK_UP_GIB), and a --reserve-gb
     other than the plan's by the difference.  q8: with the latent cache in 8-bit rows (what the engine's --kv auto
-    takes where F16 rows do not fit).  mtp: a Maya size that drafts (--mtp) - with its draft block's VRAM
+    takes where F16 rows do not fit); a format name (f16/q8/nvfp4/rq4) selects those rows.  mtp: a Maya size that drafts
+    (--mtp) - with its draft block's VRAM
     (hy4_mtp_gib); dfly2: one that drafts with its DFly2 drafter (--dfly2: hy4_dfly2_gib).  margin False: a context
     the plan does not list without HY4_FIT_MARGIN_GIB (the sums themselves - hy4_room_measure's).  None for a size or
     a layout the manifest has no plan for.  The engine counts a drafter's room by the pack, not by the flag: the MTP
@@ -12523,7 +12554,8 @@ def hy4_config_need_gib(quant: str, layout: str, ctx: int, chunk: int | None = N
     plan = (hy4_layouts(hy4_quant_table(quant)).get(layout or HY4_STANDARD) or {}).get("plan") or {}
     if not plan.get("need_gib"):
         return None
-    need = hy4_fit_need_gib(plan, int(ctx), q8) if margin else hy4_need_gib(plan, int(ctx), q8)
+    fmt = hy4_kv_fmt(q8)
+    need = hy4_fit_need_gib(plan, int(ctx), fmt) if margin else hy4_need_gib(plan, int(ctx), fmt)
     if chunk and int(plan.get("chunk") or 0) and int(chunk) > int(plan["chunk"]):
         need += HY4_CHUNK_UP_GIB
     if reserve_gb is not None and "reserve_gb" in plan:
@@ -12750,7 +12782,7 @@ def hy4_room_need(cfg: dict, info: dict) -> tuple:
     ctx = int(arg("--max-context") or 0)
     need = hy4_config_need_gib(quant, layout, ctx, chunk=int(arg("--chunk")) if arg("--chunk") else None,
                                reserve_gb=float(arg("--reserve-gb")) if arg("--reserve-gb") else None,
-                               q8=info.get("room_rows") == "q8",
+                               q8=info.get("room_rows") or "f16",
                                mtp=bool(int(info.get("room_mtp") or 0)) if "room_mtp" in info else "--mtp" in args,
                                dfly2=bool(int(info.get("room_drafter") or 0)), margin=False) if ctx else None
     return need, ctx, quant, layout
@@ -12925,18 +12957,19 @@ def hy4_fit(q: dict, gpus: list, ctx_wanted: int | None = None, used: dict | Non
     drafter (GiB: the DFly2 drafter the setup would load beside the model, hy4_dfly2_gib; 0: none): a small-card
     layout's chunk is not doubled where that would leave the drafter no room while the plan's own chunk does - its
     drafts are the larger gain there (an RTX 3050 8 GB at 4K: decoding +12-39%, prompts read 37% slower).
-    kv ("f16" / "q8": the engine's --kv with those rows only - "--kv" in "args"; None: its auto): the faster drafting
-    the setup offers on a small card (hy4_fast_drafting_fit) keeps the cache in 8-bit rows at a context where F16 fit."""
+    kv ("f16" / "q8" / "nvfp4" / "rq4": the engine's --kv with those rows only - "--kv" in "args"; None: its auto): the
+    faster drafting the setup offers on a small card (hy4_fast_drafting_fit) keeps the cache in 8-bit rows at a context
+    where F16 fit; 4-bit rows are explicit opt-in only."""
     lays = hy4_layouts(q)
     if layout is not None:
         lays = {k: v for k, v in lays.items() if k == layout}
     usable = hy4_usable_gib(gpus, used)
-    kv_own = kv if kv in ("f16", "q8") else None
+    kv_own = kv if kv in HY4_KV_ROW_BYTES else None
     measured = bool(gpus) and all(g.get("engine_room_how") == "measured" for g in gpus)   # (hy4_engine_room's)
 
     def need(plan: dict, c: int) -> float:             # (the least a context takes: with F16 rows, or with 8-bit rows)
         if kv_own:
-            return hy4_fit_need_gib(plan, c, kv_own == "q8")
+            return hy4_fit_need_gib(plan, c, kv_own)
         return min(hy4_fit_need_gib(plan, c), hy4_fit_need_gib(plan, c, True))
 
     ram_rows = hy4_ram_for_rows(q, usable, ram_gb)     # (the RAM left for streamed rows)
@@ -12944,11 +12977,13 @@ def hy4_fit(q: dict, gpus: list, ctx_wanted: int | None = None, used: dict | Non
     def stream(plan: dict, c: int) -> tuple | None:
         return hy4_stream_rows(plan, c, usable, ram_rows, kv_own)
 
-    def need_at(plan: dict, c: int, q8: bool, st: tuple | None) -> float:
-        return hy4_stream_need_gib(plan, c, q8, st[1]) if st else hy4_fit_need_gib(plan, c, q8)
+    def need_at(plan: dict, c: int, fmt: str, st: tuple | None) -> float:
+        return hy4_stream_need_gib(plan, c, fmt, st[1]) if st else hy4_fit_need_gib(plan, c, fmt)
 
     def in_vram(plan: dict, c: int) -> str | None:     # (the rows a context fits in VRAM with - no streaming)
-        return hy4_kv_rows(hy4_fit_need_gib(plan, c), hy4_fit_need_gib(plan, c, True), usable, kv_own)
+        if kv_own:
+            return kv_own if hy4_fit_need_gib(plan, c, kv_own) <= usable else None
+        return hy4_kv_rows(hy4_fit_need_gib(plan, c), hy4_fit_need_gib(plan, c, True), usable, None)
 
     def rows(plan: dict, c: int) -> str | None:        # (a context the table does not list: not measured on a card)
         return in_vram(plan, c) or (stream(plan, c) or (None,))[0]
@@ -12976,7 +13011,7 @@ def hy4_fit(q: dict, gpus: list, ctx_wanted: int | None = None, used: dict | Non
     ctx = int(ctx_wanted) if ctx_wanted else rec
     kv = rows(plan, ctx)
     st = None if in_vram(plan, ctx) else stream(plan, ctx)
-    takes = need_at(plan, ctx, kv == "q8", st)
+    takes = need_at(plan, ctx, kv, st)
     chunk, args = int(plan.get("chunk") or 0), []
     # (pictures: their room is lent by the engine's prompt buffers - no VRAM kept, so the rows and the context
     #  worked out above stand and the largest picture is read on every layout)
@@ -13002,7 +13037,7 @@ def hy4_fit(q: dict, gpus: list, ctx_wanted: int | None = None, used: dict | Non
     if measured:                                       # (the drafter's sums then without margins: hy4_drafter_need_gib)
         out["room_measured"] = True
     if st:
-        out.update(kv_streaming=True, kv_ram=hy4_stream_ram_gib(ctx, kv == "q8"),
+        out.update(kv_streaming=True, kv_ram=hy4_stream_ram_gib(ctx, kv),
                    args=args + ["--kv-streaming", "auto"])
     return out
 
@@ -13384,7 +13419,13 @@ def hy4_drafter_need_gib(plan: dict, fit: dict, drafter: float) -> float:
     engine then finds no room for costs a start without drafts, never a start (the contexts and the rows that fit keep
     their margins).  Measured on an RTX 3050 8 GB: so the setup claims the drafter at 4K and 5K, not at 6K and 8K,
     and finds it room at 8K beside 8-bit rows - each as its engine then does."""
-    listed = plan.get("need_gib_q8" if fit.get("kv") == "q8" else "need_gib") or {}
+    kv_fit = fit.get("kv")
+    if kv_fit == "q8":
+        listed = plan.get("need_gib_q8") or {}
+    elif kv_fit in ("nvfp4", "rq4"):
+        listed = {**(plan.get("need_gib") or {}), **(plan.get("need_gib_q8") or {})}
+    else:
+        listed = plan.get("need_gib") or {}
     up = HY4_CHUNK_UP_GIB if int(fit.get("chunk") or 0) > int(plan.get("chunk") or 0) > 0 else 0.0
     if fit.get("room_measured") and not fit.get("kv_streaming"):
         own = 0.0 if str(fit.get("context")) in listed else HY4_FIT_MARGIN_GIB   # (hy4_fit_need_gib's, taken out)
@@ -13550,8 +13591,10 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     if not vision and hy4_pack_has_vision(pack):
         args += ["--vision", "off"]
     standard = fit["layout"] == HY4_STANDARD and (old.get("installer") or {}).get("layout", HY4_STANDARD) == HY4_STANDARD
-    kept = keep_args(old.get("args") or [], args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
-                                                   "--draft-floor") +
+    old_args = old.get("args") or []
+    keep_kv = ("--kv",) if "--kv" in old_args[:-1] and old_args[old_args.index("--kv") + 1] in ("nvfp4", "rq4") else ()
+    kept = keep_args(old_args, args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
+                                      "--draft-floor") + keep_kv +
                      (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()))
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
@@ -13624,7 +13667,7 @@ def hy4_smaller_fit(quant: str, gpus: list, pictures: bool = True) -> tuple[str,
     return None
 
 
-def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None) -> dict:
+def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None, kv: str | None = None) -> dict:
     """The layout and the context of a size on the cards chosen (hy4_fit), said; what does not fit stops the setup
     here, before any download.  --model-dir: the layout of the trunk in that folder.  The context: --context, else
     asked among those that fit (the one set up before, else the recommended one).  A layout the table marks
@@ -13641,7 +13684,8 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
     de = hy4_dfly2_entry(quant)
     dg = hy4_dfly2_gib(quant) if de and de["published"] and len(pc["gpus"] or []) == 1 and \
         getattr(a, "drafting", None) != "mtp" else 0.0
-    fit = hy4_fit(q, pc["gpus"], a.context, layout=forced, pictures=not a.no_vision, name=name, ram_gb=ram, drafter=dg)
+    fit = hy4_fit(q, pc["gpus"], a.context, layout=forced, pictures=not a.no_vision, name=name, ram_gb=ram, drafter=dg,
+                  kv=kv)
     if "error" not in fit and hy4_layouts(q)[fit["layout"]].get("published") == "hub" and not forced and \
             read_json(HY4_MANIFEST).get("revision") and \
             not (have and hy4_layout_in(have(fit["layout"]), quant) == fit["layout"]):
@@ -13660,7 +13704,7 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
     if "error" not in fit and not a.context and not getattr(a, "check", False):
         ctx = choose_context(a, prev_ctx, fit["contexts"], fit["recommended"])
         fit = hy4_fit(q, pc["gpus"], ctx, layout=fit["layout"], pictures=not a.no_vision, name=name, ram_gb=ram,
-                      drafter=dg)
+                      drafter=dg, kv=kv)
     if "error" in fit:
         hint = fit["hint"]
         alt = hy4_smaller_fit(quant, pc["gpus"], not a.no_vision) if fit.get("too_big") and not forced else None
@@ -13875,7 +13919,10 @@ def set_up_hy4(a, prev: dict) -> Path | None:
         fit = {"layout": HY4_STANDARD, "args": [], "context": ctx, "vision": True}
     else:
         ok(f"files: {name} (Maya's quant)")
-        fit = hy4_fit_step(a, pc, quant, prev_ctx, lambda lay: hy4_dir(a, models, prev, quant, lay))
+        fit = hy4_fit_step(a, pc, quant, prev_ctx, lambda lay: hy4_dir(a, models, prev, quant, lay),
+                           kv=prev_args[prev_args.index("--kv") + 1]
+                           if "--kv" in prev_args[:-1] and prev_args[prev_args.index("--kv") + 1] in ("nvfp4", "rq4")
+                           else None)
         plain_fit = fit
         fit, fast_alt = hy4_fast_drafting_step(a, pc, quant, fit, same and bool(inst.get("fast_drafting")))
         note = hy4_apu_note(pc["gpus"], hy4_quant_table(quant), name)
@@ -17010,7 +17057,9 @@ def main() -> int:
         if hy4:                                        # (the layout and the context that fit this VRAM, or why none does)
             quant = choose_hy4_quant(a, prev if config_family(prev) == "hy4" else {})
             if quant != HY4_Q4:                        # (Tencent's own Q4_K_M: the table has no VRAM plan for it)
-                hy4_fit_step(a, pc, quant)
+                pargs = [str(x) for x in (prev.get("args") or [])] if config_family(prev) == "hy4" else []
+                hy4_fit_step(a, pc, quant, kv=pargs[pargs.index("--kv") + 1]
+                             if "--kv" in pargs[:-1] and pargs[pargs.index("--kv") + 1] in ("nvfp4", "rq4") else None)
         say()
         if a.backend == "metal":
             say(f"This Mac can run Maya on Metal (experimental). Run {ME} without --check to set it up.")
