@@ -21114,6 +21114,25 @@ class cuda_backend final : public backend {
                     // two cards' tables and the helper's.  The zero-copy lead request works as on one lead
                     mixed_decode_helper_all_ = false;
                     rebalance_every_         = 0;
+                    // MAYA_NC_SETTLE_IDLE_MS=N (opt-in): the placement follows the work while the server is idle
+                    if (const char * v = std::getenv("MAYA_NC_SETTLE_IDLE_MS"); v && std::atof(v) > 0.0) {
+                        if (repeatable_) {
+                            std::fprintf(stderr, "nemochonk: MAYA_NC_SETTLE_IDLE_MS ignored: --repeatable keeps the "
+                                                 "placement fixed\n");
+                        } else {
+                            settle_on_      = true;
+                            settle_idle_ms_ = std::atof(v);
+                            if (const char * p = std::getenv("MAYA_NC_SETTLE_PROMPT")) {
+                                settle_prompt_ = std::max(0.0, std::atof(p));
+                            }
+                            if (const char * bt = std::getenv("MAYA_NC_SETTLE_BATCH")) {
+                                settle_batch_ = std::max(1, std::atoi(bt));
+                            }
+                            std::fprintf(stderr, "nemochonk: idle settle after %.0f ms without a request "
+                                                 "(prompt heat %.0f a block, %d exchanges a step)\n",
+                                         settle_idle_ms_, settle_prompt_, settle_batch_);
+                        }
+                    }
                 }
                 init_profile_path();
                 load_expert_profile();
@@ -28755,11 +28774,13 @@ class cuda_backend final : public backend {
         f.write(reinterpret_cast<const char *>(&hm), 4);
         std::vector<uint64_t> zeros(ne, 0);
         for (uint32_t il = 0; il < n_layer_; ++il) {
-            const auto & v = (il < n_prim_layers() && prim_layer(il).mixed_exp_hits.size() == ne) ? prim_layer(il).mixed_exp_hits : zeros;
+            const auto & h = (il < n_prim_layers() && prim_layer(il).mixed_exp_hits.size() == ne) ? prim_layer(il).mixed_exp_hits : zeros;
+            const std::vector<uint64_t> v = settle_on_ ? settle_profile_row(il, h) : h;   // (MAYA_NC_SETTLE_IDLE_MS)
             f.write(reinterpret_cast<const char *>(v.data()), (std::streamsize) ((size_t) ne * sizeof(uint64_t)));
         }
         if (mtp_) {
-            const auto & v = (prim_mtp().mixed_exp_hits.size() == ne) ? prim_mtp().mixed_exp_hits : zeros;
+            const auto & h = (prim_mtp().mixed_exp_hits.size() == ne) ? prim_mtp().mixed_exp_hits : zeros;
+            const std::vector<uint64_t> v = settle_on_ ? settle_profile_row(n_layer_, h) : h;
             f.write(reinterpret_cast<const char *>(v.data()), (std::streamsize) ((size_t) ne * sizeof(uint64_t)));
         }
         f.flush();
@@ -28985,6 +29006,7 @@ class cuda_backend final : public backend {
             const int32_t * ids = reinterpret_cast<const int32_t *>(
                 exch_[(size_t) l.exch_idx].h_req + lat_u32);
             const int n = l.last_T_recorded * (int) k_;
+            if (settle_on_) { settle_tally(l, ids, n, l.last_T_recorded); }   // (MAYA_NC_SETTLE_IDLE_MS)
             for (int i = 0; i < n; ++i) {
                 const int32_t eid = ids[i];
                 if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
@@ -29005,6 +29027,7 @@ class cuda_backend final : public backend {
         };
         for (uint32_t il = 0; il < n_prim_layers(); ++il) { tally_layer(prim_layer(il)); }
         if (mtp_) { tally_layer(prim_mtp()); }
+        if (settle_on_ && T > 0 && T <= 8) { settle_decay(T); }
 
         ts_rows_ += (uint64_t) std::max(0, T);
         if (force_boundary && ts_on_) {   // MAYA_NC_TIER_STATS=1: where a request's routed ids were, one line
@@ -30275,6 +30298,341 @@ class cuda_backend final : public backend {
                          (double) card_b / 1048576.0, ms);
         }
         cudaSetDevice(devs_[0].runtime);
+    }
+
+    // ---- MAYA_NC_SETTLE_IDLE_MS: the tensor-parallel leads + helper layout's placement follows the work while idle --
+    // The load placed the experts by the profile, and nothing moves them while serving (no rebalance in this layout).
+    // A decayed heat a block's expert (settle_heat_: every decode pick +1, x0.9 every 256 decode rows; the start: the
+    // profile's, as exp_score) and a prompt heat (settle_ph_: a request's prompt picks scaled to
+    // MAYA_NC_SETTLE_PROMPT a block, halved at each request) drive two kinds of exchange, made when the server has been
+    // idle that long (idle_work), the largest heat gain first, one at a time:
+    //  - the card leg (decode heat only - prompt heat in the cards' rule made DS4's decode slower): a block's hottest
+    //    expert off the cards (the helper's pool or the NVMe tier; not the RAM tier) takes the card slot of the coldest
+    //    card expert - on the card whose experts of the block are the less used - its bytes copied into that slot from
+    //    the file; the cold one goes where the hot one was (into its pool slot, its bytes from the file; or the NVMe
+    //    tier, read when picked)
+    //  - the pool leg (decode + prompt heat; a pool of its own slots, not the file mapping): the hottest NVMe-tier
+    //    expert takes the pool slot of the coldest pool expert, which goes to the NVMe tier
+    // only when the hot one's heat beats the cold one's x 1.25 + 1 (DS4's DS4_CACHE_MARGIN / _BONUS).  Every queue is
+    // empty (the helper drained, an open late NVMe check resolved, every device synchronized at the spell's start) and
+    // an exchange is synchronous - its bytes, then the host tables, then the block's device tables - so a request that
+    // comes finds whole tables; `waiting` is asked between exchanges.  The per-card / helper / NVMe counts do not
+    // change (one leaves, one comes).  An expert's sums differ in the last bits by the device that computes it.
+    bool   settle_on_ = false;
+    double settle_idle_ms_ = 0.0;
+    double settle_prompt_ = 1024.0;   // MAYA_NC_SETTLE_PROMPT: a request's prompt picks, scaled to this a block (0: off)
+    int    settle_batch_ = 32;        // MAYA_NC_SETTLE_BATCH: exchanges an idle_work call makes at the most
+    std::vector<std::vector<float>>    settle_heat_, settle_ph_;   // [block][expert]; block n_layer_: the MTP block
+    std::vector<std::vector<uint32_t>> settle_pc_;                 // a request's prompt picks, until the next spell
+    uint64_t settle_rows_ = 0;                                     // decode rows since the last decay
+    bool     settle_spell_ = false;                                // a quiet spell's work under way
+    std::chrono::steady_clock::time_point settle_t0_{};
+    uint32_t settle_n_card_ = 0, settle_n_pool_ = 0;               // this spell's exchanges
+    uint64_t settle_all_card_ = 0, settle_all_pool_ = 0;
+
+    double idle_quiet_ms() const override { return settle_on_ ? settle_idle_ms_ : 0.0; }
+
+    // a block's record whose experts can be settled: the primary of a MoE block with tiers
+    LayerGpu * settle_prim(uint32_t b) {
+        if (b > n_layer_ || (b == n_layer_ && (!mtp_ || mtp_tp_.empty())) || (b < n_layer_ && b >= layers_tp_.size())) {
+            return nullptr;
+        }
+        std::vector<LayerGpu> & lv = tpmx_block(b);
+        if (lv.empty()) { return nullptr; }
+        LayerGpu & l = lv[0];
+        if (l.ffn != ffn_kind::moe || !l.has_helper || l.exp_loc.size() != n_exp_ || l.exp_score.size() != n_exp_) {
+            return nullptr;
+        }
+        return &l;
+    }
+    void settle_init_block(uint32_t b, const LayerGpu & l) {
+        if (settle_heat_.size() < (size_t) n_layer_ + 1) {
+            settle_heat_.resize((size_t) n_layer_ + 1);
+            settle_ph_.resize((size_t) n_layer_ + 1);
+            settle_pc_.resize((size_t) n_layer_ + 1);
+        }
+        if (settle_heat_[b].size() != n_exp_) {
+            settle_heat_[b] = l.exp_score;
+            settle_ph_[b].assign(n_exp_, 0.0f);
+            settle_pc_[b].assign(n_exp_, 0u);
+        }
+    }
+    // (tally_layer_ids) a block's routed ids of a step of T rows: decode heat, or the request's prompt picks
+    void settle_tally(const LayerGpu & l, const int32_t * ids, int n, int T) {
+        const uint32_t b = l.is_mtp ? n_layer_ : l.layer_idx;
+        if (b > n_layer_ || l.exp_score.size() != n_exp_) { return; }
+        settle_init_block(b, l);
+        const bool decode = T <= 8;
+        for (int i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if (e < 0 || (uint32_t) e >= n_exp_) { continue; }
+            if (decode) { settle_heat_[b][(size_t) e] += 1.0f; }
+            else        { ++settle_pc_[b][(size_t) e]; }
+        }
+    }
+    void settle_decay(int T) {
+        settle_rows_ += (uint64_t) T;
+        if (settle_rows_ < 256) { return; }
+        settle_rows_ = 0;
+        for (auto & v : settle_heat_) { for (float & h : v) { h *= 0.9f; } }
+    }
+    // the last request's prompt picks into the prompt heat (DS4_SETTLE_POOL_PROMPT's rule)
+    void settle_fold_prompt() {
+        for (size_t b = 0; b < settle_pc_.size(); ++b) {
+            std::vector<uint32_t> & pc = settle_pc_[b];
+            double sum = 0.0;
+            for (uint32_t c : pc) { sum += (double) c; }
+            if (sum <= 0.0) { continue; }
+            const double sc = settle_prompt_ / sum;
+            for (size_t e = 0; e < pc.size(); ++e) {
+                settle_ph_[b][e] = 0.5f * settle_ph_[b][e] + (float) ((double) pc[e] * sc);
+                pc[e] = 0;
+            }
+        }
+    }
+
+    // ring-grow slabs that were freed list their demoted experts: those stay where kv_ring_promote looks for them
+    bool settle_held(uint32_t b, uint32_t e) const {
+        for (const RingEvSlab & s : ring_ev_) {
+            if (s.blk != b || s.buf) { continue; }
+            for (int32_t x : s.slot_eid) { if (x == (int32_t) e) { return true; } }
+        }
+        return false;
+    }
+
+    struct SettleCand {
+        float    gain = 0.0f;
+        uint32_t b = 0, hot = 0, cold = 0;
+        int      di = -1;   // the card of the card leg; -1: the pool leg
+    };
+    // the best exchange of each leg of block b (gain 0: none)
+    void settle_block_cands(uint32_t b, std::vector<SettleCand> & out) {
+        LayerGpu * lp = settle_prim(b);
+        if (!lp) { return; }
+        LayerGpu & l = *lp;
+        settle_init_block(b, l);
+        const std::vector<float> & H  = settle_heat_[b];
+        const std::vector<float> & PH = settle_ph_[b];
+        const bool direct  = l.helper_up_direct && l.helper_dn_direct;
+        const bool nvme_ok = l.has_ssd && devs_[0].ssd_ring_slots > 0;
+        constexpr float kMargin = 1.25f, kBonus = 1.0f;
+        // the card leg
+        int hot = -1;
+        std::vector<int>    cold((size_t) tp_n_, -1);
+        std::vector<double> sum((size_t) tp_n_, 0.0);
+        for (uint32_t e = 0; e < n_exp_; ++e) {
+            const uint8_t loc = l.exp_loc[e];
+            if (loc == 0) {
+                const int di = l.exp_lead[e];
+                if (di < 0 || di >= tp_n_) { continue; }
+                sum[(size_t) di] += H[e];
+                if (cold[(size_t) di] < 0 || H[e] < H[(size_t) cold[(size_t) di]]) { cold[(size_t) di] = (int) e; }
+            } else {
+                const bool from_pool = loc == 1 && (direct || (l.helper_up_ptrs_h[e] && l.helper_dn_ptrs_h[e]));
+                const bool from_nvme = loc == 2 && l.exp_tier[e] == 2 && nvme_ok;
+                if ((from_pool || from_nvme) && (hot < 0 || H[e] > H[(size_t) hot]) && !settle_held(b, e)) {
+                    hot = (int) e;
+                }
+            }
+        }
+        if (hot >= 0) {
+            int best = -1;
+            for (int di = 0; di < tp_n_; ++di) {
+                const int c = cold[(size_t) di];
+                if (c < 0 || !(H[(size_t) hot] > H[(size_t) c] * kMargin + kBonus)) { continue; }
+                if (best < 0 || sum[(size_t) di] < sum[(size_t) best]) { best = di; }
+            }
+            if (best >= 0) {
+                const int c = cold[(size_t) best];
+                out.push_back({H[(size_t) hot] - H[(size_t) c], b, (uint32_t) hot, (uint32_t) c, best});
+            }
+        }
+        // the pool leg
+        if (direct || !nvme_ok) { return; }
+        int ph = -1, pc = -1;
+        auto HP = [&](uint32_t e) { return H[e] + PH[e]; };
+        for (uint32_t e = 0; e < n_exp_; ++e) {
+            if (l.exp_loc[e] == 1) {
+                if (l.helper_up_ptrs_h[e] && l.helper_dn_ptrs_h[e] && (pc < 0 || HP(e) < HP((uint32_t) pc))) {
+                    pc = (int) e;
+                }
+            } else if (l.exp_loc[e] == 2 && l.exp_tier[e] == 2 && (ph < 0 || HP(e) > HP((uint32_t) ph)) &&
+                       !settle_held(b, e)) {
+                ph = (int) e;
+            }
+        }
+        if (ph >= 0 && pc >= 0 && HP((uint32_t) ph) > HP((uint32_t) pc) * kMargin + kBonus) {
+            out.push_back({HP((uint32_t) ph) - HP((uint32_t) pc), b, (uint32_t) ph, (uint32_t) pc, -1});
+        }
+    }
+
+    // e leaves the NVMe tier: its ring slot (if it has one) given up, its entry in the NVMe tier's table null
+    void settle_off_nvme(LayerGpu & l, uint32_t e) {
+        const int32_t sl = l.ssd_slot[e];
+        if (sl >= 0 && (size_t) sl < devs_[0].ssd_slot_owner.size()) { devs_[0].ssd_slot_owner[(size_t) sl] = -1; }
+        l.ssd_slot[e] = -1;
+        if (l.ovf_helper) {
+            l.helper_up_ptrs_h[e] = nullptr;
+            l.helper_dn_ptrs_h[e] = nullptr;
+        } else {
+            l.up_ptrs_h[e] = nullptr;
+            l.dn_ptrs_h[e] = nullptr;
+        }
+    }
+    // e enters the NVMe tier: read into the ring when a block picks it (its table entries are null already)
+    void settle_to_nvme(LayerGpu & l, uint32_t e) {
+        l.exp_loc[e]  = 2;
+        l.exp_tier[e] = 2;
+        l.ssd_slot[e] = -1;
+    }
+
+    void settle_exchange(const SettleCand & x) {
+        ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: the ring's owners may change below)
+        std::vector<LayerGpu> & lv = tpmx_block(x.b);
+        LayerGpu & l = lv[0];
+        const uint32_t h = x.hot, c = x.cold;
+        if (x.di < 0) {   // the pool leg: h from the NVMe tier into c's pool slot, c to the NVMe tier
+            uint8_t * up = const_cast<uint8_t *>(l.helper_up_ptrs_h[c]);
+            uint8_t * dn = const_cast<uint8_t *>(l.helper_dn_ptrs_h[c]);
+            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+            map_h2d(up, l.h_up_src + (size_t) h * l.up_stride, l.up_stride);
+            map_h2d(dn, l.h_dn_src + (size_t) h * l.dn_stride, l.dn_stride);
+            settle_off_nvme(l, h);
+            l.helper_up_ptrs_h[c] = nullptr;
+            l.helper_dn_ptrs_h[c] = nullptr;
+            settle_to_nvme(l, c);
+            l.helper_up_ptrs_h[h] = up;
+            l.helper_dn_ptrs_h[h] = dn;
+            l.exp_loc[h]  = 1;
+            l.exp_tier[h] = 0;
+            ++settle_n_pool_;
+        } else {          // the card leg: h onto card di in c's slot, c where h was
+            LayerGpu & lc = lv[(size_t) x.di];
+            uint8_t * up = const_cast<uint8_t *>(lc.up_ptrs_h[c]);
+            uint8_t * dn = const_cast<uint8_t *>(lc.dn_ptrs_h[c]);
+            cudaSetDevice(devs_[(size_t) x.di].runtime);
+            map_h2d(up, l.h_up_src + (size_t) h * l.up_stride, l.up_stride);
+            map_h2d(dn, l.h_dn_src + (size_t) h * l.dn_stride, l.dn_stride);
+            lc.up_ptrs_h[c] = nullptr;
+            lc.dn_ptrs_h[c] = nullptr;
+            l.exp_lead[c]   = (int8_t) -1;
+            if (l.exp_loc[h] == 1) {
+                if (l.helper_up_direct && l.helper_dn_direct) {
+                    l.helper_up_ptrs_h[c] = l.helper_up_direct + (size_t) c * l.up_stride;
+                    l.helper_dn_ptrs_h[c] = l.helper_dn_direct + (size_t) c * l.dn_stride;
+                } else {
+                    uint8_t * pup = const_cast<uint8_t *>(l.helper_up_ptrs_h[h]);
+                    uint8_t * pdn = const_cast<uint8_t *>(l.helper_dn_ptrs_h[h]);
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    map_h2d(pup, l.h_up_src + (size_t) c * l.up_stride, l.up_stride);
+                    map_h2d(pdn, l.h_dn_src + (size_t) c * l.dn_stride, l.dn_stride);
+                    l.helper_up_ptrs_h[c] = pup;
+                    l.helper_dn_ptrs_h[c] = pdn;
+                }
+                l.helper_up_ptrs_h[h] = nullptr;
+                l.helper_dn_ptrs_h[h] = nullptr;
+                l.exp_loc[c]  = 1;
+                l.exp_tier[c] = 0;
+            } else {
+                settle_off_nvme(l, h);
+                settle_to_nvme(l, c);
+            }
+            lc.up_ptrs_h[h] = up;   // (after the NVMe side: on the first card that is the same table)
+            lc.dn_ptrs_h[h] = dn;
+            l.exp_loc[h]  = 0;
+            l.exp_tier[h] = 0;
+            l.exp_lead[h] = (int8_t) x.di;
+            for (RingEvSlab & s : ring_ev_) {   // (MAYA_NC_KV_RING_GROW: a slab's slot now holds h)
+                if (s.blk != x.b || s.di != x.di || !s.buf) { continue; }
+                for (int32_t & se : s.slot_eid) { if (se == (int32_t) c) { se = (int32_t) h; } }
+            }
+            ++settle_n_card_;
+        }
+        ring_upload_tables(x.b);
+    }
+
+    void settle_spell_end(bool stopped) {
+        settle_spell_ = false;
+        const uint32_t n = settle_n_card_ + settle_n_pool_;
+        if (n == 0) { return; }
+        settle_all_card_ += settle_n_card_;
+        settle_all_pool_ += settle_n_pool_;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settle_t0_).count();
+        std::fprintf(stderr, "maya-nemochonk: idle settle: %u experts onto the cards, %u into the helper's pool, %.0f ms "
+                             "(%llu / %llu in all)%s\n",
+                     settle_n_card_, settle_n_pool_, ms, (unsigned long long) settle_all_card_,
+                     (unsigned long long) settle_all_pool_, stopped ? "; a request stopped it" : "");
+        if (profile_save_s_ > 0 && !profile_path_.empty()) {   // (MAYA_NC_PROFILE_SAVE_S: a restart starts settled)
+            save_expert_profile();
+            profile_saved_at_      = std::chrono::steady_clock::now();
+            profile_saved_lookups_ = mixed_lookups_;
+        }
+    }
+
+    bool idle_work(const std::function<bool()> & waiting) override {
+        if (!settle_on_) { return false; }
+        if (waiting()) {
+            if (settle_spell_) { settle_spell_end(true); }
+            return false;
+        }
+        if (!settle_spell_) {
+            settle_spell_  = true;
+            settle_t0_     = std::chrono::steady_clock::now();
+            settle_n_card_ = settle_n_pool_ = 0;
+            drain_mixed_helper_if_needed();
+            if (ssd_late_.active) { resolve_ssd_late(devs_[0]); }
+            for (size_t di = 0; di < devs_.size(); ++di) {
+                cudaSetDevice(devs_[di].runtime);
+                NCCK(cudaDeviceSynchronize());
+            }
+            settle_fold_prompt();
+        }
+        std::vector<SettleCand> cands;
+        for (int made = 0; made < settle_batch_; ++made) {
+            cands.clear();
+            for (uint32_t b = 0; b <= n_layer_; ++b) { settle_block_cands(b, cands); }
+            if (cands.empty()) {
+                settle_spell_end(false);
+                cudaSetDevice(devs_[0].runtime);
+                return false;
+            }
+            const SettleCand * best = &cands[0];
+            for (const SettleCand & x : cands) { if (x.gain > best->gain) { best = &x; } }
+            settle_exchange(*best);
+            if (waiting()) {
+                settle_spell_end(true);
+                cudaSetDevice(devs_[0].runtime);
+                return false;
+            }
+        }
+        cudaSetDevice(devs_[0].runtime);
+        return true;
+    }
+
+    // MAYA_NC_PROFILE_SAVE (with the settle on): block b's hit counts as the profile file gets them - the same counts,
+    // dealt again in the order the experts are placed now (the cards, the helper's pool, the RAM tier, the NVMe tier;
+    // the hotter first in each), each count made distinct, so that the next load's ranking places them as now
+    std::vector<uint64_t> settle_profile_row(uint32_t b, const std::vector<uint64_t> & hits) const {
+        const LayerGpu * lp = nullptr;
+        if (b < n_layer_ && b < layers_tp_.size() && !layers_tp_[b].empty()) { lp = &layers_tp_[b][0]; }
+        if (b == n_layer_ && !mtp_tp_.empty()) { lp = &mtp_tp_[0]; }
+        if (!lp || lp->exp_loc.size() != n_exp_ || hits.size() != n_exp_ || b >= settle_heat_.size() ||
+            settle_heat_[b].size() != n_exp_) {
+            return hits;
+        }
+        const LayerGpu & l = *lp;
+        auto cls = [&](uint32_t e) { return l.exp_loc[e] == 0 ? 0 : l.exp_loc[e] == 1 ? 1 : l.exp_tier[e] == 1 ? 2 : 3; };
+        auto heat = [&](uint32_t e) { return settle_heat_[b][e] + settle_ph_[b][e]; };
+        std::vector<uint32_t> order(n_exp_);
+        for (uint32_t e = 0; e < n_exp_; ++e) { order[e] = e; }
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t c) {
+            return cls(a) != cls(c) ? cls(a) < cls(c) : heat(a) > heat(c);
+        });
+        std::vector<uint64_t> vals = hits;
+        std::sort(vals.begin(), vals.end(), std::greater<uint64_t>());
+        std::vector<uint64_t> out(n_exp_, 0);
+        for (uint32_t i = 0; i < n_exp_; ++i) { out[order[i]] = vals[i] + (uint64_t) (n_exp_ - i); }
+        return out;
     }
 
     void restore_kv_ring_slots(SeqGpu::KvSt & kv, int64_t keep_len, int64_t old_len, int mode, cudaStream_t stream = 0) {
