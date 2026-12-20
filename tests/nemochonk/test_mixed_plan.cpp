@@ -338,6 +338,32 @@ void test_tp_mixed_plan() {
         const auto q = nc::plan_tp_mixed({1ull * GiB}, 1ull * GiB, none, {});
         assert(q.total_lead_exp == 0 && q.total_helper_exp == 0 && q.total_overflow_exp == 0);
     }
+    // h) MAYA_NC_HELPER_DRAFT=1 (the MTP block's share on the cards 0, its experts MXFP4: 11.16 MiB, not the trunk's
+    //    8.3): the cards hold what they hold without a drafter, the helper's pool takes the drafter's 512 first and
+    //    the trunk's experts the rest of it
+    {
+        nc::mixed_model_costs mh = mc;
+        mh.mtp_pair_bytes = 11698176ull;
+        mh.mtp_exp_bytes  = 512ull * mh.mtp_pair_bytes;
+        nc::mixed_plan_options o;
+        o.mtp_lead_exp_pct = 0;
+        const std::vector<uint64_t> lead_free = {14ull * GiB, 15ull * GiB};
+        const uint64_t helper_free = 100ull * GiB;
+        const auto p  = nc::plan_tp_mixed(lead_free, helper_free, mh, o);
+        const auto p0 = nc::plan_tp_mixed(lead_free, helper_free, make_flash_tp_costs(false), {});
+        assert(p.mtp_lead_exp[0] == 0 && p.mtp_lead_exp[1] == 0 && p.mtp_helper_exp == 512);
+        assert(p.total_lead_exp == p0.total_lead_exp);
+        for (size_t i = 0; i < 2; ++i) {
+            for (uint32_t il = 0; il < mc.n_layer; ++il) { assert(p.lead_exp[i][il] == p0.lead_exp[i][il]); }
+        }
+        // the trunk's pool share less the drafter's bytes, to the last whole expert
+        const uint64_t drafter_b = 512ull * mh.mtp_pair_bytes;
+        assert(p.total_helper_exp == (helper_free - drafter_b) / pb);
+        assert(p.total_overflow_exp == p0.total_overflow_exp + (p0.total_helper_exp - p.total_helper_exp));
+        // a pool smaller than the drafter: it takes what fits, the trunk gets none of the pool
+        const auto q = nc::plan_tp_mixed(lead_free, 2ull * GiB, mh, o);
+        assert(q.mtp_helper_exp == (uint32_t) ((2ull * GiB) / mh.mtp_pair_bytes) && q.total_helper_exp == 0);
+    }
     std::cout << "[PASS] Tensor-parallel leads + helper (plan_tp_mixed)\n";
 }
 

@@ -949,8 +949,16 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             // MAYA_NC_MTP_SHARE=1: the drafter drafts with the trunk's token embedding and output head, not the
             // copies in its file (a drafter file carries both: 2 x vocab x embedding, 3.1 GB at Q8_0 for Flash, the
             // memory of ~380 experts). Every draft is checked by the trunk, so the output is the same either way;
-            // only the share of accepted drafts can move.
-            const bool share = std::getenv("MAYA_NC_MTP_SHARE") != nullptr && std::atoi(std::getenv("MAYA_NC_MTP_SHARE")) == 1;
+            // only the share of accepted drafts can move.  MAYA_NC_HELPER_DRAFT=1 with MAYA_NC_TP_MIXED=1 shares them
+            // too (the drafter's own copies would be the cards' largest drafter cost), unless MAYA_NC_MTP_SHARE says
+            // otherwise (0: the file's own copies).
+            auto env_is = [](const char * k, int v) {
+                const char * e = std::getenv(k);
+                return e != nullptr && *e != '\0' && std::atoi(e) == v;
+            };
+            const char * share_env = std::getenv("MAYA_NC_MTP_SHARE");
+            const bool   share_hd  = env_is("MAYA_NC_HELPER_DRAFT", 1) && env_is("MAYA_NC_TP_MIXED", 1);
+            const bool   share     = (share_env != nullptr && *share_env != '\0') ? std::atoi(share_env) == 1 : share_hd;
             if (const gguf_tensor * te = share ? nullptr : opt_in(*mf, "token_embd.weight", {E, hp.n_vocab})) {
                 m->mtp_token_embd = te;
             }
@@ -959,7 +967,7 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             }
             if (share) {
                 std::fprintf(stderr, "maya-nemochonk: MTP drafter with the trunk's token embedding and output head "
-                                     "(MAYA_NC_MTP_SHARE=1)\n");
+                                     "(%s)\n", share_hd && share_env == nullptr ? "MAYA_NC_HELPER_DRAFT=1" : "MAYA_NC_MTP_SHARE=1");
             }
             hp.n_nextn = 1;
             hp.n_layer_all = hp.n_layer + 1;

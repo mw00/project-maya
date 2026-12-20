@@ -20394,6 +20394,16 @@ class cuda_backend final : public backend {
         }
         // (MAYA_NC_TP_MIXED=1 keeps the experts whole, on the cards' and the helper's pointer tables: any type runs)
         tp_mixed_ = (env_flag("MAYA_NC_TP_MIXED") == 1);
+        if (env_flag("MAYA_NC_HELPER_DRAFT") == 1) {
+            if (!tp_mixed_) {
+                std::fprintf(stderr, "nemochonk: MAYA_NC_HELPER_DRAFT ignored: it needs MAYA_NC_TP_MIXED=1 (elsewhere "
+                                     "MAYA_NC_MTP_EXPERTS_LEAD=0 and MAYA_NC_MTP_SHARE=1 place the drafter)\n");
+            } else if (!mtp_) {
+                std::fprintf(stderr, "nemochonk: MAYA_NC_HELPER_DRAFT: no drafter loaded, nothing to place\n");
+            } else {
+                helper_draft_ = true;
+            }
+        }
         tpmx_late_part_ = tp_mixed_ && env_flag("MAYA_NC_MOE_LATE_PART") == 1;
         if (tpmx_late_part_) {
             std::fprintf(stderr, "nemochonk: MAYA_NC_MOE_LATE_PART: a decode MoE block's card partials are all-reduced "
@@ -20975,6 +20985,9 @@ class cuda_backend final : public backend {
         // MAYA_NC_MTP_EXPERTS_LEAD=pct: the share of the MTP block's experts on lead 0 (the cap above holds every
         // block of every lead card to one share; this one leaves the trunk blocks uncapped)
         mopt_sel.mtp_lead_exp_pct     = env_pct("MAYA_NC_MTP_EXPERTS_LEAD");
+        // (MAYA_NC_HELPER_DRAFT=1: none of the drafter's experts on the cards - the helper's pool takes them first,
+        //  plan_tp_mixed step 3 - unless MAYA_NC_MTP_EXPERTS_LEAD names a share)
+        if (helper_draft_ && mopt_sel.mtp_lead_exp_pct < 0) { mopt_sel.mtp_lead_exp_pct = 0; }
         mopt_sel.expert_cache_mib     = opt.expert_cache_mib;
 
         const size_t qkv_sz = (size_t) std::max<int64_t>({hp.gdp_channels(), H_ * D_, H_ * Vd_, 2 * E_, 1});
@@ -23760,12 +23773,15 @@ class cuda_backend final : public backend {
             output_norm_ = devs_[0].output_norm_tp;
             hc_head_read_ = devs_[0].hc_head_read_tp;
             if (mtp_) {
+                uint64_t              mtp_embd_b = 0;   // (the drafter's own copies, for the account below)
+                std::vector<uint64_t> mtp_head_b((size_t) tp_n_, 0);
                 if (!m.mtp_token_embd || m.mtp_token_embd == m.token_embd) {
                     mtp_token_embd_ = token_embd_;
                 } else {
                     const uint64_t b0_me = uploaded_vram;
                     mtp_token_embd_ = upload_mat_dev(m.mtp_token_embd, 0, uploaded_vram, /*allow_pack=*/false);
                     devs_[0].vram_drafter += uploaded_vram - b0_me;
+                    mtp_embd_b = uploaded_vram - b0_me;
                     total_model_bytes += m.mtp_token_embd->nbytes;
                 }
                 if (!m.mtp_output || m.mtp_output == m.output) {
@@ -23777,9 +23793,50 @@ class cuda_backend final : public backend {
                         const TpShard & sh = devs_[(size_t) di].sh;
                         mtp_output_tp_[(size_t) di] = upload_row_slice(m.mtp_output, di, sh.v0, sh.v_n, uploaded_vram);
                         devs_[(size_t) di].vram_drafter += uploaded_vram - b0_mo;
+                        mtp_head_b[(size_t) di] = uploaded_vram - b0_mo;
                     }
                     total_model_bytes += m.mtp_output->nbytes;
                     mtp_output_shared_ = false;
+                }
+                if (tp_mixed_ && !mtp_tp_.empty()) {
+                    // Where the drafter's memory went: on each card its block (slices + replicated tensors), its
+                    // experts, its own embedding / head; its KV ring a card; its experts in the helper's pool, the
+                    // RAM and NVMe tiers; its host KV (the KV streaming's RAM part, which the helper's pool gave up)
+                    const LayerGpu & pl = mtp_tp_[0];
+                    const bool moe = pl.ffn == ffn_kind::moe && pl.exp_tier.size() == n_exp_;
+                    const uint64_t pb = moe ? pl.up_stride + pl.dn_stride : 0;
+                    auto mib = [](uint64_t b) { return (double) b / (double) (1ull << 20); };
+                    std::string cards;
+                    for (int di = 0; di < tp_n_; ++di) {
+                        uint32_t ne = 0;
+                        if (moe) {
+                            for (uint32_t e = 0; e < n_exp_; ++e) {
+                                if (pl.exp_tier[e] == 0 && pl.exp_loc[e] == 0 && pl.exp_lead[e] == (int8_t) di) { ++ne; }
+                            }
+                        }
+                        const uint64_t exp_b  = (uint64_t) ne * pb;
+                        const uint64_t own_b  = (di == 0 ? mtp_embd_b : 0ull) + mtp_head_b[(size_t) di];
+                        const uint64_t all_b  = devs_[(size_t) di].vram_drafter;
+                        const uint64_t blk_b  = all_b > exp_b + own_b ? all_b - exp_b - own_b : 0ull;
+                        cards += strf_("%scard %d %.0f MiB (block %.0f, %u experts %.0f, embedding + head %.0f)",
+                                       di ? ", " : "", di, mib(all_b), mib(blk_b), ne, mib(exp_b), mib(own_b));
+                    }
+                    uint32_t n_ram = 0, n_ssd = 0;
+                    if (moe) {
+                        for (uint32_t e = 0; e < n_exp_; ++e) {
+                            if (pl.exp_tier[e] == 1) { ++n_ram; }
+                            else if (pl.exp_tier[e] == 2) { ++n_ssd; }
+                        }
+                    }
+                    const uint64_t kv_card = pl.mixer == mixer_kind::gdp ? 0ull : kv_state_bytes;
+                    const uint64_t kv_host = kv_stream_on_ && pl.mixer != mixer_kind::gdp
+                                                 ? kv_ram_planned_bytes_ / (uint64_t) (n_sparse_trunk + 1u) : 0ull;
+                    std::fprintf(stderr,
+                                 "maya-nemochonk: drafter memory%s: %s; KV %.0f MiB a card; helper pool %u experts "
+                                 "%.0f MiB, RAM %u, NVMe %u (%.1f MiB an expert); host KV %.0f MiB\n",
+                                 helper_draft_ ? " (MAYA_NC_HELPER_DRAFT)" : "", cards.c_str(), mib(kv_card),
+                                 moe ? pl.n_helper_exp : 0u, mib((uint64_t) (moe ? pl.n_helper_exp : 0u) * pb), n_ram,
+                                 n_ssd, mib(pb), mib(kv_host));
                 }
             }
         } else {
@@ -28767,6 +28824,12 @@ class cuda_backend final : public backend {
     // holds and is no member: no slice, no all-reduce.  tp_ and mixed_helper_ are both set.  The first card's layer
     // record is the block's primary (prim_layer()): the tiers, the helper's tables, the exchange slot
     bool tp_mixed_ = false;
+    // MAYA_NC_HELPER_DRAFT=1 (with MAYA_NC_TP_MIXED=1 and a drafter): the drafter costs the cards only its block's
+    // sliced and replicated tensors and its KV - its routed experts all go to the helper's pool, ahead of the trunk's
+    // (plan_tp_mixed: the MTP block's share on the cards 0 unless MAYA_NC_MTP_EXPERTS_LEAD says otherwise), and
+    // nc_model.cpp gives it the trunk's token embedding and output head (as MAYA_NC_MTP_SHARE=1).  The helper
+    // computes every drafter pick, through the same exchange as a trunk block's
+    bool helper_draft_ = false;
     // MAYA_NC_MOE_LATE_PART=1 (with MAYA_NC_TP_MIXED=1): a round of at most 8 rows all-reduces the cards' routed
     // partials without the helper's sum, and every card adds the helper's answer after the all-reduce, in the routed
     // norm's launch (tpmx_routed_norm) - the second card no longer waits at the all-reduce for the helper and the first
