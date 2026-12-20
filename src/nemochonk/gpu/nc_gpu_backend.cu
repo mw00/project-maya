@@ -29037,6 +29037,25 @@ class cuda_backend final : public backend {
                                  (double) tiers::AheadReader::advised_bytes().exchange(0) / 1048576.0,
                                  (unsigned long long) ssd_ahead_used_, (unsigned long long) ssd_ahead_unused_);
                 }
+                {   // every NVMe-tier read of the window: the share above 10 GB/s is what the page cache held
+                    const uint64_t rn = tiers::ReadStats::reads().exchange(0);
+                    const uint64_t rb = tiers::ReadStats::bytes().exchange(0);
+                    const uint64_t rt = tiers::ReadStats::ns().exchange(0);
+                    const uint64_t fn = tiers::ReadStats::fast_reads().exchange(0);
+                    const uint64_t fb = tiers::ReadStats::fast_bytes().exchange(0);
+                    const uint64_t ft = tiers::ReadStats::fast_ns().exchange(0);
+                    if (rn > 0) {
+                        const uint64_t sb = rb - fb, st = rt > ft ? rt - ft : 0ull;
+                        std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe reads %llu, %.0f MiB, %.0f ms (reader "
+                                     "threads summed); above 10 GB/s (page cache) %llu reads %.0f MiB = %.1f %% of the "
+                                     "bytes, %.0f ms; the rest %.0f MiB at %.2f GB/s a read, %.0f ms\n",
+                                     (unsigned long long) rn, (double) rb / 1048576.0, (double) rt / 1e6,
+                                     (unsigned long long) fn, (double) fb / 1048576.0,
+                                     rb > 0 ? 100.0 * (double) fb / (double) rb : 0.0, (double) ft / 1e6,
+                                     (double) sb / 1048576.0, st > 0 ? (double) sb / (double) st : 0.0,
+                                     (double) st / 1e6);
+                    }
+                }
                 if (ssd_pf_mode_ != 0) {   // MAYA_NC_SSD_PREFETCH: the ring reader
                     std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe prefetch (%s): %llu experts into the ring "
                                  "(%.0f MiB read), %llu picked; %llu blocks waited for it, %.0f ms\n",

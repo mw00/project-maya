@@ -487,8 +487,24 @@ void test_direct_file_and_profile(const std::filesystem::path & dir) {
         for (int i = 0; i < 4; ++i) {
             jobs.push_back({a.data() + i * 1024, payload.data() + 100 + i * 1024, &df, (uint64_t) (100 + i * 1024), 1024});
         }
+        for (auto * c : {&nc::tiers::ReadStats::reads(), &nc::tiers::ReadStats::bytes(), &nc::tiers::ReadStats::ns(),
+                         &nc::tiers::ReadStats::fast_reads(), &nc::tiers::ReadStats::fast_bytes(),
+                         &nc::tiers::ReadStats::fast_ns()}) {
+            c->store(0);
+        }
         nc::tiers::run_ssd_jobs(jobs, true, /*cached=*/true);
         check(std::memcmp(a.data(), payload.data() + 100, a.size()) == 0, "ssd_jobs_cached_match");
+        // MAYA_NC_TIER_STATS: every job counted once, its bytes; above 10 GB/s = fast (a read and its time)
+        check(nc::tiers::ReadStats::reads().load() == 4 && nc::tiers::ReadStats::bytes().load() == 4096,
+              "read_stats_counts_jobs");
+        check(nc::tiers::ReadStats::fast_reads().load() <= 4 &&
+              nc::tiers::ReadStats::fast_bytes().load() == 1024 * nc::tiers::ReadStats::fast_reads().load(),
+              "read_stats_fast_subset");
+        const uint64_t f0 = nc::tiers::ReadStats::fast_reads().load();
+        nc::tiers::ReadStats::add(1u << 20, 1000);        // 1 MiB in 1 us: ~1 TB/s - the page cache
+        nc::tiers::ReadStats::add(1u << 20, 1000000);     // 1 MiB in 1 ms: ~1 GB/s - the drive
+        check(nc::tiers::ReadStats::reads().load() == 6 && nc::tiers::ReadStats::fast_reads().load() == f0 + 1,
+              "read_stats_fast_vs_drive");
         for (auto & j : jobs) { j.dst = b.data() + (j.dst - a.data()); }
         nc::tiers::run_ssd_jobs(jobs, true, /*cached=*/false);
         check(std::memcmp(a.data(), b.data(), a.size()) == 0, "ssd_jobs_cached_equals_direct");

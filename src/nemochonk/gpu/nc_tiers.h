@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -705,17 +706,48 @@ struct SsdCopyJob {
     size_t          nbytes = 0;
 };
 
+// MAYA_NC_TIER_STATS: every NVMe-tier read run_ssd_jobs makes (an expert's part: the ring fill, the prefetch thread's)
+// - how many, the bytes, the time each took (summed over the reader threads), and those that ran above 10 GB/s: no
+// drive behind this tier does that, so they are the reads the page cache held (MAYA_NC_SSD_CACHED=1).  The rest ran
+// at the drive's speed
+struct ReadStats {
+    static constexpr double kFastBytesPerSec = 10e9;
+    static std::atomic<uint64_t> & reads()      { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & bytes()      { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & ns()         { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & fast_reads() { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & fast_bytes() { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & fast_ns()    { static std::atomic<uint64_t> v{0}; return v; }
+    static void add(uint64_t n, uint64_t t_ns) {
+        reads().fetch_add(1, std::memory_order_relaxed);
+        bytes().fetch_add(n, std::memory_order_relaxed);
+        ns().fetch_add(t_ns, std::memory_order_relaxed);
+        if ((double) n * 1e9 > kFastBytesPerSec * (double) std::max<uint64_t>(1, t_ns)) {
+            fast_reads().fetch_add(1, std::memory_order_relaxed);
+            fast_bytes().fetch_add(n, std::memory_order_relaxed);
+            fast_ns().fetch_add(t_ns, std::memory_order_relaxed);
+        }
+    }
+};
+
 // cached (MAYA_NC_SSD_CACHED): the reads go through the page cache (DirectFile::read_cached) and the mapped fallback
 // keeps its pages - drop_mmap is then not applied
 inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, bool cached = false) {
     if (jobs.empty()) { return; }
     auto run_one = [drop_mmap, cached](const SsdCopyJob & j) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto done = [&]() {
+            ReadStats::add(j.nbytes, (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now() - t0).count());
+        };
         if (j.df && j.df->is_open() &&
             (cached ? j.df->read_cached(j.dst, j.nbytes, j.file_off) : j.df->read_at(j.dst, j.nbytes, j.file_off))) {
+            done();
             return;
         }
         std::memcpy(j.dst, j.mmap_src, j.nbytes);
         if (drop_mmap && !cached) { drop_clean_pages(j.mmap_src, j.nbytes); }
+        done();
     };
     if (jobs.size() < 4) {
         for (const auto & j : jobs) { run_one(j); }
