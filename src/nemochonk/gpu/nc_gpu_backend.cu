@@ -24783,6 +24783,7 @@ class cuda_backend final : public backend {
         // MAYA_NC_TP_FLAG_SYNC: after the tensor-parallel load (the exchange slots exist then; init_helper_exchange)
         if (tp_ && tp_mixed_) { init_tp_flags(); }
         if (tp_ && tp_mixed_) { init_decode_nosync(); }   // (MAYA_NC_DECODE_NOSYNC)
+        report_tp_nvme_blocks();
         weights_bytes_ = uploaded_vram;
         ram_bytes_ += ram_bytes_pinned;
 
@@ -28628,6 +28629,7 @@ class cuda_backend final : public backend {
     SsdLate ssd_late_;
     bool ssd_late_on_ = [] { const char * v = std::getenv("MAYA_NC_SSD_LATE"); return v != nullptr && std::atoi(v) == 1; }();
     uint64_t ssd_late_blocks_ = 0, ssd_late_slow_ = 0;
+    uint64_t ssd_late_all_ = 0;   // (the late checks since the start: MAYA_NC_HOST_CALLS counts them a window)
     // MAYA_NC_SSD_CACHED=1 (opt-in): the NVMe tier's reads into the ring through the page cache
     // (DirectFile::read_cached) instead of O_DIRECT - the same bytes; the hot NVMe experts stay cached in free RAM
     bool ssd_cached_ = [] { const char * v = std::getenv("MAYA_NC_SSD_CACHED"); return v != nullptr && std::atoi(v) == 1; }();
@@ -29028,7 +29030,7 @@ class cuda_backend final : public backend {
     // tensor-parallel leads + helper layout, from the end of one round to the end of the next (the drafter's calls
     // between two rounds count with the next one); one stderr line every N rows.  A prompt round's calls are dropped
     uint64_t hc_base_[nc_hc::N] = {}, hc_sum_[nc_hc::N] = {};
-    uint64_t hc_rows_ = 0, hc_rounds_ = 0, hc_tpf0_ = 0, hc_oth0_ = 0;
+    uint64_t hc_rows_ = 0, hc_rounds_ = 0, hc_tpf0_ = 0, hc_oth0_ = 0, hc_late0_ = 0;
     void hc_round(int T) {
         if (!nc_hc::on) { return; }
         uint64_t now[nc_hc::N];
@@ -29046,7 +29048,7 @@ class cuda_backend final : public backend {
         std::fprintf(stderr, "maya-nemochonk: host calls: %llu rounds, %llu rows; a row: set-device %.0f (skipped %.0f), "
                              "error checks %.0f, memcpy-async %.0f, memcpy %.0f, memset-async %.0f, event-record %.0f, "
                              "stream-wait %.0f, event-sync %.0f, stream-sync %.0f; a round: %.0f calls; helper "
-                             "exchange: %llu blocks by flag, %llu by event\n",
+                             "exchange: %llu blocks by flag, %llu by event; late NVMe checks %llu\n",
                      (unsigned long long) hc_rounds_, (unsigned long long) hc_rows_,
                      (double) hc_sum_[nc_hc::SETDEV] / r, (double) hc_sum_[nc_hc::SETDEV_SKIP] / r,
                      (double) hc_sum_[nc_hc::ERR_CHECK] / r, (double) hc_sum_[nc_hc::MEMCPY_ASYNC] / r,
@@ -29054,12 +29056,14 @@ class cuda_backend final : public backend {
                      (double) hc_sum_[nc_hc::EV_RECORD] / r, (double) hc_sum_[nc_hc::STREAM_WAIT] / r,
                      (double) hc_sum_[nc_hc::EV_SYNC] / r, (double) hc_sum_[nc_hc::STREAM_SYNC] / r,
                      (double) (tot - hc_sum_[nc_hc::SETDEV_SKIP]) / n,
-                     (unsigned long long) (tpf_blocks_ - hc_tpf0_), (unsigned long long) (tpf_other_ - hc_oth0_));
+                     (unsigned long long) (tpf_blocks_ - hc_tpf0_), (unsigned long long) (tpf_other_ - hc_oth0_),
+                     (unsigned long long) (ssd_late_all_ - hc_late0_));
         for (int i = 0; i < nc_hc::N; ++i) { hc_sum_[i] = 0; }
         hc_rows_ = 0;
         hc_rounds_ = 0;
         hc_tpf0_ = tpf_blocks_;
         hc_oth0_ = tpf_other_;
+        hc_late0_ = ssd_late_all_;
     }
 
     // MAYA_NC_PROFILE_SAVE_S=N (opt-in): the mixed layout's expert profile is also written every N seconds of use.
@@ -29380,6 +29384,36 @@ class cuda_backend final : public backend {
     // (i = n_layer_: the drafter block), 2 n_layer_ + 2 / + 3 for the second pass's delta tables
     const uint8_t ** ns_tbl(size_t slot) const { return ns_tbl_h_ + slot * (size_t) n_exp_; }
 
+    // The tensor-parallel leads + helper layout with NVMe-tier experts: one start line that says, term by term, how
+    // many MoE blocks with NVMe experts take the late check of a decode round (MAYA_NC_SSD_LATE=1: the helper
+    // computes the block's overflow, EXL3 experts, the helper's tables) and how many may go by flag
+    // (MAYA_NC_TP_FLAG_SYNC=1: tpf_layer_ok at one row).  A block with NVMe experts that fails a term keeps the early
+    // check (the first card's ids read back, its stream drained) and the event exchange - the line names the term
+    void report_tp_nvme_blocks() const {
+        if (!tp_ || !tp_mixed_ || !any_ssd_) { return; }
+        uint32_t n_moe = 0, n_ssd = 0, n_ovf = 0, n_exl3 = 0, n_tbl = 0, n_late = 0, n_flag = 0;
+        auto count = [&](const LayerGpu & l) {
+            if (l.ffn != ffn_kind::moe || !l.has_helper) { return; }
+            ++n_moe;
+            if (tpf_on_ && tpf_layer_ok(l, 1)) { ++n_flag; }
+            if (!l.has_ssd) { return; }
+            ++n_ssd;
+            const bool ovf = l.ovf_helper, ex3 = exl3_layer(l);
+            const bool tbl = l.helper_up_table_d != nullptr && l.helper_dn_table_d != nullptr;
+            n_ovf += ovf ? 1u : 0u;
+            n_exl3 += ex3 ? 1u : 0u;
+            n_tbl += tbl ? 1u : 0u;
+            n_late += (ssd_late_on_ && ovf && ex3 && tbl) ? 1u : 0u;
+        };
+        for (uint32_t il = 0; il < n_prim_layers(); ++il) { count(prim_layer(il)); }
+        if (mtp_ && !mtp_tp_.empty()) { count(mtp_tp_[0]); }
+        std::string flag;
+        if (tpf_on_) { flag = "; by flag (MAYA_NC_TP_FLAG_SYNC): " + std::to_string(n_flag) + " of " + std::to_string(n_moe); }
+        std::fprintf(stderr, "maya-nemochonk: tp-mixed NVMe check: %u of %u MoE blocks have NVMe experts; the late check "
+                             "(MAYA_NC_SSD_LATE %s): %u of them (helper overflow %u, EXL3 %u, helper tables %u)%s\n",
+                     n_ssd, n_moe, ssd_late_on_ ? "on" : "off", n_late, n_ovf, n_exl3, n_tbl, flag.c_str());
+    }
+
     // MAYA_NC_TP_FLAG_SYNC=1: the flag words of every exchange slot, mapped on every lead card and the helper.  Needs
     // the zero-copy request and answer (the default with an integrated helper).  Off when anything is missing
     void init_tp_flags() {
@@ -29537,6 +29571,8 @@ class cuda_backend final : public backend {
                 if (ssd_late_on_) {   // MAYA_NC_SSD_LATE=1: the blocks checked late, and those that had to read
                     std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: %llu blocks, %llu with a read\n",
                                  (unsigned long long) ssd_late_blocks_, (unsigned long long) ssd_late_slow_);
+                } else if (tp_mixed_ && any_ssd_) {   // (the layout's NVMe blocks all took the early check)
+                    std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: off (MAYA_NC_SSD_LATE unset)\n");
                 }
                 if (ssd_cached_) {   // MAYA_NC_SSD_CACHED / MAYA_NC_SSD_AHEAD: the ring, the page cache, the lookahead
                     std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe ring hits %llu; page-cache path: cached %.0f MiB "
@@ -34662,6 +34698,7 @@ class cuda_backend final : public backend {
             NCCK(cudaEventSynchronize(lead.ev_req[p.slot]));
         }
         ++ssd_late_blocks_;
+        ++ssd_late_all_;
         ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: prompt batches only - nothing is pending in a round)
         std::vector<int32_t> miss;
         ssd_ring_lookup(l, p.h_ids, p.T * (int) k_, miss);
