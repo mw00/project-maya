@@ -322,6 +322,34 @@ void test_lfu(const Model& m) {
     EXPECT(!st.has(1, 4) && st.has(1, 5));
 }
 
+void test_hyp(const Model& m) {
+    Mk k;
+    k.slots = 4;
+    k.policy = ExpertStore::kHyp;
+    ExpertStore st;
+    EXPECT(make_store(m, k, st));
+    // Expert 0 gets heat 2 early then ages while 1, 2, 3 keep gaining heat and recency.
+    for (int e : {0, 0, 1, 2, 3}) ask(st, m, 1, {e});
+    // acquire(..., false) must not refresh expert 0's recency or heat.
+    const int s0 = st.acquire(1, 0, false);
+    EXPECT(s0 >= 0);
+    st.unpin(s0);
+    // After 5 rounds, expert 0 has heat/(age+1) = 2/19 while 1, 2, 3 have 6/3, 6/2, and 6/1.
+    for (int round = 0; round < 5; ++round)
+        for (int e : {1, 2, 3}) ask(st, m, 1, {e});
+    ask(st, m, 1, {4});
+    EXPECT(!st.has(1, 0) && st.has(1, 1) && st.has(1, 2) && st.has(1, 3) && st.has(1, 4));
+    // Pinning 3 slots forces eviction of the single unpinned slot (fallback path if sampling hits pinned slots).
+    const std::vector<int> three = {1, 2, 3};
+    ExpertStore::Hold h;
+    st.begin(1, three.data(), 3, h);
+    std::vector<int> out;
+    while (st.next(h, out, true)) {}
+    ask(st, m, 1, {5});
+    EXPECT(st.has(1, 1) && st.has(1, 2) && st.has(1, 3) && st.has(1, 5) && !st.has(1, 4));
+    st.release(h);
+}
+
 void test_pinned(const Model& m) {
     Mk k;
     k.slots = 4;
@@ -743,6 +771,7 @@ int main(int argc, char** argv) {
     test_direct_efault(m);
     test_lru(m);
     test_lfu(m);
+    test_hyp(m);
     test_pinned(m);
     test_queue(m);
     test_preload(m);

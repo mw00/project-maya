@@ -66,7 +66,7 @@ public:
         std::vector<os::fd_t> buf, direct;
         std::vector<std::string> paths;
     };
-    enum Policy { kLru = 0, kLfu = 1 };
+    enum Policy { kLru = 0, kLfu = 1, kHyp = 2 };
     /// (tests) a read about to start
     struct ReadNote {
         int layer, e, r;
@@ -83,6 +83,7 @@ public:
         int readers = 8;                       // reading threads
         float decay = 0.9f;                    // lfu: a layer's heats x decay every `decay_every` asks of the layer
         int decay_every = 256;
+        int hyp_k = 64;                        // hyp: random candidates sampled per eviction (O(1))
         // (Windows) each reader its own FILE_FLAG_NO_BUFFERING handles (os::open_unbuffered) - Windows' unbuffered
         // reads of a mapped file take a slow path (ds4_os.hpp), so off by default there: the buffered handles
         bool unbuffered = false;
@@ -429,8 +430,11 @@ public:
                         counts_.hits.fetch_add(1, std::memory_order_relaxed);
                     }
                     ++sp.pin;
-                    unlink(s);
-                    link_back(s);
+                    sp.last_ask = ++ask_clock_;
+                    if (cfg_.policy != kHyp) {
+                        unlink(s);
+                        link_back(s);
+                    }
                     h.slot[(size_t) i] = s;
                     h.st[(size_t) i] = sp.state == kReady ? kHit : kMiss;
                     continue;
@@ -647,7 +651,7 @@ public:
 
     /// (layer, e) here and read: its slot pinned (an ask - the policy sees it), else -1.  mat_of() reads it until
     /// unpin().  Nothing is read for an expert not here.
-    int acquire(int layer, int e) {
+    int acquire(int layer, int e, bool touch = true) {
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return -1;
         std::lock_guard<std::mutex> lk(mu_);
         const int s = where_[(size_t) layer][(size_t) e];
@@ -655,16 +659,21 @@ public:
         settle(s);
         Slot& sp = slots_[(size_t) s];
         if (sp.state != kReady || sp.layer != layer || sp.e != e) return -1;
-        ask(layer, e);
+        if (touch) ask(layer, e);
         if (sp.guess) {
             counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
             sp.guess = false;
-        } else {
+        } else if (touch) {
             counts_.hits.fetch_add(1, std::memory_order_relaxed);
         }
         ++sp.pin;
-        unlink(s);
-        link_back(s);
+        if (touch) {
+            sp.last_ask = ++ask_clock_;
+            if (cfg_.policy != kHyp) {
+                unlink(s);
+                link_back(s);
+            }
+        }
         return s;
     }
     const uint8_t* mat_of(int s, int r) const {
@@ -800,6 +809,7 @@ private:
         int layer = -1, e = -1, pin = 0;
         uint8_t state = kFree;              // (mu_)
         bool guess = false;                 // read on a guess, not asked for since
+        uint64_t last_ask = 0;
         int prev = -1, next = -1;           // the policy's order (oldest first): every slot not free
         std::atomic<int> left{0};           // its matrices' reads still to land
         std::atomic<bool> bad{false};       // a read failed
@@ -890,6 +900,7 @@ private:
         sp.e = e;
         sp.pin = pin;
         sp.guess = guess;
+        sp.last_ask = ++ask_clock_;
         sp.state = kLoading;
         sp.bad.store(false, std::memory_order_relaxed);
         sp.left.store(3, std::memory_order_release);
@@ -961,8 +972,36 @@ private:
     }
     // the slot to give up in class k: the oldest unpinned read one (lru), or of those the lowest heat (lfu).
     // -1: none - or a landed read failed on the way and freed its slot (mu_ held)
+    float hyp_score(const Slot& sp) const {
+        const uint64_t age = ask_clock_ >= sp.last_ask ? ask_clock_ - sp.last_ask + 1 : 1;
+        return heat_[(size_t) sp.layer][(size_t) sp.e] / (float) age;
+    }
     int victim(int k, bool for_guess = false) {
         SClass& sc = classes_[(size_t) k];
+        if (cfg_.policy == kHyp && !for_guess && sc.nalloc > 0) {
+            const int n_sample = std::max(1, std::min(256, cfg_.hyp_k));
+            int best = -1;
+            float bs = 0.0f;
+            for (int i = 0; i < n_sample; ++i) {
+                hyp_rng_ ^= hyp_rng_ << 13;
+                hyp_rng_ ^= hyp_rng_ >> 7;
+                hyp_rng_ ^= hyp_rng_ << 17;
+                const int s = (int) (sc.first + (hyp_rng_ % sc.nalloc));
+                Slot& sp = slots_[(size_t) s];
+                if (sp.state == kLoading) {
+                    settle(s);
+                    if (!sc.free.empty()) return -1;
+                }
+                if (sp.state == kReady && sp.pin == 0) {
+                    const float scv = hyp_score(sp);
+                    if (best < 0 || scv < bs) {
+                        best = s;
+                        bs = scv;
+                    }
+                }
+            }
+            if (best >= 0) return best;
+        }
         int best = -1, best_g = -1;
         float bh = 0.0f;
         for (int s = sc.head; s >= 0;) {
@@ -975,7 +1014,8 @@ private:
             if (sp.state == kReady && sp.pin == 0) {
                 if (cfg_.policy == kLru) return s;
                 if (for_guess && sp.guess && best_g < 0) best_g = s;
-                const float h = heat_[(size_t) sp.layer][(size_t) sp.e];
+                const float h = (cfg_.policy == kHyp && !for_guess) ? hyp_score(sp)
+                                                                    : heat_[(size_t) sp.layer][(size_t) sp.e];
                 if (best < 0 || h < bh) {
                     best = s;
                     bh = h;
@@ -1169,6 +1209,8 @@ private:
     std::condition_variable w_cv_;
     bool w_quit_ = false;
     std::thread w_th_;
+    uint64_t ask_clock_ = 0;
+    uint64_t hyp_rng_ = 0x9e3779b97f4a7c15ull;
     Counts counts_;
 };
 
