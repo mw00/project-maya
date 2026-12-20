@@ -31,8 +31,8 @@ struct Pull {
     unsigned long long t_beg, t_end;   // the device's clock (ns) when it saw the pull, when its last block was done
     unsigned long long dst[kSlots];    // (0: its staging slot) where pick i lands - a recent slot it then stays in
 };
-// the fetch kernel's device flags: the pull, each pick's matrices, then the blocks done (the last one sets Pull::done)
-constexpr int kPullCnt = 1 + kSlots * 3, kPullFlags = kPullCnt + 1;
+// the fetch kernel's device flags: the pull, each pick's matrices, the blocks done, and all-ready fast flag
+constexpr int kPullCnt = 1 + kSlots * 3, kPullFast = kPullCnt + 1, kPullFlags = kPullFast + 1;
 
 /// A layer's matrices in its blob: offsets and bytes (each a multiple of 16 when rounded up: the slots' matrices start
 /// 256-aligned, the copy may run into the padding after one)
@@ -70,7 +70,7 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
                                                            unsigned long long* plan2, int k, unsigned long long* wplan,
                                                            int went) {
     __shared__ unsigned long long s_src[kSlots], s_mat[kSlots][3], s_dst[kSlots];
-    __shared__ unsigned s_bad[kSlots];
+    __shared__ unsigned s_bad[kSlots], s_fast;
     const int tid = threadIdx.x;
     volatile const Pull* vp = (volatile const Pull*) p;
     volatile unsigned* df = dflag;
@@ -79,12 +79,23 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             while (vp->seq != seq) pull_nap();
             __threadfence_system();
             ((volatile Pull*) p)->t_beg = pull_clock();
+            unsigned all_ready = 1u;
+            for (int i = 0; i < k; ++i) {
+                if (vp->src[i] == 0ull) continue;
+                if (vp->ready[i][0] != seq || vp->ready[i][1] != seq || vp->ready[i][2] != seq || vp->bad[i] != 0u) {
+                    all_ready = 0u;
+                    break;
+                }
+            }
+            df[kPullFast] = all_ready;
+            __threadfence();
             df[0] = seq;
             __threadfence();
         } else {
             while (df[0] != seq) pull_nap();
             __threadfence();
         }
+        s_fast = df[kPullFast];
     }
     __syncthreads();
     if (tid < kSlots) {
@@ -94,29 +105,57 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
         s_bad[tid] = 0u;
     }
     __syncthreads();
-    for (int i = 0; i < k; ++i) {
-        if (s_src[i] == 0ull) continue;
-        for (int r = 0; r < 3; ++r) {
-            const int f = 1 + 3 * i + r;
-            if (tid == 0) {
-                if (blockIdx.x == 0) {
-                    while (vp->ready[i][r] != seq) pull_nap();
-                    __threadfence_system();
-                    df[f] = vp->bad[i] != 0u ? ~seq : seq;   // (a failed read: ~seq - no other request's seq soon)
-                    __threadfence();
+    const bool contig_ok = m.off[0] == 0 && m.off[1] == m.bytes[0] && m.off[2] == m.bytes[0] + m.bytes[1] &&
+                           (m.bytes[0] & 15) == 0 && (m.bytes[1] & 15) == 0;
+    const size_t total_n16 = (m.bytes[0] + m.bytes[1] + m.bytes[2] + 15) / 16;
+    if (s_fast != 0u) {
+        if (copy) {
+            const size_t step = (size_t) gridDim.x * blockDim.x;
+            const size_t base = (size_t) blockIdx.x * blockDim.x + tid;
+            for (int i = 0; i < k; ++i) {
+                if (s_src[i] == 0ull) continue;
+                const bool slot_contig = contig_ok && s_mat[i][0] != 0ull &&
+                                         s_mat[i][1] == s_mat[i][0] + m.bytes[0] &&
+                                         s_mat[i][2] == s_mat[i][0] + m.bytes[0] + m.bytes[1];
+                if (slot_contig) {
+                    const uint4* src = (const uint4*) s_mat[i][0];
+                    uint4* dst = (uint4*) s_dst[i];
+                    for (size_t j = base; j < total_n16; j += step) dst[j] = src[j];
                 } else {
-                    while (df[f] != seq && df[f] != ~seq) pull_nap();
-                    __threadfence();
+                    for (int r = 0; r < 3; ++r) {
+                        const uint4* src = (const uint4*) (s_mat[i][r] != 0ull ? s_mat[i][r] : s_src[i] + m.off[r]);
+                        uint4* dst = (uint4*) (s_dst[i] + m.off[r]);
+                        const size_t n16 = (m.bytes[r] + 15) / 16;
+                        for (size_t j = base; j < n16; j += step) dst[j] = src[j];
+                    }
                 }
-                if (df[f] != seq) s_bad[i] = 1u;
             }
-            __syncthreads();
-            if (s_bad[i] || !copy) continue;
-            const uint4* src = (const uint4*) (s_mat[i][r] != 0ull ? s_mat[i][r] : s_src[i] + m.off[r]);
-            uint4* dst = (uint4*) (s_dst[i] + m.off[r]);
-            const size_t n16 = (m.bytes[r] + 15) / 16;
-            for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n16; j += (size_t) gridDim.x * blockDim.x)
-                dst[j] = src[j];
+        }
+    } else {
+        for (int i = 0; i < k; ++i) {
+            if (s_src[i] == 0ull) continue;
+            for (int r = 0; r < 3; ++r) {
+                const int f = 1 + 3 * i + r;
+                if (tid == 0) {
+                    if (blockIdx.x == 0) {
+                        while (vp->ready[i][r] != seq) pull_nap();
+                        __threadfence_system();
+                        df[f] = vp->bad[i] != 0u ? ~seq : seq;   // (a failed read: ~seq - no other request's seq soon)
+                        __threadfence();
+                    } else {
+                        while (df[f] != seq && df[f] != ~seq) pull_nap();
+                        __threadfence();
+                    }
+                    if (df[f] != seq) s_bad[i] = 1u;
+                }
+                __syncthreads();
+                if (s_bad[i] || !copy) continue;
+                const uint4* src = (const uint4*) (s_mat[i][r] != 0ull ? s_mat[i][r] : s_src[i] + m.off[r]);
+                uint4* dst = (uint4*) (s_dst[i] + m.off[r]);
+                const size_t n16 = (m.bytes[r] + 15) / 16;
+                for (size_t j = (size_t) blockIdx.x * blockDim.x + tid; j < n16; j += (size_t) gridDim.x * blockDim.x)
+                    dst[j] = src[j];
+            }
         }
     }
     __syncthreads();
