@@ -5,6 +5,8 @@
 // portable device code compiled as C++, a block's threads as threads) against the scalar reference of nc_exl3.cpp:
 //   - exl3_gpu_launch_dense: 1 .. 8 rows, the block sizes for 1 / 2 / 4 / 8 rows, K 4 / 5 / 6 / 8, the squared ReLU,
 //     a row permutation, the input split with its reduce kernel, several matrices and two K in one call;
+//   - a prompt batch 8 rows a launch (the backend's path without the BF16 rows): permuted, split, strides wider
+//     than the rows, every row the bits of the row launched alone;
 //   - a row's result does not depend on the rows beside it (a window's token is the token path's, bit for bit);
 //   - exl3_gpu_launch_dense_rows: the matrix as BF16 rows, with and without the permutation, whole and in strips;
 //   - exl3_rows_part / exl3_cols_part (nc_exl3.h; a tensor-parallel card's share of a matrix): a part's product is
@@ -162,6 +164,55 @@ std::vector<std::vector<float>> run_dense(const char * what, std::mt19937 & rng,
     return out;
 }
 
+// A prompt batch through the decode kernels, as the backend's launch_dense_exl3_rows does it without the BF16 rows:
+// T rows, 8 a launch, each launch at its rows of x and y (strides wider than the rows), the same split scratch for
+// every launch - against the reference, and each row against the row launched alone, bit for bit.
+void run_chunks(const char * what, std::mt19937 & rng, const mat & m, bool act, int T, int want_blocks) {
+    const int xs = m.n_in + 3, ystr = m.n_out + 5;
+    std::vector<float> x((size_t) T * xs), y((size_t) T * ystr, -777.0f), part((size_t) 1 << 16, 0.0f);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float & f : x) { f = nd(rng); }
+    auto job = [&](const float * xr, float * yr) {
+        nc::exl3_dense_job q{};
+        q.type = m.type;
+        q.blob = m.blob.data();
+        q.n_in = m.n_in;
+        q.n_out = m.n_out;
+        q.x = xr;
+        q.x_stride = xs;
+        q.y = yr;
+        q.y_stride = ystr;
+        q.row_perm = m.perm.empty() ? nullptr : m.perm.data();
+        q.relu2 = act;
+        return q;
+    };
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const nc::exl3_dense_job q = job(x.data() + (size_t) t0 * xs, y.data() + (size_t) t0 * ystr);
+        nc::exl3_gpu_launch_dense(&q, 1, std::min(8, T - t0), want_blocks, part.data(), part.size(), nullptr);
+    }
+    std::vector<float> got((size_t) T * m.n_out), one((size_t) ystr);
+    bool pad_ok = true, alone = true;
+    for (int t = 0; t < T; ++t) {
+        std::memcpy(got.data() + (size_t) t * m.n_out, y.data() + (size_t) t * ystr, (size_t) m.n_out * sizeof(float));
+        for (int p = m.n_out; p < ystr; ++p) { pad_ok = pad_ok && y[(size_t) t * ystr + p] == -777.0f; }
+        const nc::exl3_dense_job q = job(x.data() + (size_t) t * xs, one.data());
+        nc::exl3_gpu_launch_dense(&q, 1, 1, want_blocks, part.data(), part.size(), nullptr);
+        alone = alone && std::memcmp(one.data(), y.data() + (size_t) t * ystr, (size_t) m.n_out * sizeof(float)) == 0;
+    }
+    char name[160];
+    std::snprintf(name, sizeof(name), "%s [K=%d %d->%d T=%d%s%s]", what, nc_exl3_k2(m.type) / 2, m.n_in, m.n_out, T,
+                  act ? " relu2" : "", m.perm.empty() ? "" : " perm");
+    compare(name, got, reference(m, x.data(), xs, T, act), 1e-2f);
+    if (!pad_ok) {
+        std::printf("%s: wrote past a row   FAILED\n", name);
+        ++g_fail;
+    }
+    if (!alone) {
+        std::printf("%s: a row is not the bits of the row alone   FAILED\n", name);
+        ++g_fail;
+    }
+}
+
 // strip > 0: the matrix in strips of that many output blocks, each the rows 0 .. of a buffer of its own
 void run_rows(const char * what, const mat & m, int strip = 0) {
     std::vector<uint16_t> dst((size_t) m.n_out * (size_t) m.n_in, 0);
@@ -307,6 +358,12 @@ int main() {
             }
         }
     }
+
+    // a prompt batch through the decode kernels (8 rows a launch): permuted, split, activated, a last launch of 3
+    run_chunks("19 rows, 8 a launch", rng, a5, false, 19, 0);
+    run_chunks("19 rows, 8 a launch, split in 2", rng, p5, true, 19, 6);
+    run_chunks("40 rows, 8 a launch, split in 2", rng, q6, false, 40, 2);
+    run_chunks("11 rows, 8 a launch, split in 3", rng, s6, true, 11, 3);
 
     run_rows("the matrix as BF16 rows [K=5 256->256]", a5);
     run_rows("the matrix as BF16 rows [K=5 256->384 perm]", p5);
