@@ -447,6 +447,17 @@ class PackGgufSafetensorsEngramTest(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0)
             self.assertIn("does not match the GGUF", p.stderr)
 
+    def test_rejects_mismatched_config_json_single_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "quant"
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), trunk_tensors())
+            eg = self.make_st_dir(root / "official", cfg={"text_config": {"engram_num_embeddings": [ROWS + 1]}})
+            shard = eg / "model-00047-of-00048.safetensors"
+            p = run_pack("--model", str(m), "--engram", str(shard), "--out", str(root / "out"))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("does not match the GGUF", p.stderr)
+
     def test_rejects_missing_scale_and_wrong_dtype(self):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)

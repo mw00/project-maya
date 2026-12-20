@@ -465,8 +465,7 @@ def engram_safetensors_set(explicit: str, layers: list[int], kv: dict, arch: str
     paths = [d] if d.is_file() else (sorted(d.glob("*.safetensors")) if d.is_dir() else [])
     if not paths:
         raise SystemExit("%s: no .gguf or .safetensors files (--engram)" % d)
-    if d.is_dir():
-        _check_st_engram_config(d, kv, arch)
+    _check_st_engram_config(d.parent if d.is_file() else d, kv, arch)
     g = lambda k, default=None: kv.get("%s.%s" % (arch, k), default)  # noqa: E731
     kv_hd = g("engram.head_dim")
     kv_rows = list(g("engram.num_embeddings", []))
