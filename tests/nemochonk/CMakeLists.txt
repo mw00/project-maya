@@ -97,6 +97,10 @@ if(TARGET nc_mtp_exl3)
   add_test(NAME nc_test_mtp_exl3_self COMMAND $<TARGET_FILE:nc_mtp_exl3> --selftest "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
+if(TARGET nc_tf_mtp_pack)
+  add_test(NAME nc_test_tf_mtp_pack_self COMMAND $<TARGET_FILE:nc_tf_mtp_pack> --selftest "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
 if(Python3_Interpreter_FOUND)
   add_test(NAME nc_test_engine
            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_engine.py"
@@ -112,6 +116,12 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME nc_test_mtp_exl3_engine
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_mtp_exl3.py"
                      --tool "$<TARGET_FILE:nc_mtp_exl3>" --mtp-test "$<TARGET_FILE:nc_test_mtp>"
+             WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_tf_mtp_pack.py" AND TARGET nc_tf_mtp_pack AND TARGET nc_test_mtp)
+    add_test(NAME nc_test_tf_mtp_pack_engine
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_tf_mtp_pack.py"
+                     --tool "$<TARGET_FILE:nc_tf_mtp_pack>" --mtp-test "$<TARGET_FILE:nc_test_mtp>"
              WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
   endif()
   if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_ablate_engine.py")

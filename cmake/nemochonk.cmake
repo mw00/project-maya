@@ -358,6 +358,14 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_mtp_exl3 PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  # tools/nemochonk/tf_mtp_pack.cpp: an MTP drafter with a TensorFold pack's calibrated EXL3 routed experts (a tool,
+  # and its --selftest)
+  if(EXISTS "${_nc_root}/tools/nemochonk/tf_mtp_pack.cpp")
+    add_executable(nc_tf_mtp_pack "${_nc_root}/tools/nemochonk/tf_mtp_pack.cpp")
+    target_link_libraries(nc_tf_mtp_pack PRIVATE nc_core)
+    set_target_properties(nc_tf_mtp_pack PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(EXISTS "${_nc_root}/tests/nemochonk/test_mixed_plan.cpp")
     add_executable(nc_test_mixed_plan "${_nc_root}/tests/nemochonk/test_mixed_plan.cpp")
     target_include_directories(nc_test_mixed_plan PRIVATE "${_nc_src}")
