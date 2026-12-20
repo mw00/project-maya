@@ -15,7 +15,7 @@ namespace {
 // last slope, extrapolated.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0,  1.0,  1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                    3.95, 4.3,  4.65, 5.0, 5.35, 5.7,  6.05, 6.4};
-constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
+constexpr double kCostAlpha = 0.18;   // EMA weight of a new round time (faster convergence after warmup)
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kDecay = 0.97;       // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
@@ -28,7 +28,7 @@ constexpr int kProbes = 3;       // a lookup window size is tried this often bef
 constexpr long long kBandEdge[DraftPolicy::kBands - 1] = {8192, 65536};   // (a band from each edge on)
 constexpr double kOutlier = 2.0;      // a round time counts as at most this x what its size is known to cost,
 constexpr double kOutlierW = 0.25;    // and then as this much of a round
-constexpr double kStale = 256.0;      // rounds without a measurement after which a size's cost is taken again
+constexpr double kStale = 64.0;       // rounds without a measurement after which a size's cost is re-probed
 constexpr double kTryOdds = 0.5;      // a size not known well enough is tried while its drafts all hold this often
 constexpr double kOddsDecay = 0.995;  // the block drafts' acceptance table: older drafts fade (per cell)
 
@@ -176,12 +176,42 @@ bool DraftPolicy::unsure(int rows) const { return cost_n_[(size_t) band_][rows] 
 
 double DraftPolicy::row_ms(int rows) const {
     rows = std::clamp(rows, 1, kMaxT);
-    double c = cost_ms(rows);
-    // (fewer rows never cost more than a larger size measured lately: an old or unlucky estimate of a small window
-    //  does not keep it out)
+    const auto& c = cost_[(size_t) band_];
+    const auto& cn = cost_n_[(size_t) band_];
+    // Online weighted affine fit cost(r) = intercept + slope * (r - 1) across all measured sizes so
+    // an unvisited or cold-cache size never stays trapped above a larger warm size.
+    double s0 = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    int distinct = 0;
+    for (int u = 1; u <= kMaxT; ++u) {
+        if (cn[u] <= 0.0) continue;
+        ++distinct;
+        const double x = (double) (u - 1);
+        const double w = std::min(cn[u], 20.0) * (stale(u) ? 0.25 : 1.0);
+        s0 += w;
+        sx += w * x;
+        sy += w * c[u];
+        sxx += w * x * x;
+        sxy += w * x * c[u];
+    }
+    const double det = s0 * sxx - sx * sx;
+    double est = cost_ms(rows);
+    if (distinct >= 2 && det > 1e-9) {
+        const double slope = std::max(0.0, (s0 * sxy - sx * sy) / det);
+        const double intercept = std::max(0.1, (sy - slope * sx) / s0);
+        const double fit = std::max(0.1, intercept + slope * (double) (rows - 1));
+        if (cn[rows] > 0.0 && !stale(rows)) {
+            const double age = std::max(0.0, rounds_ - last_[(size_t) band_][rows]);
+            const double fresh = std::clamp(1.0 - age / kStale, 0.0, 1.0);
+            const double alpha = 0.5 * std::min(1.0, cn[rows] / 12.0) * fresh;
+            est = alpha * c[rows] + (1.0 - alpha) * fit;
+        } else {
+            est = fit;
+        }
+    }
+    // Enforce monotonicity: fewer rows never cost more than a larger size measured freshly.
     for (int u = rows + 1; u <= kMaxT; ++u)
-        if (cost_n_[(size_t) band_][u] > 0 && !stale(u)) c = std::min(c, cost_[(size_t) band_][u]);
-    return c;
+        if (cn[u] >= 6.0 && !stale(u)) est = std::min(est, c[u]);
+    return est;
 }
 
 double DraftPolicy::sample_cap(int rows) const {
@@ -256,9 +286,10 @@ void DraftPolicy::observe_cost(int rows, double ms) {
     // a stall, a cold read: twice what the size is known to cost at most, as a quarter of a round
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
     ms = std::min(ms, cap);
-    if (stale(rows)) {   // measured again after a long stretch: this round, not the old figure
-        c = ms;
-        cn = kProbes;
+    if (stale(rows)) {   // measured again after a long stretch: adapt quickly without letting one outlier erase history
+        const double a = w * 0.5;
+        c = (1.0 - a) * c + a * ms;
+        cn = std::min(cn, (double) kProbes);
     } else {
         const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
         c = cn > 0 ? (1.0 - a) * c + a * ms : ms;
