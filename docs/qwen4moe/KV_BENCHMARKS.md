@@ -2,8 +2,10 @@
 
 On one RTX 3090, Q8 was fastest. For 768 generated tokens, KVarN4 used 5 MiB less cache
 than Q4_0 and decoded 4.2% slower. KVarN6/4 saved 37 MiB against Q8/Q4_0 and decoded
-4.0% slower. Both comparisons use a configured FP16 tail of 128. The divergence results
-below give no evidence of a consistent quality advantage.
+4.0% slower. Both comparisons use a configured FP16 tail of 128. In a follow-up at
+that tail, KVarN7/5 reduced mean KL divergence from FP16 by 21.2% against Q8/Q4_0
+at 10 MiB less cache offline (64K). With MTP at 32K it used 3 MiB more and decoded
+5.6% slower for 768 tokens.
 
 ## Setup
 
@@ -39,9 +41,8 @@ for FP16) and, where enabled, a 4,096-cell FP16 ring (88 / 80 MiB). The ring acc
 batched appends. Recurrent state, metadata, snapshots, scratch and weights are excluded.
 
 KVarN uses 16 fitting passes and retains the open group in addition to the configured tail.
-Its MTP cache uses Q4_0 for KVarN4 and Q8 for KVarN6/4. The pairs compare similar storage
-budgets with different effective precision windows and byte counts. Only these two
-KVarN configurations were measured here.
+Its MTP cache uses Q4_0 for KVarN4 and Q8 for KVarN6/4 and KVarN7/5. The pairs compare
+similar storage budgets with different effective precision windows and byte counts.
 
 ## Prompt processing and generation
 
@@ -81,6 +82,71 @@ with each listed quantized pair and tail. Each reference covers 32,767 positions
 
 Means average the four reported chunk means. Both KVarN means were slightly higher
 than their respective controls. These are distribution comparisons on one corpus.
+
+## Follow-up comparisons
+
+Use the same executable, inputs, FP16 references and measurement procedures above.
+Compare cache sizes at the context and MTP setting of each test. For speed, compare
+aggregate PP and TG separately at each output length against the paired control
+with the same configured tail. The target is at least 90% of control throughput.
+The original KVarN4 and KVarN6/4 rows both met it, with slightly higher mean KL.
+
+### Longer FP16 tail
+
+Repeat the four-chunk divergence test with `--kv-tail 1792`. At a maximum append
+of 2,048 tokens, both tails fit the same 4,096-cell ring. The calculated byte
+counts were unchanged for each format at 32K with MTP, 64K without MTP and 512K
+with 32K resident tokens with or without MTP.
+
+| Cache | 64K MiB | Mean KL, tail 128 | Mean KL, tail 1792 | Change | Per-chunk p99 range, tail 1792 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_0 | 546.25 | 0.01385150 | 0.01120050 | −19.1% | 0.110586–0.119244 |
+| KVarN4 | 536.25 | 0.01387275 | 0.01129450 | −18.6% | 0.109330–0.122654 |
+| Q8/Q4_0 | 706.25 | 0.01148800 | 0.01012875 | −11.8% | 0.098695–0.118577 |
+| KVarN6/4 | 616.25 | 0.01153075 | 0.00992575 | −13.9% | 0.098434–0.113762 |
+
+At tail 1792, KVarN6/4 used 90 MiB less than Q8/Q4_0 and reduced mean KL by 2.0%,
+with a lower mean in all four chunks. Its p99 was higher in one chunk. KVarN4 saved
+10 MiB against Q4_0 at 0.8% higher mean KL. The tail change itself had a larger
+effect on mean KL than either format substitution at this tail.
+
+### KVarN7/5 at tail 128
+
+Run `--kv kvarn7 --v kvarn5 --kv-tail 128` against a fresh Q8/Q4_0 control.
+Across 131,068 positions, KVarN7/5 had lower means and p99s in every chunk,
+but higher maxima in all four. The 21.2% reduction in mean KL at slightly lower
+64K memory does not imply smaller worst-case errors or better downstream accuracy.
+
+| Cache | 64K MiB | Mean KL | Per-chunk p99 range | Largest KL |
+| --- | ---: | ---: | ---: | ---: |
+| Q8/Q4_0 | 706.25 | 0.01148800 | 0.109546–0.129616 | 3.152929 |
+| KVarN7/5 | 696.25 | 0.00905050 | 0.088264–0.106948 | 3.413470 |
+
+The memory comparison changes with MTP because the draft uses Q8 for both keys
+and values for KVarN7/5, versus Q8/Q4_0 for the control. At 32K, pages increased
+from 297.69 to 300.69 MiB. At 512K with 32K resident tokens, calculated totals
+including the resident cache went from 5356.25 to 5346.72 MiB without MTP and
+from 5891.88 to 6018.35 MiB with MTP. These totals include backing pages and
+are not measurements of GPU usage or throughput at 512K.
+
+### Paired speed runs at 32K with MTP
+
+Repeat the four rounds for each pair, starting with Q8/Q4_0 and reversing order
+on alternate rounds. The tail 1792 speed run covered only Q8/Q4_0 and KVarN6/4.
+
+| Tail | Cache | MiB | PP, 128 | TG, 128 | MTP, 128 | PP, 768 | TG, 768 | MTP, 768 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | Q8/Q4_0 | 432.44 | 4432.96 | 143.78 | 195/212 (91.98%) | 4449.09 | 152.66 | 1332/1395 (95.48%) |
+| 128 | KVarN7/5 | 435.44 | 4407.50 | 134.52 | 199/221 (90.05%) | 4423.80 | 144.13 | 1371/1443 (95.01%) |
+| 1792 | Q8/Q4_0 | 432.44 | 4416.95 | 146.13 | 194/222 (87.39%) | 4430.44 | 152.05 | 1286/1362 (94.42%) |
+| 1792 | KVarN6/4 | 395.44 | 4396.21 | 136.33 | 193/219 (88.13%) | 4409.46 | 147.54 | 1340/1405 (95.37%) |
+
+Both pairs met the 10% target in aggregate. PP was within 1% at both lengths.
+For 128 and 768 tokens respectively, TG fell 6.4% and 5.6% for KVarN7/5,
+and 6.7% and 3.0% for KVarN6/4. Across four rounds and two lengths, TG fell
+below 90% of control in 2 of 8 comparisons for KVarN7/5 and 1 of 8 for KVarN6/4.
+Only KVarN6/4 at tail 1792 combined lower mean KL with smaller calculated caches
+in both tested speed and divergence configurations among these two pairs.
 
 ## Separate integration checks
 
