@@ -817,6 +817,38 @@ def _clear_thinking(req: dict) -> dict:
     return {}
 
 
+def _should_strip_nemochonk_thinking(req: dict) -> bool:
+    """NemoChonk: check if thinking should be stripped from history. Supports both clear_thinking=True
+    and preserve_thinking=False conventions."""
+    ctk = req.get("chat_template_kwargs") or {}
+    if ctk.get("clear_thinking") is True:
+        return True
+    if ctk.get("preserve_thinking") is False:
+        return True
+    return False
+
+
+_NEMOCHONK_THINK_RE = re.compile(r'\[THINK\].*?\[/THINK\]\s*', re.DOTALL)
+
+
+def _strip_nemochonk_thinking(content):
+    """Strip [THINK]...[/THINK] blocks from NemoChonk assistant message content.
+    Handles both string content and list-of-parts content (for multimodal)."""
+    if isinstance(content, str):
+        return _NEMOCHONK_THINK_RE.sub('', content)
+    if isinstance(content, list):
+        result = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text" and "text" in part:
+                stripped = _NEMOCHONK_THINK_RE.sub('', part["text"])
+                if stripped:  # only keep non-empty text parts
+                    result.append({"type": "text", "text": stripped})
+            else:
+                result.append(part)  # keep images/videos as-is
+        return result
+    return content
+
+
 _JSON_KINDS = {str: "a string", bool: "a boolean", int: "a number", float: "a number", list: "a list",
                type(None): "null"}
 
@@ -915,11 +947,14 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
     if qwen4:
         qwen4moe_chat.check_tools(req.get("tools"))
     messages = qwen4moe_chat.request_messages(req.get("messages", []), _media_item) if qwen4 else []
+    strip_nemochonk = nemochonk and _should_strip_nemochonk_thinking(req)
     for m in [] if qwen4 else req.get("messages", []):
         role = m.get("role")
         if role == "developer":
             role = "system"
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
+        if strip_nemochonk and role == "assistant":
+            out["content"] = _strip_nemochonk_thinking(out["content"])
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
         if (glm_dsa or inkling or nemochonk) and role == "tool":
@@ -993,10 +1028,14 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
         else:
             text = system
         messages.append({"role": "system", "content": text})
+    strip_nemochonk = nemochonk and _should_strip_nemochonk_thinking(req)
     for m in req.get("messages", []):
         content = m.get("content")
         if isinstance(content, str):
-            messages.append({"role": m["role"], "content": content})
+            msg = {"role": m["role"], "content": content}
+            if strip_nemochonk and m["role"] == "assistant":
+                msg["content"] = _strip_nemochonk_thinking(content)
+            messages.append(msg)
             continue
         content = _sanitize_content(content)
         if m.get("role") == "user" and _has_media(content) and not any(
@@ -1042,6 +1081,8 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
         if text or calls or reasoning or has_media_part:
             out = {"role": m["role"],
                    "content": media_parts if has_media_part else ("\n\n" if deepseek else "").join(text)}
+            if strip_nemochonk and m["role"] == "assistant":
+                out["content"] = _strip_nemochonk_thinking(out["content"])
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
