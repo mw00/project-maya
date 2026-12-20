@@ -211,17 +211,37 @@ struct mapped_wave {
     mapped_wave_item items[48];
 };
 
+// Safetensors can place the packed stream at any byte offset. Use aligned
+// word reads inside the stream and handle the two edges without reading
+// outside the tensor.
+__device__ __forceinline__ uint4 load_mapped_chunk(const uint8_t * source, uint32_t offset, uint32_t bytes) {
+    const uint8_t * ptr = source + offset;
+    const unsigned alignment = (uintptr_t) ptr & 15u;
+    if (!alignment) { return *reinterpret_cast<const uint4 *>(ptr); }
+    const unsigned byte_shift = alignment & 3u;
+    const auto * words = reinterpret_cast<const uint32_t *>(ptr - byte_shift);
+    if (!byte_shift) { return make_uint4(words[0], words[1], words[2], words[3]); }
+    if (offset >= byte_shift && bytes - offset >= 20u - byte_shift) {
+        const unsigned shift = byte_shift * 8;
+        const unsigned reverse = 32 - shift;
+        return make_uint4((words[0] >> shift) | (words[1] << reverse),
+                          (words[1] >> shift) | (words[2] << reverse),
+                          (words[2] >> shift) | (words[3] << reverse),
+                          (words[3] >> shift) | (words[4] << reverse));
+    }
+    uint4 value;
+    __builtin_memcpy(&value, ptr, sizeof(value));
+    return value;
+}
+
 __global__ void copy_mapped_wave(mapped_wave wave, uint8_t * dst) {
     const auto & item = wave.items[blockIdx.y];
     auto * output = reinterpret_cast<uint4 *>(dst + item.destination);
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < item.offset[3] / 16; i += gridDim.x * blockDim.x) {
         const uint32_t offset = i * 16;
         const int part = offset < item.offset[1] ? 0 : (offset < item.offset[2] ? 1 : 2);
-        const uint8_t * source = item.source[part] + offset - item.offset[part];
-        uint4 value;
-        if (((uintptr_t) source & 15u) == 0) { value = *reinterpret_cast<const uint4 *>(source); }
-        else { __builtin_memcpy(&value, source, sizeof(value)); }
-        output[i] = value;
+        output[i] = load_mapped_chunk(item.source[part], offset - item.offset[part],
+                                      item.offset[part + 1] - item.offset[part]);
     }
 }
 
@@ -241,12 +261,17 @@ struct mapped_miss {
     int32_t expert;
 };
 
+struct mapped_miss_batch {
+    int count;
+    mapped_miss items[x3::kMaxRelu2Experts];
+};
+
 struct mapped_layout {
     uint32_t offset[7];
 };
 
 __global__ void select_mapped_experts(const mapped_expert * table, const int32_t * ids, int count,
-                                     x3::Relu2Pick * picks, mapped_miss * misses, uint8_t * staging,
+                                     x3::Relu2Pick * picks, mapped_miss_batch * misses, uint8_t * staging,
                                      mapped_layout layout, mapped_cache_entry * cache, int capacity,
                                      uint8_t * cache_data, uint32_t * cache_clock, unsigned long long * stats) {
     int order[x3::kMaxRelu2Experts];
@@ -263,7 +288,6 @@ __global__ void select_mapped_experts(const mapped_expert * table, const int32_t
         const auto & entry = table[e];
         auto pick = entry.weights;
         pick.slot = slot;
-        misses[i] = {nullptr, -1};
         selected_slots[i] = -1;
         if (entry.cold) {
             uint8_t * base = staging + (size_t) i * layout.offset[6];
@@ -298,8 +322,7 @@ __global__ void select_mapped_experts(const mapped_expert * table, const int32_t
                 }
             }
             if (!hit) {
-                ++cold;
-                misses[i] = {base, e};
+                misses->items[cold++] = {base, e};
             }
             pick.up.trellis = reinterpret_cast<const uint32_t *>(base);
             pick.up.suh = reinterpret_cast<const uint16_t *>(base + layout.offset[1]);
@@ -310,6 +333,7 @@ __global__ void select_mapped_experts(const mapped_expert * table, const int32_t
         }
         picks[i] = pick;
     }
+    misses->count = cold;
     if (stats) {
         stats[0] += count - cold;
         stats[1] += count;
@@ -317,29 +341,28 @@ __global__ void select_mapped_experts(const mapped_expert * table, const int32_t
     }
 }
 
-__global__ void stage_mapped_experts(const mapped_expert * table, const mapped_miss * misses, mapped_layout layout) {
-    const auto & miss = misses[blockIdx.y];
-    const int e = miss.expert;
-    if (e < 0) { return; }
-    const auto & entry = table[e].weights;
-    const uint8_t * parts[] = {
-        reinterpret_cast<const uint8_t *>(entry.up.trellis),
-        reinterpret_cast<const uint8_t *>(entry.up.suh),
-        reinterpret_cast<const uint8_t *>(entry.up.svh),
-        reinterpret_cast<const uint8_t *>(entry.down.trellis),
-        reinterpret_cast<const uint8_t *>(entry.down.suh),
-        reinterpret_cast<const uint8_t *>(entry.down.svh),
-    };
-    auto * dst = reinterpret_cast<uint4 *>(miss.destination);
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < layout.offset[6] / 16; i += gridDim.x * blockDim.x) {
-        const uint32_t offset = i * 16;
-        int part = 0;
-        while (offset >= layout.offset[part + 1]) { ++part; }
-        const uint8_t * source = parts[part] + offset - layout.offset[part];
-        uint4 value;
-        if (((uintptr_t) source & 15u) == 0) { value = *reinterpret_cast<const uint4 *>(source); }
-        else { __builtin_memcpy(&value, source, sizeof(value)); }
-        dst[i] = value;
+__global__ void stage_mapped_experts(const mapped_expert * table, const mapped_miss_batch * misses,
+                                     mapped_layout layout) {
+    for (int j = 0; j < misses->count; ++j) {
+        const auto & miss = misses->items[j];
+        const int e = miss.expert;
+        const auto & entry = table[e].weights;
+        const uint8_t * parts[] = {
+            reinterpret_cast<const uint8_t *>(entry.up.trellis),
+            reinterpret_cast<const uint8_t *>(entry.up.suh),
+            reinterpret_cast<const uint8_t *>(entry.up.svh),
+            reinterpret_cast<const uint8_t *>(entry.down.trellis),
+            reinterpret_cast<const uint8_t *>(entry.down.suh),
+            reinterpret_cast<const uint8_t *>(entry.down.svh),
+        };
+        auto * dst = reinterpret_cast<uint4 *>(miss.destination);
+        for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < layout.offset[6] / 16; i += gridDim.x * blockDim.x) {
+            const uint32_t offset = i * 16;
+            int part = 0;
+            while (offset >= layout.offset[part + 1]) { ++part; }
+            dst[i] = load_mapped_chunk(parts[part], offset - layout.offset[part],
+                                       layout.offset[part + 1] - layout.offset[part]);
+        }
     }
 }
 
@@ -487,7 +510,8 @@ public:
         batch_wmma_ = enabled("MAYA_NC_EXL3_BATCH_WMMA");
         const char * mapped_decode = std::getenv("MAYA_NC_EXL3_MAPPED_DECODE");
         const char * mapped_prefill = std::getenv("MAYA_NC_EXL3_MAPPED_PREFILL");
-        mapped_decode_ = mapped_decode && std::atoi(mapped_decode) != 0 && !std::getenv("MAYA_NC_EXPERT_PROFILE_OUT");
+        const char * profile_output = std::getenv("MAYA_NC_EXPERT_PROFILE_OUT");
+        mapped_decode_ = mapped_decode && std::atoi(mapped_decode) != 0 && (!profile_output || !*profile_output);
         mapped_prefill_ = mapped_prefill && std::atoi(mapped_prefill) != 0;
         const char * bulk = std::getenv("MAYA_NC_EXL3_BULK_WMMA");
         bulk_wmma_ = bulk && std::atoi(bulk) != 0;
@@ -520,6 +544,7 @@ public:
     ~hip_exl3() override {
         (void) cudaSetDevice(device_);
         (void) cudaStreamSynchronize(stream_);
+
         for (auto & bank : prefill_banks_) {
             if (bank.done) { (void) cudaEventDestroy(bank.done); }
             if (bank.uploaded) {
@@ -574,10 +599,12 @@ public:
     }
     const std::string & description() const override { return description_; }
     uint64_t bytes() const override {
-        return weight_bytes_ + dense_bytes_ + projected_.size + group_input_.size + group_ptrs_.size + bulk_ptrs_.size +
+        return weight_bytes_ + dense_bytes_ + projected_.size + decode_projected_.size + group_input_.size + group_ptrs_.size + bulk_ptrs_.size +
                prefill_banks_[0].storage.size + prefill_banks_[1].storage.size +
                input_.size + output_.size + tile_input_.size + tile_bounds_.size +
-               latent_.size + metadata_.size + hidden_.size + expert_slots_.size;
+               latent_.size + metadata_.size + hidden_.size + expert_slots_.size +
+               direct_picks_.size + direct_misses_.size + direct_stage_.size + direct_stats_.size +
+               direct_cache_.size + direct_cache_keys_.size + direct_cache_clock_.size;
     }
 
     void matmul(const exl3_mat & m, const int32_t * perm, const float * x, int64_t xs,
@@ -711,7 +738,7 @@ public:
             !bulk_compatible(up[0]) || !bulk_compatible(down[0]) || up[0].cb != down[0].cb ||
             up[0].k != down[0].n || up[0].n != down[0].k) { return false; }
         const size_t pair = packed_bytes(up[0]) + packed_bytes(down[0]);
-        if (pair > UINT32_MAX || pair % 16 != 0) { return false; }
+        if (pair > UINT32_MAX || (up[0].k | up[0].n) % 8 != 0 || pair % 16 != 0) { return false; }
         select_stream(stream);
         mapped_layout layout{};
         layout.offset[1] = (uint32_t) x3::trellis_bytes_k2(up[0].k, up[0].n, up[0].k2);
@@ -721,7 +748,7 @@ public:
         layout.offset[5] = layout.offset[4] + down[0].k * sizeof(uint16_t);
         layout.offset[6] = layout.offset[5] + down[0].n * sizeof(uint16_t);
         grow(direct_picks_, (size_t) topk * sizeof(x3::Relu2Pick));
-        grow(direct_misses_, (size_t) topk * sizeof(mapped_miss));
+        grow(direct_misses_, sizeof(mapped_miss_batch));
         grow(direct_stage_, pair * (size_t) topk);
         if (direct_cache_slots_ && direct_cache_pair_ != pair) {
             grow(direct_cache_, pair * (size_t) direct_cache_slots_);
@@ -761,13 +788,13 @@ public:
         }
         auto * table = reinterpret_cast<const mapped_expert *>(layer->table.data);
         auto * picks = reinterpret_cast<x3::Relu2Pick *>(direct_picks_.data);
-        auto * misses = reinterpret_cast<mapped_miss *>(direct_misses_.data);
+        auto * misses = reinterpret_cast<mapped_miss_batch *>(direct_misses_.data);
         auto * stats = reinterpret_cast<unsigned long long *>(direct_stats_.data);
         auto * cache = reinterpret_cast<mapped_cache_entry *>(direct_cache_keys_.data);
         select_mapped_experts<<<1, 1, 0, stream_>>>(table, ids, topk, picks, misses, direct_stage_.data,
                                                   layout, cache, direct_cache_slots_, direct_cache_.data,
                                                   reinterpret_cast<uint32_t *>(direct_cache_clock_.data), stats);
-        stage_mapped_experts<<<dim3(96, topk), 256, 0, stream_>>>(table, misses, layout);
+        stage_mapped_experts<<<96, 256, 0, stream_>>>(table, misses, layout);
         check(cudaGetLastError(), "stage mapped experts");
         const int prior = x3::launch_errors();
         if (!x3::relu2_moe_device(picks, topk, up[0].k, up[0].n, up[0].cb, latent, weights, result, stream_) ||
@@ -854,8 +881,9 @@ public:
             if (x3::mv_cols(shape) < tokens) { return false; }
             if (out[j].perm) { perm_floats += (size_t) tokens * m.n; }
         }
-        if (perm_floats) { grow(projected_, perm_floats * sizeof(float)); }
-        auto * tmp = reinterpret_cast<float *>(projected_.data);
+        auto & projection = tokens == 1 ? decode_projected_ : projected_;
+        if (perm_floats) { grow(projection, perm_floats * sizeof(float)); }
+        auto * tmp = reinterpret_cast<float *>(projection.data);
         std::array<const weight *, x3::kMaxMvJobs> mats{};
         std::array<x3::MvJob, x3::kMaxMvJobs> jobs{};
         size_t pos = 0;
@@ -885,18 +913,20 @@ public:
         select_stream(stream);
         const auto & item = dense(m, perm);
         const x3::Mat & mat = item.mat;
+
         const int cols = x3::mv_cols(mat);
         if (cols <= 0) { throw error("EXL3 HIP: unsupported matrix shape"); }
         const bool tiled = tiled_ && tokens >= tile_min && m.n <= 32768;
         const int run = std::min(tokens, tiled ? dense_tile_rows_ : cols);
         if (tiled) { prepare_tiles(m.k, run); }
-        if (perm) { grow(projected_, (size_t) run * m.n * sizeof(float)); }
+        auto & projection = tokens == 1 ? decode_projected_ : projected_;
+        if (perm) { grow(projection, (size_t) run * m.n * sizeof(float)); }
         for (int t = 0; t < tokens; ) {
             const bool use_tiles = tiled && tokens - t >= tile_min;
             const int rows = std::min(tokens - t, use_tiles ? dense_tile_rows_ : cols);
             const float * in = x + (size_t) t * xs;
             float * dst = y + (size_t) t * ys;
-            float * out = perm ? reinterpret_cast<float *>(projected_.data) : dst;
+            float * out = perm ? reinterpret_cast<float *>(projection.data) : dst;
             const int os = perm ? m.n : ys;
             if (use_tiles) {
                 launch_tiled(mat, in, out, rows, xs, os);
@@ -1430,13 +1460,14 @@ private:
     cudaStream_t stream_ = nullptr;
     uint64_t dense_bytes_ = 0;
     std::unordered_map<const exl3_mat *, std::unique_ptr<weight>> dense_;
-    device_buffer projected_, group_input_, group_ptrs_, bulk_ptrs_;
+    // Decode graphs retain the projection pointer across subsequent prefills.
+    device_buffer projected_, decode_projected_, group_input_, group_ptrs_, bulk_ptrs_;
     struct prefill_bank {
         device_buffer storage;
         uint8_t * host = nullptr;
         size_t host_bytes = 0;
         cudaEvent_t done = nullptr, uploaded = nullptr, copy_start = nullptr;
-        bool used = false, wave_used = false;
+        bool used = false, wave_used = false, host_used = false;
     };
     struct wave_matrix {
         const exl3_mat * mat;
@@ -1501,6 +1532,7 @@ private:
     uint64_t hits_[2] = {}, lookups_[2] = {}, uploaded_[2] = {};
     std::vector<int> counts_, expert_order_;
 
+
     static constexpr int tile_min = 24, tile_rows = 64;
     int dense_tile_rows_ = tile_rows;
     static int grid(int n) { return (n + block_size - 1) / block_size; }
@@ -1518,8 +1550,10 @@ private:
 
     bool prepare_wave(prefill_bank & bank, size_t bytes) {
         if (bank.wave_used) {
-            check(cudaEventSynchronize(bank.uploaded), "reuse pinned expert wave");
-            account_wave(bank);
+            if (bank.host_used || profile_) {
+                check(cudaEventSynchronize(bank.uploaded), "reuse pinned expert wave");
+                account_wave(bank);
+            }
         }
         if (bytes <= bank.host_bytes) { return true; }
         if (bank.host) {
@@ -1576,6 +1610,7 @@ private:
             check(cudaGetLastError(), "copy mapped expert wave");
         });
         bank.wave_used = true;
+        bank.host_used = false;
         return true;
     }
 
@@ -1592,6 +1627,7 @@ private:
         uploads_.copy_wave(bank.storage.data, bank.host, bytes, stream_,
                            bank.used ? bank.done : nullptr, bank.uploaded, bank.copy_start);
         bank.wave_used = true;
+        bank.host_used = true;
     }
 
     x3::Mat stage_matrix(const exl3_mat & m, prefill_bank & bank, size_t & offset, bool delayed) {

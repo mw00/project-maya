@@ -25832,7 +25832,6 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
-        exl3_.reset();
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
@@ -25900,6 +25899,7 @@ class cuda_backend final : public backend {
             }
         }
         pipe_graphs_.clear();
+        exl3_.reset();
         for (auto & kv : cpu_moe_layer_graphs_) {
             if (kv.second.exec) {
                 cudaSetDevice(devs_[(size_t) kv.second.di].runtime);
@@ -39471,23 +39471,21 @@ class cuda_backend final : public backend {
                     gerr = cudaStreamBeginCapture(d.stream, cudaStreamCaptureModeRelaxed);
                     if (gerr == cudaSuccess) {
                         if (si == 0) {
-                            if (mapped_graph && token_embd_on_host_) {
-                                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), 1, 1),
-                                                          256, 0, d.stream>>>(
-                                    reinterpret_cast<const float *>(d.ws.embd_row_d), token_embd_.rb,
-                                    d.ws.d_iota, d.ws.streams, (int) E_, (int) S_);
-                            } else if (token_embd_.type == T_Q8_0) {
+                            const bool host_embedding = mapped_graph && token_embd_on_host_;
+                            const auto * embedding = host_embedding ? d.ws.embd_row_d : token_embd_.d;
+                            const auto * embedding_tokens = host_embedding ? d.ws.d_iota : d.ws.d_tokens;
+                            if (token_embd_.type == T_Q8_0) {
                                 embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d.stream>>>(
-                                    token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                                    embedding, token_embd_.rb, embedding_tokens, d.ws.streams, (int) E_, (int) S_);
                             } else if (token_embd_.type == T_Q6_K) {
-                                iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_, T, d.stream);
+                                iq_gpu_launch_embed_tokens_q6_k(embedding, token_embd_.rb, embedding_tokens, d.ws.streams, (int) E_, (int) S_, T, d.stream);
                             } else if (token_embd_.type == T_BF16) {
                                 embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
-                                    reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                                    reinterpret_cast<const uint16_t *>(embedding), token_embd_.rb, embedding_tokens,
                                     d.ws.streams, (int) E_, (int) S_);
                             } else {
                                 embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
-                                    reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                                    reinterpret_cast<const float *>(embedding), token_embd_.rb, embedding_tokens,
                                     d.ws.streams, (int) E_, (int) S_);
                             }
                         }
