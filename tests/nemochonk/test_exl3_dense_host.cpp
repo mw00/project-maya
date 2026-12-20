@@ -6,7 +6,7 @@
 //   - exl3_gpu_launch_dense: 1 .. 8 rows, the block sizes for 1 / 2 / 4 / 8 rows, K 4 / 5 / 6 / 8, the squared ReLU,
 //     a row permutation, the input split with its reduce kernel, several matrices and two K in one call;
 //   - a row's result does not depend on the rows beside it (a window's token is the token path's, bit for bit);
-//   - exl3_gpu_launch_dense_rows: the matrix as BF16 rows, with and without the permutation;
+//   - exl3_gpu_launch_dense_rows: the matrix as BF16 rows, with and without the permutation, whole and in strips;
 //   - exl3_rows_part / exl3_cols_part (nc_exl3.h; a tensor-parallel card's share of a matrix): a part's product is
 //     the matrix's rows bit for bit, the parts of the inputs add up to it, and what is not whole blocks is refused.
 // The device rotates the input in FP16 where the reference keeps F32, so the comparison has a tolerance; what this
@@ -162,10 +162,20 @@ std::vector<std::vector<float>> run_dense(const char * what, std::mt19937 & rng,
     return out;
 }
 
-void run_rows(const char * what, const mat & m) {
+// strip > 0: the matrix in strips of that many output blocks, each the rows 0 .. of a buffer of its own
+void run_rows(const char * what, const mat & m, int strip = 0) {
     std::vector<uint16_t> dst((size_t) m.n_out * (size_t) m.n_in, 0);
-    nc::exl3_gpu_launch_dense_rows(m.type, m.blob.data(), m.n_in, m.n_out, m.perm.empty() ? nullptr : m.perm.data(),
-                                   dst.data(), nullptr);
+    if (strip > 0) {
+        for (int ob = 0; ob < m.n_out / 128; ob += strip) {
+            const int             n = std::min(strip, m.n_out / 128 - ob);
+            std::vector<uint16_t> part((size_t) n * 128 * (size_t) m.n_in, 0);
+            nc::exl3_gpu_launch_dense_rows(m.type, m.blob.data(), m.n_in, m.n_out, nullptr, part.data(), nullptr, ob, n);
+            std::memcpy(dst.data() + (size_t) ob * 128 * (size_t) m.n_in, part.data(), part.size() * sizeof(uint16_t));
+        }
+    } else {
+        nc::exl3_gpu_launch_dense_rows(m.type, m.blob.data(), m.n_in, m.n_out,
+                                       m.perm.empty() ? nullptr : m.perm.data(), dst.data(), nullptr);
+    }
     std::vector<float> got(dst.size()), ref(dst.size());
     for (size_t i = 0; i < dst.size(); ++i) {
         const uint32_t u = (uint32_t) dst[i] << 16;
@@ -301,6 +311,12 @@ int main() {
     run_rows("the matrix as BF16 rows [K=5 256->256]", a5);
     run_rows("the matrix as BF16 rows [K=5 256->384 perm]", p5);
     run_rows("the matrix as BF16 rows [K=6 384->128]", s6);
+    {
+        mat q5 = p5;
+        q5.perm.clear();
+        run_rows("the matrix as BF16 rows, strips of 2 blocks [K=5 256->384]", q5, 2);
+        run_rows("the matrix as BF16 rows, strips of 1 block [K=5 256->384]", q5, 1);
+    }
 
     // the parts a tensor-parallel card takes
     {

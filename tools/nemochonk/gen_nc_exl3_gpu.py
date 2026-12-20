@@ -589,17 +589,18 @@ __global__ void __launch_bounds__(kCols) nc_dense_reduce_kernel(const KDense b) 
                      J.perm != nullptr ? J.perm + g * kCols : nullptr, J.y + (size_t) c * J.y_stride, g * kCols);
 }
 
-// grid (n_out / 128, n_in / 128): the 128 x 128 block of the weight itself, W = diag(svh) H Wi^T H diag(suh), as
-// BF16 rows of n_in - dst[row][i], row = perm ? perm[o] : o (the shared file's recon_rows_kernel, with the permutation)
+// grid (output blocks, n_in / 128): the 128 x 128 block of the weight itself, W = diag(svh) H Wi^T H diag(suh), as
+// BF16 rows of n_in - dst[row][i], row = perm ? perm[o] : o - 128 ob0 (the shared file's recon_rows_kernel, with the
+// permutation, and from output block ob0 on: a matrix larger than the scratch is decoded in strips of its outputs)
 template <int K2, int cb>
 __global__ void __launch_bounds__(kThreads) nc_dense_rows_kernel(const uint8_t* blob0, size_t svh_off, size_t suh_off,
                                                                  int n_in, int n_out, const int32_t* perm,
-                                                                 uint16_t* dst) {
+                                                                 uint16_t* dst, int ob0) {
     constexpr int W = 4 * K2;
     constexpr int P = kCols + 2;   // padded row (halves)
     __shared__ __half tile[kCols * P];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int nb = blockIdx.x, kb = blockIdx.y;
+    const int nb = ob0 + (int) blockIdx.x, kb = blockIdx.y;
     const uint8_t* blob = blob_at((unsigned long long) (uintptr_t) blob0);
     const uint32_t* tr = (const uint32_t*) blob;
     const uint16_t* svh = (const uint16_t*) (blob + svh_off);
@@ -643,7 +644,7 @@ __global__ void __launch_bounds__(kThreads) nc_dense_rows_kernel(const uint8_t* 
         had128(v, lane);
         const int o = nb * kCols + c;
         const float sv = h2f(svh[o]);
-        uint16_t* d = dst + (size_t) (perm != nullptr ? perm[o] : o) * n_in + kb * kCols + lane * 4;
+        uint16_t* d = dst + (size_t) (perm != nullptr ? perm[o] : o - ob0 * kCols) * n_in + kb * kCols + lane * 4;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t u = __float_as_uint(v[i] * sv * su[i]);
@@ -832,9 +833,9 @@ template <int K2, int cb> struct RunDenseMv {
 };
 template <int K2, int cb> struct RunDenseRows {
     static void run(const uint8_t* blob, size_t svh, size_t suh, int n_in, int n_out, const int32_t* perm,
-                    uint16_t* dst, cudaStream_t s) {
-        const dim3 grid((unsigned) (n_out / kCols), (unsigned) (n_in / kCols));
-        nc_dense_rows_kernel<K2, cb><<<grid, kThreads, 0, s>>>(blob, svh, suh, n_in, n_out, perm, dst);
+                    uint16_t* dst, int ob0, int n_ob, cudaStream_t s) {
+        const dim3 grid((unsigned) n_ob, (unsigned) (n_in / kCols));
+        nc_dense_rows_kernel<K2, cb><<<grid, kThreads, 0, s>>>(blob, svh, suh, n_in, n_out, perm, dst, ob0);
     }
 };
 
@@ -1058,11 +1059,15 @@ void exl3_gpu_launch_dense(const exl3_dense_job* jobs, int n_jobs, int T, int wa
 }
 
 void exl3_gpu_launch_dense_rows(uint32_t type, const uint8_t* blob, int n_in, int n_out, const int32_t* row_perm,
-                                uint16_t* dst_bf16, void* stream) {
-    if (!exl3_gpu_dense_supported(type, n_in, n_out) ||
+                                uint16_t* dst_bf16, void* stream, int ob0, int n_ob) {
+    if (n_ob < 0) { n_ob = n_out / kCols - ob0; }
+    if (n_ob == 0) { return; }
+    // (a strip of a permuted matrix is not a run of rows)
+    if (!exl3_gpu_dense_supported(type, n_in, n_out) || ob0 < 0 || n_ob < 0 || ob0 + n_ob > n_out / kCols ||
+        (row_perm != nullptr && n_ob != n_out / kCols) ||
         !dispatch_dense<RunDenseRows>(nc_exl3_k2(type), blob, (size_t) nc_exl3_svh_off(type, n_in, n_out),
                                       (size_t) nc_exl3_suh_off(type, n_in, n_out), n_in, n_out, row_perm, dst_bf16,
-                                      reinterpret_cast<cudaStream_t>(stream))) {
+                                      ob0, n_ob, reinterpret_cast<cudaStream_t>(stream))) {
         throw nc::error("nc_exl3_gpu: dense matrix not covered (" + std::string(type_name(type)) + ", " +
                         std::to_string(n_in) + " -> " + std::to_string(n_out) + ")");
     }

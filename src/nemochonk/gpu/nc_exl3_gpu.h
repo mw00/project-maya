@@ -97,9 +97,10 @@ int exl3_gpu_dense_max_jobs();
 void exl3_gpu_launch_dense(const exl3_dense_job * jobs, int n_jobs, int T, int want_blocks, float * part,
                            size_t part_floats, void * stream);
 
-// The weight itself as BF16 rows (a prompt batch's GEMM operand): dst_bf16[r(o) * n_in + i] = W[o][i].
+// The weight itself as BF16 rows (a prompt batch's GEMM operand): dst_bf16[r(o) * n_in + i] = W[o][i].  n_ob >= 0:
+// only the n_ob 128-output blocks from ob0 on, as rows 0 .. 128 n_ob of dst (a matrix without a row_perm).
 void exl3_gpu_launch_dense_rows(uint32_t type, const uint8_t * blob, int n_in, int n_out, const int32_t * row_perm,
-                                uint16_t * dst_bf16, void * stream);
+                                uint16_t * dst_bf16, void * stream, int ob0 = 0, int n_ob = -1);
 
 #else
 
