@@ -4,6 +4,23 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.33 - 2026-12-20
+
+Focused on **Mistral 5 Nano** multi-GPU stability and vision reliability: fixes the CUDA tensor-parallel P2P AllReduce first-prompt hang (`#1916`), restores sampled multi-GPU MTP drafting acceptance (`#1926`), hardens vision GPU OOM fallback with `STOP` cancellation and progress heartbeats (`#1915`), and enables per-picture KV prefix cache reuse across multi-image turns (`#1915`).
+
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **Multi-GPU P2P AllReduce launch separation (`#1916`):** separates every P2P AllReduce barrier launch loop from surrounding compute loops across all tensor-parallel GPUs and gives Stage 3 its own completion event (`ev_ar_ffn_done`) instead of reusing Stage 1's event, eliminating first-prompt deadlocks on overlapped P2P AllReduce setups (`ov_p2p_moe` / `ov_p2p_mtp_moe`) while preserving bit-exact output and overlap performance.
+- **Sampled multi-GPU MTP drafting acceptance fix (`#1926`):** threads `want_full_logits` through `run_mtp_batch_tp` and encodes it into the TP MTP CUDA graph key (`mtp_graphs_`) so non-greedy MTP drafting (`draft_nucleus` / `draft_row`) populates full logits instead of reading stale buffers from the fused BF16 top-1 kernel, restoring healthy sampled acceptance while keeping the fused kernel speedup for greedy TP drafting.
+- **Vision GPU OOM fallback, `STOP` cancellation, and per-picture KV prefix reuse (`#1915`):**
+  - Checks free VRAM up front (including adapter outputs and headroom) before allocating transient GPU vision buffers, clears sticky GPU errors, and skips stream sync when no GPU work was launched.
+  - Emits layer progress heartbeats (`NOTE`/`PP`), honors `STOP` cancellation between pictures and ViT layers on both GPU and CPU, tiles CPU vision matmuls with AVX2+FMA dispatch where available, and guards `thread_pool::parallel_for` against nested deadlocks.
+  - Replaces whole-conversation KV cache resets whenever pictures change with per-picture `{start, digest, span_len}` prefix clamping so appending new images reuses the full prior KV prefix and editing/removing an image reuses everything before it (bit-exact vs cold prefill).
+
+### Contributors
+Thank you to **jorgermp** (`#1916`), **Imperator71** (`#1926`), and **foruxs** (`#1915`) for the detailed reports, diagnostics, and bisect work behind this release!
+
 ## v1.2.32 - 2026-12-19
 
 Focused on **Mistral 5 Nano** session parking on GPU, repeatability, stability, and AMD/CPU speedups (full GPU session parking and `.ncslots` persistence across CUDA, HIP, and Intel SYCL; opt-in `--repeatable` mode `#1889`; graceful graph OOM fallback and tight-VRAM 262K prompt recovery `#1894`; RDNA 4 prefill `#1876`; AMD HIP `TP=2` multi-GPU prefill `#1900`; and opt-in AVX-512 BW+VNNI CPU tier `#1891`), alongside the **native Apple Silicon Metal backend for `maya-qwen4moe` (`#1887`)**.
