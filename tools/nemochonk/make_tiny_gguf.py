@@ -93,17 +93,18 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
                     write_checkpoint: pathlib.Path | None = None,
                     mtp: bool = False,
                     mtp_sidecar: pathlib.Path | None = None,
-                    mtp_shortcut: bool = True) -> dict:
+                    mtp_shortcut: bool = True, dims: dict | None = None) -> dict:
+    """dims: overrides of the synthetic model's sizes (S.make_params arguments, e.g. moe_latent / moe_intermediate)."""
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
-    params = S.make_params(
-        pattern=pattern, sharing=sharing,
+    kw = dict(
         dim=16, hidden_dim=32, head_dim=128, n_heads=2, n_kv_heads=1, vocab_size=32,
         gdp_heads=2, gdp_qk_dim=128, gdp_v_dim=64, gdp_householders=3, gdp_conv=4,
         index_topk=3, index_heads=2, index_dim=4,
         moe_experts=8, moe_topk=3, moe_intermediate=64, moe_latent=32, moe_shared=1,
         routed_scale=3.16, router_bias_space="score", num_residuals=3, max_forget=0.1,
-        mtp=mtp, mtp_shortcut=mtp_shortcut,
     )
+    kw.update(dims or {})
+    params = S.make_params(pattern=pattern, sharing=sharing, mtp=mtp, mtp_shortcut=mtp_shortcut, **kw)
     if write_checkpoint is not None:
         S.write_checkpoint(write_checkpoint, params, seed=seed)
     tensors = S.make_weights(params, seed=seed)

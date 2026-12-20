@@ -82,6 +82,10 @@ if(Python3_Interpreter_FOUND AND NOT MSVC AND NOT MAYA_ENABLE_CUDA AND NOT MAYA_
   endif()
 endif()
 
+if(TARGET nc_mtp_exl3)
+  add_test(NAME nc_test_mtp_exl3_self COMMAND $<TARGET_FILE:nc_mtp_exl3> --selftest "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
 if(Python3_Interpreter_FOUND)
   add_test(NAME nc_test_engine
            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_engine.py"
@@ -91,6 +95,12 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME nc_test_exl3_engine
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_exl3_engine.py"
                      --engine "$<TARGET_FILE:maya-nemochonk>"
+             WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_mtp_exl3.py" AND TARGET nc_mtp_exl3 AND TARGET nc_test_mtp)
+    add_test(NAME nc_test_mtp_exl3_engine
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_mtp_exl3.py"
+                     --tool "$<TARGET_FILE:nc_mtp_exl3>" --mtp-test "$<TARGET_FILE:nc_test_mtp>"
              WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
   endif()
   if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_ablate_engine.py")

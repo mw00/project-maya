@@ -350,6 +350,14 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_test_robust PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  # tools/nemochonk/mtp_exl3.cpp: an MTP drafter's routed experts re-quantised to EXL3 on the CPU (a tool, and its
+  # --selftest)
+  if(EXISTS "${_nc_root}/tools/nemochonk/mtp_exl3.cpp")
+    add_executable(nc_mtp_exl3 "${_nc_root}/tools/nemochonk/mtp_exl3.cpp")
+    target_link_libraries(nc_mtp_exl3 PRIVATE nc_core)
+    set_target_properties(nc_mtp_exl3 PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(EXISTS "${_nc_root}/tests/nemochonk/test_mixed_plan.cpp")
     add_executable(nc_test_mixed_plan "${_nc_root}/tests/nemochonk/test_mixed_plan.cpp")
     target_include_directories(nc_test_mixed_plan PRIVATE "${_nc_src}")
