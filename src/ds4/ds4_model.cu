@@ -3705,6 +3705,12 @@ struct Model::Impl {
     }
     int abl_seq() const { return sqs.empty() || sq_pt < 0 || sq_pt >= (int) abl_on.size() ? 0 : sq_pt; }
     bool abl_row(int seq) const { return seq >= 0 && seq < (int) abl_on.size() && abl_on[(size_t) seq] != 0; }
+    bool abl_active(const Dev& d, int T, const WinPlan& wp) const {
+        if (d.abl_r == nullptr || abl_on.empty()) return false;
+        if (wp.nrow <= 0 || wp.nrow != T) return abl_on[(size_t) abl_seq()] != 0;
+        for (int t = 0; t < T; ++t) if (abl_row(wp.rseq[t])) return true;
+        return false;
+    }
     static const Layer& member(const Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
     // bytes of a VRAM slot of l's experts (a member's part of each, in a group)
     static size_t unit(const Layer& l) { return l.nm > 1 ? l.hblob : l.blob; }
@@ -34990,7 +34996,7 @@ struct Model::Impl {
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
             // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
-            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty()) && !window_peer(d, T * D)) {
+            if (ar_post && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -35369,7 +35375,7 @@ struct Model::Impl {
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             bool fp = false;   // (DS4_AR_POST: MoE hc_post done in the all-reduce)
             if (nm > 1) {
-                if (ar_post && !late && !hs && (d.abl_r == nullptr || abl_on.empty()) && !window_peer(d, T * D)) {
+                if (ar_post && !late && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D)) {
                     HcPost hp;
                     hp.res = d.h;
                     hp.post = d.f_post;
@@ -35393,7 +35399,7 @@ struct Model::Impl {
             }
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = fp;
-            if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            if (late && late_post_on && !hs && !abl_active(d, T, wp)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.f_post;
