@@ -15,6 +15,7 @@
 #include <cstring>
 #include <list>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace nc {
@@ -250,11 +251,23 @@ struct mapped_expert {
     bool cold;
 };
 
+// A decode slot holds one expert's up and down matrices, each packed as
+// trellis | suh | svh like the packed cache. The key is the host address of
+// the layer's up-projection expert array, so the host can place experts in
+// slots (profiled warmup) and find them again for prefill.
 struct mapped_cache_entry {
-    const mapped_expert * layer;
+    uint64_t layer;
     int32_t expert;
     uint32_t touched;
 };
+
+constexpr int mapped_cache_ways = 4;
+
+__host__ __device__ inline int mapped_cache_first(uint64_t layer, int expert, int capacity) {
+    uint64_t hash = (layer >> 4) ^ ((uint64_t) (expert + 1) * 0x9e3779b97f4a7c15ull);
+    hash ^= hash >> 29;
+    return (int) (hash % (uint64_t) (capacity / mapped_cache_ways)) * mapped_cache_ways;
+}
 
 struct mapped_miss {
     uint8_t * destination;
@@ -268,9 +281,12 @@ struct mapped_miss_batch {
 
 struct mapped_layout {
     uint32_t offset[7];
+    bool operator==(const mapped_layout & other) const {
+        return std::equal(std::begin(offset), std::end(offset), std::begin(other.offset));
+    }
 };
 
-__global__ void select_mapped_experts(const mapped_expert * table, const int32_t * ids, int count,
+__global__ void select_mapped_experts(const mapped_expert * table, uint64_t layer_key, const int32_t * ids, int count,
                                      x3::Relu2Pick * picks, mapped_miss_batch * misses, uint8_t * staging,
                                      mapped_layout layout, mapped_cache_entry * cache, int capacity,
                                      uint8_t * cache_data, uint32_t * cache_clock, unsigned long long * stats) {
@@ -293,10 +309,8 @@ __global__ void select_mapped_experts(const mapped_expert * table, const int32_t
             uint8_t * base = staging + (size_t) i * layout.offset[6];
             bool hit = false;
             if (capacity > 0) {
-                uint64_t hash = ((uintptr_t) table >> 10) ^ ((uint64_t) (e + 1) * 0x9e3779b97f4a7c15ull);
-                hash ^= hash >> 29;
-                constexpr int ways = 4;
-                const int first = (int) (hash % (uint64_t) (capacity / ways)) * ways;
+                constexpr int ways = mapped_cache_ways;
+                const int first = mapped_cache_first(layer_key, e, capacity);
                 int chosen = -1;
                 uint32_t oldest = 0;
                 for (int j = first; j < first + ways; ++j) {
@@ -304,7 +318,7 @@ __global__ void select_mapped_experts(const mapped_expert * table, const int32_t
                     for (int prev = 0; prev < i; ++prev) { in_use |= selected_slots[prev] == j; }
                     if (in_use) { continue; }
                     const auto & saved = cache[j];
-                    if (saved.layer == table && saved.expert == e) {
+                    if (saved.layer == layer_key && saved.expert == e) {
                         hit = true;
                         chosen = j;
                         break;
@@ -318,7 +332,7 @@ __global__ void select_mapped_experts(const mapped_expert * table, const int32_t
                 if (chosen >= 0) {
                     selected_slots[i] = chosen;
                     base = cache_data + (size_t) chosen * layout.offset[6];
-                    cache[chosen] = {table, e, now};
+                    cache[chosen] = {layer_key, e, now};
                 }
             }
             if (!hit) {
@@ -517,6 +531,8 @@ public:
         homogeneous_wmma_ = homogeneous && std::atoi(homogeneous) != 0;
         const char * sort_rows = std::getenv("MAYA_NC_EXL3_SORT_WMMA_ROWS");
         sort_wmma_rows_ = sort_rows && std::atoi(sort_rows) != 0;
+        const char * shared_slots = std::getenv("MAYA_NC_EXL3_SHARED_SLOTS");
+        shared_slots_ = !shared_slots || std::atoi(shared_slots) != 0;
         const char * bulk = std::getenv("MAYA_NC_EXL3_BULK_WMMA");
         bulk_wmma_ = bulk && std::atoi(bulk) != 0;
         if (const char * rows = std::getenv("MAYA_NC_EXL3_BULK_MIN_ROWS")) {
@@ -592,6 +608,10 @@ public:
             if (wave_count_) {
                 std::fprintf(stderr, "EXL3 waves: %llu uploads, %.1f ms host packing, %.1f ms H2D transfer\n",
                              (unsigned long long) wave_count_, pack_ms_, dma_ms_);
+            }
+            if (direct_cache_slots_) {
+                std::fprintf(stderr, "EXL3 shared slots: %zu warmed from the profile, %llu prefill routes served\n",
+                             slots_warmed_, (unsigned long long) slot_hits_);
             }
             if (cpu_rows_) {
                 std::fprintf(stderr, "EXL3 CPU prefill: %llu routes, %.1f ms finish waits\n",
@@ -733,7 +753,8 @@ public:
     bool mapped_routes_enabled() const override { return mapped_decode_ && !mapped_regions_.empty(); }
 
     bool mapped_routes_ready(size_t layers) const override {
-        if (!layers || direct_layers_.size() != layers) { return false; }
+        // An MTP layer adds one more mapped layer than the trunk counts.
+        if (!layers || direct_layers_.size() < layers) { return false; }
         for (const auto & layer : direct_layers_) {
             if (!layer.second || layer.second->generation != weight_generation_) { return false; }
         }
@@ -742,34 +763,21 @@ public:
 
 
     bool routed_from_device_ids(const exl3_mat * up, const exl3_mat * down, int experts,
-                                const float * latent, int topk, const int32_t * ids,
+                                const float * latent, int tokens, int topk, const int32_t * ids,
                                 const float * weights, float * result, void * stream) override {
-        if (!mapped_routes_enabled() || topk < 1 || topk > x3::kMaxRelu2Experts || experts <= 0 ||
+        if (!mapped_routes_enabled() || tokens < 1 || tokens > 8 || topk < 1 || topk > x3::kMaxRelu2Experts || experts <= 0 ||
             !bulk_compatible(up[0]) || !bulk_compatible(down[0]) || up[0].cb != down[0].cb ||
             up[0].k != down[0].n || up[0].n != down[0].k) { return false; }
+        if (!mapped_slot_shape(up[0], down[0])) { return false; }
         const size_t pair = packed_bytes(up[0]) + packed_bytes(down[0]);
-        if (pair > UINT32_MAX || (up[0].k | up[0].n) % 8 != 0 || pair % 16 != 0) { return false; }
         select_stream(stream);
-        mapped_layout layout{};
-        layout.offset[1] = (uint32_t) x3::trellis_bytes_k2(up[0].k, up[0].n, up[0].k2);
-        layout.offset[2] = layout.offset[1] + up[0].k * sizeof(uint16_t);
-        layout.offset[3] = layout.offset[2] + up[0].n * sizeof(uint16_t);
-        layout.offset[4] = layout.offset[3] + (uint32_t) x3::trellis_bytes_k2(down[0].k, down[0].n, down[0].k2);
-        layout.offset[5] = layout.offset[4] + down[0].k * sizeof(uint16_t);
-        layout.offset[6] = layout.offset[5] + down[0].n * sizeof(uint16_t);
+        const mapped_layout layout = mapped_slot_layout(up[0], down[0]);
         grow(direct_picks_, (size_t) topk * sizeof(x3::Relu2Pick));
         grow(direct_misses_, sizeof(mapped_miss_batch));
         grow(direct_stage_, pair * (size_t) topk);
-        if (direct_cache_slots_ && direct_cache_pair_ != pair) {
-            grow(direct_cache_, pair * (size_t) direct_cache_slots_);
-            grow(direct_cache_keys_, (size_t) direct_cache_slots_ * sizeof(mapped_cache_entry));
-            check(cudaMemsetAsync(direct_cache_keys_.data, 0, direct_cache_keys_.size, stream_),
-                  "initialize mapped decode cache");
-            grow(direct_cache_clock_, sizeof(uint32_t));
-            check(cudaMemsetAsync(direct_cache_clock_.data, 0, direct_cache_clock_.size, stream_),
-                  "initialize mapped decode cache clock");
-            direct_cache_pair_ = pair;
-        }
+        prepare_mapped_cache(pair);
+        // Decode moves experts between slots without the host seeing it.
+        slot_keys_stale_ = true;
         if (profile_ && !direct_stats_.data) {
             grow(direct_stats_, 3 * sizeof(unsigned long long));
             check(cudaMemsetAsync(direct_stats_.data, 0, direct_stats_.size, stream_), "initialize mapped decode statistics");
@@ -801,18 +809,26 @@ public:
         auto * misses = reinterpret_cast<mapped_miss_batch *>(direct_misses_.data);
         auto * stats = reinterpret_cast<unsigned long long *>(direct_stats_.data);
         auto * cache = reinterpret_cast<mapped_cache_entry *>(direct_cache_keys_.data);
-        select_mapped_experts<<<1, 1, 0, stream_>>>(table, ids, topk, picks, misses, direct_stage_.data,
-                                                  layout, cache, direct_cache_slots_, direct_cache_.data,
-                                                  reinterpret_cast<uint32_t *>(direct_cache_clock_.data), stats);
-        stage_mapped_experts<<<96, 256, 0, stream_>>>(table, misses, layout);
-        check(cudaGetLastError(), "stage mapped experts");
-        const int prior = x3::launch_errors();
-        if (!x3::relu2_moe_device(picks, topk, up[0].k, up[0].n, up[0].cb, latent, weights, result, stream_) ||
-            x3::launch_errors() != prior) { throw error("EXL3 HIP: mapped expert launch failed"); }
+        // A verify window runs its rows one after another on the stream: a row's misses land in the decode
+        // slots, so the rows after it that route to the same expert find it there and stage nothing.
+        const int width = up[0].k;
+        for (int t = 0; t < tokens; ++t) {
+            const int32_t * row_ids = ids + (size_t) t * topk;
+            select_mapped_experts<<<1, 1, 0, stream_>>>(table, (uint64_t) (uintptr_t) up, row_ids, topk, picks, misses,
+                                                      direct_stage_.data, layout, cache, direct_cache_slots_,
+                                                      direct_cache_.data,
+                                                      reinterpret_cast<uint32_t *>(direct_cache_clock_.data), stats);
+            stage_mapped_experts<<<96, 256, 0, stream_>>>(table, misses, layout);
+            check(cudaGetLastError(), "stage mapped experts");
+            const int prior = x3::launch_errors();
+            if (!x3::relu2_moe_device(picks, topk, width, up[0].n, up[0].cb, latent + (size_t) t * width,
+                                      weights + (size_t) t * topk, result + (size_t) t * width, stream_) ||
+                x3::launch_errors() != prior) { throw error("EXL3 HIP: mapped expert launch failed"); }
+        }
         return true;
     }
 
-    size_t warm_experts(const std::vector<std::pair<const exl3_mat *, const exl3_mat *>> & ranked) override {
+    size_t warm_experts(const std::vector<exl3_ranked_expert> & ranked) override {
         size_t free = 0, total = 0;
         check(cudaMemGetInfo(&free, &total), "budget profiled expert residency");
         if (free <= reserve_) { return 0; }
@@ -830,8 +846,7 @@ public:
                                               limit - weight_bytes_, slab_bytes});
             size_t end = loaded, bytes = 0;
             while (end < ranked.size()) {
-                const auto & [up, down] = ranked[end];
-                const size_t pair = packed_bytes(*up) + packed_bytes(*down);
+                const size_t pair = packed_bytes(*ranked[end].up) + packed_bytes(*ranked[end].down);
                 if (pair > space - bytes) { break; }
                 bytes += pair;
                 ++end;
@@ -841,8 +856,7 @@ public:
             slab->resize(bytes);
             size_t offset = 0;
             for (; loaded < end; ++loaded) {
-                const auto & [up, down] = ranked[loaded];
-                for (const auto * src : {up, down}) {
+                for (const auto * src : {ranked[loaded].up, ranked[loaded].down}) {
                     device_buffer part;
                     part.slab = slab;
                     part.data = slab->data + offset;
@@ -855,7 +869,149 @@ public:
         }
         check(cudaStreamSynchronize(stream_), "finish warming profiled experts");
         protect_profiled_ = loaded != 0;
-        return loaded;
+        return loaded + warm_mapped_slots(ranked, loaded);
+    }
+
+    // The decode slots are shared with prefill: profiled warmup fills them
+    // with the experts ranked after the packed cache, and prefill serves the
+    // experts it finds in them without uploading. Decode replaces them as
+    // usual. MAYA_NC_EXL3_SHARED_SLOTS=0 leaves the slots to decode alone.
+    size_t warm_mapped_slots(const std::vector<exl3_ranked_expert> & ranked, size_t first) {
+        if (!shared_slots_ || !mapped_decode_ || !direct_cache_slots_ || first >= ranked.size()) { return 0; }
+        const exl3_mat & up0 = ranked[first].layer_up[0];
+        const exl3_mat & down0 = ranked[first].layer_down[0];
+        if (!mapped_slot_shape(up0, down0)) { return 0; }
+        const size_t pair = packed_bytes(up0) + packed_bytes(down0);
+        const mapped_layout layout = mapped_slot_layout(up0, down0);
+        prepare_mapped_cache(pair);
+        std::vector<mapped_cache_entry> keys(direct_cache_slots_);
+        uint8_t * stage = nullptr;
+        check(cudaHostAlloc(reinterpret_cast<void **>(&stage), pair, cudaHostAllocDefault), "allocate slot warmup staging");
+        size_t filled = 0;
+        try {
+            for (size_t i = first; i < ranked.size() && filled < (size_t) direct_cache_slots_; ++i) {
+                const auto & r = ranked[i];
+                const exl3_mat & up = *r.up, & down = *r.down;
+                if (index_.count(&up) || index_.count(&down)) { continue; }
+                if (packed_bytes(r.layer_up[0]) + packed_bytes(r.layer_down[0]) != pair ||
+                    !(mapped_slot_layout(r.layer_up[0], r.layer_down[0]) == layout) ||
+                    !tile_compatible(up, r.layer_up[0]) || !tile_compatible(down, r.layer_down[0])) { continue; }
+                const uint64_t key = (uint64_t) (uintptr_t) r.layer_up;
+                const int set = mapped_cache_first(key, r.expert, direct_cache_slots_);
+                int slot = -1;
+                for (int j = set; j < set + mapped_cache_ways; ++j) {
+                    if (!keys[j].layer) {
+                        slot = j;
+                        break;
+                    }
+                }
+                if (slot < 0) { continue; }
+                const size_t up_packed = x3::trellis_bytes_k2(up.k, up.n, up.k2);
+                const size_t down_packed = x3::trellis_bytes_k2(down.k, down.n, down.k2);
+                std::memcpy(stage, up.trellis, up_packed);
+                std::memcpy(stage + layout.offset[1], up.suh, (size_t) up.k * sizeof(uint16_t));
+                std::memcpy(stage + layout.offset[2], up.svh, (size_t) up.n * sizeof(uint16_t));
+                std::memcpy(stage + layout.offset[3], down.trellis, down_packed);
+                std::memcpy(stage + layout.offset[4], down.suh, (size_t) down.k * sizeof(uint16_t));
+                std::memcpy(stage + layout.offset[5], down.svh, (size_t) down.n * sizeof(uint16_t));
+                check(cudaMemcpy(direct_cache_.data + (size_t) slot * pair, stage, pair, cudaMemcpyHostToDevice),
+                      "warm decode slot");
+                keys[slot] = {key, r.expert, 0};
+                ++filled;
+            }
+        } catch (...) {
+            (void) cudaFreeHost(stage);
+            throw;
+        }
+        check(cudaFreeHost(stage), "free slot warmup staging");
+        check(cudaMemcpy(direct_cache_keys_.data, keys.data(), keys.size() * sizeof(mapped_cache_entry),
+                         cudaMemcpyHostToDevice), "upload warmed decode slot keys");
+        slot_keys_ = std::move(keys);
+        slot_keys_stale_ = false;
+        slots_warmed_ = filled;
+        return filled;
+    }
+
+    static bool mapped_slot_shape(const exl3_mat & up, const exl3_mat & down) {
+        if (!bulk_compatible(up) || !bulk_compatible(down) || up.cb != down.cb || up.k != down.n || up.n != down.k) {
+            return false;
+        }
+        const size_t pair = packed_bytes(up) + packed_bytes(down);
+        return pair <= UINT32_MAX && (up.k | up.n) % 8 == 0 && pair % 16 == 0;
+    }
+
+    static mapped_layout mapped_slot_layout(const exl3_mat & up, const exl3_mat & down) {
+        mapped_layout layout{};
+        layout.offset[1] = (uint32_t) x3::trellis_bytes_k2(up.k, up.n, up.k2);
+        layout.offset[2] = layout.offset[1] + up.k * sizeof(uint16_t);
+        layout.offset[3] = layout.offset[2] + up.n * sizeof(uint16_t);
+        layout.offset[4] = layout.offset[3] + (uint32_t) x3::trellis_bytes_k2(down.k, down.n, down.k2);
+        layout.offset[5] = layout.offset[4] + down.k * sizeof(uint16_t);
+        layout.offset[6] = layout.offset[5] + down.n * sizeof(uint16_t);
+        return layout;
+    }
+
+    // Allocates the decode slots for this pair size; a new size empties them.
+    void prepare_mapped_cache(size_t pair) {
+        if (!direct_cache_slots_ || direct_cache_pair_ == pair) { return; }
+        grow(direct_cache_, pair * (size_t) direct_cache_slots_);
+        grow(direct_cache_keys_, (size_t) direct_cache_slots_ * sizeof(mapped_cache_entry));
+        check(cudaMemsetAsync(direct_cache_keys_.data, 0, direct_cache_keys_.size, stream_),
+              "initialize mapped decode cache");
+        grow(direct_cache_clock_, sizeof(uint32_t));
+        check(cudaMemsetAsync(direct_cache_clock_.data, 0, direct_cache_clock_.size, stream_),
+              "initialize mapped decode cache clock");
+        direct_cache_pair_ = pair;
+        slot_keys_.assign(direct_cache_slots_, mapped_cache_entry{});
+        slot_keys_stale_ = false;
+    }
+
+    // Prefill views of this layer's experts that sit in decode slots and not
+    // in the packed cache. The host copy of the slot keys is refreshed at the
+    // start of each forward pass, since decode (and its graph replays) moves
+    // experts between slots on the device.
+    void find_slot_views(const exl3_mat * up, const exl3_mat * down, int experts) {
+        slot_views_.clear();
+        if (!shared_slots_ || !direct_cache_pair_ || slot_keys_.empty()) { return; }
+        if (packed_bytes(up[0]) + packed_bytes(down[0]) != direct_cache_pair_ || !mapped_slot_shape(up[0], down[0])) {
+            return;
+        }
+        const uint64_t key = (uint64_t) (uintptr_t) up;
+        if (!slot_pass_layers_.insert(key).second) {
+            slot_pass_layers_.clear();
+            slot_pass_layers_.insert(key);
+            slot_keys_stale_ = true;
+        }
+        if (slot_keys_stale_) {
+            check(cudaMemcpyAsync(slot_keys_.data(), direct_cache_keys_.data, slot_keys_.size() * sizeof(mapped_cache_entry),
+                                  cudaMemcpyDeviceToHost, stream_), "read decode slot keys");
+            check(cudaStreamSynchronize(stream_), "read decode slot keys");
+            slot_keys_stale_ = false;
+        }
+        const mapped_layout layout = mapped_slot_layout(up[0], down[0]);
+        for (int e = 0; e < experts; ++e) {
+            if (!counts_[e] || (index_.count(&up[e]) && index_.count(&down[e]))) { continue; }
+            if (!tile_compatible(up[e], up[0]) || !tile_compatible(down[e], down[0])) { continue; }
+            const int set = mapped_cache_first(key, e, direct_cache_slots_);
+            for (int j = set; j < set + mapped_cache_ways; ++j) {
+                if (slot_keys_[j].layer != key || slot_keys_[j].expert != e) { continue; }
+                const uint8_t * base = direct_cache_.data + (size_t) j * direct_cache_pair_;
+                const auto view = [](const exl3_mat & m, const uint8_t * at, uint32_t suh, uint32_t svh) {
+                    return x3::Mat{reinterpret_cast<const uint32_t *>(at), reinterpret_cast<const uint16_t *>(at + suh),
+                                   reinterpret_cast<const uint16_t *>(at + svh), m.k, m.n, m.k2, m.cb, m.ld};
+                };
+                slot_views_[&up[e]] = view(up[e], base, layout.offset[1], layout.offset[2]);
+                slot_views_[&down[e]] = view(down[e], base + layout.offset[3], layout.offset[4] - layout.offset[3],
+                                             layout.offset[5] - layout.offset[3]);
+                break;
+            }
+        }
+    }
+
+    bool resident(const exl3_mat & m) const { return index_.count(&m) || slot_views_.count(&m); }
+    const x3::Mat * slot_view(const exl3_mat & m) const {
+        const auto i = slot_views_.find(&m);
+        return i == slot_views_.end() ? nullptr : &i->second;
     }
 
     void warm_matrix(const exl3_mat & m, const int32_t * perm) override {
@@ -1043,11 +1199,14 @@ private:
         expert_order_.clear();
         const int phase = tokens == 1 ? 0 : 1;
         lookups_[phase] += pairs;
+        if (device_io && tokens > 1) { find_slot_views(up, down, experts); }
+        else { slot_views_.clear(); }
         if (device_io) {
             for (int e = 0; e < experts; ++e) {
-                if (counts_[e] && index_.count(&up[e]) && index_.count(&down[e])) {
+                if (counts_[e] && resident(up[e]) && resident(down[e])) {
                     expert_order_.push_back(e);
                     hits_[phase] += counts_[e];
+                    if (slot_views_.count(&up[e])) { slot_hits_ += counts_[e]; }
                 }
             }
         }
@@ -1073,8 +1232,8 @@ private:
         int cpu_rows = 0;
         for (int e = 0; e < experts; ++e) {
             if (!counts_[e]) { continue; }
-            const bool resident_up = device_io && index_.count(&up[e]) != 0;
-            const bool resident_down = device_io && index_.count(&down[e]) != 0;
+            const bool resident_up = device_io && resident(up[e]);
+            const bool resident_down = device_io && resident(down[e]);
             if (resident_up && resident_down) { continue; }
             const bool cpu_candidate = !resident_up && !resident_down &&
                                        counts_[e] <= cpu_prefill_rows_ &&
@@ -1267,6 +1426,7 @@ private:
                     if (wave_ready) { wave[wave_count++] = {&m, stage_offset}; }
                     return stage_matrix(m, *bank, stage_offset, wave_ready);
                 }
+                if (const x3::Mat * view = slot_view(m)) { return *view; }
                 if (!index_.count(&m)) { uploaded_[phase] += packed_bytes(m); }
                 const x3::Mat loaded = get(m, locked.data(), keep);
                 locked[keep] = &m;
@@ -1325,12 +1485,14 @@ private:
                     if (jobs && ordinal == (size_t) n_resident) { break; }
                     e = expert_order_[ordinal];
                 }
-                const uint64_t bytes = packed_bytes(up[e]) + packed_bytes(down[e]);
+                // Slot-resident experts take no packed cache space.
+                const uint64_t bytes = (slot_view(up[e]) ? 0 : packed_bytes(up[e])) +
+                                       (slot_view(down[e]) ? 0 : packed_bytes(down[e]));
                 // Stop before pinning another batch member if the cache cannot hold it.
                 if (jobs && planned_bytes + bytes > cap_) { break; }
                 planned_bytes += bytes;
-                const bool cold_up = !index_.count(&up[e]);
-                const bool cold_down = !index_.count(&down[e]);
+                const bool cold_up = !resident(up[e]);
+                const bool cold_down = !resident(down[e]);
                 const bool transient = bank_bytes && counts_[e] <= tile_rows && (cold_up || cold_down) &&
                                        packed_bytes(up[e]) <= weight_uploads::slot_bytes &&
                                        packed_bytes(down[e]) <= weight_uploads::slot_bytes;
@@ -1343,6 +1505,7 @@ private:
                     wave_ready = wave_upload_ && prepare_wave(*bank, bank_bytes);
                 }
                 auto load = [&](const exl3_mat & m, bool miss, int j) -> const x3::Mat & {
+                    if (const x3::Mat * view = slot_view(m)) { return *view; }
                     if (miss) { uploaded_[phase] += packed_bytes(m); }
                     if (miss && transient) {
                         if (wave_ready) { wave[wave_count++] = {&m, stage_offset}; }
@@ -1526,6 +1689,13 @@ private:
     size_t cpu_input_capacity_ = 0, cpu_output_capacity_ = 0;
     std::unique_ptr<thread_pool> cpu_pool_, cpu_coordinator_;
     std::unordered_map<const exl3_mat *, uint8_t> decode_seen_;
+    // Decode slots shared with prefill (see warm_mapped_slots).
+    bool shared_slots_ = true, slot_keys_stale_ = false;
+    std::vector<mapped_cache_entry> slot_keys_;
+    std::unordered_map<const exl3_mat *, x3::Mat> slot_views_;
+    std::unordered_set<uint64_t> slot_pass_layers_;
+    size_t slots_warmed_ = 0;
+    uint64_t slot_hits_ = 0;
     int cpu_decode_limit_ = 2, cpu_decode_uses_ = 1;
     uint64_t cpu_rows_ = 0, cpu_decode_rows_ = 0;
     double cpu_wait_ms_ = 0, cpu_decode_wait_ms_ = 0;

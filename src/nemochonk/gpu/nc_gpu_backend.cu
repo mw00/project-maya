@@ -25655,22 +25655,23 @@ class cuda_backend final : public backend {
             if (!loaded_profile_hits_.empty()) {
                 struct ranked_expert {
                     uint64_t count;
-                    const exl3_mat * up, * down;
+                    exl3_ranked_expert expert;
                 };
                 std::vector<ranked_expert> scores;
                 for (uint32_t l = 0; l < n_layer_; ++l) {
                     const auto & layer = m.layers[l];
                     if (layer.ffn != ffn_kind::moe) { continue; }
+                    const exl3_mat * up = layer.ffn_up_exps->ex, * down = layer.ffn_down_exps->ex;
                     for (uint32_t e = 0; e < n_exp_; ++e) {
                         if (const uint64_t count = loaded_profile_hits_[l][e]) {
-                            scores.push_back({count, layer.ffn_up_exps->ex + e, layer.ffn_down_exps->ex + e});
+                            scores.push_back({count, {up + e, down + e, up, down, (int) e}});
                         }
                     }
                 }
                 std::stable_sort(scores.begin(), scores.end(), [](const auto & a, const auto & b) { return a.count > b.count; });
-                std::vector<std::pair<const exl3_mat *, const exl3_mat *>> ranked;
+                std::vector<exl3_ranked_expert> ranked;
                 ranked.reserve(scores.size());
-                for (const auto & e : scores) { ranked.emplace_back(e.up, e.down); }
+                for (const auto & e : scores) { ranked.push_back(e.expert); }
                 const auto loaded = exl3_->warm_experts(ranked);
                 if (loaded) { info_.description += " [" + std::to_string(loaded) + " profiled EXL3 experts]"; }
             }
@@ -32328,6 +32329,13 @@ class cuda_backend final : public backend {
         return false;
     }
 
+    // Decode steps and draft verify windows (T <= kVerifyWindow) route through the mapped decode slots: no host
+    // round trip and no packed-cache churn. MAYA_NC_EXL3_MAPPED_VERIFY=0 sends windows of 2+ rows the prefill way.
+    bool exl3_mapped_rows(int T) const {
+        static const bool verify = env_flag("MAYA_NC_EXL3_MAPPED_VERIFY") != 0;
+        return exl3_->mapped_routes_enabled() && (T == 1 || (verify && T <= kVerifyWindow));
+    }
+
     void dispatch_exl3_routes(LayerGpu & l, Workspace & w, int T, cudaStream_t st,
                               float * latent, int32_t * ids, float * weights) {
         launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
@@ -32342,7 +32350,7 @@ class cuda_backend final : public backend {
                                                      m_.hp.expert_weights_scale, ids, weights);
         }
         NCCK(cudaGetLastError());
-        if (T != 1 || !exl3_->mapped_routes_enabled()) {
+        if (!exl3_mapped_rows(T)) {
             exl3_->read_routes_device(ids, T * (int) k_, st);
         }
     }
@@ -33460,11 +33468,11 @@ class cuda_backend final : public backend {
                                 ? exp_counts_.data() + (size_t) l.layer_idx * n_exp_ : nullptr;
             const auto * up = l.ffn_up_exps.packed->ex;
             const auto * down = l.ffn_down_exps.packed->ex;
-            const bool mapped = T == 1 && exl3_->mapped_routes_enabled();
+            const bool mapped = exl3_mapped_rows(T);
             const bool done = mapped && exl3_->routed_from_device_ids(
-                up, down, (int) n_exp_, latent, (int) k_, ids, weights, w.routed, st);
+                up, down, (int) n_exp_, latent, T, (int) k_, ids, weights, w.routed, st);
             if (!done) {
-                if (mapped) { exl3_->read_routes_device(ids, (int) k_, st); }
+                if (mapped) { exl3_->read_routes_device(ids, T * (int) k_, st); }
                 exl3_->routed_device(up, down, (int) n_exp_, latent, T, (int) k_, weights, w.routed, st, counts);
             }
             launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, st);
@@ -39240,7 +39248,8 @@ class cuda_backend final : public backend {
         const bool graph_on = (env_flag("MAYA_NC_GRAPH") != 0);
 #endif
         const bool mapped_graph_candidate = graph_on && exl3_ && exl3_->mapped_routes_enabled();
-        const bool mapped_graph = mapped_graph_candidate && T == 1 &&
+        static const bool verify_graph = env_flag("MAYA_NC_EXL3_VERIFY_GRAPH") != 0;
+        const bool mapped_graph = mapped_graph_candidate && exl3_mapped_rows(T) && (T == 1 || verify_graph) &&
                                   exl3_->mapped_routes_ready(native_exl3_mapped_layers_) &&
                                   (!token_embd_on_host_ || (devs_[0].ws.embd_row_d && devs_[0].ws.d_iota));
         const bool can_graph = graph_on && (!native_exl3_ || mapped_graph) && !capturing && (embd == nullptr) && (!any_ssd_) && !(any_ram_ && cpu_moe_) && (!mixed_helper_) && (!rhelper_lead_) &&
@@ -39549,13 +39558,24 @@ class cuda_backend final : public backend {
             if (it != pipe_graphs_.end()) {
                 cudaSetDevice(devs_[0].runtime);
                 if (mapped_graph && token_embd_on_host_) {
+                    // The graph embeds rows 0..T-1 of embd_row_d (d_iota): stage every row of the window, not
+                    // only the first (a verify window has T > 1).
                     auto & d0 = devs_[0];
-                    const uint8_t * src = m_.token_embd->data + (size_t) tokens[0] * token_embd_.rb;
+                    const size_t rb = token_embd_.rb;
                     if (d0.ws.embd_row_h) {
-                        std::memcpy(d0.ws.embd_row_h, src, token_embd_.rb);
-                        src = d0.ws.embd_row_h;
+                        for (int t = 0; t < T; ++t) {
+                            std::memcpy(d0.ws.embd_row_h + (size_t) t * rb,
+                                        m_.token_embd->data + (size_t) tokens[t] * rb, rb);
+                        }
+                        NCCK(cudaMemcpyAsync(d0.ws.embd_row_d, d0.ws.embd_row_h, (size_t) T * rb,
+                                             cudaMemcpyHostToDevice, d0.stream));
+                    } else {
+                        for (int t = 0; t < T; ++t) {
+                            NCCK(cudaMemcpyAsync(d0.ws.embd_row_d + (size_t) t * rb,
+                                                 m_.token_embd->data + (size_t) tokens[t] * rb, rb,
+                                                 cudaMemcpyHostToDevice, d0.stream));
+                        }
                     }
-                    NCCK(cudaMemcpyAsync(d0.ws.embd_row_d, src, token_embd_.rb, cudaMemcpyHostToDevice, d0.stream));
                 } else {
                     NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
                                          cudaMemcpyHostToDevice, devs_[0].stream));

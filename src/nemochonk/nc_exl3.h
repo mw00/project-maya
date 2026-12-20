@@ -36,6 +36,16 @@ struct exl3_projection {
     int64_t stride;
 };
 
+// One routed expert in profile order. layer_up / layer_down are the layer's
+// expert arrays (the pointers passed to routed_device), so expert indexes them.
+struct exl3_ranked_expert {
+    const exl3_mat * up;
+    const exl3_mat * down;
+    const exl3_mat * layer_up;
+    const exl3_mat * layer_down;
+    int expert;
+};
+
 class exl3_device {
 public:
     virtual ~exl3_device() = default;
@@ -48,10 +58,15 @@ public:
     virtual bool enable_mapped_routes(const std::vector<exl3_mapped_region> & regions) = 0;
     virtual bool mapped_routes_enabled() const = 0;
     virtual bool mapped_routes_ready(size_t layers) const = 0;
+    // tokens rows (up to 8: a decode step or a draft verify window), each with its own topk ids and weights;
+    // latent and result hold one row of width up[0].k per token.
     virtual bool routed_from_device_ids(const exl3_mat * up, const exl3_mat * down, int experts,
-                                        const float * latent, int topk, const int32_t * ids,
+                                        const float * latent, int tokens, int topk, const int32_t * ids,
                                         const float * weights, float * result, void * stream) = 0;
-    virtual size_t warm_experts(const std::vector<std::pair<const exl3_mat *, const exl3_mat *>> & ranked) = 0;
+    // Loads the leading experts into the packed cache, then (with mapped
+    // decode slots) the following ones into the decode slots. Returns the
+    // number of experts made resident in either.
+    virtual size_t warm_experts(const std::vector<exl3_ranked_expert> & ranked) = 0;
     virtual void warm_matrix(const exl3_mat & m, const int32_t * perm) = 0;
     virtual void read_routes_device(const int32_t * ids, int count, void * stream) = 0;
     virtual bool project_device(const exl3_projection * jobs, int count,
