@@ -32520,10 +32520,21 @@ class cuda_backend final : public backend {
         if (!p.active) { return; }
         p.active = false;
         LayerGpu & l = *p.l;
+        DevCtx & lead = devs_[(size_t) l.di];
+        ssd_stage_commit(lead, p.jobs, p.dirty, p.st, /*reads_first=*/true);
+        helper_second_pass(l, p.miss, p.lat, p.ids, p.wts, p.out, p.T, p.slot, p.copy_out, p.lat_bytes);
+    }
+
+    // The helper's second pass over a block whose first pass left its slot rows in the helper's buf_a: the experts
+    // of miss - their table entries were null for the first pass, so no kernel of it touched their rows - through a
+    // table of them alone, into the same rows; then the one sum over all rows the helper's table names now, and the
+    // block's done event again.  The helper's queue is empty here and its tables are up (ssd_stage_commit).  The
+    // lead card is the current device before and after.
+    void helper_second_pass(LayerGpu & l, const std::vector<int32_t> & miss, const float * lat, const int32_t * ids,
+                            const float * wts, float * out, int T, int slot, bool copy_out, size_t lat_bytes) {
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
         HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
-        ssd_stage_commit(lead, p.jobs, p.dirty, p.st, /*reads_first=*/true);
         cudaSetDevice(helper.runtime);
         Workspace & hw = helper.ws;
         const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
@@ -32533,7 +32544,7 @@ class cuda_backend final : public backend {
         }
         delta_up_h_.assign((size_t) n_exp_, nullptr);
         delta_dn_h_.assign((size_t) n_exp_, nullptr);
-        for (int32_t eid : p.miss) {
+        for (int32_t eid : miss) {
             delta_up_h_[(size_t) eid] = l.helper_up_ptrs_h[(size_t) eid];
             delta_dn_h_[(size_t) eid] = l.helper_dn_ptrs_h[(size_t) eid];
         }
@@ -32541,39 +32552,34 @@ class cuda_backend final : public backend {
         NCCK(cudaMemcpy(helper_delta_up_d_, delta_up_h_.data(), tbytes, cudaMemcpyHostToDevice));
         NCCK(cudaMemcpy(helper_delta_dn_d_, delta_dn_h_.data(), tbytes, cudaMemcpyHostToDevice));
         launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, helper_delta_up_d_, helper_delta_dn_d_,
-                                hw, p.lat, p.ids, p.wts, hw.buf_a, p.T, helper.stream, (int) p.miss.size(),
+                                hw, lat, ids, wts, hw.buf_a, T, helper.stream, (int) miss.size(),
                                 nullptr, nullptr, nullptr, /*skip_reduce=*/true);
-        moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) p.T, 1), 256, 0, helper.stream>>>(
-            hw.buf_a, p.out, (int) L_, (int) k_, p.ids, l.helper_up_table_d);
+        moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, helper.stream>>>(
+            hw.buf_a, out, (int) L_, (int) k_, ids, l.helper_up_table_d);
         NCCK(cudaGetLastError());
-        if (p.copy_out) {
-            NCCK(cudaMemcpyAsync(ex.h_out, hw.routed, p.lat_bytes, cudaMemcpyDeviceToHost, helper.stream));
+        if (copy_out) {
+            NCCK(cudaMemcpyAsync(ex.h_out, hw.routed, lat_bytes, cudaMemcpyDeviceToHost, helper.stream));
         }
-        NCCK(cudaEventRecord(helper.ev_done[p.slot], helper.stream));
+        NCCK(cudaEventRecord(helper.ev_done[slot], helper.stream));
         cudaSetDevice(lead.runtime);
     }
 
-    void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st, SsdSplit * defer = nullptr) {
-        if (!l.has_ssd) { return; }
+    // The ring's bookkeeping for a block's routed ids, on the host: one lookup an NVMe-tier expert, the slots of the
+    // ones in the ring marked used by this block (the LRU), the ones that are not in it listed once each in miss.
+    void ssd_ring_lookup(LayerGpu & l, const int32_t * ids, int n_sel, std::vector<int32_t> & miss) {
         DevCtx & d = devs_[(size_t) l.di];
-        const int n_sel = T * (int) k_;
-        if ((int) h_rids_.size() < n_sel) { h_rids_.resize((size_t) n_sel); }
-        NCCK(cudaMemcpyAsync(h_rids_.data(), w.router_ids, (size_t) n_sel * sizeof(int32_t),
-                             cudaMemcpyDeviceToHost, st));
-        NCCK(cudaStreamSynchronize(st));
         if (!exp_counts_.empty()) {
             const size_t cbase = (size_t) l.layer_idx * (size_t) n_exp_;
             for (int i = 0; i < n_sel; ++i) {
-                const int32_t eid = h_rids_[(size_t) i];
+                const int32_t eid = ids[i];
                 if (eid >= 0 && (uint32_t) eid < n_exp_) {
                     ++exp_counts_[cbase + (size_t) eid];
                 }
             }
         }
         ++d.ssd_calls;
-        std::vector<int32_t> miss;
         for (int i = 0; i < n_sel; ++i) {
-            const int32_t eid = h_rids_[(size_t) i];
+            const int32_t eid = ids[i];
             if (eid < 0 || (uint32_t) eid >= n_exp_ || l.exp_tier[(size_t) eid] != 2) { continue; }
             const int32_t sl = l.ssd_slot[(size_t) eid];
             if (sl >= 0 && d.ssd_slot_used[(size_t) sl] == d.ssd_calls) { continue; }
@@ -32587,64 +32593,86 @@ class cuda_backend final : public backend {
                 --ssd_lookups_;
             }
         }
+    }
+
+    // A ring slot for each expert of miss - a free one, else the least recently used that this block (the lookup
+    // just before) does not use - on the host's side only: the slots' owners, the pointer tables' host copies (the
+    // evicted experts' entries null) with their layers listed in dirty_layers, and the reads in jobs.  The device
+    // tables and the ring's bytes change in ssd_stage_commit.
+    void ssd_ring_assign(LayerGpu & l, const std::vector<int32_t> & miss, std::vector<tiers::SsdCopyJob> & jobs,
+                         std::vector<uint32_t> & dirty_layers) {
+        DevCtx & d = devs_[(size_t) l.di];
+        auto mark_dirty = [&](uint32_t li) {
+            if (std::find(dirty_layers.begin(), dirty_layers.end(), li) == dirty_layers.end()) {
+                dirty_layers.push_back(li);
+            }
+        };
+        jobs.reserve(miss.size() * 2u);
+        for (int32_t eid : miss) {
+            int best = -1;
+            uint64_t best_used = UINT64_MAX;
+            for (int s = 0; s < d.ssd_ring_slots; ++s) {
+                if (d.ssd_slot_owner[(size_t) s] < 0) { best = s; break; }
+                if (d.ssd_slot_used[(size_t) s] < d.ssd_calls && d.ssd_slot_used[(size_t) s] < best_used) {
+                    best = s;
+                    best_used = d.ssd_slot_used[(size_t) s];
+                }
+            }
+            if (best < 0) {
+                throw error("cuda backend: SSD staging ring out of slots (" + std::to_string(d.ssd_ring_slots) + ")");
+            }
+            const int64_t old = d.ssd_slot_owner[(size_t) best];
+            if (old >= 0) {
+                const uint32_t oil = (uint32_t) (old >> 20);
+                const uint32_t oe  = (uint32_t) (old & 0xfffffu);
+                LayerGpu & ol = (oil == n_layer_) ? prim_mtp() : prim_layer(oil);
+                ol.ssd_slot[oe] = -1;
+                if (ol.ovf_helper) {
+                    ol.helper_up_ptrs_h[oe] = nullptr;
+                    ol.helper_dn_ptrs_h[oe] = nullptr;
+                } else {
+                    ol.up_ptrs_h[oe] = nullptr;
+                    ol.dn_ptrs_h[oe] = nullptr;
+                }
+                mark_dirty(oil);
+            }
+            l.ssd_slot[(size_t) eid] = best;
+            d.ssd_slot_owner[(size_t) best] = ((int64_t) l.layer_idx << 20) | (int64_t) eid;
+            d.ssd_slot_used[(size_t) best] = d.ssd_calls;
+            const uint64_t up_foff = l.up_file_off + (uint64_t) eid * l.up_stride;
+            const uint64_t dn_foff = l.dn_file_off + (uint64_t) eid * l.dn_stride;
+            // (the congruent ring: the expert as far into a block of its slot as into a block of its file)
+            const size_t up_at = (size_t) best * d.ssd_ring_up_stride + (ssd_ring_congruent_ ? (size_t) (up_foff & 4095u) : 0u);
+            const size_t dn_at = (size_t) best * d.ssd_ring_dn_stride + (ssd_ring_congruent_ ? (size_t) (dn_foff & 4095u) : 0u);
+            if (l.ovf_helper) {
+                l.helper_up_ptrs_h[(size_t) eid] = d.ssd_ring_up_hd + up_at;
+                l.helper_dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_hd + dn_at;
+            } else {
+                l.up_ptrs_h[(size_t) eid] = d.ssd_ring_up_d + up_at;
+                l.dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_d + dn_at;
+            }
+            mark_dirty(l.layer_idx);
+            jobs.push_back({d.ssd_ring_up_h + up_at, l.h_up_src + (size_t) eid * l.up_stride,
+                            l.up_df, up_foff, (size_t) l.up_stride});
+            jobs.push_back({d.ssd_ring_dn_h + dn_at, l.h_dn_src + (size_t) eid * l.dn_stride,
+                            l.dn_df, dn_foff, (size_t) l.dn_stride});
+        }
+    }
+
+    void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st, SsdSplit * defer = nullptr) {
+        if (!l.has_ssd) { return; }
+        DevCtx & d = devs_[(size_t) l.di];
+        const int n_sel = T * (int) k_;
+        if ((int) h_rids_.size() < n_sel) { h_rids_.resize((size_t) n_sel); }
+        NCCK(cudaMemcpyAsync(h_rids_.data(), w.router_ids, (size_t) n_sel * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, st));
+        NCCK(cudaStreamSynchronize(st));
+        std::vector<int32_t> miss;
+        ssd_ring_lookup(l, h_rids_.data(), n_sel, miss);
         if (!miss.empty()) {
             std::vector<uint32_t> dirty_layers;
-            auto mark_dirty = [&](uint32_t li) {
-                if (std::find(dirty_layers.begin(), dirty_layers.end(), li) == dirty_layers.end()) {
-                    dirty_layers.push_back(li);
-                }
-            };
             std::vector<tiers::SsdCopyJob> jobs;
-            jobs.reserve(miss.size() * 2u);
-            for (int32_t eid : miss) {
-                int best = -1;
-                uint64_t best_used = UINT64_MAX;
-                for (int s = 0; s < d.ssd_ring_slots; ++s) {
-                    if (d.ssd_slot_owner[(size_t) s] < 0) { best = s; break; }
-                    if (d.ssd_slot_used[(size_t) s] < d.ssd_calls && d.ssd_slot_used[(size_t) s] < best_used) {
-                        best = s;
-                        best_used = d.ssd_slot_used[(size_t) s];
-                    }
-                }
-                if (best < 0) {
-                    throw error("cuda backend: SSD staging ring out of slots (" + std::to_string(d.ssd_ring_slots) + ")");
-                }
-                const int64_t old = d.ssd_slot_owner[(size_t) best];
-                if (old >= 0) {
-                    const uint32_t oil = (uint32_t) (old >> 20);
-                    const uint32_t oe  = (uint32_t) (old & 0xfffffu);
-                    LayerGpu & ol = (oil == n_layer_) ? prim_mtp() : prim_layer(oil);
-                    ol.ssd_slot[oe] = -1;
-                    if (ol.ovf_helper) {
-                        ol.helper_up_ptrs_h[oe] = nullptr;
-                        ol.helper_dn_ptrs_h[oe] = nullptr;
-                    } else {
-                        ol.up_ptrs_h[oe] = nullptr;
-                        ol.dn_ptrs_h[oe] = nullptr;
-                    }
-                    mark_dirty(oil);
-                }
-                l.ssd_slot[(size_t) eid] = best;
-                d.ssd_slot_owner[(size_t) best] = ((int64_t) l.layer_idx << 20) | (int64_t) eid;
-                d.ssd_slot_used[(size_t) best] = d.ssd_calls;
-                const uint64_t up_foff = l.up_file_off + (uint64_t) eid * l.up_stride;
-                const uint64_t dn_foff = l.dn_file_off + (uint64_t) eid * l.dn_stride;
-                // (the congruent ring: the expert as far into a block of its slot as into a block of its file)
-                const size_t up_at = (size_t) best * d.ssd_ring_up_stride + (ssd_ring_congruent_ ? (size_t) (up_foff & 4095u) : 0u);
-                const size_t dn_at = (size_t) best * d.ssd_ring_dn_stride + (ssd_ring_congruent_ ? (size_t) (dn_foff & 4095u) : 0u);
-                if (l.ovf_helper) {
-                    l.helper_up_ptrs_h[(size_t) eid] = d.ssd_ring_up_hd + up_at;
-                    l.helper_dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_hd + dn_at;
-                } else {
-                    l.up_ptrs_h[(size_t) eid] = d.ssd_ring_up_d + up_at;
-                    l.dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_d + dn_at;
-                }
-                mark_dirty(l.layer_idx);
-                jobs.push_back({d.ssd_ring_up_h + up_at, l.h_up_src + (size_t) eid * l.up_stride,
-                                l.up_df, up_foff, (size_t) l.up_stride});
-                jobs.push_back({d.ssd_ring_dn_h + dn_at, l.h_dn_src + (size_t) eid * l.dn_stride,
-                                l.dn_df, dn_foff, (size_t) l.dn_stride});
-            }
+            ssd_ring_assign(l, miss, jobs, dirty_layers);
             if (defer != nullptr && l.ovf_helper) {
                 defer->active = true;
                 defer->jobs   = std::move(jobs);
