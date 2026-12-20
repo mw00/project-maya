@@ -11938,7 +11938,19 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
                                                int score_stride, int T, int n_vis_base, int t_base, int Ih, int mode,
                                                const int64_t * __restrict__ d_pos0 = nullptr,
                                                const uint8_t * __restrict__ idx_ram = nullptr, int64_t idx_res = 0,
-                                               int64_t idx_nst = 0) {
+                                               int64_t idx_nst = 0, int t_grp = 0) {
+    // t_grp > 0 (MAYA_NC_SPARSE_ROWS): blockIdx.y takes rows [y * t_grp, + t_grp) of the T; every score is the same
+    // sum as with the rows in one block (shared memory holds one group's queries)
+    if (t_grp > 0) {
+        const int g0 = (int) blockIdx.y * t_grp;
+        if (g0 >= T) { return; }
+        idx_q      += (size_t) g0 * (size_t) Ih * 128u;
+        idx_w      += (size_t) g0 * (size_t) Ih;
+        scores     += (size_t) g0 * (size_t) score_stride;
+        n_vis_base += g0;
+        t_base     += g0;
+        T           = (T - g0 < t_grp) ? (T - g0) : t_grp;
+    }
     extern __shared__ float sh[];
     float * sh_q = sh;
     float * sh_w = sh_q + (size_t) T * (size_t) Ih * 128u;
@@ -12288,6 +12300,9 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
 #endif
 }
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+// IH = 4: 64 keys x 16 tokens a block; IH = 8 (MAYA_NC_IDX_WMMA8): 64 keys x 8 tokens, the 8 heads' ReLU-weighted
+// sum in head order as the scalar kernels take it (queries in F16 here: not bit-identical to them)
+template <int IH = 4>
 __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                    int score_stride, int T, int n_vis_base,
@@ -12301,11 +12316,13 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
         } ab;
         float C[8 * 256];
     } sm;
-    __shared__ float s_w[16 * 4];
+    constexpr int TOK = 64 / IH;   // tokens a block (64 query rows)
+    constexpr int TPS = 16 / IH;   // tokens a 16-column WMMA tile
+    __shared__ float s_w[64];
 
     const int n0   = (int) blockIdx.x * 64;
-    const int t0   = (int) blockIdx.y * 16;
-    const int m_t  = (T - t0 < 16) ? (T - t0) : 16;
+    const int t0   = (int) blockIdx.y * TOK;
+    const int m_t  = (T - t0 < TOK) ? (T - t0) : TOK;
     const int n_mx = n_vis_base + t0 + m_t - 1;
     if (n0 >= n_mx) { return; }
     const int64_t idx_lo      = nc_idx_ring_lo(idx_res, idx_nst, nullptr);
@@ -12320,15 +12337,15 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
     const int w_col = warp >> 2;
 
     if (tid < 64) {
-        const int dt = tid >> 2;
-        const int h  = tid & 3;
-        s_w[tid] = (dt < m_t) ? idx_w[(size_t) (t0 + dt) * 4u + (size_t) h] : 0.0f;
+        const int dt = tid / IH;
+        const int h  = tid % IH;
+        s_w[tid] = (dt < m_t) ? idx_w[(size_t) (t0 + dt) * (size_t) IH + (size_t) h] : 0.0f;
     }
 
     nc_hip_f8v fc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     nc_hip_f8v fc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    const int q_rows = m_t * 4;
+    const int q_rows = m_t * IH;
     for (int b = 0; b < 4; ++b) {
         {
             const int kr = tid >> 2;
@@ -12346,7 +12363,7 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
             const int c8 = (tid & 3) * 8;
             _Float16 * dst = sm.ab.Q + qr * 40 + c8;
             if (qr < q_rows) {
-                const float * qp = idx_q + (size_t) (t0 * 4 + qr) * 128u + (size_t) (b * 32 + c8);
+                const float * qp = idx_q + (size_t) (t0 * IH + qr) * 128u + (size_t) (b * 32 + c8);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) { dst[j] = (_Float16) qp[j]; }
             } else {
@@ -12385,19 +12402,20 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
             warp_C[nc_hip_wmma_row(i, hi) * 16 + l16] = fc[i];
         }
         __syncwarp();
-        for (int e = lane; e < 64; e += 32) {
-            const int kr  = e >> 2;
-            const int dt  = w_col * 8 + sub * 4 + (e & 3);
+        for (int e = lane; e < 16 * TPS; e += 32) {
+            const int kr  = e / TPS;
+            const int tt  = e % TPS;
+            const int dt  = w_col * (32 / IH) + sub * TPS + tt;
             const int gn  = n0 + w_row * 16 + kr;
             const int tok = t0 + dt;
             if (dt < m_t && gn < n_vis_base + tok) {
-                const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
-                const float * w4 = s_w + dt * 4;
+                const float * d4 = warp_C + kr * 16 + tt * IH;
+                const float * w4 = s_w + dt * IH;
                 float sc = 0.0f;
-                if (d4[0] > 0.0f) { sc += w4[0] * d4[0]; }
-                if (d4[1] > 0.0f) { sc += w4[1] * d4[1]; }
-                if (d4[2] > 0.0f) { sc += w4[2] * d4[2]; }
-                if (d4[3] > 0.0f) { sc += w4[3] * d4[3]; }
+                #pragma unroll
+                for (int h = 0; h < IH; ++h) {
+                    if (d4[h] > 0.0f) { sc += w4[h] * d4[h]; }
+                }
                 scores[(size_t) tok * (size_t) score_stride + (size_t) gn] = sc;
             }
         }
@@ -19556,6 +19574,21 @@ static int env_flag(const char * name) {
     return -1;
 }
 
+// MAYA_NC_SPARSE_ROWS=N (opt-in, 8..1024): a prompt step's sparse block scores, selects and attends N rows a
+// launch (the indexer's score rows at the step's own width, not the context's), not the 8 the scalar indexer's
+// shared memory holds (heads other than 4, or no WMMA indexer). 0 / unset: as before.
+static int sparse_rows_knob() {
+    static const int v = [] {
+        const char * e = std::getenv("MAYA_NC_SPARSE_ROWS");
+        if (!e || !*e) { return 0; }
+        char * end = nullptr;
+        const long x = std::strtol(e, &end, 10);
+        if (end == e || x <= 0) { return 0; }
+        return (int) std::min<long>(1024, std::max<long>(8, x));
+    }();
+    return v;
+}
+
 #if defined(MAYA_USE_HIP) && defined(__linux__)
 static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt) {
     if (!opt.devices.empty()) { return; }
@@ -19687,6 +19720,7 @@ struct Workspace {
     float * ar_dma_sc_d = nullptr;
     float * ar_dma_sc_d1 = nullptr;
     int     idx_score_stride = 0, idx_batch_cap = 1, mqa_batch_cap = 8;
+    int     idx_sel_cap = 0;   // rows of sel / the top-k scratch (MAYA_NC_SPARSE_ROWS may take more than idx_batch_cap)
     float * exp_up = nullptr, * router_wts = nullptr;
     size_t  exp_up_cap = 0;   // floats behind exp_up
     float * ov_latent = nullptr, * ov_rwts = nullptr;
@@ -24883,7 +24917,7 @@ class cuda_backend final : public backend {
             const int idx_cap     = idx_cap_for(bm, score_budget);
             const int mqa_cap     = mqa_cap_for(bm, idx_cap);
             const size_t sc_str   = (size_t) ((n_ctx_ + 3u) & ~3u);
-            const size_t topk_cap = (size_t) std::max(idx_cap, kVerifyWindow);
+            const size_t topk_cap = (size_t) std::max({idx_cap, kVerifyWindow, sparse_rows_knob()});
             const size_t attn_fl  = (size_t) idx_cap * sc_str + (size_t) (h_w * topk_) +
                                     topk_cap * (size_t) topk_ +
                                     topk_cap * (2048u + 4u + 2u * (size_t) kTopkMaxP) +
@@ -25510,7 +25544,8 @@ class cuda_backend final : public backend {
             w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
             w.scores_idx       = w.take((size_t) w.idx_batch_cap * (size_t) w.idx_score_stride);
             w.scores_attn      = w.take((size_t) (h_w * topk_));
-            const size_t topk_cap = (size_t) std::max(w.idx_batch_cap, kVerifyWindow);
+            const size_t topk_cap = (size_t) std::max({w.idx_batch_cap, kVerifyWindow, sparse_rows_knob()});
+            w.idx_sel_cap      = (int) topk_cap;
             w.sel              = w.take_i(topk_cap * (size_t) topk_);
             w.idx_topk_hist    = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 2048u));
             w.idx_topk_state   = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 4u));
@@ -39779,6 +39814,28 @@ class cuda_backend final : public backend {
         const int       iqdim    = (int) (Ih_ * Id_);
         const bool      fast_idx = (Id_ == 128u) && (Ih_ <= 8u);
         const bool      fast_mqa = (D_ == 256u) && (Vd_ == 256u);
+        // MAYA_NC_SPARSE_ROWS (prompt steps): up to N rows a launch, their score rows at this call's width (the
+        // scores buffer holds idx_batch_cap rows of the whole context, so many more of a shorter one); per row the
+        // same scores, selection (ascending-index, whichever top-k kernel) and attention as 8 rows a launch
+        const int sp_rows   = (!use_d_pos0 && fast_idx) ? sparse_rows_knob() : 0;
+        int       sc_stride = w.idx_score_stride;
+        int       sp_cap    = 0;
+        if (sp_rows > 0) {
+            sc_stride = (int) std::min<int64_t>((pos0 + (int64_t) T + 3) & ~(int64_t) 3, (int64_t) w.idx_score_stride);
+            const int64_t by_buf  = ((int64_t) w.idx_batch_cap * (int64_t) w.idx_score_stride) /
+                                    (int64_t) std::max(4, sc_stride);
+            const int     sel_cap = (w.idx_sel_cap > 0) ? w.idx_sel_cap : std::max(w.idx_batch_cap, kVerifyWindow);
+            sp_cap = (int) std::min<int64_t>({(int64_t) sp_rows, by_buf, (int64_t) sel_cap});
+        }
+        // MAYA_NC_IDX_WMMA8 (HIP, prompt steps, 8 indexer heads x 128, F16 indexer keys): the indexer's scores on
+        // the WMMA kernel (queries rounded to F16), batches of idx_batch_cap rows (or MAYA_NC_SPARSE_ROWS)
+#if defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+        static const bool idx_wmma8_env = (env_flag("MAYA_NC_IDX_WMMA8") == 1);
+        const bool wmma8 = idx_wmma8_env && w.has_wmma && !use_d_pos0 && T > kVerifyWindow && Ih_ == 8u &&
+                           Id_ == 128u && idx_mode == 1;
+#else
+        const bool wmma8 = false;
+#endif
 
         for (int t0 = 0; t0 < T; ) {
             bool do_sel = false;
@@ -39803,7 +39860,8 @@ class cuda_backend final : public backend {
                 const int fast_idx_cap =
                     std::min(w.idx_batch_cap,
                              std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) * sizeof(float)))));
-                const int idx_cap    = wmma_idx_ok ? w.idx_batch_cap : std::min(fast_idx_cap, 16);
+                int idx_cap          = (wmma_idx_ok || wmma8) ? w.idx_batch_cap : std::min(fast_idx_cap, 16);
+                if (sp_cap > idx_cap) { idx_cap = sp_cap; }
                 int max_tb           = std::min(T - t0, do_sel ? idx_cap : mqa_cap);
                 if (!do_sel && pos0 + t0 + max_tb > (int64_t) topk_) {
                     max_tb = (int) ((int64_t) topk_ - (pos0 + t0));
@@ -39822,12 +39880,12 @@ class cuda_backend final : public backend {
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_m32_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                                    kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1),
                                     idx_ram, idx_res, idx_nst);
                             } else {
                                 indexer_scores_wmma_128_m32_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                                    kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1),
                                     idx_ram, idx_res, idx_nst);
                             }
                         } else {
@@ -39835,23 +39893,31 @@ class cuda_backend final : public backend {
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                                    kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1),
                                     idx_ram, idx_res, idx_nst);
                             } else {
                                 indexer_scores_wmma_128_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                                    kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1),
                                     idx_ram, idx_res, idx_nst);
                             }
                         }
                         NCCK(cudaGetLastError());
                     } else
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+                    if (wmma8) {
+                        indexer_scores_wmma_128_f16_kernel<8><<<dim3((unsigned) grid_for(n_vis_mx, 64),
+                                                                     (unsigned) grid_for(tb, 8), 1u), 256, 0, st>>>(
+                            w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                            kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1),
+                            idx_ram, idx_res, idx_nst);
+                        NCCK(cudaGetLastError());
+                    } else
                     if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && idx_mode == 1) {
-                        indexer_scores_wmma_128_f16_kernel<<<dim3((unsigned) grid_for(n_vis_mx, 64),
+                        indexer_scores_wmma_128_f16_kernel<4><<<dim3((unsigned) grid_for(n_vis_mx, 64),
                                                                   (unsigned) grid_for(tb, 16), 1u), 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                            kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1),
+                            kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1),
                             idx_ram, idx_res, idx_nst);
                         NCCK(cudaGetLastError());
                     } else
@@ -39866,17 +39932,23 @@ class cuda_backend final : public backend {
                             fuse_p0 ? w.idx_topk_hist : nullptr, (int) topk_, d_p, idx_ram, idx_res, idx_nst);
                         NCCK(cudaGetLastError());
                     } else {
-                        const size_t sh_bytes = ((size_t) tb * (size_t) Ih_ * 128u + (size_t) tb * (size_t) Ih_) *
+                        // (MAYA_NC_SPARSE_ROWS: groups of the rows shared memory holds, one a grid row)
+                        const int    sh_rows  = std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) *
+                                                                             sizeof(float))));
+                        const int    t_grp    = (sp_cap > 0 && tb > sh_rows) ? sh_rows : 0;
+                        const int    sh_t     = (t_grp > 0) ? t_grp : tb;
+                        const size_t sh_bytes = ((size_t) sh_t * (size_t) Ih_ * 128u + (size_t) sh_t * (size_t) Ih_) *
                                                 sizeof(float);
                         const int target_blk = std::max(1, w.sm_count * 4);
                         const int idx_blocks = use_d_pos0 ? target_blk : std::min(target_blk, grid_for(n_vis_mx, 8));
-                        indexer_scores_fast_128_kernel<<<idx_blocks, 256, sh_bytes, st>>>(
+                        const unsigned n_grp = (t_grp > 0) ? (unsigned) grid_for(tb, t_grp) : 1u;
+                        indexer_scores_fast_128_kernel<<<dim3((unsigned) idx_blocks, n_grp, 1u), 256, sh_bytes, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                            kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), t0, (int) Ih_,
-                            idx_mode, d_p, idx_ram, idx_res, idx_nst);
+                            kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1), t0, (int) Ih_,
+                            idx_mode, d_p, idx_ram, idx_res, idx_nst, t_grp);
                         NCCK(cudaGetLastError());
                     }
-                    launch_indexer_topk(w, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, tb,
+                    launch_indexer_topk(w, w.scores_idx, sc_stride, (int) (pos0 + t0 + 1), t0, tb,
                                         (int) topk_, w.sel, d_p, st, topk_p, fuse_p0);
                 } else {
                     for (int tt = 0; tt < tb; ++tt) {
@@ -40123,10 +40195,19 @@ class cuda_backend final : public backend {
                 const int64_t p0 = pos0 + (int64_t) t0;
                 const int max_vis = (int) (p0 + (int64_t) B);
                 if (max_vis > (int) topk_) {
+#if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+                    static const bool idx_wmma8_b = (env_flag("MAYA_NC_IDX_WMMA8") == 1);   // (see run_sparse_attn_core)
+                    if (idx_wmma8_b && !no_hip_wmma_idx && w.has_wmma && idx_mode == 1 && Ih_ == 8 && Id_ == 128) {
+                        indexer_scores_wmma_128_f16_kernel<8><<<dim3((unsigned) grid_for(max_vis, 64),
+                                                                     (unsigned) grid_for(B, 8), 1u), 256, 0, st>>>(
+                            w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
+                            w.idx_score_stride, B, (int) (p0 + 1), idx_ram_b, idx_res_b, idx_nst_b);
+                    } else
+#endif
                     if (idx_mode == 1 && Ih_ == 4 && Id_ == 128) {
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
                         if (!no_hip_wmma_idx && w.has_wmma && B >= 16) {
-                            indexer_scores_wmma_128_f16_kernel<<<dim3((unsigned) grid_for(max_vis, 64),
+                            indexer_scores_wmma_128_f16_kernel<4><<<dim3((unsigned) grid_for(max_vis, 64),
                                                                       (unsigned) grid_for(B, 16), 1u), 256, 0, st>>>(
                                 w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
                                 w.idx_score_stride, B, (int) (p0 + 1), idx_ram_b, idx_res_b, idx_nst_b);
