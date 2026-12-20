@@ -2369,12 +2369,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                             : 0.0);
         if (s.store_hits + s.store_misses > s_dec.store_hits + s_dec.store_misses || s.engram_ms > s_dec.engram_ms) {
             const int64_t sh = s.store_hits - s_dec.store_hits, sm = s.store_misses - s_dec.store_misses;
+            const int64_t sx = s.stream_experts - s_dec.stream_experts;
             const double sw = s.store_wait_ms - s_dec.store_wait_ms, em = s.engram_ms - s_dec.engram_ms;
             std::fprintf(stderr, "maya ds4 serve: store hit=%.1f%% (%lld/%lld) wait=%.1f ms (%.2f ms/tok) "
-                                 "engram=%.1f ms (%.2f ms/tok)\n",
+                                 "engram=%.1f ms (%.2f ms/tok) stream=%lld\n",
                          sh + sm > 0 ? 100.0 * (double) sh / (double) (sh + sm) : 0.0,
                          (long long) sh, (long long) (sh + sm), sw, produced > 0 ? sw / (double) produced : 0.0,
-                         em, produced > 0 ? em / (double) produced : 0.0);
+                         em, produced > 0 ? em / (double) produced : 0.0, (long long) sx);
         }
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept (DSpark %lld of %lld); %s\n",
                                     d_acc, d_off, d_acc - lk_a, d_off - lk_o, per_position(s_dec, s).c_str());
@@ -2431,7 +2432,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             long long lk_off = 0, lk_acc = 0, lk_win = 0;   // (the prompt lookup's own rounds/drafts, #590's split)
             int64_t exp_tot = 0, exp_cpu = 0;               // (this request's own decode steps, excluding concurrent prefills)
-            int64_t store_hits = 0, store_misses = 0;
+            int64_t store_hits = 0, store_misses = 0, stream_exp = 0;
             double store_wait_ms = 0.0, engram_ms = 0.0;
             int64_t solo_steps = 0, batch_steps = 0;
             const char* finish = "length";
@@ -2518,6 +2519,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             a.exp_cpu += s1.cpu_experts - s0.cpu_experts;
             a.store_hits += s1.store_hits - s0.store_hits;
             a.store_misses += s1.store_misses - s0.store_misses;
+            a.stream_exp += s1.stream_experts - s0.stream_experts;
             a.store_wait_ms += s1.store_wait_ms - s0.store_wait_ms;
             a.engram_ms += s1.engram_ms - s0.engram_ms;
             if (batched) ++a.batch_steps;
@@ -2618,14 +2620,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (a.store_hits + a.store_misses > 0 || a.engram_ms > 0.0)
                 std::fprintf(stderr,
                              "maya ds4 serve: request %lld: store hit=%.1f%% (%lld/%lld) wait=%.1f ms (%.2f ms/tok) "
-                             "engram=%.1f ms (%.2f ms/tok) steps=%lld+%lld\n",
+                             "engram=%.1f ms (%.2f ms/tok) stream=%lld steps=%lld+%lld\n",
                              a.r.rid,
                              a.store_hits + a.store_misses > 0
                                  ? 100.0 * (double) a.store_hits / (double) (a.store_hits + a.store_misses) : 0.0,
                              (long long) a.store_hits, (long long) (a.store_hits + a.store_misses),
                              a.store_wait_ms, a.produced > 0 ? a.store_wait_ms / (double) a.produced : 0.0,
                              a.engram_ms, a.produced > 0 ? a.engram_ms / (double) a.produced : 0.0,
-                             (long long) a.solo_steps, (long long) a.batch_steps);
+                             (long long) a.stream_exp, (long long) a.solo_steps, (long long) a.batch_steps);
             if (dc != nullptr && a.d_off > 0)
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
@@ -2852,6 +2854,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 a->exp_cpu += pc1.cpu_experts - pc0.cpu_experts;
                 a->store_hits += pc1.store_hits - pc0.store_hits;
                 a->store_misses += pc1.store_misses - pc0.store_misses;
+                a->stream_exp += pc1.stream_experts - pc0.stream_experts;
                 a->store_wait_ms += pc1.store_wait_ms - pc0.store_wait_ms;
                 a->engram_ms += pc1.engram_ms - pc0.engram_ms;
             }
