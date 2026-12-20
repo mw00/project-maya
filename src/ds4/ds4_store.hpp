@@ -850,7 +850,7 @@ private:
     }
     void ask(int layer, int e) {   // (lfu's heat)
         heat_[(size_t) layer][(size_t) e] += 1.0f;
-        if (cfg_.policy == kLfu && cfg_.decay_every > 0 && ++asks_[(size_t) layer] % (uint64_t) cfg_.decay_every == 0)
+        if ((cfg_.policy == kLfu || cfg_.policy == kHyp) && cfg_.decay_every > 0 && ++asks_[(size_t) layer] % (uint64_t) cfg_.decay_every == 0)
             for (float& x : heat_[(size_t) layer]) x *= cfg_.decay;
     }
     // the slot empty again (its expert forgotten, its place in the order gone)
