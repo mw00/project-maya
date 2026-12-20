@@ -617,6 +617,17 @@ struct GlimmerEngine::Impl {
                 strata::kernels::iq_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
                 return;
             }
+            if (T == 1) {
+                static const bool glm_il = [] {   // GLIMMER_MMVQ_IL=1 to opt in; measured slower than native_mmvq on Volta
+                    const char* v = std::getenv("GLIMMER_MMVQ_IL");
+                    return v != nullptr && v[0] != '0';
+                }();
+                if (glm_il && strata::kernels::native_mmvq_il_supported(mat.ggml_type, 1, N)) {
+                    strata::kernels::native_mmvq_il(mat.ggml_type, mat.d_ptr, w.q8_1, w.q8_1,
+                                                    y_f32, K, N, 1, w.stream);
+                    return;
+                }
+            }
             strata::kernels::native_mmvq(mat.ggml_type, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
             return;
         }
