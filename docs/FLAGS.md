@@ -91,7 +91,7 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 
 | Flag | Values | Model / Notes |
 | --- | --- | --- |
-| `--ds4-quant QUANT` | `maya-s`, `maya-m`, `maya-xs`, `exl3`, `exl3-3.5`, `exl3-2.25`, `1214-maya-xs`, `1214-maya-s`, `1214-maya-m`, `1214-gguf-q4`, `1214-gguf-q8` | DeepSeek-V4.1-Flash quant selection (equivalent to `--model deepseek-*`). |
+| `--ds4-quant QUANT` | `maya-s`, `maya-m`, `maya-xs`, `exl3-2.25`, `1214-maya-xs`, `1214-maya-s`, `1214-maya-m`, `1214-gguf-q4`, `1214-gguf-q8`, `1214-exl3`, `1214-exl3-3.5` | DeepSeek-V4.1-Flash quant selection (equivalent to `--model deepseek-*`). Retired 1017 keys (`exl3`, `exl3-3.5`, etc.) still work when passed explicitly. |
 | `--mm3-quant QUANT` | `maya-xs` (`gguf-xs`), `maya-s` (`gguf-s`), `exl3` | MiniMax-M3.1-Flash quant selection. |
 | `--hy4-quant QUANT` | `maya-xs`, `maya-s`, `maya-m`, `maya-l`, `q4_k_m` | Hy4-Flash quant selection (`q4_k_m` is Tencent's AngelSlim GGUF). |
 | `--qwen-quant QUANT` | `q5_k_m`, `ud-iq2_xs` | Qwen-3.8-Flash-Next quant selection. |
@@ -166,6 +166,8 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 | `--bench-lock-ok` | flag | off | With `--bench`: allow running when a manual GPU lock is already held (same as `MAYA_BENCH_LOCK_OK=1`). |
 | `--bench-tokens FILE` | path | unset | With `--bench`: save each request's greedy token IDs to a JSON file for parity comparisons. |
 | `--bench-text-ref REF` | git ref | current tree | With `--bench`: slice the 2K/8K prefill prompts from a fixed git ref's docs so prompts stay identical across commits. |
+| `--bench-export PATH` | path | unset | With `--bench` (or `--export-bench`): write a privacy-sanitized local JSON (`schema_version: 1`) and Markdown (`.md`) benchmark export to local `PATH` (directory, file stem, `.json`, or `.md`; refuses to overwrite existing files). No automatic submission; local paths only; strips paths, usernames, hostnames, IPs, GPU UUIDs/serials, PCI addresses, prompts, outputs, and raw logs. |
+| `--export-bench [PATH]` | optional path | `maya-bench.txt` | Export an existing local `maya-bench.txt` (or `maya-bench-results.txt`) to privacy-sanitized local JSON + Markdown without re-running the benchmark. Optional `PATH` may be an existing local result `.txt` file or a local output path; combine with `--bench-export OUT` to specify both. No automatic submission; local paths only. |
 | `--report` | flag | off | Write `maya-report.txt` (hardware, setup config, recent speed lines) for attaching to GitHub issues. Sends nothing over the network. |
 
 ---

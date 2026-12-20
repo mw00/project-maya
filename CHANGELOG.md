@@ -4,6 +4,58 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.34 - 2026-12-20
+
+Mistral 5 Nano can now use NVIDIA and AMD cards together on Linux. DeepSeek-V4.1-Flash-1214 gains two EXL3 options and native Blackwell FP4 kernels. You can also export benchmark results locally as JSON and Markdown.
+
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **Cross-vendor NVIDIA CUDA + AMD HIP multi-GPU on Linux (`#1868`):** Pairs NVIDIA and AMD cards in one setup with either vendor able to lead (pass `--mixed-gpus off` to run on the lead card alone). Includes shared-memory validation, clean failover if the second process stops, Windows build compatibility, and an opt-in MTP draft vocabulary cap (`MAYA_NC_MTP_DRAFT_VOCAB`).
+- **Sampled decode and expert placement improvements (`#1868`):** Mistral 5 Nano now uses expert usage profiles to divide work between cards. Set `MAYA_NC_DRAFT_PROG_CONF=1` to try progressive confidence thresholds for sampled decoding.
+- **Direct weight streaming and lower RAM pressure during loading (`#1883`):** Streams weights directly from storage during startup using unbuffered I/O on Windows (with automatic buffered fallback and clean mapped-page release) to reduce RAM pressure during startup.
+- **Tighter `--kv-streaming auto` planning (`#1908`):** Checks per-card KV fit before switching to streaming. When full KV already fits in VRAM, `auto` only streams if freeing KV opens substantial space for offloaded experts, and prints a clear startup hint when auto-offload activates. Explicit `--kv-streaming on/off` flags are unchanged.
+- **Picture-boundary restore points (`#1893`):** Saves bounded restore points at picture boundaries, including cold reads and pictures starting right at the live prefix end.
+- **Pascal tensor-parallel fix (`#1919`) & Linux HIP PIE build fix (`#1934`):** Preserves the wait loop on NVIDIA Pascal (`< sm_70`) for host-based tensor-parallel all-reduce, and builds `nc_core` with position-independent code (`-fPIC`) for PIE/lld ROCm links (such as Fedora 44).
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **DeepSeek-V4.1-Flash-1214 EXL3 2.9 & 3.5 bpw (`#1940`):** Wires LibertAIDAI's 1214 EXL3 quants (`--ds4-quant 1214-exl3` and `1214-exl3-3.5`) into setup, CLI, and the Models page (replacing the older 1017 EXL3 listings while keeping explicit 1017 keys working), backed by verified 1214 Engram shards with SHA-256 reuse checks and `tokenizers<1` compatibility.
+- **Optional EXL3 DSpark expert quantization (`#1940`):** Extends `DS4_MTP_QUANT` (`MAYA_DS4_MTP_QUANT`) to EXL3 packs with source-verified atomic cache writes; native EXL3 remains the default.
+- **EXL3 optimizations & native Blackwell (`sm_120a`) FP4 kernels (`#1940`):** Adds EXL3 decode/prefill optimizations and native `sm_120a` kernels on NVIDIA Blackwell, keeping the new precision-changing, CPU-prefill, YOCO cache, and tree-speculation paths safely opt-in by default while protecting FITQ prompt batches and weight caches and keeping existing prompt controls (`DS4_Q_F16`, `DS4_WOA_CONTIG`, `DS4_O_F16_FUSED`) intact.
+- **Multi-GPU stability and recovery hardening:** DeepSeek now checks for failed operations before reusing saved state and discards invalid results from remote workers.
+- **Built-in MTP / DSpark VRAM budgeting and clear GPU OOM reporting (`#1912`):** Budgets pre-load drafter weights, runtime drafting scratch, checkpoint snapshots, and exact per-member tensor-parallel trimming across all multi-card groups; the server wrapper now reports GPU VRAM out-of-memory errors distinctly instead of blaming system RAM.
+- **Intel SYCL long-context shared-memory cap (`#1927`):** Caps SYCL dynamic shared-memory opt-in and top-k merge sizing to both the card's local memory and the compiled SYCL budget to address the first-token failure reported after a 51K prompt on Intel Arc.
+- **Draft-cost band & AMD HIP calibration fixes (`#1846`, `#1829`):** Selects the active context band before recording trusted-lookup timing (including early returns), and uses the AMD HIP card inventory in profile order when planning `--calibrate` trials.
+
+### Server, Dashboards, Intel Arc, Benchmarks & Docs
+- **Voluntary offline local benchmark export (`--bench-export` / `--export-bench`):** Exports privacy-sanitized local JSON (`schema_version: 1`) and Markdown benchmark files on demand, stripping paths, usernames, hostnames, IPs, GPU UUIDs, prompts, outputs, and raw logs, with zero network calls or automatic submission.
+- **Per-request progress tracking (`#1941`):** Keeps token counts and first-token timestamps per request so overlapping streams report accurate console progress rates.
+- **Qwen4 dashboard expert placement (`#1904`):** Uses startup expert counts for any missing live dashboard values while preserving reported zeros (display only).
+- **Intel Arc post-update rebuilds (`#1913`):** Passes detected Arc card details through refresh rebuilds so card names and targets stay accurate.
+- **AMD RDNA 2 multi-GPU / VFIO guide (`#1819`):** Documents optional `GPU_MAX_HW_QUEUES=3` and `HSA_ENABLE_SDMA=0` settings and the vision note in the AMD guide.
+- **Community benchmark additions (`#1812`, `#1890`, `#1882`, `#1838`, `#1826`, `#1714`):** Added nine benchmark rows in `README.md` (and `#1812`'s RTX 5070 DeepSeek-1214 Maya-XS row in all four README languages), explicitly noting the local modified chat template on the four `#1890` entries.
+
+### Contributors
+Thank you to **needmorevram** (`#1868`, `#1940`), **bigbrid2023** (`#1934`), **orlyandico** (`#1919`), **vikcious** (`#1913`), **oscarlius** (`#1846`), **embogomolov** (`#1941`), **dailygeek** (`#1893`), **WhatIsMyOldUserName** (`#1819`), and **hugou74130** (`#1812`) for the PRs, as well as **Anbeeld** and **Vyviel** (`#1883`), **QuanLam2006** and **ComfyChloe** (`#1908`), **Ph0rk0z** (`#1912`), **dzonek** (`#1927`), **kennethx** (`#1904`), **zXRockBearXz** (`#1829`), **harment** (`#1890`), **gafferino-maker** (`#1882`), **gegnep** (`#1838`), **uris-code1** (`#1826`), and **rorait** (`#1714`) for the reports, testing, and benchmarks in this release!
+
+## v1.2.33 - 2026-12-20
+
+Focused on **Mistral 5 Nano** multi-GPU stability and vision reliability: fixes the CUDA tensor-parallel P2P AllReduce first-prompt hang (`#1916`), restores sampled multi-GPU MTP drafting acceptance (`#1926`), hardens vision GPU OOM fallback with `STOP` cancellation and progress heartbeats (`#1915`), and enables per-picture KV prefix cache reuse across multi-image turns (`#1915`).
+
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **Multi-GPU P2P AllReduce launch separation (`#1916`):** separates every P2P AllReduce barrier launch loop from surrounding compute loops across all tensor-parallel GPUs and gives Stage 3 its own completion event (`ev_ar_ffn_done`) instead of reusing Stage 1's event, eliminating first-prompt deadlocks on overlapped P2P AllReduce setups (`ov_p2p_moe` / `ov_p2p_mtp_moe`) while preserving bit-exact output and overlap performance.
+- **Sampled multi-GPU MTP drafting acceptance fix (`#1926`):** threads `want_full_logits` through `run_mtp_batch_tp` and encodes it into the TP MTP CUDA graph key (`mtp_graphs_`) so non-greedy MTP drafting (`draft_nucleus` / `draft_row`) populates full logits instead of reading stale buffers from the fused BF16 top-1 kernel, restoring healthy sampled acceptance while keeping the fused kernel speedup for greedy TP drafting.
+- **Vision GPU OOM fallback, `STOP` cancellation, and per-picture KV prefix reuse (`#1915`):**
+  - Checks free VRAM up front (including adapter outputs and headroom) before allocating transient GPU vision buffers, clears sticky GPU errors, and skips stream sync when no GPU work was launched.
+  - Emits layer progress heartbeats (`NOTE`/`PP`), honors `STOP` cancellation between pictures and ViT layers on both GPU and CPU, tiles CPU vision matmuls with AVX2+FMA dispatch where available, and guards `thread_pool::parallel_for` against nested deadlocks.
+  - Replaces whole-conversation KV cache resets whenever pictures change with per-picture `{start, digest, span_len}` prefix clamping so appending new images reuses the full prior KV prefix and editing/removing an image reuses everything before it (bit-exact vs cold prefill).
+
+### Contributors
+Thank you to **jorgermp** (`#1916`), **Imperator71** (`#1926`), and **foruxs** (`#1915`) for the detailed reports, diagnostics, and bisect work behind this release!
+
 ## v1.2.32 - 2026-12-19
 
 Focused on **Mistral 5 Nano** session parking on GPU, repeatability, stability, and AMD/CPU speedups (full GPU session parking and `.ncslots` persistence across CUDA, HIP, and Intel SYCL; opt-in `--repeatable` mode `#1889`; graceful graph OOM fallback and tight-VRAM 262K prompt recovery `#1894`; RDNA 4 prefill `#1876`; AMD HIP `TP=2` multi-GPU prefill `#1900`; and opt-in AVX-512 BW+VNNI CPU tier `#1891`), alongside the **native Apple Silicon Metal backend for `maya-qwen4moe` (`#1887`)**.

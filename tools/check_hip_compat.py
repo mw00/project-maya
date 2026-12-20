@@ -25,6 +25,7 @@ CUDA_ONLY_FILES = frozenset({
     "tests/qwen4moe/gpu_real/q4_real_dec_multi.cu",    # CUDA-only multi-projection test (cmake/qwen4moe.cmake)
     "src/ds4/ds4_fitq.cu",                             # FITQ CUDA IMMA sm_80+ kernels (CMakeLists.txt: CUDA-only)
     "tests/ds4_fitq_gpu_test.cu",                      # FITQ CUDA GPU kernel test (CMakeLists.txt: CUDA-only)
+    "src/ds4/ds4_sm120a.cu",                           # Blackwell sm_120a/sm_121a CUDA-only kernels (CMakeLists.txt)
 })
 
 

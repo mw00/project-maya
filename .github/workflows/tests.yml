@@ -109,6 +109,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_lane_quant_test.cpp -o "$RUNNER_TEMP/ds4_lane_quant_test"
           "$RUNNER_TEMP/ds4_lane_quant_test"
+      - name: Speculative DraftPolicy context-band and lookup cost policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude src/spec/draft_policy_test.cpp src/spec/draft_policy.cpp -o "$RUNNER_TEMP/draft_policy_test"
+          "$RUNNER_TEMP/draft_policy_test"
       - name: DeepSeek optional fast-path startup self-check fallback policy (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_check_policy_test.cpp -o "$RUNNER_TEMP/ds4_check_policy_test"

@@ -31,6 +31,8 @@ struct cuda_backend_options {
     std::string         gpu_arch;                  // optional arch/name substring filter when devices is empty
     int                 n_threads        = 0;      // CPU threads for hybrid RAM-expert lane (0: physical cores)
     bool                repeatable       = false;  // deterministic mode across starts (fixed seeds, no BW probe/promotion)
+    std::string         rhelper_name;              // POSIX SHM name for cross-vendor CUDA/HIP remote helper (lead)
+    std::string         rhelper_mode     = "auto"; // "auto", "cold" (complementary), or "hot" (hottest experts)
 };
 
 std::unique_ptr<backend> make_cuda_backend(const model & m, const cuda_backend_options & opt);
@@ -38,5 +40,8 @@ std::unique_ptr<backend> make_cuda_backend(const model & m, const cuda_backend_o
 // Unit self-test: verifies GPU f16->q8 in-place conversion matches direct q8 write bit for bit.
 // Returns 0 on pass, >0 failure count on mismatch.
 int cuda_kv_convert_self_test(int device_id, std::ostream & out);
+
+// Runs an experts-only CUDA/HIP helper process serving MoE expert slices to a lead process over POSIX SHM.
+int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, const std::string & shm_name);
 
 }  // namespace nc
