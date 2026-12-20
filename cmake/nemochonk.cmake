@@ -18,6 +18,7 @@ if(MAYA_NEMOCHONK)
   # GPU sources are compiled into a separate static library below.
   file(GLOB _nc_gpu_sources CONFIGURE_DEPENDS "${_nc_src}/gpu/*.cu")
   add_library(nc_core STATIC ${_nc_core_sources})
+  set_target_properties(nc_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_include_directories(nc_core PUBLIC "${_nc_src}")
   set(NC_VERSION "" CACHE STRING "maya-nemochonk's version (default: the tree's git describe --dirty)")
   if(NOT NC_VERSION)
