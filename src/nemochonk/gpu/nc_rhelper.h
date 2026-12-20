@@ -79,10 +79,12 @@ struct alignas(64) NcRhHdr {
 };
 
 static inline void nc_rh_cpu_relax() {
-#if defined(__x86_64__) || defined(_M_X64)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
+#if defined(_MSC_VER)
+    std::this_thread::yield();
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    __asm__ __volatile__("yield" ::: "memory");
 #else
     std::this_thread::yield();
 #endif
