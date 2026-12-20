@@ -187,6 +187,7 @@ WorkingDirectory=/path/to/maya
 ExecStart=/path/to/maya/maya.sh --config /path/to/maya/maya-<model>.json
 Restart=on-failure
 RestartSec=30
+KillMode=mixed
 TimeoutStartSec=3600
 TimeoutStopSec=600
 
@@ -194,6 +195,10 @@ TimeoutStopSec=600
 WantedBy=multi-user.target
 ```
 
+- **Clean shutdown (`KillMode=mixed`).** systemd's default `KillMode=control-group` sends `SIGTERM` to every process in
+  the unit at once, which ends the engine directly before `maya.py` can send `QUIT` and skips saving parked
+  conversations (`.ncslots` / slot files). `KillMode=mixed` signals `maya.py` first so the engine flushes parked
+  sessions cleanly before exit.
 - **Time to start and stop.** A big model at a long context takes a long time to load (the engine pins its expert tier
   in RAM and warms its caches), and the more context you give it (1M tokens, say), the longer. systemd ends a unit that
   is not up inside `TimeoutStartSec` and starts it again, which then loads again, for ever. Set it well above the
