@@ -22408,13 +22408,22 @@ class cuda_backend final : public backend {
                              rh_.dev_base ? 1 : 0);
                 std::fflush(stderr);
             }
-            // Probe Lead GPU PCIe zero-copy bandwidth for hybrid CPU + Lead-GPU PCIe decode split (when Helper is not already doing PCIe-ZC).
+            // Probe Lead GPU PCIe zero-copy bandwidth for hybrid CPU + Lead-GPU PCIe decode split (IQ/K quants where
+            // CPU AVX2 is compute-bound; MXFP4 CPU AVX2 already saturates DDR4 so Lead GPU stays dedicated to dense+VRAM).
+            bool lead_has_iq_exp = false;
+            for (uint32_t il = 0; il < n_layer_; ++il) {
+                if (m.layers[il].ffn == ffn_kind::moe && m.layers[il].ffn_up_exps && m.layers[il].ffn_down_exps &&
+                    (m.layers[il].ffn_up_exps->type != T_MXFP4 || m.layers[il].ffn_down_exps->type != T_MXFP4)) {
+                    lead_has_iq_exp = true;
+                    break;
+                }
+            }
             if (rhelper_lead_ && devs_.size() == 1 && !devs_[0].integrated && !mixed_helper_ && !tp_ &&
                 rhelper_pcie_exps_ == 0 && env_flag("MAYA_NC_CPU_MOE") != 0) {
                 const int env_lp = env_pct("MAYA_NC_LEAD_PCIE_PCT");
                 if (env_lp > 0) {
                     lead_pcie_pct_ = std::min(90, env_lp);
-                } else if (env_lp < 0) {
+                } else if (env_lp < 0 && lead_has_iq_exp) {
 #if defined(MAYA_USE_HIP)
                     const double zc_gbps = probe_pcie_zc_gbps(devs_[0].runtime, devs_[0].stream);
                     if (zc_gbps >= 12.0) {
@@ -38619,9 +38628,10 @@ class cuda_backend final : public backend {
         if (repeatable_ || !rhelper_lead_ || rhelper_dead_ || rhelper_mode_ != NC_RH_MODE_COLD || !rh_.hdr) { return; }
         static const bool rh_prom_on = (env_flag("MAYA_NC_RH_PROMOTE") != 0);
         if (!rh_prom_on || n_exp_ == 0 || exp_counts_.empty()) { return; }
+        if (rh_promote_slow_ && T < 64) { return; }
         rh_promote_tok_acc_ += (uint64_t) T;
         const uint64_t thresh = (rh_promote_step_ == 0ull) ? 6ull
-                              : (rh_promote_slow_ ? 32ull : (rh_promote_step_ < 4ull ? 16ull : 32ull));
+                              : (rh_promote_step_ < 4ull ? 16ull : 32ull);
         if (rh_promote_tok_acc_ < thresh) { return; }
         rh_promote_tok_acc_ = 0ull;
         ++rh_promote_step_;
@@ -38667,10 +38677,9 @@ class cuda_backend final : public backend {
             return;  // Every active MoE layer already >= 90% VRAM hit rate: zero promotion stall!
         }
 
-        int max_per_layer = rh_promote_slow_
-            ? ((rh_promote_step_ <= 2ull) ? 4 : 2)
-            : ((rh_promote_step_ <= 2ull) ? 16 : ((rh_promote_step_ <= 5ull) ? 8 : 4));
-        if (T >= 32 && !rh_promote_slow_) { max_per_layer = std::max<int>(max_per_layer, std::min<int>(32, T / 16)); }
+        int max_per_layer = (rh_promote_step_ == 1ull && T < 64) ? 4
+                          : ((rh_promote_step_ <= 3ull) ? 16 : ((rh_promote_step_ <= 6ull) ? 8 : 4));
+        if (T >= 64 && !rh_promote_slow_) { max_per_layer = std::max<int>(max_per_layer, std::min<int>(32, T / 16)); }
         const uint32_t min_in_score = (T >= 32 || rh_promote_step_ > 1ull) ? 8u : 4u;
         const uint32_t margin = (rh_promote_step_ <= 2ull) ? 0u : 4u;
         const uint32_t max_swaps_total = (rh_.hdr->max_T * k_) / 3u;
@@ -38753,10 +38762,10 @@ class cuda_backend final : public backend {
             nc_rh_cpu_relax();
         }
         const double xfer_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - xfer_t0).count();
-        if (n_swaps >= 16 && xfer_s > 0.001) {
+        if (n_swaps >= 8 && xfer_s > 0.001) {
             const uint64_t avg_pb = (rhelper_exps_held_ > 0) ? (rhelper_vram_bytes_ / rhelper_exps_held_) : (2670000ull);
             const double gbps = ((double) n_swaps * (double) avg_pb) / (xfer_s * 1e9);
-            if (gbps < 10.0) { rh_promote_slow_ = true; }
+            if (gbps < 8.0) { rh_promote_slow_ = true; }
         }
 
         // Apply mirror tier & mask updates on Lead so CPU MoE, failover, and stats stay 100% consistent.
