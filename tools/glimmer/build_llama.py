@@ -116,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cpu", action="store_true", help="build without CUDA (GGML_CUDA=OFF)")
     ap.add_argument("--jobs", type=int, default=0, help="parallel build jobs (default: CMake's)")
     ap.add_argument("--clean", action="store_true", help="remove the build dir first")
+    ap.add_argument("--dry-run", action="store_true", help="print the configure and build commands, run none")
     a = ap.parse_args(argv)
 
     llama = Path(a.llama_dir).resolve()
@@ -149,6 +150,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"CUDA build, sm_{arch} ({nvcc})")
     job_args = ["-j", str(a.jobs)] if a.jobs else []
     bld = [cmake, "--build", str(build), "--target", "llama"] + job_args
+    if a.dry_run:
+        print("> " + " ".join(subprocess.list2cmdline([x]) for x in conf))
+        print("> " + " ".join(subprocess.list2cmdline([x]) for x in bld))
+        return 0
 
     if WIN:
         if S is None:
