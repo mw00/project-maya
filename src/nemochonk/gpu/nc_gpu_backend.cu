@@ -30354,17 +30354,47 @@ class cuda_backend final : public backend {
     // batch multiplied by launch_gemm's BF16 kernels - a matrix larger than the scratch in strips of its outputs.
     // Batches of fewer than MAYA_NC_DENSE_EXL3_ROWS_MIN rows (default 9: none), and a workspace without the scratch,
     // take the decode kernels 8 rows at a time instead.
-    void launch_dense_exl3_rows(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y,
-                                int y_stride, int T, bool reuse_q, cudaStream_t st, bool relu2) {
+    // dense_exl3_takes_rows: whether a batch of T rows of w goes through the BF16 rows.  The decode kernels read the
+    // F32 rows of x and nothing else, so a caller that writes only a BF16 copy of x (launch_rmsnorm_bf16_gemm) asks.
+    bool dense_exl3_takes_rows(const Workspace & ws, const DevMat & w, int T) const {
 #if NC_HAS_EXL3_GPU
         static const int rows_min = [] {
             const char * v = std::getenv("MAYA_NC_DENSE_EXL3_ROWS_MIN");
             return (v && *v) ? std::max(9, std::atoi(v)) : 9;
         }();
+        if (!nc_exl3_is(w.type) || T <= 8 || T < rows_min || w.n_in <= 0) { return false; }
+        const size_t n_ob = (size_t) (w.n_out / 128);
+        const size_t fit = (ws.exl3_rows != nullptr) ? ws.exl3_rows_cap / ((size_t) 128 * (size_t) w.n_in) : 0u;
+        // (a matrix with a row permutation is decoded whole: its strips are not runs of rows)
+        return fit > 0 && (w.row_perm == nullptr || fit >= n_ob);
+#else
+        (void) ws; (void) w; (void) T;
+        return false;
+#endif
+    }
+    void launch_dense_exl3_rows(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y,
+                                int y_stride, int T, bool reuse_q, cudaStream_t st, bool relu2) {
+#if NC_HAS_EXL3_GPU
         const int    n_in = (int) w.n_in, n_ob = (int) (w.n_out / 128);
         const size_t fit = (ws.exl3_rows != nullptr) ? ws.exl3_rows_cap / ((size_t) 128 * (size_t) n_in) : 0u;
-        // (a matrix with a row permutation is decoded whole: its strips are not runs of rows)
-        if (T < rows_min || fit == 0 || (w.row_perm != nullptr && fit < (size_t) n_ob)) {
+        if (!dense_exl3_takes_rows(ws, w, T)) {
+            // No FP16 / BF16 copy of x is made here.  A caller that did not vouch for one (reuse_q) may follow with
+            // a Q8_0 / BF16 matrix of the same x and reuse_q set - "the matrix before me made the copy" - so the
+            // record of a copy of this x is dropped (HIP: the next consumer makes it), or the copy is made (CUDA,
+            // whose kernels take reuse_q at its word): never one of this buffer's earlier contents.
+            if (!reuse_q) {
+#if defined(MAYA_USE_HIP)
+                if (ws.x16_bf16_src == x) {
+                    ws.x16_is_bf16  = false;
+                    ws.x16_bf16_src = nullptr;
+                }
+#elif !defined(MAYA_USE_SYCL)
+                if (ws.has_wmma && T > 8 && (n_in % 32) == 0 && ws.x16 != nullptr) {
+                    prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                    NCCK(cudaGetLastError());
+                }
+#endif
+            }
             for (int t0 = 0; t0 < T; t0 += 8) {
                 launch_dense_exl3(&ws, w, x + (size_t) t0 * (size_t) x_stride, x_stride,
                                   y + (size_t) t0 * (size_t) y_stride, y_stride, std::min(8, T - t0), st, relu2);
@@ -31399,7 +31429,10 @@ class cuda_backend final : public backend {
                                   const DevMat & mat, float * out, int n_in, int n_out, int T, cudaStream_t st) {
 #if defined(MAYA_USE_HIP)
         // (a dense EXL3 matrix's prompt batch is a BF16 GEMM as well: launch_dense_exl3_rows)
-        if (T > 8 && ws.has_wmma && (mat.type == T_BF16 || mat.type == T_Q8_0 || nc_exl3_is(mat.type)) &&
+        // (the kernel then writes the BF16 copy and no F32 row: a dense EXL3 matrix takes this only when its batch
+        //  goes through the BF16 rows - its decode kernels read the F32 rows)
+        if (T > 8 && ws.has_wmma &&
+            (mat.type == T_BF16 || mat.type == T_Q8_0 || (nc_exl3_is(mat.type) && dense_exl3_takes_rows(ws, mat, T))) &&
             (n_in % 32) == 0 && ws.x16 != nullptr) {
             rmsnorm_kernel<<<T, 256, 0, st>>>(x, nw, y_tmp, n_in, rms_eps_, reinterpret_cast<uint16_t *>(ws.x16));
             NCCK(cudaGetLastError());
