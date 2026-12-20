@@ -584,7 +584,7 @@ LINE_PATCH = {
     ),
     "src/core/remote_experts.cpp": (   # (a helper program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own:
         #  with the link beside a layer split each part starts one, and the n-th stands on the n-th helper GPU)
-        (1478, "// ---------------------------------------------------------------- the helper in a second program (Linux)",
+        (1490, "// ---------------------------------------------------------------- the helper in a second program (Linux)",
          "// ---------------------------------------------------------------- the helper in a second program (Linux)\n"
          "namespace {\n"
          "// (Intel: the helper links standing in this process.  A program the lead starts inherits its environment, and with\n"
@@ -592,7 +592,7 @@ LINE_PATCH = {
          "// helper GPU.  The count is taken when a program is started and given back when its link closes.)\n"
          "std::atomic<int> g_links_standing{0};\n"
          "}  // namespace", True),
-        (1555, "if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {",
+        (1567, "if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {",
          "// (Intel: this link's program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own; the lead's other\n"
          "    // settings as they are)\n"
          "    const char* const named = std::getenv(\"MAYA_GLM_HELPER_DEVICE\");\n"
@@ -604,12 +604,12 @@ LINE_PATCH = {
          "    envp.push_back(const_cast<char*>(helper_gpu_line.c_str()));\n"
          "    envp.push_back(nullptr);\n"
          "    if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), envp.data()) != 0) {"),
-        (1560, "child_ = (int) pid;",
+        (1572, "child_ = (int) pid;",
          "child_ = (int) pid;\n"
          "    g_links_standing.fetch_add(1);   // (Intel: this program's number is taken until its link closes)"),
-        (1567, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
+        (1579, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
          'over %.2f GB of shared RAM tier, on helper GPU %d\\n", exe, child_, gb, helper_gpu);'),
-        (1692, "child_ = -1;",
+        (1704, "child_ = -1;",
          "if (link_) g_links_standing.fetch_sub(1);   // (Intel: the closed link's number is free again)\n"
          "    child_ = -1;"),
     ),

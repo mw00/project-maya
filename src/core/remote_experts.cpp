@@ -1028,6 +1028,17 @@ bool GlmExpertHelper::finish(std::string& err, bool split) {
                 ++split_calls_;
                 beside_ms_ += std::chrono::duration<double, std::milli>(tw - p.t1).count();
             }
+            const auto sec = std::chrono::duration_cast<std::chrono::seconds>(t3.time_since_epoch()).count();
+            if (sec != prof_sec_ && sec_calls_ > 0) {
+                std::fprintf(stderr, "glm helper link sec %d %lld: %llu calls, block %.3f ms a call, wait %.3f\n", child_,
+                             (long long) prof_sec_, sec_calls_, sec_block_ms_ / (double) sec_calls_,
+                             sec_wait_ms_ / (double) sec_calls_);
+                sec_calls_ = 0, sec_block_ms_ = sec_wait_ms_ = 0;
+            }
+            prof_sec_ = (unsigned long long) sec;
+            ++sec_calls_;
+            sec_block_ms_ += std::chrono::duration<double, std::milli>(p.t1 - p.t0).count();
+            sec_wait_ms_ += std::chrono::duration<double, std::milli>(t3 - tw).count();
         }
         return true;
     }
@@ -1381,6 +1392,7 @@ void GlmExpertHelper::close() {
         close_link();
         calls_ = experts_ = bytes_ = split_calls_ = 0;
         enqueue_ms_ = wait_ms_ = out_ms_ = beside_ms_ = 0;
+        sec_calls_ = 0, sec_block_ms_ = sec_wait_ms_ = 0;
         pending_.store(false, std::memory_order_release);
         pend_ = {};
         device_ = -1;

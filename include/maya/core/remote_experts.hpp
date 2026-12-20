@@ -345,6 +345,9 @@ private:
     unsigned long long calls_ = 0, experts_ = 0, bytes_ = 0, split_calls_ = 0;
     double enqueue_ms_ = 0, wait_ms_ = 0, out_ms_ = 0, stage_ms_[5] = {};   // (out: the zero-copy result's host copy)
     double beside_ms_ = 0;   // split calls: the time between enqueue's end and wait's start (the caller's own work)
+    // MAYA_GLM_PROF, a linked helper: the calls of each second of the steady clock, one line a second when it ends
+    unsigned long long prof_sec_ = 0, sec_calls_ = 0;
+    double sec_block_ms_ = 0, sec_wait_ms_ = 0;
 };
 
 /// A static, profile-filled expert tier on another CUDA device. CUDA0 keeps all
