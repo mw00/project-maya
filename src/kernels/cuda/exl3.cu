@@ -656,6 +656,26 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
         decode_states<cb>(s, f);
         return;
     }
+    if constexpr (Perm && K2 == 6) {
+        // The eight 3-bit steps span two words. Read those words from the
+        // lanes holding them instead of staging all 24 words in LDS.
+        constexpr int words = Words<K2>::W;
+        const int end = (lane * 8 + 257) * 3 + 21;
+        const int first = (end - 37) >> 5, last = (end - 1) >> 5;
+        const int shift = ((last + 1) << 5) - end;
+        const uint32_t a = __builtin_amdgcn_ds_bpermute((first % words) << 2, w[0]);
+        const uint32_t b = __builtin_amdgcn_ds_bpermute((last % words) << 2, w[0]);
+        const uint32_t hi = fsh32(b, a, shift);
+        const uint32_t lo = fsh32(hi, a >> shift, 12);
+        uint32_t states[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            states[7 - j] = hi >> (3 * j);
+            states[3 - j] = lo >> (3 * j);
+        }
+        decode_states<cb, Pk>(states, f);
+        return;
+    }
     if constexpr (Perm && (K2 & 1) != 0 && Words<K2>::R == 1) {
         // a half-integer K without the stage: frag8_half's four words fetched from the lanes holding them (lane i
         // holds word i) by ds_bpermute - no LDS write, no syncs.  The same words, so the same states and bits
@@ -2898,7 +2918,7 @@ __global__ void __launch_bounds__(kThreads) hip_set_kernel(SetArgs a, const floa
     const int row = start - a.row0 + (int) blockIdx.x * kTok;
     const int nc = min(kTok, end - start - (int) blockIdx.x * kTok);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr ? blob_at(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     if constexpr (gate_up) {
         Xin in;
         if (warp < nc) in.f = x + (size_t) idx[row + warp] * ldx;
@@ -3039,7 +3059,7 @@ __global__ void __launch_bounds__(kThreads) hip_scalar_set_kernel(SetArgs a, con
     const int row = start - a.row0 + (int) blockIdx.x * NR;
     const int nc = min(NR, end - start - (int) blockIdx.x * NR);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr ? blob_at(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     if constexpr (gate_up) {
         Xin in[(NR + 7) / 8];
         for (int j = 0; j < (NR + 7) / 8; ++j)
@@ -3590,7 +3610,7 @@ __device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, 
     const int row = start - a.row0 + (int) blockIdx.x * NR;
     const int nc = min(NR, end - start - (int) blockIdx.x * NR);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr ? blob_at(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     auto gemm = [&](int r, const auto& in) -> const float* {
         const int ld = r < 2 ? a.n_ff / 16 : a.n_embd / 16, k1 = r < 2 ? a.n_embd : a.n_ff;
         block_gemm_w<K2, cb, K2, NR, Perm, Shaped>((const uint32_t*) (blob + a.lay.trellis[r]), ld, g * 8, 0, k1, in,
@@ -5137,8 +5157,13 @@ template <int K2, int cb> struct RunWmmaGateUp {
 template <int K2, int cb> struct RunWmmaDown {
     static void run(const SetArgs& a, const uint16_t* h, int ldh, float* y, int ldy, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
-        if constexpr (K2 == 4 || K2 == 5)
-            if (wmma_shape()) {
+        if constexpr (K2 == 4 || K2 == 5 || K2 == 6) {
+            const bool enabled = [] {
+                if constexpr (K2 != 6) return true;
+                const char* value = std::getenv("EXL3_WMMA_K3_SHAPE");
+                return value && std::atoi(value) != 0;
+            }();
+            if (enabled && wmma_shape()) {
                 auto go = [&](auto nr, auto w6) {
                     constexpr int NR = decltype(nr)::value;
                     const dim3 grid((a.max_rows + NR - 1) / NR, a.n_embd / kCols, a.n_exp);
@@ -5154,6 +5179,7 @@ template <int K2, int cb> struct RunWmmaDown {
                 else go(std::integral_constant<int, 16>{}, std::false_type{});
                 return;
             }
+        }
 #endif
         with_rows([&](auto nr) {
             constexpr int NR = decltype(nr)::value;

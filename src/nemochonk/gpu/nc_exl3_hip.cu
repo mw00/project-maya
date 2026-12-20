@@ -513,8 +513,18 @@ public:
         const char * profile_output = std::getenv("MAYA_NC_EXPERT_PROFILE_OUT");
         mapped_decode_ = mapped_decode && std::atoi(mapped_decode) != 0 && (!profile_output || !*profile_output);
         mapped_prefill_ = mapped_prefill && std::atoi(mapped_prefill) != 0;
+        const char * homogeneous = std::getenv("MAYA_NC_EXL3_HOMOGENEOUS_WMMA");
+        homogeneous_wmma_ = homogeneous && std::atoi(homogeneous) != 0;
+        const char * sort_rows = std::getenv("MAYA_NC_EXL3_SORT_WMMA_ROWS");
+        sort_wmma_rows_ = sort_rows && std::atoi(sort_rows) != 0;
         const char * bulk = std::getenv("MAYA_NC_EXL3_BULK_WMMA");
         bulk_wmma_ = bulk && std::atoi(bulk) != 0;
+        if (const char * rows = std::getenv("MAYA_NC_EXL3_BULK_MIN_ROWS")) {
+            bulk_min_rows_ = std::clamp(std::atoi(rows), 1, tile_rows);
+        }
+        if (const char * rows = std::getenv("MAYA_NC_EXL3_BULK_MAX_ROWS")) {
+            bulk_max_rows_ = std::clamp(std::atoi(rows), tile_rows, bulk_rows);
+        }
         if (const char * slots = std::getenv("MAYA_NC_EXL3_MAPPED_CACHE_SLOTS")) {
             direct_cache_slots_ = std::clamp(std::atoi(slots), 0, 1024) / 4 * 4;
         }
@@ -1045,13 +1055,17 @@ private:
         const bool bulk = bulk_wmma_ && tiled_ && batch_wmma_ && device_io && tokens >= 128 &&
                           cap_ >= (256u << 20) && bulk_compatible(up[0]) && bulk_compatible(down[0]);
         const auto bulk_candidate = [&](int e) {
-            return counts_[e] >= 16 && counts_[e] <= tile_rows &&
+            return counts_[e] >= bulk_min_rows_ && counts_[e] <= bulk_max_rows_ &&
                    tile_compatible(up[0], up[e]) && tile_compatible(down[0], down[e]);
+        };
+        const auto row_order = [&](int a, int b) {
+            return counts_[a] < counts_[b];
         };
         int n_bulk = 0;
         if (bulk && n_resident) {
             const auto until = std::stable_partition(expert_order_.begin(), expert_order_.end(), bulk_candidate);
             n_bulk = (int) (until - expert_order_.begin());
+            if (sort_wmma_rows_) { std::stable_sort(expert_order_.begin(), until, row_order); }
         }
         const bool cpu_prefill = cpu_prefill_ && device_io && tokens >= 64;
         const bool cpu_decode = cpu_decode_ && device_io && tokens == 1;
@@ -1085,6 +1099,7 @@ private:
             const auto first = expert_order_.begin() + n_resident;
             const auto until = std::stable_partition(first, expert_order_.end(), bulk_candidate);
             n_cold_bulk = (int) (until - first);
+            if (sort_wmma_rows_) { std::stable_sort(first, until, row_order); }
         }
         expert_order_.insert(expert_order_.end(), cpu_experts.begin(), cpu_experts.end());
         const int gpu_pairs = pairs - cpu_rows;
@@ -1534,6 +1549,8 @@ private:
 
 
     static constexpr int tile_min = 24, tile_rows = 64;
+    bool homogeneous_wmma_ = false, sort_wmma_rows_ = false;
+    int bulk_min_rows_ = 16, bulk_max_rows_ = tile_rows;
     int dense_tile_rows_ = tile_rows;
     static int grid(int n) { return (n + block_size - 1) / block_size; }
     static size_t packed_bytes(const exl3_mat & m) {
@@ -1708,9 +1725,11 @@ private:
         set_tile_group<<<1, 64, 0, stream_>>>(group, ptrs, bounds, count);
         check(cudaGetLastError(), "set bulk WMMA bounds");
         x3::SetArgs a;
-        a.mix.n = 1;
-        a.mix.hi[0] = UINT64_MAX;
-        auto & layout = a.mix.lay[0];
+        if (!homogeneous_wmma_) {
+            a.mix.n = 1;
+            a.mix.hi[0] = UINT64_MAX;
+        }
+        auto & layout = homogeneous_wmma_ ? a.lay : a.mix.lay[0];
         layout.cb = m.cb;
         for (int & k2 : layout.k2) { k2 = m.k2; }
         layout.suh[2] = reinterpret_cast<const uint8_t *>(m.suh) - reinterpret_cast<const uint8_t *>(m.trellis);
@@ -1733,7 +1752,7 @@ private:
         for (int & k2 : layout.k2) { k2 = m.k2; }
         layout.suh[2] = reinterpret_cast<const uint8_t *>(m.suh) - reinterpret_cast<const uint8_t *>(m.trellis);
         layout.svh[2] = reinterpret_cast<const uint8_t *>(m.svh) - reinterpret_cast<const uint8_t *>(m.trellis);
-        if (!x3::mixed_supported(layout)) { return false; }
+        if (!homogeneous_wmma_ && !x3::mixed_supported(layout)) { return false; }
         tile_group<x3::kMaxMvJobs> group{};
         int max_rows = 0;
         for (int j = 0; j < count; ++j) {
@@ -1747,9 +1766,13 @@ private:
         set_tile_group<<<1, 32, 0, stream_>>>(group, ptrs, bounds, count);
         check(cudaGetLastError(), "set grouped WMMA bounds");
         x3::SetArgs a;
-        a.mix.n = 1;
-        a.mix.hi[0] = UINT64_MAX;
-        a.mix.lay[0] = layout;
+        if (homogeneous_wmma_) {
+            a.lay = layout;
+        } else {
+            a.mix.n = 1;
+            a.mix.hi[0] = UINT64_MAX;
+            a.mix.lay[0] = layout;
+        }
         a.eptr = ptrs;
         a.n_exp = count;
         a.bounds = bounds;

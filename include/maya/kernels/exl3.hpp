@@ -204,7 +204,7 @@ struct SetArgs {
     size_t stride = 0;
     ExpertLayout lay;
     MixedLayouts mix;     // (n > 0: expert e's blob at eptr[e] (device), its layout by class - wbase, stride, lay unused)
-    const unsigned long long* eptr = nullptr;
+    const unsigned long long* eptr = nullptr; // HIP can also use this with a single shared layout.
     int n_exp = 0;
     const int* bounds = nullptr;
     int row0 = 0;
