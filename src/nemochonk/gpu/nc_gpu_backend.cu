@@ -18866,6 +18866,7 @@ struct DevCtx {
     cudaEvent_t  ev_ar_ffn_start = nullptr;
     cudaEvent_t  ev_ar_done = nullptr;
     cudaEvent_t  ev_ar_rt_done = nullptr;
+    cudaEvent_t  ev_ar_ffn_done = nullptr;
     cudaEvent_t  ev_req[2]  = {nullptr, nullptr};
     cudaEvent_t  ev_done[2] = {nullptr, nullptr};
     cudaStream_t copy_d2h_stream = nullptr;
@@ -19426,6 +19427,7 @@ class cuda_backend final : public backend {
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_ar_ffn_start, cudaEventDisableTiming));
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_ar_done, cudaEventDisableTiming));
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_ar_rt_done, cudaEventDisableTiming));
+            NCCK(cudaEventCreateWithFlags(&devs_[i].ev_ar_ffn_done, cudaEventDisableTiming));
 #endif
             NCCK(cudaStreamCreateWithFlags(&devs_[i].copy_d2h_stream, cudaStreamNonBlocking));
             NCCK(cudaStreamCreateWithFlags(&devs_[i].copy_h2d_stream, cudaStreamNonBlocking));
@@ -24665,6 +24667,7 @@ class cuda_backend final : public backend {
             if (d.ev_ar_ffn_start) { cudaEventDestroy(d.ev_ar_ffn_start); d.ev_ar_ffn_start = nullptr; }
             if (d.ev_ar_done) { cudaEventDestroy(d.ev_ar_done); d.ev_ar_done = nullptr; }
             if (d.ev_ar_rt_done) { cudaEventDestroy(d.ev_ar_rt_done); d.ev_ar_rt_done = nullptr; }
+            if (d.ev_ar_ffn_done) { cudaEventDestroy(d.ev_ar_ffn_done); d.ev_ar_ffn_done = nullptr; }
 #if defined(MAYA_USE_HIP)
             if (d.ev_rids_ready)     { cudaEventDestroy(d.ev_rids_ready);     d.ev_rids_ready = nullptr; }
             if (d.ev_rids_done)      { cudaEventDestroy(d.ev_rids_done);      d.ev_rids_done = nullptr; }
@@ -34433,37 +34436,80 @@ class cuda_backend final : public backend {
             }
             run_sparse_kv_tp_dev(di, l, st.mtp_kv_tp[(size_t) di], w, pos0, T, use_sel, use_d_pos0, d.stream, st.kv_mode);
             if (ov_p2p_mtp_moe) {
-                // Stage 1: Mixer AR on high-priority ar_stream || Routed MoE on d.stream (uses w.shortcut)
                 NCCK(cudaEventRecord(d.ev_ar_start, d.stream));
-                NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_start, 0));
-                launch_tp_ar_kernel<3>(di, w, sync_off, w.mixer, te4, nullptr, 0, w.final_mixed, nullptr, nullptr, 0, 0, d.ar_stream);
-                NCCK(cudaEventRecord(d.ev_ar_done, d.ar_stream));
-                run_moe_routed_tp_dev(di, l, w, T, d.stream);
-                // Stage 2: w.routed AR on ar_stream || rmsnorm(final_mixed->ffn_in) + SharedExp on d.stream
-                NCCK(cudaEventRecord(d.ev_ar_rt_start, d.stream));
-                NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_rt_start, 0));
-                launch_tp_ar_kernel<0>(di, w, sync_off + 1u, w.routed, tl4, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, d.ar_stream);
-                NCCK(cudaEventRecord(d.ev_ar_rt_done, d.ar_stream));
-                NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_done, 0));
-                launch_rmsnorm(w.final_mixed, l.ffn_norm, w.ffn_in, (int) E_, T, d.stream);
-                run_moe_shexp_slice_tp_dev(di, l, w, 0, T, d.stream);
-                // Stage 3: w.ffn_out AR on ar_stream || rmsnorm(routed) + latent_up on d.stream
-                NCCK(cudaEventRecord(d.ev_ar_ffn_start, d.stream));
-                NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_ffn_start, 0));
-                launch_tp_ar_kernel<0>(di, w, sync_off + 2u, w.ffn_out, te4, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, d.ar_stream);
-                NCCK(cudaEventRecord(d.ev_ar_done, d.ar_stream));
-                NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_rt_done, 0));
-                launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
-                launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
-                NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_done, 0));
-                add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.ffn_out, w.routed_out, te);
-                add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.final_mixed, w.ffn_out, te);
-            } else if (!use_dma_ar) {
-                launch_tp_ar_kernel<3>(di, w, sync_off, w.mixer, te4, nullptr, 0, w.final_mixed, nullptr, nullptr, 0, 0, d.stream);
             }
             NCCK(cudaGetLastError());
         }
         if (ov_p2p_mtp_moe) {
+            // Strictly separate every P2P AllReduce barrier launch loop from compute loops across all TP GPUs:
+            // under CUDA_MODULE_LOADING=LAZY, launching a first-time compute kernel on one GPU can sync that
+            // device while a peer is already spinning in a P2P AR barrier.
+            // Stage 1 AR (ar_stream) across all GPUs
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                Workspace & w = d.ws;
+                cudaSetDevice(d.runtime);
+                NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_start, 0));
+                launch_tp_ar_kernel<3>(di, w, sync_off, w.mixer, te4, nullptr, 0, w.final_mixed, nullptr, nullptr, 0, 0, d.ar_stream);
+                NCCK(cudaEventRecord(d.ev_ar_done, d.ar_stream));
+                NCCK(cudaGetLastError());
+            }
+            // Stage 1 compute (Routed MoE on d.stream || Mixer AR on ar_stream)
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                LayerGpu & l = mtp_tp_[(size_t) di];
+                Workspace & w = d.ws;
+                cudaSetDevice(d.runtime);
+                run_moe_routed_tp_dev(di, l, w, T, d.stream);
+                NCCK(cudaEventRecord(d.ev_ar_rt_start, d.stream));
+                NCCK(cudaGetLastError());
+            }
+            // Stage 2 AR (w.routed on ar_stream) across all GPUs
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                Workspace & w = d.ws;
+                cudaSetDevice(d.runtime);
+                NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_rt_start, 0));
+                launch_tp_ar_kernel<0>(di, w, sync_off + 1u, w.routed, tl4, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, d.ar_stream);
+                NCCK(cudaEventRecord(d.ev_ar_rt_done, d.ar_stream));
+                NCCK(cudaGetLastError());
+            }
+            // Stage 2 compute (rmsnorm + SharedExp on d.stream || w.routed AR on ar_stream)
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                LayerGpu & l = mtp_tp_[(size_t) di];
+                Workspace & w = d.ws;
+                cudaSetDevice(d.runtime);
+                NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_done, 0));
+                launch_rmsnorm(w.final_mixed, l.ffn_norm, w.ffn_in, (int) E_, T, d.stream);
+                run_moe_shexp_slice_tp_dev(di, l, w, 0, T, d.stream);
+                NCCK(cudaEventRecord(d.ev_ar_ffn_start, d.stream));
+                NCCK(cudaGetLastError());
+            }
+            // Stage 3 AR (w.ffn_out on ar_stream) across all GPUs
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                Workspace & w = d.ws;
+                cudaSetDevice(d.runtime);
+                NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_ffn_start, 0));
+                launch_tp_ar_kernel<0>(di, w, sync_off + 2u, w.ffn_out, te4, nullptr, 0, nullptr, nullptr, nullptr, 0, 0, d.ar_stream);
+                NCCK(cudaEventRecord(d.ev_ar_ffn_done, d.ar_stream));
+                NCCK(cudaGetLastError());
+            }
+            // Stage 3 compute (rmsnorm(routed) + latent_up on d.stream || w.ffn_out AR on ar_stream) + join
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                LayerGpu & l = mtp_tp_[(size_t) di];
+                Workspace & w = d.ws;
+                cudaSetDevice(d.runtime);
+                NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_rt_done, 0));
+                launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
+                launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
+                NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_ffn_done, 0));
+                add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.ffn_out, w.routed_out, te);
+                add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.final_mixed, w.ffn_out, te);
+                NCCK(cudaGetLastError());
+            }
             sync_off += 3u;
         } else if (use_dma_ar) {
             tp_allreduce_dma_host<3>(
@@ -34474,6 +34520,13 @@ class cuda_backend final : public backend {
                 [&](int) -> const float * { return nullptr; },
                 [&](int) -> const float * { return nullptr; });
         } else {
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                Workspace & w = d.ws;
+                cudaSetDevice(d.runtime);
+                launch_tp_ar_kernel<3>(di, w, sync_off, w.mixer, te4, nullptr, 0, w.final_mixed, nullptr, nullptr, 0, 0, d.stream);
+                NCCK(cudaGetLastError());
+            }
             ++sync_off;
         }
 
@@ -34490,20 +34543,36 @@ class cuda_backend final : public backend {
                     const int w_loc = (int) l.ffn_up.n_out;
                     launch_gemm(w, l.ffn_up, w.ffn_in, (int) E_, w.buf_a, w_loc, T, false, d.stream, /*relu2=*/true);
                     launch_gemm(w, l.ffn_down, w.buf_a, w_loc, w.ffn_out, (int) E_, T, false, d.stream);
-                    if (!use_dma_ar) {
-                        launch_tp_ar_kernel<3>(di, w, sync_off, w.ffn_out, te4, nullptr, 0, w.final_mixed, nullptr, nullptr, 0, 0, d.stream);
-                    }
                 } else {
                     run_moe_tp_dev(di, l, w, T, d.stream);
-                    if (!use_dma_ar) {
-                        launch_tp_ar_kernel<2>(di, w, sync_off, w.routed, tl4, w.ffn_out, te4, nullptr, nullptr, nullptr, 0, 0, d.stream);
-                        launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
-                        launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
-                        add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.ffn_out, w.routed_out, te);
-                        add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.final_mixed, w.ffn_out, te);
-                    }
                 }
                 NCCK(cudaGetLastError());
+            }
+            if (!use_dma_ar) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
+                    if (!is_moe) {
+                        launch_tp_ar_kernel<3>(di, w, sync_off, w.ffn_out, te4, nullptr, 0, w.final_mixed, nullptr, nullptr, 0, 0, d.stream);
+                    } else {
+                        launch_tp_ar_kernel<2>(di, w, sync_off, w.routed, tl4, w.ffn_out, te4, nullptr, nullptr, nullptr, 0, 0, d.stream);
+                    }
+                    NCCK(cudaGetLastError());
+                }
+            }
+            if (!use_dma_ar && is_moe) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    LayerGpu & l = mtp_tp_[(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
+                    launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
+                    launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
+                    add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.ffn_out, w.routed_out, te);
+                    add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.final_mixed, w.ffn_out, te);
+                    NCCK(cudaGetLastError());
+                }
             }
             if (use_dma_ar) {
                 if (!is_moe) {
@@ -35040,38 +35109,90 @@ class cuda_backend final : public backend {
                     run_sparse_tp_dev(di, l, st, w, pos0, T, use_sel, use_d_pos0, d.stream);
                 }
                 if (ov_p2p_moe) {
-                    // 3-stage hyper-connection P2P AllReduce overlap inside CUDA Graph capture (100% bit-exact):
-                    //   Stage 1: Mixer AR (ar_stream)      || Routed MoE (d.stream, reads only w.shortcut)
-                    //   Stage 2: w.routed AR (ar_stream)   || wide_read(ffn_in) + SharedExp (d.stream)
-                    //   Stage 3: w.ffn_out AR (ar_stream)  || rmsnorm(routed) + latent_up (d.stream)
                     NCCK(cudaEventRecord(d.ev_ar_start, d.stream));
+                }
+                NCCK(cudaGetLastError());
+            }
+            if (ov_p2p_moe) {
+                // 3-stage hyper-connection P2P AllReduce overlap (bit-exact, graph + eager safe):
+                // Strictly separate every P2P AR barrier launch loop from compute loops across all TP GPUs
+                // so lazy module loading or driver sync on any GPU can never deadlock a spinning peer.
+                //   Stage 1: Mixer AR (ar_stream)      || Routed MoE (d.stream, reads only w.shortcut)
+                //   Stage 2: w.routed AR (ar_stream)   || wide_read(ffn_in) + SharedExp (d.stream)
+                //   Stage 3: w.ffn_out AR (ar_stream)  || rmsnorm(routed) + latent_up (d.stream)
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    LayerGpu & l = layers_tp_[il][(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
                     NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_start, 0));
                     launch_tp_ar_kernel<1>(di, w, sync_off, w.mixer, te4, nullptr, 0,
                                            w.streams, l.hc_attn_ret, l.hc_attn_write, e4, (int) S_, d.ar_stream);
                     NCCK(cudaEventRecord(d.ev_ar_done, d.ar_stream));
+                    NCCK(cudaGetLastError());
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    LayerGpu & l = layers_tp_[il][(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
                     run_moe_routed_tp_dev(di, l, w, T, d.stream);
-
                     NCCK(cudaEventRecord(d.ev_ar_rt_start, d.stream));
+                    NCCK(cudaGetLastError());
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
                     NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_rt_start, 0));
                     launch_tp_ar_kernel<0>(di, w, sync_off + 1u, w.routed, tl4, nullptr, 0,
                                            nullptr, nullptr, nullptr, 0, 0, d.ar_stream);
                     NCCK(cudaEventRecord(d.ev_ar_rt_done, d.ar_stream));
+                    NCCK(cudaGetLastError());
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    LayerGpu & l = layers_tp_[il][(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
                     NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_done, 0));
                     launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, T, d.stream);
                     run_moe_shexp_slice_tp_dev(di, l, w, 0, T, d.stream);
-
                     NCCK(cudaEventRecord(d.ev_ar_ffn_start, d.stream));
+                    NCCK(cudaGetLastError());
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
                     NCCK(cudaStreamWaitEvent(d.ar_stream, d.ev_ar_ffn_start, 0));
                     launch_tp_ar_kernel<0>(di, w, sync_off + 2u, w.ffn_out, te4, nullptr, 0,
                                            nullptr, nullptr, nullptr, 0, 0, d.ar_stream);
-                    NCCK(cudaEventRecord(d.ev_ar_done, d.ar_stream));
+                    NCCK(cudaEventRecord(d.ev_ar_ffn_done, d.ar_stream));
+                    NCCK(cudaGetLastError());
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    LayerGpu & l = layers_tp_[il][(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
                     NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_rt_done, 0));
                     launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
                     launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
-                    NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_done, 0));
+                    NCCK(cudaStreamWaitEvent(d.stream, d.ev_ar_ffn_done, 0));
                     wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
                         w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
-                } else if (!use_dma_ar) {
+                    NCCK(cudaGetLastError());
+                }
+                sync_off += 3u;
+                continue;
+            }
+            if (!use_dma_ar) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    LayerGpu & l = layers_tp_[il][(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
                     if (!split_ww) {
                         launch_tp_ar_kernel<1>(di, w, sync_off, w.mixer, te4, nullptr, 0,
                                                w.streams, l.hc_attn_ret, l.hc_attn_write, e4, (int) S_, d.stream);
@@ -35079,12 +35200,8 @@ class cuda_backend final : public backend {
                         launch_tp_ar_kernel<0>(di, w, sync_off, w.mixer, te4, nullptr, 0,
                                                nullptr, nullptr, nullptr, 0, 0, d.stream);
                     }
+                    NCCK(cudaGetLastError());
                 }
-                NCCK(cudaGetLastError());
-            }
-            if (ov_p2p_moe) {
-                sync_off += 3u;
-                continue;
             }
             if (ov_moe_ar) {
                 // Hyper-connection ping-pong compute/AllReduce overlap pipeline (bit-exact):
@@ -35365,7 +35482,18 @@ class cuda_backend final : public backend {
                     if (!is_moe) {
                         const int w_loc = (int) l.ffn_up.n_out;
                         launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, w_loc, T, d.stream);
-                        if (!use_dma_ar) {
+                    } else {
+                        run_moe_tp_dev(di, l, w, T, d.stream);
+                    }
+                    NCCK(cudaGetLastError());
+                }
+                if (!use_dma_ar) {
+                    for (int di = 0; di < tp_n_; ++di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        LayerGpu & l = layers_tp_[il][(size_t) di];
+                        Workspace & w = d.ws;
+                        cudaSetDevice(d.runtime);
+                        if (!is_moe) {
                             if (!split_ww) {
                                 launch_tp_ar_kernel<1>(di, w, sync_off, w.ffn_out, te4, nullptr, 0,
                                                        w.streams, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_, d.stream);
@@ -35373,23 +35501,29 @@ class cuda_backend final : public backend {
                                 launch_tp_ar_kernel<0>(di, w, sync_off, w.ffn_out, te4, nullptr, 0,
                                                        nullptr, nullptr, nullptr, 0, 0, d.stream);
                             }
-                        }
-                    } else {
-                        run_moe_tp_dev(di, l, w, T, d.stream);
-                        if (!use_dma_ar) {
+                        } else {
                             launch_tp_ar_kernel<2>(di, w, sync_off, w.routed, tl4, w.ffn_out, te4,
                                                    nullptr, nullptr, nullptr, 0, 0, d.stream);
-                            launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
-                            launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
-                            if (!split_ww) {
-                                wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
-                                    w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
-                            } else {
-                                add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.ffn_out, w.routed_out, te);
-                            }
                         }
+                        NCCK(cudaGetLastError());
                     }
-                    NCCK(cudaGetLastError());
+                }
+                if (!use_dma_ar && is_moe) {
+                    for (int di = 0; di < tp_n_; ++di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        LayerGpu & l = layers_tp_[il][(size_t) di];
+                        Workspace & w = d.ws;
+                        cudaSetDevice(d.runtime);
+                        launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
+                        launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
+                        if (!split_ww) {
+                            wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
+                                w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
+                        } else {
+                            add_kernel<<<grid_for(te, 256), 256, 0, d.stream>>>(w.ffn_out, w.routed_out, te);
+                        }
+                        NCCK(cudaGetLastError());
+                    }
                 }
                 if (use_dma_ar) {
                     if (!is_moe) {
