@@ -211,6 +211,9 @@ Models page, but the reference stores FP32 whatever the flag says; the 8-bit cac
 
 ### Choosing the GPU cache
 
+See the [RTX 3090 measurements](qwen4moe/KV_BENCHMARKS.md) for cache sizes, prompt and generation speeds,
+draft acceptance and divergence from FP16 KV.
+
 Setup offers `q8` and `f16`. The following options go directly to `maya-qwen4moe`. Run
 `maya-qwen4moe --kv-capabilities` without a model for the build's JSON list of key/value pairs.
 Check `packed_backend` first. A null value means the build has no packed GPU backend.
