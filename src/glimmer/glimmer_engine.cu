@@ -366,7 +366,7 @@ struct GlimmerEngine::Impl {
             const size_t pf_sc = strata::kernels::dense_i8_tc_prefill_scratch_bytes(kMaxChunk, max_k);
             if (pf_sc > 0) w.pf_scratch = w.alloc<uint8_t>(pf_sc);
             w.nc_act_img = w.alloc<uint8_t>(static_cast<size_t>(kMaxChunk) * strata::nemochonk::nc_act_img_col_bytes(max_k));
-            w.nc_deq_elems = static_cast<size_t>(I) * H;
+            w.nc_deq_elems = 2 * (static_cast<size_t>(I) * H + static_cast<size_t>(kMaxChunk) * max_k);  // fp32-cuBLAS path (no bf16 TC, e.g. Volta) needs 2*(N*K+M*K) bf16 elems; covers TC/f16 paths too
             w.nc_deq_scratch = w.alloc<__nv_bfloat16>(w.nc_deq_elems);
 
             // KV cache for layers owned by this device
