@@ -387,7 +387,23 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # Muse-Glimmer 1.5 GGUF + DFlash-2 native CUDA engine (ported from Strata-DualGPU).
   if(STRATA_ENABLE_CUDA)
-    add_subdirectory(src/glimmer)
+    # Muse-Glimmer 1.5 GGUF + DFlash-2 native CUDA engine (ported from Strata-DualGPU).
+enable_language(C)
+add_library(strata_zstd_dec STATIC
+  third_party/zstd-dec/common/debug.c
+  third_party/zstd-dec/common/entropy_common.c
+  third_party/zstd-dec/common/error_private.c
+  third_party/zstd-dec/common/fse_decompress.c
+  third_party/zstd-dec/common/xxhash.c
+  third_party/zstd-dec/common/zstd_common.c
+  third_party/zstd-dec/decompress/huf_decompress.c
+  third_party/zstd-dec/decompress/zstd_ddict.c
+  third_party/zstd-dec/decompress/zstd_decompress.c
+  third_party/zstd-dec/decompress/zstd_decompress_block.c)
+target_include_directories(strata_zstd_dec PUBLIC third_party/zstd-dec third_party/zstd-dec/common third_party/zstd-dec/decompress)
+target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+
+add_subdirectory(src/glimmer)
   endif()
 
   if(STRATA_ENABLE_HIP)
