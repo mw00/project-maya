@@ -9458,8 +9458,8 @@ def bench_exe(cfg: dict) -> Path:
 
 def bench_chat(family: str, tokenizer_dir: Path):
     """--bench's prompt for a question, in the model family's own chat format, thinking off: GLM's markers, DeepSeek's
-    (#416), MiniMax's, Hy4's and Inkling 2's through their chat templates as the server renders them (#549: MiniMax
-    got GLM's markers)."""
+    (#416), MiniMax's, Hy4's, Inkling 2's and NemoChonk's through their chat templates as the server renders them
+    (#549: MiniMax got GLM's markers; NemoChonk did too)."""
     if family == "deepseek":
         return "<｜begin▁of▁sentence｜><｜User｜>{}<｜Assistant｜></think>".format
     if family == "minimax":
@@ -9498,6 +9498,11 @@ def bench_chat(family: str, tokenizer_dir: Path):
             tpl.render([{"role": "user", "content": "x"}], enable_thinking=False)
         except Exception:  # noqa: BLE001 - a template the server's renderer does not take: the same turns, written out
             return Q4S.thinking_off
+        return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
+    if family == "nemochonk":  # (NemoChonk / Mistral 5: its template at the server's thinking off, effort low)
+        from serve.frontend import ChatTemplate
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        tpl = ChatTemplate(path if path.exists() else ROOT / "tools" / "nemochonk" / "chat_template.jinja")
         return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
     return "[gMASK]<sop><|user|>\n{}<|assistant|>\n</think>".format
 
