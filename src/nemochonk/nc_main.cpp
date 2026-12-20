@@ -1174,7 +1174,11 @@ int run(int argc, char ** argv) {
     const int      snaps = a.prompt_cache >= 0 ? a.prompt_cache : (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
     const int64_t  mib = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, -1);
     const int64_t  mib_val = mib >= 0 ? mib : std::max<int64_t>(1, (int64_t) ((one_seq + (1u << 20) - 1) >> 20));
-    const int64_t  every = env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
+    // (MAYA_NC_PROMPT_SUBBATCH: the backend reads a prompt in steps of S batches, layer-major - its preferred chunk.
+    //  append ends a step at every restore point, so a point every 4096 inputs would cut each 8192-input step in two
+    //  and halve what the layer-major step saves; the default cadence is then the step itself)
+    const int64_t  every_def = bi.preferred_prefill_chunk > 4096 ? std::max<int64_t>(4096, a.prefill_chunk) : 4096;
+    const int64_t  every = env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, every_def);
     const int64_t  written = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
     const bool     no_reuse = env_i64("MAYA_Q4_NO_REUSE", 0, 1, 0) == 1;
     const bool     keep_on = env_i64_alias("MAYA_NC_SLOT_KEEP", "MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;

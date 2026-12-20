@@ -263,7 +263,7 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 - **Scoring & diagnostics:** `--info`, `--check-file`, `--ppl FILE`, `--kld FILE`, `--kld-save OUT`, `--chunks N`, `--bench-lane [LAYER]`, `--parts-check`, `--parts N`, `--dump-logits FILE`, `--encode-image` / `--dump-image` / `--size WxH`.
 - **Key environment variables:**
   - `MAYA_Q4_SLOT_KEEP=1` (plus `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, `MAYA_Q4_SLOT_FILE_MIB`): Park idle conversations in RAM/disk and persist across restarts.
-  - `MAYA_Q4_SNAPSHOTS`, `MAYA_Q4_SNAPSHOT_MIB`, `MAYA_Q4_SNAPSHOT_EVERY`, `MAYA_Q4_SNAPSHOT_WRITTEN`: Prompt restore-point budget and cadence.
+  - `MAYA_Q4_SNAPSHOTS`, `MAYA_Q4_SNAPSHOT_MIB`, `MAYA_Q4_SNAPSHOT_EVERY`, `MAYA_Q4_SNAPSHOT_WRITTEN`: Prompt restore-point budget and cadence. `MAYA_Q4_SNAPSHOT_EVERY` defaults to 4096 inputs - or, when the backend reads prompts in longer steps (`MAYA_NC_PROMPT_SUBBATCH`: S x batch rows a step), to that step (`--prefill-chunk`): a prompt step ends at every restore point, so points every 4096 inputs cut each 8192-row layer-major step into two 4096-row ones and halve the NVMe reads it saves.
   - `MAYA_Q4_RES16`: CUDA prompt residual precision (`2`/`fp16` default, `1`/`bf16`, `0` FP32; ignored under `--repeatable`).
   - `MAYA_Q4_GPU_PEER=0`: Disable direct GPU-to-GPU peer copies and stage through host RAM.
   - `MAYA_Q4_POOL_SPIN_US`: CPU thread-pool spin-wait before sleep (`0` default).
