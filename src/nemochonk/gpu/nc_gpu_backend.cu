@@ -25652,14 +25652,14 @@ class cuda_backend final : public backend {
             }
 #endif
         }
-        // MAYA_NC_PROMPT_SUBBATCH=S (2..8): S - 1 more buffers of a batch's rows' streams on every tensor-parallel card
+        // MAYA_NC_PROMPT_SUBBATCH=S (2..16): S - 1 more buffers of a batch's rows' streams on every tensor-parallel card
         // of the MAYA_NC_TP_MIXED layout, for the layer-major prompt step (run_prompt_layer_major_tp).  They come after
         // the expert room and the workspaces: when they do not fit, the knob is off (said on stderr) - lower
         // MAYA_NC_TP_MIXED_ROOM_MIB by what the line asks for
         if (const char * sv = std::getenv("MAYA_NC_PROMPT_SUBBATCH")) {
             const int want = std::atoi(sv);
             const size_t sb_bytes = (size_t) std::max(batch_max_, 1) * (size_t) S_ * (size_t) E_ * sizeof(float);
-            if (want >= 2 && want <= 8 && tp_ && tp_mixed_ && tp_n_ >= 1 && batch_max_ >= 16) {
+            if (want >= 2 && want <= kLmMaxS && tp_ && tp_mixed_ && tp_n_ >= 1 && batch_max_ >= 16) {
                 lm_streams_.assign((size_t) want, std::vector<float *>((size_t) tp_n_, nullptr));
                 bool ok = true;
                 for (int di = 0; di < tp_n_ && ok; ++di) {
@@ -25699,7 +25699,7 @@ class cuda_backend final : public backend {
                                  (unsigned long long) (((size_t) (want - 1) * sb_bytes) >> 20));
                 }
             } else if (want != 0) {
-                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_PROMPT_SUBBATCH=%s ignored (2..8, with MAYA_NC_TP_MIXED=1 "
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_PROMPT_SUBBATCH=%s ignored (2..16, with MAYA_NC_TP_MIXED=1 "
                              "only)\n", sv);
             }
         }
@@ -27816,7 +27816,7 @@ class cuda_backend final : public backend {
             int64_t cur = done;
             while (cur < end) {
                 if (lm_ok && end - cur > batch_max_) {
-                    int     lm_T[8];
+                    int     lm_T[kLmMaxS];
                     int     ns = 0;
                     int64_t c  = cur;
                     while (ns < lm_S_ && c < end) {
@@ -28660,9 +28660,12 @@ class cuda_backend final : public backend {
     // norm's launch (tpmx_routed_norm) - the second card no longer waits at the all-reduce for the helper and the first
     // card.  The same sum in another order: the last bits differ
     bool tpmx_late_part_ = false;
-    // MAYA_NC_PROMPT_SUBBATCH=S (2..8; with MAYA_NC_TP_MIXED=1): a prompt step of several batches runs up to S of them
+    // MAYA_NC_PROMPT_SUBBATCH=S (2..16; with MAYA_NC_TP_MIXED=1): a prompt step of several batches runs up to S of them
     // layer-major (run_prompt_layer_major_tp).  lm_streams_[s][di]: sub-batch s's rows' streams on card di - [0] is
-    // the workspace's own, the others are allocated at load only when the knob is on.  0: off
+    // the workspace's own, the others are allocated at load only when the knob is on.  0: off.  A sub-batch needs its
+    // own buffer: its rows' streams live from the first block to the head while the other sub-batches run each block
+    // (everything else a block reads, the workspace, it rewrites first - shared by every sub-batch)
+    static constexpr int kLmMaxS = 16;
     int lm_S_ = 0;
     std::vector<std::vector<float *>> lm_streams_;
     std::vector<int64_t> tpmx_dev_slots_;   // whole routed experts a device holds, trunk + MTP (the VRAM report)
