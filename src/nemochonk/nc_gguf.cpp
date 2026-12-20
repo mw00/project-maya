@@ -3,6 +3,7 @@
 // GGUF reader: see nc_gguf.h.
 
 #include "nc_gguf.h"
+#include "nc_exl3.h"
 #include "nc_fitq.h"
 
 #include <algorithm>
@@ -254,11 +255,22 @@ const char * type_name(uint32_t type) {
     if (type == T_I8G128) {
         return "i8g128";
     }
+    if (nc_exl3_is(type)) {
+        return "exl3";
+    }
     const type_info * ti = get_type_info(type);
     return ti ? ti->name : "unknown";
 }
 
 uint64_t row_bytes(uint32_t type, int64_t ne0) {
+    if (nc_exl3_is(type)) {
+        // EXL3 expert sets (nc_exl3.h): the stride a "row"; the blob itself has no addressable rows
+        if (ne0 <= 0 || (ne0 % 128) != 0 || nc_exl3_k2(type) < 2 || nc_exl3_k2(type) > 16 ||
+            (nc_exl3_k2(type) & 1) != 0 || nc_exl3_hdr(type) < 3) {
+            throw error(fmt("EXL3 tensor type 0x%x does not fit a row of %" PRId64 " elements", type, ne0));
+        }
+        return nc_exl3_row_bytes(type, ne0);
+    }
     if (type == T_I8G128) {
         if (ne0 < 0 || (ne0 % 128) != 0) {
             throw error(fmt("a row of %" PRId64 " elements is not a multiple of 128 for i8g128", ne0));
@@ -607,7 +619,7 @@ parsed_file parse_file(const std::string & path) {
         }
         ti.type   = c.rd<uint32_t>("tensor type");
         ti.offset = c.rd<uint64_t>("tensor offset");
-        if (!get_type_info(ti.type)) {
+        if (!get_type_info(ti.type) && !nc_exl3_is(ti.type)) {
             throw error(path + fmt(": tensor %s has unknown type %u (a newer llama.cpp format?)", ti.name.c_str(),
                                    ti.type));
         }
