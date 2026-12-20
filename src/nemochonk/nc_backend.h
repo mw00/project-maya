@@ -404,6 +404,8 @@ class backend {
 
 // --- the backends ----------------------------------------------------------------------------------------------
 
+class exl3_device;
+
 struct cpu_backend_options {
     int         n_threads = 0;     // 0: physical cores
     int64_t     n_ctx     = 4096;  // inputs a sequence may hold
@@ -411,6 +413,7 @@ struct cpu_backend_options {
     uint32_t    n_ubatch  = 512;   // inputs per forward micro-batch
     bool        mtp       = false; // enable MTP drafter when the model has one
     std::string kv        = "f32"; // "auto", "f32", "f16" or "q8"
+    std::shared_ptr<exl3_device> exl3;
 };
 
 // The FP32 CPU reference (nc_ref) as a backend: the correctness baseline, slow on a big model. Its restore points

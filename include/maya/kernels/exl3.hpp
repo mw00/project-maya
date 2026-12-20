@@ -60,8 +60,8 @@ bool k2_supported(int k2, int cb);
 bool supported(const Mat& m);
 
 /// y[r] = alpha * (x W)[r] + (bias ? bias[r] : 0).  x: xf (F32) when given, else xq (q8_1 blocks of k values).
-/// ncol > 1: as many activations (a verify window's tokens), activation c at xf + c xf_cs / xq + c xq_cs bytes, its
-/// y at y + c y_cs - the weights read and decoded once for up to 8 of them, and each y bit for bit its own job's.
+/// ncol > 1: as many activations (a verify window's tokens). The xf_cs and y_cs strides are in floats; xq_cs is in bytes.
+/// The weights are read and decoded once for up to 8 activations, and each y is bit for bit its own job's.
 struct MvJob {
     const Mat* m = nullptr;
     const float* xf = nullptr;

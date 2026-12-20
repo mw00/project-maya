@@ -4,9 +4,18 @@
 #include "maya/kernels/f16_bits.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace maya::kernels::cpu {
+namespace {
+template <typename T> T load_unaligned(const T * data, size_t i) {
+    T value;
+    std::memcpy(&value, reinterpret_cast<const uint8_t *>(data) + i * sizeof(T), sizeof(T));
+    return value;
+}
+}  // namespace
+
 
 float exl3_decode(uint32_t state, int cb) {
     using maya::kernels::f16_from_f32;
@@ -34,7 +43,7 @@ void exl3_tile_states_k2(const uint32_t* t, int k2, uint16_t* st) {
         const int b1 = ((p + 1) * k2) / 2 + 128 * k2;   // one ring on: the window's first bit is never below 0
         const int i1 = (b1 - 1) >> 5, i0 = (b1 - 16) >> 5;
         const int sh = ((i1 + 1) << 5) - b1;
-        const uint64_t m = ((uint64_t) t[i0 % W] << 32) | (uint64_t) t[i1 % W];
+        const uint64_t m = ((uint64_t) load_unaligned(t, i0 % W) << 32) | (uint64_t) load_unaligned(t, i1 % W);
         st[p] = (uint16_t) ((m >> sh) & 0xffffu);
     }
 }
@@ -73,7 +82,7 @@ void exl3_mv(const float* w, const uint16_t* suh, const uint16_t* svh, int k, in
     using maya::kernels::f16_from_f32;
     using maya::kernels::f32_from_f16;
     std::vector<float> xh((size_t) k);
-    for (int i = 0; i < k; ++i) xh[(size_t) i] = x[i] * f32_from_f16(suh[i]);
+    for (int i = 0; i < k; ++i) xh[(size_t) i] = x[i] * f32_from_f16(load_unaligned(suh, i));
     exl3_had128(xh.data(), (size_t) k);
     for (int i = 0; i < k; ++i) xh[(size_t) i] = f32_from_f16(f16_from_f32(xh[(size_t) i]));
     std::vector<double> acc((size_t) n, 0.0);
@@ -84,7 +93,7 @@ void exl3_mv(const float* w, const uint16_t* suh, const uint16_t* svh, int k, in
     }
     for (int c = 0; c < n; ++c) y[c] = (float) acc[(size_t) c];
     exl3_had128(y, (size_t) n);
-    for (int c = 0; c < n; ++c) y[c] *= f32_from_f16(svh[c]);
+    for (int c = 0; c < n; ++c) y[c] *= f32_from_f16(load_unaligned(svh, c));
 }
 
 }  // namespace maya::kernels::cpu
