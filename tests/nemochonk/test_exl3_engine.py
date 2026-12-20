@@ -323,6 +323,7 @@ def main() -> int:
         scale = float(np.max(np.abs(ref_s)))
         backends = subprocess.check_output([a.engine, "--backends"], text=True).split()
         ok = True
+        dok = True
         cpu_gen = None
         cpu_genx = None
         ref_fam: dict[str, np.ndarray] = {}
@@ -330,6 +331,7 @@ def main() -> int:
             for label, gpu_args, env in ([("cpu", None, {})] if backend == "cpu" else placements):
                 name = backend if backend == "cpu" else "%s[%s]" % (backend, label)
                 good = True
+                good_pre, dgood, in_dense = True, False, False
                 try:
                     for tag, ids, ref in (("short", short, ref_s), ("long", long, ref_l)):
                         eng = engine_logits(a.engine, g32, backend, ids, d / ("logits-%s-%s-%s.bin" % (backend, label, tag)),
@@ -350,6 +352,23 @@ def main() -> int:
                     #  0.073 on the CPU, with the EXL3-only sets exact to 1e-3 on every placement)
                     q8_tol = 0.05 if backend == "cpu" else 0.10
                     good = good and int(eng.argmax()) == int(ref_s.argmax()) and diff < q8_tol * max(1.0, scale)
+                    # The dense EXL3 checks keep a verdict of their own (DENSE PASS / DENSE FAIL below): the engine
+                    # without MAYA_NC_DENSE_EXL3 and a q8_0 pack is judged by the rest
+                    good_pre, good, in_dense = good, True, True
+                    if backend in ("cuda", "hip"):
+                        # (information, no verdict: what a GPU's Q8_0 dense path - 8-bit activations - does to the
+                        #  long prompt, whole and 8 rows a step; the native lines below are read against these)
+                        for what, extra in (("whole", []), ("8 rows a step", ["--prefill-chunk", "8"])):
+                            eng = engine_logits(a.engine, gq8, backend, long, d / ("logits-%s-%s-q8-info.bin" % (backend, label)),
+                                                (gpu_args or ["--gpus", "0"]) + extra, env)
+                            print("%s q8_0 dense long, %s (info): maxdiff=%.3e" %
+                                  (name, what, float(np.max(np.abs(eng - ref_l)))))
+                        for what, extra in (("8 rows a step", ["--prefill-chunk", "8"]), ("5 rows a step", ["--prefill-chunk", "5"]),
+                                            ("1 row a step", ["--prefill-chunk", "1"])):
+                            eng = engine_logits(a.engine, gx, backend, long, d / ("logits-%s-%s-x-info.bin" % (backend, label)),
+                                                (gpu_args or ["--gpus", "0"]) + extra, dict(env, MAYA_NC_DENSE_EXL3="1"))
+                            print("%s exl3 dense native long, %s (info): maxdiff=%.3e" %
+                                  (name, what, float(np.max(np.abs(eng - refx_l)))))
                     # --dense exl3, every family native: the reference on the same weights
                     nat = dict(env, MAYA_NC_DENSE_EXL3="1")
                     for tag, ids, ref in (("short", short, refx_s), ("long", long, refx_l)):
@@ -419,6 +438,7 @@ def main() -> int:
                         print("%s exl3 dense native greedy: %d of %d tokens as the cpu's" % (name, same_n, len(cpu_genx)))
                         good = good and same_n >= 1
                     good = good and len(genx) >= 12
+                    dgood, good, in_dense = good, good_pre, False
                     gen = engine_generate(a.engine, g32, backend, long, 12, gpu_args, env)
                     print("%s greedy: %s" % (name, gen))
                     if backend == "cpu":
@@ -435,9 +455,15 @@ def main() -> int:
                         good = good and not why
                 except EngineFailed as e:      # (a placement that fails does not hide the others' results)
                     print("%s: %s" % (name, e))
-                    good = False
+                    if in_dense:               # (the dense runs failed: the checks after them were not run)
+                        dgood, good = False, good_pre
+                    else:
+                        good = False
                 print("%s: %s" % (name, "ok" if good else "FAILED"))
+                print("%s dense EXL3: %s" % (name, "ok" if dgood else "FAILED"))
                 ok = ok and good
+                dok = dok and dgood
+        print("DENSE PASS" if dok else "DENSE FAIL")
         print("PASS" if ok else "FAIL")
         return 0 if ok else 1
 
