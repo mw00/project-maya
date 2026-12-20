@@ -36,6 +36,10 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 #if defined(__linux__) && defined(STATX_DIOALIGN)
 #include <sys/syscall.h>
 #endif
@@ -302,8 +306,9 @@ class DirectFile {
     // once beside an O_DIRECT one).  What the cache holds is copied without waiting (RWF_NOWAIT, Linux); for the rest
     // the kernel is asked to read the whole range at once (advise_willneed - many requests in flight, as one O_DIRECT
     // read has) and then waited for.  The pages stay cached (no DONTNEED): the LRU keeps the hot ones in free RAM,
-    // and the kernel takes them back when anything needs the memory - they count as MemAvailable.
-    bool read_cached(void * dst, size_t n, uint64_t offset) {
+    // and the kernel takes them back when anything needs the memory - they count as MemAvailable.  hit (optional): the
+    // bytes the cache held (copied without waiting), for the keep set's stats (MAYA_NC_SSD_KEEP_GIB)
+    bool read_cached(void * dst, size_t n, uint64_t offset, size_t * hit = nullptr) {
         if (n == 0) { return true; }
 #ifdef _WIN32
         (void) dst;
@@ -324,6 +329,7 @@ class DirectFile {
         }
         cached_hit_bytes().fetch_add(done, std::memory_order_relaxed);
 #endif
+        if (hit != nullptr) { *hit = done; }
         if (done == n) { return true; }
         advise_willneed(offset + done, n - done);
         const size_t miss = n - done;
@@ -338,6 +344,56 @@ class DirectFile {
         }
         cached_disk_bytes().fetch_add(miss, std::memory_order_relaxed);
         return done == n;
+#endif
+    }
+
+    // MAYA_NC_SSD_KEEP_GIB: drop the page cache's pages of [off, off + n) (POSIX_FADV_DONTNEED) - only the pages wholly
+    // inside the range (its first and last partial page may hold a neighbouring expert's bytes, which may be in the
+    // keep set; the kernel itself skips a folio that reaches past the range).  Clean pages of a read-only file:
+    // nothing is written back.  Not on Linux: nothing.  The bytes dropped
+    uint64_t drop_cached(uint64_t off, uint64_t n) {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+        if (n == 0 || fd_ < 0) { return 0; }
+        const int f = cached_fd();
+        if (f < 0) { return 0; }
+        static const uint64_t ps = []() {
+            const long r = ::sysconf(_SC_PAGESIZE);
+            return r > 0 ? (uint64_t) r : (uint64_t) 4096;
+        }();
+        const uint64_t p0 = ((off + ps - 1u) / ps) * ps;
+        const uint64_t p1 = ((off + n) / ps) * ps;
+        if (p1 <= p0) { return 0; }
+        (void) ::posix_fadvise(f, (off_t) p0, (off_t) (p1 - p0), POSIX_FADV_DONTNEED);
+        return p1 - p0;
+#else
+        (void) off;
+        (void) n;
+        return 0;
+#endif
+    }
+
+    // MAYA_NC_SSD_KEEP_WARM: read [off, off + n) through the page cache into buf (cap bytes, a scratch buffer) - the
+    // pages stay cached.  Not counted in the read stats.  False on a failed read
+    bool warm_read(uint64_t off, uint64_t n, uint8_t * buf, size_t cap) {
+#ifdef _WIN32
+        (void) off; (void) n; (void) buf; (void) cap;
+        return false;
+#else
+        if (fd_ < 0 || buf == nullptr || cap == 0 || off >= size_) { return false; }
+        const int f = cached_fd();
+        if (f < 0) { return false; }
+        const uint64_t end = std::min<uint64_t>(off + n, size_);
+        while (off < end) {
+            const size_t want = (size_t) std::min<uint64_t>(cap, end - off);
+            const ssize_t r = ::pread(f, buf, want, (off_t) off);
+            if (r < 0) {
+                if (errno == EINTR) { continue; }
+                return false;
+            }
+            if (r == 0) { break; }
+            off += (uint64_t) r;
+        }
+        return true;
 #endif
     }
 
@@ -704,7 +760,80 @@ struct SsdCopyJob {
     DirectFile *    df = nullptr;
     uint64_t        file_off = 0;
     size_t          nbytes = 0;
+    // MAYA_NC_SSD_KEEP_GIB (page-cache reads only): -1 the knob is off (a plain read_cached); 1 the expert is in the
+    // keep set (read_cached, its pages stay cached); 0 it is not (read_cached, then its pages dropped: DONTNEED)
+    int8_t          keep = -1;
 };
+
+// MAYA_NC_SSD_KEEP_GIB: the page-cache reads of the keep set and of the other NVMe experts (MAYA_NC_TIER_STATS) - the
+// bytes, those the cache held (copied without waiting), those of reads above 10 GB/s, and the bytes dropped after
+// the other experts' reads.  active / last_ns: reads in flight and when the last one ended (the warm thread waits
+// for a quiet drive)
+struct KeepStats {
+    static std::atomic<uint64_t> & keep_bytes()  { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & keep_hit()    { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & keep_fast()   { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & other_bytes() { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & other_hit()   { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & other_fast()  { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & dropped()     { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & warmed()      { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<int> &      active()      { static std::atomic<int> v{0}; return v; }
+    static std::atomic<int64_t> &  last_ns()     { static std::atomic<int64_t> v{0}; return v; }
+    static int64_t now_ns() {
+        return (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+};
+
+// MAYA_NC_SSD_KEEP_GIB: an NVMe-tier expert the keep set may take - its block, its id, its bytes (up + down), its
+// heat (the expert profile's hits; 0 without one) and its rank among the block's NVMe experts in the placement's
+// order (0 = the hottest the placement left to the NVMe tier)
+struct KeepCandidate {
+    uint32_t layer = 0;
+    uint32_t eid   = 0;
+    uint64_t bytes = 0;
+    uint64_t hits  = 0;
+    uint32_t rank  = 0;
+};
+
+// The keep set: the hottest candidates (hits, then rank - without a profile the blocks take turns - then block and
+// id) while their bytes fit budget; one that does not fit is passed over for a smaller one.  Returns the indices
+// into c, hottest first (the warm thread's order)
+inline std::vector<size_t> select_keep_set(const std::vector<KeepCandidate> & c, uint64_t budget) {
+    std::vector<size_t> idx(c.size());
+    for (size_t i = 0; i < c.size(); ++i) { idx[i] = i; }
+    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+        const KeepCandidate & x = c[a];
+        const KeepCandidate & y = c[b];
+        if (x.hits != y.hits) { return x.hits > y.hits; }
+        if (x.rank != y.rank) { return x.rank < y.rank; }
+        if (x.layer != y.layer) { return x.layer < y.layer; }
+        return x.eid < y.eid;
+    });
+    std::vector<size_t> out;
+    uint64_t used = 0;
+    for (size_t i : idx) {
+        if (c[i].bytes == 0 || c[i].bytes > budget - used) { continue; }
+        used += c[i].bytes;
+        out.push_back(i);
+        if (used == budget) { break; }
+    }
+    return out;
+}
+
+// MemAvailable (Linux, /proc/meminfo); UINT64_MAX where it cannot be read
+inline uint64_t mem_available_bytes() {
+#if defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string key, unit;
+    uint64_t kb = 0;
+    while (f >> key >> kb >> unit) {
+        if (key == "MemAvailable:") { return kb * 1024ull; }
+    }
+#endif
+    return UINT64_MAX;
+}
 
 // MAYA_NC_TIER_STATS: every NVMe-tier read run_ssd_jobs makes (an expert's part: the ring fill, the prefetch thread's)
 // - how many, the bytes, the time each took (summed over the reader threads), and those that ran above 10 GB/s: no
@@ -731,18 +860,45 @@ struct ReadStats {
 };
 
 // cached (MAYA_NC_SSD_CACHED): the reads go through the page cache (DirectFile::read_cached) and the mapped fallback
-// keeps its pages - drop_mmap is then not applied
+// keeps its pages - drop_mmap is then not applied.  A job's keep class (MAYA_NC_SSD_KEEP_GIB, cached only): 1 as
+// any cached read, 0 its pages dropped once read (DirectFile::drop_cached) so that the other NVMe experts never push
+// the keep set out of the cache; both counted in KeepStats
 inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, bool cached = false) {
     if (jobs.empty()) { return; }
+    struct ActiveGuard {
+        ActiveGuard() { KeepStats::active().fetch_add(1, std::memory_order_relaxed); }
+        ~ActiveGuard() {
+            KeepStats::last_ns().store(KeepStats::now_ns(), std::memory_order_relaxed);
+            KeepStats::active().fetch_sub(1, std::memory_order_relaxed);
+        }
+    } active_guard;
     auto run_one = [drop_mmap, cached](const SsdCopyJob & j) {
         const auto t0 = std::chrono::steady_clock::now();
-        auto done = [&]() {
-            ReadStats::add(j.nbytes, (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now() - t0).count());
+        auto done = [&]() -> uint64_t {
+            const uint64_t t = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            ReadStats::add(j.nbytes, t);
+            return t;
         };
+        const bool klass = cached && j.keep >= 0;
+        size_t hit = 0;
         if (j.df && j.df->is_open() &&
-            (cached ? j.df->read_cached(j.dst, j.nbytes, j.file_off) : j.df->read_at(j.dst, j.nbytes, j.file_off))) {
-            done();
+            (cached ? j.df->read_cached(j.dst, j.nbytes, j.file_off, klass ? &hit : nullptr)
+                    : j.df->read_at(j.dst, j.nbytes, j.file_off))) {
+            const uint64_t t = done();
+            if (klass) {
+                const bool fast = (double) j.nbytes * 1e9 > ReadStats::kFastBytesPerSec * (double) std::max<uint64_t>(1, t);
+                if (j.keep > 0) {
+                    KeepStats::keep_bytes().fetch_add(j.nbytes, std::memory_order_relaxed);
+                    KeepStats::keep_hit().fetch_add(hit, std::memory_order_relaxed);
+                    if (fast) { KeepStats::keep_fast().fetch_add(j.nbytes, std::memory_order_relaxed); }
+                } else {
+                    KeepStats::other_bytes().fetch_add(j.nbytes, std::memory_order_relaxed);
+                    KeepStats::other_hit().fetch_add(hit, std::memory_order_relaxed);
+                    if (fast) { KeepStats::other_fast().fetch_add(j.nbytes, std::memory_order_relaxed); }
+                    KeepStats::dropped().fetch_add(j.df->drop_cached(j.file_off, j.nbytes), std::memory_order_relaxed);
+                }
+            }
             return;
         }
         std::memcpy(j.dst, j.mmap_src, j.nbytes);
@@ -910,6 +1066,92 @@ class RingReader {
     bool                    drop_mmap_ = true;
     bool                    cached_ = false;
     std::thread             th_;
+};
+
+// MAYA_NC_SSD_KEEP_WARM=1: one low-priority thread that reads the keep set into the page cache once after the load,
+// hottest first, so that the first requests find it there.  It never competes with a ring read: before each piece
+// (warm_piece bytes) it waits until no run_ssd_jobs is in flight and none ended in the last quiet_ms, so a ring
+// read waits at most for one piece.  It runs at nice 19 and in the idle I/O class (Linux; where the scheduler
+// honours it).  It stops when MemAvailable falls below floor (the cache it adds would only push something out), at
+// the end of the list, or at stop().  The pages it reads are those the keep set's reads would cache anyway
+class KeepWarmer {
+  public:
+    struct Range {
+        DirectFile * df  = nullptr;
+        uint64_t     off = 0;
+        uint64_t     n   = 0;
+    };
+    KeepWarmer() = default;
+    KeepWarmer(const KeepWarmer &) = delete;
+    KeepWarmer & operator=(const KeepWarmer &) = delete;
+    ~KeepWarmer() { stop(); }
+
+    void start(std::vector<Range> && rs, uint64_t floor, int quiet_ms = 100, size_t warm_piece = 1u << 20) {
+        stop();
+        stop_.store(false, std::memory_order_relaxed);
+        done_.store(false, std::memory_order_relaxed);
+        rs_ = std::move(rs);
+        floor_ = floor;
+        quiet_ns_ = (int64_t) std::max(0, quiet_ms) * 1000000;
+        piece_ = std::max<size_t>(4096u, warm_piece);
+        th_ = std::thread([this]() { run(); });
+    }
+    void stop() {
+        stop_.store(true, std::memory_order_relaxed);
+        if (th_.joinable()) { th_.join(); }
+    }
+    bool done() const { return done_.load(std::memory_order_relaxed); }
+    // why it ended: 0 still running / the list read, 1 MemAvailable below the floor, 2 a read failed, 3 stopped
+    int why() const { return why_.load(std::memory_order_relaxed); }
+
+  private:
+    void run() {
+#if defined(__linux__)
+        (void) ::setpriority(PRIO_PROCESS, (id_t) ::syscall(SYS_gettid), 19);
+#if defined(SYS_ioprio_set)
+        // IOPRIO_WHO_PROCESS (1) with 0: this thread; IOPRIO_CLASS_IDLE (3) << IOPRIO_CLASS_SHIFT (13)
+        (void) ::syscall(SYS_ioprio_set, 1, 0, 3 << 13);
+#endif
+#endif
+        std::vector<uint8_t> buf(piece_);
+        uint64_t since_check = 0;
+        int why = 0;
+        for (const Range & r : rs_) {
+            if (r.df == nullptr || !r.df->is_open()) { continue; }
+            for (uint64_t o = 0; o < r.n && why == 0;) {
+                // a quiet drive: no ring read in flight and none for quiet_ns_
+                for (;;) {
+                    if (stop_.load(std::memory_order_relaxed)) { why = 3; break; }
+                    const bool busy = KeepStats::active().load(std::memory_order_relaxed) > 0 ||
+                                      KeepStats::now_ns() - KeepStats::last_ns().load(std::memory_order_relaxed) < quiet_ns_;
+                    if (!busy) { break; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (why != 0) { break; }
+                if (since_check >= (256ull << 20) || since_check == 0) {
+                    since_check = 0;
+                    if (mem_available_bytes() < floor_) { why = 1; break; }
+                }
+                const uint64_t n = std::min<uint64_t>(piece_, r.n - o);
+                if (!r.df->warm_read(r.off + o, n, buf.data(), buf.size())) { why = 2; break; }
+                KeepStats::warmed().fetch_add(n, std::memory_order_relaxed);
+                since_check += n;
+                o += n;
+            }
+            if (why != 0) { break; }
+        }
+        why_.store(why, std::memory_order_relaxed);
+        done_.store(true, std::memory_order_relaxed);
+    }
+
+    std::vector<Range> rs_;
+    uint64_t           floor_ = 0;
+    int64_t            quiet_ns_ = 0;
+    size_t             piece_ = 1u << 20;
+    std::atomic<bool>  stop_{false};
+    std::atomic<bool>  done_{false};
+    std::atomic<int>   why_{0};
+    std::thread        th_;
 };
 
 inline std::vector<uint32_t> load_expert_hot_order(const std::string & path, uint32_t n_layers, uint32_t n_expert) {
