@@ -1204,14 +1204,17 @@ function Download() {
     <span>The setup's own download: it resumes where it stopped, checks every file's sha256, then builds the pack and writes the model's config, which appears in the list.</span>
     ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.catErr}</div>` : !C ? html`<span role="status">Reading the catalog…</span>`
       : html`${C.models.filter((c) => c.top).map(row)}
-        ${C.models.filter((c) => !c.top && c.group !== "other" && !qwen4moeRow(c) && !ds1214Row(c)).map(row)}
+        ${C.models.filter((c) => !c.top && c.group !== "other" && !qwen4moeRow(c) && !ds1214Row(c) && !ncFlashRow(c)).map(row)}
         ${C.models.some(ds1214Row) ? html`<b class="mdl-add__group">DeepSeek-V4.1-Flash-1214</b>
           <span>${C.models.some((c) => ds1214Row(c) && c.group !== "other") ? DS1214_DOWNLOADS : DS1214_DOWNLOADS_SOON}</span>
           ${C.models.filter((c) => ds1214Row(c) && c.group !== "other").map(row)}
           ${C.models.filter((c) => ds1214Row(c) && c.group === "other").map(row)}` : null}
-        ${C.models.some((c) => c.group === "other" && !qwen4moeRow(c) && !ds1214Row(c)) ? html`<b class="mdl-add__group">Other quants</b>
+        ${C.models.some(ncFlashRow) ? html`<b class="mdl-add__group">Mistral 5 Flash</b>
+          <span>${NC_FLASH_DOWNLOADS}</span>
+          ${C.models.filter(ncFlashRow).map(row)}` : null}
+        ${C.models.some((c) => c.group === "other" && !qwen4moeRow(c) && !ds1214Row(c) && !ncFlashRow(c)) ? html`<b class="mdl-add__group">Other quants</b>
           <span>Files by other makers that the setup also downloads and runs: the same download, checks and pack.</span>
-          ${C.models.filter((c) => c.group === "other" && !qwen4moeRow(c) && !ds1214Row(c)).map(row)}` : null}
+          ${C.models.filter((c) => c.group === "other" && !qwen4moeRow(c) && !ds1214Row(c) && !ncFlashRow(c)).map(row)}` : null}
         ${C.models.some((c) => qwen4moeRow(c) && !c.top) ? html`<b class="mdl-add__group">Qwen4-35B-A3B</b>
           <span>${QWEN4MOE_DOWNLOADS}</span>
           ${C.models.filter((c) => qwen4moeRow(c) && !c.top).map(row)}` : null}`}
@@ -1227,6 +1230,13 @@ export const DS1214_DOWNLOADS = "The newer DeepSeek checkpoint. Maya's own Maya-
   "with Maya's n-gram tables, drafter and vision tower (GGUFs) or DeepSeek's 1214 Engram tables (EXL3).";
 export const DS1214_DOWNLOADS_SOON = "The newer DeepSeek checkpoint in unsloth's GGUFs, each with Maya's n-gram tables, " +
   "drafter and vision tower. Maya's own Maya-XS appears here, recommended, once it is published.";
+// Mistral 5 Flash's rows (the catalog's section "nemochonk-flash": serve/model_pull.py NEMOCHONK_FLASH_SECTION): a
+// heading of their own - a large model with its own needs, and a pack the setup makes on the machine
+const ncFlashRow = (c) => c.section === "nemochonk-flash";
+export const NC_FLASH_DOWNLOADS = "Mistral's 422B-A24B Flash preview, on the same engine as Mistral 5 Nano: Mia-AiLab's EXL3 " +
+  "quant at 3.0 bits with TensorFold's EXL3 drafter. It is large - about 166 GB of weights - and needs two GPUs of 24 GB " +
+  "or more and a helper beside them (a Ryzen AI Max APU, or plenty of RAM). After the download the setup converts it " +
+  "into Maya's pack on this machine, which takes time and some temporary disk. Text only, one answer at a time.";
 export const QWEN4MOE_DOWNLOADS = "FITQ and GGUF quants (including unsloth's and ISTA-DASLab's): the " +
   "same download and checks, then the engine reads the files in place (no pack). One answer at a time for now.";
 

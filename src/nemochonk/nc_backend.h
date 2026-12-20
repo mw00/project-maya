@@ -400,6 +400,17 @@ class backend {
     // True when the last seq_append paid a one-time warmup cost (e.g. CUDA/HIP graph capture & instantiation)
     // so adaptive draft timing skips recording that spike as steady-state verify latency.
     virtual bool last_step_warmup() const { return false; }
+
+    // Work an idle engine may do between requests (opt-in by the backend; the defaults: none).  idle_quiet_ms() > 0:
+    // after that long without a request the server calls idle_work until it returns false.  idle_work does a bounded
+    // piece, polls `waiting` (true: a request or the end of input waits) between its steps, leaves every table it
+    // touches whole, and returns false once it has nothing more to do or `waiting` said true.  On the worker thread
+    // that runs the requests: never beside one.
+    virtual double idle_quiet_ms() const { return 0.0; }
+    virtual bool   idle_work(const std::function<bool()> & waiting) {
+        (void) waiting;
+        return false;
+    }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------
