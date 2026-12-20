@@ -205,6 +205,13 @@ struct append_result {
     std::vector<restore_point> snaps;       // the restore points taken (in snap_at order)
 };
 
+// One decode plan per distinct sequence. Inputs and output vectors live through append_batch().
+struct append_entry {
+    int32_t        seq = -1;
+    seq_input      in;
+    append_options opt;
+};
+
 // One entry of a batched step: the next input of one sequence, and the logits it wants back.
 struct step_input {
     int32_t              seq        = -1;      // an existing sequence
@@ -242,6 +249,22 @@ class backend {
     // id is outside the vocabulary, or the input is malformed. On a stop the sequence holds exactly the inputs of the
     // completed steps: n_done of them.
     virtual append_result append(int32_t seq, const seq_input & in, const append_options & opt) = 0;
+
+    // Whether several sequences can keep their verification windows open across appends.
+    virtual bool grouped_verify() const { return false; }
+
+    // Each entry owns its outputs. On failure clear the affected sequences as for step_batch().
+    virtual void append_batch(const std::vector<append_entry> & entries) {
+        for (const auto & e : entries) {
+            if (e.opt.progress || !e.opt.snap_at.empty() ||
+                (entries.size() > 1 && e.opt.verify_window && !grouped_verify())) {
+                throw error("append_batch: unsupported progress, restore points or shared verify window");
+            }
+        }
+        for (const auto & e : entries) {
+            append(e.seq, e.in, e.opt);
+        }
+    }
 
     // --- a batched step ------------------------------------------------------------------------------------------
     // One input (a token) appended to each of several sequences and each one's last row of logits, in one call: what

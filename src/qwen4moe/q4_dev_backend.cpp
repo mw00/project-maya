@@ -30,6 +30,7 @@
 #include "q4_dev_hcfast.h"
 #include "q4_fitq.h"
 #include "q4_dev_lane_fitq.h"
+#include "q4_dev_pipeline.h"
 #include "q4_dev_tiers.h"
 #include "q4_dev_windows.h"
 #include "q4_model.h"
@@ -1241,15 +1242,134 @@ class dev_backend final : public q4::backend {
         sync_all();
     }
 
-    q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
-        check_seq(seq);
-        const bool ablate_on = opt.ablate && has_steer_;
-        for (dev_part & pt : parts_) {
-            pt.f.ablate = ablate_on;
+    bool grouped_verify() const override { return n_dev_ > 1 && opt_.per_slot_verify && win_cap_ >= 2; }
+
+    void step_batch(const std::vector<q4::step_input> & in) override {
+        if (n_dev_ == 1 || in.size() <= 1) {
+            return q4::backend::step_batch(in);
         }
-        q4::append_result res;
-        seq_t &           S    = seqs_[(size_t) seq];
-        const int64_t     len0 = S.cells.size();
+        std::vector<q4::append_entry> entries;
+        entries.reserve(in.size());
+        for (const auto & s : in) {
+            if (s.seq >= 0 && s.logits_out) {
+                auto & e         = entries.emplace_back();
+                e.seq            = s.seq;
+                e.in.tokens      = &s.token;
+                e.in.n           = 1;
+                e.opt.logits_out = s.logits_out;
+                e.opt.cvec       = s.cvec;
+                e.opt.ablate     = s.ablate;
+            }
+        }
+        append_batch(entries);
+    }
+
+    void append_batch(const std::vector<q4::append_entry> & entries) override {
+        // Keep paths needing per-step host work (expert placement, taps, callbacks) ordered.
+        if (entries.size() < 2 || n_dev_ < 2 || pipe_mb_env_ == 0 || swap_on_ || parts_[0].f.host_sel ||
+            !tap_ids_.empty() || mixed_ || q4::ablate_capture_on()) {
+            return q4::backend::append_batch(entries);
+        }
+        std::vector<bool> seen((size_t) n_s_);
+        for (const auto & e : entries) {
+            check_seq(e.seq);
+            const auto & o = e.opt;
+            // A later resize of the same vector could invalidate an earlier download.
+            for (const auto * prev = entries.data(); prev != &e; ++prev) {
+                if (prev->opt.logits_out == o.logits_out) {
+                    return q4::backend::append_batch(entries);
+                }
+            }
+            if (seen[(size_t) e.seq] || !e.in.tokens || e.in.n < 1 || e.in.n > hop_cap_ ||
+                (o.chunk > 0 && o.chunk < e.in.n) || o.logits == q4::logits_mode::none ||
+                (o.logits == q4::logits_mode::all && e.in.n > out_cap_) || !o.logits_out || o.argmax_out ||
+                o.progress || !o.snap_at.empty() || (o.verify_window && !grouped_verify())) {
+                return q4::backend::append_batch(entries);
+            }
+            seen[(size_t) e.seq] = true;
+        }
+        for (const auto & e : entries) {
+            check_append(e.seq, e.in, e.opt);
+        }
+        try {
+            for (const auto & e : entries) {
+                const int64_t end = seqs_[(size_t) e.seq].cells.size() + e.in.n;
+                windows_.begin_append(e.seq);
+                if (!pages_->reserve(e.seq, end)) {
+                    throw error("append: no room in the KV pages");
+                }
+            }
+            spare_kv_sync();
+            upload_pages(false);
+            for (size_t i = 0; i < entries.size(); i += pipe_slots_) {
+                run_decode_group(entries.data() + i, (int) std::min<size_t>(pipe_slots_, entries.size() - i));
+            }
+        } catch (...) {
+            sync_all_noexcept();
+            throw;
+        }
+        for (const auto & e : entries) {
+            const int64_t end = seqs_[(size_t) e.seq].cells.size();
+            pages_->truncate(e.seq, end);
+            if (e.opt.verify_window) {
+                windows_.publish(e.seq, end - e.in.n, end, 0);
+            }
+            counters_.inputs += (uint64_t) e.in.n;
+        }
+        upload_pages(false);
+    }
+
+    void run_decode_group(const q4::append_entry * entries, int count) {
+        std::vector<q4_step> steps((size_t) count);
+        for (int s = 0; s < count; ++s) {
+            const auto & e = entries[s];
+            q4_step_input si;
+            si.T      = e.in.n;
+            si.tokens = e.in.tokens;
+            si.pos    = e.in.pos;
+            si.slot   = e.seq;
+            si.n_out  = e.opt.logits == q4::logits_mode::all ? (int32_t) si.T : 1;
+            si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (e.opt.verify_window ? q4_step_window : 0);
+            steps[(size_t) s] = builder_->build(seqs_[(size_t) e.seq].cells, si, host_rec(s));
+            if (e.opt.top_out) {
+                e.opt.top_out->clear();
+            }
+            e.opt.logits_out->resize((size_t) si.n_out * info_.n_vocab);
+        }
+        auto stage = [&](int s, int d) {
+            const q4_step & st = steps[(size_t) s];
+            dev_part &      pt = parts_[(size_t) d];
+            // Keep the captured record address stable. Upload and execution are ordered on pt.L.
+            pt.f.rec    = pt.rec_slots[0];
+            pt.f.ablate = entries[s].opt.ablate && has_steer_;
+            upload_step_record(pt, st, host_rec(s), pt.L, pt.f.rec);
+            if (d > 0) {
+                // A peer write on the producer stream may race the previous step on the
+                // destination stream. Receive into a separate slot, then copy locally.
+                const size_t bytes = (size_t) st.T * m_.hp().hc_dim() * sizeof(float);
+                void * hop = pt.hop_in[(size_t) s];
+                ops_->copy_peer(d, hop, d - 1, q4_dev_forward_res(parts_[(size_t) d - 1].f), bytes);
+                ops_->copy(pt.L, q4_dev_forward_res(pt.f), hop, bytes);
+            }
+            run_stage(pt, st);
+        };
+        auto read = [&](int s) {
+            auto & rows = *entries[s].opt.logits_out;
+            if (sharded_head_) {
+                run_sharded_head(steps[(size_t) s].n_out, rows.data());
+            } else {
+                const auto & head = parts_[(size_t) head_dev_];
+                ops_->copy(head.L, rows.data(), head.f.logits, rows.size() * sizeof(float));
+            }
+        };
+        q4_decode_pipeline(count, n_dev_, stage, read);
+        sync_all();  // release the pinned records and hop slots only after all consumers finish
+    }
+
+    void check_append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) {
+        check_seq(seq);
+        seq_t &       S    = seqs_[(size_t) seq];
+        const int64_t len0 = S.cells.size();
         if (in.n < 0) {
             throw error("append: a negative input count");
         }
@@ -1316,6 +1436,17 @@ class dev_backend final : public q4::backend {
                 throw error("append: verify window must fit in one step");
             }
         }
+    }
+
+    q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        check_append(seq, in, opt);
+        const bool ablate_on = opt.ablate && has_steer_;
+        for (dev_part & pt : parts_) {
+            pt.f.ablate = ablate_on;
+        }
+        q4::append_result res;
+        seq_t &           S    = seqs_[(size_t) seq];
+        const int64_t     len0 = S.cells.size();
         if (opt.top_out) {
             opt.top_out->clear();
         }
