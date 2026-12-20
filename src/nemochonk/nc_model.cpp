@@ -946,11 +946,20 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         } else {
             layer_tensors mtp_l;
             load_sparse_and_ffn(*mf, mhp, mhp.n_layer, /*is_mtp=*/true, mtp_l);
-            if (const gguf_tensor * te = opt_in(*mf, "token_embd.weight", {E, hp.n_vocab})) {
+            // MAYA_NC_MTP_SHARE=1: the drafter drafts with the trunk's token embedding and output head, not the
+            // copies in its file (a drafter file carries both: 2 x vocab x embedding, 3.1 GB at Q8_0 for Flash, the
+            // memory of ~380 experts). Every draft is checked by the trunk, so the output is the same either way;
+            // only the share of accepted drafts can move.
+            const bool share = std::getenv("MAYA_NC_MTP_SHARE") != nullptr && std::atoi(std::getenv("MAYA_NC_MTP_SHARE")) == 1;
+            if (const gguf_tensor * te = share ? nullptr : opt_in(*mf, "token_embd.weight", {E, hp.n_vocab})) {
                 m->mtp_token_embd = te;
             }
-            if (const gguf_tensor * to = opt_in(*mf, "output.weight", {E, hp.n_vocab})) {
+            if (const gguf_tensor * to = share ? nullptr : opt_in(*mf, "output.weight", {E, hp.n_vocab})) {
                 m->mtp_output = to;
+            }
+            if (share) {
+                std::fprintf(stderr, "maya-nemochonk: MTP drafter with the trunk's token embedding and output head "
+                                     "(MAYA_NC_MTP_SHARE=1)\n");
             }
             hp.n_nextn = 1;
             hp.n_layer_all = hp.n_layer + 1;
