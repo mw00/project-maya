@@ -2845,6 +2845,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 
     void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override {
         pf_span pf(*this, l, PF_ATTN_PREP, a.seq.T_cap > 8);
+        if (q4k_packed(a.kv)) {
+            q4g_attn_prep(st(l), a);
+            return;
+        }
 #if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && gpu_caps(l.dev).warp == 32 &&
             q4g_attn_prep_fast_supported(a)) {
@@ -2902,6 +2906,20 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void attn(const q4_launch & l, const q4a_attn & a) override {
         pf_span pf(*this, l, PF_ATTN, a.seq.T_cap > 8);
+        if (q4k_packed(a.kv)) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (tls().prompt_fast && gemmtc_ && tls().kernels2 && a.seq.T_cap >= 64 &&
+                a.kp == 4 && q4g_attn_pf_supported(a, true)) {
+                const uint64_t words = 2ull * a.kv.nkv * Q4_ATTNPF_HD;
+                const uint64_t want = std::min<uint64_t>(words * a.kv.n_ctx + 64, 16ull << 20);
+                const auto & tb = tc_buf(l.dev, want, 0, 0, 0, 0, false);
+                if (tb.w16 && tb.cap_w16 >= want &&
+                    q4g_attn_pf_packed(st(l), a, tb.w16, (int) ((want - 64) / words))) return;
+            }
+#endif
+            q4g_attn(st(l), a);
+            return;
+        }
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_attn_fast_supported(a)) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
             if (q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_p4_attn_dec(st(l), a)) {

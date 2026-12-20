@@ -305,6 +305,26 @@ struct runner {
         k.v_off      = f.kl->v_off[(size_t) il];
         k.kp_off     = f.kl->kp_off.empty() ? 0 : f.kl->kp_off[(size_t) il];
         k.kv_type    = f.kl->kv_type;
+        const auto & cfg = f.kl->formats[(size_t) il];
+        k.k_bits     = q4::kvarn_bits(cfg.k);
+        k.v_bits     = q4::kvarn_bits(cfg.v);
+        k.k_q4       = cfg.k == q4::kv_format::q4_0;
+        k.v_q4       = cfg.v == q4::kv_format::q4_0;
+        k.tail       = cfg.tail;
+        k.fit_iters  = cfg.fit_iters;
+        if (f.clock_base) {
+            k.clock_base       = f.clock_base + f.kl->clock_off[(size_t) il];
+            k.clock_slot_bytes = f.kl->clock_slot_bytes;
+            k.clock_layout     = f.kl->clocks[(size_t) il];
+            k.clock_prefetch   = f.clock_prefetch;
+        }
+        if (k.k_bits || k.tail) {
+            k.ring            = f.ring;
+            k.ring_cells      = f.kl->ring_cells;
+            k.ring_slot_bytes = f.kl->ring_slot_bytes;
+            k.ring_k_off      = f.kl->ring_k_off[(size_t) il];
+            k.ring_v_off      = f.kl->ring_v_off[(size_t) il];
+        }
         k.nkv        = (int32_t) hp.n_head_kv[(size_t) il];
         k.hd         = (int32_t) hp.head_dim;
         k.cell_pos   = f.cell_pos;
@@ -710,7 +730,45 @@ struct runner {
                 p.idim    = (int32_t) d.idim;
             }
         }
+        // Stage only newly completed groups (standard formats produce a row per token).
+        // B_PART and B_ATT are first consumed after prep, so their storage is free until
+        // the compute queue has drained both plane copies. No extra device allocation.
+        const int unit = kv.k_bits ? 128 : 1;
+        const int first = st.n0 / unit, end = (st.n0 + st.T) / unit;
+        const auto stride = [&](bool value) -> uint64_t {
+            if (kv.k_bits) {
+                return uint64_t(kv.nkv) * (kv.hd / 128) * q4::kvarn::tile_bytes(value ? kv.v_bits : kv.k_bits);
+            }
+            const uint32_t type = (value ? kv.v_q4 : kv.k_q4) ? q4a_kv_q4_0 : kv.kv_type;
+            return uint64_t(kv.nkv) * q4a_kv_row_bytes(type, kv.hd);
+        };
+        if (f.dma_host && first < end) {
+            const uint64_t bytes = (stride(false) + stride(true)) * (end - first);
+            // Only the live step's prefix is ours. Unused scratch may hold lent experts.
+            const uint64_t att = uint64_t(st.T) * d.nq_max * sizeof(float);
+            const uint64_t part = uint64_t(std::min(st.T, q4a_attn_ta)) * (d.nq_max / hd) *
+                                  std::max(f.attn_slots_max, q4a_attn_slots) * (hd + 2) * sizeof(float);
+            if (bytes > std::max(att, part)) throw error("KV DMA: insufficient attention scratch");
+            p.dma_k = reinterpret_cast<uint8_t *>(B(bytes <= att ? B_ATT : B_PART));
+            p.dma_v = p.dma_k + stride(false) * (end - first);
+        }
         f.ops->attn_prep(f.L, p);
+        if (p.dma_k) {
+            const int per_page = kv.page_cells / unit;
+            for (int i = first; i < end;) {
+                const int page = f.dma_pages->page(st.slot, int64_t(i) * unit);
+                if (page < 0) throw error("KV DMA: missing destination page");
+                const int offset = i % per_page;
+                const int count = std::min(end - i, per_page - offset);
+                uint8_t * base = f.dma_host + uint64_t(page) * kv.page_bytes;
+                for (bool value : {false, true}) {
+                    const uint64_t n = stride(value);
+                    f.ops->copy(f.L, base + (value ? kv.v_off : kv.k_off) + offset * n,
+                                (value ? p.dma_v : p.dma_k) + (i - first) * n, size_t(count * n));
+                }
+                i += count;
+            }
+        }
         int32_t * const pools = f.dev_i32 + (int64_t) f.T_cap * d.k0;
         int32_t * const n_sel = pools + (int64_t) f.T_cap * d.n_top_max;
         if (L.qsa) {
@@ -1270,7 +1328,7 @@ struct runner {
         for (uint32_t il = l0; il < l1; ++il) {
             const q4w_layer & L = V.layers[il];
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
-                if (f.tap_layers[k] == (int32_t) il) {
+                if (!f.tap_mixed && f.tap_layers[k] == (int32_t) il) {
                     q4a_fb tp = fb0(q4fb_tap);
                     tp.n      = (int32_t) d.E;
                     tp.a      = B(B_RES);
@@ -1288,6 +1346,13 @@ struct runner {
             ablate_res();  // (capture, res mode: the residual the attention mixer reads)
             hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
                    L.hc_attn_n_lo, B(B_CUR), B(B_INJ), pre_normed);
+            if (f.tap_mixed) {
+                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
+                    if (f.tap_layers[k] == (int32_t) il) {
+                        f.ops->copy(f.L, f.tap_rows[k], B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+                    }
+                }
+            }
             pre_normed = false;
             const bool attn_comb = L.recr ? gdn((int) il, L, hip_fuse_hc) : attn((int) il, L, false, hip_fuse_hc);
             ablate_write(il);  // the attention / GDN write, before it joins the streams
@@ -2045,6 +2110,9 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
 }
 
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st) {
+    if (f.ring && st.T > f.T_cap) {
+        throw q4::error("GPU backend: append exceeds the planned KV tail capacity");
+    }
     if (f.fb == nullptr) {
         throw q4::error("GPU backend: the device library has no fallback kernels");
     }

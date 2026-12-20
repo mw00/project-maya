@@ -577,8 +577,25 @@ def kv_of(value, prev=None) -> str:
                   "Q8 is smaller (about half the memory of F16), F16 the sharper one")
 
 
+# These engine options form one profile. A format override replaces the whole group,
+# including per-side overrides which would otherwise take precedence over --kv.
+KV_PROFILE_FLAGS = ("--kv", "--k", "-k", "--v", "-v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters",
+                    "--kv-streaming", "--kv-resident", "--kv-prefetch", "--kv-host-dma", "--kv-host-register")
+
+
+def custom_kv_args(args) -> list:
+    """Engine-only profile in its original order, or [] for the setup's ordinary Q8/F16 settings."""
+    a = [str(x) for x in args or []]
+    pairs = [(flag, a[i + 1]) for i, flag in enumerate(a[:-1]) if flag in KV_PROFILE_FLAGS]
+    if any(f != "--kv" or v in ("f32", "q4_0", "k8v4") or re.fullmatch("kvarn[2-8]", v) for f, v in pairs):
+        return [x for pair in pairs for x in pair]
+    return []
+
+
 def kv_in_args(args, default: str = DEFAULT_KV) -> str:
-    """The cache format a config's arguments say (--kv: "q8" - int8, Q8_0 - or "f16"), else the default."""
+    """Planner format. Use the default as a reference for an engine-only profile."""
+    if custom_kv_args(args):
+        return kv_of(default)
     a = [str(x) for x in args or []]
     return kv_of(a[a.index("--kv") + 1], default) if "--kv" in a[:-1] else kv_of(default)
 

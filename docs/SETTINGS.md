@@ -3414,6 +3414,7 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 ## Qwen4-35B-A3B
 
 Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe/SWITCHES.md](qwen4moe/SWITCHES.md).
+See [Choosing the GPU cache](QWEN4.md#choosing-the-gpu-cache) for KVarN, FP16 tails and CUDA prefill.
 
 | Variable | Default | What it does |
 |---|---|---|

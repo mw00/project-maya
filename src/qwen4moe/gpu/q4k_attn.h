@@ -244,7 +244,28 @@ template <int NT> Q4_DEV int q4k_scan_incl(const q4_item & it, int * v, int x, i
 // ----------------------------------------------------------------------------------------------------------------
 // q4k_attn_prep (4.8.2, 4.8.4)
 
-template <int NT> Q4_DEV void q4k_attn_prep(const q4_item & it, unsigned char * lds, const q4a_attn_prep & a) {
+// Q4_0 uses the signed first extremum as scale and pairs the two halves of a block.
+Q4_DEV void q4k_pack_q4(const q4_item & it, const float * x, uint8_t * dst, int n) {
+    for (int b = q4_lane16(it); b < n / 32; b += 16) {
+        const float * v = x + b * 32;
+        uint8_t * out = dst + b * 18;
+        float peak = 0;
+        for (int i = 0; i < 32; ++i) {
+            if (q4_fabsf(v[i]) > q4_fabsf(peak)) peak = v[i];
+        }
+        const float d = peak / -8.f, id = d == 0.f ? 0.f : 1.f / d;
+        const uint16_t scale = q4_f32_to_f16(d);
+        out[0] = uint8_t(scale);
+        out[1] = uint8_t(scale >> 8);
+        for (int i = 0; i < 16; ++i) {
+            const int lo = q4k_trunc_i32(v[i] * id + 8.5f);
+            const int hi = q4k_trunc_i32(v[i + 16] * id + 8.5f);
+            out[2 + i] = uint8_t((lo > 15 ? 15 : lo) | ((hi > 15 ? 15 : hi) * 16));
+        }
+    }
+}
+
+template <int NT, bool Packed = false> Q4_DEV void q4k_attn_prep(const q4_item & it, unsigned char * lds, const q4a_attn_prep & a) {
     static_assert(NT % 64 == 0, "q4k_attn_prep: NT");
     const q4_step & st = *a.seq.step;
     const int       t  = it.by();
@@ -284,10 +305,28 @@ template <int NT> Q4_DEV void q4k_attn_prep(const q4_item & it, unsigned char * 
             qo[i] = buf[i];
             go[i] = src[hd + i];
         }
-    } else if (kind == 1) {
-        q4k_kv_store(it, buf, q4a_k_row(a.kv, st.slot, st.n0 + t, h), a.kv.kv_type, hd);
-    } else if (kind == 2) {
-        q4k_kv_store(it, buf, q4a_v_row(a.kv, st.slot, st.n0 + t, h), a.kv.kv_type, hd);
+    } else if (kind == 1 || kind == 2) {
+        const bool value = kind == 2;
+        const int cell = st.n0 + t;
+        if constexpr (Packed) {
+            if (a.kv.ring_cells) {
+                uint16_t * dst = q4a_ring_row(a.kv, st.slot, cell, h, value);
+                for (int i = l; i < hd; i += 16) dst[i] = q4_f32_to_f16(buf[i]);
+            }
+            if (a.kv.k_bits) return;  // a separate launch seals complete groups
+        }
+        uint8_t * row;
+        if (Packed && a.dma_k) {
+            const uint32_t type = (value ? a.kv.v_q4 : a.kv.k_q4) ? q4a_kv_q4_0 : a.kv.kv_type;
+            row = (value ? a.dma_v : a.dma_k) + (uint64_t(t) * a.kv.nkv + h) * q4a_kv_row_bytes(type, hd);
+        } else {
+            row = value ? q4a_v_row(a.kv, st.slot, cell, h) : q4a_k_row(a.kv, st.slot, cell, h);
+        }
+        if (Packed && (value ? a.kv.v_q4 : a.kv.k_q4)) {
+            q4k_pack_q4(it, buf, row, hd);
+        } else {
+            q4k_kv_store(it, buf, row, a.kv.kv_type, hd);
+        }
     } else if (kind == 3) {
         float * qo = a.iq_out + ((int64_t) t * a.ih + h) * a.idim;
         for (int i = l; i < n; i += 16) {
@@ -496,6 +535,10 @@ template <int NT> Q4_DEV void q4k_attn_merge(const q4_item & it, unsigned char *
 
 #if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // host: the launchers' shape checks (q4::error before anything is queued); they return the group-local bytes
+inline bool q4k_packed(const q4a_kv & kv) {
+    return kv.k_bits || kv.k_q4 || kv.v_q4 || kv.tail || kv.clock_base;
+}
+
 inline void q4k_attn_kv_check(const q4a_kv & kv, const char * who) {
     const bool ok = (kv.kv_type == q4a_kv_f32 || kv.kv_type == q4a_kv_f16 ||
                      (kv.kv_type == q4a_kv_q8_0 && kv.hd % 32 == 0)) && kv.hd > 0 && kv.nkv > 0;
