@@ -202,12 +202,12 @@ static const uint32_t kAllIqTypes[] = {
 // CPU IQ MoE tests (single-socket + multi-socket NUMA row-split + mixed types)
 // ================================================================================================
 
+bool cpu_digest = false;
+
 bool test_cpu_iq_pair(nc::thread_pool & p0, nc::thread_pool & p1,
-                      uint32_t up_type, uint32_t dn_type, int T, int n_pools) {
+                      uint32_t up_type, uint32_t dn_type, int T, int n_pools, int L = 256, int Fx = 512) {
     const int n_exp = 6;
     const int k     = 3;
-    const int L     = 256;
-    const int Fx    = 512;
 
     Rng rng(0x12345678ull ^ ((uint64_t) up_type << 24) ^ ((uint64_t) dn_type << 16) ^ (uint64_t) (T * 31 + n_pools));
 
@@ -296,6 +296,14 @@ bool test_cpu_iq_pair(nc::thread_pool & p0, nc::thread_pool & p1,
                          exp_off.data(), pair_toks.data(), pair_wts.data(),
                          latent.data(), got_out.data(), T, L, Fx);
 
+    if (cpu_digest && (up_type == nc::T_Q3_K || up_type == nc::T_Q4_K)) {
+        uint64_t digest = 14695981039346656037ull;
+        for (size_t j = 0; j < got_out.size() * sizeof(float); ++j) {
+            digest = (digest ^ reinterpret_cast<const uint8_t *>(got_out.data())[j]) * 1099511628211ull;
+        }
+        std::printf("CPU digest type=%u/%u T=%d pools=%d L=%d Fx=%d %016llx\n", up_type, dn_type, T, n_pools, L, Fx,
+                     (unsigned long long) digest);
+    }
     const ErrStats st = compare_vecs(got_out.data(), ref_out.data(), got_out.size());
     // End-to-end uses Q8_0 activations on both up and down (each ~0.4% RMS quantization noise).
     const bool ok = (st.rms_rel < 0.025f);
@@ -323,6 +331,14 @@ bool run_cpu_tests() {
             all_ok &= test_cpu_iq_pair(p0, p1, t, t, T, 2);
         }
     }
+    // Multi-superblock K products with >8 pairs per expert, tails and mixed formats.
+    for (uint32_t up : {nc::T_Q3_K, nc::T_Q4_K}) {
+        for (uint32_t dn : {nc::T_Q3_K, nc::T_Q4_K}) {
+            for (int pools : {1, 2}) {
+                all_ok &= test_cpu_iq_pair(p0, p1, up, dn, 17, pools, 512, 768);
+            }
+        }
+    }
     // Homogeneous MXFP4 + mixed-type pairs (including Maya-S IQ2_S / IQ3_XXS)
     const std::pair<uint32_t, uint32_t> mixed[] = {
         {nc::T_MXFP4, nc::T_MXFP4},
@@ -343,7 +359,7 @@ bool run_cpu_tests() {
 
 void bench_cpu_iq(int n_threads) {
     const int L = 768, Fx = 4096, n_exp = 8;
-    const uint32_t types[] = {nc::T_IQ3_S, nc::T_IQ3_XXS, nc::T_IQ2_S, nc::T_IQ2_XS, nc::T_IQ2_XXS};
+    const uint32_t types[] = {nc::T_Q3_K, nc::T_Q4_K, nc::T_IQ3_S, nc::T_IQ3_XXS, nc::T_IQ2_S, nc::T_IQ2_XS, nc::T_IQ2_XXS};
     nc::thread_pool pool(n_threads > 0 ? n_threads : 6);
     nc::thread_pool * pools[1] = {&pool};
     nc::CpuIqMoeScratch scratch;
@@ -886,6 +902,111 @@ bool test_gpu_type(uint32_t type, bool has_hip_wmma, bool has_cuda_wmma) {
     return ok;
 }
 
+
+bool test_dense_prefill() {
+    bool ok = true;
+    Rng rng(99271);
+    // Unsupported shapes must return to the existing dispatcher without a launch.
+    const int invalid[][5] = {{256, 31, 256, 64, 64}, {128, 64, 128, 64, 64},
+                              {256, 64, 255, 64, 64}, {256, 64, 256, 63, 64},
+                              {256, 64, 256, 64, 0}};
+    for (const auto & shape : invalid) {
+        ok &= !nc::iq_gpu_launch_dense_prefill(nc::T_Q3_K, nullptr, nullptr, shape[2],
+            nullptr, shape[3], shape[4], shape[0], shape[1], false, nullptr);
+    }
+    ok &= !nc::iq_gpu_launch_dense_prefill(nc::T_Q2_K, nullptr, nullptr, 256,
+        nullptr, 64, 64, 256, 64, false, nullptr);
+    for (uint32_t type : {nc::T_Q3_K, nc::T_Q4_K, nc::T_Q6_K}) {
+        for (int T : {32, 65, 129}) {
+            const int K = 512, N = 67, ldx = K + 7, ldy = N + 5;
+            auto weights = make_random_weights(type, N, K, 12817 + type);
+            std::vector<float> wf((size_t) N * K), x((size_t) T * ldx, 0), y((size_t) T * ldy, -999);
+            for (int n = 0; n < N; ++n) {
+                nc::dequantize_row(type, weights.data() + n * nc::row_bytes(type, K), wf.data() + n * K, K);
+            }
+            for (float & v : wf) { v = nc::fp16_to_fp32(nc::fp32_to_fp16(v)); }
+            for (float & v : x) { v = rng.next_f32(-1, 1); }
+            DevBuf dw(weights.size()), dx(x.size() * 4), dy(y.size() * 4);
+            nc::iq_gpu_h2d(dw.ptr, weights.data(), weights.size());
+            nc::iq_gpu_h2d(dx.ptr, x.data(), x.size() * 4);
+            for (bool relu : {false, true}) {
+                std::fill(y.begin(), y.end(), -999);
+                nc::iq_gpu_h2d(dy.ptr, y.data(), y.size() * 4);
+                bool launched = nc::iq_gpu_launch_dense_prefill(type, (const uint8_t *) dw.ptr, (const float *) dx.ptr,
+                        ldx, (float *) dy.ptr, ldy, N, K, T, relu, nullptr);
+                if (!launched) { return false; }
+                nc::iq_gpu_sync();
+                nc::iq_gpu_d2h(y.data(), dy.ptr, y.size() * 4);
+                std::vector<float> actual, expected;
+                for (int t = 0; t < T; ++t) {
+                    for (int n = 0; n < N; ++n) {
+                        double sum = 0;
+                        for (int k = 0; k < K; ++k) {
+                            sum += (double) wf[n * K + k] * nc::fp16_to_fp32(nc::fp32_to_fp16(x[t * ldx + k]));
+                        }
+                        actual.push_back(y[t * ldy + n]);
+                        expected.push_back(relu ? clamped_relu2((float) sum) : (float) sum);
+                    }
+                    for (int n = N; n < ldy; ++n) { if (y[t * ldy + n] != -999) { ok = false; } }
+                }
+                auto err = compare_vecs(actual.data(), expected.data(), actual.size());
+                float peak = 0;
+                for (float v : expected) { peak = std::max(peak, std::fabs(v)); }
+                // FP32 accumulation order differs from the double reference; scale the
+                // absolute bound for synthetic Q6_K sums, which can exceed 10000.
+                if (err.rms_rel > 2e-5f || err.max_abs > 0.001f + 2e-4f * peak) {
+                    std::fprintf(stderr, "FAIL dense_prefill %s T=%d relu=%d rms=%g abs=%g\n",
+                        nc::type_name(type), T, relu, (double) err.rms_rel, (double) err.max_abs);
+                    ok = false;
+                }
+            }
+        }
+    }
+    std::printf("Dense K prefill tails, strides and epilogues: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool bench_dense_prefill() {
+    if (!nc::iq_gpu_device_has_hip_wmma(0)) { return false; }
+    nc::iq_gpu_set_device(0);
+    Rng rng(739);
+    for (uint32_t type : {nc::T_Q3_K, nc::T_Q4_K}) {
+        const int K = 3072, N = 3072, T = 1000;
+        auto weights = make_random_weights(type, N, K, type + 719);
+        std::vector<float> x((size_t) T * K);
+        for (float & v : x) { v = rng.next_f32(-1, 1); }
+        DevBuf dw(weights.size()), dx(x.size() * 4), dy((size_t) T * N * 4);
+        DevBuf dq(8 * K), dd(8 * (K / 32) * 4);
+        nc::iq_gpu_h2d(dw.ptr, weights.data(), weights.size());
+        nc::iq_gpu_h2d(dx.ptr, x.data(), x.size() * 4);
+        for (int mode : {0, 1}) {
+            auto step = [&]() {
+                if (mode == 1) {
+                    nc::iq_gpu_launch_dense_prefill(type, (const uint8_t *) dw.ptr, (const float *) dx.ptr,
+                        K, (float *) dy.ptr, N, N, K, T, false, nullptr);
+                } else {
+                    for (int t = 0; t < T; t += 8) {
+                        const int b = std::min(8, T - t);
+                        nc::iq_gpu_quant_x_q8((const float *) dx.ptr + (size_t) t * K, K,
+                            (int8_t *) dq.ptr, (float *) dd.ptr, K, b, nullptr);
+                        nc::iq_gpu_launch_dense_dp4a(type, (const uint8_t *) dw.ptr, dq.ptr, (float *) dd.ptr,
+                            (float *) dy.ptr + (size_t) t * N, N, N, K, b, false, nullptr);
+                    }
+                }
+            };
+            for (int i = 0; i < 3; ++i) { step(); }
+            nc::iq_gpu_sync();
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 10; ++i) { step(); }
+            nc::iq_gpu_sync();
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 10;
+            std::printf("dense_prefill %s K=%d N=%d T=%d %s %.1f us\n", nc::type_name(type), K, N, T,
+                mode == 1 ? "tiled" : "baseline", us);
+        }
+    }
+    return true;
+}
+
 bool test_gpu_embed_q6_k() {
     const int V = 16;
     const int E = 512;
@@ -950,7 +1071,7 @@ bool run_gpu_tests(int dev) {
     std::printf("GPU IQ tests on device %d/%d (HIP WMMA=%s, CUDA WMMA=%s)\n",
                 dev, n_dev, has_hip_wmma ? "yes" : "no", has_cuda_wmma ? "yes" : "no");
 
-    bool all_ok = true;
+    bool all_ok = !has_hip_wmma || test_dense_prefill();
     for (uint32_t t : kAllIqTypes) {
         const bool ok = test_gpu_type(t, has_hip_wmma, has_cuda_wmma);
         std::printf("  %-8s : %s\n", nc::type_name(t), ok ? "PASS" : "FAIL");
@@ -972,19 +1093,29 @@ int main(int argc, char ** argv) {
     int  threads   = 0;
     bool cpu_only  = false;
     bool bench_cpu = false;
+    bool bench_prefill = false;
+    bool prefill_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a(argv[i]);
-        if (a == "--device" && i + 1 < argc) {
+        if (a == "--bench-prefill") { bench_prefill = true; }
+        else if (a == "--prefill-only") { prefill_only = true; }
+        else if (a == "--device" && i + 1 < argc) {
             dev = std::atoi(argv[++i]);
         } else if (a == "--threads" && i + 1 < argc) {
             threads = std::atoi(argv[++i]);
         } else if (a == "--cpu-only") {
             cpu_only = true;
+        } else if (a == "--cpu-digest") {
+            cpu_digest = true;
         } else if (a == "--bench-cpu") {
             bench_cpu = true;
         }
     }
 
+#if NC_TEST_HAS_GPU
+    if (bench_prefill) { return bench_dense_prefill() ? 0 : 1; }
+    if (prefill_only) { nc::iq_gpu_set_device(dev); return test_dense_prefill() ? 0 : 1; }
+#endif
     if (bench_cpu) {
         bench_cpu_iq(threads);
         return 0;

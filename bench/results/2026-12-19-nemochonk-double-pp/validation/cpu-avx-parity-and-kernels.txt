@@ -1,0 +1,36 @@
+CPU IQ MoE tier: AVX2+FMA
+CPU digest type=11/11 T=1 pools=1 L=256 Fx=512 6c88bdbd022cf807
+CPU digest type=11/11 T=1 pools=2 L=256 Fx=512 e2307242165312f8
+CPU digest type=11/11 T=5 pools=1 L=256 Fx=512 6610226e320d8d78
+CPU digest type=11/11 T=5 pools=2 L=256 Fx=512 5362e695e306b016
+CPU digest type=11/11 T=13 pools=1 L=256 Fx=512 0c5dd6ffade49b16
+CPU digest type=11/11 T=13 pools=2 L=256 Fx=512 df94b6f841a020c0
+CPU digest type=12/12 T=1 pools=1 L=256 Fx=512 cd894311cb135728
+CPU digest type=12/12 T=1 pools=2 L=256 Fx=512 371ee556eb58c1f2
+CPU digest type=12/12 T=5 pools=1 L=256 Fx=512 feda3beb02f1aba0
+CPU digest type=12/12 T=5 pools=2 L=256 Fx=512 b8d46b9524708161
+CPU digest type=12/12 T=13 pools=1 L=256 Fx=512 5b7308419c89e884
+CPU digest type=12/12 T=13 pools=2 L=256 Fx=512 0afd8b38bae3860d
+CPU digest type=11/11 T=17 pools=1 L=512 Fx=768 859620777898e7e3
+CPU digest type=11/11 T=17 pools=2 L=512 Fx=768 111456702db5b940
+CPU digest type=11/12 T=17 pools=1 L=512 Fx=768 d3b12b58e7b1ac76
+CPU digest type=11/12 T=17 pools=2 L=512 Fx=768 edc60077adf199b8
+CPU digest type=12/11 T=17 pools=1 L=512 Fx=768 d7d27d7cd6cc7d32
+CPU digest type=12/11 T=17 pools=2 L=512 Fx=768 9fc7ecb6b1c69eb1
+CPU digest type=12/12 T=17 pools=1 L=512 Fx=768 66a103c5a17c7a62
+CPU digest type=12/12 T=17 pools=2 L=512 Fx=768 0462ea6436a0ff77
+CPU IQ MoE tests: PASS
+GPU IQ tests on device 0/1 (HIP WMMA=yes, CUDA WMMA=no)
+Dense K prefill tails, strides and epilogues: PASS
+  iq2_xxs  : PASS
+  iq2_xs   : PASS
+  iq2_s    : PASS
+  iq3_xxs  : PASS
+  iq3_s    : PASS
+  inc_xs   : PASS
+  q2_K     : PASS
+  q3_K     : PASS
+  nc_K     : PASS
+  q6_K     : PASS
+  Q6_K_EMB : PASS
+GPU IQ tests: PASS

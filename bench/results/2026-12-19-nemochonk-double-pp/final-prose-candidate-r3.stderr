@@ -1,0 +1,9 @@
+maya-nemochonk: model /run/media/benjamin/BHOME/projects/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q3_K_M.gguf: nemochonk, 40 blocks (32 GDP, 8 sparse-MQA), 4 dense / 28 MoE / 8 none, 512 experts top-10, vocabulary 262144, trained context 1048576, no MTP block
+maya-nemochonk: backend hip: HIP, 1 GPU(s) (AMD Radeon RX 7900 XTX [gfx1100, dGPU]), layer split GPU0:40L/43.4GiB [embd: host] [experts: 5764 VRAM, 8572 RAM (CPU 12T/1N AVX2+FMA), 0 SSD]; ready in 14.42 s
+maya-nemochonk: env MAYA_Q4_SNAPSHOTS=8 MAYA_Q4_SNAPSHOT_MIB=351 MAYA_Q4_SNAPSHOT_EVERY=4096; context 32768, kv f16 (f16) 0.31 GiB at the full context
+maya-nemochonk: session is up (serve, context 32768)
+maya-nemochonk: 80 RAM experts lent to the K/V cache's unused tail (0.23 GiB)
+maya-nemochonk: between prompts 259 RAM experts are lent to the prompt workspace and 80 to the K/V cache's unused tail (0.99 GiB)
+nemochonk serve: prompt 1000 tokens (0 reused) in 881.7 ms, 1134.1 tok/s; decode 256 tokens in 7091.9 ms, 36.1 tok/s; length
+maya-nemochonk: flow stats: calls=7196 vram_exps=34977 cpu_exps=42653 staged_exps=2978 skipped_exps=3603744
+maya-nemochonk: prefill stage frozen cost (L3): dma_us=128.0 wmma_us=40.2 head_us_tok=10.06 ring=64 cpu_exp_us=9.5 cpu_pair_us=54.79

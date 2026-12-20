@@ -695,6 +695,125 @@ void rows_q80_scalar(uint32_t type, const uint8_t * w, size_t rb, int k, int r0,
     }
 }
 
+
+// Q3_K/Q4_K use block-32 Q8 activations. Keep scalar float accumulation order,
+// but unpack 32 weights once per row/block and share them across up to eight tokens.
+// maddubs cannot saturate here: positive codes are <=15, so a pair is <=3840.
+#if defined(NC_IQ_X86)
+NC_IQ_TARGET("avx2,fma,f16c") NC_IQ_FI int kq_sum8(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    return _mm_cvtsi128_si32(s);
+}
+
+bool kquant_avx2_enabled() {
+    static const bool enabled = [] {
+        const char * v = std::getenv("MAYA_NC_CPU_KQUANT_AVX2");
+        return !v || std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+template <uint32_t TYPE, int C>
+NC_IQ_TARGET("avx2,fma,f16c")
+void rows_q80_k_fixed(const uint8_t * w, size_t rb, int k, int r0, int r1,
+                       const uint8_t * const * acts, float * const * ys, bool check_nz) {
+    const __m256i one8 = _mm256_set1_epi8(1), one16 = _mm256_set1_epi16(1);
+    const __m256i mask3 = _mm256_set1_epi8(3), mask15 = _mm256_set1_epi8(15);
+    const __m256i four = _mm256_set1_epi8(4), zero = _mm256_setzero_si256();
+    const int nb32 = k / 32;
+    std::vector<int32_t> xsum;
+    if constexpr (TYPE == T_Q4_K) {
+        // Activation sums do not depend on the weight row. Share them across the band.
+        xsum.resize((size_t) C * nb32);
+        for (int t = 0; t < C; ++t) {
+            for (int ib = 0; ib < nb32; ++ib) {
+                const auto x = _mm256_loadu_si256((const __m256i *) (acts[t] + (size_t) ib * 32));
+                xsum[(size_t) t * nb32 + ib] = kq_sum8(_mm256_madd_epi16(_mm256_maddubs_epi16(one8, x), one16));
+            }
+        }
+    }
+    for (int r = r0; r < r1; ++r) {
+        float acc[C] = {};
+        const uint8_t * row = w + (size_t) r * rb;
+        for (int sb = 0; sb < k / 256; ++sb) {
+            const uint8_t * b = row + (size_t) sb * (TYPE == T_Q3_K ? 110 : 144);
+            const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(le16(b + (TYPE == T_Q3_K ? 108 : 0)))));
+            const float dm = TYPE == T_Q4_K ? _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(le16(b + 2)))) : 0;
+            for (int ib = 0; ib < 8; ++ib) {
+                __m256i codes, scales = zero;
+                int sc = 0, mn = 0;
+                if constexpr (TYPE == T_Q3_K) {
+                    const int hf = ib >> 2, qt = ib & 3;
+                    const auto q = _mm256_loadu_si256((const __m256i *) (b + 32 + 32 * hf));
+                    const auto h = _mm256_loadu_si256((const __m256i *) b);
+                    const auto low = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(2 * qt)), mask3);
+                    const auto absent = _mm256_cmpeq_epi8(_mm256_and_si256(h, _mm256_set1_epi8(1 << (4 * hf + qt))), zero);
+                    codes = _mm256_sub_epi8(low, _mm256_and_si256(absent, four));
+                    auto scale = [&](int is) {
+                        const int lo = is < 8 ? b[96 + is] & 15 : b[96 + is - 8] >> 4;
+                        const int hi = (b[104 + (is & 3)] >> (2 * (is >> 2))) & 3;
+                        return (lo | (hi << 4)) - 32;
+                    };
+                    const int s0 = scale(8 * hf + 2 * qt), s1 = scale(8 * hf + 2 * qt + 1);
+                    scales = _mm256_setr_epi32(s0, s0, s0, s0, s1, s1, s1, s1);
+                } else {
+                    const uint8_t * ss = b + 4;
+                    if (ib < 4) { sc = ss[ib] & 63; mn = ss[ib + 4] & 63; }
+                    else { sc = (ss[ib + 4] & 15) | ((ss[ib - 4] >> 6) << 4);
+                           mn = (ss[ib + 4] >> 4) | ((ss[ib] >> 6) << 4); }
+                    const auto q = _mm256_loadu_si256((const __m256i *) (b + 16 + 32 * (ib >> 1)));
+                    codes = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128((ib & 1) * 4)), mask15);
+                }
+                for (int t = 0; t < C; ++t) {
+                    const float * xd = (const float *) (acts[t] + k);
+                    const float dx = xd[8 * sb + ib];
+                    if (check_nz && dx == 0) { continue; }
+                    const auto x = _mm256_loadu_si256((const __m256i *) (acts[t] + (size_t) (8 * sb + ib) * 32));
+                    if constexpr (TYPE == T_Q3_K) {
+                        // quant_q80 emits [-127,127], so sign inversion is exact in int8.
+                        const auto signed_dp = _mm256_madd_epi16(_mm256_maddubs_epi16(
+                            _mm256_abs_epi8(codes), _mm256_sign_epi8(x, codes)), one16);
+                        const int sum = kq_sum8(_mm256_mullo_epi32(signed_dp, scales));
+                        acc[t] += (d * dx) * (float) sum;
+                    } else {
+                        const auto dp = _mm256_madd_epi16(_mm256_maddubs_epi16(codes, x), one16);
+                        acc[t] += (d * (float) sc * dx) * (float) kq_sum8(dp)
+                                - (dm * (float) mn * dx) * (float) xsum[(size_t) t * nb32 + 8 * sb + ib];
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < C; ++t) { ys[t][r - r0] = acc[t]; }
+    }
+}
+NC_IQ_TARGET("avx2,fma,f16c")
+void rows_q80_k_avx2(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, int r1,
+                     const uint8_t * const * acts, int c, float * const * ys, bool check_nz) {
+    if (!kquant_avx2_enabled() || c > 8 || (type != T_Q3_K && type != T_Q4_K)) {
+        rows_q80_scalar(type, w, rb, k, r0, r1, acts, c, ys, check_nz);
+        return;
+    }
+    if (type == T_Q3_K) {
+        switch (c) {
+#define KQ_CASE(C) case C: rows_q80_k_fixed<T_Q3_K, C>(w, rb, k, r0, r1, acts, ys, check_nz); return;
+            KQ_CASE(1) KQ_CASE(2) KQ_CASE(3) KQ_CASE(4)
+            KQ_CASE(5) KQ_CASE(6) KQ_CASE(7) KQ_CASE(8)
+#undef KQ_CASE
+        }
+    } else {
+        switch (c) {
+#define KQ_CASE(C) case C: rows_q80_k_fixed<T_Q4_K, C>(w, rb, k, r0, r1, acts, ys, check_nz); return;
+            KQ_CASE(1) KQ_CASE(2) KQ_CASE(3) KQ_CASE(4)
+            KQ_CASE(5) KQ_CASE(6) KQ_CASE(7) KQ_CASE(8)
+#undef KQ_CASE
+        }
+    }
+}
+
+#endif
+
 #if defined(NC_IQ_X86)
 // ============================================================================
 // AVX2 + FMA (+ F16C) helpers & quantizers
@@ -2252,35 +2371,35 @@ IqCpuOps resolve_iq_ops() {
 
     const IqCpuOps ops_avx2_blend = {
         "AVX2+FMA", avx2::quant_q8k, avx2::quant_q80,
-        avx2::base::dispatch_q8k<false>, rows_q80_scalar,
+        avx2::base::dispatch_q8k<false>, rows_q80_k_avx2,
         avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
     };
     const IqCpuOps ops_avx2_gather = {
         "AVX2+FMA+gather", avx2::quant_q8k, avx2::quant_q80,
-        avx2::base::dispatch_q8k<true>, rows_q80_scalar,
+        avx2::base::dispatch_q8k<true>, rows_q80_k_avx2,
         avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
     };
 #if defined(NC_IQ_AVXVNNI)
     const IqCpuOps ops_vnni_blend = {
         "AVX-VNNI", avx2::quant_q8k, avx2::quant_q80,
-        avx2::vnni::dispatch_q8k<false>, rows_q80_scalar,
+        avx2::vnni::dispatch_q8k<false>, rows_q80_k_avx2,
         avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
     };
     const IqCpuOps ops_vnni_gather = {
         "AVX-VNNI+gather", avx2::quant_q8k, avx2::quant_q80,
-        avx2::vnni::dispatch_q8k<true>, rows_q80_scalar,
+        avx2::vnni::dispatch_q8k<true>, rows_q80_k_avx2,
         avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
     };
 #endif
 #if defined(NC_IQ_HAS_AVX512)
     const IqCpuOps ops_z512 = {
         "AVX-512-VBMI+VNNI", avx2::quant_q8k, avx2::quant_q80,
-        avx512z::dispatch_q8k, rows_q80_scalar,
+        avx512z::dispatch_q8k, rows_q80_k_avx2,
         avx2::clamped_relu2_vec, avx2::f32_axpy, 8,
     };
     const IqCpuOps ops_bw512 = {
         "AVX-512-BW+VNNI", avx2::quant_q8k, avx2::quant_q80,
-        avx512bw::dispatch_q8k, rows_q80_scalar,
+        avx512bw::dispatch_q8k, rows_q80_k_avx2,
         avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
     };
     const bool bw_ok = f.avx512_bw && iq_tabs().ok_3s;
@@ -2521,7 +2640,12 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     const int fx_h   = Fx / nh;
     const int l_h    = L / nh;
     const int nt_p   = std::max(1, pools[0]->size());
-    const int c_step = ops.max_tok_batch;
+    int c_step = ops.max_tok_batch;
+#if defined(NC_IQ_X86)
+    const bool kquant_pair = (up_type == T_Q3_K || up_type == T_Q4_K) &&
+                             (dn_type == T_Q3_K || dn_type == T_Q4_K);
+    if (kquant_pair && ops.rows_q80 == rows_q80_k_avx2 && kquant_avx2_enabled()) { c_step = 8; }
+#endif
     const RowsFn up_rows = up_q8k ? ops.rows_q8k : ops.rows_q80;
     const RowsFn dn_rows = dn_q8k ? ops.rows_q8k : ops.rows_q80;
 

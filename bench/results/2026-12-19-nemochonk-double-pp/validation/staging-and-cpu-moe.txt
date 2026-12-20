@@ -1,0 +1,13 @@
+Active CPU MoE tier: avx2-i8 [avx2-i8]
+PASS scalar vs fp32_ref: rel_l2=7.733e-03 max_abs=4.435e+02
+PASS avx2: rel_l2=4.467e-08 max_abs=3.906e-03
+PASS 1-thread == 4-thread (flow): bit-exact (3072 floats)
+PASS T=1 == T=4[tok0] (MTP parity): bit-exact (768 floats)
+PASS NH=2 NUMA == NH=1 flow: bit-exact (3072 floats)
+PASS apply_cpu_lane_order
+PASS mxfp4_lane_wave_rows (r1=48 r2=64)
+PASS fit_prefill_cpu_cost (ce=22.50 cp=3.25 fb_cp=3.52)
+PASS pick_prefill_stage_count (egpu=21 pcie=61 slow_cpu=137 tiny=0 det=1 opt=1)
+PASS pick_prefill_stage_count ring-overlap (e2k=83 e4k=48 no_e=83 r16=65 hid=0 det=1 opt=1)
+PASS density-aware FIFO staging (scaled=3 legacy=4)
+ALL nc_test_cpu_moe CHECKS PASSED

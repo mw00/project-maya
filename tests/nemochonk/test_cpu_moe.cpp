@@ -457,6 +457,20 @@ int main(int argc, char ** argv) {
                     ring_ok ? "PASS" : "FAIL", k_early_2k, k_early_4k, k_no_early, k_r16_2k, k_hidden,
                     (int) ring_det, (int) ring_opt);
         ok &= ring_ok;
+
+        // A 128-pair expert costs four 32-pair probe units. With two experts
+        // per batch, k=3 takes max(900,150)+400=1300us on GPU vs 1280us on CPU;
+        // k=2 takes 2560us overall, k=4 takes 1700us. Legacy constant cost picks 4.
+        const int32_t dense_counts[] = {128, 128, 128, 128};
+        nc::PrefillStageCost density{50.0, 0.0, 10.0, 100.0, 0.0, 64, 2, 32};
+        const int kd = nc::pick_prefill_stage_count(dense_counts, 4, 2, density);
+        density.wmma_probe_pairs = 0;
+        const int kl = nc::pick_prefill_stage_count(dense_counts, 4, 2, density);
+        const bool density_ok = kd == 3 && kl == 4;
+        std::printf("%s density-aware FIFO staging (scaled=%d legacy=%d)\n",
+                    density_ok ? "PASS" : "FAIL", kd, kl);
+        ok &= density_ok;
+
     }
 
     if (!ok) { return 1; }

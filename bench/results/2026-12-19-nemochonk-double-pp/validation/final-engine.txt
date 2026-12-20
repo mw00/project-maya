@@ -1,0 +1,20 @@
+Available backends: ['cpu', 'hip']; testing GPU backends: ['hip']
+[maya-m-s-iq] CPU ref short top1=22 long top1=30
+  hip  resident  : kl_short=4.369e-04 kl_long=7.441e-04 top_ok=True -> PASS
+  hip  ram-copy  : kl_short=4.369e-04 kl_long=7.298e-04 top_ok=True -> PASS
+  hip  ram-cpumoe: kl_short=4.369e-04 kl_long=4.594e-04 top_ok=True -> PASS
+  hip  3tier-ssd : kl_short=4.369e-04 kl_long=7.298e-04 top_ok=True -> PASS
+  hip  serve-mtp : plain==mtp=True (DP kept=0 offered=21 ds_kept=0 ds_offered=21 lk_kept=0 lk_offered=0 rounds=0 pos=1:0/8,2:0/7,3:0/6) -> PASS
+[maya-m-q8dense] CPU ref short top1=19 long top1=5
+  hip  resident  : kl_short=2.800e-04 kl_long=2.920e-03 top_ok=True -> PASS
+  hip  ram-copy  : kl_short=2.800e-04 kl_long=3.030e-03 top_ok=True -> PASS
+  hip  ram-cpumoe: kl_short=2.800e-04 kl_long=2.971e-03 top_ok=True -> PASS
+  hip  3tier-ssd : kl_short=2.800e-04 kl_long=3.030e-03 top_ok=True -> PASS
+  hip  serve-mtp : plain==mtp=True (DP kept=0 offered=21 ds_kept=0 ds_offered=21 lk_kept=0 lk_offered=0 rounds=0 pos=1:0/8,2:0/7,3:0/6) -> PASS
+[kquants-q6dense] CPU ref short top1=52 long top1=49
+  hip  resident  : kl_short=-2.741e-291 kl_long=0.000e+00 top_ok=True -> PASS
+  hip  ram-copy  : kl_short=-2.741e-291 kl_long=0.000e+00 top_ok=True -> PASS
+  hip  ram-cpumoe: kl_short=-2.741e-291 kl_long=0.000e+00 top_ok=True -> PASS
+  hip  3tier-ssd : kl_short=-2.741e-291 kl_long=0.000e+00 top_ok=True -> PASS
+  hip  serve-mtp : plain==mtp=True (DP kept=0 offered=21 ds_kept=0 ds_offered=21 lk_kept=0 lk_offered=0 rounds=0 pos=1:0/8,2:0/7,3:0/6) -> PASS
+test_iq_engine: PASS

@@ -2142,7 +2142,36 @@ void launch_tiled_dp4a_impl(bool down, const uint8_t * W, const uint8_t * const 
 }
 #endif
 
+#include "nc_kquant_prefill.cuh"
 }  // namespace
+
+bool iq_gpu_launch_dense_prefill(uint32_t type, const uint8_t * W, const float * x, int x_stride,
+                                 float * y, int y_stride, int n_out, int n_in, int T,
+                                 bool relu2, void * stream) {
+#if defined(MAYA_USE_HIP)
+    if (T < 32 || n_out <= 0 || n_in <= 0 || (n_in & 255) || x_stride < n_in || y_stride < n_out) { return false; }
+    const dim3 grid((unsigned) iq_grid_for(n_out, 64), (unsigned) iq_grid_for(T, 64));
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+#define KP_RUN(TYPE) \
+    case TYPE: \
+        if (relu2) { kquant_dense_prefill_kernel<TYPE, true><<<grid, 128, 0, st>>>(W, x, x_stride, y, y_stride, n_out, n_in, T); } \
+        else { kquant_dense_prefill_kernel<TYPE, false><<<grid, 128, 0, st>>>(W, x, x_stride, y, y_stride, n_out, n_in, T); } \
+        break
+    switch (type) {
+        KP_RUN(T_Q3_K);
+        KP_RUN(T_Q4_K);
+        KP_RUN(T_Q6_K);
+        default: return false;
+    }
+#undef KP_RUN
+    NC_IQ_CK(cudaGetLastError());
+    return true;
+#else
+    (void) type; (void) W; (void) x; (void) x_stride; (void) y; (void) y_stride;
+    (void) n_out; (void) n_in; (void) T; (void) relu2; (void) stream;
+    return false;
+#endif
+}
 
 bool iq_gpu_is_iq_or_k(uint32_t type) {
     switch (type) {
