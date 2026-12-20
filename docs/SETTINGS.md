@@ -666,7 +666,7 @@ with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completi
 ## Several requests at once
 
 This is a setting of **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash** ([DeepSeek's below](#deepseek-v41-flash-several-requests-at-once)),
-**MiniMax-M3.1-Flash** and **Inkling 2 Mini** (not of Hy4-Flash or Inkling 2 Small, which answer one request at a time). A saved conversation slot reuses earlier state; it does not decode requests at the same time.
+**MiniMax-M3.1-Flash**, **Inkling 2 Mini** and **Hy4-Flash** (not of Inkling 2 Small, which answers one request at a time). A saved conversation slot reuses earlier state; it does not decode requests at the same time.
 
 **Inkling 2 Mini:** `maya-ik2 --parallel N` (the setup and `./maya.sh --parallel 4` write it into the config) runs
 where every expert stays in VRAM on one GPU: the context is shared out between the N conversations (at least 4,096
@@ -682,11 +682,24 @@ split. The cache takes about 61 KB a position with INT8, so N conversations of a
 VRAM: the setup recommends the context at which they take a third of the GPUs' memory (4 conversations: 128K on three
 32 GB cards), and the engine shortens a context that does not fit beside the model, with a NOTE.
 
+**Hy4-Flash:** `maya-hy4 --parallel N` (the dashboard's Models page: Answers at once; the setup and
+`./maya.sh --parallel N` write it into the config) runs N conversations in one engine over the same decode loop.
+Each conversation keeps its own caches (N contexts of KV rows, indexer pools and state rings planned at the start,
+which leaves the routed experts less VRAM) and its own answer state; the scheduler decodes one step of each
+conversation in turn. N=1 is the original engine (the same output bytes). With N above 1: `--tp` is not used (auto
+takes the layer split; `--tp` above 1 is refused), `--gpu-fetch`, `--snap-every`, `--kv-spill` (`on`, or `auto` where
+the start would enable spill) and `HY4_KV_GROW` are refused (the Models page refuses to save them with N above 1),
+the prompt pipeline (`HY4_PP`) is off and a prompt keeps no session aside (`MAYA_HY4_SLOT_KEEP` is off, with a
+NOTE); the helper split with its host-backed helper (`HY4_SPLIT_HELPER=1`, `HY4_HS_HOST=1`, the static prompt
+stage; `HY4_HS_*`), the DFly2 drafter, the prompt's copy drafts (`--lookup`), KV streaming and the vision tower
+work per conversation.
+
 `--parallel N` (1-8, default 1). `./maya.sh --parallel 4` (Windows:
 `START-MAYA.bat --parallel 4`) keeps it in the config's `"args"` (the dashboard's Models page: Answers at once). Maya
 then answers up to N requests at the same time, and the ones after them wait their turn. The dashboard shows how many
 answers are being written, and `/v1/status` reports N as its concurrency.
-- **One GPU:** a token of each request goes through the model together. Every dense weight (the attention
+- **One GPU:** a token of each request goes through the model together (GLM, DeepSeek, MiniMax and Qwen4; Hy4-Flash
+  decodes each conversation a step in turn, its paragraph above). Every dense weight (the attention
   projections, the shared experts, the dense FFN layers and the output head) is read once for all of them, while the
   attention and the routed experts run per request. Each request gets exactly the tokens it would get alone (greedy,
   CPU lane off: checked with 2 and 4 at once). Real chat questions on a V100 32 GB that streams most of Maya-S's
@@ -2821,8 +2834,7 @@ together: the engine also says how much less free on every card at once its choi
 is kept for that set of cards (a start on one of them alone is measured on its own). Linux and AMD cards are counted
 as before.
 
-**Not available for Hy4-Flash yet** (the dashboard offers no switch for them): `--parallel` (one request at a time
-for now); Mac, and AMD on Windows.
+**Not available for Hy4-Flash yet**: Mac, and AMD on Windows.
 
 The rest of this section describes the engine itself, as contributed, and what it does with a GGUF set that carries
 the model's MTP block (Tencent's own Q4_K_M from [AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-GGUF),
@@ -3180,7 +3192,8 @@ that chunk falls back to the original path. The default static-off path is uncha
 
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
-Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model):
+Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)
+(with `--parallel N` above 1 it holds N, each its own, a step at a time; kept conversations are off there):
 a prompt that continues it reads only its new tokens, any other starts over - and at Hy4-Flash's prompt speed (~400
 tok/s on two RTX 5090s with most experts on the CPU lane) an agent's worker of 16K tokens is ~40 s read again, a 100K
 one ~4 min, on every switch between the parent and its workers. With `MAYA_HY4_SLOT_KEEP=1` the conversation in the
