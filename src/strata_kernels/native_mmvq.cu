@@ -272,20 +272,20 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
 
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
-template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 1)
+template<bool SmallK, int WARPSQ = WARPS, int VDRQ = VDR>
+__launch_bounds__(WARPSQ * WARP, 1)
 __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
-    constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
+    constexpr int ROWS = SmallK ? WARPSQ : 1;
+    constexpr int BLOCKS_PER_ITER = VDRQ * WARPSQ * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
-    for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+    for (int kbx = tid / (QI / VDRQ); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * (QK / Q8K);
-        const int kqs = VDR * (tid % (QI / VDR));
+        const int kqs = VDRQ * (tid % (QI / VDRQ));
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             // The source assumes allocator padding for partial row groups. This
@@ -296,7 +296,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPSQ - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -306,7 +306,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
 #pragma unroll
     for (int i = 0; i < ROWS; ++i) {
 #pragma unroll
-        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        for (int l = 0; l < WARPSQ - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
         tmp[i] = warp_sum(tmp[i]);
         if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
     }
@@ -624,20 +624,20 @@ __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
 
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
-template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 1)
+template<bool SmallK, int WARPSQ = WARPS, int VDRQ = VDR>
+__launch_bounds__(WARPSQ * WARP, 1)
 __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
-    constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
+    constexpr int ROWS = SmallK ? WARPSQ : 1;
+    constexpr int BLOCKS_PER_ITER = VDRQ * WARPSQ * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
-    for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+    for (int kbx = tid / (QI / VDRQ); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
         const int kby = kbx * (QK / Q8K);
-        const int kqs = VDR * (tid % (QI / VDR));
+        const int kqs = VDRQ * (tid % (QI / VDRQ));
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             // The source assumes allocator padding for partial row groups. This
@@ -648,7 +648,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPSQ - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -658,7 +658,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 #pragma unroll
     for (int i = 0; i < ROWS; ++i) {
 #pragma unroll
-        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        for (int l = 0; l < WARPSQ - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
         tmp[i] = warp_sum(tmp[i]);
         if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
     }
@@ -766,13 +766,13 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
 }
 
 // Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
-template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 1)
+template<bool SmallK, int WARPSQ = WARPS, int VDRQ = VDR>
+__launch_bounds__(WARPSQ * WARP, 1)
 __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
-    constexpr int ROWS = SmallK ? WARPS : 1;
-    constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
+    constexpr int ROWS = SmallK ? WARPSQ : 1;
+    constexpr int BLOCKS_PER_ITER = WARPSQ * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
     const int blocks_per_row = n_in / 256;
@@ -788,7 +788,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
             }
         }
     }
-    __shared__ float partial[WARPS - 1][ROWS][WARP];
+    __shared__ float partial[WARPSQ - 1][ROWS][WARP];
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][i][threadIdx.x] = tmp[i];
@@ -798,7 +798,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
 #pragma unroll
     for (int i = 0; i < ROWS; ++i) {
 #pragma unroll
-        for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+        for (int l = 0; l < WARPSQ - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
         tmp[i] = warp_sum(tmp[i]);
         if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
     }
@@ -4500,6 +4500,23 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     launch_check();
 }
 
+// STRATA_MMVQ_VOLTA_FAST=1 (opt-in, sm_70 only): the throughput variant of the single-column K-quant GEMV kernels -
+// 8 warps per row block and 4-wide per-thread chunks. Each row's own partials and its own reduction are unchanged in
+// structure, but the tree depth and the per-thread chunking differ from the exact-order kernels, so outputs are NOT
+// bitwise identical to native_mmvq's; enable it where throughput matters more than bit-for-bit parity with the oracle.
+bool volta_fast_mmvq_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_VOLTA_FAST");
+        if (v == nullptr || v[0] == '0') return false;
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        return major == 7 && minor == 0;
+    }();
+    return on;
+}
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, QK);
@@ -4523,7 +4540,11 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        if (volta_fast_mmvq_enabled()) {
+            native_q5_k_mmvq_kernel<false, 8, 4><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
+        } else {
+            native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        }
     }
     launch_check();
 }
@@ -4771,7 +4792,11 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        if (volta_fast_mmvq_enabled()) {
+            native_q4_k_mmvq_kernel<false, 8, 4><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
+        } else {
+            native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        }
     }
     launch_check();
 }
@@ -4816,7 +4841,11 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q6_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        if (volta_fast_mmvq_enabled()) {
+            native_q6_k_mmvq_kernel<false, 8, 4><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
+        } else {
+            native_q6_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        }
     }
     launch_check();
 }
