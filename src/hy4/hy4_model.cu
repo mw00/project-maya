@@ -1367,7 +1367,11 @@ struct Model::Impl {
             S.end = 0; S.ring_lo = 0; S.mtp_done = 0; S.mtp_apos = -1; S.mtp_atok = -1;
             S.tokens.clear(); S.snaps.clear(); S.snap_host.clear(); S.snap_bytes = 0; S.imgs.clear(); S.st = st0;
             S.snap_p0 = -1; S.snap_T = 0;
-            S.hot_rec = false; S.hot_pend.clear(); S.hot_pend_on.clear(); S.hot_pend_pos = 0; S.hot_pend_T = 0;
+            S.hot_rec = false; S.hot_pend_pos = 0; S.hot_pend_T = 0;
+            // (hot.pend / hot.pend_on are fixed-size buffers (hot_init: n_layer*W*n_used / n_layer): keep the size and
+            //  clear the values - clear() leaves hot_count()/hot_settle() indexing empty vectors)
+            std::fill(S.hot_pend.begin(), S.hot_pend.end(), 0);
+            std::fill(S.hot_pend_on.begin(), S.hot_pend_on.end(), char(0));
             for (SessionCache& c : S.caches) c.hi = 0;
         }
         cur_ = 0;
@@ -4820,6 +4824,32 @@ struct Model::Impl {
         // (PR2) set the conversation count BEFORE plan(): every cache/ring byte formula scales by
         // cache_copies() = n_seq_ (N=1 -> 1), so expert placement must reserve all N cache sets here.
         n_seq_ = std::max(1, o.parallel);
+        if (n_seq_ > 1) {   // (PR2) --parallel N: features that are single-conversation today are refused, not half-shared
+            if (o.tp > 1) {
+                err = "--parallel N: tensor parallel is not supported with multiple conversations (--tp 0)";
+                return false;
+            }
+            if (o.tp < 0) o.tp = 0;   // (--parallel: the layers split over the GPUs; tensor parallel is not tried)
+            if (o.snap_every > 0) {
+                err = "--parallel N: --snap-every (restore points) is not supported with multiple conversations";
+                return false;
+            }
+            if (o.kv_spill > 0) {
+                err = "--parallel N: --kv-spill is not supported with multiple conversations";
+                return false;
+            }
+            const char* fv = std::getenv("HY4_FETCH");
+            const bool f_off = o.gpu_fetch.empty() || o.gpu_fetch == "0" || o.gpu_fetch == "off";
+            if (!f_off || (fv && *fv && std::strcmp(fv, "0") != 0 && std::strcmp(fv, "off") != 0)) {
+                err = "--parallel N: --gpu-fetch / HY4_FETCH is not supported with multiple conversations";
+                return false;
+            }
+            const char* kg = std::getenv("HY4_KV_GROW");
+            if (kg && *kg && std::atoi(kg) != 0) {
+                err = "--parallel N: HY4_KV_GROW is not supported with multiple conversations";
+                return false;
+            }
+        }
         if (o.trial) {   // (a drafting trial's load: nothing written)
             o.room_report = false;
             o.profile_out.clear();
@@ -11591,6 +11621,7 @@ struct Model::Impl {
             return true;
         };
         if (std::atoi(env) == 0) return off("HY4_PP=" + std::string(env));
+        if (n_seq_ > 1) return off("--parallel N (one decode loop for every conversation)");
         if (tp > 1) return off("tensor parallel");
         if (Tc <= W) return off("no prompt chunks (--chunk at the token window)");
         int a = -1, b = -1;
@@ -13208,6 +13239,11 @@ bool Model::load(const Options& o, std::string& err) {
         return false;
     // (PR2) --parallel N: after all allocations, give each extra conversation its own cache/cursor set.
     // n_seq_ was set at load()'s start (before plan()); N=1 makes both calls no-ops (byte-for-byte unchanged).
+    // (PR2) N>1 currently excludes KV spill (its per-slot bookkeeping is not in SessionState).
+    if (m->n_seq_ > 1 && m->spill()) {
+        err = "--parallel N: --kv-spill is not supported with multiple conversations (spill state is shared)";
+        return false;
+    }
     if (!m->session_alloc(err)) return false;
     if (!m->session_finish(err)) return false;
     return true;
@@ -13232,6 +13268,7 @@ void Model::seq_bind(int s) {
     Impl& I = *m;
     if (I.n_seq_ <= 1 || s == I.cur_) return;
     if (s < 0 || s >= I.n_seq_) return;
+    I.mtp_settle();   // (PR2) a queued MTP pass writes shared scratch: settle it before the live state changes
     I.save_state(I.sessions_[(size_t) I.cur_]);
     I.apply_state(I.sessions_[(size_t) s]);
     I.cur_ = s;
@@ -13667,6 +13704,9 @@ void Model::answered(int64_t end) {
     if (m->hot.on && !m->hot.quiet) m->hot_settle(end < 0 ? m->o.max_ctx : end);
 }
 void Model::idle() {
+    // (PR2) N>1: hot_rebalance/grow_set are process-wide and keyed to the bound slot's cursor; a
+    // rebalance mid-conversation would move experts under other live slots. Skip it for N>1.
+    if (m->n_seq_ > 1) return;
     std::string err;
     if (m->hot.on && !m->hot.quiet && !m->hot_rebalance(m->hot.max_swaps, err))
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %s\n", err.c_str());
@@ -13679,7 +13719,7 @@ int Model::vocab() const { return m->g.n_vocab; }
 int Model::row_top(int r) const { return m->row_top(r); }
 int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::chunk() const { return m->Tc; }
-bool Model::pipelines(int n) const { return m->pp_would(n); }
+bool Model::pipelines(int n) const { return m->n_seq_ > 1 ? false : m->pp_would(n); }   // (PR2) HY4_PP is single-conversation
 int Model::tensor_parallel() const { return std::max(1, m->tp); }
 bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& c,
                   std::string& err, int base, float sure) {
