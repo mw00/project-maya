@@ -66,6 +66,12 @@ It first asks which model to set up:
   Use `<model>/maya-ds4/` for the engine. Keep the source in place when linked by symlink. Windows tries a hard link
   before copying (the tool prints the copy size); keep the output on the model's drive. Output and relative drafter
   paths cannot contain whitespace. The packer verifies the recorded source size/header hash; details are in the tool's docstring.
+- **Mistral 5 Flash** (`--model nemochonk-flash-exl3-3.0`, also `mistral-5-flash`) - Mia-AiLab's EXL3 quant at 3.0 bits
+  (166 GB, plus 13 GB for the drafter) on `build/maya-nemochonk`: Linux, two discrete GPUs of 24 GB or more and a helper
+  (refused on less unless `--force-fit`). Step 5 downloads and checks the files, then packs them on this machine
+  (`tools/nemochonk/pack_exl3.py`, time and ~30 GB of temporary disk) and builds the drafter (`nc_tf_mtp_pack`); the
+  config is `maya-nemochonk-flash-exl3-3.0.json` with the manifest's engine settings (`--env` wins); text only.
+  [MODELS.md](MODELS.md#mistral-5-flash-nemochonk-flash-422b-a24b-preview);
 - **MiniMax-M3.1-Flash** (`--model MiniMax-M3.1-Flash`) - [Mia-AiLab's EXL3 quant at 3.5 bits](https://huggingface.co/Mia-AiLab/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.5-bpw)
   (197 GB with MiniMax's DSpark drafter; every file pinned and checked, `tools/mm3/download.json`) on its own engine
   (`build/maya-mm3`): NVIDIA from V100 on, Linux and Windows, and AMD (as GLM's EXL3 quants); Maya's GGUF quants

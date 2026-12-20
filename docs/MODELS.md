@@ -12,6 +12,7 @@ special about it. Back to the [README](../README.md).
 - [Inkling-2-Mini](#inkling-2-mini)
 - [Inkling-2-Small](#inkling-2-small)
 - [Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)](#mistral-5-nano-nemochonk-nano-95b-a7b-preview)
+- [Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview)](#mistral-5-flash-nemochonk-flash-422b-a24b-preview)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## How the quants are named
@@ -428,6 +429,31 @@ hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP d
 - **Text and pictures:** `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (`3.34 GB`) runs on demand on CUDA, HIP, SYCL, or CPU with zero persistent VRAM held between pictures; one request at a time.
 - **Thinking length and budget:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens at the default level): leave `max_tokens` unset or at `8,192` or more, pick a lower thinking level, or set `thinking_budget` / `reasoning_budget` with `answer_reserve` (or Anthropic `thinking.budget_tokens`) to cap thinking and reserve tokens for the final answer.
 - **Refusal ablation (opt-in):** setup downloads the pinned single direction file (layer 25, scale `1.75`, shared across Maya-L, Maya-M, and Maya-S) and leaves it **off by default** (bit-identical to plain runs when off); switch it on from the **Models** page or per request with `"ablate"`.
+
+## Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview)
+
+Mistral 5 Flash (`NemoChonk-Flash-422B-A24B-Preview`: 422 B parameters, 24 B active per token, the Nano's architecture
+at a larger size) runs on the same engine, `maya-nemochonk`, from
+[Mia-AiLab's EXL3 quant at 3.0 bits](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw)
+with a drafter made of ggml-org's MTP sidecar and
+[TensorFold's calibrated EXL3 MTP experts](https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold).
+Text only, one request at a time.
+
+| Files | Size | Runs on |
+| --- | ---: | --- |
+| **Mistral 5 Flash · EXL3 3.0 bpw (Mia-AiLab) + EXL3 drafter (TensorFold)** (`--model nemochonk-flash-exl3-3.0`, also `mistral-5-flash`) | 165.7 GB (+ 9.4 GB drafter base, + 3.8 GB drafter experts) | Linux; two discrete GPUs of 24 GB or more (AMD HIP, or NVIDIA from V100 on) plus a helper for the experts that do not fit - tuned on two RX 7900 XTX with a Ryzen AI Max APU |
+
+- **Large:** about 166 GB of weights. The setup refuses PCs with fewer than two discrete GPUs of 24 GB or more
+  (`--force-fit` sets it up anyway).
+- **Converted on your machine:** after the download (every file pinned by revision, size and sha256 in
+  `tools/nemochonk/download-flash-exl3-3.0.json`) the setup packs it into Maya's split GGUF
+  (`tools/nemochonk/pack_exl3.py --dense exl3 --consume`: the EXL3 bytes are re-ordered, not re-quantised, and each part
+  is read back and compared with its source) and builds the drafter (`nc_tf_mtp_pack`). This takes time and about 30 GB
+  of temporary disk beside the download; each source shard is deleted once its parts are verified, and an interrupted
+  run continues. A setup again skips both when the pack and the drafter are unchanged (by size and time).
+- **Engine settings:** the manifest's `env` (tensor parallel over the two cards with the helper, native EXL3 dense
+  matrices, the NVMe keep set and prefetch, the drafter on the helper) is written into
+  `maya-nemochonk-flash-exl3-3.0.json`; your `--env` and your own later changes to those keys win.
 
 ## Community quants of GLM-5.3-Flash
 
