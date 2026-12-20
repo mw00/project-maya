@@ -22,6 +22,8 @@
 
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_decode.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_decode_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_decode.cu"
 #endif
@@ -223,6 +225,12 @@ struct tally {
             if (g == w) {
                 continue;
             }
+#if defined(Q4_TEST_METAL)
+            // a subnormal value is the zero of its sign on Metal (q4t::same_bits; GPU_DESIGN.md 5.7)
+            if ((w & 0x7f800000u) == 0u && g == (w & 0x80000000u)) {
+                continue;
+            }
+#endif
             if (nan_bits(g) && nan_bits(w)) {
                 ++payload;
                 continue;
@@ -408,6 +416,17 @@ Q4T_CASE(goldens) {
             by_type[type].add(got.data(), want.data(), n, std::string(tname(type)) + " seg " + std::to_string(seg));
             for (size_t k = 0; k < n_hash; ++k) {
                 const size_t m = std::min<size_t>(chunk, (size_t) n - k * chunk);
+#if defined(Q4_TEST_METAL)
+                // a chunk with a subnormal value hashes ggml's subnormal, which Metal flushes to zero (the values
+                // themselves are compared above, a subnormal as the zero of its sign): such a chunk is not hashed
+                bool sub = false;
+                for (size_t i = 0; i < m; ++i) {
+                    sub = sub || std::fpclassify(want[k * chunk + i]) == FP_SUBNORMAL;
+                }
+                if (sub) {
+                    continue;
+                }
+#endif
                 hashes_ok[type] += golden_hash(got.data() + k * chunk, m) == rd64(hs + 8 * k) ? 1 : 0;
                 hashes_n[type] += 1;
             }

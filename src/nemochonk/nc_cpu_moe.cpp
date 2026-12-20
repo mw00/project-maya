@@ -1035,7 +1035,7 @@ MxCpuOps pick_mx_ops_mode(bool batched) {
     // so CPUs that throttle AVX-512 or have faster AVX-VNNI pick their empirically fastest tier (~1-2 ms).
     // Small-T decode (n=1,4) and batched prefill (n=8) are benchmarked independently (all tiers are bit-exact).
     constexpr int K = 768;
-    constexpr int R = 64;
+    constexpr int R = 256;
     const size_t rb = (size_t) (K / kBlk) * (size_t) kBlkBytes;
     std::vector<uint8_t> w((size_t) R * rb);
     for (size_t i = 0; i < w.size(); ++i) { w[i] = (uint8_t) ((i * 37u + 13u) & 0xffu); }
@@ -1053,8 +1053,8 @@ MxCpuOps pick_mx_ops_mode(bool batched) {
     // Warm up
     for (const auto & op : cands) { op.rows(w.data(), rb, K, 0, R, ap, batched ? 8 : 4, yp, false); }
     std::vector<double> best_us(cands.size(), 1e18);
-    constexpr int kRounds = 4;
-    const int kReps = batched ? 4 : 6;
+    constexpr int kRounds = 5;
+    const int kReps = batched ? 6 : 8;
     for (int r = 0; r < kRounds; ++r) {
         for (size_t c = 0; c < cands.size(); ++c) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -1073,8 +1073,8 @@ MxCpuOps pick_mx_ops_mode(bool batched) {
     }
     size_t best_idx = 0;
     for (size_t c = 1; c < cands.size(); ++c) {
-        // Prefer wider/newer tier on near-ties (< 2%)
-        if (best_us[c] < best_us[best_idx] * 0.98) { best_idx = c; }
+        // Prefer wider/newer tier on near-ties (<= 3% slower) so startup jitter never downgrades AVX-512 VNNI.
+        if (best_us[c] <= best_us[best_idx] * 1.03) { best_idx = c; }
     }
     if (!batched) {
         g_tier_report.clear();
@@ -1183,7 +1183,13 @@ void mxfp4_moe_cpu_batch_impl(const MxCpuOps & ops,
     const int l_h  = L / nh;
     const int nt_p = std::max(1, pools[0]->size());
 
-    if (nh == 1 && n_uniq <= 64) {
+    // MAYA_NC_CPU_FLOW=0: take the two-pass up/down path below instead of the single-barrier flow pipeline.
+    // Same bands and kernels either way; only how the lane's threads are scheduled changes.
+    static const bool flow_on = [] {
+        const char * e = std::getenv("MAYA_NC_CPU_FLOW");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    if (nh == 1 && n_uniq <= 64 && flow_on) {
         // Single-socket flow pipeline (ds4 lesson): 1 thread-pool barrier per layer instead of 2.
         // As soon as all up bands of an expert finish, its down bands immediately enter ready_bits
         // while hq[p] is still hot in L1/L2 cache.

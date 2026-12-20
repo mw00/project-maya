@@ -6098,7 +6098,54 @@ void combine(const float* ed, const float* cpu, const float* sh, const Combine& 
     pdl_launch(combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, out);
 }
 
+namespace {
+// Intel GPUs, a layer split across several cards: the hand-offs and their flags go through the host.  A SYCL kernel
+// on one card polling a flag another card's kernel writes is not reliable on these drivers (measured on two Arc Pro
+// B70s: the same two-member all-reduce hung, segfaulted or passed from run to run at one size), so the producer waits
+// for its copies on the host and writes the flag there; the consumer waits on the host and then copies in.
+bool host_xfer() {
+#if defined(MAYA_USE_SYCL)
+    static const bool on = maya::sycl_compat::multi_device();
+    return on;
+#else
+    return false;
+#endif
+}
+// a bounded wait: a hand-off that never arrives fails the process instead of stopping a worker thread for good (the
+// engine's watchdog reports and restarts a stalled request, but only while its threads make progress)
+void host_wait(const unsigned* flag, unsigned seq) {
+    static const int secs = [] {
+        const char* e = std::getenv("DS4_XFER_TIMEOUT_S");
+        const int v = e != nullptr ? std::atoi(e) : 600;
+        return v > 0 ? v : 600;
+    }();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(secs);
+    while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            std::fprintf(stderr, "ds4: host hand-off timed out after %d s: flag %u, waiting for %u (DS4_XFER_TIMEOUT_S)\n",
+                         secs, *(volatile const unsigned*) flag, seq);
+            std::fflush(stderr);
+            std::abort();
+        }
+        std::this_thread::yield();
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+}
+}  // namespace
+
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    if (host_xfer()) {
+        for (int i = 0; i < x.n; ++i)
+            if (x.bytes[i] != 0)
+                (void) cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyDeviceToHost, s);
+        (void) cudaStreamSynchronize(s);
+        if (flag != nullptr) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            *(volatile unsigned*) flag = seq;
+        }
+        (void) cnt;
+        return;
+    }
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence and its arrival count)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
@@ -6122,16 +6169,33 @@ void win_submit(cudaStream_t s) {
 #endif
 }
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
+    if (host_xfer()) {
+        host_wait(flag, seq);
+        for (int i = 0; i < x.n; ++i)
+            if (x.bytes[i] != 0)
+                (void) cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyHostToDevice, s);
+        return;
+    }
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
 }
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
+    if (host_xfer()) {
+        for (int i = 0; i < n; ++i) host_wait(flags + (size_t) i * stride, seq);
+        return;
+    }
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flags' sequences)
     if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
 }
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
+    if (host_xfer()) {
+        (void) cudaStreamSynchronize(s);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        *(volatile unsigned*) flag = v;
+        return;
+    }
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flag's value)
     pdl_launch(set_flag_kernel, 1, 1, 0, s, flag, v);
     win_submit(s);   // (the writer on another GPU waits for this acknowledgement before its next put - #384)

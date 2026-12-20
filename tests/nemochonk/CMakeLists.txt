@@ -23,6 +23,14 @@ if(TARGET nc_test_ablate)
   add_test(NAME nc_test_ablate COMMAND $<TARGET_FILE:nc_test_ablate>)
 endif()
 
+if(TARGET nc_test_draft_policy)
+  add_test(NAME nc_test_draft_policy COMMAND $<TARGET_FILE:nc_test_draft_policy>)
+endif()
+
+if(TARGET nc_test_unmap_nossd)
+  add_test(NAME nc_test_unmap_nossd COMMAND $<TARGET_FILE:nc_test_unmap_nossd>)
+endif()
+
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME nc_test_engine
@@ -32,6 +40,12 @@ if(Python3_Interpreter_FOUND)
   if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_ablate_engine.py")
     add_test(NAME nc_test_ablate_engine
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_ablate_engine.py"
+                     --engine "$<TARGET_FILE:maya-nemochonk>"
+             WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/test_slot_keep.py")
+    add_test(NAME nc_test_slot_keep
+             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_slot_keep.py"
                      --engine "$<TARGET_FILE:maya-nemochonk>"
              WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
   endif()

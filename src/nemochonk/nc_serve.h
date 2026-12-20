@@ -27,8 +27,9 @@
 //   INFO cvec), ablate=0|1 (the refusal direction; absent = INFO ablate_default, and ignored without INFO ablate),
 //   and stop_ids=<id,...>, an
 //   engine extension that adds end ids for one request (the server sends none), cold=0|1 (reuse off for this
-//   request: every prompt read from 0; MAYA_NC_NO_REUSE does it for every request) and marks=<p>,... tail=<p>
-//   shared=<p> (restore positions, 7.4). Any other key is ignored. A key above
+//   request: every prompt read from 0; MAYA_NC_NO_REUSE does it for every request), slot=<n> (with --parallel: only
+//   conversation n, 0-based, may take this request; busy: ERR; absent: the one its prompt goes on from furthest) and
+//   marks=<p>,... tail=<p> shared=<p> (restore positions, 7.4). Any other key is ignored. A key above
 //   whose value does not parse refuses the request (4.9), as do a real number that is not finite once it is a float
 //   (nan, inf, 1e39), penalty_repeat <= 0, a seed that is not all digits, an id outside the vocabulary, no ids,
 //   len(ids) + max_new + 8 > context, and GENI on a start without --mmproj (3.3, pictures are off). Ranges follow
@@ -136,6 +137,7 @@ struct serve_options {
     // Drafting (8; nc_draft.h): the sources this start chose (INFO mtp=, lookup=; `spec` above names them) and the
     // settings a request starts from. A request's keys change the settings and can turn a source off, never on.
     draft_params         draft;
+    bool                 repeatable     = false;  // --repeatable / MAYA_NC_REPEATABLE=1: freeze draft_policy cost curve
 
     // --- pictures (3.3, GENI) -------------------------------------------------------------------------------------
     // The vision projector this start loaded (nullptr: text only, INFO vision=none). The tower runs in this process,

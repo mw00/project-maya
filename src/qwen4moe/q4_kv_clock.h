@@ -32,6 +32,7 @@ struct layout {
     int pools, capacity, groups, channels_count;
     uint64_t k_bytes, frame_bytes, channel_bytes, payload, bytes;
 
+#if !defined(__METAL_VERSION__)
     static layout make(int ctx, int resident_cells, int nkv, int hd, int k_bits, int v_bits,
                        bool k_q4, bool v_q4) {
         if (ctx <= 0 || resident_cells <= 0 || nkv <= 0 || nkv > 1024 || hd != 256) return {};
@@ -59,8 +60,10 @@ struct layout {
                   & ~uint64_t(255);
         return l;
     }
+#endif
 };
 
+#if !defined(__METAL_VERSION__)
 // Serialize reset/invalidation, planning, gather, publication, and attention
 // on one stream. The planner is single-threaded. Reset after slot reuse, copy,
 // restore or rewind, before the next begin(). Invalidate any rewritten group
@@ -177,6 +180,8 @@ public:
     // factors) must finish before any consumer can observe the new directory.
     Q4_CLOCK_HD void publish(int f) { frames[f].ready = true; }
 };
+
+#endif
 
 } // namespace q4::kv_clock
 

@@ -495,7 +495,9 @@ members' bands against the device's kernels bit for bit.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_LANE_PARITY` | off | `1`: as above (with `DS4_IQ_Q8K` on, the default) |
+| `MAYA_DS4_LANE_PARITY` | off | `1`: as above (with `DS4_IQ_Q8K` on, the default); also turns on `MAYA_DS4_LAST_WINDOW` unless set to `0` |
+| `MAYA_DS4_LAST_WINDOW` | off | `1` (or `DS4_LAST_WINDOW=1`): evaluates a cold prompt's last token in its own 1-token decode window after checkpoint 1, matching prefix-reused runs bit for bit (`reasoning_content` included) instead of mixing chunked FP16 prefill with 1-token decode; auto-on under `--repeatable` or `MAYA_DS4_LANE_PARITY=1` (`0` forces off) |
+| `--repeatable` (CLI flag) | off | deterministic solo and concurrent parity across all GPUs and quant types: turns on `MAYA_DS4_LAST_WINDOW`, pins expert placement (`--no-expert-cache`, no PCIe lane split), and keeps `expert-profile.bin` read-only |
 | `MAYA_DS4_LANE_PARITY_SCALAR` | off | `1` (tests): the CPU lane's parity rows in their scalar form - the same bits, slower |
 | `DS4_LANE_PARITY_DEBUG` | off | set (debugging): the log names the first two layers that do not take the parity path, and why |
 | `DS4_DUMP_ACC` | off | `<file>` (debugging): every layer's output written to the file, a record a pass `[layer, T, dim]` then T x dim floats - to see where two placements' hidden states part. Large; never for normal use |
@@ -1895,6 +1897,7 @@ against the host's sums on two GPUs and times them.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_AR2` | `1` on NVIDIA, `0` on AMD | a group of two's prompt-chunk all-reduces: `1` pipelined in one launch, the same sums; `2` FP16 on the wire (half the bytes, the sums FP16's); `0`: as before v1.1.55 |
+| `DS4_XFER_TIMEOUT_S` | 600 | Intel GPUs with `MAYA_SYCL_MULTI_DEVICE` (a layer split across cards): the hand-offs between cards wait on the host - the producer for its device-to-host copies, the consumer for the flag - and a flag that arrives no sooner than this many seconds writes one line and ends the process (a worker thread that never returns would leave the watchdog nothing to restart). The first use of a kernel compiles it, which can take minutes on these drivers, so the default is 600 |
 | `DS4_AR_F16` | on (FP16 on the wire) | a group of three members or more: `0` sums the members' partials exactly, in FP32 and in member order, in the decode (`ar_rs_kernel`) and in a prompt chunk's all-reduce (`allreduce_dma`: the same pieces' schedule with the FP32 rows, twice the bytes over PCIe - on 4x CMP 170HX at PCIe Gen2, `--tp 4`, a 32K prompt reads at 1,276 tok/s against 1,618 with FP16); unset or `1`: FP16 partials and sums (half the bytes; each partial rounded and clamped to FP16's range). Before this, `0` reached the decode only. The host-summed path (`MAYA_DS4_AR_HOST`, five members or more) stays FP16 |
 | `DS4_AR_ZC_BLOCKS` | 1024 | the grid of a prompt chunk's zero-copy all-reduce kernels at most (three members or more: the sums and the gather read over PCIe from host memory). Their threads mostly wait on those loads, so a full grid holds every SM and the compute it should overlap (the next attention slab's) waits; a few blocks keep the link as busy. The same bits at any value. 4x CMP 170HX, PCIe Gen2 x16, `--tp 4`, `DS4_AR_F16=0`, 32K prompt: 1,273 tok/s at 1024; 1,382-1,402 at 4; 1,340 at 2; 1,175 at 1. A faster link wants more |
 | `MAYA_DS4_MOE_LATE_PART` | off (0) | `1`: a tensor-parallel group's decode MoE sums the members' partials first and adds the host's answer (the CPU lane's / helper's experts) after that all-reduce, on every member, in F32 - instead of the lead waiting for the answer before it joins the all-reduce. The answer is no longer rounded with the lead's partial, so the answers can change (not with the per-pick lane answers or `MAYA_MIXED_HELPER`) |
@@ -3250,7 +3253,7 @@ Engine flags: `--max-context N` (262144), `--cache-gb N` (60: the expert cache's
 | `IK2_SPLIT_EARLY` | Windows with two NVIDIA GPUs: when the experts to pin would pass what Windows lets the engine pin, or the free RAM | Inkling 2 with `--gpus 2`: the second GPU takes its experts before the rest is pinned in RAM, so the experts it holds take no RAM (#1381). `1`: always (tests); `0`: never (pinned first, as before) |
 | `IK2_ARC_TUNE` | on (Intel Arc A-series cards on native Linux only) | an A-series card on native Linux gets its own kernel settings (fewer rows a sub-group in the experts' kernels, the large register file, a smaller staging for a larger VRAM tier; the same sums) and, with the `i915` driver, the driver's faster kernel submission; any of them set by hand is kept (#1481). `0`: not the kernel settings; `1` (tests): them on any Intel GPU and system. B-series cards, Windows and WSL2: none of it |
 | `MAYA_SYCL_MAX_ALLOC_MB` | not set | tests: the Intel build behaves as if the driver gave at most this many MiB in one device allocation (an A-series card on native Linux gives 4 GiB), so the engine's split of large allocations into pieces runs on any card |
-| `MAYA_SYCL_MULTI_DEVICE` | not set (one card) | maya-nemochonk's Intel build: the Arc cards named by `--gpus` as separate devices (a queue and its memory each, peer copies where the driver offers them); the setup writes `1` into a config that runs on two or more cards. Other Intel engines stay on one card |
+| `MAYA_SYCL_MULTI_DEVICE` | not set (one card) | Maya's Intel engine layer: the Arc cards named by the config as separate devices (a queue and its memory each, peer copies where the driver offers them); the setup writes `1` into a config that runs on two or more cards (Qwen4-35B-A3B, NemoChonk, GLM-5.3-Flash · Maya-XS). Other Intel engines stay on one card |
 | `IK2_LANE_WAIT` | on (lane parity, NVIDIA) | a token's end waited for in short pauses between looks at the stream, so the lane's thread on the same core's second logical CPU keeps its speed; `0`: the driver's own wait. The same answers |
 | `IK2_AHEAD` | `0` (off); `4` on Intel GPUs where `IK2_HFETCH` is on (on Windows by default) | tests: on the offload path, mode A, the next layer visit's `n` likely picks (its router on this visit's input) copied into staging ahead, on GPU 0 and on each card of the split that fetches - the same answers (the same bytes and kernels, only when a copy happens). Off by default on NVIDIA and AMD cards: the guesses miss too often for the extra copies to pay. On Intel GPUs with `IK2_HFETCH` on, the look-ahead's copies follow the visit's own (`0`: off there too) |
 | `IK2_HFETCH` | on by default on Intel GPUs on Windows (the offload path, one GPU, mode A); off on Intel GPUs on Linux; not a setting on NVIDIA and AMD cards | `0`: off (the copy kernel, as before). `1`: on, on Linux too. Intel GPUs: a token's experts that are fetched from RAM are copied by the host while the experts the card already holds run, the fetched ones right after - the same answers. Measured on an Arc B580 on Windows; on Linux through WSL2 it was not a gain in our test, so it is off there unless set |
@@ -3394,3 +3397,42 @@ Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe
 | `MAYA_Q4_GPU_PEER` | unset (probe each GPU pair) | Multi-GPU CUDA / HIP: after enabling peer access between GPUs, `maya-qwen4moe` probes each pair with a 1 MiB round-trip copy and disables peer access in both directions when a PCIe fabric silently reads back zeros (ACS/IOMMU), staging copies through the host instead. `0` or `off` forces host-staged copies for every pair (same answers; useful for troubleshooting or A/B checks). Single-GPU runs ignore it |
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
+
+## NemoChonk Nano: the CPU lane's flow pipeline
+
+On one socket, the CPU lane runs a layer's RAM experts as one "flow": a single barrier, with every thread taking the
+next up or down band as soon as it is ready. `MAYA_NC_CPU_FLOW=0` runs the same bands as two passes (all up bands,
+then all down bands) instead. The default (`1`) is today's behaviour.
+
+Each output row is still computed once, by the same kernel, so answers agree with the default within the engine's
+usual run-to-run differences. Try `0` if your CPU lane decodes slowly: on a 14-core Cascade Lake-X (i9-10940X, two RTX 30-series GPUs, about
+11,600 of the 14,300 routed experts in RAM) it raised Maya-L decode with drafting off from 28.8 to 49.2 tok/s, and
+Maya-M from 47.3 to 50.4 tok/s. Prefill is unchanged: prompts route to more than 64 distinct experts per layer, and
+those already take the two-pass path.
+
+## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
+
+When serving with `--parallel 1` (or switching conversations on a slot), setting `MAYA_NC_SLOT_KEEP=1` parks the
+switched-out conversation's full state (sparse-attention KV cache in its active F16/Q8/F32 format, indexer KV,
+GDP recurrent/conv state, optional MTP state, and restore points) in host RAM so resuming it later reads only the new
+turn's tokens instead of re-prefilling from token 0. On clean shutdown (`QUIT`), parked and live conversations are
+written with CRC-32 checksums to a `.ncslots` file on disk and reloaded on the next start when the model, engine
+version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, and SYCL), including `--kv auto`,
+`--kv-streaming on`, and multi-GPU TP/pipeline layouts.
+
+- `MAYA_NC_SLOT_KEEP` (default `0`): `1` enables RAM parking on conversation switches and `.ncslots` disk persistence across restarts.
+- `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
+- `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
+- `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).
+- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup.
+- `MAYA_NC_SLOT_FILE_MIB` (default `16384`): maximum size in MiB of the `.ncslots` file.
+
+The legacy `MAYA_Q4_SLOT_KEEP`, `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, and
+`MAYA_Q4_SLOT_FILE_MIB` names continue to work as fallbacks whenever the corresponding `MAYA_NC_SLOT_*` variable is
+unset.
+
+## NemoChonk Nano: repeatable mode (`--repeatable` / `MAYA_NC_REPEATABLE`)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |

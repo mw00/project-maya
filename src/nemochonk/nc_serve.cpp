@@ -269,6 +269,7 @@ struct gen_req {
     bool                 has_ablate = false; // the request carried ablate=0|1
     convo_marks          marks;              // marks= tail= shared= (7.4)
     bool                 cold = false;       // cold=1: reuse off for this request (every prompt read from 0)
+    int32_t              slot = -1;          // slot=<n>: only conversation n (0-based) may take this request; -1: any
     std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
     draft_params         draft;              // the start's drafting with this request's keys over it
 
@@ -295,6 +296,7 @@ struct gen_req {
         has_ablate = false;
         marks      = convo_marks();
         cold       = false;
+        slot       = -1;
         starts.clear();
     }
 };
@@ -552,6 +554,11 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return bad("0 or 1 is needed (1: every prompt read from 0)");
             }
             r.cold = v == 1;
+        } else if (k == "slot") {  // the one conversation that may take this request (--parallel), 0-based
+            if (!whole() || v < 0) {
+                return bad("a conversation number (0 up) is needed");
+            }
+            r.slot = i32();
         } else {
             // the drafting's keys (nc_draft.h); any other key is a later one or another engine's (3.2): ignored
             std::string e2;
@@ -946,7 +953,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     const bool        mtp_on       = !par_no_draft && opt.mtp;
     const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
-                         "logit_bias=1 starts=1 think_soft=1",
+                         "logit_bias=1 starts=1 think_soft=1 slot=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
                          (unsigned long long) bi.experts_ram, opt.vision_proj ? "nemochonk" : "none",
                          spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
@@ -1403,6 +1410,7 @@ struct serve_session::impl {
             l.flush();
         }) {
         const backend_info & bi = be.info();
+        dpol.set_repeatable(opt.repeatable);
         n_vocab                 = bi.n_vocab;
         n_ctx                   = context_of(be, opt);
         if (n_vocab == 0) {
@@ -2160,12 +2168,16 @@ struct serve_session::impl {
 
     // The conversation to take a request: a free one whose state its prompt goes on from furthest, else the least
     // recently used (the same choice brings a conversation back to the state it left).
-    mslot * slot_for(const std::vector<int32_t> & ids) {
+    // pin >= 0 (the request's slot=<n>): only that conversation, when it is free. A caller that keeps its own
+    // conversations on one number each (a chat on 0, background work on 1) is never taken for another's by the prefix
+    // choice: a short shared prefix (the system prompt's start) would otherwise send an unrelated prompt to the
+    // conversation whose state it overwrites.
+    mslot * slot_for(const std::vector<int32_t> & ids, int32_t pin = -1) {
         mslot * best     = nullptr;
         size_t  best_pre = 0;
-        for (auto & sp : slots) {
-            mslot & s = *sp;
-            if (s.rid >= 0) {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            mslot & s = *slots[i];
+            if (s.rid >= 0 || (pin >= 0 && (size_t) pin != i)) {
                 continue;
             }
             const std::vector<int32_t> & live = s.cv->live();
@@ -2570,9 +2582,15 @@ struct serve_session::impl {
             emit(strf("ERR %lld %s\n", (long long) rid, msg.c_str()));
             return;
         }
-        mslot * sp = slot_for(tmp.ids);
+        if (tmp.slot >= n_par) {
+            refuse_rid(rid, strf("slot=%d: this engine has %d conversations (0..%d)", (int) tmp.slot, n_par, n_par - 1),
+                       tmp.n_ids);
+            return;
+        }
+        mslot * sp = slot_for(tmp.ids, tmp.slot);
         if (sp == nullptr) {
-            refuse_rid(rid, strf("all %d conversation states are busy", n_par), tmp.n_ids);
+            refuse_rid(rid, tmp.slot >= 0 ? strf("conversation state %d is busy", (int) tmp.slot)
+                                          : strf("all %d conversation states are busy", n_par), tmp.n_ids);
             return;
         }
         mslot & s = *sp;

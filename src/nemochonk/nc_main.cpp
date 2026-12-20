@@ -96,7 +96,7 @@ const char * const USAGE =
     "  -n, --n-predict N        tokens to write (default 16)\n"
     "  --dump-logits F          write the logits rows (u32 n_vocab, u32 0, then float32 rows)\n"
     "  --temperature T, --top-p P, --top-k N, --min-p P, --seed N, --greedy, --print-text, --no-stop\n"
-    "  --repeatable             accepted (CPU is deterministic)\n"
+    "  --repeatable             deterministic mode across starts (fixed draft policy + prefill seeds; or MAYA_NC_REPEATABLE=1)\n"
     "  --info                   print what the model loader sees and exit\n"
     "  --backends               the compute backends this build carries, then exit\n"
     "  --version, --help        the version and Attribution Notice, or this text, then exit\n"
@@ -145,7 +145,7 @@ struct args {
     std::string dump_logits;
     std::string temperature_s;
     float       temperature = 0.0f;
-    bool        greedy = false, print_text = false, no_stop = false;
+    bool        greedy = false, print_text = false, no_stop = false, repeatable = false;
     nc::sampling_params sp;
     uint64_t    seed = 0;
     bool        seed_given = false;
@@ -376,7 +376,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--greedy") { a.greedy = true; }
         else if (f == "--print-text") { a.print_text = true; }
         else if (f == "--no-stop") { a.no_stop = true; }
-        else if (f == "--repeatable") { /* accepted */ }
+        else if (f == "--repeatable") { a.repeatable = true; }
         else if (f == "--ablate") {
             if (!value(a.ablate_file) || a.ablate_file.empty()) { return "--ablate needs a file"; }
         } else if (f == "--ablate-default") {
@@ -427,6 +427,19 @@ int64_t env_i64(const char * name, int64_t lo, int64_t hi, int64_t def) {
     say(std::string("maya-nemochonk: WARNING - ") + name + "=" + e + " is not a number in range: using " +
         std::to_string(def));
     return def;
+}
+
+int64_t env_i64_alias(const char * primary, const char * fallback, int64_t lo, int64_t hi, int64_t def) {
+    const char * e = std::getenv(primary);
+    if (e && *e) { return env_i64(primary, lo, hi, def); }
+    return env_i64(fallback, lo, hi, def);
+}
+
+const char * env_str_alias(const char * primary, const char * fallback) {
+    const char * e = std::getenv(primary);
+    if (e && *e) { return e; }
+    e = std::getenv(fallback);
+    return (e && *e) ? e : nullptr;
 }
 
 int32_t greedy_pick(const float * logits, uint32_t n_vocab) {
@@ -735,6 +748,11 @@ int run(int argc, char ** argv) {
                              (a.drafting == "lookup" || a.drafting == "mtp+lookup" || a.drafting == "on" ||
                               a.drafting == "auto");
 
+    const bool repeatable = a.repeatable || (env_i64("MAYA_NC_REPEATABLE", 0, 1, 0) != 0);
+    if (repeatable) {
+        say("maya-nemochonk: repeatable mode enabled (--repeatable / MAYA_NC_REPEATABLE=1)");
+    }
+
     std::unique_ptr<nc::backend> be;
     try {
         if (a.backend == "cpu") {
@@ -780,6 +798,7 @@ int run(int argc, char ** argv) {
             c.discrete_only = a.discrete_only;
             c.gpu_arch = a.gpu_arch;
             c.n_threads = a.cpu_threads;
+            c.repeatable = repeatable;
             be = nc::make_cuda_backend(*m, c);
 #endif
         }
@@ -835,6 +854,10 @@ int run(int argc, char ** argv) {
             vision_off = e.what();
             say("maya-nemochonk: WARNING - --mmproj could not be loaded (pictures off): " + vision_off);
         }
+    }
+
+    if (!be->needs_file_mappings()) {
+        m->release_file_mappings();
     }
 
     bool ablate_loaded = false;
@@ -1056,14 +1079,14 @@ int run(int argc, char ** argv) {
     const int64_t  every = env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
     const int64_t  written = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
     const bool     no_reuse = env_i64("MAYA_Q4_NO_REUSE", 0, 1, 0) == 1;
-    const bool     keep_on = env_i64("MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
-    const int      keep_cap = (int) env_i64("MAYA_Q4_SLOT_CAP", 0, 64, 4);
-    const int64_t  keep_min = env_i64("MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
-    const int64_t  keep_mib = env_i64("MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
-    const int64_t  file_mib = env_i64("MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
+    const bool     keep_on = env_i64_alias("MAYA_NC_SLOT_KEEP", "MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
+    const int      keep_cap = (int) env_i64_alias("MAYA_NC_SLOT_CAP", "MAYA_Q4_SLOT_CAP", 0, 64, 4);
+    const int64_t  keep_min = env_i64_alias("MAYA_NC_SLOT_MIN", "MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
+    const int64_t  keep_mib = env_i64_alias("MAYA_NC_SLOT_MIB", "MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
+    const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
-    const char *   file_env = std::getenv("MAYA_Q4_SLOT_FILE");
-    const std::string keep_file = file_env && *file_env ? std::string(file_env) : a.model + ".ncslots";
+    const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
+    const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
 
     nc::serve_options so;
     so.arch = hp.arch;
@@ -1074,6 +1097,7 @@ int run(int argc, char ** argv) {
     so.draft.min_p = a.spec_min_p;
     so.draft.min_p_explicit = a.spec_min_p_given;
     so.draft.adaptive = (env_i64("MAYA_NC_DRAFT_POLICY", 0, 1, 1) != 0);
+    so.repeatable = repeatable;
     const int64_t env_spec_max = env_i64("MAYA_NC_SPEC_MAX", 1, nc::SPEC_MAX, 0);
     if (env_spec_max > 0) {
         so.draft.window = (int32_t) env_spec_max;
@@ -1123,6 +1147,12 @@ int run(int argc, char ** argv) {
              "context %lld, kv %s (%s) %.2f GiB at the full context",
              snaps, (long long) mib_val, (long long) every, (long long) ctx, a.kv.c_str(), bi.kv_type.c_str(),
              (double) bm.kv_per_input * (double) ctx / (1u << 30)));
+    if (keep_on) {
+        say(strf("maya-nemochonk: env MAYA_NC_SLOT_KEEP=1 MAYA_NC_SLOT_CAP=%d MAYA_NC_SLOT_MIN=%lld "
+                 "MAYA_NC_SLOT_MIB=%lld MAYA_NC_SLOT_FILE=%s MAYA_NC_SLOT_FILE_MIB=%lld (state_io=%d)",
+                 keep_cap, (long long) keep_min, (long long) keep_mib, keep_file.c_str(),
+                 (long long) file_mib, be->state_io() ? 1 : 0));
+    }
     try {
         nc::serve_session s(*be, so, std::cin, std::cout, std::cerr);
         const int rc = s.run();

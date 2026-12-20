@@ -12,7 +12,7 @@
 //   q4fb_moe_x     the prefill's gathered FFN input: y[slot][:] = a[slot / k0][:]
 //   q4fb_moe_comb  y[t][:] = sum_j a[t * k0 + j][:] * wts[t][j] + b[t][:]
 #pragma once
-#include "../q4_dev_forward.h"
+#include "q4a_fb.h"
 #include "../q4_exact.h"
 #include "q4_gpu.h"
 

@@ -48,7 +48,11 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card, under
   answer (10-15 minutes on a B580; the setup says so); later starts take seconds.
 - **Speed:** with 64 GB of RAM most experts come from the SSD while the model answers, so the SSD sets the speed; with more
   RAM fewer experts are read from the SSD.
-- **Not yet:** more than one Intel GPU for DeepSeek, and EXL3 quants (their kernels pass their tests on the B580; a
+- **Several Arc cards:** the setup picks every usable card and the engine splits the layers across them (`--tp 1`); the
+  hand-offs between cards are synchronized on the host, where a kernel polling another card's flag is not reliable on
+  Intel's driver. Tensor parallel across Intel cards is not available. Measured on two Arc PRO B70 32 GB cards on Linux;
+  Windows multi-Arc is untested.
+- **Not yet:** tensor parallel across Intel cards, and EXL3 quants (their kernels pass their tests on the B580; a
   whole EXL3 model has not been run on Intel yet).
 
 ## Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend (external)

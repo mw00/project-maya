@@ -10,7 +10,9 @@
 
 #pragma once
 
+#if !defined(__METAL_VERSION__)
 #include "q4_kvarn.h"
+#endif
 #include "q4_kv_clock.h"
 #include "q4_dev_step.h"  // q4_step
 
@@ -185,6 +187,7 @@ Q4A_HD uint8_t * q4a_v_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
 #endif
 }
 
+#if !defined(__METAL_VERSION__)
 // Tile layouts are group-major. c and q are absolute cell ranks even for sparse attention.
 Q4A_HD uint8_t * q4a_kv_tile(const q4a_kv & kv, int32_t s, int32_t c, int32_t h, int32_t slice, bool value) {
     const int32_t p = q4a_page(kv, s, c);
@@ -202,6 +205,8 @@ Q4A_HD uint8_t * q4a_kv_tile(const q4a_kv & kv, int32_t s, int32_t c, int32_t h,
 Q4A_HD bool q4a_in_tail(const q4a_kv & kv, int32_t q, int32_t c) {
     return c <= q && (kv.k_bits ? c >= q - q % 128 - kv.tail : q - c < kv.tail);
 }
+
+#endif
 
 // The ring stores half bits in [slot][layer][plane][cell][head][channel] order.
 Q4A_HD uint16_t * q4a_ring_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h, bool value) {

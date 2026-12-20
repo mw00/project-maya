@@ -5,11 +5,13 @@
 //     * IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ4_XS  -> block_q8_K (1 float scale per 256 elems, ggml-exact)
 //     * Q2_K, Q3_K, Q4_K, Q6_K, MXFP4                    -> block-32 INT8 activations
 // - Multi-tier runtime ISA dispatch (auto-selected by <2 ms startup microbenchmark, overridable via
-//   MAYA_NC_IQ_CPU_TIER=scalar|avx2|avx2-gather|avxvnni|avxvnni-gather|avx512-vbmi|auto):
+//   MAYA_NC_IQ_CPU_TIER=scalar|avx2|avx2-gather|avxvnni|avxvnni-gather|avx512-vbmi|avx512bw|auto):
 //     * AVX-512 BW + VBMI + BITALG + VNNI (Zen 5, Ice Lake+):
 //         - IQ3_S: two 512B nibble tables in 16 ZMM registers (8 vpermi2b look up all 64 indices, 0 gathers) + vpdpwssd
 //         - IQ3_XXS: 256 12-bit code words in 8 ZMM registers (vpermi2w + vpmultishiftqb, 0 gathers) + vpdpwssd
 //         - IQ2_S / IQ2_XS / IQ2_XXS / IQ4_XS: 64-element 512-bit VNNI (vpdpwssd + masked sign negation)
+//     * AVX-512 BW + VNNI without VBMI (Skylake-SP / Cascade Lake), IQ3_S only, opt-in (MAYA_NC_IQ_CPU_TIER=avx512bw):
+//       the grid as 16-bit words in 16 ZMM registers (8 vpermi2w per 32 indices), bit-identical to AVX2
 //     * AVX2 + FMA + AVX-VNNI (Intel Alder Lake / Raptor Lake) & AVX2 + FMA (Zen 2/3/4, Haswell+):
 //         - Single q8_K accumulator per 256-elem superblock (zero intra-block horizontal shuffles)
 //         - AVX-VNNI _mm256_dpwssd_avx_epi32 (or vpmaddwd + vpaddd)
@@ -196,12 +198,14 @@ constexpr int kMxfp4Codes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6,
 // ============================================================================
 struct IqTabs {
     alignas(64) int16_t  sc16_256[16][16];  // 2*s + 1 replicated across 16 int16 lanes
+    alignas(64) uint32_t hb256[256][8];     // IQ3_S high-bit mask << 8 for 8 grid indices (8 KiB L1 LUT)
     alignas(64) uint8_t  ctrl3[8][32];      // IQ3_XXS chunk c sign shuffle control
     alignas(64) uint8_t  ctrl2[8][32];      // IQ2_XXS chunk c sign shuffle control (kPos order)
     alignas(64) uint8_t  wctl2s[8][32];     // IQ2_S / IQ2_XS chunk c scale shuffle control
     alignas(64) uint16_t code3x[256];       // IQ3_XXS 4x3-bit level codes (for AVX-512 vpermi2w)
     alignas(64) uint8_t  nib3s_a[512];      // IQ3_S bytes 0,1 packed as nibbles
     alignas(64) uint8_t  nib3s_b[512];      // IQ3_S bytes 2,3 packed as nibbles
+    alignas(64) uint16_t w3s[512];          // IQ3_S grid as words b0 | b2<<4 | b1<<8 | b3<<12 (AVX-512 BW vpermi2w)
     alignas(64) int16_t  s512[16][32];      // 2*s + 1 replicated across 32 int16 lanes
     alignas(64) uint8_t  pat3s[4][64];      // IQ3_S AVX-512 expand permute pattern
     alignas(64) uint8_t  bit512[64];        // AVX-512 bitshuffle control
@@ -222,6 +226,9 @@ struct IqTabs {
             const int16_t v = (int16_t) (2 * s + 1);
             for (int k = 0; k < 16; ++k) { sc16_256[s][k] = v; }
             for (int k = 0; k < 32; ++k) { s512[s][k] = v; }
+        }
+        for (int hb = 0; hb < 256; ++hb) {
+            for (int k = 0; k < 8; ++k) { hb256[hb][k] = ((uint32_t) ((hb >> k) & 1)) << 8; }
         }
         for (int c = 0; c < 8; ++c) {
             for (int b = 0; b < 32; ++b) {
@@ -250,6 +257,7 @@ struct IqTabs {
             if ((b0 | b1 | b2 | b3) > 15u) { ok_3s = false; }
             nib3s_a[i] = (uint8_t) ((b0 & 15u) | ((b1 & 15u) << 4));
             nib3s_b[i] = (uint8_t) ((b2 & 15u) | ((b3 & 15u) << 4));
+            w3s[i]     = (uint16_t) ((b0 & 15u) | ((b2 & 15u) << 4) | ((b1 & 15u) << 8) | ((b3 & 15u) << 12));
         }
         for (int p = 0; p < 4; ++p) {
             for (int k = 0; k < 16; ++k) {
@@ -903,9 +911,8 @@ NC_IQ_TARGET(ATTR_STR) NC_IQ_FI void iq3s_chunk(                                
     const uint8_t * q  = blk + 2 + 8 * c;                                                                \
     const unsigned  hb = blk[66 + c];                                                                    \
     if constexpr (UseGather) {                                                                           \
-        const __m256i hbits = _mm256_slli_epi32(                                                         \
-            _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) hb), sub), _mm256_set1_epi32(1)), \
-            8);                                                                                          \
+        (void) sub;                                                                                      \
+        const __m256i hbits = _mm256_load_si256(reinterpret_cast<const __m256i *>(T.hb256[hb]));         \
         const __m256i idx = _mm256_or_si256(                                                             \
             _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(q))), hbits);         \
         g = _mm256_i32gather_epi32(reinterpret_cast<const int *>(iq3s_grid), idx, 4);                    \
@@ -974,6 +981,44 @@ void rows_iq3s(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, fl
             }                                                                                            \
             out0[r - r0]     = hsum256(acc0);                                                            \
             out0[r - r0 + 1] = hsum256(acc1);                                                            \
+        }                                                                                                \
+    } else if constexpr (NT == 2) {                                                                      \
+        const IqQ8K * y0 = y[0], * y1 = y[1];                                                            \
+        float * o0 = ys[0], * o1 = ys[1];                                                                \
+        for (; r + 1 < r1; r += 2) {                                                                     \
+            const uint8_t * rp0 = w + (size_t) r * rb;                                                   \
+            const uint8_t * rp1 = rp0 + rb;                                                              \
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();                                 \
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();                                 \
+            for (int sb = 0; sb < nb; ++sb) {                                                            \
+                if constexpr (CheckNz) { if ((y0[sb].nz | y1[sb].nz) == 0) { continue; } }               \
+                const uint8_t * b0 = rp0 + (size_t) sb * 110u;                                           \
+                const uint8_t * b1 = rp1 + (size_t) sb * 110u;                                           \
+                _mm_prefetch(reinterpret_cast<const char *>(b0 + 440), _MM_HINT_T0);                     \
+                _mm_prefetch(reinterpret_cast<const char *>(b1 + 440), _MM_HINT_T0);                     \
+                __m256i s00 = _mm256_setzero_si256(), s01 = _mm256_setzero_si256();                      \
+                __m256i s10 = _mm256_setzero_si256(), s11 = _mm256_setzero_si256();                      \
+                const int8_t * q0 = y0[sb].qs, * q1 = y1[sb].qs;                                         \
+                for (int c = 0; c < 8; ++c) {                                                            \
+                    const __m256i x0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q0 + 32 * c));\
+                    const __m256i x1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(q1 + 32 * c));\
+                    __m256i g0, sg0, m0, g1, sg1, m1;                                                    \
+                    iq3s_chunk<UseGather>(b0, c, smask, bitsel, k7f, sub, T, g0, sg0, m0);               \
+                    iq3s_chunk<UseGather>(b1, c, smask, bitsel, k7f, sub, T, g1, sg1, m1);               \
+                    s00 = dacc(s00, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x0, sg0)), m0);            \
+                    s01 = dacc(s01, _mm256_maddubs_epi16(g0, _mm256_sign_epi8(x1, sg0)), m0);            \
+                    s10 = dacc(s10, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x0, sg1)), m1);            \
+                    s11 = dacc(s11, _mm256_maddubs_epi16(g1, _mm256_sign_epi8(x1, sg1)), m1);            \
+                }                                                                                        \
+                const float d0 = f16_hw(le16(b0)), d1 = f16_hw(le16(b1));                                \
+                const float dy0 = y0[sb].d, dy1 = y1[sb].d;                                              \
+                a00 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy0), _mm256_cvtepi32_ps(s00), a00);           \
+                a01 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * dy1), _mm256_cvtepi32_ps(s01), a01);           \
+                a10 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy0), _mm256_cvtepi32_ps(s10), a10);           \
+                a11 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * dy1), _mm256_cvtepi32_ps(s11), a11);           \
+            }                                                                                            \
+            o0[r - r0]     = hsum256(a00); o1[r - r0]     = hsum256(a01);                                \
+            o0[r - r0 + 1] = hsum256(a10); o1[r - r0 + 1] = hsum256(a11);                                \
         }                                                                                                \
     }                                                                                                    \
     for (; r < r1; ++r) {                                                                                \
@@ -1804,7 +1849,7 @@ NC_Z512_ATTR
 void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, int r1,
                   const uint8_t * const * acts, int c, float * const * ys, bool check_nz) {
     const int nb = k >> 8;
-    const IqQ8K * yp[4];
+    const IqQ8K * yp[8];
     for (int i = 0; i < c; ++i) { yp[i] = reinterpret_cast<const IqQ8K *>(acts[i]); }
     auto go = [&](auto fn_nz, auto fn_all) {
         if (check_nz) { fn_nz(); } else { fn_all(); }
@@ -1815,72 +1860,120 @@ void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, in
                 case 1: rows_iq3s_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq3s_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq3s_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq3s_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq3s_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq3s_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq3s_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq3s_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq3s_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq3s_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq3s_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq3s_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq3s_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq3s_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq3s_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq3s_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq3s_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq3s_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ3_XXS:
             go([&]{ switch (c) {
                 case 1: rows_iq3xxs_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq3xxs_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq3xxs_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq3xxs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq3xxs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq3xxs_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq3xxs_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq3xxs_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq3xxs_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq3xxs_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq3xxs_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq3xxs_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq3xxs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq3xxs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq3xxs_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq3xxs_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq3xxs_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq3xxs_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ2_S:
             go([&]{ switch (c) {
                 case 1: rows_iq2s_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2s_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2s_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2s_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq2s_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2s_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2s_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2s_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2s_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq2s_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2s_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2s_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2s_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq2s_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2s_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2s_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2s_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2s_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ2_XS:
             go([&]{ switch (c) {
                 case 1: rows_iq2xs_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2xs_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2xs_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2xs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq2xs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2xs_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2xs_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2xs_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2xs_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq2xs_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2xs_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2xs_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2xs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq2xs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2xs_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2xs_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2xs_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2xs_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ2_XXS:
             go([&]{ switch (c) {
                 case 1: rows_iq2xxs_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2xxs_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2xxs_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2xxs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq2xxs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2xxs_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2xxs_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2xxs_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2xxs_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq2xxs_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq2xxs_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq2xxs_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq2xxs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq2xxs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq2xxs_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq2xxs_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq2xxs_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq2xxs_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         case T_IQ4_XS:
             go([&]{ switch (c) {
                 case 1: rows_iq4xs_z<1, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq4xs_z<2, true >(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq4xs_z<3, true >(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq4xs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break; } },
+                case 4: rows_iq4xs_z<4, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq4xs_z<5, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq4xs_z<6, true >(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq4xs_z<7, true >(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq4xs_z<8, true >(w, rb, nb, yp, ys, r0, r1); break; } },
                [&]{ switch (c) {
                 case 1: rows_iq4xs_z<1, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 2: rows_iq4xs_z<2, false>(w, rb, nb, yp, ys, r0, r1); break;
                 case 3: rows_iq4xs_z<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-                default:rows_iq4xs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break; } });
+                case 4: rows_iq4xs_z<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 5: rows_iq4xs_z<5, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 6: rows_iq4xs_z<6, false>(w, rb, nb, yp, ys, r0, r1); break;
+                case 7: rows_iq4xs_z<7, false>(w, rb, nb, yp, ys, r0, r1); break;
+                default:rows_iq4xs_z<8, false>(w, rb, nb, yp, ys, r0, r1); break; } });
             break;
         default:
             rows_q8k_scalar(type, w, rb, k, r0, r1, acts, c, ys, check_nz);
@@ -1892,6 +1985,130 @@ void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, in
 }  // namespace avx512z
 #endif  // NC_IQ_HAS_AVX512
 
+#if defined(NC_IQ_HAS_AVX512)
+// ============================================================================
+// AVX-512 BW + VL + DQ + VNNI without VBMI (Intel Skylake-SP / Cascade Lake): IQ3_S only, everything else -> AVX2.
+// Grid lookup: the 512 IQ3_S grid entries (4 bytes, each <= 15) are kept as 16-bit words in 16 ZMM registers;
+// 8 vpermi2w + 7 mask blends look up 32 9-bit indices. Integer sums are identical to the AVX2 kernel's and fold512
+// reproduces its 8 int32 lanes, so the float accumulation (cvt, fmadd, hsum256) and the result are bit-identical.
+// ============================================================================
+namespace avx512bw {
+
+#define NC_BW_ATTR NC_IQ_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")
+
+NC_BW_ATTR NC_IQ_FI __m256i fold512(__m512i a) {
+    return _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
+}
+NC_BW_ATTR NC_IQ_FI float f16_hw(uint16_t h) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
+}
+NC_BW_ATTR NC_IQ_FI float hsum256(__m256 x) {
+    __m128 r = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    return _mm_cvtss_f32(r);
+}
+// 32 9-bit indices (words, bits 0..7 used here) + bit 8 as a mask -> 32 packed grid words
+NC_BW_ATTR NC_IQ_FI __m512i lookup_w32(const __m512i TW[16], __m512i idx, __mmask32 m8) {
+    const __mmask32 m6 = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(64));
+    const __mmask32 m7 = _mm512_test_epi16_mask(idx, _mm512_set1_epi16(128));
+    const __m512i a0 = _mm512_mask_blend_epi16(m6, _mm512_permutex2var_epi16(TW[0],  idx, TW[1]),
+                                                   _mm512_permutex2var_epi16(TW[2],  idx, TW[3]));
+    const __m512i a1 = _mm512_mask_blend_epi16(m6, _mm512_permutex2var_epi16(TW[4],  idx, TW[5]),
+                                                   _mm512_permutex2var_epi16(TW[6],  idx, TW[7]));
+    const __m512i a2 = _mm512_mask_blend_epi16(m6, _mm512_permutex2var_epi16(TW[8],  idx, TW[9]),
+                                                   _mm512_permutex2var_epi16(TW[10], idx, TW[11]));
+    const __m512i a3 = _mm512_mask_blend_epi16(m6, _mm512_permutex2var_epi16(TW[12], idx, TW[13]),
+                                                   _mm512_permutex2var_epi16(TW[14], idx, TW[15]));
+    return _mm512_mask_blend_epi16(m8, _mm512_mask_blend_epi16(m7, a0, a1), _mm512_mask_blend_epi16(m7, a2, a3));
+}
+// 16 packed words (b0 | b2<<4 | b1<<8 | b3<<12) -> 16 dwords with bytes b0, b1, b2, b3
+NC_BW_ATTR NC_IQ_FI __m512i expand16(__m256i w16) {
+    const __m512i d = _mm512_cvtepu16_epi32(w16);
+    const __m512i k = _mm512_set1_epi32(0x0F0F);
+    return _mm512_or_si512(_mm512_and_si512(d, k), _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(d, 4), k), 16));
+}
+
+template <int NT, bool CheckNz>
+NC_BW_ATTR
+void rows_iq3s_bw(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, float * const * ys, int r0, int r1) {
+    const IqTabs & T = iq_tabs();
+    __m512i TW[16];
+    for (int j = 0; j < 16; ++j) { TW[j] = _mm512_load_si512(T.w3s + 32 * j); }
+    const __m512i zero = _mm512_setzero_si512();
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * rp = w + (size_t) r * rb;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) { accf[t] = _mm256_setzero_ps(); }
+        for (int sb = 0; sb < nb; ++sb) {
+            if constexpr (CheckNz) {
+                int any = 0; for (int t = 0; t < NT; ++t) { any |= y[t][sb].nz; }
+                if (!any) { continue; }
+            }
+            const uint8_t * blk = rp + (size_t) sb * 110u;
+            _mm_prefetch(reinterpret_cast<const char *>(blk + 440), _MM_HINT_T0);
+            __m512i gp[4];
+            for (int G = 0; G < 2; ++G) {
+                const __m512i idx = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(blk + 2 + 32 * G)));
+                const __m512i wv  = lookup_w32(TW, idx, (__mmask32) le32(blk + 66 + 4 * G));
+                gp[2 * G]     = expand16(_mm512_castsi512_si256(wv));
+                gp[2 * G + 1] = expand16(_mm512_extracti64x4_epi64(wv, 1));
+            }
+            const uint8_t * signs  = blk + 74;
+            const uint8_t * scales = blk + 106;
+            __m512i acc[NT];
+            for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_si512(); }
+            for (int p = 0; p < 4; ++p) {
+                const __mmask64 m = _cvtu64_mask64(le64(signs + 8 * p));
+                const int sc      = scales[p];
+                const __m512i S   = _mm512_mask_loadu_epi16(
+                    _mm512_load_si512(T.s512[sc & 15]), (__mmask32) 0xFFFF0000u, T.s512[sc >> 4]);
+                for (int t = 0; t < NT; ++t) {
+                    const __m512i q8 = _mm512_load_si512(y[t][sb].qs + 64 * p);
+                    const __m512i d  = _mm512_maddubs_epi16(gp[p], _mm512_mask_sub_epi8(q8, m, zero, q8));
+                    acc[t] = _mm512_dpwssd_epi32(acc[t], d, S);
+                }
+            }
+            const float dx = f16_hw(le16(blk));
+            for (int t = 0; t < NT; ++t) {
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][sb].d), _mm256_cvtepi32_ps(fold512(acc[t])), accf[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) { ys[t][r - r0] = hsum256(accf[t]); }
+    }
+}
+
+NC_BW_ATTR
+void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, int r1,
+                  const uint8_t * const * acts, int c, float * const * ys, bool check_nz) {
+    if (type != T_IQ3_S) {
+        avx2::base::dispatch_q8k<false>(type, w, rb, k, r0, r1, acts, c, ys, check_nz);
+        return;
+    }
+    const int nb = k >> 8;
+    const IqQ8K * yp[4];
+    for (int i = 0; i < c; ++i) { yp[i] = reinterpret_cast<const IqQ8K *>(acts[i]); }
+    if (check_nz) {
+        switch (c) {
+            case 1: rows_iq3s_bw<1, true>(w, rb, nb, yp, ys, r0, r1); break;
+            case 2: rows_iq3s_bw<2, true>(w, rb, nb, yp, ys, r0, r1); break;
+            case 3: rows_iq3s_bw<3, true>(w, rb, nb, yp, ys, r0, r1); break;
+            default: rows_iq3s_bw<4, true>(w, rb, nb, yp, ys, r0, r1); break;
+        }
+    } else {
+        switch (c) {
+            case 1: rows_iq3s_bw<1, false>(w, rb, nb, yp, ys, r0, r1); break;
+            case 2: rows_iq3s_bw<2, false>(w, rb, nb, yp, ys, r0, r1); break;
+            case 3: rows_iq3s_bw<3, false>(w, rb, nb, yp, ys, r0, r1); break;
+            default: rows_iq3s_bw<4, false>(w, rb, nb, yp, ys, r0, r1); break;
+        }
+    }
+}
+
+#undef NC_BW_ATTR
+}  // namespace avx512bw
+#endif  // NC_IQ_HAS_AVX512
+
 // ============================================================================
 // Runtime CPUID feature detection
 // ============================================================================
@@ -1899,6 +2116,7 @@ struct IqCpuFeatures {
     bool avx2         = false;
     bool avxvnni      = false;
     bool avx512_z     = false;  // F + BW + VL + DQ + VBMI + BITALG + VNNI
+    bool avx512_bw    = false;  // F + BW + VL + DQ + VNNI (no VBMI needed)
 };
 
 inline void cpuid_ex(int leaf, int sub, uint32_t out[4]) {
@@ -1956,6 +2174,7 @@ IqCpuFeatures detect_iq_cpu() {
         const bool vnni   = ((ecx7 >> 11) & 1u) != 0u;
         const bool bitalg = ((ecx7 >> 12) & 1u) != 0u;
         c.avx512_z = f512 && dq512 && bw512 && vl512 && vbmi && vnni && bitalg;
+        c.avx512_bw = f512 && dq512 && bw512 && vl512 && vnni;
     }
     return c;
 }
@@ -2057,8 +2276,14 @@ IqCpuOps resolve_iq_ops() {
     const IqCpuOps ops_z512 = {
         "AVX-512-VBMI+VNNI", avx2::quant_q8k, avx2::quant_q80,
         avx512z::dispatch_q8k, rows_q80_scalar,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 8,
+    };
+    const IqCpuOps ops_bw512 = {
+        "AVX-512-BW+VNNI", avx2::quant_q8k, avx2::quant_q80,
+        avx512bw::dispatch_q8k, rows_q80_scalar,
         avx2::clamped_relu2_vec, avx2::f32_axpy, 4,
     };
+    const bool bw_ok = f.avx512_bw && iq_tabs().ok_3s;
 #endif
 
     if (env && env[0] && std::strcmp(env, "auto") != 0) {
@@ -2075,6 +2300,7 @@ IqCpuOps resolve_iq_ops() {
              std::strcmp(env, "avx512-popcnt") == 0) && f.avx512_z && iq_tabs().ok_3s && iq_tabs().ok_3x) {
             return ops_z512;
         }
+        if (std::strcmp(env, "avx512bw") == 0 && bw_ok) { return ops_bw512; }
 #endif
     }
 
@@ -2090,7 +2316,14 @@ IqCpuOps resolve_iq_ops() {
         return (bench_q8k_ops(ops_vnni_gather) <= bench_q8k_ops(ops_vnni_blend)) ? ops_vnni_gather : ops_vnni_blend;
     }
 #endif
-    return (bench_q8k_ops(ops_avx2_gather) <= bench_q8k_ops(ops_avx2_blend)) ? ops_avx2_gather : ops_avx2_blend;
+    {
+        const double t_g = bench_q8k_ops(ops_avx2_gather), t_b = bench_q8k_ops(ops_avx2_blend);
+        const IqCpuOps & best2 = (t_g <= t_b) ? ops_avx2_gather : ops_avx2_blend;
+        // The AVX-512 BW tier is opt-in (MAYA_NC_IQ_CPU_TIER=avx512bw): its kernel is faster per call, but 512-bit
+        // code lowers this CPU class's clock (3.62 -> 3.25 GHz measured on a Cascade Lake-X), which a short
+        // single-thread microbenchmark cannot see, so whether it wins end to end depends on the configuration.
+        return best2;
+    }
 #else
     return make_scalar_ops();
 #endif
@@ -2121,6 +2354,78 @@ void run_pools_iq(thread_pool * const * pools, int nh, int64_t n_jobs,
 }
 
 }  // namespace
+
+int iq_cpu_tier_selftest(bool verbose) {
+#if defined(NC_IQ_X86) && defined(NC_IQ_HAS_AVX512)
+    const IqCpuFeatures f = detect_iq_cpu();
+    if (!f.avx2 || !iq_tabs().ok_3s) { return -1; }
+    RowsFn tiers[2] = {nullptr, nullptr};
+    const char * names[2] = {"AVX-512-BW+VNNI", "AVX-512-VBMI+VNNI"};
+    if (f.avx512_bw) { tiers[0] = avx512bw::dispatch_q8k; }
+    if (f.avx512_z && iq_tabs().ok_3x) { tiers[1] = avx512z::dispatch_q8k; }
+    if (!tiers[0] && !tiers[1]) { return -1; }
+    uint32_t s = 12345u;
+    auto rnd = [&s] { s = s * 1664525u + 1013904223u; return s >> 8; };
+    int bad = 0;
+    for (const int K : {256, 2048, 2560}) {
+        const int nb = K / 256, N = 67;
+        const size_t rb = (size_t) nb * 110u;
+        std::vector<uint8_t> W(rb * N);
+        for (auto & b : W) { b = (uint8_t) rnd(); }
+        for (int r = 0; r < N; ++r) {
+            for (int sb = 0; sb < nb; ++sb) {   // a positive normal fp16 scale per block
+                const uint16_t h = (uint16_t) (((5 + rnd() % 10) << 10) | (rnd() & 0x3FF));
+                W[r * rb + sb * 110] = (uint8_t) h;
+                W[r * rb + sb * 110 + 1] = (uint8_t) (h >> 8);
+            }
+        }
+        std::vector<IqQ8K> act((size_t) 4 * nb);
+        for (int t = 0; t < 4; ++t) {
+            std::vector<float> x((size_t) K);
+            for (int i = 0; i < K; ++i) { x[i] = ((float) (rnd() % 20001) - 10000.0f) * 1e-4f * (float) (t + 1); }
+            if (nb > 1 && t == 1) { std::fill(x.begin() + 256, x.begin() + 512, 0.0f); }   // a zero block
+            avx2::quant_q8k(x.data(), 0, nb, reinterpret_cast<uint8_t *>(act.data() + (size_t) t * nb));
+        }
+        const uint8_t * ap[4];
+        for (int t = 0; t < 4; ++t) { ap[t] = reinterpret_cast<const uint8_t *>(act.data() + (size_t) t * nb); }
+        const int ranges[4][2] = {{0, N}, {3, N - 2}, {5, 6}, {7, 10}};
+        for (int ti = 0; ti < 2; ++ti) {
+            if (!tiers[ti]) { continue; }
+            for (int c = 1; c <= 4; ++c) {
+                for (int nz = 0; nz <= 1; ++nz) {
+                    for (const auto & rr : ranges) {
+                        std::vector<float> ya((size_t) 4 * N, -1.0f), yb((size_t) 4 * N, -2.0f);
+                        float * pa[4];
+                        float * pb[4];
+                        for (int t = 0; t < 4; ++t) { pa[t] = ya.data() + (size_t) t * N; pb[t] = yb.data() + (size_t) t * N; }
+                        avx2::base::dispatch_q8k<false>(T_IQ3_S, W.data(), rb, K, rr[0], rr[1], ap, c, pa, nz != 0);
+                        tiers[ti](T_IQ3_S, W.data(), rb, K, rr[0], rr[1], ap, c, pb, nz != 0);
+                        for (int t = 0; t < c; ++t) {
+                            for (int i = 0; i < rr[1] - rr[0]; ++i) {
+                                if (std::memcmp(&pa[t][i], &pb[t][i], sizeof(float)) != 0) {
+                                    if (verbose && bad < 8) {
+                                        std::fprintf(stderr, "iq tier selftest: %s K=%d c=%d nz=%d rows [%d,%d) t=%d i=%d: %.9g vs AVX2 %.9g\n",
+                                                     names[ti], K, c, nz, rr[0], rr[1], t, i, pb[t][i], pa[t][i]);
+                                    }
+                                    ++bad;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (verbose) {
+        std::fprintf(stderr, "iq tier selftest: %s%s vs AVX2: %d mismatching outputs\n", tiers[0] ? names[0] : "",
+                     tiers[1] ? (tiers[0] ? " and AVX-512-VBMI+VNNI" : names[1]) : "", bad);
+    }
+    return bad;
+#else
+    (void) verbose;
+    return -1;
+#endif
+}
 
 const char * iq_cpu_tier_name() {
     return get_iq_ops().name;
@@ -2223,7 +2528,13 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     // When down uses q8_K (256-elem blocks), up bands MUST be 256 rows so each band produces 1 complete IqQ8K block.
     const int RB_q8k = 256;
 
-    if (nh == 1 && n_uniq <= 64) {
+    // MAYA_NC_CPU_FLOW=0: take the two-pass up/down path below instead of the single-barrier flow pipeline.
+    // Same bands and kernels either way; only how the lane's threads are scheduled changes.
+    static const bool flow_on = [] {
+        const char * e = std::getenv("MAYA_NC_CPU_FLOW");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    if (nh == 1 && n_uniq <= 64 && flow_on) {
         const int RB = dn_q8k ? RB_q8k : ((n_uniq <= 4) ? iq_lane_wave_rows(Fx, n_uniq, nt_p, 32, 64) : 64);
         const int GB = (Fx + RB - 1) / RB;
         const int RD = (n_uniq <= 4) ? iq_lane_wave_rows(L, n_uniq, nt_p, 16, 64)
@@ -2252,9 +2563,9 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
             const int nr = r1 - r0;
             for (int c0 = p0; c0 < p1; c0 += c_step) {
                 const int c = std::min(c_step, p1 - c0);
-                const uint8_t * ap[4];
-                alignas(64) float ybuf[4][256];
-                float * yp[4];
+                const uint8_t * ap[8];
+                alignas(64) float ybuf[8][256];
+                float * yp[8];
                 for (int i = 0; i < c; ++i) {
                     ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
                     yp[i] = ybuf[i];
@@ -2284,8 +2595,8 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
             }
             for (int c0 = p0; c0 < p1; c0 += c_step) {
                 const int c = std::min(c_step, p1 - c0);
-                const uint8_t * ap[4];
-                float * yp[4];
+                const uint8_t * ap[8];
+                float * yp[8];
                 for (int i = 0; i < c; ++i) {
                     ap[i] = hq + (size_t) (c0 + i) * h_ab;
                     yp[i] = slot_out + (size_t) (c0 + i) * (size_t) L + (size_t) r0;
@@ -2351,9 +2662,9 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                     if (p0 >= p1 || !W) { continue; }
                     for (int c0 = p0; c0 < p1; c0 += c_step) {
                         const int c = std::min(c_step, p1 - c0);
-                        const uint8_t * ap[4];
-                        alignas(64) float ybuf[4][256];
-                        float * yp[4];
+                        const uint8_t * ap[8];
+                        alignas(64) float ybuf[8][256];
+                        float * yp[8];
                         for (int i = 0; i < c; ++i) {
                             ap[i] = xq + (size_t) pair_toks[c0 + i] * x_ab;
                             yp[i] = ybuf[i];
@@ -2380,7 +2691,7 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         std::function<void(int64_t, int64_t)> dn_fns[kMaxNumaPools];
         for (int X = 0; X < nh; ++X) {
             dn_fns[X] = [&, X](int64_t j0, int64_t j1) {
-                alignas(64) uint8_t abuf[4 * 6144];
+                alignas(64) uint8_t abuf[8 * 6144];
                 for (int64_t j = j0; j < j1; ++j) {
                     const int u  = ord[(int) (j / DB)];
                     const int b  = (int) (j % DB);
@@ -2400,8 +2711,8 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
                     }
                     for (int c0 = p0; c0 < p1; c0 += c_step) {
                         const int c = std::min(c_step, p1 - c0);
-                        const uint8_t * ap[4];
-                        float * yp[4];
+                        const uint8_t * ap[8];
+                        float * yp[8];
                         for (int i = 0; i < c; ++i) {
                             const uint8_t * src = hq + (size_t) (c0 + i) * h_ab;
                             if (do_act_copy) {

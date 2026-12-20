@@ -357,7 +357,7 @@ def _qwen4_downloads() -> dict:
 
 
 LING_MIN_CC = 70                                     # (tools/ling_fit.py MIN_CC: maya-ling's kernels, V100 / RTX 20 on)
-NEMOCHONK_MIN_CC = 70                                # (maya-nemochonk's CUDA kernels: Volta V100 and newer)
+NEMOCHONK_MIN_CC = 60                                # (maya-nemochonk CUDA kernels: Pascal-only rigs build sm_6x SIMT paths; sm_70+ adds WMMA)
 
 
 def _ling_downloads() -> dict:

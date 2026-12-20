@@ -95,13 +95,17 @@ template <bool RELU2> class nc_sycl_k_xmx_gemm_q8;
 template <bool RELU2> class nc_sycl_k_gemv_bf16_t1_2r;
 template <bool RELU2> class nc_sycl_k_gemv_bf16_t1_1r;
 template <int TB, bool RELU2> class nc_sycl_k_gemv_bf16_tn;
+template <int TB, bool RELU2> class nc_sycl_k_gemv_bf16_tn_2r;
 class nc_sycl_k_gemv_bf16_multi_t1;
 template <int TB> class nc_sycl_k_gemv_bf16_multi_tn;
+template <int TB> class nc_sycl_k_gemv_bf16_multi_tn_2r;
 template <bool RELU2> class nc_sycl_k_gemv_q8_t1_2r;
 template <bool RELU2> class nc_sycl_k_gemv_q8_t1_1r;
 template <int TB, bool RELU2> class nc_sycl_k_gemv_q8_tn;
+template <int TB, bool RELU2> class nc_sycl_k_gemv_q8_tn_2r;
 class nc_sycl_k_gemv_q8_multi_t1;
 template <int TB> class nc_sycl_k_gemv_q8_multi_tn;
+template <int TB> class nc_sycl_k_gemv_q8_multi_tn_2r;
 class nc_sycl_k_xmx_moe_up;
 class nc_sycl_k_xmx_moe_dn;
 class nc_sycl_k_fp32_moe_up_t1;
@@ -525,11 +529,76 @@ void launch_fp32_gemv_bf16_t1_impl(sycl::queue & q, const uint16_t * W, const fl
 template <int TB, bool RELU2>
 void launch_fp32_gemv_bf16_tn_impl(sycl::queue & q, const uint16_t * W, const float * x, int x_stride,
                                    float * y, int y_stride, int n_out, int n_in) {
-    constexpr int NT = 256;  // 16 SGs x 1 row = 16 rows/WG, reuses W across TB tokens
+    constexpr int NT = 256;
     const int n_u4 = n_in >> 3;
-    const size_t gx = (size_t) ((n_out + 15) / 16);
     const bool x_aligned = (((uintptr_t) x & 15u) == 0u) && ((x_stride & 3) == 0);
 
+    if (n_out >= 1024 && (n_out & 1) == 0 && TB <= 4) {
+        const size_t gx = (size_t) ((n_out + 31) / 32);
+        q.submit([&](sycl::handler & cgh) {
+            cgh.parallel_for<nc_sycl_k_gemv_bf16_tn_2r<TB, RELU2>>(
+                make_range3(gx, 1u, 1u, (size_t) NT),
+                [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT)]] {
+                    const int tid  = (int) ndi.get_local_id(2);
+                    const int sgi  = tid >> 4;
+                    const int ln   = tid & 15;
+                    const int row0 = (int) ndi.get_group(2) * 32 + sgi * 2;
+                    if (row0 >= n_out) { return; }
+                    const sycl::sub_group sg = ndi.get_sub_group();
+                    const sycl::uint4 * r0 = reinterpret_cast<const sycl::uint4 *>(W + (size_t) row0 * (size_t) n_in);
+                    const sycl::uint4 * r1 = reinterpret_cast<const sycl::uint4 *>(W + (size_t) (row0 + 1) * (size_t) n_in);
+                    float acc0[TB], acc1[TB];
+                    #pragma unroll
+                    for (int t = 0; t < TB; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+                    if (x_aligned) {
+                        const int x_str4 = x_stride >> 2;
+                        const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                        for (int k8 = ln; k8 < n_u4; k8 += 16) {
+                            const sycl::uint4 w0 = r0[k8];
+                            const sycl::uint4 w1 = r1[k8];
+                            #pragma unroll
+                            for (int t = 0; t < TB; ++t) {
+                                const size_t off = (size_t) t * (size_t) x_str4 + (size_t) k8 * 2u;
+                                const sycl::float4 x0 = xf4[off];
+                                const sycl::float4 x1 = xf4[off + 1u];
+                                acc0[t] = nc_bf16_u4_dot_f32(w0, x0, x1, acc0[t]);
+                                acc1[t] = nc_bf16_u4_dot_f32(w1, x0, x1, acc1[t]);
+                            }
+                        }
+                    } else {
+                        for (int k8 = ln; k8 < n_u4; k8 += 16) {
+                            const sycl::uint4 w0 = r0[k8];
+                            const sycl::uint4 w1 = r1[k8];
+                            #pragma unroll
+                            for (int t = 0; t < TB; ++t) {
+                                const float * xp = x + (size_t) t * (size_t) x_stride + (size_t) k8 * 8u;
+                                const sycl::float4 x0(xp[0], xp[1], xp[2], xp[3]);
+                                const sycl::float4 x1(xp[4], xp[5], xp[6], xp[7]);
+                                acc0[t] = nc_bf16_u4_dot_f32(w0, x0, x1, acc0[t]);
+                                acc1[t] = nc_bf16_u4_dot_f32(w1, x0, x1, acc1[t]);
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < TB; ++t) {
+                        float s0 = sycl::reduce_over_group(sg, acc0[t], sycl::plus<float>());
+                        float s1 = sycl::reduce_over_group(sg, acc1[t], sycl::plus<float>());
+                        if (ln == 0) {
+                            if constexpr (RELU2) {
+                                s0 = nc_sycl_clamped_relu2(s0);
+                                s1 = nc_sycl_clamped_relu2(s1);
+                            }
+                            y[(size_t) t * (size_t) y_stride + (size_t) row0]     = s0;
+                            y[(size_t) t * (size_t) y_stride + (size_t) row0 + 1] = s1;
+                        }
+                    }
+                });
+        });
+        return;
+    }
+
+    const size_t gx = (size_t) ((n_out + 15) / 16);
     q.submit([&](sycl::handler & cgh) {
         cgh.parallel_for<nc_sycl_k_gemv_bf16_tn<TB, RELU2>>(
             make_range3(gx, 1u, 1u, (size_t) NT),
@@ -584,10 +653,79 @@ void launch_fp32_gemv_bf16_multi_tn_impl(sycl::queue & q, const nc_sycl::Bf16Mul
                                          const float * x, int x_stride, int n_in) {
     const int tot = desc.cum_out[desc.n_mats];
     if (tot <= 0) { return; }
-    constexpr int NT = 256;  // 16 SGs x 1 row = 16 rows/WG
+    constexpr int NT = 256;
     const int n_u4 = n_in >> 3;
-    const size_t gx = (size_t) ((tot + 15) / 16);
     const bool x_aligned = (((uintptr_t) x & 15u) == 0u) && ((x_stride & 3) == 0);
+    bool all_even = (tot >= 1024 && TB <= 4);
+    for (int i = 0; all_even && i < desc.n_mats; ++i) {
+        if ((desc.n_out[i] & 1) != 0) { all_even = false; }
+    }
+    if (all_even) {
+        const size_t gx = (size_t) ((tot + 31) / 32);
+        q.submit([&](sycl::handler & cgh) {
+            cgh.parallel_for<nc_sycl_k_gemv_bf16_multi_tn_2r<TB>>(
+                make_range3(gx, 1u, 1u, (size_t) NT),
+                [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT)]] {
+                    const int tid   = (int) ndi.get_local_id(2);
+                    const int sgi   = tid >> 4;
+                    const int ln    = tid & 15;
+                    const int grow0 = (int) ndi.get_group(2) * 32 + sgi * 2;
+                    if (grow0 >= tot) { return; }
+                    int m = 0;
+                    while (m + 1 < desc.n_mats && grow0 >= desc.cum_out[m + 1]) { ++m; }
+                    const int row0 = grow0 - desc.cum_out[m];
+                    const sycl::sub_group sg = ndi.get_sub_group();
+                    const sycl::uint4 * r0 = reinterpret_cast<const sycl::uint4 *>(desc.W[m] + (size_t) row0 * (size_t) n_in);
+                    const sycl::uint4 * r1 = reinterpret_cast<const sycl::uint4 *>(desc.W[m] + (size_t) (row0 + 1) * (size_t) n_in);
+                    float acc0[TB], acc1[TB];
+                    #pragma unroll
+                    for (int t = 0; t < TB; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+                    if (x_aligned) {
+                        const int x_str4 = x_stride >> 2;
+                        const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                        for (int k8 = ln; k8 < n_u4; k8 += 16) {
+                            const sycl::uint4 w0 = r0[k8];
+                            const sycl::uint4 w1 = r1[k8];
+                            #pragma unroll
+                            for (int t = 0; t < TB; ++t) {
+                                const size_t off = (size_t) t * (size_t) x_str4 + (size_t) k8 * 2u;
+                                const sycl::float4 x0 = xf4[off];
+                                const sycl::float4 x1 = xf4[off + 1u];
+                                acc0[t] = nc_bf16_u4_dot_f32(w0, x0, x1, acc0[t]);
+                                acc1[t] = nc_bf16_u4_dot_f32(w1, x0, x1, acc1[t]);
+                            }
+                        }
+                    } else {
+                        for (int k8 = ln; k8 < n_u4; k8 += 16) {
+                            const sycl::uint4 w0 = r0[k8];
+                            const sycl::uint4 w1 = r1[k8];
+                            #pragma unroll
+                            for (int t = 0; t < TB; ++t) {
+                                const float * xp = x + (size_t) t * (size_t) x_stride + (size_t) k8 * 8u;
+                                const sycl::float4 x0(xp[0], xp[1], xp[2], xp[3]);
+                                const sycl::float4 x1(xp[4], xp[5], xp[6], xp[7]);
+                                acc0[t] = nc_bf16_u4_dot_f32(w0, x0, x1, acc0[t]);
+                                acc1[t] = nc_bf16_u4_dot_f32(w1, x0, x1, acc1[t]);
+                            }
+                        }
+                    }
+                    float * ym = desc.y[m];
+                    const int ysm = desc.y_stride[m];
+                    #pragma unroll
+                    for (int t = 0; t < TB; ++t) {
+                        const float s0 = sycl::reduce_over_group(sg, acc0[t], sycl::plus<float>());
+                        const float s1 = sycl::reduce_over_group(sg, acc1[t], sycl::plus<float>());
+                        if (ln == 0) {
+                            ym[(size_t) t * (size_t) ysm + (size_t) row0]     = s0;
+                            ym[(size_t) t * (size_t) ysm + (size_t) row0 + 1] = s1;
+                        }
+                    }
+                });
+        });
+        return;
+    }
+    const size_t gx = (size_t) ((tot + 15) / 16);
 
     q.submit([&](sycl::handler & cgh) {
         cgh.parallel_for<nc_sycl_k_gemv_bf16_multi_tn<TB>>(
@@ -798,10 +936,115 @@ void launch_fp32_gemv_q8_0_tn_impl(sycl::queue & q, const int32_t * Wq, const ui
                                    float * y, int y_stride, int n_out, int n_in) {
     constexpr int NT = 256;
     const int nb = n_in >> 5;
-    const size_t gx = (size_t) ((n_out + 15) / 16);
     const bool x_aligned = (((uintptr_t) x & 15u) == 0u) && ((x_stride & 3) == 0);
     const sycl::int4 * Wq4 = reinterpret_cast<const sycl::int4 *>(Wq);
 
+    // 2 rows per sub-group halves L1 x-vector traffic for T=2..4 (bit-exact FP32, +43%..+75% on Arc B580).
+    if (n_out >= 1024 && (n_out & 1) == 0 && TB <= 4) {
+        const size_t gx = (size_t) ((n_out + 31) / 32);
+        q.submit([&](sycl::handler & cgh) {
+            cgh.parallel_for<nc_sycl_k_gemv_q8_tn_2r<TB, RELU2>>(
+                make_range3(gx, 1u, 1u, (size_t) NT),
+                [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT),
+                                            sycl::device_has(sycl::aspect::fp16)]] {
+                    const int tid  = (int) ndi.get_local_id(2);
+                    const int sgi  = tid >> 4;
+                    const int ln   = tid & 15;
+                    const int row0 = (int) ndi.get_group(2) * 32 + sgi * 2;
+                    if (row0 >= n_out) { return; }
+                    const sycl::sub_group sg = ndi.get_sub_group();
+                    const sycl::int4 * rq0 = Wq4 + (size_t) row0 * (size_t) (nb * 2);
+                    const sycl::int4 * rq1 = rq0 + (size_t) (nb * 2);
+                    const uint16_t *   rd0 = Wd + (size_t) row0 * (size_t) nb;
+                    const uint16_t *   rd1 = rd0 + (size_t) nb;
+                    const int blk_off = ln >> 1;
+                    const int half_b  = ln & 1;
+                    float acc0[TB], acc1[TB];
+                    #pragma unroll
+                    for (int t = 0; t < TB; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+                    if (x_aligned) {
+                        const int x_str4 = x_stride >> 2;
+                        const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(rd1[bi]));
+                                const size_t wi = (size_t) bi * 2u + (size_t) half_b;
+                                const sycl::int4 w0 = rq0[wi];
+                                const sycl::int4 w1 = rq1[wi];
+                                const size_t x4_base = (size_t) bi * 8u + (size_t) half_b * 4u;
+                                #pragma unroll
+                                for (int t = 0; t < TB; ++t) {
+                                    const size_t off = (size_t) t * (size_t) x_str4 + x4_base;
+                                    const sycl::float4 x0 = xf4[off + 0u];
+                                    const sycl::float4 x1 = xf4[off + 1u];
+                                    const sycl::float4 x2 = xf4[off + 2u];
+                                    const sycl::float4 x3 = xf4[off + 3u];
+                                    float p0 = nc_q8_dot4_f32_sycl(w0.x(), x0);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.y(), x1);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.z(), x2);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.w(), x3);
+                                    acc0[t]  = sycl::fma(dw0, p0, acc0[t]);
+                                    float p1 = nc_q8_dot4_f32_sycl(w1.x(), x0);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.y(), x1);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.z(), x2);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.w(), x3);
+                                    acc1[t]  = sycl::fma(dw1, p1, acc1[t]);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(rd1[bi]));
+                                const size_t wi = (size_t) bi * 2u + (size_t) half_b;
+                                const sycl::int4 w0 = rq0[wi];
+                                const sycl::int4 w1 = rq1[wi];
+                                const size_t x_col = (size_t) bi * 32u + (size_t) half_b * 16u;
+                                #pragma unroll
+                                for (int t = 0; t < TB; ++t) {
+                                    const float * xp = x + (size_t) t * (size_t) x_stride + x_col;
+                                    const sycl::float4 x0(xp[0], xp[1], xp[2], xp[3]);
+                                    const sycl::float4 x1(xp[4], xp[5], xp[6], xp[7]);
+                                    const sycl::float4 x2(xp[8], xp[9], xp[10], xp[11]);
+                                    const sycl::float4 x3(xp[12], xp[13], xp[14], xp[15]);
+                                    float p0 = nc_q8_dot4_f32_sycl(w0.x(), x0);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.y(), x1);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.z(), x2);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.w(), x3);
+                                    acc0[t]  = sycl::fma(dw0, p0, acc0[t]);
+                                    float p1 = nc_q8_dot4_f32_sycl(w1.x(), x0);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.y(), x1);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.z(), x2);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.w(), x3);
+                                    acc1[t]  = sycl::fma(dw1, p1, acc1[t]);
+                                }
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < TB; ++t) {
+                        float s0 = sycl::reduce_over_group(sg, acc0[t], sycl::plus<float>());
+                        float s1 = sycl::reduce_over_group(sg, acc1[t], sycl::plus<float>());
+                        if (ln == 0) {
+                            if constexpr (RELU2) {
+                                s0 = nc_sycl_clamped_relu2(s0);
+                                s1 = nc_sycl_clamped_relu2(s1);
+                            }
+                            y[(size_t) t * (size_t) y_stride + (size_t) row0]     = s0;
+                            y[(size_t) t * (size_t) y_stride + (size_t) row0 + 1] = s1;
+                        }
+                    }
+                });
+        });
+        return;
+    }
+
+    const size_t gx = (size_t) ((n_out + 15) / 16);
     q.submit([&](sycl::handler & cgh) {
         cgh.parallel_for<nc_sycl_k_gemv_q8_tn<TB, RELU2>>(
             make_range3(gx, 1u, 1u, (size_t) NT),
@@ -879,9 +1122,117 @@ void launch_fp32_gemv_q8_0_multi_tn_impl(sycl::queue & q, const nc_sycl::Q8Multi
     if (tot <= 0) { return; }
     constexpr int NT = 256;
     const int nb = n_in >> 5;
-    const size_t gx = (size_t) ((tot + 15) / 16);
     const bool x_aligned = (((uintptr_t) x & 15u) == 0u) && ((x_stride & 3) == 0);
+    bool all_even = (tot >= 1024 && TB <= 4);
+    for (int i = 0; all_even && i < desc.n_mats; ++i) {
+        if ((desc.n_out[i] & 1) != 0) { all_even = false; }
+    }
+    if (all_even) {
+        const size_t gx = (size_t) ((tot + 31) / 32);
+        q.submit([&](sycl::handler & cgh) {
+            cgh.parallel_for<nc_sycl_k_gemv_q8_multi_tn_2r<TB>>(
+                make_range3(gx, 1u, 1u, (size_t) NT),
+                [=](sycl::nd_item<3> ndi) [[sycl::reqd_sub_group_size(16), sycl::reqd_work_group_size(1, 1, NT),
+                                            sycl::device_has(sycl::aspect::fp16)]] {
+                    const int tid   = (int) ndi.get_local_id(2);
+                    const int sgi   = tid >> 4;
+                    const int ln    = tid & 15;
+                    const int grow0 = (int) ndi.get_group(2) * 32 + sgi * 2;
+                    if (grow0 >= tot) { return; }
+                    int m = 0;
+                    while (m + 1 < desc.n_mats && grow0 >= desc.cum_out[m + 1]) { ++m; }
+                    const int row0 = grow0 - desc.cum_out[m];
+                    const sycl::sub_group sg = ndi.get_sub_group();
+                    const sycl::int4 * rq0 = reinterpret_cast<const sycl::int4 *>(desc.Wq[m]) + (size_t) row0 * (size_t) (nb * 2);
+                    const sycl::int4 * rq1 = rq0 + (size_t) (nb * 2);
+                    const uint16_t *   rd0 = desc.Wd[m] + (size_t) row0 * (size_t) nb;
+                    const uint16_t *   rd1 = rd0 + (size_t) nb;
+                    const int blk_off = ln >> 1;
+                    const int half_b  = ln & 1;
+                    float acc0[TB], acc1[TB];
+                    #pragma unroll
+                    for (int t = 0; t < TB; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
 
+                    if (x_aligned) {
+                        const int x_str4 = x_stride >> 2;
+                        const sycl::float4 * xf4 = reinterpret_cast<const sycl::float4 *>(x);
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(rd1[bi]));
+                                const size_t wi = (size_t) bi * 2u + (size_t) half_b;
+                                const sycl::int4 w0 = rq0[wi];
+                                const sycl::int4 w1 = rq1[wi];
+                                const size_t x4_base = (size_t) bi * 8u + (size_t) half_b * 4u;
+                                #pragma unroll
+                                for (int t = 0; t < TB; ++t) {
+                                    const size_t off = (size_t) t * (size_t) x_str4 + x4_base;
+                                    const sycl::float4 x0 = xf4[off + 0u];
+                                    const sycl::float4 x1 = xf4[off + 1u];
+                                    const sycl::float4 x2 = xf4[off + 2u];
+                                    const sycl::float4 x3 = xf4[off + 3u];
+                                    float p0 = nc_q8_dot4_f32_sycl(w0.x(), x0);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.y(), x1);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.z(), x2);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.w(), x3);
+                                    acc0[t]  = sycl::fma(dw0, p0, acc0[t]);
+                                    float p1 = nc_q8_dot4_f32_sycl(w1.x(), x0);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.y(), x1);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.z(), x2);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.w(), x3);
+                                    acc1[t]  = sycl::fma(dw1, p1, acc1[t]);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int b = 0; b < nb; b += 8) {
+                            const int bi = b + blk_off;
+                            if (bi < nb) {
+                                const float dw0 = static_cast<float>(sycl::bit_cast<sycl::half>(rd0[bi]));
+                                const float dw1 = static_cast<float>(sycl::bit_cast<sycl::half>(rd1[bi]));
+                                const size_t wi = (size_t) bi * 2u + (size_t) half_b;
+                                const sycl::int4 w0 = rq0[wi];
+                                const sycl::int4 w1 = rq1[wi];
+                                const size_t x_col = (size_t) bi * 32u + (size_t) half_b * 16u;
+                                #pragma unroll
+                                for (int t = 0; t < TB; ++t) {
+                                    const float * xp = x + (size_t) t * (size_t) x_stride + x_col;
+                                    const sycl::float4 x0(xp[0], xp[1], xp[2], xp[3]);
+                                    const sycl::float4 x1(xp[4], xp[5], xp[6], xp[7]);
+                                    const sycl::float4 x2(xp[8], xp[9], xp[10], xp[11]);
+                                    const sycl::float4 x3(xp[12], xp[13], xp[14], xp[15]);
+                                    float p0 = nc_q8_dot4_f32_sycl(w0.x(), x0);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.y(), x1);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.z(), x2);
+                                    p0      += nc_q8_dot4_f32_sycl(w0.w(), x3);
+                                    acc0[t]  = sycl::fma(dw0, p0, acc0[t]);
+                                    float p1 = nc_q8_dot4_f32_sycl(w1.x(), x0);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.y(), x1);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.z(), x2);
+                                    p1      += nc_q8_dot4_f32_sycl(w1.w(), x3);
+                                    acc1[t]  = sycl::fma(dw1, p1, acc1[t]);
+                                }
+                            }
+                        }
+                    }
+                    float * ym = desc.y[m];
+                    const int ysm = desc.y_stride[m];
+                    #pragma unroll
+                    for (int t = 0; t < TB; ++t) {
+                        const float s0 = sycl::reduce_over_group(sg, acc0[t], sycl::plus<float>());
+                        const float s1 = sycl::reduce_over_group(sg, acc1[t], sycl::plus<float>());
+                        if (ln == 0) {
+                            ym[(size_t) t * (size_t) ysm + (size_t) row0]     = s0;
+                            ym[(size_t) t * (size_t) ysm + (size_t) row0 + 1] = s1;
+                        }
+                    }
+                });
+        });
+        return;
+    }
+
+    const size_t gx = (size_t) ((tot + 15) / 16);
     q.submit([&](sycl::handler & cgh) {
         cgh.parallel_for<nc_sycl_k_gemv_q8_multi_tn<TB>>(
             make_range3(gx, 1u, 1u, (size_t) NT),
@@ -1259,15 +1610,15 @@ void launch_xmx_moe_up_grouped(sycl::queue & q,
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     using half_t = sycl::half;
 
-    constexpr int NT   = 128;  // 8 sub-groups of 16 -> 64 rows x 32 tokens tile
+    constexpr int NT   = 256;  // 16 sub-groups of 16 -> 4x4 grid of 16x16 tiles (64 rows x 64 tokens)
     constexpr int BM   = 64;
-    constexpr int BN   = 32;
+    constexpr int BN   = 64;
     constexpr int WSTR = 36;   // 32 + 4 half padding (8B aligned, bank-conflict-free)
     constexpr int XSTR = 36;
     constexpr size_t kSmWBytes = (size_t) BM * WSTR * sizeof(half_t);  // 4608 B
-    constexpr size_t kSmXBytes = (size_t) BN * XSTR * sizeof(half_t);  // 2304 B
-    constexpr size_t kMetaOff  = kSmWBytes + kSmXBytes;                // 6912 B (>= 8 * 128 * 4 = 4096 B epilogue buf)
-    constexpr size_t kLdsBytes = kMetaOff + (size_t) BN * sizeof(int32_t) + (size_t) BN * sizeof(float);  // 7168 B
+    constexpr size_t kSmXBytes = (size_t) BN * XSTR * sizeof(half_t);  // 4608 B
+    constexpr size_t kMetaOff  = kSmWBytes + kSmXBytes;                // 9216 B (>= 16 * 128 * 4 = 8192 B wb)
+    constexpr size_t kLdsBytes = kMetaOff + (size_t) BN * sizeof(int32_t) + (size_t) BN * sizeof(float);  // 9728 B
 
     const int nb = n_in >> 5;
     const size_t gx = (size_t) ((n_out + BM - 1) / BM);
@@ -1283,7 +1634,7 @@ void launch_xmx_moe_up_grouped(sycl::queue & q,
                 const int row0     = (int) ndi.get_group(2) * BM;
                 const int tile_idx = (int) ndi.get_group(1);
                 const int tid      = (int) ndi.get_local_id(2);
-                const int sgi      = tid >> 4;   // 0..7
+                const int sgi      = tid >> 4;   // 0..15
                 const int ln       = tid & 15;   // 0..15
                 const sycl::sub_group sg = ndi.get_sub_group();
 
@@ -1310,8 +1661,8 @@ void launch_xmx_moe_up_grouped(sycl::queue & q,
                 }
                 sycl::group_barrier(ndi.get_group());
 
-                const int sg_m = sgi >> 1;  // 0..3 -> 16 rows each
-                const int sg_n = sgi & 1;   // 0..1 -> 16 tokens each
+                const int sg_m = sgi >> 2;  // 0..3 -> 16 rows each
+                const int sg_n = sgi & 3;   // 0..3 -> 16 tokens each
                 const int y0   = sg_m * 16;
                 const int x0   = sg_n * 16;
 
@@ -1323,8 +1674,8 @@ void launch_xmx_moe_up_grouped(sycl::queue & q,
 
                 for (int b = 0; b < nb; ++b) {
                     #pragma unroll
-                    for (int ri = 0; ri < 8; ++ri) {
-                        const int r_loc = sgi * 8 + ri;
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const int r_loc = sgi * 4 + ri;
                         const int gr    = row0 + r_loc;
                         if (gr < n_out) {
                             const uint8_t * blk = exp_base + ((size_t) gr * (size_t) nb + (size_t) b) * 17u;
@@ -1429,9 +1780,9 @@ void launch_xmx_moe_down_grouped(sycl::queue & q,
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     using half_t = sycl::half;
 
-    constexpr int NT   = 128;
+    constexpr int NT   = 256;
     constexpr int BM   = 64;
-    constexpr int BN   = 32;
+    constexpr int BN   = 64;
     constexpr int WSTR = 36;
     constexpr int XSTR = 36;
     constexpr size_t kSmWBytes = (size_t) BM * WSTR * sizeof(half_t);
@@ -1479,8 +1830,8 @@ void launch_xmx_moe_down_grouped(sycl::queue & q,
                 }
                 sycl::group_barrier(ndi.get_group());
 
-                const int sg_m = sgi >> 1;
-                const int sg_n = sgi & 1;
+                const int sg_m = sgi >> 2;
+                const int sg_n = sgi & 3;
                 const int y0   = sg_m * 16;
                 const int x0   = sg_n * 16;
 
@@ -1492,8 +1843,8 @@ void launch_xmx_moe_down_grouped(sycl::queue & q,
 
                 for (int b = 0; b < nb; ++b) {
                     #pragma unroll
-                    for (int ri = 0; ri < 8; ++ri) {
-                        const int r_loc = sgi * 8 + ri;
+                    for (int ri = 0; ri < 4; ++ri) {
+                        const int r_loc = sgi * 4 + ri;
                         const int gr    = row0 + r_loc;
                         if (gr < n_out) {
                             const uint8_t * blk = exp_base + ((size_t) gr * (size_t) nb + (size_t) b) * 17u;
@@ -2041,17 +2392,20 @@ void launch_xmx_iq_moe_up_impl(sycl::queue & q,
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     using half_t = sycl::half;
 
-    constexpr int NT   = 128;
+    constexpr int NT   = 256;
     constexpr int BM   = 64;
-    constexpr int BN   = 32;
+    constexpr int BN   = 64;
     constexpr int WSTR = 36;
     constexpr int XSTR = 36;
-    constexpr size_t kSmWBytes = (size_t) BM * WSTR * sizeof(half_t);
-    constexpr size_t kSmXBytes = (size_t) BN * XSTR * sizeof(half_t);
-    constexpr size_t kMetaOff  = kSmWBytes + kSmXBytes;
-    constexpr size_t kLdsBytes = kMetaOff + (size_t) BN * sizeof(int32_t) + (size_t) BN * sizeof(float);
+    constexpr size_t kSmWBytes  = (size_t) BM * WSTR * sizeof(half_t);
+    constexpr size_t kSmXBytes  = (size_t) BN * XSTR * sizeof(half_t);
+    constexpr size_t kMetaOff   = kSmWBytes + kSmXBytes;
+    constexpr size_t kGridOff   = kMetaOff + (size_t) BN * sizeof(int32_t) + (size_t) BN * sizeof(float);
+    constexpr size_t kGridBytes = (TYPE == nc::T_IQ3_S) ? (512u * sizeof(uint32_t))
+                                : (TYPE == nc::T_IQ3_XXS) ? (256u * sizeof(uint32_t))
+                                : 0u;
+    constexpr size_t kLdsBytes  = kGridOff + kGridBytes;
 
-    const int nb32  = n_in >> 5;
     const int nb256 = n_in >> 8;
     const size_t rbytes = (size_t) nb256 * SyclIqTraits<TYPE>::B;
     const size_t gx = (size_t) ((n_out + BM - 1) / BM);
@@ -2080,7 +2434,14 @@ void launch_xmx_iq_moe_up_impl(sycl::queue & q,
                 half_t *  smX    = reinterpret_cast<half_t *>(raw + kSmWBytes);
                 int32_t * s_toks = reinterpret_cast<int32_t *>(raw + kMetaOff);
                 float *   s_xsc  = reinterpret_cast<float *>(raw + kMetaOff + (size_t) BN * sizeof(int32_t));
+                uint32_t * smGrid = reinterpret_cast<uint32_t *>(raw + kGridOff);
 
+                if constexpr (TYPE == nc::T_IQ3_S) {
+                    smGrid[tid]       = iq3s_grid[tid];
+                    smGrid[tid + 256] = iq3s_grid[tid + 256];
+                } else if constexpr (TYPE == nc::T_IQ3_XXS) {
+                    smGrid[tid]       = iq3xxs_grid[tid];
+                }
                 if (tid < BN) {
                     if (tid < tile.m_tile) {
                         const int32_t pair = wave_pairs_d[tile.p0 + tile.n0 + tid];
@@ -2094,12 +2455,16 @@ void launch_xmx_iq_moe_up_impl(sycl::queue & q,
                 }
                 sycl::group_barrier(ndi.get_group());
 
-                const int sg_m = sgi >> 1;
-                const int sg_n = sgi & 1;
+                const int sg_m = sgi >> 2;
+                const int sg_n = sgi & 3;
                 const int y0   = sg_m * 16;
                 const int x0   = sg_n * 16;
-                const int w_r0 = tid >> 2;   // 0..31
+                const int w_r0 = tid >> 2;   // 0..63 (1 row per 4 threads!)
                 const int w_l  = tid & 3;    // 0..3 (8 elems)
+                const int w_gr = row0 + w_r0;
+                const bool w_ok = (w_gr < n_out);
+                const uint8_t * w_row_base = w_ok ? (exp_base + (size_t) w_gr * rbytes) : nullptr;
+                half_t * wd = smW + w_r0 * WSTR + w_l * 8;
 
                 mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major>        fa;
                 mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::col_major>       fb;
@@ -2107,20 +2472,45 @@ void launch_xmx_iq_moe_up_impl(sycl::queue & q,
                 mx::joint_matrix_fill(sg, d0, 0.0f);
                 mx::joint_matrix_fill(sg, d1, 0.0f);
 
-                for (int b = 0; b < nb32; ++b) {
-                    const int sb = b >> 3;
-                    const int ib = b & 7;
-                    #pragma unroll
-                    for (int ri = 0; ri < 2; ++ri) {
-                        const int r_loc = w_r0 + ri * 32;
-                        const int gr    = row0 + r_loc;
-                        half_t * wd = smW + r_loc * WSTR + w_l * 8;
-                        if (gr < n_out) {
-                            const uint8_t * blk = exp_base + (size_t) gr * rbytes + (size_t) sb * SyclIqTraits<TYPE>::B;
-                            const float d_raw = sycl_iq_load_f16(blk);
+                for (int sb = 0; sb < nb256; ++sb) {
+                    const uint8_t * blk = w_ok ? (w_row_base + (size_t) sb * SyclIqTraits<TYPE>::B) : nullptr;
+                    const float d_raw = w_ok ? sycl_iq_load_f16(blk) : 0.0f;
+                    uint32_t sc_all = 0u, hb_lo = 0u, hb_hi = 0u;
+                    if constexpr (TYPE == nc::T_IQ3_S) {
+                        if (w_ok) {
+                            sc_all = sycl_iq_ld_u32(blk + 106);
+                            hb_lo  = sycl_iq_ld_u32(blk + 66);
+                            hb_hi  = sycl_iq_ld_u32(blk + 70);
+                        }
+                    }
+                    for (int ib = 0; ib < 8; ++ib) {
+                        const int b = sb * 8 + ib;
+                        if (w_ok) {
                             int32_t wlo = 0, whi = 0;
                             float   db = 0.0f;
-                            sycl_iq_decode8<TYPE>(blk, d_raw, ib, w_l, wlo, whi, db);
+                            if constexpr (TYPE == nc::T_IQ3_S) {
+                                const int      s   = (int) ((sc_all >> (4 * ib)) & 15u);
+                                db = d_raw * (float) (1 + 2 * s);
+                                const uint32_t hb  = ((ib < 4 ? hb_lo : hb_hi) >> (8 * (ib & 3))) & 0xffu;
+                                const uint16_t q2  = sycl_iq_ld_u16(blk + 2 + 8 * ib + 2 * w_l);
+                                const uint32_t sgn = blk[74 + 4 * ib + w_l];
+                                const uint32_t g0  = smGrid[(q2 & 0xffu) | ((hb << (8 - 2 * w_l)) & 256u)];
+                                const uint32_t g1  = smGrid[(q2 >> 8)    | ((hb << (7 - 2 * w_l)) & 256u)];
+                                wlo = sycl_iq_sgn4(g0, sgn);
+                                whi = sycl_iq_sgn4(g1, sgn >> 4);
+                            } else if constexpr (TYPE == nc::T_IQ3_XXS) {
+                                const float    d   = d_raw * 0.25f;
+                                const uint32_t aux = sycl_iq_ld_u32(blk + 66 + 4 * ib);
+                                db = d * (float) (2 * (int) (aux >> 28) + 1);
+                                const uint32_t sgn = sycl_iq_ksigns8(aux >> (7 * w_l));
+                                const uint16_t q2  = sycl_iq_ld_u16(blk + 2 + 8 * ib + 2 * w_l);
+                                const uint32_t g0  = smGrid[q2 & 0xffu];
+                                const uint32_t g1  = smGrid[q2 >> 8];
+                                wlo = sycl_iq_sgn4(g0, sgn);
+                                whi = sycl_iq_sgn4(g1, sgn >> 4);
+                            } else {
+                                sycl_iq_decode8<TYPE>(blk, d_raw, ib, w_l, wlo, whi, db);
+                            }
                             const float d16 = db * 16.0f;
                             #pragma unroll
                             for (int j = 0; j < 4; ++j) {
@@ -2133,30 +2523,30 @@ void launch_xmx_iq_moe_up_impl(sycl::queue & q,
                             #pragma unroll
                             for (int j = 0; j < 8; ++j) { wd[j] = half_t(0.0f); }
                         }
-                    }
-                    #pragma unroll
-                    for (int ti = 0; ti < 4; ++ti) {
-                        const int t_loc = sgi * 4 + ti;
-                        if (t_loc < tile.m_tile) {
-                            const half_t * xr = x16 + (size_t) s_toks[t_loc] * (size_t) n_in + (size_t) b * 32u;
-                            smX[t_loc * XSTR + ln]      = xr[ln];
-                            smX[t_loc * XSTR + 16 + ln] = xr[16 + ln];
-                        } else {
-                            smX[t_loc * XSTR + ln]      = half_t(0.0f);
-                            smX[t_loc * XSTR + 16 + ln] = half_t(0.0f);
+                        #pragma unroll
+                        for (int ti = 0; ti < 4; ++ti) {
+                            const int t_loc = sgi * 4 + ti;
+                            if (t_loc < tile.m_tile) {
+                                const half_t * xr = x16 + (size_t) s_toks[t_loc] * (size_t) n_in + (size_t) b * 32u;
+                                smX[t_loc * XSTR + ln]      = xr[ln];
+                                smX[t_loc * XSTR + 16 + ln] = xr[16 + ln];
+                            } else {
+                                smX[t_loc * XSTR + ln]      = half_t(0.0f);
+                                smX[t_loc * XSTR + 16 + ln] = half_t(0.0f);
+                            }
                         }
-                    }
-                    sycl::group_barrier(ndi.get_group());
+                        sycl::group_barrier(ndi.get_group());
 
-                    #pragma unroll
-                    for (int ks = 0; ks < 32; ks += 16) {
-                        mx::joint_matrix_load(sg, fb, nc_lptr(smX + x0 * XSTR + ks), XSTR);
-                        mx::joint_matrix_load(sg, fa, nc_lptr(smW + (y0 + 0) * WSTR + ks), WSTR);
-                        mx::joint_matrix_mad(sg, d0, fa, fb, d0);
-                        mx::joint_matrix_load(sg, fa, nc_lptr(smW + (y0 + 8) * WSTR + ks), WSTR);
-                        mx::joint_matrix_mad(sg, d1, fa, fb, d1);
+                        #pragma unroll
+                        for (int ks = 0; ks < 32; ks += 16) {
+                            mx::joint_matrix_load(sg, fb, nc_lptr(smX + x0 * XSTR + ks), XSTR);
+                            mx::joint_matrix_load(sg, fa, nc_lptr(smW + (y0 + 0) * WSTR + ks), WSTR);
+                            mx::joint_matrix_mad(sg, d0, fa, fb, d0);
+                            mx::joint_matrix_load(sg, fa, nc_lptr(smW + (y0 + 8) * WSTR + ks), WSTR);
+                            mx::joint_matrix_mad(sg, d1, fa, fb, d1);
+                        }
+                        sycl::group_barrier(ndi.get_group());
                     }
-                    sycl::group_barrier(ndi.get_group());
                 }
 
                 float * wb = reinterpret_cast<float *>(raw) + (size_t) sgi * 128u;
@@ -2222,17 +2612,20 @@ void launch_xmx_iq_moe_down_impl(sycl::queue & q,
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     using half_t = sycl::half;
 
-    constexpr int NT   = 128;
+    constexpr int NT   = 256;
     constexpr int BM   = 64;
-    constexpr int BN   = 32;
+    constexpr int BN   = 64;
     constexpr int WSTR = 36;
     constexpr int XSTR = 36;
-    constexpr size_t kSmWBytes = (size_t) BM * WSTR * sizeof(half_t);
-    constexpr size_t kSmXBytes = (size_t) BN * XSTR * sizeof(half_t);
-    constexpr size_t kMetaOff  = kSmWBytes + kSmXBytes;
-    constexpr size_t kLdsBytes = kMetaOff + (size_t) BN * sizeof(int32_t) + (size_t) BN * sizeof(float);
+    constexpr size_t kSmWBytes  = (size_t) BM * WSTR * sizeof(half_t);
+    constexpr size_t kSmXBytes  = (size_t) BN * XSTR * sizeof(half_t);
+    constexpr size_t kMetaOff   = kSmWBytes + kSmXBytes;
+    constexpr size_t kGridOff   = kMetaOff + (size_t) BN * sizeof(int32_t) + (size_t) BN * sizeof(float);
+    constexpr size_t kGridBytes = (TYPE == nc::T_IQ3_S) ? (512u * sizeof(uint32_t))
+                                : (TYPE == nc::T_IQ3_XXS) ? (256u * sizeof(uint32_t))
+                                : 0u;
+    constexpr size_t kLdsBytes  = kGridOff + kGridBytes;
 
-    const int nb32  = n_in >> 5;
     const int nb256 = n_in >> 8;
     const size_t rbytes = (size_t) nb256 * SyclIqTraits<TYPE>::B;
     const size_t gx = (size_t) ((n_out + BM - 1) / BM);
@@ -2260,7 +2653,14 @@ void launch_xmx_iq_moe_down_impl(sycl::queue & q,
                 half_t *  smX     = reinterpret_cast<half_t *>(raw + kSmWBytes);
                 int32_t * s_pairs = reinterpret_cast<int32_t *>(raw + kMetaOff);
                 float *   s_wts   = reinterpret_cast<float *>(raw + kMetaOff + (size_t) BN * sizeof(int32_t));
+                uint32_t * smGrid = reinterpret_cast<uint32_t *>(raw + kGridOff);
 
+                if constexpr (TYPE == nc::T_IQ3_S) {
+                    smGrid[tid]       = iq3s_grid[tid];
+                    smGrid[tid + 256] = iq3s_grid[tid + 256];
+                } else if constexpr (TYPE == nc::T_IQ3_XXS) {
+                    smGrid[tid]       = iq3xxs_grid[tid];
+                }
                 const int p_base = tile.p0 + tile.n0;
                 if (tid < BN) {
                     if (tid < tile.m_tile) {
@@ -2274,12 +2674,16 @@ void launch_xmx_iq_moe_down_impl(sycl::queue & q,
                 }
                 sycl::group_barrier(ndi.get_group());
 
-                const int sg_m = sgi >> 1;
-                const int sg_n = sgi & 1;
+                const int sg_m = sgi >> 2;
+                const int sg_n = sgi & 3;
                 const int y0   = sg_m * 16;
                 const int x0   = sg_n * 16;
                 const int w_r0 = tid >> 2;
                 const int w_l  = tid & 3;
+                const int w_gr = row0 + w_r0;
+                const bool w_ok = (w_gr < n_out);
+                const uint8_t * w_row_base = w_ok ? (exp_base + (size_t) w_gr * rbytes) : nullptr;
+                half_t * wd = smW + w_r0 * WSTR + w_l * 8;
 
                 mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major>        fa;
                 mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::col_major>       fb;
@@ -2287,20 +2691,45 @@ void launch_xmx_iq_moe_down_impl(sycl::queue & q,
                 mx::joint_matrix_fill(sg, d0, 0.0f);
                 mx::joint_matrix_fill(sg, d1, 0.0f);
 
-                for (int b = 0; b < nb32; ++b) {
-                    const int sb = b >> 3;
-                    const int ib = b & 7;
-                    #pragma unroll
-                    for (int ri = 0; ri < 2; ++ri) {
-                        const int r_loc = w_r0 + ri * 32;
-                        const int gr    = row0 + r_loc;
-                        half_t * wd = smW + r_loc * WSTR + w_l * 8;
-                        if (gr < n_out) {
-                            const uint8_t * blk = exp_base + (size_t) gr * rbytes + (size_t) sb * SyclIqTraits<TYPE>::B;
-                            const float d_raw = sycl_iq_load_f16(blk);
+                for (int sb = 0; sb < nb256; ++sb) {
+                    const uint8_t * blk = w_ok ? (w_row_base + (size_t) sb * SyclIqTraits<TYPE>::B) : nullptr;
+                    const float d_raw = w_ok ? sycl_iq_load_f16(blk) : 0.0f;
+                    uint32_t sc_all = 0u, hb_lo = 0u, hb_hi = 0u;
+                    if constexpr (TYPE == nc::T_IQ3_S) {
+                        if (w_ok) {
+                            sc_all = sycl_iq_ld_u32(blk + 106);
+                            hb_lo  = sycl_iq_ld_u32(blk + 66);
+                            hb_hi  = sycl_iq_ld_u32(blk + 70);
+                        }
+                    }
+                    for (int ib = 0; ib < 8; ++ib) {
+                        const int b = sb * 8 + ib;
+                        if (w_ok) {
                             int32_t wlo = 0, whi = 0;
                             float   db = 0.0f;
-                            sycl_iq_decode8<TYPE>(blk, d_raw, ib, w_l, wlo, whi, db);
+                            if constexpr (TYPE == nc::T_IQ3_S) {
+                                const int      s   = (int) ((sc_all >> (4 * ib)) & 15u);
+                                db = d_raw * (float) (1 + 2 * s);
+                                const uint32_t hb  = ((ib < 4 ? hb_lo : hb_hi) >> (8 * (ib & 3))) & 0xffu;
+                                const uint16_t q2  = sycl_iq_ld_u16(blk + 2 + 8 * ib + 2 * w_l);
+                                const uint32_t sgn = blk[74 + 4 * ib + w_l];
+                                const uint32_t g0  = smGrid[(q2 & 0xffu) | ((hb << (8 - 2 * w_l)) & 256u)];
+                                const uint32_t g1  = smGrid[(q2 >> 8)    | ((hb << (7 - 2 * w_l)) & 256u)];
+                                wlo = sycl_iq_sgn4(g0, sgn);
+                                whi = sycl_iq_sgn4(g1, sgn >> 4);
+                            } else if constexpr (TYPE == nc::T_IQ3_XXS) {
+                                const float    d   = d_raw * 0.25f;
+                                const uint32_t aux = sycl_iq_ld_u32(blk + 66 + 4 * ib);
+                                db = d * (float) (2 * (int) (aux >> 28) + 1);
+                                const uint32_t sgn = sycl_iq_ksigns8(aux >> (7 * w_l));
+                                const uint16_t q2  = sycl_iq_ld_u16(blk + 2 + 8 * ib + 2 * w_l);
+                                const uint32_t g0  = smGrid[q2 & 0xffu];
+                                const uint32_t g1  = smGrid[q2 >> 8];
+                                wlo = sycl_iq_sgn4(g0, sgn);
+                                whi = sycl_iq_sgn4(g1, sgn >> 4);
+                            } else {
+                                sycl_iq_decode8<TYPE>(blk, d_raw, ib, w_l, wlo, whi, db);
+                            }
                             const float d16 = db * 16.0f;
                             #pragma unroll
                             for (int j = 0; j < 4; ++j) {
@@ -2313,30 +2742,30 @@ void launch_xmx_iq_moe_down_impl(sycl::queue & q,
                             #pragma unroll
                             for (int j = 0; j < 8; ++j) { wd[j] = half_t(0.0f); }
                         }
-                    }
-                    #pragma unroll
-                    for (int ti = 0; ti < 4; ++ti) {
-                        const int t_loc = sgi * 4 + ti;
-                        if (t_loc < tile.m_tile) {
-                            const half_t * xr = exp_up16 + (size_t) (p_base + t_loc) * (size_t) n_in + (size_t) b * 32u;
-                            smX[t_loc * XSTR + ln]      = xr[ln];
-                            smX[t_loc * XSTR + 16 + ln] = xr[16 + ln];
-                        } else {
-                            smX[t_loc * XSTR + ln]      = half_t(0.0f);
-                            smX[t_loc * XSTR + 16 + ln] = half_t(0.0f);
+                        #pragma unroll
+                        for (int ti = 0; ti < 4; ++ti) {
+                            const int t_loc = sgi * 4 + ti;
+                            if (t_loc < tile.m_tile) {
+                                const half_t * xr = exp_up16 + (size_t) (p_base + t_loc) * (size_t) n_in + (size_t) b * 32u;
+                                smX[t_loc * XSTR + ln]      = xr[ln];
+                                smX[t_loc * XSTR + 16 + ln] = xr[16 + ln];
+                            } else {
+                                smX[t_loc * XSTR + ln]      = half_t(0.0f);
+                                smX[t_loc * XSTR + 16 + ln] = half_t(0.0f);
+                            }
                         }
-                    }
-                    sycl::group_barrier(ndi.get_group());
+                        sycl::group_barrier(ndi.get_group());
 
-                    #pragma unroll
-                    for (int ks = 0; ks < 32; ks += 16) {
-                        mx::joint_matrix_load(sg, fb, nc_lptr(smX + x0 * XSTR + ks), XSTR);
-                        mx::joint_matrix_load(sg, fa, nc_lptr(smW + (y0 + 0) * WSTR + ks), WSTR);
-                        mx::joint_matrix_mad(sg, d0, fa, fb, d0);
-                        mx::joint_matrix_load(sg, fa, nc_lptr(smW + (y0 + 8) * WSTR + ks), WSTR);
-                        mx::joint_matrix_mad(sg, d1, fa, fb, d1);
+                        #pragma unroll
+                        for (int ks = 0; ks < 32; ks += 16) {
+                            mx::joint_matrix_load(sg, fb, nc_lptr(smX + x0 * XSTR + ks), XSTR);
+                            mx::joint_matrix_load(sg, fa, nc_lptr(smW + (y0 + 0) * WSTR + ks), WSTR);
+                            mx::joint_matrix_mad(sg, d0, fa, fb, d0);
+                            mx::joint_matrix_load(sg, fa, nc_lptr(smW + (y0 + 8) * WSTR + ks), WSTR);
+                            mx::joint_matrix_mad(sg, d1, fa, fb, d1);
+                        }
+                        sycl::group_barrier(ndi.get_group());
                     }
-                    sycl::group_barrier(ndi.get_group());
                 }
 
                 float * wb = reinterpret_cast<float *>(raw) + (size_t) sgi * 128u;
@@ -2420,21 +2849,34 @@ void launch_fp32_iq_moe_up_t1_impl(sycl::queue & q,
                 }
                 if (row >= n_out) { return; }
 
-                const float * xsrc = use_slm ? sx : x_d;
                 const uint8_t * r = exp_base + (size_t) row * (size_t) nb256 * SyclIqTraits<TYPE>::B;
                 const int ib = ln >> 1;
                 const int l0 = (ln & 1) * 2;
                 float acc = 0.0f;
-                for (int b = 0; b < nb256; ++b) {
-                    const uint8_t * blk = r + (size_t) b * SyclIqTraits<TYPE>::B;
-                    const float d_raw = sycl::group_broadcast(sg, ln == 0 ? sycl_iq_load_f16(blk) : 0.0f, 0);
-                    const float * xb  = xsrc + (size_t) b * 256u + (size_t) ln * 16u;
-                    int32_t wlo = 0, whi = 0;
-                    float   db = 0.0f;
-                    sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0, wlo, whi, db);
-                    acc += sycl_iq_dot8_f32(wlo, whi, db, xb);
-                    sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0 + 1, wlo, whi, db);
-                    acc += sycl_iq_dot8_f32(wlo, whi, db, xb + 8);
+                if (use_slm) {
+                    for (int b = 0; b < nb256; ++b) {
+                        const uint8_t * blk = r + (size_t) b * SyclIqTraits<TYPE>::B;
+                        const float d_raw = sycl::group_broadcast(sg, ln == 0 ? sycl_iq_load_f16(blk) : 0.0f, 0);
+                        const float * xb  = sx + (size_t) b * 256u + (size_t) ln * 16u;
+                        int32_t wlo = 0, whi = 0;
+                        float   db = 0.0f;
+                        sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0, wlo, whi, db);
+                        acc += sycl_iq_dot8_f32(wlo, whi, db, xb);
+                        sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0 + 1, wlo, whi, db);
+                        acc += sycl_iq_dot8_f32(wlo, whi, db, xb + 8);
+                    }
+                } else {
+                    for (int b = 0; b < nb256; ++b) {
+                        const uint8_t * blk = r + (size_t) b * SyclIqTraits<TYPE>::B;
+                        const float d_raw = sycl::group_broadcast(sg, ln == 0 ? sycl_iq_load_f16(blk) : 0.0f, 0);
+                        const float * xb  = x_d + (size_t) b * 256u + (size_t) ln * 16u;
+                        int32_t wlo = 0, whi = 0;
+                        float   db = 0.0f;
+                        sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0, wlo, whi, db);
+                        acc += sycl_iq_dot8_f32(wlo, whi, db, xb);
+                        sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0 + 1, wlo, whi, db);
+                        acc += sycl_iq_dot8_f32(wlo, whi, db, xb + 8);
+                    }
                 }
                 const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
                 if (ln == 0) {
@@ -2479,22 +2921,35 @@ void launch_fp32_iq_moe_down_t1_impl(sycl::queue & q,
                 }
                 if (row >= n_out) { return; }
 
-                const float * xsrc = use_slm ? sx : xslot;
                 const float wt = wts_d[slot];
                 const uint8_t * r = exp_base + (size_t) row * (size_t) nb256 * SyclIqTraits<TYPE>::B;
                 const int ib = ln >> 1;
                 const int l0 = (ln & 1) * 2;
                 float acc = 0.0f;
-                for (int b = 0; b < nb256; ++b) {
-                    const uint8_t * blk = r + (size_t) b * SyclIqTraits<TYPE>::B;
-                    const float d_raw = sycl::group_broadcast(sg, ln == 0 ? sycl_iq_load_f16(blk) : 0.0f, 0);
-                    const float * xb  = xsrc + (size_t) b * 256u + (size_t) ln * 16u;
-                    int32_t wlo = 0, whi = 0;
-                    float   db = 0.0f;
-                    sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0, wlo, whi, db);
-                    acc += sycl_iq_dot8_f32(wlo, whi, db, xb);
-                    sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0 + 1, wlo, whi, db);
-                    acc += sycl_iq_dot8_f32(wlo, whi, db, xb + 8);
+                if (use_slm) {
+                    for (int b = 0; b < nb256; ++b) {
+                        const uint8_t * blk = r + (size_t) b * SyclIqTraits<TYPE>::B;
+                        const float d_raw = sycl::group_broadcast(sg, ln == 0 ? sycl_iq_load_f16(blk) : 0.0f, 0);
+                        const float * xb  = sx + (size_t) b * 256u + (size_t) ln * 16u;
+                        int32_t wlo = 0, whi = 0;
+                        float   db = 0.0f;
+                        sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0, wlo, whi, db);
+                        acc += sycl_iq_dot8_f32(wlo, whi, db, xb);
+                        sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0 + 1, wlo, whi, db);
+                        acc += sycl_iq_dot8_f32(wlo, whi, db, xb + 8);
+                    }
+                } else {
+                    for (int b = 0; b < nb256; ++b) {
+                        const uint8_t * blk = r + (size_t) b * SyclIqTraits<TYPE>::B;
+                        const float d_raw = sycl::group_broadcast(sg, ln == 0 ? sycl_iq_load_f16(blk) : 0.0f, 0);
+                        const float * xb  = xslot + (size_t) b * 256u + (size_t) ln * 16u;
+                        int32_t wlo = 0, whi = 0;
+                        float   db = 0.0f;
+                        sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0, wlo, whi, db);
+                        acc += sycl_iq_dot8_f32(wlo, whi, db, xb);
+                        sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0 + 1, wlo, whi, db);
+                        acc += sycl_iq_dot8_f32(wlo, whi, db, xb + 8);
+                    }
                 }
                 const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
                 if (ln == 0) {
@@ -2570,12 +3025,23 @@ void launch_fp32_iq_moe_up_grouped_impl(sycl::queue & q,
                             sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0,     wlo0, whi0, db0);
                             sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0 + 1, wlo1, whi1, db1);
                             const size_t xoff = (size_t) b * 256u + (size_t) ln * 16u;
-                            #pragma unroll
-                            for (int jj = 0; jj < MB; ++jj) {
-                                if (jj < c) {
-                                    const float * xb = (use_slm ? (sx + (size_t) jj * (size_t) n_in) : xptrs[jj]) + xoff;
-                                    acc[jj] += sycl_iq_dot8_f32(wlo0, whi0, db0, xb);
-                                    acc[jj] += sycl_iq_dot8_f32(wlo1, whi1, db1, xb + 8);
+                            if (use_slm) {
+                                #pragma unroll
+                                for (int jj = 0; jj < MB; ++jj) {
+                                    if (jj < c) {
+                                        const float * xb = sx + (size_t) jj * (size_t) n_in + xoff;
+                                        acc[jj] += sycl_iq_dot8_f32(wlo0, whi0, db0, xb);
+                                        acc[jj] += sycl_iq_dot8_f32(wlo1, whi1, db1, xb + 8);
+                                    }
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int jj = 0; jj < MB; ++jj) {
+                                    if (jj < c) {
+                                        const float * xb = xptrs[jj] + xoff;
+                                        acc[jj] += sycl_iq_dot8_f32(wlo0, whi0, db0, xb);
+                                        acc[jj] += sycl_iq_dot8_f32(wlo1, whi1, db1, xb + 8);
+                                    }
                                 }
                             }
                         }
@@ -2666,12 +3132,23 @@ void launch_fp32_iq_moe_down_grouped_impl(sycl::queue & q,
                             sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0,     wlo0, whi0, db0);
                             sycl_iq_decode8<TYPE>(blk, d_raw, ib, l0 + 1, wlo1, whi1, db1);
                             const size_t xoff = (size_t) b * 256u + (size_t) ln * 16u;
-                            #pragma unroll
-                            for (int jj = 0; jj < MB; ++jj) {
-                                if (jj < c) {
-                                    const float * xb = (use_slm ? (sx + (size_t) jj * (size_t) n_in) : xptrs[jj]) + xoff;
-                                    acc[jj] += sycl_iq_dot8_f32(wlo0, whi0, db0, xb);
-                                    acc[jj] += sycl_iq_dot8_f32(wlo1, whi1, db1, xb + 8);
+                            if (use_slm) {
+                                #pragma unroll
+                                for (int jj = 0; jj < MB; ++jj) {
+                                    if (jj < c) {
+                                        const float * xb = sx + (size_t) jj * (size_t) n_in + xoff;
+                                        acc[jj] += sycl_iq_dot8_f32(wlo0, whi0, db0, xb);
+                                        acc[jj] += sycl_iq_dot8_f32(wlo1, whi1, db1, xb + 8);
+                                    }
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int jj = 0; jj < MB; ++jj) {
+                                    if (jj < c) {
+                                        const float * xb = xptrs[jj] + xoff;
+                                        acc[jj] += sycl_iq_dot8_f32(wlo0, whi0, db0, xb);
+                                        acc[jj] += sycl_iq_dot8_f32(wlo1, whi1, db1, xb + 8);
+                                    }
                                 }
                             }
                         }

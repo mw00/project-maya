@@ -427,6 +427,7 @@ inline unsigned q4a_ple_conv_2d_gy(const q4a_ple & a) {
     return (unsigned) (gy < 65535 ? gy : 65535);
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // ----------------------------------------------------------------------------------------------------------------
 // host side of the launchers (gpu/q4g_ple.cu, sycl/q4s_ple.cpp)
 
@@ -485,3 +486,4 @@ void q4g_ple_gate(q4g_stream_t s, const q4a_ple & a);
 void q4g_ple_conv(q4g_stream_t s, const q4a_ple & a);
 void q4g_ple_check();  // at context creation (rule R4): every instance runs NT threads on the current device
 #endif
+#endif  // !__METAL_VERSION__

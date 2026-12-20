@@ -388,8 +388,8 @@ namespace maya::sycl_compat {
 // the device memory this process holds (cudaMemGetInfo's figure where the driver gives no free-memory reading)
 struct DeviceBytes {
     std::mutex m;
-    std::unordered_map<void*, size_t> of;
-    size_t held = 0;
+    std::unordered_map<void*, std::pair<size_t, int>> of;
+    std::unordered_map<int, size_t> held;   // per device: one card's allocations are not the others' free memory
 };
 inline DeviceBytes& device_bytes() {
     static DeviceBytes d;
@@ -409,7 +409,9 @@ inline cudaError_t cudaMalloc(void** p, size_t bytes) {
     if (*p) {
         auto& d = maya::sycl_compat::device_bytes();
         std::lock_guard<std::mutex> lk(d.m);
-        d.of[*p] = bytes, d.held += bytes;
+        const int dev = maya::sycl_compat::current_device();
+        d.of[*p] = {bytes, dev};
+        d.held[dev] += bytes;
     }
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
 }
@@ -421,7 +423,12 @@ inline cudaError_t cudaFree(void* p) {
     if (p) {
         auto& d = maya::sycl_compat::device_bytes();
         std::lock_guard<std::mutex> lk(d.m);
-        if (const auto it = d.of.find(p); it != d.of.end()) d.held -= it->second, d.of.erase(it);
+        if (const auto it = d.of.find(p); it != d.of.end()) {
+            if (auto h = d.held.find(it->second.second); h != d.held.end()) {
+                h->second = h->second > it->second.first ? h->second - it->second.first : 0;
+            }
+            d.of.erase(it);
+        }
     }
     if (p)sycl::free(p, maya::sycl_compat::default_queue());
     return cudaSuccess;
@@ -453,15 +460,17 @@ inline cudaError_t cudaDeviceSynchronize() {
 inline cudaError_t cudaGetLastError() { return cudaSuccess; }   // (a failed launch throws: wait_and_throw reports it)
 inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
 inline const char* cudaGetErrorString(cudaError_t e) {
-    return e == cudaSuccess ? "no error" : e == cudaErrorMemoryAllocation ? "out of memory" : "error";
+    return e == cudaSuccess ? "no error" :
+           e == cudaErrorMemoryAllocation ? "out of memory" :
+           e == cudaErrorInvalidDevice ? "invalid device ordinal" : "error";
 }
 inline cudaError_t cudaGetDevice(int* d) {
     *d = maya::sycl_compat::multi_device() ? maya::sycl_compat::current_device() : 0;
     return cudaSuccess;
 }
 inline cudaError_t cudaSetDevice(int dev) {
-    if (!maya::sycl_compat::multi_device()) return cudaSuccess;   // (one device: nothing to switch)
     if (dev < 0 || dev >= maya::sycl_compat::device_count()) return cudaErrorInvalidDevice;
+    if (!maya::sycl_compat::multi_device()) return cudaSuccess;   // (one device: nothing to switch)
     maya::sycl_compat::current_device() = dev;
     return cudaSuccess;
 }
@@ -725,7 +734,7 @@ inline cudaError_t cudaMemGetInfo(size_t* fr, size_t* tot) {
     {
         auto& b = maya::sycl_compat::device_bytes();
         std::lock_guard<std::mutex> lk(b.m);
-        held = b.held;
+        if (const auto it = b.held.find(maya::sycl_compat::current_device()); it != b.held.end()) held = it->second;
     }
     *fr = *tot > held ? *tot - held : 0;
     if (d.has(sycl::aspect::ext_intel_free_memory)) {
