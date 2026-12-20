@@ -3542,3 +3542,19 @@ export requires about 38 GiB of pinnable host memory. The engine falls
 back to staged transfers if registration fails. The decode miss cache
 uses additional VRAM beyond `--expert-cache`. Measure its headroom with
 both code and prose before using a larger cache.
+
+Prompt WMMA tuning, all off by default with unchanged answers:
+`EXL3_WMMA_K3_SHAPE=1` runs the shaped WMMA down kernel for 3-bit experts.
+`MAYA_NC_EXL3_HOMOGENEOUS_WMMA=1` passes one shared layout to grouped and
+bulk WMMA jobs. `MAYA_NC_EXL3_SORT_WMMA_ROWS=1` orders bulk experts by row
+count. `MAYA_NC_EXL3_BULK_MIN_ROWS` and `MAYA_NC_EXL3_BULK_MAX_ROWS` set
+the bulk WMMA row window (16 and 64 by default; up to 1536 rows).
+
+With profile warmup and mapped decode, the experts ranked after the packed
+cache fill the mapped decode slots, and prefill reads experts it finds there
+in place (`MAYA_NC_EXL3_SHARED_SLOTS=0` disables). Draft verify windows of up
+to 8 rows route through the mapped decode slots
+(`MAYA_NC_EXL3_MAPPED_VERIFY=0` sends them the prefill way) and are replayed
+as HIP graphs with `MAYA_NC_GRAPH=1` (`MAYA_NC_EXL3_VERIFY_GRAPH=0` keeps them
+out of the graph). The EXL3 checkpoint's MTP block is loaded for
+`--drafting mtp`.
