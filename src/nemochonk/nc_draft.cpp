@@ -280,7 +280,10 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
                 }
                 ++out.steps_run;
                 any_step = true;
-                if (i >= q.n_free && p_top < q.p_min) {
+                const float eff_p_min = (i == 0) ? std::min(q.p_min, 0.22f)
+                                      : (i == 1) ? q.p_min
+                                                 : std::max(q.p_min, 0.65f);
+                if (i >= q.n_free && p_top < eff_p_min) {
                     break;
                 }
                 if (!q.q_smp->distribution_nucleus(tn, dist)) {

@@ -39796,8 +39796,8 @@ class cuda_backend final : public backend {
         if (!rh_prom_on || n_exp_ == 0 || exp_counts_.empty()) { return; }
         if (rh_promote_slow_ && T < 64) { return; }
         rh_promote_tok_acc_ += (uint64_t) T;
-        const uint64_t thresh = (rh_promote_step_ == 0ull) ? 6ull
-                              : (rh_promote_step_ < 4ull ? 16ull : 32ull);
+        const uint64_t thresh = (rh_promote_step_ == 0ull) ? 8ull
+                              : (rh_promote_step_ < 4ull ? 24ull : 64ull);
         if (rh_promote_tok_acc_ < thresh) { return; }
         rh_promote_tok_acc_ = 0ull;
         ++rh_promote_step_;
@@ -39810,6 +39810,15 @@ class cuda_backend final : public backend {
             rh_prev_counts_.assign(tot_n, 0ull);
             rh_exp_score_.assign(tot_n, 0u);
             rh_last_seen_.assign(tot_n, 0u);
+            auto seed_prior = [&](uint32_t il, const LayerGpu & ly) {
+                if (ly.ffn != ffn_kind::moe || !ly.has_rhelper) { return; }
+                const size_t base = (size_t) il * (size_t) n_exp_;
+                for (uint32_t e = 0; e < n_exp_; ++e) {
+                    if (ly.exp_tier[e] == 3u) { rh_exp_score_[base + e] = 8u; }
+                }
+            };
+            for (uint32_t il = 0; il < n_layer_; ++il) { seed_prior(il, layers_[il]); }
+            if (mtp_) { seed_prior(n_layer_, mtp_layer_); }
         }
 
         // First pass: update scores & track per-layer recent VRAM hit rate so warm layers skip promotion while cold layers (e.g. MTP) still promote.
@@ -39824,7 +39833,7 @@ class cuda_backend final : public backend {
                 const uint32_t delta = (cur > rh_prev_counts_[base + e])
                     ? (uint32_t) std::min<uint64_t>(cur - rh_prev_counts_[base + e], 65535ull) : 0u;
                 rh_prev_counts_[base + e] = cur;
-                rh_exp_score_[base + e] = ((rh_exp_score_[base + e] * 3u) >> 2) + delta * 4u;
+                rh_exp_score_[base + e] = ((rh_exp_score_[base + e] * 15u) >> 4) + delta * 4u;
                 if (delta > 0u) {
                     rh_last_seen_[base + e] = (uint32_t) rh_promote_step_;
                     l_tot += delta;
@@ -39846,8 +39855,8 @@ class cuda_backend final : public backend {
         int max_per_layer = (rh_promote_step_ == 1ull && T < 64) ? 4
                           : ((rh_promote_step_ <= 3ull) ? 16 : ((rh_promote_step_ <= 6ull) ? 8 : 4));
         if (T >= 64 && !rh_promote_slow_) { max_per_layer = std::max<int>(max_per_layer, std::min<int>(32, T / 16)); }
-        const uint32_t min_in_score = (T >= 32 || rh_promote_step_ > 1ull) ? 8u : 4u;
-        const uint32_t margin = (rh_promote_step_ <= 2ull) ? 0u : 4u;
+        const uint32_t min_in_score = (rh_promote_step_ <= 2ull) ? 8u : 12u;
+        const uint32_t margin = (rh_promote_step_ <= 2ull) ? 0u : 8u;
         const uint32_t max_swaps_total = (rh_.hdr->max_T * k_) / 3u;
 
         std::vector<int32_t> swaps;  // triplets: (il, in_eid, out_eid)
@@ -39873,8 +39882,14 @@ class cuda_backend final : public backend {
                     ? (rh_exp_score_[base + a] > rh_exp_score_[base + b]) : (a < b);
             });
             std::sort(victims.begin(), victims.end(), [&](uint32_t a, uint32_t b) {
+                const bool a_used = (exp_counts_[base + a] > 0ull);
+                const bool b_used = (exp_counts_[base + b] > 0ull);
+                if (a_used != b_used) { return !a_used; }
                 if (rh_exp_score_[base + a] != rh_exp_score_[base + b]) {
                     return rh_exp_score_[base + a] < rh_exp_score_[base + b];
+                }
+                if (exp_counts_[base + a] != exp_counts_[base + b]) {
+                    return exp_counts_[base + a] < exp_counts_[base + b];
                 }
                 return rh_last_seen_[base + a] < rh_last_seen_[base + b];
             });
@@ -40483,25 +40498,95 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
 
     std::vector<uint32_t> take_q(total_layers, 0);
     if (total_elig_bytes > 0 && exp_net_budget > 0) {
-        uint64_t used_q = 0;
-        for (uint32_t il = 0; il < total_layers; ++il) {
-            if (elig_cnt[il] == 0 || pair_bytes_l[il] == 0) { continue; }
-            if (exp_net_budget >= total_elig_bytes) {
-                take_q[il] = elig_cnt[il];
-                used_q += (uint64_t) take_q[il] * pair_bytes_l[il];
-            } else {
-                const uint64_t layer_need = (uint64_t) elig_cnt[il] * pair_bytes_l[il];
-                const uint64_t share_b = nc::mul_div_u64(exp_net_budget, layer_need, total_elig_bytes);
-                const uint32_t q = (uint32_t) std::min<uint64_t>(elig_cnt[il], share_b / pair_bytes_l[il]);
-                take_q[il] = q;
-                used_q += (uint64_t) q * pair_bytes_l[il];
+        bool used_global_opt = false;
+        const char * prof_env = std::getenv("MAYA_NC_PROFILE");
+        const bool prof_off = (prof_env && (std::string(prof_env) == "off" || std::string(prof_env) == "0"));
+        if (!opt.repeatable && !prof_off && exp_net_budget < total_elig_bytes && !m.files().empty()) {
+            std::ifstream pf(m.files()[0] + ".nc_eprof", std::ios::binary);
+            char magic[8] = {};
+            uint32_t pnl = 0, pne = 0, phm = 0;
+            if (pf && pf.read(magic, 8) && std::memcmp(magic, "NCEPROF1", 8) == 0 &&
+                pf.read(reinterpret_cast<char *>(&pnl), 4) &&
+                pf.read(reinterpret_cast<char *>(&pne), 4) &&
+                pf.read(reinterpret_cast<char *>(&phm), 4) &&
+                pnl == n_layer && pne == n_exp) {
+                const uint32_t ptot = pnl + (phm ? 1u : 0u);
+                std::vector<std::vector<uint64_t>> phits(ptot, std::vector<uint64_t>(pne, 0));
+                bool ok = true;
+                for (uint32_t il = 0; il < ptot; ++il) {
+                    if (!pf.read(reinterpret_cast<char *>(phits[il].data()), (std::streamsize) ((size_t) pne * sizeof(uint64_t)))) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    // Greedy global optimal allocation by normalized per-layer frequency (+2x priority on MTP layer).
+                    uint64_t used_q = 0;
+                    const uint32_t floor_slots = 64u;
+                    for (uint32_t il = 0; il < total_layers; ++il) {
+                        if (elig_cnt[il] == 0 || pair_bytes_l[il] == 0) { continue; }
+                        const uint32_t f = std::min<uint32_t>(elig_cnt[il], floor_slots);
+                        if (used_q + (uint64_t) f * pair_bytes_l[il] <= exp_net_budget) {
+                            take_q[il] = f;
+                            used_q += (uint64_t) f * pair_bytes_l[il];
+                        }
+                    }
+                    struct SlotScore { double score; uint32_t il; };
+                    std::vector<SlotScore> cand;
+                    cand.reserve((size_t) total_layers * (size_t) n_exp);
+                    bool any_nonzero = false;
+                    for (uint32_t il = 0; il < total_layers; ++il) {
+                        if (elig_cnt[il] <= take_q[il] || pair_bytes_l[il] == 0) { continue; }
+                        double lsum = 0.0;
+                        if (il < ptot) {
+                            for (uint32_t e = 0; e < n_exp; ++e) { lsum += (double) phits[il][e]; }
+                        }
+                        if (lsum > 0.0) { any_nonzero = true; }
+                        const double w_layer = (il == n_layer) ? 2.0 : 1.0;
+                        for (uint32_t j = take_q[il]; j < elig_cnt[il]; ++j) {
+                            const uint32_t e = elig_order[il][j];
+                            const double p = (il < ptot && lsum > 0.0)
+                                ? (w_layer * (double) phits[il][e] / lsum)
+                                : (w_layer * 1e-6 / (double) (j + 1u));
+                            cand.push_back({p, il});
+                        }
+                    }
+                    if (any_nonzero) {
+                        std::sort(cand.begin(), cand.end(), [](const SlotScore & a, const SlotScore & b) {
+                            return a.score != b.score ? (a.score > b.score) : (a.il < b.il);
+                        });
+                        for (const auto & sc : cand) {
+                            if (take_q[sc.il] < elig_cnt[sc.il] && used_q + pair_bytes_l[sc.il] <= exp_net_budget) {
+                                ++take_q[sc.il];
+                                used_q += pair_bytes_l[sc.il];
+                            }
+                        }
+                        used_global_opt = true;
+                    }
+                }
             }
         }
-        for (uint32_t il = 0; il < total_layers; ++il) {
-            if (elig_cnt[il] == 0 || pair_bytes_l[il] == 0) { continue; }
-            if (take_q[il] < elig_cnt[il] && used_q + pair_bytes_l[il] <= exp_net_budget) {
-                ++take_q[il];
-                used_q += pair_bytes_l[il];
+        if (!used_global_opt) {
+            uint64_t used_q = 0;
+            for (uint32_t il = 0; il < total_layers; ++il) {
+                if (elig_cnt[il] == 0 || pair_bytes_l[il] == 0) { continue; }
+                if (exp_net_budget >= total_elig_bytes) {
+                    take_q[il] = elig_cnt[il];
+                    used_q += (uint64_t) take_q[il] * pair_bytes_l[il];
+                } else {
+                    const uint64_t layer_need = (uint64_t) elig_cnt[il] * pair_bytes_l[il];
+                    const uint64_t share_b = nc::mul_div_u64(exp_net_budget, layer_need, total_elig_bytes);
+                    const uint32_t q = (uint32_t) std::min<uint64_t>(elig_cnt[il], share_b / pair_bytes_l[il]);
+                    take_q[il] = q;
+                    used_q += (uint64_t) q * pair_bytes_l[il];
+                }
+            }
+            for (uint32_t il = 0; il < total_layers; ++il) {
+                if (elig_cnt[il] == 0 || pair_bytes_l[il] == 0) { continue; }
+                if (take_q[il] < elig_cnt[il] && used_q + pair_bytes_l[il] <= exp_net_budget) {
+                    ++take_q[il];
+                    used_q += pair_bytes_l[il];
+                }
             }
         }
     }
