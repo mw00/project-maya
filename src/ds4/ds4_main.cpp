@@ -1294,26 +1294,49 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // the same picture (the tokens alone are all the image token, whatever the image).
     // slot_best: the one slot_take takes back - its index (SIZE_MAX: none) and the tokens it covers (len) - nothing
     // loaded (prompt_begin asks it first where the state itself continues: #1272)
+    std::unordered_set<std::string> slot_known_bins;
+    fs::file_time_type slot_dir_mtime{};
+    bool slot_dir_mtime_valid = false;
     const auto slot_rescan_shared = [&]() {
         if (!slot_shared || slot_dir.empty()) return;
         std::error_code ec;
         if (!fs::is_directory(slot_dir, ec)) return;
+        const auto mtime = fs::last_write_time(slot_dir, ec);
+        if (!ec && slot_dir_mtime_valid && mtime == slot_dir_mtime) return;
+        // Prune in-memory slots deleted externally (e.g., hourly TTL reaper)
+        slots.erase(std::remove_if(slots.begin(), slots.end(), [&](const Slot& s) {
+            if (s.path.empty()) return false;
+            std::error_code exist_ec;
+            if (!fs::exists(s.path, exist_ec)) {
+                slot_known_bins.erase(s.path);
+                return true;
+            }
+            return false;
+        }), slots.end());
+        if (slot_known_bins.empty() && !slots.empty()) {
+            for (const Slot& s : slots) if (!s.path.empty()) slot_known_bins.insert(s.path);
+        }
         for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
             const std::string fn = de.path().filename().string(), p = de.path().string();
             if (fn.rfind("slot-", 0) != 0 || fn.size() <= 10 || fn.compare(fn.size() - 5, 5, ".meta") != 0)
                 continue;
             const std::string bin = p.substr(0, p.size() - 5) + ".bin";
-            bool known = false;
-            for (const Slot& s : slots) if (s.path == bin) { known = true; break; }
-            if (known) continue;
+            if (slot_known_bins.find(bin) != slot_known_bins.end()) continue;
             std::vector<int32_t> toks;
             uint64_t bytes = 0;
             std::vector<int64_t> cks;
             std::vector<Pic> spics;
             const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
             if (meta_read(p, toks, bytes, cks, spics) && have == bytes && bytes > 0) {
+                slot_known_bins.insert(bin);
                 slots.push_back({std::move(toks), bin, bytes, ++slot_clock, nullptr, std::move(cks), std::move(spics)});
             }
+        }
+        std::error_code mt_ec;
+        const auto mtime_after = fs::last_write_time(slot_dir, mt_ec);
+        if (!mt_ec) {
+            slot_dir_mtime = mtime_after;
+            slot_dir_mtime_valid = true;
         }
     };
     const auto slot_best = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
