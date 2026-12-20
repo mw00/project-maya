@@ -287,6 +287,9 @@ class DirectFile {
         return bfd_ >= 0;
 #endif
     }
+    // bytes read straight into the caller's memory / through the bounce buffer (every file; MAYA_NC_TIER_STATS)
+    static std::atomic<uint64_t> & direct_bytes() { static std::atomic<uint64_t> v{0}; return v; }
+    static std::atomic<uint64_t> & bounce_bytes() { static std::atomic<uint64_t> v{0}; return v; }
     size_t alignment() const { return align_; }
 
     // Test-only fault injection hooks (no-ops unless explicitly configured by unit tests).
@@ -358,25 +361,39 @@ class DirectFile {
         }
         const size_t a = align_;
         size_t done = 0;
-        if ((offset % a) == 0 && (reinterpret_cast<uintptr_t>(out) % a) == 0 && n >= a) {
-            const size_t body = n - (n % a);
-            const int64_t r = direct_pread(out, body, offset, true);
-            if (r == -2) {
-                // EFAULT on caller-supplied USM/device-mapped host memory: keep O_DIRECT via aligned
-                // anonymous bounce buffer below instead of polluting the OS page cache via buffered_read.
-                done = 0;
-            } else if (r < 0) {
-                return buffered_read(out, n, offset);
-            } else if (r == 0) {
-                return false;
-            } else {
-                done = (size_t) r;
-                if (done < body && !direct_.load(std::memory_order_acquire)) {
-                    return buffered_read(out + done, n - done, offset + done);
+        static thread_local AlignedBounce tl_bounce;
+        // The destination and the file offset the same distance into a block (both on one: the distance 0): the
+        // blocks between go straight into the destination - only the partial first and last block pass through the
+        // bounce buffer.  (A staging ring slot is laid out for this: the backend's ssd_ring_congruent_.)
+        const size_t mis  = (size_t) (offset % a);
+        const size_t head = (a - mis) % a;
+        if (mis == (size_t) (reinterpret_cast<uintptr_t>(out) % a) && n >= head + a) {
+            bool head_ok = true;
+            if (head != 0) {
+                uint8_t * b = tl_bounce.get(a, std::max<size_t>(a, 4096u));
+                head_ok = b != nullptr && direct_pread(b, a, offset - mis, false) == (int64_t) a;
+                if (head_ok) { std::memcpy(out, b + mis, head); }
+            }
+            if (head_ok) {
+                const size_t body = (n - head) - ((n - head) % a);
+                const int64_t r = direct_pread(out + head, body, offset + head, true);
+                if (r == -2) {
+                    // EFAULT on caller-supplied USM/device-mapped host memory: keep O_DIRECT via aligned
+                    // anonymous bounce buffer below instead of polluting the OS page cache via buffered_read.
+                    done = 0;
+                } else if (r < 0) {
+                    return buffered_read(out, n, offset);
+                } else if (r == 0) {
+                    return false;
+                } else {
+                    done = head + (size_t) r;
+                    direct_bytes().fetch_add((size_t) r, std::memory_order_relaxed);
+                    if ((size_t) r < body && !direct_.load(std::memory_order_acquire)) {
+                        return buffered_read(out + done, n - done, offset + done);
+                    }
                 }
             }
         }
-        static thread_local AlignedBounce tl_bounce;
         const size_t cap = std::max<size_t>(a, 2u << 20);
         while (done < n) {
             if (!direct_.load(std::memory_order_acquire)) {
@@ -395,6 +412,7 @@ class DirectFile {
             if (got == 0) { return false; }
             std::memcpy(out + done, b + skip, got);
             done += got;
+            bounce_bytes().fetch_add(got, std::memory_order_relaxed);
         }
         return done == n;
 #endif
@@ -617,7 +635,13 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap) {
         return;
     }
     const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
-    const size_t nt = std::min<size_t>({jobs.size(), (size_t) hw, 8u});
+    // MAYA_NC_SSD_THREADS: the readers of one staging call (8; 1 .. 32)
+    static const size_t max_nt = [] {
+        const char * v = std::getenv("MAYA_NC_SSD_THREADS");
+        const int n = v != nullptr ? std::atoi(v) : 8;
+        return (size_t) std::min(32, std::max(1, n));
+    }();
+    const size_t nt = std::min<size_t>({jobs.size(), (size_t) hw, max_nt});
     std::vector<std::thread> th;
     th.reserve(nt);
     for (size_t t = 0; t < nt; ++t) {

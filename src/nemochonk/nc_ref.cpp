@@ -2,6 +2,7 @@
 //
 // FP32 CPU reference forward pass of the NemoChonk model over GGUF block formats (Q8_0, MXFP4, F16, F32, ...).
 #include "nc_ref.h"
+#include "nc_exl3.h"
 
 #include "nc_ablate_capture.h"
 #include "nc_quant.h"
@@ -159,6 +160,7 @@ struct ref_engine::impl {
     int64_t E = 0, S = 0, H = 0, D = 0, Vd = 0, gdp_vd = 0, Id = 0, Ih = 0, G = 0, K = 0, Vh = 0;
     int64_t L = 0, Fx = 0;
     float   rms_eps = 0.0f, ln_eps = 0.0f, attn_scale = 0.0f, idx_scale = 0.0f;
+    float   gdp_g_min = -80.0f;  // hparams::gdp_log_decay_min()
     uint32_t n_gdp = 0, n_sparse = 0;
     uint32_t kv_type = T_F32;
     bool    kv_auto = false;
@@ -226,6 +228,7 @@ struct ref_engine::impl {
         L = hp.moe_latent;
         Fx = hp.n_ff_exp_value;
         rms_eps = hp.rms_eps;
+        gdp_g_min = hp.gdp_log_decay_min();
         ln_eps = hp.ln_eps;
         attn_scale = 1.0f / std::sqrt((float) D);
         idx_scale = 1.0f / (std::sqrt((float) Id) * std::sqrt((float) Ih));
@@ -317,7 +320,7 @@ struct ref_engine::impl {
                     l.ffn_down = wmat_of(t.ffn_down);
                 } else {
                     if (!t.is_mtp) { l.hc_moe_read = small(t.hc_moe_read); }
-                    l.ffn_pre_exp_norm = small(t.ffn_pre_exp_norm);
+                    if (t.ffn_pre_exp_norm) { l.ffn_pre_exp_norm = small(t.ffn_pre_exp_norm); }
                     l.router_bias = small(t.ffn_exp_probs_b);
                     l.ffn_routed_norm = small(t.ffn_routed_norm);
                     l.ffn_gate_inp = wmat_of(t.ffn_gate_inp);
@@ -401,6 +404,22 @@ struct ref_engine::impl {
     void matmul(const wmat & w, const float * x, int64_t xs, int64_t T, float * y, int64_t ys) {
         if (T <= 0 || w.n_out <= 0) { return; }
         const int64_t n_in = w.n_in, n_out = w.n_out;
+        if (nc_exl3_is(w.type)) {
+            // EXL3 routed experts (nc_exl3.h): the scalar reference, parallel over the 128-blocks of outputs
+            vecf suh((size_t) n_in), svh((size_t) n_out), xh((size_t) (T * n_in));
+            exl3_scales(w.data, w.type, n_in, n_out, suh.data(), svh.data());
+            for (int64_t t = 0; t < T; ++t) { exl3_prep_x(suh.data(), x + t * xs, n_in, xh.data() + t * n_in); }
+            tp.parallel_for(n_out / 128, [&](int64_t b, int64_t e) {
+                vecf scratch((size_t) n_in);
+                for (int64_t ob = b; ob < e; ++ob) {
+                    for (int64_t t = 0; t < T; ++t) {
+                        exl3_block_out(w.data, w.type, n_in, n_out, ob * 128, svh.data(), xh.data() + t * n_in,
+                                       scratch.data(), y + t * ys + ob * 128);
+                    }
+                }
+            });
+            return;
+        }
         tp.parallel_for(n_out, [&](int64_t b, int64_t e) {
             vecf buf;
             if (w.type != T_F32) { buf.resize((size_t) n_in); }
@@ -512,7 +531,7 @@ struct ref_engine::impl {
                 for (int64_t i = 0; i < K; ++i) { qn[(size_t) i] *= 1.0f / std::sqrt((float) K); }
                 const float g = l.ssm_a[(size_t) hh] *
                                 softplusf_(decay_log[(size_t) (t * h + hh)] + l.ssm_dt[(size_t) hh]);
-                const float decay = std::exp(std::max(g, -80.0f));  // exp(g) where g is negative
+                const float decay = std::exp(std::max(g, gdp_g_min));  // exp(g) where g is negative
                 float * sm = gs.s.data() + (size_t) (hh * v * K);
                 for (int64_t q = 0; q < v * K; ++q) { sm[q] *= decay; }
                 for (int64_t step = 0; step < R; ++step) {
@@ -815,9 +834,13 @@ struct ref_engine::impl {
                 for (int64_t i = 0; i < T * F; ++i) { act[(size_t) i] = clamped_relu2f_(act[(size_t) i], 16.0f); }
                 matmul(l.ffn_down, act.data(), F, T, ffn_out.data(), E);
             } else {
-                std::vector<float> shortcut_norm((size_t) (T * E));
-                rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());
-                moe_forward(l, normed_ffn.data(), shortcut_norm.data(), T, ffn_out.data());
+                if (l.ffn_pre_exp_norm.empty()) {   // no shortcut: the router reads what the experts read
+                    moe_forward(l, normed_ffn.data(), normed_ffn.data(), T, ffn_out.data());
+                } else {
+                    std::vector<float> shortcut_norm((size_t) (T * E));
+                    rms_norm_rows(shortcut_in.data(), l.ffn_pre_exp_norm, T, shortcut_norm.data());
+                    moe_forward(l, normed_ffn.data(), shortcut_norm.data(), T, ffn_out.data());
+                }
             }
             for (int64_t i = 0; i < T * E; ++i) { res[(size_t) i] += ffn_out[(size_t) i]; }
         }
