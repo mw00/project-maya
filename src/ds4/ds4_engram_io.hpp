@@ -40,6 +40,128 @@ inline int64_t now_ns() {
         .count();
 }
 
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
+// Temporarily sets the calling thread's allocation policy to MPOL_INTERLEAVE across all allowed NUMA nodes so
+// cold-faulted locked Engram mappings spread across every socket's memory channels instead of piling onto the
+// startup thread's local node (ds4_main.cpp sets MPOL_LOCAL to disable kernel NUMA balancing scans).
+struct EgMempolGuard {
+    static constexpr size_t kMaskWords = 4;
+    static constexpr unsigned long kMaskBits = (unsigned long) (kMaskWords * sizeof(unsigned long) * 8);
+    static constexpr int kMpolDefault = 0;
+    static constexpr int kMpolInterleave = 3;
+    static constexpr int kMpolLocal = 4;
+    static constexpr unsigned long kMpolFMemsAllowed = 4;
+
+    int prev_mode = kMpolDefault;
+    unsigned long prev_mask[kMaskWords] = {};
+    bool have_prev = false;
+    bool active_ = false;
+    std::vector<int> nodes;
+
+    EgMempolGuard() {
+        unsigned long allowed[kMaskWords] = {};
+        if (::syscall(SYS_get_mempolicy, nullptr, allowed, kMaskBits, nullptr, kMpolFMemsAllowed) != 0) return;
+        for (size_t w = 0; w < kMaskWords; ++w) {
+            unsigned long bits = allowed[w];
+            for (size_t b = 0; b < sizeof(unsigned long) * 8; ++b)
+                if ((bits >> b) & 1UL) nodes.push_back((int) (w * sizeof(unsigned long) * 8 + b));
+        }
+        if (nodes.size() < 2) return;
+        have_prev = (::syscall(SYS_get_mempolicy, &prev_mode, prev_mask, kMaskBits, nullptr, 0UL) == 0);
+        if (::syscall(SYS_set_mempolicy, kMpolInterleave, allowed, kMaskBits) == 0) {
+            active_ = true;
+        } else {
+            std::fprintf(stderr, "ds4: DS4_ENGRAM_INTERLEAVE: set_mempolicy(MPOL_INTERLEAVE) failed (%s); keeping current policy\n",
+                         std::strerror(errno));
+        }
+    }
+    ~EgMempolGuard() {
+        if (!active_) return;
+        if (!have_prev) {
+            (void) ::syscall(SYS_set_mempolicy, kMpolDefault, nullptr, 0UL);
+            return;
+        }
+        const int base_mode = prev_mode & 0xff;
+        if (base_mode == kMpolDefault || base_mode == kMpolLocal)
+            (void) ::syscall(SYS_set_mempolicy, prev_mode, nullptr, 0UL);
+        else
+            (void) ::syscall(SYS_set_mempolicy, prev_mode, prev_mask, kMaskBits);
+    }
+    bool active() const { return active_; }
+};
+
+#if defined(SYS_move_pages)
+// On warm restarts where a file was previously cached skewed on one node, set_mempolicy(MPOL_INTERLEAVE) alone does not
+// relocate existing page-cache pages. Probe a chunk and migrate only misplaced pages in 2 MiB file-offset blocks so
+// multi-page Linux folios stay intact. Returns silently if move_pages is unavailable or denied.
+inline void eg_interleave_chunk(uint8_t* base, uint64_t file_begin, size_t pos, size_t len, size_t page,
+                                const std::vector<int>& nodes, bool& move_ok, size_t& moved_pages) {
+    if (!move_ok || nodes.size() < 2 || len < page * 2) return;
+    const size_t npages = len / page;
+    constexpr size_t kSample = 64;
+    const size_t sn = std::min(npages, kSample);
+    void* s_addr[kSample];
+    int s_stat[kSample];
+    for (size_t i = 0; i < sn; ++i) {
+        const size_t idx = (sn == 1) ? 0 : (i * (npages - 1)) / (sn - 1);
+        s_addr[i] = base + pos + idx * page;
+        s_stat[i] = -1;
+    }
+    if (::syscall(SYS_move_pages, 0, (unsigned long) sn, s_addr, nullptr, s_stat, 0) < 0) {
+        move_ok = false;
+        return;
+    }
+    std::vector<size_t> counts(nodes.size(), 0);
+    size_t valid = 0;
+    for (size_t i = 0; i < sn; ++i) {
+        if (s_stat[i] < 0) continue;
+        ++valid;
+        for (size_t j = 0; j < nodes.size(); ++j)
+            if (nodes[j] == s_stat[i]) { ++counts[j]; break; }
+    }
+    size_t max_c = 0;
+    for (size_t c : counts) max_c = std::max(max_c, c);
+    // Already balanced within 1.4x of uniform: avoid scanning/migrating.
+    if (valid == 0 || max_c * nodes.size() * 10 <= valid * 14) return;
+
+    const size_t block = std::max<size_t>(page, 2u << 20);
+    constexpr size_t kBatch = 65536;
+    std::vector<void*> q_addr, m_addr;
+    std::vector<int> q_stat, m_want, m_stat;
+    q_addr.reserve(std::min(npages, kBatch));
+    q_stat.reserve(std::min(npages, kBatch));
+    for (size_t off_p = 0; off_p < npages; off_p += kBatch) {
+        const size_t bn = std::min(kBatch, npages - off_p);
+        q_addr.resize(bn);
+        q_stat.assign(bn, -1);
+        for (size_t i = 0; i < bn; ++i) q_addr[i] = base + pos + (off_p + i) * page;
+        if (::syscall(SYS_move_pages, 0, (unsigned long) bn, q_addr.data(), nullptr, q_stat.data(), 0) < 0) {
+            move_ok = false;
+            return;
+        }
+        m_addr.clear();
+        m_want.clear();
+        for (size_t i = 0; i < bn; ++i) {
+            if (q_stat[i] < 0) continue;
+            const uint64_t foff = file_begin + pos + (off_p + i) * page;
+            const int target = nodes[(size_t) ((foff / block) % nodes.size())];
+            if (q_stat[i] == target) continue;
+            m_addr.push_back(q_addr[i]);
+            m_want.push_back(target);
+        }
+        if (m_addr.empty()) continue;
+        m_stat.assign(m_addr.size(), -1);
+        if (::syscall(SYS_move_pages, 0, (unsigned long) m_addr.size(), m_addr.data(), m_want.data(), m_stat.data(), 0) < 0) {
+            move_ok = false;
+            return;
+        }
+        for (size_t i = 0; i < m_addr.size(); ++i)
+            if (m_stat[i] == m_want[i]) ++moved_pages;
+    }
+}
+#endif
+#endif
+
 /// Rows already fetched: key -> `bytes` of payload, at most `cap` rows (grown on demand in blocks), clock eviction.
 /// Not thread-safe (the caller locks).
 class EgRowCache {
@@ -170,9 +292,20 @@ public:
         os::close_fd(fd);
         if (raw == MAP_FAILED) { err = "Engram RAM: mmap failed"; return false; }
         uint8_t* base = (uint8_t*) raw;
+        const char* il_env = std::getenv("DS4_ENGRAM_INTERLEAVE");
+        const bool want_interleave = il_env != nullptr && std::atoi(il_env) != 0;
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
+        std::unique_ptr<EgMempolGuard> il_guard;
+        if (want_interleave) il_guard.reset(new EgMempolGuard());
+        bool move_ok = true;
+        size_t moved_pages = 0;
+#else
+        (void) want_interleave;
+#endif
         const size_t chunk = 256ull << 20;
         for (size_t pos = 0; pos < length; pos += chunk) {
-            if (::mlock(base + pos, std::min(chunk, length - pos)) != 0) {
+            const size_t clen = std::min(chunk, length - pos);
+            if (::mlock(base + pos, clen) != 0) {
                 // (#836: the distro default of 8 MB fails at the first chunk; say what the limit is and the durable fix)
                 std::string lim = "unknown";
                 struct rlimit rl{};
@@ -184,10 +317,20 @@ public:
                       "/etc/security/limits.d/ and log in again)";
                 ::munlock(base, length); ::munmap(base, length); return false;
             }
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy) && defined(SYS_move_pages)
+            if (il_guard && il_guard->active() && clen >= (4ull << 20))
+                eg_interleave_chunk(base, begin, pos, clen, (size_t) page, il_guard->nodes, move_ok, moved_pages);
+#endif
             if ((pos / chunk) % 32 == 0 || pos + chunk >= length)
                 std::fprintf(stderr, "ds4: Engram RAM file %d locked %.2f / %.2f GB\n", file,
                              (double) std::min(pos + chunk, length) / 1e9, (double) length / 1e9);
         }
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
+        if (il_guard && il_guard->active())
+            std::fprintf(stderr, "ds4: Engram RAM file %d interleaved across %zu NUMA nodes (%.2f GB rebalanced from cache%s)\n",
+                         file, il_guard->nodes.size(), (double) moved_pages * (double) page / 1e9,
+                         move_ok ? "" : "; warm-cache move_pages unavailable");
+#endif
         ram_.push_back({file, off, n, base, length, (size_t) (off - begin)});
         return true;
 #endif
