@@ -19378,6 +19378,8 @@ struct DevMat {
     uint64_t       rb = 0, expert_stride = 0;
     const int4 *   q8_q = nullptr;
     const __half * q8_d = nullptr;
+    // (a dense EXL3 matrix, nc_exl3.h: d is its blob) the row of each of the blob's outputs; null: in order
+    const int32_t * row_perm = nullptr;
 };
 
 struct Workspace {
@@ -19427,6 +19429,12 @@ struct Workspace {
     const float * q8_x_src = nullptr;
     int      q8_x_T = 0;
     int      q8_x_nin = 0;
+    // Dense EXL3 matrices (MAYA_NC_DENSE_EXL3): the BF16 rows of the matrix a prompt batch is multiplied by, and the
+    // sums of a decode launch's input slices
+    uint16_t * exl3_rows = nullptr;
+    size_t     exl3_rows_cap = 0;   // (BF16 values)
+    float *    exl3_part = nullptr;
+    size_t     exl3_part_cap = 0;   // (floats)
     uint32_t * helper_req = nullptr;
     int32_t * sel = nullptr;
     uint32_t * idx_topk_hist = nullptr;
@@ -19664,6 +19672,8 @@ struct DevCtx {
     uint64_t     vram_helper = 0;
     uint64_t     vram_drafter = 0;
     uint64_t     vram_stage = 0;
+    uint32_t     dense_exl3_n = 0;       // the dense EXL3 matrices (or shares of them) this device runs as they are
+    uint64_t     dense_exl3_bytes = 0;
     std::string  name;
     cudaStream_t stream = nullptr;
     cudaStream_t ar_stream = nullptr;
@@ -19952,6 +19962,61 @@ class cuda_backend final : public backend {
             if (lt.ffn == ffn_kind::moe && lt.ffn_up_exps && lt.ffn_down_exps &&
                 (nc_exl3_is(lt.ffn_up_exps->type) || nc_exl3_is(lt.ffn_down_exps->type))) {
                 exl3_experts_ = true;
+            }
+        }
+        // Dense EXL3 matrices (nc_exl3.h; pack_exl3.py --dense exl3): the ones the loader left as they are
+        // (MAYA_NC_DENSE_EXL3) run from their blobs - a decode step's rows in the dense kernels of nc_exl3_gpu.cu, a
+        // prompt batch through BF16 rows of the matrix, decoded once a batch into a scratch of the workspace
+        // (launch_dense_exl3_rows).  The scratch holds a whole matrix that has a row permutation and 128 MiB of
+        // any other, which is decoded in strips of its outputs when larger (the output head).
+        {
+            uint64_t all_max = 0, perm_max = 0;
+            uint32_t n = 0;
+            // fam: the matrix's family, in MAYA_NC_DENSE_EXL3's names
+            const char * const fam_names[6] = {"head", "gdp", "sparse", "ffn", "latent", "shexp"};
+            bool               fam_on[6] = {false, false, false, false, false, false};
+            auto scan = [&](const gguf_tensor * p, const gguf_tensor * perm, int fam) {
+                if (!p || !nc_exl3_is(p->type) || p->n_dims != 2) { return; }
+                fam_on[fam] = true;
+                if (!exl3_gpu_dense_supported(p->type, p->ne[0], p->ne[1])) {
+                    throw error("cuda backend: dense EXL3 matrix " + p->name + " (" + std::string(type_name(p->type)) +
+                                ", " + p->shape_str() + ") is not covered by this backend's kernels");
+                }
+                ++n;
+                const uint64_t b = (uint64_t) p->ne[0] * (uint64_t) p->ne[1] * sizeof(uint16_t);
+                all_max = std::max(all_max, b);
+                if (perm) {
+                    perm_max = std::max(perm_max, b);
+                    dense_exl3_perm_[p] = perm;
+                }
+            };
+            scan(m.output, nullptr, 0);
+            if (m.mtp_output != m.output) { scan(m.mtp_output, nullptr, 0); }
+            for (const auto & lt : m.layers) {
+                const int mix = (lt.mixer == mixer_kind::gdp) ? 1 : 2;
+                scan(lt.wq, nullptr, mix); scan(lt.wk, lt.wk_perm, mix); scan(lt.wv, lt.wv_perm, mix);
+                scan(lt.wo, nullptr, mix); scan(lt.wgate, nullptr, mix); scan(lt.idx_q_b, nullptr, mix);
+                scan(lt.ffn_up, nullptr, 3); scan(lt.ffn_down, nullptr, 3);
+                scan(lt.ffn_latent_down, nullptr, 4); scan(lt.ffn_latent_up, nullptr, 4);
+                scan(lt.ffn_up_shexp, nullptr, 5); scan(lt.ffn_down_shexp, nullptr, 5);
+                for (const gguf_tensor * p : {lt.nextn_eh_proj, lt.ssm_alpha, lt.ssm_beta, lt.idx_k, lt.idx_proj,
+                                              lt.ffn_gate_inp}) {
+                    if (p && nc_exl3_is(p->type)) {
+                        throw error("cuda backend: " + p->name + " is EXL3, which this backend does not run");
+                    }
+                }
+            }
+            if (m.token_embd && nc_exl3_is(m.token_embd->type)) {
+                throw error("cuda backend: the token embedding is EXL3, which this backend does not run");
+            }
+            if (n > 0) {
+                dense_exl3_rows_bytes_ = std::max<uint64_t>(perm_max, std::min<uint64_t>(all_max, 128ull << 20));
+                dense_exl3_n_ = n;
+                for (int i = 0; i < 6; ++i) {
+                    if (!fam_on[i]) { continue; }
+                    dense_exl3_fams_ += (dense_exl3_fams_.empty() ? "" : ",");
+                    dense_exl3_fams_ += fam_names[i];
+                }
             }
         }
         // (MAYA_NC_TP_MIXED=1 keeps the experts whole, on the cards' and the helper's pointer tables: any type runs)
@@ -20427,6 +20492,8 @@ class cuda_backend final : public backend {
         }();
         const uint64_t vw_max_bytes = (uint64_t) kVerifyWindow *
                                       ((uint64_t) 32 * (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float));
+        // (the scratch of the dense EXL3 matrices, on the devices that run dense tensors)
+        const uint64_t ws_margin_dense = dense_exl3_ws_bytes();
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         bool all_volta = !devs_.empty();
         for (const auto & d : devs_) {
@@ -20438,15 +20505,17 @@ class cuda_backend final : public backend {
         const uint64_t volta_ws_extra = 0;
 #endif
 #if defined(MAYA_USE_SYCL)
-        const uint64_t ws_margin_0 = (E_ >= 2048 ? (768ull << 20) : (256ull << 20)) + vw_max_bytes + ws_margin_extra;
+        const uint64_t ws_margin_0 = (E_ >= 2048 ? (768ull << 20) : (256ull << 20)) + vw_max_bytes + ws_margin_extra +
+                                     ws_margin_dense;
 #elif defined(MAYA_USE_HIP)
-        const uint64_t ws_margin_0 = (256ull << 20) + vw_max_bytes + volta_ws_extra + ws_margin_extra;
+        const uint64_t ws_margin_0 = (256ull << 20) + vw_max_bytes + volta_ws_extra + ws_margin_extra + ws_margin_dense;
 #else
         const uint64_t long_ctx_ws_extra = (n_ctx_ > 262144) ? (128ull << 20) : 0ull;
         const uint64_t ws_margin_0 = ((devs_[0].free_bytes > (10ull << 30)) ? (384ull << 20) : (256ull << 20)) +
-                                     vw_max_bytes + volta_ws_extra + long_ctx_ws_extra + ws_margin_extra;
+                                     vw_max_bytes + volta_ws_extra + long_ctx_ws_extra + ws_margin_extra +
+                                     ws_margin_dense;
 #endif
-        const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes + ws_margin_extra;
+        const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes + ws_margin_extra + ws_margin_dense;
         const uint64_t helper_ws_margin = (256ull << 20) + ws_margin_extra;
         uint64_t gpu0_fixed = global_bytes + ws_margin_0 + (mtp_ ? mtp_mand_bytes + kv_state_bytes : 0);
         uint64_t total_mand_est = 0;
@@ -20911,6 +20980,8 @@ class cuda_backend final : public backend {
         }
         auto tensor_block = [](const gguf_tensor * p) -> int64_t {
             if (!p) { return 1; }
+            // (a dense EXL3 matrix is cut on its 128-blocks: exl3_rows_part / exl3_cols_part)
+            if (nc_exl3_is(p->type) && p->n_dims == 2) { return 128; }
             const type_info * ti = get_type_info(p->type);
             return (ti && ti->block > 1) ? ti->block : 1;
         };
@@ -20943,11 +21014,16 @@ class cuda_backend final : public backend {
         const int64_t fd_align = (max_fd_bs > 64)
             ? max_fd_bs
             : ((Fdense_ >= 64 * (int64_t) N_dev && (Fdense_ % 64) == 0) ? 64 : max_fd_bs);
+        const bool    v_exl3   = (m.output && nc_exl3_is(m.output->type)) ||
+                                 (mtp_ && m.mtp_output && nc_exl3_is(m.mtp_output->type));
         const int64_t v_align  = (hp.n_vocab >= 256 * (uint32_t) N_dev && (hp.n_vocab % 256) == 0)
                                      ? 256
-                                     : ((hp.n_vocab >= 32 * (uint32_t) N_dev && (hp.n_vocab % 32) == 0) ? 32 : 1);
-        const bool tp_dims_ok = ((!mixed_helper_ || tp_mixed_) && opt.rhelper_name.empty() && tp_homog && N_dev > 1 &&
-                                 N_dev <= kMaxTpDevs && opt.layer_counts.empty() && (!force_offload || tp_mixed_) &&
+                                     : (v_exl3 ? 128
+                                               : ((hp.n_vocab >= 32 * (uint32_t) N_dev && (hp.n_vocab % 32) == 0)
+                                                      ? 32 : 1));
+        const bool tp_dims_ok = ((!mixed_helper_ || tp_mixed_) && tp_homog && N_dev > 1 && N_dev <= kMaxTpDevs &&
+                                 opt.rhelper_name.empty() && opt.layer_counts.empty() &&
+                                 (!force_offload || tp_mixed_) &&
                                  g_align > 0 && (G_ % g_align) == 0 && (G_ / g_align) >= N_dev &&
                                  h_align > 0 && (H_ % h_align) == 0 && (H_ / h_align) >= N_dev &&
                                  (Fx_ == 0 || ((Fx_ % fx_align) == 0 && (Fx_ / fx_align) >= N_dev)) &&
@@ -21024,7 +21100,9 @@ class cuda_backend final : public backend {
             std::vector<uint64_t> fixed_d((size_t) N_dev, 0);
             const uint64_t sparse_kv_tot = (uint64_t) (trunk_sparse + (mtp_ ? 1u : 0u)) * kv_state_bytes;
             for (int d = 0; d < N_dev; ++d) {
-                const uint64_t ws_base = (d == 0) ? (128ull << 20) : (96ull << 20);
+                // (MAYA_NC_TP_MIXED counts the cards' workspace margins, the dense EXL3 scratch in them, beside this)
+                const uint64_t ws_base = ((d == 0) ? (128ull << 20) : (96ull << 20)) +
+                                         (tp_mixed_ ? 0ull : ws_margin_dense);
                 const uint64_t g0_x = (d == 0) ? (m.token_embd->nbytes + (32ull << 20) +
                                                   (mtp_ && m.mtp_token_embd && m.mtp_token_embd != m.token_embd
                                                        ? m.mtp_token_embd->nbytes : 0ull))
@@ -21337,6 +21415,64 @@ class cuda_backend final : public backend {
             dm.q8_d = reinterpret_cast<const __half *>(p + d_off);
             return dm;
         };
+        // Dense EXL3 matrices (nc_exl3.h; MAYA_NC_DENSE_EXL3).  A whole one goes up as its blob; a tensor-parallel
+        // card's rows or inputs of one are a blob of their own when they are whole 128-blocks (exl3_rows_part /
+        // exl3_cols_part: tensor_block() above asks the split for that).  A share that is not - widths the alignment
+        // does not reach, as a GDP key width that is no multiple of 128 - has the matrix decoded to Q8_0 rows here,
+        // the loader's decode, and is cut as those: said on stderr, and more bytes than the fit counted.
+        auto is_dense_exl3 = [](const gguf_tensor * tp) { return tp && nc_exl3_is(tp->type) && tp->n_dims == 2; };
+        auto dense_exl3_perm_t = [&](const gguf_tensor * tp) -> const gguf_tensor * {
+            const auto it = dense_exl3_perm_.find(tp);
+            return it == dense_exl3_perm_.end() ? nullptr : it->second;
+        };
+        auto upload_exl3_perm = [&](const int32_t * v, int64_t n, int di, uint64_t & up) -> const int32_t * {
+            if (v == nullptr || n <= 0) { return nullptr; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            int32_t * p = nullptr;
+            const size_t nb = (size_t) n * sizeof(int32_t);
+            NCCK(cudaMalloc(&p, nb));
+            NCCK(cudaMemcpy(p, v, nb, cudaMemcpyHostToDevice));
+            allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(p));
+            up += nb;
+            return p;
+        };
+        auto upload_exl3_part = [&](const exl3_part & part, const int32_t * perm, int di, uint64_t & up) -> DevMat {
+            DevMat dm;
+            const size_t nb = part.blob.size();
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            uint8_t * p = nullptr;
+            NCCK(cudaMalloc(&p, nb ? nb : 1));
+            if (nb) { load_h2d(p, part.blob.data(), nb); }
+            allocs_.emplace_back(di, p);
+            up += nb;
+            dm.d = p;
+            dm.type = part.type;
+            dm.n_in = part.n_in;
+            dm.n_out = part.n_out;
+            dm.rb = row_bytes(part.type, part.n_in);
+            dm.expert_stride = nb;
+            dm.row_perm = upload_exl3_perm(perm, part.n_out, di, up);
+            note_dense_exl3(di, dm);
+            return dm;
+        };
+        std::vector<uint8_t> exl3_q8_buf;
+        gguf_tensor          exl3_q8_t;
+        const gguf_tensor *  exl3_q8_of = nullptr;
+        auto exl3_as_q8 = [&](const gguf_tensor * tp) -> const gguf_tensor * {
+            if (exl3_q8_of != tp) {
+                thread_pool pool;
+                exl3_q8_buf = exl3_dense_q8_0(*tp, dense_exl3_perm_t(tp), pool);
+                exl3_q8_t = *tp;
+                exl3_q8_t.type = T_Q8_0;
+                exl3_q8_t.data = exl3_q8_buf.data();
+                exl3_q8_t.nbytes = exl3_q8_buf.size();
+                exl3_q8_of = tp;
+                ++dense_exl3_cut_q8_;
+                std::fprintf(stderr, "maya-nemochonk: dense EXL3: %s (%s) is not cut on whole 128-blocks by this "
+                             "tensor-parallel layout - decoded to Q8_0\n", tp->name.c_str(), tp->shape_str().c_str());
+            }
+            return &exl3_q8_t;
+        };
         auto upload_mat_dev = [&](const gguf_tensor * tp, int di, uint64_t & up, bool allow_pack = true) -> DevMat {
             DevMat dm;
             if (!tp) { return dm; }
@@ -21349,12 +21485,25 @@ class cuda_backend final : public backend {
             dm.n_out = tp->ne[1];
             dm.rb = row_bytes(tp->type, tp->ne[0]);
             dm.expert_stride = dm.rb * (uint64_t) tp->ne[1];
+            if (is_dense_exl3(tp)) {
+                dm.row_perm = upload_exl3_perm(row_perm_of(dense_exl3_perm_t(tp)), tp->ne[1], di, up);
+                note_dense_exl3(di, dm);
+            }
             return dm;
         };
         auto upload_row_slice = [&](const gguf_tensor * tp, int di, int64_t row0, int64_t n_rows,
                                     uint64_t & up) -> DevMat {
             DevMat dm;
             if (!tp) { return dm; }
+            if (is_dense_exl3(tp)) {
+                const int64_t rg[2] = {row0, n_rows};
+                exl3_part     part;
+                if (exl3_rows_part(tp->data, tp->type, tp->ne[0], tp->ne[1], row_perm_of(dense_exl3_perm_t(tp)), rg, 1,
+                                   part)) {
+                    return upload_exl3_part(part, part.row_perm.empty() ? nullptr : part.row_perm.data(), di, up);
+                }
+                tp = exl3_as_q8(tp);
+            }
             const uint64_t rb = row_bytes(tp->type, tp->ne[0]);
             if (tp->type == T_Q8_0 && (tp->ne[0] % 32) == 0) {
                 return upload_q8_packed(tp->data + (size_t) row0 * rb, (size_t) rb, tp->ne[0], n_rows, di, up);
@@ -21378,6 +21527,14 @@ class cuda_backend final : public backend {
                                     uint64_t & up) -> DevMat {
             DevMat dm;
             if (!tp) { return dm; }
+            if (is_dense_exl3(tp)) {
+                exl3_part part;
+                if (exl3_cols_part(tp->data, tp->type, tp->ne[0], tp->ne[1], col0, n_cols, part)) {
+                    // (every output: the matrix's own row permutation stays)
+                    return upload_exl3_part(part, row_perm_of(dense_exl3_perm_t(tp)), di, up);
+                }
+                tp = exl3_as_q8(tp);
+            }
             const uint64_t rb_full = row_bytes(tp->type, tp->ne[0]);
             const uint64_t rb_loc  = row_bytes(tp->type, n_cols);
             const size_t   off_b   = (size_t) row_bytes(tp->type, col0);
@@ -21406,6 +21563,20 @@ class cuda_backend final : public backend {
                                           int64_t slice_row0, int64_t slice_rows, uint64_t & up) -> DevMat {
             DevMat dm;
             if (!tp) { return dm; }
+            if (is_dense_exl3(tp)) {
+                // (the card's rows of each of the n_blocks row groups, in the groups' order)
+                std::vector<int64_t> rg((size_t) n_blocks * 2u);
+                for (int b = 0; b < n_blocks; ++b) {
+                    rg[(size_t) b * 2u]      = (int64_t) b * block_rows + slice_row0;
+                    rg[(size_t) b * 2u + 1u] = slice_rows;
+                }
+                exl3_part part;
+                if (exl3_rows_part(tp->data, tp->type, tp->ne[0], tp->ne[1], row_perm_of(dense_exl3_perm_t(tp)),
+                                   rg.data(), n_blocks, part)) {
+                    return upload_exl3_part(part, part.row_perm.empty() ? nullptr : part.row_perm.data(), di, up);
+                }
+                tp = exl3_as_q8(tp);
+            }
             const uint64_t rb = row_bytes(tp->type, tp->ne[0]);
             const int64_t  n_out_tot = (int64_t) n_blocks * slice_rows;
             if (tp->type == T_Q8_0 && (tp->ne[0] % 32) == 0) {
@@ -21538,6 +21709,10 @@ class cuda_backend final : public backend {
                 dm.n_out = tp->ne[1];
                 dm.rb = row_bytes(tp->type, tp->ne[0]);
                 dm.expert_stride = dm.rb * (uint64_t) tp->ne[1];
+                if (is_dense_exl3(tp)) {
+                    dm.row_perm = upload_exl3_perm(row_perm_of(dense_exl3_perm_t(tp)), tp->ne[1], di, uploaded_vram);
+                    note_dense_exl3(di, dm);
+                }
                 return dm;
             };
             auto mat_meta = [&](const gguf_tensor * tp) -> DevMat {
@@ -24292,7 +24467,8 @@ class cuda_backend final : public backend {
                 : 0ull;
             const uint64_t nowmma_extra_b = 0ull;
 #endif
-            return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20);
+            return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20) +
+                   (d.dense_exl3_n > 0 ? dense_exl3_ws_bytes() : 0ull);
         };
         std::vector<uint32_t> sp_on_dev(devs_.size(), 0);
         std::vector<uint32_t> gdp_on_dev(devs_.size(), 0);
@@ -24880,6 +25056,13 @@ class cuda_backend final : public backend {
             const size_t dma_blks1  = (dma_elems1 + 255u) / 256u;
             // Keep x16 and ping-pong ar_dma_d[0..1] disjoint so GEMM/MoE and DMA AllReduce overlap concurrently.
             w.x16 = reinterpret_cast<__half *>(w.take(x16_floats));
+            if (d.dense_exl3_n > 0) {
+                // (dense EXL3 matrices: a prompt batch's BF16 rows of the matrix, a decode launch's slices)
+                w.exl3_rows_cap = (size_t) (dense_exl3_rows_bytes_ / sizeof(uint16_t));
+                w.exl3_rows     = reinterpret_cast<uint16_t *>(w.take((w.exl3_rows_cap + 1u) / 2u));
+                w.exl3_part_cap = kDenseExl3PartFloats;
+                w.exl3_part     = w.take(w.exl3_part_cap);
+            }
             w.idx_score_stride = (int) ((n_ctx_ + 3u) & ~3u);
             w.idx_batch_cap    = idx_batch_max_;
             w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
@@ -25026,6 +25209,23 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
+        }
+        if (dense_exl3_n_ > 0) {
+            // (the proof that the pack's dense EXL3 matrices run as they are: MAYA_NC_DENSE_EXL3)
+            std::string per;
+            for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
+                const DevCtx & d = devs_[di_idx];
+                if (d.dense_exl3_n == 0) { continue; }
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "%sGPU%zu %u matrices %.2f GiB", per.empty() ? "" : ", ", di_idx,
+                              d.dense_exl3_n, (double) d.dense_exl3_bytes / (double) (1ull << 30));
+                per += buf;
+            }
+            const std::string cut = dense_exl3_cut_q8_ > 0
+                ? ", " + std::to_string(dense_exl3_cut_q8_) + " decoded to Q8_0 by the cut" : std::string();
+            std::fprintf(stderr, "maya-nemochonk: dense EXL3 native (%s; %s): %s; scratch %llu MiB a device%s\n",
+                         dense_exl3_fams_.c_str(), tp_ ? "tensor-parallel shares" : "whole matrices", per.c_str(),
+                         (unsigned long long) (dense_exl3_ws_bytes() >> 20), cut.c_str());
         }
         if (tp_) {
             // Auto-detect full peer-to-peer access across selected GPUs (opt-out via MAYA_NC_AR_P2P=0)
@@ -27987,6 +28187,22 @@ class cuda_backend final : public backend {
         cudaGraphExec_t helper_exec = nullptr;
     };
     bool exl3_experts_ = false;  // a layer's routed experts are EXL3 blobs (nc_exl3.h)
+    // Dense EXL3 matrices run as they are (MAYA_NC_DENSE_EXL3): how many the model has, the BF16 scratch a device
+    // that holds one gets for prompt batches (bytes), the slices' scratch of a decode launch (floats), and the row
+    // permutation tensors of the matrices that have one
+    uint32_t dense_exl3_n_ = 0;
+    std::string dense_exl3_fams_;
+    uint64_t dense_exl3_rows_bytes_ = 0;
+    static constexpr size_t kDenseExl3PartFloats = (size_t) 2u << 20;
+    uint64_t dense_exl3_ws_bytes() const {
+        return dense_exl3_n_ > 0 ? dense_exl3_rows_bytes_ + kDenseExl3PartFloats * sizeof(float) : 0ull;
+    }
+    std::unordered_map<const gguf_tensor *, const gguf_tensor *> dense_exl3_perm_;
+    uint32_t dense_exl3_cut_q8_ = 0;   // matrices a tensor-parallel cut had decoded to Q8_0 (not whole 128-blocks)
+    void note_dense_exl3(int di, const DevMat & dm) {
+        ++devs_[(size_t) di].dense_exl3_n;
+        devs_[(size_t) di].dense_exl3_bytes += dm.expert_stride;
+    }
 #if defined(MAYA_USE_HIP)
     bool moe_wmma_enabled_ = true;
     int  bf16_gemv_mode_   = 2;  // 0=base 2r/4r, 1=coop sw4 (__ldg), 2=coop sw4 + 128-bit NT (default)
@@ -29244,6 +29460,7 @@ class cuda_backend final : public backend {
             token_embd_ = mat(m_.token_embd);
         }
         output_ = mat_packed(m_.output);
+        if (nc_exl3_is(output_.type)) { note_dense_exl3(di, output_); }
         output_norm_ = float_view(*m_.output_norm, di, uploaded);
         hc_head_read_ = float_view(*m_.hc_head_read, di, uploaded);
         if (mtp_) {
