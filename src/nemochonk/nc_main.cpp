@@ -17,6 +17,9 @@
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
 #include "nc_cuda.h"
 #endif
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+#include "gpu/nc_exl3_gpu.h"  // exl3_gpu_dense_supported: the dense EXL3 matrices the GPU kernels take
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -711,8 +714,15 @@ int run(int argc, char ** argv) {
     nc::model_load_options mopt;
     mopt.mtp_path = a.mtp;
     mopt.require_mtp = (a.drafting == "mtp" || a.drafting == "mtp+lookup");
-    // (dense EXL3 matrices run as they are on the CPU backend; the others get them decoded to Q8_0)
+    // (dense EXL3 matrices run as they are on the CPU backend and, the ones its kernels take, on the CUDA / HIP one;
+    //  the Intel one gets them decoded to Q8_0)
     mopt.dense_exl3_native = (a.backend == "cpu");
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+    if (a.backend == "cuda" || a.backend == "hip") {
+        mopt.dense_exl3_native = true;
+        mopt.dense_exl3_ok = &nc::exl3_gpu_dense_supported;
+    }
+#endif
     try { m = nc::model::load(a.model, mopt); }
     catch (const std::exception & e) { return fail(e.what(), 1); }
     const nc::hparams & hp = m->hp;

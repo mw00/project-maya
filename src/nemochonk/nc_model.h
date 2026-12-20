@@ -191,6 +191,9 @@ struct model_load_options {
     // false: the backend to come runs no dense EXL3 matrix as it is - each one is decoded to Q8_0, whatever
     // MAYA_NC_DENSE_EXL3 says.
     bool        dense_exl3_native = true;
+    // The matrices (type, n_in, n_out) that backend runs as they are, when not every one (a GPU backend's kernels:
+    // exl3_gpu_dense_supported); a selected matrix it refuses is decoded to Q8_0 as well.
+    bool (*dense_exl3_ok)(uint32_t type, int64_t n_in, int64_t n_out) = nullptr;
 };
 
 class model {

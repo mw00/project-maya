@@ -1020,7 +1020,8 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             }
             const gguf_tensor * src = p;
             const gguf_tensor * perm = perm_of(*src);
-            if (native && (perm == nullptr || perm_slot != nullptr)) {
+            if (native && (perm == nullptr || perm_slot != nullptr) &&
+                (opt.dense_exl3_ok == nullptr || opt.dense_exl3_ok(src->type, src->ne[0], src->ne[1]))) {
                 if (perm_slot) { *perm_slot = perm; }
                 ++n_native;
                 b_native += src->nbytes;
