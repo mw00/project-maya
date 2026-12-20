@@ -147,6 +147,18 @@ const bool setdev_cache = env_int("MAYA_NC_SETDEV_CACHE") == 1;
 std::atomic<uint64_t> cnt[N];
 thread_local bool t_cache_live = false;   // (this thread runs a round where the cache holds)
 thread_local int  t_cur_dev    = -1;
+// MAYA_NC_DECODE_NOSYNC=1 (opt-in): inside a decode round of the tensor-parallel leads + helper layout the launch
+// checks NCCK(cudaGetLastError()) after every launch are left out and one real check runs a block (t_defer_ck: this
+// thread runs such a round; cuda_backend::NsRound sets it).  A launch error stays the thread's last error until that
+// check reads it.  Off: one branch a launch check, decided at compile time for every other NCCK.
+const bool nosync = env_int("MAYA_NC_DECODE_NOSYNC") == 1;
+thread_local bool t_defer_ck = false;
+// NCCK's argument, as written, is the launch check "cudaGetLastError()"
+constexpr bool is_launch_check(const char * s) {
+    const char * t = "cudaGetLastError()";
+    while (*s != '\0' && *s == *t) { ++s; ++t; }
+    return *s == '\0' && *t == '\0';
+}
 inline void add(int i) {
     if (on) { cnt[i].fetch_add(1, std::memory_order_relaxed); }
 }
@@ -230,6 +242,8 @@ inline cudaError_t nc_hc_stream_synchronize(cudaStream_t st) {
 
 #define NCCK(call)                                                                                   \
     do {                                                                                             \
+        constexpr bool _nc_lc = nc_hc::is_launch_check(#call);                                       \
+        if (_nc_lc && nc_hc::t_defer_ck) { break; }   /* (MAYA_NC_DECODE_NOSYNC: checked a block) */ \
         cudaError_t _e = (call);                                                                     \
         if (_e != cudaSuccess) {                                                                     \
             std::string _msg = std::string(#call " failed: ") + cudaGetErrorString(_e);              \
@@ -15750,6 +15764,19 @@ __global__ void tpf_signal_kernel(volatile uint32_t * __restrict__ flag, uint32_
     }
 }
 
+// MAYA_NC_DECODE_NOSYNC=1: the routed ids of a block copied into host-mapped memory, then the flag word raised with
+// the count by value - the host polls the word (cuda_backend::ns_host_wait) instead of draining the stream.  The
+// launch follows the router on the lead's stream, so the word also says that everything before it there is done
+__global__ void ns_ids_signal_kernel(const int32_t * __restrict__ ids, int n, int32_t * __restrict__ dst,
+                                     volatile uint32_t * __restrict__ flag, uint32_t val) {
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) { dst[i] = ids[i]; }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        nc_sys_store_u32(flag, val);
+    }
+}
+
 // pack_helper_req_signal_kernel with the count by value: the request's words, then its flag
 __global__ void tpf_pack_req_signal_kernel(const float * __restrict__ latent, const int32_t * __restrict__ ids,
                                            const float * __restrict__ wts, int n_lat, int n_kw,
@@ -24755,6 +24782,7 @@ class cuda_backend final : public backend {
         }
         // MAYA_NC_TP_FLAG_SYNC: after the tensor-parallel load (the exchange slots exist then; init_helper_exchange)
         if (tp_ && tp_mixed_) { init_tp_flags(); }
+        if (tp_ && tp_mixed_) { init_decode_nosync(); }   // (MAYA_NC_DECODE_NOSYNC)
         weights_bytes_ = uploaded_vram;
         ram_bytes_ += ram_bytes_pinned;
 
@@ -28595,6 +28623,7 @@ class cuda_backend final : public backend {
         size_t lat_bytes = 0;
         int tpf_idx = -1;                  // MAYA_NC_TP_FLAG_SYNC: the block went by flag - its exchange slot
         uint32_t tpf_val = 0;              //   and count: the ids wait for the request flag, the done flag follows
+        uint32_t ns_val = 0;               // MAYA_NC_DECODE_NOSYNC: the ids wait for the first card's word (0: event)
     };
     SsdLate ssd_late_;
     bool ssd_late_on_ = [] { const char * v = std::getenv("MAYA_NC_SSD_LATE"); return v != nullptr && std::atoi(v) == 1; }();
@@ -28931,6 +28960,70 @@ class cuda_backend final : public backend {
     std::vector<uint32_t>      rh_exp_score_;
     std::vector<uint32_t>      rh_last_seen_;
 
+    // MAYA_NC_DECODE_NOSYNC=1 (opt-in; with MAYA_NC_TP_MIXED=1): a decode round (at most 8 rows) of the tensor-parallel
+    // leads + helper layout makes fewer blocking calls (the table at run_tokens_batch_tp_impl).  ns_on_: the words below
+    // exist (init_decode_nosync); ns_round_: this round uses them (NsRound).  h_ns_flag_[0]: the word the first card
+    // raises to a count (ns_val_) once a block's ids are in host memory - the early NVMe check's ids in h_ns_ids_, the
+    // late check's in the exchange slot; d_ns_flag_ / d_ns_ids_: the same memory as the first card maps it.
+    // ns_tbl_h_: pinned copies of the helper's pointer tables (two of n_exp_ entries a block, then two for the second
+    // pass's delta tables), the sources of their uploads on the helper's stream
+    bool             ns_on_ = false;
+    bool             ns_round_ = false;
+    uint32_t *       h_ns_flag_ = nullptr;
+    uint32_t *       d_ns_flag_ = nullptr;
+    int32_t *        h_ns_ids_ = nullptr;
+    int32_t *        d_ns_ids_ = nullptr;
+    size_t           ns_ids_cap_ = 0;
+    uint32_t         ns_val_ = 0;
+    const uint8_t ** ns_tbl_h_ = nullptr;
+    // A decode round's scope: the words and the deferred launch checks live from its start to its end (also when it
+    // throws)
+    struct NsRound {
+        cuda_backend & be;
+        bool live;
+        NsRound(cuda_backend & b, bool want) : be(b), live(want && nc_hc::nosync) {
+            if (live) {
+                be.ns_round_ = be.ns_on_;
+                nc_hc::t_defer_ck = true;
+            }
+        }
+        ~NsRound() {
+            if (live) {
+                be.ns_round_ = false;
+                nc_hc::t_defer_ck = false;
+            }
+        }
+        NsRound(const NsRound &) = delete;
+        NsRound & operator=(const NsRound &) = delete;
+    };
+    // The real launch check of a block (MAYA_NC_DECODE_NOSYNC: the checks after each launch were left out); il: the
+    // block whose launches went since the last check (n_layer_: the head)
+    void ns_check_launches(uint32_t il) const {
+        if (!nc_hc::t_defer_ck) { return; }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            throw nc::error(std::string("cuda backend: a launch of the decode round failed (") +
+                            (il < n_layer_ ? "block " + std::to_string(il) : std::string("the head")) + "): " +
+                            cudaGetErrorString(e));
+        }
+    }
+    // The next count the first card's word is raised to (never 0: an SsdLate's ns_val 0 means its event)
+    uint32_t ns_next() {
+        uint32_t v = ++ns_val_;
+        if (v == 0u) { v = ++ns_val_; }
+        return v;
+    }
+    // The host's wait for the first card's word to reach val: the word is in host memory
+    void ns_host_wait(uint32_t val) const {
+        const volatile uint32_t * w = h_ns_flag_;
+        while ((int32_t) (*w - val) < 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+
     // MAYA_NC_HOST_CALLS=N: the counts of the runtime calls (nc_hc) of the decode rounds (at most 8 rows) of the
     // tensor-parallel leads + helper layout, from the end of one round to the end of the next (the drafter's calls
     // between two rounds count with the next one); one stderr line every N rows.  A prompt round's calls are dropped
@@ -29222,6 +29315,70 @@ class cuda_backend final : public backend {
 #endif
 #endif
     }
+
+    // MAYA_NC_DECODE_NOSYNC=1: the first card's flag word and ids buffer (host-mapped) and the pinned table copies.
+    // Without them (an allocation or a mapping fails) the knob still defers the launch checks
+    void init_decode_nosync() {
+#if !defined(MAYA_USE_SYCL)
+        if (!nc_hc::nosync) { return; }
+        const char * why = nullptr;
+        if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || exch_.empty() || tp_n_ < 1) {
+            why = "no tensor-parallel leads + helper layout";
+        }
+#if defined(MAYA_USE_HIP)
+        const unsigned int fl = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
+#else
+        const unsigned int fl = cudaHostAllocMapped | cudaHostAllocPortable;
+#endif
+        const size_t n_ids = (size_t) 8 * (size_t) std::max<uint32_t>(1u, k_);
+        const size_t n_tbl = ((size_t) n_layer_ + 2u) * 2u * (size_t) std::max<uint32_t>(1u, n_exp_);
+        if (why == nullptr) {
+            cudaSetDevice(devs_[0].runtime);
+            if (cudaHostAlloc(&h_ns_flag_, 64, fl) != cudaSuccess || h_ns_flag_ == nullptr) {
+                h_ns_flag_ = nullptr;
+                why = "the flag word could not be allocated";
+            } else {
+                std::memset(h_ns_flag_, 0, 64);
+                host_pinned_allocs_.push_back(h_ns_flag_);
+            }
+        }
+        if (why == nullptr) {
+            if (cudaHostAlloc(&h_ns_ids_, n_ids * sizeof(int32_t), fl) != cudaSuccess || h_ns_ids_ == nullptr) {
+                h_ns_ids_ = nullptr;
+                why = "the ids buffer could not be allocated";
+            } else {
+                host_pinned_allocs_.push_back(h_ns_ids_);
+            }
+        }
+        if (why == nullptr) {
+            if (cudaHostAlloc(reinterpret_cast<void **>(&ns_tbl_h_), n_tbl * sizeof(const uint8_t *),
+                              cudaHostAllocPortable) != cudaSuccess || ns_tbl_h_ == nullptr) {
+                ns_tbl_h_ = nullptr;
+                why = "the table copies could not be allocated";
+            } else {
+                host_pinned_allocs_.push_back(ns_tbl_h_);
+            }
+        }
+        if (why == nullptr &&
+            (cudaHostGetDevicePointer(&d_ns_flag_, h_ns_flag_, 0) != cudaSuccess || d_ns_flag_ == nullptr ||
+             cudaHostGetDevicePointer(&d_ns_ids_, h_ns_ids_, 0) != cudaSuccess || d_ns_ids_ == nullptr)) {
+            why = "the first card does not map the flag word";
+        }
+        if (why != nullptr) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_DECODE_NOSYNC=1: the NVMe checks keep their host syncs (%s); "
+                                 "the launch checks still go a block\n", why);
+            return;
+        }
+        ns_ids_cap_ = n_ids;
+        ns_on_ = true;
+        std::fprintf(stderr, "maya-nemochonk: MAYA_NC_DECODE_NOSYNC: a decode round reads the NVMe checks' ids by flag, "
+                             "uploads the helper's tables on its stream and checks the launches once a block\n");
+#endif
+    }
+    // The pinned copy of a helper table (MAYA_NC_DECODE_NOSYNC): slot 2 i / 2 i + 1 for block i's up / down table
+    // (i = n_layer_: the drafter block), 2 n_layer_ + 2 / + 3 for the second pass's delta tables
+    const uint8_t ** ns_tbl(size_t slot) const { return ns_tbl_h_ + slot * (size_t) n_exp_; }
 
     // MAYA_NC_TP_FLAG_SYNC=1: the flag words of every exchange slot, mapped on every lead card and the helper.  Needs
     // the zero-copy request and answer (the default with an integrated helper).  Off when anything is missing
@@ -34363,10 +34520,26 @@ class cuda_backend final : public backend {
             LayerGpu & dl = (li == n_layer_) ? prim_mtp() : prim_layer(li);
             if (dl.ovf_helper) {
                 cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_up_table_d), dl.helper_up_ptrs_h.data(), tbytes,
-                                cudaMemcpyHostToDevice));
-                NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_dn_table_d), dl.helper_dn_ptrs_h.data(), tbytes,
-                                cudaMemcpyHostToDevice));
+                if (ns_round_ && li <= n_layer_) {
+                    // MAYA_NC_DECODE_NOSYNC: the uploads on the helper's stream, from the block's pinned copies.  The
+                    // helper's queue was drained above (any_helper_tbl), so they precede every helper launch that
+                    // follows; a copy is rewritten only by a later call, after that call's drain of the queue.  The
+                    // round's joins (the helper's done event / flag) cover them before the round ends
+                    const uint8_t ** up_h = ns_tbl(2u * (size_t) li);
+                    const uint8_t ** dn_h = ns_tbl(2u * (size_t) li + 1u);
+                    std::memcpy(up_h, dl.helper_up_ptrs_h.data(), tbytes);
+                    std::memcpy(dn_h, dl.helper_dn_ptrs_h.data(), tbytes);
+                    const cudaStream_t hst = devs_[(size_t) helper_di_].stream;
+                    NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.helper_up_table_d), up_h, tbytes,
+                                         cudaMemcpyHostToDevice, hst));
+                    NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.helper_dn_table_d), dn_h, tbytes,
+                                         cudaMemcpyHostToDevice, hst));
+                } else {
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_up_table_d), dl.helper_up_ptrs_h.data(), tbytes,
+                                    cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(const_cast<const uint8_t **>(dl.helper_dn_table_d), dl.helper_dn_ptrs_h.data(), tbytes,
+                                    cudaMemcpyHostToDevice));
+                }
                 cudaSetDevice(d.runtime);
                 continue;
             }
@@ -34419,8 +34592,19 @@ class cuda_backend final : public backend {
             delta_dn_h_[(size_t) eid] = l.helper_dn_ptrs_h[(size_t) eid];
         }
         // (the helper's queue is empty here: ssd_stage_commit waited for it)
-        NCCK(cudaMemcpy(helper_delta_up_d_, delta_up_h_.data(), tbytes, cudaMemcpyHostToDevice));
-        NCCK(cudaMemcpy(helper_delta_dn_d_, delta_dn_h_.data(), tbytes, cudaMemcpyHostToDevice));
+        if (ns_round_) {
+            // MAYA_NC_DECODE_NOSYNC: the uploads on the helper's stream, ahead of the pass below, from pinned copies
+            // that the next second pass rewrites only after its own ssd_stage_commit drained the helper's queue
+            const uint8_t ** up_h = ns_tbl(2u * (size_t) n_layer_ + 2u);
+            const uint8_t ** dn_h = ns_tbl(2u * (size_t) n_layer_ + 3u);
+            std::memcpy(up_h, delta_up_h_.data(), tbytes);
+            std::memcpy(dn_h, delta_dn_h_.data(), tbytes);
+            NCCK(cudaMemcpyAsync(helper_delta_up_d_, up_h, tbytes, cudaMemcpyHostToDevice, helper.stream));
+            NCCK(cudaMemcpyAsync(helper_delta_dn_d_, dn_h, tbytes, cudaMemcpyHostToDevice, helper.stream));
+        } else {
+            NCCK(cudaMemcpy(helper_delta_up_d_, delta_up_h_.data(), tbytes, cudaMemcpyHostToDevice));
+            NCCK(cudaMemcpy(helper_delta_dn_d_, delta_dn_h_.data(), tbytes, cudaMemcpyHostToDevice));
+        }
         launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, helper_delta_up_d_, helper_delta_dn_d_,
                                 hw, lat, ids, wts, hw.buf_a, T, helper.stream, (int) miss.size(),
                                 nullptr, nullptr, nullptr, /*skip_reduce=*/true);
@@ -34467,9 +34651,13 @@ class cuda_backend final : public backend {
         DevCtx & lead = devs_[(size_t) l.di];
         const int tpf_idx = p.tpf_idx;   // (MAYA_NC_TP_FLAG_SYNC: the request's flag, not its event)
         p.tpf_idx = -1;
+        const uint32_t ns_val = p.ns_val;   // (MAYA_NC_DECODE_NOSYNC: the first card's word, not the event)
+        p.ns_val = 0;
         cudaSetDevice(lead.runtime);
         if (tpf_idx >= 0) {
             tpf_host_wait_req(tpf_idx, p.tpf_val);
+        } else if (ns_val != 0) {
+            ns_host_wait(ns_val);
         } else {
             NCCK(cudaEventSynchronize(lead.ev_req[p.slot]));
         }
@@ -34738,14 +34926,30 @@ class cuda_backend final : public backend {
             ssd_pf_finish();
         }
         const int n_sel = T * (int) k_;
-        if ((int) h_rids_.size() < n_sel) { h_rids_.resize((size_t) n_sel); }
-        NCCK(cudaMemcpyAsync(h_rids_.data(), w.router_ids, (size_t) n_sel * sizeof(int32_t),
-                             cudaMemcpyDeviceToHost, st));
-        NCCK(cudaStreamSynchronize(st));
+        const int32_t * ids_h = nullptr;
+#if !defined(MAYA_USE_SYCL)
+        if (ns_round_ && l.di == 0 && st == devs_[0].stream && n_sel > 0 && (size_t) n_sel <= ns_ids_cap_) {
+            // MAYA_NC_DECODE_NOSYNC: the ids into host-mapped memory and the word raised after them, in one launch
+            // behind the router; the host polls the word.  The same drain of the first card's stream as the sync
+            // below (the word follows everything queued there), without the runtime's wait
+            const uint32_t v = ns_next();
+            ns_ids_signal_kernel<<<1, 256, 0, st>>>(w.router_ids, n_sel, d_ns_ids_, d_ns_flag_, v);
+            NCCK(cudaGetLastError());
+            ns_host_wait(v);
+            ids_h = h_ns_ids_;
+        }
+#endif
+        if (ids_h == nullptr) {
+            if ((int) h_rids_.size() < n_sel) { h_rids_.resize((size_t) n_sel); }
+            NCCK(cudaMemcpyAsync(h_rids_.data(), w.router_ids, (size_t) n_sel * sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, st));
+            NCCK(cudaStreamSynchronize(st));
+            ids_h = h_rids_.data();
+        }
         std::vector<int32_t> miss;
-        ssd_ring_lookup(l, h_rids_.data(), n_sel, miss);
+        ssd_ring_lookup(l, ids_h, n_sel, miss);
         std::vector<int32_t> pf_picked;
-        if (pf_here) { ssd_pf_picked(l, h_rids_.data(), n_sel, pf_picked); }
+        if (pf_here) { ssd_pf_picked(l, ids_h, n_sel, pf_picked); }
         if (!miss.empty() || !pf_picked.empty()) {
             std::vector<uint32_t> dirty_layers;
             std::vector<tiers::SsdCopyJob> jobs;
@@ -35217,9 +35421,24 @@ class cuda_backend final : public backend {
 #else
         (void) use_flag_sync; (void) lead_only_capture;
 #endif
+        // MAYA_NC_DECODE_NOSYNC: a late-check block's request raises the first card's word once it is in the slot's
+        // host memory - zero-copy: in the packing launch (the same words, one block); else a launch after the copy.
+        // resolve_ssd_late polls the word instead of waiting for the request event
+        uint32_t ns_req = 0;
+#if !defined(MAYA_USE_SYCL)
+        if (ns_round_ && ssd_late && l.di == 0 && st == devs_[0].stream) { ns_req = ns_next(); }
+#endif
         if (lead_zc) {
-            pack_helper_req_kernel<<<grid_for(tot_u, 256), 256, 0, st>>>(
-                w.latent, w.router_ids, w.router_wts, n_lat, n_kw, ex.d_lead_req);
+#if !defined(MAYA_USE_SYCL)
+            if (ns_req != 0) {
+                tpf_pack_req_signal_kernel<<<1, 256, 0, st>>>(w.latent, w.router_ids, w.router_wts, n_lat, n_kw,
+                                                               ex.d_lead_req, d_ns_flag_, ns_req);
+            } else
+#endif
+            {
+                pack_helper_req_kernel<<<grid_for(tot_u, 256), 256, 0, st>>>(
+                    w.latent, w.router_ids, w.router_wts, n_lat, n_kw, ex.d_lead_req);
+            }
             NCCK(cudaGetLastError());
         } else {
 #if defined(MAYA_USE_HIP)
@@ -35234,6 +35453,12 @@ class cuda_backend final : public backend {
             }
             NCCK(cudaGetLastError());
             NCCK(cudaMemcpyAsync(ex.h_req, w.helper_req, req_bytes, cudaMemcpyDeviceToHost, st));
+#if !defined(MAYA_USE_SYCL)
+            if (ns_req != 0) {
+                tpf_signal_kernel<<<1, 1, 0, st>>>(d_ns_flag_, ns_req);
+                NCCK(cudaGetLastError());
+            }
+#endif
         }
         l.last_T_recorded = T;
         l.has_ids_pending = true;
@@ -35326,6 +35551,7 @@ class cuda_backend final : public backend {
                 ssd_late_.copy_out = !(mixed_zerocopy_ && ex.d_helper_req);
                 ssd_late_.lat_bytes = lat_bytes;
                 ssd_late_.tpf_idx = -1;
+                ssd_late_.ns_val = ns_req;
             }
         }
         if (ssd_late && !ssd_late_.active) {   // (the staging was skipped for a pass that did not take the tables)
@@ -35432,6 +35658,7 @@ class cuda_backend final : public backend {
             ssd_late_.lat_bytes = (size_t) n_lat * sizeof(float);
             ssd_late_.tpf_idx = idx;
             ssd_late_.tpf_val = val;
+            ssd_late_.ns_val = 0;
         } else {
             tpf_signal_kernel<<<1, 1, 0, helper.stream>>>(tpf_word(-1, idx, true), val);
             NCCK(cudaGetLastError());
@@ -42223,6 +42450,37 @@ class cuda_backend final : public backend {
         tp_ar_dma_finish<MODE>(h, e4, x1_fn, x2_fn, dst_fn, ret_fn, wfac_fn);
     }
 
+    // The host's blocking calls in a decode round (at most 8 rows) of the tensor-parallel leads + helper layout
+    // (MAYA_NC_TP_MIXED=1 with SSD_LATE / SSD_CACHED / SSD_AHEAD / MOE_LATE_PART; the helper exchange by event, or by
+    // flag with MAYA_NC_TP_FLAG_SYNC=1).  The MoE blocks without NVMe experts and the mixers make none: the helper's
+    // request and answer go by stream waits (or flags), the all-reduces are spin kernels.  Verdicts: (a) not needed
+    // now, (b) read through host-mapped memory with a word the GPU raises, (c) batched / queued, (d) needed.
+    //   where (a block with NVMe experts, x36 at most)  what the host needs                     verdict
+    //   stage_ssd_experts_if_needed: ids D2H +          the routed ids: ring lookup / reads /     (b) NOSYNC: one launch
+    //     cudaStreamSynchronize (card 0) - the early     tables before the helper's pass is        copies the ids, raises the
+    //     check, a block MAYA_NC_SSD_LATE does not take  queued                                    word; the host polls
+    //   resolve_ssd_late: cudaEventSynchronize(ev_req)  the ids of the late check (exchange slot)  (b) NOSYNC: the packing
+    //     (event path; the flag path polls already)                                                launch raises the word
+    //   ssd_stage_commit (a ring miss): helper's        the host rewrites ring slots and tables    (d)
+    //     cudaStreamSynchronize                          the helper's queued passes may still read
+    //   ssd_stage_commit: 2 cudaMemcpy H2D a dirty      the helper's tables up before its next     (c) NOSYNC: async on the
+    //     helper block (its pointer tables)              pass                                       helper's stream, pinned
+    //   helper_second_pass: 2 cudaMemcpy H2D (delta)    the delta tables before the second pass    (c) NOSYNC: as above
+    //   ssd_ahead_launch_guess: D2H async               - (read after one of the waits above)      no wait
+    //   MAYA_NC_HELPER_SYNC=host event syncs            - (off here)                               -
+    //   where (every block, x52)
+    //   NCCK(cudaGetLastError()) after each launch      a launch error                             (a) NOSYNC: one check a
+    //                                                                                              block (ns_check_launches)
+    //   cudaSetDevice per card loop                     -                                          MAYA_NC_SETDEV_CACHE=1
+    //                                                                                              skips the repeats here
+    //   where (the round)
+    //   cudaStreamSynchronize every card (the end)      the tally's ids, then the logits           (d)
+    //   logits / argmax cudaMemcpy, nucleus syncs       the sampler's input                        (d)
+    //   tpmx_rs_sync, rs_tick, tpmx_check_ids           diagnostics only                           -
+    // MAYA_NC_DECODE_NOSYNC=1 makes the NOSYNC entries (NsRound, init_decode_nosync).  The compute kernels, their
+    // inputs and their order stay the same; the launches it adds only copy ids or raise the word, the zero-copy
+    // request of a late-check block is packed by the one-block launch the flag path uses (the same words), and the
+    // tables reach the helper before its next pass as before - only the host's waiting changes.
     uint32_t run_tokens_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
                                       logits_mode lmode, bool want_argmax, bool save_vw,
                                       bool use_sel, bool use_d_pos0,
@@ -42338,6 +42596,7 @@ class cuda_backend final : public backend {
                                            env_flag("MAYA_NC_TP_AR_OVERLAP") != 0);
         static const bool p2p_ar_overlap_en = (ar_overlap_en && env_flag("MAYA_NC_P2P_AR_OVERLAP") != 0);
         for (uint32_t il = 0; il < n_layer_; ++il) {
+            if (il > 0) { ns_check_launches(il - 1u); }   // (MAYA_NC_DECODE_NOSYNC: the block before, one check)
             const bool layer_ablate = do_ablate && ablate_scale_[il] != 0.0f;
             const bool split_ww     = layer_ablate || cap_writes;
             const bool is_moe       = (layers_tp_[il][0].ffn == ffn_kind::moe);
@@ -42901,6 +43160,7 @@ class cuda_backend final : public backend {
                 capture_gpu_zero(T);
             }
         }
+        if (n_layer_ > 0) { ns_check_launches(n_layer_ - 1u); }   // (MAYA_NC_DECODE_NOSYNC: the last block)
 
         // 3. Head norm + MTP hidden save + sharded output_
         if (lmode != logits_mode::none || mtp_) {
@@ -42962,6 +43222,7 @@ class cuda_backend final : public backend {
                 }
             }
         }
+        ns_check_launches(n_layer_);   // (MAYA_NC_DECODE_NOSYNC: the head)
         return sync_off;
     }
 
@@ -43290,6 +43551,7 @@ class cuda_backend final : public backend {
         if (!ran_graph) {
             if (tp_mixed_) { rs_begin(T, !ablate); }   // (MAYA_NC_ROUND_STATS: this round's phases are timed)
             const nc_hc::CacheScope hc_scope(tp_mixed_ && T <= 8);   // (MAYA_NC_SETDEV_CACHE)
+            const NsRound ns_scope(*this, tp_mixed_ && T <= 8);       // (MAYA_NC_DECODE_NOSYNC)
             const uint32_t seq_base = ar_seq_base_ + 1u;
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
