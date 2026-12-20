@@ -672,7 +672,10 @@ bool is_expert_tensor(const gguf_tinfo & t) {
         const size_t n = std::strlen(s);
         return t.name.size() >= n && t.name.compare(t.name.size() - n, n, s) == 0;
     };
-    return t.n_dims == 3 && (ends("ffn_up_exps.weight") || ends("ffn_down_exps.weight"));
+    // (ggml-org's drafter GGUF writes every tensor with 4 dims, trailing ones included: count the real ones)
+    uint32_t nd = t.n_dims;
+    while (nd > 1 && t.ne[nd - 1] == 1) { --nd; }
+    return nd == 3 && (ends("ffn_up_exps.weight") || ends("ffn_down_exps.weight"));
 }
 
 struct summary {
