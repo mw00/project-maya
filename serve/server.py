@@ -3375,6 +3375,24 @@ class ByteTokenizer:
 
 
 # ------------------------------------------------------------------------------------------------ core
+NC_EMPTY_THINK = "[THINK][/THINK]"
+_NC_OFF_SAID: list = []
+
+
+def nc_think_off(template, tools, suffix, kwargs) -> bool:
+    """Opt-in MAYA_NC_THINK_OFF=1: NemoChonk's template has no off level - "none" runs at "low", where the model still
+    opens [THINK] and reasons.  With thinking off (enable_thinking false / reasoning_effort "none"), no tools and no
+    server prefill, the prompt ends in an empty [THINK][/THINK] - as GLM's gets an empty </think> just above - so the
+    model's first token is the answer's.  Unset (the default), every request is unchanged."""
+    on = (os.environ.get("MAYA_NC_THINK_OFF") == "1" and getattr(template, "nemochonk", False) and not tools
+          and not suffix and (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"))
+    if on and not _NC_OFF_SAID:
+        _NC_OFF_SAID.append(1)
+        print("[maya] MAYA_NC_THINK_OFF=1: thinking off ends the prompt in an empty [THINK][/THINK] "
+              "(opt-in)", flush=True)
+    return on
+
+
 def prompt_memo_on() -> bool:
     """On unless MAYA_PROMPT_MEMO=0 (v1.1.55: the same token ids, a long agent turn prepared faster)."""
     return os.environ.get("MAYA_PROMPT_MEMO", "1") != "0"
@@ -4026,6 +4044,8 @@ class Service:
             # does not know means 'max'): with thinking off the answer was written inside an open <think>.  Close
             # it empty, the form the same template writes for a past turn that did not think.
             prompt += "</think>"
+        if nc_think_off(self.template, tools, suffix, kwargs):
+            prompt += NC_EMPTY_THINK
         if memo and not suffix and self._prompt_memo.usable():
             ids = self._prompt_memo.encode(prompt, changed)
             turn_mark("encoded")

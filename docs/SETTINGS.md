@@ -3552,6 +3552,12 @@ The legacy `MAYA_Q4_SLOT_KEEP`, `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4
 `MAYA_Q4_SLOT_FILE_MIB` names continue to work as fallbacks whenever the corresponding `MAYA_NC_SLOT_*` variable is
 unset.
 
+## NemoChonk Nano: thinking off (`MAYA_NC_THINK_OFF`)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_THINK_OFF=1` | off | Opt-in real "thinking off" for Mistral 5 Nano. Its chat template has no off level, so `enable_thinking: false` and `reasoning_effort: "none"` run at `low`, where the model still opens `[THINK]` and reasons. With this set, a request that turns thinking off and has no tools and no server prefill gets an empty `[THINK][/THINK]` at the end of its prompt (as GLM's gets an empty `</think>`), so the first generated token is the answer's. The template still sees `low`. Requests with thinking on, with tools or a forced tool call are unchanged; unset, every request is unchanged |
+
 ## NemoChonk Nano: repeatable mode (`--repeatable` / `MAYA_NC_REPEATABLE`)
 
 | Setting | Default | What it does |
