@@ -22,6 +22,7 @@
 #include "gpu/nc_peer_vmm.hpp"
 #include "gpu/nc_p2p_probe.h"
 #include "gpu/nc_rhelper.h"
+#include "gpu/nc_split_bf16.h"
 
 #include <atomic>
 #include <ostream>
@@ -948,6 +949,34 @@ __global__ void prep_x_bf16_kernel(const float * __restrict__ x, int x_stride, u
         }
     } else {
         for (int i = tid; i < n_in; i += blockDim.x) { ob[i] = nc_f32_to_bf16_rn(xr[i]); }
+    }
+}
+
+// MAYA_NC_ROUTE_WMMA: an F32 row cut into NSEG BF16 segments of kp values (gpu/nc_split_bf16.h; zeros past n_in) -
+// the input rows [T][NSEG * kp] (one block a row) and the matrix rows [n_out][NSEG * kp] (one block a row) of one
+// BF16 GEMM of depth NSEG * kp whose sums are the F32 products in split precision
+template <int NSEG>
+__global__ void split_x_bf16_kernel(const float * __restrict__ x, int x_stride, uint16_t * __restrict__ out,
+                                    int n_in, int kp) {
+    const float * xr = x + (size_t) blockIdx.x * (size_t) x_stride;
+    uint16_t *    o  = out + (size_t) blockIdx.x * (size_t) NSEG * (size_t) kp;
+    for (int i = (int) threadIdx.x; i < kp; i += (int) blockDim.x) {
+        uint16_t p[3] = {0, 0, 0};
+        if (i < n_in) { nc_split::split3(xr[i], p[0], p[1], p[2]); }
+        #pragma unroll
+        for (int sg = 0; sg < NSEG; ++sg) { o[(size_t) sg * (size_t) kp + (size_t) i] = p[nc_split::x_piece(NSEG, sg)]; }
+    }
+}
+
+template <int NSEG>
+__global__ void split_w_bf16_kernel(const float * __restrict__ W, uint16_t * __restrict__ out, int n_in, int kp) {
+    const float * wr = W + (size_t) blockIdx.x * (size_t) n_in;
+    uint16_t *    o  = out + (size_t) blockIdx.x * (size_t) NSEG * (size_t) kp;
+    for (int i = (int) threadIdx.x; i < kp; i += (int) blockDim.x) {
+        uint16_t p[3] = {0, 0, 0};
+        if (i < n_in) { nc_split::split3(wr[i], p[0], p[1], p[2]); }
+        #pragma unroll
+        for (int sg = 0; sg < NSEG; ++sg) { o[(size_t) sg * (size_t) kp + (size_t) i] = p[nc_split::w_piece(NSEG, sg)]; }
     }
 }
 #endif
@@ -19589,6 +19618,31 @@ static int sparse_rows_knob() {
     return v;
 }
 
+// MAYA_NC_ROUTE_WMMA=1|2 (opt-in, HIP with WMMA): the F32 matrices of 256+ outputs of a prompt batch (the MoE router
+// gate) on the BF16 matrix cores in split precision - 1: bf16x3, 2: bf16x6
+// (gpu/nc_split_bf16.h).  0 / unset: the F32 tile kernel.  MAYA_NC_ROUTE_WMMA_ROWS=N: from N rows (default 256, 9..)
+static int route_wmma_knob() {
+    static const int v = [] {
+        const char * e = std::getenv("MAYA_NC_ROUTE_WMMA");
+        if (!e || !*e) { return 0; }
+        const int x = std::atoi(e);
+        return (x == 1 || x == 2) ? x : 0;
+    }();
+    return v;
+}
+
+static int route_wmma_rows_knob() {
+    static const int v = [] {
+        const char * e = std::getenv("MAYA_NC_ROUTE_WMMA_ROWS");
+        const int x = (e && *e) ? std::atoi(e) : 256;
+        return std::max(9, x);
+    }();
+    return v;
+}
+
+// (the rows of a prompt batch the split operands hold at once: a longer batch runs in parts)
+static constexpr int kSplitRowsMax = 2048;
+
 #if defined(MAYA_USE_HIP) && defined(__linux__)
 static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt) {
     if (!opt.devices.empty()) { return; }
@@ -19749,6 +19803,11 @@ struct Workspace {
     size_t     exl3_rows_cap = 0;   // (BF16 values)
     float *    exl3_part = nullptr;
     size_t     exl3_part_cap = 0;   // (floats)
+    // MAYA_NC_ROUTE_WMMA: the BF16 segments of a prompt batch's input rows and of the F32 matrix (BF16 values)
+    uint16_t * split_x = nullptr;
+    size_t     split_x_cap = 0;
+    uint16_t * split_w = nullptr;
+    size_t     split_w_cap = 0;
     uint32_t * helper_req = nullptr;
     int32_t * sel = nullptr;
     uint32_t * idx_topk_hist = nullptr;
@@ -20812,7 +20871,8 @@ class cuda_backend final : public backend {
         const uint64_t vw_max_bytes = (uint64_t) kVerifyWindow *
                                       ((uint64_t) 32 * (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float));
         // (the scratch of the dense EXL3 matrices, on the devices that run dense tensors)
-        const uint64_t ws_margin_dense = dense_exl3_ws_bytes();
+        // (and MAYA_NC_ROUTE_WMMA's split operands, for the largest batch)
+        const uint64_t ws_margin_dense = dense_exl3_ws_bytes() + split_ws_bytes(kSplitRowsMax);
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         bool all_volta = !devs_.empty();
         for (const auto & d : devs_) {
@@ -24944,7 +25004,8 @@ class cuda_backend final : public backend {
             const uint64_t nowmma_extra_b = 0ull;
 #endif
             return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20) +
-                   (d.dense_exl3_n > 0 ? dense_exl3_ws_bytes() : 0ull);
+                   (d.dense_exl3_n > 0 ? dense_exl3_ws_bytes() : 0ull) +
+                   ((d.has_wmma && dev_runs_split(di_idx)) ? split_ws_bytes(bm) : 0ull);
         };
         std::vector<uint32_t> sp_on_dev(devs_.size(), 0);
         std::vector<uint32_t> gdp_on_dev(devs_.size(), 0);
@@ -25539,6 +25600,19 @@ class cuda_backend final : public backend {
                 w.exl3_part_cap = kDenseExl3PartFloats;
                 w.exl3_part     = w.take(w.exl3_part_cap);
             }
+#if defined(MAYA_USE_HIP)
+            if (route_wmma_knob() > 0 && d.has_wmma && dev_runs_split(di_idx)) {
+                w.split_x_cap = (size_t) std::min(batch_max_, kSplitRowsMax) * split_seg_depth();
+                w.split_w_cap = split_w_vals();
+                w.split_x     = reinterpret_cast<uint16_t *>(w.take((w.split_x_cap + 1u) / 2u));
+                w.split_w     = reinterpret_cast<uint16_t *>(w.take((w.split_w_cap + 1u) / 2u));
+                std::fprintf(stderr, "maya-nemochonk: GPU%d MAYA_NC_ROUTE_WMMA=%d: F32 matrices of prompt batches of %d+ "
+                             "rows on the BF16 matrix cores in split precision (%s), %llu MiB of scratch\n",
+                             (int) di_idx, route_wmma_knob(), route_wmma_rows_knob(),
+                             route_wmma_knob() == 2 ? "bf16x6" : "bf16x3",
+                             (unsigned long long) (((w.split_x_cap + w.split_w_cap) * sizeof(uint16_t)) >> 20));
+            }
+#endif
             w.idx_score_stride = (int) ((n_ctx_ + 3u) & ~3u);
             w.idx_batch_cap    = idx_batch_max_;
             w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
@@ -28857,6 +28931,29 @@ class cuda_backend final : public backend {
     static constexpr size_t kDenseExl3PartFloats = (size_t) 2u << 20;
     uint64_t dense_exl3_ws_bytes() const {
         return dense_exl3_n_ > 0 ? dense_exl3_rows_bytes_ + kDenseExl3PartFloats * sizeof(float) : 0ull;
+    }
+    // MAYA_NC_ROUTE_WMMA: the split operands' scratch of a device that routes (rows: a batch, up to kSplitRowsMax;
+    // the matrix: the router gate or the indexer's head weights, whichever is larger), in BF16 values; 0 when off
+    size_t split_seg_depth() const {
+        return (size_t) (route_wmma_knob() == 2 ? 6 : 3) * (size_t) nc_split::seg_k((int) std::max<int64_t>(E_, 1));
+    }
+    size_t split_w_vals() const {
+        return (size_t) std::max<int64_t>({(int64_t) n_exp_, Ih_, 1}) * split_seg_depth();
+    }
+    uint64_t split_ws_bytes(int bm) const {
+#if defined(MAYA_USE_HIP)
+        if (route_wmma_knob() == 0) { return 0ull; }
+        return ((size_t) std::min(std::max(bm, 1), kSplitRowsMax) * split_seg_depth() + split_w_vals()) *
+               sizeof(uint16_t);
+#else
+        (void) bm;
+        return 0ull;
+#endif
+    }
+    // (the devices that run routers and mixers: the tensor-parallel members, or every device but the helper)
+    bool dev_runs_split(size_t di_idx) const {
+        if (tp_) { return (int) di_idx < tp_n_; }
+        return !(mixed_helper_ && (int) di_idx == helper_di_);
     }
     std::unordered_map<const gguf_tensor *, const gguf_tensor *> dense_exl3_perm_;
     uint32_t dense_exl3_cut_q8_ = 0;   // matrices a tensor-parallel cut had decoded to Q8_0 (not whole 128-blocks)
@@ -32821,6 +32918,58 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+#if defined(MAYA_USE_HIP)
+    // MAYA_NC_ROUTE_WMMA: an F32 matrix times a prompt batch on the BF16 matrix cores - both cut into BF16 segments
+    // (split_*_bf16_kernel), then one BF16 GEMM of the segments' depth (the kernels of BF16 matrices).  False (nothing
+    // launched): the knob is off, the batch is short, the scratch does not hold the matrix, or the matrix has fewer
+    // than 256 outputs (its few 64 x 128 tiles leave most compute units idle: the F32 tile kernel is as fast there -
+    // the sparse indexer's head weights).  Deterministic (no atomics): every tensor-parallel card gets the same sums
+    // from the same rows, so the cards pick the same experts.
+    bool launch_gemm_f32_split(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y,
+                               int y_stride, int T, cudaStream_t st, bool relu2) {
+        const int mode = route_wmma_knob();
+        if (mode == 0 || !ws.has_wmma || ws.split_x == nullptr || ws.split_w == nullptr || T < route_wmma_rows_knob()) {
+            return false;
+        }
+        const int    nseg  = (mode == 2) ? 6 : 3;
+        const int    n_out = (int) w.n_out, n_in = (int) w.n_in;
+        const int    kp    = nc_split::seg_k(n_in);
+        const size_t depth = (size_t) nseg * (size_t) kp;
+        const int    rows  = (int) std::min<size_t>(ws.split_x_cap / depth, (size_t) T);
+        if (n_out < 256 || (size_t) n_out * depth > ws.split_w_cap || rows < std::min(T, 128)) {
+            return false;
+        }
+        const float * wf = reinterpret_cast<const float *>(w.d);
+        if (nseg == 6) { split_w_bf16_kernel<6><<<n_out, 256, 0, st>>>(wf, ws.split_w, n_in, kp); }
+        else           { split_w_bf16_kernel<3><<<n_out, 256, 0, st>>>(wf, ws.split_w, n_in, kp); }
+        for (int t0 = 0; t0 < T; t0 += rows) {
+            const int tb = std::min(rows, T - t0);
+            const float * xb = x + (size_t) t0 * (size_t) x_stride;
+            float *       yb = y + (size_t) t0 * (size_t) y_stride;
+            if (nseg == 6) { split_x_bf16_kernel<6><<<tb, 256, 0, st>>>(xb, x_stride, ws.split_x, n_in, kp); }
+            else           { split_x_bf16_kernel<3><<<tb, 256, 0, st>>>(xb, x_stride, ws.split_x, n_in, kp); }
+            // (as the BF16 matrices' dispatch: 128 x 128 tiles when they fill the GPU twice, else 64 x 128)
+            const bool big = tb >= 256 && n_out >= 128 && grid_for(tb, 128) * grid_for(n_out, 128) >= 2 * ws.n_sm;
+            const dim3 g128((unsigned) grid_for(tb, 128), (unsigned) grid_for(n_out, 128), 1u);
+            const dim3 g64((unsigned) grid_for(tb, 128), (unsigned) grid_for(n_out, 64), 1u);
+            if (big && relu2) {
+                gemm_bf16_wmma_128x128_k64_kernel<true><<<g128, 256, 0, st>>>(ws.split_w, ws.split_x, yb, y_stride,
+                                                                               n_out, (int) depth, tb);
+            } else if (big) {
+                gemm_bf16_wmma_128x128_k64_kernel<false><<<g128, 256, 0, st>>>(ws.split_w, ws.split_x, yb, y_stride,
+                                                                                n_out, (int) depth, tb);
+            } else if (relu2) {
+                gemm_bf16_wmma_64x128_k64_kernel<true><<<g64, 256, 0, st>>>(ws.split_w, ws.split_x, yb, y_stride,
+                                                                             n_out, (int) depth, tb);
+            } else {
+                gemm_bf16_wmma_64x128_k64_kernel<false><<<g64, 256, 0, st>>>(ws.split_w, ws.split_x, yb, y_stride,
+                                                                              n_out, (int) depth, tb);
+            }
+        }
+        return true;
+    }
+#endif
+
     void launch_gemm(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y, int y_stride,
                      int T, bool reuse_q = false, cudaStream_t st = 0, bool relu2 = false) {
         if (T <= 0 || w.n_out <= 0 || w.n_in <= 0) { return; }
@@ -33113,6 +33262,12 @@ class cuda_backend final : public backend {
             } else {
                 gemm_f32_tf32_wmma_kernel<false><<<grid, 256, 0, st>>>(wf, x, x_stride, y, y_stride, n_out, n_in, T);
             }
+            NCCK(cudaGetLastError());
+            return;
+        }
+#endif
+#if defined(MAYA_USE_HIP)
+        if (w.type == T_F32 && T > 8 && launch_gemm_f32_split(ws, w, x, x_stride, y, y_stride, T, st, relu2)) {
             NCCK(cudaGetLastError());
             return;
         }
