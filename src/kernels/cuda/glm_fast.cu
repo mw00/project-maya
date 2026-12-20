@@ -8868,7 +8868,7 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
 
 // ---------------------------------------------------------------- a verify window's experts, each once
 namespace {
-constexpr int kWinEnt = kMaxWinTokens * 8;
+constexpr int kWinEnt = 32 * 8;   // supports DS4 kWin=32 (256 entries, 7.1 KB smem) and GLM kMaxWinTokens=16
 
 // the entries grouped by expert slot (in order of first appearance), each group's members in entry order (t * 8 + i)
 // (the tables in shared memory: as locals they were a 2.6 KB stack a thread, which the driver reserves for every thread

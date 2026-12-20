@@ -417,7 +417,8 @@
             return false;
         }
         {
-            const int ones[kWin] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+            int ones[kWin];
+            for (int i = 0; i < kWin; ++i) ones[i] = 1;
             if (cudaMalloc((void**) &rh_ones, sizeof ones) != cudaSuccess ||
                 cudaMemcpy(rh_ones, ones, sizeof ones, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "a helper in another engine: its flags";

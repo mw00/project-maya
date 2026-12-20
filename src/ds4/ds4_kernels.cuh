@@ -18,7 +18,7 @@
 
 namespace maya::ds4 {
 
-constexpr int kWin = 16;      // tokens a window takes at most (the EXL3 GEMV's activations per job)
+constexpr int kWin = 32;      // tokens a window takes at most (verify / multi-slot decode; mv_any slices > kMaxMvCols)
 constexpr int kPicks = 8;     // routed experts a token can take at most
 
 /// The caches' rows: DeepSeek's own roundings kept as codes and scales - lossless, the values are on those grids already
