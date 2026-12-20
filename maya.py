@@ -9451,7 +9451,7 @@ def bench_exe(cfg: dict) -> Path:
     exe_for_target every build step uses, so this can't drift out of sync with either."""
     return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4",
                            "ik2": "maya-ik2", "ling": "maya-ling", "qwen4moe": "maya-qwen4moe",
-                           "nemochonk": "maya-nemochonk"}.get(config_family(cfg), "maya"))
+                           "nemochonk": "maya-nemochonk", "glimmer": "maya-glimmer"}.get(config_family(cfg), "maya"))
 
 
 
@@ -9498,6 +9498,11 @@ def bench_chat(family: str, tokenizer_dir: Path):
         except Exception:  # noqa: BLE001 - a template the server's renderer does not take: the same turns, written out
             return Q4S.thinking_off
         return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
+    if family == "glimmer":    # (Muse Glimmer: its template at the lowest effort, the answer's message opened - it
+        from serve.frontend import ChatTemplate   #  has no thinking off; the server renders thinking off as low)
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        tpl = ChatTemplate(path if path.exists() else ROOT / "tools" / "glimmer" / "chat_template.jinja")
+        return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False) + " to=user<|message|>"
     return "[gMASK]<sop><|user|>\n{}<|assistant|>\n</think>".format
 
 

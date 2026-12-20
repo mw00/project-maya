@@ -109,6 +109,43 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
 
    Then `py maya.py --config maya-glimmer.json` (or `maya.sh --config ...`) starts the server on the config's port.
 
+## Measured speeds
+
+On the machine this branch was developed on — 2× RTX 3090 24 GB (PCIe, no NVLink; llama.cpp layer split 0.5/0.5),
+Windows 10, CUDA 12.8 — with **Q8_0** (29.6 GB uncensored GGUF), **f16** KV cache, `--max-context 524288`,
+`--flash-attn auto` and 8 CPU threads.  The engine reports at load: weights 13.2 GiB on GPU 0 + 13.6 GiB on GPU 1
+(1.36 GiB CPU-mapped), KV 3.0 + 3.5 GiB at 512K, all 53 layers on the GPUs.
+
+Through the OpenAI API (`/v1/chat/completions`, greedy, `reasoning_effort: low`, 64–96 tokens generated, prompt =
+repeated log text; prefill and decode figures from the response's `timings`, so the "new" tokens are only the part the
+engine actually read — the rest was prefix-cache reuse):
+
+| prompt tokens (total) | new tokens read | prefill tok/s | decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 2,025 | 1,979 | 2,320 | 22.5 |
+| 7,497 | 5,476 | 2,188 | 22.7 |
+| 14,805 | 7,312 | 2,020 | 22.5 |
+| 29,385 | 14,584 | 1,615 | 21.9 |
+| 59,523 | 30,142 | 1,247 | 16.9 |
+| 120,361 | 60,842 | 641 | 15.6 |
+| 242,037 | 121,680 | 377 | 11.3 |
+
+Short-prompt chat on that 2×3090 Q8_0 setup is about **22–24 tok/s decode** and **~2.3K tok/s prefill**; decode falls
+as the context grows (the 13 global layers attend the whole history; the other 39 are sliding-window-2048).
+
+The repository's standard `maya.py --bench` (2K and 8K prompts, 256-token greedy answers, three repeats) ran on
+**Q6_K on one RTX 3090** (GPU 1; the desktop was using GPU 0, so the Q8_0 2×3090 config could not pass the
+quiet-machine gate), context 16K, f16 KV:
+
+- decode: **30.1 tok/s** median (22.5–30.2) over three 256-token answers
+- prompt reading: **724 tok/s** median at 2K (551–843); **546 tok/s** at 8K (439–674)
+- load 23 s; result line: `DESKTOP-GD43ITJ | NVIDIA GeForce RTX 3090 | 610.47 | muse-glimmer-1.5-30b-uncensored Q6_K |
+  16K KV f16 no drafting | 38df06f1+changes | v1.2.33 | decode 30.1 (22.5-30.2) | prompt 2K 724 / 8K 546 | 2026-12-20`
+  (Ryzen 7 5800X3D, 128 GB RAM)
+
+A quiet-machine `--bench` of the Q8_0 two-card config is still to do; hardware reports (other GPUs, quants, context
+sizes, throughput) are welcome.
+
 ## Engine options (`maya-glimmer --help`)
 
 - `--model F` — the GGUF; `--max-context N` — positions (default: trained context); `--kv f16|q8|q4`
