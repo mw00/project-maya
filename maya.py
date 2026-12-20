@@ -11616,7 +11616,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
                                 break
             if not preflight_download(a, Q.shown("deepseek", quant), d, [d / n for n in m_pre["files"]], m_pre):
                 return None
-    llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's Engram token map normalizes with it)
+    llama = tools_step(a, PY_PACKAGES + ["tokenizers<1"])   # 3 (the pack's Engram token map needs the <1.0 API)
     meta = build_step(a, pc, llama, "maya-ds4")      # 4
     mixed_builds(a, pc, llama, "maya-ds4")           # (an NVIDIA card beside an AMD GPU: its engine too)
     m = ds4_gguf_model(quant) if gguf else ds4_model(quant)
