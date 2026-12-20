@@ -391,7 +391,7 @@ LINE_PATCH = {
          "if ((g_.arch == GlmArch::GlmDsa || maya::sycl_compat::glm::big_chunk()) && n_parts_ == 1 && !ring_set && "
          "ring_max > kPreMinSlots)"),
         # (the prompt path's CPU lane: off on Linux unless asked - maya_glm_sycl.h, prefill_cpu_on)
-        (3093, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
+        (3096, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
     ),
     "src/core/glm_prefill_dsa.cu": (   # (the tile products' checks and their clamp: none on Intel)
         (202, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_GPU_PORTABLE)"),
@@ -522,7 +522,7 @@ LINE_PATCH = {
         # (a pinned tier in pieces no larger than one held import - maya_glm_held.h, held_piece_mb; 0 where the pages
         #  cannot be held: one block, as before)
         (2186, ": 0;", ": maya::sycl_compat::glm::held_piece_mb();"),
-        (5647, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
+        (5751, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
         (2462, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
         # (the drive's look-ahead reads: on by default on Intel, two layers - maya_glm_sycl.h, ahead_default)
         (2508, 'if (const char* ah = getenv("MAYA_GLM_AHEAD")) F->n_ahead',
@@ -532,12 +532,12 @@ LINE_PATCH = {
          "maya::sycl_compat::glm::same_adapter(desc, prop)"),
         (189, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_USE_SYCL)"),
         # (a disk miss's chunks sent on as they land: the fetch kernel would poll the host for each - off unless asked)
-        (6531, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
+        (6636, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
         (190, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
         (191, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
-        (8868, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (8973, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the token path's layer step: the fetch after this wait is the host's - maya_glm_sycl.h, host_gate_fetch)
-        (8015, "gf::moe_wait(md, g.n_embd, s);",
+        (8120, "gf::moe_wait(md, g.n_embd, s);",
          "maya::sycl_compat::glm::host_fetch_hint(md.fetch_src, g.n_exp_used, Ly.blob); gf::moe_wait(md, g.n_embd, s);"),
         # (the prompt's copy stream is named as that: its timed records do not stop the thread -
         #  include/maya/sycl_compat/copy_stream.hpp, MAYA_GLM_INTEL_COPY_RECORDS)
@@ -563,10 +563,10 @@ LINE_PATCH = {
         #  pages by faulting on them)
         (1, "#include \"maya/core/glm_helper_link.hpp\"",
          "#include \"maya/core/glm_helper_link.hpp\"\n#include \"maya/sycl_compat/glm/maya_glm_sycl.h\"", True),
-        (42, "int fd = -1;", "int fd = -1;\n    const char* why = nullptr;"),
-        (43, 'void* p = map_fd("maya-glm-tier", bytes, fd);',
+        (48, "int fd = -1;", "int fd = -1;\n    const char* why = nullptr;"),
+        (49, 'void* p = map_fd("maya-glm-tier", bytes, fd);',
          "void* p = maya::sycl_compat::glm::held_shared_malloc(bytes, maya::sycl_compat::default_queue(), fd, &why);"),
-        (44, "if (p == nullptr) return nullptr;",
+        (50, "if (p == nullptr) return nullptr;",
          "if (p == nullptr) {\n"
          "        std::fprintf(stderr, \"glm helper link: the shared RAM tier could not be held for the card: %s\\n\", why);\n"
          "        return nullptr;\n"
@@ -584,7 +584,7 @@ LINE_PATCH = {
     ),
     "src/core/remote_experts.cpp": (   # (a helper program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own:
         #  with the link beside a layer split each part starts one, and the n-th stands on the n-th helper GPU)
-        (1490, "// ---------------------------------------------------------------- the helper in a second program (Linux)",
+        (1549, "// ---------------------------------------------------------------- the helper in a second program (Linux)",
          "// ---------------------------------------------------------------- the helper in a second program (Linux)\n"
          "namespace {\n"
          "// (Intel: the helper links standing in this process.  A program the lead starts inherits its environment, and with\n"
@@ -592,7 +592,7 @@ LINE_PATCH = {
          "// helper GPU.  The count is taken when a program is started and given back when its link closes.)\n"
          "std::atomic<int> g_links_standing{0};\n"
          "}  // namespace", True),
-        (1567, "if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {",
+        (1618, "if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {",
          "// (Intel: this link's program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own; the lead's other\n"
          "    // settings as they are)\n"
          "    const char* const named = std::getenv(\"MAYA_GLM_HELPER_DEVICE\");\n"
@@ -604,12 +604,12 @@ LINE_PATCH = {
          "    envp.push_back(const_cast<char*>(helper_gpu_line.c_str()));\n"
          "    envp.push_back(nullptr);\n"
          "    if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), envp.data()) != 0) {"),
-        (1572, "child_ = (int) pid;",
+        (1623, "child_ = (int) pid;",
          "child_ = (int) pid;\n"
          "    g_links_standing.fetch_add(1);   // (Intel: this program's number is taken until its link closes)"),
-        (1579, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
+        (1630, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
          'over %.2f GB of shared RAM tier, on helper GPU %d\\n", exe, child_, gb, helper_gpu);'),
-        (1704, "child_ = -1;",
+        (1749, "child_ = -1;",
          "if (link_) g_links_standing.fetch_sub(1);   // (Intel: the closed link's number is free again)\n"
          "    child_ = -1;"),
     ),

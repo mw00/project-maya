@@ -2616,6 +2616,19 @@ bool Glm5Model::fast_setup_finish(std::string& err) {
 // ---------------------------------------------------------------- the CPU lane
 bool Glm5Model::fast_helper_setup(std::string& err) {
     FastState* F = fast_;
+    // MAYA_GLM_HELPER_PROMPT (glm_helper_link.hpp): ram or helper, and helper for a linked helper; another word stops the start
+    {
+        const char* word = getenv("MAYA_GLM_HELPER_PROMPT");
+        maya::core::hlink::Prompt mode = maya::core::hlink::Prompt::Ram;
+        if (word != nullptr && word[0] != '\0' && !maya::core::hlink::prompt_from(word, mode)) {
+            err = std::string("glm fast: MAYA_GLM_HELPER_PROMPT=") + word + " is neither ram nor helper";
+            return false;
+        }
+        if (mode == maya::core::hlink::Prompt::Helper && !maya::core::hlink::wanted()) {
+            err = "glm fast: MAYA_GLM_HELPER_PROMPT=helper is for a linked helper (MAYA_GLM_EXPERT_HELPER=link)";
+            return false;
+        }
+    }
     // the helper's device is its own: not this part's, nor any part's of a layer split (each part opens its own
     // helper there - an integrated one aliases this part's RAM tier - over its own layers [l0_, lt_))
     const char* henv = getenv("MAYA_GLM_EXPERT_HELPER");
@@ -2798,18 +2811,20 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         std::fprintf(stderr, "glm helper: CUDA%d's experts run beside the CPU lane's in a route (MAYA_GLM_HELPER_OVERLAP)\n",
                      device);
     }
+    const char* pf = F->helper.pf_local() ? "in-process exchange"
+                                         : F->helper.pf_ready() ? "its own experts computed on the helper" : "unchanged";
     if (n_parts_ > 1)
         std::fprintf(stderr, "glm helper: CUDA%d owns %d complementary experts in %.2f GiB of %s for part %d's layers "
                              "[%d, %d); CUDA%d keeps that part's trunk layers; prefill %s\n",
                      device, resident, (double) F->helper.used() / 1073741824.0,
                      F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)",
-                     part_, l0_, lt_, dev_, F->helper.pf_ready() ? "in-process exchange" : "unchanged");
+                     part_, l0_, lt_, dev_, pf);
     else
         std::fprintf(stderr, "glm helper: CUDA%d owns %d complementary experts in %.2f GiB of %s; "
                              "CUDA%d keeps all trunk layers and MTP; prefill %s\n",
                      device, resident, (double) F->helper.used() / 1073741824.0,
                      F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)",
-                     dev_, F->helper.pf_ready() ? "in-process exchange" : "unchanged");
+                     dev_, pf);
     if (cover)
         std::fprintf(stderr, "glm helper: CUDA%d takes first the experts the RAM tier does not hold (MAYA_GLM_HELPER_COVER); "
                              "%s\n", device,
@@ -2821,10 +2836,16 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
 
 // MAYA_GLM_HELPER_CHECK=<n> (a load-time self-check, off by default): a SAMPLE of the expert helper's work for this
 // part - of each MoE layer it serves ([l0_, lt_)), up to n of the experts it owns (spread over them, n <= 8; not every
-// owned expert): their RAM-tier bytes against the pack's own, then their weighted sum on a fixed input by the helper
-// and by this part's GPU with the same kernels from the pack's bytes.  It tests the helper's keys and mapping (a layer
-// split gives each part its own helper over its own layers; the split checks every part once all of them are open): a
-// byte that differs, or a sum beyond 1e-5 relative, fails the load.  Nothing is vacuous: a part without a helper (no
+// owned expert): their bytes against the pack's own - the RAM tier's slot, and, for a helper that keeps a copy of its
+// own (a discrete card: kCapOwn), that copy sent back over the link - then their weighted sum on a fixed input by the
+// helper and by this part's GPU with the same kernels from the pack's bytes.  It tests the helper's keys and mapping (a
+// layer split gives each part its own helper over its own layers; the split checks every part once all of them are open): a
+// byte that differs, or a sum beyond 1e-5 relative (MAYA_GLM_HELPER_CHECK_TOL: a helper of another maker's kernels is not
+// the same kernels - an MI50 beside a B60 differs by about 1e-4), fails the load.  Where the link has the prompt exchange
+// the same experts go through its call too, a row each, and the rows summed are held to the same two references - at
+// the call's own limit (MAYA_GLM_HELPER_CHECK_PROMPT_TOL, 0.1): the prompt products are not the decode call's, so the
+// call is held where a fault shows (a wrong expert, row or weight: a large factor), not where two products differ.
+// Nothing is vacuous: a part without a helper (no
 // MoE layer of its own) or whose helper owns nothing says so in its line, and the line counts the MoE layers, those
 // holding helper experts and those checked (always equal).  The decode reads nothing the check touches.
 bool Glm5Model::fast_helper_check(std::string& err) {
@@ -2833,6 +2854,15 @@ bool Glm5Model::fast_helper_check(std::string& err) {
     if (F == nullptr || hc == nullptr) return true;
     const int per_layer = std::max(0, std::min(8, std::atoi(hc)));
     if (per_layer == 0) return true;
+    // (the sum's limit, for a helper whose kernels are not this GPU's; the bytes are compared exactly whatever it is)
+    const char* tv = getenv("MAYA_GLM_HELPER_CHECK_TOL");
+    const double tol = tv != nullptr && std::atof(tv) > 0.0 ? std::atof(tv) : 1e-5;
+    char tol_s[32];
+    std::snprintf(tol_s, sizeof tol_s, "%g", tol);
+    const char* pv = getenv("MAYA_GLM_HELPER_CHECK_PROMPT_TOL");
+    const double ptol = pv != nullptr && std::atof(pv) > 0.0 ? std::atof(pv) : 0.1;
+    char ptol_s[32];
+    std::snprintf(ptol_s, sizeof ptol_s, "%g", ptol);
     const Glm5Geometry& g = g_;
     int moe_layers = 0;
     for (int il = l0_; il < lt_; ++il) moe_layers += F->L[(size_t) il].moe;
@@ -2881,6 +2911,11 @@ bool Glm5Model::fast_helper_check(std::string& err) {
         v = (float) ((int) ((r >> 8) % 101u) - 50) * 0.01f;
     }
     cudaStream_t s = F->cs;
+    // (a helper that keeps its own copy sends an expert back over the link for the comparison)
+    std::vector<uint8_t> fetched(F->helper.holds_by_key() ? max_blob : 0);
+    std::vector<float> pf_rows((size_t) per_layer * g.n_embd);   // (the prompt path's call: a row an expert)
+    int back = 0, prompt_layers = 0;
+    double worst_prompt = 0.0, worst_own = 0.0;
     // (the input and the plans go on this part's stream, ordered with its kernels; the blobs come from pinned staging,
     // which cudaMemcpy finishes before it returns)
     if (!glmfast::cuda_ok(cudaMemcpyAsync(x_d, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, s),
@@ -2912,6 +2947,14 @@ bool Glm5Model::fast_helper_check(std::string& err) {
                 if (std::memcmp(R.slot((size_t) rs), F->stage[0], Ly.blob) != 0)
                     return fail("GLM helper check: CUDA" + std::to_string(dev_) + "'s RAM tier holds other bytes than the "
                                 "pack for layer " + std::to_string(il) + " expert " + std::to_string(e));
+            }
+            if (!fetched.empty()) {   // (the copy the helper holds itself, whoever else holds the expert: a prompt reads it by key)
+                uint8_t* dst = fetched.data();
+                if (!F->helper.fetch(&keys[i], 1, &dst, err)) return fail(err);
+                ++back;
+                if (std::memcmp(fetched.data(), F->stage[0], Ly.blob) != 0)
+                    return fail("GLM helper check: CUDA" + std::to_string(dev_) + "'s helper holds other bytes than the pack "
+                                "for layer " + std::to_string(il) + " expert " + std::to_string(e));
             }
             ptr[i] = (unsigned long long) (blobs + (size_t) i * max_blob);
             if (!glmfast::cuda_ok(cudaMemcpy(blobs + (size_t) i * max_blob, F->stage[0], Ly.blob, cudaMemcpyHostToDevice),
@@ -2961,23 +3004,84 @@ bool Glm5Model::fast_helper_check(std::string& err) {
             r2 += (double) ref[(size_t) j] * (double) ref[(size_t) j];
         }
         const double rel = r2 > 0.0 ? std::sqrt(d2 / r2) : (d2 > 0.0 ? INFINITY : 0.0);
-        if (!finite || !(rel <= 1e-5))
+        if (!finite || !(rel <= tol))
             return fail("GLM helper check: layer " + std::to_string(il) + "'s " + std::to_string(n) + " experts on CUDA" +
                         std::to_string(F->helper.device()) + " differ from CUDA" + std::to_string(dev_) + "'s own sum (rel_L2 " +
-                        std::to_string(rel) + ", limit 1e-5)");
+                        std::to_string(rel) + ", limit " + tol_s + ")");
         worst = std::max(worst, rel);
         ++layers;
         experts += n;
+        // (the prompt path, where the link has the exchange: the same experts, a row each, by its call - the rows
+        // summed, against the lead's kernels and against the helper's own decode call)
+        if (F->helper.pf_cap() >= n && !Ly.exl3) {
+            const int slot = 0, E = g.n_embd;
+            for (int r = 0; r < n; ++r)
+                if (!glmfast::cuda_ok(cudaMemcpyAsync(F->helper.pf_x(slot) + (size_t) r * E, x_d, (size_t) E * sizeof(float),
+                                                      cudaMemcpyDeviceToHost, s), "GLM helper check prompt input", err))
+                    return fail("");
+            const bool by_key = !F->helper.integrated();
+            const auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
+            uint64_t* hk = F->helper.pf_ptrs(slot);
+            int32_t* hc = F->helper.pf_cnts(slot);
+            for (int r = 0; r < n; ++r) {
+                F->helper.pf_rtok(slot)[r] = r;
+                F->helper.pf_pos(slot)[r] = r;
+                F->helper.pf_rw(slot)[r] = w[r];
+                hc[r] = 1;
+                hk[r] = by_key ? (uint64_t) keys[r] : (uint64_t) (uintptr_t) R.slot((size_t) F->ram_of[(size_t) keys[r]]);
+            }
+            if (!glmfast::cuda_ok(cudaStreamSynchronize(s), "GLM helper check prompt inputs", err)) return fail("");
+            if (!F->helper.pf_post(Ly.gu_type, Ly.d_type, Ly.down_off, g.swiglu_exp, g.arch == GlmArch::GlmDsa, n, 1, n, n, 0,
+                                   err, slot, nullptr, by_key) ||
+                !F->helper.pf_wait(err))
+                return fail("");
+            const size_t ob = (size_t) n * E * sizeof(float);
+            const float* rows_d = F->helper.pf_out_rows(slot, ob, s);
+            if (rows_d == nullptr ||
+                !glmfast::cuda_ok(cudaMemcpyAsync(pf_rows.data(), rows_d, ob, cudaMemcpyDeviceToHost, s),
+                                  "GLM helper check prompt result", err) ||
+                !glmfast::cuda_ok(cudaStreamSynchronize(s), "GLM helper check prompt", err))
+                return fail("");
+            double dp2 = 0.0, dd2 = 0.0, pr2 = 0.0;
+            bool pfinite = true;
+            for (int j = 0; j < E; ++j) {
+                double sum = 0.0;
+                for (int r = 0; r < n; ++r) sum += pf_rows[(size_t) r * E + j];
+                pfinite = pfinite && std::isfinite(sum);
+                const double dp = sum - (double) ref[(size_t) j], dd = sum - (double) got[(size_t) j];
+                dp2 += dp * dp;
+                dd2 += dd * dd;
+                pr2 += (double) ref[(size_t) j] * (double) ref[(size_t) j];
+            }
+            const double rel_prompt = pr2 > 0.0 ? std::sqrt(dp2 / pr2) : (dp2 > 0.0 ? INFINITY : 0.0);
+            const double rel_own = pr2 > 0.0 ? std::sqrt(dd2 / pr2) : (dd2 > 0.0 ? INFINITY : 0.0);
+            if (!pfinite || !(rel_prompt <= ptol))
+                return fail("GLM helper check: layer " + std::to_string(il) + "'s " + std::to_string(n) +
+                            " experts through the prompt exchange differ from CUDA" + std::to_string(dev_) +
+                            "'s own sum (rel_L2 " + std::to_string(rel_prompt) + ", limit " + ptol_s + ")");
+            worst_prompt = std::max(worst_prompt, rel_prompt);
+            worst_own = std::max(worst_own, rel_own);
+            ++prompt_layers;
+        }
     }
     release();
     if (layers == 0)
         std::fprintf(stderr, "glm helper check: CUDA%d part %d layers [%d, %d): the helper on CUDA%d owns NO expert (%d MoE "
                              "layers) - nothing checked\n", dev_, part_, l0_, lt_, F->helper.device(), moe_layers);
-    else
+    else {
+        char prompt_s[200];
+        if (prompt_layers == 0)
+            std::snprintf(prompt_s, sizeof prompt_s, "; no prompt exchange on this link, the prompt path not checked");
+        else
+            std::snprintf(prompt_s, sizeof prompt_s, "; the prompt exchange's call on %d layers: max rel_L2 %.3g against the "
+                                       "lead's kernels, %.3g against the helper's own decode call (limit %s)",
+                          prompt_layers, worst_prompt, worst_own, ptol_s);
         std::fprintf(stderr, "glm helper check: CUDA%d part %d layers [%d, %d): %d of %d MoE layers hold helper experts, %d "
-                             "checked, a sample of %d experts (up to %d a layer): the pack's bytes, and the helper on CUDA%d "
-                             "vs CUDA%d's own kernels max rel_L2 %.3g (limit 1e-5)\n",
-                     dev_, part_, l0_, lt_, held, moe_layers, layers, experts, per_layer, F->helper.device(), dev_, worst);
+                             "checked, a sample of %d experts (up to %d a layer): the pack's bytes (%d of them sent back over the "
+                             "link), and the helper on CUDA%d vs CUDA%d's own kernels max rel_L2 %.3g (limit %s)%s\n",
+                     dev_, part_, l0_, lt_, held, moe_layers, layers, experts, per_layer, back, F->helper.device(), dev_, worst,
+                     tol_s, prompt_s);
+    }
     return true;
 }
 
@@ -6298,7 +6402,8 @@ void Glm5Model::fast_service() {
         // A batched rows step's group (MAYA_GLM_GROUP_EXPERTS, win_rows) is held the same way and merged on this part's
         // own pool - the other part works on its own group meanwhile; not with a helper GPU (it answers per route)
         const bool lheld = link_win && rq->win_n > 1 && rq->win_rows == 0 && F->cpu_ans_h != nullptr &&
-                           F->helper.pf_cap() >= kWinMax && !F->L[(size_t) rq->layer].exl3 &&
+                           F->helper.pf_cap() >= kWinMax && F->helper.integrated() &&   // (by tier address: the in-place reads)
+                           !F->L[(size_t) rq->layer].exl3 &&
                            F->helper.pf_pair_ok(F->L[(size_t) rq->layer].gu_type, F->L[(size_t) rq->layer].d_type) &&
                            !F->helper_failed.load(std::memory_order_acquire);
         // the window call's layers (above): a window of several tokens, native experts, the helper's program has the

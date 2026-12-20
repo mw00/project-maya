@@ -380,9 +380,10 @@ bool GlmExpertHelper::insert(int key, const uint8_t* host, size_t bytes, size_t 
     Slot s{const_cast<uint8_t*>(host), nullptr, bytes};
     if (link_) {
         // the bytes travel through the stage when they are not in the shared tier (an expert the RAM tier does not
-        // hold, read into the lead's stage: as replace() below); then nothing of the lead's points at them afterwards.
+        // hold, read into the lead's stage: as replace() below, and for a helper program that maps no tier); then
+        // nothing of the lead's points at them afterwards.
         // 2, no replacement's value: a lead built before this change leaves the field as its last replacement set it
-        const bool shared = hlink::in_shared(host, bytes);
+        const bool shared = link_tier_ && hlink::in_shared(host, bytes);
         if (!shared && bytes > hlink::kStage) { err = "GLM expert helper link: expert larger than the stage"; return false; }
         if (!shared) std::memcpy(ctl_->stage, host, bytes);
         ctl_->op = hlink::kInsert;
@@ -430,11 +431,14 @@ bool GlmExpertHelper::replace(int out, int in, const uint8_t* host, std::string&
     }
     Slot s = slots_[(size_t) out];
     if (link_) {
-        // the helper program swaps its own slots; the bytes travel only when they are not in the shared tier
+        // the helper program swaps its own slots; the bytes travel only when the helper does not map this tier, or
+        // they are not in it
         bool shared = false;
-        for (const auto& b : hlink::blocks()) {
-            const uintptr_t off = (uintptr_t) host - (uintptr_t) b.base;
-            if ((uintptr_t) host >= (uintptr_t) b.base && off <= b.bytes && s.bytes <= b.bytes - off) { shared = true; break; }
+        if (link_tier_) {
+            for (const auto& b : hlink::blocks()) {
+                const uintptr_t off = (uintptr_t) host - (uintptr_t) b.base;
+                if ((uintptr_t) host >= (uintptr_t) b.base && off <= b.bytes && s.bytes <= b.bytes - off) { shared = true; break; }
+            }
         }
         if (!shared && s.bytes > hlink::kStage) { err = "GLM expert helper link: expert larger than the stage"; return false; }
         if (!shared) std::memcpy(ctl_->stage, host, s.bytes);
@@ -478,6 +482,58 @@ bool GlmExpertHelper::replace(int out, int in, const uint8_t* host, std::string&
     owned_[(size_t) out] = 0;
     owned_[(size_t) in] = 1;
     return true;
+}
+
+bool GlmExpertHelper::fetch(const int* keys, int n, uint8_t* const* dst, std::string& err) {
+    if (!link_ || !holds_by_key()) {
+        err = "GLM expert helper link: this helper program does not serve a fetch (rebuild maya-glm-helper from this tree)";
+        return false;
+    }
+    if (n <= 0 || n > hlink::kFetchMax) {
+        err = "GLM expert helper link: a fetch of " + std::to_string(n) + " experts";
+        return false;
+    }
+    size_t at = 4096;   // (the stage's first page: the call's header)
+    for (int i = 0; i < n; ++i) {
+        const int key = keys[i];
+        if (key < 0 || (size_t) key >= slots_.size() || !owns(key)) {
+            err = "GLM expert helper link: a fetch asked for an expert the helper does not hold (" + std::to_string(key) + ")";
+            return false;
+        }
+        at += (slots_[(size_t) key].bytes + 255) & ~(size_t) 255;
+    }
+    if (at > hlink::kStage) {
+        err = "GLM expert helper link: a fetch of " + std::to_string(n) + " experts (" + std::to_string(at) +
+             " bytes) is larger than the stage";
+        return false;
+    }
+    // (the stage is one, and the helper is one: nothing else holds either while the bytes travel)
+    bool free_now = false;
+    if (!pending_.compare_exchange_strong(free_now, true, std::memory_order_acq_rel)) {
+        err = "GLM expert helper: fetch while a call is pending"; return false;
+    }
+    Claim claim{pending_};
+    auto* fc = (hlink::FetchCall*) ctl_->stage;
+    fc->n = n;
+    at = 4096;
+    for (int i = 0; i < n; ++i) {
+        fc->keys[i] = keys[i];
+        fc->off[i] = at;
+        at += (slots_[(size_t) keys[i]].bytes + 255) & ~(size_t) 255;
+    }
+    ctl_->op = hlink::kFetch;
+    if (!link_post(err) || !link_wait(err)) return false;
+    for (int i = 0; i < n; ++i) std::memcpy(dst[i], ctl_->stage + fc->off[i], slots_[(size_t) keys[i]].bytes);
+    return true;
+}
+
+const uint8_t* GlmExpertHelper::held(int key, size_t& bytes, std::string& err) const {
+    if (key < 0 || (size_t) key >= slots_.size() || !owns(key)) {
+        err = "GLM expert helper: it holds no expert " + std::to_string(key);
+        return nullptr;
+    }
+    bytes = slots_[(size_t) key].bytes;
+    return slots_[(size_t) key].device != nullptr ? slots_[(size_t) key].device : slots_[(size_t) key].host;
 }
 
 // PR #578: complement the primary cache, replacing a cold helper expert only
@@ -1460,8 +1516,11 @@ void GlmExpertHelper::close() {
         if (zc_host_) cudaFreeHost(zc_host_);
         if (win_h_) cudaFreeHost(win_h_);
         if (win_q_) cudaFree(win_q_);
+        if (pf_out_stage_) cudaFree(pf_out_stage_);
     }
     win_h_ = win_z_ = win_q_ = nullptr;
+    pf_out_stage_ = nullptr;
+    pf_out_bytes_ = 0;
     win_calls_ = win_tokens_ = win_experts_ = win_distinct_ = win_bytes_ = 0;
     win_ms_ = win_post_ms_ = 0;
     zero_copy_ = prof_ = false;
@@ -1516,6 +1575,7 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
         }
     }
     ctl_ = hlink::ctl_alloc(ctl_fd_);
+    link_tier_ = !regions.empty();   // (none: a helper planned before the tier exists - its bytes travel through the stage)
     if (ctl_ == nullptr) {
         err = "GLM expert helper link: the control block did not allocate";
         return false;
@@ -1530,33 +1590,24 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
             gb += blocks[i].bytes / 1073741824.0;
         }
     // the prompt exchange (MAYA_GLM_LINK_PROMPT=0: none - prompts then stream the experts the lead lacks, as before):
-    // MAYA_GLM_LINK_PF_TOKENS chunk tokens at most (default 32768; a longer chunk's layers stream as before)
+    // MAYA_GLM_LINK_PF_TOKENS chunk tokens at most (default 32768; a longer chunk's layers stream as before).  Only
+    // its file is made here, and the helper program inherits the fd; its pages are taken once the helper's kOpen answer
+    // says it reads it (kOpen's request, ctl c: bit 0 for an integrated helper, bit 1 for a discrete one - only
+    // MAYA_GLM_HELPER_PROMPT=helper): one nobody reads is 1 GiB of pinned RAM for nothing.
+    int pf_ask = 0;
     {
         const char* pv = std::getenv("MAYA_GLM_LINK_PROMPT");
         const char* tv = std::getenv("MAYA_GLM_LINK_PF_TOKENS");
         const int cap = tv != nullptr ? std::atoi(tv) : 32768;
         if (!(pv != nullptr && std::strcmp(pv, "0") == 0) && cap > 0) {
             pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd);
-            const size_t xb = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd);   // (slot 0, or slots 1 + 2)
-            pf_ = (uint8_t*) hlink::xchg_alloc(xb, pf_fd_);
-            if (pf_ != nullptr) {
-                pf_bytes_ = xb;
-                // Pin on the lead before the helper maps these pages, just like the shared expert tier.
-                void* dp = nullptr;
-                auto rc = cudaHostRegister(pf_, xb, cudaHostRegisterPortable | cudaHostRegisterMapped);
-                pf_registered_ = rc == cudaSuccess;
-                if (pf_registered_) rc = cudaHostGetDevicePointer(&dp, pf_, 0);
-                if (rc == cudaSuccess) {
-                    pf_dev_ = (uint8_t*) dp;
-                    pf_cap_ = cap;
-                    args.push_back("--xchg");
-                    args.push_back(std::to_string(pf_fd_) + ":" + std::to_string(xb) + ":" + std::to_string(cap));
-                } else {
-                    std::fprintf(stderr, "glm helper link: prompt exchange (%d tokens): %s: %s - prompts stream as before\n",
-                                 cap, pf_registered_ ? "get device pointer" : "register", cudaGetErrorString(rc));
-                    (void) cudaGetLastError();
-                    close_link_prompt();
-                }
+            pf_bytes_ = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd);   // (slot 0, or slots 1 + 2)
+            pf_cap_ = cap;
+            pf_fd_ = hlink::xchg_create(pf_bytes_);
+            if (pf_fd_ >= 0) {
+                pf_ask = 1 | (hlink::prompt() == hlink::Prompt::Helper ? 2 : 0);
+                args.push_back("--xchg");
+                args.push_back(std::to_string(pf_fd_) + ":" + std::to_string(pf_bytes_) + ":" + std::to_string(cap));
             }
         }
     }
@@ -1592,22 +1643,77 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
     ctl_->op = hlink::kOpen;
     ctl_->a = n_embd;
     ctl_->b = n_ff;
+    ctl_->c = pf_ask;
     ctl_->x3_on = exl3 ? 1 : 0;
     if (!link_post(err) || !link_wait(err)) {
         close();
         return false;
     }
     // A DISCRETE helper GPU (a Radeon card beside the lead, not an APU's graphics): it cannot read the shared RAM tier
-    // in place, it keeps its experts in its own VRAM (kReserve answers how much) and the lead keeps its RAM copies as
-    // its own - the in-process second card's ownership rules.  The prompt exchange needs the in-place reads: off.
+    // in place, it keeps its experts in its own VRAM (kReserve answers how much) - the in-process second card's
+    // ownership rules.  A prompt takes such an expert as MAYA_GLM_HELPER_PROMPT says (glm_helper_link.hpp): by default
+    // it stages the expert into the lead's GPU as before, and the prompt exchange is off; "helper" keeps it, the
+    // helper computing its own experts' rows from its VRAM (each by key: kCapOwn).
+    const hlink::Prompt mode = hlink::prompt();
     if (ctl_->d == 0) {
         integrated_ = false;
-        if (pf_ != nullptr) std::fprintf(stderr, "glm helper link: a discrete helper GPU - its experts go to its VRAM, prompts "
-                                                 "stream as before\n");
-        close_link_prompt();
-    } else if (pf_cap_ > 0) {
-        std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens): the helper computes "
-                             "its own experts' prompt rows\n", pf_bytes_ / 1073741824.0, pf_cap_);
+        if (mode != hlink::Prompt::Ram && !(ctl_->caps & hlink::kCapOwn)) {
+            err = std::string("GLM expert helper link: MAYA_GLM_HELPER_PROMPT=") + hlink::prompt_name(mode) +
+                 " needs a helper program that takes an expert by key - rebuild maya-glm-helper from this tree (" + exe + ")";
+            close();
+            return false;
+        }
+        if (mode == hlink::Prompt::Helper) {
+            if (ctl_->c == 0) {
+                err = "GLM expert helper link: MAYA_GLM_HELPER_PROMPT=helper needs the prompt exchange (MAYA_GLM_LINK_PROMPT is 0, "
+                      "its file did not make, or the helper program could not map it)";
+                close();
+                return false;
+            }
+            std::fprintf(stderr, "glm helper link: a discrete helper GPU - its experts go to its VRAM, and a prompt's rows go "
+                                 "there for them (MAYA_GLM_HELPER_PROMPT=helper)\n");
+        } else {
+            if (pf_ask != 0) std::fprintf(stderr, "glm helper link: a discrete helper GPU - its experts go to its VRAM, prompts "
+                                                   "stream as before\n");
+            pf_cap_ = 0;
+        }
+    } else if (mode != hlink::Prompt::Ram) {
+        std::fprintf(stderr, "glm helper link: an integrated helper - MAYA_GLM_HELPER_PROMPT=%s is not for it (the tier is "
+                             "its own memory): ignored\n", hlink::prompt_name(mode));
+    }
+    // the exchange as this GPU reads it (out is added into the FFN in place; x and the plan are copied down into it).
+    // The answer's c: 1, the helper mapped it; 0, it has none - not asked for its kind of GPU, or it could not - and
+    // prompts stream as before
+    if (ctl_->c == 0) pf_cap_ = 0;
+    if (pf_cap_ > 0) pf_ = (uint8_t*) hlink::xchg_map(pf_fd_, pf_bytes_);
+    if (pf_ == nullptr) {
+        pf_cap_ = 0;
+    } else {
+        void* dp = nullptr;
+        if (cudaHostRegister(pf_, pf_bytes_, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer(&dp, pf_, 0) == cudaSuccess) {
+            pf_registered_ = true;
+            pf_dev_ = (uint8_t*) dp;
+            std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens): the helper computes "
+                                 "its own experts' prompt rows\n", pf_bytes_ / 1073741824.0, pf_cap_);
+        } else {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "glm helper link: the prompt exchange did not register with this GPU - its rows come over in "
+                                 "copies (a runtime that takes no existing memory, as the SYCL port's)\n");
+        }
+    }
+    // (the helper has the exchange and this GPU could not map it: "helper" would read the pack where it promised the
+    // helper's own rows - the start says so instead)
+    if (!integrated_ && mode == hlink::Prompt::Helper && pf_cap_ == 0) {
+        err = "GLM expert helper link: MAYA_GLM_HELPER_PROMPT=helper needs the prompt exchange on this GPU too - its pages "
+              "did not map here";
+        close();
+        return false;
+    }
+    // (the helper program closed its own fd at kOpen; the pages of an unmapped file were never taken)
+    if (pf_ == nullptr && pf_fd_ >= 0) {
+        ::close(pf_fd_);
+        pf_fd_ = -1;
     }
     return true;
 #else
@@ -1703,6 +1809,7 @@ void GlmExpertHelper::close_link() {
     ctl_fd_ = -1;
     child_ = -1;
     link_ = false;
+    link_tier_ = false;
     integrated_ = false;
 }
 
@@ -2016,7 +2123,7 @@ void GlmExpertHelper::pf_worker_stop() {
 
 bool GlmExpertHelper::pf_post(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n,
                               int rows, int r0, std::string& err, int slot,
-                              const maya::kernels::exl3::ExpertLayout* xl) {
+                              const maya::kernels::exl3::ExpertLayout* xl, bool by_key) {
     if (pf_local_) {
         if (xl != nullptr) {
             err = "GLM expert helper: in-process EXL3 prompt exchange not enabled";
@@ -2063,6 +2170,11 @@ bool GlmExpertHelper::pf_post(int gu_type, int d_type, size_t down_off, float li
         err = "GLM expert helper link: no prompt exchange for this layer";
         return false;
     }
+    if (by_key && !holds_by_key()) {
+        err = "GLM expert helper link: this helper program does not take a prompt expert by key (rebuild maya-glm-helper from this tree)";
+        return false;
+    }
+    ctl_->d = by_key ? 2 : 0;   // (2: the exchange's keys are expert keys, not lead addresses)
     ctl_->op = xl != nullptr ? hlink::kPromptX3 : hlink::kPrompt;
     if (xl != nullptr) {   // (an EXL3 pack: the layer's blob layout with the call)
         for (int r = 0; r < 3; ++r) {
@@ -2117,9 +2229,26 @@ bool GlmExpertHelper::pf_run_local(int gu_type, int d_type, size_t down_off, flo
     return ok;
 }
 
+const float* GlmExpertHelper::pf_out_rows(int slot, size_t bytes, cudaStream_t s) {
+    if (pf_dev_ != nullptr) return (const float*) pf_at(slot, &hlink::PfLayout::out, pf_dev_);
+    if (pf_out_bytes_ < bytes) {
+        if (pf_out_stage_ != nullptr) cudaFree(pf_out_stage_);
+        pf_out_stage_ = nullptr;
+        pf_out_bytes_ = 0;
+        if (cudaMalloc((void**) &pf_out_stage_, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        pf_out_bytes_ = bytes;
+    }
+    if (cudaMemcpyAsync(pf_out_stage_, pf_out(slot), bytes, cudaMemcpyHostToDevice, s) != cudaSuccess) return nullptr;
+    return (const float*) pf_out_stage_;
+}
+
 bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err) {
-    if (!integrated_ || device_ < 0 || cap_tokens <= 0) {
-        err = "GLM expert helper: the prompt exchange needs an open integrated helper";
+    // (a discrete card's prompts name each expert by key and read the copy it holds in its VRAM: glm_helper_link.hpp kCapOwn)
+    if (device_ < 0 || cap_tokens <= 0) {
+        err = "GLM expert helper: the prompt exchange needs an open helper";
         return false;
     }
     DeviceScope scope(device_);
@@ -2227,9 +2356,15 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     void* Hq = p;                 p += al(mmq::q8_bytes(W, nff));
     float* OUTP = (float*) p;     p += al((size_t) W * E * sizeof(float));
     const int32_t* iota = (const int32_t*) p;
-    // each expert's blob as this GPU reads it (the registered shared tier, in place)
+    // each expert's blob as this GPU reads it: a discrete card's - the copy it holds in its VRAM, named by key; an
+    // APU's - the registered shared tier, in place
     std::vector<const uint8_t*> dev_of((size_t) n, nullptr);
-    for (int j = 0; j < n; ++j)
+    for (int j = 0; j < n; ++j) {
+        if (blobs[j] == nullptr) continue;
+        if (!integrated_) {
+            dev_of[(size_t) j] = blobs[j];
+            continue;
+        }
         for (const auto& r : regions_) {
             const uintptr_t off = (uintptr_t) blobs[j] - (uintptr_t) r.host;
             if (blobs[j] != nullptr && (uintptr_t) blobs[j] >= (uintptr_t) r.host && off < r.bytes) {
@@ -2237,6 +2372,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
                 break;
             }
         }
+    }
     const int32_t* cnts = pf_cnts(slot);
     const float* x_d = (const float*) pf_at(slot, &hlink::PfLayout::x, pf_dev_);
     float* out_d = (float*) pf_at(slot, &hlink::PfLayout::out, pf_dev_);
@@ -2246,7 +2382,8 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     int64_t sum = 0;
     for (int j = 0; j < n; ++j) {
         if (cnts[j] < 0 || dev_of[(size_t) j] == nullptr) {
-            err = "GLM expert helper: a prompt expert outside the shared RAM tier";
+            err = integrated_ ? "GLM expert helper: a prompt expert outside the shared RAM tier"
+                              : "GLM expert helper: a prompt expert it does not hold";
             return false;
         }
         sum += cnts[j];

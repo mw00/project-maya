@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 55 flags here, 54 in the plan.
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
-- docs/SETTINGS.md: 796 rows of its setting tables name a setting (ds4 245, hy4 125, ik2 80, ling 1, maya 248, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 689 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (689).
+- docs/SETTINGS.md: 797 rows of its setting tables name a setting (ds4 245, hy4 125, ik2 80, ling 1, maya 249, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 690 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (690).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 157, serve/server.py 20, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -414,7 +414,7 @@ The GPUs the engine uses (--gpus, ling --device); maya.py's GPU choice per famil
 A helper GPU for the experts VRAM leaves over (ds4 MAYA_DS4_HELPER*, GLM's expert helper); its INFO / STAT keys
 
 - INFO / STAT keys: `helper` (ds4), `helper_allocated_bytes` (ds4), `helper_dead` (ds4), `helper_fb` (ds4), `helper_gpu` (ds4), `helper_held` (ds4), `helper_ms` (ds4), `helper_slots` (ds4)
-- docs/SETTINGS.md: 24 rows: `MAYA_DS4_FLOW_HELPER`, `MAYA_DS4_FLOW_HELPER_CHECK`, `MAYA_DS4_HELPER`, `MAYA_DS4_HELPER_CHECK`, `MAYA_DS4_HELPER_DRAFT`, `MAYA_DS4_HELPER_EXL3`, `MAYA_DS4_HELPER_GB`, `MAYA_DS4_HELPER_RECENT`, `MAYA_DS4_HELPER_RECENT_FILLS`, `MAYA_DS4_HELPER_RECENT_NEED`, `MAYA_DS4_HELPER_RECENT_WIN`, `MAYA_DS4_HELPER_SHARED`, `MAYA_DS4_WARM_CAP_GB`, `MAYA_GLM_EXPERT_HELPER`, `MAYA_GLM_EXPERT_HELPER, MAYA_GLM_HELPER_EXE, MAYA_GLM_HELPER_DEVICE`, `MAYA_GLM_HELPER_CHECK`, `MAYA_GLM_HELPER_COVER`, `MAYA_GLM_HELPER_DMABUF`, `MAYA_GLM_HELPER_EXL3`, `MAYA_GLM_HELPER_OVERLAP`, `MAYA_GLM_HELPER_REG_DISCRETE`, `MAYA_GLM_HELPER_WARM`, `MAYA_GLM_HELPER_ZEROCOPY`, `MAYA_GLM_LINK_MULTI, MAYA_GLM_HELPER_WIN, MAYA_GLM_HELPER_WIN_CHECK`
+- docs/SETTINGS.md: 25 rows: `MAYA_DS4_FLOW_HELPER`, `MAYA_DS4_FLOW_HELPER_CHECK`, `MAYA_DS4_HELPER`, `MAYA_DS4_HELPER_CHECK`, `MAYA_DS4_HELPER_DRAFT`, `MAYA_DS4_HELPER_EXL3`, `MAYA_DS4_HELPER_GB`, `MAYA_DS4_HELPER_RECENT`, `MAYA_DS4_HELPER_RECENT_FILLS`, `MAYA_DS4_HELPER_RECENT_NEED`, `MAYA_DS4_HELPER_RECENT_WIN`, `MAYA_DS4_HELPER_SHARED`, `MAYA_DS4_WARM_CAP_GB`, `MAYA_GLM_EXPERT_HELPER`, `MAYA_GLM_EXPERT_HELPER, MAYA_GLM_HELPER_EXE, MAYA_GLM_HELPER_DEVICE`, `MAYA_GLM_HELPER_CHECK`, `MAYA_GLM_HELPER_COVER`, `MAYA_GLM_HELPER_DMABUF`, `MAYA_GLM_HELPER_EXL3`, `MAYA_GLM_HELPER_OVERLAP`, `MAYA_GLM_HELPER_PROMPT`, `MAYA_GLM_HELPER_REG_DISCRETE`, `MAYA_GLM_HELPER_WARM`, `MAYA_GLM_HELPER_ZEROCOPY`, `MAYA_GLM_LINK_MULTI, MAYA_GLM_HELPER_WIN, MAYA_GLM_HELPER_WIN_CHECK`
 
 ### hy4-internals
 
@@ -1420,6 +1420,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `MAYA_GLM_EXPERT_HELPER` | maya | helper-gpu |
 | `MAYA_GLM_EXPERT_HELPER, MAYA_GLM_HELPER_EXE, MAYA_GLM_HELPER_DEVICE` | maya | helper-gpu |
+| `MAYA_GLM_HELPER_PROMPT` | maya | helper-gpu |
 | `MAYA_GLM_LINK_SPLIT` | maya | maya-internals |
 | `MAYA_GLM_HELPER_DMABUF` | maya | helper-gpu |
 | `MAYA_GLM_HELPER_REG_DISCRETE` | maya | helper-gpu |
