@@ -22482,6 +22482,23 @@ class cuda_backend final : public backend {
                                            (d == 0 ? tpmx_mc.ws_margin_0 : tpmx_mc.ws_margin_n);
                     tpmx_lead_rem[(size_t) d] = devs_[(size_t) d].budget > fixed ? devs_[(size_t) d].budget - fixed : 0ull;
                 }
+                // MAYA_NC_TP_MIXED_ROOM_MIB="a,b,...": MiB more (or, negative, fewer) of expert room on card 0, 1, ...
+                // The room above comes from estimates made before any weight went up (354h: 1.7 and 1.95 GiB of a
+                // card stayed unused beside the workspace - the "left for a workspace of" lines say what a run left).
+                // Too much is caught after the uploads: the prompt batch is halved until the workspaces fit, and said
+                if (const char * rv = std::getenv("MAYA_NC_TP_MIXED_ROOM_MIB")) {
+                    const char * q = rv;
+                    for (int d = 0; d < tp_n_ && *q; ++d) {
+                        char *          e = nullptr;
+                        const long long v = std::strtoll(q, &e, 10);
+                        if (e == q) { break; }
+                        const long long c = std::max(-16384ll, std::min(v, 16384ll));
+                        uint64_t &      r = tpmx_lead_rem[(size_t) d];
+                        if (c >= 0) { r += (uint64_t) c << 20; }
+                        else { r = r > ((uint64_t) (-c) << 20) ? r - ((uint64_t) (-c) << 20) : 0ull; }
+                        q = (*e == ',') ? e + 1 : e;
+                    }
+                }
                 const uint64_t h_bud = devs_[(size_t) helper_di_].budget;
                 tpmx_helper_rem = h_bud > tpmx_mc.helper_ws_margin ? h_bud - tpmx_mc.helper_ws_margin : 0ull;
                 tpmx_plan = plan_tp_mixed(tpmx_lead_rem, tpmx_helper_rem, tpmx_mc, tpmx_opt);

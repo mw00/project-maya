@@ -225,6 +225,7 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
   - `MAYA_NC_TP`: Control tensor parallelism on multi-GPU setups (`0` forces layer split, `1` enables TP).
   - `MAYA_NC_TP_MIXED=1` (opt-in): Two or more lead cards run the dense tensors tensor-parallel and a helper GPU joins for the routed experts, which stay whole: each lead card holds its share of the hot ones (dealt by rank from the expert profile), the helper's pool the next, RAM and NVMe the rest. Needs a lead + helper setup (as the default lead + helper layout picks the roles); host-mapped all-reduce; no graphs, no expert rebalance.
   - `MAYA_NC_TP_IDS_CHECK=N` (debug, with `MAYA_NC_TP_MIXED=1`): For the first N MoE-block executions, read the routed expert ids back from every lead card and print a line when they differ from the first card's.
+- `MAYA_NC_TP_MIXED_ROOM_MIB=a,b,...`: MiB more (negative: fewer) of expert room on card 0, 1, ... of the `MAYA_NC_TP_MIXED` layout; read the `left for a workspace of` lines of a run for what it left; too much halves the prompt batch (said on stderr).
   - `MAYA_NC_CPU_MOE`: Override automatic CPU-lane vs. PCIe expert streaming (`0` disables CPU MoE).
   - `MAYA_NC_HOT_SWAP`: Enable/disable dynamic hot-expert VRAM swapping (default `1` when staging).
   - `MAYA_NC_P2P_PROBE`: Control multi-GPU P2P round-trip probing.
