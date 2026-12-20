@@ -1572,6 +1572,124 @@ __global__ void dequant_q8_0_packed_to_f32_kernel(const int4 * __restrict__ Wq, 
     }
 }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// Prompt reading on CUDA GPUs without WMMA (Pascal): a packed Q8_0 matrix times int8 activations quantised per 32
+// values (quant_x_q8_kernel's layout), with dp4a. A block takes 16 * RM rows and 16 * PN tokens; each thread keeps an
+// RM-row x PN-token block in registers (rows tx + 16 i, tokens ty * PN + j). The dot product goes in 64-value slices,
+// each staged in shared memory with 128-bit loads (80-byte rows, so no bank conflicts) and double-buffered through
+// registers; every 32 values are 8 dp4a and one multiply-add with the weight scale times the activation scale.
+template <int RM, int PN>
+__global__ __launch_bounds__(256) void gemm_q8_0_packed_dp4a_tiled_kernel(
+        const int4 * __restrict__ Wq, const __half * __restrict__ Wd, const int32_t * __restrict__ xq,
+        const float * __restrict__ xd, float * __restrict__ y, int y_stride, int n_out, int n_in, int T) {
+    constexpr int BM = 16 * RM, BN = 16 * PN, KS = 64, SW = KS / 4 + 4;
+    constexpr int WL = (BM * 4 + 255) / 256, XL = (BN * 4 + 255) / 256;
+    __shared__ __align__(16) int32_t sW[2][BM * SW];
+    __shared__ __align__(16) int32_t sX[2][BN * SW];
+    __shared__ float sWd[2][BM * 2], sXd[2][BN * 2];
+    const int tid = (int) threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int row0 = (int) blockIdx.x * BM, t0 = (int) blockIdx.y * BN;
+    const int nb32 = n_in >> 5, n16 = n_in >> 4, nst = n_in / KS;
+    const int4 * xq4 = reinterpret_cast<const int4 *>(xq);
+    int4  rw[WL], rx[XL];
+    float rwd = 0.0f, rxd = 0.0f;
+    auto fetch = [&](int st) {
+        #pragma unroll
+        for (int n = 0; n < WL; ++n) {
+            const int e = tid + 256 * n, row = row0 + (e >> 2);
+            rw[n] = (e < BM * 4 && row < n_out) ? __ldg(&Wq[(size_t) row * n16 + (size_t) st * 4 + (e & 3)]) : make_int4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int n = 0; n < XL; ++n) {
+            const int e = tid + 256 * n, t = t0 + (e >> 2);
+            rx[n] = (e < BN * 4 && t < T) ? __ldg(&xq4[(size_t) t * n16 + (size_t) st * 4 + (e & 3)]) : make_int4(0, 0, 0, 0);
+        }
+        if (tid < BM * 2) {
+            const int row = row0 + (tid >> 1);
+            rwd = row < n_out ? __half2float(Wd[(size_t) row * nb32 + (size_t) st * 2 + (tid & 1)]) : 0.0f;
+        }
+        if (tid < BN * 2) {
+            const int t = t0 + (tid >> 1);
+            rxd = t < T ? __ldg(&xd[(size_t) t * nb32 + (size_t) st * 2 + (tid & 1)]) : 0.0f;
+        }
+    };
+    auto store = [&](int buf) {
+        #pragma unroll
+        for (int n = 0; n < WL; ++n) {
+            const int e = tid + 256 * n;
+            if (e < BM * 4) { *reinterpret_cast<int4 *>(&sW[buf][(e >> 2) * SW + (e & 3) * 4]) = rw[n]; }
+        }
+        #pragma unroll
+        for (int n = 0; n < XL; ++n) {
+            const int e = tid + 256 * n;
+            if (e < BN * 4) { *reinterpret_cast<int4 *>(&sX[buf][(e >> 2) * SW + (e & 3) * 4]) = rx[n]; }
+        }
+        if (tid < BM * 2) { sWd[buf][tid] = rwd; }
+        if (tid < BN * 2) { sXd[buf][tid] = rxd; }
+    };
+    float facc[RM][PN];
+    #pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        #pragma unroll
+        for (int j = 0; j < PN; ++j) { facc[i][j] = 0.0f; }
+    }
+    fetch(0);
+    store(0);
+    __syncthreads();
+    for (int st = 0; st < nst; ++st) {
+        const int buf = st & 1;
+        if (st + 1 < nst) { fetch(st + 1); }
+        #pragma unroll
+        for (int sb = 0; sb < 2; ++sb) {
+            int32_t acc[RM][PN];
+            #pragma unroll
+            for (int i = 0; i < RM; ++i) {
+                #pragma unroll
+                for (int j = 0; j < PN; ++j) { acc[i][j] = 0; }
+            }
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                int4 wv[RM], xv[PN];
+                #pragma unroll
+                for (int i = 0; i < RM; ++i) { wv[i] = *reinterpret_cast<const int4 *>(&sW[buf][(tx + 16 * i) * SW + sb * 8 + g * 4]); }
+                #pragma unroll
+                for (int j = 0; j < PN; ++j) { xv[j] = *reinterpret_cast<const int4 *>(&sX[buf][(ty * PN + j) * SW + sb * 8 + g * 4]); }
+                #pragma unroll
+                for (int i = 0; i < RM; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < PN; ++j) {
+                        int32_t a = acc[i][j];
+                        a = __dp4a(wv[i].x, xv[j].x, a);
+                        a = __dp4a(wv[i].y, xv[j].y, a);
+                        a = __dp4a(wv[i].z, xv[j].z, a);
+                        a = __dp4a(wv[i].w, xv[j].w, a);
+                        acc[i][j] = a;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < RM; ++i) {
+                const float wd = sWd[buf][(tx + 16 * i) * 2 + sb];
+                #pragma unroll
+                for (int j = 0; j < PN; ++j) { facc[i][j] += (wd * sXd[buf][(ty * PN + j) * 2 + sb]) * (float) acc[i][j]; }
+            }
+        }
+        if (st + 1 < nst) { store(buf ^ 1); }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int j = 0; j < PN; ++j) {
+        const int t = t0 + ty * PN + j;
+        if (t >= T) { continue; }
+        #pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            const int row = row0 + tx + 16 * i;
+            if (row < n_out) { y[(size_t) t * (size_t) y_stride + (size_t) row] = facc[i][j]; }
+        }
+    }
+}
+#endif
+
 // Quantize only the selected pair rows of an MoE intermediate buffer to Q8_0 (used by non-WMMA PCIe prefill staging).
 __global__ void quant_x_q8_indexed_kernel(const float * __restrict__ x, int x_stride,
                                           const int32_t * __restrict__ pairs, int n_items,
@@ -18590,6 +18708,7 @@ struct DevMat {
     uint64_t       rb = 0, expert_stride = 0;
     const int4 *   q8_q = nullptr;
     const __half * q8_d = nullptr;
+    bool           fp32_prefill = false;  // prompt reading without WMMA: SGEMM, not the int8 dp4a GEMM
 };
 
 struct Workspace {
@@ -20649,6 +20768,7 @@ class cuda_backend final : public backend {
             }
             l.wq = mat(t.wq); l.wk = mat(t.wk); l.wv = mat(t.wv); l.wo = mat(t.wo);
             if (t.mixer == mixer_kind::gdp) {
+                l.wo.fp32_prefill = true;
                 l.wgate = mat(t.wgate);
                 l.ssm_alpha = mat(t.ssm_alpha);
                 l.ssm_beta = mat(t.ssm_beta);
@@ -21385,6 +21505,7 @@ class cuda_backend final : public backend {
                         l.ssm_dt = upload_vec_slice(t.ssm_dt, di, sh.g0, sh.g_n, uploaded_vram);
                         l.ssm_norm = upload_vec_slice(t.ssm_norm, di, sh.gdp_v0, sh.gdp_v, uploaded_vram);
                         l.wo = upload_col_slice(t.wo, di, sh.gdp_v0, sh.gdp_v, uploaded_vram);
+                        l.wo.fp32_prefill = true;
                     } else {
                         l.wq = upload_row_slice(t.wq, di, sh.h0 * D_, sh.h_n * D_, uploaded_vram);
                         l.wk = upload_mat_dev(t.wk, di, uploaded_vram);
@@ -28081,6 +28202,23 @@ class cuda_backend final : public backend {
         // tokens, and Q8_0's quantise the activations to int8 (test_iq_engine maya-m-q8dense: KL 0.18 at 36 tokens).
         // Here a strip of rows is dequantised to FP32 (the CPU reference's values) and multiplied with cuBLAS SGEMM,
         // the activations in FP32.  Decode and MTP verify (T <= 8) stay on the tiles, which are batch-invariant.
+        if (T > 8 && w.type == T_Q8_0 && w.q8_q != nullptr && !w.fp32_prefill && (n_in % 64) == 0 &&
+            ws.xq != nullptr) {
+            if (!reuse_q || ws.q8_x_src != x || ws.q8_x_T != T || ws.q8_x_nin != n_in) {
+                quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) T, 1u), 32, 0, st>>>(x, x_stride, ws.xq, ws.xd, n_in);
+                ws.q8_x_src = x; ws.q8_x_T = T; ws.q8_x_nin = n_in;
+            }
+            if (T >= 128) {
+                gemm_q8_0_packed_dp4a_tiled_kernel<8, 8><<<dim3((unsigned) grid_for(n_out, 128), (unsigned) grid_for(T, 128), 1u), 256, 0, st>>>(
+                    w.q8_q, w.q8_d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T);
+            } else {
+                gemm_q8_0_packed_dp4a_tiled_kernel<4, 4><<<dim3((unsigned) grid_for(n_out, 64), (unsigned) grid_for(T, 64), 1u), 256, 0, st>>>(
+                    w.q8_q, w.q8_d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T);
+            }
+            apply_relu2(y, T);
+            NCCK(cudaGetLastError());
+            return;
+        }
         if (T > 8 && (w.type == T_Q8_0 || w.type == T_BF16) && ws.blas != nullptr && ws.w32 != nullptr &&
             (w.type != T_Q8_0 || (n_in % 32) == 0)) {
             const int max_rows = (int) std::min<size_t>(ws.w32_cap / (size_t) n_in, (size_t) n_out);
