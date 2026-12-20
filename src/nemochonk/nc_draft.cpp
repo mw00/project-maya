@@ -622,6 +622,7 @@ constexpr double  kPolPosDecay                           = 0.96;
 constexpr double  kPolOutlier                            = 2.0;
 constexpr double  kPolOutlierW                           = 0.25;
 constexpr double  kPolStale                              = 256.0;
+constexpr int     kPolReprobe                            = 24;
 constexpr double  kPolTryOdds                            = 0.50;
 constexpr double  kPolLkMargin                           = 0.05;
 constexpr int     kPolProbes                             = 3;
@@ -883,7 +884,7 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
         // Do not let cold-SSD warmup outliers permanently lock out MTP once plain verify warms up.
         const bool cold_stale = (mtp_ms_ema_ > 0.0 && mtp_ms_ema_ > row_ms(1) * 3.0 && !unsure(1));
         if (!cold_stale && mtp_tps() < plain_v * 0.94) {
-            return 0;
+            return reprobe_mtp() ? 1 : 0;
         }
     }
     // Evaluate maximum profitable burst depth k <= hard_max from exact conditional per-position acceptance
@@ -909,7 +910,7 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
             max_k = std::max(max_k, k);
         }
     }
-    if (max_k == 0 && !repeatable_ && (unsure(1) || unsure(2) || dstep_n_ < 3.0)) {
+    if (max_k == 0 && !repeatable_ && (unsure(1) || unsure(2) || dstep_n_ < 3.0 || reprobe_mtp())) {
         max_k = 1;
     }
     return std::clamp(max_k, eff_floor, hard_max);
@@ -1004,8 +1005,19 @@ void draft_policy::observe_draft_steps(int steps, double draft_ms) {
     dstep_n_ += sw;
 }
 
+// With MTP judged a loss, one draft again every kPolReprobe rounds: the acceptance it was judged on can be a stretch
+// that drafts badly (an answer's first tokens), and without drafts it never learns that it changed. A miss costs one
+// verify row; MTP_REPROBE=0 turns it off.
+bool draft_policy::reprobe_mtp() const {
+    static const int every = [] {
+        const char * v = std::getenv("MAYA_NC_MTP_REPROBE");
+        return v && *v ? std::max(0, std::atoi(v)) : kPolReprobe;
+    }();
+    return !repeatable_ && every > 0 && rounds_ - last_mtp_round_ >= (double) every;
+}
 void draft_policy::observe_mtp(const float * step_p, int offered, int accepted, int steps_run, int asked_k,
                                double draft_ms, double verify_ms) {
+    if (asked_k > 0) { last_mtp_round_ = rounds_ + 1.0; }
     observe_draft_steps(steps_run, draft_ms);
     observe_verify(offered + 1, verify_ms);
     if (step_p != nullptr) {
@@ -1052,6 +1064,11 @@ std::string draft_policy::summary() const {
         if (cost_n_[band_][t] > 0.0) {
             s += strf(" v%d=%.1f(%.0f)", t, cost_[band_][t], cost_n_[band_][t]);
         }
+    }
+    s += strf(" mtp_tps=%.4f plain_tps=%.4f mtp_tok=%.2f mtp_ms=%.1f n=%.0f", mtp_tps(), 1.0 / row_ms(1), mtp_tok_ema_,
+              mtp_ms_ema_, mtp_n_);
+    for (int i = 0; i < 4; ++i) {
+        if (pos_tried_[i] > 0.0) { s += strf(" pos%d=%.0f/%.0f", i, pos_kept_[i], pos_tried_[i]); }
     }
     return s;
 }

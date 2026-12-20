@@ -2162,6 +2162,7 @@ struct serve_session::impl {
         }
 
         const backend_counters c1 = be.counters();
+        if (std::getenv("MAYA_NC_POLICY_LOG") && r.draft.on()) { say("nemochonk serve: draft policy " + dpol.summary()); }
         std::string            fin = finish;
         if (!err.empty()) {
             fin += " (error)";

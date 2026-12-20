@@ -291,6 +291,8 @@ class draft_policy {
 
   private:
     static int bucket(int match);
+    bool       reprobe_mtp() const;
+    double     last_mtp_round_ = 0.0;
     double     cost_ms(int t) const;
     bool       stale(int rows) const;
     bool       unsure(int rows) const;
