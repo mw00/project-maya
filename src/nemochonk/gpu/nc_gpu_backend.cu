@@ -26889,7 +26889,10 @@ class cuda_backend final : public backend {
                         std::to_string(exp_ssd_cnt) + " SSD" +
                         (exp_ssd_cnt > 0 ? std::string(ssd_cached_ ? (ssd_ahead_on_ ? " (page cache, ahead)" : " (page cache)") : "") : std::string()) +
                         (exp_ssd_cnt > 0 && ssd_pf_mode_ != 0
-                             ? std::string(ssd_pf_mode_ == 1 ? " (prompt prefetch: guess, " : " (prompt prefetch: whole block, ") +
+                             ? std::string(ssd_pf_mode_ == 1 ? " (prompt prefetch: guess, "
+                                         : ssd_pf_mode_ == 2 ? " (prompt prefetch: whole block, "
+                                                             : " (prompt prefetch: whole block at >= " +
+                                                                   std::to_string(ssd_pf_whole_rows_) + " rows, else guess, ") +
                                    std::to_string(devs_[0].ssd_ring_slots) + " ring slots, " +
                                    std::to_string((unsigned long long) (((uint64_t) devs_[0].ssd_ring_slots *
                                                                          (devs_[0].ssd_ring_up_stride + devs_[0].ssd_ring_dn_stride)) >> 20)) +
@@ -28758,8 +28761,21 @@ class cuda_backend final : public backend {
     int ssd_pf_mode_ = [] {
         const char * v = std::getenv("MAYA_NC_SSD_PREFETCH");
         const int m = v != nullptr ? std::atoi(v) : 0;
-        return (m == 1 || m == 2) ? m : 0;
+        return (m >= 1 && m <= 3) ? m : 0;
     }();
+    // MAYA_NC_SSD_PREFETCH=3: per layer-major step - the whole set (2) when the step has at least
+    // MAYA_NC_SSD_PREFETCH_WHOLE_ROWS rows (default 4096: its sub-batches together pick most of a block's NVMe set),
+    // else the guess (1).  The batch-major path (lm_step_rows_ 0) reads the guess
+    int64_t ssd_pf_whole_rows_ = [] {
+        const char * v = std::getenv("MAYA_NC_SSD_PREFETCH_WHOLE_ROWS");
+        const long long r = v != nullptr ? std::atoll(v) : 4096;
+        return (int64_t) (r > 0 ? r : 4096);
+    }();
+    int64_t lm_step_rows_ = 0;   // (rows of the layer-major prompt step running, else 0)
+    int ssd_pf_eff() const {
+        if (ssd_pf_mode_ != 3) { return ssd_pf_mode_; }
+        return lm_step_rows_ >= ssd_pf_whole_rows_ ? 2 : 1;
+    }
     // A slot the reader is filling (or has filled, not yet published): owner and ssd_slot set, the tables' entries
     // still null, never evicted (ssd_pf_slot_).  The layers whose entries the prefetch's evictions nulled on the host
     // are uploaded at the publish (ssd_pf_dirty_): until then no pass of theirs runs (ssd_pf_post)
@@ -35039,7 +35055,7 @@ class cuda_backend final : public backend {
 
     void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st, SsdSplit * defer = nullptr) {
         if (!l.has_ssd) {
-            if (ssd_pf_mode_ == 2) { ssd_pf_post(l, T); }   // (MAYA_NC_SSD_PREFETCH=2: the next block's set needs no guess)
+            if (ssd_pf_eff() == 2) { ssd_pf_post(l, T); }   // (MAYA_NC_SSD_PREFETCH=2: the next block's set needs no guess)
             return;
         }
         DevCtx & d = devs_[(size_t) l.di];
@@ -35109,7 +35125,7 @@ class cuda_backend final : public backend {
         ssd_ahead_guess_.layer = UINT32_MAX;
         // (MAYA_NC_SSD_PREFETCH=1: the guess for its ring reads - a prompt batch, for the next block with routed
         //  experts, which may lie past blocks without them)
-        const bool pf = ssd_pf_mode_ == 1 && T >= 9 && tp_mixed_;
+        const bool pf = ssd_pf_eff() == 1 && T >= 9 && tp_mixed_;
         if (!(ssd_ahead_on_ || pf) || !l.has_ssd || l.layer_idx + 1 >= n_prim_layers() || l.layer_idx >= n_layer_) {
             return;
         }
@@ -35234,7 +35250,7 @@ class cuda_backend final : public backend {
         LayerGpu & nx = *nxp;
         const bool guess = ssd_ahead_guess_.layer == nx.layer_idx && ssd_ahead_guess_.T == T;
         if (guess) { ssd_ahead_guess_.layer = UINT32_MAX; }
-        if (ssd_pf_mode_ == 1 && !guess) { return false; }
+        if (ssd_pf_eff() == 1 && !guess) { return false; }
         DevCtx & d = devs_[(size_t) nx.di];
         if (d.ssd_ring_slots <= 0 || d.ssd_ring_up_h == nullptr) { return false; }
         if (ssd_pf_slot_.size() != (size_t) d.ssd_ring_slots) { ssd_pf_slot_.assign((size_t) d.ssd_ring_slots, 0); }
@@ -35502,7 +35518,7 @@ class cuda_backend final : public backend {
                               l.helper_up_table_d != nullptr && l.helper_dn_table_d != nullptr &&
                               !(mixed_decode_helper_all_ && l.helper_up_direct != nullptr &&
                                 l.helper_dn_direct != nullptr && (l.n_lead_exp + l.n_helper_exp) == n_exp_);
-        if ((ssd_ahead_on_ || (ssd_pf_mode_ == 1 && T >= 9 && tp_mixed_)) && !use_flag_sync && !lead_only_capture) {
+        if ((ssd_ahead_on_ || (ssd_pf_eff() == 1 && T >= 9 && tp_mixed_)) && !use_flag_sync && !lead_only_capture) {
             ssd_ahead_launch_guess(l, w, T, st);   // (after the open split / late check above: they read its buffer)
         }
         if (!ssd_late) {
@@ -43586,9 +43602,11 @@ class cuda_backend final : public backend {
         //  start or not at all, as at its first batch batch-major)
         maybe_switch_kv_auto(st, total);
         const int64_t len0 = st.len;
+        lm_step_rows_ = total;   // (MAYA_NC_SSD_PREFETCH=3; back to 0 by the guard below)
         struct streams_guard_t {
             cuda_backend & be;
             ~streams_guard_t() {
+                be.lm_step_rows_ = 0;
                 for (int di = 0; di < be.tp_n_; ++di) {
                     be.devs_[(size_t) di].ws.streams = be.lm_streams_[0][(size_t) di];
                 }
