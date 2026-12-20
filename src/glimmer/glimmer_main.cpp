@@ -1124,8 +1124,8 @@ int main(int argc, char ** argv) {
     // ----- the protocol: INFO, READY, then the request loop -----
     const int n_ctx = (int) llama_n_ctx(S.ctx);
     emit(fmt("INFO engine=%s engine_kind=glimmer arch=muse-glimmer context=%d kv=%s cpu_threads=%d backend=cuda "
-             "vocab=%d eos=%d\n", GLIMMER_VERSION, n_ctx, o.kv.c_str(), o.threads, (int) S.n_vocab,
-             (int) llama_vocab_eos(S.vocab)));
+             "vocab=%d eos=%d%s\n", GLIMMER_VERSION, n_ctx, o.kv.c_str(), o.threads, (int) S.n_vocab,
+             (int) llama_vocab_eos(S.vocab), S.draft.enabled && S.draft.is_dflash2 ? " dflash=1" : ""));
     if (!o.mmproj.empty()) {
         say("maya-glimmer: " + o.mmproj + ": image input is not enabled in this engine yet (text only)");
     }
