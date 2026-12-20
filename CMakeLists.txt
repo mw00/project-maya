@@ -74,7 +74,7 @@ if(STRATA_ENABLE_CUDA)
     if(_base STREQUAL "native" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
       continue()
     endif()
-    if(_base LESS 75)
+    if(_base LESS 70)
       message(FATAL_ERROR
         "Strata needs an NVIDIA GPU of compute capability 7.5 or newer (RTX 20 / 30 / 40 / 50 series), but "
         "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.")
@@ -365,6 +365,30 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(strata-dense src/program/dense_main.cpp)
   target_include_directories(strata-dense PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata-dense PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+
+  # strata_quant: the Strata quant layer (ported from Strata-DualGPU) used by strata-glimmer.
+  add_library(strata_quant STATIC
+    src/quant/types.cpp src/quant/isa.cpp src/quant/dispatch.cpp src/quant/selfcheck.cpp
+    src/quant/act_ref.cpp src/quant/dot_generic.cpp src/quant/dequant.cpp
+    src/quant/x86/dot_avx2.cpp src/quant/x86/act_avx2.cpp src/quant/x86/dot_avx.cpp src/quant/x86/act_avx.cpp
+    src/quant/x86/dot_avx512.cpp src/quant/x86/act_avx512.cpp
+    src/quant/sk_dispatch.cpp src/quant/sk_codecs_base.cpp src/quant/x86/sk_codecs_avx2.cpp src/quant/x86/sk_codecs_avx512.cpp)
+  target_include_directories(strata_quant PUBLIC include PRIVATE src/quant)
+  target_compile_definitions(strata_quant PRIVATE STRATA_QUANT_X86_TIERS=1 STRATA_SK_X86_TIERS=1)
+  if(NOT MSVC)
+    set_source_files_properties(src/quant/dot_generic.cpp src/quant/act_ref.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    set_source_files_properties(src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+    set_source_files_properties(src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(src/quant/x86/dot_avx2.cpp src/quant/x86/act_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=fast")
+    set_source_files_properties(src/quant/x86/dot_avx.cpp src/quant/x86/act_avx.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=fast")
+    set_source_files_properties(src/quant/x86/dot_avx512.cpp src/quant/x86/act_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
+  endif()
+
+  # Muse-Glimmer 1.5 GGUF + DFlash-2 native CUDA engine (ported from Strata-DualGPU).
+  if(STRATA_ENABLE_CUDA)
+    add_subdirectory(src/glimmer)
+  endif()
 
   if(STRATA_ENABLE_HIP)
     enable_testing()
@@ -760,7 +784,11 @@ if(STRATA_NATIVE_EXPERTS)
   enable_language(C)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   set(GGML_STATIC ON CACHE BOOL "" FORCE)
-  set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+  if(STRATA_ENABLE_CUDA)
+    set(GGML_CUDA ON CACHE BOOL "" FORCE)   # port: strata-glimmer (ggml backend) needs it
+  else()
+    set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+  endif()
   set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
   set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
   set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)

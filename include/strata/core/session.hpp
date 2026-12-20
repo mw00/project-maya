@@ -16,10 +16,12 @@
 
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,21 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    int32_t gdn_vmm_idx = -1;       ///< STRATA_SLOT_GDN_ELASTIC: index into elastic VMM GDN registry (-1 = static arena)
+    uint64_t gdn_vmm_bytes = 0;     ///< byte size of gdn_state when backed by elastic VMM
+    // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
+    void* gdn_defer = nullptr;
+    std::shared_ptr<void> gdn_defer_owner;
+    int gdn_defer_heads = 0;
+    int gdn_defer_device = -1;
+    int64_t gdn_defer_layers = 0;
+    uint64_t gdn_defer_state_stride = 0;
+    // Caller selects the owning device; subsequent state consumers must be ordered on the supplied stream.
+    // Nonblocking cross-stream copies must synchronize before and after flush/reset.
+    bool init_gdn_deferred(const ModelGeometry& g, int device, std::string& error);
+    void flush_gdn_deferred(void* stream) const;
+    void flush_gdn_deferred_layer(int64_t ordinal, void* stream) const;
+    bool reset_gdn_deferred(void* stream) const;
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
@@ -45,6 +62,20 @@ struct SessionState {
 
     float* R = nullptr;             ///< alias of `block.R`, named for what it means at this level
     int64_t k = 10;                 ///< experts per token
+
+    // **THE LAYER-RANGE CARVE (multi-GPU).**  A split stage's session used to carve state for ALL 48 layers
+    // (every QSA KV pool at max_cells, every GDN recurrence) while running only its slice - the same
+    // whole-model-sized-buffer disease the QSA chunked-prefill PR cured upstream.  A session now owns
+    // [layer_lo, layer_hi): `qsa_states`/`gdn_state` keep GLOBAL ordinal indexing, the arrays simply hold
+    // fewer rows, so per-layer consumers subtract `gdn_ord0`, and every old model-level `qsa_states[0]` use
+    // (the shared RoPE table, the prefill staging identity, the MTP rope borrow) reads `qsa_states[primary]`.
+    // A range with no QSA layer still carves ONE primary state so those model-level uses stay valid.
+    int64_t layer_lo = 0, layer_hi = 0;   ///< resolved by `session_init` (hi = n_layers for the full range)
+    int64_t qsa_ord0 = 0;                 ///< global QSA ordinal of the first allocated state
+    int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
+    int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
+    int64_t gdn_alloc = 0;                ///< allocated GDN rows
+    int qsa_primary() const { return (int) qsa_ord0; }
     /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
     /// neither `session_token` nor `session_replay` looks at it.
     const Doorbell* db = nullptr;
@@ -71,14 +102,46 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+    /// S10 Shared Paged KV Pool (#9057): binding shared across all QSA layers of this session.
+    std::shared_ptr<SharedKvBinding> shared_kv;
+    bool borrowed_scratch = false;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
 /// requires ZERO token-path allocations - a `cudaMalloc` that happened on the first token of a longer sequence
 /// would satisfy every test here and fail that one.
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k);
-/// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s);
+///
+/// [layer_lo, layer_hi) carves only that range's per-layer state (a split stage runs a slice of the model);
+/// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
+/// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
+                       int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+/// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// Supports optional shared paged KV (`shared_kv->arena != nullptr`) and/or slim batch slots
+/// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+/// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
+/// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
+void session_release(SessionState& s);
+/// STRATA_SLOT_GDN_ELASTIC: per-slot 2 MiB VMM elastic GDN state (0 MiB physical VRAM while idle,
+/// mapped on demand on slot activation, unmapped on release; 0-ULP bit-exact FP32 arithmetic).
+void session_set_slot_gdn_elastic(bool enabled);
+bool session_slot_gdn_elastic();
+/// True when `s` is non-elastic or its VMM GDN state is currently physically mapped.
+bool session_gdn_elastic_is_mapped(const SessionState& s);
+/// Unmapped physical 2 MiB VMM chunks needed to map `s.gdn_state` (0 if non-elastic or already mapped).
+int64_t session_gdn_elastic_need(const SessionState& s);
+/// Map and zero `s.gdn_state` on demand using optional `take()` chunks before fresh VRAM.
+bool session_gdn_elastic_ensure(SessionState& s, const std::function<VmmChunk()>& take = {}, bool sync = true);
+/// Unmap `s.gdn_state` back to 0 physical chunks, handing chunks to optional `give()`. Returns chunks freed.
+int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(VmmChunk)>& give = {});
+/// Release the elastic VMM GDN range owned by `s` (called by `session_release`).
+void session_gdn_elastic_release(SessionState& s);
+/// Physical VMM bytes currently mapped for `s.gdn_state` (0 if non-elastic or idle).
+uint64_t session_gdn_elastic_mapped_bytes(const SessionState& s);
+/// Total physical VMM bytes currently mapped across all elastic slot GDN states.
+uint64_t session_slot_gdn_elastic_mapped_bytes();
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
@@ -207,7 +270,8 @@ struct SessionGraphs {
 /// replay re-reads every token - so the position is data, not an argument.  That is the whole reason rounds
 /// 211-214 moved the per-token counts into device buffers.
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
-                     SessionGraphs& gr, std::string& err, bool split = false);
+                     SessionGraphs& gr, std::string& err, bool split = false, int64_t layer_lo = 0,
+                     int64_t layer_hi = -1);
 
 /// One token by REPLAYING the captured graphs.  Identical arithmetic to `session_token`; the only difference is
 /// that ~2,000 kernel launches become 48 graph launches.
@@ -345,7 +409,7 @@ struct SessionLoopScratch {
     float* y_miss = nullptr;        ///< pinned host staging for the pool's answer, `parts_bytes` long
     size_t parts_bytes = 0;
     cudaEvent_t probe = nullptr;
-    long long pinned_core = -1;     ///< the affinity to restore, or -1 if the host was never pinned
+    strata::kernels::cpu::ThreadAffinity pinned_core{};  ///< affinity to restore, or invalid if the host was not pinned
     bool pinned = false;
 
     /// Allocates the buffers and pins the host thread.  Call ONCE, at session setup.

@@ -14,7 +14,8 @@
 //   * q and p are split into FP16 hi + lo parts (two MMAs each), so they keep ~22 bits: the result differs from
 //     the FP32 kernel by summation order and the exp2 rounding, not by an FP16 cast.
 // Not bitwise equal to `qsa_decode_attn_batch`; `qsa_prompt_attn_parity` bounds the difference and the prompt
-// quality gate (needles, teacher-forced top-1) checks it end to end. Q4_0 KV is not handled (returns false).
+// quality gate (needles, teacher-forced top-1) checks it end to end. Q4_0 KV (mode 4): each block's codes enter
+// exactly as int8 and its scale (one per 32 values) in FP32, as int8 KV's do (STRATA_PROMPT_ATTN_Q4=0: the old kernel).
 #pragma once
 
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -24,8 +25,42 @@
 namespace strata::kernels {
 
 /// Same arguments and output as `qsa_decode_attn_batch` minus the scratch. Returns false (nothing launched) when the
-/// pools are Q4_0 or the geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
+/// geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+
+/// HIP (int8 KV on gfx11/12) and CUDA sm_80+ (FP16 KV on G=8 via STRATA_QSA_PA_V3, false elsewhere): the same attention
+/// with the layer's output gate applied in the epilogue - o16[t * ld16 + h * 256 + d] = half(attn * sigmoid(gate)) with
+/// gate = qf[t, h, 256 + d] (qf is [n_q, 24, 512], q | gate per head): the bits `qsa_prompt_attn_batch` followed by the
+/// prefill's gate_attn gives (STRATA_QSA_FUSE_GATE).  Nothing is launched on false; the caller runs the two-step path.
+bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
+                                 void* stream, bool* out_bf16 = nullptr);
+
+/// HIP only (false in every other build): the prompt attention runs on the RDNA4 matrix cores on the current device -
+/// the default on gfx12 (STRATA_HIP_WMMA=0 turns it off), STRATA_HIP_WMMA=1 on gfx11 as well.  The prompt path sizes its
+/// expert ring for it (prefill.cpp).
+bool qsa_hip_wmma_active();
+
+/// STRATA_QSA_SPLIT_ATTN=1 (the idea of fork Eddoursul fd23d91): `qsa_decode_attn_batch`'s decode
+/// attention through the int8 tensor-core kernel above with each query's cells split among up to 20 blocks, merged with
+/// the log-sum-exp rescale, its partials in `scratch` (`scratch_floats` available).  False (nothing
+/// launched) unless int8 KV on sm_80+: the caller keeps qsa_decode_attn_batch.  Not bitwise the decode kernel: (b).
+bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                           void* stream);
+/// Fused split decode attention + QSA output gate + Q8_1 quantization directly into `xq_out` (skips separate gate and
+/// quantize launches and eliminates FP32 `attn_`/`attn32_` traffic). Returns false if unsupported (caller falls back).
+bool qsa_decode_attn_split_gated_q8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                    int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats,
+                                    const float* q_full, void* xq_out, int64_t n_q, void* stream);
+/// Tests: the int8-KV kernel on INT8 tensor cores (1), v2 (0), or as STRATA_PROMPT_ATTN_IMMA says (-1).
+void qsa_prompt_attn_set_imma(int on);
+/// HIP: STRATA_HIP_WMMA asks for the matrix-core prompt attention (=1 or =auto) and this device is a gfx11 / gfx12 matrix-core part
+/// that has not switched it off after a failed launch.  The prompt path's 96-slot expert ring follows it.  False off HIP.
+bool qsa_prompt_attn_matrix_cores_requested();
+/// The same, and the device is a gfx12 (RDNA4) part.  The deeper prompt staging ring (a1e6ef324, measured on an R9700) follows this one, so the Strix Halo (gfx1151, which
+/// has the matrix-core attention on by default on Windows) keeps the 96-slot ring of 0.2.10.
+bool qsa_prompt_attn_matrix_cores_gfx12();
 
 }  // namespace strata::kernels

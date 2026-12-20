@@ -17,4 +17,9 @@ namespace strata::kernels {
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream);
 
+/// Tests: 0 is the portable kernel, 1 the fast kernel, and 2 the fast kernel
+/// forced onto its serial-sum path. Returns false outside 65..512 experts or k=1..32.
+bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
+                          void* stream, int variant);
+
 }  // namespace strata::kernels

@@ -12,8 +12,6 @@
 namespace strata::kernels {
 
 bool dequant_bf16_supported(int ggml_type) noexcept;
-/// Whether dequant_f16 serves this type (dequant_bf16's types and the i-quants: IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S).
-bool dequant_f16_supported(int ggml_type) noexcept;
 
 /// `rows` rows of `cols` values starting at block row `row0` (so a caller can dequantize a slice of a tensor).
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
@@ -23,13 +21,16 @@ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows,
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream);
 
+/// dequant_f16 with output row stride `ld` >= cols (a multiple of 8): S23's padded weight scratch.  False (nothing
+/// launched) for the i-quant formats and unsupported shapes.
+bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, int64_t ld,
+                    uint16_t* out, void* stream);
+
 /// The same into FP32 (tests and small tensors).
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream);
-/// one row as dequant_f32, its index read on the device from *d_row (no host round trip; not the i-quant formats)
-bool dequant_f32_dev_supported(int ggml_type) noexcept;
-void dequant_f32_dev(int ggml_type, const void* blocks, const int32_t* d_row, int64_t cols, float* out, void* stream);
-/// Rows d_rows[0 .. rows) (device ids) of a matrix to F32, one launch (an embedding lookup of a prompt chunk).
-void dequant_f32_rows_dev(int ggml_type, const void* blocks, const int32_t* d_rows, int64_t rows, int64_t cols, float* out,
-                          void* stream);
+
+/// The wide kernels (a thread per 8 values, bitwise the same output; Q4_K, Q5_K, Q6_K, IQ4_XS): 0 off, 1 on, -1 the
+/// default (STRATA_DEQUANT_WIDE, else on for compute capability 6.1).  For dequant_wide_parity.
+void dequant_set_wide(int mode);
 
 }  // namespace strata::kernels

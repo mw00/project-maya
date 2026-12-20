@@ -1,37 +1,43 @@
-// include/strata/kernels/dp4a.hpp - __dp4a for Pascal's sm_60 (Tesla P100, GP100), which has no such instruction.
+// STRATA_DP4A(a, b, c): the signed four-lane byte dot product with an int32 accumulator, for device code, plus strata_spin_pause().
 //
-// The decode's GEMVs (glm_fast.cu, native_mmvq.cu, s2_expert_grouped.cu, iq_kernels.cu's ggml_cuda_dp4a) and the EXL3
-// kernels (exl3.cu, exl3_legacy.cu) call __dp4a, the byte-wise dot product of compute capability 6.1 and newer.  CUDA
-// declares no __dp4a for sm_60, so a build for a P100 stopped in those six files ("identifier __dp4a is undefined").
-// Below __CUDA_ARCH__ 610 this header defines __dp4a by name as an overload set that mirrors CUDA's two integer forms -
-// signed bytes into int (four PTX vmad.s32.s32.s32 with byte selectors), unsigned bytes into unsigned (four
-// vmad.u32.u32.u32) - so every call site resolves as it does against the real intrinsic and compiles unchanged.  The
-// sum is the same int32 (four exact byte products, the same wrap-around), bit for bit: tools/sm60_dp4a_check.cu checks
-// both forms against the byte-wise definition.  On a P100 four vmad are also the fastest int8 dot product we found
-// (~2.1x the byte loop in isolation).
+//   STRATA_DP4A(a, b, c) == c + sum over k = 0..3 of (signed byte k of a) * (signed byte k of b), modulo 2^32.
 //
-// Include it after cuda_runtime.h.  sm_61 and newer (a P40 keeps its hardware dp4a) and HIP take nothing from it:
-// there __CUDA_ARCH__ is 610 or more, or undefined, and __dp4a is the toolkit's (hip_compat's on HIP).
+// Where the hardware has the instruction (CUDA compute capability >= 6.1, and HIP through hip_compat) it is __dp4a.  Below 6.1 the
+// same value is formed in registers: each operand byte is sign-extended, multiplied, and the four products are added to c.  The
+// operands are plain values, so a and b may be the same register and c may share a register with either of them.
+//
 #pragma once
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-__device__ __forceinline__ int strata_dp4a_sm60(const int a, const int b, const int c) {
-    int r = c;
-    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
-        : "+r"(r) : "r"(a), "r"(b));
-    return r;
-}
-__device__ __forceinline__ unsigned strata_dp4a_sm60(const unsigned a, const unsigned b, const unsigned c) {
-    unsigned r = c;
-    asm("vmad.u32.u32.u32 %0, %1.b0, %2.b0, %0;\n\t"
-        "vmad.u32.u32.u32 %0, %1.b1, %2.b1, %0;\n\t"
-        "vmad.u32.u32.u32 %0, %1.b2, %2.b2, %0;\n\t"
-        "vmad.u32.u32.u32 %0, %1.b3, %2.b3, %0;"
-        : "+r"(r) : "r"(a), "r"(b));
-    return r;
-}
-#define __dp4a(a, b, c) strata_dp4a_sm60((a), (b), (c))
+#include <cstdint>
+
+#if defined(STRATA_HIP_GFX906)
+#include <cuda_runtime.h>   // the HIP compat layer: __dp4a, __nanosleep
 #endif
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
+
+// Software form for sm_60 and older: four chained PTX `vmad` instructions, one per byte lane.  vmad with the .s32 types and a byte
+// selector (.b0 .. .b3) sign-extends the selected bytes of both sources, multiplies, and adds the third operand modulo 2^32 (no .sat).
+// Each lane is its own single-instruction asm statement, so an output register may share a register with any input without harm.
+__device__ __forceinline__ int strata_dp4a(const int a, const int b, const int c) {
+    int r;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    asm("vmad.s32.s32.s32 %0, %1.b1, %2.b1, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    asm("vmad.s32.s32.s32 %0, %1.b2, %2.b2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    asm("vmad.s32.s32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    return r;
+}
+#define STRATA_DP4A(a, b, c) strata_dp4a((a), (b), (c))
+
+#else
+
+#define STRATA_DP4A(a, b, c) __dp4a((a), (b), (c))
+
+#endif
+
+// Yield the thread while a flag is polled.  Below compute capability 7.0 there is no sleep instruction and a plain spin is correct.
+__device__ __forceinline__ void strata_spin_pause() {
+#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700))
+    __nanosleep(100);   // every target but CUDA below 7.0 (HIP's compat layer has __nanosleep too)
+#endif
+}

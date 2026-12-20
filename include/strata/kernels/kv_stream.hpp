@@ -41,9 +41,26 @@ struct KvHostPools {
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
-/// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0.
-/// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2 };
+/// The KV storage format, for the functions below that move whole blocks (`fmt`): fp16, int8 (+ scales), q4_0, and
+/// K8V4 (`--kv k8v4`: K as int8 codes + scales, V as rotated q4_0 - three runs, `k_q`, `k_scale`, `v_q4`).
+/// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)  kKvHybrid is 3, the number conversation snapshots
+/// already give K8V4.
+enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
+
+/// K8V4's halves as the single-format append kernels see them, so a hybrid layer's host copy (and the prompt path's
+/// staging pool) is written by the same calls that write its VRAM pools: K is "int8 whose V is K", V is "q4_0 whose
+/// K is V" - the folded duplicate the hybrid appends already make (layer.cpp).  Both fields of a half point at the
+/// same array on purpose: the kernels test the K-side pointer for presence and pick K or V per lane.
+inline KvHostPools kv_hybrid_k_half(const KvHostPools& h) {
+    KvHostPools r;
+    r.k_q = h.k_q; r.v_q = h.k_q; r.k_scale = h.k_scale; r.v_scale = h.k_scale;
+    return r;
+}
+inline KvHostPools kv_hybrid_v_half(const KvHostPools& h) {
+    KvHostPools r;
+    r.k_q4 = h.v_q4; r.v_q4 = h.v_q4;
+    return r;
+}
 
 /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
 struct KvStreamMap {
@@ -72,6 +89,23 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
 
+/// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
+/// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a
+/// distinct KvStreamMap (cross-slot disjointness) and satisfy `ntok[i] * max_pages_per_q <= map[i].n_slots`.
+inline constexpr int kKvResolveMaxGroups = kWindowMaxT < 16 ? kWindowMaxT : 16;
+struct KvResolveGroups {
+    KvStreamMap  map[kKvResolveMaxGroups] = {};
+    QsaAttnPools slots[kKvResolveMaxGroups] = {};
+    KvHostPools  host[kKvResolveMaxGroups] = {};
+    int fmt[kKvResolveMaxGroups] = {};
+    int first[kKvResolveMaxGroups] = {};
+    int ntok[kKvResolveMaxGroups] = {};
+    int ng = 0;
+};
+
+void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
+                              const QsaShapes& s, void* stream);
+
 /// The static ring table `block -> block % n_slots`.
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream);
 
@@ -85,9 +119,16 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream);
 
+/// #579 #613 (HIP A/B, STRATA_KV_HOST_DMA=1): the reverse of kv_stage_from_host for blocks [b0, b1) - the staging
+/// pool's blocks into the host copy, by DMA, so the prompt path's append need not write host memory from a kernel.
+/// Not capturable.
+void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
+                        const QsaShapes& s, void* stream);
+
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;
     bool overflow = false;
+    uint32_t overflow_count = 0;
 };
 /// Synchronous read of the counters (debug and the end-of-request summary).
 KvStreamCounters kv_stream_counters(const KvStreamMap& m);

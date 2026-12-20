@@ -41,7 +41,12 @@
 #include "strata/kernels/ple.hpp"
 
 #include <cstdio>
+#include <functional>
+
+#include "strata/core/vmm.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include <cstdlib>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -168,6 +173,9 @@ bool moe_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 /// rung, so a host that sees it knows `h_x_f`/`h_ids`/`h_weights` are in place.
 bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                const float* x, void* stream, std::string& err, const Doorbell* db = nullptr);
+/// The verify window's n tokens routed at once (see layer.cpp); bitwise per token what `moe_route` gives.
+bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
+                      const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err);
 
 /// The finishing half: the shared expert and the combination.
 ///
@@ -217,6 +225,9 @@ struct QsaState {
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
     bool kv_hybrid = false;
+    /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
+    /// back: always for Q4_0, for INT8 by qsa_set_kv_int8_rotate (spreads outlier channels over the scale groups)
+    bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     int64_t n_pages = 0;
     int64_t max_cells = 0;
@@ -227,16 +238,30 @@ struct QsaState {
     /// pages at `block % n_slots`, with the host copy for a resume. The pool pointers above point at the slots.
     int kv_mode = 0;
     int64_t n_slots = 0;
+    /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
+    /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
+    int32_t kv_elastic = -1;
+    /// S10 Shared Paged KV Pool (#9057): non-null when this state shares physical pages from a SharedKvArena.
+    std::shared_ptr<SharedKvBinding> shared_kv;
+    int32_t shared_kv_layer_idx = -1;
     strata::kernels::KvHostPools host;
+    // The device aliases in `host` are not necessarily CPU addresses.  These
+    // bounds identify the allocation from which those aliases were carved.
+    uint8_t* host_cpu_base = nullptr;
+    uint8_t* host_device_base = nullptr;
+    size_t host_allocation_bytes = 0;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled_allocation = nullptr;
+    size_t idx_pooled_allocation_bytes = 0;
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
+    bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
     float* sin_tab = nullptr;
 
     /// THE PER-TOKEN COUNTS, IN DEVICE MEMORY - the whole reason this layer can be a graph.  `qsa_step_fill`
@@ -263,40 +288,100 @@ struct QsaState {
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
+                         bool external_kv_pool = false, bool with_page_table = true);
+int qsa_kv_format_configured();
+bool qsa_kv_rot_configured();
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+/// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
+/// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
+/// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
+/// captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
+void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
+bool qsa_kv_elastic();
+/// Cells every elastic state can hold now (INT64_MAX when none is elastic).
+int64_t qsa_kv_elastic_cells();
+/// Chunks still to map for every elastic state to hold `cells` cells.
+int64_t qsa_kv_elastic_need(int64_t cells);
+/// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
+/// the device.  false: out of memory.
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
+/// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+/// Physical bytes the elastic pools hold, and what all of them would at the full context.
+uint64_t qsa_kv_elastic_mapped_bytes();
+uint64_t qsa_kv_elastic_full_bytes();
+/// Per-slot elastic VMM K/V (STRATA_SLOT_KV_ELASTIC + #8782 expert-cache borrow/return): scoped around
+/// batch slot creation; keeps tiny scale tables non-VMM and allows 0 physical chunks when idle.
+void qsa_set_slot_kv_elastic(bool enabled, int64_t init_cells);
+bool qsa_slot_kv_elastic();
+/// Mapped cell capacity of one elastic QsaState (0 when idle/unmapped, st.max_cells when non-elastic).
+int64_t qsa_state_elastic_cells(const QsaState& st);
+/// Unmapped physical 2 MiB VMM chunks needed for one elastic QsaState to cover `cells` cells.
+int64_t qsa_state_elastic_need(const QsaState& st, int64_t cells);
+/// Ensure one elastic QsaState has physical chunks mapped (and zeroed) for at least `cells` cells.
+/// Optional `take` hands in pre-allocated/borrowed VmmChunks before falling back to new VRAM.
+bool qsa_state_elastic_ensure(QsaState& st, const ModelGeometry& g, int64_t cells,
+                              const std::function<VmmChunk()>& take = {}, bool sync = true);
+/// Unmap and release chunks past `cells` cells (cells == 0 unmaps all chunks). Returns chunks freed.
+/// Optional `give` receives unmapped chunks (e.g., to return to expert cache); otherwise chunks are freed.
+int64_t qsa_state_elastic_shrink(QsaState& st, const ModelGeometry& g, int64_t cells,
+                                 const std::function<void(VmmChunk)>& give = {});
+/// Release the ElasticPool owned by one QsaState when its session is discarded.
+void qsa_state_elastic_release(QsaState& st);
+/// Physical VMM bytes currently mapped by one QsaState (0 when non-elastic or idle).
+uint64_t qsa_state_elastic_mapped_bytes(const QsaState& st);
+/// Total physical VMM bytes currently mapped across all per-slot elastic pools.
+uint64_t qsa_slot_kv_elastic_mapped_bytes();
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// Currently pinned host bytes across lazy streamed states (0 when STRATA_KV_HOST_LAZY is off).
+uint64_t qsa_kv_host_lazy_pinned_bytes();
+/// STRATA_KV_HOST_LAZY=1 (opt-in, Linux): pin the streamed states' host copies up to `cells` (whole steps, grows only).
+bool qsa_kv_host_ensure(int64_t cells);
+/// True when at least one streamed state's host copy is pinned lazily.
+bool qsa_kv_host_lazy();
+/// Minimum cells currently pinned across all lazy host copies (INT64_MAX when none are lazy): O(1) decode hot-loop guard.
+int64_t qsa_kv_host_pinned_cells();
+/// Release a single QsaState's lazy host copy (unpin all ranges, forget host_ranges, munmap, remove from registry).
+void qsa_kv_host_release(QsaState& st);
+/// STRATA_KV_HOST_SHRINK=1 (opt-in, Linux, requires STRATA_KV_HOST_LAZY=1): reclaim steps past a shorter conversation.
+bool qsa_kv_host_shrink_on();
+/// Pinned host bytes that shrinking lazy host copies to `cells` would reclaim (0 if below the two-step hysteresis).
+uint64_t qsa_kv_host_shrinkable(int64_t cells);
+/// Unregisters and remaps host KV pages past `cells` on all lazy states. Every device reading them must be quiet.
+/// Returns reclaimed bytes (>= 0), or -1 if re-pinning a split head failed (caller must abort cleanly).
+int64_t qsa_kv_host_shrink(int64_t cells);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);
+/// INT8 K/V through the Hadamard rotation (off by default: STRATA_KV_ROT=1)
+void qsa_set_kv_int8_rotate(bool enabled);
 bool qsa_kv_int8();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
 bool qsa_kv_q4();
-/// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
+/// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4).
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {
-    // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
-    // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
-    if (st.kv_hybrid) {
-        std::fprintf(stderr, "maya: qsa_kv_format: a hybrid K8V4 state must never reach the block movers\n");
-        std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
-    }
+    if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
+                        const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
+                        std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
+                        int32_t shared_layer_idx = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

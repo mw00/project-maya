@@ -25,6 +25,8 @@ struct SamplerParams {
     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
     bool greedy = false;
+    const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
+    bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
 };
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
@@ -42,6 +44,115 @@ struct SamplerParams {
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
 
+// Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
+// alive until stream completion. Returns false without launching if the split path cannot be used.
+struct SamplerSlotRow {
+    SamplerParams params;
+    const int* history = nullptr;
+    int history_len = 0;
+    int logits_row = 0;
+    int out_idx = 0;
+};
+bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream);
+
+// The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
+// sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
+// cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.
+bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
+
+// ---- COUPLED DRAFT SAMPLING (include/strata/core/coupled_draft.hpp, STRATA_SPEC_COUPLED=1).  Device pointers
+// throughout; every per-request / per-round value comes from device memory, so the calls can be captured.
+//
+// The scratch `coupled_draft_sample` needs for `nv` logits (0: too wide for the split merge, coupled cannot run).
+size_t coupled_draft_scratch_bytes(int nv);
+// A round's inputs: `*params` <- `*mapped_params`, ring[cap - h, cap) <- mapped_hist[cap - h, cap) with h =
+// coupled_hist_len(penalty_last_n, cap).  `mapped_*` are mapped host memory.
+void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
+                         int32_t* ring, int cap, void* stream);
+// Draft j of the chain from ONE row of `nv` logits (modified in place: the penalties): the target's chain with
+// `*params`, the penalty window ring[cap + j - h, cap + j), Philox counter coupled_draft_counter(step_rec[0]).
+// `sub_to_id` / `id_to_sub` map the draft head's subset to token ids and back (null: the whole vocabulary,
+// `id_vocab` ids).  Writes the token id to *out_id, its probability under the final distribution to *out_prob, and
+// the id to ring[cap + j].
+void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                          const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
+                          void* scratch, int32_t* out_id, float* out_prob, void* stream);
+
+// ---- PROBABILISTIC DRAFT ACCEPTANCE (include/strata/core/spec_prob.hpp, STRATA_SPEC_PROB=1).  Device pointers.
+// The drafter's last step in this mode: as coupled_draft_sample, but the draft is drawn from the chain's distribution
+// q with the drafter's own Philox stream, and q's (id, probability) list goes to qrows + j * kSpecQStride (the
+// drafter's mapped host memory; host-readable once the stream has synced).  *out_prob is q's top probability, or the
+// drawn token's own when gate_pick (what --spec-min-p gates a further draft on).
+void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                       const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
+                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream);
+// Optional fused CUDA 12.4+ conditional graph tail for MTP step-end kernels (STRATA_MTP_COND_GRAPH=1).
+// When handle != 0, thread 0 evaluates running cumulative probability (or per-step min_p) against cum_dev[1..2]
+// (optionally loaded from mapped m_gate[0..1] when is_init != 0 && m_gate != nullptr), updates handle via
+// cudaGraphSetConditional, and writes early-stop sentinel -2 to m_out[j + 1] before the single __threadfence_system().
+struct MtpCondTail {
+    const float* m_gate = nullptr;
+    float* cum_dev = nullptr;
+    unsigned long long handle = 0;
+    int is_init = 0;
+};
+// Opt-in 2-kernel fast path (STRATA_MTP_FAST_PROB_SAMPLE=1, CUDA): reads top_k dynamically from *params, applies
+// penalties inline without modifying logits, and fuses R_src -> R_dst + tok_dst + mapped m_out/m_prob publish
+// (plus optional MtpCondTail conditional gate) with a single __threadfence_system().
+// Returns false where unavailable (HIP), so caller falls back to spec_draft_sample.
+bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                              int id_vocab, const SamplerParams* params, int32_t* ring, int cap, int j,
+                              const int32_t* step_rec, void* scratch, const float* R_src, int64_t R_stride,
+                              const int32_t* row_dev, float* R_dst, int32_t* tok_dst, int32_t* out_id,
+                              float* out_prob, int32_t* qrows, int32_t* m_out, float* m_prob, int gate_pick,
+                              float tscale, void* stream, const MtpCondTail* cond = nullptr);
+// Greedy fused argmax + top-1 softmax probability + optional R_src -> R_dst copy + mapped publish + optional
+// MtpCondTail conditional gate in a single launch (sm_90+ 8-CTA cluster with 32-CTA fallback; bit-exact with
+// mtp_greedy_select_prob). Returns false where unavailable (HIP).
+bool mtp_greedy_select_prob_cond(const float* logits, int n_vocab, const int32_t* dvocab,
+                                 const float* R_src, int64_t R_stride, const int32_t* row_dev,
+                                 float* R_dst, int32_t* out_ids, float* out_probs,
+                                 int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
+                                 void* scratch, const MtpCondTail* cond, void* stream);
+// CUDA 12.4+ conditional graph helper (STRATA_MTP_COND_GRAPH=1): adds a 1-thread kernel node to `graph` depending on
+// `dep_node` that updates running cumulative probability in `cum_dev[0]` from `probs_dev[0]`, sets conditional handle
+// `handle_bits` (0 or 1) using runtime thresholds `(min_p, cum_tau)` from mapped `m_gate[0..1]` (or pre-staged
+// `cum_dev[1..2]` when `m_gate == nullptr`), and writes early-stop sentinel -2 to `m_out[next_j]` if stopping.
+// Returns cudaError_t (0 == cudaSuccess; -1 if unsupported).
+int mtp_cond_add_gate_node(void* graph, void* dep_node, void** out_node, const float* probs_dev, float* cum_dev,
+                           const float* m_gate, int32_t* m_out, int next_j, int is_init,
+                           unsigned long long handle_bits);
+// Stream-capturable variant of mtp_cond_add_gate_node (for cudaStreamBeginCaptureToGraph fallback paths).
+void mtp_cond_launch_gate(const float* probs_dev, float* cum_dev, const float* m_gate, int32_t* m_out,
+                          int next_j, int is_init, unsigned long long handle_bits, void* stream);
+// The verify window's head under rejection sampling: row t (< n_tokens - 1) judges the draft dtok[t] (n_tokens - 1
+// ids, device); rows < n_q have the drafter's list at qbuf + t * kSpecQStride (device), the others are point masses.
+// out[t] = the draft when kept, the residual sample when not, a plain sample on the last row; `p.counter` is the
+// window's first position, as sample_tokens.  False (nothing launched) where the split sampler cannot run - the
+// caller then calls sample_tokens (exact match).
+bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
+                        void* stream);
+// Explicit gated measure: rows<n_q use mu; n_q==n_tokens means a NULL tail.
+// n_q == 0 permits null qbuf: point-only rows, or plain sampling for T1.
+// Same device-buffer layout as sample_tokens_spec. False is a hard failure:
+// work may have been queued; synchronize before releasing buffers. No plain-p fallback.
+bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
+                        void* stream);
+
+// #4590: which tokens the repeat / frequency / presence penalties count.  By default only the current reply: the
+// tokens the answer has written (the window starts at the last prompt token, the one the first decode step feeds in).
+// The prompt, including earlier assistant turns in it, is not counted, so a number or a quoted answer in the new
+// task is not penalised just for being there.  STRATA_PENALTY_PROMPT=1 restores the old window, the last
+// penalty_last_n tokens of prompt + reply.  Any other value (or none) is the default.
+inline bool penalty_counts_prompt(const char* env) { return env != nullptr && env[0] == '1'; }
+// The first index of the session's consumed tokens (prompt, then reply) the penalty window may read, given how
+// many were consumed when the request's decode began (the prompt without its last token).
+inline size_t penalty_window_from(size_t consumed_at_decode_start, bool counts_prompt) {
+    return counts_prompt ? 0 : consumed_at_decode_start;
+}
+
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the
@@ -56,6 +167,31 @@ inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* win
         for (int j = 0; j < take; ++j) {
             const int64_t i = avail - take + j;                     // index into (tail, window)
             row[h - take + j] = i < n_tail ? tail[i] : window[i - n_tail];
+        }
+    }
+}
+
+/// The penalty-history rows of a BATCH window, on the host.  Row t of the window feeds `tokens[t]` into slot `rows[t]`; its row of `out` (h slots, most
+/// recent LAST, -1 in unused front slots) is the last `h` tokens of that slot's reply tail (`tails[slot]`, `n_tails[slot]` tokens: what the slot's
+/// session consumed since the reply began, the fed-back head not yet included) followed by the tokens fed so far by THIS window's rows of the same slot
+/// up to and including row t (a slot may hold several rows: MTP drafts).  Exactly what `penalty_rows` gives a solo window, per slot.
+inline void slot_penalty_rows(const int* rows, const int32_t* tokens, int S, const int32_t* const* tails, const int64_t* n_tails, int h, int32_t* out) {
+    for (int t = 0; t < S; ++t) {
+        int32_t* row = out + (size_t) t * (size_t) h;
+        const int slot = rows[t];
+        const int32_t* tail = tails[slot];
+        const int64_t n_tail = tail != nullptr ? n_tails[slot] : 0;
+        int64_t in_window = 0;                                     // this window's rows of the slot up to t
+        for (int u = 0; u <= t; ++u) in_window += rows[u] == slot;
+        const int64_t avail = n_tail + in_window;
+        const int take = (int) std::min<int64_t>(h, avail);
+        std::fill(row, row + (h - take), -1);
+        for (int j = 0; j < take; ++j) {
+            const int64_t i = avail - take + j;                     // index into (tail, the slot's window tokens)
+            if (i < n_tail) { row[h - take + j] = tail[i]; continue; }
+            int64_t k = i - n_tail, seen = 0;
+            for (int u = 0; u <= t; ++u)
+                if (rows[u] == slot) { if (seen == k) { row[h - take + j] = tokens[u]; break; } ++seen; }
         }
     }
 }

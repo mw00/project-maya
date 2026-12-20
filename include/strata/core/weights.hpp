@@ -38,6 +38,9 @@ namespace strata::core {
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
 /// `source_type` with `values_fp16`, and getting that combination wrong yields a plausible tensor.
+/// Pack format v4 adds ne2 for three-dimensional tensors. Earlier versions omit it.
+inline constexpr int kPackIndexVersion = 4;
+
 enum class WeightKind : int {
     Verbatim = 0,   ///< quantized planes, or F16 already stored as 2 bytes: copy straight through
     Bf16InF32 = 1,  ///< the pack holds the bf16 value promoted to f32: take the HIGH 16 BITS (exact)
@@ -50,6 +53,9 @@ struct WeightRef {
     uint64_t bytes = 0;
     int64_t ne0 = 0;              ///< the manifest's own shape, ne0 the CONTIGUOUS axis
     int64_t ne1 = 0;
+    /// The third dimension, 0 when there is none (as ne1 is for a 1-D tensor). hy4-flash's MLA keeps kv_b split
+    /// per head, so blk.N.attn_k_b.weight is [192, 512, heads] and a consumer needs the head count from here.
+    int64_t ne2 = 0;
     int64_t elements = 0;
     WeightKind kind = WeightKind::Verbatim;
     /// The canonical-form attributes, valid only for a quantized VERBATIM tensor (`code_bits != 0`).
@@ -90,9 +96,16 @@ struct WeightRef {
     const void* native_data = nullptr;
     void* native_q8_1 = nullptr;
     int native_type = -1;
+    uint64_t native_bytes = 0;   ///< the size of `native_data`'s payload (BW-5: the L2 prefetch of the next layer's weights)
+    /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
+    /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
+    const void* hc_q8 = nullptr;
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
+    /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
+    /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
+    const float* q8_scale = nullptr;
 };
 
 struct LoadReport {
@@ -113,6 +126,15 @@ public:
     static bool pool_bytes(const std::string& pack_dir, uint64_t& out, std::string& err,
                            const std::set<std::string>* skip = nullptr);
 
+    /// The `code_bits` field of one row of `<pack_dir>/index.txt`, readable WITHOUT loading anything (0 = the
+    /// pack stores the tensor unquantized, e.g. a --compat-bf16 key; -1 = no such row).  #326: the loader has
+    /// to know this before it builds the skip set.
+    static bool index_code_bits(const std::string& pack_dir, const std::string& name, int& code_bits,
+                                std::string& err);
+
+    /// Skip shape-only tensors whose quantized data is loaded separately.
+    static bool index_shape_only(const std::string& pack_dir, std::set<std::string>& out, std::string& err);
+
     /// Load every tensor in `<pack_dir>/index.txt` into `arena_base`.
     ///
     /// `arena_bytes` MUST be at least `pool_bytes`; the loader checks rather than trusting the caller,
@@ -122,7 +144,17 @@ public:
     bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
               const std::set<std::string>* skip = nullptr);
 
+    /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
+    /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).
+    bool read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const;
+
     const WeightRef* find(const std::string& name) const;
+    /// STRATA_HC_Q8: the hyper-connection projections (`blk.*.hc_{attn,ffn}_{down,up}.weight`) the loader SKIPPED
+    /// are read from the pack, quantized to int8 + one fp32 scale per 32 values, and uploaded to their own device
+    /// allocation (`q8_scale` set).  Returns the bytes uploaded in `bytes`.
+    bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err);
+    /// The tensor names `load_hc_q8` converts, for the loader's skip set.
+    static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 
@@ -130,6 +162,7 @@ private:
     friend class NativeDense;
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
+    std::string pack_dir_;
 };
 
 }  // namespace strata::core

@@ -33,6 +33,7 @@ namespace strata::kernels {
 /// Opt in to pinned CUDA BF16/F32 MMVF for the PLE value projection only (default false).
 /// Configure before session capture; captured graphs retain their selected projection kernels.
 void ple_set_native_bf16(bool enabled);
+bool ple_native_bf16_enabled();
 
 /// Opt in to pinned CUDA postprojection norms, gate, convolution and residual
 /// arithmetic (default false). Set before capture; existing graphs keep their
@@ -70,6 +71,11 @@ struct PleWeights {
     /// Plan v0.3 P6: the IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it
     /// replaces both key paths above.
     const uint16_t* key_bf16 = nullptr;
+    /// S25 (STRATA_PLE_BATCH=1): the key (hc_dim) and value (n_embd) projections of `emb`, already computed by the
+    /// caller for a window's rows at once (the same kernels' multi-row forms); ple_block then copies them instead of
+    /// running its own GEMVs
+    const float* pre_key = nullptr;
+    const float* pre_value = nullptr;
 };
 
 /// Everything the block produces, in the order `ple_layer_xcheck`'s oracle writes it.  Any pointer may be
@@ -107,6 +113,9 @@ uint64_t ple_block_scratch_bytes();
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
                PleOut& out, void* scratch, void* stream);
 
+void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
+                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream);
+
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
 /// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
@@ -115,5 +124,17 @@ void ple_history_advance(float* hist, const float* normalized, void* stream);
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();
+
+/// STRATA_PLE_COMPACT: `rows` raw IQ4_NL PLE rows (PleTable::gather_raw_iq4nl, PLE_ROW_BYTES each) to 160 floats each,
+/// the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on `stream`.
+void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
+
+/// STRATA_PLE_COMPACT: `rows` raw Q8_0 PLE rows (PleTable::gather_raw_q8_0, PLE_ROW_BYTES_Q8_0 each) to PLE_HEAD_DIM
+/// floats each, bitwise identical to strata::dequantize_q8_0, on `stream`.
+void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
+
+/// STRATA_PLE_COMPACT: `rows` raw BF16 PLE rows (PleTable::gather_raw_bf16, PLE_ROW_BYTES_BF16 each) to PLE_HEAD_DIM
+/// floats each, bitwise identical to bf16_dequant_row (the top half of a float32: a shift, no rounding), on `stream`.
+void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
 
 }  // namespace strata::kernels

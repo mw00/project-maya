@@ -2,24 +2,52 @@
 //
 // The IQ2_XS / IQ3_XXS model files keep their experts in i-quant formats (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
 // IQ3_S gate/up; Q2_0 or IQ4_NL down) whose values cannot be re-expressed in the Q2_0 pack form.  A native expert
-// blob is the three GGUF slices back to back, [gate rows | up rows | down rows], and the arithmetic is ggml-cpu's
-// own (`ggml_get_type_traits_cpu`): the activation is quantized with the weight type's `vec_dot_type` and each row
-// is one `vec_dot`, exactly what llama.cpp's CPU backend computes for the same tensor.
+// blob is the three GGUF slices back to back, [gate rows | up rows | down rows]. Activations use the weight type's
+// ggml `vec_dot_type`; dispatch selects a format-specific kernel or ggml's per-token dot. The arithmetic mode
+// controls whether grouping tokens may change the selected row arithmetic.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <string>
+
+#include "strata/core/geometry.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"
+#endif
 
 namespace strata::kernels::cpu {
 
-/// Bytes of the largest quantized activation any native layer uses.  qwen4exp: 2560 values as
-/// Q8_K (10 x 292 = 2604); glm5-next: 4096 values as Q8_K (16 x 260 = 4164).
-inline constexpr size_t kNativeActBytes = 8192;
-/// Bytes of the largest quantized down activation.  qwen4exp: 640 values as Q8_0/Q8_K (1024);
-/// glm5-next: 2048 values as Q8_K (8 x 260 = 2084).
-inline constexpr size_t kNativeHBytes = 4096;
+/// Bytes of the quantized activation of a row of `n` values: the larger of Q8_K (292 bytes per 256) and a 32-block
+/// format at 36 bytes per 32 (Q8_1 and friends).
+constexpr size_t native_act_bytes_for(int64_t n) {
+    const size_t q8k = (size_t) (n / 256) * 292, q81 = (size_t) (n / 32) * 36;
+    return q8k > q81 ? q8k : q81;
+}
+#if defined(STRATA_HAVE_Q4S)
+/// The builds that run Qwen4 .strata experts on the pool (STRATA_HAVE_Q4S: the q4_lite shape of the CUDA / HIP / SYCL
+/// engines): a Q4S layer's activation is the FWHT-128-rotated input as float32, n * 4 bytes (2048 values: 8192).
+constexpr size_t native_act_bytes_q4s(int64_t n) {
+    const size_t q = native_act_bytes_for(n), f32 = (size_t) n * sizeof(float);
+    return f32 > q ? f32 : q;
+}
+inline constexpr size_t kNativeActBytes =
+    native_act_bytes_q4s(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_q4s(strata::core::kCompiledGeometry.n_embd) : 4096;
+inline constexpr size_t kNativeHBytes =
+    native_act_bytes_q4s(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_q4s(strata::core::kCompiledGeometry.n_ff) : 1024;
+#else
+/// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292); never below the
+/// 4096 of the Flash-Next engine, and it grows with the compiled hidden size (4096 values need 4672).
+inline constexpr size_t kNativeActBytes =
+    native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) > 4096 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) : 4096;
+/// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292); never below 1024,
+/// and it grows with the compiled expert width (1024 values as Q8_K need 1168).
+inline constexpr size_t kNativeHBytes =
+    native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 1024 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 1024;
+#endif
+
+/// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
+enum class NativeArithmetic { Default, WindowInvariant };
 
 /// One layer's native expert geometry.
 struct NativeFmt {
@@ -30,33 +58,61 @@ struct NativeFmt {
     size_t up_off = 0, down_off = 0;    ///< inside the blob
     size_t bytes = 0;                   ///< the whole blob
     size_t act_bytes = 0, h_bytes = 0;  ///< quantized activation sizes (n_embd of gu_act, n_ff of d_act)
+    /// NVFP4 (ggml type 40) only: the blob ends with {s_gate, s_up, s_down, 0} at this offset, the per-expert
+    /// weight_scale_2 the block format has no room for (tools/iq_pack.py). 0 = no tail. Each scale goes on its own
+    /// projection's FP32 output: gate * s_gate, up * s_up, down * s_down. Do not fold s_down into up: the hidden
+    /// drops to ~1e-5 and its q8 block scale becomes an FP16 subnormal (expert error 2-12% instead of 1.1%).
+    size_t tail_off = 0;
+    /// prism.hadamard (hadamard.hpp): the experts of this layer are stored in a rotated basis, and
+    /// native_quant_act / native_quant_h apply y = H_block (signs * x) before quantizing.  had_block 0 = none.
+    int had_block = 0;
+    bool had_gu = false, had_d = false;
+    int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
+    const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
+    const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
 };
+constexpr int kNvfp4Type = 40;
+constexpr size_t kNvfp4Tail = 16;
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
-/// x (n_embd floats) -> the gate/up activation (act_bytes).
+/// x (n_embd floats) -> the gate/up activation (act_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
-/// h (n_ff floats) -> the down activation (h_bytes).
+/// h (n_ff floats) -> the down activation (h_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 
+/// From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel (#152; ggml-cpu's per-token dot
+/// below that).  1: a token's rows are the same alone and in any group.
+int native_gu_mt_min(int gu_type);
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1);
-/// Split-base variants for files whose gate/up/down tensors are NOT adjacent (the unsloth
-/// GLM-5.3-FF shards interleave other tensors between them).  Single-token ggml-cpu dots only -
-/// the multi-token i-quant kernels require the [gate|up|down] blob layout.  swiglu_limit is
-/// GLM's swiglu clamp (gate clamped above, up both sides; +infinity = qwen4exp's plain path) -
-/// the same semantics as the device grouped path, so the two agree.
-void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate_base, const uint8_t* up_base,
-                          const void* const* act, int nt, float* const* ff, int r0, int r1,
-                          float swiglu_limit = std::numeric_limits<float>::infinity());
-void native_down_rows_split(const NativeFmt& f, const uint8_t* down_base, const void* const* hq,
-                            int nt, float* const* out, int r0, int r1);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
+
+/// Same per-token result as the corresponding legacy nt=1 call on this build and CPU.
+/// Kernels that already satisfy this contract retain their grouped execution.
+void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                              float* const* ff, int r0, int r1);
+void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
+                                float* const* out, int r0, int r1);
+#if defined(STRATA_HAVE_Q4S)
+
+/// Q4S (.strata Section 4) per-expert CPU row kernels (0-ULP bit-exact to q4_moe_cpu.cpp::expert_forward).
+/// `hdr` gives per-expert gu_code/dn_code/gu_off/dn_off/sxd_off/flags; `body` points to the raw Section 4 slab body.
+void q4s_gu_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, const uint8_t* body,
+                 const void* const* act_rot, int nt, float* const* ff, int r0, int r1);
+void q4s_down_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, const uint8_t* body,
+                   const void* const* h_rot, int nt, float* const* out, int r0, int r1);
+/// A Q4S layer's activation: the FWHT-128 rotation of x[n] as float32 (q4_moe_cpu.cpp fwht128, bit for bit).
+void q4s_rotate_act(const float* x, float* dst, int64_t n);
+/// The ISA tier the Q4S rows run on this CPU: "AVX-512", "AVX2+FMA+F16C", "NEON" or "scalar" (the same choice for
+/// the whole run; STRATA_FORCE_AVX2 / STRATA_FORCE_ISA cap it as they cap the other rows).
+const char* q4s_cpu_isa_name();
+#endif
 
 }  // namespace strata::kernels::cpu
