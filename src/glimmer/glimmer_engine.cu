@@ -562,7 +562,11 @@ struct GlimmerEngine::Impl {
             strata::nemochonk::NcQuantType nc_qt = strata::nemochonk::NcQuantType::UNKNOWN;
             if (strata::nemochonk::nc_qtype_from_gguf(mat.ggml_type, nc_qt) &&
                 nc_qt != strata::nemochonk::NcQuantType::UNKNOWN) {
-                static const bool use_bf16_pf = (std::getenv("GLIMMER_BF16_PREFILL") != nullptr);
+                static const bool use_bf16_pf = [] {
+                    if (std::getenv("GLIMMER_BF16_PREFILL") != nullptr) return true;
+                    int dev = 0; cudaGetDevice(&dev);
+                    return !strata::nemochonk::nc_device_has_bf16_tc(dev);  // no FP8 TC below sm80
+                }();
                 const bool fp8_deq_ok = (mat.ggml_type == 8 || mat.ggml_type == 11 || mat.ggml_type == 12 ||
                                          mat.ggml_type == 13 || mat.ggml_type == 14 || mat.ggml_type == 17 ||
                                          mat.ggml_type == 18 || mat.ggml_type == 21 || mat.ggml_type == 22);

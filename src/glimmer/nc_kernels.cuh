@@ -89,7 +89,7 @@ inline bool nc_device_has_bf16_tc(int dev_id) {
 }
 
 inline bool nc_use_fp32_prefill(int dev_id) {
-    return !nc_device_has_bf16_tc(dev_id);
+    return nc_device_sm_version(dev_id) < 70;  // Volta+ has fp16 tensor cores: f16 cuBLAS TC path beats fp32 dequant GEMM
 }
 
 inline void nc_check_cublas(cublasStatus_t st, const char* where) {
