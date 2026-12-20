@@ -923,6 +923,25 @@ console.log(JSON.stringify({keys: segs.map((s) => s.key), labels: segs.map((s) =
         self.assertEqual(got["labels"][3], "Drafter (DFlash2)")
         self.assertIn("pool", got["other"])
 
+    def test_glimmer_models_page_images_switch(self):
+        # maya-glimmer's Models page: the Images switch (--mmproj) is offered where the config reads a projector
+        got = self.node("""
+const md = await import(web + "/models.js");
+md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24},
+                     {index: 1, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
+const m = {file: "maya-glimmer.json", family: "glimmer", backend: "cuda", model: "muse-glimmer-1.5-30b", quant: "Q8_0",
+  command: {args: ["--serve", "--model", "/m.gguf", "--draft", "/d.gguf", "--mmproj", "/mm.gguf"]},
+  settings: {context: 524288, draft: "auto", images: true, gpus: [0, 1], kv: "f16", prefill_chunk: "", cpu_threads: ""},
+  choices: {draft: ["auto", "off"], images: true, context_range: {min: 4096, max: 1048576}}};
+const groups = md.fieldsOf(m, m.settings);
+const rows = groups.flatMap((g) => g.rows);
+const img = rows.find((r) => r && r.props && r.props.label === "Images");
+console.log(JSON.stringify({flags: rows.map((r) => r && r.props && r.props.flag).filter(Boolean),
+  hint: img && img.props.hint, on: img && img.props.children && img.props.children.props ? img.props.children.props.on : null}));""", fields=True)
+        self.assertIn("--mmproj", got["flags"])
+        self.assertIn("vision tower", got["hint"] or "")
+        self.assertIs(got["on"], True)
+
     def test_amd_tb_apu_labels_and_names(self):
         # "What fills the GPUs" on AMD/Thunderbolt/APU vs NVIDIA: TB link format, built-in APU, HIP vs CUDA rest label,
         # and AMD card names never stripped to an empty string

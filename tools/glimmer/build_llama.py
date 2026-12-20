@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         conf += ["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={arch}"]
         print(f"CUDA build, sm_{arch} ({nvcc})")
     job_args = ["-j", str(a.jobs)] if a.jobs else []
-    bld = [cmake, "--build", str(build), "--target", "llama"] + job_args
+    bld = [cmake, "--build", str(build), "--target", "llama", "mtmd"] + job_args
     if a.dry_run:
         print("> " + " ".join(subprocess.list2cmdline([x]) for x in conf))
         print("> " + " ".join(subprocess.list2cmdline([x]) for x in bld))

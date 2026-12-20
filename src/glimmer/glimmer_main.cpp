@@ -19,6 +19,7 @@
 #include "llama.h"
 #include "llama-ext.h"     // staging API: DFlash target-layer inputs / nextn selector lattice (third_party/llama.cpp/src)
 #include "ggml-backend.h"
+#include "mtmd.h"          // the vision projector (llama.cpp's mtmd library: the ViT-G/14 mmproj)
 
 #include <algorithm>
 #include <atomic>
@@ -128,7 +129,8 @@ static const char * USAGE =
     "  --cpu-threads N          CPU threads (llama.cpp's default if unset)\n"
     "  --flash-attn on|off|auto flash attention (default auto)\n"
     "  --swa-full on|off        full-size sliding-window KV cache (default off: a 2048-position ring per SWA layer)\n"
-    "  --mmproj F               vision projector (accepted; image input is not enabled in this engine yet)\n"
+    "  --mmproj F               the vision projector GGUF (mmproj-*.gguf): reads pictures through llama.cpp's mtmd\n"
+    "                           tower, on the CPU (the GPUs hold the model)\n"
     "  --draft F                DFlash drafter GGUF (dflash-Muse-Glimmer-1.5-30B-*.gguf): speculative decoding\n"
     "  --draft-n N              draft tokens per block, 1..block_size-1 (default: block_size-1)\n"
     "  --drafting auto|off      use the --draft drafter, or decode plain tokens (default auto)\n"
@@ -295,12 +297,16 @@ struct engine_state {
         std::vector<uint8_t> dft_state;  // parked drafter KV state
         bool parked = false;
         uint64_t used = 0;               // last use (LRU eviction)
+        std::string pic_sig;             // the pictures the cached prefix's image rows were decoded with ("" : none)
+        int pic_start = -1;              // the first of those pictures' first image token (-1: none)
     };
     std::vector<conv_slot> slots;        // conversation caches: the active one in the KV context, the others parked in RAM
     int n_slots = 1;
     int active_slot = -1;
     uint64_t clock = 0;
     draft_state           draft;
+    mtmd_context *        mctx = nullptr;   // the vision projector (--mmproj), nullptr: text only
+    int                   cpu_layers = 0;   // model layers the start left on the CPU (--gpu-layers < all)
     // the Monitor's map of the GPUs (VRAM lines): each GPU's free bytes before the target model loaded (llama.cpp's
     // default layer split weighs the devices by them) and --tensor-split as given (empty: by free memory)
     std::vector<size_t> gpu_free_before;
@@ -725,9 +731,182 @@ static bool decode_batch_all(engine_state * S, const llama_token * toks, int n, 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// pictures (GENI, --mmproj): the vision projector through llama.cpp's mtmd library.  The server resizes each picture
+// to the tower's merged-patch grid and writes the pixels in an MMI1 file with the index of its first image token;
+// the prompt's span is <|image_start|> <|patch|> x n <|image_end|>.  The tower runs on the CPU (the GPUs hold the
+// model); its rows are decoded at the span's positions instead of token ids.
+
+static const int GL_VISION_PATCH = 14, GL_VISION_MERGE = 2, GL_VISION_MAX_TOKENS = 4096;
+
+struct mmi_picture {
+    long long start = 0;                    // index of its first image token in the prompt
+    int       width = 0, height = 0;
+    int       n = 0;                        // its image tokens (the <|patch|> run at start; set once the ids are read)
+    std::vector<unsigned char> rgb;
+};
+
+static bool read_mmi1(const std::string & path, std::vector<mmi_picture> & out, std::string & err) {
+    out.clear();
+    FILE * f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot read the pictures' file: " + path; return false; }
+    char magic[4];
+    int32_t count = 0;
+    bool ok = std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "MMI1", 4) == 0 &&
+              std::fread(&count, 4, 1, f) == 1 && count >= 0 && count <= 64;
+    for (int i = 0; ok && i < count; ++i) {
+        int64_t st = 0;
+        int32_t w = 0, h = 0;
+        ok = std::fread(&st, 8, 1, f) == 1 && std::fread(&w, 4, 1, f) == 1 && std::fread(&h, 4, 1, f) == 1 &&
+             w > 0 && h > 0 && (int64_t) w * (int64_t) h <= (int64_t) 64 * 1024 * 1024;
+        if (ok) {
+            mmi_picture p;
+            p.start = (long long) st;
+            p.width = (int) w;
+            p.height = (int) h;
+            p.rgb.resize((size_t) w * (size_t) h * 3);
+            ok = std::fread(p.rgb.data(), 1, p.rgb.size(), f) == p.rgb.size();
+            if (ok) { out.push_back(std::move(p)); }
+        }
+    }
+    std::fclose(f);
+    if (!ok) { err = "the pictures' file is malformed: " + path; out.clear(); return false; }
+    return true;
+}
+
+// the pictures and where they sit, as the key of a slot's image KV rows (a conversation sends the same picture with
+// every turn: same bytes, same place -> the cached rows stay valid)
+static std::string pictures_signature(const std::vector<mmi_picture> & pics) {
+    if (pics.empty()) { return ""; }
+    std::string sig;
+    for (const mmi_picture & p : pics) {
+        uint64_t h = 1469598103934665603ull;
+        const auto eat = [&h](const void * data, size_t n) {
+            const unsigned char * b = (const unsigned char *) data;
+            for (size_t i = 0; i < n; ++i) { h = (h ^ b[i]) * 1099511628211ull; }
+        };
+        const int32_t wh[2] = { p.width, p.height };
+        eat(wh, sizeof wh);
+        eat(p.rgb.data(), p.rgb.size());
+        sig += fmt("%lld:%d:%d:%llu;", p.start, p.width, p.height, (unsigned long long) h);
+    }
+    return sig;
+}
+
+static llama_token lookup_token(const llama_vocab * vocab, const char * text) {
+    llama_token ids[4];
+    const int n = llama_tokenize(vocab, text, (int) std::strlen(text), ids, 4, false, true);
+    return n == 1 ? ids[0] : -1;
+}
+
+// the tower's rows for one picture (n_tokens x n_embd_inp), and the number of image tokens the prompt gives it: the
+// two must agree (the server's grid and mtmd's preprocessor are the same rule)
+static bool encode_picture(engine_state * S, const mmi_picture & pic, std::vector<float> & out, int & n_tokens,
+                           int & n_embd, std::string & err) {
+    out.clear();
+    n_tokens = 0;
+    n_embd = 0;
+    mtmd_bitmap * bmp = mtmd_bitmap_init((uint32_t) pic.width, (uint32_t) pic.height, pic.rgb.data());
+    if (!bmp) { err = "out of memory preparing a picture"; return false; }
+    mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+    mtmd_input_part part{};
+    part.bitmap = bmp;
+    const mtmd_input_part * parts[1] = { &part };
+    const int rc = mtmd_tokenize_from_parts(S->mctx, chunks, parts, 1, /*add_special*/ false);
+    const mtmd_input_chunk * img = nullptr;
+    if (rc == 0) {
+        for (size_t i = 0; i < mtmd_input_chunks_size(chunks); ++i) {
+            const mtmd_input_chunk * c = mtmd_input_chunks_get(chunks, i);
+            if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_IMAGE) { img = c; break; }
+        }
+    }
+    bool ok = rc == 0 && img != nullptr;
+    if (!ok) { err = "the vision tower could not take the picture"; }
+    if (ok) {
+        const int tok = (int) mtmd_input_chunk_get_n_tokens(img);
+        const int emb = (int) llama_model_n_embd_inp(S->model);
+        if (mtmd_encode_chunk(S->mctx, img) != 0) {
+            ok = false;
+            err = "the vision tower could not encode the picture";
+        } else if (tok <= 0 || tok != pic.n || emb <= 0) {
+            ok = false;
+            err = fmt("the vision tower reads %d image tokens for the picture where the prompt has %d", tok, pic.n);
+        } else {
+            const float * e = mtmd_get_output_embd(S->mctx);
+            if (!e) {
+                ok = false;
+                err = "the vision tower produced no embeddings";
+            } else {
+                out.assign(e, e + (size_t) tok * (size_t) emb);
+                n_tokens = tok;
+                n_embd = emb;
+            }
+        }
+    }
+    mtmd_input_chunks_free(chunks);
+    mtmd_bitmap_free(bmp);
+    return ok;
+}
+
+// the picture's rows into the prompt at its positions: an embedding batch (no token ids) split to the batch size; the
+// target's layer inputs feed the drafter's KV for these positions too, as for any prompt piece
+static bool decode_image_embd(engine_state * S, const float * embd, int n, int n_embd, int pos0, bool want_logits) {
+    const int step = std::max<int>(1, S->ubatch);
+    for (int off = 0; off < n; off += step) {
+        const int k = std::min(step, n - off);
+        const bool last = off + k == n;
+        std::vector<llama_pos> pos((size_t) k);
+        std::vector<int32_t> n_seq((size_t) k, 1);
+        llama_seq_id seq0 = 0;
+        std::vector<llama_seq_id *> seqs((size_t) k);
+        std::vector<int8_t> logits((size_t) k, 0);
+        for (int i = 0; i < k; ++i) {
+            pos[(size_t) i] = (llama_pos) (pos0 + off + i);
+            seqs[(size_t) i] = &seq0;
+        }
+        if (want_logits && last) { logits[(size_t) k - 1] = 1; }
+        llama_batch b{};
+        b.n_tokens = k;
+        b.token    = nullptr;
+        b.embd     = const_cast<float *>(embd) + (size_t) off * (size_t) n_embd;
+        b.pos      = pos.data();
+        b.n_seq_id = n_seq.data();
+        b.seq_id   = seqs.data();
+        b.logits   = logits.data();
+        const int rc = llama_decode(S->ctx, b);
+        if (rc != 0) {
+            say(fmt("maya-glimmer: picture decode failed (%d) at position %d (%d tokens)", rc, pos0 + off, k));
+            return false;
+        }
+        if (S->draft.enabled) {
+            draft_process(S, 0, pos0 + off, k);
+        }
+    }
+    return true;
+}
+
+// the vision projector (--mmproj): llama.cpp's mtmd over the mmproj GGUF.  The tower runs on the CPU (the GPUs hold
+// the model); its weights stay in the file's pages
+static bool load_vision(engine_state * S, const options & o, std::string & err) {
+    if (o.mmproj.empty()) { return true; }
+    mtmd_context_params mp = mtmd_context_params_default();
+    mp.use_gpu       = false;
+    mp.n_threads     = o.threads > 0 ? o.threads : 4;
+    mp.print_timings = false;
+    mp.warmup        = false;
+    S->mctx = mtmd_init_from_file(o.mmproj.c_str(), S->model, mp);
+    if (!S->mctx || !mtmd_support_vision(S->mctx)) {
+        err = "could not load the vision projector: " + o.mmproj;
+        return false;
+    }
+    say("maya-glimmer: vision: " + o.mmproj + " (llama.cpp mtmd, CPU)");
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // one GEN request
 static void handle_gen(engine_state * S, const std::string & line, bool & quit) {
     // GEN <max_new> [key=value ...] <ids comma separated>
+    // GENI <max_new> [key=value ...] <pictures' MMI1 file> <ids comma separated>  (a prompt with pictures)
     std::vector<std::string> toks;
     {
         size_t a = 0;
@@ -743,6 +922,7 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
         emit("ERR GEN line is too short\nDONE 0 0 0.0 0.0 cancel 0 0 0 0 0\n");
         return;
     }
+    const bool geni = toks[0] == "GENI";
     long long max_new = 0;
     if (!to_int(toks[1], max_new) || max_new < 1) {
         emit("ERR GEN max_new is not a number\nDONE 0 0 0.0 0.0 cancel 0 0 0 0 0\n");
@@ -770,6 +950,20 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
         else if (k == "think_end") { if (to_int(v, i64)) { sp.think_end = (int) i64; } }
         else if (k == "think_end_also") { if (to_int(v, i64)) { sp.think_end_also = (int) i64; } }
         // any other key (spec=, logprobs=, ablate=, cvec=, starts=, suffix_draft=, ...) is ignored
+    }
+    std::string pictures_path;
+    if (geni) {
+        if (!S->mctx) {
+            emit("ERR GENI: this engine reads no pictures (it was started without --mmproj); send the prompt as text\n"
+                 "DONE 0 0 0.0 0.0 cancel 0 0 0 0 0\n");
+            return;
+        }
+        if (ti >= toks.size()) {
+            emit("ERR GENI carries no pictures' file\nDONE 0 0 0.0 0.0 cancel 0 0 0 0 0\n");
+            return;
+        }
+        pictures_path = toks[ti];
+        ++ti;
     }
     if (ti >= toks.size()) {
         emit("ERR GEN carries no token ids\nDONE 0 0 0.0 0.0 cancel 0 0 0 0 0\n");
@@ -806,6 +1000,33 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
         return;
     }
 
+    // ----- pictures (GENI): the MMI1 file's pictures, and each one's span in the prompt's ids -----
+    // (the server writes <|image_start|> <|patch|> x n <|image_end|> for each picture, n its merged patches)
+    std::vector<mmi_picture> pics;
+    if (!pictures_path.empty()) {
+        std::string perr;
+        if (!read_mmi1(pictures_path, pics, perr)) {
+            emit("ERR " + perr + "\nDONE 0 " + std::to_string(n_prompt) + " 0.0 0.0 cancel 0 0 0 0 0\n");
+            return;
+        }
+        const llama_token img_tok = lookup_token(S->vocab, "<|patch|>"),
+                          img_beg = lookup_token(S->vocab, "<|image_start|>"),
+                          img_end = lookup_token(S->vocab, "<|image_end|>");
+        bool ok = img_tok >= 0 && img_beg >= 0 && img_end >= 0 && !pics.empty();
+        for (mmi_picture & pic : pics) {
+            if (!ok || pic.start <= 0 || pic.start >= n_prompt || ids[(size_t) pic.start - 1] != img_beg) { ok = false; break; }
+            int n = 0;
+            while (pic.start + n < n_prompt && ids[(size_t) (pic.start + n)] == img_tok) { ++n; }
+            if (n <= 0 || pic.start + n >= n_prompt || ids[(size_t) (pic.start + n)] != img_end) { ok = false; break; }
+            pic.n = n;
+        }
+        if (!ok) {
+            emit("ERR the pictures' file and the prompt do not match\nDONE 0 " + std::to_string(n_prompt) +
+                 " 0.0 0.0 cancel 0 0 0 0 0\n");
+            return;
+        }
+    }
+
     // ----- conversation slots: a prompt that continues a cached conversation (or shares a long prefix with one)
     // uses that slot; the active conversation's KV state is parked in host memory when another runs and restored
     // when it comes back (llama_state_seq_get_data / set_data), so switching sessions does not read them again -----
@@ -836,6 +1057,19 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             }
         }
         reused = 0;
+    }
+    // pictures: a cached prefix whose image rows were decoded from other pixels (or none) cannot be reused across
+    // them - an image span's ids are the same <|patch|> tokens whatever the picture: the reuse stops before the first
+    // picture whose bytes or place differ
+    const std::string pics_sig = pictures_signature(pics);
+    {
+        engine_state::conv_slot & c = S->slots[(size_t) slot];
+        if (c.pic_sig != pics_sig) {
+            int cap = n_prompt;
+            if (c.pic_start >= 0) { cap = std::min(cap, c.pic_start); }
+            if (!pics.empty()) { cap = std::min(cap, (int) pics[0].start); }
+            reused = std::max(0, std::min(reused, cap));
+        }
     }
     const int prev = S->active_slot;
     if (slot != prev) {
@@ -900,18 +1134,45 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
     int done = 0;
 
     // ----- prompt -----
+    // with pictures (GENI) each picture's span is decoded from the vision tower's rows (decode_image_embd) between
+    // the text pieces; a prompt without a picture is the plain token loop of before
+    int pic_i = 0;
     while (reused + done < n_prompt) {
         const int off = reused + done;
-        const int n = std::min<int>(S->chunk, n_prompt - off);
-        if (!decode_chunk(S, ids, off, n, true, 0)) {
-            emit("ERR prompt decode failed\nDONE 0 " + std::to_string(n_prompt) + " 0.0 0.0 cancel 0 0 0 0 0\n");
-            return;
+        while (pic_i < (int) pics.size() && pics[(size_t) pic_i].start < (long long) off) { ++pic_i; }
+        if (pic_i < (int) pics.size() && pics[(size_t) pic_i].start == (long long) off) {
+            const mmi_picture & pic = pics[(size_t) pic_i];
+            std::vector<float> embd;
+            int n_tok = 0, n_embd = 0;
+            std::string perr;
+            const double te0 = now_ms();
+            if (!encode_picture(S, pic, embd, n_tok, n_embd, perr)) {
+                say("maya-glimmer: " + perr);
+                emit("ERR " + perr + "\nDONE 0 " + std::to_string(n_prompt) + " 0.0 0.0 cancel 0 0 0 0 0\n");
+                return;
+            }
+            say(fmt("glimmer serve: picture %dx%d encoded in %.0f ms (%d image tokens)", pic.width, pic.height,
+                    now_ms() - te0, n_tok));
+            if (!decode_image_embd(S, embd.data(), n_tok, n_embd, off, off + n_tok == n_prompt)) {
+                emit("ERR picture decode failed\nDONE 0 " + std::to_string(n_prompt) + " 0.0 0.0 cancel 0 0 0 0 0\n");
+                return;
+            }
+            done += n_tok;
+            ++pic_i;
+            seqv.assign(ids.begin(), ids.begin() + off + n_tok);
+        } else {
+            const int lim = pic_i < (int) pics.size() ? (int) pics[(size_t) pic_i].start : n_prompt;
+            const int n = std::min<int>(S->chunk, lim - off);
+            if (!decode_chunk(S, ids, off, n, true, 0)) {
+                emit("ERR prompt decode failed\nDONE 0 " + std::to_string(n_prompt) + " 0.0 0.0 cancel 0 0 0 0 0\n");
+                return;
+            }
+            if (S->draft.enabled) {
+                draft_process(S, 0, off, n);          // (the drafter's KV cache gets these tokens' target features)
+            }
+            done += n;
+            seqv.assign(ids.begin(), ids.begin() + off + n);
         }
-        if (S->draft.enabled) {
-            draft_process(S, 0, off, n);          // (the drafter's KV cache gets these tokens' target features)
-        }
-        done += n;
-        seqv.assign(ids.begin(), ids.begin() + off + n);
         const double ms = now_ms() - t0;
         emit(fmt("PP %lld %lld %s %s %lld\n", (long long) (reused + done), (long long) n_prompt, fmt("%.1f", ms).c_str(),
                  fmt("%.1f", ms > 0.0 ? (double) done * 1000.0 / ms : 0.0).c_str(), (long long) reused));
@@ -920,6 +1181,9 @@ static void handle_gen(engine_state * S, const std::string & line, bool & quit) 
             return;
         }
     }
+    // the slot's pictures: what its cached prefix's image rows were decoded from (the next turn's reuse check)
+    S->slots[(size_t) slot].pic_sig = pics_sig;
+    S->slots[(size_t) slot].pic_start = pics.empty() ? -1 : (int) pics[0].start;
     const double prompt_ms = now_ms() - t0;
     const double t_dec = now_ms();
 
@@ -1186,10 +1450,11 @@ static void add_context_memory(engine_state * S, llama_context * ctx, bool is_dr
 
 // the layers llama.cpp puts on each device: cumulative splits of --tensor-split, or of the devices' free memory when
 // none was given; the model's layers and its output layer (n_layer + 1) share the GPUs by those splits
-static void assign_layers(engine_state * S, const options & o, std::vector<gpu_vram> & g) {
+static void assign_layers(engine_state * S, const options & o, std::vector<gpu_vram> & g, int & cpu_layers) {
+    const int n_layer_all    = (int) llama_model_n_layer(S->model);
+    cpu_layers = n_layer_all;
     const int n_dev = (int) g.size();
     if (n_dev <= 0) { return; }
-    const int n_layer_all    = (int) llama_model_n_layer(S->model);
     const int n_gl           = (int) o.ngl;
     const int i_gpu_start    = std::max(n_layer_all + 1 - n_gl, 0);
     const int act_gpu_layers = std::min(n_gl, n_layer_all + 1);
@@ -1212,13 +1477,15 @@ static void assign_layers(engine_state * S, const options & o, std::vector<gpu_v
             gpu_vram & r = g[(size_t) d];
             if (r.layer_a < 0) { r.layer_a = il; }
             r.layer_b = il + 1;
+            --cpu_layers;
         }
     }
 }
 
 // the VRAM lines before READY: what each part of the model holds on each card, measured now (the Monitor's "What fills
-// the GPU" card, the GLM engine's VramReport format: serve/gpu_map.py)
-static void emit_vram_lines(engine_state * S, const options & o) {
+// the GPU" card, the GLM engine's VramReport format: serve/gpu_map.py); -> the bytes held on the host instead (the
+// token embedding table, and the weights of any layers the start left on the CPU: RAM, or the model file's pages)
+static size_t emit_vram_lines(engine_state * S, const options & o) {
     const int n_dev = llama_model_n_devices(S->model);
     std::vector<gpu_vram> g((size_t) std::max(n_dev, 0));
     for (int i = 0; i < n_dev; ++i) {
@@ -1235,21 +1502,29 @@ static void emit_vram_lines(engine_state * S, const options & o) {
     size_t host = 0;
     add_context_memory(S, S->ctx, false, g, host);
     add_context_memory(S, S->draft.ctx, true, g, host);
-    assign_layers(S, o, g);
-    std::string out;
-    for (const gpu_vram & r : g) {
-        out += fmt("VRAM dev=%d pci=%s%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=0 act=%llu drafter=%llu "
-                   "window=0 pool=0 tail=0 borrow=0 vision=0 slots=0 ctx=%lld layers=%d-%d\n",
-                   r.dev, r.pci.empty() ? "-" : r.pci.c_str(), r.integrated ? " integrated=1" : "",
-                   (unsigned long long) r.total, (unsigned long long) r.free, (unsigned long long) r.weights,
-                   (unsigned long long) r.kv, (unsigned long long) r.act, (unsigned long long) r.drafter,
-                   (long long) llama_n_ctx(S->ctx), r.layer_a, r.layer_b);
+    assign_layers(S, o, g, S->cpu_layers);
+    size_t on_gpus = 0;
+    for (const gpu_vram & r : g) { on_gpus += r.weights + r.kv + r.act + r.drafter; }
+    if (on_gpus > 0) {                          // (a CPU-only start: no VRAM lines - the Monitor draws NVML's cards)
+        std::string out;
+        for (const gpu_vram & r : g) {
+            out += fmt("VRAM dev=%d pci=%s%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=0 act=%llu drafter=%llu "
+                       "window=0 pool=0 tail=0 borrow=0 vision=0 slots=0 ctx=%lld layers=%d-%d\n",
+                       r.dev, r.pci.empty() ? "-" : r.pci.c_str(), r.integrated ? " integrated=1" : "",
+                       (unsigned long long) r.total, (unsigned long long) r.free, (unsigned long long) r.weights,
+                       (unsigned long long) r.kv, (unsigned long long) r.act, (unsigned long long) r.drafter,
+                       (long long) llama_n_ctx(S->ctx), r.layer_a, r.layer_b);
+        }
+        emit(out);
     }
-    emit(out);
     if (host > 0) {
-        say(fmt("maya-glimmer: %.2f GiB of weights on the host (RAM): the token embedding table and the CPU-side "
-                "buffers, one row looked up per token", (double) host / (double) (1ull << 30)));
+        say(fmt("maya-glimmer: %.2f GiB of weights on the host (RAM / the model file's pages)%s",
+                (double) host / (double) (1ull << 30),
+                S->cpu_layers > 0
+                    ? fmt(": the token embedding table and the %d layer(s) left on the CPU", S->cpu_layers).c_str()
+                    : ": the token embedding table and the CPU-side buffers, one row looked up per token"));
     }
+    return host;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1325,6 +1600,9 @@ static bool load_model(engine_state * S, const options & o, std::string & err) {
     if (!load_draft(S, o, mp, err)) {
         return false;
     }
+    if (!load_vision(S, o, err)) {
+        return false;
+    }
     return true;
 }
 
@@ -1383,13 +1661,28 @@ int main(int argc, char ** argv) {
 
     // ----- the protocol: INFO, READY, then the request loop -----
     const int n_ctx = (int) llama_n_ctx(S.ctx);
-    emit(fmt("INFO engine=%s engine_kind=glimmer arch=muse-glimmer context=%d kv=%s cpu_threads=%d backend=cuda "
-             "vocab=%d eos=%d%s\n", GLIMMER_VERSION, n_ctx, o.kv.c_str(), o.threads, (int) S.n_vocab,
-             (int) llama_vocab_eos(S.vocab), S.draft.enabled && S.draft.is_dflash2 ? " dflash=1" : ""));
-    if (!o.mmproj.empty()) {
-        say("maya-glimmer: " + o.mmproj + ": image input is not enabled in this engine yet (text only)");
+    const size_t host_bytes = emit_vram_lines(&S, o);
+    std::string info = fmt("INFO engine=%s engine_kind=glimmer arch=muse-glimmer context=%d kv=%s cpu_threads=%d "
+                           "backend=cuda vocab=%d eos=%d", GLIMMER_VERSION, n_ctx, o.kv.c_str(), o.threads,
+                           (int) S.n_vocab, (int) llama_vocab_eos(S.vocab));
+    if (S.draft.enabled && S.draft.is_dflash2) { info += " dflash=1"; }
+    if (host_bytes > 0) {                        // (weights held on the host: the token table, any CPU layers)
+        info += fmt(" host_mib=%d", (int) ((host_bytes + (1u << 19)) >> 20));
     }
-    emit_vram_lines(&S, o);
+    if (S.cpu_layers > 0) { info += fmt(" cpu_layers=%d", S.cpu_layers); }
+    if (S.mctx) {
+        const int itok = lookup_token(S.vocab, "<|patch|>"), ista = lookup_token(S.vocab, "<|image_start|>"),
+                  iend = lookup_token(S.vocab, "<|image_end|>");
+        if (itok >= 0 && ista >= 0 && iend >= 0) {
+            const int max_px = GL_VISION_MAX_TOKENS * GL_VISION_PATCH * GL_VISION_PATCH * GL_VISION_MERGE * GL_VISION_MERGE;
+            info += fmt(" vision=glimmer vision_patch=%d vision_merge=%d vision_max_pixels=%d image_token=%d "
+                        "image_start=%d image_end=%d", GL_VISION_PATCH, GL_VISION_MERGE, max_px, itok, ista, iend);
+        } else {
+            say("maya-glimmer: the picture tokens (<|patch|>, <|image_start|>, <|image_end|>) are not in this model's "
+                "vocabulary: pictures are off");
+        }
+    }
+    emit(info + "\n");
     say(fmt("maya-glimmer: session is up (serve, context %d)", n_ctx));
     emit(fmt("READY %d stop\n", n_ctx));
 
@@ -1402,17 +1695,16 @@ int main(int argc, char ** argv) {
         if (line.empty()) { continue; }
         if (line == "QUIT") { quit = true; break; }
         if (line == "STOP" || line == "PAUSE") { continue; }  // idle: nothing to stop
-        if (line.rfind("GENI ", 0) == 0) {
-            emit("ERR image prompts (GENI) are not enabled in this engine yet\nDONE 0 0 0.0 0.0 cancel 0 0 0 0 0\n");
-            continue;
-        }
-        if (line.rfind("GEN ", 0) == 0) {
+        if (line.rfind("GENI ", 0) == 0 || line.rfind("GEN ", 0) == 0) {
             handle_gen(&S, line, quit);
             continue;
         }
         // unknown control line: ignore (the server tolerates it)
     }
 
+    if (S.mctx) {
+        mtmd_free(S.mctx);
+    }
     if (S.draft.ctx) {
         llama_batch_free(S.draft.noise);
         llama_batch_free(S.draft.inject);

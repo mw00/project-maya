@@ -77,15 +77,44 @@ NEMOCHONK_KV = ("auto", "f16", "q8")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
-# Muse Glimmer 1.5 30B (maya-glimmer): its GGUF read in place with --model; text only (no vision encoder in the engine
-# yet), one answer at a time; DFlash2 speculative decoding when the config has a --draft drafter (--drafting auto/off)
+# Muse Glimmer 1.5 30B (maya-glimmer): its GGUF read in place with --model; pictures through llama.cpp's mtmd tower
+# (--mmproj, the pack's mmproj-*.gguf), one answer at a time; DFlash2 speculative decoding when the config has a
+# --draft drafter (--drafting auto/off)
 GLIMMER_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 GLIMMER_KV = ("f16", "q8")
 GLIMMER_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "prefill_chunk", "cpu_threads")
-GLIMMER_OFF = {"parallel": 1, "images": False}
-GLIMMER_NOT_YET = {"parallel": "Answers at once: Muse Glimmer answers one request at a time for now",
-                   "images": "Images: Muse Glimmer reads text only in this engine for now (its vision encoder is not "
-                             "enabled yet)"}
+GLIMMER_OFF = {"parallel": 1}
+GLIMMER_NOT_YET = {"parallel": "Answers at once: Muse Glimmer answers one request at a time for now"}
+
+
+def glimmer_pictures(cfg: dict) -> bool:
+    """Whether a Muse Glimmer config reads pictures: its vision projector (--mmproj)."""
+    return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj"))
+
+
+def glimmer_mmproj_file(cfg: dict) -> str | None:
+    """The mmproj a Muse Glimmer config can read pictures with: its --mmproj, a stashed mmproj_off, or the
+    mmproj-*.gguf beside its model file (the pack's vision projector)."""
+    args = [str(a) for a in cfg.get("args") or []]
+    cur = flag(args, "--mmproj")
+    if cur:
+        return str(cur)
+    stash = cfg.get("mmproj_off")
+    if isinstance(stash, str) and stash:
+        return stash
+    model = flag(args, "--model") or flag(args, "--gguf") or flag(args, "-m")
+    if not model:
+        return None
+    try:
+        found = sorted(Path(str(model)).parent.glob("mmproj-*.gguf"))
+    except OSError:
+        return None
+    return str(found[0]) if found else None
+
+
+def glimmer_has_mmproj(cfg: dict) -> bool:
+    """Whether a Muse Glimmer config has a vision projector available (for the Images switch)."""
+    return glimmer_mmproj_file(cfg) is not None
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
 # files the setup's quant list (tools/maya_quants.py) does not name, by their config's installer key
@@ -765,7 +794,7 @@ def _choices(cfg: dict) -> dict:
                 "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else [])}
     if family(cfg) == "glimmer":                     # (DFlash2 drafter: when the config's args carry --draft)
         return {"draft": ["auto", "off"] if flag(cfg.get("args") or [], "--draft") else ["off"],
-                "images": False, "kv": list(GLIMMER_KV)}
+                "images": glimmer_has_mmproj(cfg), "kv": list(GLIMMER_KV)}
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off)
@@ -855,7 +884,7 @@ def settings_of(cfg: dict) -> dict:
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
         dr = "off" if not flag(args, "--draft") or \
             str(flag(args, "--drafting", "auto")).lower() in ("off", "none", "0", "false") else "auto"
-        out.update(images=False, parallel=1, kv=kv, draft=dr,
+        out.update(images=glimmer_pictures(cfg), parallel=1, kv=kv, draft=dr,
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -1167,6 +1196,17 @@ def apply(cfg: dict, settings: dict) -> dict:
             n = len(set(gpus))
             args = set_flag(args, "--tensor-split", ",".join(f"{1.0 / n:g}" for _ in range(n))) if n > 1 else \
                 drop_flag(args, "--tensor-split")
+        if "images" in settings:                    # (--mmproj: the pack's vision projector; off stashes it as mmproj_off)
+            cur_mm = flag(args, "--mmproj")
+            if s.get("images") and not cur_mm:
+                saved_mm = out.pop("mmproj_off", None) or glimmer_mmproj_file(cfg)
+                if not saved_mm:
+                    raise ValueError("Images: this config has no vision projector (no --mmproj, and no mmproj-*.gguf "
+                                     "beside its model file)")
+                args = set_flag(args, "--mmproj", str(saved_mm))
+            elif not s.get("images") and cur_mm:
+                out["mmproj_off"] = cur_mm
+                args = drop_flag(args, "--mmproj")
         kv = str(s.get("kv") or "f16").lower()
         if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
             raise ValueError("KV cache: F16 or Q8 (int8)")

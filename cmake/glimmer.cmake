@@ -51,15 +51,25 @@ if(MAYA_GLIMMER)
       set_target_properties(maya-glimmer PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
       target_include_directories(maya-glimmer PRIVATE "${_gl_root}/third_party/llama.cpp/include"
                                                        "${_gl_root}/third_party/llama.cpp/ggml/include"
-                                                       "${_gl_root}/third_party/llama.cpp/src")  # llama-ext.h: DFlash staging API
+                                                       "${_gl_root}/third_party/llama.cpp/src"  # llama-ext.h: DFlash staging API
+                                                       "${_gl_root}/third_party/llama.cpp/tools/mtmd")  # mtmd.h: vision projector
       find_library(GL_GGML_LIB ggml HINTS "${_gl_llama}/ggml/src" "${_gl_llama}/bin" "${_gl_llama}/lib" NO_DEFAULT_PATH)
       find_library(GL_GGML_BASE_LIB ggml-base HINTS "${_gl_llama}/ggml/src" "${_gl_llama}/bin" "${_gl_llama}/lib"
                    NO_DEFAULT_PATH)
-      target_link_libraries(maya-glimmer PRIVATE "${GL_LLAMA_LIB}" "${GL_GGML_LIB}" "${GL_GGML_BASE_LIB}")
+      find_library(GL_MTMD_LIB mtmd HINTS "${_gl_llama}/tools/mtmd" "${_gl_llama}/bin" "${_gl_llama}/lib"
+                   NO_DEFAULT_PATH)  # the vision projector (llama.cpp's mtmd: --mmproj)
+      if(NOT GL_MTMD_LIB)
+        message(FATAL_ERROR "maya-glimmer: the mtmd library was not found under ${_gl_llama} (llama.cpp's vision
+"
+                            "projector: the --mmproj pictures go through it). Build it with the engine:
+"
+                            "  py tools/glimmer/build_llama.py   (builds llama + mtmd)")
+      endif()
+      target_link_libraries(maya-glimmer PRIVATE "${GL_LLAMA_LIB}" "${GL_GGML_LIB}" "${GL_GGML_BASE_LIB}" "${GL_MTMD_LIB}")
       if(WIN32)
         target_link_libraries(maya-glimmer PRIVATE ws2_32)
-        # the llama.cpp DLLs sit beside the exe (llama.dll, ggml*.dll)
-        foreach(_d llama.dll ggml.dll ggml-base.dll ggml-cpu.dll ggml-cuda.dll)
+        # the llama.cpp DLLs sit beside the exe (llama.dll, ggml*.dll, mtmd.dll)
+        foreach(_d llama.dll ggml.dll ggml-base.dll ggml-cpu.dll ggml-cuda.dll mtmd.dll)
           if(EXISTS "${_gl_llama}/bin/${_d}")
             add_custom_command(TARGET maya-glimmer POST_BUILD
               COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_gl_llama}/bin/${_d}" "$<TARGET_FILE_DIR:maya-glimmer>")

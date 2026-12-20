@@ -609,6 +609,13 @@ function GpuMap({m}) {
   const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;
   const now = vis ? `The vision encoder has ${gb(vis.parts.vision || vis.lendable)} GB of ${one ? "the" : `${gpuLabel(vis)}'s`} expert pool while it encodes.`
             : lentNow ? `Reading a prompt: the expert pool${one ? " lends" : "s lend"} it up to ${gb(lentNow)} GB (hatched).` : "";
+  // weights held on the host: the token embedding table (always), and any layers the start left on the CPU
+  // (--gpu-layers / a card too small): those run from RAM, or from the model file's pages when RAM is short
+  const cpuL = +eng.cpu_layers || 0, hostGiB = (+eng.host_mib || 0) / 1024;
+  const gpuL = map.reduce((a, g) => a + (g.layers && g.layers[0] >= 0 ? Math.max(0, g.layers[1] - g.layers[0]) : 0), 0);
+  const hostNote = cpuL > 0
+    ? `${fmt(cpuL)} of ${fmt(cpuL + gpuL)} layers run on the CPU: ${gb(hostGiB)} GB of weights in RAM (read from the model file's pages when RAM is short).`
+    : hostGiB >= 0.2 ? `${gb(hostGiB)} GB of weights stay in system RAM: the token embedding table, one row looked up per token.` : "";
   // advice: memory the expert pool could have at the next start
   const complete = eng.expert_slots && eng.experts && eng.expert_slots >= eng.experts;
   const more = (g, b) => (g.slots && g.parts.pool ? Math.max(0, Math.floor(b / (g.parts.pool / g.slots))) : 0);
@@ -663,6 +670,7 @@ function GpuMap({m}) {
       })}
     </div>
     ${now ? html`<p class="card__note">${now}</p>` : null}
+    ${hostNote ? html`<p class="card__note">${hostNote}</p>` : null}
     ${advice ? html`<p class="card__note card__note--tip">${advice}</p>` : null}
     ${tip ? html`<div class="gputip" role="tooltip" style=${`left:${tip.x}px;top:${tip.y}px`}>${tip.text}</div>` : null}
   </section>`;
@@ -716,7 +724,7 @@ function Hardware({m, gpuEach}) {
               : [tbLabel, hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")].filter(Boolean).join(" · ")],
     cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : ""],
     cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor"],
-    ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", [ramUnifiedSub, eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""].filter(Boolean).join(" · ")],
+    ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", [ramUnifiedSub, eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : "", +eng.host_mib > 0 ? `${fmt(+eng.host_mib / 1024, 1)} GB of model weights in RAM` : ""].filter(Boolean).join(" · ")],
     disk: hw.disk_read_mb == null ? [null, "", st.psutil ? "" : "needs psutil (setup installs it)"]
       : [big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
          hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`],

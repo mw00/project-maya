@@ -802,7 +802,10 @@ function glimmerFields(m, d, s, ch, gpus) {
         hint=${canDraft ? "DFlash2 speculative decoding: the drafter proposes 16-token blocks for the model to check; the same answers, much faster. Off decodes token by token."
           : "No DFlash2 drafter in this config's arguments (add --draft <file> to its args): plain decoding."}>
         <${Seg} label="Drafting" value=${d.draft} options=${canDraft ? [{id: "auto", label: "DFlash2"}, {id: "off", label: "Off"}] : [{id: "off", label: "Off"}]} onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Images" hint="Coming soon: Muse Glimmer reads text only in this engine for now (its vision encoder is not enabled yet)."/>`,
+      html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
+        hint=${m.choices.images ? "Reads pictures in chats through llama.cpp's vision tower (the pack's mmproj, on the CPU; holds 0 MiB of VRAM between pictures). Off reads text only."
+          : "This config has no vision projector (no --mmproj, and no mmproj-*.gguf beside its model file)."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
       html`<${Row} label="Answers at once" hint="Coming soon: Muse Glimmer answers one request at a time for now."/>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}

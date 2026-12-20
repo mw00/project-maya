@@ -8,7 +8,10 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
 > **Status: draft PR, not finished.**  Text chat, reasoning, tool calls, streaming, prompt-prefix reuse and **DFlash2
 > speculative decoding** work on CUDA (tested on 2× RTX 3090, Q8_0, 512K context, f16 KV: ~23–24 tok/s decode plain,
 > 58-106 tok/s decode with the drafter; up to four conversation caches are kept for switching between sessions).
-> Vision and simultaneous conversations (more than one request decoded at a time) are not implemented yet;
+> Pictures work through the pack's vision projector (`--mmproj`): llama.cpp's `mtmd` library runs the ViT-G/14 tower in
+> the engine, on the CPU (~20 s a picture at 8 threads; nothing kept on a GPU), and the Monitor's GPU map / Speculation
+> figures come from the engine's VRAM and STAT lines.  Simultaneous conversations (more than one request decoded at a
+> time) are not implemented yet;
 > the server's `thinking_budget` is deliberately not applied (no thinking cap — the effort level in the prompt decides
 > how long it reasons); `maya.py --setup` does not yet offer the model (write the config by hand, below).  Hardware
 > testers welcome — open an issue or comment on the PR.
@@ -27,7 +30,11 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
   It also reports the Monitor's figures: the GPU map ("What fills the GPU") from `VRAM` lines measured at load
   (llama.cpp's `llama_get_memory_breakdown`: each GPU's model weights, KV cache, compute buffers and the DFlash2
   drafter, with the layers each card holds) and `STAT tok_s=.. ms_tok=.. draft_acc=.. draft_off=..` every
-  `--stat-every` (8) tokens for the live decode rate and the Speculation card.
+  `--stat-every` (8) tokens for the live decode rate and the Speculation card.  With `--mmproj <mmproj.gguf>` it reads
+  pictures: the server resizes a picture to the tower's merged-patch grid and expands the template's one `<|patch|>`
+  placeholder into `<|image_start|> <|patch|> × n <|image_end|>`; the engine's mtmd tower encodes the pixels and its
+  rows are decoded at those positions instead of token ids.  A cached conversation's image rows are reused only for
+  the same pixels at the same place (a different picture re-reads from its span).
 - **Build:** `cmake/glimmer.cmake` adds the `maya-glimmer` target, linked to a llama.cpp build
   (`MAYA_GLIMMER_LLAMA_DIR`).  `-DMAYA_GLIMMER_ONLY=ON` builds just this target.
 - **Chat format:** the model's own template (`tools/glimmer/chat_template.jinja`, copied from the GGUF) is the
@@ -82,8 +89,10 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
    ```
 
    `cmake/glimmer.cmake` looks for `build-glimmer-llama/` by default; for a llama.cpp build elsewhere pass
-   `-DMAYA_GLIMMER_LLAMA_DIR=<folder>`.  Then copy `maya-glimmer.exe` and the DLLs beside it (`llama.dll`,
-   `ggml*.dll` — the build copies them from the llama.cpp build) into `build/`, where Maya looks for its engines.
+   `-DMAYA_GLIMMER_LLAMA_DIR=<folder>`.  The llama.cpp build must carry `mtmd` too (the vision projector's library:
+   `tools/glimmer/build_llama.py` builds `llama` and `mtmd`).  Then copy `maya-glimmer.exe` and the DLLs beside it
+   (`llama.dll`, `ggml*.dll`, `mtmd.dll` — the build copies them from the llama.cpp build) into `build/`, where Maya
+   looks for its engines.
 
 3. **Model files.**  A GGUF of Muse Glimmer 1.5 (e.g. `AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF`: Q8_0
    27.6 GiB, Q6_K 21.3 GiB, mmproj F16 3.6 GiB) plus a tokenizer folder extracted from it:
@@ -206,13 +215,18 @@ here).
   `--draft-n N` draft tokens per block (default block_size-1 = 15; 0 disables); `--drafting auto|off`
 - `--slots N` - conversation caches kept for prefix reuse across sessions (default 4, 1..8); parked in host RAM
 - `--stat-every N` - a STAT line (live decode rate, DFlash2 drafts kept) every N generated tokens (default 8; 0: none)
-- `--mmproj F` is accepted but image input is **not enabled** in this engine yet (text only).
+- `--mmproj F` - the vision projector GGUF (the pack's `mmproj-*.gguf`): reads pictures through llama.cpp's mtmd tower,
+  on the CPU (pictures only; video is not enabled).  Without it the engine is text only.
 - `--ablate`, `--layer-split`, `--reserve-gb`, `--parallel > 1`: accepted/ignored (single conversation, no ablation).
 - `--info` prints what the loader sees; `--version`, `--licence`.
 
 ## Known limits / next steps
 
-- **Vision:** ViT-G/14 perception encoder (mmproj) not wired in; `GENI` image prompts answer `ERR`.
+- **Vision:** pictures work through the pack's mmproj (ViT-G/14 via llama.cpp's mtmd): the server resizes to the
+  merged-patch grid (patch 14 × merge 2 = 28 px cells, at most 4096 image tokens a picture) and the tower runs in the
+  engine on the CPU (~20 s for a 299-token picture at 8 threads; nothing kept on a GPU).  Videos are not enabled.
+  The uncensored pack's mmproj spells the projector `muse-glimmer-1.5`; `third_party/llama.cpp/tools/mtmd/clip.cpp`
+  accepts that spelling for the `muse-glimmer` tower (the transformers converter's name, like the `inkling2` alias).
 - **Drafter:** the DFlash2 drafter is the base model's (2.8 B); on the uncensored weights acceptance is 20–50%,
   content dependent.  Only `--draft-n` block length is tunable; a drafter fine-tuned on the uncensored weights
   would likely accept more.
