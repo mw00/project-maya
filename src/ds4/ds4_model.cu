@@ -7772,13 +7772,17 @@ struct Model::Impl {
                               (int) D, c.o16, CUDA_R_16F, (int) D, &zero, c.q, CUDA_R_32F, (int) nc, CUBLAS_COMPUTE_32F,
                               CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
         }
+        // Pre-warm FP16-output GEMM kernels too (HIP DS4_PROMPT_F16 and CUDA DS4_ATTN_F16_OUT).
 #if defined(MAYA_USE_HIP)
-        if (ok && nc >= 128 && nc * R <= qn && prompt_f16(devs[di])) {   // (DS4_PROMPT_F16: its FP16-out kernels too)
+        const bool warm_f16_out = prompt_f16(devs[di]);
+#else
+        const bool warm_f16_out = true;
+#endif
+        if (ok && nc >= 128 && nc * R <= qn && warm_f16_out) {
             ok = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) nc, (int) R, (int) D, &one, c.w16, CUDA_R_16F, (int) D,
                               c.o16, CUDA_R_16F, (int) D, &zero, c.q, CUDA_R_16F, (int) (2 * nc), CUBLAS_COMPUTE_32F,
                               CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
         }
-#endif
         if (ok && nix >= 1 && nix * R <= qn) {   // the indexer's FP16 weights (gemm_f16w's shape)
             ok = cudaMemsetAsync(c.w16, 0, nix * D * 2, s) == cudaSuccess &&
                  cudaMemsetAsync(c.o16, 0, R * D * 2, s) == cudaSuccess &&
@@ -8315,6 +8319,9 @@ struct Model::Impl {
                     float* c32    = reinterpret_cast<float*>(b16 + n512);
                     (void) cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, 512, 512, 512, &one, a16, CUDA_R_16F, 512,
                                         b16, CUDA_R_16F, 512, &zero, c32, CUDA_R_32F, 512,
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    (void) cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, 512, 512, 512, &one, a16, CUDA_R_16F, 512,
+                                        b16, CUDA_R_16F, 512, &zero, reinterpret_cast<uint16_t*>(c32), CUDA_R_16F, 512,
                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                     (void) cudaStreamSynchronize(d.st);
                     cudaFree(wbuf);
