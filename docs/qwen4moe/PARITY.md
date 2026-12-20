@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 799 rows of its setting tables name a setting (ds4 249, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 55); 1 more names none and is not an item (`Models page: Refusal ablation`). 690 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (690).
+- docs/SETTINGS.md: 800 rows of its setting tables name a setting (ds4 250, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 55); 1 more names none and is not an item (`Models page: Refusal ablation`). 691 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (691).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 171, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -697,7 +697,7 @@ A large per-token table read lazily from the SSD / mmap with a row cache and rea
 
 - Flags: `--ple-gguf` (maya), `--ple-inflight` (maya), `--ple-io` (maya), `--ple-row-cache` (maya)
 - INFO / STAT keys: `eg_cache_cap` (ds4), `eg_cache_row_bytes` (ds4), `eg_cache_rows` (ds4), `eg_lookup_hits` (ds4), `eg_lookup_reads` (ds4), `eg_lookup_rows` (ds4), `eg_prefetch_hits` (ds4), `eg_prefetch_io_ms` (ds4), `eg_prefetch_reads` (ds4), `eg_prefetch_rows` (ds4), `eg_prefetch_wait_ms` (ds4), `engram_layers` (ds4), `engram_lookups` (ds4), `engram_ms` (ds4, hy4)
-- docs/SETTINGS.md: 11 rows: `DS4_EG_ZONE_KB`, `DS4_ENGRAM_PREFETCH`, `DS4_ENGRAM_PREFETCH_CHUNKS`, `DS4_ENGRAM_RAM`, `HY4_EG_ASYNC`, `HY4_EG_POPULATE`, `HY4_EG_RANDOM`, `HY4_EG_WILLNEED`, `HY4_ENGRAM_EPS`, `HY4_ENGRAM_SCALES`, `MAYA_DS4_EG_RANDOM`
+- docs/SETTINGS.md: 12 rows: `DS4_EG_ZONE_KB`, `DS4_ENGRAM_INTERLEAVE`, `DS4_ENGRAM_PREFETCH`, `DS4_ENGRAM_PREFETCH_CHUNKS`, `DS4_ENGRAM_RAM`, `HY4_EG_ASYNC`, `HY4_EG_POPULATE`, `HY4_EG_RANDOM`, `HY4_EG_WILLNEED`, `HY4_ENGRAM_EPS`, `HY4_ENGRAM_SCALES`, `MAYA_DS4_EG_RANDOM`
 
 ### prefill-chunk
 
@@ -1831,6 +1831,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | Setting | Engine | Row |
 | --- | --- | --- |
 | `DS4_ENGRAM_RAM` | ds4 | ple-table |
+| `DS4_ENGRAM_INTERLEAVE` | ds4 | ple-table |
 | `DS4_RAM_MARGIN_GB` | ds4 | expert-ram-tier |
 | `DS4_REQUIRE_ALL_RAM` | ds4 | expert-ram-tier |
 

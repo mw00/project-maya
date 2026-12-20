@@ -46,5 +46,33 @@ int main() {
     { std::ofstream f(name, std::ios::binary); f.write((char*) data.data(), data.size()); }
     EgBatch missing; q.mx8 = false; q.off = 2048; q.n = 32; missing.reads.push_back(q);
     ram.submit(missing); ram.wait(missing); check(!missing.ok[0], "missing RAM range silently fell back");
-    ram.stop(); check(unlink(name) == 0, "cleanup"); std::cout << "locked RAM, default reads, FP8/MXFP8, bounds, and failure checks passed\n";
+    ram.stop();
+    // DS4_ENGRAM_INTERLEAVE=1: opt-in path must succeed and restore the caller thread's mempolicy.
+    {
+        check(setenv("DS4_ENGRAM_INTERLEAVE", "1", 1) == 0, "setenv DS4_ENGRAM_INTERLEAVE");
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
+        (void) syscall(SYS_set_mempolicy, 4 /* MPOL_LOCAL */, nullptr, 0UL);
+        int mode_before = -1;
+        unsigned long mask_before[4] = {};
+        const bool had_pol = syscall(SYS_get_mempolicy, &mode_before, mask_before, 256UL, nullptr, 0UL) == 0;
+#endif
+        EgReader il;
+        check(il.pin_range(name, 0, 0, data.size(), err), err.c_str());
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_set_mempolicy)
+        int mode_after = -1;
+        unsigned long mask_after[4] = {};
+        if (had_pol && syscall(SYS_get_mempolicy, &mode_after, mask_after, 256UL, nullptr, 0UL) == 0)
+            check(mode_after == mode_before, "DS4_ENGRAM_INTERLEAVE did not restore caller mempolicy");
+#endif
+        il.require_ram();
+        il.start({name}, 1);
+        EgBatch b;
+        uint8_t out[32] = {};
+        EgRead r; r.file = 0; r.off = 128; r.n = 32; r.dst = out;
+        b.reads.push_back(r); il.submit(b); il.wait(b);
+        check(b.ok[0] && !std::memcmp(out, data.data() + 128, 32), "interleaved RAM read differs");
+        il.stop();
+        unsetenv("DS4_ENGRAM_INTERLEAVE");
+    }
+    check(unlink(name) == 0, "cleanup"); std::cout << "locked RAM, default reads, FP8/MXFP8, bounds, interleave, and failure checks passed\n";
 }
