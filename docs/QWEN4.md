@@ -237,9 +237,11 @@ keeps 256 through 300. Other quantized formats keep the most recent N tokens inc
 MTP can rewrite individual speculative rows. With a KVarN trunk, its own cache uses Q4_0 on both sides
 for 2–4 key bits and Q8 for 5–8 key bits, with the same N and no open group.
 
-CUDA can unpack selected pools into FP16 scratch for FlashAttention prefill, processing long contexts
-in windows. This route requires fast prompt kernels, a batch capacity of at least 64 and suitable scratch.
-HIP, unsupported batches and non-KVarN formats with a precision tail use direct packed attention.
+CUDA can use FlashAttention-2 (FA2) for packed prefill with KVarN or standard quantized formats
+(`q8`, `q4_0`, `k8v4`), including their FP16 tails. With fast prompt kernels and a batch capacity
+of at least 64, it can unpack selected four-token pools into up to 32 MiB of FP16 scratch, processing
+long contexts in windows. HIP and CUDA batches that lack the required kernels or scratch use direct
+packed attention.
 
 ### Streaming KV on CUDA
 
@@ -261,8 +263,11 @@ count limits this cache only. Budget separately for the FP16 ring, indexer, recu
 
 `--serve --parallel N` allocates N sequence slots (default 1). For N > 1, `--drafting auto` leaves drafting
 off. Choose `mtp`, `lookup`, `mtp+lookup` or `on` (both) explicitly. Plain decode steps can batch across
-slots. Each drafting slot completes proposal, verification and rollback before the next slot uses the shared
-workspace. To split layers across two GPUs, add `--gpus 0,1 --layer-split auto`. Each device holds the cache
+slots. With multiple GPUs and a verification window per slot, the engine can verify drafts from several
+slots together. Each slot proposes tokens and handles acceptance and rollback independently. With a shared
+window, slots take turns completing the whole drafting step.
+
+To split layers across two GPUs, add `--gpus 0,1 --layer-split auto`. Each device holds the cache
 for its layers across all slots. See the [stdio protocol](qwen4moe/PROTOCOL.md) for request IDs and counters.
 
 **DFlash2** runs as a greedy, single-slot `--ids` or `--tokens` experiment on CUDA or HIP.
