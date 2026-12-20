@@ -7,9 +7,10 @@ engine for it, **maya-glimmer**, and the server-side support its chat format nee
 
 > **Status: draft PR, not finished.**  Text chat, reasoning, tool calls, streaming, prompt-prefix reuse and **DFlash2
 > speculative decoding** work on CUDA (tested on 2× RTX 3090, Q8_0, 512K context, f16 KV: ~23–24 tok/s decode plain,
-> 58–106 tok/s decode with the drafter).  Vision, more than one conversation at a time and `thinking_budget` are not
-> implemented yet; `maya.py --setup` does not yet offer the model (write the config by hand, below).  Hardware testers
-> welcome — open an issue or comment on the PR.
+> 58–106 tok/s decode with the drafter).  Vision and more than one conversation at a time are not implemented yet;
+> the server's `thinking_budget` is deliberately not applied (no thinking cap — the effort level in the prompt decides
+> how long it reasons); `maya.py --setup` does not yet offer the model (write the config by hand, below).  Hardware
+> testers welcome — open an issue or comment on the PR.
 
 ## What it is
 
@@ -153,6 +154,14 @@ quiet-machine gate), context 16K, f16 KV:
   16K KV f16 no drafting | 38df06f1+changes | v1.2.33 | decode 30.1 (22.5-30.2) | prompt 2K 724 / 8K 546 | 2026-12-20`
   (Ryzen 7 5800X3D, 128 GB RAM)
 
+The same standard `--bench` **with drafting** — Q6_K + the Q4_0 DFlash2 drafter, one RTX 3090, 16K ctx, f16 KV:
+
+- decode: **98.2 tok/s** median (48.9–140.8) over three 256-token answers; 23% of drafts accepted
+- prompt reading: **1,144 tok/s** median at 2K (1142–1156); **1,113 tok/s** at 8K (1028–1119)
+- load 25 s; result line: `DESKTOP-GD43ITJ | NVIDIA GeForce RTX 3090 | 610.47 | muse-glimmer-1.5-30b-uncensored Q6_K |
+  16K KV f16 DFlash2 block diffusion (16-position block), 23% of drafts accepted | 016d73b6+changes | v1.2.33 |
+  decode 98.2 (48.9-140.8) | prompt 2K 1144 / 8K 1113 | 2026-12-20`
+
 A quiet-machine `--bench` of the Q8_0 two-card config is still to do; hardware reports (other GPUs, quants, context
 sizes, throughput) are welcome.
 
@@ -197,10 +206,10 @@ here).
 - **Drafter:** the DFlash2 drafter is the base model's (2.8 B); on the uncensored weights acceptance is 20–50%,
   content dependent.  Only `--draft-n` block length is tunable; a drafter fine-tuned on the uncensored weights
   would likely accept more.
-- **Thinking budget:** the config's `thinking_budget` is not applied (the parser reads the model's own `to=self` /
-  `<|eom|>` bounds; `/health` reports no budget support).  With a very small `max_tokens` (a couple of hundred) at
-  `high`/`max` effort the answer can be cut inside the reasoning (empty content, `finish_reason: "length"`): use
-  `reasoning_effort: low` / `medium`, or a larger cap.
+- **Thinking budget:** none is applied — Muse Glimmer runs with **no thinking cap** (by preference; the parser reads
+  the model's own `to=self` / `<|eom|>` bounds and `/health` reports no budget support).  With a very small
+  `max_tokens` (a couple of hundred) at `high`/`max` effort the answer can be cut inside the reasoning (empty content,
+  `finish_reason: "length"`): use `reasoning_effort: low` / `medium`, or a larger cap.
 - **Setup/download:** `maya.py --setup` does not offer Muse Glimmer yet; the config above is written by hand.  A
   `tools/glimmer/download.json` and setup wiring are the next step for the PR.
 - **Reasoning strength:** the template's `high` (256) is verbose; `low` (8) or `medium` (32) can be tried per request.
