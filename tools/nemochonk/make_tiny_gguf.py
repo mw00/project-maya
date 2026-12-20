@@ -92,7 +92,8 @@ def mxfp4_gguf_bytes(tensors, raw_name, scale_name) -> tuple[np.ndarray, tuple]:
 def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E*E*EME",
                     write_checkpoint: pathlib.Path | None = None,
                     mtp: bool = False,
-                    mtp_sidecar: pathlib.Path | None = None) -> dict:
+                    mtp_sidecar: pathlib.Path | None = None,
+                    mtp_shortcut: bool = True) -> dict:
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
     params = S.make_params(
         pattern=pattern, sharing=sharing,
@@ -101,7 +102,7 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
         index_topk=3, index_heads=2, index_dim=4,
         moe_experts=8, moe_topk=3, moe_intermediate=64, moe_latent=32, moe_shared=1,
         routed_scale=3.16, router_bias_space="score", num_residuals=3, max_forget=0.1,
-        mtp=mtp,
+        mtp=mtp, mtp_shortcut=mtp_shortcut,
     )
     if write_checkpoint is not None:
         S.write_checkpoint(write_checkpoint, params, seed=seed)
@@ -208,7 +209,8 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
         af32(p + "indexer.attn_k.weight", f32_of(tensors, mp + "attention.indexer.wk.weight"))
         af32(p + "indexer.proj.weight", f32_of(tensors, mp + "attention.indexer.weights_proj.weight"))
         af32(p + "ffn_norm.weight", f32_of(tensors, mp + "ffn_norm.weight"))
-        af32(p + "ffn_pre_exp_norm.weight", f32_of(tensors, mp + "shortcut_moe_pre_norm.weight"))
+        if mtp_shortcut:   # (without mtp.shortcut_moe the block has no shortcut norm: NemoChonk Flash)
+            af32(p + "ffn_pre_exp_norm.weight", f32_of(tensors, mp + "shortcut_moe_pre_norm.weight"))
         af32(p + "ffn_gate_inp.weight", f32_of(tensors, mp + "gate.weight"))
         af32(p + "exp_probs_b.bias", f32_of(tensors, mp + "router_biases"))
         af32(p + "ffn_latent_down.weight", f32_of(tensors, mp + "routed_expert_down_proj.weight"))
