@@ -174,7 +174,7 @@ class ChooseFiles(unittest.TestCase):
         own = [k for k in maya.DS4_1214_MAYA if maya.ds4_maya_published(k)]
         self.assertIn(k, own) if own else self.assertIn(k, maya.DS4_1214_UD_LISTED)
         rows = ch.call_args[0][2]
-        self.assertEqual(len(rows), len(maya.DS4_1214_UD_LISTED) + len(own))
+        self.assertEqual(len(rows), len(maya.DS4_1214_UD_LISTED) + len(maya.DS4_1214_EXL3) + len(own))
         self.assertTrue(all("DeepSeek V4.1 1214" in r[0] for r in rows))
         for hidden in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL"):
             self.assertFalse(any(hidden in r[0] for r in rows), (hidden, rows))
@@ -272,7 +272,8 @@ class ModelsPage(unittest.TestCase):
         cat = {r["id"]: r for r in model_pull.catalog(tmp, {}, {"backend": "cuda"}, [86], other_sizes={})}
         rows = [r["id"] for r in cat.values() if r.get("section") == model_pull.DS4_1214_SECTION]
         own = [Q.setup_id("deepseek", k) for k in maya.DS4_1214_MAYA if maya.ds4_maya_published(k)]
-        self.assertEqual(rows, own + [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED])   # (two listed, smallest first)
+        self.assertEqual(rows, own + [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED]
+                         + [Q.setup_id("deepseek", k) for k in maya.DS4_1214_EXL3])
         for k in maya.DS4_1214_UD_LISTED:
             ident = Q.setup_id("deepseek", k)
             self.assertEqual((cat[ident]["by"], cat[ident]["group"]), ("unsloth", "other"))
@@ -280,12 +281,21 @@ class ModelsPage(unittest.TestCase):
             cmd = model_pull.setup_command(ident, {})
             self.assertEqual(cmd[cmd.index("--model") + 1], Q.setup_id("deepseek", k))
             self.assertNotIn("--ds4-quant", cmd)
+        for k in maya.DS4_1214_EXL3:
+            ident = Q.setup_id("deepseek", k)
+            self.assertEqual((cat[ident]["by"], cat[ident]["group"]), ("LibertAIDAI", "other"))
+            self.assertTrue(cat[ident]["name"].startswith("DeepSeek V4.1 1214 · EXL3 "))
+            cmd = model_pull.setup_command(ident, {})
+            self.assertEqual(cmd[cmd.index("--model") + 1], ident)
+            self.assertNotIn("--ds4-quant", cmd)
         for k in maya.DS4_1214_RETIRED:
             ident = Q.setup_id("deepseek", k)
             self.assertNotIn(ident, cat)
             cmd = model_pull.setup_command(ident, {})
             self.assertEqual(cmd[cmd.index("--model") + 1], ident)
         self.assertGreater(model_pull._other_sizes().get("deepseek-1214-ud-q4_k_xl", 0), 450)   # (298 + 161 tables)
+        self.assertGreater(model_pull._other_sizes().get("deepseek-1214-exl3-2.9bpw", 0), 410)
+        self.assertGreater(model_pull._other_sizes().get("deepseek-1214-exl3-3.5bpw", 0), 460)
 
 
 if __name__ == "__main__":
@@ -415,7 +425,7 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
             self.assertEqual(got["rows"][0][1], "recommended")
             self.assertIn("dense Q6_K", got["rows"][0][2])
             self.assertTrue(all(r[1] is None for r in got["rows"][1:]))
-            self.assertEqual(len(got["rows"]), 1 + len(maya.DS4_1214_UD_LISTED))
+            self.assertEqual(len(got["rows"]), 1 + len(maya.DS4_1214_UD_LISTED) + len(maya.DS4_1214_EXL3))
 
     def test_maya_s_fit_choice_when_both_published(self):
         # 128 GB PC (24 GB VRAM + 96 GB RAM): Maya-XS fits, Maya-S (~154 GB + KV) does not -> recommends Maya-XS
@@ -425,7 +435,7 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
         self.assertEqual(got_small["rows"][0][1], "recommended")
         self.assertIsNone(got_small["rows"][1][1])
         self.assertEqual(got_small["rows"][1][0].split(" (")[0], "DeepSeek V4.1 1214 · Maya-S")
-        self.assertEqual(len(got_small["rows"]), 2 + len(maya.DS4_1214_UD_LISTED))
+        self.assertEqual(len(got_small["rows"]), 2 + len(maya.DS4_1214_UD_LISTED) + len(maya.DS4_1214_EXL3))
         # 256 GB PC (96 GB VRAM + 192 GB RAM): Maya-S fits with VRAM share -> recommends Maya-S
         k_big, got_big = self.choose(True, s=True, ram=192.0, vram=96.0)
         self.assertEqual(k_big, "1214-maya-s")
@@ -444,7 +454,7 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
         self.assertEqual(got_m["rows"][2][1], "recommended")
         self.assertEqual(got_m["rows"][2][0].split(" (")[0], "DeepSeek V4.1 1214 · Maya-M")
         self.assertIn("172 GB", got_m["rows"][2][2])
-        self.assertEqual(len(got_m["rows"]), 3 + len(maya.DS4_1214_UD_LISTED))
+        self.assertEqual(len(got_m["rows"]), 3 + len(maya.DS4_1214_UD_LISTED) + len(maya.DS4_1214_EXL3))
         # 192 GB PC (32 GB VRAM + 160 GB RAM): Maya-S fits (~154 GB), Maya-M (~177 GB) does not -> recommends Maya-S
         k_s, got_s = self.choose(True, s=True, m=True, ram=160.0, vram=32.0)
         self.assertEqual(k_s, "1214-maya-s")
@@ -460,7 +470,7 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
 
     def test_before_maya_xs_is_published(self):
         k, got = self.choose(False, ram=192.0)
-        self.assertIn(k, maya.DS4_1214_UD_LISTED)
+        self.assertIn(k, maya.DS4_1214_UD_LISTED + maya.DS4_1214_EXL3)
         self.assertTrue(all(r[1] is None for r in got["rows"]))   # (nothing is marked recommended)
         self.assertTrue(any("not published yet" in line for line in got["intro"]))
 

@@ -140,32 +140,45 @@ class Quant35(unittest.TestCase):
                              (e29["files"][n], e29["sha256"][n], e29["sources"][n]))
 
     def test_offered_only_where_exl3_runs(self):
-        """--ds4-quant exl3-3.5, or the menu's row - on NVIDIA compute capability 7.0+ (not a PC whose GPUs are all
-        older) and on AMD, unmarked there (as GLM's EXL3 quants; v1.1.53)."""
+        """EXL3 quants on NVIDIA compute capability 7.0+ (not a PC whose GPUs are all older) and on AMD, unmarked
+        there (1017 offers turboderp's 2.25 bpw; LibertAIDAI's 2.9 / 3.5 bpw are now under 1214, while explicit
+        --ds4-quant exl3-3.5 still works)."""
         self.assertIn("exl3-3.5", maya.DS4_QUANTS)
-        def offered(gpus, backend="cuda", tags=None):
+        self.assertIn("1214-exl3-3.5", maya.DS4_QUANTS)
+        def offered(gpus, backend="cuda", tags=None, ds4_1214=False):
             rows = []
             def pick(title, intro, opts, default, yes, *x):
                 rows.extend(o for o in opts)
                 return default
+            prefix = "DeepSeek V4.1 1214 · EXL3" if ds4_1214 else "DeepSeek V4.1 · EXL3"
             with patch.object(maya.S, "gpus", return_value=gpus), patch.object(maya, "choose", pick), \
                     patch.object(maya.S, "UI", None):
-                maya.choose_ds4_quant(args(backend=backend), {})
-            ex = [r for r in rows if r[0].startswith("DeepSeek V4.1 · EXL3")]   # (the model first: maya_quants)
+                maya.choose_ds4_quant(args(backend=backend, ds4_1214=ds4_1214), {})
+            ex = [r for r in rows if r[0].startswith(prefix)]   # (the model first: maya_quants)
             if tags is not None:
                 tags.extend(r[1] for r in ex)
             return [r[0] for r in ex]
-        # (three EXL3 quants: turboderp's 2.25, LibertAIDAI's 2.9 and 3.5 - v1.1.60)
-        self.assertEqual(len(offered([{"arch": 86}, {"arch": 70}])), 3)
-        self.assertEqual(len(offered([{"arch": 70}, {"arch": 70}])), 3)       # (Volta: since v1.1.20)
+        # 1017: turboderp's 2.25 bpw stays listed (LibertAIDAI's 1017 2.9 / 3.5 moved to DS4_1017_RETIRED)
+        self.assertEqual(len(offered([{"arch": 86}, {"arch": 70}])), 1)
+        self.assertEqual(len(offered([{"arch": 70}, {"arch": 70}])), 1)       # (Volta: since v1.1.20)
         self.assertEqual(offered([{"arch": 61}, {"arch": 61}]), [])            # (Pascal: the GGUFs only)
         nv, amd = [], []
         offered([{"arch": 89}], tags=nv)
-        self.assertEqual(len(offered([], backend="hip", tags=amd)), 3)          # (AMD: since v1.1.30)
-        self.assertEqual(amd, [None] * 3)                                       # (no longer marked: v1.1.53)
-        self.assertEqual(nv, [None] * 3)
-        self.assertRegex(offered([{"arch": 89}])[2], r"^DeepSeek V4\.1 · EXL3 3\.5 bpw \(461 GB\)$")
+        self.assertEqual(len(offered([], backend="hip", tags=amd)), 1)          # (AMD: since v1.1.30)
+        self.assertEqual(amd, [None])                                           # (no longer marked: v1.1.53)
+        self.assertEqual(nv, [None])
+        # 1214: LibertAIDAI's 1214 2.9 and 3.5 bpw offered on V100+ and AMD, not Pascal
+        self.assertEqual(len(offered([{"arch": 86}, {"arch": 70}], ds4_1214=True)), 2)
+        self.assertEqual(len(offered([{"arch": 70}, {"arch": 70}], ds4_1214=True)), 2)
+        self.assertEqual(offered([{"arch": 61}, {"arch": 61}], ds4_1214=True), [])
+        nv1214, amd1214 = [], []
+        offered([{"arch": 89}], tags=nv1214, ds4_1214=True)
+        self.assertEqual(len(offered([], backend="hip", tags=amd1214, ds4_1214=True)), 2)
+        self.assertEqual(amd1214, [None, None])
+        self.assertEqual(nv1214, [None, None])
+        self.assertRegex(offered([{"arch": 89}], ds4_1214=True)[1], r"^DeepSeek V4\.1 1214 · EXL3 3\.5 bpw \(461 GB\)$")
         self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="exl3-3.5"), {}), "exl3-3.5")
+        self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="1214-exl3-3.5"), {}), "1214-exl3-3.5")
 
     def test_exl3_on_amd(self):
         """AMD: the EXL3 quants and the GGUFs go on to the AMD PC check without a warning (as GLM's and MiniMax's
@@ -1519,7 +1532,7 @@ class MayaQuants(unittest.TestCase):
     def test_not_offered_before_they_are_published(self):
         with self.unpublished(), patch.object(maya.S, "UI", None):
             self.assertFalse(maya.ds4_maya_published("maya-s"))
-            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), maya.DS4_DEFAULT_QUANT)
+            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "exl3-2.25")
             with self.assertRaises(SystemExit):
                 maya.ds4_gguf_model("maya-s")
 
@@ -2096,8 +2109,103 @@ class Unlisted1017ThirdParty(unittest.TestCase):
             _, env, _ = maya.server_command(cfg_p, a)
         self.assertEqual(env.get("MAYA_DS4_RETIRED_NOTED"), "1")
         self.assertTrue(any("no longer listed in the setup picker or the Models page" in s for s in said), said)
-        for keep in ("maya-s", "maya-xs", "exl3", "1214-maya-xs", "1214-maya-s", "1214-maya-m"):
+        for keep in ("maya-s", "maya-xs", "exl3-2.25", "1214-maya-xs", "1214-maya-s", "1214-maya-m",
+                     "1214-exl3", "1214-exl3-3.5"):
             self.assertIsNone(maya.Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": keep}}))
+        for retired in ("exl3", "exl3-3.5"):
+            note = maya.Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": retired}})
+            self.assertIsNotNone(note)
+            self.assertIn("1214 EXL3", note)
+
+
+class DS41214EXL3(unittest.TestCase):
+    """LibertAIDAI's DeepSeek-V4.1-Flash-1214 EXL3 2.9bpw and 3.5bpw quants replace 1017's in pickers and Models."""
+
+    def test_manifests_and_engram_pins(self):
+        m1017 = maya.ds4_model("exl3")
+        for quant, repo, min_gb, max_gb in (
+            ("1214-exl3", "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw", 410.0, 420.0),
+            ("1214-exl3-3.5", "LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw", 458.0, 465.0),
+        ):
+            m = maya.ds4_model(quant)
+            self.assertEqual(m["repo"], repo)
+            self.assertEqual(len(m["revision"]), 40)
+            self.assertTrue(m["about"].startswith(maya.DS4_1214))
+            self.assertGreater(m["download_gb"], min_gb)
+            self.assertLess(m["download_gb"], max_gb)
+            for name, size in m["files"].items():
+                self.assertGreater(size, 0, (quant, name))
+                self.assertEqual(len(m["sha256"][name]), 64, (quant, name))
+            for shard in ("model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"):
+                self.assertEqual(m["sources"][shard][0], "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+                self.assertEqual(len(m["sources"][shard][1]), 40)
+                # 1214 Engram shards have the same byte size as 1017's but different hashes
+                self.assertNotEqual(m["sha256"][shard], m1017["sha256"][shard])
+                self.assertNotIn(shard, m["source_folders"])
+
+    def test_resolve_dir_and_config(self):
+        for name, want in (
+            ("deepseek-1214-exl3-2.9bpw", "1214-exl3"),
+            ("deepseek-1214-exl3", "1214-exl3"),
+            ("DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw", "1214-exl3"),
+            ("deepseek-1214-exl3-3.5bpw", "1214-exl3-3.5"),
+            ("deepseek-1214-exl3-3.5", "1214-exl3-3.5"),
+            ("DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw", "1214-exl3-3.5"),
+        ):
+            self.assertEqual(maya.Q.resolve(name), ("deepseek", want), name)
+            a = SimpleNamespace(model=name, ds4_quant=None, mm3_quant=None)
+            self.assertIsNone(maya.model_option(a), name)
+            self.assertEqual((a.model, a.ds4_quant), (maya.DS4, want))
+        models = Path("/models")
+        self.assertEqual(maya.ds4_dir(args(), models, {}, "1214-exl3"),
+                         models / "DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw")
+        self.assertEqual(maya.ds4_dir(args(), models, {}, "1214-exl3-3.5"),
+                         models / "DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw")
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        with patch.object(maya, "ROOT", d), patch.object(maya, "say", lambda *a: None), \
+                patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_suffix(".sh")), \
+                patch.object(maya, "saved_calibration", lambda *a, **kw: None):
+            p = maya.write_config_ds4(args(), {"gpus": [{"index": 0}]}, {}, d / "maya-ds4", 65536, models, d,
+                                      "1214-exl3")
+        self.assertEqual(p.name, "maya-deepseek-1214-exl3-2.9bpw.json")
+        c = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(c["model_name"], maya.DS4_1214_MODEL_NAME)
+        self.assertEqual(c["installer"]["quant"], maya.DS4_1214)
+        self.assertEqual(c["installer"]["ds4_quant"], "1214-exl3")
+        self.assertEqual(maya.Q.config_label(c), "DeepSeek V4.1 1214 · EXL3 2.9 bpw")
+
+    def test_engram_linking_isolated_between_1017_and_1214(self):
+        """1017 and 1214 Engram shards share filenames and byte sizes, so linking must never cross checkpoints."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        models = tmp / "models"
+        d1017 = models / maya.DS4_EXL3["exl3"]["dir"]
+        d1214_29 = models / maya.DS4_EXL3["1214-exl3"]["dir"]
+        d1214_35 = models / maya.DS4_EXL3["1214-exl3-3.5"]["dir"]
+        d1017.mkdir(parents=True)
+        d1214_29.mkdir(parents=True)
+        d1214_35.mkdir(parents=True)
+        shard = "model-00047-of-00048.safetensors"
+        (d1017 / shard).write_bytes(b"1017data")
+        m1214 = {"about": f"{maya.DS4_1214} EXL3", "files": {shard: 8}, "sources": {shard: ("r", "rev")}}
+        m1017 = {"about": f"{maya.DS4} EXL3", "files": {shard: 8}, "sources": {shard: ("r", "rev")}}
+        with patch.object(maya, "configs", return_value=[]), patch.object(maya, "ok", lambda *a: None):
+            # 1214 must NOT link from 1017 even though filename and byte size match
+            maya.ds4_link_engram(d1214_29, m1214, models, {}, "1214-exl3")
+            self.assertFalse((d1214_29 / shard).exists())
+            # Once 1214 2.9 has its own 1214 shard, 1214 3.5 hard-links it
+            (d1214_29 / shard).write_bytes(b"1214data")
+            maya.ds4_link_engram(d1214_35, m1214, models, {}, "1214-exl3-3.5")
+            self.assertTrue((d1214_35 / shard).exists())
+            self.assertTrue((d1214_35 / shard).samefile(d1214_29 / shard))
+            # And 1017 must NOT link from 1214
+            d1017_35 = models / maya.DS4_EXL3["exl3-3.5"]["dir"]
+            d1017_35.mkdir(parents=True)
+            (d1017 / shard).unlink()
+            maya.ds4_link_engram(d1017_35, m1017, models, {}, "exl3-3.5")
+            self.assertFalse((d1017_35 / shard).exists())
 
 
 if __name__ == "__main__":

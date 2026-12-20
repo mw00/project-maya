@@ -615,7 +615,8 @@ DS4_1214_UD = {"1214-gguf-q8": "UD-Q8_K_XL", "1214-gguf-q4": "UD-Q4_K_XL", "1214
                "1214-gguf-iq1_m": "UD-IQ1_M", "1214-gguf-iq2_xxs": "UD-IQ2_XXS", "1214-gguf-q2_k_xl": "UD-Q2_K_XL",
                "1214-gguf-iq3_xxs": "UD-IQ3_XXS", "1214-gguf-iq3_s": "UD-IQ3_S", "1214-gguf-q3_k_xl": "UD-Q3_K_XL"}
 DS4_1214_MAYA = ("1214-maya-xs", "1214-maya-s", "1214-maya-m")
-DS4_1214_QUANTS = DS4_1214_MAYA + tuple(DS4_1214_UD)
+DS4_1214_EXL3 = ("1214-exl3", "1214-exl3-3.5")
+DS4_1214_QUANTS = DS4_1214_MAYA + tuple(DS4_1214_UD) + DS4_1214_EXL3
 # unsloth's low- and 3-bit 1214 GGUFs (IQ1 / IQ2 / Q2_K_XL / IQ3 / Q3_K_XL) are unlisted from pickers (the owner,
 # 17 Dec 2026); they still work when added by name or by hand, and existing installs keep working.  Listed unsloth 1214
 # variants stay ordered smallest first by VRAM + RAM ("memory_gb").
@@ -639,7 +640,8 @@ DS4_MIN_CC = 70                                    # (V100 on: the experts' kern
 DS4_GGUF_MANIFEST = ROOT / "tools" / "ds4" / "download_gguf.json"
 DS4_GGUF_PACK_TOOLS = ("tools/ds4/pack_gguf.py", "tools/ds4/chat_template.jinja")
 DS4_QUANTS = {"gguf-q8": "UD-Q8_K_XL", "gguf-q4": "UD-Q4_K_XL", "1214-maya-xs": "Maya-XS", "1214-maya-s": "Maya-S", "1214-maya-m": "Maya-M", "maya-s": "Maya-S", "maya-m": "Maya-M", "maya-xs": "Maya-XS",
-              "exl3-2.25": "EXL3 2.25bpw", "exl3": "EXL3 2.9bpw", "exl3-3.5": "EXL3 3.5bpw", "abliterated-128g": "Mix-128G",
+              "exl3-2.25": "EXL3 2.25bpw", "exl3": "EXL3 2.9bpw", "exl3-3.5": "EXL3 3.5bpw",
+              "1214-exl3": "EXL3 2.9bpw", "1214-exl3-3.5": "EXL3 3.5bpw", "abliterated-128g": "Mix-128G",
               "abliterated-256g": "Mix-256G", "gguf-iq1_s": "UD-IQ1_S", "gguf-iq1_m": "UD-IQ1_M",
               "gguf-iq2_xxs": "UD-IQ2_XXS", "gguf-q2_k_xl": "UD-Q2_K_XL", "gguf-iq3_xxs": "UD-IQ3_XXS",
               "gguf-iq3_s": "UD-IQ3_S", "gguf-q3_k_xl": "UD-Q3_K_XL"}
@@ -660,10 +662,10 @@ DS4_ABL = ("abliterated-128g", "abliterated-256g")
 DS4_ABL_ALIAS = "abliterated"
 DS4_ABL_MODEL_NAME = "deepseek-v4.1-flash-abliterated"
 # Other publishers' DeepSeek-V4.1-Flash-1017 GGUFs (unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G /
-# Mix-256G) are no longer listed in the setup picker or the Models page (the owner, 16-17 Dec 2026); they still work
-# when added by name (--ds4-quant) or by hand, and existing installs keep working.  Maya's own 1017 quants and every
-# EXL3 quant stay listed.
-DS4_1017_RETIRED = ("gguf-q8", "gguf-q4") + DS4_UD + DS4_ABL
+# Mix-256G) and LibertAIDAI's 1017 EXL3 quants (exl3 / exl3-3.5, replaced by their 1214 EXL3 quants) are no longer
+# listed in the setup picker or the Models page; they still work when added by name (--ds4-quant) or by hand, and
+# existing installs keep working.  Maya's own 1017 quants and turboderp's 2.25 bpw EXL3 stay listed under 1017.
+DS4_1017_RETIRED = ("gguf-q8", "gguf-q4", "exl3", "exl3-3.5") + DS4_UD + DS4_ABL
 DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
 DS4_OFFERED_QUANTS = tuple(k for k in DS4_QUANTS if k not in DS4_RETIRED)
 DS4_DEFAULT_QUANT = "exl3"
@@ -684,17 +686,24 @@ DS4_MEMORY_GB = 230                                 # VRAM + RAM that hold it al
                                                     # tables); with less the engine reads experts from the SSD
 DS4_35 = DS4 + "-3.5bpw"                            # the same model in LibertAIDAI's EXL3 quant at 3.5 bits
 DS4_225 = DS4 + "-EXL3-2.25bpw"                     # ... and in turboderp's at 2.25 bits (its repo's 2.25bpw branch)
+DS4_1214_29 = DS4_1214 + "-EXL3-2.9bpw"             # DeepSeek-V4.1-Flash-1214 in LibertAIDAI's EXL3 quant at 2.9 bits
+DS4_1214_35 = DS4_1214 + "-EXL3-3.5bpw"             # ... and at 3.5 bits
 # The EXL3 quants: each one's maker ("by"), manifest, the GB of its weights, the VRAM + RAM that hold all of it (the
 # engine's own use measured with every expert resident, the context aside) and its folder (<models>/<dir>).
-# LibertAIDAI's card: perplexity over the unquantized model's on held-out code / prose +1.8% / +0.4% at 2.9 bits, +0.8%
-# / +0.1% at 3.5.  turboderp's 2.25: its vision tower is EXL3 too (6 bits), which the engine does not read - "tower":
-# DeepSeek's BF16 one (the vision folder a GGUF install makes, ds4_exl3_vision_step) is packed in its place
+# LibertAIDAI's 1214 cards: perplexity over the unquantized 1214 model on held-out code / prose +1.5% / +0.3% at 2.9
+# bits, +0.4% / +0.02% at 3.5.  turboderp's 2.25 (1017): its vision tower is EXL3 too (6 bits), which the engine does
+# not read - "tower": DeepSeek's BF16 one (the vision folder a GGUF install makes, ds4_exl3_vision_step) is packed in
+# its place.
 DS4_EXL3 = {"exl3": {"bits": "2.9", "by": "LibertAIDAI", "manifest": DS4_MANIFEST, "weights_gb": 211,
                      "memory_gb": DS4_MEMORY_GB, "dir": DS4},
             "exl3-3.5": {"bits": "3.5", "by": "LibertAIDAI", "manifest": ROOT / "tools" / "ds4" / "download-3.5bpw.json",
                          "weights_gb": 258, "memory_gb": 280, "dir": DS4_35},
             "exl3-2.25": {"bits": "2.25", "by": "turboderp", "manifest": ROOT / "tools" / "ds4" / "download-2.25bpw.json",
-                          "weights_gb": 159, "memory_gb": 160, "dir": DS4_225, "tower": "deepseek"}}
+                          "weights_gb": 159, "memory_gb": 160, "dir": DS4_225, "tower": "deepseek"},
+            "1214-exl3": {"bits": "2.9", "by": "LibertAIDAI", "manifest": ROOT / "tools" / "ds4" / "download-1214-2.9bpw.json",
+                          "weights_gb": 211, "memory_gb": DS4_MEMORY_GB, "dir": DS4_1214_29},
+            "1214-exl3-3.5": {"bits": "3.5", "by": "LibertAIDAI", "manifest": ROOT / "tools" / "ds4" / "download-1214-3.5bpw.json",
+                              "weights_gb": 258, "memory_gb": 280, "dir": DS4_1214_35}}
 # MiniMax-M3.1-Flash: its own engine (src/mm3, build/maya-mm3) reads Mia-AiLab's EXL3 quant at 3.5 bits (EAQ v1) in place
 # from its safetensors; every file is pinned and checked (tools/mm3/download.json, its DSpark draft a download of its
 # own).  NVIDIA: the layers split across the GPUs, the most-routed experts in VRAM (data/expert-profile-mm3.bin), the
@@ -3150,12 +3159,14 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                      "SSD (more RAM is faster)")
         elif vram + total < DS4_EXL3.get(ds4_quant, DS4_EXL3["exl3"])["memory_gb"]:
             q = DS4_EXL3.get(ds4_quant, DS4_EXL3["exl3"])
-            warn(f"{msg}; with {vram:.0f} GB of VRAM that is below the ~{q['memory_gb']} GB that hold all of {DS4}'s "
+            ds4_name = DS4_1214 if ds4_is_1214(ds4_quant) else DS4
+            warn(f"{msg}; with {vram:.0f} GB of VRAM that is below the ~{q['memory_gb']} GB that hold all of {ds4_name}'s "
                  f"{q['weights_gb']} GB of weights at {q['bits']} bits, so the experts that do not fit are read from the "
                  "model's files on the SSD, much slower (2.9 bits, one RTX 3090 and 64 GB measured: prompts ~50 "
                  "tokens/s, answers ~4-5 tokens/s). More GPUs (--gpus) or RAM make it faster")
         else:
-            ok(msg + f"; with {vram:.0f} GB of VRAM that holds {DS4} at {DS4_EXL3.get(ds4_quant, DS4_EXL3['exl3'])['bits']} bits")
+            ds4_name = DS4_1214 if ds4_is_1214(ds4_quant) else DS4
+            ok(msg + f"; with {vram:.0f} GB of VRAM that holds {ds4_name} at {DS4_EXL3.get(ds4_quant, DS4_EXL3['exl3'])['bits']} bits")
         if len(chosen) % 2 or len({round(g["vram_gb"]) for g in chosen}) > 1:
             ok("tensor parallel pairs equal GPUs: a GPU without an equal neighbour runs its layers alone")
     elif hy4 or ik2 or family == "qwen4moe":   # (Hy4, Qwen4: the experts not in VRAM read in place; Inkling 2: all in VRAM)
@@ -3410,9 +3421,9 @@ def choose_family(a, prev: dict) -> str:
             (DS4, None,
              "DeepSeek's DeepSeek-V4.1-Flash-1017 (748B, earlier checkpoint) on its own engine: Maya's own GGUF "
              "quants (Maya-S ~340 GB, Maya-XS ~277 GB; NVIDIA from V100 on or AMD, Linux or Windows), or turboderp's "
-             "EXL3 quant at 2.25 bits or LibertAIDAI's at 2.9 or 3.5 bits with DeepSeek's two Engram tables (362 / 414 / "
-             "461 GB; NVIDIA V100 or newer or AMD, DSpark drafting, pictures); "
-             f"fast with about {DS4_MEMORY_GB} GB of VRAM and RAM together{here}, with less the experts that do not "
+             "EXL3 quant at 2.25 bits with DeepSeek's two Engram tables (362 GB; NVIDIA V100 or newer or AMD, DSpark "
+             "drafting, pictures); "
+             f"fast with about {DS4_EXL3['exl3-2.25']['memory_gb']} GB of VRAM and RAM together{here}, with less the experts that do not "
              "fit are read from the SSD; tensor parallel across pairs of equal GPUs, a 256K context."),
             (MM3, None,
              "MiniMax's MiniMax-M3.1-Flash (428B, 23B active per token) on its own engine: Mia-AiLab's EXL3 quant at "
@@ -3499,8 +3510,10 @@ def choose_family(a, prev: dict) -> str:
                            if ds4_1214_ud_offered() else "") if own_1214 else
                           f"unsloth's {len(ds4_1214_ud_offered())} GGUFs ({ds4_1214_ud_span()}) - Maya's own Maya-XS "
                           "joins the list, recommended, once it is published") +
-                         "; Maya's Q6_K n-gram tables, 2-bit DSpark drafter and BF16 vision tower with each; NVIDIA "
-                         "from V100 on or AMD, Linux or Windows; 1M context, parallel tool calls."))
+                         ", or LibertAIDAI's EXL3 quants at 2.9 or 3.5 bits with DeepSeek's two 1214 Engram tables "
+                         "(414 / 461 GB; DSpark drafting, pictures); Maya's Q6_K n-gram tables, 2-bit DSpark drafter "
+                         "and BF16 vision tower with each GGUF; NVIDIA from V100 on or AMD, Linux or Windows; 1M "
+                         "context, parallel tool calls."))
         keys = keys[:at] + ("deepseek-1214",) + keys[at:]
     if default == "ik2" and prev and not Q.is_ik2_mini(prev):
         default = "ik2-small"                          # (Inkling-2-Small set up before: its row)
@@ -5180,6 +5193,8 @@ def import_catalog(models: Path) -> list:
             return None
     nsa = argparse.Namespace(model_dir=None)
     for quant in DS4_QUANTS:
+        if quant in DS4_EXL3:
+            continue
         m = tolerant(ds4_gguf_model, quant)
         if m and m.get("files"):
             d = ds4_dir(nsa, models, {}, quant)
@@ -10047,13 +10062,20 @@ def ds4_1214_tables_step(a, d: Path, models: Path) -> Path | None:
 def choose_ds4_1214_quant(a, prev: dict) -> str:
     """DeepSeek-V4.1-Flash-1214's files: Maya's own quants first (Maya-XS, Maya-S and Maya-M, fit_recommendation picks the
     largest published Maya quant that fits this PC's VRAM + RAM), then unsloth's GGUFs the list shows
-    (DS4_1214_UD_LISTED; one set up before too).  A PC with another 1214 file set up keeps it as the default (the
-    fitting Maya quant still marked recommended).  Before any Maya quant is published: unsloth's alone, none marked,
-    the default the largest that fits this PC's VRAM + RAM (fit_recommendation), and a line that says Maya-XS comes."""
+    (DS4_1214_UD_LISTED; one set up before too), then LibertAIDAI's 1214 EXL3 quants (2.9 / 3.5 bpw, where EXL3 runs).
+    A PC with another 1214 file set up keeps it as the default (the fitting Maya quant still marked recommended).
+    Before any Maya quant is published: unsloth's and EXL3 alone, none marked, the default the largest that fits this
+    PC's VRAM + RAM (fit_recommendation), and a line that says Maya-XS comes."""
+    hip = getattr(a, "backend", None) == "hip"
+    try:
+        ccs = [] if hip else [int(g["arch"]) for g in S.gpus()]
+    except Exception:  # noqa: BLE001 - no NVIDIA tools
+        ccs = []
+    exl3_ok = hip or not ccs or max(ccs) >= DS4_MIN_CC
     before = (prev.get("installer") or {}).get("ds4_quant")
     maya_1214 = [k for k in DS4_1214_MAYA if ds4_maya_published(k)]
-    keys = maya_1214 + ds4_1214_ud_offered()
-    if before in DS4_1214_QUANTS and before not in keys:   # (set up before: kept in the list)
+    keys = maya_1214 + ds4_1214_ud_offered() + (list(DS4_1214_EXL3) if exl3_ok else [])
+    if before in DS4_1214_QUANTS and before not in keys and (exl3_ok or before not in DS4_EXL3):
         keys.append(before)
     if getattr(a, "backend", None) == "intel":         # (an Arc card: the quants run there - INTEL_DS4_QUANTS)
         keys = [k for k in keys if k in INTEL_DS4_QUANTS]
@@ -10089,6 +10111,16 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
             gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~2.5 bits (IQ3_XXS / IQ2_XXS), "
                                                             "dense weights Q8_0, n-gram tables Q6_K, its own 2-bit "
                                                             "drafter, ~172 GB of weights in memory (tables on the SSD)")
+        elif k in DS4_1214_EXL3:
+            gb = ds4_model(k)["download_gb"]
+            if k == "1214-exl3":
+                about = (f"LibertAIDAI's EXL3 quant at 2.9 bits, with the DSpark drafter and the vision tower; "
+                         f"~{DS4_EXL3[k]['memory_gb']} GB of VRAM + RAM hold it, plus DeepSeek's 203 GB of 1214 "
+                         "Engram tables read from the SSD")
+            else:
+                about = (f"LibertAIDAI's EXL3 quant at 3.5 bits, closer to the original, slower: "
+                         f"~{DS4_EXL3[k]['memory_gb']} GB of VRAM + RAM hold it, with the DSpark drafter and the "
+                         "vision tower, plus DeepSeek's 203 GB of 1214 Engram tables read from the SSD")
         else:
             mk = ds4_gguf_model(k)
             gb = mk["download_gb"] - mk["files"].get(ds4_own_table(k) or "", 0) / 1e9 + tables
@@ -10102,7 +10134,8 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
                  "in VRAM are read from RAM and the SSD."]
     else:
         intro = ["The GGUFs run on any NVIDIA GPU from Volta (V100) on, AMD, and Intel Arc (experimental, Maya-XS / "
-                 "Maya-S), whatever the memory: the experts that do not fit in VRAM are read from RAM and the SSD."]
+                 "Maya-S), whatever the memory: the experts that do not fit in VRAM are read from RAM and the SSD. "
+                 "LibertAIDAI's EXL3 quants need a V100 or newer, or AMD, and ~230 / ~280 GB of VRAM + RAM:"]
     if not maya_1214:
         intro.append("Maya's own Maya-XS (~121 GB in memory) is not published yet: run the setup again once it is.")
     return keys[choose(f"Which files of {DS4_1214}?", intro, rows, keys.index(default), a.yes or a.check)]
@@ -10620,7 +10653,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
     exl3_ok = hip or not ccs or max(ccs) >= DS4_MIN_CC
     before = (prev.get("installer") or {}).get("ds4_quant")
     keys = maya + [
-        k for k in DS4_QUANTS if k not in DS4_MAYA + tuple(DS4_1214_UD) and (exl3_ok or k not in DS4_EXL3)
+        k for k in DS4_QUANTS if k not in DS4_MAYA and not ds4_is_1214(k) and (exl3_ok or k not in DS4_EXL3)
                                  and (k not in DS4_1017_RETIRED or k == before)]   # (hidden ones: only where installed)
     # Maya's quants by this PC's VRAM + RAM (fit_recommendation): no larger than Maya-S (the first listed), the cache
     # at the default context on each GPU (ds4_kv_gb)
@@ -11028,7 +11061,8 @@ def ds4_model(quant: str = "exl3") -> dict:
     if not man.get("files") or not eg.get("files"):
         fail(f"{q['manifest']} is missing or damaged", f"restore it (git checkout tools/ds4/{q['manifest'].name})")
     both = {**man["files"], **eg["files"]}
-    return {"about": f"{DS4} in {q['by']}'s EXL3 quant at {q['bits']} bits per weight (with its DSpark drafter" +
+    name = DS4_1214 if ds4_is_1214(quant) else DS4
+    return {"about": f"{name} in {q['by']}'s EXL3 quant at {q['bits']} bits per weight (with its DSpark drafter" +
                      (")" if q.get("tower") else " and vision tower)") + ", and the two Engram tables of DeepSeek's "
                      "base repo", "format": "ds4",
             "repo": man["repo"], "revision": man["revision"], "folder": "",
@@ -11063,13 +11097,21 @@ def ds4_dir(a, models: Path, prev: dict, quant: str = "exl3") -> Path:
     return models / (f"{DS4}-abliterated-GGUF" if quant in DS4_ABL else f"{DS4}-GGUF") / DS4_QUANTS[quant]
 
 
-def ds4_link_engram(d: Path, m: dict, models: Path, prev: dict):
-    """The Engram tables are the same for every EXL3 quant: missing in d but whole in another DeepSeek folder (the
-    other quant's folder, the configs' model folders), hard-linked from it - no second download, no second copy on the
-    disk - with its sha256 record.  Anything else (another drive: no hard link) leaves them to the download."""
-    dirs = [models / q["dir"] for q in DS4_EXL3.values()] + [Path(p) for p in
-            [((read_json(c).get("installer") or {}).get("model_dir")) for c in configs()] + [(prev.get("installer") or
-            {}).get("model_dir")] if p]
+def ds4_link_engram(d: Path, m: dict, models: Path, prev: dict, quant: str | None = None):
+    """The Engram tables are shared across EXL3 quants of the SAME checkpoint (1017 <-> 1017, 1214 <-> 1214; their
+    shards have identical filenames and byte sizes across 1017 and 1214 but different weights, so they must never be
+    cross-linked): missing in d but whole in another matching DeepSeek EXL3 folder, hard-linked from it - no second
+    download, no second copy on the disk - with its sha256 record.  Anything else leaves them to the download."""
+    is_1214 = ds4_is_1214(quant) if quant is not None else (DS4_1214 in str(m.get("about", "")))
+    dirs = [models / q["dir"] for k, q in DS4_EXL3.items() if ds4_is_1214(k) == is_1214]
+    for cfg in [read_json(c) for c in configs()] + ([prev] if isinstance(prev, dict) and prev else []):
+        p = (cfg.get("installer") or {}).get("model_dir")
+        if not p:
+            continue
+        ck = Q.config_key(cfg)
+        if ds4_is_1214(ck) != is_1214 or ("1214" in str(p)) != is_1214:
+            continue
+        dirs.append(Path(p))
     for name in (m.get("sources") or {}):
         dst = d / name
         if dst.exists():
@@ -11118,9 +11160,9 @@ def ds4_model_step(a, d: Path, m: dict, announce: bool = True):
     conf = read_json(d / "config.json")
     method = (conf.get("quantization_config") or {}).get("quant_method")
     if conf.get("model_type") != "deepseek_v41" or method != "exl3":
-        fail(f"{d / 'config.json'}: a {conf.get('model_type')!r} model quantized as {method!r}, not {DS4} in EXL3 "
+        fail(f"{d / 'config.json'}: a {conf.get('model_type')!r} model quantized as {method!r}, not {name} in EXL3 "
              "(deepseek_v41, exl3)")
-    ok(f"{DS4}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
+    ok(f"{name}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
     if rotational(d):
         warn(f"{d} is on a spinning hard disk: the engine reads the Engram tables from it for every token - use an "
              "NVMe SSD (--models-dir)")
@@ -11578,8 +11620,8 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     meta = build_step(a, pc, llama, "maya-ds4")      # 4
     mixed_builds(a, pc, llama, "maya-ds4")           # (an NVIDIA card beside an AMD GPU: its engine too)
     m = ds4_gguf_model(quant) if gguf else ds4_model(quant)
-    if not gguf:                                       # (the Engram tables from the other EXL3 quant's folder)
-        ds4_link_engram(d, m, models, prev)
+    if not gguf:                                       # (the Engram tables from another EXL3 folder of the same checkpoint)
+        ds4_link_engram(d, m, models, prev, quant)
     old = ds4_earlier(m, d) if gguf else None          # (an earlier layout of the files, whole: used as it is)
     upgrade = ds4_upgrade_from(m, d) if gguf else None   # (Maya-XS v1 whole: v2 is downloaded, the old model files go last)
     if upgrade and not ds4_upgrade_wanted(a, m, d):    # (kept: the earlier layout used as it is, as ds4_earlier's)
@@ -16708,12 +16750,14 @@ def main() -> int:
     ap.add_argument("--ds4-quant", metavar="QUANT",
                     help=f"{DS4}'s files: maya-s = Maya's quant (the experts in 2-3 bits; the default; maya-m: 3.4 "
                          "bits, once published; maya-xs: ~1.6 bits, with its own 2-bit drafter: the whole model in a "
-                         "128 GB PC's memory), exl3 = LibertAIDAI's EXL3 quant at 2.9 bits, exl3-3.5 = its 3.5-bit "
-                         f"quant (closer to the original; ~280 GB of VRAM + RAM), exl3-2.25 = turboderp's EXL3 quant "
-                         f"at 2.25 bits (~{DS4_EXL3['exl3-2.25']['memory_gb']} GB of VRAM + RAM; all three V100 or "
+                         "128 GB PC's memory), exl3-2.25 = turboderp's EXL3 quant "
+                         f"at 2.25 bits (~{DS4_EXL3['exl3-2.25']['memory_gb']} GB of VRAM + RAM; V100 or "
                          "newer, or AMD); a Maya quant also as --model deepseek-maya-s / -maya-m / -maya-xs. "
-                         f"For {DS4_1214}: 1214-maya-xs (recommended), 1214-maya-s, 1214-maya-m, 1214-gguf-q4, or 1214-gguf-q8 "
-                         "(also --model deepseek-1214-maya-xs / -maya-s / -maya-m / deepseek-1214-ud-*)")
+                         f"For {DS4_1214}: 1214-maya-xs (recommended), 1214-maya-s, 1214-maya-m, 1214-gguf-q4, "
+                         "1214-gguf-q8, 1214-exl3 (LibertAIDAI EXL3 2.9 bpw, ~230 GB of VRAM + RAM), or "
+                         "1214-exl3-3.5 (LibertAIDAI EXL3 3.5 bpw, ~280 GB of VRAM + RAM) "
+                         "(also --model deepseek-1214-maya-xs / -maya-s / -maya-m / deepseek-1214-ud-* / "
+                         "deepseek-1214-exl3-2.9bpw / deepseek-1214-exl3-3.5bpw)")
     ap.add_argument("--mm3-quant", choices=list(MM3_QUANTS) + list(Q.MM3_QUANT_ALIASES),
                     help=f"{MM3}'s files: exl3 = Mia-AiLab's EXL3 quant at 3.5 bits (NVIDIA; pictures, DSpark), "
                          "maya-xs (or gguf-xs) = Maya's MiniMax-M3.1-Flash-Maya-XS (experts ~1.6 bits, ~93 GB: a 128 GB "

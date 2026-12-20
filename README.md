@@ -103,7 +103,7 @@ recommends one for your PC; to pick one yourself, give its setup id: `./setup.sh
 
 All of them run on NVIDIA from the V100 / RTX 20 on, and on AMD and Windows (see
 [What you need](#what-you-need)); Hy4-Flash runs on NVIDIA (Linux and Windows) and on AMD on Linux (Strix Halo / Gorgon Halo, Radeon cards) and reads pictures on every card that runs it (8 GB cards included). DeepSeek's sizes include its Engram (n-gram) tables. The setup also offers unsloth's two GGUFs of DeepSeek-V4.1-Flash-1214 (UD-Q4_K_XL and UD-Q8_K_XL, with Maya's n-gram tables, drafter and vision tower),
-turboderp's and LibertAIDAI's EXL3 quants of DeepSeek-V4.1-Flash-1017, Mia-AiLab's EXL3 quant of MiniMax,
+LibertAIDAI's EXL3 quants of DeepSeek-V4.1-Flash-1214 (2.9 and 3.5 bpw), turboderp's EXL3 quant of DeepSeek-V4.1-Flash-1017 (2.25 bpw), Mia-AiLab's EXL3 quant of MiniMax,
 turboderp's EXL3 quants of GLM, Qwen-3.8-Flash-Next (CYBER-FROST) as its Q5_K_M GGUF and Qwen-3.8-Flash-Next
 itself as unsloth's UD-IQ2_XS GGUF, both with pictures
 ([its settings](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)), and Tencent's own Q4_K_M of Hy4-flash (AngelSlim's GGUF)
@@ -587,13 +587,15 @@ Speed reports, bug reports and pull requests are welcome: [CONTRIBUTING.md](CONT
   released weights and keep its license.
   [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) by DeepSeek (MIT); Maya's
   quant, its n-gram tables, the drafter and the vision tower are made from DeepSeek's released weights and keep its
-  license; the other 1214 GGUF options are [unsloth's](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF).
+  license; the other 1214 options are [unsloth's GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)
+  and LibertAIDAI's EXL3 quants ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw) and
+  [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw)).
   [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) by DeepSeek (MIT); Maya's
   quant, its Engram tables and the drafter are made from DeepSeek's released weights and keep its license; the vision
   tower comes from DeepSeek's checkpoint, the GGUF option from
   [unsloth's GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF), the EXL3 options are
   turboderp's ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) and
-  LibertAIDAI's ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) and
+  LibertAIDAI's earlier 1017 quants ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) and
   [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw)). The optional DFlash2 drafter
   ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF) by Anbeeld) is CC BY-NC-ND
   4.0, non-commercial use only, and is downloaded only when you choose it.

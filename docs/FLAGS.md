@@ -91,7 +91,7 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 
 | Flag | Values | Model / Notes |
 | --- | --- | --- |
-| `--ds4-quant QUANT` | `maya-s`, `maya-m`, `maya-xs`, `exl3`, `exl3-3.5`, `exl3-2.25`, `1214-maya-xs`, `1214-maya-s`, `1214-maya-m`, `1214-gguf-q4`, `1214-gguf-q8` | DeepSeek-V4.1-Flash quant selection (equivalent to `--model deepseek-*`). |
+| `--ds4-quant QUANT` | `maya-s`, `maya-m`, `maya-xs`, `exl3-2.25`, `1214-maya-xs`, `1214-maya-s`, `1214-maya-m`, `1214-gguf-q4`, `1214-gguf-q8`, `1214-exl3`, `1214-exl3-3.5` | DeepSeek-V4.1-Flash quant selection (equivalent to `--model deepseek-*`). Retired 1017 keys (`exl3`, `exl3-3.5`, etc.) still work when passed explicitly. |
 | `--mm3-quant QUANT` | `maya-xs` (`gguf-xs`), `maya-s` (`gguf-s`), `exl3` | MiniMax-M3.1-Flash quant selection. |
 | `--hy4-quant QUANT` | `maya-xs`, `maya-s`, `maya-m`, `maya-l`, `q4_k_m` | Hy4-Flash quant selection (`q4_k_m` is Tencent's AngelSlim GGUF). |
 | `--qwen-quant QUANT` | `q5_k_m`, `ud-iq2_xs` | Qwen-3.8-Flash-Next quant selection. |
