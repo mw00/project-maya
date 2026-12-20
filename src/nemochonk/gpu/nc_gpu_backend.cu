@@ -15632,6 +15632,89 @@ __global__ void mixed_signal_flag_kernel(volatile uint32_t * __restrict__ flag,
     }
 }
 
+// MAYA_NC_TP_FLAG_SYNC=1 (tensor-parallel leads + helper, a round of at most 8 rows): the exchange's flags in
+// host-mapped memory.  Each exchange slot has a request word and a done word; a flag carries the slot's own count of
+// exchanges, passed by value (no step sequence word: a block may be exchanged any number of times between two host
+// syncs, and the host never writes a word a kernel may be reading).  A wait ends when the word reached the count.
+__global__ void tpf_wait_kernel(const uint32_t * __restrict__ flag, uint32_t val) {
+    if (threadIdx.x == 0u) {
+        nc_wait_flag(flag, val);
+    }
+}
+
+__global__ void tpf_signal_kernel(volatile uint32_t * __restrict__ flag, uint32_t val) {
+    if (threadIdx.x == 0u) {
+        __threadfence_system();
+        nc_sys_store_u32(flag, val);
+    }
+}
+
+// pack_helper_req_signal_kernel with the count by value: the request's words, then its flag
+__global__ void tpf_pack_req_signal_kernel(const float * __restrict__ latent, const int32_t * __restrict__ ids,
+                                           const float * __restrict__ wts, int n_lat, int n_kw,
+                                           uint32_t * __restrict__ dst_u32, volatile uint32_t * __restrict__ flag,
+                                           uint32_t val) {
+    const int tot = n_lat + 2 * n_kw;
+    for (int i = (int) threadIdx.x; i < tot; i += (int) blockDim.x) {
+        if (i < n_lat) {
+            dst_u32[i] = __float_as_uint(latent[i]);
+        } else if (i < n_lat + n_kw) {
+            dst_u32[i] = static_cast<uint32_t>(ids[i - n_lat]);
+        } else {
+            dst_u32[i] = __float_as_uint(wts[i - n_lat - n_kw]);
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        nc_sys_store_u32(flag, val);
+    }
+}
+
+// rmsnorm_add_kernel after the wait for the helper's done flag (tpmx_routed_norm): b (the helper's answer, host-mapped) is read once
+// the flag is seen.  The same arithmetic in the same order as rmsnorm_add_kernel - the result is bit-identical
+__global__ void tpf_rmsnorm_add_wait_kernel(const float * __restrict__ a, const float * b,
+                                            const float * __restrict__ w, float * __restrict__ y,
+                                            int n, float eps, const uint32_t * __restrict__ flag, uint32_t val) {
+    __shared__ float red[8];
+    if (threadIdx.x == 0u) {
+        nc_wait_flag(flag, val);
+    }
+    __syncthreads();
+    __threadfence_system();
+    const int row = (int) blockIdx.x;
+    const float *          ar = a + (size_t) row * n;
+    const volatile float * br = reinterpret_cast<const volatile float *>(b) + (size_t) row * n;
+    float *                yr = y + (size_t) row * n;
+    float sum = 0.0f;
+    if (n <= 1024) {
+        float vreg[4];
+        int cnt = 0;
+        for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+            const float v = ar[i] + br[i];
+            vreg[cnt++] = v;
+            sum += v * v;
+        }
+        const float tot = nc_block_sum(sum, red);
+        const float scale = rsqrtf(tot / (float) n + eps);
+        cnt = 0;
+        for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+            yr[i] = (vreg[cnt++] * scale) * w[i];
+        }
+        return;
+    }
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+        const float v = ar[i] + br[i];
+        sum += v * v;
+    }
+    const float tot = nc_block_sum(sum, red);
+    const float scale = rsqrtf(tot / (float) n + eps);
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+        const float v = ar[i] + br[i];
+        yr[i] = (v * scale) * w[i];
+    }
+}
+
 // Fused coherent flag acquire + exact slot-order Lead/Helper merge + RMSNorm for split mixed decode/MTP (T<=8, L<=2048, k<=64).
 __global__ void moe_slot_merge_rmsnorm_kernel(const float * __restrict__ lead_slots, const float * helper_slots,
                                               const int32_t * __restrict__ ids,
@@ -24561,6 +24644,7 @@ class cuda_backend final : public backend {
             promote_enabled_ = !repeatable_ && !use_vram_stage_ && !mixed_helper_ && !rhelper_lead_ && any_hybrid &&
                                (cpu_moe_ ? (promote_env == 1) : (promote_env != 0));
             if (mixed_helper_) { init_mixed_flags(); }
+            if (tp_mixed_) { init_tp_flags(); }   // (MAYA_NC_TP_FLAG_SYNC)
             first_moe_layer_ = n_layer_;
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 if (m.layers[il].ffn == ffn_kind::moe) { first_moe_layer_ = il; break; }
@@ -28407,6 +28491,8 @@ class cuda_backend final : public backend {
         float * out = nullptr;
         bool copy_out = false;
         size_t lat_bytes = 0;
+        int tpf_idx = -1;                  // MAYA_NC_TP_FLAG_SYNC: the block went by flag - its exchange slot
+        uint32_t tpf_val = 0;              //   and count: the ids wait for the request flag, the done flag follows
     };
     SsdLate ssd_late_;
     bool ssd_late_on_ = [] { const char * v = std::getenv("MAYA_NC_SSD_LATE"); return v != nullptr && std::atoi(v) == 1; }();
@@ -28684,6 +28770,18 @@ class cuda_backend final : public backend {
         float *    d_tp_out[kMaxTpDevs] = {};   // (MAYA_NC_MOE_LATE_PART: h_out as each lead card reads it; null: copied)
     };
     std::vector<HelperExchSlot> exch_;
+    // MAYA_NC_TP_FLAG_SYNC=1 (opt-in; with MAYA_NC_TP_MIXED=1): a decode round's helper exchange through flags in
+    // host-mapped memory, no event and no host wait (tpf_layer_ok, tpf_dispatch).  h_tpf_[2 i] is exchange slot i's
+    // request word, h_tpf_[2 i + 1] its done word; d_tpf_[di] the same words as lead card di maps them, d_tpf_helper_
+    // as the helper does.  tpf_val_[i]: the count of slot i's last flagged exchange; tpf_live_[i]: its last request
+    // went by flag (the joins wait on the done word, not on the helper's event)
+    bool       tpf_on_ = false;
+    uint32_t * h_tpf_ = nullptr;
+    uint32_t * d_tpf_[kMaxTpDevs] = {};
+    uint32_t * d_tpf_helper_ = nullptr;
+    std::vector<uint32_t> tpf_val_;
+    std::vector<uint8_t>  tpf_live_;
+    uint64_t tpf_blocks_ = 0, tpf_other_ = 0;   // (the MoE blocks of decode rounds that went by flag / by event)
 
     // Cross-vendor CUDA/HIP POSIX SHM remote helper (lead side)
     bool                       rhelper_lead_       = false;
@@ -28983,6 +29081,101 @@ class cuda_backend final : public backend {
         mixed_mtp_split_ = (senv == 1);
 #endif
 #endif
+    }
+
+    // MAYA_NC_TP_FLAG_SYNC=1: the flag words of every exchange slot, mapped on every lead card and the helper.  Needs
+    // the zero-copy request and answer (the default with an integrated helper).  Off when anything is missing
+    void init_tp_flags() {
+#if !defined(MAYA_USE_SYCL)
+        if (env_flag("MAYA_NC_TP_FLAG_SYNC") != 1) { return; }
+        const char * why = nullptr;
+        if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || exch_.empty() || tp_n_ < 2 || tp_n_ > kMaxTpDevs) {
+            why = "no tensor-parallel leads + helper layout";
+        } else if (!mixed_lead_zerocopy_ || !mixed_zerocopy_) {
+            why = "the exchange is not zero-copy (MAYA_NC_LEAD_ZEROCOPY / MAYA_NC_HELPER_ZEROCOPY)";
+        }
+#if defined(MAYA_USE_HIP)
+        const unsigned int fl = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
+#else
+        const unsigned int fl = cudaHostAllocMapped | cudaHostAllocPortable;
+#endif
+        const size_t n_u32 = 2u * exch_.size();
+        if (why == nullptr) {
+            cudaSetDevice(devs_[0].runtime);
+            if (cudaHostAlloc(&h_tpf_, n_u32 * sizeof(uint32_t), fl) != cudaSuccess || h_tpf_ == nullptr) {
+                (void) cudaGetLastError();
+                h_tpf_ = nullptr;
+                why = "the flag words could not be allocated";
+            }
+        }
+        if (why == nullptr) {
+            std::memset(h_tpf_, 0, n_u32 * sizeof(uint32_t));
+            host_pinned_allocs_.push_back(h_tpf_);
+            for (int di = 0; di < tp_n_ && why == nullptr; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                if (cudaHostGetDevicePointer(&d_tpf_[di], h_tpf_, 0) != cudaSuccess || d_tpf_[di] == nullptr) {
+                    why = "a lead card does not map the flag words";
+                }
+            }
+            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+            if (why == nullptr &&
+                (cudaHostGetDevicePointer(&d_tpf_helper_, h_tpf_, 0) != cudaSuccess || d_tpf_helper_ == nullptr)) {
+                why = "the helper does not map the flag words";
+            }
+            cudaSetDevice(devs_[0].runtime);
+        }
+        if (why != nullptr) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_FLAG_SYNC=1 ignored: %s\n", why);
+            return;
+        }
+        tpf_val_.assign(exch_.size(), 0u);
+        tpf_live_.assign(exch_.size(), (uint8_t) 0);
+        tpf_on_ = true;
+        std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_FLAG_SYNC: a decode round's helper exchange goes through flags "
+                             "in host-mapped memory (%zu exchange slots)\n", exch_.size());
+#endif
+    }
+
+    // A block of a round of at most 8 rows whose helper exchange can go by flag: the zero-copy request and answer
+    // (on every card with MAYA_NC_MOE_LATE_PART), the helper's tables, and no NVMe read the host must make before the
+    // helper's pass - an NVMe block only with the late check (MAYA_NC_SSD_LATE=1), whose ids the host reads later
+    bool tpf_layer_ok(const LayerGpu & l, int T) const {
+        if (!tpf_on_ || T <= 0 || T > 8 || l.di != 0 || l.exch_idx < 0 || (size_t) l.exch_idx >= tpf_val_.size()) {
+            return false;
+        }
+        const HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
+        if (ex.d_lead_req == nullptr || ex.d_lead_out == nullptr || ex.d_helper_req == nullptr ||
+            ex.d_helper_out == nullptr || l.helper_up_table_d == nullptr || l.helper_dn_table_d == nullptr) {
+            return false;
+        }
+        if (tpmx_late_part_) {
+            for (int di = 0; di < tp_n_; ++di) {
+                if (ex.d_tp_out[di] == nullptr) { return false; }
+            }
+        }
+        if (l.has_ssd && !(ssd_late_on_ && l.ovf_helper && exl3_layer(l))) { return false; }
+        return true;
+    }
+
+    // The flag words of exchange slot idx: its request (done = false) or its done word, as device di maps them
+    // (di < 0: the helper)
+    uint32_t * tpf_word(int di, int idx, bool done) const {
+        uint32_t * base = di < 0 ? d_tpf_helper_ : d_tpf_[di];
+        return base + (size_t) (2 * idx + (done ? 1 : 0));
+    }
+    bool tpf_live(int idx) const {
+        return tpf_on_ && idx >= 0 && (size_t) idx < tpf_live_.size() && tpf_live_[(size_t) idx] != 0;
+    }
+    // The host's wait for a request flag (the ids of a late NVMe check): the word is in host memory
+    void tpf_host_wait_req(int idx, uint32_t val) const {
+        const volatile uint32_t * w = h_tpf_ + (size_t) (2 * idx);
+        while ((int32_t) (*w - val) < 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
     }
 
     void drain_mixed_helper_if_needed() {
@@ -34132,8 +34325,14 @@ class cuda_backend final : public backend {
         p.active = false;
         LayerGpu & l = *p.l;
         DevCtx & lead = devs_[(size_t) l.di];
+        const int tpf_idx = p.tpf_idx;   // (MAYA_NC_TP_FLAG_SYNC: the request's flag, not its event)
+        p.tpf_idx = -1;
         cudaSetDevice(lead.runtime);
-        NCCK(cudaEventSynchronize(lead.ev_req[p.slot]));
+        if (tpf_idx >= 0) {
+            tpf_host_wait_req(tpf_idx, p.tpf_val);
+        } else {
+            NCCK(cudaEventSynchronize(lead.ev_req[p.slot]));
+        }
         ++ssd_late_blocks_;
         ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: prompt batches only - nothing is pending in a round)
         std::vector<int32_t> miss;
@@ -34146,6 +34345,14 @@ class cuda_backend final : public backend {
             ssd_stage_commit(lead, jobs, dirty_layers, p.st, /*reads_first=*/false);
             helper_second_pass(l, miss, p.lat, p.ids, p.wts, p.out, p.T, p.slot, p.copy_out, p.lat_bytes);
         }
+#if !defined(MAYA_USE_SYCL)
+        if (tpf_idx >= 0) {   // (the helper's answer is complete after its queue so far: the done flag follows it)
+            DevCtx & helper = devs_[(size_t) helper_di_];
+            cudaSetDevice(helper.runtime);
+            tpf_signal_kernel<<<1, 1, 0, helper.stream>>>(tpf_word(-1, tpf_idx, true), p.tpf_val);
+            NCCK(cudaGetLastError());
+        }
+#endif
         ssd_ahead_post(l, p.T);   // (the request event covers the guess's copy: it was queued before the request)
         cudaSetDevice(cur.runtime);
     }
@@ -34775,6 +34982,9 @@ class cuda_backend final : public backend {
         DevCtx & lead   = devs_[(size_t) l.di];
         DevCtx & helper = devs_[(size_t) helper_di_];
         HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
+        if (tpf_on_ && (size_t) l.exch_idx < tpf_live_.size()) {   // (MAYA_NC_TP_FLAG_SYNC: this one goes by event)
+            tpf_live_[(size_t) l.exch_idx] = 0;
+        }
 
         // 1. Router + latent_down on Lead (both read ONLY w.shortcut — fuse into 1 launch for T<=8)
         bool fused_rl = false;
@@ -34975,6 +35185,7 @@ class cuda_backend final : public backend {
                 ssd_late_.out = h_out_d;
                 ssd_late_.copy_out = !(mixed_zerocopy_ && ex.d_helper_req);
                 ssd_late_.lat_bytes = lat_bytes;
+                ssd_late_.tpf_idx = -1;
             }
         }
         if (ssd_late && !ssd_late_.active) {   // (the staging was skipped for a pass that did not take the tables)
@@ -34987,6 +35198,108 @@ class cuda_backend final : public backend {
 
         // Restore Lead as active device
         cudaSetDevice(lead.runtime);
+    }
+
+    // MAYA_NC_TP_FLAG_SYNC=1: dispatch_moe_router_and_helper of the first lead card for a block that tpf_layer_ok
+    // passed.  The router and the latent in the same launches and order; the request packed straight into the
+    // exchange slot's host memory with its flag raised by the same launch (tpf_pack_req_signal_kernel); the helper's
+    // queue gets the wait for that flag, its table pass (the call the event path makes, on the same inputs) and the
+    // done flag - at once, or, for a block with NVMe experts, after the late check (resolve_ssd_late).  Nothing here
+    // waits: neither the host nor a stream depends on an event.  The joins wait on the done flag in a kernel
+    // (finish_helper_moe, tpmx_routed_norm).
+    void tpf_dispatch(LayerGpu & l, Workspace & w, int T, int slot, cudaStream_t st) {
+#if !defined(MAYA_USE_SYCL)
+        if (!routed_experts_supported(l)) {
+            throw error("cuda backend: unsupported routed expert type (" +
+                        std::string(type_name(l.ffn_up_exps.type)) + "/" +
+                        std::string(type_name(l.ffn_down_exps.type)) + ")");
+        }
+        DevCtx & lead   = devs_[(size_t) l.di];
+        DevCtx & helper = devs_[(size_t) helper_di_];
+        HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
+        const int idx = l.exch_idx;
+
+        bool fused_rl = false;
+        if (l.ffn_gate_inp.type == T_BF16 && l.ffn_latent_down.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 2;
+            p.W[0] = reinterpret_cast<const uint16_t *>(l.ffn_gate_inp.d);
+            p.y[0] = w.router_logits; p.n_out[0] = (int) l.ffn_gate_inp.n_out; p.y_stride[0] = (int) n_exp_;
+            p.W[1] = reinterpret_cast<const uint16_t *>(l.ffn_latent_down.d);
+            p.y[1] = w.latent;        p.n_out[1] = (int) l.ffn_latent_down.n_out; p.y_stride[1] = (int) L_;
+            p.cum_out[0] = 0; p.cum_out[1] = p.n_out[0]; p.cum_out[2] = p.n_out[0] + p.n_out[1];
+            fused_rl = try_launch_bf16_fused(w, p, w.shortcut, (int) E_, (int) E_, T, st);
+        }
+        if (!fused_rl) {
+            launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
+                        has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
+        }
+        if (n_exp_ <= 512) {
+            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                      m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+        } else {
+            router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
+                                                     m_.hp.router_bias_space == "logit" ? 1 : 0,
+                                                     m_.hp.expert_weights_scale, w.router_ids, w.router_wts);
+        }
+        NCCK(cudaGetLastError());
+        rs_tick(RS_ROUTE, st);
+        complete_ssd_split();     // (as in dispatch_moe_router_and_helper: nothing is left open before this block's
+        resolve_ssd_late(lead);   //  pass goes out - an open late check also raises its own done flag here)
+        const bool ssd_late = l.has_ssd;   // (tpf_layer_ok: an NVMe block here is a late-check one)
+        if (ssd_ahead_on_) { ssd_ahead_launch_guess(l, w, T, st); }
+        rs_tick(RS_SSD, st);
+        if (!fused_rl) {
+            const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_);
+            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
+        }
+
+        const int n_lat = T * (int) L_;
+        const int n_kw  = T * (int) k_;
+        const uint32_t val = ++tpf_val_[(size_t) idx];
+        tpf_live_[(size_t) idx] = 1;
+        ++tpf_blocks_;
+        tpf_pack_req_signal_kernel<<<1, 256, 0, st>>>(w.latent, w.router_ids, w.router_wts, n_lat, n_kw,
+                                                       ex.d_lead_req, tpf_word(0, idx, false), val);
+        NCCK(cudaGetLastError());
+        l.last_T_recorded = T;
+        l.has_ids_pending = true;
+        l.last_req_bf16   = false;
+
+        cudaSetDevice(helper.runtime);
+        Workspace & hw = helper.ws;
+        const float *   h_lat_d = reinterpret_cast<const float *>(ex.d_helper_req);
+        const int32_t * h_ids_d = reinterpret_cast<const int32_t *>(ex.d_helper_req + n_lat);
+        const float *   h_wts_d = reinterpret_cast<const float *>(ex.d_helper_req + n_lat + n_kw);
+        tpf_wait_kernel<<<1, 1, 0, helper.stream>>>(tpf_word(-1, idx, false), val);
+        NCCK(cudaGetLastError());
+        launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.helper_up_table_d, l.helper_dn_table_d,
+                                hw, h_lat_d, h_ids_d, h_wts_d, ex.d_helper_out, T, helper.stream,
+                                (int) (l.n_helper_tbl > 0 ? l.n_helper_tbl : l.n_helper_exp), nullptr);
+        if (ssd_late) {
+            ssd_late_.active = true;
+            ssd_late_.l = &l;
+            ssd_late_.T = T;
+            ssd_late_.slot = slot;
+            ssd_late_.st = st;
+            ssd_late_.h_ids = reinterpret_cast<const int32_t *>(ex.h_req + n_lat);
+            ssd_late_.lat = h_lat_d;
+            ssd_late_.ids = h_ids_d;
+            ssd_late_.wts = h_wts_d;
+            ssd_late_.out = ex.d_helper_out;
+            ssd_late_.copy_out = false;
+            ssd_late_.lat_bytes = (size_t) n_lat * sizeof(float);
+            ssd_late_.tpf_idx = idx;
+            ssd_late_.tpf_val = val;
+        } else {
+            tpf_signal_kernel<<<1, 1, 0, helper.stream>>>(tpf_word(-1, idx, true), val);
+            NCCK(cudaGetLastError());
+        }
+        cudaSetDevice(lead.runtime);
+#else
+        (void) l; (void) w; (void) T; (void) slot; (void) st;
+#endif
     }
 
     // tp_partial (tensor-parallel leads + helper, tpmx_experts): l is the block's primary on the first card.  The
@@ -35067,6 +35380,12 @@ class cuda_backend final : public backend {
         (void) use_flag_sync;
 #endif
         if (!rmsnorm_done) {
+#if !defined(MAYA_USE_SYCL)
+            if (tp_partial && tpf_live(l.exch_idx)) {   // MAYA_NC_TP_FLAG_SYNC: the helper's done flag, in a kernel
+                tpf_wait_kernel<<<1, 1, 0, st>>>(tpf_word(0, l.exch_idx, true), tpf_val_[(size_t) l.exch_idx]);
+                NCCK(cudaGetLastError());
+            } else
+#endif
             if (mixed_sync_host_) {
                 cudaSetDevice(helper.runtime);
                 NCCK(cudaEventSynchronize(helper.ev_done[slot]));
@@ -40981,7 +41300,12 @@ class cuda_backend final : public backend {
         cudaSetDevice(d0.runtime);
         const int slot = exch_slot_;
         exch_slot_ ^= 1;
-        dispatch_moe_router_and_helper(lv[0], d0.ws, T, slot, d0.stream);
+        if (tpf_layer_ok(lv[0], T)) {   // MAYA_NC_TP_FLAG_SYNC=1
+            tpf_dispatch(lv[0], d0.ws, T, slot, d0.stream);
+        } else {
+            if (tpf_on_ && T <= 8) { ++tpf_other_; }
+            dispatch_moe_router_and_helper(lv[0], d0.ws, T, slot, d0.stream);
+        }
         if (tp_ids_check_ > 0 && tp_ids_checked_ < (uint64_t) tp_ids_check_) { tpmx_check_ids(lv[0], T); }
         tpmx_rs_sync(RS_ROUTE);
         return slot;
@@ -41033,7 +41357,17 @@ class cuda_backend final : public backend {
             return;
         }
         DevCtx & helper = devs_[(size_t) helper_di_];
-        const HelperExchSlot & ex = exch_[(size_t) (l.is_mtp ? mtp_tp_[0] : layers_tp_[l.layer_idx][0]).exch_idx];
+        const int ex_idx = (l.is_mtp ? mtp_tp_[0] : layers_tp_[l.layer_idx][0]).exch_idx;
+        const HelperExchSlot & ex = exch_[(size_t) ex_idx];
+#if !defined(MAYA_USE_SYCL)
+        if (tpf_live(ex_idx)) {   // MAYA_NC_TP_FLAG_SYNC: the wait for the done flag inside the norm's launch
+            tpf_rmsnorm_add_wait_kernel<<<T, 256, 0, st>>>(w.routed, ex.d_tp_out[di], l.ffn_routed_norm,
+                                                           w.routed_norm, (int) L_, rms_eps_,
+                                                           tpf_word(di, ex_idx, true), tpf_val_[(size_t) ex_idx]);
+            NCCK(cudaGetLastError());
+            return;
+        }
+#endif
         if (mixed_sync_host_) {
             cudaSetDevice(helper.runtime);
             NCCK(cudaEventSynchronize(helper.ev_done[late_slot]));
