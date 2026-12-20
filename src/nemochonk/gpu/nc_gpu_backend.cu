@@ -20062,6 +20062,13 @@ struct DevCtx {
     cudaStream_t exp_stream = nullptr;
     cudaEvent_t  ev_exp_fork = nullptr;
     cudaEvent_t  ev_exp_join = nullptr;
+    // (and the buffers the early experts write, for rounds of at most MAYA_NC_TP_EXP_OVERLAP_ROWS rows - outside the
+    //  workspace's phase arena, whose buf_a / routed / exp_up / pair list overlay the mixers' scratch)
+    float *      ovl_buf_a = nullptr;
+    float *      ovl_routed = nullptr;
+    float *      ovl_exp_up = nullptr;
+    size_t       ovl_exp_up_cap = 0;
+    int32_t *    ovl_pairs = nullptr;
     cudaEvent_t  ev_req[2]  = {nullptr, nullptr};
     cudaEvent_t  ev_done[2] = {nullptr, nullptr};
     cudaStream_t copy_d2h_stream = nullptr;
@@ -20412,7 +20419,20 @@ class cuda_backend final : public backend {
         }
         tpmx_late_part_ = tp_mixed_ && env_flag("MAYA_NC_MOE_LATE_PART") == 1;
 #if !defined(MAYA_USE_SYCL)
-        tpx_want_ = tp_mixed_ && env_flag("MAYA_NC_TP_EXP_OVERLAP") == 1;   // (the workspaces size for it below)
+        // MAYA_NC_TP_EXP_OVERLAP: decided here, before the workspaces are sized (their small expert buffers).  Not with
+        // MAYA_NC_EXL3_DOWN_SPLIT(_UMA): its slice count follows the room behind exp_up, which differs there
+        if (tp_mixed_ && env_flag("MAYA_NC_TP_EXP_OVERLAP") == 1) {
+            const char * ds = std::getenv("MAYA_NC_EXL3_DOWN_SPLIT");
+            const char * du = std::getenv("MAYA_NC_EXL3_DOWN_SPLIT_UMA");
+            if ((ds != nullptr && std::atoi(ds) >= 2) || (du != nullptr && std::atoi(du) >= 2)) {
+                std::fprintf(stderr, "nemochonk: MAYA_NC_TP_EXP_OVERLAP=1 ignored: not with MAYA_NC_EXL3_DOWN_SPLIT\n");
+            } else {
+                tpx_want_ = true;
+                if (const char * r = std::getenv("MAYA_NC_TP_EXP_OVERLAP_ROWS")) {
+                    tpx_rows_ = std::max(1, std::min(std::atoi(r), 1024));
+                }
+            }
+        }
 #endif
         if (tpmx_late_part_) {
             std::fprintf(stderr, "nemochonk: MAYA_NC_MOE_LATE_PART: a decode MoE block's card partials are all-reduced "
@@ -24947,7 +24967,6 @@ class cuda_backend final : public backend {
         // MAYA_NC_TP_FLAG_SYNC: after the tensor-parallel load (the exchange slots exist then; init_helper_exchange)
         if (tp_ && tp_mixed_) { init_tp_flags(); }
         if (tp_ && tp_mixed_) { init_decode_nosync(); }   // (MAYA_NC_DECODE_NOSYNC)
-        if (tp_ && tp_mixed_) { init_exp_overlap(); }     // (MAYA_NC_TP_EXP_OVERLAP, MAYA_NC_LAUNCH_FIRST)
         report_tp_nvme_blocks();
         weights_bytes_ = uploaded_vram;
         ram_bytes_ += ram_bytes_pinned;
@@ -25074,12 +25093,9 @@ class cuda_backend final : public backend {
                 : 0ull;
             const uint64_t nowmma_extra_b = 0ull;
 #endif
-            // MAYA_NC_TP_EXP_OVERLAP: a lead card's expert buffers outside the phase arena (the workspaces below)
-            const size_t ovl_fl = (tpx_want_ && tp_m && mixed_helper_)
-                ? align64((size_t) bm * buf_sz) + align64((size_t) bm * L_) + align64(exp_up_fl) +
-                  align64((size_t) bm * std::max<uint32_t>(1, k_))
-                : 0u;
-            return (uint64_t) (ded_fl + attn_fl + log_fl + ovl_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20) +
+            // MAYA_NC_TP_EXP_OVERLAP: a lead card's small expert buffers for the rounds that overlap
+            const uint64_t ovl_b = (tpx_want_ && tp_m && mixed_helper_) ? tpx_ws_bytes(std::min(tpx_rows_, bm)) : 0ull;
+            return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ovl_b + ar_vram_b + nowmma_extra_b + (16ull << 20) +
                    (d.dense_exl3_n > 0 ? dense_exl3_ws_bytes() : 0ull) +
                    ((d.has_wmma && dev_runs_split(di_idx)) ? split_ws_bytes(bm) : 0ull);
         };
@@ -25602,16 +25618,13 @@ class cuda_backend final : public backend {
                 w.latent      = w.take((size_t) batch_max_ * L_);
                 w.router_wts  = w.take((size_t) batch_max_ * std::max<uint32_t>(1, k_));
                 w.router_ids  = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
-                if (tpx_want_ && tp_m) {
-                    // MAYA_NC_TP_EXP_OVERLAP: the routed experts of a block run beside its mixer (tpmx_experts_early),
-                    // so what they write - the down slots (buf_a), the up rows (exp_up), the pair lists and the
-                    // partial sum (routed) - may not share the arena with the mixers' scratch (qkv, conv, gate, the
-                    // indexer's and the attention's rows, which buf_a / routed / exp_up overlay above).  The shared
-                    // expert's middle rows (buf_a) and the routed norm follow the join, as before
-                    w.buf_a            = w.take((size_t) batch_max_ * buf_sz);
-                    w.routed           = w.take((size_t) batch_max_ * L_);
-                    w.exp_up           = w.take(exp_up_fl);
-                    w.moe_sorted_pairs = w.take_i((size_t) batch_max_ * std::max<uint32_t>(1, k_));
+                if (tpx_want_ && tp_m) {   // (MAYA_NC_TP_EXP_OVERLAP: see tpx_ws_bytes)
+                    const size_t rows = (size_t) std::min(tpx_rows_, batch_max_);
+                    d.ovl_buf_a      = w.take(rows * buf_sz);
+                    d.ovl_routed     = w.take(rows * (size_t) L_);
+                    d.ovl_exp_up_cap = rows * (size_t) std::max<uint32_t>(1, k_) * (size_t) fx_w;
+                    d.ovl_exp_up     = w.take(d.ovl_exp_up_cap);
+                    d.ovl_pairs      = w.take_i(rows * (size_t) std::max<uint32_t>(1, k_));
                 }
             } else if (cpu_moe_) {
                 // Keep latent/router_wts/router_ids/moe_sorted_pairs persistent across Mixer so prefill_early
@@ -25848,6 +25861,8 @@ class cuda_backend final : public backend {
             }
 #endif
         }
+        // MAYA_NC_TP_EXP_OVERLAP, MAYA_NC_LAUNCH_FIRST: after the workspaces (the overlap's small buffers are in them)
+        if (tp_ && tp_mixed_) { init_exp_overlap(); }
         // MAYA_NC_PROMPT_SUBBATCH=S (2..16): S - 1 more buffers of a batch's rows' streams on every tensor-parallel card
         // of the MAYA_NC_TP_MIXED layout, for the layer-major prompt step (run_prompt_layer_major_tp).  They come after
         // the expert room and the workspaces: when they do not fit, the knob is off (said on stderr) - lower
@@ -28873,7 +28888,9 @@ class cuda_backend final : public backend {
     // the FFN read; the card's stream waits for them before the shared expert (tpmx_experts).  tpx_early_: the cards
     // whose experts of the block in flight went out early (bit di)
     bool     tpx_ovl_ = false;
-    bool     tpx_want_ = false;   // (asked for, with MAYA_NC_TP_MIXED=1: a lead card's expert buffers leave the arena)
+    bool     tpx_want_ = false;   // (asked for and allowed: the lead cards get the small buffers below)
+    int      tpx_rows_ = 64;      // MAYA_NC_TP_EXP_OVERLAP_ROWS: the largest round that overlaps (decode, verify windows)
+    bool     tpx_swapped_ = false;   // (this block's lead workspaces point at the small buffers)
     uint32_t tpx_early_ = 0;
     uint64_t tpx_blocks_ = 0, tpx_plain_ = 0;   // (blocks that went early / MoE blocks that did not: timed, not EXL3)
     // MAYA_NC_LAUNCH_FIRST=1 (with MAYA_NC_PROMPT_SUBBATCH): between two sub-batches of a block the host waits for
@@ -29751,7 +29768,8 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_SYCL)
         std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP=1 ignored: not on SYCL\n");
 #else
-        if (!tpx_want_ || !tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || tp_n_ < 1 || tp_n_ > 32) {
+        if (!tpx_want_) { return; }   // (said at load)
+        if (!tp_mixed_ || !mixed_helper_ || helper_di_ < 0 || tp_n_ < 1 || tp_n_ > 32 || devs_[0].ovl_buf_a == nullptr) {
             std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP=1 ignored: no tensor-parallel leads + helper "
                                  "layout\n");
             return;
@@ -29768,6 +29786,9 @@ class cuda_backend final : public backend {
         std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP: a trunk MoE block's lead-card experts run on a "
                              "stream of their own beside the mixer and its all-reduce%s\n",
                      exl3_experts_ ? "" : " (only EXL3 experts take it: this model's run as before)");
+        std::fprintf(stderr, "maya-nemochonk: MAYA_NC_TP_EXP_OVERLAP: rounds of at most %d rows (MAYA_NC_TP_EXP_OVERLAP_ROWS); "
+                             "their expert buffers %.1f MiB a card\n", std::min(tpx_rows_, batch_max_),
+                     (double) tpx_ws_bytes(std::min(tpx_rows_, batch_max_)) / 1048576.0);
 #endif
     }
 
@@ -42285,9 +42306,51 @@ class cuda_backend final : public backend {
     // sync the card's stream only).  A card without experts of its own, and the first card when the helper runs every
     // pick, launch nothing here (tpmx_experts / finish_helper_moe do their memsets as before).  The sums are the same
     // kernels on the same inputs into the same buffers, joined before the next reader: bit-identical
+    // MAYA_NC_TP_EXP_OVERLAP: the small expert buffers of a lead card for rounds of up to `rows` rows - buf_a (the
+    // down slots, k x latent, and the shared expert's middle rows), routed, exp_up (the EXL3 up rows, k x width
+    // floats a row), the pair list - in bytes.  The lead cards hold whole experts: the full width
+    uint64_t tpx_ws_bytes(int rows) const {
+        const uint64_t r = (uint64_t) std::max(rows, 0), k = std::max<uint32_t>(1, k_);
+        const uint64_t buf_sz = (uint64_t) std::max<int64_t>({tp_ ? devs_[0].sh.fd_n : (int64_t) Fdense_, Fx_,
+                                                              (int64_t) k * L_, 1});
+        return (r * buf_sz + r * (uint64_t) L_ + r * k * (uint64_t) Fx_) * sizeof(float) + r * k * sizeof(int32_t);
+    }
+    // A block's swap of the lead workspaces' buf_a / routed / exp_up / pair list to the small buffers, undone when the
+    // block's loop iteration ends (every reader of those buffers in the block - experts, shared expert, pair
+    // all-reduce, routed norm - runs in between; the next block and the prompt batches see the arena's again)
+    struct TpxSwap {
+        cuda_backend & be;
+        bool on = false;
+        float * buf_a[kMaxTpDevs] = {}, * routed[kMaxTpDevs] = {}, * exp_up[kMaxTpDevs] = {};
+        size_t cap[kMaxTpDevs] = {};
+        int32_t * pairs[kMaxTpDevs] = {};
+        explicit TpxSwap(cuda_backend & b) : be(b) {}
+        void arm() {
+            for (int di = 0; di < be.tp_n_ && di < kMaxTpDevs; ++di) {
+                DevCtx & d = be.devs_[(size_t) di];
+                Workspace & w = d.ws;
+                buf_a[di] = w.buf_a; routed[di] = w.routed; exp_up[di] = w.exp_up; cap[di] = w.exp_up_cap;
+                pairs[di] = w.moe_sorted_pairs;
+                w.buf_a = d.ovl_buf_a; w.routed = d.ovl_routed; w.exp_up = d.ovl_exp_up;
+                w.exp_up_cap = d.ovl_exp_up_cap; w.moe_sorted_pairs = d.ovl_pairs;
+            }
+            on = true;
+            be.tpx_swapped_ = true;
+        }
+        ~TpxSwap() {
+            if (!on) { return; }
+            for (int di = 0; di < be.tp_n_ && di < kMaxTpDevs; ++di) {
+                Workspace & w = be.devs_[(size_t) di].ws;
+                w.buf_a = buf_a[di]; w.routed = routed[di]; w.exp_up = exp_up[di]; w.exp_up_cap = cap[di];
+                w.moe_sorted_pairs = pairs[di];
+            }
+            be.tpx_swapped_ = false;
+        }
+    };
+
     void tpmx_experts_early(std::vector<LayerGpu> & lv, int T) {
         tpx_early_ = 0;
-        if (!tpx_ovl_) { return; }
+        if (!tpx_ovl_ || !tpx_swapped_) { return; }
         if (rs_on_ || !exl3_layer(lv[0])) {
             ++tpx_plain_;
             return;
@@ -43229,6 +43292,7 @@ class cuda_backend final : public backend {
         static const bool p2p_ar_overlap_en = (ar_overlap_en && env_flag("MAYA_NC_P2P_AR_OVERLAP") != 0);
         for (uint32_t il = il_lo; il < std::min<uint32_t>(il_hi, n_layer_); ++il) {
             if (il > il_lo) { ns_check_launches(il - 1u); }   // (MAYA_NC_DECODE_NOSYNC: the block before, one check)
+            TpxSwap tpx_swap(*this);   // (MAYA_NC_TP_EXP_OVERLAP: armed below for a MoE block of a small round)
             const bool layer_ablate = do_ablate && ablate_scale_[il] != 0.0f;
             const bool split_ww     = layer_ablate || cap_writes;
             const bool is_moe       = (layers_tp_[il][0].ffn == ffn_kind::moe);
@@ -43290,7 +43354,12 @@ class cuda_backend final : public backend {
                 if (rs_tp) { tpmx_rs_sync(RS_READ); }
                 if (tpmx_moe) {
                     tpmx_slot = tpmx_route(layers_tp_[il], T);
-                    tpmx_experts_early(layers_tp_[il], T);   // (MAYA_NC_TP_EXP_OVERLAP)
+                    // (MAYA_NC_TP_EXP_OVERLAP: a round of at most MAYA_NC_TP_EXP_OVERLAP_ROWS rows; the router and the
+                    //  latent above write neither of the swapped buffers)
+                    if (tpx_ovl_ && T <= std::min(tpx_rows_, batch_max_) && !rs_on_ && exl3_layer(layers_tp_[il][0])) {
+                        tpx_swap.arm();
+                    }
+                    tpmx_experts_early(layers_tp_[il], T);
                 }
             }
             for (int di = 0; di < tp_n_; ++di) {
