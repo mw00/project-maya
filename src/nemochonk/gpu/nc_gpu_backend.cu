@@ -40991,8 +40991,12 @@ class cuda_backend final : public backend {
         // the WMMA kernel (queries rounded to F16), batches of idx_batch_cap rows (or MAYA_NC_SPARSE_ROWS)
 #if defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
         static const bool idx_wmma8_env = (env_flag("MAYA_NC_IDX_WMMA8") == 1);
-        const bool wmma8 = idx_wmma8_env && w.has_wmma && !use_d_pos0 && T > kVerifyWindow && Ih_ == 8u &&
-                           Id_ == 128u && idx_mode == 1;
+        // MAYA_NC_IDX_WMMA8_DECODE=1: the decode and verify steps' rows too (up to kVerifyWindow, outside a captured
+        // graph): the scalar kernel reduces each of the 8 heads' dots across the warp - at 1M positions the indexer
+        // was 22 ms of a token's ~45 ms on each card (363b), its keys read at a fraction of the card's bandwidth
+        static const bool idx_wmma8_dec = (env_flag("MAYA_NC_IDX_WMMA8_DECODE") == 1);
+        const bool wmma8 = idx_wmma8_env && w.has_wmma && !use_d_pos0 && (T > kVerifyWindow || idx_wmma8_dec) &&
+                           Ih_ == 8u && Id_ == 128u && idx_mode == 1;
 #else
         const bool wmma8 = false;
 #endif
