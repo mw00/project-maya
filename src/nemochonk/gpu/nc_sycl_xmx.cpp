@@ -1320,6 +1320,7 @@ bool xmx_moe_supported(sycl::queue & q) {
         const ex::architecture a = d.get_info<ex::info::device::architecture>();
         switch (a) {
             case ex::architecture::intel_gpu_bmg_g21:
+            case ex::architecture::intel_gpu_bmg_g31:
             case ex::architecture::intel_gpu_lnl_m:
             case ex::architecture::intel_gpu_pvc:
                 return true;

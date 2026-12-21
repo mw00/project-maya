@@ -21,6 +21,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <utility>
@@ -117,6 +118,7 @@ struct q4g_ops_base::impl {
         bool             live = false;
     };
     struct alloc_entry {
+        void * registered_base = nullptr;  // unregister the original address, never its device alias
         uintptr_t end  = 0;  // one past the last byte
         q4_mem    kind = q4_mem::device;
         int       dev  = 0;
@@ -181,6 +183,22 @@ struct q4g_ops_base::impl {
         return graphs[(size_t) g];
     }
 
+#if defined(Q4_GPU_CUDA)
+    static constexpr std::align_val_t kv_alignment{4096};
+
+    // The context owns failed unregistrations until shutdown, including partially constructed mappings.
+    void release_registered(void * alias, int dev) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = allocs.find(reinterpret_cast<uintptr_t>(alias));
+        if (it == allocs.end() || !it->second.registered_base || it->second.dev != dev)
+            throw q4::error("q4g_ctx: invalid registered KV mapping");
+        void * host = it->second.registered_base;
+        Q4G_CTX(Q4G(HostUnregister)(host));
+        allocs.erase(it);
+        ::operator delete(host, kv_alignment);
+    }
+#endif
+
     void release_all() {
         for (dev_ctx & d : devs) {
             (void) Q4G(SetDevice)(d.rt);
@@ -211,6 +229,19 @@ struct q4g_ops_base::impl {
         }
         graphs.clear();
         evs.clear();
+#if defined(Q4_GPU_CUDA)
+        for (auto it = allocs.begin(); it != allocs.end();) {
+            const auto entry = *it++;
+            if (!entry.second.registered_base) continue;
+            try {
+                use(entry.second.dev);
+                release_registered(reinterpret_cast<void *>(entry.first), entry.second.dev);
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "maya-qwen4moe: retaining registered KV allocation until process exit: %s\n",
+                             e.what());
+            }
+        }
+#endif
         (void) Q4G(GetLastError)();
     }
 };
@@ -552,6 +583,7 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
     const size_t n = bytes ? bytes : 1;
     void *       p = nullptr;
     q4g_error_t  e = Q4G(Success);
+    impl::alloc_entry a;
     switch (kind) {
         case q4_mem::device:
             e = Q4G(Malloc)(&p, n);
@@ -562,6 +594,43 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
         case q4_mem::host_mapped:
             e = q4g_malloc_host_mapped(&p, n);
             break;
+        case q4_mem::host_registered:
+#if defined(Q4_GPU_CUDA)
+            // Reserve the tracking node before registration. Use the host key until the alias is known.
+            a.dev = dev;
+            a.kind = kind;
+            a.registered_base = ::operator new(n, impl::kv_alignment);
+            try {
+                std::lock_guard<std::mutex> lk(p_->mu);
+                p_->allocs.emplace(reinterpret_cast<uintptr_t>(a.registered_base), a);
+            } catch (...) {
+                ::operator delete(a.registered_base, impl::kv_alignment);
+                throw;
+            }
+            e = Q4G(HostRegister)(a.registered_base, n, Q4G(HostRegisterMapped) | Q4G(HostRegisterPortable));
+            if (e != Q4G(Success)) {
+                std::lock_guard<std::mutex> lk(p_->mu);
+                p_->allocs.erase(reinterpret_cast<uintptr_t>(a.registered_base));
+                ::operator delete(a.registered_base, impl::kv_alignment);
+                (void) Q4G(GetLastError)();
+                ctx_fail("KV host registration", e);
+            }
+            e = q4g_host_device_ptr(&p, a.registered_base);
+            if (e != Q4G(Success) || !p) {
+                p_->release_registered(a.registered_base, dev);
+                ctx_fail("KV host mapping", e);
+            }
+            {
+                std::lock_guard<std::mutex> lk(p_->mu);
+                auto node = p_->allocs.extract(reinterpret_cast<uintptr_t>(a.registered_base));
+                node.key() = reinterpret_cast<uintptr_t>(p);
+                node.mapped().end = node.key() + n;
+                p_->allocs.insert(std::move(node));
+            }
+            return p;
+#else
+            throw q4::error("q4g_ctx: registered KV backing requires CUDA");
+#endif
     }
     if (e != Q4G(Success) || p == nullptr) {
         (void) Q4G(GetLastError)();
@@ -570,7 +639,6 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
                         " memory on device " + std::to_string(dev) + " (" + p_->devs[(size_t) dev].info.name +
                         "): " + Q4G(GetErrorString)(e));
     }
-    impl::alloc_entry a;
     a.end  = reinterpret_cast<uintptr_t>(p) + n;
     a.kind = kind;
     a.dev  = dev;
@@ -587,6 +655,12 @@ void q4g_ops_base::release(int dev, void * p, q4_mem kind) {
     }
     p_->check_dev(dev);
     p_->use(dev);
+#if defined(Q4_GPU_CUDA)
+    if (kind == q4_mem::host_registered) {
+        p_->release_registered(p, dev);
+        return;
+    }
+#endif
     {
         std::lock_guard<std::mutex> lk(p_->mu);
         p_->allocs.erase(reinterpret_cast<uintptr_t>(p));
@@ -596,6 +670,13 @@ void q4g_ops_base::release(int dev, void * p, q4_mem kind) {
     } else {
         Q4G_CTX(q4g_free_host(p));
     }
+}
+
+void * q4g_ops_base::mapped_host_base(void * mapping) const {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    const auto it = p_->allocs.find(reinterpret_cast<uintptr_t>(mapping));
+    if (it == p_->allocs.end()) throw q4::error("KV DMA: unknown host mapping");
+    return it->second.registered_base ? it->second.registered_base : mapping;
 }
 
 void q4g_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_t n) {

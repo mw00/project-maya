@@ -62,6 +62,7 @@ private:
     bool send_all(const void* p, size_t n);
     bool recv_all(void* p, size_t n);
     long long fd_ = -1, lfd_ = -1;
+    uint32_t allowed_peer_ = 0;   // listener's front, in network byte order (0: any)
     std::string err_, peer_;
 };
 

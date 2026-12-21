@@ -226,6 +226,11 @@ struct q4_fwd {
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
     uint8_t *       snap_prev = nullptr;  // optional fused restore-point snapshot at token T-2 (1 block of slot_bytes)
     uint8_t *       pages = nullptr;
+    uint8_t *       dma_host = nullptr;
+    const q4_kv_pages * dma_pages = nullptr;
+    uint8_t *       clock_base = nullptr;
+    bool            clock_prefetch = true;
+    uint8_t *       ring = nullptr;       // FP16 precision windows for this partition's slots
     uint8_t *       ram_pages = nullptr;  // hybrid KV: pinned/mapped RAM pool for page p >= vram_pages
     int32_t         vram_pages = 0;       // pages [0 .. vram_pages-1] in `pages`, [vram_pages..] in `ram_pages`
     const int32_t * page_tab = nullptr;   // [n_slots][max_pages]
@@ -244,6 +249,7 @@ struct q4_fwd {
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
+    bool tap_mixed = false; // capture the attention HC mixer output instead of the stream mean
     // optional hook invoked right before the PLE layer runs (overlaps host PLE decode + H2D with earlier layers)
     std::function<void()> before_ple;
 };
