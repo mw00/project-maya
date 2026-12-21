@@ -36369,9 +36369,11 @@ class cuda_backend final : public backend {
         LayerGpu * nxp = pf ? ssd_next_moe(l) : &prim_layer(l.layer_idx + 1);
         if (nxp == nullptr) { return; }
         LayerGpu & nx = *nxp;
-        // (a BF16 gate: its GEMV / GEMM writes no quantised copy of the input that a later matrix could reuse)
+        // (a BF16 or F32 gate - Mistral 5 Flash packs its routers in F32: their GEMV / GEMM writes no quantised copy
+        //  of the input that a later matrix could reuse)
         if (nx.ffn != ffn_kind::moe || !nx.has_ssd || nx.di != l.di || nx.ffn_gate_inp.d == nullptr ||
-            nx.ffn_gate_inp.type != T_BF16 || nx.ffn_gate_inp.n_out != (int64_t) n_exp_) {
+            (nx.ffn_gate_inp.type != T_BF16 && nx.ffn_gate_inp.type != T_F32) ||
+            nx.ffn_gate_inp.n_out != (int64_t) n_exp_) {
             return;
         }
         const size_t n_sel = (size_t) T * (size_t) k_;
