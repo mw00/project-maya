@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -914,6 +916,20 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
         out.ram_bytes          = kv_stream_mul_sat(kv_ram_per_layer(idx_host), n_kv_layers);
     };
 
+    // MAYA_NC_KV_IDX_HOST: tri-state override for idx_k placement (unset/invalid = legacy planner choice).
+    // "1"/"true"/"on" forces the indexer cache into pinned host RAM (0 VRAM bytes; saves kv_full_i_b per
+    // sparse layer per sequence on every device), "0"/"false"/"off" forces it to stay in VRAM. Explicit
+    // mode applies it unconditionally (the user asked for streaming explicitly); auto mode honours it as a
+    // candidate restriction but still respects host_kv_cap. NOTE the host cost is replicated per TP shard
+    // in the backend (one pinned mirror per layer x sequence x TP rank), so check total RAM before forcing.
+    const int kv_idx_host_env = [] {
+        const char * e = std::getenv("MAYA_NC_KV_IDX_HOST");
+        if (!e || !*e) { return -1; }
+        if (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 || std::strcmp(e, "on") == 0) { return 1; }
+        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 || std::strcmp(e, "off") == 0) { return 0; }
+        return -1;
+    }();
+
     if (in.kv_stream_req == 1) {
         const int64_t R = in.kv_resident_req > 0 ? in.kv_resident_req : 32768;
         if (in.n_ctx > R) {
@@ -926,6 +942,7 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
                     idx_host = true;
                 }
             }
+            if (kv_idx_host_env >= 0) { idx_host = kv_idx_host_env == 1; }
             fill_enable(R, idx_host, "explicit", false);
         }
         return out;
@@ -953,7 +970,8 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
             // Trigger A: resident per-card placement failed -> evaluate host-budgeted auto-fit candidates
             // using the exact same per-card placement preflight before any expert-gain threshold.
             for (int ih = 0; ih < 2; ++ih) {
-                const bool     idx_h    = (ih == 1);
+                const bool idx_h = (ih == 1);
+                if (kv_idx_host_env >= 0 && idx_h != (kv_idx_host_env == 1)) { continue; }
                 const uint64_t ram_need = kv_stream_mul_sat(kv_ram_per_layer(idx_h), n_kv_layers);
                 if (ram_need > in.host_kv_cap) {
                     continue;
@@ -980,6 +998,7 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
                 kv_stream_mul_sat(kv_stream_mul_sat(kv_full_i_b, static_cast<uint64_t>(in.n_seq_max)), n_kv_layers);
             bool idx_h =
                 (idx_tot >= (512ull << 20)) && (resident_pf.uncapped_free_exp < kv_stream_mul_sat(idx_tot, 3ull));
+            if (kv_idx_host_env >= 0) { idx_h = kv_idx_host_env == 1; }  // host_kv_cap check below still applies
             if (idx_h && kv_stream_mul_sat(kv_ram_per_layer(true), n_kv_layers) > in.host_kv_cap) {
                 idx_h = false;
             }
