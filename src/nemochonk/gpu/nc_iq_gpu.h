@@ -163,6 +163,35 @@ bool iq_gpu_launch_moe_down_grouped_cuda_wmma_marlin_load(uint32_t type, const u
 void iq_gpu_dequant_to_f16(uint32_t type, const uint8_t * W, void * dst_f16,
                            int row0, int n_rows, int n_in, float w_scale, void * stream);
 
+// MARLIN-DENSE-DP4A (CUDA sm_70+, Q3_K/Q4_K only, env MAYA_NC_DENSE_MARLIN default OFF): dense
+// matrices are repacked ONCE at load into the same MARLIN layout as the grouped MoE path
+// ([b][rowtile][128 rows][SBPAD], SBPAD=112/144) and read by a single-weight-pass SMEM
+// double-buffered dp4a GEMM (T=1..16), instead of the warp-per-row legacy tile kernel whose
+// scalar byte-gather decode runs at ~31 GB/s on this model (see marlin-dense-dp4a-report.md).
+// Supported shapes: n_out % 128 == 0 and n_in % 256 == 0 (NO 4096 cap on n_in; e.g. attn_k
+// [3072,9216] and ffn_up [3072,12288] qualify, while ssm_alpha [3072,24] / ssm_beta [3072,72]
+// are correctly skipped). The launchers below take REPACked buffers only; callers must never
+// run a legacy-layout kernel over them (or vice versa).
+bool iq_gpu_dense_marlin_enabled();
+bool iq_gpu_dense_marlin_supported(uint32_t type, int n_in, int n_out);
+uint64_t iq_gpu_dense_marlin_rep_stride(uint32_t type, int n_in, int n_out);
+// Transpose ONE dense [n_out, n_in] matrix (legacy row-major at src, pitch src_stride) into
+// MARLIN layout at dst (pitch iq_gpu_dense_marlin_rep_stride). Async on stream.
+bool iq_gpu_dense_marlin_repack(uint32_t type, const uint8_t * src, uint8_t * dst, uint64_t src_stride,
+                                int n_in, int n_out, void * stream);
+// Dense MARLIN dp4a GEMM over a repacked matrix: y[t*y_stride + row] = Wrep[row,:] . xq[t]
+// (optional fused clamped_relu2), T=1..16. Returns false (zero side effects) on unsupported
+// type/shape/T.
+bool iq_gpu_launch_dense_marlin_dp4a(uint32_t type, const uint8_t * Wrep, const void * xq, const float * xd,
+                                     float * y, int y_stride, int n_out, int n_in, int T,
+                                     bool relu2, void * stream);
+// MARLIN-layout dequantize to FP16 for the TC prefill path over repacked dense matrices:
+// same rows/w_scale semantics as iq_gpu_dequant_to_f16 (any row0 chunk), but blk pointers are
+// formed in MARLIN addressing. Returns false on unsupported type/shape — callers must NOT fall
+// back to the legacy dequantizer over repacked buffers (it would read garbled weights).
+bool iq_gpu_dequant_to_f16_marlin(uint32_t type, const uint8_t * Wrep, void * dst_f16,
+                                  int row0, int n_rows, int n_in, int n_out, float w_scale, void * stream);
+
 // Dense / single-matrix dp4a GEMM for T <= 8 (supports Q6_K and all IQ/K types; optional fused clamped_relu2).
 void iq_gpu_launch_dense_dp4a(uint32_t type, const uint8_t * W, const void * xq, const float * xd,
                               float * y, int y_stride, int n_out, int n_in, int T,

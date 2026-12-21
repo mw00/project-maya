@@ -20567,6 +20567,11 @@ struct DevMat {
     // must opt in explicitly (see launch_moe_experts_static's marlin_load trust parameter).
     bool           marlin_load = false;
     uint64_t       marlin_rep_stride = 0;
+    // MARLIN-DENSE-DP4A (MAYA_NC_DENSE_MARLIN=1, CUDA only): this DENSE matrix was transposed
+    // once at load into MARLIN layout at pitch marlin_rep_stride (same pitch field as above,
+    // dense semantics). Only the marlin-aware launch_gemm/launch_gemv branches and
+    // iq_gpu_dequant_to_f16_marlin may read it; legacy-layout kernels must never see it.
+    bool           dense_marlin = false;
 };
 
 struct Workspace {
@@ -22541,6 +22546,46 @@ class cuda_backend final : public backend {
             dm.expert_stride = nb;
             return dm;
         };
+        // MARLIN-DENSE-DP4A load-time repack for ONE already-uploaded dense DevMat (Q3_K/Q4_K,
+        // n_out % 128 == 0, n_in % 256 == 0; env MAYA_NC_DENSE_MARLIN, default off). Allocates the
+        // repacked buffer, transposes from the legacy device copy, and (only when the legacy
+        // buffer is a tracked VRAM allocation owned by this tensor) frees it and repoints any
+        // raw_cache_ entries; UMA-direct mappings are never repacked or freed (legacy stays).
+        // On any failure the DevMat is left untouched (legacy layout, legacy dispatch).
+        auto try_dense_marlin_repack = [&](DevMat & dm, int di, uint64_t & up) {
+            if (!iq_gpu_dense_marlin_enabled() || !dm.d) { return; }
+            if (di < 0 || di >= (int) devs_.size() || devs_[(size_t) di].uma_direct) { return; }
+            if (!iq_gpu_dense_marlin_supported(dm.type, (int) dm.n_in, (int) dm.n_out)) { return; }
+            const uint64_t rep_stride = iq_gpu_dense_marlin_rep_stride(dm.type, (int) dm.n_in, (int) dm.n_out);
+            if (rep_stride == 0 || dm.expert_stride == 0) { return; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            uint8_t * dst = nullptr;
+            if (cudaMalloc(&dst, (size_t) rep_stride) != cudaSuccess) { (void) cudaGetLastError(); return; }
+            if (!iq_gpu_dense_marlin_repack(dm.type, dm.d, dst, dm.expert_stride, (int) dm.n_in, (int) dm.n_out,
+                                            (cudaStream_t) 0) ||
+                cudaStreamSynchronize((cudaStream_t) 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaFree(dst);
+                return;
+            }
+            uint8_t * old = dm.d;
+            bool tracked = false;
+            for (const auto & a : allocs_) {
+                if (a.first == di && a.second == old) { tracked = true; break; }
+            }
+            if (tracked) {
+                up -= dm.expert_stride;
+                free_tracked_alloc(di, old);
+                for (auto & kv : raw_cache_) {
+                    if (kv.second == old) { kv.second = dst; }
+                }
+            }
+            up += rep_stride;
+            allocs_.emplace_back(di, dst);
+            dm.d = dst;
+            dm.dense_marlin = true;
+            dm.marlin_rep_stride = rep_stride;
+        };
         auto upload_vec_slice = [&](const gguf_tensor * tp, int di, int64_t off, int64_t cnt, uint64_t & up) -> float * {
             if (!tp) { return nullptr; }
             const std::vector<float> v = tensor_f32(*tp);
@@ -22677,8 +22722,16 @@ class cuda_backend final : public backend {
                 l.nextn_norm = fptr(t.nextn_norm);
             }
             l.wq = mat(t.wq); l.wk = mat(t.wk); l.wv = mat(t.wv); l.wo = mat(t.wo);
+            // MARLIN-DENSE-DP4A (env-gated): transpose the big dense projections once at load.
+            // ssm_alpha/ssm_beta are deliberately NOT repacked (n_in 24/72: shape-unsupported,
+            // and ssm_alpha is also read directly by the GDP kernel as BF16 pointers).
+            try_dense_marlin_repack(l.wq, di, uploaded_vram);
+            try_dense_marlin_repack(l.wk, di, uploaded_vram);
+            try_dense_marlin_repack(l.wv, di, uploaded_vram);
+            try_dense_marlin_repack(l.wo, di, uploaded_vram);
             if (t.mixer == mixer_kind::gdp) {
                 l.wgate = mat(t.wgate);
+                try_dense_marlin_repack(l.wgate, di, uploaded_vram);
                 l.ssm_alpha = mat(t.ssm_alpha);
                 l.ssm_beta = mat(t.ssm_beta);
                 l.ssm_conv_w = fptr(t.ssm_conv1d);
@@ -22704,6 +22757,8 @@ class cuda_backend final : public backend {
                 if (t.ffn == ffn_kind::dense) {
                     l.ffn_up = mat(t.ffn_up);
                     l.ffn_down = mat(t.ffn_down);
+                    try_dense_marlin_repack(l.ffn_up, di, uploaded_vram);
+                    try_dense_marlin_repack(l.ffn_down, di, uploaded_vram);
                 } else {
                     if (!t.is_mtp) { l.hc_moe_read = fptr(t.hc_moe_read); }
                     l.ffn_pre_exp_norm = fptr(t.ffn_pre_exp_norm);
@@ -22714,6 +22769,8 @@ class cuda_backend final : public backend {
                     l.ffn_latent_up = mat(t.ffn_latent_up);
                     l.ffn_up_shexp = mat(t.ffn_up_shexp);
                     l.ffn_down_shexp = mat(t.ffn_down_shexp);
+                    try_dense_marlin_repack(l.ffn_up_shexp, di, uploaded_vram);
+                    try_dense_marlin_repack(l.ffn_down_shexp, di, uploaded_vram);
 
                     l.ffn_up_exps = mat_meta(t.ffn_up_exps);
                     l.ffn_down_exps = mat_meta(t.ffn_down_exps);
@@ -23702,6 +23759,13 @@ class cuda_backend final : public backend {
                         l.ssm_dt = upload_vec_slice(t.ssm_dt, di, sh.g0, sh.g_n, uploaded_vram);
                         l.ssm_norm = upload_vec_slice(t.ssm_norm, di, sh.gdp_v0, sh.gdp_v, uploaded_vram);
                         l.wo = upload_col_slice(t.wo, di, sh.gdp_v0, sh.gdp_v, uploaded_vram);
+                        // MARLIN-DENSE-DP4A (env-gated, TP shards): repack supported shards once
+                        // (shapes failing n_out % 128 / n_in % 256 stay legacy via the helper).
+                        try_dense_marlin_repack(l.wq, di, uploaded_vram);
+                        try_dense_marlin_repack(l.wk, di, uploaded_vram);
+                        try_dense_marlin_repack(l.wv, di, uploaded_vram);
+                        try_dense_marlin_repack(l.wgate, di, uploaded_vram);
+                        try_dense_marlin_repack(l.wo, di, uploaded_vram);
                     } else {
                         l.wq = upload_row_slice(t.wq, di, sh.h0 * D_, sh.h_n * D_, uploaded_vram);
                         l.wk = upload_mat_dev(t.wk, di, uploaded_vram);
@@ -23714,6 +23778,10 @@ class cuda_backend final : public backend {
                         l.idx_k_norm_w = upload_float_dev(*t.idx_k_norm_w, di, uploaded_vram);
                         l.idx_k_norm_b = upload_float_dev(*t.idx_k_norm_b, di, uploaded_vram);
                         l.wo = upload_col_slice(t.wo, di, sh.h0 * Vd_, sh.h_n * Vd_, uploaded_vram);
+                        try_dense_marlin_repack(l.wq, di, uploaded_vram);
+                        try_dense_marlin_repack(l.wk, di, uploaded_vram);
+                        try_dense_marlin_repack(l.wv, di, uploaded_vram);
+                        try_dense_marlin_repack(l.wo, di, uploaded_vram);
                     }
                     if (t.ffn != ffn_kind::none) {
                         l.ffn_norm = upload_float_dev(*t.ffn_norm, di, uploaded_vram);
@@ -23726,6 +23794,8 @@ class cuda_backend final : public backend {
                             l.ffn_width = fdn_l[(size_t) di];
                             l.ffn_up = upload_row_slice(t.ffn_up, di, fd0_l[(size_t) di], fdn_l[(size_t) di], uploaded_vram);
                             l.ffn_down = upload_col_slice(t.ffn_down, di, fd0_l[(size_t) di], fdn_l[(size_t) di], uploaded_vram);
+                            try_dense_marlin_repack(l.ffn_up, di, uploaded_vram);
+                            try_dense_marlin_repack(l.ffn_down, di, uploaded_vram);
                         } else {
                             if (!t.is_mtp) { l.hc_moe_read = upload_float_dev(*t.hc_moe_read, di, uploaded_vram); }
                             l.ffn_pre_exp_norm = upload_float_dev(*t.ffn_pre_exp_norm, di, uploaded_vram);
@@ -23736,6 +23806,8 @@ class cuda_backend final : public backend {
                             l.ffn_latent_up = upload_mat_dev(t.ffn_latent_up, di, uploaded_vram);
                             l.ffn_up_shexp = upload_row_slice(t.ffn_up_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
                             l.ffn_down_shexp = upload_col_slice(t.ffn_down_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
+                            try_dense_marlin_repack(l.ffn_up_shexp, di, uploaded_vram);
+                            try_dense_marlin_repack(l.ffn_down_shexp, di, uploaded_vram);
 
                             // Sharded MXFP4 experts (weighted uneven shard per device)
                             const uint64_t up_rb = row_bytes(t.ffn_up_exps->type, L_);
@@ -31188,7 +31260,13 @@ class cuda_backend final : public backend {
                 quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), 1u, 1u), 32, 0, st>>>(x, n_in, ws->xq, ws->xd, n_in);
                 ws->q8_x_src = x; ws->q8_x_T = 1; ws->q8_x_nin = n_in;
             }
-            iq_gpu_launch_dense_dp4a(w.type, p, ws->xq, ws->xd, y, n_out, n_out, n_in, 1, relu2, st);
+            if (w.dense_marlin) {
+                if (!iq_gpu_launch_dense_marlin_dp4a(w.type, p, ws->xq, ws->xd, y, n_out, n_out, n_in, 1, relu2, st)) {
+                    throw error("cuda backend: MARLIN-DENSE-DP4A launch failed (T=1)");
+                }
+            } else {
+                iq_gpu_launch_dense_dp4a(w.type, p, ws->xq, ws->xd, y, n_out, n_out, n_in, 1, relu2, st);
+            }
         } else {
             throw error("cuda backend: unsupported matrix weight type " + std::string(type_name(w.type)));
         }
@@ -31455,7 +31533,13 @@ class cuda_backend final : public backend {
                         dequant_bf16_to_f16_kernel<<<grid_for((int) elems, 256), 256, 0, st>>>(
                             reinterpret_cast<const uint16_t *>(w.d), ws.w16, r0, chunk, n_in);
                     } else {
-                        iq_gpu_dequant_to_f16(w.type, w.d, ws.w16, r0, chunk, n_in, 1.0f, st);
+                        if (w.dense_marlin) {
+                            if (!iq_gpu_dequant_to_f16_marlin(w.type, w.d, ws.w16, r0, chunk, n_in, n_out, 1.0f, st)) {
+                                throw error("cuda backend: MARLIN-layout dense dequantize failed");
+                            }
+                        } else {
+                            iq_gpu_dequant_to_f16(w.type, w.d, ws.w16, r0, chunk, n_in, 1.0f, st);
+                        }
                     }
                     if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
                                      ws.w16, CUDA_R_16F, n_in, ws.x16, CUDA_R_16F, n_in, &beta,
@@ -31515,7 +31599,13 @@ class cuda_backend final : public backend {
                         const float alpha = 1.0f, beta = 0.0f;
                         for (int r0 = 0; r0 < n_out; r0 += max_rows) {
                             const int chunk = std::min(max_rows, n_out - r0);
+                            if (w.dense_marlin) {
+                            if (!iq_gpu_dequant_to_f16_marlin(w.type, w.d, ws.w16, r0, chunk, n_in, n_out, 1.0f, st)) {
+                                throw error("cuda backend: MARLIN-layout dense dequantize failed");
+                            }
+                        } else {
                             iq_gpu_dequant_to_f16(w.type, w.d, ws.w16, r0, chunk, n_in, 1.0f, st);
+                        }
                             if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
                                              ws.w16, CUDA_R_16F, n_in, ws.x16, CUDA_R_16F, n_in, &beta,
                                              y + r0, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F,
@@ -31652,7 +31742,13 @@ class cuda_backend final : public backend {
                     x, x_stride, ws.xq, ws.xd, n_in);
                 ws.q8_x_src = x; ws.q8_x_T = T; ws.q8_x_nin = n_in;
             }
-            iq_gpu_launch_dense_dp4a(w.type, w.d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T, relu2, st);
+            if (w.dense_marlin) {
+                if (!iq_gpu_launch_dense_marlin_dp4a(w.type, w.d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T, relu2, st)) {
+                    throw error("cuda backend: MARLIN-DENSE-DP4A launch failed (T<=16)");
+                }
+            } else {
+                iq_gpu_launch_dense_dp4a(w.type, w.d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T, relu2, st);
+            }
             NCCK(cudaGetLastError());
             return;
         }
@@ -32005,7 +32101,13 @@ class cuda_backend final : public backend {
                         xb, x_stride, ws.xq, ws.xd, n_in);
                     ws.q8_x_src = xb; ws.q8_x_T = b; ws.q8_x_nin = n_in;
                 }
-                iq_gpu_launch_dense_dp4a(w.type, w.d, ws.xq, ws.xd, yb, y_stride, n_out, n_in, b, relu2, st);
+                if (w.dense_marlin) {
+                    if (!iq_gpu_launch_dense_marlin_dp4a(w.type, w.d, ws.xq, ws.xd, yb, y_stride, n_out, n_in, b, relu2, st)) {
+                        throw error("cuda backend: MARLIN-DENSE-DP4A launch failed (chunked)");
+                    }
+                } else {
+                    iq_gpu_launch_dense_dp4a(w.type, w.d, ws.xq, ws.xd, yb, y_stride, n_out, n_in, b, relu2, st);
+                }
             } else {
                 for (int t = 0; t < b; ++t) {
                     launch_gemv(w, xb + (size_t) t * x_stride, yb + (size_t) t * y_stride, -1, &ws, false, st, relu2);

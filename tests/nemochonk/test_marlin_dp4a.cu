@@ -528,6 +528,140 @@ int main() {
         }
     }
 
+    // ---- MARLIN-DENSE-DP4A: single dense matrices at T=16 (attn_k / ffn_up shapes) ----
+    // Legacy gemm_iq_dp4a_tile_kernel over the legacy layout vs the repacked MARLIN-DENSE-DP4A
+    // kernel over iq_gpu_dense_marlin_repack output, plus MARLIN-layout dequant parity (the
+    // prefill TC path must never read garbled weights). Tolerance 1e-5 (not bit-exact): split-K
+    // partials reassociate at super-block boundaries; per-(b,ib,l) accumulation order otherwise
+    // matches legacy.
+    {
+        struct DenseCase {
+            uint32_t type;
+            int n_out;
+            int n_in;
+        };
+        const DenseCase dense_cases[] = {
+            {nc::T_Q3_K, 3072, 9216},
+            {nc::T_Q4_K, 4096, 3072},
+        };
+        for (const DenseCase & dc : dense_cases) {
+            const int Td = 16;
+            const size_t rowb = nc::row_bytes(dc.type, (uint64_t) dc.n_in);
+            const uint64_t legacy_bytes = (uint64_t) dc.n_out * (uint64_t) rowb;
+            const uint64_t rep_stride = nc::iq_gpu_dense_marlin_rep_stride(dc.type, dc.n_in, dc.n_out);
+            bool dok = rep_stride != 0 && nc::iq_gpu_dense_marlin_supported(dc.type, dc.n_in, dc.n_out);
+            if (!dok) {
+                std::fprintf(stderr, "FAIL dense-marlin unsupported (%s, %d,%d) rep_stride=%llu\n",
+                             nc::type_name(dc.type), dc.n_out, dc.n_in, (unsigned long long) rep_stride);
+                ok = false;
+                continue;
+            }
+            std::vector<uint8_t> h_W = make_weights(dc.type, dc.n_out, dc.n_in,
+                                                     0xd35eull ^ ((uint64_t) dc.type << 8));
+            DevBuf d_W(h_W.size());
+            DevBuf d_rep((size_t) rep_stride);
+            nc::iq_gpu_h2d(d_W.ptr, h_W.data(), h_W.size());
+            dok &= nc::iq_gpu_dense_marlin_repack(dc.type, (const uint8_t *) d_W.ptr, (uint8_t *) d_rep.ptr,
+                                                  legacy_bytes, dc.n_in, dc.n_out, nullptr);
+            nc::iq_gpu_sync();
+            if (!dok) {
+                std::fprintf(stderr, "FAIL dense-marlin repack (%s)\n", nc::type_name(dc.type));
+                ok = false;
+                continue;
+            }
+
+            // Activations: T=16 rows quantized exactly like the backend (Q8_0 per 32).
+            std::vector<float> hx((size_t) Td * (size_t) dc.n_in);
+            for (float & v : hx) { v = rng.next_f32(-1.2f, 1.2f); }
+            std::vector<int8_t> hxq;
+            std::vector<float> hxd;
+            quantize_q8_32_host(hx.data(), dc.n_in, Td, hxq, hxd);
+            DevBuf d_xq(hxq.size());
+            DevBuf d_xd(hxd.size() * sizeof(float));
+            nc::iq_gpu_h2d(d_xq.ptr, hxq.data(), hxq.size());
+            nc::iq_gpu_h2d(d_xd.ptr, hxd.data(), hxd.size() * sizeof(float));
+            const size_t out_elems = (size_t) Td * (size_t) dc.n_out;
+            DevBuf d_y_leg(out_elems * sizeof(float));
+            DevBuf d_y_mar(out_elems * sizeof(float));
+
+            auto call_dense_legacy = [&]() {
+                nc::iq_gpu_launch_dense_dp4a(dc.type, (const uint8_t *) d_W.ptr, d_xq.ptr,
+                                             (const float *) d_xd.ptr, (float *) d_y_leg.ptr, dc.n_out,
+                                             dc.n_out, dc.n_in, Td, false, nullptr);
+            };
+            bool dense_marlin_ok = false;
+            auto call_dense_marlin = [&]() {
+                dense_marlin_ok = nc::iq_gpu_launch_dense_marlin_dp4a(
+                    dc.type, (const uint8_t *) d_rep.ptr, d_xq.ptr, (const float *) d_xd.ptr,
+                    (float *) d_y_mar.ptr, dc.n_out, dc.n_out, dc.n_in, Td, false, nullptr);
+            };
+            call_dense_legacy();
+            nc::iq_gpu_sync();
+            call_dense_marlin();
+            nc::iq_gpu_sync();
+            if (!dense_marlin_ok) {
+                std::fprintf(stderr, "FAIL dense-marlin launch returned false (%s)\n", nc::type_name(dc.type));
+                ok = false;
+                continue;
+            }
+            std::vector<float> h_leg(out_elems), h_mar(out_elems);
+            nc::iq_gpu_d2h(h_leg.data(), d_y_leg.ptr, out_elems * sizeof(float));
+            nc::iq_gpu_d2h(h_mar.data(), d_y_mar.ptr, out_elems * sizeof(float));
+            const Stats dst = compare(h_mar, h_leg);
+            const bool dpar_ok = (dst.rms_rel <= 1e-5f);
+            std::printf("  dense %-5s [%d,%d] T=16: parity rms_rel=%.3e max_abs=%.3e rms_ref=%.3f %s\n",
+                        nc::type_name(dc.type), dc.n_out, dc.n_in, dst.rms_rel, dst.max_abs, dst.rms_ref,
+                        dpar_ok ? "PASS" : "FAIL");
+            ok &= dpar_ok;
+
+            const double leg_ms = bench_median_ms(call_dense_legacy);
+            const double mar_ms = bench_median_ms(call_dense_marlin);
+            std::printf("  dense %-5s [%d,%d] T=16: legacy %.3f ms (%.1f GB/s) | marlin-dense %.3f ms (%.1f GB/s)\n",
+                        nc::type_name(dc.type), dc.n_out, dc.n_in,
+                        leg_ms, (double) legacy_bytes / 1e6 / leg_ms,
+                        mar_ms, (double) rep_stride / 1e6 / mar_ms);
+
+            // MARLIN-layout dequant parity (full + chunked row0): must be bit-identical halves,
+            // same decode math and addressing-only difference.
+            const size_t w_elems = (size_t) dc.n_out * (size_t) dc.n_in;
+            DevBuf d_h_leg(w_elems * sizeof(uint16_t));
+            DevBuf d_h_mar(w_elems * sizeof(uint16_t));
+            nc::iq_gpu_dequant_to_f16(dc.type, (const uint8_t *) d_W.ptr, d_h_leg.ptr, 0, dc.n_out, dc.n_in,
+                                      1.0f, nullptr);
+            bool dq_ok = nc::iq_gpu_dequant_to_f16_marlin(dc.type, (const uint8_t *) d_rep.ptr, d_h_mar.ptr, 0,
+                                                          dc.n_out, dc.n_in, dc.n_out, 1.0f, nullptr);
+            nc::iq_gpu_sync();
+            std::vector<uint16_t> h_hleg(w_elems), h_hmar(w_elems);
+            nc::iq_gpu_d2h(h_hleg.data(), d_h_leg.ptr, w_elems * sizeof(uint16_t));
+            nc::iq_gpu_d2h(h_hmar.data(), d_h_mar.ptr, w_elems * sizeof(uint16_t));
+            size_t ndiff = 0;
+            for (size_t i = 0; i < w_elems; ++i) { ndiff += (h_hleg[i] != h_hmar[i]) ? 1u : 0u; }
+            std::printf("  dense %-5s [%d,%d] dequant(full): launch_ok=%d half_diff=%zu/%zu %s\n",
+                        nc::type_name(dc.type), dc.n_out, dc.n_in, dq_ok ? 1 : 0, ndiff, w_elems,
+                        (dq_ok && ndiff == 0) ? "PASS" : "FAIL");
+            ok &= (dq_ok && ndiff == 0);
+
+            const int crow0 = 384, cnrows = 256;
+            const size_t cw_elems = (size_t) cnrows * (size_t) dc.n_in;
+            DevBuf d_h_cleg(cw_elems * sizeof(uint16_t));
+            DevBuf d_h_cmar(cw_elems * sizeof(uint16_t));
+            nc::iq_gpu_dequant_to_f16(dc.type, (const uint8_t *) d_W.ptr, d_h_cleg.ptr, crow0, cnrows, dc.n_in,
+                                      1.0f, nullptr);
+            dq_ok = nc::iq_gpu_dequant_to_f16_marlin(dc.type, (const uint8_t *) d_rep.ptr, d_h_cmar.ptr, crow0,
+                                                     cnrows, dc.n_in, dc.n_out, 1.0f, nullptr);
+            nc::iq_gpu_sync();
+            std::vector<uint16_t> h_cleg(cw_elems), h_cmar(cw_elems);
+            nc::iq_gpu_d2h(h_cleg.data(), d_h_cleg.ptr, cw_elems * sizeof(uint16_t));
+            nc::iq_gpu_d2h(h_cmar.data(), d_h_cmar.ptr, cw_elems * sizeof(uint16_t));
+            size_t cdiff = 0;
+            for (size_t i = 0; i < cw_elems; ++i) { cdiff += (h_cleg[i] != h_cmar[i]) ? 1u : 0u; }
+            std::printf("  dense %-5s [%d,%d] dequant(chunk@%d): launch_ok=%d half_diff=%zu/%zu %s\n",
+                        nc::type_name(dc.type), dc.n_out, dc.n_in, crow0, dq_ok ? 1 : 0, cdiff, cw_elems,
+                        (dq_ok && cdiff == 0) ? "PASS" : "FAIL");
+            ok &= (dq_ok && cdiff == 0);
+        }
+    }
+
     std::printf("nc_test_marlin_dp4a: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
