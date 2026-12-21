@@ -25979,6 +25979,21 @@ class cuda_backend final : public backend {
                 }
                 if (ok) {
                     lm_S_ = want;
+                    lm_base_S_ = want;
+                    // MAYA_NC_PROMPT_LEND=S2 (S < S2 <= 16): see lm_lend_take
+                    if (const char * lv = std::getenv("MAYA_NC_PROMPT_LEND")) {
+                        const int l = std::atoi(lv);
+                        if (l > want && l <= kLmMaxS) {
+                            lm_lend_S_ = l;
+                            std::fprintf(stderr, "maya-nemochonk: prompt lend: a prompt step of more than %d batches "
+                                         "runs up to %d of them; %d more stream buffers of %llu MiB a card come from "
+                                         "the demotable expert slabs for the prompt (MAYA_NC_PROMPT_LEND)\n", want, l,
+                                         l - want, (unsigned long long) (sb_bytes >> 20));
+                        } else if (l != 0) {
+                            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_PROMPT_LEND=%s ignored (%d..16)\n", lv,
+                                         want + 1);
+                        }
+                    }
                     std::fprintf(stderr, "maya-nemochonk: prompt sub-batches: up to %d batches of %d rows a step, "
                                  "layer-major (MAYA_NC_PROMPT_SUBBATCH); %d more stream buffers of %llu MiB, "
                                  "%llu MiB a card\n", want, batch_max_, want - 1,
@@ -27316,7 +27331,7 @@ class cuda_backend final : public backend {
         }
 #endif
         if (lm_S_ >= 2) {   // (MAYA_NC_PROMPT_SUBBATCH: a step of S batches - unless --prefill-chunk says otherwise)
-            info_.preferred_prefill_chunk = (int64_t) lm_S_ * (int64_t) batch_max_;
+            info_.preferred_prefill_chunk = (int64_t) std::max(lm_S_, lm_lend_S_) * (int64_t) batch_max_;
         }
         mem_.weights = total_model_bytes;
         const uint64_t state_per = (uint64_t) gdp_count_ *
@@ -28074,6 +28089,15 @@ class cuda_backend final : public backend {
         }
         kv_host_fit(st, len0 + in.n, false);   // (MAYA_NC_KV_HOST_LAZY: the rows this step writes registered first)
         kv_ring_fit(len0, len0 + in.n);   // (MAYA_NC_KV_RING_GROW: the ring sized to the sequence, between steps)
+        if (lm_lend_S_ > 0) {   // (MAYA_NC_PROMPT_LEND: a long prompt step borrows; anything else hands back)
+            const bool lend = opt.progress && !opt.verify_window && !opt.ablate && opt.logits != logits_mode::all &&
+                              !rebalance_prompt_ && in.n > (int64_t) lm_base_S_ * (int64_t) batch_max_;
+            if (lend && !lm_lent_) {
+                lm_lend_take();
+            } else if (!lend && lm_lent_) {
+                lm_lend_give();
+            }
+        }
         st.vw_active = false;
         append_result r;
         int64_t step = opt.chunk > 0 ? opt.chunk
@@ -29011,6 +29035,10 @@ class cuda_backend final : public backend {
     static constexpr int kLmMaxS = 16;
     int lm_S_ = 0;
     std::vector<std::vector<float *>> lm_streams_;
+    // MAYA_NC_PROMPT_LEND=S2: lm_S_ is S2 while lent (lm_lent_), lm_base_S_ (the load's S) otherwise
+    int  lm_base_S_ = 0;
+    int  lm_lend_S_ = 0;
+    bool lm_lent_   = false;
     std::vector<int64_t> tpmx_dev_slots_;   // whole routed experts a device holds, trunk + MTP (the VRAM report)
     int      tp_ids_check_ = 0;        // MAYA_NC_TP_IDS_CHECK=N: the first N MoE blocks' routed ids, card against card
     uint64_t tp_ids_checked_ = 0, tp_ids_bad_ = 0;
@@ -31290,6 +31318,89 @@ class cuda_backend final : public backend {
         if (n2 > 0) {
             NCCK(cudaMemcpyAsync(ring, host + (size_t) (lo + n1) * rb, (size_t) n2 * rb, cudaMemcpyHostToDevice, st));
         }
+    }
+
+    // ---- MAYA_NC_PROMPT_LEND=S2: a long prompt's step of up to S2 batches (DS4's lend + hand-back) ---------------
+    // A prompt append of more than S batches (MAYA_NC_PROMPT_SUBBATCH=S) takes S2 - S more sub-batch stream buffers on
+    // every tensor-parallel card: free VRAM first, then the demotable expert slabs (kv_ring_demote, the coldest
+    // first).  The next append that is not such a step (decode, a verify window, a short prompt) frees them and
+    // promotes the experts back (kv_ring_promote).  Nothing a kernel computes changes: a step runs more of its
+    // batches layer-major.  A take that does not fit gives everything back and turns the knob off.
+    void lm_lend_sync() {
+        drain_mixed_helper_if_needed();
+        if (ssd_late_.active) { resolve_ssd_late(devs_[0]); }
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+        clear_tp_graphs();
+    }
+    void lm_lend_free_extra() {
+        for (size_t sb = (size_t) lm_base_S_; sb < lm_streams_.size(); ++sb) {
+            for (int di = 0; di < tp_n_; ++di) {
+                if (lm_streams_[sb][(size_t) di] != nullptr) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaFree(lm_streams_[sb][(size_t) di]));
+                }
+            }
+        }
+        lm_streams_.resize((size_t) lm_base_S_);
+        lm_S_ = lm_base_S_;
+    }
+    void lm_lend_take() {
+        const auto t0 = std::chrono::steady_clock::now();
+        constexpr uint64_t kReserve = 256ull << 20;
+        const size_t   sb_bytes = (size_t) std::max(batch_max_, 1) * (size_t) S_ * (size_t) E_ * sizeof(float);
+        const int      extra    = lm_lend_S_ - lm_base_S_;
+        const uint64_t need     = (uint64_t) extra * (uint64_t) sb_bytes;
+        lm_lend_sync();
+        uint32_t n_dem = 0;
+        bool ok = true;
+        for (int sb = 0; sb < extra; ++sb) { lm_streams_.emplace_back((size_t) tp_n_, nullptr); }
+        for (int di = 0; di < tp_n_ && ok; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            size_t f = 0, t = 0;
+            if (cudaMemGetInfo(&f, &t) != cudaSuccess) { (void) cudaGetLastError(); f = 0; }
+            const uint64_t avail = (uint64_t) f > kReserve ? (uint64_t) f - kReserve : 0ull;
+            if (need > avail && tp_mixed_) { kv_ring_demote(di, need - avail, n_dem); }
+            for (int sb = 0; sb < extra && ok; ++sb) {
+                void * p = nullptr;
+                if (cudaMalloc(&p, sb_bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ok = false;
+                } else {
+                    lm_streams_[(size_t) (lm_base_S_ + sb)][(size_t) di] = reinterpret_cast<float *>(p);
+                }
+            }
+        }
+        if (!ok) {
+            lm_lend_free_extra();
+            const uint32_t n_prom = (tp_mixed_ && ring_demoted_ > 0) ? kv_ring_promote(kReserve) : 0u;
+            lm_lend_S_ = 0;
+            std::fprintf(stderr, "maya-nemochonk: prompt lend: %d buffers of %llu MiB did not fit (%u experts "
+                                 "demoted, %u promoted back) - off\n", extra, (unsigned long long) (sb_bytes >> 20),
+                         n_dem, n_prom);
+            cudaSetDevice(devs_[0].runtime);
+            return;
+        }
+        lm_S_   = lm_lend_S_;
+        lm_lent_ = true;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "maya-nemochonk: prompt lend: %d -> %d batches a step, %u experts demoted (%llu off the "
+                             "cards now), %.0f ms\n", lm_base_S_, lm_S_, n_dem, (unsigned long long) ring_demoted_, ms);
+        cudaSetDevice(devs_[0].runtime);
+    }
+    void lm_lend_give() {
+        const auto t0 = std::chrono::steady_clock::now();
+        constexpr uint64_t kReserve = 256ull << 20;
+        lm_lend_sync();
+        lm_lend_free_extra();
+        lm_lent_ = false;
+        const uint32_t n_prom = (tp_mixed_ && ring_demoted_ > 0) ? kv_ring_promote(kReserve) : 0u;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "maya-nemochonk: prompt lend: back to %d batches a step, %u experts promoted (%llu off the "
+                             "cards now), %.0f ms\n", lm_S_, n_prom, (unsigned long long) ring_demoted_, ms);
+        cudaSetDevice(devs_[0].runtime);
     }
 
     // iwant: the indexer ring's positions (MAYA_NC_KV_IDX_GROW, at least want); -1: it follows the K/V ring
