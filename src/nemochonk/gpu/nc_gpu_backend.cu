@@ -20550,8 +20550,9 @@ static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt
 
 static constexpr int kBatchMax = 64;
 static constexpr int kVerifyWindow = 8;
-// !tp_ (PP / single-GPU) batched step_batch: dev0 w.logits rows for one PP chunk (see run_step_batch_pp_impl).
-// 16 rows x n_vocab x 4B (~8 MiB over the 8-row verify window at 262144 vocab) on the head device only.
+// Batched step_batch chunk cap (PP dev0 rows in run_step_batch_pp_impl; per-rank TP vocab-slice
+// rows in run_step_batch_tp_impl): 16 rows x n_vocab x 4B (~8 MiB over the 8-row verify window at
+// 262144 vocab). TP=4 C=12 then runs ONE pass (T=12, MARLIN-DENSE-WMMA range) instead of 8+4.
 static constexpr int kStepBatchLogitRows = 16;
 
 struct DevMat {
@@ -23923,6 +23924,11 @@ class cuda_backend final : public backend {
                 const uint64_t b0_out = uploaded_vram;
                 const TpShard & sh = devs_[(size_t) di].sh;
                 devs_[(size_t) di].output_tp = upload_row_slice(m.output, di, sh.v0, sh.v_n, uploaded_vram);
+                // MARLIN-DENSE (env-gated, TP LM head): repack the output slice like the other TP dense
+                // shards so launch_gemm hits MARLIN-DENSE-WMMA at 9<=T<=16 (T=12 step_batch) and the
+                // marlin dp4a branches at T=1/chunked T. Every output_tp reader goes through launch_gemm
+                // (the direct BF16 fused reads are gated on type==T_BF16; repack only fires for Q3_K/Q4_K).
+                try_dense_marlin_repack(devs_[(size_t) di].output_tp, di, uploaded_vram);
                 devs_[(size_t) di].output_norm_tp = upload_float_dev(*m.output_norm, di, uploaded_vram);
                 devs_[(size_t) di].hc_head_read_tp = upload_float_dev(*m.hc_head_read, di, uploaded_vram);
                 devs_[(size_t) di].vram_weights += uploaded_vram - b0_out;
@@ -25004,13 +25010,15 @@ class cuda_backend final : public backend {
                 ? std::min<int>(bm, (int) std::min<uint64_t>(max_rows, std::max<uint64_t>(1ull, score_budget / idx_score_row_b)))
                 : 1;
             if (n_ctx_ <= 262144) {
-                const int floor_256k = (bm >= 512 ? 32 : (bm >= 256 ? 16 : kVerifyWindow));
+                // Floor == kStepBatchLogitRows (16) so step_batch's lim (min over idx/mqa caps) is not
+                // capped at the 8-row verify window: TP/PP chunks of 12..16 stay in one pass.
+                const int floor_256k = (bm >= 512 ? 32 : kStepBatchLogitRows);
                 return std::max<int>(floor_256k, by_budget);
             }
             return by_budget;
         };
         auto mqa_cap_for = [&](int bm, int idx_cap) -> int {
-            return (bm >= 256) ? 64 : std::max<int>(kVerifyWindow, std::min<int>(idx_cap, 32));
+            return (bm >= 256) ? 64 : std::max<int>(kStepBatchLogitRows, std::min<int>(idx_cap, 32));
         };
         const bool ar_f16_plan = (env_flag("MAYA_NC_AR_F16") != 0);
         auto ws_bytes_for_dev = [&](size_t di_idx, int bm, uint64_t score_budget) -> uint64_t {
@@ -25083,7 +25091,7 @@ class cuda_backend final : public backend {
                                     topk_cap * (size_t) topk_ +
                                     topk_cap * (2048u + 4u + 2u * (size_t) kTopkMaxP) +
                                     (size_t) mqa_cap * (size_t) h_w * (size_t) kMqaSplits * ((size_t) Vd_ + 2u);
-            const size_t log_fl   = tp_ ? (size_t) kVerifyWindow * (size_t) d.sh.v_n
+            const size_t log_fl   = tp_ ? (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * (size_t) d.sh.v_n
                                         : (di_idx == 0 ? (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * hp.n_vocab : 1u);
             const uint64_t ar_f4_est = (((uint64_t) bm * (uint64_t) std::max<int64_t>({S_ * E_, L_ + E_, 1}) + 3ull) / 4ull);
             const uint64_t ar_es_est = (uint64_t) (ar_f16_plan ? sizeof(uint2) : sizeof(float4));
@@ -25634,7 +25642,7 @@ class cuda_backend final : public backend {
                 w.ov_meta_d = w.take_i(meta_i32);
             }
             w.d_tokens = w.take_i((size_t) batch_max_);
-            w.argmax_buf = w.take_i((size_t) kVerifyWindow);
+            w.argmax_buf = w.take_i((size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows));
             w.d_pos0 = reinterpret_cast<int64_t *>(w.take_i(2));
             w.d_seq  = reinterpret_cast<uint32_t *>(w.take_i(1));
 #if defined(MAYA_USE_SYCL)
@@ -25703,7 +25711,9 @@ class cuda_backend final : public backend {
                 }
             }
             if (tp_) {
-                const size_t lsz = (size_t) kVerifyWindow * (size_t) d.sh.v_n;
+                // Per-rank vocab-slice logits for one TP step_batch chunk (<= kStepBatchLogitRows rows;
+                // run_step_batch_tp_impl writes row j at logits + j*v_n, then step_batch copies it out).
+                const size_t lsz = (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * (size_t) d.sh.v_n;
                 w.logits      = w.take(lsz);
                 w.part_max    = w.take(256);
                 w.part_id     = w.take_i(256);
@@ -26446,8 +26456,8 @@ class cuda_backend final : public backend {
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
                 NCCK(cudaHostAlloc(&d.h_ar_f, 64, tp_mapped_flags));
-                NCCK(cudaHostAlloc(&d.h_tp_v, (size_t) kVerifyWindow * sizeof(float), tp_mapped_flags));
-                NCCK(cudaHostAlloc(&d.h_tp_id, (size_t) kVerifyWindow * sizeof(int32_t), tp_mapped_flags));
+                NCCK(cudaHostAlloc(&d.h_tp_v, (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * sizeof(float), tp_mapped_flags));
+                NCCK(cudaHostAlloc(&d.h_tp_id, (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * sizeof(int32_t), tp_mapped_flags));
                 NCCK(cudaHostAlloc(&d.h_tp_sum, 64, tp_mapped_flags));
                 NCCK(cudaHostGetDevicePointer(&d.d_ar_f, d.h_ar_f, 0));
                 NCCK(cudaHostGetDevicePointer(&d.d_tp_v, d.h_tp_v, 0));
@@ -28228,7 +28238,20 @@ class cuda_backend final : public backend {
     // devices, transferring streams between stages (run_step_batch_pp_impl).
     // Anything unsupported falls back to the serial base implementation, which preserves append() semantics exactly.
     void step_batch(const std::vector<step_input> & in) override {
-        if (env_flag("MAYA_NC_STEP_BATCH") != 1 || mtp_) { backend::step_batch(in); return; }
+        // One-shot (per reason) diagnostic: a silent serial fallback here shipped unnoticed once
+        // (12 serial T=1 rounds at ~260 ms/round). Bit i logs reason i at most once per process.
+        auto serial_fallback = [&](const char * why, uint32_t bit) {
+            if (!(step_batch_fallback_logged_ & (1u << bit))) {
+                step_batch_fallback_logged_ |= (1u << bit);
+                std::fprintf(stderr, "nemochonk: step_batch serial fallback (append loop): %s (B=%zu tp=%d)\n", why,
+                             in.size(), tp_ ? 1 : 0);
+            }
+            backend::step_batch(in);
+        };
+        if (env_flag("MAYA_NC_STEP_BATCH") != 1 || mtp_) {
+            serial_fallback(mtp_ ? "MTP mode (step_batch unsupported)" : "MAYA_NC_STEP_BATCH!=1", 0);
+            return;
+        }
         std::vector<BatchSlot> slots;
         slots.reserve(in.size());
         bool first = true, uniform = true, cvec0 = false, ablate0 = false;
@@ -28242,8 +28265,14 @@ class cuda_backend final : public backend {
             bs.st = nullptr;  // resolved to the sequence's SeqGpu in the validation loop below
             slots.push_back(bs);
         }
-        if (!uniform || slots.size() < 2) { backend::step_batch(in); return; }
-        if (ablate0 && ablate_capture_on()) { backend::step_batch(in); return; }
+        if (!uniform || slots.size() < 2) {
+            serial_fallback("non-uniform cvec/ablate or <2 valid slots", 1);
+            return;
+        }
+        if (ablate0 && ablate_capture_on()) {
+            serial_fallback("ablate capture active", 2);
+            return;
+        }
         // Validate every entry up front; any problem (unknown seq, bad token, full context, duplicate seq in the
         // batch, an active verify window) falls back to the serial loop, which throws exactly as append() would.
         {
@@ -28255,28 +28284,34 @@ class cuda_backend final : public backend {
                 try {
                     need(s.seq);
                 } catch (...) {
-                    backend::step_batch(in);
+                    serial_fallback("unknown seq (need() threw)", 3);
                     return;
                 }
                 SeqGpu & st = *seqs_[(size_t) s.seq];
                 if ((uint32_t) s.token >= info_.n_vocab || st.len + 1 > n_ctx_ || st.vw_active) {
-                    backend::step_batch(in);
+                    serial_fallback("bad token / context full / verify window active", 4);
                     return;
                 }
                 for (size_t k = 0; k + 1 < vi; ++k) {
-                    if (slots[k].st == &st) { backend::step_batch(in); return; }
+                    if (slots[k].st == &st) {
+                        serial_fallback("duplicate seq in batch", 5);
+                        return;
+                    }
                 }
                 if (kv_mode0 < 0) {
                     kv_mode0 = st.kv_mode;
                 } else if (st.kv_mode != kv_mode0) {
-                    backend::step_batch(in);
+                    serial_fallback("mixed kv_mode across slots", 6);
                     return;
                 }
                 if (st.kv_mode == 3) {
-                    if (D_ != 256 || Vd_ != 256) { backend::step_batch(in); return; }
+                    if (D_ != 256 || Vd_ != 256) {
+                        serial_fallback("seal4 kv_mode with D/V != 256", 7);
+                        return;
+                    }
                     for (const auto & kv : st.kv) {
                         if (kv.seal4_aux == nullptr || kv.seal4.sealed_until == nullptr) {
-                            backend::step_batch(in);
+                            serial_fallback("seal4 aux not initialized", 8);
                             return;
                         }
                     }
@@ -28291,18 +28326,21 @@ class cuda_backend final : public backend {
             // the batched row staging buffers, an unsupported embedding type, or a first layer that does not
             // live on the embedding/head device 0) falls back to the serial loop.
             if (mixed_helper_ || rhelper_lead_ || layers_.empty() || layers_[0].di != 0) {
-                backend::step_batch(in);
+                serial_fallback("PP topology guard (mixed-helper/rhelper/first-layer dev)", 9);
                 return;
             }
-            if (ablate0 && ablate_set_) { backend::step_batch(in); return; }
+            if (ablate0 && ablate_set_) {
+                serial_fallback("PP ablation projection unsupported", 10);
+                return;
+            }
             if (!token_embd_on_host_ &&
                 token_embd_.type != T_Q8_0 && token_embd_.type != T_Q6_K && token_embd_.type != T_BF16 &&
                 token_embd_.type != T_F32) {
-                backend::step_batch(in);
+                serial_fallback("PP token_embd type unsupported", 11);
                 return;
             }
             if (!token_embd_on_host_ && devs_[0].ws.d_tokens == nullptr) {
-                backend::step_batch(in);
+                serial_fallback("PP dev0 d_tokens staging missing", 12);
                 return;
             }
             if (token_embd_on_host_) {
@@ -28310,21 +28348,35 @@ class cuda_backend final : public backend {
                 const size_t max_chunk = (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows);
                 if (d0.ws.embd_row_h == nullptr || d0.ws.d_iota == nullptr ||
                     max_chunk * token_embd_.rb > d0.ws.embd_row_cap) {
-                    backend::step_batch(in);
+                    serial_fallback("PP host-embedding staging buffers too small/missing", 13);
                     return;
                 }
             }
         }
         int lim = kBatchSlotMax;
+        int lim_idx = kBatchSlotMax, lim_mqa = kBatchSlotMax;
         for (const DevCtx & d : devs_) {
-            // TP: kVerifyWindow caps B (the TP logits buffer w.logits is allocated for exactly
-            // kVerifyWindow rows, and run_step_batch_tp_impl writes one logits row per slot).
-            // !tp_: dev0 w.logits is allocated for max(kVerifyWindow, kStepBatchLogitRows) rows
-            // (see workspace alloc + ws_bytes_for_dev), so a PP chunk may use all of them.
-            const int logit_rows = tp_ ? (int) kVerifyWindow : std::max<int>(kVerifyWindow, kStepBatchLogitRows);
-            lim = std::min({lim, d.ws.idx_batch_cap, d.ws.mqa_batch_cap, batch_max_, logit_rows});
+            // Every device's w.logits is allocated for max(kVerifyWindow, kStepBatchLogitRows) rows
+            // (TP: per-rank vocab slice v_n rows/slot; !tp_: dev0 n_vocab rows/slot -- see workspace
+            // alloc + ws_bytes_for_dev), so one chunk may use all kStepBatchLogitRows slots on either
+            // path: TP=4 C=12 runs a single T=12 pass instead of 8+4.
+            const int logit_rows = std::max<int>(kVerifyWindow, kStepBatchLogitRows);
+            lim_idx = std::min(lim_idx, d.ws.idx_batch_cap);
+            lim_mqa = std::min(lim_mqa, d.ws.mqa_batch_cap);
+            lim     = std::min({lim, d.ws.idx_batch_cap, d.ws.mqa_batch_cap, batch_max_, logit_rows});
         }
-        if (lim < 2) { backend::step_batch(in); return; }
+        if (lim < 2) {
+            serial_fallback(strf_("chunk cap lim=%d <2 (idx_cap=%d mqa_cap=%d batch_max=%d logit_rows=%d)", lim, lim_idx,
+                                  lim_mqa, batch_max_, std::max<int>(kVerifyWindow, kStepBatchLogitRows))
+                                .c_str(),
+                            14);
+            return;
+        }
+        if (lim < (int) slots.size() && !(step_batch_fallback_logged_ & (1u << 15))) {
+            step_batch_fallback_logged_ |= (1u << 15);
+            std::fprintf(stderr, "nemochonk: step_batch chunked: B=%zu lim=%d -> %zu pass(es) of <=%d rows (tp=%d)\n",
+                         slots.size(), lim, (slots.size() + (size_t) lim - 1u) / (size_t) lim, lim, tp_ ? 1 : 0);
+        }
         const bool do_ablate = ablate0 && ablate_set_;
         const int  nv        = (int) m_.hp.n_vocab;
         for (size_t off = 0; off < slots.size();) {
@@ -29496,6 +29548,7 @@ class cuda_backend final : public backend {
     std::vector<VwGdp> vw_gdp_;
     std::vector<BatchGdpTab *> batch_gdp_tabs_;  // per-device slot tables for step_batch (lazily allocated)
     std::vector<BatchKvTab *>  batch_kv_tabs_;
+    uint32_t step_batch_fallback_logged_ = 0;  // one-shot diagnostic bits per step_batch serial-fallback reason
     float * vw_last_h_ = nullptr;
     std::vector<float *> vw_last_h_tp_;
     struct RpData { int64_t pos = 0; std::vector<uint8_t> bytes; };
