@@ -4,7 +4,7 @@
     python -m serve.server --engine maya --config maya.json --port 8080   (the real engine, resident)
 
 Endpoints: POST /v1/chat/completions and /v1/responses (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
-non-stream), POST /tokenize and /detokenize, GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
+non-stream), POST /apply-template, /tokenize and /detokenize, GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
 Tools from MCP servers (serve/mcp.py, `"mcp_servers"` in the config or --mcp-config) are offered only to requests that
 ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw.
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
@@ -5471,6 +5471,15 @@ class Service:
                                   else effort_kwargs(self.default_effort))}
         return messages, tools, kw
 
+    def apply_template(self, req: dict) -> dict:
+        """POST /apply-template (llama.cpp's): render `messages` (with any `tools` and thinking options) through the
+        loaded chat template without running inference, returning `{"prompt": "..."}`."""
+        if not isinstance(req.get("messages"), list):
+            raise ValueError("apply-template needs messages as a list")
+        messages, tools, kw = self.chat_prompt(req)
+        prompt = self.template.render(messages, tools=tools, **kw)
+        return {"prompt": str(prompt)}
+
     def tokenize(self, req: dict) -> dict:
         """POST /tokenize (llama.cpp's and vLLM's): the ids of `content` (llama.cpp's name) or `prompt` (vLLM's), or
         of a chat request's whole prompt (`messages`, with its `tools`: chat_prompt, as /api/tokens counts it - a
@@ -8703,6 +8712,9 @@ def make_handler(svc: Service):
                     raise ValueError("the request body must be a JSON object")
                 if path == "/api/tokens":                    # the context meter: a prompt's size, nothing run
                     self._json(200, svc.count_tokens(req))
+                    return
+                if path == "/apply-template":                # llama.cpp's template render (no inference)
+                    self._json(200, svc.apply_template(req))
                     return
                 if path == "/tokenize":                      # llama.cpp's and vLLM's: a text's or a prompt's ids
                     self._json(200, svc.tokenize(req))
