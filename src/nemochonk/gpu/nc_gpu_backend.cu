@@ -28596,8 +28596,14 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         return 0;
 #else
-        if (env_flag("MAYA_NC_BATCH_PREFILL") == 0 || tp_ || mtp_ || mixed_helper_ || rhelper_lead_) {
+        if (env_flag("MAYA_NC_BATCH_PREFILL") == 0 || mtp_ || mixed_helper_ || rhelper_lead_) {
             return 0;
+        }
+        if (tp_) {
+            if (token_embd_on_host_ || layers_tp_.empty() || batch_max_ < 2) {
+                return 0;
+            }
+            return batch_max_;
         }
         if (layers_.empty() || layers_[0].di != 0 || batch_max_ < 2) {
             return 0;
@@ -28732,6 +28738,43 @@ class cuda_backend final : public backend {
                     }
                 }
             }
+        }
+        if (tp_) {
+            const uint32_t seq_base = ar_seq_base_ + 1u;
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                cudaSetDevice(d.runtime);
+                NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+            }
+            const uint32_t used = run_prefill_batch_tp_impl(spans.data(), (int) spans.size(), (int) total_rows);
+            ar_seq_base_ += std::max<uint32_t>(1u, used);
+            const int nv = (int) m_.hp.n_vocab;
+            for (const PackedSpan & sp : spans) {
+                SeqGpu & st = *sp.st;
+                for (auto & kv : st.kv) { kv.n = sp.pos0 + sp.n; }
+                st.len = sp.pos0 + sp.n;
+                if (sp.want_logits) { sp.logits_out->resize((size_t) nv); }
+            }
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                cudaSetDevice(d.runtime);
+                const TpShard & sh = d.sh;
+                int fi = 0;
+                for (const PackedSpan & sp : spans) {
+                    if (sp.want_logits) {
+                        NCCK(cudaMemcpyAsync(sp.logits_out->data() + (size_t) sh.v0,
+                                             d.ws.logits + (size_t) fi * (size_t) sh.v_n,
+                                             (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
+                        ++fi;
+                    }
+                }
+            }
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+            }
+            counters_.inputs += (uint64_t) total_rows;
+            return;
         }
         run_prefill_batch_pp_impl(spans.data(), (int) spans.size(), (int) total_rows);
         for (size_t di = 0; di < devs_.size(); ++di) {
@@ -28971,6 +29014,257 @@ class cuda_backend final : public backend {
             run_sparse_attn_core(kv, w2, (int) H_, sp.pos0, sp.n, false, false, st, mode);
         }
         launch_gemm(w, l.wo, w.attn_out, adim, w.mixer, (int) E_, T, false, st);
+    }
+
+    // One packed TP prefill/mixed pass over all spans' rows (see step_prefill_batch): mirrors
+    // run_step_batch_tp_impl at T = total_rows, with span-aware GDP and Sparse-MQA mixers and
+    // LM head only over the finishing rows.
+    uint32_t run_prefill_batch_tp_impl(const PackedSpan * spans, int nspan, int T) {
+        uint32_t sync_off = 0;
+        const int te  = T * (int) E_;
+        const int tl  = T * (int) L_;
+        const int te4 = te >> 2;
+        const int tl4 = tl >> 2;
+        const int e4  = (int) (E_ >> 2);
+        const int n_streams_f4 = (T * (int) S_ * (int) E_) >> 2;
+        std::vector<int32_t> toks;
+        toks.reserve((size_t) T);
+        int n_finish = 0;
+        for (int j = 0; j < nspan; ++j) {
+            toks.insert(toks.end(), spans[j].tokens, spans[j].tokens + spans[j].n);
+            if (spans[j].want_logits) { ++n_finish; }
+        }
+        // 1. Embed all T tokens on GPU 0 and broadcast w.streams to all TP devices.
+        {
+            DevCtx & d0 = devs_[0];
+            cudaSetDevice(d0.runtime);
+            NCCK(cudaMemcpyAsync(d0.ws.d_tokens, toks.data(), (size_t) T * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, d0.stream));
+            if (token_embd_.type == T_Q8_0) {
+                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                    token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
+            } else if (token_embd_.type == T_Q6_K) {
+                iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
+            } else if (token_embd_.type == T_BF16) {
+                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                    reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
+                    d0.ws.streams, (int) E_, (int) S_);
+            } else {
+                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
+                    reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
+                    d0.ws.streams, (int) E_, (int) S_);
+            }
+            tp_bcast_write_f4_kernel<<<1, 512, 0, d0.stream>>>(
+                d0.ws.streams, d_ar_out_, d_ar_fout_, d0.ws.d_seq, sync_off, n_streams_f4);
+            NCCK(cudaGetLastError());
+        }
+        for (int di = 1; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            tp_bcast_read_f4_kernel<<<1, 512, 0, d.stream>>>(
+                d_ar_out_, d.ws.streams, d_ar_fout_, d.ws.d_seq, sync_off, n_streams_f4);
+            NCCK(cudaGetLastError());
+        }
+        ++sync_off;
+
+        // 2. Trunk layers: wide_read(T) -> span-aware TP mixer -> AR(T) -> FFN(T) -> AR(T).
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            const bool is_moe = (layers_tp_[il][0].ffn == ffn_kind::moe);
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                LayerGpu & l = layers_tp_[il][(size_t) di];
+                Workspace & w = d.ws;
+                const TpShard & sh = d.sh;
+                cudaSetDevice(d.runtime);
+                if (is_moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                    wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), d.stream>>>(
+                        w.streams, l.hc_attn_read, l.attn_norm, w.x,
+                        l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, (int) E_, (int) S_, rms_eps_,
+                        nullptr, nullptr);
+                } else {
+                    launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, T, d.stream);
+                    if (is_moe) {
+                        launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, T, d.stream);
+                    }
+                }
+                if (l.mixer == mixer_kind::gdp) {
+                    const int ch_loc = (int) (4 * sh.gdp_d + 3 * sh.gdp_v);
+                    const int G_loc  = (int) sh.g_n;
+                    launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch_loc, T, false, d.stream);
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, T, false, d.stream);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, T, false, d.stream);
+                    launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, T, false, d.stream);
+                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, G_loc, T, false, d.stream);
+                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), T, false, d.stream);
+                    for (int j = 0; j < nspan; ++j) {
+                        const PackedSpan & sp = spans[j];
+                        auto & gs = sp.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                        float * qkv_s   = w.qkv   + (size_t) sp.row0 * (size_t) ch_loc;
+                        float * conv_s  = w.conv  + (size_t) sp.row0 * (size_t) ch_loc;
+                        float * decay_s = w.decay + (size_t) sp.row0 * (size_t) G_loc;
+                        float * beta_s  = w.beta  + (size_t) sp.row0 * (size_t) (sh.g_n * R_);
+                        float * o_s     = w.o_all + (size_t) sp.row0 * (size_t) sh.gdp_v;
+                        if (K_ == 128 && Vh_ <= 64) {
+                            gdp_conv_batch_kernel<<<grid_for(ch_loc, 256), 256, 0, d.stream>>>(
+                                qkv_s, l.ssm_conv_w, gs.conv_hist, conv_s, ch_loc, sp.n, nullptr);
+                            int pre_norm = 0;
+                            if (Vh_ == 64) {
+                                gdp_norm_qk_128_kernel<<<dim3((unsigned) G_loc, (unsigned) sp.n, 1u), 128, 0, d.stream>>>(
+                                    conv_s, G_loc, ch_loc);
+                                pre_norm = 1;
+                            }
+                            const unsigned gy = (Vh_ == 64) ? (sp.n >= 32 ? 8u : 4u) : 1u;
+                            gdp_step_reg_batch_kernel<<<dim3((unsigned) G_loc, gy, 1u), 256, 0, d.stream>>>(
+                                conv_s, decay_s, beta_s, l.ssm_a, l.ssm_dt, gs.s, o_s,
+                                G_loc, (int) Vh_, sp.n, nullptr, pre_norm);
+                        } else {
+                            const size_t smem = (size_t) (Vh_ * K_ + K_ + K_ + 32) * sizeof(float);
+                            for (int t = 0; t < sp.n; ++t) {
+                                gdp_conv_kernel<<<grid_for(ch_loc, 256), 256, 0, d.stream>>>(
+                                    qkv_s + (size_t) t * (size_t) ch_loc, l.ssm_conv_w, gs.conv_hist,
+                                    conv_s + (size_t) t * (size_t) ch_loc, ch_loc, nullptr);
+                                gdp_step_kernel<<<G_loc, 256, smem, d.stream>>>(
+                                    conv_s + (size_t) t * (size_t) ch_loc, decay_s + (size_t) t * (size_t) G_loc,
+                                    beta_s + (size_t) t * (size_t) (sh.g_n * R_), l.ssm_a, l.ssm_dt, gs.s,
+                                    o_s + (size_t) t * (size_t) sh.gdp_v, G_loc, (int) K_, (int) Vh_, nullptr);
+                            }
+                        }
+                    }
+                    if (Vh_ == 64) {
+                        gated_rmsnorm_fast64_kernel<<<grid_for(T * G_loc, 8), 256, 0, d.stream>>>(
+                            w.o_all, w.gate, l.ssm_norm, w.onorm, rms_eps_, G_loc, T);
+                    } else {
+                        gated_rmsnorm_kernel<<<dim3((unsigned) G_loc, (unsigned) T, 1u), (int) Vh_, 0, d.stream>>>(
+                            w.o_all, w.gate, l.ssm_norm, w.onorm, (int) Vh_, rms_eps_, G_loc);
+                    }
+                    launch_gemm(w, l.wo, w.onorm, (int) sh.gdp_v, w.mixer, (int) E_, T, false, d.stream);
+                } else {
+                    const int qdim_loc = (int) (sh.h_n * D_);
+                    const int adim_loc = (int) (sh.h_n * Vd_);
+                    const int iqdim    = (int) (Ih_ * Id_);
+                    const int H_loc    = (int) sh.h_n;
+                    launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim_loc, T, false, d.stream);
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, true, d.stream);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, true, d.stream);
+                    launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, true, d.stream);
+                    launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, true, d.stream);
+                    launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, (int) E_, T, d.stream);
+                    launch_gemm(w, l.idx_q_b, w.qin, (int) E_, w.idx_q, iqdim, T, false, d.stream);
+                    launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, T, d.stream);
+                    scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, d.stream>>>(w.idx_w, idx_scale_, T * (int) Ih_);
+                    for (int j = 0; j < nspan; ++j) {
+                        const PackedSpan & sp = spans[j];
+                        auto & kv = sp.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                        const float * k_s    = w.k          + (size_t) sp.row0 * (size_t) D_;
+                        const float * v_s    = w.v          + (size_t) sp.row0 * (size_t) Vd_;
+                        const float * idxk_s = w.idx_k_norm + (size_t) sp.row0 * (size_t) Id_;
+                        const int idx_m = idx_kv_mode();
+                        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
+                        if (sp.st->kv_mode == 3) {
+                            if (sp.n <= 16) {
+                                seal4_append_dev(kv.seal4, k_s, v_s, sp.n, sp.pos0, nullptr, 1, (int) D_, d.stream);
+                            } else {
+                                seal4_append_host(kv.seal4, k_s, v_s, sp.n, sp.pos0, 1, (int) D_, d.stream);
+                            }
+                            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) sp.n, 1u), 32, 0, d.stream>>>(
+                                kv.idx_k, idxk_s, (int) Id_, idx_m, sp.pos0, nullptr, nullptr, 0, sp.n);
+                        } else {
+                            uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
+                            uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
+                            kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) sp.n, 1u), 32, 0, d.stream>>>(
+                                kv.k, k_s, (int) D_, sp.st->kv_mode, sp.pos0, nullptr, k_ram_w, kv_res, sp.n);
+                            kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) sp.n, 1u), 32, 0, d.stream>>>(
+                                kv.v, v_s, (int) Vd_, sp.st->kv_mode, sp.pos0, nullptr, v_ram_w, kv_res, sp.n);
+                            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) sp.n, 1u), 32, 0, d.stream>>>(
+                                kv.idx_k, idxk_s, (int) Id_, idx_m, sp.pos0, nullptr, nullptr, 0, sp.n);
+                        }
+                        kv.n = sp.pos0 + sp.n;
+                        Workspace w2 = w;
+                        w2.qkv        = w.qkv      + (size_t) sp.row0 * (size_t) qdim_loc;
+                        w2.idx_q      = w.idx_q    + (size_t) sp.row0 * (size_t) iqdim;
+                        w2.idx_w      = w.idx_w    + (size_t) sp.row0 * (size_t) Ih_;
+                        w2.attn_out   = w.attn_out + (size_t) sp.row0 * (size_t) adim_loc;
+                        run_sparse_attn_core(kv, w2, H_loc, sp.pos0, sp.n,
+                                             sp.pos0 + sp.n > (int64_t) topk_, false, d.stream, sp.st->kv_mode);
+                    }
+                    launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, d.stream);
+                }
+                NCCK(cudaGetLastError());
+            }
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                LayerGpu & l = layers_tp_[il][(size_t) di];
+                cudaSetDevice(d.runtime);
+                launch_tp_ar_kernel<1>(di, d.ws, sync_off, d.ws.mixer, te4, nullptr, 0,
+                                       d.ws.streams, l.hc_attn_ret, l.hc_attn_write, e4, (int) S_, d.stream);
+                NCCK(cudaGetLastError());
+            }
+            ++sync_off;
+            if (layers_tp_[il][0].ffn != ffn_kind::none) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    LayerGpu & l = layers_tp_[il][(size_t) di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
+                    launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, T, d.stream);
+                    if (!is_moe) {
+                        const int w_loc = (int) l.ffn_up.n_out;
+                        launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, w_loc, T, d.stream);
+                    } else {
+                        run_moe_tp_dev(di, l, w, T, d.stream);
+                    }
+                    NCCK(cudaGetLastError());
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    LayerGpu & l = layers_tp_[il][(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    if (!is_moe) {
+                        launch_tp_ar_kernel<1>(di, d.ws, sync_off, d.ws.ffn_out, te4, nullptr, 0,
+                                               d.ws.streams, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_, d.stream);
+                    } else {
+                        launch_tp_ar_kernel<2>(di, d.ws, sync_off, d.ws.routed, tl4, d.ws.ffn_out, te4,
+                                               nullptr, nullptr, nullptr, 0, 0, d.stream);
+                    }
+                    NCCK(cudaGetLastError());
+                }
+                ++sync_off;
+                if (is_moe) {
+                    for (int di = 0; di < tp_n_; ++di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        LayerGpu & l = layers_tp_[il][(size_t) di];
+                        Workspace & w = d.ws;
+                        cudaSetDevice(d.runtime);
+                        launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
+                        launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, T, false, d.stream);
+                        wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
+                            w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
+                        NCCK(cudaGetLastError());
+                    }
+                }
+            }
+        }
+        // 3. Head norm + sharded LM head only over the finishing rows.
+        if (n_finish > 0) {
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                cudaSetDevice(d.runtime);
+                int fi = 0;
+                for (int j = 0; j < nspan; ++j) {
+                    if (!spans[j].want_logits) { continue; }
+                    const int last_row = spans[j].row0 + spans[j].n - 1;
+                    wide_read_rmsnorm_kernel<<<1, 256, (size_t) E_ * sizeof(float), d.stream>>>(
+                        d.ws.streams + (size_t) last_row * (size_t) S_ * (size_t) E_,
+                        d.hc_head_read_tp, d.output_norm_tp,
+                        d.ws.hidden + (size_t) fi * (size_t) E_, (int) E_, (int) S_, rms_eps_, nullptr);
+                    ++fi;
+                }
+                const int nv_loc = (int) d.sh.v_n;
+                launch_gemm(d.ws, d.output_tp, d.ws.hidden, (int) E_, d.ws.logits, nv_loc, n_finish, false, d.stream);
+                NCCK(cudaGetLastError());
+            }
+        }
+        return sync_off;
     }
 
     // One packed !tp_ prefill pass over all spans' rows (see step_prefill_batch): mirrors
