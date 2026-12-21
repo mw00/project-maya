@@ -32841,11 +32841,8 @@ class cuda_backend final : public backend {
         // the FP16 strip is unavailable. MAYA_NC_F32_CUBLAS=0 keeps the legacy tile kernel. Skipped under stream
         // capture (launch_gemm also runs inside captured graphs elsewhere).
         if (w.type == T_F32 && T > 8 && ws.blas != nullptr) {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            const bool capturing = cudaStreamIsCapturing(st, &cap_status) == cudaSuccess &&
-                                   cap_status != cudaStreamCaptureStatusNone;
             const int f32_mode = nc_f32_cublas_mode();
-            if (f32_mode != 0 && !capturing &&
+            if (f32_mode != 0 &&
                 cublasSetStream(ws.blas, st) == CUBLAS_STATUS_SUCCESS) {
                 const float * wf = reinterpret_cast<const float *>(w.d);
                 const float alpha = 1.0f, beta = 0.0f;
