@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -590,7 +591,19 @@ struct convo::impl {
             picture_here = picture_here || p.start == reused;
         }
         if (reused > 0 && (reused == n - 1 || picture_here) && !have) {
-            take_here(false, reused == n - 1);
+            // A one-token extension can proceed directly from the live sequence.
+            // Avoid another full-state host copy on short text continuations only
+            // if an older point remains. A later edit may read a longer suffix.
+            static const bool allow_live_append = []() {
+                const char * raw = std::getenv("MAYA_GLM_NC_LIVE_APPEND");
+                return raw != nullptr && raw[0] == '1' && raw[1] == 0;
+            }();
+            const bool direct = allow_live_append && !picture_here && reused == n - 1 && n <= 512 && !cold && !keep_on &&
+                                best == SIZE_MAX && at_live < 0 && !pts.empty() &&
+                                live_pics.empty() && pending_pics.empty() &&
+                                mk.marks.empty() && mk.tail <= 0 && mk.shared <= 0 &&
+                                (o.every <= 0 || reused % o.every != 0);
+            if (!direct) { take_here(false, reused == n - 1); }
         }
         plan(ids, mk, reused, snap_at, picture_reuse_cap(live_pics, pics), pics);
         return reused;
@@ -628,8 +641,22 @@ struct convo::impl {
                 }
             }
         }
-        want(mk.shared > 0 ? mk.shared : second, true);
-        want(last, false);
+        // Each internal cut flushes a prompt chunk and copies the full recurrent
+        // state to host RAM. On short text prompts a tiny automatic turn prefix
+        // can cost more to preserve than to read again. Never override explicit
+        // server marks, the final n-1 point, periodic points or picture plans.
+        static const int64_t min_auto_prefix = []() -> int64_t {
+            const char * raw = std::getenv("MAYA_GLM_NC_MIN_PREFIX");
+            if (raw == nullptr || !*raw) { return 0; }
+            char * end = nullptr;
+            const long value = std::strtol(raw, &end, 10);
+            return end != raw && *end == 0 && value > 0 && value <= 128 ? (int64_t) value : 0;
+        }();
+        const int64_t floor = n <= 512 && pending_pics.empty() ? min_auto_prefix : 0;
+        if (mk.shared > 0 || second >= floor || second == n - 1) {
+            want(mk.shared > 0 ? mk.shared : second, true);
+        }
+        if (last >= floor || last == n - 1) { want(last, false); }
         for (point & p : pts) {  // the points the next turn goes on from: given up after the others (written ones too)
             p.prot = p.prot || p.pos == n - 1 || (last > 0 && p.pos == last);
         }

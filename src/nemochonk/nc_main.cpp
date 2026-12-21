@@ -86,6 +86,7 @@ const char * const USAGE =
     "  --prefill-chunk N        prompt tokens per step (default 4096)\n"
     "  --prefill auto|N         the same (auto: 4096)\n"
     "  --parallel N             conversations at once (default 1)\n"
+    "                           experimental: MAYA_GLM_NC_PAR_MTP=off|solo|multi|auto, MAYA_GLM_NC_BATCH_DECODE=0|1, MAYA_GLM_NC_PAR_STATS=0|1\n"
     "  --prompt-cache N         restore points kept (default 8)\n"
     "  --drafting MODE          speculative drafting: auto (default), on, off, mtp, lookup, mtp+lookup\n"
     "  --spec-min-p P           MTP draft confidence floor (default 0.5)\n"
@@ -801,8 +802,14 @@ int run(int argc, char ** argv) {
         return fail("the prompt is longer than the context", 2);
     }
 
-    const bool par_no_draft = a.parallel > 1;
-    const bool want_mtp = !par_no_draft && a.serve &&
+    const char * env_par_mtp = std::getenv("MAYA_GLM_NC_PAR_MTP");
+    const std::string par_mtp = env_par_mtp ? env_par_mtp : "off";
+    const bool par_mtp_enabled = par_mtp == "solo" || par_mtp == "multi" || par_mtp == "auto";
+    if (a.parallel > 1 && !par_mtp_enabled && par_mtp != "off" && !par_mtp.empty()) {
+        return fail("MAYA_GLM_NC_PAR_MTP expects off, solo, multi or auto", 2);
+    }
+    const bool par_no_draft = a.parallel > 1;  // lookup remains single-slot only
+    const bool want_mtp = (!par_no_draft || par_mtp_enabled) && a.serve &&
                           (a.drafting == "mtp" || a.drafting == "mtp+lookup" ||
                            ((a.drafting == "auto" || a.drafting == "on") && m->has_mtp()));
     const bool want_lookup = !par_no_draft && a.serve &&
@@ -1161,6 +1168,12 @@ int run(int argc, char ** argv) {
     so.arch = hp.arch;
     so.kv = a.kv;
     so.mtp = bi.mtp;
+    if (a.parallel > 1) {
+        if (par_mtp_enabled && bi.mtp) { so.par_mtp = par_mtp; }
+        so.par_auto_pair = env_i64("MAYA_GLM_NC_AUTO_PAIR", 0, 1, 0) == 1;
+        so.par_batch = env_i64("MAYA_GLM_NC_BATCH_DECODE", 0, 1, 0) == 1;
+        so.par_stats = env_i64("MAYA_GLM_NC_PAR_STATS", 0, 1, 0) == 1;
+    }
     so.draft.mtp = bi.mtp;
     so.draft.lookup = want_lookup && (env_i64("MAYA_NC_LOOKUP", 0, 1, 1) != 0);
     so.draft.min_p = a.spec_min_p;

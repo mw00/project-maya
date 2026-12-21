@@ -3474,3 +3474,44 @@ unset.
 |---|---|---|
 | `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
 | `MAYA_NC_DRAFT_PROG_CONF=1` | `0` (off) | Opt-in progressive per-step confidence schedule for sampled MTP drafting (applied identically in both nucleus and full-row paths: step 1 capped at `0.22`, step 2 unchanged, step 3+ floored at `0.65`, still honouring `spec_n_min` free steps). Off by default so explicit and default `spec_min_p` thresholds are honoured verbatim; automatically ignored whenever `--spec-min-p` / `spec_min_p` is set explicitly or `--repeatable` / `MAYA_NC_REPEATABLE=1` is active. Note: enabling this changes the number of sampled draft proposals and therefore the RNG draw order for acceptance/residual sampling on fixed seeds, while preserving the exact target sampling distribution |
+
+## Mistral 5 Nano parallel decode (experimental)
+
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+Use a separate server to evaluate these options with `--parallel` greater than one.
+Each conversation keeps its own KV cache, recurrent state, sampling and stop conditions.
+CUDA can group compatible rows for decode or draft verification. Ineligible groups
+fall back to per-sequence appends. Check the counters before attributing a speedup to batching.
+Changing the order of floating-point operations or the checkpoint boundaries can change
+greedy output. Compare the text as well as the timing.
+
+These switches are read at startup. Set a switch to `1` to enable it unless noted.
+For two GPUs request tensor parallelism with `MAYA_NC_TP=1`, then verify TP=2 in the log.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_GLM_NC_PAR_MTP` | off | With an MTP head and drafting enabled, `solo` proposes for a single active request, `multi` also proposes for groups, and `auto` uses plain decode for groups when batching is enabled. |
+| `MAYA_GLM_NC_BATCH_DECODE` | 0 | Pack independent CUDA decode rows. With multi-request MTP, pack up to eight target tokens per verification including pending tokens. |
+| `MAYA_GLM_NC_BATCH_TP` | 0 | Allow batched decode on two tensor-parallel CUDA devices. |
+| `MAYA_GLM_NC_PAR_STATS` | 0 | Report per-request MTP counters and cumulative CUDA batch and verification counters. |
+| `MAYA_GLM_NC_AUTO_PAIR` | 0 | Permit proposals at exactly two active requests in auto mode. This can increase latency. |
+| `MAYA_GLM_NC_SOLO_START` | 0 | In auto mode keep requests that started in a group on plain decode even after the other requests finish. |
+| `MAYA_GLM_NC_NATIVE_BUDGET` | 0 | Enable on both server and engine for fresh, unpenalized greedy text requests with only a hard thinking limit. The server verifies the closing token and resumes normally on mismatch or EOF. |
+| `MAYA_GLM_NC_LIVE_APPEND` | 0 | Skip an unnecessary host checkpoint on eligible one-token text extensions up to 512 tokens when another checkpoint is available. |
+| `MAYA_GLM_NC_MIN_PREFIX` | 0 | Minimum automatic prefix in tokens (1 to 128) for short text prompts. Explicit, picture, periodic and final points retain their own rules. |
+| `MAYA_GLM_NC_FAST_SNAPSHOT` | 0 | Preallocate GPU snapshot scratch for eligible sequences. |
+| `MAYA_GLM_NC_PACK_MIXER` | 0 | Pack mixer projections on the CUDA layer-split path. |
+| `MAYA_GLM_NC_MTP_DEFER` | 0 | Group up to eight pending plain-decode MTP history updates for a sequence. |
+| `MAYA_GLM_NC_TP_PROJ` | 0 | Batch input and output projections for CUDA TP=2. Enables the projection options below. |
+| `MAYA_GLM_NC_TP_REPLAY` | 0 | Replay stable non-speculative batches with up to four graphs keyed by ordered sequences, width, KV format and attention region. |
+| `MAYA_GLM_NC_TP_GDP_PACK` | 0 | Group recurrent state updates on compatible TP rows. |
+| `MAYA_GLM_NC_TP_KV_PACK` | 0 | Group KV writes and attention on compatible TP rows. |
+| `MAYA_GLM_NC_TP_BATCH_ARGMAX` | 0 | Combine local GPU winners for unmodified greedy logits. Requests for log probabilities or modified sampling retain full logits. |
+| `MAYA_GLM_NC_TP_MOE_U4` | 0 | Use the packed MXFP4 expert path for three to eight rows. |
+| `MAYA_GLM_NC_TP_MOE2_UP` | 0 | Use the two-row MXFP4 expert up projection. |
+| `MAYA_GLM_NC_TP_MOE2_DOWN` | 0 | Use the two-row MXFP4 expert down projection. |
+| `MAYA_GLM_NC_TP_VOCAB2` | 0 | Use the two-row vocabulary kernel. |
+| `MAYA_GLM_NC_TP_SX8` | 0 | Enable the eight-row projection specialization. |
+| `MAYA_GLM_NC_TP_2R8` | 0 | Enable the alternative two-row tile for eligible eight-row projections. |
+| `MAYA_GLM_NC_TP_SOLO_DEFER` | 0 | Combine an eligible greedy MTP history update with the next draft. |

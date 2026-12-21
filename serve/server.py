@@ -1852,6 +1852,12 @@ class StrataEngine:
         also = sampling.get("_think_end_also")   # (Qwen4: <tool_call> ends the reasoning too, PROTOCOL.md 6.2)
         if think and isinstance(also, int) and not isinstance(also, bool) and also >= 0:
             think += f" think_end_also={also}"
+        native = sampling.get("_nc_budget_fields")
+        if type(native) is tuple and len(native) == 4:
+            op, end, hard, stops = native
+            think += f" nc_open={int(op)} nc_end={int(end)} nc_hard={int(hard)}"
+            if stops:
+                think += " think_stop=" + ",".join(str(int(i)) for i in stops)
         ink = sampling.get("_think_ink")      # (Inkling 2: its segment's close, ik2's GEN think_*)
         if isinstance(ink, dict):
             think = (f" think_open={ink['open']} think_end={ink['end']} think_soft={ink['soft']} think_hard={ink['hard']}"
@@ -5696,6 +5702,25 @@ class Service:
             if produced and starts0:   # (a later call - a fair slice, a restart - goes on after the opening)
                 smp = {**(smp or {}), "_starts": openings_left(starts0, produced)}
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
+            # A fresh unpenalized call only. INFO gates the extension when
+            # an older binary and this server are paired. Keep the server's
+            # independent boundary check, including its original stop set.
+            nc_inline = False
+            if (nc_cfg is not None and not produced and not emb and n_call == max_new
+                    and nc_cfg.get("soft") is None and nc_cfg["hard"] > 0
+                    and os.environ.get("MAYA_GLM_NC_NATIVE_BUDGET") == "1"
+                    and (getattr(self.engine, "info", None) or {}).get("nc_native_budget") == 1):
+                sm = smp_call or {}
+                temp = sm.get("temperature")
+                if (isinstance(temp, (float, int)) and not isinstance(temp, bool) and temp <= 0
+                        and not sm.get("_starts") and not sm.get("logit_bias")
+                        and sm.get("logprobs") in (None, False) and not sm.get("top_logprobs")
+                        and not sm.get("presence_penalty") and not sm.get("frequency_penalty")
+                        and sm.get("repetition_penalty", 1) in (None, 1)
+                        and all(isinstance(i, int) and i >= 0 for i in self.stop_ids)):
+                    nc_inline = True
+                    smp_call = {**sm, "_nc_budget_fields": (nc_cfg["open"], nc_cfg["end"], nc_cfg["hard"],
+                                                            tuple(sorted(self.stop_ids)))}
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
@@ -5741,6 +5766,32 @@ class Service:
                         while sent < len(produced) - (guard.hold if not closed else 0):
                             sent += 1
                             yield produced[sent - 1]
+                    if closed and not closed_soft and nc_inline and nc_cfg is not None:
+                        # Consume the exact ID the service would have inserted.
+                        # On mismatch or EOF discard the extra token, close the
+                        # generator and run the unchanged server fallback below.
+                        marker = object()
+                        while True:
+                            next_token = next(gen, marker)
+                            if next_token is not None:
+                                break
+                            yield None
+                        if next_token == nc_cfg["end"]:
+                            produced.append(next_token)
+                            sent = len(produced)
+                            got += 1
+                            closed = nc_in = nc_inline = False
+                            nc_cfg = None
+                            yield next_token
+                            if guard is not None:
+                                guard.thinking_closed(produced)
+                            if os.environ.get("MAYA_GLM_NC_PAR_STATS") == "1":
+                                print("[maya] MAYA_GLM_NC_NATIVE_BUDGET inline=1", flush=True)
+                            if cancel.is_set() or self.stopping:
+                                break
+                            continue
+                        if os.environ.get("MAYA_GLM_NC_PAR_STATS") == "1":
+                            print("[maya] MAYA_GLM_NC_NATIVE_BUDGET fallback=1", flush=True)
                     if closed:
                         break                           # (gen.close(): STOP + drain, still holding the FIFO)
                     if t0 is None:

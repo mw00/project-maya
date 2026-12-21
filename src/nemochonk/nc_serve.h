@@ -98,6 +98,11 @@ struct serve_options {
     // every expert from the model file, mapped and read as it is used ("map")
     std::string path  = "map";
     bool        mtp   = false;       // INFO mtp
+    // Experimental MTP scheduler for --parallel. Off preserves the upstream parallel path.
+    std::string par_mtp = "off";
+    bool        par_batch = false;
+    bool par_auto_pair = false;
+    bool        par_stats = false;
     std::vector<std::string> info_extra;  // more key=value tokens for INFO
 
     int64_t              n_ctx          = 0;     // READY's context; 0: the backend's n_ctx

@@ -198,6 +198,18 @@ struct step_input {
     bool                 cvec       = false;   // this entry's input runs with the loaded control vector
     bool                 ablate     = false;   // ... with the refusal direction projected out (append_options::ablate):
                                                // each entry is its own conversation, so a batch may mix the settings
+    std::vector<int32_t> * greedy_out = nullptr; // optional, initially empty; see step_batch
+};
+
+// One speculative round, pending token followed by zero or more proposals.
+// Borrowed for the duration of try_verify_batch only. Outputs must be distinct.
+struct verify_input {
+    int32_t                     seq;
+    const std::vector<int32_t> *tokens;
+    std::vector<float>         *logits_out;
+    bool                        cvec;
+    bool                        ablate;
+    std::vector<int32_t> * greedy_out = nullptr;
 };
 
 class backend {
@@ -235,6 +247,13 @@ class backend {
     // completed steps: n_done of them.
     virtual append_result append(int32_t seq, const seq_input & in, const append_options & opt) = 0;
 
+    // If unsupported, return false BEFORE changing any sequence. On success each
+    // input returns complete rows of logits, in order, or one greedy ID per row
+    // with the same opt-in contract as step_batch. Close every multi-token
+    // window with window_keep before another append, draft or verify. An exception
+    // invalidates all participants, just like step_batch; never retry in place.
+    virtual bool try_verify_batch(const std::vector<verify_input> &) { return false; }
+
     // --- a batched step ------------------------------------------------------------------------------------------
     // One input (a token) appended to each of several sequences and each one's last row of logits, in one call: what
     // the engine's several conversations (--parallel) step with. The default appends them one after another through
@@ -244,6 +263,9 @@ class backend {
     // beside (the engine's promise to the server). Throws as append() does; the sequences already appended stay
     // appended (the caller clears the ones it cannot trust). An entry with seq < 0 or a logits_out that is null is
     // skipped.
+    // For plain greedy decoding only, callers may also offer an empty,
+    // private greedy_out. If a backend fills that vector, it supersedes
+    // logits_out for this call. Empty means to use the regular logits.
     virtual void step_batch(const std::vector<step_input> & in) {
         for (const step_input & s : in) {
             if (s.seq < 0 || s.logits_out == nullptr) {

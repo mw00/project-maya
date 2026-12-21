@@ -414,7 +414,12 @@ class spec_decoder {
         logits_mode          logits        = logits_mode::last;
         bool                 verify_window = false;
     };
-    const plan & prepare();
+    // Suppress proposals for just this round without resetting history, policy or sampler state.
+    const plan & prepare(bool allow_draft = true);
+    void         round_prepared();  // append and finish exactly the plan returned by prepare()
+    void         finish_batch(const std::vector<float> & rows, double share_ms);
+    bool         can_batch_greedy() const;
+    void         finish_batch_greedy(const std::vector<int32_t> & ids, double share_ms);
     void         finish(const std::vector<float> & rows);
     void         round();
 

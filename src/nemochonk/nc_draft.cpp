@@ -1403,7 +1403,7 @@ void spec_decoder::flush_carry() {
     }
 }
 
-const spec_decoder::plan & spec_decoder::prepare() {
+const spec_decoder::plan & spec_decoder::prepare(bool allow_draft) {
     // STAT can fire mid-verification, before the current token is counted. Report completed rounds only.
     if (s_.stat_every > 0 && eff_window_ > 1) {
         stat_kept_    = st_.kept_all();
@@ -1421,7 +1421,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
         throw error("decode: the request has ended");
     }
     const int64_t room = s_.max_new - n_gen_ - 1;  // tokens the drafts' rows could still write
-    int32_t       hard_max = eff_window_ > 1 ? (int32_t) std::min<int64_t>(eff_window_ - 1, room) : 0;
+    int32_t       hard_max = allow_draft && eff_window_ > 1 ? (int32_t) std::min<int64_t>(eff_window_ - 1, room) : 0;
     if (hard_max > 0 && s_.sync_every > 0) {  // the round may hold up to the next multiple, not past it
         const int64_t held = (int64_t) (s_.live->size() - live0_);
         const int64_t next = (held / s_.sync_every + 1) * s_.sync_every;
@@ -1877,7 +1877,29 @@ void spec_decoder::finish_nucleus(const std::vector<top_nucleus> & nucs) {
 }
 
 void spec_decoder::round() {
-    const plan &   p = prepare();
+    prepare();
+    round_prepared();
+}
+
+void spec_decoder::finish_batch(const std::vector<float> & rows, double share_ms) {
+    last_verify_ms_ = share_ms;
+    st_.verify_ms += share_ms;
+    finish(rows);
+}
+
+bool spec_decoder::can_batch_greedy() const {
+    return s_.be->info().fast_greedy_argmax && s_.smp->plain_greedy() && !s_.want_lp && !s_.shape;
+}
+
+void spec_decoder::finish_batch_greedy(const std::vector<int32_t> & ids, double share_ms) {
+    if (!can_batch_greedy()) { throw error("compact result for a non-greedy round"); }
+    last_verify_ms_ = share_ms;
+    st_.verify_ms += share_ms;
+    finish_argmax(ids);
+}
+
+void spec_decoder::round_prepared() {
+    const plan &   p = plan_;
     seq_input      in;
     in.n      = (int64_t) p.input.size();
     in.tokens = p.input.data();
