@@ -370,6 +370,7 @@ struct decode_setup {
     bool                   want_lp      = false;
     bool                   cvec         = false;  // every append steers with the loaded control vector (append_options)
     bool                   ablate       = false;  // every append projects the loaded refusal direction out
+    bool                   allow_verify_window = true;  // false when verifying multiple slots via step_prefill_batch
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
     draft_policy *         policy   = nullptr;  // optional persistent policy across requests (serve_session)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others

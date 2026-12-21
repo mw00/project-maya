@@ -2705,6 +2705,8 @@ struct serve_session::impl {
             ds.want_lp      = s.want_lp;
             ds.cvec         = s.cvec_on;
             ds.ablate       = s.ablate_on;
+            ds.allow_verify_window = (std::getenv("MAYA_NC_BATCH_MTP") != nullptr &&
+                                      std::strcmp(std::getenv("MAYA_NC_BATCH_MTP"), "0") == 0);
             ds.draft        = s.r.draft;
             ds.policy       = &dpol;  // one worker thread: the shared policy's updates stay race-free
             ds.first_pos    = s.plan.next_pos;
@@ -3002,13 +3004,83 @@ struct serve_session::impl {
     // is never split - only prefill is sliced (see multi_prompt_phase). wd_req names the batch's
     // first owner during step_batch, then each fresh slot as its token is picked.
     void multi_decode_phase() {
-        // Parallel drafting (opt-in): each eligible slot takes one round of its own spec_decoder instead of the
-        // batched step below. Slots without a decoder (drafting off, or no draft on for their request) are
-        // untouched and keep the 1-token step_batch path.
+        // Parallel drafting (opt-in via MAYA_NC_PAR_DRAFT=1): when >= 2 slots are ready in decode,
+        // batch their spec_decoder::prepare() verification spans into ONE backend::step_prefill_batch
+        // pass (shared weight reads across all slots) before calling finish() per slot.
+        std::vector<mslot *> draft_ready;
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::decode && (s.dec || par_dec_eligible(s))) {
-                run_step(s, [&] { par_draft_step(s); });
+                draft_ready.push_back(&s);
+            }
+        }
+        static const bool batch_mtp_on = (std::getenv("MAYA_NC_BATCH_MTP") == nullptr ||
+                                          std::strcmp(std::getenv("MAYA_NC_BATCH_MTP"), "0") != 0);
+        if (batch_mtp_on && draft_ready.size() >= 2) {
+            std::vector<mslot *>            batch_slots;
+            std::vector<prefill_span_input> spans;
+            batch_slots.reserve(draft_ready.size());
+            spans.reserve(draft_ready.size());
+            for (mslot * sp : draft_ready) {
+                mslot & s = *sp;
+                if (!s.dec) {
+                    run_step(s, [&] { par_draft_step(s); });
+                    continue;
+                }
+                if (s.dec->done()) { continue; }
+                bool ok = false;
+                run_step(s, [&] {
+                    const spec_decoder::plan & pl = s.dec->prepare();
+                    if (!pl.input.empty()) {
+                        prefill_span_input psi;
+                        psi.seq         = s.cv->seq();
+                        psi.tokens      = pl.input.data();
+                        psi.n           = (int64_t) pl.input.size();
+                        psi.logits_out  = &s.logits;
+                        psi.want_logits = true;
+                        psi.all_logits  = (pl.logits == logits_mode::all);
+                        psi.cvec        = s.cvec_on;
+                        psi.ablate      = s.ablate_on;
+                        spans.push_back(psi);
+                        batch_slots.push_back(&s);
+                    }
+                    ok = true;
+                });
+                (void) ok;
+            }
+            if (!spans.empty()) {
+                try {
+                    be.step_prefill_batch(spans);
+                } catch (const std::exception & e) {
+                    for (mslot * sp : batch_slots) { slot_error(*sp, e.what()); }
+                    batch_slots.clear();
+                } catch (...) {
+                    for (mslot * sp : batch_slots) { slot_error(*sp, "unknown error"); }
+                    batch_slots.clear();
+                }
+                for (mslot * sp : batch_slots) {
+                    mslot & s = *sp;
+                    if (s.rid < 0 || !s.dec) { continue; }
+                    run_step(s, [&] {
+                        s.dec->finish(s.logits);
+                        s.n_gen = s.dec->generated();
+                        if (s.dec->done()) {
+                            s.dec->settle();
+                            s.dst = s.dec->stats();
+                            if (s.dec->halt_code() != 0) {
+                                s.stopped_by = halted_rid(s.rid);
+                                s.finish     = "cancel";
+                            } else {
+                                s.finish = s.dec->finish_word();
+                            }
+                            slot_end(s);
+                        }
+                    });
+                }
+            }
+        } else {
+            for (mslot * sp : draft_ready) {
+                run_step(*sp, [&] { par_draft_step(*sp); });
             }
         }
         std::vector<step_input> items;

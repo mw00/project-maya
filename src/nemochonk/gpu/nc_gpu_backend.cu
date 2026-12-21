@@ -20609,7 +20609,7 @@ static constexpr int kVerifyWindow = 8;
 // Batched step_batch chunk cap (PP dev0 rows in run_step_batch_pp_impl; per-rank TP vocab-slice
 // rows in run_step_batch_tp_impl): 16 rows x n_vocab x 4B (~8 MiB over the 8-row verify window at
 // 262144 vocab). TP=4 C=12 then runs ONE pass (T=12, MARLIN-DENSE-WMMA range) instead of 8+4.
-static constexpr int kStepBatchLogitRows = 16;
+static constexpr int kStepBatchLogitRows = 48;
 
 struct DevMat {
     uint8_t *      d = nullptr;
@@ -28509,6 +28509,16 @@ class cuda_backend final : public backend {
                 const TpBatchGraphKey gkey{B, do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) chunk[0].st->kv_mode};
                 auto it = tp_batch_graphs_.find(gkey);
                 if (it == tp_batch_graphs_.end()) {
+                    // Evict previous B graphs before capturing a new B so 12x256K never OOMs on B transitions.
+                    for (auto & kv_g : tp_batch_graphs_) {
+                        for (int di = 0; di < tp_n_; ++di) {
+                            if (kv_g.second.execs[di]) {
+                                cudaSetDevice(devs_[(size_t) di].runtime);
+                                (void) cudaGraphExecDestroy(kv_g.second.execs[di]);
+                            }
+                        }
+                    }
+                    tp_batch_graphs_.clear();
                     for (int di = 0; di < tp_n_; ++di) { ensure_batch_tabs(di); }
                     TpGraphEntry ent;
                     std::vector<cudaGraph_t> graphs((size_t) tp_n_, nullptr);
@@ -28747,9 +28757,10 @@ class cuda_backend final : public backend {
             sp.row0         = (int) total_rows;
             sp.pos0         = st.len;
             sp.want_logits  = s.want_logits && s.logits_out != nullptr;
+            sp.all_logits   = sp.want_logits && s.all_logits;
             sp.logits_out   = sp.want_logits ? s.logits_out : nullptr;
             if (sp.want_logits) {
-                ++n_finish;
+                n_finish += sp.all_logits ? (int) s.n : 1;
             }
             total_rows += s.n;
             spans.push_back(sp);
@@ -28826,7 +28837,10 @@ class cuda_backend final : public backend {
                 SeqGpu & st = *sp.st;
                 for (auto & kv : st.kv) { kv.n = sp.pos0 + sp.n; }
                 st.len = sp.pos0 + sp.n;
-                if (sp.want_logits) { sp.logits_out->resize((size_t) nv); }
+                if (sp.want_logits) {
+                    const size_t nrows = sp.all_logits ? (size_t) sp.n : 1u;
+                    sp.logits_out->resize(nrows * (size_t) nv);
+                }
             }
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -28835,10 +28849,13 @@ class cuda_backend final : public backend {
                 int fi = 0;
                 for (const PackedSpan & sp : spans) {
                     if (sp.want_logits) {
-                        NCCK(cudaMemcpyAsync(sp.logits_out->data() + (size_t) sh.v0,
-                                             d.ws.logits + (size_t) fi * (size_t) sh.v_n,
-                                             (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
-                        ++fi;
+                        const int nrows = sp.all_logits ? sp.n : 1;
+                        for (int r = 0; r < nrows; ++r) {
+                            NCCK(cudaMemcpyAsync(sp.logits_out->data() + (size_t) r * (size_t) nv + (size_t) sh.v0,
+                                                 d.ws.logits + (size_t) (fi + r) * (size_t) sh.v_n,
+                                                 (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
+                        }
+                        fi += nrows;
                     }
                 }
             }
@@ -29105,7 +29122,7 @@ class cuda_backend final : public backend {
         int n_finish = 0;
         for (int j = 0; j < nspan; ++j) {
             toks.insert(toks.end(), spans[j].tokens, spans[j].tokens + spans[j].n);
-            if (spans[j].want_logits) { ++n_finish; }
+            if (spans[j].want_logits) { n_finish += spans[j].all_logits ? spans[j].n : 1; }
         }
         // 1. Embed all T tokens on GPU 0 and broadcast w.streams to all TP devices.
         {
@@ -29325,12 +29342,13 @@ class cuda_backend final : public backend {
                 int fi = 0;
                 for (int j = 0; j < nspan; ++j) {
                     if (!spans[j].want_logits) { continue; }
-                    const int last_row = spans[j].row0 + spans[j].n - 1;
-                    wide_read_rmsnorm_kernel<<<1, 256, (size_t) E_ * sizeof(float), d.stream>>>(
-                        d.ws.streams + (size_t) last_row * (size_t) S_ * (size_t) E_,
+                    const int r_cnt = spans[j].all_logits ? spans[j].n : 1;
+                    const int r_start = spans[j].all_logits ? spans[j].row0 : (spans[j].row0 + spans[j].n - 1);
+                    wide_read_rmsnorm_kernel<<<r_cnt, 256, (size_t) E_ * sizeof(float), d.stream>>>(
+                        d.ws.streams + (size_t) r_start * (size_t) S_ * (size_t) E_,
                         d.hc_head_read_tp, d.output_norm_tp,
                         d.ws.hidden + (size_t) fi * (size_t) E_, (int) E_, (int) S_, rms_eps_, nullptr);
-                    ++fi;
+                    fi += r_cnt;
                 }
                 const int nv_loc = (int) d.sh.v_n;
                 launch_gemm(d.ws, d.output_tp, d.ws.hidden, (int) E_, d.ws.logits, nv_loc, n_finish, false, d.stream);
@@ -30031,6 +30049,7 @@ class cuda_backend final : public backend {
         int64_t                pos0 = 0;
         std::vector<float> *   logits_out = nullptr;
         bool                   want_logits = false;
+        bool                   all_logits = false;
     };
     struct VwGdp {
         int     di = 0;
@@ -32489,7 +32508,7 @@ class cuda_backend final : public backend {
             }
         };
 #if !defined(MAYA_USE_SYCL)
-        if (ws.has_wmma && (w.type == T_Q8_0 || w.type == T_BF16) && T > 8 && (n_in % 32) == 0) {
+        if (ws.has_wmma && (w.type == T_Q8_0 || w.type == T_BF16) && T > 16 && (n_in % 32) == 0) {
 #if defined(MAYA_USE_HIP)
             bool relu2_done = false;
             if (w.type == T_BF16) {

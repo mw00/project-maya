@@ -201,8 +201,9 @@ struct prefill_span_input {
     const int32_t *      tokens      = nullptr; // n ids in [0, n_vocab)
     int64_t              n           = 0;       // the span's length (> 0)
     const int32_t *      pos         = nullptr; // n explicit positions, or nullptr to continue the sequence
-    std::vector<float> * logits_out  = nullptr; // when want_logits: resized to n_vocab, the span's last row
+    std::vector<float> * logits_out  = nullptr; // when want_logits: resized to n_vocab (or n*n_vocab if all_logits)
     bool                 want_logits = false;   // the caller wants the row of the span's last input
+    bool                 all_logits  = false;   // when want_logits: return all n rows (for batched speculative verify)
     bool                 cvec        = false;   // this span's inputs run with the loaded control vector
     bool                 ablate      = false;   // ... with the refusal direction projected out
 };
@@ -275,7 +276,7 @@ class backend {
             one.tokens = s.tokens;
             one.pos    = s.pos;
             append_options ao;
-            ao.logits     = s.want_logits ? logits_mode::last : logits_mode::none;
+            ao.logits     = s.want_logits ? (s.all_logits ? logits_mode::all : logits_mode::last) : logits_mode::none;
             ao.logits_out = s.want_logits ? s.logits_out : nullptr;
             ao.cvec       = s.cvec;
             ao.ablate     = s.ablate;

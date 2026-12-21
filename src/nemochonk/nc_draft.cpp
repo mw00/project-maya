@@ -1592,7 +1592,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
     } else {
         plan_.logits = logits_mode::all;
         const int32_t vw    = s_.be->info().verify_window;
-        plan_.verify_window = vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw;
+        plan_.verify_window = s_.allow_verify_window && vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw;
         if (plan_.verify_window) {
             rp_drop();
         } else if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {
