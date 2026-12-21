@@ -31332,7 +31332,21 @@ class cuda_backend final : public backend {
     uint32_t kv_ring_promote(uint64_t reserve) {
         uint32_t n_prom = 0;
         std::vector<uint32_t> dirty;
-        for (RingEvSlab & s : ring_ev_) {
+        // the most used freed slabs first (their experts' summed scores a byte): when the room runs out before every
+        // freed slab is back - a prompt lend's slabs and the K/V ring's freed together - the hot ones are on the cards
+        std::vector<std::pair<double, size_t>> order;
+        for (size_t i = 0; i < ring_ev_.size(); ++i) {
+            const RingEvSlab & s = ring_ev_[i];
+            if (s.buf) { continue; }
+            const LayerGpu & l = tpmx_block(s.blk)[0];
+            double c = 0.0;
+            for (int32_t e : s.slot_eid) { if (e >= 0) { c += (double) l.exp_score[(size_t) e]; } }
+            order.emplace_back(-c / (double) std::max<uint64_t>(1, s.bytes), i);
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [](const std::pair<double, size_t> & x, const std::pair<double, size_t> & y) { return x.first < y.first; });
+        for (const auto & oi : order) {
+            RingEvSlab & s = ring_ev_[oi.second];
             if (s.buf) { continue; }
             DevCtx & d = devs_[(size_t) s.di];
             cudaSetDevice(d.runtime);
