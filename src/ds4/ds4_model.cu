@@ -18231,7 +18231,7 @@ struct Model::Impl {
                 std::vector<Cand> cands;
                 cands.reserve(uniq.size());
                 for (int e : uniq) {
-                    if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in) continue;
+                    if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in || helper_owned(l, e)) continue;   // (not the helper's: it would sum it too)
                     bool filling = false;
                     for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                     if (filling) continue;
@@ -35804,8 +35804,8 @@ struct Model::Impl {
             // (a tensor-parallel group: every member sums its own FF band, so every member adds its own part of the
             //  lane's picks and every member waits for the answer - the lane writes a part a member)
             const bool lane_m = lane_par && nm > 1 && lane_picks != nullptr;
-            // (DS4_MOE_LATE_PART: the host's answer added after the all-reduce - a layer with a mailbox, a group)
-            const bool late = moe_late_part() && nm > 1 && sq != 0 && lane_picks == nullptr && !rh_lead;
+            // (DS4_MOE_LATE_PART: the host's answer added after the all-reduce - a layer with a mailbox, a group; a cold lead with DS4_RHELPER_TP too: its answer holds the helper's sums before seq is out)
+            const bool late = moe_late_part() && nm > 1 && sq != 0 && lane_picks == nullptr && (!rh_lead || rh_tp());
             // (DS4_RHELPER_LATE: a single token's layer the helper answers goes the window's way too - its combine
             //  waits for the helper's sums after this GPU's own experts, not before them; the same sums, WinArgs'
             //  contract)
