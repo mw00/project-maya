@@ -28258,6 +28258,13 @@ class cuda_backend final : public backend {
             if (opt.progress && !opt.progress(done, in.n)) { break; }
         }
         r.n_done = done;
+        if (lm_lent_ && done == in.n) {
+            // (MAYA_NC_PROMPT_LEND / _FLOW: the prompt is in - the room goes back now, so the first decode step does
+            //  not pay for the promote; a cut-short prompt hands back at the next append)
+            lm_lend_give(/*promote=*/false);
+            kv_ring_fit(len0 + done, len0 + done);
+            lm_lend_promote();
+        }
         const bool got_fast = (opt.nucleus_out && !opt.nucleus_out->empty()) || (opt.top_out && !opt.top_out->empty());
         if (done == in.n && !want_argmax && !got_fast && opt.logits_out && opt.logits != logits_mode::none) {
             opt.logits_out->swap(rows_);
@@ -31212,7 +31219,9 @@ class cuda_backend final : public backend {
     }
 
     // ... and back: off the helper or out of the NVMe tier (its ring slot given up), onto card di at up / dn
-    void ring_promote_one(std::vector<LayerGpu> & lv, int di, uint32_t e, uint8_t * up, uint8_t * dn) {
+    struct PromJob { int di; uint8_t * dst; const uint8_t * src; size_t n; };
+    void ring_promote_one(std::vector<LayerGpu> & lv, int di, uint32_t e, uint8_t * up, uint8_t * dn,
+                          std::vector<PromJob> * jobs = nullptr) {
         LayerGpu & l = lv[0];
         if (l.exp_loc[e] == 1) {
             l.helper_up_ptrs_h[e] = nullptr;
@@ -31235,9 +31244,14 @@ class cuda_backend final : public backend {
                 if (l.n_lead_tbl > 0) { --l.n_lead_tbl; }
             }
         }
-        cudaSetDevice(devs_[(size_t) di].runtime);
-        map_h2d(up, l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
-        map_h2d(dn, l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+        if (jobs) {
+            jobs->push_back({di, up, l.h_up_src + (size_t) e * l.up_stride, (size_t) l.up_stride});
+            jobs->push_back({di, dn, l.h_dn_src + (size_t) e * l.dn_stride, (size_t) l.dn_stride});
+        } else {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            map_h2d(up, l.h_up_src + (size_t) e * l.up_stride, l.up_stride);
+            map_h2d(dn, l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride);
+        }
         LayerGpu & lc = lv[(size_t) di];
         lc.up_ptrs_h[e] = up;
         lc.dn_ptrs_h[e] = dn;
@@ -31335,6 +31349,7 @@ class cuda_backend final : public backend {
     uint32_t kv_ring_promote(uint64_t reserve) {
         uint32_t n_prom = 0;
         std::vector<uint32_t> dirty;
+        std::vector<PromJob> jobs;   // (the experts' bytes, copied together below before any table names them)
         // the most used freed slabs first (their experts' summed scores a byte): when the room runs out before every
         // freed slab is back - a prompt lend's slabs and the K/V ring's freed together - the hot ones are on the cards
         std::vector<std::pair<double, size_t>> order;
@@ -31369,7 +31384,8 @@ class cuda_backend final : public backend {
             for (size_t j = 0; j < s.slot_eid.size(); ++j) {
                 const int32_t e = s.slot_eid[j];
                 if (e < 0) { continue; }
-                ring_promote_one(lv, s.di, (uint32_t) e, buf + j * l.up_stride, buf + s.up_off + j * l.dn_stride);
+                ring_promote_one(lv, s.di, (uint32_t) e, buf + j * l.up_stride, buf + s.up_off + j * l.dn_stride,
+                                 &jobs);
                 ++n_used;
             }
             s.buf = buf;
@@ -31379,8 +31395,77 @@ class cuda_backend final : public backend {
             (l.is_mtp ? d.vram_drafter : d.vram_pool) += n_used * (l.up_stride + l.dn_stride);
             if (std::find(dirty.begin(), dirty.end(), s.blk) == dirty.end()) { dirty.push_back(s.blk); }
         }
+        prom_copy(jobs);
         for (uint32_t b : dirty) { ring_upload_tables(b); }
         return n_prom;
+    }
+
+    // A promote's copies from the file mapping: the host copies into two pinned buffers a card while the cards copy
+    // the last ones in (each card its own stream, so the cards' links run together) - map_h2d's one buffer and its
+    // synchronous copy left the link idle half the time and the cards one after the other.
+    void prom_copy(const std::vector<PromJob> & jobs) {
+        if (jobs.empty()) { return; }
+        constexpr size_t kStage = 32ull << 20;
+        const int nd = (int) devs_.size();
+        struct Lane {
+            cudaStream_t st = nullptr;
+            cudaEvent_t  ev[2] = {nullptr, nullptr};
+            uint8_t *    h[2]  = {nullptr, nullptr};
+            int          k     = 0;
+            std::vector<size_t> js;
+            size_t       ji = 0, off = 0;
+        };
+        std::vector<Lane> ln((size_t) nd);
+        for (size_t i = 0; i < jobs.size(); ++i) { ln[(size_t) jobs[i].di].js.push_back(i); }
+        bool ok = true;
+        for (int di = 0; di < nd && ok; ++di) {
+            Lane & L = ln[(size_t) di];
+            if (L.js.empty()) { continue; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            ok = cudaStreamCreateWithFlags(&L.st, cudaStreamNonBlocking) == cudaSuccess;
+            for (int b = 0; b < 2 && ok; ++b) {
+                ok = cudaEventCreateWithFlags(&L.ev[b], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaMallocHost(reinterpret_cast<void **>(&L.h[b]), kStage) == cudaSuccess && L.h[b];
+            }
+        }
+        if (ok) {
+            bool left = true;
+            while (left) {
+                left = false;
+                for (int di = 0; di < nd; ++di) {   // (a piece a card in turn)
+                    Lane & L = ln[(size_t) di];
+                    if (L.ji >= L.js.size()) { continue; }
+                    left = true;
+                    const PromJob & j = jobs[L.js[L.ji]];
+                    const size_t n = std::min(kStage, j.n - L.off);
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaEventSynchronize(L.ev[L.k]));   // (the buffer's last copy is in)
+                    std::memcpy(L.h[L.k], j.src + L.off, n);
+                    NCCK(cudaMemcpyAsync(j.dst + L.off, L.h[L.k], n, cudaMemcpyHostToDevice, L.st));
+                    NCCK(cudaEventRecord(L.ev[L.k], L.st));
+                    L.k ^= 1;
+                    L.off += n;
+                    if (L.off >= j.n) { L.off = 0; ++L.ji; }
+                }
+            }
+        } else {
+            (void) cudaGetLastError();
+            for (const PromJob & j : jobs) {   // (no buffers: one by one, as before)
+                cudaSetDevice(devs_[(size_t) j.di].runtime);
+                map_h2d(j.dst, j.src, j.n);
+            }
+        }
+        for (int di = 0; di < nd; ++di) {
+            Lane & L = ln[(size_t) di];
+            if (!L.st && !L.ev[0] && !L.h[0]) { continue; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            if (L.st) { NCCK(cudaStreamSynchronize(L.st)); cudaStreamDestroy(L.st); }
+            for (int b = 0; b < 2; ++b) {
+                if (L.ev[b]) { cudaEventDestroy(L.ev[b]); }
+                if (L.h[b]) { cudaFreeHost(L.h[b]); }
+            }
+        }
+        cudaSetDevice(devs_[0].runtime);
     }
 
     // the last min(n, R) rows of a state's RAM copy into its ring of R slots (row r at slot r % R)
