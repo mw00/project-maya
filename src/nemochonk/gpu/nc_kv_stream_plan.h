@@ -277,6 +277,7 @@ inline mixed_plan_options effective_local_mixed_plan_options(const mixed_plan_op
 }
 
 struct kv_stream_plan_input {
+    bool     force_host_index = false;  // Explicit streaming only. Account for RAM in the plan.
     int      kv_stream_req    = -1;      // -1: auto, 0: off, 1: on
     int64_t  kv_resident_req  = 0;       // 0: auto, >0: explicit resident ring rows
     int64_t  n_ctx            = 0;
@@ -913,7 +914,7 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
     if (in.kv_stream_req == 1) {
         const int64_t R = in.kv_resident_req > 0 ? in.kv_resident_req : 32768;
         if (in.n_ctx > R) {
-            bool idx_host = false;
+            bool idx_host = in.force_host_index;
             if (mand_overflow) {
                 const uint64_t new_l_vram = kv_vram_per_layer(R, false);
                 const uint64_t saved_l    = kv_full_layer_b > new_l_vram ? (kv_full_layer_b - new_l_vram) : 0ull;

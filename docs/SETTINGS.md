@@ -3515,3 +3515,28 @@ For two GPUs request tensor parallelism with `MAYA_NC_TP=1`, then verify TP=2 in
 | `MAYA_GLM_NC_TP_SX8` | 0 | Enable the eight-row projection specialization. |
 | `MAYA_GLM_NC_TP_2R8` | 0 | Enable the alternative two-row tile for eligible eight-row projections. |
 | `MAYA_GLM_NC_TP_SOLO_DEFER` | 0 | Combine an eligible greedy MTP history update with the next draft. |
+
+### Streamed Q8 KV and TP2 sparse indexes
+
+For long text use `--kv q8 --kv-streaming on --kv-resident 8192`. The resident window
+is a GPU cache. The full history remains in host memory. At 262144 tokens per slot with
+eight slots, leave room for host KV, indexes and snapshots. A full prompt still needs
+a long prefill. The upper limit includes the generated answer.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_GLM_NC_STREAM_HOST_INDEX` | 0 | Place sparse indexes in RAM for explicit Q8 streaming on CUDA. Include them in the plan even if the planner would keep them in VRAM. |
+| `MAYA_GLM_NC_STREAM_PREFILL_STAGE` | 0 | Use per-rank scratch to stage one layer of one sequence at a time for streamed Q8 TP prefill (up to 262144 tokens). |
+| `MAYA_GLM_NC_TP_SHARE_INDEX` | 0 | With TP_PROJ and host indexing, keep four of eight sparse indexes on each TP rank. Eligible eager batches send selections to the peer. Requires direct peer access and additional VRAM. |
+
+The shared path was tested on two 32 GiB V100s. Check for `Q8 split index 4+4` in
+the startup log. The eight-slot 256K layout adds about 1088 MiB per rank for the
+local indexes alone. Insufficient free VRAM can prevent startup. Disable sharing
+to keep both indexes in RAM. Changing `MAYA_Q4_SNAPSHOT_EVERY` independently
+changes the amount of work repeated after a suffix edit.
+
+To measure retrieval on a dedicated local server, set `MAYA_API_KEY` if needed and run
+`python tools/nano_long_bench.py --check-16k --rounds 9 > before.jsonl`.
+Restart with the new settings and use the same command with `--compare before.jsonl`
+and a different output file. The benchmark generates synthetic documents, checks
+the three codes in each answer and records timings and hashes. It consumes all eight slots.

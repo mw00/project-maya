@@ -226,6 +226,21 @@ void test_explicit_on_and_off_overrides() {
         check(nc::kv_stream_startup_hint(r) == nullptr, "explicit on: startup hint null");
     }
 
+    // The Q8 index may be explicitly placed in RAM, even on systems where it fits.
+    {
+        auto in = make_nc_case(262144, 8, true, 2, false, 80 * GiB, 160 * GiB, 300 * MiB,
+                               3 * GiB, 512 * MiB, 9 * GiB, 46 * GiB, 512 * MiB, 128 * GiB);
+        in.kv_stream_req = 1;
+        in.kv_resident_req = 8192;
+        const auto normal = nc::plan_kv_streaming(in);
+        in.force_host_index = true;
+        const auto host = nc::plan_kv_streaming(in);
+        check(normal.enable && !normal.idx_host && host.enable && host.idx_host, "explicit host index");
+        check(host.ram_bytes > normal.ram_bytes && host.resident_rows == 8192, "account for host index");
+        in.kv_stream_req = 0;
+        check(!nc::plan_kv_streaming(in).enable, "index placement must not enable streaming");
+    }
+
     // Explicit --kv-streaming on --kv-resident 65536 on 2x 24 GB 5x512K f16 (matches exact 17.50 GiB saved / 20 GiB RAM).
     {
         auto in = make_nc_case(/*n_ctx=*/524288, /*n_seq_max=*/5, /*mtp=*/false, /*kv_mode=*/1, /*kv_auto=*/false,

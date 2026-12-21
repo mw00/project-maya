@@ -20000,6 +20000,9 @@ struct Workspace {
     int32_t * moe_tile_u = nullptr, * moe_tile_c0 = nullptr, * moe_n_tiles = nullptr;
     int32_t * d_tokens = nullptr, * argmax_buf = nullptr;
     int64_t * d_pos0 = nullptr;
+    // One per-rank scratch area. Never used as the backing store of a sequence.
+    uint8_t * stage_k = nullptr, * stage_v = nullptr, * stage_idx = nullptr;
+    bool stage_logged = false;
     uint32_t * d_seq = nullptr;
     int32_t * xq = nullptr, * lat_xq = nullptr;
     const float * q8_x_src = nullptr;
@@ -20251,6 +20254,10 @@ struct DevCtx {
     cudaStream_t copy_d2h_stream = nullptr;
     cudaStream_t copy_h2d_stream = nullptr;
     cudaEvent_t  ev_pack = nullptr;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    cudaEvent_t ev_select = nullptr; // ready on owner, copy complete on consumer
+    bool reported_selection = false;
+#endif
     cudaEvent_t  ev_ids = nullptr;
     cudaEvent_t  ev_vram_meta = nullptr;
     cudaEvent_t  ev_moe_start = nullptr;
@@ -21142,6 +21149,11 @@ class cuda_backend final : public backend {
                     : global_bytes;
             kv_stream_plan_input kpi;
             kpi.kv_stream_req    = kv_stream_req;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            // TP replicates the sparse index. Permit a host-backed copy only on request.
+            kpi.force_host_index = kv_mode_ == 2 && !kv_auto_ &&
+                env_flag("MAYA_GLM_NC_STREAM_HOST_INDEX") == 1;
+#endif
             kpi.kv_resident_req  = kv_resident_req;
             kpi.n_ctx            = (int64_t) n_ctx_;
             kpi.n_seq_max        = (uint32_t) n_seq_max_;
@@ -24751,6 +24763,18 @@ class cuda_backend final : public backend {
             w.d_tokens = w.take_i((size_t) batch_max_);
             w.argmax_buf = w.take_i((size_t) kVerifyWindow);
             w.d_pos0 = reinterpret_cast<int64_t *>(w.take_i(tp_replay_ ? 2 * kVerifyWindow : 2));
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (tp_ && kv_stream_on_ && kv_idx_host_ && !kv_auto_ && kv_mode_ == 2 &&
+                n_ctx_ <= 262144 && env_flag("MAYA_GLM_NC_STREAM_PREFILL_STAGE") == 1) {
+                // Account and free with the ordinary workspace. Size for one layer of one lane.
+                auto reserve_stage = [&](uint64_t b) {
+                    return reinterpret_cast<uint8_t *>(w.take((size_t) ((b + 3u) / 4u)));
+                };
+                w.stage_k   = reserve_stage(kv_buf_bytes_for(n_ctx_, D_));
+                w.stage_v   = reserve_stage(kv_buf_bytes_for(n_ctx_, Vd_));
+                w.stage_idx = reserve_stage(idx_buf_bytes_for(n_ctx_));
+            }
+#endif
             w.d_seq  = reinterpret_cast<uint32_t *>(w.take_i(1));
 #if defined(MAYA_USE_SYCL)
             const size_t q8_dense_in = (size_t) std::max<int64_t>({2 * E_, h_w * Vd_, fd_w, fx_w, L_, 128});
@@ -26094,7 +26118,7 @@ class cuda_backend final : public backend {
             desc += ar_f16_ ? "-f16)" : "-f32)";
             if (mtp_) { desc += " +MTP"; }
             if (kv_auto_ || kv_stream_on_) {
-                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
+                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (tp_share_idx_ ? "4+4" : (kv_idx_host_ ? "ram" : "vram"))) : "") + "]";
             }
 #if defined(MAYA_USE_SYCL)
             desc += " [" + ::maya::sycl_compat::nc::gemm_product_line() + "]";
@@ -26125,7 +26149,7 @@ class cuda_backend final : public backend {
             desc += "]";
             if (mtp_) { desc += " +MTP"; }
             if (kv_auto_ || kv_stream_on_) {
-                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
+                desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (tp_share_idx_ ? "4+4" : (kv_idx_host_ ? "ram" : "vram"))) : "") + "]";
             }
             info_.description = desc;
         } else {
@@ -26190,7 +26214,7 @@ class cuda_backend final : public backend {
             if (kv_auto_ || kv_stream_on_) {
                 std::string ktag = " [kv: " + kv_str_;
                 if (kv_stream_on_) {
-                    ktag += "/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram");
+                    ktag += "/stream " + std::to_string(kv_res_) + ", idx=" + (tp_share_idx_ ? "4+4" : (kv_idx_host_ ? "ram" : "vram"));
                 }
                 ktag += "]";
                 desc += ktag;
@@ -26520,6 +26544,9 @@ class cuda_backend final : public backend {
 #endif
             if (d.copy_d2h_stream) { cudaStreamDestroy(d.copy_d2h_stream); d.copy_d2h_stream = nullptr; }
             if (d.copy_h2d_stream) { cudaStreamDestroy(d.copy_h2d_stream); d.copy_h2d_stream = nullptr; }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (d.ev_select) { cudaEventDestroy(d.ev_select); d.ev_select = nullptr; }
+#endif
             if (d.ev_pack) { cudaEventDestroy(d.ev_pack); d.ev_pack = nullptr; }
             if (d.ev_ids) { cudaEventDestroy(d.ev_ids); d.ev_ids = nullptr; }
             if (d.ev_vram_meta) { cudaEventDestroy(d.ev_vram_meta); d.ev_vram_meta = nullptr; }
@@ -26610,20 +26637,20 @@ class cuda_backend final : public backend {
             const uint64_t rb_kv = (uint64_t) (kv_row_bytes(s->kv_mode, D_) + kv_row_bytes(s->kv_mode, Vd_));
             r.sequences += mem_.state_per_seq;
             seq_vram    += mem_.state_per_seq;
-            auto add_kv = [&](int64_t n) {
+            auto add_kv = [&](int64_t n, bool host_idx) {
                 r.sequences += (uint64_t) n * (rb_kv + rb_i);
                 if (kv_stream_on_) {
                     const uint64_t nv = (uint64_t) std::min<int64_t>(n, kv_res_);
-                    seq_vram += nv * rb_kv + (kv_idx_host_ ? 0ull : (uint64_t) n * rb_i);
-                    seq_ram  += (uint64_t) n * rb_kv + (kv_idx_host_ ? (uint64_t) n * rb_i : 0ull);
+                    seq_vram += nv * rb_kv + (host_idx ? 0ull : (uint64_t) n * rb_i);
+                    seq_ram  += (uint64_t) n * rb_kv + (host_idx ? (uint64_t) n * rb_i : 0ull);
                 } else {
                     seq_vram += (uint64_t) n * (rb_kv + rb_i);
                 }
             };
-            for (auto & kv : s->kv) { add_kv(kv.n); }
+            for (auto & kv : s->kv) { add_kv(kv.n, kv.h_idx_k != nullptr); }
             if (mtp_) {
                 const int64_t mn = std::max<int64_t>(0, s->len - 1);
-                add_kv(mn);
+                add_kv(mn, kv_idx_host_);
             }
         }
         r.restore_points = 0;
@@ -26675,6 +26702,11 @@ class cuda_backend final : public backend {
                        ((uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_layer_b +
                         (uint64_t) gdp_count_ * (conv_b + s_b));
                 kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_ram_layer_b;
+                if (tp_share_idx_) {
+                    const uint64_t moved = 4ull * (uint64_t) n_seq_max_ * kv_idx_b;
+                    kv_b += moved;
+                    kv_ram_b -= moved;
+                }
                 slots = (int64_t) info_.experts_total;
                 la = 0;
                 lb = (int) n_layer_;
@@ -26943,7 +26975,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaDeviceSynchronize());
                 std::memcpy(kb.h_k, ka.h_k, (size_t) n_rows * rb_k);
                 std::memcpy(kb.h_v, ka.h_v, (size_t) n_rows * rb_v);
-                if (kv_idx_host_) {
+                if (ka.h_idx_k && kb.h_idx_k) {
                     std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i);
                 } else {
                     NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
@@ -28113,6 +28145,7 @@ class cuda_backend final : public backend {
     bool kv_stream_on_ = false;
     int64_t kv_res_ = 0;
     bool kv_idx_host_ = false;
+    bool tp_share_idx_ = false;  // TP2: one local index per sparse layer plus a peer RAM mirror
     uint64_t kv_ram_planned_bytes_ = 0;
     std::string kv_str_;
     std::vector<DevCtx> devs_;
@@ -29354,7 +29387,31 @@ class cuda_backend final : public backend {
         const size_t ib = (size_t) idx_buf_bytes_for(n_ctx_);
         const size_t hkb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, D_) : 0u;
         const size_t hvb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, Vd_) : 0u;
-        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // Choose one layout for every sequence (also for copy and restore).
+        // The original planner sizes the host-index layout. Check the extra
+        // residency on both ranks before the first allocation.
+        if (!tp_share_idx_ && tp_ && tp_proj_ && tp_n_ == 2 && ar_buf_.p2p_push &&
+            kv_stream_on_ && kv_idx_host_ && kv_mode_ == 2 && !kv_auto_ &&
+            n_ctx_ <= 262144 && n_seq_max_ <= 8 && sparse_count_ == 8 &&
+            Id_ == 128 && Ih_ == 4 && idx_batch_max_ >= 8 &&
+            env_flag("MAYA_GLM_NC_TP_SHARE_INDEX") == 1) {
+            const size_t extra = (size_t) n_seq_max_ * 4u * ib;
+            for (auto & d : devs_) {
+                NCCK(cudaSetDevice(d.runtime));
+                size_t avail = 0, total = 0;
+                NCCK(cudaMemGetInfo(&avail, &total));
+                const size_t rings = (size_t) n_seq_max_ * (8u + (mtp_ ? 1u : 0u)) * (kb + vb);
+                if (avail < extra + rings + (256ull << 20)) {
+                    throw error("cuda backend: insufficient VRAM for shared TP indexes");
+                }
+                NCCK(cudaEventCreateWithFlags(&d.ev_select, cudaEventDisableTiming));
+            }
+            tp_share_idx_ = true;
+            std::fprintf(stderr, "nemochonk: Q8 split index 4+4, extra bytes/rank=%zu\n", extra);
+        }
+#endif
+        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di, bool local_index = false) {
             kv.di = di;
             kv.n = 0;
             cudaSetDevice(devs_[(size_t) di].runtime);
@@ -29375,7 +29432,7 @@ class cuda_backend final : public backend {
                 if (hkb) { std::memset(kv.h_k, 0, hkb); }
                 if (hvb) { std::memset(kv.h_v, 0, hvb); }
             }
-            if (kv_idx_host_) {
+            if (kv_idx_host_ && !local_index) {
                 NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
                 NCCK(cudaHostGetDevicePointer(&kv.idx_k, kv.h_idx_k, 0));
                 if (ib) { std::memset(kv.h_idx_k, 0, ib); }
@@ -29402,7 +29459,8 @@ class cuda_backend final : public backend {
                         NCCK(cudaMalloc(&g.s, s_bytes));
                         NCCK(cudaMemset(g.s, 0, s_bytes));
                     } else {
-                        alloc_kv_one(s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di], di);
+                        alloc_kv_one(s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di], di,
+                                     tp_share_idx_ && (l0.sparse_index & 1) == di);
                     }
                 }
             }
@@ -29863,7 +29921,7 @@ class cuda_backend final : public backend {
                 if (ib > 0) {
                     const size_t p = out.size();
                     out.resize(p + ib);
-                    if (kv_idx_host_) {
+                    if (kv.h_idx_k) {
                         std::memcpy(out.data() + p, kv.h_idx_k, ib);
                     } else {
                         NCCK(cudaMemcpy(out.data() + p, kv.idx_k, ib, cudaMemcpyDeviceToHost));
@@ -29941,7 +29999,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpy(kv.k, src_k, kb, cudaMemcpyHostToDevice));
                 NCCK(cudaMemcpy(kv.v, src_v, vb, cudaMemcpyHostToDevice));
             }
-            if (kv_idx_host_) {
+            if (kv.h_idx_k) {
                 std::memcpy(kv.h_idx_k, src_i, ib);
             } else {
                 NCCK(cudaMemcpy(kv.idx_k, src_i, ib, cudaMemcpyHostToDevice));
@@ -36278,13 +36336,14 @@ class cuda_backend final : public backend {
     }
 
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
-                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
+                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode, bool staged = false, bool peer_selected = false) {
+        const bool streaming = kv_stream_on_ && !staged;
         const int       mode     = kv_mode;
         const int       idx_mode = idx_kv_mode();
         const int64_t * d_p      = use_d_pos0 ? w.d_pos0 : nullptr;
-        const uint8_t * k_ram    = kv_stream_on_ ? kv.hd_k : nullptr;
-        const uint8_t * v_ram    = kv_stream_on_ ? kv.hd_v : nullptr;
-        const int64_t   kv_res   = kv_stream_on_ ? kv_res_ : 0;
+        const uint8_t * k_ram    = streaming ? kv.hd_k : nullptr;
+        const uint8_t * v_ram    = streaming ? kv.hd_v : nullptr;
+        const int64_t   kv_res   = streaming ? kv_res_ : 0;
         const int       qdim_loc = H_loc * (int) D_;
         const int       adim_loc = H_loc * (int) Vd_;
         const int       iqdim    = (int) (Ih_ * Id_);
@@ -36321,7 +36380,7 @@ class cuda_backend final : public backend {
                 }
                 tb = std::max(1, max_tb);
             }
-            if (do_sel) {
+            if (do_sel && !peer_selected) {
                 if (fast_idx) {
                     const int  n_vis_mx = (int) (pos0 + t0 + tb);
                     const int  topk_p   = pick_topk_splits(w, tb, n_vis_mx, use_d_pos0);
@@ -36405,7 +36464,7 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma    = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
                 static const bool sparse_splitk  = (env_flag("MAYA_NC_SPARSE_MQA_SPLITK") != 0);
-                const bool kv_in_vram = (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_);
+                const bool kv_in_vram = (!streaming || pos0 + (int64_t) T <= kv_res_);
                 if (!no_mqa_wmma && w.has_wmma && !do_sel && !use_d_pos0 && T > kVerifyWindow &&
                     tb * H_loc >= 32 && (mode == 1 || mode == 2) && kv_in_vram) {
                     const int n_q_tot = tb * H_loc;
@@ -36449,7 +36508,7 @@ class cuda_backend final : public backend {
                 static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
                 if (!no_hip_wmma_mqa && w.has_wmma && !use_d_pos0 && T > kVerifyWindow &&
                     mode == 1 && H_loc >= 1 && H_loc <= 16 && tb >= 4) {
-                    const int64_t ring_lo = kv_stream_on_ ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res) : 0;
+                    const int64_t ring_lo = streaming ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res) : 0;
                     attn_mqa_256_wmma_f16_kernel<<<dim3(1u, (unsigned) tb, 1u), 128, 0, st>>>(
                         w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
                         w.attn_out + (size_t) t0 * (size_t) adim_loc,
@@ -37855,7 +37914,7 @@ class cuda_backend final : public backend {
     }
 
     void tp_sparse_state(int di, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T,
-                         bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
+                         bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode, bool peer_selected = false) {
         const TpShard & sh = devs_[(size_t) di].sh;
         const int mode = kv_mode;
         const int idx_mode = idx_kv_mode();
@@ -37871,11 +37930,38 @@ class cuda_backend final : public backend {
             kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
         NCCK(cudaGetLastError());
 
-        run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // kv_store writes the backing arrays before the copies on this same stream.
+        // Stage the linear prefix once for the entire prefill chunk. The kernels
+        // see ordinary contiguous K/V, including the just-appended rows. Only the
+        // requested lane is visible. Decode and CUDA graph replay keep their paths.
+        if (w.stage_idx && !use_d_pos0 && T >= 32 && mode == 2 &&
+            pos0 >= 0 && pos0 <= n_ctx_ - T && pos0 + T > kv_res_) {
+            const int64_t end = pos0 + T;
+            if (kv.h_idx_k) {
+                NCCK(cudaMemcpyAsync(w.stage_idx, kv.h_idx_k, idx_buf_bytes_for(end), cudaMemcpyHostToDevice, st));
+            }
+            NCCK(cudaMemcpyAsync(w.stage_k, kv.h_k, kv_buf_bytes_for(end, D_), cudaMemcpyHostToDevice, st));
+            NCCK(cudaMemcpyAsync(w.stage_v, kv.h_v, kv_buf_bytes_for(end, Vd_), cudaMemcpyHostToDevice, st));
+            SeqGpu::KvSt staged{};
+            staged.k = w.stage_k;
+            staged.v = w.stage_v;
+            staged.idx_k = kv.h_idx_k ? w.stage_idx : kv.idx_k;
+            if (!w.stage_logged) {
+                std::fprintf(stderr, "nemochonk: staged Q8 prefill rank=%d rows=%lld chunk=%d\n",
+                             di, (long long) end, T);
+                w.stage_logged = true;
+            }
+            run_sparse_attn_core(staged, w, (int) sh.h_n, pos0, T, use_sel, false, st, mode, true);
+            return;
+        }
+#endif
+        run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode, false, peer_selected);
     }
 
     void run_sparse_kv_tp_dev(int di, LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T,
-                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode, SeqGpu * const * lanes = nullptr) {
+                              bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode, SeqGpu * const * lanes = nullptr,
+                              int owner = -1) {
         const TpShard & sh = devs_[(size_t) di].sh;
         const int qdim_loc = (int) (sh.h_n * D_);
         const int adim_loc = (int) (sh.h_n * Vd_);
@@ -37963,7 +38049,15 @@ class cuda_backend final : public backend {
                            ik(w.idx_k_norm, i, Id_), o(w.attn_out, i, adim_loc);
                 RowPosition rp(w.d_pos0, use_d_pos0 ? i : 0);
                 auto & cache = slot.kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
-                tp_sparse_state(di, cache, w, slot.len, end - i, use_sel, use_d_pos0, st, slot.kv_mode);
+                // One row per distinct lane when sharing, even if their absolute positions differ.
+                struct SelectionRow {
+                    int32_t * & ptr;
+                    int32_t * base;
+                    SelectionRow(int32_t * & p, size_t offset) : ptr(p), base(p) { ptr += offset; }
+                    ~SelectionRow() { ptr = base; }
+                } row(w.sel, owner >= 0 ? (size_t) i * topk_ : 0);
+                tp_sparse_state(di, cache, w, slot.len, end - i, use_sel, use_d_pos0, st, slot.kv_mode,
+                                owner >= 0 && di != owner);
             }
         }
         launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);
@@ -39116,6 +39210,18 @@ class cuda_backend final : public backend {
         }
 
         // 2. Run all trunk layers in parallel across all N devices using fused RS/AG or DMA AllReduce
+        bool share_rows = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // The index projections are replicated. Restrict reuse to eager ordinary
+        // decode, fully sparse on every row, with identical SM70 ranks.
+        share_rows = tp_share_idx_ && !save_vw && !use_d_pos0 && !capturing && !do_ablate &&
+                     !use_dma_ar && T <= 8 && tp_distinct_rows(lanes, T) &&
+                     devs_[0].cc_major == 7 && devs_[0].cc_minor == 0 &&
+                     devs_[1].cc_major == 7 && devs_[1].cc_minor == 0;
+        for (int i = 0; share_rows && i < T; ++i) {
+            share_rows = lanes[i]->len >= (int64_t) topk_ && lanes[i]->kv_mode == 2;
+        }
+#endif
         const bool cap_writes = capturing && cap_mode == ablate_capture_mode::writes;
         static const bool ar_overlap_en = (env_flag("MAYA_NC_AR_OVERLAP") != 0 &&
                                            env_flag("MAYA_NC_TP_AR_OVERLAP") != 0);
@@ -39134,7 +39240,11 @@ class cuda_backend final : public backend {
                                     cap_mode == ablate_capture_mode::read ? m_.layers[il].hc_attn_read : nullptr, T,
                                     devs_[0].stream);
             }
-            for (int di = 0; di < tp_n_; ++di) {
+            const auto & first_layer = layers_tp_[il][0];
+            const int owner = share_rows && first_layer.mixer != mixer_kind::gdp ?
+                              (first_layer.sparse_index & 1) : -1;
+            for (int pass = 0; pass < tp_n_; ++pass) {
+                const int di = owner >= 0 ? (pass ^ owner) : pass;
                 DevCtx & d = devs_[(size_t) di];
                 LayerGpu & l = layers_tp_[il][(size_t) di];
                 Workspace & w = d.ws;
@@ -39157,8 +39267,28 @@ class cuda_backend final : public backend {
                         run_gdp_tp_dev(di, l, st, w, T, save_vw, d.stream, lanes);
                     } else {
                         auto & kv = st.kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                        if (owner >= 0 && di != owner) {
+                            auto & src = devs_[(size_t) owner];
+                            NCCK(cudaStreamWaitEvent(d.stream, src.ev_select, 0));
+                            NCCK(cudaMemcpyPeerAsync(w.sel, d.runtime, src.ws.sel, src.runtime,
+                                                     (size_t) T * topk_ * sizeof(int32_t), d.stream));
+                            // Release owner's scratch before any subsequent layer can reuse it.
+                            NCCK(cudaEventRecord(d.ev_select, d.stream));
+                            NCCK(cudaSetDevice(src.runtime));
+                            NCCK(cudaStreamWaitEvent(src.stream, d.ev_select, 0));
+                            NCCK(cudaSetDevice(d.runtime));
+                            if (!d.reported_selection) {
+                                std::fprintf(stderr, "nemochonk: shared Q8 selection rank=%d rows=%d\n", di, T);
+                                d.reported_selection = true;
+                            }
+                        }
+#endif
                         run_sparse_kv_tp_dev(di, l, kv, w, pos0, T, use_sel, use_d_pos0,
-                                             d.stream, st.kv_mode, lanes);
+                                             d.stream, st.kv_mode, lanes, owner);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                        if (di == owner) { NCCK(cudaEventRecord(d.ev_select, d.stream)); }
+#endif
                     }
                 } else if (lanes) {
                     struct RestoreTpMixer {
