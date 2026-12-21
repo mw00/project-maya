@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 824 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 715 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (715).
+- docs/SETTINGS.md: 825 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 57); 1 more names none and is not an item (`Models page: Refusal ablation`). 716 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (716).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 175, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -644,7 +644,7 @@ MTP speculative decoding with the model's own head, a verify window of N drafts 
 
 - Flags: `--mtp` (maya, hy4, ling), `--mtp-check` (ling), `--mtp-max-t` (maya), `--mtp-window` (maya)
 - INFO / STAT keys: `mtp` (maya, hy4, ling), `mtp_max` (maya)
-- docs/SETTINGS.md: 17 rows: `--mtp`, `--mtp`, `--mtp-max-t`, `HY4_MTP_FULL`, `HY4_MTP_Q4K`, `HY4_MTP_SYNC`, `MAYA_GLM_MTP_DECODE`, `MAYA_GLM_MTP_GGUF`, `MAYA_GLM_MTP_HEAD_SPLIT, MAYA_GLM_MTP_HEAD_SPLIT_CHECK`, `MAYA_GLM_MTP_KEEP`, `MAYA_GLM_MULTI_MTP`, `MAYA_GLM_MULTI_MTP_MAX`, `MAYA_GLM_MULTI_MTP_ROWS`, `MAYA_GLM_MULTI_MTP_VOCAB`, `MAYA_GLM_SPEC_HEAD`, `MAYA_GLM_SPEC_WIN`, `mtp_keep`
+- docs/SETTINGS.md: 18 rows: `--mtp`, `--mtp`, `--mtp-max-t`, `HY4_MTP_FULL`, `HY4_MTP_Q4K`, `HY4_MTP_SYNC`, `MAYA_GLM_MTP_DECODE`, `MAYA_GLM_MTP_GGUF`, `MAYA_GLM_MTP_HEAD_SPLIT, MAYA_GLM_MTP_HEAD_SPLIT_CHECK`, `MAYA_GLM_MTP_KEEP`, `MAYA_GLM_MULTI_MTP`, `MAYA_GLM_MULTI_MTP_MAX`, `MAYA_GLM_MULTI_MTP_ROWS`, `MAYA_GLM_MULTI_MTP_VOCAB`, `MAYA_GLM_SPEC_HEAD`, `MAYA_GLM_SPEC_WIN`, `MAYA_NC_MTP_KV_ONLY`, `mtp_keep`
 
 ### numa
 
@@ -2539,6 +2539,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `--repeatable, MAYA_NC_REPEATABLE` | shared | repeatable |
 | `MAYA_NC_DRAFT_PROG_CONF` | shared | draft-length |
+| `MAYA_NC_MTP_KV_ONLY` | shared | mtp-drafting |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 
