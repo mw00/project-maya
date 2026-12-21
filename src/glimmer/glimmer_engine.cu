@@ -551,25 +551,41 @@ struct GlimmerEngine::Impl {
         for (int d = 0; d < model.num_gpus; ++d) ws[d].free_all();
     }
 
-    // Packed Q4_K matrices (glimmer_v70.hpp) that share the input x: one launch for a token or a block of up to 16 rows,
-    // a dequant and a cuBLAS GEMM each for a prompt chunk. The caller has cleared the *_valid flags for a new x.
-    void project_packed(DeviceWorkspace& w, int nseg, const void* const* mats, float* const* ys, const int* ns,
-                        const float* x_f32, int K, int T) {
-        if (T == 1) {
-            if (!w.q8_1_valid) {
-                strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, 1, w.stream);
-                w.q8_1_valid = true;
-            }
-            v70::q4k_vec(nseg, mats, ys, ns, w.q8_1, K, w.stream);
-            return;
-        }
+    // Matrices in 16-row tiles (glimmer_v70.hpp, glimmer_tiles70.hpp) that share the input x: one launch a format for a token
+    // or a block of up to 16 rows, a dequant and a cuBLAS GEMM each for a prompt chunk. The caller has cleared the *_valid
+    // flags for a new x.
+    void project_packed(DeviceWorkspace& w, int nseg, const GpuMatrix* const* mats, float* const* ys, const float* x_f32, int T) {
+        const int K = mats[0]->n_in;
         if (T <= kMaxDraft) {
-            if (!w.f16_perm_valid) {
-                v70::to_f16_perm(x_f32, w.x_f16, T * K, w.stream);
-                w.nc_f16_valid = false;
-                w.f16_perm_valid = true;
+            unsigned done = 0;
+            for (int i = 0; i < nseg; ++i) {
+                if (done >> i & 1u) continue;
+                const void* wp[4];
+                float* y[4];
+                int ns[4], n = 0;
+                for (int j = i; j < nseg; ++j) {
+                    if (mats[j]->tiles != mats[i]->tiles) continue;
+                    wp[n] = mats[j]->d_ptr;
+                    y[n] = ys[j];
+                    ns[n++] = mats[j]->n_out;
+                    done |= 1u << j;
+                }
+                if (T == 1 && mats[i]->packed_q4k()) {
+                    if (!w.q8_1_valid) {
+                        strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, 1, w.stream);
+                        w.q8_1_valid = true;
+                    }
+                    v70::q4k_vec(n, wp, y, ns, w.q8_1, K, w.stream);
+                    continue;
+                }
+                if (!w.f16_perm_valid) {
+                    v70::to_f16_perm(x_f32, w.x_f16, T * K, w.stream);
+                    w.nc_f16_valid = false;
+                    w.f16_perm_valid = true;
+                }
+                if (mats[i]->packed_q4k()) v70::q4k_block(n, wp, y, ns, w.x_f16, K, T, w.stream);
+                else tiles70::block(mats[i]->tiles, n, wp, y, ns, w.x_f16, K, T, w.stream);
             }
-            v70::q4k_block(nseg, mats, ys, ns, w.x_f16, K, T, w.stream);
             return;
         }
         if (!w.nc_f16_valid) {
@@ -577,32 +593,31 @@ struct GlimmerEngine::Impl {
             w.nc_f16_valid = true;
             w.f16_perm_valid = false;
         }
-        const float alpha = 1.0f, beta = 0.0f;
         auto* a = reinterpret_cast<__half*>(w.nc_deq_scratch);
         for (int i = 0; i < nseg; ++i) {
-            if (static_cast<size_t>(ns[i]) * K > w.nc_deq_elems) throw std::runtime_error("packed Q4_K: dequant scratch too small");
-            v70::q4k_dequant_f16(mats[i], a, K, ns[i], w.stream);
-            const auto st = cublasGemmEx(w.cublas, CUBLAS_OP_T, CUBLAS_OP_N, ns[i], T, K, &alpha, a, CUDA_R_16F, K,
-                                         w.x_f16, CUDA_R_16F, K, &beta, ys[i], CUDA_R_32F, ns[i],
+            const int N = mats[i]->n_out;
+            if (static_cast<size_t>(N) * K > w.nc_deq_elems) throw std::runtime_error("packed weights: dequant scratch too small");
+            const bool q4k = mats[i]->packed_q4k();
+            if (q4k) v70::q4k_dequant_f16(mats[i]->d_ptr, a, K, N, w.stream);
+            else tiles70::dequant_f16(mats[i]->tiles, mats[i]->d_ptr, a, K, N, w.stream);
+            const float alpha = q4k ? 1.0f : 1.0f / tiles70::kDequantScale, beta = 0.0f;
+            const auto st = cublasGemmEx(w.cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &alpha, a, CUDA_R_16F, K,
+                                         w.x_f16, CUDA_R_16F, K, &beta, ys[i], CUDA_R_32F, N,
                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("packed Q4_K: cublasGemmEx failed");
+            if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("packed weights: cublasGemmEx failed");
         }
     }
 
-    // One launch for matrices that share x, when all of them are packed (T <= 16). False: nothing done.
+    // Matrices that share x together, when all of them are packed (T <= 16). False: nothing done.
     template <int M>
     bool project_shared(DeviceWorkspace& w, const GpuMatrix* const (&mats)[M], float* const (&ys)[M], const float* x_f32, int T) {
-        const void* wp[M];
-        int ns[M];
-        for (int i = 0; i < M; ++i) {
-            if (!mats[i]->packed || mats[i]->n_in != mats[0]->n_in) return false;
-            wp[i] = mats[i]->d_ptr;
-            ns[i] = mats[i]->n_out;
-        }
+        static_assert(M <= 4);
         if (T > kMaxDraft) return false;
+        for (int i = 0; i < M; ++i)
+            if (!mats[i]->packed || mats[i]->n_in != mats[0]->n_in) return false;
         w.q8_1_valid = false;
         w.f16_perm_valid = false;
-        project_packed(w, M, wp, ys, ns, x_f32, mats[0]->n_in, T);
+        project_packed(w, M, mats, ys, x_f32, T);
         return true;
     }
 
@@ -619,8 +634,8 @@ struct GlimmerEngine::Impl {
         const int K = mat.n_in;
         const int N = mat.n_out;
         if (mat.packed) {
-            const void* wp = mat.d_ptr;
-            project_packed(w, 1, &wp, &y_f32, &N, x_f32, K, T);
+            const GpuMatrix* m = &mat;
+            project_packed(w, 1, &m, &y_f32, x_f32, T);
             return;
         }
         if (mat.ggml_type == 0 || mat.ggml_type == 1 || mat.ggml_type == 30) {
@@ -1049,7 +1064,7 @@ struct GlimmerEngine::Impl {
 
             // FFN: gate, up, SwiGLU, down
             bool ffn_done = false;
-            if (T == 1 && lw.wffn_gate.packed && lw.wffn_up.packed) {
+            if (T == 1 && lw.wffn_gate.packed_q4k() && lw.wffn_up.packed_q4k()) {
                 strata::kernels::native_quantize_q8_1(w.x_norm, w.q8_1, H, 1, w.stream);
                 w.q8_1_valid = true;
                 v70::q4k_vec_swiglu(lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1, w.ffn_act, H, I, w.stream);

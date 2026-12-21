@@ -1,6 +1,7 @@
 #pragma once
 // engine/src/glimmer/glimmer_model.hpp - GGUF model & metadata loader for Muse-Glimmer 1.5 (+ DFlash-2)
 
+#include "glimmer_tiles70.hpp"
 #include "glimmer_v70.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/quant/dequant.hpp"
@@ -66,7 +67,9 @@ struct GpuMatrix {
     int n_out = 0;
     size_t bytes = 0;
     int device = 0;
-    bool packed = false;   // Q4_K in 16-row tiles (glimmer_v70.hpp)
+    bool packed = false;   // in 16-row tiles: Q4_K (glimmer_v70.hpp), or the format `tiles` (glimmer_tiles70.hpp)
+    tiles70::Kind tiles = tiles70::kNone;
+    bool packed_q4k() const { return packed && tiles == tiles70::kNone; }
 };
 
 struct GpuVec {
@@ -201,7 +204,7 @@ public:
     int num_gpus = 1;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
     size_t vram_bytes[2] = {0, 0};
-    int packed_mats = 0;   // Q4_K matrices held in 16-row tiles
+    int packed_mats = 0, tile_mats = 0;   // Q4_K matrices and matrices of other formats held in 16-row tiles
     size_t draft_bytes[2] = {0, 0};   // (of vram_bytes: the DFlash drafter's weights)
 
     ~GlimmerModelData() { free_all(); }
@@ -288,6 +291,15 @@ public:
             } else {
                 std::fprintf(stderr, "[glimmer] %s: a block scale is out of range for the tile kernels, GGUF layout kept\n", name.c_str());
             }
+        } else if (const auto kind = tiles70::kind_of(dev, m.ggml_type, n_in, n_out); kind != tiles70::kNone) {
+            std::vector<uint8_t> tiles(tiles70::packed_bytes(kind, n_in, n_out));
+            if (!tiles70::pack(kind, m.ggml_type, raw.data(), tiles.data(), n_in, n_out))
+                throw std::runtime_error(name + ": a block scale is out of range for the Volta tile kernels");
+            raw.swap(tiles);
+            m.bytes = raw.size();
+            m.packed = true;
+            m.tiles = kind;
+            ++tile_mats;
         }
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
         return m;
@@ -382,6 +394,7 @@ public:
             load_draft(draft_gguf, tail_dev);
         }
         if (packed_mats) std::fprintf(stderr, "[glimmer] Volta: %d Q4_K matrices in 16-row tiles\n", packed_mats);
+        if (tile_mats) std::fprintf(stderr, "[glimmer] Volta: %d matrices of other formats in 16-row tiles\n", tile_mats);
     }
 
     void load_draft(const std::string& path, int dev) {
