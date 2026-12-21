@@ -28754,6 +28754,9 @@ class cuda_backend final : public backend {
             // MAYA_NC_KV_HOST_LAZY: the host buffers K, V, indexer keys - their room in the sequence's reservation
             // (0: none) and the bytes from their start registered with the runtime now (one registration a buffer)
             size_t lz_cap[3] = {0, 0, 0}, lz_reg[3] = {0, 0, 0};
+            // MAYA_NC_KV_HOST_SHARE: the host rows are h_src's (the first card's state of the layer) - one copy in
+            // RAM for the cards, which compute the same single K/V head and write the same bytes
+            KvSt * h_src = nullptr;
         };
         std::vector<GdpSt> gdp;
         std::vector<KvSt> kv;
@@ -32422,7 +32425,8 @@ class cuda_backend final : public backend {
             NCCK(cudaMalloc(&d_tmp, (size_t) tmp_rows * rb_q8));
             try {
                 const uint8_t * src_base = kv_stream_on_ ? hd_buf : vram_buf;
-                for (int64_t r0 = 0; r0 < n_rows; r0 += kChunk) {
+                // (MAYA_NC_KV_HOST_SHARE: the source state, converted first, converted these host rows)
+                for (int64_t r0 = 0; r0 < n_rows && !(kv_stream_on_ && kv.h_src); r0 += kChunk) {
                     const int cnt = (int) std::min<int64_t>(kChunk, n_rows - r0);
                     const __half * src_h = reinterpret_cast<const __half *>(src_base) + (size_t) r0 * (size_t) dim;
                     kv_convert_f16_to_q8_kernel<<<dim3((unsigned) (dim >> 5), (unsigned) cnt, 1u), 32, 0, st>>>(
@@ -32599,6 +32603,14 @@ class cuda_backend final : public backend {
     static constexpr size_t kLzAlign = 2ull << 20;   // a buffer's room and every registered length: whole 2 MiB
     static constexpr int64_t kLzSlack = 1024;        // rows past the step's last registered too (drafts, padded tiles)
     static size_t lz_align(size_t x) { return (x + kLzAlign - 1) / kLzAlign * kLzAlign; }
+    // MAYA_NC_KV_HOST_SHARE=1 (tensor parallel, kv streaming, MAYA_NC_KV_HOST_LAZY): every card's sparse KV state of
+    // a layer reads and writes the first card's host rows (K, V, the indexer keys) - the cards hold the one K/V head
+    // and the indexer keys alike, so a second RAM copy of a long context was RAM the NVMe tier's page cache lacked
+    // (1M positions: ~9.7 GB a card)
+    bool kv_host_share_on() const {
+        static const bool on = (env_flag("MAYA_NC_KV_HOST_SHARE") == 1);
+        return on && tp_ && tp_n_ > 1 && kv_stream_on_ && kv_lazy_on();
+    }
     bool kv_lazy_on() const {
 #if defined(__linux__) && !defined(MAYA_USE_SYCL)
         return kv_lazy_chunk_ > 0 && kv_stream_on_;
@@ -32648,7 +32660,8 @@ class cuda_backend final : public backend {
         LzPlan p;
         const size_t hkb = (size_t) kv_buf_bytes_for(n_ctx_, D_), hvb = (size_t) kv_buf_bytes_for(n_ctx_, Vd_);
         const size_t ib  = kv_idx_host_ ? (size_t) idx_buf_bytes_for(n_ctx_) : 0u;
-        p.n_st = (size_t) sparse_count_ * (size_t) tp_n_ + (mtp_ ? (tp_ ? (size_t) tp_n_ : 1u) : 0u);
+        const size_t per_l = kv_host_share_on() ? 1u : (size_t) tp_n_;
+        p.n_st = (size_t) sparse_count_ * (tp_ ? per_l : 1u) + (mtp_ ? (tp_ ? per_l : 1u) : 0u);
         p.per  = lz_align(hkb) + lz_align(hvb) + (ib ? lz_align(ib) : 0u);
         const int    m  = kv_auto_ ? 1 : kv_mode_;
         const size_t rk = kv_row_bytes(m, D_), rv = kv_row_bytes(m, Vd_);
@@ -32745,6 +32758,16 @@ class cuda_backend final : public backend {
                 reg_b += kv.lz_reg[b];
             }
         });
+        lz_each_kv(s, [&](SeqGpu::KvSt & kv) {   // (MAYA_NC_KV_HOST_SHARE: the source's registration is theirs)
+            if (!kv.h_src) { return; }
+            kv.hd_k = kv.h_src->hd_k;
+            kv.hd_v = kv.h_src->hd_v;
+            if (kv_idx_host_) { lz_dev(kv, 2) = lz_dev(*kv.h_src, 2); }
+            if ((kv.hd_k && kv.hd_k != kv.h_k) || (kv.hd_v && kv.hd_v != kv.h_v)) {
+                throw error("cuda backend: MAYA_NC_KV_HOST_SHARE needs the registered host KV's device pointer to be "
+                            "its host pointer (one address space for every card)");
+            }
+        });
         s.lz_rows = want;
         if (moved && !kv_lazy_full_) {
             // the runtime gave a buffer another device address: no graph may keep the old one, and no further
@@ -32789,9 +32812,11 @@ class cuda_backend final : public backend {
             lz_off += kv.lz_cap[b];
             return p;
         };
-        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di) {
+        const bool share = lazy && kv_host_share_on();
+        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di, SeqGpu::KvSt * src = nullptr) {
             kv.di = di;
             kv.n = 0;
+            kv.h_src = (share && src && src != &kv) ? src : nullptr;
             cudaSetDevice(devs_[(size_t) di].runtime);
             NCCK(cudaMalloc(&kv.k, kb ? kb : 1u));
             NCCK(cudaMalloc(&kv.v, vb ? vb : 1u));
@@ -32802,7 +32827,10 @@ class cuda_backend final : public backend {
 #else
             const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable;
 #endif
-            if (kv_stream_on_ && lazy) {   // (the device pointers come with the registration)
+            if (kv.h_src) {   // (MAYA_NC_KV_HOST_SHARE: the device pointers follow the source's, kv_host_fit)
+                kv.h_k = kv.h_src->h_k;
+                kv.h_v = kv.h_src->h_v;
+            } else if (kv_stream_on_ && lazy) {   // (the device pointers come with the registration)
                 kv.h_k = lz_take(kv, 0, hkb);
                 kv.h_v = lz_take(kv, 1, hvb);
             } else if (kv_stream_on_) {
@@ -32816,7 +32844,9 @@ class cuda_backend final : public backend {
             if (kv_idx_host_ && idx_res_ > 0) {
                 // MAYA_NC_KV_IDX_RESIDENT: VRAM ring of idx_res_ rows + every row in pinned RAM (as K/V stream)
                 const size_t irb = (size_t) idx_buf_bytes_for(idx_res_);
-                if (lazy) {
+                if (kv.h_src) {
+                    kv.h_idx_k = kv.h_src->h_idx_k;
+                } else if (lazy) {
                     kv.h_idx_k = lz_take(kv, 2, ib);
                 } else {
                     NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
@@ -32825,6 +32855,8 @@ class cuda_backend final : public backend {
                 }
                 NCCK(cudaMalloc(&kv.idx_k, irb ? irb : 1u));
                 if (irb) { NCCK(cudaMemset(kv.idx_k, 0, irb)); }
+            } else if (kv_idx_host_ && kv.h_src) {
+                kv.h_idx_k = kv.h_src->h_idx_k;
             } else if (kv_idx_host_ && lazy) {
                 kv.h_idx_k = lz_take(kv, 2, ib);
             } else if (kv_idx_host_) {
@@ -32854,7 +32886,8 @@ class cuda_backend final : public backend {
                         NCCK(cudaMalloc(&g.s, s_bytes));
                         NCCK(cudaMemset(g.s, 0, s_bytes));
                     } else {
-                        alloc_kv_one(s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di], di);
+                        alloc_kv_one(s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di], di,
+                                     &s.kv[(size_t) l0.sparse_index * (size_t) tp_n_]);
                     }
                 }
             }
@@ -32888,7 +32921,7 @@ class cuda_backend final : public backend {
                 s.prev_h_tp.assign((size_t) tp_n_, nullptr);
                 s.draft_h_tp.assign((size_t) tp_n_, nullptr);
                 for (int di = 0; di < tp_n_; ++di) {
-                    alloc_kv_one(s.mtp_kv_tp[(size_t) di], di);
+                    alloc_kv_one(s.mtp_kv_tp[(size_t) di], di, &s.mtp_kv_tp[0]);
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaMalloc(&s.last_h_tp[(size_t) di], hb));
                     NCCK(cudaMalloc(&s.prev_h_tp[(size_t) di], hb));
@@ -32916,6 +32949,15 @@ class cuda_backend final : public backend {
     void free_seq(SeqGpu & s) {
         auto free_kv_one = [&](SeqGpu::KvSt & kv) {
             cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            if (kv.h_src) {   // (MAYA_NC_KV_HOST_SHARE: the rows are the source's; only the VRAM is this state's)
+                kv.h_k = kv.h_v = kv.hd_k = kv.hd_v = nullptr;
+                if (kv_idx_host_) {
+                    kv.h_idx_k = nullptr;
+                    if (idx_res_ > 0) { kv.hd_idx_k = nullptr; }   // (idx_k: its VRAM ring, freed below)
+                    else              { kv.idx_k = nullptr; }
+                }
+                kv.h_src = nullptr;
+            }
             if (kv.lz_cap[0] || kv.lz_cap[1] || kv.lz_cap[2]) {
                 // MAYA_NC_KV_HOST_LAZY: the registrations go; the reservation is unmapped below
                 for (int b = 0; b < 3; ++b) {
