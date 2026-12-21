@@ -122,7 +122,9 @@ class Tokenizer:
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
-        if pre == "gpt-4o":
+        # (the same o200k split under the names Muse Glimmer GGUFs carry: "gpt-4o", and "inkling" / "inkling2" as
+        # llama.cpp master writes it)
+        if pre in ("gpt-4o", "inkling", "inkling2"):
             pre = "llama4"
         if pre not in ("qwen35", "glm4", "glm5", "hunyuan-dense", "llama4", "gemma4"):
             raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, glm4, glm5, hunyuan-dense, llama4, "

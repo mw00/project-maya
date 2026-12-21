@@ -24,6 +24,18 @@ from pathlib import Path
 
 import jinja2
 from jinja2.sandbox import ImmutableSandboxedEnvironment
+from jinja2.ext import Extension
+
+
+class GenerationBlock(Extension):
+    """{% generation %}...{% endgeneration %} (transformers' assistant-token mask) renders what it holds, as llama.cpp's
+    template engine does; Muse Glimmer's chat_template.jinja, as its tokenizer directory carries it, uses the tag."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)                         # (the tag's name)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
 # ------------------------------------------------------------------------------------------------ template
@@ -37,7 +49,7 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", GenerationBlock])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
