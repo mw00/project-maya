@@ -47,9 +47,7 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   config's `"layer_split"`) when the config names more than one GPU and its family (serve/models.py:153-155) is not
   `ik2` or `ling` (server.py:2599-2600), with `--parallel N` lowered to `MAYA_PAR_MAX` when that is set
   (server.py:2601-2617). maya.py starts engines the same way for --bench / --report (maya.py:6503, 8066, 8179,
-  12207). Until tools/maya_quants.py's `family_of` knows qwen4moe, a `maya-qwen4moe` config is family `glm` there (an
-  exe it does not know: tools/maya_quants.py:368-388), so with two GPUs the engine gets `--layer-split auto` and MUST
-  accept it.
+  12207). Qwen4 has its own `qwen4moe` family and accepts `--layer-split auto` with multiple GPUs.
 - Flags: a flag given twice (or under two of its names) takes the last value; every value is the next argument
   (`--max-context 8192`, not `--max-context=8192`, as every config and test writes them).
 - Setup writes the config's args with `--serve` first (Ling: maya.py:13203), so **the engine sees `--serve` twice**
@@ -63,15 +61,10 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   nothing written at QUIT survived it.) Files the engine writes (calibration, kept conversations) MUST be written
   under a temporary name and renamed.
 - `cwd` is the config's `"cwd"` (Ling's: the Maya folder, maya.py:13224): relative paths in args are relative to it.
-- **GLM's flags.** The Models page writes a config's settings back into its args with its family's flags, and a
-  family it has no branch for gets GLM's (serve/models.py:683 and the `else` at 980-1027; a `maya-qwen4moe` config
-  is family `glm` there until Step 7, as above). Saving a qwen4moe config on that page can therefore write
-  `--dflash <file>` (serve/models.py:991-994), `--vram-reserve-mib <MiB>` (1003-1004), `--expert-cache auto|<N>`
-  (1008-1009), `--prefill auto|<N>` (1011-1012), `--kv-streaming on|off` (1018-1023) and `--kv-resident <N>`
-  (1025-1026), and the engine MUST still start. qwen4moe takes `--vram-reserve-mib`, `--expert-cache`,
-  `--kv-streaming`, `--kv-resident` and `--dflash` with their value and ignores each with one stderr line
-  (`maya-qwen4moe: <flag> <value>: a GLM engine's flag (...), ignored`), and reads `--prefill auto|<N>` as
-  `--prefill-chunk` (`auto`: 512). GLM's own contract test starts its engine with `--prefill auto` too (section 11).
+- **Legacy configs.** The engine ignores `--vram-reserve-mib`, `--expert-cache` and `--dflash` with a diagnostic
+  per flag. It reads `--prefill` as `--prefill-chunk` (`auto` selects 512). `--kv-streaming off` disables streaming
+  even with `--kv-resident N`. This combination retains the legacy "ignored" diagnostics for both flags.
+  Otherwise a positive resident count enables streaming and requires quantized CUDA QSA (section 10).
 
 ### 1.2 Environment
 
@@ -226,7 +219,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `engine_kind` | context_limits (server.py:3472-3475) -> serve/models.py:312-317: `CONTEXT_TESTED[engine_kind]`, past which the dashboard marks a context untested (serve/models.py:55; an unknown kind gets CONTEXT_TESTED_DEFAULT 262,144, serve/models.py:56); serve/web/monitor.js:261-265 (tier set; an unknown kind gets GLM's), 270-272; settings.js:96, 550 (the engine's name from ENGINES, settings.js:49-50, else the kind itself), 522-541 (KV text); serve/web/server.js:107-118; speculation_modes (server.py:3040); tools/maya_bench.py:556 | str | the engine family | **day one**: `qwen4moe` |
 | `arch` | serve/test_engine_contract.py:51; serve/test_ling_contract.py:36 | str | the GGUF's `general.architecture` | **day one** |
 | `context` | test_engine_contract.py:49; test_ling_contract.py:34 | int | = READY's context | **day one** |
-| `kv` | settings.js:522-541 (an unknown kind: the generic map, which has no `f16` / `q8`, so the page shows "f16, all in VRAM" until a qwen4moe entry is added) | str | KV cache format | **day one**: `f16` or `q8` |
+| `kv` | settings.js | str | resolved trunk cache setting | `f16`, `f32`, `q8` or extended format, e.g. `kvarn6/kvarn4:tail256:fit16`. Equal sides use one name. Q4_0 and Q8 with a tail also carry the suffix. |
 | `experts` | settings.js:555-560; monitor.js:294; tools/calibrate_glm.py:211 (`reads_disk`) | int | routed experts over all MoE layers (layers x experts a layer) | **day one** |
 | `expert_slots` | settings.js:558-560; monitor.js:466 | int | experts the GPUs hold | **day one**: 0 |
 | `ram_slots` | settings.js:559-560; calibrate_glm.py:212; tools/maya_bench.py:556 | int | experts held in RAM | **day one**: = `experts` (settings.js:560 otherwise says "the rest read from the SSD") |
@@ -240,7 +233,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `vision_room`, `vision_room_mib`, `vision_gpu`, `vision_mib` | server.py:8529-8545 | str / int | where a picture's room comes from | later |
 | `vision_lend` | server.py:8563-8569; test_engine_contract.py:50 | int (bytes) | memory lent to the external encoder (VLEND) | never (omit) |
 | `cpu_threads` | tools/calibrate_glm.py:310; tools/calibrate_ds4_tp.py:310-316 | int | CPU threads the engine computes with | **day one** |
-| `backend` | serve/web/server.js:146 (`qwen4moeOnCpu`: the Monitor's and Settings' cache and expert figures follow it) | str | the compute backend this start runs on: `cpu`, `cuda`, `hip` (a build's own backend, as `--backends` prints it) | **day one**: `cpu`; a CUDA or HIP build: its own |
+| `backend` | serve/web/server.js:146 (`qwen4moeOnCpu`: the Monitor's and Settings' cache and expert figures follow it) | str | the active compute backend | `cpu`, `cuda`, `hip`, `sycl` or `metal`. Run `--backends` to list the choices in this build. |
 | `cpu_threads_max`, `pcie_share`, `cpu_experts` | calibrate_glm.py:311, 340; calibrate_ds4_tp.py:316; server.js:111-113 (ds4's `cpu_experts`) | int / float | CPU lane and PCIe tuning | later (GPU) |
 | `pcie_frac`, `spec_min_p`, `pool_workers` | tools/calibrate.py:136-138 | float / int | the defaults a calibration must beat | later |
 | `logit_bias` | server.py:3242-3243, 3264-3266 (requests with `logit_bias` or `ignore_eos` are refused without it) | 1 | GEN's `logit_bias=` is applied | **day one**: 1 |
@@ -255,7 +248,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `think` | server.py:5289-5290 | 1 | Inkling 2's `think_*` segment keys | never |
 | `reserve_short` | server.py:1224-1234 | int (MiB) | the VRAM reserve came out short: start once more | later (GPU) |
 | `arena_mib` | server.py:8524 (`warn_tight_ram`) | int | RAM pinned for the GPU | later (GPU) |
-| `kv_resident` | settings.js:525-526, 539; monitor.js:188 | int | KV streaming window | never |
+| `kv_resident` | settings.js:525-526, 539; monitor.js:188 | int | KV streaming window | absent from INFO. See the startup log for requested cells per layer per slot. |
 | `gpu_commit_capped_gb`, `pagefile_hint_gb` | `/v1/status` (server.py:4274-4278); monitor.js:37-38 | float | Windows' commit limit capped the RAM tier | later (Windows) |
 | `helper_*`, `lane`, `engram_lookups`, `room_*` | monitor.js:300-301, 326, 335; maya.py:10797-10876 | various | GLM / DeepSeek / Hy4 only | never |
 | `eos` | serve/test_qwen4moe_contract.py (no server reader yet) | comma list | the engine's end set, ascending (section 4.4) | **day one**: llama.cpp's set, or `--eos` |
@@ -839,7 +832,7 @@ the turn token itself.
   - `--spec-min-p <p>` sets the MTP draft's confidence floor (default 0.5).
 - INFO: `spec=<choice>`, `mtp=0|1`, `lookup=0|1`, and `spec_min_p=` with a source on; the generic `mtp=` and
   `lookup=` drive the Monitor's Speculation without a server change (server.py:3031-3057).
-- Request keys (3.2): `spec=<1..16>` the inputs one round checks (1: no drafts; default 8); `spec_n_min=<0..15>` drafts
+- Request keys (3.2): `spec=<1..16>` the inputs one round checks (1 disables drafts, default 4 before calibration), `spec_n_min=<0..15>` drafts
   offered whatever their confidence; `spec_min_p=<0..1>` the floor of one MTP draft; `spec_cum=<0..1>` the floor of the
   drafts' joint confidence (0: off); `suffix_draft=0|1|<2..64>` the prompt lookup off / on / on with that shortest
   suffix (default 2); `lookup_trust=0|1` a lookup proposal offered whole; `spec_adapt=0|1` opt-in adaptive MTP draft
@@ -857,11 +850,17 @@ the turn token itself.
   point masses: d stands with probability p(d)).
 - Per request: DONE fields 6-7 and the DP line (4.7), with `ds_*` for the MTP drafts and `lk_*` for the prompt lookup.
 
-### 8.1 Not done yet
+### 8.1 Drafting across slots
 
-- A drafter that reads the layer tap (`backend::tap_layers` / `tap_read`): the tap is implemented on the CPU backend
-  (its logits stay bit-equal), no drafter reads it yet.
-- `--parallel N` with drafting (3.4).
+With `--serve --parallel N` and N > 1, `--drafting auto` and `off` select plain batched decoding.
+Explicit `mtp`, `lookup`, `mtp+lookup` and `on` enable the requested sources. A GEN can narrow those
+sources. Each drafting slot has its own decoder. On multiple GPUs with per-slot verification windows
+of at least two tokens and more than one decoder, the scheduler collects proposals from ready slots
+and submits them for verification as a batch. Each decoder then commits its accepted prefix and rolls
+back rejected tokens independently. Otherwise each slot finishes its drafting step before the next
+slot starts. Read `DP <rid> ...` and `DONE <rid> ...`
+per request (3.4, 4.7–4.8). DFlash2 uses the [one-shot CLI](../QWEN4.md#parallel-requests-and-drafting)
+and cannot be requested through GEN.
 
 ## 9. stderr: what the server and the tools read in the log
 
@@ -937,7 +936,7 @@ the turn token itself.
 ### 10.1 The proposed command line
 
 ```
-maya-qwen4moe --serve --model <model.gguf> --max-context <N> [--kv f16|q8] [--drafting auto|on|off|mtp|lookup|mtp+lookup]
+maya-qwen4moe --serve --model <model.gguf> --max-context <N> [--kv FORMAT] [--drafting auto|on|off|mtp|lookup|mtp+lookup]
               [--spec-min-p <p>] [--draft-ids <file>] [--gpus <list>] [--cpu-threads <N>] [--prefill-chunk <N>] [--reserve-gb <GB>]
               [--profile <file>] [--cal-file <file>] [--parallel <N>] [--layer-split <v>] [--eos <id,...>]
 ```
@@ -962,7 +961,8 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--serve` | the protocol on stdin / stdout; MAY repeat (1.1) |
 | `--model <file>` (also `--gguf`, `-m`) | the model, one GGUF file (a split model's first shard, later) |
 | `--max-context <N>` (also `--ctx`) | READY's context; default `min(32768, <arch>.context_length)`; the server rewrites or appends `--max-context` (server.py:1262-1272); a value above `<arch>.context_length` is used as given, with a `WARNING - ` line (READY MUST carry the value asked for) |
-| `--kv f16|q8` (`fp16` = `f16`: Ling's config writes `fp16`, maya.py:13204) | KV format; INFO `kv=` |
+| `--kv FORMAT`, `--k FORMAT`, `--v FORMAT` | Side overrides win over the base in either order. See [formats, tails and build options](../QWEN4.md#choosing-the-gpu-cache). |
+| `--kv-streaming MODE`, `--kv-resident N` | [CUDA host backing and residency controls](../QWEN4.md#streaming-kv-on-cuda). These settings apply to every slot at startup. |
 | `--drafting auto|on|off|mtp|lookup|mtp+lookup` | section 8; `auto` without a record or draft ids is off on the CPU path |
 | `--cpu-threads <N>` | default: the physical cores; INFO `cpu_threads=` |
 | `--prefill-chunk <N>` (also `--prefill auto|<N>`, GLM's name: `auto` = 512) | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
@@ -972,7 +972,7 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--gpus`, `--reserve-gb`, `--layer-split`, `--profile` | accepted and ignored on the CPU path (one stderr line) |
 | `--parallel <N>` | conversations at once: N > 1 runs N of them, a sequence each, and READY carries `multi=<N>` (3.4) |
 | `--eos <id,...>` | replaces the end set (4.4; default: llama.cpp's set for the vocabulary) |
-| `--vram-reserve-mib <MiB>`, `--expert-cache auto|<N>`, `--kv-streaming on|off`, `--kv-resident <N>`, `--dflash <file>` | GLM's flags the Models page may write (1.1): taken with their value and ignored, one stderr line each |
+| `--vram-reserve-mib <MiB>`, `--expert-cache auto\|<N>`, `--dflash <file>` | Legacy GLM options (1.1), ignored with one stderr line each. |
 | `--prompt-cache <N>` | restore points kept per conversation, 0..64 (7.2) |
 | `--repeatable` | the same bits on every run, start and lane; the CPU backend's only path is canonical, so it changes nothing there (one stderr line). With a one-shot run it refuses (exit code 2) a sampled run that has no `--seed` - a drawn seed is not the same on two runs |
 | `--ids <id,...>` (also `--prompt-ids`), `--tokens <file>`, `-n <N>` (also `--n-predict`, default 16), `--dump-logits <file>` | not the protocol: a one-shot run (src/qwen4moe/q4_modes.*) over these prompt ids (a file's: separated by commas or white space). stdout: one line `ids <id>,<id>,...`, the tokens written (it ends at an end id of 4.4, which is written, or after N); stderr: the timing (9.4). `--dump-logits`: every logit row a token is picked from (with `-n 0` the prompt's last row) as int32 `n_vocab`, int32 0, then float32 rows, little-endian. Greedy unless `--temperature` says otherwise. Exit code 0; 2 for a bad id, a file that cannot be opened, a flag of the sampler or of the checks without `--ids` / `--tokens`, or these with `--serve` / `--info`; 1 for a run that fails (an id outside the vocabulary, past the context, a non-finite row) |
@@ -1017,7 +1017,7 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 
 ### 10.3 Later
 
-`--parallel` with `multi=` (3.4); the GPU path: VRAM lines, the context-cost line, STAT tiers
+For the current `--parallel` protocol see 3.4 and 8.1. The original GPU plan included VRAM lines, the context-cost line, STAT tiers
 (`vram_hit ram_fetch disk promo vram_used vram_slots ram_used ram_slots ram_gb vram_gb`), INFO tiers,
 `reserve_short`, `arena_mib`, END (9.3, 1.6);
 `cvec=`, `ablate=`; the tune key `cpu_threads`. Server-side work these need is

@@ -2352,6 +2352,9 @@ def intel_ds4_aot_target(pc: dict) -> str | None:
     name = ((pc.get("gpus") or [{}])[0].get("name") or "")
     did = re.search(r"\b(?:0x)?([0-9a-f]{4})\)?\]?\s*$", name, re.I)   # (Linux's own names: "Intel Arc (..., e20b)")
     did = did.group(1).lower() if did else ""
+    # Battlemage G31 (Arc Pro B65 / B70) before G21: its device ids share G21's e2 prefix
+    if did in ("e220", "e221", "e222", "e223") or re.search(r"Arc\S*\s+(?:Pro\s+)?B(?:65|70)\b", name):
+        return "intel_gpu_bmg_g31"
     if re.search(r"Arc\S*\s+B\d{3}", name) or did.startswith("e2"):
         return "intel_gpu_bmg_g21"
     if did in ("56a0", "56a1", "56a2", "5690", "5691", "5692"):
@@ -16222,6 +16225,18 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
                            files.get("mmproj"), backend)
     ok(f"calibration: {Q4S.cal_summary(cal, first, QWEN4_EXE, backend)}")
     kept = keep_args([str(x) for x in old.get("args") or []], args, Q4S.KEPT_FLAGS)
+    profile = Q4S.custom_kv_args(old.get("args"))
+    if profile and not getattr(a, "qwen4moe_kv", None):
+        has_fmt = any(x in Q4S.KV_FORMAT_FLAGS for x in profile[::2])
+        if "--kv" in args:
+            i = args.index("--kv")
+            if has_fmt:
+                args[i:i + 2] = profile
+            else:
+                args[i + 2:i + 2] = profile
+        else:
+            args.extend(profile)
+        kept.append("custom KV cache")
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026: given now, it wins over the config before's)
         put = set_vram_reserve(args, "qwen4moe", a.vram_reserve_mib)
         kept = [k for k in kept if not k.startswith("--reserve-gb ")]
@@ -16273,6 +16288,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     prev_args = [str(x) for x in (prev.get("args") or [])]
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     prev_kv = Q4S.kv_in_args(prev_args)
+    if Q4S.custom_kv_args(prev_args) and not getattr(a, "qwen4moe_kv", None):
+        warn("Custom KV cache detected. Setup estimates and recommendations use Q8 for comparison.")
     a.gpus_before = prev.get("gpu")
 
     pc = check_pc(a, "qwen4moe")                       # 1
@@ -16325,7 +16342,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     if ctx not in notes:                               # (--context names one the menu does not offer: its own note,
         notes[ctx] = Q4S.context_note(vrams, ram_fit, key, ctx, kv, unified=apu,   #  not a traceback - review, 4 Dec 2026)
                                       ram_total_gb=ram_gb)
-    ok(f"context: {ctx} tokens - {notes[ctx]}; the cache is {kv.upper() if kv != 'q8' else 'Q8 (int8)'}")
+    ok(f"context: {ctx} tokens - {notes[ctx]}; estimated with {kv.upper() if kv != 'q8' else 'Q8 (int8)'}")
     verdict = Q4S.fit_verdict(key, vrams, ram_fit, ctx, kv, unified=apu, ram_total_gb=ram_gb)
     if verdict["mode"] is None:                        # (a GGUF of the user's own: no table row for the planner)
         total = main + (0.0 if own is not None else (Q4S.download_gb(man, Q4S.name_of(key)) or 0.0) - main)

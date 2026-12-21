@@ -1036,7 +1036,8 @@ def main(argv: list[str]) -> int:
                              "  --max-context N    the positions one conversation holds\n"
                              "  --prefill-chunk N  prompt tokens per step\n"
                              "  --version, --help  print the version or this text and exit\n"
-                             "  --licence, --license  print the engine's licence and exit\n")
+                             "  --licence, --license  print the engine's licence and exit\n"
+                             f"\n{ATTRIBUTION}\n")
         sys.stdout.flush()
         return 0
 

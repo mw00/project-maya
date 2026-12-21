@@ -4270,10 +4270,10 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = val("--pack");
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
-        } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
-        else if (a == "--reserve-mib") o.reserve_mib = std::atoll(val("--reserve-mib").c_str()), o.reserve_given = true;
-        else if (a == "--vram-experts") o.vram_experts = std::atof(val("--vram-experts").c_str());
-        else if (a == "--cpu-threads") o.cpu_threads = std::atoi(val("--cpu-threads").c_str());
+        } else if (a == "--max-context") o.max_context = (int64_t) num("--max-context", 1, 1e12, true);
+        else if (a == "--reserve-mib") o.reserve_mib = (int64_t) num("--reserve-mib", 0, 1e8, true), o.reserve_given = true;
+        else if (a == "--vram-experts") o.vram_experts = num("--vram-experts", 0, 1e4, false);
+        else if (a == "--cpu-threads") o.cpu_threads = (int) num("--cpu-threads", 0, 100000, true);
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
         else if (a == "--eos") eos = val("--eos");
         else if (a == "--no-expert-cache") o.expert_cache = false;
@@ -4288,13 +4288,13 @@ int main(int argc, char** argv) {
             o.dspark = v != "none";   // none: not even loaded
             dspark_on_asked = v == "on";
             dspark_set = true;
-        } else if (a == "--dspark-conf") { o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str()); dspark_conf_set = true; }
+        } else if (a == "--dspark-conf") { o.dspark_conf = (float) num("--dspark-conf", 0, 1, false); dspark_conf_set = true; }
         else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
         else if (a == "--tp") {
-            o.tp = std::max(1, std::atoi(val("--tp").c_str()));
+            o.tp = (int) num("--tp", 1, 64, true);
             o.tp_given = true;   // (asked for: a width the pack's shapes do not split in is an error, not a quiet fall-back)
         }
-        else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
+        else if (a == "--prefill-chunk") o.prefill_chunk = (int) num("--prefill-chunk", 0, 1e9, true);
         else if (a == "--threads") o.threads = val("--threads") != "off";
         else if (a == "--vision") o.vision = val("--vision") != "off";
         else if (a == "--mmap-experts") {
@@ -4318,7 +4318,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.ssd_policy = v == "lfu" ? 1 : 0;
-        } else if (a == "--experts") o.experts = std::max(1, std::atoi(val("--experts").c_str()));
+        } else if (a == "--experts") o.experts = (int) num("--experts", 1, 256, true);
         else if (a == "--images") images = val("--images");
         else if (a == "--encode-image") enc_rgb = val("--encode-image");
         else if (a == "--dump-image") enc_out = val("--dump-image");
