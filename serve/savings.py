@@ -276,7 +276,7 @@ class Ledger:
         today = local_day(now)
         with self.lock:
             u = self.doc["usage"]
-            days = {d: dict(b) for d, b in u["days"].items()}
+            days = {d: {key: tuple(row) for key, row in bucket.items()} for d, bucket in u["days"].items()}
             since = u.get("since")
         if days:                                       # (a day counted before "since": a clock moved back)
             since = min(since or now, time.mktime(time.strptime(min(days), "%Y-%m-%d")))

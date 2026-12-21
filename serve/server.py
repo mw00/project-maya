@@ -1749,6 +1749,13 @@ class StrataEngine:
             return getattr(self._tls, "progress", None)
         return self.progress
 
+    def _multi_prompt_progress(self, fields):
+        if len(fields) >= 4 and fields[2].isdigit() and fields[3].isdigit():
+            self.progress = self._tls.progress = (int(fields[2]), int(fields[3]),
+                                                  int(fields[6]) if len(fields) >= 7 and fields[6].isdigit() else 0,
+                                                  float(fields[4]) if len(fields) >= 5 else 0.0)
+            self.prefill_tok_s_mean = float(fields[5]) if len(fields) >= 6 else None
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -2297,11 +2304,7 @@ class StrataEngine:
                         t, lp_wait = lp_attach(lp_wait, f[2:]), None
                         yield t
                 elif line.startswith("PP "):
-                    if len(f) >= 4 and f[2].isdigit() and f[3].isdigit():
-                        self.progress = self._tls.progress = (int(f[2]), int(f[3]),
-                                                              int(f[6]) if len(f) >= 7 and f[6].isdigit() else 0,
-                                                              float(f[4]) if len(f) >= 5 else 0.0)
-                        self.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
+                    self._multi_prompt_progress(f)
                     if cancel.is_set():
                         return
                     yield None
@@ -2336,6 +2339,9 @@ class StrataEngine:
                         break
                     if line is None or line.startswith("ERR "):
                         break
+                    if line.startswith("PP "):
+                        self._multi_prompt_progress(line.split())
+                        continue
                     if line.startswith("DP "):
                         self._parse_dp("DP " + line.split(None, 2)[2])
                         continue
@@ -5652,7 +5658,8 @@ class Service:
             if getattr(act, "storm", False):
                 self.loop_guard_storms += 1
 
-    def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, guard=None) -> Iterator[int | None]:
+    def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, guard=None,
+                calls: list[dict] | None = None) -> Iterator[int | None]:
         """engine.generate(), in fair slices (MAYA_FAIR_SLICE_S): once this answer has been decoding that long and
         another request waits for the engine, the engine stops here, the FIFO goes to the next request and this one
         queues behind it.  Back in turn, it goes on with prompt + what it already wrote as the new prompt: the
@@ -5670,7 +5677,6 @@ class Service:
         engine calls and their sampling are the ones without it."""
         produced, cur, left, smp = [], list(ids), max_new, sampling
         starts0 = (sampling or {}).get("_starts")       # (the answer's opening, Service.prepare: its first call's)
-        segments = []                                   # each slice's DONE (engine.last), summed at the end
         sent = 0                                        # produced[:sent] went to the caller (the guard holds the rest)
         # the thinking budget closed at a sentence's or line's end (THINK_GRACE, #613): past `soft` tokens of
         # reasoning, the first token that ends one is followed by the end of the thinking - this call stops there and
@@ -5765,8 +5771,8 @@ class Service:
                 if claimed and not (cut and not closed and act is None):
                     self.fifo.unclaim_yield()           # (it ends, or goes on some other way: no place given up)
                 fresh = getattr(self.engine, "last", None)
-                if fresh is not None and fresh is not last0:
-                    segments.append(fresh)
+                if calls is not None and fresh and fresh is not last0:
+                    calls.append(fresh)               # collect each DONE before another request can take this turn
             if closed:                                  # the budget, at a sentence's or line's end (or hard limit)
                 if nc_cfg is not None:
                     close_id = nc_cfg["end"]
@@ -5867,11 +5873,6 @@ class Service:
                 self.engine.restart()
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
-        if len(segments) > 1:                           # the request's figures, over all its slices
-            self.engine.last = merge_calls(segments)
-        lastd = getattr(self.engine, "last", None)
-        if isinstance(lastd, dict) and (lastd.get("prompt_tokens") or 0) > len(ids):
-            self.engine.last = own_prompt_figures(lastd, len(ids))   # (the first call's DONE was not seen)
         if guard is not None and not cancel.is_set():   # the end: what the guard still held back
             while sent < len(produced):
                 sent += 1
@@ -5948,7 +5949,7 @@ class Service:
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
         client_stops = client_stop_strings(sampling)
         matched = None                                  # the client stop string that ended the answer
-        timings, before = None, None                    # this request's timings; the engine's `last` before it
+        timings = None                                  # this request's timings
         raw_ids = []                                    # every generated id (MAYA_DEBUG: dump raw model text)
         guards = []                                     # this request's loop guard (the Monitor's row says what it did)
         # logprobs (a request that asks): each token's entry waits in lp_wait until text goes out, then rides with the
@@ -5974,10 +5975,8 @@ class Service:
                     lp_wait.clear()
             return evs
         emb = getattr(self.embeddings, "path", None)
-        # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
-        # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
-        engine_last0 = getattr(self.engine, "last", None)
-        calls: list[dict] = []                          # each finished engine call's DONE (segments()), merged at the end
+        final_progress = None
+        calls: list[dict] = []                          # each finished engine call's DONE, merged at the end
         counted, my_started, my_first, queued = False, time.time(), None, False
         stat = RequestStat()                            # this request's live figures
         stat.spec_off = request_spec_off(sampling)
@@ -6017,7 +6016,6 @@ class Service:
                     stat.prompt_tokens = len(ids)
                     stat.max_tokens = max_new
                     self.last_request_at = time.time()
-                before = getattr(self.engine, "last", None)
                 last_print = time.time()
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
@@ -6132,7 +6130,8 @@ class Service:
                                                          storms=self._qwen4moe_guard()) \
                             if guard_on else None       # (serve/loop_guard.py; a fresh one for a run again; leaves tool calls alone)
                         guards[:] = [guard] if guard is not None else []
-                        sliced, got = self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard), 0
+                        sliced = self._sliced(prompt, left, sampling, cancel, emb, hold, stat, guard, calls)
+                        got = 0
                         try:
                             for t in sliced:
                                 got += t is not None
@@ -6157,11 +6156,7 @@ class Service:
                             yield SEGMENT               # (a continuation begins: not a token, not a heartbeat)
                         first = False
                         room = self.engine.max_context - CTX_SLACK - len(seg["prompt"])
-                        l0 = getattr(self.engine, "last", None)
                         yield from attempts(seg["prompt"], max(1, min(max_new - n, room)))
-                        got = getattr(self.engine, "last", None)
-                        if got is not None and got is not l0:   # (its DONE: the request's figures merge every call's)
-                            calls.append(got)
                         if seg["next"] is None or cancel.is_set() or self.stopping:
                             return
                         seg["prompt"], seg["next"], seg["ids"] = seg["next"], None, []
@@ -6519,9 +6514,10 @@ class Service:
                             print(f"[maya] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
                         raise
                 finally:
-                    gen.close()                         # STOP+drain to THIS request's DONE while still holding the
-                    #                                     fifo, so a stop-token break can't leave the shared engine
-                    #                                     queue mid-drain for the next request to read as its own DONE
+                    gen.close()                         # STOP+drain before giving up the engine turn
+                    if hold[0]:
+                        own = getattr(self.engine, "own_progress", None)
+                        final_progress = own() if callable(own) else getattr(self.engine, "progress", None)
         except GeneratorExit:                           # the client disconnected mid-stream
             finish = "disconnect"
             raise
@@ -6532,15 +6528,9 @@ class Service:
             with self.status_lock:
                 self.current_requests.discard(stat)
                 if counted:
-                    # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect);
-                    # over all its engine calls (#1058: a continuation's DONE alone read the whole answer as cached)
-                    last_obj, last = getattr(self.engine, "last", None), {}
-                    if last_obj is not engine_last0:
-                        if last_obj is not None and (not calls or calls[-1] is not last_obj):
-                            calls.append(last_obj)      # (the last call, closed before segments() saw its end)
-                        last = merge_calls(calls) if calls else dict(last_obj or {})
-                        if (last.get("prompt_tokens") or 0) > len(ids):
-                            last = own_prompt_figures(last, len(ids))
+                    last = merge_calls(calls)
+                    if (last.get("prompt_tokens") or 0) > len(ids):
+                        last = own_prompt_figures(last, len(ids))
                     started = my_started
                     loaded = str((getattr(self.engine, "info", {}) or {}).get("cvec", 0)) not in ("0", "", "None")
                     hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
@@ -6575,7 +6565,15 @@ class Service:
                     t["prompt_tokens"] += len(ids)
                     t["reused"] += last.get("reused") or 0
                     t["output_tokens"] += n
-                    book = (len(ids), last.get("reused") or 0, n, (sampling or {}).get("_usage"))
+                    read, reused = len(ids), last.get("reused") or 0
+                    if finish in ("cancel", "disconnect", "error") and not (n or last.get("generated")):
+                        # A cancelled prefill's DONE reports its requested length. Use confirmed progress for usage.
+                        read = reused
+                        if final_progress and final_progress[1] == len(ids):
+                            read = min(len(ids), final_progress[0])
+                            reused = final_progress[2]
+                    if read or n:
+                        book = (read, reused, n, (sampling or {}).get("_usage"))
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
                     # the drafts (their DP split too, when the engine reported it): the stat dashboard reads these
@@ -6583,8 +6581,7 @@ class Service:
                               "lookup_accepted", "lookup_offered", "lookup_rounds"):
                         if last.get(k) is not None:
                             t[k] = t.get(k, 0) + last[k]
-                    fresh = getattr(self.engine, "last", None)
-                    if fresh is not None and fresh is not before:      # the engine's clock for THIS request
+                    if calls:                                        # the engine's clock for this request
                         timings = request_timings(len(ids), n, last)
                         self.last_timings = dict(timings, at=int(time.time())) if timings else None
                     self.last_request_at = time.time()

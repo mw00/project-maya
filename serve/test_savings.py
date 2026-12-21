@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -194,6 +195,32 @@ class Page(unittest.TestCase):
         self.assertEqual((m["savings"]["usd"], m["savings"]["priced"]), (r["usd"], True))
         self.assertIsNone(m["live"]["prompt_reused"])                     # (the Monitor's Context bar: idle now)
         self.assertTrue(json.loads((Path(self.tmp.name) / SV.FILE).read_text())["models"]["maya-maya-m.json"])
+
+    def test_interrupted_prefill_counts_only_progress(self):
+        engine = self.svc.engine
+        cancel = threading.Event()
+
+        def generate(ids, max_new, sampling, event):
+            engine.progress = (12, len(ids), 5, 1.0)
+            try:
+                yield None
+            finally:
+                engine.last = {"prompt_tokens": len(ids), "reused": 5, "generated": 0,
+                               "prompt_ms": 1.0, "decode_ms": 0.0, "finish": "cancel"}
+
+        engine.generate = generate
+        response = self.svc.run(list(range(100)), False, [], 10, {"_usage": "test"}, cancel)
+        try:
+            for kind, progress in response:
+                if kind == "ping" and progress:
+                    cancel.set()
+                    break
+        finally:
+            response.close()
+        self.assertEqual(self.svc.savings.report()["models"][0]["tokens"],
+                         {"input": 7, "cached": 5, "output": 0, "requests": 1})
+        reopened = SV.Ledger(Path(self.tmp.name) / SV.FILE, "next-profile.json", self.svc.model)
+        self.assertEqual(reopened.usage()["totals"], {"read": 12, "cached": 5, "written": 0, "requests": 1})
 
     def test_prices_from_the_page(self):
         self.svc.savings.add(1_000_000, 0, 0)
