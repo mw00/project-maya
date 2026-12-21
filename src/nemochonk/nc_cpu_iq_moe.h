@@ -17,6 +17,7 @@ namespace nc {
 struct CpuIqMoeScratch {
     std::vector<uint8_t> xq;         // quantized latent activations [T, x_act_bytes]
     std::vector<uint8_t> hq;         // quantized hidden activations [n_pairs, h_act_bytes]
+    std::vector<float>   up_f;       // split-band up activations [n_pairs, Fx] when RB < 256 for q8_K
     std::vector<float>   slot_out;   // [n_pairs, L]
     std::vector<int32_t> exp_ord;    // LPT-sorted expert order [n_uniq]
     std::vector<int32_t> tok_cnt;    // [T]

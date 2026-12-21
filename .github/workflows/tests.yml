@@ -1,6 +1,6 @@
-# Every push and pull request: the Python tests (server, installer, tools), the AMD build's CUDA-name check and the
-# DeepSeek MXFP4 CPU tier tests - no GPU needed. The engine's CUDA build and its GPU tests run on the maintainers'
-# V100s before a merge (CONTRIBUTING.md).
+# Every push and pull request: the Python tests (server, installer, tools), the AMD build's CUDA-name check, the
+# Intel Arc SYCL source-pass check, the Qwen4 parity inventory check, and the DeepSeek MXFP4 CPU tier tests - no GPU
+# needed. GPU builds and tests run on the maintainers' machines before a merge (CONTRIBUTING.md).
 name: tests
 
 on:
@@ -79,6 +79,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
       - name: The AMD build's CUDA names all mapped (include/maya/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
+      - name: Intel Arc SYCL source pass (tools/intel_src_pass.py)
+        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest tools.test_intel_src_pass'
+      - name: Qwen4 parity inventory check (tools/qwen4/parity_inventory.py)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/qwen4/parity_inventory.py --check --qwen4-doc-only'
       - name: GLM memory policy and RAM planner (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
@@ -95,6 +99,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_verify_commit_test.cpp -o "$RUNNER_TEMP/glm_verify_commit_test"
           "$RUNNER_TEMP/glm_verify_commit_test"
+      - name: DeepSeek part server (loopback, CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_part_net_test.cpp src/ds4/ds4_part_net.cpp -o "$RUNNER_TEMP/ds4_part_net_test"
+          "$RUNNER_TEMP/ds4_part_net_test"
       - name: DeepSeek CPU row preparation (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_cpu_prepare_rows_test.cpp -o "$RUNNER_TEMP/ds4_cpu_prepare_rows_test"
@@ -109,6 +117,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_lane_quant_test.cpp -o "$RUNNER_TEMP/ds4_lane_quant_test"
           "$RUNNER_TEMP/ds4_lane_quant_test"
+      - name: Speculative DraftPolicy context-band and lookup cost policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude src/spec/draft_policy_test.cpp src/spec/draft_policy.cpp -o "$RUNNER_TEMP/draft_policy_test"
+          "$RUNNER_TEMP/draft_policy_test"
       - name: DeepSeek optional fast-path startup self-check fallback policy (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_check_policy_test.cpp -o "$RUNNER_TEMP/ds4_check_policy_test"

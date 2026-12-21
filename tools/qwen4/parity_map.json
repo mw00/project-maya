@@ -1265,7 +1265,9 @@
    "covers": [
     "flag:--remote-part",
     "flag:--part-from",
-    "flag:--part-serve"
+    "flag:--part-serve",
+    "setting:MAYA_POOL_BIND",
+    "setting:MAYA_POOL_PEER"
    ],
    "status": "planned: GPU backend (G12), 3A (Mixed vendors: a networked part server); D3 lets it follow the merge as \"not yet\"",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1464,7 +1466,8 @@
     "key:spec_min_p",
     "setting:IK2_DRAFT_ADAPT",
     "setting:IK2_DRAFT_CONF",
-    "setting:IK2_DRAFT_WIDTH"
+    "setting:IK2_DRAFT_WIDTH",
+    "setting:MAYA_NC_DRAFT_PROG_CONF"
    ],
    "status": "partial: the confidence floor (--spec-min-p, GEN spec_min_p, INFO spec_min_p), the joint cut (GEN spec_cum), the drafts offered whatever their confidence (GEN spec_n_min), the inputs one round checks (GEN spec) and an adaptive length are built (test_draft.cpp); the floor learned per PC by calibration: 3A (Draft length adapts, Calibration)",
    "qwen4moe": [

@@ -58,6 +58,33 @@ struct convo_marks {
     int64_t              shared = -1;  // the end of what conversations share (the root)
 };
 
+// One picture placed inside a prompt, used to compute the safe KV prefix reuse cap across turns.
+struct picture_mark {
+    int64_t  start    = 0;  // index of the picture's first input in prompt ids
+    uint64_t digest   = 0;  // pixel content digest
+    int64_t  span_len = 0;  // number of prompt inputs covered by this picture
+};
+
+inline bool operator==(const picture_mark & a, const picture_mark & b) {
+    return a.start == b.start && a.digest == b.digest && a.span_len == b.span_len;
+}
+
+// Returns the longest prefix length before the first differing picture between `prev` and `cur`
+// (INT64_MAX when both picture lists are identical).
+inline int64_t picture_reuse_cap(const std::vector<picture_mark> & prev,
+                                 const std::vector<picture_mark> & cur) {
+    const size_t common = prev.size() < cur.size() ? prev.size() : cur.size();
+    for (size_t i = 0; i < common; ++i) {
+        if (!(prev[i] == cur[i])) {
+            return prev[i].start < cur[i].start ? prev[i].start : cur[i].start;
+        }
+    }
+    if (prev.size() != cur.size()) {
+        return prev.size() > common ? prev[common].start : cur[common].start;
+    }
+    return INT64_MAX;
+}
+
 class convo {
   public:
     using log_fn = std::function<void(const std::string &)>;
@@ -79,7 +106,7 @@ class convo {
     // cold: reuse is off for this request (a cold measurement): nothing is restored and 0 is returned, while the
     // live conversation is still set aside (when keep is on, or pinned) and the prompt's points are planned as usual.
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
-                    bool cold = false);
+                    bool cold = false, const std::vector<picture_mark> & pics = {});
     // After the append of ids[from..]: n_done of them were read; the points it took.
     void read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done, const std::vector<restore_point> & rps);
     // One written token was appended (the decode loop); takes the written_every point.

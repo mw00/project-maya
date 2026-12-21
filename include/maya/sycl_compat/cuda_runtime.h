@@ -253,6 +253,7 @@ struct dim3 {
 using cudaStream_t = sycl::queue*;
 using cudaError_t = int;
 constexpr cudaError_t cudaSuccess = 0;
+constexpr cudaError_t cudaErrorInvalidValue = 1;
 constexpr cudaError_t cudaErrorMemoryAllocation = 2;
 constexpr cudaError_t cudaErrorInvalidDevice = 10;
 constexpr cudaError_t cudaErrorUnknown = 999;
@@ -461,6 +462,7 @@ inline cudaError_t cudaGetLastError() { return cudaSuccess; }   // (a failed lau
 inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
 inline const char* cudaGetErrorString(cudaError_t e) {
     return e == cudaSuccess ? "no error" :
+           e == cudaErrorInvalidValue ? "invalid argument" :
            e == cudaErrorMemoryAllocation ? "out of memory" :
            e == cudaErrorInvalidDevice ? "invalid device ordinal" : "error";
 }
@@ -494,6 +496,15 @@ enum cudaDeviceAttr {
     cudaDevAttrCanUseHostPointerForRegisteredMem,
     cudaDevAttrCooperativeLaunch = 8   // (6, 7 reserved in glm/maya_glm_sycl.h)
 };
+namespace maya::sycl_compat {
+// Maximum dynamic (extern __shared__) shared memory a block can request on this device and build:
+// bounded by both the device's hardware SLM (e.g. 64 KiB on Alchemist, 128 KiB on Battlemage) and
+// the compile-time DynShared buffer (MAYA_SYCL_DYN_SHARED_BYTES).
+inline size_t max_dyn_shared_bytes(const sycl::device& d) {
+    const size_t hw = d.get_info<sycl::info::device::local_mem_size>();
+    return hw < (size_t) MAYA_SYCL_DYN_SHARED_BYTES ? hw : (size_t) MAYA_SYCL_DYN_SHARED_BYTES;
+}
+}  // namespace maya::sycl_compat
 // (the engines' kernel classes go by NVIDIA's numbers: an Intel GPU takes the newest plain C++ class, 8.0; a
 //  "multiprocessor" - what the split counts are sized by - is taken as 8 execution units)
 inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int dev) {
@@ -506,7 +517,7 @@ inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int dev) {
             *v = u ? (int) u : 1;
             break;
         }
-        case cudaDevAttrMaxSharedMemoryPerBlockOptin: *v = (int) d.get_info<sycl::info::device::local_mem_size>(); break;
+        case cudaDevAttrMaxSharedMemoryPerBlockOptin: *v = (int) maya::sycl_compat::max_dyn_shared_bytes(d); break;
         case cudaDevAttrIntegrated: *v = d.get_info<sycl::info::device::host_unified_memory>() ? 1 : 0; break;
         case cudaDevAttrCanUseHostPointerForRegisteredMem: *v = 0; break;   // (nothing is registered: cudaHostRegister)
         case cudaDevAttrCooperativeLaunch: *v = 0; break;                   // (no grid-wide cooperative launch on SYCL)
@@ -520,18 +531,26 @@ inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int dev) {
     cudaDeviceGetAttribute(&p->major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&p->minor, cudaDevAttrComputeCapabilityMinor, dev);
     cudaDeviceGetAttribute(&p->multiProcessorCount, cudaDevAttrMultiProcessorCount, dev);
-    p->sharedMemPerBlock = p->sharedMemPerBlockOptin = d.get_info<sycl::info::device::local_mem_size>();
+    p->sharedMemPerBlock = d.get_info<sycl::info::device::local_mem_size>();
+    p->sharedMemPerBlockOptin = maya::sycl_compat::max_dyn_shared_bytes(d);
     cudaDeviceGetAttribute(&p->integrated, cudaDevAttrIntegrated, dev);
     return cudaSuccess;
 }
 enum cudaFuncAttribute { cudaFuncAttributeMaxDynamicSharedMemorySize };
 template <class K>
-inline cudaError_t cudaFuncSetAttribute(K, cudaFuncAttribute, int) {
+inline cudaError_t cudaFuncSetAttribute(K, cudaFuncAttribute a, int v) {
+    if (a == cudaFuncAttributeMaxDynamicSharedMemorySize) {
+        const size_t lim = maya::sycl_compat::max_dyn_shared_bytes(
+            maya::sycl_compat::device_at(maya::sycl_compat::current_device()));
+        if (v < 0 || (size_t) v > lim) return cudaErrorInvalidValue;
+    }
     return cudaSuccess;
 }
 template <class K>
-inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* n, K, int, size_t) {
-    *n = 1;
+inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* n, K, int, size_t dyn_shared_bytes) {
+    const size_t lim = maya::sycl_compat::max_dyn_shared_bytes(
+        maya::sycl_compat::device_at(maya::sycl_compat::current_device()));
+    *n = dyn_shared_bytes <= lim ? 1 : 0;
     return cudaSuccess;
 }
 

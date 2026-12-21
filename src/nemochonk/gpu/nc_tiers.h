@@ -19,7 +19,16 @@
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <malloc.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -33,14 +42,32 @@ namespace nc {
 namespace tiers {
 
 inline void drop_clean_pages(const void * src, uint64_t n) {
-#if !defined(_WIN32) && defined(MADV_DONTNEED)
     if (!src || n == 0) { return; }
+#if defined(_WIN32)
+    static const size_t ps = []() {
+        SYSTEM_INFO si{};
+        ::GetSystemInfo(&si);
+        return si.dwPageSize > 0 ? (size_t) si.dwPageSize : (size_t) 4096u;
+    }();
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t a1 = a0 + (uintptr_t) n;
+    if (a1 < a0) { return; }
+    const uintptr_t p0 = (a0 + ps - 1u) & ~(uintptr_t) (ps - 1u);
+    const uintptr_t p1 = a1 & ~(uintptr_t) (ps - 1u);
+    if (p1 > p0) {
+        // Documented Win32 behavior: calling VirtualUnlock on unlocked pages removes them
+        // from the process working set without unmapping the file view. Callers must only
+        // pass unregistered, unlocked read-only file mapping ranges.
+        (void) ::VirtualUnlock(reinterpret_cast<LPVOID>(p0), (SIZE_T) (p1 - p0));
+    }
+#elif defined(MADV_DONTNEED)
     static const size_t ps = []() {
         const long r = ::sysconf(_SC_PAGESIZE);
         return r > 0 ? (size_t) r : (size_t) 4096;
     }();
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(src);
     const uintptr_t a1 = a0 + (uintptr_t) n;
+    if (a1 < a0) { return; }
     const uintptr_t p0 = (a0 + ps - 1u) & ~(uintptr_t) (ps - 1u);
     const uintptr_t p1 = a1 & ~(uintptr_t) (ps - 1u);
     if (p1 > p0) {
@@ -57,25 +84,66 @@ struct AlignedBounce {
     size_t    cap = 0;
     size_t    al  = 0;
     ~AlignedBounce() {
-        if (ptr) { std::free(ptr); ptr = nullptr; }
+        if (ptr) {
+#ifdef _WIN32
+            ::_aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+            ptr = nullptr;
+        }
     }
     uint8_t * get(size_t want, size_t align) {
         const size_t a = std::max<size_t>(align, sizeof(void *));
         if (ptr && cap >= want && al >= a) { return ptr; }
         void * p = nullptr;
-#ifndef _WIN32
-        if (::posix_memalign(&p, a, want) != 0) { return nullptr; }
-#else
-        p = std::malloc(want);
+#ifdef _WIN32
+        p = ::_aligned_malloc(want, a);
         if (!p) { return nullptr; }
-#endif
+        if (ptr) { ::_aligned_free(ptr); }
+#else
+        if (::posix_memalign(&p, a, want) != 0) { return nullptr; }
         if (ptr) { std::free(ptr); }
+#endif
         ptr = static_cast<uint8_t *>(p);
         cap = want;
         al  = a;
         return ptr;
     }
 };
+
+#ifdef _WIN32
+struct WinOverlappedEvent {
+    HANDLE ev = nullptr;
+    WinOverlappedEvent() : ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~WinOverlappedEvent() {
+        if (ev) {
+            ::CloseHandle(ev);
+            ev = nullptr;
+        }
+    }
+    WinOverlappedEvent(const WinOverlappedEvent &) = delete;
+    WinOverlappedEvent & operator=(const WinOverlappedEvent &) = delete;
+};
+
+inline std::wstring widen_path_utf8(const std::string & s) {
+    if (s.empty()) { return {}; }
+    int n = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (n <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        n = ::MultiByteToWideChar(cp, flags, s.data(), (int) s.size(), nullptr, 0);
+    }
+    if (n <= 0) { return {}; }
+    std::wstring w((size_t) n, L'\0');
+    if (::MultiByteToWideChar(cp, flags, s.data(), (int) s.size(), &w[0], n) <= 0) {
+        return {};
+    }
+    return w;
+}
+#endif
 
 class DirectFile {
   public:
@@ -88,11 +156,46 @@ class DirectFile {
         close();
         path_ = path;
         size_ = size_hint;
-#ifdef _WIN32
-        (void) want_direct;
-        return false;
-#else
+        align_ = 4096u;
         if (path.empty()) { return false; }
+#ifdef _WIN32
+        wpath_ = widen_path_utf8(path);
+        if (wpath_.empty()) { return false; }
+        if (want_direct) {
+            HANDLE h = ::CreateFileW(wpath_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                     FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz{};
+                if (::GetFileSizeEx(h, &sz) && sz.QuadPart >= 0) {
+                    h_ = h;
+                    h_unbuffered_ = true;
+                    size_ = (uint64_t) sz.QuadPart;
+                    FILE_STORAGE_INFO fsi{};
+                    if (::GetFileInformationByHandleEx(h_, FileStorageInfo, &fsi, sizeof(fsi))) {
+                        const size_t sec = std::max<size_t>((size_t) fsi.LogicalBytesPerSector,
+                                                            (size_t) fsi.PhysicalBytesPerSectorForAtomicity);
+                        if (sec > align_ && (sec & (sec - 1u)) == 0 && sec <= (1u << 20)) {
+                            align_ = sec;
+                        }
+                    }
+                    direct_.store(true, std::memory_order_relaxed);
+                    return true;
+                }
+                ::CloseHandle(h);
+            }
+        }
+        HANDLE h = ::CreateFileW(wpath_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { return false; }
+        LARGE_INTEGER sz{};
+        if (::GetFileSizeEx(h, &sz) && sz.QuadPart >= 0) {
+            size_ = (uint64_t) sz.QuadPart;
+        }
+        h_ = h;
+        h_unbuffered_ = false;
+        direct_.store(false, std::memory_order_relaxed);
+        return true;
+#else
         if (want_direct) {
 #ifdef O_DIRECT
             fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
@@ -107,17 +210,24 @@ class DirectFile {
                         (sx.stx_mask & STATX_DIOALIGN)) {
                         if (sx.stx_dio_mem_align == 0) {
                             const int fl = ::fcntl(fd_, F_GETFL);
-                            if (fl != -1) { (void) ::fcntl(fd_, F_SETFL, fl & ~O_DIRECT); }
+                            if (fl != -1 && ::fcntl(fd_, F_SETFL, fl & ~O_DIRECT) == 0) {
+                                fd_direct_ = false;
+                            } else {
+                                fd_direct_ = true;
+                            }
                             direct_.store(false, std::memory_order_relaxed);
                         } else {
                             align_ = std::max<size_t>(sx.stx_dio_mem_align,
                                                       std::max<size_t>(sx.stx_dio_offset_align, 512u));
+                            fd_direct_ = true;
                             direct_.store(true, std::memory_order_relaxed);
                         }
                     } else {
+                        fd_direct_ = true;
                         direct_.store(true, std::memory_order_relaxed);
                     }
 #else
+                    fd_direct_ = true;
                     direct_.store(true, std::memory_order_relaxed);
 #endif
                     return true;
@@ -131,38 +241,118 @@ class DirectFile {
         if (fd_ < 0) { return false; }
         struct stat st{};
         if (::fstat(fd_, &st) == 0) { size_ = (uint64_t) st.st_size; }
+        fd_direct_ = false;
         direct_.store(false, std::memory_order_relaxed);
         return true;
 #endif
     }
 
     void close() {
-#ifndef _WIN32
+#ifdef _WIN32
+        if (bh_ != INVALID_HANDLE_VALUE) { ::CloseHandle(bh_); bh_ = INVALID_HANDLE_VALUE; }
+        if (h_ != INVALID_HANDLE_VALUE) { ::CloseHandle(h_); h_ = INVALID_HANDLE_VALUE; }
+        h_unbuffered_ = false;
+        wpath_.clear();
+#else
         if (bfd_ >= 0) { ::close(bfd_); bfd_ = -1; }
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+        fd_direct_ = false;
 #endif
         direct_.store(false, std::memory_order_relaxed);
+        test_direct_fail_mode_.store(0, std::memory_order_relaxed);
+        test_max_read_chunk_.store(0, std::memory_order_relaxed);
+        test_zero_progress_.store(false, std::memory_order_relaxed);
     }
 
     bool   is_open() const {
-#ifndef _WIN32
-        return fd_ >= 0;
+#ifdef _WIN32
+        return h_ != INVALID_HANDLE_VALUE;
 #else
-        return false;
+        return fd_ >= 0;
 #endif
     }
-    bool   is_direct() const { return direct_.load(std::memory_order_relaxed); }
+    bool   is_direct() const { return direct_.load(std::memory_order_acquire); }
+    bool   primary_is_unbuffered() const {
+#ifdef _WIN32
+        return h_unbuffered_;
+#else
+        return fd_direct_;
+#endif
+    }
+    bool   has_buffered_handle() {
+        std::lock_guard<std::mutex> lk(mu_);
+#ifdef _WIN32
+        return bh_ != INVALID_HANDLE_VALUE;
+#else
+        return bfd_ >= 0;
+#endif
+    }
     size_t alignment() const { return align_; }
+
+    // Test-only fault injection hooks (no-ops unless explicitly configured by unit tests).
+    // fail_mode: 0 = off, 1 = immediate unsupported direct error, 2 = pending unsupported direct error.
+    void set_test_direct_fail_mode(int fail_mode) {
+        test_direct_fail_mode_.store(fail_mode, std::memory_order_release);
+    }
+    void set_test_max_read_chunk(size_t max_bytes) {
+        test_max_read_chunk_.store(max_bytes, std::memory_order_release);
+    }
+    void set_test_zero_progress(bool enable) {
+        test_zero_progress_.store(enable, std::memory_order_release);
+    }
 
     bool read_at(void * dst, size_t n, uint64_t offset) {
         if (n == 0) { return true; }
-#ifdef _WIN32
-        (void) dst;
-        (void) offset;
-        return false;
-#else
-        if (fd_ < 0 || offset >= size_ || n > size_ - offset) { return false; }
+        if (!dst || offset >= size_ || n > size_ - offset) { return false; }
         uint8_t * out = static_cast<uint8_t *>(dst);
+#ifdef _WIN32
+        if (h_ == INVALID_HANDLE_VALUE) { return false; }
+        if (!direct_.load(std::memory_order_acquire)) {
+            return buffered_read_win(out, n, offset);
+        }
+        const size_t a = align_;
+        size_t done = 0;
+        if ((offset % a) == 0 && (reinterpret_cast<uintptr_t>(out) % a) == 0 && n >= a) {
+            const size_t body = n - (n % a);
+            const int64_t r = win_read_handle(h_, out, body, offset, /*caller_mem=*/true, /*is_dio=*/true);
+            if (r == -2) {
+                // Caller buffer rejected by unbuffered ReadFile (e.g. GPU-mapped / pinned memory):
+                // keep FILE_FLAG_NO_BUFFERING via the aligned bounce buffer below.
+                done = 0;
+            } else if (r < 0) {
+                return buffered_read_win(out, n, offset);
+            } else if (r == 0) {
+                return false;
+            } else {
+                done = (size_t) r;
+                if (done < body && !direct_.load(std::memory_order_acquire)) {
+                    return buffered_read_win(out + done, n - done, offset + done);
+                }
+            }
+        }
+        static thread_local AlignedBounce tl_bounce;
+        const size_t cap = std::max<size_t>(a, 2u << 20);
+        while (done < n) {
+            if (!direct_.load(std::memory_order_acquire)) {
+                return buffered_read_win(out + done, n - done, offset + done);
+            }
+            const uint64_t pos   = offset + done;
+            const uint64_t start = pos - (pos % a);
+            const size_t   skip  = (size_t) (pos - start);
+            const size_t   want  = std::min<size_t>(((skip + (n - done) + a - 1u) / a) * a, cap);
+            uint8_t * b = tl_bounce.get(want, std::max<size_t>(a, 4096u));
+            if (!b) { return false; }
+            const int64_t r = win_read_handle(h_, b, want, start, /*caller_mem=*/false, /*is_dio=*/true);
+            if (r < 0) { return buffered_read_win(out + done, n - done, pos); }
+            if ((size_t) r <= skip) { return false; }
+            const size_t got = std::min<size_t>((size_t) r - skip, n - done);
+            if (got == 0) { return false; }
+            std::memcpy(out + done, b + skip, got);
+            done += got;
+        }
+        return done == n;
+#else
+        if (fd_ < 0) { return false; }
         if (!direct_.load(std::memory_order_acquire)) {
             return buffered_read(out, n, offset);
         }
@@ -177,14 +367,21 @@ class DirectFile {
                 done = 0;
             } else if (r < 0) {
                 return buffered_read(out, n, offset);
+            } else if (r == 0) {
+                return false;
             } else {
                 done = (size_t) r;
-                if (done < body) { return false; }
+                if (done < body && !direct_.load(std::memory_order_acquire)) {
+                    return buffered_read(out + done, n - done, offset + done);
+                }
             }
         }
         static thread_local AlignedBounce tl_bounce;
         const size_t cap = std::max<size_t>(a, 2u << 20);
         while (done < n) {
+            if (!direct_.load(std::memory_order_acquire)) {
+                return buffered_read(out + done, n - done, offset + done);
+            }
             const uint64_t pos   = offset + done;
             const uint64_t start = pos - (pos % a);
             const size_t   skip  = (size_t) (pos - start);
@@ -195,6 +392,7 @@ class DirectFile {
             if (r < 0) { return buffered_read(out + done, n - done, pos); }
             if ((size_t) r <= skip) { return false; }
             const size_t got = std::min<size_t>((size_t) r - skip, n - done);
+            if (got == 0) { return false; }
             std::memcpy(out + done, b + skip, got);
             done += got;
         }
@@ -203,18 +401,128 @@ class DirectFile {
     }
 
   private:
-#ifndef _WIN32
-    int buffered_fd() {
-        if (!direct_.load(std::memory_order_acquire)) { return fd_; }
+#ifdef _WIN32
+    HANDLE buffered_handle_win() {
+        // Primary handle's original unbuffered mode is immutable: only reuse h_ if it was opened buffered.
+        if (!h_unbuffered_) { return h_; }
         std::lock_guard<std::mutex> lk(mu_);
-        if (bfd_ < 0) { bfd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC); }
-        return bfd_ >= 0 ? bfd_ : fd_;
+        if (bh_ == INVALID_HANDLE_VALUE && !wpath_.empty()) {
+            bh_ = ::CreateFileW(wpath_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        }
+        return bh_;
+    }
+
+    int64_t classify_win_read_error(DWORD e, bool caller_mem, bool is_dio) {
+        if (is_dio && caller_mem &&
+            (e == ERROR_INVALID_USER_BUFFER || e == ERROR_NOACCESS ||
+             e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_ENOUGH_MEMORY)) {
+            return -2;
+        }
+        if (is_dio &&
+            (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED ||
+             e == ERROR_INVALID_FUNCTION || e == ERROR_GEN_FAILURE)) {
+            direct_.store(false, std::memory_order_release);
+        }
+        return -1;
+    }
+
+    int64_t win_read_handle(HANDLE h, void * buf, size_t n, uint64_t off, bool caller_mem, bool is_dio) {
+        static thread_local WinOverlappedEvent tl_ev;
+        if (!tl_ev.ev) { return -1; }
+        size_t done = 0;
+        const size_t max_chunk = test_max_read_chunk_.load(std::memory_order_acquire);
+        while (done < n) {
+            if (test_zero_progress_.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (is_dio) {
+                const int fm = test_direct_fail_mode_.load(std::memory_order_acquire);
+                if (fm == 1) {
+                    return classify_win_read_error(ERROR_NOT_SUPPORTED, caller_mem, /*is_dio=*/true);
+                }
+                if (fm == 2) {
+                    // Simulate pending completion error (GetOverlappedResult failure).
+                    return classify_win_read_error(ERROR_NOT_SUPPORTED, caller_mem, /*is_dio=*/true);
+                }
+            }
+            OVERLAPPED ov{};
+            const uint64_t at = off + done;
+            ov.Offset     = (DWORD) (at & 0xffffffffull);
+            ov.OffsetHigh = (DWORD) (at >> 32);
+            ov.hEvent     = tl_ev.ev;
+            ::ResetEvent(tl_ev.ev);
+            size_t step = std::min<size_t>(n - done, (size_t) (1u << 28));
+            if (max_chunk > 0) {
+                size_t cap_step = max_chunk;
+                if (is_dio && align_ > 0) {
+                    cap_step = std::max<size_t>(align_, (cap_step / align_) * align_);
+                }
+                step = std::min<size_t>(step, cap_step);
+            }
+            const DWORD want = (DWORD) step;
+            DWORD got = 0;
+            if (!::ReadFile(h, static_cast<uint8_t *>(buf) + done, want, nullptr, &ov)) {
+                const DWORD e = ::GetLastError();
+                if (e == ERROR_HANDLE_EOF) { break; }
+                if (e != ERROR_IO_PENDING) {
+                    return classify_win_read_error(e, caller_mem, is_dio);
+                }
+            }
+            if (!::GetOverlappedResult(h, &ov, &got, TRUE)) {
+                const DWORD e = ::GetLastError();
+                if (e == ERROR_HANDLE_EOF) { break; }
+                return classify_win_read_error(e, caller_mem, is_dio);
+            }
+            if (got == 0) { break; }
+            done += (size_t) got;
+            // On an unbuffered handle, reaching EOF or receiving a non-sector-aligned final tail
+            // means no further aligned ReadFile is possible; stop cleanly without issuing an unaligned read.
+            if (is_dio && (off + done >= size_ || (align_ > 0 && (got % align_) != 0))) { break; }
+        }
+        return (int64_t) done;
+    }
+
+    bool buffered_read_win(uint8_t * out, size_t n, uint64_t off) {
+        const HANDLE h = buffered_handle_win();
+        if (h == INVALID_HANDLE_VALUE) { return false; }
+        const int64_t r = win_read_handle(h, out, n, off, /*caller_mem=*/false, /*is_dio=*/false);
+        return r >= 0 && (size_t) r == n;
+    }
+
+    HANDLE       h_            = INVALID_HANDLE_VALUE;
+    HANDLE       bh_           = INVALID_HANDLE_VALUE;
+    bool         h_unbuffered_ = false;
+    std::wstring wpath_;
+    std::mutex   mu_;
+#else
+    int buffered_fd() {
+        // Primary descriptor's original O_DIRECT mode is immutable: only reuse fd_ if opened buffered.
+        if (!fd_direct_) { return fd_; }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (bfd_ < 0 && !path_.empty()) {
+            bfd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        }
+        return bfd_;
     }
 
     int64_t direct_pread(void * buf, size_t n, uint64_t off, bool caller_mem) {
         size_t done = 0;
+        const size_t max_chunk = test_max_read_chunk_.load(std::memory_order_acquire);
         while (done < n) {
-            const ssize_t rr = ::pread(fd_, static_cast<uint8_t *>(buf) + done, n - done, (off_t) (off + done));
+            if (test_zero_progress_.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (test_direct_fail_mode_.load(std::memory_order_acquire) != 0) {
+                direct_.store(false, std::memory_order_release);
+                return -1;
+            }
+            size_t step = n - done;
+            if (max_chunk > 0) {
+                const size_t cap_step = align_ > 0 ? std::max<size_t>(align_, (max_chunk / align_) * align_) : max_chunk;
+                step = std::min<size_t>(step, cap_step);
+            }
+            const ssize_t rr = ::pread(fd_, static_cast<uint8_t *>(buf) + done, step, (off_t) (off + done));
             if (rr < 0) {
                 const int e = errno;
                 if (e == EINTR) { continue; }
@@ -235,8 +543,16 @@ class DirectFile {
         const int f = buffered_fd();
         if (f < 0) { return false; }
         size_t done = 0;
+        const size_t max_chunk = test_max_read_chunk_.load(std::memory_order_acquire);
         while (done < n) {
-            const ssize_t r = ::pread(f, out + done, n - done, (off_t) (off + done));
+            if (test_zero_progress_.load(std::memory_order_acquire)) {
+                break;
+            }
+            size_t step = n - done;
+            if (max_chunk > 0) {
+                step = std::min<size_t>(step, max_chunk);
+            }
+            const ssize_t r = ::pread(f, out + done, step, (off_t) (off + done));
             if (r < 0) {
                 if (errno == EINTR) { continue; }
                 return false;
@@ -247,15 +563,37 @@ class DirectFile {
         return done == n;
     }
 
-    int        fd_  = -1;
-    int        bfd_ = -1;
+    int        fd_        = -1;
+    int        bfd_       = -1;
+    bool       fd_direct_ = false;
     std::mutex mu_;
 #endif
-    std::string       path_;
-    uint64_t          size_ = 0;
-    size_t            align_ = 4096;
-    std::atomic<bool> direct_{false};
+    std::string         path_;
+    uint64_t            size_ = 0;
+    size_t              align_ = 4096;
+    std::atomic<bool>   direct_{false};
+    std::atomic<int>    test_direct_fail_mode_{0};
+    std::atomic<size_t> test_max_read_chunk_{0};
+    std::atomic<bool>   test_zero_progress_{false};
 };
+
+// Read [file_off, file_off + nbytes) into dst without growing the process mapped working set:
+// uses DirectFile when unbuffered direct I/O is active, else copies from mmap_src and (when
+// allow_drop is true) immediately drops clean mapped pages from the process working set.
+inline bool read_slice_no_cache(DirectFile * df, const uint8_t * mmap_src, uint64_t file_off,
+                                uint8_t * dst, size_t nbytes, bool allow_drop) {
+    if (nbytes == 0) { return true; }
+    if (!dst) { return false; }
+    if (df && df->is_open() && df->is_direct() && df->read_at(dst, nbytes, file_off)) {
+        return true;
+    }
+    if (!mmap_src) {
+        return df && df->is_open() && df->read_at(dst, nbytes, file_off);
+    }
+    std::memcpy(dst, mmap_src, nbytes);
+    if (allow_drop) { drop_clean_pages(mmap_src, nbytes); }
+    return true;
+}
 
 struct SsdCopyJob {
     uint8_t *       dst = nullptr;
