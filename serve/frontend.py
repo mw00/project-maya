@@ -218,8 +218,15 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
-                calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
+                call = {"type": "function", "function": {"name": fn.get("name"), "arguments": args or {}}}
+                if c.get("id"):                         # the template names a tool result by its call's id
+                    call["id"] = c["id"]
+                calls.append(call)
             out["tool_calls"] = calls
+        if role == "tool":
+            for k in ("tool_call_id", "name"):
+                if m.get(k):
+                    out[k] = m[k]
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
         messages.append(out)
@@ -269,9 +276,15 @@ def anthropic_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dic
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": block.get("input") or {}}})
+                call = {"type": "function", "function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
+                if block.get("id"):
+                    call["id"] = block["id"]
+                calls.append(call)
             elif kind == "tool_result":
-                messages.append({"role": "tool", "content": _text_of(block.get("content"))})
+                tool = {"role": "tool", "content": _text_of(block.get("content"))}
+                if block.get("tool_use_id"):
+                    tool["tool_call_id"] = block["tool_use_id"]
+                messages.append(tool)
         if text or calls or reasoning:
             out = {"role": m["role"], "content": "".join(text)}
             if reasoning:

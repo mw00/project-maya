@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import codecs
 import itertools
+import jinja2
 import json
 import os
 import queue
@@ -1543,7 +1544,10 @@ class Service:
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **effort_kwargs(self.default_effort)}   # the run config's thinking level
-        prompt = self.template.render(messages, tools=tools, **kwargs)
+        try:
+            prompt = self.template.render(messages, tools=tools, **kwargs)
+        except jinja2.exceptions.TemplateError as e:
+            raise ValueError(f"the chat template rejected the request: {e}") from None
         if kwargs.get("enable_thinking") is False and prompt.endswith("<think>"):
             # GLM-5.3's template opens the thinking block whatever it is told (no enable_thinking, and an effort it
             # does not know means 'max'): with thinking off the answer was written inside an open <think>.  Close
