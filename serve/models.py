@@ -835,7 +835,7 @@ def settings_of(cfg: dict) -> dict:
         kv = "custom" if NCKV.custom(args) else NCKV.normalize(flag(args, "--kv", "auto"))
         out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
                    draft=nemochonk_draft_of(args),
-                   reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -938,6 +938,36 @@ def _dec(s: dict, key: str, lo: float, hi: float, what: str):
     if not lo <= v <= hi:
         raise ValueError(f"{what}: from {lo:g} to {hi:g}")
     return v
+
+
+def _reserve_gb_out(v):
+    """--reserve-gb as the Engine settings show it: None, one number for every GPU, or "A,B" (one per GPU, in order)."""
+    if v is None or str(v).strip() == "":
+        return None
+    text = str(v).strip()
+    parts = [p.strip() for p in text.split(",")]
+    nums = [_float(p) for p in parts]
+    if not nums or any(n is None or not (0.0 <= n <= 64.0) for n in nums):
+        return text                                  # (a value the page will flag; settings_of does not judge)
+    return nums[0] if len(nums) == 1 else ",".join(f"{n:g}" for n in nums)
+
+
+def _reserve_gb_each(s: dict, key: str, n_gpus: int, what: str):
+    """--reserve-gb: one number for every GPU, or one per GPU in order (A,B) - a list of floats, None where empty."""
+    v = s.get(key)
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        raise ValueError(f"{what}: a number, or one per GPU (e.g. 8,0)")
+    out = []
+    for p in str(v).split(","):
+        f = _float(p.strip())
+        if f is None or not (0.0 <= f <= 64.0):
+            raise ValueError(f"{what}: a number from 0 to 64, or one per GPU (e.g. 8,0)")
+        out.append(f)
+    if len(out) > 1 and len(out) != n_gpus:
+        raise ValueError(f"{what}: {len(out)} values for {n_gpus} GPU(s) - one number, or one per GPU")
+    return out
 
 
 def apply(cfg: dict, settings: dict) -> dict:
@@ -1126,8 +1156,8 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, "--drafting", mode)
             if isinstance(out.get("installer"), dict):
                 out["installer"]["drafting"] = mode
-        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
                                         ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)

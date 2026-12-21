@@ -1289,17 +1289,20 @@ class PageValidity(unittest.TestCase):
         src = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         parts = [re.search(pat, src, re.S).group(0) for pat in (
             r"const NUMS = \[.*?\];", r"const DECS = \[.*?\];", r"const whole = [^\n]*;",
-            r"const decimal = [^\n]*;", r"function badField\(k, v\) \{.*?\n\}")]
+            r"const decimal = [^\n]*;", r"const reserveList = [^\n]*;", r"function badField\(k, v\) \{.*?\n\}")]
         script = "\n".join(parts) + """
 const r = {auto: badField("tp", "auto"), two: badField("tp", "2"), empty: badField("tp", ""), zero: badField("tp", 0),
   word: badField("tp", "fast"), ctxAuto: badField("context", "auto"), other: badField("prefill_chunk", "x"),
-  dec: badField("reserve_gb", "1.5"), decBad: badField("reserve_gb", "a")};
+  dec: badField("reserve_gb", "1.5"), decBad: badField("reserve_gb", "a"),
+  list: badField("reserve_gb", "8,0"), listOne: badField("reserve_gb", "8"), listBad: badField("reserve_gb", "8,x"),
+  listNeg: badField("reserve_gb", "-1,0")};
 console.log(JSON.stringify(r));"""
         out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), {"auto": False, "two": False, "empty": False, "zero": False,
                                                   "word": True, "ctxAuto": True, "other": True,
-                                                  "dec": False, "decBad": True})
+                                                  "dec": False, "decBad": True, "list": False, "listOne": False,
+                                                  "listBad": True, "listNeg": True})
 
 
 class Served(unittest.TestCase):
@@ -1938,6 +1941,35 @@ class Ablate(unittest.TestCase):
         self.assertTrue(M.settings_of(on)["ablate"])
         self.assertEqual(M.flag(on["args"], "--ablate-default"), "off")
         self.assertFalse(M.settings_of(M.apply(on, {"ablate": False}))["ablate"])
+
+    def test_nemochonk_vram_reserve_per_gpu(self):
+        """--reserve-gb: one number for every GPU, or one per GPU in order (8,0) - read back and written."""
+        cfg = {
+            "exe": str(self.d / "maya-nemochonk"),
+            "backend": "cuda",
+            "gpu": [0, 1],
+            "args": ["--serve", "--backend", "cuda", "--model", str(self.d / "nc.gguf"), "--max-context", "32768",
+                     "--kv", "q8", "--gpus", "0,1", "--drafting", "off"],
+            "installer": {"family": "nemochonk", "nemochonk_quant": "maya-s", "mtp": "builtin", "drafting": "auto"},
+        }
+        self.assertIsNone(M.settings_of(cfg)["reserve_gb"])
+        one = M.apply(cfg, {"reserve_gb": 1.5})
+        self.assertEqual(M.flag(one["args"], "--reserve-gb"), "1.5")
+        self.assertEqual(M.settings_of(one)["reserve_gb"], 1.5)
+        split = M.apply(cfg, {"reserve_gb": "8,0"})
+        self.assertEqual(M.flag(split["args"], "--reserve-gb"), "8,0")
+        self.assertEqual(M.settings_of(split)["reserve_gb"], "8,0")
+        self.assertEqual(M.apply(split, M.settings_of(split))["args"], split["args"])
+        self.assertNotIn("--reserve-gb", M.apply(split, {"reserve_gb": ""})["args"])
+        own = {**cfg, "args": cfg["args"] + ["--reserve-gb", "8,0"]}     # (a config written by hand)
+        self.assertEqual(M.settings_of(own)["reserve_gb"], "8,0")
+        self.assertEqual(M.apply(own, M.settings_of(own))["args"], own["args"])
+        with self.assertRaisesRegex(ValueError, "2 values for 1 GPU"):
+            M.apply(M.apply(cfg, {"gpus": [0]}), {"reserve_gb": "8,0"})
+        for bad, why in (("8,x", "VRAM kept free"), ("100", "VRAM kept free"), ("8,0,0", "3 values for 2 GPU"),
+                         (-1, "VRAM kept free"), (True, "VRAM kept free")):
+            with self.assertRaisesRegex(ValueError, why, msg=str(bad)):
+                M.apply(cfg, {"reserve_gb": bad})
 
 
 if __name__ == "__main__":

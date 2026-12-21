@@ -204,6 +204,7 @@ const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.
 // a number field that is not a number (tp also takes "auto", Hy4-Flash's default: the server writes no flag for it)
 function badField(k, v) {
   if (k === "tp" && v === "auto") return false;
+  if (k === "reserve_gb" && reserveList(v)) return false;   // (one number, or one per GPU: 8,0)
   return (NUMS.includes(k) && !whole(v)) || (DECS.includes(k) && !decimal(v));
 }
 function toSend(d) {
@@ -278,6 +279,8 @@ async function reloadContext(n) {
 
 const whole = (v) => v === "" || v == null || /^\s*\d+\s*$/.test(String(v));
 const decimal = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)\s*$/.test(String(v));
+// (a decimal, or one per GPU in order: maya-nemochonk's --reserve-gb 8,0)
+const reserveList = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)(\s*,\s*(\d+\.?\d*|\.\d+)){0,15}\s*$/.test(String(v));
 
 function Row({label, flag, hint, changed, children, below, warn}) {
   return html`<div class="mdl-field">
@@ -297,6 +300,10 @@ const Num = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
 const Dec = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
   <input class=${`input input--num${decimal(value) ? "" : " is-bad"}`} inputmode="decimal" aria-label=${label} value=${value ?? ""}
     placeholder=${ph} onInput=${(e) => on(e.target.value.replace(",", "."))}/>${unit ? html`<span>${unit}</span>` : null}</span>`;
+// (a decimal, or one per GPU: maya-nemochonk's --reserve-gb "8,0")
+const GBList = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
+  <input class=${`input input--num${reserveList(value) ? "" : " is-bad"}`} inputmode="decimal" aria-label=${label} value=${value ?? ""}
+    placeholder=${ph} onInput=${(e) => on(e.target.value)}/>${unit ? html`<span>${unit}</span>` : null}</span>`;
 // a drafter's confidence floor (DeepSeek's and MiniMax's --dspark-conf), shown while it drafts
 const draftConf = (d, ch, dflt) => (d.draft === "dspark" ? html`<${Row} label="Draft confidence" flag="--dspark-conf" changed=${ch("dspark_conf")}
   hint=${`A draft is checked only while the drafter's confidence in it is at least this, from 0 to 1. Lower checks more drafts. Empty: the engine's ${dflt}.`}
@@ -768,9 +775,9 @@ function nemochonkFields(m, d, s, ch, gpus) {
         <${Stepper} label="Answers at once" value=${slots} min=${1} max=${8} on=${(v) => setDraft({parallel: Math.min(8, v)})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
-        hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}
-        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+        hint=${("One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop, VR or other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : ""))}
+        warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
+        <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag=${d.kv === "custom" ? null : "--kv"} changed=${ch("kv")}
         hint=${s.kv === "custom" ? "Choosing Auto, F16 or Q8 replaces all custom cache options, including the precision tail."
           : cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`

@@ -20040,6 +20040,10 @@ class cuda_backend final : public backend {
         for (int d : devs_list) {
             if (d < 0 || d >= visible) { throw error("cuda backend: device " + std::to_string(d) + " is not visible"); }
         }
+        if (!opt.vram_reserve_each.empty() && opt.vram_reserve_each.size() != devs_list.size()) {
+            throw error("--reserve-gb lists " + std::to_string(opt.vram_reserve_each.size()) + " value(s) for " +
+                        std::to_string(devs_list.size()) + " GPU(s): give one value for every GPU, or one per GPU");
+        }
         // per-layer state sizes and weight bytes (splitting mandatory non-expert vs routed expert bytes)
         std::vector<uint64_t> layer_bytes(n_layer_, 0);
         std::vector<uint64_t> layer_mand_bytes(n_layer_, 0);
@@ -20296,9 +20300,11 @@ class cuda_backend final : public backend {
             devs_[i].total_bytes = total_b;
             devs_[i].name        = std::string(prop.name);
 #if defined(MAYA_USE_HIP)
-            const uint64_t reserve = opt.vram_reserve_set
-                                         ? opt.vram_reserve
-                                         : (devs_[i].integrated ? (512ull << 20) : (1024ull << 20));
+            const uint64_t reserve = opt.vram_reserve_each.empty()
+                                         ? (opt.vram_reserve_set
+                                                ? opt.vram_reserve
+                                                : (devs_[i].integrated ? (512ull << 20) : (1024ull << 20)))
+                                         : reserve_for_device(opt.vram_reserve, opt.vram_reserve_each, i);
             devs_[i].budget = devs_[i].free_bytes > reserve ? devs_[i].free_bytes - reserve : 0;
             if (devs_[i].integrated) {
                 const uint64_t head_b = uma_headroom_bytes(ram_total, uma_headroom_ovr);
@@ -20314,7 +20320,7 @@ class cuda_backend final : public backend {
                      (devs_[i].arch.empty() ? std::string("hip") : devs_[i].arch) + ", " +
                      (devs_[i].integrated ? "iGPU" : "dGPU") + "]";
 #else
-            uint64_t reserve = opt.vram_reserve;
+            uint64_t reserve = reserve_for_device(opt.vram_reserve, opt.vram_reserve_each, i);
 #if defined(MAYA_USE_SYCL) && !defined(_WIN32)
             // WSL2 GPU-PV (/dev/dxg) cannot query WDDM live free VRAM (sysman free_memory == 0), so
             // global_mem_size includes ~1 GiB used by the Windows host desktop/driver. Keep ~1.37 GiB
@@ -41254,7 +41260,9 @@ int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, co
     if (integrated) {
         eff_free_after_ws = (eff_free0 > w.bytes) ? (eff_free0 - w.bytes) : 0ull;
     }
-    const uint64_t reserve = opt.vram_reserve_set ? opt.vram_reserve : (256ull << 20);
+    const uint64_t reserve = opt.vram_reserve_each.empty()
+                                 ? (opt.vram_reserve_set ? opt.vram_reserve : (256ull << 20))
+                                 : reserve_for_device(opt.vram_reserve, opt.vram_reserve_each, 0);
     uint64_t exp_budget = (eff_free_after_ws > reserve) ? (eff_free_after_ws - reserve) : 0ull;
     if (opt.expert_cache_mib >= 0) {
         exp_budget = std::min<uint64_t>(exp_budget, (uint64_t) opt.expert_cache_mib * (1ull << 20));

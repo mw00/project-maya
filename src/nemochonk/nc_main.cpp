@@ -81,7 +81,7 @@ const char * const USAGE =
     "  --discrete-only          skip integrated GPUs when --gpus is omitted\n"
     "  --gpu-arch NAME          select GPUs matching arch or device name (e.g. gfx1100)\n"
     "  --layer-split auto|LIST  layer split across GPUs (counts per GPU, e.g. 5,5,5,5,4,4,4,4)\n"
-    "  --reserve-gb F           VRAM kept free on each card\n"
+    "  --reserve-gb F[,...]     VRAM kept free on each card: F for every card, or one value per card in GPU order (e.g. 8,0)\n"
     "  --expert-cache auto|N    MiB of VRAM for routed experts (default: auto; 0: offload all)\n"
     "  --ram-gb N               GiB of pinned RAM for offloaded experts (default: auto; 0: SSD tier)\n"
     "  --rhelper NAME           attach to a cross-vendor CUDA/HIP remote helper over POSIX SHM (Linux)\n"
@@ -140,6 +140,7 @@ struct args {
     std::vector<int> layer_split;
     bool        reserve_gb_given = false;
     double      reserve_gb = 0.0;
+    std::vector<double> reserve_gb_each;     // --reserve-gb A,B,...: one value per GPU, in the engine's device order
     int64_t     expert_cache_mib = -1;
     int64_t     ram_gb = -1;
     std::string rhelper;
@@ -341,10 +342,23 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
             }
         } else if (f == "--reserve-gb") {
-            char * end = nullptr;
-            if (!value(v)) { return "--reserve-gb needs a number"; }
-            a.reserve_gb = std::strtod(v.c_str(), &end);
-            if (end != v.c_str() + v.size() || !(a.reserve_gb >= 0.0)) { return "--reserve-gb needs a number 0 or more"; }
+            if (!value(v)) { return "--reserve-gb needs a number, or one value per GPU (e.g. 8,0)"; }
+            std::vector<double> vals;
+            size_t at = 0;
+            while (true) {
+                const size_t comma = v.find(',', at);
+                const std::string one = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                char * end = nullptr;
+                const double g = one.empty() ? -1.0 : std::strtod(one.c_str(), &end);
+                if (one.empty() || end != one.c_str() + one.size() || !(g >= 0.0) || g > 1024.0) {
+                    return "--reserve-gb needs a number 0 or more, or one value per GPU (e.g. 8,0)";
+                }
+                vals.push_back(g);
+                if (comma == std::string::npos) { break; }
+                at = comma + 1;
+            }
+            a.reserve_gb = vals.size() == 1 ? vals[0] : 0.0;
+            a.reserve_gb_each = vals.size() > 1 ? vals : std::vector<double>();
             a.reserve_gb_given = true;
         } else if (f == "--expert-cache") {
             if (!value(v)) { return "--expert-cache needs auto or a number of MiB"; }
@@ -803,6 +817,8 @@ int run(int argc, char ** argv) {
             c.devices          = a.gpus;
             c.vram_reserve_set = a.reserve_gb_given;
             c.vram_reserve     = (uint64_t) ((a.reserve_gb_given ? a.reserve_gb : 0.4) * (double) (1ull << 30));
+            c.vram_reserve_each.clear();
+            for (double g : a.reserve_gb_each) { c.vram_reserve_each.push_back((uint64_t) (g * (double) (1ull << 30))); }
             c.expert_cache_mib = a.expert_cache_mib;
             c.discrete_only    = a.discrete_only;
             c.gpu_arch         = a.gpu_arch;
@@ -879,6 +895,8 @@ int run(int argc, char ** argv) {
             c.kv_resident = a.kv_resident;
             c.vram_reserve_set = a.reserve_gb_given;
             c.vram_reserve = (uint64_t) ((a.reserve_gb_given ? a.reserve_gb : 0.4) * (double) (1ull << 30));
+            c.vram_reserve_each.clear();
+            for (double g : a.reserve_gb_each) { c.vram_reserve_each.push_back((uint64_t) (g * (double) (1ull << 30))); }
             c.mtp = want_mtp;
             c.expert_cache_mib = a.expert_cache_mib;
             c.ram_gb = a.ram_gb;
