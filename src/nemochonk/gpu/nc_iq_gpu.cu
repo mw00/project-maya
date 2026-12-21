@@ -2173,6 +2173,165 @@ __global__ __launch_bounds__(256) void dense_iq_marlin_wmma_t16_kernel(
 #endif
 }
 
+struct MarlinMulti4 {
+    const uint8_t * Wrep[4];
+    float * y[4];
+    int n_out[4];
+    int y_stride[4];
+    int rt_off[5];   // cumulative rtiles: rt_off[0]=0 .. rt_off[n_mats]=tot_rtiles
+    int row_off[5];  // cumulative rows: row_off[0]=0 .. row_off[n_mats]=tot_out
+    int n_mats;
+};
+
+// Fused multi-matrix MARLIN-DENSE-WMMA (2..4 same-type matrices sharing xq/xd, e.g. GDP wq+wk+wv+wgate).
+// Combines rtiles across all matrices into one full-occupancy WMMA launch + one scatter-reduce.
+template <uint32_t TYPE>
+__global__ __launch_bounds__(256) void dense_iq_marlin_wmma_t16_multi4_kernel(
+        MarlinMulti4 p, const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        float * __restrict__ partials, int n_in, int T, int kchunks) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
+    constexpr int CHUNKS = 128 * SBPAD / 16;
+    constexpr int LOAD_ITERS = (CHUNKS + 255) / 256;
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb = n_in >> 8;
+    const int tot_rt = p.rt_off[p.n_mats];
+    const int tot_out = p.row_off[p.n_mats];
+    const int kc = (int) blockIdx.x / tot_rt;
+    const int rt_g = (int) blockIdx.x % tot_rt;
+    int m = 0;
+    while (m + 1 < p.n_mats && rt_g >= p.rt_off[m + 1]) { ++m; }
+    const int rt = rt_g - p.rt_off[m];
+    const int rtiles_m = p.n_out[m] >> 7;
+    const uint8_t * Wrep = p.Wrep[m];
+    const int sbs = (nb + kchunks - 1) / kchunks;
+    const int b0 = kc * sbs;
+    const int b1 = min(nb, b0 + sbs);
+    if (b0 >= b1) {
+        if (tid < 128) {
+            const int zrow = (rt_g << 7) + tid;
+            for (int t = 0; t < 16 && t < T; ++t) {
+                partials[((size_t) kc * (size_t) T + (size_t) t) * (size_t) tot_out + (size_t) zrow] = 0.0f;
+            }
+        }
+        return;
+    }
+    const size_t tile_bytes = (size_t) (128 * SBPAD);
+    const int32_t * xq32 = reinterpret_cast<const int32_t *>(xq);
+    const size_t xq_st = (size_t) (n_in >> 2);
+    const size_t xd_st = (size_t) (n_in >> 5);
+    __shared__ __align__(16) union {
+        DenseMarlinWmmaSmem<TYPE> t;
+        float warpC[8 * 256];
+    } smu;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+
+    const int rr = tid >> 1;
+    const int hb = tid & 1;
+
+    uint4 next_regs[LOAD_ITERS];
+    marlin_load_regs<CHUNKS, LOAD_ITERS>(Wrep + ((size_t) b0 * (size_t) rtiles_m + (size_t) rt) * tile_bytes, tid, next_regs);
+    marlin_store_regs<CHUNKS, LOAD_ITERS>(&smu.t.sWraw[0][0], tid, next_regs);
+    __syncthreads();
+
+    for (int b = b0; b < b1; ++b) {
+        if (b + 1 < b1) {
+            marlin_load_regs<CHUNKS, LOAD_ITERS>(
+                Wrep + ((size_t) (b + 1) * (size_t) rtiles_m + (size_t) rt) * tile_bytes, tid, next_regs);
+        }
+        const uint8_t * rowp = &smu.t.sWraw[rr][0];
+        float d_raw = 0.0f, dmin_raw = 0.0f;
+        if constexpr (TYPE == T_Q4_K) {
+            d_raw = iq_load_f16(rowp);
+            dmin_raw = iq_load_f16(rowp + 2);
+        } else {
+            d_raw = iq_load_f16(rowp + 108);
+        }
+        #pragma unroll
+        for (int slab = 0; slab < 4; ++slab) {
+            #pragma unroll
+            for (int bi = 0; bi < 2; ++bi) {
+                dense_marlin_unpack16_f16<TYPE>(rowp, d_raw, dmin_raw, slab * 2 + bi, hb,
+                                                &smu.t.sWf[rr][bi * 32 + hb * 16]);
+            }
+            if (tid < 128) {
+                const int t = tid >> 3;
+                const int kc8 = (tid & 7) * 8;
+                alignas(16) __half hv[8];
+                if (t < T) {
+                    const int kbase = b * 256 + slab * 64 + kc8;
+                    const uint2 xv = iq_ldg_u32x2(reinterpret_cast<const uint64_t *>(
+                        xq32 + (size_t) t * xq_st + (size_t) (kbase >> 2)));
+                    const float sc0 = __ldg(xd + (size_t) t * xd_st + (size_t) (b * 8 + slab * 2));
+                    const float sc1 = __ldg(xd + (size_t) t * xd_st + (size_t) (b * 8 + slab * 2 + 1));
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t word = (j < 4) ? xv.x : xv.y;
+                        const int q = (int) (int8_t) ((word >> (8 * (j & 3))) & 0xffu);
+                        hv[j] = __float2half_rn((float) q * ((kc8 + j < 32) ? sc0 : sc1));
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) { hv[j] = __float2half_rn(0.0f); }
+                }
+                *reinterpret_cast<uint4 *>(&smu.t.sXf[t][kc8]) = *reinterpret_cast<const uint4 *>(hv);
+            }
+            __syncthreads();
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            #pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                wmma::load_matrix_sync(fa, &smu.t.sXf[0][kk], 72);
+                wmma::load_matrix_sync(fb, &smu.t.sWf[warp * 16][kk], 72);
+                wmma::mma_sync(acc, fa, fb, acc);
+            }
+            __syncthreads();
+        }
+        if (b + 1 < b1) {
+            marlin_store_regs<CHUNKS, LOAD_ITERS>(&smu.t.sWraw[0][0], tid, next_regs);
+            __syncthreads();
+        }
+    }
+
+    float * warp_C = smu.warpC + warp * 256;
+    wmma::store_matrix_sync(warp_C, acc, 16, wmma::mem_col_major);
+    __syncwarp();
+    const int row0 = (rt_g << 7) + warp * 16;
+    for (int e = lane; e < 256; e += 32) {
+        const int t = e & 15;
+        const int row = row0 + (e >> 4);
+        if (t < T) {
+            partials[((size_t) kc * (size_t) T + (size_t) t) * (size_t) tot_out + (size_t) row] = warp_C[e];
+        }
+    }
+#else
+    (void) p; (void) xq; (void) xd; (void) partials; (void) n_in; (void) T; (void) kchunks;
+#endif
+}
+
+__global__ void dense_iq_marlin_reduce_multi4_kernel(MarlinMulti4 p, const float * __restrict__ partials,
+                                                     int T, int kchunks) {
+    const int tot_out = p.row_off[p.n_mats];
+    const int idx = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (idx >= T * tot_out) { return; }
+    const int t = idx / tot_out;
+    const int r = idx - t * tot_out;
+    float sum = 0.0f;
+    const size_t slice = (size_t) T * (size_t) tot_out;
+    for (int kc = 0; kc < kchunks; ++kc) {
+        sum += partials[(size_t) kc * slice + (size_t) idx];
+    }
+    int m = 0;
+    while (m + 1 < p.n_mats && r >= p.row_off[m + 1]) { ++m; }
+    const int rl = r - p.row_off[m];
+    p.y[m][(size_t) t * (size_t) p.y_stride[m] + (size_t) rl] = sum;
+}
+
 // MARLIN-layout dequantize-to-FP16 (prefill TC path over repacked dense matrices): identical
 // decode/store to dequant_iq_to_f16_kernel, but the super-block pointer is formed in MARLIN
 // addressing [b][rowtile][128 rows][SBPAD] (the padded row holds the legacy block bytes first).
@@ -5311,6 +5470,64 @@ bool iq_gpu_launch_dense_marlin_wmma(uint32_t type, const uint8_t * Wrep, const 
 #else
     (void) type; (void) Wrep; (void) xq; (void) xd; (void) y; (void) y_stride; (void) n_out; (void) n_in;
     (void) T; (void) relu2; (void) stream;
+    return false;
+#endif
+}
+
+bool iq_gpu_launch_dense_marlin_wmma_multi(uint32_t type, int n_mats, const uint8_t * const * Wreps,
+                                           float * const * ys, const int * n_outs, const int * y_strides,
+                                           const void * xq, const float * xd, int n_in, int T, void * stream) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (!iq_gpu_dense_marlin_wmma_enabled()) { return false; }
+    if (n_mats < 2 || n_mats > 4 || !Wreps || !ys || !n_outs || !y_strides || !xq || !xd) { return false; }
+    if (T < 5 || T > 16 || n_in < 256 || (n_in & 255) != 0) { return false; }
+    if (type != T_Q3_K && type != T_Q4_K) { return false; }
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 7) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    MarlinMulti4 p{};
+    p.n_mats = n_mats;
+    p.rt_off[0] = 0;
+    p.row_off[0] = 0;
+    for (int i = 0; i < n_mats; ++i) {
+        if (!Wreps[i] || !ys[i] || n_outs[i] <= 0 || (n_outs[i] & 127) != 0 || y_strides[i] < n_outs[i]) {
+            return false;
+        }
+        p.Wrep[i] = Wreps[i];
+        p.y[i] = ys[i];
+        p.n_out[i] = n_outs[i];
+        p.y_stride[i] = y_strides[i];
+        p.rt_off[i + 1] = p.rt_off[i] + (n_outs[i] >> 7);
+        p.row_off[i + 1] = p.row_off[i] + n_outs[i];
+    }
+    const int tot_rt = p.rt_off[n_mats];
+    const int tot_out = p.row_off[n_mats];
+    const int nb = n_in >> 8;
+    int kchunks = dense_marlin_eff_kchunks(nb, (160 + tot_rt - 1) / tot_rt);
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = cudaStreamIsCapturing(st, &cap_status) == cudaSuccess &&
+                           cap_status != cudaStreamCaptureStatusNone;
+    float * partials = dense_marlin_partials_ensure(dev, (size_t) kchunks * (size_t) T * (size_t) tot_out, !capturing);
+    if (!partials) { return false; }
+    const unsigned blocks = (unsigned) (tot_rt * kchunks);
+    if (type == T_Q3_K) {
+        dense_iq_marlin_wmma_t16_multi4_kernel<T_Q3_K><<<blocks, 256, 0, st>>>(
+            p, reinterpret_cast<const int8_t *>(xq), xd, partials, n_in, T, kchunks);
+    } else {
+        dense_iq_marlin_wmma_t16_multi4_kernel<T_Q4_K><<<blocks, 256, 0, st>>>(
+            p, reinterpret_cast<const int8_t *>(xq), xd, partials, n_in, T, kchunks);
+    }
+    if (cudaGetLastError() != cudaSuccess) { return false; }
+    const unsigned rblocks = (unsigned) iq_grid_for(T * tot_out, 256);
+    dense_iq_marlin_reduce_multi4_kernel<<<rblocks, 256, 0, st>>>(p, partials, T, kchunks);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void) type; (void) n_mats; (void) Wreps; (void) ys; (void) n_outs; (void) y_strides;
+    (void) xq; (void) xd; (void) n_in; (void) T; (void) stream;
     return false;
 #endif
 }

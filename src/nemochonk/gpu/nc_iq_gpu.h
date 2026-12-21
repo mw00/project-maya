@@ -198,6 +198,11 @@ bool iq_gpu_dense_marlin_wmma_enabled();
 bool iq_gpu_launch_dense_marlin_wmma(uint32_t type, const uint8_t * Wrep, const void * xq, const float * xd,
                                      float * y, int y_stride, int n_out, int n_in, int T,
                                      bool relu2, void * stream);
+// Fused multi-matrix MARLIN-DENSE-WMMA (2..4 same-type matrices sharing xq/xd, e.g. GDP wq+wk+wv+wgate).
+// Combines rtiles across all matrices into one full-occupancy WMMA launch + one scatter-reduce.
+bool iq_gpu_launch_dense_marlin_wmma_multi(uint32_t type, int n_mats, const uint8_t * const * Wreps,
+                                           float * const * ys, const int * n_outs, const int * y_strides,
+                                           const void * xq, const float * xd, int n_in, int T, void * stream);
 // MARLIN-layout dequantize to FP16 for the TC prefill path over repacked dense matrices:
 // same rows/w_scale semantics as iq_gpu_dequant_to_f16 (any row0 chunk), but blk pointers are
 // formed in MARLIN addressing. Returns false on unsupported type/shape — callers must NOT fall

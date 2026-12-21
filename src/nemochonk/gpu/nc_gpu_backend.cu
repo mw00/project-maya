@@ -40962,10 +40962,27 @@ class cuda_backend final : public backend {
                     launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, false, st);
                 }
             } else {
-                launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch_loc, B, false, st);
-                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, B, true, st);
-                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, B, true, st);
-                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, B, true, st);
+                bool fused_marlin = false;
+                if (B >= 5 && B <= 16 && l.wq.dense_marlin && l.wk.dense_marlin &&
+                    l.wv.dense_marlin && l.wgate.dense_marlin &&
+                    l.wq.type == l.wk.type && l.wq.type == l.wv.type && l.wq.type == l.wgate.type &&
+                    (E_ % 256) == 0) {
+                    quant_x_q8_kernel<<<dim3((unsigned) (E_ >> 5), (unsigned) B, 1u), 32, 0, st>>>(
+                        w.x, (int) E_, w.xq, w.xd, (int) E_);
+                    w.q8_x_src = w.x; w.q8_x_T = B; w.q8_x_nin = (int) E_;
+                    const uint8_t * wreps[4] = {l.wq.d, l.wk.d, l.wv.d, l.wgate.d};
+                    float * ys[4] = {w.qkv, w.qkv + sh.gdp_d, w.qkv + sh.gdp_d + R_ * sh.gdp_d, w.gate};
+                    const int nouts[4] = {(int) l.wq.n_out, (int) l.wk.n_out, (int) l.wv.n_out, (int) l.wgate.n_out};
+                    const int ysts[4] = {ch_loc, ch_loc, ch_loc, (int) sh.gdp_v};
+                    fused_marlin = iq_gpu_launch_dense_marlin_wmma_multi(
+                        l.wq.type, 4, wreps, ys, nouts, ysts, w.xq, w.xd, (int) E_, B, st);
+                }
+                if (!fused_marlin) {
+                    launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch_loc, B, false, st);
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, B, true, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, B, true, st);
+                    launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, B, true, st);
+                }
                 launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, true, st);
                 launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, true, st);
             }
