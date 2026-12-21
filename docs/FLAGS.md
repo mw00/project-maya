@@ -19,6 +19,7 @@ For the exhaustive list of low-level `MAYA_*` tuning variables and JSON config k
 - [HTTP Server Flags (`serve/server.py`) & API Options](#http-server-flags-serveserverpy--api-options)
 - [Engine-Specific Flags & Key Environment Variables](#engine-specific-flags--key-environment-variables)
   - [`maya-nemochonk` (Mistral 5 Nano)](#maya-nemochonk-mistral-5-nano)
+    - [`maya-glimmer` (Muse Glimmer 1.5 30B)](#maya-glimmer-muse-glimmer-15-30b)
   - [`maya-qwen4moe` (Qwen4-35B-A3B)](#maya-qwen4moe-qwen4-35b-a3b)
   - [`maya-ds4` (DeepSeek-V4.1-Flash)](#maya-ds4-deepseek-v41-flash)
   - [`maya-hy4` (Hy4-Flash)](#maya-hy4-hy4-flash)
@@ -43,22 +44,22 @@ For the exhaustive list of low-level `MAYA_*` tuning variables and JSON config k
 
 ## Cross-Engine Support Matrix
 
-| Feature / Flag | `maya` (GLM) | `maya-ds4` (DeepSeek) | `maya-mm3` (MiniMax) | `maya-hy4` (Hy4) | `maya-ik2` (Inkling 2) | `maya-ling` (Ling 3.2) | `maya-qwen4moe` (Qwen4) | `maya-nemochonk` (Mistral 5 Nano) | `maya-metal` (Apple Silicon) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`--serve`** (server protocol) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| **`--parallel N`** (concurrent requests) | 1–8 | 1–8 | 1–8 | No (1) | 1–8 (Mini only) | No (1) | Yes | Yes | No (1) |
-| **`id_slot`** (API slot pinning, v1.2.31+) | No | No | No | No | No | No | No | Yes | No |
-| **Context flag** | `--max-context` | `--max-context` | `--max-context` | `--max-context` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` |
-| **KV cache precision** | `--kv` (`fp16`, `int8`, `q4_0`, `k8v4`) | Env / auto | `--kv-cache` (`bf16`, `int8`, `fp8`, `fp4`, `K,V`) | `--kv` (`auto`, `f16`, `q8`) | Env (`IK2_KV_*`) | `--kv` (`fp16`, `q8`) | `--kv` (`f16`, `q8`) | `--kv` (`auto`, `f16`, `q8`, `f32`) | `--kv-f16`, `--kv-f32` |
-| **KV streaming** (`--kv-streaming` / `--kv-resident`) | Yes | No | Yes | Yes (+ `--kv-spill`) | Yes | No | Ignored (compat) | Yes | No |
-| **RAM cap / budget flag** | Env (`MAYA_GLM_RAM_GB`) | `--ssd-cache` / `--mmap-experts` | `--cache-gb` | `--pin-experts` / `--pin-engram` | `--cache-gb` | `--pin-ram-gib`, `--ram-cap-gib` | Env | `--ram-gb` | `--expert-gb` |
-| **VRAM reserve flag** | `--vram-reserve-mib` | `--reserve-mib` | `--reserve-gb` | `--reserve-gb` | Env | `--reserve-gb` | `--reserve-gb` | `--reserve-gb` | `--expert-gb` |
-| **Drafting** | MTP, DFlash2 (`--dflash`), suffix | DSpark (`--dspark`), suffix | DSpark (`--dspark`), suffix | MTP, DFly2 (`--drafting`), lookup | MTP / DSpark (`--draft`) | MTP (`--drafting`, `--spec-k`), lookup | MTP + lookup (`--drafting`) | MTP + lookup (`--drafting`) | MTP, DFlash2 (`--dflash`) |
-| **`--repeatable`** (deterministic parity) | Env / seed | Yes (v1.2.31+) | Deterministic cuBLAS | No | No | Yes | Yes | Yes (v1.2.32+) | No |
-| **Session parking (`*_SLOT_KEEP`)** | `MAYA_GLM_SLOT_KEEP` | `MAYA_DS4_SLOT_KEEP` | No | `MAYA_HY4_SLOT_KEEP` | No | `--restore-dir` | `MAYA_Q4_SLOT_KEEP` | `MAYA_NC_SLOT_KEEP` (CPU + GPU) | No |
-| **Refusal ablation (`--ablate`)** | Yes | Yes | Yes | No | Yes | No | Yes | Yes | No |
-| **Vision (images)** | `--vision` (5.3-Flash) | `--vision` | `--vision` | `--vision` | `--image-token` | `--mmproj` / `--vision` | `--mmproj` | `--mmproj` | No (text only) |
-| **Backends** | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel (1214 exp.) | CUDA, HIP | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel | CUDA, HIP | CUDA, HIP, Intel, CPU | CUDA, HIP, Intel, CPU | Metal, CPU |
+| Feature / Flag | `maya` (GLM) | `maya-ds4` (DeepSeek) | `maya-mm3` (MiniMax) | `maya-hy4` (Hy4) | `maya-ik2` (Inkling 2) | `maya-ling` (Ling 3.2) | `maya-qwen4moe` (Qwen4) | `maya-nemochonk` (Mistral 5 Nano) | `maya-metal` (Apple Silicon) | `maya-glimmer` (Muse Glimmer) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: :---: |
+| **`--serve`** (server protocol) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| **`--parallel N`** (concurrent requests) | 1–8 | 1–8 | 1–8 | No (1) | 1–8 (Mini only) | No (1) | Yes | Yes | No (1) | No (1) |
+| **`id_slot`** (API slot pinning, v1.2.31+) | No | No | No | No | No | No | No | Yes | No | No |
+| **Context flag** | `--max-context` | `--max-context` | `--max-context` | `--max-context` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` | `--max-context` |
+| **KV cache precision** | `--kv` (`fp16`, `int8`, `q4_0`, `k8v4`) | Env / auto | `--kv-cache` (`bf16`, `int8`, `fp8`, `fp4`, `K,V`) | `--kv` (`auto`, `f16`, `q8`) | Env (`IK2_KV_*`) | `--kv` (`fp16`, `q8`) | `--kv` (`f16`, `q8`) | `--kv` (`auto`, `f16`, `q8`, `f32`) | `--kv-f16`, `--kv-f32` | `--kv` (`f16`, `q8`, `q4`) |
+| **KV streaming** (`--kv-streaming` / `--kv-resident`) | Yes | No | Yes | Yes (+ `--kv-spill`) | Yes | No | Ignored (compat) | Yes | No | No |
+| **RAM cap / budget flag** | Env (`MAYA_GLM_RAM_GB`) | `--ssd-cache` / `--mmap-experts` | `--cache-gb` | `--pin-experts` / `--pin-engram` | `--cache-gb` | `--pin-ram-gib`, `--ram-cap-gib` | Env | `--ram-gb` | `--expert-gb` | No |
+| **VRAM reserve flag** | `--vram-reserve-mib` | `--reserve-mib` | `--reserve-gb` | `--reserve-gb` | Env | `--reserve-gb` | `--reserve-gb` | `--reserve-gb` | `--expert-gb` | No |
+| **Drafting** | MTP, DFlash2 (`--dflash`), suffix | DSpark (`--dspark`), suffix | DSpark (`--dspark`), suffix | MTP, DFly2 (`--drafting`), lookup | MTP / DSpark (`--draft`) | MTP (`--drafting`, `--spec-k`), lookup | MTP + lookup (`--drafting`) | MTP + lookup (`--drafting`) | MTP, DFlash2 (`--dflash`) | DFlash2 (`--draft`) |
+| **`--repeatable`** (deterministic parity) | Env / seed | Yes (v1.2.31+) | Deterministic cuBLAS | No | No | Yes | Yes | Yes (v1.2.32+) | No | No |
+| **Session parking (`*_SLOT_KEEP`)** | `MAYA_GLM_SLOT_KEEP` | `MAYA_DS4_SLOT_KEEP` | No | `MAYA_HY4_SLOT_KEEP` | No | `--restore-dir` | `MAYA_Q4_SLOT_KEEP` | `MAYA_NC_SLOT_KEEP` (CPU + GPU) | No | `--slots N` (host RAM) |
+| **Refusal ablation (`--ablate`)** | Yes | Yes | Yes | No | Yes | No | Yes | Yes | No | No (ignored) |
+| **Vision (images)** | `--vision` (5.3-Flash) | `--vision` | `--vision` | `--vision` | `--image-token` | `--mmproj` / `--vision` | `--mmproj` | `--mmproj` | No (text only) | `--mmproj` (CPU tower) |
+| **Backends** | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel (1214 exp.) | CUDA, HIP | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel | CUDA, HIP | CUDA, HIP, Intel, CPU | CUDA, HIP, Intel, CPU | Metal, CPU | `cuda`, `cpu` |
 
 ---
 
@@ -272,6 +273,18 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
   --prompts $prompts --out $out --select q8-p1024 k4v4-p0-i16 k4v4-p1024-i16 `
   k5v5-p0-i16 k5v5-p1024-i16 k6v6-p0-i16 k6v6-p1024-i16
 ```
+
+### `maya-glimmer` (Muse Glimmer 1.5 30B)
+
+**Binary:** `maya-glimmer` (`src/glimmer/glimmer_main.cpp`) · **Backends:** `cuda`, `cpu` (runs on llama.cpp's `muse-glimmer` graph; `-DMAYA_GLIMMER_ONLY=ON` builds it alone) · **Build and full switch list:** [docs/MUSE-GLIMMER.md](MUSE-GLIMMER.md)
+
+- **Model & hardware:** `--model FILE`, `--max-context N`, `--gpus LIST`, `--tensor-split A,B`, `--ngl N`, `--cpu-threads N`, `--prefill-chunk N`, `--ubatch N`, `--flash-attn on|off|auto`, `--swa-full on|off`.
+- **Context & KV cache:** `--kv f16|q8|q4`.
+- **Drafting:** `--draft FILE` (DFlash2 drafter GGUF), `--draft-n N` (default block_size-1 = 15; 0 disables), `--drafting auto|off`.
+- **Vision:** `--mmproj FILE` (the pack's `mmproj-*.gguf`: llama.cpp's mtmd tower on the CPU; `tools/glimmer/fix_mmproj.py` fixes the `muse-glimmer-1.5` projector spelling some converters write).
+- **Conversation caches & stats:** `--slots N` (default 4, 1..8; other conversations parked in host RAM), `--stat-every N` (default 8; 0: none).
+- **Accepted/ignored:** `--ablate`, `--layer-split`, `--reserve-gb`, `--parallel > 1` (one request decoded at a time); `--info`, `--version`, `--licence`.
+- **Key environment variables:** none of its own (`MAYA_GLIMMER_LLAMA_DIR` is the CMake build setting, `MAYA_GLIMMER_CUDA_ARCH` overrides the CUDA arch in `tools/glimmer/build_llama.py`).
 
 ### `maya-qwen4moe` (Qwen4-35B-A3B)
 

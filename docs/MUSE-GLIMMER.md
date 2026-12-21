@@ -225,8 +225,9 @@ here).
 - **Vision:** pictures work through the pack's mmproj (ViT-G/14 via llama.cpp's mtmd): the server resizes to the
   merged-patch grid (patch 14 × merge 2 = 28 px cells, at most 4096 image tokens a picture) and the tower runs in the
   engine on the CPU (~20 s for a 299-token picture at 8 threads; nothing kept on a GPU).  Videos are not enabled.
-  The uncensored pack's mmproj spells the projector `muse-glimmer-1.5`; `third_party/llama.cpp/tools/mtmd/clip.cpp`
-  accepts that spelling for the `muse-glimmer` tower (the transformers converter's name, like the `inkling2` alias).
+  The uncensored pack's mmproj spells the projector `muse-glimmer-1.5`, which the pinned llama.cpp `mtmd` refuses
+  (`unknown projector type`).  `tools/glimmer/fix_mmproj.py` rewrites that one metadata string to `muse-glimmer` in a
+  copy (or `--in-place`): use it on the pack's mmproj before `--mmproj` (or teach the spelling to mtmd yourself).
 - **Drafter:** the DFlash2 drafter is the base model's (2.8 B); on the uncensored weights acceptance is 20–50%,
   content dependent.  Only `--draft-n` block length is tunable; a drafter fine-tuned on the uncensored weights
   would likely accept more.
