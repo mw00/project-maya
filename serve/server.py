@@ -1151,15 +1151,21 @@ def engine_frozen(base: tuple[float, int], now: tuple[float, int], window_s: flo
 
 # MAYA_DS4_RESTORE_POINTS (4): the DeepSeek engine keeps restore points where a later prompt is likely to leave this
 # one - its GEN line carries marks=<pos>,..., tail=<pos> and shared=<pos> - besides the end of the last prompt, the
-# position before it and the anchor it keeps anyway.  N (1-16) turns them on, and is also the engine's cap a
-# conversation (it reads the same setting); 0: no keys, every GEN line as before.  MAYA_DS4_RESTORE_TAIL (512): how far
-# before the prompt's end the tail point sits (0: none); it goes as tail=, not in marks=, because the engine leaves it
-# out where its read stop costs more than reading those tokens again (most experts outside VRAM, #668).
+# position before it and the anchor it keeps anyway.  N (1-16) is the engine's cap a conversation (it reads the same
+# setting) and the cap on what the server asks for: the structural points (the last user turn's start, the end of a
+# shared start) and the tail, with the rest of N spread evenly through the prompt (deepseek_restore_points); 0: no
+# keys, every GEN line as before.  MAYA_DS4_RESTORE_TAIL (512): how far before the prompt's end the tail point sits
+# (0: none); it goes as tail=, not in marks=, because the engine leaves it out where its read stop costs more than
+# reading those tokens again (most experts outside VRAM, #668).
 RESTORE_LEAST = 1024        # no point before this many tokens: such a start is read again in about the time a point costs
+RESTORE_CAP_MAX = 16        # the engine's kMarksMax: MAYA_DS4_RESTORE_POINTS is clamped to it
+RESTORE_MARK_GAP = 16       # the engine keeps one point of two closer than this (ds4_marks.hpp mark_plan's `gap`)
 
 
-def restore_point_settings(env=None) -> tuple[bool, int]:
-    """(on, tail) from MAYA_DS4_RESTORE_POINTS and MAYA_DS4_RESTORE_TAIL (as the code reads them: maya_names)."""
+def restore_point_settings(env=None) -> tuple[bool, int, int]:
+    """(on, tail, cap) from MAYA_DS4_RESTORE_POINTS and MAYA_DS4_RESTORE_TAIL (as the code reads them: maya_names).
+    cap is how many restore points the server asks for in all (at most RESTORE_CAP_MAX): tail and shared included;
+    on is false (cap 0) when the setting is 0 or less."""
     env = os.environ if env is None else env
 
     def whole(name, default):
@@ -1167,10 +1173,11 @@ def restore_point_settings(env=None) -> tuple[bool, int]:
             return max(0, int(str(env.get(maya_names.read_as(name), default)).strip()))
         except ValueError:
             return default
-    return whole("MAYA_DS4_RESTORE_POINTS", 4) > 0, whole("MAYA_DS4_RESTORE_TAIL", 512)
+    cap = min(whole("MAYA_DS4_RESTORE_POINTS", 4), RESTORE_CAP_MAX)
+    return cap > 0, whole("MAYA_DS4_RESTORE_TAIL", 512), cap
 
 
-def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTORE_LEAST) -> dict:
+def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTORE_LEAST, cap=4) -> dict:
     """Where the DeepSeek engine keeps restore points for this prompt -> {"marks": [pos, ...], "tail": pos, "shared":
     pos} (any may be missing; {}: none).  From the prompt's ids as the template wrote them: a turn opens with its role's special
     token (<｜User｜>, a tool result's turn too; <｜System｜> for a system message after the first user turn), and text
@@ -1180,8 +1187,15 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
     - "tail": `tail` tokens before the end, when the last turn is longer than that: a new question after the same long
       document in the same message (the engine keeps it where its read stop costs less than reading those tokens);
     - "shared": the end of the system prompt and its tools (the first user turn): another conversation behind the same
-      start goes back there, and the engine gives that point up last.
-    Positions under `least` are left out: a start that short is read again in about the time a point costs."""
+      start goes back there, and the engine gives that point up last;
+    - spread marks: the rest of `cap` (MAYA_DS4_RESTORE_POINTS, 4; the engine's own cap) placed evenly through the
+      prompt before the tail point, at `least` tokens or later.  They give a continuation that diverges mid-history (an
+      edited message, a re-rendered history) and a read stopped part way (the engine's MAYA_DS4_STOP_KEEP) a point to
+      go back to instead of the shared start or token 0.
+    Positions under `least` are left out: a start that short is read again in about the time a point costs.  Every
+    position is distinct (tail, shared and marks), short of the prompt's last token (which a read always reads), and
+    no two are closer than RESTORE_MARK_GAP (the engine merges points closer than that, and the slot would be lost);
+    tail, shared and marks count against `cap` together: at most `min(cap, 16)` positions in all."""
     if user_id is None or len(ids) < 2:
         return {}
     first = last = None
@@ -1191,17 +1205,76 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
             last = i
         elif t == system_id and first is not None:
             last = i
-    marks, out = [], {}
-    if first is not None and first >= least:
-        out["shared"] = first
-    if last is not None and last >= least and last != first:
-        marks.append(last)
-    t = len(ids) - tail
-    if tail > 0 and t >= least and (last is None or t > last):
-        out["tail"] = t
+    if cap <= 0:
+        return {}
+    out, marks = _structural_restore_points(first, last, len(ids), tail, least)
+    _spread_restore_points(marks, out, len(ids), least, cap)
     if marks:
         out["marks"] = sorted(marks)
     return out
+
+
+def _structural_restore_points(first, last, n_ids, tail, least) -> tuple[dict, list]:
+    """The structural restore points of a DeepSeek prompt - "shared" (the first user turn's start), the last user
+    turn's start, "tail" - each at `least` or later and short of the prompt's last token (which a read always
+    reads).  No two are closer than RESTORE_MARK_GAP: the engine merges points closer than that (ds4_marks.hpp
+    mark_plan), so the earlier non-shared one would be lost."""
+    out, marks = {}, []
+    last_ok = n_ids - 1
+    if first is not None and least <= first < last_ok:
+        out["shared"] = first
+    sh = out.get("shared")
+
+    def clear(p) -> bool:
+        return (sh is None or abs(p - sh) >= RESTORE_MARK_GAP) and all(abs(p - o) >= RESTORE_MARK_GAP for o in marks)
+
+    if last is not None and least <= last < last_ok and last != first and clear(last):
+        marks.append(last)
+    t = n_ids - tail
+    if tail > 0 and least <= t < last_ok and (last is None or t > last) and clear(t):
+        out["tail"] = t
+    return out, marks
+
+
+def _spread_restore_points(marks, out, n_ids, least, cap) -> None:
+    """Fill the rest of `cap` with marks spread evenly through the prompt short of the tail point (or the last token
+    when there is no tail point), each in [max(least, 1), min(end, n_ids - 1)), distinct from `shared`, `tail` and
+    each other and at least RESTORE_MARK_GAP from every point (the engine merges closer ones; a colliding grid
+    position is moved to the nearest clear spot, right first, else left, or left out); then trim the non-shared
+    points (the earliest first, by position) to `cap`, the shared start kept, as the engine's mark_plan keeps them.
+    `marks` gains them in place; out holds "shared" / "tail" when present."""
+    used = set(marks)
+    if "shared" in out:
+        used.add(out["shared"])
+    if "tail" in out:
+        used.add(out["tail"])
+    cap = min(cap, RESTORE_CAP_MAX)
+    spread = cap - len(used)
+    end = min(out["tail"] if "tail" in out else n_ids, n_ids - 1)   # tail at or past the end: still spread up to n-1
+    lo = max(least, 1)
+    if spread > 0 and end - lo >= 2 * max(least, 1):
+        for j in range(1, spread + 1):
+            q = lo + (end - lo) * j // (spread + 1)
+            if not (lo <= q < end):
+                continue
+            # the engine merges points closer than RESTORE_MARK_GAP (ds4_marks.hpp mark_plan): a spread point put
+            # within the gap of a kept one would be dropped and the cap's slot lost.  Moved to the nearest spot
+            # clear of every point (right first, then left), else left out.
+            cands = [q] if all(abs(q - u) >= RESTORE_MARK_GAP for u in used) else [
+                c for d in range(1, RESTORE_MARK_GAP) for c in (q + d, q - d)
+                if lo <= c < end and all(abs(c - u) >= RESTORE_MARK_GAP for u in used)]
+            if cands:
+                marks.append(cands[0])
+                used.add(cands[0])
+    # the structural points alone may be past the cap: drop as the engine's mark_plan does - the earliest non-shared
+    # positions first (the tail among them by position), the shared start kept
+    non_shared = sorted([*marks, *([out["tail"]] if "tail" in out else [])])
+    room = max(cap - (1 if "shared" in out else 0), 0)
+    if len(non_shared) > room:
+        keep = set(non_shared[len(non_shared) - room:]) if room > 0 else set()
+        marks[:] = [p for p in marks if p in keep]
+        if "tail" in out and out["tail"] not in keep:
+            del out["tail"]
 
 
 def ling_restore_points(ids, human_seq, tail=512, least=RESTORE_LEAST) -> dict:
@@ -3334,8 +3407,9 @@ def join_ids_memo(memo: dict, ids, block: int = 4096) -> str:
     return out
 
 
-def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=None) -> dict:
-    """deepseek_restore_points, the same result: the first turn by list.index, the last from the end."""
+def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=None, cap=4) -> dict:
+    """deepseek_restore_points, the same result: the first turn by list.index, the last from the end; the spread marks
+    and the dedup come from _spread_restore_points, shared with it."""
     least = RESTORE_LEAST if least is None else least
     if user_id is None or len(ids) < 2:
         return {}
@@ -3350,14 +3424,10 @@ def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=N
             if t == user_id or t == system_id:
                 last = i
                 break
-    marks, out = [], {}
-    if first is not None and first >= least:
-        out["shared"] = first
-    if last is not None and last >= least and last != first:
-        marks.append(last)
-    t = len(ids) - tail
-    if tail > 0 and t >= least and (last is None or t > last):
-        out["tail"] = t
+    if cap <= 0:
+        return {}
+    out, marks = _structural_restore_points(first, last, len(ids), tail, least)
+    _spread_restore_points(marks, out, len(ids), least, cap)
     if marks:
         out["marks"] = sorted(marks)
     return out
@@ -6101,10 +6171,11 @@ class Service:
                 # conversation read again from token 0 on every picture (#1007)
                 if sampling and "_restore" in sampling:
                     sampling = {k: v for k, v in sampling.items() if k != "_restore"}
-                on, tail = restore_point_settings()
+                on, tail, cap = restore_point_settings()
                 if on and getattr(self.template, "deepseek", False):
                     pts = (deepseek_restore_points_fast if prompt_memo_on() and isinstance(ids, list)
-                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail)
+                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail,
+                                                         RESTORE_LEAST, cap)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
                 elif on and getattr(self.template, "ling", False) and self.ling_human_seq:
