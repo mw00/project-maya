@@ -59,14 +59,25 @@ class Engine:
         self.toks = {}
         self.done = {}
         self.err_lines = []
+        self.stats = []
+        self.info = []
+        self.startup = []
+        self.lines = []
         self.mu = threading.Lock()
         t0 = time.monotonic()
         while time.monotonic() - t0 < 1800:
             line = self.p.stdout.readline()
             if not line:
                 break
-            if line.startswith("READY"):
-                self.ready = line.strip()
+            s0 = line.strip()
+            self.startup.append(s0)
+            self.lines.append(s0)
+            if s0.startswith("STAT "):
+                self.stats.append(s0)
+            if s0.startswith("INFO dfly2=") or "DFly2 drafter" in s0:
+                self.info.append(s0)
+            if s0.startswith("READY"):
+                self.ready = s0
                 break
         if not self.ready:
             self.kill()
@@ -76,6 +87,8 @@ class Engine:
     def _read(self):
         for line in self.p.stdout:
             s = line.strip()
+            with self.mu:
+                self.lines.append(s)
             m = re.match(r"T (\d+) (\d+)$", s)
             if m:
                 with self.mu:
@@ -89,6 +102,12 @@ class Engine:
             if s.startswith("ERR "):
                 with self.mu:
                     self.err_lines.append(s)
+            if s.startswith("STAT "):
+                with self.mu:
+                    self.stats.append(s)
+            if s.startswith("INFO dfly2=") or "DFly2 drafter" in s:
+                with self.mu:
+                    self.info.append(s)
 
     def send(self, rid, ids, max_new, seed=777):
         with self.mu:
@@ -142,9 +161,12 @@ class Engine:
 
 def engine_args(a, extra=()):
     args = ["--pack", a.pack] + (["--gpus", a.gpus] if a.gpus else []) + \
-           ["--max-context", str(a.ctx), "--kv", "q8", "--kv-streaming", "off", "--chunk", "4096", "--vision", "off",
-            "--drafting", "off", "--lookup", a.lookup, "--parallel", str(a.parallel), "--serve"]
-    return args + list(extra)
+           ["--max-context", str(a.ctx), "--kv", a.kv, "--kv-streaming", a.kv_streaming,
+            "--kv-resident", str(a.kv_resident), "--chunk", str(a.chunk), "--vision", "off",
+            "--drafting", a.drafting, "--lookup", a.lookup, "--parallel", str(a.parallel), "--serve"]
+    if a.main_gpu is not None:
+        args += ["--main-gpu", str(a.main_gpu)]
+    return args + list(a.extra_arg) + list(extra)
 
 
 def main() -> int:
@@ -156,10 +178,21 @@ def main() -> int:
     ap.add_argument("--parallel", type=int, default=2)
     ap.add_argument("--gen", type=int, default=0, help="greedy tokens a request (0: 128)")
     ap.add_argument("--lookup", default="on")
+    ap.add_argument("--drafting", default="off", help="off|dfly2|mtp|on|auto")
+    ap.add_argument("--kv", default="q8")
+    ap.add_argument("--kv-streaming", default="off")
+    ap.add_argument("--kv-resident", type=int, default=32768)
+    ap.add_argument("--chunk", type=int, default=4096)
+    ap.add_argument("--main-gpu", type=int, default=None)
+    ap.add_argument("--extra-arg", action="append", default=[])
+    ap.add_argument("--require-drafts", action="store_true",
+                    help="fail unless STAT reports real model drafting (drafts=/draft_acc=)")
     ap.add_argument("--helper", action="store_true",
                     help="fastest config too: HY4_SPLIT_HELPER=1 + HY4_HS_HOST=1 + static prompt stage; the fetch cache "
                          "moves expert slots between requests, so the per-lane probe (not token identity) is checked")
     a = ap.parse_args()
+    if a.require_drafts and a.lookup != "off":
+        raise SystemExit("--require-drafts needs --lookup off: copy-draft also fills d_off")
     if not os.path.exists(a.exe):
         print(f"{a.exe}: no engine - build it first", flush=True)
         return 2
@@ -223,6 +256,21 @@ def main() -> int:
                 check(f"conversation {i + 1}: same tokens as run alone ({len(got)} tokens)", got == solo[i])
             check(f"conversation {i + 1}: its own code in the answer", str(codes[i]) in txt)
             check(f"conversation {i + 1}: no other conversation's code in its answer", not cross)
+
+        if a.require_drafts:
+            with eng.mu:
+                stats = list(eng.stats)
+                info = list(eng.info)
+                all_lines = list(eng.lines)
+            real = [s for s in stats if "drafts=" in s and "draft_acc=" in s and
+                    re.search(r"draft_off=[1-9]\d*", s) is not None]
+            loaded = [s for s in info if s.startswith("INFO dfly2=1")]
+            print("        drafting STAT:", real[-1] if real else "(no STAT drafts)", flush=True)
+            print("        drafting INFO:", loaded[-1] if loaded else (info[-1] if info else "(none)"), flush=True)
+            if not real:
+                for s in [x for x in all_lines if x.startswith("STAT")][-4:]:
+                    print("        STAT|", s, flush=True)
+            check("real model drafting ran (STAT drafts= > 0, INFO dfly2=1)", bool(real and loaded))
 
         # 3. STOP <rid>: one conversation ends, the other goes on
         r1, r2 = 201, 202

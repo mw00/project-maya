@@ -2804,7 +2804,9 @@ AMD (every size).
 caches and propose up to 5 tokens in one pass, checked by the model like the block's (the same tokens). It takes
 about as much VRAM as its file (no prompt work of its own), so the setup takes it where the block does not fit -
 12 and 16 GB cards, and 8 GB cards where it still fits (a short context) - on one GPU (`--dfly2`; tensor parallel, or a layer split that
-puts its layers away from the head: the model runs without drafts and says why). Where both fit, both go into the pack
+puts its layers away from the head: the model runs without drafts and says why). KV streaming
+(`--kv-streaming on --kv-resident N`, also with `--parallel N`) is supported: the ext layers gather their picked rows
+from the resident ring and the pinned host; KV spill still runs without drafts. Where both fit, both go into the pack
 and the faster of the two on this PC drafts: a short speed calibration measures them once (two loads, about 500
 tokens each - at the first start that is not unattended, or `--speed-calibration`, or `--drafting measure` at the
 setup) and keeps the faster; until it runs, the size's default (HY4_DRAFT_RULE in maya.py: the faster one where it was
@@ -3015,7 +3017,8 @@ off` loads no tower; `--vision on` asks for it by name and stops with an error w
 but a token's attention reads only the 2,048 positions its indexer picks. `--kv-streaming auto` (the default) keeps
 the newest 32,768 positions' rows in VRAM and every position's row in pinned RAM where the context does not fit in
 VRAM otherwise; with `HY4_KV_MORE=1` (opt-in) also where it fits but not every routed expert does and the freed VRAM
-gives every layer more experts (not where the DFly2 drafter is planned: it reads the rows in VRAM only). Nothing is read from RAM until a
+gives every layer more experts (DFly2 drafts can run here too: its ext layers gather the picked rows from the streamed
+ring and pinned host; KV spill still turns the drafter off). Nothing is read from RAM until a
 conversation passes the 32,768 positions, and the rows read are the same bits, so the answers are the ones of the
 same placement without streaming. `--kv-streaming off` keeps every row in VRAM, `on` streams wherever the context is
 larger than `--kv-resident N` (default 32768). Where the RAM does not hold every position's row either,
@@ -3037,8 +3040,9 @@ is kept only while the conversation still starts with its tokens (checked by a h
 start says the size (`INFO restore points: every 2048 positions, 10.3 MB each in pinned host memory (1.32 GB at the full
 context)` with `--kv q8` at 262,144 tokens). The rows put back are the bits the read wrote; the positions after the point
 are read as a continuation is, so where a prompt's kernels depend on the chunk's shape (the indexer's tensor-core scores,
-`HY4_IX_GEMM`) a word can differ from a read from 0, as it can after any reuse. With tensor parallel, the DFly2 drafter
-or KV streaming the start keeps none and says so.
+`HY4_IX_GEMM`) a word can differ from a read from 0, as it can after any reuse. With tensor parallel, the DFly2
+drafter or the start's restore points are kept out and the start says so; KV streaming also keeps restore points
+out, but no longer turns the DFly2 drafter off.
 
 Engine options, in the config's `"args"`:
 
