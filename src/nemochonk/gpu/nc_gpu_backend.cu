@@ -20480,6 +20480,9 @@ static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt
 
 static constexpr int kBatchMax = 64;
 static constexpr int kVerifyWindow = 8;
+// !tp_ (PP / single-GPU) batched step_batch: dev0 w.logits rows for one PP chunk (see run_step_batch_pp_impl).
+// 16 rows x n_vocab x 4B (~8 MiB over the 8-row verify window at 262144 vocab) on the head device only.
+static constexpr int kStepBatchLogitRows = 16;
 
 struct DevMat {
     uint8_t *      d = nullptr;
@@ -24757,7 +24760,7 @@ class cuda_backend final : public backend {
                                     topk_cap * (2048u + 4u + 2u * (size_t) kTopkMaxP) +
                                     (size_t) mqa_cap * (size_t) h_w * (size_t) kMqaSplits * ((size_t) Vd_ + 2u);
             const size_t log_fl   = tp_ ? (size_t) kVerifyWindow * (size_t) d.sh.v_n
-                                        : (di_idx == 0 ? (size_t) kVerifyWindow * hp.n_vocab : 1u);
+                                        : (di_idx == 0 ? (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * hp.n_vocab : 1u);
             const uint64_t ar_f4_est = (((uint64_t) bm * (uint64_t) std::max<int64_t>({S_ * E_, L_ + E_, 1}) + 3ull) / 4ull);
             const uint64_t ar_es_est = (uint64_t) (ar_f16_plan ? sizeof(uint2) : sizeof(float4));
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
@@ -25395,7 +25398,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemset(w.d_nuc_hist, 0, (size_t) kVerifyWindow * 256u * sizeof(uint32_t)));
 #endif
             } else {
-                w.logits = w.take(di_idx == 0 ? (size_t) kVerifyWindow * hp.n_vocab : 1u);
+                w.logits = w.take(di_idx == 0 ? (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * hp.n_vocab : 1u);
                 if (di_idx == 0) {
                     w.part_max    = w.take(256 * kVerifyWindow);
                     w.part_id     = w.take_i(256 * kVerifyWindow);
@@ -27892,12 +27895,14 @@ class cuda_backend final : public backend {
         return r;
     }
 
-    // Batched decode step (opt-in: MAYA_NC_STEP_BATCH=1). Runs B>=2 sequences' next-token steps in ONE TP pass:
-    // weights (projections, experts, LM head shard) are read once per layer with T = B and one all-reduce per
-    // sub-step, while GDP state and sparse KV are per-slot via BatchGdpTab/BatchKvTab (see run_step_batch_tp_impl).
+    // Batched decode step (opt-in: MAYA_NC_STEP_BATCH=1). Runs B>=2 sequences' next-token steps in ONE pass:
+    // weights (projections, experts, LM head) are read once per layer with T = B, while GDP state and sparse KV
+    // are per-slot via BatchGdpTab/BatchKvTab. TP mode uses one all-reduce per sub-step
+    // (run_step_batch_tp_impl); !tp_ (pipeline-parallel pipe_segs_ or single-GPU) walks layers on their owning
+    // devices, transferring streams between stages (run_step_batch_pp_impl).
     // Anything unsupported falls back to the serial base implementation, which preserves append() semantics exactly.
     void step_batch(const std::vector<step_input> & in) override {
-        if (env_flag("MAYA_NC_STEP_BATCH") != 1 || !tp_ || mtp_) { backend::step_batch(in); return; }
+        if (env_flag("MAYA_NC_STEP_BATCH") != 1 || mtp_) { backend::step_batch(in); return; }
         std::vector<BatchSlot> slots;
         slots.reserve(in.size());
         bool first = true, uniform = true, cvec0 = false, ablate0 = false;
@@ -27954,13 +27959,44 @@ class cuda_backend final : public backend {
                 bs.pos0 = st.len;
             }
         }
+        if (!tp_) {
+            // PP/single-GPU batched path guards (run_step_batch_pp_impl): anything it cannot reproduce
+            // exactly (mixed-helper/rhelper overlap topologies, ablation projection, host embedding without
+            // the batched row staging buffers, an unsupported embedding type, or a first layer that does not
+            // live on the embedding/head device 0) falls back to the serial loop.
+            if (mixed_helper_ || rhelper_lead_ || layers_.empty() || layers_[0].di != 0) {
+                backend::step_batch(in);
+                return;
+            }
+            if (ablate0 && ablate_set_) { backend::step_batch(in); return; }
+            if (!token_embd_on_host_ &&
+                token_embd_.type != T_Q8_0 && token_embd_.type != T_Q6_K && token_embd_.type != T_BF16 &&
+                token_embd_.type != T_F32) {
+                backend::step_batch(in);
+                return;
+            }
+            if (!token_embd_on_host_ && devs_[0].ws.d_tokens == nullptr) {
+                backend::step_batch(in);
+                return;
+            }
+            if (token_embd_on_host_) {
+                DevCtx & d0 = devs_[0];
+                const size_t max_chunk = (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows);
+                if (d0.ws.embd_row_h == nullptr || d0.ws.d_iota == nullptr ||
+                    max_chunk * token_embd_.rb > d0.ws.embd_row_cap) {
+                    backend::step_batch(in);
+                    return;
+                }
+            }
+        }
         int lim = kBatchSlotMax;
         for (const DevCtx & d : devs_) {
-            // kVerifyWindow caps B: the TP logits buffer w.logits is allocated for exactly
-            // kVerifyWindow rows (see workspace alloc), and run_step_batch_tp_impl writes one
-            // logits row per slot. The reference batched impl only emits all-row logits for
-            // T <= kVerifyWindow for the same reason; exceeding it overruns w.logits.
-            lim = std::min({lim, d.ws.idx_batch_cap, d.ws.mqa_batch_cap, batch_max_, (int) kVerifyWindow});
+            // TP: kVerifyWindow caps B (the TP logits buffer w.logits is allocated for exactly
+            // kVerifyWindow rows, and run_step_batch_tp_impl writes one logits row per slot).
+            // !tp_: dev0 w.logits is allocated for max(kVerifyWindow, kStepBatchLogitRows) rows
+            // (see workspace alloc + ws_bytes_for_dev), so a PP chunk may use all of them.
+            const int logit_rows = tp_ ? (int) kVerifyWindow : std::max<int>(kVerifyWindow, kStepBatchLogitRows);
+            lim = std::min({lim, d.ws.idx_batch_cap, d.ws.mqa_batch_cap, batch_max_, logit_rows});
         }
         if (lim < 2) { backend::step_batch(in); return; }
         const bool do_ablate = ablate0 && ablate_set_;
@@ -27970,6 +28006,29 @@ class cuda_backend final : public backend {
             if (slots.size() - off - (size_t) B == 1 && B > 1) { --B; }  // never leave a 1-slot tail chunk
             const BatchSlot * chunk = slots.data() + off;
             for (int j = 0; j < B; ++j) { maybe_switch_kv_auto(*chunk[j].st, 1); }
+            if (!tp_) {
+                // PP/single-GPU chunk: run_step_batch_pp_impl reads each layer's weights once for all B rows
+                // (run_moe accounts host_vram_hits_ itself, unlike the TP dev path, so no manual tally here).
+                run_step_batch_pp_impl(chunk, B);
+                for (size_t di = 0; di < devs_.size(); ++di) {
+                    cudaSetDevice(devs_[di].runtime);
+                    NCCK(cudaStreamSynchronize(0));
+                    NCCK(cudaStreamSynchronize(devs_[di].stream));
+                }
+                cudaSetDevice(devs_[0].runtime);
+                for (int j = 0; j < B; ++j) {
+                    SeqGpu & st = *chunk[j].st;
+                    for (auto & kv : st.kv) { kv.n = chunk[j].pos0 + 1; }
+                    st.len = chunk[j].pos0 + 1;
+                    chunk[j].logits_out->resize((size_t) nv);
+                    NCCK(cudaMemcpy(chunk[j].logits_out->data(),
+                                    devs_[0].ws.logits + (size_t) j * (size_t) nv,
+                                    (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost));
+                }
+                counters_.inputs += (uint64_t) B;
+                off += (size_t) B;
+                continue;
+            }
             if (n_exp_ > 0 && k_ > 0 && info_.experts_total > 0) {
                 const uint64_t n_moe = info_.experts_total / (uint64_t) n_exp_;
                 host_vram_hits_    += (uint64_t) B * (uint64_t) k_ * n_moe;
@@ -39205,6 +39264,428 @@ class cuda_backend final : public backend {
             NCCK(cudaGetLastError());
         }
         return sync_off;
+    }
+
+    // GDP mixer for a batched PP decode step: identical structure to run_gdp_tp_slots_dev but with the full
+    // (unsharded) shapes and the !tp_ state indexing (seq.gdp[l.gdp_index]). Projections/gated-norm/wo run
+    // batched at T = B (weights read once); conv + recurrent step run per slot through the slot table.
+    void run_gdp_pp_slots_dev(LayerGpu & l, const BatchSlot * slots, int B, Workspace & w, cudaStream_t st) {
+        const int ch = (int) m_.hp.gdp_channels();
+        bool fused_gdp = false;
+        if (B <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+            l.wgate.type == T_BF16 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 6;
+            const DevMat * ms[6] = {&l.wq, &l.wk, &l.wv, &l.wgate, &l.ssm_alpha, &l.ssm_beta};
+            float *        ys[6] = {w.qkv, w.qkv + GdpD_, w.qkv + GdpD_ + R_ * GdpD_, w.gate, w.decay, w.beta};
+            int            st6[6] = {ch, ch, ch, (int) GdpV_, (int) G_, (int) (G_ * R_)};
+            p.cum_out[0] = 0;
+            for (int i = 0; i < 6; ++i) {
+                p.W[i]        = reinterpret_cast<const uint16_t *>(ms[i]->d);
+                p.y[i]        = ys[i];
+                p.n_out[i]    = (int) ms[i]->n_out;
+                p.y_stride[i] = st6[i];
+                p.cum_out[i + 1] = p.cum_out[i] + p.n_out[i];
+            }
+            fused_gdp = try_launch_bf16_fused(w, p, w.x, (int) E_, (int) E_, B, st);
+        }
+        if (!fused_gdp) {
+            const DevMat * gmats[6] = {&l.wq, &l.wk, &l.wv, &l.wgate, &l.ssm_alpha, &l.ssm_beta};
+            float *        gys[6]   = {w.qkv, w.qkv + GdpD_, w.qkv + GdpD_ + R_ * GdpD_, w.gate, w.decay, w.beta};
+            const int      glds[6]  = {ch, ch, ch, (int) GdpV_, (int) G_, (int) (G_ * R_)};
+            if (!launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, gmats, gys, glds, 6, st)) {
+                if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, gmats, gys, glds, 4, st)) {
+                    bool tail_ok = false;
+                    if (B <= 8 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
+                        Bf16Proj6 pt{};
+                        pt.n_mats = 2;
+                        pt.W[0] = reinterpret_cast<const uint16_t *>(l.ssm_alpha.d);
+                        pt.W[1] = reinterpret_cast<const uint16_t *>(l.ssm_beta.d);
+                        pt.y[0] = w.decay; pt.y[1] = w.beta;
+                        pt.n_out[0] = (int) l.ssm_alpha.n_out; pt.n_out[1] = (int) l.ssm_beta.n_out;
+                        pt.y_stride[0] = (int) G_; pt.y_stride[1] = (int) (G_ * R_);
+                        pt.cum_out[0] = 0; pt.cum_out[1] = pt.n_out[0]; pt.cum_out[2] = pt.n_out[0] + pt.n_out[1];
+                        tail_ok = try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, B, st);
+                    }
+                    if (!tail_ok) {
+                        launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, B, false, st);
+                        launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), B, false, st);
+                    }
+                } else {
+                    launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch, B, false, st);
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + GdpD_, ch, B, false, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + GdpD_ + R_ * GdpD_, ch, B, false, st);
+                    launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, B, false, st);
+                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, B, false, st);
+                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), B, false, st);
+                }
+            }
+        }
+        const int di = l.di;
+        if (K_ == 128 && Vh_ <= 64) {
+            BatchGdpTab tab{};
+            for (int j = 0; j < B; ++j) {
+                const auto & gs = slots[j].st->gdp[(size_t) l.gdp_index];
+                tab.conv_hist[j] = gs.conv_hist;
+                tab.s[j]         = gs.s;
+            }
+            BatchGdpTab * tab_d = batch_gdp_tabs_[(size_t) di];
+            NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
+            gdp_conv_slots_kernel<<<dim3((unsigned) grid_for(ch, 256), (unsigned) B, 1u), 256, 0, st>>>(
+                w.qkv, l.ssm_conv_w, tab_d, w.conv, ch, B);
+            NCCK(cudaGetLastError());
+            const int n_tile = (Vh_ == 64) ? 4 : 1;
+            gdp_step_reg_slots_kernel<<<dim3((unsigned) G_, (unsigned) (B * n_tile), 1u), 256, 0, st>>>(
+                w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, tab_d, w.o_all, (int) G_, (int) Vh_, B, ch, n_tile);
+            NCCK(cudaGetLastError());
+        } else {
+            const size_t smem = (size_t) (Vh_ * K_ + K_ + K_ + 32) * sizeof(float);
+            for (int j = 0; j < B; ++j) {
+                const auto & gs = slots[j].st->gdp[(size_t) l.gdp_index];
+                gdp_conv_kernel<<<grid_for(ch, 256), 256, 0, st>>>(
+                    w.qkv + (size_t) j * (size_t) ch, l.ssm_conv_w, gs.conv_hist,
+                    w.conv + (size_t) j * (size_t) ch, ch, nullptr);
+                NCCK(cudaGetLastError());
+                gdp_step_kernel<<<(int) G_, 256, smem, st>>>(
+                    w.conv + (size_t) j * (size_t) ch, w.decay + (size_t) j * (size_t) G_,
+                    w.beta + (size_t) j * (size_t) (G_ * R_), l.ssm_a, l.ssm_dt, gs.s,
+                    w.o_all + (size_t) j * (size_t) GdpV_, (int) G_, (int) K_, (int) Vh_, nullptr);
+                NCCK(cudaGetLastError());
+            }
+        }
+        if (Vh_ == 64) {
+            gated_rmsnorm_fast64_kernel<<<grid_for(B * (int) G_, 8), 256, 0, st>>>(
+                w.o_all, w.gate, l.ssm_norm, w.onorm, rms_eps_, (int) G_, B);
+        } else {
+            gated_rmsnorm_kernel<<<dim3((unsigned) G_, (unsigned) B, 1u), (int) Vh_, 0, st>>>(
+                w.o_all, w.gate, l.ssm_norm, w.onorm, (int) Vh_, rms_eps_, (int) G_);
+        }
+        NCCK(cudaGetLastError());
+        launch_gemm(w, l.wo, w.onorm, (int) GdpV_, w.mixer, (int) E_, B,
+                    has_prepped_bf16(w, w.onorm, B, (int) GdpV_), st);
+    }
+
+    // Sparse (MQA) mixer for a batched PP decode step: identical structure to run_sparse_tp_slots_dev but
+    // with the full (unsharded) shapes and the !tp_ KV indexing (seq.kv[l.sparse_index]). Projections and
+    // indexer norms run batched at T = B (weights read once); KV store (incl. seal4 append), indexer
+    // scores/top-k and MQA run per slot through BatchKvTab (own cache/pos/mode per row).
+    void run_sparse_pp_slots_dev(LayerGpu & l, const BatchSlot * slots, int B, Workspace & w, cudaStream_t st) {
+        const int qdim = (int) (H_ * D_);
+        const int adim = (int) (H_ * Vd_);
+        const int iqdim = (int) (Ih_ * Id_);
+        const DevMat * smats[5] = {&l.wq, &l.wk, &l.wv, &l.idx_k, &l.idx_proj};
+        float *        sys[5]   = {w.qkv, w.k, w.v, w.idx_k_raw, w.idx_w};
+        const int      slds[5]  = {qdim, (int) D_, (int) Vd_, (int) Id_, (int) Ih_};
+        bool fused_sp = false;
+        if (B <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+            l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 5;
+            p.cum_out[0] = 0;
+            for (int i = 0; i < 5; ++i) {
+                p.W[i]           = reinterpret_cast<const uint16_t *>(smats[i]->d);
+                p.y[i]           = sys[i];
+                p.n_out[i]       = (int) smats[i]->n_out;
+                p.y_stride[i]    = slds[i];
+                p.cum_out[i + 1] = p.cum_out[i] + p.n_out[i];
+            }
+            fused_sp = try_launch_bf16_fused(w, p, w.x, (int) E_, (int) E_, B, st);
+        }
+        if (!fused_sp) {
+            if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, smats, sys, slds, 5, st)) {
+                fused_sp = true;
+            } else if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, smats, sys, slds, 3, st)) {
+                launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, false, st);
+                launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, false, st);
+                fused_sp = true;
+            } else if (B <= 8 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+                       l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
+                launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, B, false, st);
+                Bf16Proj6 pt{};
+                pt.n_mats = 4;
+                pt.cum_out[0] = 0;
+                for (int i = 0; i < 4; ++i) {
+                    pt.W[i]        = reinterpret_cast<const uint16_t *>(smats[i + 1]->d);
+                    pt.y[i]        = sys[i + 1];
+                    pt.n_out[i]    = (int) smats[i + 1]->n_out;
+                    pt.y_stride[i] = slds[i + 1];
+                    pt.cum_out[i + 1] = pt.cum_out[i] + pt.n_out[i];
+                }
+                if (!try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, B, st)) {
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, B, false, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, B, false, st);
+                    launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, false, st);
+                    launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, false, st);
+                }
+                fused_sp = true;
+            }
+        }
+        if (!fused_sp) {
+            launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, B, false, st);
+            launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, B, true, st);
+            launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, B, true, st);
+            launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, true, st);
+            launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, true, st);
+        }
+        launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, (int) E_, B, st);
+        launch_gemm(w, l.idx_q_b, w.qin, (int) E_, w.idx_q, iqdim, B, false, st);
+        launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, B, st);
+        scale_kernel<<<grid_for(B * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, B * (int) Ih_);
+        NCCK(cudaGetLastError());
+
+        const int di = l.di;
+        BatchKvTab tab{};
+        int64_t max_vis = 0;
+        for (int j = 0; j < B; ++j) {
+            const auto & kv = slots[j].st->kv[(size_t) l.sparse_index];
+            tab.k[j]     = kv.k;
+            tab.v[j]     = kv.v;
+            tab.idx_k[j] = kv.idx_k;
+            tab.hd_k[j]  = kv_stream_on_ ? kv.hd_k : nullptr;
+            tab.hd_v[j]  = kv_stream_on_ ? kv.hd_v : nullptr;
+            tab.pos[j]   = slots[j].pos0;
+            tab.mode[j]  = slots[j].st->kv_mode;
+            max_vis = std::max(max_vis, slots[j].pos0 + 1);
+        }
+        BatchKvTab * tab_d = batch_kv_tabs_[(size_t) di];
+        NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
+        const int idx_mode = idx_kv_mode();
+        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
+        const bool seal4_slots = (slots[0].st->kv_mode == 3);
+        Seal4SlotTab stab{};
+        if (seal4_slots) {
+            stab.n_slots = B;
+            for (int j = 0; j < B; ++j) {
+                const auto & kv = slots[j].st->kv[(size_t) l.sparse_index];
+                stab.k_seal[j]       = kv.k;
+                stab.v_seal[j]       = kv.v;
+                stab.host_k_seal[j]  = kv.seal4.host_k_seal;
+                stab.host_v_seal[j]  = kv.seal4.host_v_seal;
+                stab.k_sink[j]       = kv.seal4.k_sink;
+                stab.v_sink[j]       = kv.seal4.v_sink;
+                stab.k_ring[j]       = kv.seal4.k_ring;
+                stab.v_ring[j]       = kv.seal4.v_ring;
+                stab.sealed_until[j] = kv.seal4.sealed_until;
+                stab.ring_blocks[j]  = kv.seal4.ring_blocks;
+                stab.pos[j]          = slots[j].pos0;
+            }
+            seal4_append_slots(stab, w.k, w.v, 1, (int) D_, st);
+        } else {
+            kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) B, 1u), 32, 0, st>>>(
+                tab_d, 0, w.k, (int) D_, idx_mode, kv_res);
+            kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) B, 1u), 32, 0, st>>>(
+                tab_d, 1, w.v, (int) Vd_, idx_mode, kv_res);
+        }
+        kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) B, 1u), 32, 0, st>>>(
+            tab_d, 2, w.idx_k_norm, (int) Id_, idx_mode, kv_res);
+        NCCK(cudaGetLastError());
+
+        const int H_loc = (int) H_;
+        if (D_ == 256 && Vd_ == 256) {
+            const int idx_blocks = std::max(1, std::min(std::max(1, w.sm_count * 4), grid_for((int) max_vis, 8)));
+            indexer_scores_slots_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1u), 256, 0, st>>>(
+                w.idx_q, w.idx_w, tab_d, w.scores_idx, w.idx_score_stride, (int) Ih_, (int) Id_, idx_mode);
+            NCCK(cudaGetLastError());
+            indexer_topk_slots_kernel<<<B, 256, 0, st>>>(
+                w.scores_idx, w.idx_score_stride, tab_d, (int) topk_, w.sel);
+            NCCK(cudaGetLastError());
+            if (seal4_slots) {
+                int n_splits = (B >= 16) ? 1 : 8;
+                while (n_splits > 1 &&
+                       (size_t) B * (size_t) n_splits * 258u > (size_t) w.mqa_batch_cap * 16u * 256u) {
+                    n_splits >>= 1;
+                }
+                float * scr = (n_splits > 1) ? w.mqa_part_o : nullptr;
+                seal4_attn_256_slots(stab, w.qkv, w.sel, H_loc, 1, (int) topk_, attn_scale_, n_splits, scr,
+                                     w.attn_out, st);
+            } else {
+                const int h_tiles = (H_loc + 3) / 4;
+                mqa_splitk_256_slots_kernel<false><<<dim3((unsigned) kMqaSplits, (unsigned) B, (unsigned) h_tiles), 128, 0, st>>>(
+                    w.qkv, tab_d, w.sel, w.mqa_part_o, w.mqa_part_ml, H_loc, (int) topk_, attn_scale_, kv_res);
+                NCCK(cudaGetLastError());
+                mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) B, 1u), 256, 0, st>>>(
+                    w.mqa_part_o, w.mqa_part_ml, w.attn_out, H_loc);
+            }
+            NCCK(cudaGetLastError());
+        } else {
+            for (int j = 0; j < B; ++j) {
+                Workspace    w2 = w;
+                w2.qkv       = w.qkv + (size_t) j * (size_t) qdim;
+                w2.idx_q     = w.idx_q + (size_t) j * (size_t) iqdim;
+                w2.idx_w     = w.idx_w + (size_t) j * (size_t) Ih_;
+                w2.scores_idx = w.scores_idx + (size_t) j * (size_t) w.idx_score_stride;
+                w2.sel       = w.sel + (size_t) j * (size_t) topk_;
+                w2.attn_out  = w.attn_out + (size_t) j * (size_t) adim;
+                auto & kv = slots[j].st->kv[(size_t) l.sparse_index];
+                run_sparse_attn_core(kv, w2, H_loc, slots[j].pos0, 1,
+                                     slots[j].pos0 + 1 > (int64_t) topk_, false, st, slots[j].st->kv_mode);
+            }
+        }
+        launch_gemm(w, l.wo, w.attn_out, adim, w.mixer, (int) E_, B, false, st);
+    }
+
+    // One batched !tp_ (pipeline-parallel or single-GPU) decode step for B slots: mirrors the eager
+    // run_tokens_batch layer walk with T = B on the legacy default stream, except both mixers are
+    // slot-aware. Streams move between pipeline stages exactly as in run_tokens_batch: P2P peer copy +
+    // ev_pack wait when pipe_p2p_ is enabled, else a synchronous host bounce through h_streams_. The
+    // output norm + LM head are the !tp_ head on device 0 (hc_head_read_/output_norm_/output_), batched
+    // over all B rows into devs_[0].ws.logits. No CUDA graphs, no MTP, no ablation (guarded in step_batch).
+    void run_step_batch_pp_impl(const BatchSlot * slots, int B) {
+        const size_t stream_bytes = (size_t) B * S_ * E_ * sizeof(float);
+        std::vector<int32_t> toks((size_t) B);
+        for (int j = 0; j < B; ++j) { toks[(size_t) j] = slots[j].token; }
+        for (size_t di = 0; di < devs_.size(); ++di) { ensure_batch_tabs((int) di); }
+
+        auto pp_transfer = [&](int src_di, int dst_di) {
+            if (src_di == dst_di) { return; }
+            DevCtx & src_d = devs_[(size_t) src_di];
+            DevCtx & dst_d = devs_[(size_t) dst_di];
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (pipe_p2p_) {
+                cudaSetDevice(src_d.runtime);
+                NCCK(cudaMemcpyPeerAsync(dst_d.ws.streams, dst_d.runtime, src_d.ws.streams, src_d.runtime,
+                                         stream_bytes, 0));
+                NCCK(cudaEventRecord(src_d.ev_pack, 0));
+                cudaSetDevice(dst_d.runtime);
+                NCCK(cudaStreamWaitEvent(0, src_d.ev_pack, 0));
+                return;
+            }
+#endif
+            cudaSetDevice(src_d.runtime);
+            NCCK(cudaMemcpyAsync(h_streams_, src_d.ws.streams, stream_bytes, cudaMemcpyDeviceToHost, 0));
+            NCCK(cudaStreamSynchronize(0));
+            cudaSetDevice(dst_d.runtime);
+            NCCK(cudaMemcpyAsync(dst_d.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, 0));
+        };
+
+        // 1. Embed all B tokens once on device 0 (layers_[0].di == 0 is guarded in step_batch).
+        {
+            DevCtx & d = devs_[0];
+            cudaSetDevice(d.runtime);
+            if (token_embd_on_host_) {
+                if (d.ws.embd_h2d_busy && d.ws.ev_embd_h2d) {
+                    NCCK(cudaEventSynchronize(d.ws.ev_embd_h2d));
+                    d.ws.embd_h2d_busy = false;
+                }
+                const size_t rb = (size_t) token_embd_.rb;
+                for (int t = 0; t < B; ++t) {
+                    std::memcpy(d.ws.embd_row_h + (size_t) t * rb,
+                                m_.token_embd->data + (size_t) toks[(size_t) t] * rb, rb);
+                }
+                NCCK(cudaMemcpyAsync(d.ws.embd_row_d, d.ws.embd_row_h, (size_t) B * rb,
+                                     cudaMemcpyHostToDevice, 0));
+                if (d.ws.ev_embd_h2d) {
+                    NCCK(cudaEventRecord(d.ws.ev_embd_h2d, 0));
+                    d.ws.embd_h2d_busy = true;
+                }
+                if (token_embd_.type == T_Q8_0) {
+                    embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) B, 1u), 256, 0, 0>>>(
+                        d.ws.embd_row_d, token_embd_.rb, d.ws.d_iota, d.ws.streams, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_tokens_q6_k(d.ws.embd_row_d, token_embd_.rb, d.ws.d_iota,
+                                                    d.ws.streams, (int) E_, (int) S_, B, 0);
+                } else if (token_embd_.type == T_BF16) {
+                    embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) B, 1u), 256, 0, 0>>>(
+                        reinterpret_cast<const uint16_t *>(d.ws.embd_row_d), token_embd_.rb, d.ws.d_iota,
+                        d.ws.streams, (int) E_, (int) S_);
+                } else {
+                    embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) B, 1u), 256, 0, 0>>>(
+                        reinterpret_cast<const float *>(d.ws.embd_row_d), token_embd_.rb, d.ws.d_iota,
+                        d.ws.streams, (int) E_, (int) S_);
+                }
+            } else {
+                NCCK(cudaMemcpyAsync(d.ws.d_tokens, toks.data(), (size_t) B * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, 0));
+                if (token_embd_.type == T_Q8_0) {
+                    embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) B, 1u), 256, 0, 0>>>(
+                        token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d.ws.d_tokens,
+                                                    d.ws.streams, (int) E_, (int) S_, B, 0);
+                } else if (token_embd_.type == T_BF16) {
+                    embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) B, 1u), 256, 0, 0>>>(
+                        reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                        d.ws.streams, (int) E_, (int) S_);
+                } else {
+                    embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) B, 1u), 256, 0, 0>>>(
+                        reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                        d.ws.streams, (int) E_, (int) S_);
+                }
+            }
+            NCCK(cudaGetLastError());
+        }
+
+        // 2. Layer walk on each layer's owning device, mirroring run_layer's wide_read -> mixer ->
+        // wide_write/ffn_read -> FFN structure at T = B (no early CPU/helper dispatch: run_moe runs the
+        // same router/expert logic synchronously, including the small-T CPU-MoE overlap path internally).
+        int cur_di = 0;
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            LayerGpu & l = layers_[il];
+            if (l.di != cur_di) {
+                pp_transfer(cur_di, l.di);
+                cur_di = l.di;
+            }
+            DevCtx & d = devs_[(size_t) l.di];
+            Workspace & w = d.ws;
+            cudaSetDevice(d.runtime);
+            const bool is_moe = (l.ffn == ffn_kind::moe);
+            if (is_moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                wide_read_rmsnorm2_kernel<<<B, 256, (size_t) (2 * E_) * sizeof(float), 0>>>(
+                    w.streams, l.hc_attn_read, l.attn_norm, w.x,
+                    l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, (int) E_, (int) S_, rms_eps_,
+                    nullptr, nullptr);
+            } else {
+                launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, B, 0);
+                if (is_moe) {
+                    launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, B, 0);
+                }
+            }
+            NCCK(cudaGetLastError());
+            if (l.mixer == mixer_kind::gdp) {
+                run_gdp_pp_slots_dev(l, slots, B, w, 0);
+            } else {
+                run_sparse_pp_slots_dev(l, slots, B, w, 0);
+            }
+            NCCK(cudaGetLastError());
+            if (l.ffn != ffn_kind::none) {
+                const bool fuse_ww = ((E_ & 3) == 0);
+                if (fuse_ww && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                    wide_write_read_rmsnorm_kernel<<<B, 256, (size_t) E_ * sizeof(float), 0>>>(
+                        w.streams, w.mixer, l.hc_attn_ret, l.hc_attn_write,
+                        l.hc_ffn_read, l.ffn_norm, w.ffn_in, (int) E_, (int) S_, rms_eps_, nullptr);
+                } else {
+                    launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, B, 0);
+                    launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, B, 0);
+                }
+                NCCK(cudaGetLastError());
+                if (l.ffn == ffn_kind::dense) {
+                    launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, (int) l.ffn_width, B, 0);
+                    launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, B, 0);
+                } else {
+                    run_moe(l, w, B, 0, !fuse_ww, /*prefill_early=*/false);
+                    if (fuse_ww) {
+                        const int e4 = (int) (E_ >> 2);
+                        wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) B, 1), 256, 0, 0>>>(
+                            w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
+                    } else {
+                        launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, B, 0);
+                    }
+                }
+            } else {
+                launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, B, 0);
+            }
+            NCCK(cudaGetLastError());
+        }
+
+        // 3. Head on device 0: output norm + LM head batched over all B rows.
+        if (cur_di != 0) { pp_transfer(cur_di, 0); }
+        {
+            DevCtx & d = devs_[0];
+            cudaSetDevice(d.runtime);
+            launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, B, 0);
+            launch_gemm(d.ws, output_, d.ws.hidden, (int) E_, d.ws.logits, (int) m_.hp.n_vocab, B, false, 0);
+            NCCK(cudaGetLastError());
+        }
     }
 
     uint32_t run_mtp_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
