@@ -103,6 +103,13 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_part_net_test.cpp src/ds4/ds4_part_net.cpp -o "$RUNNER_TEMP/ds4_part_net_test"
           "$RUNNER_TEMP/ds4_part_net_test"
+      - name: DeepSeek Engram RAM pin read-ahead (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread tests/ds4_engram_pin_test.cpp -o "$RUNNER_TEMP/ds4_engram_pin_test"
+          timeout 60 "$RUNNER_TEMP/ds4_engram_pin_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread tests/ds4_engram_ram.cpp -o "$RUNNER_TEMP/ds4_engram_ram"
+          "$RUNNER_TEMP/ds4_engram_ram"
+          MAYA_DS4_ENGRAM_PIN_THREADS=2 timeout 60 "$RUNNER_TEMP/ds4_engram_ram"
       - name: DeepSeek CPU row preparation (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_cpu_prepare_rows_test.cpp -o "$RUNNER_TEMP/ds4_cpu_prepare_rows_test"

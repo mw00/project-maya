@@ -931,6 +931,11 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ds4_node_room_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(ds4_node_room_test PRIVATE maya_warnings Threads::Threads)
   add_test(NAME ds4_node_room_test COMMAND ds4_node_room_test)
+  # Engram RAM read-ahead and ordered locking using virtual ranges (no GPU or locked memory).
+  add_executable(ds4_engram_pin_test tests/ds4_engram_pin_test.cpp)
+  target_link_libraries(ds4_engram_pin_test PRIVATE maya_warnings Threads::Threads)
+  add_test(NAME ds4_engram_pin_test COMMAND ds4_engram_pin_test)
+  set_tests_properties(ds4_engram_pin_test PROPERTIES TIMEOUT 60)
 endif()
 # maya-ds4's Engram reader: a batch read ahead (a prompt's next part's rows) waits behind the others, every read the
 # file's bytes (src/ds4/ds4_engram_io.hpp; a file in the temp folder, host code only)
