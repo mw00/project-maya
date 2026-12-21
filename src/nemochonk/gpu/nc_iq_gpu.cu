@@ -1228,9 +1228,11 @@ __global__ __launch_bounds__(256, 4) void moe_down_slot_iq_grouped_dp4a_small_ke
 // Repack layout per expert: [b][rowtile][128 rows][SBPAD bytes] (SBPAD 112 Q3_K / 144 Q4_K, zero
 // padded, 16 B aligned), so cooperative 16 B loads are 100% coalesced and alignment is structural.
 // The repack is cached per tensor identity; only routed experts occupy compact slots (bounded by
-// MAYA_NC_MOE_MARLIN_BUDGET_MB, LRU-evicted, allocation failure falls back to the legacy kernels).
-// Table-mode entries revalidate their source pointers against the live table on every call and
-// repack any expert whose source pointer changed (mutable wave/stage tables stay correct).
+// MAYA_NC_MOE_MARLIN_BUDGET_MB, default 512 MiB, idle entries evicted, allocation/budget failure
+// falls back to the legacy kernels before anything is enqueued). Table-mode entries revalidate
+// their source pointers against the live table on-device every call and repack any expert whose
+// source pointer changed (mutable wave/stage tables stay correct). Experts without a slot take
+// the in-kernel legacy-layout fallback, so cache pressure never changes results.
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 
 template <uint32_t TYPE>
@@ -1254,11 +1256,13 @@ template <uint32_t TYPE>
 __global__ __launch_bounds__(256) void moe_iq_marlin_repack_kernel(
         const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
         uint64_t expert_stride, uint8_t * __restrict__ dst, const int32_t * __restrict__ eids,
-        const int32_t * __restrict__ slots, uint64_t rep_stride, int nb, int rtiles) {
+        const int32_t * __restrict__ slots, const int32_t * __restrict__ dirty_n,
+        uint64_t rep_stride, int nb, int rtiles) {
     constexpr int B = IqTraits<TYPE>::B;
     constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
     const int per = rtiles * nb;
     const int di = (int) blockIdx.x / per;
+    if (di >= *dirty_n) { return; }  // grid is sized by the host max_u bound; dirty_n is device-true
     const int rem = (int) blockIdx.x % per;
     const int b = rem / rtiles;
     const int rt = rem % rtiles;
@@ -1278,6 +1282,15 @@ __global__ __launch_bounds__(256) void moe_iq_marlin_repack_kernel(
         const uint32_t v = (uint32_t) sbase[(size_t) row * rb + (size_t) col];
         uint8_t * d = dbase + (size_t) row * (size_t) SBPAD + (size_t) col;
         d[0] = (uint8_t) v;
+    }
+    if constexpr (SBPAD > B) {  // zero the padding columns (pool slots are reused unzeroed)
+        const int pad = SBPAD - B;
+        const int ptotal = 128 * pad;
+        for (int off = (int) threadIdx.x; off < ptotal; off += (int) blockDim.x) {
+            const int row = off / pad;
+            const int col = B + (off % pad);
+            dbase[(size_t) row * (size_t) SBPAD + (size_t) col] = 0;
+        }
     }
 }
 
@@ -1308,13 +1321,18 @@ __device__ __forceinline__ const uint8_t * marlin_tile_ptr(const uint8_t * ep, i
 
 // MARLIN-GEMV-DP4A grouped kernel. table2[eid] points at the expert's repacked matrix.
 // Persistent grid (2 CTAs/SM): tile index walks (uniq expert, 128-row tile) pairs read on-device.
+// Experts without a repacked slot (table2 null / eid out of range) fall back in-kernel to the
+// legacy row-major layout (W/table + expert_stride), thread-per-row — bit-identical math via
+// iq_decode8/iq_dot8_dp4a, so any pool/budget state stays correct.
 template <uint32_t TYPE, bool IS_UP>
 __global__ __launch_bounds__(256, 2) void moe_iq_marlin_gemv_dp4a_kernel(
         const uint8_t * const * __restrict__ table2, int n_in, int n_out, int k,
         const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
         const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
         const float * __restrict__ wts, const int8_t * __restrict__ xq, const float * __restrict__ xd,
-        float * __restrict__ y, bool wave_local) {
+        float * __restrict__ y, bool wave_local,
+        const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
+        uint64_t expert_stride, int cap_exp, int u_cap) {
     constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
     constexpr int NW4 = SBPAD / 16;                    // uint4 chunks per padded super-block (7 / 9)
     constexpr int CHUNKS = 128 * SBPAD / 16;           // uint4 chunks per weight tile (896 / 1152)
@@ -1333,16 +1351,21 @@ __global__ __launch_bounds__(256, 2) void moe_iq_marlin_gemv_dp4a_kernel(
         const int u = t / rtiles;
         const int rt = t % rtiles;
         const int32_t eid = uniq_eids[u];
-        const uint8_t * ep = table2[eid];
-        if (!ep) { continue; }
+        if (eid < 0) { continue; }
+        const uint8_t * ep = (u < u_cap && eid < cap_exp) ? table2[eid] : nullptr;
+        const uint8_t * legacy_base =
+            ep ? nullptr : (table ? table[eid] : (W + (uint64_t) (uint32_t) eid * expert_stride));
+        if (!ep && !legacy_base) { continue; }
         const int p0 = exp_off[u];
         const int p1 = exp_off[u + 1];
         if (p1 <= p0) { continue; }
         const size_t tile_bytes = (size_t) (128 * SBPAD);
         uint4 next_regs[LOAD_ITERS];
         __syncthreads();
-        marlin_load_regs<CHUNKS, LOAD_ITERS>(marlin_tile_ptr(ep, 0, rt, rtiles, tile_bytes), tid, next_regs);
-        marlin_store_regs<CHUNKS, LOAD_ITERS>(&sm.sW[0][0][0], tid, next_regs);
+        if (ep) {
+            marlin_load_regs<CHUNKS, LOAD_ITERS>(marlin_tile_ptr(ep, 0, rt, rtiles, tile_bytes), tid, next_regs);
+            marlin_store_regs<CHUNKS, LOAD_ITERS>(&sm.sW[0][0][0], tid, next_regs);
+        }
         __syncthreads();
 
         for (int pp = p0; pp < p1; pp += 2) {
@@ -1395,6 +1418,7 @@ __global__ __launch_bounds__(256, 2) void moe_iq_marlin_gemv_dp4a_kernel(
             const int row = (rt << 7) + tid;
             const bool active = have0 && (row < n_out);
 
+            if (ep) {
             for (int b = 0; b < nb; ++b) {
                 const int buf = b & 1;
                 if (b + 1 < nb) {
@@ -1425,13 +1449,17 @@ __global__ __launch_bounds__(256, 2) void moe_iq_marlin_gemv_dp4a_kernel(
                             const float db = d_raw * (float) sc;
                             const float minv = dmin_raw * (float) mn;
                             int32_t dp0 = 0, dp1 = 0;
+                            // Word-wise form of iq_q4k_unpack8 (blk+16+32*hf+8*l, sh=(ib&1)*4):
+                            // lane-group l reads qs words [4+8*hf+2*l] (elems 8l..8l+3) and
+                            // [5+8*hf+2*l] (elems 8l+4..8l+7) of the 32 B half hf=ib>>1;
+                            // nibble plane sh selects subblock ib within the half.
                             #pragma unroll
                             for (int jw = 0; jw < 4; ++jw) {
-                                const uint32_t qw = wv[4 + 4 * ib + jw];
-                                const uint32_t lo = qw & 0x0F0F0F0Fu;
-                                const uint32_t hi = (qw >> 4) & 0x0F0F0F0Fu;
-                                const uint32_t we = (lo & 0x00FF00FFu) | ((hi & 0x00FF00FFu) << 8);
-                                const uint32_t wo = ((lo >> 8) & 0x00FF00FFu) | (((hi >> 8) & 0x00FF00FFu) << 8);
+                                const int      hf = ib >> 1;
+                                const uint32_t qa = wv[4 + 8 * hf + 2 * jw];
+                                const uint32_t qb = wv[5 + 8 * hf + 2 * jw];
+                                const uint32_t we = (ib & 1) ? ((qa >> 4) & 0x0F0F0F0Fu) : (qa & 0x0F0F0F0Fu);
+                                const uint32_t wo = (ib & 1) ? ((qb >> 4) & 0x0F0F0F0Fu) : (qb & 0x0F0F0F0Fu);
                                 const int xw = b * 64 + ib * 8 + 2 * jw;
                                 dp0 = __dp4a((int32_t) we, sm.sX[0][xw], dp0);
                                 dp0 = __dp4a((int32_t) wo, sm.sX[0][xw + 1], dp0);
@@ -1494,6 +1522,34 @@ __global__ __launch_bounds__(256, 2) void moe_iq_marlin_gemv_dp4a_kernel(
                     __syncthreads();
                 }
             }
+            } else if (active) {
+                // Legacy-layout fallback (no repacked slot): thread-per-row iq_decode8 + dp4a
+                // against the staged activations. Same blocks/scales/order as the legacy kernels.
+                const size_t rb = (size_t) nb * (size_t) IqTraits<TYPE>::B;
+                const uint8_t * rbase = legacy_base + (size_t) row * rb;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t * blk = rbase + (size_t) b * (size_t) IqTraits<TYPE>::B;
+                    #pragma unroll
+                    for (int ib = 0; ib < 8; ++ib) {
+                        const int bi = b * 8 + ib;
+                        #pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            int32_t wlo = 0, whi = 0;
+                            float db = 0.0f, min_v = 0.0f;
+                            iq_decode8<TYPE, false, false>(blk, nullptr, ib, l, wlo, whi, db, min_v);
+                            const int xw = b * 64 + ib * 8 + 2 * l;
+                            acc0 += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v,
+                                                                          sm.sX[0][xw], sm.sX[0][xw + 1],
+                                                                          sm.sXd[0][bi]);
+                            if (m == 2) {
+                                acc1 += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v,
+                                                                              sm.sX[1][xw], sm.sX[1][xw + 1],
+                                                                              sm.sXd[1][bi]);
+                            }
+                        }
+                    }
+                }
+            }
 
             if (active) {
                 #pragma unroll
@@ -1511,7 +1567,7 @@ __global__ __launch_bounds__(256, 2) void moe_iq_marlin_gemv_dp4a_kernel(
                     }
                 }
             }
-            if (pp + 2 < p1) {
+            if (ep && pp + 2 < p1) {
                 __syncthreads();
                 marlin_load_regs<CHUNKS, LOAD_ITERS>(marlin_tile_ptr(ep, 0, rt, rtiles, tile_bytes), tid, next_regs);
                 marlin_store_regs<CHUNKS, LOAD_ITERS>(&sm.sW[0][0][0], tid, next_regs);
@@ -1522,6 +1578,14 @@ __global__ __launch_bounds__(256, 2) void moe_iq_marlin_gemv_dp4a_kernel(
 }
 
 // ---- Host-side repack cache (one entry per tensor identity per device) -------------------------
+// Device-driven steady state: marlin_prepare_kernel (1 thread, on the caller's stream) stamps the
+// routed experts from uniq_eids/*d_n_uniq on-device, assigns ring slots for the dirty ones
+// (preferring owners not routed this call), and fills the dirty list; the repack kernel then
+// repacks exactly the dirty experts and the persistent kernel reads table2[eid]. No host snapshot,
+// no stream sync and no blocking copy on the per-call path — the only host->device metadata is the
+// async 16 B counter mirror used (non-blocking, via cudaEventQuery) to grow pools between calls.
+// Experts without a slot fall back in-kernel to the legacy layout, so pool/budget pressure never
+// changes results. Table mode revalidates src pointers on-device every call (srcs_d vs live table).
 struct MarlinEntry {
     int dev = 0;
     uint32_t type = 0;
@@ -1530,19 +1594,25 @@ struct MarlinEntry {
     uint64_t expert_stride = 0;
     int n_in = 0;
     int n_out = 0;
-    int cap_exp = 0;                 // slots/table2 arrays indexed by eid < cap_exp
-    int cap_slots = 0;               // allocated repacked slots
-    int n_slots = 0;                 // assigned slots
-    uint64_t rep_stride = 0;         // bytes per repacked expert
-    uint8_t * repacked = nullptr;
-    const uint8_t ** table2_d = nullptr;
-    int32_t * slots_d = nullptr;
-    int32_t * dirty_d = nullptr;
-    int dirty_cap = 0;
-    std::vector<int32_t> slot_of;    // [cap_exp], -1 = not repacked
-    std::vector<const uint8_t *> src_of;     // [cap_exp], table-mode source pointer at repack time
-    std::vector<const uint8_t *> table2_host;  // [cap_exp]
+    uint64_t rep_stride = 0;
     bool failed = false;             // allocation refused: stay on the legacy path for this tensor
+    bool arrays_ready = false;
+    bool need_array_reset = true;    // slots/srcs/table2/state/counters must be (re)zeroed on stream
+    int cap_exp = 16384;             // eid-indexed device arrays; larger eids use the in-kernel fallback
+    int32_t * slots_d = nullptr;     // [cap_exp] slot per eid, -1 = none
+    const uint8_t ** srcs_d = nullptr;   // [cap_exp] source pointer at repack time (table mode)
+    const uint8_t ** table2_d = nullptr; // [cap_exp] repacked base per eid (null = legacy fallback)
+    int32_t * state_d = nullptr;     // [cap_exp] gen<<2 | routed state, written by prepare
+    int32_t * owner_d = nullptr;     // [cap_slots] eid owning each pool slot
+    uint8_t * pool = nullptr;        // cap_slots * rep_stride repacked experts
+    int cap_slots = 0;
+    int32_t * dirty_d = nullptr;     // [dirty_cap] dirty eid list, filled by prepare
+    int dirty_cap = 0;
+    int32_t * counters_d = nullptr;  // [0]=slot cursor [1]=dirty_n [2]=prepare gen [3]=spare
+    int32_t * counters_h = nullptr;  // pinned mirror of counters_d (16 B)
+    cudaEvent_t ev = nullptr;        // recorded after the counter mirror copy
+    bool ev_valid = false;
+    int32_t last_cursor = 0;         // last cursor value read from the pinned mirror
     uint64_t last_use = 0;
 };
 
@@ -1551,7 +1621,7 @@ static uint64_t g_marlin_use_counter = 0;
 
 static uint64_t marlin_budget_bytes() {
     static const uint64_t bytes = [] {
-        uint64_t mb = 2048ull;
+        uint64_t mb = 512ull;  // capped default: 95%-VRAM PP=3 must not OOM on a 2048 MiB surprise
         const char * v = std::getenv("MAYA_NC_MOE_MARLIN_BUDGET_MB");
         if (v && *v) {
             const long parsed = std::atol(v);
@@ -1568,47 +1638,44 @@ static int marlin_pow2_at_least(int n, int minv) {
     return c;
 }
 
-static void marlin_free_entry(MarlinEntry & e) {
-    if (e.repacked) { (void) cudaFree(e.repacked); }
-    if (e.table2_d) { (void) cudaFree(e.table2_d); }
-    if (e.slots_d) { (void) cudaFree(e.slots_d); }
-    if (e.dirty_d) { (void) cudaFree(e.dirty_d); }
-    e.repacked = nullptr;
-    e.table2_d = nullptr;
-    e.slots_d = nullptr;
-    e.dirty_d = nullptr;
-    e.cap_slots = 0;
-    e.n_slots = 0;
-    e.dirty_cap = 0;
+static uint64_t marlin_pool_total_bytes() {
+    uint64_t t = 0;
+    for (const MarlinEntry & e : g_marlin_cache) {
+        if (e.pool) { t += (uint64_t) e.cap_slots * e.rep_stride; }
+    }
+    return t;
 }
 
-// Evict least-recently-used entries (other than keep_idx) until `need` more bytes fit the budget.
-static bool marlin_evict_to_fit(int keep_idx, uint64_t need) {
+// Free an entry's pool (slot data becomes unreachable; the entry re-inits on next use). Device
+// arrays survive unless the caller also resets them (done lazily via need_array_reset).
+static void marlin_evict_entry(MarlinEntry & e) {
+    if (e.pool) { (void) cudaFree(e.pool); }
+    if (e.owner_d) { (void) cudaFree(e.owner_d); }
+    e.pool = nullptr;
+    e.owner_d = nullptr;
+    e.cap_slots = 0;
+    e.last_cursor = 0;
+    e.ev_valid = false;
+    e.need_array_reset = true;
+}
+
+// Evict least-recently-used same-device entries idle for >64 marlin calls (about a PP round of
+// up/down calls) until `need` more pool bytes fit the budget. Recently-used entries are never
+// evicted, so a layer walk cannot thrash entries it is about to reuse this round.
+static bool marlin_evict_to_fit(int keep_idx, int dev, uint64_t need) {
     const uint64_t budget = marlin_budget_bytes();
-    auto total_bytes = [&]() {
-        uint64_t t = 0;
-        for (const MarlinEntry & e : g_marlin_cache) {
-            t += (uint64_t) e.cap_slots * e.rep_stride;
-        }
-        return t;
-    };
-    while (total_bytes() + need > budget) {
+    while (marlin_pool_total_bytes() + need > budget) {
         int victim = -1;
         uint64_t oldest = ~0ull;
         for (int i = 0; i < (int) g_marlin_cache.size(); ++i) {
-            if (i == keep_idx || g_marlin_cache[(size_t) i].failed) { continue; }
-            if (g_marlin_cache[(size_t) i].cap_slots == 0) { continue; }
-            if (g_marlin_cache[(size_t) i].last_use < oldest) {
-                oldest = g_marlin_cache[(size_t) i].last_use;
-                victim = i;
-            }
+            if (i == keep_idx) { continue; }
+            MarlinEntry & e = g_marlin_cache[(size_t) i];
+            if (e.dev != dev || e.failed || !e.pool) { continue; }
+            if (g_marlin_use_counter - e.last_use <= 64ull) { continue; }
+            if (e.last_use < oldest) { oldest = e.last_use; victim = i; }
         }
         if (victim < 0) { return false; }
-        marlin_free_entry(g_marlin_cache[(size_t) victim]);
-        g_marlin_cache[(size_t) victim].failed = true;
-        std::fill(g_marlin_cache[(size_t) victim].slot_of.begin(), g_marlin_cache[(size_t) victim].slot_of.end(), -1);
-        std::fill(g_marlin_cache[(size_t) victim].src_of.begin(), g_marlin_cache[(size_t) victim].src_of.end(), (const uint8_t *) nullptr);
-        std::fill(g_marlin_cache[(size_t) victim].table2_host.begin(), g_marlin_cache[(size_t) victim].table2_host.end(), (const uint8_t *) nullptr);
+        marlin_evict_entry(g_marlin_cache[(size_t) victim]);
     }
     return true;
 }
@@ -1626,6 +1693,86 @@ static int marlin_sm_count(int dev) {
     return cache[dev];
 }
 
+// Device-side prepare: one thread walks the routed experts, stamps routed state, collects the
+// dirty list and assigns ring slots (owners routed this call are evicted only as a last resort;
+// such an expert then takes the in-kernel legacy fallback for this call).
+__global__ void marlin_prepare_kernel(const int32_t * __restrict__ uniq_eids,
+                                      const int32_t * __restrict__ d_n_uniq, int max_u,
+                                      const uint8_t * __restrict__ W,
+                                      const uint8_t * const * __restrict__ table, uint64_t expert_stride,
+                                      int32_t * __restrict__ slots, const uint8_t ** __restrict__ srcs,
+                                      const uint8_t ** __restrict__ table2, int32_t * __restrict__ state,
+                                      int32_t * __restrict__ owner, int32_t * __restrict__ dirty,
+                                      int32_t * __restrict__ counters, int cap_exp, int cap_slots,
+                                      int dirty_cap, uint8_t * __restrict__ pool, uint64_t rep_stride) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+    counters[1] = 0;  // dirty_n
+    const int gen = counters[2] + 1;
+    counters[2] = gen;
+    const int nu = *d_n_uniq;
+    const int nproc = nu < max_u ? nu : max_u;
+    for (int u = 0; u < nproc; ++u) {
+        const int32_t eid = uniq_eids[u];
+        if (eid < 0 || eid >= cap_exp) { continue; }
+        const uint8_t * src = table ? table[eid] : (W + (uint64_t) (uint32_t) eid * expert_stride);
+        if (!src) {
+            slots[eid] = -1;
+            srcs[eid] = nullptr;
+            table2[eid] = nullptr;
+            state[eid] = gen * 4 + 1;
+            continue;
+        }
+        if (slots[eid] >= 0 && !(table && srcs[eid] != src)) {
+            state[eid] = gen * 4 + 1;  // routed, clean, keeps its slot (evictable last)
+            table2[eid] = pool + (uint64_t) (uint32_t) slots[eid] * rep_stride;
+        } else {
+            table2[eid] = nullptr;  // until pass 2/3 assigns a fresh slot (also covers dirty overflow)
+            if (counters[1] < dirty_cap) { dirty[counters[1]++] = eid; }
+            srcs[eid] = src;
+            state[eid] = gen * 4 + ((slots[eid] >= 0) ? 2 : 3);  // 2 = keeps slot, 3 = needs slot
+        }
+    }
+    int cursor = counters[0];
+    const int ndirty = counters[1];
+    for (int di = 0; di < ndirty; ++di) {
+        const int32_t eid = dirty[di];
+        if (slots[eid] >= 0) {
+            table2[eid] = pool + (uint64_t) (uint32_t) slots[eid] * rep_stride;
+            continue;
+        }
+        int chosen = -1;
+        int fallback_slot = -1;
+        for (int probe = 0; probe < cap_slots; ++probe) {
+            const int slot = (cursor + probe) % cap_slots;
+            const int32_t old = owner[slot];
+            if (old < 0 || old == eid) { chosen = slot; break; }
+            if (old >= cap_exp) { chosen = slot; break; }
+            const int32_t ost = state[old];
+            const bool old_routed = (ost >> 2) == gen;
+            const bool old_protected = old_routed && ((ost & 3) == 2);
+            if (!old_routed) { chosen = slot; break; }
+            if (!old_protected && fallback_slot < 0) { fallback_slot = slot; }
+        }
+        if (chosen < 0) { chosen = fallback_slot; }
+        if (chosen < 0) {  // every slot protected this call: leave unassigned (legacy fallback)
+            table2[eid] = nullptr;
+            continue;
+        }
+        const int32_t old = owner[chosen];
+        if (old >= 0 && old != eid && old < cap_exp) {
+            slots[old] = -1;
+            srcs[old] = nullptr;
+            table2[old] = nullptr;
+        }
+        owner[chosen] = eid;
+        slots[eid] = chosen;
+        state[eid] = gen * 4 + 2;
+        cursor = chosen + 1;
+        table2[eid] = pool + (uint64_t) (uint32_t) chosen * rep_stride;
+    }
+    counters[0] = cursor;
+}
+
 template <uint32_t TYPE, bool IS_UP>
 static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
                                int n_in, int n_out, int k, int max_u,
@@ -1633,7 +1780,6 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
                                const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                const float * wts, const int8_t * xq, const float * xd,
                                float * y, bool wave_local, cudaStream_t st) {
-    constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
     if (max_u <= 0 || n_out <= 0 || n_in <= 0 || !uniq_eids || !exp_off || !sorted_pairs || !d_n_uniq || !xq || !xd || !y) {
         return false;
     }
@@ -1645,6 +1791,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
     }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { return false; }
+    constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
     const int nb = n_in >> 8;
     const int rtiles = n_out >> 7;
     const uint64_t rep_stride = (uint64_t) nb * (uint64_t) rtiles * (uint64_t) (128 * SBPAD);
@@ -1676,207 +1823,146 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
     if (ent.failed) { return false; }
     ent.last_use = ++g_marlin_use_counter;
 
-    // Sync the caller's stream work so the host-side uniq/table snapshots are coherent.
-    if (cudaStreamSynchronize(st) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    int32_t h_nuniq = 0;
-    if (cudaMemcpy(&h_nuniq, d_n_uniq, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    const int nu = (h_nuniq > 0 && h_nuniq < max_u) ? h_nuniq : max_u;
-    if (nu <= 0) { return true; }
-    std::vector<int32_t> h_uniq((size_t) nu);
-    if (cudaMemcpy(h_uniq.data(), uniq_eids, (size_t) nu * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    int max_eid = 0;
-    for (int32_t e : h_uniq) {
-        if (e < 0) { return false; }
-        if (e > max_eid) { max_eid = e; }
-    }
-
-    // Grow eid-indexed host arrays on demand (rare; first sight of a high expert id).
-    if (max_eid >= ent.cap_exp) {
-        const int new_cap = marlin_pow2_at_least(max_eid + 1, 32);
-        int32_t * new_slots = nullptr;
-        const uint8_t ** new_table2 = nullptr;
-        if (cudaMalloc(&new_slots, (size_t) new_cap * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc(&new_table2, (size_t) new_cap * sizeof(const uint8_t *)) != cudaSuccess) {
+    // One-time device arrays (eid-indexed, fixed cap_exp). Allocation failure -> legacy forever.
+    if (!ent.arrays_ready) {
+        const size_t ce = (size_t) ent.cap_exp;
+        if (cudaMalloc(&ent.slots_d, ce * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&ent.srcs_d, ce * sizeof(const uint8_t *)) != cudaSuccess ||
+            cudaMalloc(&ent.table2_d, ce * sizeof(const uint8_t *)) != cudaSuccess ||
+            cudaMalloc(&ent.state_d, ce * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&ent.counters_d, 4 * sizeof(int32_t)) != cudaSuccess) {
             (void) cudaGetLastError();
-            if (new_slots) { (void) cudaFree(new_slots); }
-            if (new_table2) { (void) cudaFree(new_table2); }
             ent.failed = true;
             return false;
         }
-        ent.slot_of.resize((size_t) new_cap, -1);
-        ent.src_of.resize((size_t) new_cap, nullptr);
-        ent.table2_host.resize((size_t) new_cap, nullptr);
-        if (cudaMemcpyAsync(new_slots, ent.slot_of.data(), (size_t) new_cap * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(new_table2, ent.table2_host.data(), (size_t) new_cap * sizeof(const uint8_t *),
-                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
-            (void) cudaGetLastError();
-            (void) cudaFree(new_slots);
-            (void) cudaFree(new_table2);
-            ent.failed = true;
-            return false;
-        }
-        if (ent.slots_d) { (void) cudaFree(ent.slots_d); }
-        if (ent.table2_d) { (void) cudaFree(ent.table2_d); }
-        ent.slots_d = new_slots;
-        ent.table2_d = new_table2;
-        ent.cap_exp = new_cap;
-    }
-
-    // Table mode: snapshot the live table pointers for the routed experts.
-    std::vector<const uint8_t *> h_table((size_t) ent.cap_exp, nullptr);
-    if (table) {
-        // Copy only up to the largest routed eid: the table may hold fewer than cap_exp entries.
-        if (cudaMemcpy(h_table.data(), table, (size_t) (max_eid + 1) * sizeof(const uint8_t *),
-                       cudaMemcpyDeviceToHost) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-    }
-
-    // Decide which experts need (re)packing before mutating any cache state.
-    struct Change { int eid; int32_t old_slot; const uint8_t * old_src; };
-    std::vector<Change> changes;
-    std::vector<int32_t> dirty;
-    int new_slots_needed = 0;
-    for (int32_t eid32 : h_uniq) {
-        const int eid = eid32;
-        const uint8_t * src = table ? h_table[(size_t) eid]
-                                    : (W + (uint64_t) (uint32_t) eid * expert_stride);
-        if (!src) { continue; }
-        const bool need = (ent.slot_of[(size_t) eid] < 0) || (table && ent.src_of[(size_t) eid] != src);
-        if (need) {
-            dirty.push_back(eid32);
-            if (ent.slot_of[(size_t) eid] < 0) { ++new_slots_needed; }
-        }
-    }
-
-    const bool table_dirty = [&]() {
-        for (int32_t eid32 : dirty) {
-            const uint8_t * src = table ? h_table[(size_t) eid32] : nullptr;
-            if (table && ent.slot_of[(size_t) eid32] >= 0 && ent.src_of[(size_t) eid32] != src) { return true; }
-        }
-        return false;
-    }();
-
-    // Grow the repacked pool if new slots are required (budget-checked before any mutation).
-    if (new_slots_needed > 0) {
-        int want_cap = ent.cap_slots;
-        while (want_cap < ent.n_slots + new_slots_needed) { want_cap = want_cap ? want_cap * 2 : 16; }
-        const uint64_t want_bytes = (uint64_t) want_cap * rep_stride;
-        const uint64_t have_bytes = (uint64_t) ent.cap_slots * rep_stride;
-        const uint64_t extra = (want_bytes > have_bytes) ? (want_bytes - have_bytes) : 0ull;
-        if (extra > 0 && !marlin_evict_to_fit(eidx, extra)) { return false; }
-        if (want_cap != ent.cap_slots) {
-            uint8_t * np = nullptr;
-            if (cudaMalloc(&np, (size_t) want_bytes) != cudaSuccess) {
+        ent.arrays_ready = true;
+        ent.need_array_reset = true;
+        // Pinned counter mirror + event are optional (only used to grow pools between calls).
+        if (cudaMallocHost(&ent.counters_h, 4 * sizeof(int32_t)) == cudaSuccess) {
+            ent.counters_h[0] = ent.counters_h[1] = ent.counters_h[2] = ent.counters_h[3] = 0;
+            if (cudaEventCreateWithFlags(&ent.ev, cudaEventDisableTiming) != cudaSuccess) {
                 (void) cudaGetLastError();
-                ent.failed = true;
-                return false;
+                ent.ev = nullptr;
             }
-            if (cudaMemsetAsync(np, 0, (size_t) want_bytes, st) != cudaSuccess ||
-                (ent.repacked && ent.n_slots > 0 &&
-                 cudaMemcpyAsync(np, ent.repacked, (size_t) ent.n_slots * rep_stride,
-                                 cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
-                (void) cudaGetLastError();
-                (void) cudaFree(np);
-                ent.failed = true;
-                return false;
-            }
-            if (ent.repacked) { (void) cudaFree(ent.repacked); }
-            ent.repacked = np;
-            ent.cap_slots = want_cap;
-            //table2 pointers changed with the base: refresh every assigned slot.
-            for (int eid = 0; eid < ent.cap_exp; ++eid) {
-                if (ent.slot_of[(size_t) eid] >= 0) {
-                    ent.table2_host[(size_t) eid] = ent.repacked + (uint64_t) (uint32_t) ent.slot_of[(size_t) eid] * rep_stride;
-                }
-            }
-            if (cudaMemcpyAsync(ent.table2_d, ent.table2_host.data(),
-                                (size_t) ent.cap_exp * sizeof(const uint8_t *), cudaMemcpyHostToDevice, st) != cudaSuccess) {
-                (void) cudaGetLastError();
-                ent.failed = true;
-                return false;
-            }
-        }
-    }
-
-    // Apply slot assignments (recorded for rollback on later allocation failure).
-    for (int32_t eid32 : dirty) {
-        const int eid = eid32;
-        const uint8_t * src = table ? h_table[(size_t) eid] : (W + (uint64_t) (uint32_t) eid * expert_stride);
-        if (ent.slot_of[(size_t) eid] < 0) {
-            changes.push_back({eid, -1, ent.src_of[(size_t) eid]});
-            ent.slot_of[(size_t) eid] = ent.n_slots++;
         } else {
-            changes.push_back({eid, ent.slot_of[(size_t) eid], ent.src_of[(size_t) eid]});
-        }
-        ent.src_of[(size_t) eid] = src;
-        ent.table2_host[(size_t) eid] = ent.repacked + (uint64_t) (uint32_t) ent.slot_of[(size_t) eid] * rep_stride;
-    }
-    auto rollback = [&]() {
-        for (const Change & ch : changes) {
-            ent.slot_of[(size_t) ch.eid] = ch.old_slot;
-            ent.src_of[(size_t) ch.eid] = ch.old_src;
-            ent.table2_host[(size_t) ch.eid] = (ch.old_slot >= 0 && ent.repacked)
-                ? ent.repacked + (uint64_t) (uint32_t) ch.old_slot * rep_stride : nullptr;
-        }
-    };
-
-    if (!dirty.empty() || table_dirty) {
-        if (cudaMemcpyAsync(ent.slots_d, ent.slot_of.data(), (size_t) ent.cap_exp * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
-            cudaMemcpyAsync(ent.table2_d, ent.table2_host.data(), (size_t) ent.cap_exp * sizeof(const uint8_t *),
-                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
             (void) cudaGetLastError();
-            rollback();
+            ent.counters_h = nullptr;
+            ent.ev = nullptr;
+        }
+    }
+    if (ent.dirty_cap < max_u) {
+        int32_t * nd = nullptr;
+        const int ndc = marlin_pow2_at_least(max_u, 16);
+        if (cudaMalloc(&nd, (size_t) ndc * sizeof(int32_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
             ent.failed = true;
             return false;
         }
+        if (ent.dirty_d) { (void) cudaFree(ent.dirty_d); }
+        ent.dirty_d = nd;
+        ent.dirty_cap = ndc;
     }
-    if (!dirty.empty()) {
-        if ((int) dirty.size() > ent.dirty_cap) {
-            int32_t * nd = nullptr;
-            const int ndc = marlin_pow2_at_least((int) dirty.size(), 16);
-            if (cudaMalloc(&nd, (size_t) ndc * sizeof(int32_t)) != cudaSuccess) {
+
+    // (Re)initialize the pool when cold/evicted. Budget-full -> false (legacy) BEFORE anything is
+    // enqueued this call, so the legacy kernels still produce the output.
+    if (!ent.pool) {
+        const int cap0 = 32;
+        const uint64_t need = (uint64_t) cap0 * rep_stride;
+        if (marlin_pool_total_bytes() + need > marlin_budget_bytes() &&
+            !marlin_evict_to_fit(eidx, dev, need)) {
+            return false;
+        }
+        uint8_t * np = nullptr;
+        int32_t * no = nullptr;
+        if (cudaMalloc(&np, (size_t) need) != cudaSuccess ||
+            cudaMalloc(&no, (size_t) cap0 * sizeof(int32_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (np) { (void) cudaFree(np); }
+            if (no) { (void) cudaFree(no); }
+            ent.failed = true;
+            return false;
+        }
+        ent.pool = np;
+        ent.owner_d = no;
+        ent.cap_slots = cap0;
+        if (cudaMemsetAsync(ent.owner_d, 0xFF, (size_t) cap0 * sizeof(int32_t), st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ent.failed = true;
+            return false;
+        }
+        if (ent.need_array_reset) {
+            const size_t ce = (size_t) ent.cap_exp;
+            if (cudaMemsetAsync(ent.slots_d, 0xFF, ce * sizeof(int32_t), st) != cudaSuccess ||
+                cudaMemsetAsync(ent.srcs_d, 0, ce * sizeof(const uint8_t *), st) != cudaSuccess ||
+                cudaMemsetAsync(ent.table2_d, 0, ce * sizeof(const uint8_t *), st) != cudaSuccess ||
+                cudaMemsetAsync(ent.state_d, 0, ce * sizeof(int32_t), st) != cudaSuccess ||
+                cudaMemsetAsync(ent.counters_d, 0, 4 * sizeof(int32_t), st) != cudaSuccess) {
                 (void) cudaGetLastError();
-                rollback();
                 ent.failed = true;
                 return false;
             }
-            if (ent.dirty_d) { (void) cudaFree(ent.dirty_d); }
-            ent.dirty_d = nd;
-            ent.dirty_cap = ndc;
-        }
-        if (cudaMemcpyAsync(ent.dirty_d, dirty.data(), dirty.size() * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
-            (void) cudaGetLastError();
-            rollback();
-            ent.failed = true;
-            return false;
-        }
-        for (int32_t eid32 : dirty) {
-            uint8_t * slotp = ent.repacked + (uint64_t) (uint32_t) ent.slot_of[(size_t) eid32] * rep_stride;
-            (void) cudaMemsetAsync(slotp, 0, (size_t) rep_stride, st);
-        }
-        const unsigned blocks = (unsigned) dirty.size() * (unsigned) rtiles * (unsigned) nb;
-        moe_iq_marlin_repack_kernel<TYPE><<<blocks, 256, 0, st>>>(
-            W, table, expert_stride, ent.repacked, ent.dirty_d, ent.slots_d, rep_stride, nb, rtiles);
-        if (cudaGetLastError() != cudaSuccess) {
-            (void) cudaGetLastError();
-            rollback();
-            ent.failed = true;
-            return false;
+            ent.need_array_reset = false;
+            ent.last_cursor = 0;
+            ent.ev_valid = false;
         }
     }
 
-    // Persistent launch: 2 CTAs/SM, tiles read on-device (zero empty CTAs).
+    // Non-blocking growth check: read the previous call's pinned cursor only if its event is done.
+    if (ent.counters_h && ent.ev && ent.ev_valid && cudaEventQuery(ent.ev) == cudaSuccess) {
+        ent.last_cursor = ent.counters_h[0];
+        ent.ev_valid = false;
+    }
+    if (ent.last_cursor > ent.cap_slots) {
+        const int new_cap = ent.cap_slots * 2;
+        const uint64_t extra = (uint64_t) (new_cap - ent.cap_slots) * rep_stride;
+        if (marlin_pool_total_bytes() + extra <= marlin_budget_bytes() ||
+            marlin_evict_to_fit(eidx, dev, extra)) {
+            uint8_t * np = nullptr;
+            int32_t * no = nullptr;
+            bool ok = cudaMalloc(&np, (size_t) new_cap * rep_stride) == cudaSuccess &&
+                      cudaMalloc(&no, (size_t) new_cap * sizeof(int32_t)) == cudaSuccess &&
+                      cudaMemcpyAsync(np, ent.pool, (size_t) ent.cap_slots * rep_stride,
+                                      cudaMemcpyDeviceToDevice, st) == cudaSuccess &&
+                      cudaMemcpyAsync(no, ent.owner_d, (size_t) ent.cap_slots * sizeof(int32_t),
+                                      cudaMemcpyDeviceToDevice, st) == cudaSuccess &&
+                      cudaMemsetAsync(no + ent.cap_slots, 0xFF,
+                                      (size_t) (new_cap - ent.cap_slots) * sizeof(int32_t), st) == cudaSuccess;
+            if (!ok) {
+                (void) cudaGetLastError();
+                if (np && np != ent.pool) { (void) cudaFree(np); }
+                if (no && no != ent.owner_d) { (void) cudaFree(no); }
+                // Growth is optional (ring reuse + in-kernel fallback stay correct): keep going
+                // with the old pool instead of failing the call.
+            } else {
+                (void) cudaFree(ent.pool);
+                (void) cudaFree(ent.owner_d);
+                ent.pool = np;
+                ent.owner_d = no;
+                ent.cap_slots = new_cap;
+            }
+        }
+    }
+
+    // Device-driven prepare -> repack dirty -> persistent marlin. All on `st`, zero host sync.
+    marlin_prepare_kernel<<<1, 1, 0, st>>>(uniq_eids, d_n_uniq, max_u, W, table, expert_stride,
+                                           ent.slots_d, ent.srcs_d, ent.table2_d, ent.state_d,
+                                           ent.owner_d, ent.dirty_d, ent.counters_d, ent.cap_exp,
+                                           ent.cap_slots, ent.dirty_cap, ent.pool, rep_stride);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (ent.counters_h && ent.ev) {
+        if (cudaMemcpyAsync(ent.counters_h, ent.counters_d, 4 * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st) == cudaSuccess) {
+            if (cudaEventRecord(ent.ev, st) == cudaSuccess) { ent.ev_valid = true; }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    const unsigned rep_blocks = (unsigned) max_u * (unsigned) rtiles * (unsigned) nb;
+    moe_iq_marlin_repack_kernel<TYPE><<<rep_blocks, 256, 0, st>>>(
+        W, table, expert_stride, ent.pool, ent.dirty_d, ent.slots_d, ent.counters_d + 1,
+        rep_stride, nb, rtiles);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+
     static const bool carveout_once = [] {
         (void) cudaFuncSetAttribute((const void *) &moe_iq_marlin_gemv_dp4a_kernel<TYPE, IS_UP>,
                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -1884,16 +1970,14 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
     }();
     (void) carveout_once;
     const int sm_count = marlin_sm_count(dev);
-    const int tiles = nu * rtiles;
     int grid = 2 * sm_count;
-    if (grid > tiles) { grid = tiles; }
+    const int grid_cap = max_u * rtiles;
+    if (grid > grid_cap) { grid = grid_cap; }
     if (grid <= 0) { return true; }
     moe_iq_marlin_gemv_dp4a_kernel<TYPE, IS_UP><<<(unsigned) grid, 256, 0, st>>>(
-        ent.table2_d, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y, wave_local);
-    if (cudaGetLastError() != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
+        ent.table2_d, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y,
+        wave_local, W, table, expert_stride, ent.cap_exp, max_u);
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return true;
 }
 

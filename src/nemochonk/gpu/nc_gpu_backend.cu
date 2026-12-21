@@ -20968,9 +20968,11 @@ static void nc_moe_up_grouped(bool has_wmma, int T, uint32_t type, const uint8_t
                               const int32_t * d_n_uniq, const void * xq, const float * xd, float * y, bool wave_local,
                               void * stream) {
     // MARLIN-GEMV-DP4A (MAYA_NC_MOE_MARLIN=1, default off): persistent repacked grouped kernel for
-    // Q3_K/Q4_K at small T. Contiguous resident tensors only (table == nullptr); table/stage-bank
-    // paths keep the legacy dispatch. A false return (unsupported shape / repack alloc) falls through.
-    if (iq_gpu_marlin_enabled() && T > 0 && T <= 32 && table == nullptr &&
+    // Q3_K/Q4_K at small T. Both dispatch shapes fire: contiguous resident tensors (table == nullptr,
+    // TP dev path) and VRAM expert-pool tables (table != nullptr, PP run_moe paths) — the repack
+    // prepare kernel revalidates live table pointers on-device every call with zero host sync.
+    // A false return (unsupported shape / pool budget) falls through to the legacy dispatch.
+    if (iq_gpu_marlin_enabled() && T > 0 && T <= 32 &&
         iq_gpu_launch_moe_up_grouped_marlin_dp4a(type, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
                                                   exp_off, sorted_pairs, d_n_uniq, xq, xd, y, wave_local, stream)) {
         return;
@@ -20989,8 +20991,8 @@ static void nc_moe_down_grouped(bool has_wmma, int T, uint32_t type, const uint8
                                 const int32_t * exp_off, const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                 const float * wts, const void * xq, const float * xd, float * slot_out,
                                 bool wave_local, void * stream) {
-    // MARLIN-GEMV-DP4A: see nc_moe_up_grouped above.
-    if (iq_gpu_marlin_enabled() && T > 0 && T <= 32 && table == nullptr &&
+    // MARLIN-GEMV-DP4A: see nc_moe_up_grouped above (table and contiguous both fire).
+    if (iq_gpu_marlin_enabled() && T > 0 && T <= 32 &&
         iq_gpu_launch_moe_down_grouped_marlin_dp4a(type, W, table, expert_stride, n_in, n_out, max_u, uniq_eids,
                                                     exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, stream)) {
         return;
