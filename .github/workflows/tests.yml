@@ -1,6 +1,6 @@
-# Every push and pull request: the Python tests (server, installer, tools), the AMD build's CUDA-name check and the
-# DeepSeek MXFP4 CPU tier tests - no GPU needed. The engine's CUDA build and its GPU tests run on the maintainers'
-# V100s before a merge (CONTRIBUTING.md).
+# Every push and pull request: the Python tests (server, installer, tools), the AMD build's CUDA-name check, the
+# Intel Arc SYCL source-pass check, the Qwen4 parity inventory check, and the DeepSeek MXFP4 CPU tier tests - no GPU
+# needed. GPU builds and tests run on the maintainers' machines before a merge (CONTRIBUTING.md).
 name: tests
 
 on:
@@ -79,6 +79,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
       - name: The AMD build's CUDA names all mapped (include/maya/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
+      - name: Intel Arc SYCL source pass (tools/intel_src_pass.py)
+        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest tools.test_intel_src_pass'
+      - name: Qwen4 parity inventory check (tools/qwen4/parity_inventory.py)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/qwen4/parity_inventory.py --check --qwen4-doc-only'
       - name: GLM memory policy and RAM planner (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
