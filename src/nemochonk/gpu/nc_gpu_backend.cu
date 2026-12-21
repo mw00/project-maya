@@ -799,7 +799,21 @@ __global__ void prep_x_f16_kernel(const float * __restrict__ x, int x_stride, __
     }
 }
 
-// Multiply rows [row0, row0 + rows) of a [T, y_stride] FP32 GEMM output by the per-token prep_x_f16 scale.
+// PR-8: FP32 weight strip -> FP16 for the cublasGemmEx tensor-core path in launch_gemm (mode 2).
+// (Defined here, beside prep_x_f16_kernel, so CUDA sees it too; the dequant strip kernels further
+// down live in the SYCL-only branch of the backend guard chain.)
+__global__ void f32_to_f16_kernel(const float * __restrict__ W, __half * __restrict__ dst,
+                                  int row0, int rows, int n_in) {
+    const size_t total = (size_t) rows * (size_t) n_in;
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    if (idx >= total) { return; }
+    float v = W[(size_t) row0 * (size_t) n_in + idx];
+    if (v > 65504.0f) { v = 65504.0f; }
+    if (v < -65504.0f) { v = -65504.0f; }
+    dst[idx] = __float2half_rn(v);
+}
+
+// Undo prep_x_f16_kernel's per-token scale on a GEMM output strip (rows [row0, row0+rows) of y).
 __global__ void scale_y_cols_kernel(float * __restrict__ y, const float * __restrict__ x16_scale,
                                     int row0, int rows, int y_stride, int T) {
     const int r = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
@@ -20035,6 +20049,18 @@ static bool nc_iq_wmma_min_m_ok(int n_pairs_h, int n_exp_h) {
     return (int64_t) n_pairs_h >= (int64_t) mm * (int64_t) n_exp_h;
 }
 
+// PR-8: MAYA_NC_F32_CUBLAS - 0 = legacy gemm_f32_tile_kernel<8>, 1 = cublasSgemm exact FP32 (default),
+// 2 = FP16 tensor cores (cublasGemmEx; launch_gemm falls back to mode 1 when the FP16 strip is unavailable).
+static int nc_f32_cublas_mode() {
+    static const int mode = [] {
+        const int v = env_pct("MAYA_NC_F32_CUBLAS");
+        if (v == 0) { return 0; }
+        if (v >= 2) { return 2; }
+        return 1;
+    }();
+    return mode;
+}
+
 #if defined(MAYA_USE_HIP) && defined(__linux__)
 static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt) {
     if (!opt.devices.empty()) { return; }
@@ -20217,9 +20243,9 @@ struct Workspace {
     cublasHandle_t blas = nullptr;   // CUDA: SGEMM strip (no WMMA) / FP16 Tensor Core GEMM (WMMA, IQ/K dense prefill)
     float *  w32 = nullptr;      // CUDA without WMMA: FP32 strip of dequantised Q8_0 rows for prefill SGEMM
     size_t   w32_cap = 0;        // (floats)
-    __half * w16 = nullptr;      // CUDA with WMMA: FP16 strip of dequantised IQ/K rows for prefill cuBLAS GEMM
-    size_t   w16_cap = 0;        // (halfs)
-    const float * x16_src = nullptr;   // CUDA with WMMA: cached prep_x_f16_kernel provenance for ws.x16 / ws.x16_scale
+    __half * w16 = nullptr;      // PR-6 IQ/K dense FP16 strip; PR-8 F32->FP16 strip (mode 2)
+    size_t   w16_cap = 0;        // (halves)
+    const float * x16_src = nullptr;   // CUDA with WMMA: cached prep provenance for ws.x16 / ws.x16_scale
     int      x16_T = 0;
     int      x16_n_in = 0;
 #endif
@@ -25129,10 +25155,9 @@ class cuda_backend final : public backend {
                     w.blas = nullptr;
                 }
             } else {
-                // CUDA with WMMA (sm_70+): FP16 strip + cuBLAS handle so IQ/K dense prefill (T > 8) can run
-                // through cuBLAS Tensor Core GEMM in launch_gemm instead of the legacy dp4a tile loop (the
-                // SYCL path already does this). 16 MiB (fallback 4 MiB) per GPU is <0.1% of 16 GiB; any
-                // failure leaves blas/w16 null and launch_gemm keeps the legacy dp4a path.
+                // CUDA with WMMA (PR-6 + PR-8, one init): one cuBLAS handle + one 16 MiB (fallback 4 MiB)
+                // FP16 strip serving both IQ/K dense TC prefill (PR-6) and F32 cuBLAS modes 1/2 (PR-8).
+                // Strip failure keeps blas: PR-8 mode 2 falls back to mode 1 SGEMM, PR-6 guards w16.
                 if (cublasCreate(&w.blas) == CUBLAS_STATUS_SUCCESS) {
                     const size_t caps[2] = {(size_t) 8u << 20, (size_t) 2u << 20};
                     for (size_t cap : caps) {
@@ -25143,10 +25168,7 @@ class cuda_backend final : public backend {
                         cudaGetLastError();
                         w.w16 = nullptr;
                     }
-                    if (w.w16 == nullptr) {
-                        w.w16_cap = 0;
-                        cublasDestroy(w.blas);
-                        w.blas = nullptr;
+                    if (w.w16 == nullptr) { w.w16_cap = 0; }
                     }
                 } else {
                     w.blas = nullptr;
@@ -30763,6 +30785,54 @@ class cuda_backend final : public backend {
             }
             NCCK(cudaGetLastError());
             return;
+        }
+#endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // PR-8: FP32 prefill GEMM through cuBLAS. On Volta (sm_70) tf32_ok_ is false, so F32 fell to the scalar
+        // gemm_f32_tile_kernel<8> below (nsys: 10.1% of GPU time on ffn_gate_inp). Mode 1 (default) is exact-FP32
+        // cublasSgemm (zero quality drift); mode 2 converts a strip of rows to FP16 and runs cublasGemmEx on the
+        // tensor cores (activations prepped with safe scaling + scale_y_cols_kernel), falling back to mode 1 when
+        // the FP16 strip is unavailable. MAYA_NC_F32_CUBLAS=0 keeps the legacy tile kernel. Skipped under stream
+        // capture (launch_gemm also runs inside captured graphs elsewhere).
+        if (w.type == T_F32 && T > 8 && ws.blas != nullptr) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            const bool capturing = cudaStreamIsCapturing(st, &cap_status) == cudaSuccess &&
+                                   cap_status != cudaStreamCaptureStatusNone;
+            const int f32_mode = nc_f32_cublas_mode();
+            if (f32_mode != 0 && !capturing &&
+                cublasSetStream(ws.blas, st) == CUBLAS_STATUS_SUCCESS) {
+                const float * wf = reinterpret_cast<const float *>(w.d);
+                const float alpha = 1.0f, beta = 0.0f;
+                const int max_rows_f16 = (f32_mode == 2 && ws.w16 != nullptr && ws.x16 != nullptr &&
+                                          ws.x16_scale != nullptr && ws.w16_cap > 0 && (n_in % 8) == 0)
+                                             ? (int) (ws.w16_cap / (size_t) n_in)
+                                             : 0;
+                if (max_rows_f16 > 0) {
+                    prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                    for (int r0 = 0; r0 < n_out; r0 += max_rows_f16) {
+                        const int chunk = std::min(max_rows_f16, n_out - r0);
+                        f32_to_f16_kernel<<<grid_for(chunk * n_in, 256), 256, 0, st>>>(wf, ws.w16, r0, chunk, n_in);
+                        if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
+                                         ws.w16, CUDA_R_16F, n_in, ws.x16, CUDA_R_16F, n_in, &beta,
+                                         y + r0, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                            throw error("cuda backend: cublasGemmEx (F32->FP16) failed");
+                        }
+                        scale_y_cols_kernel<<<dim3((unsigned) grid_for(chunk, 256), (unsigned) T, 1u), 256, 0, st>>>(
+                            y, ws.x16_scale, r0, chunk, y_stride, T);
+                    }
+                    apply_relu2(y, T);
+                    NCCK(cudaGetLastError());
+                    return;
+                }
+                if (cublasSgemm(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &alpha,
+                                wf, n_in, x, x_stride, &beta, y, y_stride) == CUBLAS_STATUS_SUCCESS) {
+                    apply_relu2(y, T);
+                    NCCK(cudaGetLastError());
+                    return;
+                }
+                // SGEMM refused: fall through to the legacy tile kernel below.
+            }
         }
 #endif
         if (w.type == T_F32 && T > 8) {
