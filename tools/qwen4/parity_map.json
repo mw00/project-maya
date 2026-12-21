@@ -672,7 +672,12 @@
     "key:store_miss",
     "key:store_wait_ms",
     "setting:DS4_STORE_*",
-    "setting:MAYA_DS4_AHEAD_EXL3"
+    "setting:MAYA_DS4_AHEAD_EXL3",
+    "setting:MAYA_NC_CPU_TIER2",
+    "setting:MAYA_NC_DECODE_SSD_CACHE",
+    "setting:MAYA_NC_PREFILL_T2_HYBRID",
+    "setting:MAYA_NC_PREFILL_SSD_OVERLAP",
+    "setting:MAYA_NC_PREFILL_SHORT_T2"
    ],
    "status": "planned: GPU backend (G12), 3A (an SSD cache in RAM with LRU or LFU)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -721,7 +726,8 @@
     "setting:MAYA_DS4_COPY_SWAP*",
     "setting:IK2_RECENT*",
     "setting:DS4_RECENT",
-    "setting:MAYA_DS4_RECENT_FIT"
+    "setting:MAYA_DS4_RECENT_FIT",
+    "setting:MAYA_NC_PROMOTE_T2_RAM"
    ],
    "status": "planned: GPU backend (G12), 3A (a hot cache)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",

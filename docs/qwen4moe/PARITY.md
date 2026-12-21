@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 824 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 715 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (715).
+- docs/SETTINGS.md: 830 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 62); 1 more names none and is not an item (`Models page: Refusal ablation`). 721 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (721).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 175, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -310,7 +310,7 @@ The EXL3 quants' kernel switches (GLM, DeepSeek and MiniMax EXL3 packs)
 The hot cache: experts promoted into VRAM as routing shows them hot, swaps between tiers (--adapt-every, --adapt-swaps, mm3 --no-promote / --promote-lag, ling --no-promo)
 
 - Flags: `--adapt-every` (maya), `--adapt-swaps` (maya), `--no-promo` (ling), `--no-promote` (mm3), `--promote-lag` (mm3)
-- docs/SETTINGS.md: 17 rows: `DS4_RECENT`, `HY4_HOT, HY4_HOT_SWAPS, HY4_HOT_FILE, HY4_HOT_LEARN`, `IK2_HOT, IK2_HOT_FILE, IK2_HOT_HORIZON, IK2_HOT_SWAPS, IK2_HOT_MIN_MS, IK2_HOT_LOG`, `IK2_HOT_POOL`, `IK2_RECENT`, `IK2_RECENT_PCT`, `MAYA_DS4_COPY_SWAP`, `MAYA_DS4_COPY_SWAP_EVERY`, `MAYA_DS4_COPY_SWAP_MARGIN`, `MAYA_DS4_RECENT_FIT`, `MAYA_GLM_PROMOTE`, `MAYA_GLM_PROMOTE_FILL`, `MAYA_GLM_PROMOTE_MIN`, `MAYA_GLM_VRAM_EVICT`, `MM3_PROMOTE`, `promote_min`, `vram_evict`
+- docs/SETTINGS.md: 18 rows: `DS4_RECENT`, `HY4_HOT, HY4_HOT_SWAPS, HY4_HOT_FILE, HY4_HOT_LEARN`, `IK2_HOT, IK2_HOT_FILE, IK2_HOT_HORIZON, IK2_HOT_SWAPS, IK2_HOT_MIN_MS, IK2_HOT_LOG`, `IK2_HOT_POOL`, `IK2_RECENT`, `IK2_RECENT_PCT`, `MAYA_DS4_COPY_SWAP`, `MAYA_DS4_COPY_SWAP_EVERY`, `MAYA_DS4_COPY_SWAP_MARGIN`, `MAYA_DS4_RECENT_FIT`, `MAYA_GLM_PROMOTE`, `MAYA_GLM_PROMOTE_FILL`, `MAYA_GLM_PROMOTE_MIN`, `MAYA_GLM_VRAM_EVICT`, `MAYA_NC_PROMOTE_T2_RAM`, `MM3_PROMOTE`, `promote_min`, `vram_evict`
 
 ### expert-in-place
 
@@ -839,7 +839,7 @@ An SSD cache in RAM for the experts read from the SSD, LRU or LFU (--ssd-cache, 
 
 - Flags: `--ssd-cache` (ds4), `--ssd-policy` (ds4)
 - INFO / STAT keys: `store_hit` (ds4), `store_miss` (ds4), `store_wait_ms` (ds4)
-- docs/SETTINGS.md: 16 rows: `--ssd-cache, DS4_STORE_GB`, `--ssd-policy, DS4_STORE_POLICY`, `DS4_STORE_AHEAD`, `DS4_STORE_FLOOR_GB`, `DS4_STORE_FLOW`, `DS4_STORE_GROW_GB`, `DS4_STORE_PIN`, `DS4_STORE_PIN_GB`, `DS4_STORE_PRELOAD`, `DS4_STORE_PUT`, `DS4_STORE_ROOM_GB`, `DS4_STORE_SPARE`, `DS4_STORE_SPLIT`, `DS4_STORE_THREADS`, `DS4_STORE_UNBUFFERED`, `MAYA_DS4_AHEAD_EXL3`
+- docs/SETTINGS.md: 21 rows: `--ssd-cache, DS4_STORE_GB`, `--ssd-policy, DS4_STORE_POLICY`, `DS4_STORE_AHEAD`, `DS4_STORE_FLOOR_GB`, `DS4_STORE_FLOW`, `DS4_STORE_GROW_GB`, `DS4_STORE_PIN`, `DS4_STORE_PIN_GB`, `DS4_STORE_PRELOAD`, `DS4_STORE_PUT`, `DS4_STORE_ROOM_GB`, `DS4_STORE_SPARE`, `DS4_STORE_SPLIT`, `DS4_STORE_THREADS`, `DS4_STORE_UNBUFFERED`, `MAYA_DS4_AHEAD_EXL3`, `MAYA_NC_CPU_TIER2`, `MAYA_NC_DECODE_SSD_CACHE`, `MAYA_NC_PREFILL_SHORT_T2`, `MAYA_NC_PREFILL_SSD_OVERLAP`, `MAYA_NC_PREFILL_T2_HYBRID`
 
 ### standalone-run
 
@@ -2539,6 +2539,12 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `--repeatable, MAYA_NC_REPEATABLE` | shared | repeatable |
 | `MAYA_NC_DRAFT_PROG_CONF` | shared | draft-length |
+| `MAYA_NC_CPU_TIER2` | shared | ssd-cache |
+| `MAYA_NC_DECODE_SSD_CACHE` | shared | ssd-cache |
+| `MAYA_NC_PREFILL_T2_HYBRID` | shared | ssd-cache |
+| `MAYA_NC_PREFILL_SSD_OVERLAP` | shared | ssd-cache |
+| `MAYA_NC_PREFILL_SHORT_T2` | shared | ssd-cache |
+| `MAYA_NC_PROMOTE_T2_RAM` | shared | expert-hot-cache |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 

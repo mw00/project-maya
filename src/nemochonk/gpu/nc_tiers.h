@@ -5,6 +5,7 @@
 #pragma once
 
 #include "nc_gguf.h"
+#include "nc_threads.h"
 
 #include <algorithm>
 #include <atomic>
@@ -603,7 +604,9 @@ struct SsdCopyJob {
     size_t          nbytes = 0;
 };
 
-inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap) {
+// Executes SSD copy jobs in parallel, reusing a caller-owned thread_pool when supplied to avoid
+// per-layer OS thread and Windows OVERLAPPED event churn.
+inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, nc::thread_pool * pool = nullptr) {
     if (jobs.empty()) { return; }
     auto run_one = [drop_mmap](const SsdCopyJob & j) {
         if (j.df && j.df->is_open() && j.df->read_at(j.dst, j.nbytes, j.file_off)) {
@@ -612,8 +615,16 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap) {
         std::memcpy(j.dst, j.mmap_src, j.nbytes);
         if (drop_mmap) { drop_clean_pages(j.mmap_src, j.nbytes); }
     };
-    if (jobs.size() < 4) {
+    if (jobs.size() < 2 || (!pool && jobs.size() < 4)) {
         for (const auto & j : jobs) { run_one(j); }
+        return;
+    }
+    if (pool && pool->size() > 1) {
+        pool->parallel_for((int64_t) jobs.size(), [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; ++i) {
+                run_one(jobs[(size_t) i]);
+            }
+        }, /*min_chunk=*/0);
         return;
     }
     const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
