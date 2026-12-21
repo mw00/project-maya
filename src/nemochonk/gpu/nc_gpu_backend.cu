@@ -30857,9 +30857,13 @@ class cuda_backend final : public backend {
     // doubled from 128K rows up to the context less the ring.  A grow that finds no room leaves the mirror as it is
     // (the prompt steps it does not cover read RAM as before).
     uint64_t kv_mirror_bytes(int64_t rows) const {
-        const uint64_t rb = (uint64_t) (kv_row_bytes(1, D_) + kv_row_bytes(1, Vd_)) +
-                            (kv_idx_host_ ? (uint64_t) kv_row_bytes(idx_kv_mode(), Id_) : 0ull);
-        return (uint64_t) std::max<int64_t>(rows, 0) * rb;
+        // (the indexer keys' rows below their own ring: more when it is shorter than the K/V ring; all of them
+        // when the keys have no VRAM ring)
+        const int64_t  irows = kv_idx_host_ ? rows + (idx_res_ > 0 ? std::max<int64_t>(0, kv_res_ - idx_res_) : kv_res_)
+                                            : 0;
+        const uint64_t rb    = (uint64_t) (kv_row_bytes(1, D_) + kv_row_bytes(1, Vd_));
+        return (uint64_t) std::max<int64_t>(rows, 0) * rb +
+               (uint64_t) std::max<int64_t>(irows, 0) * (uint64_t) kv_row_bytes(idx_kv_mode(), Id_);
     }
     void kv_mirror_fit(int64_t n_after) {
         if (!kv_mirror_on_ || !kv_stream_on_ || kv_res_ <= 0) { return; }
@@ -40224,6 +40228,7 @@ class cuda_backend final : public backend {
             (size_t) kv.di < kvm_buf_.size() && kvm_buf_[(size_t) kv.di]) {
             const int64_t lo   = std::max<int64_t>(0, pos0 + (int64_t) T - kv_res);
             const int64_t ilo  = (idx_res > 0 && kv.h_idx_k) ? std::max<int64_t>(0, idx_nst - idx_res) : 0;
+            // (indexer keys in RAM with no VRAM ring of their own: their kernels read them all from RAM; left there)
             const size_t  rbk  = kv_row_bytes(kv_mode, D_), rbv = kv_row_bytes(kv_mode, Vd_);
             const size_t  rbi  = kv_row_bytes(idx_mode, Id_);
             const size_t  bk   = (size_t) lo * rbk, bv = (size_t) lo * rbv, bi = (size_t) ilo * rbi;
