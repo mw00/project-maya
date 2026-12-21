@@ -140,6 +140,8 @@ class _Nvml:
         out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")        # drops at idle (power saving)
         out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
         out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
+        pids = self.pids()
+        out["procs"] = len(pids) if pids is not None else None                     # processes with a compute context
         rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))                 # NVML_PCIE_UTIL_RX_BYTES, KB/s
         tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
         out["pcie_rx_mb"] = rx / 1024.0 if rx is not None else None
@@ -273,7 +275,7 @@ class Telemetry:
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
                 s["gpus"] = [{"index": i, "util": r.get("util"), "mem_used": r.get("mem_used"),
-                              "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
+                              "mem_total": r.get("mem_total"), "procs": r.get("procs"), "temp": r.get("temp"), "power": r.get("power"),
                               "power_limit": r.get("power_limit"), "pcie_gen": r.get("pcie_gen"),
                               "pcie_gen_max": r.get("pcie_gen_max"), "pcie_width": r.get("pcie_width"),
                               "pcie_rx_mb": r.get("pcie_rx_mb")}

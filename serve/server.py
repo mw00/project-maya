@@ -77,7 +77,7 @@ def gpu_map(report: list[dict] | None, hw: dict) -> list[dict] | None:
     telemetry's last sample; a card it does not cover is drawn as it was at the start.  None without VRAM lines."""
     if not report:
         return None
-    cards = hw.get("gpus") or ([{"mem_used": hw.get("gpu_mem_used")}] if len(report) == 1 else [])
+    cards = hw.get("gpus") or ([{"mem_used": hw.get("gpu_mem_used"), "procs": hw.get("gpu_procs")}] if len(report) == 1 else [])
     out = []
     for n, r in enumerate(sorted(report, key=lambda x: x["dev"])):
         total = r["total"]
@@ -87,6 +87,8 @@ def gpu_map(report: list[dict] | None, hw: dict) -> list[dict] | None:
         engine = sum(parts.values())
         parts["rest"] = max(0, min(start, used) - engine)
         parts["other"] = max(0, used - max(start, engine))
+        if n < len(cards) and cards[n].get("procs") == 1:   # the engine alone: NVML counts the driver's reserve as used
+            parts["rest"], parts["other"] = parts["rest"] + parts["other"], 0
         out.append({"dev": r["dev"], "total": total, "used": used, "parts": parts,
                     "free": max(0, total - sum(parts.values())), "layers": r.get("layers")})
     return out

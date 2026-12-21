@@ -148,6 +148,11 @@ class GpuMap(unittest.TestCase):
             self.assertEqual((g["parts"]["rest"], g["parts"]["other"]), (rest, other))
             self.assertEqual(sum(g["parts"].values()) + g["free"], 32000)
 
+    def test_the_engine_alone_has_no_other_programs(self):
+        from serve.server import gpu_map, parse_vram
+        g = gpu_map([parse_vram(self.LINE)], {"gpu_mem_used": 21300, "gpu_procs": 1})[0]
+        self.assertEqual((g["parts"]["rest"], g["parts"]["other"], g["free"]), (800, 0, 10700))
+
     def test_no_lines_no_card(self):
         from serve.server import gpu_map, parse_vram
         self.assertIsNone(gpu_map([], {}))
