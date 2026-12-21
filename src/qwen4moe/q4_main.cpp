@@ -16,8 +16,10 @@
 #include "q4_dev.h"  // make_gpu_backend (linked when Q4_WITH_CUDA, Q4_WITH_HIP, Q4_WITH_SYCL or Q4_WITH_METAL)
 #include "q4_dev_tiers.h"
 #include "q4_draft.h"
+#include "q4_dflash_drafter.h"
 #include "q4_draft_cal.h"
 #include "q4_gguf.h"
+#include "q4_kv_config.h"
 #include "q4_model.h"
 #include "q4_modes.h"
 #include "q4_serve.h"
@@ -241,7 +243,19 @@ struct args {
     std::string          mtp;                  // --mtp: a separate MTP drafter GGUF, in place of the model's MTP block
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
+    q4::kv_options       kv_options;
+    std::optional<q4::kv_config> kv_override;
+    bool                 kv_capabilities = false;
+    std::string          kv_streaming;
+    int32_t              kv_resident = -1;  // omitted, distinct from explicit full residency
+    bool                 kv_prefetch = true;
+    bool                 kv_host_register = false;
+    bool                 kv_host_dma = false;
     std::string          drafting    = "auto";
+    bool                 dflash2    = false;
+    std::string          draft_model;
+    int                  draft_window = 0;
+    int                  dflash_tree = 0;
     float                spec_min_p  = 0.5f;   // --spec-min-p: the MTP draft's confidence floor
     bool                 spec_min_p_given = false;
     std::string          draft_ids;            // --draft-ids (else MAYA_Q4_DRAFT_IDS): what auto measures with
@@ -298,6 +312,7 @@ struct args {
     std::string ppl;
     std::string kld;
     std::string kld_save;
+    bool        kld_tokens = false;
     int64_t     chunks      = 0;  // --chunks: 0, every chunk of the reference file
     bool        bench_lane  = false;
     int64_t     bench_layer = -1;
@@ -310,7 +325,7 @@ struct args {
 };
 
 // the Attribution Notice of the engine's licence (the Project Maya Attribution License 1.0; LICENSES.md quotes it):
-// --version prints it as its second line, as the licence's condition 2(b) asks of --version and --help
+// printed by --version and --help as the licence's condition 2(b) asks
 const char * const ATTRIBUTION_NOTICE =
     "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya";
 
@@ -332,12 +347,27 @@ const char * const USAGE =
     "                           then be absent (llama.cpp's --ple)\n"
     "  --mtp FILE               a separate MTP drafter GGUF (MTP/mtp-*.gguf): replaces the model's built-in MTP block\n"
     "  --max-context, --ctx N   positions a conversation holds (default: the trained context, at most 32768)\n"
-    "  --kv f16|q8              KV cache format (fp16 = f16)\n"
+    "  --kv FORMAT              f16 (default, fp16), f32, q8 (int8), q4_0 (q4), k8v4 or kvarn2 through kvarn8\n"
+    "  --k FORMAT, --v FORMAT   override keys or values independently of flag order (also -k, -v)\n"
+    "  --kv-tail N              FP16 tokens in multiples of 128, also --kv-tail-tokens (KVarN defaults to 128\n"
+    "                           plus its open group, other formats default to zero)\n"
+    "  --kv-kvarn-iters N       8 or 16 (default 16) fitting passes\n"
+    "  --kv-capabilities        print build pair policy and constraints as JSON, then exit\n"
+    "  --kv-streaming MODE      CUDA quantized QSA: on (4096 cells), off (full), auto (up to 32768 resident)\n"
+    "  --kv-resident N          positive enables streaming unless off, rounded up to >=4096 in fours; 0 full\n"
+    "  --kv-prefetch on|off     cache selected pools before they leave the FP16 tail (default on)\n"
+    "  --kv-host-dma on|off     DMA streamed KV writes on CUDA (eager, default off)\n"
+    "  --kv-host-register on|off  register host storage for streamed CUDA pages (default off)\n"
+    "                           KVarN, q4_0, k8v4 and tails require CUDA or HIP and 256-wide heads\n"
+    "  --draft dflash2 --draft-model GGUF [--spec 2..8]\n"
+    "                           CPU proposals, GPU verification, greedy single-slot --ids/--tokens only\n"
+    "  --dflash-tree N          DFlash2 alternatives per level on one GPU, 0..4 (default 0, linear)\n"
     "  --drafting auto|on|off|mtp|lookup|mtp+lookup\n"
     "                           drafts checked in one step (greedy tokens unchanged): mtp = the MTP block inside the\n"
     "                           model file, lookup = the conversation's own text, on = both; auto (default): what\n"
     "                           was measured on this PC (--cal-file), measured on --draft-ids' requests when there\n"
     "                           is no record, else the backend's default (the CPU backend: off)\n"
+    "                           with --parallel > 1, auto stays off; select a draft source to enable it\n"
     "  --spec-min-p P           the MTP draft's confidence floor, 0..1 (default 0.5; GEN spec_min_p= per request)\n"
     "  --draft-ids F            requests for auto's measurement: a line of comma-separated ids each (default\n"
     "                           MAYA_Q4_DRAFT_IDS)\n"
@@ -368,7 +398,7 @@ const char * const USAGE =
     "  --gpus L, --reserve-gb G, --layer-split V   GPU placement: card ids (0,1), reserve per card in GiB, layer split\n"
     "                                              (auto, per-card counts like 20,20, or split boundaries; unused on CPU)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
-    "  --vram-reserve-mib N, --expert-cache V, --kv-streaming V, --kv-resident N, --dflash F\n"
+    "  --vram-reserve-mib N, --expert-cache V, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
     "  --info                   print what the model loader sees and exit\n"
     "  --ids, --prompt-ids L    a one-shot greedy run over these prompt ids: stdout \"ids <id>,...\", the tokens\n"
@@ -395,7 +425,8 @@ const char * const USAGE =
     "  --kld FILE               KL divergence against a reference logits file (a --kl-divergence-base file: \"_logits_\",\n"
     "                           n_ctx, n_vocab, n_chunk, the chunks' tokens, then per row a float32 scale and min and a\n"
     "                           uint16 per logit): mean, median, p99 and max KL, top-1 agreement, both perplexities\n"
-    "  --kld-save OUT           with --kld: this run's own log-probabilities in the same layout, a reference for another\n"
+    "  --kld-tokens FILE        create a reference from tools/qwen4/kld_tokens.py output (requires --kld-save)\n"
+    "  --kld-save OUT           save this run's own log-probabilities in the same layout, a reference for another\n"
     "                           setting's --kld (two settings of this engine compared, the reference's noise left out)\n"
     "  --chunks N               with --kld: score the first N chunks of the file (default: all)\n"
     "  --bench-lane [LAYER]     the CPU lane's speed on the model's weights: one token through a layer's routed experts\n"
@@ -491,11 +522,50 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return f + " needs a number of positions from 16 up";
             }
             a.max_context = n;
-        } else if (f == "--kv") {
-            if (!value(v) || (v != "f16" && v != "fp16" && v != "q8")) {
-                return "--kv needs f16 or q8";
+        } else if (f == "--kv-capabilities") {
+            a.kv_capabilities = true;
+        } else if (f == "--kv-streaming") {
+            if (!value(v) || (v != "on" && v != "off" && v != "auto")) {
+                return f + " needs on, off or auto";
             }
-            a.kv = v == "fp16" ? "f16" : v;
+            a.kv_streaming = v;
+        } else if (f == "--kv-resident") {
+            if (!value(v) || !to_int(v, 0, INT32_MAX - 3, n)) {
+                return f + " needs a nonnegative cell count up to 2147483644";
+            }
+            a.kv_resident = (int32_t) n;
+        } else if (f == "--kv-prefetch" || f == "--kv-host-register" || f == "--kv-host-dma") {
+            if (!value(v) || (v != "on" && v != "off")) {
+                return f + " needs on or off";
+            }
+            if (f == "--kv-prefetch") a.kv_prefetch = v == "on";
+            else if (f == "--kv-host-dma") a.kv_host_dma = v == "on";
+            else a.kv_host_register = v == "on";
+        } else if (f == "--kv-kvarn-iters") {
+            if (!value(v) || (v != "8" && v != "16")) {
+                return f + " needs 8 or 16";
+            }
+            a.kv_options.fit_iters = v == "8" ? 8 : 16;
+        } else if (f == "--kv" || f == "--k" || f == "-k" || f == "--v" || f == "-v" ||
+                   f == "--kv-tail" || f == "--kv-tail-tokens") {
+            if (!value(v)) {
+                return f + " needs a value";
+            }
+            const auto why = a.kv_options.set(f == "-k" ? "--k" : f == "-v" ? "--v" : f, v);
+            if (!why.empty()) {
+                return why;
+            }
+        } else if (f == "--draft") {
+            if (!value(v) || v != "dflash2") return "--draft needs dflash2";
+            a.dflash2 = true;
+        } else if (f == "--draft-model") {
+            if (!value(a.draft_model) || a.draft_model.empty()) return "--draft-model needs a GGUF file";
+        } else if (f == "--spec") {
+            if (!value(v) || !to_int(v, 2, 8, n)) return "--spec needs a window of 2..8";
+            a.draft_window = (int) n;
+        } else if (f == "--dflash-tree") {
+            if (!value(v) || !to_int(v, 0, 4, n)) return "--dflash-tree needs a width of 0..4";
+            a.dflash_tree = (int) n;
         } else if (f == "--drafting") {
             if (!value(v) || (v != "auto" && v != "on" && v != "off" && v != "mtp" && v != "lookup" &&
                               v != "mtp+lookup")) {
@@ -617,9 +687,13 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.ppl) || a.ppl.empty()) {
                 return "--ppl needs a file of sequences (a line of token ids each)";
             }
-        } else if (f == "--kld") {
+        } else if (f == "--kld" || f == "--kld-tokens") {
+            if (!a.kld.empty()) {
+                return "give just one --kld or --kld-tokens file";
+            }
+            a.kld_tokens = f == "--kld-tokens";
             if (!value(a.kld) || a.kld.empty()) {
-                return "--kld needs a reference logits file (a --kl-divergence-base file)";
+                return f + " needs a file";
             }
         } else if (f == "--kld-save") {
             if (!value(a.kld_save) || a.kld_save.empty()) {
@@ -812,8 +886,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
             }
             a.gpu_only.push_back(f + " " + v);
-        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--kv-streaming" ||
-                   f == "--kv-resident" || f == "--dflash") {
+        } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--dflash") {
             // The Models page takes an exe it does not know for GLM's and may write these into a maya-qwen4moe
             // config (serve/models.py apply()): taken with their value and ignored
             if (!value(v)) {
@@ -1015,7 +1088,7 @@ int run(int argc, char ** argv) {
     args              a;
     const std::string bad = parse_args(argc, argv, a);
     if (a.help) {
-        std::cout << USAGE;
+        std::cout << USAGE << "\n" << ATTRIBUTION_NOTICE << "\n";
         std::cout.flush();
         return 0;
     }
@@ -1048,6 +1121,30 @@ int run(int argc, char ** argv) {
         return 0;
     }
 
+    if (a.kv_capabilities && bad.empty()) {
+        std::cout << R"({"packed_backend":)";
+#if defined(Q4_WITH_CUDA)
+        std::cout << R"("cuda","streaming":{"min_cells":4096,"alignment":4,"pool":4,"quantized_only":true})";
+#elif defined(Q4_WITH_HIP)
+        std::cout << R"("hip")";
+#else
+        std::cout << "null";
+#endif
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
+        std::cout << R"(,"packed_routes":{"formats":["q8","q4_0","k8v4","kvarn2","kvarn3","kvarn4","kvarn5","kvarn6","kvarn7","kvarn8"])"
+                  << R"(,"parallel_slots":true,"layer_split":true)"
+                  << R"(,"mtp":{"kvarn_key_bits_to_kv":{"2-4":"q4_0","5-8":"q8"},"same_tail":true})"
+                  << R"(,"dflash2":{"modes":["ids","tokens"],"greedy_only":true,"max_slots":1,"tree_max_gpus":1,"mtp":false}})";
+#endif
+        std::cout << R"(,"packed_head_dim":256,"tail_multiple":128,"fit_iters":[8,16],"kvarn_pairs":[)";
+        bool first = true;
+        q4::for_each_kvarn_pair([&](int k, int v) {
+            std::cout << (first ? "" : ",") << "[" << k << "," << v << "]";
+            first = false;
+        });
+        std::cout << "]}\n";
+        return 0;
+    }
     // the calibration store (q4_cal.h): what this PC measured for this model file. A flag given here wins; a record
     // for another PC, engine build, model file or backend is stale (cal_get reads it as absent) and nothing is said.
     q4::cal_record measured;
@@ -1089,6 +1186,53 @@ int run(int argc, char ** argv) {
     if (!bad.empty()) {
         return fail(bad, 2);
     }
+    if (a.dflash_tree && (!a.dflash2 || a.gpus_wanted.size() > 1)) {
+        return fail("--dflash-tree needs --draft dflash2 on one GPU", 2);
+    }
+    if (a.dflash2 != !a.draft_model.empty() || (a.draft_window && !a.dflash2)) {
+        return fail("use --draft dflash2 --draft-model GGUF [--spec 2..8] together", 2);
+    }
+    if (a.dflash2 && (!a.ids_mode || a.serve || a.parts_check || a.parallel != 1 ||
+                      (a.temperature > 0 && !a.greedy) || !a.dump_logits.empty() ||
+                      !a.mtp.empty() || a.drafting != "auto" ||
+                      (a.backend != "cuda" && a.backend != "hip"))) {
+        return fail("DFlash2 needs greedy single-slot --ids or --tokens on CUDA/HIP without other drafting, "
+                    "--parts-check or --dump-logits", 2);
+    }
+    q4::kv_config cfg;
+    const auto kv_error = a.kv_options.resolve(a.max_context ? a.max_context : 32768, cfg);
+    if (!kv_error.empty()) {
+        return fail(kv_error, 2);
+    }
+    a.kv = q4::kv_name(cfg.k);
+    const bool streamable = a.backend == "cuda" && cfg.k != q4::kv_format::f16 && cfg.k != q4::kv_format::f32;
+    if (a.kv_streaming == "off") {
+        // The Models page can pass both GLM flags even when streaming is disabled.
+        a.glm_only.push_back("--kv-streaming off");
+        if (a.kv_resident >= 0) a.glm_only.push_back("--kv-resident " + std::to_string(a.kv_resident));
+        a.kv_resident = 0;
+    } else if (a.kv_resident < 0) {
+        const bool automatic = a.kv_streaming == "auto" && streamable && a.max_context > 32768;
+        a.kv_resident = a.kv_streaming == "on" ? 4096 : (automatic ? 32768 : 0);
+    }
+    if (a.kv_resident > 0) {
+        if (!streamable) return fail("KV streaming requires --backend cuda and q8, q4_0, k8v4 or KVarN", 2);
+        a.kv_resident = std::max(4096, (a.kv_resident + 3) / 4 * 4);
+        say(strf("maya-qwen4moe: KV streaming, up to %d cells per layer per slot, prefetch %s",
+                 a.kv_resident, a.kv_prefetch ? "on" : "off"));
+        if (a.kv_host_dma) say("maya-qwen4moe: streamed KV DMA writeback (eager)");
+        if (a.kv_host_register) say("maya-qwen4moe: registered KV host backing");
+    }
+    if (cfg.tail || q4::kvarn_bits(cfg.k) || cfg.v == q4::kv_format::q4_0) {
+        if (a.backend != "cuda" && a.backend != "hip") {
+            return fail("KVarN, q4_0, k8v4 and FP16 tails require --backend cuda or hip", 2);
+        }
+        a.kv_override = cfg;
+        if (cfg.k != cfg.v) {
+            a.kv += "/" + q4::kv_name(cfg.v);
+        }
+        a.kv += strf(":tail%d:fit%d", cfg.tail, cfg.fit_iters);
+    }
     if (a.sampler_test) {
         const int n_bad = q4::sampler_test(std::cout);
         std::cout.flush();
@@ -1112,6 +1256,9 @@ int run(int argc, char ** argv) {
         if (n > 1) {
             return fail("one measurement at a time: --ppl, --kld, --bench-lane or --encode-image", 2);
         }
+    }
+    if (a.kld_tokens && a.kld_save.empty()) {
+        return fail("--kld-tokens requires --kld-save", 2);
     }
     if (!a.kld_save.empty() && a.kld.empty()) {
         return fail("--kld-save goes with --kld", 2);
@@ -1222,7 +1369,12 @@ int run(int argc, char ** argv) {
                 g.n_ubatch = (uint32_t) std::min<int64_t>(a.prefill_chunk, 4096);
             }
             g.n_seq_max     = std::max(1, a.parallel);
-            g.kv_type       = a.kv;  // (the backend refuses a KV type it does not build yet)
+            g.kv_type       = a.kv;
+            g.kv_override   = a.kv_override;
+            g.kv_resident   = a.kv_resident;
+            g.kv_prefetch   = a.kv_prefetch;
+            g.kv_host_dma   = a.kv_host_dma && a.kv_resident > 0;
+            g.kv_host_register = a.kv_host_register;
             g.mtp           = mtp;
             g.repeatable    = a.repeatable;  // the canonical paths only
             g.verify_window = with_win ? 8 : 0;
@@ -1232,14 +1384,28 @@ int run(int argc, char ** argv) {
             if (!a.gpus_wanted.empty()) {
                 g.devices = a.gpus_wanted;
             } else if (!a.layer_split_given) {
-                const uint64_t need = q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, g.kv_type, g.mtp);
+                // The default chunk may grow to 4096 when the device planner sees enough free memory.
+                const uint64_t need = g.kv_override
+                    ? q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, *g.kv_override, g.mtp,
+                                             g.n_ubatch == 512 ? 4096 : (int32_t) g.n_ubatch, g.kv_resident)
+                    : q4_estimate_model_vram(mm, g.n_ctx, g.n_seq_max, g.kv_type, g.mtp, g.kv_resident);
                 g.devices           = q4_auto_select_devices(q4::probe_gpu_devices(), need, g.vram_reserve);
             }
             g.layer_counts = a.layer_split_vals;
+            // Empty device lists select every device (e.g. --layer-split without --gpus).
+            g.per_slot_verify = a.serve && a.parallel > 1 && with_win && a.drafting != "auto" &&
+                                a.drafting != "off" &&
+                                (g.devices.empty() ? q4::probe_gpu_devices().size() : g.devices.size()) > 1;
             if (!a.ignore_cal) {  // what the backend measures on this PC at its start is kept with the rest
                 g.cal_file = a.cal_file;
             }
             g.cal_model     = q4::cal_model_key(a.model);
+            if (g.kv_override) {
+                g.cal_model += "#kv" + a.kv;
+            }
+            if (g.kv_resident) g.cal_model += strf("#resident%d:%d", g.kv_resident, g.kv_prefetch);
+            if (g.kv_host_dma) g.cal_model += ":dma";
+            if (g.kv_resident && g.kv_host_register) g.cal_model += ":register";
             g.cal_engine    = q4::engine_version();
             g.cal_remeasure = a.recalibrate;
             return q4::make_gpu_backend(mm, g);
@@ -1415,6 +1581,10 @@ int run(int argc, char ** argv) {
                  "not work", (long long) ctx, hp.n_ctx_train));
     }
 
+    if (a.kv_override && (hp.head_dim != 256 || a.kv_override->tail > ctx)) {
+        return fail("packed KV requires 256-wide heads and a tail within the model context", 2);
+    }
+
     // the knobs (MAYA_Q4_SNAPSHOT_MIB's default is the backend's: one sequence at the full context)
     const int     snaps_env = (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
     const int     snaps     = a.prompt_cache >= 0 ? a.prompt_cache : snaps_env;  // (--prompt-cache wins)
@@ -1447,16 +1617,10 @@ int run(int argc, char ** argv) {
     // drafting (q4_draft_cal.h): what this start drafts with, measured once on this PC for auto
     q4::drafting_choice dc;
     dc.min_p = a.spec_min_p;
-    if (a.serve && a.parallel > 1) {
-        // work_multi() runs plain 1-token batched steps and never invokes spec_decoder (#1661): skip MTP load/cal
-        dc.mtp    = false;
-        dc.lookup = false;
+    if (a.serve && a.parallel > 1 && (a.drafting == "auto" || a.drafting == "off")) {
+        // Keep plain batching by default. Single-slot calibration does not measure parallel rounds.
         dc.window = 0;
-        dc.why    = "disabled under --parallel > 1 (plain batched decoding)";
-        if (a.drafting != "off") {
-            say("maya-qwen4moe: WARNING - --parallel > 1 runs plain batched decoding; --drafting " + a.drafting +
-                " is disabled and MTP weights/KV are not loaded");
-        }
+        dc.why    = "plain batched decoding under --parallel > 1";
     } else if (a.serve) {
         q4::drafting_request rq;
         rq.mode         = a.drafting;
@@ -1469,6 +1633,12 @@ int run(int argc, char ** argv) {
         rq.remeasure    = a.recalibrate;
         rq.n_ctx        = ctx;
         rq.model_key    = q4::cal_model_key(a.model);
+        if (a.kv_override) {
+            rq.model_key += "#kv" + a.kv;
+        }
+        if (a.kv_resident) rq.model_key += strf("#resident%d:%d", a.kv_resident, a.kv_prefetch);
+        if (a.kv_resident && a.kv_host_dma) rq.model_key += ":dma";
+        if (a.kv_resident && a.kv_host_register) rq.model_key += ":register";
         if (!a.mtp.empty()) {
             rq.model_key += "+" + q4::cal_model_key(a.mtp);
         }
@@ -1493,11 +1663,14 @@ int run(int argc, char ** argv) {
     // the backend
     std::unique_ptr<q4::backend> be;
     try {
-        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup);  // (CPU: n_seq_max = --parallel, as before)
+        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup || a.dflash2);
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }
     const q4::backend_info   bi = be->info();
+    if (a.dflash_tree && bi.gpus != 1) {
+        return fail("--dflash-tree needs one GPU (select one with --gpus)", 2);
+    }
     const q4::backend_memory bm = be->memory();
     // What the placement flags did, now that the backend is known: a start that was given cards uses the GPU backend
     // (or says why it cannot) - the line was printed before the backend existed and called every start the CPU one
@@ -1559,10 +1732,16 @@ int run(int argc, char ** argv) {
         q4::kld_options ko;
         ko.path   = a.kld;
         ko.save   = a.kld_save;
+        ko.tokens_only = a.kld_tokens;
         ko.chunks = a.chunks;
         ko.chunk  = a.prefill_chunk;
         try {
             const q4::kld_result r = q4::run_kld(*be, ko);
+            if (ko.tokens_only) {
+                say(strf("maya-qwen4moe: saved %lld reference rows from %lld chunks to %s in %.1f s",
+                         (long long) r.scored, (long long) r.chunks, ko.save.c_str(), r.ms / 1000.0));
+                return 0;
+            }
             const double scored = r.scored > 0 ? (double) r.scored : 1.0;
             std::cout << strf("KLD over %lld positions of %lld chunks: mean %.6f, median %.6f, p99 %.6f, max %.6f\n",
                               (long long) r.scored, (long long) r.chunks, r.kl, r.median, r.p99, r.max)
@@ -1719,7 +1898,15 @@ int run(int argc, char ** argv) {
             m->file().get("tokenizer.ggml.add_space_prefix", space_prefix);
         }
         try {
+            std::unique_ptr<q4::dflash_drafter> draft;
+            if (a.dflash2) {
+                draft.reset(new q4::dflash_drafter(*m, a.draft_model, threads, a.dflash_tree));
+                if (!be->dflash_taps()) return fail("DFlash2 needs mixed HC feature capture", 1);
+                io.trained = draft.get();
+                if (a.draft_window) io.window = a.draft_window;
+            }
             const q4::ids_run_result r = q4::run_ids(*be, io);
+            if (!r.draft_stats.empty()) say("DFlash2: " + r.draft_stats);
             std::string              line = "ids ";
             for (size_t i = 0; i < r.out.size(); ++i) {
                 line += (i ? "," : "") + std::to_string(r.out[i]);
@@ -1840,7 +2027,7 @@ int run(int argc, char ** argv) {
                            std::filesystem::u8path(a.model).filename().u8string().c_str(),
                            (unsigned long long) (ec ? 0 : fsz),
                            file_fingerprint(a.model, ec ? 0 : (uint64_t) fsz).c_str(), hp.arch.c_str(),
-                           bi.kv_type.c_str(), mtp_key.c_str());
+                           (a.kv_override ? a.kv : bi.kv_type).c_str(), mtp_key.c_str());
     }
 
     if (a.parallel > 1) {

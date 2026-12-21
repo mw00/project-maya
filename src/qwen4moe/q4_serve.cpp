@@ -940,10 +940,10 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
-    const bool        par_no_draft = opt.parallel > 1;
-    const std::string spec_str     = par_no_draft ? std::string("none") : token_safe(opt.spec);
-    const bool        mtp_on       = !par_no_draft && opt.mtp;
-    const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
+    const bool mtp_on    = opt.parallel > 1 ? opt.draft.mtp && bi.mtp : opt.mtp;
+    const bool lookup_on = opt.draft.lookup;
+    const std::string spec_str = opt.parallel <= 1 ? token_safe(opt.spec) :
+                                 mtp_on || lookup_on ? draft_choice_name(mtp_on, lookup_on) : "none";
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
                          "logit_bias=1 starts=1 think_soft=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
@@ -1380,6 +1380,10 @@ struct serve_session::impl {
         bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
+        std::vector<int32_t> live;           // decoder's view of the sequence, including provisional inputs
+        bool                 soft_close = false;
+        int32_t              think_prev = -1;
+        std::unique_ptr<spec_decoder> dec;
         uint64_t         used    = 0;       // when this slot was last used
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
@@ -2229,8 +2233,14 @@ struct serve_session::impl {
             tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
         }
         const auto hl = done_hits_lookups(s.c0, s.c0_dec, c1);
-        tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
+        const draft_stats dst = s.dec ? s.dec->stats() : draft_stats();
+        if (s.err.empty() && s.r.draft.on()) {
+            tail += dst.dp_line(std::to_string(rid) + " ") + "\n";
+        }
+        s.dec.reset();
+        tail += strf("DONE %lld %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
                      (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
+                     (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(),
                      (long long) s.reused, (unsigned long long) hl.first, (unsigned long long) hl.second);
         // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
         // cannot be stored for a request that has ended (a client that reuses the rid)
@@ -2358,6 +2368,106 @@ struct serve_session::impl {
         s.fresh = true;
     }
 
+    // All callbacks survive the turn. A slot owns its sampler, lookup history and rollback state until DONE.
+    void begin_drafts(mslot & s) {
+        s.live       = s.cv->live();
+        s.think_prev = s.live.empty() ? -1 : s.live.back();
+        s.soft_close = false;
+        decode_setup ds;
+        ds.be           = &be;
+        ds.seq          = s.cv->seq();
+        ds.live         = &s.live;
+        ds.smp          = s.smp.get();
+        ds.end_mask     = s.end_mask.data();
+        ds.prompt       = s.r.ids.data();
+        ds.n_prompt     = s.r.ids.size();
+        ds.max_new      = s.r.max_new;
+        ds.think_budget = s.r.think_budget;
+        ds.think_end    = s.r.think_end;
+        ds.think_also   = s.r.think_also;
+        ds.want_lp      = s.want_lp;
+        ds.cvec         = s.cvec_on;
+        ds.ablate       = s.ablate_on;
+        ds.draft        = s.r.draft;
+        ds.first_pos    = s.plan.next_pos;
+        ds.tag          = std::to_string(s.rid) + " ";
+        ds.stat_every   = opt.stat_every;
+        ds.emit         = [this](const std::string & line) { emit(line); };
+        ds.halted       = [this, &s] {
+            s.stopped_by = halted_rid(s.rid);
+            return s.stopped_by != halt::none || out_broken ? 1 : 0;
+        };
+        ds.wrap = [this, &s] { return s.soft_close || ch->wrap_of(s.rid); };
+        if (s.st_on) {
+            ds.shape = [this, &s](const float * row) -> const float * {
+                if (!s.st_on) {
+                    return row;
+                }
+                if (row != s.logits.data()) {
+                    s.logits.assign(row, row + n_vocab);
+                }
+                starts_mask(s);
+                return s.logits.data();
+            };
+        }
+        ds.wrote = [&s](int32_t tok) {
+            ++s.n_gen;
+            const gen_req & r = s.r;
+            if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
+                s.think_open = s.soft_close = false;
+            } else if (s.think_open && r.think_soft >= 0 && s.n_gen >= r.think_soft &&
+                       (in_table(r.think_stop, tok) ||
+                        (in_table(r.think_weak, tok) && !in_table(r.think_dig, s.think_prev)))) {
+                s.soft_close = true;
+            }
+            s.think_prev = tok;
+            if (s.st_on) {
+                s.st_written.push_back(tok);
+            }
+        };
+        ds.stat_extra = [this, &s] { return kv_stat() + tier_stat(s.c0_dec, s.n_gen); };
+        ds.sync_every = opt.snapshot_written;
+        ds.held = [&s](const std::vector<int32_t> & now) {
+            for (size_t i = s.cv->live().size(); i < now.size(); ++i) {
+                s.cv->written(now[i]);
+            }
+        };
+        s.dec.reset(new spec_decoder(ds));
+        s.dec->begin(s.logits.data());
+    }
+
+    void draft_done(mslot & s) {
+        if (!s.dec->done()) {
+            return;
+        }
+        if (!s.dec->halt_code()) {
+            s.finish = s.dec->finish_word();
+        }
+        s.dec->settle();
+        slot_end(s);
+    }
+
+    void draft_step(mslot & s, std::vector<append_entry> & batch, std::vector<mslot *> & owners, bool group) {
+        s.stopped_by = halted_rid(s.rid);
+        if (s.stopped_by == halt::none && !out_broken) {
+            if (!s.dec) {
+                s.fresh = false;
+                begin_drafts(s);
+            } else if (group) {
+                batch.push_back(s.dec->prepare_batch());
+                owners.push_back(&s);
+                return;
+            } else {
+                s.dec->round();
+            }
+            return draft_done(s);
+        }
+        if (s.dec) {
+            s.dec->settle();
+        }
+        slot_end(s);
+    }
+
     // One decode step: a token picked from the row, its T (and LP, STAT), then the end checks; else it is held for the
     // batched step (every conversation's token appended in one call)
     void decode_step(mslot & s) {
@@ -2478,10 +2588,44 @@ struct serve_session::impl {
                 }
             }
         }
+        // Only per-sequence windows survive another slot's verify. Keep the solo fast paths for one decoder.
+        const bool group = be.grouped_verify() &&
+                           std::count_if(slots.begin(), slots.end(), [](const auto & sp) { return !!sp->dec; }) > 1;
+        std::vector<append_entry> drafts;
+        owners.clear();
+        if (group) {
+            drafts.reserve(slots.size());
+            owners.reserve(slots.size());
+        }
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.fresh) {
+            if (s.rid < 0 || s.ph != mslot::ph::decode) {
+                continue;
+            }
+            if (s.r.draft.on()) {
+                run_step(s, [&] { draft_step(s, drafts, owners, group); });
+            } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });
+            }
+        }
+        if (!drafts.empty()) {
+            wd_req.store(owners.front()->rid);
+            const auto start = clk::now();
+            try {
+                be.append_batch(drafts);
+            } catch (const std::exception & e) {
+                for (auto * s : owners) slot_error(*s, e.what());
+                owners.clear();
+            } catch (...) {
+                for (auto * s : owners) slot_error(*s, "the grouped verify failed");
+                owners.clear();
+            }
+            const double ms = ms_between(start, clk::now());
+            for (auto * s : owners) {
+                run_step(*s, [&] {
+                    s->dec->finish_batch(ms);
+                    draft_done(*s);
+                });
             }
         }
         // the watchdog (1.6): a request it watched is over, and no other one is running, so there is nothing to watch
@@ -2499,6 +2643,8 @@ struct serve_session::impl {
         gen_req            tmp;
         std::vector<field> fs;
         std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fs, tmp);
+        tmp.draft.mtp    = tmp.draft.mtp && opt.draft.mtp && be.info().mtp;
+        tmp.draft.lookup = tmp.draft.lookup && opt.draft.lookup;
         if (rid < 0) {
             // (no valid numeric rid: no request to end; the engine says so as an engine-wide line, 3.4, and logs it)
             std::string bad_rid;

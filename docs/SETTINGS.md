@@ -1087,6 +1087,19 @@ that. It applies to prompts of ~3,700 new tokens or more, on one GPU (several GP
 | `MAYA_DS4_DRAFT_MAX` | off (0) | opt-in cost gate under `--parallel`. `N` (1 or more): at most N conversations draft in a step; with more wanting a draft the round drops every draft (a token of each), as it already does when no drafter group fits one pass. On a TP4 host with a CPU lane, drafting in groups gained 38% at one conversation but cost 8-21% aggregate at 4-8 conversations; `3` (the conversations one DSpark pass of 3 holds) kept the 1-2 conversation gain and restored the 6-8 conversation throughput to the drafting-off level |
 | `--suffix-draft` (maya-ds4) | 3 (on, NVIDIA and AMD) | (the dashboard's Models page: Prompt lookup) prompt lookup beside DSpark: where the answer repeats earlier context (code edits, quoted text), a round verifies the tokens that followed that earlier occurrence (up to 15, past DSpark's block) instead of DSpark's drafts, when its first token agrees with DSpark's and the measured round times and acceptance say it commits more tokens a millisecond. The same tokens (greedy: identical; sampled: every token still the model's own draw). 9 GPUs (RTX 3090 + 8x RTX 5060 Ti), Mix-256G, `--tp 8`: whole-file edits 84 -> 111 and 96 -> 144 tok/s, ordinary answers unchanged. Without DSpark (`--dspark none` or `off`, or a round after DSpark's drafts all fell below their confidence) the lookup's drafts are weighed against a plain step the same way: EXL3 3.5 bpw, `--tp 8`, no DSpark, a whole-file edit 48 -> 166 tok/s, a JSON list 57 -> 154, prose unchanged. The value is the shortest match it proposes from; `--suffix-draft 0` turns it off; a request's `strata_tune` `suffix_draft` (0/1) sets it for that request. On AMD its long verify windows (up to 16 tokens) do not always give the same bits as the short ones, so a greedy answer can take another word at a near-tie (the same quality); a Strix Halo with DSpark: a whole-file edit 46 -> 58 tok/s, ordinary answers unchanged |
 
+## DeepSeek: the link between two engines
+
+With `--mixed-gpus split` both engines run on the same PC. The launcher keeps their TCP link on `127.0.0.1`.
+For a split across PCs, set both addresses on the engine running `--part-serve`, or leave both unset.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `MAYA_POOL_BIND` | all IPv4 interfaces | Local IPv4 address to listen on, e.g. `192.0.2.2`. The front connects to this address with `--remote-part`. |
+| `MAYA_POOL_PEER` | any front | Source IPv4 address of the front as seen by the part, e.g. `192.0.2.1`. The part closes other connections and keeps listening. |
+
+Use numeric addresses, not host names, `0.0.0.0` or `255.255.255.255`. An incomplete or invalid pair stops the
+listener from starting. The address check neither authenticates the front nor encrypts the link; use a trusted network.
+
 ## DeepSeek: which way a prompt goes, and its buffers
 
 With every layer's experts on the flow (a GGUF's, read in place), a prompt goes through the chunked pass or through
@@ -3415,6 +3428,7 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 ## Qwen4-35B-A3B
 
 Qwen4-35B-A3B runs on `maya-qwen4moe`. Its full switch list is in [docs/qwen4moe/SWITCHES.md](qwen4moe/SWITCHES.md).
+See [Choosing the GPU cache](QWEN4.md#choosing-the-gpu-cache) for KVarN, FP16 tails and CUDA prefill.
 
 | Variable | Default | What it does |
 |---|---|---|

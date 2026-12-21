@@ -36,12 +36,14 @@
 namespace nc {
 namespace {
 inline void cpu_relax() {
-#if defined(_MSC_VER)
+#if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
-#elif defined(__x86_64__) || defined(_M_X64)
-    __builtin_ia32_pause();
+#elif defined(_M_ARM64) && defined(_MSC_VER)
+    __yield();
 #elif defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
 #endif
 }
 

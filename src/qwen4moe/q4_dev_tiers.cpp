@@ -168,6 +168,21 @@ uint64_t ring_bound(const q4::hparams & hp, const q4w_plan & q, int64_t t_cap) {
 
 }  // namespace
 
+void q4_stream_pins::reserve(uint64_t pages, uint64_t raw) {
+    if (pages > staging_limit() || raw > staging_limit() - pages) {
+        throw error("GPU backend: mapped streaming KV exceeds the pinned host memory budget of " + mib(limit));
+    }
+    mapped += pages + raw;
+}
+
+uint64_t q4_stream_pins::dma_size(uint64_t slot, uint64_t ring, uint64_t available) {
+    const uint64_t wanted = std::max<uint64_t>(slot, std::min<uint64_t>(256ull << 20, ring));
+    if (available < slot) {
+        throw error("GPU backend: no room to pin one expert staging slot");
+    }
+    return std::min(wanted, available) / slot * slot;
+}
+
 q4_mem_knobs q4_mem_knobs_env() {
     q4_mem_knobs k;
     if (const char * v = std::getenv("MAYA_Q4_GPU_VRAM_MIB"); v != nullptr && *v != 0) {
@@ -218,7 +233,19 @@ uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::
     if (di.integrated) {  // the device's memory is the host's: leave the system max(8 GiB, 8 % of RAM), and the
                           // reserve the user asked for
         const uint64_t keep = std::max<uint64_t>(8 * k_gib, mi.ram_total / 100 * 8);
-        u = std::min<uint64_t>(sub0(di.mem_free, vram_reserve), sub0(q4::os::usable_ram(mi), keep));
+        if (di.mem_total > mi.ram_total) {
+            // The device is shown more memory than the OS counts as RAM: one pool, reported twice. Windows on
+            // a unified-memory chip does exactly this - the RTX Spark N1X presents 110 GiB to CUDA and 30 GiB
+            // to the OS - so the host's figure is a slice of the device's bytes and must not cap the plan.
+            // q4g_ctx.cu's q4g_integrated_free applies the same rule (rt_total > ram_total: the device's own
+            // free figure, un-capped) and tests/qwen4moe/gpu/test_ctx.cpp asserts it: "31 GiB of RAM must not
+            // cap the carve-out". Capping here anyway made the plan depend on however much RAM happened to be
+            // free at the second of launch: one start kept 10134 of 10240 experts in VRAM, the next put all
+            // 10240 on the drive. Leave the system its margin beside the device's free memory instead.
+            u = sub0(di.mem_free, std::max(vram_reserve, keep));
+        } else {
+            u = std::min<uint64_t>(sub0(di.mem_free, vram_reserve), sub0(q4::os::usable_ram(mi), keep));
+        }
     } else {
         u = sub0(di.mem_free, vram_reserve);
     }
@@ -226,7 +253,14 @@ uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::
 }
 
 uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const std::string & kv_type,
-                                bool mtp) {
+                                bool mtp, int32_t resident) {
+    using F = q4::kv_format;
+    const F f = kv_type == "q8" ? F::q8 : kv_type == "f32" ? F::f32 : F::f16;
+    return q4_estimate_model_vram(m, std::max<int64_t>(n_ctx, 1), n_seq_max, {f, f}, mtp, 1, resident);
+}
+
+uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const q4::kv_config & cfg,
+                                bool mtp, int32_t max_append, int32_t resident) {
     const q4::hparams & hp = m.hp();
     q4w_options         wo;
     wo.mtp              = mtp;
@@ -237,16 +271,10 @@ uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_se
     for (uint64_t x : p.dev_bytes) {
         w_b += x;
     }
-    uint32_t kvt = q4::T_F16;
-    if (kv_type == "q8") {
-        kvt = q4::T_Q8_0;
-    } else if (kv_type == "f32") {
-        kvt = q4::T_F32;
-    }
-    const q4_kv_layout kl = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp, kvt);
+    const q4_kv_layout kl = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp, cfg, n_ctx, max_append, resident);
     const int64_t      pc = kl.page_cells > 0 ? kl.page_cells : 256;
     const int64_t      pg = (std::max<int64_t>(n_ctx, 1) + pc - 1) / pc;
-    const uint64_t     kv = kl.page_bytes * (uint64_t) std::max<int32_t>(n_seq_max, 1) * (uint64_t) pg;
+    const uint64_t     kv = kl.vram_per_slot((uint64_t) pg) * (uint64_t) std::max<int32_t>(n_seq_max, 1);
     // Per-model state, QSA indexer keys, verify window, and Tc=2048 prefill scratch margin (~3.5 GiB + kraw).
     uint64_t n_qsa = 0;
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
@@ -514,9 +542,12 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
                                                 (slots % 100) * (uint64_t) k.experts_vram_pct / 100);
     }
     s.pin_budget = pin_left(dev_other + std::min(budget, w_all));
+    const bool one_pool = di.integrated && di.mem_total > mi.ram_total;
     s.notes.push_back(std::string("device memory for the backend: ") + mib(s.usable) +
-                      (di.integrated ? " (integrated: min(GPU free - reserve, MemAvailable - max(8 GiB, 8 % of RAM)))"
-                                     : " (free less the reserve)") +
+                      (!di.integrated         ? " (free less the reserve)"
+                       : one_pool             ? " (integrated, one pool: GPU free less max(reserve, max(8 GiB, 8 % of RAM)); "
+                                                "the OS counts " + mib(mi.ram_total) + " of the same memory as RAM)"
+                                              : " (integrated: min(GPU free - reserve, MemAvailable - max(8 GiB, 8 % of RAM)))") +
                       (k.vram_cap > 0 ? ", capped by MAYA_Q4_GPU_VRAM_MIB" : ""));
     if (s.kv_vram_pages > 0 && s.kv_ram_pages > 0) {
         s.notes.push_back("KV pages hybrid: " + std::to_string(s.kv_vram_pages) + " in VRAM (" + mib(kv_vram_bytes) +
@@ -526,6 +557,10 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
                           (s.kraw_ram ? "; QSA raw keys in RAM (" + mib(need.kraw) + ")" : ""));
     } else if (s.kv_ram) {
         s.notes.push_back("KV pages in RAM: " + mib(need.kv) + " (pinned, read in place by the GPU)");
+    }
+    if (k.streaming) {
+        s.streaming.limit = s.pin_budget;
+        s.streaming.reserve(kv_ram_bytes, s.kraw_ram ? need.kraw : 0);
     }
     if (budget >= w_all && k.experts_vram_pct < 0) {  // every expert in VRAM
         s.budget      = UINT64_MAX;
@@ -708,6 +743,12 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     if (any_integrated) {
         s.pin_budget = sub0(s.pin_budget, integrated_takes);
     }
+    if (k.streaming) {
+        s.streaming.limit = s.pin_budget;
+        for (size_t d = 0; d < needs.size(); ++d) {
+            s.streaming.reserve(s.kv_ram[d] ? needs[d].kv : 0, s.kraw_ram[d] ? needs[d].kraw : 0);
+        }
+    }
     if (all_fit) {
         s.budget.assign((size_t) n_dev, UINT64_MAX);
         s.ram_experts = 0;
@@ -768,17 +809,18 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
 // ---------------------------------------------------------------------------------------------------------------
 
 q4_expert_tiers::q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                                 int n_threads, uint64_t pin_cap)
-    : ops_(ops), plan_(plan), pin_cap_(pin_cap) {
+                                 int n_threads, uint64_t pin_cap, q4_stream_pins streaming)
+    : ops_(ops), plan_(plan), pin_cap_(std::min(pin_cap, streaming.staging_limit())) {
     try {
-        build(T_cap, hot, n_threads);
+        build(T_cap, hot, n_threads, pin_cap);
+        pin_cap_ = std::min(pin_cap, streaming.limit);  // map_alloc may now consume the reservation
     } catch (...) {
         release_all();  // no destructor runs for a constructor that throws
         throw;
     }
 }
 
-void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads) {
+void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads, uint64_t test_cap) {
     q4w_plan &          plan = plan_;
     const q4::hparams & hp   = plan.m->hp();
     n_expert_              = hp.n_expert;
@@ -856,7 +898,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     const bool   force_unpin = (unp_env != nullptr && std::atoi(unp_env) != 0);
     // SYCL Level Zero on WSL2 supports full multi-GiB pinned host USM (aligned_alloc_host) with zero-copy GPU reads
     // and full cached CPU bandwidth, so it stays on the standard pinned RAM tier unless MAYA_Q4_WSL2_UNPIN=1 is set.
-    const bool   wsl2_unpin  = (is_wsl2 && pin_cap_ == UINT64_MAX && (!sycl_be || force_unpin));
+    const bool   wsl2_unpin  = q4_stream_pins::plain_experts(is_wsl2, sycl_be, force_unpin, test_cap);
     use_swap_pin_            = (is_wsl2 && sycl_be && plan_.drop_mmap);
     if (wsl2_unpin) {
         unpinned_.assign(n_all, 0);
@@ -941,7 +983,9 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
                     vram_ring_bytes_ = need_bytes;
                     ring_in_vram_    = true;
                     ring_dev_        = 0;
-                    const uint64_t want_dma = std::max<uint64_t>(sb, std::min<uint64_t>(256ull << 20, need_bytes));
+                    const uint64_t want_dma = pin_cap_ == UINT64_MAX
+                        ? std::max<uint64_t>(sb, std::min<uint64_t>(256ull << 20, need_bytes))
+                        : q4_stream_pins::dma_size(sb, need_bytes, pin_cap_ - pinned_);
                     dma_buf_         = static_cast<uint8_t *>(pin(want_dma));
                     dma_bytes_       = want_dma;
                     ring_slots_      = use_slots;
@@ -1812,8 +1856,11 @@ void q4_expert_tiers::release_all() noexcept {
     dma_bytes_ = 0;
     for (auto it = mapped_.rbegin(); it != mapped_.rend(); ++it) {
         try {
-            ops_.release(0, it->first, q4_mem::host_mapped);
+            ops_.release(it->dev, it->ptr, it->kind);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "maya-qwen4moe: mapped memory release failed: %s\n", e.what());
         } catch (...) {
+            std::fprintf(stderr, "maya-qwen4moe: mapped memory release failed\n");
         }
     }
     mapped_.clear();
@@ -1828,30 +1875,37 @@ void q4_expert_tiers::release_all() noexcept {
     host_mem_.clear();
 }
 
-void * q4_expert_tiers::pin(uint64_t bytes) {
+void * q4_expert_tiers::pin(uint64_t bytes, int register_dev) {
     const uint64_t n = std::max<uint64_t>(bytes, 16);
-    if (pin_cap_ != UINT64_MAX && pinned_ + n > pin_cap_) {
+    if (n > pin_cap_ - pinned_) {
         throw error("q4_expert_tiers: " + mib(n) + " more would pass the pin cap of " + mib(pin_cap_));
     }
-    void * p = ops_.alloc(0, (size_t) n, q4_mem::host_mapped);
-    mapped_.emplace_back(p, n);
+    const int dev = std::max(0, register_dev);
+    const q4_mem kind = register_dev < 0 ? q4_mem::host_mapped : q4_mem::host_registered;
+    void * p = ops_.alloc(dev, (size_t) n, kind);
+    try {
+        mapped_.push_back({p, n, dev, kind});
+    } catch (...) {
+        ops_.release(dev, p, kind);
+        throw;
+    }
     pinned_ += n;
     return p;
 }
 
 void q4_expert_tiers::unpin(void * p) {
     for (auto it = mapped_.begin(); it != mapped_.end(); ++it) {
-        if (it->first == p) {
-            pinned_ -= it->second;
+        if (it->ptr == p) {
+            ops_.release(it->dev, p, it->kind);
+            pinned_ -= it->bytes;
             mapped_.erase(it);
-            ops_.release(0, p, q4_mem::host_mapped);
             return;
         }
     }
 }
 
-void * q4_expert_tiers::map_alloc(uint64_t bytes) {
-    void * p = pin(bytes);
+void * q4_expert_tiers::map_alloc(uint64_t bytes, int register_dev) {
+    void * p = pin(bytes, register_dev);
     map_bytes_ += bytes;
     return p;
 }
