@@ -1758,7 +1758,6 @@ __global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size
         }
 }
 
-#if !defined(MAYA_USE_HIP)
 // Q8_0 GEMVs with the activations in registers (mv_reg; MAYA_IQ_MV_REG=0: mv_kernel / mv_heads_kernel, as before).
 // mv_kernel gives a row a warp, and every row's lanes read the activations again - each column's 32 int8 values and
 // their scale for each of the lane's sub-blocks: as many load instructions as the weights take for one column, three
@@ -1772,6 +1771,26 @@ __global__ void __launch_bounds__(kThreads) mv_heads_kernel(const MvJob b0, size
 // NS: sub-blocks a lane at most (rows of up to 1024 NS values)
 template <int NC>
 __device__ __forceinline__ void warp_sum_cols(float (&v)[NC]) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    auto add_xor = [&](auto fn) {
+        float t[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) t[c] = fn(v[c]);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+#if DS4_IQ_STRICT_FP
+            v[c] = fadd_no_fma(v[c], t[c]);
+#else
+            v[c] += t[c];
+#endif
+        }
+    };
+    add_xor([](float x) { return hip_xor16(x); });
+    add_xor([](float x) { return hip_xor8(x); });
+    add_xor([](float x) { return hip_xor4(x); });
+    add_xor([](float x) { return hip_xor2(x); });
+    add_xor([](float x) { return hip_xor1(x); });
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         float t[NC];
@@ -1786,6 +1805,7 @@ __device__ __forceinline__ void warp_sum_cols(float (&v)[NC]) {
 #endif
         }
     }
+#endif
 }
 // (bx of nbx: this block among the job's)
 template <int NC, int NS>
@@ -1887,7 +1907,6 @@ __global__ void __launch_bounds__(kThreads) mv_heads_reg_kernel(const MvJob b0, 
     b.y += (size_t) blockIdx.y * y_st;
     mv_reg_body<NC, NS>(b, (int) blockIdx.x, (int) gridDim.x);
 }
-#endif
 
 // mv_heads_kernel with RW short rows a warp, 32 / RW lanes a row - for heads whose rows are at most 32 / RW sub-blocks
 // (Hy4's attention k_b: 6, v_b: 16), where mv_heads_kernel leaves the lanes past a row's end idle at 0.0f and a warp
@@ -2620,9 +2639,12 @@ static bool mv56() {
     static const bool on = !(std::getenv("MAYA_IQ_MV56") && std::getenv("MAYA_IQ_MV56")[0] == '0');
     return on;
 }
-#if !defined(MAYA_USE_HIP)
 static bool mv_reg_on() {
+#if defined(MAYA_USE_HIP)
+    static const bool on = std::getenv("MAYA_IQ_MV_REG_HIP") && std::atoi(std::getenv("MAYA_IQ_MV_REG_HIP")) != 0;
+#else
     static const bool on = !(std::getenv("MAYA_IQ_MV_REG") && std::getenv("MAYA_IQ_MV_REG")[0] == '0');
+#endif
     return on;
 }
 // (the columns from which mv_reg is taken: a single column's GEMV waits on its weights, not on its activations - a
@@ -2715,7 +2737,6 @@ static bool mv_heads_reg_launch(const MvJob& b, int H, size_t ws, size_t xs, siz
 #undef MR_
     return false;
 }
-#endif
 // (a window of 9 to 16 columns in two launches - the first 8, then the rest - where one launch would be the 16-column
 //  kernel's: a row a warp, every column's activations read again for each row, a window of 10 tokens 28 ms where one
 //  of 8 is 18.5 on eight RTX 5060 Ti.  A column's sums are its own, whatever goes beside it: the same bits.
@@ -2726,7 +2747,6 @@ static bool mv_split16() {
 }
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wide = false) {
-#if !defined(MAYA_USE_HIP)
     if constexpr (T == kQ8_0)
         if (wide && max_c > 8 && max_c <= 16 && mv_reg_on() && mv_split16()) {
             Jobs A = J, B{};
@@ -2748,9 +2768,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (nb > 0) mv_nc<T>(B, nb, nb_n, nb_c, s, wide);
             return;
         }
-#endif
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
-#if !defined(MAYA_USE_HIP)
     if constexpr (T == kQ8_0)
         if (wide && mv_reg_on() && max_c <= 8 && max_c >= mv_reg_min()) {
             int max_k = 0;
@@ -2759,7 +2777,6 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_k > 1024 && max_k <= 2048 && mv_reg_launch<2>(J, nj, max_c, s)) return;
             if (max_k > 2048 && max_k <= 3072 && mv_reg_launch<3>(J, nj, max_c, s)) return;
         }
-#endif
     if constexpr (T == kQ6_K) {
         static const bool lpr8_on = [] {
             const char* v = std::getenv("MAYA_IQ_Q6_LPR8");
@@ -2961,7 +2978,6 @@ void mv_heads_rows_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, si
 }
 template <int T>
 void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t ys, cudaStream_t s, bool wide = false) {
-#if !defined(MAYA_USE_HIP)
     if constexpr (T == kQ8_0 || T == kQ6_K)
         if (b.ncol > 8 && b.ncol <= 16 && mv_reg_on() && mv_split16()) {   // (mv_nc's two launches: the same bits)
             MvJob a = b, c = b;
@@ -2974,21 +2990,18 @@ void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t 
             mv_heads_nc<T>(c, H, ws, xs, ds, ys, s, wide);
             return;
         }
-#endif
     if constexpr (kMvRows<T>) {
         const int nsb = b.k / 32;
         if (nsb <= 8 && b.n % 4 == 0 && mv_rows()) return mv_heads_rows_nc<T, 4>(b, H, ws, xs, ds, ys, s);
         if (nsb <= 16 && b.n % 2 == 0 && mv_rows()) return mv_heads_rows_nc<T, 2>(b, H, ws, xs, ds, ys, s);
     }
     const dim3 grid((unsigned) ((b.n + kWarps - 1) / kWarps), (unsigned) H);
-#if !defined(MAYA_USE_HIP)
     if constexpr (T == kQ8_0)
         if (wide && mv_reg_on() && b.ncol <= 8 && b.ncol >= mv_reg_min()) {
             if (b.k <= 1024 && mv_heads_reg_launch<1>(b, H, ws, xs, ds, ys, s)) return;
             if (b.k > 1024 && b.k <= 2048 && mv_heads_reg_launch<2>(b, H, ws, xs, ds, ys, s)) return;
             if (b.k > 2048 && b.k <= 3072 && mv_heads_reg_launch<3>(b, H, ws, xs, ds, ys, s)) return;
         }
-#endif
     if constexpr (T == kQ8_0)
         if (wide && mv56()) {
             if (b.ncol <= 1) pdl_launch(mv_heads_kernel<T, 1, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);

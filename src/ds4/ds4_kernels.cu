@@ -2,6 +2,7 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_kernels.cuh"
 #include "ds4_ar_plan.hpp"
+#include "ds4_bf16_ar.hpp"
 #include "ds4_cpu_prefill_state.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
@@ -5546,7 +5547,11 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int m = 0; m < nm; ++m) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+            const float4 p = m == mi ? x4[q] : ld_fresh_v(row(m) + q);
+#else
             const float4 p = m == mi ? x4[q] : ld_fresh(row(m) + q);
+#endif
             if (m == 0) v = p;
             else {
                 v.x = __fadd_rn(v.x, p.x);
@@ -5563,8 +5568,13 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
     if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
     __syncthreads();
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
+        if (q < c0 || q >= c1) x4[q] = ld_fresh_v(sum + q);
+#else
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
         if (q < c0 || q >= c1) x4[q] = ld_fresh(sum + q);
+#endif
 }
 
 // ar_rs_kernel with the rows and the sums in FP16 (DS4_AR_F16): half the bytes over PCIe.  Every member's partial is
@@ -5581,6 +5591,73 @@ __device__ __forceinline__ float4 from_h4(uint2 u) {
 __device__ __forceinline__ float4 sat4(float4 v) {   // (FP16's range: a partial past it saturates instead of inf)
     const float m = 65504.0f;
     return make_float4(fminf(fmaxf(v.x, -m), m), fminf(fmaxf(v.y, -m), m), fminf(fmaxf(v.z, -m), m), fminf(fmaxf(v.w, -m), m));
+}
+__device__ __forceinline__ uint2 to_bf4(float4 v) {
+    return make_uint2((uint32_t) maya::ds4::f32_to_bf16_rn(v.x) | ((uint32_t) maya::ds4::f32_to_bf16_rn(v.y) << 16),
+                      (uint32_t) maya::ds4::f32_to_bf16_rn(v.z) | ((uint32_t) maya::ds4::f32_to_bf16_rn(v.w) << 16));
+}
+__device__ __forceinline__ float4 from_bf4(uint2 u) {
+    return make_float4(maya::ds4::bf16_to_f32((uint16_t) (u.x & 0xffffu)),
+                       maya::ds4::bf16_to_f32((uint16_t) (u.x >> 16)),
+                       maya::ds4::bf16_to_f32((uint16_t) (u.y & 0xffffu)),
+                       maya::ds4::bf16_to_f32((uint16_t) (u.y >> 16)));
+}
+__global__ void __launch_bounds__(kThreads) ar_rs_bf16_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
+                                                              unsigned* bflags, int nm, int mi, int slot, int slots,
+                                                              unsigned seq) {
+    pdl_wait();
+    float4* x4 = (float4*) x;
+    const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int lo = blockIdx.x * per, hi = min(n4, lo + per), cs = (hi - lo + nm - 1) / nm;
+    auto rflag = [&](int m) { return bflags + (((size_t) m * slots + slot) * kArBlocks + blockIdx.x) * 8; };
+    auto sflag = [&](int m) {
+        return bflags + ((((size_t) nm + m) * slots + slot) * kArBlocks + blockIdx.x) * 8;
+    };
+    auto row = [&](int m) { return (uint2*) (rows + ((size_t) m * slots + slot) * stride); };
+    uint2* sum = (uint2*) (sums + (size_t) slot * stride);
+    if (lo < hi) {
+        uint2* mine = row(mi);
+        for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) mine[q] = to_bf4(x4[q]);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    __syncthreads();
+    const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
+    for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int m = 0; m < nm; ++m) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+            const uint2 u = m == mi ? to_bf4(x4[q]) : ld_fresh_v(row(m) + q);
+#else
+            const uint2 u = m == mi ? to_bf4(x4[q]) : ld_fresh(row(m) + q);
+#endif
+            const float4 p = from_bf4(u);
+            if (m == 0) v = p;
+            else {
+                v.x = __fadd_rn(v.x, p.x);
+                v.y = __fadd_rn(v.y, p.y);
+                v.z = __fadd_rn(v.z, p.z);
+                v.w = __fadd_rn(v.w, p.w);
+            }
+        }
+        const uint2 sb = to_bf4(v);
+        sum[q] = sb;
+        x4[q] = from_bf4(sb);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
+    __syncthreads();
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
+        if (q < c0 || q >= c1) x4[q] = from_bf4(ld_fresh_v(sum + q));
+#else
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
+        if (q < c0 || q >= c1) x4[q] = from_bf4(ld_fresh(sum + q));
+#endif
 }
 __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
                                                           unsigned* bflags, int nm, int mi, int slot, int slots,
@@ -5608,7 +5685,11 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int m = 0; m < nm; ++m) {
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+            const uint2 u = m == mi ? to_h4(sat4(x4[q])) : ld_fresh_v(row(m) + q);
+#else
             const uint2 u = m == mi ? to_h4(sat4(x4[q])) : ld_fresh(row(m) + q);
+#endif
             const float4 p = from_h4(u);
             if (m == 0) v = p;
             else {
@@ -5627,8 +5708,13 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
     if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
     __syncthreads();
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
+        if (q < c0 || q >= c1) x4[q] = from_h4(ld_fresh_v(sum + q));
+#else
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
         if (q < c0 || q >= c1) x4[q] = from_h4(ld_fresh(sum + q));
+#endif
 }
 
 // 16-byte uint4 coalesced PCIe version of ar_rs16_kernel (8 FP16 values/thread, half the PCIe transactions,
@@ -5990,8 +6076,13 @@ __global__ void ar_sum16_zc_kernel(float4* x, uint2* own, const uint2* rows, siz
     for (int q = q0 + blockIdx.x * blockDim.x + threadIdx.x; q < q1; q += gridDim.x * blockDim.x) {
         uint2 u[8];
 #pragma unroll
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+        for (int m = 0; m < 8; ++m)
+            if (m < nm) u[m] = m == mi ? own[q] : ld_fresh_v(rows + (size_t) m * rstride + q);
+#else
         for (int m = 0; m < 8; ++m)
             if (m < nm) u[m] = m == mi ? own[q] : ld_fresh(rows + (size_t) m * rstride + q);
+#endif
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
@@ -6025,8 +6116,13 @@ __global__ void ar_from16_zc_kernel(float4* x, const uint2* hsum, int n4, int q0
         }
         return;
     }
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    for (int q = r0 + blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+        if (q < q0 || q >= q1) x[q] = from_h4(ld_fresh_v(hsum + q));
+#else
     for (int q = r0 + blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
         if (q < q0 || q >= q1) x[q] = from_h4(ld_fresh(hsum + q));
+#endif
 }
 // allreduce_dma's FP32 wire (DS4_AR_F16=0): ar_sum16_zc_kernel and ar_from16_zc_kernel with the partials as they are,
 // summed in member order (ar_rs_kernel's arithmetic) - this member's from x, the others' read in place from host memory
@@ -6036,8 +6132,13 @@ __global__ void ar_sum_zc_kernel(float4* x, const float4* rows, size_t rstride, 
     for (int q = q0 + blockIdx.x * blockDim.x + threadIdx.x; q < q1; q += gridDim.x * blockDim.x) {
         float4 u[8];
 #pragma unroll
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+        for (int m = 0; m < 8; ++m)
+            if (m < nm) u[m] = m == mi ? x[q] : ld_fresh_v(rows + (size_t) m * rstride + q);
+#else
         for (int m = 0; m < 8; ++m)
             if (m < nm) u[m] = m == mi ? x[q] : ld_fresh(rows + (size_t) m * rstride + q);
+#endif
         float4 v = u[0];
 #pragma unroll
         for (int m = 1; m < 8; ++m) {
@@ -6053,8 +6154,13 @@ __global__ void ar_sum_zc_kernel(float4* x, const float4* rows, size_t rstride, 
 __global__ void ar_from_zc_kernel(float4* x, const float4* hsum, int n4, int q0, int q1, int r0) {
     pdl_wait();
     pdl_trigger();
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+    for (int q = r0 + blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+        if (q < q0 || q >= q1) x[q] = ld_fresh_v(hsum + q);
+#else
     for (int q = r0 + blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
         if (q < q0 || q >= q1) x[q] = ld_fresh(hsum + q);
+#endif
 }
 
 __global__ void ar_from16_kernel(float4* x, const uint2* __restrict__ h, int n4, int q0, int q1) {
@@ -8793,6 +8899,25 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             const char* e = std::getenv("DS4_AR_F16");
             return e == nullptr || std::atoi(e) != 0;   // (on unless DS4_AR_F16=0)
         }();
+        static const bool f16_prefill = [] {
+            const char* e = std::getenv("DS4_AR_F16_PREFILL");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        static const bool bf16_prefill = [] {
+            const char* e = std::getenv("DS4_AR_BF16_PREFILL");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+#if defined(MAYA_USE_HIP)
+        static const bool bf16_decode = [] {
+            const char* e = std::getenv("DS4_AR_BF16_DECODE");
+            if (e == nullptr) e = std::getenv("MAYA_DS4_AR_BF16_DECODE");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+#else
+        constexpr bool bf16_decode = false;
+#endif
+        const ArWire wire = select_ar_wire(n, bf16_prefill, bf16_decode, f16, f16_prefill);
+        const bool use_f16 = (wire == ArWire::kF16);
         static const bool q8_ar = [] {
             const char* e = std::getenv("DS4_AR_Q8");
             return e != nullptr && std::atoi(e) != 0;
@@ -8803,7 +8928,10 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
         }();
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kArBlocks, cdiv(n4, kThreads)));
-        if (f16 && ag_on && a.nm <= 4 && n <= a.ag_max_n) {
+        if (wire == ArWire::kBf16) {   // (full FP32 exponent range, half PCIe traffic)
+            pdl_launch(ar_rs_bf16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi,
+                       slot, a.slots, seq);
+        } else if (use_f16 && ag_on && a.nm <= 4 && n <= a.ag_max_n) {
             if (q8_ar && (n & 31) == 0 && (size_t) n <= a.stride && (((uintptr_t) x | (uintptr_t) a.data) & 15u) == 0) {
                 const int n32 = n >> 5;
                 const int b32 = std::max(1, std::min(kArBlocks, cdiv(n32, kThreads >> 3)));
@@ -8818,7 +8946,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
                 pdl_launch(ar_ag16_kernel<false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.bflags, a.nm, mi,
                            slot, a.slots, seq, HcPost());
             }
-        } else if (f16) {
+        } else if (use_f16) {
             if (q8_ar && (n & 31) == 0 && (size_t) n <= a.stride &&
                 (((uintptr_t) x | (uintptr_t) a.data | (uintptr_t) a.sums) & 15u) == 0) {
                 const int n32 = n >> 5;
@@ -8961,9 +9089,24 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
     // the H2D side by the SMs up to 4 members (16K-token prompt on 9 GPUs, --tp 4: 743 -> 785 tok/s), the copy
     // engine past that (--tp 8: 719 by the copy engine, 676 by the SMs); DS4_AR_ZC=0 / 1 / 2.. sets the most members
     const int zc_max = ds4_ar_zc_max_env();
-    // DS4_AR_F16=0: the FP32 partials (allreduce_dma_f32), as the decode's ar_rs_kernel then; else FP16 on the wire
+    // DS4_AR_F16=0: the FP32 partials (allreduce_dma_f32), unless DS4_AR_F16_PREFILL=1 opts prefill chunks into FP16
     const bool f32 = !ds4_ar_f16_env();
-    if (f32) {
+    static const bool f16_prefill = [] {
+        const char* e = std::getenv("DS4_AR_F16_PREFILL");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    static const bool bf16_prefill = [] {
+        const char* e = std::getenv("DS4_AR_BF16_PREFILL");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    // Gate prefill-only wire precision strictly on n >= 163840 (T >= 32 at dim=5120) so decode stays FP32.
+    if (bf16_prefill && n >= 163840 && a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {
+        const int ar_blocks = std::max(1, std::min(kArBlocks, cdiv(n4, kThreads)));
+        pdl_launch(ar_rs_bf16_kernel, ar_blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+        return;
+    }
+    const bool use_f16_prefill = f16_prefill && n >= 163840;
+    if (f32 && !use_f16_prefill) {
         allreduce_dma_f32(x, n, a, mi, seq, s, aux, zc_max);
         return;
     }
