@@ -7,7 +7,8 @@
    "covers": [
     "key:engine",
     "key:engine_kind",
-    "key:arch"
+    "key:arch",
+    "branch:serve/server.py:Service.metrics"
    ],
    "status": "done",
    "qwen4moe": [
@@ -312,6 +313,17 @@
    "sycl": "shared code; the SYCL backend is not built yet (4.7)",
    "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
    "tested_on": "-"
+  },
+  {
+   "id": "nc-kv-stage",
+   "feature": "NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)",
+   "covers": [
+    "setting:MAYA_NC_KV_STAGE",
+    "setting:MAYA_NC_KV_STAGE_ROWS",
+    "setting:MAYA_NC_KV_PIECES",
+    "setting:MAYA_NC_KV_IDX_HOST"
+   ],
+   "status": "n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming)"
   },
   {
    "id": "kv-spill",

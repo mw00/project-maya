@@ -3474,3 +3474,27 @@ unset.
 |---|---|---|
 | `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
 | `MAYA_NC_DRAFT_PROG_CONF=1` | `0` (off) | Opt-in progressive per-step confidence schedule for sampled MTP drafting (applied identically in both nucleus and full-row paths: step 1 capped at `0.22`, step 2 unchanged, step 3+ floored at `0.65`, still honouring `spec_n_min` free steps). Off by default so explicit and default `spec_min_p` thresholds are honoured verbatim; automatically ignored whenever `--spec-min-p` / `spec_min_p` is set explicitly or `--repeatable` / `MAYA_NC_REPEATABLE=1` is active. Note: enabling this changes the number of sampled draft proposals and therefore the RNG draw order for acceptance/residual sampling on fixed seeds, while preserving the exact target sampling distribution |
+
+## NemoChonk Nano: KV staging for long prompts (`MAYA_NC_KV_STAGE`, CUDA, opt-in)
+
+With `--kv-streaming on` the K / V rows live in pinned host RAM and only the newest `--kv-resident` rows sit in VRAM.
+A long prompt chunk then reads the selected history over PCIe row by row, which is slow. With `MAYA_NC_KV_STAGE=1`
+each prompt chunk copies the layer's history from the pinned copy into a VRAM staging buffer in large transfers, and
+the tensor-core attention kernels read it from there. When the history is larger than the buffer, it is streamed
+through the buffer in pieces: each query's selected positions are sorted once, every piece attends to the selected
+positions inside its own range, and the pieces are folded into one running softmax (FlashAttention's m, l, O), so the
+staging buffer stays a fixed size however long the context grows. Decode and prompts that fit in the resident window do
+not change, and nothing changes while `MAYA_NC_KV_STAGE` is unset. The planner holds the staging buffer in each GPU's
+budget up front, so the layer split / tensor-parallel shares are sized around it.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_KV_STAGE` | unset (off) | `1`: stage a prompt chunk's K / V history in VRAM as above. CUDA only (HIP and SYCL builds keep the per-row path); needs `--kv-streaming on`, not `--kv auto`. Opt-in because it holds VRAM per GPU and the pieces change the order of the softmax's sums (prompt answers can differ in the last bits; greedy output matched word for word in our checks) |
+| `MAYA_NC_KV_STAGE_ROWS` | 65536 (the whole context when `MAYA_NC_KV_PIECES=0`) | rows each GPU's staging buffer holds (capped at the context). With F16 K / V, 64K rows hold 64 MiB on each GPU (the engine logs it in its `kv-stage plan:` line). Raise it to stage a longer history whole; a smaller buffer costs more pieces per chunk, not more VRAM |
+| `MAYA_NC_KV_PIECES` | `1` (when staging is on) | `0`: no pieces, a history larger than the staging buffer is read per row from host RAM as without staging (an A/B switch). Pieces need F16 K / V (`--kv f16`), 256-wide heads and a CUDA GPU with tensor cores (sm_70 or newer); other layouts read per row |
+| `MAYA_NC_KV_IDX_HOST` | unset (off) | `1`: with `--kv-streaming on`, keep the indexer's key cache in host RAM too (frees its VRAM; the indexer then reads it over PCIe). Without it the planner moves it to host RAM only when the layer's KV would not fit |
+
+Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token context, K / V streamed,
+`--kv-resident 8192`: prompt reading at 337K tokens 491 tok/s with per-row host reads, 2,277 tok/s with
+`MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
+same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.

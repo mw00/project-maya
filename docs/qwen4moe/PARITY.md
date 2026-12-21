@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 824 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 715 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (715).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 175, serve/server.py 20, serve/models.py 60.
+- docs/SETTINGS.md: 828 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 60); 1 more names none and is not an item (`Models page: Refusal ablation`). 719 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (719).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 178, serve/server.py 21, serve/models.py 60.
 
-Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
+Rows: 116 (done 32, partial 23, planned 35, open 2, n/a 24).
 
 ## 2. The rows
 
@@ -101,6 +101,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `model-pack` | A converted pack directory as the model (--pack) | maya, ds4, mm3, hy4 | n/a: maya-qwen4moe reads the GGUF in place with --model (plan 5.2); serve/models.py's pack_of takes the in-place GGUF as for ik2 and ling (3B) | - | - | - | - | - | - | - |
 | `models-family` | serve/models.py per family: the settings shown and applied, the choices, the description, the trained context, the pack, CONTEXT_TESTED | maya, ds4, mm3, hy4, ik2, ling | done | `code:serve/models.py:qwen4moe`, `file:serve/test_qwen4moe_models.py` | `serve/test_qwen4moe_models.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `mtp-drafting` | MTP speculative decoding with the model's own head, a verify window of N drafts in one pass (--mtp, --mtp-max-t, --mtp-window, --mtp-check); INFO mtp, mtp_max | maya, hy4, ling | partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes | `key:mtp`, `gen:spec_mtp`, `gen:spec` | `tests/qwen4moe/test_draft.cpp`, `tools/test_qwen4moe_hw_validate.py` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9) |
+| `nc-kv-stage` | NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) | - | n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming) | - | - | - | - | - | - | - |
 | `numa` | NUMA placement of the CPU lane and its memory | maya, ds4, ik2 | partial: the OS layer reads the host's NUMA nodes, CPU groups and affinity and is tested (tests/qwen4moe/test_os.cpp test_numa / test_groups / test_affinity); nothing places the CPU lane or its memory yet - the layer is not linked into the engine: GPU backend (G12), 3A (NUMA placement) | `file:src/qwen4moe/q4_os.h` | `tests/qwen4moe/test_os.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `other-drafters` | Drafters with their own trained weights: DFlash / DFlash2 (maya), DSpark (ds4, mm3), DFly2 (hy4), ik2's drafter | maya, ds4, mm3, hy4, ik2, ling | n/a: each needs drafter weights trained for its model and none exists for Qwen4 (3A); maya-qwen4moe has the drafting rounds, the DP line's ds_* source and the layer tap (backend::tap_layers / tap_read, on the CPU backend) so that one can be added; INFO dspark, dflash, dfly2 are never written (PROTOCOL.md 8.1); --dflash is taken and ignored (a Models-page config) | - | - | - | - | - | - | - |
 | `parallel` | Several conversations at once (--parallel N, READY multi=, GEN rid=); batched rows per part; the server's MAYA_PAR_MAX; maya.py's parallel checks; INFO / STAT active, parallel | maya, ds4, mm3, hy4, ik2, ling | planned: GPU backend (G12), 3A (--parallel, several requests at once; batched rows per part) and 3B (maya.py: parallel); --parallel N is accepted today and runs one conversation (a NOTE says so) | `--parallel` | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
@@ -264,7 +265,7 @@ Drafting chosen at the start: --drafting auto\|on\|off (measured on the model's 
 
 - Flags: `--drafting` (hy4, ik2, ling)
 - INFO / STAT keys: `draft` (hy4), `drafting` (ik2), `spec` (maya, ling)
-- Branches: 12 in `maya.py:hy4_both_drafters`, `maya.py:hy4_engine_drafting`, `maya.py:keep_drafting`, `maya.py:set_drafting`, `serve/server.py:speculation_modes`
+- Branches: 14 in `maya.py:hy4_both_drafters`, `maya.py:hy4_engine_drafting`, `maya.py:keep_drafting`, `maya.py:set_drafting`, `serve/server.py:speculation_modes`
 
 ### ds4-internals
 
@@ -428,6 +429,7 @@ maya-hy4's own switches
 Who the engine is on its INFO lines: engine (its version), engine_kind, arch
 
 - INFO / STAT keys: `arch` (ling), `engine` (maya, ds4, mm3, hy4, ik2, ling), `engine_kind` (maya, ds4, mm3, hy4, ik2, ling)
+- Branches: 1 in `serve/server.py:Service.metrics`
 
 ### ik2-internals
 
@@ -527,7 +529,7 @@ maya.py's server command per family: the model flag, the missing-file check, the
 
 maya.py's setup per family: the family chosen, its title, set_up_<family>, the Intel gates in the setup, the model option - the qwen4moe family: choose_family (--model qwen4, --qwen4moe-quant, a folder or GGUF through tools/qwen4moe_detect.py), its title, set_up_qwen4moe's steps, the Intel gates and the model option
 
-- Branches: 37 in `maya.py:_set_up`, `maya.py:choose_model`, `maya.py:main`, `maya.py:model_option`, `maya.py:set_up_ds4`, `maya.py:set_up_ik2`, `maya.py:set_up_ling`, `maya.py:set_up_nemochonk`, `maya.py:set_up_qwen4moe`, `maya.py:set_up_qwen`, `maya.py:setup_title`
+- Branches: 38 in `maya.py:_set_up`, `maya.py:choose_model`, `maya.py:main`, `maya.py:model_option`, `maya.py:set_up_ds4`, `maya.py:set_up_ik2`, `maya.py:set_up_ling`, `maya.py:set_up_nemochonk`, `maya.py:set_up_qwen4moe`, `maya.py:set_up_qwen`, `maya.py:setup_title`
 
 ### layer-split
 
@@ -645,6 +647,12 @@ MTP speculative decoding with the model's own head, a verify window of N drafts 
 - Flags: `--mtp` (maya, hy4, ling), `--mtp-check` (ling), `--mtp-max-t` (maya), `--mtp-window` (maya)
 - INFO / STAT keys: `mtp` (maya, hy4, ling), `mtp_max` (maya)
 - docs/SETTINGS.md: 17 rows: `--mtp`, `--mtp`, `--mtp-max-t`, `HY4_MTP_FULL`, `HY4_MTP_Q4K`, `HY4_MTP_SYNC`, `MAYA_GLM_MTP_DECODE`, `MAYA_GLM_MTP_GGUF`, `MAYA_GLM_MTP_HEAD_SPLIT, MAYA_GLM_MTP_HEAD_SPLIT_CHECK`, `MAYA_GLM_MTP_KEEP`, `MAYA_GLM_MULTI_MTP`, `MAYA_GLM_MULTI_MTP_MAX`, `MAYA_GLM_MULTI_MTP_ROWS`, `MAYA_GLM_MULTI_MTP_VOCAB`, `MAYA_GLM_SPEC_HEAD`, `MAYA_GLM_SPEC_WIN`, `mtp_keep`
+
+### nc-kv-stage
+
+NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)
+
+- docs/SETTINGS.md: 4 rows: `MAYA_NC_KV_IDX_HOST`, `MAYA_NC_KV_PIECES`, `MAYA_NC_KV_STAGE`, `MAYA_NC_KV_STAGE_ROWS`
 
 ### numa
 
@@ -2540,6 +2548,15 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `--repeatable, MAYA_NC_REPEATABLE` | shared | repeatable |
 | `MAYA_NC_DRAFT_PROG_CONF` | shared | draft-length |
 
+#### NemoChonk Nano: KV staging for long prompts (`MAYA_NC_KV_STAGE`, CUDA, opt-in)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_KV_STAGE` | shared | nc-kv-stage |
+| `MAYA_NC_KV_STAGE_ROWS` | shared | nc-kv-stage |
+| `MAYA_NC_KV_PIECES` | shared | nc-kv-stage |
+| `MAYA_NC_KV_IDX_HOST` | shared | nc-kv-stage |
+
 ### 4.5 Branches on a family, an engine_kind or a program name
 
 Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of the file: the function, the condition (what it tests in brackets) and its row. Line numbers stay out of this file, so that an edit elsewhere in the file does not make it stale; `--json` gives them.
@@ -2606,6 +2623,8 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `refresh_mixed_builds` | `WIN or mixed_gpus_is_off(cfg.get("mixed_gpus")) or fam is None or cfg.get("mixed_exe") [family]` | - | mixed-vendors |
 | `maya.py` | `refresh_mixed_builds` | `fam != "nemochonk" [family]` | - | mixed-vendors |
 | `maya.py` | `refresh_mixed_builds` | `{"deepseek": "maya-ds4", "qwen4moe": "maya-qwen4moe", "nemochonk": "maya-nemochonk"}.get(fam, "maya") [lookup]` | ds4, maya, qwen4moe | mixed-vendors |
+| `maya.py` | `set_drafting` | `value in NEMOCHONK_DRAFT_CHOICES and fam != "nemochonk" [family]` | - | drafting-mode |
+| `maya.py` | `set_drafting` | `fam == "nemochonk" [family]` | - | drafting-mode |
 | `maya.py` | `set_drafting` | `fam == "qwen4moe" [family]` | qwen4moe | drafting-mode |
 | `maya.py` | `set_drafting` | `fam == "ling" [family]` | ling | drafting-mode |
 | `maya.py` | `set_drafting` | `fam == "ik2" [family]` | ik2 | drafting-mode |
@@ -2682,6 +2701,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `_set_up` | `intel and family == "glm" [family]` | maya | launcher-setup |
 | `maya.py` | `_set_up` | `FAMILY_TITLE.get(family, Q.MODEL.get(family, family)) [lookup]` | - | launcher-setup |
 | `maya.py` | `_set_up` | `Q.MODEL.get(family, family) [lookup]` | - | launcher-setup |
+| `maya.py` | `_set_up` | `family != "nemochonk" and getattr(a, "drafting", None) in NEMOCHONK_DRAFT_CHOICES [family]` | - | launcher-setup |
 | `maya.py` | `_set_up` | `config_family(prev) != family [family]` | - | launcher-setup |
 | `maya.py` | `_set_up` | `config_family(c) == family and c.get("backend", "cuda") == a.backend [family]` | - | launcher-setup |
 | `maya.py` | `_set_up` | `family == "deepseek" [family]` | ds4 | launcher-setup |
@@ -2733,6 +2753,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `child_env` | `models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env [family]` | qwen4moe | server-family |
 | `serve/server.py` | `speculation_modes` | `info.get("engine_kind") in ("ling", "nemochonk", "qwen4moe") and "spec" in info [engine_kind]` | ling, qwen4moe | drafting-mode |
 | `serve/server.py` | `Service._save_context` | `"--ctx" in args[:-1] and models.family(cfg) == "ling" [family]` | ling | server-family |
+| `serve/server.py` | `Service.metrics` | `engine.get("engine_kind") == "nemochonk" [engine_kind]` | - | identity |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |
 | `serve/server.py` | `ds4_one_gpu_switch_note` | `models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1 [family]` | ds4 | mixed-vendors |
 | `serve/server.py` | `main` | `len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2" [family]` | ik2 | layer-split |
