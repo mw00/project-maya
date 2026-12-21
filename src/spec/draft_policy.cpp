@@ -2,6 +2,7 @@
 #include "maya/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <vector>
@@ -31,6 +32,13 @@ constexpr double kOutlierW = 0.25;    // and then as this much of a round
 constexpr double kStale = 256.0;      // rounds without a measurement after which a size's cost is taken again
 constexpr double kTryOdds = 0.5;      // a size not known well enough is tried while its drafts all hold this often
 constexpr double kOddsDecay = 0.995;  // the block drafts' acceptance table: older drafts fade (per cell)
+constexpr double kFitDecay = 0.985;   // affine cost fit: older rounds fade (~67-round window)
+constexpr double kFitSpike = 1.5;     // cold-miss spike clamp relative to predicted round cost
+constexpr double kLamSpike = 4.0;     // glitch-only cap for throughput EMA (preserves true recurring SSD bursts)
+constexpr double kFitMinN = 8.0;      // minimum unweighted decayed observations before fitted slope & Dinkelbach
+constexpr double kFitMinVarX = 0.25;  // scale-invariant weighted variance of (rows - 1) for slope identifiability
+constexpr double kFitPriorSlope = 0.35; // initial slope ratio c1/c0 (matches kShape[2]-kShape[1]) before enough spread
+constexpr double kLamDecay = 0.98;    // global throughput EMA (tok/ms) for Dinkelbach sizing
 
 double unit(double c) { return c > 0.0 ? std::min(c, 1.0) : 0.0; }   // (NaN: 0)
 
@@ -146,6 +154,12 @@ void DraftPolicy::set_context(long long pos) {
                     cost_n_[(size_t) b][t] = 1.0;
                     last_[(size_t) b][t] = rounds_;
                 }
+            const Fit& sf = fit_[(size_t) src];
+            if (sf.n > 0.0 && sf.sw > 0.0 && fit_[(size_t) b].n == 0.0) {
+                const double sc = std::min(1.0, 2.0 / sf.n);
+                fit_[(size_t) b] = {sf.n * sc, sf.sw * sc, sf.sx * sc, sf.sxx * sc, sf.sy * sc, sf.sxy * sc,
+                                    sf.ew_tok * sc, sf.ew_ms * sc};
+            }
             break;
         }
     band_ = b;
@@ -172,16 +186,28 @@ bool DraftPolicy::stale(int rows) const {
     return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > kStale;
 }
 
-bool DraftPolicy::unsure(int rows) const { return cost_n_[(size_t) band_][rows] < kProbes || stale(rows); }
+bool DraftPolicy::fit_params(int band, double& c0, double& c1) const {
+    const Fit& f = fit_[(size_t) band];
+    if (!(f.n > 0.0) || !(f.sw > 0.0)) return false;
+    const double my = f.sy / f.sw, mx = f.sx / f.sw;
+    const double det = f.sw * f.sxx - f.sx * f.sx;
+    const double var_x = det / (f.sw * f.sw);
+    if (f.n >= kFitMinN && var_x > kFitMinVarX) {
+        c1 = (f.sw * f.sxy - f.sx * f.sy) / det;
+        c1 = std::clamp(c1, 0.0, my / std::max(mx, 1.0));
+        c0 = std::max(0.2 * my, my - c1 * mx);
+    } else {
+        c0 = my / (1.0 + kFitPriorSlope * mx);
+        c1 = kFitPriorSlope * c0;
+    }
+    return true;
+}
 
 double DraftPolicy::row_ms(int rows) const {
     rows = std::clamp(rows, 1, kMaxT);
-    double c = cost_ms(rows);
-    // (fewer rows never cost more than a larger size measured lately: an old or unlucky estimate of a small window
-    //  does not keep it out)
-    for (int u = rows + 1; u <= kMaxT; ++u)
-        if (cost_n_[(size_t) band_][u] > 0 && !stale(u)) c = std::min(c, cost_[(size_t) band_][u]);
-    return c;
+    double c0 = 0.0, c1 = 0.0;
+    if (fit_params(band_, c0, c1)) return c0 + c1 * (double) (rows - 1);
+    return cost_ms(rows);
 }
 
 double DraftPolicy::sample_cap(int rows) const {
@@ -207,8 +233,14 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
     if (base >= max_rows) return;   // (no row left for a draft)
     // the drafts in the order they are likeliest to hold, across the windows (a window's chain only falls, so its
     // own order is kept): for every size of the step, its first drafts are the most tokens that size can commit
+    const Fit& f = fit_[(size_t) band_];
+    const double var_x = f.sw > 0.0 ? (f.sw * f.sxx - f.sx * f.sx) / (f.sw * f.sw) : 0.0;
+    const bool fit_ready = f.n >= kFitMinN && var_x > kFitMinVarX;
+    const bool use_dink = fit_ready && f.ew_ms > 0.0 && f.ew_tok > 0.0;
+    const double lam = use_dink ? f.ew_tok / f.ew_ms : 0.0;
     std::vector<int> order;
-    double tok = fixed_tokens + n, best_v = tok / row_ms(base);
+    double tok = fixed_tokens + n;
+    double best_v = use_dink ? (tok - lam * row_ms(base)) : (tok / row_ms(base));
     int best_r = base;
     for (int r = base; r < max_rows;) {
         int bi = -1;
@@ -220,24 +252,17 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
         order.push_back(bi);
         ++at[(size_t) bi];
         tok += bq;
-        const double v = tok / row_ms(++r);
-        if (v > best_v) best_v = v, best_r = r;   // (the cost is not convex: every size is weighed)
+        ++r;
+        const double v = use_dink ? (tok - lam * row_ms(r)) : (tok / row_ms(r));
+        if (v > best_v) best_v = v, best_r = r;
     }
     const int planned = best_r - base;
     for (int j = 0; j < planned; ++j) ++rows[order[(size_t) j]];
-    // a size not known well enough (fewer than kProbes rounds, or none for kStale): the smallest one past the plan is
-    // tried, its rows the next drafts in that order, while each of them holds at least kTryOdds of the time - so a
-    // cost measured once in a slow stretch, or only guessed, cannot keep a size out for good (the drafts are verified
-    // either way: only this round's speed is at stake)
-    std::vector<int> probe(rows, rows + n);
-    for (int j = planned, r = best_r; j < (int) order.size(); ++j) {
-        const int i = order[(size_t) j];
-        if (q[i][probe[(size_t) i] - 1] < kTryOdds) break;
-        ++probe[(size_t) i];
-        if (unsure(++r)) {
-            std::copy(probe.begin(), probe.end(), rows);
-            return;
-        }
+    // While the affine slope is not yet identifiable (too few observations or low spread in rows), add one
+    // confident draft beyond the plan so the fit observes larger window sizes without per-bucket blacklisting.
+    if (!fit_ready && planned < (int) order.size()) {
+        const int i = order[(size_t) planned];
+        if (q[i][rows[i] - 1] >= kTryOdds) ++rows[i];
     }
 }
 
@@ -247,20 +272,44 @@ int DraftPolicy::window(const double* q, int n, int cap) const {
     return rows;
 }
 
-void DraftPolicy::observe_cost(int rows, double ms) {
+void DraftPolicy::observe_cost(int rows, double ms, double committed) {
     rows = std::clamp(rows, 1, kMaxT);
     rounds_ += 1.0;
-    if (!(ms > 0)) return;
+    if (!std::isfinite(ms) || !(ms > 0.0)) return;
+    // Smooth per-band affine fit c0 + c1*(rows - 1) with cold-burst clamping;
+    // mean-centered leverage damping attenuates rare T=16 lookup spikes without starving --parallel.
+    Fit& f = fit_[(size_t) band_];
+    const double x = (double) (rows - 1);
+    const double pred = f.n >= 4.0 ? row_ms(rows) : 0.0;
+    double ms_fit = ms;
+    double wf = 1.0;
+    if (pred > 0.0 && ms > kFitSpike * pred) {
+        ms_fit = kFitSpike * pred;
+        wf = kOutlierW;
+    }
+    const double dx = f.n >= 1.0 && f.sw > 0.0 ? std::max(0.0, x - f.sx / f.sw) : 0.0;
+    const double w_lev = wf / (1.0 + 0.20 * dx * dx);
+    f.n   = kFitDecay * f.n   + wf;
+    f.sw  = kFitDecay * f.sw  + w_lev;
+    f.sx  = kFitDecay * f.sx  + w_lev * x;
+    f.sxx = kFitDecay * f.sxx + w_lev * x * x;
+    f.sy  = kFitDecay * f.sy  + w_lev * ms_fit;
+    f.sxy = kFitDecay * f.sxy + w_lev * x * ms_fit;
+    if (std::isfinite(committed) && committed > 0.0) {
+        const double ms_lam = pred > 0.0 ? std::min(ms, kLamSpike * pred) : ms;
+        f.ew_tok = kLamDecay * f.ew_tok + committed;
+        f.ew_ms  = kLamDecay * f.ew_ms  + ms_lam;
+    }
+    // Also maintain raw per-size EMA for cost_text() diagnostics.
     double& c = cost_[(size_t) band_][rows];
     double& cn = cost_n_[(size_t) band_][rows];
-    // a stall, a cold read: twice what the size is known to cost at most, as a quarter of a round
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
     ms = std::min(ms, cap);
-    if (stale(rows)) {   // measured again after a long stretch: this round, not the old figure
+    if (stale(rows)) {
         c = ms;
         cn = kProbes;
     } else {
-        const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
+        const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));
         c = cn > 0 ? (1.0 - a) * c + a * ms : ms;
         cn += w;
     }
@@ -289,6 +338,16 @@ std::string DraftPolicy::cost_text() const {
                 row += b;
             }
         if (row.empty()) continue;
+        double c0 = 0.0, c1 = 0.0;
+        if (fit_params(k, c0, c1)) {
+            char fb[96];
+            const Fit& f = fit_[(size_t) k];
+            if (f.ew_ms > 0.0)
+                std::snprintf(fb, sizeof fb, " [fit %.1f+%.1f*(T-1) lam=%.1f/s]", c0, c1, 1000.0 * f.ew_tok / f.ew_ms);
+            else
+                std::snprintf(fb, sizeof fb, " [fit %.1f+%.1f*(T-1)]", c0, c1);
+            row += fb;
+        }
         s += (s.empty() ? "" : " | ") + std::string(kName[k]) + row;
     }
     return s;
