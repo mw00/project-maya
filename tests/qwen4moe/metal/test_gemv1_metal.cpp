@@ -12,6 +12,8 @@
 //              (FP32 x, so only FP32 rounding: per thread fewer than n / 256 + 8 roundings of a block dot, the 32-lane
 //              simd_sum and the SG partial sums, each of terms bounded by sum |w_i x_i|); two launches give the same
 //              bits; the epilogues bit for bit their CPU twin applied to the kernel's own plain output
+//   columns    set_fast(true), T = 2 to 8 (a verify step): every column bit for bit the T = 1 fast launch on that
+//              column, plain, with the col epilogue and with gathered columns
 //   bench      with Q4_GEMV1_BENCH=1 only: us per call at the decode shapes of Qwen4-35B-A3B, canonical and fast;
 //              weights rotated through 256 MB (no SLC reuse)
 // Without an Apple7 GPU under macOS 27 it skips (exit 77). Run from anywhere.
@@ -283,6 +285,66 @@ void test_fast(q4_dev_ops & ops, int n_out, int n_in) {
     }
 }
 
+// A verify step under set_fast: T columns (ldx n_in + 4, every column 16-byte aligned) through mm, each column
+// against the T = 1 launch on it
+void test_columns(q4_dev_ops & ops, int n_out, int n_in) {
+    const int            ldx = n_in + 4;
+    problem              p(ops, n_out, n_in);
+    std::vector<float>   xs((size_t) 8 * ldx);
+    for (float & v : xs) {
+        v = rnd_f(-1.0f, 1.0f);
+    }
+    dev_buf dx(ops, xs.size() * 4), dy(ops, (size_t) 8 * n_out * 4), d1(ops, (size_t) n_out * 4),
+        dcs(ops, 8 * 4), dcols(ops, 8 * 4);
+    float   cs[8];
+    int32_t cols[8];
+    for (int t = 0; t < 8; ++t) {
+        cs[t]   = 0.25f + 0.125f * (float) t;
+        cols[t] = 7 - t;
+    }
+    ops.copy(L, dx.p, xs.data(), xs.size() * 4);
+    ops.copy(L, dcs.p, cs, sizeof cs);
+    ops.copy(L, dcols.p, cols, sizeof cols);
+    std::vector<float> one((size_t) n_out), y((size_t) 8 * n_out);
+    for (int T : { 2, 3, 5, 8 }) {
+        for (int mode = 0; mode < 3; ++mode) {  // plain, col epilogue, gathered columns with the col epilogue
+            q4a_mm a = p.args(mode == 0 ? q4_epi_none : q4_epi_col, false, 0);
+            a.x      = dx.as<float>();
+            a.ldx    = ldx;
+            a.y      = dy.as<float>();
+            a.ldy    = n_out;
+            a.T      = T;
+            if (mode > 0) {
+                a.col_scale = dcs.as<float>();
+            }
+            if (mode == 2) {
+                a.cols = dcols.as<int32_t>();
+            }
+            ops.fill(L, dy.p, 0xff, (size_t) 8 * n_out * 4);
+            ops.mm(L, a);
+            ops.copy(L, y.data(), dy.p, y.size() * 4);
+            ops.sync(L);
+            size_t bad = 0;
+            for (int t = 0; t < T; ++t) {
+                const int ct = mode == 2 ? 7 - t : t;
+                q4a_mm    k  = p.args(mode == 0 ? q4_epi_none : q4_epi_col, false, 0);
+                k.x          = dx.as<float>() + (size_t) ct * ldx;
+                k.y          = d1.as<float>();
+                k.col_scale  = mode > 0 ? dcs.as<float>() + t : nullptr;
+                ops.mm(L, k);
+                ops.copy(L, one.data(), d1.p, one.size() * 4);
+                ops.sync(L);
+                for (int r = 0; r < n_out; ++r) {
+                    bad += same_bits(y[(size_t) ct * n_out + r], one[(size_t) r]) ? 0 : 1;
+                }
+            }
+            check(bad == 0, "columns " + shape_name(n_out, n_in) + " T " + std::to_string(T) +
+                                (mode == 0 ? " plain" : mode == 1 ? " epi col" : " gathered, epi col") + ": " +
+                                std::to_string(bad) + " cells differ from the T = 1 launch on the column");
+        }
+    }
+}
+
 void bench() {
     const std::pair<int, int> shapes[] = { { 512, 2048 },  { 260, 8192 },  { 64, 2048 },   { 2048, 512 },
                                            { 2048, 4096 }, { 12288, 2048 }, { 8192, 2048 } };
@@ -356,6 +418,9 @@ int main() {
         for (const auto & s : { std::pair<int, int>{ 40, 256 }, { 64, 512 }, { 37, 768 }, { 1, 2048 },
                                 { 260, 8192 }, { 1024, 2048 }, { 513, 4096 }, { 2049, 512 } }) {
             test_fast(*ops, s.first, s.second);
+        }
+        for (const auto & s : { std::pair<int, int>{ 512, 2048 }, { 40, 512 }, { 260, 8192 } }) {
+            test_columns(*ops, s.first, s.second);
         }
     }
     std::printf("test_gemv1_metal: %s (%d failures)\n", failures ? "FAILED" : "ok", failures);

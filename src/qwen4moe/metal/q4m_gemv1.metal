@@ -82,7 +82,8 @@ void q4m_gemv1f(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     if (base == nullptr) {
         return;  // the whole grid leaves
     }
-    const float *   x  = a.x + (int64_t) q4k_mm_col(a, 0) * a.ldx + 8 * (t & 3);
+    const int       c  = it.by();  // the column: a launch of T columns has a work-group row each (grid y = T)
+    const float *   x  = a.x + (int64_t) q4k_mm_col(a, c) * a.ldx + 8 * (t & 3);
     const int       ix = (int) (t >> 2);
     const uint8_t * rows[NR];  // the thread's 8 codes in block 0 of each row (rows past the end read the last row)
     for (int r = 0; r < NR; ++r) {
@@ -133,7 +134,7 @@ void q4m_gemv1f(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     }
     for (int r = 0; r < NR; ++r) {
         if ((int) t == r && r0 + r < a.w.n_out) {
-            q4k_mm_store<q4::T_Q8_0>(a, r0 + r, 0, sum[r]);
+            q4k_mm_store<q4::T_Q8_0>(a, r0 + r, c, sum[r]);
         }
     }
 }

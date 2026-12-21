@@ -338,12 +338,17 @@ void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
 }
 
 bool q4m_gemv1(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a, bool fast) {
-    if (a.T != 1 || a.w.type != q4::T_Q8_0 || a.w.experts != nullptr || ((uintptr_t) a.x & 15u) != 0u ||
-        (a.cols != nullptr && a.ldx % 4 != 0)) {
+    if (a.T < 1 || a.T > 8 || a.w.type != q4::T_Q8_0 || a.w.experts != nullptr || ((uintptr_t) a.x & 15u) != 0u ||
+        ((a.cols != nullptr || a.T > 1) && a.ldx % 4 != 0)) {
         return false;
     }
-    // the fast kernel only where it measured faster than the canonical one: outputs of up to 1024 rows
+    // the fast kernel only where it measured faster than the canonical one: outputs of up to 1024 rows. A verify
+    // step (T = 2 to 8) takes it too, a work-group row a column (grid y = T): each column the bits of the decode
+    // step's own launch
     fast = fast && a.w.n_out <= q4m_gemv_small_rows;
+    if (a.T > 1 && !fast) {
+        return false;
+    }
     if (!fast && a.w.n_in % 512 != 0) {
         return false;
     }
@@ -353,7 +358,7 @@ bool q4m_gemv1(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a, bool fas
     }
     const q4m_access acc = acc_mm(a);
     if (fast) {
-        o.launch(l, "q4m_gemv1f_Q8_0", q4m_grid{ (unsigned) a.w.n_out, 1u, 1u }, 32 * q4m_gemv1f_sg,
+        o.launch(l, "q4m_gemv1f_Q8_0", q4m_grid{ (unsigned) a.w.n_out, (unsigned) a.T, 1u }, 32 * q4m_gemv1f_sg,
                  (size_t) q4m_gemv1f_sg * sizeof(float), a, &acc);
         return true;
     }
