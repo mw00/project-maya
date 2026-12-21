@@ -263,6 +263,25 @@ class Dashboard(unittest.TestCase):
             s, _, _ = self.req("POST", path, body)
             self.assertEqual(s, 400, (path, body))
 
+    def test_apply_template(self):
+        """POST /apply-template renders messages through the loaded chat template without running inference."""
+        msgs = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "reasoning_content": "thought", "content": "reply"},
+            {"role": "user", "content": "second"},
+        ]
+        s, _, b = self.req("POST", "/apply-template", {"messages": msgs, "reasoning_effort": "high"})
+        self.assertEqual(s, 200)
+        j = json.loads(b)
+        self.assertIsInstance(j["prompt"], str)
+        messages, tools, kw = self.svc.chat_prompt({"messages": msgs, "reasoning_effort": "high"})
+        expected = str(self.svc.template.render(messages, tools=tools, **kw))
+        self.assertEqual(j["prompt"], expected)
+        for bad in ({}, {"messages": "not-a-list"}, {"messages": 123}):
+            s, _, _ = self.req("POST", "/apply-template", bad)
+            self.assertEqual(s, 400, bad)
+
     def test_peak_decode_speed(self):
         # the Monitor's peak decode: the fastest answer since the server started, of PEAK_MIN_TOKENS tokens or more
         from serve.server import PEAK_MIN_TOKENS
