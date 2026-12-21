@@ -21178,6 +21178,7 @@ class cuda_backend final : public backend {
             // MAYA_NC_KV_IDX_HOST=1: the indexer's keys of the whole context in pinned RAM too (at 1M they are 2.6 GiB
             // of VRAM, on every tensor-parallel card) - opt-in, the sparse blocks then read them through the streaming path
             kpi.idx_host_force = (env_flag("MAYA_NC_KV_IDX_HOST") == 1);
+            kv_mirror_on_      = (env_flag("MAYA_NC_KV_MIRROR") == 1) && kv_stream_req != 0;
             kpi.idx_resident_rows = idx_res_req;
             populate_kv_stream_device_layout(
                 kpi, pre_devs, mopt_sel, gpu0_fixed, ws_margin_n, helper_ws_margin, &mixed_bcfg);
@@ -28786,6 +28787,14 @@ class cuda_backend final : public backend {
     int64_t  ring_grow_cap_ = 0;     // the most a grow reached when it could not reach what it wanted (0: MAX)
     uint64_t ring_kv_per_dev_ = 0;   // the KV states of a sequence on one card (tensor-parallel: every sparse block's)
     uint64_t ring_demoted_ = 0;      // experts demoted for the ring, now
+    // MAYA_NC_KV_MIRROR=1 (with --kv-streaming): a prompt step past the ring copies the rows its kernels would read
+    // from pinned RAM (K, V and the indexer keys below the rings) into one VRAM buffer a card, in three contiguous
+    // copies, and the kernels read them there: the same rows, so the same arithmetic.  Without it each selected row
+    // crosses the card's link as its own small read (an 8K-token step at 400K positions: minutes).  The buffer grows
+    // with the sequence between steps (kv_mirror_fit), its room from free VRAM, then from the ring's demotable slabs.
+    bool                   kv_mirror_on_ = false;
+    std::vector<uint8_t *> kvm_buf_;
+    std::vector<uint64_t>  kvm_cap_;
     // The coldest experts of a block on a card, in one allocation of their own: a grow frees it whole, its experts
     // demoted; a shrink allocates it again and promotes them back.  slot_eid: the expert in a slot, -1 none
     struct RingEvSlab {
@@ -30831,14 +30840,74 @@ class cuda_backend final : public backend {
     // the size for it when a request starts below MIN (a new conversation, one cut back)
     void kv_ring_fit(int64_t len0, int64_t n_after) {
         ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: the ring's owners may change below)
-        if (ring_grow_max_ <= 0) { return; }
-        int64_t want = kv_ring_size_for(n_after);
-        if (want > kv_res_) {
-            if (ring_grow_cap_ > 0) { want = std::min(want, ring_grow_cap_); }
-            if (want > kv_res_) { kv_ring_resize(want); }
-        } else if (want < kv_res_ && len0 < ring_grow_min_) {
-            kv_ring_resize(want);
+        if (ring_grow_max_ > 0) {
+            int64_t want = kv_ring_size_for(n_after);
+            if (want > kv_res_) {
+                if (ring_grow_cap_ > 0) { want = std::min(want, ring_grow_cap_); }
+                if (want > kv_res_) { kv_ring_resize(want); }
+            } else if (want < kv_res_ && len0 < ring_grow_min_) {
+                kv_ring_resize(want);
+            }
         }
+        kv_mirror_fit(n_after);
+    }
+
+    // MAYA_NC_KV_MIRROR: the bytes a card's mirror needs for a sequence of n positions (the rows below the rings, at
+    // the f16 row size - the larger of f16 and q8 - and the indexer keys' when they live in RAM), and its growth:
+    // doubled from 128K rows up to the context less the ring.  A grow that finds no room leaves the mirror as it is
+    // (the prompt steps it does not cover read RAM as before).
+    uint64_t kv_mirror_bytes(int64_t rows) const {
+        const uint64_t rb = (uint64_t) (kv_row_bytes(1, D_) + kv_row_bytes(1, Vd_)) +
+                            (kv_idx_host_ ? (uint64_t) kv_row_bytes(idx_kv_mode(), Id_) : 0ull);
+        return (uint64_t) std::max<int64_t>(rows, 0) * rb;
+    }
+    void kv_mirror_fit(int64_t n_after) {
+        if (!kv_mirror_on_ || !kv_stream_on_ || kv_res_ <= 0) { return; }
+        const int64_t below = n_after - kv_res_;
+        if (below <= 0) { return; }
+        const int64_t most = std::max<int64_t>((int64_t) n_ctx_ - kv_res_, below);
+        int64_t rows = 131072;
+        while (rows < below && rows < most) { rows *= 2; }
+        rows = std::min(rows, most);
+        const uint64_t need = kv_mirror_bytes(rows);
+        if (kvm_buf_.size() != devs_.size()) { kvm_buf_.assign(devs_.size(), nullptr); kvm_cap_.assign(devs_.size(), 0); }
+        // the cards that hold sparse KV states of a live sequence
+        std::vector<uint8_t> has(devs_.size(), 0);
+        for (int32_t id : live_) {
+            for (const auto & kv : seqs_[(size_t) id]->kv) { if (kv.h_k) { has[(size_t) kv.di] = 1; } }
+        }
+        bool grow = false;
+        for (size_t di = 0; di < devs_.size(); ++di) { if (has[di] && kvm_cap_[di] < need) { grow = true; } }
+        if (!grow) { return; }
+        constexpr uint64_t kReserve = 256ull << 20;
+        drain_mixed_helper_if_needed();
+        if (ssd_late_.active) { resolve_ssd_late(devs_[0]); }
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+        clear_tp_graphs();
+        uint32_t n_dem = 0;
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            if (!has[di] || kvm_cap_[di] >= need) { continue; }
+            cudaSetDevice(devs_[di].runtime);
+            if (kvm_buf_[di]) { NCCK(cudaFree(kvm_buf_[di])); kvm_buf_[di] = nullptr; kvm_cap_[di] = 0; }
+            size_t f = 0, t = 0;
+            if (cudaMemGetInfo(&f, &t) != cudaSuccess) { (void) cudaGetLastError(); f = 0; }
+            const uint64_t avail = (uint64_t) f > kReserve ? (uint64_t) f - kReserve : 0ull;
+            if (need > avail && tp_mixed_ && (int) di < tp_n_) { kv_ring_demote((int) di, need - avail, n_dem); }
+            if (cudaMalloc(&kvm_buf_[di], (size_t) need) != cudaSuccess) {
+                (void) cudaGetLastError();
+                kvm_buf_[di] = nullptr;
+                std::fprintf(stderr, "maya-nemochonk: kv mirror: %.0f MiB did not allocate on card %zu; its prompt "
+                                     "steps read RAM\n", (double) need / 1048576.0, di);
+                continue;
+            }
+            kvm_cap_[di] = need;
+        }
+        cudaSetDevice(devs_[0].runtime);
+        std::fprintf(stderr, "maya-nemochonk: kv mirror: %lld rows (%.0f MiB a card) for %lld positions; %u experts "
+                             "demoted\n", (long long) rows, (double) need / 1048576.0, (long long) n_after, n_dem);
     }
 
     // a block whose experts can leave the cards: the helper reads any of them where the file is mapped, or the block
@@ -40149,6 +40218,27 @@ class cuda_backend final : public backend {
         const uint8_t * idx_ram  = kv.hd_idx_k;
         const int64_t   idx_res  = kv.hd_idx_k ? idx_res_ : 0;
         const int64_t   idx_nst  = use_d_pos0 ? (int64_t) T : pos0 + (int64_t) T;
+        // MAYA_NC_KV_MIRROR (a prompt step): the rows below the rings, from RAM into the card's mirror in three
+        // contiguous copies; the kernels read the mirror at the same row offsets (kv_row_ptr: row * row bytes)
+        if (kv_mirror_on_ && kv_stream_on_ && !use_d_pos0 && T >= 512 && kv.h_k && kv.h_v &&
+            (size_t) kv.di < kvm_buf_.size() && kvm_buf_[(size_t) kv.di]) {
+            const int64_t lo   = std::max<int64_t>(0, pos0 + (int64_t) T - kv_res);
+            const int64_t ilo  = (idx_res > 0 && kv.h_idx_k) ? std::max<int64_t>(0, idx_nst - idx_res) : 0;
+            const size_t  rbk  = kv_row_bytes(kv_mode, D_), rbv = kv_row_bytes(kv_mode, Vd_);
+            const size_t  rbi  = kv_row_bytes(idx_mode, Id_);
+            const size_t  bk   = (size_t) lo * rbk, bv = (size_t) lo * rbv, bi = (size_t) ilo * rbi;
+            if (lo > 0 && bk + bv + bi <= kvm_cap_[(size_t) kv.di]) {
+                uint8_t * m = kvm_buf_[(size_t) kv.di];
+                NCCK(cudaMemcpyAsync(m, kv.h_k, bk, cudaMemcpyHostToDevice, st));
+                NCCK(cudaMemcpyAsync(m + bk, kv.h_v, bv, cudaMemcpyHostToDevice, st));
+                k_ram = m;
+                v_ram = m + bk;
+                if (bi > 0) {
+                    NCCK(cudaMemcpyAsync(m + bk + bv, kv.h_idx_k, bi, cudaMemcpyHostToDevice, st));
+                    idx_ram = m + bk + bv;
+                }
+            }
+        }
         const int       qdim_loc = H_loc * (int) D_;
         const int       adim_loc = H_loc * (int) Vd_;
         const int       iqdim    = (int) (Ih_ * Id_);
