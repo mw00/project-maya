@@ -30892,9 +30892,23 @@ class cuda_backend final : public backend {
     // the ring for a sequence of n positions: MIN doubled until n and a margin fit, at most MAX
     int64_t kv_ring_size_for(int64_t n) const {
         const int64_t need = n + std::max<int64_t>(1024, n / 16);
+        return std::min(ring_steps_to(need), ring_grow_max_);
+    }
+    // MAYA_NC_KV_RING_STEP=N (positions): the rings grow in steps of N past MIN instead of doubling (a sequence just
+    // past a power of two no longer takes a ring twice its size, nor the experts that room demotes)
+    int64_t ring_step_ = [] {
+        const char * e = std::getenv("MAYA_NC_KV_RING_STEP");
+        const long long v = (e && *e) ? std::strtoll(e, nullptr, 10) : 0;
+        return (int64_t) (v >= 1024 ? v : 0);
+    }();
+    int64_t ring_steps_to(int64_t need) const {
         int64_t r = ring_grow_min_;
-        while (r < need && r < ring_grow_max_) { r *= 2; }
-        return std::min(r, ring_grow_max_);
+        if (ring_step_ > 0) {
+            if (need > r) { r += ((need - r + ring_step_ - 1) / ring_step_) * ring_step_; }
+            return r;
+        }
+        while (r < need) { r *= 2; }
+        return r;
     }
 
     // Before an append takes the sequence from len0 to n_after positions: a grow when it outgrows the ring; back to
@@ -30903,9 +30917,7 @@ class cuda_backend final : public backend {
     int64_t idx_ring_size_for(int64_t n) const {
         if (idx_grow_max_ <= 0 || idx_res_ <= 0) { return -1; }
         const int64_t need = n + std::max<int64_t>(1024, n / 16);
-        int64_t r = ring_grow_min_;
-        while (r < need && r < idx_grow_max_) { r *= 2; }
-        return std::min(r, idx_grow_max_);
+        return std::min(ring_steps_to(need), idx_grow_max_);
     }
 
     void kv_ring_fit(int64_t len0, int64_t n_after) {
