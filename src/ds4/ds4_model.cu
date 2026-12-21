@@ -11,6 +11,7 @@
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
+#include "ds4_slot_shared.hpp"
 #include "ds4_adapt.hpp"
 #include "ds4_ar_plan.hpp"
 #include "ds4_borrow.hpp"
@@ -15206,17 +15207,30 @@ struct Model::Impl {
             err = "the slot is cut short";
             return false;
         }
+        std::string slot_id_in;
         {
             std::string id((size_t) il, '\0');
             std::memcpy(id.data(), data + off, (size_t) il);
             off += (size_t) il;
             std::memcpy(&n, data + off, 8);
             off += 8;
-            if (id != slot_identity()) {
-                err = "another model's, or another engine version's, conversation";
+            slot_id_in = std::move(id);
+        }
+        bool trunk_only = false;
+        const std::string my_id = slot_identity();
+        if (slot_id_in != my_id) {
+            const bool shared_on = std::getenv("MAYA_DS4_SLOT_SHARED") != nullptr &&
+                                   std::atoi(std::getenv("MAYA_DS4_SLOT_SHARED")) > 0;
+            const bool compat = maya::ds4::slot_id_compat(slot_id_in, my_id, shared_on) &&
+                                L.size() > (size_t) g.n_mtp;
+            if (!compat) {
+                err = "another model's, or another engine version's, conversation (peer='" + slot_id_in +
+                      "' vs mine='" + my_id + "')";
                 return false;
             }
+            trunk_only = true;
         }
+        const size_t peer_layers = trunk_only ? (L.size() - (size_t) g.n_mtp) : L.size();
         if (n != (uint64_t) n_pos || n_pos <= 0 || n_pos > o.max_context || !room((size_t) n * 4)) {
             err = "the conversation's position is not this prompt's";
             return false;
@@ -15263,6 +15277,15 @@ struct Model::Impl {
             Layer& l = L[i];
             const Dev& d = devs[(size_t) l.dev];
             cudaSetDevice(d.id);
+            if (i >= peer_layers) {
+                // Trunk-only handover (mtp=0 -> mtp>0): zero-init DSpark sliding-window rings; verified trunk is intact.
+                const size_t z_wb = (size_t) g.win * win_rb();
+                for (int m = 0; m < l.nm; ++m) {
+                    Layer& lm = member(l, m);
+                    if (lm.win != nullptr) (void) cudaMemset(lm.win, 0, z_wb);
+                }
+                continue;
+            }
             uint64_t wb = 0, cn = 0;
             if (!room(8)) {
                 err = "the slot is cut short";
@@ -15376,6 +15399,14 @@ struct Model::Impl {
                 c.comp.resize(L.size() * 2);
                 for (size_t i = 0; i < L.size(); ++i) {
                     const size_t wb = (size_t) g.win * win_rb(), cb = L[i].c_kv ? (size_t) L[i].ratio * g.hd * 4 : 0;
+                    if (i >= peer_layers) {
+                        c.win[i].assign(wb, 0);
+                        if (cb > 0) {
+                            c.comp[2 * i].assign(cb / 4, 0.0f);
+                            c.comp[2 * i + 1].assign(cb / 4, 0.0f);
+                        }
+                        continue;
+                    }
                     if (!room(wb + 2 * cb)) {
                         err = "the slot is cut short";
                         return false;
