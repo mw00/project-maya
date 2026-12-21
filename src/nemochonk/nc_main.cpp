@@ -68,7 +68,7 @@ const char * const USAGE =
     "  --chw WxH                dimensions when --encode-image points to a raw float32 CHW file\n"
     "  --dump-embd FILE         write --encode-image output embeddings (u32 n_rows, u32 n_embd, float32 data)\n"
     "  --max-context, --ctx N   positions a conversation holds (default: min(32768, trained context))\n"
-    "  --kv auto|f16|q8|f32     KV cache format (default f16; auto: f16 up to 512K then in-place q8, indexer f16)\n"
+    "  --kv auto|f16|q8|seal4|f32 KV cache format (default f16; seal4: 4-bit FWHT-128 Lloyd-Max; auto: f16 -> q8)\n"
     "  --kv-streaming MODE      keep recent KV window in VRAM + full history in pinned RAM: auto (default), on, off\n"
     "  --kv-resident N          recent KV positions kept in VRAM when streaming (default: auto)\n"
     "  --backend cpu|cuda|hip|sycl the compute backend (default cpu)\n"
@@ -264,8 +264,8 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(v) || !to_int(v, 16, INT32_MAX, n)) { return f + " needs a number of positions from 16 up"; }
             a.max_context = n;
         } else if (f == "--kv") {
-            if (!value(v) || (v != "auto" && v != "f16" && v != "fp16" && v != "q8" && v != "f32")) {
-                return "--kv needs auto, f16, q8 or f32";
+            if (!value(v) || (v != "auto" && v != "f16" && v != "fp16" && v != "q8" && v != "seal4" && v != "f32")) {
+                return "--kv needs auto, f16, q8, seal4 or f32";
             }
             a.kv = v == "fp16" ? "f16" : v;
         } else if (f == "--kv-streaming") {

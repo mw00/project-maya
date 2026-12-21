@@ -75,6 +75,10 @@ inline uint64_t kv_stream_row_bytes(int mode, int64_t dim) {
     if (mode == 1) {
         return kv_stream_mul_sat(udim, sizeof(uint16_t));
     }
+    if (mode == 3 && (dim % 128) == 0) {
+        // Seal4: 1136 bytes per 16-token x 128-dim half-block = 71 bytes/token per 128 dims (142 B/tok at dim=256).
+        return kv_stream_mul_sat(udim / 128ull, 71ull);
+    }
     if ((dim % 32) == 0) {
         return kv_stream_mul_sat(udim / 32ull, 34ull);
     }

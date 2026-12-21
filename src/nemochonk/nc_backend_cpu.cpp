@@ -283,8 +283,9 @@ class cpu_backend final : public backend {
         if (o.kv == "auto") { r.kv_auto = true; r.kv_type = T_F16; }
         else if (o.kv == "f16") { r.kv_type = T_F16; }
         else if (o.kv == "q8") { r.kv_type = T_Q8_0; }
+        else if (o.kv == "seal4") { throw error("--kv seal4 is supported on GPU backends only"); }
         else if (o.kv == "f32") { r.kv_type = T_F32; }
-        else { throw error("--kv needs auto, f16, q8 or f32"); }
+        else { throw error("--kv needs auto, f16, q8, seal4 or f32"); }
         return r;
     }
 

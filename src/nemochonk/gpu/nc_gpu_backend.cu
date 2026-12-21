@@ -13,6 +13,7 @@
 #include "nc_model.h"
 #include "nc_quant.h"
 #include "nc_kv_stream_plan.h"
+#include "nc_kv_seal4.hpp"
 #include "nc_uma_plan.h"
 #include "nc_threads.h"
 #include "nc_tiers.h"
@@ -19879,9 +19880,18 @@ class cuda_backend final : public backend {
             kv_str_  = "auto";
         } else {
             kv_auto_ = false;
-            kv_mode_ = opt.kv == "f32" ? 0 : opt.kv == "f16" ? 1 : opt.kv == "q8" ? 2 : -1;
-            if (kv_mode_ < 0) { throw error("cuda backend: --kv needs auto, f16, q8 or f32"); }
-            kv_str_ = kv_mode_ == 0 ? "f32" : kv_mode_ == 1 ? "f16" : "q8";
+            kv_mode_ = opt.kv == "f32" ? 0 : opt.kv == "f16" ? 1 : opt.kv == "q8" ? 2 : opt.kv == "seal4" ? 3 : -1;
+            if (kv_mode_ < 0) { throw error("cuda backend: --kv needs auto, f16, q8, seal4 or f32"); }
+            kv_str_ = kv_mode_ == 0 ? "f32" : kv_mode_ == 1 ? "f16" : kv_mode_ == 2 ? "q8" : "seal4";
+            if (kv_mode_ == 3) {
+                if (D_ != 256 || Vd_ != 256 || (D_ % 128) != 0) {
+                    throw error("cuda backend: --kv seal4 requires head_dim == 256 and value_dim == 256");
+                }
+                const char * idx_env = std::getenv("MAYA_NC_IDX_KV");
+                if (idx_env && std::string(idx_env) == "f16") { idx_mode_seal4_ = 1; }
+                else if (idx_env && std::string(idx_env) == "q8") { idx_mode_seal4_ = 2; }
+                else { idx_mode_seal4_ = 2; }
+            }
         }
         kv_switch_ = 524288;
         if (const char * ev = std::getenv("MAYA_NC_KV_AUTO_THRESHOLD"); ev && *ev) {
@@ -20600,7 +20610,9 @@ class cuda_backend final : public backend {
             const kv_stream_plan_result kpr = plan_kv_streaming(kpi);
             if (kpr.enable) {
                 kv_stream_on_ = true;
-                kv_res_       = kpr.resident_rows;
+                kv_res_       = (kv_mode_ == 3)
+                                    ? std::max<int64_t>(256, (kpr.resident_rows + 15) & ~int64_t(15))
+                                    : kpr.resident_rows;
                 kv_idx_host_  = kpr.idx_host;
                 const uint64_t new_kv_vram_layer =
                     (kv_buf_bytes_for(kv_res_, D_) + kv_buf_bytes_for(kv_res_, Vd_) +
@@ -21053,7 +21065,7 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
-            if (tp_fits) {
+            if (tp_fits && kv_mode_ != 3) {
                 tp_ = true;
                 tp_n_ = N_dev;
                 tp_w_ = tp_w;
@@ -26305,9 +26317,25 @@ class cuda_backend final : public backend {
             NCCK(cudaMemset(g.conv_hist, 0, g.conv_bytes));
             NCCK(cudaMemset(g.s, 0, g.s_bytes));
         }
-        for (auto & kv : s.kv) { kv.n = 0; }
+        for (auto & kv : s.kv) {
+            kv.n = 0;
+            if (s.kv_mode == 3 && kv.seal4_aux) {
+                cudaSetDevice(devs_[(size_t) kv.di].runtime);
+                seal4_reset(kv.seal4, nullptr);
+            }
+        }
         s.mtp_kv.n = 0;
-        for (auto & kv : s.mtp_kv_tp) { kv.n = 0; }
+        if (s.kv_mode == 3 && s.mtp_kv.seal4_aux) {
+            cudaSetDevice(devs_[(size_t) s.mtp_kv.di].runtime);
+            seal4_reset(s.mtp_kv.seal4, nullptr);
+        }
+        for (auto & kv : s.mtp_kv_tp) {
+            kv.n = 0;
+            if (s.kv_mode == 3 && kv.seal4_aux) {
+                cudaSetDevice(devs_[(size_t) kv.di].runtime);
+                seal4_reset(kv.seal4, nullptr);
+            }
+        }
         s.mtp_pend_toks.clear();
         s.mtp_pend_from_pos0 = false;
         if (tp_) {
@@ -26344,6 +26372,34 @@ class cuda_backend final : public backend {
         const size_t rb_i = kv_row_bytes(idx_kv_mode(), Id_);
         auto copy_kv_st = [&](const SeqGpu::KvSt & ka, SeqGpu::KvSt & kb, int64_t n_rows) {
             kb.n = n_rows;
+            if (a.kv_mode == 3) {
+                cudaSetDevice(devs_[(size_t) ka.di].runtime);
+                const size_t aux_b = seal4_aux_bytes(1, (int) D_);
+                NCCK(cudaMemcpy(kb.seal4_aux, ka.seal4_aux, aux_b, cudaMemcpyDeviceToDevice));
+                if (n_rows <= 0) {
+                    seal4_reset(kb.seal4, nullptr);
+                    return;
+                }
+                const int64_t total_blks = seal4_blocks_for(n_rows);
+                if (kv_stream_on_) {
+                    const int64_t nv_blks = std::min<int64_t>(total_blks, ka.seal4.ring_blocks);
+                    const size_t pb = seal4_pool_bytes(nv_blks, 1, (int) D_);
+                    const size_t hpb = seal4_pool_bytes(total_blks, 1, (int) D_);
+                    NCCK(cudaMemcpy(kb.k, ka.k, pb, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaMemcpy(kb.v, ka.v, pb, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaDeviceSynchronize());
+                    std::memcpy(kb.h_k, ka.h_k, hpb);
+                    std::memcpy(kb.h_v, ka.h_v, hpb);
+                    if (kv_idx_host_) { std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i); }
+                    else { NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice)); }
+                } else {
+                    const size_t pb = seal4_pool_bytes(total_blks, 1, (int) D_);
+                    NCCK(cudaMemcpy(kb.k, ka.k, pb, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaMemcpy(kb.v, ka.v, pb, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
+                }
+                return;
+            }
             if (n_rows <= 0) { return; }
             cudaSetDevice(devs_[(size_t) ka.di].runtime);
             if (kv_stream_on_) {
@@ -26998,6 +27054,8 @@ class cuda_backend final : public backend {
             int di = 0;
             uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr;
             uint8_t * h_k = nullptr, * h_v = nullptr, * hd_k = nullptr, * hd_v = nullptr, * h_idx_k = nullptr;
+            void * seal4_aux = nullptr;
+            Seal4State seal4{};
             int64_t n = 0;
         };
         std::vector<GdpSt> gdp;
@@ -27028,10 +27086,11 @@ class cuda_backend final : public backend {
     static size_t kv_row_bytes(int mode, int64_t dim) {
         if (mode == 0) { return (size_t) dim * sizeof(float); }
         if (mode == 1) { return (size_t) dim * sizeof(uint16_t); }
+        if (mode == 3 && (dim % 128) == 0) { return seal4_per_tok_bytes(1, (int) dim); }
         if (dim % 32 == 0) { return (size_t) (dim / 32) * 34u; }
         return (size_t) dim * sizeof(uint16_t);
     }
-    int idx_kv_mode() const { return kv_auto_ ? 1 : kv_mode_; }
+    int idx_kv_mode() const { return kv_auto_ ? 1 : (kv_mode_ == 3 ? idx_mode_seal4_ : kv_mode_); }
     uint64_t kv_buf_bytes_for(int64_t cap_rows, int64_t dim) const {
         if (cap_rows <= 0) { return 0; }
         if (kv_auto_) {
@@ -27039,6 +27098,9 @@ class cuda_backend final : public backend {
             const int64_t f16_rows    = (safe_switch >= cap_rows - 16) ? cap_rows : (safe_switch + 16);
             return std::max<uint64_t>(kv_stream_mul_sat((uint64_t) f16_rows, (uint64_t) kv_row_bytes(1, dim)),
                                       kv_stream_mul_sat((uint64_t) cap_rows, (uint64_t) kv_row_bytes(2, dim)));
+        }
+        if (kv_mode_ == 3 && (dim % 128) == 0) {
+            return (uint64_t) seal4_pool_bytes(seal4_blocks_for(cap_rows), 1, (int) dim);
         }
         return kv_stream_mul_sat((uint64_t) cap_rows, (uint64_t) kv_row_bytes(kv_mode_, dim));
     }
@@ -27131,6 +27193,7 @@ class cuda_backend final : public backend {
     uint32_t n_layer_ = 0, n_exp_ = 0, k_ = 0, topk_ = 0;
     float rms_eps_ = 0, ln_eps_ = 0, attn_scale_ = 0, idx_scale_ = 0;
     int kv_mode_ = 0;
+    int idx_mode_seal4_ = 2;
     bool kv_auto_ = false;
     int64_t kv_switch_ = 524288;
     bool kv_stream_on_ = false;
@@ -28276,6 +28339,13 @@ class cuda_backend final : public backend {
     void truncate_kv_st(SeqGpu::KvSt & kv, int64_t new_n, int mode, cudaStream_t stream = 0) {
         if (new_n < 0) { new_n = 0; }
         const int64_t old_n = kv.n;
+        if (mode == 3) {
+            if (new_n < old_n && kv.seal4_aux) {
+                seal4_rewind_host(kv.seal4, new_n, stream);
+            }
+            kv.n = new_n;
+            return;
+        }
         if (kv_stream_on_ && new_n < old_n) {
             restore_kv_ring_slots(kv, new_n, old_n, mode, stream);
         }
@@ -28395,6 +28465,14 @@ class cuda_backend final : public backend {
                 NCCK(cudaMalloc(&kv.idx_k, ib ? ib : 1u));
                 if (ib) { NCCK(cudaMemset(kv.idx_k, 0, ib)); }
             }
+            if (kv_mode_ == 3) {
+                const size_t aux_b = seal4_aux_bytes(1, (int) D_);
+                NCCK(cudaMalloc(&kv.seal4_aux, aux_b));
+                NCCK(cudaMemset(kv.seal4_aux, 0, aux_b));
+                const int64_t rblks = kv_stream_on_ ? seal4_blocks_for(kv_res_) : 0;
+                seal4_assign_aux(kv.seal4, kv.k, kv.v, kv.hd_k, kv.hd_v, kv.seal4_aux, 1, (int) D_, rblks);
+                seal4_reset(kv.seal4, nullptr);
+            }
         };
         if (tp_) {
             for (uint32_t il = 0; il < n_layer_; ++il) {
@@ -28479,6 +28557,7 @@ class cuda_backend final : public backend {
             if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
             if (kv.h_k) { cudaFreeHost(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
             if (kv.h_v) { cudaFreeHost(kv.h_v); kv.h_v = nullptr; kv.hd_v = nullptr; }
+            if (kv.seal4_aux) { cudaFree(kv.seal4_aux); kv.seal4_aux = nullptr; kv.seal4 = Seal4State{}; }
             if (kv.h_idx_k) {
                 cudaFreeHost(kv.h_idx_k);
                 kv.h_idx_k = nullptr;
@@ -28771,6 +28850,9 @@ class cuda_backend final : public backend {
         }
         const int kv_m = st.kv_mode;
         const int idx_m = idx_kv_mode();
+        if (kv_m == 3) {
+            throw error("sequence state: serialization with --kv seal4 is not implemented yet");
+        }
         const size_t rb_k = kv_row_bytes(kv_m, D_);
         const size_t rb_v = kv_row_bytes(kv_m, Vd_);
         const size_t rb_i = kv_row_bytes(idx_m, Id_);
@@ -35293,7 +35375,14 @@ class cuda_backend final : public backend {
                 }
             }
             const int32_t * sel_d = do_sel ? w.sel : nullptr;
-            if (fast_mqa) {
+            if (mode == 3 && fast_mqa) {
+                const int s_splits = (tb >= 16) ? 1 : std::min(8, kMqaSplits);
+                float * s_scr = (s_splits > 1) ? w.mqa_part_o : nullptr;
+                seal4_attn_256(kv.seal4, w.qkv + (size_t) t0 * (size_t) qdim_loc, sel_d,
+                               tb, H_loc, 1, (int) topk_, attn_scale_, pos0, d_p, t0,
+                               do_sel, s_splits, s_scr, w.attn_out + (size_t) t0 * (size_t) adim_loc, st);
+                NCCK(cudaGetLastError());
+            } else if (fast_mqa) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma    = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
                 static const bool sparse_splitk  = (env_flag("MAYA_NC_SPARSE_MQA_SPLITK") != 0);
@@ -35466,14 +35555,26 @@ class cuda_backend final : public backend {
         uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
         uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
-        NCCK(cudaGetLastError());
-        if (!use_d_pos0) { kv.n = pos0 + T; }
+        if (mode == 3) {
+            if (use_d_pos0 || T <= 16) {
+                seal4_append_dev(kv.seal4, w.k, w.v, T, pos0, d_p, 1, (int) D_, st);
+            } else {
+                seal4_append_host(kv.seal4, w.k, w.v, T, pos0, 1, (int) D_, st);
+            }
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+            NCCK(cudaGetLastError());
+            if (!use_d_pos0) { kv.n = pos0 + T; }
+        } else {
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+            NCCK(cudaGetLastError());
+            if (!use_d_pos0) { kv.n = pos0 + T; }
+        }
 
 #if defined(MAYA_USE_HIP)
         static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
