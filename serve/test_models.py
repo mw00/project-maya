@@ -478,7 +478,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.settings_of(f16)["kv"], "f16")
         back = M.apply(f16, {"kv": "int8"})                            # (the setup's own name for Q8_0)
         self.assertEqual((M.flag(back["args"], "--kv"), M.settings_of(back)["kv"]), ("q8", "q8"))
-        for bad, why in (({"kv": "q4_0"}, "KV cache"), ({"parallel": 2}, "one request at a time"),
+        for bad, why in (({"kv": "q4_0"}, "KV cache"),
                          ({"context": 2000000}, "Context size")):
             with self.assertRaises(ValueError, msg=str(bad)) as e:
                 M.apply(cfg, bad)

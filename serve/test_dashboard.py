@@ -1502,9 +1502,10 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn("never too big to offer", model["Fit"][1])
         self.assertEqual(model["Drafting"][0], "--drafting auto")
         self.assertIn("The CPU backend drafts nothing yet", model["Drafting"][1])
-        self.assertTrue(model["Images"][1].startswith("Coming soon: Qwen4-35B-A3B reads text only"))
-        self.assertTrue(model["Answers at once"][1].startswith("Coming soon"))
-        self.assertIsNone(model["Images"][0])                               # (no switch, no flag: nothing to set yet)
+        self.assertEqual(model["Images"][0], "--mmproj")                       # (a switch now: the vision tower is in the engine)
+        self.assertIn("without its vision projector", model["Images"][1])            # (this config was set up without --mmproj)
+        self.assertEqual(model["Answers at once"][0], "--parallel")
+        self.assertIn("Up to 8", model["Answers at once"][1])
         self.assertIn("The engine runs on the CPU here", mem["GPUs"][1])
         self.assertIn("The engine runs on the CPU here", mem["VRAM kept free"][1])
         self.assertIn("FP32, 47,376 bytes a context token", mem["KV cache"][1])
@@ -1527,17 +1528,17 @@ console.log(JSON.stringify(out));""", fields=True)
         js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         body = js[js.index("function qwen4moeFields"):js.index("\n}\n", js.index("function qwen4moeFields"))]
         flags = {a or b for a, b in re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body)}
-        self.assertEqual(flags, {"--drafting", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertEqual(flags, {"--drafting", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
         # (each one a flag maya-qwen4moe takes - its own usage text - and a setting the server writes for it)
         usage = (ROOT / "src/qwen4moe/q4_main.cpp").read_text(encoding="utf-8")
         for f in flags | {"--max-context", "--gpus"}:
             self.assertRegex(usage, r'"  [^"]*' + re.escape(f) + r"\b", f)
         self.assertIn("contextRow(", body)                                  # (--max-context)
         self.assertIn("gpus,", body)                                        # (--gpus: the GPUs row)
-        for word in ("--parallel", "--vision", "--mmproj", "--tp", "--ple", "--mtp", "Switch", "Stepper", "Tensor"):
+        for word in ("--vision", "--tp", "--ple", "--mtp", "Tensor"):
             self.assertNotIn(word, body)
         from serve import models as M
-        sent = {"context", "draft", "gpus", "kv", "reserve_gb", "prefill_chunk", "cpu_threads"}
+        sent = {"context", "images", "draft", "gpus", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads"}
         self.assertTrue(sent <= set(M.QWEN4MOE_KEYS))
         self.assertEqual(M.QWEN4MOE_KV, ("q8", "f16"))                    # (int8 first: the default)
         self.assertEqual(M.QWEN4MOE_CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
@@ -1711,9 +1712,9 @@ console.log(JSON.stringify({
         self.assertFalse(got["onHip"])
         self.assertEqual(got["backCpu"], "CPU")
         self.assertEqual(got["backHip"], "HIP")
-        for want in ("--drafting auto", "--mmproj", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
+        for want in ("--drafting auto", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
             self.assertIn(want, got["flags"])
-        for forbid in ("--dspark", "--mmap-experts", "--tp", "--parallel"):
+        for forbid in ("--dspark", "--mmap-experts", "--tp"):
             self.assertNotIn(forbid, got["flags"])
         self.assertEqual(got["tierKeys"], ["ram_fetch", "disk", "promo"])
         self.assertEqual(got["tipCpu"], "")
