@@ -14160,7 +14160,18 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
                 const int k_id = s_idx[row];
                 uint4 kv = make_uint4(0u, 0u, 0u, 0u);
                 if (k_id >= 0) {
-                    if constexpr (MODE == 1) {
+                    if constexpr (MODE == 0) {
+                        const float4 * p = reinterpret_cast<const float4 *>(
+                            reinterpret_cast<const float *>(k_cache) + (size_t) k_id * 256u + d_blk + lc_kv);
+                        const float4 a = __ldg(p);
+                        const float4 b = __ldg(p + 1);
+                        alignas(16) __half2 h[4];
+                        h[0] = __floats2half2_rn(a.x, a.y);
+                        h[1] = __floats2half2_rn(a.z, a.w);
+                        h[2] = __floats2half2_rn(b.x, b.y);
+                        h[3] = __floats2half2_rn(b.z, b.w);
+                        kv = *reinterpret_cast<const uint4 *>(h);
+                    } else if constexpr (MODE == 1) {
                         kv = __ldg(reinterpret_cast<const uint4 *>(
                             reinterpret_cast<const __half *>(k_cache + (size_t) k_id * 512u) + d_blk + lc_kv));
                     } else {
@@ -14232,7 +14243,19 @@ __global__ __launch_bounds__(128, 4) void mqa_sparse_prefill_256_wmma_kernel(
                 const int k_id = s_idx[row];
                 uint4 vv = make_uint4(0u, 0u, 0u, 0u);
                 if (k_id >= 0) {
-                    if constexpr (MODE == 1) {
+                    if constexpr (MODE == 0) {
+                        const int d_blk = db * 64;
+                        const float4 * p = reinterpret_cast<const float4 *>(
+                            reinterpret_cast<const float *>(v_cache) + (size_t) k_id * 256u + d_blk + lc_kv);
+                        const float4 a = __ldg(p);
+                        const float4 b = __ldg(p + 1);
+                        alignas(16) __half2 h[4];
+                        h[0] = __floats2half2_rn(a.x, a.y);
+                        h[1] = __floats2half2_rn(a.z, a.w);
+                        h[2] = __floats2half2_rn(b.x, b.y);
+                        h[3] = __floats2half2_rn(b.z, b.w);
+                        vv = *reinterpret_cast<const uint4 *>(h);
+                    } else if constexpr (MODE == 1) {
                         const int d_blk = db * 64;
                         vv = __ldg(reinterpret_cast<const uint4 *>(
                             reinterpret_cast<const __half *>(v_cache + (size_t) k_id * 512u) + d_blk + lc_kv));
@@ -38842,7 +38865,8 @@ class cuda_backend final : public backend {
             const int32_t * sel_d = do_sel ? w.sel : nullptr;
             if (mode == 3 && fast_mqa) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-                static const bool no_mqa_wmma = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
+                static const bool no_mqa_wmma   = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
+                static const bool sparse_splitk = (env_flag("MAYA_NC_SPARSE_MQA_SPLITK") != 0);
                 if (!no_mqa_wmma && w.has_wmma && !do_sel && !use_d_pos0 && pos0 == 0 &&
                     T > kVerifyWindow && tb * H_loc >= 32) {
                     const int n_q_tot = tb * H_loc;
@@ -38852,6 +38876,18 @@ class cuda_backend final : public backend {
                         reinterpret_cast<const uint8_t *>(w.v),
                         w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc, tb, attn_scale_,
                         (int) (pos0 + t0 + 1));
+                    NCCK(cudaGetLastError());
+                } else if (!no_mqa_wmma && sparse_splitk && w.has_wmma && do_sel && !use_d_pos0 && pos0 == 0 &&
+                           T > kVerifyWindow && H_loc <= 16 && tb >= 4 && tb <= w.mqa_batch_cap) {
+                    const dim3 sgrid((unsigned) kMqaSplits, (unsigned) tb, 1u);
+                    mqa_sparse_prefill_256_wmma_kernel<0><<<sgrid, 128, 0, st>>>(
+                        w.qkv + (size_t) t0 * (size_t) qdim_loc,
+                        reinterpret_cast<const uint8_t *>(w.k),
+                        reinterpret_cast<const uint8_t *>(w.v), sel_d,
+                        w.mqa_part_o, w.mqa_part_ml, H_loc, (int) topk_, attn_scale_);
+                    NCCK(cudaGetLastError());
+                    mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) tb, 1u), 256, 0, st>>>(
+                        w.mqa_part_o, w.mqa_part_ml, w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc);
                     NCCK(cudaGetLastError());
                 } else
 #endif
