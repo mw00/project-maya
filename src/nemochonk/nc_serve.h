@@ -103,6 +103,15 @@ struct serve_options {
     int64_t              n_ctx          = 0;     // READY's context; 0: the backend's n_ctx
     int                  parallel       = 1;     // conversations at once: READY's multi=<n>; 1: one, no multi=
     int64_t              prefill_chunk  = 4096;   // prompt inputs per step: one PP line each, STOP looked at between
+    // Budgeted mixed scheduling (multi_round, --parallel > 1 only; opt-in, default off = legacy round).
+    // MAYA_NC_DECODE_FIRST=1: run the batched decode step before prompt chunks each round.
+    // MAYA_NC_PREFILL_BUDGET=<tokens>: per-round cap on total prompt tokens across all prompting slots
+    //   (0: unlimited/legacy); a persistent round-robin cursor keeps long prompts fair.
+    // MAYA_NC_MIXED_CHUNK=<tokens>: per-chunk cap while any slot is decoding (0: prefill_chunk).
+    // The env values are read once at serve start (serve_session ctor) and override these fields when set.
+    bool                 decode_first    = false;
+    int64_t              prefill_budget  = 0;
+    int64_t              mixed_chunk     = 0;
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the
