@@ -55,6 +55,10 @@ if(TARGET nc_test_seal4)
   add_test(NAME nc_test_seal4 COMMAND $<TARGET_FILE:nc_test_seal4>)
 endif()
 
+if(TARGET nc_test_marlin_dp4a)
+  add_test(NAME nc_test_marlin_dp4a COMMAND $<TARGET_FILE:nc_test_marlin_dp4a>)
+endif()
+
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME nc_test_engine

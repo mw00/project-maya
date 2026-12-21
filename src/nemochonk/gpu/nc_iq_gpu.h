@@ -55,6 +55,27 @@ void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const
                                          const float * wts, const void * xq, const float * xd,
                                          float * slot_out, bool wave_local, void * stream, int T = 0);
 
+// MARLIN-GEMV-DP4A (CUDA sm_70+, Q3_K/Q4_K only): persistent-CTA, SMEM double-buffered grouped MoE over an
+// offline-repacked weight layout ([expert][sb][rowtile][128 rows][SBPAD], SBPAD=112/144, 16 B aligned).
+// The repack is cached per tensor identity (device + W/table + shapes) and only experts actually routed are
+// repacked into compact slots; table-mode entries are revalidated against the live table pointers each call.
+// Returns false (zero side effects on outputs) when unsupported or repack allocation fails, so callers fall
+// back cleanly to iq_gpu_launch_moe_up/down_grouped_dp4a. Requires n_out % 128 == 0, n_in % 256 == 0, n_in <= 4096.
+// Backend wiring gates this behind MAYA_NC_MOE_MARLIN (default off); these launchers always attempt when called.
+bool iq_gpu_marlin_enabled();
+bool iq_gpu_launch_moe_up_grouped_marlin_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                              uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                              const int32_t * uniq_eids, const int32_t * exp_off,
+                                              const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                              const void * xq, const float * xd, float * y,
+                                              bool wave_local, void * stream);
+bool iq_gpu_launch_moe_down_grouped_marlin_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                                uint64_t expert_stride, int n_in, int n_out, int max_u,
+                                                const int32_t * uniq_eids, const int32_t * exp_off,
+                                                const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                                const float * wts, const void * xq, const float * xd,
+                                                float * slot_out, bool wave_local, void * stream);
+
 // HIP RDNA3/3.5/4 native BF16 WMMA grouped MoE up / down projections (no-op / throws outside HIP WMMA builds).
 void iq_gpu_launch_moe_up_grouped_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                        uint64_t expert_stride, int n_in, int n_out, int k, int max_u,

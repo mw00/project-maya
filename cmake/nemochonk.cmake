@@ -413,6 +413,13 @@ if(MAYA_NEMOCHONK)
     endif()
   endif()
 
+  if(TARGET nc_gpu AND MAYA_ENABLE_CUDA AND EXISTS "${_nc_root}/tests/nemochonk/test_marlin_dp4a.cu")
+    add_executable(nc_test_marlin_dp4a "${_nc_root}/tests/nemochonk/test_marlin_dp4a.cu")
+    target_link_libraries(nc_test_marlin_dp4a PRIVATE nc_gpu nc_core)
+    target_include_directories(nc_test_marlin_dp4a PRIVATE "${_nc_src}/gpu")
+    set_target_properties(nc_test_marlin_dp4a PROPERTIES CUDA_ARCHITECTURES "${NC_CUDA_ARCHITECTURES}" CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(TARGET nc_gpu AND MAYA_ENABLE_CUDA AND EXISTS "${_nc_root}/tests/nemochonk/test_nc_seal4.cu")
     add_executable(nc_test_seal4 "${_nc_root}/tests/nemochonk/test_nc_seal4.cu")
     target_link_libraries(nc_test_seal4 PRIVATE nc_gpu nc_core)

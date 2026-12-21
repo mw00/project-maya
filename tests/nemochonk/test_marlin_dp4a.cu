@@ -1,0 +1,347 @@
+// Standalone parity + bandwidth test for MARLIN-GEMV-DP4A (nc_iq_gpu.cu, CUDA sm_70+).
+// Verifies exact-math parity (float-reassociation tolerance) of the persistent repacked grouped
+// MoE kernel against the legacy grouped dp4a kernels for Q3_K and Q4_K, up (768->4096) and
+// down (4096->768), at B=16 (T=16), k=10, n_exp=512, n_uniq=110; then times sustained GB/s
+// (median of 50 reps after warmup, CUDA events) for legacy vs MARLIN.
+#include "gpu/nc_iq_gpu.h"
+#include "nc_gguf.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+#define CK(call)                                                                            \
+    do {                                                                                    \
+        cudaError_t _e = (call);                                                            \
+        if (_e != cudaSuccess) {                                                            \
+            std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,               \
+                         cudaGetErrorString(_e));                                           \
+            std::exit(2);                                                                   \
+        }                                                                                   \
+    } while (0)
+
+struct Rng {
+    uint64_t s = 0x9e3779b97f4a7c15ull;
+    explicit Rng(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ull) {}
+    uint64_t next_u64() {
+        uint64_t x = s;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s = x;
+        return x;
+    }
+    uint8_t next_u8() { return (uint8_t) (next_u64() & 0xffu); }
+    float next_f32(float lo, float hi) {
+        const double u = (double) (next_u64() >> 11) * (1.0 / (double) (1ull << 53));
+        return (float) (lo + (hi - lo) * u);
+    }
+};
+
+uint16_t f32_to_f16(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    int exp = (int) ((u >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = u & 0x7fffffu;
+    if (exp <= 0) { return (uint16_t) sign; }
+    if (exp >= 31) { return (uint16_t) (sign | 0x7bffu); }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | (mant >> 13));
+}
+
+void put_u16(uint8_t * p, uint16_t v) {
+    p[0] = (uint8_t) (v & 0xffu);
+    p[1] = (uint8_t) (v >> 8);
+}
+
+// Deterministic valid random quantized weights [n_rows, n_in] for Q3_K / Q4_K matrices.
+std::vector<uint8_t> make_weights(uint32_t type, int n_rows, int n_in, uint64_t seed) {
+    Rng rng(seed);
+    const size_t rb = nc::row_bytes(type, (uint64_t) n_in);
+    std::vector<uint8_t> buf((size_t) n_rows * rb);
+    for (size_t i = 0; i < buf.size(); ++i) { buf[i] = rng.next_u8(); }
+    const nc::type_info * ti = nc::get_type_info(type);
+    const int bs = (int) ti->block;
+    const size_t bb = (size_t) ti->bytes;
+    const int nb = n_in / bs;
+    for (int r = 0; r < n_rows; ++r) {
+        uint8_t * row = buf.data() + (size_t) r * rb;
+        for (int b = 0; b < nb; ++b) {
+            uint8_t * blk = row + (size_t) b * bb;
+            const float d_pos = rng.next_f32(0.015f, 0.08f);
+            if (type == nc::T_Q3_K) {
+                put_u16(blk + 108, f32_to_f16((rng.next_u8() & 1u) ? d_pos : -d_pos));
+            } else {
+                put_u16(blk + 0, f32_to_f16(d_pos));
+                put_u16(blk + 2, f32_to_f16(rng.next_f32(0.005f, 0.04f)));
+            }
+        }
+    }
+    return buf;
+}
+
+void quantize_q8_32_host(const float * x, int n_in, int rows,
+                         std::vector<int8_t> & xq, std::vector<float> & xd) {
+    xq.resize((size_t) rows * (size_t) n_in);
+    xd.resize((size_t) rows * (size_t) (n_in >> 5));
+    for (int r = 0; r < rows; ++r) {
+        const float * xr = x + (size_t) r * (size_t) n_in;
+        for (int b = 0; b < (n_in >> 5); ++b) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const float a = std::fabs(xr[b * 32 + i]);
+                if (a > amax) { amax = a; }
+            }
+            const float d = amax * (1.0f / 127.0f);
+            const float invd = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+            xd[(size_t) r * (size_t) (n_in >> 5) + (size_t) b] = d;
+            for (int i = 0; i < 32; ++i) {
+                const int q = (int) std::lrintf(xr[b * 32 + i] * invd);
+                xq[(size_t) r * (size_t) n_in + (size_t) (b * 32 + i)] =
+                    (int8_t) std::max(-127, std::min(127, q));
+            }
+        }
+    }
+}
+
+struct DevBuf {
+    void * ptr = nullptr;
+    DevBuf() = default;
+    explicit DevBuf(size_t bytes) : ptr(nc::iq_gpu_alloc(bytes)) {}
+    ~DevBuf() { nc::iq_gpu_free(ptr); }
+    DevBuf(const DevBuf &) = delete;
+    DevBuf & operator=(const DevBuf &) = delete;
+    DevBuf(DevBuf && o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+    DevBuf & operator=(DevBuf && o) noexcept {
+        if (this != &o) {
+            nc::iq_gpu_free(ptr);
+            ptr = o.ptr;
+            o.ptr = nullptr;
+        }
+        return *this;
+    }
+};
+
+struct Stats {
+    float rms_rel = 0.0f;
+    float max_abs = 0.0f;
+    float rms_ref = 0.0f;
+};
+
+Stats compare(const std::vector<float> & got, const std::vector<float> & ref) {
+    Stats st;
+    double se = 0.0, sr = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = (double) got[i] - (double) ref[i];
+        se += d * d;
+        sr += (double) ref[i] * (double) ref[i];
+        st.max_abs = std::max(st.max_abs, (float) std::fabs(d));
+    }
+    st.rms_ref = (float) std::sqrt(sr / (double) ref.size());
+    st.rms_rel = (float) (std::sqrt(se / (double) ref.size()) / std::max(1e-30, (double) st.rms_ref));
+    return st;
+}
+
+template <typename F>
+double bench_median_ms(F && call) {
+    cudaEvent_t a = nullptr, b = nullptr;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    for (int i = 0; i < 3; ++i) { call(); }
+    CK(cudaDeviceSynchronize());
+    std::vector<float> ms;
+    for (int rep = 0; rep < 50; ++rep) {
+        CK(cudaEventRecord(a, 0));
+        call();
+        CK(cudaEventRecord(b, 0));
+        CK(cudaEventSynchronize(b));
+        float v = 0.0f;
+        CK(cudaEventElapsedTime(&v, a, b));
+        ms.push_back(v);
+    }
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+    std::sort(ms.begin(), ms.end());
+    return ms[ms.size() / 2];
+}
+
+struct Case {
+    uint32_t type = 0;
+    bool up = true;
+    int n_in = 0;
+    int n_out = 0;
+    uint64_t expert_stride = 0;
+    DevBuf Wd;
+    // Kept alive for the whole process: the marlin repack cache keys on the W pointer.
+    std::vector<uint8_t> h_W_freeze;
+};
+
+}  // namespace
+
+int main() {
+    const int T = 16;
+    const int k = 10;
+    const int n_pairs = T * k;          // 160
+    const int n_exp = 512;
+    const int n_uniq_target = 110;
+    if (nc::iq_gpu_device_count() <= 0) {
+        std::printf("nc_test_marlin_dp4a: SKIP (no CUDA device visible)\n");
+        return 0;
+    }
+    nc::iq_gpu_set_device(0);
+    CK(cudaDeviceSynchronize());
+
+    // Routing: exactly 110 unique experts among 160 pairs.
+    std::vector<int32_t> ids((size_t) n_pairs);
+    for (int p = 0; p < n_pairs; ++p) {
+        ids[(size_t) p] = (p < n_uniq_target) ? p : (int) (((uint64_t) p * 37ull) % (uint64_t) n_uniq_target);
+    }
+    std::vector<int32_t> uniq, exp_off, sorted_pairs;
+    exp_off.push_back(0);
+    for (int e = 0; e < n_exp; ++e) {
+        int cnt = 0;
+        for (int p = 0; p < n_pairs; ++p) {
+            if (ids[(size_t) p] == e) { sorted_pairs.push_back(p); ++cnt; }
+        }
+        if (cnt > 0) {
+            uniq.push_back(e);
+            exp_off.push_back((int32_t) sorted_pairs.size());
+        }
+    }
+    const int n_uniq = (int) uniq.size();
+    std::printf("marlin test: T=%d k=%d pairs=%d n_exp=%d n_uniq=%d\n", T, k, n_pairs, n_exp, n_uniq);
+
+    DevBuf d_uniq(uniq.size() * sizeof(int32_t));
+    DevBuf d_off(exp_off.size() * sizeof(int32_t));
+    DevBuf d_sp(sorted_pairs.size() * sizeof(int32_t));
+    DevBuf d_nu(sizeof(int32_t));
+    DevBuf d_wts((size_t) n_pairs * sizeof(float));
+    nc::iq_gpu_h2d(d_uniq.ptr, uniq.data(), uniq.size() * sizeof(int32_t));
+    nc::iq_gpu_h2d(d_off.ptr, exp_off.data(), exp_off.size() * sizeof(int32_t));
+    nc::iq_gpu_h2d(d_sp.ptr, sorted_pairs.data(), sorted_pairs.size() * sizeof(int32_t));
+    const int32_t h_nu = n_uniq;
+    nc::iq_gpu_h2d(d_nu.ptr, &h_nu, sizeof(int32_t));
+
+    Rng rng(0x4d41524cull);
+    std::vector<float> wts((size_t) n_pairs);
+    for (float & v : wts) { v = rng.next_f32(0.1f, 0.9f); }
+    nc::iq_gpu_h2d(d_wts.ptr, wts.data(), wts.size() * sizeof(float));
+
+    // Streamed bytes per projection: one expert-matrix pass per token pair-chunk (ceil(m/2)).
+    double pair_chunks = 0.0;
+    for (int u = 0; u < n_uniq; ++u) {
+        const int m = exp_off[(size_t) u + 1] - exp_off[(size_t) u];
+        pair_chunks += (double) ((m + 1) / 2);
+    }
+
+    std::vector<Case> cases;
+    cases.reserve(4);
+    bool ok = true;
+    for (uint32_t type : {nc::T_Q3_K, nc::T_Q4_K}) {
+        for (bool up : {true, false}) {
+            Case c;
+            c.type = type;
+            c.up = up;
+            c.n_in = up ? 768 : 4096;
+            c.n_out = up ? 4096 : 768;
+            const size_t rowb = nc::row_bytes(type, (uint64_t) c.n_in);
+            c.expert_stride = (uint64_t) c.n_out * (uint64_t) rowb;
+            c.h_W_freeze = make_weights(type, n_exp * c.n_out, c.n_in,
+                                         0x51abull ^ ((uint64_t) type << 8) ^ (up ? 1ull : 2ull));
+            c.Wd = DevBuf(c.h_W_freeze.size());
+            nc::iq_gpu_h2d(c.Wd.ptr, c.h_W_freeze.data(), c.h_W_freeze.size());
+            cases.push_back(std::move(c));
+        }
+    }
+
+    for (Case & c : cases) {
+        const int act_rows = c.up ? T : n_pairs;
+        std::vector<float> hx((size_t) act_rows * (size_t) c.n_in);
+        for (float & v : hx) { v = rng.next_f32(-1.2f, 1.2f); }
+        std::vector<int8_t> hxq;
+        std::vector<float> hxd;
+        quantize_q8_32_host(hx.data(), c.n_in, act_rows, hxq, hxd);
+        DevBuf d_xq(hxq.size());
+        DevBuf d_xd(hxd.size() * sizeof(float));
+        DevBuf d_y_leg((size_t) n_pairs * (size_t) c.n_out * sizeof(float));
+        DevBuf d_y_mar((size_t) n_pairs * (size_t) c.n_out * sizeof(float));
+        nc::iq_gpu_h2d(d_xq.ptr, hxq.data(), hxq.size());
+        nc::iq_gpu_h2d(d_xd.ptr, hxd.data(), hxd.size() * sizeof(float));
+
+        const uint8_t * W = (const uint8_t *) c.Wd.ptr;
+        auto call_legacy = [&]() {
+            if (c.up) {
+                nc::iq_gpu_launch_moe_up_grouped_dp4a(c.type, W, nullptr, c.expert_stride, c.n_in, c.n_out, k, n_uniq,
+                                                      (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                                                      (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                                                      (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr,
+                                                      (float *) d_y_leg.ptr, false, nullptr, T);
+            } else {
+                nc::iq_gpu_launch_moe_down_grouped_dp4a(c.type, W, nullptr, c.expert_stride, c.n_in, c.n_out, n_uniq,
+                                                        (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                                                        (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                                                        (const float *) d_wts.ptr,
+                                                        (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr,
+                                                        (float *) d_y_leg.ptr, false, nullptr, T);
+            }
+        };
+        bool marlin_ok = false;
+        auto call_marlin = [&]() {
+            if (c.up) {
+                marlin_ok = nc::iq_gpu_launch_moe_up_grouped_marlin_dp4a(
+                    c.type, W, nullptr, c.expert_stride, c.n_in, c.n_out, k, n_uniq,
+                    (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                    (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                    (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr,
+                    (float *) d_y_mar.ptr, false, nullptr);
+            } else {
+                marlin_ok = nc::iq_gpu_launch_moe_down_grouped_marlin_dp4a(
+                    c.type, W, nullptr, c.expert_stride, c.n_in, c.n_out, n_uniq,
+                    (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                    (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                    (const float *) d_wts.ptr,
+                    (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr,
+                    (float *) d_y_mar.ptr, false, nullptr);
+            }
+        };
+
+        call_legacy();
+        nc::iq_gpu_sync();
+        call_marlin();
+        nc::iq_gpu_sync();
+        if (!marlin_ok) {
+            std::fprintf(stderr, "FAIL marlin launch returned false (%s, %s)\n",
+                         nc::type_name(c.type), c.up ? "up" : "down");
+            ok = false;
+            continue;
+        }
+        const size_t n_out_elems = (size_t) n_pairs * (size_t) c.n_out;
+        std::vector<float> h_leg(n_out_elems), h_mar(n_out_elems);
+        nc::iq_gpu_d2h(h_leg.data(), d_y_leg.ptr, n_out_elems * sizeof(float));
+        nc::iq_gpu_d2h(h_mar.data(), d_y_mar.ptr, n_out_elems * sizeof(float));
+        const Stats st = compare(h_mar, h_leg);
+        const bool parity_ok = (st.rms_rel <= 1e-4f) && (st.max_abs <= 1e-2f * st.rms_ref + 1e-3f);
+        std::printf("  %-5s %s: parity rms_rel=%.3e max_abs=%.3e rms_ref=%.3f %s\n",
+                    nc::type_name(c.type), c.up ? "up  " : "down", st.rms_rel, st.max_abs, st.rms_ref,
+                    parity_ok ? "PASS" : "FAIL");
+        ok &= parity_ok;
+
+        const double streamed_mb = pair_chunks * (double) c.expert_stride / 1e6;
+        const double leg_ms = bench_median_ms(call_legacy);
+        const double mar_ms = bench_median_ms(call_marlin);
+        std::printf("  %-5s %s: legacy %.3f ms (%.1f GB/s) | marlin %.3f ms (%.1f GB/s) | %.2f MB streamed\n",
+                    nc::type_name(c.type), c.up ? "up  " : "down",
+                    leg_ms, streamed_mb / leg_ms, mar_ms, streamed_mb / mar_ms, streamed_mb);
+    }
+
+    std::printf("nc_test_marlin_dp4a: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

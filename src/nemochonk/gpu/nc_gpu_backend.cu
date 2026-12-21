@@ -20967,6 +20967,14 @@ static void nc_moe_up_grouped(bool has_wmma, int T, uint32_t type, const uint8_t
                               const int32_t * uniq_eids, const int32_t * exp_off, const int32_t * sorted_pairs,
                               const int32_t * d_n_uniq, const void * xq, const float * xd, float * y, bool wave_local,
                               void * stream) {
+    // MARLIN-GEMV-DP4A (MAYA_NC_MOE_MARLIN=1, default off): persistent repacked grouped kernel for
+    // Q3_K/Q4_K at small T. Contiguous resident tensors only (table == nullptr); table/stage-bank
+    // paths keep the legacy dispatch. A false return (unsupported shape / repack alloc) falls through.
+    if (iq_gpu_marlin_enabled() && T > 0 && T <= 32 && table == nullptr &&
+        iq_gpu_launch_moe_up_grouped_marlin_dp4a(type, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
+                                                  exp_off, sorted_pairs, d_n_uniq, xq, xd, y, wave_local, stream)) {
+        return;
+    }
     if (nc_moe_tiled(has_wmma, T, type)) {
         iq_gpu_launch_moe_grouped_tiled_dp4a(type, false, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
                                              exp_off, sorted_pairs, d_n_uniq, nullptr, xq, xd, y, wave_local, stream);
@@ -20981,6 +20989,12 @@ static void nc_moe_down_grouped(bool has_wmma, int T, uint32_t type, const uint8
                                 const int32_t * exp_off, const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                 const float * wts, const void * xq, const float * xd, float * slot_out,
                                 bool wave_local, void * stream) {
+    // MARLIN-GEMV-DP4A: see nc_moe_up_grouped above.
+    if (iq_gpu_marlin_enabled() && T > 0 && T <= 32 && table == nullptr &&
+        iq_gpu_launch_moe_down_grouped_marlin_dp4a(type, W, table, expert_stride, n_in, n_out, max_u, uniq_eids,
+                                                    exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, stream)) {
+        return;
+    }
     if (nc_moe_tiled(has_wmma, T, type)) {
         iq_gpu_launch_moe_grouped_tiled_dp4a(type, true, W, table, expert_stride, n_in, n_out, 0, max_u, uniq_eids,
                                              exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, stream);

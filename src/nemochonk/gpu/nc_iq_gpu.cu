@@ -72,7 +72,8 @@ static inline int iq_grid_for(int n, int block) { return (n + block - 1) / block
 //   MAYA_NC_IQ_VEC_UNPACK    vectorized Q3_K/Q4_K unpack loads in decode8 (R7, bit-identical math)
 //   MAYA_NC_IQ_SMALL_T       grouped dp4a dispatch on actual T, not max_u cap (R4)
 //   MAYA_NC_IQ_WMMA_DB       register-prefetched double-buffered CUDA WMMA grouped kernel (R2)
-//   MAYA_NC_IQ_FAST_M1       (default ON; =0 legacy) dedicated m<=2 Q3_K/Q4_K grouped dp4a fast path
+//   MAYA_NC_IQ_FAST_M1       (default OFF since 2026-12-20; =1 opt-in) dedicated m<=2 Q3_K/Q4_K grouped dp4a path
+//   MAYA_NC_MOE_MARLIN       (default OFF opt-in; =1 enables) MARLIN-GEMV-DP4A repacked persistent grouped MoE (Q3_K/Q4_K)
 static bool nc_iq_env_on(const char * name) {
     const char * v = std::getenv(name);
     if (!v || !*v) { return false; }
@@ -95,13 +96,22 @@ static bool nc_iq_wmma_db_enabled() {
     return on != 0;
 }
 
-// MAYA_NC_IQ_FAST_M1: default ON (unset/empty = on); "0"/"off"/"false"/"no" = legacy dispatch.
+// MAYA_NC_IQ_FAST_M1: default OFF (unset/empty = off, flipped 2026-12-20 after a measured -20.6%
+// regression at B=16 PP=3; see marlin-pp3-b16-spec.md SS1). "0"/"off"/"false"/"no" = legacy dispatch;
+// any other non-empty value enables the fastm1 kernels.
 static bool nc_iq_fast_m1_enabled() {
     static const int on = [] {
         const char * v = std::getenv("MAYA_NC_IQ_FAST_M1");
-        if (!v || !*v) { return 1; }
+        if (!v || !*v) { return 0; }
         return nc_iq_env_on("MAYA_NC_IQ_FAST_M1") ? 1 : 0;
     }();
+    return on != 0;
+}
+
+// MAYA_NC_MOE_MARLIN: default OFF (opt-in for safe A/B); any non-empty value except
+// "0"/"off"/"false"/"no" enables the MARLIN-GEMV-DP4A backend wiring.
+static bool nc_iq_marlin_enabled() {
+    static const int on = nc_iq_env_on("MAYA_NC_MOE_MARLIN") ? 1 : 0;
     return on != 0;
 }
 
@@ -1211,6 +1221,683 @@ __global__ __launch_bounds__(256, 4) void moe_down_slot_iq_grouped_dp4a_small_ke
     }
 }
 #endif
+
+// ================================================================================================
+// 2c. MARLIN-GEMV-DP4A (CUDA sm_70+, Q3_K/Q4_K): persistent CTAs over an offline-repacked weight
+// layout, SMEM double-buffered __ldcs uint4 streaming, thread-per-row word-wise unpack + dp4a.
+// Repack layout per expert: [b][rowtile][128 rows][SBPAD bytes] (SBPAD 112 Q3_K / 144 Q4_K, zero
+// padded, 16 B aligned), so cooperative 16 B loads are 100% coalesced and alignment is structural.
+// The repack is cached per tensor identity; only routed experts occupy compact slots (bounded by
+// MAYA_NC_MOE_MARLIN_BUDGET_MB, LRU-evicted, allocation failure falls back to the legacy kernels).
+// Table-mode entries revalidate their source pointers against the live table on every call and
+// repack any expert whose source pointer changed (mutable wave/stage tables stay correct).
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+
+template <uint32_t TYPE>
+struct MarlinTraits;
+template <> struct MarlinTraits<T_Q3_K> { static constexpr int SBPAD = 112; };
+template <> struct MarlinTraits<T_Q4_K> { static constexpr int SBPAD = 144; };
+
+template <uint32_t TYPE>
+struct MarlinSmem {
+    static constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
+    __align__(16) uint8_t sW[2][128][SBPAD];  // double-buffered weight tile: 128 rows x SBPAD
+    __align__(16) int32_t sX[2][1024];        // token-pair activations as int32 words (n_in <= 4096)
+    __align__(16) float   sXd[2][128];        // per-32 scales (nb*8 <= 128)
+    __align__(16) int32_t sXs[2][128];        // per-32 activation byte sums (Q4_K min term)
+};
+
+// Repack one expert (or a dirty list of experts) from the legacy row-major layout
+// [row][b][B bytes] into [b][rowtile][128 rows][SBPAD] at its assigned slot. One block per
+// (expert, b, rowtile); byte-wise copy (source rows are not 16 B aligned), destination was zeroed.
+template <uint32_t TYPE>
+__global__ __launch_bounds__(256) void moe_iq_marlin_repack_kernel(
+        const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
+        uint64_t expert_stride, uint8_t * __restrict__ dst, const int32_t * __restrict__ eids,
+        const int32_t * __restrict__ slots, uint64_t rep_stride, int nb, int rtiles) {
+    constexpr int B = IqTraits<TYPE>::B;
+    constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
+    const int per = rtiles * nb;
+    const int di = (int) blockIdx.x / per;
+    const int rem = (int) blockIdx.x % per;
+    const int b = rem / rtiles;
+    const int rt = rem % rtiles;
+    const int32_t eid = eids[di];
+    const int32_t slot = slots[eid];
+    if (slot < 0) { return; }
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) (uint32_t) eid * expert_stride);
+    if (!exp_base) { return; }
+    uint8_t * dbase = dst + (uint64_t) (uint32_t) slot * rep_stride +
+                      ((size_t) b * (size_t) rtiles + (size_t) rt) * (size_t) (128 * SBPAD);
+    const uint8_t * sbase = exp_base + (size_t) (rt * 128) * (size_t) nb * (size_t) B + (size_t) b * (size_t) B;
+    const size_t rb = (size_t) nb * (size_t) B;
+    const int total = 128 * B;
+    for (int off = (int) threadIdx.x; off < total; off += (int) blockDim.x) {
+        const int row = off / B;
+        const int col = off % B;
+        const uint32_t v = (uint32_t) sbase[(size_t) row * rb + (size_t) col];
+        uint8_t * d = dbase + (size_t) row * (size_t) SBPAD + (size_t) col;
+        d[0] = (uint8_t) v;
+    }
+}
+
+template <int CHUNKS, int LOAD_ITERS>
+__device__ __forceinline__ void marlin_load_regs(const uint8_t * __restrict__ src, int tid, uint4 (&regs)[LOAD_ITERS]) {
+    #pragma unroll
+    for (int it = 0; it < LOAD_ITERS; ++it) {
+        const int idx = tid + 256 * it;
+        if (idx < CHUNKS) {
+            regs[it] = __ldcs(reinterpret_cast<const uint4 *>(__builtin_assume_aligned(src + 16 * idx, 16)));
+        }
+    }
+}
+
+template <int CHUNKS, int LOAD_ITERS>
+__device__ __forceinline__ void marlin_store_regs(uint8_t * __restrict__ dst, int tid, const uint4 (&regs)[LOAD_ITERS]) {
+    #pragma unroll
+    for (int it = 0; it < LOAD_ITERS; ++it) {
+        const int idx = tid + 256 * it;
+        if (idx < CHUNKS) { *reinterpret_cast<uint4 *>(dst + 16 * idx) = regs[it]; }
+    }
+}
+
+__device__ __forceinline__ const uint8_t * marlin_tile_ptr(const uint8_t * ep, int b, int rt, int rtiles,
+                                                           size_t tile_bytes) {
+    return ep + ((size_t) b * (size_t) rtiles + (size_t) rt) * tile_bytes;
+}
+
+// MARLIN-GEMV-DP4A grouped kernel. table2[eid] points at the expert's repacked matrix.
+// Persistent grid (2 CTAs/SM): tile index walks (uniq expert, 128-row tile) pairs read on-device.
+template <uint32_t TYPE, bool IS_UP>
+__global__ __launch_bounds__(256, 2) void moe_iq_marlin_gemv_dp4a_kernel(
+        const uint8_t * const * __restrict__ table2, int n_in, int n_out, int k,
+        const int32_t * __restrict__ uniq_eids, const int32_t * __restrict__ exp_off,
+        const int32_t * __restrict__ sorted_pairs, const int32_t * __restrict__ d_n_uniq,
+        const float * __restrict__ wts, const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        float * __restrict__ y, bool wave_local) {
+    constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
+    constexpr int NW4 = SBPAD / 16;                    // uint4 chunks per padded super-block (7 / 9)
+    constexpr int CHUNKS = 128 * SBPAD / 16;           // uint4 chunks per weight tile (896 / 1152)
+    constexpr int LOAD_ITERS = (CHUNKS + 255) / 256;   // per-thread staging registers (4 / 5)
+    const int tid = (int) threadIdx.x;
+    const int nb = n_in >> 8;
+    const int rtiles = n_out >> 7;
+    const int32_t * xq32 = reinterpret_cast<const int32_t *>(xq);
+    const size_t xq_st = (size_t) (n_in >> 2);
+    const size_t xd_st = (size_t) (n_in >> 5);
+    __shared__ MarlinSmem<TYPE> sm;
+    const int n_uniq = *d_n_uniq;
+    const int tiles = n_uniq * rtiles;
+
+    for (int t = (int) blockIdx.x; t < tiles; t += (int) gridDim.x) {
+        const int u = t / rtiles;
+        const int rt = t % rtiles;
+        const int32_t eid = uniq_eids[u];
+        const uint8_t * ep = table2[eid];
+        if (!ep) { continue; }
+        const int p0 = exp_off[u];
+        const int p1 = exp_off[u + 1];
+        if (p1 <= p0) { continue; }
+        const size_t tile_bytes = (size_t) (128 * SBPAD);
+        uint4 next_regs[LOAD_ITERS];
+        __syncthreads();
+        marlin_load_regs<CHUNKS, LOAD_ITERS>(marlin_tile_ptr(ep, 0, rt, rtiles, tile_bytes), tid, next_regs);
+        marlin_store_regs<CHUNKS, LOAD_ITERS>(&sm.sW[0][0][0], tid, next_regs);
+        __syncthreads();
+
+        for (int pp = p0; pp < p1; pp += 2) {
+            const int m = (p1 - pp < 2) ? 1 : 2;
+            const int32_t pr0 = sorted_pairs[pp];
+            const int32_t pr1 = (m == 2) ? sorted_pairs[pp + 1] : 0;
+            int32_t in0 = 0, in1 = 0;
+            float wt0 = 0.0f, wt1 = 0.0f;
+            if constexpr (IS_UP) {
+                in0 = pr0 / k;
+                in1 = pr1 / k;
+            } else {
+                in0 = wave_local ? pp : pr0;
+                in1 = wave_local ? (pp + 1) : pr1;
+                wt0 = wts[pr0];
+                wt1 = (m == 2) ? wts[pr1] : 0.0f;
+            }
+            // Cooperative activation staging: sX/sXd for both tokens of the pair.
+            #pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                if (c < m) {
+                    const int32_t in_idx = (c == 0) ? in0 : in1;
+                    const int32_t * srcx = xq32 + (size_t) in_idx * xq_st;
+                    for (int w = tid; w < (n_in >> 2); w += 256) { sm.sX[c][w] = __ldg(srcx + w); }
+                    const float * srcd = xd + (size_t) in_idx * xd_st;
+                    for (int bi = tid; bi < nb * 8; bi += 256) { sm.sXd[c][bi] = __ldg(srcd + bi); }
+                }
+            }
+            __syncthreads();
+            if constexpr (TYPE == T_Q4_K) {
+                // Per-superblock activation byte sums, computed once per pair (replaces the per-row
+                // 0x01010101 dp4a of iq_dot8_dp4a's HAS_MIN term).
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    if (c < m) {
+                        for (int bi = tid; bi < nb * 8; bi += 256) {
+                            int32_t s = 0;
+                            #pragma unroll
+                            for (int w = 0; w < 8; ++w) { s = __dp4a(0x01010101, sm.sX[c][bi * 8 + w], s); }
+                            sm.sXs[c][bi] = s;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            const bool have0 = (tid < 128);
+            const int row = (rt << 7) + tid;
+            const bool active = have0 && (row < n_out);
+
+            for (int b = 0; b < nb; ++b) {
+                const int buf = b & 1;
+                if (b + 1 < nb) {
+                    marlin_load_regs<CHUNKS, LOAD_ITERS>(marlin_tile_ptr(ep, b + 1, rt, rtiles, tile_bytes), tid, next_regs);
+                }
+                if (active) {
+                    const uint8_t * rowp = &sm.sW[buf][tid][0];
+                    uint4 rv[NW4];
+                    #pragma unroll
+                    for (int j = 0; j < NW4; ++j) {
+                        rv[j] = *reinterpret_cast<const uint4 *>(rowp + 16 * j);
+                    }
+                    uint32_t wv[NW4 * 4];
+                    #pragma unroll
+                    for (int j = 0; j < NW4; ++j) {
+                        wv[4 * j + 0] = rv[j].x;
+                        wv[4 * j + 1] = rv[j].y;
+                        wv[4 * j + 2] = rv[j].z;
+                        wv[4 * j + 3] = rv[j].w;
+                    }
+                    if constexpr (TYPE == T_Q4_K) {
+                        const float d_raw = iq_load_f16(rowp);
+                        const float dmin_raw = iq_load_f16(rowp + 2);
+                        #pragma unroll
+                        for (int ib = 0; ib < 8; ++ib) {
+                            int sc = 0, mn = 0;
+                            iq_q4k_scale_min(rowp + 4, ib, sc, mn);
+                            const float db = d_raw * (float) sc;
+                            const float minv = dmin_raw * (float) mn;
+                            int32_t dp0 = 0, dp1 = 0;
+                            #pragma unroll
+                            for (int jw = 0; jw < 4; ++jw) {
+                                const uint32_t qw = wv[4 + 4 * ib + jw];
+                                const uint32_t lo = qw & 0x0F0F0F0Fu;
+                                const uint32_t hi = (qw >> 4) & 0x0F0F0F0Fu;
+                                const uint32_t we = (lo & 0x00FF00FFu) | ((hi & 0x00FF00FFu) << 8);
+                                const uint32_t wo = ((lo >> 8) & 0x00FF00FFu) | (((hi >> 8) & 0x00FF00FFu) << 8);
+                                const int xw = b * 64 + ib * 8 + 2 * jw;
+                                dp0 = __dp4a((int32_t) we, sm.sX[0][xw], dp0);
+                                dp0 = __dp4a((int32_t) wo, sm.sX[0][xw + 1], dp0);
+                                if (m == 2) {
+                                    dp1 = __dp4a((int32_t) we, sm.sX[1][xw], dp1);
+                                    dp1 = __dp4a((int32_t) wo, sm.sX[1][xw + 1], dp1);
+                                }
+                            }
+                            const int bi = b * 8 + ib;
+                            const float xsc0 = sm.sXd[0][bi];
+                            float res0 = (db * xsc0) * (float) dp0;
+                            res0 -= (minv * xsc0) * (float) sm.sXs[0][bi];
+                            acc0 += res0;
+                            if (m == 2) {
+                                const float xsc1 = sm.sXd[1][bi];
+                                float res1 = (db * xsc1) * (float) dp1;
+                                res1 -= (minv * xsc1) * (float) sm.sXs[1][bi];
+                                acc1 += res1;
+                            }
+                        }
+                    } else {
+                        const float d_raw = iq_load_f16(rowp + 108);
+                        #pragma unroll
+                        for (int ib = 0; ib < 8; ++ib) {
+                            const int hf = ib >> 2;
+                            const int qt = ib & 3;
+                            #pragma unroll
+                            for (int l = 0; l < 4; ++l) {
+                                const int is = 8 * hf + 2 * qt + (l >> 1);
+                                const int slo = (is < 8) ? (int) (rowp[96 + is] & 15u) : (int) (rowp[96 + is - 8] >> 4);
+                                const int shi = (int) ((rowp[96 + 8 + (is & 3)] >> (2 * (is >> 2))) & 3u);
+                                const float db = d_raw * (float) ((slo | (shi << 4)) - 32);
+                                const int qsh = 2 * qt;
+                                const int hb = 4 * hf + qt;
+                                const uint32_t q0w = wv[8 + 8 * hf + 2 * l];
+                                const uint32_t q1w = wv[9 + 8 * hf + 2 * l];
+                                const uint32_t h0w = wv[2 * l];
+                                const uint32_t h1w = wv[2 * l + 1];
+                                const uint32_t wb0 = ((q0w >> qsh) & 0x03030303u) +
+                                    (((~(h0w >> hb)) & 0x01010101u) * 0xFCu);
+                                const uint32_t wb1 = ((q1w >> qsh) & 0x03030303u) +
+                                    (((~(h1w >> hb)) & 0x01010101u) * 0xFCu);
+                                const int bi = b * 8 + ib;
+                                const int xw = b * 64 + ib * 8 + 2 * l;
+                                int32_t dp0 = __dp4a((int32_t) wb0, sm.sX[0][xw], 0);
+                                dp0 = __dp4a((int32_t) wb1, sm.sX[0][xw + 1], dp0);
+                                acc0 += (db * sm.sXd[0][bi]) * (float) dp0;
+                                if (m == 2) {
+                                    int32_t dp1 = __dp4a((int32_t) wb0, sm.sX[1][xw], 0);
+                                    dp1 = __dp4a((int32_t) wb1, sm.sX[1][xw + 1], dp1);
+                                    acc1 += (db * sm.sXd[1][bi]) * (float) dp1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (b + 1 < nb) {
+                    __syncthreads();
+                    marlin_store_regs<CHUNKS, LOAD_ITERS>(&sm.sW[buf ^ 1][0][0], tid, next_regs);
+                    __syncthreads();
+                }
+            }
+
+            if (active) {
+                #pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    if (c < m) {
+                        const float v = (c == 0) ? acc0 : acc1;
+                        const int32_t pr = (c == 0) ? pr0 : pr1;
+                        const float wt = (c == 0) ? wt0 : wt1;
+                        if constexpr (IS_UP) {
+                            const size_t out_idx = wave_local ? (size_t) (pp + c) : (size_t) pr;
+                            y[out_idx * (size_t) n_out + (size_t) row] = iq_clamped_relu2(v);
+                        } else {
+                            y[(size_t) pr * (size_t) n_out + (size_t) row] = wt * v;
+                        }
+                    }
+                }
+            }
+            if (pp + 2 < p1) {
+                __syncthreads();
+                marlin_load_regs<CHUNKS, LOAD_ITERS>(marlin_tile_ptr(ep, 0, rt, rtiles, tile_bytes), tid, next_regs);
+                marlin_store_regs<CHUNKS, LOAD_ITERS>(&sm.sW[0][0][0], tid, next_regs);
+                __syncthreads();
+            }
+        }
+    }
+}
+
+// ---- Host-side repack cache (one entry per tensor identity per device) -------------------------
+struct MarlinEntry {
+    int dev = 0;
+    uint32_t type = 0;
+    const uint8_t * W = nullptr;
+    const uint8_t * const * table = nullptr;
+    uint64_t expert_stride = 0;
+    int n_in = 0;
+    int n_out = 0;
+    int cap_exp = 0;                 // slots/table2 arrays indexed by eid < cap_exp
+    int cap_slots = 0;               // allocated repacked slots
+    int n_slots = 0;                 // assigned slots
+    uint64_t rep_stride = 0;         // bytes per repacked expert
+    uint8_t * repacked = nullptr;
+    const uint8_t ** table2_d = nullptr;
+    int32_t * slots_d = nullptr;
+    int32_t * dirty_d = nullptr;
+    int dirty_cap = 0;
+    std::vector<int32_t> slot_of;    // [cap_exp], -1 = not repacked
+    std::vector<const uint8_t *> src_of;     // [cap_exp], table-mode source pointer at repack time
+    std::vector<const uint8_t *> table2_host;  // [cap_exp]
+    bool failed = false;             // allocation refused: stay on the legacy path for this tensor
+    uint64_t last_use = 0;
+};
+
+static std::vector<MarlinEntry> g_marlin_cache;
+static uint64_t g_marlin_use_counter = 0;
+
+static uint64_t marlin_budget_bytes() {
+    static const uint64_t bytes = [] {
+        uint64_t mb = 2048ull;
+        const char * v = std::getenv("MAYA_NC_MOE_MARLIN_BUDGET_MB");
+        if (v && *v) {
+            const long parsed = std::atol(v);
+            if (parsed > 0) { mb = (uint64_t) parsed; }
+        }
+        return mb * 1024ull * 1024ull;
+    }();
+    return bytes;
+}
+
+static int marlin_pow2_at_least(int n, int minv) {
+    int c = minv;
+    while (c < n) { c <<= 1; }
+    return c;
+}
+
+static void marlin_free_entry(MarlinEntry & e) {
+    if (e.repacked) { (void) cudaFree(e.repacked); }
+    if (e.table2_d) { (void) cudaFree(e.table2_d); }
+    if (e.slots_d) { (void) cudaFree(e.slots_d); }
+    if (e.dirty_d) { (void) cudaFree(e.dirty_d); }
+    e.repacked = nullptr;
+    e.table2_d = nullptr;
+    e.slots_d = nullptr;
+    e.dirty_d = nullptr;
+    e.cap_slots = 0;
+    e.n_slots = 0;
+    e.dirty_cap = 0;
+}
+
+// Evict least-recently-used entries (other than keep_idx) until `need` more bytes fit the budget.
+static bool marlin_evict_to_fit(int keep_idx, uint64_t need) {
+    const uint64_t budget = marlin_budget_bytes();
+    auto total_bytes = [&]() {
+        uint64_t t = 0;
+        for (const MarlinEntry & e : g_marlin_cache) {
+            t += (uint64_t) e.cap_slots * e.rep_stride;
+        }
+        return t;
+    };
+    while (total_bytes() + need > budget) {
+        int victim = -1;
+        uint64_t oldest = ~0ull;
+        for (int i = 0; i < (int) g_marlin_cache.size(); ++i) {
+            if (i == keep_idx || g_marlin_cache[(size_t) i].failed) { continue; }
+            if (g_marlin_cache[(size_t) i].cap_slots == 0) { continue; }
+            if (g_marlin_cache[(size_t) i].last_use < oldest) {
+                oldest = g_marlin_cache[(size_t) i].last_use;
+                victim = i;
+            }
+        }
+        if (victim < 0) { return false; }
+        marlin_free_entry(g_marlin_cache[(size_t) victim]);
+        g_marlin_cache[(size_t) victim].failed = true;
+        std::fill(g_marlin_cache[(size_t) victim].slot_of.begin(), g_marlin_cache[(size_t) victim].slot_of.end(), -1);
+        std::fill(g_marlin_cache[(size_t) victim].src_of.begin(), g_marlin_cache[(size_t) victim].src_of.end(), (const uint8_t *) nullptr);
+        std::fill(g_marlin_cache[(size_t) victim].table2_host.begin(), g_marlin_cache[(size_t) victim].table2_host.end(), (const uint8_t *) nullptr);
+    }
+    return true;
+}
+
+static int marlin_sm_count(int dev) {
+    static int cache[64] = {};
+    static bool ready[64] = {};
+    if (dev < 0 || dev >= 64) { return 80; }
+    if (!ready[dev]) {
+        cudaDeviceProp prop{};
+        cache[dev] = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.multiProcessorCount > 0)
+                         ? prop.multiProcessorCount : 80;
+        ready[dev] = true;
+    }
+    return cache[dev];
+}
+
+template <uint32_t TYPE, bool IS_UP>
+static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
+                               int n_in, int n_out, int k, int max_u,
+                               const int32_t * uniq_eids, const int32_t * exp_off,
+                               const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                               const float * wts, const int8_t * xq, const float * xd,
+                               float * y, bool wave_local, cudaStream_t st) {
+    constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
+    if (max_u <= 0 || n_out <= 0 || n_in <= 0 || !uniq_eids || !exp_off || !sorted_pairs || !d_n_uniq || !xq || !xd || !y) {
+        return false;
+    }
+    if ((n_out & 127) != 0 || (n_in & 255) != 0 || n_in > 4096) { return false; }
+    if constexpr (!IS_UP) {
+        if (!wts) { return false; }
+    } else {
+        if (k <= 0) { return false; }
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { return false; }
+    const int nb = n_in >> 8;
+    const int rtiles = n_out >> 7;
+    const uint64_t rep_stride = (uint64_t) nb * (uint64_t) rtiles * (uint64_t) (128 * SBPAD);
+
+    // Find or create the cache entry for this tensor identity.
+    int eidx = -1;
+    for (int i = 0; i < (int) g_marlin_cache.size(); ++i) {
+        const MarlinEntry & e = g_marlin_cache[(size_t) i];
+        if (e.dev == dev && e.type == TYPE && e.W == W && e.table == table &&
+            e.expert_stride == expert_stride && e.n_in == n_in && e.n_out == n_out) {
+            eidx = i;
+            break;
+        }
+    }
+    if (eidx < 0) {
+        MarlinEntry e;
+        e.dev = dev;
+        e.type = TYPE;
+        e.W = W;
+        e.table = table;
+        e.expert_stride = expert_stride;
+        e.n_in = n_in;
+        e.n_out = n_out;
+        e.rep_stride = rep_stride;
+        g_marlin_cache.push_back(std::move(e));
+        eidx = (int) g_marlin_cache.size() - 1;
+    }
+    MarlinEntry & ent = g_marlin_cache[(size_t) eidx];
+    if (ent.failed) { return false; }
+    ent.last_use = ++g_marlin_use_counter;
+
+    // Sync the caller's stream work so the host-side uniq/table snapshots are coherent.
+    if (cudaStreamSynchronize(st) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    int32_t h_nuniq = 0;
+    if (cudaMemcpy(&h_nuniq, d_n_uniq, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int nu = (h_nuniq > 0 && h_nuniq < max_u) ? h_nuniq : max_u;
+    if (nu <= 0) { return true; }
+    std::vector<int32_t> h_uniq((size_t) nu);
+    if (cudaMemcpy(h_uniq.data(), uniq_eids, (size_t) nu * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int max_eid = 0;
+    for (int32_t e : h_uniq) {
+        if (e < 0) { return false; }
+        if (e > max_eid) { max_eid = e; }
+    }
+
+    // Grow eid-indexed host arrays on demand (rare; first sight of a high expert id).
+    if (max_eid >= ent.cap_exp) {
+        const int new_cap = marlin_pow2_at_least(max_eid + 1, 32);
+        int32_t * new_slots = nullptr;
+        const uint8_t ** new_table2 = nullptr;
+        if (cudaMalloc(&new_slots, (size_t) new_cap * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&new_table2, (size_t) new_cap * sizeof(const uint8_t *)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (new_slots) { (void) cudaFree(new_slots); }
+            if (new_table2) { (void) cudaFree(new_table2); }
+            ent.failed = true;
+            return false;
+        }
+        ent.slot_of.resize((size_t) new_cap, -1);
+        ent.src_of.resize((size_t) new_cap, nullptr);
+        ent.table2_host.resize((size_t) new_cap, nullptr);
+        if (cudaMemcpyAsync(new_slots, ent.slot_of.data(), (size_t) new_cap * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(new_table2, ent.table2_host.data(), (size_t) new_cap * sizeof(const uint8_t *),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaFree(new_slots);
+            (void) cudaFree(new_table2);
+            ent.failed = true;
+            return false;
+        }
+        if (ent.slots_d) { (void) cudaFree(ent.slots_d); }
+        if (ent.table2_d) { (void) cudaFree(ent.table2_d); }
+        ent.slots_d = new_slots;
+        ent.table2_d = new_table2;
+        ent.cap_exp = new_cap;
+    }
+
+    // Table mode: snapshot the live table pointers for the routed experts.
+    std::vector<const uint8_t *> h_table((size_t) ent.cap_exp, nullptr);
+    if (table) {
+        // Copy only up to the largest routed eid: the table may hold fewer than cap_exp entries.
+        if (cudaMemcpy(h_table.data(), table, (size_t) (max_eid + 1) * sizeof(const uint8_t *),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+
+    // Decide which experts need (re)packing before mutating any cache state.
+    struct Change { int eid; int32_t old_slot; const uint8_t * old_src; };
+    std::vector<Change> changes;
+    std::vector<int32_t> dirty;
+    int new_slots_needed = 0;
+    for (int32_t eid32 : h_uniq) {
+        const int eid = eid32;
+        const uint8_t * src = table ? h_table[(size_t) eid]
+                                    : (W + (uint64_t) (uint32_t) eid * expert_stride);
+        if (!src) { continue; }
+        const bool need = (ent.slot_of[(size_t) eid] < 0) || (table && ent.src_of[(size_t) eid] != src);
+        if (need) {
+            dirty.push_back(eid32);
+            if (ent.slot_of[(size_t) eid] < 0) { ++new_slots_needed; }
+        }
+    }
+
+    const bool table_dirty = [&]() {
+        for (int32_t eid32 : dirty) {
+            const uint8_t * src = table ? h_table[(size_t) eid32] : nullptr;
+            if (table && ent.slot_of[(size_t) eid32] >= 0 && ent.src_of[(size_t) eid32] != src) { return true; }
+        }
+        return false;
+    }();
+
+    // Grow the repacked pool if new slots are required (budget-checked before any mutation).
+    if (new_slots_needed > 0) {
+        int want_cap = ent.cap_slots;
+        while (want_cap < ent.n_slots + new_slots_needed) { want_cap = want_cap ? want_cap * 2 : 16; }
+        const uint64_t want_bytes = (uint64_t) want_cap * rep_stride;
+        const uint64_t have_bytes = (uint64_t) ent.cap_slots * rep_stride;
+        const uint64_t extra = (want_bytes > have_bytes) ? (want_bytes - have_bytes) : 0ull;
+        if (extra > 0 && !marlin_evict_to_fit(eidx, extra)) { return false; }
+        if (want_cap != ent.cap_slots) {
+            uint8_t * np = nullptr;
+            if (cudaMalloc(&np, (size_t) want_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ent.failed = true;
+                return false;
+            }
+            if (cudaMemsetAsync(np, 0, (size_t) want_bytes, st) != cudaSuccess ||
+                (ent.repacked && ent.n_slots > 0 &&
+                 cudaMemcpyAsync(np, ent.repacked, (size_t) ent.n_slots * rep_stride,
+                                 cudaMemcpyDeviceToDevice, st) != cudaSuccess)) {
+                (void) cudaGetLastError();
+                (void) cudaFree(np);
+                ent.failed = true;
+                return false;
+            }
+            if (ent.repacked) { (void) cudaFree(ent.repacked); }
+            ent.repacked = np;
+            ent.cap_slots = want_cap;
+            //table2 pointers changed with the base: refresh every assigned slot.
+            for (int eid = 0; eid < ent.cap_exp; ++eid) {
+                if (ent.slot_of[(size_t) eid] >= 0) {
+                    ent.table2_host[(size_t) eid] = ent.repacked + (uint64_t) (uint32_t) ent.slot_of[(size_t) eid] * rep_stride;
+                }
+            }
+            if (cudaMemcpyAsync(ent.table2_d, ent.table2_host.data(),
+                                (size_t) ent.cap_exp * sizeof(const uint8_t *), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ent.failed = true;
+                return false;
+            }
+        }
+    }
+
+    // Apply slot assignments (recorded for rollback on later allocation failure).
+    for (int32_t eid32 : dirty) {
+        const int eid = eid32;
+        const uint8_t * src = table ? h_table[(size_t) eid] : (W + (uint64_t) (uint32_t) eid * expert_stride);
+        if (ent.slot_of[(size_t) eid] < 0) {
+            changes.push_back({eid, -1, ent.src_of[(size_t) eid]});
+            ent.slot_of[(size_t) eid] = ent.n_slots++;
+        } else {
+            changes.push_back({eid, ent.slot_of[(size_t) eid], ent.src_of[(size_t) eid]});
+        }
+        ent.src_of[(size_t) eid] = src;
+        ent.table2_host[(size_t) eid] = ent.repacked + (uint64_t) (uint32_t) ent.slot_of[(size_t) eid] * rep_stride;
+    }
+    auto rollback = [&]() {
+        for (const Change & ch : changes) {
+            ent.slot_of[(size_t) ch.eid] = ch.old_slot;
+            ent.src_of[(size_t) ch.eid] = ch.old_src;
+            ent.table2_host[(size_t) ch.eid] = (ch.old_slot >= 0 && ent.repacked)
+                ? ent.repacked + (uint64_t) (uint32_t) ch.old_slot * rep_stride : nullptr;
+        }
+    };
+
+    if (!dirty.empty() || table_dirty) {
+        if (cudaMemcpyAsync(ent.slots_d, ent.slot_of.data(), (size_t) ent.cap_exp * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaMemcpyAsync(ent.table2_d, ent.table2_host.data(), (size_t) ent.cap_exp * sizeof(const uint8_t *),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            rollback();
+            ent.failed = true;
+            return false;
+        }
+    }
+    if (!dirty.empty()) {
+        if ((int) dirty.size() > ent.dirty_cap) {
+            int32_t * nd = nullptr;
+            const int ndc = marlin_pow2_at_least((int) dirty.size(), 16);
+            if (cudaMalloc(&nd, (size_t) ndc * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                rollback();
+                ent.failed = true;
+                return false;
+            }
+            if (ent.dirty_d) { (void) cudaFree(ent.dirty_d); }
+            ent.dirty_d = nd;
+            ent.dirty_cap = ndc;
+        }
+        if (cudaMemcpyAsync(ent.dirty_d, dirty.data(), dirty.size() * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            rollback();
+            ent.failed = true;
+            return false;
+        }
+        for (int32_t eid32 : dirty) {
+            uint8_t * slotp = ent.repacked + (uint64_t) (uint32_t) ent.slot_of[(size_t) eid32] * rep_stride;
+            (void) cudaMemsetAsync(slotp, 0, (size_t) rep_stride, st);
+        }
+        const unsigned blocks = (unsigned) dirty.size() * (unsigned) rtiles * (unsigned) nb;
+        moe_iq_marlin_repack_kernel<TYPE><<<blocks, 256, 0, st>>>(
+            W, table, expert_stride, ent.repacked, ent.dirty_d, ent.slots_d, rep_stride, nb, rtiles);
+        if (cudaGetLastError() != cudaSuccess) {
+            (void) cudaGetLastError();
+            rollback();
+            ent.failed = true;
+            return false;
+        }
+    }
+
+    // Persistent launch: 2 CTAs/SM, tiles read on-device (zero empty CTAs).
+    static const bool carveout_once = [] {
+        (void) cudaFuncSetAttribute((const void *) &moe_iq_marlin_gemv_dp4a_kernel<TYPE, IS_UP>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        return true;
+    }();
+    (void) carveout_once;
+    const int sm_count = marlin_sm_count(dev);
+    const int tiles = nu * rtiles;
+    int grid = 2 * sm_count;
+    if (grid > tiles) { grid = tiles; }
+    if (grid <= 0) { return true; }
+    moe_iq_marlin_gemv_dp4a_kernel<TYPE, IS_UP><<<(unsigned) grid, 256, 0, st>>>(
+        ent.table2_d, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y, wave_local);
+    if (cudaGetLastError() != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+#endif  // !MAYA_USE_HIP && !MAYA_USE_SYCL
 
 template <uint32_t TYPE, int TAB_WORDS, bool Vec = false>
 __global__ void moe_down_slot_iq_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
@@ -2569,7 +3256,7 @@ void launch_up_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * tabl
                                  bool wave_local, cudaStream_t st, int T = 0) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);
-    // FAST_M1 (MAYA_NC_IQ_FAST_M1, default ON): dedicated m<=2 Q3_K/Q4_K kernel for small-T decode
+    // FAST_M1 (MAYA_NC_IQ_FAST_M1, default OFF): dedicated m<=2 Q3_K/Q4_K kernel for small-T decode
     // (T <= 32, where most experts serve 1-2 tokens). Forces the Vec decode path and needs 8 B-aligned
     // xq for the int2 loads; anything else falls through to the legacy dispatch below.
     if constexpr (TYPE == T_Q3_K || TYPE == T_Q4_K) {
@@ -2615,7 +3302,7 @@ void launch_down_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * ta
                                    float * slot_out, bool wave_local, cudaStream_t st, int T = 0) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);
-    // FAST_M1 (MAYA_NC_IQ_FAST_M1, default ON): see the up launcher. Down keys on T directly.
+    // FAST_M1 (MAYA_NC_IQ_FAST_M1, default OFF): see the up launcher. Down keys on T directly.
     if constexpr (TYPE == T_Q3_K || TYPE == T_Q4_K) {
         if (nc_iq_fast_m1_enabled() && T > 0 && T <= 32 &&
             (reinterpret_cast<uintptr_t>(xq) & 7u) == 0u) {
@@ -2915,6 +3602,66 @@ void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const
                        uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts,
                        reinterpret_cast<const int8_t *>(xq), xd, slot_out, wave_local, st, T);
     }
+}
+
+bool iq_gpu_marlin_enabled() { return nc_iq_marlin_enabled(); }
+
+bool iq_gpu_launch_moe_up_grouped_marlin_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                              uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                              const int32_t * uniq_eids, const int32_t * exp_off,
+                                              const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                              const void * xq, const float * xd, float * y,
+                                              bool wave_local, void * stream) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (max_u <= 0 || k <= 0 || n_out <= 0 || n_in <= 0) { return false; }
+    if ((n_in & 255) != 0) { return false; }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    if (type == T_Q3_K) {
+        return launch_marlin_impl<T_Q3_K, true>(W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
+                                                exp_off, sorted_pairs, d_n_uniq, nullptr,
+                                                reinterpret_cast<const int8_t *>(xq), xd, y, wave_local, st);
+    }
+    if (type == T_Q4_K) {
+        return launch_marlin_impl<T_Q4_K, true>(W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
+                                                exp_off, sorted_pairs, d_n_uniq, nullptr,
+                                                reinterpret_cast<const int8_t *>(xq), xd, y, wave_local, st);
+    }
+    return false;
+#else
+    (void) type; (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out; (void) k; (void) max_u;
+    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
+    (void) xq; (void) xd; (void) y; (void) wave_local; (void) stream;
+    return false;
+#endif
+}
+
+bool iq_gpu_launch_moe_down_grouped_marlin_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                                uint64_t expert_stride, int n_in, int n_out, int max_u,
+                                                const int32_t * uniq_eids, const int32_t * exp_off,
+                                                const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                                const float * wts, const void * xq, const float * xd,
+                                                float * slot_out, bool wave_local, void * stream) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (max_u <= 0 || n_out <= 0 || n_in <= 0) { return false; }
+    if ((n_in & 255) != 0) { return false; }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    if (type == T_Q3_K) {
+        return launch_marlin_impl<T_Q3_K, false>(W, table, expert_stride, n_in, n_out, 0, max_u, uniq_eids,
+                                                 exp_off, sorted_pairs, d_n_uniq, wts,
+                                                 reinterpret_cast<const int8_t *>(xq), xd, slot_out, wave_local, st);
+    }
+    if (type == T_Q4_K) {
+        return launch_marlin_impl<T_Q4_K, false>(W, table, expert_stride, n_in, n_out, 0, max_u, uniq_eids,
+                                                 exp_off, sorted_pairs, d_n_uniq, wts,
+                                                 reinterpret_cast<const int8_t *>(xq), xd, slot_out, wave_local, st);
+    }
+    return false;
+#else
+    (void) type; (void) W; (void) table; (void) expert_stride; (void) n_in; (void) n_out; (void) max_u;
+    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
+    (void) wts; (void) xq; (void) xd; (void) slot_out; (void) wave_local; (void) stream;
+    return false;
+#endif
 }
 
 void iq_gpu_launch_moe_up_grouped_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
