@@ -28258,6 +28258,7 @@ class cuda_backend final : public backend {
             if (opt.progress && !opt.progress(done, in.n)) { break; }
         }
         r.n_done = done;
+        if (post_prompt_warm_n_ > 0 && in.n > (int64_t) kVerifyWindow) { post_prompt_warm_ = post_prompt_warm_n_; }
         if (lm_lent_ && done == in.n) {
             // (MAYA_NC_PROMPT_LEND / _FLOW: the prompt is in - the room goes back now, so the first decode step does
             //  not pay for the promote; a cut-short prompt hands back at the next append)
@@ -30745,6 +30746,16 @@ class cuda_backend final : public backend {
     std::vector<uint8_t> moe_is_staged_;
     std::vector<int32_t> moe_ram_cnts_;
     bool   last_step_warmup_ = false;
+    // MAYA_NC_POST_PROMPT_WARM=N: the first N decode steps after a long prompt report a warm-up step - the draft
+    // policy learns no verify cost from them.  After a long prompt the page cache refills the NVMe tier's experts the
+    // prompt pushed out; those first rounds' outliers made the policy drop drafting for the whole answer (368 R1: 9
+    // drafts cold, 139 on the same request again)
+    int    post_prompt_warm_n_ = [] {
+        const char * e = std::getenv("MAYA_NC_POST_PROMPT_WARM");
+        const int v = (e && *e) ? std::atoi(e) : 0;
+        return v > 0 ? std::min(v, 1024) : 0;
+    }();
+    int    post_prompt_warm_ = 0;
     bool   prefill_stage_ok_ = false;
     std::vector<uint32_t> hot_order_;
     std::vector<uint64_t> exp_counts_;
@@ -45607,6 +45618,10 @@ class cuda_backend final : public backend {
                           int32_t nuc_top_k = 0, float nuc_top_p = 1.0f, float nuc_min_p = 0.0f) {
         if (T <= 0) { return; }
         last_step_warmup_ = false;
+        if (post_prompt_warm_ > 0 && T <= kVerifyWindow) {   // (MAYA_NC_POST_PROMPT_WARM, see append)
+            last_step_warmup_ = true;
+            --post_prompt_warm_;
+        }
         if (tp_) {
             run_tokens_batch_tp(st, tokens, embd, T, lmode, logits_out, save_vw, argmax_out, ablate,
                                 nuc_out, nuc_top_k, nuc_top_p, nuc_min_p);
