@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::glimmer {
@@ -15,6 +16,15 @@ struct SampleOptions {
     float top_p = 1.0f;
     float min_p = 0.0f;
     uint64_t seed = 0;
+    bool cvec = true;   // apply the loaded control vector (no effect without one)
+};
+
+// A control vector on the residual stream, with llama.cpp's meaning: after layer l in [first, last] (default 1 .. the last)
+// h -= s (h . v) v with v unit (project), or h += d (add).
+struct CvecOptions {
+    std::vector<std::pair<std::string, float>> files;   // GGUF path, scale
+    int first = -1, last = -1;
+    bool project = false;
 };
 
 struct RunStats {
@@ -46,6 +56,8 @@ public:
     // working buffers (act), the DFlash drafter (weights, buffers and its K/V), and the layers on that GPU.
     struct VramParts { size_t weights = 0, kv = 0, act = 0, drafter = 0; int first_layer = 0, last_layer = -1; };
     VramParts vram_parts(int dev) const;
+    // Loads and switches on a control vector; call it before the first request. Returns "project:1-51" or the like.
+    std::string load_control_vectors(const CvecOptions& o);
     bool has_mmproj() const;
     const std::string& mmproj_path() const;
 

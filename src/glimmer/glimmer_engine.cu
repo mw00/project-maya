@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_engine.cu - Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine
 
 #include "glimmer_engine.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "glimmer_kernels.cuh"
 #include "glimmer_attn70.cuh"
 #include "glimmer_v70.hpp"
@@ -1095,6 +1096,10 @@ struct GlimmerEngine::Impl {
                                        : (cross ? lw.post_ffw_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr);
             kernels::k_residual_rmsnorm<<<T, 1024, 0, w.stream>>>(
                 w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, H, cfg.rms_eps);
+            if (strata::kernels::cvec().covers(l)) {   // --control-vector-scaled: the layer's output, then the next input again
+                strata::kernels::cvec_apply(w.res, l, T, H, nullptr, 0, nullptr, 0, false, w.stream);
+                kernels::k_rmsnorm<<<T, 256, 0, w.stream>>>(w.res, next_w, w.x_norm, H, cfg.rms_eps);
+            }
 
             if (capture_taps && model.df_cfg.enabled &&
                 tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
@@ -1477,6 +1482,63 @@ GlimmerEngine::VramParts GlimmerEngine::vram_parts(int dev) const {
     p.last_layer = (dev == m.num_gpus - 1 ? m.cfg.n_layers : m.split_layer) - 1;
     return p;
 }
+std::string GlimmerEngine::load_control_vectors(const CvecOptions& o) {
+    const int L = impl_->model.cfg.n_layers, N = impl_->model.cfg.n_embd;
+    std::vector<float> data(static_cast<size_t>(L) * N, 0.0f);
+    std::vector<bool> have(static_cast<size_t>(L), false);
+    for (const auto& [path, scale] : o.files) {
+        const strata::GgufFile f(path);
+        const auto* arch = f.get("general.architecture");
+        if (arch == nullptr || arch->s != "controlvector") throw std::runtime_error(path + ": not a control vector GGUF");
+        const auto* hint = f.get("controlvector.model_hint");
+        if (hint != nullptr && hint->s != "muse-glimmer")
+            std::fprintf(stderr, "[glimmer] %s was made for '%s', not muse-glimmer\n", path.c_str(), hint->s.c_str());
+        int found = 0;
+        for (const strata::TensorInfo& t : f.tensors()) {
+            if (t.name.rfind("direction.", 0) != 0) continue;
+            const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+            if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
+            if (static_cast<int>(t.type) != 0 || t.elements() != static_cast<uint64_t>(N))
+                throw std::runtime_error(path + ": " + t.name + " must be " + std::to_string(N) + " f32");
+            std::vector<float> src(static_cast<size_t>(N));
+            std::memcpy(src.data(), f.tensor_data(t), src.size() * sizeof(float));
+            for (int j = 0; j < N; ++j) {
+                if (!std::isfinite(src[j])) throw std::runtime_error(path + ": " + t.name + " has a value that is not finite");
+                data[static_cast<size_t>(l) * N + j] += scale * src[j];
+            }
+            have[static_cast<size_t>(l)] = true;
+            ++found;
+        }
+        if (found == 0) throw std::runtime_error(path + ": no direction.<layer> tensors");
+    }
+    const int first = std::max(1, o.first), last = (o.last <= 0 || o.last >= L) ? L - 1 : o.last;
+    std::vector<float> dir(data.size(), 0.0f), s(static_cast<size_t>(L), 0.0f);
+    int steered = 0;
+    for (int l = first; l <= last; ++l) {
+        if (!have[static_cast<size_t>(l)]) continue;
+        const float* d = data.data() + static_cast<size_t>(l) * N;
+        double nrm = 0.0;
+        for (int j = 0; j < N; ++j) nrm += static_cast<double>(d[j]) * d[j];
+        nrm = std::sqrt(nrm);
+        if (nrm <= 0.0) continue;
+        s[static_cast<size_t>(l)] = o.project ? static_cast<float>(nrm) : 1.0f;
+        for (int j = 0; j < N; ++j) dir[static_cast<size_t>(l) * N + j] = o.project ? static_cast<float>(d[j] / nrm) : d[j];
+        ++steered;
+    }
+    if (steered == 0) throw std::runtime_error("the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last));
+    std::string err;
+    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    if (!strata::kernels::cvec_upload(dir, s, o.project ? 0 : 1, first, last, N, 1, err)) throw std::runtime_error(err);
+    for (int d = 1; d < impl_->model.num_gpus; ++d) {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+        if (!strata::kernels::cvec_replicate(err)) throw std::runtime_error(err);
+    }
+    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    impl_->cached_prompt.clear();
+    std::fprintf(stderr, "[glimmer] control vector: %s, layers %d..%d (%d steered)\n", o.project ? "project" : "add", first, last, steered);
+    return std::string(o.project ? "project:" : "add:") + std::to_string(first) + "-" + std::to_string(last);
+}
+
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
 const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
 
@@ -1546,6 +1608,10 @@ std::vector<int32_t> GlimmerEngine::generate(
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens);
+    if (strata::kernels::cvec().loaded() && strata::kernels::cvec_enabled() != opts.cvec) {
+        strata::kernels::cvec_set_enabled(opts.cvec);
+        impl_->cached_prompt.clear();   // its K/V rows were computed with the other setting
+    }
 
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix && !impl_->cached_prompt.empty()) {

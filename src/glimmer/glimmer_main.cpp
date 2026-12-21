@@ -284,6 +284,7 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
         else if (k == "cache_prompt") r.cache_prompt = (v != "0");
         else if (k == "pos0") r.pos0_override = std::atoi(v.c_str());
         else if (k == "image" && !v.empty()) r.images.push_back(v);
+        else if (k == "cvec") r.smp.cvec = (v != "0");
         else if (k == "seed") r.smp.seed = std::strtoull(v.c_str(), nullptr, 10);
     }
     r.ids.clear();
@@ -321,9 +322,10 @@ static void print_vram_lines(const GlimmerEngine& engine, int gpus) {
     cudaSetDevice(0);
 }
 
-int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
+int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, const std::string& cvec) {
     const auto& cfg = engine.config();
     print_vram_lines(engine, gpus);
+    if (!cvec.empty()) std::printf("INFO cvec=%s\n", cvec.c_str());
     if (engine.has_mmproj()) {
         std::printf("INFO images=1 vision_reader=cpu\n");
     }
@@ -595,6 +597,7 @@ void print_usage() {
               << "                 [--kv fp16|q8_0|q5_0|q4_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--mmproj PATH] [--mmproj-ram 0|1]\n"
               << "                 [--ids 200000,1,...] [--max-tokens N] [--temp T] [--serve] [--serve-stdio]\n"
+              << "                 [--control-vector-scaled FILE:SCALE] [--cvec-mode add|project] [--control-vector-layer-range A B]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n";
 }
 
@@ -616,6 +619,7 @@ int main(int argc, char** argv) {
         bool mmproj_keep_ram = true;
         std::vector<int32_t> cli_ids;
         SampleOptions cli_opts;
+        CvecOptions cv;
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -637,6 +641,23 @@ int main(int argc, char** argv) {
             else if (a == "--top-k" && i + 1 < argc) cli_opts.top_k = std::stoi(argv[++i]);
             else if (a == "--top-p" && i + 1 < argc) cli_opts.top_p = std::stof(argv[++i]);
             else if (a == "--min-p" && i + 1 < argc) cli_opts.min_p = std::stof(argv[++i]);
+            else if ((a == "--control-vector" || a == "--control-vector-scaled") && i + 1 < argc) {
+                std::string v = argv[++i];
+                float scale = 1.0f;
+                if (a == "--control-vector-scaled") {
+                    const std::size_t c = v.rfind(':');
+                    if (c == std::string::npos || c == 0) { std::cerr << "--control-vector-scaled: expected FILE:SCALE\n"; return 2; }
+                    scale = std::stof(v.substr(c + 1));
+                    v.resize(c);
+                }
+                cv.files.emplace_back(v, scale);
+            }
+            else if (a == "--control-vector-layer-range" && i + 2 < argc) { cv.first = std::stoi(argv[i + 1]); cv.last = std::stoi(argv[i + 2]); i += 2; }
+            else if (a == "--cvec-mode" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (v != "project" && v != "add") { std::cerr << "--cvec-mode: add or project\n"; return 2; }
+                cv.project = v == "project";
+            }
             else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
             else if (a == "--ids" && i + 1 < argc) {
@@ -671,13 +692,14 @@ int main(int argc, char** argv) {
 
         GlimmerEngine engine(model_path, draft_path, gpus, capacity, kv_mode, elastic, kv_init_tokens,
                              mmproj_path, mmproj_keep_ram);
+        const std::string cvec = cv.files.empty() ? std::string() : engine.load_control_vectors(cv);
         for (int d = 0; d < gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
         }
 
         if (serve_line_proto) {
-            return run_serve_line_proto(engine, capacity, gpus);
+            return run_serve_line_proto(engine, capacity, gpus, cvec);
         }
 
         if (serve_stdio) {
@@ -699,6 +721,7 @@ int main(int argc, char** argv) {
                 if (get_json_num(line, "top_p", v)) opts.top_p = static_cast<float>(v);
                 if (get_json_num(line, "min_p", v)) opts.min_p = static_cast<float>(v);
                 if (get_json_num(line, "seed", v)) opts.seed = static_cast<uint64_t>(v);
+                if (get_json_num(line, "cvec", v)) opts.cvec = v != 0;
                 const bool stream = get_json_bool(line, "stream", false);
                 const bool feedback = get_json_bool(line, "feedback", false);
                 const bool reuse = get_json_bool(line, "reuse", true);

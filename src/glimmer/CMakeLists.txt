@@ -8,6 +8,7 @@ add_executable(strata-glimmer
   glimmer_engine.cu
   glimmer_v70.cu
   glimmer_tiles70.cu
+  ${CMAKE_SOURCE_DIR}/src/kernels/cuda/cvec.cu
   glimmer_vision.cpp
   nc_kquant_kernels.cu
   ${CMAKE_SOURCE_DIR}/src/strata_kernels/iq_kernels.cu
