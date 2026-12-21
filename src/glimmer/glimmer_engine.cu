@@ -261,6 +261,17 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 
 } // namespace
 
+// The int8 tensor-core GEMMs (tc16::*, dense_i8_tc_mmvq) and the flash prefill attention kernels
+// (k_gqa_flash_tc_prefill*) use sm_80 mma instructions; below sm_80 their bodies compile empty and
+// write nothing, so those GPUs take the MMVQ GEMVs and the per-row attention kernels instead.
+static bool glimmer_sm80() {
+    static const bool v = [] {
+        int dev = 0; cudaGetDevice(&dev);
+        return strata::nemochonk::nc_device_sm_version(dev) >= 80;
+    }();
+    return v;
+}
+
 struct GlimmerEngine::Impl {
     GlimmerModelData model;
     int max_ctx = 4096;
@@ -272,6 +283,7 @@ struct GlimmerEngine::Impl {
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
     static constexpr int kMaxChunk = 1024;
+    static_assert(kMaxChunk <= kernels::kSwaRingSlack, "a prompt chunk must fit in the sliding-window ring slack");
     static constexpr int kMaxDraft = 16;
 
     DeviceWorkspace ws[2];
@@ -384,7 +396,7 @@ struct GlimmerEngine::Impl {
             for (int l = 0; l < cfg.n_layers; ++l) {
                 if (model.layers[l].device != d) continue;
                 const bool is_full = (cfg.sw_pattern[l] == 0);
-                const int cap = is_full ? max_ctx : std::min(max_ctx, cfg.sliding_window);
+                const int cap = is_full ? max_ctx : std::min(max_ctx, kernels::swa_ring(cfg.sliding_window));
                 const size_t total_bytes = static_cast<size_t>(cap) * row_bytes;
                 if (elastic && is_full) {
                     const size_t init_bytes = static_cast<size_t>(std::min(cap, kv_init_tokens)) * row_bytes;
@@ -431,7 +443,7 @@ struct GlimmerEngine::Impl {
                     w.df_d_kv_len = w.alloc<int>(1);
                     w.df_cache_k.resize(dc.n_layers, nullptr);
                     w.df_cache_v.resize(dc.n_layers, nullptr);
-                    const int dcap = std::min(max_ctx, dc.sliding_window);
+                    const int dcap = std::min(max_ctx, kernels::swa_ring(dc.sliding_window));
                     for (int l = 0; l < dc.n_layers; ++l) {
                         const size_t elems = static_cast<size_t>(dcap) * dc.n_kv * dc.head_dim;
                         w.df_cache_k[l] = w.alloc<__half>(elems);
@@ -509,7 +521,9 @@ struct GlimmerEngine::Impl {
             }
         };
 
-        if (T >= 4 && T <= 16 && (mat.ggml_type == 22 || strata::kernels::dense_i8_tc_type_ok(mat.ggml_type))) {
+        // The int8 tensor-core kernels below (tc16::*, dense_i8_tc_mmvq) are compiled for sm_80+ only: on
+        // older GPUs their bodies are empty and y is never written, so 4-16 row batches use the MMVQ path.
+        if (glimmer_sm80() && T >= 4 && T <= 16 && (mat.ggml_type == 22 || strata::kernels::dense_i8_tc_type_ok(mat.ggml_type))) {
             if (!w.q8_1_valid) {
                 quantize_q8_chunks(T);
                 w.q8_1_valid = true;
@@ -752,7 +766,7 @@ struct GlimmerEngine::Impl {
                     w.cache_k8[l], w.cache_v8[l], w.d_pos,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
 
-                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                if (glimmer_sm80() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_tc_prefill_q8<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
@@ -767,7 +781,7 @@ struct GlimmerEngine::Impl {
                 kernels::k_qk_norm_rope_kvq<true><<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
-                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                if (glimmer_sm80() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_tc_prefill_kvq<true><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
                 } else {
@@ -780,7 +794,7 @@ struct GlimmerEngine::Impl {
                 kernels::k_qk_norm_rope_kvq<false><<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr, ck, cv, w.d_pos,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
-                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                if (glimmer_sm80() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_tc_prefill_kvq<false><<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
                 } else {
@@ -793,7 +807,7 @@ struct GlimmerEngine::Impl {
                     w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
 
-                if (T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                if (glimmer_sm80() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);

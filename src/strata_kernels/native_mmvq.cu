@@ -4541,7 +4541,7 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
         if (volta_fast_mmvq_enabled()) {
-            native_q5_k_mmvq_kernel<false, 8, 4><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
+            native_q5_k_mmvq_kernel<false, 8, VDR><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
         } else {
             native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
         }
@@ -4793,7 +4793,7 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
         if (volta_fast_mmvq_enabled()) {
-            native_q4_k_mmvq_kernel<false, 8, 4><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
+            native_q4_k_mmvq_kernel<false, 8, VDR><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
         } else {
             native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
         }
@@ -4842,7 +4842,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
         if (volta_fast_mmvq_enabled()) {
-            native_q6_k_mmvq_kernel<false, 8, 4><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
+            native_q6_k_mmvq_kernel<false, 8, VDR><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
         } else {
             native_q6_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
         }

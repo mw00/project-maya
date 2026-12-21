@@ -120,6 +120,13 @@ __global__ void k_set_int(int* dst, int val) { *dst = val; }
 
 // Per-head RMSNorm on Q and K + interleaved (NORM) RoPE on sliding layers, plus append K/V to FP16 cache.
 // Grid: (n_head + n_kv, T), Block: 64 threads (each thread handles 2 elements: pair (2*tid, 2*tid+1) for head_dim=128)
+// Sliding-window K/V caches are rings of (window + kSwaRingSlack) rows, not of the window itself: a pass of T
+// rows (a prompt chunk, a draft or verify block) writes its T keys before attending, and in a ring of exactly the
+// window those writes replaced the oldest keys that the pass's own first rows still need. T <= kSwaRingSlack.
+constexpr int kSwaRingSlack = 2048;
+__host__ __device__ __forceinline__ int swa_ring(int sw_win) { return sw_win + kSwaRingSlack; }
+__host__ __device__ __forceinline__ int swa_slot(int t, int sw_win) { return sw_win > 0 ? t % swa_ring(sw_win) : t; }
+
 __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                                   const float* __restrict__ q_norm, const float* __restrict__ k_norm,
                                   __half* __restrict__ cache_k, __half* __restrict__ cache_v,
@@ -180,7 +187,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
         qr[i1] = x1;
     } else {
         const int abs_pos = pos0 + row;
-        const int slot = (sw_win > 0) ? (abs_pos % sw_win) : abs_pos;
+        const int slot = swa_slot(abs_pos, sw_win);
         const size_t dst_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim;
         cache_k[dst_off + i0] = __float2half_rn(x0);
         cache_k[dst_off + i1] = __float2half_rn(x1);
@@ -218,7 +225,7 @@ __global__ void k_gqa_attention(const float* __restrict__ q,
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
 
     for (int t = k_beg; t < k_end; ++t) {
-        const int slot = (sw_win > 0) ? (t % sw_win) : t;
+        const int slot = swa_slot(t, sw_win);
         const size_t kv_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim;
         const float k0 = __half2float(cache_k[kv_off + lane]);
         const float k1 = __half2float(cache_k[kv_off + lane + 32]);
@@ -315,7 +322,7 @@ __global__ void __launch_bounds__(256) k_gqa_flash_prefill(
             const int lt = idx >> 5;
             const int lc = idx & 31;
             const int t_abs = kt0 + lt;
-            const int slot = (sw_win > 0) ? (t_abs % sw_win) : t_abs;
+            const int slot = swa_slot(t_abs, sw_win);
             const size_t kv_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim + lc * 4;
             *reinterpret_cast<uint2*>(&s_k[lt][lc * 4]) = *reinterpret_cast<const uint2*>(cache_k + kv_off);
             *reinterpret_cast<uint2*>(&s_v[lt][lc * 4]) = *reinterpret_cast<const uint2*>(cache_v + kv_off);
@@ -483,7 +490,7 @@ __global__ void k_qk_norm_rope_kv8(
         __syncthreads();
 
         const int abs_pos = pos0 + row;
-        const int slot = (sw_win > 0) ? (abs_pos % sw_win) : abs_pos;
+        const int slot = swa_slot(abs_pos, sw_win);
         const int nv = n_kv * head_dim;
         const int stride = kv8_stride(n_kv, head_dim);
         int8_t* kcell = cache_k8 + static_cast<size_t>(slot) * stride;
@@ -551,7 +558,7 @@ __global__ void k_gqa_attention_q8_w(
     float l = 0.0f, m = -INFINITY, a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const int g = (kvh * head_dim + 4 * lane) >> 5;
     for (int p = warp; p < n_pos; p += kWarps) {
-        const int c = (sw_win > 0) ? ((p0 + p) % sw_win) : (p0 + p);
+        const int c = swa_slot(p0 + p, sw_win);
         const int8_t* kcell = cache_k8 + static_cast<size_t>(c) * stride;
         const int8_t* kp = kcell + kvh * head_dim;
         float d = 0.0f;
@@ -662,7 +669,7 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_q8(
             const int lt = idx >> 4;
             const int lc = idx & 15;
             const int t_abs = kt0 + lt;
-            const int slot = (sw_win > 0) ? (t_abs % sw_win) : t_abs;
+            const int slot = swa_slot(t_abs, sw_win);
             const int8_t* kcell = cache_k8 + static_cast<size_t>(slot) * stride;
             const int8_t* vcell = cache_v8 + static_cast<size_t>(slot) * stride;
             const int elem0 = kv_h * head_dim + lc * 8;
@@ -886,7 +893,7 @@ __global__ void k_qk_norm_rope_kvq(
         __syncthreads();
 
         const int abs_pos = pos0 + row;
-        const int slot = (sw_win > 0) ? (abs_pos % sw_win) : abs_pos;
+        const int slot = swa_slot(abs_pos, sw_win);
         constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
         const int stride = kvq_stride(n_kv, head_dim, IS_Q5);
         const int b_base = kv_h * (head_dim >> 5);
@@ -974,7 +981,7 @@ __global__ void k_gqa_attention_kvq_w(
     const int blk_idx = b_base + ((4 * lane) >> 5);
     const int j0 = (4 * lane) & 31;
     for (int p = warp; p < n_pos; p += kWarps) {
-        const int c = (sw_win > 0) ? ((p0 + p) % sw_win) : (p0 + p);
+        const int c = swa_slot(p0 + p, sw_win);
         const uint8_t* kblk = cache_k + static_cast<size_t>(c) * stride + blk_idx * BLK_BYTES;
         float d = 0.0f;
 #pragma unroll
@@ -1078,7 +1085,7 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_kvq(
             const int lt = idx >> 4;
             const int lc = idx & 15;
             const int t_abs = kt0 + lt;
-            const int slot = (sw_win > 0) ? (t_abs % sw_win) : t_abs;
+            const int slot = swa_slot(t_abs, sw_win);
             const int elem0 = lc * 8;
             const int blk_idx = b_base + (elem0 >> 5);
             const int j0 = elem0 & 31;
@@ -1274,7 +1281,7 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill(
             const int lt = idx >> 4;   // 0..31
             const int lc = idx & 15;   // 0..15 -> 8 halfs each = 128
             const int t_abs = kt0 + lt;
-            const int slot = (sw_win > 0) ? (t_abs % sw_win) : t_abs;
+            const int slot = swa_slot(t_abs, sw_win);
             const size_t kv_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim + lc * 8;
             *reinterpret_cast<uint4*>(&s_k[lt][lc * 8]) = *reinterpret_cast<const uint4*>(cache_k + kv_off);
             *reinterpret_cast<uint4*>(&s_v[lt][lc * 8]) = *reinterpret_cast<const uint4*>(cache_v + kv_off);
