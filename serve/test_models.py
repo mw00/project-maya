@@ -112,6 +112,29 @@ class Settings(unittest.TestCase):
         self.used.stop()
         self.tmp.cleanup()
 
+    def test_nemochonk_parallel_round_trip(self):
+        cfg = {
+            "exe": str(self.d / "maya-nemochonk"), "backend": "hip", "gpu": [0],
+            "args": ["--serve", "--backend", "hip", "--model", str(self.d / "nc.gguf"),
+                     "--max-context", "32768", "--kv", "f16", "--gpus", "0", "--drafting", "auto"],
+            "installer": {"family": "nemochonk", "quant": "NemoChonk-Nano-95B-A7B-Preview-Maya-L",
+                          "nemochonk_quant": "maya-l", "mtp": "builtin", "drafting": "auto"},
+        }
+        self.assertEqual(M.settings_of(cfg)["parallel"], 1)
+        self.assertEqual(M.apply(cfg, {"parallel": 1}), cfg)
+        for slots in (2, 8, 16):
+            saved = (M.apply(cfg, {"parallel": slots}) if slots <= 8 else
+                     {**cfg, "args": cfg["args"] + ["--parallel", str(slots)]})
+            for edit in ({"prefill_chunk": 512}, {"parallel": slots, "prefill_chunk": 512}):
+                updated = M.apply(saved, edit)
+                self.assertEqual(M.settings_of(updated)["parallel"], slots)
+                self.assertEqual(updated["args"].count("--parallel"), 1)
+                self.assertEqual(M.flag(updated["args"], "--drafting"), "auto")
+            self.assertEqual(M.settings_of(M.apply(saved, {"parallel": 1}))["parallel"], 1)
+            for invalid in (0, 9, 17, None, True, 1.5, "invalid"):
+                with self.assertRaisesRegex(ValueError, "Answers at once"):
+                    M.apply(saved, {"parallel": invalid})
+
     def test_glm_read(self):
         s = M.settings_of(M.read(glm_cfg(self.d)))
         self.assertEqual(s, {"context": 131072, "gpus": [0, 1], "env": {"MAYA_GLM_RAM_HEADROOM_GB": "4"}, "ablate": False,

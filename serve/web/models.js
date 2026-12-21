@@ -726,21 +726,28 @@ function qwen4moeFields(m, d, s, ch, gpus) {
 }
 
 function nemochonkFields(m, d, s, ch, gpus) {
-  const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
+  const backend = qwen4moeBackend(m.command && m.command.args), cpu = backend === "CPU";
   const kb = NEMOCHONK_KV_BYTES, kv = d.kv === "q8" ? "q8" : "f16";
   const mtp = m.choices.draft.includes("mtp");
+  const slots = Number(d.parallel) || 1;
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
+      contextRow(m, d, ch, cpu ? {host: slots * kb.cpu} : {vram: slots * kb[kv]}, cpu ? ["parallel"] : ["kv", "parallel"]),
       html`<${Row} label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
-        hint=${mtp ? "The model's own MTP layer drafts tokens for the model to check: the same answers. Auto measures once on this PC whether drafting is faster, and keeps the faster. Off decodes token by token."
+        hint=${slots > 1 ? "Drafting stays off while more than one conversation is configured. Your choice is saved for a single conversation."
+          : mtp ? "The model's own MTP layer drafts tokens for the model to check: the same answers. Auto measures once on this PC whether drafting is faster, and keeps the faster. Off decodes token by token."
             : "This model file has no MTP layer: it decodes token by token."}>
         <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
       html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
         hint=${m.choices.images ? "Reads pictures in chats using the vision projector (holds 0 MiB of VRAM between pictures). Off reads text only."
           : "This model was set up without its vision projector (--mmproj): the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Answers at once" hint="Coming soon: NemoChonk answers one request at a time for now."/>`]},
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint=${"Choose 1 to 8 conversations. Each has its own cache in " + (cpu ? "RAM." : "VRAM.") + " Above 1, drafting is off."}
+        warn=${slots > 8 ? "Your manual setting is preserved. Reducing it here selects 8."
+          : slots > 1 && (backend === "CUDA" || backend === "HIP")
+            ? "To use NVIDIA and AMD cards together, choose 1 conversation." : null}>
+        <${Stepper} label="Answers at once" value=${slots} min=${1} max=${8} on=${(v) => setDraft({parallel: Math.min(8, v)})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}

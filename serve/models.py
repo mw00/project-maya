@@ -72,13 +72,12 @@ QWEN4MOE_OFF = {"parallel": 1, "images": False}
 QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one request at a time for now",
                     "images": "Images: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine "
                               "yet)"}
-# NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): its GGUF read in place with --model, text only, one answer at a time
+# NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
-NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "reserve_gb", "prefill_chunk", "cpu_threads")
-NEMOCHONK_OFF = {"parallel": 1, "images": False}
-NEMOCHONK_NOT_YET = {"parallel": "Answers at once: NemoChonk answers one request at a time for now",
-                     "images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
+NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+NEMOCHONK_OFF = {"images": False}
+NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
 # files the setup's quant list (tools/maya_quants.py) does not name, by their config's installer key
@@ -819,7 +818,8 @@ def settings_of(cfg: dict) -> dict:
     if family(cfg) == "nemochonk":
         kv = str(flag(args, "--kv", "auto")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
-        out.update(images=nemochonk_pictures(cfg), parallel=1, kv=kv, draft=nemochonk_draft_of(args),
+        out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
+                   draft=nemochonk_draft_of(args),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
@@ -1077,6 +1077,11 @@ def apply(cfg: dict, settings: dict) -> dict:
             raise ValueError("KV cache: auto, F16 or Q8 (int8)")
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
         args = set_flag(args, "--kv", kv)
+        # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
+        current = _int(flag(args, "--parallel"), 1)
+        if "parallel" in settings and _int(settings["parallel"]) != current:
+            par = _num(settings, "parallel", 1, 8, "Answers at once", none_ok=False)
+            args = set_flag(args, "--parallel", par)
         shown = nemochonk_draft_of(args)
         if "draft" in settings and settings["draft"] != shown:
             if settings["draft"] not in can["draft"]:

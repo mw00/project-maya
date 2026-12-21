@@ -1681,6 +1681,17 @@ const mCpu = {
 const mHip = {...mCpu, backend: "hip", command: {args: ["--serve", "--backend", "hip", "--model", "/m.gguf"]}};
 md.MS.data = {gpus: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]};
 const groups = md.fieldsOf(mCpu, mCpu.settings);
+const byLabel = (m, parallel, label) => md.fieldsOf(m, {...m.settings, parallel})
+  .flatMap((g) => g.rows).find((r) => r?.props?.label === label).props;
+const slots = {
+  cpu: byLabel(mCpu, 2, "Answers at once").hint,
+  gpu: byLabel(mHip, 2, "Answers at once").hint,
+  mixed: byLabel(mHip, 2, "Answers at once").warn,
+  cpuWarning: byLabel(mCpu, 2, "Answers at once").warn,
+  draft: byLabel(mHip, 2, "Drafting").hint,
+  manual: byLabel(mHip, 16, "Answers at once").warn,
+  solo: byLabel(mHip, 1, "Answers at once").warn,
+};
 const flags = groups.flatMap((g) => g.rows).map((r) => r && r.props && r.props.flag).filter(Boolean);
 st.S.health = {model: "nemochonk-nano-95b-a7b-preview", version: "1.2.24", images: true};
 st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "cpu", kv: "f16", experts: 128, spec: "none", max_context: 32768, trained_context: 1048576, images: true}};
@@ -1695,7 +1706,7 @@ console.log(JSON.stringify({
   onCpu: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "cpu"}),
   onHip: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "hip"}),
   backCpu: md.backendOf(mCpu), backHip: md.backendOf(mHip),
-  flags,
+  flags, slots,
   tierKeys: mon.tierSet({engine_kind: "nemochonk"}).map((x) => x.key),
   tipCpu: mon.tierTip({vram_hit: 0.1}, {engine_kind: "nemochonk", backend: "cpu"}),
   tipGpu: mon.tierTip({vram_hit: 0.2}, {engine_kind: "nemochonk", backend: "hip"}),
@@ -1711,9 +1722,16 @@ console.log(JSON.stringify({
         self.assertFalse(got["onHip"])
         self.assertEqual(got["backCpu"], "CPU")
         self.assertEqual(got["backHip"], "HIP")
-        for want in ("--drafting auto", "--mmproj", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
+        self.assertIn("in RAM", got["slots"]["cpu"])
+        self.assertIn("in VRAM", got["slots"]["gpu"])
+        self.assertIn("NVIDIA and AMD", got["slots"]["mixed"])
+        self.assertIsNone(got["slots"]["cpuWarning"])
+        self.assertIn("Drafting stays off", got["slots"]["draft"])
+        self.assertIn("preserved", got["slots"]["manual"])
+        self.assertIsNone(got["slots"]["solo"])
+        for want in ("--drafting auto", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
             self.assertIn(want, got["flags"])
-        for forbid in ("--dspark", "--mmap-experts", "--tp", "--parallel"):
+        for forbid in ("--dspark", "--mmap-experts", "--tp"):
             self.assertNotIn(forbid, got["flags"])
         self.assertEqual(got["tierKeys"], ["ram_fetch", "disk", "promo"])
         self.assertEqual(got["tipCpu"], "")
