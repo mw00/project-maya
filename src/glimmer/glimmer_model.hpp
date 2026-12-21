@@ -6,6 +6,8 @@
 #include "strata/quant/types.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -232,8 +234,26 @@ public:
         return v;
     }
 
+    // GPUs without bf16 tensor cores (Volta, Turing) run bf16 cuBLAS GEMMs on a slow CUDA-core kernel: matrices that
+    // only go through project() are converted to f16 at load when every value fits f16 (f16_ok).
+    static bool bf16_to_f16_inplace(std::vector<uint8_t>& raw) {
+        const size_t n = raw.size() / 2;
+        auto* p = reinterpret_cast<uint16_t*>(raw.data());
+        std::vector<uint16_t> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits = static_cast<uint32_t>(p[i]) << 16;
+            float f;
+            std::memcpy(&f, &bits, 4);
+            if (!(std::fabs(f) <= 65504.0f)) return false;
+            const __half h = __float2half(f);
+            std::memcpy(&out[i], &h, 2);
+        }
+        std::memcpy(raw.data(), out.data(), n * 2);
+        return true;
+    }
+
     GpuMatrix load_mat(const strata::GgufModel& gm, const std::string& name, int dev,
-                       int expected_in = 0, int expected_out = 0) {
+                       int expected_in = 0, int expected_out = 0, bool f16_ok = false) {
         std::vector<uint8_t> raw;
         const strata::TensorInfo* ti = nullptr;
         read_gguf_tensor_bytes(gm, name, raw, &ti);
@@ -246,6 +266,11 @@ public:
         }
         GpuMatrix m;
         m.ggml_type = static_cast<int>(ti->type);
+        if (f16_ok && m.ggml_type == 30) {
+            int major = 0;
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+            if (major < 8 && bf16_to_f16_inplace(raw)) m.ggml_type = 1;
+        }
         m.n_in = n_in;
         m.n_out = n_out;
         m.bytes = raw.size();
@@ -389,7 +414,7 @@ public:
         df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd);
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
         df_output_norm = load_vec(dm, "output_norm.weight", dev);
-        df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank);
+        df_sel_hidden  = load_mat(dm, "selector_hidden.weight", dev, df_cfg.n_embd, df_cfg.selector_rank, true);
         df_sel_pred    = load_mat(dm, "selector_predecessor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
         df_sel_succ    = load_mat(dm, "selector_successor.weight", dev, df_cfg.selector_rank, cfg.vocab_size);
 
@@ -411,9 +436,9 @@ public:
             dl.wffn_up        = load_mat(dm, p + "ffn_up.weight", dev, df_cfg.n_embd, df_cfg.n_ff);
             dl.wffn_down      = load_mat(dm, p + "ffn_down.weight", dev, df_cfg.n_ff, df_cfg.n_embd);
             dl.attn_conv_base = load_vec(dm, p + "attn_conv_base", dev);
-            dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+            dl.attn_conv_proj = load_mat(dm, p + "attn_conv_proj.weight", dev, df_cfg.n_embd, 1664, true);
             dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev);
-            dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664);
+            dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664, true);
         }
     }
 

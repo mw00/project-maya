@@ -1011,6 +1011,150 @@ __global__ void __launch_bounds__(wmma70::kWarps * 32, 1) k_gqa_flash_wmma70_pre
 #endif
 }
 
+// ---- Split-K flash decode for q8_0 K/V (decode and draft-verify rows, T <= 16), 16 query heads per KV head.
+// k_gqa_attention_q8_w gives each head one block whose warps walk the keys one at a time (a warp reduction and two
+// expf a key): at 2048 keys that is ~280 us a layer. Here a block takes one KV head, one row and one of kSplits key
+// ranges; it dequantizes 32-key K/V tiles into shared memory once for all 16 heads that read them, keeps an online
+// softmax per head and writes unnormalized partials (o, m, l). k_flash_decode_combine merges the splits. The split
+// size comes from *d_pos inside the kernel, so the grid is fixed and CUDA-graph replays stay valid at any length.
+namespace fdec {
+constexpr int kSplits = 64;
+constexpr int kTile = 32;
+constexpr int kHeads = 16;   // query heads per KV head
+constexpr int kDim = 128;
+}  // namespace fdec
+
+__global__ void __launch_bounds__(256) k_flash_decode_q8_part(
+    const float* __restrict__ q, const int8_t* __restrict__ cache_k8, const int8_t* __restrict__ cache_v8,
+    float* __restrict__ part_o, float2* __restrict__ part_ml, const int* __restrict__ d_pos,
+    int n_head, int n_kv, int sw_win, float scale, int splits) {
+    using namespace fdec;
+    __shared__ float sq[kHeads][kDim + 1];
+    __shared__ float sk[kTile][kDim + 1];
+    __shared__ float sv[kTile][kDim];
+    __shared__ float sp[kHeads][kTile + 1];
+    __shared__ float s_m[kHeads], s_l[kHeads], s_a[kHeads];
+
+    const int kvh = blockIdx.x, split = blockIdx.y, row = blockIdx.z;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int nv = n_kv * kDim;
+    const int stride = kv8_stride(n_kv, kDim);
+    const int end_p = *d_pos + row + 1;
+    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int n_pos = end_p - p0;
+    const int per = (n_pos + splits - 1) / splits;
+    const int kb = split * per;
+    const int ke = min(n_pos, kb + per);
+    const int h0 = kvh * kHeads;
+
+    for (int i = t; i < kHeads * kDim; i += 256) {
+        const int hh = i >> 7, d = i & (kDim - 1);
+        sq[hh][d] = q[(static_cast<size_t>(row) * n_head + h0 + hh) * kDim + d];
+    }
+    if (t < kHeads) { s_m[t] = -INFINITY; s_l[t] = 0.0f; }
+    // Output mapping: thread -> head (t >> 4), dims (t & 15) + 16 j.
+    const int oh = t >> 4, od = t & 15;
+    float o[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = 0.0f;
+    __syncthreads();
+
+    for (int kt = kb; kt < ke; kt += kTile) {
+        const int n = min(kTile, ke - kt);
+        // K / V tile: 32 keys x 128 dims as char4 (4 per thread each).
+        for (int i = t; i < kTile * (kDim / 4); i += 256) {
+            const int key = i >> 5, d4 = (i & 31) * 4;
+            if (key < n) {
+                const int slot = swa_slot(p0 + kt + key, sw_win);
+                const int8_t* kc = cache_k8 + static_cast<size_t>(slot) * stride;
+                const int8_t* vc = cache_v8 + static_cast<size_t>(slot) * stride;
+                const int e0 = kvh * kDim + d4;
+                const float ks = __half2float(reinterpret_cast<const __half*>(kc + nv)[e0 >> 5]);
+                const float vs = __half2float(reinterpret_cast<const __half*>(vc + nv)[e0 >> 5]);
+                const char4 k4 = *reinterpret_cast<const char4*>(kc + e0);
+                const char4 v4 = *reinterpret_cast<const char4*>(vc + e0);
+                sk[key][d4 + 0] = k4.x * ks; sk[key][d4 + 1] = k4.y * ks;
+                sk[key][d4 + 2] = k4.z * ks; sk[key][d4 + 3] = k4.w * ks;
+                sv[key][d4 + 0] = v4.x * vs; sv[key][d4 + 1] = v4.y * vs;
+                sv[key][d4 + 2] = v4.z * vs; sv[key][d4 + 3] = v4.w * vs;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { sk[key][d4 + j] = 0.0f; sv[key][d4 + j] = 0.0f; }
+            }
+        }
+        __syncthreads();
+        // Scores: 16 heads x 32 keys, 2 a thread; a warp shares the head (broadcast) and lanes take keys.
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int pair = t + 256 * i;
+            const int hh = pair >> 5, key = pair & 31;
+            float d = 0.0f;
+#pragma unroll 16
+            for (int k = 0; k < kDim; ++k) d += sq[hh][k] * sk[key][k];
+            sp[hh][key] = (key < n) ? d * scale : -INFINITY;
+        }
+        __syncthreads();
+        // Online softmax: warp w updates heads 2w and 2w+1, lane = key.
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int hh = 2 * warp + i;
+            const float s = sp[hh][lane];
+            float tmax = s;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+            const float m_old = s_m[hh];
+            const float m_new = fmaxf(m_old, tmax);
+            const float p = (s == -INFINITY) ? 0.0f : expf(s - m_new);
+            float sum = p;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            sp[hh][lane] = p;
+            __syncwarp();
+            if (lane == 0) {
+                const float a = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+                s_a[hh] = a;
+                s_l[hh] = s_l[hh] * a + sum;
+                s_m[hh] = m_new;
+            }
+        }
+        __syncthreads();
+        const float a = s_a[oh];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] *= a;
+        for (int key = 0; key < n; ++key) {
+            const float p = sp[oh][key];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[j] += p * sv[key][od + 16 * j];
+        }
+        __syncthreads();
+    }
+
+    const size_t pi = (static_cast<size_t>(row) * n_head + h0 + oh) * splits + split;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) part_o[pi * kDim + od + 16 * j] = o[j];
+    if (od == 0) part_ml[pi] = make_float2(s_m[oh], s_l[oh]);
+}
+
+// Merge the kSplits partials of each (row, head): grid (n_head, T), 128 threads (one a dim).
+__global__ void __launch_bounds__(128) k_flash_decode_combine(const float* __restrict__ part_o,
+                                                              const float2* __restrict__ part_ml,
+                                                              float* __restrict__ out, int n_head, int splits) {
+    using namespace fdec;
+    const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
+    const size_t base = (static_cast<size_t>(row) * n_head + h) * splits;
+    float M = -INFINITY;
+    for (int s = 0; s < splits; ++s) M = fmaxf(M, part_ml[base + s].x);
+    float acc = 0.0f, L = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float2 ml = part_ml[base + s];
+        if (ml.x == -INFINITY) continue;
+        const float w = expf(ml.x - M);
+        L += w * ml.y;
+        acc += w * part_o[(base + s) * kDim + d];
+    }
+    out[(static_cast<size_t>(row) * n_head + h) * kDim + d] = (L > 0.0f) ? acc / L : 0.0f;
+}
+
 // ---- Block-32 Q5_0 (22 B/blk, 176 B/tok) & Q4_0 (18 B/blk, 144 B/tok) KV cache (ISO nemochonk/ggml).
 __host__ __device__ __forceinline__ int kvq_stride(int n_kv, int head_dim, bool is_q5) {
     return (n_kv * head_dim / 32) * (is_q5 ? 22 : 18);

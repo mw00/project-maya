@@ -123,6 +123,8 @@ struct DeviceWorkspace {
 
     void* q8_1 = nullptr;       // [max_t, max(I, 5*H) / 32 * 36]
     __half* x_f16 = nullptr;    // [max_t, I]
+    float* fd_part_o = nullptr;     // flash decode partials [kMaxDraft, n_head, kSplits, head_dim]
+    float2* fd_part_ml = nullptr;   // [kMaxDraft, n_head, kSplits] (max, sum)
     bool nc_f16_valid = false;  // x_f16 holds the current input as f16 (Volta prefill)
     void* pf_scratch = nullptr; // dense_i8_tc_prefill scratch
     uint8_t* nc_act_img = nullptr;
@@ -275,6 +277,15 @@ static bool glimmer_sm80() {
 }
 
 // Volta and Turing (sm_70..sm_7x) take the wmma flash prefill for q8_0 and fp16 K/V; GLIMMER_WMMA70=0 turns it off.
+// Split-K flash decode for q8_0 K/V rows T <= kMaxDraft (GLIMMER_FLASH_DECODE=0: the per-head kernel).
+static bool glimmer_flash_decode() {
+    static const bool v = [] {
+        const char* env = std::getenv("GLIMMER_FLASH_DECODE");
+        return env == nullptr || env[0] != '0';
+    }();
+    return v;
+}
+
 static bool glimmer_wmma70() {
     static const bool v = [] {
         const char* env = std::getenv("GLIMMER_WMMA70");
@@ -384,6 +395,8 @@ struct GlimmerEngine::Impl {
             w.v         = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 1024);
             w.attn_gate = w.alloc<float>(static_cast<size_t>(kMaxChunk) * cfg.n_head * cfg.head_dim);
             w.attn_out  = w.alloc<float>(static_cast<size_t>(kMaxChunk) * cfg.n_head * cfg.head_dim);
+            w.fd_part_o  = w.alloc<float>(static_cast<size_t>(kMaxDraft) * cfg.n_head * kernels::fdec::kSplits * cfg.head_dim);
+            w.fd_part_ml = w.alloc<float2>(static_cast<size_t>(kMaxDraft) * cfg.n_head * kernels::fdec::kSplits);
             w.branch    = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
             w.ffn_g     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * I);
             w.ffn_u     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * I);
@@ -655,6 +668,15 @@ struct GlimmerEngine::Impl {
                                 mat.ggml_type == 11 || mat.ggml_type == 12 || mat.ggml_type == 13 ||
                                 mat.ggml_type == 14 || mat.ggml_type == 19 || mat.ggml_type == 23 ||
                                 is_iq_type(mat.ggml_type));
+        if (mat.ggml_type == 12 && T >= 2 && T <= 16 && strata::kernels::native_q4_k_v70_fused_enabled()) {
+            // Volta verify / short blocks on the fp16 tensor cores: f16 activations converted once per input.
+            if (!w.nc_f16_valid) {
+                kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
+                w.nc_f16_valid = true;
+            }
+            if (strata::kernels::native_q4_k_v70_tc(mat.d_ptr, w.x_f16, y_f32, K, N, T, w.stream)) return;
+            w.nc_f16_valid = false;
+        }
         if (native_ok && T <= 8) {
             if (!w.q8_1_valid) {
                 strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
@@ -787,10 +809,24 @@ struct GlimmerEngine::Impl {
             }
 
             // Q, K, V, Gate (reuse x_norm quantization)
-            project(w, lw.wq, w.x_norm, w.q, T, false);
-            project(w, lw.wk, w.x_norm, w.k, T, true);
-            project(w, lw.wv, w.x_norm, w.v, T, true);
-            project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+            bool qkvg_done = false;
+            if (T == 1 && lw.wq.ggml_type == 12 && lw.wk.ggml_type == 12 && lw.wv.ggml_type == 12 &&
+                lw.wgate.ggml_type == 12 && lw.wk.n_in == H && lw.wv.n_in == H && lw.wgate.n_in == H &&
+                strata::kernels::native_q4_k_v70_fused_enabled()) {
+                // Volta decode: the four projections of x_norm in one launch.
+                strata::kernels::native_quantize_q8_1(w.x_norm, w.q8_1, H, 1, w.stream);
+                w.q8_1_valid = true;
+                const void* ws4[4] = {lw.wq.d_ptr, lw.wgate.d_ptr, lw.wk.d_ptr, lw.wv.d_ptr};
+                float* ys4[4] = {w.q, w.attn_gate, w.k, w.v};
+                const int ns4[4] = {lw.wq.n_out, lw.wgate.n_out, lw.wk.n_out, lw.wv.n_out};
+                qkvg_done = strata::kernels::native_q4_k_mmvq_v70_multi(4, ws4, ys4, ns4, w.q8_1, H, w.stream);
+            }
+            if (!qkvg_done) {
+                project(w, lw.wq, w.x_norm, w.q, T, false);
+                project(w, lw.wk, w.x_norm, w.k, T, true);
+                project(w, lw.wv, w.x_norm, w.v, T, true);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+            }
 
             const bool use_rope = (cfg.sw_pattern[l] != 0);
             const int sw_win = use_rope ? std::min(max_ctx, cfg.sliding_window) : 0;
@@ -809,6 +845,15 @@ struct GlimmerEngine::Impl {
                     kernels::k_gqa_flash_tc_prefill_q8<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else if (glimmer_flash_decode() && T <= kMaxDraft && cfg.n_head == cfg.n_kv * kernels::fdec::kHeads &&
+                           cfg.head_dim == kernels::fdec::kDim) {
+                    // 64 key splits for one row; verify blocks have T rows of parallelism already.
+                    const int splits = std::max(4, kernels::fdec::kSplits / T);
+                    kernels::k_flash_decode_q8_part<<<dim3(cfg.n_kv, splits, T), 256, 0, w.stream>>>(
+                        w.q, w.cache_k8[l], w.cache_v8[l], w.fd_part_o, w.fd_part_ml, w.d_pos,
+                        cfg.n_head, cfg.n_kv, sw_win, attn_scale, splits);
+                    kernels::k_flash_decode_combine<<<dim3(cfg.n_head, T), kernels::fdec::kDim, 0, w.stream>>>(
+                        w.fd_part_o, w.fd_part_ml, w.attn_out, cfg.n_head, splits);
                 } else {
                     kernels::k_gqa_attention_q8_w<<<dim3(cfg.n_head, T), 256, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
@@ -870,9 +915,21 @@ struct GlimmerEngine::Impl {
                 w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, H, cfg.rms_eps);
 
             // FFN: gate, up, SwiGLU, down
-            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, false);
-            project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
-            kernels::k_swiglu<<<(T * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, T * I);
+            bool ffn_done = false;
+            if (T == 1 && lw.wffn_gate.ggml_type == 12 && lw.wffn_up.ggml_type == 12 &&
+                lw.wffn_gate.n_out == I && lw.wffn_up.n_out == I &&
+                strata::kernels::native_q4_k_v70_fused_enabled()) {
+                // Volta decode: gate and up in one launch, the SwiGLU product written by its epilogue.
+                strata::kernels::native_quantize_q8_1(w.x_norm, w.q8_1, H, 1, w.stream);
+                w.q8_1_valid = true;
+                ffn_done = strata::kernels::native_q4_k_mmvq_v70_swiglu(
+                    lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1, w.ffn_act, H, I, w.stream);
+            }
+            if (!ffn_done) {
+                project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, false);
+                project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
+                kernels::k_swiglu<<<(T * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, T * I);
+            }
             project(w, lw.wffn_down, w.ffn_act, w.branch, T, false);
 
             const bool last = (l == cfg.n_layers - 1);

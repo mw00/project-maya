@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include <mma.h>
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -4517,6 +4518,266 @@ bool volta_fast_mmvq_enabled() {
     return on;
 }
 
+
+// Volta (sm_70) Q4_K x q8_1 GEMV, one warp a row (STRATA_MMVQ_VOLTA_FAST; STRATA_Q4K_V70_ROW=0 for the 8-warp kernel).
+// The exact-order kernel gives a row a 256-thread block and 8 bytes of weights a thread, so K = 6656 (26 superblocks)
+// leaves a quarter of the block idle in its second pass. Here 8 lanes share a superblock and each loads 16 contiguous qs
+// bytes: the low nibbles are 16 elements of sub-block 2j, the high ones the same 16 of sub-block 2j+1. The min term
+// uses the dp4a sum of the quantized activations, as the oracle does (q8_1's ds.y, the float sum, measurably moved
+// greedy outputs). Not bit-identical to the oracle (another summation order). Every lane gets the row's sum.
+__device__ __forceinline__ float q4k_v70_row_dot(const Q4KBlock* __restrict__ wr, const Q81Block* __restrict__ x,
+                                                 int nsb, int lane) {
+    const int sub = lane & 7;
+    const int j = sub >> 1;
+    const int i0 = (sub & 1) * 16;
+    const int b0 = (2 * j) & 3, b1 = (2 * j + 1) & 3;
+    float acc = 0.0f;
+    for (int sb = lane >> 3; sb < nsb; sb += 4) {
+        const Q81Block* __restrict__ x0 = x + sb * 8 + 2 * j;
+        const Q81Block* __restrict__ x1 = x0 + 1;
+        int u0[4], u1[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            u0[t] = reinterpret_cast<const int*>(x0->qs + i0)[t];
+            u1[t] = reinterpret_cast<const int*>(x1->qs + i0)[t];
+        }
+        const Q4KBlock* __restrict__ bk = wr + sb;
+        const int4 q = *reinterpret_cast<const int4*>(bk->qs + sub * 16);
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(bk->scales);
+        const uint32_t sA = s32[0], sB = s32[1], sC = s32[2];
+        int s0, m0, s1, m1;
+        if (j < 2) {
+            s0 = (sA >> (8 * b0)) & 63; m0 = (sB >> (8 * b0)) & 63;
+            s1 = (sA >> (8 * b1)) & 63; m1 = (sB >> (8 * b1)) & 63;
+        } else {
+            const uint32_t c0 = sC >> (8 * b0), c1 = sC >> (8 * b1);
+            s0 = (c0 & 0xF) | (((sA >> (8 * b0 + 6)) & 3) << 4); m0 = ((c0 >> 4) & 0xF) | (((sB >> (8 * b0 + 6)) & 3) << 4);
+            s1 = (c1 & 0xF) | (((sA >> (8 * b1 + 6)) & 3) << 4); m1 = ((c1 >> 4) & 0xF) | (((sB >> (8 * b1 + 6)) & 3) << 4);
+        }
+        const int qv[4] = {q.x, q.y, q.z, q.w};
+        int d0 = 0, d1 = 0, su0 = 0, su1 = 0;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            d0 = STRATA_DP4A(qv[t] & 0x0f0f0f0f, u0[t], d0);
+            d1 = STRATA_DP4A((qv[t] >> 4) & 0x0f0f0f0f, u1[t], d1);
+            su0 = STRATA_DP4A(0x01010101, u0[t], su0);
+            su1 = STRATA_DP4A(0x01010101, u1[t], su1);
+        }
+        const float2 dm = __half22float2(bk->dm);
+        const float d80 = __low2float(x0->ds), d81 = __low2float(x1->ds);
+        acc += dm.x * (d80 * float(s0 * d0) + d81 * float(s1 * d1)) -
+               dm.y * (d80 * float(m0 * su0) + d81 * float(m1 * su1));
+    }
+    return warp_sum(acc);
+}
+
+// Volta Q4_K x f16 for 2..16 columns (draft and verify blocks) on the fp16 tensor cores: a warp dequantizes its 16
+// rows of one superblock to f16 in shared memory (nibbles via the 0x6400 bias, 1024 removed before scaling so the
+// dequant is exact in f16 up to the final rounding), the block shares the 16 x 256 f16 activation tile, and wmma
+// 16x16x16 with fp32 accumulation multiplies them; the weights are read from HBM once for all columns.
+// x: f16 [ncols][n_in] row-major; y[c * n_out + row].
+namespace v70tc {
+constexpr int kWarps = 4;
+constexpr int kLd = 256 + 8;
+}
+// Q4_K scale / min of sub-blocks 2j and 2j+1 as f16x2 multipliers (d * sc, -dmin * m).
+__device__ __forceinline__ void q4k_v70_scales(uint32_t sA, uint32_t sB, uint32_t sC, half2 dmh, int j,
+                                               half2& sc0, half2& mn0, half2& sc1, half2& mn1) {
+    const int b0 = (2 * j) & 3, b1 = (2 * j + 1) & 3;
+    int s0, m0, s1, m1;
+    if (j < 2) {
+        s0 = (sA >> (8 * b0)) & 63; m0 = (sB >> (8 * b0)) & 63;
+        s1 = (sA >> (8 * b1)) & 63; m1 = (sB >> (8 * b1)) & 63;
+    } else {
+        const uint32_t c0 = sC >> (8 * b0), c1 = sC >> (8 * b1);
+        s0 = (c0 & 0xF) | (((sA >> (8 * b0 + 6)) & 3) << 4); m0 = ((c0 >> 4) & 0xF) | (((sB >> (8 * b0 + 6)) & 3) << 4);
+        s1 = (c1 & 0xF) | (((sA >> (8 * b1 + 6)) & 3) << 4); m1 = ((c1 >> 4) & 0xF) | (((sB >> (8 * b1 + 6)) & 3) << 4);
+    }
+    const float2 dm = __half22float2(dmh);
+    sc0 = __float2half2_rn(dm.x * float(s0)); mn0 = __float2half2_rn(-dm.y * float(m0));
+    sc1 = __float2half2_rn(dm.x * float(s1)); mn1 = __float2half2_rn(-dm.y * float(m1));
+}
+
+// grid (n_out / 64, k_splits): block (x, y) takes 64 rows and superblocks [y * per, (y + 1) * per); with k_splits > 1
+// y must be zero and the splits add into it. Weights and activations of the next superblock are loaded into
+// registers while the current one is multiplied.
+__global__ void __launch_bounds__(v70tc::kWarps * WARP, 2) q4k_v70_tc_kernel(const Q4KBlock* __restrict__ w,
+                                                                            const half* __restrict__ x,
+                                                                            float* __restrict__ y, int n_in, int n_out,
+                                                                            int ncols, int k_splits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    using namespace v70tc;
+    __shared__ __align__(16) half s_w[kWarps][16][kLd];
+    __shared__ __align__(16) half s_x[16][kLd];
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int row0 = (int(blockIdx.x) * kWarps + warp) * 16;
+    const int nsb = n_in / 256;
+    const int per = (nsb + k_splits - 1) / k_splits;
+    const int sb0 = int(blockIdx.y) * per;
+    const int sb1 = min(nsb, sb0 + per);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+    wmma::fill_fragment(c, 0.0f);
+
+    int4 q[4];
+    uint32_t sA[4], sB[4], sC[4];
+    half2 dmh[4];
+    int4 xv[4];
+    auto load = [&](int sb) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int idx = lane + 32 * it;
+            const int r = idx >> 3, sub = idx & 7;
+            const int row = row0 + r;
+            if (row < n_out) {
+                const Q4KBlock* __restrict__ bk = w + std::size_t(row) * nsb + sb;
+                q[it] = *reinterpret_cast<const int4*>(bk->qs + sub * 16);
+                const uint32_t* s32 = reinterpret_cast<const uint32_t*>(bk->scales);
+                sA[it] = s32[0]; sB[it] = s32[1]; sC[it] = s32[2];
+                dmh[it] = bk->dm;
+            } else {
+                q[it] = make_int4(0, 0, 0, 0); sA[it] = sB[it] = sC[it] = 0; dmh[it] = __float2half2_rn(0.0f);
+            }
+            const int i = tid + kWarps * WARP * it;     // activation slot: 16 columns x 32 int4
+            const int col = i >> 5, k8 = (i & 31) * 8;
+            xv[it] = (col < ncols) ? *reinterpret_cast<const int4*>(x + std::size_t(col) * n_in + sb * 256 + k8)
+                                   : make_int4(0, 0, 0, 0);
+        }
+    };
+    if (sb0 < sb1) load(sb0);
+    for (int sb = sb0; sb < sb1; ++sb) {
+        const half2 k1024 = __float2half2_rn(1024.0f);
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i = tid + kWarps * WARP * it;
+            *reinterpret_cast<int4*>(&s_x[i >> 5][(i & 31) * 8]) = xv[it];
+            const int idx = lane + 32 * it;
+            const int r = idx >> 3, sub = idx & 7;
+            const int j = sub >> 1, i0 = (sub & 1) * 16;
+            half2 sc0, mn0, sc1, mn1;
+            q4k_v70_scales(sA[it], sB[it], sC[it], dmh[it], j, sc0, mn0, sc1, mn1);
+            const int qv[4] = {q[it].x, q[it].y, q[it].z, q[it].w};
+            half* lo_dst = &s_w[warp][r][64 * j + i0];
+            half* hi_dst = &s_w[warp][r][64 * j + 32 + i0];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const uint32_t wv = uint32_t(qv[t]);
+                uint32_t a = (wv & 0x000F000Fu) | 0x64006400u;
+                uint32_t bb = ((wv >> 8) & 0x000F000Fu) | 0x64006400u;
+                uint32_t c2 = ((wv >> 4) & 0x000F000Fu) | 0x64006400u;
+                uint32_t d = ((wv >> 12) & 0x000F000Fu) | 0x64006400u;
+                half2 ha = __hfma2(__hsub2(*reinterpret_cast<half2*>(&a), k1024), sc0, mn0);
+                half2 hb = __hfma2(__hsub2(*reinterpret_cast<half2*>(&bb), k1024), sc0, mn0);
+                half2 hc = __hfma2(__hsub2(*reinterpret_cast<half2*>(&c2), k1024), sc1, mn1);
+                half2 hd = __hfma2(__hsub2(*reinterpret_cast<half2*>(&d), k1024), sc1, mn1);
+                const uint32_t ua = *reinterpret_cast<uint32_t*>(&ha), ub = *reinterpret_cast<uint32_t*>(&hb);
+                const uint32_t uc = *reinterpret_cast<uint32_t*>(&hc), ud = *reinterpret_cast<uint32_t*>(&hd);
+                uint2 lo, hi;
+                lo.x = __byte_perm(ua, ub, 0x5410); lo.y = __byte_perm(ua, ub, 0x7632);
+                hi.x = __byte_perm(uc, ud, 0x5410); hi.y = __byte_perm(uc, ud, 0x7632);
+                *reinterpret_cast<uint2*>(lo_dst + 4 * t) = lo;
+                *reinterpret_cast<uint2*>(hi_dst + 4 * t) = hi;
+            }
+        }
+        if (sb + 1 < sb1) load(sb + 1);   // in flight while this superblock is multiplied
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, &s_w[warp][0][kk * 16], kLd);
+            wmma::load_matrix_sync(fb, &s_x[0][kk * 16], kLd);
+            wmma::mma_sync(c, fa, fb, c);
+        }
+        __syncthreads();
+    }
+    // Results through this warp's own s_w rows (16 x 16 floats = 1 KB of its 8.4 KB).
+    float* s_c = reinterpret_cast<float*>(&s_w[warp][0][0]);
+    wmma::store_matrix_sync(s_c, c, 16, wmma::mem_row_major);
+    __syncwarp();
+    for (int i = lane; i < 256; i += 32) {
+        const int r = i & 15, col = i >> 4;
+        if (col < ncols && row0 + r < n_out) {
+            float* dst = y + std::size_t(col) * n_out + row0 + r;
+            if (k_splits > 1) atomicAdd(dst, s_c[r * 16 + col]);
+            else *dst = s_c[r * 16 + col];
+        }
+    }
+#endif
+}
+
+__global__ void __launch_bounds__(4 * WARP) q4k_v70_row_kernel(const Q4KBlock* __restrict__ w,
+                                                              const Q81Block* __restrict__ x,
+                                                              float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    if (row >= n_out) return;
+    const int nsb = n_in / 256;
+    const float r = q4k_v70_row_dot(w + std::size_t(row) * nsb, x, nsb, lane);
+    if (lane == 0) y[row] = r;
+}
+
+struct Q4KV70Segs {
+    const Q4KBlock* w[4];
+    float* y[4];
+    int n[4];
+};
+
+// Up to 4 Q4_K matrices that share one q8_1 input, in one launch: one warp a row of their concatenated rows.
+__global__ void __launch_bounds__(4 * WARP) q4k_v70_seg_kernel(Q4KV70Segs sg, int nseg,
+                                                              const Q81Block* __restrict__ x, int n_in) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    int v = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5);
+    // Constant indices only: a runtime index into the parameter arrays would copy them to local memory.
+    const Q4KBlock* __restrict__ wm = nullptr;
+    float* ym = nullptr;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (wm == nullptr && i < nseg) {
+            if (v < sg.n[i]) { wm = sg.w[i]; ym = sg.y[i]; }
+            else v -= sg.n[i];
+        }
+    }
+    if (wm == nullptr) return;
+    const int nsb = n_in / 256;
+    const float r = q4k_v70_row_dot(wm + std::size_t(v) * nsb, x, nsb, lane);
+    if (lane == 0) ym[v] = r;
+}
+
+// FFN gate and up rows in one launch with the SwiGLU product as the epilogue: warps 0-1 take gate rows 2b, 2b+1,
+// warps 2-3 the same up rows; act = (g / (1 + exp(-g))) * u, the k_swiglu expression.
+__global__ void __launch_bounds__(4 * WARP) q4k_v70_swiglu_kernel(const Q4KBlock* __restrict__ wg,
+                                                                 const Q4KBlock* __restrict__ wu,
+                                                                 const Q81Block* __restrict__ x,
+                                                                 float* __restrict__ act, int n_in, int n_out) {
+    __shared__ float sh[4];
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int warp = int(threadIdx.x) >> 5;
+    const int row = int(blockIdx.x) * 2 + (warp & 1);
+    const int nsb = n_in / 256;
+    if (row < n_out) {
+        const Q4KBlock* __restrict__ w = (warp < 2) ? wg : wu;
+        const float r = q4k_v70_row_dot(w + std::size_t(row) * nsb, x, nsb, lane);
+        if (lane == 0) sh[warp] = r;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < 2) {
+        const int rr = int(blockIdx.x) * 2 + lane;
+        if (rr < n_out) {
+            const float g = sh[lane];
+            act[rr] = (g / (1.0f + expf(-g))) * sh[2 + lane];
+        }
+    }
+}
+
+static bool q4k_v70_row_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q4K_V70_ROW");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, QK);
@@ -4792,13 +5053,68 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        if (volta_fast_mmvq_enabled()) {
+        if (volta_fast_mmvq_enabled() && q4k_v70_row_enabled() && n_out >= 2048) {
+            // (small n_out keeps the 8-warp kernel: 64 four-row blocks leave most SMs idle)
+            q4k_v70_row_kernel<<<unsigned((n_out + 3) / 4), 4 * WARP, 0, s>>>(w, x, y, n_in, n_out);
+        } else if (volta_fast_mmvq_enabled()) {
             native_q4_k_mmvq_kernel<false, 8, VDR><<<unsigned(n_out), dim3(WARP, 8), 0, s>>>(w, x, y, n_in, n_out);
         } else {
             native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
         }
     }
     launch_check();
+}
+
+bool native_q4_k_v70_fused_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q4K_V70_FUSE");
+        return volta_fast_mmvq_enabled() && q4k_v70_row_enabled() && (v == nullptr || v[0] != '0');
+    }();
+    return on;
+}
+
+bool native_q4_k_mmvq_v70_multi(int nseg, const void* const* weights, float* const* ys, const int* n_out,
+                                const void* x_q8_1, int n_in, void* stream) {
+    if (!native_q4_k_v70_fused_enabled() || nseg < 1 || nseg > 4 || n_in % 256 != 0) return false;
+    Q4KV70Segs sg{};
+    int total = 0;
+    for (int i = 0; i < nseg; ++i) {
+        sg.w[i] = static_cast<const Q4KBlock*>(weights[i]);
+        sg.y[i] = ys[i];
+        sg.n[i] = n_out[i];
+        total += n_out[i];
+    }
+    q4k_v70_seg_kernel<<<unsigned((total + 3) / 4), 4 * WARP, 0, static_cast<cudaStream_t>(stream)>>>(
+        sg, nseg, static_cast<const Q81Block*>(x_q8_1), n_in);
+    launch_check();
+    return true;
+}
+
+bool native_q4_k_v70_tc(const void* weights, const void* x_f16, float* y, int n_in, int n_out, int ncols,
+                        void* stream) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_Q4K_V70_TC"); return v == nullptr || v[0] != '0'; }();
+    static const int target = [] { const char* v = std::getenv("STRATA_Q4K_V70_TC_BLOCKS"); return v ? std::atoi(v) : 640; }();
+    if (!on || !native_q4_k_v70_fused_enabled() || n_in % 256 != 0 || ncols < 2 || ncols > 16) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const int blocks = (n_out + 16 * v70tc::kWarps - 1) / (16 * v70tc::kWarps);
+    const int nsb = n_in / 256;
+    int ks = std::max(1, std::min(nsb / 2, (target + blocks - 1) / blocks));
+    ks = (nsb + ((nsb + ks - 1) / ks) - 1) / ((nsb + ks - 1) / ks);   // no empty splits
+    if (ks > 1) cudaMemsetAsync(y, 0, sizeof(float) * std::size_t(ncols) * n_out, s);
+    q4k_v70_tc_kernel<<<dim3(unsigned(blocks), unsigned(ks)), v70tc::kWarps * WARP, 0, s>>>(
+        static_cast<const Q4KBlock*>(weights), static_cast<const half*>(x_f16), y, n_in, n_out, ncols, ks);
+    launch_check();
+    return true;
+}
+
+bool native_q4_k_mmvq_v70_swiglu(const void* w_gate, const void* w_up, const void* x_q8_1, float* act,
+                                 int n_in, int n_out, void* stream) {
+    if (!native_q4_k_v70_fused_enabled() || n_in % 256 != 0) return false;
+    q4k_v70_swiglu_kernel<<<unsigned((n_out + 1) / 2), 4 * WARP, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Q4KBlock*>(w_gate), static_cast<const Q4KBlock*>(w_up),
+        static_cast<const Q81Block*>(x_q8_1), act, n_in, n_out);
+    launch_check();
+    return true;
 }
 
 void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,

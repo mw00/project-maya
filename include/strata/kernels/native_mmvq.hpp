@@ -73,6 +73,16 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_iq4_xs_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
 
+/// Volta Q4_K launches (STRATA_MMVQ_VOLTA_FAST; STRATA_Q4K_V70_FUSE=0 turns them off): up to 4 matrices sharing one
+/// q8_1 input in one launch, FFN gate+up with the SwiGLU product, and 2..16 columns (f16 activations) on the fp16
+/// tensor cores. false = not enabled, nothing launched.
+bool native_q4_k_v70_fused_enabled();
+bool native_q4_k_mmvq_v70_multi(int nseg, const void* const* weights, float* const* ys, const int* n_out,
+                                const void* x_q8_1, int n_in, void* stream);
+bool native_q4_k_v70_tc(const void* weights, const void* x_f16, float* y, int n_in, int n_out, int ncols,
+                        void* stream);
+bool native_q4_k_mmvq_v70_swiglu(const void* w_gate, const void* w_up, const void* x_q8_1, float* act,
+                                 int n_in, int n_out, void* stream);
 void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 
