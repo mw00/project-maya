@@ -31329,7 +31329,9 @@ class cuda_backend final : public backend {
             const LayerGpu & l = tpmx_block(s.blk)[0];
             double c = 0.0;
             for (uint32_t e : ring_slab_coldest(s)) { c += (double) l.exp_score[e]; }
-            cands.emplace_back(c / (double) std::max<size_t>(1, s.bytes), i);
+            // (the drafter's block last: a long prompt leaves its scores low, but every decode round runs it - its
+            //  experts off the cards make the drafts slow and the draft policy turns drafting off)
+            cands.emplace_back(l.is_mtp ? std::numeric_limits<double>::max() : c / (double) std::max<size_t>(1, s.bytes), i);
         }
         std::stable_sort(cands.begin(), cands.end(),
                          [](const std::pair<double, size_t> & a, const std::pair<double, size_t> & b) { return a.first < b.first; });
@@ -31359,7 +31361,8 @@ class cuda_backend final : public backend {
             const LayerGpu & l = tpmx_block(s.blk)[0];
             double c = 0.0;
             for (int32_t e : s.slot_eid) { if (e >= 0) { c += (double) l.exp_score[(size_t) e]; } }
-            order.emplace_back(-c / (double) std::max<uint64_t>(1, s.bytes), i);
+            // (the drafter's block first, as kv_ring_demote frees it last)
+            order.emplace_back(l.is_mtp ? -std::numeric_limits<double>::max() : -c / (double) std::max<uint64_t>(1, s.bytes), i);
         }
         std::stable_sort(order.begin(), order.end(),
                          [](const std::pair<double, size_t> & x, const std::pair<double, size_t> & y) { return x.first < y.first; });
