@@ -25399,6 +25399,41 @@ class cuda_backend final : public backend {
             idx_score_budget = raw_wmma_ok ? idx_budget_wmma : 0ull;
         }
         idx_batch_max_ = idx_cap_for(batch_max_, idx_score_budget);
+        // MAYA_NC_IDX_LEAD_FIT=1 (a helper beside the cards): the indexer's score rows sized by what the cards have
+        // left, not by the helper's UMA budget too - the helper runs no prompt attention, and its budget (the expert
+        // pool fills it) left the cards one row of scores at a 1M context: an attention / indexer launch of ~1M / pos
+        // rows (12 at 126K).  The helper's workspace keeps the old cap.  MAYA_NC_IDX_SCORE_MIB=N: the cards' budget
+        // (default 128 MiB past 256K contexts, at most 64 rows)
+        if (mixed_helper_ && helper_di_ >= 0 && env_flag("MAYA_NC_IDX_LEAD_FIT") == 1 && n_ctx_ > 0 &&
+            idx_score_row_b > 0) {
+            uint64_t want_b = idx_budget_hi;
+            if (const char * mv = std::getenv("MAYA_NC_IDX_SCORE_MIB")) {
+                const long long mib = std::atoll(mv);
+                if (mib >= 8 && mib <= 4096) { want_b = (uint64_t) mib << 20; }
+            }
+            auto leads_fit_b = [&](uint64_t b) -> bool {
+                for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
+                    if (devs_[di_idx].integrated || (int) di_idx == helper_di_) { continue; }
+                    if (ws_bytes_for_dev(di_idx, batch_max_, b) > dev_avail[di_idx]) { return false; }
+                }
+                return true;
+            };
+            uint64_t got_b = 0;
+            for (uint64_t b = want_b; b >= idx_score_row_b && b >= (8ull << 20); b /= 2) {
+                if (leads_fit_b(b)) { got_b = b; break; }
+            }
+            const int lead_cap = got_b > 0 ? idx_cap_for(batch_max_, got_b) : idx_batch_max_;
+            if (lead_cap > idx_batch_max_) {
+                idx_helper_cap_ = idx_batch_max_;
+                std::fprintf(stderr, "maya-nemochonk: indexer scores: %d rows a launch on the cards (%llu MiB a card; "
+                             "the helper keeps %d) (MAYA_NC_IDX_LEAD_FIT)\n", lead_cap,
+                             (unsigned long long) (((uint64_t) lead_cap * idx_score_row_b) >> 20), idx_batch_max_);
+                idx_batch_max_ = lead_cap;
+            } else {
+                std::fprintf(stderr, "maya-nemochonk: MAYA_NC_IDX_LEAD_FIT: the cards hold no more than %d score rows "
+                             "- unchanged\n", idx_batch_max_);
+            }
+        }
 #if defined(MAYA_USE_HIP)
         const unsigned int tp_mapped_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
 #else
@@ -25768,8 +25803,9 @@ class cuda_backend final : public backend {
             }
 #endif
             w.idx_score_stride = (int) ((n_ctx_ + 3u) & ~3u);
-            w.idx_batch_cap    = idx_batch_max_;
-            w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
+            const bool helper_ws = idx_helper_cap_ > 0 && (devs_[di_idx].integrated || (int) di_idx == helper_di_);
+            w.idx_batch_cap    = helper_ws ? idx_helper_cap_ : idx_batch_max_;   // (MAYA_NC_IDX_LEAD_FIT)
+            w.mqa_batch_cap    = mqa_cap_for(batch_max_, w.idx_batch_cap);
             w.scores_idx       = w.take((size_t) w.idx_batch_cap * (size_t) w.idx_score_stride);
             w.scores_attn      = w.take((size_t) (h_w * topk_));
             const size_t topk_cap = (size_t) std::max({w.idx_batch_cap, kVerifyWindow, sparse_rows_knob()});
@@ -28736,6 +28772,7 @@ class cuda_backend final : public backend {
     uint64_t uma_direct_bytes_ = 0;
     int      batch_max_ = kBatchMax;
     int      idx_batch_max_ = 1;
+    int      idx_helper_cap_ = 0;   // (MAYA_NC_IDX_LEAD_FIT: the helper workspace's indexer rows; 0 = idx_batch_max_)
     int      gdp_wy_mode_ = 1;
     int      gdp_wy_wave_ = kGdpWyWaveChunks;
     int      gdp_wy_wave_ovr_ = -1;
@@ -40759,7 +40796,7 @@ class cuda_backend final : public backend {
             NCCK(cudaGetLastError());
         } else if (!use_d_pos0 && T > 8 && w.idx_batch_cap > 1 && D_ <= 256 && Vd_ <= 256 && Id_ <= 256) {
             static const bool no_hip_wmma_idx = (env_flag("MAYA_NC_NO_HIP_WMMA_IDX") == 1);
-            const int idx_step = std::max<int>(idx_batch_max_, w.idx_batch_cap);
+            const int idx_step = idx_helper_cap_ > 0 ? w.idx_batch_cap : std::max<int>(idx_batch_max_, w.idx_batch_cap);
             for (int t0 = 0; t0 < T; t0 += idx_step) {
                 const int B = std::min<int>(idx_step, T - t0);
                 const int64_t p0 = pos0 + (int64_t) t0;
