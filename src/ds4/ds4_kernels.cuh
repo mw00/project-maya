@@ -40,6 +40,8 @@ __host__ __device__ constexpr size_t kv_row_bytes(int fmt, int d) {
 
 /// h[t][s][e] = BF16 rows[t][e] for each of the hc streams.
 void embed(const uint16_t* rows_bf16, int T, float* h, int dim, int hc, cudaStream_t s);
+/// h[t][s][e] = BF16 uniq_rows[tok_map[t]][e] for each of the hc streams (deduplicated prompt upload).
+void embed_indexed(const uint16_t* uniq_rows_bf16, const int* tok_map, int T, float* h, int dim, int hc, cudaStream_t s);
 
 /// The per-vector finish: n_vec vectors of len values at x + v * stride, each in order
 ///   norm  (w != null): x = x * rsqrt(mean(x^2) + eps) * w

@@ -39,6 +39,21 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(kWait) : "memory");
 }
 
+// Blackwell (sm_120a) native 256-bit coherent global loads (32 bytes in one instruction).
+__device__ __forceinline__ void ld256_nc_f32(const float* p, float4& lo, float4& hi) {
+    asm volatile("ld.global.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+                 : "=f"(lo.x), "=f"(lo.y), "=f"(lo.z), "=f"(lo.w),
+                   "=f"(hi.x), "=f"(hi.y), "=f"(hi.z), "=f"(hi.w)
+                 : "l"(p));
+}
+
+__device__ __forceinline__ void ld256_nc_u32(const void* p, uint4& lo, uint4& hi) {
+    asm volatile("ld.global.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(p));
+}
+
 // Sanitize any 0xFF UE8M0 bytes (NaN in Blackwell hardware) to 0x00 branch-free.
 __device__ __forceinline__ uint32_t clean_ue8m0(uint32_t v) {
     return v & ~__vcmpeq4(v, 0xffffffffu);
@@ -151,8 +166,12 @@ mxfp4_index_score_kernel(const float* __restrict__ q, const float* __restrict__ 
         float4 f1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (t < T && h < heads) {
             const float* qp = q + ((size_t) t * heads + h) * kDim + kb * 32 + quad_lane * 8;
-            f0 = *reinterpret_cast<const float4*>(qp);
-            f1 = *reinterpret_cast<const float4*>(qp + 4);
+            if (((uintptr_t) qp & 31u) == 0u) {
+                ld256_nc_f32(qp, f0, f1);
+            } else {
+                f0 = __ldg(reinterpret_cast<const float4*>(qp));
+                f1 = __ldg(reinterpret_cast<const float4*>(qp + 4));
+            }
         }
         float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
@@ -216,25 +235,22 @@ mxfp4_index_score_kernel(const float* __restrict__ q, const float* __restrict__ 
 
     int stage = 0;
     issue_key_tile(tile_first, stage);
+    cp_wait<0>();
+    __syncthreads();
 
     const int n_htiles = (heads + 15) >> 4;   // 1 or 2 M=16 head tiles
     for (int tile_idx = tile_first; tile_idx < ntiles; tile_idx += tile_stride) {
-        const int next_tile = tile_idx + tile_stride;
-        if (next_tile < ntiles) {
-            issue_key_tile(next_tile, stage ^ 1);
-            cp_wait<1>();
-        } else {
-            cp_wait<0>();
-        }
-        __syncthreads();
-
-        // Warp `warp` scores keys [warp*8 .. warp*8 + 7] against all QT queries.
+        // Load this stage's key row into warp registers immediately, then launch next tile's cp.async into the
+        // opposite stage so copies overlap the entire QT MMA loop with a single __syncthreads() per tile.
         const int krow_local = warp * 8 + g;
         const uint32_t b0_lo = k_stage[stage][krow_local][tq_lane];
         const uint32_t b1_lo = k_stage[stage][krow_local][4 + tq_lane];
         const uint32_t b0_hi = k_stage[stage][krow_local][8 + tq_lane];
         const uint32_t b1_hi = k_stage[stage][krow_local][12 + tq_lane];
         const uint32_t sfb = clean_ue8m0(k_stage[stage][krow_local][16]);
+
+        const int next_tile = tile_idx + tile_stride;
+        if (next_tile < ntiles) issue_key_tile(next_tile, stage ^ 1);
 
         const int slot_even = tile_idx * kKeyTile + warp * 8 + 2 * tq_lane;
         const int slot_odd = slot_even + 1;
@@ -304,7 +320,10 @@ mxfp4_index_score_kernel(const float* __restrict__ q, const float* __restrict__ 
             }
         }
         stage ^= 1;
-        __syncthreads();
+        if (next_tile < ntiles) {
+            cp_wait<0>();
+            __syncthreads();
+        }
     }
 }
 
@@ -550,11 +569,17 @@ sparse_attn_fp4_mh2_sm120a_kernel(const float* __restrict__ q, const uint16_t* _
             if (j < n_win) {
                 int widx = w0 + j;
                 if (ar.tree && widx >= ar.win) widx = ar.win + (int) ar.anc[t][widx - ar.win];
-                const uint4* src = reinterpret_cast<const uint4*>(win + (size_t) widx * d + part * 32);
-                dst[0] = __ldg(src + 0);
-                dst[1] = __ldg(src + 1);
-                dst[2] = __ldg(src + 2);
-                dst[3] = __ldg(src + 3);
+                const uint16_t* src_p = win + (size_t) widx * d + part * 32;
+                if (((uintptr_t) src_p & 31u) == 0u) {
+                    ld256_nc_u32(src_p, dst[0], dst[1]);
+                    ld256_nc_u32(src_p + 16, dst[2], dst[3]);
+                } else {
+                    const uint4* src = reinterpret_cast<const uint4*>(src_p);
+                    dst[0] = __ldg(src + 0);
+                    dst[1] = __ldg(src + 1);
+                    dst[2] = __ldg(src + 2);
+                    dst[3] = __ldg(src + 3);
+                }
             } else {
                 const int pos = __ldg(sl + (j - n_win));
                 unpack32_fp4_sm120a(ckv + (size_t) pos * crow, part, dst);
@@ -734,11 +759,17 @@ sparse_attn_fp4_1h_sm120a_kernel(const float* __restrict__ q, const uint16_t* __
             if (j < n_win) {
                 int widx = w0 + j;
                 if (ar.tree && widx >= ar.win) widx = ar.win + (int) ar.anc[t][widx - ar.win];
-                const uint4* src = reinterpret_cast<const uint4*>(win + (size_t) widx * d + part * 32);
-                dst[0] = __ldg(src + 0);
-                dst[1] = __ldg(src + 1);
-                dst[2] = __ldg(src + 2);
-                dst[3] = __ldg(src + 3);
+                const uint16_t* src_p = win + (size_t) widx * d + part * 32;
+                if (((uintptr_t) src_p & 31u) == 0u) {
+                    ld256_nc_u32(src_p, dst[0], dst[1]);
+                    ld256_nc_u32(src_p + 16, dst[2], dst[3]);
+                } else {
+                    const uint4* src = reinterpret_cast<const uint4*>(src_p);
+                    dst[0] = __ldg(src + 0);
+                    dst[1] = __ldg(src + 1);
+                    dst[2] = __ldg(src + 2);
+                    dst[3] = __ldg(src + 3);
+                }
             } else {
                 const int pos = __ldg(sl + (j - n_win));
                 unpack32_fp4_sm120a(ckv + (size_t) pos * crow, part, dst);
