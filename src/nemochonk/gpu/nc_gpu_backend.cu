@@ -21286,6 +21286,17 @@ class cuda_backend final : public backend {
                     ring_grow_min_ = ring_grow_max_ = 0;
                 } else {
                     ring_kv_per_dev_ = n_kv_layers;
+                    if (const char * ig = std::getenv("MAYA_NC_KV_IDX_GROW"); ig && *ig) {
+                        const long long v = std::strtoll(ig, nullptr, 10);
+                        if (idx_res_ <= 0) {
+                            std::fprintf(stderr, "nemochonk: MAYA_NC_KV_IDX_GROW ignored: it needs the indexer ring "
+                                                 "(MAYA_NC_KV_IDX_HOST=1, MAYA_NC_KV_IDX_RESIDENT)\n");
+                        } else if (v > (long long) ring_grow_max_) {
+                            idx_grow_max_ = std::min<int64_t>((int64_t) v, (int64_t) n_ctx_);
+                            std::fprintf(stderr, "nemochonk: the indexer ring grows to %lld positions with the sequence, "
+                                                 "beyond the K/V ring\n", (long long) idx_grow_max_);
+                        }
+                    }
                     std::fprintf(stderr, "nemochonk: kv ring grows %lld -> %lld positions with the sequence (%.2f GiB more "
                                          "a card at the most)\n", (long long) ring_grow_min_, (long long) ring_grow_max_,
                                  (double) ((ring_state_bytes(ring_grow_max_) - ring_state_bytes(ring_grow_min_)) *
@@ -23266,7 +23277,8 @@ class cuda_backend final : public backend {
                     // The growth room (the ring at MAX less the ring at MIN, on every card) went to experts.  The
                     // coldest of them, that share of every block on the card, sit in a slab of their own each, which
                     // a grow can free whole (kv_ring_demote)
-                    const uint64_t g = (ring_state_bytes(ring_grow_max_) - ring_state_bytes(ring_grow_min_)) *
+                    const uint64_t g = (ring_state_bytes(ring_grow_max_, std::max(ring_grow_max_, idx_grow_max_)) -
+                                        ring_state_bytes(ring_grow_min_)) *
                                        ring_kv_per_dev_;
                     ring_ev_frac.assign((size_t) tp_n_, 0.0);
                     for (int d = 0; d < tp_n_; ++d) {
@@ -28826,6 +28838,11 @@ class cuda_backend final : public backend {
     // MAYA_NC_KV_RING_GROW=MIN,MAX: kv_res_ (and idx_res_ with the indexer ring) moves between MIN and MAX (kv_ring_fit)
     int64_t  ring_grow_min_ = 0, ring_grow_max_ = 0;   // 0: off
     int64_t  ring_grow_cap_ = 0;     // the most a grow reached when it could not reach what it wanted (0: MAX)
+    // MAYA_NC_KV_IDX_GROW=MAX (with MAYA_NC_KV_RING_GROW and the indexer ring): the indexer keys' ring grows with the
+    // sequence on its own, up to MAX positions (the context: every row the indexer scores in VRAM), beyond the K/V
+    // ring.  0: the indexer ring follows the K/V ring
+    int64_t  idx_grow_max_ = 0;
+    int64_t  idx_grow_cap_ = 0;      // (as ring_grow_cap_, the indexer ring's)
     uint64_t ring_kv_per_dev_ = 0;   // the KV states of a sequence on one card (tensor-parallel: every sparse block's)
     uint64_t ring_demoted_ = 0;      // experts demoted for the ring, now
     // MAYA_NC_KV_MIRROR=1 (with --kv-streaming): a prompt step past the ring copies the rows its kernels would read
@@ -28848,8 +28865,10 @@ class cuda_backend final : public backend {
     };
     std::vector<RingEvSlab> ring_ev_;
     // one KV state's VRAM ring of R positions: K, V and, with the indexer ring, the indexer keys
-    uint64_t ring_state_bytes(int64_t R) const {
-        return kv_buf_bytes_for(R, D_) + kv_buf_bytes_for(R, Vd_) + (idx_res_ > 0 ? idx_buf_bytes_for(R) : 0ull);
+    uint64_t ring_state_bytes(int64_t R) const { return ring_state_bytes(R, R); }
+    // (the K/V ring at R positions, the indexer ring at Ri)
+    uint64_t ring_state_bytes(int64_t R, int64_t Ri) const {
+        return kv_buf_bytes_for(R, D_) + kv_buf_bytes_for(R, Vd_) + (idx_res_ > 0 ? idx_buf_bytes_for(Ri) : 0ull);
     }
     uint64_t kv_ram_planned_bytes_ = 0;
     bool     kv_ram_in_helper_margin_ = false;  // (the helper's pool already gave that RAM up: not the RAM tier too)
@@ -30880,16 +30899,31 @@ class cuda_backend final : public backend {
 
     // Before an append takes the sequence from len0 to n_after positions: a grow when it outgrows the ring; back to
     // the size for it when a request starts below MIN (a new conversation, one cut back)
+    // MAYA_NC_KV_IDX_GROW: the indexer ring for n positions (as the K/V ring's, up to its own MAX); -1: off
+    int64_t idx_ring_size_for(int64_t n) const {
+        if (idx_grow_max_ <= 0 || idx_res_ <= 0) { return -1; }
+        const int64_t need = n + std::max<int64_t>(1024, n / 16);
+        int64_t r = ring_grow_min_;
+        while (r < need && r < idx_grow_max_) { r *= 2; }
+        return std::min(r, idx_grow_max_);
+    }
+
     void kv_ring_fit(int64_t len0, int64_t n_after) {
         ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: the ring's owners may change below)
         if (ring_grow_max_ > 0) {
-            int64_t want = kv_ring_size_for(n_after);
-            if (want > kv_res_) {
-                if (ring_grow_cap_ > 0) { want = std::min(want, ring_grow_cap_); }
-                if (want > kv_res_) { kv_ring_resize(want); }
-            } else if (want < kv_res_ && len0 < ring_grow_min_) {
-                kv_ring_resize(want);
+            int64_t want  = kv_ring_size_for(n_after);
+            int64_t iwant = idx_ring_size_for(n_after);
+            const bool shrink = len0 < ring_grow_min_ && (want < kv_res_ || (iwant >= 0 && iwant < idx_res_));
+            if (!shrink) {
+                if (want > kv_res_ && ring_grow_cap_ > 0) { want = std::min(want, ring_grow_cap_); }
+                want = std::max(want, kv_res_);
+                if (iwant >= 0) {
+                    if (iwant > idx_res_ && idx_grow_cap_ > 0) { iwant = std::min(iwant, idx_grow_cap_); }
+                    iwant = std::max(iwant, idx_res_);
+                }
             }
+            if (iwant >= 0) { iwant = std::max(iwant, want); }
+            if (shrink || want > kv_res_ || (iwant >= 0 && iwant > idx_res_)) { kv_ring_resize(want, iwant); }
         }
         kv_mirror_fit(n_after);
     }
@@ -30901,7 +30935,7 @@ class cuda_backend final : public backend {
     uint64_t kv_mirror_bytes(int64_t rows) const {
         // (the indexer keys' rows below their own ring: more when it is shorter than the K/V ring; all of them
         // when the keys have no VRAM ring)
-        const int64_t  irows = kv_idx_host_ ? rows + (idx_res_ > 0 ? std::max<int64_t>(0, kv_res_ - idx_res_) : kv_res_)
+        const int64_t  irows = kv_idx_host_ ? (idx_res_ > 0 ? std::max<int64_t>(0, rows + kv_res_ - idx_res_) : rows + kv_res_)
                                             : 0;
         const uint64_t rb    = (uint64_t) (kv_row_bytes(1, D_) + kv_row_bytes(1, Vd_));
         return (uint64_t) std::max<int64_t>(rows, 0) * rb +
@@ -31209,9 +31243,12 @@ class cuda_backend final : public backend {
         }
     }
 
-    void kv_ring_resize(int64_t want) {
-        const auto    t0    = std::chrono::steady_clock::now();
-        const int64_t old_r = kv_res_;
+    // iwant: the indexer ring's positions (MAYA_NC_KV_IDX_GROW, at least want); -1: it follows the K/V ring
+    void kv_ring_resize(int64_t want, int64_t iwant = -1) {
+        const auto    t0     = std::chrono::steady_clock::now();
+        const int64_t old_r  = kv_res_;
+        const int64_t old_ri = idx_res_;
+        iwant = idx_res_ > 0 ? std::max(iwant, want) : 0;
         constexpr uint64_t kReserve = 256ull << 20;   // VRAM a card keeps free beside the ring
         // every queue empty: the helper's, an open late NVMe check, every device
         drain_mixed_helper_if_needed();
@@ -31235,14 +31272,14 @@ class cuda_backend final : public backend {
         }
         std::vector<uint64_t> n_st(devs_.size(), 0);
         for (const St & x : sts) { ++n_st[(size_t) x.kv->di]; }
-        const uint64_t b_old = ring_state_bytes(old_r);
-        auto need_on = [&](size_t di, int64_t R) -> uint64_t {
-            const uint64_t b = ring_state_bytes(R);
+        const uint64_t b_old = ring_state_bytes(old_r, old_ri);
+        auto need_on = [&](size_t di, int64_t R, int64_t Ri) -> uint64_t {
+            const uint64_t b = ring_state_bytes(R, Ri);
             return b > b_old ? n_st[di] * (b - b_old) : 0ull;
         };
 
         uint32_t n_dem = 0;
-        if (want > old_r) {
+        if (want > old_r || iwant > old_ri) {
             // the room: free VRAM beyond the reserve, then the demotable slabs.  A grow that does not fit them stops
             // at the largest size that does, and no grow tries above that until a shrink
             std::vector<uint64_t> avail(devs_.size(), 0), room(devs_.size(), 0);
@@ -31254,24 +31291,37 @@ class cuda_backend final : public backend {
                 avail[di] = (uint64_t) f > kReserve ? (uint64_t) f - kReserve : 0ull;
                 room[di]  = (tp_mixed_ && (int) di < tp_n_) ? ring_room((int) di) : 0ull;
             }
-            auto fits = [&](int64_t R) {
+            auto fits = [&](int64_t R, int64_t Ri) {
                 for (size_t di = 0; di < devs_.size(); ++di) {
-                    if (n_st[di] > 0 && need_on(di, R) > avail[di] + room[di]) { return false; }
+                    if (n_st[di] > 0 && need_on(di, R, Ri) > avail[di] + room[di]) { return false; }
                 }
                 return true;
             };
-            int64_t r = want;
-            while (r > old_r && !fits(r)) { r = (r / 2 > old_r) ? r / 2 : old_r; }
+            // the K/V ring first; then the indexer ring's growth beyond it, halved until it fits
+            int64_t r  = std::max(want, old_r);
+            int64_t ri = idx_res_ > 0 ? std::max<int64_t>(r, old_ri) : 0;
+            while (r > old_r && !fits(r, ri)) {
+                r  = (r / 2 > old_r) ? r / 2 : old_r;
+                ri = idx_res_ > 0 ? std::max<int64_t>(r, old_ri) : 0;
+            }
             if (r < want) { ring_grow_cap_ = std::max(r, old_r); }
-            if (r <= old_r) {
-                std::fprintf(stderr, "maya-nemochonk: kv ring: stays at %lld positions (%lld wanted): the cards have "
-                                     "no room for it\n", (long long) old_r, (long long) want);
+            if (idx_res_ > 0 && iwant > ri) {
+                int64_t ti = iwant;
+                while (ti > ri && !fits(r, ti)) { ti = (ti / 2 > ri) ? ti / 2 : ri; }
+                if (ti < iwant) { idx_grow_cap_ = std::max(ti, old_ri); }
+                ri = ti;
+            }
+            if (r <= old_r && ri <= old_ri) {
+                std::fprintf(stderr, "maya-nemochonk: kv ring: stays at %lld positions (%lld wanted, indexer %lld of "
+                                     "%lld): the cards have no room for it\n", (long long) old_r, (long long) want,
+                             (long long) old_ri, (long long) iwant);
                 cudaSetDevice(devs_[0].runtime);
                 return;
             }
-            want = r;
+            want  = r;
+            iwant = ri;
             for (size_t di = 0; di < devs_.size(); ++di) {
-                const uint64_t need = need_on(di, want);
+                const uint64_t need = need_on(di, want, iwant);
                 if (n_st[di] > 0 && need > avail[di]) { kv_ring_demote((int) di, need - avail[di], n_dem); }
             }
         }
@@ -31284,10 +31334,10 @@ class cuda_backend final : public backend {
             if (kv.v) { NCCK(cudaFree(kv.v)); kv.v = nullptr; }
             if (kv.hd_idx_k && kv.idx_k) { NCCK(cudaFree(kv.idx_k)); kv.idx_k = nullptr; }
         }
-        auto alloc_rings = [&](int64_t R) -> bool {
+        auto alloc_rings = [&](int64_t R, int64_t Ri) -> bool {
             const size_t kb = (size_t) kv_buf_bytes_for(R, D_);
             const size_t vb = (size_t) kv_buf_bytes_for(R, Vd_);
-            const size_t ib = (size_t) idx_buf_bytes_for(R);
+            const size_t ib = (size_t) idx_buf_bytes_for(Ri);
             bool ok = true;
             for (const St & x : sts) {
                 SeqGpu::KvSt & kv = *x.kv;
@@ -31312,15 +31362,18 @@ class cuda_backend final : public backend {
             }
             return false;
         };
-        if (!alloc_rings(want)) {
-            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld positions did not allocate; back to %lld\n",
-                         (long long) want, (long long) old_r);
-            want = old_r;
-            if (want > ring_grow_min_) { ring_grow_cap_ = want; }
-            if (!alloc_rings(want)) { throw error("cuda backend: the kv ring did not allocate again"); }
+        if (!alloc_rings(want, iwant)) {
+            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld positions (indexer %lld) did not allocate; back to "
+                                 "%lld (%lld)\n", (long long) want, (long long) iwant, (long long) old_r,
+                         (long long) old_ri);
+            if (want > ring_grow_min_ && want > old_r) { ring_grow_cap_ = old_r; }
+            if (iwant > old_ri && iwant > want) { idx_grow_cap_ = std::max(old_ri, old_r); }
+            want  = old_r;
+            iwant = old_ri;
+            if (!alloc_rings(want, iwant)) { throw error("cuda backend: the kv ring did not allocate again"); }
         }
         kv_res_ = want;
-        if (idx_res_ > 0) { idx_res_ = want; }
+        if (idx_res_ > 0) { idx_res_ = iwant; }
         for (const St & x : sts) {
             SeqGpu::KvSt & kv = *x.kv;
             const cudaStream_t st = devs_[(size_t) kv.di].stream;
@@ -31336,24 +31389,25 @@ class cuda_backend final : public backend {
             NCCK(cudaDeviceSynchronize());
         }
         uint32_t n_prom = 0;
-        if (kv_res_ < old_r) {
+        if (kv_res_ < old_r || idx_res_ < old_ri) {
             ring_grow_cap_ = 0;
+            idx_grow_cap_  = 0;
             if (tp_mixed_ && ring_demoted_ > 0) { n_prom = kv_ring_promote(kReserve); }
         }
         uint64_t card_b = 0;
-        const uint64_t b_new = ring_state_bytes(kv_res_);
+        const uint64_t b_new = ring_state_bytes(kv_res_, idx_res_);
         for (size_t di = 0; di < devs_.size(); ++di) { card_b = std::max(card_b, n_st[di] * b_new); }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (kv_res_ >= old_r) {
-            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld -> %lld positions, %u experts demoted (%llu off the "
-                                 "cards now), %.0f MiB a card, %.0f ms\n",
-                         (long long) old_r, (long long) kv_res_, n_dem, (unsigned long long) ring_demoted_,
-                         (double) card_b / 1048576.0, ms);
+        if (kv_res_ >= old_r && idx_res_ >= old_ri) {
+            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld -> %lld positions (indexer %lld -> %lld), %u experts "
+                                 "demoted (%llu off the cards now), %.0f MiB a card, %.0f ms\n",
+                         (long long) old_r, (long long) kv_res_, (long long) old_ri, (long long) idx_res_, n_dem,
+                         (unsigned long long) ring_demoted_, (double) card_b / 1048576.0, ms);
         } else {
-            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld -> %lld positions, %u experts promoted (%llu off the "
-                                 "cards now), %.0f MiB a card, %.0f ms\n",
-                         (long long) old_r, (long long) kv_res_, n_prom, (unsigned long long) ring_demoted_,
-                         (double) card_b / 1048576.0, ms);
+            std::fprintf(stderr, "maya-nemochonk: kv ring: %lld -> %lld positions (indexer %lld -> %lld), %u experts "
+                                 "promoted (%llu off the cards now), %.0f MiB a card, %.0f ms\n",
+                         (long long) old_r, (long long) kv_res_, (long long) old_ri, (long long) idx_res_, n_prom,
+                         (unsigned long long) ring_demoted_, (double) card_b / 1048576.0, ms);
         }
         cudaSetDevice(devs_[0].runtime);
     }
@@ -40648,15 +40702,28 @@ class cuda_backend final : public backend {
         static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
         const int64_t ring_lo_batch = (kv_res > 0 && pos0 + (int64_t) T > kv_res)
                                           ? (pos0 + (int64_t) T - kv_res) : 0;
+        // (MAYA_NC_HIP_WMMA_MQA_Q8=1: q8_0 KV on the same kernels - see run_sparse_attn_core)
+        static const bool wmma_mqa_q8_b = (env_flag("MAYA_NC_HIP_WMMA_MQA_Q8") == 1);
+#if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+        const bool mq_ok = (mode == 1) || (mode == 2 && wmma_mqa_q8_b && !no_hip_wmma_mqa && w.has_wmma && H_ == 16);
+#else
+        const bool mq_ok = (mode == 1);   // (the f16-only fallback kernel below)
+#endif
         auto launch_hip_mqa_f16 = [&](const float * q_ptr, float * o_ptr, int64_t p0_in, int B_in,
                                       const int32_t * sel_ptr, int tk) {
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
             if (!no_hip_wmma_mqa && w.has_wmma && H_ == 16) {
                 static const bool no_mqa_q2 = (env_flag("MAYA_NC_NO_HIP_MQA_Q2") == 1);
-                if (!no_mqa_q2 && sel_ptr == nullptr && B_in >= 32 &&
+                if (!no_mqa_q2 && mode == 1 && sel_ptr == nullptr && B_in >= 32 &&
                     (!kv_stream_on_ || pos0 + (int64_t) T <= kv_res_)) {
                     attn_mqa_256_wmma_f16_q2_kernel<<<dim3(1u, (unsigned) grid_for(B_in, 2), 1u), 128, 0, st>>>(
                         q_ptr, kv.k, kv.v, o_ptr, p0_in, B_in, attn_scale_);
+                    return;
+                }
+                if (mode == 2) {
+                    attn_mqa_256_wmma_f16_kernel<2><<<dim3(1u, (unsigned) B_in, 1u), 128, 0, st>>>(
+                        q_ptr, kv.k, kv.v, o_ptr, p0_in, attn_scale_, sel_ptr, tk,
+                        k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                     return;
                 }
                 attn_mqa_256_wmma_f16_kernel<1><<<dim3(1u, (unsigned) B_in, 1u), 128, 0, st>>>(
@@ -40670,7 +40737,7 @@ class cuda_backend final : public backend {
                 k_ram_w, v_ram_w, kv_res, ring_lo_batch);
         };
         if (!use_d_pos0 && T > 8 && pos0 + (int64_t) T <= (int64_t) topk_ && D_ <= 256 && Vd_ <= 256) {
-            if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
+            if (mq_ok && D_ == 256 && Vd_ == 256 && H_ <= 16) {
                 launch_hip_mqa_f16(w.qkv, w.attn_out, pos0, T, nullptr, 0);
             } else {
                 attn_causal_batch_kernel<<<dim3((unsigned) H_, (unsigned) T, 1), 256, 0, st>>>(
@@ -40726,7 +40793,7 @@ class cuda_backend final : public backend {
                             w.scores_idx, p0, w.idx_score_stride, (int) topk_, w.sel);
                         NCCK(cudaGetLastError());
                     }
-                    if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
+                    if (mq_ok && D_ == 256 && Vd_ == 256 && H_ <= 16) {
                         launch_hip_mqa_f16(w.qkv + (size_t) t0 * qdim, w.attn_out + (size_t) t0 * adim,
                                            p0, B, w.sel, (int) topk_);
                     } else {
@@ -40736,7 +40803,7 @@ class cuda_backend final : public backend {
                             k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                     }
                 } else {
-                    if (mode == 1 && D_ == 256 && Vd_ == 256 && H_ <= 16) {
+                    if (mq_ok && D_ == 256 && Vd_ == 256 && H_ <= 16) {
                         launch_hip_mqa_f16(w.qkv + (size_t) t0 * qdim, w.attn_out + (size_t) t0 * adim,
                                            p0, B, nullptr, 0);
                     } else {
