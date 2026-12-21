@@ -942,6 +942,20 @@ double kv_cap_mib(const backend & be, const serve_options & opt) {
 
 }  // namespace
 
+// Opt-in parallel drafting (MAYA_NC_PAR_DRAFT=1, or serve_options::par_draft): with --parallel > 1 each slot runs
+// its own spec_decoder (nc_draft.h), so lookup (and MTP, when the backend has a head) draft per slot. Default off:
+// the historical behavior -- --parallel > 1 disables all drafting -- is unchanged.
+bool par_draft_on(const serve_options & opt) {
+    if (opt.parallel <= 1) {
+        return false;
+    }
+    if (opt.par_draft) {
+        return true;
+    }
+    const char * e = std::getenv("MAYA_NC_PAR_DRAFT");
+    return e != nullptr && std::string(e) == "1";
+}
+
 std::vector<std::string> serve_info_lines(const backend & be, const serve_options & opt) {
     const backend_info & bi = be.info();
     std::vector<std::string> out;
@@ -949,7 +963,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
-    const bool        par_no_draft = opt.parallel > 1;
+    const bool        par_no_draft = opt.parallel > 1 && !par_draft_on(opt);
     const std::string spec_str     = par_no_draft ? std::string("none") : token_safe(opt.spec);
     const bool        mtp_on       = !par_no_draft && opt.mtp;
     const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
@@ -1386,6 +1400,16 @@ struct serve_session::impl {
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
+        // Parallel drafting (MAYA_NC_PAR_DRAFT=1 only): this slot's own decode loop (nc_draft.h spec_decoder over
+        // its own sequence, sampler and lookup state), the live-inputs vector it keeps true, and its draft figures
+        // for the DONE / DP lines. Null unless par_draft_on and the request drafts; the 1-token batched step then
+        // remains the path, unchanged.
+        std::unique_ptr<spec_decoder> dec;
+        std::vector<int32_t>          dec_live;  // the inputs dec's sequence holds (dec keeps it true, as gen()'s live)
+        draft_stats                   dst;
+        backend_counters              stat_prev, stat_base;  // STAT's tier keys (the single path's stat state)
+        int64_t                       stat_gen0 = 0, stat_gen_cur = 0;
+        std::vector<float>            st_row;  // starts= masked row (the single path's st_row, per slot)
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
     std::vector<std::unique_ptr<mslot>> slots;
@@ -2329,9 +2353,12 @@ struct serve_session::impl {
         if (!s.err.empty()) {
             say("maya-nemochonk: error: " + one_line(s.err));
             tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
+        } else if (s.dec && s.r.draft.on()) {
+            tail = s.dst.dp_line(strf("%lld ", (long long) rid)) + "\n";  // what its drafting did (4.7)
         }
-        tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
+        tail += strf("DONE %lld %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
                      (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
+                     (unsigned long long) s.dst.kept_all(), (unsigned long long) s.dst.offered_all(),
                      (long long) s.reused, (unsigned long long) (c1.expert_hits - s.c0.expert_hits),
                      (unsigned long long) (c1.expert_lookups - s.c0.expert_lookups));
         // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
@@ -2343,6 +2370,10 @@ struct serve_session::impl {
         s.prepared  = false;
         s.pending   = -1;
         s.fresh     = false;
+        s.dec.reset();  // frees its restore point (its stats were captured into dst before slot_end)
+        s.dec_live.clear();
+        s.dst       = draft_stats();
+        s.st_row.clear();
         s.err.clear();
         s.finish     = "cancel";
         s.stopped_by = halt::none;
@@ -2359,6 +2390,8 @@ struct serve_session::impl {
         }
         s.pending = -1;
         s.fresh   = false;
+        s.dec.reset();  // its restore point goes with it; the sequence is dropped below anyway
+        s.dst       = draft_stats();
         try {
             s.cv->drop();
         } catch (...) {
@@ -2528,6 +2561,111 @@ struct serve_session::impl {
         s.pending = tok;
     }
 
+    // starts= (3.2) over a row the decode loop hands us (its own, not s.logits): the single path's starts_mask
+    // rule, into this slot's st_row
+    const float * starts_mask_row(mslot & s, const float * row) {
+        const size_t n = s.st_written.size();
+        s.st_keep.clear();
+        for (const std::vector<int32_t> & q : s.r.starts) {
+            if (q.size() < n || !std::equal(s.st_written.begin(), s.st_written.end(), q.begin())) {
+                continue;
+            }
+            if (q.size() == n) {
+                s.st_on = false;
+                return row;
+            }
+            s.st_keep.emplace_back(q[n], row[(size_t) q[n]]);
+        }
+        if (s.st_keep.empty()) {
+            s.st_on = false;
+            return row;
+        }
+        s.st_row.assign(n_vocab, -std::numeric_limits<float>::infinity());
+        for (const auto & k : s.st_keep) {
+            s.st_row[(size_t) k.first] = k.second;
+        }
+        return s.st_row.data();
+    }
+
+    // Whether this slot decodes through its own spec_decoder this request: parallel drafting opted in
+    // (MAYA_NC_PAR_DRAFT=1), drafting on for the request, and no picture in the prompt (a picture's rows are not
+    // ids, so the lookup's history and the batched positions stay the plain path's). Anything else keeps the
+    // 1-token step_batch path exactly as before.
+    bool par_dec_eligible(const mslot & s) const {
+        return par_draft_on(opt) && s.r.draft.on() && !s.plan.has_pictures();
+    }
+
+    // One parallel-drafting step: one round of this slot's own spec_decoder (nc_draft.h) on its own sequence --
+    // lookup (and MTP, when the backend has a head) propose drafts that its verify-window append checks, with the
+    // same token law as the single-stream loop. No other slot is touched: the appends are per-sequence, on this
+    // one worker thread, so there is no cross-slot interference. The first step builds the decoder on the prompt's
+    // last row (s.logits, as prompt_step left it) and writes the first token.
+    void par_draft_step(mslot & s) {
+        s.fresh = false;
+        if (!s.dec) {
+            s.dec_live = s.cv->live();
+            s.stat_base = be.counters();
+            s.stat_prev = s.stat_base;
+            s.stat_gen0 = 0;
+            s.stat_gen_cur = 0;
+            decode_setup ds;
+            ds.be           = &be;
+            ds.seq          = s.cv->seq();
+            ds.live         = &s.dec_live;
+            ds.smp          = s.smp.get();
+            ds.end_mask     = s.end_mask.data();
+            ds.prompt       = s.r.ids.data();
+            ds.n_prompt     = s.r.ids.size();
+            ds.max_new      = s.r.max_new;
+            ds.think_budget = s.r.think_budget;
+            ds.think_end    = s.r.think_end;
+            ds.think_also   = s.r.think_also;
+            ds.want_lp      = s.want_lp;
+            ds.cvec         = s.cvec_on;
+            ds.ablate       = s.ablate_on;
+            ds.draft        = s.r.draft;
+            ds.policy       = &dpol;  // one worker thread: the shared policy's updates stay race-free
+            ds.first_pos    = s.plan.next_pos;
+            ds.stat_every   = opt.stat_every;
+            ds.tag          = strf("%lld ", (long long) s.rid);
+            ds.emit         = [&](const std::string & x) { emit(x); };
+            ds.halted       = [&]() { return halted_rid(s.rid) != halt::none || out_broken ? 1 : 0; };
+            ds.wrap         = [&]() { return ch->wrap_of(s.rid); };
+            if (s.st_on) {
+                ds.shape = [&](const float * row) -> const float * { return starts_mask_row(s, row); };
+            }
+            ds.wrote = [&](int32_t tok) {
+                ++s.stat_gen_cur;
+                if (s.st_on) {
+                    s.st_written.push_back(tok);
+                }
+            };
+            ds.stat_extra = [&]() { return tier_stat(s.stat_prev, s.stat_gen0, s.stat_gen_cur, s.stat_base) + kv_stat(); };
+            ds.sync_every = opt.snapshot_written;
+            ds.held       = [&](const std::vector<int32_t> & now) {
+                for (size_t i = s.cv->live().size(); i < now.size(); ++i) {
+                    s.cv->written(now[i]);
+                }
+            };
+            s.dec.reset(new spec_decoder(ds));
+            s.dec->begin(s.logits.data());
+        } else if (!s.dec->done()) {
+            s.dec->round();
+        }
+        s.n_gen = s.dec->generated();
+        if (s.dec->done()) {
+            s.dec->settle();
+            s.dst = s.dec->stats();
+            if (s.dec->halt_code() != 0) {
+                s.stopped_by = halted_rid(s.rid);
+                s.finish     = "cancel";
+            } else {
+                s.finish = s.dec->finish_word();
+            }
+            slot_end(s);  // resets the decoder and its figures for the slot's next request
+        }
+    }
+
     // A turn: a prompt chunk each, the held tokens in one batched step, then a token each
     void multi_round() {
         for (auto & sp : slots) {
@@ -2536,11 +2674,20 @@ struct serve_session::impl {
                 run_step(s, [&] { prompt_step(s); });
             }
         }
+        // Parallel drafting (opt-in): each eligible slot takes one round of its own spec_decoder instead of the
+        // batched step below. Slots without a decoder (drafting off, or no draft on for their request) are
+        // untouched and keep the 1-token step_batch path.
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.rid >= 0 && s.ph == mslot::ph::decode && (s.dec || par_dec_eligible(s))) {
+                run_step(s, [&] { par_draft_step(s); });
+            }
+        }
         std::vector<step_input> items;
         std::vector<mslot *>    owners;
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.pending >= 0) {
+            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.pending >= 0 && !s.dec) {
                 int32_t seq_id = -1;
                 try {
                     seq_id = s.cv->seq();
@@ -2591,7 +2738,7 @@ struct serve_session::impl {
         }
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.fresh) {
+            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.fresh && !s.dec) {
                 run_step(s, [&] { decode_step(s); });
             }
         }
@@ -2610,6 +2757,8 @@ struct serve_session::impl {
         gen_req            tmp;
         std::vector<field> fs;
         std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fs, tmp);
+        tmp.draft.mtp    = tmp.draft.mtp && opt.draft.mtp;  // (a request turns a source off, never on; the
+        tmp.draft.lookup = tmp.draft.lookup && opt.draft.lookup;  // single path's rule)
         if (rid < 0) {
             // (no valid numeric rid: no request to end; the engine says so as an engine-wide line, 3.4, and logs it)
             std::string bad_rid;
@@ -2732,6 +2881,10 @@ struct serve_session::impl {
         s.snap_at.clear();
         s.pending = -1;
         s.fresh   = false;
+        s.dec.reset();
+        s.dec_live.clear();
+        s.dst       = draft_stats();
+        s.st_row.clear();
         s.ph      = mslot::ph::prompt;
         s.used    = ++use_clock;
     }
