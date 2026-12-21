@@ -102,6 +102,18 @@
 .ctxbar__reused, .sw.sw--reused { background: var(--st-accent); }
 .ctxbar__fresh, .sw.sw--fresh { background: var(--st-info); }
 .ctxbar__written, .sw.sw--written { background: var(--st-ok); }
+/* several requests in work at once (--parallel): each keeps its own bar and stage */
+.ctxreqs { display: grid; gap: 12px; }
+.ctxreq { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--st-hair); }
+.ctxreq:first-child { padding-top: 0; border-top: 0; }
+.ctxreq__head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; }
+.ctxreq__name { font-size: var(--st-fs-md); font-weight: 600; color: var(--st-ink); }
+.ctxreq__state { font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.ctxreq__nums { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap;
+                font-size: var(--st-fs-md); color: var(--st-ink-soft); }
+.ctxreq__nums b { color: var(--st-ink); font-weight: 600; }
+.ctxstage { display: grid; gap: 4px; }
+.ctxstage__text { font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
 
 /* the experts' tiers */
 .tierbar { display: flex; gap: 2px; height: 14px; border-radius: var(--st-r-pill); overflow: hidden; background: var(--st-surface-3); }

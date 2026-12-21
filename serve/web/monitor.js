@@ -46,40 +46,137 @@ function Banners({m}) {
     <${Icon} name=${k === "info" ? "info" : k === "danger" ? "error" : "warning"} sm/><span>${t}</span></div>`)}</div>`;
 }
 
-// ------------------------------------------------------------------ the speed, and what is happening now
-// the prefill's peak: the highest live rate while a prompt is read, kept once its reading ends ("peak this request", then
-// "peak last request"), reset when the next reading starts.  n: the requests served when it was read - the request it
-// belongs to is the one running while that count stands, the last one finished once it is one more.  A request whose
-// reading this page did not see (too quick for a poll, or the page opened later) shows its final rate.
-const PF = {peak: null, reading: false, n: null};
-function prefillPeak(m) {
-  const live = m.live || {}, n = m.totals && m.totals.requests != null ? m.totals.requests : null;
-  if (live.state === "reading") {
-    if (!PF.reading) { PF.peak = null; PF.n = n; }
-    PF.reading = true;
-    if (live.prefill_tok_s_mean > 0) PF.peak = Math.max(PF.peak || 0, live.prefill_tok_s_mean);
-    return {rate: PF.peak, now: true};
+// ------------------------------------------------------------------ the requests in work (GET /metrics live.requests)
+// Each request in work has its own row: reading the prompt (before the first token), writing, or queued again by a fair
+// slice.  A payload without live.requests is read as one row of the legacy figures.
+export function liveRequests(live) {
+  const reqs = live && live.requests;
+  if (Array.isArray(reqs)) return reqs;
+  if (live && (live.state === "reading" || live.state === "generating")) {
+    return [{id: null, slot: null, state: live.state, phase: live.phase, prompt_tokens: live.prompt_tokens || 0,
+             prompt_read: live.state === "reading" ? live.prompt_read : null,
+             prompt_total: live.state === "reading" ? live.prompt_total : null,
+             prompt_reused: live.prompt_reused, generated: live.generated || 0, max_tokens: live.max_tokens,
+             elapsed_s: live.elapsed_s, prefill_tok_s_mean: live.prefill_tok_s_mean, prefill_peak: null}];
   }
-  PF.reading = false;
-  if (PF.peak == null || PF.n == null || n == null) return null;
-  if (live.state !== "idle" && n === PF.n) return {rate: PF.peak, now: false, label: "peak this request"};
-  if (live.state === "idle" && n === PF.n + 1) return {rate: PF.peak, now: false, label: "peak last request"};
-  return null;
+  return [];
+}
+const finite = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+function phaseLabel(phase) {
+  if (!phase || phase === "reading the prompt") return "Writing";
+  return phase[0].toUpperCase() + phase.slice(1);
+}
+function requestLabel(r) {
+  if (r.state === "reading") return "Reading the prompt";
+  if (r.state === "queued") return "Waiting for a turn";
+  if (r.state === "last") return "Last request";
+  if (r.state === "empty") return "";
+  return phaseLabel(r.phase);
+}
+function pctText(pct) {
+  return `${pct > 0 && pct < 0.1 ? "< 0.1" : fmt(pct, pct > 0 && pct < 10 ? 1 : 0)}%`;
+}
+function contextRow(r, max) {
+  const prompt = r.prompt_tokens || r.prompt_total || 0;
+  const reusedRaw = finite(r.prompt_reused);
+  const reused = reusedRaw == null ? null : Math.min(reusedRaw, prompt);
+  const fresh = prompt - (reused || 0);
+  const written = r.generated || 0;
+  const used = Math.min(max, prompt + written), free = Math.max(0, max - used), pct = max ? (100 * used) / max : 0;
+  const state = ["queued", "reading", "last", "empty"].includes(r.state) ? r.state : "writing";
+  const slot = typeof r.slot === "number" && Number.isFinite(r.slot) ? r.slot : null;
+  const name = slot != null ? `Slot ${slot}` : state === "queued" ? "Queued request" : "Request";
+  let stage = "", stagePct = null, stageTone = "accent";
+  if (state === "reading") {
+    stageTone = "info";
+    const total = r.prompt_total || prompt;
+    if (total) {
+      stage = `${fmt(r.prompt_read || 0)} / ${fmt(total)} prompt tokens read`;
+      stagePct = Math.min(100, (100 * (r.prompt_read || 0)) / total);
+    } else stage = "Reading the prompt";
+  } else if (state === "writing") {
+    if (r.max_tokens) {
+      stage = `${fmt(written)} / ${fmt(r.max_tokens)} tokens written`;
+      stagePct = Math.min(100, (100 * written) / r.max_tokens);
+    } else stage = `${fmt(written)} tokens written`;
+  } else if (state === "queued") stage = "Waiting for an engine place";
+  const segs = [...(reused == null ? [] : [{k: "reused", label: "Reused from the cache", n: reused}]),
+                {k: "fresh", label: reused == null ? "Prompt" : "Read new", n: fresh},
+                {k: "written", label: "Written", n: written}];
+  const aria = `${fmt(used)} of ${fmt(max)} tokens in use` + segs.map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n)}`).join("");
+  return {id: r.id, slot, name, state, label: requestLabel(r), phase: r.phase, prompt, reused, fresh, written, used, free, pct,
+          max, segs, aria, stage, stagePct, stageTone, maxTokens: r.max_tokens, elapsed: r.elapsed_s,
+          prefill: finite(r.prefill_tok_s_mean), prefillPeak: finite(r.prefill_peak)};
+}
+export function contextView(m) {
+  const live = m.live || {}, eng = m.engine || {}, max = eng.max_context || 0;
+  if (!max) return null;
+  const last = (m.requests || [])[0];
+  const reqs = liveRequests(live);
+  if (reqs.length) {
+    const rows = reqs.map((r) => contextRow(r, max));
+    return {source: "live", multi: rows.length > 1 || rows.some((r) => r.slot != null), max, rows,
+            what: rows.length > 1 ? `${fmt(rows.length)} requests in progress`
+                  : rows[0].state === "queued" ? "a request waiting for a turn" : "1 request in progress"};
+  }
+  if (last) {
+    return {source: "last", multi: false, max,
+            rows: [contextRow({id: null, state: "last", phase: "Answering", prompt_tokens: last.prompt_tokens || 0,
+                               prompt_reused: last.reused, generated: last.output_tokens || 0, max_tokens: null}, max)],
+            what: "the last request"};
+  }
+  return {source: "empty", multi: false, max,
+          rows: [contextRow({id: null, state: "empty", prompt_tokens: 0, prompt_reused: null, generated: 0}, max)],
+          what: ""};
+}
+
+// ------------------------------------------------------------------ the speed, and what is happening now
+export function throughputReadout(m) {
+  const live = m.live || {}, h = m.history || {}, last = (m.requests || [])[0], reqs = liveRequests(live);
+  const readingRows = reqs.filter((r) => r.state === "reading");
+  const writingRows = reqs.filter((r) => r.state === "generating");
+  const queuedRows = reqs.filter((r) => r.state === "queued");
+  const writing = writingRows.length;
+  const active = live.active || 0;
+  // several answers writing at once (--parallel): their total, the graph's newest point
+  const many = writing > 1 || (active > 1 && writing > 0);
+  const decodeValue = writing > 0
+    ? (many ? finite((h.tok_s || []).at(-1)) : finite(live.tok_s))
+    : last ? finite(last.decode_tok_s) : null;
+  const decodeLabel = writing > 0
+    ? (many ? `${fmt(writing)} writing` : "writing now")
+    : readingRows.length ? "reading the prompt"
+    : queuedRows.length ? "waiting for a turn"
+    : last ? "last request" : "waiting for a request";
+  // prefill: engine-reported rate over newly read tokens, only while a prompt is really being read; once its reading
+  // ends, the peak stays beside the writing request and the last request shows its final rate
+  const prefillOf = (r) => finite(r.prefill_peak) ?? finite(r.prefill_tok_s_mean);
+  let prefillValue = null, prefillLabel = "";
+  if (readingRows.length) {
+    const rates = readingRows.map(prefillOf).filter((v) => v != null);
+    prefillValue = rates.length ? rates.reduce((a, b) => a + b, 0) : finite(live.prefill_tok_s_mean);
+    prefillLabel = readingRows.length > 1 ? `${fmt(readingRows.length)} reading prompts` : "reading now";
+  } else if (writingRows.length) {
+    const activePrefill = writingRows.map(prefillOf).filter((v) => v != null);
+    if (activePrefill.length) {
+      prefillValue = writingRows.length === 1 ? activePrefill[0] : Math.max(...activePrefill);
+      prefillLabel = writingRows.length === 1 ? "peak this request" : "peak of active requests";
+    } else {
+      prefillValue = finite(live.prefill_tok_s_mean);
+      prefillLabel = writingRows.length === 1 ? "this request" : "active requests";
+    }
+  } else if (last) {
+    prefillValue = finite(last.prefill_tok_s) == null
+      ? (last.prompt_ms > 0 ? Math.max(0, (last.prompt_tokens || 0) - (last.reused || 0)) / (last.prompt_ms / 1000) : null)
+      : last.prefill_tok_s;
+    prefillLabel = "last request";
+  } else prefillLabel = "waiting";
+  return {decodeLabel, decodeValue, prefillLabel, prefillValue, writing, reading: readingRows.length, many};
 }
 
 function Throughput({m}) {
-  const live = m.live || {}, h = m.history || {}, last = (m.requests || [])[0], eng = m.engine || {}, tn = m.tiers && m.tiers.now;
-  const gen = live.state === "generating";
-  const many = live.active > 1;                  // several answers at once (--parallel): their total, the graph's newest point
-  const speed = many ? (h.tok_s || []).at(-1) : gen ? live.tok_s : last ? last.decode_tok_s : null;
-  // prefill: the engine's rate over the tokens it read (not the reused prefix): the peak of the reading this page saw
-  // (prefillPeak), else live while a request runs, else the last request's final rate
-  const pk = prefillPeak(m);
-  const prefill = pk && pk.rate != null ? pk.rate : live.state !== "idle" ? live.prefill_tok_s_mean
-    : last ? (last.prefill_tok_s != null ? last.prefill_tok_s
-              : last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null)
-    : null;
-  const pwhat = live.state === "reading" ? "reading now" : pk && pk.label ? pk.label : gen ? "this request" : last ? "last request" : "waiting";
+  const h = m.history || {}, last = (m.requests || [])[0], tn = m.tiers && m.tiers.now;
+  const ro = throughputReadout(m), speed = ro.decodeValue, many = ro.many, prefill = ro.prefillValue;
   const fresh = tn && tn.time && Date.now() / 1000 - tn.time <= 30;
   // (the time a token takes at the Decode figure beside it - one answer: its own rate's; several at once, the engine's
   //  step time: their total rate is not one answer's pace)
@@ -98,13 +195,13 @@ function Throughput({m}) {
   return html`<section class="card card--wide tp" aria-label="Throughput">
     <div class="card__head"><span class="card__title">Throughput</span>${a || b ? html`<span class="card__sub">the last minute</span>` : null}</div>
     <div class="speeds">
-      <div class="speed"><span class="speed__label"><i class="key key--line"></i>Decode · ${many ? `${live.writing} writing` : gen ? "writing now" : live.state === "reading" ? "reading the prompt" : last ? "last request" : "waiting for a request"}</span>
+      <div class="speed"><span class="speed__label"><i class="key key--line"></i>Decode · ${ro.decodeLabel}</span>
         <div class="speed__row"><span class="speed__big num">${speed == null ? "–" : fmt(speed, 1)}<small>tok/s</small></span>
           ${/* the peak beside the live Decode (below it on a phone), small: a reference, not a second headline */ ""}
           <span class="speed__peak num" title=${peak ? `The highest decode speed since Maya started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
               : "The highest decode speed since Maya started. Live speeds and finished answers count, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}</span></div></div>
-      <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading.">
-        <span class="speed__label"><i class="key key--dash"></i>Prefill · ${pwhat}</span>
+      <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read: the highest rate of that reading; while its request still writes: that peak; the last request: its final rate.">
+        <span class="speed__label"><i class="key key--dash"></i>Prefill · ${ro.prefillLabel}</span>
         <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span></div></div>
     </div>
     <div class=${`spark-wrap${a || b ? "" : " is-empty"}`}>
@@ -170,38 +267,49 @@ function RightNow({m}) {
 // the prompt the conversation cache already held (reused), the prompt read new and what was written - of the request being
 // answered, else of the last one; GLM's KV streaming keeps the first kv_resident positions of each layer in VRAM
 function ContextCard({m}) {
-  const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
-  const max = eng.max_context || 0;
-  if (!max) return null;
-  const running = live.state === "reading" || live.state === "generating";
-  let prompt = 0, reused = null, written = 0, what = "";
-  if (running) {
-    prompt = live.prompt_tokens || 0; reused = live.prompt_reused; written = live.generated || 0;
-    what = live.active > 1 ? `the newest of ${fmt(live.active)} answers being written` : "the request being answered";
-  } else if (last) {
-    prompt = last.prompt_tokens || 0; reused = last.reused; written = last.output_tokens || 0; what = "the last request";
-  }
-  const r = reused == null ? null : Math.min(reused, prompt);
-  const segs = [...(r == null ? [] : [{k: "reused", label: "Reused from the cache", n: r}]),
-                {k: "fresh", label: r == null ? "Prompt" : "Read new", n: prompt - (r || 0)}, {k: "written", label: "Written", n: written}];
-  const used = Math.min(max, prompt + written), free = Math.max(0, max - used), pct = (100 * used) / max;
-  const win = +eng.kv_resident || 0, showWin = win > 0 && win < max;
+  const eng = m.engine || {}, v = contextView(m);
+  if (!v) return null;
+  const max = v.max, win = +eng.kv_resident || 0, showWin = win > 0 && win < max;
   // (the VRAM window is KV streaming's --kv-resident: Models > Engine settings > Prompts and cache, GLM and MiniMax alike)
   const W = ctxfmt(win), where = showWin
     ? "The window is a setting: Models › Engine settings › Prompts and cache › Positions each layer keeps in VRAM."
     : "The size is a setting: Settings › Chat defaults › Context size.";
-  const note = !running && !last ? "No conversation yet: the context fills as a chat goes on, with every message, file and tool result in it."
+  if (v.multi) {
+    const legend = [{k: "reused", label: "Reused from the cache"}, {k: "fresh", label: "Prompt / read new"},
+                    {k: "written", label: "Written"}, {k: "free", label: "Free"}];
+    const note = showWin
+      ? `Each request in progress is shown separately against the ${fmt(max)} token context size. VRAM window: a request up to ${W} tokens keeps its whole cache in GPU memory; a longer one keeps ${W} tokens of it in GPU memory and the rest in RAM, copied in when needed.`
+      : `Each request in progress is shown separately against the ${fmt(max)} token context size: its prompt (reused and new tokens) and what it has written. A request longer than this is refused: start a new one, or give the model a bigger context.`;
+    return html`<section class="card" aria-label="Context">
+      <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${v.what}</span></div>
+      <div class="ctxreqs">${v.rows.map((r) => html`<div class="ctxreq" key=${r.id ?? r.label}>
+        <div class="ctxreq__head">
+          <span class="ctxreq__name">${r.name}</span>
+          <span class="ctxreq__state">${r.label}${r.elapsed != null ? ` · ${fmt(r.elapsed)} s` : ""}</span></div>
+        ${r.stage ? html`<div class="ctxstage"><span class="ctxstage__text num">${r.stage}</span>
+          ${r.stagePct != null ? html`<div class="bar" data-tone=${r.stageTone} role="progressbar" aria-valuenow=${Math.round(r.stagePct)} aria-valuemin="0" aria-valuemax="100" aria-label=${r.label}><span style=${`width:${r.stagePct}%`}></span></div>` : null}</div>` : null}
+        <div class="ctxreq__nums num"><span>${fmt(r.used)} / ${fmt(max)} tokens</span>
+          <span><b>${pctText(r.pct)}</b> used · ${fmt(r.free)} left</span></div>
+        <div class="ctxbar" role="img" aria-label=${r.aria}>${r.segs.filter((s) => s.n > 0).map((s) => html`<span class=${`ctxbar__${s.k}`} style=${`flex-grow:${s.n}`}></span>`)}
+          <span style=${`flex-grow:${r.free}`}></span></div>
+      </div>`)}</div>
+      <div class="legend legend--sm">${legend.map((s) => html`<span><i class=${`sw sw--${s.k}`}></i>${s.label}</span>`)}</div>
+      <p class="card__note card__note--tip">${note} ${where}</p>
+    </section>`;
+  }
+  const row = v.rows[0], segs = row.segs, used = row.used, free = row.free, pct = row.pct;
+  const what = v.what;
+  const note = v.source === "empty" ? "No conversation yet: the context fills as a chat goes on, with every message, file and tool result in it."
     : showWin ? (used > win ? `This chat is past the ${W} VRAM window: its cache is kept in RAM (about ${fmt((used * 12288) / 1e9, 1)} GB), ${W} tokens of it in GPU memory and the rest copied in when needed.`
                             : `VRAM window: a chat up to ${W} tokens keeps its whole cache in GPU memory. A longer one keeps it in RAM, ${W} tokens of it in GPU memory and the rest copied in when needed.`)
     : "What the model holds at once: the chat, its files and tool results. A chat longer than this is refused: start a new one, or give the model a bigger context.";
-  const aria = `${fmt(used)} of ${fmt(max)} tokens in use` + segs.map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n)}`).join("");
   return html`<section class="card" aria-label="Context">
     <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${what || ""}</span></div>
     <div class="ctx__nums"><span class="ctx__big num">${fmt(used)}<small>/ ${fmt(max)} tokens</small></span>
-      <span class="ctx__pct num"><b>${pct > 0 && pct < 0.1 ? "< 0.1" : fmt(pct, pct > 0 && pct < 10 ? 1 : 0)}%</b> used · ${fmt(free)} left</span></div>
+      <span class="ctx__pct num"><b>${pctText(pct)}</b> used · ${fmt(free)} left</span></div>
     <div class=${`ctx__track${showWin ? " ctx__track--win" : ""}`}>
       ${showWin ? html`<span class="ctx__win" style=${`left:${(100 * win) / max}%`}><span>VRAM window · ${ctxfmt(win)}</span></span>` : null}
-      <div class="ctxbar" role="img" aria-label=${aria}>${segs.filter((s) => s.n > 0).map((s) => html`<span class=${`ctxbar__${s.k}`} style=${`flex-grow:${s.n}`}></span>`)}
+      <div class="ctxbar" role="img" aria-label=${row.aria}>${segs.filter((s) => s.n > 0).map((s) => html`<span class=${`ctxbar__${s.k}`} style=${`flex-grow:${s.n}`}></span>`)}
         <span style=${`flex-grow:${free}`}></span></div></div>
     <div class="legend">${segs.map((s) => html`<span><i class=${`sw sw--${s.k}`}></i>${s.label} <b class="num">${fmt(s.n)}</b></span>`)}
       <span><i class="sw sw--free"></i>Free <b class="num">${fmt(free)}</b></span></div>
@@ -580,7 +688,7 @@ function GpuMap({m}) {
   const isOpen = (r) => !plain && (one || r.key === open);
   const sum = (f) => map.reduce((a, g) => a + (f(g) || 0), 0);
   const total = sum((g) => g.total), used = sum((g) => g.total - (g.free || 0));
-  const reading = live.state === "reading";
+  const reading = live.state === "reading" || (live.reading || 0) > 0;
   // the key: each part's GB over all the GPUs
   const tot = {}, label = {};
   for (const r of rows) for (const s of r.segs) { tot[s.key] = (tot[s.key] || 0) + s.bytes; label[s.key] = s.label; }
@@ -762,8 +870,8 @@ function Requests({m}) {
           <td>${fmt(r.prompt_tokens)}</td><td>${fmt(r.reused)}</td><td>${fmt(pre)}</td><td>${fmt(r.output_tokens)}</td>
           <td class="strong">${fmt(r.decode_tok_s, 1)}</td><td>${r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
           <td>${fmt(r.duration_s, 1)} s</td></tr>`;
-      }) : html`<tr><td colspan="9" class="l muted">${m.live && (m.live.state === "reading" || m.live.state === "generating")
-        ? "None finished yet: the answer being written is listed when it ends" : "No requests yet"}</td></tr>`}</tbody>
+      }) : html`<tr><td colspan="9" class="l muted">${liveRequests(m.live).length
+        ? "None finished yet: requests in progress are listed when they end" : "No requests yet"}</td></tr>`}</tbody>
     </table></div>
     ${m.totals && m.totals.requests ? html`<p class="card__note">${totalsLine(m.totals, m.loop_guard || {})}</p>` : null}
   </section>`;

@@ -1863,6 +1863,139 @@ class LiveRate(unittest.TestCase):
             httpd.server_close()
 
 
+class LiveRequests(unittest.TestCase):
+    """GET /metrics' per-request live rows: every request in work (reading its prompt, writing, or queued by a fair
+    slice) has its own figures, and the stage no longer follows one latest_request."""
+
+    def service(self):
+        tok = ByteTokenizer()
+        return Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def reading(self, live_id, started, prompt, read, reused=None, rate=None, peak=None, max_tokens=128,
+                slot=None):
+        st = RequestStat()
+        st.live_id, st.slot, st.started, st.prompt_tokens, st.max_tokens = live_id, slot, started, prompt, max_tokens
+        st.prompt_read, st.prompt_total, st.prompt_reused = read, prompt, reused
+        st.prefill_tok_s_mean, st.prefill_peak, st.phase = rate, peak, "reading the prompt"
+        return st
+
+    def writing(self, live_id, started, first_token, prompt, generated, reused=0, rate=None, peak=None,
+                max_tokens=64, phase="writing", slot=None):
+        st = RequestStat()
+        st.live_id, st.slot, st.started, st.first_token = live_id, slot, started, first_token
+        st.prompt_tokens, st.prompt_read, st.prompt_total, st.prompt_reused = prompt, prompt, prompt, reused
+        st.generated, st.max_tokens, st.phase = generated, max_tokens, phase
+        st.prefill_tok_s_mean, st.prefill_peak = rate, peak
+        return st
+
+    def test_latest_finished_request_does_not_hold_the_prefill_after_decode_starts(self):
+        """--parallel: the last request started (B) ends while an earlier one (A) still writes.  latest_request is B,
+        outside current_requests; the old metrics() took that as a prompt still being read and returned the engine's
+        shared, stale prefill rate.  A's writing must keep the stage generating and prefill must be empty."""
+        svc = self.service()
+        now = time.time()
+        svc.engine.prefill_tok_s_mean = 4321.0
+        a = self.writing(1, now - 3.0, now - 2.0, 100, 40, rate=2500.0, peak=3000.0, max_tokens=128)
+        b = self.writing(2, now - 8.0, now - 7.0, 50, 10, max_tokens=16)   # finished: no longer in work
+        svc.status.update(busy=True)
+        svc.active, svc.latest_request = 1, b
+        svc.running_requests, svc.current_requests = {a}, {a}
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["writing"], live["reading"], live["active"]), ("generating", 1, 0, 1))
+        self.assertIsNone(live["prefill_tok_s_mean"])
+        self.assertEqual(svc._prefill_tok_s_mean(), 0.0)
+        self.assertEqual(live["phase"], "writing")             # representative scalar: A, not finished B
+        self.assertEqual((live["prompt_tokens"], live["generated"], live["max_tokens"]), (100, 40, 128))
+        self.assertEqual([(r["id"], r["slot"], r["state"], r["generated"], r["prefill_peak"])
+                          for r in live["requests"]],
+                         [(1, None, "generating", 40, 3000.0)])
+
+    def test_each_request_in_work_has_its_own_context_row(self):
+        """Several requests at once: a prompt still being read, another writing, and one queued again by a fair
+        slice.  Each has its own Context figures and conversation slot; a queued request holds no slot, is not on the
+        engine, adds no live rate, and sorts after the active rows."""
+        svc = self.service()
+        now = time.time()
+        svc.engine.prefill_tok_s_mean = 9999.0               # the engine's shared last PP line, another request's
+        r1 = self.reading(1, now - 5.0, 12000, 6000, reused=4096, rate=1000.0, peak=1200.0, max_tokens=256,
+                          slot=1)
+        r2 = self.writing(2, now - 0.5, now - 0.2, 800, 12, reused=0, rate=500.0, peak=700.0, max_tokens=64,
+                          phase="thinking", slot=0)
+        r3 = self.reading(3, now - 4.0, 400, 100, reused=None, rate=0.0, peak=None, max_tokens=32)
+        r3.queued = True
+        svc.status.update(busy=True, queued=1)
+        svc.active, svc.latest_request = 2, r2
+        svc.running_requests, svc.current_requests = {r1, r2, r3}, {r2}
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["active"], live["writing"], live["reading"]), ("generating", 2, 1, 1))
+        self.assertEqual(live["prefill_tok_s_mean"], 1000.0)     # only r1 reads now; not the engine's 9999 or queued r3
+        self.assertEqual(svc._prefill_tok_s_mean(), 1000.0)
+        # active rows come first in slot order (Slot 0 = r2, Slot 1 = r1), then the queued request
+        rows = {r["id"]: r for r in live["requests"]}
+        self.assertEqual(list(rows), [2, 1, 3])
+        self.assertEqual((rows[1]["slot"], rows[1]["state"], rows[1]["prompt_read"], rows[1]["prompt_total"],
+                          rows[1]["prompt_reused"], rows[1]["generated"], rows[1]["prefill_tok_s_mean"],
+                          rows[1]["prefill_peak"]), (1, "reading", 6000, 12000, 4096, 0, 1000.0, 1200.0))
+        self.assertEqual((rows[2]["slot"], rows[2]["state"], rows[2]["phase"], rows[2]["generated"],
+                          rows[2]["prompt_reused"], rows[2]["prefill_peak"]),
+                         (0, "generating", "thinking", 12, 0, 700.0))
+        self.assertEqual((rows[3]["slot"], rows[3]["state"], rows[3]["generated"]), (None, "queued", 0))
+        # legacy scalars come from the representative active request: the writing one
+        self.assertEqual((live["phase"], live["prompt_tokens"], live["generated"], live["max_tokens"]),
+                         ("thinking", 800, 12, 64))
+        self.assertEqual(live["prompt_reused"], 0)
+
+    def test_requests_still_reading_their_prompt_are_counted_before_the_first_token(self):
+        """All requests in work are still reading their prompt (no first_token, none in current_requests): the live
+        state is reading, each row carries its own read and rate, prefill sums their rates (not the engine's stale last
+        PP line), and the legacy progress is the newest reading request's."""
+        svc = self.service()
+        now = time.time()
+        svc.engine.prefill_tok_s_mean = 9999.0
+        r1 = self.reading(1, now - 5.0, 6000, 3000, reused=2048, rate=900.0, peak=950.0, slot=1)
+        r2 = self.reading(2, now - 2.0, 4000, 1000, reused=0, rate=600.0, peak=650.0, slot=0)
+        svc.status.update(busy=True)
+        svc.active, svc.latest_request = 2, r1
+        svc.running_requests, svc.current_requests = {r1, r2}, set()
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["writing"], live["reading"], live["active"]), ("reading", 0, 2, 2))
+        self.assertEqual((live["prompt_read"], live["prompt_total"], live["prompt_reused"], live["generated"]),
+                         (1000, 4000, 0, 0))
+        self.assertEqual(live["prefill_tok_s_mean"], 1500.0)
+        self.assertEqual(svc._prefill_tok_s_mean(), 1500.0)
+        # rows sort by slot: Slot 0 is r2, Slot 1 is r1
+        self.assertEqual([(r["id"], r["slot"], r["state"], r["prompt_read"], r["prompt_total"], r["generated"],
+                           r["prefill_tok_s_mean"], r["prefill_peak"]) for r in live["requests"]],
+                         [(2, 0, "reading", 1000, 4000, 0, 600.0, 650.0),
+                          (1, 1, "reading", 3000, 6000, 0, 900.0, 950.0)])
+
+    def test_parallel_slot_is_the_lowest_free_place_and_a_pin_is_respected(self):
+        """--parallel N: a request on the engine gets the lowest free conversation slot 0..N-1, reusing a slot an
+        earlier finished request freed; a request queued again by a fair slice holds no place, and id_slot pins its
+        slot.  One conversation has no slot, so rows there stay plain "Request"."""
+        svc = self.service()
+        self.assertIsNone(svc._slot_for_locked({}))           # MockEngine runs one conversation
+        svc.engine.multi = 3
+        first = self.writing(1, 0.0, 0.0, 10, 1)
+        second = self.writing(2, 0.0, 0.0, 10, 1)
+        first.slot, second.slot = 0, 1
+        svc.running_requests.update([first, second])
+        self.assertEqual(svc._slot_for_locked({}), 2)
+        self.assertEqual(svc._slot_for_locked({"id_slot": 1}), 1)       # a pinned slot is taken as asked
+        self.assertEqual(svc._slot_for_locked({"id_slot": 9}), 2)       # out of range: lowest free instead
+        queued = self.reading(3, 0.0, 100, 50, slot=None)
+        queued.queued = True
+        svc.running_requests.add(queued)
+        self.assertEqual(svc._slot_for_locked({}), 2)                   # a queued request holds no slot
+        third = self.writing(4, 0.0, 0.0, 10, 1, slot=2)
+        svc.running_requests.add(third)
+        self.assertIsNone(svc._slot_for_locked({}))                     # every place is taken
+        svc.running_requests.discard(first)                             # a finished request frees its slot for reuse
+        self.assertEqual(svc._slot_for_locked({}), 0)
+        svc.engine.multi = 1
+        self.assertIsNone(svc._slot_for_locked({}))
+
+
 class SharedSettings(unittest.TestCase):
     """The web app's "Use for other apps too": POST /settings makes its Chat settings every client's defaults."""
 

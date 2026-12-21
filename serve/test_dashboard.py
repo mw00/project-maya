@@ -1724,6 +1724,170 @@ console.log(JSON.stringify({
         self.assertIn("F16", got["hipFacts"]["KV cache"])
         self.assertIn("MTP", got["hipFacts"]["Speculation"])
 
+    def test_monitor_context_rows_and_throughput_follow_each_request(self):
+        # The Monitor's Context shows each request in work on its own row (reading before its first token, writing,
+        # queued) against the context size; Throughput's Prefill is only "reading now" while a prompt is really read,
+        # and a writing request after its reading shows its peak / final rate, never a stale reading.
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const eng = {max_context: 10000};
+const read1 = {id: 1, slot: 0, state: "reading", phase: "reading the prompt", prompt_tokens: 6000, prompt_read: 3000,
+  prompt_total: 6000, prompt_reused: 2048, generated: 0, max_tokens: 128, elapsed_s: 5,
+  prefill_tok_s_mean: 900, prefill_peak: 950};
+const write2 = {id: 2, slot: 1, state: "generating", phase: "thinking", prompt_tokens: 1000, prompt_read: 1000,
+  prompt_total: 1000, prompt_reused: 0, generated: 40, max_tokens: 200, elapsed_s: 7,
+  prefill_tok_s_mean: 800, prefill_peak: 850};
+const serialRead = {...read1, id: 6, slot: null};
+const rowsOf = (v) => v ? v.rows.map((r) => ({id: r.id, slot: r.slot, name: r.name, state: r.state, label: r.label,
+  phase: r.phase, prompt: r.prompt, reused: r.reused, fresh: r.fresh, written: r.written, used: r.used, free: r.free,
+  pct: r.pct, stage: r.stage, stagePct: r.stagePct, stageTone: r.stageTone, maxTokens: r.maxTokens,
+  prefill: r.prefill, prefillPeak: r.prefillPeak, segs: r.segs.map((s) => [s.k, s.label, s.n])})) : null;
+const view = (v) => v ? {source: v.source, multi: v.multi, what: v.what, rows: rowsOf(v)} : null;
+const mixedCtx = view(m.contextView({engine: eng, live: {state: "generating", active: 2, writing: 1, reading: 1,
+  requests: [read1, write2]}}));
+const singleCtx = view(m.contextView({engine: eng, live: {state: "reading", active: 1, writing: 0, reading: 1,
+  requests: [read1]}}));
+const serialCtx = view(m.contextView({engine: eng, live: {state: "reading", active: 1, writing: 0, reading: 1,
+  requests: [serialRead]}}));
+const queuedCtx = view(m.contextView({engine: eng, live: {state: "idle", active: 0,
+  requests: [{id: 3, slot: null, state: "queued", prompt_tokens: 400, prompt_read: 100, prompt_total: 400,
+              prompt_reused: null, generated: 0, max_tokens: 32}]}}));
+const legacyLive = {state: "generating", active: 1, phase: "thinking", prompt_tokens: 500, prompt_reused: 100,
+  generated: 50, max_tokens: 100, prefill_tok_s_mean: 700};
+const legacyReq = m.liveRequests(legacyLive).map((r) => ({id: r.id, slot: r.slot, state: r.state, phase: r.phase,
+  prompt_tokens: r.prompt_tokens, prompt_read: r.prompt_read, prompt_total: r.prompt_total, prompt_reused: r.prompt_reused,
+  generated: r.generated, max_tokens: r.max_tokens, prefill_tok_s_mean: r.prefill_tok_s_mean, prefill_peak: r.prefill_peak}));
+const legacyCtx = view(m.contextView({engine: eng, live: legacyLive, requests: []}));
+const lastCtx = view(m.contextView({engine: eng, live: {state: "idle", active: 0, requests: []},
+  requests: [{prompt_tokens: 800, reused: 200, output_tokens: 300}]}));
+const emptyCtx = view(m.contextView({engine: eng, live: {state: "idle", active: 0, requests: []}, requests: []}));
+const noneCtx = m.contextView({engine: {max_context: 0}, live: {state: "idle", requests: []}});
+const ro = m.throughputReadout, hist = {tok_s: [], prefill_tok_s_mean: []};
+const readingOnly = ro({live: {state: "reading", active: 1, writing: 0, reading: 1,
+  requests: [{...read1, prefill_tok_s_mean: 900, prefill_peak: 950}]}, history: hist, requests: []});
+const twoReading = ro({live: {state: "reading", active: 2, writing: 0, reading: 2,
+  requests: [{state: "reading", prefill_tok_s_mean: 900, prefill_peak: 950},
+             {state: "reading", prefill_tok_s_mean: 600, prefill_peak: 650}]}, history: hist, requests: []});
+const mixedRo = ro({live: {state: "generating", active: 2, writing: 1, reading: 1, tok_s: 55,
+  requests: [{...read1, prefill_tok_s_mean: 900, prefill_peak: 950}, {...write2, prefill_tok_s_mean: 800, prefill_peak: 850}]},
+  history: {tok_s: [10, 42], prefill_tok_s_mean: [5000]}, requests: []});
+const decodeOnly = ro({live: {state: "generating", active: 1, writing: 1, reading: 0, tok_s: 55,
+  prefill_tok_s_mean: null, requests: [{id: 4, state: "generating", phase: "thinking", generated: 40, max_tokens: 128,
+  prefill_tok_s_mean: 800, prefill_peak: 850}]}, history: {tok_s: [55], prefill_tok_s_mean: [5000]}, requests: []});
+const decodeNoRate = ro({live: {state: "generating", active: 1, writing: 1, reading: 0, tok_s: 55,
+  prefill_tok_s_mean: null, requests: [{id: 5, state: "generating", phase: "writing", generated: 10, max_tokens: 64,
+  prefill_tok_s_mean: null, prefill_peak: null}]}, history: hist, requests: []});
+const twoWriting = ro({live: {state: "generating", active: 2, writing: 2, reading: 0, tok_s: 80,
+  requests: [{state: "generating", prefill_tok_s_mean: 600, prefill_peak: 700},
+             {state: "generating", prefill_tok_s_mean: 400, prefill_peak: 500}]},
+  history: {tok_s: [80], prefill_tok_s_mean: []}, requests: []});
+const idleLast = ro({live: {state: "idle", active: 0, requests: []}, history: hist,
+  requests: [{decode_tok_s: 40, prefill_tok_s: 1200, prompt_tokens: 1000, reused: 200, prompt_ms: 0}]});
+const idleWait = ro({live: {state: "idle", active: 0, requests: []}, history: hist, requests: []});
+const legacyRo = ro({live: legacyLive, history: {tok_s: [], prefill_tok_s_mean: [700]}, requests: []});
+const labels = [];
+for (const r of [readingOnly, twoReading, mixedRo, decodeOnly, decodeNoRate, twoWriting, idleLast, idleWait, legacyRo])
+  labels.push(r.decodeLabel, r.prefillLabel);
+for (const v of [mixedCtx, singleCtx, serialCtx, queuedCtx, legacyCtx, lastCtx, emptyCtx])
+  for (const r of (v ? v.rows : [])) labels.push(r.label, r.stage, r.name);
+const cyr = labels.some((s) => /[\\u0400-\\u04FF]/.test(String(s)));
+console.log(JSON.stringify({mixedCtx, singleCtx, serialCtx, queuedCtx, legacyReq, legacyCtx, lastCtx, emptyCtx,
+  noneCtx, readingOnly, twoReading, mixedRo, decodeOnly, decodeNoRate, twoWriting, idleLast, idleWait, legacyRo,
+  cyr}));
+""")
+        self.assertFalse(got["cyr"])
+        # several requests in work: each row computed against the context size, no sum of contexts
+        mc = got["mixedCtx"]
+        self.assertEqual((mc["source"], mc["multi"], mc["what"]), ("live", True, "2 requests in progress"))
+        self.assertEqual(len(mc["rows"]), 2)
+        r1, r2 = mc["rows"]
+        self.assertEqual((r1["id"], r1["slot"], r1["name"], r1["state"], r1["label"]),
+                         (1, 0, "Slot 0", "reading", "Reading the prompt"))
+        self.assertEqual((r1["prompt"], r1["reused"], r1["fresh"], r1["written"], r1["used"], r1["free"]),
+                         (6000, 2048, 3952, 0, 6000, 4000))
+        self.assertAlmostEqual(r1["pct"], 60.0)
+        self.assertEqual((r1["stageTone"], r1["stagePct"], r1["prefill"], r1["prefillPeak"]), ("info", 50.0, 900, 950))
+        self.assertEqual(__import__("re").sub(r"\D", "", r1["stage"]), "30006000")
+        self.assertIn("prompt tokens read", r1["stage"])
+        self.assertIn(["reused", "Reused from the cache", 2048], r1["segs"])
+        self.assertIn(["fresh", "Read new", 3952], r1["segs"])
+        self.assertEqual((r2["id"], r2["slot"], r2["name"], r2["state"], r2["label"], r2["phase"]),
+                         (2, 1, "Slot 1", "writing", "Thinking", "thinking"))
+        self.assertEqual((r2["prompt"], r2["reused"], r2["fresh"], r2["written"], r2["used"], r2["free"]),
+                         (1000, 0, 1000, 40, 1040, 8960))
+        self.assertAlmostEqual(r2["pct"], 10.4)
+        self.assertEqual((r2["stageTone"], r2["stagePct"]), ("accent", 20.0))
+        self.assertEqual(__import__("re").sub(r"\D", "", r2["stage"]), "40200")
+        self.assertIn("tokens written", r2["stage"])
+        self.assertEqual((r2["prefill"], r2["prefillPeak"]), (800, 850))
+        # one request left in --parallel still keeps its slot row; a serial one keeps the compact single view.
+        # Both heads say how many requests are in progress, never "the request being answered".
+        sc = got["singleCtx"]
+        self.assertEqual((sc["source"], sc["multi"], sc["what"], len(sc["rows"]), sc["rows"][0]["slot"],
+                          sc["rows"][0]["name"], sc["rows"][0]["label"]),
+                         ("live", True, "1 request in progress", 1, 0, "Slot 0", "Reading the prompt"))
+        sr = got["serialCtx"]
+        self.assertEqual((sr["source"], sr["multi"], sr["what"], len(sr["rows"]), sr["rows"][0]["slot"],
+                          sr["rows"][0]["name"], sr["rows"][0]["label"]),
+                         ("live", False, "1 request in progress", 1, None, "Request", "Reading the prompt"))
+        qc = got["queuedCtx"]
+        self.assertEqual((qc["what"], qc["rows"][0]["state"], qc["rows"][0]["slot"], qc["rows"][0]["name"],
+                          qc["rows"][0]["label"]),
+                         ("a request waiting for a turn", "queued", None, "Queued request", "Waiting for a turn"))
+        self.assertEqual((qc["rows"][0]["stage"], qc["rows"][0]["stagePct"]), ("Waiting for an engine place", None))
+        self.assertEqual((qc["rows"][0]["used"], qc["rows"][0]["free"]), (400, 9600))
+        # a payload without live.requests is one row of its legacy figures, with no slot
+        self.assertEqual(got["legacyReq"], [{"id": None, "slot": None, "state": "generating", "phase": "thinking",
+                                             "prompt_tokens": 500, "prompt_read": None, "prompt_total": None,
+                                             "prompt_reused": 100, "generated": 50, "max_tokens": 100,
+                                             "prefill_tok_s_mean": 700, "prefill_peak": None}])
+        lc = got["legacyCtx"]
+        self.assertEqual((lc["source"], lc["multi"], lc["what"], lc["rows"][0]["slot"], lc["rows"][0]["name"],
+                          lc["rows"][0]["label"], lc["rows"][0]["fresh"]),
+                         ("live", False, "1 request in progress", None, "Request", "Thinking", 400))
+        self.assertEqual((lc["rows"][0]["used"], lc["rows"][0]["prefill"]), (550, 700))
+        # idle: the last finished request, else empty
+        lt = got["lastCtx"]
+        self.assertEqual((lt["source"], lt["what"], lt["rows"][0]["state"], lt["rows"][0]["label"]),
+                         ("last", "the last request", "last", "Last request"))
+        self.assertEqual((lt["rows"][0]["prompt"], lt["rows"][0]["fresh"], lt["rows"][0]["written"],
+                          lt["rows"][0]["used"], lt["rows"][0]["free"]), (800, 600, 300, 1100, 8900))
+        self.assertEqual((lt["rows"][0]["stage"], lt["rows"][0]["reused"]), ("", 200))
+        ec = got["emptyCtx"]
+        self.assertEqual((ec["source"], ec["what"], ec["rows"][0]["state"], ec["rows"][0]["label"], ec["rows"][0]["used"],
+                          ec["rows"][0]["free"], ec["rows"][0]["stage"]), ("empty", "", "empty", "", 0, 10000, ""))
+        self.assertIsNone(got["noneCtx"])
+        # Throughput: live reading prompts only while they are read; reading rate sums those rows
+        self.assertEqual((got["readingOnly"]["decodeLabel"], got["readingOnly"]["decodeValue"]),
+                         ("reading the prompt", None))
+        self.assertEqual((got["readingOnly"]["prefillLabel"], got["readingOnly"]["prefillValue"]), ("reading now", 950))
+        self.assertEqual((got["twoReading"]["prefillLabel"], got["twoReading"]["prefillValue"]),
+                         ("2 reading prompts", 1600))
+        # mixed: writing one of two; prefill counts the reading prompt alone, Decode shows their total rate
+        mr = got["mixedRo"]
+        self.assertEqual((mr["decodeLabel"], mr["decodeValue"], mr["many"]), ("1 writing", 42, True))
+        self.assertEqual((mr["prefillLabel"], mr["prefillValue"], mr["writing"], mr["reading"]),
+                         ("reading now", 950, 1, 1))
+        # after the reading ends: no "reading now", a stale history point is not the live value
+        d = got["decodeOnly"]
+        self.assertEqual((d["decodeLabel"], d["decodeValue"], d["many"]), ("writing now", 55, False))
+        self.assertEqual((d["prefillLabel"], d["prefillValue"]), ("peak this request", 850))
+        self.assertNotIn("reading now", d["prefillLabel"])
+        nr = got["decodeNoRate"]
+        self.assertEqual((nr["decodeLabel"], nr["prefillLabel"], nr["prefillValue"]), ("writing now", "this request", None))
+        self.assertEqual((got["twoWriting"]["decodeLabel"], got["twoWriting"]["decodeValue"]),
+                         ("2 writing", 80))
+        self.assertEqual((got["twoWriting"]["prefillLabel"], got["twoWriting"]["prefillValue"]),
+                         ("peak of active requests", 700))
+        self.assertEqual((got["idleLast"]["decodeLabel"], got["idleLast"]["decodeValue"],
+                          got["idleLast"]["prefillLabel"], got["idleLast"]["prefillValue"]),
+                         ("last request", 40, "last request", 1200))
+        self.assertEqual((got["idleWait"]["decodeLabel"], got["idleWait"]["decodeValue"],
+                          got["idleWait"]["prefillLabel"], got["idleWait"]["prefillValue"]),
+                         ("waiting for a request", None, "waiting", None))
+        lr = got["legacyRo"]
+        self.assertEqual((lr["decodeLabel"], lr["prefillLabel"], lr["prefillValue"]), ("writing now", "peak this request", 700))
+
 
 if __name__ == "__main__":
     unittest.main()
