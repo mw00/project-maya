@@ -1426,7 +1426,8 @@ struct serve_session::impl {
         std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
         prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
         bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
-        int32_t          pending = -1;      // the token written, not yet appended (the batched step)
+        int32_t          pending    = -1;      // the token written, not yet appended (the batched step)
+        int32_t          pre_argmax = -1;      // GPU argmax result from step_batch (-1: none, -2: non-finite)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
         // Parallel drafting (MAYA_NC_PAR_DRAFT=1 only): this slot's own decode loop (nc_draft.h spec_decoder over
@@ -2575,12 +2576,12 @@ struct serve_session::impl {
 
     // One decode step: a token picked from the row, its T (and LP, STAT), then the end checks; else it is held for the
     // batched step (every conversation's token appended in one call)
-    void decode_step(mslot & s) {
+    void decode_step(mslot & s, bool pre_sampled = false, bool pre_finite = true, int32_t pre_tok = -1) {
         s.fresh = false;
-        if (s.logits.size() != n_vocab) {
+        if (!pre_sampled && s.logits.size() != n_vocab) {
             throw error(strf("the backend gave %zu logits for a vocabulary of %u", s.logits.size(), n_vocab));
         }
-        if (!finite_row_of(s.logits)) {
+        if (!(pre_sampled ? pre_finite : finite_row_of(s.logits))) {
             const int64_t at = (int64_t) s.cv->live().size();
             s.cv->drop();
             throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
@@ -2593,10 +2594,10 @@ struct serve_session::impl {
             tok    = s.r.think_end;  // the budget is spent, or WRAP: close the reasoning now (6.2)
             forced = true;
         } else {
-            if (s.st_on) {
+            if (!pre_sampled && s.st_on) {
                 starts_mask(s);
             }
-            tok = s.smp->sample(s.logits.data(), s.want_lp ? &s.lp : nullptr);
+            tok = pre_sampled ? pre_tok : s.smp->sample(s.logits.data(), s.want_lp ? &s.lp : nullptr);
             if (tok < 0) {
                 throw error("every token is banned (logit_bias): nothing can be written");
             }
@@ -3104,6 +3105,13 @@ struct serve_session::impl {
                 si.seq        = seq_id;
                 si.token      = s.pending;
                 si.logits_out = &s.logits;
+                s.pre_argmax  = -1;
+                const bool pure_greedy = (s.r.sp.temperature <= 0.0f && !s.want_lp && !s.st_on &&
+                                          s.r.sp.logit_bias.empty() && s.r.sp.repeat_penalty == 1.0f &&
+                                          s.r.sp.frequency_penalty == 0.0f && s.r.sp.presence_penalty == 0.0f);
+                if (pure_greedy) {
+                    si.argmax_out = &s.pre_argmax;
+                }
                 si.cvec       = s.cvec_on;  // each conversation with its own setting (a batch may mix them)
                 si.ablate     = s.ablate_on;
                 items.push_back(si);
@@ -3138,10 +3146,59 @@ struct serve_session::impl {
                 }
             }
         }
+        std::vector<mslot *> ready_dec;
+        bool any_need_cpu = false;
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::decode && s.fresh && !s.dec) {
-                run_step(s, [&] { decode_step(s); });
+                ready_dec.push_back(&s);
+                if (s.pre_argmax == -1) { any_need_cpu = true; }
+            }
+        }
+        if (any_need_cpu && ready_dec.size() >= 2) {
+            const size_t nr = ready_dec.size();
+            std::vector<uint8_t> pre_ok(nr, 0);
+            std::vector<uint8_t> pre_fin(nr, 1);
+            std::vector<int32_t> pre_tok(nr, -1);
+            std::vector<std::thread> ths;
+            ths.reserve(nr > 1 ? nr - 1 : 0);
+            auto work = [&](size_t i) {
+                mslot & s = *ready_dec[i];
+                if (s.pre_argmax != -1) {
+                    pre_fin[i] = (s.pre_argmax != -2) ? 1 : 0;
+                    pre_tok[i] = s.pre_argmax;
+                    pre_ok[i]  = 1;
+                    return;
+                }
+                if (s.logits.size() != n_vocab) { return; }
+                const bool fin = finite_row_of(s.logits);
+                pre_fin[i] = fin ? 1 : 0;
+                if (fin) {
+                    if (s.st_on) { starts_mask(s); }
+                    pre_tok[i] = s.smp->sample(s.logits.data(), s.want_lp ? &s.lp : nullptr);
+                }
+                pre_ok[i] = 1;
+            };
+            for (size_t i = 1; i < nr; ++i) {
+                ths.emplace_back(work, i);
+            }
+            work(0);
+            for (auto & th : ths) { th.join(); }
+            for (size_t i = 0; i < nr; ++i) {
+                mslot & s = *ready_dec[i];
+                s.pre_argmax = -1;
+                run_step(s, [&] { decode_step(s, pre_ok[i] != 0, pre_fin[i] != 0, pre_tok[i]); });
+            }
+        } else {
+            for (mslot * sp : ready_dec) {
+                mslot & s = *sp;
+                const int32_t am = s.pre_argmax;
+                s.pre_argmax = -1;
+                if (am != -1) {
+                    run_step(s, [&] { decode_step(s, true, am != -2, am); });
+                } else {
+                    run_step(s, [&] { decode_step(s); });
+                }
             }
         }
     }

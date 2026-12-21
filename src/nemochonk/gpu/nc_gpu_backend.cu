@@ -19225,6 +19225,56 @@ __global__ void tp_logits_max_local_kernel(const float * __restrict__ part_max, 
     }
 }
 
+struct BatchArgmaxOut {
+    float   val;
+    int32_t id;
+    int32_t nf;
+};
+
+__global__ void batch_logits_argmax_slice_kernel(const float * __restrict__ logits,
+                                                 int nv_loc, int v0,
+                                                 BatchArgmaxOut * __restrict__ out) {
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float * r = logits + (size_t) row * (size_t) nv_loc;
+    float best_v = -3.402823466e+38f;
+    int32_t best_i = 0x7fffffff;
+    int32_t nf = 0;
+    for (int i = tid; i < nv_loc; i += blockDim.x) {
+        const float v = r[i];
+        if (!isfinite(v)) {
+            nf = 1;
+        } else if (v > best_v || (v == best_v && (v0 + i) < best_i)) {
+            best_v = v;
+            best_i = v0 + i;
+        }
+    }
+    __shared__ float   sv[256];
+    __shared__ int32_t si[256];
+    __shared__ int32_t snf[256];
+    sv[tid]  = best_v;
+    si[tid]  = best_i;
+    snf[tid] = nf;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            snf[tid] |= snf[tid + s];
+            const float ov = sv[tid + s];
+            const int32_t oi = si[tid + s];
+            if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out[row].val = sv[0];
+        out[row].id  = si[0];
+        out[row].nf  = snf[0];
+    }
+}
+
 __global__ void tp_argmax_final_kernel(TpArgmaxPtrs p, int32_t * __restrict__ argmax_out,
                                        const uint32_t * __restrict__ d_seq, uint32_t seq_off, int T) {
     if (threadIdx.x == 0u) {
@@ -26376,7 +26426,7 @@ class cuda_backend final : public backend {
             const size_t bflg_b   = (size_t) 2 * (size_t) tp_n_ * (size_t) kArSlots * (size_t) kArBlocks * 8u * sizeof(uint32_t);
             size_t bcast_elems = 0;
             auto recompute_ar_sizes = [&]() {
-                ar_mapped_cap = (size_t) ((!ar_p2p_ && !ar_hier_ && ar_f16_) ? std::min(batch_max_, 1024) : batch_max_);
+                ar_mapped_cap = (size_t) ((!ar_p2p_ && !ar_hier_ && ar_f16_) ? std::min(batch_max_, 4096) : batch_max_);
                 ar_mapped_cap_ = ar_mapped_cap;
                 ar_elems = ar_mapped_cap * (size_t) std::max<int64_t>({S_ * E_, L_ + E_, 1});
                 ar_f4    = (ar_elems + 3u) / 4u;
@@ -28423,6 +28473,7 @@ class cuda_backend final : public backend {
             BatchSlot bs;
             bs.token      = s.token;
             bs.logits_out = s.logits_out;
+            bs.argmax_out = s.argmax_out;
             bs.st = nullptr;  // resolved to the sequence's SeqGpu in the validation loop below
             slots.push_back(bs);
         }
@@ -28732,29 +28783,67 @@ class cuda_backend final : public backend {
             }
             const auto tp_impl_t1 = tp_timing ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
+            bool all_argmax = true;
             for (int j = 0; j < B; ++j) {
                 SeqGpu &         st = *chunk[j].st;
                 for (auto & kv : st.kv) { kv.n = chunk[j].pos0 + 1; }
                 st.len = chunk[j].pos0 + 1;
-                chunk[j].logits_out->resize((size_t) nv);
+                if (chunk[j].argmax_out == nullptr) { all_argmax = false; }
             }
-            // Logits out (cont.): enqueue one async D2H per (device, slot) on that device's own stream
-            // (same stream order + disjoint vocab slices as the old per-(slot,device) blocking copies,
-            // so identical bytes), then ONE stream sync per device below. The copies are stream-ordered
-            // after the LM-head kernels, so the old pre-copy sync loop is gone entirely.
-            for (int di = 0; di < tp_n_; ++di) {
-                DevCtx & d = devs_[(size_t) di];
-                cudaSetDevice(d.runtime);
-                const TpShard & sh = d.sh;
-                for (int j = 0; j < B; ++j) {
-                    NCCK(cudaMemcpyAsync(chunk[j].logits_out->data() + (size_t) sh.v0,
-                                         d.ws.logits + (size_t) j * (size_t) sh.v_n,
-                                         (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
+            if (all_argmax) {
+                // Fast GPU argmax over each TP rank's vocab slice: copies B*12 bytes D2H per rank instead of B*n_vocab*4 bytes.
+                std::vector<std::vector<BatchArgmaxOut>> h_am((size_t) tp_n_, std::vector<BatchArgmaxOut>((size_t) B));
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    const TpShard & sh = d.sh;
+                    auto * d_am = reinterpret_cast<BatchArgmaxOut *>(d.ws.argmax_buf);
+                    batch_logits_argmax_slice_kernel<<<B, 256, 0, d.stream>>>(
+                        d.ws.logits, (int) sh.v_n, (int) sh.v0, d_am);
+                    NCCK(cudaGetLastError());
+                    NCCK(cudaMemcpyAsync(h_am[(size_t) di].data(), d_am,
+                                         (size_t) B * sizeof(BatchArgmaxOut), cudaMemcpyDeviceToHost, d.stream));
                 }
-            }
-            for (int di = 0; di < tp_n_; ++di) {
-                cudaSetDevice(devs_[(size_t) di].runtime);
-                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                }
+                for (int j = 0; j < B; ++j) {
+                    float best_v = -3.402823466e+38f;
+                    int32_t best_i = 0x7fffffff;
+                    int32_t nf = 0;
+                    for (int di = 0; di < tp_n_; ++di) {
+                        const BatchArgmaxOut & r = h_am[(size_t) di][(size_t) j];
+                        nf |= r.nf;
+                        if (r.val > best_v || (r.val == best_v && r.id < best_i)) {
+                            best_v = r.val;
+                            best_i = r.id;
+                        }
+                    }
+                    *chunk[j].argmax_out = nf ? -2 : (best_i == 0x7fffffff ? -1 : best_i);
+                }
+            } else {
+                for (int j = 0; j < B; ++j) {
+                    chunk[j].logits_out->resize((size_t) nv);
+                }
+                // Logits out (cont.): enqueue one async D2H per (device, slot) on that device's own stream
+                // (same stream order + disjoint vocab slices as the old per-(slot,device) blocking copies,
+                // so identical bytes), then ONE stream sync per device below. The copies are stream-ordered
+                // after the LM-head kernels, so the old pre-copy sync loop is gone entirely.
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    const TpShard & sh = d.sh;
+                    for (int j = 0; j < B; ++j) {
+                        NCCK(cudaMemcpyAsync(chunk[j].logits_out->data() + (size_t) sh.v0,
+                                             d.ws.logits + (size_t) j * (size_t) sh.v_n,
+                                             (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
+                    }
+                }
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                }
             }
             if (tp_timing) {
                 const auto tp_end_t1 = std::chrono::steady_clock::now();
@@ -30167,6 +30256,7 @@ class cuda_backend final : public backend {
         SeqGpu *               st = nullptr;
         int32_t                token = 0;
         std::vector<float> *   logits_out = nullptr;
+        int32_t *              argmax_out = nullptr;
         int64_t                pos0 = 0;
     };
     // One validated span inside a packed prefill (see step_prefill_batch): n contiguous rows starting at row0

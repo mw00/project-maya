@@ -213,6 +213,7 @@ struct step_input {
     int32_t              seq        = -1;      // an existing sequence
     int32_t              token      = 0;       // one input appended to it (a decode step: one token)
     std::vector<float> * logits_out = nullptr; // resized to n_vocab floats: the row of that input
+    int32_t *            argmax_out = nullptr; // optional: if set for all slots in a TP step_batch, GPU argmax skips logits D2H (-2 on non-finite)
     bool                 cvec       = false;   // this entry's input runs with the loaded control vector
     bool                 ablate     = false;   // ... with the refusal direction projected out (append_options::ablate):
                                                // each entry is its own conversation, so a batch may mix the settings
