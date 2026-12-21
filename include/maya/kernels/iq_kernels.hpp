@@ -1,5 +1,5 @@
 // include/maya/kernels/iq_kernels.hpp - the i-quant formats (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
-// IQ4_NL) and Q2_0 on the GPU for the IQ1_S / IQ2_XS / IQ3_XXS model files.
+// IQ4_NL), Q2_0, the K-quants and the other dequantizers the native embedding path uses, on the GPU.
 //
 // The block layouts, codebook grids and dot products are llama.cpp's (ggml-common.h, ggml-cuda/vecdotq.cuh,
 // ggml-cuda/dequantize.cuh; MIT, see third_party/ggml/LICENSE and VERSION.txt), so a weight means exactly what it
@@ -12,7 +12,7 @@
 
 namespace maya::kernels {
 
-/// ggml type ids handled here.
+/// ggml type ids dq_dispatch handles (the dequantizers, the i-quants and the embedding path's types).
 bool iq_supported(int ggml_type) noexcept;
 /// Bytes of one row of `n` values of `ggml_type` (n a multiple of the type's block).
 size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
