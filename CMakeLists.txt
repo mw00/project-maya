@@ -489,7 +489,7 @@ if(MAYA_ENABLE_SYCL)
   # copy above (src/kernels/cuda/exl3*.cu: the GLM Intel build leaves them out, maya-ds4 runs them), the sampler and
   # the decode window's grouping from the GLM engine's Intel kernels.  One GPU; not in `all`.
   file(GLOB _ds4_sycl_in RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} src/ds4/*.cu)
-  list(REMOVE_ITEM _ds4_sycl_in "src/ds4/ds4_fitq.cu" "src/ds4/ds4_sm120a.cu")
+  list(REMOVE_ITEM _ds4_sycl_in "src/ds4/ds4_fitq.cu" "src/ds4/ds4_sm120a.cu" "src/ds4/ds4_imma4.cu")
   execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
                           --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_ds4_sycl_in}
                   RESULT_VARIABLE _ds4_sycl_pass)
@@ -942,6 +942,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_check_policy_test tests/ds4_check_policy_test.cpp)
   target_link_libraries(ds4_check_policy_test PRIVATE maya_warnings)
   add_test(NAME ds4_check_policy_test COMMAND ds4_check_policy_test)
+  add_executable(ds4_imma4_policy_test tests/ds4_imma4_policy_test.cpp)
+  target_include_directories(ds4_imma4_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ds4")
+  target_link_libraries(ds4_imma4_policy_test PRIVATE maya_warnings)
+  add_test(NAME ds4_imma4_policy_test COMMAND ds4_imma4_policy_test)
   # maya-ds4's room for the CPU lane's copies on their NUMA node (src/ds4/ds4_os.hpp): what a node short of free
   # memory releases of its file cache first, the node's meminfo read, the no-ops (host code only, no model, no GPU)
   find_package(Threads REQUIRED)
@@ -1450,7 +1454,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     if(MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_fitq_stub.cpp)
     else()
-      target_sources(maya-ds4 PRIVATE src/ds4/ds4_fitq.cu)
+      target_sources(maya-ds4 PRIVATE src/ds4/ds4_fitq.cu src/ds4/ds4_imma4.cu)
     endif()
     # DS4_LANE_PARITY's CPU rows: each float operation the one written (the device's _rn intrinsics' roundings), so no
     # multiply-add is fused behind the source's back (GCC contracts by default where FMA is on: the AVX2 rows' target)
@@ -1656,6 +1660,18 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(ds4_gguf_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE maya_mmq)
+    else()
+      target_sources(ds4_gguf_test PRIVATE src/ds4/ds4_imma4.cu)
+      add_executable(ds4_imma4_test tests/ds4_imma4_test.cu src/ds4/ds4_imma4.cu src/ds4/ds4_gguf.cu
+                                    src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
+                                    src/ds4/ds4_kernels.cu src/ds4/ds4_lane_parity.cpp src/ds4/ds4_host_ar.cpp)
+      target_include_directories(ds4_imma4_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml src)
+      if(NOT MSVC)
+        target_compile_options(ds4_imma4_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
+      endif()
+      target_link_libraries(ds4_imma4_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+      add_test(NAME ds4_imma4_test COMMAND ds4_imma4_test)
+      set_tests_properties(ds4_imma4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
     # The light threshold is cached on first use. Each case needs a fresh process.
     foreach(_limit IN ITEMS default fast 0 4 8 16)
