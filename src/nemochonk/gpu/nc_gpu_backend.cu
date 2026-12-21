@@ -20777,6 +20777,28 @@ class cuda_backend final : public backend {
                 cudaGetLastError();
             }
 #endif
+            // MAYA_NC_KV_MIRROR_MIB=N (with MAYA_NC_KV_MIRROR=1): the mirror's room taken on each discrete card now,
+            // before anything else, so it is one contiguous block and the plan sees it as used (a grow later, beside
+            // the experts, may find the room only in pieces)
+            if (!devs_[i].integrated) {
+                static const long long kvm_mib = [] {
+                    const char * e = std::getenv("MAYA_NC_KV_MIRROR_MIB");
+                    return (e && *e && env_flag("MAYA_NC_KV_MIRROR") == 1) ? std::atoll(e) : 0ll;
+                }();
+                if (kvm_mib > 0) {
+                    if (kvm_buf_.size() < devs_.size()) { kvm_buf_.resize(devs_.size(), nullptr); kvm_cap_.resize(devs_.size(), 0); }
+                    const size_t b = (size_t) kvm_mib << 20;
+                    if (cudaMalloc(&kvm_buf_[i], b) == cudaSuccess) {
+                        kvm_cap_[i] = b;
+                        kvm_reserved_ = true;
+                    } else {
+                        (void) cudaGetLastError();
+                        kvm_buf_[i] = nullptr;
+                        std::fprintf(stderr, "nemochonk: MAYA_NC_KV_MIRROR_MIB=%lld did not allocate on GPU%zu\n",
+                                     kvm_mib, i);
+                    }
+                }
+            }
             size_t free_b = 0, total_b = 0;
             NCCK(cudaMemGetInfo(&free_b, &total_b));
             uma_dev_mem udm;
@@ -28795,6 +28817,7 @@ class cuda_backend final : public backend {
     bool                   kv_mirror_on_ = false;
     std::vector<uint8_t *> kvm_buf_;
     std::vector<uint64_t>  kvm_cap_;
+    bool                   kvm_reserved_ = false;   // MAYA_NC_KV_MIRROR_MIB: taken at load; no grow
     // The coldest experts of a block on a card, in one allocation of their own: a grow frees it whole, its experts
     // demoted; a shrink allocates it again and promotes them back.  slot_eid: the expert in a slot, -1 none
     struct RingEvSlab {
@@ -30866,7 +30889,7 @@ class cuda_backend final : public backend {
                (uint64_t) std::max<int64_t>(irows, 0) * (uint64_t) kv_row_bytes(idx_kv_mode(), Id_);
     }
     void kv_mirror_fit(int64_t n_after) {
-        if (!kv_mirror_on_ || !kv_stream_on_ || kv_res_ <= 0) { return; }
+        if (!kv_mirror_on_ || !kv_stream_on_ || kv_res_ <= 0 || kvm_reserved_) { return; }
         const int64_t below = n_after - kv_res_;
         if (below <= 0) { return; }
         const int64_t most = std::max<int64_t>((int64_t) n_ctx_ - kv_res_, below);
