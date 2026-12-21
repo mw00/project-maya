@@ -799,6 +799,15 @@ __global__ void prep_x_f16_kernel(const float * __restrict__ x, int x_stride, __
     }
 }
 
+// Multiply rows [row0, row0 + rows) of a [T, y_stride] FP32 GEMM output by the per-token prep_x_f16 scale.
+__global__ void scale_y_cols_kernel(float * __restrict__ y, const float * __restrict__ x16_scale,
+                                    int row0, int rows, int y_stride, int T) {
+    const int r = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (r >= rows || t >= T) { return; }
+    y[(size_t) t * (size_t) y_stride + (size_t) (row0 + r)] *= x16_scale[t];
+}
+
 #if defined(MAYA_USE_HIP)
 __device__ __forceinline__ uint16_t nc_f32_to_bf16_rn(float v) {
     uint32_t u = __float_as_uint(v);
@@ -1870,14 +1879,7 @@ __global__ void dequant_bf16_to_f16_kernel(const uint16_t * __restrict__ W, __ha
     dst[idx] = __float2half_rn(v);
 }
 
-__global__ void scale_y_cols_kernel(float * __restrict__ y, const float * __restrict__ x16_scale,
-                                    int row0, int rows, int y_stride, int T) {
-    const int r = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
-    const int t = (int) blockIdx.y;
-    if (r >= rows || t >= T) { return; }
-    y[(size_t) t * (size_t) y_stride + (size_t) (row0 + r)] *= x16_scale[t];
-}
-
+// scale_y_cols_kernel lives next to prep_x_f16_kernel (unconditional): CUDA IQ/K dense prefill needs it too.
 __global__ void dequant_mxfp4_to_f16_kernel(const uint8_t * __restrict__ W, __half * __restrict__ dst,
                                             int n_out, int n_in, float w_scale) {
     const int nb = n_in >> 5;
@@ -19447,9 +19449,14 @@ struct Workspace {
     nc::top_logit * d_nuc_cands = nullptr;
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    cublasHandle_t blas = nullptr;   // CUDA without WMMA: Q8_0 / BF16 prompt reading through cuBLAS SGEMM
+    cublasHandle_t blas = nullptr;   // CUDA: SGEMM strip (no WMMA) / FP16 Tensor Core GEMM (WMMA, IQ/K dense prefill)
     float *  w32 = nullptr;      // CUDA without WMMA: FP32 strip of dequantised Q8_0 rows for prefill SGEMM
     size_t   w32_cap = 0;        // (floats)
+    __half * w16 = nullptr;      // CUDA with WMMA: FP16 strip of dequantised IQ/K rows for prefill cuBLAS GEMM
+    size_t   w16_cap = 0;        // (halfs)
+    const float * x16_src = nullptr;   // CUDA with WMMA: cached prep_x_f16_kernel provenance for ws.x16 / ws.x16_scale
+    int      x16_T = 0;
+    int      x16_n_in = 0;
 #endif
     std::vector<float *>       allocs;
     std::vector<nc_sumexp_t *> allocs_d;
@@ -24352,6 +24359,29 @@ class cuda_backend final : public backend {
                 } else {
                     w.blas = nullptr;
                 }
+            } else {
+                // CUDA with WMMA (sm_70+): FP16 strip + cuBLAS handle so IQ/K dense prefill (T > 8) can run
+                // through cuBLAS Tensor Core GEMM in launch_gemm instead of the legacy dp4a tile loop (the
+                // SYCL path already does this). 16 MiB (fallback 4 MiB) per GPU is <0.1% of 16 GiB; any
+                // failure leaves blas/w16 null and launch_gemm keeps the legacy dp4a path.
+                if (cublasCreate(&w.blas) == CUBLAS_STATUS_SUCCESS) {
+                    const size_t caps[2] = {(size_t) 8u << 20, (size_t) 2u << 20};
+                    for (size_t cap : caps) {
+                        if (cudaMalloc(&w.w16, cap * sizeof(__half)) == cudaSuccess) {
+                            w.w16_cap = cap;
+                            break;
+                        }
+                        cudaGetLastError();
+                        w.w16 = nullptr;
+                    }
+                    if (w.w16 == nullptr) {
+                        w.w16_cap = 0;
+                        cublasDestroy(w.blas);
+                        w.blas = nullptr;
+                    }
+                } else {
+                    w.blas = nullptr;
+                }
             }
 #endif
         }
@@ -25974,6 +26004,8 @@ class cuda_backend final : public backend {
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             if (d.ws.w32) { cudaFree(d.ws.w32); d.ws.w32 = nullptr; }
+            if (d.ws.w16) { cudaFree(d.ws.w16); d.ws.w16 = nullptr; }
+            d.ws.w16_cap = 0;
             if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
 #endif
             d.ws.allocs.clear();
@@ -29623,6 +29655,57 @@ class cuda_backend final : public backend {
                 apply_relu2(y, T);
                 NCCK(cudaGetLastError());
                 return;
+            }
+        }
+#endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // CUDA with WMMA (sm_70+): IQ/K dense prefill (T > 8) through FP16 cuBLAS Tensor Core GEMM, mirroring
+        // the SYCL path above. Without this every IQ/K dense matrix fell through to the T=8 dp4a tile loop
+        // below (202,752 launches for 1,024 tokens on NemoChonk-Nano-95B, nsys). Opt out with
+        // MAYA_NC_IQ_DENSE_TC=0 (legacy dp4a loop). prep_x_f16_kernel scales each row by amax/64, so the FP16
+        // activations cannot overflow; scale_y_cols_kernel multiplies the per-row scale back (arbitrary
+        // x_stride / y_stride both handled). Graphs capture only T <= kVerifyWindow (8), but guard with
+        // cudaStreamIsCapturing anyway: on a captured stream, fall through to the capture-safe dp4a kernels.
+        // T <= 65535 keeps scale_y_cols_kernel's gridDim.y (per-token) in range.
+        {
+            static const int iq_dense_tc_env = env_flag("MAYA_NC_IQ_DENSE_TC");
+            if (iq_dense_tc_env != 0 && T > 8 && ws.has_wmma && ws.blas != nullptr && ws.w16 != nullptr &&
+                ws.x16 != nullptr && iq_gpu_is_iq_or_k(w.type) && (n_in % 256) == 0 && T <= 65535) {
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                const cudaError_t cap_err = cudaStreamIsCapturing(st, &cap_status);
+                if (cap_err != cudaSuccess) { (void) cudaGetLastError(); }
+                if (cap_err == cudaSuccess && cap_status == cudaStreamCaptureStatusNone) {
+                    const int max_rows = (int) (ws.w16_cap / (size_t) n_in);
+                    if (max_rows > 0) {
+                        if (!reuse_q || ws.x16_is_bf16 || ws.x16_src != x || ws.x16_T != T ||
+                            ws.x16_n_in != n_in) {
+                            prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                            ws.x16_src = x;
+                            ws.x16_T = T;
+                            ws.x16_n_in = n_in;
+                            ws.x16_is_bf16 = false;
+                        }
+                        if (cublasSetStream(ws.blas, st) != CUBLAS_STATUS_SUCCESS) {
+                            throw error("cuda backend: cublasSetStream failed");
+                        }
+                        const float alpha = 1.0f, beta = 0.0f;
+                        for (int r0 = 0; r0 < n_out; r0 += max_rows) {
+                            const int chunk = std::min(max_rows, n_out - r0);
+                            iq_gpu_dequant_to_f16(w.type, w.d, ws.w16, r0, chunk, n_in, 1.0f, st);
+                            if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
+                                             ws.w16, CUDA_R_16F, n_in, ws.x16, CUDA_R_16F, n_in, &beta,
+                                             y + r0, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F,
+                                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                                throw error("cuda backend: cublasGemmEx failed");
+                            }
+                            scale_y_cols_kernel<<<dim3((unsigned) grid_for(chunk, 256), (unsigned) T, 1u), 256, 0, st>>>(
+                                y, ws.x16_scale, r0, chunk, y_stride, T);
+                        }
+                        apply_relu2(y, T);
+                        NCCK(cudaGetLastError());
+                        return;
+                    }
+                }
             }
         }
 #endif
