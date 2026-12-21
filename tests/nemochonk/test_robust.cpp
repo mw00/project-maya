@@ -9,6 +9,7 @@
 #include "nc_vision.h"
 #include "gpu/nc_tiers.h"
 
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -474,6 +476,111 @@ void test_direct_file_and_profile(const std::filesystem::path & dir) {
     check(df.read_at(got.data(), got.size(), 123), "direct_file_unaligned_read");
     check(std::memcmp(got.data(), payload.data() + 123, got.size()) == 0, "direct_file_data_match");
     check(!df.read_at(got.data(), 10, payload.size() - 5), "direct_file_oob_rejected");
+    // MAYA_NC_SSD_CACHED: the page-cache path reads the same bytes (twice: cold, then cached)
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<uint8_t> c(3000, 0);
+        check(df.read_cached(c.data(), c.size(), 4001), "cached_read");
+        check(std::memcmp(c.data(), payload.data() + 4001, c.size()) == 0, "cached_read_data_match");
+    }
+    check(!df.read_cached(got.data(), 10, payload.size() - 5), "cached_read_oob_rejected");
+    {
+        std::vector<uint8_t> a(4096, 0), b(4096, 0);
+        std::vector<nc::tiers::SsdCopyJob> jobs;
+        for (int i = 0; i < 4; ++i) {
+            jobs.push_back({a.data() + i * 1024, payload.data() + 100 + i * 1024, &df, (uint64_t) (100 + i * 1024), 1024});
+        }
+        for (auto * c : {&nc::tiers::ReadStats::reads(), &nc::tiers::ReadStats::bytes(), &nc::tiers::ReadStats::ns(),
+                         &nc::tiers::ReadStats::fast_reads(), &nc::tiers::ReadStats::fast_bytes(),
+                         &nc::tiers::ReadStats::fast_ns()}) {
+            c->store(0);
+        }
+        nc::tiers::run_ssd_jobs(jobs, true, /*cached=*/true);
+        check(std::memcmp(a.data(), payload.data() + 100, a.size()) == 0, "ssd_jobs_cached_match");
+        // MAYA_NC_TIER_STATS: every job counted once, its bytes; above 10 GB/s = fast (a read and its time)
+        check(nc::tiers::ReadStats::reads().load() == 4 && nc::tiers::ReadStats::bytes().load() == 4096,
+              "read_stats_counts_jobs");
+        check(nc::tiers::ReadStats::fast_reads().load() <= 4 &&
+              nc::tiers::ReadStats::fast_bytes().load() == 1024 * nc::tiers::ReadStats::fast_reads().load(),
+              "read_stats_fast_subset");
+        const uint64_t f0 = nc::tiers::ReadStats::fast_reads().load();
+        nc::tiers::ReadStats::add(1u << 20, 1000);        // 1 MiB in 1 us: ~1 TB/s - the page cache
+        nc::tiers::ReadStats::add(1u << 20, 1000000);     // 1 MiB in 1 ms: ~1 GB/s - the drive
+        check(nc::tiers::ReadStats::reads().load() == 6 && nc::tiers::ReadStats::fast_reads().load() == f0 + 1,
+              "read_stats_fast_vs_drive");
+        for (auto & j : jobs) { j.dst = b.data() + (j.dst - a.data()); }
+        nc::tiers::run_ssd_jobs(jobs, true, /*cached=*/false);
+        check(std::memcmp(a.data(), b.data(), a.size()) == 0, "ssd_jobs_cached_equals_direct");
+    }
+    {   // MAYA_NC_SSD_KEEP_GIB: keep-class reads give the same bytes; each class counted; the others' pages dropped
+        using KS = nc::tiers::KeepStats;
+        for (auto * c : {&KS::keep_bytes(), &KS::keep_hit(), &KS::keep_fast(), &KS::other_bytes(), &KS::other_hit(),
+                         &KS::other_fast(), &KS::dropped(), &KS::warmed()}) {
+            c->store(0);
+        }
+        std::vector<uint8_t> a(6 * 1000, 0);
+        std::vector<nc::tiers::SsdCopyJob> jobs;
+        for (int i = 0; i < 6; ++i) {
+            jobs.push_back({a.data() + i * 1000, payload.data() + 7 + i * 1000, &df, (uint64_t) (7 + i * 1000), 1000,
+                            (int8_t) (i % 2)});
+        }
+        nc::tiers::run_ssd_jobs(jobs, true, /*cached=*/true);
+        check(std::memcmp(a.data(), payload.data() + 7, a.size()) == 0, "keep_class_reads_match");
+        check(KS::keep_bytes().load() == 3000 && KS::other_bytes().load() == 3000, "keep_class_bytes_split");
+        check(KS::keep_hit().load() <= 3000 && KS::other_hit().load() <= 3000, "keep_class_hits_bounded");
+        check(KS::active().load() == 0 && KS::last_ns().load() > 0, "keep_reads_inactive_after");
+        // (only whole pages inside the range are dropped: a 1000-byte job holds none)
+        check(KS::dropped().load() == 0, "keep_drop_partial_pages_kept");
+#if defined(__linux__)
+        check(df.drop_cached(100, 8000) == 4096 && df.drop_cached(4096, 4096) == 4096 && df.drop_cached(1, 4095) == 0,
+              "keep_drop_whole_pages_only");
+#else
+        check(df.drop_cached(100, 8000) == 0, "keep_drop_noop_off_linux");
+#endif
+        // knob off (-1): no class counted
+        jobs.resize(4);
+        for (auto & j : jobs) { j.keep = -1; }
+        nc::tiers::run_ssd_jobs(jobs, true, /*cached=*/true);
+        check(KS::keep_bytes().load() == 3000 && KS::other_bytes().load() == 3000, "keep_off_not_counted");
+
+        // the warm thread reads its ranges (through the cache, nothing dropped) and stops
+        nc::tiers::KeepWarmer kw;
+        kw.start({{&df, 0, 5000}, {&df, 6000, 2192}}, 0, /*quiet_ms=*/0, /*warm_piece=*/4096);
+        for (int i = 0; i < 500 && !kw.done(); ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+        check(kw.done() && kw.why() == 0 && KS::warmed().load() == 5000 + 2192, "keep_warm_reads_list");
+        kw.stop();
+        nc::tiers::KeepWarmer kw2;   // a floor above any MemAvailable: stops at once (Linux); elsewhere unknown = no floor
+        kw2.start({{&df, 0, 4096}}, UINT64_MAX - 1, 0, 4096);
+        kw2.stop();
+        check(kw2.done(), "keep_warm_stop_joins");
+    }
+    {   // MAYA_NC_SSD_KEEP_GIB: the keep set = the hottest (hits, then rank, block, id) that fit the budget
+        using KC = nc::tiers::KeepCandidate;
+        std::vector<KC> c = {
+            {0, 5, 100, 7, 0}, {0, 9, 100, 3, 1}, {1, 2, 100, 7, 0}, {1, 4, 150, 0, 1}, {2, 1, 50, 0, 0},
+        };
+        auto sel = nc::tiers::select_keep_set(c, 250);   // 0, 2 (200); 1's 100 does not fit, 4's 50 does
+        check(sel.size() == 3 && sel[0] == 0 && sel[1] == 2 && sel[2] == 4, "keep_select_hottest_fit",
+              "n=" + std::to_string(sel.size()));
+        sel = nc::tiers::select_keep_set(c, 360);   // 0, 2, 1 (300), then 4 (50 fits; 3's 150 does not)
+        check(sel.size() == 4 && sel[2] == 1 && sel[3] == 4, "keep_select_skips_too_big");
+        sel = nc::tiers::select_keep_set(c, 0);
+        check(sel.empty(), "keep_select_zero_budget");
+        sel = nc::tiers::select_keep_set(c, UINT64_MAX);
+        check(sel.size() == c.size(), "keep_select_all");
+        // no profile: hits all 0 - the blocks take turns by rank
+        std::vector<KC> z = {{0, 1, 10, 0, 0}, {0, 2, 10, 0, 1}, {1, 3, 10, 0, 0}, {1, 4, 10, 0, 1}};
+        sel = nc::tiers::select_keep_set(z, 20);
+        check(sel.size() == 2 && z[sel[0]].layer == 0 && z[sel[1]].layer == 1, "keep_select_no_profile_spread");
+    }
+    {   // MAYA_NC_SSD_AHEAD: posts replace each other, stop joins, a post after stop is dropped
+        nc::tiers::AheadReader ar;
+        ar.post({{&df, 0, 4096}, {&df, 4096, 4096}});
+        ar.post({{&df, 1000, 100}});
+        ar.stop();
+        ar.post({{&df, 0, 10}});
+        check(df.read_cached(got.data(), got.size(), 123) &&
+              std::memcmp(got.data(), payload.data() + 123, got.size()) == 0, "ahead_then_cached_read");
+    }
     df.close();
 
     // save_expert_profile with undersized counts must not read OOB

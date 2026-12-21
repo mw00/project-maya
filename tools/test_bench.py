@@ -100,6 +100,16 @@ class BenchRequests(unittest.TestCase):
         self.assertNotIn("[gMASK]", s)
         self.assertIn("hi", s)
 
+    def test_nemochonk_uses_its_own_template(self):
+        try:
+            import jinja2  # noqa: F401
+        except ImportError:
+            self.skipTest("jinja2 not installed")
+        s = maya.bench_chat("nemochonk", Path("/none"))("hi")
+        self.assertNotIn("[gMASK]", s)
+        self.assertTrue(s.startswith("<s>"), s)
+        self.assertIn('[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]hi[/INST]', s)
+
     def test_gen_line(self):
         self.assertEqual(maya.bench_gen_line(256, [1, 2], False), "GEN 256 temperature=0 cold=1 1,2\n")
         self.assertEqual(maya.bench_gen_line(256, [1, 2], True), "GEN 256 temperature=0 cold=1 rid=0 1,2\n")

@@ -1508,6 +1508,17 @@ const spec_decoder::plan & spec_decoder::prepare() {
                         qm.p_min = pol_->plan_mtp_min_p(dp_.min_p);
                     }
                 }
+                // MAYA_NC_MTP_MAX_K=K: at most K drafts a round from the MTP head; 0: none - the drafter is loaded
+                // and its memory placed as with drafting, but every step decodes one token: the greedy reference of
+                // a drafter configuration with the same expert placement
+                static const int mtp_max_k = [] {
+                    const char * v = std::getenv("MAYA_NC_MTP_MAX_K");
+                    return (v != nullptr && *v != '\0') ? std::max(0, std::atoi(v)) : -1;
+                }();
+                if (mtp_max_k >= 0 && qm.n_max > mtp_max_k) {
+                    qm.n_max  = mtp_max_k;
+                    qm.n_free = std::min(qm.n_free, qm.n_max);
+                }
                 last_asked_k_ = qm.n_max;
                 if (qm.n_max > 0) {
                     flush_carry();  // the head reads the sequence's last hidden state
