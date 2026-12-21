@@ -11,6 +11,9 @@
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
+#if defined(MAYA_USE_SYCL)
+#include "ds4_sycl_sparse.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -8325,6 +8328,11 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 #endif
         pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
                    scr->cap, scr->rows);
+#if defined(MAYA_USE_SYCL)
+        if (sycl_sparse::enabled() && sycl_sparse::fits(T, heads, d, a, sel_stride, fin))
+            return sycl_sparse::attn(q, win + (size_t) a.win0[0] * d, scr->rows, a.nwin[0], a.nsel[0],
+                                     sink, heads, scale, out, s);
+#endif
 #if !defined(MAYA_USE_HIP)
         static const bool mh2_on = [] {
             const char* e = std::getenv("DS4_ATTN_MH");
