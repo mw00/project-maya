@@ -51,6 +51,10 @@ if(TARGET nc_test_rhelper)
   add_test(NAME nc_test_rhelper COMMAND $<TARGET_FILE:nc_test_rhelper>)
 endif()
 
+if(TARGET nc_test_seal4)
+  add_test(NAME nc_test_seal4 COMMAND $<TARGET_FILE:nc_test_seal4>)
+endif()
+
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME nc_test_engine

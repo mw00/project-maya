@@ -413,6 +413,13 @@ if(MAYA_NEMOCHONK)
     endif()
   endif()
 
+  if(TARGET nc_gpu AND MAYA_ENABLE_CUDA AND EXISTS "${_nc_root}/tests/nemochonk/test_nc_seal4.cu")
+    add_executable(nc_test_seal4 "${_nc_root}/tests/nemochonk/test_nc_seal4.cu")
+    target_link_libraries(nc_test_seal4 PRIVATE nc_gpu nc_core)
+    target_include_directories(nc_test_seal4 PRIVATE "${_nc_src}/gpu")
+    set_target_properties(nc_test_seal4 PROPERTIES CUDA_ARCHITECTURES "${NC_CUDA_ARCHITECTURES}" CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(NC_STANDALONE)
     add_executable(maya-nemochonk "${_nc_src}/nc_main.cpp")
     target_link_libraries(maya-nemochonk PRIVATE ${_nc_backend_libs} nc_core)

@@ -999,9 +999,10 @@ NEMOCHONK_CONTEXTS = (8192, 32768, 65536, 131072, 262144, 524288, 1048576)
 NEMOCHONK_DEFAULT_CONTEXT = 32768
 NEMOCHONK_KV_AUTO_SWITCH = 524288
 # Per-sparse-layer KV byte rates for NemoChonk-Nano-95B (8 sparse trunk + 1 MTP = 9 sparse layers):
-# K (256) + V (256): 1024 B/tok in f16, 544 B/tok in q8_0; sparse indexer keys (128): 256 B/tok in f16, 136 B/tok in q8_0.
+# K (256) + V (256): 1024 B/tok in f16, 544 B/tok in q8_0, 284 B/tok in seal4; sparse indexer keys (128): 256 B/tok in f16, 136 B/tok in q8_0.
 NEMOCHONK_KV_F16_ROW = 1024
 NEMOCHONK_KV_Q8_ROW = 544
+NEMOCHONK_KV_SEAL4_ROW = 284
 NEMOCHONK_IDX_F16_ROW = 256
 NEMOCHONK_IDX_Q8_ROW = 136
 NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--ram-gb", "--expert-cache",
@@ -1010,6 +1011,8 @@ NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--r
 
 def nemochonk_normalize_kv(kv: str | None) -> str:
     v = str(kv or "auto").lower()
+    if v in ("seal4",):
+        return "seal4"
     if v in ("q8", "q8_0", "int8"):
         return "q8"
     if v in ("f16", "fp16"):
@@ -1026,6 +1029,8 @@ def nemochonk_kv_bytes(ctx: int, kv: str = "auto", layers: int = 9) -> int:
         per_layer = n * (NEMOCHONK_KV_F16_ROW + NEMOCHONK_IDX_F16_ROW)
     elif mode == "q8":
         per_layer = n * (NEMOCHONK_KV_Q8_ROW + NEMOCHONK_IDX_Q8_ROW)
+    elif mode == "seal4":
+        per_layer = n * (NEMOCHONK_KV_SEAL4_ROW + NEMOCHONK_IDX_Q8_ROW)
     else:
         kv_part = max(min(n, NEMOCHONK_KV_AUTO_SWITCH) * NEMOCHONK_KV_F16_ROW, n * NEMOCHONK_KV_Q8_ROW)
         idx_part = n * NEMOCHONK_IDX_F16_ROW
