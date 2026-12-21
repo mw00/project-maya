@@ -4,7 +4,11 @@
 // Apple GPUs, in place of the shared q4k_gemv<NT, Q8_0, TC> (gpu/q4k_gemv.h) where it applies (q4m_gemv in
 // metal/q4m_backend.cpp picks it). Bit for bit q4k_gemv:
 //
-//   q4m_gemvmc_q8_<TC>_<R>   q4m_gemvmc_q8<64, TC, R>: the 16-group g of a work-group owns the R rows
+//   q4m_gemvmc_q8_<TC>_<R>   q4m_gemvmc_q8<64, TC, R>, TC the launch's T (2 to 8: a column it does not have costs a
+//                            third of the kernel's time at T = 3 and more at 5 to 7, measured on the M4 Max, so no
+//                            column is padded), or TC = 1 with a work-group row a column (grid y = T, column
+//                            by(): at outputs of up to 1024 rows, where a lane of 3 to 8 columns measured 2 to 3 times
+//                            slower than the T = 1 kernels): the 16-group g of a work-group owns the R rows
 //                            R * (4 * bx + g) + k, lane l the segments l, l + 16, ... of one Q8_0 block each (n_in a
 //                            multiple of 512: q4_seg_len is 32); per block the values q * d (one rounding each, the
 //                            decoder's), then for each column t, in increasing order, q4_fma into the chain of
@@ -23,10 +27,11 @@
 template <int NT, int TC, int R>
 void q4m_gemvmc_q8(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     static_assert(NT % 32 == 0, "q4m_gemvmc_q8: whole SIMD-groups");
-    static_assert(TC == 2 || TC == 4 || TC == 8, "q4m_gemvmc_q8: TC is 2, 4 or 8");
+    static_assert(TC >= 1 && TC <= 8, "q4m_gemvmc_q8: TC is 1 to 8");
     (void) lds;
     const int       r0   = R * (it.bx() * (NT / 16) + q4_group16(it));
     const int       l    = q4_lane16(it);
+    const int       c0   = it.by() * TC;  // the work-group's first column (a launch of several column groups)
     const uint8_t * base = q4d_expert(a.w, 0);
     bool            live[R];
     const uint8_t * blk[R];
@@ -43,7 +48,7 @@ void q4m_gemvmc_q8(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     const float4 * xs[TC];
     Q4_UNROLL
     for (int t = 0; t < TC; ++t) {
-        xs[t] = reinterpret_cast<const float4 *>(a.x + (int64_t) q4k_mm_col(a, t) * a.ldx + 32 * l);
+        xs[t] = reinterpret_cast<const float4 *>(a.x + (int64_t) q4k_mm_col(a, c0 + t) * a.ldx + 32 * l);
     }
     if (live[0]) {  // (a row past the end reads row 0 and stores nothing)
         for (int nb = a.w.n_in / 512; nb > 0; --nb) {
@@ -88,8 +93,8 @@ void q4m_gemvmc_q8(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
         Q4_UNROLL
         for (int t = 0; t < TC; ++t) {
             const float y = q4_sum16(it, acc[k][t]);
-            if (live[k] && l == t && t < a.T) {
-                q4k_mm_store<q4::T_Q8_0>(a, r0 + k, t, y);
+            if (live[k] && l == t && c0 + t < a.T) {
+                q4k_mm_store<q4::T_Q8_0>(a, r0 + k, c0 + t, y);
             }
         }
     }
@@ -99,6 +104,8 @@ void q4m_gemvmc_q8(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
 constant constexpr int q4m_gemvmc_nt = 64;
 #define Q4M_GEMVMC_Q8(TC, R) \
     Q4M_ENTRY(q4m_gemvmc_q8_##TC##_##R, q4m_gemvmc_nt, q4a_mm, q4m_gemvmc_q8<q4m_gemvmc_nt, TC, R>)
-Q4M_GEMVMC_Q8(2, 1) Q4M_GEMVMC_Q8(4, 1) Q4M_GEMVMC_Q8(8, 1)
-Q4M_GEMVMC_Q8(2, 2) Q4M_GEMVMC_Q8(4, 2) Q4M_GEMVMC_Q8(8, 2)
+Q4M_GEMVMC_Q8(1, 1) Q4M_GEMVMC_Q8(2, 1) Q4M_GEMVMC_Q8(3, 1) Q4M_GEMVMC_Q8(4, 1) Q4M_GEMVMC_Q8(5, 1) Q4M_GEMVMC_Q8(6, 1) Q4M_GEMVMC_Q8(7, 1)
+Q4M_GEMVMC_Q8(8, 1)
+Q4M_GEMVMC_Q8(2, 2) Q4M_GEMVMC_Q8(3, 2) Q4M_GEMVMC_Q8(4, 2) Q4M_GEMVMC_Q8(5, 2) Q4M_GEMVMC_Q8(6, 2) Q4M_GEMVMC_Q8(7, 2)
+Q4M_GEMVMC_Q8(8, 2)
 #undef Q4M_GEMVMC_Q8

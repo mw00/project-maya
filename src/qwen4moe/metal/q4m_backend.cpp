@@ -310,16 +310,26 @@ void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
                  q4m_gemv_small_nt, 0, a, &acc);
         return;
     }
-    // 2, 4 and 8 columns of Q8_0 rows (a verify step): q4m_gemvmc_q8 (metal/q4m_gemvmc.metal), the block by aligned
+    // the same at 2 to 8 columns for the element types: one column a row of work-groups (q4m_gemv64c_<type>, grid y
+    // = T; metal/q4m_mm.metal)
+    const bool elem = a.w.type == q4::T_F32 || a.w.type == q4::T_BF16 || a.w.type == q4::T_F16;
+    if (a.T >= 2 && a.T <= 8 && elem && a.w.n_out <= q4m_gemv_small_rows) {
+        o.launch(l, typed("q4m_gemv64c", a.w.type).c_str(),
+                 q4m_grid{ cdiv(a.w.n_out, q4m_gemv_small_nt / 16), (unsigned) a.T, 1u }, q4m_gemv_small_nt, 0, a, &acc);
+        return;
+    }
+    // 2 to 8 columns of Q8_0 rows (a verify step): q4m_gemvmc_q8 (metal/q4m_gemvmc.metal), the block by aligned
     // word loads, x by float4 loads, each value decoded once for every column and each x value loaded once for the
-    // 16-group's rows: one row up to 1024 outputs, two wider (measured on the M4 Max at the decode shapes of
-    // Qwen4-35B-A3B). Needs n_in a multiple of 512 and every column's x 16-byte aligned.
+    // 16-group's rows: up to 1024 outputs one row a 16-group and one column a work-group row (grid y = T), wider two
+    // rows and every column, TC = T (measured on the M4 Max at the decode shapes of Qwen4-35B-A3B). Needs n_in a
+    // multiple of 512 and every column's x 16-byte aligned.
     const int tc = q4_gemv_tc(a.T);
     if (tc > 1 && a.w.type == q4::T_Q8_0 && a.w.experts == nullptr && a.w.n_in % 512 == 0 &&
         ((uintptr_t) a.x & 15u) == 0u && a.ldx % 4 == 0) {
         const int         r    = a.w.n_out > q4m_gemvmc_small_rows ? 2 : 1;
-        const std::string name = "q4m_gemvmc_q8_" + std::to_string(tc) + "_" + std::to_string(r);
-        o.launch(l, name.c_str(), q4m_grid{ cdiv(a.w.n_out, (int64_t) (q4m_gemvmc_nt / 16) * r), 1u, 1u },
+        const int         cg   = r == 1 ? 1 : a.T;  // columns a work-group
+        const std::string name = "q4m_gemvmc_q8_" + std::to_string(cg) + "_" + std::to_string(r);
+        o.launch(l, name.c_str(), q4m_grid{ cdiv(a.w.n_out, (int64_t) (q4m_gemvmc_nt / 16) * r), (unsigned) ((a.T + cg - 1) / cg), 1u },
                  q4m_gemvmc_nt, 0, a, &acc);
         return;
     }
