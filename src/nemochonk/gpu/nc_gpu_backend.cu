@@ -28639,8 +28639,12 @@ class cuda_backend final : public backend {
             const bool can_tp_batch_graph = tp_batch_graph_on && (!tp_batch_graph_oom_) &&
                                             (K_ == 128 && Vh_ <= 64) && (D_ == 256 && Vd_ == 256) &&
                                             (!token_embd_on_host_);
+            bool all_argmax = true;
+            for (int j = 0; j < B; ++j) {
+                if (chunk[j].argmax_out == nullptr) { all_argmax = false; break; }
+            }
             if (can_tp_batch_graph) {
-                const TpBatchGraphKey gkey{B, do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) chunk[0].st->kv_mode};
+                const TpBatchGraphKey gkey{B, do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) chunk[0].st->kv_mode, all_argmax ? (uint8_t) 1 : (uint8_t) 0};
                 auto it = tp_batch_graphs_.find(gkey);
                 if (it == tp_batch_graphs_.end()) {
                     // Evict previous B graphs before capturing a new B so 12x256K never OOMs on B transitions.
@@ -28665,7 +28669,7 @@ class cuda_backend final : public backend {
                         ++cap_n;
                     }
                     if (gerr == cudaSuccess) {
-                        ent.n_syncs = run_step_batch_tp_impl(chunk, B, do_ablate, /*graph_mode=*/true);
+                        ent.n_syncs = run_step_batch_tp_impl(chunk, B, do_ablate, /*graph_mode=*/true, all_argmax);
                     }
                     for (int di = 0; di < cap_n; ++di) {
                         cudaSetDevice(devs_[(size_t) di].runtime);
@@ -28778,29 +28782,28 @@ class cuda_backend final : public backend {
                     cudaSetDevice(d.runtime);
                     NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
                 }
-                const uint32_t used = run_step_batch_tp_impl(chunk, B, do_ablate, /*graph_mode=*/false);
+                const uint32_t used = run_step_batch_tp_impl(chunk, B, do_ablate, /*graph_mode=*/false, all_argmax);
                 ar_seq_base_ += std::max<uint32_t>(1u, used);
             }
             const auto tp_impl_t1 = tp_timing ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
-            bool all_argmax = true;
             for (int j = 0; j < B; ++j) {
                 SeqGpu &         st = *chunk[j].st;
                 for (auto & kv : st.kv) { kv.n = chunk[j].pos0 + 1; }
                 st.len = chunk[j].pos0 + 1;
-                if (chunk[j].argmax_out == nullptr) { all_argmax = false; }
             }
-            if (all_argmax) {
-                // Fast GPU argmax over each TP rank's vocab slice: copies B*12 bytes D2H per rank instead of B*n_vocab*4 bytes.
+            bool all_argmax_out = true;
+            for (int j = 0; j < B; ++j) {
+                if (chunk[j].argmax_out == nullptr) { all_argmax_out = false; break; }
+            }
+            if (all_argmax_out) {
+                // Fast GPU argmax was fused inside run_step_batch_tp_impl (and TP-BATCH-GRAPH):
+                // just copy B*12 bytes D2H per rank instead of B*n_vocab*4 bytes.
                 std::vector<std::vector<BatchArgmaxOut>> h_am((size_t) tp_n_, std::vector<BatchArgmaxOut>((size_t) B));
                 for (int di = 0; di < tp_n_; ++di) {
                     DevCtx & d = devs_[(size_t) di];
                     cudaSetDevice(d.runtime);
-                    const TpShard & sh = d.sh;
                     auto * d_am = reinterpret_cast<BatchArgmaxOut *>(d.ws.argmax_buf);
-                    batch_logits_argmax_slice_kernel<<<B, 256, 0, d.stream>>>(
-                        d.ws.logits, (int) sh.v_n, (int) sh.v0, d_am);
-                    NCCK(cudaGetLastError());
                     NCCK(cudaMemcpyAsync(h_am[(size_t) di].data(), d_am,
                                          (size_t) B * sizeof(BatchArgmaxOut), cudaMemcpyDeviceToHost, d.stream));
                 }
@@ -31033,10 +31036,12 @@ class cuda_backend final : public backend {
         int     B;
         uint8_t do_ablate;
         uint8_t kv_mode;
+        uint8_t all_argmax;
         bool operator<(const TpBatchGraphKey & o) const {
             if (B != o.B) { return B < o.B; }
             if (do_ablate != o.do_ablate) { return do_ablate < o.do_ablate; }
-            return kv_mode < o.kv_mode;
+            if (kv_mode != o.kv_mode) { return kv_mode < o.kv_mode; }
+            return all_argmax < o.all_argmax;
         }
     };
     std::map<TpBatchGraphKey, TpGraphEntry> tp_batch_graphs_;
@@ -41481,7 +41486,7 @@ class cuda_backend final : public backend {
     // One batched TP decode step for B slots (see step_batch): mirrors run_tokens_batch_tp_impl's eager,
     // non-overlap path with T = B, except both mixers are slot-aware. Always uses the P2P RS all-reduce kernels
     // (never the host-DMA path), no CUDA graphs, no MTP, no verify window. Returns the sync slots consumed.
-    uint32_t run_step_batch_tp_impl(const BatchSlot * slots, int B, bool do_ablate, bool graph_mode = false) {
+    uint32_t run_step_batch_tp_impl(const BatchSlot * slots, int B, bool do_ablate, bool graph_mode = false, bool all_argmax = false) {
         // MAYA_NC_TP_TIMING segments (see tp_timing_* members): every stamp is guarded by tp_timing,
         // so when off this costs one predictable branch per segment and no clock reads.
         tp_timing_init_once();
@@ -41689,6 +41694,10 @@ class cuda_backend final : public backend {
             launch_wide_read(d.ws, d.hc_head_read_tp, d.output_norm_tp, d.ws.hidden, B, d.stream);
             const int nv_loc = (int) d.sh.v_n;
             launch_gemm(d.ws, d.output_tp, d.ws.hidden, (int) E_, d.ws.logits, nv_loc, B, false, d.stream);
+            if (all_argmax) {
+                batch_logits_argmax_slice_kernel<<<B, 256, 0, d.stream>>>(
+                    d.ws.logits, nv_loc, (int) d.sh.v0, reinterpret_cast<BatchArgmaxOut *>(d.ws.argmax_buf));
+            }
             NCCK(cudaGetLastError());
         }
         tp_add(&tp_lm_head_ms, tp_t_head);
