@@ -1,4 +1,5 @@
 #pragma once
+#include <mma.h>
 // engine/src/glimmer/glimmer_kernels.cuh - CUDA kernels for Muse-Glimmer 1.5 GGUF + DFlash-2
 
 #include <cuda_bf16.h>
@@ -800,6 +801,212 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_q8(
     }
 #else
     (void)q; (void)cache_k8; (void)cache_v8; (void)out; (void)d_pos;
+    (void)T; (void)n_head; (void)n_kv; (void)head_dim; (void)sw_win; (void)scale;
+#endif
+}
+
+// ---- Volta (sm_70) tensor-core GQA-16:1 flash prefill: head_dim 128, 16 query heads per KV head.
+// The sm_80 kernels above use mma.m16n8k16, which Volta does not have; this one uses the wmma 16x16x16 fp16
+// shapes (HMMA, FP32 accumulate). A warp owns one query token: its 16 heads sharing KV head blockIdx.y are the
+// 16 rows of every tile, so the causal / sliding-window mask is a per-column mask, the same for all 16 rows.
+// A block takes 8 consecutive tokens and walks the union of their key ranges in tiles of 64 keys, dequantized
+// once into shared memory for all 8 warps. Online softmax runs on the S tile in shared memory (2 lanes a row);
+// O stays in accumulator fragments and is rescaled by an accumulator fragment loaded from a 16x16 matrix whose
+// row r holds row r's factor (fragments of one type share their element layout, so the product is per element).
+namespace wmma70 {
+constexpr int kWarps = 8;            // query tokens per block
+constexpr int kKT = 64;              // keys per tile
+constexpr int kLdKV = 136;           // halves per K / V row in shared memory (128 + 8)
+constexpr int kLdS = kKT + 4;        // floats per S row
+constexpr int kLdP = kKT + 8;        // halves per P row
+constexpr int kKVBytes = kKT * kLdKV * 2;              // 17408
+constexpr int kSBytes = 16 * kLdS * 4;                 // 4352 (also holds the 16 x 136 half Q staging)
+constexpr int kPBytes = 16 * kLdP * 2;                 // 2304
+constexpr int kABytes = 16 * 16 * 4;                   // 1024
+constexpr int kWarpBytes = kSBytes + kPBytes + kABytes;
+constexpr int kSmemBytes = 2 * kKVBytes + kWarps * kWarpBytes;   // 96256 (opt-in above 48 KB)
+}  // namespace wmma70
+
+template <bool kQ8>
+__global__ void __launch_bounds__(wmma70::kWarps * 32, 1) k_gqa_flash_wmma70_prefill(
+    const float* __restrict__ q, const void* __restrict__ cache_k, const void* __restrict__ cache_v,
+    float* __restrict__ out, const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
+    int sw_win, float scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    using namespace nvcuda;
+    using namespace wmma70;
+    extern __shared__ __align__(128) unsigned char smem[];
+    __half* s_k = reinterpret_cast<__half*>(smem);
+    __half* s_v = reinterpret_cast<__half*>(smem + kKVBytes);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    unsigned char* wbase = smem + 2 * kKVBytes + warp * kWarpBytes;
+    float* s_s = reinterpret_cast<float*>(wbase);
+    __half* s_q = reinterpret_cast<__half*>(wbase);              // staging only, before the first S tile
+    __half* s_p = reinterpret_cast<__half*>(wbase + kSBytes);
+    float* s_a = reinterpret_cast<float*>(wbase + kSBytes + kPBytes);
+
+    const int pos0 = *d_pos;
+    const int row_base = static_cast<int>(blockIdx.x) * kWarps;
+    const int row = row_base + warp;
+    const bool row_ok = row < T;
+    const int kv_h = static_cast<int>(blockIdx.y);
+    const int h_base = kv_h * 16;
+    const int nv = n_kv * head_dim;
+
+    // This token's keys: [k_beg, k_end).
+    const int q_pos = pos0 + row;
+    const int k_end = q_pos + 1;
+    const int k_beg = (sw_win > 0 && k_end > sw_win) ? (k_end - sw_win) : 0;
+    // The block's keys: the union over its tokens.
+    const int last_row = min(T - 1, row_base + kWarps - 1);
+    const int blk_end = pos0 + last_row + 1;
+    const int blk_beg = (sw_win > 0 && pos0 + row_base + 1 > sw_win) ? (pos0 + row_base + 1 - sw_win) : 0;
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa[8];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[8];
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) wmma::fill_fragment(o[dt], 0.0f);
+    if (row_ok) {
+        const float* qp = q + (static_cast<size_t>(row) * n_head + h_base) * head_dim;
+        for (int i = lane; i < 16 * 32; i += 32) {          // 16 heads x 128 dims, 4 floats a step
+            const int r = i >> 5, c = (i & 31) * 4;
+            const float4 v = *reinterpret_cast<const float4*>(qp + r * head_dim + c);
+            __half2* dst = reinterpret_cast<__half2*>(s_q + r * kLdKV + c);
+            dst[0] = __floats2half2_rn(v.x, v.y);
+            dst[1] = __floats2half2_rn(v.z, v.w);
+        }
+        __syncwarp();
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) wmma::load_matrix_sync(qa[kc], s_q + kc * 16, kLdKV);
+        __syncwarp();
+    }
+    // Softmax state: lane pair (2r, 2r+1) owns row r; each lane takes 32 of the tile's 64 columns.
+    const int sr = lane >> 1, sc0 = (lane & 1) * (kKT / 2);
+    float m = -1e30f, l = 0.0f;
+
+    for (int kt0 = blk_beg; kt0 < blk_end; kt0 += kKT) {
+        const int kt_len = min(kKT, blk_end - kt0);
+        // Dequantize the tile: kt_len keys x 128 dims of K and of V, 8 elements a thread a step.
+        for (int idx = tid; idx < kt_len * 16; idx += kWarps * 32) {
+            const int lt = idx >> 4, lc = (idx & 15) * 8;
+            const int slot = swa_slot(kt0 + lt, sw_win);
+            __half hk[8], hv[8];
+            if constexpr (kQ8) {
+                const int stride = kv8_stride(n_kv, head_dim);
+                const int8_t* kc8 = static_cast<const int8_t*>(cache_k) + static_cast<size_t>(slot) * stride;
+                const int8_t* vc8 = static_cast<const int8_t*>(cache_v) + static_cast<size_t>(slot) * stride;
+                const int e0 = kv_h * head_dim + lc;
+                const float ks = __half2float(reinterpret_cast<const __half*>(kc8 + nv)[e0 >> 5]);
+                const float vs = __half2float(reinterpret_cast<const __half*>(vc8 + nv)[e0 >> 5]);
+                const int2 kq = *reinterpret_cast<const int2*>(kc8 + e0);
+                const int2 vq = *reinterpret_cast<const int2*>(vc8 + e0);
+                const int8_t* kb = reinterpret_cast<const int8_t*>(&kq);
+                const int8_t* vb = reinterpret_cast<const int8_t*>(&vq);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    hk[j] = __float2half_rn(static_cast<float>(kb[j]) * ks);
+                    hv[j] = __float2half_rn(static_cast<float>(vb[j]) * vs);
+                }
+            } else {
+                const __half* kc16 = static_cast<const __half*>(cache_k) + static_cast<size_t>(slot) * nv + kv_h * head_dim + lc;
+                const __half* vc16 = static_cast<const __half*>(cache_v) + static_cast<size_t>(slot) * nv + kv_h * head_dim + lc;
+                *reinterpret_cast<int4*>(hk) = *reinterpret_cast<const int4*>(kc16);
+                *reinterpret_cast<int4*>(hv) = *reinterpret_cast<const int4*>(vc16);
+            }
+            *reinterpret_cast<int4*>(s_k + lt * kLdKV + lc) = *reinterpret_cast<const int4*>(hk);
+            *reinterpret_cast<int4*>(s_v + lt * kLdKV + lc) = *reinterpret_cast<const int4*>(hv);
+        }
+        // Rows past kt_len: zero, so the last tile's unused keys add nothing to S or to P V.
+        for (int idx = kt_len * 16 + tid; idx < kKT * 16; idx += kWarps * 32) {
+            const int lt = idx >> 4, lc = (idx & 15) * 8;
+            *reinterpret_cast<int4*>(s_k + lt * kLdKV + lc) = make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4*>(s_v + lt * kLdKV + lc) = make_int4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        if (row_ok && kt0 < k_end && kt0 + kt_len > k_beg) {
+            // S = Q K^T: 16 heads x 64 keys.
+#pragma unroll
+            for (int nt = 0; nt < kKT / 16; ++nt) {
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> sf;
+                wmma::fill_fragment(sf, 0.0f);
+#pragma unroll
+                for (int kc = 0; kc < 8; ++kc) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
+                    wmma::load_matrix_sync(kb, s_k + nt * 16 * kLdKV + kc * 16, kLdKV);
+                    wmma::mma_sync(sf, qa[kc], kb, sf);
+                }
+                wmma::store_matrix_sync(s_s + nt * 16, sf, kLdS, wmma::mem_row_major);
+            }
+            __syncwarp();
+            // Online softmax over this tile's columns for row sr.
+            float tmax = -1e30f;
+            for (int j = 0; j < kKT / 2; ++j) {
+                const int c = sc0 + j, t = kt0 + c;
+                const bool ok = c < kt_len && t >= k_beg && t < k_end;
+                const float x = ok ? s_s[sr * kLdS + c] * scale : -1e30f;
+                s_s[sr * kLdS + c] = x;
+                tmax = fmaxf(tmax, x);
+            }
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+            const float m_new = fmaxf(m, tmax);
+            const float alpha = expf(m - m_new);
+            float sum = 0.0f;
+            for (int j = 0; j < kKT / 2; ++j) {
+                const int c = sc0 + j;
+                const float x = s_s[sr * kLdS + c];
+                const float p = (x > -1e29f) ? expf(x - m_new) : 0.0f;
+                sum += p;
+                s_p[sr * kLdP + c] = __float2half_rn(p);
+            }
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            l = l * alpha + sum;
+            m = m_new;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s_a[sr * 16 + (lane & 1) * 8 + j] = alpha;
+            __syncwarp();
+            // O = O * alpha (per row), then O += P V.
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> af;
+            wmma::load_matrix_sync(af, s_a, 16, wmma::mem_row_major);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+#pragma unroll
+                for (int e = 0; e < af.num_elements; ++e) o[dt].x[e] *= af.x[e];
+            }
+#pragma unroll
+            for (int kk = 0; kk < kKT / 16; ++kk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> pa;
+                wmma::load_matrix_sync(pa, s_p + kk * 16, kLdP);
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> vb;
+                    wmma::load_matrix_sync(vb, s_v + kk * 16 * kLdKV + dt * 16, kLdKV);
+                    wmma::mma_sync(o[dt], pa, vb, o[dt]);
+                }
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    if (row_ok) {
+        const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s_a[sr * 16 + (lane & 1) * 8 + j] = inv;
+        __syncwarp();
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> af;
+        wmma::load_matrix_sync(af, s_a, 16, wmma::mem_row_major);
+        float* op = out + (static_cast<size_t>(row) * n_head + h_base) * head_dim;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+#pragma unroll
+            for (int e = 0; e < af.num_elements; ++e) o[dt].x[e] *= af.x[e];
+            wmma::store_matrix_sync(op + dt * 16, o[dt], head_dim, wmma::mem_row_major);
+        }
+    }
+#else
+    (void)q; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
     (void)T; (void)n_head; (void)n_kv; (void)head_dim; (void)sw_win; (void)scale;
 #endif
 }

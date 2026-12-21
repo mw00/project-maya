@@ -140,6 +140,9 @@ void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
 void nc_dequant_to_fp8(NcQuantType qt, const uint8_t* src, __nv_fp8_e4m3* dst,
                        int64_t total_elems, cudaStream_t stream);
 
+bool nc_kquant_linear_f16a(cublasHandle_t handle, const __half* A, const NcLinearWeight& W, float* C, int M,
+                           __half* w_scratch, size_t scratch_elems, cudaStream_t stream);
+
 void nc_kquant_linear_f32(cublasHandle_t handle,
                           const __nv_bfloat16* A, const uint8_t* A_act_img,
                           const NcLinearWeight& W, float* C, int M,

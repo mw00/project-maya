@@ -2441,6 +2441,21 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     }
 }
 
+// Volta / Turing prefill: the K-quant weight dequantized to f16 in scratch, then one fp16 tensor-core GEMM with
+// f16 activations that the caller converted once per input (nc_kquant_linear_f32 converts bf16->f16 per matrix).
+bool nc_kquant_linear_f16a(cublasHandle_t handle, const __half* A, const NcLinearWeight& W, float* C, int M,
+                           __half* w_scratch, size_t scratch_elems, cudaStream_t stream) {
+    const int N = W.N, K = W.K;
+    if (W.qtype == NcQuantType::F16 || W.qtype == NcQuantType::F32) return false;
+    if (w_scratch == nullptr || scratch_elems < (size_t)N * (size_t)K) return false;
+    nc_dequant_to_f16(W.qtype, W.raw, w_scratch, (int64_t)N * K, stream);
+    float alpha = 1.0f, beta = 0.0f;
+    cublasSetStream(handle, stream);
+    return cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                        w_scratch, CUDA_R_16F, K, A, CUDA_R_16F, K, &beta,
+                        C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+}
+
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
     const __nv_bfloat16* latent_in, int n_tokens,

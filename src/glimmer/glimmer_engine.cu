@@ -1,3 +1,4 @@
+#include <cstdlib>
 // engine/src/glimmer/glimmer_engine.cu - Muse-Glimmer 1.5 GGUF + DFlash-2 CUDA engine
 
 #include "glimmer_engine.hpp"
@@ -122,6 +123,7 @@ struct DeviceWorkspace {
 
     void* q8_1 = nullptr;       // [max_t, max(I, 5*H) / 32 * 36]
     __half* x_f16 = nullptr;    // [max_t, I]
+    bool nc_f16_valid = false;  // x_f16 holds the current input as f16 (Volta prefill)
     void* pf_scratch = nullptr; // dense_i8_tc_prefill scratch
     uint8_t* nc_act_img = nullptr;
     __nv_bfloat16* nc_deq_scratch = nullptr;
@@ -272,6 +274,21 @@ static bool glimmer_sm80() {
     return v;
 }
 
+// Volta and Turing (sm_70..sm_7x) take the wmma flash prefill for q8_0 and fp16 K/V; GLIMMER_WMMA70=0 turns it off.
+static bool glimmer_wmma70() {
+    static const bool v = [] {
+        const char* env = std::getenv("GLIMMER_WMMA70");
+        if (env && env[0] == '0') return false;
+        int dev = 0; cudaGetDevice(&dev);
+        const int sm = strata::nemochonk::nc_device_sm_version(dev);
+        if (sm < 70 || sm >= 80) return false;
+        cudaFuncSetAttribute(kernels::k_gqa_flash_wmma70_prefill<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kernels::wmma70::kSmemBytes);
+        cudaFuncSetAttribute(kernels::k_gqa_flash_wmma70_prefill<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kernels::wmma70::kSmemBytes);
+        return true;
+    }();
+    return v;
+}
+
 struct GlimmerEngine::Impl {
     GlimmerModelData model;
     int max_ctx = 4096;
@@ -282,7 +299,7 @@ struct GlimmerEngine::Impl {
     std::string mmproj_path;
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
-    static constexpr int kMaxChunk = 1024;
+    static constexpr int kMaxChunk = 2048;
     static_assert(kMaxChunk <= kernels::kSwaRingSlack, "a prompt chunk must fit in the sliding-window ring slack");
     static constexpr int kMaxDraft = 16;
 
@@ -476,11 +493,14 @@ struct GlimmerEngine::Impl {
             w.pf_q8_valid = false;
             w.nc_bf16_valid = false;
             w.nc_fp8_valid = false;
+            w.nc_f16_valid = false;
         }
         const int K = mat.n_in;
         const int N = mat.n_out;
         if (mat.ggml_type == 0 || mat.ggml_type == 1 || mat.ggml_type == 30) {
             // F32 / F16 / BF16 via cuBLAS
+            w.nc_f16_valid = false;   // the conversions below reuse x_f16
+            w.nc_bf16_valid = false;
             const float alpha = 1.0f, beta = 0.0f;
             const void* a_ptr = mat.d_ptr;
             const void* b_ptr = x_f32;
@@ -605,6 +625,19 @@ struct GlimmerEngine::Impl {
                     nc_w.raw   = static_cast<uint8_t*>(mat.d_ptr);
                     nc_w.N     = N;
                     nc_w.K     = K;
+                    if (!glimmer_sm80()) {
+                        // Volta / Turing: f16 activations converted once for every matrix that shares this input.
+                        if (!w.nc_f16_valid) {
+                            kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
+                            w.nc_f16_valid = true;
+                        }
+                        if (strata::nemochonk::nc_kquant_linear_f16a(
+                                w.cublas, w.x_f16, nc_w, y_f32, T, reinterpret_cast<__half*>(w.nc_deq_scratch),
+                                w.nc_deq_elems, w.stream)) {
+                            return;
+                        }
+                        w.nc_f16_valid = false;   // x_f16 is shared: the bf16 path below overwrites it
+                    }
                     if (!w.nc_bf16_valid) {
                         kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
                         w.nc_bf16_valid = true;
@@ -675,6 +708,7 @@ struct GlimmerEngine::Impl {
             nc_w.N     = N;
             nc_w.K     = K;
             if (!w.nc_img_valid) {
+                w.nc_f16_valid = false;   // x_f16 now holds the bf16 image
                 kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
                 const size_t col_bytes = strata::nemochonk::nc_act_img_col_bytes(K);
                 for (int t0 = 0; t0 < T; t0 += 6) {
@@ -766,7 +800,12 @@ struct GlimmerEngine::Impl {
                     w.cache_k8[l], w.cache_v8[l], w.d_pos,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
 
-                if (glimmer_sm80() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                if (glimmer_wmma70() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_wmma70_prefill<true><<<dim3((T + kernels::wmma70::kWarps - 1) / kernels::wmma70::kWarps, cfg.n_kv),
+                                                              kernels::wmma70::kWarps * 32, kernels::wmma70::kSmemBytes, w.stream>>>(
+                        w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else if (glimmer_sm80() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_tc_prefill_q8<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
@@ -807,7 +846,12 @@ struct GlimmerEngine::Impl {
                     w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
                     cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
 
-                if (glimmer_sm80() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                if (glimmer_wmma70() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
+                    kernels::k_gqa_flash_wmma70_prefill<false><<<dim3((T + kernels::wmma70::kWarps - 1) / kernels::wmma70::kWarps, cfg.n_kv),
+                                                               kernels::wmma70::kWarps * 32, kernels::wmma70::kSmemBytes, w.stream>>>(
+                        w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else if (glimmer_sm80() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
