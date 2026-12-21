@@ -20672,7 +20672,11 @@ class cuda_backend final : public backend {
         const uint64_t kv_full_k_b     = kv_buf_bytes_for(n_ctx_, D_);
         const uint64_t kv_full_v_b     = kv_buf_bytes_for(n_ctx_, Vd_);
         const uint64_t kv_full_i_b     = idx_buf_bytes_for(n_ctx_);
-        const uint64_t kv_full_layer_b = (kv_full_k_b + kv_full_v_b + kv_full_i_b) * (uint64_t) n_seq_max_;
+        const uint64_t seal_aux_layer_b = (kv_mode_ == 3)
+                                              ? (uint64_t) seal4_aux_bytes(1, (int) D_) * (uint64_t) n_seq_max_
+                                              : 0ull;
+        const uint64_t kv_full_layer_b = (kv_full_k_b + kv_full_v_b + kv_full_i_b) * (uint64_t) n_seq_max_ +
+                                         seal_aux_layer_b;
         uint64_t       kv_state_bytes  = kv_full_layer_b;
         uint32_t       n_sparse_trunk  = 0;
         std::vector<uint64_t> layer_cost(n_layer_), layer_mand_cost(n_layer_);
@@ -21181,7 +21185,7 @@ class cuda_backend final : public backend {
                 kv_idx_host_  = kpr.idx_host;
                 const uint64_t new_kv_vram_layer =
                     (kv_buf_bytes_for(kv_res_, D_) + kv_buf_bytes_for(kv_res_, Vd_) +
-                     (kv_idx_host_ ? 0ull : kv_full_i_b)) * (uint64_t) n_seq_max_;
+                     (kv_idx_host_ ? 0ull : kv_full_i_b)) * (uint64_t) n_seq_max_ + seal_aux_layer_b;
                 const uint64_t old_kv_vram_layer = kv_state_bytes;
                 const uint64_t saved_per_layer = old_kv_vram_layer > new_kv_vram_layer
                                                      ? (old_kv_vram_layer - new_kv_vram_layer) : 0ull;
@@ -21630,7 +21634,7 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
-            if (tp_fits && kv_mode_ != 3) {
+            if (tp_fits) {
                 tp_ = true;
                 tp_n_ = N_dev;
                 tp_w_ = tp_w;
@@ -27207,7 +27211,8 @@ class cuda_backend final : public backend {
         // Validate every entry up front; any problem (unknown seq, bad token, full context, duplicate seq in the
         // batch, an active verify window) falls back to the serial loop, which throws exactly as append() would.
         {
-            size_t vi = 0;
+            int    kv_mode0 = -1;
+            size_t vi       = 0;
             for (const step_input & s : in) {
                 if (s.seq < 0 || s.logits_out == nullptr) { continue; }
                 BatchSlot & bs = slots[vi++];
@@ -27224,6 +27229,21 @@ class cuda_backend final : public backend {
                 }
                 for (size_t k = 0; k + 1 < vi; ++k) {
                     if (slots[k].st == &st) { backend::step_batch(in); return; }
+                }
+                if (kv_mode0 < 0) {
+                    kv_mode0 = st.kv_mode;
+                } else if (st.kv_mode != kv_mode0) {
+                    backend::step_batch(in);
+                    return;
+                }
+                if (st.kv_mode == 3) {
+                    if (D_ != 256 || Vd_ != 256) { backend::step_batch(in); return; }
+                    for (const auto & kv : st.kv) {
+                        if (kv.seal4_aux == nullptr || kv.seal4.sealed_until == nullptr) {
+                            backend::step_batch(in);
+                            return;
+                        }
+                    }
                 }
                 bs.st   = &st;
                 bs.pos0 = st.len;
@@ -37589,12 +37609,22 @@ class cuda_backend final : public backend {
         uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
         uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+        if (mode == 3) {
+            if (use_d_pos0 || T <= 16) {
+                seal4_append_dev(kv.seal4, w.k, w.v, T, pos0, d_p, 1, (int) D_, st);
+            } else {
+                seal4_append_host(kv.seal4, w.k, w.v, T, pos0, 1, (int) D_, st);
+            }
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+        } else {
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+        }
         NCCK(cudaGetLastError());
 
         run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode);
@@ -38123,10 +38153,31 @@ class cuda_backend final : public backend {
         NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
         const int idx_mode = idx_kv_mode();
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
-        kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) B, 1u), 32, 0, st>>>(
-            tab_d, 0, w.k, (int) D_, idx_mode, kv_res);
-        kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) B, 1u), 32, 0, st>>>(
-            tab_d, 1, w.v, (int) Vd_, idx_mode, kv_res);
+        const bool seal4_slots = (slots[0].st->kv_mode == 3);
+        Seal4SlotTab stab{};
+        if (seal4_slots) {
+            stab.n_slots = B;
+            for (int j = 0; j < B; ++j) {
+                const auto & kv = slots[j].st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                stab.k_seal[j]       = kv.k;
+                stab.v_seal[j]       = kv.v;
+                stab.host_k_seal[j]  = kv.seal4.host_k_seal;
+                stab.host_v_seal[j]  = kv.seal4.host_v_seal;
+                stab.k_sink[j]       = kv.seal4.k_sink;
+                stab.v_sink[j]       = kv.seal4.v_sink;
+                stab.k_ring[j]       = kv.seal4.k_ring;
+                stab.v_ring[j]       = kv.seal4.v_ring;
+                stab.sealed_until[j] = kv.seal4.sealed_until;
+                stab.ring_blocks[j]  = kv.seal4.ring_blocks;
+                stab.pos[j]          = slots[j].pos0;
+            }
+            seal4_append_slots(stab, w.k, w.v, 1, (int) D_, st);
+        } else {
+            kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) B, 1u), 32, 0, st>>>(
+                tab_d, 0, w.k, (int) D_, idx_mode, kv_res);
+            kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) B, 1u), 32, 0, st>>>(
+                tab_d, 1, w.v, (int) Vd_, idx_mode, kv_res);
+        }
         kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) B, 1u), 32, 0, st>>>(
             tab_d, 2, w.idx_k_norm, (int) Id_, idx_mode, kv_res);
         NCCK(cudaGetLastError());
@@ -38140,12 +38191,23 @@ class cuda_backend final : public backend {
             indexer_topk_slots_kernel<<<B, 256, 0, st>>>(
                 w.scores_idx, w.idx_score_stride, tab_d, (int) topk_, w.sel);
             NCCK(cudaGetLastError());
-            const int h_tiles = (H_loc + 3) / 4;
-            mqa_splitk_256_slots_kernel<false><<<dim3((unsigned) kMqaSplits, (unsigned) B, (unsigned) h_tiles), 128, 0, st>>>(
-                w.qkv, tab_d, w.sel, w.mqa_part_o, w.mqa_part_ml, H_loc, (int) topk_, attn_scale_, kv_res);
-            NCCK(cudaGetLastError());
-            mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) B, 1u), 256, 0, st>>>(
-                w.mqa_part_o, w.mqa_part_ml, w.attn_out, H_loc);
+            if (seal4_slots) {
+                int n_splits = (B >= 16) ? 1 : 8;
+                while (n_splits > 1 &&
+                       (size_t) B * (size_t) n_splits * 258u > (size_t) w.mqa_batch_cap * 16u * 256u) {
+                    n_splits >>= 1;
+                }
+                float * scr = (n_splits > 1) ? w.mqa_part_o : nullptr;
+                seal4_attn_256_slots(stab, w.qkv, w.sel, H_loc, 1, (int) topk_, attn_scale_, n_splits, scr,
+                                     w.attn_out, st);
+            } else {
+                const int h_tiles = (H_loc + 3) / 4;
+                mqa_splitk_256_slots_kernel<false><<<dim3((unsigned) kMqaSplits, (unsigned) B, (unsigned) h_tiles), 128, 0, st>>>(
+                    w.qkv, tab_d, w.sel, w.mqa_part_o, w.mqa_part_ml, H_loc, (int) topk_, attn_scale_, kv_res);
+                NCCK(cudaGetLastError());
+                mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) B, 1u), 256, 0, st>>>(
+                    w.mqa_part_o, w.mqa_part_ml, w.attn_out, H_loc);
+            }
             NCCK(cudaGetLastError());
         } else {
             for (int j = 0; j < B; ++j) {

@@ -464,11 +464,10 @@ __global__ void __launch_bounds__(128)
 k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, const int32_t * __restrict__ sel_ids,
                     int nh, int nkv, int topk, float attn_scale,
                     int64_t pos0_imm, const int64_t * __restrict__ d_pos0, int pos_offset,
-                    bool do_sel, int n_splits, size_t scratch_row,
+                    bool do_sel, bool multi_slot, int n_splits, size_t scratch_row,
                     float * __restrict__ scratch, float * __restrict__ out) {
     constexpr int HD = 256;
     const int t = static_cast<int>(blockIdx.y);
-    const bool multi_slot = (tab.n_slots > 1);
     const int s = multi_slot ? t : 0;
 
     const uint8_t *  k_seal       = tab.k_seal[s];
@@ -785,7 +784,7 @@ template <int G>
 void launch_attn_256(const Seal4SlotTab & tab, const float * q_all, const int32_t * sel_ids,
                      int T, int nh, int nkv, int topk, float attn_scale,
                      int64_t pos0_imm, const int64_t * d_pos0, int pos_offset,
-                     bool do_sel, int n_splits, float * scratch, float * out, cudaStream_t cs) {
+                     bool do_sel, bool multi_slot, int n_splits, float * scratch, float * out, cudaStream_t cs) {
     const int group = nh / nkv;
     const int subg  = group / G;
     const size_t scratch_row = static_cast<size_t>(nh) * static_cast<size_t>(n_splits) * 258u;
@@ -793,12 +792,12 @@ void launch_attn_256(const Seal4SlotTab & tab, const float * q_all, const int32_
         const dim3 grid(static_cast<unsigned>(nkv * subg), static_cast<unsigned>(T), 1u);
         k_nc_seal4_attn_256<false, G><<<grid, 128, 0, cs>>>(
             tab, q_all, sel_ids, nh, nkv, topk, attn_scale, pos0_imm, d_pos0, pos_offset,
-            do_sel, 1, scratch_row, scratch, out);
+            do_sel, multi_slot, 1, scratch_row, scratch, out);
     } else {
         const dim3 grid(static_cast<unsigned>(nkv * subg * n_splits), static_cast<unsigned>(T), 1u);
         k_nc_seal4_attn_256<true, G><<<grid, 128, 0, cs>>>(
             tab, q_all, sel_ids, nh, nkv, topk, attn_scale, pos0_imm, d_pos0, pos_offset,
-            do_sel, n_splits, scratch_row, scratch, out);
+            do_sel, multi_slot, n_splits, scratch_row, scratch, out);
         k_nc_seal4_merge_256<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(T), 1u), 256, 0, cs>>>(
             scratch, nh, n_splits, scratch_row, out);
     }
@@ -915,13 +914,13 @@ void seal4_attn_256(const Seal4State & st, const float * q_all, const int32_t * 
     const int ns = (scratch != nullptr && n_splits > 1) ? n_splits : 1;
     if (group >= 8 && (group % 8) == 0) {
         launch_attn_256<8>(tab, q_all, sel_ids, T, nh, nkv, topk, attn_scale, pos0_imm, d_pos0, pos_offset,
-                           do_sel, ns, scratch, out, cs);
+                           do_sel, false, ns, scratch, out, cs);
     } else if (group >= 4 && (group % 4) == 0) {
         launch_attn_256<4>(tab, q_all, sel_ids, T, nh, nkv, topk, attn_scale, pos0_imm, d_pos0, pos_offset,
-                           do_sel, ns, scratch, out, cs);
+                           do_sel, false, ns, scratch, out, cs);
     } else {
         launch_attn_256<1>(tab, q_all, sel_ids, T, nh, nkv, topk, attn_scale, pos0_imm, d_pos0, pos_offset,
-                           do_sel, ns, scratch, out, cs);
+                           do_sel, false, ns, scratch, out, cs);
     }
 }
 
@@ -934,13 +933,13 @@ void seal4_attn_256_slots(const Seal4SlotTab & tab, const float * q_all, const i
     const int ns = (scratch != nullptr && n_splits > 1) ? n_splits : 1;
     if (group >= 8 && (group % 8) == 0) {
         launch_attn_256<8>(tab, q_all, sel_ids, tab.n_slots, nh, nkv, topk, attn_scale, 0, nullptr, 0,
-                           false, ns, scratch, out, cs);
+                           false, true, ns, scratch, out, cs);
     } else if (group >= 4 && (group % 4) == 0) {
         launch_attn_256<4>(tab, q_all, sel_ids, tab.n_slots, nh, nkv, topk, attn_scale, 0, nullptr, 0,
-                           false, ns, scratch, out, cs);
+                           false, true, ns, scratch, out, cs);
     } else {
         launch_attn_256<1>(tab, q_all, sel_ids, tab.n_slots, nh, nkv, topk, attn_scale, 0, nullptr, 0,
-                           false, ns, scratch, out, cs);
+                           false, true, ns, scratch, out, cs);
     }
 }
 
