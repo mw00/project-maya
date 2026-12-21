@@ -648,6 +648,52 @@ int main() {
                 std::printf("  dense %-5s [%d,%d] T=16: marlin-dense-wmma %.3f ms (%.1f GB/s)\n",
                             nc::type_name(dc.type), dc.n_out, dc.n_in,
                             wma_ms, (double) rep_stride / 1e6 / wma_ms);
+
+                // MARLIN-DENSE-WMMA at T=12 (PP C=12): rows 0..11 must match the first 12 rows of
+                // the trusted T=16 legacy reference above (same first-12-row activations), the
+                // output buffer is pre-filled with a sentinel over 16 rows so any store to a
+                // padding row (t >= 12) is caught exactly, and xq/xd hold only 12 rows so an
+                // out-of-bounds activation load for t >= 12 would read past the allocation.
+                {
+                    const int T12 = 12;
+                    const size_t out12_elems = (size_t) T12 * (size_t) dc.n_out;
+                    std::vector<int8_t> hxq12;
+                    std::vector<float> hxd12;
+                    quantize_q8_32_host(hx.data(), dc.n_in, T12, hxq12, hxd12);
+                    DevBuf d_xq12(hxq12.size());
+                    DevBuf d_xd12(hxd12.size() * sizeof(float));
+                    nc::iq_gpu_h2d(d_xq12.ptr, hxq12.data(), hxq12.size());
+                    nc::iq_gpu_h2d(d_xd12.ptr, hxd12.data(), hxd12.size() * sizeof(float));
+                    DevBuf d_y_wmma12(out_elems * sizeof(float));
+                    std::vector<float> h_wmma12(out_elems, 12345.0f);
+                    nc::iq_gpu_h2d(d_y_wmma12.ptr, h_wmma12.data(), out_elems * sizeof(float));
+                    bool wmma12_ok = false;
+                    auto call_dense_wmma12 = [&]() {
+                        wmma12_ok = nc::iq_gpu_launch_dense_marlin_wmma(
+                            dc.type, (const uint8_t *) d_rep.ptr, d_xq12.ptr, (const float *) d_xd12.ptr,
+                            (float *) d_y_wmma12.ptr, dc.n_out, dc.n_out, dc.n_in, T12, false, nullptr);
+                    };
+                    call_dense_wmma12();
+                    nc::iq_gpu_sync();
+                    nc::iq_gpu_d2h(h_wmma12.data(), d_y_wmma12.ptr, out_elems * sizeof(float));
+                    size_t sentinel_bad = 0;
+                    for (size_t i = out12_elems; i < out_elems; ++i) {
+                        sentinel_bad += (h_wmma12[i] != 12345.0f) ? 1u : 0u;
+                    }
+                    const std::vector<float> h_got12(h_wmma12.data(), h_wmma12.data() + out12_elems);
+                    const std::vector<float> h_leg12(h_leg.data(), h_leg.data() + out12_elems);
+                    const Stats wst12 = compare(h_got12, h_leg12);
+                    const bool wpar12_ok = wmma12_ok && (sentinel_bad == 0) && (wst12.rms_rel <= 3e-3f) &&
+                                           (wst12.max_abs <= 5e-2f * wst12.rms_ref + 1e-3f);
+                    std::printf("  dense %-5s [%d,%d] T=12 marlin-dense-wmma: parity rms_rel=%.3e max_abs=%.3e rms_ref=%.3f sentinel_bad=%zu %s\n",
+                                nc::type_name(dc.type), dc.n_out, dc.n_in, wst12.rms_rel, wst12.max_abs, wst12.rms_ref,
+                                sentinel_bad, wpar12_ok ? "PASS" : "FAIL");
+                    ok &= wpar12_ok;
+                    const double wma12_ms = bench_median_ms(call_dense_wmma12);
+                    std::printf("  dense %-5s [%d,%d] T=12: marlin-dense-wmma %.3f ms (%.1f GB/s)\n",
+                                nc::type_name(dc.type), dc.n_out, dc.n_in,
+                                wma12_ms, (double) rep_stride / 1e6 / wma12_ms);
+                }
             } else {
                 std::printf("  dense %-5s [%d,%d] T=16 marlin-dense-wmma: SKIP (no CUDA WMMA)\n",
                             nc::type_name(dc.type), dc.n_out, dc.n_in);

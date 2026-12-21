@@ -136,7 +136,7 @@ static bool nc_iq_dense_marlin_enabled() {
 }
 
 // MAYA_NC_DENSE_MARLIN_WMMA: when MAYA_NC_DENSE_MARLIN is on, the fused FP16 WMMA dense
-// kernel (T=16) is the default dispatch; an explicit value overrides ("0"/"off"/... = dp4a,
+// kernel (5 <= T <= 16) is the default dispatch; an explicit value overrides ("0"/"off"/... = dp4a,
 // any other non-empty value = WMMA, unset/empty = inherit MAYA_NC_DENSE_MARLIN).
 static bool nc_iq_dense_marlin_wmma_enabled() {
     static const int on = [] {
@@ -1970,13 +1970,16 @@ __global__ void dense_iq_marlin_reduce_kernel(const float * __restrict__ partial
     y[(size_t) t * (size_t) y_stride + (size_t) row] = v;
 }
 
-// ---- MARLIN-DENSE-WMMA (T=16) ------------------------------------------------------------------
+// ---- MARLIN-DENSE-WMMA (5 <= T <= 16) ----------------------------------------------------------
 // Fused FP16 Tensor-Core counterpart of the dp4a dense kernel above, over the SAME repacked
 // MARLIN bytes. At T=16 the dp4a path does 16 integer dots per weight word (T=16 reuses each
 // unpacked weight 16x): V100 __dp4a peaks at ~28 TOPS while FP16 Tensor Cores peak at 125 TFLOPS,
-// and m=16 is exactly one wmma::mma_sync<16,16,16> tile — zero padding waste. (That is why the
-// dp4a dense kernel stalls at ~73 GB/s on [3072,9216] while the MoE MARLIN dp4a kernel, at m<=2,
-// reaches ~508 GB/s: at m=16 it is dp4a-COMPUTE bound, not bandwidth bound.)
+// and m=16 is exactly one wmma::mma_sync<16,16,16> tile — zero padding waste at T=16. For
+// 5 <= T < 16 (e.g. PP C=12) the same tile runs with rows t >= T zero-filled in SMEM and only
+// rows t < T stored: identical weight streaming/dequant and tile count (padding waste is MMA
+// rows only, and MMA is a few percent of this kernel's wall time — see the C=12 report).
+// (That is why the dp4a dense kernel stalls at ~73 GB/s on [3072,9216] while the MoE MARLIN
+// dp4a kernel, at m<=2, reaches ~508 GB/s: at m=16 it is dp4a-COMPUTE bound, not bandwidth bound.)
 // Each block owns one 128-row tile and a split-K super-block range [b0, b1) (same partitioning,
 // partials scratch and reducer as the dp4a kernel). Per super-block: the raw MARLIN tile is
 // streamed into SMEM exactly ONCE with coalesced __ldcs uint4 loads (next tile issued into
@@ -1988,7 +1991,8 @@ __global__ void dense_iq_marlin_reduce_kernel(const float * __restrict__ partial
 // db*q - minv in FP32, rounded to FP16) and the Q8_0 activations are converted fused into SMEM
 // FP16 (q8 * xd per 32-block) — no global FP16 weight or activation writeback, no cuBLAS launch.
 // Warp w computes output rows [w*16, w*16+16) x all 16 tokens: A = X[t][k] (row-major),
-// B = W^T[k][n] read col-major from the [n][k] SMEM tile. T must be exactly 16 at launch.
+// B = W^T[k][n] read col-major from the [n][k] SMEM tile. Launch requires 5 <= T <= 16;
+// rows T <= t < 16 are zero-filled in SMEM and never stored (output or partials).
 template <uint32_t TYPE>
 struct DenseMarlinWmmaSmem {
     static constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
@@ -2104,17 +2108,25 @@ __global__ __launch_bounds__(256) void dense_iq_marlin_wmma_t16_kernel(
             if (tid < 128) {  // fused Q8_0 -> FP16 activation slice: [16][64], xd folded in
                 const int t = tid >> 3;
                 const int kc8 = (tid & 7) * 8;
-                const int kbase = b * 256 + slab * 64 + kc8;
-                const uint2 xv = iq_ldg_u32x2(reinterpret_cast<const uint64_t *>(
-                    xq32 + (size_t) t * xq_st + (size_t) (kbase >> 2)));
-                const float sc0 = __ldg(xd + (size_t) t * xd_st + (size_t) (b * 8 + slab * 2));
-                const float sc1 = __ldg(xd + (size_t) t * xd_st + (size_t) (b * 8 + slab * 2 + 1));
                 alignas(16) __half hv[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const uint32_t word = (j < 4) ? xv.x : xv.y;
-                    const int q = (int) (int8_t) ((word >> (8 * (j & 3))) & 0xffu);
-                    hv[j] = __float2half_rn((float) q * ((kc8 + j < 32) ? sc0 : sc1));
+                if (t < T) {
+                    const int kbase = b * 256 + slab * 64 + kc8;
+                    const uint2 xv = iq_ldg_u32x2(reinterpret_cast<const uint64_t *>(
+                        xq32 + (size_t) t * xq_st + (size_t) (kbase >> 2)));
+                    const float sc0 = __ldg(xd + (size_t) t * xd_st + (size_t) (b * 8 + slab * 2));
+                    const float sc1 = __ldg(xd + (size_t) t * xd_st + (size_t) (b * 8 + slab * 2 + 1));
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t word = (j < 4) ? xv.x : xv.y;
+                        const int q = (int) (int8_t) ((word >> (8 * (j & 3))) & 0xffu);
+                        hv[j] = __float2half_rn((float) q * ((kc8 + j < 32) ? sc0 : sc1));
+                    }
+                } else {
+                    // Padding rows (T <= t < 16): the MMA tile is always 16 rows, so zero-fill
+                    // SMEM instead of loading X rows that do not exist (xq/xd hold only T rows).
+                    // The epilogue stores only rows t < T, so these rows are pure padding waste.
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) { hv[j] = __float2half_rn(0.0f); }
                 }
                 *reinterpret_cast<uint4 *>(&smu.t.sXf[t][kc8]) = *reinterpret_cast<const uint4 *>(hv);
             }
@@ -2327,7 +2339,7 @@ static bool launch_dense_marlin_impl(const uint8_t * Wrep, const int8_t * xq, co
     return launch_dense_marlin_nt<TYPE, 16>(Wrep, xq, xd, y, partials, y_stride, n_out, n_in, T, relu2, kchunks, st);
 }
 
-// MARLIN-DENSE-WMMA launcher (T=16 only): same split-K policy as the dp4a impl (target ~2
+// MARLIN-DENSE-WMMA launcher (5 <= T <= 16): same split-K policy as the dp4a impl (target ~2
 // CTAs/SM so rtiles*kchunks fills the GPU: [3072,9216] -> 24 rtiles -> eff 6 chunks = 144
 // blocks; [4096,3072] -> 32 rtiles -> eff 4 chunks = 128 blocks on an 80-SM V100), same
 // grow-only partials scratch and reducer. Under stream capture (or if the scratch allocation
@@ -5175,17 +5187,18 @@ bool iq_gpu_launch_dense_marlin_dp4a(uint32_t type, const uint8_t * Wrep, const 
 #endif
 }
 
-// Fused MARLIN-layout dense FP16 WMMA GEMM (T=16 only, CUDA sm_70+): same repacked buffers and
+// Fused MARLIN-layout dense FP16 WMMA GEMM (5 <= T <= 16, CUDA sm_70+): same repacked buffers and
 // Q8_0 activation inputs as iq_gpu_launch_dense_marlin_dp4a, but dequantizes weights and
 // activations to FP16 in SMEM and feeds wmma::mma_sync<16,16,16,__half> directly (no global
-// FP16 writeback, no cuBLAS). Returns false with zero side effects on unsupported type/shape/T
-// or a pre-Volta device — callers fall back to the dp4a kernel.
+// FP16 writeback, no cuBLAS). Rows T <= t < 16 are zero-filled padding (never stored), so
+// T=12 runs the identical tile/streaming work as T=16. Returns false with zero side effects
+// on unsupported type/shape/T or a pre-Volta device — callers fall back to the dp4a kernel.
 bool iq_gpu_launch_dense_marlin_wmma(uint32_t type, const uint8_t * Wrep, const void * xq, const float * xd,
                                      float * y, int y_stride, int n_out, int n_in, int T,
                                      bool relu2, void * stream) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     if (!Wrep || !xq || !xd || !y) { return false; }
-    if (T != 16 || n_out <= 0 || n_in <= 0 || y_stride < n_out) { return false; }
+    if (T < 5 || T > 16 || n_out <= 0 || n_in <= 0 || y_stride < n_out) { return false; }
     if (!iq_gpu_dense_marlin_supported(type, n_in, n_out)) { return false; }
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
