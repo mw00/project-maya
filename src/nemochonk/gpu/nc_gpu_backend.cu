@@ -20357,10 +20357,30 @@ static int nc_iq_wmma_min_m() {
 }
 
 // avg_m >= min_m  <=>  n_pairs >= min_m * n_exp  (pure integer test, no floating point).
-static bool nc_iq_wmma_min_m_ok(int n_pairs_h, int n_exp_h) {
+// SAFETY CLAMP (pp3-b16 audit §MIN_M-NaN): never veto WMMA when T > 32. The dp4a grouped fallback
+// requantizes exp_up into w.xq/w.xd, which are sized for T <= 32 rows only (q8_cap = min(ws_T, 32));
+// the sizing invariant is "WMMA always engages at T >= 32", true only when MIN_M leaves T > 32 alone.
+// Vetoing at T = 256 therefore overflowed w.xq/w.xd ~8x and corrupted adjacent workspace (NaN logits).
+// T == 32 still honors MIN_M (dp4a at T = 32 fits the sized buffers).
+static bool nc_iq_wmma_min_m_ok(int n_pairs_h, int n_exp_h, int T_h) {
     const int mm = nc_iq_wmma_min_m();
-    if (mm <= 0 || n_exp_h <= 0) { return true; }
+    if (mm <= 0 || n_exp_h <= 0 || T_h > 32) { return true; }
     return (int64_t) n_pairs_h >= (int64_t) mm * (int64_t) n_exp_h;
+}
+
+// MAYA_NC_MOE_STAGE_MIN_T (cached, default 16): minimum T at which RAM experts are GPU-staged in run_moe
+// (was hardcoded T >= 128). At decode T=16 only ~7 unique RAM experts/layer (~21 MB H2D over PCIe,
+// ~1.5 ms) face a synchronous multi-ms CPU batch, so staging engages from T=16 by default; set to 128
+// to restore the legacy prefill-only gate (or any larger value to disable low-T staging entirely).
+static int nc_moe_stage_min_t() {
+    static const int v = [] {
+        const char * e = std::getenv("MAYA_NC_MOE_STAGE_MIN_T");
+        if (!e || !*e) { return 16; }
+        char * end = nullptr;
+        const long x = std::strtol(e, &end, 10);
+        return (end == e + std::strlen(e) && x >= 0 && x <= 1000000) ? (int) x : 16;
+    }();
+    return v;
 }
 
 // PR-8: MAYA_NC_F32_CUBLAS - 0 = legacy gemm_f32_tile_kernel<8>, 1 = cublasSgemm exact FP32 (default),
@@ -31118,7 +31138,7 @@ class cuda_backend final : public backend {
         }
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-        // CUDA with WMMA (sm_70+): IQ/K dense prefill (T > 8) through FP16 cuBLAS Tensor Core GEMM, mirroring
+        // CUDA with WMMA (sm_70+): IQ/K dense prefill through FP16 cuBLAS Tensor Core GEMM, mirroring
         // the SYCL path above. Without this every IQ/K dense matrix fell through to the T=8 dp4a tile loop
         // below (202,752 launches for 1,024 tokens on NemoChonk-Nano-95B, nsys). Opt out with
         // MAYA_NC_IQ_DENSE_TC=0 (legacy dp4a loop). prep_x_f16_kernel scales each row by amax/64, so the FP16
@@ -31126,9 +31146,20 @@ class cuda_backend final : public backend {
         // x_stride / y_stride both handled). Graphs capture only T <= kVerifyWindow (8), but guard with
         // cudaStreamIsCapturing anyway: on a captured stream, fall through to the capture-safe dp4a kernels.
         // T <= 65535 keeps scale_y_cols_kernel's gridDim.y (per-token) in range.
+        // MAYA_NC_IQ_DENSE_TC_MIN_T (cached, default 64): minimum T for this dequantize-to-FP16 TC detour.
+        // At decode T=16 the full-matrix dequant write + FP16 re-read (~2-3x weight bytes, ~28 ms/round on
+        // PP=3 B=16) buys nothing over dp4a (weight-bound either way); below the threshold the dp4a tile
+        // kernels below run instead. Explicit values (e.g. 9 = legacy T>8, 16, 32, 128) are honored.
         {
             static const int iq_dense_tc_env = env_flag("MAYA_NC_IQ_DENSE_TC");
-            if (iq_dense_tc_env != 0 && T > 8 && ws.has_wmma && ws.blas != nullptr && ws.w16 != nullptr &&
+            static const int iq_dense_tc_min_t = [] {
+                const char * e = std::getenv("MAYA_NC_IQ_DENSE_TC_MIN_T");
+                if (!e || !*e) { return 64; }
+                char * end = nullptr;
+                const long x = std::strtol(e, &end, 10);
+                return (end == e + std::strlen(e) && x >= 1 && x <= 65535) ? (int) x : 64;
+            }();
+            if (iq_dense_tc_env != 0 && T >= iq_dense_tc_min_t && ws.has_wmma && ws.blas != nullptr && ws.w16 != nullptr &&
                 ws.x16 != nullptr && iq_gpu_is_iq_or_k(w.type) && (n_in % 256) == 0 && T <= 65535) {
                 cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
                 const cudaError_t cap_err = cudaStreamIsCapturing(st, &cap_status);
@@ -32308,7 +32339,7 @@ class cuda_backend final : public backend {
         const bool cuda_wmma_dim_ok = cuda_any_iq ? ((L_ % 256) == 0 && (Fx_ % 256) == 0) : ((L_ % 32) == 0 && (Fx_ % 32) == 0);
         const int wmma_cap_u = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
         if (w.has_wmma && T >= 32 && cuda_wmma_dim_ok && n_exp_ <= 512 &&
-            nc_iq_wmma_min_m_ok(T * (int) k_, wmma_cap_u)) {
+            nc_iq_wmma_min_m_ok(T * (int) k_, wmma_cap_u, T)) {
             const int n_pairs = T * (int) k_;
             const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
             const int max_u   = std::min<int>(cap_u, n_pairs);
@@ -35267,7 +35298,7 @@ class cuda_backend final : public backend {
 #else
                 (!layer_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0));
 #endif
-            if (prefill_stage_ok_ && d.stage_ready && can_stage_wmma && T >= 128 &&
+            if (prefill_stage_ok_ && d.stage_ready && can_stage_wmma && T >= nc_moe_stage_min_t() &&
                 (int) moe_ram_eids_.size() >= 2) {
                 std::sort(moe_ram_eids_.begin(), moe_ram_eids_.end(), [&](int32_t a, int32_t b) {
                     return moe_c_cnt_[(size_t) a] != moe_c_cnt_[(size_t) b]
@@ -35279,8 +35310,17 @@ class cuda_backend final : public backend {
                 }
                 const int best_k = nc::pick_prefill_stage_count(
                     moe_ram_cnts_.data(), (int) moe_ram_cnts_.size(), 2, l.prefill_stage_cost, prefill_early, T);
-                if (best_k >= 2) {
-                    n_stage_u = best_k;
+                // Decode (T < 128): the pick_prefill_stage_count cost model is calibrated for prefill WMMA
+                // ring staging; at T=16 the synchronous CPU batch (2-6 ms/layer, host-blocking) dwarfs the
+                // ~1.5 ms H2D + GPU time for ~7 RAM experts, so stage ALL of them when the solver passes.
+                // Buffers are safe by construction: n_stage_u <= moe_ram_eids_.size(), banks batch
+                // kStageBatch=8 experts each, and h_stage_pairs_ holds max_pairs >= T*k pairs. Staged
+                // WMMA kernels enqueue on st after the VRAM dp4a kernels, so exp_up (float for dp4a,
+                // half for WMMA here) is never live in both layouts at once.
+                const int stage_k = (best_k >= 2) ? best_k
+                                    : (T < 128 ? (int) moe_ram_eids_.size() : 0);
+                if (stage_k >= 2) {
+                    n_stage_u = stage_k;
                     moe_stage_off_.push_back(0);
                     for (int i = 0; i < n_stage_u; ++i) {
                         const int32_t e = moe_ram_eids_[(size_t) i];
@@ -35404,7 +35444,7 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 const bool g_any_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
                 if (w.has_wmma && T >= 32 && (!g_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0)) &&
-                    nc_iq_wmma_min_m_ok((int) g_tot, (int) n_gpu_u)) {
+                    nc_iq_wmma_min_m_ok((int) g_tot, (int) n_gpu_u, T)) {
                     __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
                     static const bool no_moe_k64 = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
                     if (l.ffn_up_exps.type == T_MXFP4) {
@@ -38538,7 +38578,7 @@ class cuda_backend final : public backend {
         const bool tp_dim_ok = tp_any_iq ? ((L_ % 256) == 0 && (fx_loc % 256) == 0) : ((L_ % 32) == 0 && (fx_loc % 32) == 0);
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         if (w.has_wmma && T >= 32 && tp_dim_ok && n_exp_ <= 512 &&
-            nc_iq_wmma_min_m_ok(T * (int) k_, (int) n_exp_)) {
+            nc_iq_wmma_min_m_ok(T * (int) k_, (int) n_exp_, T)) {
             const int n_pairs = T * (int) k_;
             const int max_u   = std::min<int>((int) n_exp_, n_pairs);
             static const bool no_moe_k64 = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
@@ -38698,7 +38738,7 @@ class cuda_backend final : public backend {
 #else
                        false
 #endif
-                       || !nc_iq_wmma_min_m_ok(T * (int) k_, (int) n_exp_)) && tp_dim_ok && n_exp_ <= 512) {
+                       || !nc_iq_wmma_min_m_ok(T * (int) k_, (int) n_exp_, T)) && tp_dim_ok && n_exp_ <= 512) {
             const int n_pairs = T * (int) k_;
             const int max_u   = std::min<int>((int) n_exp_, n_pairs);
             moe_group_kernel<<<1, 256, 0, st>>>(w.router_ids, n_pairs, (int) n_exp_,
