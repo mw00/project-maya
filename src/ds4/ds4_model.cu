@@ -24383,8 +24383,12 @@ struct Model::Impl {
             const char* e = ds4_env("DS4_DSPARK_CHAIN_SCALE");
             return (e != nullptr && *e) ? (float) std::atof(e) : 0.90f;
         }();
-        if (chain_mode > 0 && !lazy && dump_d == nullptr && made == T && T >= 2 &&
-            2 * T <= kWin && (max_n <= 0 || max_n > T) && p0 + 2 * T <= o.max_context) {
+        int lim2 = 2 * T;
+        if (max_drafts > 0) lim2 = std::min(lim2, max_drafts);
+        if (max_n > 0) lim2 = std::min(lim2, max_n);
+        const int T2_out = lim2 - T;
+        if (chain_mode > 0 && !lazy && dump_d == nullptr && made == T && T >= 2 && T2_out > 0 &&
+            2 * T <= kWin && p0 + 2 * T <= o.max_context) {
             bool all_same_dev = true;
             for (int i = 0; i < g.n_mtp; ++i)
                 if (L[(size_t) (g.nl + i)].dev != d_dev) all_same_dev = false;
@@ -24508,10 +24512,10 @@ struct Model::Impl {
                         px.n = 1;
                         px.src[0] = d.x;
                         px.dst[0] = d.dhand + dhand_x();
-                        px.bytes[0] = (size_t) T * D * 4;
+                        px.bytes[0] = (size_t) T2_out * D * 4;
                         xfer_put(px, d.dhand_flag, xsq2, d.xcnt, d.st);
                     } else {
-                        CK(cudaMemcpyAsync(d.bounce, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, d.st));
+                        CK(cudaMemcpyAsync(d.bounce, d.x, (size_t) T2_out * D * 4, cudaMemcpyDeviceToHost, d.st));
                         CK(cudaEventRecord(d.ev_out, d.st));
                     }
                 }
@@ -24522,11 +24526,11 @@ struct Model::Impl {
                         gx.n = 1;
                         gx.src[0] = d.dhand + dhand_x();
                         gx.dst[0] = hd.x;
-                        gx.bytes[0] = (size_t) T * D * 4;
+                        gx.bytes[0] = (size_t) T2_out * D * 4;
                         xfer_get(gx, d.dhand_flag, xsq2, hd.st);
                     } else {
                         CK(cudaStreamWaitEvent(hd.st, d.ev_out, 0));
-                        CK(cudaMemcpyAsync(hd.x, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, hd.st));
+                        CK(cudaMemcpyAsync(hd.x, d.bounce, (size_t) T2_out * D * 4, cudaMemcpyHostToDevice, hd.st));
                     }
                 }
                 const int seed2 = tok[T];   // d4 seeds block 2's Markov chain
@@ -24546,16 +24550,16 @@ struct Model::Impl {
                                 gx.n = 1;
                                 gx.src[0] = d.dhand + dhand_x();
                                 gx.dst[0] = e.ao;
-                                gx.bytes[0] = (size_t) T * D * 4;
+                                gx.bytes[0] = (size_t) T2_out * D * 4;
                                 xfer_get(gx, d.dhand_flag, xsq2, e.st);
                             } else if (m > 0 && &e != &d) {
                                 if (cudaStreamWaitEvent(e.st, d.ev_out, 0) != cudaSuccess ||
-                                    cudaMemcpyAsync(e.ao, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                                    cudaMemcpyAsync(e.ao, d.bounce, (size_t) T2_out * D * 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
                                     em = "chain draft head copy failed";
                                     return;
                                 }
                             } else {
-                                if (cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
+                                if (cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T2_out * D * 4, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
                                     em = "chain draft head d2d copy failed";
                                     return;
                                 }
@@ -24563,8 +24567,8 @@ struct Model::Impl {
                             Finish fn;
                             fn.w = e.d_norm;
                             fn.eps = g.eps;
-                            finish(e.ao, T, D, D, fn, e.st);
-                            if (!head_share(e, m, e.ao, T, em, false)) return;
+                            finish(e.ao, T2_out, D, D, fn, e.st);
+                            if (!head_share(e, m, e.ao, T2_out, em, false)) return;
                             if (cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess ||
                                 cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) seed2 * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
                                 em = "chain draft markov seed copy failed";
@@ -24575,7 +24579,7 @@ struct Model::Impl {
                                 const char* v = ds4_env("DS4_MARKOV_FUSE");
                                 return v == nullptr || std::atoi(v) != 0;
                             }();
-                            for (int i = 0; i < T; ++i) {
+                            for (int i = 0; i < T2_out; ++i) {
                                 float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
                                 unsigned* slot = mk_slots + ((size_t) i * nm + m) * 4;
                                 if (mk_fuse && e.mk_arg_cnt != nullptr) {
@@ -24591,7 +24595,7 @@ struct Model::Impl {
                                     argmax_share(row, e.mk_vn, e.mk_v0, slot, seq2, e.st);
                                 }
                                 markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq2, e.mk_ints + i + 1, em_tab,
-                                            i + 1 < T ? e.mk_erow : nullptr, R, e.st);
+                                            i + 1 < T2_out ? e.mk_erow : nullptr, R, e.st);
                             }
                         });
                     }
@@ -24615,16 +24619,16 @@ struct Model::Impl {
                                     gx.n = 1;
                                     gx.src[0] = d.dhand + dhand_x();
                                     gx.dst[0] = e.ao;
-                                    gx.bytes[0] = (size_t) T * D * 4;
+                                    gx.bytes[0] = (size_t) T2_out * D * 4;
                                     xfer_get(gx, d.dhand_flag, xsq2, e.st);
                                 } else if (m > 0 && &e != &d) {
                                     if (cudaStreamWaitEvent(e.st, d.ev_out, 0) != cudaSuccess ||
-                                        cudaMemcpyAsync(e.ao, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                                        cudaMemcpyAsync(e.ao, d.bounce, (size_t) T2_out * D * 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
                                         em = "chain draft head copy failed";
                                         return;
                                     }
                                 } else {
-                                    if (cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
+                                    if (cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T2_out * D * 4, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
                                         em = "chain draft head d2d copy failed";
                                         return;
                                     }
@@ -24632,8 +24636,8 @@ struct Model::Impl {
                                 Finish fn;
                                 fn.w = e.d_norm;
                                 fn.eps = g.eps;
-                                finish(e.ao, T, D, D, fn, e.st);
-                                if (!head_share(e, m, e.ao, T, em, !mk)) return;
+                                finish(e.ao, T2_out, D, D, fn, e.st);
+                                if (!head_share(e, m, e.ao, T2_out, em, !mk)) return;
                             });
                         }
                         for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
@@ -24651,19 +24655,19 @@ struct Model::Impl {
                                 gx.n = 1;
                                 gx.src[0] = d.dhand + dhand_x();
                                 gx.dst[0] = e.ao;
-                                gx.bytes[0] = (size_t) T * D * 4;
+                                gx.bytes[0] = (size_t) T2_out * D * 4;
                                 xfer_get(gx, d.dhand_flag, xsq2, e.st);
                             } else if (m > 0 && &e != &d) {
                                 CK(cudaStreamWaitEvent(e.st, d.ev_out, 0));
-                                CK(cudaMemcpyAsync(e.ao, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st));
+                                CK(cudaMemcpyAsync(e.ao, d.bounce, (size_t) T2_out * D * 4, cudaMemcpyHostToDevice, e.st));
                             } else {
-                                CK(cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st));
+                                CK(cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T2_out * D * 4, cudaMemcpyDeviceToDevice, e.st));
                             }
                             Finish fn;
                             fn.w = e.d_norm;
                             fn.eps = g.eps;
-                            finish(e.ao, T, D, D, fn, e.st);
-                            if (!head_share(e, m, e.ao, T, err, !mk)) return false;
+                            finish(e.ao, T2_out, D, D, fn, e.st);
+                            if (!head_share(e, m, e.ao, T2_out, err, !mk)) return false;
                         }
                     }
                     if (mk) {
@@ -24678,7 +24682,7 @@ struct Model::Impl {
                             const char* v = ds4_env("DS4_MARKOV_FUSE");
                             return v == nullptr || std::atoi(v) != 0;
                         }();
-                        for (int i = 0; i < T; ++i)
+                        for (int i = 0; i < T2_out; ++i)
                             for (int m = 0; m < nm; ++m) {
                                 Dev& e = devs[(size_t) hg[(size_t) m]];
                                 cudaSetDevice(e.id);
@@ -24698,12 +24702,12 @@ struct Model::Impl {
                                 }
                                 markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq2, e.mk_ints + i + 1,
                                             (m == 0 && d_mk_embed != nullptr) ? d_mk_embed : h_mk_embed,
-                                            i + 1 < T ? e.mk_erow : nullptr, R, e.st);
+                                            i + 1 < T2_out ? e.mk_erow : nullptr, R, e.st);
                             }
                     } else {
                         cudaSetDevice(hd.id);
                         CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
-                        for (int i = 0; i < T; ++i) {
+                        for (int i = 0; i < T2_out; ++i) {
                             float* row = hd.logits + (size_t) i * V;
                             if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
                             else markov_add(row, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
@@ -24717,12 +24721,12 @@ struct Model::Impl {
                     }
                 }
                 cudaSetDevice(hd.id);
-                confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
-                CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
-                CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                confidence(hd.x, d_mk_embed, d_ints, d_conf, T2_out, D, R, d_confv, hd.st);
+                CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T2_out + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T2_out * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 if (rtime_on) rtime.head_mk_ms += now_ms() - tc1;
-                for (int i = 0; i < T; ++i) {
+                for (int i = 0; i < T2_out; ++i) {
                     out.push_back(h_idx[i + 1]);
                     conf.push_back(std::min(0.99f, h_w[i] * chain_scale));
                 }
