@@ -31527,13 +31527,17 @@ class cuda_backend final : public backend {
             }
         }
     }
-    bool fl_ready() const { return fl_C_ > 0 && fl_init_ && !fl_dev_[0][0].empty(); }
+    bool fl_ready() const { return fl_C_ > 0 && fl_init_ && fl_host_[0] && !fl_dev_[0][0].empty(); }
     void lm_lend_take() {
         const auto t0 = std::chrono::steady_clock::now();
         constexpr uint64_t kReserve = 256ull << 20;
         const size_t   sb_bytes = (size_t) std::max(batch_max_, 1) * (size_t) S_ * (size_t) E_ * sizeof(float);
         const int      extra    = std::max(0, lm_lend_S_ - lm_base_S_);
         if (fl_C_ > 0 && !fl_init_) { fl_init(); }
+        if (fl_C_ > 0 && fl_init_ && !fl_host_[0] && !fl_host_alloc()) {
+            std::fprintf(stderr, "maya-nemochonk: prompt flow: its pinned staging did not allocate - off\n");
+            fl_C_ = 0;
+        }
         const uint64_t fl_b     = fl_C_ > 0 ? (uint64_t) fl_C_ * (uint64_t) fl_eb_ : 0ull;   // (one slab)
         const uint64_t need     = (uint64_t) extra * (uint64_t) sb_bytes + 2ull * fl_b;
         lm_lend_sync();
@@ -31593,6 +31597,13 @@ class cuda_backend final : public backend {
     void lm_lend_give(bool promote = true) {
         lm_lend_sync();
         lm_lend_free_extra();
+        if (fl_init_) {   // (every flow copy is done: lm_lend_sync)
+            for (int di = 0; di < tp_n_; ++di) {
+                if (fl_cst_[di]) { cudaSetDevice(devs_[(size_t) di].runtime); NCCK(cudaStreamSynchronize(fl_cst_[di])); }
+            }
+            if (fl_hst_) { cudaSetDevice(devs_[(size_t) helper_di_].runtime); NCCK(cudaStreamSynchronize(fl_hst_)); }
+            fl_host_free();
+        }
         lm_lent_ = false;
         // (a ring grow that found no room while the prompt held it stopped there: the room is back, so is the grow)
         ring_grow_cap_ = 0;
@@ -31624,6 +31635,27 @@ class cuda_backend final : public backend {
     // holds its expert now instead of by the helper; the sums' order changes (the last bits can).  The next MoE
     // block's copy runs beside this one (the other slab).  The slabs are lent (lm_lend_take): only a long prompt holds
     // them.
+    // the two pinned staging buffers (tp_n x C experts each): held only while a prompt is lent - pinned pages are
+    // RAM the page cache (the NVMe tier's experts, the helper's mapped ones) cannot have during decode
+    bool fl_host_alloc() {
+        const size_t bytes = (size_t) tp_n_ * (size_t) fl_C_ * fl_eb_;
+        for (int b = 0; b < 2; ++b) {
+            if (fl_host_[b]) { continue; }
+            void * p = nullptr;
+            if (cudaHostAlloc(&p, bytes, cudaHostAllocPortable) != cudaSuccess || !p) {
+                (void) cudaGetLastError();
+                fl_host_free();
+                return false;
+            }
+            fl_host_[b] = reinterpret_cast<uint8_t *>(p);
+        }
+        return true;
+    }
+    void fl_host_free() {
+        for (int b = 0; b < 2; ++b) {
+            if (fl_host_[b]) { cudaFreeHost(fl_host_[b]); fl_host_[b] = nullptr; }
+        }
+    }
     void fl_init() {
         fl_init_ = true;
         for (uint32_t il = 0; il < n_layer_; ++il) {
@@ -31632,16 +31664,7 @@ class cuda_backend final : public backend {
         }
         const size_t C = (size_t) fl_C_, n2 = 2 * C * (size_t) tp_n_;
         const size_t pat_b = n2 * sizeof(int32_t) + 4 * n2 * sizeof(void *);
-        bool ok = fl_eb_ > 0;
-        for (int b = 0; b < 2 && ok; ++b) {
-            void * p = nullptr;
-            if (cudaHostAlloc(&p, (size_t) tp_n_ * C * fl_eb_, cudaHostAllocPortable) != cudaSuccess) {
-                (void) cudaGetLastError();
-                ok = false;
-            } else {
-                fl_host_[b] = reinterpret_cast<uint8_t *>(p);
-            }
-        }
+        bool ok = fl_eb_ > 0 && fl_host_alloc();
         for (int x = 0; x <= tp_n_ && ok; ++x) {
             DevCtx & d = devs_[(size_t) (x < tp_n_ ? x : helper_di_)];
             cudaSetDevice(d.runtime);
