@@ -4384,6 +4384,68 @@ int main() {
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
     test_route_cape();    // (own PRNG: leaves every earlier check's rng sequence untouched)
+    {
+        // CASE decode expert skipping: own PRNG so earlier checks' rng sequence is untouched.
+        std::mt19937 crng(20261221);
+        const int E = 128, K = 8;
+        std::uniform_real_distribution<float> ldist(-4.0f, 4.0f), sdist(0.1f, 3.0f);
+        std::vector<float> lg(E), bias(E), sgt(E), sut(E), sdt(E);
+        std::vector<const uint8_t*> tab(E);
+        for (int e = 0; e < E; ++e) {
+            lg[e] = ldist(crng);
+            bias[e] = ldist(crng) * 0.1f;
+            sgt[e] = sdist(crng);
+            sut[e] = sdist(crng);
+            sdt[e] = (e & 1 ? -1.0f : 1.0f) * sdist(crng);
+            tab[e] = (const uint8_t*) (uintptr_t) (0x10000u + (uintptr_t) e * 64u);
+        }
+        float *dl = dev(lg), *db = dev(bias), *dsg = dev(sgt), *dsu = dev(sut), *dsd = dev(sdt);
+        const uint8_t** dtab = dev(tab);
+        int *t0 = dev_n<int>(K), *t2 = dev_n<int>(K), *tc = dev_n<int>(K);
+        int *tk = dev_n<int>(K), *iv = dev_n<int>(K);
+        float *w0 = dev_n<float>(K), *w2 = dev_n<float>(K), *wc = dev_n<float>(K);
+        float *g = dev_n<float>(K), *u = dev_n<float>(K), *wt0 = dev_n<float>(K), *wt2 = dev_n<float>(K), *wtc = dev_n<float>(K);
+        const uint8_t **b0 = dev_n<const uint8_t*>(K), **b2 = dev_n<const uint8_t*>(K), **bc = dev_n<const uint8_t*>(K);
+        std::vector<uint32_t> zheat(E, 0u);
+        uint32_t* dheat = dev(zheat);
+
+        k::route_token(dl, db, E, K, 8.0f, dtab, dsg, dsu, dsd, t0, w0, b0, tk, iv, g, u, wt0, 0, nullptr, 0, nullptr, nullptr, 0, 0);
+        k::route_token(dl, db, E, K, 8.0f, dtab, dsg, dsu, dsd, t2, w2, b2, tk, iv, g, u, wt2, 0, nullptr, 0, nullptr, dheat, 0, 2);
+        k::route_token(dl, db, E, K, 8.0f, dtab, dsg, dsu, dsd, tc, wc, bc, tk, iv, g, u, wtc, 0, nullptr, 0, nullptr, nullptr, 0, 12);
+
+        const auto ht0 = host(t0, K), ht2 = host(t2, K), htc = host(tc, K);
+        const auto hw0 = host(w0, K), hw2 = host(w2, K), hwc = host(wc, K);
+        const auto hwt0 = host(wt0, K), hwt2 = host(wt2, K), hwtc = host(wtc, K);
+        const auto hb0 = host(b0, K), hb2 = host(b2, K), hbc = host(bc, K);
+        const auto hheat = host(dheat, E);
+
+        // Compute exact reference 2 lowest sigmoid(logit_e) * |sd_t[e]| among ht0.
+        std::vector<std::pair<double, int>> sal(K);
+        for (int k = 0; k < K; ++k) {
+            const int e = ht0[k];
+            const double sl = 1.0 / (1.0 + std::exp(-(double) lg[e]));
+            sal[k] = {sl * std::fabs((double) sdt[e]), k};
+        }
+        std::sort(sal.begin(), sal.end());
+        bool ok2 = (ht0 == ht2);
+        for (int k = 0; k < K; ++k) {
+            const bool want_skip = (k == sal[0].second || k == sal[1].second);
+            const int e = ht0[k];
+            if (want_skip) {
+                ok2 &= (hw2[k] == 0.0f && hwt2[k] == 0.0f && (uintptr_t) hb2[k] == 1u && hheat[e] == 0u);
+            } else {
+                ok2 &= (hw2[k] == hw0[k] && hwt2[k] == hwt0[k] && hb2[k] == hb0[k] && hheat[e] == 1u);
+            }
+        }
+        int kept_clamp = 0;
+        for (int k = 0; k < K; ++k) if ((uintptr_t) hbc[k] > 1u && hwc[k] != 0.0f) ++kept_clamp;
+        expect_true("route_token: IK2_CASE_SKIP=2 drops 2 lowest-contribution slots without renormalizing and clamps >=K to K-1",
+                    ok2 && ht0 == htc && kept_clamp == 1);
+
+        for (int* q : {t0, t2, tc, tk, iv}) cudaFree(q);
+        for (float* q : {dl, db, dsg, dsu, dsd, w0, w2, wc, g, u, wt0, wt2, wtc}) cudaFree(q);
+        cudaFree(dtab), cudaFree(b0), cudaFree(b2), cudaFree(bc), cudaFree(dheat);
+    }
 #ifdef MAYA_USE_SYCL
     test_xe_q8();   // (after the others: their random data as before)
     test_xe_attn();

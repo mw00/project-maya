@@ -18887,11 +18887,14 @@ int main(int argc, char** argv) {
                 g_cape_pool = (int) v;
                 use_dev(0);
                 dev_work(0).cape_mask = dalloc<uint32_t>(4);
+                const char* cs_env = getenv("IK2_CASE_SKIP");
+                const bool case_on = cs_env && std::atoi(cs_env) > 0;
                 std::fprintf(stderr, "NOTE maya-ik2: IK2_CAPE_POOL=%d enabled (CAPE-inspired lossy prefill expert pooling, "
-                                     "single-GPU CUDA %s, %d<=T<=%d; outputs approximate, exact decode routing over "
-                                     "approximate prefill KV, exact on all-logits/dumps)\n",
+                                     "single-GPU CUDA %s, %d<=T<=%d; outputs approximate, %s, exact on all-logits/dumps)\n",
                              g_cape_pool, g_off ? "offload" : g_fast ? "resident" : "cache", k::kCapeMinSeg,
-                             k::kCapeMaxSeg);
+                             k::kCapeMaxSeg,
+                             case_on ? "combined with IK2_CASE_SKIP on decode"
+                                     : "exact decode routing over approximate prefill KV");
             }
 #endif
         }

@@ -11041,24 +11041,25 @@ void route_gather(const int* top, const float* w, const uint8_t* const* tab, con
 void route_token(const float* logits, const float* bias, int E, int K, float scale, const uint8_t* const* tab,
                  const float* sg_t, const float* su_t, const float* sd_t, int* top, float* w, const uint8_t** blob,
                  int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s, const float* x, int width,
-                 uint16_t* x_limbs, uint32_t* heat, int heat_off) {
+                 uint16_t* x_limbs, uint32_t* heat, int heat_off, int case_skip) {
     if (E > 1024 || K > E) {   // (more experts than a block's threads: the two kernels)
         if (x_limbs) to_f16_limbs(x, (size_t) width, x_limbs, s);
         route(logits, bias, 1, E, K, scale, top, w, s);
         route_gather(top, w, tab, sg_t, su_t, sd_t, K, K, blob, tok, inv, sg, su, wt, s);
         return;
     }
-    static const int case_skip = [] {
+    static const int env_case_skip = [] {
         const char* e = std::getenv("IK2_CASE_SKIP");
         const int n = e ? std::atoi(e) : 0;
         if (n > 0) std::fprintf(stderr, "ik2: IK2_CASE_SKIP=%d (contribution-aware decode expert skipping, lossy)\n", n);
         return n > 0 ? n : 0;
     }();
+    const int skip_n = case_skip >= 0 ? case_skip : env_case_skip;
     const unsigned nt = (unsigned) ((E + 31) / 32 * 32);
     const unsigned blocks = 1 + (x_limbs ? (width + nt - 1) / nt : 0);
     MAYA_LAUNCH_DYN(blocks, nt, (size_t) (E + nt / 32 + 2 * K + 2) * sizeof(float), s, route_token_kernel)(
         logits, bias, E, K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt, x, width, x_limbs,
-        heat, heat_off, case_skip);
+        heat, heat_off, skip_n);
     check("route_token");
 }
 
