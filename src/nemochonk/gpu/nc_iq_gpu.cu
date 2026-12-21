@@ -3234,7 +3234,7 @@ __global__ void dequant_iq_to_f16_kernel(const uint8_t * __restrict__ W, __half 
 }
 
 // ================================================================================================
-// 5. Dense / single-matrix dp4a GEMM (T <= 8) and Q6_K embedding lookup
+// 5. Dense / single-matrix dp4a GEMM (NT<=16; callers pass T<=16 single-pass) and Q6_K embedding lookup
 // ================================================================================================
 
 template <uint32_t TYPE, int NT, bool RELU2, bool Vec = false>
@@ -3866,17 +3866,21 @@ void launch_dense_dp4a_impl(const uint8_t * W, const int8_t * xq, const float * 
                             bool relu2, cudaStream_t st) {
     (void) TAB_WORDS;
     const int blocks = iq_grid_for(n_out, 8);
+    // NT is accumulator capacity (kernel guards t < T): 9..16 take NT=16 so a T=16 call reads each
+    // weight block ONCE for all 16 tokens instead of two NT=8 passes re-reading the matrix.
     if (relu2) {
         if (T == 1)      { gemm_iq_dp4a_tile_kernel<TYPE, 1, true, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 1); }
         else if (T == 2) { gemm_iq_dp4a_tile_kernel<TYPE, 2, true, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 2); }
         else if (T == 3) { gemm_iq_dp4a_tile_kernel<TYPE, 3, true, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 3); }
         else if (T == 4) { gemm_iq_dp4a_tile_kernel<TYPE, 4, true, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 4); }
+        else if (T <= 16) { gemm_iq_dp4a_tile_kernel<TYPE, 16, true, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, T); }
         else             { gemm_iq_dp4a_tile_kernel<TYPE, 8, true, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, T); }
     } else {
         if (T == 1)      { gemm_iq_dp4a_tile_kernel<TYPE, 1, false, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 1); }
         else if (T == 2) { gemm_iq_dp4a_tile_kernel<TYPE, 2, false, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 2); }
         else if (T == 3) { gemm_iq_dp4a_tile_kernel<TYPE, 3, false, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 3); }
         else if (T == 4) { gemm_iq_dp4a_tile_kernel<TYPE, 4, false, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, 4); }
+        else if (T <= 16) { gemm_iq_dp4a_tile_kernel<TYPE, 16, false, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, T); }
         else             { gemm_iq_dp4a_tile_kernel<TYPE, 8, false, Vec><<<blocks, 256, 0, st>>>(W, xq, xd, y, y_stride, n_out, n_in, T); }
     }
     NC_IQ_CK(cudaGetLastError());

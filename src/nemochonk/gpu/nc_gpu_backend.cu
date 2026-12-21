@@ -31641,6 +31641,40 @@ class cuda_backend final : public backend {
             }
         }
 #endif
+#if !defined(MAYA_USE_SYCL)
+        // IQ/K dense single pass for 9 <= T <= 16 (PP B=16 decode): quantize all rows once and run one
+        // NT=16 dp4a tile, so each weight block is read once. Below, the t0 += 8 loop ran this matrix
+        // twice (plus two activation quantizes) -- the dominant GDP/sparse/shared/dense cost at B=16
+        // on Q3_K/Q4_K/Q6_K weights. xq/xd hold >= 16 rows (cap is bm, slim-capped at min(bm,32)).
+        if (iq_gpu_is_iq_or_k(w.type) && (n_in % 256) == 0 && T > 8 && T <= 16) {
+            if (!reuse_q || ws.q8_x_src != x || ws.q8_x_T != T || ws.q8_x_nin != n_in) {
+                quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) T, 1u), 32, 0, st>>>(
+                    x, x_stride, ws.xq, ws.xd, n_in);
+                ws.q8_x_src = x; ws.q8_x_T = T; ws.q8_x_nin = n_in;
+            }
+            iq_gpu_launch_dense_dp4a(w.type, w.d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T, relu2, st);
+            NCCK(cudaGetLastError());
+            return;
+        }
+        // Packed Q8_0 at exactly T=16 (only reached when the WMMA branch above did not fire):
+        // one NT=16 dp4a tile instead of two NT=8 weight passes.
+        if (w.type == T_Q8_0 && w.q8_q != nullptr && T == 16 && (n_in % 32) == 0) {
+            if (!reuse_q || ws.q8_x_src != x || ws.q8_x_T != T || ws.q8_x_nin != n_in) {
+                quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) T, 1u), 32, 0, st>>>(
+                    x, x_stride, ws.xq, ws.xd, n_in);
+                ws.q8_x_src = x; ws.q8_x_T = T; ws.q8_x_nin = n_in;
+            }
+            const int4 * xq4 = reinterpret_cast<const int4 *>(ws.xq);
+            const int qblocks = grid_for(n_out, 8);
+            if (relu2) {
+                gemm_q8_0_packed_dp4a_kernel<16, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4, ws.xd, y, y_stride, n_out, n_in);
+            } else {
+                gemm_q8_0_packed_dp4a_kernel<16, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4, ws.xd, y, y_stride, n_out, n_in);
+            }
+            NCCK(cudaGetLastError());
+            return;
+        }
+#endif
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int b = std::min(8, T - t0);
             const float * xb = x + (size_t) t0 * x_stride;
@@ -31985,7 +32019,13 @@ class cuda_backend final : public backend {
     bool launch_gemm_multi(Workspace & ws, const float * x, int x_stride, int n_in, int T,
                            const DevMat * const * mats, float * const * ys, const int * y_strides, int n_proj,
                            cudaStream_t st = 0) {
+        // T=16 exact takes the NT=16 packed-multi kernel below (one weight read for 16 tokens);
+        // 9..15 stay unsupported here (callers fall back to per-matrix launch_gemm chunks).
+#if defined(MAYA_USE_SYCL)
         if (T <= 0 || T > 8 || n_proj <= 1 || n_proj > 6 || (n_in % 32) != 0) { return false; }
+#else
+        if (T <= 0 || T > 16 || (T > 8 && T != 16) || n_proj <= 1 || n_proj > 6 || (n_in % 32) != 0) { return false; }
+#endif
         Q8MultiBatch mb{};
         mb.n_proj = n_proj;
         int cur_blk = 0;
@@ -32061,6 +32101,7 @@ class cuda_backend final : public backend {
         else if (T == 5) { pdl_launch(gemm_q8_0_packed_multi_kernel<5>, cur_blk, 256, 0, st, mb, xq4, ws.xd, n_in); }
         else if (T == 6) { pdl_launch(gemm_q8_0_packed_multi_kernel<6>, cur_blk, 256, 0, st, mb, xq4, ws.xd, n_in); }
         else if (T == 7) { pdl_launch(gemm_q8_0_packed_multi_kernel<7>, cur_blk, 256, 0, st, mb, xq4, ws.xd, n_in); }
+        else if (T == 16) { pdl_launch(gemm_q8_0_packed_multi_kernel<16>, cur_blk, 256, 0, st, mb, xq4, ws.xd, n_in); }
         else             { pdl_launch(gemm_q8_0_packed_multi_kernel<8>, cur_blk, 256, 0, st, mb, xq4, ws.xd, n_in); }
         }
 #endif
@@ -32298,12 +32339,12 @@ class cuda_backend final : public backend {
 
     bool try_launch_bf16_fused(Workspace & ws, const Bf16Proj6 & p, const float * x, int x_stride,
                                int n_in, int T, cudaStream_t st) {
-        if (T <= 0 || T > 8 || (n_in & 7) != 0 || (x_stride & 7) != 0) { return false; }
+        if (T <= 0 || T > 16 || (n_in & 7) != 0 || (x_stride & 7) != 0) { return false; }
         const int tot = p.cum_out[p.n_mats];
         if (tot <= 0) { return true; }
 #if defined(MAYA_USE_SYCL)
         static const int sg16_gemv_env = env_flag("MAYA_NC_SYCL_SG16_GEMV");
-        if (sg16_gemv_env != 0 && p.n_mats > 0 && p.n_mats <= 6) {
+        if (sg16_gemv_env != 0 && T <= 8 && p.n_mats > 0 && p.n_mats <= 6) {
             bool ok = true;
             for (int m = 0; m < p.n_mats; ++m) {
                 if ((((uintptr_t) p.W[m] & 15u) != 0u) || (T == 1 && (p.n_out[m] & 1) != 0)) {
@@ -32421,7 +32462,8 @@ class cuda_backend final : public backend {
         else if (T == 2) { pdl_launch(gemm_bf16_fused6_tile_kernel<2>, blks, f_t, 0, st, p, x, x_stride, n_in, 2); }
         else if (T == 3) { pdl_launch(gemm_bf16_fused6_tile_kernel<3>, blks, f_t, 0, st, p, x, x_stride, n_in, 3); }
         else if (T == 4) { pdl_launch(gemm_bf16_fused6_tile_kernel<4>, blks, f_t, 0, st, p, x, x_stride, n_in, 4); }
-        else             { pdl_launch(gemm_bf16_fused6_tile_kernel<8>, blks, f_t, 0, st, p, x, x_stride, n_in, T); }
+        else if (T <= 8) { pdl_launch(gemm_bf16_fused6_tile_kernel<8>, blks, f_t, 0, st, p, x, x_stride, n_in, T); }
+        else             { pdl_launch(gemm_bf16_fused6_tile_kernel<16>, blks, f_t, 0, st, p, x, x_stride, n_in, T); }
         NCCK(cudaGetLastError());
         return true;
     }
@@ -39452,7 +39494,7 @@ class cuda_backend final : public backend {
                                    w.gate, w.decay, w.beta};
         const int      glds[6]  = {ch_loc, ch_loc, ch_loc, (int) sh.gdp_v, (int) sh.g_n, (int) (sh.g_n * R_)};
         bool fused_gdp = false;
-        if (B <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+        if (B <= 16 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
             l.wgate.type == T_BF16 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
             Bf16Proj6 p{};
             p.n_mats = 6;
@@ -39549,7 +39591,7 @@ class cuda_backend final : public backend {
         float *        sys[5]   = {w.qkv, w.k, w.v, w.idx_k_raw, w.idx_w};
         const int      slds[5]  = {qdim_loc, (int) D_, (int) Vd_, (int) Id_, (int) Ih_};
         bool fused_sp = false;
-        if (B <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+        if (B <= 16 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
             l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
             Bf16Proj6 p{};
             p.n_mats = 5;
@@ -39570,7 +39612,7 @@ class cuda_backend final : public backend {
                 launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, false, st);
                 launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, false, st);
                 fused_sp = true;
-            } else if (B <= 8 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+            } else if (B <= 16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
                        l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
                 launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim_loc, B, false, st);
                 Bf16Proj6 pt{};
@@ -39886,7 +39928,7 @@ class cuda_backend final : public backend {
     void run_gdp_pp_slots_dev(LayerGpu & l, const BatchSlot * slots, int B, Workspace & w, cudaStream_t st) {
         const int ch = (int) m_.hp.gdp_channels();
         bool fused_gdp = false;
-        if (B <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+        if (B <= 16 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
             l.wgate.type == T_BF16 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
             Bf16Proj6 p{};
             p.n_mats = 6;
@@ -39910,7 +39952,7 @@ class cuda_backend final : public backend {
             if (!launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, gmats, gys, glds, 6, st)) {
                 if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, gmats, gys, glds, 4, st)) {
                     bool tail_ok = false;
-                    if (B <= 8 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
+                    if (B <= 16 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
                         Bf16Proj6 pt{};
                         pt.n_mats = 2;
                         pt.W[0] = reinterpret_cast<const uint16_t *>(l.ssm_alpha.d);
@@ -39991,7 +40033,7 @@ class cuda_backend final : public backend {
         float *        sys[5]   = {w.qkv, w.k, w.v, w.idx_k_raw, w.idx_w};
         const int      slds[5]  = {qdim, (int) D_, (int) Vd_, (int) Id_, (int) Ih_};
         bool fused_sp = false;
-        if (B <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+        if (B <= 16 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
             l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
             Bf16Proj6 p{};
             p.n_mats = 5;
@@ -40012,7 +40054,7 @@ class cuda_backend final : public backend {
                 launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, false, st);
                 launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, false, st);
                 fused_sp = true;
-            } else if (B <= 8 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+            } else if (B <= 16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
                        l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
                 launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, B, false, st);
                 Bf16Proj6 pt{};
