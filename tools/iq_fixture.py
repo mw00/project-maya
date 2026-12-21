@@ -39,9 +39,10 @@ gguf = import_gguf()  # PYTHONPATH's gguf-py, else where tools/_paths.py looks
 from gguf import GGMLQuantizationType as T  # noqa: E402
 from gguf.constants import GGML_QUANT_SIZES  # noqa: E402
 
-# the expert types of the GLM-5.3 candidates (BUILD-PLAN section 3.2 A4, moe_supported) in the default order
+# the expert types of the GLM-5.3 candidates (BUILD-PLAN section 3.2 A4, moe_supported) plus the UD-Q4_K_XL down
+# types (Q5_1, Q8_0), in the default order
 DEFAULT_TYPES = ("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S",
-                 "IQ4_XS")
+                 "IQ4_XS", "Q5_1", "Q8_0")
 
 # byte offsets of the fp16 super-block scales inside one block: (d offset, dmin offset or None)
 CONSTRUCTED = {
@@ -172,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--types", default=",".join(DEFAULT_TYPES),
-                    help="comma list, one layer per type (default: the 12 GLM-5.3 expert types)")
+                    help="comma list, one layer per type (default: the 12 GLM-5.3 expert types plus Q5_1 and Q8_0)")
     ap.add_argument("--n-embd", type=int, default=1024)
     ap.add_argument("--n-ff", type=int, default=512)
     ap.add_argument("--n-expert", type=int, default=8, help=">= 8: native_expert_parity reads expert 7")

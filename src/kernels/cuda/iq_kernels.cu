@@ -295,18 +295,19 @@ __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vb
     return d * sumi;
 }
 
-// Q5_0 (vecdotq.cuh's vec_dot_q5_0_q8_1 + _impl<VDR 2>, unchanged): unsloth's Qwen3.8 UD-IQ2_XS keeps one layer's
-// routed down experts (blk.4) in this format.  One call covers half a 32-value block (iqs 0 or 2).
-__device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-                                                   const int& kbx, const int& iqs) {
-    const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
+// The 5-bit unpacking shared by Q5_0 and Q5_1 (their qh/qs bit layout is identical).  ALIGN4: block_q5_1
+// is 24 bytes (qh at 4, qs at 8), so both are 4-byte aligned and load as one int; block_q5_0's 22-byte blocks
+// only guarantee 2-byte alignment.  One call covers half a 32-value block (iqs 0 or 2).
+template <bool ALIGN4, int QI>
+__device__ __forceinline__ int dot_q5_q8_1_bits(const void* __restrict__ qs, const void* __restrict__ qh,
+                                                const block_q8_1* __restrict__ bq8_1, const int& iqs) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int vl = get_int_b2(bq5_0->qs, iqs + i);
-        const int vh = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
+        const int vl = ALIGN4 ? get_int_b4(qs, iqs + i) : get_int_b2(qs, iqs + i);
+        const int vh = (ALIGN4 ? get_int_b4(qh, 0) : get_int_b2(qh, 0)) >> (4 * (iqs + i));
         const int u0 = get_int_b4(bq8_1->qs, iqs + i);
-        const int u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
+        const int u1 = get_int_b4(bq8_1->qs, iqs + i + QI);
         int vi0 = (vl >> 0) & 0x0F0F0F0F;
         vi0 |= (vh << 4) & 0x00000010;
         vi0 |= (vh << 11) & 0x00001000;
@@ -320,9 +321,47 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
         vi1 |= (vh << 9) & 0x10000000;
         sumi = ggml_cuda_dp4a(vi1, u1, sumi);
     }
+    return sumi;
+}
+
+// Q5_0 (vecdotq.cuh's vec_dot_q5_0_q8_1 + _impl<VDR 2>, unchanged): unsloth's Qwen3.8 UD-IQ2_XS keeps one layer's
+// routed down experts (blk.4) in this format.
+__device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
+    const int sumi = dot_q5_q8_1_bits<false, QI5_0>(bq5_0->qs, bq5_0->qh, bq8_1, iqs);
     const float d5 = __half2float(bq5_0->d);
     const float2 ds8f = __half22float2(bq8_1->ds);
     return d5 * (sumi * ds8f.x - (16 * 2 / QI5_0) * ds8f.y);
+}
+
+// Q5_1 (vecdotq.cuh's vec_dot_q5_1_q8_1 + _impl<VDR 2>, unchanged): unsloth's Qwen3.8 UD-Q4_K_XL keeps most layers'
+// routed down experts in this format (43 of 48).  Same 32-value block geometry as Q5_0 (qs[16], qh[4]), plus the
+// min term `m`: the codes are 0..31 with an offset, so the m * sum(x) term is added, not subtracted.  The m * s8
+// term is shared between the two calls of a block.
+__device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q5_1* bq5_1 = (const block_q5_1*) vbq + kbx;
+    const int sumi = dot_q5_q8_1_bits<true, QI5_1>(bq5_1->qs, bq5_1->qh, bq8_1, iqs);
+    const float2 dm5f = __half22float2(bq5_1->dm);
+    const float2 ds8f = __half22float2(bq8_1->ds);
+    return dm5f.x * ds8f.x * sumi + dm5f.y * ds8f.y / 2.0f;
+}
+
+// Q8_0 (vecdotq.cuh's vec_dot_q8_0_q8_1, the MMVQ form): unsloth's Qwen3.8 UD-Q4_K_XL keeps blk.2, 4, 30, 46, 47's
+// routed down experts in this format.  One call covers a quarter of a 32-value block (iqs 0, 2, 4 or 6): four
+// calls per block.
+__device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q8_0* bq8_0 = (const block_q8_0*) vbq + kbx;
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v = get_int_b2(bq8_0->qs, iqs + i);
+        const int u = get_int_b4(bq8_1->qs, iqs + i);
+        sumi = ggml_cuda_dp4a(v, u, sumi);
+    }
+    return __half2float(bq8_0->d) * __low2float(bq8_1->ds) * sumi;
 }
 
 // IQ4_XS: 256 values as 8 sub-blocks of 32 (6-bit scale each); one call covers one sub-block (iqs = 4 * sub-block),
@@ -413,6 +452,10 @@ template<> struct Fmt<20> { static constexpr int qk = 32, ipb = 2, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<6> { static constexpr int qk = 32, ipb = 2, step = 2;    // Q5_0: QI5_0 4 / VDR 2
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_0_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<7> { static constexpr int qk = 32, ipb = 2, step = 2;    // Q5_1: same geometry as Q5_0
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_1_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<8> { static constexpr int qk = 32, ipb = 4, step = 2;    // Q8_0: QI8_0 8 / VDR 2
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<21> { static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_s_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<23> { static constexpr int qk = 256, ipb = 8, step = 4;
@@ -985,6 +1028,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
         case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
+        case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
         case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
@@ -1124,7 +1168,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // glm-dsa B3.5: a type with no kernel below (the two switches' cases) is refused before any launch and reported by
     // the caller; it stopped the process (std::exit) when the K-quants were missing
     const auto has_kernel = [](int t) { return (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29 || t == 42; };
-    if (!has_kernel(L.gu_type) || !(has_kernel(L.d_type) || L.d_type == 6)) {   // (down: Maya v1.1.55 Q5_0 too)
+    if (!has_kernel(L.gu_type) || !(has_kernel(L.d_type) || L.d_type == 6 || L.d_type == 7 || L.d_type == 8)) {   // (down: Maya v1.1.55 Q5_0 too; Q5_1 and Q8_0 for UD-Q4_K_XL)
         std::fprintf(stderr, "native_expert_grouped: no kernel for gate/up type %d, down type %d\n", L.gu_type, L.d_type);
         return false;
     }
@@ -1172,6 +1216,8 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
     switch (L.d_type) {
         case 6: native_down_kernel<6><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 7: native_down_kernel<7><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 8: native_down_kernel<8><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 18: native_down_kernel<18><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 20: native_down_kernel<20><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 23: native_down_kernel<23><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
