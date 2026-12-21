@@ -2417,18 +2417,18 @@ struct serve_session::impl {
         // cannot be stored for a request that has ended (a client that reuses the rid)
         ch->done_rid(rid);
         emit(tail);
-        s.rid       = -1;
-        s.ph        = mslot::ph::free;
-        s.prepared  = false;
-        s.pending   = -1;
-        s.fresh     = false;
         s.dec.reset();  // frees its restore point (its stats were captured into dst before slot_end)
         s.dec_live.clear();
-        s.dst       = draft_stats();
         s.st_row.clear();
         s.err.clear();
+        s.dst        = draft_stats();
         s.finish     = "cancel";
         s.stopped_by = halt::none;
+        s.ph         = mslot::ph::free;
+        s.rid        = -1;
+        s.pending    = -1;
+        s.prepared   = false;
+        s.fresh      = false;
         s.used       = ++use_clock;
     }
 
@@ -2669,23 +2669,23 @@ struct serve_session::impl {
             decode_setup ds;
             ds.be           = &be;
             ds.seq          = s.cv->seq();
-            ds.live         = &s.dec_live;
-            ds.smp          = s.smp.get();
-            ds.end_mask     = s.end_mask.data();
-            ds.prompt       = s.r.ids.data();
-            ds.n_prompt     = s.r.ids.size();
-            ds.max_new      = s.r.max_new;
-            ds.think_budget = s.r.think_budget;
-            ds.think_end    = s.r.think_end;
-            ds.think_also   = s.r.think_also;
-            ds.want_lp      = s.want_lp;
-            ds.cvec         = s.cvec_on;
-            ds.ablate       = s.ablate_on;
-            ds.draft        = s.r.draft;
             ds.policy       = &dpol;  // one worker thread: the shared policy's updates stay race-free
+            ds.draft        = s.r.draft;
+            ds.live         = &s.dec_live;
             ds.first_pos    = s.plan.next_pos;
             ds.stat_every   = opt.stat_every;
             ds.tag          = strf("%lld ", (long long) s.rid);
+            ds.want_lp      = s.want_lp;
+            ds.cvec         = s.cvec_on;
+            ds.ablate       = s.ablate_on;
+            ds.max_new      = s.r.max_new;
+            ds.prompt       = s.r.ids.data();
+            ds.n_prompt     = s.r.ids.size();
+            ds.end_mask     = s.end_mask.data();
+            ds.smp          = s.smp.get();
+            ds.think_budget = s.r.think_budget;
+            ds.think_end    = s.r.think_end;
+            ds.think_also   = s.r.think_also;
             ds.emit         = [&](const std::string & x) { emit(x); };
             ds.halted       = [&]() { return halted_rid(s.rid) != halt::none || out_broken ? 1 : 0; };
             ds.wrap         = [&]() { return ch->wrap_of(s.rid); };
