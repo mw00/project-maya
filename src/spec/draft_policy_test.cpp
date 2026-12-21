@@ -9,6 +9,7 @@
 #include "maya/spec/draft_policy.hpp"
 
 #include <cstdio>
+#include <limits>
 
 using maya::spec::DraftPolicy;
 
@@ -82,6 +83,94 @@ int main() {
         const double short_after = p.cost_ms(16);
         check(short_after == short_before && long_cost > short_before + 30.0,
               "set_context before observe_cost keeps >=64K costs out of <8K band");
+    }
+    // Cost-aware window: affine fit immunity to cold-miss bursts + Dinkelbach global optimum
+    {
+        DraftPolicy p(16);
+        p.set_context(100000);
+        // Warm rounds at T=2 (62 ms) and T=5 (107 ms): true curve 47 + 15*(T-1)
+        for (int i = 0; i < 40; ++i) {
+            p.observe_cost(2, 62.0, 1.8);
+            p.observe_cost(5, 107.0, 3.8);
+        }
+        // Inject 3 cold-miss bursts at T=4 and T=6 (200 ms each) that previously poisoned buckets
+        for (int i = 0; i < 3; ++i) {
+            p.observe_cost(4, 200.0, 2.5);
+            p.observe_cost(6, 200.0, 4.0);
+        }
+        // Strong 4th draft q=[0.98, 0.96, 0.94, 0.65, 0.10]: lam ~ 0.033 tok/ms, c1 ~ 15 ms -> lam*c1 ~ 0.50
+        // Draft 4 has q3=0.65 > 0.50 -> must pick rows=5 (not collapse to T=2 or skip T=4!)
+        const double q1[5] = {0.98, 0.96, 0.94, 0.65, 0.10};
+        check(p.window(q1, 5, 6) == 5, "affine fit + Dinkelbach: keeps profitable 4th draft despite T=4/T=6 bursts");
+        // Medium 3-draft chain q=[0.95, 0.85, 0.70, 0.30, 0.10]: must pick rows=4 (T=4 not blacklisted!)
+        const double q2[5] = {0.95, 0.85, 0.70, 0.30, 0.10};
+        check(p.window(q2, 5, 6) == 4, "affine fit: T=4 is not blacklisted after cold-burst samples");
+        // Full strong 5-draft chain: must pick rows=6 (T=6 not blacklisted!)
+        const double q3[5] = {0.99, 0.97, 0.95, 0.90, 0.80};
+        check(p.window(q3, 5, 6) == 6, "affine fit: T=6 is not blacklisted after cold-burst samples");
+        // Dinkelbach vs per-round E/C: on a steep curve, weak 2nd draft q=[0.90, 0.35] (0.35 < 0.50) stops at rows=2
+        const double q4[2] = {0.90, 0.35};
+        check(p.window(q4, 2, 6) == 2, "Dinkelbach: cuts marginal draft below global tok/ms * slope");
+        // High-leverage T=16 lookup bursts (450 ms) must not tilt T=1..6 slope enough to kill q=[0.98,0.96,0.94,0.65]
+        for (int i = 0; i < 6; ++i) p.observe_cost(16, 450.0, 15.0);
+        check(p.window(q1, 5, 6) == 5, "affine fit: T=16 lookup bursts do not tilt T=1..6 slope");
+    }
+    {
+        // Flat GPU-resident curve: c(T) = 30 + 1*(T-1) -> accepts even modest 0.25 drafts
+        DraftPolicy p(16);
+        for (int i = 0; i < 30; ++i) {
+            p.observe_cost(2, 31.0, 2.0);
+            p.observe_cost(6, 35.0, 4.5);
+        }
+        const double q[5] = {0.90, 0.70, 0.50, 0.35, 0.25};
+        check(p.window(q, 5, 6) == 6, "flat GPU curve: keeps all drafts down to 0.25");
+    }
+    {
+        // Parallel plan() with 2 conversations shares budget and favors stronger drafts
+        DraftPolicy p(16);
+        for (int i = 0; i < 30; ++i) {
+            p.observe_cost(4, 90.0, 3.5);
+            p.observe_cost(10, 180.0, 6.5);
+        }
+        const double qa[5] = {0.98, 0.95, 0.90, 0.85, 0.80};
+        const double qb[5] = {0.80, 0.30, 0.15, 0.08, 0.04};
+        const double* qs[2] = {qa, qb};
+        const int lens[2] = {5, 5}, caps[2] = {6, 6};
+        int out[2] = {1, 1};
+        p.plan(qs, lens, caps, 2, 16, 0, 0.0, out);
+        check(out[0] == 6 && out[1] == 2, "parallel plan: allocates full window to strong conv and 1 draft to weak");
+    }
+    {
+        // High-T --parallel par2 (T=8..12) and par3 (T=9..15) must NOT starve fit_ready / Dinkelbach!
+        DraftPolicy p2(16);
+        for (int i = 0; i < 15; ++i) {
+            p2.observe_cost(8, 130.0, 5.0);
+            p2.observe_cost(12, 210.0, 7.0);
+        }
+        // True slope c1=20 ms/row, lam ~ 6/170 = 0.0353 tok/ms -> cutoff ~ 0.706
+        // Drafts below 0.70 must be cut (if starved on prior or always probing, it would over-extend!)
+        const double qa[5] = {0.95, 0.90, 0.80, 0.60, 0.50};
+        const double qb[5] = {0.90, 0.65, 0.40, 0.20, 0.10};
+        const double* qs[2] = {qa, qb};
+        const int lens[2] = {5, 5}, caps[2] = {6, 6};
+        int out[2] = {1, 1};
+        p2.plan(qs, lens, caps, 2, 16, 0, 0.0, out);
+        check(out[0] == 4 && out[1] == 2, "par2 (T=8..12): affine fit + Dinkelbach converges without starving");
+        // par3 (T=9..15) + inf/NaN resilience
+        DraftPolicy p3(16);
+        p3.observe_cost(9, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity());
+        p3.observe_cost(9, std::numeric_limits<double>::quiet_NaN(), 3.0);
+        for (int i = 0; i < 15; ++i) {
+            p3.observe_cost(9, 150.0, 6.0);
+            p3.observe_cost(15, 270.0, 9.0);
+        }
+        p3.observe_cost(12, std::numeric_limits<double>::infinity(), 7.0);
+        const double qc[5] = {0.85, 0.55, 0.30, 0.15, 0.05};
+        const double* qs3[3] = {qa, qb, qc};
+        const int lens3[3] = {5, 5, 5}, caps3[3] = {6, 6, 6};
+        int out3[3] = {1, 1, 1};
+        p3.plan(qs3, lens3, caps3, 3, 16, 0, 0.0, out3);
+        check(out3[0] == 4 && out3[1] == 2 && out3[2] == 2, "par3 (T=9..15) + inf/NaN: converges cleanly and ignores non-finite inputs");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

@@ -492,7 +492,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             offered = t - 1;
             accepted = acc;
             const double ms = now_ms() - t0 + lk->draft_ms;   // (as a round that drafted: the policy's costs stay alike)
-            if (dc != nullptr) dc->alone.observe_cost(t, ms);
+            if (dc != nullptr) dc->alone.observe_cost(t, ms, (double) acc + 1.0);
             lk->policy.observe(true, t, acc, match, ms);
             ++lk->windows;
             ++lk->trusted;
@@ -581,7 +581,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             offered = m.last_verify_was_tree() ? (m.last_verify_T() - 1) : keep;
             accepted = acc;
             if (dc != nullptr) {   // (the round's time by its true rows; DSpark's drafts' verdicts when linear)
-                dc->alone.observe_cost(m.last_verify_T(), now_ms() - t0);
+                dc->alone.observe_cost(m.last_verify_T(), now_ms() - t0, (double) acc + 1.0);
                 if (!from_lk && !sfx_extended && !m.last_verify_was_tree())
                     dc->alone.observe_drafts(conf.data(), keep, acc);
             }
@@ -625,7 +625,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     if (!m.step(tok, true, err)) return false;
     out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
     if (lk != nullptr) lk->policy.observe(false, 1, 0, match, now_ms() - t0);
-    if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0);   // (drafted, none verified)
+    if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0, 1.0);   // (drafted, none verified)
     return true;
 }
 
@@ -2255,7 +2255,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
                 d_off += off;
                 d_acc += acc;
-                cool = try_spec && off == 0;
+                cool = (dc == nullptr || r.cum >= 0) && try_spec && off == 0;
                 if (close_think && !got.empty()) got.back() = r.think_end;   // (room 1: one token, not fed yet)
                 std::reverse(got.begin(), got.end());
                 if (r.logprobs >= 0) got_lp = lp_take(m, got.size());
@@ -2900,7 +2900,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         a.lk_off += L->offered - lo0;
                         a.lk_acc += L->accepted - la0;
                     }
-                    a.cool = try_spec && off == 0;
+                    a.cool = (dc == nullptr || a.r.cum >= 0) && try_spec && off == 0;
                     if (closing && !a.got.empty()) a.got.back() = a.r.think_end;
                     std::reverse(a.got.begin(), a.got.end());
                     if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
@@ -3058,6 +3058,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         any = any || prow[j] > 1;
                     }
                 }
+                int toks_all = 0;
                 if (failed) cancel_all();
                 else if (!any) {
                     std::vector<int> sv, tv;
@@ -3075,8 +3076,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                    a.counter++);
                             if (closing[(size_t) i]) a.tok = a.r.think_end;
                             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
-                            a.cool = tried[(size_t) i] != 0;   // (its drafter tried and kept none: rests a round)
+                            a.cool = (dc == nullptr || a.r.cum >= 0) && tried[(size_t) i] != 0;
                         }
+                        toks_all = nn;
                         stepped = true;
                     }
                 } else {
@@ -3103,12 +3105,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                 cancel_all();
                                 break;
                             }
+                            toks_all += acc + 1;
                             stepped = i == nn - 1;   // (every verdict taken)
                             if (dc != nullptr && !d.empty()) dc->alone.observe_drafts(confs[(size_t) i].data(), (int) d.size(), acc);
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
-                            a.cool = tried[(size_t) i] && d.empty();
+                            a.cool = (dc == nullptr || a.r.cum >= 0) && tried[(size_t) i] && d.empty();
                             a.got.assign(d.begin(), d.begin() + acc);
                             a.got.push_back(next);
                             if (closing[(size_t) i]) a.got.back() = a.r.think_end;
@@ -3120,7 +3123,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
                     for (const std::vector<int>& d : drafts) rows_all += 1 + (int) d.size();
-                    sp->observe_cost(rows_all, now_ms() - t_step);
+                    sp->observe_cost(rows_all, now_ms() - t_step, (double) toks_all);
                 }
             }
         };
@@ -4856,7 +4859,7 @@ int main(int argc, char** argv) {
                 d_off += off;
                 d_acc += acc;
                 ++rounds;
-                cool = try_spec && off == 0;
+                cool = dc == nullptr && try_spec && off == 0;
                 std::reverse(got.begin(), got.end());
             }
             tok = got.back();
