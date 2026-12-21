@@ -20107,7 +20107,11 @@ class cuda_backend final : public backend {
         const uint64_t kv_full_k_b     = kv_buf_bytes_for(n_ctx_, D_);
         const uint64_t kv_full_v_b     = kv_buf_bytes_for(n_ctx_, Vd_);
         const uint64_t kv_full_i_b     = idx_buf_bytes_for(n_ctx_);
-        const uint64_t kv_full_layer_b = (kv_full_k_b + kv_full_v_b + kv_full_i_b) * (uint64_t) n_seq_max_;
+        const uint64_t seal_aux_layer_b = (kv_mode_ == 3)
+                                              ? (uint64_t) seal4_aux_bytes(1, (int) D_) * (uint64_t) n_seq_max_
+                                              : 0ull;
+        const uint64_t kv_full_layer_b = (kv_full_k_b + kv_full_v_b + kv_full_i_b) * (uint64_t) n_seq_max_ +
+                                         seal_aux_layer_b;
         uint64_t       kv_state_bytes  = kv_full_layer_b;
         uint32_t       n_sparse_trunk  = 0;
         std::vector<uint64_t> layer_cost(n_layer_), layer_mand_cost(n_layer_);
@@ -20616,7 +20620,7 @@ class cuda_backend final : public backend {
                 kv_idx_host_  = kpr.idx_host;
                 const uint64_t new_kv_vram_layer =
                     (kv_buf_bytes_for(kv_res_, D_) + kv_buf_bytes_for(kv_res_, Vd_) +
-                     (kv_idx_host_ ? 0ull : kv_full_i_b)) * (uint64_t) n_seq_max_;
+                     (kv_idx_host_ ? 0ull : kv_full_i_b)) * (uint64_t) n_seq_max_ + seal_aux_layer_b;
                 const uint64_t old_kv_vram_layer = kv_state_bytes;
                 const uint64_t saved_per_layer = old_kv_vram_layer > new_kv_vram_layer
                                                      ? (old_kv_vram_layer - new_kv_vram_layer) : 0ull;
@@ -21065,7 +21069,7 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
-            if (tp_fits && kv_mode_ != 3) {
+            if (tp_fits) {
                 tp_ = true;
                 tp_n_ = N_dev;
                 tp_w_ = tp_w;
@@ -36834,12 +36838,22 @@ class cuda_backend final : public backend {
         uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
         uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+        if (mode == 3) {
+            if (use_d_pos0 || T <= 16) {
+                seal4_append_dev(kv.seal4, w.k, w.v, T, pos0, d_p, 1, (int) D_, st);
+            } else {
+                seal4_append_host(kv.seal4, w.k, w.v, T, pos0, 1, (int) D_, st);
+            }
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+        } else {
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+        }
         NCCK(cudaGetLastError());
 
         run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode);
