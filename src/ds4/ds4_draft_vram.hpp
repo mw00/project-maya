@@ -75,6 +75,19 @@ inline std::vector<size_t> checkpoint_snap_additional_bytes(const std::vector<Sn
     return need;
 }
 
+// Default reserve with late_b == 0 absorbs small startup allocations within spare_b;
+// explicit --vram-reserve or active vram-late keep the full reserve_b.
+inline size_t checkpoint_snap_effective_reserve(size_t reserve_b, size_t late_b, bool reserve_asked,
+                                                size_t spare_b) {
+    if (reserve_asked || late_b > 0 || reserve_b <= spare_b) return reserve_b;
+    return std::max(spare_b, reserve_b - spare_b);
+}
+
+// Unmaterialized drafting scratch reserve; drops to zero once draft/verify have allocated their scratch.
+inline size_t checkpoint_snap_outstanding_draft_reserve(size_t draft_reserve_b, bool draft_warmed) {
+    return draft_warmed ? 0u : draft_reserve_b;
+}
+
 // Compute per-device protected VRAM floor for optional multi-mark checkpoint snapshots:
 // keeps each device's ordinary reserve PLUS the non-snapshot portion of its drafting reserve
 // (draft_reserve minus the single snapshot position already budgeted inside draft_reserve),

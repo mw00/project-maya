@@ -13021,6 +13021,9 @@ struct Model::Impl {
     // measured figure (0: the reserve alone, v1.1.72's plan).
     size_t keep_b(const Dev& d) const { return ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late + d.draft_reserve; }
     int reserve_short_mib = 0;   // (> 0: this start came out short of the reserve; the next keeps this many MiB beside it)
+    bool mtp_warmed = false;     // built-in MTP draft materialized its runtime scratch
+    bool verify_warmed = false;  // speculative verify materialized its runtime scratch
+    bool draft_runtime_warmed() const { return verify_warmed && (g.n_mtp <= 0 || mtp_warmed); }
     std::string late_file() const {
         const char* f = std::getenv("MAYA_DS4_LATE_FILE");
         return f == nullptr ? o.pack + "/vram-late.txt" : std::string(f) == "none" ? "" : f;
@@ -36339,6 +36342,7 @@ struct Model::Impl {
             ++st.draft_reached[k];
             if (k < m) ++st.draft_kept[k];
         }
+        if (n > 0 && !part_link()) verify_warmed = true;
         return true;
     }
 
@@ -36948,9 +36952,16 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
     for (size_t b : add) any_add = any_add || (b > 0);
     if (!any_add) return true;
     const size_t res_b = (size_t) std::max<int64_t>(0, p.o.reserve_mib) << 20;
+    const bool asked = vramlate::asked(p.o.reserve_given, res_b);
+    const bool draft_warm = p.draft_runtime_warmed();
     std::vector<size_t> dev_reserve((size_t) n_devs, res_b);
     std::vector<size_t> dev_draft_reserve((size_t) n_devs, 0u);
-    for (int di = 0; di < n_devs; ++di) dev_draft_reserve[(size_t) di] = p.devs[(size_t) di].draft_reserve;
+    for (int di = 0; di < n_devs; ++di) {
+        dev_reserve[(size_t) di] = checkpoint_snap_effective_reserve(
+            res_b, p.devs[(size_t) di].late, asked || p.devs[(size_t) di].late_room == 0, vramlate::kSpare);
+        dev_draft_reserve[(size_t) di] =
+            checkpoint_snap_outstanding_draft_reserve(p.devs[(size_t) di].draft_reserve, draft_warm);
+    }
     const std::vector<size_t> dev_keep =
         checkpoint_snap_keep_bytes(specs, dev_reserve, dev_draft_reserve, p.g.win, p.win_rb(), p.g.hd);
     std::vector<size_t> dev_free((size_t) n_devs, 0u);
@@ -37124,15 +37135,19 @@ bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err,
-                      [&] { return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n); });
+    const bool ok = pool_guard(p, p0, false, err,
+                               [&] { return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n); });
+    if (ok && !d.empty() && !p.part_link()) p.mtp_warmed = true;
+    return ok;
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
                    int& accepted, int& next, std::string& err, std::vector<int>* accepted_out, int max_out) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err,
-                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, accepted_out, max_out); });
+    const bool ok = pool_guard(p, p0, false, err,
+                               [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, accepted_out, max_out); });
+    if (ok && !d.empty() && !p.part_link()) p.verify_warmed = true;
+    return ok;
 }
 bool Model::has_tree_draft() const { return p_->has_tree_draft(); }
 int Model::last_verify_T() const { return p_->last_vt; }
@@ -37188,7 +37203,15 @@ int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, u
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
                         std::vector<std::vector<float>>& c, std::string& err) {
-    return p_->draft_multi(seqs, ys, n, d, c, err);
+    const bool ok = p_->draft_multi(seqs, ys, n, d, c, err);
+    if (ok && !p_->part_link()) {
+        for (const auto& v : d)
+            if (!v.empty()) {
+                p_->mtp_warmed = true;
+                break;
+            }
+    }
+    return ok;
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {
