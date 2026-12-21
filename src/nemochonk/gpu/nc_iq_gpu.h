@@ -76,6 +76,37 @@ bool iq_gpu_launch_moe_down_grouped_marlin_dp4a(uint32_t type, const uint8_t * W
                                                 const float * wts, const void * xq, const float * xd,
                                                 float * slot_out, bool wave_local, void * stream);
 
+// Load-time MARLIN repack (MAYA_NC_MOE_MARLIN_LOAD=1, default off; CUDA sm_70+ only, Q3_K/Q4_K):
+// the backend transposes every VRAM-resident expert ONCE at load into the MARLIN layout
+// [b][rowtile][128 rows][SBPAD] (SBPAD=112/144) at pitch rep_stride, replacing the legacy buffers
+// (Q4_K: rep_stride == expert_stride, 0% extra VRAM; Q3_K: +1.82%). The two launchers below then
+// run the lean DIRECT/table-backed fast kernel (LEGACY_FB=false) straight over those buffers:
+// no prepare kernel, no per-call repack kernel, no ring pool. table == nullptr -> contiguous
+// eid-indexed repacked tensor at W (pitch rep_stride); table != nullptr -> device table whose
+// entries point at repacked slots (null entry = expert not resident here, output left untouched,
+// matching the legacy grouped kernels). wave_local must be false. Returns false only on
+// unsupported shapes/types or launch failure — callers must NOT fall back to a legacy-layout
+// kernel over repacked buffers (that would read transposed weights).
+bool iq_gpu_marlin_load_enabled();
+bool iq_gpu_marlin_load_supported(uint32_t type, int n_in, int n_out);
+uint64_t iq_gpu_marlin_rep_stride(uint32_t type, int n_in, int n_out);
+// Transpose n_slots legacy experts (pitch src_stride) from src into MARLIN layout at dst
+// (pitch iq_gpu_marlin_rep_stride(type, n_in, n_out), slot-indexed). Async on stream.
+bool iq_gpu_marlin_repack_pool(uint32_t type, const uint8_t * src, uint8_t * dst, uint32_t n_slots,
+                               uint64_t src_stride, int n_in, int n_out, void * stream);
+bool iq_gpu_launch_moe_up_grouped_marlin_load_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                                  uint64_t rep_stride, int n_in, int n_out, int k, int max_u,
+                                                  const int32_t * uniq_eids, const int32_t * exp_off,
+                                                  const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                                  const void * xq, const float * xd, float * y,
+                                                  bool wave_local, void * stream, int cap_exp = 0);
+bool iq_gpu_launch_moe_down_grouped_marlin_load_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                                    uint64_t rep_stride, int n_in, int n_out, int max_u,
+                                                    const int32_t * uniq_eids, const int32_t * exp_off,
+                                                    const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                                    const float * wts, const void * xq, const float * xd,
+                                                    float * slot_out, bool wave_local, void * stream, int cap_exp = 0);
+
 // HIP RDNA3/3.5/4 native BF16 WMMA grouped MoE up / down projections (no-op / throws outside HIP WMMA builds).
 void iq_gpu_launch_moe_up_grouped_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                        uint64_t expert_stride, int n_in, int n_out, int k, int max_u,

@@ -340,6 +340,120 @@ int main() {
         std::printf("  %-5s %s: legacy %.3f ms (%.1f GB/s) | marlin %.3f ms (%.1f GB/s) | %.2f MB streamed\n",
                     nc::type_name(c.type), c.up ? "up  " : "down",
                     leg_ms, streamed_mb / leg_ms, mar_ms, streamed_mb / mar_ms, streamed_mb);
+
+        // Load-time repack path: transpose the whole tensor ONCE (iq_gpu_marlin_repack_pool),
+        // then dispatch the direct fast launch over it (contiguous AND shuffled-table shapes).
+        // Parity is against the same legacy outputs computed above.
+        const uint64_t rep_stride = nc::iq_gpu_marlin_rep_stride(c.type, c.n_in, c.n_out);
+        bool load_ok = rep_stride != 0;
+        if (c.type == nc::T_Q4_K) {
+            load_ok &= (rep_stride == c.expert_stride);
+        } else {
+            load_ok &= (rep_stride == (uint64_t) (c.n_in >> 8) * (uint64_t) (c.n_out >> 7) * 128ull * 112ull);
+        }
+        DevBuf d_rep((size_t) n_exp * (size_t) rep_stride);
+        load_ok &= nc::iq_gpu_marlin_repack_pool(c.type, W, (uint8_t *) d_rep.ptr, (uint32_t) n_exp,
+                                                 c.expert_stride, c.n_in, c.n_out, nullptr);
+        nc::iq_gpu_sync();
+        load_ok &= nc::iq_gpu_marlin_load_supported(c.type, c.n_in, c.n_out);
+        if (!load_ok) {
+            std::fprintf(stderr, "FAIL marlin-load repack (%s, %s) rep_stride=%llu expert_stride=%llu\n",
+                         nc::type_name(c.type), c.up ? "up" : "down",
+                         (unsigned long long) rep_stride, (unsigned long long) c.expert_stride);
+            ok = false;
+            continue;
+        }
+        DevBuf d_y_load((size_t) n_pairs * (size_t) c.n_out * sizeof(float));
+        bool lok = false;
+        if (c.up) {
+            lok = nc::iq_gpu_launch_moe_up_grouped_marlin_load_dp4a(
+                c.type, (const uint8_t *) d_rep.ptr, nullptr, rep_stride, c.n_in, c.n_out, k, n_uniq,
+                (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr, (float *) d_y_load.ptr, false, nullptr, n_exp);
+        } else {
+            lok = nc::iq_gpu_launch_moe_down_grouped_marlin_load_dp4a(
+                c.type, (const uint8_t *) d_rep.ptr, nullptr, rep_stride, c.n_in, c.n_out, n_uniq,
+                (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                (const float *) d_wts.ptr,
+                (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr, (float *) d_y_load.ptr, false, nullptr, n_exp);
+        }
+        nc::iq_gpu_sync();
+        if (!lok) {
+            std::fprintf(stderr, "FAIL marlin-load contiguous launch (%s, %s)\n",
+                         nc::type_name(c.type), c.up ? "up" : "down");
+            ok = false;
+            continue;
+        }
+        std::vector<float> h_load(n_out_elems);
+        nc::iq_gpu_d2h(h_load.data(), d_y_load.ptr, n_out_elems * sizeof(float));
+        {
+            const Stats stl = compare(h_load, h_leg);
+            const bool pok = (stl.rms_rel <= 1e-4f) && (stl.max_abs <= 1e-2f * stl.rms_ref + 1e-3f);
+            std::printf("  %-5s %s marlin-load(contig): rms_rel=%.3e max_abs=%.3e %s\n",
+                        nc::type_name(c.type), c.up ? "up  " : "down", stl.rms_rel, stl.max_abs,
+                        pok ? "PASS" : "FAIL");
+            ok &= pok;
+        }
+
+        // Table-backed shape (PP): repacked pool slots in REVERSED expert order behind a device
+        // table (slot = n_exp-1-eid), mimicking a VRAM pool whose slot order differs from eid.
+        {
+            std::vector<uint8_t> h_rev(c.h_W_freeze.size());
+            const size_t estr = (size_t) c.expert_stride;
+            for (int e = 0; e < n_exp; ++e) {
+                std::memcpy(h_rev.data() + (size_t) (n_exp - 1 - e) * estr,
+                            c.h_W_freeze.data() + (size_t) e * estr, estr);
+            }
+            DevBuf d_rev(h_rev.size());
+            nc::iq_gpu_h2d(d_rev.ptr, h_rev.data(), h_rev.size());
+            DevBuf d_rep_tab((size_t) n_exp * (size_t) rep_stride);
+            DevBuf d_tab((size_t) n_exp * sizeof(void *));
+            std::vector<const uint8_t *> h_tab((size_t) n_exp);
+            for (int e = 0; e < n_exp; ++e) {
+                h_tab[(size_t) e] = (const uint8_t *) d_rep_tab.ptr + (size_t) (n_exp - 1 - e) * (size_t) rep_stride;
+            }
+            nc::iq_gpu_h2d(d_tab.ptr, h_tab.data(), h_tab.size() * sizeof(void *));
+            lok = nc::iq_gpu_marlin_repack_pool(c.type, (const uint8_t *) d_rev.ptr, (uint8_t *) d_rep_tab.ptr,
+                                                (uint32_t) n_exp, c.expert_stride, c.n_in, c.n_out, nullptr);
+            nc::iq_gpu_sync();
+            if (!lok) {
+                std::fprintf(stderr, "FAIL marlin-load table repack (%s, %s)\n",
+                             nc::type_name(c.type), c.up ? "up" : "down");
+                ok = false;
+                continue;
+            }
+            DevBuf d_y_tab((size_t) n_pairs * (size_t) c.n_out * sizeof(float));
+            if (c.up) {
+                lok = nc::iq_gpu_launch_moe_up_grouped_marlin_load_dp4a(
+                    c.type, nullptr, (const uint8_t * const *) d_tab.ptr, rep_stride, c.n_in, c.n_out, k, n_uniq,
+                    (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                    (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                    (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr, (float *) d_y_tab.ptr, false, nullptr, n_exp);
+            } else {
+                lok = nc::iq_gpu_launch_moe_down_grouped_marlin_load_dp4a(
+                    c.type, nullptr, (const uint8_t * const *) d_tab.ptr, rep_stride, c.n_in, c.n_out, n_uniq,
+                    (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                    (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                    (const float *) d_wts.ptr,
+                    (const int8_t *) d_xq.ptr, (const float *) d_xd.ptr, (float *) d_y_tab.ptr, false, nullptr, n_exp);
+            }
+            nc::iq_gpu_sync();
+            if (!lok) {
+                std::fprintf(stderr, "FAIL marlin-load table launch (%s, %s)\n",
+                             nc::type_name(c.type), c.up ? "up" : "down");
+                ok = false;
+                continue;
+            }
+            nc::iq_gpu_d2h(h_load.data(), d_y_tab.ptr, n_out_elems * sizeof(float));
+            const Stats stt = compare(h_load, h_leg);
+            const bool pok = (stt.rms_rel <= 1e-4f) && (stt.max_abs <= 1e-2f * stt.rms_ref + 1e-3f);
+            std::printf("  %-5s %s marlin-load(table): rms_rel=%.3e max_abs=%.3e %s\n",
+                        nc::type_name(c.type), c.up ? "up  " : "down", stt.rms_rel, stt.max_abs,
+                        pok ? "PASS" : "FAIL");
+            ok &= pok;
+        }
     }
 
     std::printf("nc_test_marlin_dp4a: %s\n", ok ? "PASS" : "FAIL");
