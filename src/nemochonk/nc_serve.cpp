@@ -1448,6 +1448,7 @@ struct serve_session::impl {
     // Budgeted mixed scheduling for multi_round (opt-in; seeded from serve_options, MAYA_NC_* env read
     // once in the ctor). All off/0: legacy round (full prefill_chunk per prompting slot, then decode).
     bool    sched_decode_first   = false;
+    int64_t sched_decode_burst   = 1;  // decode steps per round when decode_first is on (MAYA_NC_DECODE_BURST)
     int64_t sched_prefill_budget = 0;  // per-round prompt-token cap across slots (0: unlimited)
     int64_t sched_mixed_chunk    = 0;  // per-chunk cap while any slot decodes (0: opt.prefill_chunk)
     size_t  sched_cursor         = 0;  // next prompting slot to serve first (round-robin fairness)
@@ -1502,6 +1503,7 @@ struct serve_session::impl {
         if (std::getenv("MAYA_NC_DECODE_FIRST") != nullptr) {
             sched_decode_first = env_sched_flag("MAYA_NC_DECODE_FIRST");
         }
+        sched_decode_burst   = std::max<int64_t>(1, env_sched_i64("MAYA_NC_DECODE_BURST", 1));
         sched_prefill_budget = env_sched_i64("MAYA_NC_PREFILL_BUDGET", sched_prefill_budget);
         sched_mixed_chunk    = env_sched_i64("MAYA_NC_MIXED_CHUNK", sched_mixed_chunk);
         if (const char * bp = std::getenv("MAYA_NC_BATCH_PREFILL")) {
@@ -3150,7 +3152,14 @@ struct serve_session::impl {
     // finishes its prompt in this round's prompt phase emits its first token next round.
     void multi_round() {
         if (sched_decode_first) {
-            multi_decode_phase();
+            for (int64_t b = 0; b < sched_decode_burst; ++b) {
+                bool any_dec = false;
+                for (auto & sp : slots) {
+                    if (sp->rid >= 0 && sp->ph == mslot::ph::decode) { any_dec = true; break; }
+                }
+                if (!any_dec) { break; }
+                multi_decode_phase();
+            }
             multi_prompt_phase();
         } else {
             multi_prompt_phase();

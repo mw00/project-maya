@@ -26376,7 +26376,8 @@ class cuda_backend final : public backend {
             const size_t bflg_b   = (size_t) 2 * (size_t) tp_n_ * (size_t) kArSlots * (size_t) kArBlocks * 8u * sizeof(uint32_t);
             size_t bcast_elems = 0;
             auto recompute_ar_sizes = [&]() {
-                ar_mapped_cap = (size_t) ((!ar_p2p_ && !ar_hier_ && ar_f16_) ? std::min(batch_max_, 32) : batch_max_);
+                ar_mapped_cap = (size_t) ((!ar_p2p_ && !ar_hier_ && ar_f16_) ? std::min(batch_max_, 1024) : batch_max_);
+                ar_mapped_cap_ = ar_mapped_cap;
                 ar_elems = ar_mapped_cap * (size_t) std::max<int64_t>({S_ * E_, L_ + E_, 1});
                 ar_f4    = (ar_elems + 3u) / 4u;
                 rows_b   = (size_t) tp_n_ * (size_t) kArSlots * ar_f4 * ar_esize;
@@ -28813,7 +28814,7 @@ class cuda_backend final : public backend {
             if (token_embd_on_host_ || layers_tp_.empty() || batch_max_ < 2) {
                 return 0;
             }
-            return batch_max_;
+            return std::min<int64_t>(batch_max_, ar_mapped_cap_ > 0 ? (int64_t) ar_mapped_cap_ : (int64_t) batch_max_);
         }
         if (layers_.empty() || layers_[0].di != 0 || batch_max_ < 2) {
             return 0;
@@ -29225,6 +29226,8 @@ class cuda_backend final : public backend {
             kv.n = sp.pos0 + sp.n;
             Workspace w2 = w;
             w2.qkv       = w.qkv + (size_t) sp.row0 * (size_t) qdim;
+            w2.k         = w.k + (size_t) sp.row0 * (size_t) D_;
+            w2.v         = w.v + (size_t) sp.row0 * (size_t) Vd_;
             w2.idx_q     = w.idx_q + (size_t) sp.row0 * (size_t) iqdim;
             w2.idx_w     = w.idx_w + (size_t) sp.row0 * (size_t) Ih_;
             w2.attn_out  = w.attn_out + (size_t) sp.row0 * (size_t) adim;
@@ -29398,6 +29401,8 @@ class cuda_backend final : public backend {
                         kv.n = sp.pos0 + sp.n;
                         Workspace w2 = w;
                         w2.qkv        = w.qkv      + (size_t) sp.row0 * (size_t) qdim_loc;
+                        w2.k          = w.k        + (size_t) sp.row0 * (size_t) D_;
+                        w2.v          = w.v        + (size_t) sp.row0 * (size_t) Vd_;
                         w2.idx_q      = w.idx_q    + (size_t) sp.row0 * (size_t) iqdim;
                         w2.idx_w      = w.idx_w    + (size_t) sp.row0 * (size_t) Ih_;
                         w2.attn_out   = w.attn_out + (size_t) sp.row0 * (size_t) adim_loc;
@@ -30902,6 +30907,7 @@ class cuda_backend final : public backend {
     std::vector<double> tp_w_;
     TpArBuf ar_buf_{};
     uint32_t ar_seq_base_ = 0;
+    size_t   ar_mapped_cap_ = 0;
     float * h_ar_out_ = nullptr;
     float * d_ar_out_ = nullptr;
     uint32_t * h_ar_fout_ = nullptr;
