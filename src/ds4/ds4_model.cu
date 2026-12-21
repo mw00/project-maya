@@ -1153,6 +1153,7 @@ struct Chunk {
                                                        // columns where it landed, DMA'd as one run (flow_copy)
         int64_t after = -1;                            // (layer-major) the items up to this one read first
         int sto = -1;                                  // (the RAM store) its slot, pinned while copied out of it
+        bool sto_dma = false;                          // (DS4_FLOW_PIN_DMA) DMA'd straight from pinned store slot
         int cps = -1;                                  // (DS4_FLOW_COPY_DMA, NH parts) its copy's slot: each matrix's
                                                        // rows DMA'd from the NUMA part holding them (flow_copy_parts)
         std::atomic<int> left{0};                      // parts still being read
@@ -1178,7 +1179,9 @@ struct Chunk {
     int *bc_pin = nullptr, *bc_dev = nullptr;
     uint64_t n_batch = 0;
     double wait_ms = 0;                      // the compute waiting for a read
-    uint64_t it_file = 0, it_ram = 0, it_spec = 0, it_spec_unused = 0;
+    uint64_t n_stage = 0, it_file = 0, it_ram = 0, it_spec = 0, it_spec_unused = 0;
+    uint64_t it_pin_dma = 0, it_ram_memcpy = 0;
+    std::vector<int> sto_ring;               // (DS4_FLOW_PIN_DMA) ring slot -> pinned store slot held until ring_fill
     uint64_t io_d0 = 0, io_b0 = 0;           // io's unbuffered / buffered bytes when the run started
     uint64_t it_helper = 0, io_h0 = 0;       // (DS4_FLOW_HELPER) items out of the helper's pool; io's bytes of
                                              // them when the run started
@@ -10445,6 +10448,12 @@ struct Model::Impl {
     }
     bool flow_reset_storage(Chunk& c) {
         if (!flow_retire(c)) return false;
+        for (int& sid : c.sto_ring)
+            if (sid >= 0) {
+                store->unpin(sid);
+                sid = -1;
+            }
+        c.sto_ring.assign((size_t) c.ring_n, -1);
         for (Chunk::Item& it : c.items) {
             if (!flow_unpin(it)) {
                 mark_drain_broken();
@@ -10453,7 +10462,7 @@ struct Model::Impl {
         }
         c.items.clear();
         c.base = c.n_read = c.n_dma = c.n_comp = 0;
-        c.n_file = 0;
+        c.n_file = c.n_stage = 0;
         std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
         return true;
     }
@@ -10478,20 +10487,43 @@ struct Model::Impl {
                 if (wait) break;
             }
             if (it.stage >= 0) {
-                const int64_t prev = c.stage_item[(size_t) it.stage];
+                static const bool flow_pin_dma = [] {
+                    const char* v = std::getenv("DS4_FLOW_PIN_DMA");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                const Layer& l = L[(size_t) it.il];
+                const bool ex3 = flow_exl3_ok(l);
+                if (ex3 && it.sto < 0 && store_flow && it.ram == nullptr && it.hsrc == nullptr && store_reads(l, it.e)) {
+                    it.sto = store->acquire(l.il, it.e);
+                    if (flow_pin_dma && it.sto >= 0 && it.keep == nullptr && store->is_pinned_slot(it.sto)) {
+                        it.src[0] = store->mat_of(it.sto, 0);
+                        it.src[1] = it.src[2] = nullptr;
+                        it.sto_dma = true;
+                        it.stage = -1;
+                        it.left.store(0, std::memory_order_release);
+                        if (c.it_file > 0) --c.it_file;
+                        ++c.it_ram;
+                        ++c.it_pin_dma;
+                        ++c.n_read;
+                        continue;
+                    }
+                }
+                const int st = ex3 ? (int) (c.n_stage % (uint64_t) c.S) : it.stage;
+                const int64_t prev = c.stage_item[(size_t) st];
                 if (prev >= 0) {
                     if ((size_t) prev >= c.n_dma) break;
-                    const cudaError_t q = cudaEventQuery(c.stage_ev[(size_t) it.stage]);
+                    const cudaError_t q = cudaEventQuery(c.stage_ev[(size_t) st]);
                     if (q == cudaErrorNotReady) break;
                     CK(q);
                 }
-                c.stage_item[(size_t) it.stage] = (int64_t) c.n_read;
-                const Layer& l = L[(size_t) it.il];
-                uint8_t* sb = c.stage + (size_t) it.stage * c.stage_stride;
-                if (flow_exl3_ok(l)) {
+                if (ex3) {
+                    it.stage = st;
+                    ++c.n_stage;
+                }
+                c.stage_item[(size_t) st] = (int64_t) c.n_read;
+                uint8_t* sb = c.stage + (size_t) st * c.stage_stride;
+                if (ex3) {
                     const Exl3FlatLayer& fl = exl3_flat.layers[(size_t) l.il];
-                    if (store_flow && it.ram == nullptr && it.hsrc == nullptr && store_reads(l, it.e))
-                        it.sto = store->acquire(l.il, it.e);
                     int nj = 0;
                     if (it.ram != nullptr) {
                         IoQueue::Job& j = jobs[nj++];
@@ -10533,6 +10565,7 @@ struct Model::Impl {
                         }
                         if (c.it_file > 0) --c.it_file;
                         ++c.it_ram;
+                        ++c.it_ram_memcpy;
                     } else {
                         const uint64_t len0 = std::min<uint64_t>(fl.blob_bytes, fl.split_bytes);
                         const uint64_t len1 = fl.blob_bytes > len0 ? fl.blob_bytes - len0 : 0;
@@ -10546,6 +10579,7 @@ struct Model::Impl {
                         j0.left = &it.left;
                         j0.bad = &it.bad;
                         j0.keep = it.keep;
+                        j0.tag = 0;
                         if (exl3_flat.n_parts == 2 && len1 > 0) {
                             IoQueue::Job& j1 = jobs[nj++];
                             j1 = IoQueue::Job{};
@@ -10557,6 +10591,7 @@ struct Model::Impl {
                             j1.left = &it.left;
                             j1.bad = &it.bad;
                             j1.keep = it.keep != nullptr ? it.keep + fl.split_bytes : nullptr;
+                            j1.tag = 1;
                         }
                     }
                     it.src[0] = sb;
@@ -10670,13 +10705,24 @@ struct Model::Impl {
         while (c.n_dma < c.n_read && c.n_dma < c.n_comp + R) {
             Chunk::Item& it = fit(c, c.n_dma);
             if (it.left.load(std::memory_order_acquire) != 0) break;
-            flow_unpin(it);   // (copied out of the store's slot by now)
+            if (!it.sto_dma) flow_unpin(it);   // (copied out of the store's slot by now)
             if (it.bad.load(std::memory_order_acquire)) {
                 err = "reading layer " + std::to_string(it.il) + " expert " + std::to_string(it.e) +
                       " from the model's files failed";
                 return false;
             }
             const size_t r = c.n_dma % R;
+            if (r < c.sto_ring.size() && c.sto_ring[r] >= 0) {
+                const cudaError_t q = cudaEventQuery(c.ring_fill[r]);
+                if (q == cudaErrorNotReady) break;
+                CK(q);
+                store->unpin(c.sto_ring[r]);
+                c.sto_ring[r] = -1;
+            }
+            if (it.sto_dma && c.sto_ring.size() != R) {
+                err = "flow sto_ring size mismatch";
+                return false;
+            }
             if (c.n_dma >= R) CK(cudaStreamWaitEvent(c.cs, c.ring_free[r], 0));
             const Layer& l = L[(size_t) it.il];
             if (it.hsrc != nullptr && flow_check_now) {   // (DS4_FLOW_HELPER_CHECK: this run compares every one)
@@ -10692,6 +10738,10 @@ struct Model::Impl {
                 return false;
             }
             CK(cudaEventRecord(c.ring_fill[r], c.cs));
+            if (it.sto_dma) {
+                c.sto_ring[r] = it.sto;
+                it.sto = -1;
+            }
             if (it.stage >= 0) CK(cudaEventRecord(c.stage_ev[(size_t) it.stage], c.cs));
             c.stream_bytes += (double) unit(member(l, it.mi));
             ++c.n_dma;
@@ -29146,8 +29196,40 @@ struct Model::Impl {
                 trunk_participant = trunk_participant || member(L[(size_t) il], m).dev == di;
         struct AtEnd {   // (Model::where: every way out of the run)
             Chunk& c;
-            ~AtEnd() { c.at.store("its part of the run ended", std::memory_order_relaxed); }
-        } at_end_{c};
+            ExpertStore* st;
+            int dev_id;
+            ~AtEnd() {
+                if (c.flow && st != nullptr) {
+                    bool any_ring = false, any_item = false;
+                    for (int sid : c.sto_ring) any_ring = any_ring || sid >= 0;
+                    for (const Chunk::Item& it : c.items)
+                        any_item = any_item || (it.sto >= 0 && it.left.load(std::memory_order_acquire) == 0);
+                    if (any_ring || any_item) {
+                        int prev_dev = -1;
+                        cudaGetDevice(&prev_dev);
+                        const cudaError_t set_err = cudaSetDevice(dev_id);
+                        const cudaError_t sy = set_err == cudaSuccess ? cudaStreamSynchronize(c.cs) : set_err;
+                        if (sy == cudaSuccess) {
+                            for (int& sid : c.sto_ring)
+                                if (sid >= 0) {
+                                    st->unpin(sid);
+                                    sid = -1;
+                                }
+                            for (Chunk::Item& it : c.items)
+                                if (it.sto >= 0 && it.left.load(std::memory_order_acquire) == 0) {
+                                    st->unpin(it.sto);
+                                    it.sto = -1;
+                                }
+                        } else {
+                            std::fprintf(stderr, "ds4: WARNING: flow AtEnd sync failed (%s); keeping store slots pinned\n",
+                                         cudaGetErrorString(sy));
+                        }
+                        if (prev_dev >= 0 && prev_dev != dev_id) cudaSetDevice(prev_dev);
+                    }
+                }
+                c.at.store("its part of the run ended", std::memory_order_relaxed);
+            }
+        } at_end_{c, store.get(), d.id};
         c.at_k.store(-1, std::memory_order_relaxed);
         c.at_il.store(-1, std::memory_order_relaxed);
         c.at.store("starting a run of chunks", std::memory_order_relaxed);
@@ -29188,6 +29270,11 @@ struct Model::Impl {
             c.spec_k = c.spec_il = -1;
             c.wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = c.it_helper = c.chk_n = 0;
+            c.it_pin_dma = c.it_ram_memcpy = 0;
+            if (c.io) {
+                c.io->set_prof(o.verbose || std::getenv("DS4_FLOW_STATS") != nullptr);
+                c.io->reset_prof();
+            }
             c.lc_il = -1;
             c.lc_used = 0;
             c.lc_first = c.lc_chk = 0;
@@ -33029,6 +33116,11 @@ struct Model::Impl {
                              (unsigned long long) c.it_file, fb, fb / std::max(1e-3, ms / 1000.0), db, bb,
                              (unsigned long long) c.it_ram, rb, hps, lcs, (unsigned long long) c.it_spec,
                              (unsigned long long) c.it_spec_unused, c.wait_ms);
+                if (c.it_pin_dma > 0 || c.it_ram_memcpy > 0 || c.io)
+                    std::fprintf(stderr, "ds4 prompt io, CUDA%d: pin_dma=%llu ram_memcpy=%llu %s\n",
+                                 devs[di].id, (unsigned long long) c.it_pin_dma,
+                                 (unsigned long long) c.it_ram_memcpy,
+                                 c.io ? c.io->prof_summary().c_str() : "");
             }
         }
         if (flow_check_now)   // (DS4_FLOW_HELPER_CHECK: each member's line, the run's every pool item compared)
