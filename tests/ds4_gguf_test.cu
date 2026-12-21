@@ -3830,6 +3830,112 @@ int main(int argc, char** argv) {
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc >= 6 && std::strcmp(argv[1], "--ar4") == 0) {
+        namespace sd = maya::ds4;
+        const int devs[4] = {std::atoi(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), std::atoi(argv[5])};
+        const int max_rows = argc >= 7 ? std::atoi(argv[6]) : 8;
+        const int D = 7168;
+        const int p2p = std::getenv("DS4_AR_P2P") != nullptr ? std::atoi(std::getenv("DS4_AR_P2P")) : 0;
+        const int f16 = std::getenv("DS4_AR_F16") != nullptr ? std::atoi(std::getenv("DS4_AR_F16")) : 0;
+        const int bf16 = (std::getenv("DS4_AR_BF16_DECODE") != nullptr && std::atoi(std::getenv("DS4_AR_BF16_DECODE")) != 0) ||
+                         (std::getenv("MAYA_DS4_AR_BF16_DECODE") != nullptr && std::atoi(std::getenv("MAYA_DS4_AR_BF16_DECODE")) != 0) ? 1 : 0;
+        const size_t nmax = (size_t) max_rows * D;
+        auto hm = [&](size_t bytes) {
+            void* v = nullptr;
+            if (p2p == 0) {
+                CU(cudaHostAlloc(&v, bytes + 64, cudaHostAllocMapped | cudaHostAllocPortable));
+                std::memset(v, 0, bytes + 64);
+                return v;
+            }
+            for (int m = 1; m < 4; ++m) {
+                CU(cudaSetDevice(devs[m]));
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(devs[0], 0);
+                if (pe == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                else CU(pe);
+            }
+            CU(cudaSetDevice(devs[0]));
+#if defined(MAYA_USE_HIP)
+            if (hipExtMallocWithFlags(&v, bytes + 64, hipDeviceMallocUncached) != hipSuccess) CU(cudaMalloc(&v, bytes + 64));
+#else
+            CU(cudaMalloc(&v, bytes + 64));
+#endif
+            CU(cudaMemset(v, 0, bytes + 64));
+            CU(cudaDeviceSynchronize());
+            return v;
+        };
+        auto hfree = [&](void* v) {
+            if (p2p == 0) CU(cudaFreeHost(v));
+            else CU(cudaFree(v));
+        };
+        sd::ArGroup a;
+        a.nm = 4;
+        a.slots = 2;
+        a.stride = nmax;
+        a.data = (float*) hm(4 * 2 * nmax * 4);
+        a.sums = (float*) hm(2 * nmax * 4);
+        a.bflags = (unsigned*) hm((size_t) 8 * 2 * sd::kArBlocks * 8 * 4);
+        float* x[4];
+        cudaStream_t st[4];
+        for (int m = 0; m < 4; ++m) {
+            CU(cudaSetDevice(devs[m]));
+            CU(cudaMalloc(&x[m], nmax * 4));
+            CU(cudaStreamCreate(&st[m]));
+        }
+        unsigned seq = 0;
+        int bad = 0;
+        for (int r : {1, 2, 4, 8}) {
+            if (r > max_rows) continue;
+            const size_t n = (size_t) r * D;
+            double sum_ms = 0.0;
+            for (int round = 0; round < 5; ++round) {
+                std::vector<float> p[4], out[4];
+                for (int m = 0; m < 4; ++m) {
+                    p[m].resize(n);
+                    for (size_t i = 0; i < n; ++i) p[m][i] = frand(2.0f);
+                }
+                const unsigned sq = ++seq;
+                double ms[4] = {0, 0, 0, 0};
+                std::thread th[4];
+                for (int m = 0; m < 4; ++m) {
+                    th[m] = std::thread([&, m] {
+                        CU(cudaSetDevice(devs[m]));
+                        CU(cudaMemcpyAsync(x[m], p[m].data(), n * 4, cudaMemcpyHostToDevice, st[m]));
+                        CU(cudaStreamSynchronize(st[m]));
+                        const auto t0 = std::chrono::steady_clock::now();
+                        sd::allreduce(x[m], (int) n, a, m, sq, nullptr, st[m]);
+                        CU(cudaStreamSynchronize(st[m]));
+                        ms[m] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        out[m].resize(n);
+                        CU(cudaMemcpy(out[m].data(), x[m], n * 4, cudaMemcpyDeviceToHost));
+                    });
+                }
+                for (auto& t : th) t.join();
+                sum_ms += *std::max_element(ms, ms + 4);
+                const float ref_tol = (f16 || bf16) ? 5e-2f : 1e-4f;
+                for (size_t i = 0; i < n; ++i) {
+                    const float ref = p[0][i] + p[1][i] + p[2][i] + p[3][i];
+                    if (std::fabs(out[0][i] - ref) > ref_tol) ++bad;
+                    for (int m = 1; m < 4; ++m) {
+                        if (std::memcmp(&out[0][i], &out[m][i], 4) != 0) ++bad;
+                    }
+                }
+            }
+            const double us = (sum_ms / 5.0) * 1000.0;
+            std::printf("--ar4 rows=%d D=%d p2p=%d f16=%d bf16=%d: %.1f us/ar (x122 = %.2f ms/win), bad=%d\n",
+                        r, D, p2p, f16, bf16, us, (us * 122.0) / 1000.0, bad);
+        }
+        for (int m = 0; m < 4; ++m) {
+            CU(cudaSetDevice(devs[m]));
+            CU(cudaFree(x[m]));
+            CU(cudaStreamDestroy(st[m]));
+        }
+        if (p2p != 0) CU(cudaSetDevice(devs[0]));
+        hfree(a.data);
+        hfree(a.sums);
+        hfree(a.bflags);
+        std::printf("%s (%d bad)\n", bad ? "FAILED" : "ALL OK", bad);
+        return bad ? 1 : 0;
+    }
     if (argc >= 4 && std::strcmp(argv[1], "--ar") == 0) {   // <device> <device> [rows]: a group of two's all-reduce
         test_ar2(std::atoi(argv[2]), std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 30720);
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);

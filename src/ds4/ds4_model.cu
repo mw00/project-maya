@@ -3830,9 +3830,10 @@ struct Model::Impl {
         // and stores: ar2_kernel spun forever on a pair of them, whichever side held the buffers, even 64 KB of them)
         bool reach = true;
 #if defined(MAYA_USE_HIP)
-        // (#809: with the BAR read right, AMD cards engage the peer buffers and the first request hangs in ar2_kernel on
-        // a 2x RX 7900 XTX pair; until that is understood they stay host-mapped, as they did while the BAR read as 0)
-        reach = false;
+        // (#809: keep default false on AMD unless MAYA_DS4_AR_P2P_HIP=1 opts into uncached HIP P2P)
+        static const bool hip_p2p =
+            std::getenv("MAYA_DS4_AR_P2P_HIP") != nullptr && std::atoi(std::getenv("MAYA_DS4_AR_P2P_HIP")) != 0;
+        reach = hip_p2p;
 #endif
         for (int m : G.mem) {
             int can = 0;
@@ -3946,11 +3947,20 @@ struct Model::Impl {
                     if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) ok = false;
                 }
                 cudaSetDevice(b.home);
+#if defined(MAYA_USE_HIP)
+                if (ok && (hipExtMallocWithFlags(&v, b.bytes, hipDeviceMallocUncached) != hipSuccess ||
+                           cudaMemset(v, 0, b.bytes) != cudaSuccess)) {
+                    (void) cudaGetLastError();
+                    if (v != nullptr) cudaFree(v);
+                    v = nullptr;
+                }
+#else
                 if (ok && (cudaMalloc(&v, b.bytes) != cudaSuccess || cudaMemset(v, 0, b.bytes) != cudaSuccess)) {
                     (void) cudaGetLastError();
                     if (v != nullptr) cudaFree(v);
                     v = nullptr;
                 }
+#endif
             }
             if (v == nullptr) {
                 kept += b.bytes;
