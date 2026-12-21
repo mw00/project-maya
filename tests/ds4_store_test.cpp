@@ -160,12 +160,14 @@ struct Mk {
     bool direct = true;
     Gate* gate = nullptr;
     std::function<uint64_t()> avail;
+    int max_guess_inflight = 0;
 };
 bool make_store(const Model& m, const Mk& k, ExpertStore& st) {
     ExpertStore::Cfg c;
     c.chunk_slots = k.chunk;
     c.policy = k.policy;
     c.readers = k.readers;
+    c.max_guess_inflight = k.max_guess_inflight;
     c.ram_avail = k.avail;
     if (k.gate != nullptr) c.before_read = [g = k.gate](const ExpertStore::ReadNote& n) { g->hook(n); };
     // (the slot's size first: a store of one slot says it)
@@ -794,6 +796,57 @@ int main(int argc, char** argv) {
         while (st.next(h, out, true)) {}
         st.release(h);
         EXPECT(st.has(0, 1) && st.has(0, 3) && !st.has(0, 2));
+    }
+    {   // kHyp guess eviction protects freshly-touched slots, evicts aged cold slots, and recycles unused guesses first.
+        Mk k;
+        k.slots = 16;
+        k.chunk = 16;
+        k.policy = ExpertStore::kHyp;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        std::vector<std::pair<int, int>> list;
+        std::vector<float> heats;
+        for (int l = 0; l < 2; ++l)
+            for (int e = 0; e < 8; ++e) { list.push_back({l, e}); heats.push_back(2.0f); }
+        EXPECT(st.preload(list, 0, &heats) == 16);
+        for (int t = 0; t < 8; ++t) {
+            int s = st.acquire(0, 0, true);
+            EXPECT(s >= 0);
+            st.unpin(s);
+        }
+        EXPECT(st.guess(2, 0));
+        EXPECT(wait_for([&] { return st.has(2, 0); }));
+        EXPECT(st.has(0, 0));
+        EXPECT(st.guess(2, 1));
+        EXPECT(wait_for([&] { return st.has(2, 1); }));
+        EXPECT(st.counts().guess_wasted.load() >= 1);
+    }
+    {   // max_guess_inflight holds guess reads until in-flight demand reads finish.
+        Gate gate;
+        gate.close(0, 0);
+        Mk k;
+        k.slots = 16;
+        k.chunk = 16;
+        k.readers = 4;
+        k.gate = &gate;
+        k.max_guess_inflight = 2;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        const int d = 0;
+        ExpertStore::Hold h;
+        st.begin(0, &d, 1, h);
+        EXPECT(wait_for([&] { return gate.count() >= 1; }));
+        EXPECT(st.guess(1, 0));
+        EXPECT(st.guess(1, 1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        int guess_seen = 0;
+        for (const auto& n : gate.seen()) if (n.guess) ++guess_seen;
+        EXPECT(guess_seen == 0);
+        gate.open(0, 0);
+        std::vector<int> out;
+        while (st.next(h, out, true)) {}
+        st.release(h);
+        EXPECT(wait_for([&] { return st.has(1, 0) && st.has(1, 1); }));
     }
     test_shrink(m);
     test_split(m);

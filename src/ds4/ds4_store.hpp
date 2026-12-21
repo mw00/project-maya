@@ -92,6 +92,7 @@ public:
         std::function<uint8_t*(void*, size_t)> map_chunk;   // optional: pin & map chunk for GPU zero-copy -> device ptr
         std::function<void(void*)> unmap_chunk;             // optional: unpin chunk before os::anon_free
         size_t pin_budget = 0;                              // optional max bytes to pin (0: unlimited)
+        int max_guess_inflight = 0;                         // 0: unlimited; >0: cap guess reads & run only when demand_inflight==0
     };
     /// counters (any thread): asks served from a slot, asks read (or not: no_slot), the lookahead's guesses (asked for
     /// later, given up unasked, dropped unread), slots given up for another expert, reads failed, experts put, bytes
@@ -527,6 +528,10 @@ public:
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (where_[(size_t) layer][(size_t) e] >= 0) return false;
+        if (cfg_.max_guess_inflight > 0) {
+            std::lock_guard<std::mutex> qk(q_mu_);
+            if (guess_q_.size() >= (size_t) cfg_.max_guess_inflight * 4) return false;
+        }
         const int s = take_slot(cls_of_[(size_t) layer], true, true);
         if (s < 0) return false;
         fill(s, layer, e, true, 0, false);
@@ -978,10 +983,10 @@ private:
     }
     int victim(int k, bool for_guess = false) {
         SClass& sc = classes_[(size_t) k];
-        if (cfg_.policy == kHyp && !for_guess && sc.nalloc > 0) {
+        if (cfg_.policy == kHyp && sc.nalloc > 0) {
             const int n_sample = std::max(1, std::min(256, cfg_.hyp_k));
-            int best = -1;
-            float bs = 0.0f;
+            int best = -1, best_g = -1;
+            float bs = 0.0f, bgs = 0.0f;
             for (int i = 0; i < n_sample; ++i) {
                 hyp_rng_ ^= hyp_rng_ << 13;
                 hyp_rng_ ^= hyp_rng_ >> 7;
@@ -994,11 +999,24 @@ private:
                 }
                 if (sp.state == kReady && sp.pin == 0) {
                     const float scv = hyp_score(sp);
+                    if (for_guess && sp.guess && (best_g < 0 || scv < bgs)) {
+                        best_g = s;
+                        bgs = scv;
+                    }
                     if (best < 0 || scv < bs) {
                         best = s;
                         bs = scv;
                     }
                 }
+            }
+            if (for_guess) {
+                if (best_g >= 0) return best_g;
+                if (best >= 0) {
+                    const Slot& sb = slots_[(size_t) best];
+                    const uint64_t age = ask_clock_ >= sb.last_ask ? ask_clock_ - sb.last_ask + 1 : 1;
+                    if (age * 8 >= sc.nalloc || heat_[(size_t) sb.layer][(size_t) sb.e] < 1.0f) return best;
+                }
+                return -1;
             }
             if (best >= 0) return best;
         }
@@ -1159,16 +1177,39 @@ private:
         std::vector<char> tried;
         for (;;) {
             Job j;
+            bool is_guess_job = false;
             {
                 std::unique_lock<std::mutex> lk(q_mu_);
-                q_cv_.wait(lk, [&] { return quit_ || !demand_q_.empty() || !guess_q_.empty(); });
+                q_cv_.wait(lk, [&] {
+                    if (quit_ || !demand_q_.empty()) return true;
+                    if (guess_q_.empty()) return false;
+                    return cfg_.max_guess_inflight <= 0 ||
+                           (demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight);
+                });
                 if (quit_) break;
-                std::deque<Job>& q = !demand_q_.empty() ? demand_q_ : guess_q_;
-                j = q.front();
-                q.pop_front();
+                if (!demand_q_.empty()) {
+                    j = demand_q_.front();
+                    demand_q_.pop_front();
+                    ++demand_inflight_;
+                    is_guess_job = false;
+                } else {
+                    j = guess_q_.front();
+                    guess_q_.pop_front();
+                    ++guess_inflight_;
+                    is_guess_job = true;
+                }
             }
             if (cfg_.before_read) cfg_.before_read(ReadNote{j.layer, j.e, j.r, j.guess, j.dst, j.off, j.len});
             const bool ok = read(j, own, tried);
+            bool wake_guess = false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu_);
+                if (is_guess_job) --guess_inflight_;
+                else --demand_inflight_;
+                wake_guess = cfg_.max_guess_inflight > 0 && !guess_q_.empty() &&
+                             demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight;
+            }
+            if (wake_guess) q_cv_.notify_all();
             Slot& sp = slots_[(size_t) j.slot];
             if (!ok) sp.bad.store(true, std::memory_order_release);
             if (sp.left.fetch_sub(1, std::memory_order_acq_rel) == 1) landed();
@@ -1199,6 +1240,7 @@ private:
     std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<Job> demand_q_, guess_q_;
+    int demand_inflight_ = 0, guess_inflight_ = 0;
     bool quit_ = false;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
