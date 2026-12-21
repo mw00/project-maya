@@ -45,7 +45,7 @@ For the exhaustive list of low-level `MAYA_*` tuning variables and JSON config k
 ## Cross-Engine Support Matrix
 
 | Feature / Flag | `maya` (GLM) | `maya-ds4` (DeepSeek) | `maya-mm3` (MiniMax) | `maya-hy4` (Hy4) | `maya-ik2` (Inkling 2) | `maya-ling` (Ling 3.2) | `maya-qwen4moe` (Qwen4) | `maya-nemochonk` (Mistral 5 Nano) | `maya-metal` (Apple Silicon) | `maya-glimmer` (Muse Glimmer) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: :---: |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`--serve`** (server protocol) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | **`--parallel N`** (concurrent requests) | 1–8 | 1–8 | 1–8 | No (1) | 1–8 (Mini only) | No (1) | Yes | Yes | No (1) | No (1) |
 | **`id_slot`** (API slot pinning, v1.2.31+) | No | No | No | No | No | No | No | Yes | No | No |
