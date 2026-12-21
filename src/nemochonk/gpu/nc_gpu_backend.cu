@@ -27537,6 +27537,7 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
+        if (ts_on_ && mixed_helper_) { ts_print_window(); }   // (MAYA_NC_TIER_STATS: the last window)
         ssd_pf_rd_.stop();   // (MAYA_NC_SSD_PREFETCH: no ring write after this)
         ssd_keep_warm_.stop();   // (MAYA_NC_SSD_KEEP_WARM: no read of the files after this)
         if (mixed_helper_ && !profile_path_.empty() && mixed_lookups_ > 0) {
@@ -30171,6 +30172,97 @@ class cuda_backend final : public backend {
             }
         }
     }
+    // MAYA_NC_TIER_STATS=1: where the window's routed ids were, and its NVMe reads - printed at a request boundary
+    // (a sequence reset) and at shutdown, so a run whose requests reuse their prefix still reports
+    void ts_print_window() {
+        const uint64_t ids = ts_ids_[0] + ts_ids_[1] + ts_ids_[2] + ts_ids_[3];
+        if (ids > 0) {
+            const double idn = (double) ids;
+            std::fprintf(stderr, "maya-nemochonk: tier stats: %llu rows, routed ids %llu: lead %.1f %% helper %.1f %% "
+                         "ram %.1f %% ssd %.1f %%; ssd ring lookups %llu / misses %llu; read direct %.0f MiB / "
+                         "bounce %.0f MiB\n",
+                         (unsigned long long) ts_rows_, (unsigned long long) ids,
+                         100.0 * (double) ts_ids_[0] / idn, 100.0 * (double) ts_ids_[1] / idn,
+                         100.0 * (double) ts_ids_[2] / idn, 100.0 * (double) ts_ids_[3] / idn,
+                         (unsigned long long) (ssd_lookups_ - ts_ssd0_),
+                         (unsigned long long) ((ssd_lookups_ - ts_ssd0_) - (ssd_hits_ - ts_hit0_)),
+                         (double) tiers::DirectFile::direct_bytes().exchange(0) / 1048576.0,
+                         (double) tiers::DirectFile::bounce_bytes().exchange(0) / 1048576.0);
+            if (ssd_late_on_) {   // MAYA_NC_SSD_LATE=1: the blocks checked late, and those that had to read
+                std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: %llu blocks, %llu with a read\n",
+                             (unsigned long long) ssd_late_blocks_, (unsigned long long) ssd_late_slow_);
+            } else if (tp_mixed_ && any_ssd_) {   // (the layout's NVMe blocks all took the early check)
+                std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: off (MAYA_NC_SSD_LATE unset)\n");
+            }
+            if (ssd_cached_) {   // MAYA_NC_SSD_CACHED / MAYA_NC_SSD_AHEAD: the ring, the page cache, the lookahead
+                std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe ring hits %llu; page-cache path: cached %.0f MiB "
+                             "/ disk %.0f MiB; ahead: %llu experts advised (%.0f MiB), %llu read, %llu unused\n",
+                             (unsigned long long) (ssd_hits_ - ts_hit0_),
+                             (double) tiers::DirectFile::cached_hit_bytes().exchange(0) / 1048576.0,
+                             (double) tiers::DirectFile::cached_disk_bytes().exchange(0) / 1048576.0,
+                             (unsigned long long) ssd_ahead_posted_,
+                             (double) tiers::AheadReader::advised_bytes().exchange(0) / 1048576.0,
+                             (unsigned long long) ssd_ahead_used_, (unsigned long long) ssd_ahead_unused_);
+            }
+            if (!ssd_keep_.empty()) {   // MAYA_NC_SSD_KEEP_GIB: the keep set's reads vs the other NVMe experts'
+                const uint64_t kb = tiers::KeepStats::keep_bytes().exchange(0);
+                const uint64_t kh = tiers::KeepStats::keep_hit().exchange(0);
+                const uint64_t kf = tiers::KeepStats::keep_fast().exchange(0);
+                const uint64_t ob = tiers::KeepStats::other_bytes().exchange(0);
+                const uint64_t oh = tiers::KeepStats::other_hit().exchange(0);
+                const uint64_t of = tiers::KeepStats::other_fast().exchange(0);
+                auto pct = [](uint64_t a, uint64_t b) { return b > 0 ? 100.0 * (double) a / (double) b : 0.0; };
+                std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe keep set: keep %.0f MiB, %.1f %% cached "
+                             "(%.1f %% above 10 GB/s); other %.0f MiB, %.1f %% cached (%.1f %% above 10 GB/s), "
+                             "%.0f MiB dropped; warmed %.0f MiB\n",
+                             (double) kb / 1048576.0, pct(kh, kb), pct(kf, kb),
+                             (double) ob / 1048576.0, pct(oh, ob), pct(of, ob),
+                             (double) tiers::KeepStats::dropped().exchange(0) / 1048576.0,
+                             (double) tiers::KeepStats::warmed().exchange(0) / 1048576.0);
+            }
+            {   // every NVMe-tier read of the window: the share above 10 GB/s is what the page cache held
+                const uint64_t rn = tiers::ReadStats::reads().exchange(0);
+                const uint64_t rb = tiers::ReadStats::bytes().exchange(0);
+                const uint64_t rt = tiers::ReadStats::ns().exchange(0);
+                const uint64_t fn = tiers::ReadStats::fast_reads().exchange(0);
+                const uint64_t fb = tiers::ReadStats::fast_bytes().exchange(0);
+                const uint64_t ft = tiers::ReadStats::fast_ns().exchange(0);
+                if (rn > 0) {
+                    const uint64_t sb = rb - fb, st = rt > ft ? rt - ft : 0ull;
+                    std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe reads %llu, %.0f MiB, %.0f ms (reader "
+                                 "threads summed); above 10 GB/s (page cache) %llu reads %.0f MiB = %.1f %% of the "
+                                 "bytes, %.0f ms; the rest %.0f MiB at %.2f GB/s a read, %.0f ms\n",
+                                 (unsigned long long) rn, (double) rb / 1048576.0, (double) rt / 1e6,
+                                 (unsigned long long) fn, (double) fb / 1048576.0,
+                                 rb > 0 ? 100.0 * (double) fb / (double) rb : 0.0, (double) ft / 1e6,
+                                 (double) sb / 1048576.0, st > 0 ? (double) sb / (double) st : 0.0,
+                                 (double) st / 1e6);
+                }
+            }
+            if (ssd_pf_mode_ != 0) {   // MAYA_NC_SSD_PREFETCH: the ring reader
+                std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe prefetch (%s): %llu experts into the ring "
+                             "(%.0f MiB read), %llu picked; %llu blocks waited for it, %.0f ms\n",
+                             ssd_pf_mode_ == 1 ? "guess" : "whole block",
+                             (unsigned long long) ssd_pf_posted_,
+                             (double) tiers::RingReader::read_bytes().exchange(0) / 1048576.0,
+                             (unsigned long long) ssd_pf_used_, (unsigned long long) ssd_pf_waits_,
+                             ssd_pf_wait_ms_);
+            }
+        }
+        ssd_pf_posted_ = 0;
+        ssd_pf_used_ = 0;
+        ssd_pf_waits_ = 0;
+        ssd_pf_wait_ms_ = 0.0;
+        ssd_late_blocks_ = 0;
+        ssd_late_slow_ = 0;
+        ssd_ahead_posted_ = 0;
+        ssd_ahead_used_ = 0;
+        ssd_ahead_unused_ = 0;
+        for (auto & v : ts_ids_) { v = 0; }
+        ts_rows_ = 0;
+        ts_ssd0_ = ssd_lookups_;
+        ts_hit0_ = ssd_hits_;
+    }
     void process_expert_hits_and_rebalance(int T, bool force_boundary = false) {
         ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: nothing stays pending past a batch's blocks)
         if (!mixed_helper_) { return; }
@@ -30179,95 +30271,7 @@ class cuda_backend final : public backend {
         if (settle_on_ && T > 0 && T <= 8) { settle_decay(T); }
 
         ts_rows_ += (uint64_t) std::max(0, T);
-        if (force_boundary && ts_on_) {   // MAYA_NC_TIER_STATS=1: where a request's routed ids were, one line
-            const uint64_t ids = ts_ids_[0] + ts_ids_[1] + ts_ids_[2] + ts_ids_[3];
-            if (ids > 0) {
-                const double idn = (double) ids;
-                std::fprintf(stderr, "maya-nemochonk: tier stats: %llu rows, routed ids %llu: lead %.1f %% helper %.1f %% "
-                             "ram %.1f %% ssd %.1f %%; ssd ring lookups %llu / misses %llu; read direct %.0f MiB / "
-                             "bounce %.0f MiB\n",
-                             (unsigned long long) ts_rows_, (unsigned long long) ids,
-                             100.0 * (double) ts_ids_[0] / idn, 100.0 * (double) ts_ids_[1] / idn,
-                             100.0 * (double) ts_ids_[2] / idn, 100.0 * (double) ts_ids_[3] / idn,
-                             (unsigned long long) (ssd_lookups_ - ts_ssd0_),
-                             (unsigned long long) ((ssd_lookups_ - ts_ssd0_) - (ssd_hits_ - ts_hit0_)),
-                             (double) tiers::DirectFile::direct_bytes().exchange(0) / 1048576.0,
-                             (double) tiers::DirectFile::bounce_bytes().exchange(0) / 1048576.0);
-                if (ssd_late_on_) {   // MAYA_NC_SSD_LATE=1: the blocks checked late, and those that had to read
-                    std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: %llu blocks, %llu with a read\n",
-                                 (unsigned long long) ssd_late_blocks_, (unsigned long long) ssd_late_slow_);
-                } else if (tp_mixed_ && any_ssd_) {   // (the layout's NVMe blocks all took the early check)
-                    std::fprintf(stderr, "maya-nemochonk: tier stats: late NVMe check: off (MAYA_NC_SSD_LATE unset)\n");
-                }
-                if (ssd_cached_) {   // MAYA_NC_SSD_CACHED / MAYA_NC_SSD_AHEAD: the ring, the page cache, the lookahead
-                    std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe ring hits %llu; page-cache path: cached %.0f MiB "
-                                 "/ disk %.0f MiB; ahead: %llu experts advised (%.0f MiB), %llu read, %llu unused\n",
-                                 (unsigned long long) (ssd_hits_ - ts_hit0_),
-                                 (double) tiers::DirectFile::cached_hit_bytes().exchange(0) / 1048576.0,
-                                 (double) tiers::DirectFile::cached_disk_bytes().exchange(0) / 1048576.0,
-                                 (unsigned long long) ssd_ahead_posted_,
-                                 (double) tiers::AheadReader::advised_bytes().exchange(0) / 1048576.0,
-                                 (unsigned long long) ssd_ahead_used_, (unsigned long long) ssd_ahead_unused_);
-                }
-                if (!ssd_keep_.empty()) {   // MAYA_NC_SSD_KEEP_GIB: the keep set's reads vs the other NVMe experts'
-                    const uint64_t kb = tiers::KeepStats::keep_bytes().exchange(0);
-                    const uint64_t kh = tiers::KeepStats::keep_hit().exchange(0);
-                    const uint64_t kf = tiers::KeepStats::keep_fast().exchange(0);
-                    const uint64_t ob = tiers::KeepStats::other_bytes().exchange(0);
-                    const uint64_t oh = tiers::KeepStats::other_hit().exchange(0);
-                    const uint64_t of = tiers::KeepStats::other_fast().exchange(0);
-                    auto pct = [](uint64_t a, uint64_t b) { return b > 0 ? 100.0 * (double) a / (double) b : 0.0; };
-                    std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe keep set: keep %.0f MiB, %.1f %% cached "
-                                 "(%.1f %% above 10 GB/s); other %.0f MiB, %.1f %% cached (%.1f %% above 10 GB/s), "
-                                 "%.0f MiB dropped; warmed %.0f MiB\n",
-                                 (double) kb / 1048576.0, pct(kh, kb), pct(kf, kb),
-                                 (double) ob / 1048576.0, pct(oh, ob), pct(of, ob),
-                                 (double) tiers::KeepStats::dropped().exchange(0) / 1048576.0,
-                                 (double) tiers::KeepStats::warmed().exchange(0) / 1048576.0);
-                }
-                {   // every NVMe-tier read of the window: the share above 10 GB/s is what the page cache held
-                    const uint64_t rn = tiers::ReadStats::reads().exchange(0);
-                    const uint64_t rb = tiers::ReadStats::bytes().exchange(0);
-                    const uint64_t rt = tiers::ReadStats::ns().exchange(0);
-                    const uint64_t fn = tiers::ReadStats::fast_reads().exchange(0);
-                    const uint64_t fb = tiers::ReadStats::fast_bytes().exchange(0);
-                    const uint64_t ft = tiers::ReadStats::fast_ns().exchange(0);
-                    if (rn > 0) {
-                        const uint64_t sb = rb - fb, st = rt > ft ? rt - ft : 0ull;
-                        std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe reads %llu, %.0f MiB, %.0f ms (reader "
-                                     "threads summed); above 10 GB/s (page cache) %llu reads %.0f MiB = %.1f %% of the "
-                                     "bytes, %.0f ms; the rest %.0f MiB at %.2f GB/s a read, %.0f ms\n",
-                                     (unsigned long long) rn, (double) rb / 1048576.0, (double) rt / 1e6,
-                                     (unsigned long long) fn, (double) fb / 1048576.0,
-                                     rb > 0 ? 100.0 * (double) fb / (double) rb : 0.0, (double) ft / 1e6,
-                                     (double) sb / 1048576.0, st > 0 ? (double) sb / (double) st : 0.0,
-                                     (double) st / 1e6);
-                    }
-                }
-                if (ssd_pf_mode_ != 0) {   // MAYA_NC_SSD_PREFETCH: the ring reader
-                    std::fprintf(stderr, "maya-nemochonk: tier stats: NVMe prefetch (%s): %llu experts into the ring "
-                                 "(%.0f MiB read), %llu picked; %llu blocks waited for it, %.0f ms\n",
-                                 ssd_pf_mode_ == 1 ? "guess" : "whole block",
-                                 (unsigned long long) ssd_pf_posted_,
-                                 (double) tiers::RingReader::read_bytes().exchange(0) / 1048576.0,
-                                 (unsigned long long) ssd_pf_used_, (unsigned long long) ssd_pf_waits_,
-                                 ssd_pf_wait_ms_);
-                }
-            }
-            ssd_pf_posted_ = 0;
-            ssd_pf_used_ = 0;
-            ssd_pf_waits_ = 0;
-            ssd_pf_wait_ms_ = 0.0;
-            ssd_late_blocks_ = 0;
-            ssd_late_slow_ = 0;
-            ssd_ahead_posted_ = 0;
-            ssd_ahead_used_ = 0;
-            ssd_ahead_unused_ = 0;
-            for (auto & v : ts_ids_) { v = 0; }
-            ts_rows_ = 0;
-            ts_ssd0_ = ssd_lookups_;
-            ts_hit0_ = ssd_hits_;
-        }
+        if (force_boundary && ts_on_) { ts_print_window(); }
         rebalance_tokens_ += (uint64_t) std::max(0, T);
         if (rebalance_every_ == 0) { return; }
         // A prompt batch only counts. Swapping in it moves up to two experts a block over the link and uploads four
