@@ -108,6 +108,9 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -28646,10 +28649,44 @@ class cuda_backend final : public backend {
                 if (it != tp_batch_graphs_.end()) {
                     prepare_tp_batch_tabs(chunk, B);
                     if (tp_n_ > 1) {
-                        // Launch all TP graphs concurrently across CPU threads so GPU 0..tp_n-1
-                        // enter the first AllReduce together instead of skewing by ~1.5 ms.
-                        std::vector<std::thread> gth;
-                        gth.reserve((size_t) (tp_n_ - 1));
+                        // Persistent worker pool for concurrent TP graph launch (avoids ~350 us/round
+                        // std::thread spawn/join overhead and keeps GPU 0..tp_n-1 aligned on AR #0).
+                        struct TpGraphPool {
+                            std::mutex mu;
+                            std::condition_variable cv_go, cv_done;
+                            std::vector<std::thread> workers;
+                            std::function<void(int)> fn;
+                            uint64_t gen = 0;
+                            int n_active = 0;
+                            int n_done = 0;
+                            bool stop = false;
+                            void ensure(int n) {
+                                while ((int) workers.size() < n) {
+                                    const int wid = (int) workers.size() + 1;
+                                    workers.emplace_back([this, wid]() {
+                                        uint64_t seen = 0;
+                                        for (;;) {
+                                            std::unique_lock<std::mutex> lk(mu);
+                                            cv_go.wait(lk, [&] { return stop || gen != seen; });
+                                            if (stop) { return; }
+                                            seen = gen;
+                                            const bool mine = (wid <= n_active);
+                                            auto task = fn;
+                                            lk.unlock();
+                                            if (mine) { task(wid); }
+                                            lk.lock();
+                                            if (mine && ++n_done == n_active) { cv_done.notify_one(); }
+                                        }
+                                    });
+                                }
+                            }
+                            ~TpGraphPool() {
+                                { std::lock_guard<std::mutex> lk(mu); stop = true; }
+                                cv_go.notify_all();
+                                for (auto & w : workers) { if (w.joinable()) { w.join(); } }
+                            }
+                        };
+                        static TpGraphPool gpool;
                         std::vector<cudaError_t> gerrs((size_t) tp_n_, cudaSuccess);
                         auto launch_one = [&](int di) {
                             DevCtx & d = devs_[(size_t) di];
@@ -28658,9 +28695,20 @@ class cuda_backend final : public backend {
                             if (e == cudaSuccess) { e = cudaGraphLaunch(it->second.execs[di], d.stream); }
                             gerrs[(size_t) di] = e;
                         };
-                        for (int di = 1; di < tp_n_; ++di) { gth.emplace_back(launch_one, di); }
+                        {
+                            std::lock_guard<std::mutex> lk(gpool.mu);
+                            gpool.ensure(tp_n_ - 1);
+                            gpool.fn = launch_one;
+                            gpool.n_active = tp_n_ - 1;
+                            gpool.n_done = 0;
+                            ++gpool.gen;
+                        }
+                        gpool.cv_go.notify_all();
                         launch_one(0);
-                        for (auto & th : gth) { th.join(); }
+                        {
+                            std::unique_lock<std::mutex> lk(gpool.mu);
+                            gpool.cv_done.wait(lk, [&] { return gpool.n_done == gpool.n_active; });
+                        }
                         for (int di = 0; di < tp_n_; ++di) { NCCK(gerrs[(size_t) di]); }
                     } else {
                         DevCtx & d = devs_[0];
