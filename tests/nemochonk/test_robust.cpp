@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -460,6 +461,75 @@ void test_serve_robustness() {
             caught = std::string(e.what()).find("simulated counters failure") != std::string::npos;
         }
         check(caught, "serve_run_unwind_no_terminate");
+    }
+
+    // 4. Budgeted mixed scheduling (--parallel 3): decode-first + 4-token round budget with a
+    // round-robin cursor. Writer rid=10 (2-token prompt) must emit its first token before reader
+    // rid=12 is prompted at all; the two 20-token readers alternate PP chunks, each chunk <= 4 tokens.
+    {
+        MockBackend be;
+        nc::serve_options opt;
+        opt.n_ctx = 64;
+        opt.parallel = 3;
+        opt.end_ids = {1};
+        opt.watchdog_s = 0.0;
+        opt.decode_first = true;
+        opt.prefill_budget = 4;
+        opt.mixed_chunk = 4;
+        std::string long_ids;
+        for (int i = 0; i < 20; ++i) {
+            long_ids += (i ? "," : "");
+            long_ids += "2";
+        }
+        SyncGate gate;
+        std::string out_s;
+        GatedOutBuf obuf(out_s, gate);
+        GatedInBuf ibuf("GEN 4 rid=10 temperature=0 2,3\nGEN 2 rid=11 temperature=0 " + long_ids +
+                            "\nGEN 2 rid=12 temperature=0 " + long_ids + "\n",
+                        3, "QUIT\n", gate);
+        std::istream in(&ibuf);
+        std::ostream out(&obuf);
+        std::ostringstream log;
+        nc::serve_session sess(be, opt, in, out, log);
+        const int rc = sess.run();
+        gate.close();
+        check(rc == 0, "serve_sched_rc0");
+        check(out_s.find("DONE 10 4 2 ") != std::string::npos, "serve_sched_writer_done", out_s);
+        check(out_s.find("DONE 11 2 20 ") != std::string::npos, "serve_sched_reader11_done", out_s);
+        check(out_s.find("DONE 12 2 20 ") != std::string::npos, "serve_sched_reader12_done", out_s);
+        const size_t t10 = out_s.find("\nT 10 ");
+        const size_t pp12 = out_s.find("\nPP 12 ");
+        check(t10 != std::string::npos && pp12 != std::string::npos && t10 < pp12,
+              "serve_sched_decode_first_before_reader12", out_s);
+        std::vector<int64_t> pp_rids;
+        std::map<int64_t, int64_t> last_read;
+        bool chunks_bounded = true;
+        std::istringstream lines(out_s);
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (line.rfind("PP ", 0) != 0) {
+                continue;
+            }
+            std::istringstream f(line);
+            std::string tag;
+            int64_t rid = -1, read = 0, reused = 0;
+            f >> tag >> rid >> read;
+            for (int i = 0; i < 3; ++i) {
+                std::string skip;
+                f >> skip;
+            }
+            f >> reused;
+            pp_rids.push_back(rid);
+            const int64_t prev = last_read.count(rid) ? last_read[rid] : reused;
+            if (read - prev > 4 || read - prev <= 0) {
+                chunks_bounded = false;
+            }
+            last_read[rid] = read;
+        }
+        check(chunks_bounded, "serve_sched_chunks_within_budget", out_s);
+        const std::vector<int64_t> want{10, 11, 12, 11, 12};
+        check(pp_rids.size() >= want.size() && std::equal(want.begin(), want.end(), pp_rids.begin()),
+              "serve_sched_round_robin_pp_order", out_s);
     }
 }
 
