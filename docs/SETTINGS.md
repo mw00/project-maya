@@ -761,6 +761,35 @@ context shares the memory beside the model among the N conversations.
   turns, 4-12K-token first prompts, tool results of 150-2,000 tokens with one in ten of 5-20K: a turn's first token
   5.23 s on the mean and 13.5 s at p95, against 6.14 and 29.1 s whole; a turn done and the wall the same (20.0 s,
   190.5 s). Pieces of one chunk were slower (7.13 s, the wall 212 s): each piece fills the pipeline again.
+- **Admission serialisation** (`MAYA_DS4_SERIAL_MIN=<tokens>`, unset: off; `0`: off too). Two requests whose prompts
+  start the same way, arriving while one of them is still reading, otherwise read the shared start side by side - a
+  piece each, at half speed - and the second only reuses the first's state once it is the conversation's. With the
+  setting, a request waits in a queue of its own while a request **reading** its prompt would leave it at least
+  `SERIAL_MIN` tokens (and half its own prompt) to reuse: the reading request's whole prompt when it continues it, else
+  its latest restore point at or before where the two first differ - the rule the read's own reuse follows, so the
+  number is what the next request would really take back (`ds4_admit.hpp`). It waits only where that clearly beats what
+  a conversation free now, a kept conversation, or a kept shared start already offers (by more than 4,096 tokens);
+  waiting for less is a loss. A request that is only answering holds no one, and the held lines are tried again as
+  soon as the read ends (`start_answer`), not at the end of the answer. A request that differs from the reader in its
+  pictures, or in its ablation setting, shares nothing and does not wait; a `cold=1` request and a request already
+  stopped go on at once. The log says `ds4 serial: rid=<id> held - a request reading its prompt offers it <n> of its
+  <m> tokens (a free conversation offers <k>)` once per hold. With `MAYA_DS4_STOP_KEEP`, the conversation the reader
+  leaves continues the waiter from the waiter's own restore point, so a read longer than a client's patience (an LLM
+  gateway timing out at ~300 s on an 880K-token prompt, the client retrying) converges over its retries instead of
+  doubling the reading on every attempt.
+- **A stopped read keeps its progress** (`MAYA_DS4_STOP_KEEP=1`, off unless set). A read that a STOP ended part way
+  otherwise rewinds the conversation to where the read began (or to token 0). With the setting, the engine keeps
+  what the read passed: it restores to the last restore point the read reached (a `marks=`/`shared=` point it passed,
+  with the server's restore points on, `MAYA_DS4_RESTORE_POINTS`), else to the state before the prompt as before. The
+  client's retry of the prompt, or a request sharing its start, then continues from there. A stopped read prints
+  `a read stopped after at least <r> of <t> tokens: <k> kept (STOP_KEEP)` when it kept progress past where it began;
+  the `DONE` line's reused count still reports only what the request began with, so the server's cache statistics do
+  not count the kept part as this request's hit. A picture the kept part read is encoded again on the retry.
+
+  | Setting | Default | |
+  | --- | --- | --- |
+  | `MAYA_DS4_SERIAL_MIN` | off (0) | tokens of shared prompt (and half the waiting request's own prompt) a reading request must leave the waiter to reuse before the waiter is held; `0` = no serialisation |
+  | `MAYA_DS4_STOP_KEEP` | off | `1`: a read stopped part way keeps its progress to its last passed restore point, see above; `0` = the conversation goes back to where the read began |
 - **Several GPUs:** the layer split and the tensor-parallel groups take the batched step as they take one token; each
   step's new compressed rows go to the other groups' GPUs in one hand-off.
 - **Pipelined decode on a layer split** (`MAYA_DS4_PIPE=1`, opt-in): a layer split's GPUs otherwise take a step in

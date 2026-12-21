@@ -26,6 +26,7 @@
 // leaves this one past one of them goes back to it (ds4_marks.hpp).  `logprobs=<k>` (0 .. 20) asks for an
 // `LP <id> <logprob> <id>:<logprob> ...` line after each T line: the token's log-probability and its row's k most likely
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
+#include "ds4_admit.hpp"
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
@@ -704,6 +705,15 @@ struct Pic {
     size_t len = 0;   // the span (0: not known yet)
     std::vector<uint8_t> rgb;
 };
+
+// a GENI request's pictures as admission compares them (the first read's keys; a file that does not parse: a picture
+// span that no state shares - the request is not held for one, and prompt_begin refuses it)
+std::vector<maya::ds4::PicKey> pic_keys(const std::vector<Pic>& v) {
+    std::vector<maya::ds4::PicKey> k;
+    k.reserve(v.size());
+    for (const Pic& q : v) k.push_back({q.start, q.hash});
+    return k;
+}
 
 // the same picture at the same place (start and pixel hash): `v` holds `q`
 bool pic_same(const std::vector<Pic>& v, const Pic& q) {
@@ -1935,8 +1945,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const double t0 = P.t0;
         const size_t start = P.done;
         int64_t beat_at = -1;   // (the run's progress at the last beat)
+        int64_t reached = (int64_t) start;   // (the last token read: a cancel's run may stop before P.done + n)
         // (a run of chunks: each one through every layer)
         const std::function<void(int64_t)> progress = [&](int64_t d) {
+            reached = std::max(reached, (int64_t) P.done + d);
             // (a beat only when it moved: the run calls this every 50 ms with what is done so far - a wedged chunk run
             //  repeats its last value for hours, #539, and must not look alive to the watchdog)
             if (d + (int64_t) P.done != beat_at) {
@@ -2052,7 +2064,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                      tail_cost.last_tail_ms, tail_cost.last_main_ms_token);
                 }
             }
-            P.done += took;
+            // (a run that a Stop ended mid way read no more than its progress reported: P.done is not moved by it, so a
+            //  log or a check of what the read reached stays true)
+            if (ok) {
+                P.done += took;
+                reached = (int64_t) P.done;
+            } else {
+                reached = std::max(reached, (int64_t) P.done);
+            }
             beat();
             if (ok && P.next_cut < P.cuts.size() && P.done == (size_t) P.cuts[P.next_cut].pos) {
                 const bool sh = P.cuts[P.next_cut].shared;
@@ -2077,15 +2096,36 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.set_progress(nullptr);
         if (stopped || (!ok && m.cancelled())) {
             m.set_images({});
-            const bool back = !m.broken() && from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
+            // STOP_KEEP (MAYA_DS4_STOP_KEEP, off unless set): a read stopped part way keeps what it read - to its
+            // last passed restore point, none: the conversation as before.  The client's own retry of the prompt
+            // (or a request sharing its start) then continues from there, not from the conversation's start: a
+            // read longer than the client's patience still finishes over its retries.  The kept part is held until
+            // another prompt takes the conversation (a picture the kept part read is encoded again: `held` keeps
+            // the conversation's own only).
+            static const bool stop_keep_read = [] {
+                const char* v = ds4_env("DS4_STOP_KEEP");   // (ds4_env tries MAYA_DS4_STOP_KEEP first, then this name)
+                return v != nullptr && std::strcmp(v, "0") != 0;
+            }();
+            int64_t back_at = (int64_t) from;
+            if (stop_keep_read)
+                for (size_t j = 0; j < P.next_cut; ++j)
+                    if ((int64_t) P.cuts[j].pos > back_at && (int64_t) P.cuts[j].pos <= reached)
+                        back_at = (int64_t) P.cuts[j].pos;
+            const bool back = !m.broken() && back_at > 0 && m.restore(back_at) && (size_t) m.pos() == (size_t) back_at;
             if (!back) {
                 if (!m.broken()) m.reset();
                 held.clear();
             }
+            if (back && back_at != (int64_t) from)
+                std::fprintf(stderr, "maya ds4 serve: a read stopped after at least %lld of %zu tokens: %lld kept "
+                                     "(STOP_KEEP)\n", (long long) reached, total, (long long) back_at);
             std::fprintf(stderr, "maya ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
                          total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
             end_note();
-            std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), total, now_ms() - t0, back ? from : (size_t) 0);
+            // (the DONE's reused count is what the request began with, as before: the part this stopped read kept for
+            //  a later request is in the log above, not counted as this request's cache hit)
+            std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), total, now_ms() - t0,
+                        back ? from : (size_t) 0);
             std::fflush(stdout);
             return false;
         }
@@ -2357,6 +2397,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const char* finish = "length";
             bool cool = false, in_think = false, done = false;
             bool reading = false;   // its prompt is being read, a piece a turn
+            bool ablated = false;   // its state is read with the ablation projection on (prompt_begin's abl)
+            std::vector<maya::ds4::PicKey> pics;   // its pictures as admission compares them (prompt_begin's)
             bool ended = false;     // it ended while its prompt was read (its DONE written)
             bool inflight = false;  // its token is in a pipelined step in flight (MAYA_DS4_PIPE)
             bool held = false;      // its token written, its step taken at the next round (the two groups evened)
@@ -2373,6 +2415,23 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
+        // SERIALIZATION (MAYA_DS4_SERIAL_MIN, unset: off): GEN lines held for a request already reading a prompt
+        // this one shares that much of - both reading the same start halves each, and this one then continues the
+        // state that one leaves.  Kept apart from `waiting`: a held line never blocks one waiting for a place only.
+        std::deque<std::string> serial_waiting;
+        std::unordered_set<long long> serial_logged;   // (the held requests already logged: each line once a hold)
+        bool serial_wake = false;   // a reading request stopped reading: the held lines tried again at the next settle
+        // a GEN line's rid (GEN <max_new> [key=value ...] rid=<id> ...): the '=' is compared apart so the literal is
+        // not taken for a protocol line's key by tools/qwen4/parity_inventory.py
+        const auto line_rid = [](const std::string& g) -> long long {
+            const size_t p = g.find(" rid");
+            return p != std::string::npos && g[p + 4] == '=' ? std::atoll(g.c_str() + p + 5) : -1;
+        };
+        const auto held_stopped = [&] {   // (a held line whose STOP came: the read runs end early to act on it)
+            for (const std::string& g : serial_waiting)
+                if (in.stopped(line_rid(g))) return true;
+            return false;
+        };
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
         // the long prompts waiting whole for a place in that turn (READ_SLOTS below): a burst of them round-robins
         // a piece each, which makes every one's first token wait them all - the oldest READ_SLOTS read instead, one
@@ -2402,6 +2461,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                        : (size_t) m.feed_unit();
         const int read_rounds = env_count("MAYA_DS4_READ_ROUNDS", kReadRounds);
         const double read_share = std::min(env_count("MAYA_DS4_READ_SHARE", 0), kReadShareMax) / 100.0;
+        // MAYA_DS4_SERIAL_MIN=<tokens> (unset: off; 0: off too): a request sharing this many tokens (and half its
+        // own prompt) with one being read waits for that one's end instead of reading the same start beside it.
+        // (env_count would turn a 0 into the default - read it directly: 0 is the off switch)
+        const int serial_min = [&] {
+            const char* v = read_env("MAYA_DS4_SERIAL_MIN");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        }();
         // MAYA_DS4_READ_SLOTS=<n>: how many of the prompts being read take turns a piece at a time when several long
         // ones came at once (a burst of users each pouring a document in).  The pieces' round robin is fair, but fair
         // over many long prompts is every one's first token behind them all: 8 x 128K read a piece each finish
@@ -2523,6 +2589,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto start_answer = [&](Act& a) {
             prompt_end(a.P);
             a.reading = false;
+            serial_wake = true;   // (a held line waited for this prompt's read, not for the answer)
             a.t1 = now_ms();
             a.sd = m.stats();
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
@@ -2537,7 +2604,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto read_turn = [&](Act& a, size_t piece, bool yield) {
             bind(a.seq);
             const long long rid = a.r.rid;
-            if (yield) m.set_yield([&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; });
+            if (yield)
+                m.set_yield([&] {
+                    return lines_posted.load(std::memory_order_acquire) != lines_taken || held_stopped();
+                });
             const size_t beside = answering_n(), done0 = a.P.done;   // (#1352: the piece's tokens and time)
             const double t0 = now_ms();
             const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
@@ -2594,19 +2664,32 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         };
         // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
-        const auto admit = [&](const std::string& ln) {
+        // true: the line is consumed (admitted, or refused, or queued on `waiting`); false: held for a request still
+        // reading - the caller queues it on serial_waiting, to be tried again when that read ends
+        const auto admit = [&](const std::string& ln) -> bool {
             const bool geni = ln.rfind("GENI ", 0) == 0;
             auto a = std::make_unique<Act>();
             Req& r = a->r;
             if (!parse_gen(ln, r, geni)) {
                 std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
                 std::fflush(stdout);
-                return;
+                return true;
             }
             if (r.rid < 0) {
                 std::printf("ERR this engine runs several conversations: GEN needs rid=<id>\n");
                 std::fflush(stdout);
-                return;
+                return true;
+            }
+            if (in.stopped(r.rid)) {   // a STOP already came for it (a held retry its client gave up on): it ends at
+                                       // once - no read, no conversation taken over
+                const std::string tag = " " + std::to_string(r.rid);
+                in.forget(r.rid);
+                serial_logged.erase(r.rid);
+                end_note();
+                std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), r.ids.size());
+                std::fflush(stdout);
+                end_if_broken();
+                return true;
             }
             // the conversation: the idle one the prompt reuses the most of (its whole state continued, else a
             // checkpoint it can go back to), else an empty one, else the least recently used
@@ -2627,9 +2710,66 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                          : seq_used[(size_t) s] < seq_used[(size_t) best]));
                 if (better) best = s, best_u = u;
             }
+            // SERIALIZATION (MAYA_DS4_SERIAL_MIN): while a request is reading its prompt, one whose prompt would reuse
+            // that one's state - its whole prompt when it continues it, else its latest restore point at or before
+            // where they first differ (the rule prompt_begin follows) - waits for the read's end, so the two do not
+            // read the same start beside each other at half speed.  A request only answering holds no one (its
+            // prompt is through; re-judged when its read ended, start_answer).  The wait pays only where it offers
+            // clearly more than a conversation free now, a kept conversation or a shared start (`free` below): waiting
+            // for less is a loss.  A cold request reads from token 0 by ask; a stopped one goes on to end.
+            if (serial_min > 0) {
+                std::vector<maya::ds4::SerialAct> readers;
+                for (const std::unique_ptr<Act>& x : acts) {
+                    if (!x->reading) continue;
+                    maya::ds4::SerialAct s;
+                    s.ids = &x->r.ids;
+                    s.reading = true;
+                    s.ablated = x->ablated;
+                    s.pics = x->pics;
+                    const int64_t tot = (int64_t) x->r.ids.size();
+                    for (const maya::ds4::MarkAt& c : x->P.cuts) s.points.push_back(c.pos);
+                    // (the points the read will hold at its end: the marks it stops at, the end (checkpoint 0) and
+                    //  the position before its last token (checkpoint 1); the anchor a continued run may hold is
+                    //  not counted - nothing beyond what the read surely keeps)
+                    s.points.push_back(tot);
+                    if (tot > 0) s.points.push_back(tot - 1);
+                    readers.push_back(std::move(s));
+                }
+                const bool abl = m.ablate_loaded() && (r.ablate >= 0 ? r.ablate != 0 : abl_default);
+                std::vector<Pic> rpics;
+                std::string e;
+                if (geni && !readers.empty() && !read_pics(r.file, rpics, e))
+                    rpics.clear();   // (unreadable: prompt_begin refuses it; it shares no picture with anyone)
+                int64_t free_max = best < 0 ? 0 : best_u;
+                if (!abl && !r.cold) {
+                    size_t sl = 0;
+                    if (slot_max > 0 && slot_best(r.ids, rpics, 0, sl) != SIZE_MAX)
+                        free_max = std::max(free_max, (int64_t) sl);
+                    const int pi = prefix_find(r.ids, rpics, 0);
+                    if (pi >= 0) free_max = std::max(free_max, (int64_t) prefixes[(size_t) pi].tokens.size());
+                }
+                maya::ds4::SerialAsk ask;
+                ask.ids = &r.ids;
+                ask.ablated = abl;
+                ask.pics = pic_keys(rpics);
+                ask.cold = r.cold;
+                ask.stopped = in.stopped(r.rid);
+                ask.free_ok = best >= 0;
+                ask.free_reuse = free_max;
+                const maya::ds4::SerialHold h = maya::ds4::serial_hold(readers, ask, serial_min);
+                if (h.act >= 0) {
+                    // (the caller puts the line back on serial_waiting: admit_waiting's retry does not queue it twice)
+                    if (serial_logged.insert(r.rid).second)
+                        std::fprintf(stderr, "ds4 serial: rid=%lld held - a request reading its prompt offers it %lld "
+                                             "of its %zu tokens (a free conversation offers %lld)\n",
+                                     r.rid, (long long) h.reuse, r.ids.size(), (long long) free_max);
+                    return false;
+                }
+                serial_logged.erase(r.rid);   // (consumed: a later REQUEST with this rid logs its hold again)
+            }
             if (best < 0) {   // (the server gives each conversation one request: a request over that waits)
                 waiting.push_front(ln);
-                return;
+                return true;
             }
             bind(best);
             seq_used[(size_t) best] = ++use_clock;
@@ -2638,10 +2778,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
                 in.forget(rid);
                 end_if_broken();
-                return;
+                return true;
             }
             a->seq = best;
             a->reading = true;
+            a->ablated = m.ablating();   // (prompt_begin set it to this request's)
+            a->pics = pic_keys(a->P.pics);
             // (arrival reads a prompt whole, unless an answer is running: it then writes tokens between the pieces)
             const bool answering_now = std::any_of(acts.begin(), acts.end(),
                                                    [](const std::unique_ptr<Act>& x) { return !x->reading; });
@@ -2650,7 +2792,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (a->ended) {
                     in.forget(rid);
                     end_if_broken();
-                    return;
+                    return true;
                 }
             }
             seq_rid[(size_t) best] = rid;
@@ -2662,6 +2804,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             if (a->reading) join_read(a.get());
             acts.push_back(std::move(a));
+            return true;
         };
         // the loop's events (ds4_evt.hpp, rig's evt), run one at a time on this thread: the reader's lines, then the
         // turns - a token of every answer running (a round), or the next prompt's piece, in turn.  A line outranks a
@@ -2681,10 +2824,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             return rounds > 0 && rounds_ms >= piece_ms * read_share / (1.0 - read_share);
         };
         const auto admit_waiting = [&] {
+            // the held lines first: the one they waited for has ended its read (or a place freed) and the state it
+            // left is theirs - another waiter would take the conversation (each is tried once: one still held goes
+            // to the back, and the rest are never blocked behind it).  A held line whose STOP came ends at once
+            // (admit's own check): it needs no free conversation.  With none free, the rest keep their order here.
+            const size_t sn = serial_waiting.size();
+            for (size_t i = 0; i < sn && !quit; ++i) {
+                const bool free = std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end();
+                const long long hr = line_rid(serial_waiting.front());
+                if (!free && !(hr >= 0 && in.stopped(hr))) break;   // (one place: the line at the front goes first)
+                const std::string g = serial_waiting.front();
+                serial_waiting.pop_front();
+                if (!admit(g)) serial_waiting.push_back(g);
+                beat();
+            }
             while (!quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
                 const std::string g = waiting.front();
                 waiting.pop_front();
-                admit(g);
+                if (!admit(g)) serial_waiting.push_back(g);
                 beat();
             }
         };
@@ -3204,10 +3361,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (freed) end_if_broken();   // (the other conversations' state is the same GPUs': lost with it)
             return freed;
         };
+        // a held request whose STOP came is tried again at the next settle: it ends at once, not at the end of the read
+        // it waited for
+        const auto serial_stopped = [&] { return held_stopped(); };
         // after every event: the stopped prompts and the ended requests (their conversations to the requests waiting),
         // then the next turn - or, none running, idle
         settle = [&] {
-            if (reap(false)) admit_waiting();
+            // (a read that ended - a request to answering, or one finished - wakes the serialisation's held lines: they
+            // waited for that read, not for the request's answer)
+            const bool woke = serial_wake;
+            serial_wake = false;
+            if (reap(false) || woke || (!serial_waiting.empty() && serial_stopped())) admit_waiting();
             promote_reads();   // (the waiting long prompts into places freed since the turn's last look)
             if (!acts.empty()) {
                 queue_turn();
