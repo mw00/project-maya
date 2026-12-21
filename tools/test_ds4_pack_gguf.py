@@ -18,7 +18,7 @@ PACK = HERE / "ds4" / "pack_gguf.py"
 ARCH = "deepseek41"
 
 # ggml type -> (values a block, bytes a block)
-BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2)}
+BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2), 42: (64, 18)}
 D, HD, ROWS = 256, 256, 64
 
 
@@ -297,6 +297,19 @@ class PackGgufTablesAndPlanTest(unittest.TestCase):
         write_gguf(m / "model-00002-of-00002.gguf", {"split.no": (4, 1)}, [("blk.1.engram_embd.weight", table_type,
                                                                             [HD, ROWS])])
         return m
+
+    def test_q2_0_engram_table_is_packed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            model = self.model(root, 42)
+            result = run_pack("--model", str(model), "--out", str(root / "out"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            files, tensors = parse_tensors_txt(root / "out" / "tensors.txt")
+            dtype, file_id, _offset, size, shape = tensors["layers.1.engram.embed.weight"]
+            self.assertEqual(dtype, "Q2_0")
+            self.assertEqual(files[file_id], "model-00002-of-00002.gguf")
+            self.assertEqual(size, HD * ROWS // 64 * 18)
+            self.assertEqual(shape, [ROWS, HD])
 
     def test_q8_0_and_bf16_tables_refused_with_the_fix(self):
         for typ, name in ((8, "Q8_0"), (30, "BF16")):

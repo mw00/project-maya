@@ -7164,7 +7164,7 @@ struct Model::Impl {
                 for (int li = 0; li < pk.eg_layers; ++li) {
                     const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
                     if (tw == nullptr || (tw->dtype != "Q6_K" && tw->dtype != "Q5_K" && tw->dtype != "IQ4_NL" &&
-                                          tw->dtype != "MXFP8" && tw->dtype != "F8_E4M3")) {
+                                          tw->dtype != "MXFP8" && tw->dtype != "F8_E4M3" && tw->dtype != "Q2_0")) {
                         err = "Engram RAM: unsupported table type"; return false;
                     }
                     if (!eg_io.pin_range(paths[(size_t) tw->file], tw->file, tw->off, tw->bytes, err)) return false;
@@ -7186,19 +7186,20 @@ struct Model::Impl {
                 const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
                 const bool q6k = tw != nullptr && tw->dtype == "Q6_K", iq4 = tw != nullptr && tw->dtype == "IQ4_NL";
                 const bool q5k = tw != nullptr && tw->dtype == "Q5_K";   // (unsloth's UD-IQ2_XXS, UD-Q2_K_XL)
+                const bool q20 = tw != nullptr && tw->dtype == "Q2_0";
                 const bool fi8 = tw != nullptr && tw->dtype == "FITQ_INT8ROW";
                 const bool fp4 = tw != nullptr && tw->dtype == "FITQ_PACKEDROW_T4";
-                if (((q6k || q5k || fp4) && pk.eg_hd % 256 != 0) || (iq4 && pk.eg_hd % 32 != 0)) {
+                if (((q6k || q5k || fp4) && pk.eg_hd % 256 != 0) || (iq4 && pk.eg_hd % 32 != 0) || (q20 && pk.eg_hd % 64 != 0)) {
                     err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": " + tw->dtype + " rows of " +
                           std::to_string(pk.eg_hd) + " values (not whole blocks)";
                     return false;
                 }
-                if (tw != nullptr && !q6k && !q5k && !iq4 && !fi8 && !fp4 && tw->dtype != "MXFP8" && tw->dtype != "F8_E4M3") {
+                if (tw != nullptr && !q6k && !q5k && !iq4 && !fi8 && !fp4 && !q20 && tw->dtype != "MXFP8" && tw->dtype != "F8_E4M3") {
                     err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": tables in " + tw->dtype +
-                          " (the engine reads Q6_K, Q5_K, IQ4_NL, FITQ_INT8ROW, FITQ_PACKEDROW_T4, MXFP8 or FP8)";
+                          " (the engine reads Q6_K, Q5_K, IQ4_NL, FITQ_INT8ROW, FITQ_PACKEDROW_T4, MXFP8, FP8 or Q2_0)";
                     return false;
                 }
-                eg_q6k.push_back(q6k ? 1 : iq4 ? 2 : q5k ? 3 : fi8 ? 4 : fp4 ? 5 : 0);
+                eg_q6k.push_back(q6k ? 1 : iq4 ? 2 : q5k ? 3 : fi8 ? 4 : fp4 ? 5 : q20 ? 6 : 0);
                 eg_fitq_unit.push_back((float) pk.num("engram_unit_" + std::to_string(g.eg_layers[(size_t) li]), 1.0));
             }
             if (o.verbose)
