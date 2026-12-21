@@ -2,6 +2,7 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_kernels.cuh"
 #include "ds4_ar_plan.hpp"
+#include "ds4_bf16_ar.hpp"
 #include "ds4_cpu_prefill_state.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
@@ -8898,6 +8899,25 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
             const char* e = std::getenv("DS4_AR_F16");
             return e == nullptr || std::atoi(e) != 0;   // (on unless DS4_AR_F16=0)
         }();
+        static const bool f16_prefill = [] {
+            const char* e = std::getenv("DS4_AR_F16_PREFILL");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        static const bool bf16_prefill = [] {
+            const char* e = std::getenv("DS4_AR_BF16_PREFILL");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+#if defined(MAYA_USE_HIP)
+        static const bool bf16_decode = [] {
+            const char* e = std::getenv("DS4_AR_BF16_DECODE");
+            if (e == nullptr) e = std::getenv("MAYA_DS4_AR_BF16_DECODE");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+#else
+        constexpr bool bf16_decode = false;
+#endif
+        const ArWire wire = select_ar_wire(n, bf16_prefill, bf16_decode, f16, f16_prefill);
+        const bool use_f16 = (wire == ArWire::kF16);
         static const bool q8_ar = [] {
             const char* e = std::getenv("DS4_AR_Q8");
             return e != nullptr && std::atoi(e) != 0;
@@ -8908,7 +8928,10 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
         }();
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kArBlocks, cdiv(n4, kThreads)));
-        if (f16 && ag_on && a.nm <= 4 && n <= a.ag_max_n) {
+        if (wire == ArWire::kBf16) {   // (full FP32 exponent range, half PCIe traffic)
+            pdl_launch(ar_rs_bf16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi,
+                       slot, a.slots, seq);
+        } else if (use_f16 && ag_on && a.nm <= 4 && n <= a.ag_max_n) {
             if (q8_ar && (n & 31) == 0 && (size_t) n <= a.stride && (((uintptr_t) x | (uintptr_t) a.data) & 15u) == 0) {
                 const int n32 = n >> 5;
                 const int b32 = std::max(1, std::min(kArBlocks, cdiv(n32, kThreads >> 3)));
@@ -8923,7 +8946,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
                 pdl_launch(ar_ag16_kernel<false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.bflags, a.nm, mi,
                            slot, a.slots, seq, HcPost());
             }
-        } else if (f16) {
+        } else if (use_f16) {
             if (q8_ar && (n & 31) == 0 && (size_t) n <= a.stride &&
                 (((uintptr_t) x | (uintptr_t) a.data | (uintptr_t) a.sums) & 15u) == 0) {
                 const int n32 = n >> 5;
@@ -9066,9 +9089,24 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
     // the H2D side by the SMs up to 4 members (16K-token prompt on 9 GPUs, --tp 4: 743 -> 785 tok/s), the copy
     // engine past that (--tp 8: 719 by the copy engine, 676 by the SMs); DS4_AR_ZC=0 / 1 / 2.. sets the most members
     const int zc_max = ds4_ar_zc_max_env();
-    // DS4_AR_F16=0: the FP32 partials (allreduce_dma_f32), as the decode's ar_rs_kernel then; else FP16 on the wire
+    // DS4_AR_F16=0: the FP32 partials (allreduce_dma_f32), unless DS4_AR_F16_PREFILL=1 opts prefill chunks into FP16
     const bool f32 = !ds4_ar_f16_env();
-    if (f32) {
+    static const bool f16_prefill = [] {
+        const char* e = std::getenv("DS4_AR_F16_PREFILL");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    static const bool bf16_prefill = [] {
+        const char* e = std::getenv("DS4_AR_BF16_PREFILL");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    // Gate prefill-only wire precision strictly on n >= 163840 (T >= 32 at dim=5120) so decode stays FP32.
+    if (bf16_prefill && n >= 163840 && a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {
+        const int ar_blocks = std::max(1, std::min(kArBlocks, cdiv(n4, kThreads)));
+        pdl_launch(ar_rs_bf16_kernel, ar_blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+        return;
+    }
+    const bool use_f16_prefill = f16_prefill && n >= 163840;
+    if (f32 && !use_f16_prefill) {
         allreduce_dma_f32(x, n, a, mi, seq, s, aux, zc_max);
         return;
     }
