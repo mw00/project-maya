@@ -344,8 +344,18 @@ int main(int argc, char** argv) {
             if (xfd >= 0) ::close(xfd);   // (mapped or not: a mapping holds its own reference to the file)
             xfd = -1;
             c->c = xchg != nullptr ? 1 : 0;   // (the answer: 1, this program reads the exchange)
-            // (the window call: kComputeWin; an expert by key - a prompt's, a fetch's: kCapOwn, which this build always has)
-            c->caps = ok ? (h.win_ready() ? hl::kCapWin : 0u) | hl::kCapOwn : 0u;
+            // (the window call: kComputeWin; an expert by key - a prompt's, a fetch's: kCapOwn, which this build always
+            // has; a prompt expert read from the tier into this card's VRAM: kCapStaged, when the card held the slots)
+#if defined(MAYA_USE_HIP)
+            if (ok && !h.integrated() && !h.pf_staged_alloc(err)) {
+                std::fprintf(stderr, "maya-glm-helper: %s (a prompt's tier experts are staged on the lead as before)\n",
+                             err.c_str());
+                err.clear();
+            }
+#endif
+            c->caps = ok ? (h.win_ready() ? hl::kCapWin : 0u) | hl::kCapOwn |
+                              (h.pf_staged_slots() > 0 ? hl::kCapStaged : 0u)
+                        : 0u;
             c->d = ok && h.integrated() ? 1 : 0;   // (0: a discrete card - where its prompts come from is the lead's MAYA_GLM_HELPER_PROMPT, open_link)
             if (ok && xchg != nullptr && !h.pf_attach(xchg, (size_t) xbytes, xcap, err)) {
                 std::fprintf(stderr, "maya-glm-helper: %s (the lead's prompts stream as before)\n", err.c_str());
@@ -372,16 +382,24 @@ int main(int argc, char** argv) {
             const auto p0 = std::chrono::steady_clock::now();
             // the experts' blobs: lead addresses in the shared tier, as this program maps them
             static std::vector<const uint8_t*> blobs;
+            static std::vector<const uint8_t*> tier;   // (Ctl::d = 3: an expert's bytes in the tier, read for this call)
             const int pn = std::max(0, std::min(c->pf_n, hl::kPfMaxExperts));
             blobs.assign((size_t) pn, nullptr);
+            tier.clear();
+            if (c->d == 3) tier.assign((size_t) pn, nullptr);
             if (xchg != nullptr) {
                 size_t sb = 0;   // (the call's exchange slot: glm_helper_link.hpp pf_slot_layout)
                 const hl::PfLayout sl = hl::pf_slot_layout((size_t) xcap, (size_t) n_embd, c->pf_slot, &sb);
                 const uint64_t* lp = (const uint64_t*) (xchg + sb + sl.keys);
-                if (c->d == 2) {   // by key (kCapOwn): the bytes this helper holds itself, as its GPU reads them
+                if (c->d == 2 || c->d == 3) {   // by key (kCapOwn): the bytes this helper holds itself, as its GPU reads them
                     for (int j = 0; j < pn && ok; ++j) {
                         size_t b = 0;
-                        if ((blobs[(size_t) j] = h.held((int) lp[j], b, err)) == nullptr) ok = false;
+                        if (c->d == 3 && (lp[j] & hl::kStagedAddr) != 0) {   // (by its address: read from the tier, kCapStaged)
+                            if ((tier[(size_t) j] = mine(lp[j] & ~hl::kStagedAddr, 1)) == nullptr) {
+                                ok = false;
+                                err = "a prompt expert outside the shared RAM tier";
+                            }
+                        } else if ((blobs[(size_t) j] = h.held((int) lp[j], b, err)) == nullptr) ok = false;
                     }
                 } else {
                     for (int j = 0; j < pn; ++j) blobs[(size_t) j] = mine(lp[j], 1);   // lead addresses in the tier
@@ -403,7 +421,7 @@ int main(int argc, char** argv) {
             } else {
                 ok = xchg != nullptr && h.pf_run(c->gu_type, c->d_type, (size_t) c->down_off, c->limit,
                                                  c->pf_dsa != 0, c->pf_T, c->pf_K, pn, c->pf_rows, c->pf_r0,
-                                                 blobs.data(), err, c->pf_slot);
+                                                 blobs.data(), err, c->pf_slot, c->d == 3 ? tier.data() : nullptr);
             }
             if (xchg == nullptr) err = "no prompt exchange";
             c->pf_gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();

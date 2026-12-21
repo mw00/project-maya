@@ -3042,7 +3042,7 @@ bool Glm5Model::fast_helper_check(std::string& err) {
             }
             if (!glmfast::cuda_ok(cudaStreamSynchronize(s), "GLM helper check prompt inputs", err)) return fail("");
             if (!F->helper.pf_post(Ly.gu_type, Ly.d_type, Ly.down_off, g.swiglu_exp, g.arch == GlmArch::GlmDsa, n, 1, n, n, 0,
-                                   err, slot, nullptr, by_key) ||
+                                   err, slot, nullptr, by_key ? hlink::PfForm::Keys : hlink::PfForm::Addresses) ||
                 !F->helper.pf_wait(err))
                 return fail("");
             const size_t ob = (size_t) n * E * sizeof(float);

@@ -4224,11 +4224,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // helper) - the experts it owns, each named by key and computed from the copy in its VRAM
         std::vector<Staged> hlp_set;
         const bool hlp_by_key = link_pf && !F->helper.integrated();
+        // MAYA_GLM_HELPER_STAGED=1 (the helper answered kCapStaged) and the call's rows within two windows
+        // (glm_helper_link.hpp staged_rows_cap): a tier expert the lead would stage onto this GPU goes to the helper
+        // as well, named by its tier address and read there for the call
+        const bool hlp_tier = hlp_by_key && F->helper.pf_staged() && (int64_t) T * K <= hlink::staged_rows_cap();
         if (link_pf) {
             const auto helper_takes = [&](const Staged& x) {
                 if (x.dev) return false;
-                return hlp_by_key ? F->helper.owns(il * NE + x.e)
-                                  : (x.ram != nullptr && F->helper.in_tier(x.ram, Ly.blob));
+                if (!hlp_by_key) return x.ram != nullptr && F->helper.in_tier(x.ram, Ly.blob);
+                return F->helper.owns(il * NE + x.e) ||
+                       (hlp_tier && x.ram != nullptr && F->helper.in_tier(x.ram, Ly.blob));
             };
             std::vector<Staged> rest;
             for (const auto& x : staged) (helper_takes(x) ? hlp_set : rest).push_back(x);
@@ -4354,9 +4359,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             cudaEventRecord(H.ev, S->xs);
             uint64_t* hk = F->helper.pf_ptrs(slot);
             int32_t* hc = F->helper.pf_cnts(slot);
+            int n_tier = 0;   // (the experts the call names by their tier address)
             for (size_t j = 0; j < hlp_set.size(); ++j) {
-                hk[j] = hlp_by_key ? (uint64_t) (il * NE + hlp_set[j].e) : (uint64_t) (uintptr_t) hlp_set[j].ram;
-                hc[j] = S->h_counts[hlp_set[j].e];
+                const Staged& hx = hlp_set[j];
+                const bool by_addr = hlp_tier && hx.ram != nullptr && !F->helper.owns(il * NE + hx.e);
+                hk[j] = !hlp_by_key ? (uint64_t) (uintptr_t) hx.ram
+                                    : by_addr ? ((uint64_t) (uintptr_t) hx.ram | hlink::kStagedAddr)
+                                              : (uint64_t) (il * NE + hx.e);
+                hc[j] = S->h_counts[hx.e];
+                n_tier += by_addr;
             }
             const int nh = (int) hlp_set.size(), dev = dev_;
             const bool dsa = g.arch == GlmArch::GlmDsa;
@@ -4374,7 +4385,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     return;
                 }
                 std::lock_guard<std::mutex> lk(*mx);
-                hpp->ok = F->helper.pf_post(gu, dty, doff, lim, dsa, Tc, K, nh, nr, r0c, hpp->err, sl, xlp, hlp_by_key) &&
+                hpp->ok = F->helper.pf_post(gu, dty, doff, lim, dsa, Tc, K, nh, nr, r0c, hpp->err, sl, xlp,
+                                            !hlp_by_key ? hlink::PfForm::Addresses
+                                                        : (n_tier > 0 ? hlink::PfForm::KeysAndAddresses : hlink::PfForm::Keys)) &&
                           F->helper.pf_wait(hpp->err, &hpp->ms);
                 if (hpp->ok && F->helper.pf_local() && hpp->mixer != nullptr && S->xs_in != nullptr &&
                     hpp->ev_in != nullptr) {

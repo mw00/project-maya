@@ -82,6 +82,11 @@ public:
     }
     /// (kCapOwn: this helper program takes an expert by key - a prompt's and a fetch's)
     bool holds_by_key() const { return link_ && ctl_ != nullptr && (ctl_->caps & hlink::kCapOwn) != 0; }
+    /// (kCapStaged and MAYA_GLM_HELPER_STAGED=1: a prompt's RAM-tier experts, the ones the lead would stage onto its
+    /// GPU, go to the helper instead - each named in the call by its tier address)
+    bool pf_staged() const {
+        return hlink::staged_on() && link_ && ctl_ != nullptr && (ctl_->caps & hlink::kCapStaged) != 0;
+    }
     bool win_post(int gu_type, int d_type, size_t down_off, float limit, int T, const int* ne, const int* keys,
                   const float* w, const float* const* x, std::string& err);
     bool win_wait(int T, const int* ne, float* const* out, std::string& err);
@@ -103,7 +108,9 @@ public:
     /// The prompt exchange of a linked helper (glm_helper_link.hpp PfLayout): a prompt chunk's MoE layer computes the
     /// experts the helper owns there - only the chunk's rows cross, never an expert.  Lead side: pf_cap() tokens a
     /// chunk at most (0: none), the exchange's arrays in this process (pf_out_dev: out as this GPU reads it),
-    /// pf_post sends the layer (keys/cnts/rtok/pos/rw/x filled), pf_wait waits for out.
+    /// pf_post sends the layer (keys/cnts/rtok/pos/rw/x filled), pf_wait waits for out.  pf_post's form (PfForm): the
+    /// experts by address, by key, or by either - an address with kStagedAddr set is read by the helper from the tier
+    /// for this call.
     int pf_cap() const { return pf_cap_; }
     bool pf_ready() const { return (link_ || pf_local_) && pf_cap_ > 0; }
     bool pf_local() const { return pf_local_; }
@@ -161,7 +168,7 @@ public:
     int32_t* pf_cnts(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::cnts, pf_); }
     bool pf_post(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows, int r0,
                  std::string& err, int slot = 0,
-                 const maya::kernels::exl3::ExpertLayout* xl = nullptr, bool by_key = false);
+                 const maya::kernels::exl3::ExpertLayout* xl = nullptr, hlink::PfForm form = hlink::PfForm::Addresses);
     bool pf_wait(std::string& err, double* helper_ms = nullptr);
     bool pf_run_local(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows,
                       int r0, const uint8_t* const* blobs, std::string& err, int slot = 0,
@@ -177,10 +184,18 @@ public:
     /// Helper side (the helper program): the exchange mapped here (registered with this GPU), then one layer's call.
     bool pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err);
     /// blobs: the n experts' blobs in this process (the helper program translated the lead's addresses); any expert
-    /// of the shared tier, owned for decode or not (an APU reads it in place).  The lead's pf_post(by_key = true)
+    /// of the shared tier, owned for decode or not (an APU reads it in place).  The lead's pf_post(PfForm::Keys)
     /// names each expert by its key instead, and the helper program passes the bytes it holds itself (kCapOwn).
+    /// staged: the same n experts' bytes in the LEAD's tier for the ones the call names by address (PfForm::
+    /// KeysAndAddresses: MAYA_GLM_HELPER_STAGED) - nullptr for an expert named by key; a discrete card reads each into
+    /// its scratch (pf_staged_alloc), a matrix on the stream that runs its product.
     bool pf_run(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows, int r0,
-                const uint8_t* const* blobs, std::string& err, int slot = 0);
+                const uint8_t* const* blobs, std::string& err, int slot = 0, const uint8_t* const* staged = nullptr);
+    /// helper program (a HIP build, a discrete card): the scratch a prompt's tier experts are read into - a slot a
+    /// stream, each large enough for any expert's larger matrix - made at kOpen, before its expert cache is sized;
+    /// false, and why in err, when the card could not hold one slot
+    bool pf_staged_alloc(std::string& err);
+    int pf_staged_slots() const { return pf_staged_slots_; }
     /// helper program: the same for an EXL3 pack's experts (lay: the layer's blob layout) - each expert's rows
     /// through the prompt path's EXL3 lane (the weights decoded once, FP16 GEMMs)
     bool pf_run_x3(const maya::kernels::exl3::ExpertLayout& lay, float limit, int T, int K, int n, int rows,
@@ -282,6 +297,11 @@ private:
     int32_t* pf_bnd_h_ = nullptr;
     int32_t* pf_bnd_d_ = nullptr;
     void* pf_mq_ = nullptr;
+    // ... and a prompt expert's read from the mapped tier (MAYA_GLM_HELPER_STAGED): a slot a stream, a matrix copied
+    // into it on that stream right before its product
+    void* pf_staged_ = nullptr;
+    size_t pf_staged_bytes_ = 0;
+    int pf_staged_slots_ = 0;
     // ... and the fused expert kernel's (pf_run): the chunk's rounded input, a window's rounded H and its tiles; the
     // experts' places in the shared tier (mapped, beside the bounds)
     void* pf_fx_ = nullptr;

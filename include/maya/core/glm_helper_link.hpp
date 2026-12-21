@@ -47,6 +47,26 @@ inline Prompt prompt() {
 inline const char* prompt_name(Prompt p) {
     return p == Prompt::Helper ? "helper" : "ram";
 }
+// MAYA_GLM_HELPER_STAGED=1 (with "helper", a DISCRETE linked helper that answers kCapStaged): the RAM-tier experts a
+// prompt would stage onto the lead's GPU are read by the helper from the mapped tier into its VRAM and computed there
+// - the call names each by its LEAD address (kPrompt with Ctl::d = 3).
+inline bool staged_on() {
+    const char* v = std::getenv("MAYA_GLM_HELPER_STAGED");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+// The rows a prompt call's window holds (MAYA_GLM_LINK_PF_WIN, default 8192).  A helper reads an expert named by its
+// tier address (kCapStaged) once a window - every expert's products run in each window of x - so the lead hands such
+// experts over while the call's rows (its tokens by the experts a token routes) fit two windows.  Measured on two
+// B60s and two MI50s with Maya-L: at two windows both halves won (10.9 s and 5.8 s without the setting, 4.0 and 4.25
+// with it); at eight the second card's lost (11.5 s to 22.4), its staging running at 6 GB/s.
+inline int64_t staged_rows_cap() {
+    const char* v = std::getenv("MAYA_GLM_LINK_PF_WIN");
+    const int w = v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 8192;
+    return 2 * (int64_t) std::max(w, 256);
+}
+// kPrompt's Ctl::d: how a prompt call names its experts - by their lead addresses (an integrated helper reads the tier
+// in place), by their keys (kCapOwn), or by either (an address has kStagedAddr set: kCapStaged)
+enum class PfForm : int64_t { Addresses = 0, Keys = 2, KeysAndAddresses = 3 };
 
 enum Op : int32_t { kOpen = 1, kReserve = 2, kInsert = 3, kReplace = 4, kCompute = 5, kQuit = 6, kPfOpen = 7, kPrompt = 8, kComputeX3 = 9, kPromptX3 = 10, kComputeWin = 11, kFetch = 12 };
 
@@ -75,7 +95,7 @@ struct PfLayout {
         pos = at;  at += up(cap_tokens * kPfMaxK * sizeof(int32_t));
         rw = at;   at += up(cap_tokens * kPfMaxK * sizeof(float));
         rtok = at; at += up((cap_tokens * kPfMaxK + 512) * sizeof(int32_t));
-        keys = at; at += up(kPfMaxExperts * sizeof(uint64_t));   // each expert's blob: a LEAD address (shared tier); or its KEY (kPrompt with Ctl::d = 2: kCapOwn)
+        keys = at; at += up(kPfMaxExperts * sizeof(uint64_t));   // each expert's blob: a LEAD address (shared tier); or its KEY (kPrompt with Ctl::d = 2: kCapOwn); or either (Ctl::d = 3: an address has kStagedAddr set)
         cnts = at; at += up(kPfMaxExperts * sizeof(int32_t));
         bytes = at;
     }
@@ -124,6 +144,12 @@ constexpr size_t win_out_off() { return win_x_off() + (size_t) kWinTokens * kMax
 // lead's places for the blobs after it (each aligned, together at most fetch_room() bytes); the helper copies
 // and answers.  A helper built before it leaves the bit out of caps.
 constexpr uint32_t kCapOwn = 2u;
+// kCapStaged (kOpen's answer): this helper program, a discrete card's, reads a prompt expert the lead names by its
+// tier address into a slot of its VRAM and computes it there (kPrompt with Ctl::d = 3: PfLayout::keys are keys and
+// addresses, an address with kStagedAddr set) - the experts the lead would otherwise stage onto its own GPU
+// (MAYA_GLM_HELPER_STAGED).  A helper built before it leaves the bit out of caps, and the lead stages them.
+constexpr uint32_t kCapStaged = 4u;
+constexpr uint64_t kStagedAddr = 1ull << 63;
 constexpr int kFetchMax = 32;
 struct FetchCall {
     int32_t n;                     // the experts, each a key the helper owns (keys[0..n))
