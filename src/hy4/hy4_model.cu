@@ -574,6 +574,10 @@ struct Gpu {
     int* hs_ids = nullptr;
     uint8_t* hs_stage = nullptr;
     int* hs_pmap = nullptr;
+    // (HY4_TP_PSTREAM_ASYNC=1: dedicated DMA stream & routing/completion events, created lazily on first prompt pass)
+    cudaStream_t ps_s = nullptr;
+    cudaEvent_t ps_ev_route = nullptr, ps_ev_done = nullptr;
+    bool ps_pending = false;
     // ... and its attention as GEMMs: the scores, the probabilities (F16), a ring's keys in order, the picks' mask
     float *sS = nullptr, *dmask = nullptr;
     uint16_t *sP = nullptr, *kbuf = nullptr;
@@ -911,6 +915,7 @@ struct Model::Impl {
     int stg_il[16], stg_np[16];
     bool stage_reuse_reported = false;   // (member 0 only)
     bool tp_ps_on = false;               // (HY4_TP_PSTREAM=1: TP pinned RAM pool ready)
+    bool tp_ps_async = false;            // (HY4_TP_PSTREAM_ASYNC=1: overlap TP pinned DMA with resident experts)
     bool tp_ps_reported = false;         // (member 0 only)
     bool tp_hot_on = [] { const char* v = std::getenv("HY4_TP_HOT"); return v && std::strcmp(v, "1") == 0; }();
     int tp_own_most() const { return (g.n_expert + U - 1) / U; }   // (the experts a unit holds at most)
@@ -1288,6 +1293,7 @@ struct Model::Impl {
             cudaSetDevice(gp.dev);
             if (gp.s) cudaStreamSynchronize(gp.s);
             if (gp.fxst) cudaStreamSynchronize(gp.fxst);
+            if (gp.ps_s) cudaStreamSynchronize(gp.ps_s);
         }
         for (size_t i = 0; i < fx.mem.size(); ++i) {
             if (fx.pinned[i]) cudaHostUnregister(fx.mem[i]);
@@ -1300,6 +1306,9 @@ struct Model::Impl {
             if (gp.fx_ev1) cudaEventDestroy(gp.fx_ev1);
             if (gp.fx_ev2) cudaEventDestroy(gp.fx_ev2);
             if (gp.fxst) cudaStreamDestroy(gp.fxst);
+            if (gp.ps_ev_route) cudaEventDestroy(gp.ps_ev_route);
+            if (gp.ps_ev_done) cudaEventDestroy(gp.ps_ev_done);
+            if (gp.ps_s) cudaStreamDestroy(gp.ps_s);
             for (void* p : gp.allocs) cudaFree(p);
             if (gp.blas) cublasDestroy(gp.blas);
             if (gp.ev) cudaEventDestroy(gp.ev);
@@ -7162,6 +7171,7 @@ struct Model::Impl {
     void ps_release() {
         ps.on = false;
         tp_ps_on = false;
+        tp_ps_async = false;
         if (!G.empty()) cudaSetDevice(G[0].dev);
         for (Layer& l : L) release_layer_pstream(l);
         for (auto& ml : TL)
@@ -7198,11 +7208,15 @@ struct Model::Impl {
     }
     bool tp_ps_init(std::string& err) {
         (void) err;
+        const bool want_async = parse_tp_pstream_async(std::getenv("HY4_TP_PSTREAM_ASYNC"));
         static const bool want = [] {
             const char* v = std::getenv("HY4_TP_PSTREAM");
             return v && std::strcmp(v, "1") == 0;
         }();
-        if (!want) return true;
+        if (!want) {
+            if (want_async) info.push_back("INFO HY4_TP_PSTREAM_ASYNC: off (requires HY4_TP_PSTREAM=1)");
+            return true;
+        }
         char buf[320];
         if (!lane || tp <= 1 || fx.want != 0 || !o.profile_out.empty()) {
             info.push_back("INFO HY4_TP_PSTREAM: off (requires TP > 1, CPU lane, no GPU fetch, no profile_out)");
@@ -7288,9 +7302,10 @@ struct Model::Impl {
             return true;
         }
         tp_ps_on = true;
+        tp_ps_async = want_async;
         std::snprintf(buf, sizeof buf,
-                      "INFO HY4_TP_PSTREAM: %zu rank-layers' experts outside VRAM (%.1f GB, NUMA-local) copied in %.1f s, pinned in %.1f s",
-                      ls.size(), total_gb, fill_s, pin_s);
+                      "INFO HY4_TP_PSTREAM: %zu rank-layers' experts outside VRAM (%.1f GB, NUMA-local) copied in %.1f s, pinned in %.1f s%s",
+                      ls.size(), total_gb, fill_s, pin_s, tp_ps_async ? " (async DMA overlap)" : "");
         info.push_back(buf);
         return true;
     }
@@ -8071,6 +8086,8 @@ struct Model::Impl {
                 for (auto& gp : G) {
                     CK(cudaSetDevice(gp.dev));
                     if (gp.s) CK(cudaStreamSynchronize(gp.s));
+                    if (gp.ps_s) CK(cudaStreamSynchronize(gp.ps_s));
+                    gp.ps_pending = false;
                 }
                 std::fill(std::begin(stg_il), std::end(stg_il), -1);
                 std::fill(std::begin(stg_np), std::end(stg_np), 0);
@@ -8412,7 +8429,7 @@ struct Model::Impl {
     // one copy, its sets run there and added to latout
     // (share: tensor parallel with the CPU lane, this member's share of the experts no member holds, from its own copy
     //  of the routing, through its own pinned bounce on a few threads of its own: the members stream side by side)
-    bool experts_streamed(Layer& l, Gpu& gp, int T, std::string& err, bool share = false) {
+    bool experts_streamed(Layer& l, Gpu& gp, int T, std::string& err, bool share = false, bool async_ps = false) {
         const int nu = g.n_used, ne = g.n_expert;
         cudaStream_t s = gp.s;
         StageHost& S = shost();   // (HY4_PP: the calling stage's host buffers)
@@ -8420,9 +8437,17 @@ struct Model::Impl {
         int* ids = own_ids ? gp.hs_ids : S.h_ids;
         uint8_t* bounce = share ? gp.hs_stage : S.h_stage;
         int* pmap_h = share ? gp.hs_pmap : S.h_pmap;
+        if (share && gp.ps_pending) {
+            CK(cudaEventSynchronize(gp.ps_ev_done));
+            gp.ps_pending = false;
+        }
         if (own_ids) {
-            CK(cudaMemcpyAsync(ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
-            CK(cudaStreamSynchronize(s));
+            if (async_ps) {
+                CK(cudaStreamSynchronize(gp.ps_s));
+            } else {
+                CK(cudaMemcpyAsync(ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+            }
         } else {
             count_routes(l.il, T);
         }
@@ -8459,6 +8484,9 @@ struct Model::Impl {
         if (!share && stream_pipe() && u.size() > (size_t) sc / 2) return streamed_pipe(l, gp, T, u, err);
         for (size_t p0 = 0; p0 < u.size(); p0 += (size_t) sc) {
             const int np = (int) std::min(u.size() - p0, (size_t) sc);
+            const TpPstreamAsyncPass ap =
+                plan_tp_pstream_async_pass(async_ps && share && tp_ps_on && l.ps_mem != nullptr, p0, np, u.size());
+            cudaStream_t copy_s = ap.use_async_stream ? gp.ps_s : s;
             if (share && tp_ps_on && l.ps_mem) {
                 std::vector<PinnedCopyRun> runs;
                 if (!coalesce_pinned_runs(u.data() + p0, np, l.ps_of.data(), l.ps_m, stage_base, runs)) {
@@ -8468,11 +8496,11 @@ struct Model::Impl {
                 for (const PinnedCopyRun& r : runs) {
                     CK(cudaMemcpyAsync(gp.stage + (size_t) r.dst_slot * l.blob,
                                        l.ps_mem + (size_t) r.src_slot * l.blob,
-                                       (size_t) r.count * l.blob, cudaMemcpyHostToDevice, s));
+                                       (size_t) r.count * l.blob, cudaMemcpyHostToDevice, copy_s));
                 }
                 if (l.tpm == 0 && !tp_ps_reported) {
-                    std::fprintf(stderr, "HY4_TP_PSTREAM: direct DMA %d experts in %zu coalesced runs at layer %d\n",
-                                 np, runs.size(), l.il);
+                    std::fprintf(stderr, "HY4_TP_PSTREAM: %s DMA %d experts in %zu coalesced runs at layer %d\n",
+                                 ap.use_async_stream ? "async" : "direct", np, runs.size(), l.il);
                     tp_ps_reported = true;
                 }
             } else {
@@ -8504,9 +8532,19 @@ struct Model::Impl {
                                    (size_t) np * l.blob, cudaMemcpyHostToDevice, s));
             }
             stage_slots_for_copy(pmap_h, ne, u.data() + p0, np, stage_base);
-            CK(cudaMemcpyAsync(gp.pmap, pmap_h, sizeof(int) * ne, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(gp.pmap, pmap_h, sizeof(int) * ne, cudaMemcpyHostToDevice, copy_s));
+            if (ap.signal_compute_wait) {
+                CK(cudaEventRecord(gp.ps_ev_done, copy_s));
+                k::submit(copy_s);
+                CK(cudaStreamWaitEvent(s, gp.ps_ev_done, 0));
+            }
             if (!experts_sets(l, gp, T, err, gp.pmap, gp.stage, stage_base + np, true)) return false;
-            CK(cudaStreamSynchronize(s));   // (the bounce and the map are the next pass's)
+            if (ap.sync_compute_after) {
+                CK(cudaStreamSynchronize(s));   // (the bounce and the map are the next pass's)
+                gp.ps_pending = false;
+            } else {
+                gp.ps_pending = ap.leave_pending;
+            }
             if (!own_ids) sst().streamed += np;
         }
         if (cache_member >= 0) {
@@ -8830,6 +8868,7 @@ struct Model::Impl {
             const int* slot = lane_on || hs_l || l.tpm >= 0 ? l.slot_d : nullptr;
             bool streamed = false, lat_pre = false;   // (lat_pre: the experts' sum wrote latout's int8 rows)
             const bool share = l.tpm >= 0 && !l.stream_e.empty() && T >= kTpStream;
+            const bool ps_async = tp_pstream_async_eligible(tp_ps_async, share, tp_ps_on, l.ps_mem != nullptr, T > W);
             if (T > W) {
                 // (HY4_LAT16: the latent rows in F16 once for every set of the layer - VRAM's and the streamed passes')
                 gp.lat16_cur = nullptr;
@@ -8838,7 +8877,22 @@ struct Model::Impl {
                         k::to_f16(gp.lat, lat, T, lat, gp.lat16, lat, s);
                     gp.lat16_cur = gp.lat16;
                 }
+                if (ps_async) {
+                    if (!gp.ps_s) {
+                        CK(cudaStreamCreateWithFlags(&gp.ps_s, cudaStreamNonBlocking));
+                        CK(cudaEventCreateWithFlags(&gp.ps_ev_route, cudaEventDisableTiming));
+                        CK(cudaEventCreateWithFlags(&gp.ps_ev_done, cudaEventDisableTiming));
+                    }
+                    CK(cudaEventRecord(gp.ps_ev_route, s));
+                    k::submit(s);
+                    CK(cudaStreamWaitEvent(gp.ps_s, gp.ps_ev_route, 0));
+                    if (l.tpm > 0) {
+                        CK(cudaMemcpyAsync(gp.hs_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, gp.ps_s));
+                        k::submit(gp.ps_s);
+                    }
+                }
                 if (!(hs_l && l.n_res == 0)) ok = ok && experts_sets(l, gp, T, err, slot);
+                if (ps_async) k::submit(s);
                 if (hs_l) {
                     k::wait_flag(hs_fack, hsv, s);
                     if (l.n_res == 0) {
@@ -8855,7 +8909,7 @@ struct Model::Impl {
                     ok = ok && ps_run(l, gp, T, err);
                     streamed = true;
                 } else if (share) {   // (tensor parallel with the CPU lane: every member its share, to its own GPU)
-                    ok = ok && experts_streamed(l, gp, T, err, true);
+                    ok = ok && experts_streamed(l, gp, T, err, true, ps_async);
                     streamed = true;
                 } else if (lane_on && route.any) {
                     int n_ent = 0;
