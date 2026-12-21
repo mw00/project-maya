@@ -781,6 +781,9 @@ __global__ void gemm_q8_0_packed_multi_f32_kernel(Q8MultiBatch mb, const float *
 }
 #endif
 
+// Legacy two-pass scalar prep (kept verbatim, exact pre-PR-9 signature/body for PR-6 merge);
+// the vectorized single-pass variant is prep_x_f16_vec_kernel below, selected by
+// launch_prep_x_f16() (env MAYA_NC_VEC_PREP, default ON; =0 launches this kernel).
 __global__ void prep_x_f16_kernel(const float * __restrict__ x, int x_stride, __half * __restrict__ x16,
                                   float * __restrict__ x16_scale, int n_in) {
     __shared__ float red[8];
@@ -813,13 +816,111 @@ __global__ void f32_to_f16_kernel(const float * __restrict__ W, __half * __restr
     dst[idx] = __float2half_rn(v);
 }
 
-// Undo prep_x_f16_kernel's per-token scale on a GEMM output strip (rows [row0, row0+rows) of y).
 __global__ void scale_y_cols_kernel(float * __restrict__ y, const float * __restrict__ x16_scale,
                                     int row0, int rows, int y_stride, int T) {
-    const int r = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
     const int t = (int) blockIdx.y;
-    if (r >= rows || t >= T) { return; }
-    y[(size_t) t * (size_t) y_stride + (size_t) (row0 + r)] *= x16_scale[t];
+    if (t >= T) { return; }
+    const float s = x16_scale[t];
+    // float4 RMW when the whole row segment is 16B-aligned in float4 units (same per-element
+    // FP32 multiply, bit-exact); the strided loop keeps the legacy launch grid (grid_for(rows,256))
+    // covering rows under both paths. rows is the call-site chunk.
+    const bool vec4 = rows >= 4 && ((rows & 3) == 0) && ((y_stride & 3) == 0) && ((row0 & 3) == 0) &&
+                      (((uintptr_t) y & 15u) == 0u);
+    if (vec4) {
+        float4 * rows4 = reinterpret_cast<float4 *>(y + (size_t) t * (size_t) y_stride + (size_t) row0);
+        const int n4   = rows >> 2;
+        for (int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; i < n4;
+             i += (int) blockDim.x * (int) gridDim.x) {
+            float4 v = rows4[i];
+            v.x *= s;
+            v.y *= s;
+            v.z *= s;
+            v.w *= s;
+            rows4[i] = v;
+        }
+        return;
+    }
+    for (int r = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; r < rows;
+         r += (int) blockDim.x * (int) gridDim.x) {
+        y[(size_t) t * (size_t) y_stride + (size_t) (row0 + r)] *= s;
+    }
+}
+
+// Vectorized prep (MAYA_NC_VEC_PREP, default ON): float4 loads + __floats2half2_rn pairs.
+// Single-pass register-resident when each thread holds <=4 float4s (n_in<=4096 at 256 threads:
+// 4 float4 = 16 regs); falls back to 2-pass float4 for larger n_in, and to the legacy scalar
+// 2-pass when pointers are not float4/half2 aligned. Bit-exact vs prep_x_f16_kernel: the amax
+// reduction is exact (order-free for non-NaN values as in the legacy loop) and __floats2half2_rn
+// is the same round-to-nearest-even pair conversion as the scalar __float2half_rn calls.
+__global__ void prep_x_f16_vec_kernel(const float * __restrict__ x, int x_stride, __half * __restrict__ x16,
+                                      float * __restrict__ x16_scale, int n_in) {
+    __shared__ float red[8];
+    const int t   = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float * xr = x + (size_t) t * x_stride;
+    __half *      oh = x16 + (size_t) t * n_in;
+    const bool vec4 = ((n_in & 3) == 0) && ((x_stride & 3) == 0) &&
+                      (((uintptr_t) xr & 15u) == 0u) && (((uintptr_t) oh & 7u) == 0u);
+    if (!vec4) {
+        float mx = 0.0f;
+        for (int i = tid; i < n_in; i += blockDim.x) { mx = fmaxf(mx, fabsf(xr[i])); }
+        mx = nc_block_max(mx, red);
+        const float scale = mx > 1e-30f ? (mx / 64.0f) : 0.0f;
+        const float inv   = mx > 1e-30f ? (64.0f / mx) : 0.0f;
+        if (tid == 0) { x16_scale[t] = scale; }
+        for (int i = tid; i < n_in; i += blockDim.x) { oh[i] = __float2half_rn(xr[i] * inv); }
+        return;
+    }
+    const int              n4 = n_in >> 2;
+    const float4 *         x4 = reinterpret_cast<const float4 *>(xr);
+    __half2 *              o2 = reinterpret_cast<__half2 *>(oh);
+    const int              iters = (n4 + (int) blockDim.x - 1) / (int) blockDim.x;
+    if (iters <= 4) {
+        float4 buf[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * (int) blockDim.x;
+            buf[k] = (i < n4) ? x4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        float mx = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            mx = fmaxf(mx, fabsf(buf[k].x));
+            mx = fmaxf(mx, fabsf(buf[k].y));
+            mx = fmaxf(mx, fabsf(buf[k].z));
+            mx = fmaxf(mx, fabsf(buf[k].w));
+        }
+        mx = nc_block_max(mx, red);
+        const float scale = mx > 1e-30f ? (mx / 64.0f) : 0.0f;
+        const float inv   = mx > 1e-30f ? (64.0f / mx) : 0.0f;
+        if (tid == 0) { x16_scale[t] = scale; }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * (int) blockDim.x;
+            if (i < n4) {
+                o2[2 * i]     = __floats2half2_rn(buf[k].x * inv, buf[k].y * inv);
+                o2[2 * i + 1] = __floats2half2_rn(buf[k].z * inv, buf[k].w * inv);
+            }
+        }
+    } else {
+        float mx = 0.0f;
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            mx = fmaxf(mx, fabsf(v.x));
+            mx = fmaxf(mx, fabsf(v.y));
+            mx = fmaxf(mx, fabsf(v.z));
+            mx = fmaxf(mx, fabsf(v.w));
+        }
+        mx = nc_block_max(mx, red);
+        const float scale = mx > 1e-30f ? (mx / 64.0f) : 0.0f;
+        const float inv   = mx > 1e-30f ? (64.0f / mx) : 0.0f;
+        if (tid == 0) { x16_scale[t] = scale; }
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            o2[2 * i]     = __floats2half2_rn(v.x * inv, v.y * inv);
+            o2[2 * i + 1] = __floats2half2_rn(v.z * inv, v.w * inv);
+        }
+    }
 }
 
 #if defined(MAYA_USE_HIP)
@@ -1893,7 +1994,7 @@ __global__ void dequant_bf16_to_f16_kernel(const uint16_t * __restrict__ W, __ha
     dst[idx] = __float2half_rn(v);
 }
 
-// scale_y_cols_kernel lives next to prep_x_f16_kernel (unconditional): CUDA IQ/K dense prefill needs it too.
+// (scale_y_cols_kernel: PR-9 float4-vectorized version lives beside prep_x_f16_kernel above, unconditional.)
 __global__ void dequant_mxfp4_to_f16_kernel(const uint8_t * __restrict__ W, __half * __restrict__ dst,
                                             int n_out, int n_in, float w_scale) {
     const int nb = n_in >> 5;
@@ -13572,6 +13673,10 @@ __global__ __launch_bounds__(256, 2) void mqa_flash_prefill_256_wmma_kernel(
     wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fs;
 
     for (int j0 = 0; j0 < max_n_vis; j0 += 64) {
+        // Fully-masked tile guard: max_n_vis is the largest n_vis over the block's queries, so a tile
+        // with j0 >= max_n_vis is invisible to every query. The loop bound already excludes it; this
+        // break keeps the skip explicit (and safe if the bound ever widens).
+        if (j0 >= max_n_vis) { break; }
         // 2. S[32][64] = Q[32][256] @ K[j0..j0+63, 0..255]^T
         wmma::fill_fragment(fs, 0.0f);
         #pragma unroll
@@ -20059,6 +20164,16 @@ static int nc_f32_cublas_mode() {
         return 1;
     }();
     return mode;
+
+// prep_x_f16 launch dispatch: MAYA_NC_VEC_PREP (cached; unset = ON, "0" = legacy scalar kernel).
+static void launch_prep_x_f16(const float * x, int x_stride, __half * x16, float * x16_scale, int n_in, int T_grid,
+                              cudaStream_t st) {
+    static const int vec_prep_env = env_flag("MAYA_NC_VEC_PREP");
+    if (vec_prep_env != 0) {
+        prep_x_f16_vec_kernel<<<(unsigned) T_grid, 256, 0, st>>>(x, x_stride, x16, x16_scale, n_in);
+    } else {
+        prep_x_f16_kernel<<<(unsigned) T_grid, 256, 0, st>>>(x, x_stride, x16, x16_scale, n_in);
+    }
 }
 
 #if defined(MAYA_USE_HIP) && defined(__linux__)
@@ -26341,7 +26456,7 @@ class cuda_backend final : public backend {
                                         NCCK(cudaStreamSynchronize(d.stream));
                                     };
 #else
-                                    prep_x_f16_kernel<<<T_wp, 256, 0, d.stream>>>(d.ws.latent, (int) L_, d.ws.x16, d.ws.x16_scale, (int) L_);
+                                    launch_prep_x_f16(d.ws.latent, (int) L_, d.ws.x16, d.ws.x16_scale, (int) L_, T_wp, d.stream);
                                     __half * exp_up_h_p = reinterpret_cast<__half *>(d.ws.exp_up);
                                     static const bool no_moe_k64_p = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
                                     auto run_wmma_probe = [&]() {
@@ -30548,7 +30663,7 @@ class cuda_backend final : public backend {
             if (!relu2_done) { apply_relu2(y, T); }
 #else
             if (!reuse_q) {
-                prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                launch_prep_x_f16(x, x_stride, ws.x16, ws.x16_scale, n_in, T, st);
             }
             if (w.type == T_Q8_0) {
                 static const bool no_wmma_k64_q8 = (env_flag("MAYA_NC_NO_WMMA_K64") == 1);
@@ -30681,7 +30796,7 @@ class cuda_backend final : public backend {
             const int max_rows = (int) (ws.w16_cap / (size_t) n_in);
             if (max_rows > 0) {
                 if (!reuse_q || ws.x16_src != x || ws.x16_T != T || ws.x16_n_in != n_in) {
-                    prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                    launch_prep_x_f16(x, x_stride, ws.x16, ws.x16_scale, n_in, T, st);
                     ws.x16_src = x;
                     ws.x16_T = T;
                     ws.x16_n_in = n_in;
@@ -30743,7 +30858,7 @@ class cuda_backend final : public backend {
                     if (max_rows > 0) {
                         if (!reuse_q || ws.x16_is_bf16 || ws.x16_src != x || ws.x16_T != T ||
                             ws.x16_n_in != n_in) {
-                            prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                            launch_prep_x_f16(x, x_stride, ws.x16, ws.x16_scale, n_in, T, st);  // PR-9 vec prep (PR-6/PR-8 sites)
                             ws.x16_src = x;
                             ws.x16_T = T;
                             ws.x16_n_in = n_in;
@@ -30808,7 +30923,7 @@ class cuda_backend final : public backend {
                                              ? (int) (ws.w16_cap / (size_t) n_in)
                                              : 0;
                 if (max_rows_f16 > 0) {
-                    prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                    launch_prep_x_f16(x, x_stride, ws.x16, ws.x16_scale, n_in, T, st);  // PR-9 vec prep (PR-6/PR-8 sites)
                     for (int r0 = 0; r0 < n_out; r0 += max_rows_f16) {
                         const int chunk = std::min(max_rows_f16, n_out - r0);
                         f32_to_f16_kernel<<<grid_for(chunk * n_in, 256), 256, 0, st>>>(wf, ws.w16, r0, chunk, n_in);
@@ -31389,7 +31504,7 @@ class cuda_backend final : public backend {
         if (!no_cuda_f16_pair && ws.has_wmma && T >= 128 &&
             ((up.type == T_BF16 && dn.type == T_BF16) || (up.type == T_Q8_0 && dn.type == T_Q8_0)) &&
             (E_ % 64) == 0 && (width % 64) == 0 && ws.x16 != nullptr && ws.buf_a != nullptr) {
-            prep_x_f16_kernel<<<T, 256, 0, st>>>(x, (int) E_, ws.x16, ws.x16_scale, (int) E_);
+            launch_prep_x_f16(x, (int) E_, ws.x16, ws.x16_scale, (int) E_, T, st);
             __half * mid_h = reinterpret_cast<__half *>(ws.buf_a);
             if (up.type == T_BF16) {
                 if (!no_cuda_wmma_128 && width >= 512) {
@@ -31922,7 +32037,7 @@ class cuda_backend final : public backend {
                                                 use_mxfp4_db ? w.moe_tile_c0 : nullptr,
                                                 use_mxfp4_db ? w.moe_n_tiles : nullptr, 64);
             NCCK(cudaGetLastError());
-            prep_x_f16_kernel<<<T, 256, 0, st>>>(latent_d, (int) L_, w.x16, w.x16_scale, (int) L_);
+            launch_prep_x_f16(latent_d, (int) L_, w.x16, w.x16_scale, (int) L_, T, st);
             NCCK(cudaGetLastError());
             __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
             if (up_m.type == T_MXFP4) {
@@ -34966,7 +35081,7 @@ class cuda_backend final : public backend {
             }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             if (w.has_wmma && ((n_gpu_u > 0 && T >= 32) || n_stage_u > 0)) {
-                prep_x_f16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
+                launch_prep_x_f16(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_, T, st);
                 NCCK(cudaGetLastError());
             } else if (!w.has_wmma && n_stage_u > 0) {
                 quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
@@ -35609,7 +35724,7 @@ class cuda_backend final : public backend {
                                              w.w16_cap >= (size_t) L_ * (size_t) Fx_;
                     const bool use_any_xmx = use_xmx_grouped || use_xmx_moe;
                     if (use_xmx_grouped) {
-                        prep_x_f16_kernel<<<(unsigned) T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
+                        launch_prep_x_f16(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_, T, st);
                         w.x16_src = nullptr;
                     }
 #if !defined(_WIN32)
@@ -36487,7 +36602,26 @@ class cuda_backend final : public backend {
                     std::min(w.idx_batch_cap,
                              std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) * sizeof(float)))));
                 const int idx_cap    = wmma_idx_ok ? w.idx_batch_cap : std::min(fast_idx_cap, 16);
-                int max_tb           = std::min(T - t0, do_sel ? idx_cap : mqa_cap);
+                // MAYA_NC_MQA_DENSE_TB (cached, default ON): the dense (!do_sel) phase never touches the
+                // indexer scores buffer (w.scores_idx, idx_batch_cap rows) nor w.mqa_part_* (sized
+                // mqa_batch_cap rows), so its tb need not inherit those caps. Bound: tb <= T-t0 (w.qkv is
+                // batch_max_ * max(h_w*D_,...) and w.attn_out batch_max_ * h_w*Vd_, and tb only subdivides
+                // the already-full-T row range) and tb <= topk-pos0-t0 (stay in the dense regime; do_sel
+                // is false here so pos0+t0+1 <= topk) and tb <= 512. The mqa_splitk<false> fallback
+                // (tb<16, only when the dense flash kernel is not taken) DOES use w.mqa_part_*, so clamp
+                // a sub-16 decoupled tb back to mqa_cap; tb>=16 fallbacks write w.attn_out directly.
+                static const bool mqa_dense_tb = (env_flag("MAYA_NC_MQA_DENSE_TB") != 0);
+                int max_tb;
+                if (do_sel) {
+                    max_tb = std::min(T - t0, idx_cap);
+                } else if (mqa_dense_tb && fast_mqa) {
+                    const int64_t dense_room = (int64_t) topk_ - (pos0 + t0);
+                    int dense_tb = (int) std::min<int64_t>({(int64_t) (T - t0), dense_room, 512});
+                    if (dense_tb < 16 && dense_tb > mqa_cap) { dense_tb = mqa_cap; }
+                    max_tb = dense_tb;
+                } else {
+                    max_tb = std::min(T - t0, mqa_cap);
+                }
                 if (!do_sel && pos0 + t0 + max_tb > (int64_t) topk_) {
                     max_tb = (int) ((int64_t) topk_ - (pos0 + t0));
                 }
@@ -38126,7 +38260,7 @@ class cuda_backend final : public backend {
                                                 use_mxfp4_db ? w.moe_tile_c0 : nullptr,
                                                 use_mxfp4_db ? w.moe_n_tiles : nullptr, 64);
             NCCK(cudaGetLastError());
-            prep_x_f16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
+            launch_prep_x_f16(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_, T, st);
             NCCK(cudaGetLastError());
             __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
             if (l.ffn_up_exps.type == T_MXFP4) {
