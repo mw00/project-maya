@@ -10449,6 +10449,25 @@ __global__ void attn_causal_mqa_256_f16_kernel(const float * __restrict__ q_all,
 // RDNA3/3.5/4 FP16 WMMA Flash-Attention MQA kernel for H == 16, D == 256, Vd == 256, f16 KV cache.
 // 128 threads (4 warps), 30.5 KiB LDS -> 2 WG/CU: computes Q[16x256]*K[32x256]^T and P[16x32]*V[32x256]
 // with native 16x16x16 FP16 WMMA and per-head power-of-2 Q scaling.
+// 8 halves (columns c*8 .. c*8+7) of a 256-wide KV row: f16 as stored (KM 1), or q8_0 (KM 2: 8 blocks of 34 bytes,
+// f16 d + 32 int8) dequantized to d*q rounded to f16 (q8_0's own error is ~2^-8, the rounding ~2^-11)
+template <int KM>
+__device__ __forceinline__ uint4 nc_kv256_load8(const uint8_t * __restrict__ row, int c) {
+    if constexpr (KM == 1) {
+        return reinterpret_cast<const uint4 *>(row)[c];
+    } else {
+        const uint8_t * blk = row + (size_t) (c >> 2) * 34u;
+        const float     d   = nc_load_f16(blk);
+        const int8_t *  q   = reinterpret_cast<const int8_t *>(blk + 2 + ((c & 3) << 3));
+        _Float16 h[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) { h[i] = (_Float16) (d * (float) q[i]); }
+        uint4 r;
+        __builtin_memcpy(&r, h, 16);
+        return r;
+    }
+}
+template <int KM = 1>
 __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
         const float * __restrict__ q_all, const uint8_t * __restrict__ k_cache,
         const uint8_t * __restrict__ v_cache, float * __restrict__ out_all,
@@ -10536,8 +10555,8 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
             const int c = idx & 31;
             if (s < lim) {
                 const int64_t ki = use_sel ? (int64_t) sh_key[s] : (int64_t) (j0 + s);
-                const uint4 * kr4 = reinterpret_cast<const uint4 *>(kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, ki, 512u));
-                *reinterpret_cast<uint4 *>(sm_KV + s * 264 + c * 8) = kr4[c];
+                const uint8_t * kr = kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, ki, KM == 1 ? 512u : 272u);
+                *reinterpret_cast<uint4 *>(sm_KV + s * 264 + c * 8) = nc_kv256_load8<KM>(kr, c);
             } else {
                 *reinterpret_cast<uint4 *>(sm_KV + s * 264 + c * 8) = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -10582,8 +10601,8 @@ __global__ __launch_bounds__(128, 2) void attn_mqa_256_wmma_f16_kernel(
             const int d0 = c << 3;
             if (s < lim) {
                 const int64_t ki = use_sel ? (int64_t) sh_key[s] : (int64_t) (j0 + s);
-                const uint4 * vr4 = reinterpret_cast<const uint4 *>(kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, ki, 512u));
-                const uint4 vv = vr4[c];
+                const uint8_t * vr = kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, ki, KM == 1 ? 512u : 272u);
+                const uint4 vv = nc_kv256_load8<KM>(vr, c);
                 _Float16 vh[8];
                 __builtin_memcpy(vh, &vv, 16);
                 const int s_hi = s >> 4;
@@ -40472,14 +40491,25 @@ class cuda_backend final : public backend {
                 } else
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
                 static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
+                // MAYA_NC_HIP_WMMA_MQA_Q8=1: q8_0 KV (--kv q8, or --kv auto past its switch) on the same kernel,
+                // rows dequantized to f16 as they load (else the split-K kernel: about half the prompt speed)
+                static const bool wmma_mqa_q8 = (env_flag("MAYA_NC_HIP_WMMA_MQA_Q8") == 1);
                 if (!no_hip_wmma_mqa && w.has_wmma && !use_d_pos0 && T > kVerifyWindow &&
-                    mode == 1 && H_loc >= 1 && H_loc <= 16 && tb >= 4) {
+                    (mode == 1 || (mode == 2 && wmma_mqa_q8)) && H_loc >= 1 && H_loc <= 16 && tb >= 4) {
                     const int64_t ring_lo = kv_stream_on_ ? std::max<int64_t>(0, pos0 + (int64_t) T - kv_res) : 0;
-                    attn_mqa_256_wmma_f16_kernel<<<dim3(1u, (unsigned) tb, 1u), 128, 0, st>>>(
-                        w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
-                        w.attn_out + (size_t) t0 * (size_t) adim_loc,
-                        pos0 + (int64_t) t0, attn_scale_, sel_d, (int) topk_,
-                        k_ram, v_ram, kv_res, ring_lo, H_loc);
+                    if (mode == 1) {
+                        attn_mqa_256_wmma_f16_kernel<1><<<dim3(1u, (unsigned) tb, 1u), 128, 0, st>>>(
+                            w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
+                            w.attn_out + (size_t) t0 * (size_t) adim_loc,
+                            pos0 + (int64_t) t0, attn_scale_, sel_d, (int) topk_,
+                            k_ram, v_ram, kv_res, ring_lo, H_loc);
+                    } else {
+                        attn_mqa_256_wmma_f16_kernel<2><<<dim3(1u, (unsigned) tb, 1u), 128, 0, st>>>(
+                            w.qkv + (size_t) t0 * (size_t) qdim_loc, kv.k, kv.v,
+                            w.attn_out + (size_t) t0 * (size_t) adim_loc,
+                            pos0 + (int64_t) t0, attn_scale_, sel_d, (int) topk_,
+                            k_ram, v_ram, kv_res, ring_lo, H_loc);
+                    }
                     NCCK(cudaGetLastError());
                 } else
 #endif
@@ -40626,7 +40656,7 @@ class cuda_backend final : public backend {
                         q_ptr, kv.k, kv.v, o_ptr, p0_in, B_in, attn_scale_);
                     return;
                 }
-                attn_mqa_256_wmma_f16_kernel<<<dim3(1u, (unsigned) B_in, 1u), 128, 0, st>>>(
+                attn_mqa_256_wmma_f16_kernel<1><<<dim3(1u, (unsigned) B_in, 1u), 128, 0, st>>>(
                     q_ptr, kv.k, kv.v, o_ptr, p0_in, attn_scale_, sel_ptr, tk,
                     k_ram_w, v_ram_w, kv_res, ring_lo_batch);
                 return;
