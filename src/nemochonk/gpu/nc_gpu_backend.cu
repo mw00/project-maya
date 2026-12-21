@@ -33069,6 +33069,42 @@ class cuda_backend final : public backend {
             NCCK(cudaGetLastError());
             return;
         }
+        // Packed Q8_0 at 9 <= T <= 15: quantize all T rows ONCE (reusable across matrices with reuse_q=true)
+        // and run 8 + (T-8) dp4a passes without re-quantizing x twice per matrix.
+        if (w.type == T_Q8_0 && w.q8_q != nullptr && T > 8 && T < 16 && (n_in % 32) == 0) {
+            if (!reuse_q || ws.q8_x_src != x || ws.q8_x_T != T || ws.q8_x_nin != n_in) {
+                quant_x_q8_kernel<<<dim3((unsigned) (n_in >> 5), (unsigned) T, 1u), 32, 0, st>>>(
+                    x, x_stride, ws.xq, ws.xd, n_in);
+                ws.q8_x_src = x; ws.q8_x_T = T; ws.q8_x_nin = n_in;
+            }
+            const int4 * xq4 = reinterpret_cast<const int4 *>(ws.xq);
+            const int qblocks = grid_for(n_out, 8);
+            const int b2 = T - 8;
+            const int4 * xq4_2 = reinterpret_cast<const int4 *>(ws.xq + (size_t) 8 * (size_t) n_in);
+            const float * xd_2 = ws.xd + (size_t) 8 * (size_t) (n_in >> 5);
+            float * y2 = y + (size_t) 8 * (size_t) y_stride;
+            if (relu2) {
+                gemm_q8_0_packed_dp4a_kernel<8, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4, ws.xd, y, y_stride, n_out, n_in);
+                if (b2 == 1)      { gemm_q8_0_packed_dp4a_kernel<1, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 2) { gemm_q8_0_packed_dp4a_kernel<2, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 3) { gemm_q8_0_packed_dp4a_kernel<3, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 4) { gemm_q8_0_packed_dp4a_kernel<4, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 5) { gemm_q8_0_packed_dp4a_kernel<5, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 6) { gemm_q8_0_packed_dp4a_kernel<6, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else              { gemm_q8_0_packed_dp4a_kernel<7, true><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+            } else {
+                gemm_q8_0_packed_dp4a_kernel<8, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4, ws.xd, y, y_stride, n_out, n_in);
+                if (b2 == 1)      { gemm_q8_0_packed_dp4a_kernel<1, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 2) { gemm_q8_0_packed_dp4a_kernel<2, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 3) { gemm_q8_0_packed_dp4a_kernel<3, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 4) { gemm_q8_0_packed_dp4a_kernel<4, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 5) { gemm_q8_0_packed_dp4a_kernel<5, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else if (b2 == 6) { gemm_q8_0_packed_dp4a_kernel<6, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+                else              { gemm_q8_0_packed_dp4a_kernel<7, false><<<qblocks, 256, 0, st>>>(w.q8_q, w.q8_d, xq4_2, xd_2, y2, y_stride, n_out, n_in); }
+            }
+            NCCK(cudaGetLastError());
+            return;
+        }
 #endif
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int b = std::min(8, T - t0);
