@@ -25,7 +25,7 @@
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
 #include "ds4_embedding_f16.hpp"
-
+#include "ds4_fused_peer_post_policy.hpp"
 #include "ds4_gguf.cuh"
 #if defined(MAYA_USE_HIP)
 #include "ds4_iq.cuh"
@@ -35603,46 +35603,43 @@ struct Model::Impl {
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
-            bool fp = false;   // (DS4_AR_POST: MoE hc_post done in the all-reduce)
+            // A read-ahead wait must keep its own launch (DS4_ATTN_PF).
+            const PfSet* ps = late && attn_pf != 0 && T >= 2 && T <= kWin && (size_t) L0.il < pf_sets.size() &&
+                                      (size_t) mi < pf_sets[(size_t) L0.il].size() &&
+                                      pf_sets[(size_t) L0.il][(size_t) mi].nr > 0
+                                  ? &pf_sets[(size_t) L0.il][(size_t) mi]
+                                  : nullptr;
+            const HcPost hp{d.h, d.f_post, d.f_comb, D, H, d.h2};
+            bool post_done = false;
             if (nm > 1) {
-                if (ar_post && !late && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D)) {
-                    HcPost hp;
-                    hp.res = d.h;
-                    hp.post = d.f_post;
-                    hp.comb = d.f_comb;
-                    hp.dim = D;
-                    hp.hc = H;
-                    hp.out = d.h2;
-                    fp = allreduce_post(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, hp);
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+                static const bool opt_in = fused_peer_post::enabled(std::getenv);
+                const Resp* answer = opt_in && late && resps ? resps + slot : nullptr;
+                if (answer && fused_peer_post::eligible<decltype(PeerAr::recv)>(
+                        {opt_in, window_peer(d, T * D), nm, T, D, H, late, ar_post, late_post_on, hs,
+                         abl_active(d, T, wp), ps != nullptr, answer->part[0], answer->cpu}, kWin, kMaxDim)) {
+                    const PeerAr& peer = groups[(size_t) d.grp].peer_ar[(size_t) mi];
+                    post_done = allreduce_peer_late_post(d.moe_out, T, D, peer, mi, ++d.ar_seq, &answer->seq, sq,
+                                                         answer->part[0], kMaxDim, answer->cpu, s, hp);
+                    // Like window_allreduce, never retry a failed peer launch on just one rank.
+                    if (!post_done) peer_ar_failed.store(true, std::memory_order_relaxed);
                 } else
+#endif
+                if (ar_post && !late && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D))
+                    post_done = allreduce_post(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, hp);
+                else
                     window_allreduce(d, d.moe_out, T * D, mi, ag, s);
             }
-            if (late) {   // (DS4_MOE_LATE_PART: every member, the answer's rows onto the group's sums)
-                // (DS4_ATTN_PF: the wait reads the next layer's weights ahead beside it - the same results)
-                const PfSet* ps = attn_pf != 0 && T >= 2 && T <= kWin && (size_t) L0.il < pf_sets.size() &&
-                                          (size_t) mi < pf_sets[(size_t) L0.il].size() &&
-                                          pf_sets[(size_t) L0.il][(size_t) mi].nr > 0
-                                      ? &pf_sets[(size_t) L0.il][(size_t) mi]
-                                      : nullptr;
+            if (late && !post_done) {   // (DS4_MOE_LATE_PART: every member adds the answer to the group's sums)
                 if (ps != nullptr) wait_seq_pf(&resps[slot].seq, sq, *ps, d.pf_stop, ++d.pf_tok, d.pf_blocks, s);
                 else wait_seq(&resps[slot].seq, sq, s);
+                if (late_post_on && !hs && !abl_active(d, T, wp))
+                    post_done = late_post(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, hp, s);
+                if (!post_done) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             }
-            // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
-            bool lp = fp;
-            if (late && late_post_on && !hs && !abl_active(d, T, wp)) {
-                HcPost hp;
-                hp.res = d.h;
-                hp.post = d.f_post;
-                hp.comb = d.f_comb;
-                hp.dim = D;
-                hp.hc = H;
-                hp.out = d.h2;
-                lp = late_post(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, hp, s);
-            }
-            if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, d.moe_out, T, wp, s, mi);
-            if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (!post_done) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);

@@ -743,6 +743,10 @@ struct PeerAr {
     uint64_t timeout_ticks = 0; // HIP wall_clock64 ticks, calibrated with hipDeviceAttributeWallClockRate.
 };
 bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s);
+/// The same peer sum, then wait_seq and late_post in the same launch. The mailbox is host-mapped.
+bool allreduce_peer_late_post(float* x, int T, int dim, const PeerAr& a, int mi, unsigned seq,
+                              const unsigned* resp_seq, unsigned sq, const float* part, size_t part_stride,
+                              const int* cpu_flag, cudaStream_t s, const HcPost& hp);
 /// load the transports' kernels on the current device before any of them spins (CUDA lazy loading; HIP: no-op)
 void peer_ar_preload();
 enum class PeerTransport { host, ar2, peer };
