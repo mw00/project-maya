@@ -1436,6 +1436,72 @@ struct serve_session::impl {
                 ++nc_n;
             }
         }
+
+        // Called once per committed output, including forced tokens. Draft candidates
+        // never reach the starts filter or the native reasoning counter.
+        void record_output(int32_t token) {
+            if (st_on) {
+                st_written.push_back(token);
+            }
+            ++n_gen;
+            nc_emitted(token);
+            const bool ends_thinking = token == r.think_end || (r.think_also >= 0 && token == r.think_also);
+            if (ends_thinking) {
+                think_open = false;
+                soft_close = false;
+            }
+            if (!dec) {
+                return;
+            }
+            if (think_open && r.think_soft >= 0 && n_gen >= r.think_soft) {
+                // A weak boundary following a digit can still be part of a number.
+                const bool boundary = in_table(r.think_stop, token) ||
+                    (in_table(r.think_weak, token) && !in_table(r.think_dig, prev));
+                soft_close = soft_close || boundary;
+            }
+            prev = token;
+        }
+
+        // Bind the request-owned data here. The session supplies the backend,
+        // progress reporting and cancellation when it starts the decoder.
+        decode_setup decoder_options() {
+            decode_setup cfg;
+            cfg.prompt = r.ids.data();
+            cfg.n_prompt = r.ids.size();
+            cfg.first_pos = plan.next_pos;
+            cfg.max_new = r.max_new;
+            cfg.end_mask = end_mask.data();
+            cfg.think_end = nc_native ? r.nc_end : r.think_end;
+            cfg.think_also = r.think_also;
+            cfg.think_budget = r.think_budget;
+
+            cfg.live = &live;
+            cfg.seq = cv->seq();
+            cfg.cvec = cvec_on;
+            cfg.ablate = ablate_on;
+            cfg.policy = &policy;
+            cfg.draft = r.draft;
+            cfg.want_lp = want_lp;
+            cfg.smp = smp.get();
+            cfg.wrote = [this](int32_t token) { record_output(token); };
+            return cfg;
+        }
+
+        step_input pending_step(bool fast_argmax) {
+            step_input step;
+            step.seq = cv->seq();
+            step.token = pending;
+            step.cvec = cvec_on;
+            step.ablate = ablate_on;
+            step.logits_out = &logits;
+            batch_greedy.clear();
+            const bool compact = dec ? dec->can_batch_greedy()
+                                     : fast_argmax && smp->plain_greedy() && !want_lp && !st_on;
+            if (compact) {
+                step.greedy_out = &batch_greedy;
+            }
+            return step;
+        }
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
     std::vector<std::unique_ptr<mslot>> slots;
@@ -2318,7 +2384,11 @@ struct serve_session::impl {
     }
 
     // starts= (3.2), one conversation's: while the answer may still open with one of them, only their next tokens
-    void starts_mask(mslot & s) {
+    // Verification can supply a borrowed row. Only the slot's own storage is writable.
+    const float * starts_mask(mslot & s, const float * row) {
+        if (!s.st_on) {
+            return row;
+        }
         const size_t n = s.st_written.size();
         s.st_keep.clear();
         for (const std::vector<int32_t> & q : s.r.starts) {
@@ -2327,18 +2397,19 @@ struct serve_session::impl {
             }
             if (q.size() == n) {
                 s.st_on = false;
-                return;
+                return row;
             }
-            s.st_keep.emplace_back(q[n], s.logits[(size_t) q[n]]);
+            s.st_keep.emplace_back(q[n], row[(size_t) q[n]]);
         }
         if (s.st_keep.empty()) {
             s.st_on = false;
-            return;
+            return row;
         }
-        std::fill(s.logits.begin(), s.logits.end(), -std::numeric_limits<float>::infinity());
+        s.logits.assign(n_vocab, -std::numeric_limits<float>::infinity());
         for (const auto & k : s.st_keep) {
             s.logits[(size_t) k.first] = k.second;
         }
+        return s.logits.data();
     }
 
     void refuse_rid(int64_t rid, const std::string & why, int64_t n_ids) {
@@ -2565,7 +2636,7 @@ struct serve_session::impl {
             forced = true;
         } else {
             if (s.st_on) {
-                starts_mask(s);
+                starts_mask(s, s.logits.data());
             }
             tok = compact ? s.batch_greedy.front() : s.smp->sample(s.logits.data(), s.want_lp ? &s.lp : nullptr);
             if (tok < 0) {
@@ -2576,14 +2647,7 @@ struct serve_session::impl {
             s.smp->logprobs(s.logits.data(), tok, s.lp);
         }
         s.smp->accept(tok);
-        if (s.st_on) {
-            s.st_written.push_back(tok);
-        }
-        ++s.n_gen;
-        s.nc_emitted(tok);
-        if (tok == s.r.think_end || (s.r.think_also >= 0 && tok == s.r.think_also)) {
-            s.think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
-        }
+        s.record_output(tok);
         std::string b = strf("T %lld %d\n", (long long) s.rid, tok);
         if (s.want_lp) {
             b += lp_text(s, tok);
@@ -2635,25 +2699,9 @@ struct serve_session::impl {
         s.soft_close = false;
         s.batch_rows = s.verify_rows = s.shared_rounds = 0;
         s.enabled_rounds = s.plain_rounds = 0;
-        decode_setup ds;
-        ds.be           = &be;
-        ds.seq          = s.cv->seq();
-        ds.live         = &s.live;
-        ds.smp          = s.smp.get();
-        ds.end_mask     = s.end_mask.data();
-        ds.prompt       = s.r.ids.data();
-        ds.n_prompt     = s.r.ids.size();
-        ds.max_new      = s.r.max_new;
-        ds.think_budget = s.r.think_budget;
-        ds.think_end    = s.nc_native ? s.r.nc_end : s.r.think_end;
-        ds.think_also   = s.r.think_also;
-        ds.want_lp      = s.want_lp;
-        ds.cvec         = s.cvec_on;
-        ds.ablate       = s.ablate_on;
-        ds.draft        = s.r.draft;
-        ds.policy       = &s.policy;
+        decode_setup ds = s.decoder_options();
+        ds.be = &be;
         ds.tag          = std::to_string(s.rid) + " ";
-        ds.first_pos    = s.plan.next_pos;
         ds.stat_every   = opt.stat_every;
         ds.emit         = [this](const std::string & line) { emit(line); };
         ds.halted       = [this, &s]() {
@@ -2662,34 +2710,8 @@ struct serve_session::impl {
         };
         ds.wrap = [this, &s]() { return s.nc_native ? s.nc_due() : (s.soft_close || ch->wrap_of(s.rid)); };
         if (s.st_on) {
-            ds.shape = [this, &s](const float * row) -> const float * {
-                if (!s.st_on) {
-                    return row;
-                }
-                // Never modify verification rows belonging to the decoder.
-                if (row != s.logits.data()) {
-                    s.logits.assign(row, row + n_vocab);
-                }
-                starts_mask(s);
-                return s.logits.data();
-            };
+            ds.shape = [this, &s](const float * row) { return starts_mask(s, row); };
         }
-        ds.wrote = [&s](int32_t tok) {
-            ++s.n_gen;
-            s.nc_emitted(tok);
-            const auto & r = s.r;
-            if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
-                s.think_open = s.soft_close = false;
-            } else if (s.think_open && r.think_soft >= 0 && s.n_gen >= r.think_soft &&
-                       (in_table(r.think_stop, tok) ||
-                        (in_table(r.think_weak, tok) && !in_table(r.think_dig, s.prev)))) {
-                s.soft_close = true;
-            }
-            s.prev = tok;
-            if (s.st_on) {
-                s.st_written.push_back(tok);
-            }
-        };
         ds.stat_extra = [this, &s]() {
             backend_counters pc = s.c0;
             int64_t pg = 0;
@@ -2854,28 +2876,15 @@ struct serve_session::impl {
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::decode && s.pending >= 0) {
-                int32_t seq_id = -1;
                 try {
-                    seq_id = s.cv->seq();
+                    items.push_back(s.pending_step(be.info().fast_greedy_argmax));
                 } catch (const std::exception & e) {
                     slot_error(s, e.what());
                     continue;
                 } catch (...) {
-                    slot_error(s, "could not acquire conversation sequence");
+                    slot_error(s, "could not prepare a pending decode step");
                     continue;
                 }
-                step_input si;
-                si.seq        = seq_id;
-                si.token      = s.pending;
-                si.logits_out = &s.logits;
-                s.batch_greedy.clear();
-                if (s.dec ? s.dec->can_batch_greedy() :
-                    (be.info().fast_greedy_argmax && s.smp->plain_greedy() && !s.want_lp && !s.st_on)) {
-                    si.greedy_out = &s.batch_greedy;
-                }
-                si.cvec       = s.cvec_on;  // each conversation with its own setting (a batch may mix them)
-                si.ablate     = s.ablate_on;
-                items.push_back(si);
                 owners.push_back(&s);
             }
         }
