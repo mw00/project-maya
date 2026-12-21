@@ -3970,6 +3970,67 @@ __global__ void gemm_iq_dp4a_tile_kernel(const uint8_t * __restrict__ W,
     }
 }
 
+// Split-K variant of gemm_iq_dp4a_tile_kernel for tiny-n_out matrices (e.g. ssm_alpha/beta
+// n_out=8..24, idx_k n_out=128) where gridX=1..16 otherwise leaves 80-98% of V100 SMs idle.
+// Writes deterministic FP32 partials reduced by dense_iq_marlin_reduce_kernel<false>.
+template <uint32_t TYPE, int NT, bool Vec = false>
+__global__ void gemm_iq_dp4a_tile_splitk_kernel(const uint8_t * __restrict__ W,
+                                                const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                                float * __restrict__ partials, int n_out, int n_in, int T) {
+    const int warp    = (int) threadIdx.x >> 5;
+    const int lane    = (int) threadIdx.x & 31;
+    const int row     = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
+    if (row >= n_out) { return; }
+
+    const int       nb      = n_in >> 8;
+    const int       kc      = (int) blockIdx.y;
+    const int       kchunks = (int) gridDim.y;
+    const int       sbs     = (nb + kchunks - 1) / kchunks;
+    const int       b0      = kc * sbs;
+    const int       b1      = (b0 + sbs < nb) ? (b0 + sbs) : nb;
+    const int       ib      = lane >> 2;
+    const int       l       = lane & 3;
+    const uint8_t * r       = W + (size_t) row * (size_t) nb * (size_t) IqTraits<TYPE>::B;
+    const int32_t * xq_i32  = reinterpret_cast<const int32_t *>(xq);
+    const size_t    xq_st   = (size_t) (n_in >> 2);
+    const size_t    xd_st   = (size_t) (n_in >> 5);
+
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { acc[t] = 0.0f; }
+
+    for (int b = b0; b < b1; ++b) {
+        const uint8_t * blk = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
+        const float     d0  = iq_warp_load_d<TYPE>(blk, lane);
+        const float     dm0 = iq_warp_load_dmin<TYPE>(blk, lane);
+        int32_t wlo = 0, whi = 0;
+        float   db = 0.0f, min_v = 0.0f;
+        iq_decode8_warp_d<TYPE, false, Vec>(blk, nullptr, d0, dm0, ib, l, wlo, whi, db, min_v);
+        const int    bi    = b * 8 + ib;
+        const size_t q_off = (size_t) bi * 8u + (size_t) (2 * l);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < T) {
+                const int32_t * xqt = xq_i32 + (size_t) t * xq_st;
+                const float *   xdt = xd + (size_t) t * xd_st;
+                const int32_t   xlo = __ldg(&xqt[q_off]);
+                const int32_t   xhi = __ldg(&xqt[q_off + 1u]);
+                const float     xsc = __ldg(&xdt[bi]);
+                acc[t] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v, xlo, xhi, xsc);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (t < T) {
+            const float v = iq_warp_sum(acc[t]);
+            if (lane == 0) {
+                partials[((size_t) kc * (size_t) T + (size_t) t) * (size_t) n_out + (size_t) row] = v;
+            }
+        }
+    }
+}
+
 __global__ void embed_q6_k_kernel(const uint8_t * __restrict__ row, float * __restrict__ dst, int E, int S) {
     const int nb256 = E >> 8;
     const int tid   = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
@@ -4571,6 +4632,35 @@ void launch_dense_dp4a_impl(const uint8_t * W, const int8_t * xq, const float * 
         return;
     }
     const int blocks = iq_grid_for(n_out, 8);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    const int nb = n_in >> 8;
+    if (!relu2 && blocks <= 16 && nb >= 4) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            const int kchunks = dense_marlin_eff_kchunks(nb, (160 + blocks - 1) / blocks);
+            if (kchunks > 1) {
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                const bool capturing = cudaStreamIsCapturing(st, &cap_status) == cudaSuccess &&
+                                       cap_status != cudaStreamCaptureStatusNone;
+                float * partials = dense_marlin_partials_ensure(dev, (size_t) kchunks * (size_t) T * (size_t) n_out, !capturing);
+                if (partials) {
+                    const dim3 grid((unsigned) blocks, (unsigned) kchunks, 1u);
+                    if (T == 1)      { gemm_iq_dp4a_tile_splitk_kernel<TYPE, 1, Vec><<<grid, 256, 0, st>>>(W, xq, xd, partials, n_out, n_in, 1); }
+                    else if (T == 2) { gemm_iq_dp4a_tile_splitk_kernel<TYPE, 2, Vec><<<grid, 256, 0, st>>>(W, xq, xd, partials, n_out, n_in, 2); }
+                    else if (T == 3) { gemm_iq_dp4a_tile_splitk_kernel<TYPE, 3, Vec><<<grid, 256, 0, st>>>(W, xq, xd, partials, n_out, n_in, 3); }
+                    else if (T == 4) { gemm_iq_dp4a_tile_splitk_kernel<TYPE, 4, Vec><<<grid, 256, 0, st>>>(W, xq, xd, partials, n_out, n_in, 4); }
+                    else if (T <= 8)  { gemm_iq_dp4a_tile_splitk_kernel<TYPE, 8, Vec><<<grid, 256, 0, st>>>(W, xq, xd, partials, n_out, n_in, T); }
+                    else if (T <= 16) { gemm_iq_dp4a_tile_splitk_kernel<TYPE, 16, Vec><<<grid, 256, 0, st>>>(W, xq, xd, partials, n_out, n_in, T); }
+                    else              { gemm_iq_dp4a_tile_splitk_kernel<TYPE, 8, Vec><<<grid, 256, 0, st>>>(W, xq, xd, partials, n_out, n_in, T); }
+                    const unsigned rblocks = (unsigned) iq_grid_for(T * n_out, 256);
+                    dense_iq_marlin_reduce_kernel<false><<<rblocks, 256, 0, st>>>(partials, y, y_stride, n_out, T, kchunks);
+                    NC_IQ_CK(cudaGetLastError());
+                    return;
+                }
+            }
+        }
+    }
+#endif
     // NT is accumulator capacity (kernel guards t < T): 9..16 take NT=16 so a T=16 call reads each
     // weight block ONCE for all 16 tokens instead of two NT=8 passes re-reading the matrix.
     if (relu2) {
