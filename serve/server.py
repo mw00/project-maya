@@ -5699,6 +5699,7 @@ class Service:
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
+            closing = False
             act, got, closed, closed_soft = None, 0, False, True   # loop guard; call tokens; budget close; soft vs hard
             try:
                 for t in gen:
@@ -5760,6 +5761,9 @@ class Service:
                 if pausing:
                     done = getattr(self.engine, "last", None)
                     cut = len(produced) < max_new and (done is last0 or (done or {}).get("finish") == "cancel")
+            except GeneratorExit:
+                closing = True
+                raise
             finally:
                 gen.close()                             # STOP + drain to this slice's DONE, still holding the FIFO
                 if claimed and not (cut and not closed and act is None):
@@ -5767,6 +5771,10 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
+                    # After Nano's thinking budget, run() may close us at EOS in the continuation.
+                    # This skips the merge below. Only after gen.close() do we have its final DONE.
+                    if closing and len(segments) > 1 and (sampling or {}).get("_think_nc"):
+                        self.engine.last = merge_calls(segments)
             if closed:                                  # the budget, at a sentence's or line's end (or hard limit)
                 if nc_cfg is not None:
                     close_id = nc_cfg["end"]

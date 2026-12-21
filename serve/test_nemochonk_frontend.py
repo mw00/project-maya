@@ -73,6 +73,23 @@ class BudgetMockEng:
             yield x
 
 
+class TimedBudgetMockEng(BudgetMockEng):
+    """As in StrataEngine, closing the generator drains the current call's DONE."""
+
+    def generate(self, ids, max_new, sampling, cancel):
+        resumed = ids[-1] == self.think_end_id
+        count = 0
+        try:
+            for token in super().generate(ids, max_new, sampling, cancel):
+                count += 1
+                yield token
+        finally:
+            self.last = dict(prompt_tokens=len(ids), generated=count,
+                             reused=len(ids) - 1 if resumed else 13,
+                             prompt_ms=254.8 if resumed else 127474.8,
+                             decode_ms=81.0 if resumed else 1290.6)
+
+
 class TestNemoChonkFrontend(unittest.TestCase):
     def setUp(self):
         self.tpl = ChatTemplate(TPL_PATH)
@@ -298,6 +315,57 @@ class TestNemoChonkFrontend(unittest.TestCase):
                     self.assertEqual(eng.calls[1][0][-1], sp["[/THINK]"])
                     self.assertLessEqual(done["completion_tokens"], cap)
                     self.assertEqual(done["finish"], "stop")
+
+    def test_think_budget_usage_at_eos(self):
+        # With no loop guard, run() closes _sliced right at EOS. The continuation's
+        # cache includes the reasoning and cannot describe the original prompt.
+        sp = self.tok.special_tokens
+        eng = TimedBudgetMockEng([sp["[THINK]"]] + self.tok.encode("x" * 256), self.tok.encode("answer"),
+                                 think_end_id=sp["[/THINK]"], eos_id=sp["</s>"], max_context=262144)
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc.think_budget = 32768
+
+        def run(size):
+            items = list(svc.run([1] * size, True, [], 256, {"max_tokens": 256, "loop_guard": False},
+                                 cancel=threading.Event()))
+            self.assertEqual("".join(v.text for k, v in items if k == "event" and v.kind == "content"), "answer")
+            return next(v for k, v in items if k == "done")
+
+        done = run(261119)
+        self.assertEqual(len(eng.calls), 2)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(done["reused"], 13)
+        self.assertEqual(done["timings"]["prompt_n"], 261106)
+        self.assertEqual(done["timings"]["prompt_ms"], 127474.8)
+        self.assertEqual(done["timings"]["predicted_ms"], 1371.6)
+
+        # A direct answer on the same engine must count only its own DONE.
+        eng.think_ids = eng.answer_ids
+        direct = run(32)
+        self.assertEqual(len(eng.calls), 3)
+        self.assertEqual(direct["timings"]["prompt_n"], 19)
+        self.assertEqual(direct["timings"]["predicted_ms"], 1290.6)
+
+    def test_think_budget_usage_on_disconnect_and_exhaustion(self):
+        sp = self.tok.special_tokens
+        op, end, eos = sp["[THINK]"], sp["[/THINK]"], sp["</s>"]
+        sampling = {"_think_nc": {"open": op, "end": end, "soft": None, "hard": 2}}
+        for disconnect in (True, False):
+            with self.subTest(disconnect=disconnect):
+                eng = TimedBudgetMockEng([op, 1, 2, 3], [4, 5], think_end_id=end, eos_id=eos)
+                svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+                stream = svc._sliced([1] * 32, 16, sampling, threading.Event(), None, [True, True], {})
+                tokens = []
+                for token in stream:
+                    tokens.append(token)
+                    if disconnect and token == 4:
+                        break
+                stream.close()
+                self.assertEqual(tokens, [op, 1, 2, end, 4] + ([] if disconnect else [5, eos]))
+                self.assertEqual(eng.last["prompt_tokens"], 32)
+                self.assertEqual(eng.last["reused"], 13)
+                self.assertEqual(eng.last["generated"], 4 if disconnect else 6)
+                self.assertAlmostEqual(eng.last["decode_ms"], 1371.6)
 
     def test_think_budget_tiny_and_hard_close_no_boundary(self):
         sp = self.tok.special_tokens
