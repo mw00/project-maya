@@ -28395,6 +28395,590 @@ class cuda_backend final : public backend {
         }
     }
 
+  private:
+    struct PackedSpan;  // defined with BatchSlot below (same access); member bodies see the complete type
+  public:
+
+    // Packed cross-slot prefill (backend::step_prefill_batch; MAYA_NC_BATCH_PREFILL, default on): the pending
+    // prompt spans of several sequences in ONE forward pass over their concatenated rows (T = total tokens,
+    // capped at batch_max_), so every weight (projections, experts, LM head) is read once per layer for the
+    // whole batch instead of once per sequence. Row-independent work (embedding, all projections, dense/MoE
+    // FFN, wide reads/writes) runs at T exactly as a serial prefill chunk would; only the stateful mixers run
+    // per span, each on its own sequence's state through the same kernels a serial append uses:
+    //   GDP (32 layers): causal conv + recurrent scan over the span's contiguous rows, seeded by and updating
+    //     only that sequence's conv_hist/s (gdp_conv_batch_kernel + gdp_step_reg_batch_kernel, or the per-token
+    //     conv/step kernels for shapes those do not cover; the chunk-parallel WY recurrence is not used here).
+    //   Sparse-MQA (8 layers): KV/indexer store at the span's own positions, then the shared attention core
+    //     over an offset workspace, attending only that sequence's KV entries.
+    // The LM head runs once over just the rows that asked for logits (the finishing spans' last rows, gathered
+    // to the front of the hidden buffer), never over all T rows. !tp_ (PP / single-GPU) only, mirroring the
+    // run_step_batch_pp_impl guards; anything it cannot reproduce exactly falls back to the serial default,
+    // which preserves append() semantics span by span.
+    int64_t prefill_batch_rows() const override {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        return 0;
+#else
+        if (env_flag("MAYA_NC_BATCH_PREFILL") == 0 || tp_ || mtp_ || mixed_helper_ || rhelper_lead_) {
+            return 0;
+        }
+        if (layers_.empty() || layers_[0].di != 0 || batch_max_ < 2) {
+            return 0;
+        }
+        return batch_max_;
+#endif
+    }
+
+    void step_prefill_batch(const std::vector<prefill_span_input> & in) override {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        backend::step_prefill_batch(in);
+        return;
+#else
+        if (prefill_batch_rows() <= 0) {
+            backend::step_prefill_batch(in);
+            return;
+        }
+        // Validate every span up front; any problem (unknown seq, bad token, full context, duplicate seq,
+        // explicit positions, an active verify window, non-uniform steering) falls back to the serial loop,
+        // which throws exactly as append() would.
+        std::vector<PackedSpan> spans;
+        spans.reserve(in.size());
+        bool    first = true, uniform = true, cvec0 = false, ablate0 = false;
+        int64_t total_rows = 0;
+        int     n_finish   = 0;
+        for (const prefill_span_input & s : in) {
+            if (s.seq < 0 || s.tokens == nullptr || s.n <= 0) {
+                continue;
+            }
+            if (s.pos != nullptr) {
+                backend::step_prefill_batch(in);
+                return;
+            }
+            if (first) {
+                cvec0 = s.cvec;
+                ablate0 = s.ablate;
+                first = false;
+            } else if (s.cvec != cvec0 || s.ablate != ablate0) {
+                uniform = false;
+            }
+            try {
+                need(s.seq);
+            } catch (...) {
+                backend::step_prefill_batch(in);
+                return;
+            }
+            SeqGpu & st = *seqs_[(size_t) s.seq];
+            if (st.vw_active || st.len + s.n > n_ctx_) {
+                backend::step_prefill_batch(in);
+                return;
+            }
+            for (int64_t i = 0; i < s.n; ++i) {
+                if (s.tokens[i] < 0 || (uint32_t) s.tokens[i] >= info_.n_vocab) {
+                    backend::step_prefill_batch(in);
+                    return;
+                }
+            }
+            for (const PackedSpan & sp : spans) {
+                if (sp.st == &st) {
+                    backend::step_prefill_batch(in);
+                    return;
+                }
+            }
+            PackedSpan sp;
+            sp.st           = &st;
+            sp.tokens       = s.tokens;
+            sp.n            = (int) s.n;
+            sp.row0         = (int) total_rows;
+            sp.pos0         = st.len;
+            sp.want_logits  = s.want_logits && s.logits_out != nullptr;
+            sp.logits_out   = sp.want_logits ? s.logits_out : nullptr;
+            if (sp.want_logits) {
+                ++n_finish;
+            }
+            total_rows += s.n;
+            spans.push_back(sp);
+        }
+        if (!uniform || spans.size() < 2 || total_rows > prefill_batch_rows()) {
+            backend::step_prefill_batch(in);
+            return;
+        }
+        if ((ablate0 && ablate_set_) || (ablate0 && ablate_capture_on())) {
+            backend::step_prefill_batch(in);
+            return;
+        }
+        // The PP head writes finishing rows into dev0's w.logits, allocated for this many rows (see step_batch).
+        if (n_finish > std::max<int>(kVerifyWindow, kStepBatchLogitRows)) {
+            backend::step_prefill_batch(in);
+            return;
+        }
+        if (!token_embd_on_host_ && token_embd_.type != T_Q8_0 && token_embd_.type != T_Q6_K &&
+            token_embd_.type != T_BF16 && token_embd_.type != T_F32) {
+            backend::step_prefill_batch(in);
+            return;
+        }
+        if (!token_embd_on_host_ && devs_[0].ws.d_tokens == nullptr) {
+            backend::step_prefill_batch(in);
+            return;
+        }
+        if (token_embd_on_host_) {
+            DevCtx & d0 = devs_[0];
+            if (d0.ws.embd_row_h == nullptr || d0.ws.d_iota == nullptr ||
+                (size_t) total_rows * (size_t) token_embd_.rb > d0.ws.embd_row_cap) {
+                backend::step_prefill_batch(in);
+                return;
+            }
+        }
+        // KV-mode switch first (idempotent, and the serial path would do it anyway), then require one uniform
+        // mode across the batch, with seal4 pointers present where mode 3 needs them.
+        for (const PackedSpan & sp : spans) {
+            maybe_switch_kv_auto(*sp.st, sp.n);
+        }
+        {
+            int kv_mode0 = -1;
+            for (const PackedSpan & sp : spans) {
+                if (kv_mode0 < 0) {
+                    kv_mode0 = sp.st->kv_mode;
+                } else if (sp.st->kv_mode != kv_mode0) {
+                    backend::step_prefill_batch(in);
+                    return;
+                }
+                if (sp.st->kv_mode == 3) {
+                    if (D_ != 256 || Vd_ != 256) {
+                        backend::step_prefill_batch(in);
+                        return;
+                    }
+                    for (const auto & kv : sp.st->kv) {
+                        if (kv.seal4_aux == nullptr || kv.seal4.sealed_until == nullptr) {
+                            backend::step_prefill_batch(in);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        run_prefill_batch_pp_impl(spans.data(), (int) spans.size(), (int) total_rows);
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaStreamSynchronize(0));
+        }
+        cudaSetDevice(devs_[0].runtime);
+        const int nv = (int) m_.hp.n_vocab;
+        int       fi = 0;
+        for (const PackedSpan & sp : spans) {
+            SeqGpu & st = *sp.st;
+            for (auto & kv : st.kv) {
+                kv.n = sp.pos0 + sp.n;
+            }
+            st.len = sp.pos0 + sp.n;
+            if (sp.want_logits) {
+                sp.logits_out->resize((size_t) nv);
+                NCCK(cudaMemcpy(sp.logits_out->data(), devs_[0].ws.logits + (size_t) fi * (size_t) nv,
+                                (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost));
+                ++fi;
+            }
+        }
+        counters_.inputs += (uint64_t) total_rows;
+#endif
+    }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // GDP mixer for a packed prefill: projections + gated norm + wo run over all T rows (weights read once);
+    // the causal conv and recurrent scan run per span over its contiguous rows on its own conv_hist/s.
+    void run_gdp_pp_spans_dev(LayerGpu & l, const PackedSpan * spans, int nspan, int T, Workspace & w, cudaStream_t st) {
+        const int ch = (int) m_.hp.gdp_channels();
+        bool fused_gdp = false;
+        if (T <= 16 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+            l.wgate.type == T_BF16 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 6;
+            const DevMat * ms[6] = {&l.wq, &l.wk, &l.wv, &l.wgate, &l.ssm_alpha, &l.ssm_beta};
+            float *        ys[6] = {w.qkv, w.qkv + GdpD_, w.qkv + GdpD_ + R_ * GdpD_, w.gate, w.decay, w.beta};
+            int            st6[6] = {ch, ch, ch, (int) GdpV_, (int) G_, (int) (G_ * R_)};
+            p.cum_out[0] = 0;
+            for (int i = 0; i < 6; ++i) {
+                p.W[i]        = reinterpret_cast<const uint16_t *>(ms[i]->d);
+                p.y[i]        = ys[i];
+                p.n_out[i]    = (int) ms[i]->n_out;
+                p.y_stride[i] = st6[i];
+                p.cum_out[i + 1] = p.cum_out[i] + p.n_out[i];
+            }
+            fused_gdp = try_launch_bf16_fused(w, p, w.x, (int) E_, (int) E_, T, st);
+        }
+        if (!fused_gdp) {
+            const DevMat * gmats[6] = {&l.wq, &l.wk, &l.wv, &l.wgate, &l.ssm_alpha, &l.ssm_beta};
+            float *        gys[6]   = {w.qkv, w.qkv + GdpD_, w.qkv + GdpD_ + R_ * GdpD_, w.gate, w.decay, w.beta};
+            const int      glds[6]  = {ch, ch, ch, (int) GdpV_, (int) G_, (int) (G_ * R_)};
+            if (!launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, gmats, gys, glds, 6, st)) {
+                if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, gmats, gys, glds, 4, st)) {
+                    bool tail_ok = false;
+                    if (T <= 16 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
+                        Bf16Proj6 pt{};
+                        pt.n_mats = 2;
+                        pt.W[0] = reinterpret_cast<const uint16_t *>(l.ssm_alpha.d);
+                        pt.W[1] = reinterpret_cast<const uint16_t *>(l.ssm_beta.d);
+                        pt.y[0] = w.decay; pt.y[1] = w.beta;
+                        pt.n_out[0] = (int) l.ssm_alpha.n_out; pt.n_out[1] = (int) l.ssm_beta.n_out;
+                        pt.y_stride[0] = (int) G_; pt.y_stride[1] = (int) (G_ * R_);
+                        pt.cum_out[0] = 0; pt.cum_out[1] = pt.n_out[0]; pt.cum_out[2] = pt.n_out[0] + pt.n_out[1];
+                        tail_ok = try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, T, st);
+                    }
+                    if (!tail_ok) {
+                        launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, false, st);
+                        launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, false, st);
+                    }
+                } else {
+                    launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch, T, false, st);
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + GdpD_, ch, T, false, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + GdpD_ + R_ * GdpD_, ch, T, false, st);
+                    launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, T, false, st);
+                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, false, st);
+                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, false, st);
+                }
+            }
+        }
+        if (K_ == 128 && Vh_ <= 64) {
+            for (int j = 0; j < nspan; ++j) {
+                const PackedSpan & sp = spans[j];
+                auto & gs = sp.st->gdp[(size_t) l.gdp_index];
+                float * qkv_s  = w.qkv + (size_t) sp.row0 * (size_t) ch;
+                float * conv_s = w.conv + (size_t) sp.row0 * (size_t) ch;
+                gdp_conv_batch_kernel<<<grid_for(ch, 256), 256, 0, st>>>(
+                    qkv_s, l.ssm_conv_w, gs.conv_hist, conv_s, ch, sp.n, nullptr);
+                NCCK(cudaGetLastError());
+                int pre_norm = 0;
+                if (Vh_ == 64) {
+                    gdp_norm_qk_128_kernel<<<dim3((unsigned) G_, (unsigned) sp.n, 1u), 128, 0, st>>>(
+                        conv_s, (int) G_, ch);
+                    NCCK(cudaGetLastError());
+                    pre_norm = 1;
+                }
+                const unsigned gy = (Vh_ == 64) ? (sp.n >= 32 ? 8u : 4u) : 1u;
+                gdp_step_reg_batch_kernel<<<dim3((unsigned) G_, gy, 1u), 256, 0, st>>>(
+                    conv_s, w.decay + (size_t) sp.row0 * (size_t) G_,
+                    w.beta + (size_t) sp.row0 * (size_t) (G_ * R_), l.ssm_a, l.ssm_dt, gs.s,
+                    w.o_all + (size_t) sp.row0 * (size_t) GdpV_, (int) G_, (int) Vh_, sp.n, nullptr, pre_norm);
+                NCCK(cudaGetLastError());
+            }
+        } else {
+            const size_t smem = (size_t) (Vh_ * K_ + K_ + K_ + 32) * sizeof(float);
+            for (int j = 0; j < nspan; ++j) {
+                const PackedSpan & sp = spans[j];
+                auto & gs = sp.st->gdp[(size_t) l.gdp_index];
+                for (int t = 0; t < sp.n; ++t) {
+                    const int   row = sp.row0 + t;
+                    float *     conv_s = w.conv + (size_t) row * (size_t) ch;
+                    gdp_conv_kernel<<<grid_for(ch, 256), 256, 0, st>>>(
+                        w.qkv + (size_t) row * (size_t) ch, l.ssm_conv_w, gs.conv_hist, conv_s, ch, nullptr);
+                    NCCK(cudaGetLastError());
+                    gdp_step_kernel<<<(int) G_, 256, smem, st>>>(
+                        conv_s, w.decay + (size_t) row * (size_t) G_,
+                        w.beta + (size_t) row * (size_t) (G_ * R_), l.ssm_a, l.ssm_dt, gs.s,
+                        w.o_all + (size_t) row * (size_t) GdpV_, (int) G_, (int) K_, (int) Vh_, nullptr);
+                    NCCK(cudaGetLastError());
+                }
+            }
+        }
+        if (Vh_ == 64) {
+            gated_rmsnorm_fast64_kernel<<<grid_for(T * (int) G_, 8), 256, 0, st>>>(
+                w.o_all, w.gate, l.ssm_norm, w.onorm, rms_eps_, (int) G_, T);
+        } else {
+            gated_rmsnorm_kernel<<<dim3((unsigned) G_, (unsigned) T, 1u), (int) Vh_, 0, st>>>(
+                w.o_all, w.gate, l.ssm_norm, w.onorm, (int) Vh_, rms_eps_, (int) G_);
+        }
+        NCCK(cudaGetLastError());
+        launch_gemm(w, l.wo, w.onorm, (int) GdpV_, w.mixer, (int) E_, T,
+                    has_prepped_bf16(w, w.onorm, T, (int) GdpV_), st);
+    }
+
+    // Sparse (MQA) mixer for a packed prefill: projections + indexer norms over all T rows; KV store and the
+    // shared attention core run per span (offset workspace, the span's own pos0/KV), so a span attends only
+    // its own sequence's entries.
+    void run_sparse_pp_spans_dev(LayerGpu & l, const PackedSpan * spans, int nspan, int T, Workspace & w, cudaStream_t st) {
+        const int qdim = (int) (H_ * D_);
+        const int adim = (int) (H_ * Vd_);
+        const int iqdim = (int) (Ih_ * Id_);
+        const DevMat * smats[5] = {&l.wq, &l.wk, &l.wv, &l.idx_k, &l.idx_proj};
+        float *        sys[5]   = {w.qkv, w.k, w.v, w.idx_k_raw, w.idx_w};
+        const int      slds[5]  = {qdim, (int) D_, (int) Vd_, (int) Id_, (int) Ih_};
+        bool fused_sp = false;
+        if (T <= 16 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+            l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 5;
+            p.cum_out[0] = 0;
+            for (int i = 0; i < 5; ++i) {
+                p.W[i]           = reinterpret_cast<const uint16_t *>(smats[i]->d);
+                p.y[i]           = sys[i];
+                p.n_out[i]       = (int) smats[i]->n_out;
+                p.y_stride[i]    = slds[i];
+                p.cum_out[i + 1] = p.cum_out[i] + p.n_out[i];
+            }
+            fused_sp = try_launch_bf16_fused(w, p, w.x, (int) E_, (int) E_, T, st);
+        }
+        if (!fused_sp) {
+            if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, smats, sys, slds, 5, st)) {
+                fused_sp = true;
+            } else if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, smats, sys, slds, 3, st)) {
+                launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, false, st);
+                launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, false, st);
+                fused_sp = true;
+            } else if (T <= 16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+                       l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
+                launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, T, false, st);
+                Bf16Proj6 pt{};
+                pt.n_mats = 4;
+                pt.cum_out[0] = 0;
+                for (int i = 0; i < 4; ++i) {
+                    pt.W[i]        = reinterpret_cast<const uint16_t *>(smats[i + 1]->d);
+                    pt.y[i]        = sys[i + 1];
+                    pt.n_out[i]    = (int) smats[i + 1]->n_out;
+                    pt.y_stride[i] = slds[i + 1];
+                    pt.cum_out[i + 1] = pt.cum_out[i] + pt.n_out[i];
+                }
+                if (!try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, T, st)) {
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, false, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, false, st);
+                    launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, false, st);
+                    launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, false, st);
+                }
+                fused_sp = true;
+            }
+        }
+        if (!fused_sp) {
+            launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, T, false, st);
+            launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, true, st);
+            launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, true, st);
+            launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, true, st);
+            launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, true, st);
+        }
+        launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, (int) E_, T, st);
+        launch_gemm(w, l.idx_q_b, w.qin, (int) E_, w.idx_q, iqdim, T, false, st);
+        launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, T, st);
+        scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, T * (int) Ih_);
+        NCCK(cudaGetLastError());
+
+        const int mode     = spans[0].st->kv_mode;
+        const int idx_mode = idx_kv_mode();
+        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
+        for (int j = 0; j < nspan; ++j) {
+            const PackedSpan & sp = spans[j];
+            auto & kv = sp.st->kv[(size_t) l.sparse_index];
+            float *  k_s  = w.k + (size_t) sp.row0 * (size_t) D_;
+            float *  v_s  = w.v + (size_t) sp.row0 * (size_t) Vd_;
+            float *  ik_s = w.idx_k_norm + (size_t) sp.row0 * (size_t) Id_;
+            if (mode == 3) {
+                if (sp.n <= 16) {
+                    seal4_append_dev(kv.seal4, k_s, v_s, sp.n, sp.pos0, nullptr, 1, (int) D_, st);
+                } else {
+                    seal4_append_host(kv.seal4, k_s, v_s, sp.n, sp.pos0, 1, (int) D_, st);
+                }
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) sp.n, 1), 32, 0, st>>>(
+                    kv.idx_k, ik_s, (int) Id_, idx_mode, sp.pos0, nullptr, nullptr, 0, sp.n);
+            } else {
+                uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
+                uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) sp.n, 1), 32, 0, st>>>(
+                    kv.k, k_s, (int) D_, mode, sp.pos0, nullptr, k_ram_w, kv_res, sp.n);
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) sp.n, 1), 32, 0, st>>>(
+                    kv.v, v_s, (int) Vd_, mode, sp.pos0, nullptr, v_ram_w, kv_res, sp.n);
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) sp.n, 1), 32, 0, st>>>(
+                    kv.idx_k, ik_s, (int) Id_, idx_mode, sp.pos0, nullptr, nullptr, 0, sp.n);
+            }
+            NCCK(cudaGetLastError());
+            kv.n = sp.pos0 + sp.n;
+            Workspace w2 = w;
+            w2.qkv       = w.qkv + (size_t) sp.row0 * (size_t) qdim;
+            w2.idx_q     = w.idx_q + (size_t) sp.row0 * (size_t) iqdim;
+            w2.idx_w     = w.idx_w + (size_t) sp.row0 * (size_t) Ih_;
+            w2.attn_out  = w.attn_out + (size_t) sp.row0 * (size_t) adim;
+            run_sparse_attn_core(kv, w2, (int) H_, sp.pos0, sp.n, false, false, st, mode);
+        }
+        launch_gemm(w, l.wo, w.attn_out, adim, w.mixer, (int) E_, T, false, st);
+    }
+
+    // One packed !tp_ prefill pass over all spans' rows (see step_prefill_batch): mirrors
+    // run_step_batch_pp_impl with T = total packed rows, except the mixers are span-aware and the head runs
+    // only over the finishing rows. Launches on the legacy default stream, as the PP slot walk does.
+    void run_prefill_batch_pp_impl(const PackedSpan * spans, int nspan, int T) {
+        const size_t stream_bytes = (size_t) T * (size_t) S_ * (size_t) E_ * sizeof(float);
+        std::vector<int32_t> toks;
+        toks.reserve((size_t) T);
+        int n_finish = 0;
+        for (int j = 0; j < nspan; ++j) {
+            toks.insert(toks.end(), spans[j].tokens, spans[j].tokens + spans[j].n);
+            if (spans[j].want_logits) {
+                ++n_finish;
+            }
+        }
+        auto pp_transfer = [&](int src_di, int dst_di) {
+            if (src_di == dst_di) {
+                return;
+            }
+            DevCtx & src_d = devs_[(size_t) src_di];
+            DevCtx & dst_d = devs_[(size_t) dst_di];
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (pipe_p2p_) {
+                cudaSetDevice(src_d.runtime);
+                NCCK(cudaMemcpyPeerAsync(dst_d.ws.streams, dst_d.runtime, src_d.ws.streams, src_d.runtime,
+                                         stream_bytes, 0));
+                NCCK(cudaEventRecord(src_d.ev_pack, 0));
+                cudaSetDevice(dst_d.runtime);
+                NCCK(cudaStreamWaitEvent(0, src_d.ev_pack, 0));
+                return;
+            }
+#endif
+            cudaSetDevice(src_d.runtime);
+            NCCK(cudaMemcpyAsync(h_streams_, src_d.ws.streams, stream_bytes, cudaMemcpyDeviceToHost, 0));
+            NCCK(cudaStreamSynchronize(0));
+            cudaSetDevice(dst_d.runtime);
+            NCCK(cudaMemcpyAsync(dst_d.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, 0));
+        };
+
+        // 1. Embed all T tokens once on device 0 (layers_[0].di == 0 is guarded in step_prefill_batch).
+        {
+            DevCtx & d = devs_[0];
+            cudaSetDevice(d.runtime);
+            if (token_embd_on_host_) {
+                if (d.ws.embd_h2d_busy && d.ws.ev_embd_h2d) {
+                    NCCK(cudaEventSynchronize(d.ws.ev_embd_h2d));
+                    d.ws.embd_h2d_busy = false;
+                }
+                const size_t rb = (size_t) token_embd_.rb;
+                for (int t = 0; t < T; ++t) {
+                    std::memcpy(d.ws.embd_row_h + (size_t) t * rb,
+                                m_.token_embd->data + (size_t) toks[(size_t) t] * rb, rb);
+                }
+                NCCK(cudaMemcpyAsync(d.ws.embd_row_d, d.ws.embd_row_h, (size_t) T * rb,
+                                     cudaMemcpyHostToDevice, 0));
+                if (d.ws.ev_embd_h2d) {
+                    NCCK(cudaEventRecord(d.ws.ev_embd_h2d, 0));
+                    d.ws.embd_h2d_busy = true;
+                }
+                if (token_embd_.type == T_Q8_0) {
+                    embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, 0>>>(
+                        d.ws.embd_row_d, token_embd_.rb, d.ws.d_iota, d.ws.streams, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_tokens_q6_k(d.ws.embd_row_d, token_embd_.rb, d.ws.d_iota,
+                                                    d.ws.streams, (int) E_, (int) S_, T, 0);
+                } else if (token_embd_.type == T_BF16) {
+                    embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, 0>>>(
+                        reinterpret_cast<const uint16_t *>(d.ws.embd_row_d), token_embd_.rb, d.ws.d_iota,
+                        d.ws.streams, (int) E_, (int) S_);
+                } else {
+                    embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, 0>>>(
+                        reinterpret_cast<const float *>(d.ws.embd_row_d), token_embd_.rb, d.ws.d_iota,
+                        d.ws.streams, (int) E_, (int) S_);
+                }
+            } else {
+                NCCK(cudaMemcpyAsync(d.ws.d_tokens, toks.data(), (size_t) T * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, 0));
+                if (token_embd_.type == T_Q8_0) {
+                    embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1u), 256, 0, 0>>>(
+                        token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_Q6_K) {
+                    iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d.ws.d_tokens,
+                                                    d.ws.streams, (int) E_, (int) S_, T, 0);
+                } else if (token_embd_.type == T_BF16) {
+                    embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, 0>>>(
+                        reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                        d.ws.streams, (int) E_, (int) S_);
+                } else {
+                    embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, 0>>>(
+                        reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
+                        d.ws.streams, (int) E_, (int) S_);
+                }
+            }
+            NCCK(cudaGetLastError());
+        }
+
+        // 2. Layer walk at T rows (same structure as run_step_batch_pp_impl / run_layer).
+        int cur_di = 0;
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            LayerGpu & l = layers_[il];
+            if (l.di != cur_di) {
+                pp_transfer(cur_di, l.di);
+                cur_di = l.di;
+            }
+            DevCtx & d = devs_[(size_t) l.di];
+            Workspace & w = d.ws;
+            cudaSetDevice(d.runtime);
+            const bool is_moe = (l.ffn == ffn_kind::moe);
+            if (is_moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), 0>>>(
+                    w.streams, l.hc_attn_read, l.attn_norm, w.x,
+                    l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, (int) E_, (int) S_, rms_eps_,
+                    nullptr, nullptr);
+            } else {
+                launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, T, 0);
+                if (is_moe) {
+                    launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, T, 0);
+                }
+            }
+            NCCK(cudaGetLastError());
+            if (l.mixer == mixer_kind::gdp) {
+                run_gdp_pp_spans_dev(l, spans, nspan, T, w, 0);
+            } else {
+                run_sparse_pp_spans_dev(l, spans, nspan, T, w, 0);
+            }
+            NCCK(cudaGetLastError());
+            if (l.ffn != ffn_kind::none) {
+                const bool fuse_ww = ((E_ & 3) == 0);
+                if (fuse_ww && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                    wide_write_read_rmsnorm_kernel<<<T, 256, (size_t) E_ * sizeof(float), 0>>>(
+                        w.streams, w.mixer, l.hc_attn_ret, l.hc_attn_write,
+                        l.hc_ffn_read, l.ffn_norm, w.ffn_in, (int) E_, (int) S_, rms_eps_, nullptr);
+                } else {
+                    launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, T, 0);
+                    launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, T, 0);
+                }
+                NCCK(cudaGetLastError());
+                if (l.ffn == ffn_kind::dense) {
+                    launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, (int) l.ffn_width, T, 0);
+                    launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, T, 0);
+                } else {
+                    run_moe(l, w, T, 0, !fuse_ww, /*prefill_early=*/false);
+                    if (fuse_ww) {
+                        const int e4 = (int) (E_ >> 2);
+                        wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) T, 1), 256, 0, 0>>>(
+                            w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
+                    } else {
+                        launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, T, 0);
+                    }
+                }
+            } else {
+                launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, T, 0);
+            }
+            NCCK(cudaGetLastError());
+        }
+
+        // 3. Head on device 0 over only the finishing rows: norm all T rows, gather the wanted last rows to
+        //    the front (each destination index is <= its source row, so the in-order gathers cannot clobber a
+        //    row still to be read), then one LM-head GEMM of n_finish rows into w.logits.
+        if (n_finish > 0) {
+            if (cur_di != 0) {
+                pp_transfer(cur_di, 0);
+            }
+            DevCtx & d = devs_[0];
+            cudaSetDevice(d.runtime);
+            launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, T, 0);
+            int fi = 0;
+            for (int j = 0; j < nspan; ++j) {
+                if (!spans[j].want_logits) {
+                    continue;
+                }
+                const int last_row = spans[j].row0 + spans[j].n - 1;
+                if (last_row != fi) {
+                    NCCK(cudaMemcpyAsync(d.ws.hidden + (size_t) fi * (size_t) E_,
+                                         d.ws.hidden + (size_t) last_row * (size_t) E_,
+                                         (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+                }
+                ++fi;
+            }
+            launch_gemm(d.ws, output_, d.ws.hidden, (int) E_, d.ws.logits, (int) m_.hp.n_vocab, n_finish, false, 0);
+            NCCK(cudaGetLastError());
+        }
+    }
+#endif  // !MAYA_USE_HIP && !MAYA_USE_SYCL (packed prefill helpers)
+
     void window_keep(int32_t seq, int64_t keep_len) override {
         need(seq);
         SeqGpu & st = *seqs_[(size_t) seq];
@@ -28889,6 +29473,19 @@ class cuda_backend final : public backend {
         int32_t                token = 0;
         std::vector<float> *   logits_out = nullptr;
         int64_t                pos0 = 0;
+    };
+    // One validated span inside a packed prefill (see step_prefill_batch): n contiguous rows starting at row0
+    // of the packed batch, appended to st at pos0 (its length before the pass). The row-independent work
+    // (embedding, projections, MoE/dense FFN) runs once over all rows together; only the stateful mixers
+    // (GDP conv/recurrent, sparse KV/attention) run per span, on that span's own state.
+    struct PackedSpan {
+        SeqGpu *               st = nullptr;
+        const int32_t *        tokens = nullptr;
+        int                    n = 0;
+        int                    row0 = 0;
+        int64_t                pos0 = 0;
+        std::vector<float> *   logits_out = nullptr;
+        bool                   want_logits = false;
     };
     struct VwGdp {
         int     di = 0;

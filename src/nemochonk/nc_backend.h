@@ -190,6 +190,23 @@ struct append_result {
     std::vector<restore_point> snaps;       // the restore points taken (in snap_at order)
 };
 
+// One entry of a batched prefill: a contiguous span of one sequence's next inputs, packed with the other
+// entries into a single forward pass (the weights are read once for the whole packed batch, not once per
+// span). Each span updates only its own sequence: its cuttable K/V entries land at its own positions and
+// its uncuttable recurrent state advances over exactly its span, in order. pos, when given, is the spans'
+// explicit positions (as seq_input::pos); nullptr continues each sequence at its current length. A backend
+// that cannot pack spans returns prefill_batch_rows() == 0 and the engine keeps the serial append() loop.
+struct prefill_span_input {
+    int32_t              seq         = -1;      // an existing sequence
+    const int32_t *      tokens      = nullptr; // n ids in [0, n_vocab)
+    int64_t              n           = 0;       // the span's length (> 0)
+    const int32_t *      pos         = nullptr; // n explicit positions, or nullptr to continue the sequence
+    std::vector<float> * logits_out  = nullptr; // when want_logits: resized to n_vocab, the span's last row
+    bool                 want_logits = false;   // the caller wants the row of the span's last input
+    bool                 cvec        = false;   // this span's inputs run with the loaded control vector
+    bool                 ablate      = false;   // ... with the refusal direction projected out
+};
+
 // One entry of a batched step: the next input of one sequence, and the logits it wants back.
 struct step_input {
     int32_t              seq        = -1;      // an existing sequence
@@ -234,6 +251,38 @@ class backend {
     // id is outside the vocabulary, or the input is malformed. On a stop the sequence holds exactly the inputs of the
     // completed steps: n_done of them.
     virtual append_result append(int32_t seq, const seq_input & in, const append_options & opt) = 0;
+
+    // --- a batched prefill --------------------------------------------------------------------------------------
+    // The most packed rows (all spans' tokens together) one step_prefill_batch call may hold, 0 when this
+    // backend cannot pack spans into one pass. The engine caps its packing budget at this and otherwise
+    // prefills serially through append(), one span at a time.
+    virtual int64_t prefill_batch_rows() const { return 0; }
+    // Appends every span to its own sequence in one packed forward pass: the spans' tokens form one batch
+    // of rows (weights read once), each span's rows update only its own sequence's state at its own
+    // positions, and a span that asked for logits gets the row of its last input. The default appends the
+    // spans one after another through append() (each entry's own steering), so a backend that does not pack
+    // gives exactly the rows append() gives. Throws as append() does; spans already appended stay appended
+    // (the caller clears the ones it cannot trust). An entry with seq < 0, no tokens or n <= 0 is skipped
+    // by the default; a packing backend validates up front and falls back to the default on anything it
+    // cannot reproduce exactly.
+    virtual void step_prefill_batch(const std::vector<prefill_span_input> & in) {
+        for (const prefill_span_input & s : in) {
+            if (s.seq < 0 || s.tokens == nullptr || s.n <= 0) {
+                continue;
+            }
+            seq_input one;
+            one.n      = s.n;
+            one.tokens = s.tokens;
+            one.pos    = s.pos;
+            append_options ao;
+            ao.logits     = s.want_logits ? logits_mode::last : logits_mode::none;
+            ao.logits_out = s.want_logits ? s.logits_out : nullptr;
+            ao.cvec       = s.cvec;
+            ao.ablate     = s.ablate;
+            ao.chunk      = s.n;
+            append(s.seq, one, ao);
+        }
+    }
 
     // --- a batched step ------------------------------------------------------------------------------------------
     // One input (a token) appended to each of several sequences and each one's last row of logits, in one call: what
