@@ -28556,15 +28556,28 @@ class cuda_backend final : public backend {
                 }
                 if (it != tp_batch_graphs_.end()) {
                     prepare_tp_batch_tabs(chunk, B);
-                    for (int di = 0; di < tp_n_; ++di) {
-                        DevCtx & d = devs_[(size_t) di];
+                    if (tp_n_ > 1) {
+                        // Launch all TP graphs concurrently across CPU threads so GPU 0..tp_n-1
+                        // enter the first AllReduce together instead of skewing by ~1.5 ms.
+                        std::vector<std::thread> gth;
+                        gth.reserve((size_t) (tp_n_ - 1));
+                        std::vector<cudaError_t> gerrs((size_t) tp_n_, cudaSuccess);
+                        auto launch_one = [&](int di) {
+                            DevCtx & d = devs_[(size_t) di];
+                            cudaSetDevice(d.runtime);
+                            cudaError_t e = cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream);
+                            if (e == cudaSuccess) { e = cudaGraphLaunch(it->second.execs[di], d.stream); }
+                            gerrs[(size_t) di] = e;
+                        };
+                        for (int di = 1; di < tp_n_; ++di) { gth.emplace_back(launch_one, di); }
+                        launch_one(0);
+                        for (auto & th : gth) { th.join(); }
+                        for (int di = 0; di < tp_n_; ++di) { NCCK(gerrs[(size_t) di]); }
+                    } else {
+                        DevCtx & d = devs_[0];
                         cudaSetDevice(d.runtime);
                         NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
-                    }
-                    for (int di = 0; di < tp_n_; ++di) {
-                        DevCtx & d = devs_[(size_t) di];
-                        cudaSetDevice(d.runtime);
-                        NCCK(cudaGraphLaunch(it->second.execs[di], d.stream));
+                        NCCK(cudaGraphLaunch(it->second.execs[0], d.stream));
                     }
                     ar_seq_base_ += std::max<uint32_t>(1u, it->second.n_syncs);
                     ran_tp_batch_graph = true;
@@ -28908,11 +28921,11 @@ class cuda_backend final : public backend {
                     }
                 } else {
                     launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch, T, false, st);
-                    launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + GdpD_, ch, T, false, st);
-                    launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + GdpD_ + R_ * GdpD_, ch, T, false, st);
-                    launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, T, false, st);
-                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, false, st);
-                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, false, st);
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + GdpD_, ch, T, true, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + GdpD_ + R_ * GdpD_, ch, T, true, st);
+                    launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, T, true, st);
+                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, true, st);
+                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, true, st);
                 }
             }
         }
@@ -40953,11 +40966,11 @@ class cuda_backend final : public backend {
                 }
             } else {
                 launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch_loc, B, false, st);
-                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, B, false, st);
-                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, B, false, st);
-                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, B, false, st);
-                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, false, st);
-                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, false, st);
+                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, B, true, st);
+                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, B, true, st);
+                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, B, true, st);
+                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, true, st);
+                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, true, st);
             }
         }
         const int G_loc = (int) sh.g_n;
