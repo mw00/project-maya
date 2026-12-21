@@ -31375,9 +31375,24 @@ struct Model::Impl {
                 cr = std::min(chunk, std::max(cmin, (want + 15) / 16 * 16));
             }
         }
-        auto part = [&](int a0, int a1) {   // rows [a0, a1) in equal chunks of at most `cr`
+        // Short first chunk on a single two-card flow. Leave the multi-group ramp and YOCO cuts alone.
+        static const bool lead_chunk = [] {
+            const char* e = std::getenv("DS4_LEAD_CHUNK");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        auto part = [&](int a0, int a1) {
             if (a1 <= a0) return;
-            const int nc = (a1 - a0 + cr - 1) / cr, w = (a1 - a0 + nc - 1) / nc;
+            const int len = a1 - a0;
+            const int nc = (len + cr - 1) / cr;
+            if (lead_chunk && nc == 2 && cr == chunk && cr >= 256 && groups.size() == 1 &&
+                groups[0].mem.size() == 2 && any_flow && !front_only && !part_srv && !part_link()) {
+                const int lead = std::max(256, len - cr);
+                fp.ends.push_back(a0 + lead);
+                fp.ends.push_back(a1);
+                per = std::max(per, std::max(lead, len - lead));
+                return;
+            }
+            const int w = (len + nc - 1) / nc;
             for (int x = a0; x < a1; x += w) fp.ends.push_back(std::min(x + w, a1));
             per = std::max(per, w);
         };
