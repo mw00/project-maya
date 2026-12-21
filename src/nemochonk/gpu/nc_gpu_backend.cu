@@ -17761,6 +17761,19 @@ struct TpArBuf {
     uint32_t * peer_bflags[kMaxP2pMesh];
     size_t     peer_rows_stride_f4;
     int        p2p_push;
+    // Paired-island hierarchical AR (MAYA_NC_AR_HIER=1, tp_n_==4 only): disjoint PHB pairs
+    // (hier_pair[]), role-matched cross counterpart in the other pair (hier_cross[]), intra-pair
+    // role 0/1 (hier_role[]). hier_rows[di] is di's local device inbox (partner pushes land here);
+    // hier_host/hier_hflags are one mapped pinned allocation: tp_n_ per-sender segment regions
+    // (kArSlots * hier_stride_f4 elems each) + per-(sender,slot,block) release flags.
+    void *     hier_rows[kMaxP2pMesh];
+    uint32_t * hier_bflags[kMaxP2pMesh];
+    void *     hier_host;
+    uint32_t * hier_hflags;
+    size_t     hier_stride_f4;
+    int        hier_pair[kMaxP2pMesh];
+    int        hier_cross[kMaxP2pMesh];
+    int        hier_role[kMaxP2pMesh];
 };
 
 struct TpArgmaxPtrs {
@@ -18176,6 +18189,200 @@ __global__ void tp_ar_p2p_push_kernel(TpArBuf ar, int mi, const uint32_t * __res
         const float4 * my_sum = sum_on_f(mi);
         for (int q = lo + tid; q < hi; q += (int) blockDim.x) {
             if (q < c0 || q >= c1) { store_out(q, nc_ld_fresh_f4(my_sum + q)); }
+        }
+    }
+}
+
+// Paired-island hierarchical AllReduce (MAYA_NC_AR_HIER=1, tp_n_==4): two disjoint PHB P2P pairs
+// (e.g. {0,1} on NUMA 0, {2,3} on NUMA 1) with NO cross-socket P2P (cudaDeviceCanAccessPeer=0 there).
+// Per block slice [lo,hi) split at mid: role-0 member owns [lo,mid), role-1 owns [mid,hi).
+//   Stage 1 (intra-pair PHB push, zero host DRAM): each GPU pushes its partner-owned segment into the
+//     partner's local inbox (hier_rows[partner]); owner reduces pair-sum for its segment locally.
+//   Stage 2 (cross-socket, mapped pinned host memory, GPU-only): each owner writes its pair-sum
+//     segment into its own region of hier_host and posts hier_hflags[mi]; role-matched counterpart
+//     in the other pair (0<->2, 1<->3) waits, reads, and forms the total for its segment. Both host
+//     exchanges run concurrently; no CPU thread participates.
+//   Stage 3 (intra-pair PHB push-back): owner pushes its total segment into the partner's inbox;
+//     partner stores it out. Each GPU stores out its own segment after stage 2.
+// Deadlock-free: every stage pushes (posted writes) before any thread waits, phases are uniform
+// across all 4 GPUs, and flags are per-(slot,block) with slot = seq_off & (kArSlots-1) exactly as
+// the full-mesh kernels (seq = *d_seq + seq_off distinguishes consecutive ARs reusing a slot).
+// MODE semantics (0 in-place / 1 wide_write / 2 pair / 3 residual-add) match tp_ar_p2p_push_kernel:
+// store_out is applied locally per GPU, so MODE 1/3 never write a peer's output buffer.
+template <int MODE>
+__global__ void tp_ar_hier_kernel(TpArBuf ar, int mi, const uint32_t * __restrict__ d_seq, uint32_t seq_off,
+                                  float * __restrict__ x1, int n1_f4, float * __restrict__ x2, int n2_f4,
+                                  float * __restrict__ dst, const float * __restrict__ ret,
+                                  const float * __restrict__ wfac, int n_embd4, int n_streams) {
+    __shared__ float s_ret[16];
+    __shared__ float s_wfac[16];
+    const int tid = (int) threadIdx.x;
+    if (MODE == 1 && tid < n_streams && tid < 16) {
+        s_ret[tid]  = ret[tid];
+        s_wfac[tid] = wfac[tid];
+    }
+    const uint32_t seq  = (*d_seq) + seq_off;
+    const int      slot = (int) (seq_off & (uint32_t) (kArSlots - 1));
+    const int      n4   = (MODE == 2) ? (n1_f4 + n2_f4) : n1_f4;
+    const int      per  = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int      lo   = (int) blockIdx.x * per;
+    const int      hi   = (lo + per < n4) ? (lo + per) : n4;
+    const int      mid  = lo + (hi - lo + 1) / 2;
+    const int      role = ar.hier_role[mi];
+    const int      pd   = ar.hier_pair[mi];
+    const int      xd   = ar.hier_cross[mi];
+    const int      my0  = (role == 0) ? lo : mid;
+    const int      my1  = (role == 0) ? mid : hi;
+    const int      pa0  = (role == 0) ? mid : lo;
+    const int      pa1  = (role == 0) ? hi : mid;
+    const int      shard_per = (per + 1) / 2;
+    const size_t blk_base    = (size_t) blockIdx.x * (size_t) shard_per;
+    const size_t slot_off    = (size_t) slot * ar.hier_stride_f4;
+
+    auto post_u32 = [](uint32_t * p, uint32_t v) {
+#if !defined(MAYA_USE_HIP)
+        asm volatile("st.global.wt.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+        nc_sys_store_u32(p, v);
+#endif
+    };
+    auto my_bflag = [&](int phase) -> uint32_t * {
+        return ar.hier_bflags[mi] + (((size_t) phase * kArSlots + (size_t) slot) * kArBlocks + (size_t) blockIdx.x);
+    };
+    auto partner_bflag = [&](int phase) -> uint32_t * {
+        return ar.hier_bflags[pd] + (((size_t) phase * kArSlots + (size_t) slot) * kArBlocks + (size_t) blockIdx.x);
+    };
+    auto host_seg = [&](int src) -> size_t {
+        return (((size_t) src * kArSlots + (size_t) slot) * ar.hier_stride_f4) + blk_base;
+    };
+    auto host_flag = [&](int src) -> uint32_t * {
+        return ar.hier_hflags + (((size_t) src * kArSlots + (size_t) slot) * kArBlocks + (size_t) blockIdx.x);
+    };
+
+    float4 * x1_4 = reinterpret_cast<float4 *>(x1);
+    float4 * x2_4 = reinterpret_cast<float4 *>(x2);
+    float4 * d4   = reinterpret_cast<float4 *>(dst);
+
+    auto load_x = [&](int q) -> float4 {
+        if (MODE == 2) { return (q < n1_f4) ? x1_4[q] : x2_4[q - n1_f4]; }
+        return x1_4[q];
+    };
+    auto store_out = [&](int q, float4 v) {
+        if (MODE == 0) {
+            x1_4[q] = v;
+        } else if (MODE == 2) {
+            if (q < n1_f4) { x1_4[q] = v; }
+            else { x2_4[q - n1_f4] = v; }
+        } else if (MODE == 3) {
+            float4 cur = d4[q];
+            cur.x += v.x; cur.y += v.y; cur.z += v.z; cur.w += v.w;
+            d4[q] = cur;
+        } else if (MODE == 1) {
+            const int t  = q / n_embd4;
+            const int i4 = q - t * n_embd4;
+            float4 *  st = d4 + (size_t) t * (size_t) n_streams * (size_t) n_embd4;
+            for (int ss = 0; ss < n_streams; ++ss) {
+                const size_t at = (size_t) ss * (size_t) n_embd4 + (size_t) i4;
+                float4 cur = st[at];
+                cur.x = cur.x * s_ret[ss] + v.x * s_wfac[ss];
+                cur.y = cur.y * s_ret[ss] + v.y * s_wfac[ss];
+                cur.z = cur.z * s_ret[ss] + v.z * s_wfac[ss];
+                cur.w = cur.w * s_ret[ss] + v.w * s_wfac[ss];
+                st[at] = cur;
+            }
+        }
+    };
+
+    if (ar.use_f16) {
+        auto prows_h = reinterpret_cast<uint2 *>(ar.hier_rows[pd]) + slot_off;
+        auto myrows_h = reinterpret_cast<uint2 *>(ar.hier_rows[mi]) + slot_off;
+        auto myhost_h = reinterpret_cast<uint2 *>(ar.hier_host) + host_seg(mi);
+        auto xhost_h = reinterpret_cast<uint2 *>(ar.hier_host) + host_seg(xd);
+        // Stage 1: PHB-push partner-owned segment into partner inbox, then wait for partner's push.
+        for (int q = pa0 + tid; q < pa1; q += (int) blockDim.x) {
+            prows_h[blk_base + (size_t) (q - pa0)] = nc_to_h4(nc_sat4(load_x(q)));
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) { post_u32(partner_bflag(0), seq); }
+        if (tid == 1) { nc_wait_flag(my_bflag(0), seq); }
+        __syncthreads();
+        // Stage 2a: reduce owned segment (mine + partner inbox) and write pair-sum to my host region.
+        for (int q = my0 + tid; q < my1; q += (int) blockDim.x) {
+            const uint2  u = nc_ld_fresh_u2(myrows_h + blk_base + (size_t) (q - my0));
+            const float4 a = nc_from_h4(u);
+            const float4 b = nc_from_h4(nc_to_h4(nc_sat4(load_x(q))));
+            float4 acc = a;
+            acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
+            myhost_h[q - my0] = nc_to_h4(nc_sat4(acc));
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) { nc_sys_store_u32(host_flag(mi), seq); }
+        if (tid == 1) { nc_wait_flag(host_flag(xd), seq); }
+        __syncthreads();
+        // Stage 2b+3a: total = my pair-sum + cross pair-sum; store owned segment, PHB-push to partner.
+        for (int q = my0 + tid; q < my1; q += (int) blockDim.x) {
+            const size_t off = blk_base + (size_t) (q - my0);
+            const float4 a = nc_from_h4(nc_ld_fresh_u2(reinterpret_cast<const uint2 *>(ar.hier_host) + host_seg(mi) + (size_t) (q - my0)));
+            const float4 b = nc_from_h4(nc_ld_fresh_u2(xhost_h + (size_t) (q - my0)));
+            float4 tot = a;
+            tot.x += b.x; tot.y += b.y; tot.z += b.z; tot.w += b.w;
+            const uint2 tw = nc_to_h4(nc_sat4(tot));
+            store_out(q, nc_from_h4(tw));
+            prows_h[off] = tw;
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) { post_u32(partner_bflag(1), seq); }
+        if (tid == 1) { nc_wait_flag(my_bflag(1), seq); }
+        __syncthreads();
+        // Stage 3b: read partner-owned segment total pushed in stage 3a (same inbox region: the
+        // stage-1 contents were consumed before the host flag that gated stage 3a, per block).
+        for (int q = pa0 + tid; q < pa1; q += (int) blockDim.x) {
+            store_out(q, nc_from_h4(nc_ld_fresh_u2(myrows_h + blk_base + (size_t) (q - pa0))));
+        }
+    } else {
+        auto prows_f = reinterpret_cast<float4 *>(ar.hier_rows[pd]) + slot_off;
+        auto myrows_f = reinterpret_cast<float4 *>(ar.hier_rows[mi]) + slot_off;
+        auto myhost_f = reinterpret_cast<float4 *>(ar.hier_host) + host_seg(mi);
+        auto xhost_f = reinterpret_cast<float4 *>(ar.hier_host) + host_seg(xd);
+        for (int q = pa0 + tid; q < pa1; q += (int) blockDim.x) {
+            prows_f[blk_base + (size_t) (q - pa0)] = load_x(q);
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) { post_u32(partner_bflag(0), seq); }
+        if (tid == 1) { nc_wait_flag(my_bflag(0), seq); }
+        __syncthreads();
+        for (int q = my0 + tid; q < my1; q += (int) blockDim.x) {
+            const float4 a = nc_ld_fresh_f4(myrows_f + blk_base + (size_t) (q - my0));
+            const float4 b = load_x(q);
+            float4 acc = a;
+            acc.x += b.x; acc.y += b.y; acc.z += b.z; acc.w += b.w;
+            myhost_f[q - my0] = acc;
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) { nc_sys_store_u32(host_flag(mi), seq); }
+        if (tid == 1) { nc_wait_flag(host_flag(xd), seq); }
+        __syncthreads();
+        for (int q = my0 + tid; q < my1; q += (int) blockDim.x) {
+            const size_t off = blk_base + (size_t) (q - my0);
+            const float4 a = nc_ld_fresh_f4(reinterpret_cast<const float4 *>(ar.hier_host) + host_seg(mi) + (size_t) (q - my0));
+            const float4 b = nc_ld_fresh_f4(xhost_f + (size_t) (q - my0));
+            float4 tot = a;
+            tot.x += b.x; tot.y += b.y; tot.z += b.z; tot.w += b.w;
+            store_out(q, tot);
+            prows_f[off] = tot;
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) { post_u32(partner_bflag(1), seq); }
+        if (tid == 1) { nc_wait_flag(my_bflag(1), seq); }
+        __syncthreads();
+        for (int q = pa0 + tid; q < pa1; q += (int) blockDim.x) {
+            store_out(q, nc_ld_fresh_f4(myrows_f + blk_base + (size_t) (q - pa0)));
         }
     }
 }
@@ -24982,9 +25189,13 @@ class cuda_backend final : public backend {
                 }
             }
 #endif
+            const bool hier_pre_ok = p2p_ok;
+            bool       ar_can[8][8] = {};
             if (p2p_ok) {
-                for (int i = 0; i < tp_n_ && p2p_ok; ++i) {
-                    for (int j = 0; j < tp_n_ && p2p_ok; ++j) {
+                // Probe the FULL canAccess matrix (do not stop at first !can): the paired-island
+                // detector below needs every entry; queries are side-effect free and p2p_ok stays sticky.
+                for (int i = 0; i < tp_n_; ++i) {
+                    for (int j = 0; j < tp_n_; ++j) {
                         if (i == j) { continue; }
                         int can = 0;
                         const int s_rt = devs_[(size_t) i].runtime;
@@ -25003,10 +25214,121 @@ class cuda_backend final : public backend {
                             p2p_ok = false;
                         } else if (!can) {
                             p2p_ok = false;
+                        } else if (i < 8 && j < 8) {
+                            ar_can[i][j] = true;
                         }
                     }
                 }
                 p2p_can = p2p_ok;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                // Paired-island hierarchical AR (opt-in MAYA_NC_AR_HIER=1; default off = legacy path
+                // untouched): tp_n_==4, full mesh unavailable, but two disjoint bidirectional PHB
+                // pairs exist (dual-socket PCIe: intra-NUMA P2P yes, cross-socket SYS P2P no).
+                // Peer access is enabled ONLY for the verified intra-pair directions; the
+                // cross-socket stage runs over mapped pinned host memory inside the kernel.
+                if (!p2p_ok && hier_pre_ok && tp_n_ == 4 && env_flag("MAYA_NC_AR_HIER") == 1) {
+                    static const int kPairings[3][4] = {{0, 1, 2, 3}, {0, 2, 1, 3}, {0, 3, 1, 2}};
+                    int hp[2][2] = {{-1, -1}, {-1, -1}};
+                    for (const auto & pr : kPairings) {
+                        auto both = [&](int a, int b) { return ar_can[a][b] && ar_can[b][a]; };
+                        if (both(pr[0], pr[1]) && both(pr[2], pr[3])) {
+                            hp[0][0] = pr[0]; hp[0][1] = pr[1]; hp[1][0] = pr[2]; hp[1][1] = pr[3];
+                            break;
+                        }
+                    }
+                    if (hp[0][0] >= 0) {
+                        bool hier_ok = true;
+                        for (int pi = 0; pi < 2 && hier_ok; ++pi) {
+                            for (int dir = 0; dir < 2 && hier_ok; ++dir) {
+                                const int s_rt = devs_[(size_t) hp[pi][dir]].runtime;
+                                const int d_rt = devs_[(size_t) hp[pi][1 - dir]].runtime;
+                                if (cudaSetDevice(s_rt) != cudaSuccess) { hier_ok = false; break; }
+                                const cudaError_t pe = cudaDeviceEnablePeerAccess(d_rt, 0);
+                                if (pe == cudaSuccess) {
+                                    ar_newly_enabled.emplace_back(s_rt, d_rt);
+                                } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+                                    (void) cudaGetLastError();
+                                } else {
+                                    (void) cudaGetLastError();
+                                    hier_ok = false;
+                                }
+                            }
+                        }
+                        // Bounded SM-push probe on each directed pair edge (same st.global.wt flag
+                        // mechanism tp_ar_hier_kernel uses); unsafe outcomes abort like classic P2P.
+                        if (hier_ok) {
+                            const nc::p2p_probe::Mode pmode = nc_p2p_probe_mode();
+                            if (pmode != nc::p2p_probe::Mode::Disabled) {
+                                CudaProbeOps ops;
+                                nc::p2p_probe::Config cfg;
+                                cfg.bytes = 65536u;
+                                cfg.mode  = pmode;
+                                std::vector<cudaStream_t> pstreams(4, nullptr);
+                                std::vector<uint8_t *>    pbuf(4, nullptr);
+                                bool probe_ok = true;
+                                for (int di = 0; di < 4 && probe_ok; ++di) {
+                                    const int rt = devs_[(size_t) di].runtime;
+                                    probe_ok = ops.stream_create(rt, pstreams[(size_t) di]).status ==
+                                               nc::p2p_probe::CallStatus::Ok;
+                                    if (probe_ok) {
+                                        void * raw = nullptr;
+                                        probe_ok = ops.dev_malloc(rt, raw, 65536u + 256u).status ==
+                                                   nc::p2p_probe::CallStatus::Ok;
+                                        pbuf[(size_t) di] = reinterpret_cast<uint8_t *>(raw);
+                                    }
+                                }
+                                for (int pi = 0; pi < 2 && probe_ok; ++pi) {
+                                    for (int dir = 0; dir < 2 && probe_ok; ++dir) {
+                                        const int s_di = hp[pi][dir];
+                                        const int d_di = hp[pi][1 - dir];
+                                        uint32_t * flag_d =
+                                            reinterpret_cast<uint32_t *>(pbuf[(size_t) d_di] + 65536u);
+                                        const uint32_t tag = (uint32_t) (s_di * 16 + d_di);
+                                        const nc::p2p_probe::Outcome r = nc::p2p_probe::probe_peer_sm_write(
+                                            ops, devs_[(size_t) s_di].runtime, pstreams[(size_t) s_di],
+                                            devs_[(size_t) d_di].runtime, pstreams[(size_t) d_di],
+                                            pbuf[(size_t) d_di], flag_d, 65536u, tag, true, cfg);
+                                        if (nc::p2p_probe::is_unsafe(r.status)) {
+                                            abort_unsafe_tp("TP PHB-hier peer probe", r);
+                                        }
+                                        probe_ok = (r.status == nc::p2p_probe::Status::Ok);
+                                    }
+                                }
+                                for (int di = 0; di < 4; ++di) {
+                                    if (pbuf[(size_t) di]) {
+                                        ops.dev_free(devs_[(size_t) di].runtime, pbuf[(size_t) di]);
+                                    }
+                                    if (pstreams[(size_t) di]) {
+                                        ops.stream_destroy(devs_[(size_t) di].runtime, pstreams[(size_t) di]);
+                                    }
+                                }
+                                hier_ok = probe_ok;
+                            }
+                        }
+                        if (hier_ok) {
+                            ar_hier_ = true;
+                            for (int pi = 0; pi < 2; ++pi) {
+                                for (int role = 0; role < 2; ++role) {
+                                    const int mi = hp[pi][role];
+                                    ar_buf_.hier_role[mi]  = role;
+                                    ar_buf_.hier_pair[mi]  = hp[pi][1 - role];
+                                    ar_buf_.hier_cross[mi] = hp[1 - pi][role];
+                                }
+                            }
+                            std::fprintf(stderr,
+                                          "nemochonk: TP AR PHB-hier engaged (MAYA_NC_AR_HIER=1): "
+                                          "pairs {GPU %d,GPU %d} {GPU %d,GPU %d}, cross-socket via host-mapped exchange\n",
+                                          devs_[(size_t) hp[0][0]].runtime, devs_[(size_t) hp[0][1]].runtime,
+                                          devs_[(size_t) hp[1][0]].runtime, devs_[(size_t) hp[1][1]].runtime);
+                        } else {
+                            disable_ar_enabled();
+                            std::fprintf(stderr,
+                                          "nemochonk: TP PHB-hier setup failed; falling back to host-AR\n");
+                        }
+                        cudaSetDevice(devs_[0].runtime);
+                    }
+                }
+#endif
                 bool mesh_ok = false;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 const int vmm_mode = nc::vmm::mode();
@@ -25222,7 +25544,7 @@ class cuda_backend final : public backend {
             const size_t bflg_b   = (size_t) 2 * (size_t) tp_n_ * (size_t) kArSlots * (size_t) kArBlocks * 8u * sizeof(uint32_t);
             size_t bcast_elems = 0;
             auto recompute_ar_sizes = [&]() {
-                ar_mapped_cap = (size_t) ((!ar_p2p_ && ar_f16_) ? std::min(batch_max_, 32) : batch_max_);
+                ar_mapped_cap = (size_t) ((!ar_p2p_ && !ar_hier_ && ar_f16_) ? std::min(batch_max_, 32) : batch_max_);
                 ar_elems = ar_mapped_cap * (size_t) std::max<int64_t>({S_ * E_, L_ + E_, 1});
                 ar_f4    = (ar_elems + 3u) / 4u;
                 rows_b   = (size_t) tp_n_ * (size_t) kArSlots * ar_f4 * ar_esize;
@@ -25396,6 +25718,35 @@ class cuda_backend final : public backend {
                 host_pinned_allocs_.push_back(h_rows);
                 host_pinned_allocs_.push_back(h_sums);
                 host_pinned_allocs_.push_back(h_bflags);
+            }
+            if (ar_hier_) {
+                // Per-GPU device inbox (partner PHB pushes) + mapped host exchange regions/flags.
+                // Compact per-block segment layout needs <= ar_f4/2 + slack elems per slot (any grid).
+                ar_buf_.hier_stride_f4 = (ar_f4 + 1u) / 2u + 2u * (size_t) kArBlocks;
+                const size_t hier_rows_b = (size_t) kArSlots * ar_buf_.hier_stride_f4 * ar_esize;
+                const size_t hier_bflg_b = (size_t) 2 * (size_t) kArSlots * (size_t) kArBlocks * sizeof(uint32_t);
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaMalloc(&ar_buf_.hier_rows[di], hier_rows_b));
+                    NCCK(cudaMalloc(&ar_buf_.hier_bflags[di], hier_bflg_b));
+                    NCCK(cudaMemset(ar_buf_.hier_bflags[di], 0, hier_bflg_b));
+                    allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(ar_buf_.hier_rows[di]));
+                    allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(ar_buf_.hier_bflags[di]));
+                }
+                cudaSetDevice(devs_[0].runtime);
+                void * h_hier = nullptr;
+                uint32_t * h_hier_flags = nullptr;
+                const size_t hier_host_b =
+                    (size_t) tp_n_ * (size_t) kArSlots * ar_buf_.hier_stride_f4 * ar_esize;
+                const size_t hier_hflg_b =
+                    (size_t) tp_n_ * (size_t) kArSlots * (size_t) kArBlocks * sizeof(uint32_t);
+                NCCK(cudaHostAlloc(&h_hier, hier_host_b, tp_mapped_flags));
+                NCCK(cudaHostAlloc(&h_hier_flags, hier_hflg_b, tp_mapped_flags));
+                std::memset(h_hier_flags, 0, hier_hflg_b);
+                NCCK(cudaHostGetDevicePointer(&ar_buf_.hier_host, h_hier, 0));
+                NCCK(cudaHostGetDevicePointer(&ar_buf_.hier_hflags, h_hier_flags, 0));
+                host_pinned_allocs_.push_back(h_hier);
+                host_pinned_allocs_.push_back(h_hier_flags);
             }
             NCCK(cudaHostAlloc(&h_ar_out_, bcast_elems * sizeof(float), tp_mapped_flags));
             NCCK(cudaHostAlloc(&h_ar_fout_, 64, tp_mapped_flags));
@@ -26105,7 +26456,8 @@ class cuda_backend final : public backend {
                     desc += (di ? "/" : " ") + std::to_string(pct) + "%";
                 }
             }
-            desc += ar_p2p_ ? (ar_buf_.p2p_push ? ", P2P-push" : ", P2P") : ", host-AR";
+            desc += ar_hier_ ? ", PHB-hier"
+                             : (ar_p2p_ ? (ar_buf_.p2p_push ? ", P2P-push" : ", P2P") : ", host-AR");
             if (ar_p2p_vmm_) { desc += "-vmm"; }
             desc += ar_f16_ ? "-f16)" : "-f32)";
             if (mtp_) { desc += " +MTP"; }
@@ -27933,6 +28285,7 @@ class cuda_backend final : public backend {
     bool mtp_output_shared_ = false;
     bool ar_p2p_ = false;
     bool ar_p2p_vmm_ = false;
+    bool ar_hier_ = false;  // paired-island PHB-hierarchical AR (MAYA_NC_AR_HIER=1, tp_n_==4)
     bool pipe_p2p_ = false;
     bool ar_f16_ = true;
     bool tf32_ok_ = true;
@@ -37335,6 +37688,12 @@ class cuda_backend final : public backend {
                              cudaStream_t st) {
         const int n4 = (MODE == 2) ? (n1_f4 + n2_f4) : n1_f4;
 #if !defined(MAYA_USE_SYCL)
+        if (ar_hier_) {
+            const int blks = (n4 <= 1024) ? 1 : ((n4 <= 4096) ? 4 : ar_blocks_for(n4));
+            tp_ar_hier_kernel<MODE><<<blks, 256, 0, st>>>(
+                ar_buf_, di, w.d_seq, sync_off, x1, n1_f4, x2, n2_f4, dst, ret, wfac, n_embd4, n_streams);
+            return;
+        }
         if (ar_buf_.p2p_push) {
             const int blks = (n4 <= 1024) ? 1 : ((n4 <= 4096) ? 4 : ar_blocks_for(n4));
             tp_ar_p2p_push_kernel<MODE><<<blks, 256, 0, st>>>(
@@ -38887,6 +39246,7 @@ class cuda_backend final : public backend {
     }
 
     bool want_tp_dma_ar(int T, bool use_d_pos0) const {
+        if (ar_hier_) { return false; }  // PHB-hier kernel handles every T (no CPU/DMA AR)
         if (!ar_f16_ || use_d_pos0 || ar_pool_ == nullptr) { return false; }
         if (!ar_p2p_) { return T >= 32; }
 #if !defined(MAYA_USE_SYCL)
