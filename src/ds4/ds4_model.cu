@@ -23360,6 +23360,14 @@ struct Model::Impl {
         if (ln_zc && store && store->pinned() && store->covers(l.il)) return store->has_pinned(l.il, e);
         return lane_warm(l, e);
     }
+    static int stream_max_cold() {
+        static const int v = [] {
+            if (const char* e = ds4_env("DS4_STREAM_MAX_COLD"); e != nullptr && e[0] != '\0') return std::atoi(e);
+            const char* e = ds4_env("DS4_STREAM_WARM_ONLY");
+            return (e != nullptr && e[0] != '\0' && std::atoi(e) != 0) ? 0 : -1;
+        }();
+        return v;
+    }
     // (serve_lane) of a decode request's CPU-lane picks (expert, pick i), the ones the stream lane takes (pcie::split
     // on this class's costs, at most the device's slots): out of `picks`, the request's pull published (always - the
     // device's fetch kernel waits for it; none streamed: no src), their reads started.  The batch before is done by now
@@ -23401,19 +23409,28 @@ struct Model::Impl {
         unsigned cold = 0, m = 0;
         if (n > 0) {
             ++C.n_req;
+            int n_cold = 0;
             for (int j = 0; j < n; ++j)
-                if (!lane_warm(l, picks[(size_t) j].first)) cold |= 1u << j;
+                if (!lane_warm(l, picks[(size_t) j].first)) {
+                    cold |= 1u << j;
+                    ++n_cold;
+                }
             lt.warm = cold == 0;
             if (!ln_force.empty()) {   // (tests: digit n of the first ones)
                 const int s = n < (int) ln_force.size() ? std::max(0, std::min(n, ln_force[(size_t) n] - '0')) : 0;
                 m = (1u << std::min(s, D.slots)) - 1u;
             } else {
+                const int max_cold = stream_max_cold();
+                const bool cold_capped = max_cold >= 0 && n_cold > max_cold;
                 bool full_zc = ln_zc_all_live;
                 if (full_zc)
                     for (int j = 0; j < n; ++j) full_zc = full_zc && zc_ok(l, picks[(size_t) j].first);
                 if (full_zc && !tok_ab_off) {
                     // Full coverage replaces only the streaming arm. The whole-step check's CPU arm and fallback stay intact.
                     m = (1u << n) - 1u;
+                } else if (cold_capped) {
+                    // Skip streaming and LaneAB when cold SSD misses exceed DS4_STREAM_MAX_COLD, matching lane_take_win.
+                    m = 0;
                 } else if (zc_pin_filter) {
                     // Only zero-copy GPU-pinned experts (0..n_st-1) are streamed: never stream unpinned RAM-store
                     // experts or cold SSD experts, and never let a disk-streaming ab[1]=-1 verdict disable zero-copy
@@ -23575,11 +23592,7 @@ struct Model::Impl {
         // (tok_ab_off is the whole-step check's turn of a token's step - set by step(), so a window would keep the
         // last token's turn: only its verdict, unless the lane pulls in place, which is what that check guards against)
         const bool off = !ln_zc && (tok_ab.verdict < 0 || A.verdict < 0);
-        static const int max_cold = [] {
-            if (const char* v = ds4_env("DS4_STREAM_MAX_COLD")) return std::atoi(v);
-            const char* v = ds4_env("DS4_STREAM_WARM_ONLY");
-            return (v != nullptr && std::atoi(v) != 0) ? 0 : -1;
-        }();
+        const int max_cold = stream_max_cold();
         // When misses are read from NVMe concurrently, streaming warm RAM hits off CPU shortens hit compute so CPU
         // finishes early and stalls on NVMe anyway while PCIe zero-copy competes for DRAM bandwidth.
         if (k.ok() && !off && ln_force.empty() && (max_cold < 0 || n_cold <= max_cold)) {
