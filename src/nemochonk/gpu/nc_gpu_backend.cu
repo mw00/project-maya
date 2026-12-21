@@ -20,6 +20,9 @@
 #include "gpu/nc_peer_vmm.hpp"
 #include "gpu/nc_p2p_probe.h"
 #include "gpu/nc_rhelper.h"
+#if defined(MAYA_NC_HAS_SM120A) && MAYA_NC_HAS_SM120A
+#include "gpu/nc_sm120a.cuh"
+#endif
 
 #include <atomic>
 #include <ostream>
@@ -19373,6 +19376,7 @@ struct DevMat {
 
 struct Workspace {
     bool    has_wmma = false;
+    bool    has_sm120a = false;
     bool    integrated = false;
     int     n_sm = 1;
     bool    x16_is_bf16 = false;
@@ -20195,6 +20199,10 @@ class cuda_backend final : public backend {
 #else
             if (prop.major < 8) { tf32_ok_ = false; }
             devs_[i].has_wmma = (prop.major >= 7) && (no_wmma_env != 1);
+#if defined(MAYA_NC_HAS_SM120A) && MAYA_NC_HAS_SM120A
+            static const int no_sm120a_env = env_flag("MAYA_NC_NO_SM120A");
+            devs_[i].ws.has_sm120a = (prop.major == 12 && (prop.minor == 0 || prop.minor == 1)) && (no_sm120a_env != 1);
+#endif
 #endif
             devs_[i].ws.has_wmma = devs_[i].has_wmma;
             devs_[i].ws.integrated = devs_[i].integrated;
@@ -30643,6 +30651,27 @@ class cuda_backend final : public backend {
                                                 use_mxfp4_db ? w.moe_tile_c0 : nullptr,
                                                 use_mxfp4_db ? w.moe_n_tiles : nullptr, 64);
             NCCK(cudaGetLastError());
+#if defined(MAYA_NC_HAS_SM120A) && MAYA_NC_HAS_SM120A
+            if (w.has_sm120a && up_m.type == T_MXFP4 && dn_m.type == T_MXFP4 &&
+                use_mxfp4_db && !no_moe_k64 && (L_ % 64) == 0 && (Fx_ % 64) == 0) {
+                uint8_t * x_fp8 = reinterpret_cast<uint8_t *>(w.x16);
+                uint8_t * x_sf  = x_fp8 + (((size_t) T * (size_t) L_ + 255u) & ~size_t(255u));
+                uint8_t * u_fp8 = reinterpret_cast<uint8_t *>(w.exp_up);
+                uint8_t * u_sf  = u_fp8 + (((size_t) n_pairs * (size_t) Fx_ + 255u) & ~size_t(255u));
+                nc::sm120a::launch_quant_f32_to_mxfp8(latent_d, (int) L_, T, (int) L_, x_fp8, x_sf, st);
+                NCCK(cudaGetLastError());
+                nc::sm120a::launch_moe_up_mxfp4_w4a8(
+                    up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_tile_u, w.moe_tile_c0, w.moe_n_tiles,
+                    max_tiles, x_fp8, x_sf, u_fp8, u_sf, st);
+                NCCK(cudaGetLastError());
+                nc::sm120a::launch_moe_down_slot_mxfp4_w4a8(
+                    dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_tile_u, w.moe_tile_c0, w.moe_n_tiles,
+                    max_tiles, wts_d, u_fp8, u_sf, w.buf_a, st);
+            } else
+#endif
+            {
             prep_x_f16_kernel<<<T, 256, 0, st>>>(latent_d, (int) L_, w.x16, w.x16_scale, (int) L_);
             NCCK(cudaGetLastError());
             __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
@@ -30700,6 +30729,7 @@ class cuda_backend final : public backend {
                     dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_, max_u,
                     w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, wts_d,
                     exp_up_h, w.buf_a, st);
+            }
             }
         } else
 #endif
@@ -36810,6 +36840,27 @@ class cuda_backend final : public backend {
                                                 use_mxfp4_db ? w.moe_tile_c0 : nullptr,
                                                 use_mxfp4_db ? w.moe_n_tiles : nullptr, 64);
             NCCK(cudaGetLastError());
+#if defined(MAYA_NC_HAS_SM120A) && MAYA_NC_HAS_SM120A
+            if (w.has_sm120a && l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4 &&
+                use_mxfp4_db && !no_moe_k64 && (L_ % 64) == 0 && (fx_loc % 64) == 0) {
+                uint8_t * x_fp8 = reinterpret_cast<uint8_t *>(w.x16);
+                uint8_t * x_sf  = x_fp8 + (((size_t) T * (size_t) L_ + 255u) & ~size_t(255u));
+                uint8_t * u_fp8 = reinterpret_cast<uint8_t *>(w.exp_up);
+                uint8_t * u_sf  = u_fp8 + (((size_t) n_pairs * (size_t) fx_loc + 255u) & ~size_t(255u));
+                nc::sm120a::launch_quant_f32_to_mxfp8(w.latent, (int) L_, T, (int) L_, x_fp8, x_sf, st);
+                NCCK(cudaGetLastError());
+                nc::sm120a::launch_moe_up_mxfp4_w4a8(
+                    l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride, (int) L_, (int) fx_loc, (int) k_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_tile_u, w.moe_tile_c0, w.moe_n_tiles,
+                    max_tiles, x_fp8, x_sf, u_fp8, u_sf, st);
+                NCCK(cudaGetLastError());
+                nc::sm120a::launch_moe_down_slot_mxfp4_w4a8(
+                    l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride, (int) fx_loc, (int) L_,
+                    w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_tile_u, w.moe_tile_c0, w.moe_n_tiles,
+                    max_tiles, w.router_wts, u_fp8, u_sf, w.buf_a, st);
+            } else
+#endif
+            {
             prep_x_f16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
             NCCK(cudaGetLastError());
             __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
@@ -36869,6 +36920,7 @@ class cuda_backend final : public backend {
                     (int) fx_loc, (int) L_, max_u,
                     w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
                     exp_up_h, w.buf_a, st);
+            }
             }
         } else
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
