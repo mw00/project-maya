@@ -88,6 +88,8 @@ const char * const USAGE =
     "  --parallel N             conversations at once (default 1)\n"
     "  --prompt-cache N         restore points kept (default 8)\n"
     "  --drafting MODE          speculative drafting: auto (default), on, off, mtp, lookup, mtp+lookup\n"
+    "  --asa                    with --parallel N > 1: draft a conversation while it is the one decoding, the\n"
+    "                           rest keep the plain batched loop (default off: parallel > 1 disables drafting)\n"
     "  --spec-min-p P           MTP draft confidence floor (default 0.5)\n"
     "  --eos ID,...             end ids (default: llama.cpp's end-of-generation set for the vocabulary)\n"
     "  --ablate F               a refusal direction GGUF projected out of every layer's residual writes;\n"
@@ -114,6 +116,7 @@ struct args {
     bool        vision_cpu = false;
     int32_t     chw_w = 0, chw_h = 0;
     std::string drafting = "auto";
+    bool        asa = false;  // --asa: active-slot-aware drafting at --parallel > 1
     float       spec_min_p = 0.5f;
     bool        spec_min_p_given = false;
     int64_t     max_context = 0;
@@ -249,6 +252,8 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--drafting needs auto, on, off, mtp, lookup or mtp+lookup";
             }
             a.drafting = v;
+        } else if (f == "--asa") {
+            a.asa = true;
         } else if (f == "--spec-min-p") {
             char * end = nullptr;
             if (!value(v) || (a.spec_min_p = std::strtof(v.c_str(), &end), end != v.c_str() + v.size()) ||
@@ -801,7 +806,11 @@ int run(int argc, char ** argv) {
         return fail("the prompt is longer than the context", 2);
     }
 
-    const bool par_no_draft = a.parallel > 1;
+    // ASA (--asa): the drafting heads load at any --parallel; the serve loop then drafts a conversation only
+    // while it is the one decoding, and hands an answer back to the plain batched loop when another conversation
+    // wakes (the drafter's state is per request and its restore points per sequence, so 1 -> 2 -> 1 is safe).
+    // Without --asa the par_no_draft cutoff (parallel > 1: drafting off) stands exactly as before.
+    const bool par_no_draft = a.parallel > 1 && !a.asa;
     const bool want_mtp = !par_no_draft && a.serve &&
                           (a.drafting == "mtp" || a.drafting == "mtp+lookup" ||
                            ((a.drafting == "auto" || a.drafting == "on") && m->has_mtp()));
@@ -1174,6 +1183,7 @@ int run(int argc, char ** argv) {
         so.draft.window_explicit = true;
     }
     so.spec = nc::draft_choice_name(so.draft.mtp, so.draft.lookup);
+    so.asa  = a.asa;
     so.n_ctx = ctx;
     so.prefill_chunk = a.prefill_chunk;
     so.end_ids = ends;

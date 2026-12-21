@@ -2622,6 +2622,98 @@ int sampler_test(std::ostream & out, uint64_t seed, int64_t draws) {
                strf("adaptive lookup+window8: 48 tokens exact vs plain (lk %llu/%llu, pos5 offered=%llu)",
                     (unsigned long long) lk_k, (unsigned long long) lk_o, (unsigned long long) pos5));
     }
+    // ASA (--asa) handover (1 -> 2 -> 1): a drafted conversation hands its answer to the plain batched loop
+    // when another one wakes and takes drafting back when only one is decoding. The round that hands over keeps
+    // its streamed token pending (emitted, not yet in the sequence); the batched loop appends it as input.
+    // Greedy: the written answer must equal the single-segment run's answer, token for token.
+    {
+        sampling_params sp;  // temperature 0
+        bool            same = true;
+        uint64_t        kept = 0, offered = 0;
+        for (int i = 0; i < 8; ++i) {
+            const uint64_t             sd    = mix64(seed * 53 + (uint64_t) i);
+            draft_stats                st;
+            const std::vector<int32_t> whole = toy_decode(sp, sd, 8, 3, 40, seed, &st);
+            constexpr uint32_t         V     = 48;
+            toy_backend                be(V, 1.6f, seed, 3);
+            sampler                    smp((int32_t) V);
+            smp.reset(sp, sd);
+            const std::vector<int32_t> prompt = {5, 9, 2, 7, 5, 9, 2, 11};
+            std::vector<int32_t>       live   = prompt;
+            const int32_t              seq = be.seq_new();
+            std::vector<float>         row;
+            seq_input                  in;
+            in.n      = (int64_t) prompt.size();
+            in.tokens = prompt.data();
+            append_options ao;
+            ao.logits_out = &row;
+            be.append(seq, in, ao);
+            smp.accept(prompt.data(), prompt.size());
+            std::vector<uint8_t> ends(V, 0);
+            std::vector<int32_t> written;
+            auto append_one = [&](int32_t tok) {  // the batched loop's step: the token becomes an input
+                live.push_back(tok);
+                smp.accept(&tok, 1);
+                seq_input i2;
+                i2.n      = 1;
+                i2.tokens = &tok;
+                be.append(seq, i2, ao);  // and the row in hand is its answer's row again
+            };
+            auto seg = [&](int max_new, int rounds) -> std::pair<int32_t, draft_stats> {
+                decode_setup ds;
+                ds.be         = &be;
+                ds.seq        = seq;
+                ds.live       = &live;
+                ds.smp        = &smp;
+                ds.end_mask   = ends.data();
+                ds.prompt     = prompt.data();
+                ds.n_prompt   = prompt.size();
+                ds.max_new    = max_new;
+                ds.stat_every = 0;
+                ds.draft.mtp    = true;
+                ds.draft.lookup = true;  // greedy: toy_decode's window>1 rule
+                ds.draft.window = 8;
+                ds.draft.min_p  = 0.0f;
+                ds.emit = [&](const std::string & s) {
+                    if (s.size() > 2 && s[0] == 'T' && s[1] == ' ') {
+                        written.push_back((int32_t) std::atoi(s.c_str() + 2));
+                    }
+                };
+                spec_decoder d(ds);
+                d.begin(row.data());
+                for (int r = 0; r < rounds && !d.done(); ++r) {
+                    d.round();
+                }
+                const draft_stats dst  = d.stats();
+                const int32_t     pend = d.done() ? -1 : d.pending_token();  // streamed, not yet appended
+                d.settle();
+                return {pend, dst};
+            };
+            // 1: drafting, handed over after two rounds (the second conversation wakes)
+            auto [p1, s1] = seg(40, 2);
+            kept += s1.kept_all();
+            offered += s1.offered_all();
+            if (p1 >= 0) {
+                append_one(p1);  // already streamed (a T line), not yet appended: the batched step appends it
+            }
+            // 2: the plain batched loop while the other conversation decodes
+            for (int k = 0; k < 3 && (int) written.size() < 40; ++k) {
+                const int32_t tok = smp.sample(row.data());
+                written.push_back(tok);
+                append_one(tok);
+            }
+            // 1: drafting resumes on the row the batched loop left, until the request is done
+            // (rounds>0 to the end: a written token is streamed at a round's flush, so at least one round must run)
+            auto [p2, s2] = seg(40 - (int) written.size(), 999);
+            kept += s2.kept_all();
+            offered += s2.offered_all();
+            same = same && written == whole && written.size() == 40;
+        }
+        report(same && offered > 0 && kept > 0 && kept < offered,
+               strf("asa handover 1->2->1, 8 seeds: drafted segments around plain batched steps write the same "
+                    "40 greedy tokens as one segment (%llu of %llu drafts kept)", (unsigned long long) kept,
+                    (unsigned long long) offered));
+    }
     out << "sampler-test: " << (fails ? "FAIL" : "PASS") << " (" << checks - fails << " of " << checks
         << " checks; speculative sampling keeps the plain draw's distribution, greedy its tokens, and a seed its "
            "answer)\n";

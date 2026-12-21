@@ -949,7 +949,8 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
-    const bool        par_no_draft = opt.parallel > 1;
+    const bool        asa_on       = opt.asa && opt.parallel > 1;  // INFO asa (the flag only means anything at N>1)
+    const bool        par_no_draft = opt.parallel > 1 && !opt.asa;  // without --asa the cutoff stands as before
     const std::string spec_str     = par_no_draft ? std::string("none") : token_safe(opt.spec);
     const bool        mtp_on       = !par_no_draft && opt.mtp;
     const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
@@ -963,9 +964,9 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                   num((double) bm.experts_vram_bytes / gib, 2).c_str(),
                   num((double) bm.experts_ram_bytes / gib, 2).c_str());
     }
-    l += strf(" vision=%s spec=%s mtp=%d lookup=%d logit_bias=1 starts=1 think_soft=1 slot=1",
+    l += strf(" vision=%s spec=%s mtp=%d lookup=%d logit_bias=1 starts=1 think_soft=1 slot=1 asa=%d",
               opt.vision_proj ? "nemochonk" : "none",
-              spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
+              spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0, asa_on ? 1 : 0);
     if (opt.vision_proj) {
         l += strf(" vision_patch=%d vision_merge=%d vision_max_size=%d", opt.vision_patch,
                   opt.vision_merge, opt.vision_max_size);
@@ -1385,6 +1386,11 @@ struct serve_session::impl {
         bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
+        // ASA: the drafter while this is the only conversation decoding (null: the plain batched loop serves it)
+        std::unique_ptr<spec_decoder> dec;
+        std::vector<int32_t>          live_copy;  // the drafter's live view of the sequence (the single path's cv copy)
+        std::vector<float>            st_row;     // starts= 's masked row (the single path's st_row, per slot)
+        draft_stats                   dsum;       // the drafted segments' stats, for the DP and DONE lines
         uint64_t         used    = 0;       // when this slot was last used
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
@@ -2329,9 +2335,12 @@ struct serve_session::impl {
         if (!s.err.empty()) {
             say("maya-nemochonk: error: " + one_line(s.err));
             tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
+        } else if (s.dsum.offered_all() > 0) {
+            tail = s.dsum.dp_line("") + "\n";  // what the ASA segments drafted (4.7), right before the DONE
         }
-        tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
+        tail += strf("DONE %lld %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
                      (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
+                     (unsigned long long) s.dsum.kept_all(), (unsigned long long) s.dsum.offered_all(),
                      (long long) s.reused, (unsigned long long) (c1.expert_hits - s.c0.expert_hits),
                      (unsigned long long) (c1.expert_lookups - s.c0.expert_lookups));
         // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
@@ -2353,6 +2362,11 @@ struct serve_session::impl {
     void slot_error(mslot & s, const std::string & what) {
         if (s.rid < 0) {
             return;
+        }
+        if (s.dec) {  // ASA: its round failed mid-way; nothing of the conversation's state is trusted
+            s.dsum.add(s.dec->stats());
+            s.dec->abandon();
+            s.dec.reset();
         }
         if (s.ph != mslot::ph::decode) {
             s.prompt_ms = ms_between(s.t0, clk::now());
@@ -2528,12 +2542,155 @@ struct serve_session::impl {
         s.pending = tok;
     }
 
+    // ASA: the drafter of an active conversation. A segment starts when this is the only conversation decoding
+    // (the row in hand is where its next token comes from, as in the single path's decode); it ends when the
+    // request ends or another conversation wakes. The drafter keeps its own copy of what the sequence holds and
+    // syncs the conversation state through the same written-token points the single path uses (ds.held).
+    const float * starts_mask_slot(mslot & s, const float * row) {
+        const size_t n = s.st_written.size();
+        s.st_keep.clear();
+        for (const std::vector<int32_t> & q : s.r.starts) {
+            if (q.size() < n || !std::equal(s.st_written.begin(), s.st_written.end(), q.begin())) {
+                continue;
+            }
+            if (q.size() == n) {
+                s.st_on = false;
+                return row;
+            }
+            s.st_keep.emplace_back(q[n], row[(size_t) q[n]]);
+        }
+        if (s.st_keep.empty()) {
+            s.st_on = false;
+            return row;
+        }
+        s.st_row.assign(n_vocab, -std::numeric_limits<float>::infinity());
+        for (const auto & k : s.st_keep) {
+            s.st_row[(size_t) k.first] = k.second;
+        }
+        return s.st_row.data();
+    }
+
+    void asa_begin(mslot & s) {
+        if (s.logits.size() != n_vocab || !finite_row_of(s.logits)) {
+            throw error("non-finite logits before the drafted round: the conversation's state was dropped");
+        }
+        s.live_copy = s.cv->live();  // what the sequence holds; the drafter keeps it true (the single path's rule)
+        decode_setup ds;
+        ds.be           = &be;
+        ds.seq          = s.cv->seq();
+        ds.live         = &s.live_copy;
+        ds.smp          = s.smp.get();
+        ds.end_mask     = s.end_mask.data();
+        ds.prompt       = s.r.ids.data();
+        ds.n_prompt     = s.r.ids.size();
+        ds.max_new      = s.r.max_new - s.n_gen;  // its budget spans the answer, the segments before it counted
+        ds.think_budget = s.think_open && s.r.think_budget >= 0 ? s.r.think_budget - s.n_gen : -1;
+        ds.think_end    = s.think_open ? s.r.think_end : -1;
+        ds.think_also   = s.think_open ? s.r.think_also : -1;
+        ds.want_lp      = s.want_lp;
+        ds.cvec         = s.cvec_on;
+        ds.ablate       = s.ablate_on;
+        ds.draft        = s.r.draft;
+        ds.policy       = &dpol;
+        ds.first_pos    = s.plan.next_pos;
+        ds.stat_every   = opt.stat_every;
+        ds.emit = [&](const std::string & b) {
+            // the drafter's lines are the single path's shape; on a multi conversation every T line carries the rid
+            if (b.size() > 2 && b[0] == 'T' && b[1] == ' ') {
+                emit(strf("T %lld %s", (long long) s.rid, b.substr(2).c_str()));
+            } else {
+                emit(b);
+            }
+        };
+        ds.halted       = [&]() {
+            s.stopped_by = halted_rid(s.rid);
+            return s.stopped_by != halt::none || out_broken ? 1 : 0;
+        };
+        ds.wrap = [&]() { return ch->wrap_of(s.rid); };
+        if (s.st_on) {
+            ds.shape = [&](const float * row) -> const float * { return starts_mask_slot(s, row); };
+        }
+        ds.wrote = [&](int32_t tok) {
+            ++s.n_gen;
+            if (tok == s.r.think_end || (s.r.think_also >= 0 && tok == s.r.think_also)) {
+                s.think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
+            }
+            if (s.st_on) {
+                s.st_written.push_back(tok);
+            }
+        };
+        ds.stat_extra = [&]() { return kv_stat(); };
+        ds.sync_every = opt.snapshot_written;
+        ds.held       = [&](const std::vector<int32_t> & now) {
+            for (size_t i = s.cv->live().size(); i < now.size(); ++i) {
+                s.cv->written(now[i]);
+            }
+        };
+        s.dec.reset(new spec_decoder(ds));
+        s.dec->begin(s.logits.data());
+        s.fresh = false;  // the drafter owns the answer now: the batched loop must not pick from the row
+    }
+
+    // The drafter's request ended inside a round: its finish, its stats, its points freed, its DONE written
+    void asa_end(mslot & s) {
+        if (s.dec->halt_code() == 0) {
+            s.finish = s.dec->finish_word();
+        }
+        s.dsum.add(s.dec->stats());
+        s.dec->settle();
+        s.dec.reset();
+        slot_end(s);
+    }
+
     // A turn: a prompt chunk each, the held tokens in one batched step, then a token each
     void multi_round() {
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
                 run_step(s, [&] { prompt_step(s); });
+            }
+        }
+        // ASA (--asa): a conversation drafts while it is the only one decoding (active-slot-aware drafting). Another
+        // one waking hands its answer to the plain batched loop, the pending token and all; one going away
+        // lets the batched loop's next fresh row open a new drafting segment on the one that stays. The
+        // sequence and the conversation state are the truth across the gaps; the drafter keeps neither.
+        // Without --asa nothing below ever runs: multi_round stays exactly the plain batched loop.
+        int n_dec = 0;
+        for (auto & sp : slots) {
+            if (sp->rid >= 0 && sp->ph == mslot::ph::decode) {
+                ++n_dec;
+            }
+        }
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.dec == nullptr || (n_dec == 1 && s.r.draft.on())) {
+                continue;
+            }
+            s.dsum.add(s.dec->stats());
+            s.pending = s.dec->pending_token();
+            s.fresh   = s.pending < 0;  // a round that kept no token: the loop picks a fresh one from the row
+            s.dec.reset();              // frees its restore points; the pending token stays unwritten, ours to append
+        }
+        if (opt.asa && n_dec == 1) {
+            mslot * one = nullptr;
+            for (auto & sp : slots) {
+                if (sp->rid >= 0 && sp->ph == mslot::ph::decode) {
+                    one = sp.get();
+                }
+            }
+            mslot & s = *one;
+            if (s.r.draft.on() && s.dec == nullptr && s.pending < 0 && s.fresh) {
+                run_step(s, [&] { asa_begin(s); });
+            }
+            if (s.dec != nullptr) {
+                run_step(s, [&] {
+                    if (!s.dec->done()) {
+                        s.dec->round();  // one drafted round per turn: the other conversations' prompts stay interleaved
+                    }
+                    if (s.dec->done()) {
+                        asa_end(s);
+                    }
+                });
             }
         }
         std::vector<step_input> items;
@@ -2732,6 +2889,10 @@ struct serve_session::impl {
         s.snap_at.clear();
         s.pending = -1;
         s.fresh   = false;
+        s.dec.reset();
+        s.live_copy.clear();
+        s.st_row.clear();
+        s.dsum  = draft_stats();
         s.ph      = mslot::ph::prompt;
         s.used    = ++use_clock;
     }

@@ -428,6 +428,9 @@ class spec_decoder {
     int                 halt_code() const { return halt_; }
     const draft_stats & stats() const { return st_; }
     bool                drafting() const { return dp_.on(); }
+    // ASA handover: the token written but not appended when the loop gives the answer to a plain batched step
+    // (the caller appends it as the batched step's next input); -1 when the round kept none
+    int32_t pending_token() const { return pending_; }
 
   private:
     bool   consume(const float * row, int64_t at);
