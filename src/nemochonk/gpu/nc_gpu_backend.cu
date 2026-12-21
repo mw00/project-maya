@@ -20373,6 +20373,7 @@ static int nc_f32_cublas_mode() {
         return 1;
     }();
     return mode;
+}
 
 // prep_x_f16 launch dispatch: MAYA_NC_VEC_PREP (cached; unset = ON, "0" = legacy scalar kernel).
 static void launch_prep_x_f16(const float * x, int x_stride, __half * x16, float * x16_scale, int n_in, int T_grid,
@@ -25500,7 +25501,6 @@ class cuda_backend final : public backend {
                         w.w16 = nullptr;
                     }
                     if (w.w16 == nullptr) { w.w16_cap = 0; }
-                    }
                 } else {
                     w.blas = nullptr;
                 }
