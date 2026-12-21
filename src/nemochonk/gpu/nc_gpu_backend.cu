@@ -7968,6 +7968,158 @@ __global__ void gdp_wy_state_fp32_t32_kernel(const float * __restrict__ wy_base,
     }
 }
 
+// Stage 2 (FP32, wide-grid TILE_V template, opt-in via MAYA_NC_GDP_WY_TV=8|4; PR-10):
+// Splits Vh into TILE_V-wide tiles so grid = (G, ceil(Vh/TILE_V)) CTAs (Vh=64, g_n=8:
+// 64 CTAs @TV8 / 128 @TV4 vs 16 @T32 on an 80-SM GPU). Per-output summation order matches
+// gdp_wy_state_fp32_t32_kernel exactly (2a: k ascending over 4x32 slabs; 2b: s ascending;
+// 2c: s ascending with per-slab eG epilogue on disjoint k0 columns) -> bit-identical output.
+// TILE_V=8: 128 threads, SMEM (8*129 + 3168 + 32)*4 = 16.9 KiB. TILE_V=4: 64 threads, 14.7 KiB.
+// K=128 slab indexing uses float4 loads (32 float4/row) so every thread stays coalesced.
+template <int TILE_V>
+__global__ void gdp_wy_state_fp32_tv_kernel(const float * __restrict__ wy_base, float * __restrict__ S,
+                                            float * __restrict__ o_all, int G, int Vh, int T) {
+    constexpr int NTHR = TILE_V * 16;
+    constexpr int TXB  = (TILE_V == 8) ? 3 : 2;
+    __shared__ float sm_S[TILE_V * 129];
+    __shared__ float sm_W[3168];   // 2a: sm_B[64*33] (2112); 2b: sm_U[48*33] + sm_Wq[16*49] (2368); 2c: sm_U + sm_K[48*33] (3168)
+    __shared__ float sm_eG[16];
+    __shared__ float sm_dC[16];
+
+    float * sm_B  = sm_W;
+    float * sm_U  = sm_W;
+    float * sm_Wq = sm_W + 1584;
+    float * sm_K  = sm_W + 1584;
+
+    const int head = (int) blockIdx.x;
+    const int v0   = (int) blockIdx.y * TILE_V;
+    const int tid  = (int) threadIdx.x;
+    const int ty   = tid >> TXB;            // 0..15
+    const int tx   = tid & (TILE_V - 1);    // 0..TILE_V-1 (local v column)
+    const int dv   = G * Vh;
+    const int nch  = (T + kGdpWyCT - 1) / kGdpWyCT;
+
+    float * Sh = S + (size_t) head * Vh * 128;
+    for (int e = tid; e < TILE_V * 32; e += NTHR) {
+        const int lv = e >> 5;
+        const int k4 = (e & 31) << 2;
+        const int gv = v0 + lv;
+        const float4 sv = (gv < Vh) ? *reinterpret_cast<const float4 *>(Sh + (size_t) gv * 128 + k4)
+                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float * dst = sm_S + lv * 129 + k4;
+        dst[0] = sv.x; dst[1] = sv.y; dst[2] = sv.z; dst[3] = sv.w;
+    }
+    __syncthreads();
+
+    for (int c = 0; c < nch; ++c) {
+        const int t0 = c * kGdpWyCT;
+        const int Cc = (T - t0 < kGdpWyCT) ? (T - t0) : kGdpWyCT;
+        const int Mc = 3 * Cc;
+
+        const float * blk    = wy_base + ((size_t) c * (size_t) G + (size_t) head) * kGdpWyBlkFloats;
+        const float * Khat_g = blk;
+        const float * Qhat_g = Khat_g + 48 * 128;
+        const float * Wk_g   = Qhat_g + 16 * 128;
+        const float * Uv_g   = Wk_g + 48 * 128;
+        const float * Wq_g   = Uv_g + 48 * 64;
+        const float * eG_g   = Wq_g + 16 * 48;
+        const float * dC_g   = eG_g + 16;
+
+        // Step 2a: [Wk; Qhat] * S_tile^T (64 x TILE_V, K = 128 in 4 slabs of 32; 4 row-accumulators/thread)
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int k0 = 0; k0 < 128; k0 += 32) {
+            for (int e = tid; e < 512; e += NTHR) {
+                const int b_r  = e >> 3;
+                const int b_c4 = e & 7;
+                const float * src = (b_r < 48) ? (Wk_g + (size_t) b_r * 128 + k0 + b_c4 * 4)
+                                               : (Qhat_g + (size_t) (b_r - 48) * 128 + k0 + b_c4 * 4);
+                const float4 v = *reinterpret_cast<const float4 *>(src);
+                float * dst = sm_B + b_r * 33 + b_c4 * 4;
+                dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+            }
+            __syncthreads();
+            const float * srow = sm_S + tx * 129 + k0;
+            #pragma unroll 8
+            for (int k = 0; k < 32; ++k) {
+                const float sv = srow[k];
+                a0 += sm_B[(ty +  0) * 33 + k] * sv;
+                a1 += sm_B[(ty + 16) * 33 + k] * sv;
+                a2 += sm_B[(ty + 32) * 33 + k] * sv;
+                a3 += sm_B[(ty + 48) * 33 + k] * sv;
+            }
+            __syncthreads();
+        }
+
+        const int gv = v0 + tx;
+        sm_U[(ty +  0) * 33 + tx] = (ty +  0 < Mc && gv < Vh) ? (Uv_g[(size_t) (ty +  0) * Vh + gv] - a0) : 0.0f;
+        sm_U[(ty + 16) * 33 + tx] = (ty + 16 < Mc && gv < Vh) ? (Uv_g[(size_t) (ty + 16) * Vh + gv] - a1) : 0.0f;
+        sm_U[(ty + 32) * 33 + tx] = (ty + 32 < Mc && gv < Vh) ? (Uv_g[(size_t) (ty + 32) * Vh + gv] - a2) : 0.0f;
+
+        // Step 2b: Load Wq (float4 coalesced), eG, dC and compute O = eG * Yq + Wq * U (Yq = a3)
+        for (int e = tid; e < 192; e += NTHR) {
+            const int r  = e / 12;
+            const int c4 = e - r * 12;
+            const float4 wv = *reinterpret_cast<const float4 *>(Wq_g + (size_t) r * 48 + c4 * 4);
+            float * dst = sm_Wq + r * 49 + c4 * 4;
+            dst[0] = wv.x; dst[1] = wv.y; dst[2] = wv.z; dst[3] = wv.w;
+        }
+        if (tid < 16) {
+            sm_eG[tid] = eG_g[tid];
+            sm_dC[tid] = dC_g[tid];
+        }
+        __syncthreads();
+
+        if (ty < Cc) {
+            const float * wrow = sm_Wq + ty * 49;
+            const int lim = 3 * ty + 3;
+            float wu = 0.0f;
+            for (int s = 0; s < lim; ++s) { wu += wrow[s] * sm_U[s * 33 + tx]; }
+            if (gv < Vh) { o_all[(size_t) (t0 + ty) * dv + head * Vh + gv] = sm_eG[ty] * a3 + wu; }
+        }
+        __syncthreads();
+
+        // Step 2c: S = eG[Cc-1] * S + (U^T * diag(dC)) * Khat (4 slabs of 32 cols; U pre-scaled in place)
+        for (int e = tid; e < 48 * TILE_V; e += NTHR) {
+            const int s  = e >> TXB;
+            const int lv = e & (TILE_V - 1);
+            const float d = (s < Mc) ? sm_dC[s / 3] : 0.0f;
+            sm_U[s * 33 + lv] *= d;
+        }
+        __syncthreads();
+
+        const float egl = sm_eG[Cc - 1];
+        for (int k0 = 0; k0 < 128; k0 += 32) {
+            for (int e = tid; e < 384; e += NTHR) {
+                const int s  = e >> 3;
+                const int c4 = e & 7;
+                const float4 kv = *reinterpret_cast<const float4 *>(Khat_g + (size_t) s * 128 + k0 + c4 * 4);
+                float * dst = sm_K + s * 33 + c4 * 4;
+                dst[0] = kv.x; dst[1] = kv.y; dst[2] = kv.z; dst[3] = kv.w;
+            }
+            __syncthreads();
+            float u0 = 0.0f, u1 = 0.0f;
+            #pragma unroll 8
+            for (int s = 0; s < Mc; ++s) {
+                const float u = sm_U[s * 33 + tx];
+                u0 += u * sm_K[s * 33 + ty];
+                u1 += u * sm_K[s * 33 + ty + 16];
+            }
+            sm_S[tx * 129 + k0 + ty]      = sm_S[tx * 129 + k0 + ty]      * egl + u0;
+            sm_S[tx * 129 + k0 + ty + 16] = sm_S[tx * 129 + k0 + ty + 16] * egl + u1;
+            __syncthreads();
+        }
+    }
+
+    for (int e = tid; e < TILE_V * 32; e += NTHR) {
+        const int lv = e >> 5;
+        const int k4 = (e & 31) << 2;
+        const int gv = v0 + lv;
+        if (gv < Vh) {
+            const float * src = sm_S + lv * 129 + k4;
+            *reinterpret_cast<float4 *>(Sh + (size_t) gv * 128 + k4) = make_float4(src[0], src[1], src[2], src[3]);
+        }
+    }
+}
+
 #if !defined(MAYA_USE_SYCL)
 // Scaled-FP16 Tensor-Core WY GDP helpers & kernels (CUDA Volta sm_70+ wmma & HIP RDNA3/3.5/4 nc_hip_wmma_f16)
 __device__ __forceinline__ float nc_pow2_scale_from_amax(float amax, float & inv_out) {
@@ -8912,23 +9064,80 @@ __global__ void gdp_wy_mat_tc_kernel(const float * __restrict__ conv, const floa
     }
     __syncthreads();
 
-    // Phase 2: TI = (I + A)^-1 in FP32 (using sm_H as temp sm_TI, then copy into sm_A)
+    // Phase 2: TI = (I + A)^-1 in FP32 via 3x16 block triangular inverse (port of the
+    // gdp_wy_mat_fp32_kernel pattern; replaces the naive 48-thread column-serial solve whose
+    // critical path was ~48x24 sequential steps on 48 threads). Uses sm_H as float sm_TI
+    // (stride 49, same layout as sm_A), then copies TI back into sm_A.
     float * sm_TI = reinterpret_cast<float *>(sm_H);
+    const int ti_ty = tid >> 4; // 0..15
+    const int ti_tx = tid & 15; // 0..15
     if (tid < 48) {
-        const int col = tid;
-        for (int r = 0; r < col; ++r) { sm_TI[r * 49 + col] = 0.0f; }
-        sm_TI[col * 49 + col] = (col < Mc) ? 1.0f : 0.0f;
-        for (int r = col + 1; r < 48; ++r) {
-            if (r < Mc) {
+        const int blk = tid >> 4;
+        const int c   = tid & 15;
+        const int b0  = blk * 16;
+        const int gc  = b0 + c;
+        for (int r = 0; r < c; ++r) { sm_TI[(b0 + r) * 49 + gc] = 0.0f; }
+        sm_TI[gc * 49 + gc] = (gc < Mc) ? 1.0f : 0.0f;
+        for (int r = c + 1; r < 16; ++r) {
+            const int gr = b0 + r;
+            if (gr < Mc) {
                 float s_ = 0.0f;
-                const float * arow = sm_A + r * 49;
-                for (int s = col; s < r; ++s) { s_ += arow[s] * sm_TI[s * 49 + col]; }
-                sm_TI[r * 49 + col] = -s_;
+                const float * arow = sm_A + gr * 49 + b0;
+                for (int s = c; s < r; ++s) { s_ += arow[s] * sm_TI[(b0 + s) * 49 + gc]; }
+                sm_TI[gr * 49 + gc] = -s_;
             } else {
-                sm_TI[r * 49 + col] = 0.0f;
+                sm_TI[gr * 49 + gc] = 0.0f;
             }
         }
     }
+    __syncthreads();
+    {
+        // Step B: X10 = B10 * T00 -> sm_TI[0..15, 16..31]; X21 = B21 * T11 -> sm_TI[0..15, 32..47]
+        float x10 = 0.0f, x21 = 0.0f;
+        const float * b10 = sm_A + (16 + ti_ty) * 49;
+        const float * b21 = sm_A + (32 + ti_ty) * 49 + 16;
+        for (int s = ti_tx; s < 16; ++s) {
+            x10 += b10[s] * sm_TI[s * 49 + ti_tx];
+            x21 += b21[s] * sm_TI[(16 + s) * 49 + (16 + ti_tx)];
+        }
+        sm_TI[ti_ty * 49 + (16 + ti_tx)] = x10;
+        sm_TI[ti_ty * 49 + (32 + ti_tx)] = x21;
+    }
+    __syncthreads();
+    {
+        // Step C: T10 = -T11 * X10 -> sm_TI[16..31, 0..15]; T21 = -T22 * X21 -> sm_TI[32..47, 16..31]
+        float t10 = 0.0f, t21 = 0.0f;
+        const float * t11 = sm_TI + (16 + ti_ty) * 49 + 16;
+        const float * t22 = sm_TI + (32 + ti_ty) * 49 + 32;
+        for (int s = 0; s <= ti_ty; ++s) {
+            t10 += t11[s] * sm_TI[s * 49 + (16 + ti_tx)];
+            t21 += t22[s] * sm_TI[s * 49 + (32 + ti_tx)];
+        }
+        sm_TI[(16 + ti_ty) * 49 + ti_tx]        = -t10;
+        sm_TI[(32 + ti_ty) * 49 + (16 + ti_tx)] = -t21;
+    }
+    __syncthreads();
+    {
+        // Step D: X20 = B20 * T00 + B21 * T10 -> sm_TI[16..31, 32..47]
+        float x20 = 0.0f;
+        const float * b20 = sm_A + (32 + ti_ty) * 49;
+        const float * b21 = b20 + 16;
+        for (int s = ti_tx; s < 16; ++s) { x20 += b20[s] * sm_TI[s * 49 + ti_tx]; }
+        for (int s = 0;  s < 16; ++s) { x20 += b21[s] * sm_TI[(16 + s) * 49 + ti_tx]; }
+        sm_TI[(16 + ti_ty) * 49 + (32 + ti_tx)] = x20;
+    }
+    __syncthreads();
+    {
+        // Step E: T20 = -T22 * X20 -> sm_TI[32..47, 0..15]
+        float t20 = 0.0f;
+        const float * t22 = sm_TI + (32 + ti_ty) * 49 + 32;
+        for (int s = 0; s <= ti_ty; ++s) { t20 += t22[s] * sm_TI[(16 + s) * 49 + (32 + ti_tx)]; }
+        sm_TI[(32 + ti_ty) * 49 + ti_tx] = -t20;
+    }
+    __syncthreads();
+    sm_TI[ti_ty * 49 + (16 + ti_tx)]        = 0.0f;
+    sm_TI[ti_ty * 49 + (32 + ti_tx)]        = 0.0f;
+    sm_TI[(16 + ti_ty) * 49 + (32 + ti_tx)] = 0.0f;
     __syncthreads();
     for (int e = tid; e < 48 * 49; e += 256) { sm_A[e] = sm_TI[e]; }
     __syncthreads();
@@ -21081,6 +21290,13 @@ class cuda_backend final : public backend {
         if (gdp_wy_t32_ovr_ >= 0) {
             gdp_wy_t32_ = gdp_wy_t32_ovr_;
         }
+        // Wide-grid FP32 WY state (PR-10): MAYA_NC_GDP_WY_TV = 8 (TILE_V=8, 128 thr) or 4 (TILE_V=4, 64 thr);
+        // 0/unset = legacy T32/T16 state kernel. Opt-in only; bit-identical math order to T32.
+        gdp_wy_tv_ = 0;
+        if (const char * tv_env = std::getenv("MAYA_NC_GDP_WY_TV")) {
+            const int v = std::atoi(tv_env);
+            if (v == 8 || v == 4) { gdp_wy_tv_ = v; }
+        }
         const int uma_cap_env = env_flag("MAYA_NC_UMA_CAP");
         const int uma_direct_env = env_flag("MAYA_NC_UMA_DIRECT");
         const double uma_headroom_ovr = env_double("MAYA_NC_UMA_HEADROOM_GIB");
@@ -28349,6 +28565,7 @@ class cuda_backend final : public backend {
     int      gdp_wy_wave_ovr_ = -1;
     int      gdp_wy_t32_  = 0;
     int      gdp_wy_t32_ovr_ = -1;
+    int      gdp_wy_tv_ = 0;  // MAYA_NC_GDP_WY_TV: 0=legacy (T32/T16), 8=TILE_V=8 wide FP32 state, 4=TILE_V=4
     uint64_t ram_bytes_ = 0;
     uint64_t rp_bytes_ = 0;
     struct RegRegion {
@@ -31907,7 +32124,13 @@ class cuda_backend final : public backend {
                                 w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
                         } else
 #endif
-                        if (dev_t32 && Vh_ == 64) {
+                        if (gdp_wy_tv_ == 8) {
+                            gdp_wy_state_fp32_tv_kernel<8><<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 8), 1u), 128, 0, st>>>(
+                                w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
+                        } else if (gdp_wy_tv_ == 4) {
+                            gdp_wy_state_fp32_tv_kernel<4><<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 4), 1u), 64, 0, st>>>(
+                                w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
+                        } else if (dev_t32 && Vh_ == 64) {
                             gdp_wy_state_fp32_t32_kernel<<<dim3((unsigned) G_, (unsigned) grid_for((int) Vh_, 32), 1u), 256, 0, st>>>(
                                 w.gdp_wy, gs.s, o_w, (int) G_, (int) Vh_, Tw);
                         } else {
@@ -38030,7 +38253,13 @@ class cuda_backend final : public backend {
                                 w.gdp_wy, gs.s, o_w, (int) sh.g_n, (int) Vh_, Tw);
                         } else
 #endif
-                        if (dev_t32 && Vh_ == 64) {
+                        if (gdp_wy_tv_ == 8) {
+                            gdp_wy_state_fp32_tv_kernel<8><<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 8), 1u), 128, 0, st>>>(
+                                w.gdp_wy, gs.s, o_w, (int) sh.g_n, (int) Vh_, Tw);
+                        } else if (gdp_wy_tv_ == 4) {
+                            gdp_wy_state_fp32_tv_kernel<4><<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 4), 1u), 64, 0, st>>>(
+                                w.gdp_wy, gs.s, o_w, (int) sh.g_n, (int) Vh_, Tw);
+                        } else if (dev_t32 && Vh_ == 64) {
                             gdp_wy_state_fp32_t32_kernel<<<dim3((unsigned) sh.g_n, (unsigned) grid_for((int) Vh_, 32), 1u), 256, 0, st>>>(
                                 w.gdp_wy, gs.s, o_w, (int) sh.g_n, (int) Vh_, Tw);
                         } else {
