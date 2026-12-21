@@ -33,6 +33,7 @@
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
+#include "ds4_slot_shared.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
@@ -46,6 +47,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 // the commit and the release this binary was built from (--version, the --verbose "ds4: build" line):
@@ -1074,19 +1076,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // a .meta of this model -> its tokens, the slot's size and its pictures (false: foreign, damaged or not this
     // model's)
     const auto slot_id_compat = [&](const std::string& peer_id) -> bool {
-        if (peer_id == slot_identity) return true;
-        if (!slot_shared) return false;
-        auto norm_mtp = [](const std::string& s, int& mtp_val) -> std::string {
-            mtp_val = -1;
-            const size_t k = s.find(" mtp=");
-            if (k == std::string::npos) return s;
-            const size_t v0 = k + 5, v1 = s.find(' ', v0);
-            if (v1 == std::string::npos) return s;
-            mtp_val = std::atoi(s.substr(v0, v1 - v0).c_str());
-            return s.substr(0, v0) + "*" + s.substr(v1);
-        };
-        int peer_mtp = -1, my_mtp = -1;
-        return norm_mtp(peer_id, peer_mtp) == norm_mtp(slot_identity, my_mtp) && peer_mtp == 0 && my_mtp > 0;
+        return maya::ds4::slot_id_compat(peer_id, slot_identity, slot_shared);
     };
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
                                std::vector<int64_t>& cks, std::vector<Pic>& pics) -> bool {
@@ -1381,7 +1371,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (fd >= 0) {
                 struct stat st{};
                 if (::fstat(fd, &st) == 0 && st.st_size > 0) {
-                    void* mapped = ::mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+                    int mmap_flags = MAP_PRIVATE;
+#ifdef MAP_POPULATE
+                    mmap_flags |= MAP_POPULATE;
+#endif
+                    void* mapped = ::mmap(nullptr, (size_t) st.st_size, PROT_READ, mmap_flags, fd, 0);
                     if (mapped != MAP_FAILED) {
                         back = m.slot_load((const uint8_t*) mapped, (size_t) st.st_size, (int64_t) whole_len, e, &marks);
                         ::munmap(mapped, (size_t) st.st_size);

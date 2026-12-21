@@ -11,6 +11,7 @@
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
+#include "ds4_slot_shared.hpp"
 #include "ds4_adapt.hpp"
 #include "ds4_ar_plan.hpp"
 #include "ds4_borrow.hpp"
@@ -15220,18 +15221,8 @@ struct Model::Impl {
         if (slot_id_in != my_id) {
             const bool shared_on = std::getenv("MAYA_DS4_SLOT_SHARED") != nullptr &&
                                    std::atoi(std::getenv("MAYA_DS4_SLOT_SHARED")) > 0;
-            auto norm_mtp = [](const std::string& s, int& mtp_val) -> std::string {
-                mtp_val = -1;
-                const size_t k = s.find(" mtp=");
-                if (k == std::string::npos) return s;
-                const size_t v0 = k + 5, v1 = s.find(' ', v0);
-                if (v1 == std::string::npos) return s;
-                mtp_val = std::atoi(s.substr(v0, v1 - v0).c_str());
-                return s.substr(0, v0) + "*" + s.substr(v1);
-            };
-            int peer_mtp = -1, my_mtp = -1;
-            const bool compat = shared_on && norm_mtp(slot_id_in, peer_mtp) == norm_mtp(my_id, my_mtp) &&
-                                peer_mtp == 0 && my_mtp > 0 && L.size() > (size_t) g.n_mtp;
+            const bool compat = maya::ds4::slot_id_compat(slot_id_in, my_id, shared_on) &&
+                                L.size() > (size_t) g.n_mtp;
             if (!compat) {
                 err = "another model's, or another engine version's, conversation (peer='" + slot_id_in +
                       "' vs mine='" + my_id + "')";
