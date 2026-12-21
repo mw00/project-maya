@@ -38,12 +38,14 @@ void iq_gpu_launch_moe_down_dp4a(uint32_t type, const uint8_t * W, const uint8_t
 
 // Grouped multi-token MoE up projection (dp4a, handles T >= 2 up to C = 2048/4096):
 // Reads each active expert's weights once per 16-token chunk. Supports wave_local for SYCL staged waves.
+// T (default 0 = unknown) enables the MAYA_NC_IQ_SMALL_T dispatch override (R4): when set and T <= 32 with
+// avg pairs/expert <= 2, the lean CM<=2 small kernel is used instead of the register-fat CM=16 kernel.
 void iq_gpu_launch_moe_up_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                        uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
                                        const int32_t * uniq_eids, const int32_t * exp_off,
                                        const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                        const void * xq, const float * xd, float * y,
-                                       bool wave_local, void * stream);
+                                       bool wave_local, void * stream, int T = 0);
 
 // Grouped multi-token MoE down projection (dp4a, handles T >= 2 up to C = 2048/4096).
 void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
@@ -51,7 +53,7 @@ void iq_gpu_launch_moe_down_grouped_dp4a(uint32_t type, const uint8_t * W, const
                                          const int32_t * uniq_eids, const int32_t * exp_off,
                                          const int32_t * sorted_pairs, const int32_t * d_n_uniq,
                                          const float * wts, const void * xq, const float * xd,
-                                         float * slot_out, bool wave_local, void * stream);
+                                         float * slot_out, bool wave_local, void * stream, int T = 0);
 
 // HIP RDNA3/3.5/4 native BF16 WMMA grouped MoE up / down projections (no-op / throws outside HIP WMMA builds).
 void iq_gpu_launch_moe_up_grouped_wmma(uint32_t type, const uint8_t * W, const uint8_t * const * table,

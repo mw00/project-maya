@@ -19807,6 +19807,27 @@ static int env_flag(const char * name) {
     return -1;
 }
 
+// R3 (MAYA_NC_IQ_WMMA_MIN_M, default 0 = legacy T>=32 WMMA engagement): minimum average pairs per expert
+// (avg_m = n_pairs / n_exp) required before the grouped CUDA WMMA MoE kernels engage; below it the grouped
+// dp4a path runs instead, avoiding the WMMA padding cliff at T=32..128 mixed batches. Read once (static).
+static int nc_iq_wmma_min_m() {
+    static const int v = [] {
+        const char * e = std::getenv("MAYA_NC_IQ_WMMA_MIN_M");
+        if (!e || !*e) { return 0; }
+        char * end = nullptr;
+        const long x = std::strtol(e, &end, 10);
+        return (end == e + std::strlen(e) && x > 0 && x <= 1024) ? (int) x : 0;
+    }();
+    return v;
+}
+
+// avg_m >= min_m  <=>  n_pairs >= min_m * n_exp  (pure integer test, no floating point).
+static bool nc_iq_wmma_min_m_ok(int n_pairs_h, int n_exp_h) {
+    const int mm = nc_iq_wmma_min_m();
+    if (mm <= 0 || n_exp_h <= 0) { return true; }
+    return (int64_t) n_pairs_h >= (int64_t) mm * (int64_t) n_exp_h;
+}
+
 #if defined(MAYA_USE_HIP) && defined(__linux__)
 static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt) {
     if (!opt.devices.empty()) { return; }
@@ -20370,7 +20391,7 @@ static void nc_moe_up_grouped(bool has_wmma, int T, uint32_t type, const uint8_t
                                              exp_off, sorted_pairs, d_n_uniq, nullptr, xq, xd, y, wave_local, stream);
     } else {
         iq_gpu_launch_moe_up_grouped_dp4a(type, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids, exp_off,
-                                          sorted_pairs, d_n_uniq, xq, xd, y, wave_local, stream);
+                                          sorted_pairs, d_n_uniq, xq, xd, y, wave_local, stream, T);
     }
 }
 
@@ -20384,7 +20405,7 @@ static void nc_moe_down_grouped(bool has_wmma, int T, uint32_t type, const uint8
                                              exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, stream);
     } else {
         iq_gpu_launch_moe_down_grouped_dp4a(type, W, table, expert_stride, n_in, n_out, max_u, uniq_eids, exp_off,
-                                            sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, stream);
+                                            sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, stream, T);
     }
 }
 
@@ -31441,7 +31462,9 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         const bool cuda_any_iq = (up_m.type != T_MXFP4 || dn_m.type != T_MXFP4);
         const bool cuda_wmma_dim_ok = cuda_any_iq ? ((L_ % 256) == 0 && (Fx_ % 256) == 0) : ((L_ % 32) == 0 && (Fx_ % 32) == 0);
-        if (w.has_wmma && T >= 32 && cuda_wmma_dim_ok && n_exp_ <= 512) {
+        const int wmma_cap_u = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
+        if (w.has_wmma && T >= 32 && cuda_wmma_dim_ok && n_exp_ <= 512 &&
+            nc_iq_wmma_min_m_ok(T * (int) k_, wmma_cap_u)) {
             const int n_pairs = T * (int) k_;
             const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
             const int max_u   = std::min<int>(cap_u, n_pairs);
@@ -32441,7 +32464,7 @@ class cuda_backend final : public backend {
                 l.ffn_up_exps.type, l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride,
                 (int) L_, (int) Fx_, (int) k_, max_u,
                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
-                up_xq, up_xd, w.exp_up, false, st);
+                up_xq, up_xd, w.exp_up, false, st, T);
         }
         quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_pairs, 1u), 256, 0, st>>>(
             w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_, w.ov_rids, l.up_table_d);
@@ -32457,7 +32480,7 @@ class cuda_backend final : public backend {
                 l.ffn_down_exps.type, l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride,
                 (int) Fx_, (int) L_, max_u,
                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
-                w.ov_rwts, w.xq, w.xd, w.buf_a, false, st);
+                w.ov_rwts, w.xq, w.xd, w.buf_a, false, st, T);
         }
         moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
             w.buf_a, w.routed, (int) L_, (int) k_, w.ov_rids, l.up_table_d);
@@ -34536,7 +34559,8 @@ class cuda_backend final : public backend {
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 const bool g_any_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
-                if (w.has_wmma && T >= 32 && (!g_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0))) {
+                if (w.has_wmma && T >= 32 && (!g_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0)) &&
+                    nc_iq_wmma_min_m_ok((int) g_tot, (int) n_gpu_u)) {
                     __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
                     static const bool no_moe_k64 = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
                     if (l.ffn_up_exps.type == T_MXFP4) {
@@ -34767,7 +34791,7 @@ class cuda_backend final : public backend {
                         iq_gpu_launch_moe_up_grouped_dp4a(
                             l.ffn_up_exps.type, d.stage_up_d[bank], nullptr, l.up_stride, (int) L_, (int) Fx_, (int) k_, bc,
                             d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
-                            d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up, false, st);
+                            d.stage_meta_d[bank] + kNuniqPos, w.lat_xq, w.lat_xd, w.exp_up, false, st, T);
                     }
                     if (n_batch_p > 0) {
                         quant_x_q8_indexed_kernel<<<dim3((unsigned) (Fx_ >> 5), (unsigned) n_batch_p, 1u), 32, 0, st>>>(
@@ -34784,7 +34808,7 @@ class cuda_backend final : public backend {
                         iq_gpu_launch_moe_down_grouped_dp4a(
                             l.ffn_down_exps.type, d.stage_dn_d[bank], nullptr, l.dn_stride, (int) Fx_, (int) L_, bc,
                             d.stage_meta_d[bank], d.stage_meta_d[bank] + kOffPos, w.moe_sorted_pairs + g_tot + base_p,
-                            d.stage_meta_d[bank] + kNuniqPos, w.router_wts, w.xq, w.xd, w.buf_a, false, st);
+                            d.stage_meta_d[bank] + kNuniqPos, w.router_wts, w.xq, w.xd, w.buf_a, false, st, T);
                     }
                 } else {
                 __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
@@ -37628,7 +37652,8 @@ class cuda_backend final : public backend {
         const bool tp_any_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
         const bool tp_dim_ok = tp_any_iq ? ((L_ % 256) == 0 && (fx_loc % 256) == 0) : ((L_ % 32) == 0 && (fx_loc % 32) == 0);
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-        if (w.has_wmma && T >= 32 && tp_dim_ok && n_exp_ <= 512) {
+        if (w.has_wmma && T >= 32 && tp_dim_ok && n_exp_ <= 512 &&
+            nc_iq_wmma_min_m_ok(T * (int) k_, (int) n_exp_)) {
             const int n_pairs = T * (int) k_;
             const int max_u   = std::min<int>((int) n_exp_, n_pairs);
             static const bool no_moe_k64 = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
@@ -37788,7 +37813,7 @@ class cuda_backend final : public backend {
 #else
                        false
 #endif
-                       ) && tp_dim_ok && n_exp_ <= 512) {
+                       || !nc_iq_wmma_min_m_ok(T * (int) k_, (int) n_exp_)) && tp_dim_ok && n_exp_ <= 512) {
             const int n_pairs = T * (int) k_;
             const int max_u   = std::min<int>((int) n_exp_, n_pairs);
             moe_group_kernel<<<1, 256, 0, st>>>(w.router_ids, n_pairs, (int) n_exp_,
