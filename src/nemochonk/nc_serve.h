@@ -138,6 +138,8 @@ struct serve_options {
     // settings a request starts from. A request's keys change the settings and can turn a source off, never on.
     draft_params         draft;
     bool                 repeatable     = false;  // --repeatable / MAYA_NC_REPEATABLE=1: freeze draft_policy cost curve
+    bool                 par_draft      = false;  // MAYA_NC_PAR_DRAFT=1: per-slot lookup/MTP drafting with --parallel > 1
+                                                  // (default off: parallel disabling drafting is the old behavior)
 
     // --- pictures (3.3, GENI) -------------------------------------------------------------------------------------
     // The vision projector this start loaded (nullptr: text only, INFO vision=none). The tower runs in this process,

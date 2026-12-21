@@ -801,7 +801,10 @@ int run(int argc, char ** argv) {
         return fail("the prompt is longer than the context", 2);
     }
 
-    const bool par_no_draft = a.parallel > 1;
+    // MAYA_NC_PAR_DRAFT=1: per-slot lookup/MTP drafting under --parallel > 1 (each slot's own spec_decoder).
+    // Default 0: --parallel > 1 keeps disabling all drafting, as before.
+    const bool par_draft    = env_i64("MAYA_NC_PAR_DRAFT", 0, 1, 0) != 0;
+    const bool par_no_draft = a.parallel > 1 && !par_draft;
     const bool want_mtp = !par_no_draft && a.serve &&
                           (a.drafting == "mtp" || a.drafting == "mtp+lookup" ||
                            ((a.drafting == "auto" || a.drafting == "on") && m->has_mtp()));
@@ -1168,6 +1171,10 @@ int run(int argc, char ** argv) {
     so.draft.adaptive = (env_i64("MAYA_NC_DRAFT_POLICY", 0, 1, 1) != 0);
     so.draft.progressive_conf = !repeatable && (env_i64("MAYA_NC_DRAFT_PROG_CONF", 0, 1, 0) != 0);
     so.repeatable = repeatable;
+    so.par_draft  = par_draft;
+    if (par_draft && a.parallel > 1) {
+        say("maya-nemochonk: parallel drafting enabled (MAYA_NC_PAR_DRAFT=1): each slot drafts lookup/MTP on its own");
+    }
     const int64_t env_spec_max = env_i64("MAYA_NC_SPEC_MAX", 1, nc::SPEC_MAX, 0);
     if (env_spec_max > 0) {
         so.draft.window = (int32_t) env_spec_max;
