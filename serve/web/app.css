@@ -136,6 +136,10 @@ main { min-height: 0; min-width: 0; display: flex; }
 .tierbar__seg--vram { background: linear-gradient(90deg, var(--st-accent), color-mix(in srgb, var(--st-accent) 70%, var(--st-accent-2))); }
 .tierbar__seg--ram { background: var(--st-info); opacity: .85; }
 .tierbar__seg--disk { background: var(--st-warn); opacity: .7; }
+.gm--weights { background: var(--st-accent); } .gm--kv { background: var(--st-info); } .gm--act { background: var(--st-ok); }
+.gm--drafter { background: var(--st-warn); } .gm--rest { background: var(--st-ink-muted); } .gm--other { background: var(--st-danger); }
+.gm--free { background: var(--st-line); }
+.gpumap { display: grid; gap: var(--st-s-3); } .gpumap + .gpumap { margin-top: var(--st-s-5); }
 .tierlegend { display: flex; flex-wrap: wrap; gap: var(--st-s-6); font-size: var(--st-fs-sm); }
 .tierlegend__item { display: flex; align-items: center; gap: 8px; color: var(--st-ink-muted); }
 .tierlegend__item b { color: var(--st-ink); font-weight: 600; font-variant-numeric: tabular-nums; }

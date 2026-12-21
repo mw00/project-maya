@@ -275,6 +275,25 @@ $("tiers").innerHTML = TIERS.map((m) => `
       stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>
   </div></div>`).join("");
 const TIER_SUB = {ram_fetch: "experts pulled over PCIe from RAM", disk: "experts read from the SSD", promo: "experts moved into VRAM"};
+// what fills each GPU (/metrics gpu_map): a bar the width of the card, and each part with its size
+const GPU_PARTS = [["weights", "Model weights"], ["kv", "KV cache"], ["act", "Working buffers"], ["drafter", "Drafter"],
+                   ["rest", "CUDA and the rest"], ["other", "Other programs"], ["free", "Free"]];
+let gpuMapHtml = "";
+function renderGpuMap(map, eng) {
+  $("gpumap-card").hidden = !map || !map.length;
+  if (!map || !map.length) return;
+  $("gpumap-sub").textContent = map.map((g) => `${map.length > 1 ? `GPU ${g.dev} ` : ""}${gb(g.used)} of ${gb(g.total)} GB`).join(" · ");
+  const html = map.map((g) => {
+    const parts = GPU_PARTS.map(([k, label]) => ({k, label, b: k === "free" ? g.free : (g.parts || {})[k] || 0}))
+      .filter((p) => p.b > 0);
+    const text = (p) => `${p.label}${p.k === "kv" && eng && eng.max_context ? ` (${ctxfmt(eng.max_context)} tokens)` : ""}`;
+    return `<div class="gpumap">${map.length > 1 ? `<div class="muted small">GPU ${g.dev}</div>` : ""}
+      <div class="tierbar" role="img" aria-label="${esc(parts.map((p) => `${p.label} ${gb(p.b)} GB`).join(", "))}">${parts.map((p) =>
+        `<span class="tierbar__seg gm--${p.k}" style="width:${(100 * p.b) / g.total}%" title="${esc(`${p.label}: ${gb(p.b, 2)} GB`)}"></span>`).join("")}</div>
+      <div class="tierlegend">${parts.map((p) => `<div class="tierlegend__item"><i class="dot gm--${p.k}"></i><span>${esc(text(p))}</span><b>${gb(p.b, p.b < 1073741824 ? 2 : 1)} GB</b></div>`).join("")}</div></div>`;
+  }).join("");
+  if (html !== gpuMapHtml) $("gpumap-body").innerHTML = gpuMapHtml = html;   // (untouched while nothing moved: tooltips stay)
+}
 function renderTiers(t, eng) {
   const card = $("tiers-card");
   if (!t || !t.now) { card.hidden = true; return; }
@@ -380,6 +399,7 @@ function render(m) {
     renderBanners(m);
     renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
     renderTiers(m.tiers, eng);
+    renderGpuMap(m.gpu_map, eng);
     renderHero(live, h, last, eng, m.tiers, m.totals);
     renderGpus(hw);
   }

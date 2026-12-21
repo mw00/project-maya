@@ -58,6 +58,40 @@ try:                        # Project Maya's release (the dashboard's About; the
     MAYA_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
 except OSError:
     MAYA_VERSION = None
+
+
+def parse_vram(line: str) -> dict | None:
+    """`VRAM dev=0 pci=0000:01:00.0 total=... free=... weights=... kv=... act=... drafter=... layers=0-52`, which an engine
+    prints once it has loaded: its numbers as ints, the rest as text; None for a line without a device."""
+    out: dict = {}
+    for kv in line.split()[1:]:
+        k, eq, v = kv.partition("=")
+        if eq:
+            out[k] = int(v) if v.isdigit() else v
+    return out if isinstance(out.get("dev"), int) and isinstance(out.get("total"), int) else None
+
+
+def gpu_map(report: list[dict] | None, hw: dict) -> list[dict] | None:
+    """What fills each GPU: the parts the engine reported, the rest of what the card held when the engine had loaded (the
+    CUDA context and small buffers), what was allocated since (other programs) and the free memory now.  `hw`: the
+    telemetry's last sample; a card it does not cover is drawn as it was at the start.  None without VRAM lines."""
+    if not report:
+        return None
+    cards = hw.get("gpus") or ([{"mem_used": hw.get("gpu_mem_used")}] if len(report) == 1 else [])
+    out = []
+    for n, r in enumerate(sorted(report, key=lambda x: x["dev"])):
+        total = r["total"]
+        start = max(0, total - r.get("free", 0))
+        used = (cards[n].get("mem_used") if n < len(cards) else None) or start
+        parts = {k: r.get(k, 0) for k in ("weights", "kv", "act", "drafter")}
+        engine = sum(parts.values())
+        parts["rest"] = max(0, min(start, used) - engine)
+        parts["other"] = max(0, used - max(start, engine))
+        out.append({"dev": r["dev"], "total": total, "used": used, "parts": parts,
+                    "free": max(0, total - sum(parts.values())), "layers": r.get("layers")})
+    return out
+
+
 def wait_gpu_release(pid: int, timeout: float = 60.0):
     """An engine that has ended still holds its GPU memory for a few seconds - the driver frees tens of GB of VRAM and
     its pinned RAM tier after the process is gone - and an engine started at once finds the cards full (the split
@@ -354,6 +388,7 @@ class StrataEngine:
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self.vram: list[dict] = []       # one entry a GPU from the engine's VRAM lines (the Monitor's "What fills the GPU")
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         try:                             # a ready-made engine's BUILD.json says its version
@@ -367,6 +402,10 @@ class StrataEngine:
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+            if line.startswith("VRAM "):
+                part = parse_vram(line)
+                if part:
+                    self.vram.append(part)
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
@@ -1494,7 +1533,8 @@ class Service:
             sh = list(getattr(self.engine, "stat_history", []) or [])
             tiers = {"now": stat, "history": {k: [s.get(k) for s in sh] for k in
                                               ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo")}}
-        return {"engine": engine, "live": live, "tiers": tiers, "requests": hist[::-1][:None if all_requests else 12],
+        return {"engine": engine, "live": live, "tiers": tiers,
+                "gpu_map": gpu_map(getattr(self.engine, "vram", None), tel["now"]), "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": self.storage()}

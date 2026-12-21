@@ -135,6 +135,26 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(json.loads(b)["requests"][0]["api"], "openai")
 
 
+class GpuMap(unittest.TestCase):
+    """The engine's VRAM lines and the telemetry's memory reading as the parts of each card."""
+    LINE = ("VRAM dev=0 pci=0000:3b:00.0 total=32000 free=11000 weights=14000 kv=3000 act=2000 drafter=1500 layers=0-52\n")
+
+    def test_parts_add_up_to_the_card(self):
+        from serve.server import gpu_map, parse_vram
+        r = parse_vram(self.LINE)
+        self.assertEqual((r["dev"], r["weights"], r["layers"]), (0, 14000, "0-52"))
+        for used, rest, other in ((21000, 500, 0), (22500, 500, 1500), (None, 500, 0), (20700, 200, 0)):
+            g = gpu_map([r], {"gpu_mem_used": used})[0]
+            self.assertEqual((g["parts"]["rest"], g["parts"]["other"]), (rest, other))
+            self.assertEqual(sum(g["parts"].values()) + g["free"], 32000)
+
+    def test_no_lines_no_card(self):
+        from serve.server import gpu_map, parse_vram
+        self.assertIsNone(gpu_map([], {}))
+        self.assertIsNone(gpu_map(None, {}))
+        self.assertIsNone(parse_vram("VRAM something else\n"))
+
+
 class ContextCost(unittest.TestCase):
     """The GLM engine's start lines give what its context costs in VRAM, summed over its GPUs."""
 

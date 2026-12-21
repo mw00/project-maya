@@ -195,6 +195,12 @@
         <p class="tier-advice muted small" id="tier-advice" hidden></p>
       </div>
 
+      <!-- what fills each GPU (the engine's VRAM lines): shown only when the engine reports them -->
+      <div class="st-card tiers-card" id="gpumap-card" hidden>
+        <div class="card-head"><span class="card-title">What fills the GPU</span><span class="muted small" id="gpumap-sub"></span></div>
+        <div id="gpumap-body"></div>
+      </div>
+
       <div class="st-card gpus-card" id="gpus-card" hidden>
         <div class="card-head"><span class="card-title">GPUs</span><span class="muted small" id="gpus-sub"></span></div>
         <div class="table-wrap">
