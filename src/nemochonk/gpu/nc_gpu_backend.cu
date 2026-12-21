@@ -28115,7 +28115,7 @@ class cuda_backend final : public backend {
             throw error("append: invalid verify_window size");
         }
         kv_host_fit(st, len0 + in.n, false);   // (MAYA_NC_KV_HOST_LAZY: the rows this step writes registered first)
-        kv_ring_fit(len0, len0 + in.n);   // (MAYA_NC_KV_RING_GROW: the ring sized to the sequence, between steps)
+        bool lend_take = false, lend_give = false;
         if (lm_lend_S_ > 0 || fl_C_ > 0) {   // (MAYA_NC_PROMPT_LEND / _FLOW: a long prompt step borrows; anything
                                              //  else hands back)
             const bool plain   = opt.progress && !opt.verify_window && !opt.ablate && opt.logits != logits_mode::all &&
@@ -28123,12 +28123,15 @@ class cuda_backend final : public backend {
             const bool want_sb = lm_lend_S_ > 0 && in.n > (int64_t) lm_base_S_ * (int64_t) batch_max_;
             const bool want_fl = fl_C_ > 0 && in.n > (int64_t) batch_max_ && len0 + in.n >= fl_min_;
             const bool lend    = plain && (want_sb || want_fl);
-            if (lend && !lm_lent_) {
-                lm_lend_take();
-            } else if (!lend && lm_lent_) {
-                lm_lend_give();
-            }
+            lend_take = lend && !lm_lent_;
+            lend_give = !lend && lm_lent_;
         }
+        // (a hand-back first: the ring then grows into the lent room - a grow the lend stopped is tried again - and
+        //  only what is left promotes experts back; a take after the ring is sized)
+        if (lend_give) { lm_lend_give(/*promote=*/false); }
+        kv_ring_fit(len0, len0 + in.n);   // (MAYA_NC_KV_RING_GROW: the ring sized to the sequence, between steps)
+        if (lend_give) { lm_lend_promote(); }
+        if (lend_take) { lm_lend_take(); }
         st.vw_active = false;
         append_result r;
         int64_t step = opt.chunk > 0 ? opt.chunk
@@ -31496,18 +31499,24 @@ class cuda_backend final : public backend {
                              "cards now), %.0f ms\n", lm_base_S_, lm_S_, n_dem, (unsigned long long) ring_demoted_, ms);
         cudaSetDevice(devs_[0].runtime);
     }
-    void lm_lend_give() {
-        const auto t0 = std::chrono::steady_clock::now();
-        constexpr uint64_t kReserve = 256ull << 20;
+    void lm_lend_give(bool promote = true) {
         lm_lend_sync();
         lm_lend_free_extra();
         lm_lent_ = false;
+        // (a ring grow that found no room while the prompt held it stopped there: the room is back, so is the grow)
+        ring_grow_cap_ = 0;
+        idx_grow_cap_  = 0;
         if (fl_n_blocks_ > 0) {
             std::fprintf(stderr, "maya-nemochonk: prompt flow: %llu blocks, %llu experts copied to the cards (%.1f GiB)\n",
                          (unsigned long long) fl_n_blocks_, (unsigned long long) fl_n_exp_,
                          (double) fl_bytes_ / (double) (1ull << 30));
             fl_n_blocks_ = fl_n_exp_ = fl_bytes_ = 0;
         }
+        if (promote) { lm_lend_promote(); }
+    }
+    void lm_lend_promote() {
+        const auto t0 = std::chrono::steady_clock::now();
+        constexpr uint64_t kReserve = 256ull << 20;
         const uint32_t n_prom = (tp_mixed_ && ring_demoted_ > 0) ? kv_ring_promote(kReserve) : 0u;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "maya-nemochonk: prompt lend: back to %d batches a step, %u experts promoted (%llu off the "
@@ -31828,13 +31837,15 @@ class cuda_backend final : public backend {
             int64_t r  = std::max(want, old_r);
             int64_t ri = idx_res_ > 0 ? std::max<int64_t>(r, old_ri) : 0;
             while (r > old_r && !fits(r, ri)) {
-                r  = (r / 2 > old_r) ? r / 2 : old_r;
+                r  = ring_step_ > 0 ? std::max<int64_t>(r - ring_step_, old_r) : ((r / 2 > old_r) ? r / 2 : old_r);
                 ri = idx_res_ > 0 ? std::max<int64_t>(r, old_ri) : 0;
             }
             if (r < want) { ring_grow_cap_ = std::max(r, old_r); }
             if (idx_res_ > 0 && iwant > ri) {
                 int64_t ti = iwant;
-                while (ti > ri && !fits(r, ti)) { ti = (ti / 2 > ri) ? ti / 2 : ri; }
+                while (ti > ri && !fits(r, ti)) {
+                    ti = ring_step_ > 0 ? std::max<int64_t>(ti - ring_step_, ri) : ((ti / 2 > ri) ? ti / 2 : ri);
+                }
                 if (ti < iwant) { idx_grow_cap_ = std::max(ti, old_ri); }
                 ri = ti;
             }
