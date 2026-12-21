@@ -197,6 +197,13 @@ struct SetArgs {
     int n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;
     int skip_ge = 0;    // (ds4's low-bit GGUF experts) > 0: experts of at least this many rows are the caller's (FP16 GEMMs)
+    // Optional fused MoE down accumulation (CUDA TC set_down): when acc_tok != nullptr && acc_w != nullptr,
+    // atomicAdds acc_w[local_row] * down_out into y[acc_tok[local_row] * ldy + col] instead of storing y[local_row].
+    const int* acc_tok = nullptr;
+    const float* acc_w = nullptr;
+    // Optional pre-rotated h16 handoff (CUDA TC set_gate_up + set_down, K2 <= 8): set_gate_up applies down's suh[2]
+    // and had128 once in its epilogue so set_down skips load_suh4 + had128 across all D/128 output column blocks.
+    bool pre_rot_down = false;
 };
 /// h[local row] = FP16 clamped swiglu of gate and up over x[row_idx[local row]] (F32 rows, ldx floats apart).
 void set_gate_up(const SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh, cudaStream_t s);

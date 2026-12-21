@@ -1434,6 +1434,7 @@ Q4_DEV void q4k_qsa_topk_fast(const q4_item & it, unsigned char * lds, const q4a
     }
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // host: the launchers' shape checks (q4::error); they return the group-local bytes
 inline bool q4k_qsa_type_ok(uint32_t kt, int idim) {
     return kt == q4a_kv_f32 || kt == q4a_kv_f16 || (kt == q4a_kv_q8_0 && idim % 32 == 0);
@@ -1476,3 +1477,4 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2 = false);
 void q4g_qsa_select_pf(q4g_stream_t s, const q4a_qsa_sel & a, int max_pools, float * score_buf, int ta_buf);
 void q4g_qsa_check();
 #endif
+#endif  // !__METAL_VERSION__

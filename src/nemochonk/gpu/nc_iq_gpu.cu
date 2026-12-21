@@ -438,6 +438,14 @@ __global__ void moe_up_iq_dp4a_kernel(const uint8_t * __restrict__ W, const uint
                                       const int32_t * __restrict__ ids, int k,
                                       const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                       float * __restrict__ y) {
+    const int slot = (int) blockIdx.y;
+    const int t    = (int) blockIdx.z;
+    if (slot >= k) { return; }
+
+    const int32_t   eid      = ids[(size_t) t * (size_t) k + (size_t) slot];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     constexpr int  RP = 1;
     constexpr bool USE_SMEM = false;
@@ -448,13 +456,6 @@ __global__ void moe_up_iq_dp4a_kernel(const uint8_t * __restrict__ W, const uint
     __shared__ uint32_t s_tab[TAB_WORDS];
     iq_load_tab<TYPE, true>(s_tab);
 #endif
-    const int slot = (int) blockIdx.y;
-    const int t    = (int) blockIdx.z;
-    if (slot >= k) { return; }
-
-    const int32_t   eid      = ids[(size_t) t * (size_t) k + (size_t) slot];
-    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
-    if (!exp_base) { return; }
 
     const int       warp   = (int) threadIdx.x >> 5;
     const int       lane   = (int) threadIdx.x & 31;
@@ -498,14 +499,6 @@ __global__ void moe_down_slot_iq_dp4a_kernel(const uint8_t * __restrict__ W, con
                                              const int32_t * __restrict__ ids, const float * __restrict__ wts, int k,
                                              const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                              float * __restrict__ slot_out) {
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    constexpr bool USE_SMEM = false;
-    const uint32_t * s_tab = nullptr;
-#else
-    constexpr bool USE_SMEM = true;
-    __shared__ uint32_t s_tab[TAB_WORDS];
-    iq_load_tab<TYPE, true>(s_tab);
-#endif
     const int slot = (int) blockIdx.y;
     const int t    = (int) blockIdx.z;
     if (slot >= k) { return; }
@@ -515,36 +508,50 @@ __global__ void moe_down_slot_iq_dp4a_kernel(const uint8_t * __restrict__ W, con
     const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
     if (!exp_base) { return; }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    constexpr int  RP = 1;
+    constexpr bool USE_SMEM = false;
+    const uint32_t * s_tab = nullptr;
+#else
+    constexpr int  RP = 2;
+    constexpr bool USE_SMEM = true;
+    __shared__ uint32_t s_tab[TAB_WORDS];
+    iq_load_tab<TYPE, true>(s_tab);
+#endif
+
     const int warp = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
-    const int row  = (int) blockIdx.x * ((int) blockDim.x >> 5) + warp;
-    if (row >= n_out) { return; }
-
     const float     wt  = wts[pair];
     const int       nb  = n_in >> 8;
     const int       ib  = lane >> 2;
     const int       l   = lane & 3;
-    const uint8_t * r   = exp_base + (size_t) row * (size_t) nb * (size_t) IqTraits<TYPE>::B;
+    const size_t    rb  = (size_t) nb * (size_t) IqTraits<TYPE>::B;
     const int32_t * xqp = reinterpret_cast<const int32_t *>(xq + pair * (size_t) n_in);
     const float *   xdp = xd + pair * (size_t) (n_in >> 5);
 
-    float acc = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t * blk = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
-        const float     d_raw    = iq_warp_load_d<TYPE>(blk, lane);
-        const float     dmin_raw = iq_warp_load_dmin<TYPE>(blk, lane);
-        int32_t wlo = 0, whi = 0;
-        float   db = 0.0f, min_v = 0.0f;
-        iq_decode8_d<TYPE, USE_SMEM>(blk, s_tab, d_raw, dmin_raw, ib, l, wlo, whi, db, min_v);
-        const int     bi  = b * 8 + ib;
-        const int32_t xlo = __ldg(&xqp[(size_t) bi * 8u + (size_t) (2 * l)]);
-        const int32_t xhi = __ldg(&xqp[(size_t) bi * 8u + (size_t) (2 * l + 1)]);
-        const float   xsc = __ldg(&xdp[bi]);
-        acc += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v, xlo, xhi, xsc);
-    }
-    acc = iq_warp_sum(acc);
-    if (lane == 0) {
-        slot_out[pair * (size_t) n_out + (size_t) row] = wt * acc;
+    #pragma unroll
+    for (int p = 0; p < RP; ++p) {
+        const int row = ((int) blockIdx.x * RP + p) * 8 + warp;
+        if (row >= n_out) { break; }
+        const uint8_t * r = exp_base + (size_t) row * rb;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t * blk = r + (size_t) b * (size_t) IqTraits<TYPE>::B;
+            const float     d_raw    = iq_warp_load_d<TYPE>(blk, lane);
+            const float     dmin_raw = iq_warp_load_dmin<TYPE>(blk, lane);
+            int32_t wlo = 0, whi = 0;
+            float   db = 0.0f, min_v = 0.0f;
+            iq_decode8_d<TYPE, USE_SMEM>(blk, s_tab, d_raw, dmin_raw, ib, l, wlo, whi, db, min_v);
+            const int     bi  = b * 8 + ib;
+            const int32_t xlo = __ldg(&xqp[(size_t) bi * 8u + (size_t) (2 * l)]);
+            const int32_t xhi = __ldg(&xqp[(size_t) bi * 8u + (size_t) (2 * l + 1)]);
+            const float   xsc = __ldg(&xdp[bi]);
+            acc += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v, xlo, xhi, xsc);
+        }
+        acc = iq_warp_sum(acc);
+        if (lane == 0) {
+            slot_out[pair * (size_t) n_out + (size_t) row] = wt * acc;
+        }
     }
 }
 
@@ -694,6 +701,12 @@ __global__ void moe_up_iq_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
                                               const int32_t * __restrict__ d_n_uniq,
                                               const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                               float * __restrict__ y, bool wave_local) {
+    const int u = (int) blockIdx.y;
+    if (u >= *d_n_uniq) { return; }
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     constexpr int  RP = 1;
     constexpr bool USE_SMEM = false;
@@ -704,11 +717,6 @@ __global__ void moe_up_iq_grouped_dp4a_kernel(const uint8_t * __restrict__ W,
     __shared__ uint32_t s_tab[TAB_WORDS];
     iq_load_tab<TYPE, true>(s_tab);
 #endif
-    const int u = (int) blockIdx.y;
-    if (u >= *d_n_uniq) { return; }
-    const int32_t   eid      = uniq_eids[u];
-    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
-    if (!exp_base) { return; }
 
     const int warp = (int) threadIdx.x >> 5;
     const int lane = (int) threadIdx.x & 31;
@@ -882,6 +890,12 @@ __global__ void moe_down_slot_iq_grouped_dp4a_kernel(const uint8_t * __restrict_
                                                      const float * __restrict__ wts,
                                                      const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                                      float * __restrict__ slot_out, bool wave_local) {
+    const int u = (int) blockIdx.y;
+    if (u >= *d_n_uniq) { return; }
+    const int32_t   eid      = uniq_eids[u];
+    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
+    if (!exp_base) { return; }
+
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     constexpr bool USE_SMEM = false;
     const uint32_t * s_tab = nullptr;
@@ -890,11 +904,6 @@ __global__ void moe_down_slot_iq_grouped_dp4a_kernel(const uint8_t * __restrict_
     __shared__ uint32_t s_tab[TAB_WORDS];
     iq_load_tab<TYPE, true>(s_tab);
 #endif
-    const int u = (int) blockIdx.y;
-    if (u >= *d_n_uniq) { return; }
-    const int32_t   eid      = uniq_eids[u];
-    const uint8_t * exp_base = table ? table[eid] : (W + (uint64_t) eid * expert_stride);
-    if (!exp_base) { return; }
 
 #if defined(MAYA_USE_HIP)
     constexpr int RP = 2;
@@ -937,8 +946,23 @@ __global__ void moe_down_slot_iq_grouped_dp4a_kernel(const uint8_t * __restrict_
 // ================================================================================================
 
 #if defined(MAYA_USE_HIP)
-using iq_hip_bf16v = short __attribute__((ext_vector_type(16)));
+#if defined(__GFX12__)
+inline constexpr int kIqHipFragElems = 8;
+#else
+inline constexpr int kIqHipFragElems = 16;
+#endif
+using iq_hip_bf16v = short __attribute__((ext_vector_type(kIqHipFragElems)));
 using iq_hip_f8v   = float __attribute__((ext_vector_type(8)));
+
+template <class V>
+__device__ __forceinline__ void iq_hip_load_frag(V * dst, const void * src) {
+#if defined(__GFX12__)
+    const int half = ((int) (threadIdx.x & 31) >> 4) * 16;
+    __builtin_memcpy(dst, static_cast<const char *>(src) + half, 16);
+#else
+    __builtin_memcpy(dst, src, 32);
+#endif
+}
 
 __device__ __forceinline__ void iq_hip_lds_sync() {
 #if defined(__GFX11__) || defined(__GFX12__)
@@ -960,12 +984,7 @@ __device__ __forceinline__ iq_hip_f8v iq_hip_wmma_bf16(iq_hip_bf16v a, iq_hip_bf
 #if defined(__GFX11__)
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #elif defined(__GFX12__)
-    using bf8v = short __attribute__((ext_vector_type(8)));
-    const int k0 = ((int) (threadIdx.x & 31) >> 4) * 8;
-    bf8v aa, bb;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) { aa[i] = a[k0 + i]; bb[i] = b[k0 + i]; }
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, bb, c);
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 #else
     __builtin_trap();
     return c;
@@ -1155,15 +1174,15 @@ __global__ __launch_bounds__(256, 2) void moe_iq_grouped_wmma_128x64_k64_kernel(
                 #pragma unroll
                 for (int kk = 0; kk < 64; kk += 16) {
                     iq_hip_bf16v a0, a1, b0;
-                    __builtin_memcpy(&b0, &sm_X[(c_base + l16) * 72 + kk], 32);
-                    __builtin_memcpy(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk], 32);
-                    __builtin_memcpy(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk], 32);
+                    iq_hip_load_frag(&b0, &sm_X[(c_base + l16) * 72 + kk]);
+                    iq_hip_load_frag(&a0, &sm_W[(w_row * 32 + l16) * 72 + kk]);
+                    iq_hip_load_frag(&a1, &sm_W[(w_row * 32 + 16 + l16) * 72 + kk]);
                     __builtin_amdgcn_sched_barrier(0);
                     fc00 = iq_hip_wmma_bf16(a0, b0, fc00);
                     fc10 = iq_hip_wmma_bf16(a1, b0, fc10);
                     if (do1) {
                         iq_hip_bf16v b1;
-                        __builtin_memcpy(&b1, &sm_X[(c_base + 16 + l16) * 72 + kk], 32);
+                        iq_hip_load_frag(&b1, &sm_X[(c_base + 16 + l16) * 72 + kk]);
                         fc01 = iq_hip_wmma_bf16(a0, b1, fc01);
                         fc11 = iq_hip_wmma_bf16(a1, b1, fc11);
                     }
@@ -1932,7 +1951,11 @@ template <uint32_t TYPE, int TAB_WORDS>
 void launch_down_dp4a_impl(const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
                            int n_in, int n_out, const int32_t * ids, const float * wts, int k, int T,
                            const int8_t * xq, const float * xd, float * slot_out, cudaStream_t st) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) k, (unsigned) T);
+#else
+    const dim3 grid((unsigned) iq_grid_for(n_out, 16), (unsigned) k, (unsigned) T);
+#endif
     moe_down_slot_iq_dp4a_kernel<TYPE, TAB_WORDS><<<grid, 256, 0, st>>>(
         W, table, expert_stride, n_in, n_out, ids, wts, k, xq, xd, slot_out);
     NC_IQ_CK(cudaGetLastError());

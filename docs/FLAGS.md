@@ -54,8 +54,8 @@ For the exhaustive list of low-level `MAYA_*` tuning variables and JSON config k
 | **RAM cap / budget flag** | Env (`MAYA_GLM_RAM_GB`) | `--ssd-cache` / `--mmap-experts` | `--cache-gb` | `--pin-experts` / `--pin-engram` | `--cache-gb` | `--pin-ram-gib`, `--ram-cap-gib` | Env | `--ram-gb` | `--expert-gb` |
 | **VRAM reserve flag** | `--vram-reserve-mib` | `--reserve-mib` | `--reserve-gb` | `--reserve-gb` | Env | `--reserve-gb` | `--reserve-gb` | `--reserve-gb` | `--expert-gb` |
 | **Drafting** | MTP, DFlash2 (`--dflash`), suffix | DSpark (`--dspark`), suffix | DSpark (`--dspark`), suffix | MTP, DFly2 (`--drafting`), lookup | MTP / DSpark (`--draft`) | MTP (`--drafting`, `--spec-k`), lookup | MTP + lookup (`--drafting`) | MTP + lookup (`--drafting`) | MTP, DFlash2 (`--dflash`) |
-| **`--repeatable`** (deterministic parity) | Env / seed | Yes (v1.2.31+) | Deterministic cuBLAS | No | No | Yes | Yes | Accepted (compat) | No |
-| **Session parking (`*_SLOT_KEEP`)** | `MAYA_GLM_SLOT_KEEP` | `MAYA_DS4_SLOT_KEEP` | No | `MAYA_HY4_SLOT_KEEP` | No | `--restore-dir` | `MAYA_Q4_SLOT_KEEP` | `MAYA_Q4_SLOT_KEEP` (**CPU-only** until v1.2.32) | No |
+| **`--repeatable`** (deterministic parity) | Env / seed | Yes (v1.2.31+) | Deterministic cuBLAS | No | No | Yes | Yes | Yes (v1.2.32+) | No |
+| **Session parking (`*_SLOT_KEEP`)** | `MAYA_GLM_SLOT_KEEP` | `MAYA_DS4_SLOT_KEEP` | No | `MAYA_HY4_SLOT_KEEP` | No | `--restore-dir` | `MAYA_Q4_SLOT_KEEP` | `MAYA_NC_SLOT_KEEP` (CPU + GPU) | No |
 | **Refusal ablation (`--ablate`)** | Yes | Yes | Yes | No | Yes | No | Yes | Yes | No |
 | **Vision (images)** | `--vision` (5.3-Flash) | `--vision` | `--vision` | `--vision` | `--image-token` | `--mmproj` / `--vision` | `--mmproj` | `--mmproj` | No (text only) |
 | **Backends** | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel (1214 exp.) | CUDA, HIP | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel | CUDA, HIP | CUDA, HIP, Intel, CPU | CUDA, HIP, Intel, CPU | Metal, CPU |
@@ -91,7 +91,7 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 
 | Flag | Values | Model / Notes |
 | --- | --- | --- |
-| `--ds4-quant QUANT` | `maya-s`, `maya-m`, `maya-xs`, `exl3`, `exl3-3.5`, `exl3-2.25`, `1214-maya-xs`, `1214-maya-s`, `1214-maya-m`, `1214-gguf-q4`, `1214-gguf-q8` | DeepSeek-V4.1-Flash quant selection (equivalent to `--model deepseek-*`). |
+| `--ds4-quant QUANT` | `maya-s`, `maya-m`, `maya-xs`, `exl3-2.25`, `1214-maya-xs`, `1214-maya-s`, `1214-maya-m`, `1214-gguf-q4`, `1214-gguf-q8`, `1214-exl3`, `1214-exl3-3.5` | DeepSeek-V4.1-Flash quant selection (equivalent to `--model deepseek-*`). Retired 1017 keys (`exl3`, `exl3-3.5`, etc.) still work when passed explicitly. |
 | `--mm3-quant QUANT` | `maya-xs` (`gguf-xs`), `maya-s` (`gguf-s`), `exl3` | MiniMax-M3.1-Flash quant selection. |
 | `--hy4-quant QUANT` | `maya-xs`, `maya-s`, `maya-m`, `maya-l`, `q4_k_m` | Hy4-Flash quant selection (`q4_k_m` is Tencent's AngelSlim GGUF). |
 | `--qwen-quant QUANT` | `q5_k_m`, `ud-iq2_xs` | Qwen-3.8-Flash-Next quant selection. |
@@ -166,6 +166,8 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 | `--bench-lock-ok` | flag | off | With `--bench`: allow running when a manual GPU lock is already held (same as `MAYA_BENCH_LOCK_OK=1`). |
 | `--bench-tokens FILE` | path | unset | With `--bench`: save each request's greedy token IDs to a JSON file for parity comparisons. |
 | `--bench-text-ref REF` | git ref | current tree | With `--bench`: slice the 2K/8K prefill prompts from a fixed git ref's docs so prompts stay identical across commits. |
+| `--bench-export PATH` | path | unset | With `--bench` (or `--export-bench`): write a privacy-sanitized local JSON (`schema_version: 1`) and Markdown (`.md`) benchmark export to local `PATH` (directory, file stem, `.json`, or `.md`; refuses to overwrite existing files). No automatic submission; local paths only; strips paths, usernames, hostnames, IPs, GPU UUIDs/serials, PCI addresses, prompts, outputs, and raw logs. |
+| `--export-bench [PATH]` | optional path | `maya-bench.txt` | Export an existing local `maya-bench.txt` (or `maya-bench-results.txt`) to privacy-sanitized local JSON + Markdown without re-running the benchmark. Optional `PATH` may be an existing local result `.txt` file or a local output path; combine with `--bench-export OUT` to specify both. No automatic submission; local paths only. |
 | `--report` | flag | off | Write `maya-report.txt` (hardware, setup config, recent speed lines) for attaching to GitHub issues. Sends nothing over the network. |
 
 ---
@@ -215,15 +217,16 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 - **Model & hardware:** `--model` / `--gguf` / `-m FILE`, `--backend cpu|cuda|hip|sycl`, `--gpus 0,1`, `--discrete-only` (ignore iGPU/APU when discrete GPUs are present), `--layer-split auto|N0,N1`, `--reserve-gb G`, `--ram-gb N` (RAM cap in GiB for offloaded experts), `--expert-cache auto|MIB`, `--cpu-threads N`.
 - **Context & KV cache:** `--max-context` / `--ctx N`, `--kv auto|f16|q8|f32` (`auto` keeps F16 up to 512K, then switches in-place to Q8), `--kv-streaming auto|on|off`, `--kv-resident N`, `--prefill-chunk N` / `--prefill auto|N`, `--parallel N`, `--prompt-cache N` (0–64 restore points).
 - **Drafting & vision:** `--drafting auto|on|off|mtp|lookup|mtp+lookup`, `--mtp FILE`, `--spec-min-p P`, `--mmproj FILE`, `--vision-cpu`, `--vision-threads N`.
-- **Ablation & one-shot:** `--ablate FILE`, `--ablate-default on|off`, `--ablate-layer N`, `--ablate-scale F`, `--ids` / `--prompt-ids` / `--tokens`, `-n` / `--n-predict N`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed`, `--greedy`, `--print-text`, `--no-stop`, `--repeatable`, `--info`, `--backends`, `--version`, `--license`.
+- **Ablation & one-shot:** `--ablate FILE`, `--ablate-default on|off`, `--ablate-layer N`, `--ablate-scale F`, `--ids` / `--prompt-ids` / `--tokens`, `-n` / `--n-predict N`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed`, `--greedy`, `--print-text`, `--no-stop`, `--repeatable` (**v1.2.32+**: deterministic across starts — fixed `draft_policy` curve + fixed prefill seeds + no startup BW probe/runtime promotion), `--info`, `--backends`, `--version`, `--license`.
 - **Key environment variables:**
+  - `MAYA_NC_REPEATABLE=1` (**v1.2.32+**): Same as `--repeatable` (off by default, zero speed cost to default runs). Freezes `draft_policy` to its fixed cost curve, uses fixed prefill stage cost seeds, skips `MAYA_NC_BW_PROBE`, and disables runtime expert promotion/rebalancing/hot-swapping.
   - `MAYA_NC_CPU_FLOW=0` (**v1.2.31+**): Use the two-pass CPU-lane path (all up bands, then all down bands) instead of the default single-socket flow pipeline (`1`). Useful on multi-core CPUs where the flow pipeline decodes slowly; outputs match the default.
   - `MAYA_NC_KV_AUTO_THRESHOLD`: Token threshold for `--kv auto` F16 → Q8 conversion (default `524288`).
   - `MAYA_NC_TP`: Control tensor parallelism on multi-GPU setups (`0` forces layer split, `1` enables TP).
   - `MAYA_NC_CPU_MOE`: Override automatic CPU-lane vs. PCIe expert streaming (`0` disables CPU MoE).
   - `MAYA_NC_HOT_SWAP`: Enable/disable dynamic hot-expert VRAM swapping (default `1` when staging).
   - `MAYA_NC_P2P_PROBE`: Control multi-GPU P2P round-trip probing.
-  - `MAYA_Q4_SLOT_KEEP=1`: Session parking across requests/restarts — **CPU backend only until v1.2.32** (GPU backend `state_io` is not yet implemented).
+  - `MAYA_NC_SLOT_KEEP=1` (plus `MAYA_NC_SLOT_CAP`, `MAYA_NC_SLOT_MIN`, `MAYA_NC_SLOT_MIB`, `MAYA_NC_SLOT_FILE`, `MAYA_NC_SLOT_FILE_MIB`; `MAYA_Q4_SLOT_*` aliases also accepted): Park idle conversations (KV cache + GDP recurrent state + restore points) in RAM on session switches and persist to `.ncslots` on disk across restarts (CPU, CUDA, HIP, and SYCL backends).
   - `id_slot`: Supported in API requests when running with `--parallel N` (**v1.2.31+**).
 
 ### `maya-qwen4moe` (Qwen4-35B-A3B)
@@ -319,7 +322,6 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 
 ## Known Current Limitations
 
-- **`maya-nemochonk` session parking (`MAYA_Q4_SLOT_KEEP=1`):** Supported on the CPU backend today; GPU session parking (`state_io` on CUDA/HIP/SYCL) is planned for **v1.2.32**.
 - **`id_slot` API slot pinning (v1.2.31+):** Currently supported on `maya-nemochonk` only; requests specifying `id_slot >= 0` on other engines return a clear HTTP 400 error rather than silently ignoring the slot.
 - **`--parallel N` restrictions:** Supported on GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash (disables KV streaming and DSpark while `N > 1`), Inkling 2 Mini (single-GPU all-VRAM only; disables drafting while `N > 1`), Qwen4-35B-A3B, and Mistral 5 Nano. Hy4-Flash, Ling-3.2-air, Inkling 2 Small, and Qwen-3.8-Flash-Next serve one request at a time.
 - **Intel Arc (`--backend intel`):** Discrete Arc GPUs (A/B-series, >=8 GB) only; integrated Intel graphics are not supported. On Linux/WSL2, `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` is auto-enabled by `maya.py` and `serve/server.py`.

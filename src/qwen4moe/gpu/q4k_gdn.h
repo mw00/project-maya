@@ -286,8 +286,8 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
             }
         }
     };
-    auto store_kq_batch = [&](int half, const float (&src)[PF]) {
-        float * out = kq + (size_t) half * (size_t) KQS;
+    auto store_kq_batch = [&](int pp, const float (&src)[PF]) {
+        float * out = kq + (size_t) pp * (size_t) KQS;
         Q4_UNROLL
         for (int p = 0; p < PF; ++p) {
             const int idx = tid + p * NT;
@@ -296,10 +296,10 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
             }
         }
     };
-    auto stage_gb = [&](int half, int t_base) {
+    auto stage_gb = [&](int pp, int t_base) {
         if (tid < TB) {
             const int tt = t_base + tid;
-            float *   gh = gb + half * (2 * TB);
+            float *   gh = gb + pp * (2 * TB);
             gh[tid]      = tt < T ? q4x_expf(a.g[(size_t) tt * (size_t) a.Hv + h]) : 0.0f;
             gh[TB + tid] = tt < T ? a.beta[(size_t) tt * (size_t) a.Hv + h] : 0.0f;
         }
@@ -311,7 +311,7 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
     stage_gb(0, 0);
     q4_sync(it);
 
-    int half = 0;
+    int pp = 0;
     for (int t0 = 0; t0 < T; t0 += TB) {
         const int n_tok = q4_min(TB, T - t0);
         const int tn    = t0 + TB;
@@ -324,8 +324,8 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
             vb[b] = b < n_tok ? a.x[(size_t) (t0 + b) * (size_t) cd + 2 * kd + h * S + j] : 0.0f;
         }
 
-        const float * cur_kq = kq + (size_t) half * (size_t) KQS;
-        const float * cur_gb = gb + half * (2 * TB);
+        const float * cur_kq = kq + (size_t) pp * (size_t) KQS;
+        const float * cur_gb = gb + pp * (2 * TB);
         for (int b = 0; b < n_tok; ++b) {
             const float * kk = cur_kq + (size_t) b * (size_t) (2 * S) + l * R;
             const float * qq = kk + S;
@@ -369,11 +369,11 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
         }
 
         if (tn < T) {
-            const int nxt = half ^ 1;
+            const int nxt = pp ^ 1;
             store_kq_batch(nxt, pf);
             stage_gb(nxt, tn);
             q4_sync(it);
-            half = nxt;
+            pp = nxt;
         }
     }
     Q4_UNROLL
@@ -670,6 +670,7 @@ Q4_DEV void q4k_gdn_wy_state(const q4_item & it, unsigned char * lds, const q4a_
     }
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: host checks; the kernels go on below
 // ---------------------------------------------------------------------------------------------------------------
 // host checks (the launchers call them before anything is queued)
 
@@ -717,6 +718,7 @@ inline void q4a_check_gdn(const q4a_gdn & a, const char * what) {
                         ", S " + std::to_string(a.S) + ", dc " + std::to_string(a.dc) + ")");
     }
 }
+#endif  // !__METAL_VERSION__
 
 
 // ---------------------------------------------------------------------------------------------------------------

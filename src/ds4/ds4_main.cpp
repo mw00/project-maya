@@ -467,6 +467,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     const long long pos0 = rl.on() ? (long long) m.pos() : 0;
     if (rl.on()) rl.made = -1;
     if (drafter) {
+        if (dc != nullptr) dc->alone.set_context(m.pos());
         std::vector<int> drafts;
         std::vector<float> conf;
         // (the lookup's proposal first: with one, the drafter makes its first row even past the cut - the lazy head
@@ -502,20 +503,20 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         // the round's cut for the lazy drafter: the drafts-cost window keeps the drafts under the floor alone (no
         // running product), the plain cut the product too
         const bool dc_win = dc != nullptr && cum_min < 0;
+        const float eff_conf = conf_min >= 0.0f ? conf_min : 0.5f;
         if (!dc_win && cum_min < 0) cum_min = dspark_cum_default();
         const int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
         const double td = now_ms();
-        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
+        if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, eff_conf,
                      dc_win ? 0.0f : cum_min, k > 0 ? 1 : 0))
             return false;
         if (lk != nullptr) lk->draft_ms = lk->draft_ms > 0.0 ? 0.9 * lk->draft_ms + 0.1 * (now_ms() - td) : now_ms() - td;
         const int made = (int) drafts.size();
         int keep = 0;
-        if (dc != nullptr) dc->alone.set_context(m.pos());
         if (dc != nullptr && cum_min < 0) {   // (the drafts under the floor; of those, the window that pays best)
             int n = 0;
             while (n < (int) drafts.size() && n < room - 1 && n < maya::spec::DraftPolicy::kMaxT - 1 &&
-                   conf[(size_t) n] >= conf_min)
+                   conf[(size_t) n] >= eff_conf)
                 ++n;
             double q[maya::spec::DraftPolicy::kMaxT];
             dc->alone.chain(conf.data(), n, q);
@@ -523,7 +524,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         } else {
             if (cum_min < 0) cum_min = dspark_cum_default();
             float cum = 1.0f;
-            while (keep < (int) drafts.size() && keep < room - 1 && conf[(size_t) keep] >= conf_min &&
+            while (keep < (int) drafts.size() && keep < room - 1 && conf[(size_t) keep] >= eff_conf &&
                    (cum *= conf[(size_t) keep]) >= cum_min)
                 ++keep;
         }
@@ -538,24 +539,54 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                     drafts.assign(lk->buf.begin(), lk->buf.begin() + keep);
                     from_lk = true;
                 }
+            } else if (k > 0 && match >= 4 && lk->buf[0] != drafts[0]) {
+                m.set_tree_lookup(lk->buf.data(), k, match);
             }
         }
+        // Suffix-extend DSpark chain when [..hist, tok, d0..d_{keep-1}] matches an earlier suffix (opt-in: DS4_SFX_EXT=1).
+        static const bool sfx_ext_on = [] {
+            const char* e = ds4_env("DS4_SFX_EXT");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        bool sfx_extended = false;
+        if (sfx_ext_on && lk != nullptr && !from_lk && !m.drafts_sampled() && keep >= 3 &&
+            keep < std::min(room, m.verify_max()) - 1 && (int) conf.size() >= keep && conf[(size_t) (keep - 1)] >= 0.55f) {
+            int32_t ext_buf[16];
+            int ext_match = 0;
+            const int max_ext = std::min(std::min(room, m.verify_max()) - 1 - keep, 4);
+            const int ek = lk->sfx.propose_after(drafts.data(), keep, max_ext, ext_buf, ext_match);
+            if (ek > 0 && ext_match >= 4) {
+                drafts.resize((size_t) keep);
+                for (int i = 0; i < ek; ++i) drafts.push_back(ext_buf[i]);
+                keep += ek;
+                sfx_extended = true;
+            }
+        }
+        // When DS4_TREE_SPEC is active and DraftCost cut keep==0, verify the tree only if room allows a branch.
+        if (keep == 0 && room > 1 && !from_lk && !drafts.empty() && temperature <= 0.0f && m.has_tree_draft()) keep = 1;
         if (keep > 0) {
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
-            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            std::vector<int> acc_toks;
+            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, &acc_toks, room))
+                return false;
             if (rl.on()) rl.note(pos0, from_lk, from_lk ? keep : made, keep, acc, conf);
             counter += (unsigned long long) acc + 1;
-            for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
+            if ((int) acc_toks.size() == acc) {
+                for (int i = 0; i < acc; ++i) out.push_back(acc_toks[(size_t) i]);
+            } else {
+                for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
+            }
             out.push_back(next);
-            offered = keep;
+            offered = m.last_verify_was_tree() ? (m.last_verify_T() - 1) : keep;
             accepted = acc;
-            if (dc != nullptr) {   // (the round's time by its rows, the lookup's windows too; DSpark's drafts' verdicts)
-                dc->alone.observe_cost(keep + 1, now_ms() - t0);
-                if (!from_lk) dc->alone.observe_drafts(conf.data(), keep, acc);
+            if (dc != nullptr) {   // (the round's time by its true rows; DSpark's drafts' verdicts when linear)
+                dc->alone.observe_cost(m.last_verify_T(), now_ms() - t0);
+                if (!from_lk && !sfx_extended && !m.last_verify_was_tree())
+                    dc->alone.observe_drafts(conf.data(), keep, acc);
             }
             if (lk != nullptr) {
-                lk->policy.observe(from_lk, keep + 1, acc, match, now_ms() - t0);
+                lk->policy.observe(from_lk, m.last_verify_T(), acc, match, now_ms() - t0);
                 if (from_lk) {
                     ++lk->windows;
                     lk->offered += keep;
@@ -1828,7 +1859,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), r.ids.size());
             std::fflush(stdout);
             m.set_images({});
-            m.reset();
+            if (!m.broken()) m.reset();
             held.clear();
             return false;
         }
@@ -2046,9 +2077,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.set_progress(nullptr);
         if (stopped || (!ok && m.cancelled())) {
             m.set_images({});
-            const bool back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
+            const bool back = !m.broken() && from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
             if (!back) {
-                m.reset();
+                if (!m.broken()) m.reset();
                 held.clear();
             }
             std::fprintf(stderr, "maya ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
@@ -2065,7 +2096,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             end_note();
             std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), total);
             std::fflush(stdout);
-            m.reset();
+            if (!m.broken()) m.reset();
             held.clear();
             return false;
         }
@@ -2701,10 +2732,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 fault_why = err;
             }
+            bool sample_failed = false;
             for (size_t i = 0; i < pg.acts.size(); ++i) {
                 Act& a = *pg.acts[i];
                 a.inflight = false;
-                if (!ok) {
+                if (!ok || sample_failed) {
                     a.finish = "cancel";
                     a.done = true;
                     continue;
@@ -2713,6 +2745,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 m.set_logprobs(a.r.logprobs, pg.closing[i] ? a.r.think_end : -1);
                 a.tok = m.pipe_sample(pg.slot, (int) i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
                                       a.counter++);
+                if (a.tok < 0) {
+                    sample_failed = true;
+                    if (fault_why.empty()) fault_why = "pipelined sampling failed";
+                    for (size_t j = 0; j <= i; ++j) {
+                        pg.acts[j]->finish = "cancel";
+                        pg.acts[j]->done = true;
+                    }
+                    continue;
+                }
                 if (pg.closing[i]) a.tok = a.r.think_end;
                 a.cool = false;
             }
@@ -2974,8 +3015,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const int room = rooms[(size_t) i];
                     std::vector<int>& d = drafts[(size_t) i];
                     const std::vector<float>& conf = confs[(size_t) i];
-                    const float cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
+                    const float raw_cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
                     if (sp != nullptr && a.r.cum < 0) {
+                        const float cmin = raw_cmin >= 0.0f ? raw_cmin : 0.05f;
                         int n = 0;
                         while (n < (int) d.size() && n < room_all[(size_t) i] - 1 &&
                                n < maya::spec::DraftPolicy::kMaxT - 1 && conf[(size_t) n] >= cmin)
@@ -2988,6 +3030,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         pix.push_back(i);
                         continue;
                     }
+                    const float cmin = raw_cmin >= 0.0f ? raw_cmin : 0.5f;
                     const float cum_min = a.r.cum >= 0 ? a.r.cum : dspark_cum_default();
                     int keep = 0;
                     float cum = 1.0f;
@@ -4191,6 +4234,7 @@ int main(int argc, char** argv) {
     int n = 0, window = 16, suffix_draft = 3;
     int graphs_check = 0;   // (--graphs-check N: the same-state graphs check - decode N eager, restore, N replayed)
     bool spec = true;
+    bool dspark_conf_set = false;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
@@ -4226,10 +4270,10 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = val("--pack");
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
-        } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
-        else if (a == "--reserve-mib") o.reserve_mib = std::atoll(val("--reserve-mib").c_str()), o.reserve_given = true;
-        else if (a == "--vram-experts") o.vram_experts = std::atof(val("--vram-experts").c_str());
-        else if (a == "--cpu-threads") o.cpu_threads = std::atoi(val("--cpu-threads").c_str());
+        } else if (a == "--max-context") o.max_context = (int64_t) num("--max-context", 1, 1e12, true);
+        else if (a == "--reserve-mib") o.reserve_mib = (int64_t) num("--reserve-mib", 0, 1e8, true), o.reserve_given = true;
+        else if (a == "--vram-experts") o.vram_experts = num("--vram-experts", 0, 1e4, false);
+        else if (a == "--cpu-threads") o.cpu_threads = (int) num("--cpu-threads", 0, 100000, true);
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
         else if (a == "--eos") eos = val("--eos");
         else if (a == "--no-expert-cache") o.expert_cache = false;
@@ -4244,13 +4288,13 @@ int main(int argc, char** argv) {
             o.dspark = v != "none";   // none: not even loaded
             dspark_on_asked = v == "on";
             dspark_set = true;
-        } else if (a == "--dspark-conf") o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
+        } else if (a == "--dspark-conf") { o.dspark_conf = (float) num("--dspark-conf", 0, 1, false); dspark_conf_set = true; }
         else if (a == "--suffix-draft") suffix_draft = std::max(0, std::atoi(val("--suffix-draft").c_str()));
         else if (a == "--tp") {
-            o.tp = std::max(1, std::atoi(val("--tp").c_str()));
+            o.tp = (int) num("--tp", 1, 64, true);
             o.tp_given = true;   // (asked for: a width the pack's shapes do not split in is an error, not a quiet fall-back)
         }
-        else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
+        else if (a == "--prefill-chunk") o.prefill_chunk = (int) num("--prefill-chunk", 0, 1e9, true);
         else if (a == "--threads") o.threads = val("--threads") != "off";
         else if (a == "--vision") o.vision = val("--vision") != "off";
         else if (a == "--mmap-experts") {
@@ -4274,7 +4318,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.ssd_policy = v == "lfu" ? 1 : 0;
-        } else if (a == "--experts") o.experts = std::max(1, std::atoi(val("--experts").c_str()));
+        } else if (a == "--experts") o.experts = (int) num("--experts", 1, 256, true);
         else if (a == "--images") images = val("--images");
         else if (a == "--encode-image") enc_rgb = val("--encode-image");
         else if (a == "--dump-image") enc_out = val("--dump-image");
@@ -4495,9 +4539,11 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    const float eff_dspark_conf = o.dspark_conf;
+    (void) dspark_conf_set;
     if (serve_mode) {
         g_vram_gpus = o.gpus;
-        return serve(m, eos, spec, o.dspark_conf, o.pack, lk.get(), dc.get(), o.repeatable);
+        return serve(m, eos, spec, eff_dspark_conf, o.pack, lk.get(), dc.get(), o.repeatable);
     }
     if (!prof_run.empty()) return profile_run(m, prof_run, o.profile_out);
     if (!spec_eval_path.empty()) return spec_eval(m, spec_eval_path, n > 0 ? n : 256, temp, cli_seed);
@@ -4721,6 +4767,7 @@ int main(int argc, char** argv) {
             // T=3 window's every replay), the resting steps (a T=1 window's), one after another: both stretches
             // see the same proposals from the same state, and every kind of window the replay will ever meet
             toks_out.clear();
+            if (lk) lk->start(m.tokens());
             int tok = tok0;   // (both stretches start from the state's own next token, not a sample)
             if (tok < 0) return false;
             std::vector<int> got;
@@ -4801,7 +4848,7 @@ int main(int argc, char** argv) {
             if (got.empty()) {
                 int off = 0, acc = 0;
                 const bool try_spec = spec && !cool;
-                if (!round(m, tok, n - (int) out.size(), try_spec, o.dspark_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
+                if (!round(m, tok, n - (int) out.size(), try_spec, eff_dspark_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
                            cli_seed, counter, got, off, acc, err, -1.0f, lk.get(), dc.get())) {
                     std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
                     return 1;

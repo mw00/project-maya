@@ -483,7 +483,9 @@ function UpdateCard() {
   if (!w && (!u || !u.enabled)) return null;
   const latest = (u && u.latest) || {}, state = u && u.state;
   const when = u && u.checked ? new Date(u.checked * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "";
-  const notes = latest.url ? html`<a class="btn btn--secondary btn--sm" href=${latest.url} target="_blank" rel="noopener">What's new</a>` : null;
+  const safeUrl = latest.url && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/tag\/v?\d+\.\d+\.\d+$/i.test(latest.url)
+    ? latest.url : null;
+  const notes = safeUrl ? html`<a class="btn btn--secondary btn--sm" href=${safeUrl} target="_blank" rel="noopener">What's new</a>` : null;
   const again = (label) => html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => loadUpdate(true)}>${label}</button>`;
   let tone = "", icon = "info", title, text = "", how = "", acts = null;
   if (w || (state && state.state === "updating")) {
@@ -497,27 +499,23 @@ function UpdateCard() {
     title = "The update did not happen";
     text = state.error || "";
     acts = html`${notes}${u.can_update ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${startUpdate}>Try again</button>` : null}`;
+  } else if (u.error) {
+    icon = "warning";
+    title = "Couldn't check for updates";
+    text = `${u.error}. Project Maya v${u.current || "?"} is running.`;
+    if (u.by_hand) how = `Update by hand: ${u.by_hand}.`;
+    acts = again("Try again");
   } else if (u.newer) {
     tone = "accent"; icon = "download";
     title = `Project Maya v${latest.version} is out`;
     text = latest.summary || "";
     if (!u.can_update) how = `Update by hand: ${u.by_hand}. This page can't, because ${u.blocker}.`;
     acts = html`${notes}${u.can_update ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${startUpdate}>Update to v${latest.version}</button>` : null}`;
-  } else if (u.error) {
-    icon = "warning";
-    title = "Couldn't check for updates";
-    text = `${u.error}. Project Maya v${u.current || "?"} is running.`;
-    acts = again("Try again");
   } else if (u.latest) {
     tone = "ok"; icon = "check";
     title = "Up to date";
     text = `v${u.current} is the latest release. Checked on GitHub${when ? ` at ${when}` : ""}.`;
     acts = again("Check again");
-  } else if (eng.engine_kind === "nemochonk") {
-    const cpu = nemochonkOnCpu(eng), t = eng.kv_type || (cpu ? "f32" : eng.kv);
-    kv = `${{f32: "32-bit (FP32)", f16: "16-bit (F16)", q8: "8-bit (Q8)"}[t] || t}, ` +
-         `${cpu ? `in RAM${eng.kv_type ? "" : ", as the CPU backend keeps it whatever --kv says"}` : "all in VRAM"}` +
-         " (8 attention layers; the other 40 keep a fixed-size state)";
   } else {
     title = "Checking for updates…";
   }

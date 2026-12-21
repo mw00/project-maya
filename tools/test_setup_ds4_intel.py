@@ -156,7 +156,10 @@ class AheadOfTime(unittest.TestCase):
                            ("Intel(R) Arc(TM) A770 Graphics", "intel_gpu_acm_g10"),
                            ("Intel(R) Arc(TM) A580 Graphics", "intel_gpu_acm_g10"),
                            ("Intel(R) Arc(TM) A380 Graphics", "intel_gpu_acm_g11"),
+                           ("Intel(R) Arc(TM) Pro B70 Graphics", "intel_gpu_bmg_g31"),
+                           ("Intel(R) Arc(TM) Pro B65 Graphics", "intel_gpu_bmg_g31"),
                            ("Intel Arc (Battlemage, e20b)", "intel_gpu_bmg_g21"),
+                           ("Intel Arc (Battlemage, e223)", "intel_gpu_bmg_g31"),
                            ("Intel Arc (Alchemist, 56a0)", "intel_gpu_acm_g10"),
                            ("Intel(R) UHD Graphics 770", None)):
             self.assertEqual(maya.intel_ds4_aot_target({"gpus": [{"name": name}]}), want, name)

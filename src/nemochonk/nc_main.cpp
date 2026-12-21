@@ -79,6 +79,9 @@ const char * const USAGE =
     "  --reserve-gb F           VRAM kept free on each card\n"
     "  --expert-cache auto|N    MiB of VRAM for routed experts (default: auto; 0: offload all)\n"
     "  --ram-gb N               GiB of pinned RAM for offloaded experts (default: auto; 0: SSD tier)\n"
+    "  --rhelper NAME           attach to a cross-vendor CUDA/HIP remote helper over POSIX SHM (Linux)\n"
+    "  --rhelper-serve NAME     run as an experts-only CUDA/HIP remote helper serving SHM NAME (Linux)\n"
+    "  --rhelper-mode M         remote helper expert placement: auto (default), cold, or hot\n"
     "  --cpu-threads N          CPU threads (default: physical cores)\n"
     "  --prefill-chunk N        prompt tokens per step (default 4096)\n"
     "  --prefill auto|N         the same (auto: 4096)\n"
@@ -96,7 +99,7 @@ const char * const USAGE =
     "  -n, --n-predict N        tokens to write (default 16)\n"
     "  --dump-logits F          write the logits rows (u32 n_vocab, u32 0, then float32 rows)\n"
     "  --temperature T, --top-p P, --top-k N, --min-p P, --seed N, --greedy, --print-text, --no-stop\n"
-    "  --repeatable             accepted (CPU is deterministic)\n"
+    "  --repeatable             deterministic mode across starts (fixed draft policy + prefill seeds; or MAYA_NC_REPEATABLE=1)\n"
     "  --info                   print what the model loader sees and exit\n"
     "  --backends               the compute backends this build carries, then exit\n"
     "  --version, --help        the version and Attribution Notice, or this text, then exit\n"
@@ -133,6 +136,10 @@ struct args {
     double      reserve_gb = 0.0;
     int64_t     expert_cache_mib = -1;
     int64_t     ram_gb = -1;
+    std::string rhelper;
+    std::string rhelper_serve;
+    std::string rhelper_mode = "auto";
+    bool        backend_given = false;
     bool        eos_given = false;
     std::vector<int32_t> eos;
     std::string ablate_file;
@@ -145,7 +152,7 @@ struct args {
     std::string dump_logits;
     std::string temperature_s;
     float       temperature = 0.0f;
-    bool        greedy = false, print_text = false, no_stop = false;
+    bool        greedy = false, print_text = false, no_stop = false, repeatable = false;
     nc::sampling_params sp;
     uint64_t    seed = 0;
     bool        seed_given = false;
@@ -274,6 +281,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--backend") {
             if (!value(v) || (v != "cpu" && v != "cuda" && v != "hip" && v != "sycl")) { return "--backend needs cpu, cuda, hip or sycl"; }
             a.backend = v;
+            a.backend_given = true;
         } else if (f == "--cpu-threads") {
             if (!value(v) || !to_int(v, 1, 4096, n)) { return "--cpu-threads needs a number from 1 up"; }
             a.cpu_threads = (int) n;
@@ -341,6 +349,13 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--ram-gb") {
             if (!value(v) || !to_int(v, 0, 1 << 20, n)) { return "--ram-gb needs GiB >= 0"; }
             a.ram_gb = n;
+        } else if (f == "--rhelper") {
+            if (!value(a.rhelper) || a.rhelper.empty()) { return "--rhelper needs a shared memory name"; }
+        } else if (f == "--rhelper-serve") {
+            if (!value(a.rhelper_serve) || a.rhelper_serve.empty()) { return "--rhelper-serve needs a shared memory name"; }
+        } else if (f == "--rhelper-mode") {
+            if (!value(v) || (v != "auto" && v != "cold" && v != "hot")) { return "--rhelper-mode needs auto, cold, or hot"; }
+            a.rhelper_mode = v;
         } else if (f == "--eos") {
             if (!value(v) || !to_ids(v, a.eos)) { return "--eos needs token ids: <id>,<id>,..."; }
             a.eos_given = true;
@@ -376,7 +391,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
         } else if (f == "--greedy") { a.greedy = true; }
         else if (f == "--print-text") { a.print_text = true; }
         else if (f == "--no-stop") { a.no_stop = true; }
-        else if (f == "--repeatable") { /* accepted */ }
+        else if (f == "--repeatable") { a.repeatable = true; }
         else if (f == "--ablate") {
             if (!value(a.ablate_file) || a.ablate_file.empty()) { return "--ablate needs a file"; }
         } else if (f == "--ablate-default") {
@@ -427,6 +442,19 @@ int64_t env_i64(const char * name, int64_t lo, int64_t hi, int64_t def) {
     say(std::string("maya-nemochonk: WARNING - ") + name + "=" + e + " is not a number in range: using " +
         std::to_string(def));
     return def;
+}
+
+int64_t env_i64_alias(const char * primary, const char * fallback, int64_t lo, int64_t hi, int64_t def) {
+    const char * e = std::getenv(primary);
+    if (e && *e) { return env_i64(primary, lo, hi, def); }
+    return env_i64(fallback, lo, hi, def);
+}
+
+const char * env_str_alias(const char * primary, const char * fallback) {
+    const char * e = std::getenv(primary);
+    if (e && *e) { return e; }
+    e = std::getenv(fallback);
+    return (e && *e) ? e : nullptr;
 }
 
 int32_t greedy_pick(const float * logits, uint32_t n_vocab) {
@@ -493,6 +521,18 @@ int run(int argc, char ** argv) {
     args a;
     const std::string bad = parse_args(argc, argv, a);
     if (!bad.empty()) { return fail(bad, 2); }
+    if (a.rhelper.empty()) {
+        if (const char * e = std::getenv("MAYA_NC_RHELPER"); e && *e) { a.rhelper = e; }
+    }
+    if (a.rhelper_serve.empty()) {
+        if (const char * e = std::getenv("MAYA_NC_RHELPER_SERVE"); e && *e) { a.rhelper_serve = e; }
+    }
+    if (a.rhelper_mode == "auto") {
+        if (const char * e = std::getenv("MAYA_NC_RHELPER_MODE"); e && *e) {
+            const std::string m(e);
+            if (m == "auto" || m == "cold" || m == "hot") { a.rhelper_mode = m; }
+        }
+    }
     if (a.help) { std::cout << USAGE << ATTRIBUTION_NOTICE << "\n"; std::cout.flush(); return 0; }
     if (a.version) {
         std::cout << "maya-nemochonk " << nc::engine_version() << "\n" << ATTRIBUTION_NOTICE << "\n";
@@ -623,8 +663,11 @@ int run(int argc, char ** argv) {
         return 0;
     }
     if (a.model.empty()) { return fail("--model <file.gguf> is needed", 2); }
-    if (!a.serve && !a.info && !a.ids_mode) {
-        return fail("nothing to do: give --serve, --info or --ids/--tokens", 2);
+    if (!a.rhelper_serve.empty() && !a.rhelper.empty()) {
+        return fail("--rhelper and --rhelper-serve cannot be used together", 2);
+    }
+    if (!a.serve && !a.info && !a.ids_mode && a.rhelper_serve.empty()) {
+        return fail("nothing to do: give --serve, --info, --rhelper-serve or --ids/--tokens", 2);
     }
     if (a.ids_mode && (a.serve || a.info)) {
         return fail("--ids/--tokens is a one-shot run of its own: not with --serve or --info", 2);
@@ -715,6 +758,37 @@ int run(int argc, char ** argv) {
         return 0;
     }
 
+    if (!a.rhelper_serve.empty()) {
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+        if (a.backend_given) {
+#if defined(NC_WITH_CUDA)
+            if (a.backend != "cuda") {
+                return fail("the " + a.backend + " backend is not built into this maya-nemochonk", 2);
+            }
+#elif defined(NC_WITH_HIP)
+            if (a.backend != "hip") {
+                return fail("the " + a.backend + " backend is not built into this maya-nemochonk", 2);
+            }
+#endif
+        }
+        try {
+            nc::cuda_backend_options c;
+            c.devices          = a.gpus;
+            c.vram_reserve_set = a.reserve_gb_given;
+            c.vram_reserve     = (uint64_t) ((a.reserve_gb_given ? a.reserve_gb : 0.4) * (double) (1ull << 30));
+            c.expert_cache_mib = a.expert_cache_mib;
+            c.discrete_only    = a.discrete_only;
+            c.gpu_arch         = a.gpu_arch;
+            c.mtp              = m->has_mtp();
+            return nc::run_cuda_rhelper_serve(*m, c, a.rhelper_serve);
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+#else
+        return fail("cross-vendor remote helper (--rhelper-serve) is supported for CUDA and HIP builds only", 2);
+#endif
+    }
+
     int threads = a.cpu_threads > 0 ? a.cpu_threads : nc::physical_core_count();
     int64_t ctx = a.max_context;
     if (ctx == 0) {
@@ -735,9 +809,17 @@ int run(int argc, char ** argv) {
                              (a.drafting == "lookup" || a.drafting == "mtp+lookup" || a.drafting == "on" ||
                               a.drafting == "auto");
 
+    const bool repeatable = a.repeatable || (env_i64("MAYA_NC_REPEATABLE", 0, 1, 0) != 0);
+    if (repeatable) {
+        say("maya-nemochonk: repeatable mode enabled (--repeatable / MAYA_NC_REPEATABLE=1)");
+    }
+
     std::unique_ptr<nc::backend> be;
     try {
         if (a.backend == "cpu") {
+            if (!a.rhelper.empty()) {
+                return fail("--rhelper is supported for CUDA and HIP backends only", 2);
+            }
             nc::cpu_backend_options c;
             c.n_threads = threads;
             c.n_ctx = ctx;
@@ -780,6 +862,12 @@ int run(int argc, char ** argv) {
             c.discrete_only = a.discrete_only;
             c.gpu_arch = a.gpu_arch;
             c.n_threads = a.cpu_threads;
+            c.repeatable = repeatable;
+            if (!a.rhelper.empty() && a.backend == "sycl") {
+                return fail("--rhelper is supported for CUDA and HIP backends only", 2);
+            }
+            c.rhelper_name = a.rhelper;
+            c.rhelper_mode = a.rhelper_mode;
             be = nc::make_cuda_backend(*m, c);
 #endif
         }
@@ -1060,14 +1148,14 @@ int run(int argc, char ** argv) {
     const int64_t  every = env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
     const int64_t  written = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
     const bool     no_reuse = env_i64("MAYA_Q4_NO_REUSE", 0, 1, 0) == 1;
-    const bool     keep_on = env_i64("MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
-    const int      keep_cap = (int) env_i64("MAYA_Q4_SLOT_CAP", 0, 64, 4);
-    const int64_t  keep_min = env_i64("MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
-    const int64_t  keep_mib = env_i64("MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
-    const int64_t  file_mib = env_i64("MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
+    const bool     keep_on = env_i64_alias("MAYA_NC_SLOT_KEEP", "MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
+    const int      keep_cap = (int) env_i64_alias("MAYA_NC_SLOT_CAP", "MAYA_Q4_SLOT_CAP", 0, 64, 4);
+    const int64_t  keep_min = env_i64_alias("MAYA_NC_SLOT_MIN", "MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
+    const int64_t  keep_mib = env_i64_alias("MAYA_NC_SLOT_MIB", "MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
+    const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
-    const char *   file_env = std::getenv("MAYA_Q4_SLOT_FILE");
-    const std::string keep_file = file_env && *file_env ? std::string(file_env) : a.model + ".ncslots";
+    const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
+    const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
 
     nc::serve_options so;
     so.arch = hp.arch;
@@ -1078,6 +1166,8 @@ int run(int argc, char ** argv) {
     so.draft.min_p = a.spec_min_p;
     so.draft.min_p_explicit = a.spec_min_p_given;
     so.draft.adaptive = (env_i64("MAYA_NC_DRAFT_POLICY", 0, 1, 1) != 0);
+    so.draft.progressive_conf = !repeatable && (env_i64("MAYA_NC_DRAFT_PROG_CONF", 0, 1, 0) != 0);
+    so.repeatable = repeatable;
     const int64_t env_spec_max = env_i64("MAYA_NC_SPEC_MAX", 1, nc::SPEC_MAX, 0);
     if (env_spec_max > 0) {
         so.draft.window = (int32_t) env_spec_max;
@@ -1127,6 +1217,12 @@ int run(int argc, char ** argv) {
              "context %lld, kv %s (%s) %.2f GiB at the full context",
              snaps, (long long) mib_val, (long long) every, (long long) ctx, a.kv.c_str(), bi.kv_type.c_str(),
              (double) bm.kv_per_input * (double) ctx / (1u << 30)));
+    if (keep_on) {
+        say(strf("maya-nemochonk: env MAYA_NC_SLOT_KEEP=1 MAYA_NC_SLOT_CAP=%d MAYA_NC_SLOT_MIN=%lld "
+                 "MAYA_NC_SLOT_MIB=%lld MAYA_NC_SLOT_FILE=%s MAYA_NC_SLOT_FILE_MIB=%lld (state_io=%d)",
+                 keep_cap, (long long) keep_min, (long long) keep_mib, keep_file.c_str(),
+                 (long long) file_mib, be->state_io() ? 1 : 0));
+    }
     try {
         nc::serve_session s(*be, so, std::cin, std::cout, std::cerr);
         const int rc = s.run();

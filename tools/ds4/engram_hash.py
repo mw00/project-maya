@@ -92,6 +92,11 @@ def compressed_token_map(tokenizer_json: str) -> tuple[np.ndarray, int]:
     from tokenizers import Regex, Tokenizer, normalizers
 
     tok = Tokenizer.from_file(str(tokenizer_json))
+    if not hasattr(tok, "get_vocab_size"):
+        raise RuntimeError(
+            "the installed `tokenizers` package (1.0+) removed Tokenizer.get_vocab_size and "
+            "normalizers.Sequence.normalize_str; install `tokenizers<1` (pip install 'tokenizers<1')"
+        )
     sentinel = ""
     norm = normalizers.Sequence([
         normalizers.NFKC(), normalizers.NFD(), normalizers.StripAccents(), normalizers.Lowercase(),

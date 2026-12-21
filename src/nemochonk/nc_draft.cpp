@@ -280,7 +280,8 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
                 }
                 ++out.steps_run;
                 any_step = true;
-                if (i >= q.n_free && p_top < q.p_min) {
+                const float eff_p_min = sampled_mtp_step_min_p(i, q.p_min, q.progressive_conf);
+                if (i >= q.n_free && p_top < eff_p_min) {
                     break;
                 }
                 if (!q.q_smp->distribution_nucleus(tn, dist)) {
@@ -318,7 +319,8 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
             }
             ++out.steps_run;
             rows = true;
-            if (i >= q.n_free && p_top < q.p_min) {
+            const float eff_p_min = sampled_mtp_step_min_p(i, q.p_min, q.progressive_conf);
+            if (i >= q.n_free && p_top < eff_p_min) {
                 break;
             }
             q.q_smp->distribution(row.data(), dist);
@@ -530,6 +532,75 @@ void lookup_drafter::propose(const draft_query & q, draft_proposal & out) {
     }
 }
 
+void lookup_drafter::propose_after(const int32_t * tail, size_t n_tail, int32_t n_max,
+                                   std::vector<int32_t> & ext, int32_t & match_len) const {
+    ext.clear();
+    match_len = 0;
+    if (n_max <= 0 || n_tail == 0 || table_.empty()) {
+        return;
+    }
+    const size_t N   = toks_.size();
+    const size_t tot = N + n_tail;
+    if (tot < (size_t) m_ + 1u) {
+        return;
+    }
+    auto at = [&](size_t idx) -> int32_t {
+        return idx < N ? toks_[idx] : tail[idx - N];
+    };
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (size_t i = tot - (size_t) m_; i < tot; ++i) {
+        h ^= (uint64_t) (uint32_t) at(i) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+    }
+    const uint64_t k = h | 1ull;
+    size_t         p = (size_t) (k & mask_);
+    int32_t        head = -1;
+    for (;;) {
+        const slot & s = table_[p];
+        if (s.key == 0) {
+            return;
+        }
+        if (s.key == k) {
+            head = s.pos;
+            break;
+        }
+        p = (p + 1u) & mask_;
+    }
+    constexpr int CAND_MAX  = 64;
+    constexpr int MATCH_MAX = 64;
+    int64_t       best      = -1;
+    int           best_len  = 0;
+    int           n_cand    = 0;
+    const int64_t e         = (int64_t) tot - 1;
+    for (int64_t c = head; c >= 0 && n_cand < CAND_MAX; c = prev_[(size_t) c]) {
+        int len = 0;
+        while (len < MATCH_MAX && c - len >= 0 && toks_[(size_t) (c - len)] == at((size_t) (e - len))) {
+            ++len;
+        }
+        if (len < m_) {
+            continue;
+        }
+        ++n_cand;
+        if (len > best_len) {
+            best_len = len;
+            best     = c;
+        }
+    }
+    if (best < 0 || best_len < 4) {
+        return;
+    }
+    match_len       = best_len;
+    const int64_t d = e - best;
+    if (d <= 0) {
+        return;
+    }
+    ext.resize((size_t) n_max);
+    for (int i = 0; i < n_max; ++i) {
+        ext[(size_t) i] = at((size_t) (best + 1 + (int64_t) i % d));
+    }
+}
+
 // --- online cost-aware drafting policy -------------------------------------------------------------------------------
 
 namespace {
@@ -562,6 +633,10 @@ double pol_unit(double c) {
 }  // namespace
 
 draft_policy::draft_policy() = default;
+
+void draft_policy::set_repeatable(bool on) {
+    repeatable_ = on;
+}
 
 int draft_policy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
@@ -606,6 +681,9 @@ void draft_policy::set_context(int64_t pos) {
 
 double draft_policy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
+    if (repeatable_) {
+        return kPolShape[t];
+    }
     const auto & c  = cost_[band_];
     const auto & cn = cost_n_[band_];
     if (cn[t] > 0.0) {
@@ -623,17 +701,26 @@ double draft_policy::cost_ms(int t) const {
 }
 
 bool draft_policy::stale(int rows) const {
+    if (repeatable_) {
+        return false;
+    }
     rows = std::clamp(rows, 1, kMaxT);
     return cost_n_[band_][rows] > 0.0 && rounds_ - last_[band_][rows] > kPolStale;
 }
 
 bool draft_policy::unsure(int rows) const {
+    if (repeatable_) {
+        return false;
+    }
     rows = std::clamp(rows, 1, kMaxT);
     return cost_n_[band_][rows] < (double) kPolProbes || stale(rows);
 }
 
 double draft_policy::row_ms(int rows) const {
-    rows     = std::clamp(rows, 1, kMaxT);
+    rows = std::clamp(rows, 1, kMaxT);
+    if (repeatable_) {
+        return kPolShape[rows];
+    }
     double c = cost_ms(rows);
     for (int u = rows + 1; u <= kMaxT; ++u) {
         if (cost_n_[band_][u] > 0.0 && !stale(u)) {
@@ -663,6 +750,9 @@ double draft_policy::sample_cap(int rows) const {
 }
 
 double draft_policy::draft_step_ms() const {
+    if (repeatable_) {
+        return 0.15 * kPolShape[1];
+    }
     // Prefer slope between measured multi-step MTP runs (separates step-0 catchup from marginal draft step).
     int lo = 0, hi = 0;
     for (int k = 1; k < kMaxT; ++k) {
@@ -690,6 +780,9 @@ double draft_policy::mtp_draft_ms(int k) const {
         return 0.0;
     }
     k = std::clamp(k, 1, kMaxT - 1);
+    if (repeatable_) {
+        return (double) k * draft_step_ms();
+    }
     if (dcost_n_[k] > 0.0) {
         return dcost_[k];
     }
@@ -785,7 +878,7 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
     // until verify_ms(2) goes stale so plain decode and 0-ms prompt lookup run at full speed.
     const char * min_k_env = std::getenv("MAYA_NC_MTP_MIN_K");
     const int eff_floor = (min_k_env && *min_k_env) ? std::clamp(std::atoi(min_k_env), floor_k, hard_max) : floor_k;
-    if (eff_floor == 0 && mtp_n_ >= 12.0 && dstep_n_ >= 3.0 && !unsure(1) && !unsure(2)) {
+    if (eff_floor == 0 && mtp_n_ >= 12.0 && (repeatable_ || dstep_n_ >= 3.0) && !unsure(1) && !unsure(2)) {
         const double plain_v = 1.0 / row_ms(1);
         // Do not let cold-SSD warmup outliers permanently lock out MTP once plain verify warms up.
         const bool cold_stale = (mtp_ms_ema_ > 0.0 && mtp_ms_ema_ > row_ms(1) * 3.0 && !unsure(1));
@@ -816,14 +909,14 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
             max_k = std::max(max_k, k);
         }
     }
-    if (max_k == 0 && (unsure(1) || unsure(2) || dstep_n_ < 3.0)) {
+    if (max_k == 0 && !repeatable_ && (unsure(1) || unsure(2) || dstep_n_ < 3.0)) {
         max_k = 1;
     }
     return std::clamp(max_k, eff_floor, hard_max);
 }
 
 float draft_policy::plan_mtp_min_p(float fallback_min_p) const {
-    if (mtp_n_ < 5.0 || dstep_n_ < 3.0) {
+    if (mtp_n_ < 5.0 || (!repeatable_ && dstep_n_ < 3.0)) {
         return fallback_min_p;
     }
     const double v        = std::max(1.0 / row_ms(1), mtp_tps());
@@ -871,7 +964,7 @@ int draft_policy::trim_mtp(const float * step_p, int n_avail, int n_min) const {
 void draft_policy::observe_verify(int rows, double verify_ms) {
     rows = std::clamp(rows, 1, kMaxT);
     rounds_ += 1.0;
-    if (!(verify_ms > 0.0) || !std::isfinite(verify_ms)) {
+    if (repeatable_ || !(verify_ms > 0.0) || !std::isfinite(verify_ms)) {
         return;
     }
     double &     c   = cost_[band_][rows];
@@ -891,7 +984,7 @@ void draft_policy::observe_verify(int rows, double verify_ms) {
 }
 
 void draft_policy::observe_draft_steps(int steps, double draft_ms) {
-    if (steps <= 0 || steps >= kMaxT || !(draft_ms > 0.0) || !std::isfinite(draft_ms)) {
+    if (repeatable_ || steps <= 0 || steps >= kMaxT || !(draft_ms > 0.0) || !std::isfinite(draft_ms)) {
         return;
     }
     double &     dc  = dcost_[steps];
@@ -931,7 +1024,9 @@ void draft_policy::observe_mtp(const float * step_p, int offered, int accepted, 
         pos_tried_[i] = kPolPosDecay * pos_tried_[i] + 1.0;
     }
     const double got   = (double) accepted + 1.0;
-    const double total = std::max(0.0, draft_ms) + std::max(0.0, verify_ms);
+    const double total = repeatable_
+                             ? (mtp_draft_ms(steps_run) + row_ms(offered + 1))
+                             : (std::max(0.0, draft_ms) + std::max(0.0, verify_ms));
     if (total > 0.0 && std::isfinite(total)) {
         const double a = std::max(kPolMtpAlpha, 1.0 / (mtp_n_ + 1.0));
         mtp_tok_ema_   = mtp_n_ > 0.0 ? (1.0 - a) * mtp_tok_ema_ + a * got : got;
@@ -949,6 +1044,9 @@ void draft_policy::observe_lookup(int offered, int accepted, int match, double v
 }
 
 std::string draft_policy::summary() const {
+    if (repeatable_) {
+        return strf("dstep=%.2fms (repeatable)", draft_step_ms());
+    }
     std::string s = strf("dstep=%.2fms", draft_step_ms());
     for (int t = 1; t <= 8 && t <= kMaxT; ++t) {
         if (cost_n_[band_][t] > 0.0) {
@@ -1371,7 +1469,8 @@ const spec_decoder::plan & spec_decoder::prepare() {
             if (lookup_) {
                 draft_query ql = q;
                 if (adaptive_ || dp_.lookup_trust) {
-                    ql.n_free = n;
+                    ql.n_max  = hard_max;
+                    ql.n_free = hard_max;
                     ql.p_min  = 0.0f;
                 }
                 lookup_->propose(ql, lk_);
@@ -1381,10 +1480,12 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 if (have_lk && use_pol) {
                     lk_take = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, dp_.mtp, dp_.lookup_trust);
                 } else if (have_lk && adaptive_ && q_smp_) {
-                    // Seed-deterministic lookup gate for sampled MTP: take strong matches (>= 6 tokens) without
-                    // depending on wall-clock timing.
+                    // Seed-deterministic lookup gate for sampled MTP: take strong matches (>= 4 tokens; >= 6 uses full
+                    // hard_max window) without depending on wall-clock timing.
                     if (dp_.lookup_trust || !dp_.mtp || last_match_ >= 6) {
-                        lk_take = std::min<int>(n, (int) lk_.tokens.size());
+                        lk_take = std::min<int>(hard_max, (int) lk_.tokens.size());
+                    } else if (last_match_ >= 4) {
+                        lk_take = std::min<int>(std::min<int>(hard_max, 4), (int) lk_.tokens.size());
                     }
                 }
             }
@@ -1395,6 +1496,8 @@ const spec_decoder::plan & spec_decoder::prepare() {
                        (dp_.lookup_trust || !dp_.mtp || rate(draft_source::lookup) >= rate(draft_source::mtp)));
             if (!lk_first && dp_.mtp) {
                 draft_query qm = q;
+                const bool is_repeatable = (pol_ != nullptr && pol_->repeatable());
+                qm.progressive_conf = dp_.progressive_conf && !dp_.min_p_explicit && !is_repeatable;
                 if (use_pol) {
                     const int k_cap = pol_->plan_mtp_ask(n, dp_.n_min);
                     // Combine platform ceiling k_cap with local burst momentum n_cur_ so hard tokens stay at 1-2
@@ -1419,6 +1522,32 @@ const spec_decoder::plan & spec_decoder::prepare() {
                         prop_.resize_to((size_t) std::max(0, keep_k), n_vocab_);
                     }
                     if (!prop_.tokens.empty()) {
+                        const bool can_chain_sparse = (q_smp_ != nullptr) && (prop_.q_sparse.size() == prop_.tokens.size());
+                        if (lookup_ && (!q_smp_ || can_chain_sparse) && (int32_t) prop_.tokens.size() < hard_max) {
+                            const int32_t rem = hard_max - (int32_t) prop_.tokens.size();
+                            std::vector<int32_t> tail_ext;
+                            int32_t tail_m = 0;
+                            lookup_->propose_after(prop_.tokens.data(), prop_.tokens.size(), rem, tail_ext, tail_m);
+                            int take_ext = 0;
+                            if (tail_m >= 4 && !tail_ext.empty()) {
+                                take_ext = use_pol
+                                    ? pol_->choose_lookup(rem, (int) tail_ext.size(), tail_m, /*mtp_on=*/false, dp_.lookup_trust)
+                                    : std::min<int>(rem, tail_m >= 6 ? (int) tail_ext.size() : std::min<int>(4, (int) tail_ext.size()));
+                            }
+                            if (take_ext > 0) {
+                                float c = prop_.cum.empty() ? 1.0f : prop_.cum.back();
+                                for (int i = 0; i < take_ext && i < (int) tail_ext.size(); ++i) {
+                                    const int32_t te = tail_ext[(size_t) i];
+                                    prop_.tokens.push_back(te);
+                                    prop_.step_p.push_back(1.0f);
+                                    prop_.cum.push_back(c);
+                                    if (can_chain_sparse) {
+                                        prop_.q_sparse.push_back({{te, 1.0}});
+                                    }
+                                }
+                                cut(prop_, true);
+                            }
+                        }
                         src_ = draft_source::mtp;
                     }
                 }

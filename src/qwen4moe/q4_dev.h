@@ -5,7 +5,8 @@
 // events and graphs, plus one method per kernel family of the design's section 4, each taking that family's argument
 // struct (src/qwen4moe/gpu/q4a_*.h). The CUDA/HIP implementation is gpu/q4g_backend.cu over the device contexts of
 // gpu/q4g_ctx.h (q4g_ops_base implements every method here except the kernel families); the SYCL one is
-// sycl/q4s_backend.cpp over sycl/q4s_ctx.h (q4s_ops_base). Every method is declared up front, so the work packages of
+// sycl/q4s_backend.cpp over sycl/q4s_ctx.h (q4s_ops_base); the Metal one metal/q4m_backend.cpp over metal/q4m_ctx.h
+// (q4m_ops_base). Every method is declared up front, so the work packages of
 // the design's section 8 add kernel bodies and launchers without editing this header.
 //
 // Host code only: no CUDA, HIP or SYCL type appears here, and the argument structs are only named, so the file builds
@@ -13,12 +14,14 @@
 
 #pragma once
 
+#include "q4_kv_config.h"
 #include "q4_backend.h"   // q4::backend, q4::model, q4::error
 #include "q4_gpu_caps.h"  // q4_gpu_caps, MAYA_Q4_GPU_SCALE, MAYA_Q4_GPU_N_SM_OVERRIDE
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -44,12 +47,14 @@ enum class q4_mem : uint8_t {
     device,       // device memory
     host_pinned,  // page-locked host memory (step records, logits slots, upload staging)
     host_mapped,  // host memory the device reads directly (an integrated GPU's weights that do not fit, the RAM tier)
+    host_registered,  // CUDA device alias of a registered host allocation, for streaming KV only
 };
 
 // What the host knows about one device. The fields up to dot_i8 are the design's (3.1); the ones after are G1's.
 struct q4_dev_info {
     int         index = 0;
-    std::string backend, name, arch;  // "cuda" / "hip" / "sycl" / "emu"; "sm_70", "gfx1151", "bmg_g21", "emu32"
+    std::string backend, name, arch;  // "cuda" / "hip" / "sycl" / "metal" / "emu"; "sm_70", "gfx1151", "bmg_g21",
+                                      // "apple9", "emu32"
     std::string pci;                  // "0000:01:00.0" when reported by runtime, else empty
     int         warp = 32, n_cu = 0;  // the sub-group width the kernels were built for (checked by the probe)
     uint64_t    mem_total = 0, mem_free = 0, max_alloc = 0;  // max_alloc: 4 GiB on Arc A, 2 GiB when not reported
@@ -94,6 +99,9 @@ class q4_dev_ops {
     // nullptr: nothing. Work queued before the call that still uses p finishes first (CUDA and HIP free memory only
     // then; the SYCL context waits for every queue).
     virtual void   release(int dev, void * p, q4_mem kind)    = 0;
+
+    // Original allocation for DMA to a registered mapping, whose GPU alias can differ.
+    virtual void * mapped_host_base(void * mapping) const { return mapping; }
 
     // ---- copies, any direction between device, pinned and mapped memory. A copy from or to pageable host memory
     // (any host address that alloc did not return) is synchronous: when it returns, the source may be reused and the
@@ -344,11 +352,17 @@ struct gpu_backend_options {
     // The calibration store (q4_cal.h) for what the backend measures on this PC at its start, and the model's and
     // the engine's parts of a record's key there. An empty cal_file: measured at every start, kept nowhere.
     std::string        cal_file, cal_model, cal_engine;
+    int32_t kv_resident = 0; // positive: mapped KV with a bounded cache per slot and layer
+    bool kv_prefetch = true;
+    bool kv_host_register = false;
+    bool kv_host_dma = false;
+    std::optional<kv_config> kv_override;             // resolved pair and tail when explicitly selected
     bool               cal_remeasure = false;         // measure again what the store has
+    bool per_slot_verify = false; // reserve a rollback window per sequence for interleaved verification
 };
 
-// The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;
-// Q4_WITH_CUDA, Q4_WITH_HIP or Q4_WITH_SYCL tells the program which. The model must outlive the backend. Throws
+// The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP), q4_sycl or q4_metal is
+// linked; Q4_WITH_CUDA, Q4_WITH_HIP, Q4_WITH_SYCL or Q4_WITH_METAL tells the program which. The model must outlive the backend. Throws
 // q4::error when no device can run it.
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt);
 

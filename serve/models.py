@@ -734,7 +734,7 @@ def _choices(cfg: dict) -> dict:
         #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
         mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
         return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_pictures(cfg),
-                "kv": list(QWEN4MOE_KV)}
+                "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
         return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": nemochonk_has_mmproj(cfg),
@@ -811,7 +811,7 @@ def settings_of(cfg: dict) -> dict:
         #  instead of claiming the setup's default - review, 4 Dec 2026)
         kv = str(flag(args, "--kv", "f16")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv=kv,
+        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv="custom" if Q4S.custom_kv_args(args) else kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
@@ -1032,10 +1032,16 @@ def apply(cfg: dict, settings: dict) -> dict:
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
         kv = str(s.get("kv") or "f16").lower()         # (no setting: the engine's own F16 - settings_of's figure)
-        if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: Q8 (int8, the default) or F16")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        args = set_flag(args, "--kv", kv) if kv == "q8" or "--kv" in args else args
+        if kv != "custom" or "custom" not in can["kv"]:
+            if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
+                raise ValueError("KV cache: Q8 (int8, the default) or F16")
+            kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+            if "custom" in can["kv"]:
+                for name in Q4S.KV_PROFILE_FLAGS:
+                    args = drop_flag(args, name)
+                args += ["--kv", kv]
+            elif kv == "q8" or "--kv" in args:
+                args = set_flag(args, "--kv", kv)
         shown = "none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args)   # (as settings_of shows it)
         if "draft" in settings and settings["draft"] != shown:   # (written where it changes)
             if settings["draft"] not in can["draft"]:
