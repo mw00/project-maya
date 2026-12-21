@@ -1047,7 +1047,7 @@ class SideSources(TempDir):
 # ---------------------------------------------------------------------------------------------------- the config
 class Config(TempDir):
     def write(self, a, key="ud-q4_k_xl", pc=None, files=None, drafting="auto", ctx=32768, options=None,
-              build="cpu cuda"):
+              build="cpu cuda", kv="f16"):
         """write_config_qwen4moe on a fake install.  build: what the stand-in engine answers to --backends ("" = no
         engine built yet: the setup reads ENGINE_BACKENDS)."""
         repo = self.root / "repo"
@@ -1063,7 +1063,7 @@ class Config(TempDir):
         with mock.patch.object(maya, "ROOT", repo), mock.patch.object(maya, "QWEN4_EXE", exe), \
                 mock.patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")), \
                 mock.patch.object(maya, "hip_reserve_mib", return_value=1536):
-            path, _ = said(maya.write_config_qwen4moe, a, pc, {"lib_dirs": ["/cuda/lib64"]}, first, tok, ctx, "f16",
+            path, _ = said(maya.write_config_qwen4moe, a, pc, {"lib_dirs": ["/cuda/lib64"]}, first, tok, ctx, kv,
                            drafting, self.root / "models", d, {}, key, options,
                            files or {"table": None, "mtp": None, "mmproj": None})
         return path, json.loads(path.read_text(encoding="utf-8"))
@@ -1144,6 +1144,52 @@ class Config(TempDir):
             self.assertEqual(ar[ar.index(flag) + 1], str(files[role]))
         self.assertEqual(cfg["installer"]["engram"], "Q8_0")
         self.assertEqual(Q4S.model_files(cfg)[1:], [files["table"], files["mtp"], files["mmproj"]])
+
+    def test_regenerate_custom_cache(self):
+        path, cfg = self.write(args(), build="")
+        profile = ["-k", "kvarn6", "--v", "kvarn4", "--kv-tail-tokens", "256", "--kv-kvarn-iters", "8",
+                   "--kv-streaming", "on", "--kv-resident", "4096", "--kv-prefetch", "off",
+                   "--kv-host-dma", "off", "--kv-host-register", "off"]
+        i = cfg["args"].index("--kv")
+        cfg["args"][i:i + 2] = profile
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertEqual(Q4S.kv_in_args(["--kv", "kvarn5"]), Q4S.DEFAULT_KV)
+        self.assertEqual(Q4S.kv_in_args(["--kv", "q4"]), Q4S.DEFAULT_KV)
+        self.assertEqual(Q4S.custom_kv_args(["--kv", "q4"]), ["--kv", "q4"])
+        self.assertEqual(Q4S.custom_kv_args(["--kv", "q8", "--kv-streaming", "off", "--kv-resident", "4096"]), [])
+        self.assertEqual(Q4S.custom_kv_args(["--kv-streaming", "off"]), [])
+        self.assertEqual(Q4S.kv_in_args(["--kv", "f16", "--kv-streaming", "off"]), "f16")
+        _, kept = self.write(args(), ctx=65536, build="")
+        self.assertEqual(kept["args"][i:i + len(profile)], profile)
+        self.assertNotIn("--kv", kept["args"])
+        _, reset = self.write(args(qwen4moe_kv="f16"), build="")
+        self.assertEqual(reset["args"][i:i + 2], ["--kv", "f16"])
+        self.assertFalse(Q4S.custom_kv_args(reset["args"]))
+
+        # --kv q4 alias is preserved as a custom profile without crashing kv_of().
+        q4_cfg = dict(reset, args=list(reset["args"]))
+        q4_cfg["args"][q4_cfg["args"].index("--kv") + 1] = "q4"
+        path.write_text(json.dumps(q4_cfg), encoding="utf-8")
+        _, q4_kept = self.write(args(), ctx=65536, build="")
+        self.assertEqual(q4_kept["args"][q4_kept["args"].index("--kv") + 1], "q4")
+
+        # Legacy --kv-streaming off (without --kv) must not drop the setup's --kv q8.
+        legacy_cfg = dict(reset, args=[x for idx, x in enumerate(reset["args"])
+                                       if idx not in (reset["args"].index("--kv"), reset["args"].index("--kv") + 1)]
+                          + ["--kv-streaming", "off", "--kv-resident", "4096"])
+        path.write_text(json.dumps(legacy_cfg), encoding="utf-8")
+        _, legacy_kept = self.write(args(), ctx=65536, kv="q8", build="")
+        self.assertEqual(legacy_kept["args"][legacy_kept["args"].index("--kv") + 1], "q8")
+        self.assertNotIn("--kv-streaming", legacy_kept["args"])
+
+        # Modifier-only custom KV flags (e.g. --kv-tail 128 without --kv) must keep --kv q8 intact.
+        tail_cfg = dict(reset, args=[x for idx, x in enumerate(reset["args"])
+                                     if idx not in (reset["args"].index("--kv"), reset["args"].index("--kv") + 1)]
+                        + ["--kv-tail", "128"])
+        path.write_text(json.dumps(tail_cfg), encoding="utf-8")
+        _, tail_kept = self.write(args(), ctx=65536, kv="q8", build="")
+        self.assertEqual(tail_kept["args"][tail_kept["args"].index("--kv") + 1], "q8")
+        self.assertEqual(tail_kept["args"][tail_kept["args"].index("--kv-tail") + 1], "128")
 
     def test_a_setup_again_keeps_the_users_choices(self):
         path, c1 = self.write(args(port=8099))

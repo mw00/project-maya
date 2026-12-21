@@ -687,13 +687,13 @@ export function qwen4moeDraftOptions(choices, now) {
 function qwen4moeFields(m, d, s, ch, gpus) {
   const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
   // (owner, 4 Dec 2026: int8 / Q8_0 rows are the default cache; F16 stays the option)
-  const kb = {...QWEN4MOE_KV_BYTES, ...(m.qwen4moe_kv_bytes || {})}, kv = d.kv === "f16" ? "f16" : "q8";
+  const kb = {...QWEN4MOE_KV_BYTES, ...(m.qwen4moe_kv_bytes || {})}, kv = d.kv || "q8";
   const mtp = m.choices.draft.includes("mtp");
   const fit = ((m.qwen4moe_fit || {})[kv] || {})[String(d.context)];
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
-      html`<${Row} label="Fit" hint=${fit && fit.mode_name
+      html`<${Row} label="Fit" hint=${kv === "custom" ? "No fit estimate for the custom cache in this configuration." : fit && fit.mode_name
         ? `Here the model runs ${fit.mode_name === "unified memory" ? "in unified memory" : "in " + fit.mode_name} mode: ${fit.speed}. It is never too big to offer - where the memory does not hold it, its experts are read from the drive, slower.`
         : "The memory this PC has at the context above; a quant is never refused as too big."}/>`,
       html`<${Row} label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
@@ -709,9 +709,10 @@ function qwen4moeFields(m, d, s, ch, gpus) {
         warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
         <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint=${cpu ? `The attention cache's format on a GPU: Q8, the default, or F16. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
+        hint=${s.kv === "custom" ? "Choosing Q8 or F16 replaces the custom cache options in this configuration."
+          : cpu ? `The attention cache's format on a GPU: Q8, the default, or F16. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
           : `Q8, the default (int8 rows): about ${fmt(kb.q8)} bytes a context token. F16: about ${fmt(kb.f16)}, the sharper cache, more VRAM taken from the experts.`}>
-        <${Seg} label="KV cache" value=${kv} options=${[{id: "q8", label: "Q8"}, {id: "f16", label: "F16"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+        <${Seg} label="KV cache" value=${kv} options=${m.choices.kv.map((id) => ({id, label: id === "custom" ? "Custom" : id.toUpperCase()}))} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own, 512."
@@ -1223,8 +1224,8 @@ const qwen4moeRow = (c) => c.family === "qwen4moe";
 // DeepSeek-V4.1-Flash-1214's rows (the catalog's section "deepseek-1214"): a heading of their own, Maya's Maya-XS
 // first (recommended), then unsloth's GGUFs - each with Maya's n-gram tables, drafter and vision tower
 const ds1214Row = (c) => c.section === "deepseek-1214";
-export const DS1214_DOWNLOADS = "The newer DeepSeek checkpoint. Maya's own Maya-XS, Maya-S and Maya-M first; unsloth's GGUFs below them, " +
-  "each with Maya's n-gram tables, drafter and vision tower.";
+export const DS1214_DOWNLOADS = "The newer DeepSeek checkpoint. Maya's own Maya-XS, Maya-S and Maya-M first; unsloth's GGUFs and LibertAIDAI's EXL3 quants below them, " +
+  "with Maya's n-gram tables, drafter and vision tower (GGUFs) or DeepSeek's 1214 Engram tables (EXL3).";
 export const DS1214_DOWNLOADS_SOON = "The newer DeepSeek checkpoint in unsloth's GGUFs, each with Maya's n-gram tables, " +
   "drafter and vision tower. Maya's own Maya-XS appears here, recommended, once it is published.";
 export const QWEN4MOE_DOWNLOADS = "FITQ and GGUF quants (including unsloth's and ISTA-DASLab's): the " +

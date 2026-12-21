@@ -36,12 +36,14 @@
 namespace nc {
 namespace {
 inline void cpu_relax() {
-#if defined(_MSC_VER)
+#if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
-#elif defined(__x86_64__) || defined(_M_X64)
-    __builtin_ia32_pause();
+#elif defined(_M_ARM64) && defined(_MSC_VER)
+    __yield();
 #elif defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
 #endif
 }
 
@@ -281,7 +283,17 @@ struct thread_pool::impl {
     std::mutex err_mtx;
     std::exception_ptr err;
 
+    static impl *& tl_in_pool() {
+        static thread_local impl * cur = nullptr;
+        return cur;
+    }
+
     void run_chunks(uint64_t g) {
+        struct pool_guard {
+            impl * prev;
+            explicit pool_guard(impl * cur) : prev(tl_in_pool()) { tl_in_pool() = cur; }
+            ~pool_guard() { tl_in_pool() = prev; }
+        } guard(this);
         int64_t local_done = 0;
         const int64_t nc = n_chunks;
         const int64_t ch = chunk;
@@ -410,7 +422,10 @@ void thread_pool::wait() {
 
 void thread_pool::parallel_for(int64_t n, const std::function<void(int64_t, int64_t)> & fn, int64_t min_chunk) {
     if (n <= 0) { return; }
-    if (p_->workers.empty() || (min_chunk > 0 && n <= min_chunk)) { fn(0, n); return; }
+    if (p_->workers.empty() || impl::tl_in_pool() == p_.get() || (min_chunk > 0 && n <= min_chunk)) {
+        fn(0, n);
+        return;
+    }
     start(n, fn, min_chunk);
     help();
     wait();

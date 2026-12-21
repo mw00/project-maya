@@ -9,7 +9,7 @@ Open an issue with:
 - **`./maya.sh --bench`** (Maya stopped) **then `./maya.sh --report`**, and attach `maya-report.txt`. Windows:
   `START-MAYA.bat --bench` / `--report`. The report includes the bench results.
 - **A build from source without the installer** is fine too. Send the same things by hand:
-  - the exact engine command and environment (`MAYA_GLM_*` settings);
+  - the exact engine command and environment (`MAYA_*` settings);
   - GPUs (model, VRAM, PCIe generation and width as `nvidia-smi` shows them), CPU, RAM, disk;
   - model and context length;
   - the engine log's `glm fast:`, `glm split`, `glm stat:` and `glm spec:` lines.
@@ -30,29 +30,43 @@ of its log (the `.log` next to your `maya-*.json`).
 ## A pull request
 
 - **Base it on `main`** and keep it to one topic.
+- **Scope (new models):** adding support for a new model or architecture requires an approved issue and maintainer go-ahead first. Please open an issue and discuss it before starting work on a new-model PR.
+- **Clean-room & licensing:** all PRs must be original work written for MayaEngine. Do not port code from another inference engine carrying a third-party licence or copyright obligation — ported licensed PRs cannot be merged and require a clean-room replacement.
+- **Default parity & new settings:** keep existing defaults and answers unchanged unless an improvement is measured and agreed. Experimental or answer-changing features belong behind an opt-in `MAYA_*` environment variable (off by default), with a row in [docs/SETTINGS.md](docs/SETTINGS.md) (and [docs/FLAGS.md](docs/FLAGS.md) if CLI flags change).
 - **Measure before and after** on your hardware, same harness, and put the numbers in the description (a change for
   several conversations at once: `tools/agent_bench.py`, each setting twice or more). If the output changes (it can: which expert runs on the CPU or the GPU changes the last bits), say so.
-- **New settings** are `MAYA_GLM_*` environment variables, off or at today's behaviour by default unless measured
-  better, with a row in [docs/SETTINGS.md](docs/SETTINGS.md).
-- **AMD (HIP) and other backends:** keep NVIDIA's code path unchanged (`#if defined(MAYA_USE_HIP)`). We can't test
-  AMD ourselves, so we merge AMD changes on your measurements once NVIDIA builds and behaves the same.
-- **A new CUDA call needs its AMD mapping.** The AMD build compiles the same sources with
-  `include/maya/hip_compat/` forced in. A CUDA runtime or cuBLAS name without a `#define` there breaks every AMD build,
-  as v1.0.21 did. `python tools/check_hip_compat.py` names any missing one.
-- **Every push and pull request runs the checks** (GitHub Actions, `.github/workflows/tests.yml`), with no GPU needed:
-  - the AMD-mapping check;
-  - the server tests;
-  - the installer and tools tests.
-  
-  A pull request is merged only when they pass.
-- **Before merging, we build every NVIDIA target** and run on Tesla V100s (one GPU and two):
-  - the engine's parity tests (`glm_*_parity --selftest`);
-  - a decode / prefill A/B;
-  - the server end to end.
+
+### Backend coverage (you do not need every GPU brand)
+
+Contributors are **not** expected to own NVIDIA, AMD, Intel Arc, and Apple Silicon hardware. Just fill in the backend coverage table in the PR template with what you implemented and tested, and check **Needs maintainer coverage (no hardware)** for any backend you cannot test. Before merging, maintainers either add the missing backend coverage on our test hardware or cleanly gate opt-in features with an explicit message on uncovered backends.
+
+A few quick pointers when touching GPU or shared engine code:
+
+- **AMD ROCm / HIP:** the AMD build compiles the shared CUDA-shaped sources with `include/maya/hip_compat/` forced in (`#if defined(MAYA_USE_HIP)`). Keep other backends' paths unchanged, add a mapping in `include/maya/hip_compat/` for any new CUDA runtime or cuBLAS call, and put `alignas(...)` before `__shared__` (ROCm/clang rejects C++11 attributes after `__shared__`).
+- **Intel Arc SYCL:** CMake runs `tools/intel_src_pass.py` on the shared sources at configure time (alongside `include/maya/sycl_compat/` and native SYCL sources under `src/qwen4moe/sycl/`). If an edit moves or changes a line referenced by `tools/intel_src_pass.py`, the local check below catches it immediately — no Intel GPU or oneAPI toolkit needed.
+- **CPU & Apple Metal:** mark whether your change affects CPU lanes or `src/metal/` so we can route testing accordingly.
+
+### Local checks & CI
+
+Every push and pull request runs `.github/workflows/tests.yml` automatically, with no GPU needed. You can run the fast cross-backend lints locally in a few seconds before pushing:
+
+```sh
+python3 tools/check_hip_compat.py
+python3 -m unittest tools.test_intel_src_pass
+python3 tools/qwen4/parity_inventory.py --check --qwen4-doc-only
+```
+
+- `tools/check_hip_compat.py` — checks that every HIP-compiled CUDA/cuBLAS call is mapped in `include/maya/hip_compat/` and checks HIP attribute ordering.
+- `tools.test_intel_src_pass` — checks that `tools/intel_src_pass.py` runs cleanly across every Intel Arc SYCL configure invocation in `CMakeLists.txt`.
+- `tools/qwen4/parity_inventory.py --check --qwen4-doc-only` — checks for unclaimed engine flags/settings/branches and Qwen4 parity doc drift (use `--check` for a full check, or `--write` to refresh `docs/qwen4moe/PARITY.md` when adding tracked items).
+
+GitHub Actions also runs the CPU unit tests, server tests, installer and tools tests, Qwen4 CPU tests, and the clean-room guard. A pull request is merged only when CI passes.
+
+- **Before merging, maintainers test on real GPUs** across NVIDIA CUDA, AMD ROCm, and Intel Arc (parity checks, decode/prefill A/B, and end-to-end server checks) and cover or gate any backends you didn't have hardware to test.
 - **Areas where help is welcome:**
   - decode speed when every expert fits in VRAM (kernel launches and host waits dominate there);
-  - Windows with NVIDIA GPUs;
-  - AMD;
+  - Windows with NVIDIA, AMD, or Intel Arc GPUs;
+  - AMD ROCm / HIP, Intel Arc SYCL, and Apple Metal backends;
   - consumer GPUs from 12 to 32 GB;
   - docs.
 

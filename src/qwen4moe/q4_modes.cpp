@@ -3,6 +3,7 @@
 // The engine's small modes besides --serve: see q4_modes.h.
 
 #include "q4_modes.h"
+#include "q4_draft.h"
 
 #include "q4_gguf.h"
 #include "q4_mmproj.h"
@@ -86,6 +87,9 @@ int32_t greedy_pick(const float * logits, uint32_t n_vocab) {
 }
 
 ids_run_result run_ids(backend & be, const ids_run_options & o) {
+    if (o.trained && (o.sampled || !o.dump_logits.empty() || o.window < 2 || o.window > 8)) {
+        throw error("--ids: trained proposals require greedy verification, window 2..8 and no logits dump");
+    }
     const backend_info & bi = be.info();
     if (o.ids.empty()) {
         throw error("--ids: no prompt ids");
@@ -174,7 +178,7 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         ao.cvec       = o.cvec;
         ao.ablate     = o.ablate;
         std::vector<int32_t> argmax_ids;
-        const bool           want_argmax = !smp && !dump.is_open() && bi.fast_greedy_argmax;
+        const bool           want_argmax = !o.trained && !smp && !dump.is_open() && bi.fast_greedy_argmax;
         if (want_argmax) {
             ao.logits_out = nullptr;
             ao.argmax_out = &argmax_ids;
@@ -193,8 +197,38 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         }
 
         const clk::time_point t1 = clk::now();
+        if (o.trained && o.n_predict > 0) {
+            sampler greedy((int32_t) bi.n_vocab);
+            greedy.reset(sampling_params{}, 0);
+            greedy.accept(o.ids.data(), o.ids.size());
+            auto live = o.ids;
+            decode_setup ds;
+            ds.be = &be;
+            ds.seq = seq;
+            ds.live = &live;
+            ds.smp = &greedy;
+            ds.end_mask = is_end.data();
+            ds.prompt = o.ids.data();
+            ds.n_prompt = o.ids.size();
+            ds.max_new = o.n_predict;
+            ds.cvec = o.cvec;
+            ds.ablate = o.ablate;
+            ds.stat_every = 0;
+            ds.draft.window = o.window;
+            ds.draft.n_min = o.window - 1;
+            ds.more.push_back(o.trained);
+            ds.emit = [](const std::string &) {};
+            ds.wrote = [&](int32_t id) { r.out.push_back(id); };
+            spec_decoder decoder(ds);
+            decoder.begin(logits.data());
+            while (!decoder.done()) decoder.round();
+            decoder.settle();
+            r.ended = !r.out.empty() && r.out.back() >= 0 && (size_t) r.out.back() < is_end.size() &&
+                      is_end[(size_t) r.out.back()] != 0;
+            r.draft_stats = decoder.stats().dp_line("");
+        }
         logprob_out lp;  // (its vectors keep their capacity: one sample a token allocates nothing)
-        for (int64_t k = 0; k < o.n_predict; ++k) {
+        for (int64_t k = 0; !o.trained && k < o.n_predict; ++k) {
             const int32_t tok = !argmax_ids.empty()
                                     ? argmax_ids[0]
                                     : (smp ? smp->sample(logits.data(), &lp) : greedy_pick(logits.data(), bi.n_vocab));
@@ -512,13 +546,17 @@ struct kld_file {
     int64_t              nrow = 0, nv = 0;
     int64_t              at   = 0;  // rows of the current chunk read so far (none before the first chunk)
 
-    void open(const std::string & path) {
+    void open(const std::string & path, bool tokens_only) {
         f.open(std::filesystem::u8path(path), std::ios::binary);
         if (!f.is_open()) {
             throw error("--kld: " + path + " cannot be opened");
         }
         uint8_t hd[8 + 12];
-        if (!f.read((char *) hd, sizeof hd) || std::memcmp(hd, "_logits_", 8) != 0) {
+        if (tokens_only) {
+            if (!f.read((char *) hd, sizeof hd) || std::memcmp(hd, "_tokens_", 8) != 0) {
+                throw error("--kld-tokens: " + path + " has no _tokens_ header");
+            }
+        } else if (!f.read((char *) hd, sizeof hd) || std::memcmp(hd, "_logits_", 8) != 0) {
             throw error("--kld: " + path + " is not a reference logits file (no \"_logits_\" header)");
         }
         int32_t v[3] = {0, 0, 0};
@@ -539,6 +577,9 @@ struct kld_file {
         tokens.resize((size_t) (n_chunk * n_ctx));
         if (!f.read((char *) tokens.data(), (std::streamsize) (tokens.size() * 4))) {
             throw error("--kld: " + path + " is cut short in its tokens");
+        }
+        if (tokens_only && (f.peek() != std::ifstream::traits_type::eof() || f.bad())) {
+            throw error("--kld-tokens: expected the file to end after the tokens");
         }
         nrow = n_ctx - 1 - n_ctx / 2;
         nv   = 2 * ((n_vocab + 1) / 2) + 4;
@@ -606,7 +647,7 @@ kld_result run_kld(backend & be, const kld_options & o) {
         throw error("--kld: the prompt step must be 1 or more");
     }
     kld_file ref;
-    ref.open(o.path);
+    ref.open(o.path, o.tokens_only);
     if (ref.n_vocab != (int64_t) bi.n_vocab) {
         throw error("--kld: " + o.path + " holds " + std::to_string(ref.n_vocab) + " logits a row, the model's " +
                     std::to_string(bi.n_vocab));
@@ -623,10 +664,33 @@ kld_result run_kld(backend & be, const kld_options & o) {
     }
     const int64_t want = o.chunks > 0 ? std::min<int64_t>(o.chunks, ref.n_chunk) : ref.n_chunk;
 
+    // A new reference may be many GiB. Only publish a complete file, without replacing an existing one.
+    struct pending_reference {
+        std::filesystem::path dir;
+        ~pending_reference() {
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(dir / "rows", ec);
+                std::filesystem::remove(dir, ec);
+            }
+        }
+    } pending;
+    const auto dest = std::filesystem::u8path(o.save);
+    if (o.tokens_only) {
+        if (o.save.empty() || std::filesystem::exists(dest)) {
+            throw error("--kld-tokens requires a new --kld-save file");
+        }
+        auto dir = dest;
+        dir += ".partial";
+        if (!std::filesystem::create_directory(dir)) {
+            throw error("--kld-save: output already in progress: " + o.save);
+        }
+        pending.dir = std::move(dir);
+    }
     std::ofstream save;
     std::vector<uint16_t> mine;
     if (!o.save.empty()) {
-        save.open(std::filesystem::u8path(o.save), std::ios::binary | std::ios::trunc);
+        save.open(o.tokens_only ? pending.dir / "rows" : dest, std::ios::binary | std::ios::trunc);
         if (!save.is_open()) {
             throw error("--kld-save: " + o.save + " cannot be written");
         }
@@ -654,7 +718,9 @@ kld_result run_kld(backend & be, const kld_options & o) {
     kls.reserve((size_t) (want * ref.nrow));
     double nll_me = 0.0, nll_ref = 0.0;
     for (int64_t c = 0; c < want; ++c) {
-        ref.next_chunk();
+        if (!o.tokens_only) {
+            ref.next_chunk();
+        }
         const int32_t * ids   = ref.tokens.data() + (size_t) (c * ref.n_ctx);
         const int64_t   first = ref.n_ctx / 2;
         const int32_t   seq   = be.seq_new();
@@ -698,6 +764,10 @@ kld_result run_kld(backend & be, const kld_options & o) {
                             throw error("--kld-save: " + o.save + " cannot be written");
                         }
                     }
+                    if (o.tokens_only) {
+                        ++r.scored;
+                        continue;
+                    }
                     float    scale = 0.0f, minlp = 0.0f;
                     const uint16_t * q = ref.row(row, scale, minlp);
                     double k = 0.0;
@@ -734,6 +804,13 @@ kld_result run_kld(backend & be, const kld_options & o) {
             throw error("--kld-save: " + o.save + " cannot be written");
         }
         save.close();
+        if (!save) {
+            throw error("--kld-save: " + o.save + " cannot be closed");
+        }
+    }
+    if (o.tokens_only) {
+        std::filesystem::create_hard_link(pending.dir / "rows", dest);
+        return r;
     }
     if (r.scored > 0) {
         r.kl /= (double) r.scored;

@@ -23,6 +23,7 @@
 namespace q4 {
 
 class model;
+class drafter;
 
 // Token ids in a text: whole numbers separated by commas and / or white space (a file of --tokens, the value of
 // --ids). Returns "" or what is wrong (the first bad entry); an empty list is wrong.
@@ -44,6 +45,8 @@ struct ids_run_options {
     std::string dump_logits;
     bool                 cvec   = false;  // the run is steered with the backend's control vector (--control-vector*)
     bool                 ablate = false;  // ... and/or with its refusal direction projected out (--ablate)
+    drafter *            trained = nullptr;  // optional greedy verifier, owned by the caller
+    int                  window = 8;
 };
 
 struct ids_run_result {
@@ -54,6 +57,7 @@ struct ids_run_result {
     double               prompt_ms = 0.0;
     double               decode_ms = 0.0;
     uint64_t             seed      = 0;      // the seed the sampler ran with (sampled: what a repeated run needs)
+    std::string          draft_stats;
 };
 
 // Greedy: the largest logit, the lowest id of equal ones; -inf and NaN never win (-1 when none is finite or +inf).
@@ -144,6 +148,7 @@ struct kld_options {
     std::string save;             // --kld-save: this run's own log-probabilities in the same layout ("" none)
     int64_t     chunks = 0;       // --chunks: chunks to score; 0: every chunk of the file
     int64_t     chunk  = 512;     // prompt inputs per step
+    bool        tokens_only = false; // --kld-tokens: create a reference without comparing to one
 };
 
 struct kld_result {

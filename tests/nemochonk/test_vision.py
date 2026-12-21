@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import pathlib
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -214,6 +216,114 @@ def run_serve_geni(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, backen
     return toks, info_line
 
 
+def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, backend: str,
+                         turns: list[tuple[str, list[int], pathlib.Path | None, str]],
+                         extra_env: dict[str, str] | None = None) -> list[tuple[list[int], int, str]]:
+    cmd = [engine, "--serve", "--model", str(gguf), "--mmproj", str(mmproj), "--backend", backend,
+           "--kv", "f32", "--max-context", "256", "--drafting", "off", "--spec-min-p", "0",
+           "--prompt-cache", "16"]
+    if backend in ("cuda", "hip", "sycl"):
+        cmd += ["--gpus", "0"]
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    assert p.stdin is not None and p.stdout is not None
+    while True:
+        line = p.stdout.readline()
+        if not line:
+            err = p.stderr.read() if p.stderr else ""
+            raise RuntimeError(f"engine exited before READY: {err}")
+        if line.startswith("READY "):
+            break
+    results: list[tuple[list[int], int, str]] = []
+    for kind, prompt_ids, mmi1, flags in turns:
+        ids_s = ",".join(str(x) for x in prompt_ids)
+        if kind == "GENI":
+            assert mmi1 is not None
+            p.stdin.write(f"GENI 8 temperature=0 {flags} {mmi1} {ids_s}\n")
+        else:
+            p.stdin.write(f"GEN 8 temperature=0 {flags} {ids_s}\n")
+        p.stdin.flush()
+        toks: list[int] = []
+        reused = 0
+        finish = ""
+        while True:
+            line = p.stdout.readline()
+            if not line:
+                err = p.stderr.read() if p.stderr else ""
+                raise RuntimeError(f"engine exited before DONE: {err}")
+            if line.startswith("T "):
+                toks.append(int(line.split()[1]))
+            elif line.startswith("ERR ") or line.startswith("REFUSED "):
+                raise RuntimeError(f"engine error: {line.strip()}")
+            elif line.startswith("DONE "):
+                f = line.split()
+                finish = f[5]
+                reused = int(f[8])
+                break
+        results.append((toks, reused, finish))
+    p.stdin.write("QUIT\n")
+    p.stdin.flush()
+    p.wait(timeout=30)
+    return results
+
+
+def test_stop_during_vision(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, backend: str,
+                            prompt_ids: list[int], mmi1: pathlib.Path) -> None:
+    cmd = [engine, "--serve", "--model", str(gguf), "--mmproj", str(mmproj), "--backend", backend,
+           "--kv", "f32", "--max-context", "256", "--drafting", "off", "--spec-min-p", "0"]
+    if backend in ("cuda", "hip", "sycl"):
+        cmd += ["--gpus", "0"]
+    env = dict(os.environ)
+    env["MAYA_NC_VISION_CPU"] = "1"
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    assert p.stdin is not None and p.stdout is not None
+    while True:
+        line = p.stdout.readline()
+        if not line:
+            err = p.stderr.read() if p.stderr else ""
+            raise RuntimeError(f"engine exited before READY: {err}")
+        if line.startswith("READY "):
+            break
+    ids_s = ",".join(str(x) for x in prompt_ids)
+    # Send GENI immediately followed by STOP; engine must cancel cleanly without ERR and serve the next request.
+    t0 = time.monotonic()
+    p.stdin.write(f"GENI 8 temperature=0 {mmi1} {ids_s}\nSTOP\n")
+    p.stdin.flush()
+    saw_done = False
+    while True:
+        line = p.stdout.readline()
+        if not line:
+            raise RuntimeError("engine exited before cancelled DONE")
+        if line.startswith("ERR ") or line.startswith("REFUSED "):
+            raise RuntimeError(f"unexpected error on vision cancel: {line.strip()}")
+        if line.startswith("DONE "):
+            saw_done = True
+            assert line.split()[5] == "cancel", line
+            break
+    elapsed = time.monotonic() - t0
+    assert saw_done and elapsed < 10.0, (saw_done, elapsed)
+    # Next request on the same server must succeed cleanly (FIFO not wedged)
+    p.stdin.write(f"GENI 4 temperature=0 {mmi1} {ids_s}\n")
+    p.stdin.flush()
+    toks = []
+    while True:
+        line = p.stdout.readline()
+        if not line:
+            raise RuntimeError("engine exited before follow-up DONE")
+        if line.startswith("T "):
+            toks.append(int(line.split()[1]))
+        elif line.startswith("ERR ") or line.startswith("REFUSED "):
+            raise RuntimeError(f"follow-up failed after vision cancel: {line.strip()}")
+        elif line.startswith("DONE "):
+            break
+    assert len(toks) == 4, toks
+    p.stdin.write("QUIT\n")
+    p.stdin.flush()
+    p.wait(timeout=30)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True)
@@ -305,6 +415,71 @@ def main() -> int:
             toks2_mtp, _ = run_serve_geni(a.engine, gguf, mmproj, be, "mtp", prompt2, mmi1_two, "spec=4 spec_mtp=1")
             print(f"[{be}] GENI two-img    MTP off={toks2_off} mtp={toks2_mtp}")
             assert toks2_off == toks2_mtp and len(toks2_off) == 8, (be, toks2_off, toks2_mtp)
+
+            # 5. Issue #1915 Part B: per-picture prefix cache reuse (append, replace middle, remove, text-only)
+            #    must be 100% bit-exact vs cold=1!
+            rgb1_alt = rng.integers(0, 256, size=(16, 24, 3), dtype=np.uint8)
+            rgb3 = rng.integers(0, 256, size=(8, 16, 3), dtype=np.uint8)
+            # Long-enough prefix with marks so restore points sit right at picture starts
+            p_base = [1, 3, 5, 6] + span1 + [7, 8, 9]                    # pic1 at 4, len 15
+            pic1_at = 4
+            pic2_at = len(p_base) + 2                                    # 17
+            p_add2 = p_base + [14, 15] + span2 + [16, 17]                # pic1@4, pic2@17, len 22
+            pic3_at = len(p_add2) + 2                                    # 24
+            p_add3 = p_add2 + [18, 19] + span2 + [20, 21]                # pic1@4, pic2@17, pic3@24, len 29
+            p_text_only = [1, 3, 5, 6, 22, 23, 24, 25]                   # shares 0..3 before pic1@4
+
+            m_p1 = d / "pfx1.mmi1"
+            m_p2 = d / "pfx2.mmi1"
+            m_p3 = d / "pfx3.mmi1"
+            m_p2_alt = d / "pfx2_alt.mmi1"
+            write_mmi1(m_p1, [(pic1_at, rgb1)])
+            write_mmi1(m_p2, [(pic1_at, rgb1), (pic2_at, rgb2)])
+            write_mmi1(m_p3, [(pic1_at, rgb1), (pic2_at, rgb2), (pic3_at, rgb3)])
+            write_mmi1(m_p2_alt, [(pic1_at, rgb1_alt), (pic2_at, rgb2)])
+
+            # Cold reference answers
+            cold_res = run_serve_geni_multi(a.engine, gguf, mmproj, be, [
+                ("GENI", p_add2, m_p2, "cold=1"),
+                ("GENI", p_add3, m_p3, "cold=1"),
+                ("GENI", p_add2, m_p2_alt, "cold=1"),
+                ("GENI", p_base + [26], m_p1, "cold=1"),
+                ("GEN",  p_text_only, None, "cold=1"),
+            ])
+            # Warm multi-turn sequence exercising append -> append -> replace middle -> remove -> text-only
+            warm_res = run_serve_geni_multi(a.engine, gguf, mmproj, be, [
+                ("GENI", p_base, m_p1, f"marks={pic1_at}"),
+                ("GENI", p_add2, m_p2, f"marks={pic1_at},{pic2_at}"),
+                ("GENI", p_add3, m_p3, f"marks={pic1_at},{pic2_at},{pic3_at}"),
+                ("GENI", p_add2, m_p2_alt, f"marks={pic1_at},{pic2_at}"),
+                ("GENI", p_base + [26], m_p1, f"marks={pic1_at}"),
+                ("GEN",  p_text_only, None, ""),
+            ])
+            # Append pic2 after pic1: Turn 0 generated tokens past p_base, so convo restores its (len-1) checkpoint
+            assert warm_res[1][1] == len(p_base) - 1, (be, "append pic2 reused", warm_res[1][1], len(p_base) - 1)
+            assert warm_res[1][0] == cold_res[0][0], (be, "append pic2 parity", warm_res[1][0], cold_res[0][0])
+            # Append pic3 after pic1+pic2: must reuse len(p_add2) - 1 tokens (entire prior 2-pic prompt!)
+            assert warm_res[2][1] == len(p_add2) - 1, (be, "append pic3 reused", warm_res[2][1], len(p_add2) - 1)
+            assert warm_res[2][0] == cold_res[1][0], (be, "append pic3 parity", warm_res[2][0], cold_res[1][0])
+            # Replace pic1 at pos 4: reuse must stop <= pic1_at (4) and match cold bit-exact
+            assert warm_res[3][1] <= pic1_at, (be, "replace pic1 reused", warm_res[3][1], pic1_at)
+            assert warm_res[3][0] == cold_res[2][0], (be, "replace pic1 parity", warm_res[3][0], cold_res[2][0])
+            # Remove pic2 (and restore pic1 original): reuse must stop <= pic1_at and match cold
+            assert warm_res[4][1] <= pic1_at, (be, "remove pic2 reused", warm_res[4][1], pic1_at)
+            assert warm_res[4][0] == cold_res[3][0], (be, "remove pic2 parity", warm_res[4][0], cold_res[3][0])
+            # Text-only after picture: reuse stops at pic1_at (4) and matches cold
+            assert warm_res[5][1] == pic1_at, (be, "text-only after pic reused", warm_res[5][1], pic1_at)
+            assert warm_res[5][0] == cold_res[4][0], (be, "text-only parity", warm_res[5][0], cold_res[4][0])
+            print(f"[{be}] picture prefix reuse PASS (reused: add2={warm_res[1][1]}, add3={warm_res[2][1]}, "
+                  f"replace={warm_res[3][1]}, text={warm_res[5][1]})")
+
+            # 6. Issue #1915 Part A: STOP cancel during vision + MAYA_NC_VISION_CPU=1 fallback parity
+            test_stop_during_vision(a.engine, gguf, mmproj, be, p_base, m_p1)
+            vcpu_res = run_serve_geni_multi(a.engine, gguf, mmproj, be,
+                                            [("GENI", p_add2, m_p2, "cold=1")],
+                                            extra_env={"MAYA_NC_VISION_CPU": "1"})
+            assert vcpu_res[0][0] == cold_res[0][0], (be, "MAYA_NC_VISION_CPU=1 parity", vcpu_res[0][0], cold_res[0][0])
+            print(f"[{be}] vision STOP cancel + MAYA_NC_VISION_CPU=1 parity PASS")
 
     print("ALL VISION TESTS PASS")
     return 0

@@ -109,19 +109,22 @@ export function tierShares(n, eng = {}) {
     return {vu, ru: total - vu, total, disk: 0, vramGb: null, ramGb: null, diskGb: null};
   }
   const ds4 = eng.engine_kind === "ds4";
-  // (maya-qwen4moe on a GPU: before the first STAT arrives, show the start's placement from INFO)
-  const q4Init = eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng) && n.vram_used == null && n.ram_used == null;
-  const vu = q4Init ? (+eng.vram_slots || +eng.expert_slots || 0) : (n.vram_used || 0);
-  const ru = q4Init ? (+eng.ram_slots || 0) : (n.ram_used || 0);
+  // Qwen4 GPU placement comes from INFO until the corresponding STAT counts arrive.
+  const q4Gpu = eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng);
+  const q4VramInit = q4Gpu && n.vram_used == null;
+  const q4RamInit = q4Gpu && n.ram_used == null;
+  const vu = q4VramInit ? (+(eng.vram_slots ?? eng.expert_slots) || 0) : (n.vram_used || 0);
+  const ru = q4RamInit ? (+eng.ram_slots || 0) : (n.ram_used || 0);
   const total = (ds4 ? vu + (n.cpu_n != null ? n.cpu_n : +eng.cpu_experts || 0) : eng.experts) || Math.max(1, vu + ru);
   const disk = Math.max(0, total - vu - ru);
   const gbOf = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
   const numOf = (x) => (x != null && x !== "" && Number.isFinite(+x) ? +x : null);
   // (maya-ling names the SSD's bytes ssd_gb)
   return {vu, ru, total, disk,
-          vramGb: q4Init ? numOf(eng.vram_gb) : gbOf(n.vram_gb),
-          ramGb: q4Init ? numOf(eng.ram_gb) : gbOf(n.ram_gb),
-          diskGb: q4Init ? numOf(eng.disk_gb) : gbOf(eng.engine_kind === "ling" ? n.ssd_gb : n.disk_gb)};
+          vramGb: gbOf(n.vram_gb) ?? (q4VramInit ? numOf(eng.vram_gb) : null),
+          ramGb: gbOf(n.ram_gb) ?? (q4RamInit ? numOf(eng.ram_gb) : null),
+          diskGb: gbOf(eng.engine_kind === "ling" ? n.ssd_gb : n.disk_gb) ??
+                  (q4VramInit && q4RamInit ? numOf(eng.disk_gb) : null)};
 }
 
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
@@ -383,16 +386,28 @@ export async function loadUpdate(force = false) {
   return S.update;
 }
 export async function startUpdate() {
-  const v = S.update && S.update.latest && S.update.latest.version;
-  if (!v) return;
+  const u = S.update;
+  const offer = u && u.offer;
+  const v = (offer && offer.version) || (u && u.latest && u.latest.version);
+  if (!v || !offer || u.error || !u.can_update) return;
+  const safeRepo = offer.repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(offer.repo) ? offer.repo : "";
+  const src = safeRepo ? ` from <b>${safeRepo}</b>` : "";
   const ok = await confirmDialog(`Update Project Maya to v${v}?`,
-    "<p>Only Maya's code is updated: <b>the model is not downloaded again</b>, and its files, your settings and the " +
+    `<p>Only Maya's code is updated${src}: <b>the model is not downloaded again</b>, and its files, your settings and the ` +
     "chats in this browser stay.</p><p>Maya finishes the answer it is writing, downloads the new code (git), compiles " +
     "only the engine files that changed (usually a few minutes; the terminal shows the progress) and loads the model " +
     "again. Apps using the API are asked to try again meanwhile.</p>", `Update to v${v}`);
   if (!ok) return;
   try {
-    await api("api/update", {method: "POST", body: {}});
+    await api("api/update", {method: "POST", body: {
+      version: offer.version,
+      tag: offer.tag,
+      repo: offer.repo,
+      transport: offer.transport,
+      verified: !!offer.verified,
+      verified_repo: offer.verified_repo ?? null,
+      token: offer.token,
+    }});
   } catch (e) {
     toast("error", "The update did not start", e.message, 9000);
     loadUpdate();

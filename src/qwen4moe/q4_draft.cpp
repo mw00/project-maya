@@ -1067,27 +1067,43 @@ int32_t spec_decoder::mtp_len(int32_t n) const {
     return n;
 }
 
-void spec_decoder::round() {
+append_entry spec_decoder::prepare_batch() {
     const plan &   p = prepare();
-    seq_input      in;
+    append_entry entry;
+    entry.seq = s_.seq;
+    auto & in = entry.in;
     in.n      = (int64_t) p.input.size();
     in.tokens = p.input.data();
     in.pos    = first_positions((size_t) in.n);
-    append_options ao;
+    auto & ao = entry.opt;
     ao.logits        = p.logits;
     ao.cvec          = s_.cvec;
     ao.ablate        = s_.ablate;
     ao.verify_window = p.verify_window;
+    rows_.clear();
+    ao.logits_out = &rows_;
+    return entry;
+}
+
+void spec_decoder::finish_batch(double elapsed_ms) {
+    st_.verify_ms += elapsed_ms;
+    note_append(plan_.input.size(), elapsed_ms);
+    finish(rows_);
+}
+
+void spec_decoder::round() {
+    append_entry entry = prepare_batch();
+    auto & ao = entry.opt;
     const bool use_argmax = s_.be->info().fast_greedy_argmax && s_.smp->plain_greedy() && !s_.want_lp && !s_.shape;
     if (use_argmax) {
         ao.logits_out = nullptr;
         ao.argmax_out = &argmax_rows_;
         argmax_rows_.clear();
         const clk::time_point t = clk::now();
-        s_.be->append(s_.seq, in, ao);
+        s_.be->append(entry.seq, entry.in, ao);
         const double ms = ms_since(t);
         st_.verify_ms += ms;
-        note_append(p.input.size(), ms);
+        note_append(plan_.input.size(), ms);
         finish_argmax(argmax_rows_);
         return;
     }
@@ -1102,18 +1118,16 @@ void spec_decoder::round() {
         ao.top_out = &tops_;
     }
     tops_.clear();
-    ao.logits_out = &rows_;
-    rows_.clear();
     const clk::time_point t = clk::now();
-    s_.be->append(s_.seq, in, ao);
+    s_.be->append(entry.seq, entry.in, ao);
     const double ms = ms_since(t);
-    st_.verify_ms += ms;
-    note_append(p.input.size(), ms);
     if (use_top && !tops_.empty()) {
+        st_.verify_ms += ms;
+        note_append(plan_.input.size(), ms);
         finish_top(tops_);
         return;
     }
-    finish(rows_);
+    finish_batch(ms);
 }
 
 void spec_decoder::settle() {

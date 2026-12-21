@@ -337,6 +337,90 @@ bool run_cpu_tests() {
             all_ok &= test_cpu_iq_pair(p0, p1, pr.first, pr.second, T, 2);
         }
     }
+
+    // Targeted check of the 64-row q8_K CPU split path (split_q8k == true):
+    // exercises n_uniq in {1, 3, 4}, Fx in {256, 768, 4096} (up to n_sb_fx=16 / sb_rem[64] boundary),
+    // and uneven pair counts per expert (1, 3, 7, 9, 13, 17 -> non-multiples of c_step).
+    {
+        nc::thread_pool p_wide(8);
+        nc::thread_pool * pools[1] = { &p_wide };
+        nc::CpuIqMoeScratch scratch;
+        struct SplitCase { uint32_t up_t; uint32_t dn_t; int n_uniq; int Fx; std::vector<int> pairs_per_exp; };
+        const SplitCase cases[] = {
+            { nc::T_IQ2_S,   nc::T_IQ2_S,   1,  256, { 1 } },
+            { nc::T_IQ3_XXS, nc::T_IQ3_XXS, 3,  768, { 3, 7, 13 } },
+            { nc::T_IQ3_S,   nc::T_IQ2_S,   4,  768, { 1, 9, 5, 17 } },
+            { nc::T_IQ2_XS,  nc::T_IQ3_XXS, 1, 4096, { 11 } },
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const auto & sc = cases[ci];
+            const int L = 256, Fx = sc.Fx, n_uniq = sc.n_uniq;
+            int T = 0;
+            for (int c : sc.pairs_per_exp) { T = std::max(T, c); }
+            Rng rng(0x5A170000ull ^ (uint64_t) ci * 997ull);
+            const size_t up_rb = nc::row_bytes(sc.up_t, (uint64_t) L);
+            const size_t dn_rb = nc::row_bytes(sc.dn_t, (uint64_t) Fx);
+            const size_t up_es = (size_t) Fx * up_rb;
+            const size_t dn_es = (size_t) L * dn_rb;
+            std::vector<uint8_t> W_up = make_random_weights(sc.up_t, n_uniq * Fx, L, rng.next_u64());
+            std::vector<uint8_t> W_dn = make_random_weights(sc.dn_t, n_uniq * L, Fx, rng.next_u64());
+            std::vector<const uint8_t *> up_p(n_uniq), dn_p(n_uniq);
+            for (int u = 0; u < n_uniq; ++u) {
+                up_p[u] = W_up.data() + (size_t) u * up_es;
+                dn_p[u] = W_dn.data() + (size_t) u * dn_es;
+            }
+            const uint8_t * const * up_arr[1] = { up_p.data() };
+            const uint8_t * const * dn_arr[1] = { dn_p.data() };
+
+            std::vector<float> latent((size_t) T * (size_t) L);
+            for (float & v : latent) { v = rng.next_f32(-1.1f, 1.1f); }
+            std::vector<int32_t> exp_off(n_uniq + 1, 0), pair_toks;
+            std::vector<float>   pair_wts;
+            for (int u = 0; u < n_uniq; ++u) {
+                for (int p = 0; p < sc.pairs_per_exp[(size_t) u]; ++p) {
+                    pair_toks.push_back(p % T);
+                    pair_wts.push_back(rng.next_f32(0.15f, 0.85f));
+                }
+                exp_off[u + 1] = (int32_t) pair_toks.size();
+            }
+
+            // FP32 reference
+            std::vector<float> ref_out((size_t) T * (size_t) L, 0.0f);
+            std::vector<float> wrow_up(L), wrow_dn(Fx), h_tmp(Fx);
+            for (int u = 0; u < n_uniq; ++u) {
+                for (int p = exp_off[u]; p < exp_off[u + 1]; ++p) {
+                    const int t = pair_toks[p];
+                    const float wt = pair_wts[p];
+                    const float * x = latent.data() + (size_t) t * (size_t) L;
+                    for (int r = 0; r < Fx; ++r) {
+                        nc::dequantize_row(sc.up_t, up_p[u] + (size_t) r * up_rb, wrow_up.data(), L);
+                        double acc = 0.0;
+                        for (int i = 0; i < L; ++i) { acc += (double) wrow_up[i] * (double) x[i]; }
+                        h_tmp[r] = clamped_relu2((float) acc);
+                    }
+                    float * dst = ref_out.data() + (size_t) t * (size_t) L;
+                    for (int r = 0; r < L; ++r) {
+                        nc::dequantize_row(sc.dn_t, dn_p[u] + (size_t) r * dn_rb, wrow_dn.data(), Fx);
+                        double acc = 0.0;
+                        for (int i = 0; i < Fx; ++i) { acc += (double) wrow_dn[i] * (double) h_tmp[i]; }
+                        dst[r] += wt * (float) acc;
+                    }
+                }
+            }
+
+            std::vector<float> got_out((size_t) T * (size_t) L, 0.0f);
+            nc::iq_moe_cpu_batch(pools, 1, scratch, sc.up_t, sc.dn_t, n_uniq,
+                                 up_arr, dn_arr, exp_off.data(), pair_toks.data(), pair_wts.data(),
+                                 latent.data(), got_out.data(), T, L, Fx);
+            const ErrStats st = compare_vecs(got_out.data(), ref_out.data(), got_out.size());
+            if (!(st.rms_rel < 0.025f)) {
+                std::fprintf(stderr,
+                             "FAIL CPU split_q8k case %zu (%s/%s, n_uniq=%d, Fx=%d): rms_rel=%.5f max_abs=%.5f\n",
+                             ci, nc::type_name(sc.up_t), nc::type_name(sc.dn_t), n_uniq, Fx, st.rms_rel, st.max_abs);
+                all_ok = false;
+            }
+        }
+    }
     std::printf("CPU IQ MoE tests: %s\n", all_ok ? "PASS" : "FAIL");
     return all_ok;
 }
