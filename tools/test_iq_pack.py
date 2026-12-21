@@ -88,6 +88,40 @@ class CompatibilityTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source)), 1)
 
+    def test_ple_conv1d_f32_exact_to_f16(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source = root / "model.gguf"
+            values = np.linspace(-1.0, 1.0, 256, dtype=np.float16).astype(np.float32).reshape(4, 64)
+            other = np.arange(256, dtype=np.float32).reshape(4, 64)
+            write_gguf(source, [("blk.1.ple_conv1d.weight", values, Q.F32),
+                                ("blk.1.attn_norm.weight", other, Q.F32)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source), True), 0)
+            _, rows = iq_pack.read_index(root / "index.txt")
+            conv = rows["blk.1.ple_conv1d.weight"]
+            self.assertEqual((conv[2], int(conv[6])), ("5", 512))
+            dense = (root / "dense.bin").read_bytes()
+            off = int(conv[5])
+            np.testing.assert_array_equal(np.frombuffer(dense[off:off + 512], dtype=np.float16),
+                                          values.astype(np.float16).ravel())
+            after = rows["blk.1.attn_norm.weight"]
+            self.assertEqual((after[2], int(after[5]), int(after[6])), ("2", 512, 1024))
+            np.testing.assert_array_equal(np.frombuffer(dense[512:1536], dtype=np.float32), other.ravel())
+            conv_rec = {c["name"]: c for c in json.loads((root / "compat-bf16.json").read_text())["tensors"]}
+            self.assertEqual(conv_rec["blk.1.ple_conv1d.weight"]["source_type"], "F32")
+            self.assertEqual(conv_rec["blk.1.ple_conv1d.weight"]["to"], "F16")
+
+    def test_ple_conv1d_f32_inexact_refused(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source = root / "model.gguf"
+            values = np.full((4, 64), 0.10001, dtype=np.float32)
+            write_gguf(source, [("blk.1.ple_conv1d.weight", values, Q.F32)])
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source)), 1)
+            self.assertIn("F16 cannot hold exactly", out.getvalue())
+
     def test_existing_bf16_pack_remains_byte_identical(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
