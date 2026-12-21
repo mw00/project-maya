@@ -266,6 +266,9 @@ class spec_decoder {
     };
     const plan & prepare();
     void         finish(const std::vector<float> & rows);
+    // Grouped verification keeps each entry's input, positions and output here until finish_batch.
+    append_entry prepare_batch();
+    void         finish_batch(double elapsed_ms);
     void         round();
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the

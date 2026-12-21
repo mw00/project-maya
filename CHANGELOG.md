@@ -4,6 +4,42 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.35 - 2026-12-20
+
+Qwen4 adds opt-in asymmetric KVarN KV caches with a rolling FP16 tail, CUDA KV streaming, and experimental DFlash2 drafting. Intel Arc Pro B65 and B70 (Battlemage G31) gain ahead-of-time SYCL kernels and XMX support across engines, alongside hardened updater verification, multi-engine fixes, and 18 community benchmark rows.
+
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Asymmetric KVarN KV caches and rolling FP16 tail (`#1938`):** Adds opt-in `kvarn2`–`kvarn8` KV caches (including asymmetric `--k` / `--v` pairs), `q4_0` (`q4`) and `k8v4` modes, configurable rolling FP16 tails (`--kv-tail`), and a `--kv-capabilities` probe on CUDA and HIP builds. Setup and the Models page preserve custom KV configurations automatically; default `q8` behavior is unchanged.
+- **CUDA KV streaming, multi-GPU drafting, and experimental DFlash2 (`#1938`):** Adds opt-in host-backed CUDA KV streaming (`--kv-streaming on|auto`), multi-GPU pipelined and parallel drafting improvements, and experimental DFlash2 speculative drafting (`--draft dflash2`).
+- **Unified-memory planning fix (`#1768`):** Stops capping unified-memory device plans by the OS `MemAvailable` figure when the GPU reports more memory than the OS counts as RAM (such as Windows on RTX Spark N1X), keeping experts resident in VRAM instead of spilling to storage.
+- **Attribution notice in `--help` / `-h`:** Appends the engine's attribution notice to `--help` and `-h` output to match `--version` and `--licence`.
+
+### Intel Arc
+- **Ahead-of-time kernels and XMX for Battlemage G31 (`#1925`):** Adds `intel_gpu_bmg_g31` detection (PCI IDs `e220`–`e223` and `Arc Pro B65 / B70` naming) and AOT SYCL compilation targets across DeepSeek-V4.1-Flash, Mistral 5 Nano, and Qwen4 builds and setup, plus XMX kernel enablement for Mistral 5 Nano and Qwen4.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Loopback mixed-GPU splits and remote part address filtering (`#1968`):** Keeps local `--mixed-gpus split` traffic bound to `127.0.0.1` and adds optional `MAYA_POOL_BIND` and `MAYA_POOL_PEER` IPv4 controls to restrict cross-machine `--part-serve` links.
+- **Per-device indexer scratch sizing (`#1970`):** Sizes per-GPU decode indexer scratch buffers to the layers actually placed on each card rather than allocating full context on every card.
+- **Active ablation row check (`#1973`):** Only disables `DS4_AR_POST` and `DS4_LATE_POST` when ablation rows are actually active.
+- **Strict CLI numeric validation (`#1954`):** Routes the remaining core placement and runtime numeric flags through `num()` range checking so invalid values fail cleanly instead of silently turning into `0`.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **Default thread count on 8-core and smaller SMT CPUs (`#1957`):** Uses the physical core count by default on CPUs with 8 or fewer physical cores while keeping `1.5x` SMT scaling on larger symmetric CPUs.
+- **Windows on ARM64 build compatibility (`#1933`):** Checks target architecture before compiler in `cpu_relax()` and `cpu_relax_moe()` so `maya-nemochonk` builds cleanly with MSVC on ARM64.
+
+### Updater, Server, Benchmarks & Docs
+- **Hardened official updater compatibility:** Verifies the official repository by numeric GitHub repository ID (`1407997858`) with pre-connect redirect checks, automatic stale-offer clearing on failed refreshes, strict offer-to-source binding with single-tag fetches, and rate-limit/timeout hardening (preserving `mw00/project-maya`).
+- **GLM tool-call parser recovery (`#1959`):** Cleanly terminates a GLM tool-call value when the model omits `</arg_value>` before the next declared `<arg_key>` pair, across both complete and streamed responses.
+- **Mid-stream error accounting in `agent_bench` (`#1961`):** Counts mid-stream engine error events followed by `[DONE]` as failed requests instead of completed turns.
+- **Systemd session-parking guidance (`#1960`):** Recommends `KillMode=mixed` in `docs/SETUP.md` so `maya.py` can flush parked conversations (`.ncslots`) cleanly on service stop.
+- **Community benchmark additions:** Added 18 verified community benchmark rows to `README.md` across Mistral 5 Nano (`#1929`, `#1852`, `#1918`, `#1861`, `#1937`, `#1866`), GLM-5.3-Flash (`#1820`, `#1825`), and DeepSeek-V4.1-Flash (`#1801`, `#1809`, `#1776`, `#1791`, `#1753`, `#1892`, `#1850`, `#1783`, `#1781`, `#1867`).
+
+### Contributors
+Thank you to **Anbeeld** (`#1938`), **tragicwinds** (`#1959`), **DKeken** (`#1968`, `#1961`), **roihuvaara** (`#1925`), **midhatn** (`#1970`), **Obscuras211** (`#1933`, `#1768`), **trappsquid** (`#1973`), and **yeze** (`#1954`) for the PRs, as well as **LeandrosCatania** (`#1957`), **salty-solnet** (`#1960`), **penink-WH** (`#1929`), **dailygeek** (`#1852`), **KB-hmm** (`#1918`), **drrck82** (`#1861`), **phuai007** (`#1937`), **ppkrol** (`#1866`), **zeljkokalezic** (`#1820`, `#1809`, `#1791`), **Vyviel** (`#1825`), **DikiyLifter** (`#1801`), **KCrawford100** (`#1776`), **talisp** (`#1753`), **ghbench** (`#1892`), **itsskin** (`#1850`), **Artur400tr** (`#1783`), **arpleasa** (`#1781`), and **capylab** (`#1867`) for the reports, testing, and benchmarks in this release!
+
 ## v1.2.34 - 2026-12-20
 
 Mistral 5 Nano can now use NVIDIA and AMD cards together on Linux. DeepSeek-V4.1-Flash-1214 gains two EXL3 options and native Blackwell FP4 kernels. You can also export benchmark results locally as JSON and Markdown.

@@ -768,6 +768,7 @@ struct Dev {
     float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
     TopkScratch tks;                                   // a window's indexer top k over long rows (topk's segments)
+    size_t scores_cap = 0;                             // per-device d.scores row stride (sized to its ix_src layers)
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
     int* cpu_any = nullptr;                           // the window's routing has a CPU-lane pick (route_publish's)
     // (DS4_MULTI_ATTN) index_score_rows' keys now go with each launch (#1743: this pinned array was refilled before its
@@ -3704,6 +3705,12 @@ struct Model::Impl {
     }
     int abl_seq() const { return sqs.empty() || sq_pt < 0 || sq_pt >= (int) abl_on.size() ? 0 : sq_pt; }
     bool abl_row(int seq) const { return seq >= 0 && seq < (int) abl_on.size() && abl_on[(size_t) seq] != 0; }
+    bool abl_active(const Dev& d, int T, const WinPlan& wp) const {
+        if (d.abl_r == nullptr || abl_on.empty()) return false;
+        if (wp.nrow <= 0 || wp.nrow != T) return abl_on[(size_t) abl_seq()] != 0;
+        for (int t = 0; t < T; ++t) if (abl_row(wp.rseq[t])) return true;
+        return false;
+    }
     static const Layer& member(const Layer& l, int m) { return m == 0 ? l : l.mates[(size_t) m - 1]; }
     // bytes of a VRAM slot of l's experts (a member's part of each, in a group)
     static size_t unit(const Layer& l) { return l.nm > 1 ? l.hblob : l.blob; }
@@ -6674,21 +6681,51 @@ struct Model::Impl {
                 }
             }
 
+        // per device: size indexer score/bitmap/topk scratch to the layers this device actually runs
+        // (e.g. uses_cand-only GPUs never score > cand_topk * cand_blk keys and never touch d.bm or d.tks;
+        //  ratio=2-only GPUs never score > ceil(max_context / 2) keys and never touch d.bm)
+        std::vector<size_t> dev_scores_cap(devs.size(), 0);
+        std::vector<bool> dev_need_bm(devs.size(), false);
+        for (const Layer& l0 : L)
+            for (int m = 0; m < l0.nm; ++m) {
+                const Layer& l = member(l0, m);
+                if (!l0.ix_src || l.dev < 0 || (size_t) l.dev >= devs.size()) continue;
+                if (l0.cand_src) dev_need_bm[(size_t) l.dev] = true;
+                size_t keys = 0;
+                if (l0.uses_cand && g.cand_topk > 0 && g.cand_blk > 0)
+                    keys = (size_t) g.cand_topk * (size_t) g.cand_blk;
+                else {
+                    const int r = std::max(1, l0.ratio);
+                    keys = ((size_t) o.max_context + (size_t) r - 1) / (size_t) r;
+                }
+                dev_scores_cap[(size_t) l.dev] = std::max(dev_scores_cap[(size_t) l.dev], keys);
+            }
+
         // per device: the scratch, the caches, the dense weights
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             const int D = g.dim, H = g.hc;
             const size_t W = kWin, P = (size_t) kWin * kPicks, cap = (size_t) o.max_context + 64;
+            const size_t sc_cap = dev_scores_cap[di] > 0
+                                      ? std::min(cap, ((dev_scores_cap[di] + 63) / 64) * 64 + 64)
+                                      : 0;
+            d.scores_cap = sc_cap;
+            const size_t tp = sc_cap >= (size_t) kTopkSegMin
+                                  ? (size_t) std::max(2, std::min(kTopkSegMax, (int) ((sc_cap + kTopkSeg - 1) / kTopkSeg)))
+                                  : 0;
             bool ok = dalloc(d, d.h, W * H * D, err) && dalloc(d, d.h2, W * H * D, err) && dalloc(d, d.x, W * D, err) &&
                       dalloc(d, d.qr, W * g.q_lora, err) && dalloc(d, d.q, W * g.heads * g.hd, err) &&
                       dalloc(d, d.kvr, W * g.hd, err) && dalloc(d, d.ckr, W * g.hd, err) &&
                       dalloc(d, d.cgr, W * g.hd, err) && dalloc(d, d.latent, W * g.hd, err) &&
                       dalloc(d, d.ikr, W * g.ix_hd, err) && dalloc(d, d.iq, W * g.ix_heads * g.ix_hd, err) &&
-                      dalloc(d, d.iw, W * 64, err) && dalloc(d, d.scores, W * cap, err) &&
-                      dalloc(d, d.tks.val, kTksRows * tks_p() * g.ix_topk, err) &&
-                      dalloc(d, d.tks.idx, kTksRows * tks_p() * g.ix_topk, err) &&
-                      dalloc(d, d.tks.cnt, kTksRows * tks_p(), err) && dalloc(d, d.tks.kth, kTksRows * tks_p(), err) &&
-                      dalloc(d, d.bm, W * bm_stride(), err) && dalloc(d, d.o, W * g.heads * g.hd, err) &&
+                      dalloc(d, d.iw, W * 64, err) &&
+                      (sc_cap == 0 || dalloc(d, d.scores, W * sc_cap, err)) &&
+                      (tp == 0 || (dalloc(d, d.tks.val, kTksRows * tp * g.ix_topk, err) &&
+                                   dalloc(d, d.tks.idx, kTksRows * tp * g.ix_topk, err) &&
+                                   dalloc(d, d.tks.cnt, kTksRows * tp, err) &&
+                                   dalloc(d, d.tks.kth, kTksRows * tp, err))) &&
+                      (!dev_need_bm[di] || dalloc(d, d.bm, W * bm_stride(), err)) &&
+                      dalloc(d, d.o, W * g.heads * g.hd, err) &&
                       dalloc(d, d.oa, W * g.o_groups * g.o_lora, err) && dalloc(d, d.ao, W * D, err) &&
                       dalloc(d, d.mix, W * 32, err) && dalloc(d, d.a_pre, W * 8, err) && dalloc(d, d.a_post, W * 8, err) &&
                       dalloc(d, d.a_comb, W * 64, err) && dalloc(d, d.f_pre, W * 8, err) &&
@@ -6711,7 +6748,8 @@ struct Model::Impl {
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
             if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
-            d.tks.T = (int) kTksRows, d.tks.P = (int) tks_p(), d.tks.K = g.ix_topk;
+            if (tp > 0) d.tks.T = (int) kTksRows, d.tks.P = (int) tp, d.tks.K = g.ix_topk;
+            else d.tks.T = 0, d.tks.P = 0, d.tks.K = 0;
             if ((decode_trim & 1) && !(dalloc(d, d.shq8, (size_t) kWin * g.ff, err) &&
                                        dalloc(d, d.shd8, (size_t) kWin * g.ff / 32, err)))
                 return false;
@@ -34164,7 +34202,7 @@ struct Model::Impl {
                     // (iw rows are 64 apart)
                     gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
                                   1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
-                    const long long ss = (long long) o.max_context + 64;
+                    const long long ss = (long long) d.scores_cap;
                     bool restrict_ = false;
                     for (int t = 0; t < T; ++t)
                         restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
@@ -34489,7 +34527,7 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         const int D = g.dim, T = mp.T, HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
-        const long long ss = (long long) o.max_context + 64;
+        const long long ss = (long long) d.scores_cap;
         Rows lim;
         int clen_max = 0;
         for (int t = 0; t < T; ++t) {
@@ -34958,7 +34996,7 @@ struct Model::Impl {
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
             // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
-            if (ar_post && !hs && (d.abl_r == nullptr || abl_on.empty()) && !window_peer(d, T * D)) {
+            if (ar_post && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -35337,7 +35375,7 @@ struct Model::Impl {
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             bool fp = false;   // (DS4_AR_POST: MoE hc_post done in the all-reduce)
             if (nm > 1) {
-                if (ar_post && !late && !hs && (d.abl_r == nullptr || abl_on.empty()) && !window_peer(d, T * D)) {
+                if (ar_post && !late && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D)) {
                     HcPost hp;
                     hp.res = d.h;
                     hp.post = d.f_post;
@@ -35361,7 +35399,7 @@ struct Model::Impl {
             }
             // (DS4_LATE_POST: the add and hc_post in one launch - no hc_side, no ablation)
             bool lp = fp;
-            if (late && late_post_on && !hs && (d.abl_r == nullptr || abl_on.empty())) {
+            if (late && late_post_on && !hs && !abl_active(d, T, wp)) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.f_post;

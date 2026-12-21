@@ -1265,7 +1265,9 @@
    "covers": [
     "flag:--remote-part",
     "flag:--part-from",
-    "flag:--part-serve"
+    "flag:--part-serve",
+    "setting:MAYA_POOL_BIND",
+    "setting:MAYA_POOL_PEER"
    ],
    "status": "planned: GPU backend (G12), 3A (Mixed vendors: a networked part server); D3 lets it follow the merge as \"not yet\"",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",

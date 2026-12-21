@@ -110,6 +110,167 @@ class GlmCalls(unittest.TestCase):
             self.assertEqual(json.loads(streamed), {"city": "Paris", "days": 3}, pieces)
 
 
+BROWSER = [{"name": "browser", "parameters": {"type": "object", "properties": {
+    "action": {"type": "string"}, "targetUrl": {"type": "string"}, "timeoutMs": {"type": "integer"},
+    "note": {"type": "string"}}}}]
+
+
+STRUCT = [{"name": "store", "parameters": {"type": "object", "properties": {
+    "data": {"type": "object"}, "action": {"type": "string"}, "count": {"type": "integer"}}}}]
+
+
+class GlmLeftOutEndTag(unittest.TestCase):
+    """GLM now and then leaves out a value's </arg_value> and writes the next pair straight away (GLM-5.3: 10 of
+    18,002 recorded calls of an agent framework arrived as `"action": "open<arg_key>targetUrl</arg_key><arg_value>https://.."`).
+    The value ends where the next pair starts, when that pair names a declared parameter the call has not given yet
+    and an end tag is in fact missing - whole and streamed alike, decided in one place (glm_pairs)."""
+
+    def both(self, body, want, tools=BROWSER, ended=True):
+        self.assertEqual(parse_tool_call(body, tools[0] if tools else None).arguments, want)
+        for pieces in (None, 1, 2, 3, 5, 7, 11):
+            ev = run("<tool_call>" + body + ("</tool_call>" if ended else ""), pieces, tools)
+            got = calls(ev)
+            self.assertEqual(len(got), 1, pieces)
+            if ended:
+                self.assertEqual(got[0].arguments, want, pieces)
+            streamed = "".join(e.text for e in ev if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), want, pieces)
+
+    def strict(self, body, pieces):
+        """The streamed arguments with the undeclared-field check on (GLM over the OpenAI API)."""
+        p = OutputParser(thinking=True, tools=BROWSER, stream_tools=True, reject_tool_protocol=True)
+        text = "Let me look.</think>\n\n<tool_call>" + body + "</tool_call>"
+        ev = []
+        step = pieces or len(text)
+        for i in range(0, len(text), step):
+            ev += p.feed(text[i:i + step])
+        ev += p.finish()
+        return json.loads("".join(e.text for e in ev if e.kind == "tool_args"))
+
+    def test_an_undeclared_field_without_its_end_tag(self):
+        """The name of an undeclared field is held until its value is known; a value that ends at an implied end
+        is known when the body is complete, and holds no markup then - it is not refused for the pair after it."""
+        body = ("browser<arg_key>action</arg_key><arg_value>open</arg_value><arg_key>memo</arg_key><arg_value>first try"
+                "<arg_key>targetUrl</arg_key><arg_value>https://example.org/</arg_value>")
+        for pieces in (None, 1, 3, 7):
+            self.assertEqual(self.strict(body, pieces),
+                             {"action": "open", "memo": "first try", "targetUrl": "https://example.org/"}, pieces)
+
+    def test_an_undeclared_field_that_holds_markup_is_still_refused(self):
+        """The check for serialized tool markup in an undeclared field holds for the pairs written after a wait."""
+        body = ("browser<arg_key>action</arg_key><arg_value>open<arg_key>targetUrl</arg_key><arg_value>https://example.org/"
+                "</arg_value><arg_key>memo</arg_key><arg_value><arg_key>x</arg_key></arg_value>")
+        for pieces in (None, 1, 3, 7):
+            with self.assertRaises(ValueError, msg=pieces):
+                self.strict(body, pieces)
+
+    def test_a_string_value_without_its_end_tag(self):
+        self.both("browser<arg_key>action</arg_key><arg_value>open<arg_key>targetUrl</arg_key>"
+                  "<arg_value>https://example.com/a?b=1</arg_value>",
+                  {"action": "open", "targetUrl": "https://example.com/a?b=1"})
+
+    def test_with_newlines_between_the_tags(self):
+        self.both("browser\n<arg_key>action</arg_key>\n<arg_value>open<arg_key>targetUrl</arg_key>\n"
+                  "<arg_value>https://example.com/</arg_value>\n<arg_key>note</arg_key>\n<arg_value>x</arg_value>\n",
+                  {"action": "open", "targetUrl": "https://example.com/", "note": "x"})
+
+    def test_a_number_without_its_end_tag(self):
+        self.both("browser<arg_key>timeoutMs</arg_key><arg_value>5000<arg_key>action</arg_key><arg_value>open</arg_value>",
+                  {"timeoutMs": 5000, "action": "open"})
+
+    def test_two_values_in_a_row_without_end_tags(self):
+        self.both("browser<arg_key>action</arg_key><arg_value>open<arg_key>timeoutMs</arg_key><arg_value>7"
+                  "<arg_key>targetUrl</arg_key><arg_value>https://example.com/</arg_value>",
+                  {"action": "open", "timeoutMs": 7, "targetUrl": "https://example.com/"})
+
+    def test_an_object_without_its_end_tag(self):
+        self.both('store<arg_key>data</arg_key><arg_value>{"x": [1, 2]}<arg_key>action</arg_key><arg_value>put</arg_value>',
+                  {"data": {"x": [1, 2]}, "action": "put"}, STRUCT)
+
+    def test_a_value_that_quotes_the_tags_stays_whole(self):
+        # "city" is no parameter of this tool: the text is the value's, as before
+        quoted = "write <arg_key>city</arg_key><arg_value>Paris and <arg_key>targetUr then stop"
+        self.both("browser<arg_key>note</arg_key><arg_value>" + quoted + "</arg_value><arg_key>action</arg_key>"
+                  "<arg_value>open</arg_value>", {"note": quoted, "action": "open"})
+
+    def test_a_value_that_quotes_a_pair_of_a_parameter_already_given_stays_whole(self):
+        # only a parameter the call has not given yet can start a next pair
+        quoted = "the call was <arg_key>action</arg_key><arg_value>open and <arg_key>note</arg_key><arg_value>again"
+        self.both("browser<arg_key>action</arg_key><arg_value>open</arg_value><arg_key>note</arg_key><arg_value>"
+                  + quoted + "</arg_value>", {"action": "open", "note": quoted})
+        self.both("browser<arg_key>action</arg_key><arg_value>open</arg_value><arg_key>note</arg_key><arg_value>"
+                  + quoted + "</arg_value><arg_key>targetUrl</arg_key><arg_value>https://example.com/</arg_value>",
+                  {"action": "open", "note": quoted, "targetUrl": "https://example.com/"})
+
+    def test_a_value_that_quotes_a_pair_of_a_parameter_given_later_stays_whole(self):
+        # read with the rule, `action` would be given twice: the value quoted a pair, the body is read as written
+        quoted = "use <arg_key>action</arg_key><arg_value>click"
+        self.both("browser<arg_key>note</arg_key><arg_value>" + quoted + "</arg_value><arg_key>action</arg_key>"
+                  "<arg_value>open</arg_value>", {"note": quoted, "action": "open"})
+
+    def test_no_end_tag_is_missing_so_nothing_is_implied(self):
+        # as many </arg_value> as <arg_value>: the value quotes a whole pair, and the body is read as it always was
+        self.both("browser<arg_key>note</arg_key><arg_value>e.g. <arg_key>targetUrl</arg_key><arg_value>u</arg_value>"
+                  " and more</arg_value><arg_key>action</arg_key><arg_value>close</arg_value>",
+                  {"note": "e.g. <arg_key>targetUrl</arg_key><arg_value>u", "action": "close"})
+
+    def test_an_object_that_holds_the_tags_stays_whole(self):
+        # a JSON object, array or string that is still open contains the tags as its own text
+        self.both('store<arg_key>data</arg_key><arg_value>{"x":"<arg_key>action</arg_key><arg_value>open"}</arg_value>',
+                  {"data": {"x": "<arg_key>action</arg_key><arg_value>open"}}, STRUCT)
+        self.both('store<arg_key>data</arg_key><arg_value>{"x":"<arg_key>action</arg_key><arg_value>open"}'
+                  '<arg_key>count</arg_key><arg_value>3</arg_value>',
+                  {"data": {"x": "<arg_key>action</arg_key><arg_value>open"}, "count": 3}, STRUCT)
+
+    def test_what_cannot_be_told_apart_from_the_fault(self):
+        # a string that quotes, with no end tag after it, the start of a pair of a parameter the call never gives:
+        # the same characters as the fault.  It is read as the fault (and the server's log says so).
+        notes = []
+        body = "browser<arg_key>note</arg_key><arg_value>Example: <arg_key>action</arg_key><arg_value>open</arg_value>"
+        self.assertEqual(parse_tool_call(body, BROWSER[0], notes=notes).arguments, {"note": "Example: ", "action": "open"})
+        self.assertEqual(len(notes), 1)
+        self.assertIn("no </arg_value> after note", notes[0])
+        self.both(body, {"note": "Example: ", "action": "open"})
+
+    def test_a_cut_off_start_of_a_pair_at_the_end_is_the_values_text(self):
+        for tail in ("<", "<a", "<arg_ke", "<arg_key>", "<arg_key>act", "<arg_key>action</arg_key>",
+                     "<arg_key>action</arg_key><arg_val", "</t", "</tool_cal", "</arg_valu"):
+            self.both("browser<arg_key>note</arg_key><arg_value>see " + tail + "</arg_value>", {"note": "see " + tail})
+            if not tail.startswith("</t"):           # (the end of the call's own tag is not the value's)
+                self.both("browser<arg_key>note</arg_key><arg_value>see " + tail, {"note": "see " + tail})
+            self.both("browser<arg_key>note</arg_key><arg_value>see " + tail, {"note": "see " + tail}, ended=False)
+
+    def test_the_last_value_without_its_end_tag(self):
+        # (as before this change: the call's end closes the value)
+        body = "browser<arg_key>action</arg_key><arg_value>open<arg_key>targetUrl</arg_key><arg_value>https://example.com/"
+        self.both(body, {"action": "open", "targetUrl": "https://example.com/"})
+        self.both(body, {"action": "open", "targetUrl": "https://example.com/"}, ended=False)
+        self.both("browser<arg_key>timeoutMs</arg_key><arg_value>5000", {"timeoutMs": 5000})
+        self.both("browser<arg_key>timeoutMs</arg_key><arg_value>5000", {"timeoutMs": 5000}, ended=False)
+
+    def test_without_a_schema_nothing_is_implied(self):
+        body = "browser<arg_key>action</arg_key><arg_value>open<arg_key>targetUrl</arg_key><arg_value>u</arg_value>"
+        self.both(body, {"action": "open<arg_key>targetUrl</arg_key><arg_value>u"}, tools=[])
+
+    def test_a_long_run_of_spaces_after_a_tag_costs_nothing(self):
+        # (a pattern with optional whitespace on both sides of the name took seconds on this, one character at a time)
+        import time
+        quoted = "x <arg_key>" + " " * 6000 + "action</arg_key>" + " " * 6000 + "<arg_value>open"
+        body = "browser<arg_key>note</arg_key><arg_value>" + quoted + "</arg_value>"
+        t0 = time.time()
+        self.assertEqual(parse_tool_call(body, BROWSER[0]).arguments, {"note": quoted})
+        ev = run("<tool_call>" + body + "</tool_call>", 1, BROWSER)
+        self.assertEqual(json.loads("".join(e.text for e in ev if e.kind == "tool_args")), {"note": quoted})
+        self.assertLess(time.time() - t0, 5.0)
+
+    def test_a_well_formed_call_is_untouched(self):
+        notes = []
+        body = GLM[len("<tool_call>"):-len("</tool_call>")]
+        self.assertEqual(parse_tool_call(body, TOOLS[0], notes=notes).arguments, GLM_ARGS)
+        self.assertEqual(notes, [])
+        self.both(body, GLM_ARGS, TOOLS)
+
+
 class QuotedCalls(unittest.TestCase):
     """A call quoted in the answer's code fence or inline code is text; at the top level it is a call."""
 

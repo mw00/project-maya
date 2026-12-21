@@ -403,6 +403,24 @@ void part_kld(q4::backend & be, uint32_t n_vocab, int64_t ctx) {
     CHECKF(r2.kl < 1e-4, "the saved reference scores itself: KL %.3g", r2.kl);
     CHECKF(r2.scored == 5 && r2.chunks == 1, "%lld rows, %lld chunks", (long long) r2.scored, (long long) r2.chunks);
 
+    // The token-only path should generate exactly the same rows across both chunk boundaries.
+    q4::kld_options seed;
+    seed.tokens_only = true;
+    seed.path = tmp_dir() + "/ids.bin";
+    seed.save = tmp_dir() + "/baseline.kld";
+    std::vector<uint8_t> ids(want.bytes.begin(), want.bytes.begin() + 20 + chunks.size() * n_ctx * 4);
+    std::memcpy(ids.data(), "_tokens_", 8);
+    write_bytes(seed.path, ids);
+    const auto baseline = q4::run_kld(be, seed);
+    CHECK(baseline.scored == r.scored && baseline.chunks == r.chunks);
+    CHECK(read_bytes(seed.save) == read_bytes(tmp_dir() + "/mine.kld"));
+    CHECK(!refusal([&] { q4::run_kld(be, seed); }).empty());
+    seed.save = tmp_dir() + "/invalid.kld";
+    ids.push_back(0);
+    write_bytes(seed.path, ids);
+    CHECK(!refusal([&] { q4::run_kld(be, seed); }).empty());
+    CHECK(!std::filesystem::exists(seed.save));
+
     // refusals: not a reference file, another vocabulary, past the context, cut short, a token out of range
     auto bad_file = [&](const std::vector<uint8_t> & b, const char * name) {
         const std::string p = tmp_dir() + "/" + name;

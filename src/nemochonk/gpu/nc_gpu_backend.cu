@@ -21877,14 +21877,11 @@ class cuda_backend final : public backend {
                                 const int phys_cores = nc::physical_core_count();
                                 const int logical_cpus = (int) std::thread::hardware_concurrency();
                                 int default_nt = phys_cores;
-                                if (!rhelper_lead_ && nh == 1 && phys_cores > 0 && logical_cpus >= phys_cores * 2) {
-                                    if (phys_cores <= 8) {
-                                        default_nt = std::max(phys_cores, logical_cpus - 2);
-                                    } else {
-                                        // Use 1.5x physical cores on symmetric SMT CPUs (leaving >=25% logical headroom
-                                        // for OS, GPU driver, and PCIe staging to prevent spin-wait preemption).
-                                        default_nt = std::min(logical_cpus - 2, phys_cores + std::max(1, phys_cores / 2));
-                                    }
+                                if (!rhelper_lead_ && nh == 1 && phys_cores > 8 && logical_cpus >= phys_cores * 2) {
+                                    // Use 1.5x physical cores on symmetric SMT CPUs with >8 cores (leaving >=25% logical
+                                    // headroom for OS, GPU driver, and PCIe staging to prevent spin-wait preemption;
+                                    // <=8-core SMT CPUs stay at physical core count so background work does not oversubscribe).
+                                    default_nt = std::min(logical_cpus - 2, phys_cores + std::max(1, phys_cores / 2));
                                 }
                                 const int req_nt = opt.n_threads > 0 ? opt.n_threads : default_nt;
                                 const uint64_t numa_l_align = layer_iq ? 64u : 32u;

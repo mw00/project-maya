@@ -14,7 +14,7 @@
 # CUDA 12.8, without 70 from CUDA 13; headless machines with no local GPU fall back to "all"), Q4_CUDA_NVCC_THREADS
 # (nvcc --threads when building >1 CUDA arch; default: up to 4), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;
 # gfx950 (not on Windows); gfx1030;gfx1031;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
-# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
+# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
 # under ASan and UBSan).
 # -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
 # in engine-only / standalone builds; Q4_CUDA_ARCHITECTURES wins over it. -DCMAKE_HIP_ARCHITECTURES counts when this
@@ -59,18 +59,18 @@ if(MAYA_QWEN4MOE)
   set(_q4_sycl_targets_list "${Q4_SYCL_TARGETS}")
   if(NOT _q4_sycl_targets_list)
     if(WIN32)
-      set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10")
+      set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10")
     elseif(MAYA_ENABLE_SYCL)
       unset(_q4_ocloc CACHE)
       find_program(_q4_ocloc ocloc)
       if(_q4_ocloc)
-        set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10")
+        set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10")
       else()
         set(_q4_sycl_targets_list "spir64")
         message(STATUS "qwen4moe SYCL: ocloc not found - building spir64 (JIT) without ahead-of-time Arc targets; install intel-ocloc for full Arc prompt speed")
       endif()
     else()
-      set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10")
+      set(_q4_sycl_targets_list "spir64;intel_gpu_bmg_g21;intel_gpu_bmg_g31;intel_gpu_acm_g10")
     endif()
   endif()
   string(REPLACE ";" "," _q4_sycl_targets "${_q4_sycl_targets_list}")
@@ -80,6 +80,13 @@ if(MAYA_QWEN4MOE)
   list(REMOVE_ITEM _q4_core_sources "${_q4_src}/q4_main.cpp")
   add_library(q4_core STATIC ${_q4_core_sources})
   target_include_directories(q4_core PUBLIC "${_q4_src}")
+  option(Q4_KVARN_K_GE_V "Build all Qwen4 KVarN pairs with key bits >= value bits" OFF)
+  option(Q4_KVARN_ALL_PAIRS "Build all 49 ordered Qwen4 KVarN pairs (overrides Q4_KVARN_K_GE_V)" OFF)
+  if(Q4_KVARN_ALL_PAIRS)
+    target_compile_definitions(q4_core PUBLIC Q4_KVARN_ALL_PAIRS=1)
+  elseif(Q4_KVARN_K_GE_V)
+    target_compile_definitions(q4_core PUBLIC Q4_KVARN_K_GE_V=1)
+  endif()
   # The engine's version (q4_serve.h): INFO's `engine=` and the calibration store's key hold it, so a record measured
   # by another build is not read as this build's. It is the tree's git description (a tag when there is one, else the
   # commit; `-dirty` with uncommitted changes), which a configure recomputes - a fresh clone, and a `git pull` before a
@@ -851,7 +858,27 @@ if(MAYA_QWEN4MOE)
         endforeach()
       endforeach()
     endif()
-    # CUDA-only dispatch is absent from the emulation. Match the backend's virtual architecture even for PTX-only builds.
+    # CUDA/HIP-only dispatch is absent from the emulation. Match the backend's architecture list.
+    if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu)
+      foreach(_name kvarn_gpu packed_attn)
+        set(_tg q4_test_${_name})
+        add_executable(${_tg} "${_q4_root}/tests/qwen4moe/test_${_name}.cu")
+        if(MAYA_ENABLE_CUDA)
+          set_target_properties(${_tg} PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}" CUDA_STANDARD 17)
+          target_compile_options(${_tg} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+        else()
+          set_source_files_properties("${_q4_root}/tests/qwen4moe/test_${_name}.cu" PROPERTIES LANGUAGE HIP)
+          set_target_properties(${_tg} PROPERTIES HIP_ARCHITECTURES "${Q4_HIP_ARCHITECTURES}")
+          target_compile_options(${_tg} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off -Wdouble-promotion>)
+        endif()
+        target_link_libraries(${_tg} PRIVATE q4_gpu q4_core)
+        add_test(NAME ${_tg} COMMAND ${_tg})
+        set_tests_properties(${_tg} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+      endforeach()
+      if(MAYA_ENABLE_CUDA)
+        target_compile_definitions(q4_test_packed_attn PRIVATE Q4_TEST_PACKED_PF=1)
+      endif()
+    endif()
     if(MAYA_ENABLE_CUDA AND TARGET q4_gpu AND EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_dec_multi.cu")
       add_executable(q4_real_dec_multi "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_dec_multi.cu")
       set_target_properties(q4_real_dec_multi PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}" CUDA_STANDARD 17)

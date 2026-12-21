@@ -286,7 +286,11 @@ class draft_fake final : public q4::backend {
             rp = inner.rp_take(seq).id;
             win_toks.assign(in.tokens, in.tokens + in.n);
         }
-        q4::append_result r    = inner.append(seq, in, opt);
+        // This wrapper implements window_keep with its own restore point. The inner backend
+        // has no window support enabled and never receives the wrapper's window_keep call.
+        auto inner_opt = opt;
+        inner_opt.verify_window = false;
+        q4::append_result r = inner.append(seq, in, inner_opt);
         if (opt.verify_window) {
             if (r.n_done == in.n) {
                 win_seq  = seq;
