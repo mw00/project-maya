@@ -12439,7 +12439,7 @@ struct Model::Impl {
         if (ram_tier) return off("the RAM tier (MAYA_DS4_RAM_TIER) is on");
         std::vector<ExpertStore::Geo> geo((size_t) g.nl);   // (the trunk's layers: the drafter's stay in place)
         size_t lane = 0, all = 0;   // (the in-place CPU-lane experts; every routed expert of the layers)
-        uint64_t cap_lane = 0, cap_all = 0;
+        uint64_t cap_lane = 0, cap_all = 0, min_lsb = ~uint64_t{0};
         for (const Layer& l : L) {
             if (l.mtp || l.il < 0 || l.il >= g.nl || l.lay.fmt != gg::kFmtMXFP4 || l.packed_host) continue;
             ExpertStore::Geo& gl = geo[(size_t) l.il];
@@ -12451,6 +12451,7 @@ struct Model::Impl {
                 gl.bytes[r] = mx_part_bytes(l, r);
             }
             const uint64_t lsb = (uint64_t) ExpertStore::layer_slot_bytes(gl);
+            if (lsb > 0 && lsb < min_lsb) min_lsb = lsb;
             all += (size_t) l.n_exp;
             cap_all += lsb * (uint64_t) l.n_exp;
             size_t l_lane = 0;
@@ -12492,6 +12493,7 @@ struct Model::Impl {
         const bool pin_store = store_env("DS4_STORE_PIN", 0.0) != 0 && devs.size() == 1 && !lane_env_off() &&
                                (std::getenv("DS4_STREAM_ZC") == nullptr || std::atoi(std::getenv("DS4_STREAM_ZC")) != 0) &&
                                dev0_integ == 0;
+        std::function<void()> arm_pin_sen, rel_pin_sen;
         if (pin_store) {
             const int dev_id = devs[0].id;
             const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable | cudaHostRegisterMapped);
@@ -12517,19 +12519,66 @@ struct Model::Impl {
             }
             pin_cap = safe_pin;
 #endif
+            struct PinSentinelState {
+                void* buf = nullptr;
+                int dev = -1;
+                size_t pinned = 0;
+                size_t budget = 0;
+                size_t min_chunk = 0;
+                std::atomic<bool> held{false};
+                void release() {
+                    held.store(false, std::memory_order_release);
+                    if (buf != nullptr) {
+                        int cur = 0;
+                        if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+                        if (dev >= 0) cudaSetDevice(dev);
+                        cudaFreeHost(buf);
+                        (void) cudaGetLastError();
+                        if (dev >= 0 && cur != dev) cudaSetDevice(cur);
+                        buf = nullptr;
+                    }
+                }
+                ~PinSentinelState() { release(); }
+            };
+            auto pin_sen = std::make_shared<PinSentinelState>();
             if (pin_cap > 0.0) {
                 c.pin_budget = std::min<size_t>(c.budget, (size_t) (pin_cap * 1e9));
-                c.map_chunk = [dev_id, pin_fl](void* p, size_t len) -> uint8_t* {
+                pin_sen->dev = dev_id;
+                pin_sen->budget = c.pin_budget;
+                pin_sen->min_chunk = min_lsb != ~uint64_t{0} ? (size_t) min_lsb * c.chunk_slots : 0;
+                c.map_chunk = [dev_id, pin_fl, pin_sen](void* p, size_t len) -> uint8_t* {
                     cudaSetDevice(dev_id);
                     if (cudaHostRegister(p, len, pin_fl) != cudaSuccess) {
                         cudaGetLastError();
+                        const bool had_sen = pin_sen->held.load(std::memory_order_acquire);
+                        pin_sen->release();
+                        if (had_sen)
+                            std::fprintf(stderr, "ds4: RAM store: stopped pinning to keep %.1f GB lockable for prompt/staging buffers (DS4_PIN_ROOM_GB)\n",
+                                         pin_room_gb());
+                        else
+                            std::fprintf(stderr, "ds4: RAM store: cudaHostRegister stopped (pinned memory limit reached)\n");
                         return nullptr;
                     }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                    if (!pin_sen->held.load(std::memory_order_acquire) && !pin_room()) {
+                        cudaHostUnregister(p);
+                        cudaGetLastError();
+                        std::fprintf(stderr, "ds4: RAM store: stopped pinning to keep %.1f GB lockable for prompt/staging buffers (DS4_PIN_ROOM_GB)\n",
+                                     pin_room_gb());
+                        return nullptr;
+                    }
+#endif
                     void* dp = nullptr;
                     if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp == nullptr) {
                         cudaGetLastError();
                         cudaHostUnregister(p);
+                        pin_sen->release();
                         return nullptr;
+                    }
+                    if (pin_sen->held.load(std::memory_order_acquire)) {
+                        pin_sen->pinned += len;
+                        if (pin_sen->budget > 0 && pin_sen->pinned + pin_sen->min_chunk > pin_sen->budget)
+                            pin_sen->release();
                     }
                     return (uint8_t*) dp;
                 };
@@ -12538,6 +12587,24 @@ struct Model::Impl {
                     cudaHostUnregister(p);
                     cudaGetLastError();
                 };
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                arm_pin_sen = [dev_id, pin_sen]() {
+                    const size_t rb = (size_t) (pin_room_gb() * 1073741824.0);
+                    if (rb == 0) return;
+                    int cur = 0;
+                    if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+                    cudaSetDevice(dev_id);
+                    void* bp = nullptr;
+                    if (cudaHostAlloc(&bp, rb, cudaHostAllocPortable) == cudaSuccess && bp != nullptr) {
+                        pin_sen->buf = bp;
+                        pin_sen->held.store(true, std::memory_order_release);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                    if (cur != dev_id) cudaSetDevice(cur);
+                };
+                rel_pin_sen = [pin_sen]() { pin_sen->release(); };
+#endif
             }
         }
         ExpertStore::Files f;
@@ -12580,7 +12647,10 @@ struct Model::Impl {
             for (const auto& x : unseen)
                 if (store->covers(x.first)) list.push_back(x);
             const double t0 = now_ms();
+            struct RelPinSen { std::function<void()>& f; ~RelPinSen() { if (f) f(); } } rel_pin_guard{rel_pin_sen};
+            if (arm_pin_sen) arm_pin_sen();
             const size_t n = store->preload(list, 0);
+            if (rel_pin_sen) rel_pin_sen();
             std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB, %.1f s) - the profile's hottest "
                                  "CPU-lane experts first (%zu)%s\n",
                          n, n * avg_sb / 1e9, (now_ms() - t0) / 1000.0, std::min(n, n_hot),
