@@ -31437,7 +31437,10 @@ class cuda_backend final : public backend {
             size_t f = 0, t = 0;
             if (cudaMemGetInfo(&f, &t) != cudaSuccess) { (void) cudaGetLastError(); f = 0; }
             const uint64_t avail = (uint64_t) f > kReserve ? (uint64_t) f - kReserve : 0ull;
-            if (need > avail && tp_mixed_) { kv_ring_demote(di, need - avail, n_dem); }
+            if (need > avail && tp_mixed_) {
+                kv_ring_demote(di, need - avail, n_dem);
+                cudaSetDevice(devs_[(size_t) di].runtime);   // (its table uploads end on the first card)
+            }
             for (int sb = 0; sb < extra && ok; ++sb) {
                 void * p = nullptr;
                 if (cudaMalloc(&p, sb_bytes) != cudaSuccess) {
