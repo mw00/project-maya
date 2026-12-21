@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 // Project Maya - glimmer
 //
 // maya-glimmer: the Muse Glimmer 1.5 30B engine (Meta Superintelligence Labs, muse-glimmer architecture): a dense
