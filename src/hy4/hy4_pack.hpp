@@ -3,7 +3,8 @@
 //
 //   hy4.txt      `key value` lines; lists comma-separated
 //   tensors.txt  `file <i> <path>` (relative to the model's folder, model_dir in hy4.txt), then
-//                `t <name> <type> <file> <offset> <bytes> <ne0> <ne1> ...` (ggml's dims: ne0 innermost)
+//                `t <name> <type> <file> <offset> <bytes> <ne0> <ne1> ...` (ggml's dims: ne0 innermost),
+//                and `x` / `e` lines for routed experts in EXL3 form (hy4_exl3_pack.hpp)
 //   engram.bin   'HYE1', int32 vocab, modules, ngram, heads_per_ngram, head_dim, pad, table_rows; int32 token_map[vocab];
 //                int32 layers[modules]; uint64 multipliers[modules][ngram], primes[modules][cols], offsets[modules][cols]
 #pragma once
@@ -18,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "hy4_exl3_pack.hpp"
 #include "mm3_os.hpp"
 
 namespace hy4 {
@@ -73,6 +75,8 @@ struct Pack {
     std::vector<std::string> files;
     std::vector<const uint8_t*> map;
     std::vector<size_t> map_bytes;
+    bool exl3_unchecked = false;   // (EXL3 experts and no sources.json: a file exchanged since is not noticed)
+    Exl3Experts exl3;   // (none: the experts are ffn_*_exps tensors)
     Geo g;
     Engram eg;
 
@@ -106,7 +110,7 @@ struct Pack {
             if (tag == "file") {
                 int i;
                 std::string p;
-                is >> i >> p;
+                std::getline(is >> i >> std::ws, p);   // (the rest of the line: a path may have spaces)
                 if (i != (int) files.size()) {
                     err = "tensors.txt: files out of order";
                     return false;
@@ -117,27 +121,65 @@ struct Pack {
                 is >> x.name >> x.type >> x.file >> x.off >> x.bytes;
                 for (int64_t d; is >> d;) x.ne.push_back(d);
                 t[x.name] = std::move(x);
+            } else if (tag == "x" || tag == "e") {
+                if (!exl3.line(tag, is, (int) num("n_expert"), err)) {
+                    err = dir + "/tensors.txt: " + err;
+                    return false;
+                }
             }
         }
         map.assign(files.size(), nullptr);
         map_bytes.assign(files.size(), 0);
+        std::vector<Exl3File> now;
         for (size_t i = 0; i < files.size(); ++i) {
-            const std::string p = files[i].size() && files[i][0] == '/' ? files[i] : model_dir + "/" + files[i];
+            const std::string& f = files[i];
+            const bool whole = !f.empty() && (f[0] == '/' || f[0] == '\\' || (f.size() > 2 && f[1] == ':' && (f[2] == '/' || f[2] == '\\')));
+            const std::string p = whole ? f : model_dir + "/" + f;   // (whole: "C:/..." too)
             size_t sz = 0;
-            const uint8_t* m = mm3::os::map_file(p, sz);
+            int64_t mtime = 0;
+            const uint8_t* m = mm3::os::map_file(p, sz, &mtime);
             if (m == nullptr) {
                 err = p + ": cannot open or map";
+                if (exl3.any()) err += ".  If the model was moved, make the pack again with tools/hy4/pack_exl3.py (it copies no weights)";
                 return false;
             }
             map[i] = m;
             map_bytes[i] = sz;
+            now.push_back({p, sz, mtime});
+        }
+        if (exl3.any()) {
+            std::ifstream sf(dir + "/sources.json");
+            exl3_unchecked = !sf;
+            std::stringstream js;
+            if (sf) js << sf.rdbuf();
+            if (sf && !exl3_files_kept(js.str(), now, err)) return false;
         }
         for (const auto& [n, x] : t)
             if (x.file < 0 || x.file >= (int) files.size() || x.off + x.bytes > map_bytes[(size_t) x.file]) {
                 err = n + ": outside its file";
                 return false;
             }
-        return geo(err) && engram(err);
+        return geo(err) && exl3_experts(err) && engram(err);
+    }
+
+    // The trunk's routed experts in EXL3 form: all of its layers, and no second copy of them as tensors (the MTP block
+    // and the drafter keep theirs)
+    bool exl3_experts(std::string& err) {
+        if (!exl3.any()) return true;
+        for (int il = 0; il < g.n_layer; ++il)
+            for (const char* r : {"gate", "up", "down"}) {
+                const std::string n = "blk." + std::to_string(il) + ".ffn_" + r + "_exps.weight";
+                if (t.count(n)) {
+                    err = dir + "/tensors.txt: " + n + " beside EXL3 experts";
+                    return false;
+                }
+            }
+        if (!exl3.check(g.n_dense_lead, g.n_layer, g.n_lat, g.n_ff_exp, map_bytes, err)) {
+            err = dir + "/tensors.txt: " + err;
+            return false;
+        }
+        exl3.bind(map);
+        return true;
     }
 
     bool geo(std::string& err) {

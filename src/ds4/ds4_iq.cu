@@ -1322,13 +1322,90 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
     }
 }
 
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+// MAYA_IQ_TC_WIDE - only in an engine built with MAYA_IQ_TC_WIDE_FORMS (maya-hy4), elsewhere this file compiles as without
+// it.  The tensor-core tiles' weights by few wide loads (IQ2_XXS, IQ3_XXS): a thread reads its row's k-steps in order, so it
+// keeps what the last load brought beyond its step - and the block's scale - in registers.
+//   IQ2_XXS (66 bytes a block): the row as its 8-byte aligned units, one load a step and a second one where a block's 2
+//   bytes of scale push it on, the last two units kept - where deq8 makes 4 loads of 1 and 2 bytes a step.
+//   IQ3_XXS (98 bytes): the piece's two codes in one load, the sign words as 4-byte aligned units with the last one kept.
+// Such a unit never leaves a matrix that starts on its size and is a multiple of it long: wide_rows_ok, at the launch.
+struct WideSt {
+    unsigned long long lo = 0, hi = 0;   // (IQ2_XXS) the units at - 1 and at
+    int at = 0;
+    uint32_t w = 0;   // (IQ3_XXS) the last unit of the sign words
+    float d = 0.0f;
+};
+template <int T>
+constexpr bool kWideTile = T == kIQ2_XXS || T == kIQ3_XXS;
+// values [8 p, 8 p + 8) of sub-block kb = 0, 1, 2, .. (every one, in order) as 8 halves: __float2half_rn of deq8's values
+template <int T>
+__device__ __forceinline__ uint4 deq8_wide(const uint8_t* __restrict__ row, int kb, int p, const uint32_t* tab, WideSt& s) {
+    const int i = kb >> 3, ib = kb & 7;
+    uint4 o;
+    if constexpr (T == kIQ2_XXS) {
+        const unsigned long long* u = (const unsigned long long*) ((uintptr_t) row & ~(uintptr_t) 7);
+        const int at = (int) ((uintptr_t) row & 7) + 66 * i + 2 + 8 * ib, last = (at + 7) >> 3;
+        if (kb == 0) s.hi = u[s.at = (at - 2) >> 3];
+        if (s.at < last) { s.lo = s.hi; s.hi = u[++s.at]; }
+        if (ib == 0 && s.at < last) { s.lo = s.hi; s.hi = u[++s.at]; }
+        const int sh = (at & 7) * 8;
+        const unsigned long long v = sh == 0 ? s.hi : (s.lo >> sh) | (s.hi << (64 - sh));
+        if (ib == 0) {   // (the scale: the 2 bytes before, in one of the two units)
+            const int q = at - 2;
+            s.d = __half2float(__ushort_as_half((uint16_t) (((q >> 3) == s.at ? s.hi : s.lo) >> ((q & 7) * 8))));
+        }
+        const uint32_t aux = (uint32_t) (v >> 32), v7 = (aux >> (7 * p)) & 127u, sg = v7 | ((__popc(v7) & 1u) << 7);
+        const uint2 g = ((const uint2*) tab)[((uint32_t) v >> (8 * p)) & 255u];
+        // the grid's magnitudes are 8, 25 and 43 only: three products rounded once each, the eight halves picked by
+        // their codes (g >> 4: 0, 1, 2 - bytes 2 c and 2 c + 1 of the three), the signs put on them
+        const float dl = s.d * (float) (2 * (int) (aux >> 28) + 1) * 0.125f;
+        const uint32_t h01 = (uint32_t) __half_as_ushort(__float2half_rn(dl * 8.0f)) |
+                             (uint32_t) __half_as_ushort(__float2half_rn(dl * 25.0f)) << 16;
+        const uint32_t h2 = __half_as_ushort(__float2half_rn(dl * 43.0f));
+        const uint32_t c0 = ((g.x >> 4) & 0x03030303u) * 0x22u + 0x10101010u;
+        const uint32_t c1 = ((g.y >> 4) & 0x03030303u) * 0x22u + 0x10101010u;
+        o.x = __byte_perm(h01, h2, c0) ^ (((sg & 1u) << 15) | ((sg & 2u) << 30));
+        o.y = __byte_perm(h01, h2, c0 >> 16) ^ (((sg & 4u) << 13) | ((sg & 8u) << 28));
+        o.z = __byte_perm(h01, h2, c1) ^ (((sg & 16u) << 11) | ((sg & 32u) << 26));
+        o.w = __byte_perm(h01, h2, c1 >> 16) ^ (((sg & 64u) << 9) | ((sg & 128u) << 24));
+    } else {
+        static_assert(T == kIQ3_XXS, "deq8_wide's types");
+        const uint8_t* b = row + (size_t) i * 98;
+        if (ib == 0) s.d = h2f(b);
+        const uint8_t* a = b + 66 + 4 * ib;
+        uint32_t aux;
+        if (i & 1) {
+            aux = *(const uint32_t*) a;
+        } else {   // (an even block's words lie across the units)
+            if (ib == 0) s.w = *(const uint32_t*) (a - 2);
+            const uint32_t n = *(const uint32_t*) (a + 2);
+            aux = (s.w >> 16) | (n << 16);
+            s.w = n;
+        }
+        const uint32_t c = *(const uint16_t*) (b + 2 + 8 * ib + 2 * p), g1 = tab[c & 255u], g2 = tab[c >> 8];
+        const uint32_t v7 = (aux >> (7 * p)) & 127u, sg = v7 | ((__popc(v7) & 1u) << 7);
+        const float dl = s.d * (float) (2 * (int) (aux >> 28) + 1) * 0.25f;
+        uint32_t h[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = (float) ((j < 4 ? g1 >> (8 * j) : g2 >> (8 * (j - 4))) & 255u);
+            h[j] = __half_as_ushort(__float2half_rn((sg >> j) & 1u ? -(dl * gv) : dl * gv));
+        }
+        o = make_uint4(h[0] | h[1] << 16, h[2] | h[3] << 16, h[4] | h[5] << 16, h[6] | h[7] << 16);
+    }
+    return o;
+}
+#endif
+
 #if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA
 // the same on the tensor cores (sm_70+; AMD: RDNA 3 / 4's, rocWMMA): 8 warps each 16 rows x 32 outputs, the tiles
 // F16 in shared memory.  RM > 1: a block takes RM x 64 rows (each warp RM x 16), every weight tile decoded once for
 // all of them - an expert's weights decoded once per 64 * RM of its rows, not once per 64 (the decode is most of the
 // tile's work); each output's sums in the same order (the same MMAs over the same K steps): the same bits
 constexpr int kLdT = 40;
-template <int T, bool GATE_UP, int EPI = 0, int RM = 1>
+// WIDE: the weights by deq8_wide (the same halves)
+template <int T, bool GATE_UP, int EPI = 0, int RM = 1, bool WIDE = false>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     pdl_wait();
     pdl_trigger();
@@ -1396,8 +1473,21 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             wm::fill_fragment(fu[q][j], 0.0f);
         }
     const int tr = tid >> 2, tq = tid & 3;
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+    WideSt wst[WIDE ? 2 : 1];   // (the gate's and the up's: stage runs kb = 0, 1, 2, ..)
+#endif
     auto stage = [&](int kb, Tiles& Tl) {
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+#pragma unroll
+#endif
         for (int m = 0; m < (TWO ? 2 : 1); ++m) {
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+            if constexpr (WIDE) {
+                *reinterpret_cast<uint4*>(m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8]) = deq8_wide<T>(
+                    blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, wst[m]);
+                continue;
+            }
+#endif
             float w8[8];
             deq8<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
             __half* dst = m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8];
@@ -1552,6 +1642,84 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+
+#if (defined(MAYA_IQ_MV1_FORMS) || defined(MAYA_IQ_TC_WIDE_FORMS) || defined(MAYA_IQ_NE23_FORMS)) && \
+    !defined(MAYA_USE_HIP)
+// whether the calling thread's GPU has compute capability 8.6 (asked once a GPU; two host threads can be in this file)
+static bool cc86() {
+    static std::atomic<signed char> known[64] = {};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    signed char k = known[dev].load(std::memory_order_relaxed);
+    if (k == 0) {
+        int major = 0, minor = 0;
+        const bool got = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!got) (void) cudaGetLastError();
+        k = got && major == 8 && minor == 6 ? 1 : -1;
+        known[dev].store(k, std::memory_order_relaxed);
+    }
+    return k == 1;
+}
+#endif
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+// MAYA_IQ_MV1, one column's GEMVs (a token alone: plain decode, a draft round without a draft) - only in an engine built
+// with MAYA_IQ_MV1_FORMS (maya-hy4), elsewhere this file compiles as without them.  The same sums in the same order as
+// mv_kernel / mv_heads_rows_kernel: the same bits.
+// decode_q8_wide's 9 words in 5 aligned loads of 8 bytes: a block's 34 bytes, at any even offset from an 8-byte
+// boundary, touch 5 of them, and each holds bytes of the block - nothing past the matrix's own 8-byte words is read
+__device__ __forceinline__ void decode_q8_w8(const uint8_t* __restrict__ row, int kb, Sub& s) {
+    const uint8_t* b = row + (size_t) kb * 34;
+    const uint32_t off = (uint32_t) ((uintptr_t) b & 7u);
+    const uint2* m = (const uint2*) (b - off);
+    uint32_t w[10];
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const uint2 t = m[i];
+        w[2 * i] = t.x;
+        w[2 * i + 1] = t.y;
+    }
+#pragma unroll
+    for (int i = 0; i < 9; ++i) w[i] = (off & 4u) ? w[i + 1] : w[i];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) s.q[t] = (int) ((off & 2u) ? w[t + 1] : (w[t] >> 16) | (w[t + 1] << 16));
+    s.s0 = s.s1 = 1;
+    s.d = __half2float(__ushort_as_half((uint16_t) ((off & 2u) ? w[0] >> 16 : w[0] & 0xffffu)));
+}
+// mv_kernel<kQ8_0, 1> on decode_q8_w8
+__global__ void __launch_bounds__(kThreads) mv1_q8_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= b.n) return;
+    const uint8_t* w = b.w + (size_t) row * b.ld;
+    const int nsb = b.k / 32;
+    float acc = 0.0f;
+    for (int kb = lane; kb < nsb; kb += 32) {
+        Sub s;
+        decode_q8_w8(w, kb, s);
+        const int4* xp = (const int4*) (b.xq + (size_t) kb * 32);
+        acc = fmaf(b.xd[kb], sub_dot<kQ8_0, kMinMV>(s, xp[0], xp[1]), acc);
+    }
+    const float v = warp_sum(acc);
+    if (lane == 0) b.y[row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+}
+// on: set_mv1 (the tests), else MAYA_IQ_MV1 unset and compute capability 8.6 (where it was measured), or set and not 0
+static std::atomic<int> g_mv1{-1};
+static bool mv1() {
+    if (const int o = g_mv1.load(std::memory_order_relaxed); o >= 0) return o != 0;
+    static const int env = [] {
+        const char* e = std::getenv("MAYA_IQ_MV1");
+        return e && *e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return cc86();
+}
+#endif
 
 // mv_kernel with R rows a warp (Q6_K, Q8_0): each lane takes sub-blocks kb = lane, lane + 32, ... of R rows at once,
 // so the activations of a sub-block (its 32 int8 values and scale, every column's) are loaded once for the R rows,
@@ -1936,6 +2104,34 @@ __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0,
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+// mv_heads_rows_kernel<kQ8_0, 1, RW> on decode_q8_w8 (MAYA_IQ_MV1)
+template <int RW>
+__global__ void __launch_bounds__(kThreads) mv1_heads_q8_kernel(const MvJob b0, size_t w_st, size_t xq_st, size_t xd_st,
+                                                                size_t y_st) {
+    pdl_wait();
+    pdl_trigger();
+    MvJob b = b0;
+    b.w += (size_t) blockIdx.y * w_st;
+    b.xq += (size_t) blockIdx.y * xq_st;
+    b.xd += (size_t) blockIdx.y * xd_st;
+    b.y += (size_t) blockIdx.y * y_st;
+    constexpr int LPR = 32 / RW;
+    const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
+    const int row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
+    if (row >= b.n) return;
+    float acc = 0.0f;
+    if (lane < b.k / 32) {
+        Sub s;
+        decode_q8_w8(b.w + (size_t) row * b.ld, lane, s);
+        const int4* xp = (const int4*) (b.xq + (size_t) lane * 32);
+        acc = fmaf(b.xd[lane], sub_dot<kQ8_0, kMinMV>(s, xp[0], xp[1]), acc);
+    }
+    const float v = lanes_sum<RW>(acc);
+    if (lane == 0) b.y[row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+}
+#endif
 
 // ---------------------------------------------------------------- the prompt sets' light experts
 // A set's experts of a few rows (<= kLightRows: a prompt of a few hundred tokens spreads ~10 over most of 384 experts)
@@ -2368,8 +2564,46 @@ static bool ne56() {
     static const bool on = !(std::getenv("MAYA_IQ_NE56") && std::getenv("MAYA_IQ_NE56")[0] == '0');
     return on;
 }
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+// MAYA_IQ_NE23 - only in an engine built with MAYA_IQ_NE23_FORMS (maya-hy4), elsewhere this file compiles as without: a
+// window of 2 or 3 tokens on IQ2_XXS / IQ3_XXS experts through instances for up to 2 / 3 entries an expert, where it took
+// the 4-entry one's code, and IQ3_XXS's gate / up in the PAIR form there too (2 rows a warp - faster on an RTX 3090,
+// where a V100 lost 2-5% to it at 4 entries).  The same bits.
+// on: set_ne23 (the tests), else MAYA_IQ_NE23 unset and compute capability 8.6 (where it was measured), or set and not 0
+static std::atomic<int> g_ne23_set{-1};
+static std::atomic<long long> g_ne23_runs{0};   // (the launches on them: the tests')
+static bool ne23_on() {
+    static const int env = [] {
+        const char* v = std::getenv("MAYA_IQ_NE23");
+        return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
+    }();
+    const int set = g_ne23_set.load(std::memory_order_relaxed), on = set >= 0 ? set : env;
+    return on >= 0 ? on != 0 : cc86();
+}
+template <int T>
+constexpr bool kNe23 = T == kIQ2_XXS || T == kIQ3_XXS;
+template <int T, int NE>
+void launch_gu23(const Args& a, dim3 grid, cudaStream_t s) {
+    if constexpr (T == kIQ3_XXS && kGuRW == 1)
+        if (gu_pair() && grid.x % 2 == 0 && a.n_embd / 32 >= 32) {
+            pdl_launch(gate_up_kernel<T, NE, 1, false, 2, 0, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                       (int) grid.y);
+            return;
+        }
+    launch_gu<T, NE>(a, grid, s);
+}
+#endif
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+    if constexpr (kNe23<T> && EPI == 0)
+        if ((ne == 2 || ne == 3) && ne23_on()) {
+            g_ne23_runs.fetch_add(1, std::memory_order_relaxed);
+            if (ne == 2) launch_gu23<T, 2>(a, grid, s);
+            else launch_gu23<T, 3>(a, grid, s);
+            return;
+        }
+#endif
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
     else if (ne <= 4) launch_gu<T, 4, EPI>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_gu<T, 5, EPI>(a, grid, s);
@@ -2379,6 +2613,15 @@ void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+    if constexpr (kNe23<T>)
+        if ((ne == 2 || ne == 3) && ne23_on()) {
+            g_ne23_runs.fetch_add(1, std::memory_order_relaxed);
+            if (ne == 2) launch_dn<T, 2>(a, grid, s);
+            else launch_dn<T, 3>(a, grid, s);
+            return;
+        }
+#endif
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
     else if (ne <= 4) launch_dn<T, 4>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_dn<T, 5>(a, grid, s);
@@ -2432,6 +2675,30 @@ inline const int* mmq_host_bounds_ptr() { return nullptr; }
 #include "ds4_rdna_pf.inc"
 #endif
 
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+// on: set_tc_wide (the tests), else MAYA_IQ_TC_WIDE unset and compute capability 8.6 (where it was measured), or set and not 0
+static std::atomic<int> g_tc_wide{-1};
+static std::atomic<long long> g_tc_wide_sets{0};
+static bool tc_wide() {
+    if (const int o = g_tc_wide.load(std::memory_order_relaxed); o >= 0) return o != 0;
+    static const int env = [] {
+        const char* e = std::getenv("MAYA_IQ_TC_WIDE");
+        return e && *e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    return cc86();
+}
+// whether deq8_wide's units stay inside every matrix this pass reads: each starts on 8 bytes and is a multiple of 8 long
+// (IQ3_XXS's rows a multiple of 4 as well: its words' place is counted from the row)
+template <int T, bool GU, int EPI>
+bool wide_rows_ok(const SetArgs& a) {
+    const size_t rb = row_bytes_t<T>(GU ? a.n_embd : a.n_ff), n = (size_t) (GU ? a.n_ff : a.n_embd);
+    if (((uintptr_t) a.wbase & 7) != 0 || (a.n_exp > 1 && a.stride % 8 != 0) || rb * n % 8 != 0) return false;
+    if (T == kIQ3_XXS && rb % 4 != 0) return false;
+    if (!GU) return a.tr[2] % 8 == 0;
+    return a.tr[kBoth<EPI> ? 0 : kRole0<EPI>] % 8 == 0 && (!kBoth<EPI> || a.tr[1] % 8 == 0);
+}
+#endif
 template <int T, bool GU, int EPI = 0>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
@@ -2452,6 +2719,14 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
             else pdl_launch(set_tc_kernel<T, GU, EPI, 2>, g2, kThreads, 0, s, b);
             return;
         }
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+        if constexpr (kWideTile<T>)
+            if (tc_wide() && wide_rows_ok<T, GU, EPI>(a)) {
+                pdl_launch(set_tc_kernel<T, GU, EPI, 1, true>, grid, kThreads, 0, s, b);
+                g_tc_wide_sets.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+#endif
         pdl_launch(set_tc_kernel<T, GU, EPI>, grid, kThreads, 0, s, b);
         return;
     }
@@ -2786,7 +3061,13 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         }
     }
     if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+        // (Q6_K, one column: 2 rows a warp from 3072 rows on, not 8192 - attn_output 16384 -> 3072 57.1 -> 52.7 us)
+        static const bool rows_env = std::getenv("MAYA_IQ_MV_ROWS") != nullptr;
+        const int R = T == kQ6_K && max_c <= 1 && max_n >= 3072 && !rows_env && mv1() ? 2 : rows_a_warp(max_n, max_c, T == kQ6_K);
+#else
         const int R = rows_a_warp(max_n, max_c, T == kQ6_K);
+#endif
         const bool wd = T == kQ8_0 && wide;
         static const int hold_mode_env = [] {
             const char* v = std::getenv("MAYA_IQ_MV_HOLD");
@@ -2893,6 +3174,12 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
     }
     if constexpr (T == kQ8_0)
         if (wide && mv56() && mv8()) {   // (every job's blocks readable in aligned words: mv's check)
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+            if (max_c <= 1 && mv1()) {
+                pdl_launch(mv1_q8_kernel, grid, kThreads, 0, s, J);
+                return;
+            }
+#endif
             if (max_c <= 1) pdl_launch(mv_kernel<T, 1, true>, grid, kThreads, 0, s, J);
             else if (max_c <= 4) pdl_launch(mv_kernel<T, 4, true>, grid, kThreads, 0, s, J);
             else if (max_c <= 5) pdl_launch(mv_kernel<T, 5, true>, grid, kThreads, 0, s, J);
@@ -2934,7 +3221,10 @@ bool mv_rows() {
     return known[dev] == 1;
 #else
     // (Volta: on - a V100, Hy4-Flash's k_b / v_b heads: a decode window's verify 38.4-39.1 -> 37.8 ms, 61.1 -> 62.6 tok/s,
-    //  the same tokens; other NVIDIA GPUs not measured: off)
+    //  the same tokens; compute capability 8.6: on - two RTX 3090s, Hy4-Flash Maya-S with the DFly2 drafter, 4 runs
+    //  each: a verify round 27.1 -> 26.4 ms (mean), a code prompt 58.2 -> 59.9 tok/s, prose about 1%, one token a step
+    //  unchanged, the same tokens;
+    //  other NVIDIA GPUs not measured: off)
     static signed char known[64] = {};
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -2942,8 +3232,10 @@ bool mv_rows() {
         return false;
     }
     if (known[dev] == 0) {
-        int major = 0;
-        known[dev] = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 7 ? 1 : -1;
+        int major = 0, minor = 0;
+        const bool got = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        known[dev] = got && (major == 7 || (major == 8 && minor == 6)) ? 1 : -1;
         (void) cudaGetLastError();
     }
     return known[dev] == 1;
@@ -2952,6 +3244,13 @@ bool mv_rows() {
 template <int T, int RW>
 void mv_heads_rows_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t ys, cudaStream_t s) {
     const dim3 grid((unsigned) ((b.n + kWarps * RW - 1) / (kWarps * RW)), (unsigned) H);
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+    if constexpr (T == kQ8_0)
+        if (b.ncol <= 1 && mv1()) {
+            pdl_launch(mv1_heads_q8_kernel<RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            return;
+        }
+#endif
     if (b.ncol <= 1) pdl_launch(mv_heads_rows_kernel<T, 1, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 4) pdl_launch(mv_heads_rows_kernel<T, 4, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 5 && mv56()) pdl_launch(mv_heads_rows_kernel<T, 5, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
@@ -3110,6 +3409,17 @@ bool light_down(const SetArgs& a, cudaStream_t s) {
 
 void set_mv_rows(int on) { g_mv_rows.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
 bool mv_rows_on() { return mv_rows(); }
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+void set_mv1(int on) { g_mv1.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
+#endif
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+void set_ne23(int on) { g_ne23_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, std::memory_order_relaxed); }
+long long ne23_runs() { return g_ne23_runs.load(std::memory_order_relaxed); }
+#endif
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+void set_tc_wide(int on) { g_tc_wide.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
+long long tc_wide_sets() { return g_tc_wide_sets.load(std::memory_order_relaxed); }
+#endif
 bool persist_on() {
 #if !DS4_IQ_PERSIST_BUILD
     return false;

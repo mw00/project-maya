@@ -45,6 +45,21 @@ class Engine(unittest.TestCase):
     def test_ready_says_how_many(self):
         self.assertEqual(self.engine.multi, 3)
 
+    def test_fewer_than_asked_for_is_kept_with_the_engines_reason(self):
+        """--parallel 8 where 3 fit: the number asked for and the NOTE lines about it stay with the engine, also after a
+        restart; other NOTE lines are not among them."""
+        self.assertEqual((self.engine.parallel, self.engine.parallel_notes), (1, []))   # (not asked for)
+        why = ("--parallel 8 falls back to 3 on this PC's GPUs: 3 requests are answered at once, the others wait their "
+               "turn - the cache's rows would change")
+        env = {**os.environ, "FAKE_MULTI_NOTES": f"NOTE something else\nNOTE {why}"}
+        engine = StrataEngine(script_exe(FAKE), ["--parallel", "8", "3"], env=env)
+        try:
+            for _ in range(2):
+                self.assertEqual((engine.multi, engine.parallel, engine.parallel_notes), (3, 8, [why]))
+                engine.restart()
+        finally:
+            engine.close()
+
     def test_concurrent_requests_each_get_their_own_tokens(self):
         out = {}
 
@@ -367,6 +382,26 @@ class AWedgedRequest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5.0)          # not the old wait-for-ever
         self.assertEqual(self.engine._routes, {})                  # its queue is gone: the place went back
 
+    def test_a_request_the_engine_says_is_waiting_goes_on(self):
+        """maya-hy4 --parallel 2: `PP <rid> waits` while it stands behind another request.  A sign of life and no prompt read."""
+        waits = ('        if f and f[0] == "GEN":\n            rid = dict(x.split("=", 1) for x in f[2:-1] if "=" in x)["rid"]\n'
+                 '            for _ in range(10):\n                out("PP %s waits" % rid)\n                time.sleep(0.2)\n'
+                 '            out("T %s 42" % rid)\n            out("DONE %s 1 10 5.0 1.0 eos 0 0 0 0 0" % rid)\n')
+        path = self.path.with_name("waiting-engine.py")
+        path.write_text(SILENT_ENGINE.replace('        if f and f[0] == "GEN":\n', waits + "            continue\n"
+                                              '        if f and f[0] == "GEN":\n'))
+        path.chmod(0o755)
+        engine = StrataEngine(script_exe(path), [])
+        try:
+            self.srv.REQUEST_QUIET_S = 1.0                         # (it waits for 2 s)
+            seen = [(t, engine.own_progress(), engine.progress)
+                    for t in engine.generate(list(range(10)), 10, {}, threading.Event())]
+        finally:
+            engine.close()
+        self.assertEqual([t for t, *_ in seen if t is not None], [42])
+        self.assertGreaterEqual(len(seen), 11)                     # (a heartbeat at each line)
+        self.assertEqual({p for _, *p2 in seen for p in p2}, {None})
+
     def test_a_cancelled_request_is_drained_for_a_bounded_time(self):
         self.srv.REQUEST_QUIET_S = 0
         self.srv.DRAIN_S = 0.3
@@ -439,6 +474,67 @@ class ACancelDuringAQuietRead(unittest.TestCase):
         self.assertEqual(rest, [])
         self.assertEqual(self.engine.last.get("finish"), "cancel")  # the engine got the STOP and ended it
         self.assertEqual(self.engine._routes, {})
+
+
+# One conversation and an engine that says nothing at all until its STOP: as while it encodes a request's pictures
+MUTE_ENGINE = '''\
+#!/usr/bin/env python3
+import sys
+
+def out(s):
+    sys.stdout.write(s + "\\n")
+    sys.stdout.flush()
+
+out("READY 4096 stop")
+for line in sys.stdin:
+    f = line.split()
+    if f and f[0] == "QUIT":
+        break
+    if f and f[0] == "STOP":
+        out("DONE 0 10 1.0 0.0 cancel 0 0 0")
+'''
+
+
+class ACancelDuringASilentWait(unittest.TestCase):
+    """One conversation: a client gone away while the engine writes no line sends its STOP at once, not at the end of
+    the 10 s of silence - and the heartbeats and the stall watchdog's looks come no more often for it."""
+
+    def setUp(self):
+        import serve.server as srv
+        self.srv = srv
+        self.old = getattr(srv, "QUIET_S", None)                    # (None: a server from before it)
+        self.path = Path(tempfile.mkdtemp()) / "mute-engine.py"
+        self.path.write_text(MUTE_ENGINE)
+        self.path.chmod(0o755)
+        self.engine = StrataEngine(script_exe(self.path), [])
+
+    def tearDown(self):
+        if self.old is not None:
+            self.srv.QUIET_S = self.old
+        self.engine.close()
+        shutil.rmtree(self.path.parent, ignore_errors=True)
+
+    def test_the_stop_goes_out_as_the_client_goes_away(self):
+        cancel = threading.Event()
+        threading.Timer(0.3, cancel.set).start()                   # (no line and no heartbeat before it)
+        started = time.monotonic()
+        rest = list(self.engine.generate(list(range(10)), 10, {}, cancel))
+        self.assertLess(time.monotonic() - started, 2.0)           # not the 10 s wait
+        self.assertEqual(rest, [])
+        self.assertEqual(self.engine.last.get("finish"), "cancel")  # the engine got the STOP and ended it
+
+    def test_the_heartbeats_keep_their_time(self):
+        self.srv.QUIET_S = 1.0
+        cancel, looks, beats = threading.Event(), [], []
+        self.engine._stall_check = lambda heard, state: looks.append(time.monotonic())
+        started = time.monotonic()
+        for t in self.engine.generate(list(range(10)), 10, {}, cancel):
+            beats.append((t, time.monotonic() - started))
+            if len(beats) == 3:
+                cancel.set()
+        self.assertEqual([t for t, _ in beats], [None] * 3)
+        self.assertGreaterEqual(beats[-1][1], 3.0)                 # one for every QUIET_S, not for every short step
+        self.assertEqual(len(looks), 3)                            # (the watchdog looks as often as a heartbeat goes out)
 
 
 # One conversation, and STOP is looked at only after a slow "prompt chunk" (1.5 s): the stopped request's tokens and

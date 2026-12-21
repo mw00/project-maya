@@ -16,6 +16,8 @@
 
 #include "hy4_kernels.cuh"   // (k::submit: AMD under Windows)
 #include "hy4_pack.hpp"
+#include "hy4_softmax.cuh"
+#include "hy4_to16.cuh"
 
 namespace hy4 {
 
@@ -42,23 +44,13 @@ using bf16_t = __nv_bfloat16;
 
 constexpr size_t kScoreBytes = (size_t) 128 << 20;   // attention's scores held at once (query rows x keys x heads)
 constexpr int kFfnRows = 4096;                       // the MLP's rows a pass (its 4304-wide middle held for them)
+constexpr size_t kRawLeast = (size_t) 6 << 20;       // the rows' room at least: a layer's matrices pass through it
 constexpr size_t kWs = (size_t) 32 << 20;            // cuBLAS's workspace
 
 __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.79788456080286536f * (x + 0.044715f * x * x * x)));
 }
 __device__ __forceinline__ float gelu_erf(float x) { return 0.5f * x * (1.0f + erff(x * 0.70710678118654752f)); }
-
-__device__ float block_sum(float v, float* red) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    __syncthreads();
-    if (lane == 0) red[w] = v;
-    __syncthreads();
-    float s = 0.0f;
-    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) s += red[i];
-    return s;
-}
 
 __device__ __forceinline__ float clamp_f16_val(float v) {
     return v > 65504.0f ? 65504.0f : (v < -65504.0f ? -65504.0f : v);
@@ -137,29 +129,6 @@ __global__ void bf16_to_f16_inplace_kernel(uint16_t* w, size_t n) {
     }
 }
 
-// one block a row of n: softmax in place
-__global__ void softmax_kernel(float* s, int n) {
-    __shared__ float red[32];
-    __shared__ float mw[32];
-    float* r = s + (size_t) blockIdx.x * n;
-    float m = -INFINITY;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, r[i]);
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    if (lane == 0) mw[w] = m;
-    __syncthreads();
-    m = -INFINITY;
-    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) m = fmaxf(m, mw[i]);
-    float sum = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float e = expf(r[i] - m);
-        r[i] = e;
-        sum += e;
-    }
-    const float inv = 1.0f / block_sum(sum, red);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) r[i] *= inv;
-}
-
 // the 2 x 2 convolution's input: block b (row-major over ow x oh) -> m16 [b][ic * 4 + ky * 2 + kx] (the kernel's
 // [OC][IC][KH][KW] order), from the normed patch rows xn [gh * gw][D] (raster order)
 __global__ void merge_gather_kernel(const float* xn, int gw, int D, int ow, uint16_t* m16, bool fp16) {
@@ -186,99 +155,6 @@ __global__ void place_rows_kernel(const float* y, const float* bias, const float
 int blocks_for(size_t n) { return (int) std::min<size_t>((n + 255) / 256, 65535); }
 
 size_t al(size_t n) { return (n + 255) & ~(size_t) 255; }
-
-// A layer's matrices in the file's other types (a quantized mmproj: Q8_0 blocks - an F16 scale and 32 int8 -, F16 where
-// a row is no multiple of 32) are made BF16 (or FP16 when fp16=true) as a stage is gathered for its copy.
-enum : int { kRaw = 0, kF16 = 1, kQ8 = 2, kBf16 = 3 };
-
-inline float half_f32(uint16_t h) {
-    const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
-    uint32_t u;
-    if (e == 0) {
-        if (m == 0) {
-            u = s;
-        } else {   // (subnormal)
-            int sh = 0;
-            uint32_t mm = m;
-            while (!(mm & 0x400u)) {
-                mm <<= 1;
-                ++sh;
-            }
-            u = s | ((uint32_t) (113 - sh) << 23) | ((mm & 0x3ffu) << 13);
-        }
-    } else if (e == 31) {
-        u = s | 0x7f800000u | (m << 13);
-    } else {
-        u = s | ((e + 112) << 23) | (m << 13);
-    }
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-inline uint16_t f32_bf16(float f) {   // (round to nearest, ties to even)
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
-inline uint16_t f32_f16(float f) {
-    if (std::isnan(f)) return 0x7e00u;
-    if (f > 65504.0f) f = 65504.0f;
-    else if (f < -65504.0f) f = -65504.0f;
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    const uint32_t abs_u = u & 0x7fffffffu;
-    if (abs_u >= 0x477fe000u) return (uint16_t) (sign | 0x7bffu);
-    if (abs_u < 0x38800000u) {
-        if (abs_u < 0x33000000u) return (uint16_t) sign;
-        const int exp = (int) (abs_u >> 23) - 127;
-        const uint32_t mant = (abs_u & 0x7fffffu) | 0x800000u;
-        const int shift = 1 - exp + 13;
-        const uint32_t round_bit = 1u << (shift - 1);
-        const uint32_t rem = mant & ((1u << shift) - 1u);
-        uint32_t sub = mant >> shift;
-        if (rem > round_bit || (rem == round_bit && (sub & 1u))) ++sub;
-        return (uint16_t) (sign | sub);
-    }
-    const uint32_t exp16 = ((abs_u >> 23) - 112u) << 10;
-    const uint32_t mant = abs_u & 0x7fffffu;
-    uint32_t res = sign | exp16 | (mant >> 13);
-    const uint32_t rem = mant & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (res & 1u))) ++res;
-    return (uint16_t) res;
-}
-
-// n values of src (kF16: n F16; kQ8: n / 32 blocks of 34 bytes) -> BF16 (fp16=false) or FP16 (fp16=true)
-void to_16_host(const uint8_t* src, int kind, size_t n, uint8_t* dst8, bool fp16) {
-    uint16_t* dst = (uint16_t*) dst8;
-    if (kind == kF16) {
-        if (fp16) {
-            std::memcpy(dst8, src, n * 2);
-            return;
-        }
-        for (size_t i = 0; i < n; ++i) {
-            uint16_t h;
-            std::memcpy(&h, src + 2 * i, 2);
-            dst[i] = f32_bf16(half_f32(h));
-        }
-        return;
-    }
-    for (size_t b = 0; b < n / 32; ++b) {
-        const uint8_t* blk = src + b * 34;
-        uint16_t h;
-        std::memcpy(&h, blk, 2);
-        const float d = half_f32(h);
-        const int8_t* q = (const int8_t*) (blk + 2);
-        uint16_t* o = dst + b * 32;
-        if (fp16) {
-            for (int j = 0; j < 32; ++j) o[j] = f32_f16(d * (float) q[j]);
-        } else {
-            for (int j = 0; j < 32; ++j) o[j] = f32_bf16(d * (float) q[j]);
-        }
-    }
-}
 
 }  // namespace
 
@@ -585,7 +461,8 @@ struct Vision::Impl {
         y.big = take(rc * F * 4);
         y.x16 = take(std::max(N * D, rc * F) * 2);
         y.sc = take(std::min(kScoreBytes, N * N * (size_t) g.heads * 4));
-        y.out = take((NB + oh) * (size_t) g.out_dim * 4);   // (a row a block, and a newline a row of blocks)
+        // (a row a block, and a newline a row of blocks)
+        y.out = take(std::max(kRawLeast, (NB + oh) * (size_t) g.out_dim * 4));
         y.ws = take(kWs);
         y.total = off;
         return y;
@@ -693,17 +570,49 @@ struct Vision::Impl {
             VK(cudaEventRecord(ev_up[b], cs));
         }
         const int ns = (int) st.size();
+        // A matrix of another type goes to the GPU as the file has it (Q8_0: 17/32 of the BF16's bytes) and is made BF16
+        // there. It passes through the room of the picture's rows (`out`): that is written once, after the last stage's
+        // work. Every pass is queued on cs, one after the other. AMD and Intel (not measured there): made on the host.
+        uint8_t* raw = base + y.out;
+        const size_t raw_b = y.ws - y.out;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        const bool convert = !fp16;
+#else
+        const bool convert = false;
+#endif
+        auto on_gpu = [&](const Piece& q) { return convert && (q.kind == kF16 || q.kind == kQ8); };
         auto upload = [&](int k) -> bool {
             const int b = k & 1;
             const Stage& S = st[(size_t) k];
             VK(cudaEventSynchronize(ev_up[b]));
+            bool as_is = false;   // (a matrix is copied in the file's type and made BF16 on the GPU)
             for (const Piece& q : S.pc) {
-                if (q.kind == kRaw || q.kind == kBf16 || (fp16 && q.kind == kF16))
+                if (on_gpu(q)) {
+                    std::memcpy(bounce[b] + q.off, q.src, file_bytes(q.kind, q.bytes / 2));
+                    as_is = true;
+                } else if (q.kind == kRaw || q.kind == kBf16 || (fp16 && q.kind == kF16)) {
                     std::memcpy(bounce[b] + q.off, q.src, q.bytes);
-                else to_16_host(q.src, q.kind, q.bytes / 2, bounce[b] + q.off, fp16);
+                } else {
+                    to_16_host(q.src, q.kind, q.bytes / 2, bounce[b] + q.off, fp16);
+                }
             }
             VK(cudaStreamWaitEvent(cs, ev_free[b], 0));
-            VK(cudaMemcpyAsync(sl[b], bounce[b], S.bytes, cudaMemcpyHostToDevice, cs));
+            if (!as_is) VK(cudaMemcpyAsync(sl[b], bounce[b], S.bytes, cudaMemcpyHostToDevice, cs));
+            for (size_t i = 0; as_is && i < S.pc.size(); ++i) {
+                const Piece& q = S.pc[i];
+                if (!on_gpu(q)) {
+                    VK(cudaMemcpyAsync(sl[b] + q.off, bounce[b] + q.off, q.bytes, cudaMemcpyHostToDevice, cs));
+                    continue;
+                }
+                const size_t n = q.bytes / 2, most = raw_b / file_bytes(q.kind, 32) * 32;   // (values, values a pass)
+                for (size_t v = 0; v < n; v += most) {
+                    const size_t nv = std::min(most, n - v);
+                    VK(cudaMemcpyAsync(raw, bounce[b] + q.off + file_bytes(q.kind, v), file_bytes(q.kind, nv),
+                                       cudaMemcpyHostToDevice, cs));
+                    to_bf16_file_kernel<<<blocks_for(nv), 256, 0, cs>>>(raw, q.kind, nv,
+                                                                       (uint16_t*) (sl[b] + q.off) + v);
+                }
+            }
             if (fp16) {
                 for (const Piece& q : S.pc) {
                     if (q.kind == kBf16 && q.bytes > 0)
@@ -742,6 +651,10 @@ struct Vision::Impl {
         const int nh = (int) std::max<size_t>(1, std::min<size_t>((size_t) g.heads, fit / (size_t) N));
         const int qb = nh > 1 ? N : (int) std::min<size_t>((size_t) N, fit);
         const float scale = 1.0f / std::sqrt((float) hd);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        const int held = std::min(N, kSoftmaxHeld);   // (set per card: a tower on each may run at once)
+        VK(cudaFuncSetAttribute(softmax_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, held * 4));
+#endif
         const cublasComputeType_t ct = tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
         const int rc = std::min(N, kFfnRows);
         for (int li = 0; li < g.layers; ++li) {
@@ -770,7 +683,11 @@ struct Vision::Impl {
                                                       qkv + (size_t) q0 * 3 * D + h0 * hd, CUDA_R_32F, 3 * D, hd, &zero,
                                                       sc, CUDA_R_32F, N, (long long) N * nq, nhh, ct, CUBLAS_GEMM_DEFAULT));
                     }
-                    softmax_kernel<<<nq * nhh, 256, 0, s>>>(sc, N);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                    softmax_kernel<<<nq * nhh, 256, (size_t) held * 4, s>>>(sc, N, held);
+#else
+                    softmax_plain_kernel<<<nq * nhh, 256, 0, s>>>(sc, N);
+#endif
 #if defined(MAYA_USE_HIP)
                     if (!blas) {
                         k::rdna_gemm_f32_nn(qkv + 2 * D + h0 * hd, 3 * D, hd, N,

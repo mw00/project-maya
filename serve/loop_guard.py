@@ -33,7 +33,7 @@ and runs it again (GLM-5.3 ran two commands in turn 25 times over opencode, unti
                      in one answer; an answer with anything new in it ends the turn as always.
 
 Until a loop is seen nothing changes: the engine gets the same calls with the same sampling and writes the same
-tokens (the stream only holds back up to HOLD_MAX tokens of a tail that repeats while it does).  Legit repetition - a table's rows, an array
+tokens (the stream only holds back up to HOLD_MAX tokens of a tail about to be a loop).  Legit repetition - a table's rows, an array
 literal, a function name over and over, code lines alike - is not an exact block repeated back to back three times
 or more, which is what a loop is.
 
@@ -201,7 +201,9 @@ class LoopDetector:
     one) equal the token p before them; p is a loop's period once its run covers the copies it needs (`need[p]`).
     Only the periods where the new token equals the one p back go on (the earlier places of that id within P_MAX),
     every other run ends - so the work a token is the number of times its id occurred in the last P_MAX tokens.
-    `hold` is the longest run now: the tokens that could still turn out to be a loop's repeats."""
+    `hold` is how far a run has come into the last HOLD_MAX tokens before its period is a loop: by then the stream holds
+    that many back, so they can still be dropped.  A shorter run holds nothing: text written a second time (a list
+    thought about, then given as the answer) streams on as it is written."""
 
     def __init__(self, p_min: int = P_MIN, p_max: int = P_MAX, min_span: int = MIN_SPAN,
                  reps_short: int = REPS_SHORT, reps_long: int = REPS_LONG, short_below: int = SHORT_BELOW,
@@ -247,8 +249,9 @@ class LoopDetector:
                     break
                 r = old.get(p, 0) + 1
                 runs[p] = r
-                if r > hold:
-                    hold = r
+                h = min(r, r - need[p] + HOLD_MAX + 1)  # (the token that makes the loop finds HOLD_MAX before it unsent)
+                if h > hold:
+                    hold = h
                 if r >= need[p]:
                     best = p                    # the shortest that is a loop: its fundamental period
             q.append(i)
@@ -277,8 +280,8 @@ class LoopGuard:
 
     @property
     def hold(self) -> int:
-        """The tail held back now: what could still be a loop's repeats, never more than HOLD_MAX tokens (a whole
-        copied block held until it ends was a long silence, then a burst)."""
+        """The tail held back now: the repeats of what is about to be a loop, never more than HOLD_MAX tokens.  (Held
+        from a copied block's first token on, it was a silence of up to HOLD_MAX tokens, then a burst.)"""
         return min(self.det.hold, HOLD_MAX)
 
     def push(self, t: int, written: int | None = None) -> Action | None:

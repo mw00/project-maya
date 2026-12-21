@@ -478,7 +478,8 @@ LINE_PATCH = {
 }
 # maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins,
 # RDNA3 WMMA GEMM/prefill helpers (hy4_rdna.inc / ds4_rdna_pf.inc) and the K-quants' minimum forms its ROCm build chose;
-# Intel takes NVIDIA's plain side
+# Intel takes NVIDIA's plain side (here a pair: the line - a hint - and text the line after the condition holds, by
+# which keep_sites finds it)
 # maya-ds4's AMD-only conditions: AMD's device names (gcnArchName), its symbol copies, its RDNA kernels and its prompt
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
@@ -493,14 +494,56 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2157, 7374, 7736, 8164, 8188, 8385),
             "src/ds4/ds4_gguf.cu": (1367, 1507),
             "src/ds4/ds4_model.cu": (2482, 3253, 5556, 5688, 5721, 5735, 5828, 7775, 7960, 8820, 8860, 8919, 8952,
                                      10428, 12745, 21854, 26423, 26497, 27449, 27538, 32130)}
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2551, 3565, 4166, 4742),
-                 "src/hy4/hy4_kernels.cuh": (365,),
-                 "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8300),
-                 "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
-                 "src/ds4/ds4_iq.cu": (3, 13, 531, 549, 2206, 2278, 2397, 2426, 2437, 2544, 2766, 2799, 2923, 3126, 3135,
-                                       3437, 3547, 3605)})
+KEEP_AMD.update({
+    "src/hy4/hy4_kernels.cu": ((1292, "#define HY4_WMMA_OCC __attribute__"), (2544, "// Multi-block O(N log^2 N) bitonic sort per expert"),
+                               (3558, "// (the device's arch once a device"), (4152, "const int fast = T <= 4096 ? 1 : 0;"),
+                               (4728, '#include "hy4_rdna.inc"')),
+    "src/hy4/hy4_kernels.cuh": ((363, "/// Native RDNA3/4 WMMA FP16 and FP32 GEMMs"),),
+    "src/hy4/hy4_model.cu": ((639, "return e == nullptr || std::atoi(e) != 0;"), (2054, 'const char* e = std::getenv("HY4_LAT16");'),
+                             (3589, "const bool pf_amd_auto ="), (3706, "if (pf_amd_auto && std::strncmp("),
+                             (8287, "gp.pf_tiles != nullptr) {")),
+    "src/hy4/hy4_vision.cu": ((410, "if (!blas) {"), (439, "use_blas = k::hip_blas_ok();"), (731, "if (!blas) {"),
+                              (760, "if (!blas) {"), (774, "if (!blas) {")),
+    "src/ds4/ds4_iq.cu": (
+                          (3, '#include <maya/kernels/rdna_wmma.hpp>'),
+                          (12, '#include "maya/prefill/moe_mmq.hpp"'),
+                          (530, '#if !defined(DS4_IQ_MF_G)'),
+                          (548, 'asm volatile("" : "+v"(v));'),
+                          (2196, 'return persist_dev_auto();'),
+                          (2268, "if (v == nullptr || v[0] == '\\0') return true;"),
+                          (2387, 'static std::atomic<int> known[64];'),
+                          (2416, '#if !defined(MAYA_DS4_IQ_ONLY)'),
+                          (2427, 'if (rdna_pf::try_launch<T, GU, EPI>(a, grid.z, s'),
+                          (2534, 'static const bool skip_empty = [] {'),
+                          (2725, "if (v == nullptr || v[0] == '\\0') return true;"),
+                          (2758, '// Adaptive HIP default: R=1 HOLD=true (mode 4) '),
+                          (2882, 'static signed char known[64] = {};'),
+                          (3071, '// Prompt expert sets through the existing GLM M'),
+                          (3080, 'const int* mmq_host_bounds_ptr() { return mmq_ho'),
+                          (3382, '// Prompt expert sets through the fused int8 exp'),
+                          (3492, 'if (fused_wanted(a)) {'),
+                          (3550, 'if (fused_wanted(a)) {'))})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
+
+
+def keep_sites(t: str, name: str) -> set:
+    """The lines of `name`'s KEEP_AMD entries: a number as it is, (number, text) pairs the MAYA_USE_HIP conditions whose
+    next line holds the text - as many as the pairs that name it, else the pass stops."""
+    lines, keep, hints = t.split("\n"), set(), {}
+    for e in KEEP_AMD.get(name, ()):
+        if isinstance(e, tuple):
+            hints.setdefault(e[1], []).append(e[0])
+        else:
+            keep.add(e)
+    for text, ns in hints.items():
+        occ = [i + 1 for i in range(len(lines) - 1) if GUARD_LINE.match(lines[i]) and "MAYA_USE_HIP" in lines[i]
+               and text in lines[i + 1]]
+        if len(occ) != len(ns):
+            raise ValueError(f"{name}:{', '.join(map(str, ns))}: KEEP_AMD expects {'one condition' if len(ns) == 1 else f'{len(ns)} conditions'} "
+                             f"before '{text}' (lines {occ[:12]})")
+        keep.update(occ)
+    return keep
 
 
 def patch_sites(lines: list, name: str) -> dict:
@@ -540,7 +583,7 @@ def line_patch(t: str, name: str) -> str:
 
 
 def guards(t: str, kernel_dir: bool, name: str = "") -> str:
-    keep = set(KEEP_AMD.get(name, ()))
+    keep = keep_sites(t, name)
 
     def fix(m):
         line = m.group(0)

@@ -415,7 +415,7 @@ if(MAYA_ENABLE_SYCL)
                         hy4/hy4_tp.cpp ds4/ds4_iq.cu ds4/ds4_lt.cu)
   # (the CPU lane's files as maya-ik2's Intel build compiles them: no GPU header in front;
   #  src/platform/memory.cpp provides maya::platform::lock_resident for --pin-experts/--pin-engram)
-  add_library(hy4_sycl_cpu OBJECT EXCLUDE_FROM_ALL src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp
+  add_library(hy4_sycl_cpu OBJECT EXCLUDE_FROM_ALL src/hy4/hy4_lane.cpp src/hy4/hy4_lane_exl3.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp
               src/platform/memory.cpp)
   target_include_directories(hy4_sycl_cpu PRIVATE include src/hy4 src/mm3 third_party/ggml)
   target_link_libraries(hy4_sycl_cpu PRIVATE maya_sycl_runtime maya_kernels_cpu)
@@ -812,6 +812,13 @@ if(MAYA_BUILD_TESTS)
   # maya-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
   add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
   add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+  add_executable(hy4_exl3_pack_test tests/hy4_exl3_pack_test.cpp)
+  add_test(NAME hy4_exl3_pack_test COMMAND hy4_exl3_pack_test)
+  add_executable(hy4_inside_test tests/hy4_inside_test.cpp)
+  add_test(NAME hy4_inside_test COMMAND hy4_inside_test)
+  # maya-hy4's load behind a drafting trial waits for the trial's VRAM (src/hy4/hy4_free_wait.hpp; no GPU)
+  add_executable(hy4_free_wait_test tests/hy4_free_wait_test.cpp)
+  add_test(NAME hy4_free_wait_test COMMAND hy4_free_wait_test)
   # maya-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's estimate
   # (src/ik2/ik2_tier.hpp; no GPU)
   add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
@@ -824,6 +831,11 @@ if(MAYA_BUILD_TESTS)
   # no GPU, #1091)
   add_executable(hy4_ring_test tests/hy4_ring_test.cpp)
   add_test(NAME hy4_ring_test COMMAND hy4_ring_test)
+  # maya-hy4 --serve's stdin: a STOP reaches the request it was sent after, waiting or running (src/hy4/hy4_lines.hpp;
+  # no GPU)
+  add_executable(hy4_lines_test tests/hy4_lines_test.cpp)
+  target_link_libraries(hy4_lines_test PRIVATE Threads::Threads)
+  add_test(NAME hy4_lines_test COMMAND hy4_lines_test)
   # maya-hy4's HY4_PSTREAM: the passes, the order their copies and kernels are queued in, the swaps (src/hy4/hy4_pstream.hpp;
   # no GPU)
   add_executable(hy4_pstream_test tests/hy4_pstream_test.cpp)
@@ -835,6 +847,19 @@ if(MAYA_BUILD_TESTS)
   # every row it reads right (src/hy4/hy4_snap.hpp; no GPU)
   add_executable(hy4_snap_test tests/hy4_snap_test.cpp)
   add_test(NAME hy4_snap_test COMMAND hy4_snap_test)
+  # ... their rows out of the rings and back, beside conversations with rings of another length (src/hy4/hy4_snap_copy.inc;
+  # no GPU)
+  add_executable(hy4_snap_copy_test tests/hy4_snap_copy_test.cpp)
+  target_include_directories(hy4_snap_copy_test PRIVATE src/hy4)
+  add_test(NAME hy4_snap_copy_test COMMAND hy4_snap_copy_test)
+  # where an expert's bytes lie on the host and go in a GPU slot (src/hy4/hy4_expert.hpp; no GPU)
+  add_executable(hy4_expert_test tests/hy4_expert_test.cpp)
+  target_include_directories(hy4_expert_test PRIVATE include src/hy4 third_party/ggml)
+  target_compile_definitions(hy4_expert_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  add_test(NAME hy4_expert_test COMMAND hy4_expert_test)
+  # Hy4's rotary positions with pictures (pure host; hy4_mrope.hpp)
+  add_executable(hy4_mrope_test tests/hy4_mrope_test.cpp)
+  add_test(NAME hy4_mrope_test COMMAND hy4_mrope_test)
   # maya-hy4's tensor-parallel Summer: immediate first dispatch after construction must not miss gen=1 (src/hy4/hy4_tp.cpp;
   # no GPU)
   add_executable(hy4_tp_summer_test tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp)
@@ -861,6 +886,41 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(hy4_lane_concurrent_test PRIVATE maya_kernels_cpu Threads::Threads)
   target_compile_definitions(hy4_lane_concurrent_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
   add_test(NAME hy4_lane_concurrent_test COMMAND hy4_lane_concurrent_test)
+  # maya-hy4's EXL3 experts on the CPU lane against the format's scalar reference (no GPU, no model)
+  add_executable(hy4_lane_exl3_test tests/hy4_lane_exl3_test.cpp src/hy4/hy4_lane_exl3.cpp src/hy4/hy4_lane.cpp
+                                    src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+  target_include_directories(hy4_lane_exl3_test PRIVATE include src/hy4 third_party/ggml)
+  target_link_libraries(hy4_lane_exl3_test PRIVATE maya_kernels_cpu Threads::Threads)
+  target_compile_definitions(hy4_lane_exl3_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  add_test(NAME hy4_lane_exl3_test COMMAND hy4_lane_exl3_test)
+  # maya-hy4's sampling from whole rows of logits, a request's penalties among it, against mm3_sample.hpp (no GPU)
+  add_executable(hy4_sample_test tests/hy4_sample_test.cpp)
+  target_include_directories(hy4_sample_test PRIVATE include src/hy4 src/mm3)
+  add_test(NAME hy4_sample_test COMMAND hy4_sample_test)
+  # maya-hy4's answer on the host, sampling, drafts, thinking budget and stops, beside the loop it was taken from (no GPU)
+  add_executable(hy4_answer_test tests/hy4_answer_test.cpp)
+  target_include_directories(hy4_answer_test PRIVATE include src/hy4 src/mm3)
+  target_link_libraries(hy4_answer_test PRIVATE maya_spec)
+  add_test(NAME hy4_answer_test COMMAND hy4_answer_test)
+  # --parallel: which conversation a request takes
+  add_executable(hy4_pick_test tests/hy4_pick_test.cpp)
+  target_include_directories(hy4_pick_test PRIVATE src/hy4)
+  add_test(NAME hy4_pick_test COMMAND hy4_pick_test)
+  # ... how many at most, as many as the VRAM holds, each with Engram rows of its own
+  add_executable(hy4_chats_max_test tests/hy4_chats_max_test.cpp)
+  target_include_directories(hy4_chats_max_test PRIVATE src/hy4)
+  add_test(NAME hy4_chats_max_test COMMAND hy4_chats_max_test)
+  # ... the Rows of several requests in one token window: the shares of 16 rows, the layout, what is refused and the log line
+  add_executable(hy4_rows_cpu_test tests/hy4_rows_cpu_test.cpp)
+  target_include_directories(hy4_rows_cpu_test PRIVATE src/hy4)
+  add_test(NAME hy4_rows_cpu_test COMMAND hy4_rows_cpu_test)
+  # ... a prompt read between the Rows: its chunks as the runner's items, in a simulation of the two stage threads
+  add_executable(hy4_read_items_test tests/hy4_read_items_test.cpp)
+  target_include_directories(hy4_read_items_test PRIVATE src/hy4)
+  add_test(NAME hy4_read_items_test COMMAND hy4_read_items_test)
+  add_executable(hy4_rows_attn_test tests/hy4_rows_attn_test.cpp)
+  target_include_directories(hy4_rows_attn_test PRIVATE src/hy4)
+  add_test(NAME hy4_rows_attn_test COMMAND hy4_rows_attn_test)
   # maya-hy4's HY4_TP_FFN0_FAST: mode parsing and shared-expert overlap mutual-exclusion invariants (src/hy4/hy4_tp_ffn0.hpp;
   # no GPU)
   add_executable(hy4_tp_ffn0_test tests/hy4_tp_ffn0_test.cpp)
@@ -1830,9 +1890,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4) on maya-ds4's ggml block-type
     # kernels (src/ds4/ds4_iq) and maya-mm3's OS helpers; NVIDIA, and AMD on Linux
     if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-      add_executable(maya-hy4 src/hy4/hy4_main.cpp src/hy4/hy4_model.cu src/hy4/hy4_vision.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
+      add_executable(maya-hy4 src/hy4/hy4_main.cpp src/hy4/hy4_model.cu src/hy4/hy4_vision.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_lane_exl3.cpp src/hy4/hy4_tp.cpp
                               src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu
                               src/platform/memory.cpp)   # (--pin-experts/--pin-engram: the engines' lock_resident)
+      if(MAYA_ENABLE_CUDA)   # (routed experts in EXL3 form: NVIDIA only so far)
+        target_sources(maya-hy4 PRIVATE src/kernels/cuda/exl3.cu src/kernels/cuda/exl3_legacy.cu)
+      endif()
       if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's FP16 GEMMs on AMD: ds4_lt.cu, measured)
         set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
         target_link_libraries(maya-hy4 PRIVATE roc::hipblaslt)
@@ -1843,7 +1906,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                                              Threads::Threads)
       # (DS4_IQ_MIN_FORMS: on AMD the K-quants' minimum term rounded one way in the token and the window kernels -
       #  ds4_iq.cu's kMinG ..; a verify window's rows are then the rows the tokens get one at a time)
-      target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+      # (MAYA_IQ_MV1_FORMS: ds4_iq.cu's one-column GEMV forms, measured in this engine alone - the others' file as without)
+      # (MAYA_IQ_TC_WIDE_FORMS: its prompt expert rows read by wide loads, likewise)
+      # (MAYA_IQ_NE23_FORMS: its 2- and 3-token windows' expert kernels, likewise)
+      target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_IQ_MV1_FORMS
+                                                  MAYA_IQ_TC_WIDE_FORMS MAYA_IQ_NE23_FORMS)
       # the CPU lane kernels' build: a hash of their sources (maya-hy4 remembers per PC whether its 4-bit expert
       # copies pay, by this too - changed kernels are measured again); a change to one of them configures again
       file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc
@@ -1858,6 +1925,19 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       string(SUBSTRING "${_hy4_lane_sum}" 0 12 _hy4_lane_sum)
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hy4_lane_src})
       set_property(SOURCE src/hy4/hy4_lane.cpp APPEND PROPERTY COMPILE_DEFINITIONS HY4_LANE_KERNELS=k${_hy4_lane_sum})
+      # ... and the EXL3 experts' apart, so that a GGUF's line stays when those change
+      file(GLOB _hy4_x3_src src/hy4/hy4_lane_exl3.* src/ds4/ds4_cpu_exl3.hpp src/kernels/cpu/exl3_cpu.cpp
+           src/kernels/cpu/exl3_cpu_avx512.inc include/maya/kernels/cpu/exl3_cpu.hpp)
+      list(SORT _hy4_x3_src)
+      set(_hy4_x3_sum "")
+      foreach(_f IN LISTS _hy4_x3_src)
+        file(MD5 "${_f}" _h)
+        string(APPEND _hy4_x3_sum "${_h}")
+      endforeach()
+      string(MD5 _hy4_x3_sum "${_hy4_x3_sum}")
+      string(SUBSTRING "${_hy4_x3_sum}" 0 12 _hy4_x3_sum)
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hy4_x3_src})
+      set_property(SOURCE src/hy4/hy4_lane_exl3.cpp APPEND PROPERTY COMPILE_DEFINITIONS HY4_LANE_EXL3_KERNELS=x${_hy4_x3_sum})
       # maya-hy4's CPU lane alone (no GPU, no model): a call's time / GB/s by expert format and a hash of its
       # outputs, to compare the lane's row forms bit for bit across runs (built by name)
       add_executable(hy4_lane_bench EXCLUDE_FROM_ALL tests/hy4_lane_bench.cpp src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp
@@ -1868,12 +1948,25 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       if(MAYA_BUILD_TESTS)
         # maya-hy4's routed experts (no model): the token, window and prompt forms on ds4_iq's kernels against
         # per-matrix GEMVs, in Hy4-flash's types (Q4_K / Q6_K, and the MTP block's Q8_0)
+        if(MAYA_ENABLE_CUDA)
+          # ... and in EXL3 form (made-up experts at K 1.5, 2, 2.5, 3): the window and the prompt form against the CPU lane
+          add_executable(hy4_exl3_gpu_test tests/hy4_exl3_gpu_test.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
+                                           src/hy4/hy4_lane_exl3.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
+                                           src/ds4/ds4_gguf_cpu.cpp src/kernels/cuda/exl3.cu src/kernels/cuda/exl3_legacy.cu)
+          target_include_directories(hy4_exl3_gpu_test PRIVATE ${_maya_gpu_include_directories} include src/hy4
+                                                               third_party/ggml)
+          target_link_libraries(hy4_exl3_gpu_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} Threads::Threads)
+          target_compile_definitions(hy4_exl3_gpu_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_IQ_MV1_FORMS
+                                                               MAYA_IQ_TC_WIDE_FORMS MAYA_IQ_NE23_FORMS)
+          add_test(NAME hy4_exl3_gpu_test COMMAND hy4_exl3_gpu_test)
+        endif()
         add_executable(hy4_experts_test tests/hy4_experts_test.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
                                         src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
         target_include_directories(hy4_experts_test PRIVATE ${_maya_gpu_include_directories} include src/hy4
                                                            third_party/ggml)
         target_link_libraries(hy4_experts_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
-        target_compile_definitions(hy4_experts_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+        target_compile_definitions(hy4_experts_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_IQ_MV1_FORMS
+                                                            MAYA_IQ_TC_WIDE_FORMS MAYA_IQ_NE23_FORMS)
         add_test(NAME hy4_experts_test COMMAND hy4_experts_test)
         # maya-hy4's own kernels (no model): hyper-connections, the latent cache and MLA attention with sinks, the
         # router, the indexer's pools / scores / picks, Engram - against double-precision host references
@@ -1886,6 +1979,16 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         target_link_libraries(hy4_vision_test PRIVATE ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target})
         add_test(NAME hy4_vision_test COMMAND hy4_vision_test)
         set_tests_properties(hy4_experts_test PROPERTIES TIMEOUT 300)
+        # --parallel N's packed step: a window's rows (other requests' rows beside them) against each row alone, every
+        # bit - the CPU lane's experts and the token path's row kernels (the GPU experts and GEMVs: hy4_experts_test)
+        add_executable(hy4_rows_test tests/hy4_rows_test.cu src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
+                                     src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+        target_include_directories(hy4_rows_test PRIVATE ${_maya_gpu_include_directories} include src/hy4
+                                                        third_party/ggml)
+        target_link_libraries(hy4_rows_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
+        target_compile_definitions(hy4_rows_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+        add_test(NAME hy4_rows_test COMMAND hy4_rows_test)
+        set_tests_properties(hy4_rows_test PROPERTIES TIMEOUT 300)
       endif()
     endif()
     if(MAYA_BUILD_TESTS)

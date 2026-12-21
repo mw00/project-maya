@@ -45,6 +45,7 @@ How the engine works and how changes were measured. You do not need these to run
 - [ds4-skip-unpicked.md](ds4-skip-unpicked.md): DeepSeek prefill transfers of only the experts a chunk picks (`DS4_SKIP_UNPICKED`).
 - [ds4-exl3-packs.md](ds4-exl3-packs.md): other makers' DeepSeek EXL3 packs - type-ordered shards (`tools/ds4/reorder.py`) and Diffbot's 3 bpw.
 - [DS4_PROFILE_REFRESH.md](DS4_PROFILE_REFRESH.md): refreshing DeepSeek's startup expert placement, measured on a three-GPU AMD PC.
+- [HY4_EXL3.md](HY4_EXL3.md): Hy4-Flash with the routed experts of an EXL3 model (`--experts`).
 - [EXL3_HIP.md](EXL3_HIP.md): EXL3 prefill on HIP.
 - [EXL3_HIP_SCALAR_ROWS.md](EXL3_HIP_SCALAR_ROWS.md): configurable scalar EXL3 prompt tiles on RDNA4.
 - [EXL3_RDNA4.md](EXL3_RDNA4.md): matrix-instruction EXL3 prefill on RDNA4 (`EXL3_WMMA_GFX12`).

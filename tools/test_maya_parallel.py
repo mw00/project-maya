@@ -30,7 +30,7 @@ class ParallelOptionTests(unittest.TestCase):
         self.addCleanup(mocked.stop)
 
     def config(self, family):
-        exe = self.root / {"glm": "maya", "deepseek": "maya-ds4", "minimax": "maya-mm3"}[family]
+        exe = self.root / {"glm": "maya", "deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4"}[family]
         exe.touch()
         pack = self.root / "pack"
         pack.mkdir(exist_ok=True)
@@ -45,7 +45,7 @@ class ParallelOptionTests(unittest.TestCase):
 
     def test_start_rejects_parallel_before_mutating_the_config_of_a_family_without_it(self):
         # (every family of today takes it: the gate stays for the next one)
-        for family in ("glm", "deepseek", "minimax"):
+        for family in ("glm", "deepseek", "minimax", "hy4"):
             self.assertIn(family, maya.PARALLEL_FAMILIES)
         for parallel in (1, 4):
             with self.subTest(parallel=parallel):
@@ -72,6 +72,16 @@ class ParallelOptionTests(unittest.TestCase):
     def test_deepseek_start_saves_parallel_once(self):
         self.config("deepseek")
         for parallel in (4, 2):
+            self.args.parallel = parallel
+            with patch.object(maya, "rename_programs"):
+                maya.server_command(self.path, self.args)
+            args = maya.read_json(self.path)["args"]
+            self.assertEqual(args.count("--parallel"), 1)
+            self.assertEqual(args[args.index("--parallel") + 1], str(parallel))
+
+    def test_hy4_start_saves_parallel_once(self):
+        self.config("hy4")
+        for parallel in (8, 3, 1):
             self.args.parallel = parallel
             with patch.object(maya, "rename_programs"):
                 maya.server_command(self.path, self.args)

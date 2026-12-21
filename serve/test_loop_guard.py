@@ -119,8 +119,8 @@ class Detection(unittest.TestCase):
         for t in head + block * 12:
             loop = det.push(t)
             if loop is not None:
-                # everything that is dropped was still held back a token earlier
-                self.assertGreaterEqual(det.hold, loop.repeats)
+                # the repeats, as many as the stream ever holds, were still held back a token earlier
+                self.assertGreaterEqual(held[-1], min(loop.repeats, LG.HOLD_MAX))
                 break
             held.append(det.hold)
         self.assertIsNotNone(loop)
@@ -128,9 +128,24 @@ class Detection(unittest.TestCase):
         prose = Words()(LEGIT["prose"])
         det = LG.LoopDetector()
         holds = [det.push(t) or det.hold for t in prose]
-        # ordinary text: hardly held at all (this prose draws on 22 words, so a 2048-token window finds a few more
-        # chance runs of a token or two than 400 did: 2.01 against 1.9; recorded answers hold back the same)
-        self.assertLess(sum(holds) / len(holds), 2.5)
+        # ordinary text: hardly held at all (chance runs at the periods around 32, where a loop needs only 64 tokens)
+        self.assertLess(sum(holds) / len(holds), 0.5)
+
+    def test_a_loop_finds_the_same_tokens_unsent(self):
+        # (before, the longest run was held from its first token on: at the loop the same tokens are still unsent)
+        for thinking in (False, True):
+            for period in (*range(8, 72), 95, 96, 97, 200, 700):
+                det, sent, was, n = LG.LoopDetector(), 0, 0, 0
+                for t in [1, 2, 3] + list(range(100, 100 + period)) * 30:
+                    n += 1
+                    if det.push(t, thinking) is not None:
+                        break
+                    sent = max(sent, n - min(det.hold, LG.HOLD_MAX))
+                    was = max(was, n - min(max(det.runs.values(), default=0), LG.HOLD_MAX))
+                else:
+                    self.fail("no loop")
+                self.assertEqual((period, sent), (period, was))
+                self.assertGreaterEqual(n - 1 - sent, LG.HOLD_MAX - 1)
 
     def test_reset_keeps_checking(self):
         w = Words()
@@ -201,12 +216,14 @@ class Policy(unittest.TestCase):
 
     def test_the_hold_is_bounded(self):
         g = LG.LoopGuard()
-        block = list(range(200, 200 + 500))                         # a 500-token block written again
-        for t in block + block[:400]:
+        block = list(range(200, 200 + 500))                         # a 500-token block, written again and again
+        for n, t in enumerate(block * 2 + block[:499]):
             self.assertIsNone(g.push(t))
-            self.assertLessEqual(g.hold, LG.HOLD_MAX)
-        self.assertEqual(g.hold, LG.HOLD_MAX)                       # (the detector's own run: 400)
-        self.assertEqual(g.det.hold, 400)
+            # a block written a second time streams on (it was held back for up to HOLD_MAX tokens, then came at once):
+            # only the last tokens before the third copy is whole, where it is a loop, are held
+            self.assertEqual(g.hold, max(0, n + 1 - 1500 + LG.HOLD_MAX + 1))
+        self.assertEqual(g.hold, LG.HOLD_MAX)
+        self.assertEqual(g.push(block[499]).kind, LG.PENALTY)
 
     def test_a_loop_in_the_answer_after_one_in_the_thinking(self):
         g = LG.LoopGuard(think_end=7, in_think=True)

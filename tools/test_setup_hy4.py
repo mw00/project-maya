@@ -120,7 +120,7 @@ class Manifest(unittest.TestCase):
         self.assertIn("hy4", maya.FAMILIES)
         self.assertEqual(maya.FAMILY_TITLE["hy4"], "Hy4-Flash")
         self.assertIn("maya-hy4", maya.ENGINE_PROCESSES)
-        self.assertNotIn("hy4", maya.PARALLEL_FAMILIES)
+        self.assertIn("hy4", maya.PARALLEL_FAMILIES)
         for t in maya.HY4_PACK_TOOLS:
             self.assertTrue((ROOT / t).is_file(), t)
 
@@ -450,9 +450,9 @@ class Picker(unittest.TestCase):
         named.assert_called_once_with("Hy4-Flash")
         steps.assert_called_once()
 
-    def test_parallel_is_refused(self):
-        with patch.object(maya, "fail", fail), self.assertRaisesRegex(Failed, "Hy4-Flash serves one request at a time"):
-            maya.check_parallel(args(parallel=2), "hy4")
+    def test_parallel_is_one_to_eight(self):
+        for n in (1, 2, 3, 8):
+            maya.check_parallel(args(parallel=n), "hy4")
         maya.check_parallel(args(), "hy4")                            # (not asked: nothing)
 
 
@@ -1231,6 +1231,43 @@ class Config(unittest.TestCase):
         self.assertEqual(p, path)                                     # (maya_quants.config_stem: one config a size)
         return json.loads(p.read_text())
 
+    def test_parallel_is_written_and_kept(self):
+        self.assertNotIn("--parallel", self.write()["args"])
+        two = self.write(args(parallel=2), gpus=(0, 1))
+        self.assertEqual(maya.flag_value(two["args"], "--parallel"), "2")
+        again = self.write(old=two, gpus=(0, 1))["args"]
+        self.assertEqual((again.count("--parallel"), maya.flag_value(again, "--parallel")), (1, "2"))
+        self.assertEqual(maya.flag_value(self.write(args(parallel=1), old=two)["args"], "--parallel"), "1")
+
+    def test_a_setup_again_keeps_the_rows_set_by_hand(self):
+        # --kv by hand or from the Models page stays; the faster drafting's goes with it (its mark in the installer
+        # entry); F16 rows only up to the context they were set for, and where the plan of now has them in VRAM
+        said = []
+        def again(kv, inst=None, fit=None, ctx=32768):
+            (self.root / "maya-hy4-flash-maya-xs.json").unlink(missing_ok=True)   # (not the rows of the case before)
+            c = self.write(ctx=32768)
+            old = {**c, "args": c["args"] + ["--kv", kv], "installer": {**c["installer"], **(inst or {})}}
+            said.clear()
+            with patch.object(maya, "warn", said.append):
+                n = self.write(old=old, ctx=ctx, fit=fit)["args"]
+            return n[n.index("--kv") + 1] if "--kv" in n else None
+        def plan(kv, **more):
+            return {"layout": maya.HY4_STANDARD, "args": [], "kv": kv, **more}
+        self.assertEqual(again("q8"), "q8")
+        self.assertEqual(again("q8", ctx=262144), "q8")
+        self.assertIsNone(again("q8", inst={"fast_drafting": True}))
+        self.assertEqual(again("q8", fit=plan("f16")), "q8")
+        self.assertEqual(said, [])
+        for ctx in (32768, 16384):
+            self.assertEqual((again("f16", fit=plan("f16"), ctx=ctx), said), ("f16", []))
+        # (other cards, a drafter or pictures since: 8-bit rows now, or rows in RAM - dropped, and said once)
+        for fit, ctx in ((plan("q8"), 32768), (plan("f16", kv_streaming=True), 32768), (plan("f16"), 65536)):
+            self.assertIsNone(again("f16", fit=fit, ctx=ctx))
+            self.assertEqual((len(said), "--kv f16" in "".join(said)), (1, True))
+        fast = {"layout": maya.HY4_STANDARD, "args": ["--kv", "q8"], "fast_drafting": True}
+        self.assertEqual(again("f16", fit=fast), "q8")                  # (the choice made now, not the one before)
+        self.assertNotIn("--kv", self.write(ctx=32768)["args"])
+
     def test_amd_config_says_its_backend(self):
         self.assertEqual(self.write(backend="hip")["backend"], "hip")
         self.assertNotIn("backend", self.write(backend="cuda"))
@@ -1508,7 +1545,8 @@ class Steps(unittest.TestCase):
         text = " ".join(out.getvalue().split())
         self.assertIn("--hy4-quant {maya-xs,maya-s,maya-m,maya-l,q4_k_m}", text)
         self.assertIn("hy4-flash-maya-xs", text)
-        self.assertIn("Hy4-Flash serve one request at a time", text)
+        self.assertIn("Hy4-Flash and Inkling 2 Mini: answer up to N requests at once", text)
+        self.assertIn("Inkling 2 Small and Qwen-3.8-Flash-Next serve one request at a time", text)
 
 
 
@@ -1635,7 +1673,7 @@ class Drafts(unittest.TestCase):
             self.assertEqual(maya.hy4_pack_mtp_file(pack), MTP_Q3K_FILE)
 
     def set_up(self, gib, block=True, published=False, prev=None, downloads=None, dfly=False, gpus=1, dfly_gib=None,
-               small=False, used=300, choose=None, revision="", room=None, **kw):
+               small=False, used=300, choose=None, revision="", room=None, backend="cuda", **kw):
         """One setup of Maya-XS from a folder with stand-in files on `gpus` cards of `gib`: (config, what was said,
         the pack's command).  dfly: the size has a DFly2 drafter in the table, its file in the folder.  small: the
         folder has the 8 GB-card trunk; used: the MiB nvidia-smi reads in use on each card; choose: the setup's
@@ -1681,7 +1719,7 @@ class Drafts(unittest.TestCase):
                 raise AssertionError("no download")
             files[0].write_bytes(blob)
             return True
-        pc = {"backend": "cuda", "gpus": [card(gib, i) for i in range(gpus)], "archs": [86], "nvcc": "nvcc"}
+        pc = {"backend": backend, "gpus": [card(gib, i) for i in range(gpus)], "archs": [86], "nvcc": "nvcc"}
         gib_f = (lambda q: dfly_gib) if dfly_gib is not None else maya.hy4_dfly2_gib
         st = contextlib.ExitStack()
         if room is not None:                           # (Windows, CUDA's readings of the cards: WindowsRoom)
@@ -1834,10 +1872,17 @@ class Drafts(unittest.TestCase):
         c3, _, _ = self.set_up(32, dfly=True, no_speed_calibration=True)
         self.assertEqual(c3["installer"]["speed_calibration"]["skipped"], "chosen")
         self.assertFalse(maya.needs_speed_calibration(c3))
-        # two cards: the drafter is not taken, nothing to measure
+        # two NVIDIA cards: the drafter packed and measured as on one (the engine puts its layers and the head on one
+        # GPU); two AMD cards: not taken, nothing to measure
         c4, _, cmd = self.set_up(32, dfly=True, gpus=2)
+        self.assertEqual(cmd[cmd.index("--drafter") + 1], DFLY_FILE)
+        self.assertEqual(draft_flag(c4), "auto")
+        c5, _, cmd = self.set_up(32, dfly=True, gpus=2, backend="hip")
         self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
-        self.assertFalse(maya.needs_speed_calibration(c4))
+        self.assertFalse(maya.needs_speed_calibration(c5))
+        c6, _, cmd = self.set_up(32, dfly=True, gpus=3)   # (three NVIDIA cards: not measured, as AMD's)
+        self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
+        self.assertFalse(maya.needs_speed_calibration(c6))
 
     def test_by_name(self):
         # --drafting mtp / dfly2: that one alone, packed alone, nothing measured
@@ -1881,6 +1926,7 @@ class Drafts(unittest.TestCase):
                              "--mtp" in dfly["args"]))
                 return {"other": {"tok_s": o, "tokens": 512}, "dflash2": {"tok_s": d, "tokens": 512}}
             with patch.object(maya.CD, "run", run), patch.object(maya, "busy_skip", return_value=False), \
+                    patch.object(maya, "route_forget", lambda: None), patch.object(maya, "hot_forget", lambda cfg: None), \
                     patch.object(maya, "say", lambda *a: None), patch.object(maya, "ok", lambda *a: None):
                 self.assertTrue(maya.speed_calibration(p, "asked for"))
             out = json.loads(p.read_text())
@@ -1891,15 +1937,15 @@ class Drafts(unittest.TestCase):
             self.assertFalse(maya.needs_speed_calibration(out))
 
     def test_dfly2_not_where_it_cannot_run(self):
-        # no room for the drafter either, or two cards (the engine runs it with its layers on one GPU): not taken, said
+        # no room for the drafter either, or two AMD cards (the drafter's layers on one GPU: CUDA only): not taken, said
         c, text, cmd = self.set_up(12, published=True, dfly=True, dfly_gib=5.0)
         self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
         self.assertNotIn("--dfly2", c["args"])
         self.assertIn("; the DFly2 drafter needs about 5.0 GB", text)
-        c, text, cmd = self.set_up(12, published=True, dfly=True, gpus=2)
+        c, text, cmd = self.set_up(12, published=True, dfly=True, gpus=2, backend="hip")
         self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
         self.assertNotIn("--dfly2", c["args"])
-        self.assertIn("the DFly2 drafter runs on one GPU for now (this PC: 2)", text)
+        self.assertIn("the DFly2 drafter runs on one GPU or two NVIDIA GPUs for now (this PC: 2)", text)
 
     def test_dfly2_where_the_engine_loads_it(self):
         # the engine loads the drafter only where its room changes nothing but the experts' places: the setup counts
@@ -2024,6 +2070,18 @@ class FastDrafting(unittest.TestCase):
         f8 = maya.hy4_fit(q, card8, 8192, used={0: 400}, ram_gb=64, kv="q8")
         self.assertEqual((f8["kv"], f8["args"][-2:]), ("q8", ["--kv", "q8"]))
         self.assertAlmostEqual(f8["need"], maya.hy4_fit_need_gib(maya.hy4_layouts(q)["8gb"]["plan"], 8192, True))
+
+    def test_two_cards(self):
+        # two NVIDIA cards run the drafter too, but the 8-bit rows' room is worked out for one card only: said so, not
+        # "even with ... 8-bit rows ... no room", which nobody summed up there; two AMD cards: the drafter's own reason
+        kw = dict(block=False, dfly=True, dfly_gib=self.G, used=400, context=65536, gpus=2, revision=TABLE["revision"],
+                  fast_drafting="on")
+        for backend, why in (("cuda", "it is worked out for one GPU only (this PC: 2)"),
+                             ("hip", "the DFly2 drafter runs on one GPU or two NVIDIA GPUs for now (this PC: 2)")):
+            c, text, _ = Drafts.set_up(self, 6, backend=backend, **kw)
+            self.assertIn(f"faster drafting: not set up - {why}; the default start", text)
+            self.assertNotIn("even with the cache in 8-bit rows", text)
+            self.assertEqual(("--kv" in c["args"], "--dfly2" in c["args"]), (False, False))
 
     def test_the_default_says_it(self):
         # --yes (and no flag): the default start - F16 rows, no drafter - and the drafting line names the faster one
@@ -2582,13 +2640,15 @@ class Setup(unittest.TestCase):
                                  ({"temperature": 0.9, "top_p": 1.0}, "high", "hy4-flash", [0, 3]))
                 self.assertEqual((c["installer"]["family"], c["installer"]["drafting"]), ("hy4", "on"))
                 self.assertEqual(Q.family_of(c), "hy4")
-                c["args"] += ["--chunk", "2048", "--reserve-gb", "0.6"]   # (set by hand: kept)
+                c["args"] += ["--snap-every", "2048", "--chunk", "2048", "--reserve-gb", "0.6"]   # (set by hand: kept)
+                c["env"] = {"HY4_VISION_KEEP_MB": "1536"}
                 c["port"], c["host"] = 8080, "0.0.0.0"
                 p.write_text(json.dumps(c))
                 p = maya.write_config_hy4(a, {"gpus": [{"index": 0}]}, {}, pack, 65536, t, pack.parent, False)
             c = json.loads(p.read_text())
-            self.assertEqual(c["args"], ["--pack", str(pack), "--max-context", "65536", "--chunk", "2048",
-                                         "--reserve-gb", "0.6"])
+            self.assertEqual(c["args"], ["--pack", str(pack), "--max-context", "65536", "--snap-every", "2048",
+                                         "--chunk", "2048", "--reserve-gb", "0.6"])
+            self.assertEqual(c["env"], {"HY4_VISION_KEEP_MB": "1536"})
             self.assertEqual((c["host"], c["lib_dirs"], c["installer"]["drafting"]), ("0.0.0.0", ["/cuda"], "off"))
             # --no-vision with the tower in the pack: --vision off (the Models page's Images turns it on); a setup
             # again without it does not keep the off
@@ -2996,7 +3056,7 @@ class Q4xCheck(unittest.TestCase):
     def test_the_hot_experts_file_is_kept_until_a_calibration(self):
         """maya-hy4's HY4_HOT (on by default) places a start's experts in VRAM by scores the first start learns and
         the starts after only read: a file a model in the data folder (not in the model's download), named by the
-        model's folder; --speed-calibration drops this model's file alone, so its run learns it again."""
+        model's folder; --speed-calibration drops this model's file alone: the shipped scores again, else learned again."""
         import serve.server as SV
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
@@ -3018,8 +3078,9 @@ class Q4xCheck(unittest.TestCase):
             self.assertFalse(mine.exists())
             self.assertTrue(other.exists())
             self.assertEqual(len(said), 1)
+            self.assertIn("learned again", said[0])
             # the scores Maya ships (data/hy4-hot-seed, a file a size): HY4_HOT_SEED where there is one - a layout's
-            # folder takes its size's; --speed-calibration leaves an empty file (this PC's own: the seed is not read)
+            # folder takes its size's; --speed-calibration removes this PC's own file, learned or empty (the seed is read)
             seeds = root / "seeds"
             seeds.mkdir()
             (seeds / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin").write_bytes(b"HY4HOT1\0")
@@ -3029,9 +3090,24 @@ class Q4xCheck(unittest.TestCase):
                 self.assertEqual(SV.hy4_hot_seed(c8).name, "hy4-expert-hot-Hy4-Flash-Maya-XS.bin")
                 self.assertIsNone(SV.hy4_hot_seed(self.cfg(root, args=["--pack", str(root / "Hy4-Flash-Maya-S" / "maya-hy4")])))
                 self.assertNotIn("HY4_HOT_SEED", SV.child_env(self.cfg(root, args=["--pack", "/m/Other/maya-hy4"])))
-                with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append):
-                    maya.hot_forget(c)
-                self.assertEqual(mine.read_bytes(), b"")
+                # (a folder of another name: the size the setup wrote down, none of another family's)
+                own = self.cfg(root, args=["--pack", str(root / "Hy4-Flash-Maya" / "Maya-XS" / "maya-hy4")])
+                own["installer"] = {"family": "hy4", "quant": "Hy4-Flash-Maya-XS"}
+                self.assertEqual(SV.hy4_hot_seed(own).name, "hy4-expert-hot-Hy4-Flash-Maya-XS.bin")
+                own["installer"] = {"family": "hy4", "quant": "Hy4-Flash-Maya-S"}         # (no scores shipped for it)
+                self.assertIsNone(SV.hy4_hot_seed(own))
+                own["installer"] = {"family": "qwen", "quant": "Hy4-Flash-Maya-XS"}
+                self.assertIsNone(SV.hy4_hot_seed(own))
+                for own_file in (b"HY4HOT1\0", b""):
+                    mine.write_bytes(own_file)
+                    said.clear()
+                    with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append):
+                        maya.hot_forget(c)
+                        maya.hot_forget(c)                     # (none left: nothing said)
+                    self.assertFalse(mine.exists())
+                    self.assertEqual(len(said), 1)
+                    self.assertIn("ships for this model are used again", said[0])
+                self.assertTrue(other.exists())
 
     def test_nothing_to_decide_or_unfinished(self):
         with tempfile.TemporaryDirectory() as t:

@@ -1462,6 +1462,7 @@
     "flag:--draft-sure",
     "flag:--draft-streak",
     "flag:--draft-trial",
+    "flag:--free-want",
     "flag:--draft-cum",
     "key:spec_min_p",
     "setting:IK2_DRAFT_ADAPT",
@@ -1618,6 +1619,10 @@
    "feature": "Several conversations at once (--parallel N, READY multi=, GEN rid=); batched rows per part; the server's MAYA_PAR_MAX; maya.py's parallel checks; INFO / STAT active, parallel",
    "covers": [
     "flag:--parallel",
+    "flag:--chats",
+    "flag:--chat-ctx",
+    "flag:--chats-test",
+    "flag:--chats-fault",
     "key:active",
     "key:parallel",
     "gen:rid",
@@ -1625,6 +1630,7 @@
     "setting:MAYA_GLM_SEQS",
     "setting:MAYA_GLM_ROWS_*",
     "setting:MAYA_GLM_MULTI_ROOM",
+    "setting:MAYA_HY4_MULTI_ROOM",
     "setting:MAYA_GLM_SPLIT_ROWS",
     "setting:MAYA_GLM_PREFILL_INTERLEAVE",
     "setting:IK2_PAR_DECODE_PCT",
@@ -2403,6 +2409,7 @@
    "feature": "maya.py's helpers for one other family's setup (hy4, ik2, ling, Qwen3.8, MiniMax quants and places)",
    "covers": [
     "branch:maya.py:hy4_places",
+    "branch:maya.py:hy4_exl3_step",
     "branch:maya.py:ik2_*",
     "branch:maya.py:ling_choose_quant",
     "branch:maya.py:qwen_places",
@@ -2418,6 +2425,7 @@
    "feature": "serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files",
    "covers": [
     "branch:serve/server.py:hy4_hot_file",
+    "branch:serve/server.py:hy4_hot_seed",
     "branch:serve/server.py:*.__init__",
     "branch:serve/server.py:*.set_context",
     "branch:serve/server.py:Service._save_context",

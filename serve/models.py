@@ -96,7 +96,7 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
-HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
+HY4_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
@@ -107,9 +107,8 @@ HY4_KV_Q8_BYTES = 13 * (512 + 512 // 32 * 2 + 64 * 2 + 128 * 2 // 4)
 HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2)}
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
-HY4_OFF = {"parallel": 1, "kv_streaming": False}
-HY4_NOT_YET = {"parallel": "Answers at once: Hy4-Flash answers one request at a time for now",
-               "kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
+HY4_OFF = {"kv_streaming": False}
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
@@ -791,7 +790,7 @@ def settings_of(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (maya-hy4's own defaults where the config names none)
         tp = flag(args, "--tp", "auto")
         out.update(images=flag(args, "--vision") != "off" and hy4_has_vision(cfg),
-                   draft=hy4_draft_of(args),
+                   draft=hy4_draft_of(args), parallel=_int(flag(args, "--parallel"), 1),
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
@@ -1142,6 +1141,12 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = [x for x in drop_flag(args, "--drafting") if x not in ("--mtp", "--dfly2")] + \
             (["--drafting", "auto"] if s["draft"] == "auto" else ["--mtp"] if s["draft"] == "mtp" else
              ["--dfly2"] if s["draft"] == "dfly2" else [])
+        # (maya-hy4 --parallel N: several conversations at once on one GPU or over a layer split of two, DFly2 drafting for all.
+        #  Where a start holds fewer, or cannot run it - tensor parallel - the engine says so in a NOTE)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        if par > 1 and (len(set(gpus)) not in (1, 2) or s["draft"] not in ("auto", "dfly2") or cfg.get("backend") in ("hip", "intel")):
+            raise ValueError("Answers at once: more than 1 needs one or two NVIDIA GPUs and the DFly2 drafter (Drafting: DFly2 or auto)")
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         # (auto, the engine's default: tensor parallel over the largest group of equal GPUs; 0 splits the layers)
         tp = s.get("tp")
         if tp in (None, "", "auto"):
@@ -1419,6 +1424,11 @@ def folder_size(pack: Path | None, cfg: dict | None = None) -> int | None:
     NemoChonk (whose shards live in Maya-L/ and vision/ subfolders), sums its GGUF shards and vision projector."""
     if pack is None and cfg is None:
         return None
+    try:                                               # (Hy4-Flash with EXL3 experts: its files lie in two other folders)
+        if pack is not None and json.loads((pack / "sources.json").read_text(encoding="utf-8")).get("exl3"):
+            return sum(p.stat().st_size for p in pack_reads(pack)) or None
+    except (OSError, ValueError, AttributeError):
+        pass
     total = 0
     seen: set = set()
     if pack is not None:
@@ -1765,16 +1775,20 @@ def hy4_room(cfg: dict) -> dict | None:
         #  holds, the DFly2 drafter on one GPU or with --dfly2; both: the larger once)
         mtp = hy4_has_mtp(cfg)
         dfly2 = hy4_has_dfly2(cfg) and (len(set(gpus)) == 1 or "--dfly2" in [str(x) for x in args])
+        # (two NVIDIA cards run it too: in "need" where it fits - the engine leaves it out elsewhere and starts all the
+        #  same, so the contexts offered do not count it there)
+        split = hy4_has_dfly2(cfg) and not dfly2 and \
+            maya.hy4_dfly2_gpus({"gpus": set(gpus), "backend": cfg.get("backend")})
 
-        def one(ctx: int, q8: bool):
+        def one(ctx: int, q8: bool, dfly2: bool = dfly2):
             return maya.hy4_config_need_gib(inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx,
                                             chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
                                             reserve_gb=_float(flag(args, "--reserve-gb")), q8=q8, mtp=mtp, dfly2=dfly2)
 
-        def need_vram(ctx: int):
+        def need_vram(ctx: int, dfly2: bool = dfly2):
             if kv in ("f16", "q8") or one(ctx, False) is None:
-                return one(ctx, kv == "q8")
-            return min(one(ctx, False), one(ctx, True))
+                return one(ctx, kv == "q8", dfly2)
+            return min(one(ctx, False, dfly2), one(ctx, True, dfly2))
         if need_vram(HY4_CONTEXTS[0]) is None:
             return None
         usable = maya.hy4_usable_gib([cards[i] for i in gpus], hy4_used(gpus))
@@ -1796,6 +1810,8 @@ def hy4_room(cfg: dict) -> dict | None:
         def need(ctx: int):
             n = need_vram(ctx)
             st = stream(ctx) if n is not None and n > usable else None
+            if split and n is not None and not st and need_vram(ctx, True) <= usable:
+                return need_vram(ctx, True)
             return st[2] if st else n
         for c in HY4_CONTEXTS:
             if not rows[c]:
@@ -2247,7 +2263,7 @@ def pack_reads(pack: Path) -> list:
     try:
         with open(pack / "tensors.txt", encoding="utf-8", errors="replace") as f:
             for ln in f:
-                w = ln.split()
+                w = ln.rstrip("\r\n").split(None, 2)   # (a path may have spaces)
                 if len(w) < 3 or w[0] != "file":
                     break
                 out.append(base / w[2])

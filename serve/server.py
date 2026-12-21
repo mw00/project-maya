@@ -92,12 +92,16 @@ HY4_HOT_SEEDS = ROOT / "data" / "hy4-hot-seed"            # (the scores Maya shi
 
 def hy4_hot_seed(cfg: dict) -> Path | None:
     """The HY4_HOT scores Maya ships for this config's model - data/hy4-hot-seed/hy4-expert-hot-<folder>.bin, the
-    folder's name as hy4_hot_file has it (a layout's folder, Hy4-Flash-Maya-XS-8GB, takes its size's) - for a PC that
-    has no file of its own yet: its first start then places the experts as every start after it.  None: no such set."""
+    folder's name as hy4_hot_file has it (a layout's folder, Hy4-Flash-Maya-XS-8GB, takes its size's; a folder of another
+    name, Hy4-Flash-Maya/Maya-S, the size the setup wrote down) - for a PC that has no file of its own yet: its first
+    start then places the experts as every start after it.  None: no such set."""
     name = hy4_hot_file(cfg).name
     stem = name[len("hy4-expert-hot-"):-len(".bin")]
     size = re.match(r"(Hy4-Flash-Maya-[A-Za-z0-9]+)-", stem)
-    for s in dict.fromkeys([stem] + ([size.group(1)] if size else [])):
+    inst = cfg.get("installer") or {}
+    quant = str(inst.get("quant") or "") if inst.get("family") == "hy4" else ""
+    known = [quant] if re.fullmatch(r"Hy4-Flash-Maya-[A-Za-z0-9]+", quant) else []
+    for s in dict.fromkeys([stem] + ([size.group(1)] if size else []) + known):
         p = HY4_HOT_SEEDS / f"hy4-expert-hot-{s}.bin"
         if p.is_file():
             return p
@@ -164,8 +168,8 @@ from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, THINK_AGAIN, ChatT
                             deepseek_effort_kwargs,
                             deepseek_images,
                             effort_kwargs,
-                            effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
+                            effort_level, effort_name, hy4_own_ids, literal_tags, mark_literals, media_of,
+                            openai_to_messages, plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -1137,7 +1141,8 @@ def _drain_seconds() -> float:
 
 
 DRAIN_S = _drain_seconds()
-CANCEL_POLL_S = 0.2         # --parallel: how often a request waiting for its engine's next line looks at its cancel
+CANCEL_POLL_S = 0.2         # how often a request waiting for its engine's next line looks at its cancel
+QUIET_S = 10.0              # one conversation: the engine's silence before a heartbeat and a look by the stall watchdog
 STALL_CPU_SHARE = 0.02      # the engine may use 2% of one core over the window and still count as stuck: its idle
                             # threads' polls (the GLM service threads sleep 2 ms at a time when quiet); work is cores
 STALL_IO_EPS_B = 1 << 20    # bytes it may read or write in that window
@@ -1354,6 +1359,13 @@ def gpu_oom_line(tail: str) -> str:
         if _GPU_OOM_TEXT.search(ln) and _GPU_OOM_CTX.search(ln):
             return ln
     return ""
+def asked_parallel(args) -> int:
+    """--parallel in an engine's arguments (the last one counts, as for the engine); 1 without it."""
+    n = 1
+    for a, v in zip(args, args[1:]):
+        if a == "--parallel" and str(v).isdigit():
+            n = max(1, int(v))
+    return n
 
 
 class StrataEngine:
@@ -1367,6 +1379,8 @@ class StrataEngine:
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
+    parallel = 1      # --parallel as asked for, and the engine's words about it (parallel_notes), likewise
+    parallel_notes: list = []
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
@@ -1389,6 +1403,8 @@ class StrataEngine:
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
         self.multi = 0                   # READY ... multi=<n>: n conversations at once (requests tagged rid=<id>)
+        self.parallel = asked_parallel(args)   # --parallel as this start asks for it (the engine may hold fewer)
+        self.parallel_notes = []         # the engine's NOTE lines about it before READY: why fewer, what each may hold
         self._routes: dict[int, queue.Queue] = {}       # rid -> its lines (multi)
         self._routes_lock = threading.Lock()
         self._rids = itertools.count(1)
@@ -1407,6 +1423,8 @@ class StrataEngine:
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
                 print("[maya] " + line[5:].strip(), flush=True)
+                if "--parallel" in line:
+                    self.parallel_notes.append(line[5:].strip())
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
                     k, eq, v = kv.partition("=")
@@ -2024,11 +2042,18 @@ class StrataEngine:
         # logprobs: a token is held until its LP line, which the engine writes right after its T line (an engine that
         # writes none for it: the token goes on at the next other line, without them)
         want_lp, lp_wait = logprobs_asked(sampling) is not None, None
+        # (the wait goes in short steps, as _generate_multi's (#1057): an engine writes no line while it encodes pictures
+        #  or reads a long chunk, and a client gone away (cancel) then got its STOP only at the end of the 10 s.  The
+        #  heartbeat and the stall watchdog's look keep their 10 s of silence)
+        step, waited_from = min(QUIET_S, CANCEL_POLL_S), time.monotonic()
         try:
             while True:
                 try:
-                    line = self.lines.get(timeout=10)
+                    line = self.lines.get(timeout=step)
                 except queue.Empty:
+                    if time.monotonic() - waited_from < QUIET_S and not cancel.is_set():
+                        continue
+                    waited_from = time.monotonic()
                     if lp_wait is not None:
                         t, lp_wait = lp_wait, None
                         yield t
@@ -2045,7 +2070,7 @@ class StrataEngine:
                 if line is None:
                     done = True
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-                heard = time.monotonic()
+                heard = waited_from = time.monotonic()
                 stall.clear()
                 if lp_wait is not None and not line.startswith("LP "):
                     t, lp_wait = lp_wait, None
@@ -3179,8 +3204,9 @@ def turn_print(n=None) -> None:
         TURN.clear()
 
 
-def common_prefix(a: str, b: str, block: int = 1 << 16) -> int:
-    """The length of a's and b's common start: equal blocks by memcmp, the first unequal block in halves."""
+def common_prefix(a, b, block: int = 1 << 16) -> int:
+    """The length of the common start of a and b, two texts or two lists of ids: equal blocks by memcmp, the
+    first unequal block in halves."""
     n = min(len(a), len(b))
     i = 0
     while i < n and a[i:i + block] == b[i:i + block]:
@@ -4219,6 +4245,7 @@ class Service:
                    deleted=getattr(self, "deleted", None),          # (the model running before, deleted at this start)
                    loaded=not hasattr(self.engine, "alive") or bool(self.engine.alive()),
                    can_unload=all(hasattr(self.engine, x) for x in ("close", "restart", "alive")),
+                   at_once=self.concurrency(),                      # (the running model's: fewer than its --parallel?)
                    pull=self.pull_slot().snapshot(),                # (the download running now, or the last one)
                    leftovers=models.leftovers(self.models_root()))
         return out
@@ -4801,7 +4828,6 @@ class Service:
             active = self.active
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
         hw, static = tel.get("now") or {}, tel.get("static") or {}
-        places = max(1, int(getattr(self.engine, "multi", 0) or 0))   # requests the engine answers at once
 
         def scaled(v, unit, digits=0):
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
@@ -4814,7 +4840,7 @@ class Service:
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},
-            "concurrency": {"serving": places, "requested": places},   # more than that wait their turn
+            "concurrency": self.concurrency(),   # more than `serving` wait their turn
             "dialects": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
             "responses": {"cache": self.responses.stats(), "jobs": self.response_jobs.stats(),
                           "structured_outputs": {"mode": "validate-before-publish", "schema_draft": "2020-12",
@@ -4842,6 +4868,14 @@ class Service:
                         "temp_c": hw.get("gpu_temp"), "power_w": hw.get("gpu_power")} if static.get("gpu_name") else None,
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
+
+    def concurrency(self) -> dict:
+        """How many requests the engine answers at once (`serving`), how many its --parallel asked for (`requested`)
+        and, where it holds fewer, its own words on why (`notes`; else empty)."""
+        places = max(1, int(getattr(self.engine, "multi", 0) or 0))
+        asked = max(places, int(getattr(self.engine, "parallel", 1) or 1))
+        return {"serving": places, "requested": asked,
+                "notes": list(getattr(self.engine, "parallel_notes", None) or []) if asked > places else []}
 
     def _call_openings(self, tools) -> list[list[int]] | None:
         """Inkling 2, a call to any tool: each tool's name and the call's segment as the model writes them after
@@ -5411,11 +5445,16 @@ class Service:
             sp = self._special_id_set = {i for i, t in enumerate(types) if t in (3, 4)}
         return sp
 
+    _written_lock = threading.Lock()          # (--parallel: two answers can end at once, _note_written)
+
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x always, Hy4 with MAYA_HY4_REPLY_REUSE=1, GLM with MAYA_GLM_REPLY_REUSE=1,
-        IK2 with MAYA_IK2_REPLY_REUSE=1, Ling with MAYA_LING_REPLY_REUSE=1, DS4 with MAYA_DS4_REPLY_REUSE=1,
-        MiniMax with MAYA_MM3_REPLY_REUSE=1, text prompts, answers ended at a stop token.  The last 4 kept."""
+        for _as_written: Qwen3.x always, Hy4 unless MAYA_HY4_OWN_IDS=0 (then with MAYA_HY4_REPLY_REUSE=1),
+        GLM with MAYA_GLM_REPLY_REUSE=1, IK2 with MAYA_IK2_REPLY_REUSE=1, Ling with MAYA_LING_REPLY_REUSE=1, DS4 with MAYA_DS4_REPLY_REUSE=1,
+        MiniMax with MAYA_MM3_REPLY_REUSE=1, text prompts, answers ended at a stop token.  The last 4 kept, and with Hy4 the
+        newest one of up to 24 other conversations, 1M tokens in all: the answers of one chat, or many short questions,
+        must not cost another chat its own ids (its next prompt would part from a conversation the engine keeps,
+        MAYA_HY4_SLOT_KEEP, inside an old answer).  Under 1,024 tokens the engine keeps none: no place for those."""
         hy4 = getattr(self.template, "hy4", False)
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
         ik2 = getattr(self.template, "inkling", False)
@@ -5423,7 +5462,7 @@ class Service:
         ds4 = getattr(self.template, "deepseek", False)
         mm3 = getattr(self.template, "minimax", False)
         written = getattr(self.template, "qwen", False) or \
-                  (hy4 and os.environ.get("MAYA_HY4_REPLY_REUSE", "0") == "1") or \
+                  (hy4 and (hy4_own_ids() or os.environ.get("MAYA_HY4_REPLY_REUSE", "0") == "1")) or \
                   (glm and os.environ.get("MAYA_GLM_REPLY_REUSE", "0") == "1") or \
                   (ik2 and os.environ.get("MAYA_IK2_REPLY_REUSE", "0") == "1") or \
                   (ling and os.environ.get("MAYA_LING_REPLY_REUSE", "0") == "1") or \
@@ -5433,8 +5472,18 @@ class Service:
                 not hasattr(self.tok, "token_bytes"):
             return
         seq = list(ids) + list(produced)
-        kept = [w for w in (getattr(self, "_written", None) or []) if w[1] != seq]
-        self._written = [(len(ids), seq)] + kept[:3]
+        with self._written_lock:
+            kept = [w for w in (getattr(self, "_written", None) or []) if w[1] != seq]
+            out = [(len(ids), seq)] + kept[:3]
+            n = 0
+            for w in kept[3:] if hy4 else []:     # (newest first; those from before were held against the others already)
+                if len(w[1]) < 1024 or any(common_prefix(w[1], o[1], 256) >= w[0] for o in out[:4]):
+                    continue                      # (its whole prompt in a newer one: the same chat, further on)
+                n += len(w[1])
+                if len(out) == 28 or n > 1_000_000:
+                    break
+                out.append(w)
+            self._written = out
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its
@@ -5442,7 +5491,8 @@ class Service:
         left the session at the first such spot and the engine read the rest of the answer again (an ISO-8601 parser's
         thinking: 2,055 of 2,134 tokens).  Where the new prompt holds a remembered answer's text byte for byte (and
         the same special tokens), the engine's ids go in its place - the text the model reads is unchanged.  Qwen3.x
-        templates for Qwen3.x / Hy4 / GLM / IK2 / Ling / DS4 (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
+        templates, Hy4's, and with their switches GLM / IK2 / Ling / DS4 / MiniMax (_note_written).  Anything unexpected:
+        the prompt as rendered (never a failed request)."""
         try:
             return self._as_written_ids(new)
         except Exception as e:  # noqa: BLE001
@@ -5458,7 +5508,11 @@ class Service:
         mm3 = getattr(self.template, "minimax", False)
         family = "hy4" if hy4 else "glm" if glm else "ik2" if ik2 else "ling" if ling else "ds4" if ds4 else "mm3" if mm3 else ""
         debug = os.environ.get("MAYA_REPLY_REUSE_DEBUG") == "1"
-        for plen, seq in getattr(self, "_written", None) or []:
+        if hy4 and hy4_own_ids():
+            new = self._own_ids(new)
+            if os.environ.get("MAYA_HY4_REPLY_REUSE", "0") != "1":
+                return new                    # (with it: an answer whose white space came back changed is looked for too)
+        for at, (plen, seq) in enumerate(getattr(self, "_written", None) or []):
             m = min(len(new), len(seq))
             k = 0
             while k < m and new[k] == seq[k]:
@@ -5478,6 +5532,8 @@ class Service:
                 # other ids before this turn's answer. The text splice below covers that case too.
                 if not family:
                     continue                  # no answer to compare for this template
+                if at >= 4:                   # (one kept for another chat: its user's white space is not this one's)
+                    continue
             sp = self._special_ids()
             if family:
                 # a client may trim the reasoning's whitespace: compare the answer's text without it
@@ -5514,6 +5570,49 @@ class Service:
                 continue
             return seq + new[j:]
         return new
+
+    def _own_ids(self, new: list[int]) -> list[int]:
+        """`new` with the remembered answers it holds byte for byte in the ids the engine wrote, however many turns."""
+        end, best = 0, None                   # (of the answers that fit, the one that reaches furthest into `new`)
+        for _, seq in getattr(self, "_written", None) or []:
+            if best is not None and best[:len(seq)] == seq:
+                continue                      # (an earlier turn of the one that fits: it reaches less far)
+            k = common_prefix(new, seq, 256)
+            # (compared from there on, whatever the place: an answer before the last one is in the model's own tokens in
+            #  `seq` and in the tokenizer's in `new`, so from the third question on they part inside it)
+            j = k if k == len(seq) else self._same_text(seq, new, k)   # (all of it in the same ids already: new stays)
+            if j is not None and j > end:     # (the newest can be a short chat that only begins like this one)
+                end, best = j, seq
+        return new if best is None else best + new[end:]
+
+    def _same_text(self, seq: list[int], new: list[int], k: int) -> int | None:
+        """Where `new` has the whole of `seq` behind it - the same bytes from token k on, and every special token of one
+        the same token at the same byte of the other (a tag that a message only spells out is text in both) - else
+        None, at the first piece that differs."""
+        sp, tb, i, j, x, y = self._special_ids(), self.tok.token_bytes, k, k, b"", b""
+        while True:
+            if not x and not y:                # (both at a token's start)
+                if i == len(seq):
+                    return j
+                if j == len(new):
+                    return None
+                if seq[i] == new[j]:
+                    i, j = i + 1, j + 1
+                    while i + 32 <= len(seq) and seq[i:i + 32] == new[j:j + 32]:   # (the same ids: the same text)
+                        i, j = i + 32, j + 32
+                    continue
+            if not x:
+                if i == len(seq) or seq[i] in sp:
+                    return None
+                x, i = tb(seq[i]), i + 1
+            if not y:
+                if j == len(new) or new[j] in sp:
+                    return None
+                y, j = tb(new[j]), j + 1
+            n = min(len(x), len(y))
+            if x[:n] != y[:n]:
+                return None
+            x, y = x[n:], y[n:]
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -8754,7 +8853,8 @@ class Server(ThreadingHTTPServer):
 
 
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
-              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
+              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING", "MAYA_HY4_KEEP_THINKING",
+              "MAYA_HY4_OWN_IDS",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_ROLE_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
               "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE",
               "MAYA_REUSE_CHECK") + RESPONSE_ENV_KEYS + \
@@ -9486,6 +9586,10 @@ def main() -> int:
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
         svc.fifo.set_capacity(engine.multi)
         print(f"[maya] {engine.multi} conversations at once (--parallel)", flush=True)
+    at_once = svc.concurrency()
+    if at_once["notes"]:                                # fewer than asked for: the engine's NOTE above says why
+        print(f"[maya] --parallel {at_once['requested']}: {at_once['serving']} at once on this PC, for the reason above "
+              "(also in /v1/status)", flush=True)
     if cfg.get("reasoning_effort") or (svc.template.deepseek and cfg.get("reasoning_effort") is not None):
         svc.default_effort = cfg["reasoning_effort"]    # (checked before the load: checked_config_effort)
         # (#363: DeepSeek's 1..100 budget is a level of its own - it was shown as "none")

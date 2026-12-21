@@ -49,9 +49,20 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
 ///   pre:  mixes = fn [2 hc][hc E] . rmsnorm(x flat) (no weight, eps);  pre = sigmoid(mix[0:hc] scale[0] + base[0:hc]) +
 ///         hc_eps;  post = sigmoid(mix[hc:] scale[1] + base[hc:]) mag + hc_eps;  cur[t] = sum_s pre[s] x[t][s]
 ///   head: the same with fn [hc][hc E], scale[0], base[hc] and no post
-bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
+/// before: the layer half before's hc_post_norm (y, w, eps; its post is `post`, read before it is written) not launched yet
+/// - done here first, in one launch with the mixes' sums where hc_fuses().  fuse: the rest in one launch too (HY4_HC_FUSE,
+/// up to 6 rows; not a tensor-parallel member's: not measured there)
+struct HcPost {
+    const float *y = nullptr, *w = nullptr;
+    float eps = 0.0f;
+};
+bool hc_fuses(int T, int hc, int E, bool fn_by_element);
+/// (tests) HY4_HC_FUSE (the same bits): 1 / 0 on / off whatever the environment, -1 back to it
+void set_hc_fuse(int on);
+bool hc_pre(float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
             float hc_eps, float mag, float* cur, float* post, cudaStream_t s, const float* norm_w = nullptr,
-            float norm_eps = 0.0f, bool fn_by_element = false, Q8Out q8 = {});
+            float norm_eps = 0.0f, bool fn_by_element = false, Q8Out q8 = {}, const HcPost* before = nullptr,
+            bool fuse = false);
 /// (fn_by_element, both: fn laid out by element - [hc E][its rows], the rows a multiple of 4 - not by row: an element's
 ///  weights side by side, read in 16-byte loads; the same sums)
 void hc_head(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
@@ -68,13 +79,15 @@ void hc_post_norm(float* x, int T, int hc, int E, const float* y, const float* p
 /// (hc_pre with norm_w: cur is the RMS norm of the mix with that weight - the layer's attn_norm / ffn_norm folded in)
 
 /// RoPE (ggml's NORM: consecutive pairs) in place over dims [off, off + n_rot) of every head: x[t][h][ld], h < nh,
-/// theta = pos[t] base^(-i / n_rot)
-void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s);
+/// theta = pos[t] base^(-i / n_rot).  mr (here and in the calls below that rotate): a context with pictures' table of
+/// positions, [index][3] (hy4_mrope.hpp) - pair i turns by mr[pos[t]][its axis]; nullptr: by pos[t]
+void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s,
+          const int* mr = nullptr);
 /// A window's queries q [T][H][k] (k = nope + n_rot = 256) in one launch: rope over the last n_rot of each head, those
 /// rotated values into qcat [T H][ldq] at column kl (copy_cols), and the first nope values' int8 rows for k_b
 /// (q8_heads' layout).  false: not these shapes - nothing done (rope, q8_heads and copy_cols instead)
 bool rope_q8_copy(float* q, int T, int H, int k, int nope, int n_rot, const int* pos, float base, float* qcat, size_t ldq,
-                  int kl, Q8Out q8, cudaStream_t s);
+                  int kl, Q8Out q8, cudaStream_t s, const int* mr = nullptr);
 
 /// The latent cache rows of a window: kv [T][kv_lora + rope] (the kv_a output) -> cache row slot(pos) as F16: the first
 /// kv_lora normed (w, eps), the rest rotated at pos (base); slot = pos % ring (ring 0: pos).  q8: the row in 8 bits
@@ -107,7 +120,8 @@ void kv_need(const int* keys, int ldk, const int* nk, int T, const int* list, in
 /// drop[2i + 1] (the slots given back); set and drop in host memory (mapped)
 void kv_hidx(const int* set, int n_set, const int* drop, int n_drop, int* hidx, cudaStream_t s);
 void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, float eps, const int* pos, float base,
-              uint16_t* cache, int ring, cudaStream_t s, bool q8 = false, const KvHost& hs = KvHost{});
+              uint16_t* cache, int ring, cudaStream_t s, bool q8 = false, const KvHost& hs = KvHost{},
+              const int* mr = nullptr);
 /// The picked rows of a sub-batch side by side: dst[t * ldk + j] = the cache row (row_bytes bytes, F16 or 8-bit: as
 /// stored) of position keys[t * ldk + j], j < nk[t] - the attention then reads dst as a cache of consecutive rows
 /// (lo[t] = t * ldk), each row fetched once whichever heads read it.
@@ -126,14 +140,18 @@ void kv_pick_union(const uint16_t* cache, int ring, size_t row_bytes, const int*
 /// [lo[t], lo[t] + nk[t]); cache row of position p: p % ring (ring 0: p).  out [T][H][kv_lora] = softmax(scale q.k,
 /// with the head's sink) . v (v the row's first kv_lora values).  ws: the partial results' scratch (attn_ws_floats).
 size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys);
+/// (tests) HY4_ATTN_K4 (the same bits): 1 / 0 on / off whatever the environment, -1 back to it
+void set_attn_k4(int on);
 /// (q8: the cache's rows are kv_store's Q8_0 rows, dequantized as they are read)
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
                float* out, cudaStream_t s, bool q8 = false, Q8Out q8o = {});
+/// Whether the current GPU takes attn_flash for these shapes (HY4_ATTN_FLASH; unset: by_default and compute capability 8.6)
+bool attn_flash_on(int H, int kv_lora, int n_rot, bool by_default = true);
 /// A prompt's attention in one pass on NVIDIA's tensor cores (attn_flash_kernel): out[t][h] (512 values) for T tokens
 /// at positions pos[t], each over its window (keys null: the `window` positions up to its own; window 0: every one
 /// from 0) or its list keys[t][0 .. nk[t]) (positions); the cache's rows `ring` (0: a row a position), Q8 or F16; the
-/// heads' sinks.  false: not taken here (AMD, HY4_ATTN_FLASH=0, a shape it does not take) - the caller's path instead
+/// heads' sinks.  false: not taken here (attn_flash_on says no) - the caller's path instead
 bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                 int ldk, const int* nk, const int* pos, int window, float scale, const float* sinks, float* out,
                 cudaStream_t s, bool q8);
@@ -230,7 +248,7 @@ void engram_mix(float* x, const float* kv, const float* kv_b, int T, int hc, int
 /// [g0, g0 + n) -> pooled[g] = rope(rmsnorm(sum_k softmax_k(gate_k + ape[k]) value_k) w) at position kpool g
 /// (f16: pooled and the ivg ring hold F16 values - --kv q8's -, their rows half as many floats apart)
 void ix_pool(const float* ivg, int ring, int g0, int n, int kpool, int dim, const float* ape, const float* w, float eps,
-             int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false);
+             int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false, const int* mr = nullptr);
 /// Each token's scores over the pools it sees (g < nv[t] = pos[t] / kpool): score[t][g] = sum_h relu(q[t][h] . pk[g])
 /// wt[t][h]; -inf beyond.  q [T][heads][dim], wt [T][heads]; score rows ld apart, n_pool columns
 void ix_score(const float* q, const float* wt, int T, int heads, int dim, const float* pooled, const int* pos, int kpool,
@@ -313,6 +331,10 @@ void moe_combine(const float* y, const int* row_of, const float* w, int T, int n
 /// (an error: errors() counts it), so no device spins for good.
 void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v, cudaStream_t s,
              const float* plus = nullptr);
+/// Three device arrays (na / nb / nc 4-byte words, multiples of 4) written to three mapped host buffers by one kernel,
+/// then *flag = v
+void publish3(const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* da, void* db, void* dc,
+              unsigned* flag, unsigned v, cudaStream_t s);
 /// AMD under Windows (HIP): the runtime holds queued launches and copies back until the host waits on the GPU - the
 /// work queued on `s` submitted now (cudaStreamQuery, which does not wait), as maya-ds4's and maya-mm3's own.  Where
 /// the host or another GPU waits for a flag this stream sets, or the host works beside the GPU, the work must not sit

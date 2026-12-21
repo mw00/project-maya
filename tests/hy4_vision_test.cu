@@ -2,6 +2,11 @@
 // 1. IEEE-754 FP16 host conversion & NaN-preserving +/-65504 clamp (+/-Inf -> +/-65504, NaN stays NaN).
 // 2. GPU bf16_to_f16_inplace + cublasGemmEx(CUDA_R_16F, CUBLAS_COMPUTE_32F) matrix calculation against a double host ref.
 // 3. Odd non-power-of-2 row count (M=49, K=1152, N=3456) matching 224x224 SigLIP patch projections.
+// 4. The attention's softmax (src/hy4/hy4_softmax.cuh) against the plain one that reads and writes each row in the card's
+//    memory: the same bits for any part of the row held in shared memory, infinities, NaN and large spreads included.
+// 5. A Q8_0 or F16 matrix made BF16 on the GPU (src/hy4/hy4_to16.cuh) against the host's: the same bits, for every F16
+//    value and for every scale with every int8.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +18,9 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#include "../src/hy4/hy4_softmax.cuh"
+#include "../src/hy4/hy4_to16.cuh"
 
 namespace {
 
@@ -185,7 +193,87 @@ void test_fp16_gemm_parity() {
     cudaFree(d_c);
 }
 
+void test_softmax_bits() {
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr int kKinds = 11;
+    for (int n : {1, 31, 255, 256, 257, 3072, 8160, 8191, 8192, 8193, 14400, 16384}) {
+        std::vector<float> in((size_t) n * kKinds);
+        for (int k = 0; k < kKinds; ++k) {
+            float* r = in.data() + (size_t) k * n;
+            const float sd = k == 1 ? 1e3f : k == 2 ? 1e37f : k == 3 ? 1e-40f : k == 4 ? 30.0f : 1.0f;
+            for (int i = 0; i < n; ++i) r[i] = k == 5 ? 2.5f : k == 6 ? -inf : nd(rng) * sd;
+            if (k == 7) for (int i = 0; i < n; i += 3) r[i] = -inf;
+            if (k == 8) r[n / 2] = inf;
+            if (k == 9) r[n - 1] = nan;
+            if (k == 10) r[n - 1] = 90.0f;   // (the largest value past what is held)
+        }
+        const size_t b = in.size() * 4;
+        float* d = nullptr;
+        CHECK(cudaMalloc(&d, b) == cudaSuccess);
+        auto out = [&](int held) {
+            std::vector<float> o(in.size(), -1.0f);
+            CHECK(cudaMemcpy(d, in.data(), b, cudaMemcpyHostToDevice) == cudaSuccess);
+            if (held < 0) hy4::softmax_plain_kernel<<<kKinds, 256>>>(d, n);
+            else hy4::softmax_kernel<<<kKinds, 256, (size_t) held * 4>>>(d, n, held);
+            CHECK(cudaGetLastError() == cudaSuccess);
+            CHECK(cudaMemcpy(o.data(), d, b, cudaMemcpyDeviceToHost) == cudaSuccess);
+            return o;
+        };
+        CHECK(cudaFuncSetAttribute(hy4::softmax_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   hy4::kSoftmaxHeld * 4) == cudaSuccess);
+        const std::vector<float> ref = out(-1);
+        for (int k : {0, 1, 2, 3, 4, 5, 7, 10}) {   // (the reference itself: each of these rows sums to 1)
+            if (k == 7 && n == 1) continue;         // (its only value is -inf)
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i) sum += ref[(size_t) k * n + i];
+            CHECK(std::fabs(sum - 1.0) < 1e-3);
+        }
+        for (int held : {std::min(n, hy4::kSoftmaxHeld), std::min(n, 100), 0}) {
+            const std::vector<float> o = out(held);
+            size_t other = 0;
+            for (size_t i = 0; i < o.size(); ++i)
+                other += std::memcmp(&o[i], &ref[i], 4) != 0 && !(std::isnan(o[i]) && std::isnan(ref[i]));
+            if (other) std::fprintf(stderr, "softmax: n %d, held %d: %zu values differ\n", n, held, other);
+            CHECK(other == 0);
+        }
+        cudaFree(d);
+    }
+}
+
 }  // namespace
+
+void test_to_bf16_file() {
+    auto same = [](int kind, const std::vector<uint8_t>& in, size_t n) {
+        std::vector<uint16_t> ref(n), o(n);
+        hy4::to_16_host(in.data(), kind, n, (uint8_t*) ref.data(), false);
+        uint8_t* d = nullptr;
+        uint16_t* q = nullptr;
+        CHECK(cudaMalloc(&d, in.size()) == cudaSuccess && cudaMalloc(&q, n * 2) == cudaSuccess);
+        CHECK(cudaMemcpy(d, in.data(), in.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+        hy4::to_bf16_file_kernel<<<(int) std::min<size_t>((n + 255) / 256, 65535), 256>>>(d, kind, n, q);
+        CHECK(cudaGetLastError() == cudaSuccess);
+        CHECK(cudaMemcpy(o.data(), q, n * 2, cudaMemcpyDeviceToHost) == cudaSuccess);
+        size_t other = 0;
+        for (size_t i = 0; i < n; ++i) other += o[i] != ref[i];
+        if (other) std::fprintf(stderr, "to_bf16: kind %d: %zu of %zu values differ\n", kind, other, n);
+        CHECK(other == 0);
+        cudaFree(d);
+        cudaFree(q);
+    };
+    std::vector<uint8_t> f16(65536 * 2), q8;
+    for (int i = 0; i < 65536; ++i) ((uint16_t*) f16.data())[i] = (uint16_t) i;
+    same(hy4::kF16, f16, 65536);
+    for (int h = 0; h < 65536; ++h) {
+        for (int b = 0; b < 8; ++b) {           // (8 blocks of 32: all 256 int8)
+            q8.push_back((uint8_t) h);
+            q8.push_back((uint8_t) (h >> 8));
+            for (int j = 0; j < 32; ++j) q8.push_back((uint8_t) (b * 32 + j));
+        }
+    }
+    same(hy4::kQ8, q8, q8.size() / 34 * 32);
+}
 
 int main() {
     int n = 0;
@@ -195,6 +283,8 @@ int main() {
     }
     test_clamp_and_nan_preservation();
     test_fp16_gemm_parity();
+    test_softmax_bits();
+    test_to_bf16_file();
     std::printf("hy4_vision_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }

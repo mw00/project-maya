@@ -13,6 +13,8 @@ instead of sizing it in sleeps.
 FAKE_MULTI_KEYS=<file>: every GEN's keys (the words between the max_new and the ids) are appended to the file, one line
 a request: a test reads what the server sent (slot=<n>, rid=<id>, ...).
 
+FAKE_MULTI_NOTES=<text>: printed before READY, as an engine's NOTE lines are.
+
     serve/fake_multi_engine.py --serve <n>        (StrataEngine starts it as it starts `strata`)
 """
 from __future__ import annotations
@@ -100,6 +102,8 @@ threading.Thread(target=reader, daemon=True).start()
 out("INFO engine=fake-multi")
 out("INFO logprobs=20")
 time.sleep(float(os.environ.get("FAKE_ENGINE_LOAD_S", "0") or 0))   # (a slow load: a stop signal arrives in it)
+if os.environ.get("FAKE_MULTI_NOTES"):
+    out(os.environ["FAKE_MULTI_NOTES"])
 out(f"READY 4096 stop pause multi={n}")
 while not quit_.is_set():
     read_piece()

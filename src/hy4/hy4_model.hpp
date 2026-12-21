@@ -11,14 +11,22 @@
 // over F16 weight bands, ds4_iq's expert sets); each token sees what the GGUF's reference graph (hy_v4_flash) gives it.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "hy4_mrope.hpp"
+#include "hy4_snap.hpp"
 #include "hy4_vision.hpp"
 
 namespace hy4 {
+
+struct ChatJob;
+struct ChatJoin;
+enum class ChatRun;
 
 struct Options {
     std::string pack;
@@ -48,6 +56,10 @@ struct Options {
                                   // indexer's pool, at least the window) the sliding-window rings' rows before it kept
                                   // in pinned host memory, so a prompt that leaves the sequence where the rings no
                                   // longer reach reads from the last point before the split instead of from 0 (0: none)
+    int chats = 1;                // chats at once (hy4_chats.hpp; 1: one, nothing of it is allocated or used)
+    int64_t chat_ctx = 65536;     // ... the context of each after the first (its caches are VRAM experts have otherwise)
+    int chat_ring = 2048;         // ... and how far back its rings let it go without reading it again (ring_slack's)
+    bool chats_tests = false;     // ... --chats-test or --chats-fault: HY4_CHATS_BREAK and HY4_CHATS_HASH are read
     std::vector<int> layer_split; // the first layer of each GPU after the first (empty: fill each GPU in turn)
     int kv = -1;                  // the latent cache's rows: 0 F16, 1 8-bit (the latent int8 in blocks of 32 with F16
                                   // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), -1
@@ -80,6 +92,8 @@ struct Options {
     bool trial = false;           // a drafting trial's load (--drafting auto / on, hy4_main.cpp): the plan, the weights
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
+    std::vector<double> free_want;   // each GPU's free bytes as a drafting trial read them just before this load: the
+                                     // load waits until the driver has given the trial's back (hy4_free_wait.hpp)
     bool verbose = false;
 };
 
@@ -103,6 +117,7 @@ struct Stats {
     double cpu_ms = 0;                       // the CPU lane's time
     int64_t streamed = 0;                    // experts a prompt's chunks copied to the GPUs (not in VRAM)
     double stream_ms = 0;                    // ... their copies into the pinned bounce
+    int64_t streamed_dma = 0;                // ... of them DMA'd from the model file's registered pages (HY4_STREAM_DMA)
 };
 
 class Model {
@@ -123,6 +138,30 @@ public:
     /// (base >= 0: the drafts after the first `base` only while every draft so far has a probability of at least `sure`)
     bool draft(int tok, int64_t pos, int n, float floor, std::vector<int>& drafts, std::vector<float>& conf,
                std::string& err, int base = -1, float sure = 0.0f);
+    // Options::chats at once (hy4_chats.hpp): the chat every call here works on from now on - nothing in flight -
+    // and the answers of several chats whose prompts were read that way
+    bool chat_bind(int chat, std::string& err);
+    int64_t chat_ctx(int chat) const;        // (a chat's context)
+    int64_t chat_back(int chat) const;       // (how far before its end a chat can go on: its rings, or any place with restore points)
+    int chat_bound() const;                  // (the chat whose caches forward() works on; -1: none whole)
+    int chats_room() const;                  // (the chats this load has caches for)
+    std::string chats_note() const;          // (the line for a start that holds fewer chats than asked for; "": all)
+    std::string chats_why_not() const;       // (why chats cannot share the GPUs here; "": they can)
+    bool chats_weave() const;                // (HY4_ROWS on this layout: a prompt read between the answers' windows - ChatJoin)
+    bool chats_weave_two() const;            // (... over two GPUs' stages: kFaultPos and kFaultSnap show there alone)
+    bool chats_reads(int n) const;           // (... and a read of n tokens can go there)
+    /// Before a second chat joins the first: the host buffers of their windows are there, or are made now.  false: not to
+    /// be had (nothing else changed, one chat alone goes on as before)
+    bool chats_ready(std::string& err);
+    // (pause: set by any thread - every chat parks behind its next accept, then the run is over)
+    // (join: HY4_ROWS, the requests that come meanwhile read between the answers' windows - hy4_chats.hpp)
+    bool chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std::string& err,
+                  const std::atomic<bool>* pause = nullptr, const ChatJoin* join = nullptr);
+    /// --rows-check (tests only, hy4_rows_check.inc): win[i] request i's window (its token, then drafts) at position pos[i]
+    /// of chat i, whose prompt was read before - one Rows of all against each alone, every buffer of every
+    /// layer.  0 the same, 1 not (lines on stdout), -1 err
+    int rows_check(const std::vector<std::vector<int>>& win, const std::vector<int64_t>& pos, std::string& err);
+    friend struct ChatsProbe;   // (the test driver's looks inside, hy4_chats_probe.hpp)
     bool has_mtp() const;
     /// The DFly2 drafter is loaded (Options::dfly2): draft() is then its pass - up to n tokens after `tok` from one
     /// pass over the trunk's caches (nothing to keep in step: a forward leaves it what it needs).  has_draft(): either
@@ -147,9 +186,21 @@ public:
     /// tokens but its last - the rows drafting and a plain decode both read; a token window's rows count once kept),
     /// so the next placement is the same with drafting on or off; -1: every row fed.  Before save_profile and idle()
     void answered(int64_t end);
+    /// Inside an answer (HY4_HOT_INSIDE), between two forwards: the same swaps, at most `most` of them, the routes of the
+    /// rows before position `end` counted first.  can_swap(): HY4_HOT is on here and may swap (HY4_HOT_SWAPS not 0)
+    bool can_swap() const;
+    long long swaps() const;   // (experts moved since the start)
+    bool swap_inside(int64_t end, int most, std::string& err);
+    /// A round of swaps failed half way (here or in idle()): why, else empty.  No forward runs any more, only a new
+    /// start helps - the server's engine ends then, so that the next request starts a fresh one
+    const std::string& broken() const;
     /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
-    /// only place it moves them, so an answer runs on one placement; nothing where it is off
-    void idle();
+    /// only place it moves them but for swap_inside; nothing where it is off.  Then HY4_STREAM_DMA_FOLLOW
+    /// registers the pages of the ones that left VRAM, until `waits` says that a request has arrived (asked often)
+    void idle(const std::function<bool()>& waits = {});
+    /// Wait (max_s at most) for the load's background work on the CPU lane's experts - their reads into memory and
+    /// HY4_STREAM_DMA's registration - to end; true: ended.  For timings that start on a settled engine
+    bool settle(double max_s);
     /// Page-lock a host buffer the logits go to (the copies then run at the link's speed, not through the driver's
     /// staging); unpin it before it is freed.  false: left as it was
     static bool pin(void* p, size_t bytes);
@@ -158,7 +209,12 @@ public:
     bool resumable(int64_t pos) const;
     /// (Options::snap_every) The latest restore point at or before upto whose sequence is ids' start, put back
     /// in the rings and the sequence cut there: its position (a forward may start there); 0: none (err: a CUDA error)
-    int64_t restore(const int* ids, int64_t upto, std::string& err);
+    /// (pics: the prompt's pictures, as snap_pictures has the sequence's - a point behind another picture is not taken)
+    int64_t restore(const int* ids, int64_t upto, const std::vector<SnapPic>& pics, std::string& err);
+    /// (... its position alone, nothing put back)
+    int64_t restorable(const int* ids, int64_t upto, const std::vector<SnapPic>& pics) const;
+    /// (... the pictures of the sequence the next forwards read, in the points they take)
+    void snap_pictures(std::vector<SnapPic> pics);
     /// Conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*: DeepSeek's #356, ported).  slot_save: the state of the
     /// first toks.size() positions (toks: the caller's tokens in the caches, checked against the model's) - every
     /// indexed layer's and the MTP block's rows of each position (latent row, pooled indexer keys), the rows of the
@@ -175,6 +231,13 @@ public:
     std::string slot_identity() const;
     /// A slot's bytes for n positions keeping `keep` ring rows
     uint64_t slot_bytes(int64_t n, int64_t keep) const;
+    /// The restore points a conversation of n tokens kept aside takes with it (snap_keep; copies in ordinary memory, after
+    /// its slot_save), their bytes, and the copies put back after its slot_load
+    std::vector<SnapCopy> snap_copies(int64_t n) const;
+    uint64_t snap_copies_bytes(int64_t n) const;
+    void snap_put_back(const std::vector<SnapCopy>& v);
+    /// KV spill's file, where this start writes rows to a drive (empty: it does not)
+    std::string kv_spill_file() const;
     /// The ring's rows (a slot keeps at most this many)
     int64_t ring_rows() const;
     /// The positions processed so far (the next forward's pos0 when continuing)
@@ -189,14 +252,28 @@ public:
     /// the most tokens a forward reads at once (the prompt path's chunk): a prompt in calls of this many reports its
     /// progress between them
     int chunk() const;
+    /// a prompt of n tokens' chunks as forward() reads them (HY4_EVEN_CHUNKS) -> cT; true where a caller that feeds
+    /// chunks itself feeds these, for forward()'s tokens: a prompt longer than a chunk on the layer split of two GPUs
+    /// (not with both HY4_EVEN_CHUNKS and HY4_PP off)
+    bool chunks(int n, std::vector<int>& cT) const;
+    // the positions [a, b) of a prompt the caller reads in several forwards (HY4_LANE_FULL: its first and last chunk);
+    // 0, 0: each forward is a prompt of its own
+    void reading(int64_t a, int64_t b);
     /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
-    /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
+    /// free; false with HY4_PP off) - the server reads such a prompt in one forward instead of a chunk a call
     bool pipelines(int n) const;
+    /// (HY4_PP) a pipelined forward's caller: `read(n)` is called on the forward's own thread with the prompt's first n
+    /// tokens read, as its chunks end (not for the last one: the forward returns); `*stop` true: no further chunk is
+    /// begun, the ones begun are finished, and forward returns true with end() before its last token and no logits.
+    /// Both stay until the next call (nullptr, {}: none); a forward that is not pipelined does not look at them
+    void watch(const std::atomic<bool>* stop, std::function<void(int)> read);
     /// the GPUs a layer is split over (tensor parallel: 2 or more; 1: the layer split or one GPU)
     int tensor_parallel() const;
     int eos() const;
     const Stats& stats() const;
     std::vector<std::string> info_lines() const;
+    /// Each GPU's free bytes as the load first read them (none: it did not get there)
+    const std::vector<double>& free_seen() const;
     /// The web app's map of the GPUs: a "VRAM dev=.. total=.. free=.. weights=.. kv=.. pool=.. slots=.. layers=a-b"
     /// line a GPU (serve/gpu_map.py), measured now
     std::vector<std::string> vram_lines() const;
@@ -209,10 +286,12 @@ public:
     /// Pictures (Options::vision): the tower's geometry (nullptr: none loaded); a picture's rows, F32 [tokens][n_embd]
     /// (VisionGeo::tokens of them); and the request's pictures - each one's image tokens, the positions start ..
     /// start + rows - 1, take its rows instead of their embedding (the MTP block's too) and have no Engram lookups.
-    /// Kept until set_images({}) at the request's end (the drafts' first step may read rows of the prompt).
+    /// Kept until set_images({}): once the prompt is read, with the MTP block at the request's end (its drafts' first
+    /// step may read rows of the prompt).  HY4_AHEAD and HY4_ROWS_AHEAD are off until then.
+    /// The rows are shared: the server may keep them for a later request (hy4_main.cpp's PicKeep) - nobody writes them
     struct Image {
         int64_t start = 0;
-        std::vector<float> rows;
+        std::shared_ptr<const std::vector<float>> rows;
     };
     const VisionGeo* vision() const;
     /// Where a picture's room comes from: "chunk" - lent by the head GPU's prompt buffers (idle while a picture is
@@ -221,8 +300,18 @@ public:
     const char* vision_room() const;
     size_t vision_room_bytes() const;
     void vision_reads(long long& lent, long long& own) const;
-    bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err);
+    /// Pictures' rows: one after the other, or on both GPUs of a layer split (HY4_VISION_BOTH)
+    struct Pixels {
+        const uint8_t* rgb = nullptr;
+        int width = 0, height = 0;
+    };
+    /// (stop: looked at before each picture - once set, true with the pictures not begun left without rows)
+    bool encode_images(const std::vector<Pixels>& px, std::vector<std::vector<float>>& rows, std::string& err,
+                       const std::atomic<bool>* stop = nullptr);
     void set_images(std::vector<Image> images);
+    /// All pictures of the context's tokens (those the caches hold too), in order of their start: the rotary positions
+    /// follow from them (hy4_mrope.hpp).  Set before a request's first forward, {} for a text; kept until the next call.
+    bool set_pictures(std::vector<PicSpan> pics, std::string& err);
 
 private:
     struct Impl;

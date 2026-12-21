@@ -8,6 +8,9 @@
 
 #include <sycl/sycl.hpp>
 
+// ---- the flag of a read-only host registration: hy4_model.cu names it, cudaHostRegister refuses every one here
+constexpr unsigned cudaHostRegisterReadOnly = 8;
+
 // ---- value types
 struct alignas(2) char2 {
     signed char x, y;

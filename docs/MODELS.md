@@ -282,9 +282,14 @@ the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
 - **In llama.cpp:** the files also load there with its Hy4-flash pull request
   ([ggml-org/llama.cpp #32517](https://github.com/ggml-org/llama.cpp/pull/32517), not merged yet).
 
+- **Several requests at once:** `./maya.sh --parallel 4` (1 to 8) keeps it in the config (the dashboard's Models page:
+  Answers at once). It needs the DFly2 drafter and one NVIDIA GPU, or two with the layers split between them. The running
+  answers go through the model together, and a new prompt is read between their steps. The
+  engine starts as many conversations as the VRAM holds and says so where that is fewer
+  ([how](SETTINGS.md#hy4-flash-several-requests-at-once)).
+
 Not available for Hy4-Flash yet (the dashboard offers no switch for them):
 
-- **Several requests at once:** no `--parallel`; one request at a time for now.
 - **Mac:** no Mac engine yet (it runs on NVIDIA, and on AMD under Linux: see above).
 
 ### Tencent's own Q4_K_M (AngelSlim), with drafting

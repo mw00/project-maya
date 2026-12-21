@@ -827,7 +827,7 @@ QWEN_QUANTS = ("q5_k_m", QWEN_UD)
 # file, and a picture's room (HY4_VISION_GIB while it is read) is lent by the engine's prompt buffers, idle then -
 # no VRAM is kept for pictures, so every card that runs the model reads them at full size (an 8 GB card's buffers at
 # its 256-token chunk: 1.0 GB).  It thinks at one level (high) or not at all (no_think); its sampling is its
-# generation_config.json's (maya_quants.MODEL_DEFAULTS["hy4"]); one request at a time.  Each Maya size in <models
+# generation_config.json's (maya_quants.MODEL_DEFAULTS["hy4"]); one request at a time unless --parallel asks for more.  Each Maya size in <models
 # folder>/<its full name> (a layout of it: <name>-8GB), its config maya-hy4-flash-maya-xs.json; the Q4_K_M in <models
 # folder>/Hy4-flash, its config maya-hy4-flash.json.
 HY4 = Q.MODEL["hy4"]                               # "Hy4-Flash" (its id: the installer record, --model)
@@ -3350,8 +3350,9 @@ def setup_title(cfg: dict) -> str:
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
-# parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step)
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe")
+# parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step);
+# and Hy4-Flash's (maya-hy4 --parallel N: one GPU or a layer split over two, as many conversations as the VRAM holds)
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "hy4")
 
 
 def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
@@ -3371,7 +3372,7 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else \
             NEMOCHONK_SHOWN if family == "nemochonk" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN} and "
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {HY4}, {IK2_SHOWN} and "
              f"{QWEN4_SHOWN}; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
@@ -5892,10 +5893,9 @@ def pack_stale(pack: Path, shards: list):
     fast).  A pack from before the record (PACK_SOURCES): a model file written after the pack's index counts."""
     rec = read_json(pack / PACK_SOURCES).get("files")
     if rec:
-        old = {r.get("name"): r for r in rec}
+        old = {(r.get("name"), r.get("size"), r.get("mtime_ns")) for r in rec}   # (two folders' files may share a name)
         for s in shards:
-            r, st = old.get(s.name) or {}, s.stat()
-            if r.get("size") != st.st_size or r.get("mtime_ns") != st.st_mtime_ns:
+            if (s.name, s.stat().st_size, s.stat().st_mtime_ns) not in old:
                 return f"{s.name} changed after the pack was built"
         return None
     try:
@@ -5942,13 +5942,36 @@ def pack_index_files(pack: Path) -> list | None:
         lines = (pack / "tensors.txt").read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    base = pack.parent
+    if pack_exl3_folder(pack) is not None:           # (a Hy4 pack with EXL3 experts may lie anywhere: hy4.txt names the
+        try:                                           #  folder of its GGUF files, and the engine goes by it)
+            base = next((Path(ln[len("model_dir "):].strip()) for ln in
+                         (pack / "hy4.txt").read_text(encoding="utf-8").splitlines() if ln.startswith("model_dir ")), base)
+        except OSError:
+            pass
     out = []
     for ln in lines:
         m = re.match(r"file \d+ (.+)", ln)
         if m:
             p = Path(m.group(1).strip())
-            out.append(p if p.is_absolute() else pack.parent / p)
+            out.append(p if p.is_absolute() else base / p)
     return out or None
+
+
+def pack_exl3_folder(pack: Path) -> str | None:
+    """The EXL3 model a Hy4 pack takes its routed experts from (tools/hy4/pack_exl3.py), or None."""
+    return read_json(pack / PACK_SOURCES).get("exl3")
+
+
+def hy4_exl3_why_not(pack: Path) -> tuple | None:
+    """(what is wrong, what to do) when a file of a Hy4 pack with EXL3 experts is gone or was exchanged, else None."""
+    files = pack_index_files(pack) or []
+    again = f"make the index again (it copies nothing): {ME} --experts \"{pack_exl3_folder(pack)}\""
+    for f in files:
+        if not f.is_file():
+            return f"the model's file {f.name} is missing ({f.parent})", f"put it back, or {again}"
+    why = pack_stale(pack, files)
+    return None if why is None else (f"{why}, so the answers would be wrong", again)
 
 
 def check_sha256(shards: list, quant: str | None) -> None:
@@ -7878,22 +7901,21 @@ def route_forget() -> None:
 def hot_forget(cfg: dict) -> None:
     """--speed-calibration: maya-hy4's HY4_HOT scores for this config's model (data/hy4-expert-hot-<model>.bin: which
     experts a start places in VRAM, kept as they are between calibrations so that every start begins the same) are
-    dropped - the next run learns them again from its answers (the CPU lane check's run below, else the next start).
-    Where Maya ships scores for the model (data/hy4-hot-seed) the file is left empty instead: the engine reads the
-    shipped scores only where there is no file."""
+    dropped.  Where Maya ships scores for the model (data/hy4-hot-seed) the starts after use those again: the run below
+    asks one question over and over, and scores learned from it alone place the experts worse for every other one.
+    Elsewhere the next run learns them again from its answers (the CPU lane check's run below, else the next start)."""
     sys.path.insert(0, str(ROOT))
     import serve.server as SV
     path = ROOT / "data" / SV.hy4_hot_file(cfg).name
     try:
-        if SV.hy4_hot_seed(cfg) is not None:
-            path.write_bytes(b"")        # (this PC's own, none learned yet: the shipped scores are not read)
-        else:
-            path.unlink()
-        ok("the experts a start places in VRAM (HY4_HOT's scores) are learned again from the next answers")
+        path.unlink()
+        ok("the experts a start places in VRAM (HY4_HOT's scores): " +
+           ("this PC's own file removed, the ones Maya ships for this model are used again"
+            if SV.hy4_hot_seed(cfg) is not None else "learned again from the next answers"))
     except FileNotFoundError:
         pass
     except OSError as e:
-        warn(f"{path} could not be removed ({e}): delete it by hand to learn the experts in VRAM again")
+        warn(f"{path} could not be removed ({e}): delete it by hand to place the experts in VRAM anew")
 
 
 def route_prompts(tdir: Path, n: int) -> list[str]:
@@ -8077,7 +8099,7 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
         return False
     if config_family(cfg) == "hy4":
         route_forget()                                 # (the prompt route's rates: measured again too)
-        hot_forget(cfg)                                # (... and the experts a start places in VRAM: learned again)
+        hot_forget(cfg)                                # (... and the experts a start places in VRAM: the shipped ones, else learned again)
         if hy4_engine_drafting(cfg):                   # (--drafting auto / on: the engine's start measures it)
             draft_forget()
             inst, env = cfg.setdefault("installer", {}), cfg.get("env") or {}
@@ -8929,8 +8951,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     for p in Q4S.model_files(cfg) if q4 else ():       # (its other parts, the engram table, the MTP and vision files)
         if not p.exists():
             fail(f"{cfg_path.name}: the model's file {p.name} is missing ({p.parent})", f"run {ME} --setup to repair it")
+    exl3 = config_family(cfg) == "hy4" and pack is not None and pack_exl3_folder(pack) is not None
+    if exl3 and hy4_exl3_why_not(pack) is not None:    # (--repack would build the GGUF pack: another word)
+        why, what = hy4_exl3_why_not(pack)
+        fail(f"{cfg_path.name}: {why}", what)
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
-    if (ds4 or config_family(cfg) == "hy4") and pack is not None and (pack / PACK_SOURCES).exists():
+    if not exl3 and (ds4 or config_family(cfg) == "hy4") and pack is not None and (pack / PACK_SOURCES).exists():
         rec = {r.get("name") for r in read_json(pack / PACK_SOURCES).get("files") or []}
         files = pack_index_files(pack)                     # the files the pack's index itself reads: a shared Engram
         if files is None:                                  # set (or drafter, vision) lives beside the model folder, so
@@ -9501,8 +9527,19 @@ def bench_model_name(cfg: dict) -> str:
     """The model + size a result line names: the config's model and its quant (the pack's or file's folder name when
     the config has no installer record)."""
     q = (cfg.get("installer") or {}).get("quant")
+    a = [str(x) for x in cfg.get("args") or []]
+    exl3 = (cfg.get("installer") or {}).get("exl3") if config_family(cfg) == "hy4" else None
+    if exl3:                                           # (--experts: its pack is an index that says nothing of the model)
+        ks = set()
+        try:
+            for ln in (Path(flag_value(a, "--pack") or "") / "tensors.txt").read_text(encoding="utf-8").splitlines():
+                if ln.startswith("x "):                # (a layer's experts: `x <layer> <2 K> ...`)
+                    ks.add(int(ln.split()[2]) / 2)
+        except (OSError, ValueError, IndexError):
+            pass
+        q = f"{Q.tier('hy4', Q.config_key(cfg)) or Q.config_key(cfg) or '?'} with EXL3 experts {Path(str(exl3)).name}" + \
+            (", K " + " and ".join(f"{k:g}" for k in sorted(ks)) if ks else "")
     if not q:
-        a = [str(x) for x in cfg.get("args") or []]
         for k in ("--glm-pack", "--pack", "--model", "--gguf"):
             if k in a[:-1]:
                 p = Path(a[a.index(k) + 1])
@@ -9874,6 +9911,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                                                  drafting_info=(args, cfg.get("env") or {}, config_family(cfg))))
                 if r == 0 and side == "this":
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
+                elif r == 0:
+                    learned = learned.adopt_other(other)
     finally:
         learned.finish()
     res = {k: MB.summarize(v, prompts) for k, v in runs.items()}
@@ -9903,6 +9942,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     if any(again.values()):
         lines.append("  (a build that differs from itself between starts: this engine is not repeatable start to "
                      "start on this PC, so a difference between the builds is not proof of an answer change)")
+    lines += MB.measured_report(runs)
     if exact or any(again.values()):             # (tokens differ: which start's engine log states something different)
         lines += ["the starts' engine logs, compared (facts the logs state about placement and speed):"] +             MB.layout_report(runs)
     lines.append(f"wall time all: {time.time() - t_all:.0f} s (quiet check {t_quiet:.0f} s)")
@@ -12886,7 +12926,8 @@ def hy4_config_need_gib(quant: str, layout: str, ctx: int, chunk: int | None = N
     (hy4_mtp_gib); dfly2: one that drafts with its DFly2 drafter (--dfly2: hy4_dfly2_gib).  margin False: a context
     the plan does not list without HY4_FIT_MARGIN_GIB (the sums themselves - hy4_room_measure's).  None for a size or
     a layout the manifest has no plan for.  The engine counts a drafter's room by the pack, not by the flag: the MTP
-    block and the DFly2 drafter (one GPU) the pack holds, with drafting on and off - both: the larger room once."""
+    block and the DFly2 drafter (where hy4_dfly2_gpus) the pack holds, with drafting on and off - both: the
+    larger room once."""
     plan = (hy4_layouts(hy4_quant_table(quant)).get(layout or HY4_STANDARD) or {}).get("plan") or {}
     if not plan.get("need_gib"):
         return None
@@ -13882,6 +13923,25 @@ def hy4_pack_step(a, d: Path, files: list, vis: Path | None = None, mtp: Path | 
     return pack
 
 
+def hy4_kv_kept(old: dict, ctx: int, fit: dict) -> tuple:
+    """("--kv",) when the config before has the cache's rows as somebody set them - by hand or on the Models page -, for
+    keep_args.  Not the rows the faster drafting wrote (the installer's "fast_drafting"): they come and go with it.
+    Nor F16 rows at a larger context than they were set for, or where this setup's plan (fit) has no room for them in
+    VRAM: said, and the engine's auto takes the rows that fit."""
+    args = [str(x) for x in old.get("args") or []]
+    if (old.get("installer") or {}).get("fast_drafting") or fit.get("fast_drafting") or "--kv" not in args[:-1]:
+        return ()
+    had = flag_value(args, "--max-context")
+    rows = args[args.index("--kv") + 1]
+    if rows != "q8" and not (had and str(had).isdigit() and ctx <= int(had) and fit.get("kv") == "f16" and
+                             not fit.get("kv_streaming")):
+        if rows == "f16":
+            warn("the cache's rows: --kv f16 of the config before is not kept (a larger context than it was set for, or "
+                 "no room for it in this PC's VRAM now): the engine takes the rows that fit at every start")
+        return ()
+    return ("--kv",)
+
+
 def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path, drafting: bool = False,
                      quant: str = HY4_Q4, fit: dict | None = None, vision: bool = True, drafter: str = "mtp",
                      extra: dict | None = None) -> Path:
@@ -13890,7 +13950,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     block; a Maya size drafts with the block, or with its DFly2 drafter - drafter "dfly2": --dfly2).  The model's own
     sampling and thinking level are written at every setup; a setup again keeps what the config before says that this one does not ask - where the server listens, its key, the env, and the engine's
     settings set by hand or on the Models page (tensor parallel, the CPU lane's threads, an expert profile, the
-    drafts; in the standard layout the prompt chunk and the VRAM kept free too).  A layout's own flags (hy4_fit's
+    drafts, the restore points; in the standard layout the prompt chunk and the VRAM kept free too).  A layout's own flags (hy4_fit's
     "args") are worked out again every time.  maya-hy4 stops at a flag it does not know: only its own are written."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
@@ -13918,8 +13978,12 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--vision", "off"]
     standard = fit["layout"] == HY4_STANDARD and (old.get("installer") or {}).get("layout", HY4_STANDARD) == HY4_STANDARD
     kept = keep_args(old.get("args") or [], args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
-                                                   "--draft-floor") +
-                     (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()))
+                                                   "--draft-floor", "--snap-every", "--chat-ctx") +
+                     (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()) +
+                     (() if getattr(a, "parallel", None) else ("--parallel",)) + hy4_kv_kept(old, ctx, fit))
+    if getattr(a, "parallel", None):   # (given now: written, and a later setup keeps it)
+        set_arg(args, "--parallel", a.parallel)
+        ok(f"answers at once: {a.parallel} (--parallel)")
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
         put = set_vram_reserve(args, "hy4", a.vram_reserve_mib)
@@ -13976,6 +14040,94 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     return cfg_path
 
 
+def hy4_exl3_name(d: Path, folder: Path) -> str:
+    """A short name for an EXL3 folder's index in d and its config: the folder's own, with its parent's before it where
+    another EXL3 folder of that name has an index or a config already."""
+    import hashlib
+    def word(s: str) -> str:
+        return re.sub(r"[^a-z0-9.]+", "-", s.lower()).strip("-.") or "model"
+    names = [word(folder.name), word(f"{folder.parent.name}-{folder.name}")]
+    for n in names:
+        out, cfg = d / f"{HY4_PACK}-exl3-{n}", ROOT / f"maya-hy4-flash-exl3-{n}.json"
+        if (not out.exists() or pack_exl3_folder(out) == str(folder)) and \
+                (not cfg.exists() or (read_json(cfg).get("installer") or {}).get("exl3") == str(folder)):
+            return n
+    return f"{names[1]}-{hashlib.sha256(str(folder).encode()).hexdigest()[:8]}"
+
+
+def hy4_exl3_step(a, have: list) -> Path:
+    """--experts FOLDER: Hy4-Flash with the routed experts of an EXL3 model (K 1.5, 2, 2.5 or 3, each layer may have its own),
+    everything else from the Maya size set up here.  The index (tools/hy4/pack_exl3.py: seconds, nothing copied) goes
+    into data/exl3 of this folder, so both model folders are only read, and is made again every time; its config is that
+    size's under a name of its own, and stays as the user changed it later."""
+    folder = Path(a.experts).expanduser().resolve()
+    if not folder.is_dir() or not any(folder.glob("*.safetensors")):
+        fail(f"--experts {folder}: no EXL3 model there (.safetensors files)", "give the folder that holds them")
+    base = pack = None
+    for p in have:
+        cfg = read_json(p)
+        at = flag_value([str(x) for x in cfg.get("args") or []], "--pack")
+        if config_family(cfg) == "hy4" and at and pack_exl3_folder(Path(at)) is None:
+            base, pack = cfg, Path(at)
+            break
+    if base is None:
+        fail(f"--experts needs {HY4} set up first: all but the routed experts comes from its GGUF files",
+             f"run {ME} --setup --model {Q.setup_id('hy4', 'maya-s')}, then this again")
+    if base.get("backend", "cuda") != "cuda":
+        fail("EXL3 experts run on NVIDIA GPUs only (RTX 30 series on)", f"start {HY4} without --experts")
+    d = ROOT / "data" / "exl3"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass                                           # (said below)
+    if not os.access(d, os.W_OK):
+        fail(f"{d} is not writable: the index is written there")
+    name = hy4_exl3_name(d, folder)
+    out, new = d / f"{HY4_PACK}-exl3-{name}", d / f"{HY4_PACK}-exl3-{name}.new"
+    say(f"  Indexing the EXL3 experts of {folder} (nothing is copied) ...")
+    if new.exists():                                   # (left by a run that was stopped)
+        shutil.rmtree(new)
+    r = run([sys.executable, str(ROOT / "tools" / "hy4" / "pack_exl3.py"), "--pack", str(pack), "--experts", str(folder),
+             "--out", str(new)], check=False)
+    if r.returncode != 0 or not (new / "tensors.txt").exists():
+        fail("this EXL3 model cannot be used", "the reason is in the messages above")
+    out.mkdir(exist_ok=True)                           # (what the engine learned there stays)
+    files = [f for f in sorted(new.rglob("*")) if f.is_file()]
+    for f in sorted(files, key=lambda f: f.name == "tensors.txt"):   # (the index itself last)
+        (out / f.relative_to(new)).parent.mkdir(parents=True, exist_ok=True)
+        os.replace(f, out / f.relative_to(new))
+    shutil.rmtree(new)
+    cfg_path = ROOT / f"maya-hy4-flash-exl3-{name}.json"
+    cfg = read_json(cfg_path) if cfg_path.exists() else {}
+    if not cfg:
+        cfg, args = base, [str(x) for x in base["args"]]
+        # (refused with EXL3 experts, or worked out for the GGUF experts' size: the engine's own way instead)
+        gone = [f for f in ("--tp", "--gpu-fetch", "--vram-experts") if f in args[:-1]]
+        for f in gone:
+            i = args.index(f)
+            del args[i:i + 2]
+        if "--pin-experts" in args:
+            args.remove("--pin-experts")
+            gone.append("--pin-experts")
+        for k in ("HY4_FETCH", "HY4_PIN_EXPERTS"):
+            if (cfg.get("env") or {}).pop(k, None) is not None:
+                gone.append(k)
+        if gone:
+            ok("not taken over, EXL3 experts run without: " + ", ".join(gone))
+        cfg["args"] = args
+        cfg["log"] = str(cfg_path.with_suffix(".log"))
+        cfg["installer"] = {**(cfg.get("installer") or {}), "exl3": str(folder), "written": time.strftime("%Y-%m-%d %H:%M")}
+    was = flag_value([str(x) for x in cfg["args"]], "--pack")
+    if was and Path(was) not in (out, pack) and pack_exl3_folder(Path(was)) == str(folder):
+        ok(f"the index made earlier is not used any more and can be deleted: {was}")
+    set_arg(cfg["args"], "--pack", out)
+    cfg["tokenizer"] = str(out / "tokenizer")
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, cfg.get('port') or 8080)}")
+    return cfg_path
+
+
 def hy4_smaller_fit(quant: str, gpus: list, pictures: bool = True) -> tuple[str, str] | None:
     """Where `quant` does not fit these cards even at its smallest context: the largest smaller Maya size that does
     (hy4_fit) and that the setup offers - its files published, the layout it takes there too: (key, layout), or None.
@@ -14003,7 +14155,8 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
         hy4_entry(quant)                               # (a size with no files yet: its own message)
     forced = hy4_layout_in(Path(a.model_dir).expanduser(), quant) if a.model_dir else None
     ram = mem_gb()[0]
-    # (the DFly2 drafter where the setup would pack it - one GPU, not --drafting mtp: its room first; with drafting off
+    # (the DFly2 drafter on one GPU, not --drafting mtp - two NVIDIA ones run it too, this fit keeps no room for it
+    #  there -: its room first; with drafting off
     #  too - the engine counts the room of the drafter the pack holds either way, so on and off keep one start)
     de = hy4_dfly2_entry(quant)
     dg = hy4_dfly2_gib(quant) if de and de["published"] and len(pc["gpus"] or []) == 1 and \
@@ -14066,6 +14219,14 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
 HY4_FAST_DRAFTING_SAID = "faster drafting, slightly different wording than the default"
 
 
+def hy4_dfly2_gpus(pc: dict) -> bool:
+    """Whether the engine runs the DFly2 drafter on this PC's GPUs by default: one, or two NVIDIA ones (HY4_DFLY_SPLIT)."""
+    return len(pc["gpus"]) <= 1 or (len(pc["gpus"]) == 2 and pc.get("backend") not in ("hip", "intel"))
+
+
+HY4_DFLY2_GPUS_SAID = "the DFly2 drafter runs on one GPU or two NVIDIA GPUs for now (this PC: {})"
+
+
 def hy4_fast_drafting_step(a, pc: dict, quant: str, fit: dict, before: bool = False) -> tuple:
     """Step 2's faster drafting for a Maya size (hy4_fast_drafting_fit: the cache in 8-bit rows where that gives the
     DFly2 drafter its room): (the start the setup goes on with, the faster one where it applies here but was not
@@ -14083,13 +14244,15 @@ def hy4_fast_drafting_step(a, pc: dict, quant: str, fit: dict, before: bool = Fa
     if fast is None:
         if want == "on" or (want is None and before):
             usable = float(fit.get("usable") or 0)
-            why = (f"the DFly2 drafter runs on one GPU for now (this PC: {len(pc['gpus'])})" if len(pc["gpus"]) != 1
+            why = (HY4_DFLY2_GPUS_SAID.format(len(pc["gpus"]))
+                   if not hy4_dfly2_gpus(pc)
                    else "this size has no DFly2 drafter" if hy4_dfly2_entry(quant) is None
                    else "at this context the cache is in 8-bit rows by default already" if fit.get("kv") == "q8"
                    else "at this context the cache's older rows live in RAM" if fit.get("kv_streaming")
                    else "the MTP block drafts here, with the default's answers"
                    if fit.get("layout") == HY4_STANDARD and hy4_mtp_entry() is not None and
                    float(fit.get("need") or 0) + hy4_mtp_gib(int(fit.get("chunk") or 1024)) <= usable
+                   else "it is worked out for one GPU only (this PC: 2)" if len(pc["gpus"]) == 2
                    else f"even with the cache in 8-bit rows the DFly2 drafter has no room at this context "
                         f"({usable:.1f} GB free)")
             (warn if want == "on" else ok)(f"faster drafting: not set up - {why}; the default start")
@@ -14270,8 +14433,8 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     vis = hy4_vision_step(a, d, quant, models)
     # a Maya size's drafts: the block where it fits on the main GPU beside the model's own parts at this context
     # (pictures take no VRAM of their own) - a small-card layout has no room for it, and it is not fetched there;
-    # where it does not fit (or --drafting dfly2), the size's DFly2 drafter where that fits - on one GPU (the engine
-    # runs it with the layers it reads and the head on one card)
+    # where it does not fit (or --drafting dfly2), the size's DFly2 drafter where that fits - on one GPU or two
+    # NVIDIA ones (the engine runs it with the layers it reads and the head on one card: HY4_DFLY_SPLIT)
     how = getattr(a, "drafting", None) if quant != HY4_Q4 else None
     mtp, mtp_why, dfly, dfly_why = None, "", None, ""
     # (the faster drafting's start: the block counted on the default's, where it has no room - hy4_fast_drafting_fit)
@@ -14314,8 +14477,8 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     #  cache's rows, the prompt chunk, KV streaming): elsewhere it decodes without drafts, and the setup says so
     if how != "mtp" and hy4_dfly2_entry(quant) is not None:
         room = hy4_dfly2_need_gib(quant, fit)
-        if len(pc["gpus"]) > 1:
-            dfly_why = f"the DFly2 drafter runs on one GPU for now (this PC: {len(pc['gpus'])})"
+        if not hy4_dfly2_gpus(pc):
+            dfly_why = HY4_DFLY2_GPUS_SAID.format(len(pc["gpus"]))
         elif fit.get("kv_streaming") or room > usable:
             dfly_why = (f"the DFly2 drafter needs about {hy4_dfly2_gib(quant):.1f} GB beside the model's own parts " +
                         ("(at this context the cache's older rows live in RAM, and beside it fewer would stay in VRAM)"
@@ -17063,6 +17226,10 @@ def main() -> int:
                                         "MiniMax-M3.1-Flash at any bit rate (whole by its own index; its own sampling "
                                         "and chat template are used); it must be writable - the pack is written inside "
                                         "it")
+    ap.add_argument("--experts", metavar="FOLDER",
+                    help=f"start {HY4} with the routed experts of an EXL3 model of it (K 1.5, 2, 2.5 or 3; NVIDIA RTX 30 series "
+                         "on), all else from the Maya size set up before: writes an index and a config of its own, copies "
+                         "nothing, and both folders have to stay. Later starts: ./maya.sh alone")
     ap.add_argument("--ds4-quant", metavar="QUANT",
                     help=f"{DS4}'s files: maya-s = Maya's quant (the experts in 2-3 bits; the default; maya-m: 3.4 "
                          "bits, once published; maya-xs: ~1.6 bits, with its own 2-bit drafter: the whole model in a "
@@ -17140,13 +17307,13 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
+                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash and Inkling 2 Mini: answer up to N "
                          "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
                          "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
                          "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
                          "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
-                         "no drafting while N is above 1); Inkling 2 Small, Qwen-3.8-Flash-Next and Hy4-Flash serve "
-                         "one request at a time")
+                         "no drafting while N is above 1; Hy4-Flash: on one NVIDIA GPU or on two with the "
+                         "layers split between them, with the DFly2 drafter); Inkling 2 Small and Qwen-3.8-Flash-Next serve one request at a time")
     ap.add_argument("--force-fit", action="store_true",
                     help="GLM-5.3-Flash: set up a quant even where the setup works out that it cannot start on this "
                          "PC's one NVIDIA card, not even with its experts on the CPU (it then warns instead of "
@@ -17267,6 +17434,11 @@ def main() -> int:
     if a.bench_export and MBE.is_remote_path(a.bench_export):
         fail(f"remote network paths are not supported for local benchmark export: {a.bench_export}",
              "pass a local file or folder path")
+    if a.experts and (a.setup or a.check or a.model or a.model_dir or a.gguf_dir or a.rebuild or a.repack or a.download_model):
+        ap.error("--experts starts a Hy4-Flash that is set up already: without --setup, --model and the other setup options")
+    if a.experts and a.bench:
+        ap.error("--bench measures a model that is set up: first --experts FOLDER --no-start, then --bench --config "
+                 "maya-hy4-flash-exl3-NAME.json (the config the first one names)")
     if a.config is not None:
         if a.bench_export and MBE.is_remote_path(a.config):
             fail(f"remote network paths are not supported for local benchmark export: {a.config}",
@@ -17304,6 +17476,12 @@ def main() -> int:
     have = configs() if a.config is None else [a.config.resolve()]   # (--config: that one, no question)
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
+    if a.experts:                                      # (its config is written, then started like any other)
+        have = [hy4_exl3_step(a, have)]
+        if a.no_start:
+            return 0
+    if a.backend:
+        pass
     elif have and read_json(have[0]).get("backend") != "cpu":
         a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal", "intel") else "cuda"
     else:

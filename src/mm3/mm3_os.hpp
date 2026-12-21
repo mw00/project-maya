@@ -100,12 +100,13 @@ inline long read_stdin(char* buf, size_t n) {
 #endif
 }
 
-/// A whole file mapped read-only (nullptr: it could not be; bytes its size).
-inline const uint8_t* map_file(const std::string& path, size_t& bytes) {
+/// A whole file mapped read-only (nullptr: it could not be; bytes its size, mtime_ns when it was last written).
+inline const uint8_t* map_file(const std::string& path, size_t& bytes, int64_t* mtime_ns = nullptr) {
     bytes = 0;
     const sys::fd_t f = sys::open_ro(path);
     if (f == sys::kBadFd) return nullptr;
     const uint64_t sz = sys::file_size(f);
+    if (mtime_ns != nullptr) *mtime_ns = sys::file_mtime_ns(f);
     void* m = sz > 0 ? sys::map_ro(f, sz) : nullptr;
     sys::close_fd(f);   // (the mapping keeps the file)
     if (m != nullptr) bytes = (size_t) sz;

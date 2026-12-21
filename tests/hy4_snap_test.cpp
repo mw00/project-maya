@@ -177,6 +177,20 @@ int pick_rules() {
     CHECK(hy4::snap_pick(pts, a.data(), 66, 40) == 1);   // (none past the sequence's end)
     CHECK(hy4::snap_pick(pts, a.data(), 15, 66) == -1);
     CHECK(hy4::snap_pick(pts, b.data(), 66, 66) == 0);   // (32 and 64 are a's start, not b's)
+    // pictures: the same tokens with another picture before the point, or the same one elsewhere, are another sequence
+    const std::vector<hy4::SnapPic> one = {{10, 77}}, other = {{10, 78}}, moved = {{11, 77}}, more = {{10, 77}, {40, 5}},
+                                   turned = {{40, 5}, {10, 77}};
+    std::vector<hy4::SnapPoint> pp(4);
+    for (int i = 0; i < 4; ++i)
+        pp[(size_t) i] = {16 * (i + 1), hy4::snap_pics(hy4::snap_hash(a.data(), 16 * (i + 1)), more, 16 * (i + 1))};
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, more) == 3);
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, turned) == 3);
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, one) == 1);     // (the second picture begins at 40: 48 and 64 are behind it)
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, other) == -1);
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, moved) == -1);
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66) == -1);
+    const std::vector<hy4::SnapPic> behind = {{64, 1}};
+    CHECK(hy4::snap_pick(pts, a.data(), 66, 66, behind) == 3);   // (a picture at or past the point: not its)
     hy4::snap_drop(pts, 40);
     CHECK(pts[0].at == 16 && pts[1].at == 32 && pts[3].at == -1);
     // the first point a window may take: its rows [s - 4, s) held
@@ -246,6 +260,29 @@ int main() {
         read_without += t.read;
     }
     CHECK(restores > 0 && read < read_without);
+    // snap_keep: what a conversation kept aside takes of its points, also after it was kept and taken back many times
+    for (int r = 0; r < 400; ++r) {
+        const int64_t step = 2048;
+        std::vector<hy4::SnapPoint> pts(128);
+        int64_t made = 0;
+        for (int64_t end = 1 + (int64_t) (rng() % 60000); end < 262144; end += 1 + (int64_t) (rng() % 9000)) {
+            while ((made + 1) * step <= end) ++made, pts[(size_t) made - 1].at = made * step;
+            const std::vector<size_t> v = hy4::snap_keep(pts, end, step);
+            CHECK(v.size() <= 16);
+            for (size_t i = 0; i < v.size(); ++i)
+                CHECK(pts[v[i]].at == (int64_t) (v[i] + 1) * step && pts[v[i]].at <= end && (i == 0 || v[i] < v[i - 1]));
+            for (int k = 0; k < 20; ++k) {   // (a prompt that leaves it at c)
+                const int64_t c = (int64_t) (rng() % (uint64_t) end);
+                int64_t at = 0;
+                for (size_t i : v) if (pts[i].at <= c) at = std::max(at, pts[i].at);
+                CHECK(3 * (c - at) <= 2 * (end - c) + 6 * step);
+            }
+            std::vector<hy4::SnapPoint> kept(128);   // (taken back: only these)
+            for (size_t i : v) kept[i] = pts[i];
+            pts = kept;
+        }
+    }
+    CHECK(hy4::snap_keep({}, 100000, 0).empty());
     std::printf("hy4_snap_test: ok (random: %lld prompts read from a restore point where %lld were read from 0 without "
                 "points; %lld tokens read against %lld)\n", restores, refusals, read, read_without);
     return 0;

@@ -622,7 +622,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.family({"exe": "C:/b/maya-hy4.exe", "args": ["--pack", "/p"]}), "hy4")   # (no installer)
         self.assertEqual(M.settings_of(cfg), {"context": 32768, "gpus": [0, 1], "env": {}, "ablate": False,
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
-                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
+                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto", "parallel": 1})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
                                           "ablate": {"available": False, "why": "not available for this model"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
@@ -659,7 +659,7 @@ class Settings(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "KV cache: auto or 8-bit"):
                 M.apply(cfg, {"kv": bad})
         # what the engine does not have yet: a plain no, nothing written
-        for key, value, why in (("parallel", 2, "one request at a time"), ("draft", "mtp", "this pack has no MTP block"),
+        for key, value, why in (("parallel", 2, "two NVIDIA GPUs and the DFly2"), ("parallel", 3, "Answers at once"), ("draft", "mtp", "this pack has no MTP block"),
                                 ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),
@@ -683,6 +683,32 @@ class Settings(unittest.TestCase):
         # (no VRAM figure: the contexts up to the one the setup wrote - test_hy4_contexts_that_fit)
         self.assertEqual((row["family"], row["quant"], row["contexts"]), ("hy4", "Maya-XS", [4096, 8192, 16384, 32768]))
         self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 32768})
+
+    def test_hy4_two_answers_at_once(self):
+        """--parallel N: one or two GPUs and the DFly2 drafter (picked, or auto), written where it changes."""
+        cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": i, "name": "RTX 3090", "vram_gb": 24.0}
+                                                                   for i in range(3)])
+        cards.start()
+        self.addCleanup(cards.stop)
+        picks = mock.patch.object(M, "choices", return_value={"draft": ["auto", "dfly2", "none"], "images": False})
+        picks.start()
+        self.addCleanup(picks.stop)
+        cfg = M.apply(M.read(hy4_cfg(self.d)), {"draft": "dfly2"})
+        two = M.apply(cfg, {"parallel": 2})
+        self.assertEqual((M.flag(two["args"], "--parallel"), M.settings_of(two)["parallel"]), ("2", 2))
+        self.assertEqual(sorted(M.apply(two, {})["args"]), sorted(two["args"]))   # (a save writes the drafter last)
+        for n in range(1, 9):
+            self.assertEqual(M.settings_of(M.apply(cfg, {"parallel": n}))["parallel"], n)
+        with self.assertRaisesRegex(ValueError, "Answers at once"):
+            M.apply(cfg, {"parallel": 9})
+        self.assertEqual(M.flag(M.apply(two, {"draft": "auto"})["args"], "--parallel"), "2")
+        self.assertEqual(M.flag(M.apply(two, {"parallel": 1})["args"], "--parallel"), "1")
+        self.assertEqual(M.flag(M.apply(two, {"gpus": [0]})["args"], "--parallel"), "2")
+        for patch in ({"gpus": [0, 1, 2]}, {"draft": "none"}, {"gpus": [0], "draft": "none"}):
+            with self.assertRaisesRegex(ValueError, "one or two NVIDIA GPUs and the DFly2"):
+                M.apply(two, patch)
+        with self.assertRaisesRegex(ValueError, "two NVIDIA GPUs"):
+            M.apply({**cfg, "backend": "hip"}, {"parallel": 2})
 
     def test_hy4_tensor_parallel_auto_round_trip(self):
         """#1249: Hy4-Flash shows tp "auto"; saving it (or going back to it) writes no --tp, a number writes one."""
@@ -1002,6 +1028,37 @@ class Settings(unittest.TestCase):
         with mock.patch.object(maya, "hy4_room_measure", side_effect=ValueError):
             self.assertIsNone(M.hy4_room_measured({}, {}, {}))
 
+    def test_hy4_need_counts_the_drafter_where_it_runs(self):
+        """The VRAM the page shows has the pack's DFly2 drafter in it where the engine runs it: one card, or two NVIDIA
+        ones, with the --drafting auto the setup writes.  On two, where it does not fit beside the rest the engine
+        starts without it: the same contexts are offered as without the drafter."""
+        import maya
+        p = hy4_cfg(self.d)
+        base = json.loads(p.read_text())
+        base["installer"].update(layout="standard", hy4_quant="maya-xs")
+        args = ["--pack", M.flag(base["args"], "--pack"), "--max-context", "32768"]
+        g, auto = maya.hy4_dfly2_gib("maya-xs"), ["--drafting", "auto"]
+        self.assertGreater(g, 0.5)
+
+        def room(n, gib, backend, more, has):
+            cards = [{"index": i, "name": "x", "vram_gb": gib} for i in range(n)]
+            with mock.patch.object(M, "machine_gpus", return_value=cards), \
+                    mock.patch.object(M, "hy4_has_mtp", return_value=False), \
+                    mock.patch.object(M, "hy4_has_dfly2", return_value=has), \
+                    mock.patch.object(M, "hy4_ram_gb", return_value=64.0), \
+                    mock.patch.object(M, "hy4_used", side_effect=lambda gpus: {i: 76 for i in gpus}):
+                r = M.hy4_room(dict(base, args=args + more, gpu=list(range(n)), backend=backend))
+                return r["contexts"], r["contexts_q8"], {c: r["need"](c) for c in r["contexts"]}, r["usable"]
+        for n, backend, more, counted in ((1, "cuda", auto, True), (2, "cuda", auto, True), (2, "hip", auto, False),
+                                          (3, "cuda", auto, False), (3, "cuda", ["--dfly2"], True)):
+            need = [room(n, 24.0, backend, more, has)[2][32768] for has in (True, False)]
+            self.assertAlmostEqual(need[0] - need[1], g if counted else 0.0, msg=(n, backend, more))
+        (ctx, q8, need, usable), bare = room(2, 6.0, "cuda", auto, True), room(2, 6.0, "cuda", auto, False)
+        self.assertEqual((ctx, q8), bare[:2])
+        self.assertLessEqual(max(need.values()), usable)
+        self.assertAlmostEqual(need[32768] - bare[2][32768], g)        # (beside it: counted)
+        self.assertAlmostEqual(need[262144], bare[2][262144])          # (no room there: no drafts)
+
     def test_hy4_contexts_that_fit(self):
         """Hy4-Flash's context on the Models page: only what fits the config's cards by its layout's plan, as the
         setup works it out (maya.py's hy4_fit) - the engine has no RAM fallback for these parts and stops at its
@@ -1225,6 +1282,22 @@ console.log(JSON.stringify(r));"""
                                                   "word": True, "ctxAuto": True, "other": True,
                                                   "dec": False, "decBad": True})
 
+    def test_fewer_answers_at_once_than_asked_for_is_said(self):
+        import re
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        src = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
+        script = re.search(r"function fewerAtOnce\(.*?\n\}", src, re.S).group(0) + """
+const a = {serving: 3, requested: 8, notes: ["why", "more"]}, all = {serving: 8, requested: 8, notes: []};
+console.log(JSON.stringify([fewerAtOnce(true, false, a), fewerAtOnce(true, false, {serving: 1, requested: 2}),
+  fewerAtOnce(true, false, all), fewerAtOnce(false, false, a), fewerAtOnce(true, true, a), fewerAtOnce(true, false, undefined)]));"""
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), ["Now 3 at once, not 8. why", "Now 1 at once, not 2.", None, None, None, None])
+
 
 class Served(unittest.TestCase):
     """The server on the mock engine, its config beside another model's."""
@@ -1270,6 +1343,7 @@ class Page(Served):
         s, b = self.req("GET", "/api/models")
         self.assertEqual((s, b["running"], b["restarts"], len(b["models"])), (200, self.cfg.name, False, 2))
         self.assertTrue(next(m for m in b["models"] if m["file"] == self.cfg.name)["running"])
+        self.assertEqual(b["at_once"], {"serving": 1, "requested": 1, "notes": []})
 
     def test_secrets_in_the_environment_stay_on_this_pc(self):
         """A config's HF_TOKEN / *_API_KEY reach the page masked (as the report leaves them out); a save that sends the

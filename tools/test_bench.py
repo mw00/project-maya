@@ -440,6 +440,106 @@ class BenchStandard(unittest.TestCase):
             self.assertEqual((b / "data" / "hy4-drafting.txt").read_text(), "b own")
             self.assertEqual((a / "data" / "hy4-drafting.txt").read_text(), "mtp")
 
+    ROUTE = b"# rates\nK|lane k1\t15.0\t60,177\t2026-12-11\n"
+
+    def _learned(self, t, before: bytes, after: bytes, name="hy4-prompt-route.txt", rounds=1):
+        """(this build's file in round 2, the other build's, both at the end) after round 1 rewrote `before`."""
+        a, b = Path(t) / "a", Path(t) / "b"
+        for d in (a, b):
+            (d / "data").mkdir(parents=True)
+        fa, fb = a / "data" / name, b / "data" / name
+        fa.write_bytes(before)
+        fb.write_bytes(b"b own")
+        st = MB.LearnedState(a, {}, Path(t) / "snap")
+        st.restore()
+        fa.write_bytes(after)
+        st = st.adopt({})
+        st.restore(b)
+        st.restore()
+        out = [fa.read_bytes(), fb.read_bytes()]
+        fa.write_bytes(b"whatever round 2 left")
+        st.finish()
+        return out + [fa.read_bytes(), fb.read_bytes()]
+
+    def test_lines_a_round_added_are_kept_for_the_later_rounds(self):
+        line = b"K|lane k2\t16.2\t48,169\t2026-12-12\n"
+        with tempfile.TemporaryDirectory() as t:
+            this2, other, this_end, other_end = self._learned(t, self.ROUTE, self.ROUTE + line)
+        self.assertEqual(this2, self.ROUTE + line)
+        self.assertEqual(MB._keyed_lines(other)[0], MB._keyed_lines(self.ROUTE)[0])   # (the other's own key: as it was)
+        self.assertEqual(this_end, self.ROUTE)                                        # (the user's file: byte for byte)
+        self.assertEqual(other_end, b"b own")
+
+    def test_the_other_builds_added_lines_are_its_own(self):
+        mine, theirs = b"K|lane k2\t16.2\t48\td\n", b"K|lane k3\t17.1\t49\td\n"
+        with tempfile.TemporaryDirectory() as t:
+            a, b = Path(t) / "a", Path(t) / "b"
+            for d in (a, b):
+                (d / "data").mkdir(parents=True)
+            fa, fb = a / "data" / "route.txt", b / "data" / "route.txt"
+            own, new, hot = (b / "data" / n for n in ("own.txt", "new.txt", "new.bin"))
+            fa.write_bytes(self.ROUTE)
+            fb.write_bytes(b"b own")
+            own.write_bytes(b"x\t1\n")
+            st = MB.LearnedState(a, {}, Path(t) / "snap")
+            st.restore()
+            fa.write_bytes(self.ROUTE + mine)
+            st.adopt({})
+            st.restore(b)
+            fb.write_bytes(fb.read_bytes() + theirs)
+            new.write_bytes(b"y\t2\n")
+            hot.write_bytes(b"\0\1")
+            st.adopt_other(b)
+            for _ in range(2):                   # (rounds 2 and 3, each start rewriting what it likes)
+                st.restore(b)
+                self.assertEqual(fb.read_bytes(), self.ROUTE + mine + theirs)
+                self.assertEqual((new.read_bytes(), hot.exists()), (b"y\t2\n", False))
+                fb.write_bytes(b"round")
+                st.restore()
+                self.assertEqual(fa.read_bytes(), self.ROUTE + mine)
+                fa.write_bytes(b"round")
+            st.finish()
+            self.assertEqual((fa.read_bytes(), fb.read_bytes(), own.read_bytes()), (self.ROUTE, b"b own", b"x\t1\n"))
+            self.assertEqual((new.exists(), hot.exists()), (False, False))
+
+    def test_added_lines_keep_the_files_own_bytes(self):
+        # (the engine writes its header anew and drops other comments; a file without a last newline; Windows' ends)
+        line = b"K2\t2\n"
+        for old in (b"# mine\n\nK\t1", b"# mine\r\nK\t1\r\n"):
+            got = MB.with_added_lines(old, b"# the engine's\nK\t1\n" + line)
+            self.assertTrue(got.startswith(old))
+            self.assertEqual(MB._keyed_lines(got), [("K", "K\t1"), ("K2", "K2\t2")])
+        self.assertEqual(MB.with_added_lines(b"", line), line)
+
+    def test_changed_or_removed_lines_keep_the_snapshot(self):
+        more = b"K|lane k2\t16.2\t48,169\t2026-12-12\n"
+        for after in (self.ROUTE.replace(b"15.0", b"15.5"), self.ROUTE.replace(b"15.0", b"15.5") + more, more,
+                      self.ROUTE + self.ROUTE.splitlines(True)[1].replace(b"15.0", b"15.5")):   # (a key twice)
+            with tempfile.TemporaryDirectory() as t:
+                this2, other, this_end, _ = self._learned(t, self.ROUTE, after)
+            self.assertEqual((this2, other, this_end), (self.ROUTE,) * 3)
+
+    def test_binary_and_plain_text_files_keep_the_snapshot(self):
+        for before, after in ((b"H\0\1a\tb\n", b"H\0\1a\tb\nc\td\n"), (b"\xff\tb\n", b"\xff\tb\nc\td\n"),
+                              (b"1 2 3\n", b"1 2 3\n4 5\n")):
+            with tempfile.TemporaryDirectory() as t:
+                this2, other, this_end, _ = self._learned(t, before, after, "hy4-expert-hot.bin")
+            self.assertEqual((this2, other, this_end), (before,) * 3)
+
+    def test_a_round_that_measured_is_named(self):
+        before = "INFO measured this PC once in 17 s, before the first answer (the copies 0 s, the route 17 s)"
+        while_reading = "INFO prompt route: measured on this PC while prompts are read (a chunk's experts ...)"
+        read = "INFO prompt route: by the rates measured on this PC (2026-12-12: the CPU lane 15.58 us an expert-token"
+        self.assertTrue(MB.measured_now([read, before]))
+        self.assertTrue(MB.measured_now([while_reading]))
+        self.assertTrue(MB.measured_now(["NOTE maya-ik2: measured this PC once in 9 s: drafting - off"]))
+        self.assertFalse(MB.measured_now([read, "INFO CPU lane: the 4-bit copies kept, as measured on this PC"]))
+        m, k = {"engine_lines": [before]}, {"engine_lines": [read]}
+        self.assertEqual(MB.measured_report({"this": [k, k], "other": [k]}), [])
+        self.assertIn("the later rounds did not", MB.measured_report({"this": [m, k]})[0])
+        self.assertIn("rounds 1, 2 measured", MB.measured_report({"this": [m, m]})[0])
+        self.assertIn("not comparable", MB.measured_report({"this": [k, m]})[0])
+
     def test_map_cfg_points_at_the_other_build(self):
         here, there = Path("/m/a").resolve(), Path("/m/b").resolve()
         c = MB.map_cfg({"exe": str(here / "build" / "maya"), "cwd": str(here), "args": []}, here, there)
@@ -591,6 +691,10 @@ class CompareOrder(unittest.TestCase):
                 order.append("adopt")
                 return self
 
+            def adopt_other(self, other):
+                order.append("adopt other")
+                return self
+
             def finish(self):
                 pass
 
@@ -613,7 +717,7 @@ class CompareOrder(unittest.TestCase):
                 with self.assertRaises(Stop):
                     maya.bench_compare({"exe": str(exe)}, Path(d) / "c.json", "x", 4, "here", lambda *a: "there",
                                        [], [], [], {}, "1.0", 0, [], "", 0.0, 0.0, SV)
-        self.assertEqual(order, ["this", "adopt", "other", "other", "this", "this", "other", "other", "this"])
+        self.assertEqual(order, ["this", "adopt", "other", "adopt other", "other", "this", "this", "other", "other", "this"])
 
 
 class SetupWording(unittest.TestCase):
