@@ -13893,7 +13893,23 @@ __global__ __launch_bounds__(256, 2) void mqa_flash_prefill_256_wmma_kernel(
             const int d_blk = db * 64;
             const int k0_g = j0 + lr_kv;
             const int k1_g = j0 + lr_kv + 32;
-            if constexpr (MODE == 1) {
+            if constexpr (MODE == 0) {
+                const float * k_f = reinterpret_cast<const float *>(k_cache);
+                auto load_f32_8 = [&](int kg) -> uint4 {
+                    if (kg >= max_n_vis) { return make_uint4(0u, 0u, 0u, 0u); }
+                    const float4 * p = reinterpret_cast<const float4 *>(k_f + (size_t) kg * 256u + d_blk + lc_kv);
+                    const float4 a = __ldg(p);
+                    const float4 b = __ldg(p + 1);
+                    alignas(16) __half2 h[4];
+                    h[0] = __floats2half2_rn(a.x, a.y);
+                    h[1] = __floats2half2_rn(a.z, a.w);
+                    h[2] = __floats2half2_rn(b.x, b.y);
+                    h[3] = __floats2half2_rn(b.z, b.w);
+                    return *reinterpret_cast<const uint4 *>(h);
+                };
+                *reinterpret_cast<uint4 *>(sh_KV + lr_kv * 72 + lc_kv)        = load_f32_8(k0_g);
+                *reinterpret_cast<uint4 *>(sh_KV + (lr_kv + 32) * 72 + lc_kv) = load_f32_8(k1_g);
+            } else if constexpr (MODE == 1) {
                 const __half * k_h = reinterpret_cast<const __half *>(k_cache);
                 *reinterpret_cast<uint4 *>(sh_KV + lr_kv * 72 + lc_kv) = (k0_g < max_n_vis)
                     ? __ldg(reinterpret_cast<const uint4 *>(k_h + (size_t) k0_g * 256u + d_blk + lc_kv))
@@ -13963,7 +13979,24 @@ __global__ __launch_bounds__(256, 2) void mqa_flash_prefill_256_wmma_kernel(
         for (int db = 0; db < 4; ++db) {
             const int k0_g = j0 + lr_kv;
             const int k1_g = j0 + lr_kv + 32;
-            if constexpr (MODE == 1) {
+            if constexpr (MODE == 0) {
+                const int d_blk = db * 64;
+                const float * v_f = reinterpret_cast<const float *>(v_cache);
+                auto load_f32_8 = [&](int kg) -> uint4 {
+                    if (kg >= max_n_vis) { return make_uint4(0u, 0u, 0u, 0u); }
+                    const float4 * p = reinterpret_cast<const float4 *>(v_f + (size_t) kg * 256u + d_blk + lc_kv);
+                    const float4 a = __ldg(p);
+                    const float4 b = __ldg(p + 1);
+                    alignas(16) __half2 h[4];
+                    h[0] = __floats2half2_rn(a.x, a.y);
+                    h[1] = __floats2half2_rn(a.z, a.w);
+                    h[2] = __floats2half2_rn(b.x, b.y);
+                    h[3] = __floats2half2_rn(b.z, b.w);
+                    return *reinterpret_cast<const uint4 *>(h);
+                };
+                *reinterpret_cast<uint4 *>(sh_KV + lr_kv * 72 + lc_kv)        = load_f32_8(k0_g);
+                *reinterpret_cast<uint4 *>(sh_KV + (lr_kv + 32) * 72 + lc_kv) = load_f32_8(k1_g);
+            } else if constexpr (MODE == 1) {
                 const int d_blk = db * 64;
                 const __half * v_h = reinterpret_cast<const __half *>(v_cache);
                 *reinterpret_cast<uint4 *>(sh_KV + lr_kv * 72 + lc_kv) = (k0_g < max_n_vis)
@@ -38808,12 +38841,28 @@ class cuda_backend final : public backend {
             }
             const int32_t * sel_d = do_sel ? w.sel : nullptr;
             if (mode == 3 && fast_mqa) {
-                const int s_splits = (tb >= 16) ? 1 : std::min(8, kMqaSplits);
-                float * s_scr = (s_splits > 1) ? w.mqa_part_o : nullptr;
-                seal4_attn_256(kv.seal4, w.qkv + (size_t) t0 * (size_t) qdim_loc, sel_d,
-                               tb, H_loc, 1, (int) topk_, attn_scale_, pos0, d_p, t0,
-                               do_sel, s_splits, s_scr, w.attn_out + (size_t) t0 * (size_t) adim_loc, st);
-                NCCK(cudaGetLastError());
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                static const bool no_mqa_wmma = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
+                if (!no_mqa_wmma && w.has_wmma && !do_sel && !use_d_pos0 && pos0 == 0 &&
+                    T > kVerifyWindow && tb * H_loc >= 32) {
+                    const int n_q_tot = tb * H_loc;
+                    mqa_flash_prefill_256_wmma_kernel<0><<<grid_for(n_q_tot, 32), 256, 0, st>>>(
+                        w.qkv + (size_t) t0 * (size_t) qdim_loc,
+                        reinterpret_cast<const uint8_t *>(w.k),
+                        reinterpret_cast<const uint8_t *>(w.v),
+                        w.attn_out + (size_t) t0 * (size_t) adim_loc, H_loc, tb, attn_scale_,
+                        (int) (pos0 + t0 + 1));
+                    NCCK(cudaGetLastError());
+                } else
+#endif
+                {
+                    const int s_splits = (tb >= 16) ? 1 : std::min(8, kMqaSplits);
+                    float * s_scr = (s_splits > 1) ? w.mqa_part_o : nullptr;
+                    seal4_attn_256(kv.seal4, w.qkv + (size_t) t0 * (size_t) qdim_loc, sel_d,
+                                   tb, H_loc, 1, (int) topk_, attn_scale_, pos0, d_p, t0,
+                                   do_sel, s_splits, s_scr, w.attn_out + (size_t) t0 * (size_t) adim_loc, st);
+                    NCCK(cudaGetLastError());
+                }
             } else if (fast_mqa) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma    = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
