@@ -22800,24 +22800,38 @@ class cuda_backend final : public backend {
             uint32_t mtp_vram_q = n_exp_;
             if (max_exp_pair_bytes > 0 && n_exp_ > 0) {
                 std::vector<uint64_t> dev_used_q(devs_.size(), 0);
+                // Optional explicit MTP VRAM expert quota (MAYA_NC_MTP_VRAM=0 keeps MTP experts off VRAM so trunk
+                // hit rate is untouched while CPU AVX-512 evaluates the single MTP layer from RAM/SSD).
+                const char * mtp_vram_s = std::getenv("MAYA_NC_MTP_VRAM");
+                const int mtp_vram_env = (mtp_vram_s && *mtp_vram_s) ? std::atoi(mtp_vram_s) : -1;
                 // Prioritize full VRAM residency for MTP when GPU 0's expert pool has ample headroom:
                 // auto-enable when GPU 0 already fits >=75% of its experts (so trunk hit rate is not
                 // starved on tighter 24-32 GB offloads), or >=4x MTP footprint if forced via =1.
                 const int mtp_fv_env = env_flag("MAYA_NC_MTP_FULL_VRAM");
-                const bool mtp_full_vram = (mtp_fv_env != 0) && mtp_is_moe &&
+                const bool mtp_full_vram = (mtp_vram_env < 0) && (mtp_fv_env != 0) && mtp_is_moe &&
                                            mtp_exp_bytes > 0 && vram_exp_rem[0] < dev_exp_total[0] &&
                                            (mtp_fv_env == 1
                                                 ? (vram_exp_rem[0] >= mtp_exp_bytes * 4u)
                                                 : (vram_exp_rem[0] >= mtp_exp_bytes * 4u &&
                                                    vram_exp_rem[0] * 4u >= dev_exp_total[0] * 3u));
-                const uint64_t rem0_eff = mtp_full_vram ? (vram_exp_rem[0] - mtp_exp_bytes) : vram_exp_rem[0];
-                const uint64_t tot0_eff = (mtp_full_vram && dev_exp_total[0] > mtp_exp_bytes)
-                                              ? (dev_exp_total[0] - mtp_exp_bytes)
-                                              : dev_exp_total[0];
+                const bool mtp_fixed_vram = (mtp_vram_env >= 0) && mtp_is_moe && mtp_pair_bytes > 0;
+                uint64_t mtp_reserved_vram = 0;
                 if (mtp_full_vram) {
                     mtp_vram_q = n_exp_;
-                    dev_used_q[0] += mtp_exp_bytes;
+                    mtp_reserved_vram = mtp_exp_bytes;
+                    dev_used_q[0] += mtp_reserved_vram;
+                } else if (mtp_fixed_vram) {
+                    const uint64_t fit = vram_exp_rem[0] / mtp_pair_bytes;
+                    mtp_vram_q = (uint32_t) std::min<uint64_t>({(uint64_t) n_exp_, (uint64_t) mtp_vram_env, fit});
+                    mtp_reserved_vram = (uint64_t) mtp_vram_q * mtp_pair_bytes;
+                    dev_used_q[0] += mtp_reserved_vram;
                 }
+                const uint64_t rem0_eff = (mtp_full_vram || mtp_fixed_vram)
+                                              ? (vram_exp_rem[0] > mtp_reserved_vram ? (vram_exp_rem[0] - mtp_reserved_vram) : 0ull)
+                                              : vram_exp_rem[0];
+                const uint64_t tot0_eff = ((mtp_full_vram || mtp_fixed_vram) && dev_exp_total[0] > mtp_exp_bytes)
+                                              ? (dev_exp_total[0] - mtp_exp_bytes)
+                                              : dev_exp_total[0];
                 for (uint32_t il = 0; il < n_layer_; ++il) {
                     if (m.layers[il].ffn != ffn_kind::moe) { continue; }
                     const size_t d = (size_t) layer_dev_[il];
@@ -22828,7 +22842,7 @@ class cuda_backend final : public backend {
                     }
                     const uint64_t rem_d = (d == 0) ? rem0_eff : vram_exp_rem[d];
                     const uint64_t tot_d = (d == 0) ? tot0_eff : dev_exp_total[d];
-                    if (vram_exp_rem[d] >= dev_exp_total[d] || (d == 0 && mtp_full_vram && rem_d >= tot_d)) {
+                    if (vram_exp_rem[d] >= dev_exp_total[d] || (d == 0 && (mtp_full_vram || mtp_fixed_vram) && rem_d >= tot_d)) {
                         layer_vram_q[il] = n_exp_;
                     } else if (tot_d > 0 && layer_pair_bytes[il] > 0) {
                         const uint64_t share_b = mul_div_u64(rem_d, layer_exp_bytes[il], tot_d);
@@ -22839,7 +22853,7 @@ class cuda_backend final : public backend {
                         layer_vram_q[il] = 0;
                     }
                 }
-                if (mtp_is_moe && !mtp_full_vram) {
+                if (mtp_is_moe && !mtp_full_vram && !mtp_fixed_vram) {
                     if (vram_exp_rem[0] >= dev_exp_total[0]) {
                         mtp_vram_q = n_exp_;
                     } else if (dev_exp_total[0] > 0 && mtp_pair_bytes > 0) {
@@ -22861,7 +22875,7 @@ class cuda_backend final : public backend {
                         dev_used_q[d] += layer_pair_bytes[il];
                     }
                 }
-                if (mtp_is_moe && mtp_vram_q < n_exp_ && mtp_pair_bytes > 0 &&
+                if (mtp_is_moe && !mtp_fixed_vram && mtp_vram_q < n_exp_ && mtp_pair_bytes > 0 &&
                     vram_exp_rem[0] < dev_exp_total[0] && dev_used_q[0] + mtp_pair_bytes <= vram_exp_rem[0]) {
                     ++mtp_vram_q;
                     dev_used_q[0] += mtp_pair_bytes;
@@ -23173,25 +23187,42 @@ class cuda_backend final : public backend {
                         : std::max<uint32_t>(vq, rhc);
                     return n_exp_ - cov;
                 };
+                const char * mtp_ram_s = std::getenv("MAYA_NC_MTP_RAM");
+                const int mtp_ram_env = (mtp_ram_s && *mtp_ram_s) ? std::atoi(mtp_ram_s) : -1;
+                const uint32_t mtp_need = (mtp_is_moe && !devs_[0].uma_direct && mtp_pair_bytes > 0)
+                                              ? layer_need_ram(mtp_vram_q, mtp_rh_cnt)
+                                              : 0u;
+                const bool mtp_fixed_ram = (mtp_ram_env >= 0) && (mtp_need > 0);
+                uint64_t mtp_reserved_ram = 0;
+                if (mtp_fixed_ram) {
+                    const uint64_t fit = ram_exp_rem / mtp_pair_bytes;
+                    mtp_ram_q = (uint32_t) std::min<uint64_t>({(uint64_t) mtp_need, (uint64_t) mtp_ram_env, fit});
+                    mtp_reserved_ram = (uint64_t) mtp_ram_q * mtp_pair_bytes;
+                    ram_used_q += mtp_reserved_ram;
+                }
+                const uint64_t trunk_ram_avail = (ram_exp_rem > mtp_reserved_ram) ? (ram_exp_rem - mtp_reserved_ram) : 0ull;
+                const uint64_t mtp_offload_b = (uint64_t) mtp_need * mtp_pair_bytes;
+                const uint64_t trunk_offload_b = (mtp_fixed_ram && total_offload_bytes > mtp_offload_b)
+                                                     ? (total_offload_bytes - mtp_offload_b)
+                                                     : total_offload_bytes;
                 for (uint32_t il = 0; il < n_layer_; ++il) {
                     const uint32_t need = (m.layers[il].ffn == ffn_kind::moe) ? layer_need_ram(layer_vram_q[il], layer_rh_cnt[il]) : 0u;
                     if (need > 0 && !devs_[(size_t) layer_dev_[il]].uma_direct && layer_pair_bytes[il] > 0) {
                         const uint64_t need_b = (uint64_t) need * layer_pair_bytes[il];
-                        const uint64_t share_b = mul_div_u64(ram_exp_rem, need_b, total_offload_bytes);
+                        const uint64_t share_b = trunk_offload_b > 0
+                                                     ? mul_div_u64(mtp_fixed_ram ? trunk_ram_avail : ram_exp_rem, need_b, trunk_offload_b)
+                                                     : 0ull;
                         const uint32_t q = (uint32_t) std::min<uint64_t>(need, share_b / layer_pair_bytes[il]);
                         layer_ram_q[il] = q;
                         ram_used_q += (uint64_t) q * layer_pair_bytes[il];
                     }
                 }
-                if (mtp_is_moe && !devs_[0].uma_direct && mtp_pair_bytes > 0) {
-                    const uint32_t need = layer_need_ram(mtp_vram_q, mtp_rh_cnt);
-                    if (need > 0) {
-                        const uint64_t need_b = (uint64_t) need * mtp_pair_bytes;
-                        const uint64_t share_b = mul_div_u64(ram_exp_rem, need_b, total_offload_bytes);
-                        const uint32_t q = (uint32_t) std::min<uint64_t>(need, share_b / mtp_pair_bytes);
-                        mtp_ram_q = q;
-                        ram_used_q += (uint64_t) q * mtp_pair_bytes;
-                    }
+                if (mtp_need > 0 && !mtp_fixed_ram) {
+                    const uint64_t need_b = (uint64_t) mtp_need * mtp_pair_bytes;
+                    const uint64_t share_b = mul_div_u64(ram_exp_rem, need_b, total_offload_bytes);
+                    const uint32_t q = (uint32_t) std::min<uint64_t>(mtp_need, share_b / mtp_pair_bytes);
+                    mtp_ram_q = q;
+                    ram_used_q += (uint64_t) q * mtp_pair_bytes;
                 }
                 for (uint32_t il = 0; il < n_layer_; ++il) {
                     const uint32_t need = (m.layers[il].ffn == ffn_kind::moe) ? layer_need_ram(layer_vram_q[il], layer_rh_cnt[il]) : 0u;
@@ -23202,12 +23233,9 @@ class cuda_backend final : public backend {
                         }
                     }
                 }
-                if (mtp_is_moe && !devs_[0].uma_direct && mtp_pair_bytes > 0) {
-                    const uint32_t need = layer_need_ram(mtp_vram_q, mtp_rh_cnt);
-                    if (need > 0 && mtp_ram_q < need && ram_used_q + mtp_pair_bytes <= ram_exp_rem) {
-                        ++mtp_ram_q;
-                        ram_used_q += mtp_pair_bytes;
-                    }
+                if (mtp_need > 0 && !mtp_fixed_ram && mtp_ram_q < mtp_need && ram_used_q + mtp_pair_bytes <= ram_exp_rem) {
+                    ++mtp_ram_q;
+                    ram_used_q += mtp_pair_bytes;
                 }
             }
 
@@ -31592,7 +31620,7 @@ class cuda_backend final : public backend {
         return false;
 #else
         static const bool no_pre_vram = (env_flag("MAYA_NC_NO_CUDA_PRE_VRAM") == 1);
-        return !no_pre_vram && (T <= kVerifyWindow) &&
+        return !no_pre_vram && (T <= kVerifyWindow) && (l.n_vram > 0) &&
                (l.up_table_d != nullptr) && (l.dn_table_d != nullptr) &&
                ((L_ % 256) == 0) && ((Fx_ % 256) == 0);
 #endif
@@ -36051,10 +36079,14 @@ class cuda_backend final : public backend {
             }
             launch_gemm(w, mtp_layer_.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, sst);
             launch_rmsnorm(w.final_mixed, mtp_layer_.attn_norm, w.x, (int) E_, T, sst);
+            bool mtp_cpu_early = false;
             if (mtp_layer_.ffn == ffn_kind::moe) {
                 launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_pre_exp_norm, w.shortcut, (int) E_, T, sst);
                 if (use_flag_sync && mtp_layer_.has_helper) {
                     dispatch_moe_router_and_helper(mtp_layer_, w, T, 0, sst, /*use_flag_sync=*/true, /*lead_only_capture=*/true);
+                } else if (!use_flag_sync && can_cpu_moe_early(mtp_layer_, T)) {
+                    dispatch_cpu_moe_early(mtp_layer_, w, T, sst);
+                    mtp_cpu_early = true;
                 }
             }
             run_sparse_kv(mtp_layer_, st.mtp_kv, w, pos0, T, sst, use_sel != 0, use_d_pos0, st.kv_mode);
@@ -36066,6 +36098,8 @@ class cuda_backend final : public backend {
                     launch_gemm(w, mtp_layer_.ffn_down, w.buf_a, (int) mtp_layer_.ffn_width, w.ffn_out, (int) E_, T, false, sst);
                 } else if (use_flag_sync && mtp_layer_.has_helper) {
                     finish_helper_moe(mtp_layer_, w, T, 0, sst, /*combine_add=*/true, /*use_flag_sync=*/true);
+                } else if (mtp_cpu_early) {
+                    (void) finish_cpu_moe_overlapped(mtp_layer_, w, T, sst, /*allow_fuse_ww=*/false, /*combine_add=*/true);
                 } else {
                     run_moe(mtp_layer_, w, T, sst);
                 }
