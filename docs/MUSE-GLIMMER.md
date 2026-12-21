@@ -1,17 +1,17 @@
-# Muse Glimmer 1.5 30B (maya-glimmer) — work in progress
+# Muse Glimmer 1.5 30B (maya-glimmer)
 
 Muse Glimmer 1.5 30B is Meta Superintelligence Labs' open-weight hybrid-attention model (29.6 B dense parameters plus a
 ~1.8 B ViT-G/14 perception encoder, 52 blocks: 39 sliding-window-2048 and 13 global, gated attention with GQA 32 Q / 2
 KV heads, head dim 128, SwiGLU, vocabulary 202,048, up to 1 M tokens of context, Apache-2.0).  This branch adds a Maya
 engine for it, **maya-glimmer**, and the server-side support its chat format needs.
 
-> **Status: draft PR, not finished.**  Text chat, reasoning, tool calls, streaming, prompt-prefix reuse and **DFlash2
-> speculative decoding** work on CUDA (tested on 2× RTX 3090, Q8_0, 512K context, f16 KV: ~23–24 tok/s decode plain,
+> **Status: works end to end on CUDA.**  Text chat, reasoning, tool calls, streaming, prompt-prefix reuse and
+> **DFlash2 speculative decoding** work (tested on 2× RTX 3090, Q8_0, 512K context, f16 KV: ~23–24 tok/s decode plain,
 > 58-106 tok/s decode with the drafter; up to four conversation caches are kept for switching between sessions).
 > Pictures work through the pack's vision projector (`--mmproj`): llama.cpp's `mtmd` library runs the ViT-G/14 tower in
 > the engine, on the CPU (~20 s a picture at 8 threads; nothing kept on a GPU), and the Monitor's GPU map / Speculation
-> figures come from the engine's VRAM and STAT lines.  Simultaneous conversations (more than one request decoded at a
-> time) are not implemented yet;
+> figures come from the engine's VRAM and STAT lines.  Known limits: simultaneous conversations (more than one request
+> decoded at a time) are not implemented yet;
 > the server's `thinking_budget` is deliberately not applied (no thinking cap — the effort level in the prompt decides
 > how long it reasons); `maya.py --setup` does not yet offer the model (write the config by hand, below).  Hardware
 > testers welcome — open an issue or comment on the PR.
