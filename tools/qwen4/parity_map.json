@@ -745,6 +745,7 @@
     "setting:MAYA_GLM_PROFILE_WEIGHT",
     "setting:MAYA_GLM_USAGE",
     "setting:IK2_WARM",
+    "setting:MAYA_NC_PROFILE_SAVE_S",
     "branch:maya.py:add_profile"
    ],
    "status": "planned: GPU backend (G12), 3A (an expert profile / hot seed; data/expert-profile-qwen4moe.bin from --profile-run / --profile-out, Step 9 row k); --profile is accepted and ignored on the CPU path",

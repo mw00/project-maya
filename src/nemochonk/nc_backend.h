@@ -400,6 +400,10 @@ class backend {
     // True when the last seq_append paid a one-time warmup cost (e.g. CUDA/HIP graph capture & instantiation)
     // so adaptive draft timing skips recording that spike as steady-state verify latency.
     virtual bool last_step_warmup() const { return false; }
+
+    // Write learned runtime state (such as the offload expert profile, otherwise written only at destruction)
+    // so an engine terminated without QUIT still keeps its learned placement on the next start.
+    virtual void save_learned() {}
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------
