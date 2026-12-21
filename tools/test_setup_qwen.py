@@ -318,7 +318,7 @@ class UnslothUD(unittest.TestCase):
         for name in ("qwen-ud-iq2_xs", "Qwen3.8-Flash-Next-UD-IQ2_XS", "qwen3.8-ud-iq2_xs"):
             self.assertEqual(Q.resolve(name), ("qwen", UD), name)
         self.assertEqual(Q.resolve("cyber-frost"), ("qwen", "q5_k_m"))
-        self.assertEqual(maya.QWEN_QUANTS, ("q5_k_m", UD))
+        self.assertEqual(maya.QWEN_QUANTS, ("q5_k_m", UD, "ud-q4_k_xl"))
 
     def test_model_option(self):
         a = type("A", (), {"model": "qwen-ud-iq2_xs", "mm3_quant": None, "qwen_quant": None})()
@@ -430,6 +430,86 @@ class UnslothUD(unittest.TestCase):
         self.assertTrue(dst.exists())
         self.assertTrue(os.path.samefile(src, dst))
         self.assertIn("mmproj-F16.gguf", json.loads((dst.parent / maya.VERIFIED).read_text()))
+
+
+Q4 = "ud-q4_k_xl"
+Q4_SHARDS = [f"Qwen3.8-Flash-Next-UD-Q4_K_XL-0000{i}-of-00004.gguf" for i in (1, 2, 3, 4)]
+Q4_MTP = "mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
+
+
+class UnslothQ4KXL(unittest.TestCase):
+    """unsloth's Qwen3.8-Flash-Next UD-Q4_K_XL: its names and ids, the revision- and sha256-pinned manifest, its
+    config's defaults."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(maya, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        for p in self.patches:
+           p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+           p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_names_and_ids(self):
+        self.assertEqual(Q.shown("qwen", Q4, 115.46), "Qwen-3.8-Flash-Next · unsloth UD-Q4_K_XL (115 GB)")
+        self.assertEqual(Q.config_stem("qwen", Q4), "maya-qwen-ud-q4_k_xl")
+        for name in ("qwen-ud-q4_k_xl", "Qwen3.8-Flash-Next-UD-Q4_K_XL", "qwen3.8-ud-q4_k_xl",
+                    "qwen3.8-flash-next-ud-q4-k-xl"):
+           self.assertEqual(Q.resolve(name), ("qwen", Q4), name)
+        self.assertEqual(Q.resolve("cyber-frost"), ("qwen", "q5_k_m"))
+        self.assertEqual(Q.resolve("qwen-ud-iq2_xs"), ("qwen", UD))
+
+    def test_manifest_pinned(self):
+        m = maya.qwen_entry(Q4)
+        self.assertEqual((m["repo"], m["revision"], m["folder"]),
+                        ("unsloth/Qwen3.8-Flash-Next-GGUF", "f5d175de2cf7f720d45d6064019a81fcf056e986", "UD-Q4_K_XL"))
+        self.assertEqual(list(m["files"]), Q4_SHARDS + [Q4_MTP])
+        self.assertEqual(m["files"][Q4_SHARDS[3]], 28800138432)
+        self.assertEqual(m["sha256"][Q4_SHARDS[3]],
+                         "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36")
+        for name, sha in m["sha256"].items():
+           self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
+        self.assertEqual((m["ngram"], m["mtp"]), (Q4_SHARDS[3], Q4_MTP))
+        self.assertAlmostEqual(m["memory_gb"], 83, delta=0.1)
+        # the MTP head comes from the unsloth repo root (the same file UD-IQ2_XS uses)
+        self.assertEqual(maya.file_url(m, Q4_MTP),
+                        "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/"
+                        "d96201194f103c906994f283f504209dc8d2a10c/mtp-Qwen3.8-Flash-Next-Q8_0.gguf")
+
+    def test_dir(self):
+        a = type("A", (), {"model_dir": None})()
+        d = maya.qwen_dir(a, self.d, {}, Q4)
+        self.assertEqual(d, self.d / "Qwen3.8-Flash-Next-UD-Q4_K_XL")
+
+    def test_model_option(self):
+        a = type("A", (), {"model": "qwen-ud-q4_k_xl", "mm3_quant": None, "qwen_quant": None})()
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual((a.model, a.qwen_quant), (maya.QWEN, Q4))
+
+    def test_config_defaults(self):
+        """The config: the n-gram shard memory-mapped, INT8 KV, MTP loaded, the model's own name."""
+        d = self.d / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "mtp").mkdir()
+        (pack / "mtp" / "dense.txt").write_text("x")
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
+           p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 65536,
+                                      self.d, d, None, Q4, d / Q4_SHARDS[3])
+        self.assertEqual(p.name, "maya-qwen-ud-q4_k_xl.json")
+        c = json.loads(p.read_text())
+        args = c["args"]
+        val = lambda k: args[args.index(k) + 1]   # noqa: E731
+        self.assertEqual((val("--native"), val("--ple-gguf")), (str(d / Q4_SHARDS[0]), str(d / Q4_SHARDS[3])))
+        self.assertEqual((val("--ple-io"), val("--kv")), ("mmap", "int8"))
+        self.assertEqual(c["model_name"], "qwen3.8-flash-next")
+        self.assertEqual((c["installer"]["qwen_quant"], c["installer"]["quant"]),
+                        (Q4, "Qwen3.8-Flash-Next-UD-Q4_K_XL"))
+        self.assertEqual(Q.family_of(c), "qwen")
+        self.assertEqual(Q.config_label(c), "Qwen-3.8-Flash-Next · unsloth UD-Q4_K_XL")
 
 
 if __name__ == "__main__":

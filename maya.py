@@ -807,8 +807,17 @@ QWEN_KV_BYTES = 12 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
 QWEN_UD = "ud-iq2_xs"                              # (its key: --qwen-quant, the installer record's qwen_quant)
 QWEN_UD_DIR = "Qwen3.8-Flash-Next-UD-IQ2_XS"       # (its folder in the models folder, the installer's "quant")
 QWEN_UD_MANIFEST = ROOT / "tools" / "qwen" / "download_unsloth.json"
-QWEN_UD_MODEL_NAME = "qwen3.8-flash-next"
-QWEN_QUANTS = ("q5_k_m", QWEN_UD)
+QWEN_UD_MODEL_NAME = "qwen3.8-flash-next"         # (the base model's name for both unsloth quants)
+# Qwen3.8-Flash-Next itself in unsloth's UD-Q4_K_XL GGUF (v1.2.33+): the same Qwen path, four shards (1 the metadata
+# and tokenizer, 2-3 the weights, 4 the n-gram table alone as IQ4_NL) and its MTP head as a separate GGUF (the same
+# file UD-IQ2_XS uses).  The experts are Q4_K gate/up in 47 layers (Q5_K in blk.2) with Q5_1 / Q8_0 down (the kernel
+# additions of this change); the n-gram table's format comes from the GGUF (the PleTable format dispatch).  Every
+# shard is pinned by revision, size and sha256.
+QWEN_Q4 = "ud-q4_k_xl"                             # (its key: --qwen-quant, the installer record's qwen_quant)
+QWEN_Q4_DIR = "Qwen3.8-Flash-Next-UD-Q4_K_XL"      # (its folder in the models folder, the installer's "quant")
+QWEN_Q4_MANIFEST = ROOT / "tools" / "qwen" / "download_q4_k_xl.json"
+QWEN_QUANTS = ("q5_k_m", QWEN_UD, QWEN_Q4)
+QWEN_QUANT_DIRS = {"q5_k_m": QWEN, QWEN_UD: QWEN_UD_DIR, QWEN_Q4: QWEN_Q4_DIR}
 # Hy4-Flash (v1.1.68): Tencent's tencent/Hy4-flash (hy_v4_flash, 220B with its n-gram tables: 42 layers and an MTP
 # block, MLA attention with a sliding window and 12 indexed layers, 512 experts, 16 a token, 4 hyper-connection streams,
 # Engram) on its own engine maya-hy4 (src/hy4; NVIDIA: CUDA, Linux and Windows, V100 on; AMD: HIP, Linux - a
@@ -5356,6 +5365,9 @@ def import_catalog(models: Path) -> list:
     q = tolerant(qwen_entry, QWEN_UD)
     if q:
         entry(QWEN_UD_DIR, QWEN_UD_DIR, q)
+    q = tolerant(qwen_entry, QWEN_Q4)
+    if q:
+        entry(QWEN_Q4_DIR, QWEN_Q4_DIR, q)
     h = tolerant(hy4_entry) if hy4_published(HY4_Q4) else None   # (Tencent's own Q4_K_M: its trunk, the same table)
     if h:
         entry(h["dir"], h["dir"], h)
@@ -14446,14 +14458,17 @@ def set_up_hy4(a, prev: dict) -> Path | None:
 def qwen_entry(quant: str = "q5_k_m") -> dict:
     """CYBER-FROST-3.8-PS's download (tools/qwen/download.json) as a MODELS entry (offer_download's form); quant
     QWEN_UD: unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next (tools/qwen/download_unsloth.json: its n-gram shard from Maya's
-    repo, its MTP head from the repo's top - "sources")."""
-    if quant == QWEN_UD:
-        man = read_json(QWEN_UD_MANIFEST)
+    repo, its MTP head from the repo's top - "sources"); quant QWEN_Q4: unsloth's UD-Q4_K_XL of Qwen3.8-Flash-Next
+    (tools/qwen/download_q4_k_xl.json: four shards pinned by revision and sha256, the MTP head from the repo's top)."""
+    if quant in (QWEN_UD, QWEN_Q4):
+        man_path = QWEN_UD_MANIFEST if quant == QWEN_UD else QWEN_Q4_MANIFEST
+        man = read_json(man_path)
         if not man.get("files") or not man.get("revision") or not man.get("ngram") or not man.get("mtp"):
-            fail(f"{QWEN_UD_MANIFEST} is missing or damaged",
-                 "restore it (git checkout tools/qwen/download_unsloth.json)")
+            fail(f"{man_path} is missing or damaged",
+                 f"restore it (git checkout {man_path.name})")
         src = man.get("sources") or {}
-        return {"about": f"Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF ({man.get('about', '')}); "
+        label = {QWEN_UD: "unsloth's UD-IQ2_XS", QWEN_Q4: "unsloth's UD-Q4_K_XL"}[quant]
+        return {"about": f"Qwen3.8-Flash-Next in {label} GGUF ({man.get('about', '')}); "
                          f"{man.get('license', 'the Qwen Community License')}",
                 "format": "qwen-gguf", "repo": man["repo"], "revision": man["revision"],
                 "folder": man.get("folder", ""),
@@ -14492,7 +14507,8 @@ def qwen_recommended_context(vram: float, starved: bool = False) -> int:
 
 def qwen_dir(a, models: Path, prev: dict, quant: str = "q5_k_m") -> Path:
     """The model's folder: --model-dir, else the folder of the setup before of the same files (its pack is inside it),
-    else <models folder>/CYBER-FROST-3.8-PS (unsloth's UD-IQ2_XS: <models folder>/Qwen3.8-Flash-Next-UD-IQ2_XS)."""
+    else <models folder>/CYBER-FROST-3.8-PS (unsloth's UD-IQ2_XS: <models folder>/Qwen3.8-Flash-Next-UD-IQ2_XS;
+    unsloth's UD-Q4_K_XL: <models folder>/Qwen3.8-Flash-Next-UD-Q4_K_XL)."""
     if a.model_dir:
         return Path(a.model_dir).expanduser().resolve()
     args = prev.get("args") or []
@@ -14500,7 +14516,7 @@ def qwen_dir(a, models: Path, prev: dict, quant: str = "q5_k_m") -> Path:
         d = Path(args[args.index("--native") + 1]).parent
         if d.is_dir():
             return d
-    return models / (QWEN_UD_DIR if quant == QWEN_UD else QWEN)
+    return models / QWEN_QUANT_DIRS.get(quant, QWEN)
 
 
 def link_published(dst: Path, size: int, sha: str, places: list) -> Path | None:
@@ -14533,9 +14549,9 @@ def link_published(dst: Path, size: int, sha: str, places: list) -> Path | None:
 
 
 def qwen_places(models: Path, rel: str) -> list:
-    """Where another Qwen setup keeps the file `rel` (relative to its model folder): both quants' default folders in the
+    """Where another Qwen setup keeps the file `rel` (relative to its model folder): all quants' default folders in the
     models folder and the folders of the Qwen configs here."""
-    dirs = [models / QWEN, models / QWEN_UD_DIR]
+    dirs = [models / QWEN, models / QWEN_UD_DIR, models / QWEN_Q4_DIR]
     for c in configs():
         cfg = read_json(c)
         if config_family(cfg) == "qwen" and (cfg.get("installer") or {}).get("model_dir"):
@@ -14610,7 +14626,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     """maya-cyber-frost.json (maya-cyber-frost-hip.json on AMD; unsloth's UD-IQ2_XS: maya-qwen-ud-iq2_xs.json) and its
     start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
-    that holds the n-gram table (unsloth's shard 3), else the GGUF itself."""
+    that holds the n-gram table (unsloth's shard 3 or 4), else the GGUF itself."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
@@ -14622,7 +14638,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # chunks sized from the expert cache it lends them, the expert cache sized from the free VRAM
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", "4", "--prefill",
             "auto", "--expert-cache", "auto", "--max-context", str(ctx), "--kv", QWEN_KV]
-    if quant == QWEN_UD:                               # (its n-gram table memory-mapped: the page cache, never loaded)
+    if quant in (QWEN_UD, QWEN_Q4):                   # (its n-gram table is a separate shard: memory-mapped)
         args += ["--ple-io", "mmap"]
     if profile.exists():
         args += ["--expert-profile", str(profile)]
@@ -14636,11 +14652,11 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
         put = set_vram_reserve(args, "qwen", a.vram_reserve_mib)
         ok(f"VRAM kept free beside the expert cache: {a.vram_reserve_mib} MiB ({put})")
-    inst = {"family": "qwen", "quant": QWEN_UD_DIR if quant == QWEN_UD else QWEN, "qwen_quant": quant}
+    inst = {"family": "qwen", "quant": QWEN_QUANT_DIRS.get(quant, QWEN), "qwen_quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
     cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
-           "model_name": QWEN_UD_MODEL_NAME if quant == QWEN_UD else QWEN_MODEL_NAME,
+           "model_name": (QWEN_UD_MODEL_NAME if quant in (QWEN_UD, QWEN_Q4) else QWEN_MODEL_NAME),
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
@@ -14813,11 +14829,15 @@ def choose_qwen_quant(a, prev: dict) -> str:
     rows = []
     for q in QWEN_QUANTS:
         m = qwen_entry(q)
-        rows.append((Q.shown("qwen", q, m["download_gb"]), None,
-                     "Qwen3.8-Flash-Next itself in unsloth's UD-IQ2_XS GGUF (its n-gram table from Maya's repo, its MTP "
-                     f"head, the experts in about {m['memory_gb']:.0f} GB of VRAM and RAM together)" if q == QWEN_UD else
-                     "Blackfrost-AI's cybersecurity fine-tune in peasantsmith's GGUF (Q5_K experts, all of them in about "
-                     f"{m['memory_gb']:.0f} GB of VRAM and RAM together)"))
+        about = {
+            QWEN_UD: ("Qwen3.8-Flash-Next itself in unsloth's UD-IQ2_XS GGUF (its n-gram table from Maya's repo, its MTP "
+                      "head, the experts in about {:.0f} GB of VRAM and RAM together)"),
+            QWEN_Q4: ("Qwen3.8-Flash-Next itself in unsloth's UD-Q4_K_XL GGUF (sharper than UD-IQ2_XS, the experts in "
+                      "about {:.0f} GB of VRAM and RAM together; no download when the files are already on the PC)"),
+            "q5_k_m": ("Blackfrost-AI's cybersecurity fine-tune in peasantsmith's GGUF (Q5_K experts, all of them in about "
+                       "{:.0f} GB of VRAM and RAM together)"),
+        }[q].format(m["memory_gb"])
+        rows.append((Q.shown("qwen", q, m["download_gb"]), None, about))
     pick = choose("Which Qwen3.8-Flash-Next?", ["The files to set up:"], rows, QWEN_QUANTS.index(default),
                   getattr(a, "yes", False))
     return QWEN_QUANTS[pick]
@@ -14845,7 +14865,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
              "experts - the engine reads the others from the SSD when they are routed (slower)")
     step(2, "your choices")                            # 2
     ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - " +
-       ("unsloth's GGUF of Qwen3.8-Flash-Next " if quant == QWEN_UD else "a fine-tune of Qwen3.8-Flash-Next ") +
+       ("unsloth's GGUF of Qwen3.8-Flash-Next " if quant in (QWEN_UD, QWEN_Q4) else "a fine-tune of Qwen3.8-Flash-Next ") +
        "(Qwen Community License 1.0: LICENSE.qwen-community-1.0; a Model-as-a-Service business needs Qwen's own license)")
     rec = qwen_recommended_context(vram, vram + total < m["memory_gb"])
     ctx = choose_context(a, prev_ctx, QWEN_CONTEXTS, rec)
@@ -14862,11 +14882,11 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     files = qwen_model_step(a, d, quant, models)       # 5
     if files is None:
         return None
-    ud = quant == QWEN_UD
-    pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if ud else None)   # 6
+    unsloth = quant in (QWEN_UD, QWEN_Q4)
+    pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if unsloth else None)   # 6
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models)       # 7
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"] if ud else None)                # 8
+                                 d / m["ngram"] if unsloth else None)                # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
         how = drafting_choice(a, "the MTP drafter", "10-40")
         if how != "measure":
@@ -17088,8 +17108,9 @@ def main() -> int:
                          "--model-dir: the files you have (the same as --model hy4-flash-maya-xs, hy4-flash-q4_k_m ...)")
     ap.add_argument("--qwen-quant", choices=list(QWEN_QUANTS),
                     help=f"Qwen3.8-Flash-Next's files: q5_k_m = {Q.shown('qwen', 'q5_k_m')} (peasantsmith's GGUF), "
-                         f"{QWEN_UD} = Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF (~81 GB with its vision tower; the same as --model "
-                         "qwen-ud-iq2_xs)")
+                         f"{QWEN_UD} = Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF (~81 GB; the same as --model "
+                         f"qwen-ud-iq2_xs), {QWEN_Q4} = unsloth's UD-Q4_K_XL (~115 GB of files, ~83 GB of experts; "
+                         "the same as --model qwen-ud-q4_k_xl)")
     ap.add_argument("--qwen4moe-quant", metavar="QUANT",
                     help=f"{QWEN4_SHOWN}'s files: one of unsloth's {len(Q4S.OFFERED)} GGUF quants, by its name "
                          f"({Q4S.OFFERED[0]} ... {Q4S.DEFAULT_QUANT} ... {Q4S.OFFERED[-1]}; the same as --model "
