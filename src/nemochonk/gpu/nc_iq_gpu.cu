@@ -50,6 +50,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -113,6 +114,60 @@ static bool nc_iq_fast_m1_enabled() {
 static bool nc_iq_marlin_enabled() {
     static const int on = nc_iq_env_on("MAYA_NC_MOE_MARLIN") ? 1 : 0;
     return on != 0;
+}
+
+// MARLIN table-mode diagnostic (MAYA_NC_PP_TIMING=1 or MAYA_NC_MOE_MARLIN=1 enabled): per-call
+// host-side outcome counters for launch_marlin_impl, printed every 512 calls. hit = the MARLIN
+// kernel was enqueued (caller does NOT fall back); tbl/dir split table vs contiguous modes;
+// repack = calls that enqueued a repack kernel (every table-mode call enqueues the persistent
+// repack kernel; direct mode only when host-known dirty experts exist); pool_miss = ring/pool
+// budget refusals; legacy_fb = pool_miss + other host fallbacks (the caller then runs the legacy
+// grouped dispatch). Per-expert legacy handling INSIDE the table-mode kernel (ring overflow) is
+// not host-visible and is not counted here. Zero cost when off: note() returns on the cached flag.
+static bool nc_iq_marlin_diag_enabled() {
+    static const int on = (nc_iq_env_on("MAYA_NC_MOE_MARLIN") || nc_iq_env_on("MAYA_NC_PP_TIMING")) ? 1 : 0;
+    return on != 0;
+}
+
+enum MarlinDiagKind {
+    MARLIN_DIAG_HIT_DIR = 0,
+    MARLIN_DIAG_HIT_DIR_REPACK = 1,
+    MARLIN_DIAG_HIT_TBL_REPACK = 2,
+    MARLIN_DIAG_POOL_MISS = 3,
+    MARLIN_DIAG_OTHER_FB = 4,
+};
+
+struct MarlinDiag {
+    uint64_t calls = 0;
+    uint64_t hit = 0;
+    uint64_t tbl = 0;
+    uint64_t dir = 0;
+    uint64_t repack = 0;
+    uint64_t pool_miss = 0;
+    uint64_t other_fb = 0;
+};
+
+static MarlinDiag g_marlin_diag;
+
+static void marlin_diag_note(int kind) {
+    if (!nc_iq_marlin_diag_enabled()) { return; }
+    MarlinDiag & d = g_marlin_diag;
+    ++d.calls;
+    switch (kind) {
+        case MARLIN_DIAG_HIT_DIR:        ++d.hit; ++d.dir; break;
+        case MARLIN_DIAG_HIT_DIR_REPACK: ++d.hit; ++d.dir; ++d.repack; break;
+        case MARLIN_DIAG_HIT_TBL_REPACK: ++d.hit; ++d.tbl; ++d.repack; break;
+        case MARLIN_DIAG_POOL_MISS:      ++d.pool_miss; break;
+        default:                         ++d.other_fb; break;
+    }
+    if ((d.calls % 512u) == 0u) {
+        std::fprintf(stderr,
+                     "[marlin-diag] calls=%llu hit=%llu tbl=%llu dir=%llu repack=%llu pool_miss=%llu legacy_fb=%llu\n",
+                     (unsigned long long) d.calls, (unsigned long long) d.hit, (unsigned long long) d.tbl,
+                     (unsigned long long) d.dir, (unsigned long long) d.repack,
+                     (unsigned long long) d.pool_miss, (unsigned long long) (d.pool_miss + d.other_fb));
+        std::fflush(stderr);
+    }
 }
 
 // Vec (R7) applies only to the two types whose qs words are contiguous 8 B chunks per lane.
@@ -1843,16 +1898,17 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
                                const float * wts, const int8_t * xq, const float * xd,
                                float * y, bool wave_local, cudaStream_t st) {
     if (max_u <= 0 || n_out <= 0 || n_in <= 0 || !uniq_eids || !exp_off || !sorted_pairs || !d_n_uniq || !xq || !xd || !y) {
+        marlin_diag_note(MARLIN_DIAG_OTHER_FB);
         return false;
     }
-    if ((n_out & 127) != 0 || (n_in & 255) != 0 || n_in > 4096) { return false; }
+    if ((n_out & 127) != 0 || (n_in & 255) != 0 || n_in > 4096) { marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
     if constexpr (!IS_UP) {
-        if (!wts) { return false; }
+        if (!wts) { marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
     } else {
-        if (k <= 0) { return false; }
+        if (k <= 0) { marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
     }
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { return false; }
+    if (cudaGetDevice(&dev) != cudaSuccess) { marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
     constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
     const int nb = n_in >> 8;
     const int rtiles = n_out >> 7;
@@ -1882,7 +1938,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
         eidx = (int) g_marlin_cache.size() - 1;
     }
     MarlinEntry & ent = g_marlin_cache[(size_t) eidx];
-    if (ent.failed) { return false; }
+    if (ent.failed) { marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
     ent.last_use = ++g_marlin_use_counter;
 
     const int sm_count = marlin_sm_count(dev);
@@ -1892,22 +1948,24 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
         // Sync the caller's stream so the routed-id snapshot is coherent; experts never seen
         // before are repacked once into eid-indexed slots (slot == eid). Steady state (all
         // routed eids packed) launches ONLY the fast gemv kernel — no prepare, no repack.
-        if (cudaStreamSynchronize(st) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        if (cudaStreamSynchronize(st) != cudaSuccess) { (void) cudaGetLastError(); marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
         int32_t h_nuniq = 0;
         if (cudaMemcpy(&h_nuniq, d_n_uniq, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void) cudaGetLastError();
+            marlin_diag_note(MARLIN_DIAG_OTHER_FB);
             return false;
         }
         const int nu = (h_nuniq > 0 && h_nuniq < max_u) ? (int) h_nuniq : max_u;
-        if (nu <= 0) { return true; }
+        if (nu <= 0) { marlin_diag_note(MARLIN_DIAG_HIT_DIR); return true; }
         std::vector<int32_t> h_uniq((size_t) nu);
         if (cudaMemcpy(h_uniq.data(), uniq_eids, (size_t) nu * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
             (void) cudaGetLastError();
+            marlin_diag_note(MARLIN_DIAG_OTHER_FB);
             return false;
         }
         int max_eid = 0;
         for (int32_t e : h_uniq) {
-            if (e < 0) { return false; }
+            if (e < 0) { marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
             if (e > max_eid) { max_eid = e; }
         }
         const int need_cap = max_eid + 1;
@@ -1920,17 +1978,20 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
             const uint64_t extra = (uint64_t) (need_cap - ent.pool_elems) * rep_stride;
             if (marlin_pool_total_bytes() + extra > marlin_budget_bytes() &&
                 !marlin_evict_to_fit(eidx, dev, extra)) {
+                marlin_diag_note(MARLIN_DIAG_POOL_MISS);
                 return false;  // budget: legacy path, nothing enqueued yet
             }
             uint8_t * np = nullptr;
             if (cudaMalloc(&np, (size_t) need_cap * rep_stride) != cudaSuccess) {
                 (void) cudaGetLastError();
+                marlin_diag_note(MARLIN_DIAG_OTHER_FB);
                 return false;  // retryable: a transient OOM must not poison the entry
             }
             if (ent.pool && cudaMemcpyAsync(np, ent.pool, (size_t) ent.pool_elems * rep_stride,
                                             cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
                 (void) cudaGetLastError();
                 (void) cudaFree(np);
+                marlin_diag_note(MARLIN_DIAG_OTHER_FB);
                 return false;
             }
             if (ent.pool) { (void) cudaFree(ent.pool); }
@@ -1944,6 +2005,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
                 const int ndc = marlin_pow2_at_least((int) dirty.size(), 16);
                 if (cudaMalloc(&nd, (size_t) ndc * sizeof(int32_t)) != cudaSuccess) {
                     (void) cudaGetLastError();
+                    marlin_diag_note(MARLIN_DIAG_OTHER_FB);
                     return false;
                 }
                 if (ent.dirty_d) { (void) cudaFree(ent.dirty_d); }
@@ -1953,12 +2015,13 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
             if (cudaMemcpyAsync(ent.dirty_d, dirty.data(), dirty.size() * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, st) != cudaSuccess) {
                 (void) cudaGetLastError();
+                marlin_diag_note(MARLIN_DIAG_OTHER_FB);
                 return false;
             }
             const unsigned blocks = (unsigned) dirty.size() * (unsigned) rtiles * (unsigned) nb;
             moe_iq_marlin_repack_direct_kernel<TYPE><<<blocks, 256, 0, st>>>(
                 W, expert_stride, ent.pool, ent.dirty_d, rep_stride, nb, rtiles);
-            if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+            if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
             for (int32_t e : dirty) { ent.packed_of[(size_t) e] = 1; }
         }
         static const bool carveout_once = [] {
@@ -1970,11 +2033,12 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
         int grid = 2 * sm_count;
         const int grid_cap = nu * rtiles;
         if (grid > grid_cap) { grid = grid_cap; }
-        if (grid <= 0) { return true; }
+        if (grid <= 0) { marlin_diag_note(!dirty.empty() ? MARLIN_DIAG_HIT_DIR_REPACK : MARLIN_DIAG_HIT_DIR); return true; }
         moe_iq_marlin_gemv_dp4a_kernel<TYPE, IS_UP, true, false><<<(unsigned) grid, 256, 0, st>>>(
             ent.pool, nullptr, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y,
             wave_local, rep_stride, ent.cap_exp_direct, nu, W, table, expert_stride);
-        if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
+        marlin_diag_note(!dirty.empty() ? MARLIN_DIAG_HIT_DIR_REPACK : MARLIN_DIAG_HIT_DIR);
         return true;
     }
 
@@ -1988,6 +2052,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
             cudaMalloc(&ent.counters_d, 4 * sizeof(int32_t)) != cudaSuccess) {
             (void) cudaGetLastError();
             ent.failed = true;
+            marlin_diag_note(MARLIN_DIAG_OTHER_FB);
             return false;
         }
         ent.arrays_ready = true;
@@ -1998,6 +2063,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
         const int ndc = marlin_pow2_at_least(max_u, 16);
         if (cudaMalloc(&nd, (size_t) ndc * sizeof(int32_t)) != cudaSuccess) {
             (void) cudaGetLastError();
+            marlin_diag_note(MARLIN_DIAG_OTHER_FB);
             return false;
         }
         if (ent.dirty_d) { (void) cudaFree(ent.dirty_d); }
@@ -2018,7 +2084,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
             cap0 >>= 1;
         }
         need = (uint64_t) cap0 * rep_stride;
-        if (marlin_pool_total_bytes() + need > marlin_budget_bytes()) { return false; }
+        if (marlin_pool_total_bytes() + need > marlin_budget_bytes()) { marlin_diag_note(MARLIN_DIAG_POOL_MISS); return false; }
         uint8_t * np = nullptr;
         int32_t * no = nullptr;
         if (cudaMalloc(&np, (size_t) need) != cudaSuccess ||
@@ -2026,6 +2092,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
             (void) cudaGetLastError();
             if (np) { (void) cudaFree(np); }
             if (no) { (void) cudaFree(no); }
+            marlin_diag_note(MARLIN_DIAG_OTHER_FB);
             return false;
         }
         ent.pool = np;
@@ -2034,6 +2101,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
         ent.pool_elems = cap0;
         if (cudaMemsetAsync(ent.owner_d, 0xFF, (size_t) cap0 * sizeof(int32_t), st) != cudaSuccess) {
             (void) cudaGetLastError();
+            marlin_diag_note(MARLIN_DIAG_OTHER_FB);
             return false;
         }
         if (ent.need_array_reset) {
@@ -2044,6 +2112,7 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
                 cudaMemsetAsync(ent.state_d, 0, ce * sizeof(int32_t), st) != cudaSuccess ||
                 cudaMemsetAsync(ent.counters_d, 0, 4 * sizeof(int32_t), st) != cudaSuccess) {
                 (void) cudaGetLastError();
+                marlin_diag_note(MARLIN_DIAG_OTHER_FB);
                 return false;
             }
             ent.need_array_reset = false;
@@ -2084,14 +2153,14 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
                                              ent.slots_d, ent.srcs_d, ent.table2_d, ent.state_d,
                                              ent.owner_d, ent.dirty_d, ent.counters_d, ent.cap_exp,
                                              ent.cap_slots, ent.dirty_cap, ent.pool, rep_stride);
-    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
     {
         int rep_grid = 2 * sm_count;
         if (rep_grid <= 0) { rep_grid = 1; }
         moe_iq_marlin_repack_persistent_kernel<TYPE><<<(unsigned) rep_grid, 256, 0, st>>>(
             table, ent.pool, ent.dirty_d, ent.slots_d, ent.counters_d + 1, ent.counters_d + 3,
             rep_stride, nb, rtiles);
-        if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
     }
     static const bool carveout_once = [] {
         (void) cudaFuncSetAttribute((const void *) &moe_iq_marlin_gemv_dp4a_kernel<TYPE, IS_UP, false, true>,
@@ -2102,11 +2171,12 @@ static bool launch_marlin_impl(const uint8_t * W, const uint8_t * const * table,
     int grid = 2 * sm_count;
     const int grid_cap = max_u * rtiles;
     if (grid > grid_cap) { grid = grid_cap; }
-    if (grid <= 0) { return true; }
+    if (grid <= 0) { marlin_diag_note(MARLIN_DIAG_HIT_TBL_REPACK); return true; }
     moe_iq_marlin_gemv_dp4a_kernel<TYPE, IS_UP, false, true><<<(unsigned) grid, 256, 0, st>>>(
         ent.pool, ent.table2_d, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, y,
         wave_local, rep_stride, ent.cap_exp, max_u, W, table, expert_stride);
-    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (cudaGetLastError() != cudaSuccess) { (void) cudaGetLastError(); marlin_diag_note(MARLIN_DIAG_OTHER_FB); return false; }
+    marlin_diag_note(MARLIN_DIAG_HIT_TBL_REPACK);
     return true;
 }
 

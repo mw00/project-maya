@@ -28046,21 +28046,26 @@ class cuda_backend final : public backend {
                 // PP/single-GPU chunk: run_step_batch_pp_impl reads each layer's weights once for all B rows
                 // (run_moe accounts host_vram_hits_ itself, unlike the TP dev path, so no manual tally here).
                 run_step_batch_pp_impl(chunk, B);
+                // The PP walk launches only on the legacy default stream (0) of each device: every kernel
+                // there hardcodes stream 0 / st=0, and run_moe uses copy streams that join back into st via
+                // events. DevCtx.stream is never enqueued by a PP round, so syncing it here was redundant.
                 for (size_t di = 0; di < devs_.size(); ++di) {
                     cudaSetDevice(devs_[di].runtime);
                     NCCK(cudaStreamSynchronize(0));
-                    NCCK(cudaStreamSynchronize(devs_[di].stream));
                 }
                 cudaSetDevice(devs_[0].runtime);
+                // Async D2H on stream 0 + one final sync: same source rows and destinations in the same
+                // stream order, so the bytes landing in logits_out are identical to the blocking copies.
                 for (int j = 0; j < B; ++j) {
                     SeqGpu & st = *chunk[j].st;
                     for (auto & kv : st.kv) { kv.n = chunk[j].pos0 + 1; }
                     st.len = chunk[j].pos0 + 1;
                     chunk[j].logits_out->resize((size_t) nv);
-                    NCCK(cudaMemcpy(chunk[j].logits_out->data(),
-                                    devs_[0].ws.logits + (size_t) j * (size_t) nv,
-                                    (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost));
+                    NCCK(cudaMemcpyAsync(chunk[j].logits_out->data(),
+                                         devs_[0].ws.logits + (size_t) j * (size_t) nv,
+                                         (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost, 0));
                 }
+                NCCK(cudaStreamSynchronize(0));
                 counters_.inputs += (uint64_t) B;
                 off += (size_t) B;
                 continue;
@@ -28740,6 +28745,24 @@ class cuda_backend final : public backend {
     bool ar_p2p_vmm_ = false;
     bool ar_hier_ = false;  // paired-island PHB-hierarchical AR (MAYA_NC_AR_HIER=1, tp_n_==4)
     bool pipe_p2p_ = false;
+    // MAYA_NC_PP_TIMING=1 (default off): host wall-clock segment timing for run_step_batch_pp_impl
+    // (embed/wr/gdp/sparse/moe/pipe/head) plus run_moe sub-phases (ev/bkt/vram/stage/cpu) accumulated
+    // into the pp_moe_*_ms_ fields while pp_timing_active_ is set around PP run_moe calls. Every
+    // stamp is guarded by pp_timing/pp_timing_active_, so the off path does no clock reads at all.
+    // Host segments measure launch + any host-blocking syncs inside the segment; phases enqueued
+    // back-to-back on stream 0 therefore show enqueue cost, not isolated GPU time.
+    bool pp_timing_on_ = false;
+    bool pp_timing_active_ = false;
+    bool pp_timing_pipe_logged_ = false;
+    uint64_t pp_timing_rounds_ = 0;
+    double pp_moe_ev_ms_ = 0.0;
+    double pp_moe_bkt_ms_ = 0.0;
+    double pp_moe_vram_ms_ = 0.0;
+    double pp_moe_stage_ms_ = 0.0;
+    double pp_moe_cpu_ms_ = 0.0;
+    void pp_timing_add(double * acc, std::chrono::steady_clock::time_point t0) const {
+        *acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
     bool ar_f16_ = true;
     bool tf32_ok_ = true;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
@@ -35239,6 +35262,8 @@ class cuda_backend final : public backend {
                 return;
             }
 #endif
+            const auto pp_t_ev = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
             // 1. Copy tiny routing + latent buffers D2H and record event (already done if prefill_early)
             if (!prefill_early) {
                 if (last_moe_di_ >= 0 && last_moe_di_ != l.di) {
@@ -35261,7 +35286,10 @@ class cuda_backend final : public backend {
 #else
             NCCK(cudaEventSynchronize(d.ev_pack));
 #endif
+            if (pp_timing_active_) { pp_timing_add(&pp_moe_ev_ms_, pp_t_ev); }
 
+            const auto pp_t_bkt = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
             // 3. Bucket pairs into GPU-side (tier 0 VRAM + tier 2 staged SSD) vs CPU-side (tier 1 RAM) (zero heap allocs)
             if (moe_g_cnt_.size() < (size_t) n_exp_) {
                 moe_g_cnt_.resize((size_t) n_exp_);
@@ -35387,6 +35415,7 @@ class cuda_backend final : public backend {
             flow_staged_exps_ += (uint64_t) n_stage_u;
             const uint32_t picked_u = (uint32_t) (n_gpu_u + n_cpu_u + n_stage_u);
             if (picked_u < n_exp_) { flow_skipped_exps_ += (uint64_t) (n_exp_ - picked_u); }
+            if (pp_timing_active_) { pp_timing_add(&pp_moe_bkt_ms_, pp_t_bkt); }
 
             // 4. Prepare GPU buf_a + VRAM/SSD experts (and stage sorted pairs if GPU prefill staging is active)
 #if !defined(MAYA_USE_SYCL)
@@ -35442,6 +35471,8 @@ class cuda_backend final : public backend {
                 NCCK(cudaGetLastError());
             }
 #endif
+            const auto pp_t_vram = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
             if (n_gpu_u > 0) {
 #if !defined(MAYA_USE_SYCL)
                 if (!async_meta_h2d) {
@@ -35583,6 +35614,7 @@ class cuda_backend final : public backend {
                 }
                 NCCK(cudaGetLastError());
             }
+            if (pp_timing_active_) { pp_timing_add(&pp_moe_vram_ms_, pp_t_vram); }
 #if !defined(MAYA_USE_SYCL)
             if (n_stage_u > 0 && !async_meta_h2d) {
                 NCCK(cudaMemcpyAsync(w.moe_sorted_pairs + g_tot, h_stage_pairs_, (size_t) s_tot * sizeof(int32_t),
@@ -35594,6 +35626,8 @@ class cuda_backend final : public backend {
             constexpr size_t kMetaInts = (size_t) (2 * DevCtx::kStageBatch + 2);
             const int n_banks = std::max(2, d.stage_banks);
             auto stage_enqueue_batch = [&](int b, bool parallel_copy) {
+                const auto pp_t_stage = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                          : std::chrono::steady_clock::time_point{};
                 const int bc   = std::min(DevCtx::kStageBatch, n_stage_u - b);
                 const int bank = (b / DevCtx::kStageBatch) % n_banks;
                 const bool wrapped = (b >= n_banks * DevCtx::kStageBatch);
@@ -35754,6 +35788,7 @@ class cuda_backend final : public backend {
 #endif
                 NCCK(cudaGetLastError());
                 NCCK(cudaEventRecord(d.ev_stage_done[bank], st));
+                if (pp_timing_active_) { pp_timing_add(&pp_moe_stage_ms_, pp_t_stage); }
             };
 
             // Pre-copy Bank 0 in parallel across the CPU pool BEFORE launching CPU MoE so PCIe DMA
@@ -35787,6 +35822,8 @@ class cuda_backend final : public backend {
                     up_arr[X] = moe_c_up_ptrs_[X].data();
                     dn_arr[X] = moe_c_dn_ptrs_[X].data();
                 }
+                const auto pp_t_cpu = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                        : std::chrono::steady_clock::time_point{};
                 if (l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4) {
                     nc::mxfp4_moe_cpu_batch(moe_cpu_pool_ptrs_.data(), nh, moe_cpu_scratch_,
                                             n_cpu_u, up_arr, dn_arr,
@@ -35798,6 +35835,7 @@ class cuda_backend final : public backend {
                                          moe_c_off_.data(), moe_c_toks_.data(), moe_c_wts_.data(),
                                          h_moe_lat_, h_moe_routed_, T, (int) L_, (int) Fx_);
                 }
+                if (pp_timing_active_) { pp_timing_add(&pp_moe_cpu_ms_, pp_t_cpu); }
             }
 #if !defined(MAYA_USE_SYCL)
             if (n_stage_u > 0) {
@@ -36583,6 +36621,8 @@ class cuda_backend final : public backend {
             const int n_pairs = T * (int) k_;
             const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
 
+            const auto pp_t_ev2 = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
             // 1. Kick off async D2H of router_ids on copy_stream while shared expert + latent_down run on compute stream.
             NCCK(cudaEventRecord(d.ev_rids_ready, st));
             NCCK(cudaStreamWaitEvent(d.copy_stream, d.ev_rids_ready, 0));
@@ -36596,6 +36636,9 @@ class cuda_backend final : public backend {
             shexp_done = true;
 
             NCCK(cudaEventSynchronize(d.ev_rids_done));
+            if (pp_timing_active_) { pp_timing_add(&pp_moe_ev_ms_, pp_t_ev2); }
+            const auto pp_t_bkt2 = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
             std::vector<uint8_t> seen(n_exp_, 0);
             std::vector<int32_t> vram_eids, miss_eids;
             vram_eids.reserve((size_t) std::min<int>(n_pairs, (int) n_exp_));
@@ -36607,6 +36650,7 @@ class cuda_backend final : public backend {
                 if (l.exp_tier[(size_t) eid] == 0u) { vram_eids.push_back(eid); }
                 else { miss_eids.push_back(eid); }
             }
+            if (pp_timing_active_) { pp_timing_add(&pp_moe_bkt_ms_, pp_t_bkt2); }
 
             auto stage_wave = [&](size_t w_off, size_t w_cnt, int b) {
                 if (d.sdma_buf_used[b]) {
@@ -36656,11 +36700,14 @@ class cuda_backend final : public backend {
                 d.sdma_buf_used[b] = true;
             };
 
+            const auto pp_t_vram2 = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                      : std::chrono::steady_clock::time_point{};
             if (miss_eids.empty()) {
                 launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
                                         w, w.latent, w.router_ids, w.router_wts, w.routed, T, st);
                 moe_done = true;
                 moe_reduced = true;
+                if (pp_timing_active_) { pp_timing_add(&pp_moe_vram_ms_, pp_t_vram2); }
             } else if (miss_eids.size() <= (size_t) d.sdma_slots) {
                 const int b = d.sdma_buf_cur;
                 d.sdma_buf_cur ^= 1;
@@ -36830,8 +36877,11 @@ class cuda_backend final : public backend {
                     launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
                 }
             }
+            const auto pp_t_vram3 = pp_timing_active_ ? std::chrono::steady_clock::now()
+                                                      : std::chrono::steady_clock::time_point{};
             launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
                                     w, w.latent, w.router_ids, w.router_wts, w.routed, T, st, 0, lat_bf16);
+            if (pp_timing_active_) { pp_timing_add(&pp_moe_vram_ms_, pp_t_vram3); }
         } else if (!moe_reduced) {
             moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
                 w.buf_a, w.routed, (int) L_, (int) k_);
@@ -39587,6 +39637,25 @@ class cuda_backend final : public backend {
     // output norm + LM head are the !tp_ head on device 0 (hc_head_read_/output_norm_/output_), batched
     // over all B rows into devs_[0].ws.logits. No CUDA graphs, no MTP, no ablation (guarded in step_batch).
     void run_step_batch_pp_impl(const BatchSlot * slots, int B) {
+        if (!pp_timing_pipe_logged_) {
+            pp_timing_pipe_logged_ = true;
+            pp_timing_on_ = (env_flag("MAYA_NC_PP_TIMING") == 1);
+            if (pp_timing_on_) {
+                std::fprintf(stderr, "[pp-timing] pipe_p2p_=%s (PP mode)\n", pipe_p2p_ ? "ON" : "OFF");
+            }
+        }
+        const bool pp_timing = pp_timing_on_;
+        double pp_embed_ms = 0.0, pp_wr_ms = 0.0, pp_gdp_ms = 0.0, pp_sparse_ms = 0.0;
+        double pp_moe_ms = 0.0, pp_pipe_ms = 0.0, pp_head_ms = 0.0;
+        const auto pp_round_t0 = pp_timing ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
+        if (pp_timing) {
+            pp_moe_ev_ms_ = 0.0;
+            pp_moe_bkt_ms_ = 0.0;
+            pp_moe_vram_ms_ = 0.0;
+            pp_moe_stage_ms_ = 0.0;
+            pp_moe_cpu_ms_ = 0.0;
+        }
         const size_t stream_bytes = (size_t) B * S_ * E_ * sizeof(float);
         std::vector<int32_t> toks((size_t) B);
         for (int j = 0; j < B; ++j) { toks[(size_t) j] = slots[j].token; }
@@ -39614,6 +39683,8 @@ class cuda_backend final : public backend {
             NCCK(cudaMemcpyAsync(dst_d.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, 0));
         };
 
+        const auto pp_t_embed = pp_timing ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
         // 1. Embed all B tokens once on device 0 (layers_[0].di == 0 is guarded in step_batch).
         {
             DevCtx & d = devs_[0];
@@ -39670,6 +39741,7 @@ class cuda_backend final : public backend {
             }
             NCCK(cudaGetLastError());
         }
+        if (pp_timing) { pp_timing_add(&pp_embed_ms, pp_t_embed); }
 
         // 2. Layer walk on each layer's owning device, mirroring run_layer's wide_read -> mixer ->
         // wide_write/ffn_read -> FFN structure at T = B (no early CPU/helper dispatch: run_moe runs the
@@ -39678,12 +39750,17 @@ class cuda_backend final : public backend {
         for (uint32_t il = 0; il < n_layer_; ++il) {
             LayerGpu & l = layers_[il];
             if (l.di != cur_di) {
+                const auto pp_t_pipe = pp_timing ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
                 pp_transfer(cur_di, l.di);
+                if (pp_timing) { pp_timing_add(&pp_pipe_ms, pp_t_pipe); }
                 cur_di = l.di;
             }
             DevCtx & d = devs_[(size_t) l.di];
             Workspace & w = d.ws;
             cudaSetDevice(d.runtime);
+            const auto pp_t_wr = pp_timing ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
             const bool is_moe = (l.ffn == ffn_kind::moe);
             if (is_moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
                 wide_read_rmsnorm2_kernel<<<B, 256, (size_t) (2 * E_) * sizeof(float), 0>>>(
@@ -39697,13 +39774,22 @@ class cuda_backend final : public backend {
                 }
             }
             NCCK(cudaGetLastError());
+            if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_wr); }
+            const auto pp_t_mix = pp_timing ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
             if (l.mixer == mixer_kind::gdp) {
                 run_gdp_pp_slots_dev(l, slots, B, w, 0);
             } else {
                 run_sparse_pp_slots_dev(l, slots, B, w, 0);
             }
             NCCK(cudaGetLastError());
+            if (pp_timing) {
+                if (l.mixer == mixer_kind::gdp) { pp_timing_add(&pp_gdp_ms, pp_t_mix); }
+                else                            { pp_timing_add(&pp_sparse_ms, pp_t_mix); }
+            }
             if (l.ffn != ffn_kind::none) {
+                const auto pp_t_wr2 = pp_timing ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
                 const bool fuse_ww = ((E_ & 3) == 0);
                 if (fuse_ww && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
                     wide_write_read_rmsnorm_kernel<<<B, 256, (size_t) E_ * sizeof(float), 0>>>(
@@ -39714,11 +39800,22 @@ class cuda_backend final : public backend {
                     launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, B, 0);
                 }
                 NCCK(cudaGetLastError());
+                if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_wr2); }
                 if (l.ffn == ffn_kind::dense) {
+                    const auto pp_t_dense = pp_timing ? std::chrono::steady_clock::now()
+                                                      : std::chrono::steady_clock::time_point{};
                     launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, (int) l.ffn_width, B, 0);
                     launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, B, 0);
+                    if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_dense); }
                 } else {
+                    const auto pp_t_moe = pp_timing ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
+                    pp_timing_active_ = pp_timing;
                     run_moe(l, w, B, 0, !fuse_ww, /*prefill_early=*/false);
+                    pp_timing_active_ = false;
+                    if (pp_timing) { pp_timing_add(&pp_moe_ms, pp_t_moe); }
+                    const auto pp_t_wr3 = pp_timing ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
                     if (fuse_ww) {
                         const int e4 = (int) (E_ >> 2);
                         wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) B, 1), 256, 0, 0>>>(
@@ -39726,21 +39823,48 @@ class cuda_backend final : public backend {
                     } else {
                         launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, B, 0);
                     }
+                    if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_wr3); }
                 }
             } else {
+                const auto pp_t_wr4 = pp_timing ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
                 launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, B, 0);
+                if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_wr4); }
             }
             NCCK(cudaGetLastError());
         }
 
         // 3. Head on device 0: output norm + LM head batched over all B rows.
-        if (cur_di != 0) { pp_transfer(cur_di, 0); }
+        if (cur_di != 0) {
+            const auto pp_t_pipe2 = pp_timing ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
+            pp_transfer(cur_di, 0);
+            if (pp_timing) { pp_timing_add(&pp_pipe_ms, pp_t_pipe2); }
+        }
+        const auto pp_t_head = pp_timing ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
         {
             DevCtx & d = devs_[0];
             cudaSetDevice(d.runtime);
             launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, B, 0);
             launch_gemm(d.ws, output_, d.ws.hidden, (int) E_, d.ws.logits, (int) m_.hp.n_vocab, B, false, 0);
             NCCK(cudaGetLastError());
+        }
+        if (pp_timing) {
+            pp_timing_add(&pp_head_ms, pp_t_head);
+            ++pp_timing_rounds_;
+            if (pp_timing_rounds_ == 1 || (pp_timing_rounds_ % 32u) == 0u) {
+                const double pp_wall_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_round_t0).count();
+                std::fprintf(stderr,
+                             "[pp-timing] rounds=%llu B=%d wall=%.3fms | embed=%.3f wr=%.3f gdp=%.3f "
+                             "sparse=%.3f moe=%.3f pipe=%.3f head=%.3f | moe_ev=%.3f moe_bkt=%.3f "
+                             "moe_vram=%.3f moe_stage=%.3f moe_cpu=%.3f\n",
+                             (unsigned long long) pp_timing_rounds_, B, pp_wall_ms, pp_embed_ms, pp_wr_ms,
+                             pp_gdp_ms, pp_sparse_ms, pp_moe_ms, pp_pipe_ms, pp_head_ms, pp_moe_ev_ms_,
+                             pp_moe_bkt_ms_, pp_moe_vram_ms_, pp_moe_stage_ms_, pp_moe_cpu_ms_);
+                std::fflush(stderr);
+            }
         }
     }
 
