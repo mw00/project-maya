@@ -137,6 +137,26 @@ void iq_gpu_launch_moe_down_grouped_cuda_wmma(uint32_t type, const uint8_t * W, 
                                               const float * wts, const void * x_h,
                                               float * slot_out, void * stream);
 
+// CUDA FP16 WMMA grouped MoE over LOAD-TIME-repacked MARLIN experts (Q3_K/Q4_K only, prefill):
+// same kernels with MARLIN_LAYOUT addressing [b][rowtile][128 rows][SBPAD] at pitch rep_stride
+// (validated against iq_gpu_marlin_rep_stride; requires n_out % 128 == 0). table == nullptr ->
+// contiguous eid-indexed repacked tensor at W; table entries point at repacked slots (null entry =
+// expert not resident, output untouched). Zero extra VRAM (reads the repacked buffers in place).
+// Returns false on unsupported type/shape/pitch — callers must NOT fall back to a legacy-layout
+// kernel over repacked buffers (that would read transposed weights).
+bool iq_gpu_launch_moe_up_grouped_cuda_wmma_marlin_load(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                                       uint64_t rep_stride, int n_in, int n_out, int k, int max_u,
+                                                       const int32_t * uniq_eids, const int32_t * exp_off,
+                                                       const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                                       const void * x16, const float * x16_scale,
+                                                       void * y_h, void * stream, int cap_exp = 0);
+bool iq_gpu_launch_moe_down_grouped_cuda_wmma_marlin_load(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                                         uint64_t rep_stride, int n_in, int n_out, int max_u,
+                                                         const int32_t * uniq_eids, const int32_t * exp_off,
+                                                         const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                                         const float * wts, const void * x_h,
+                                                         float * slot_out, void * stream, int cap_exp = 0);
+
 // Dequantize [n_out, n_in] IQ/K-quant matrix rows [row0 .. row0 + n_rows) into FP16 dst [n_rows, n_in],
 // multiplied by `w_scale` (for SYCL oneMKL / XMX GEMM and dense Q6_K prefill).
 // dst is a device pointer to `__half` (uint16_t storage).

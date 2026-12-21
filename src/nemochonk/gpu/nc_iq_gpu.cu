@@ -146,6 +146,7 @@ enum MarlinDiagKind {
     MARLIN_DIAG_POOL_MISS = 3,
     MARLIN_DIAG_OTHER_FB = 4,
     MARLIN_DIAG_LOAD_HIT = 5,
+    MARLIN_DIAG_WMMA_LOAD_HIT = 6,
 };
 
 struct MarlinDiag {
@@ -157,6 +158,7 @@ struct MarlinDiag {
     uint64_t pool_miss = 0;
     uint64_t other_fb = 0;
     uint64_t load_hit = 0;
+    uint64_t wmma_load_hit = 0;
 };
 
 static MarlinDiag g_marlin_diag;
@@ -171,15 +173,16 @@ static void marlin_diag_note(int kind) {
         case MARLIN_DIAG_HIT_TBL_REPACK: ++d.hit; ++d.tbl; ++d.repack; break;
         case MARLIN_DIAG_POOL_MISS:      ++d.pool_miss; break;
         case MARLIN_DIAG_LOAD_HIT:       ++d.hit; ++d.load_hit; break;
+        case MARLIN_DIAG_WMMA_LOAD_HIT:  ++d.hit; ++d.load_hit; ++d.wmma_load_hit; break;
         default:                         ++d.other_fb; break;
     }
     if ((d.calls % 512u) == 0u) {
         std::fprintf(stderr,
-                     "[marlin-diag] calls=%llu hit=%llu tbl=%llu dir=%llu repack=%llu pool_miss=%llu legacy_fb=%llu load_hit=%llu\n",
+                     "[marlin-diag] calls=%llu hit=%llu tbl=%llu dir=%llu repack=%llu pool_miss=%llu legacy_fb=%llu load_hit=%llu wmma_load_hit=%llu\n",
                      (unsigned long long) d.calls, (unsigned long long) d.hit, (unsigned long long) d.tbl,
                      (unsigned long long) d.dir, (unsigned long long) d.repack,
                      (unsigned long long) d.pool_miss, (unsigned long long) (d.pool_miss + d.other_fb),
-                     (unsigned long long) d.load_hit);
+                     (unsigned long long) d.load_hit, (unsigned long long) d.wmma_load_hit);
         std::fflush(stderr);
     }
 }
@@ -2686,7 +2689,12 @@ __device__ __forceinline__ void iq_unpack_16_to_f16(const uint8_t * __restrict__
     iq_unpack_16_to_f16_d<TYPE, UseSmemTab, Vec>(blk, s_tab, d_raw, dmin_raw, ib, hb, dst16);
 }
 
-template <uint32_t TYPE, int TAB_WORDS, bool IS_UP, bool Vec = false>
+// MARLIN_LAYOUT=true: expert buffers are load-time-repacked MARLIN tiles [b256][rowtile][128 rows]
+// [SBPAD] (TYPE must be Q3_K/Q4_K); expert_stride then carries rep_stride and each super-block is
+// addressed as exp_base + ((b256*rtiles + (row>>7)) * 128*SBPAD + (row&127)*SBPAD), row = gr_w.
+// The super-block bytes themselves are verbatim legacy bytes in the first B of SBPAD, so the
+// existing scale/decode helpers are reused unchanged. Requires n_out % 128 == 0 (host-gated).
+template <uint32_t TYPE, int TAB_WORDS, bool IS_UP, bool Vec = false, bool MARLIN_LAYOUT = false>
 __global__ __launch_bounds__(256, 2) void moe_iq_grouped_cuda_wmma_k64_kernel(
         const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
         uint64_t expert_stride, int n_in, int n_out, int k,
@@ -2736,7 +2744,23 @@ __global__ __launch_bounds__(256, 2) void moe_iq_grouped_cuda_wmma_k64_kernel(
     const int bi   = (tid >> 1) & 1;   // 0..1 sub-block within BK=64
     const int hb   = tid & 1;          // 0..1 half sub-block (16 elems)
     const int gr_w = row0 + rr;
-    const uint8_t * w_row_ptr = (gr_w < n_out) ? (exp_base + (size_t) gr_w * rbytes) : nullptr;
+    const bool w_ok = (gr_w < n_out);
+    const uint8_t * w_row_ptr = w_ok ? (exp_base + (size_t) gr_w * rbytes) : nullptr;
+    constexpr int SBPAD_W = MARLIN_LAYOUT ? ((TYPE == T_Q3_K) ? MarlinTraits<T_Q3_K>::SBPAD
+                                                             : MarlinTraits<T_Q4_K>::SBPAD)
+                                          : 0;
+    const int rtiles_w = MARLIN_LAYOUT ? (n_out >> 7) : 0;
+    (void) rtiles_w;
+    (void) w_row_ptr;
+    auto w_blk = [&](int b) -> const uint8_t * {
+        if constexpr (MARLIN_LAYOUT) {
+            return exp_base + (((size_t) (b >> 3) * (size_t) rtiles_w + (size_t) (gr_w >> 7)) *
+                                   (size_t) (128 * SBPAD_W) +
+                               (size_t) (gr_w & 127) * (size_t) SBPAD_W);
+        } else {
+            return w_row_ptr + (size_t) (b >> 3) * (size_t) IqTraits<TYPE>::B;
+        }
+    };
     __half * wd = sm.ab.W + rr * 72 + bi * 32 + hb * 16;
 
     const int xt = tid >> 3;           // 0..31
@@ -2778,8 +2802,8 @@ __global__ __launch_bounds__(256, 2) void moe_iq_grouped_cuda_wmma_k64_kernel(
 
         float d_raw = 0.0f, dmin_raw = 0.0f;
         for (int b = 0; b < nb32; b += 2) {
-            if (w_row_ptr) {
-                const uint8_t * blk = w_row_ptr + (size_t) (b >> 3) * (size_t) IqTraits<TYPE>::B;
+            if (w_ok) {
+                const uint8_t * blk = w_blk(b);
                 if ((b & 7) == 0) {
                     iq_load_sb_scales<TYPE>(blk, d_raw, dmin_raw);
                 }
@@ -2902,7 +2926,8 @@ __global__ __launch_bounds__(256, 2) void moe_iq_grouped_cuda_wmma_k64_kernel(
 // the register loads are then in flight while the tensor cores work, instead of the single-buffered
 // load->barrier->MMA->barrier serialization. The store of the prefetched slab to smem happens only after
 // the post-MMA barrier, so the single smem tile is never overwritten early. Same math/order as the original.
-template <uint32_t TYPE, int TAB_WORDS, bool IS_UP, bool Vec = false>
+// MARLIN_LAYOUT: see moe_iq_grouped_cuda_wmma_k64_kernel.
+template <uint32_t TYPE, int TAB_WORDS, bool IS_UP, bool Vec = false, bool MARLIN_LAYOUT = false>
 __global__ __launch_bounds__(256, 2) void moe_iq_grouped_cuda_wmma_k64_db_kernel(
         const uint8_t * __restrict__ W, const uint8_t * const * __restrict__ table,
         uint64_t expert_stride, int n_in, int n_out, int k,
@@ -2952,7 +2977,23 @@ __global__ __launch_bounds__(256, 2) void moe_iq_grouped_cuda_wmma_k64_db_kernel
     const int bi   = (tid >> 1) & 1;
     const int hb   = tid & 1;
     const int gr_w = row0 + rr;
-    const uint8_t * w_row_ptr = (gr_w < n_out) ? (exp_base + (size_t) gr_w * rbytes) : nullptr;
+    const bool w_ok = (gr_w < n_out);
+    const uint8_t * w_row_ptr = w_ok ? (exp_base + (size_t) gr_w * rbytes) : nullptr;
+    constexpr int SBPAD_W = MARLIN_LAYOUT ? ((TYPE == T_Q3_K) ? MarlinTraits<T_Q3_K>::SBPAD
+                                                             : MarlinTraits<T_Q4_K>::SBPAD)
+                                          : 0;
+    const int rtiles_w = MARLIN_LAYOUT ? (n_out >> 7) : 0;
+    (void) rtiles_w;
+    (void) w_row_ptr;
+    auto w_blk = [&](int b) -> const uint8_t * {
+        if constexpr (MARLIN_LAYOUT) {
+            return exp_base + (((size_t) (b >> 3) * (size_t) rtiles_w + (size_t) (gr_w >> 7)) *
+                                   (size_t) (128 * SBPAD_W) +
+                               (size_t) (gr_w & 127) * (size_t) SBPAD_W);
+        } else {
+            return w_row_ptr + (size_t) (b >> 3) * (size_t) IqTraits<TYPE>::B;
+        }
+    };
     __half * wd = sm.ab.W + rr * 72 + bi * 32 + hb * 16;
 
     const int xt = tid >> 3;
@@ -2998,8 +3039,8 @@ __global__ __launch_bounds__(256, 2) void moe_iq_grouped_cuda_wmma_k64_db_kernel
 
         float d_raw = 0.0f, dmin_raw = 0.0f;
         auto fetch_reg = [&](int b) {
-            if (w_row_ptr) {
-                const uint8_t * blk = w_row_ptr + (size_t) (b >> 3) * (size_t) IqTraits<TYPE>::B;
+            if (w_ok) {
+                const uint8_t * blk = w_blk(b);
                 if ((b & 7) == 0) {
                     iq_load_sb_scales<TYPE>(blk, d_raw, dmin_raw);
                 }
@@ -3755,7 +3796,7 @@ void launch_down_grouped_wmma_impl(const uint8_t * W, const uint8_t * const * ta
 #endif
 
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-template <uint32_t TYPE, int TAB_WORDS, bool Vec = false>
+template <uint32_t TYPE, int TAB_WORDS, bool Vec = false, bool MARLIN_LAYOUT = false>
 void launch_up_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
                                       int n_in, int n_out, int k, int max_u,
                                       const int32_t * uniq_eids, const int32_t * exp_off,
@@ -3769,20 +3810,20 @@ void launch_up_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const *
         static const int db_attr_once = [](const void * fn) {
             (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             return 1;
-        }((const void *) &moe_iq_grouped_cuda_wmma_k64_db_kernel<TYPE, TAB_WORDS, true, Vec>);
+        }((const void *) &moe_iq_grouped_cuda_wmma_k64_db_kernel<TYPE, TAB_WORDS, true, Vec, MARLIN_LAYOUT>);
         (void) db_attr_once;
-        moe_iq_grouped_cuda_wmma_k64_db_kernel<TYPE, TAB_WORDS, true, Vec><<<grid, 256, 0, st>>>(
+        moe_iq_grouped_cuda_wmma_k64_db_kernel<TYPE, TAB_WORDS, true, Vec, MARLIN_LAYOUT><<<grid, 256, 0, st>>>(
             W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
             nullptr, x16, x16_scale, y_h, nullptr);
     } else {
-        moe_iq_grouped_cuda_wmma_k64_kernel<TYPE, TAB_WORDS, true, Vec><<<grid, 256, 0, st>>>(
+        moe_iq_grouped_cuda_wmma_k64_kernel<TYPE, TAB_WORDS, true, Vec, MARLIN_LAYOUT><<<grid, 256, 0, st>>>(
             W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
             nullptr, x16, x16_scale, y_h, nullptr);
     }
     NC_IQ_CK(cudaGetLastError());
 }
 
-template <uint32_t TYPE, int TAB_WORDS, bool Vec = false>
+template <uint32_t TYPE, int TAB_WORDS, bool Vec = false, bool MARLIN_LAYOUT = false>
 void launch_down_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const * table, uint64_t expert_stride,
                                         int n_in, int n_out, int max_u,
                                         const int32_t * uniq_eids, const int32_t * exp_off,
@@ -3794,13 +3835,13 @@ void launch_down_grouped_cuda_wmma_impl(const uint8_t * W, const uint8_t * const
         static const int db_attr_once = [](const void * fn) {
             (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             return 1;
-        }((const void *) &moe_iq_grouped_cuda_wmma_k64_db_kernel<TYPE, TAB_WORDS, false, Vec>);
+        }((const void *) &moe_iq_grouped_cuda_wmma_k64_db_kernel<TYPE, TAB_WORDS, false, Vec, MARLIN_LAYOUT>);
         (void) db_attr_once;
-        moe_iq_grouped_cuda_wmma_k64_db_kernel<TYPE, TAB_WORDS, false, Vec><<<grid, 256, 0, st>>>(
+        moe_iq_grouped_cuda_wmma_k64_db_kernel<TYPE, TAB_WORDS, false, Vec, MARLIN_LAYOUT><<<grid, 256, 0, st>>>(
             W, table, expert_stride, n_in, n_out, 1, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
             wts, x_h, nullptr, nullptr, slot_out);
     } else {
-        moe_iq_grouped_cuda_wmma_k64_kernel<TYPE, TAB_WORDS, false, Vec><<<grid, 256, 0, st>>>(
+        moe_iq_grouped_cuda_wmma_k64_kernel<TYPE, TAB_WORDS, false, Vec, MARLIN_LAYOUT><<<grid, 256, 0, st>>>(
             W, table, expert_stride, n_in, n_out, 1, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
             wts, x_h, nullptr, nullptr, slot_out);
     }
@@ -4239,6 +4280,105 @@ void iq_gpu_launch_moe_down_grouped_cuda_wmma(uint32_t type, const uint8_t * W, 
     (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
     (void) wts; (void) x_h; (void) slot_out; (void) stream;
     throw nc::error("nc_iq_gpu: CUDA WMMA grouped IQ kernel called on non-CUDA backend");
+#endif
+}
+
+// Load-time MARLIN WMMA (prefill T >= 32 over repacked Q3_K/Q4_K experts): same FP16 WMMA grouped
+// kernels with MARLIN_LAYOUT=true; rep_stride is validated against the canonical pitch so a legacy
+// buffer can never be misread through this entry. cap_exp is accepted for symmetry with the dp4a
+// marlin-load launchers (the WMMA kernels trust uniq_eids < cap_exp, guaranteed by the caller's
+// moe_group_kernel bound, and skip null table entries exactly like the legacy WMMA kernels).
+static bool marlin_wmma_validate(uint32_t type, uint64_t rep_stride, int n_in, int n_out) {
+    if (type != T_Q3_K && type != T_Q4_K) { return false; }
+    if (n_in <= 0 || (n_in & 255) != 0 || n_out <= 0 || (n_out & 127) != 0) { return false; }
+    return rep_stride != 0 && rep_stride == iq_gpu_marlin_rep_stride(type, n_in, n_out);
+}
+
+bool iq_gpu_launch_moe_up_grouped_cuda_wmma_marlin_load(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                                       uint64_t rep_stride, int n_in, int n_out, int k, int max_u,
+                                                       const int32_t * uniq_eids, const int32_t * exp_off,
+                                                       const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                                       const void * x16, const float * x16_scale,
+                                                       void * y_h, void * stream, int cap_exp) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    (void) cap_exp;
+    if (max_u <= 0 || k <= 0 || n_out <= 0 || n_in <= 0) { return false; }
+    if (!marlin_wmma_validate(type, rep_stride, n_in, n_out)) { return false; }
+    if (!table && !W) { return false; }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const bool vec = nc_iq_vec_unpack_enabled();
+    if (type == T_Q3_K) {
+        if (vec) {
+            launch_up_grouped_cuda_wmma_impl<T_Q3_K, IqTraits<T_Q3_K>::TAB, true, true>(
+                W, table, rep_stride, n_in, n_out, k, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                reinterpret_cast<const __half *>(x16), x16_scale, reinterpret_cast<__half *>(y_h), st);
+        } else {
+            launch_up_grouped_cuda_wmma_impl<T_Q3_K, IqTraits<T_Q3_K>::TAB, false, true>(
+                W, table, rep_stride, n_in, n_out, k, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                reinterpret_cast<const __half *>(x16), x16_scale, reinterpret_cast<__half *>(y_h), st);
+        }
+    } else {
+        if (vec) {
+            launch_up_grouped_cuda_wmma_impl<T_Q4_K, IqTraits<T_Q4_K>::TAB, true, true>(
+                W, table, rep_stride, n_in, n_out, k, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                reinterpret_cast<const __half *>(x16), x16_scale, reinterpret_cast<__half *>(y_h), st);
+        } else {
+            launch_up_grouped_cuda_wmma_impl<T_Q4_K, IqTraits<T_Q4_K>::TAB, false, true>(
+                W, table, rep_stride, n_in, n_out, k, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                reinterpret_cast<const __half *>(x16), x16_scale, reinterpret_cast<__half *>(y_h), st);
+        }
+    }
+    marlin_diag_note(MARLIN_DIAG_WMMA_LOAD_HIT);
+    return true;
+#else
+    (void) type; (void) W; (void) table; (void) rep_stride; (void) n_in; (void) n_out; (void) k; (void) max_u;
+    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
+    (void) x16; (void) x16_scale; (void) y_h; (void) stream; (void) cap_exp;
+    return false;
+#endif
+}
+
+bool iq_gpu_launch_moe_down_grouped_cuda_wmma_marlin_load(uint32_t type, const uint8_t * W, const uint8_t * const * table,
+                                                         uint64_t rep_stride, int n_in, int n_out, int max_u,
+                                                         const int32_t * uniq_eids, const int32_t * exp_off,
+                                                         const int32_t * sorted_pairs, const int32_t * d_n_uniq,
+                                                         const float * wts, const void * x_h,
+                                                         float * slot_out, void * stream, int cap_exp) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    (void) cap_exp;
+    if (max_u <= 0 || n_out <= 0 || n_in <= 0) { return false; }
+    if (!marlin_wmma_validate(type, rep_stride, n_in, n_out)) { return false; }
+    if (!table && !W) { return false; }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const bool vec = nc_iq_vec_unpack_enabled();
+    if (type == T_Q3_K) {
+        if (vec) {
+            launch_down_grouped_cuda_wmma_impl<T_Q3_K, IqTraits<T_Q3_K>::TAB, true, true>(
+                W, table, rep_stride, n_in, n_out, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts,
+                reinterpret_cast<const __half *>(x_h), slot_out, st);
+        } else {
+            launch_down_grouped_cuda_wmma_impl<T_Q3_K, IqTraits<T_Q3_K>::TAB, false, true>(
+                W, table, rep_stride, n_in, n_out, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts,
+                reinterpret_cast<const __half *>(x_h), slot_out, st);
+        }
+    } else {
+        if (vec) {
+            launch_down_grouped_cuda_wmma_impl<T_Q4_K, IqTraits<T_Q4_K>::TAB, true, true>(
+                W, table, rep_stride, n_in, n_out, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts,
+                reinterpret_cast<const __half *>(x_h), slot_out, st);
+        } else {
+            launch_down_grouped_cuda_wmma_impl<T_Q4_K, IqTraits<T_Q4_K>::TAB, false, true>(
+                W, table, rep_stride, n_in, n_out, max_u, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts,
+                reinterpret_cast<const __half *>(x_h), slot_out, st);
+        }
+    }
+    marlin_diag_note(MARLIN_DIAG_WMMA_LOAD_HIT);
+    return true;
+#else
+    (void) type; (void) W; (void) table; (void) rep_stride; (void) n_in; (void) n_out; (void) max_u;
+    (void) uniq_eids; (void) exp_off; (void) sorted_pairs; (void) d_n_uniq;
+    (void) wts; (void) x_h; (void) slot_out; (void) stream; (void) cap_exp;
+    return false;
 #endif
 }
 

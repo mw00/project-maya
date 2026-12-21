@@ -20866,6 +20866,12 @@ struct DevCtx {
     cudaStream_t copy_d2h_stream = nullptr;
     cudaStream_t copy_h2d_stream = nullptr;
     cudaEvent_t  ev_pack = nullptr;
+    // MAYA_NC_PP_GPU_TIMING=1 (diagnostic): per-device ring of same-device CUDA events recorded on
+    // stream 0 at PP layer boundaries / run_moe sub-points; pp_gpu_seg[i] is the segment ENDING at
+    // mark i (or -1 for layer_begin). Read back once per round by pp_gpu_readback_round().
+    std::vector<cudaEvent_t> pp_gpu_ev;
+    std::vector<int>         pp_gpu_seg;
+    int                      pp_gpu_n = 0;
     cudaEvent_t  ev_ids = nullptr;
     cudaEvent_t  ev_vram_meta = nullptr;
     cudaEvent_t  ev_moe_start = nullptr;
@@ -27499,6 +27505,8 @@ class cuda_backend final : public backend {
             if (d.copy_d2h_stream) { cudaStreamDestroy(d.copy_d2h_stream); d.copy_d2h_stream = nullptr; }
             if (d.copy_h2d_stream) { cudaStreamDestroy(d.copy_h2d_stream); d.copy_h2d_stream = nullptr; }
             if (d.ev_pack) { cudaEventDestroy(d.ev_pack); d.ev_pack = nullptr; }
+            for (cudaEvent_t e : d.pp_gpu_ev) { if (e) { cudaEventDestroy(e); } }
+            d.pp_gpu_ev.clear(); d.pp_gpu_seg.clear(); d.pp_gpu_n = 0;
             if (d.ev_ids) { cudaEventDestroy(d.ev_ids); d.ev_ids = nullptr; }
             if (d.ev_vram_meta) { cudaEventDestroy(d.ev_vram_meta); d.ev_vram_meta = nullptr; }
             if (d.ev_moe_start) { cudaEventDestroy(d.ev_moe_start); d.ev_moe_start = nullptr; }
@@ -28962,6 +28970,73 @@ class cuda_backend final : public backend {
     // Host segments measure launch + any host-blocking syncs inside the segment; phases enqueued
     // back-to-back on stream 0 therefore show enqueue cost, not isolated GPU time.
     bool pp_timing_on_ = false;
+    // MAYA_NC_PP_GPU_TIMING=1 (default off, independent of PP_TIMING): same-device CUDA-event
+    // timing of the PP layer walk. Marks are recorded on stream 0 at layer boundaries and at
+    // run_moe sub-points (router / shared / marlin up / requant / down); an interval's elapsed
+    // time is attributed to the segment ENDING at its second mark, so host-enqueue gaps while the
+    // stream is starved appear in the following segment. Read back at round end (one sync of each
+    // PP device's stream 0 per round — diagnostic only, never enable for benchmarks).
+    enum PpGpuSeg : int {
+        PP_GPU_WR_READ = 0, PP_GPU_GDP = 1, PP_GPU_SPARSE = 2, PP_GPU_WR2 = 3,
+        PP_GPU_ROUTER = 4, PP_GPU_SHARED = 5, PP_GPU_UP = 6, PP_GPU_REQUANT = 7,
+        PP_GPU_DOWN = 8, PP_GPU_FFN_REST = 9, PP_GPU_DENSE = 10, PP_GPU_WW_POST = 11,
+        PP_GPU_NSEG = 12,
+    };
+    bool     pp_gpu_on_ = false;
+    uint64_t pp_gpu_rounds_ = 0;
+    double   pp_gpu_ms_[PP_GPU_NSEG] = {};
+    void pp_gpu_mark(DevCtx & d, cudaStream_t st, int seg) {
+        if (!pp_gpu_on_) { return; }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (d.pp_gpu_n >= 8192) { return; }
+        if ((size_t) d.pp_gpu_n >= d.pp_gpu_ev.size()) {
+            cudaEvent_t e = nullptr;
+            if (cudaEventCreateWithFlags(&e, 0) != cudaSuccess) { (void) cudaGetLastError(); return; }
+            d.pp_gpu_ev.push_back(e);
+            d.pp_gpu_seg.push_back(-1);
+        }
+        d.pp_gpu_seg[(size_t) d.pp_gpu_n] = seg;
+        (void) cudaEventRecord(d.pp_gpu_ev[(size_t) d.pp_gpu_n], st);
+        ++d.pp_gpu_n;
+#else
+        (void) d; (void) st; (void) seg;
+#endif
+    }
+    void pp_gpu_readback_round() {
+        if (!pp_gpu_on_) { return; }
+        ++pp_gpu_rounds_;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        for (DevCtx & d : devs_) {
+            if (d.pp_gpu_n <= 1) { d.pp_gpu_n = 0; continue; }
+            cudaSetDevice(d.runtime);
+            (void) cudaStreamSynchronize((cudaStream_t) 0);
+            for (int i = 1; i < d.pp_gpu_n; ++i) {
+                const int seg = ((size_t) i < d.pp_gpu_seg.size()) ? d.pp_gpu_seg[(size_t) i] : -1;
+                if (seg < 0 || seg >= PP_GPU_NSEG) { continue; }
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, d.pp_gpu_ev[(size_t) (i - 1)], d.pp_gpu_ev[(size_t) i]) == cudaSuccess) {
+                    pp_gpu_ms_[seg] += (double) ms;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            d.pp_gpu_n = 0;
+        }
+#endif
+        if (pp_gpu_rounds_ == 1 || (pp_gpu_rounds_ % 32u) == 0u) {
+            std::fprintf(stderr,
+                         "[pp-gpu-timing] rounds=%llu (accum since last print) | wr_read=%.3f gdp=%.3f spar=%.3f "
+                         "wr2=%.3f router=%.3f shared_d2h=%.3f up=%.3f requant=%.3f down=%.3f ffn_rest=%.3f "
+                         "dense=%.3f ww_post=%.3f ms\n",
+                         (unsigned long long) pp_gpu_rounds_, pp_gpu_ms_[PP_GPU_WR_READ], pp_gpu_ms_[PP_GPU_GDP],
+                         pp_gpu_ms_[PP_GPU_SPARSE], pp_gpu_ms_[PP_GPU_WR2], pp_gpu_ms_[PP_GPU_ROUTER],
+                         pp_gpu_ms_[PP_GPU_SHARED], pp_gpu_ms_[PP_GPU_UP], pp_gpu_ms_[PP_GPU_REQUANT],
+                         pp_gpu_ms_[PP_GPU_DOWN], pp_gpu_ms_[PP_GPU_FFN_REST], pp_gpu_ms_[PP_GPU_DENSE],
+                         pp_gpu_ms_[PP_GPU_WW_POST]);
+            std::fflush(stderr);
+            for (double & v : pp_gpu_ms_) { v = 0.0; }
+        }
+    }
     bool pp_timing_active_ = false;
     bool pp_timing_pipe_logged_ = false;
     uint64_t pp_timing_rounds_ = 0;
@@ -32597,10 +32672,11 @@ class cuda_backend final : public backend {
         float * dn_slot_out = skip_reduce ? routed_out_d : w.buf_a;
         // Load-time MARLIN (MAYA_NC_MOE_MARLIN_LOAD=1): the caller opts in ONLY when up_tbl/dn_tbl
         // are the layer's own tables (or contiguous tensors) whose VRAM experts were transposed at
-        // load. Every other path (WMMA prefill, decode dp4a, staging, helper/sdma/dec tables)
-        // would read transposed weights, so repacked tensors are routed here for ALL T (grouped
-        // MARLIN kernel; WMMA is bypassed — see report). A repacked tensor reaching this function
-        // without the opt-in is a dispatch bug: fail loudly instead of corrupting outputs.
+        // load. Every other path (legacy WMMA prefill, decode dp4a, staging, helper/sdma/dec tables)
+        // would read transposed weights, so repacked tensors are routed here for ALL T: the MARLIN
+        // WMMA kernel at T >= 32 (when WMMA is available), else the grouped MARLIN dp4a kernel.
+        // A repacked tensor reaching this function without the opt-in is a dispatch bug: fail loudly
+        // instead of corrupting outputs.
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         if ((up_m.marlin_load || dn_m.marlin_load) && !marlin_load) {
             throw error("launch_moe_experts_static: load-time MARLIN tensor reached legacy MoE dispatch");
@@ -32610,9 +32686,50 @@ class cuda_backend final : public backend {
             const int n_pairs = T * (int) k_;
             const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
             const int max_u   = std::min<int>(cap_u, n_pairs);
+            // Prefill (T >= 32): FP16 WMMA over the MARLIN layout (per-tensor: a tensor whose
+            // repack failed at load keeps the legacy WMMA path). Falls back to the dp4a MARLIN
+            // kernel below when WMMA is unavailable or the per-expert pair count is too small —
+            // the legacy prefill gate, unchanged.
+            const bool marlin_wmma_ok =
+                w.has_wmma && w.x16 != nullptr && T >= 32 && (L_ % 128) == 0 && (Fx_ % 128) == 0 &&
+                nc_iq_wmma_min_m_ok(n_pairs, cap_u, T) &&
+                (up_m.marlin_load ? iq_gpu_marlin_load_supported(up_m.type, (int) L_, (int) Fx_) : true) &&
+                (dn_m.marlin_load ? iq_gpu_marlin_load_supported(dn_m.type, (int) Fx_, (int) L_) : true);
             moe_group_kernel<<<1, 256, 0, st>>>(ids_d, n_pairs, (int) n_exp_,
                                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, up_tbl);
             NCCK(cudaGetLastError());
+            if (marlin_wmma_ok) {
+                launch_prep_x_f16(latent_d, (int) L_, w.x16, w.x16_scale, (int) L_, T, st);
+                NCCK(cudaGetLastError());
+                __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
+                if (up_m.marlin_load) {
+                    if (!iq_gpu_launch_moe_up_grouped_cuda_wmma_marlin_load(
+                            up_m.type, up_m.d, up_tbl, up_m.marlin_rep_stride, (int) L_, (int) Fx_, (int) k_, max_u,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                            w.x16, w.x16_scale, exp_up_h, st, (int) n_exp_)) {
+                        throw error("launch_moe_experts_static: MARLIN WMMA up launch failed on a repacked tensor");
+                    }
+                } else {
+                    iq_gpu_launch_moe_up_grouped_cuda_wmma(
+                        up_m.type, up_m.d, up_tbl, up_m.expert_stride, (int) L_, (int) Fx_, (int) k_, max_u,
+                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                        w.x16, w.x16_scale, exp_up_h, st);
+                }
+                if (dn_m.marlin_load) {
+                    if (!iq_gpu_launch_moe_down_grouped_cuda_wmma_marlin_load(
+                            dn_m.type, dn_m.d, dn_tbl, dn_m.marlin_rep_stride, (int) Fx_, (int) L_, max_u,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                            wts_d, exp_up_h, dn_slot_out, st, (int) n_exp_)) {
+                        throw error("launch_moe_experts_static: MARLIN WMMA down launch failed on a repacked tensor");
+                    }
+                } else {
+                    iq_gpu_launch_moe_down_grouped_cuda_wmma(
+                        dn_m.type, dn_m.d, dn_tbl, dn_m.expert_stride, (int) Fx_, (int) L_, max_u,
+                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, wts_d,
+                        exp_up_h, dn_slot_out, st);
+                }
+                NCCK(cudaGetLastError());
+            } else {
             quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
                 latent_d, (int) L_, w.xq, w.xd, (int) L_);
             NCCK(cudaGetLastError());
@@ -32627,6 +32744,7 @@ class cuda_backend final : public backend {
                                 wts_d, w.xq, w.xd, dn_slot_out, false, st, dn_m.marlin_load, dn_m.marlin_rep_stride,
                                 (int) n_exp_);
             NCCK(cudaGetLastError());
+            }
             if (skip_reduce) {
                 if (signal_flag != nullptr && signal_seq != nullptr) {
                     mixed_signal_flag_kernel<<<1, 1, 0, st>>>(signal_flag, signal_seq);
@@ -35407,6 +35525,7 @@ class cuda_backend final : public backend {
             }
 #endif
         }
+        pp_gpu_mark(devs_[(size_t) l.di], st, PP_GPU_ROUTER);
         bool moe_done = false;
         bool moe_reduced = false;
         if (cpu_moe_ && l.n_ram > 0 && l.ram_n_parts > 0 && !moe_cpu_pool_ptrs_.empty() &&
@@ -35559,6 +35678,7 @@ class cuda_backend final : public backend {
             }
             // 2. Overlap: immediately enqueue shared expert on GPU while D2H finishes and CPU prepares buckets
             launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp, w.ffn_in, w.ffn_out, (int) Fx_, T, st);
+            pp_gpu_mark(d, st, PP_GPU_SHARED);
 #if !defined(MAYA_USE_SYCL)
             const bool split_ids_sync = (prefill_early && d.ev_ids != nullptr);
             if (prefill_early) { (void) cudaStreamQuery(st); }
@@ -35770,8 +35890,9 @@ class cuda_backend final : public backend {
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 const bool g_any_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
+                // Load-time MARLIN tensors take the MARLIN-layout WMMA kernels below (per-tensor);
+                // dims %256 already imply the %128 row-tile pitch the repack requires.
                 if (w.has_wmma && T >= 32 && (!g_any_iq || ((L_ % 256) == 0 && (Fx_ % 256) == 0)) &&
-                    !l.ffn_up_exps.marlin_load && !l.ffn_down_exps.marlin_load &&
                     nc_iq_wmma_min_m_ok((int) g_tot, (int) n_gpu_u, T)) {
                     __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
                     static const bool no_moe_k64 = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
@@ -35786,12 +35907,22 @@ class cuda_backend final : public backend {
                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.x16, w.x16_scale, exp_up_h);
                         }
                         NCCK(cudaGetLastError());
+                    } else if (l.ffn_up_exps.marlin_load) {
+                        if (!iq_gpu_launch_moe_up_grouped_cuda_wmma_marlin_load(
+                                l.ffn_up_exps.type, l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.marlin_rep_stride,
+                                (int) L_, (int) Fx_, (int) k_, n_gpu_u,
+                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                                w.x16, w.x16_scale, exp_up_h, st, (int) n_exp_)) {
+                            throw error("run_moe: MARLIN WMMA up launch failed on a repacked tensor");
+                        }
+                        pp_gpu_mark(d, st, PP_GPU_UP);
                     } else {
                         iq_gpu_launch_moe_up_grouped_cuda_wmma(
                             l.ffn_up_exps.type, l.ffn_up_exps.d, l.up_table_d, l.ffn_up_exps.expert_stride,
                             (int) L_, (int) Fx_, (int) k_, n_gpu_u,
                             w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
                             w.x16, w.x16_scale, exp_up_h, st);
+                        pp_gpu_mark(d, st, PP_GPU_UP);
                     }
                     if (l.ffn_down_exps.type == T_MXFP4) {
                         if (!no_moe_k64 && (L_ % 64) == 0 && (Fx_ % 64) == 0) {
@@ -35805,12 +35936,22 @@ class cuda_backend final : public backend {
                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
                                 exp_up_h, w.buf_a);
                         }
+                    } else if (l.ffn_down_exps.marlin_load) {
+                        if (!iq_gpu_launch_moe_down_grouped_cuda_wmma_marlin_load(
+                                l.ffn_down_exps.type, l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.marlin_rep_stride,
+                                (int) Fx_, (int) L_, n_gpu_u,
+                                w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                                exp_up_h, w.buf_a, st, (int) n_exp_)) {
+                            throw error("run_moe: MARLIN WMMA down launch failed on a repacked tensor");
+                        }
+                        pp_gpu_mark(d, st, PP_GPU_DOWN);
                     } else {
                         iq_gpu_launch_moe_down_grouped_cuda_wmma(
                             l.ffn_down_exps.type, l.ffn_down_exps.d, l.dn_table_d, l.ffn_down_exps.expert_stride,
                             (int) Fx_, (int) L_, n_gpu_u,
                             w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
                             exp_up_h, w.buf_a, st);
+                        pp_gpu_mark(d, st, PP_GPU_DOWN);
                     }
                 } else
 #elif defined(MAYA_USE_HIP)
@@ -35877,9 +36018,11 @@ class cuda_backend final : public backend {
                             w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
                             w.xq, w.xd, w.exp_up, false, st, l.ffn_up_exps.marlin_load,
                             l.ffn_up_exps.marlin_rep_stride, (int) n_exp_);
+                        pp_gpu_mark(d, st, PP_GPU_UP);
                     }
                     quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (Fx_ >> 5), 8), (unsigned) n_pairs, 1u), 256, 0, st>>>(
                         w.exp_up, (int) Fx_, w.xq, w.xd, (int) Fx_);
+                    pp_gpu_mark(d, st, PP_GPU_REQUANT);
                     NCCK(cudaGetLastError());
                     if (l.ffn_down_exps.type == T_MXFP4) {
                         moe_down_slot_mxfp4_grouped_dp4a_kernel<<<dim3((unsigned) grid_for((int) L_, grp_r), (unsigned) n_gpu_u, 1u), 256, 0, st>>>(
@@ -35893,6 +36036,7 @@ class cuda_backend final : public backend {
                             w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
                             w.router_wts, w.xq, w.xd, w.buf_a, false, st, l.ffn_down_exps.marlin_load,
                             l.ffn_down_exps.marlin_rep_stride, (int) n_exp_);
+                        pp_gpu_mark(d, st, PP_GPU_DOWN);
                     }
                 }
                 NCCK(cudaGetLastError());
@@ -38932,17 +39076,56 @@ class cuda_backend final : public backend {
         const bool tp_any_iq = (l.ffn_up_exps.type != T_MXFP4 || l.ffn_down_exps.type != T_MXFP4);
         const bool tp_dim_ok = tp_any_iq ? ((L_ % 256) == 0 && (fx_loc % 256) == 0) : ((L_ % 32) == 0 && (fx_loc % 32) == 0);
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-        // Load-time MARLIN (TP contiguous shards): grouped fast launch for all T; WMMA and the
-        // decode dp4a branches below read legacy layout and must never see repacked shards.
+        // Load-time MARLIN (TP contiguous shards): MARLIN-layout WMMA at T >= 32, else the grouped
+        // MARLIN dp4a launch for all T; the legacy branches below must never see repacked shards.
         if (l.ffn_up_exps.marlin_load || l.ffn_down_exps.marlin_load) {
             if (!tp_dim_ok || n_exp_ > 512) {
                 throw error("run_moe_routed_tp_dev: load-time MARLIN shard with unsupported TP dims");
             }
             const int n_pairs = T * (int) k_;
             const int max_u   = std::min<int>((int) n_exp_, n_pairs);
+            const bool marlin_wmma_ok =
+                w.has_wmma && w.x16 != nullptr && T >= 32 && (fx_loc % 128) == 0 &&
+                nc_iq_wmma_min_m_ok(n_pairs, (int) n_exp_, T);
             moe_group_kernel<<<1, 256, 0, st>>>(w.router_ids, n_pairs, (int) n_exp_,
                                                 w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq);
             NCCK(cudaGetLastError());
+            if (marlin_wmma_ok) {
+                launch_prep_x_f16(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_, T, st);
+                NCCK(cudaGetLastError());
+                __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
+                if (l.ffn_up_exps.marlin_load) {
+                    if (!iq_gpu_launch_moe_up_grouped_cuda_wmma_marlin_load(
+                            l.ffn_up_exps.type, l.ffn_up_exps.d, nullptr, l.ffn_up_exps.marlin_rep_stride,
+                            (int) L_, (int) fx_loc, (int) k_, max_u,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                            w.x16, w.x16_scale, exp_up_h, st, (int) n_exp_)) {
+                        throw error("run_moe_routed_tp_dev: MARLIN WMMA up launch failed on a repacked shard");
+                    }
+                } else {
+                    iq_gpu_launch_moe_up_grouped_cuda_wmma(
+                        l.ffn_up_exps.type, l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride,
+                        (int) L_, (int) fx_loc, (int) k_, max_u,
+                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                        w.x16, w.x16_scale, exp_up_h, st);
+                }
+                if (l.ffn_down_exps.marlin_load) {
+                    if (!iq_gpu_launch_moe_down_grouped_cuda_wmma_marlin_load(
+                            l.ffn_down_exps.type, l.ffn_down_exps.d, nullptr, l.ffn_down_exps.marlin_rep_stride,
+                            (int) fx_loc, (int) L_, max_u,
+                            w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq,
+                            w.router_wts, exp_up_h, w.buf_a, st, (int) n_exp_)) {
+                        throw error("run_moe_routed_tp_dev: MARLIN WMMA down launch failed on a repacked shard");
+                    }
+                } else {
+                    iq_gpu_launch_moe_down_grouped_cuda_wmma(
+                        l.ffn_down_exps.type, l.ffn_down_exps.d, nullptr, l.ffn_down_exps.expert_stride,
+                        (int) fx_loc, (int) L_, max_u,
+                        w.moe_uniq_eids, w.moe_exp_off, w.moe_sorted_pairs, w.moe_n_uniq, w.router_wts,
+                        exp_up_h, w.buf_a, st);
+                }
+                NCCK(cudaGetLastError());
+            } else {
             quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 32, 0, st>>>(
                 w.latent, (int) L_, w.xq, w.xd, (int) L_);
             NCCK(cudaGetLastError());
@@ -38960,6 +39143,7 @@ class cuda_backend final : public backend {
                                 w.router_wts, w.xq, w.xd, w.buf_a, false, st, l.ffn_down_exps.marlin_load,
                                 l.ffn_down_exps.marlin_rep_stride, (int) n_exp_);
             NCCK(cudaGetLastError());
+            }
             moe_down_reduce_kernel<<<dim3((unsigned) grid_for((int) L_, 256), (unsigned) T, 1), 256, 0, st>>>(
                 w.buf_a, w.routed, (int) L_, (int) k_, (const int32_t *) nullptr, (const uint8_t * const *) nullptr);
             NCCK(cudaGetLastError());
@@ -39964,8 +40148,13 @@ class cuda_backend final : public backend {
         if (!pp_timing_pipe_logged_) {
             pp_timing_pipe_logged_ = true;
             pp_timing_on_ = (env_flag("MAYA_NC_PP_TIMING") == 1);
+            pp_gpu_on_    = (env_flag("MAYA_NC_PP_GPU_TIMING") == 1);
             if (pp_timing_on_) {
                 std::fprintf(stderr, "[pp-timing] pipe_p2p_=%s (PP mode)\n", pipe_p2p_ ? "ON" : "OFF");
+            }
+            if (pp_gpu_on_) {
+                std::fprintf(stderr, "[pp-gpu-timing] ON (MAYA_NC_PP_GPU_TIMING=1; syncs stream 0 per round)\n");
+                std::fflush(stderr);
             }
         }
         const bool pp_timing = pp_timing_on_;
@@ -40083,6 +40272,7 @@ class cuda_backend final : public backend {
             DevCtx & d = devs_[(size_t) l.di];
             Workspace & w = d.ws;
             cudaSetDevice(d.runtime);
+            pp_gpu_mark(d, (cudaStream_t) 0, -1);
             const auto pp_t_wr = pp_timing ? std::chrono::steady_clock::now()
                                            : std::chrono::steady_clock::time_point{};
             const bool is_moe = (l.ffn == ffn_kind::moe);
@@ -40098,6 +40288,7 @@ class cuda_backend final : public backend {
                 }
             }
             NCCK(cudaGetLastError());
+            pp_gpu_mark(d, (cudaStream_t) 0, PP_GPU_WR_READ);
             if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_wr); }
             const auto pp_t_mix = pp_timing ? std::chrono::steady_clock::now()
                                             : std::chrono::steady_clock::time_point{};
@@ -40107,6 +40298,7 @@ class cuda_backend final : public backend {
                 run_sparse_pp_slots_dev(l, slots, B, w, 0);
             }
             NCCK(cudaGetLastError());
+            pp_gpu_mark(d, (cudaStream_t) 0, (l.mixer == mixer_kind::gdp) ? PP_GPU_GDP : PP_GPU_SPARSE);
             if (pp_timing) {
                 if (l.mixer == mixer_kind::gdp) { pp_timing_add(&pp_gdp_ms, pp_t_mix); }
                 else                            { pp_timing_add(&pp_sparse_ms, pp_t_mix); }
@@ -40124,18 +40316,21 @@ class cuda_backend final : public backend {
                     launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, B, 0);
                 }
                 NCCK(cudaGetLastError());
+                pp_gpu_mark(d, (cudaStream_t) 0, PP_GPU_WR2);
                 if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_wr2); }
                 if (l.ffn == ffn_kind::dense) {
                     const auto pp_t_dense = pp_timing ? std::chrono::steady_clock::now()
                                                       : std::chrono::steady_clock::time_point{};
                     launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, (int) l.ffn_width, B, 0);
                     launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, B, 0);
+                    pp_gpu_mark(d, (cudaStream_t) 0, PP_GPU_DENSE);
                     if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_dense); }
                 } else {
                     const auto pp_t_moe = pp_timing ? std::chrono::steady_clock::now()
                                                     : std::chrono::steady_clock::time_point{};
                     pp_timing_active_ = pp_timing;
                     run_moe(l, w, B, 0, !fuse_ww, /*prefill_early=*/false);
+                    pp_gpu_mark(d, (cudaStream_t) 0, PP_GPU_FFN_REST);
                     pp_timing_active_ = false;
                     if (pp_timing) { pp_timing_add(&pp_moe_ms, pp_t_moe); }
                     const auto pp_t_wr3 = pp_timing ? std::chrono::steady_clock::now()
@@ -40148,12 +40343,14 @@ class cuda_backend final : public backend {
                         launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, B, 0);
                     }
                     if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_wr3); }
+                    pp_gpu_mark(d, (cudaStream_t) 0, PP_GPU_WW_POST);
                 }
             } else {
                 const auto pp_t_wr4 = pp_timing ? std::chrono::steady_clock::now()
                                                 : std::chrono::steady_clock::time_point{};
                 launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, B, 0);
                 if (pp_timing) { pp_timing_add(&pp_wr_ms, pp_t_wr4); }
+                pp_gpu_mark(d, (cudaStream_t) 0, PP_GPU_WW_POST);
             }
             NCCK(cudaGetLastError());
         }
@@ -40190,6 +40387,7 @@ class cuda_backend final : public backend {
                 std::fflush(stderr);
             }
         }
+        pp_gpu_readback_round();
     }
 
     uint32_t run_mtp_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,

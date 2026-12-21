@@ -454,6 +454,78 @@ int main() {
                         pok ? "PASS" : "FAIL");
             ok &= pok;
         }
+
+        // MARLIN-layout WMMA (prefill): legacy cuda_wmma over c.Wd vs marlin-load WMMA over the
+        // repacked tensor d_rep (same FP16 inputs). Addressing-only change -> up halves must be
+        // bit-identical; down floats use the dp4a parity tolerance.
+        if (nc::iq_gpu_device_has_cuda_wmma(0)) {
+            std::vector<uint16_t> h_x16(hx.size());
+            std::vector<float>    h_xsc((size_t) act_rows);
+            for (int r = 0; r < act_rows; ++r) {
+                float amax = 0.0f;
+                for (int i = 0; i < c.n_in; ++i) { amax = std::max(amax, std::fabs(hx[(size_t) r * (size_t) c.n_in + (size_t) i])); }
+                const float sc = (amax > 1e-4f) ? (amax / 16.0f) : 1.0f;
+                h_xsc[(size_t) r] = sc;
+                for (int i = 0; i < c.n_in; ++i) {
+                    h_x16[(size_t) r * (size_t) c.n_in + (size_t) i] =
+                        f32_to_f16(hx[(size_t) r * (size_t) c.n_in + (size_t) i] / sc);
+                }
+            }
+            DevBuf d_x16(h_x16.size() * sizeof(uint16_t));
+            DevBuf d_xsc(h_xsc.size() * sizeof(float));
+            nc::iq_gpu_h2d(d_x16.ptr, h_x16.data(), h_x16.size() * sizeof(uint16_t));
+            nc::iq_gpu_h2d(d_xsc.ptr, h_xsc.data(), h_xsc.size() * sizeof(float));
+            const size_t wmma_elems = (size_t) n_pairs * (size_t) c.n_out;
+            bool wok = true;
+            if (c.up) {
+                DevBuf d_yh_leg(wmma_elems * sizeof(uint16_t));
+                DevBuf d_yh_mar(wmma_elems * sizeof(uint16_t));
+                nc::iq_gpu_launch_moe_up_grouped_cuda_wmma(
+                    c.type, W, nullptr, c.expert_stride, c.n_in, c.n_out, k, n_uniq,
+                    (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                    (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                    d_x16.ptr, (const float *) d_xsc.ptr, d_yh_leg.ptr, nullptr);
+                wok = nc::iq_gpu_launch_moe_up_grouped_cuda_wmma_marlin_load(
+                    c.type, (const uint8_t *) d_rep.ptr, nullptr, rep_stride, c.n_in, c.n_out, k, n_uniq,
+                    (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                    (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                    d_x16.ptr, (const float *) d_xsc.ptr, d_yh_mar.ptr, nullptr, n_exp);
+                nc::iq_gpu_sync();
+                std::vector<uint16_t> h_leg16(wmma_elems), h_mar16(wmma_elems);
+                nc::iq_gpu_d2h(h_leg16.data(), d_yh_leg.ptr, wmma_elems * sizeof(uint16_t));
+                nc::iq_gpu_d2h(h_mar16.data(), d_yh_mar.ptr, wmma_elems * sizeof(uint16_t));
+                size_t ndiff = 0;
+                for (size_t i = 0; i < wmma_elems; ++i) { ndiff += (h_leg16[i] != h_mar16[i]) ? 1u : 0u; }
+                std::printf("  %-5s %s marlin-load(wmma up): launch_ok=%d half_diff=%zu/%zu %s\n",
+                            nc::type_name(c.type), "up  ", wok ? 1 : 0, ndiff, wmma_elems,
+                            (wok && ndiff == 0) ? "PASS" : "FAIL");
+                ok &= (wok && ndiff == 0);
+            } else {
+                DevBuf d_s_leg(wmma_elems * sizeof(float));
+                DevBuf d_s_mar(wmma_elems * sizeof(float));
+                nc::iq_gpu_launch_moe_down_grouped_cuda_wmma(
+                    c.type, W, nullptr, c.expert_stride, c.n_in, c.n_out, n_uniq,
+                    (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                    (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                    (const float *) d_wts.ptr, d_x16.ptr, (float *) d_s_leg.ptr, nullptr);
+                wok = nc::iq_gpu_launch_moe_down_grouped_cuda_wmma_marlin_load(
+                    c.type, (const uint8_t *) d_rep.ptr, nullptr, rep_stride, c.n_in, c.n_out, n_uniq,
+                    (const int32_t *) d_uniq.ptr, (const int32_t *) d_off.ptr,
+                    (const int32_t *) d_sp.ptr, (const int32_t *) d_nu.ptr,
+                    (const float *) d_wts.ptr, d_x16.ptr, (float *) d_s_mar.ptr, nullptr, n_exp);
+                nc::iq_gpu_sync();
+                std::vector<float> h_legf(wmma_elems), h_marf(wmma_elems);
+                nc::iq_gpu_d2h(h_legf.data(), d_s_leg.ptr, wmma_elems * sizeof(float));
+                nc::iq_gpu_d2h(h_marf.data(), d_s_mar.ptr, wmma_elems * sizeof(float));
+                const Stats stw = compare(h_marf, h_legf);
+                const bool pok = wok && (stw.rms_rel <= 1e-4f) &&
+                                 (stw.max_abs <= 1e-2f * stw.rms_ref + 1e-3f);
+                std::printf("  %-5s %s marlin-load(wmma dn): launch_ok=%d rms_rel=%.3e max_abs=%.3e %s\n",
+                            nc::type_name(c.type), "down", wok ? 1 : 0, stw.rms_rel, stw.max_abs,
+                            pok ? "PASS" : "FAIL");
+                ok &= pok;
+            }
+        }
     }
 
     std::printf("nc_test_marlin_dp4a: %s\n", ok ? "PASS" : "FAIL");
