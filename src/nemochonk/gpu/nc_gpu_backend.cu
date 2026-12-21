@@ -26426,7 +26426,7 @@ class cuda_backend final : public backend {
             const size_t bflg_b   = (size_t) 2 * (size_t) tp_n_ * (size_t) kArSlots * (size_t) kArBlocks * 8u * sizeof(uint32_t);
             size_t bcast_elems = 0;
             auto recompute_ar_sizes = [&]() {
-                ar_mapped_cap = (size_t) ((!ar_p2p_ && !ar_hier_ && ar_f16_) ? std::min(batch_max_, 4096) : batch_max_);
+                ar_mapped_cap = (size_t) ((!ar_p2p_ && !ar_hier_ && ar_f16_) ? std::min(batch_max_, 1024) : batch_max_);
                 ar_mapped_cap_ = ar_mapped_cap;
                 ar_elems = ar_mapped_cap * (size_t) std::max<int64_t>({S_ * E_, L_ + E_, 1});
                 ar_f4    = (ar_elems + 3u) / 4u;
