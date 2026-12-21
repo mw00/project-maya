@@ -29077,7 +29077,12 @@ class cuda_backend final : public backend {
     int64_t      fl_min_ = 32768;
     size_t       fl_eb_  = 0;            // an expert's slot: its up then its down (the largest MoE block's)
     bool         fl_init_ = false;
-    uint8_t *    fl_dev_[kMaxTpDevs][2] = {};
+    // (each slab in chunks of kFlChunk experts: the freed expert slabs are not one contiguous range)
+    static constexpr int kFlChunk = 8;
+    std::vector<uint8_t *> fl_dev_[kMaxTpDevs][2];
+    uint8_t * fl_slot(int di, int b, size_t j) const {
+        return fl_dev_[di][b][j / (size_t) kFlChunk] + (j % (size_t) kFlChunk) * fl_eb_;
+    }
     uint8_t *    fl_host_[2] = {};
     cudaStream_t fl_hst_ = nullptr;
     cudaStream_t fl_cst_[kMaxTpDevs] = {};
@@ -31405,15 +31410,16 @@ class cuda_backend final : public backend {
         lm_S_ = lm_base_S_;
         for (int di = 0; di < tp_n_ && di < kMaxTpDevs; ++di) {
             for (int b = 0; b < 2; ++b) {
-                if (fl_dev_[di][b] != nullptr) {
+                for (uint8_t * q : fl_dev_[di][b]) {
+                    if (q == nullptr) { continue; }
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaFree(fl_dev_[di][b]));
-                    fl_dev_[di][b] = nullptr;
+                    NCCK(cudaFree(q));
                 }
+                fl_dev_[di][b].clear();
             }
         }
     }
-    bool fl_ready() const { return fl_C_ > 0 && fl_init_ && fl_dev_[0][0] != nullptr; }
+    bool fl_ready() const { return fl_C_ > 0 && fl_init_ && !fl_dev_[0][0].empty(); }
     void lm_lend_take() {
         const auto t0 = std::chrono::steady_clock::now();
         constexpr uint64_t kReserve = 256ull << 20;
@@ -31442,12 +31448,15 @@ class cuda_backend final : public backend {
                 }
             }
             for (int b = 0; b < 2 && ok && fl_b > 0; ++b) {
-                void * p = nullptr;
-                if (cudaMalloc(&p, (size_t) fl_b) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    ok = false;
-                } else {
-                    fl_dev_[di][b] = reinterpret_cast<uint8_t *>(p);
+                for (int c0 = 0; c0 < fl_C_ && ok; c0 += kFlChunk) {
+                    void * p = nullptr;
+                    const size_t nb = (size_t) std::min(kFlChunk, fl_C_ - c0) * fl_eb_;
+                    if (cudaMalloc(&p, nb) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        ok = false;
+                    } else {
+                        fl_dev_[di][b].push_back(reinterpret_cast<uint8_t *>(p));
+                    }
                 }
             }
         }
@@ -31617,8 +31626,9 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[(size_t) di].runtime);
             NCCK(cudaStreamWaitEvent(fl_cst_[di], fl_ev_h_[b], 0));
             NCCK(cudaStreamWaitEvent(fl_cst_[di], fl_ev_use_[di][b], 0));
-            if (n > 0) {
-                NCCK(cudaMemcpyAsync(fl_dev_[di][b], hb + (size_t) di * (size_t) fl_C_ * fl_eb_, n * fl_eb_,
+            for (size_t c0 = 0; c0 < n; c0 += (size_t) kFlChunk) {
+                const size_t m = std::min(n - c0, (size_t) kFlChunk);
+                NCCK(cudaMemcpyAsync(fl_slot(di, b, c0), hb + ((size_t) di * (size_t) fl_C_ + c0) * fl_eb_, m * fl_eb_,
                                      cudaMemcpyHostToDevice, fl_cst_[di]));
             }
             NCCK(cudaEventRecord(fl_ev_c_[di][b], fl_cst_[di]));
@@ -31643,7 +31653,7 @@ class cuda_backend final : public backend {
             const FlPat hp = fl_pat(fl_pat_h_[di][b]);
             for (int j = 0; j < n; ++j) {
                 const uint32_t e = p.ids[di][(size_t) j];
-                const uint8_t * up = fl_dev_[di][b] + (size_t) j * fl_eb_;
+                const uint8_t * up = fl_slot(di, b, (size_t) j);
                 hp.ids[j] = (int32_t) e;
                 hp.su[j]  = up;
                 hp.sd[j]  = up + lc.up_stride;
