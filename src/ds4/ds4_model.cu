@@ -22618,8 +22618,12 @@ struct Model::Impl {
                 // (in place: the device's own time - the host's includes the device's queue before the pull)
                 if (ln_job.warm)
                     lane_note(*ln_job.cls, true, jn, ln_zc && ln_job.t_dev > 0 ? ln_job.t_dev : ln_job.t_done - ln_job.t0);
-                if (ln_job.ab >= 0 && ln_job.t_cpu > 0)
-                    lane_ab(*ln_job.cls, ln_job.ab, true, std::max(ln_job.t_cpu, ln_job.t_done) - ln_job.t_start);
+                if (ln_job.ab >= 0 && ln_job.t_cpu > 0) {
+                    const double split_ms = ln_zc && ln_job.t_dev > 0
+                        ? std::max(ln_job.t_cpu - ln_job.t_start, ln_job.t_dev)
+                        : std::max(ln_job.t_cpu, ln_job.t_done) - ln_job.t_start;
+                    lane_ab(*ln_job.cls, ln_job.ab, true, split_ms);
+                }
             }
             ln_job.ab = -1;
         }
@@ -22775,8 +22779,12 @@ struct Model::Impl {
                 // (in place: the device's own time - the host's includes the device's queue before the pull)
                 if (ln_job.warm)
                     lane_note(*ln_job.cls, true, jn, ln_zc && ln_job.t_dev > 0 ? ln_job.t_dev : ln_job.t_done - ln_job.t0);
-                if (ln_job.ab >= 0 && ln_job.t_cpu > 0)
-                    lane_ab(*ln_job.cls, ln_job.ab, true, std::max(ln_job.t_cpu, ln_job.t_done) - ln_job.t_start);
+                if (ln_job.ab >= 0 && ln_job.t_cpu > 0) {
+                    const double split_ms = ln_zc && ln_job.t_dev > 0
+                        ? std::max(ln_job.t_cpu - ln_job.t_start, ln_job.t_dev)
+                        : std::max(ln_job.t_cpu, ln_job.t_done) - ln_job.t_start;
+                    lane_ab(*ln_job.cls, ln_job.ab, true, split_ms);
+                }
             }
             ln_job.ab = -1;
         }
