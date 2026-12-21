@@ -27451,9 +27451,21 @@ class cuda_backend final : public backend {
                 if (batch_gdp_tabs_[di]) { (void) cudaFree(batch_gdp_tabs_[di]); }
                 if (di < batch_kv_tabs_.size() && batch_kv_tabs_[di]) { (void) cudaFree(batch_kv_tabs_[di]); }
             }
+            if (di < h_batch_gdp_tabs_.size() && h_batch_gdp_tabs_[di]) { (void) cudaFreeHost(h_batch_gdp_tabs_[di]); }
+            if (di < h_batch_kv_tabs_.size() && h_batch_kv_tabs_[di]) { (void) cudaFreeHost(h_batch_kv_tabs_[di]); }
         }
         batch_gdp_tabs_.clear();
         batch_kv_tabs_.clear();
+        h_batch_gdp_tabs_.clear();
+        h_batch_kv_tabs_.clear();
+        for (size_t i = 0; i < h_pp_mb_.size(); ++i) {
+            if (h_pp_mb_[i]) { (void) cudaFreeHost(h_pp_mb_[i]); }
+        }
+        h_pp_mb_.clear();
+        for (size_t i = 0; i < ev_pp_mb_.size(); ++i) {
+            if (ev_pp_mb_[i]) { (void) cudaEventDestroy(ev_pp_mb_[i]); }
+        }
+        ev_pp_mb_.clear();
         for (auto & kv : tp_graphs_) {
             for (int d = 0; d < tp_n_; ++d) {
                 if (kv.second.execs[d]) {
@@ -28417,6 +28429,10 @@ class cuda_backend final : public backend {
                 host_vram_hits_    += (uint64_t) B * (uint64_t) k_ * n_moe;
                 host_vram_lookups_ += (uint64_t) B * (uint64_t) k_ * n_moe;
             }
+            tp_timing_init_once();
+            const bool tp_timing = tp_timing_on_;
+            const auto tp_round_t0 = tp_timing ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
             const uint32_t seq_base = ar_seq_base_ + 1u;
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -28425,21 +28441,53 @@ class cuda_backend final : public backend {
             }
             const uint32_t used = run_step_batch_tp_impl(chunk, B, do_ablate);
             ar_seq_base_ += std::max<uint32_t>(1u, used);
-            for (int di = 0; di < tp_n_; ++di) {
-                cudaSetDevice(devs_[(size_t) di].runtime);
-                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
-            }
+            const auto tp_impl_t1 = tp_timing ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
             for (int j = 0; j < B; ++j) {
                 SeqGpu &         st = *chunk[j].st;
                 for (auto & kv : st.kv) { kv.n = chunk[j].pos0 + 1; }
                 st.len = chunk[j].pos0 + 1;
                 chunk[j].logits_out->resize((size_t) nv);
-                for (int di = 0; di < tp_n_; ++di) {
-                    const TpShard & sh = devs_[(size_t) di].sh;
-                    cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaMemcpy(chunk[j].logits_out->data() + (size_t) sh.v0,
-                                     devs_[(size_t) di].ws.logits + (size_t) j * (size_t) sh.v_n,
-                                     (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+            // Logits out (cont.): enqueue one async D2H per (device, slot) on that device's own stream
+            // (same stream order + disjoint vocab slices as the old per-(slot,device) blocking copies,
+            // so identical bytes), then ONE stream sync per device below. The copies are stream-ordered
+            // after the LM-head kernels, so the old pre-copy sync loop is gone entirely.
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                cudaSetDevice(d.runtime);
+                const TpShard & sh = d.sh;
+                for (int j = 0; j < B; ++j) {
+                    NCCK(cudaMemcpyAsync(chunk[j].logits_out->data() + (size_t) sh.v0,
+                                         d.ws.logits + (size_t) j * (size_t) sh.v_n,
+                                         (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
+                }
+            }
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+            }
+            if (tp_timing) {
+                const auto tp_end_t1 = std::chrono::steady_clock::now();
+                const double tp_enqueue_ms =
+                    std::chrono::duration<double, std::milli>(tp_impl_t1 - tp_round_t0).count();
+                const double tp_sync_ms =
+                    std::chrono::duration<double, std::milli>(tp_end_t1 - tp_impl_t1).count();
+                const double tp_total_ms =
+                    std::chrono::duration<double, std::milli>(tp_end_t1 - tp_round_t0).count();
+                const double tp_seg_sum = tp_last_embed_ms_ + tp_last_gdp_ms_ + tp_last_spar_ms_ +
+                                          tp_last_moe_ms_ + tp_last_ar_ms_ + tp_last_lm_head_ms_;
+                const double tp_other_ms = std::max(0.0, tp_enqueue_ms - tp_seg_sum);
+                ++tp_timing_rounds_;
+                if ((tp_timing_rounds_ & (tp_timing_rounds_ - 1u)) == 0u) {
+                    std::fprintf(stderr,
+                                 "[tp-timing] round=%llu B=%d total=%.3fms enqueue=%.3fms gpu_sync=%.3fms | "
+                                 "gdp=%.3f spar=%.3f router/moe=%.3f ar=%.3f lm_head=%.3f embed=%.3f "
+                                 "wr_other=%.3f ms\n",
+                                 (unsigned long long) tp_timing_rounds_, B, tp_total_ms, tp_enqueue_ms,
+                                 tp_sync_ms, tp_last_gdp_ms_, tp_last_spar_ms_, tp_last_moe_ms_,
+                                 tp_last_ar_ms_, tp_last_lm_head_ms_, tp_last_embed_ms_, tp_other_ms);
+                    std::fflush(stderr);
                 }
             }
             counters_.inputs += (uint64_t) B;
@@ -29546,8 +29594,12 @@ class cuda_backend final : public backend {
         size_t  conv_bytes = 0, s_bytes = 0;
     };
     std::vector<VwGdp> vw_gdp_;
-    std::vector<BatchGdpTab *> batch_gdp_tabs_;  // per-device slot tables for step_batch (lazily allocated)
+    std::vector<BatchGdpTab *> batch_gdp_tabs_;  // per-device [n_layer_] slot tables for step_batch (lazily allocated)
     std::vector<BatchKvTab *>  batch_kv_tabs_;
+    std::vector<BatchGdpTab *> h_batch_gdp_tabs_;  // pinned host mirrors so H2D is truly async (zero host stall)
+    std::vector<BatchKvTab *>  h_batch_kv_tabs_;
+    std::vector<float *>       h_pp_mb_;           // per-stage pinned stream buffers for PP microbatch pipelining
+    std::vector<cudaEvent_t>   ev_pp_mb_;          // per-stage completion events for PP microbatch pipelining
     uint32_t step_batch_fallback_logged_ = 0;  // one-shot diagnostic bits per step_batch serial-fallback reason
     float * vw_last_h_ = nullptr;
     std::vector<float *> vw_last_h_tp_;
@@ -29692,6 +29744,31 @@ class cuda_backend final : public backend {
     // Host segments measure launch + any host-blocking syncs inside the segment; phases enqueued
     // back-to-back on stream 0 therefore show enqueue cost, not isolated GPU time.
     bool pp_timing_on_ = false;
+    // MAYA_NC_TP_TIMING=1 (default off): host wall-clock segment timing for run_step_batch_tp_impl
+    // (embed/gdp/spar/moe/ar/lm_head enqueue segments, accumulated in tp_last_*_ms_ by the impl) plus
+    // the step_batch caller partition (enqueue = round start -> impl return; gpu-sync = impl return ->
+    // logits copies complete), printed on rounds 1,2,4,8,16,... (pow2). Every stamp is guarded by
+    // tp_timing_on_ (read once), so the off path does no clock reads at all. Host segments measure
+    // launch/enqueue cost on the single host thread, not isolated GPU time (streams run async; the
+    // spin-wait AR kernels instead show up as enqueue gaps + the caller gpu-sync wait absorbing them).
+    bool     tp_timing_init_ = false;
+    bool     tp_timing_on_   = false;
+    uint64_t tp_timing_rounds_ = 0;
+    double   tp_last_embed_ms_ = 0.0;
+    double   tp_last_gdp_ms_   = 0.0;
+    double   tp_last_spar_ms_  = 0.0;
+    double   tp_last_moe_ms_   = 0.0;
+    double   tp_last_ar_ms_    = 0.0;
+    double   tp_last_lm_head_ms_ = 0.0;
+    void tp_timing_init_once() {
+        if (tp_timing_init_) { return; }
+        tp_timing_init_ = true;
+        tp_timing_on_   = (env_flag("MAYA_NC_TP_TIMING") == 1);
+        if (tp_timing_on_) {
+            std::fprintf(stderr, "[tp-timing] ON (MAYA_NC_TP_TIMING=1)\n");
+            std::fflush(stderr);
+        }
+    }
     // MAYA_NC_PP_GPU_TIMING=1 (default off, independent of PP_TIMING): same-device CUDA-event
     // timing of the PP layer walk. Marks are recorded on stream 0 at layer boundaries and at
     // run_moe sub-points (router / shared / marlin up / requant / down); an interval's elapsed
@@ -40233,14 +40310,24 @@ class cuda_backend final : public backend {
         if ((int) batch_gdp_tabs_.size() <= di) {
             batch_gdp_tabs_.resize((size_t) di + 1, nullptr);
             batch_kv_tabs_.resize((size_t) di + 1, nullptr);
+            h_batch_gdp_tabs_.resize((size_t) di + 1, nullptr);
+            h_batch_kv_tabs_.resize((size_t) di + 1, nullptr);
         }
-        if (batch_gdp_tabs_[(size_t) di] && batch_kv_tabs_[(size_t) di]) { return; }
+        if (batch_gdp_tabs_[(size_t) di] && batch_kv_tabs_[(size_t) di] &&
+            h_batch_gdp_tabs_[(size_t) di] && h_batch_kv_tabs_[(size_t) di]) { return; }
+        const size_t nl = std::max<size_t>(1u, (size_t) n_layer_);
         cudaSetDevice(devs_[(size_t) di].runtime);
         if (!batch_gdp_tabs_[(size_t) di]) {
-            NCCK(cudaMalloc(&batch_gdp_tabs_[(size_t) di], sizeof(BatchGdpTab)));
+            NCCK(cudaMalloc(&batch_gdp_tabs_[(size_t) di], nl * sizeof(BatchGdpTab)));
         }
         if (!batch_kv_tabs_[(size_t) di]) {
-            NCCK(cudaMalloc(&batch_kv_tabs_[(size_t) di], sizeof(BatchKvTab)));
+            NCCK(cudaMalloc(&batch_kv_tabs_[(size_t) di], nl * sizeof(BatchKvTab)));
+        }
+        if (!h_batch_gdp_tabs_[(size_t) di]) {
+            NCCK(cudaHostAlloc(&h_batch_gdp_tabs_[(size_t) di], nl * sizeof(BatchGdpTab), cudaHostAllocDefault));
+        }
+        if (!h_batch_kv_tabs_[(size_t) di]) {
+            NCCK(cudaHostAlloc(&h_batch_kv_tabs_[(size_t) di], nl * sizeof(BatchKvTab), cudaHostAllocDefault));
         }
     }
 
@@ -40297,13 +40384,13 @@ class cuda_backend final : public backend {
         }
         const int G_loc = (int) sh.g_n;
         if (K_ == 128 && Vh_ <= 64) {
-            BatchGdpTab tab{};
+            BatchGdpTab & tab = h_batch_gdp_tabs_[(size_t) di][(size_t) l.gdp_index];
             for (int j = 0; j < B; ++j) {
                 const auto & gs = slots[j].st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
                 tab.conv_hist[j] = gs.conv_hist;
                 tab.s[j]         = gs.s;
             }
-            BatchGdpTab * tab_d = batch_gdp_tabs_[(size_t) di];
+            BatchGdpTab * tab_d = batch_gdp_tabs_[(size_t) di] + (size_t) l.gdp_index;
             NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
             gdp_conv_slots_kernel<<<dim3((unsigned) grid_for(ch_loc, 256), (unsigned) B, 1u), 256, 0, st>>>(
                 w.qkv, l.ssm_conv_w, tab_d, w.conv, ch_loc, B);
@@ -40407,7 +40494,7 @@ class cuda_backend final : public backend {
         scale_kernel<<<grid_for(B * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, B * (int) Ih_);
         NCCK(cudaGetLastError());
 
-        BatchKvTab tab{};
+        BatchKvTab & tab = h_batch_kv_tabs_[(size_t) di][(size_t) l.sparse_index];
         int64_t max_vis = 0;
         for (int j = 0; j < B; ++j) {
             const auto & kv = slots[j].st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
@@ -40420,7 +40507,7 @@ class cuda_backend final : public backend {
             tab.mode[j]  = slots[j].st->kv_mode;
             max_vis = std::max(max_vis, slots[j].pos0 + 1);
         }
-        BatchKvTab * tab_d = batch_kv_tabs_[(size_t) di];
+        BatchKvTab * tab_d = batch_kv_tabs_[(size_t) di] + (size_t) l.sparse_index;
         NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
         const int idx_mode = idx_kv_mode();
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
@@ -40501,6 +40588,19 @@ class cuda_backend final : public backend {
     // non-overlap path with T = B, except both mixers are slot-aware. Always uses the P2P RS all-reduce kernels
     // (never the host-DMA path), no CUDA graphs, no MTP, no verify window. Returns the sync slots consumed.
     uint32_t run_step_batch_tp_impl(const BatchSlot * slots, int B, bool do_ablate) {
+        // MAYA_NC_TP_TIMING segments (see tp_timing_* members): every stamp is guarded by tp_timing,
+        // so when off this costs one predictable branch per segment and no clock reads.
+        tp_timing_init_once();
+        const bool tp_timing = tp_timing_on_;
+        const auto tp_stamp = [&tp_timing]() {
+            return tp_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        };
+        const auto tp_add = [&tp_timing, &tp_stamp](double * acc, std::chrono::steady_clock::time_point t0) {
+            if (tp_timing) { *acc += std::chrono::duration<double, std::milli>(tp_stamp() - t0).count(); }
+        };
+        double tp_embed_ms = 0.0, tp_gdp_ms = 0.0, tp_spar_ms = 0.0, tp_moe_ms = 0.0, tp_ar_ms = 0.0,
+               tp_lm_head_ms = 0.0;
+        const auto tp_t_embed = tp_stamp();
         uint32_t sync_off = 0;
         const int te  = B * (int) E_;
         const int tl  = B * (int) L_;
@@ -40542,6 +40642,7 @@ class cuda_backend final : public backend {
                 d_ar_out_, d.ws.streams, d_ar_fout_, d.ws.d_seq, sync_off, n_streams_f4);
             NCCK(cudaGetLastError());
         }
+        tp_add(&tp_embed_ms, tp_t_embed);
         ++sync_off;
 
         // 2. Trunk layers: wide_read (batched) -> slot mixer -> one all-reduce over all B rows -> FFN (batched).
@@ -40565,13 +40666,17 @@ class cuda_backend final : public backend {
                         launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, B, d.stream);
                     }
                 }
+                const auto tp_t_mix = tp_stamp();
                 if (l.mixer == mixer_kind::gdp) {
                     run_gdp_tp_slots_dev(di, l, slots, B, w, d.stream);
                 } else {
                     run_sparse_tp_slots_dev(di, l, slots, B, w, d.stream);
                 }
+                if (l.mixer == mixer_kind::gdp) { tp_add(&tp_gdp_ms, tp_t_mix); }
+                else                            { tp_add(&tp_spar_ms, tp_t_mix); }
                 NCCK(cudaGetLastError());
             }
+            const auto tp_t_ar1 = tp_stamp();
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
                 LayerGpu & l = layers_tp_[il][(size_t) di];
@@ -40586,6 +40691,7 @@ class cuda_backend final : public backend {
                 }
                 NCCK(cudaGetLastError());
             }
+            tp_add(&tp_ar_ms, tp_t_ar1);
             ++sync_off;
             if (split_ww) {
                 for (int di = 0; di < tp_n_; ++di) {
@@ -40602,6 +40708,7 @@ class cuda_backend final : public backend {
                 }
             }
             if (layers_tp_[il][0].ffn != ffn_kind::none) {
+                const auto tp_t_moe = tp_stamp();
                 for (int di = 0; di < tp_n_; ++di) {
                     DevCtx & d = devs_[(size_t) di];
                     LayerGpu & l = layers_tp_[il][(size_t) di];
@@ -40616,6 +40723,8 @@ class cuda_backend final : public backend {
                     }
                     NCCK(cudaGetLastError());
                 }
+                if (is_moe) { tp_add(&tp_moe_ms, tp_t_moe); }
+                const auto tp_t_ar2 = tp_stamp();
                 for (int di = 0; di < tp_n_; ++di) {
                     DevCtx & d = devs_[(size_t) di];
                     LayerGpu & l = layers_tp_[il][(size_t) di];
@@ -40635,8 +40744,10 @@ class cuda_backend final : public backend {
                     }
                     NCCK(cudaGetLastError());
                 }
+                tp_add(&tp_ar_ms, tp_t_ar2);
                 ++sync_off;
                 if (is_moe) {
+                    const auto tp_t_moe_post = tp_stamp();
                     for (int di = 0; di < tp_n_; ++di) {
                         DevCtx & d = devs_[(size_t) di];
                         LayerGpu & l = layers_tp_[il][(size_t) di];
@@ -40652,6 +40763,7 @@ class cuda_backend final : public backend {
                         }
                         NCCK(cudaGetLastError());
                     }
+                    tp_add(&tp_moe_ms, tp_t_moe_post);
                 }
                 if (split_ww) {
                     for (int di = 0; di < tp_n_; ++di) {
@@ -40671,6 +40783,7 @@ class cuda_backend final : public backend {
         }
 
         // 3. Head norm + sharded LM head, batched over all B rows.
+        const auto tp_t_head = tp_stamp();
         for (int di = 0; di < tp_n_; ++di) {
             DevCtx & d = devs_[(size_t) di];
             cudaSetDevice(d.runtime);
@@ -40679,6 +40792,13 @@ class cuda_backend final : public backend {
             launch_gemm(d.ws, d.output_tp, d.ws.hidden, (int) E_, d.ws.logits, nv_loc, B, false, d.stream);
             NCCK(cudaGetLastError());
         }
+        tp_add(&tp_lm_head_ms, tp_t_head);
+        tp_last_embed_ms_   = tp_embed_ms;
+        tp_last_gdp_ms_     = tp_gdp_ms;
+        tp_last_spar_ms_    = tp_spar_ms;
+        tp_last_moe_ms_     = tp_moe_ms;
+        tp_last_ar_ms_      = tp_ar_ms;
+        tp_last_lm_head_ms_ = tp_lm_head_ms;
         return sync_off;
     }
 
@@ -40739,13 +40859,13 @@ class cuda_backend final : public backend {
         }
         const int di = l.di;
         if (K_ == 128 && Vh_ <= 64) {
-            BatchGdpTab tab{};
+            BatchGdpTab & tab = h_batch_gdp_tabs_[(size_t) di][(size_t) l.gdp_index];
             for (int j = 0; j < B; ++j) {
                 const auto & gs = slots[j].st->gdp[(size_t) l.gdp_index];
                 tab.conv_hist[j] = gs.conv_hist;
                 tab.s[j]         = gs.s;
             }
-            BatchGdpTab * tab_d = batch_gdp_tabs_[(size_t) di];
+            BatchGdpTab * tab_d = batch_gdp_tabs_[(size_t) di] + (size_t) l.gdp_index;
             NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
             gdp_conv_slots_kernel<<<dim3((unsigned) grid_for(ch, 256), (unsigned) B, 1u), 256, 0, st>>>(
                 w.qkv, l.ssm_conv_w, tab_d, w.conv, ch, B);
@@ -40850,7 +40970,7 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
 
         const int di = l.di;
-        BatchKvTab tab{};
+        BatchKvTab & tab = h_batch_kv_tabs_[(size_t) di][(size_t) l.sparse_index];
         int64_t max_vis = 0;
         for (int j = 0; j < B; ++j) {
             const auto & kv = slots[j].st->kv[(size_t) l.sparse_index];
@@ -40863,7 +40983,7 @@ class cuda_backend final : public backend {
             tab.mode[j]  = slots[j].st->kv_mode;
             max_vis = std::max(max_vis, slots[j].pos0 + 1);
         }
-        BatchKvTab * tab_d = batch_kv_tabs_[(size_t) di];
+        BatchKvTab * tab_d = batch_kv_tabs_[(size_t) di] + (size_t) l.sparse_index;
         NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
         const int idx_mode = idx_kv_mode();
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
@@ -40975,6 +41095,188 @@ class cuda_backend final : public backend {
         std::vector<int32_t> toks((size_t) B);
         for (int j = 0; j < B; ++j) { toks[(size_t) j] = slots[j].token; }
         for (size_t di = 0; di < devs_.size(); ++di) { ensure_batch_tabs((int) di); }
+
+        // Pipelined PP microbatching (MAYA_NC_PP_MICRO=2..4, default 1 unless enabled):
+        // splits B slots into M microbatches overlapped across the PP stages so multiple GPUs run concurrently.
+        struct PpStage { int di; uint32_t l0; uint32_t l1; };
+        std::vector<PpStage> pp_stages;
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            const int di = layers_[il].di;
+            if (pp_stages.empty() || pp_stages.back().di != di) {
+                pp_stages.push_back({di, il, il + 1u});
+            } else {
+                pp_stages.back().l1 = il + 1u;
+            }
+        }
+        static const int pp_micro_env = []() {
+            const char * s = std::getenv("MAYA_NC_PP_MICRO");
+            return (s && *s) ? std::atoi(s) : 1;
+        }();
+        const int pp_M = (pp_micro_env > 1 && (int) pp_stages.size() >= 2 && B >= pp_micro_env)
+                             ? std::min<int>(pp_micro_env, std::min<int>(4, B))
+                             : 1;
+        if (pp_M > 1) {
+            const int n_st = (int) pp_stages.size();
+            const size_t mb_cap_bytes = (size_t) kStepBatchLogitRows * S_ * E_ * sizeof(float);
+            if ((int) h_pp_mb_.size() < n_st) {
+                const size_t old_n = h_pp_mb_.size();
+                h_pp_mb_.resize((size_t) n_st, nullptr);
+                ev_pp_mb_.resize((size_t) n_st, nullptr);
+                for (size_t si = old_n; si < (size_t) n_st; ++si) {
+                    NCCK(cudaHostAlloc(&h_pp_mb_[si], mb_cap_bytes, cudaHostAllocDefault));
+                    cudaSetDevice(devs_[(size_t) pp_stages[si].di].runtime);
+                    NCCK(cudaEventCreateWithFlags(&ev_pp_mb_[si], cudaEventDisableTiming));
+                }
+            }
+            std::vector<int> mb_off((size_t) pp_M), mb_len((size_t) pp_M);
+            const int base_len = B / pp_M;
+            const int rem_len  = B % pp_M;
+            int off = 0;
+            for (int m = 0; m < pp_M; ++m) {
+                mb_off[(size_t) m] = off;
+                mb_len[(size_t) m] = base_len + (m < rem_len ? 1 : 0);
+                off += mb_len[(size_t) m];
+            }
+            const size_t row_floats = S_ * E_;
+            const int n_waves = n_st + pp_M - 1;
+            for (int wave = 0; wave < n_waves; ++wave) {
+                for (int si = n_st - 1; si >= 0; --si) {
+                    const int m = wave - si;
+                    if (m < 0 || m >= pp_M) { continue; }
+                    const int m_off = mb_off[(size_t) m];
+                    const int m_len = mb_len[(size_t) m];
+                    const size_t m_bytes = (size_t) m_len * row_floats * sizeof(float);
+                    const PpStage & stg = pp_stages[(size_t) si];
+                    DevCtx & d = devs_[(size_t) stg.di];
+                    Workspace & w = d.ws;
+                    cudaSetDevice(d.runtime);
+                    if (si == 0) {
+                        if (token_embd_on_host_) {
+                            if (w.embd_h2d_busy && w.ev_embd_h2d) {
+                                NCCK(cudaEventSynchronize(w.ev_embd_h2d));
+                                w.embd_h2d_busy = false;
+                            }
+                            const size_t rb = (size_t) token_embd_.rb;
+                            for (int t = 0; t < m_len; ++t) {
+                                std::memcpy(w.embd_row_h + (size_t) t * rb,
+                                            m_.token_embd->data + (size_t) toks[(size_t) (m_off + t)] * rb, rb);
+                            }
+                            NCCK(cudaMemcpyAsync(w.embd_row_d, w.embd_row_h, (size_t) m_len * rb,
+                                                 cudaMemcpyHostToDevice, 0));
+                            if (w.ev_embd_h2d) {
+                                NCCK(cudaEventRecord(w.ev_embd_h2d, 0));
+                                w.embd_h2d_busy = true;
+                            }
+                            if (token_embd_.type == T_Q8_0) {
+                                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) m_len, 1u), 256, 0, 0>>>(
+                                    w.embd_row_d, token_embd_.rb, w.d_iota, w.streams, (int) E_, (int) S_);
+                            } else if (token_embd_.type == T_Q6_K) {
+                                iq_gpu_launch_embed_tokens_q6_k(w.embd_row_d, token_embd_.rb, w.d_iota, w.streams, (int) E_, (int) S_, m_len, 0);
+                            } else if (token_embd_.type == T_BF16) {
+                                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) m_len, 1u), 256, 0, 0>>>(
+                                    reinterpret_cast<const uint16_t *>(w.embd_row_d), token_embd_.rb, w.d_iota, w.streams, (int) E_, (int) S_);
+                            } else {
+                                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) m_len, 1u), 256, 0, 0>>>(
+                                    reinterpret_cast<const float *>(w.embd_row_d), token_embd_.rb, w.d_iota, w.streams, (int) E_, (int) S_);
+                            }
+                        } else {
+                            NCCK(cudaMemcpyAsync(w.d_tokens, toks.data() + m_off, (size_t) m_len * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, 0));
+                            if (token_embd_.type == T_Q8_0) {
+                                embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) m_len, 1u), 256, 0, 0>>>(
+                                    token_embd_.d, token_embd_.rb, w.d_tokens, w.streams, (int) E_, (int) S_);
+                            } else if (token_embd_.type == T_Q6_K) {
+                                iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, w.d_tokens, w.streams, (int) E_, (int) S_, m_len, 0);
+                            } else if (token_embd_.type == T_BF16) {
+                                embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) m_len, 1u), 256, 0, 0>>>(
+                                    reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, w.d_tokens, w.streams, (int) E_, (int) S_);
+                            } else {
+                                embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) m_len, 1u), 256, 0, 0>>>(
+                                    reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, w.d_tokens, w.streams, (int) E_, (int) S_);
+                            }
+                        }
+                    } else {
+                        NCCK(cudaMemcpyAsync(w.streams, h_pp_mb_[(size_t) (si - 1)], m_bytes, cudaMemcpyHostToDevice, 0));
+                    }
+                    const BatchSlot * m_slots = slots + m_off;
+                    for (uint32_t il = stg.l0; il < stg.l1; ++il) {
+                        LayerGpu & l = layers_[il];
+                        const bool is_moe = (l.ffn == ffn_kind::moe);
+                        if (is_moe && (E_ & 3) == 0 && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                            wide_read_rmsnorm2_kernel<<<m_len, 256, (size_t) (2 * E_) * sizeof(float), 0>>>(
+                                w.streams, l.hc_attn_read, l.attn_norm, w.x,
+                                l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, (int) E_, (int) S_, rms_eps_,
+                                nullptr, nullptr);
+                        } else {
+                            launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, m_len, 0);
+                            if (is_moe) {
+                                launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, m_len, 0);
+                            }
+                        }
+                        if (l.mixer == mixer_kind::gdp) {
+                            run_gdp_pp_slots_dev(l, m_slots, m_len, w, 0);
+                        } else {
+                            run_sparse_pp_slots_dev(l, m_slots, m_len, w, 0);
+                        }
+                        if (l.ffn != ffn_kind::none) {
+                            const bool fuse_ww = ((E_ & 3) == 0);
+                            if (fuse_ww && E_ <= 4096 && (S_ == 3 || S_ == 4)) {
+                                wide_write_read_rmsnorm_kernel<<<m_len, 256, (size_t) E_ * sizeof(float), 0>>>(
+                                    w.streams, w.mixer, l.hc_attn_ret, l.hc_attn_write,
+                                    l.hc_ffn_read, l.ffn_norm, w.ffn_in, (int) E_, (int) S_, rms_eps_, nullptr);
+                            } else {
+                                launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, m_len, 0);
+                                launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, m_len, 0);
+                            }
+                            if (l.ffn == ffn_kind::dense) {
+                                launch_bf16_up_down_pair(w, l.ffn_up, l.ffn_down, w.ffn_in, w.ffn_out, (int) l.ffn_width, m_len, 0);
+                                launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, m_len, 0);
+                            } else {
+                                run_moe(l, w, m_len, 0, !fuse_ww, /*prefill_early=*/false);
+                                if (fuse_ww) {
+                                    const int e4 = (int) (E_ >> 2);
+                                    wide_write_add2_kernel<<<dim3((unsigned) grid_for(e4, 256), (unsigned) m_len, 1), 256, 0, 0>>>(
+                                        w.streams, w.ffn_out, w.routed_out, l.hc_ffn_ret, l.hc_ffn_write, e4, (int) S_);
+                                } else {
+                                    launch_wide_write(w, l.hc_ffn_ret, l.hc_ffn_write, w.ffn_out, m_len, 0);
+                                }
+                            }
+                        } else {
+                            launch_wide_write(w, l.hc_attn_ret, l.hc_attn_write, w.mixer, m_len, 0);
+                        }
+                        NCCK(cudaGetLastError());
+                    }
+                    float * dst_h = (si == n_st - 1) ? (h_streams_ + (size_t) m_off * row_floats) : h_pp_mb_[(size_t) si];
+                    NCCK(cudaMemcpyAsync(dst_h, w.streams, m_bytes, cudaMemcpyDeviceToHost, 0));
+                    NCCK(cudaEventRecord(ev_pp_mb_[(size_t) si], 0));
+                }
+                for (int si = 0; si < n_st; ++si) {
+                    const int m = wave - si;
+                    if (m < 0 || m >= pp_M) { continue; }
+                    cudaSetDevice(devs_[(size_t) pp_stages[(size_t) si].di].runtime);
+                    NCCK(cudaEventSynchronize(ev_pp_mb_[(size_t) si]));
+                }
+            }
+            {
+                DevCtx & d = devs_[0];
+                cudaSetDevice(d.runtime);
+                NCCK(cudaMemcpyAsync(d.ws.streams, h_streams_, stream_bytes, cudaMemcpyHostToDevice, 0));
+                launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, B, 0);
+                launch_gemm(d.ws, output_, d.ws.hidden, (int) E_, d.ws.logits, (int) m_.hp.n_vocab, B, false, 0);
+                NCCK(cudaGetLastError());
+            }
+            if (pp_timing) {
+                ++pp_timing_rounds_;
+                if (pp_timing_rounds_ == 1 || (pp_timing_rounds_ % 32u) == 0u) {
+                    const double pp_wall_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_round_t0).count();
+                    std::fprintf(stderr, "[pp-timing] rounds=%llu B=%d micro=%d wall=%.3fms\n",
+                                 (unsigned long long) pp_timing_rounds_, B, pp_M, pp_wall_ms);
+                    std::fflush(stderr);
+                }
+            }
+            return;
+        }
 
         auto pp_transfer = [&](int src_di, int dst_di) {
             if (src_di == dst_di) { return; }
