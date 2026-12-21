@@ -27446,18 +27446,24 @@ class cuda_backend final : public backend {
             tiers::save_expert_profile(profile_out_path_, nl, n_exp_, exp_counts_);
         }
         for (size_t di = 0; di < batch_gdp_tabs_.size(); ++di) {
-            if (batch_gdp_tabs_[di] || (di < batch_kv_tabs_.size() && batch_kv_tabs_[di])) {
+            if (batch_gdp_tabs_[di] || (di < batch_kv_tabs_.size() && batch_kv_tabs_[di]) ||
+                (di < batch_seal4_tabs_.size() && batch_seal4_tabs_[di])) {
                 cudaSetDevice(devs_[di].runtime);
                 if (batch_gdp_tabs_[di]) { (void) cudaFree(batch_gdp_tabs_[di]); }
                 if (di < batch_kv_tabs_.size() && batch_kv_tabs_[di]) { (void) cudaFree(batch_kv_tabs_[di]); }
+                if (di < batch_seal4_tabs_.size() && batch_seal4_tabs_[di]) { (void) cudaFree(batch_seal4_tabs_[di]); }
             }
             if (di < h_batch_gdp_tabs_.size() && h_batch_gdp_tabs_[di]) { (void) cudaFreeHost(h_batch_gdp_tabs_[di]); }
             if (di < h_batch_kv_tabs_.size() && h_batch_kv_tabs_[di]) { (void) cudaFreeHost(h_batch_kv_tabs_[di]); }
+            if (di < h_batch_seal4_tabs_.size() && h_batch_seal4_tabs_[di]) { (void) cudaFreeHost(h_batch_seal4_tabs_[di]); }
         }
         batch_gdp_tabs_.clear();
         batch_kv_tabs_.clear();
+        batch_seal4_tabs_.clear();
         h_batch_gdp_tabs_.clear();
         h_batch_kv_tabs_.clear();
+        h_batch_seal4_tabs_.clear();
+        if (h_batch_toks_) { (void) cudaFreeHost(h_batch_toks_); h_batch_toks_ = nullptr; }
         for (size_t i = 0; i < h_pp_mb_.size(); ++i) {
             if (h_pp_mb_[i]) { (void) cudaFreeHost(h_pp_mb_[i]); }
         }
@@ -28434,13 +28440,85 @@ class cuda_backend final : public backend {
             const auto tp_round_t0 = tp_timing ? std::chrono::steady_clock::now()
                                                : std::chrono::steady_clock::time_point{};
             const uint32_t seq_base = ar_seq_base_ + 1u;
-            for (int di = 0; di < tp_n_; ++di) {
-                DevCtx & d = devs_[(size_t) di];
-                cudaSetDevice(d.runtime);
-                NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+            bool ran_tp_batch_graph = false;
+            static const bool tp_batch_graph_on = (env_flag("MAYA_NC_TP_BATCH_GRAPH") != 0);
+            const bool can_tp_batch_graph = tp_batch_graph_on && (!tp_batch_graph_oom_) &&
+                                            (K_ == 128 && Vh_ <= 64) && (D_ == 256 && Vd_ == 256) &&
+                                            (!token_embd_on_host_);
+            if (can_tp_batch_graph) {
+                const TpBatchGraphKey gkey{B, do_ablate ? (uint8_t) 1 : (uint8_t) 0, (uint8_t) chunk[0].st->kv_mode};
+                auto it = tp_batch_graphs_.find(gkey);
+                if (it == tp_batch_graphs_.end()) {
+                    for (int di = 0; di < tp_n_; ++di) { ensure_batch_tabs(di); }
+                    TpGraphEntry ent;
+                    std::vector<cudaGraph_t> graphs((size_t) tp_n_, nullptr);
+                    cudaError_t gerr = cudaSuccess;
+                    int cap_n = 0;
+                    for (int di = 0; di < tp_n_; ++di) {
+                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        gerr = cudaStreamBeginCapture(devs_[(size_t) di].stream, cudaStreamCaptureModeRelaxed);
+                        if (gerr != cudaSuccess) { break; }
+                        ++cap_n;
+                    }
+                    if (gerr == cudaSuccess) {
+                        ent.n_syncs = run_step_batch_tp_impl(chunk, B, do_ablate, /*graph_mode=*/true);
+                    }
+                    for (int di = 0; di < cap_n; ++di) {
+                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        const cudaError_t ee = cudaStreamEndCapture(devs_[(size_t) di].stream, &graphs[(size_t) di]);
+                        if (gerr == cudaSuccess && ee != cudaSuccess) { gerr = ee; }
+                    }
+                    for (int di = 0; di < tp_n_; ++di) {
+                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        if (gerr == cudaSuccess && graphs[(size_t) di]) {
+                            const cudaError_t ie = cudaGraphInstantiate(&ent.execs[di], graphs[(size_t) di], 0);
+                            if (ie != cudaSuccess) { gerr = ie; }
+                        }
+                        if (graphs[(size_t) di]) { (void) cudaGraphDestroy(graphs[(size_t) di]); }
+                    }
+                    if (gerr != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        for (int di = 0; di < tp_n_; ++di) {
+                            if (ent.execs[di]) {
+                                cudaSetDevice(devs_[(size_t) di].runtime);
+                                (void) cudaGraphExecDestroy(ent.execs[di]);
+                            }
+                        }
+                        if (!tp_batch_graph_oom_) {
+                            std::fprintf(stderr, "nemochonk: TP step_batch graph capture failed (%s); falling back to eager\n",
+                                         cudaGetErrorString(gerr));
+                        }
+                        tp_batch_graph_oom_ = true;
+                        it = tp_batch_graphs_.end();
+                    } else {
+                        it = tp_batch_graphs_.emplace(gkey, ent).first;
+                    }
+                }
+                if (it != tp_batch_graphs_.end()) {
+                    prepare_tp_batch_tabs(chunk, B);
+                    for (int di = 0; di < tp_n_; ++di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        cudaSetDevice(d.runtime);
+                        NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+                    }
+                    for (int di = 0; di < tp_n_; ++di) {
+                        DevCtx & d = devs_[(size_t) di];
+                        cudaSetDevice(d.runtime);
+                        NCCK(cudaGraphLaunch(it->second.execs[di], d.stream));
+                    }
+                    ar_seq_base_ += std::max<uint32_t>(1u, it->second.n_syncs);
+                    ran_tp_batch_graph = true;
+                }
             }
-            const uint32_t used = run_step_batch_tp_impl(chunk, B, do_ablate);
-            ar_seq_base_ += std::max<uint32_t>(1u, used);
+            if (!ran_tp_batch_graph) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+                }
+                const uint32_t used = run_step_batch_tp_impl(chunk, B, do_ablate, /*graph_mode=*/false);
+                ar_seq_base_ += std::max<uint32_t>(1u, used);
+            }
             const auto tp_impl_t1 = tp_timing ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
             for (int j = 0; j < B; ++j) {
@@ -29596,8 +29674,11 @@ class cuda_backend final : public backend {
     std::vector<VwGdp> vw_gdp_;
     std::vector<BatchGdpTab *> batch_gdp_tabs_;  // per-device [n_layer_] slot tables for step_batch (lazily allocated)
     std::vector<BatchKvTab *>  batch_kv_tabs_;
+    std::vector<Seal4SlotTab *> batch_seal4_tabs_;
     std::vector<BatchGdpTab *> h_batch_gdp_tabs_;  // pinned host mirrors so H2D is truly async (zero host stall)
     std::vector<BatchKvTab *>  h_batch_kv_tabs_;
+    std::vector<Seal4SlotTab *> h_batch_seal4_tabs_;
+    int32_t *                  h_batch_toks_ = nullptr;
     std::vector<float *>       h_pp_mb_;           // per-stage pinned stream buffers for PP microbatch pipelining
     std::vector<cudaEvent_t>   ev_pp_mb_;          // per-stage completion events for PP microbatch pipelining
     uint32_t step_batch_fallback_logged_ = 0;  // one-shot diagnostic bits per step_batch serial-fallback reason
@@ -30339,6 +30420,18 @@ class cuda_backend final : public backend {
         uint32_t        n_syncs = 0;
     };
     std::map<TpGraphKey, TpGraphEntry> tp_graphs_;
+    struct TpBatchGraphKey {
+        int     B;
+        uint8_t do_ablate;
+        uint8_t kv_mode;
+        bool operator<(const TpBatchGraphKey & o) const {
+            if (B != o.B) { return B < o.B; }
+            if (do_ablate != o.do_ablate) { return do_ablate < o.do_ablate; }
+            return kv_mode < o.kv_mode;
+        }
+    };
+    std::map<TpBatchGraphKey, TpGraphEntry> tp_batch_graphs_;
+    bool tp_batch_graph_oom_ = false;
     std::map<TpGraphKey, TpGraphEntry> mtp_graphs_;
     std::map<TpGraphKey, MixedGraphEntry> mixed_graphs_;
     std::map<TpGraphKey, MixedGraphEntry> mtp_mixed_graphs_;
@@ -30404,6 +30497,15 @@ class cuda_backend final : public backend {
             }
         }
         tp_graphs_.clear();
+        for (auto & kv : tp_batch_graphs_) {
+            for (int d = 0; d < tp_n_; ++d) {
+                if (kv.second.execs[d]) {
+                    cudaSetDevice(devs_[(size_t) d].runtime);
+                    cudaGraphExecDestroy(kv.second.execs[d]);
+                }
+            }
+        }
+        tp_batch_graphs_.clear();
         for (auto & kv : mtp_graphs_) {
             for (int d = 0; d < tp_n_; ++d) {
                 if (kv.second.execs[d]) {
@@ -40310,11 +40412,18 @@ class cuda_backend final : public backend {
         if ((int) batch_gdp_tabs_.size() <= di) {
             batch_gdp_tabs_.resize((size_t) di + 1, nullptr);
             batch_kv_tabs_.resize((size_t) di + 1, nullptr);
+            batch_seal4_tabs_.resize((size_t) di + 1, nullptr);
             h_batch_gdp_tabs_.resize((size_t) di + 1, nullptr);
             h_batch_kv_tabs_.resize((size_t) di + 1, nullptr);
+            h_batch_seal4_tabs_.resize((size_t) di + 1, nullptr);
         }
-        if (batch_gdp_tabs_[(size_t) di] && batch_kv_tabs_[(size_t) di] &&
-            h_batch_gdp_tabs_[(size_t) di] && h_batch_kv_tabs_[(size_t) di]) { return; }
+        if (!h_batch_toks_) {
+            NCCK(cudaHostAlloc(&h_batch_toks_, 64u * sizeof(int32_t), cudaHostAllocDefault));
+        }
+        if (batch_gdp_tabs_[(size_t) di] && batch_kv_tabs_[(size_t) di] && batch_seal4_tabs_[(size_t) di] &&
+            h_batch_gdp_tabs_[(size_t) di] && h_batch_kv_tabs_[(size_t) di] && h_batch_seal4_tabs_[(size_t) di]) {
+            return;
+        }
         const size_t nl = std::max<size_t>(1u, (size_t) n_layer_);
         cudaSetDevice(devs_[(size_t) di].runtime);
         if (!batch_gdp_tabs_[(size_t) di]) {
@@ -40323,17 +40432,103 @@ class cuda_backend final : public backend {
         if (!batch_kv_tabs_[(size_t) di]) {
             NCCK(cudaMalloc(&batch_kv_tabs_[(size_t) di], nl * sizeof(BatchKvTab)));
         }
+        if (!batch_seal4_tabs_[(size_t) di]) {
+            NCCK(cudaMalloc(&batch_seal4_tabs_[(size_t) di], nl * sizeof(Seal4SlotTab)));
+        }
         if (!h_batch_gdp_tabs_[(size_t) di]) {
             NCCK(cudaHostAlloc(&h_batch_gdp_tabs_[(size_t) di], nl * sizeof(BatchGdpTab), cudaHostAllocDefault));
         }
         if (!h_batch_kv_tabs_[(size_t) di]) {
             NCCK(cudaHostAlloc(&h_batch_kv_tabs_[(size_t) di], nl * sizeof(BatchKvTab), cudaHostAllocDefault));
         }
+        if (!h_batch_seal4_tabs_[(size_t) di]) {
+            NCCK(cudaHostAlloc(&h_batch_seal4_tabs_[(size_t) di], nl * sizeof(Seal4SlotTab), cudaHostAllocDefault));
+        }
+    }
+
+    // Bulk-populate & async-upload all per-layer GDP/KV/Seal4 slot tables + tokens for TP graph replay.
+    void prepare_tp_batch_tabs(const BatchSlot * slots, int B) {
+        for (int di = 0; di < tp_n_; ++di) { ensure_batch_tabs(di); }
+        for (int j = 0; j < B; ++j) { h_batch_toks_[j] = slots[j].token; }
+        {
+            DevCtx & d0 = devs_[0];
+            cudaSetDevice(d0.runtime);
+            NCCK(cudaMemcpyAsync(d0.ws.d_tokens, h_batch_toks_, (size_t) B * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, d0.stream));
+        }
+        const bool seal4_slots = (slots[0].st->kv_mode == 3);
+        uint32_t n_gdp_max = 0, n_spar_max = 0;
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            const LayerGpu & l0 = layers_tp_[il][0];
+            if (l0.mixer == mixer_kind::gdp) {
+                const uint32_t gi = (uint32_t) l0.gdp_index;
+                if (gi + 1u > n_gdp_max) { n_gdp_max = gi + 1u; }
+                for (int di = 0; di < tp_n_; ++di) {
+                    BatchGdpTab & tab = h_batch_gdp_tabs_[(size_t) di][(size_t) gi];
+                    for (int j = 0; j < B; ++j) {
+                        const auto & gs = slots[j].st->gdp[(size_t) gi * (size_t) tp_n_ + (size_t) di];
+                        tab.conv_hist[j] = gs.conv_hist;
+                        tab.s[j]         = gs.s;
+                    }
+                }
+            } else {
+                const uint32_t si = (uint32_t) l0.sparse_index;
+                if (si + 1u > n_spar_max) { n_spar_max = si + 1u; }
+                for (int di = 0; di < tp_n_; ++di) {
+                    BatchKvTab & tab = h_batch_kv_tabs_[(size_t) di][(size_t) si];
+                    for (int j = 0; j < B; ++j) {
+                        const auto & kv = slots[j].st->kv[(size_t) si * (size_t) tp_n_ + (size_t) di];
+                        tab.k[j]     = kv.k;
+                        tab.v[j]     = kv.v;
+                        tab.idx_k[j] = kv.idx_k;
+                        tab.hd_k[j]  = kv_stream_on_ ? kv.hd_k : nullptr;
+                        tab.hd_v[j]  = kv_stream_on_ ? kv.hd_v : nullptr;
+                        tab.pos[j]   = slots[j].pos0;
+                        tab.mode[j]  = slots[j].st->kv_mode;
+                    }
+                    if (seal4_slots) {
+                        Seal4SlotTab & stab = h_batch_seal4_tabs_[(size_t) di][(size_t) si];
+                        stab.n_slots = B;
+                        for (int j = 0; j < B; ++j) {
+                            const auto & kv = slots[j].st->kv[(size_t) si * (size_t) tp_n_ + (size_t) di];
+                            stab.k_seal[j]       = kv.k;
+                            stab.v_seal[j]       = kv.v;
+                            stab.host_k_seal[j]  = kv.seal4.host_k_seal;
+                            stab.host_v_seal[j]  = kv.seal4.host_v_seal;
+                            stab.k_sink[j]       = kv.seal4.k_sink;
+                            stab.v_sink[j]       = kv.seal4.v_sink;
+                            stab.k_ring[j]       = kv.seal4.k_ring;
+                            stab.v_ring[j]       = kv.seal4.v_ring;
+                            stab.sealed_until[j] = kv.seal4.sealed_until;
+                            stab.ring_blocks[j]  = kv.seal4.ring_blocks;
+                            stab.pos[j]          = slots[j].pos0;
+                        }
+                    }
+                }
+            }
+        }
+        for (int di = 0; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            if (n_gdp_max > 0) {
+                NCCK(cudaMemcpyAsync(batch_gdp_tabs_[(size_t) di], h_batch_gdp_tabs_[(size_t) di],
+                                     (size_t) n_gdp_max * sizeof(BatchGdpTab), cudaMemcpyHostToDevice, d.stream));
+            }
+            if (n_spar_max > 0) {
+                NCCK(cudaMemcpyAsync(batch_kv_tabs_[(size_t) di], h_batch_kv_tabs_[(size_t) di],
+                                     (size_t) n_spar_max * sizeof(BatchKvTab), cudaMemcpyHostToDevice, d.stream));
+                if (seal4_slots) {
+                    NCCK(cudaMemcpyAsync(batch_seal4_tabs_[(size_t) di], h_batch_seal4_tabs_[(size_t) di],
+                                         (size_t) n_spar_max * sizeof(Seal4SlotTab), cudaMemcpyHostToDevice, d.stream));
+                }
+            }
+        }
     }
 
     // GDP mixer for a batched decode step: QKV/gate/decay/beta + gated norm + wo run batched at T = B (weights read
     // once); the causal conv and the recurrent step run per slot through the slot tables (own conv_hist/s per row).
-    void run_gdp_tp_slots_dev(int di, LayerGpu & l, const BatchSlot * slots, int B, Workspace & w, cudaStream_t st) {
+    void run_gdp_tp_slots_dev(int di, LayerGpu & l, const BatchSlot * slots, int B, Workspace & w, cudaStream_t st,
+                              bool graph_mode = false) {
         const TpShard & sh = devs_[(size_t) di].sh;
         const int ch_loc = (int) (4 * sh.gdp_d + 3 * sh.gdp_v);
         const DevMat * gmats[6] = {&l.wq, &l.wk, &l.wv, &l.wgate, &l.ssm_alpha, &l.ssm_beta};
@@ -40384,14 +40579,16 @@ class cuda_backend final : public backend {
         }
         const int G_loc = (int) sh.g_n;
         if (K_ == 128 && Vh_ <= 64) {
-            BatchGdpTab & tab = h_batch_gdp_tabs_[(size_t) di][(size_t) l.gdp_index];
-            for (int j = 0; j < B; ++j) {
-                const auto & gs = slots[j].st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
-                tab.conv_hist[j] = gs.conv_hist;
-                tab.s[j]         = gs.s;
-            }
             BatchGdpTab * tab_d = batch_gdp_tabs_[(size_t) di] + (size_t) l.gdp_index;
-            NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
+            if (!graph_mode) {
+                BatchGdpTab & tab = h_batch_gdp_tabs_[(size_t) di][(size_t) l.gdp_index];
+                for (int j = 0; j < B; ++j) {
+                    const auto & gs = slots[j].st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                    tab.conv_hist[j] = gs.conv_hist;
+                    tab.s[j]         = gs.s;
+                }
+                NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
+            }
             gdp_conv_slots_kernel<<<dim3((unsigned) grid_for(ch_loc, 256), (unsigned) B, 1u), 256, 0, st>>>(
                 w.qkv, l.ssm_conv_w, tab_d, w.conv, ch_loc, B);
             NCCK(cudaGetLastError());
@@ -40429,7 +40626,8 @@ class cuda_backend final : public backend {
     // Sparse (MQA) mixer for a batched decode step: projections + indexer norms batched at T = B (weights read
     // once); KV store, indexer scores/top-k and MQA run per slot through BatchKvTab (own cache/pos/mode per row).
     // Non-256 head dims fall back to the existing per-token attention core on an offset workspace copy.
-    void run_sparse_tp_slots_dev(int di, LayerGpu & l, const BatchSlot * slots, int B, Workspace & w, cudaStream_t st) {
+    void run_sparse_tp_slots_dev(int di, LayerGpu & l, const BatchSlot * slots, int B, Workspace & w, cudaStream_t st,
+                                 bool graph_mode = false) {
         const TpShard & sh = devs_[(size_t) di].sh;
         const int qdim_loc = (int) (sh.h_n * D_);
         const int adim_loc = (int) (sh.h_n * Vd_);
@@ -40494,42 +40692,48 @@ class cuda_backend final : public backend {
         scale_kernel<<<grid_for(B * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, B * (int) Ih_);
         NCCK(cudaGetLastError());
 
-        BatchKvTab & tab = h_batch_kv_tabs_[(size_t) di][(size_t) l.sparse_index];
-        int64_t max_vis = 0;
-        for (int j = 0; j < B; ++j) {
-            const auto & kv = slots[j].st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
-            tab.k[j]     = kv.k;
-            tab.v[j]     = kv.v;
-            tab.idx_k[j] = kv.idx_k;
-            tab.hd_k[j]  = kv_stream_on_ ? kv.hd_k : nullptr;
-            tab.hd_v[j]  = kv_stream_on_ ? kv.hd_v : nullptr;
-            tab.pos[j]   = slots[j].pos0;
-            tab.mode[j]  = slots[j].st->kv_mode;
-            max_vis = std::max(max_vis, slots[j].pos0 + 1);
-        }
         BatchKvTab * tab_d = batch_kv_tabs_[(size_t) di] + (size_t) l.sparse_index;
-        NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
+        int64_t max_vis = 0;
+        if (!graph_mode) {
+            BatchKvTab & tab = h_batch_kv_tabs_[(size_t) di][(size_t) l.sparse_index];
+            for (int j = 0; j < B; ++j) {
+                const auto & kv = slots[j].st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                tab.k[j]     = kv.k;
+                tab.v[j]     = kv.v;
+                tab.idx_k[j] = kv.idx_k;
+                tab.hd_k[j]  = kv_stream_on_ ? kv.hd_k : nullptr;
+                tab.hd_v[j]  = kv_stream_on_ ? kv.hd_v : nullptr;
+                tab.pos[j]   = slots[j].pos0;
+                tab.mode[j]  = slots[j].st->kv_mode;
+                max_vis = std::max(max_vis, slots[j].pos0 + 1);
+            }
+            NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
+        }
         const int idx_mode = idx_kv_mode();
         const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
         const bool seal4_slots = (slots[0].st->kv_mode == 3);
-        Seal4SlotTab stab{};
+        Seal4SlotTab * stab_d = batch_seal4_tabs_[(size_t) di] + (size_t) l.sparse_index;
         if (seal4_slots) {
-            stab.n_slots = B;
-            for (int j = 0; j < B; ++j) {
-                const auto & kv = slots[j].st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
-                stab.k_seal[j]       = kv.k;
-                stab.v_seal[j]       = kv.v;
-                stab.host_k_seal[j]  = kv.seal4.host_k_seal;
-                stab.host_v_seal[j]  = kv.seal4.host_v_seal;
-                stab.k_sink[j]       = kv.seal4.k_sink;
-                stab.v_sink[j]       = kv.seal4.v_sink;
-                stab.k_ring[j]       = kv.seal4.k_ring;
-                stab.v_ring[j]       = kv.seal4.v_ring;
-                stab.sealed_until[j] = kv.seal4.sealed_until;
-                stab.ring_blocks[j]  = kv.seal4.ring_blocks;
-                stab.pos[j]          = slots[j].pos0;
+            if (!graph_mode) {
+                Seal4SlotTab & stab = h_batch_seal4_tabs_[(size_t) di][(size_t) l.sparse_index];
+                stab.n_slots = B;
+                for (int j = 0; j < B; ++j) {
+                    const auto & kv = slots[j].st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                    stab.k_seal[j]       = kv.k;
+                    stab.v_seal[j]       = kv.v;
+                    stab.host_k_seal[j]  = kv.seal4.host_k_seal;
+                    stab.host_v_seal[j]  = kv.seal4.host_v_seal;
+                    stab.k_sink[j]       = kv.seal4.k_sink;
+                    stab.v_sink[j]       = kv.seal4.v_sink;
+                    stab.k_ring[j]       = kv.seal4.k_ring;
+                    stab.v_ring[j]       = kv.seal4.v_ring;
+                    stab.sealed_until[j] = kv.seal4.sealed_until;
+                    stab.ring_blocks[j]  = kv.seal4.ring_blocks;
+                    stab.pos[j]          = slots[j].pos0;
+                }
+                NCCK(cudaMemcpyAsync(stab_d, &stab, sizeof(stab), cudaMemcpyHostToDevice, st));
             }
-            seal4_append_slots(stab, w.k, w.v, 1, (int) D_, st);
+            seal4_append_slots_dev(stab_d, B, w.k, w.v, 1, (int) D_, st);
         } else {
             kv_store_slots_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) B, 1u), 32, 0, st>>>(
                 tab_d, 0, w.k, (int) D_, idx_mode, kv_res);
@@ -40542,7 +40746,9 @@ class cuda_backend final : public backend {
 
         const int H_loc = (int) sh.h_n;
         if (D_ == 256 && Vd_ == 256) {
-            const int idx_blocks = std::max(1, std::min(std::max(1, w.sm_count * 4), grid_for((int) max_vis, 8)));
+            const int idx_blocks = graph_mode
+                                       ? std::max(1, w.sm_count * 4)
+                                       : std::max(1, std::min(std::max(1, w.sm_count * 4), grid_for((int) max_vis, 8)));
             indexer_scores_slots_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1u), 256, 0, st>>>(
                 w.idx_q, w.idx_w, tab_d, w.scores_idx, w.idx_score_stride, (int) Ih_, (int) Id_, idx_mode);
             NCCK(cudaGetLastError());
@@ -40556,8 +40762,8 @@ class cuda_backend final : public backend {
                     n_splits >>= 1;
                 }
                 float * scr = (n_splits > 1) ? w.mqa_part_o : nullptr;
-                seal4_attn_256_slots(stab, w.qkv, w.sel, H_loc, 1, (int) topk_, attn_scale_, n_splits, scr,
-                                     w.attn_out, st);
+                seal4_attn_256_slots_dev(stab_d, B, w.qkv, w.sel, H_loc, 1, (int) topk_, attn_scale_, n_splits, scr,
+                                         w.attn_out, st);
             } else {
                 const int h_tiles = (H_loc + 3) / 4;
                 mqa_splitk_256_slots_kernel<false><<<dim3((unsigned) kMqaSplits, (unsigned) B, (unsigned) h_tiles), 128, 0, st>>>(
@@ -40587,7 +40793,7 @@ class cuda_backend final : public backend {
     // One batched TP decode step for B slots (see step_batch): mirrors run_tokens_batch_tp_impl's eager,
     // non-overlap path with T = B, except both mixers are slot-aware. Always uses the P2P RS all-reduce kernels
     // (never the host-DMA path), no CUDA graphs, no MTP, no verify window. Returns the sync slots consumed.
-    uint32_t run_step_batch_tp_impl(const BatchSlot * slots, int B, bool do_ablate) {
+    uint32_t run_step_batch_tp_impl(const BatchSlot * slots, int B, bool do_ablate, bool graph_mode = false) {
         // MAYA_NC_TP_TIMING segments (see tp_timing_* members): every stamp is guarded by tp_timing,
         // so when off this costs one predictable branch per segment and no clock reads.
         tp_timing_init_once();
@@ -40608,15 +40814,20 @@ class cuda_backend final : public backend {
         const int tl4 = tl >> 2;
         const int e4  = (int) (E_ >> 2);
         const int n_streams_f4 = (B * (int) S_ * (int) E_) >> 2;
-        std::vector<int32_t> toks((size_t) B);
-        for (int j = 0; j < B; ++j) { toks[(size_t) j] = slots[j].token; }
-        for (int di = 0; di < tp_n_; ++di) { ensure_batch_tabs(di); }
+        std::vector<int32_t> toks;
+        if (!graph_mode) {
+            toks.resize((size_t) B);
+            for (int j = 0; j < B; ++j) { toks[(size_t) j] = slots[j].token; }
+            for (int di = 0; di < tp_n_; ++di) { ensure_batch_tabs(di); }
+        }
         // 1. Embed on GPU 0 and broadcast w.streams to all TP devices.
         {
             DevCtx & d0 = devs_[0];
             cudaSetDevice(d0.runtime);
-            NCCK(cudaMemcpyAsync(d0.ws.d_tokens, toks.data(), (size_t) B * sizeof(int32_t),
-                                 cudaMemcpyHostToDevice, d0.stream));
+            if (!graph_mode) {
+                NCCK(cudaMemcpyAsync(d0.ws.d_tokens, toks.data(), (size_t) B * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, d0.stream));
+            }
             if (token_embd_.type == T_Q8_0) {
                 embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) B, 1), 256, 0, d0.stream>>>(
                     token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
@@ -40668,9 +40879,9 @@ class cuda_backend final : public backend {
                 }
                 const auto tp_t_mix = tp_stamp();
                 if (l.mixer == mixer_kind::gdp) {
-                    run_gdp_tp_slots_dev(di, l, slots, B, w, d.stream);
+                    run_gdp_tp_slots_dev(di, l, slots, B, w, d.stream, graph_mode);
                 } else {
-                    run_sparse_tp_slots_dev(di, l, slots, B, w, d.stream);
+                    run_sparse_tp_slots_dev(di, l, slots, B, w, d.stream, graph_mode);
                 }
                 if (l.mixer == mixer_kind::gdp) { tp_add(&tp_gdp_ms, tp_t_mix); }
                 else                            { tp_add(&tp_spar_ms, tp_t_mix); }

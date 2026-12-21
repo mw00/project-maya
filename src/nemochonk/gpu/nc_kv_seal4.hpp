@@ -107,6 +107,10 @@ void seal4_append_dev(const Seal4State & st, const float * k, const float * v,
 void seal4_append_slots(const Seal4SlotTab & tab, const float * k, const float * v,
                         int nkv, int hd, void * stream);
 
+// Graph-safe multi-slot batched append: reads Seal4SlotTab from device memory `tab_d`.
+void seal4_append_slots_dev(const Seal4SlotTab * tab_d, int n_slots, const float * k, const float * v,
+                            int nkv, int hd, void * stream);
+
 // Fused Seal4 MQA/GQA sparse/dense attention for hd == 256, nkv == 1 (NemoChonk geometry).
 // `sel_ids`: [T, topk] when do_sel == true, else nullptr (attends [0, pos0 + t + 1)).
 // `scratch`: required when n_splits > 1, size >= T * nh * n_splits * 258 floats.
@@ -121,6 +125,11 @@ void seal4_attn_256(const Seal4State & st, const float * q_all, const int32_t * 
 void seal4_attn_256_slots(const Seal4SlotTab & tab, const float * q_all, const int32_t * sel_ids,
                           int nh, int nkv, int topk, float attn_scale,
                           int n_splits, float * scratch, float * out, void * stream);
+
+// Graph-safe multi-slot batched Seal4 attention: reads Seal4SlotTab from device memory `tab_d`.
+void seal4_attn_256_slots_dev(const Seal4SlotTab * tab_d, int n_slots, const float * q_all, const int32_t * sel_ids,
+                              int nh, int nkv, int topk, float attn_scale,
+                              int n_splits, float * scratch, float * out, void * stream);
 
 // Dequantize a contiguous block range [blk_begin, blk_end) (for unit tests / verification).
 void seal4_dequant_rows(const Seal4State & st, int64_t pos0, int64_t n_rows,

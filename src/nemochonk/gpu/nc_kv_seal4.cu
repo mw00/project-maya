@@ -456,6 +456,37 @@ __global__ void k_nc_seal4_slots_advance(const Seal4SlotTab tab) {
     if (next > cur) { *tab.sealed_until[s] = static_cast<int32_t>(next); }
 }
 
+__global__ void k_nc_seal4_slots_write_dev(const Seal4SlotTab * tab_d, const float * k, const float * v, int nkv, int hd) {
+    const Seal4SlotTab & tab = *tab_d;
+    const int s = static_cast<int>(blockIdx.y);
+    const size_t w = static_cast<size_t>(nkv) * static_cast<size_t>(hd);
+    seal4_dev_write_body(tab.k_sink[s], tab.v_sink[s], tab.k_ring[s], tab.v_ring[s],
+                         k + static_cast<size_t>(s) * w, v + static_cast<size_t>(s) * w,
+                         1, tab.pos[s], nkv, hd, tab.sealed_until[s]);
+}
+
+__global__ void __launch_bounds__(512)
+k_nc_seal4_slots_encode_dev(const Seal4SlotTab * tab_d, int nkv, int hd) {
+    const Seal4SlotTab & tab = *tab_d;
+    const int s = static_cast<int>(blockIdx.z);
+    seal4_dev_encode_body(tab.k_seal[s], tab.v_seal[s], tab.host_k_seal[s], tab.host_v_seal[s],
+                          tab.ring_blocks[s], tab.k_ring[s], tab.v_ring[s],
+                          tab.sealed_until[s], tab.pos[s], 1, nkv, hd);
+}
+
+__global__ void k_nc_seal4_slots_advance_dev(const Seal4SlotTab * tab_d) {
+    const Seal4SlotTab & tab = *tab_d;
+    const int s = static_cast<int>(threadIdx.x);
+    if (s >= tab.n_slots) { return; }
+    const int64_t end_pos = tab.pos[s] + 1;
+    const int64_t target = (end_pos - kSealLagToks < kSealSinkToks)
+                               ? int64_t(kSealSinkToks)
+                               : ((end_pos - kSealLagToks) & ~int64_t(kSealBlockToks - 1));
+    const int64_t cur = static_cast<int64_t>(*tab.sealed_until[s]);
+    const int64_t next = (target < cur + 2 * kSealBlockToks) ? target : (cur + 2 * kSealBlockToks);
+    if (next > cur) { *tab.sealed_until[s] = static_cast<int32_t>(next); }
+}
+
 // GQA/MQA-grouped Seal4 FlashDecoding attention kernel for hd == 256.
 // One CTA handles G query heads sharing one KV head so each SealBlock4 is decoded ONCE per G heads.
 // Single-space accumulation: unsealed (sink/ring) V is FWHT-rotated into the sealed basis on the fly.
@@ -465,24 +496,26 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
                     int nh, int nkv, int topk, float attn_scale,
                     int64_t pos0_imm, const int64_t * __restrict__ d_pos0, int pos_offset,
                     bool do_sel, bool multi_slot, int n_splits, size_t scratch_row,
-                    float * __restrict__ scratch, float * __restrict__ out) {
+                    float * __restrict__ scratch, float * __restrict__ out,
+                    const Seal4SlotTab * tab_d = nullptr) {
     constexpr int HD = 256;
     const int t = static_cast<int>(blockIdx.y);
     const int s = multi_slot ? t : 0;
+    const Seal4SlotTab & tb = tab_d ? *tab_d : tab;
 
-    const uint8_t *  k_seal       = tab.k_seal[s];
-    const uint8_t *  v_seal       = tab.v_seal[s];
-    const uint8_t *  host_k_seal  = tab.host_k_seal[s];
-    const uint8_t *  host_v_seal  = tab.host_v_seal[s];
-    const uint16_t * k_sink       = tab.k_sink[s];
-    const uint16_t * v_sink       = tab.v_sink[s];
-    const uint16_t * k_ring       = tab.k_ring[s];
-    const uint16_t * v_ring       = tab.v_ring[s];
-    const int32_t *  sealed_until = tab.sealed_until[s];
-    const int64_t    ring_blocks  = tab.ring_blocks[s];
+    const uint8_t *  k_seal       = tb.k_seal[s];
+    const uint8_t *  v_seal       = tb.v_seal[s];
+    const uint8_t *  host_k_seal  = tb.host_k_seal[s];
+    const uint8_t *  host_v_seal  = tb.host_v_seal[s];
+    const uint16_t * k_sink       = tb.k_sink[s];
+    const uint16_t * v_sink       = tb.v_sink[s];
+    const uint16_t * k_ring       = tb.k_ring[s];
+    const uint16_t * v_ring       = tb.v_ring[s];
+    const int32_t *  sealed_until = tb.sealed_until[s];
+    const int64_t    ring_blocks  = tb.ring_blocks[s];
 
     const int64_t n_kv = multi_slot
-                             ? (tab.pos[s] + 1)
+                             ? (tb.pos[s] + 1)
                              : ((d_pos0 ? *d_pos0 : pos0_imm) + static_cast<int64_t>(pos_offset + t + 1));
     const int64_t ring_lo = seal_ring_lo_blk(n_kv, ring_blocks);
     const int su = *sealed_until;
@@ -784,7 +817,8 @@ template <int G>
 void launch_attn_256(const Seal4SlotTab & tab, const float * q_all, const int32_t * sel_ids,
                      int T, int nh, int nkv, int topk, float attn_scale,
                      int64_t pos0_imm, const int64_t * d_pos0, int pos_offset,
-                     bool do_sel, bool multi_slot, int n_splits, float * scratch, float * out, cudaStream_t cs) {
+                     bool do_sel, bool multi_slot, int n_splits, float * scratch, float * out, cudaStream_t cs,
+                     const Seal4SlotTab * tab_d = nullptr) {
     const int group = nh / nkv;
     const int subg  = group / G;
     const size_t scratch_row = static_cast<size_t>(nh) * static_cast<size_t>(n_splits) * 258u;
@@ -792,12 +826,12 @@ void launch_attn_256(const Seal4SlotTab & tab, const float * q_all, const int32_
         const dim3 grid(static_cast<unsigned>(nkv * subg), static_cast<unsigned>(T), 1u);
         k_nc_seal4_attn_256<false, G><<<grid, 128, 0, cs>>>(
             tab, q_all, sel_ids, nh, nkv, topk, attn_scale, pos0_imm, d_pos0, pos_offset,
-            do_sel, multi_slot, 1, scratch_row, scratch, out);
+            do_sel, multi_slot, 1, scratch_row, scratch, out, tab_d);
     } else {
         const dim3 grid(static_cast<unsigned>(nkv * subg * n_splits), static_cast<unsigned>(T), 1u);
         k_nc_seal4_attn_256<true, G><<<grid, 128, 0, cs>>>(
             tab, q_all, sel_ids, nh, nkv, topk, attn_scale, pos0_imm, d_pos0, pos_offset,
-            do_sel, multi_slot, n_splits, scratch_row, scratch, out);
+            do_sel, multi_slot, n_splits, scratch_row, scratch, out, tab_d);
         k_nc_seal4_merge_256<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(T), 1u), 256, 0, cs>>>(
             scratch, nh, n_splits, scratch_row, out);
     }
@@ -903,6 +937,19 @@ void seal4_append_slots(const Seal4SlotTab & tab, const float * k, const float *
     k_nc_seal4_slots_advance<<<1, static_cast<unsigned>(std::max(32, tab.n_slots)), 0, cs>>>(tab);
 }
 
+void seal4_append_slots_dev(const Seal4SlotTab * tab_d, int n_slots, const float * k, const float * v,
+                            int nkv, int hd, void * stream) {
+    if (n_slots <= 0 || !tab_d) { return; }
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const size_t w = static_cast<size_t>(nkv) * static_cast<size_t>(hd);
+    const dim3 wgrid(static_cast<unsigned>((w + 255u) / 256u), static_cast<unsigned>(n_slots), 1u);
+    k_nc_seal4_slots_write_dev<<<wgrid, 256, 0, cs>>>(tab_d, k, v, nkv, hd);
+    const int nhalf = hd / 128;
+    const dim3 egrid(2u, static_cast<unsigned>(nkv * nhalf * 2), static_cast<unsigned>(n_slots));
+    k_nc_seal4_slots_encode_dev<<<egrid, 512, 0, cs>>>(tab_d, nkv, hd);
+    k_nc_seal4_slots_advance_dev<<<1, static_cast<unsigned>(std::max(32, n_slots)), 0, cs>>>(tab_d);
+}
+
 void seal4_attn_256(const Seal4State & st, const float * q_all, const int32_t * sel_ids,
                     int T, int nh, int nkv, int topk, float attn_scale,
                     int64_t pos0_imm, const int64_t * d_pos0, int pos_offset,
@@ -940,6 +987,26 @@ void seal4_attn_256_slots(const Seal4SlotTab & tab, const float * q_all, const i
     } else {
         launch_attn_256<1>(tab, q_all, sel_ids, tab.n_slots, nh, nkv, topk, attn_scale, 0, nullptr, 0,
                            false, true, ns, scratch, out, cs);
+    }
+}
+
+void seal4_attn_256_slots_dev(const Seal4SlotTab * tab_d, int n_slots, const float * q_all, const int32_t * sel_ids,
+                              int nh, int nkv, int topk, float attn_scale,
+                              int n_splits, float * scratch, float * out, void * stream) {
+    if (n_slots <= 0 || !tab_d) { return; }
+    const Seal4SlotTab dummy{};
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const int group = nh / nkv;
+    const int ns = (scratch != nullptr && n_splits > 1) ? n_splits : 1;
+    if (group >= 8 && (group % 8) == 0) {
+        launch_attn_256<8>(dummy, q_all, sel_ids, n_slots, nh, nkv, topk, attn_scale, 0, nullptr, 0,
+                           false, true, ns, scratch, out, cs, tab_d);
+    } else if (group >= 4 && (group % 4) == 0) {
+        launch_attn_256<4>(dummy, q_all, sel_ids, n_slots, nh, nkv, topk, attn_scale, 0, nullptr, 0,
+                           false, true, ns, scratch, out, cs, tab_d);
+    } else {
+        launch_attn_256<1>(dummy, q_all, sel_ids, n_slots, nh, nkv, topk, attn_scale, 0, nullptr, 0,
+                           false, true, ns, scratch, out, cs, tab_d);
     }
 }
 
