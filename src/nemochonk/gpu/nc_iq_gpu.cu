@@ -8,6 +8,8 @@
 #include "nc_iq_gpu.h"
 #include "nc_gguf.h"
 
+#include <mutex>
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
@@ -2220,30 +2222,33 @@ __global__ void dequant_iq_to_f16_marlin_kernel(const uint8_t * __restrict__ W, 
     *reinterpret_cast<uint4 *>(out) = *reinterpret_cast<const uint4 *>(h);
 }
 
-// Grow-only split-K partials scratch (single cached allocation, reused across calls/shapes).
-// Allocation happens on the caller's first non-captured use; under stream capture the launcher
-// falls back to kchunks=1 direct output instead of allocating.
-static float * g_dense_marlin_partials = nullptr;
-static size_t g_dense_marlin_partials_cap = 0;
-static int g_dense_marlin_partials_dev = -1;
+// Grow-only split-K partials scratch, per-device (reused across calls/shapes and safe under
+// CUDA Graph capture once pre-allocated). On first non-captured use on a device, allocate at
+// least 4M floats (16 MiB) so subsequent captured TP=4 graphs (up to kchunks=16, T=16,
+// n_out=16384) reuse the buffer with full split-K occupancy instead of falling back to kchunks=1.
+static float * g_dense_marlin_partials[16] = {nullptr};
+static size_t g_dense_marlin_partials_cap[16] = {0};
+static std::mutex g_dense_marlin_partials_mu;
 
-static float * dense_marlin_partials_ensure(int dev, size_t elems) {
-    if (g_dense_marlin_partials && dev == g_dense_marlin_partials_dev && elems <= g_dense_marlin_partials_cap) {
-        return g_dense_marlin_partials;
+static float * dense_marlin_partials_ensure(int dev, size_t elems, bool allow_alloc) {
+    if (dev < 0 || dev >= 16) { return nullptr; }
+    std::lock_guard<std::mutex> lk(g_dense_marlin_partials_mu);
+    if (g_dense_marlin_partials[dev] && elems <= g_dense_marlin_partials_cap[dev]) {
+        return g_dense_marlin_partials[dev];
     }
-    if (g_dense_marlin_partials) {
-        (void) cudaSetDevice(g_dense_marlin_partials_dev);
-        (void) cudaFree(g_dense_marlin_partials);
-        g_dense_marlin_partials = nullptr;
-        g_dense_marlin_partials_cap = 0;
-        g_dense_marlin_partials_dev = -1;
-    }
+    if (!allow_alloc) { return nullptr; }
+    const size_t min_elems = (size_t) 4 * 1024 * 1024;
+    const size_t alloc_elems = elems > min_elems ? elems : min_elems;
     (void) cudaSetDevice(dev);
+    if (g_dense_marlin_partials[dev]) {
+        (void) cudaFree(g_dense_marlin_partials[dev]);
+        g_dense_marlin_partials[dev] = nullptr;
+        g_dense_marlin_partials_cap[dev] = 0;
+    }
     float * p = nullptr;
-    if (cudaMalloc(&p, elems * sizeof(float)) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
-    g_dense_marlin_partials = p;
-    g_dense_marlin_partials_cap = elems;
-    g_dense_marlin_partials_dev = dev;
+    if (cudaMalloc(&p, alloc_elems * sizeof(float)) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+    g_dense_marlin_partials[dev] = p;
+    g_dense_marlin_partials_cap[dev] = alloc_elems;
     return p;
 }
 
@@ -2314,12 +2319,8 @@ static bool launch_dense_marlin_impl(const uint8_t * Wrep, const int8_t * xq, co
         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
         const bool capturing = cudaStreamIsCapturing(st, &cap_status) == cudaSuccess &&
                                cap_status != cudaStreamCaptureStatusNone;
-        if (!capturing) {
-            partials = dense_marlin_partials_ensure(dev, (size_t) kchunks * (size_t) T * (size_t) n_out);
-            if (!partials) { kchunks = 1; }
-        } else {
-            kchunks = 1;
-        }
+        partials = dense_marlin_partials_ensure(dev, (size_t) kchunks * (size_t) T * (size_t) n_out, !capturing);
+        if (!partials) { kchunks = 1; }
     }
     if (T == 1) {
         return launch_dense_marlin_nt<TYPE, 1>(Wrep, xq, xd, y, partials, y_stride, n_out, n_in, T, relu2, kchunks, st);
@@ -2367,12 +2368,8 @@ static bool launch_dense_marlin_wmma_impl(const uint8_t * Wrep, const int8_t * x
         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
         const bool capturing = cudaStreamIsCapturing(st, &cap_status) == cudaSuccess &&
                                cap_status != cudaStreamCaptureStatusNone;
-        if (!capturing) {
-            partials = dense_marlin_partials_ensure(dev, (size_t) kchunks * (size_t) T * (size_t) n_out);
-            if (!partials) { kchunks = 1; }
-        } else {
-            kchunks = 1;
-        }
+        partials = dense_marlin_partials_ensure(dev, (size_t) kchunks * (size_t) T * (size_t) n_out, !capturing);
+        if (!partials) { kchunks = 1; }
     }
     const unsigned blocks = (unsigned) (rtiles * kchunks);
     if (partials) {
@@ -4817,6 +4814,10 @@ bool iq_gpu_dense_marlin_repack(uint32_t type, const uint8_t * src, uint8_t * ds
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     if (!src || !dst || src_stride == 0) { return false; }
     if (!iq_gpu_dense_marlin_supported(type, n_in, n_out)) { return false; }
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        (void) dense_marlin_partials_ensure(dev, (size_t) 4 * 1024 * 1024, true);
+    }
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     if (type == T_Q3_K) { return marlin_repack_pool_impl<T_Q3_K>(src, dst, 1, src_stride, n_in, n_out, st); }
     return marlin_repack_pool_impl<T_Q4_K>(src, dst, 1, src_stride, n_in, n_out, st);
