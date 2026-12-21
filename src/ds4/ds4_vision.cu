@@ -229,6 +229,9 @@ void VisionTower::release() {
         if (stage) cudaFreeHost(stage);
         stage = nullptr;
     }
+    if (io_stage_) cudaFreeHost(io_stage_);
+    io_stage_ = nullptr;
+    io_stage_bytes_ = 0;
     delete[] host_;
 #else
     if (host_) cudaFreeHost(host_);
@@ -496,6 +499,22 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
         host_stage_[0] = first;
         host_stage_[1] = second;
     }
+    {
+        const size_t rgb_max = (size_t) max_n_ * 3 * P * P;
+        const size_t out_max = (size_t) lay_.cells * g.out * sizeof(uint16_t);
+        const size_t need_io = std::max(rgb_max, out_max);
+        if (io_stage_ == nullptr || io_stage_bytes_ < need_io) {
+            if (io_stage_) {
+                cudaFreeHost(io_stage_);
+                io_stage_ = nullptr;
+                io_stage_bytes_ = 0;
+            }
+            void* p = nullptr;
+            VK(cudaHostAlloc(&p, need_io, cudaHostAllocDefault));
+            io_stage_ = p;
+            io_stage_bytes_ = need_io;
+        }
+    }
 #endif
     // the room laid out (load's lay_), the small weights copied in ahead of every kernel on s, cuBLAS's workspace
     auto at = [room](size_t o) { return room + o; };
@@ -558,7 +577,16 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     if (!fetch(0)) return false;
 
     // the patches
-    VK(cudaMemcpyAsync(rgb_, rgb, (size_t) N * 3 * P * P, cudaMemcpyHostToDevice, s));
+    {
+        const size_t rgb_bytes = (size_t) N * 3 * P * P;
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+        // Stage RGB through persistent pinned host memory so ROCclr never transiently registers pageable [heap] pages.
+        std::memcpy(io_stage_, rgb, rgb_bytes);
+        VK(cudaMemcpyAsync(rgb_, io_stage_, rgb_bytes, cudaMemcpyHostToDevice, s));
+#else
+        VK(cudaMemcpyAsync(rgb_, rgb, rgb_bytes, cudaMemcpyHostToDevice, s));
+#endif
+    }
     patchify_kernel<<<N, 3 * P * P, 0, s>>>(rgb_, width, gw, P, patch_);
     if (!gemm(h, pe_w_, 3 * P * P, patch_, 3 * P * P, x_, CUDA_R_32F, D, N, 3 * P * P, D, 1.0f, err)) return false;
     add_rows_kernel<<<N, kT, 0, s>>>(x_, nullptr, 0, pe_b_, D);
@@ -623,9 +651,21 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
     }
     bias_act_kernel<<<dim3(cdiv(g.out, kT), L), kT, 0, s>>>(y_, al2_b_, g.out, 0, outb_);
     rows.resize((size_t) L * g.out);
-    VK(cudaMemcpyAsync(rows.data(), outb_, rows.size() * 2, cudaMemcpyDeviceToHost, s));
-    VK(cudaStreamSynchronize(s));
-    VK(cudaGetLastError());
+    {
+        const size_t out_bytes = rows.size() * sizeof(uint16_t);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+        // Stream s is FIFO: the RGB H2D at the start of run() finished before outb_ was produced.
+        // encode() always drains stream s on exit so io_stage_ is idle before the next call.
+        VK(cudaMemcpyAsync(io_stage_, outb_, out_bytes, cudaMemcpyDeviceToHost, s));
+        VK(cudaStreamSynchronize(s));
+        VK(cudaGetLastError());
+        std::memcpy(rows.data(), io_stage_, out_bytes);
+#else
+        VK(cudaMemcpyAsync(rows.data(), outb_, out_bytes, cudaMemcpyDeviceToHost, s));
+        VK(cudaStreamSynchronize(s));
+        VK(cudaGetLastError());
+#endif
+    }
     return true;
 }
 

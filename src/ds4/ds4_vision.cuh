@@ -79,6 +79,8 @@ private:
     uint16_t* host_ = nullptr;          // every block's [wqkv, wo, w1, w2], then aligner w1, w2
 #if defined(MAYA_USE_HIP) && defined(__linux__)
     void* host_stage_[2] = {nullptr, nullptr};  // pinned weight-copy sources, allocated on the first encode
+    void* io_stage_ = nullptr;                  // pinned RGB H2D / aligner BF16 D2H staging buffer
+    size_t io_stage_bytes_ = 0;
 #endif
     uint8_t* pre_host_ = nullptr;       // pinned: the small weights as the room's first lay_.pre bytes hold them
     size_t block_n_ = 0;                // a block's weights (BF16 values)
