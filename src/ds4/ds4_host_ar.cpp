@@ -134,7 +134,8 @@ void ar_host_sum_avx2(const uint16_t* const* rows, int nm, uint16_t* out, size_t
 }  // namespace
 #endif
 
-#if defined(HAR_X86) && defined(_MSC_VER)
+// (MSVC itself only: clang-cl and ROCm's clang on Windows define _MSC_VER too, and take the __clang__ path above)
+#if defined(HAR_X86) && defined(_MSC_VER) && !defined(__clang__)
 namespace {
 bool msvc_has_avx2_f16c() {
     static const bool ok = [] {
@@ -182,7 +183,7 @@ void ar_host_sum(const uint16_t* const* rows, int nm, uint16_t* out, size_t i0, 
     }
 #endif
     size_t i = i0;
-#if defined(HAR_X86) && defined(_MSC_VER)
+#if defined(HAR_X86) && defined(_MSC_VER) && !defined(__clang__)
     if (msvc_has_avx2_f16c()) i = ar_host_sum_msvc_avx2(rows, nm, out, i0, i1);
 #endif
     for (; i < i1; ++i) {
