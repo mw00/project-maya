@@ -25,6 +25,9 @@ void embed_rows(const float* emb, float* R, int T, int n_embd, cudaStream_t s);
 ///   R[t][d] = post[t][d] * block_out[t] + sum_s comb[t][d][s] * R[t][s];  then ss[t] = sum R[t]^2 (ss may be null).
 void hc_update(const float* block_out, float* R, const float* post, const float* comb, float* ss, int T, int n_embd,
                cudaStream_t s);
+/// Fused mHC write half + ss + 24x(4*E) BF16 mix projection (2 tokens/block, coalesced float4+uint2).
+void hc_update_mix(const float* block_out, float* R, const float* post, const float* comb, const uint16_t* fn,
+                   float* ss, float* mix, int T, int n_embd, cudaStream_t s);
 /// The mHC read half's tail per token, from mix[t][24] (the hc_fn dots of R[t]) and ss[t]: pre/post/comb (the
 /// Sinkhorn), x[t] = rms_norm(sum_s pre_s R[t][s]) * norm_w as F32 and FP16.  n_embd <= 4096.
 struct HcFinishArgs {
@@ -43,6 +46,7 @@ struct HcFinishArgs {
     void* x16 = nullptr;     // T x n_embd FP16
 };
 void hc_finish(const HcFinishArgs& a, cudaStream_t s);
+void hc_fused(const float* block_out, const uint16_t* fn, const HcFinishArgs& a, cudaStream_t s);
 
 /// KDA's three causal convs over the chunk (+SiLU): out_r[t][c] from proj_r[t - hist .. t][c], the history from
 /// conv_state ([3][d_inner][hist], oldest first) for t < hist.  conv_state is NOT advanced (kda_conv_state).
@@ -60,9 +64,24 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1_raw
 /// become the normalised q, k and the decay), the recurrence with each head's value columns over kv_split blocks (a
 /// column's state, delta and output need only its column; the key dims are shared) - its raw output over v - and the
 /// output gate.  kv_split 4 or 8 (0: 4).  Equal to kda_rec up to float summation order.
+void kda_prep_g1_f16(const uint16_t* g1_f16, float* g1_out, const float* dt_bias, const float* ssm_a,
+                     float lower_bound, int n_head, int T, cudaStream_t s);
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
-                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split = 0);
+                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split = 0,
+                   bool qk_prepped = false, bool g1_prepped = false, bool g2_f16 = false);
+
+/// Chunkwise WY-transform KDA helpers (used by glm_prefill with cuBLAS strided batched Tensor-Core GEMMs).
+void kda_chunk_prep_all(float* q, float* k, float* g1_raw, const float* dt_bias, const float* ssm_a,
+                        float lower_bound, int n_head, int T, cudaStream_t s);
+void kda_chunk_build(const float* q, const float* k, const float* log_d, const float* beta_raw,
+                     float* K_dec, float* Q_dec, float* K_end, float* d_end, float* M_inv, float* A_qk,
+                     int n_head, int c0, int L, cudaStream_t s);
+void kda_chunk_wtilde(const float* v, const float* beta_raw, float* W_tilde, int n_head, int c0, int L, cudaStream_t s);
+void kda_chunk_store_decay(const float* O_buf, float* v, float* state, const float* d_end,
+                           int n_head, int c0, int L, cudaStream_t s);
+void kda_chunk_out_gate(const float* v, const float* g2_raw, const float* norm_w, float eps,
+                        int n_head, int T, void* out16, cudaStream_t s);
 
 /// DSA after the first projections, per token t at position p0 + t: q_a norm (-> qr F32 + FP16), kv_a norm into the
 /// latent cache, the indexer key's layer norm and the compressor gate into their caches.
@@ -97,7 +116,7 @@ void dsa_select(const float* score, int score_ld, int p0, int kpool, int top_poo
 /// false: not taken (MAYA_GLM_PROMPT_DSA=0, before sm_80, HIP, another shape, no VRAM for its plan) - call the pair.
 bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int p0, int kpool,
                  int T, int max_vis, float* score, int score_ld, int top_pools_max, int tail, int n_sel_max,
-                 int* cells, int* n_sel, cudaStream_t s);
+                 int* cells, int* n_sel, cudaStream_t s, uint16_t* ext_scratch = nullptr, int64_t ext_scratch_elems = 0);
 #if defined(MAYA_USE_HIP)
 /// The same attention with Q in FP16 ([T][n_head][512]) on the WMMA units (rocWMMA, RDNA3/RDNA4): FP16 operands, F32
 /// accumulation and softmax.  n_head % 16 == 0, kv_lora 512.
@@ -137,6 +156,11 @@ bool mla_attend_rows_v70(const float* q_abs, int64_t q_stride, const uint16_t* c
 /// scale) . lat_c.  kv_lora 512, n_head % 16 == 0.
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
               int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false);
+#if !defined(MAYA_USE_HIP)
+bool mla_attn_f16q_mma64_ok(int n_head, int kv_lora);
+void mla_attn_f16q_mma64(const uint16_t* q16, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
+                         int n_head, int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8 = false);
+#endif
 
 /// h[t] = rms(mean of the 4 streams of R[t]) * w - the final hidden state per row (the NextN block's input).
 void head_rows(const float* R, const float* w, float eps, int T, int n_embd, float* h, cudaStream_t s);

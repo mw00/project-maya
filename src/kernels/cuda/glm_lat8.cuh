@@ -84,4 +84,26 @@ __device__ __forceinline__ uint4 lat8_h8(const uint8_t* rec, int kv, int c8) {
     return make_uint4(lo.x, lo.y, hi.x, hi.y);
 }
 
+struct Lat8Raw {
+    uint2 w;
+    uint16_t d;
+};
+__device__ __forceinline__ Lat8Raw lat8_fetch_raw(const uint8_t* rec, int kv, int c8) {
+    Lat8Raw r;
+    r.w = ((const uint2*) rec)[c8];
+    r.d = ((const uint16_t*) (rec + kv))[c8 >> 2];
+    return r;
+}
+__device__ __forceinline__ uint4 lat8_unpack_raw(Lat8Raw r) {
+    const __half d = __ushort_as_half(r.d);
+#if defined(MAYA_USE_HIP)
+    if (!lat8_normal(d)) {
+        const uint2 lo = lat8_q4_f32(r.w.x, __half2float(d)), hi = lat8_q4_f32(r.w.y, __half2float(d));
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
+    }
+#endif
+    const uint2 lo = lat8_q4(r.w.x, __half2half2(d)), hi = lat8_q4(r.w.y, __half2half2(d));
+    return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
 }  // namespace maya::kernels::glmb
