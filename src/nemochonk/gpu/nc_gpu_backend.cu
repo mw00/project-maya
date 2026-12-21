@@ -22824,6 +22824,8 @@ class cuda_backend final : public backend {
                     l.ffn_gate_inp = mat(t.ffn_gate_inp);
                     l.ffn_latent_down = mat(t.ffn_latent_down);
                     l.ffn_latent_up = mat(t.ffn_latent_up);
+                    try_dense_marlin_repack(l.ffn_latent_down, di, uploaded_vram);
+                    try_dense_marlin_repack(l.ffn_latent_up, di, uploaded_vram);
                     l.ffn_up_shexp = mat(t.ffn_up_shexp);
                     l.ffn_down_shexp = mat(t.ffn_down_shexp);
                     try_dense_marlin_repack(l.ffn_up_shexp, di, uploaded_vram);
@@ -23861,6 +23863,8 @@ class cuda_backend final : public backend {
                             l.ffn_gate_inp = upload_mat_dev(t.ffn_gate_inp, di, uploaded_vram);
                             l.ffn_latent_down = upload_mat_dev(t.ffn_latent_down, di, uploaded_vram);
                             l.ffn_latent_up = upload_mat_dev(t.ffn_latent_up, di, uploaded_vram);
+                            try_dense_marlin_repack(l.ffn_latent_down, di, uploaded_vram);
+                            try_dense_marlin_repack(l.ffn_latent_up, di, uploaded_vram);
                             l.ffn_up_shexp = upload_row_slice(t.ffn_up_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
                             l.ffn_down_shexp = upload_col_slice(t.ffn_down_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
                             try_dense_marlin_repack(l.ffn_up_shexp, di, uploaded_vram);
