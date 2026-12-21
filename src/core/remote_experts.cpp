@@ -13,6 +13,9 @@
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #include "maya/prefill/moe_rdna_f16.hpp"
 #endif
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
+#include "maya/prefill/moe_dot_gcn.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -2535,6 +2538,19 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         err = "GLM expert helper: prompt experts read from the tier go through MMQ (MAYA_GLM_LINK_PF_FUSED=0)";
         return false;
     }
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
+    // THE DOT PRODUCT OF THE MI50 HELPERS (MAYA_GLM_PF_DOT; IQ2_S, IQ3_S and IQ3_XXS): a window's experts in one launch a
+    // product, its tile list in the kernel's parameters, against MMQ's launches of 9 to 32 blocks an expert.  A window with
+    // an expert read from the tier keeps MMQ's launches, and so does a window the product refuses.
+    namespace gcn = maya::prefill::gcn;
+    const bool dot = !fused && gcn::supported(gu_type) && gcn::supported(d_type);
+    const auto held = [&](const std::vector<Piece>& ps) {   // no expert of the window is read from the tier
+        for (const auto& pc : ps)
+            if (staged != nullptr && staged[(size_t) pc.j] != nullptr) return false;
+        return true;
+    };
+    std::vector<gcn::Expert> dot_ex;
+#endif
 #if defined(MAYA_HIP_PREFILL_FUSED)
     namespace rf = maya::prefill::rdna4;
     namespace rf16 = maya::prefill::rdna_f16;
@@ -2654,30 +2670,40 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         mmq::quantize(x_d, rtok_d + a, Xq, gu_type, E, E, nr, s);
         glmpf::mmq_clamp(dsa, Xq, nr, E, gu_type, s);
-        int pi = 0;
-        fan_out();
-        for (const auto& pc : ps) {
-            const int si = pi % ns;
-            const uint8_t* tier = staged != nullptr ? staged[(size_t) pc.j] : nullptr;
-            if (tier != nullptr) cudaMemcpyAsync(tier_slot[si], tier, gu_bytes, cudaMemcpyHostToDevice, st[si]);
-            mmq::Product P;
-            P.w = tier != nullptr ? tier_slot[si] : dev_of[(size_t) pc.j];
-            P.type = gu_type;
-            P.w_rows = 2 * (int64_t) nff;
-            P.w_cols = E;
-            P.expert_bytes = gu_bytes;
-            P.n = 1;
-            P.xq = Xq;
-            P.bounds = pf_bnd_d_ + 2 * pc.b;
-            P.ids = iota;
-            P.total_rows = nr;
-            P.max_rows = pc.hi - pc.lo;
-            P.dst = GU;
-            P.ld_dst = 2 * (int64_t) nff;
-            mq.run(P, st[si]);
-            ++pi;
+        bool done = false;
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
+        if (dot && held(ps)) {
+            dot_ex.clear();
+            for (const auto& pc : ps) dot_ex.push_back({dev_of[(size_t) pc.j], pc.lo, pc.hi});
+            done = gcn::product(gu_type, dot_ex.data(), (int) dot_ex.size(), Xq, nr, 2 * (int64_t) nff, E, GU, 2 * (int64_t) nff, s);
         }
-        fan_in();
+#endif
+        if (!done) {
+            int pi = 0;
+            fan_out();
+            for (const auto& pc : ps) {
+                const int si = pi % ns;
+                const uint8_t* tier = staged != nullptr ? staged[(size_t) pc.j] : nullptr;
+                if (tier != nullptr) cudaMemcpyAsync(tier_slot[si], tier, gu_bytes, cudaMemcpyHostToDevice, st[si]);
+                mmq::Product P;
+                P.w = tier != nullptr ? tier_slot[si] : dev_of[(size_t) pc.j];
+                P.type = gu_type;
+                P.w_rows = 2 * (int64_t) nff;
+                P.w_cols = E;
+                P.expert_bytes = gu_bytes;
+                P.n = 1;
+                P.xq = Xq;
+                P.bounds = pf_bnd_d_ + 2 * pc.b;
+                P.ids = iota;
+                P.total_rows = nr;
+                P.max_rows = pc.hi - pc.lo;
+                P.dst = GU;
+                P.ld_dst = 2 * (int64_t) nff;
+                mq.run(P, st[si]);
+                ++pi;
+            }
+            fan_in();
+        }
         gb::swiglu_rows(GU, GU, nr, nff, limit, s, 2 * nff);
 #if defined(MAYA_HIP_PREFILL_FUSED)
         if (fused) {   // (mode 2: H rounded as the fused gate/up writes it, the down in one launch)
@@ -2687,31 +2713,41 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         if (!fused) mmq::quantize(GU, nullptr, Hq, d_type, nff, 2 * (int64_t) nff, nr, s);
         if (!fused) glmpf::mmq_clamp(dsa, Hq, nr, nff, d_type, s);
-        pi = 0;
-        fan_out();
-        for (const auto& pc : ps) {
-            if (fused) break;
-            const int si = pi % ns;
-            const uint8_t* tier = staged != nullptr ? staged[(size_t) pc.j] : nullptr;
-            if (tier != nullptr) cudaMemcpyAsync(tier_slot[si], tier + down_off, dn_bytes, cudaMemcpyHostToDevice, st[si]);
-            mmq::Product D;
-            D.w = (tier != nullptr ? tier_slot[si] : dev_of[(size_t) pc.j]) + down_off;
-            D.type = d_type;
-            D.w_rows = E;
-            D.w_cols = nff;
-            D.expert_bytes = dn_bytes;
-            D.n = 1;
-            D.xq = Hq;
-            D.bounds = pf_bnd_d_ + 2 * pc.b;
-            D.ids = iota;
-            D.total_rows = nr;
-            D.max_rows = pc.hi - pc.lo;
-            D.dst = OUTP;
-            D.ld_dst = E;
-            mq.run(D, st[si]);
-            ++pi;
+        done = false;
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
+        if (dot && held(ps)) {
+            dot_ex.clear();
+            for (const auto& pc : ps) dot_ex.push_back({dev_of[(size_t) pc.j] + down_off, pc.lo, pc.hi});
+            done = gcn::product(d_type, dot_ex.data(), (int) dot_ex.size(), Hq, nr, E, nff, OUTP, E, s);
         }
-        fan_in();
+#endif
+        if (!done) {
+            int pi = 0;
+            fan_out();
+            for (const auto& pc : ps) {
+                if (fused) break;
+                const int si = pi % ns;
+                const uint8_t* tier = staged != nullptr ? staged[(size_t) pc.j] : nullptr;
+                if (tier != nullptr) cudaMemcpyAsync(tier_slot[si], tier + down_off, dn_bytes, cudaMemcpyHostToDevice, st[si]);
+                mmq::Product D;
+                D.w = (tier != nullptr ? tier_slot[si] : dev_of[(size_t) pc.j]) + down_off;
+                D.type = d_type;
+                D.w_rows = E;
+                D.w_cols = nff;
+                D.expert_bytes = dn_bytes;
+                D.n = 1;
+                D.xq = Hq;
+                D.bounds = pf_bnd_d_ + 2 * pc.b;
+                D.ids = iota;
+                D.total_rows = nr;
+                D.max_rows = pc.hi - pc.lo;
+                D.dst = OUTP;
+                D.ld_dst = E;
+                mq.run(D, st[si]);
+                ++pi;
+            }
+            fan_in();
+        }
         gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
         a = b;
         if (2 * (bp + n + 2) > 2 * (hlink::kPfMaxExperts + 8192)) {   // (the bounds table is reused from its start)
