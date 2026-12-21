@@ -31588,7 +31588,8 @@ class cuda_backend final : public backend {
         for (size_t i = 0; i < want; ++i) {   // (the hottest first, each to the card with the least summed score)
             int best = -1;
             for (int di = 0; di < tp_n_; ++di) {
-                if ((int) p.ids[di].size() >= fl_C_) { continue; }
+                // (a card that runs none of the block's experts launches no expert kernel: it takes none)
+                if ((int) p.ids[di].size() >= fl_C_ || !lv[(size_t) di].has_lead_experts) { continue; }
                 if (best < 0 || load[di] < load[best]) { best = di; }
             }
             if (best < 0) { break; }
