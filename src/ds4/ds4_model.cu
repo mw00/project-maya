@@ -2812,6 +2812,8 @@ struct Model::Impl {
     // Null: off - the page cache, as before.  (Declared before ln_pool: the PCIe lane's readers copy out of it)
     std::unique_ptr<ExpertStore> store;
     bool store_split = true, store_put = true, store_ahead = false, store_flow = true;
+    float store_ahead_min_acc = 0.0f;
+    std::vector<std::array<float, kAhead1>> ah_ewma_n, ah_ewma_hit;
     // an expert the CPU lane would read from the files that the store covers
     // (not one held out of VRAM between a prompt's parts: it goes back)
     bool store_reads(const Layer& l, int e) const {
@@ -12576,6 +12578,7 @@ struct Model::Impl {
         if (std::isfinite(dec) && dec > 0.0 && dec <= 1.0) c.decay = (float) dec;
         c.decay_every = std::max(0, (int) store_env("DS4_STORE_DECAY_EVERY", (double) c.decay_every));
         c.hyp_k = std::max(1, std::min(256, (int) store_env("DS4_STORE_HYP_K", (double) c.hyp_k)));
+        c.max_guess_inflight = std::max(0, (int) store_env("DS4_STORE_MAX_GUESS_INFLIGHT", 3.0));
         c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
 #if defined(_WIN32)
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
@@ -12716,6 +12719,9 @@ struct Model::Impl {
         store_split = store_env("DS4_STORE_SPLIT", 1.0) != 0;
         store_put = store_env("DS4_STORE_PUT", 1.0) != 0;
         store_ahead = store_env("DS4_STORE_AHEAD", 0.0) != 0;
+        store_ahead_min_acc = (float) std::max(0.0, std::min(1.0, store_env("DS4_STORE_AHEAD_MIN_ACC", store_ahead ? 0.60 : 0.0)));
+        ah_ewma_n.assign(L.size(), {});
+        ah_ewma_hit.assign(L.size(), {});
         store_flow = store_env("DS4_STORE_FLOW", 1.0) != 0;
         const double avg_sb = store->slots_max() > 0 ? (double) store->budget_bytes() / (double) store->slots_max() : 0.0;
         std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts across %zu size classes (avg %.1f MB, %.1f GB; "
@@ -17553,7 +17559,8 @@ struct Model::Impl {
     // the window in one call.  An entry's rows are its own (its slots' outputs, its tokens' inputs quantized alike), so
     // the outputs are the same either way and the same as the page cache's; an expert the store could not take (no slot
     // to be had, a failed read) is read in place as before
-    void cpu_experts_store(const Layer& l, const float* x, std::vector<Ent>& ents, size_t ldx, const int* ord) {
+    void cpu_experts_store(const Layer& l, const float* x, std::vector<Ent>& ents, size_t ldx, const int* ord,
+                           const Req* ah_r = nullptr, unsigned ah_seq = 0, int ah_T = 0) {
         int es[kWin * kPicks];
         int hi[kWin * kPicks];   // (entry -> its expert's index in the hold, -1: not the store's)
         int ne = 0;
@@ -17570,10 +17577,14 @@ struct Model::Impl {
                 es[ne++] = en.e;
             }
         }
-        if (ne == 0 || n < (int) ents.size()) return cpu_experts(l, x, ents, ldx, ord);
+        if (ne == 0 || n < (int) ents.size()) {
+            if (ah_r != nullptr) ahead_ask(l.il, *ah_r, ah_seq, ah_T);
+            return cpu_experts(l, x, ents, ldx, ord);
+        }
         ExpertStore::Hold h;
         store->begin(l.il, es, ne, h);
         if (store_ahead) store->cancel_stale(l.il);   // (the token is at this layer: its other guesses are wrong)
+        if (ah_r != nullptr) ahead_ask(l.il, *ah_r, ah_seq, ah_T);
         std::vector<int> got;
         auto take = [&](const std::vector<int>& idx) {   // (the entries of the hold's experts idx: their store slots)
             for (int i : idx)
@@ -18788,6 +18799,12 @@ struct Model::Impl {
                         fl[e] |= 16;
                     ++st.ahead_pf;
                     if (sto) {
+                        if (store->has(j, e)) continue;
+                        if (a == 1) fl[e] |= 32;
+                        if (a == 1 && store_ahead_min_acc > 0.0f && j >= 0 && (size_t) j < ah_ewma_n.size() && i >= 0 && i < kAhead1 &&
+                            ah_ewma_n[(size_t) j][(size_t) i] >= 16.0f &&
+                            ah_ewma_hit[(size_t) j][(size_t) i] < store_ahead_min_acc * ah_ewma_n[(size_t) j][(size_t) i])
+                            continue;
                         store->guess(j, e);
                         continue;
                     }
@@ -22240,8 +22257,9 @@ struct Model::Impl {
                 uint32_t* pr = prof.data() + (size_t) li * g.n_exp;
                 ents.clear();
                 // lookahead: the guesses made for this layer (when they are for this request), counted on decode
-                const uint8_t* fl = T == 1 && !ahead_for.empty() && ahead_for[(size_t) li] == next
-                                        ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
+                const uint8_t* fl_any = !ahead_for.empty() && ahead_for[(size_t) li] == next
+                                            ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
+                const uint8_t* fl = T == 1 ? fl_any : nullptr;
                 // the window's CPU-lane picks by expert (up to 8 tokens an entry), their weights by entry row
                 float wv[kWin * kPicks];
                 int tok_of[kWin * kPicks], pick_of[kWin * kPicks];
@@ -22348,17 +22366,29 @@ struct Model::Impl {
                         sk_auto.recent_pos = (sk_auto.recent_pos + 1) % kRecent;
                     }
                 }
-                if (fl != nullptr) {   // the guesses by rank: how many were picked
+                if (fl_any != nullptr) {   // the guesses by rank: how many were picked
                     const uint8_t* rk = ahead_rank.data() + (size_t) li * 1024;
                     for (int e = 0; e < l.n_exp && e < 1024; ++e) {
                         if (rk[e] == 0 || rk[e] > 16) continue;
-                        bool hit = false;
-                        for (int i = 0; i < l.k_exp; ++i) hit = hit || r.ids[0][i] == e;
-                        ++st.ahead_rank_n[rk[e] - 1];
-                        st.ahead_rank_hit[rk[e] - 1] += hit;
+                        const bool track_ewma = store_ahead_min_acc > 0.0f && li >= 0 && (size_t) li < ah_ewma_n.size() && rk[e] <= kAhead1 && (fl_any[e] & 32) != 0;
+                        if (fl == nullptr && !track_ewma) continue;
+                        bool hit0 = false, hit_any = false;
+                        for (int t = 0; t < T; ++t)
+                            for (int i = 0; i < l.k_exp; ++i)
+                                if (r.ids[t][i] == e) { hit_any = true; if (t == 0) hit0 = true; }
+                        if (fl != nullptr) {
+                            ++st.ahead_rank_n[rk[e] - 1];
+                            st.ahead_rank_hit[rk[e] - 1] += hit0;
+                        }
+                        if (track_ewma) {
+                            const int ri = rk[e] - 1;
+                            ah_ewma_n[(size_t) li][(size_t) ri] = ah_ewma_n[(size_t) li][(size_t) ri] * 0.985f + 1.0f;
+                            ah_ewma_hit[(size_t) li][(size_t) ri] = ah_ewma_hit[(size_t) li][(size_t) ri] * 0.985f + (hit_any ? 1.0f : 0.0f);
+                        }
                     }
                 }
-                if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
+                const bool defer_store_ah = ahead_mode > 0 && !ahead_for.empty() && store && store_ahead && store->covers(l.il);
+                if (ahead_mode > 0 && !ahead_for.empty() && !defer_store_ah) ahead_ask(li, r, next, T);
                 // the PCIe lane (a decoded token on a layer that streams): the picks it takes leave the CPU lane's, their
                 // copies start now (lane_take)
                 const int lc = T == 1 ? lane_class(li) : (ln_win && T <= kWin) ? lane_win_class(li) : -1;
@@ -22406,11 +22436,17 @@ struct Model::Impl {
                     //  ran that sort: pass the order only where it says something, a mix)
                     if (n_early > 0 && n_early < (int) ents.size()) po = ord;
                 }
+                if (ents.empty() && defer_store_ah) ahead_ask(li, r, next, T);
                 if (!ents.empty()) {
                     const int64_t misses0 = store ? store->counts().misses.load(std::memory_order_relaxed) : 0;
                     const double tc = now_ms();
-                    if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
-                    else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
+                    if (store && store->covers(l.il))
+                        cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po,
+                                          defer_store_ah ? &r : nullptr, next, T);
+                    else {
+                        if (defer_store_ah) ahead_ask(li, r, next, T);
+                        cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
+                    }
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
