@@ -31743,7 +31743,13 @@ class cuda_backend final : public backend {
                 ws.q8_x_src = x; ws.q8_x_T = T; ws.q8_x_nin = n_in;
             }
             if (w.dense_marlin) {
-                if (!iq_gpu_launch_dense_marlin_dp4a(w.type, w.d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T, relu2, st)) {
+                // MARLIN-DENSE-WMMA (T=16, MAYA_NC_DENSE_MARLIN_WMMA default-on under
+                // MAYA_NC_DENSE_MARLIN): fused FP16 WMMA over the repacked matrix; falls back
+                // to dp4a when disabled/unsupported (launcher validates before enqueueing).
+                const bool wmma_done = (T == 16) && iq_gpu_dense_marlin_wmma_enabled() &&
+                                       iq_gpu_launch_dense_marlin_wmma(w.type, w.d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T, relu2, st);
+                if (!wmma_done &&
+                    !iq_gpu_launch_dense_marlin_dp4a(w.type, w.d, ws.xq, ws.xd, y, y_stride, n_out, n_in, T, relu2, st)) {
                     throw error("cuda backend: MARLIN-DENSE-DP4A launch failed (T<=16)");
                 }
             } else {

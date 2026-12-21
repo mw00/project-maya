@@ -621,6 +621,38 @@ int main() {
                         leg_ms, (double) legacy_bytes / 1e6 / leg_ms,
                         mar_ms, (double) rep_stride / 1e6 / mar_ms);
 
+            // MARLIN-DENSE-WMMA (T=16): fused FP16 WMMA over the same repacked MARLIN bytes and
+            // Q8_0 activations. Parity vs the legacy dp4a float reference allows FP16 rounding of
+            // weights/activations (rms_rel ~1e-3 class, vs 1e-5 for integer-exact dp4a); a layout
+            // bug would show rms_rel >> 1e-2. Bench reports the same streamed MARLIN bytes.
+            if (nc::iq_gpu_device_has_cuda_wmma(0)) {
+                DevBuf d_y_wmma(out_elems * sizeof(float));
+                bool wmma_ok = false;
+                auto call_dense_wmma = [&]() {
+                    wmma_ok = nc::iq_gpu_launch_dense_marlin_wmma(
+                        dc.type, (const uint8_t *) d_rep.ptr, d_xq.ptr, (const float *) d_xd.ptr,
+                        (float *) d_y_wmma.ptr, dc.n_out, dc.n_out, dc.n_in, Td, false, nullptr);
+                };
+                call_dense_wmma();
+                nc::iq_gpu_sync();
+                std::vector<float> h_wmma(out_elems);
+                nc::iq_gpu_d2h(h_wmma.data(), d_y_wmma.ptr, out_elems * sizeof(float));
+                const Stats wst = compare(h_wmma, h_leg);
+                const bool wpar_ok = wmma_ok && (wst.rms_rel <= 3e-3f) &&
+                                     (wst.max_abs <= 5e-2f * wst.rms_ref + 1e-3f);
+                std::printf("  dense %-5s [%d,%d] T=16 marlin-dense-wmma: parity rms_rel=%.3e max_abs=%.3e rms_ref=%.3f %s\n",
+                            nc::type_name(dc.type), dc.n_out, dc.n_in, wst.rms_rel, wst.max_abs, wst.rms_ref,
+                            wpar_ok ? "PASS" : "FAIL");
+                ok &= wpar_ok;
+                const double wma_ms = bench_median_ms(call_dense_wmma);
+                std::printf("  dense %-5s [%d,%d] T=16: marlin-dense-wmma %.3f ms (%.1f GB/s)\n",
+                            nc::type_name(dc.type), dc.n_out, dc.n_in,
+                            wma_ms, (double) rep_stride / 1e6 / wma_ms);
+            } else {
+                std::printf("  dense %-5s [%d,%d] T=16 marlin-dense-wmma: SKIP (no CUDA WMMA)\n",
+                            nc::type_name(dc.type), dc.n_out, dc.n_in);
+            }
+
             // MARLIN-layout dequant parity (full + chunked row0): must be bit-identical halves,
             // same decode math and addressing-only difference.
             const size_t w_elems = (size_t) dc.n_out * (size_t) dc.n_in;

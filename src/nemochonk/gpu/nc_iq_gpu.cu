@@ -135,6 +135,18 @@ static bool nc_iq_dense_marlin_enabled() {
     return on != 0;
 }
 
+// MAYA_NC_DENSE_MARLIN_WMMA: when MAYA_NC_DENSE_MARLIN is on, the fused FP16 WMMA dense
+// kernel (T=16) is the default dispatch; an explicit value overrides ("0"/"off"/... = dp4a,
+// any other non-empty value = WMMA, unset/empty = inherit MAYA_NC_DENSE_MARLIN).
+static bool nc_iq_dense_marlin_wmma_enabled() {
+    static const int on = [] {
+        const char * v = std::getenv("MAYA_NC_DENSE_MARLIN_WMMA");
+        if (!v || !*v) { return nc_iq_dense_marlin_enabled() ? 1 : 0; }
+        return nc_iq_env_on("MAYA_NC_DENSE_MARLIN_WMMA") ? 1 : 0;
+    }();
+    return on != 0;
+}
+
 // MARLIN table-mode diagnostic (MAYA_NC_PP_TIMING=1 or MAYA_NC_MOE_MARLIN=1 enabled): per-call
 // host-side outcome counters for launch_marlin_impl, printed every 512 calls. hit = the MARLIN
 // kernel was enqueued (caller does NOT fall back); tbl/dir split table vs contiguous modes;
@@ -1806,7 +1818,22 @@ __global__ __launch_bounds__(256, 2) void dense_iq_marlin_gemv_dp4a_kernel(
     const int sbs = (nb + kchunks - 1) / kchunks;
     const int b0 = kc * sbs;
     const int b1 = min(nb, b0 + sbs);
-    if (b0 >= b1) { return; }
+    if (b0 >= b1) {
+        // Empty split-K chunk (sbs = ceil(nb/kchunks) overshoots when kchunks does not divide
+        // evenly, e.g. nb=12/kchunks=5 -> sbs=3 -> chunk 4 empty): the block must still write
+        // its zero partials slice, otherwise the reducer sums stale scratch (which is only
+        // zero on a fresh allocation — the grow-only partials cache reuses prior buffers).
+        // The launcher now also clamps kchunks to the effective count; this is belt-and-braces.
+        if constexpr (!DIRECT_OUT) {
+            if (tid < 128) {
+                const int zrow = (rt << 7) + tid;
+                for (int t = 0; t < NT && t < T; ++t) {
+                    partials[((size_t) kc * (size_t) T + (size_t) t) * (size_t) n_out + (size_t) zrow] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
     const size_t tile_bytes = (size_t) (128 * SBPAD);
     const int32_t * xq32 = reinterpret_cast<const int32_t *>(xq);
     __shared__ DenseMarlinSmem<TYPE, NT> sm;
@@ -1943,6 +1970,195 @@ __global__ void dense_iq_marlin_reduce_kernel(const float * __restrict__ partial
     y[(size_t) t * (size_t) y_stride + (size_t) row] = v;
 }
 
+// ---- MARLIN-DENSE-WMMA (T=16) ------------------------------------------------------------------
+// Fused FP16 Tensor-Core counterpart of the dp4a dense kernel above, over the SAME repacked
+// MARLIN bytes. At T=16 the dp4a path does 16 integer dots per weight word (T=16 reuses each
+// unpacked weight 16x): V100 __dp4a peaks at ~28 TOPS while FP16 Tensor Cores peak at 125 TFLOPS,
+// and m=16 is exactly one wmma::mma_sync<16,16,16> tile — zero padding waste. (That is why the
+// dp4a dense kernel stalls at ~73 GB/s on [3072,9216] while the MoE MARLIN dp4a kernel, at m<=2,
+// reaches ~508 GB/s: at m=16 it is dp4a-COMPUTE bound, not bandwidth bound.)
+// Each block owns one 128-row tile and a split-K super-block range [b0, b1) (same partitioning,
+// partials scratch and reducer as the dp4a kernel). Per super-block: the raw MARLIN tile is
+// streamed into SMEM exactly ONCE with coalesced __ldcs uint4 loads (next tile issued into
+// registers at the top of the current super-block, so the global loads overlap the whole
+// super-block's dequant+MMA; stored into the single raw buffer after the last slab's dequant
+// readers are done — single buffer keeps static SMEM at 39 KB, under Volta's 48 KB limit,
+// where a double buffer + FP16 tiles would not fit). Per BK=64 slab the weights are dequantized
+// into SMEM FP16 (same decode math as iq_unpack_16_to_f16_d / the MARLIN dequantizer:
+// db*q - minv in FP32, rounded to FP16) and the Q8_0 activations are converted fused into SMEM
+// FP16 (q8 * xd per 32-block) — no global FP16 weight or activation writeback, no cuBLAS launch.
+// Warp w computes output rows [w*16, w*16+16) x all 16 tokens: A = X[t][k] (row-major),
+// B = W^T[k][n] read col-major from the [n][k] SMEM tile. T must be exactly 16 at launch.
+template <uint32_t TYPE>
+struct DenseMarlinWmmaSmem {
+    static constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
+    __align__(16) uint8_t sWraw[128][SBPAD];  // one raw super-block tile: 128 rows x SBPAD
+    __align__(16) __half  sWf[128][72];       // dequantized weights [row][k], BK=64 slab
+    __align__(16) __half  sXf[16][72];        // fused FP16 activations [t][k], BK=64 slab
+};
+
+// 16 consecutive weights of sub-block ib (elements ib*32 + hb*16 ..) -> FP16, identical math to
+// iq_unpack_16_to_f16_d (defined with the grouped WMMA kernels below): two iq_decode8_d groups
+// (l = hb*2, hb*2+1), values db*q - minv rounded to FP16.
+template <uint32_t TYPE>
+__device__ __forceinline__ void dense_marlin_unpack16_f16(const uint8_t * __restrict__ blk, float d_raw,
+                                                          float dmin_raw, int ib, int hb, __half * dst16) {
+    uint4 * dst4 = reinterpret_cast<uint4 *>(dst16);
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        int32_t wlo = 0, whi = 0;
+        float   db = 0.0f, min_v = 0.0f;
+        iq_decode8_d<TYPE, false, false>(blk, nullptr, d_raw, dmin_raw, ib, hb * 2 + g, wlo, whi, db, min_v);
+        alignas(16) __half2 h2[4];
+        if constexpr (IqTraits<TYPE>::HAS_MIN) {
+            h2[0] = __floats2half2_rn(db * (float) (int8_t) (wlo)       - min_v, db * (float) (int8_t) (wlo >> 8)  - min_v);
+            h2[1] = __floats2half2_rn(db * (float) (int8_t) (wlo >> 16) - min_v, db * (float) (int8_t) (wlo >> 24) - min_v);
+            h2[2] = __floats2half2_rn(db * (float) (int8_t) (whi)       - min_v, db * (float) (int8_t) (whi >> 8)  - min_v);
+            h2[3] = __floats2half2_rn(db * (float) (int8_t) (whi >> 16) - min_v, db * (float) (int8_t) (whi >> 24) - min_v);
+        } else {
+            h2[0] = __floats2half2_rn(db * (float) (int8_t) (wlo),        db * (float) (int8_t) (wlo >> 8));
+            h2[1] = __floats2half2_rn(db * (float) (int8_t) (wlo >> 16),  db * (float) (int8_t) (wlo >> 24));
+            h2[2] = __floats2half2_rn(db * (float) (int8_t) (whi),        db * (float) (int8_t) (whi >> 8));
+            h2[3] = __floats2half2_rn(db * (float) (int8_t) (whi >> 16),  db * (float) (int8_t) (whi >> 24));
+        }
+        dst4[g] = *reinterpret_cast<const uint4 *>(h2);
+    }
+}
+
+template <uint32_t TYPE, bool RELU2, bool DIRECT_OUT>
+__global__ __launch_bounds__(256) void dense_iq_marlin_wmma_t16_kernel(
+        const uint8_t * __restrict__ Wrep, const int8_t * __restrict__ xq, const float * __restrict__ xd,
+        float * __restrict__ y, float * __restrict__ partials, int y_stride, int n_out, int n_in, int T,
+        int kchunks) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    constexpr int SBPAD = MarlinTraits<TYPE>::SBPAD;
+    constexpr int CHUNKS = 128 * SBPAD / 16;           // uint4 chunks per weight tile (896 / 1152)
+    constexpr int LOAD_ITERS = (CHUNKS + 255) / 256;   // per-thread staging registers (4 / 5)
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb = n_in >> 8;
+    const int rtiles = n_out >> 7;
+    const int kc = (int) blockIdx.x / rtiles;
+    const int rt = (int) blockIdx.x % rtiles;
+    const int sbs = (nb + kchunks - 1) / kchunks;
+    const int b0 = kc * sbs;
+    const int b1 = min(nb, b0 + sbs);
+    if (b0 >= b1) {  // empty split-K chunk: write the zero partials slice (see dp4a kernel)
+        if constexpr (!DIRECT_OUT) {
+            if (tid < 128) {
+                const int zrow = (rt << 7) + tid;
+                for (int t = 0; t < 16 && t < T; ++t) {
+                    partials[((size_t) kc * (size_t) T + (size_t) t) * (size_t) n_out + (size_t) zrow] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+    const size_t tile_bytes = (size_t) (128 * SBPAD);
+    const int32_t * xq32 = reinterpret_cast<const int32_t *>(xq);
+    const size_t xq_st = (size_t) (n_in >> 2);
+    const size_t xd_st = (size_t) (n_in >> 5);
+    // Epilogue accumulator scratch overlays the tiles (like the grouped WMMA kernels' union):
+    // safe because the last slab's closing __syncthreads() leaves every warp past its final
+    // MMA read of sWf/sXf before any warp stores its fragment.
+    __shared__ __align__(16) union {
+        DenseMarlinWmmaSmem<TYPE> t;
+        float warpC[8 * 256];
+    } smu;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+
+    const int rr = tid >> 1;   // 0..127 weight rows (dequant thread row)
+    const int hb = tid & 1;    // 0..1 half sub-block (16 elems)
+
+    uint4 next_regs[LOAD_ITERS];
+    marlin_load_regs<CHUNKS, LOAD_ITERS>(Wrep + ((size_t) b0 * (size_t) rtiles + (size_t) rt) * tile_bytes, tid, next_regs);
+    marlin_store_regs<CHUNKS, LOAD_ITERS>(&smu.t.sWraw[0][0], tid, next_regs);
+    __syncthreads();
+
+    for (int b = b0; b < b1; ++b) {
+        if (b + 1 < b1) {
+            // Issue the next super-block's coalesced loads into registers now; they stay in
+            // flight across this super-block's dequant+MMA and land in SMEM below.
+            marlin_load_regs<CHUNKS, LOAD_ITERS>(
+                Wrep + ((size_t) (b + 1) * (size_t) rtiles + (size_t) rt) * tile_bytes, tid, next_regs);
+        }
+        const uint8_t * rowp = &smu.t.sWraw[rr][0];
+        float d_raw = 0.0f, dmin_raw = 0.0f;
+        if constexpr (TYPE == T_Q4_K) {
+            d_raw = iq_load_f16(rowp);
+            dmin_raw = iq_load_f16(rowp + 2);
+        } else {
+            d_raw = iq_load_f16(rowp + 108);
+        }
+        #pragma unroll
+        for (int slab = 0; slab < 4; ++slab) {  // 4 BK=64 slabs per 256-element super-block
+            #pragma unroll
+            for (int bi = 0; bi < 2; ++bi) {
+                dense_marlin_unpack16_f16<TYPE>(rowp, d_raw, dmin_raw, slab * 2 + bi, hb,
+                                                &smu.t.sWf[rr][bi * 32 + hb * 16]);
+            }
+            if (tid < 128) {  // fused Q8_0 -> FP16 activation slice: [16][64], xd folded in
+                const int t = tid >> 3;
+                const int kc8 = (tid & 7) * 8;
+                const int kbase = b * 256 + slab * 64 + kc8;
+                const uint2 xv = iq_ldg_u32x2(reinterpret_cast<const uint64_t *>(
+                    xq32 + (size_t) t * xq_st + (size_t) (kbase >> 2)));
+                const float sc0 = __ldg(xd + (size_t) t * xd_st + (size_t) (b * 8 + slab * 2));
+                const float sc1 = __ldg(xd + (size_t) t * xd_st + (size_t) (b * 8 + slab * 2 + 1));
+                alignas(16) __half hv[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t word = (j < 4) ? xv.x : xv.y;
+                    const int q = (int) (int8_t) ((word >> (8 * (j & 3))) & 0xffu);
+                    hv[j] = __float2half_rn((float) q * ((kc8 + j < 32) ? sc0 : sc1));
+                }
+                *reinterpret_cast<uint4 *>(&smu.t.sXf[t][kc8]) = *reinterpret_cast<const uint4 *>(hv);
+            }
+            __syncthreads();
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            #pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                wmma::load_matrix_sync(fa, &smu.t.sXf[0][kk], 72);
+                wmma::load_matrix_sync(fb, &smu.t.sWf[warp * 16][kk], 72);
+                wmma::mma_sync(acc, fa, fb, acc);
+            }
+            __syncthreads();
+        }
+        if (b + 1 < b1) {  // last slab's dequant readers are done (sync above): land next tile
+            marlin_store_regs<CHUNKS, LOAD_ITERS>(&smu.t.sWraw[0][0], tid, next_regs);
+            __syncthreads();
+        }
+    }
+
+    // Fragment C is [t][n] (rows = tokens, cols = output rows); mem_col_major index = n*16 + t.
+    float * warp_C = smu.warpC + warp * 256;
+    wmma::store_matrix_sync(warp_C, acc, 16, wmma::mem_col_major);
+    __syncwarp();
+    const int row0 = (rt << 7) + warp * 16;
+    for (int e = lane; e < 256; e += 32) {
+        const int t = e & 15;
+        const int row = row0 + (e >> 4);
+        if (t < T) {
+            float v = warp_C[e];
+            if constexpr (DIRECT_OUT) {
+                if constexpr (RELU2) { v = iq_clamped_relu2(v); }
+                y[(size_t) t * (size_t) y_stride + (size_t) row] = v;
+            } else {
+                partials[((size_t) kc * (size_t) T + (size_t) t) * (size_t) n_out + (size_t) row] = v;
+            }
+        }
+    }
+#else
+    (void) Wrep; (void) xq; (void) xd; (void) y; (void) partials; (void) y_stride;
+    (void) n_out; (void) n_in; (void) T; (void) kchunks;
+#endif
+}
+
 // MARLIN-layout dequantize-to-FP16 (prefill TC path over repacked dense matrices): identical
 // decode/store to dequant_iq_to_f16_kernel, but the super-block pointer is formed in MARLIN
 // addressing [b][rowtile][128 rows][SBPAD] (the padded row holds the legacy block bytes first).
@@ -2019,6 +2235,17 @@ static float * dense_marlin_partials_ensure(int dev, size_t elems) {
     return p;
 }
 
+// Effective split-K chunk count for sbs = ceil(nb / kchunks): when kchunks does not divide
+// nb evenly the trailing chunks are empty (nb=12, kchunks=5 -> sbs=3 -> chunk 4 covers
+// nothing). Clamping to ceil(nb/sbs) launches/reduces only chunks that write partials.
+static int dense_marlin_eff_kchunks(int nb, int kchunks) {
+    if (kchunks < 1) { kchunks = 1; }
+    if (kchunks > nb) { kchunks = nb; }
+    const int sbs = (nb + kchunks - 1) / kchunks;
+    const int eff = (nb + sbs - 1) / sbs;
+    return eff < kchunks ? eff : kchunks;
+}
+
 template <uint32_t TYPE, int NT>
 static bool launch_dense_marlin_nt(const uint8_t * Wrep, const int8_t * xq, const float * xd, float * y,
                                    float * partials, int y_stride, int n_out, int n_in, int T, bool relu2,
@@ -2069,8 +2296,7 @@ static bool launch_dense_marlin_impl(const uint8_t * Wrep, const int8_t * xq, co
     }
     // Split-K only far enough to fill ~2 CTAs/SM; every weight super-block is read exactly once.
     int kchunks = ((2 * n_sm) + rtiles - 1) / rtiles;
-    if (kchunks < 1) { kchunks = 1; }
-    if (kchunks > nb) { kchunks = nb; }
+    kchunks = dense_marlin_eff_kchunks(nb, kchunks);
     float * partials = nullptr;
     if (kchunks > 1) {
         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
@@ -2099,6 +2325,69 @@ static bool launch_dense_marlin_impl(const uint8_t * Wrep, const int8_t * xq, co
         return launch_dense_marlin_nt<TYPE, 8>(Wrep, xq, xd, y, partials, y_stride, n_out, n_in, T, relu2, kchunks, st);
     }
     return launch_dense_marlin_nt<TYPE, 16>(Wrep, xq, xd, y, partials, y_stride, n_out, n_in, T, relu2, kchunks, st);
+}
+
+// MARLIN-DENSE-WMMA launcher (T=16 only): same split-K policy as the dp4a impl (target ~2
+// CTAs/SM so rtiles*kchunks fills the GPU: [3072,9216] -> 24 rtiles -> eff 6 chunks = 144
+// blocks; [4096,3072] -> 32 rtiles -> eff 4 chunks = 128 blocks on an 80-SM V100), same
+// grow-only partials scratch and reducer. Under stream capture (or if the scratch allocation
+// fails) kchunks falls back to 1 with direct output, exactly like the dp4a impl.
+template <uint32_t TYPE>
+static bool launch_dense_marlin_wmma_impl(const uint8_t * Wrep, const int8_t * xq, const float * xd, float * y,
+                                          int y_stride, int n_out, int n_in, int T, bool relu2, cudaStream_t st) {
+    const int rtiles = n_out >> 7;
+    const int nb = n_in >> 8;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    static int sm_counts[16] = {0};
+    int n_sm = 80;
+    if (dev >= 0 && dev < 16) {
+        if (sm_counts[dev] <= 0) {
+            int v = 0;
+            if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && v > 0) { sm_counts[dev] = v; }
+        }
+        if (sm_counts[dev] > 0) { n_sm = sm_counts[dev]; }
+    }
+    int kchunks = ((2 * n_sm) + rtiles - 1) / rtiles;
+    kchunks = dense_marlin_eff_kchunks(nb, kchunks);
+    float * partials = nullptr;
+    if (kchunks > 1) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = cudaStreamIsCapturing(st, &cap_status) == cudaSuccess &&
+                               cap_status != cudaStreamCaptureStatusNone;
+        if (!capturing) {
+            partials = dense_marlin_partials_ensure(dev, (size_t) kchunks * (size_t) T * (size_t) n_out);
+            if (!partials) { kchunks = 1; }
+        } else {
+            kchunks = 1;
+        }
+    }
+    const unsigned blocks = (unsigned) (rtiles * kchunks);
+    if (partials) {
+        if (relu2) {
+            dense_iq_marlin_wmma_t16_kernel<TYPE, true, false><<<blocks, 256, 0, st>>>(
+                Wrep, xq, xd, y, partials, y_stride, n_out, n_in, T, kchunks);
+        } else {
+            dense_iq_marlin_wmma_t16_kernel<TYPE, false, false><<<blocks, 256, 0, st>>>(
+                Wrep, xq, xd, y, partials, y_stride, n_out, n_in, T, kchunks);
+        }
+        if (cudaGetLastError() != cudaSuccess) { return false; }
+        const unsigned rblocks = (unsigned) iq_grid_for(T * n_out, 256);
+        if (relu2) {
+            dense_iq_marlin_reduce_kernel<true><<<rblocks, 256, 0, st>>>(partials, y, y_stride, n_out, T, kchunks);
+        } else {
+            dense_iq_marlin_reduce_kernel<false><<<rblocks, 256, 0, st>>>(partials, y, y_stride, n_out, T, kchunks);
+        }
+    } else {
+        if (relu2) {
+            dense_iq_marlin_wmma_t16_kernel<TYPE, true, true><<<blocks, 256, 0, st>>>(
+                Wrep, xq, xd, y, nullptr, y_stride, n_out, n_in, T, kchunks);
+        } else {
+            dense_iq_marlin_wmma_t16_kernel<TYPE, false, true><<<blocks, 256, 0, st>>>(
+                Wrep, xq, xd, y, nullptr, y_stride, n_out, n_in, T, kchunks);
+        }
+    }
+    return cudaGetLastError() == cudaSuccess;
 }
 
 // ---- Host-side repack cache (one entry per tensor identity per device) -------------------------
@@ -4486,6 +4775,8 @@ bool iq_gpu_marlin_repack_pool(uint32_t type, const uint8_t * src, uint8_t * dst
 
 bool iq_gpu_dense_marlin_enabled() { return nc_iq_dense_marlin_enabled(); }
 
+bool iq_gpu_dense_marlin_wmma_enabled() { return nc_iq_dense_marlin_wmma_enabled(); }
+
 bool iq_gpu_dense_marlin_supported(uint32_t type, int n_in, int n_out) {
     if (type != T_Q3_K && type != T_Q4_K) { return false; }
     if (n_in < 256 || (n_in & 255) != 0) { return false; }
@@ -4875,6 +5166,42 @@ bool iq_gpu_launch_dense_marlin_dp4a(uint32_t type, const uint8_t * Wrep, const 
     if (type == T_Q4_K) {
         return launch_dense_marlin_impl<T_Q4_K>(Wrep, reinterpret_cast<const int8_t *>(xq), xd, y, y_stride,
                                                 n_out, n_in, T, relu2, st);
+    }
+    return false;
+#else
+    (void) type; (void) Wrep; (void) xq; (void) xd; (void) y; (void) y_stride; (void) n_out; (void) n_in;
+    (void) T; (void) relu2; (void) stream;
+    return false;
+#endif
+}
+
+// Fused MARLIN-layout dense FP16 WMMA GEMM (T=16 only, CUDA sm_70+): same repacked buffers and
+// Q8_0 activation inputs as iq_gpu_launch_dense_marlin_dp4a, but dequantizes weights and
+// activations to FP16 in SMEM and feeds wmma::mma_sync<16,16,16,__half> directly (no global
+// FP16 writeback, no cuBLAS). Returns false with zero side effects on unsupported type/shape/T
+// or a pre-Volta device — callers fall back to the dp4a kernel.
+bool iq_gpu_launch_dense_marlin_wmma(uint32_t type, const uint8_t * Wrep, const void * xq, const float * xd,
+                                     float * y, int y_stride, int n_out, int n_in, int T,
+                                     bool relu2, void * stream) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (!Wrep || !xq || !xd || !y) { return false; }
+    if (T != 16 || n_out <= 0 || n_in <= 0 || y_stride < n_out) { return false; }
+    if (!iq_gpu_dense_marlin_supported(type, n_in, n_out)) { return false; }
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (major < 7) { return false; }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    if (type == T_Q3_K) {
+        return launch_dense_marlin_wmma_impl<T_Q3_K>(Wrep, reinterpret_cast<const int8_t *>(xq), xd, y, y_stride,
+                                                     n_out, n_in, T, relu2, st);
+    }
+    if (type == T_Q4_K) {
+        return launch_dense_marlin_wmma_impl<T_Q4_K>(Wrep, reinterpret_cast<const int8_t *>(xq), xd, y, y_stride,
+                                                     n_out, n_in, T, relu2, st);
     }
     return false;
 #else

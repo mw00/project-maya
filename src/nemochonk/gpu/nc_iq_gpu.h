@@ -185,6 +185,18 @@ bool iq_gpu_dense_marlin_repack(uint32_t type, const uint8_t * src, uint8_t * ds
 bool iq_gpu_launch_dense_marlin_dp4a(uint32_t type, const uint8_t * Wrep, const void * xq, const float * xd,
                                      float * y, int y_stride, int n_out, int n_in, int T,
                                      bool relu2, void * stream);
+// MARLIN-DENSE-WMMA (CUDA sm_70+, Q3_K/Q4_K, T=16 only): fused FP16 WMMA dense GEMM over the
+// same repacked buffers and Q8_0 activation inputs as the dp4a launcher above. Weights and
+// activations are dequantized to FP16 in SMEM and fed to wmma::mma_sync<16,16,16,__half>
+// directly — no global FP16 writeback, no cuBLAS. At m=16 the WMMA tile has zero padding waste
+// and FP16 Tensor Cores (~125 TFLOPS on V100) dwarf __dp4a (~28 TOPS), which compute-bounds the
+// dp4a kernel at T=16. Env MAYA_NC_DENSE_MARLIN_WMMA: explicit value wins ("0"/"off"/... =
+// dp4a dispatch in the backend); unset inherits MAYA_NC_DENSE_MARLIN (default on when dense
+// MARLIN is on). Returns false (zero side effects) on unsupported type/shape/T/device.
+bool iq_gpu_dense_marlin_wmma_enabled();
+bool iq_gpu_launch_dense_marlin_wmma(uint32_t type, const uint8_t * Wrep, const void * xq, const float * xd,
+                                     float * y, int y_stride, int n_out, int n_in, int T,
+                                     bool relu2, void * stream);
 // MARLIN-layout dequantize to FP16 for the TC prefill path over repacked dense matrices:
 // same rows/w_scale semantics as iq_gpu_dequant_to_f16 (any row0 chunk), but blk pointers are
 // formed in MARLIN addressing. Returns false on unsupported type/shape — callers must NOT fall
