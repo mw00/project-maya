@@ -22866,6 +22866,65 @@ class cuda_backend final : public backend {
                     ++mtp_vram_q;
                     dev_used_q[0] += mtp_pair_bytes;
                 }
+                // Opt-in global top-K (layer, expert) VRAM quota allocation from learned .nc_eprof: shifts VRAM slots
+                // from sharply skewed layers to flatter layers to maximize global VRAM hit rate. Reserves MTP's quota first.
+                static const int global_topk_env = env_flag("MAYA_NC_GLOBAL_TOPK_PLACE");
+                const uint64_t mtp_vram_b = mtp_is_moe ? (uint64_t) mtp_vram_q * mtp_pair_bytes : 0ull;
+                const uint64_t trunk_vram_rem = (vram_exp_rem[0] > mtp_vram_b) ? (vram_exp_rem[0] - mtp_vram_b) : 0ull;
+                const uint64_t trunk_exp_total = (mtp_is_moe && dev_exp_total[0] > mtp_exp_bytes)
+                                                     ? (dev_exp_total[0] - mtp_exp_bytes)
+                                                     : dev_exp_total[0];
+                if (global_topk_env == 1 && devs_.size() == 1 && !tp_ && !mixed_helper_ && opt.rhelper_name.empty() &&
+                    !devs_[0].uma_direct && trunk_vram_rem < trunk_exp_total && !loaded_profile_hits_.empty()) {
+                    bool prof_ok = true;
+                    uint32_t moe_cnt = 0;
+                    for (uint32_t il = 0; il < n_layer_; ++il) {
+                        if (m.layers[il].ffn != ffn_kind::moe) { continue; }
+                        ++moe_cnt;
+                        if (il >= loaded_profile_hits_.size() || loaded_profile_hits_[il].size() != n_exp_ ||
+                            layer_pair_bytes[il] == 0) {
+                            prof_ok = false;
+                            break;
+                        }
+                        uint64_t lsum = 0;
+                        for (uint64_t h : loaded_profile_hits_[il]) { lsum += h; }
+                        if (lsum == 0) { prof_ok = false; break; }
+                    }
+                    if (prof_ok && moe_cnt > 1) {
+                        std::vector<uint32_t> gv_q(n_layer_, 0u);
+                        uint64_t used_b = 0;
+                        const uint32_t floor_v = (uint32_t) std::min<uint64_t>(
+                            16ull, (trunk_vram_rem / std::max<uint64_t>(1ull, max_exp_pair_bytes)) / (uint64_t) moe_cnt);
+                        struct ExpRank { double score; uint32_t il; };
+                        std::vector<ExpRank> pool;
+                        pool.reserve((size_t) moe_cnt * (size_t) n_exp_);
+                        for (uint32_t il = 0; il < n_layer_; ++il) {
+                            if (m.layers[il].ffn != ffn_kind::moe) { continue; }
+                            std::vector<uint64_t> sh = loaded_profile_hits_[il];
+                            std::sort(sh.begin(), sh.end(), std::greater<uint64_t>());
+                            const uint32_t f = std::min<uint32_t>(floor_v, n_exp_);
+                            gv_q[il] = f;
+                            used_b += (uint64_t) f * layer_pair_bytes[il];
+                            const double inv_b = 1.0 / (double) layer_pair_bytes[il];
+                            for (uint32_t r = f; r < n_exp_; ++r) {
+                                pool.push_back({(double) sh[r] * inv_b, il});
+                            }
+                        }
+                        std::stable_sort(pool.begin(), pool.end(), [](const ExpRank & a, const ExpRank & b) {
+                            return a.score > b.score;
+                        });
+                        for (const auto & item : pool) {
+                            const uint64_t pb = layer_pair_bytes[item.il];
+                            if (gv_q[item.il] < n_exp_ && used_b + pb <= trunk_vram_rem) {
+                                ++gv_q[item.il];
+                                used_b += pb;
+                            }
+                        }
+                        for (uint32_t il = 0; il < n_layer_; ++il) {
+                            if (m.layers[il].ffn == ffn_kind::moe) { layer_vram_q[il] = gv_q[il]; }
+                        }
+                    }
+                }
             }
 
 #if !defined(MAYA_USE_SYCL)
@@ -23207,6 +23266,69 @@ class cuda_backend final : public backend {
                     if (need > 0 && mtp_ram_q < need && ram_used_q + mtp_pair_bytes <= ram_exp_rem) {
                         ++mtp_ram_q;
                         ram_used_q += mtp_pair_bytes;
+                    }
+                }
+                // Opt-in global top-K (layer, expert) RAM quota allocation from learned .nc_eprof: assigns non-VRAM
+                // host-RAM slots to the globally hottest offloaded experts, reducing SSD misses.
+                static const int global_topk_ram_env = env_flag("MAYA_NC_GLOBAL_TOPK_PLACE");
+                const uint64_t mtp_ram_b = (mtp_is_moe && mtp_vram_q < n_exp_ && !devs_[0].uma_direct)
+                                               ? (uint64_t) mtp_ram_q * mtp_pair_bytes
+                                               : 0ull;
+                const uint64_t trunk_ram_rem = (ram_exp_rem > mtp_ram_b) ? (ram_exp_rem - mtp_ram_b) : 0ull;
+                if (global_topk_ram_env == 1 && devs_.size() == 1 && !tp_ && !mixed_helper_ && opt.rhelper_name.empty() &&
+                    !devs_[0].uma_direct && trunk_ram_rem > 0 && !loaded_profile_hits_.empty()) {
+                    bool prof_ok = true;
+                    uint32_t off_cnt = 0;
+                    for (uint32_t il = 0; il < n_layer_; ++il) {
+                        if (m.layers[il].ffn != ffn_kind::moe || layer_vram_q[il] >= n_exp_) { continue; }
+                        ++off_cnt;
+                        if (il >= loaded_profile_hits_.size() || loaded_profile_hits_[il].size() != n_exp_ ||
+                            layer_pair_bytes[il] == 0) {
+                            prof_ok = false;
+                            break;
+                        }
+                        uint64_t lsum = 0;
+                        for (uint64_t h : loaded_profile_hits_[il]) { lsum += h; }
+                        if (lsum == 0) { prof_ok = false; break; }
+                    }
+                    if (prof_ok && off_cnt > 1) {
+                        std::vector<uint32_t> gr_q(n_layer_, 0u);
+                        uint64_t used_r = 0;
+                        const uint32_t floor_r = (uint32_t) std::min<uint64_t>(
+                            16ull, (trunk_ram_rem / std::max<uint64_t>(1ull, max_exp_pair_bytes)) / (uint64_t) off_cnt);
+                        struct ExpRank { double score; uint32_t il; };
+                        std::vector<ExpRank> pool;
+                        pool.reserve((size_t) off_cnt * (size_t) n_exp_);
+                        for (uint32_t il = 0; il < n_layer_; ++il) {
+                            if (m.layers[il].ffn != ffn_kind::moe || layer_vram_q[il] >= n_exp_) { continue; }
+                            std::vector<uint64_t> sh = loaded_profile_hits_[il];
+                            std::sort(sh.begin(), sh.end(), std::greater<uint64_t>());
+                            const uint32_t vq = layer_vram_q[il];
+                            const uint32_t need = n_exp_ - vq;
+                            const uint32_t f = std::min<uint32_t>(floor_r, need);
+                            gr_q[il] = f;
+                            used_r += (uint64_t) f * layer_pair_bytes[il];
+                            const double inv_b = 1.0 / (double) layer_pair_bytes[il];
+                            for (uint32_t r = vq + f; r < n_exp_; ++r) {
+                                pool.push_back({(double) sh[r] * inv_b, il});
+                            }
+                        }
+                        std::stable_sort(pool.begin(), pool.end(), [](const ExpRank & a, const ExpRank & b) {
+                            return a.score > b.score;
+                        });
+                        for (const auto & item : pool) {
+                            const uint32_t need = n_exp_ - layer_vram_q[item.il];
+                            const uint64_t pb = layer_pair_bytes[item.il];
+                            if (gr_q[item.il] < need && used_r + pb <= trunk_ram_rem) {
+                                ++gr_q[item.il];
+                                used_r += pb;
+                            }
+                        }
+                        for (uint32_t il = 0; il < n_layer_; ++il) {
+                            if (m.layers[il].ffn == ffn_kind::moe && layer_vram_q[il] < n_exp_) {
+                                layer_ram_q[il] = gr_q[il];
+                            }
+                        }
                     }
                 }
             }
