@@ -27956,7 +27956,11 @@ class cuda_backend final : public backend {
         }
         int lim = kBatchSlotMax;
         for (const DevCtx & d : devs_) {
-            lim = std::min({lim, d.ws.idx_batch_cap, d.ws.mqa_batch_cap, batch_max_});
+            // kVerifyWindow caps B: the TP logits buffer w.logits is allocated for exactly
+            // kVerifyWindow rows (see workspace alloc), and run_step_batch_tp_impl writes one
+            // logits row per slot. The reference batched impl only emits all-row logits for
+            // T <= kVerifyWindow for the same reason; exceeding it overruns w.logits.
+            lim = std::min({lim, d.ws.idx_batch_cap, d.ws.mqa_batch_cap, batch_max_, (int) kVerifyWindow});
         }
         if (lim < 2) { backend::step_batch(in); return; }
         const bool do_ablate = ablate0 && ablate_set_;
