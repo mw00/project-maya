@@ -1,6 +1,7 @@
 #pragma once
 // engine/src/glimmer/glimmer_model.hpp - GGUF model & metadata loader for Muse-Glimmer 1.5 (+ DFlash-2)
 
+#include "glimmer_v70.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/types.hpp"
@@ -65,6 +66,7 @@ struct GpuMatrix {
     int n_out = 0;
     size_t bytes = 0;
     int device = 0;
+    bool packed = false;   // Q4_K in 16-row tiles (glimmer_v70.hpp)
 };
 
 struct GpuVec {
@@ -199,6 +201,8 @@ public:
     int num_gpus = 1;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
     size_t vram_bytes[2] = {0, 0};
+    int packed_mats = 0;   // Q4_K matrices held in 16-row tiles
+    size_t draft_bytes[2] = {0, 0};   // (of vram_bytes: the DFlash drafter's weights)
 
     ~GlimmerModelData() { free_all(); }
 
@@ -275,6 +279,16 @@ public:
         m.n_out = n_out;
         m.bytes = raw.size();
         m.device = dev;
+        if (v70::pack_supported(dev, m.ggml_type, n_in, n_out)) {
+            std::vector<uint8_t> tiles(raw.size());
+            if (v70::pack_q4k(raw.data(), tiles.data(), n_in, n_out)) {
+                raw.swap(tiles);
+                m.packed = true;
+                ++packed_mats;
+            } else {
+                std::fprintf(stderr, "[glimmer] %s: a block scale is out of range for the tile kernels, GGUF layout kept\n", name.c_str());
+            }
+        }
         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
         return m;
     }
@@ -367,6 +381,7 @@ public:
         if (!draft_gguf.empty()) {
             load_draft(draft_gguf, tail_dev);
         }
+        if (packed_mats) std::fprintf(stderr, "[glimmer] Volta: %d Q4_K matrices in 16-row tiles\n", packed_mats);
     }
 
     void load_draft(const std::string& path, int dev) {
@@ -410,6 +425,7 @@ public:
         if (df_cfg.target_layers.empty()) df_cfg.target_layers = {2, 14, 26, 38, 50};
 
         draft_device = dev;
+        const size_t draft_bytes0 = vram_bytes[dev];
         const int n_taps = static_cast<int>(df_cfg.target_layers.size());
         df_fc          = load_mat(dm, "fc.weight", dev, n_taps * df_cfg.n_embd, df_cfg.n_embd);
         df_hidden_norm = load_vec(dm, "enc.output_norm.weight", dev);
@@ -440,6 +456,7 @@ public:
             dl.ffn_conv_base  = load_vec(dm, p + "ffn_conv_base", dev);
             dl.ffn_conv_proj  = load_mat(dm, p + "ffn_conv_proj.weight", dev, df_cfg.n_embd, 1664, true);
         }
+        draft_bytes[dev] = vram_bytes[dev] - draft_bytes0;
     }
 
     void dequant_embeddings_to_f32(const int32_t* ids, int count, float* dst_host, bool rms_norm = true) const {

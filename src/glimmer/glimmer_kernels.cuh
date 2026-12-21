@@ -2014,6 +2014,69 @@ __global__ void k_topk16(const float* __restrict__ logits, DraftCand* __restrict
     }
 }
 
+// Top kTopN logits of each row, sorted (logit descending, then id), for host-side top-k / top-p / min-p sampling.
+// out_z (with want_z): the row's sum of exp((v - max) * inv_temp) over the whole vocabulary. Grid: (rows), Block: 256.
+constexpr int kTopN = 64;
+__global__ void k_topn(const float* __restrict__ logits, DraftCand* __restrict__ out, float* __restrict__ out_z,
+                       int vocab, float inv_temp, bool want_z) {
+    const int row = blockIdx.x;
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ DraftCand w_cand[8][kTopN];
+    __shared__ float s_z[8];
+    __shared__ float s_max;
+    for (int i = lane; i < kTopN; i += 32) w_cand[warp][i] = {-INFINITY, 0x7fffffff};
+    __syncwarp();
+    float thresh = -INFINITY;
+    for (int base = 0; base < vocab; base += 256) {
+        const int i = base + tid;
+        const float v = (i < vocab) ? lr[i] : -INFINITY;
+        unsigned int mask = __ballot_sync(0xffffffffu, v > thresh);
+        while (mask) {
+            const int src = __ffs(mask) - 1;
+            mask &= mask - 1u;
+            const float cv = __shfl_sync(0xffffffffu, v, src);
+            const int ci = base + warp * 32 + src;
+            if (lane == 0 && cv > thresh) {
+                DraftCand* wc = w_cand[warp];
+                int p = kTopN - 1;   // ids rise, so an equal logit stays behind the earlier one
+                while (p > 0 && cv > wc[p - 1].score) { wc[p] = wc[p - 1]; --p; }
+                wc[p] = {cv, ci};
+            }
+            __syncwarp();
+            thresh = w_cand[warp][kTopN - 1].score;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int ptr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int k = 0; k < kTopN; ++k) {
+            int bw = -1;
+            DraftCand best = {-INFINITY, 0x7fffffff};
+            for (int w = 0; w < 8; ++w) {
+                if (ptr[w] >= kTopN) continue;
+                const DraftCand c = w_cand[w][ptr[w]];
+                if (bw < 0 || c.score > best.score || (c.score == best.score && c.id < best.id)) { best = c; bw = w; }
+            }
+            out[static_cast<size_t>(row) * kTopN + k] = best;
+            if (k == 0) s_max = best.score;
+            ++ptr[bw];
+        }
+    }
+    if (!want_z) return;
+    __syncthreads();
+    const float mx = s_max;
+    float z = 0.0f;
+    for (int i = tid; i < vocab; i += 256) z += expf((lr[i] - mx) * inv_temp);
+    for (int d = 16; d > 0; d >>= 1) z += __shfl_xor_sync(0xffffffffu, z, d);
+    if (lane == 0) s_z[warp] = z;
+    __syncthreads();
+    if (tid == 0) {
+        for (int w = 1; w < 8; ++w) z += s_z[w];
+        out_z[row] = z;
+    }
+}
+
 // Bilinear selector scoring: Grid: (32, 15), Block: 256 (8 warps per block, 256 pairs per row)
 __global__ void k_dflash_pairs(const __nv_bfloat16* __restrict__ pred_cb,
                                const __nv_bfloat16* __restrict__ succ_cb,

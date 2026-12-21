@@ -42,6 +42,10 @@ public:
     const GlimmerConfig& config() const;
     const DFlashConfig& draft_config() const;
     size_t device_bytes(int dev) const;
+    // What a GPU holds once the engine has loaded (the server's GPU map): the target's weights, its K/V caches, the
+    // working buffers (act), the DFlash drafter (weights, buffers and its K/V), and the layers on that GPU.
+    struct VramParts { size_t weights = 0, kv = 0, act = 0, drafter = 0; int first_layer = 0, last_layer = -1; };
+    VramParts vram_parts(int dev) const;
     bool has_mmproj() const;
     const std::string& mmproj_path() const;
 

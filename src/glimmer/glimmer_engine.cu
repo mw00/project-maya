@@ -3,6 +3,8 @@
 
 #include "glimmer_engine.hpp"
 #include "glimmer_kernels.cuh"
+#include "glimmer_attn70.cuh"
+#include "glimmer_v70.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_vision.hpp"
 #include "nc_kernels.cuh"
@@ -119,6 +121,8 @@ struct DeviceWorkspace {
     float* ffn_act = nullptr;   // [max_t, I]
     float* logits = nullptr;    // [max_draft_t, V]
     int32_t* argmax_ids = nullptr; // [max_draft_t]
+    kernels::DraftCand* topn = nullptr; // [max_draft_t, kTopN]
+    float* topn_z = nullptr;    // [max_draft_t]
     int* d_pos = nullptr;       // [1] device position for CUDA Graph capture
 
     void* q8_1 = nullptr;       // [max_t, max(I, 5*H) / 32 * 36]
@@ -126,6 +130,7 @@ struct DeviceWorkspace {
     float* fd_part_o = nullptr;     // flash decode partials [kMaxDraft, n_head, kSplits, head_dim]
     float2* fd_part_ml = nullptr;   // [kMaxDraft, n_head, kSplits] (max, sum)
     bool nc_f16_valid = false;  // x_f16 holds the current input as f16 (Volta prefill)
+    bool f16_perm_valid = false; // x_f16 holds the current input as f16 in v70::to_f16_perm order (packed Q4_K blocks)
     void* pf_scratch = nullptr; // dense_i8_tc_prefill scratch
     uint8_t* nc_act_img = nullptr;
     __nv_bfloat16* nc_deq_scratch = nullptr;
@@ -160,6 +165,8 @@ struct DeviceWorkspace {
     std::vector<__half*> df_cache_v;
 
     size_t alloc_bytes = 0;
+    size_t kv_bytes = 0;      // (of alloc_bytes: the target's K/V caches)
+    size_t df_bytes = 0;      // (of alloc_bytes: the drafter's buffers and K/V cache)
 
     template <typename T>
     T* alloc(size_t count) {
@@ -200,6 +207,53 @@ inline cudaDataType_t ggml_to_cuda_dtype(int gt) {
     throw std::runtime_error("Unsupported float matrix type for cuBLAS: " + std::to_string(gt));
 }
 
+struct Cand { int id; float p; };
+
+// Draw from candidates sorted by p = (logit - max) / temperature, descending. z: the softmax sum they are normalized by
+// (0: the candidates' own sum, for a list that is complete). complete = false returns -1 when the min-p / top-p cut lies
+// beyond the list.
+int32_t sample_sorted(std::vector<Cand>& cands, double z, bool complete, const SampleOptions& opts, std::mt19937_64& rng) {
+    double sum = 0.0;
+    for (auto& c : cands) {
+        c.p = std::exp(c.p);
+        sum += c.p;
+    }
+    const double inv_sum = 1.0 / (z > 0.0 ? z : sum);
+    for (auto& c : cands) c.p = static_cast<float>(c.p * inv_sum);
+
+    bool cut = complete;
+    if (opts.min_p > 0.0f && !cands.empty()) {
+        const float thresh = opts.min_p * cands[0].p;
+        size_t keep = 1;
+        while (keep < cands.size() && cands[keep].p >= thresh) ++keep;
+        cut = cut || keep < cands.size();
+        cands.resize(keep);
+    }
+    if (opts.top_p < 1.0f && !cands.empty()) {
+        double cum = 0.0;
+        size_t keep = 0;
+        for (; keep < cands.size(); ++keep) {
+            cum += cands[keep].p;
+            if (cum >= opts.top_p) { ++keep; cut = true; break; }
+        }
+        cands.resize(std::max<size_t>(1, keep));
+    }
+
+    if (!cut) return -1;
+
+    double final_sum = 0.0;
+    for (const auto& c : cands) final_sum += c.p;
+    std::uniform_real_distribution<double> dist(0.0, final_sum);
+    double r = dist(rng);
+    double acc = 0.0;
+    for (const auto& c : cands) {
+        acc += c.p;
+        if (acc >= r) return c.id;
+    }
+    return cands.back().id;
+}
+
+
 int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& opts, std::mt19937_64& rng) {
     if (opts.temperature <= 0.0f) {
         int best = 0;
@@ -209,7 +263,6 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
         }
         return best;
     }
-    struct Cand { int id; float p; };
     std::vector<Cand> cands;
     cands.reserve(opts.top_k > 0 ? std::min(opts.top_k, vocab) : 256);
 
@@ -227,40 +280,7 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
     }
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
 
-    double sum = 0.0;
-    for (auto& c : cands) {
-        c.p = std::exp(c.p);
-        sum += c.p;
-    }
-    const double inv_sum = 1.0 / sum;
-    for (auto& c : cands) c.p = static_cast<float>(c.p * inv_sum);
-
-    if (opts.min_p > 0.0f && !cands.empty()) {
-        const float thresh = opts.min_p * cands[0].p;
-        size_t keep = 1;
-        while (keep < cands.size() && cands[keep].p >= thresh) ++keep;
-        cands.resize(keep);
-    }
-    if (opts.top_p < 1.0f && !cands.empty()) {
-        double cum = 0.0;
-        size_t keep = 0;
-        for (; keep < cands.size(); ++keep) {
-            cum += cands[keep].p;
-            if (cum >= opts.top_p) { ++keep; break; }
-        }
-        cands.resize(std::max<size_t>(1, keep));
-    }
-
-    double final_sum = 0.0;
-    for (const auto& c : cands) final_sum += c.p;
-    std::uniform_real_distribution<double> dist(0.0, final_sum);
-    double r = dist(rng);
-    double acc = 0.0;
-    for (const auto& c : cands) {
-        acc += c.p;
-        if (acc >= r) return c.id;
-    }
-    return cands.back().id;
+    return sample_sorted(cands, 0.0, true, opts, rng);
 }
 
 } // namespace
@@ -300,6 +320,19 @@ static bool glimmer_wmma70() {
     return v;
 }
 
+// Split-K tensor-core attention for verify rows and the drafter (GLIMMER_SPLIT70=0: the previous kernels).
+static bool glimmer_split70() {
+    static const bool v = [] {
+        const char* env = std::getenv("GLIMMER_SPLIT70");
+        if ((env && env[0] == '0') || !glimmer_wmma70()) return false;
+        const auto attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
+        return cudaFuncSetAttribute(kernels::k_split_attention70<true, 8, 16, true>, attr, kernels::split70::smem_bytes(8)) == cudaSuccess &&
+               cudaFuncSetAttribute(kernels::k_split_attention70<false, 8, 16, true>, attr, kernels::split70::smem_bytes(8)) == cudaSuccess &&
+               cudaFuncSetAttribute(kernels::k_split_attention70<false, 4, 4, false>, attr, kernels::split70::smem_bytes(4)) == cudaSuccess;
+    }();
+    return v;
+}
+
 struct GlimmerEngine::Impl {
     GlimmerModelData model;
     int max_ctx = 4096;
@@ -319,15 +352,27 @@ struct GlimmerEngine::Impl {
     std::vector<float> h_logits;
     std::vector<int32_t> h_ids;
     std::vector<int32_t> cached_prompt;
-    int64_t oldest_swa = 0;
+    // One past the highest position written since the cache was last filled from 0 (rejected draft rows included): a
+    // sliding-window ring still holds the kSwaRingSlack + window positions below it.
+    int64_t ring_high = 0;
+    // Can a pass start at `pos` on the cached rows below it? Its first row needs positions pos - window + 1 and up.
+    bool ring_holds(int64_t pos) const {
+        const int win = std::max(model.cfg.sliding_window, model.df_cfg.enabled ? model.df_cfg.sliding_window : 0);
+        if (win <= 0) return true;
+        const int ring = kernels::swa_ring(win);
+        return ring_high <= ring || pos + 1 - win >= ring_high - ring;
+    }
     float* h_stage_res = nullptr;
     float* h_stage_xnorm = nullptr;
     bool p2p_ok = false;
     cudaEvent_t ev_tap = nullptr;
     cudaGraphExec_t graph_t1 = nullptr;
     bool graph_t1_tried = false;
-    cudaGraphExec_t graph_t16 = nullptr;
-    bool graph_t16_tried = false;
+    cudaGraphExec_t graph_tv[kMaxDraft + 1] = {};   // one CUDA graph per verify-block size (2..kMaxDraft rows)
+    bool graph_tv_tried[kMaxDraft + 1] = {};
+    // Rows a DFlash verify block takes (GLIMMER_DRAFT_ROWS, 2..16; the anchor and rows-1 drafts): the drafter writes
+    // a 16-token block in one pass, the target verifies only its first rows.
+    int verify_rows = 16;
     cudaGraphExec_t graph_draft = nullptr;
     bool graph_draft_tried = false;
 
@@ -346,6 +391,8 @@ struct GlimmerEngine::Impl {
                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
         }
         model.load(target_gguf, draft_gguf, gpus);
+        if (const char* e = std::getenv("GLIMMER_DRAFT_ROWS")) verify_rows = std::max(2, std::min(kMaxDraft, std::atoi(e)));
+        if (model.df_cfg.enabled) std::fprintf(stderr, "[glimmer] DFlash verify block: %d rows\n", verify_rows);
 
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
@@ -412,6 +459,7 @@ struct GlimmerEngine::Impl {
             w.nc_deq_scratch = w.alloc<__nv_bfloat16>(w.nc_deq_elems);
 
             // KV cache for layers owned by this device
+            const size_t kv_bytes0 = w.alloc_bytes;
             w.cache_k.resize(cfg.n_layers, nullptr);
             w.cache_v.resize(cfg.n_layers, nullptr);
             w.cache_k8.resize(cfg.n_layers, nullptr);
@@ -453,12 +501,16 @@ struct GlimmerEngine::Impl {
                     w.cache_v[l] = w.alloc<__half>(elems);
                 }
             }
+            w.kv_bytes = w.alloc_bytes - kv_bytes0;
             if (elastic) kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
 
             if (d == model.num_gpus - 1) {
                 w.logits     = w.alloc<float>(static_cast<size_t>(kMaxDraft) * cfg.vocab_size);
                 w.argmax_ids = w.alloc<int32_t>(kMaxDraft);
+                w.topn       = w.alloc<kernels::DraftCand>(static_cast<size_t>(kMaxDraft) * kernels::kTopN);
+                w.topn_z     = w.alloc<float>(kMaxDraft);
                 if (model.df_cfg.enabled) {
+                    const size_t df_bytes0 = w.alloc_bytes;
                     const auto& dc = model.df_cfg;
                     w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5 * H);
                     w.df_ctx   = w.alloc<float>(static_cast<size_t>(kMaxChunk) * H);
@@ -479,6 +531,7 @@ struct GlimmerEngine::Impl {
                         w.df_cache_k[l] = w.alloc<__half>(elems);
                         w.df_cache_v[l] = w.alloc<__half>(elems);
                     }
+                    w.df_bytes = w.alloc_bytes - df_bytes0;
                 }
             }
         }
@@ -490,12 +543,67 @@ struct GlimmerEngine::Impl {
 
     ~Impl() {
         if (graph_t1) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t1); graph_t1 = nullptr; }
-        if (graph_t16) { cudaSetDevice(0); cudaGraphExecDestroy(graph_t16); graph_t16 = nullptr; }
+        for (auto& g : graph_tv) if (g) { cudaSetDevice(0); cudaGraphExecDestroy(g); g = nullptr; }
         if (graph_draft) { cudaSetDevice(model.draft_device); cudaGraphExecDestroy(graph_draft); graph_draft = nullptr; }
         if (ev_tap) { cudaSetDevice(0); cudaEventDestroy(ev_tap); ev_tap = nullptr; }
         if (h_stage_res) cudaFreeHost(h_stage_res);
         if (h_stage_xnorm) cudaFreeHost(h_stage_xnorm);
         for (int d = 0; d < model.num_gpus; ++d) ws[d].free_all();
+    }
+
+    // Packed Q4_K matrices (glimmer_v70.hpp) that share the input x: one launch for a token or a block of up to 16 rows,
+    // a dequant and a cuBLAS GEMM each for a prompt chunk. The caller has cleared the *_valid flags for a new x.
+    void project_packed(DeviceWorkspace& w, int nseg, const void* const* mats, float* const* ys, const int* ns,
+                        const float* x_f32, int K, int T) {
+        if (T == 1) {
+            if (!w.q8_1_valid) {
+                strata::kernels::native_quantize_q8_1(x_f32, w.q8_1, K, 1, w.stream);
+                w.q8_1_valid = true;
+            }
+            v70::q4k_vec(nseg, mats, ys, ns, w.q8_1, K, w.stream);
+            return;
+        }
+        if (T <= kMaxDraft) {
+            if (!w.f16_perm_valid) {
+                v70::to_f16_perm(x_f32, w.x_f16, T * K, w.stream);
+                w.nc_f16_valid = false;
+                w.f16_perm_valid = true;
+            }
+            v70::q4k_block(nseg, mats, ys, ns, w.x_f16, K, T, w.stream);
+            return;
+        }
+        if (!w.nc_f16_valid) {
+            kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
+            w.nc_f16_valid = true;
+            w.f16_perm_valid = false;
+        }
+        const float alpha = 1.0f, beta = 0.0f;
+        auto* a = reinterpret_cast<__half*>(w.nc_deq_scratch);
+        for (int i = 0; i < nseg; ++i) {
+            if (static_cast<size_t>(ns[i]) * K > w.nc_deq_elems) throw std::runtime_error("packed Q4_K: dequant scratch too small");
+            v70::q4k_dequant_f16(mats[i], a, K, ns[i], w.stream);
+            const auto st = cublasGemmEx(w.cublas, CUBLAS_OP_T, CUBLAS_OP_N, ns[i], T, K, &alpha, a, CUDA_R_16F, K,
+                                         w.x_f16, CUDA_R_16F, K, &beta, ys[i], CUDA_R_32F, ns[i],
+                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("packed Q4_K: cublasGemmEx failed");
+        }
+    }
+
+    // One launch for matrices that share x, when all of them are packed (T <= 16). False: nothing done.
+    template <int M>
+    bool project_shared(DeviceWorkspace& w, const GpuMatrix* const (&mats)[M], float* const (&ys)[M], const float* x_f32, int T) {
+        const void* wp[M];
+        int ns[M];
+        for (int i = 0; i < M; ++i) {
+            if (!mats[i]->packed || mats[i]->n_in != mats[0]->n_in) return false;
+            wp[i] = mats[i]->d_ptr;
+            ns[i] = mats[i]->n_out;
+        }
+        if (T > kMaxDraft) return false;
+        w.q8_1_valid = false;
+        w.f16_perm_valid = false;
+        project_packed(w, M, wp, ys, ns, x_f32, mats[0]->n_in, T);
+        return true;
     }
 
     void project(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
@@ -506,13 +614,18 @@ struct GlimmerEngine::Impl {
             w.pf_q8_valid = false;
             w.nc_bf16_valid = false;
             w.nc_fp8_valid = false;
-            w.nc_f16_valid = false;
+            w.nc_f16_valid = false; w.f16_perm_valid = false;
         }
         const int K = mat.n_in;
         const int N = mat.n_out;
+        if (mat.packed) {
+            const void* wp = mat.d_ptr;
+            project_packed(w, 1, &wp, &y_f32, &N, x_f32, K, T);
+            return;
+        }
         if (mat.ggml_type == 0 || mat.ggml_type == 1 || mat.ggml_type == 30) {
             // F32 / F16 / BF16 via cuBLAS
-            w.nc_f16_valid = false;   // the conversions below reuse x_f16
+            w.nc_f16_valid = false; w.f16_perm_valid = false;   // the conversions below reuse x_f16
             w.nc_bf16_valid = false;
             const float alpha = 1.0f, beta = 0.0f;
             const void* a_ptr = mat.d_ptr;
@@ -642,14 +755,14 @@ struct GlimmerEngine::Impl {
                         // Volta / Turing: f16 activations converted once for every matrix that shares this input.
                         if (!w.nc_f16_valid) {
                             kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
-                            w.nc_f16_valid = true;
+                            w.nc_f16_valid = true; w.f16_perm_valid = false;
                         }
                         if (strata::nemochonk::nc_kquant_linear_f16a(
                                 w.cublas, w.x_f16, nc_w, y_f32, T, reinterpret_cast<__half*>(w.nc_deq_scratch),
                                 w.nc_deq_elems, w.stream)) {
                             return;
                         }
-                        w.nc_f16_valid = false;   // x_f16 is shared: the bf16 path below overwrites it
+                        w.nc_f16_valid = false; w.f16_perm_valid = false;   // x_f16 is shared: the bf16 path below overwrites it
                     }
                     if (!w.nc_bf16_valid) {
                         kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
@@ -672,10 +785,10 @@ struct GlimmerEngine::Impl {
             // Volta verify / short blocks on the fp16 tensor cores: f16 activations converted once per input.
             if (!w.nc_f16_valid) {
                 kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
-                w.nc_f16_valid = true;
+                w.nc_f16_valid = true; w.f16_perm_valid = false;
             }
             if (strata::kernels::native_q4_k_v70_tc(mat.d_ptr, w.x_f16, y_f32, K, N, T, w.stream)) return;
-            w.nc_f16_valid = false;
+            w.nc_f16_valid = false; w.f16_perm_valid = false;
         }
         if (native_ok && T <= 8) {
             if (!w.q8_1_valid) {
@@ -730,7 +843,7 @@ struct GlimmerEngine::Impl {
             nc_w.N     = N;
             nc_w.K     = K;
             if (!w.nc_img_valid) {
-                w.nc_f16_valid = false;   // x_f16 now holds the bf16 image
+                w.nc_f16_valid = false; w.f16_perm_valid = false;   // x_f16 now holds the bf16 image
                 kernels::k_f32_to_bf16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, nc_bf16, T * K);
                 const size_t col_bytes = strata::nemochonk::nc_act_img_col_bytes(K);
                 for (int t0 = 0; t0 < T; t0 += 6) {
@@ -774,6 +887,25 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    // Draft-verify rows (T = 2..16) on Volta: rows share the K/V tiles, scores and values on the tensor cores.
+    bool split_attention70(DeviceWorkspace& w, const void* ck, const void* cv, bool q8, int T, int sw_win, float scale) {
+        const auto& cfg = model.cfg;
+        if (T < 2 || T > kMaxDraft || cfg.n_head != 32 || cfg.n_kv != 2 || cfg.head_dim != 128 || !glimmer_split70()) return false;
+        const int groups = (T + 7) / 8, splits = 40 / groups;   // 80 blocks: one an SM (96 KB of shared memory each)
+        const dim3 grid(groups, cfg.n_kv, splits);
+        constexpr int kSmem = kernels::split70::smem_bytes(8);
+        if (q8) {
+            kernels::k_split_attention70<true, 8, 16, true><<<grid, 256, kSmem, w.stream>>>(
+                w.q, ck, cv, w.fd_part_o, w.fd_part_ml, w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, scale, splits);
+        } else {
+            kernels::k_split_attention70<false, 8, 16, true><<<grid, 256, kSmem, w.stream>>>(
+                w.q, ck, cv, w.fd_part_o, w.fd_part_ml, w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, scale, splits);
+        }
+        kernels::k_flash_decode_combine<<<dim3(cfg.n_head, T), kernels::fdec::kDim, 0, w.stream>>>(
+            w.fd_part_o, w.fd_part_ml, w.attn_out, cfg.n_head, splits);
+        return true;
+    }
+
     void forward_target_body(int T, bool compute_logits, bool capture_taps) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
@@ -809,8 +941,8 @@ struct GlimmerEngine::Impl {
             }
 
             // Q, K, V, Gate (reuse x_norm quantization)
-            bool qkvg_done = false;
-            if (T == 1 && lw.wq.ggml_type == 12 && lw.wk.ggml_type == 12 && lw.wv.ggml_type == 12 &&
+            bool qkvg_done = project_shared<4>(w, {&lw.wq, &lw.wgate, &lw.wk, &lw.wv}, {w.q, w.attn_gate, w.k, w.v}, w.x_norm, T);
+            if (!qkvg_done && T == 1 && !lw.wq.packed && !lw.wk.packed && !lw.wv.packed && !lw.wgate.packed && lw.wq.ggml_type == 12 && lw.wk.ggml_type == 12 && lw.wv.ggml_type == 12 &&
                 lw.wgate.ggml_type == 12 && lw.wk.n_in == H && lw.wv.n_in == H && lw.wgate.n_in == H &&
                 strata::kernels::native_q4_k_v70_fused_enabled()) {
                 // Volta decode: the four projections of x_norm in one launch.
@@ -845,6 +977,7 @@ struct GlimmerEngine::Impl {
                     kernels::k_gqa_flash_tc_prefill_q8<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
+                } else if (split_attention70(w, w.cache_k8[l], w.cache_v8[l], true, T, sw_win, attn_scale)) {
                 } else if (glimmer_flash_decode() && T <= kMaxDraft && cfg.n_head == cfg.n_kv * kernels::fdec::kHeads &&
                            cfg.head_dim == kernels::fdec::kDim) {
                     // 64 key splits for one row; verify blocks have T rows of parallelism already.
@@ -900,7 +1033,7 @@ struct GlimmerEngine::Impl {
                     kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
-                } else {
+                } else if (!split_attention70(w, w.cache_k[l], w.cache_v[l], false, T, sw_win, attn_scale)) {
                     kernels::k_gqa_attention<<<dim3(cfg.n_head, T), 32, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
@@ -916,7 +1049,16 @@ struct GlimmerEngine::Impl {
 
             // FFN: gate, up, SwiGLU, down
             bool ffn_done = false;
-            if (T == 1 && lw.wffn_gate.ggml_type == 12 && lw.wffn_up.ggml_type == 12 &&
+            if (T == 1 && lw.wffn_gate.packed && lw.wffn_up.packed) {
+                strata::kernels::native_quantize_q8_1(w.x_norm, w.q8_1, H, 1, w.stream);
+                w.q8_1_valid = true;
+                v70::q4k_vec_swiglu(lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1, w.ffn_act, H, I, w.stream);
+                ffn_done = true;
+            } else if (project_shared<2>(w, {&lw.wffn_gate, &lw.wffn_up}, {w.ffn_g, w.ffn_u}, w.x_norm, T)) {
+                kernels::k_swiglu<<<(T * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, T * I);
+                ffn_done = true;
+            }
+            if (!ffn_done && T == 1 && !lw.wffn_gate.packed && !lw.wffn_up.packed && lw.wffn_gate.ggml_type == 12 && lw.wffn_up.ggml_type == 12 &&
                 lw.wffn_gate.n_out == I && lw.wffn_up.n_out == I &&
                 strata::kernels::native_q4_k_v70_fused_enabled()) {
                 // Volta decode: gate and up in one launch, the SwiGLU product written by its epilogue.
@@ -977,6 +1119,7 @@ struct GlimmerEngine::Impl {
     }
 
     void forward_target_embeddings(const float* emb_f32, int T, int pos0, bool compute_logits, bool capture_taps) {
+        ring_high = std::max<int64_t>(ring_high, static_cast<int64_t>(pos0) + T);
         const int H = model.cfg.n_embd;
         for (int d = 0; d < model.num_gpus; ++d) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
@@ -990,6 +1133,7 @@ struct GlimmerEngine::Impl {
     }
 
     void forward_target(const int32_t* token_ids, int T, int pos0, bool compute_logits, bool capture_taps) {
+        ring_high = std::max<int64_t>(ring_high, static_cast<int64_t>(pos0) + T);
         const int H = model.cfg.n_embd;
         model.dequant_embeddings_to_f32(token_ids, T, h_emb.data());
         for (int d = 0; d < model.num_gpus; ++d) {
@@ -1021,23 +1165,21 @@ struct GlimmerEngine::Impl {
                 return;
             }
         }
-        if (model.num_gpus == 1 && T == 16 && compute_logits && capture_taps) {
-            if (!graph_t16_tried) {
-                graph_t16_tried = true;
+        if (model.num_gpus == 1 && T >= 2 && T <= kMaxDraft && compute_logits && capture_taps) {
+            cudaGraphExec_t& gx = graph_tv[T];
+            if (!graph_tv_tried[T]) {
+                graph_tv_tried[T] = true;
                 cudaGraph_t g = nullptr;
                 if (cudaStreamBeginCapture(ws[0].stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    forward_target_body(16, true, true);
+                    forward_target_body(T, true, true);
                     if (cudaStreamEndCapture(ws[0].stream, &g) == cudaSuccess && g) {
-                        cudaGraphInstantiate(&graph_t16, g, nullptr, nullptr, 0);
+                        cudaGraphInstantiate(&gx, g, nullptr, nullptr, 0);
                         cudaGraphDestroy(g);
                     }
                 }
-                if (graph_t16) {
-                    GLIMMER_CUDA_CHECK(cudaGraphLaunch(graph_t16, ws[0].stream));
-                    return;
-                }
-            } else if (graph_t16) {
-                GLIMMER_CUDA_CHECK(cudaGraphLaunch(graph_t16, ws[0].stream));
+            }
+            if (gx) {
+                GLIMMER_CUDA_CHECK(cudaGraphLaunch(gx, ws[0].stream));
                 return;
             }
         }
@@ -1080,12 +1222,55 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
             return tok;
         }
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_logits.data(),
-                                           w.logits + static_cast<size_t>(row_idx) * model.cfg.vocab_size,
-                                           static_cast<size_t>(model.cfg.vocab_size) * sizeof(float),
-                                           cudaMemcpyDeviceToHost, w.stream));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        return sample_from_logits(h_logits.data(), model.cfg.vocab_size, opts, rng);
+        int32_t tok = 0;
+        sample_rows(row_idx, 1, nullptr, opts, rng, &tok);
+        return tok;
+    }
+
+    // Sample rows [row0, row0 + count) with temperature, top-k, min-p and top-p, in row order and with one draw a row, as
+    // sample_from_logits does. want (with count > 1): stop after the first row i whose token is not want[i].
+    // The GPU hands over each row's kTopN best logits; a row whose cut lies beyond them is sampled from all its logits.
+    void sample_rows(int row0, int count, const int32_t* want, const SampleOptions& opts, std::mt19937_64& rng, int32_t* out) {
+        auto& w = ws[model.num_gpus - 1];
+        const int vocab = model.cfg.vocab_size;
+        const float inv_temp = 1.0f / opts.temperature;
+        const float* logits = w.logits + static_cast<size_t>(row0) * vocab;
+        const bool has_k = opts.top_k > 0 && opts.top_k < vocab;
+        if (!has_k && opts.top_p >= 1.0f) {   // plain temperature (and min-p): the draw itself runs on the GPU
+            kernels::k_sample_logits<<<count, 256, 0, w.stream>>>(logits, w.argmax_ids, vocab, inv_temp, opts.min_p, rng());
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out, w.argmax_ids, count * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            return;
+        }
+        constexpr int kN = kernels::kTopN;
+        const bool use_list = !has_k || opts.top_k <= kN;
+        kernels::DraftCand top[kMaxDraft * kN];
+        float z[kMaxDraft] = {};
+        if (use_list) {
+            kernels::k_topn<<<count, 256, 0, w.stream>>>(logits, w.topn, w.topn_z, vocab, inv_temp, !has_k);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(top, w.topn, sizeof(kernels::DraftCand) * kN * count, cudaMemcpyDeviceToHost, w.stream));
+            if (!has_k) GLIMMER_CUDA_CHECK(cudaMemcpyAsync(z, w.topn_z, sizeof(float) * count, cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        }
+        std::vector<Cand> cands;
+        for (int i = 0; i < count; ++i) {
+            int32_t tok = -1;
+            if (use_list) {
+                const kernels::DraftCand* c = top + static_cast<size_t>(i) * kN;
+                const int n = has_k ? opts.top_k : kN;
+                cands.resize(n);
+                for (int k = 0; k < n; ++k) cands[k] = {c[k].id, (c[k].score - c[0].score) * inv_temp};
+                tok = sample_sorted(cands, has_k ? 0.0 : z[i], has_k, opts, rng);
+            }
+            if (tok < 0) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), logits + static_cast<size_t>(i) * vocab,
+                                                   static_cast<size_t>(vocab) * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                tok = sample_from_logits(h_logits.data(), vocab, opts, rng);
+            }
+            out[i] = tok;
+            if (want && i + 1 < count && tok != want[i]) return;
+        }
     }
 
     std::vector<int32_t> verify_tokens_greedy(int count) {
@@ -1100,19 +1285,12 @@ struct GlimmerEngine::Impl {
         return out;
     }
 
-    std::vector<int32_t> verify_tokens_sampled(int count, const SampleOptions& opts, std::mt19937_64& rng) {
-        const int td = model.num_gpus - 1;
-        auto& w = ws[td];
-        const int vocab = model.cfg.vocab_size;
-        const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
-        const uint64_t step_seed = rng();
-        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-        kernels::k_sample_logits<<<count, 256, 0, w.stream>>>(
-            w.logits, w.argmax_ids, vocab, inv_temp, opts.min_p, step_seed);
-        std::vector<int32_t> out(count);
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.argmax_ids, count * sizeof(int32_t),
-                                           cudaMemcpyDeviceToHost, w.stream));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    // The sampled token of each verify row up to and including the first that is not the draft's (-1 after it).
+    std::vector<int32_t> verify_tokens_sampled(int count, const std::vector<int32_t>& draft_ids, const SampleOptions& opts,
+                                               std::mt19937_64& rng) {
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
+        std::vector<int32_t> out(count, -1);
+        sample_rows(0, count, draft_ids.data() + 1, opts, rng, out.data());
         return out;
     }
 
@@ -1144,6 +1322,7 @@ struct GlimmerEngine::Impl {
         const auto& dc = model.df_cfg;
         const auto& cfg = model.cfg;
         const int M = dc.block_size; // 16
+        ring_high = std::max<int64_t>(ring_high, static_cast<int64_t>(df_pos) + M);   // the block's own K/V rows
         const int H = dc.n_embd;
         const int I = dc.n_ff;
         const int dsw = std::min(max_ctx, dc.sliding_window);
@@ -1178,9 +1357,19 @@ struct GlimmerEngine::Impl {
                     w.df_cache_k[l], w.df_cache_v[l], w.d_pos, max_ctx,
                     dc.n_head, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base, true, dsw, false);
 
-                kernels::k_gqa_attention<<<dim3(dc.n_head, M), 32, 0, w.stream>>>(
-                    w.q, w.df_cache_k[l], w.df_cache_v[l], w.attn_out,
-                    w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, false, attn_scale);
+                if (M <= kMaxDraft && dc.n_head == 32 && dc.n_kv == 8 && dc.head_dim == 128 && glimmer_split70()) {
+                    constexpr int kSp = 8;
+                    kernels::k_split_attention70<false, 4, 4, false><<<dim3((M + 15) / 16, dc.n_kv, kSp), 128,
+                                                                      kernels::split70::smem_bytes(4), w.stream>>>(
+                        w.q, w.df_cache_k[l], w.df_cache_v[l], w.fd_part_o, w.fd_part_ml, w.df_d_kv_len, M,
+                        dc.n_head, dc.n_kv, dsw, attn_scale, kSp);
+                    kernels::k_flash_decode_combine<<<dim3(dc.n_head, M), kernels::fdec::kDim, 0, w.stream>>>(
+                        w.fd_part_o, w.fd_part_ml, w.attn_out, dc.n_head, kSp);
+                } else {
+                    kernels::k_gqa_attention<<<dim3(dc.n_head, M), 32, 0, w.stream>>>(
+                        w.q, w.df_cache_k[l], w.df_cache_v[l], w.attn_out,
+                        w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, false, attn_scale);
+                }
 
                 project(w, dl.wo, w.attn_out, w.branch, M, false);
                 kernels::k_dflash_conv<<<(M * H + 255) / 256, 256, 0, w.stream>>>(
@@ -1261,6 +1450,18 @@ const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->model.df
 size_t GlimmerEngine::device_bytes(int dev) const {
     return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
 }
+GlimmerEngine::VramParts GlimmerEngine::vram_parts(int dev) const {
+    const auto& m = impl_->model;
+    const auto& w = impl_->ws[dev];
+    VramParts p;
+    p.drafter = m.draft_bytes[dev] + w.df_bytes;
+    p.weights = m.vram_bytes[dev] - m.draft_bytes[dev];
+    p.kv = w.kv_bytes;
+    p.act = w.alloc_bytes - w.kv_bytes - w.df_bytes;
+    p.first_layer = dev == 0 ? 0 : m.split_layer;
+    p.last_layer = (dev == m.num_gpus - 1 ? m.cfg.n_layers : m.split_layer) - 1;
+    return p;
+}
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
 const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
 
@@ -1287,6 +1488,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0) {
     if (pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("prefill_tokens exceeds max_context");
     }
+    impl_->cached_prompt.clear();
     impl_->ensure_kv_mapped(pos0 + T);
     for (int off = 0; off < T; off += Impl::kMaxChunk) {
         const int chunk = std::min(Impl::kMaxChunk, T - off);
@@ -1302,6 +1504,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0) {
     if (pos0 + T > impl_->max_ctx) {
         throw std::runtime_error("ingest_embeddings exceeds max_context");
     }
+    impl_->cached_prompt.clear();
     impl_->ensure_kv_mapped(pos0 + T);
     for (int off = 0; off < T; off += Impl::kMaxChunk) {
         const int chunk = std::min(Impl::kMaxChunk, T - off);
@@ -1333,13 +1536,13 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (pos0_override < 0 && reuse_prefix && !impl_->cached_prompt.empty()) {
         const int lim = std::min(n_prompt - 1, static_cast<int>(impl_->cached_prompt.size()));
         while (cached < lim && impl_->cached_prompt[cached] == prompt_ids[cached]) ++cached;
-        // Rebuild prefix if sliding-window history was evicted (matches muse_engine.cu)
-        if (impl_->oldest_swa > 0 &&
-            static_cast<int64_t>(cached) + 1 - cfg.sliding_window < impl_->oldest_swa) {
-            cached = 0;
-        }
+        // Rows that left the sliding-window rings cannot be read again: start over from 0.
+        if (!impl_->ring_holds(cached)) cached = 0;
     }
-    if (cached == 0 && pos0_override < 0) impl_->oldest_swa = 0;
+    if (pos0_override < 0) {
+        impl_->cached_prompt.clear();   // set again when this request ends; an exception on the way leaves no stale prefix
+        if (cached == 0) impl_->ring_high = 0;
+    }
 
     stats = RunStats{};
     stats.prompt_tokens = n_prompt;
@@ -1392,11 +1595,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.rounds = 1;
 
     if (on_delta && !on_delta({tok})) {
-        impl_->cached_prompt = prompt_ids;
-        impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end());
-        if (cfg.sliding_window > 0 && pos > cfg.sliding_window) {
-            impl_->oldest_swa = std::max(impl_->oldest_swa, static_cast<int64_t>(pos) - cfg.sliding_window);
-        }
+        if (pos0_override < 0) impl_->cached_prompt = prompt_ids;   // tok itself has no K/V row yet
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
         return generated;
@@ -1405,20 +1604,21 @@ std::vector<int32_t> GlimmerEngine::generate(
     const double t_dec_start = now_sec();
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
     if (use_dflash) {
+        const int B = std::max(2, std::min(impl_->verify_rows, impl_->model.df_cfg.block_size));
         while (static_cast<int>(generated.size()) < max_tokens &&
                tok != cfg.eos_id && tok != cfg.eot_id &&
-               pos + impl_->model.df_cfg.block_size <= impl_->max_ctx) {
+               pos + B <= impl_->max_ctx) {
             const double t0 = prof ? now_sec() : 0.0;
             auto draft_ids = impl_->draft_propose(tok, pos);
             const double t1 = prof ? now_sec() : 0.0;
-            impl_->forward_target(draft_ids.data(), impl_->model.df_cfg.block_size, pos, true, true);
+            impl_->forward_target(draft_ids.data(), B, pos, true, true);
             auto verified = (opts.temperature <= 0.0f)
-                                ? impl_->verify_tokens_greedy(impl_->model.df_cfg.block_size)
-                                : impl_->verify_tokens_sampled(impl_->model.df_cfg.block_size, opts, rng);
+                                ? impl_->verify_tokens_greedy(B)
+                                : impl_->verify_tokens_sampled(B, draft_ids, opts, rng);
             const double t2 = prof ? now_sec() : 0.0;
 
             int accepted = 0;
-            while (accepted < impl_->model.df_cfg.block_size - 1 &&
+            while (accepted < B - 1 &&
                    verified[accepted] == draft_ids[accepted + 1]) {
                 ++accepted;
             }
@@ -1474,10 +1674,9 @@ std::vector<int32_t> GlimmerEngine::generate(
                      r, prof_draft_s * 1000.0 / r, prof_target_s * 1000.0 / r, prof_taps_s * 1000.0 / r);
     }
 
-    impl_->cached_prompt = prompt_ids;
-    impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
-    if (cfg.sliding_window > 0 && pos > cfg.sliding_window) {
-        impl_->oldest_swa = std::max(impl_->oldest_swa, static_cast<int64_t>(pos) - cfg.sliding_window);
+    if (pos0_override < 0) {   // after an image the positions are not those of these ids
+        impl_->cached_prompt = prompt_ids;
+        impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
     }
     return generated;
 }

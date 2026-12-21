@@ -20,6 +20,8 @@
 #include <thread>
 #include <vector>
 
+#include <cuda_runtime.h>
+
 namespace {
 
 using namespace strata::glimmer;
@@ -302,8 +304,26 @@ bool parse_gen(const std::string& line, ServeRequest& r, std::string& err) {
     return true;
 }
 
-int run_serve_line_proto(GlimmerEngine& engine, int capacity) {
+// One VRAM line a GPU before READY (Maya's Monitor draws "What fills the GPU" from them): the card's PCI address,
+// its total and free bytes once the engine has loaded, and what each part of the engine holds.
+static void print_vram_lines(const GlimmerEngine& engine, int gpus) {
+    for (int d = 0; d < gpus; ++d) {
+        if (cudaSetDevice(d) != cudaSuccess) continue;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) continue;
+        char pci[32] = {0};
+        if (cudaDeviceGetPCIBusId(pci, sizeof(pci), d) != cudaSuccess) std::snprintf(pci, sizeof(pci), "-");
+        for (char* c = pci; *c; ++c) *c = static_cast<char>(std::tolower(static_cast<unsigned char>(*c)));
+        const auto p = engine.vram_parts(d);
+        std::printf("VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu act=%zu drafter=%zu layers=%d-%d\n",
+                    d, pci, total_b, free_b, p.weights, p.kv, p.act, p.drafter, p.first_layer, p.last_layer);
+    }
+    cudaSetDevice(0);
+}
+
+int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     const auto& cfg = engine.config();
+    print_vram_lines(engine, gpus);
     if (engine.has_mmproj()) {
         std::printf("INFO images=1 vision_reader=cpu\n");
     }
@@ -614,6 +634,9 @@ int main(int argc, char** argv) {
             else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
             else if (a == "--mmproj-ram" && i + 1 < argc) mmproj_keep_ram = (std::stoi(argv[++i]) != 0);
             else if (a == "--temp" && i + 1 < argc) cli_opts.temperature = std::stof(argv[++i]);
+            else if (a == "--top-k" && i + 1 < argc) cli_opts.top_k = std::stoi(argv[++i]);
+            else if (a == "--top-p" && i + 1 < argc) cli_opts.top_p = std::stof(argv[++i]);
+            else if (a == "--min-p" && i + 1 < argc) cli_opts.min_p = std::stof(argv[++i]);
             else if (a == "--serve") serve_line_proto = true;
             else if (a == "--serve-stdio") serve_stdio = true;
             else if (a == "--ids" && i + 1 < argc) {
@@ -654,7 +677,7 @@ int main(int argc, char** argv) {
         }
 
         if (serve_line_proto) {
-            return run_serve_line_proto(engine, capacity);
+            return run_serve_line_proto(engine, capacity, gpus);
         }
 
         if (serve_stdio) {
